@@ -78,6 +78,7 @@ class OpenAPIToolset(BaseToolset):
           Callable[[ReadonlyContext], Dict[str, str]]
       ] = None,
       preserve_property_names: bool = False,
+      allow_private_network_access: bool = False,
   ):
     """Initializes the OpenAPIToolset.
 
@@ -131,10 +132,15 @@ class OpenAPIToolset(BaseToolset):
         context. Useful for adding custom headers like correlation IDs,
         authentication tokens, or other request metadata.
       preserve_property_names: If True, preserve the original property names
-        from the OpenAPI spec instead of converting them to snake_case. This
-        is useful when calling APIs that expect camelCase or other
-        non-snake_case parameter names in the request. Defaults to False for
-        backward compatibility.
+        from the OpenAPI spec instead of converting them to snake_case. This is
+        useful when calling APIs that expect camelCase or other non-snake_case
+        parameter names in the request. Defaults to False for backward
+        compatibility.
+      allow_private_network_access: By default, generated tools refuse loopback,
+        private, link-local (including cloud metadata), and ``*.internal`` /
+        ``*.local`` targets and return an error response. Set this to ``True``
+        to allow requests to private networks, localhost, and custom non-DNS
+        transports.
     """
     super().__init__(tool_filter=tool_filter, tool_name_prefix=tool_name_prefix)
     self._header_provider = header_provider
@@ -155,6 +161,7 @@ class OpenAPIToolset(BaseToolset):
     if not spec_dict:
       spec_dict = self._load_spec(spec_str, spec_str_type)
     self._ssl_verify = ssl_verify
+    self._allow_private_network_access = allow_private_network_access
     self._tools: Final[List[RestApiTool]] = list(self._parse(spec_dict))
     if auth_scheme or auth_credential:
       self._configure_auth_all(auth_scheme, auth_credential)
@@ -237,6 +244,7 @@ class OpenAPIToolset(BaseToolset):
           o,
           ssl_verify=self._ssl_verify,
           header_provider=self._header_provider,
+          allow_private_network_access=self._allow_private_network_access,
       )
       logger.info("Parsed tool: %s", tool.name)
       tools.append(tool)

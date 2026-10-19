@@ -100,6 +100,8 @@ class ApplicationIntegrationToolset(BaseToolset):
       auth_scheme: Optional[AuthScheme] = None,
       auth_credential: Optional[AuthCredential] = None,
       tool_filter: Optional[Union[ToolPredicate, List[str]]] = None,
+      *,
+      allow_private_network_access: bool = False,
   ):
     """Args:
 
@@ -121,6 +123,11 @@ class ApplicationIntegrationToolset(BaseToolset):
         tool_filter: The filter used to filter the tools in the toolset. It can
           be either a tool predicate or a list of tool names of the tools to
           expose.
+        allow_private_network_access: By default, generated tools refuse
+          loopback, private, link-local (including cloud metadata), and
+          ``*.internal`` / ``*.local`` targets and return an error response. Set
+          this to ``True`` to allow requests to private networks, localhost, and
+          custom non-DNS transports.
 
     Raises:
         ValueError: If none of the following conditions are met:
@@ -143,6 +150,7 @@ class ApplicationIntegrationToolset(BaseToolset):
     self._service_account_json = service_account_json
     self._auth_scheme = auth_scheme
     self._auth_credential = auth_credential
+    self._allow_private_network_access = allow_private_network_access
     # Store auth config as instance variable so ADK can populate
     # exchanged_auth_credential in-place before calling get_tools()
     self._auth_config: Optional[AuthConfig] = (
@@ -215,6 +223,7 @@ class ApplicationIntegrationToolset(BaseToolset):
           auth_credential=auth_credential,
           auth_scheme=auth_scheme,
           tool_filter=self.tool_filter,
+          allow_private_network_access=self._allow_private_network_access,
       )
       return
 
@@ -228,7 +237,10 @@ class ApplicationIntegrationToolset(BaseToolset):
         entity = getattr(open_api_operation.operation, "x-entity")
       elif hasattr(open_api_operation.operation, "x-action"):
         action = getattr(open_api_operation.operation, "x-action")
-      rest_api_tool = RestApiTool.from_parsed_operation(open_api_operation)
+      rest_api_tool = RestApiTool.from_parsed_operation(
+          open_api_operation,
+          allow_private_network_access=self._allow_private_network_access,
+      )
       if auth_scheme:
         rest_api_tool.configure_auth_scheme(auth_scheme)
       if auth_credential:
