@@ -28,6 +28,7 @@ environment_simulation_logger = logging.getLogger(
 
 from google.adk.agents.llm_agent import LlmAgent
 from google.adk.tools.base_tool import BaseTool
+from google.adk.tools.environment_simulation.environment_simulation_config import _DEFAULT_THINKING_CONFIG
 from google.adk.tools.environment_simulation.environment_simulation_config import EnvironmentSimulationConfig
 from google.adk.tools.environment_simulation.environment_simulation_config import MockStrategy as MockStrategyEnum
 from google.adk.tools.environment_simulation.environment_simulation_config import ToolSimulationConfig
@@ -35,9 +36,11 @@ from google.adk.tools.environment_simulation.strategies import base as base_mock
 from google.adk.tools.environment_simulation.strategies import tool_spec_mock_strategy
 from google.adk.tools.environment_simulation.tool_connection_analyzer import ToolConnectionAnalyzer
 from google.adk.tools.environment_simulation.tool_connection_map import ToolConnectionMap
+from google.genai import types as genai_types
 
 from ...features import experimental
 from ...features import FeatureName
+from ...utils.model_name_utils import _with_gemini_4_thinking_level
 
 
 def _create_mock_strategy(
@@ -53,6 +56,17 @@ def _create_mock_strategy(
   raise ValueError(f"Unknown mock strategy type: {mock_strategy_type}")
 
 
+def _simulation_model_configuration(
+    config: EnvironmentSimulationConfig,
+) -> genai_types.GenerateContentConfig:
+  return _with_gemini_4_thinking_level(
+      config.simulation_model_configuration,
+      model=config.simulation_model,
+      default_thinking_config=_DEFAULT_THINKING_CONFIG,
+      thinking_level=genai_types.ThinkingLevel.MEDIUM,
+  )
+
+
 @experimental(FeatureName.ENVIRONMENT_SIMULATION)
 class EnvironmentSimulationEngine:
   """Core engine to handle the simulation logic."""
@@ -66,7 +80,7 @@ class EnvironmentSimulationEngine:
     self._tool_connection_map: Optional[ToolConnectionMap] = None
     self._analyzer = ToolConnectionAnalyzer(
         llm_name=config.simulation_model,
-        llm_config=config.simulation_model_configuration,
+        llm_config=_simulation_model_configuration(config),
     )
     self._state_store = {}
     self._random_generator = random.Random()
@@ -132,7 +146,7 @@ class EnvironmentSimulationEngine:
     mock_strategy = _create_mock_strategy(
         tool_sim_config.mock_strategy_type,
         self._config.simulation_model,
-        self._config.simulation_model_configuration,
+        _simulation_model_configuration(self._config),
     )
     return await mock_strategy.mock(
         tool,
