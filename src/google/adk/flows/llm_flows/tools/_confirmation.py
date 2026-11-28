@@ -29,6 +29,7 @@ from ....errors._stale_session_error import StaleSessionError
 from ....events._internal_metadata import INTERNAL_METADATA_PREFIX
 from ....events.event import Event
 from ....models.llm_request import LlmRequest
+from ....sessions._session_util import is_stale_conflict
 from ....sessions._session_util import rebind_session
 from ....tools.base_tool import BaseTool
 from ....tools.tool_confirmation import ToolConfirmation
@@ -378,17 +379,6 @@ def _last_user_event_index(
   return -1
 
 
-def _is_stale_conflict(error: BaseException) -> bool:
-  """Returns whether the error is (or wraps) a stale-session conflict.
-
-  Buffered services report a failed write as `SessionPersistenceError`
-  whose cause is the underlying error.
-  """
-  return isinstance(error, StaleSessionError) or isinstance(
-      error.__cause__, StaleSessionError
-  )
-
-
 async def _append_claim(
     invocation_context: InvocationContext, claim_event: Event
 ) -> None:
@@ -448,7 +438,7 @@ async def _store_confirmation_claim(
     await _append_claim(invocation_context, _claim_event(original_fc_ids))
     return original_fc_ids
   except (StaleSessionError, SessionPersistenceError) as error:
-    if not _is_stale_conflict(error):
+    if not is_stale_conflict(error):
       raise
     stale_error = error
 

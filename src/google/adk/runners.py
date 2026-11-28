@@ -41,6 +41,7 @@ from .agents.invocation_context import new_invocation_context_id
 from .agents.run_config import RunConfig
 from .artifacts.base_artifact_service import BaseArtifactService
 from .auth.credential_service.base_credential_service import BaseCredentialService
+from .errors._session_persistence_error import SessionPersistenceError
 from .errors._stale_session_error import StaleSessionError
 from .errors.session_not_found_error import SessionNotFoundError
 from .events._abort_events import _build_abort_events
@@ -56,6 +57,7 @@ from .memory.base_memory_service import BaseMemoryService
 from .platform.thread import create_thread
 from .plugins.base_plugin import BasePlugin
 from .plugins.plugin_manager import PluginManager
+from .sessions._session_util import is_stale_conflict
 from .sessions._session_util import rebind_session
 from .sessions.base_session_service import BaseSessionService
 from .sessions.base_session_service import GetSessionConfig
@@ -1582,6 +1584,14 @@ class Runner:
     overwrite the concurrent writer's update to the same key. Those keep
     the previous fail-fast behavior.
 
+    A buffering service reports a failed write as `SessionPersistenceError`
+    instead of `StaleSessionError`, and it rejects later writes on the
+    failed session object by identity. Only a persistence error caused by
+    a stale conflict is retried here; any other persistence failure
+    propagates as before. This also heals an invocation-context copy the
+    claim path rebound separately: each copy reloads and rebinds on its
+    own first stale append.
+
     The reloaded session replaces the invocation context's session:
     services that reject a failed write by session-object identity refuse
     the stale object, so refreshing it in place is not enough.
@@ -1590,7 +1600,9 @@ class Runner:
       return await self.session_service.append_event(
           session=invocation_context.session, event=event
       )
-    except StaleSessionError:
+    except (StaleSessionError, SessionPersistenceError) as error:
+      if not is_stale_conflict(error):
+        raise
       if event.actions and event.actions.state_delta:
         raise
       fresh_session = await self.session_service.get_session(
