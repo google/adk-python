@@ -12,13 +12,16 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from unittest.mock import AsyncMock
 from unittest.mock import create_autospec
 from unittest.mock import patch
 
 from google.adk.agents.llm_agent import LlmAgent
+from google.adk.errors._stale_session_error import StaleSessionError
 from google.adk.events.event import Event
 from google.adk.events.event_actions import EventActions
 from google.adk.flows.llm_flows import functions
+from google.adk.flows.llm_flows.tools._confirmation import _CONFIRMATION_CLAIM_KEY
 from google.adk.flows.llm_flows.tools._confirmation import _resolve_confirmation_targets
 from google.adk.flows.llm_flows.tools._confirmation import request_processor
 from google.adk.models.llm_request import LlmRequest
@@ -1522,3 +1525,263 @@ async def test_request_confirmation_processor_skips_events_authored_by_other_age
 
   # Current agent should skip the other agent's confirmation request without error.
   assert not events
+
+
+def _build_claimed_confirmation_events(
+    agent_name: str,
+    *,
+    duplicate_approval: bool,
+) -> list[Event]:
+  """Builds a session where another request already claimed the approval.
+
+  Reproduces the state a second replica sees when it loads the session while
+  the first replica's tool is still running: the user approved, the first
+  replica stored a claim for the confirmed call, and (when
+  ``duplicate_approval`` is set) the same confirmation arrived again as the
+  last user event, as after a client retry.
+
+  Args:
+    agent_name: Author to use for the agent-authored events.
+    duplicate_approval: Whether the confirmation is answered a second time
+      by a later user event.
+
+  Returns:
+    The session events, in order.
+  """
+  original_function_call = types.FunctionCall(
+      name=MOCK_TOOL_NAME, args={"param1": "test"}, id=MOCK_FUNCTION_CALL_ID
+  )
+  tool_confirmation_args = {
+      "originalFunctionCall": original_function_call.model_dump(
+          exclude_none=True, by_alias=True
+      ),
+      "toolConfirmation": (
+          ToolConfirmation(confirmed=False, hint="test hint").model_dump(
+              by_alias=True, exclude_none=True
+          )
+      ),
+  }
+  user_approval = Event(
+      author="user",
+      content=types.Content(
+          parts=[
+              types.Part(
+                  function_response=types.FunctionResponse(
+                      name=functions.REQUEST_CONFIRMATION_FUNCTION_CALL_NAME,
+                      id=MOCK_CONFIRMATION_FUNCTION_CALL_ID,
+                      response={
+                          "response": (
+                              ToolConfirmation(confirmed=True).model_dump_json()
+                          )
+                      },
+                  )
+              )
+          ]
+      ),
+  )
+  events = [
+      # 1. The model calls the tool.
+      Event(
+          author=agent_name,
+          content=types.Content(
+              parts=[types.Part(function_call=original_function_call)]
+          ),
+      ),
+      # 2. ADK asks the client to confirm.
+      Event(
+          author=agent_name,
+          content=types.Content(
+              parts=[
+                  types.Part(
+                      function_call=types.FunctionCall(
+                          name=functions.REQUEST_CONFIRMATION_FUNCTION_CALL_NAME,
+                          args=tool_confirmation_args,
+                          id=MOCK_CONFIRMATION_FUNCTION_CALL_ID,
+                      )
+                  )
+              ]
+          ),
+      ),
+      # 3. The user approves.
+      user_approval,
+      # 4. Another request claims the confirmed call before running it.
+      Event(
+          author=agent_name,
+          custom_metadata={_CONFIRMATION_CLAIM_KEY: [MOCK_FUNCTION_CALL_ID]},
+      ),
+  ]
+  if duplicate_approval:
+    # 5. The same confirmation arrives again, as after a client retry.
+    events.append(user_approval)
+  return events
+
+
+@pytest.mark.asyncio
+async def test_request_confirmation_processor_claim_consumes_confirmation():
+  """A claimed confirmation must not run the tool again.
+
+  A second request carrying the same confirmation loads the session while
+  the first request's tool is still running. The claim stored by the first
+  request consumes the confirmation, so the second request ends its turn
+  without re-running the tool.
+  """
+  agent = LlmAgent(
+      name="test_agent",
+      tools=[FunctionTool(mock_tool, require_confirmation=True)],
+  )
+  invocation_context = await testing_utils.create_invocation_context(
+      agent=agent
+  )
+  invocation_context.session.events.extend(
+      _build_claimed_confirmation_events(agent.name, duplicate_approval=True)
+  )
+
+  with patch(
+      "google.adk.flows.llm_flows.functions.handle_function_call_list_async"
+  ) as mock_handle_function_call_list_async:
+    events = []
+    async for event in request_processor.run_async(
+        invocation_context, LlmRequest()
+    ):
+      events.append(event)
+
+    assert not events
+    assert invocation_context.end_invocation is True
+    mock_handle_function_call_list_async.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_request_confirmation_processor_claim_in_current_turn_keeps_turn_open():
+  """A claim stored in the current turn does not end the invocation.
+
+  When the claim sits after the last user event, the tool was claimed by this
+  turn and the turn must continue (for example, so the model can answer once
+  the tool result lands), matching the existing function-response rule.
+  """
+  agent = LlmAgent(
+      name="test_agent",
+      tools=[FunctionTool(mock_tool, require_confirmation=True)],
+  )
+  invocation_context = await testing_utils.create_invocation_context(
+      agent=agent
+  )
+  invocation_context.session.events.extend(
+      _build_claimed_confirmation_events(agent.name, duplicate_approval=False)
+  )
+
+  with patch(
+      "google.adk.flows.llm_flows.functions.handle_function_call_list_async"
+  ) as mock_handle_function_call_list_async:
+    events = []
+    async for event in request_processor.run_async(
+        invocation_context, LlmRequest()
+    ):
+      events.append(event)
+
+    assert not events
+    assert invocation_context.end_invocation is False
+    mock_handle_function_call_list_async.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_request_confirmation_processor_claims_before_running_tool():
+  """The processor stores a claim before re-executing a confirmed tool."""
+  agent = LlmAgent(
+      name="test_agent",
+      tools=[FunctionTool(mock_tool, require_confirmation=True)],
+  )
+  invocation_context = await testing_utils.create_invocation_context(
+      agent=agent
+  )
+  invocation_context.session.events.extend(
+      _build_claimed_confirmation_events(agent.name, duplicate_approval=False)[
+          :3
+      ]
+  )
+
+  expected_event = Event(
+      author="agent",
+      content=types.Content(
+          parts=[
+              types.Part(
+                  function_response=types.FunctionResponse(
+                      name=MOCK_TOOL_NAME,
+                      id=MOCK_FUNCTION_CALL_ID,
+                      response={"result": "Mock tool result with test"},
+                  )
+              )
+          ]
+      ),
+  )
+
+  with patch(
+      "google.adk.flows.llm_flows.functions.handle_function_call_list_async"
+  ) as mock_handle_function_call_list_async:
+    mock_handle_function_call_list_async.return_value = expected_event
+
+    events = []
+    async for event in request_processor.run_async(
+        invocation_context, LlmRequest()
+    ):
+      events.append(event)
+
+    assert len(events) == 1
+    assert events[0] == expected_event
+    mock_handle_function_call_list_async.assert_called_once()
+
+  stored_session = await invocation_context.session_service.get_session(
+      app_name="test_app",
+      user_id="test_user",
+      session_id=invocation_context.session.id,
+  )
+  claim_events = [
+      event
+      for event in stored_session.events
+      if (event.custom_metadata or {}).get(_CONFIRMATION_CLAIM_KEY)
+  ]
+  assert len(claim_events) == 1
+  assert claim_events[0].custom_metadata[_CONFIRMATION_CLAIM_KEY] == [
+      MOCK_FUNCTION_CALL_ID
+  ]
+
+
+@pytest.mark.asyncio
+async def test_request_confirmation_processor_lost_claim_race_ends_invocation():
+  """Losing the claim race ends the turn instead of failing it.
+
+  When another request claims the confirmed calls first, this request's
+  claim append goes stale. The winning request runs the tool, so this one
+  ends its turn without running it and without raising.
+  """
+  agent = LlmAgent(
+      name="test_agent",
+      tools=[FunctionTool(mock_tool, require_confirmation=True)],
+  )
+  invocation_context = await testing_utils.create_invocation_context(
+      agent=agent
+  )
+  invocation_context.session.events.extend(
+      _build_claimed_confirmation_events(agent.name, duplicate_approval=False)[
+          :3
+      ]
+  )
+
+  with (
+      patch.object(
+          invocation_context.session_service,
+          "append_event",
+          AsyncMock(side_effect=StaleSessionError("stale")),
+      ),
+      patch(
+          "google.adk.flows.llm_flows.functions.handle_function_call_list_async"
+      ) as mock_handle_function_call_list_async,
+  ):
+    events = []
+    async for event in request_processor.run_async(
+        invocation_context, LlmRequest()
+    ):
+      events.append(event)
+
+    assert not events
+    assert invocation_context.end_invocation is True
+    mock_handle_function_call_list_async.assert_not_called()
