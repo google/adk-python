@@ -296,6 +296,55 @@ def test_a_key_another_state_reassigned_is_not_recorded_by_the_reader():
   assert not reader_delta
 
 
+def test_a_replaced_container_is_tracked_against_its_new_value():
+  """A reload that replaces a container does not drop later mutations.
+
+  The reader read items=[1] before the stored value was replaced with
+  [1, 2] (for example, a session reload refreshed it). Mutating the
+  replacement afterwards must record the refreshed value with the
+  mutation, not silently drop it.
+  """
+  state, value, delta = _state_with(items=[1])
+
+  assert state['items'] == [1]
+  value['items'] = [1, 2]
+
+  assert state['items'] == [1, 2]
+  state['items'].append(3)
+
+  assert state.has_delta()
+  assert delta == {'items': [1, 2, 3]}
+
+
+def test_a_replaced_container_records_nothing_without_a_mutation():
+  """Rebasing onto a replacement does not record the replacement itself."""
+  state, value, delta = _state_with(items=[1])
+
+  assert state['items'] == [1]
+  value['items'] = [1, 2]
+
+  assert state['items'] == [1, 2]
+  assert not state.has_delta()
+  assert not delta
+
+
+def test_a_pending_nested_write_survives_a_replacement():
+  """A mutation made before the replacement is not lost by it.
+
+  The reader appended to items=[1] before the stored value was replaced
+  with [1, 2]. The pending write wins over the replacement: later reads
+  keep the mutated container and the delta carries it.
+  """
+  state, value, delta = _state_with(items=[1])
+
+  assert state['items'] == [1]
+  state['items'].append(3)
+  value['items'] = [1, 2]
+
+  assert state['items'] == [1, 3]
+  assert delta == {'items': [1, 3]}
+
+
 class _UserProfileSchema(BaseModel):
   user_id: str
   profile: dict[str, Any]
