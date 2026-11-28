@@ -23,6 +23,8 @@ from __future__ import annotations
 import asyncio
 from typing import Any
 from typing import AsyncGenerator
+from unittest.mock import AsyncMock
+from unittest.mock import patch
 
 from google.adk.agents.callback_context import CallbackContext
 from google.adk.agents.context import Context
@@ -30,10 +32,13 @@ from google.adk.agents.invocation_context import InvocationContext
 from google.adk.agents.llm_agent import LlmAgent
 from google.adk.agents.run_config import RunConfig
 from google.adk.apps.app import App
+from google.adk.errors._stale_session_error import StaleSessionError
 from google.adk.events.event import Event
+from google.adk.events.event_actions import EventActions
 from google.adk.plugins.base_plugin import BasePlugin
 from google.adk.runners import Runner
 from google.adk.sessions.in_memory_session_service import InMemorySessionService
+from google.adk.sessions.session import Session
 from google.adk.workflow import node
 from google.adk.workflow._base_node import BaseNode
 from google.adk.workflow._base_node import START
@@ -41,6 +46,8 @@ from google.adk.workflow._errors import DynamicNodeFailError
 from google.adk.workflow._workflow import Workflow
 from google.genai import types
 import pytest
+
+from .. import testing_utils
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -1589,3 +1596,141 @@ async def test_direct_sub_agent_resumption_with_name_collision_resolves_correctl
 
   outputs = [e.output for e in events if e.output is not None]
   assert 'ok' in outputs
+
+
+@pytest.mark.asyncio
+async def test_append_event_with_reload_retry_retries_stateless_event():
+  """A stale append of an event without a state delta is retried once."""
+  agent = LlmAgent(name='test_agent')
+  invocation_context = await testing_utils.create_invocation_context(
+      agent=agent
+  )
+  runner = Runner(
+      app_name='test_app',
+      agent=agent,
+      session_service=invocation_context.session_service,
+  )
+  service = invocation_context.session_service
+  real_append = service.append_event
+  calls = []
+
+  async def _append_once(session, event):
+    calls.append(event)
+    if len(calls) == 1:
+      raise StaleSessionError('stale')
+    return await real_append(session, event)
+
+  event = Event(
+      author='agent',
+      content=types.Content(parts=[types.Part(text='done')]),
+  )
+  with patch.object(
+      service, 'append_event', AsyncMock(side_effect=_append_once)
+  ):
+    result = await runner._append_event_with_reload_retry(
+        event=event, invocation_context=invocation_context
+    )
+
+  assert result is event
+  assert len(calls) == 2
+  stored_session = await service.get_session(
+      app_name='test_app',
+      user_id='test_user',
+      session_id=invocation_context.session.id,
+  )
+  assert event in stored_session.events
+
+
+@pytest.mark.asyncio
+async def test_append_event_with_reload_retry_rejects_state_delta_event():
+  """A stale append of an event with a state delta is not retried.
+
+  The delta was computed from the stale snapshot, so appending it after a
+  reload would overwrite the concurrent writer's update to the same key.
+  """
+  agent = LlmAgent(name='test_agent')
+  invocation_context = await testing_utils.create_invocation_context(
+      agent=agent
+  )
+  runner = Runner(
+      app_name='test_app',
+      agent=agent,
+      session_service=invocation_context.session_service,
+  )
+  service = invocation_context.session_service
+
+  event = Event(
+      author='agent',
+      content=types.Content(parts=[types.Part(text='done')]),
+      actions=EventActions(state_delta={'balance': 9}),
+  )
+  with (
+      patch.object(
+          service,
+          'append_event',
+          AsyncMock(side_effect=StaleSessionError('stale')),
+      ),
+      patch.object(service, 'get_session', AsyncMock()) as mock_get_session,
+  ):
+    with pytest.raises(StaleSessionError):
+      await runner._append_event_with_reload_retry(
+          event=event, invocation_context=invocation_context
+      )
+
+  mock_get_session.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_append_event_with_reload_retry_preserves_temp_state():
+  """A reload keeps invocation-local temp state and container identity."""
+  agent = LlmAgent(name='test_agent')
+  invocation_context = await testing_utils.create_invocation_context(
+      agent=agent
+  )
+  runner = Runner(
+      app_name='test_app',
+      agent=agent,
+      session_service=invocation_context.session_service,
+  )
+  service = invocation_context.session_service
+  session = invocation_context.session
+  session.state.update({'temp:needed': 'x', 'keep': 1})
+  original_state = session.state
+  original_events = session.events
+
+  real_append = service.append_event
+  calls = []
+
+  async def _append_once(session, event):
+    calls.append(event)
+    if len(calls) == 1:
+      raise StaleSessionError('stale')
+    return await real_append(session, event)
+
+  fresh_session = Session(
+      app_name='test_app',
+      user_id='test_user',
+      id=session.id,
+      state={'keep': 2, 'new': 3},
+      events=[],
+      last_update_time=session.last_update_time,
+  )
+  event = Event(
+      author='agent',
+      content=types.Content(parts=[types.Part(text='done')]),
+  )
+  with (
+      patch.object(
+          service, 'append_event', AsyncMock(side_effect=_append_once)
+      ),
+      patch.object(
+          service, 'get_session', AsyncMock(return_value=fresh_session)
+      ),
+  ):
+    await runner._append_event_with_reload_retry(
+        event=event, invocation_context=invocation_context
+    )
+
+  assert session.state is original_state
+  assert session.events is original_events
+  assert session.state == {'temp:needed': 'x', 'keep': 2, 'new': 3}

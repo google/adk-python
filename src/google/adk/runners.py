@@ -56,6 +56,7 @@ from .memory.base_memory_service import BaseMemoryService
 from .platform.thread import create_thread
 from .plugins.base_plugin import BasePlugin
 from .plugins.plugin_manager import PluginManager
+from .sessions._session_util import refresh_session_in_place
 from .sessions.base_session_service import BaseSessionService
 from .sessions.base_session_service import GetSessionConfig
 from .sessions.session import Session
@@ -1580,12 +1581,19 @@ class Runner:
     reload the session and retry the append once; the event is still
     appended after the concurrent events, in storage order. If the session
     is gone, or the retry also goes stale, the error propagates as before.
+
+    Events carrying a state delta are never retried: the delta was computed
+    from the stale snapshot, so appending it after the reload would
+    overwrite the concurrent writer's update to the same key. Those keep
+    the previous fail-fast behavior.
     """
     try:
       return await self.session_service.append_event(
           session=invocation_context.session, event=event
       )
     except StaleSessionError:
+      if event.actions and event.actions.state_delta:
+        raise
       fresh_session = await self.session_service.get_session(
           app_name=invocation_context.session.app_name,
           user_id=invocation_context.session.user_id,
@@ -1593,13 +1601,9 @@ class Runner:
       )
       if fresh_session is None:
         raise
-      session = invocation_context.session
-      session.events = fresh_session.events
-      session.state = fresh_session.state
-      session.last_update_time = fresh_session.last_update_time
-      session._storage_update_marker = fresh_session._storage_update_marker
+      refresh_session_in_place(invocation_context.session, fresh_session)
       return await self.session_service.append_event(
-          session=session, event=event
+          session=invocation_context.session, event=event
       )
 
   async def _exec_with_plugin(
