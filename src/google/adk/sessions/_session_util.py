@@ -39,28 +39,30 @@ M = TypeVar("M", bound=BaseModel)
 _reported_lossy_storage: set[str] = set()
 
 
-def refresh_session_in_place(session: Session, fresh_session: Session) -> None:
-  """Refreshes an in-memory session from a freshly loaded copy, in place.
+def rebind_session(session: Session, fresh_session: Session) -> Session:
+  """Returns the freshly loaded session with temp state carried over.
 
-  The events list and state dictionary objects are kept, so code holding
-  references to them observes the refresh. Invocation-local temporary state
-  (``temp:`` keys, never persisted) is preserved.
+  Use the returned object for later appends. Services that reject a failed
+  write by session-object identity (for example, a buffering service whose
+  queued write went stale) refuse the stale object, so refreshing it in
+  place is not enough. All reads of the current session go through the
+  invocation context, so rebinding it there is sufficient. Invocation-local
+  temporary state (``temp:`` keys, never persisted) is copied onto the
+  fresh session; everything else comes from storage.
 
   Args:
-    session: The stale in-memory session to refresh.
-    fresh_session: The freshly loaded session to copy from.
+    session: The stale in-memory session to replace.
+    fresh_session: The freshly loaded session to use instead.
+
+  Returns:
+    The fresh session, with temporary state carried over.
   """
-  temp_state = {
+  fresh_session.state.update({
       key: value
       for key, value in session.state.items()
       if key.startswith(State.TEMP_PREFIX)
-  }
-  session.events[:] = fresh_session.events
-  session.state.clear()
-  session.state.update(fresh_session.state)
-  session.state.update(temp_state)
-  session.last_update_time = fresh_session.last_update_time
-  session._storage_update_marker = fresh_session._storage_update_marker
+  })
+  return fresh_session
 
 
 def decode_model(data: object | None, model_cls: type[M]) -> M | None:

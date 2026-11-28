@@ -56,7 +56,7 @@ from .memory.base_memory_service import BaseMemoryService
 from .platform.thread import create_thread
 from .plugins.base_plugin import BasePlugin
 from .plugins.plugin_manager import PluginManager
-from .sessions._session_util import refresh_session_in_place
+from .sessions._session_util import rebind_session
 from .sessions.base_session_service import BaseSessionService
 from .sessions.base_session_service import GetSessionConfig
 from .sessions.session import Session
@@ -1586,6 +1586,10 @@ class Runner:
     from the stale snapshot, so appending it after the reload would
     overwrite the concurrent writer's update to the same key. Those keep
     the previous fail-fast behavior.
+
+    The reloaded session replaces the invocation context's session:
+    services that reject a failed write by session-object identity refuse
+    the stale object, so refreshing it in place is not enough.
     """
     try:
       return await self.session_service.append_event(
@@ -1601,7 +1605,9 @@ class Runner:
       )
       if fresh_session is None:
         raise
-      refresh_session_in_place(invocation_context.session, fresh_session)
+      invocation_context.session = rebind_session(
+          invocation_context.session, fresh_session
+      )
       return await self.session_service.append_event(
           session=invocation_context.session, event=event
       )
