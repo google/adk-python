@@ -14488,221 +14488,159 @@ class TestParseToolCallArguments:
     assert "Repaired" not in caplog.text
 
 
+_ENUM_OUTPUT_SCHEMA = {"type": "string", "enum": ["yes", "no"]}
+_ARRAY_OUTPUT_SCHEMA = {"type": "array", "items": {"type": "integer"}}
+_MAP_OUTPUT_SCHEMA = {
+    "type": "object",
+    "additionalProperties": {"type": "integer"},
+}
+
+
 @pytest.mark.parametrize("model", ["openai/gpt-4o", "gemini/gemini-2.5-flash"])
 @pytest.mark.parametrize(
-    "schema, expected",
+    "schema,expected",
     [
         (
             list[_StructuredOutput],
             {"type": "array", "items": {"$ref": "#/$defs/_StructuredOutput"}},
         ),
         (int, {"type": "integer"}),
-        (
-            dict[str, int],
-            {"type": "object", "additionalProperties": {"type": "integer"}},
-        ),
-        (Literal["yes", "no"], {"type": "string", "enum": ["yes", "no"]}),
-        (
-            {"type": "array", "items": {"type": "integer"}},
-            {"type": "array", "items": {"type": "integer"}},
-        ),
+        (dict[str, int], _MAP_OUTPUT_SCHEMA),
+        (Literal["yes", "no"], _ENUM_OUTPUT_SCHEMA),
+        (_ARRAY_OUTPUT_SCHEMA, _ARRAY_OUTPUT_SCHEMA),
+        (_MAP_OUTPUT_SCHEMA, _MAP_OUTPUT_SCHEMA),
+        (Annotated[_StructuredOutput, Field(description="d")], None),
     ],
 )
-def test_non_basemodel_output_schema_response_format(
-    schema, expected, model, caplog
-):
-  """All supported output types reach LiteLLM, with object roots for strict mode."""
-  formatted = _to_litellm_response_format(schema, model=model)
-
-  if schema == dict[str, int] and not model.startswith("gemini/"):
-    assert formatted is None
-    assert "Unsupported response_schema type" in caplog.text
+def test_output_schema_format(schema, expected, model, caplog):
+  gemini = model.startswith("gemini/")
+  formatted = _to_litellm_response_format(schema, model)
+  if expected and "additionalProperties" in expected and not gemini:
+    assert (
+        formatted is None and "Unsupported response_schema type" in caplog.text
+    )
     return
-  if model.startswith("gemini/"):
-    assert formatted["type"] == "json_object"
-    actual = dict(formatted["response_schema"])
-  else:
-    assert formatted["type"] == "json_schema"
+  assert formatted["type"] == ("json_object" if gemini else "json_schema")
+  if not gemini:
     assert formatted["json_schema"]["strict"] is True
-    actual = dict(formatted["json_schema"]["schema"])
-  defs = actual.pop("$defs", None)
-  if schema == list[_StructuredOutput]:
-    assert "_StructuredOutput" in defs
-  if not model.startswith("gemini/") and expected["type"] != "object":
-    assert actual == {
-        "type": "object",
-        "properties": {"response": expected},
-        "required": ["response"],
-        "additionalProperties": False,
-    }
+  actual = dict(
+      formatted["response_schema"]
+      if gemini
+      else formatted["json_schema"]["schema"]
+  )
+  defs = actual.pop("$defs", {})
+  if expected is None:
+    assert "value" in defs["_StructuredOutput"]["properties"]
+    assert actual["description"] == "d"
+    if gemini:
+      assert actual["$ref"] == "#/$defs/_StructuredOutput"
+    else:
+      assert actual["type"] == "object" and "$ref" not in actual
+      assert actual["properties"] == defs["_StructuredOutput"]["properties"]
+      assert actual["required"] == ["value"]
   else:
-    assert actual == expected
+    if schema == list[_StructuredOutput]:
+      assert "_StructuredOutput" in defs
+    assert actual == (
+        expected
+        if gemini
+        else {
+            "type": "object",
+            "properties": {"response": expected},
+            "required": ["response"],
+            "additionalProperties": False,
+        }
+    )
 
 
 @pytest.mark.parametrize("model", ["openai/gpt-4o", "gemini/gemini-2.5-flash"])
 @pytest.mark.parametrize("stream", [False, True])
 @pytest.mark.parametrize(
-    "schema, wire_text, expected",
-    [
-        (int, '{"response": 7}', "7"),
-        (int, '{"response": 0}', "0"),
-        (
-            list[_StructuredOutput],
-            '{"response": [{"value": 2}]}',
-            '[{"value": 2}]',
-        ),
-        (Literal["yes", "no"], '{"response": "yes"}', '"yes"'),
-        (
-            {"type": "array", "items": {"type": "integer"}},
-            '{"response": []}',
-            "[]",
-        ),
-        (_StructuredOutput, '{"value": 7}', '{"value": 7}'),
-        (
-            {"type": "object", "properties": {"response": {"type": "integer"}}},
-            '{"response": 7}',
-            '{"response": 7}',
-        ),
-        (dict[str, int], '{"response": 7}', '{"response": 7}'),
-        (int, '{"response":', '{"response":'),
-        (int, '{"other": 7}', '{"other": 7}'),
-    ],
+    "case",
+    "integer zero list literal array model object map malformed missing "
+    "fallback precedence basemodel override unicode unicode-malformed".split(),
 )
-async def test_non_basemodel_output_schema_reply(
-    model,
-    schema,
-    wire_text,
-    expected,
-    stream,
-    mock_acompletion,
-    mock_completion,
-    lite_llm_instance,
+async def test_output_schema_reply(
+    case, model, stream, mock_client, mock_acompletion, mock_completion
 ):
-  """Only wrapped complete replies are unwrapped; partials stay on the wire format."""
+  class ResponseModel(BaseModel):
+    response: int
+
+  schema, wire, expected = {
+      "integer": (int, '{"response": 7}', "7"),
+      "zero": (int, '{"response": 0}', "0"),
+      "list": (
+          list[_StructuredOutput],
+          '{"response": [{"value": 2}]}',
+          '[{"value": 2}]',
+      ),
+      "literal": (Literal["yes", "no"], '{"response": "yes"}', '"yes"'),
+      "array": (_ARRAY_OUTPUT_SCHEMA, '{"response": []}', "[]"),
+      "model": (_StructuredOutput, '{"value": 7}', '{"value": 7}'),
+      "object": (
+          {"type": "object", "properties": {"response": {"type": "integer"}}},
+          '{"response": 7}',
+          '{"response": 7}',
+      ),
+      "map": (dict[str, int], '{"response": 7}', '{"response": 7}'),
+      "malformed": (int, '{"response":', '{"response":'),
+      "missing": (int, '{"other": 7}', '{"other": 7}'),
+      "fallback": (_ENUM_OUTPUT_SCHEMA, '{"response": "yes"}', '"yes"'),
+      "precedence": (_StructuredOutput, '{"value": 7}', '{"value": 7}'),
+      "basemodel": (ResponseModel, '{"response": 7}', '{"response": 7}'),
+      "override": (int, '{"response": 7}', '{"response": 7}'),
+      "unicode": (str, '{"response": "héllo"}', '"héllo"'),
+      "unicode-malformed": (str, '{"response": "héllo', '{"response": "héllo'),
+  }[case]
   request = LlmRequest(model=model)
   request.set_output_schema(schema)
-  fragments = [wire_text[:5], wire_text[5:]]
+  if case in ("fallback", "precedence"):
+    request.config.response_json_schema = _ENUM_OUTPUT_SCHEMA
+    request.config.response_schema = schema if case == "precedence" else None
+    if case == "fallback" and model.startswith("gemini/"):
+      wire = expected
+  caller_format = {"type": "json_object"}
+  llm = LiteLlm(
+      model=model,
+      llm_client=mock_client,
+      **({"response_format": caller_format} if case == "override" else {}),
+  )
+  thoughts = case.startswith("unicode")
+  fragments = [wire[:3], wire[3:]]
   if stream:
-    mock_completion.return_value = iter(_text_stream_chunks(fragments))
-  else:
-    mock_acompletion.return_value = ModelResponse(
-        choices=[
-            Choices(
-                message=ChatCompletionAssistantMessage(
-                    role="assistant", content=wire_text
-                )
-            )
-        ]
+    deltas = [{"reasoning_content": "thinking..."}] if thoughts else []
+    mock_completion.return_value = iter(
+        _reasoning_stream_chunks(deltas + [{"content": t} for t in fragments])
     )
-
+  else:
+    message = ChatCompletionAssistantMessage(
+        role="assistant",
+        content=wire,
+        **({"reasoning_content": "thinking..."} if thoughts else {}),
+    )
+    mock_acompletion.return_value = ModelResponse(
+        choices=[Choices(message=message)]
+    )
   responses = [
-      r
-      async for r in lite_llm_instance.generate_content_async(
-          request, stream=stream
-      )
+      r async for r in llm.generate_content_async(request, stream=stream)
   ]
-
-  if model.startswith("gemini/"):
-    expected = wire_text
-  assert responses[-1].content.parts[0].text == expected
-  if stream:
+  call = mock_completion.call_args if stream else mock_acompletion.call_args
+  assert call.kwargs["response_format"] == (
+      caller_format
+      if case == "override"
+      else _to_litellm_response_format(schema, model)
+  )
+  parts = responses[-1].content.parts
+  assert parts[-1].text == (wire if model.startswith("gemini/") else expected)
+  if thoughts:
+    assert (
+        len(parts) == 2 and parts[0].thought and parts[0].text == "thinking..."
+    )
+    assert not parts[1].thought
+  elif stream:
     assert [
         r.content.parts[0].text for r in responses if r.partial
     ] == fragments
-
-
-@pytest.mark.parametrize("model", ["openai/gpt-4o", "gemini/gemini-2.5-flash"])
-def test_annotated_output_schema_response_format(model):
-  """Annotated model aliases convert without invoking model_dump."""
-  schema = Annotated[_StructuredOutput, Field(description="d")]
-
-  formatted = _to_litellm_response_format(schema, model)
-
-  actual = (
-      formatted["response_schema"]
-      if model.startswith("gemini/")
-      else formatted["json_schema"]["schema"]
-  )
-  assert "value" in actual["$defs"]["_StructuredOutput"]["properties"]
-  if model.startswith("gemini/"):
-    assert actual["description"] == "d"
-    assert actual["$ref"] == "#/$defs/_StructuredOutput"
-  else:
-    assert actual["type"] == "object"
-    assert actual["description"] == "d"
-    assert (
-        actual["properties"]
-        == actual["$defs"]["_StructuredOutput"]["properties"]
-    )
-    assert actual["required"] == ["value"]
-    assert "$ref" not in actual
-
-
-@pytest.mark.parametrize("model", ["openai/gpt-4o", "gemini/gemini-2.5-flash"])
-def test_map_json_schema_response_format(model, caplog):
-  """Strict targets skip map roots while Gemini retains the schema."""
-  schema = {"type": "object", "additionalProperties": {"type": "integer"}}
-
-  formatted = _to_litellm_response_format(schema, model)
-
-  if model.startswith("gemini/"):
-    assert formatted == {"type": "json_object", "response_schema": schema}
-  else:
-    assert formatted is None
-    assert "Unsupported response_schema type" in caplog.text
-
-
-@pytest.mark.parametrize("stream", [False, True])
-@pytest.mark.parametrize("model", ["openai/gpt-4o", "gemini/gemini-2.5-flash"])
-@pytest.mark.parametrize("prefer_response_schema", [False, True])
-async def test_response_json_schema_fallback(
-    stream,
-    model,
-    prefer_response_schema,
-    mock_acompletion,
-    mock_completion,
-    lite_llm_instance,
-):
-  """JSON-schema-only requests use the provider format and unwrap when nested."""
-  schema = {"type": "string", "enum": ["yes", "no"]}
-  config = types.GenerateContentConfig(response_json_schema=schema)
-  if prefer_response_schema:
-    config.response_schema = _StructuredOutput
-  request = LlmRequest(model=model, config=config)
-  wire_text = (
-      '{"value": 7}'
-      if prefer_response_schema
-      else '"yes"'
-      if model.startswith("gemini/")
-      else '{"response": "yes"}'
-  )
-  if stream:
-    mock_completion.return_value = iter(_text_stream_chunks([wire_text]))
-  else:
-    mock_acompletion.return_value = ModelResponse(
-        choices=[
-            Choices(
-                message=ChatCompletionAssistantMessage(
-                    role="assistant", content=wire_text
-                )
-            )
-        ]
-    )
-
-  responses = [
-      r
-      async for r in lite_llm_instance.generate_content_async(
-          request, stream=stream
-      )
-  ]
-
-  call = mock_completion.call_args if stream else mock_acompletion.call_args
-  formatted = call.kwargs["response_format"]
-  expected_schema = _StructuredOutput if prefer_response_schema else schema
-  assert formatted == _to_litellm_response_format(expected_schema, model)
-  assert responses[-1].content.parts[0].text == (
-      '{"value": 7}' if prefer_response_schema else '"yes"'
-  )
 
 
 @pytest.mark.parametrize("model", ["openai/gpt-4o", "gemini/gemini-2.5-flash"])
@@ -14718,106 +14656,9 @@ async def test_response_json_schema_fallback(
 def test_unsupported_output_schema_warns_and_skips_format(
     schema, model, caplog
 ):
-  """Unsupported schema conversion errors preserve the unconstrained fallback."""
   assert _to_litellm_response_format(schema, model) is None
   assert _prepare_litellm_response_format(schema, model) == (None, False)
   assert "Unsupported response_schema type" in caplog.text
-
-
-@pytest.mark.parametrize("stream", [False, True])
-@pytest.mark.parametrize("guard", ["basemodel", "override"])
-async def test_structured_output_unwrap_guards(
-    stream, guard, mock_client, mock_acompletion, mock_completion
-):
-  """Only replies produced under the adapter's own wrapper are unwrapped."""
-
-  class ResponseModel(BaseModel):
-    response: int
-
-  wire_text = '{"response": 7}'
-  request = LlmRequest()
-  request.set_output_schema(ResponseModel if guard == "basemodel" else int)
-  caller_format = {"type": "json_object"}
-  model = LiteLlm(
-      model="openai/gpt-4o",
-      llm_client=mock_client,
-      **({"response_format": caller_format} if guard == "override" else {}),
-  )
-  if stream:
-    mock_completion.return_value = iter(_text_stream_chunks([wire_text]))
-  else:
-    mock_acompletion.return_value = ModelResponse(
-        choices=[
-            Choices(
-                message=ChatCompletionAssistantMessage(
-                    role="assistant", content=wire_text
-                )
-            )
-        ]
-    )
-
-  responses = [
-      r async for r in model.generate_content_async(request, stream=stream)
-  ]
-
-  assert responses[-1].content.parts[0].text == wire_text
-  if guard == "override":
-    call = mock_completion.call_args if stream else mock_acompletion.call_args
-    assert call.kwargs["response_format"] == caller_format
-
-
-@pytest.mark.parametrize("stream", [False, True])
-@pytest.mark.parametrize(
-    "wire_text, expected",
-    [
-        ('{"response": "héllo"}', '"héllo"'),
-        ('{"response": "héllo', '{"response": "héllo'),
-    ],
-)
-async def test_wrapped_reply_preserves_thoughts_and_unicode(
-    stream,
-    wire_text,
-    expected,
-    mock_acompletion,
-    mock_completion,
-    lite_llm_instance,
-):
-  """Unwrapping preserves thought parts, Unicode, and malformed JSON text."""
-  request = LlmRequest()
-  request.set_output_schema(str)
-  if stream:
-    mock_completion.return_value = iter(
-        _reasoning_stream_chunks([
-            {"reasoning_content": "thinking..."},
-            {"content": wire_text},
-        ])
-    )
-  else:
-    mock_acompletion.return_value = ModelResponse(
-        choices=[
-            Choices(
-                message=ChatCompletionAssistantMessage(
-                    role="assistant",
-                    content=wire_text,
-                    reasoning_content="thinking...",
-                )
-            )
-        ]
-    )
-
-  responses = [
-      r
-      async for r in lite_llm_instance.generate_content_async(
-          request, stream=stream
-      )
-  ]
-
-  parts = responses[-1].content.parts
-  assert len(parts) == 2
-  assert parts[0].thought is True
-  assert parts[0].text == "thinking..."
-  assert not parts[1].thought
-  assert parts[1].text == expected
 
 
 def test_append_fallback_user_content_skips_transient_content():

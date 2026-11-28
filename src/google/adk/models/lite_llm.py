@@ -3935,6 +3935,24 @@ def _stamp_finish_reason(
 _OUTPUT_SCHEMA_VALUE_KEY = "response"
 
 
+def _to_litellm_response_format(
+    response_schema: types.SchemaUnion,
+    model: str,
+) -> dict[str, Any] | None:
+  """Converts ADK response schema objects into LiteLLM-compatible payloads.
+
+  Args:
+    response_schema: The response schema to convert.
+    model: The model string to determine the appropriate format. Gemini models
+      use 'response_schema' key, while OpenAI-compatible models use
+      'json_schema' key.
+
+  Returns:
+    A dictionary with the appropriate response format for LiteLLM.
+  """
+  return _prepare_litellm_response_format(response_schema, model)[0]
+
+
 def _get_litellm_output_schema(
     response_schema: types.SchemaUnion,
 ) -> tuple[dict[str, Any], str]:
@@ -3984,24 +4002,6 @@ def _get_litellm_output_schema(
   return schema_dict, schema_name
 
 
-def _to_litellm_response_format(
-    response_schema: types.SchemaUnion,
-    model: str,
-) -> dict[str, Any] | None:
-  """Converts ADK response schema objects into LiteLLM-compatible payloads.
-
-  Args:
-    response_schema: The response schema to convert.
-    model: The model string to determine the appropriate format. Gemini models
-      use 'response_schema' key, while OpenAI-compatible models use
-      'json_schema' key.
-
-  Returns:
-    A dictionary with the appropriate response format for LiteLLM.
-  """
-  return _prepare_litellm_response_format(response_schema, model)[0]
-
-
 def _prepare_litellm_response_format(
     response_schema: types.SchemaUnion,
     model: str,
@@ -4028,9 +4028,7 @@ def _prepare_litellm_response_format(
         "response_schema": schema_dict,
     }, False
 
-  # OpenAI strict output requires an object root. Keep references relative to
-  # the document root when nesting arrays or scalars. Inline root references
-  # before deciding whether the output needs wrapping.
+  # Strict output needs an object root, with references kept at document root.
   lowercase_schema_types(schema_dict)
   enforce_strict_openai_schema(schema_dict)
   if (
@@ -5412,7 +5410,6 @@ class LiteLlm(BaseLlm):
           elif isinstance(chunk, TextChunk):
             if chunk.text:
               text_parts.append(chunk.text)
-            # Partial text is raw wrapped JSON; only the final aggregate is unwrapped.
             yield _message_to_generate_content_response(
                 ChatCompletionAssistantMessage(
                     role="assistant",
