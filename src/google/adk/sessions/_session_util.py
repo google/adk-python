@@ -65,16 +65,19 @@ def rebind_session(session: Session, fresh_session: Session) -> Session:
   freshly loaded values, so code that already holds a view of them (for
   example, a node Context whose State was built from the stale state
   dictionary) observes the reload instead of reading pre-conflict values
-  and computing a later update from them. The stale object itself stays
-  unusable for appends: its storage marker is untouched, so a later
-  append with it still fails the revision check.
+  and computing a later update from them. The fresh session is then
+  bound to that same state dictionary object, so a later reload
+  refreshes the dictionary every surviving view observes, instead of
+  leaving those views detached on an earlier copy. The stale object
+  itself stays unusable for appends: its storage marker is untouched,
+  so a later append with it still fails the revision check.
 
   Args:
     session: The stale in-memory session to replace.
     fresh_session: The freshly loaded session to use instead.
 
   Returns:
-    The fresh session, with temporary state carried over.
+    The fresh session, sharing the refreshed state dictionary.
   """
   temp_state = {
       key: value
@@ -85,7 +88,7 @@ def rebind_session(session: Session, fresh_session: Session) -> Session:
   session.state.clear()
   session.state.update(fresh_session.state)
   session.state.update(temp_state)
-  fresh_session.state.update(temp_state)
+  fresh_session.state = session.state
   return fresh_session
 
 

@@ -1887,3 +1887,100 @@ async def test_append_event_with_reload_retry_existing_context_tracks_refreshed_
       session_id=session.id,
   )
   assert stored_session.state['items'] == [1, 2, 3]
+
+
+@pytest.mark.asyncio
+async def test_append_event_with_reload_retry_two_reloads_keep_context_connected():
+  """A Context spanning two reloads still reads the latest state.
+
+  The first reload rebinds the invocation context to a fresh session;
+  the second reload must refresh the same state dictionary the Context
+  observes. Otherwise a later nested mutation is computed from the first
+  refreshed value and overwrites the second concurrent update.
+  """
+  agent = LlmAgent(name='test_agent')
+  invocation_context = await testing_utils.create_invocation_context(
+      agent=agent
+  )
+  runner = Runner(
+      app_name='test_app',
+      agent=agent,
+      session_service=invocation_context.session_service,
+  )
+  service = invocation_context.session_service
+  session = invocation_context.session
+  session.state['items'] = [1]
+  context = Context(invocation_context=invocation_context)
+  assert context.state['items'] == [1]
+
+  real_append = service.append_event
+  calls = []
+  get_calls = []
+
+  async def _append_stale_on_first_attempt(session, event):
+    calls.append(event)
+    if len(calls) % 2 == 1:
+      raise StaleSessionError('stale')
+    return await real_append(session, event)
+
+  fresh_sessions = [
+      Session(
+          app_name='test_app',
+          user_id='test_user',
+          id=session.id,
+          state={'items': [1, 2]},
+          events=[],
+          last_update_time=session.last_update_time,
+      ),
+      Session(
+          app_name='test_app',
+          user_id='test_user',
+          id=session.id,
+          state={'items': [1, 2, 3]},
+          events=[],
+          last_update_time=session.last_update_time,
+      ),
+  ]
+
+  async def _get_session(**kwargs):
+    get_calls.append(kwargs)
+    return fresh_sessions[len(get_calls) - 1]
+
+  event = Event(
+      author='agent',
+      content=types.Content(parts=[types.Part(text='done')]),
+  )
+  with (
+      patch.object(
+          service,
+          'append_event',
+          AsyncMock(side_effect=_append_stale_on_first_attempt),
+      ),
+      patch.object(service, 'get_session', AsyncMock(side_effect=_get_session)),
+  ):
+    await runner._append_event_with_reload_retry(
+        event=event, invocation_context=invocation_context
+    )
+    await runner._append_event_with_reload_retry(
+        event=event, invocation_context=invocation_context
+    )
+
+  assert invocation_context.session.state['items'] == [1, 2, 3]
+  assert context.state['items'] == [1, 2, 3]
+  context.state['items'].append(4)
+  assert context.actions.state_delta == {'items': [1, 2, 3, 4]}
+
+  await service.append_event(
+      invocation_context.session,
+      Event(
+          author='agent',
+          content=types.Content(parts=[types.Part(text='done')]),
+          actions=EventActions(state_delta=dict(context.actions.state_delta)),
+      ),
+  )
+  stored_session = await service.get_session(
+      app_name='test_app',
+      user_id='test_user',
+      session_id=session.id,
+  )
+  assert stored_session.state['items'] == [1, 2, 3, 4]
