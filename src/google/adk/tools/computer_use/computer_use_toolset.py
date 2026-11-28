@@ -51,15 +51,9 @@ from .base_computer import BaseComputer
 from .base_computer import ComputerState
 from .computer_use_tool import ComputerUseTool
 
-# urllib's registered authority-based protocols plus common secure/network
-# variants. Unknown schemes may be browser-internal; withhold without latching.
-_NETWORK_URL_SCHEMES = (frozenset(uses_netloc) - {"", "file"}) | {
-    "ftps",
-    "smb",
-    "ldap",
-    "ldaps",
-    "ssh",
-}
+_NETWORK_URL_SCHEMES = (
+    frozenset(uses_netloc) | {"ftps", "smb", "ldap", "ldaps", "ssh"}
+) - {"", "file"}
 
 # Methods that should be excluded when creating tools from BaseComputer methods
 EXCLUDED_METHODS = {
@@ -482,8 +476,6 @@ class ComputerUseToolset(BaseToolset):
           result = await method(*args, tool_context=tool_context, **kwargs)
         else:
           result = await method(*args, **kwargs)
-        # Redirects and document-driven navigation can finish during any
-        # action, including wait/current_state. Check before returning pixels.
         if isinstance(result, ComputerState):
           return await self._validate_computer_state(result)
         return result
@@ -519,17 +511,6 @@ class ComputerUseToolset(BaseToolset):
 
     return wrapper
 
-  async def _validate_url(self, url: str) -> None:
-    """Applies the same URL policy to requested and observed destinations."""
-    if not isinstance(url, str):
-      raise ValueError("url is not a string")
-    target = _parse_request_target(url)
-    if not self._allow_private_network_access:
-      if _is_blocked_hostname(target.hostname):
-        raise ValueError("hostname is blocked")
-      # getaddrinfo blocks, so keep it off the event loop.
-      await asyncio.to_thread(_resolve_direct_addresses, target.hostname)
-
   async def _validate_computer_state(
       self, state: ComputerState
   ) -> ComputerState | dict[str, str]:
@@ -552,8 +533,6 @@ class ComputerUseToolset(BaseToolset):
           and parsed.netloc
           and parsed.hostname
       ):
-        # Apply the address policy to network protocols, including ws/wss.
-        # Unknown and browser-internal schemes are withheld without DNS lookup.
         if self._allow_private_network_access:
           return state
         if _is_blocked_hostname(parsed.hostname):
@@ -566,15 +545,10 @@ class ComputerUseToolset(BaseToolset):
         if not unsafe:
           return state
     except (ValueError, OSError):
-      # An unsupported/malformed URL or transient DNS failure is not a positive
-      # private determination. Withhold this response, keeping recovery possible.
       pass
     logger.warning("Refusing computer state: url failed safety validation.")
     if unsafe:
-      # Set this before closing: cleanup may fail or be a no-op. The latch
-      # survives close/reinitialization and pickle; recreate the toolset to
-      # recover. Locks are per event loop, so another loop may be mid-action;
-      # its returned state must still pass validation before pixels are exposed.
+      # Latch before cleanup, which may fail or be a no-op.
       self._unsafe_navigation_detected = True
       await self._computer.close()
       self._closed = True
@@ -588,7 +562,14 @@ class ComputerUseToolset(BaseToolset):
     @functools.wraps(navigate_method)
     async def wrapper(url: str, *args: Any, **kwargs: Any) -> Any:
       try:
-        await self._validate_url(url)
+        if not isinstance(url, str):
+          raise ValueError("url is not a string")
+        target = _parse_request_target(url)
+        if not self._allow_private_network_access:
+          if _is_blocked_hostname(target.hostname):
+            raise ValueError("hostname is blocked")
+          # getaddrinfo blocks, so keep it off the event loop.
+          await asyncio.to_thread(_resolve_direct_addresses, target.hostname)
       except ValueError:
         logger.warning("Refusing navigate(): url failed safety validation.")
         # The computer-use model rejects a function response with no url,

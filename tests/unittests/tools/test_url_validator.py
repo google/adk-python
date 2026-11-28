@@ -254,17 +254,8 @@ def test_legacy_numeric_ipv4_uses_browser_address_without_dns(
   assert result == (ipaddress.ip_address(canonical),)
   dns.assert_not_called()
 
-
-@pytest.mark.parametrize(
-    'host', ['0177.0.0.1', '0x7f.1', '2130706433', '0xa9fea9fe']
-)
-def test_legacy_numeric_private_addresses_are_blocked(host: str) -> None:
-  """Numeric aliases of loopback and metadata fail the shared private check."""
-  with pytest.raises(ValueError, match='Blocked host'):
-    _resolve_direct_addresses(host)
-
-
-@pytest.mark.parametrize('host', ['010.010.010.010', '0x08080808', '134744072'])
-def test_legacy_numeric_public_addresses_remain_allowed(host: str) -> None:
-  """Public numeric aliases continue to work under the same shared check."""
-  assert _resolve_direct_addresses(host) == (ipaddress.ip_address('8.8.8.8'),)
+  if canonical == '8.8.8.8':
+    assert _resolve_direct_addresses(host) == result
+  else:
+    with pytest.raises(ValueError, match='Blocked host'):
+      _resolve_direct_addresses(host)

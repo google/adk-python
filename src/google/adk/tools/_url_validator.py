@@ -106,9 +106,7 @@ def _parse_ip_literal(hostname: str) -> _ResolvedAddress | None:
   try:
     return ipaddress.ip_address(hostname)
   except ValueError:
-    # Browsers accept legacy IPv4 forms (octal, hex and abbreviated decimal).
-    # Parse these locally: getaddrinfo can interpret them differently, e.g.
-    # 0177.0.0.1 as public 177.0.0.1 instead of loopback 127.0.0.1.
+    # Parse browser IPv4 aliases locally; DNS may interpret octal as decimal.
     if re.fullmatch(
         r'(?:0[xX][0-9a-fA-F]+|[0-9]+)(?:\.(?:0[xX][0-9a-fA-F]+|[0-9]+)){0,3}\.?',
         hostname,
