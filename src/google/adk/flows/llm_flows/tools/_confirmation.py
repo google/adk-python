@@ -24,6 +24,7 @@ from typing_extensions import override
 
 from ....agents.invocation_context import InvocationContext
 from ....agents.readonly_context import ReadonlyContext
+from ....errors._stale_session_error import StaleSessionError
 from ....events.event import Event
 from ....models.llm_request import LlmRequest
 from ....tools.base_tool import BaseTool
@@ -38,6 +39,11 @@ if TYPE_CHECKING:
   from ....agents.llm_agent import LlmAgent
 
 logger = logging.getLogger("google_adk." + __name__)
+
+# Key in ``Event.custom_metadata`` of the event that claims confirmed calls
+# for execution. Step 2 counts a claim as consumption, so a second request
+# carrying the same confirmation does not re-run the tool.
+_CONFIRMATION_CLAIM_KEY = "adk_confirmation_claim"
 
 
 def _parse_tool_confirmation(response: dict[str, Any]) -> ToolConfirmation:
@@ -343,6 +349,27 @@ class _RequestConfirmationLlmRequestProcessor(BaseLlmRequestProcessor):
           if i > k:
             consumed_in_current_turn = True
 
+    # A claim event appended by another request (or an earlier step of this
+    # invocation) also consumes the confirmation. The claim is stored before
+    # the tool runs, so a request that loads the session while the tool runs
+    # still sees it. Claims are resolved in a separate pass so the order of
+    # the claim relative to the answering user event does not matter.
+    for i, event in enumerate(events):
+      claimed_original_fc_ids = (event.custom_metadata or {}).get(
+          _CONFIRMATION_CLAIM_KEY, ()
+      )
+      if not isinstance(claimed_original_fc_ids, (list, tuple)):
+        continue
+      for original_fc_id in claimed_original_fc_ids:
+        confirmation_fc_id = original_to_confirmation_fc_id.get(original_fc_id)
+        if (
+            confirmation_fc_id
+            and confirmation_fc_id in answered_confirmation_fc_ids
+        ):
+          consumed_confirmation_fc_ids.add(confirmation_fc_id)
+          if i > k:
+            consumed_in_current_turn = True
+
     confirmations_by_fc_id = {
         confirmation_fc_id: confirmation
         for confirmation_fc_id, confirmation in confirmations_by_fc_id.items()
@@ -391,6 +418,35 @@ class _RequestConfirmationLlmRequestProcessor(BaseLlmRequestProcessor):
 
     # Step 4: Re-execute the confirmed tools.
     from .. import functions
+
+    # Claim the confirmed calls in the session store before running them, so
+    # a second request carrying the same confirmation does not run the tool
+    # again while this one is still executing. `append_event` locks the
+    # session and rejects a stale writer, so of two requests that loaded the
+    # session before either claim, only one stores the claim. The loser ends
+    # the turn without running the tool: the winning request runs it.
+    try:
+      await invocation_context.session_service.append_event(
+          invocation_context.session,
+          Event(
+              invocation_id=invocation_context.invocation_id,
+              author=agent.name if agent else "agent",
+              branch=invocation_context.branch,
+              custom_metadata={
+                  _CONFIRMATION_CLAIM_KEY: sorted(
+                      tools_to_resume_with_confirmation
+                  ),
+              },
+          ),
+      )
+    except StaleSessionError:
+      logger.info(
+          "Ending invocation: the confirmed tools were already claimed by"
+          " another request for session %s.",
+          invocation_context.session.id,
+      )
+      invocation_context.end_invocation = True
+      return
 
     if function_response_event := await functions.handle_function_call_list_async(
         invocation_context,

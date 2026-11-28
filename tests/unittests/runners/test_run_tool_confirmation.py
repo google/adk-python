@@ -14,6 +14,7 @@
 
 """Tests for HITL flows with different agent structures."""
 
+import asyncio
 import copy
 from unittest import mock
 
@@ -32,6 +33,10 @@ from google.adk.auth.auth_credential import AuthCredentialTypes
 from google.adk.auth.auth_tool import AuthConfig
 from google.adk.events.ui_widget import UiWidget
 from google.adk.flows.llm_flows.functions import REQUEST_CONFIRMATION_FUNCTION_CALL_NAME
+from google.adk.models import BaseLlm
+from google.adk.models import LlmResponse
+from google.adk.runners import Runner
+from google.adk.sessions import DatabaseSessionService
 from google.adk.tools.function_tool import FunctionTool
 from google.adk.tools.tool_context import ToolContext
 from google.adk.utils.context_utils import Aclosing
@@ -1270,3 +1275,97 @@ class TestHITLConfirmationReplay:
         agent.name,
         "completed after auth",
     )
+
+  @pytest.mark.asyncio
+  async def test_overlapping_confirmation_runs_tool_once(self, tmp_path):
+    """Two overlapping requests with one confirmation run the tool once.
+
+    Models two server replicas on one database receiving the same
+    confirmation while the first replica's tool is still running: the tool
+    runs once, both requests complete, and the session stores one result.
+    """
+    db_url = f"sqlite+aiosqlite:///{tmp_path}/repro.db"
+    tool_calls = []
+    tool_started = asyncio.Event()
+
+    async def delete_item(item_id: str) -> dict:
+      tool_calls.append(item_id)
+      tool_started.set()
+      await asyncio.sleep(0.5)
+      return {"deleted": item_id}
+
+    class _ScriptedLlm(BaseLlm):
+      """Calls delete_item, then answers with text."""
+
+      model: str = "scripted"
+
+      async def generate_content_async(self, llm_request, stream=False):
+        answered = any(
+            part.function_response
+            and part.function_response.name == "delete_item"
+            for content in llm_request.contents
+            for part in content.parts or []
+        )
+        if answered:
+          part = Part(text="done")
+        else:
+          part = Part(
+              function_call=FunctionCall(
+                  name="delete_item", args={"item_id": "item-3"}
+              )
+          )
+        yield LlmResponse(content=Content(role="model", parts=[part]))
+
+    def _make_runner() -> Runner:
+      tool = FunctionTool(delete_item, require_confirmation=True)
+      agent = LlmAgent(name="agent", model=_ScriptedLlm(), tools=[tool])
+      service = DatabaseSessionService(db_url=db_url)
+      return Runner(app_name="app", agent=agent, session_service=service)
+
+    runner_a, runner_b = _make_runner(), _make_runner()
+    session = await runner_a.session_service.create_session(
+        app_name="app", user_id="u"
+    )
+
+    async def _send(runner: Runner, part: Part) -> list:
+      message = Content(role="user", parts=[part])
+      return [
+          event
+          async for event in runner.run_async(
+              user_id="u", session_id=session.id, new_message=message
+          )
+      ]
+
+    events = await _send(runner_a, Part(text="delete item-3"))
+    confirmation_fc_id = next(
+        call.id
+        for event in events
+        for call in event.get_function_calls()
+        if call.name == REQUEST_CONFIRMATION_FUNCTION_CALL_NAME
+    )
+    confirmation = Part(
+        function_response=FunctionResponse(
+            id=confirmation_fc_id,
+            name=REQUEST_CONFIRMATION_FUNCTION_CALL_NAME,
+            response={"confirmed": True},
+        )
+    )
+    turn_a = asyncio.create_task(_send(runner_a, confirmation))
+    await tool_started.wait()
+    # The same confirmation reaches replica B while A's tool runs.
+    turn_b = asyncio.create_task(_send(runner_b, confirmation))
+    await asyncio.gather(turn_a, turn_b)
+
+    assert tool_calls == ["item-3"]
+    stored_session = await runner_a.session_service.get_session(
+        app_name="app", user_id="u", session_id=session.id
+    )
+    tool_results = [
+        function_response
+        for event in stored_session.events
+        for function_response in event.get_function_responses()
+        if function_response.name == "delete_item"
+        and (function_response.response or {}).get("deleted") is not None
+    ]
+    assert len(tool_results) == 1
+    assert tool_results[0].response == {"deleted": "item-3"}

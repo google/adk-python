@@ -830,8 +830,8 @@ class Runner:
           ):
             output_event = output_event.model_copy()
             output_event.output = None
-          await self.session_service.append_event(
-              session=ic.session, event=output_event
+          await self._append_event_with_reload_retry(
+              event=output_event, invocation_context=ic
           )
         yield output_event
 
@@ -1551,15 +1551,51 @@ class Runner:
             output_event.id,
             output_event.author,
         )
-        await self.session_service.append_event(
-            session=invocation_context.session, event=output_event
+        await self._append_event_with_reload_retry(
+            event=output_event, invocation_context=invocation_context
         )
     else:
       if output_event.partial is not True:
-        await self.session_service.append_event(
-            session=invocation_context.session, event=output_event
+        await self._append_event_with_reload_retry(
+            event=output_event, invocation_context=invocation_context
         )
     return output_event
+
+  async def _append_event_with_reload_retry(
+      self,
+      *,
+      event: Event,
+      invocation_context: InvocationContext,
+  ) -> Event:
+    """Appends a run-generated event, reloading the session once if stale.
+
+    A run can span seconds, so another writer (for example, a second replica
+    handling a duplicate request) can advance the session in storage while
+    this run is still generating events. Instead of failing the whole run,
+    reload the session and retry the append once; the event is still
+    appended after the concurrent events, in storage order. If the session
+    is gone, or the retry also goes stale, the error propagates as before.
+    """
+    try:
+      return await self.session_service.append_event(
+          session=invocation_context.session, event=event
+      )
+    except StaleSessionError:
+      fresh_session = await self.session_service.get_session(
+          app_name=invocation_context.session.app_name,
+          user_id=invocation_context.session.user_id,
+          session_id=invocation_context.session.id,
+      )
+      if fresh_session is None:
+        raise
+      session = invocation_context.session
+      session.events = fresh_session.events
+      session.state = fresh_session.state
+      session.last_update_time = fresh_session.last_update_time
+      session._storage_update_marker = fresh_session._storage_update_marker
+      return await self.session_service.append_event(
+          session=session, event=event
+      )
 
   async def _exec_with_plugin(
       self,
