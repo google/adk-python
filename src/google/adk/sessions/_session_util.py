@@ -26,6 +26,7 @@ from pydantic import BaseModel
 from pydantic_core import PydanticSerializationError
 from pydantic_core import to_jsonable_python
 
+from ..errors._stale_session_error import StaleSessionError
 from ..events.event import Event
 from ..events.event_actions import _coerce_non_utf8_bytes
 from ..events.event_actions import _make_json_serializable
@@ -39,6 +40,17 @@ M = TypeVar("M", bound=BaseModel)
 _reported_lossy_storage: set[str] = set()
 
 
+def is_stale_conflict(error: BaseException) -> bool:
+  """Returns whether the error is (or wraps) a stale-session conflict.
+
+  Buffered services report a failed write as `SessionPersistenceError`
+  whose cause is the underlying error.
+  """
+  return isinstance(error, StaleSessionError) or isinstance(
+      error.__cause__, StaleSessionError
+  )
+
+
 def rebind_session(session: Session, fresh_session: Session) -> Session:
   """Returns the freshly loaded session with temp state carried over.
 
@@ -50,6 +62,14 @@ def rebind_session(session: Session, fresh_session: Session) -> Session:
   temporary state (``temp:`` keys, never persisted) is copied onto the
   fresh session; everything else comes from storage.
 
+  The stale object's events and state are also refreshed in place to the
+  freshly loaded values, so code that already holds a view of them (for
+  example, a node Context whose State was built from the stale state
+  dictionary) observes the reload instead of reading pre-conflict values
+  and computing a later update from them. The stale object itself stays
+  unusable for appends: its storage marker is untouched, so a later
+  append with it still fails the revision check.
+
   Args:
     session: The stale in-memory session to replace.
     fresh_session: The freshly loaded session to use instead.
@@ -57,11 +77,16 @@ def rebind_session(session: Session, fresh_session: Session) -> Session:
   Returns:
     The fresh session, with temporary state carried over.
   """
-  fresh_session.state.update({
+  temp_state = {
       key: value
       for key, value in session.state.items()
       if key.startswith(State.TEMP_PREFIX)
-  })
+  }
+  session.events[:] = fresh_session.events
+  session.state.clear()
+  session.state.update(fresh_session.state)
+  session.state.update(temp_state)
+  fresh_session.state.update(temp_state)
   return fresh_session
 
 

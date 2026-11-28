@@ -1686,7 +1686,9 @@ async def test_append_event_with_reload_retry_preserves_temp_state():
 
   Services that reject a failed write by session-object identity refuse
   the stale object, so the invocation context is rebound to the freshly
-  loaded session. Invocation-local temp state moves onto it.
+  loaded session. Invocation-local temp state moves onto it, and the stale
+  object's state is refreshed in place so existing views observe the
+  reload.
   """
   agent = LlmAgent(name='test_agent')
   invocation_context = await testing_utils.create_invocation_context(
@@ -1740,4 +1742,71 @@ async def test_append_event_with_reload_retry_preserves_temp_state():
       'keep': 2,
       'new': 3,
   }
-  assert session.state == {'temp:needed': 'x', 'keep': 1}
+  assert session.state == {
+      'temp:needed': 'x',
+      'keep': 2,
+      'new': 3,
+  }
+  assert session.events == []
+
+
+@pytest.mark.asyncio
+async def test_append_event_with_reload_retry_existing_context_reads_refreshed_state():
+  """A Context created before the reload reads the refreshed state after it.
+
+  The Context's State was built from the stale session's state dictionary,
+  so a concurrent update that caused the reload must be visible to it:
+  otherwise a later read-modify-write computes its delta from the
+  pre-conflict value.
+  """
+  agent = LlmAgent(name='test_agent')
+  invocation_context = await testing_utils.create_invocation_context(
+      agent=agent
+  )
+  runner = Runner(
+      app_name='test_app',
+      agent=agent,
+      session_service=invocation_context.session_service,
+  )
+  service = invocation_context.session_service
+  session = invocation_context.session
+  session.state['balance'] = 1
+  context = Context(invocation_context=invocation_context)
+  assert context.state['balance'] == 1
+
+  real_append = service.append_event
+  calls = []
+
+  async def _append_once(session, event):
+    calls.append(event)
+    if len(calls) == 1:
+      raise StaleSessionError('stale')
+    return await real_append(session, event)
+
+  fresh_session = Session(
+      app_name='test_app',
+      user_id='test_user',
+      id=session.id,
+      state={'balance': 2},
+      events=[],
+      last_update_time=session.last_update_time,
+  )
+  event = Event(
+      author='agent',
+      content=types.Content(parts=[types.Part(text='done')]),
+  )
+  with (
+      patch.object(
+          service, 'append_event', AsyncMock(side_effect=_append_once)
+      ),
+      patch.object(
+          service, 'get_session', AsyncMock(return_value=fresh_session)
+      ),
+  ):
+    await runner._append_event_with_reload_retry(
+        event=event, invocation_context=invocation_context
+    )
+
+  assert context.state['balance'] == 2
+  context.state['balance'] = 3
+  assert context.actions.state_delta == {'balance': 3}
