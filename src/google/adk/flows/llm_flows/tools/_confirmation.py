@@ -24,9 +24,12 @@ from typing_extensions import override
 
 from ....agents.invocation_context import InvocationContext
 from ....agents.readonly_context import ReadonlyContext
+from ....errors._session_persistence_error import SessionPersistenceError
 from ....errors._stale_session_error import StaleSessionError
+from ....events._internal_metadata import INTERNAL_METADATA_PREFIX
 from ....events.event import Event
 from ....models.llm_request import LlmRequest
+from ....sessions._session_util import refresh_session_in_place
 from ....tools.base_tool import BaseTool
 from ....tools.tool_confirmation import ToolConfirmation
 from ....tools.tool_context import ToolContext
@@ -41,9 +44,10 @@ if TYPE_CHECKING:
 logger = logging.getLogger("google_adk." + __name__)
 
 # Key in ``Event.custom_metadata`` of the event that claims confirmed calls
-# for execution. Step 2 counts a claim as consumption, so a second request
-# carrying the same confirmation does not re-run the tool.
-_CONFIRMATION_CLAIM_KEY = "adk_confirmation_claim"
+# for execution. It lives in the ADK-internal metadata namespace, so callers
+# cannot plant it on their own events. Step 2 counts a claim as consumption,
+# so a second request carrying the same confirmation does not re-run the tool.
+_CONFIRMATION_CLAIM_KEY = INTERNAL_METADATA_PREFIX + "confirmation_claim"
 
 
 def _parse_tool_confirmation(response: dict[str, Any]) -> ToolConfirmation:
@@ -262,6 +266,208 @@ def _map_confirmation_to_original_fc_ids(
   return mapping
 
 
+def _claimed_original_fc_ids(event: Event) -> list[str]:
+  """Returns the original function call IDs a claim event claims.
+
+  Only string IDs from a list or tuple value count: a claim is written by
+  this module, so anything else is malformed or planted and is ignored
+  rather than crashing the scan.
+  """
+  claimed = (event.custom_metadata or {}).get(_CONFIRMATION_CLAIM_KEY, ())
+  if not isinstance(claimed, (list, tuple)):
+    return []
+  return [fc_id for fc_id in claimed if isinstance(fc_id, str)]
+
+
+def _drop_consumed_confirmations(
+    events: list[Event],
+    confirmations_by_fc_id: dict[str, ToolConfirmation],
+    last_user_event_index: int,
+) -> tuple[dict[str, ToolConfirmation], bool]:
+  """Drops confirmations that have already been consumed.
+
+  A confirmation counts as consumed once a function response for the
+  original call, or a claim event for it, follows the user event that
+  answered it. The "requires confirmation" placeholder result is emitted
+  before that answer, so it does not count. The same confirmation response
+  can also arrive again in a later user event (a client retry, a resubmitted
+  form), so results are looked for after the first user event that answered
+  each confirmation instead.
+
+  Claims are resolved in a separate pass so the order of the claim relative
+  to the answering user event does not matter. A claim on a user-authored
+  event is ignored: claims are written by this module with the agent as
+  author, so one on a user event can only be planted.
+
+  Args:
+    events: Session events to scan.
+    confirmations_by_fc_id: Confirmations parsed from the last user event.
+    last_user_event_index: Index of the last user event in *events*.
+
+  Returns:
+    Tuple of (unconsumed confirmations, whether a confirmation was consumed
+    in the current turn).
+  """
+  confirmation_to_original_fc_id = _map_confirmation_to_original_fc_ids(
+      events, set(confirmations_by_fc_id.keys())
+  )
+  original_to_confirmation_fc_id = {
+      original_fc_id: confirmation_fc_id
+      for confirmation_fc_id, original_fc_id in (
+          confirmation_to_original_fc_id.items()
+      )
+  }
+  answered_confirmation_fc_ids: set[str] = set()
+  consumed_confirmation_fc_ids: set[str] = set()
+  consumed_in_current_turn = False
+  for i, event in enumerate(events):
+    for function_response in event.get_function_responses():
+      if not function_response.id:
+        continue
+      if event.author == "user":
+        if function_response.id in confirmations_by_fc_id:
+          answered_confirmation_fc_ids.add(function_response.id)
+      elif (
+          confirmation_fc_id := original_to_confirmation_fc_id.get(
+              function_response.id
+          )
+      ) and confirmation_fc_id in answered_confirmation_fc_ids:
+        consumed_confirmation_fc_ids.add(confirmation_fc_id)
+        if i > last_user_event_index:
+          consumed_in_current_turn = True
+
+  # A claim event appended by another request (or an earlier step of this
+  # invocation) also consumes the confirmation. The claim is stored before
+  # the tool runs, so a request that loads the session while the tool runs
+  # still sees it.
+  for i, event in enumerate(events):
+    if event.author == "user":
+      continue
+    for original_fc_id in _claimed_original_fc_ids(event):
+      confirmation_fc_id = original_to_confirmation_fc_id.get(original_fc_id)
+      if (
+          confirmation_fc_id
+          and confirmation_fc_id in answered_confirmation_fc_ids
+      ):
+        consumed_confirmation_fc_ids.add(confirmation_fc_id)
+        if i > last_user_event_index:
+          consumed_in_current_turn = True
+
+  return {
+      confirmation_fc_id: confirmation
+      for confirmation_fc_id, confirmation in confirmations_by_fc_id.items()
+      if confirmation_fc_id not in consumed_confirmation_fc_ids
+  }, consumed_in_current_turn
+
+
+def _last_user_event_index(
+    events: list[Event],
+    confirmations_by_fc_id: dict[str, ToolConfirmation],
+) -> int:
+  """Returns the index of the last user event answering a confirmation."""
+  for i in range(len(events) - 1, -1, -1):
+    event = events[i]
+    if event.author != "user":
+      continue
+    if any(
+        function_response.id in confirmations_by_fc_id
+        for function_response in event.get_function_responses()
+        if function_response.id
+    ):
+      return i
+  return -1
+
+
+def _is_stale_conflict(error: BaseException) -> bool:
+  """Returns whether the error is (or wraps) a stale-session conflict.
+
+  Buffered services report a failed write as `SessionPersistenceError`
+  whose cause is the underlying error.
+  """
+  return isinstance(error, StaleSessionError) or isinstance(
+      error.__cause__, StaleSessionError
+  )
+
+
+async def _append_claim(
+    invocation_context: InvocationContext, claim_event: Event
+) -> None:
+  """Appends the claim event and waits until it is durable.
+
+  `flush_session` is a no-op for services that persist synchronously, and
+  the durability barrier for services that buffer writes: without it, a
+  second replica could start the tool before the claim reaches storage.
+  """
+  session_service = invocation_context.session_service
+  session = invocation_context.session
+  await session_service.append_event(session, claim_event)
+  await session_service.flush_session(
+      app_name=session.app_name,
+      user_id=session.user_id,
+      session_id=session.id,
+  )
+
+
+async def _store_confirmation_claim(
+    invocation_context: InvocationContext,
+    confirmations_by_fc_id: dict[str, ToolConfirmation],
+    original_fc_ids: list[str],
+) -> bool:
+  """Stores a durable claim for the confirmed calls.
+
+  Returns True when this request owns the claim and may run the tools, and
+  False when another request already claimed or completed them. Raises the
+  underlying error when the claim cannot be stored for another reason.
+
+  A stale conflict alone does not prove another request claimed these calls:
+  an unrelated event may have advanced the session instead. On a conflict
+  the session is reloaded and the confirmations are re-checked against
+  storage; only when they are still unconsumed is the claim retried once,
+  and a second conflict propagates instead of silently dropping the
+  approval.
+  """
+  session_service = invocation_context.session_service
+  session = invocation_context.session
+  agent = invocation_context.agent
+  claim_event = Event(
+      invocation_id=invocation_context.invocation_id,
+      author=agent.name if agent else "agent",
+      branch=invocation_context.branch,
+      custom_metadata={_CONFIRMATION_CLAIM_KEY: sorted(original_fc_ids)},
+  )
+  try:
+    await _append_claim(invocation_context, claim_event)
+    return True
+  except (StaleSessionError, SessionPersistenceError) as error:
+    if not _is_stale_conflict(error):
+      raise
+    stale_error = error
+
+  fresh_session = await session_service.get_session(
+      app_name=session.app_name,
+      user_id=session.user_id,
+      session_id=session.id,
+  )
+  if fresh_session is None:
+    raise stale_error
+  refresh_session_in_place(session, fresh_session)
+  fresh_events = invocation_context._get_events(current_branch=True)
+  remaining, _ = _drop_consumed_confirmations(
+      fresh_events,
+      confirmations_by_fc_id,
+      _last_user_event_index(fresh_events, confirmations_by_fc_id),
+  )
+  if not remaining:
+    logger.info(
+        "Ending invocation: the confirmed tools were already claimed by"
+        " another request for session %s.",
+        session.id,
+    )
+    return False
+  await _append_claim(invocation_context, claim_event)
+  return True
+
+
 class _RequestConfirmationLlmRequestProcessor(BaseLlmRequestProcessor):
   """Handles tool confirmation information to build the LLM request."""
 
@@ -314,67 +520,9 @@ class _RequestConfirmationLlmRequestProcessor(BaseLlmRequestProcessor):
     # the session and the toolset have moved on since the approval, so the
     # strict checks in `_resolve_confirmation_targets` can now legitimately fail
     # and abort the invocation.
-    #
-    # The same confirmation response can also arrive again in a later user
-    # event (a client retry, a resubmitted form). The tool result from the
-    # first resume then sits before the last user event, so look for results
-    # after the first user event that answered each confirmation instead.
-    # The "requires confirmation" placeholder result is emitted before that
-    # answer, so it does not count.
-    confirmation_to_original_fc_id = _map_confirmation_to_original_fc_ids(
-        events, set(confirmations_by_fc_id.keys())
+    confirmations_by_fc_id, consumed_in_current_turn = (
+        _drop_consumed_confirmations(events, confirmations_by_fc_id, k)
     )
-    original_to_confirmation_fc_id = {
-        original_fc_id: confirmation_fc_id
-        for confirmation_fc_id, original_fc_id in (
-            confirmation_to_original_fc_id.items()
-        )
-    }
-    answered_confirmation_fc_ids: set[str] = set()
-    consumed_confirmation_fc_ids: set[str] = set()
-    consumed_in_current_turn = False
-    for i, event in enumerate(events):
-      for function_response in event.get_function_responses():
-        if not function_response.id:
-          continue
-        if event.author == "user":
-          if function_response.id in confirmations_by_fc_id:
-            answered_confirmation_fc_ids.add(function_response.id)
-        elif (
-            confirmation_fc_id := original_to_confirmation_fc_id.get(
-                function_response.id
-            )
-        ) and confirmation_fc_id in answered_confirmation_fc_ids:
-          consumed_confirmation_fc_ids.add(confirmation_fc_id)
-          if i > k:
-            consumed_in_current_turn = True
-
-    # A claim event appended by another request (or an earlier step of this
-    # invocation) also consumes the confirmation. The claim is stored before
-    # the tool runs, so a request that loads the session while the tool runs
-    # still sees it. Claims are resolved in a separate pass so the order of
-    # the claim relative to the answering user event does not matter.
-    for i, event in enumerate(events):
-      claimed_original_fc_ids = (event.custom_metadata or {}).get(
-          _CONFIRMATION_CLAIM_KEY, ()
-      )
-      if not isinstance(claimed_original_fc_ids, (list, tuple)):
-        continue
-      for original_fc_id in claimed_original_fc_ids:
-        confirmation_fc_id = original_to_confirmation_fc_id.get(original_fc_id)
-        if (
-            confirmation_fc_id
-            and confirmation_fc_id in answered_confirmation_fc_ids
-        ):
-          consumed_confirmation_fc_ids.add(confirmation_fc_id)
-          if i > k:
-            consumed_in_current_turn = True
-
-    confirmations_by_fc_id = {
-        confirmation_fc_id: confirmation
-        for confirmation_fc_id, confirmation in confirmations_by_fc_id.items()
-        if confirmation_fc_id not in consumed_confirmation_fc_ids
-    }
 
     if not confirmations_by_fc_id:
       if not consumed_in_current_turn and not has_non_confirmation_response:
@@ -419,32 +567,18 @@ class _RequestConfirmationLlmRequestProcessor(BaseLlmRequestProcessor):
     # Step 4: Re-execute the confirmed tools.
     from .. import functions
 
-    # Claim the confirmed calls in the session store before running them, so
-    # a second request carrying the same confirmation does not run the tool
-    # again while this one is still executing. `append_event` locks the
-    # session and rejects a stale writer, so of two requests that loaded the
-    # session before either claim, only one stores the claim. The loser ends
-    # the turn without running the tool: the winning request runs it.
-    try:
-      await invocation_context.session_service.append_event(
-          invocation_context.session,
-          Event(
-              invocation_id=invocation_context.invocation_id,
-              author=agent.name if agent else "agent",
-              branch=invocation_context.branch,
-              custom_metadata={
-                  _CONFIRMATION_CLAIM_KEY: sorted(
-                      tools_to_resume_with_confirmation
-                  ),
-              },
-          ),
-      )
-    except StaleSessionError:
-      logger.info(
-          "Ending invocation: the confirmed tools were already claimed by"
-          " another request for session %s.",
-          invocation_context.session.id,
-      )
+    # Step 4: Claim the confirmed calls in the session store before running
+    # them, so a second request carrying the same confirmation does not run
+    # the tool again while this one is still executing. `append_event`
+    # locks the session and rejects a stale writer, so of two requests that
+    # loaded the session before either claim, only one stores the claim.
+    # The loser ends the turn without running the tool: the winning request
+    # runs it.
+    if not await _store_confirmation_claim(
+        invocation_context,
+        confirmations_by_fc_id,
+        sorted(tools_to_resume_with_confirmation),
+    ):
       invocation_context.end_invocation = True
       return
 

@@ -16,7 +16,12 @@ from unittest.mock import AsyncMock
 from unittest.mock import create_autospec
 from unittest.mock import patch
 
+from google.adk.agents.invocation_context import InvocationContext
 from google.adk.agents.llm_agent import LlmAgent
+from google.adk.agents.run_config import RunConfig
+from google.adk.artifacts.in_memory_artifact_service import (
+    InMemoryArtifactService,
+)
 from google.adk.errors._stale_session_error import StaleSessionError
 from google.adk.events.event import Event
 from google.adk.events.event_actions import EventActions
@@ -24,6 +29,14 @@ from google.adk.flows.llm_flows import functions
 from google.adk.flows.llm_flows.tools._confirmation import _CONFIRMATION_CLAIM_KEY
 from google.adk.flows.llm_flows.tools._confirmation import _resolve_confirmation_targets
 from google.adk.flows.llm_flows.tools._confirmation import request_processor
+from google.adk.memory.in_memory_memory_service import InMemoryMemoryService
+from google.adk.plugins.plugin_manager import PluginManager
+from google.adk.sessions._buffered_session_service import (
+    BufferedSessionService,
+)
+from google.adk.sessions.in_memory_session_service import (
+    InMemorySessionService,
+)
 from google.adk.models.llm_request import LlmRequest
 from google.adk.tools.base_tool import BaseTool
 from google.adk.tools.function_tool import FunctionTool
@@ -1746,12 +1759,13 @@ async def test_request_confirmation_processor_claims_before_running_tool():
 
 
 @pytest.mark.asyncio
-async def test_request_confirmation_processor_lost_claim_race_ends_invocation():
-  """Losing the claim race ends the turn instead of failing it.
+async def test_request_confirmation_processor_claim_conflict_with_consumed_reload_ends_invocation():
+  """A stale claim append ends the turn when the reload shows it consumed.
 
   When another request claims the confirmed calls first, this request's
-  claim append goes stale. The winning request runs the tool, so this one
-  ends its turn without running it and without raising.
+  claim append goes stale. The reload shows the claim in storage, so this
+  request ends its turn without running the tool: the winning request runs
+  it.
   """
   agent = LlmAgent(
       name="test_agent",
@@ -1760,17 +1774,41 @@ async def test_request_confirmation_processor_lost_claim_race_ends_invocation():
   invocation_context = await testing_utils.create_invocation_context(
       agent=agent
   )
-  invocation_context.session.events.extend(
-      _build_claimed_confirmation_events(agent.name, duplicate_approval=False)[
-          :3
-      ]
+  history = _build_claimed_confirmation_events(
+      agent.name, duplicate_approval=False
+  )[:3]
+  invocation_context.session.events.extend(history)
+
+  # Mirror the history into the stored session, plus the claim another
+  # request stored, so the reload sees the confirmation as consumed.
+  service = invocation_context.session_service
+  stored_session = await service.get_session(
+      app_name="test_app",
+      user_id="test_user",
+      session_id=invocation_context.session.id,
   )
+  for event in history:
+    await service.append_event(stored_session, event)
+  await service.append_event(
+      stored_session,
+      Event(
+          author=agent.name,
+          custom_metadata={_CONFIRMATION_CLAIM_KEY: [MOCK_FUNCTION_CALL_ID]},
+      ),
+  )
+
+  real_append = service.append_event
+  calls = []
+
+  async def _append_once(session, event):
+    calls.append(event)
+    if len(calls) == 1:
+      raise StaleSessionError("stale")
+    return await real_append(session, event)
 
   with (
       patch.object(
-          invocation_context.session_service,
-          "append_event",
-          AsyncMock(side_effect=StaleSessionError("stale")),
+          service, "append_event", AsyncMock(side_effect=_append_once)
       ),
       patch(
           "google.adk.flows.llm_flows.functions.handle_function_call_list_async"
@@ -1785,3 +1823,265 @@ async def test_request_confirmation_processor_lost_claim_race_ends_invocation():
     assert not events
     assert invocation_context.end_invocation is True
     mock_handle_function_call_list_async.assert_not_called()
+    assert len(calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_request_confirmation_processor_claim_conflict_with_unconsumed_reload_retries_claim():
+  """A stale claim append retries when the reload shows it unconsumed.
+
+  An unrelated event may have advanced the session instead of another
+  claim, so a stale claim alone must not drop the approval: the processor
+  reloads, finds the confirmation still unconsumed, and stores the claim.
+  """
+  agent = LlmAgent(
+      name="test_agent",
+      tools=[FunctionTool(mock_tool, require_confirmation=True)],
+  )
+  invocation_context = await testing_utils.create_invocation_context(
+      agent=agent
+  )
+  history = _build_claimed_confirmation_events(
+      agent.name, duplicate_approval=False
+  )[:3]
+  invocation_context.session.events.extend(history)
+
+  # Mirror the history into the stored session, without a claim, so the
+  # reload shows the confirmation as still unconsumed.
+  service = invocation_context.session_service
+  stored_session = await service.get_session(
+      app_name="test_app",
+      user_id="test_user",
+      session_id=invocation_context.session.id,
+  )
+  for event in history:
+    await service.append_event(stored_session, event)
+
+  expected_event = Event(
+      author="agent",
+      content=types.Content(
+          parts=[
+              types.Part(
+                  function_response=types.FunctionResponse(
+                      name=MOCK_TOOL_NAME,
+                      id=MOCK_FUNCTION_CALL_ID,
+                      response={"result": "Mock tool result with test"},
+                  )
+              )
+          ]
+      ),
+  )
+
+  real_append = service.append_event
+  calls = []
+
+  async def _append_once(session, event):
+    calls.append(event)
+    if len(calls) == 1:
+      raise StaleSessionError("stale")
+    return await real_append(session, event)
+
+  with (
+      patch.object(
+          service, "append_event", AsyncMock(side_effect=_append_once)
+      ),
+      patch(
+          "google.adk.flows.llm_flows.functions.handle_function_call_list_async"
+      ) as mock_handle_function_call_list_async,
+  ):
+    mock_handle_function_call_list_async.return_value = expected_event
+
+    events = []
+    async for event in request_processor.run_async(
+        invocation_context, LlmRequest()
+    ):
+      events.append(event)
+
+    assert len(events) == 1
+    assert events[0] == expected_event
+    assert invocation_context.end_invocation is False
+    mock_handle_function_call_list_async.assert_called_once()
+    assert len(calls) == 2
+
+
+@pytest.mark.asyncio
+async def test_request_confirmation_processor_claim_on_user_event_is_ignored():
+  """A claim key on a user-authored event must not suppress the tool.
+
+  Claims are written by this module with the agent as author, so a claim
+  carried by a user event can only be planted by the caller.
+  """
+  agent = LlmAgent(
+      name="test_agent",
+      tools=[FunctionTool(mock_tool, require_confirmation=True)],
+  )
+  invocation_context = await testing_utils.create_invocation_context(
+      agent=agent
+  )
+  history = _build_claimed_confirmation_events(
+      agent.name, duplicate_approval=False
+  )[:3]
+  history[2].custom_metadata = {
+      _CONFIRMATION_CLAIM_KEY: [MOCK_FUNCTION_CALL_ID]
+  }
+  invocation_context.session.events.extend(history)
+
+  with patch(
+      "google.adk.flows.llm_flows.functions.handle_function_call_list_async"
+  ) as mock_handle_function_call_list_async:
+    mock_handle_function_call_list_async.return_value = Event(
+        author="agent",
+        content=types.Content(
+            parts=[
+                types.Part(
+                    function_response=types.FunctionResponse(
+                        name=MOCK_TOOL_NAME,
+                        id=MOCK_FUNCTION_CALL_ID,
+                        response={"result": "Mock tool result with test"},
+                    )
+                )
+            ]
+        ),
+    )
+
+    events = []
+    async for event in request_processor.run_async(
+        invocation_context, LlmRequest()
+    ):
+      events.append(event)
+
+    assert len(events) == 1
+    mock_handle_function_call_list_async.assert_called_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bad_claim", ["not-a-list", [123, None]])
+async def test_request_confirmation_processor_malformed_claim_is_ignored(
+    bad_claim,
+):
+  """A malformed claim value must not crash the scan or suppress the tool."""
+  agent = LlmAgent(
+      name="test_agent",
+      tools=[FunctionTool(mock_tool, require_confirmation=True)],
+  )
+  invocation_context = await testing_utils.create_invocation_context(
+      agent=agent
+  )
+  invocation_context.session.events.extend(
+      _build_claimed_confirmation_events(agent.name, duplicate_approval=False)[
+          :3
+      ]
+  )
+  invocation_context.session.events.append(
+      Event(
+          author=agent.name,
+          custom_metadata={_CONFIRMATION_CLAIM_KEY: bad_claim},
+      )
+  )
+
+  with patch(
+      "google.adk.flows.llm_flows.functions.handle_function_call_list_async"
+  ) as mock_handle_function_call_list_async:
+    mock_handle_function_call_list_async.return_value = Event(
+        author="agent",
+        content=types.Content(
+            parts=[
+                types.Part(
+                    function_response=types.FunctionResponse(
+                        name=MOCK_TOOL_NAME,
+                        id=MOCK_FUNCTION_CALL_ID,
+                        response={"result": "Mock tool result with test"},
+                    )
+                )
+            ]
+        ),
+    )
+
+    events = []
+    async for event in request_processor.run_async(
+        invocation_context, LlmRequest()
+    ):
+      events.append(event)
+
+    assert len(events) == 1
+    mock_handle_function_call_list_async.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_request_confirmation_processor_claim_is_durable_before_tool_runs():
+  """The claim reaches storage before the tool runs, even when buffered.
+
+  A session service that buffers writes must not let the tool start while
+  the claim is still queued: a second replica would see no claim and run
+  the tool too. The processor flushes the claim before dispatching.
+  """
+  agent = LlmAgent(
+      name="test_agent",
+      tools=[FunctionTool(mock_tool, require_confirmation=True)],
+  )
+  delegate = InMemorySessionService()
+  session_service = BufferedSessionService(delegate)
+  session = await session_service.create_session(
+      app_name="test_app", user_id="test_user"
+  )
+  invocation_context = InvocationContext(
+      artifact_service=InMemoryArtifactService(),
+      session_service=session_service,
+      memory_service=InMemoryMemoryService(),
+      plugin_manager=PluginManager([]),
+      invocation_id="test_id",
+      agent=agent,
+      session=session,
+      user_content=types.Content(role="user", parts=[]),
+      run_config=RunConfig(),
+  )
+  invocation_context.session.events.extend(
+      _build_claimed_confirmation_events(agent.name, duplicate_approval=False)[
+          :3
+      ]
+  )
+
+  claim_durable_at_tool_time = []
+
+  async def _handle_function_calls(*args, **kwargs):
+    stored_session = await delegate.get_session(
+        app_name="test_app",
+        user_id="test_user",
+        session_id=session.id,
+    )
+    claim_durable_at_tool_time.append(
+        any(
+            (event.custom_metadata or {}).get(_CONFIRMATION_CLAIM_KEY)
+            for event in stored_session.events
+        )
+    )
+    return Event(
+        author="agent",
+        content=types.Content(
+            parts=[
+                types.Part(
+                    function_response=types.FunctionResponse(
+                        name=MOCK_TOOL_NAME,
+                        id=MOCK_FUNCTION_CALL_ID,
+                        response={"result": "Mock tool result with test"},
+                    )
+                )
+            ]
+        ),
+    )
+
+  with patch(
+      "google.adk.flows.llm_flows.functions.handle_function_call_list_async",
+      side_effect=_handle_function_calls,
+  ) as mock_handle_function_call_list_async:
+    events = []
+    async for event in request_processor.run_async(
+        invocation_context, LlmRequest()
+    ):
+      events.append(event)
+
+    assert len(events) == 1
+    mock_handle_function_call_list_async.assert_called_once()
+
+  assert claim_durable_at_tool_time == [True]
+  await session_service.aclose()

@@ -28,6 +28,7 @@ from pydantic_core import to_jsonable_python
 from ..events.event import Event
 from ..events.event_actions import _coerce_non_utf8_bytes
 from ..events.event_actions import _make_json_serializable
+from .session import Session
 from .state import State
 
 logger = logging.getLogger("google_adk." + __name__)
@@ -35,6 +36,30 @@ logger = logging.getLogger("google_adk." + __name__)
 M = TypeVar("M", bound=BaseModel)
 
 _reported_lossy_storage: set[str] = set()
+
+
+def refresh_session_in_place(session: Session, fresh_session: Session) -> None:
+  """Refreshes an in-memory session from a freshly loaded copy, in place.
+
+  The events list and state dictionary objects are kept, so code holding
+  references to them observes the refresh. Invocation-local temporary state
+  (``temp:`` keys, never persisted) is preserved.
+
+  Args:
+    session: The stale in-memory session to refresh.
+    fresh_session: The freshly loaded session to copy from.
+  """
+  temp_state = {
+      key: value
+      for key, value in session.state.items()
+      if key.startswith(State.TEMP_PREFIX)
+  }
+  session.events[:] = fresh_session.events
+  session.state.clear()
+  session.state.update(fresh_session.state)
+  session.state.update(temp_state)
+  session.last_update_time = fresh_session.last_update_time
+  session._storage_update_marker = fresh_session._storage_update_marker
 
 
 def decode_model(data: object | None, model_cls: type[M]) -> M | None:
