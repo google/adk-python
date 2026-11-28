@@ -1682,7 +1682,12 @@ async def test_append_event_with_reload_retry_rejects_state_delta_event():
 
 @pytest.mark.asyncio
 async def test_append_event_with_reload_retry_preserves_temp_state():
-  """A reload keeps invocation-local temp state and container identity."""
+  """A reload rebinds to the fresh session and carries temp state over.
+
+  Services that reject a failed write by session-object identity refuse
+  the stale object, so the invocation context is rebound to the freshly
+  loaded session. Invocation-local temp state moves onto it.
+  """
   agent = LlmAgent(name='test_agent')
   invocation_context = await testing_utils.create_invocation_context(
       agent=agent
@@ -1695,8 +1700,6 @@ async def test_append_event_with_reload_retry_preserves_temp_state():
   service = invocation_context.session_service
   session = invocation_context.session
   session.state.update({'temp:needed': 'x', 'keep': 1})
-  original_state = session.state
-  original_events = session.events
 
   real_append = service.append_event
   calls = []
@@ -1731,6 +1734,10 @@ async def test_append_event_with_reload_retry_preserves_temp_state():
         event=event, invocation_context=invocation_context
     )
 
-  assert session.state is original_state
-  assert session.events is original_events
-  assert session.state == {'temp:needed': 'x', 'keep': 2, 'new': 3}
+  assert invocation_context.session is fresh_session
+  assert invocation_context.session.state == {
+      'temp:needed': 'x',
+      'keep': 2,
+      'new': 3,
+  }
+  assert session.state == {'temp:needed': 'x', 'keep': 1}

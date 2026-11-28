@@ -34,6 +34,9 @@ from google.adk.plugins.plugin_manager import PluginManager
 from google.adk.sessions._buffered_session_service import (
     BufferedSessionService,
 )
+from google.adk.sessions.database_session_service import (
+    DatabaseSessionService,
+)
 from google.adk.sessions.in_memory_session_service import (
     InMemorySessionService,
 )
@@ -49,11 +52,19 @@ from .... import testing_utils
 MOCK_TOOL_NAME = "mock_tool"
 MOCK_FUNCTION_CALL_ID = "mock_function_call_id"
 MOCK_CONFIRMATION_FUNCTION_CALL_ID = "mock_confirmation_function_call_id"
+MOCK_TOOL_2_NAME = "mock_tool_2"
+MOCK_FUNCTION_CALL_ID_2 = "mock_function_call_id_2"
+MOCK_CONFIRMATION_FUNCTION_CALL_ID_2 = "mock_confirmation_function_call_id_2"
 
 
 def mock_tool(param1: str):
   """Mock tool function."""
   return f"Mock tool result with {param1}"
+
+
+def mock_tool_2(param1: str):
+  """Second mock tool function."""
+  return f"Second mock tool result with {param1}"
 
 
 @pytest.mark.asyncio
@@ -2084,4 +2095,309 @@ async def test_request_confirmation_processor_claim_is_durable_before_tool_runs(
     mock_handle_function_call_list_async.assert_called_once()
 
   assert claim_durable_at_tool_time == [True]
+  await session_service.aclose()
+
+
+def _build_two_tool_confirmation_events(agent_name: str) -> list[Event]:
+  """Builds a session where the user approved two tools together."""
+  original_function_call = types.FunctionCall(
+      name=MOCK_TOOL_NAME, args={"param1": "test"}, id=MOCK_FUNCTION_CALL_ID
+  )
+  original_function_call_2 = types.FunctionCall(
+      name=MOCK_TOOL_2_NAME,
+      args={"param1": "test"},
+      id=MOCK_FUNCTION_CALL_ID_2,
+  )
+
+  def _confirmation_args(original_function_call: types.FunctionCall):
+    return {
+        "originalFunctionCall": original_function_call.model_dump(
+            exclude_none=True, by_alias=True
+        ),
+        "toolConfirmation": (
+            ToolConfirmation(confirmed=False, hint="test hint").model_dump(
+                by_alias=True, exclude_none=True
+            )
+        ),
+    }
+
+  return [
+      # 1. The model calls both tools.
+      Event(
+          author=agent_name,
+          content=types.Content(
+              parts=[
+                  types.Part(function_call=original_function_call),
+                  types.Part(function_call=original_function_call_2),
+              ]
+          ),
+      ),
+      # 2. ADK asks the client to confirm both.
+      Event(
+          author=agent_name,
+          content=types.Content(
+              parts=[
+                  types.Part(
+                      function_call=types.FunctionCall(
+                          name=functions.REQUEST_CONFIRMATION_FUNCTION_CALL_NAME,
+                          args=_confirmation_args(original_function_call),
+                          id=MOCK_CONFIRMATION_FUNCTION_CALL_ID,
+                      )
+                  ),
+                  types.Part(
+                      function_call=types.FunctionCall(
+                          name=functions.REQUEST_CONFIRMATION_FUNCTION_CALL_NAME,
+                          args=_confirmation_args(original_function_call_2),
+                          id=MOCK_CONFIRMATION_FUNCTION_CALL_ID_2,
+                      )
+                  ),
+              ]
+          ),
+      ),
+      # 3. The user approves both.
+      Event(
+          author="user",
+          content=types.Content(
+              parts=[
+                  types.Part(
+                      function_response=types.FunctionResponse(
+                          name=functions.REQUEST_CONFIRMATION_FUNCTION_CALL_NAME,
+                          id=MOCK_CONFIRMATION_FUNCTION_CALL_ID,
+                          response={
+                              "response": (
+                                  ToolConfirmation(
+                                      confirmed=True
+                                  ).model_dump_json()
+                              )
+                          },
+                      )
+                  ),
+                  types.Part(
+                      function_response=types.FunctionResponse(
+                          name=functions.REQUEST_CONFIRMATION_FUNCTION_CALL_NAME,
+                          id=MOCK_CONFIRMATION_FUNCTION_CALL_ID_2,
+                          response={
+                              "response": (
+                                  ToolConfirmation(
+                                      confirmed=True
+                                  ).model_dump_json()
+                              )
+                          },
+                      )
+                  ),
+              ]
+          ),
+      ),
+  ]
+
+
+@pytest.mark.asyncio
+async def test_request_confirmation_processor_claim_conflict_runs_only_unclaimed_tool():
+  """A partial claim dispatches only the calls the request still owns.
+
+  One request approves two tools while another request claims one of
+  them. The first request's claim conflicts; the reload shows one call
+  already claimed, so it claims and runs only the other one.
+  """
+  agent = LlmAgent(
+      name="test_agent",
+      tools=[
+          FunctionTool(mock_tool, require_confirmation=True),
+          FunctionTool(mock_tool_2, require_confirmation=True),
+      ],
+  )
+  invocation_context = await testing_utils.create_invocation_context(
+      agent=agent
+  )
+  history = _build_two_tool_confirmation_events(agent.name)
+  invocation_context.session.events.extend(history)
+
+  # Mirror the history into the stored session, with a claim for the
+  # first tool only, so the reload shows it as already claimed.
+  service = invocation_context.session_service
+  stored_session = await service.get_session(
+      app_name="test_app",
+      user_id="test_user",
+      session_id=invocation_context.session.id,
+  )
+  for event in history:
+    await service.append_event(stored_session, event)
+  await service.append_event(
+      stored_session,
+      Event(
+          author=agent.name,
+          custom_metadata={_CONFIRMATION_CLAIM_KEY: [MOCK_FUNCTION_CALL_ID]},
+      ),
+  )
+
+  expected_event = Event(
+      author="agent",
+      content=types.Content(
+          parts=[
+              types.Part(
+                  function_response=types.FunctionResponse(
+                      name=MOCK_TOOL_2_NAME,
+                      id=MOCK_FUNCTION_CALL_ID_2,
+                      response={"result": "Second mock tool result with test"},
+                  )
+              )
+          ]
+      ),
+  )
+
+  real_append = service.append_event
+  calls = []
+
+  async def _append_once(session, event):
+    calls.append(event)
+    if len(calls) == 1:
+      raise StaleSessionError("stale")
+    return await real_append(session, event)
+
+  with (
+      patch.object(
+          service, "append_event", AsyncMock(side_effect=_append_once)
+      ),
+      patch(
+          "google.adk.flows.llm_flows.functions.handle_function_call_list_async"
+      ) as mock_handle_function_call_list_async,
+  ):
+    mock_handle_function_call_list_async.return_value = expected_event
+
+    events = []
+    async for event in request_processor.run_async(
+        invocation_context, LlmRequest()
+    ):
+      events.append(event)
+
+    assert len(events) == 1
+    assert events[0] == expected_event
+    assert invocation_context.end_invocation is False
+    mock_handle_function_call_list_async.assert_called_once()
+    function_calls = mock_handle_function_call_list_async.call_args.args[1]
+    assert [call.id for call in function_calls] == [MOCK_FUNCTION_CALL_ID_2]
+    assert mock_handle_function_call_list_async.call_args.args[3] == {
+        MOCK_FUNCTION_CALL_ID_2
+    }
+    assert len(calls) == 2
+    assert calls[1].custom_metadata[_CONFIRMATION_CLAIM_KEY] == [
+        MOCK_FUNCTION_CALL_ID_2
+    ]
+
+
+@pytest.mark.asyncio
+async def test_request_confirmation_processor_buffered_stale_flush_retries_claim(
+    tmp_path,
+):
+  """A stale buffered flush retries the claim on a fresh session object.
+
+  A buffering service rejects later writes on a session object whose
+  queued write failed, so retrying on the same object never reaches
+  storage. The processor reloads and retries on the freshly loaded
+  session, and the tool runs only after the claim is durable.
+  """
+  agent = LlmAgent(
+      name="test_agent",
+      tools=[FunctionTool(mock_tool, require_confirmation=True)],
+  )
+  db_url = f"sqlite+aiosqlite:///{tmp_path}/buffered.db"
+  delegate = DatabaseSessionService(db_url=db_url)
+  session_service = BufferedSessionService(delegate)
+  session = await session_service.create_session(
+      app_name="test_app", user_id="test_user"
+  )
+  invocation_context = InvocationContext(
+      artifact_service=InMemoryArtifactService(),
+      session_service=session_service,
+      memory_service=InMemoryMemoryService(),
+      plugin_manager=PluginManager([]),
+      invocation_id="test_id",
+      agent=agent,
+      session=session,
+      user_content=types.Content(role="user", parts=[]),
+      run_config=RunConfig(),
+  )
+  history = _build_claimed_confirmation_events(
+      agent.name, duplicate_approval=False
+  )[:3]
+  invocation_context.session.events.extend(history)
+
+  # Mirror the history into storage so the reload re-checks against the
+  # approval, then advance storage past this request with an unrelated
+  # event from a second service on the same database, so the claim's
+  # buffered persist goes stale.
+  stored_session = await session_service.get_session(
+      app_name="test_app",
+      user_id="test_user",
+      session_id=session.id,
+  )
+  for event in history:
+    await session_service.append_event(stored_session, event)
+  await session_service.flush_session(
+      app_name="test_app",
+      user_id="test_user",
+      session_id=session.id,
+  )
+
+  other_service = DatabaseSessionService(db_url=db_url)
+  other_session = await other_service.get_session(
+      app_name="test_app",
+      user_id="test_user",
+      session_id=session.id,
+  )
+  await other_service.append_event(
+      other_session,
+      Event(
+          author="user",
+          content=types.Content(
+              parts=[types.Part(text="unrelated")],
+          ),
+      ),
+  )
+
+  expected_event = Event(
+      author="agent",
+      content=types.Content(
+          parts=[
+              types.Part(
+                  function_response=types.FunctionResponse(
+                      name=MOCK_TOOL_NAME,
+                      id=MOCK_FUNCTION_CALL_ID,
+                      response={"result": "Mock tool result with test"},
+                  )
+              )
+          ]
+      ),
+  )
+
+  with patch(
+      "google.adk.flows.llm_flows.functions.handle_function_call_list_async"
+  ) as mock_handle_function_call_list_async:
+    mock_handle_function_call_list_async.return_value = expected_event
+
+    events = []
+    async for event in request_processor.run_async(
+        invocation_context, LlmRequest()
+    ):
+      events.append(event)
+
+    assert len(events) == 1
+    assert events[0] == expected_event
+    assert invocation_context.end_invocation is False
+    mock_handle_function_call_list_async.assert_called_once()
+
+  stored_session = await delegate.get_session(
+      app_name="test_app",
+      user_id="test_user",
+      session_id=session.id,
+  )
+  claim_events = [
+      event
+      for event in stored_session.events
+      if (event.custom_metadata or {}).get(_CONFIRMATION_CLAIM_KEY)
+  ]
+  assert len(claim_events) == 1
+  assert claim_events[0].custom_metadata[_CONFIRMATION_CLAIM_KEY] == [
+      MOCK_FUNCTION_CALL_ID
+  ]
   await session_service.aclose()

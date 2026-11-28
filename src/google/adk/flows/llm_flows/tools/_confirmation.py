@@ -29,7 +29,7 @@ from ....errors._stale_session_error import StaleSessionError
 from ....events._internal_metadata import INTERNAL_METADATA_PREFIX
 from ....events.event import Event
 from ....models.llm_request import LlmRequest
-from ....sessions._session_util import refresh_session_in_place
+from ....sessions._session_util import rebind_session
 from ....tools.base_tool import BaseTool
 from ....tools.tool_confirmation import ToolConfirmation
 from ....tools.tool_context import ToolContext
@@ -412,32 +412,41 @@ async def _store_confirmation_claim(
     invocation_context: InvocationContext,
     confirmations_by_fc_id: dict[str, ToolConfirmation],
     original_fc_ids: list[str],
-) -> bool:
+) -> list[str] | None:
   """Stores a durable claim for the confirmed calls.
 
-  Returns True when this request owns the claim and may run the tools, and
-  False when another request already claimed or completed them. Raises the
-  underlying error when the claim cannot be stored for another reason.
+  Returns the original function call IDs this request owns and may run, or
+  None when another request already claimed or completed them all. Raises
+  the underlying error when the claim cannot be stored for another reason.
 
   A stale conflict alone does not prove another request claimed these calls:
   an unrelated event may have advanced the session instead. On a conflict
   the session is reloaded and the confirmations are re-checked against
-  storage; only when they are still unconsumed is the claim retried once,
-  and a second conflict propagates instead of silently dropping the
+  storage. When only some calls are still unconsumed, the claim is retried
+  for those calls alone, so an already-claimed call is never dispatched
+  again. A second conflict propagates instead of silently dropping the
   approval.
+
+  The reloaded session replaces the invocation context's session: services
+  that reject a failed write by session-object identity refuse the stale
+  object, so refreshing it in place is not enough. All reads of the
+  current session go through the invocation context.
   """
   session_service = invocation_context.session_service
   session = invocation_context.session
   agent = invocation_context.agent
-  claim_event = Event(
-      invocation_id=invocation_context.invocation_id,
-      author=agent.name if agent else "agent",
-      branch=invocation_context.branch,
-      custom_metadata={_CONFIRMATION_CLAIM_KEY: sorted(original_fc_ids)},
-  )
+
+  def _claim_event(claimed_fc_ids: list[str]) -> Event:
+    return Event(
+        invocation_id=invocation_context.invocation_id,
+        author=agent.name if agent else "agent",
+        branch=invocation_context.branch,
+        custom_metadata={_CONFIRMATION_CLAIM_KEY: sorted(claimed_fc_ids)},
+    )
+
   try:
-    await _append_claim(invocation_context, claim_event)
-    return True
+    await _append_claim(invocation_context, _claim_event(original_fc_ids))
+    return original_fc_ids
   except (StaleSessionError, SessionPersistenceError) as error:
     if not _is_stale_conflict(error):
       raise
@@ -450,7 +459,7 @@ async def _store_confirmation_claim(
   )
   if fresh_session is None:
     raise stale_error
-  refresh_session_in_place(session, fresh_session)
+  invocation_context.session = rebind_session(session, fresh_session)
   fresh_events = invocation_context._get_events(current_branch=True)
   remaining, _ = _drop_consumed_confirmations(
       fresh_events,
@@ -463,9 +472,32 @@ async def _store_confirmation_claim(
         " another request for session %s.",
         session.id,
     )
-    return False
-  await _append_claim(invocation_context, claim_event)
-  return True
+    return None
+  confirmation_to_original_fc_id = _map_confirmation_to_original_fc_ids(
+      fresh_events, set(confirmations_by_fc_id.keys())
+  )
+  original_to_confirmation_fc_id = {
+      original_fc_id: confirmation_fc_id
+      for confirmation_fc_id, original_fc_id in (
+          confirmation_to_original_fc_id.items()
+      )
+  }
+  remaining_original_fc_ids = [
+      original_fc_id
+      for original_fc_id in original_fc_ids
+      if original_to_confirmation_fc_id.get(original_fc_id) in remaining
+  ]
+  if not remaining_original_fc_ids:
+    logger.info(
+        "Ending invocation: the confirmed tools were already claimed by"
+        " another request for session %s.",
+        session.id,
+    )
+    return None
+  await _append_claim(
+      invocation_context, _claim_event(remaining_original_fc_ids)
+  )
+  return remaining_original_fc_ids
 
 
 class _RequestConfirmationLlmRequestProcessor(BaseLlmRequestProcessor):
@@ -572,14 +604,30 @@ class _RequestConfirmationLlmRequestProcessor(BaseLlmRequestProcessor):
     # the tool again while this one is still executing. `append_event`
     # locks the session and rejects a stale writer, so of two requests that
     # loaded the session before either claim, only one stores the claim.
-    # The loser ends the turn without running the tool: the winning request
-    # runs it.
-    if not await _store_confirmation_claim(
+    # The claim may come back owning only some of the calls when another
+    # request claimed the rest first: dispatch exactly the owned calls.
+    owned_original_fc_ids = await _store_confirmation_claim(
         invocation_context,
         confirmations_by_fc_id,
         sorted(tools_to_resume_with_confirmation),
-    ):
+    )
+    if owned_original_fc_ids is None:
       invocation_context.end_invocation = True
+      return
+    owned_original_fc_ids = set(owned_original_fc_ids)
+    tools_to_resume_with_confirmation = {
+        original_fc_id: confirmation
+        for original_fc_id, confirmation in (
+            tools_to_resume_with_confirmation.items()
+        )
+        if original_fc_id in owned_original_fc_ids
+    }
+    tools_to_resume_with_args = {
+        original_fc_id: function_call
+        for original_fc_id, function_call in tools_to_resume_with_args.items()
+        if original_fc_id in owned_original_fc_ids
+    }
+    if not tools_to_resume_with_confirmation:
       return
 
     if function_response_event := await functions.handle_function_call_list_async(
