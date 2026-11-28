@@ -23,8 +23,6 @@ import time
 from google.adk.agents.callback_context import CallbackContext
 from google.adk.auth.auth_credential import AuthCredential
 from google.adk.auth.auth_credential import AuthCredentialTypes
-from google.adk.auth.auth_credential import HttpAuth
-from google.adk.auth.auth_credential import HttpCredentials
 from google.adk.auth.auth_credential import OAuth2Auth
 from google.adk.utils._function_call_names import REQUEST_EUC_FUNCTION_CALL_NAME
 from google.api_core.client_options import ClientOptions
@@ -43,6 +41,7 @@ except ImportError as e:
   ) from e
 from google.longrunning.operations_pb2 import Operation
 
+from ._credential_headers import _credential_from_header_token
 from .gcp_auth_provider_scheme import GcpAuthProviderScheme
 
 # Notes on the current IAM Connector Credentials service implementation:
@@ -64,6 +63,7 @@ NON_INTERACTIVE_TOKEN_POLL_TIMEOUT_SEC: float = 10.0
 
 def _construct_auth_credential(
     response: RetrieveCredentialsResponse,
+    auth_scheme: GcpAuthProviderScheme,
 ) -> AuthCredential:
   """Constructs a simplified HTTP auth credential from the header-token tuple returned by the upstream service."""
   if not response.header or not response.token:
@@ -72,31 +72,8 @@ def _construct_auth_credential(
         " service."
     )
 
-  header_name, _, header_value = response.header.partition(":")
-  if (
-      header_name.strip().lower() == "authorization"
-      and header_value.strip().lower().startswith("bearer")
-  ):
-    return AuthCredential(
-        auth_type=AuthCredentialTypes.HTTP,
-        http=HttpAuth(
-            scheme="Bearer",
-            credentials=HttpCredentials(token=response.token),
-        ),
-    )
-
-  # Handle custom header.
-  return AuthCredential(
-      auth_type=AuthCredentialTypes.HTTP,
-      http=HttpAuth(
-          # For custom headers, scheme and credentials fields are not used.
-          scheme="",
-          credentials=HttpCredentials(),
-          additional_headers={
-              response.header: response.token,
-              "X-GOOG-API-KEY": response.token,
-          },
-      ),
+  return _credential_from_header_token(
+      response.header, response.token, auth_scheme
   )
 
 
@@ -251,7 +228,9 @@ class _IamConnectorCredentialsProvider:
 
     if operation.done:
       logger.debug("Auth credential obtained immediately.")
-      return _construct_auth_credential(_require_credentials_response(response))
+      return _construct_auth_credential(
+          _require_credentials_response(response), auth_scheme
+      )
 
     if metadata is not None and "consent_pending" in metadata:
       # Get 2-legged OAuth token. Allow enough time for token exchange.
@@ -267,7 +246,7 @@ class _IamConnectorCredentialsProvider:
           logger.debug("Auth credential obtained after polling.")
           response, _ = self._unpack_operation(operation)
           return _construct_auth_credential(
-              _require_credentials_response(response)
+              _require_credentials_response(response), auth_scheme
           )
       except (GoogleAPIError, GoogleAuthError, TimeoutError) as e:
         raise RuntimeError(

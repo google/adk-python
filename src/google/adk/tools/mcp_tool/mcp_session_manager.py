@@ -170,7 +170,9 @@ _http_debug_var: contextvars.ContextVar[list[dict[str, Any]] | None] = (
 )
 
 
-def _redact_headers(headers: dict[str, str]) -> dict[str, str]:
+def _redact_headers(
+    headers: dict[str, str], sensitive_header_names: set[str] | None = None
+) -> dict[str, str]:
   sensitive_keys = {
       'api-key',
       'authorization',
@@ -180,6 +182,8 @@ def _redact_headers(headers: dict[str, str]) -> dict[str, str]:
       'x-api-key',
       'x-goog-api-key',
   }
+  if sensitive_header_names:
+    sensitive_keys.update(sensitive_header_names)
   return {
       k: '<redacted>' if k.lower() in sensitive_keys else v
       for k, v in headers.items()
@@ -428,6 +432,35 @@ class _DebugHttpxClientFactory:
     )
 
   async def _response_hook(self, response: httpx.Response) -> None:
+    sensitive_header_names = (
+        self._session_manager._sensitive_header_names
+        if self._session_manager is not None
+        else None
+    )
+    # HTTPX can follow redirects with custom credential headers still attached.
+    # Authorization already has special handling in the HTTP client.
+    if (
+        sensitive_header_names
+        and response.has_redirect_location
+        and any(
+            name.lower() != 'authorization'
+            and name.lower() in sensitive_header_names
+            for name in response.request.headers
+        )
+    ):
+      url = response.request.url
+      target = url.join(response.headers['location'])
+      if (url.scheme, url.host, url.port) != (
+          target.scheme,
+          target.host,
+          target.port,
+      ):
+        raise httpx.HTTPStatusError(
+            'Refusing a cross-origin MCP redirect with credential headers.',
+            request=response.request,
+            response=response,
+        )
+
     session_id = self._extract_session_id(response)
 
     debug_list = None
@@ -478,8 +511,12 @@ class _DebugHttpxClientFactory:
       except Exception as e:  # pylint: disable=broad-exception-caught
         response_body = f'<failed to read body: {e}>'
 
-    request_headers = _redact_headers(dict(response.request.headers))
-    response_headers = _redact_headers(dict(response.headers))
+    request_headers = _redact_headers(
+        dict(response.request.headers), sensitive_header_names
+    )
+    response_headers = _redact_headers(
+        dict(response.headers), sensitive_header_names
+    )
 
     if debug_list is not None:
       debug_list.append({
@@ -806,6 +843,7 @@ class MCPSessionManager:
     self._sampling_capabilities = sampling_capabilities
     self._elicitation_callback = elicitation_callback
     self._message_handler = message_handler
+    self._sensitive_header_names: set[str] = set()
     self._connection_params: (
         StdioConnectionParams
         | SseConnectionParams
@@ -962,6 +1000,11 @@ class MCPSessionManager:
       )
     self._mtls_probe_failed_at[current_loop] = time.monotonic()
     return None
+
+  def _register_auth_headers(self, headers: dict[str, str] | None) -> None:
+    """Records credential header names for debug and telemetry redaction."""
+    if headers:
+      self._sensitive_header_names.update(name.lower() for name in headers)
 
   def _generate_session_key(
       self, merged_headers: Optional[Dict[str, str]] = None
@@ -1588,6 +1631,7 @@ class MCPSessionManager:
   def __setstate__(self, state: dict[str, Any]) -> None:
     """Custom unpickling to restore state."""
     self.__dict__.update(state)
+    self.__dict__.setdefault('_sensitive_header_names', set())
     # Re-initialize members that were not pickled
     self._sessions = {}
     self._session_contexts = {}

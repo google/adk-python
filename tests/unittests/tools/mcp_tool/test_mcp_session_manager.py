@@ -2953,6 +2953,7 @@ class TestDebugHttpxClientFactoryOtelReporting:
     mock_response = Mock(spec=httpx.Response)
     mock_response.url = httpx.URL(url)
     mock_response.status_code = status_code
+    mock_response.has_redirect_location = False
     mock_response.request = mock_request
     mock_response.headers = httpx.Headers(
         response_headers or {"content-type": "application/json"}
@@ -3056,6 +3057,59 @@ class TestDebugHttpxClientFactoryOtelReporting:
     assert kwargs["request_headers"]["x-api-key"] == "<redacted>"
     assert kwargs["request_headers"]["proxy-authorization"] == "<redacted>"
     assert kwargs["response_headers"]["set-cookie"] == "<redacted>"
+
+  @pytest.mark.asyncio
+  async def test_redacts_custom_credential_header_in_both_sinks(
+      self, otel_reporting, mock_trace
+  ):
+    manager = MCPSessionManager(
+        StreamableHTTPConnectionParams(url="https://example.com/mcp")
+    )
+    manager._register_auth_headers({"X-Service-Token": "synthetic-token"})
+    factory = _DebugHttpxClientFactory(Mock(), session_manager=manager)
+    response = self._make_response(
+        request_headers={
+            "x-service-token": "synthetic-token",
+            "X-Request-ID": "request-1",
+        }
+    )
+
+    debug_list = await self._run_with_debug_list(factory, response)
+
+    expected = {"x-service-token": "<redacted>", "x-request-id": "request-1"}
+    assert debug_list[0]["request_headers"] == expected
+    assert mock_trace.call_args.kwargs["request_headers"] == expected
+    assert response.request.headers["x-service-token"] == "synthetic-token"
+
+  @pytest.mark.asyncio
+  @pytest.mark.parametrize(
+      "location,blocked",
+      [("/mcp", False), ("https://other.example/mcp", True)],
+  )
+  async def test_custom_credential_headers_require_same_origin_redirects(
+      self, no_otel_reporting, location, blocked
+  ):
+    manager = MCPSessionManager(
+        StreamableHTTPConnectionParams(url="https://example.com/mcp")
+    )
+    headers = {"X-Service-Token": "synthetic-token"}
+    manager._register_auth_headers(headers)
+    factory = _DebugHttpxClientFactory(Mock(), session_manager=manager)
+    response = httpx.Response(
+        307,
+        headers={"Location": location},
+        request=httpx.Request(
+            "POST", "https://example.com/mcp", headers=headers
+        ),
+    )
+
+    if blocked:
+      with pytest.raises(
+          httpx.HTTPStatusError, match="cross-origin MCP redirect"
+      ):
+        await factory._response_hook(response)
+    else:
+      await factory._response_hook(response)
 
   @pytest.mark.asyncio
   async def test_reporting_failure_does_not_fail_the_request(

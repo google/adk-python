@@ -14,12 +14,16 @@
 
 from __future__ import annotations
 
+from typing import Any
 from typing import List
 from typing import Literal
 from typing import Optional
 
 from google.adk.auth.auth_schemes import CustomAuthScheme
 from pydantic import Field
+from pydantic import model_validator
+
+_HTTP_TOKEN_PATTERN = r"^[0-9A-Za-z!#$%&'*+.^_`|~-]+$"
 
 
 class GcpAuthProviderScheme(CustomAuthScheme):
@@ -37,6 +41,11 @@ class GcpAuthProviderScheme(CustomAuthScheme):
       must ensure this URI is hosted (e.g. on GCP, a third-party cloud,
       on-prem), preferably alongside the agent client's web server.
       TODO: Add public documentation link for more information once available.
+    header_name: Optional name of the outbound header that carries the token.
+      When omitted, use the credential service's header format.
+    token_prefix: Optional HTTP token placed before the credential, separated
+      by one space. Requires header_name. When omitted with header_name set,
+      send the token as-is.
     type_: The type of the security scheme, always "gcpAuthProviderScheme".
   """
 
@@ -46,3 +55,18 @@ class GcpAuthProviderScheme(CustomAuthScheme):
   name: str
   scopes: Optional[List[str]] = None
   continue_uri: Optional[str] = None
+
+  header_name: str | None = Field(default=None, pattern=_HTTP_TOKEN_PATTERN)
+  token_prefix: str | None = Field(default=None, pattern=_HTTP_TOKEN_PATTERN)
+
+  @model_validator(mode="after")
+  def _validate_token_prefix(self) -> GcpAuthProviderScheme:
+    if self.token_prefix is not None and self.header_name is None:
+      raise ValueError("token_prefix requires header_name.")
+    return self
+
+  def __setstate__(self, state: dict[str, Any]) -> None:
+    super().__setstate__(state)
+    # Deployed agents may include schemes pickled before the fields existed.
+    self.__dict__.setdefault("header_name", None)
+    self.__dict__.setdefault("token_prefix", None)
