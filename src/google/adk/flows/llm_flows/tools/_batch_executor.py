@@ -21,18 +21,20 @@ from collections.abc import Callable
 from collections.abc import Coroutine
 import logging
 from typing import Any
-from typing import Optional
 from typing import TYPE_CHECKING
 from typing import TypeVar
+import warnings
 
 from google.genai import types
 
+from ....agents.llm.task._finish_task_tool import FINISH_TASK_TOOL_NAME
 from ....events.event import Event
 from ....events.event_actions import EventActions
 from ....telemetry.tracing import trace_merged_tool_calls
 from ....telemetry.tracing import tracer
 from ....tools.base_tool import BaseTool
 from ....tools.tool_confirmation import ToolConfirmation
+from ....workflow._errors import NodeInterruptedError
 from ..core._utils import as_llm_agent as _as_llm_agent
 from ._caller import _execute_single_prepared_call_async
 from ._caller import _prepare_single
@@ -185,14 +187,28 @@ def _start_execute_task(
   return prepared_call.contextvars_snapshot.run(asyncio.create_task, coro)
 
 
+def _cancel_unfinished_tasks(tasks: list[asyncio.Task[Any]]) -> None:
+  """Cancels tasks that are still running and not already cancelling."""
+  for t in tasks:
+    if not t.done() and not t.cancelling():
+      t.cancel()
+
+
 async def _gather_or_cancel(tasks: list[asyncio.Task[_T]]) -> list[_T]:
-  """Awaits every task, cancelling the rest as soon as one of them fails."""
+  """Awaits every task; cancels and awaits the rest if one fails or the caller is cancelled or closed."""
+  gatherer = asyncio.gather(*tasks)
   try:
-    return list(await asyncio.gather(*tasks))
-  except Exception:
-    for t in tasks:
-      if not t.done():
-        t.cancel()
+    return list(await gatherer)
+  except GeneratorExit:
+    gatherer.cancel()
+    # Retrieve the exception so the abandoned gather future does not log
+    # "Future exception was never retrieved" at GC.
+    gatherer.add_done_callback(
+        lambda fut: fut.exception() if not fut.cancelled() else None
+    )
+    raise
+  except BaseException:
+    _cancel_unfinished_tasks(tasks)
     await asyncio.gather(*tasks, return_exceptions=True)
     raise
 
@@ -203,8 +219,8 @@ async def _prepare_function_calls(
     tools_dict: dict[str, BaseTool],
     agent: LlmAgent,
     *,
-    filters: Optional[set[str]] = None,
-    tool_confirmation_dict: Optional[dict[str, ToolConfirmation]] = None,
+    filters: set[str] | None = None,
+    tool_confirmation_dict: dict[str, ToolConfirmation] | None = None,
 ) -> list[_PreparedFunctionCall]:
   """Prepares every call that the execute phase will run, in parallel."""
   filtered_calls = [
@@ -231,15 +247,18 @@ async def _prepare_function_calls(
   return await _gather_or_cancel(tasks)
 
 
+_KEPT_FUNCTION_RESPONSE_EVENT_ATTR = '_adk_kept_function_response_event'
+
+
 async def _execute_prepared_function_calls(
     invocation_context: InvocationContext,
     prepared_calls: list[_PreparedFunctionCall],
     *,
     call_executor: Callable[
-        [_PreparedFunctionCall], Coroutine[Any, Any, Optional[Event]]
+        [_PreparedFunctionCall], Coroutine[Any, Any, Event | None]
     ],
-    live_session_id: Optional[str] = None,
-) -> Optional[Event]:
+    live_session_id: str | None = None,
+) -> Event | None:
   """Runs prepared calls in parallel and merges their response events."""
   if not prepared_calls:
     return None
@@ -251,7 +270,17 @@ async def _execute_prepared_function_calls(
   ]
 
   # Wait for all tasks to complete
-  maybe_function_response_events = await _gather_or_cancel(tasks)
+  try:
+    maybe_function_response_events = await _gather_or_cancel(tasks)
+  except (Exception, NodeInterruptedError) as e:
+    # A call raised and its unfinished siblings were cancelled. Calls that had
+    # already finished may have had side effects, so keep their real results
+    # for the postprocessor to yield before the error unwinds the agent.
+    if (
+        kept_event := _keep_completed_responses(invocation_context, tasks)
+    ) is not None:
+      setattr(e, _KEPT_FUNCTION_RESPONSE_EVENT_ATTR, kept_event)
+    raise
 
   # Filter out None results
   function_response_events = [
@@ -270,11 +299,79 @@ async def _execute_prepared_function_calls(
   )
 
 
+def _keep_completed_responses(
+    invocation_context: InvocationContext,
+    tasks: list[asyncio.Task[Event | None]],
+) -> Event | None:
+  """Keeps the responses of calls that finished before their batch ended early.
+
+  Only plain tool results are kept: a call that was cancelled, raised or
+  returned no event gets nothing. They are merged as a complete batch would
+  be and returned for the flow postprocessor to yield before re-raising. Live
+  mode and aborted invocations are skipped.
+  """
+  if (
+      invocation_context.live_request_queue is not None
+      or invocation_context.is_aborted
+  ):
+    return None
+  finished = [
+      t.result()
+      for t in tasks
+      if t.done() and not t.cancelled() and t.exception() is None
+  ]
+  completed = [
+      event
+      for event in finished
+      if event is not None and _is_plain_result(event)
+  ]
+  if not completed:
+    return None
+  return _merge_and_trace_function_response_events(
+      invocation_context, completed
+  )
+
+
+def _pop_kept_function_response_event(
+    error: BaseException,
+) -> Event | None:
+  """Pops and returns any kept function response event attached to `error`."""
+  kept_event = getattr(error, _KEPT_FUNCTION_RESPONSE_EVENT_ATTR, None)
+  if isinstance(kept_event, Event):
+    delattr(error, _KEPT_FUNCTION_RESPONSE_EVENT_ATTR)
+    return kept_event
+  return None
+
+
+def _is_plain_result(event: Event) -> bool:
+  """True if the event is a tool result with no control-flow actions.
+
+  Besides the tool's state and artifact deltas, any action (a transfer, an
+  escalation, a confirmation or credential request whose tool has not run)
+  is an instruction the failed step never carried out, so it is not kept.
+  finish_task sets no action and is detected by name.
+  """
+  actions = event.actions.model_copy(
+      update={
+          'state_delta': {},
+          'artifact_delta': {},
+          'skip_summarization': None,
+          'render_ui_widgets': None,
+      }
+  )
+  if actions != EventActions():
+    return False
+  return not any(
+      response.name == FINISH_TASK_TOOL_NAME
+      for response in event.get_function_responses()
+  )
+
+
 async def _execute_prepared_function_calls_async(
     invocation_context: InvocationContext,
     prepared_calls: list[_PreparedFunctionCall],
     agent: LlmAgent,
-) -> Optional[Event]:
+) -> Event | None:
   """Runs the prepared calls in parallel and merges their response events."""
   return await _execute_prepared_function_calls(
       invocation_context,
@@ -289,9 +386,9 @@ async def handle_function_call_list_async(
     invocation_context: InvocationContext,
     function_calls: list[types.FunctionCall],
     tools_dict: dict[str, BaseTool],
-    filters: Optional[set[str]] = None,
-    tool_confirmation_dict: Optional[dict[str, ToolConfirmation]] = None,
-) -> Optional[Event]:
+    filters: set[str] | None = None,
+    tool_confirmation_dict: dict[str, ToolConfirmation] | None = None,
+) -> Event | None:
   """Calls the functions and returns the function response event."""
   agent = _as_llm_agent(invocation_context)
   prepared_calls = await _prepare_function_calls(
@@ -313,6 +410,13 @@ async def handle_function_calls_live(
     tools_dict: dict[str, BaseTool],
 ) -> Event | None:
   """Calls the functions and returns the function response event."""
+  warnings.warn(
+      'handle_function_calls_live is deprecated: run_live no longer uses it,'
+      ' there is no replacement outside run_live, and it will be removed in a'
+      ' future version.',
+      DeprecationWarning,
+      stacklevel=2,
+  )
   from . import _live_caller
 
   return await _live_caller.handle_function_calls_live(

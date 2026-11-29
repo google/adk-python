@@ -27,13 +27,16 @@ import hashlib
 import json
 import logging
 import mimetypes
+import os
 from pathlib import Path
 from pathlib import PurePosixPath
 from pathlib import PureWindowsPath
 import secrets
+import shlex as _shlex
 from typing import Any
 from typing import cast
 from typing import Optional
+from typing import Sequence
 from typing import TYPE_CHECKING
 import warnings
 
@@ -48,12 +51,14 @@ from ..features import is_feature_enabled
 from ..skills import models
 from ..skills import prompt
 from ..skills import SkillRegistry
+from ..skills._utils import _validate_relative_resource_path
 from ..telemetry import _hallucination
 from ..telemetry import _instrumentation
 from ..utils import instructions_utils
 from .base_tool import BaseTool
 from .base_toolset import BaseToolset
 from .base_toolset import ToolPredicate
+from .environment import _utils as _env_utils
 from .function_tool import FunctionTool
 from .tool_context import ToolContext
 
@@ -61,6 +66,7 @@ if TYPE_CHECKING:
   from ..agents.llm_agent import ToolUnion
   from ..environment import BaseEnvironment
   from ..models.llm_request import LlmRequest
+  from ..workflow._base_node import BaseNode
 
 logger = logging.getLogger("google_adk." + __name__)
 
@@ -73,6 +79,8 @@ _MAX_GENERATED_ARTIFACTS_TOTAL_BYTES = 16 * 1024 * 1024  # 16 MiB total
 _MAX_GENERATED_ARTIFACTS_COUNT = 50  # 50 files max
 # Printed by the skill wrapper after execution; stripped from tool stdout.
 _GENERATED_FILES_MARKER = "__ADK_SKILL_GENERATED_FILES__:"
+# Holds the digest of the skill version written into the environment.
+_SKILL_HASH_MARKER_FILE = ".adk_skill_hash"
 
 # Message used for the "Content Injection" pattern.
 _BINARY_FILE_DETECTED_MSG = (
@@ -453,10 +461,60 @@ def _skill_content_hash(skill: models.Skill) -> str:
   return hasher.hexdigest()
 
 
+def _validate_skill_subpath(
+    path: str,
+    *,
+    base_dir: Path | None = None,
+    sub_dir: str | None = None,
+    strip_sub_dir: bool = False,
+) -> str:
+  """Validates a relative skill resource path and optional base containment."""
+  if strip_sub_dir and sub_dir is not None:
+    posix_path = path.replace("\\", "/")
+    while posix_path.startswith("./"):
+      posix_path = posix_path[2:]
+    prefix = f"{sub_dir}/"
+    if posix_path.startswith(prefix):
+      posix_path = posix_path[len(prefix) :]
+    path = posix_path
+  try:
+    normalized = _validate_relative_resource_path(path)
+  except ValueError as e:
+    raise PermissionError(f"Path traversal detected: {path!r}") from e
+  if base_dir is not None:
+    effective_base = base_dir / sub_dir if sub_dir is not None else base_dir
+    real_base = os.path.realpath(effective_base.as_posix())
+    target = effective_base / normalized
+    safe_target = os.path.realpath(target.as_posix())
+    if (
+        safe_target == real_base
+        or os.path.commonpath([real_base, safe_target]) != real_base
+    ):
+      raise PermissionError(f"Path traversal detected: {path!r}")
+  return normalized
+
+
 async def _write_skill_resources_to_env(
-    skill: models.Skill, skill_dir: Path, env: BaseEnvironment
+    skill: models.Skill,
+    skill_dir: Path,
+    env: BaseEnvironment,
+    tool_context: ToolContext,
 ) -> None:
   """Writes every resource of a skill into its folder in the environment."""
+  for sub_dir, names in (
+      ("references", skill.resources.list_references()),
+      ("assets", skill.resources.list_assets()),
+      ("scripts", skill.resources.list_scripts()),
+  ):
+    seen_paths: set[str] = set()
+    for name in names:
+      normalized = _validate_skill_subpath(
+          name, base_dir=skill_dir, sub_dir=sub_dir
+      )
+      if normalized in seen_paths:
+        raise ValueError(f"Duplicate normalized path detected: {normalized!r}")
+      seen_paths.add(normalized)
+
   write_tasks = []
 
   def _write(*path_parts: str, content: str | bytes) -> None:
@@ -464,9 +522,14 @@ async def _write_skill_resources_to_env(
         env.write_file(
             cast(
                 Path,
-                PurePosixPath(skill_dir.joinpath(*path_parts).as_posix()),
+                PurePosixPath(
+                    skill_dir.joinpath(
+                        *(p.replace("\\", "/") for p in path_parts)
+                    ).as_posix()
+                ),
             ),
             content,
+            ctx=tool_context,
         )
     )
 
@@ -653,13 +716,12 @@ def _build_skill_system_instruction(
   if script_execution_enabled and skills_folder_posix is not None:
     steps.append(
         "NOTE ON ENVIRONMENT EXECUTION: When using"
-        f" `{p}{_RUN_SKILL_SCRIPT_TOOL_NAME}` with the `command` parameter, all"
+        f" `{p}{_RUN_SKILL_SCRIPT_TOOL_NAME}`, all"
         " skill resources (including scripts and assets) are materialized in"
         " the execution environment under"
-        f" `{skills_folder_posix}/<skill_name>/`. Always specify file and"
-        " script paths relative to or starting with"
-        f" `{skills_folder_posix}/<skill_name>/` (e.g.,"
-        f" `{skills_folder_posix}/<skill_name>/scripts/<script_name>`)."
+        f" `{skills_folder_posix}/<skill_name>/` and scripts execute with that"
+        " skill directory as their working directory (e.g., reference bundled"
+        " assets as `assets/<asset_name>`)."
     )
 
   instruction = (
@@ -752,6 +814,7 @@ class SearchSkillsTool(BaseTool):
         description=description,
     )
     self._toolset = toolset
+    self._registry = toolset._registry
 
   def _get_declaration(self) -> types.FunctionDeclaration | None:
     properties = {
@@ -780,7 +843,7 @@ class SearchSkillsTool(BaseTool):
           "error_code": "INVALID_ARGUMENTS",
       }
     try:
-      results = await self._toolset._registry.search_skills(query=query)
+      results = await self._registry.search_skills(query=query)
       formatted_results = []
       for r in results:
         if r.name in self._toolset._skills:
@@ -797,6 +860,16 @@ class SearchSkillsTool(BaseTool):
           "error": f"Failed to search skills from registry: {e}",
           "error_code": "REGISTRY_ERROR",
       }
+
+
+def _list_skill_resources(skill: models.Skill) -> list[str]:
+  """Returns the relative resource paths bundled with a skill."""
+  resources = skill.resources
+  return [
+      *(f"references/{name}" for name in resources.list_references()),
+      *(f"assets/{name}" for name in resources.list_assets()),
+      *(f"scripts/{name}" for name in resources.list_scripts()),
+  ]
 
 
 class LoadSkillTool(BaseTool):
@@ -884,6 +957,8 @@ class LoadSkillTool(BaseTool):
         "instructions": instructions,
         "frontmatter": skill.frontmatter.model_dump(),
     }
+    if resources := _list_skill_resources(skill):
+      result["resources"] = resources
     if evicted:
       # Tell the model, rather than letting the declarations quietly vanish.
       result["unloaded_skills"] = evicted
@@ -1232,17 +1307,48 @@ import sys
 import json as _json
 import subprocess
 import runpy
+from pathlib import PurePosixPath
+from pathlib import PureWindowsPath
 _files = {files_dict!r}
 def _materialize_and_run():
   _orig_cwd = os.getcwd()
   with tempfile.TemporaryDirectory() as td:
+    _real_base = os.path.realpath(td)
+    _seen_paths = set()
     for rel_path, content in _files.items():
-      norm_rel = os.path.normpath(rel_path)
-      if norm_rel.startswith('..') or os.path.isabs(norm_rel):
+      posix_rel = rel_path.replace('\\\\', '/')
+      _sub_dir, _sep, name = posix_rel.partition('/')
+      if not _sep:
+        name = _sub_dir
+      p = PurePosixPath(name)
+      normalized = p.as_posix()
+      if (
+          not normalized
+          or normalized == '.'
+          or p.is_absolute()
+          or '..' in p.parts
+          or PureWindowsPath(name).is_absolute()
+          or bool(PureWindowsPath(name).drive)
+          or PureWindowsPath(normalized).is_absolute()
+          or bool(PureWindowsPath(normalized).drive)
+      ):
         raise PermissionError(
-            'Path traversal blocked in skill file: ' + rel_path
+            f'Path traversal detected: {{rel_path!r}}'
         )
-      full_path = os.path.join(os.path.abspath(td), norm_rel)
+      _safe = os.path.realpath(os.path.join(td, posix_rel))
+      if (
+          _safe == _real_base
+          or os.path.commonpath([_real_base, _safe]) != _real_base
+      ):
+        raise PermissionError(
+            f'Path traversal detected: {{rel_path!r}}'
+        )
+      if _safe in _seen_paths:
+        raise ValueError(
+            f'Duplicate normalized path detected: {{normalized!r}}'
+        )
+      _seen_paths.add(_safe)
+      full_path = _safe
       os.makedirs(os.path.dirname(full_path), exist_ok=True)
       mode = 'wb' if isinstance(content, bytes) else 'w'
       with open(full_path, mode,
@@ -1411,23 +1517,23 @@ _materialize_and_run()
         When generated files are saved, also includes ``saved_artifacts``.
         When generated files are skipped, also includes ``skipped_artifacts``.
     """
-    code = self._build_wrapper_code(
-        skill, file_path, script_args, short_options, positional_args
-    )
-    if code is None:
-      if "." in file_path:
-        ext_msg = f"'.{file_path.rsplit('.', 1)[-1]}'"
-      else:
-        ext_msg = "(no extension)"
-      return {
-          "error": (
-              f"Unsupported script type {ext_msg}."
-              " Supported types: .py, .sh, .bash"
-          ),
-          "error_code": "UNSUPPORTED_SCRIPT_TYPE",
-      }
-
     try:
+      code = self._build_wrapper_code(
+          skill, file_path, script_args, short_options, positional_args
+      )
+      if code is None:
+        if "." in file_path:
+          ext_msg = f"'.{file_path.rsplit('.', 1)[-1]}'"
+        else:
+          ext_msg = "(no extension)"
+        return {
+            "error": (
+                f"Unsupported script type {ext_msg}."
+                " Supported types: .py, .sh, .bash"
+            ),
+            "error_code": "UNSUPPORTED_SCRIPT_TYPE",
+        }
+
       # Execute the self-contained script using the underlying executor
       result = await asyncio.to_thread(
           self._base_executor.execute_code,
@@ -1600,12 +1706,15 @@ _materialize_and_run()
       nonce: str | None = None,
   ) -> str | None:
     """Builds a self-extracting Python script."""
-    ext = ""
-    if "." in file_path:
-      ext = file_path.rsplit(".", 1)[-1].lower()
+    normalized_file = _validate_skill_subpath(
+        file_path, sub_dir="scripts", strip_sub_dir=True
+    )
 
-    if not file_path.startswith("scripts/"):
-      file_path = f"scripts/{file_path}"
+    ext = ""
+    if "." in normalized_file:
+      ext = normalized_file.rsplit(".", 1)[-1].lower()
+
+    file_path = f"scripts/{normalized_file}"
 
     files_dict = {}
     for ref_name in skill.resources.list_references():
@@ -1642,42 +1751,20 @@ _materialize_and_run()
     )
 
     if ext == "py":
-      argv_list = [file_path]
-      if isinstance(script_args, list):
-        argv_list.extend(str(v) for v in script_args)
-      else:
-        if isinstance(script_args, dict):
-          for k, v in script_args.items():
-            argv_list.extend([f"--{k}", str(v)])
-
-        if short_options:
-          for k, v in short_options.items():
-            argv_list.extend([f"-{k}", str(v)])
-
-        if positional_args:
-          argv_list.append("--")
-          argv_list.extend(str(v) for v in positional_args)
-
+      argv_list = [
+          file_path,
+          *_build_script_cli_args(script_args, short_options, positional_args),
+      ]
       code += self._WRAPPER_PYTHON_TEMPLATE.format(
           argv_list=argv_list,
           file_path=file_path,
       )
     elif ext in ("sh", "bash"):
-      arr = ["bash", file_path]
-      if isinstance(script_args, list):
-        arr.extend(str(v) for v in script_args)
-      else:
-        if isinstance(script_args, dict):
-          for k, v in script_args.items():
-            arr.extend([f"--{k}", str(v)])
-
-        if short_options:
-          for k, v in short_options.items():
-            arr.extend([f"-{k}", str(v)])
-
-        if positional_args:
-          arr.append("--")
-          arr.extend(positional_args)
+      arr = [
+          "bash",
+          file_path,
+          *_build_script_cli_args(script_args, short_options, positional_args),
+      ]
       timeout = self._script_timeout
       code += self._WRAPPER_SHELL_TEMPLATE.format(
           arr=arr,
@@ -1703,6 +1790,37 @@ _materialize_and_run()
     return code
 
 
+def _build_script_cli_args(
+    script_args: dict[str, Any] | list[Any] | None,
+    short_options: dict[str, Any] | None = None,
+    positional_args: list[Any] | None = None,
+) -> list[str]:
+  """Formats structured script options and arguments into an argv tail."""
+  if isinstance(script_args, list):
+    return [str(v) for v in script_args]
+  cli_args: list[str] = []
+  if isinstance(script_args, dict):
+    for k, v in script_args.items():
+      cli_args.extend([f"--{k}", str(v)])
+  if short_options:
+    for k, v in short_options.items():
+      cli_args.extend([f"-{k}", str(v)])
+  if positional_args:
+    cli_args.append("--")
+    cli_args.extend(str(v) for v in positional_args)
+  return cli_args
+
+
+def _script_interpreter_for_path(file_path: str) -> str | None:
+  """Returns the interpreter binary for a supported skill script extension."""
+  ext = file_path.rsplit(".", 1)[-1].lower() if "." in file_path else ""
+  if ext == "py":
+    return "python3"
+  if ext in ("sh", "bash"):
+    return "bash"
+  return None
+
+
 class RunSkillScriptTool(BaseTool):
   """Tool to execute scripts from a skill's scripts/ directory."""
 
@@ -1716,34 +1834,6 @@ class RunSkillScriptTool(BaseTool):
     self._toolset = toolset
 
   def _get_declaration(self) -> types.FunctionDeclaration | None:
-    if self._toolset._env is not None:
-      return types.FunctionDeclaration(
-          name=self.name,
-          description=self.description,
-          parameters_json_schema={
-              "type": "object",
-              "properties": {
-                  "skill_name": {
-                      "type": "string",
-                      "description": "The name of the skill.",
-                  },
-                  "file_path": {
-                      "type": "string",
-                      "description": (
-                          "The relative path to the script (e.g.,"
-                          " 'scripts/setup.py')."
-                      ),
-                  },
-                  "command": {
-                      "type": "string",
-                      "description": (
-                          "The command to execute in the environment."
-                      ),
-                  },
-              },
-              "required": ["skill_name", "file_path", "command"],
-          },
-      )
     return types.FunctionDeclaration(
         name=self.name,
         description=self.description,
@@ -1801,7 +1891,6 @@ class RunSkillScriptTool(BaseTool):
     # Standardized arguments: skill_name and file_path.
     skill_name: str | None = args.get("skill_name")
     file_path: str | None = args.get("file_path")
-    command: str | None = args.get("command")
     script_args: Any = args.get("args")
     short_options: Any = args.get("short_options")
     positional_args: Any = args.get("positional_args")
@@ -1822,44 +1911,47 @@ class RunSkillScriptTool(BaseTool):
         _hallucination.MaybeHallucinated(file_path),
     )
 
+    if "command" in args:
+      return {
+          "error": (
+              "Argument 'command' is not supported; pass script arguments"
+              " via 'args', 'short_options', or 'positional_args'."
+          ),
+          "error_code": "INVALID_ARGUMENTS",
+      }
+
+    errors = []
+    if script_args is not None and not isinstance(script_args, (dict, list)):
+      errors.append(
+          "'args' must be a JSON object (dict) or a list of strings,"
+          f" got {type(script_args).__name__}."
+      )
+
+    if short_options is not None and not isinstance(short_options, dict):
+      errors.append(
+          "'short_options' must be a JSON object (dict),"
+          f" got {type(short_options).__name__}."
+      )
+
+    if positional_args is not None and not isinstance(positional_args, list):
+      errors.append(
+          "'positional_args' must be a list of strings,"
+          f" got {type(positional_args).__name__}."
+      )
+
+    if isinstance(script_args, list) and (short_options or positional_args):
+      errors.append(
+          "Cannot specify 'short_options' or 'positional_args' when 'args'"
+          " is a list."
+      )
+
+    if errors:
+      return {
+          "error": "\n".join(errors),
+          "error_code": "INVALID_ARGUMENTS",
+      }
+
     env = self._toolset._env
-    if env is not None:
-      if command is None or not isinstance(command, str) or not command:
-        return {
-            "error": "Argument 'command' is required and must be a string.",
-            "error_code": "INVALID_ARGUMENTS",
-        }
-    else:
-      errors = []
-      if script_args is not None and not isinstance(script_args, (dict, list)):
-        errors.append(
-            "'args' must be a JSON object (dict) or a list of strings,"
-            f" got {type(script_args).__name__}."
-        )
-
-      if short_options is not None and not isinstance(short_options, dict):
-        errors.append(
-            "'short_options' must be a JSON object (dict),"
-            f" got {type(short_options).__name__}."
-        )
-
-      if positional_args is not None and not isinstance(positional_args, list):
-        errors.append(
-            "'positional_args' must be a list of strings,"
-            f" got {type(positional_args).__name__}."
-        )
-
-      if isinstance(script_args, list) and (short_options or positional_args):
-        errors.append(
-            "Cannot specify 'short_options' or 'positional_args' when 'args'"
-            " is a list."
-        )
-
-      if errors:
-        return {
-            "error": "\n".join(errors),
-            "error_code": "INVALID_ARGUMENTS",
-        }
 
     try:
       skill = await self._toolset._get_or_fetch_skill(
@@ -1920,11 +2012,42 @@ class RunSkillScriptTool(BaseTool):
       )
 
     if env is not None:
+      interpreter = _script_interpreter_for_path(file_path)
+      if interpreter is None:
+        ext_msg = (
+            f"'.{file_path.rsplit('.', 1)[-1]}'"
+            if "." in file_path
+            else "(no extension)"
+        )
+        return {
+            "error": (
+                f"Unsupported script type {ext_msg}."
+                " Supported types: .py, .sh, .bash"
+            ),
+            "error_code": "UNSUPPORTED_SCRIPT_TYPE",
+        }
+      await _env_utils.ensure_initialized(env, tool_context)
       try:
-        await self._ensure_skill_materialized_in_env(skill, file_path, env)
+        script_path = await self._ensure_skill_materialized_in_env(
+            skill, file_path, env, tool_context
+        )
+        skill_dir = PurePosixPath(
+            (cast(Path, self._toolset.skills_folder) / skill.name).as_posix()
+        )
+        argv = [
+            interpreter,
+            script_path.relative_to(skill_dir).as_posix(),
+            *_build_script_cli_args(
+                script_args, short_options, positional_args
+            ),
+        ]
+        command = (
+            f"cd {_shlex.quote(skill_dir.as_posix())} && {_shlex.join(argv)}"
+        )
         result = await env.execute(
-            command=cast(str, command),
+            command=command,
             timeout=self._toolset._script_timeout,
+            ctx=tool_context,
         )
         skill_telemetry.script_exit_code = result.exit_code
         return {
@@ -1955,7 +2078,7 @@ class RunSkillScriptTool(BaseTool):
     code_executor = self._toolset._code_executor
     if code_executor is None:
       agent = tool_context._invocation_context.agent
-      if hasattr(agent, "code_executor"):
+      if agent is not None and hasattr(agent, "code_executor"):
         code_executor = agent.code_executor
     if code_executor is None:
       return {
@@ -1983,33 +2106,75 @@ class RunSkillScriptTool(BaseTool):
     )
 
   async def _ensure_skill_materialized_in_env(
-      self, skill: models.Skill, file_path: str, env: BaseEnvironment
-  ) -> None:
-    # JIT Materialization: Check if the script exists in the environment.
-    # If not, write all skill resources (including scripts) to the environment.
+      self,
+      skill: models.Skill,
+      file_path: str,
+      env: BaseEnvironment,
+      tool_context: ToolContext,
+  ) -> PurePosixPath:
+    """Writes the skill into the environment unless it holds this version.
+
+    The digest of the version last written is kept in a marker file in the
+    skill's folder in the environment, not on the toolset. One toolset can
+    serve several sandboxes, another process can write the same sandbox, and
+    a recreated sandbox starts empty, so the version has to be read from the
+    sandbox itself. The marker is written after every resource, so a failed
+    or partial write is retried by the next run.
+
+    Without `revalidate_skills`, a copy of another version is kept unless it
+    lacks the requested script.
+
+    Only writes. `BaseEnvironment` has no delete, so a resource the new version
+    dropped stays on disk.
+
+    Returns:
+      The path of the script in the environment.
+    """
     skills_folder = self._toolset.skills_folder
     if skills_folder is None:
       raise RuntimeError(
           "skills_folder is not set and no environment working_dir available."
       )
     skill_dir = skills_folder / skill.name
-    if not file_path.startswith("scripts/"):
-      rel_script = f"scripts/{file_path}"
-    else:
-      rel_script = file_path
-    script_path = skill_dir / rel_script
+    normalized_file = _validate_skill_subpath(
+        file_path, base_dir=skill_dir, sub_dir="scripts", strip_sub_dir=True
+    )
+    script_path = PurePosixPath(
+        (skill_dir / "scripts" / normalized_file).as_posix()
+    )
 
+    marker_path = cast(
+        Path,
+        PurePosixPath((skill_dir / _SKILL_HASH_MARKER_FILE).as_posix()),
+    )
+    content_hash = _skill_content_hash(skill)
+    marker: bytes | None
     try:
-      await env.read_file(cast(Path, PurePosixPath(script_path.as_posix())))
-      script_exists = True
+      marker = await env.read_file(marker_path, ctx=tool_context)
     except FileNotFoundError:
-      script_exists = False
+      marker = None
 
-    if not script_exists:
+    if marker is None:
+      stale = True
+    elif marker.decode("utf-8", errors="replace").strip() == content_hash:
+      stale = False
+    elif self._toolset._revalidate_skills:
+      stale = True
+    else:
+      # Without revalidate_skills the written copy is kept, but a script it
+      # lacks still triggers a write, as before the marker existed.
+      try:
+        await env.read_file(cast(Path, script_path), ctx=tool_context)
+        stale = False
+      except FileNotFoundError:
+        stale = True
+    if stale:
       logger.info(
           "Materializing skill resources for %s in environment", skill.name
       )
-      await _write_skill_resources_to_env(skill, skill_dir, env)
+      await _write_skill_resources_to_env(skill, skill_dir, env, tool_context)
+      await env.write_file(marker_path, content_hash, ctx=tool_context)
+    return script_path
 
   def _detect_error_in_response(self, response: Any) -> Optional[str]:
     """Telemetry hook: returns an error type if the response indicates an error."""
@@ -2034,7 +2199,7 @@ class SkillToolset(BaseToolset):
       skills_folder: Path | str | None = None,
       script_timeout: int = _DEFAULT_SCRIPT_TIMEOUT,
       save_output_artifacts: bool = False,
-      additional_tools: list[ToolUnion] | None = None,
+      additional_tools: Sequence[ToolUnion | BaseNode] | None = None,
       tool_name_prefix: str | None = None,
       tool_filter: ToolPredicate | list[str] | None = None,
       discovery_mode: SkillDiscoveryMode = SkillDiscoveryMode.LAZY,
@@ -2056,15 +2221,16 @@ class SkillToolset(BaseToolset):
       save_output_artifacts: Optional flag to automatically save files generated
         by skill scripts as artifacts in the artifact service. Only supported
         with code_executor (not environment). Defaults to False.
-      additional_tools: Optional list of `BaseTool` or `BaseToolset` instances
-        to be made available to the agent when certain skills are activated.
+      additional_tools: Optional list of callables, `BaseTool`, `BaseToolset`,
+        or `BaseNode` instances to be made available to the agent when certain
+        skills are activated.
       tool_name_prefix: Optional prefix to prepend to tool names.
       tool_filter: Optional filter to select specific tools.
       discovery_mode: How the local catalog reaches the model. Defaults to
         `LAZY`, where it calls `list_skills`. `EAGER` drops that tool and
         injects the catalog into the system instruction instead.
-      lifecycle_config: How long skills stay active once loaded, how many may
-        be at once, and whether they are rechecked against their definition.
+      lifecycle_config: How long skills stay active once loaded, how many may be
+        at once, and whether they are rechecked against their definition.
         Defaults to leaving every skill active for the rest of the session,
         which is how skills behaved before this existed.
 
@@ -2072,7 +2238,12 @@ class SkillToolset(BaseToolset):
       ValueError: If both `code_executor` and `environment` are given, or on a
         duplicate skill name or a relative `skills_folder`.
     """
-    super().__init__(tool_filter=tool_filter, tool_name_prefix=tool_name_prefix)
+    # Loading a skill changes the tools mid-turn, so they are not cached.
+    super().__init__(
+        tool_filter=tool_filter,
+        tool_name_prefix=tool_name_prefix,
+        disable_invocation_cache=True,
+    )
 
     config = lifecycle_config or SkillLifecycleConfig()
     # Copy the overrides: editing the config later must not change a session
@@ -2087,9 +2258,6 @@ class SkillToolset(BaseToolset):
         in ({config.default_mode} | set(config.skill_overrides.values()))
     )
     self._revalidate_skills = config.enabled and config.revalidate_skills
-    # Digest last written into the sandbox, per skill, so a stale skill is
-    # rewritten once rather than every request.
-    self._materialized_skill_hashes: dict[str, str] = {}
 
     skills = skills or []
 
@@ -2126,14 +2294,15 @@ class SkillToolset(BaseToolset):
       self._skills_folder = Path(skills_folder)
     self._script_timeout = script_timeout
     self._save_output_artifacts = save_output_artifacts
-    # Needed for mid-turn reloading of skill tools.
-    self._use_invocation_cache = False
     # Cache fetched remote skill definitions per turn to reduce requests to registry
     self._fetched_skill_cache: collections.OrderedDict[
         str,
         dict[str, models.Skill | asyncio.Future[models.Skill | None] | None],
     ] = collections.OrderedDict()
     self._max_cache_turns = 16
+
+    from ..agents.llm_agent import _wrap_base_node_as_tool
+    from ..workflow._base_node import BaseNode
 
     self._provided_tools_by_name = {}
     self._provided_toolsets = []
@@ -2142,6 +2311,9 @@ class SkillToolset(BaseToolset):
         self._provided_toolsets.append(tool_union)
       elif isinstance(tool_union, BaseTool):
         self._provided_tools_by_name[tool_union.name] = tool_union
+      elif isinstance(tool_union, BaseNode):
+        nt = _wrap_base_node_as_tool(tool_union)
+        self._provided_tools_by_name[nt.name] = nt
       elif callable(tool_union):
         ft = FunctionTool(tool_union)
         self._provided_tools_by_name[ft.name] = ft
@@ -2170,7 +2342,9 @@ class SkillToolset(BaseToolset):
     if self._skills_folder is not None:
       return self._skills_folder
     if self._env is not None:
-      return self._env.working_dir / "skills"
+      working_dir = _env_utils.working_dir_or_none(self._env)
+      if working_dir is not None:
+        return working_dir / "skills"
     return None
 
   def _has_script_execution(self, context: ReadonlyContext | None) -> bool:
@@ -2226,7 +2400,10 @@ class SkillToolset(BaseToolset):
     if not activated_skills:
       return []
 
-    additional_tool_names = set()
+    # Insertion-ordered so a newly activated skill appends its tools after the
+    # ones earlier turns already declared; reordering the declarations would
+    # change the request prefix and invalidate the model's prompt cache.
+    additional_tool_names: dict[str, None] = {}
     for skill_name in activated_skills:
       skill = await self._get_or_fetch_skill(
           skill_name, readonly_context.invocation_id
@@ -2236,7 +2413,7 @@ class SkillToolset(BaseToolset):
             "adk_additional_tools"
         )
         if additional_tools:
-          additional_tool_names.update(additional_tools)
+          additional_tool_names.update(dict.fromkeys(additional_tools))
 
     if not additional_tool_names:
       return []
@@ -2614,9 +2791,10 @@ class SkillToolset(BaseToolset):
       self, skills: list[models.Skill]
   ) -> SkillToolset:
     """Creates a new SkillToolset with identical configuration but modified skills."""
-    additional_tools = (
-        list(self._provided_tools_by_name.values()) + self._provided_toolsets
-    )
+    additional_tools: list[ToolUnion] = [
+        *self._provided_tools_by_name.values(),
+        *self._provided_toolsets,
+    ]
     return SkillToolset(
         skills=skills,
         registry=self._registry,
@@ -2658,17 +2836,20 @@ class SkillToolset(BaseToolset):
       self, *, tool_context: ToolContext, llm_request: LlmRequest
   ) -> None:
     """Processes the outgoing LLM request to include available skills."""
-    if self._env is not None and not self._env.is_initialized:
-      await self._env.initialize()
     selected_core_tools = {
         t.name for t in self._tools if self._is_tool_selected(t, tool_context)
     }
+
+    # None while the environment has no working_dir yet.
+    # TODO: Read the working directory through a method that takes `ctx`, so
+    # a session-scoped environment can answer from `ctx.state`.
+    skills_folder = self.skills_folder
 
     instructions = [
         _build_skill_system_instruction(
             prefix=self.tool_name_prefix,
             allowed_tools=selected_core_tools,
-            skills_folder=self.skills_folder,
+            skills_folder=skills_folder,
             script_execution_enabled=self._offers_script_tool(tool_context),
             unload_enabled=self._lifecycle_enabled,
         )
@@ -2772,16 +2953,6 @@ class SkillToolset(BaseToolset):
         raise skill
       if skill is None or _skill_content_hash(skill) == loaded_hash:
         continue
-      try:
-        await self._rematerialize_skill(skill)
-      except Exception as e:  # pylint: disable=broad-exception-caught
-        # Still worth re-stating the skill; only the sandbox copy is stale.
-        logger.warning(
-            "Could not refresh skill '%s' in the environment: %s",
-            skill_name,
-            e,
-            exc_info=e,
-        )
       logger.info(
           "Skill '%s' changed since it was loaded; re-stating it.", skill_name
       )
@@ -2793,33 +2964,11 @@ class SkillToolset(BaseToolset):
       )
     return instructions
 
-  async def _rematerialize_skill(self, skill: models.Skill) -> None:
-    """Rewrites a changed skill's resources into the environment.
-
-    Scripts are copied into the sandbox on first run and left there, so
-    without this the model would run the old copy of a script it has just been
-    re-briefed on.
-
-    Only writes. `BaseEnvironment` has no delete, so a resource the new version
-    dropped stays on disk; the re-stated instructions no longer mention it.
-    """
-    env = self._env
-    skills_folder = self.skills_folder
-    if env is None or skills_folder is None:
-      return
-    content_hash = _skill_content_hash(skill)
-    if self._materialized_skill_hashes.get(skill.name) == content_hash:
-      return
-    if not env.is_initialized:
-      await env.initialize()
-    await _write_skill_resources_to_env(skill, skills_folder / skill.name, env)
-    self._materialized_skill_hashes[skill.name] = content_hash
-
   @override
   async def close(self) -> None:
     """Performs cleanup and releases resources held by the toolset."""
-    if self._env is not None and self._env.is_initialized:
-      await self._env.close()
+    if self._env is not None:
+      await _env_utils.close_if_initialized(self._env)
     for turn_cache in self._fetched_skill_cache.values():
       for cached in turn_cache.values():
         if isinstance(cached, asyncio.Future) and not cached.done():

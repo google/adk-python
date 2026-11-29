@@ -25,8 +25,11 @@ from typing import Any
 from typing import AsyncIterator
 from typing import Awaitable
 from typing import Callable
+from typing import cast
+from typing import Iterator
 from typing import Literal
 from typing import Mapping
+from typing import TYPE_CHECKING
 
 import click
 from fastapi import FastAPI
@@ -43,7 +46,6 @@ from opentelemetry.sdk.trace import TracerProvider
 from pydantic import BaseModel
 from starlette.concurrency import run_in_threadpool
 from starlette.types import Lifespan
-from watchdog.observers import Observer
 
 from ..auth.credential_service.in_memory_credential_service import InMemoryCredentialService
 from ..runners import Runner
@@ -62,6 +64,14 @@ from .utils.service_factory import _create_task_store_from_options
 from .utils.service_factory import create_artifact_service_from_options
 from .utils.service_factory import create_memory_service_from_options
 from .utils.service_factory import create_session_service_from_options
+
+if TYPE_CHECKING:
+  from collections.abc import Sequence
+
+  # watchdog types Observer as a factory, so type checkers see its base class.
+  from watchdog.observers.api import BaseObserver as Observer
+else:
+  from watchdog.observers import Observer
 
 _ALLOWED_AGENT_ENGINE_CLASS_METHODS = frozenset(
     method["name"] for method in _AGENT_ENGINE_CLASS_METHODS
@@ -83,7 +93,7 @@ _LAZY_SERVICE_IMPORTS: dict[str, str] = {
 }
 
 
-def __getattr__(name: str):
+def __getattr__(name: str) -> object:
   """Lazily import defaults so patching in tests keeps working."""
   if name not in _LAZY_SERVICE_IMPORTS:
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
@@ -120,7 +130,9 @@ def get_fast_api_app(
     logo_text: str | None = None,
     logo_image_url: str | None = None,
     auto_create_session: bool = False,
-    trigger_sources: list[Literal["pubsub", "eventarc"]] | None = None,
+    trigger_sources: (
+        list[Literal["pubsub", "eventarc"]] | Sequence[str] | None
+    ) = None,
     trigger_oidc_audience: str | None = None,
     trigger_oidc_service_accounts: list[str] | None = None,
     trigger_auth_verifier: (
@@ -157,8 +169,10 @@ def get_fast_api_app(
     memory_service_uri: URI for the memory service. Uses local memory service if
       None.
     use_local_storage: Whether to use local storage for session and artifacts.
-    eval_storage_uri: URI for evaluation storage. If provided, uses GCS
-      managers.
+    eval_storage_uri: URI for evaluation storage. Supports ``gs://<bucket>``
+      for GCS and ``file://<path>`` for a local directory. When omitted,
+      ``ADK_EVAL_STORAGE_URI`` is used if set, and local eval files default to
+      ``agents_dir``.
     allow_origins: List of allowed origins for CORS.
     web: Whether to enable the web UI and serve its assets.
     a2a: Whether to enable Agent-to-Agent (A2A) protocol support.
@@ -234,23 +248,21 @@ def get_fast_api_app(
     agents_dir = str(agents_path.parent)
 
   # Set up eval managers.
-  if eval_storage_uri:
-    from .utils import evals
+  from .utils import _eval_storage
 
-    gcs_eval_managers = evals.create_gcs_eval_managers_from_uri(
-        eval_storage_uri
-    )
-    eval_sets_manager = gcs_eval_managers.eval_sets_manager
-    eval_set_results_manager = gcs_eval_managers.eval_set_results_manager
-  else:
-    this_module = sys.modules[__name__]
-    eval_sets_manager = this_module.LocalEvalSetsManager(agents_dir=agents_dir)
-    eval_set_results_manager = this_module.LocalEvalSetResultsManager(
-        agents_dir=agents_dir
-    )
+  this_module = sys.modules[__name__]
+  eval_sets_manager, eval_set_results_manager = (
+      _eval_storage.create_eval_managers(
+          eval_storage_uri,
+          agents_dir,
+          local_eval_sets_manager_cls=this_module.LocalEvalSetsManager,
+          local_eval_set_results_manager_cls=(
+              this_module.LocalEvalSetResultsManager
+          ),
+      )
+  )
 
   # initialize Agent Loader if not passed as argument
-  this_module = sys.modules[__name__]
   if agent_loader is None:
     if web:
       agent_loader = this_module.NestedAgentLoader(original_agents_dir)
@@ -260,15 +272,6 @@ def get_fast_api_app(
     if is_single_agent and isinstance(agent_loader, this_module.AgentLoader):
       if single_agent_name is not None:
         agent_loader._set_single_agent_mode(single_agent_name, agents_dir)
-  # The built-in agents include the agent builder assistant, which writes
-  # arbitrary files -- Python included -- that the server then imports. The
-  # dev server has no authentication, so they are only safe where nobody else
-  # can reach it: a loopback bind, which the DNS-rebinding and Origin guards
-  # also cover. An unknown bind (None) is treated as exposed.
-  agent_loader._allow_special_agents = (
-      web and bind_host is not None and _is_loopback_address(bind_host)
-  )
-
   # services.py lives in the folder the user passed, not the rewritten parent.
   load_services_module(original_agents_dir)
 
@@ -285,7 +288,9 @@ def get_fast_api_app(
   session_service = create_session_service_from_options(
       base_dir=agents_dir,
       session_service_uri=session_service_uri,
-      session_db_kwargs=session_db_kwargs,
+      session_db_kwargs=(
+          dict(session_db_kwargs) if session_db_kwargs is not None else None
+      ),
       use_local_storage=use_local_storage,
   )
 
@@ -306,6 +311,7 @@ def get_fast_api_app(
   # Instantiate the appropriate server class based on web option
   # If web=True, use DevServer (includes all endpoints: production + dev)
   # If web=False, use ApiServer (production-safe endpoints only)
+  ServerClass: type[ApiServer]
   if web:
     try:
       from .dev_server import DevServer
@@ -347,11 +353,6 @@ def get_fast_api_app(
       avatar_config=avatar_config,
       max_llm_calls=max_llm_calls,
   )
-  # DevServer allows the built-in agents by default. Follow the loader, so a
-  # refused request gets the server's 403 rather than a 500 from the loader's
-  # PermissionError.
-  adk_web_server._allow_special_agents = agent_loader._allow_special_agents
-
   # In single agent mode, use that agent as the default app.
   if is_single_agent:
     adk_web_server.default_app_name = single_agent_name
@@ -383,7 +384,7 @@ def get_fast_api_app(
 
   if reload_agents:
 
-    def setup_observer(observer: Observer, adk_web_server: ApiServer):
+    def setup_observer(observer: Observer, adk_web_server: ApiServer) -> None:
       agent_change_handler = AgentChangeEventHandler(
           agent_loader=agent_loader,
           runners_to_clean=adk_web_server.runners_to_clean,
@@ -392,7 +393,7 @@ def get_fast_api_app(
       observer.schedule(agent_change_handler, agents_dir, recursive=True)
       observer.start()
 
-    def tear_down_observer(observer: Observer, _: ApiServer):
+    def tear_down_observer(observer: Observer, _: ApiServer) -> None:
       observer.stop()
       observer.join()
 
@@ -422,18 +423,21 @@ def get_fast_api_app(
     outer_lifespan = lifespan
 
     @asynccontextmanager
-    async def _a2a_lifespan(app_instance: FastAPI):
+    async def _a2a_lifespan(
+        app_instance: FastAPI,
+    ) -> AsyncIterator[Mapping[str, Any] | None]:
       try:
         if outer_lifespan:
           async with outer_lifespan(app_instance) as ctx:
             yield ctx
         else:
-          yield
+          yield None
       finally:
         logger.info("Disposing A2A task store engine")
         await a2a_task_store.engine.dispose()
 
-    lifespan = _a2a_lifespan
+    # Stateless exactly when outer_lifespan is, since it yields outer's state.
+    lifespan = cast("Lifespan[FastAPI]", _a2a_lifespan)
 
   app = adk_web_server.get_fast_api_app(
       lifespan=lifespan,
@@ -456,7 +460,9 @@ def get_fast_api_app(
     # the root agents directory should be an existing folder
     if base_path.exists() and base_path.is_dir():
 
-      def create_a2a_runner_loader(captured_app_name: str):
+      def create_a2a_runner_loader(
+          captured_app_name: str,
+      ) -> Callable[[], Awaitable[Runner]]:
         """Factory function to create A2A runner with proper closure."""
 
         async def _get_a2a_runner_async() -> Runner:
@@ -613,24 +619,12 @@ def get_fast_api_app(
           " tracing."
       )
 
-    @app.middleware("http")
-    async def context_propagation(
-        request: Request, call_next: Callable[[Request], Awaitable[Any]]
-    ) -> Any:
-      ctx = get_propagated_context(request)
-      token = context.attach(ctx)
-      try:
-        response = await call_next(request)
-        return response
-      finally:
-        context.detach(token)
-
     @app.post(
         "/api/reasoning_engine",
         response_model_exclude_none=True,
         response_class=JSONResponse,
     )
-    async def query(request: Request):
+    async def query(request: Request) -> JSONResponse:
       try:
         body = await request.json()
       except json.JSONDecodeError as exc:
@@ -673,7 +667,7 @@ def get_fast_api_app(
         response_model_exclude_none=True,
         response_class=StreamingResponse,
     )
-    async def stream_query(request: Request):
+    async def stream_query(request: Request) -> StreamingResponse:
       try:
         body = await request.json()
       except json.JSONDecodeError as exc:
@@ -708,7 +702,9 @@ def get_fast_api_app(
         # ``next`` avoids raising at the boundary entirely.
         _SENTINEL = object()
 
-        async def _aiter_from_iter(iterator):
+        async def _aiter_from_iter(
+            iterator: Iterator[object],
+        ) -> AsyncIterator[object]:
           while True:
             chunk = await run_in_threadpool(next, iterator, _SENTINEL)
             if chunk is _SENTINEL:
@@ -723,5 +719,17 @@ def get_fast_api_app(
           content=json_generator(content_iter),
           media_type="application/json",
       )
+
+  @app.middleware("http")
+  async def context_propagation(
+      request: Request, call_next: Callable[[Request], Awaitable[Any]]
+  ) -> Any:
+    ctx = get_propagated_context(request)
+    token = context.attach(ctx)
+    try:
+      response = await call_next(request)
+      return response
+    finally:
+      context.detach(token)
 
   return app

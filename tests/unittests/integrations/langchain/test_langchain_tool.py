@@ -16,6 +16,7 @@ from unittest.mock import MagicMock
 
 from google.adk.events.event_actions import EventActions
 from google.adk.integrations.langchain import LangchainTool
+from google.adk.tools.tool_configs import ToolArgsConfig
 from langchain_core.tools import tool
 from langchain_core.tools.structured import StructuredTool
 from pydantic import BaseModel
@@ -115,6 +116,32 @@ async def test_raw_sync_function_with_annotation_works():
 
 
 @pytest.mark.asyncio
+async def test_structured_tool_subclass_without_func_uses_run():
+  """A StructuredTool subclass that overrides _run runs through _run."""
+
+  class AddTool(StructuredTool):
+
+    def _run(self, x: int, y: int) -> int:
+      return x + y
+
+  langchain_tool = LangchainTool(
+      tool=AddTool(name="add", description="Adds", args_schema=AddSchema)
+  )
+  result = await langchain_tool.run_async(
+      args={"x": 1, "y": 3}, tool_context=MagicMock()
+  )
+  assert result == 4
+
+
+def test_plain_structured_tool_without_func_raises():
+  """A plain StructuredTool has no runnable function, so it is rejected."""
+  tool = StructuredTool(name="add", description="Adds", args_schema=AddSchema)
+
+  with pytest.raises(ValueError, match="must have a func"):
+    LangchainTool(tool=tool)
+
+
+@pytest.mark.asyncio
 async def test_return_direct_sets_skip_summarization():
   """A tool with return_direct=True skips summarization on run."""
   langchain_tool = LangchainTool(tool=direct_add)
@@ -174,3 +201,37 @@ async def test_return_direct_default_false_leaves_skip_summarization():
 
   assert result == 4
   assert tool_context.actions.skip_summarization is None
+
+
+def test_from_config_keeps_the_tool_name_and_description():
+  """Options a config leaves out keep the wrapped tool's own metadata."""
+  config = ToolArgsConfig(tool=f"{__name__}.sync_add_with_annotation")
+
+  langchain_tool = LangchainTool.from_config(config, "")
+
+  assert langchain_tool.name == "sync_add_with_annotation"
+  assert langchain_tool.description == "Adds two numbers"
+
+
+def test_from_config_overrides_only_the_name_it_sets():
+  """A config that sets only a name keeps the tool's description."""
+  config = ToolArgsConfig(
+      tool=f"{__name__}.sync_add_with_annotation", name="adder"
+  )
+
+  langchain_tool = LangchainTool.from_config(config, "")
+
+  assert langchain_tool.name == "adder"
+  assert langchain_tool.description == "Adds two numbers"
+
+
+def test_from_config_overrides_only_the_description_it_sets():
+  """A config that sets only a description keeps the tool's name."""
+  config = ToolArgsConfig(
+      tool=f"{__name__}.sync_add_with_annotation", description="Adds"
+  )
+
+  langchain_tool = LangchainTool.from_config(config, "")
+
+  assert langchain_tool.name == "sync_add_with_annotation"
+  assert langchain_tool.description == "Adds"

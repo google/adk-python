@@ -14,8 +14,8 @@
 
 from __future__ import annotations
 
+import keyword
 import os
-from typing import Optional
 
 import click
 
@@ -23,7 +23,7 @@ from ..apps.app import validate_app_name
 from .utils import _onboarding
 
 _INIT_PY_TEMPLATE = """\
-from . import agent
+from . import agent as agent
 """
 
 _AGENT_PY_TEMPLATE = """\
@@ -114,10 +114,10 @@ def _ensure_dotenv_gitignored(agent_folder: str) -> None:
 def _generate_files(
     agent_folder: str,
     *,
-    google_api_key: Optional[str] = None,
-    google_cloud_project: Optional[str] = None,
-    google_cloud_region: Optional[str] = None,
-    model: Optional[str] = None,
+    google_api_key: str | None = None,
+    google_cloud_project: str | None = None,
+    google_cloud_region: str | None = None,
+    model: str | None = None,
     type: str,
 ) -> None:
   """Generates a folder name for the agent."""
@@ -203,11 +203,11 @@ Choose type""",
 def run_cmd(
     agent_name: str,
     *,
-    model: Optional[str],
-    google_api_key: Optional[str],
-    google_cloud_project: Optional[str],
-    google_cloud_region: Optional[str],
-    type: Optional[str],
+    model: str | None,
+    google_api_key: str | None,
+    google_cloud_project: str | None,
+    google_cloud_region: str | None,
+    type: str | None,
 ) -> None:
   """Runs `adk create` command to create agent template.
 
@@ -226,6 +226,12 @@ def run_cmd(
     validate_app_name(app_name)
   except ValueError as exc:
     raise click.BadParameter(str(exc)) from exc
+
+  if not app_name.isidentifier() or keyword.iskeyword(app_name):
+    raise click.BadParameter(
+        f"Invalid agent name '{app_name}': must be a valid Python identifier"
+        " (e.g. 'my_agent', not 'my-agent') and cannot be a Python keyword."
+    )
 
   agent_folder = os.path.join(os.getcwd(), agent_name)
   # check folder doesn't exist or it's empty. Otherwise, throw

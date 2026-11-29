@@ -23,7 +23,8 @@ reports in:
   - `token_usage_v1`: tokens consumed -- a token count. The score is the total,
     and every token type is reported alongside it as a breakdown.
   - `invocation_duration_v1`: wall-clock time the turn took -- seconds, not
-    milliseconds.
+    milliseconds. The score is the total, and where it went -- model, tool,
+    framework -- is reported alongside it as a breakdown.
 
 Lower is better for all four. Every value is reported **per invocation** (per
 conversation turn): each per-invocation result holds that turn's own value, and
@@ -57,7 +58,6 @@ the whole conversation), sum the reported per-invocation values.
 from __future__ import annotations
 
 from collections.abc import Callable
-from typing import Optional
 
 from typing_extensions import override
 
@@ -68,6 +68,7 @@ from .eval_case import get_all_usage_metadata
 from .eval_case import Invocation
 from .eval_case import InvocationEvent
 from .eval_case import InvocationEvents
+from .eval_metrics import DurationDetails
 from .eval_metrics import EvalMetric
 from .eval_metrics import TokenUsageDetails
 from .evaluator import EvalStatus
@@ -76,7 +77,7 @@ from .evaluator import Evaluator
 from .evaluator import PerInvocationResult
 
 
-def _reject_threshold(eval_metric: Optional[EvalMetric]) -> None:
+def _reject_threshold(eval_metric: EvalMetric | None) -> None:
   """Rejects a threshold configured on an informational efficiency metric.
 
   These metrics report a value and never pass or fail, so a threshold has no
@@ -106,7 +107,7 @@ def _is_model_call_event(event: InvocationEvent) -> bool:
 
 def _evaluate_efficiency_metric(
     actual_invocations: list[Invocation],
-    compute_value_fn: Callable[[Invocation], Optional[float]],
+    compute_value_fn: Callable[[Invocation], float | None],
 ) -> EvaluationResult:
   """Evaluates an efficiency metric across invocations using the provided computation function."""
   per_invocation_results = []
@@ -153,20 +154,20 @@ class _ToolCallCountV1Evaluator(Evaluator):
 
   def __init__(
       self,
-      eval_metric: Optional[EvalMetric] = None,
+      eval_metric: EvalMetric | None = None,
   ):
     _reject_threshold(eval_metric)
     self._eval_metric = eval_metric
 
-  def _compute_value(self, invocation: Invocation) -> Optional[float]:
+  def _compute_value(self, invocation: Invocation) -> float | None:
     return float(len(get_all_tool_calls(invocation.intermediate_data)))
 
   @override
   def evaluate_invocations(
       self,
       actual_invocations: list[Invocation],
-      expected_invocations: Optional[list[Invocation]] = None,
-      conversation_scenario: Optional[ConversationScenario] = None,
+      expected_invocations: list[Invocation] | None = None,
+      conversation_scenario: ConversationScenario | None = None,
   ) -> EvaluationResult:
     # Efficiency metrics are reference-free, so expected invocations and
     # conversation scenarios are not used.
@@ -193,12 +194,12 @@ class _InferenceCallCountV1Evaluator(Evaluator):
 
   def __init__(
       self,
-      eval_metric: Optional[EvalMetric] = None,
+      eval_metric: EvalMetric | None = None,
   ):
     _reject_threshold(eval_metric)
     self._eval_metric = eval_metric
 
-  def _compute_value(self, invocation: Invocation) -> Optional[float]:
+  def _compute_value(self, invocation: Invocation) -> float | None:
     if not isinstance(invocation.intermediate_data, InvocationEvents):
       return None
     model_events = [
@@ -212,8 +213,8 @@ class _InferenceCallCountV1Evaluator(Evaluator):
   def evaluate_invocations(
       self,
       actual_invocations: list[Invocation],
-      expected_invocations: Optional[list[Invocation]] = None,
-      conversation_scenario: Optional[ConversationScenario] = None,
+      expected_invocations: list[Invocation] | None = None,
+      conversation_scenario: ConversationScenario | None = None,
   ) -> EvaluationResult:
     # Efficiency metrics are reference-free, so expected invocations and
     # conversation scenarios are not used.
@@ -222,15 +223,26 @@ class _InferenceCallCountV1Evaluator(Evaluator):
 
 
 class _InvocationDurationV1Evaluator(Evaluator):
-  """Reports how long an invocation took, in seconds.
+  """Reports how long an invocation took, in seconds, and where the time went.
 
   Unit: seconds per invocation.
 
-  The value is measured while the agent runs and carried on the invocation; it
-  is never reconstructed from event timestamps, which mark when an event object
-  was built rather than when the model answered. An invocation that was not
-  produced by this eval run -- read back from a stored session, say -- carries
-  no timing and reports n/a.
+  The score is the total. Where it went is reported alongside it as
+  `DurationDetails`, splitting the turn three ways: time awaiting a model, time
+  inside tools, and the framework's own time. The three partition the turn, so
+  they add back up to the total -- unlike the token breakdown, whose counts
+  nest.
+
+  The split is what answers "is ADK itself the cost". Keeping tool time out of
+  the framework figure is the point: a tool body calling a slow external API is
+  the agent's cost, not the framework's, and folding it in would make ADK look
+  slow for work it never did.
+
+  Values are measured while the agent runs and carried on the invocation; they
+  are never reconstructed from event timestamps, which mark when an event
+  object was built rather than when the model answered. An invocation that was
+  not produced by this eval run -- read back from a stored session, say --
+  carries no timing and reports n/a for the total and every part.
 
   An eval invocation spans a whole turn (every sub-agent shares the turn's
   invocation id), so this is the quantity telemetry publishes per turn as
@@ -245,28 +257,113 @@ class _InvocationDurationV1Evaluator(Evaluator):
 
   def __init__(
       self,
-      eval_metric: Optional[EvalMetric] = None,
+      eval_metric: EvalMetric | None = None,
   ):
     _reject_threshold(eval_metric)
     self._eval_metric = eval_metric
 
-  def _compute_value(self, invocation: Invocation) -> Optional[float]:
-    # None here means the run did not record a duration, not that the turn took
-    # no time, so `_evaluate_efficiency_metric` leaves it out of the average
-    # rather than counting it as zero.
-    return invocation.duration
+  def _duration_details(self, invocation: Invocation) -> DurationDetails:
+    """Returns the three parts of one invocation's duration, plus the total.
+
+    All None when the run did not time the invocation: that means the turn was
+    not measured, not that it took no time, so nothing is reported as zero.
+    """
+    if invocation.duration is None:
+      return DurationDetails()
+    model_seconds = invocation.model_duration
+    tool_seconds = invocation.tool_duration
+    return DurationDetails(
+        total_seconds=invocation.duration,
+        model_seconds=model_seconds,
+        tool_seconds=tool_seconds,
+        framework_seconds=self._framework_seconds(
+            invocation.duration, model_seconds, tool_seconds
+        ),
+    )
+
+  @staticmethod
+  def _framework_seconds(
+      total: float,
+      model_seconds: float | None,
+      tool_seconds: float | None,
+  ) -> float | None:
+    """Returns what is left of the turn once model and tool time are out.
+
+    Derived rather than measured, so the parts always agree with the total.
+    `tool_seconds` already excludes time a tool spent awaiting a model, so
+    subtracting both cannot double count what an `AgentTool` spent.
+
+    A part that was never measured makes the remainder unmeasurable too, so it
+    is None rather than the whole turn. An invocation timed before the split
+    existed -- a stored eval result, say -- carries a duration and no parts;
+    treating those as zero would report every one of its turns as pure
+    framework overhead, which is the reading this metric exists to prevent.
+    """
+    if model_seconds is None or tool_seconds is None:
+      return None
+    # Clamped at zero: the total and the parts are read off the same monotonic
+    # clock but closed at slightly different moments, so a turn that was
+    # entirely one model call can land a hair negative. Reporting a negative
+    # share of a turn would read as a bug in the agent rather than as the
+    # rounding it is.
+    return round(max(total - model_seconds - tool_seconds, 0.0), 3)
+
+  def _average(self, all_details: list[DurationDetails]) -> DurationDetails:
+    """Averages each part over the invocations that were timed.
+
+    An untimed invocation is left out entirely rather than counted as zero, the
+    same way `_evaluate_efficiency_metric` treats a None duration -- averaging
+    it in as zero would report a turn that was never measured as a fast one.
+    """
+    averaged = {}
+    for field in DurationDetails.model_fields:
+      present = [
+          value
+          for value in (getattr(details, field) for details in all_details)
+          if value is not None
+      ]
+      averaged[field] = (
+          round(sum(present) / len(present), 3) if present else None
+      )
+    return DurationDetails(**averaged)
 
   @override
   def evaluate_invocations(
       self,
       actual_invocations: list[Invocation],
-      expected_invocations: Optional[list[Invocation]] = None,
-      conversation_scenario: Optional[ConversationScenario] = None,
+      expected_invocations: list[Invocation] | None = None,
+      conversation_scenario: ConversationScenario | None = None,
   ) -> EvaluationResult:
     # Efficiency metrics are reference-free, so expected invocations and
     # conversation scenarios are not used.
     del expected_invocations, conversation_scenario
-    return _evaluate_efficiency_metric(actual_invocations, self._compute_value)
+
+    per_invocation_results = []
+    all_details = []
+    for actual in actual_invocations:
+      details = self._duration_details(actual)
+      all_details.append(details)
+      per_invocation_results.append(
+          PerInvocationResult(
+              actual_invocation=actual,
+              score=details.total_seconds,
+              # Informational: a value is reported but never passes or fails.
+              # The status is INFORMATIONAL even when the value is None (n/a).
+              eval_status=EvalStatus.INFORMATIONAL,
+              duration_details=details,
+          )
+      )
+
+    if not per_invocation_results:
+      return EvaluationResult(overall_eval_status=EvalStatus.INFORMATIONAL)
+
+    overall_details = self._average(all_details)
+    return EvaluationResult(
+        overall_score=overall_details.total_seconds,
+        overall_eval_status=EvalStatus.INFORMATIONAL,
+        per_invocation_results=per_invocation_results,
+        overall_duration_details=overall_details,
+    )
 
 
 class _TokenUsageV1Evaluator(Evaluator):
@@ -286,13 +383,13 @@ class _TokenUsageV1Evaluator(Evaluator):
 
   def __init__(
       self,
-      eval_metric: Optional[EvalMetric] = None,
+      eval_metric: EvalMetric | None = None,
   ):
     _reject_threshold(eval_metric)
     self._eval_metric = eval_metric
 
   @staticmethod
-  def _add(total: Optional[float], count: Optional[int]) -> Optional[float]:
+  def _add(total: float | None, count: int | None) -> float | None:
     """Adds one call's count to a running total, keeping n/a distinct from zero.
 
     A count the call did not report leaves the total untouched, including
@@ -348,7 +445,7 @@ class _TokenUsageV1Evaluator(Evaluator):
     return totals
 
   def _average(self, all_details: list[TokenUsageDetails]) -> TokenUsageDetails:
-    """Averages each count over every invocation, not just those reporting it.
+    """Averages each count over the invocations whose total is not n/a.
 
     A backend omits a count for a call that did not spend it -- Gemini leaves
     `thoughts_token_count` out of a call the model did not think through -- so a
@@ -356,12 +453,21 @@ class _TokenUsageV1Evaluator(Evaluator):
     A count no invocation reported at all is a different thing: the backend does
     not report it, and it stays None rather than becoming 0.
 
+    An invocation whose total is n/a -- it reported neither input nor output --
+    is left out of the denominator, the same way the other efficiency metrics
+    leave out an n/a invocation: its token count is unknown, not zero. That
+    holds even when it reported `cached_tokens`, which is set independently of
+    input and output.
+
     One shared denominator also keeps `total` equal to `input` plus `output`
     after averaging.
     """
+    reported = [
+        details for details in all_details if details.total_tokens is not None
+    ]
     averaged = {}
     for field in TokenUsageDetails.model_fields:
-      values = [getattr(details, field) for details in all_details]
+      values = [getattr(details, field) for details in reported]
       present = [value for value in values if value is not None]
       averaged[field] = sum(present) / len(values) if present else None
     return TokenUsageDetails(**averaged)
@@ -370,8 +476,8 @@ class _TokenUsageV1Evaluator(Evaluator):
   def evaluate_invocations(
       self,
       actual_invocations: list[Invocation],
-      expected_invocations: Optional[list[Invocation]] = None,
-      conversation_scenario: Optional[ConversationScenario] = None,
+      expected_invocations: list[Invocation] | None = None,
+      conversation_scenario: ConversationScenario | None = None,
   ) -> EvaluationResult:
     # Efficiency metrics are reference-free, so expected invocations and
     # conversation scenarios are not used.

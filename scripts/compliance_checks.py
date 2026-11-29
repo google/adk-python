@@ -21,6 +21,7 @@ This script is used as a pre-commit hook and in CI to enforce coding standards.
 import argparse
 import ast
 import os
+import pathlib
 import re
 import sys
 
@@ -48,9 +49,34 @@ _EXCLUDED_FROM_MTLS = {
     'tests/unittests/tools/google_api_tool/test_docs_batchupdate.py',
     'tests/unittests/tools/openapi_tool/auth/credential_exchangers/test_service_account_exchanger.py',
     'tests/unittests/tools/openapi_tool/openapi_spec_parser/test_openapi_toolset.py',
-    'tests/unittests/tools/openapi_tool/openapi_spec_parser/test_rest_api_tool.py',
     'tests/unittests/tools/test_base_google_credentials_manager.py',
     'tests/unittests/workflow/utils/test_workflow_hitl_utils.py',
+}
+
+# The legacy label-only decorator modules. google.adk.a2a.experimental builds
+# a2a_experimental on google.adk.utils.feature_decorator.
+_LEGACY_FEATURE_DECORATOR_MODULES = frozenset({
+    'google.adk.a2a.experimental',
+    'google.adk.utils.feature_decorator',
+})
+
+# Files that still import one of the legacy label-only decorator modules. A
+# file belongs here only while it still imports one; once its units graduate
+# or move to a FeatureName, drop its entry so the check applies again. Do not
+# add new files to this list. New code gates features with the decorators in
+# google.adk.features.
+_LEGACY_FEATURE_DECORATOR_USERS = {
+    'src/google/adk/a2a/experimental.py',
+    'src/google/adk/optimization/gepa_root_agent_optimizer.py',
+    'src/google/adk/optimization/gepa_root_agent_prompt_optimizer.py',
+}
+
+# google.adk.utils.feature_decorator itself and the legacy modules' own tests,
+# which are not users of the decorators.
+_LEGACY_FEATURE_DECORATOR_HOME = {
+    'src/google/adk/utils/feature_decorator.py',
+    'tests/unittests/a2a/test_experimental.py',
+    'tests/unittests/utils/test_feature_decorator.py',
 }
 
 
@@ -110,6 +136,82 @@ def check_mtls(content: str, filename: str) -> bool:
   if non_scope_urls:
     return '.mtls.googleapis.com' in content
   return True
+
+
+def _package_of(filename: str) -> list[str] | None:
+  """The dotted package a file under src/ belongs to, as a list of names.
+
+  Returns None for files outside src/, whose relative imports cannot reach
+  google.adk.
+  """
+  parts = pathlib.PurePosixPath(filename).parts
+  for i in range(len(parts) - 1):
+    if parts[i] == 'src' and parts[i + 1] == 'google':
+      # A module and an __init__.py both resolve relative imports against the
+      # directory they sit in.
+      return list(parts[i + 1 : -1])
+  return None
+
+
+def _resolve_import_from(node: ast.ImportFrom, filename: str) -> str | None:
+  """The absolute module a `from ... import` statement imports from."""
+  if not node.level:
+    return node.module
+  package = _package_of(filename)
+  if package is None or node.level - 1 > len(package):
+    return None
+  base = package[: len(package) - (node.level - 1)]
+  return '.'.join(base + ([node.module] if node.module else []))
+
+
+def _imports_legacy_feature_decorator(content: str, filename: str) -> bool:
+  """Reports whether a file imports a legacy label-only decorator module.
+
+  Those are google.adk.utils.feature_decorator and google.adk.a2a.experimental.
+  Relative imports are resolved against the file's package, so
+  `from .feature_decorator import experimental` inside src/google/adk/utils/
+  counts as well as the absolute and parenthesized spellings.
+  """
+  try:
+    tree = ast.parse(content)
+  except SyntaxError:
+    # The formatter and the type checker both report syntax errors already.
+    return False
+  for node in ast.walk(tree):
+    if isinstance(node, ast.Import):
+      if any(
+          alias.name == module or alias.name.startswith(module + '.')
+          for alias in node.names
+          for module in _LEGACY_FEATURE_DECORATOR_MODULES
+      ):
+        return True
+    elif isinstance(node, ast.ImportFrom):
+      module = _resolve_import_from(node, filename)
+      if module is None:
+        continue
+      if module in _LEGACY_FEATURE_DECORATOR_MODULES or any(
+          f'{module}.{alias.name}' in _LEGACY_FEATURE_DECORATOR_MODULES
+          for alias in node.names
+      ):
+        return True
+  return False
+
+
+def check_legacy_feature_decorator_import(content: str, filename: str) -> bool:
+  """Reports whether a file stays off the legacy feature decorators.
+
+  The decorators in google.adk.utils.feature_decorator share their names with
+  the registry-backed ones in google.adk.features but take a message instead
+  of a FeatureName, so importing the wrong one compiles and quietly leaves the
+  unit ungated. google.adk.a2a.experimental builds a2a_experimental on the same
+  module, for A2A code that has since graduated.
+  """
+  if (
+      filename in _LEGACY_FEATURE_DECORATOR_USERS
+      or filename in _LEGACY_FEATURE_DECORATOR_HOME
+  ):
+    return True
+  return not _imports_legacy_feature_decorator(content, filename)
 
 
 # Methods on a FastAPI app or router that register a request handler.
@@ -235,6 +337,15 @@ def main() -> None:
       print(
           f'❌ {f}: Found an internal shortlink, which resolves for nobody'
           ' reading this repository. Say what it says in plain words instead.'
+      )
+      failed = True
+
+    if not check_legacy_feature_decorator_import(content, f):
+      print(
+          f'❌ {f}: Imports a legacy label-only decorator module'
+          ' (google.adk.utils.feature_decorator or'
+          ' google.adk.a2a.experimental). Gate new features with the'
+          ' decorators in google.adk.features, which take a FeatureName.'
       )
       failed = True
 

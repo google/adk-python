@@ -37,7 +37,6 @@ from ...runners import Runner
 from ...sessions.in_memory_session_service import InMemorySessionService
 from ...workflow import Workflow
 from ..executor.a2a_agent_executor import A2aAgentExecutor
-from ..experimental import a2a_experimental
 from .agent_card_builder import AgentCardBuilder
 
 
@@ -76,7 +75,6 @@ def _load_agent_card(
     return agent_card
 
 
-@a2a_experimental
 def to_a2a(
     agent: BaseAgent | Workflow,
     *,
@@ -178,9 +176,7 @@ def to_a2a(
 
       app = to_a2a(agent, task_store=task_store, lifespan=lifespan)
   """
-  # Set up ADK logging to ensure logs are visible when using uvicorn directly
   adk_logger = logging.getLogger("google_adk")
-  adk_logger.setLevel(logging.INFO)
 
   def create_runner() -> Runner:
     """Create a runner for the agent or workflow."""

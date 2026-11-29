@@ -23,7 +23,6 @@ from typing import Any
 from typing import AsyncGenerator
 from typing import Callable
 from typing import cast
-from typing import Optional
 from typing import TYPE_CHECKING
 import uuid
 
@@ -44,7 +43,7 @@ from ..apps.app import App
 from ..artifacts.base_artifact_service import BaseArtifactService
 from ..artifacts.in_memory_artifact_service import InMemoryArtifactService
 from ..events.event import Event
-from ..flows.llm_flows.tools._functions import handle_function_calls_live
+from ..flows.llm_flows.tools._live_caller import handle_function_calls_live
 from ..live import _runner_utils as _live_runner_utils
 from ..live.live_request_queue import LiveRequestQueue
 from ..memory.base_memory_service import BaseMemoryService
@@ -55,6 +54,7 @@ from ..runners import Runner
 from ..sessions.base_session_service import BaseSessionService
 from ..sessions.in_memory_session_service import InMemorySessionService
 from ..sessions.session import Session
+from ..telemetry import _instrumentation
 from ..utils.context_utils import Aclosing
 from ..workflow import BaseNode
 from ._retry_options_utils import EnsureRetryOptionsPlugin
@@ -130,16 +130,29 @@ def _send_audio_to_live(
   live_request_queue.send_activity_end()
 
 
+def _get_eval_session_app_name_and_user_id(
+    initial_session: SessionInput | None,
+) -> tuple[str, str]:
+  """Returns the app name and user id of the session an eval case runs in.
+
+  Both creating the session and looking it up for the eval result use this,
+  so the lookup finds the session the eval case ran in.
+
+  Args:
+    initial_session: The `session_input` of the eval case, if it has one.
+  """
+  if initial_session is None:
+    return "EvaluationGenerator", "test_user_id"
+  return initial_session.app_name, initial_session.user_id
+
+
 async def _get_or_create_eval_session(
     session_service: BaseSessionService,
-    initial_session: Optional[SessionInput],
-    fallback_session_id: Optional[str],
+    initial_session: SessionInput | None,
+    fallback_session_id: str | None,
 ) -> Session:
   """Returns the session an eval case runs in."""
-  app_name = (
-      initial_session.app_name if initial_session else "EvaluationGenerator"
-  )
-  user_id = initial_session.user_id if initial_session else "test_user_id"
+  app_name, user_id = _get_eval_session_app_name_and_user_id(initial_session)
   pinned_session_id = initial_session.session_id if initial_session else None
 
   if pinned_session_id:
@@ -170,7 +183,7 @@ _APP_KEY = "app"
 def _build_eval_runner_kwargs(
     root_agent: BaseAgent | BaseNode,
     app_name: str,
-    app: Optional[App],
+    app: App | None,
     internal_eval_plugins: list[BasePlugin],
 ) -> dict[str, Any]:
   """Returns the Runner kwargs used to evaluate `root_agent`.
@@ -229,7 +242,7 @@ class _LiveSession:
     self.turn_complete_event = asyncio.Event()
     self.live_finished = asyncio.Event()
     self.current_invocation_id = Event.new_id()
-    self.consume_task: Optional[asyncio.Task[None]] = None
+    self.consume_task: asyncio.Task[None] | None = None
 
   async def __aenter__(self) -> _LiveSession:
     """Starts the background task."""
@@ -548,8 +561,8 @@ class EvaluationGenerator:
       eval_set: EvalSet,
       agent_module_path: str,
       repeat_num: int = 3,
-      agent_name: Optional[str] = None,
-      user_simulator_config: Optional[BaseUserSimulatorConfig] = None,
+      agent_name: str | None = None,
+      user_simulator_config: BaseUserSimulatorConfig | None = None,
   ) -> list[EvalCaseResponses]:
     """Returns evaluation responses for the given dataset and agent.
 
@@ -621,8 +634,8 @@ class EvaluationGenerator:
   async def _process_query(
       module_name: str,
       user_simulator: UserSimulator,
-      agent_name: Optional[str] = None,
-      initial_session: Optional[SessionInput] = None,
+      agent_name: str | None = None,
+      initial_session: SessionInput | None = None,
   ) -> list[Invocation]:
     """Process a query using the agent and evaluation dataset."""
     module_path = f"{module_name}"
@@ -647,7 +660,7 @@ class EvaluationGenerator:
     root_agent = cast(BaseAgent, root_agent)
 
     reset_candidate = getattr(agent_package, "reset_data", None)
-    reset_func: Optional[Callable[[], object]] = None
+    reset_func: Callable[[], object] | None = None
     if reset_candidate is not None:
       if not callable(reset_candidate):
         raise TypeError("agent.reset_data must be callable when provided.")
@@ -695,6 +708,15 @@ class EvaluationGenerator:
           )
 
         yield event
+
+    if invocation_id is None:
+      # A silent turn never exposes the Runner's invocation ID, so this
+      # synthetic one will not match the user event stored in the session.
+      yield Event(
+          content=user_content,
+          author=_USER_AUTHOR,
+          invocation_id=Event.new_id(),
+      )
 
   @staticmethod
   async def _generate_inferences_for_single_user_invocation_live(
@@ -744,14 +766,14 @@ class EvaluationGenerator:
   async def _generate_inferences_from_root_agent_live(
       root_agent: BaseAgent | BaseNode,
       user_simulator: UserSimulator,
-      reset_func: Optional[Callable[[], object]] = None,
-      initial_session: Optional[SessionInput] = None,
-      session_id: Optional[str] = None,
-      session_service: Optional[BaseSessionService] = None,
-      artifact_service: Optional[BaseArtifactService] = None,
-      memory_service: Optional[BaseMemoryService] = None,
+      reset_func: Callable[[], object] | None = None,
+      initial_session: SessionInput | None = None,
+      session_id: str | None = None,
+      session_service: BaseSessionService | None = None,
+      artifact_service: BaseArtifactService | None = None,
+      memory_service: BaseMemoryService | None = None,
       live_timeout_seconds: int = DEFAULT_LIVE_TIMEOUT_SECONDS,
-      app: Optional[App] = None,
+      app: App | None = None,
   ) -> list[Invocation]:
     """Scrapes the root agent in coordination with the user simulator in live mode.
 
@@ -866,13 +888,13 @@ class EvaluationGenerator:
   async def _generate_inferences_from_root_agent(
       root_agent: BaseAgent | BaseNode,
       user_simulator: UserSimulator,
-      reset_func: Optional[Callable[[], object]] = None,
-      initial_session: Optional[SessionInput] = None,
-      session_id: Optional[str] = None,
-      session_service: Optional[BaseSessionService] = None,
-      artifact_service: Optional[BaseArtifactService] = None,
-      memory_service: Optional[BaseMemoryService] = None,
-      app: Optional[App] = None,
+      reset_func: Callable[[], object] | None = None,
+      initial_session: SessionInput | None = None,
+      session_id: str | None = None,
+      session_service: BaseSessionService | None = None,
+      artifact_service: BaseArtifactService | None = None,
+      memory_service: BaseMemoryService | None = None,
+      app: App | None = None,
   ) -> list[Invocation]:
     """Scrapes the root agent in coordination with the user simulator.
 
@@ -931,6 +953,8 @@ class EvaluationGenerator:
     ) as runner:
       events: list[Event] = []
       durations_by_invocation_id: dict[str, float] = {}
+      model_durations_by_invocation_id: dict[str, float] = {}
+      tool_durations_by_invocation_id: dict[str, float] = {}
       while True:
         next_user_message = await user_simulator.get_next_user_message(
             copy.deepcopy(events)
@@ -944,19 +968,30 @@ class EvaluationGenerator:
           # Times the agent's work; the simulator's turnaround stays outside.
           started_at = time.monotonic()
           invocation_id = None
-          async for (
-              event
-          ) in EvaluationGenerator._generate_inferences_for_single_user_invocation(
-              runner, user_id, session_id, user_message
-          ):
-            events.append(event)
-            if invocation_id is None:
-              invocation_id = event.invocation_id
+          # Splits that total into the part spent awaiting a model, the part
+          # spent inside tools, and the remainder that is the framework's own.
+          # The collector reaches the tasks the run spawns, so a turn whose
+          # sub-agents run concurrently is covered too.
+          with _instrumentation.collect_busy_intervals() as busy:
+            async for (
+                event
+            ) in EvaluationGenerator._generate_inferences_for_single_user_invocation(
+                runner, user_id, session_id, user_message
+            ):
+              events.append(event)
+              if invocation_id is None:
+                invocation_id = event.invocation_id
           if invocation_id is not None:
             # Rounded to milliseconds: the measurement is not meaningful below
             # that, and a full float would read as false precision.
             durations_by_invocation_id[invocation_id] = round(
                 time.monotonic() - started_at, 3
+            )
+            model_durations_by_invocation_id[invocation_id] = round(
+                busy.model_seconds(), 3
+            )
+            tool_durations_by_invocation_id[invocation_id] = round(
+                busy.tool_seconds(), 3
             )
         else:  # no message generated
           break
@@ -967,14 +1002,21 @@ class EvaluationGenerator:
           )
       )
       return EvaluationGenerator.convert_events_to_eval_invocations(
-          events, app_details_by_invocation_id, durations_by_invocation_id
+          events,
+          app_details_by_invocation_id,
+          durations_by_invocation_id,
+          model_durations_per_invocation=model_durations_by_invocation_id,
+          tool_durations_per_invocation=tool_durations_by_invocation_id,
       )
 
   @staticmethod
   def convert_events_to_eval_invocations(
       events: list[Event],
-      app_details_per_invocation: Optional[dict[str, AppDetails]] = None,
-      durations_per_invocation: Optional[dict[str, float]] = None,
+      app_details_per_invocation: dict[str, AppDetails] | None = None,
+      durations_per_invocation: dict[str, float] | None = None,
+      *,
+      model_durations_per_invocation: dict[str, float] | None = None,
+      tool_durations_per_invocation: dict[str, float] | None = None,
   ) -> list[Invocation]:
     """Converts a list of events to eval invocations.
 
@@ -986,6 +1028,12 @@ class EvaluationGenerator:
         measured while the agent runs and cannot be recovered from the events
         afterwards -- so a caller converting stored events leaves this unset and
         the invocations carry no timing.
+      model_durations_per_invocation: Of each invocation's duration, the seconds
+        awaiting a model, keyed by invocation id. Supplied under the same
+        conditions as `durations_per_invocation`.
+      tool_durations_per_invocation: Of each invocation's duration, the seconds
+        inside a tool but not awaiting a model, keyed by invocation id. Supplied
+        under the same conditions as `durations_per_invocation`.
     """
     events_by_invocation_id = (
         EvaluationGenerator._collect_events_by_invocation_id(events)
@@ -993,8 +1041,8 @@ class EvaluationGenerator:
 
     invocations = []
     for invocation_id, events in events_by_invocation_id.items():
-      final_response: Optional[Content] = None
-      final_event: Optional[Event] = None
+      final_response: Content | None = None
+      final_event: Event | None = None
       user_content = Content(parts=[])
       invocation_timestamp: float = 0
       app_details = None
@@ -1028,7 +1076,10 @@ class EvaluationGenerator:
               final_response = event.content
               final_event = event
 
-          should_add_event = event.grounding_metadata is not None
+          should_add_event = (
+              event.grounding_metadata is not None
+              or event.usage_metadata is not None
+          )
           for p in event.content.parts:
             if (
                 p.function_call
@@ -1040,12 +1091,61 @@ class EvaluationGenerator:
               break
           if should_add_event:
             events_to_add.append(event)
-        elif event.grounding_metadata is not None:
+        elif (
+            event.grounding_metadata is not None
+            or event.usage_metadata is not None
+        ):
           events_to_add.append(event)
 
-      invocation_events = []
-      for e in events_to_add:
-        invocation_events.append(
+      # Pair each standalone usage report with a model event before building
+      # any `InvocationEvent`, so every record is constructed once with its
+      # final usage. Merging keeps the tokens without the report counting as
+      # a second model call. Nothing in the payload identifies the originating
+      # call, so the nearest unclaimed compatible event wins, earlier events
+      # first. Totals and call counts are exact; which event carries a report
+      # is best effort (e.g. `GeminiLlmConnection.receive` yields a message's
+      # usage before its content, so it can land on an earlier call).
+      # TODO: Index by author, model and Live session if long invocations
+      # make this quadratic search expensive.
+      merged_usage: dict[int, types.GenerateContentResponseUsageMetadata] = {}
+      merged_report_indices: set[int] = set()
+      for index, event in enumerate(events_to_add):
+        if (
+            (event.content and event.content.parts)
+            or event.grounding_metadata is not None
+            or event.usage_metadata is None
+        ):
+          continue
+        target_index = next(
+            (
+                candidate_index
+                for candidate_index in (
+                    *range(index - 1, -1, -1),
+                    *range(index + 1, len(events_to_add)),
+                )
+                if candidate_index not in merged_usage
+                and events_to_add[candidate_index].usage_metadata is None
+                and events_to_add[candidate_index].model_version is not None
+                and events_to_add[candidate_index].author == event.author
+                and events_to_add[candidate_index].live_session_id
+                == event.live_session_id
+                and (
+                    event.model_version is None
+                    or events_to_add[candidate_index].model_version
+                    == event.model_version
+                )
+            ),
+            None,
+        )
+        if target_index is not None:
+          merged_usage[target_index] = event.usage_metadata
+          merged_report_indices.add(index)
+
+      merged_events = []
+      for index, e in enumerate(events_to_add):
+        if index in merged_report_indices:
+          continue
+        merged_events.append(
             InvocationEvent(
                 author=e.author,
                 # The final response's text is already on
@@ -1058,7 +1158,7 @@ class EvaluationGenerator:
                     else None
                 ),
                 grounding_metadata=e.grounding_metadata,
-                usage_metadata=e.usage_metadata,
+                usage_metadata=merged_usage.get(index, e.usage_metadata),
                 model_version=e.model_version,
             )
         )
@@ -1068,10 +1168,16 @@ class EvaluationGenerator:
               user_content=user_content,
               final_response=final_response,
               intermediate_data=InvocationEvents(
-                  invocation_events=invocation_events
+                  invocation_events=merged_events
               ),
               creation_timestamp=invocation_timestamp,
               duration=(durations_per_invocation or {}).get(invocation_id),
+              model_duration=(model_durations_per_invocation or {}).get(
+                  invocation_id
+              ),
+              tool_duration=(tool_durations_per_invocation or {}).get(
+                  invocation_id
+              ),
               app_details=app_details,
           )
       )
@@ -1175,7 +1281,7 @@ class EvaluationGenerator:
       if not isinstance(query, str):
         raise ValueError("Each evaluation entry must contain a string query.")
       actual_tool_uses: list[dict[str, object]] = []
-      response: Optional[str] = None
+      response: str | None = None
 
       # Search for the corresponding session events
       for event in session_data.events:

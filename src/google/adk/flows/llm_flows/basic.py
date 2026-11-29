@@ -30,7 +30,9 @@ from ._base_llm_processor import BaseLlmRequestProcessor
 from .core._utils import as_llm_agent
 from .core._utils import copy_http_options as _copy_http_options
 from .core._utils import copy_or_none as _copy_or_none
+from .core._utils import copy_request_scoped_fields
 from .core._utils import require_run_config
+from .prompt._schema import _has_function_tools
 
 
 def _merge_run_config_http_options(
@@ -60,35 +62,6 @@ def _merge_run_config_http_options(
       setattr(config.http_options, field, value)
 
 
-def _copy_request_scoped_fields(
-    config: types.GenerateContentConfig,
-) -> types.GenerateContentConfig:
-  """Copies the agent config fields that request assembly goes on to mutate.
-
-  ``model_copy`` is shallow, so every container the agent configured would still
-  be the agent's own object, and a write during assembly would outlive the
-  invocation and be seen by every later run of that agent.
-
-  Every list and dict is copied, not just the fields assembly happens to touch
-  today: a before-model callback receives the request config and can append to
-  any of them. The elements themselves are shared, because assembly replaces
-  entries rather than mutating them.
-
-  ``http_options`` needs its own copy because it is a model rather than a
-  container. It can hold a live httpx or aiohttp client and an SSL context,
-  none of which survive a deep copy, so only its ``headers`` dict is copied.
-  """
-  updates: dict[str, object] = {}
-  for name, value in config:
-    if isinstance(value, list):
-      updates[name] = list(value)
-    elif isinstance(value, dict):
-      updates[name] = dict(value)
-  if config.http_options is not None:
-    updates['http_options'] = _copy_http_options(config.http_options)
-  return config.model_copy(update=updates)
-
-
 def _build_basic_request(
     invocation_context: InvocationContext,
     llm_request: LlmRequest,
@@ -112,7 +85,7 @@ def _build_basic_request(
 
   generate_content_config = agent.generate_content_config
   llm_request.config = (
-      _copy_request_scoped_fields(generate_content_config)
+      copy_request_scoped_fields(generate_content_config)
       if generate_content_config
       else types.GenerateContentConfig()
   )
@@ -126,16 +99,19 @@ def _build_basic_request(
     if llm_request.config.labels is None:
       llm_request.config.labels = {}
     llm_request.config.labels.update(invocation_context.run_config.labels)
-  # Only set output_schema if no tools are specified. as of now, model don't
-  # support output_schema and tools together. we have a workaround to support
-  # both output_schema and tools at the same time. see prompt/_schema.py for
-  # details
+  # Only set output_schema if no function tools, including transfer_to_agent,
+  # are declared. as of now, model don't support output_schema and tools
+  # together. we have a workaround to support both output_schema and tools at
+  # the same time. see prompt/_schema.py for details
   #
   # task-mode agents skip output_schema configuration in
   # the basic flow. Structured output for tasks is collected via the
   # finish_task tool schema instead.
   if getattr(agent, 'mode', None) != _AgentMode.TASK and agent.output_schema:
-    if not agent.tools or model.capabilities.output_schema_and_tools:
+    if (
+        not _has_function_tools(agent)
+        or model.capabilities.output_schema_and_tools
+    ):
       llm_request.set_output_schema(agent.output_schema)
 
   # A live session reads `live_connect_config`, not `llm_request.config`, so
@@ -194,7 +170,7 @@ def _build_basic_request(
   # fresh connection with history. Aliasing the RunConfig's own objects makes
   # those writes outlive the invocation, so a RunConfig reused for a later run
   # would carry a stale handle into it. This mirrors what
-  # `_copy_request_scoped_fields` already does for `llm_request.config`.
+  # `copy_request_scoped_fields` already does for `llm_request.config`.
   llm_request.live_connect_config.session_resumption = _copy_or_none(
       run_config.session_resumption
   )

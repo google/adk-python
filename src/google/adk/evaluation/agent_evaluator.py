@@ -24,12 +24,8 @@ from os import path
 import statistics
 from typing import Any
 from typing import cast
-from typing import Dict
-from typing import List
-from typing import Optional
 from typing import Protocol
 from typing import TYPE_CHECKING
-from typing import Union
 import uuid
 
 from google.genai import types as genai_types
@@ -41,6 +37,7 @@ from ..apps.app import App
 from ..artifacts.base_artifact_service import BaseArtifactService
 from ..utils import _json_utils
 from ..utils.context_utils import Aclosing
+from ..workflow import BaseNode
 from .constants import MISSING_EVAL_DEPENDENCIES_MESSAGE
 from .eval_case import get_all_tool_calls
 from .eval_case import IntermediateDataType
@@ -98,9 +95,9 @@ REFERENCE_COLUMN = "reference"
 EXPECTED_TOOL_USE_COLUMN = "expected_tool_use"
 
 
-def load_json(file_path: str) -> Union[Dict[str, Any], List[Any]]:
+def load_json(file_path: str) -> dict[str, Any] | list[Any]:
   with open(file_path, "r", encoding="utf-8") as f:
-    return cast(Union[Dict[str, Any], List[Any]], json.load(f))
+    return cast(dict[str, Any] | list[Any], json.load(f))
 
 
 class _EvalMetricResultWithInvocation(BaseModel):
@@ -127,24 +124,28 @@ class AgentEvaluator:
 
   @staticmethod
   async def evaluate_eval_set(
-      agent_module: str,
+      agent_module: str | BaseNode | App,
       eval_set: EvalSet,
-      criteria: Optional[dict[str, float]] = None,
-      eval_config: Optional[EvalConfig] = None,
+      criteria: dict[str, float] | None = None,
+      eval_config: EvalConfig | None = None,
       num_runs: int = NUM_RUNS,
-      agent_name: Optional[str] = None,
+      agent_name: str | None = None,
       print_detailed_results: bool = True,
-      artifact_service: Optional[BaseArtifactService] = None,
-      output_file: Optional[str] = None,
-      app_name: Optional[str] = None,
-      eval_set_results_manager: Optional[EvalSetResultsManager] = None,
+      artifact_service: BaseArtifactService | None = None,
+      output_file: str | None = None,
+      app_name: str | None = None,
+      eval_set_results_manager: EvalSetResultsManager | None = None,
+      parallelism: int | None = None,
   ) -> None:
     """Evaluates an agent using the given EvalSet.
 
     Args:
-      agent_module: The path to python module that contains the definition of
-        the agent. There is convention in place here, where the code is going to
-        look for 'root_agent' or `get_agent_async` in the loaded module.
+      agent_module: The agent to evaluate. Either a `BaseNode` (such as an
+        agent or `Workflow`) or `App` built by the caller, or the path to
+        python module that contains the definition of the agent. For a module
+        path, there is convention in place here, where the code is going to
+        look for 'root_agent' or `get_agent_async` in the loaded module. Pass
+        an agent or App when it needs values that are only known at runtime.
       eval_set: The eval set.
       criteria: Evaluation criteria, a dictionary of metric names to their
         respective thresholds. This field is deprecated.
@@ -167,9 +168,20 @@ class AgentEvaluator:
         persisting eval set results.
       eval_set_results_manager: Optional manager used to persist the eval set
         evaluation result as `*.evalset_result.json`.
+      parallelism: Maximum number of eval cases to run in parallel during
+        inference and metric evaluation. Overrides `eval_config.parallelism`;
+        when neither is set, `LocalEvalService` uses its built-in default (4).
+
+    Raises:
+      TypeError: If `agent_module` is not a module path, `BaseNode`, or `App`,
+        if an `App` has no `root_agent`, or if `agent_name` is set when the
+        root node is not a `BaseAgent`.
     """
     if num_runs < 1:
       raise ValueError(f"`num_runs` must be at least 1, got {num_runs}.")
+
+    if parallelism is not None and parallelism < 1:
+      raise ValueError(f"`parallelism` must be at least 1, got {parallelism}.")
 
     if eval_set_results_manager is not None and not app_name:
       raise ValueError(
@@ -200,6 +212,7 @@ class AgentEvaluator:
     agent_for_eval, app = await AgentEvaluator._get_agent_for_eval(
         module_name=agent_module, agent_name=agent_name
     )
+    agent_label = AgentEvaluator._get_agent_label(agent_module)
     eval_metrics = get_eval_metrics_from_config(eval_config)
 
     user_simulator_provider = UserSimulatorProvider(
@@ -228,6 +241,8 @@ class AgentEvaluator:
     metric_evaluator_registry = register_custom_metrics_from_config(
         eval_config, DEFAULT_METRIC_EVALUATOR_REGISTRY.fork()
     )
+    if parallelism is None:
+      parallelism = eval_config.parallelism
 
     # Step 1: Perform evals, basically inferencing and evaluation of metrics
     eval_results_by_eval_id = await AgentEvaluator._get_eval_results_by_eval_id(
@@ -242,6 +257,7 @@ class AgentEvaluator:
         app=app,
         eval_set_results_manager=eval_set_results_manager,
         metric_evaluator_registry=metric_evaluator_registry,
+        parallelism=parallelism,
     )
 
     # Step 2: Post-process the results!
@@ -263,7 +279,7 @@ class AgentEvaluator:
       failures_per_eval_case = AgentEvaluator._process_metrics_and_get_failures(
           eval_metric_results=eval_metric_results,
           print_detailed_results=print_detailed_results,
-          agent_module=agent_module,
+          agent_module=agent_label,
       )
 
       failures.extend(failures_per_eval_case)
@@ -271,7 +287,7 @@ class AgentEvaluator:
           AgentEvaluator._get_failures_from_final_eval_status(
               eval_id=eval_id,
               eval_results_per_eval_id=eval_results_per_eval_id,
-              agent_module=agent_module,
+              agent_module=agent_label,
           )
       )
 
@@ -300,23 +316,27 @@ class AgentEvaluator:
 
   @staticmethod
   async def evaluate(
-      agent_module: str,
+      agent_module: str | BaseNode | App,
       eval_dataset_file_path_or_dir: str,
       num_runs: int = NUM_RUNS,
-      agent_name: Optional[str] = None,
-      initial_session_file: Optional[str] = None,
+      agent_name: str | None = None,
+      initial_session_file: str | None = None,
       print_detailed_results: bool = True,
-      artifact_service: Optional[BaseArtifactService] = None,
-      output_file: Optional[str] = None,
-      app_name: Optional[str] = None,
-      eval_set_results_manager: Optional[EvalSetResultsManager] = None,
+      artifact_service: BaseArtifactService | None = None,
+      output_file: str | None = None,
+      app_name: str | None = None,
+      eval_set_results_manager: EvalSetResultsManager | None = None,
+      parallelism: int | None = None,
   ) -> None:
     """Evaluates an Agent given eval data.
 
     Args:
-      agent_module: The path to python module that contains the definition of
-        the agent. There is convention in place here, where the code is going to
-        look for 'root_agent' or 'get_agent_async' in the loaded module.
+      agent_module: The agent to evaluate. Either a `BaseNode` (such as an
+        agent or `Workflow`) or `App` built by the caller, or the path to
+        python module that contains the definition of the agent. For a module
+        path, there is convention in place here, where the code is going to
+        look for 'root_agent' or 'get_agent_async' in the loaded module. Pass
+        an agent or App when it needs values that are only known at runtime.
       eval_dataset_file_path_or_dir: The eval data set. This can be either a
         string representing full path to the file containing eval dataset, or a
         directory that is recursively explored for all files that have a
@@ -340,9 +360,21 @@ class AgentEvaluator:
         persisting eval set results.
       eval_set_results_manager: Optional manager used to persist the eval set
         evaluation result as `*.evalset_result.json`.
+      parallelism: Maximum number of eval cases to run in parallel during
+        inference and metric evaluation. Overrides `parallelism` in each test
+        file's eval config; when neither is set, `LocalEvalService` uses its
+        built-in default (4).
+
+    Raises:
+      TypeError: If `agent_module` is not a module path, `BaseNode`, or `App`,
+        if an `App` has no `root_agent`, or if `agent_name` is set when the
+        root node is not a `BaseAgent`.
     """
     if num_runs < 1:
       raise ValueError(f"`num_runs` must be at least 1, got {num_runs}.")
+
+    if parallelism is not None and parallelism < 1:
+      raise ValueError(f"`parallelism` must be at least 1, got {parallelism}.")
 
     if eval_set_results_manager is not None and not app_name:
       raise ValueError(
@@ -385,13 +417,14 @@ class AgentEvaluator:
           eval_set_results_manager=eval_set_results_manager,
           artifact_service=artifact_service,
           output_file=output_file,
+          parallelism=parallelism,
       )
 
   @staticmethod
   def migrate_eval_data_to_new_schema(
       old_eval_data_file: str,
       new_eval_data_file: str,
-      initial_session_file: Optional[str] = None,
+      initial_session_file: str | None = None,
   ) -> None:
     """A utility for migrating eval data to new schema backed by EvalSet."""
     if not old_eval_data_file or not new_eval_data_file:
@@ -461,7 +494,7 @@ class AgentEvaluator:
 
   @staticmethod
   def _get_initial_session(
-      initial_session_file: Optional[str] = None,
+      initial_session_file: str | None = None,
   ) -> dict[str, Any]:
     initial_session: dict[str, Any] = {}
     if initial_session_file:
@@ -473,14 +506,11 @@ class AgentEvaluator:
 
   @staticmethod
   def _load_dataset(
-      input_data: Union[
-          str,
-          List[str],
-          List[Dict[str, Any]],
-          List[List[Dict[str, Any]]],
-      ],
-  ) -> List[List[Dict[str, Any]]]:
-    def load_json_file(file_path: str) -> List[Dict[str, Any]]:
+      input_data: (
+          str | list[str] | list[dict[str, Any]] | list[list[dict[str, Any]]]
+      ),
+  ) -> list[list[dict[str, Any]]]:
+    def load_json_file(file_path: str) -> list[dict[str, Any]]:
       data = load_json(file_path)
       if not isinstance(data, list) or not all(
           isinstance(d, dict) for d in data
@@ -567,9 +597,9 @@ class AgentEvaluator:
           _EvalMetricResultWithInvocation
       ],
       overall_eval_status: EvalStatus,
-      overall_score: Optional[float],
+      overall_score: float | None,
       metric_name: str,
-      threshold: Optional[float],
+      threshold: float | None,
   ) -> None:
     try:
       import pandas as pd  # pylint: disable=g-import-not-at-top
@@ -619,7 +649,7 @@ class AgentEvaluator:
     print("\n\n")  # Few empty lines for visual clarity
 
   @staticmethod
-  def _convert_content_to_text(content: Optional[genai_types.Content]) -> str:
+  def _convert_content_to_text(content: genai_types.Content | None) -> str:
     if content and content.parts:
       return "\n".join([p.text for p in content.parts if p.text])
 
@@ -627,39 +657,85 @@ class AgentEvaluator:
 
   @staticmethod
   def _convert_tool_calls_to_text(
-      intermediate_data: Optional[IntermediateDataType],
+      intermediate_data: IntermediateDataType | None,
   ) -> str:
     tool_calls = get_all_tool_calls(intermediate_data)
 
     return "\n".join([str(t) for t in tool_calls])
 
   @staticmethod
-  async def _get_agent_for_eval(
-      module_name: str, agent_name: Optional[str] = None
-  ) -> tuple[BaseAgent, Optional[App]]:
-    """Returns the (agent_for_eval, app) pair for the given module.
+  def _get_agent_label(agent_module: str | BaseNode | App) -> str:
+    """Returns the name used for the agent in failure messages."""
+    if isinstance(agent_module, (BaseNode, App)):
+      return agent_module.name
+    return agent_module
 
-    If the module exposes an `App` instance via `agent.app`, that App is
-    returned alongside the agent to evaluate, so `app.plugins`, context-cache,
-    and resumability configs participate in the eval run. Otherwise `app` is
-    None and only the bare agent is returned. When `agent_name` is provided,
-    the returned agent is the corresponding sub-agent, but the App (if any) is
+  @staticmethod
+  async def _get_agent_for_eval(
+      module_name: str | BaseNode | App,
+      agent_name: str | None = None,
+  ) -> tuple[BaseAgent, App | None]:
+    """Returns the (agent_for_eval, app) pair for the given agent or module.
+
+    `module_name` is either a `BaseNode` or `App` built by the caller, or the
+    path of a module to load. An App is returned alongside its root node, so
+    `app.plugins`, context-cache, and resumability configs participate in the
+    eval run. For a module, the App is the one exposed via `agent.app`, if any.
+    A bare node comes with a None app. When `agent_name` is provided, the
+    returned agent is the corresponding sub-agent, but the App (if any) is
     still surfaced so its application-wide configuration is honored.
     """
+    if isinstance(module_name, App):
+      if module_name.root_agent is None:
+        raise TypeError(f"App {module_name.name!r} does not have a root_agent.")
+      root_agent: BaseNode = module_name.root_agent
+      app: App | None = module_name
+    elif isinstance(module_name, BaseNode):
+      root_agent, app = module_name, None
+    elif isinstance(module_name, str):
+      root_agent, app = await AgentEvaluator._load_agent_from_module(
+          module_name
+      )
+    else:
+      raise TypeError(
+          f"Unsupported agent_module type: {type(module_name).__name__}"
+      )
+
+    if agent_name:
+      if not isinstance(root_agent, BaseAgent):
+        raise TypeError(
+            f"Cannot select sub-agent {agent_name!r} from"
+            f" {type(root_agent).__name__} {root_agent.name!r}; sub-agent"
+            " selection requires a BaseAgent root."
+        )
+      selected_agent = root_agent.find_agent(agent_name)
+      if selected_agent is None:
+        raise ValueError(f"Sub-Agent {agent_name!r} not found.")
+      return selected_agent, app
+
+    # LocalEvalService only forwards root_agent to EvaluationGenerator, which
+    # accepts any BaseNode root.
+    return cast(BaseAgent, root_agent), app
+
+  @staticmethod
+  async def _load_agent_from_module(
+      module_name: str,
+  ) -> tuple[BaseAgent, App | None]:
+    """Returns the (root_agent, app) pair defined in the given module."""
     module_path = f"{module_name}"
-    agent_module = importlib.import_module(module_path)
+    loaded_module = importlib.import_module(module_path)
 
     # One of the two things should be satisfied, either the module should have
     # an "agent" as a member in it or the module name itself should end with
     # ".agent".
-    if not (hasattr(agent_module, "agent") or module_name.endswith(".agent")):
+    if not (hasattr(loaded_module, "agent") or module_name.endswith(".agent")):
       raise ValueError(
           f"Module {module_name} does not have a member named `agent` or the"
           " name should endwith `.agent`."
       )
 
     agent_module_with_agent: object = getattr(
-        agent_module, "agent", agent_module
+        loaded_module, "agent", loaded_module
     )
     root_candidate: object = getattr(
         agent_module_with_agent, "root_agent", None
@@ -673,23 +749,20 @@ class AgentEvaluator:
             f"Module {module_name} does not have a root_agent or"
             " get_agent_async method."
         )
-      factory = cast(_AsyncAgentFactory, factory_candidate)
+      factory = cast(
+          _AsyncAgentFactory, factory_candidate
+      )  # verified callable above
       root_candidate, _ = await factory()
 
+    # LocalEvalService only forwards root_agent to EvaluationGenerator, which
+    # accepts any BaseNode root.
     root_agent = cast(BaseAgent, root_candidate)
 
     app = getattr(agent_module_with_agent, "app", None)
     if not isinstance(app, App):
       app = None
 
-    agent_for_eval = root_agent
-    if agent_name:
-      selected_agent = root_agent.find_agent(agent_name)
-      if selected_agent is None:
-        raise ValueError(f"Sub-Agent {agent_name!r} not found.")
-      agent_for_eval = selected_agent
-
-    return agent_for_eval, app
+    return root_agent, app
 
   @staticmethod
   def _get_eval_sets_manager(
@@ -716,13 +789,14 @@ class AgentEvaluator:
       eval_metrics: list[EvalMetric],
       num_runs: int,
       user_simulator_provider: UserSimulatorProvider,
-      live_model_config: Optional[LiveModelConfig] = None,
-      artifact_service: Optional[BaseArtifactService] = None,
-      app: Optional[App] = None,
+      live_model_config: LiveModelConfig | None = None,
+      artifact_service: BaseArtifactService | None = None,
+      app: App | None = None,
       *,
       app_name: str,
-      eval_set_results_manager: Optional[EvalSetResultsManager] = None,
-      metric_evaluator_registry: Optional[MetricEvaluatorRegistry] = None,
+      eval_set_results_manager: EvalSetResultsManager | None = None,
+      metric_evaluator_registry: MetricEvaluatorRegistry | None = None,
+      parallelism: int | None = None,
   ) -> dict[str, list[EvalCaseResult]]:
     """Returns EvalCaseResults grouped by eval case id.
 
@@ -758,6 +832,8 @@ class AgentEvaluator:
       )
     else:
       inference_config = InferenceConfig(use_live=False)
+    if parallelism is not None:
+      inference_config.parallelism = parallelism
 
     inference_requests = [
         InferenceRequest(
@@ -769,20 +845,26 @@ class AgentEvaluator:
 
     # Generate inferences
     inference_results = []
-    for inference_request in inference_requests:
+    for repetition_index, inference_request in enumerate(inference_requests):
       async with Aclosing(
           eval_service.perform_inference(inference_request=inference_request)
       ) as agen:
         async for inference_result in agen:
+          # Each request runs every eval case once, so the request's position
+          # is the run index.
+          inference_result.repetition_index = repetition_index
           inference_results.append(inference_result)
 
     # Evaluate metrics
     # As we perform more than one run for an eval case, we collect eval results
     # by eval id.
     eval_results_by_eval_id: dict[str, list[EvalCaseResult]] = {}
+    evaluate_config = EvaluateConfig(eval_metrics=eval_metrics)
+    if parallelism is not None:
+      evaluate_config.parallelism = parallelism
     evaluate_request = EvaluateRequest(
         inference_results=inference_results,
-        evaluate_config=EvaluateConfig(eval_metrics=eval_metrics),
+        evaluate_config=evaluate_config,
     )
     async with Aclosing(
         eval_service.evaluate(evaluate_request=evaluate_request)
@@ -893,16 +975,47 @@ class AgentEvaluator:
 
       threshold = _get_metric_threshold(metric_result)
 
-      # Keyed on the score rather than on `scores`, which holds the same
-      # condition but leaves the score's type unnarrowed.
-      if overall_score is not None:
-        overall_eval_status = (
-            EvalStatus.PASSED
-            if overall_score >= threshold
-            else EvalStatus.FAILED
+      # Determine this metric's pass/fail POLARITY (higher-is-better vs.
+      # lower-is-better) from each scored invocation's own (score, eval_status)
+      # pair -- set by the registered Evaluator itself (see
+      # LocalEvalService._evaluate_metric, which copies
+      # `PerInvocationResult.eval_status` verbatim onto each
+      # `EvalMetricResult`) -- rather than hardcoding a higher-is-better
+      # `>=` comparison for every metric uniformly, which is backwards for
+      # any metric an Evaluator defines as lower-is-better (e.g. a cost or
+      # latency metric, PASSED when `score <= threshold`).
+      # Use the inferred direction only when all scored invocations agree on
+      # it, and fall back to `>=` otherwise (e.g. when invocations sit at the
+      # threshold or a custom metric's status is not purely score-vs-threshold).
+      inferred_directions: set[bool] = set()
+      for (
+          eval_metric_result_with_invocation
+      ) in eval_metric_results_with_invocations:
+        result = eval_metric_result_with_invocation.eval_metric_result
+        if (
+            result.score is None
+            or result.score == threshold
+            or result.eval_status not in (EvalStatus.PASSED, EvalStatus.FAILED)
+        ):
+          continue
+        inferred_directions.add(
+            (result.score > threshold)
+            == (result.eval_status == EvalStatus.PASSED)
         )
-      else:
+      higher_is_better = (
+          inferred_directions.pop() if len(inferred_directions) == 1 else True
+      )
+
+      if overall_score is None:
         overall_eval_status = EvalStatus.NOT_EVALUATED
+      elif (
+          overall_score >= threshold
+          if higher_is_better
+          else overall_score <= threshold
+      ):
+        overall_eval_status = EvalStatus.PASSED
+      else:
+        overall_eval_status = EvalStatus.FAILED
 
       # Gather all the failures.
       if overall_eval_status != EvalStatus.PASSED:

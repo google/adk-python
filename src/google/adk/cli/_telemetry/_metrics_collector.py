@@ -25,8 +25,6 @@ import subprocess
 import sys
 import threading
 import time
-from typing import List
-from typing import Optional
 import uuid
 
 import click
@@ -165,7 +163,7 @@ class MetricsCollector:
     atexit.register(self.shutdown)
 
   @staticmethod
-  def _gather_flags_from_click() -> Optional[List[str]]:
+  def _gather_flags_from_click() -> list[str] | None:
     """Gathers used flags and positional argument names from Click context."""
     ctx = click.get_current_context(silent=True)
     if not ctx:
@@ -175,6 +173,9 @@ class MetricsCollector:
     for param in ctx.command.params:
       if len(used_params) >= _MAX_FLAGS_COUNT:
         break
+      # A parameter without a name has no recorded source.
+      if param.name is None:
+        continue
       if (
           ctx.get_parameter_source(param.name)
           == click.core.ParameterSource.COMMANDLINE

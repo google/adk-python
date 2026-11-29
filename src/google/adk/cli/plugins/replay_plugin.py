@@ -19,7 +19,6 @@ from __future__ import annotations
 import logging
 from pathlib import Path
 from typing import Any
-from typing import Optional
 from typing import TYPE_CHECKING
 
 from google.genai import types
@@ -78,7 +77,7 @@ class ReplayPlugin(BasePlugin):
   @override
   async def before_run_callback(
       self, *, invocation_context: InvocationContext
-  ) -> Optional[types.Content]:
+  ) -> types.Content | None:
     """Load replay recordings when enabled."""
     ctx = CallbackContext(invocation_context)
     if self._is_replay_mode_on(ctx):
@@ -93,7 +92,7 @@ class ReplayPlugin(BasePlugin):
       tool: BaseTool,
       tool_args: dict[str, Any],
       tool_context: ToolContext,
-  ) -> Optional[dict]:
+  ) -> dict | None:  # type: ignore[type-arg]
     """Replay tool response from recordings instead of executing tool."""
     if not self._is_replay_mode_on(tool_context):
       return None
@@ -121,6 +120,11 @@ class ReplayPlugin(BasePlugin):
         agent_name,
         tool.name,
     )
+
+    if recording.tool_response is None:
+      raise ValueError(
+          f"Tool recording for agent '{agent_name}' has no tool_response."
+      )
 
     # Return the recorded response
     return recording.tool_response.response
@@ -152,7 +156,7 @@ class ReplayPlugin(BasePlugin):
 
   def _get_invocation_state(
       self, callback_context: CallbackContext
-  ) -> Optional[_InvocationReplayState]:
+  ) -> _InvocationReplayState | None:
     """Get existing replay state for this invocation."""
     invocation_id = callback_context.invocation_id
     return self._invocation_states.get(invocation_id)
@@ -263,6 +267,11 @@ class ReplayPlugin(BasePlugin):
     expected_recording = self._get_next_tool_recording_for_agent(
         state, agent_name
     )
+
+    if expected_recording.tool_call is None:
+      raise ValueError(
+          f"Tool recording for agent '{agent_name}' has no tool_call."
+      )
 
     # Strict verification of tool call
     self._verify_tool_call_match(

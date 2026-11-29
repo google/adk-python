@@ -18,7 +18,6 @@ from abc import ABC
 from abc import abstractmethod
 from enum import Enum
 from typing import AsyncGenerator
-from typing import Optional
 
 from pydantic import alias_generators
 from pydantic import BaseModel
@@ -27,6 +26,7 @@ from pydantic import Field
 
 from .constants import DEFAULT_LIVE_TIMEOUT_SECONDS
 from .eval_case import Invocation
+from .eval_config import MultiRunConfig
 from .eval_metrics import EvalMetric
 from .eval_result import EvalCaseResult
 
@@ -41,6 +41,12 @@ class EvaluateConfig(BaseModel):
 
   eval_metrics: list[EvalMetric] = Field(
       description="""The list of metrics to be used in Eval.""",
+  )
+
+  multi_run_config: MultiRunConfig | None = Field(
+      default=None,
+      description="""Optional configuration for aggregating results across
+multiple runs of each eval case.""",
   )
 
   parallelism: int = Field(
@@ -63,10 +69,22 @@ class InferenceConfig(BaseModel):
       populate_by_name=True,
   )
 
-  labels: Optional[dict[str, str]] = Field(
+  labels: dict[str, str] | None = Field(
       default=None,
       description="""Labels with user-defined metadata to break down billed
 charges.""",
+  )
+
+  num_runs: int = Field(
+      default=1,
+      ge=1,
+      description="""Number of times each eval case should be run. Values greater
+than 1 reduce nondeterminism: the eval case is inferenced `num_runs` times
+(through the same parallelism pool) and every run is returned as its own
+InferenceResult, labeled with `repetition_index`.
+
+When greater than 1, a `session_input.session_id` pinned by the eval case is
+ignored, with a warning, so that each run starts from a fresh session.""",
   )
 
   parallelism: int = Field(
@@ -109,7 +127,7 @@ class InferenceRequest(BaseModel):
 
   eval_set_id: str = Field(description="""ID of the eval set.""")
 
-  eval_case_ids: Optional[list[str]] = Field(
+  eval_case_ids: list[str] | None = Field(
       default=None,
       description="""ID of the eval cases for which inferences need to be
 generated.
@@ -152,23 +170,28 @@ class InferenceResult(BaseModel):
       description="""ID of the eval case for which inferences were generated.""",
   )
 
-  inferences: Optional[list[Invocation]] = Field(
+  inferences: list[Invocation] | None = Field(
       default=None,
       description="""Inferences obtained from the Agent for the eval case.""",
   )
 
-  session_id: Optional[str] = Field(
-      description="""ID of the inference session."""
-  )
+  session_id: str | None = Field(description="""ID of the inference session.""")
 
   status: InferenceStatus = Field(
       default=InferenceStatus.UNKNOWN,
       description="""Status of the inference.""",
   )
 
-  error_message: Optional[str] = Field(
+  error_message: str | None = Field(
       default=None,
       description="""Error message if the inference failed.""",
+  )
+
+  repetition_index: int | None = Field(
+      default=None,
+      description="""0-based index of the run that produced this result, among
+the `InferenceConfig.num_runs` runs of the same eval case. None if the producer
+did not record it.""",
   )
 
 

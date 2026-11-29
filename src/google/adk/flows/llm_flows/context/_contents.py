@@ -337,11 +337,8 @@ def _build_task_input_user_content(
 
   # Fallback: workflow-node task with no originating FC.  Use the
   # node_input that the wrapper stamped onto ``ic.user_content``.
-  if user_content and user_content.parts:
-    parts = list(user_content.parts)
-    if is_single_turn:
-      parts.append(types.Part(text=_SINGLE_TURN_NUDGE))
-    return types.Content(role='user', parts=parts)
+  if not is_single_turn and user_content and user_content.parts:
+    return types.Content(role='user', parts=list(user_content.parts))
   return None
 
 
@@ -447,12 +444,27 @@ def _filter_single_turn_node_events(
     *,
     is_single_turn: bool,
     node_path: str | None,
+    allow_ancestor_node_paths: bool = False,
 ) -> list[Event]:
-  """Retains only root and own-subtree events for an unbranched single-turn node."""
-  if current_branch is not None or not is_single_turn or not node_path:
+  """Retains only visible branch and node-hierarchy events for a single-turn node."""
+  if not is_single_turn:
     return events
+  filtered = [
+      e for e in events if _is_event_belongs_to_branch(current_branch, e)
+  ]
+  if not node_path:
+    return filtered
   self_path = _NodePathBuilder.from_string(node_path)
-  return [e for e in events if self_path.includes_node_path(e.node_info.path)]
+  if allow_ancestor_node_paths:
+    return [
+        e
+        for e in filtered
+        if self_path.includes_node_path(e.node_info.path)
+        or self_path.is_descendant_of(
+            _NodePathBuilder.from_string(e.node_info.path)
+        )
+    ]
+  return [e for e in filtered if self_path.includes_node_path(e.node_info.path)]
 
 
 def _get_contents(
@@ -499,6 +511,7 @@ def _get_contents(
       _apply_rewinds(events),
       is_single_turn=is_single_turn,
       node_path=node_path,
+      allow_ancestor_node_paths=True,
   )
   tool_call_ids = _collect_function_call_ids(rewind_filtered_events)
 
@@ -757,12 +770,10 @@ def _is_event_belongs_to_branch(
   This is for event context segregation between agents. E.g. agent A shouldn't
   see output of agent B.
   """
-  if not invocation_branch or not event.branch:
+  event_branch = event.branch
+  if not invocation_branch or not event_branch:
     return True
-
-  inv_path = _BranchPath.from_string(invocation_branch)
-  evt_path = _BranchPath.from_string(event.branch)
-  return inv_path == evt_path or inv_path.is_descendant_of(evt_path)
+  return _BranchPath.is_same_or_below(invocation_branch, event_branch)
 
 
 def _is_tool_sub_branch_event(
@@ -787,18 +798,8 @@ def _is_tool_sub_branch_event(
   Workflow run by a NodeTool that fans out publishes on
   ``<tool>@<function_call_id>.<node>@<run_id>``.
   """
-  if not event.branch:
-    return False
-  event_path = _BranchPath.from_string(event.branch)
-  base_path = _BranchPath.from_string(current_branch)
-  if not event_path.is_descendant_of(base_path):
-    return False
-  segments = event_path.segments
-  return any(
-      _BranchPath.is_tool_branch(
-          str(_BranchPath(segments[:depth])), agent_name, tool_call_ids
-      )
-      for depth in range(len(base_path.segments) + 1, len(segments) + 1)
+  return _BranchPath.has_tool_segment_below(
+      event.branch, current_branch, agent_name, tool_call_ids
   )
 
 

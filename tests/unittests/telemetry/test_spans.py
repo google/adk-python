@@ -14,13 +14,12 @@
 
 import json
 from typing import Any
-from typing import Dict
-from typing import Optional
 from unittest import mock
 
 from google.adk.agents.invocation_context import InvocationContext
 from google.adk.agents.llm_agent import LlmAgent
 from google.adk.agents.run_config import RunConfig
+from google.adk.agents.sequential_agent import SequentialAgent
 from google.adk.auth.auth_credential import AuthCredential
 from google.adk.auth.auth_credential import AuthCredentialTypes
 from google.adk.auth.auth_credential import OAuth2Auth
@@ -31,6 +30,8 @@ from google.adk.models.cache_metadata import CacheMetadata
 from google.adk.models.llm_request import LlmRequest
 from google.adk.models.llm_response import LlmResponse
 from google.adk.sessions.in_memory_session_service import InMemorySessionService
+from google.adk.telemetry import _adk_attributes
+from google.adk.telemetry import ContentCapturingMode
 from google.adk.telemetry import TelemetryConfig
 from google.adk.telemetry import tracing
 from google.adk.telemetry._adk_attributes import ADK_EXPERIMENTAL_CONTEXT_CACHE_CONTENTS_COUNT
@@ -76,8 +77,10 @@ from opentelemetry.semconv._incubating.attributes.gen_ai_attributes import GEN_A
 from opentelemetry.semconv._incubating.attributes.gen_ai_attributes import GEN_AI_INPUT_MESSAGES
 from opentelemetry.semconv._incubating.attributes.gen_ai_attributes import GEN_AI_OPERATION_NAME
 from opentelemetry.semconv._incubating.attributes.gen_ai_attributes import GEN_AI_OUTPUT_MESSAGES
+from opentelemetry.semconv._incubating.attributes.gen_ai_attributes import GEN_AI_PROVIDER_NAME
 from opentelemetry.semconv._incubating.attributes.gen_ai_attributes import GEN_AI_REQUEST_MODEL
 from opentelemetry.semconv._incubating.attributes.gen_ai_attributes import GEN_AI_RESPONSE_FINISH_REASONS
+from opentelemetry.semconv._incubating.attributes.gen_ai_attributes import GEN_AI_RESPONSE_MODEL
 from opentelemetry.semconv._incubating.attributes.gen_ai_attributes import GEN_AI_SYSTEM
 from opentelemetry.semconv._incubating.attributes.gen_ai_attributes import GEN_AI_SYSTEM_INSTRUCTIONS
 from opentelemetry.semconv._incubating.attributes.gen_ai_attributes import GEN_AI_USAGE_INPUT_TOKENS
@@ -93,6 +96,8 @@ from opentelemetry.trace import StatusCode
 from pydantic import BaseModel
 import pytest
 
+from ..testing_utils import MockModel
+
 try:
   from opentelemetry.semconv._incubating.attributes.gen_ai_attributes import GEN_AI_TOOL_DEFINITIONS
 except ImportError:
@@ -106,6 +111,12 @@ class SimpleTestTool(BaseTool):
       self, *, args: dict[str, object], tool_context: ToolContext
   ) -> object:
     return 'SimpleTestTool result'
+
+
+@pytest.fixture(autouse=True)
+def _legacy_schema(monkeypatch: pytest.MonkeyPatch) -> None:
+  """Most tests here cover schema v1; v2 tests set the env var themselves."""
+  monkeypatch.setenv('ADK_TELEMETRY_SCHEMA_VERSION_OPT_IN', '1')
 
 
 @pytest.fixture
@@ -127,9 +138,9 @@ def mock_event_fixture():
 
 
 async def _create_invocation_context(
-    agent: LlmAgent,
-    state: Optional[dict[str, object]] = None,
-    run_config: Optional[RunConfig] = None,
+    agent: LlmAgent | None = None,
+    state: dict[str, object] | None = None,
+    run_config: RunConfig | None = None,
 ) -> InvocationContext:
   session_service = InMemorySessionService()
   session = await session_service.create_session(
@@ -220,6 +231,7 @@ async def test_trace_call_llm(monkeypatch, mock_span_fixture):
       mock.call('gcp.vertex.agent.llm_response', mock.ANY),
       mock.call('gen_ai.usage.experimental.reasoning_tokens_limit', 10),
       mock.call('gen_ai.response.finish_reasons', ['stop']),
+      mock.call(GEN_AI_RESPONSE_MODEL, 'gemini-pro'),
   ]
 
   expected_usage_attrs = {
@@ -237,6 +249,72 @@ async def test_trace_call_llm(monkeypatch, mock_span_fixture):
       expected_calls, any_order=True
   )
   mock_span_fixture.set_attributes.assert_called_once_with(expected_usage_attrs)
+
+
+@pytest.mark.asyncio
+async def test_trace_call_llm_sets_response_model_from_model_version(
+    monkeypatch, mock_span_fixture
+):
+  """The served model, not just the requested one, belongs on the span."""
+  monkeypatch.setattr(
+      'opentelemetry.trace.get_current_span', lambda: mock_span_fixture
+  )
+
+  agent = LlmAgent(name='test_agent')
+  invocation_context = await _create_invocation_context(agent)
+  llm_request = LlmRequest(model='requested-model')
+  llm_response = LlmResponse(
+      turn_complete=True,
+      model_version='served-model-v2',
+  )
+
+  trace_call_llm(invocation_context, 'test_event_id', llm_request, llm_response)
+
+  mock_span_fixture.set_attribute.assert_any_call(
+      GEN_AI_RESPONSE_MODEL, 'served-model-v2'
+  )
+
+
+@pytest.mark.asyncio
+async def test_trace_call_llm_sets_response_model_from_requested_model_fallback(
+    monkeypatch, mock_span_fixture
+):
+  """The requested model serves as fallback when model_version is absent."""
+  monkeypatch.setattr(
+      'opentelemetry.trace.get_current_span', lambda: mock_span_fixture
+  )
+
+  agent = LlmAgent(name='test_agent')
+  invocation_context = await _create_invocation_context(agent)
+  llm_request = LlmRequest(model='requested-model')
+  llm_response = LlmResponse(turn_complete=True)
+
+  trace_call_llm(invocation_context, 'test_event_id', llm_request, llm_response)
+
+  mock_span_fixture.set_attribute.assert_any_call(
+      GEN_AI_RESPONSE_MODEL, 'requested-model'
+  )
+
+
+@pytest.mark.asyncio
+async def test_trace_call_llm_omits_response_model_without_any_model(
+    monkeypatch, mock_span_fixture
+):
+  """No model is known anywhere, so the attribute must not be published."""
+  monkeypatch.setattr(
+      'opentelemetry.trace.get_current_span', lambda: mock_span_fixture
+  )
+
+  invocation_context = await _create_invocation_context(agent=None)
+  llm_request = LlmRequest(model='')
+  llm_response = LlmResponse(turn_complete=True)
+
+  trace_call_llm(invocation_context, 'test_event_id', llm_request, llm_response)
+
+  set_calls = [
+      call.args[0] for call in mock_span_fixture.set_attribute.call_args_list
+  ]
+  assert GEN_AI_RESPONSE_MODEL not in set_calls
 
 
 @pytest.mark.asyncio
@@ -269,6 +347,28 @@ async def test_trace_call_llm_skips_non_recording_span(monkeypatch):
   serialize_request.assert_not_called()
   span.set_attribute.assert_not_called()
   span.set_attributes.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_trace_call_llm_records_nothing_under_schema_v2(
+    monkeypatch, mock_span_fixture
+):
+  monkeypatch.setenv('ADK_TELEMETRY_SCHEMA_VERSION_OPT_IN', '2')
+  monkeypatch.setattr(
+      'opentelemetry.trace.get_current_span', lambda: mock_span_fixture
+  )
+  agent = LlmAgent(name='test_agent')
+  invocation_context = await _create_invocation_context(agent)
+
+  trace_call_llm(
+      invocation_context,
+      'test_event_id',
+      LlmRequest(model='gemini-pro'),
+      LlmResponse(turn_complete=True),
+  )
+
+  mock_span_fixture.set_attribute.assert_not_called()
+  mock_span_fixture.set_attributes.assert_not_called()
 
 
 @pytest.mark.asyncio
@@ -308,8 +408,9 @@ async def test_trace_call_llm_with_no_usage_metadata(
       mock.call('gen_ai.request.max_tokens', 1024),
       mock.call('gcp.vertex.agent.llm_response', mock.ANY),
       mock.call('gen_ai.response.finish_reasons', ['stop']),
+      mock.call(GEN_AI_RESPONSE_MODEL, 'gemini-pro'),
   ]
-  assert mock_span_fixture.set_attribute.call_count == 10
+  assert mock_span_fixture.set_attribute.call_count == 11
   mock_span_fixture.set_attribute.assert_has_calls(
       expected_calls, any_order=True
   )
@@ -489,6 +590,551 @@ async def test_trace_inference_result_omits_context_cache_without_opt_in(
   assert not [key for key in set_keys if key.startswith('adk.experimental.')]
 
 
+def _experimental_telemetry_run_config(
+    monkeypatch: pytest.MonkeyPatch, *, capture_content: bool
+) -> RunConfig:
+  """Builds an opted-in run config under the given span content setting.
+
+  `TelemetryConfig` reads its env fallbacks at construction, so the config has
+  to be built after the env var is set.
+  """
+  monkeypatch.setenv(
+      ADK_CAPTURE_MESSAGE_CONTENT_IN_SPANS, str(capture_content).lower()
+  )
+  return RunConfig(
+      telemetry=TelemetryConfig(adk_experimental_telemetry_opt_in=True)
+  )
+
+
+def _web_grounding_metadata() -> types.GroundingMetadata:
+  """What Gemini returns after a built-in google_search call."""
+  return types.GroundingMetadata(
+      web_search_queries=['adk release', 'google-adk pypi'],
+      grounding_chunks=[
+          types.GroundingChunk(
+              web=types.GroundingChunkWeb(uri='https://a.test/1', title='A')
+          ),
+          types.GroundingChunk(
+              web=types.GroundingChunkWeb(uri='https://b.test/2', title='B')
+          ),
+      ],
+  )
+
+
+def _grounding_attributes_set_on(span: mock.MagicMock) -> dict[str, Any]:
+  """Returns every `adk.experimental.grounding.*` attribute set on the span."""
+  attributes: dict[str, Any] = {}
+  for call in span.set_attributes.call_args_list:
+    attributes.update(call.args[0])
+  for call in span.set_attribute.call_args_list:
+    attributes[call.args[0]] = call.args[1]
+  return {
+      key: value
+      for key, value in attributes.items()
+      if key.startswith('adk.experimental.grounding.')
+  }
+
+
+@pytest.mark.asyncio
+async def test_trace_call_llm_records_a_built_in_search(
+    monkeypatch, mock_span_fixture
+):
+  """Test trace_call_llm records a built-in search on the span."""
+  monkeypatch.setattr(
+      'opentelemetry.trace.get_current_span', lambda: mock_span_fixture
+  )
+  invocation_context = await _create_invocation_context(
+      LlmAgent(name='test_agent'),
+      run_config=_experimental_telemetry_run_config(
+          monkeypatch, capture_content=True
+      ),
+  )
+  llm_response = LlmResponse(
+      turn_complete=True,
+      finish_reason=types.FinishReason.STOP,
+      grounding_metadata=_web_grounding_metadata(),
+  )
+
+  trace_call_llm(
+      invocation_context,
+      'test_event_id',
+      LlmRequest(model='gemini-pro'),
+      llm_response,
+  )
+
+  assert _grounding_attributes_set_on(mock_span_fixture) == {
+      _adk_attributes.ADK_EXPERIMENTAL_GROUNDING_QUERY_COUNT: 2,
+      _adk_attributes.ADK_EXPERIMENTAL_GROUNDING_CHUNK_COUNT: 2,
+      _adk_attributes.ADK_EXPERIMENTAL_GROUNDING_WEB_SEARCH_QUERIES: [
+          'adk release',
+          'google-adk pypi',
+      ],
+      _adk_attributes.ADK_EXPERIMENTAL_GROUNDING_SOURCE_URIS: [
+          'https://a.test/1',
+          'https://b.test/2',
+      ],
+  }
+
+
+@pytest.mark.asyncio
+async def test_trace_call_llm_withholds_grounding_content_without_capture(
+    monkeypatch, mock_span_fixture
+):
+  """Test the queries and sources stay off the span when content is off.
+
+  The counts carry no user content, so they are what still tells a search ran.
+  """
+  monkeypatch.setattr(
+      'opentelemetry.trace.get_current_span', lambda: mock_span_fixture
+  )
+  invocation_context = await _create_invocation_context(
+      LlmAgent(name='test_agent'),
+      run_config=_experimental_telemetry_run_config(
+          monkeypatch, capture_content=False
+      ),
+  )
+  llm_response = LlmResponse(
+      turn_complete=True,
+      finish_reason=types.FinishReason.STOP,
+      grounding_metadata=_web_grounding_metadata(),
+  )
+
+  trace_call_llm(
+      invocation_context,
+      'test_event_id',
+      LlmRequest(model='gemini-pro'),
+      llm_response,
+  )
+
+  assert _grounding_attributes_set_on(mock_span_fixture) == {
+      _adk_attributes.ADK_EXPERIMENTAL_GROUNDING_QUERY_COUNT: 2,
+      _adk_attributes.ADK_EXPERIMENTAL_GROUNDING_CHUNK_COUNT: 2,
+  }
+
+
+@pytest.mark.asyncio
+async def test_trace_call_llm_omits_grounding_without_opt_in(
+    monkeypatch, mock_span_fixture
+):
+  """Test grounding attributes stay off unless experimental is opted in."""
+  monkeypatch.setattr(
+      'opentelemetry.trace.get_current_span', lambda: mock_span_fixture
+  )
+  invocation_context = await _create_invocation_context(
+      LlmAgent(name='test_agent')
+  )
+  llm_response = LlmResponse(
+      turn_complete=True,
+      finish_reason=types.FinishReason.STOP,
+      grounding_metadata=_web_grounding_metadata(),
+  )
+
+  trace_call_llm(
+      invocation_context,
+      'test_event_id',
+      LlmRequest(model='gemini-pro'),
+      llm_response,
+  )
+
+  assert not _grounding_attributes_set_on(mock_span_fixture)
+
+
+@pytest.mark.asyncio
+async def test_trace_call_llm_omits_grounding_for_an_ungrounded_response(
+    monkeypatch, mock_span_fixture
+):
+  """Test a response with no grounding metadata leaves the span unchanged."""
+  monkeypatch.setattr(
+      'opentelemetry.trace.get_current_span', lambda: mock_span_fixture
+  )
+  invocation_context = await _create_invocation_context(
+      LlmAgent(name='test_agent'),
+      run_config=_experimental_telemetry_run_config(
+          monkeypatch, capture_content=True
+      ),
+  )
+  llm_response = LlmResponse(
+      turn_complete=True, finish_reason=types.FinishReason.STOP
+  )
+
+  trace_call_llm(
+      invocation_context,
+      'test_event_id',
+      LlmRequest(model='gemini-pro'),
+      llm_response,
+  )
+
+  assert not _grounding_attributes_set_on(mock_span_fixture)
+
+
+@pytest.mark.asyncio
+async def test_trace_call_llm_reports_a_search_tool_that_did_not_search(
+    monkeypatch, mock_span_fixture
+):
+  """Test empty grounding metadata records zero counts and omits empty lists."""
+  monkeypatch.setattr(
+      'opentelemetry.trace.get_current_span', lambda: mock_span_fixture
+  )
+  invocation_context = await _create_invocation_context(
+      LlmAgent(name='test_agent'),
+      run_config=_experimental_telemetry_run_config(
+          monkeypatch, capture_content=True
+      ),
+  )
+  llm_response = LlmResponse(
+      turn_complete=True,
+      finish_reason=types.FinishReason.STOP,
+      grounding_metadata=types.GroundingMetadata(web_search_queries=['']),
+  )
+
+  trace_call_llm(
+      invocation_context,
+      'test_event_id',
+      LlmRequest(model='gemini-pro'),
+      llm_response,
+  )
+
+  # The exact dict also pins that the empty lists are left off the span.
+  assert _grounding_attributes_set_on(mock_span_fixture) == {
+      _adk_attributes.ADK_EXPERIMENTAL_GROUNDING_QUERY_COUNT: 0,
+      _adk_attributes.ADK_EXPERIMENTAL_GROUNDING_CHUNK_COUNT: 0,
+  }
+
+
+@pytest.mark.asyncio
+async def test_trace_call_llm_counts_unique_non_empty_web_search_queries(
+    monkeypatch, mock_span_fixture
+):
+  """Test query_count counts unique non-empty web queries and drops blanks."""
+  monkeypatch.setattr(
+      'opentelemetry.trace.get_current_span', lambda: mock_span_fixture
+  )
+  invocation_context = await _create_invocation_context(
+      LlmAgent(name='test_agent'),
+      run_config=_experimental_telemetry_run_config(
+          monkeypatch, capture_content=True
+      ),
+  )
+  llm_response = LlmResponse(
+      turn_complete=True,
+      finish_reason=types.FinishReason.STOP,
+      grounding_metadata=types.GroundingMetadata(
+          web_search_queries=[
+              '',
+              'adk release',
+              'adk release',
+              'google-adk pypi',
+              '',
+          ],
+      ),
+  )
+
+  trace_call_llm(
+      invocation_context,
+      'test_event_id',
+      LlmRequest(model='gemini-pro'),
+      llm_response,
+  )
+
+  assert _grounding_attributes_set_on(mock_span_fixture) == {
+      _adk_attributes.ADK_EXPERIMENTAL_GROUNDING_QUERY_COUNT: 2,
+      _adk_attributes.ADK_EXPERIMENTAL_GROUNDING_CHUNK_COUNT: 0,
+      _adk_attributes.ADK_EXPERIMENTAL_GROUNDING_WEB_SEARCH_QUERIES: [
+          'adk release',
+          'adk release',
+          'google-adk pypi',
+      ],
+  }
+
+
+@pytest.mark.asyncio
+async def test_trace_call_llm_lists_a_source_cited_twice_once(
+    monkeypatch, mock_span_fixture
+):
+  """Test two chunks from one page are two chunks but a single source."""
+  monkeypatch.setattr(
+      'opentelemetry.trace.get_current_span', lambda: mock_span_fixture
+  )
+  invocation_context = await _create_invocation_context(
+      LlmAgent(name='test_agent'),
+      run_config=_experimental_telemetry_run_config(
+          monkeypatch, capture_content=True
+      ),
+  )
+  page = types.GroundingChunkWeb(uri='https://a.test/1', title='A')
+  llm_response = LlmResponse(
+      turn_complete=True,
+      finish_reason=types.FinishReason.STOP,
+      grounding_metadata=types.GroundingMetadata(
+          web_search_queries=['adk release'],
+          grounding_chunks=[
+              types.GroundingChunk(web=page),
+              types.GroundingChunk(web=page),
+          ],
+      ),
+  )
+
+  trace_call_llm(
+      invocation_context,
+      'test_event_id',
+      LlmRequest(model='gemini-pro'),
+      llm_response,
+  )
+
+  attributes = _grounding_attributes_set_on(mock_span_fixture)
+  assert attributes[_adk_attributes.ADK_EXPERIMENTAL_GROUNDING_CHUNK_COUNT] == 2
+  assert attributes[_adk_attributes.ADK_EXPERIMENTAL_GROUNDING_SOURCE_URIS] == [
+      'https://a.test/1'
+  ]
+
+
+@pytest.mark.asyncio
+async def test_trace_call_llm_counts_a_chunk_that_names_no_source(
+    monkeypatch, mock_span_fixture
+):
+  """Test a chunk with no source is counted but adds no source URI."""
+  monkeypatch.setattr(
+      'opentelemetry.trace.get_current_span', lambda: mock_span_fixture
+  )
+  invocation_context = await _create_invocation_context(
+      LlmAgent(name='test_agent'),
+      run_config=_experimental_telemetry_run_config(
+          monkeypatch, capture_content=True
+      ),
+  )
+  llm_response = LlmResponse(
+      turn_complete=True,
+      finish_reason=types.FinishReason.STOP,
+      grounding_metadata=types.GroundingMetadata(
+          grounding_chunks=[types.GroundingChunk()]
+      ),
+  )
+
+  trace_call_llm(
+      invocation_context,
+      'test_event_id',
+      LlmRequest(model='gemini-pro'),
+      llm_response,
+  )
+
+  assert _grounding_attributes_set_on(mock_span_fixture) == {
+      _adk_attributes.ADK_EXPERIMENTAL_GROUNDING_QUERY_COUNT: 0,
+      _adk_attributes.ADK_EXPERIMENTAL_GROUNDING_CHUNK_COUNT: 1,
+  }
+
+
+@pytest.mark.asyncio
+async def test_trace_call_llm_counts_an_image_search_as_grounding(
+    monkeypatch, mock_span_fixture
+):
+  """Test an image search chunk names its source page without a web query."""
+  monkeypatch.setattr(
+      'opentelemetry.trace.get_current_span', lambda: mock_span_fixture
+  )
+  invocation_context = await _create_invocation_context(
+      LlmAgent(name='test_agent'),
+      run_config=_experimental_telemetry_run_config(
+          monkeypatch, capture_content=True
+      ),
+  )
+  llm_response = LlmResponse(
+      turn_complete=True,
+      finish_reason=types.FinishReason.STOP,
+      grounding_metadata=types.GroundingMetadata(
+          image_search_queries=['eiffel tower at night'],
+          grounding_chunks=[
+              types.GroundingChunk(
+                  image=types.GroundingChunkImage(
+                      source_uri='https://example.com/paris',
+                      image_uri='https://example.com/paris/tower.jpg',
+                  )
+              )
+          ],
+      ),
+  )
+
+  trace_call_llm(
+      invocation_context,
+      'test_event_id',
+      LlmRequest(model='gemini-pro'),
+      llm_response,
+  )
+
+  assert _grounding_attributes_set_on(mock_span_fixture) == {
+      _adk_attributes.ADK_EXPERIMENTAL_GROUNDING_QUERY_COUNT: 0,
+      _adk_attributes.ADK_EXPERIMENTAL_GROUNDING_CHUNK_COUNT: 1,
+      _adk_attributes.ADK_EXPERIMENTAL_GROUNDING_SOURCE_URIS: [
+          'https://example.com/paris'
+      ],
+  }
+
+
+@pytest.mark.asyncio
+async def test_trace_call_llm_lists_a_maps_place_as_a_source(
+    monkeypatch, mock_span_fixture
+):
+  """Test a Google Maps result is counted and names its place as a source."""
+  monkeypatch.setattr(
+      'opentelemetry.trace.get_current_span', lambda: mock_span_fixture
+  )
+  invocation_context = await _create_invocation_context(
+      LlmAgent(name='test_agent'),
+      run_config=_experimental_telemetry_run_config(
+          monkeypatch, capture_content=True
+      ),
+  )
+  llm_response = LlmResponse(
+      turn_complete=True,
+      finish_reason=types.FinishReason.STOP,
+      grounding_metadata=types.GroundingMetadata(
+          grounding_chunks=[
+              types.GroundingChunk(
+                  maps=types.GroundingChunkMaps(
+                      uri='https://maps.google.com/?cid=1', title='Cafe'
+                  )
+              )
+          ],
+      ),
+  )
+
+  trace_call_llm(
+      invocation_context,
+      'test_event_id',
+      LlmRequest(model='gemini-pro'),
+      llm_response,
+  )
+
+  assert _grounding_attributes_set_on(mock_span_fixture) == {
+      _adk_attributes.ADK_EXPERIMENTAL_GROUNDING_QUERY_COUNT: 0,
+      _adk_attributes.ADK_EXPERIMENTAL_GROUNDING_CHUNK_COUNT: 1,
+      _adk_attributes.ADK_EXPERIMENTAL_GROUNDING_SOURCE_URIS: [
+          'https://maps.google.com/?cid=1'
+      ],
+  }
+
+
+@pytest.mark.asyncio
+async def test_trace_inference_result_records_a_retrieval_search(
+    mock_span_fixture,
+):
+  """Test the generate_content span records retrieved-context chunks.
+
+  Retrieval tools such as Vertex AI Search report retrieval queries and
+  retrieved-context chunks rather than web ones, so query_count stays 0.
+  """
+  invocation_context = await _create_invocation_context(
+      LlmAgent(name='test_agent'),
+      run_config=RunConfig(
+          telemetry=TelemetryConfig(
+              adk_experimental_telemetry_opt_in=True,
+              capture_message_content=ContentCapturingMode.SPAN_ONLY,
+          )
+      ),
+  )
+  llm_response = LlmResponse(
+      turn_complete=True,
+      finish_reason=types.FinishReason.STOP,
+      grounding_metadata=types.GroundingMetadata(
+          retrieval_queries=['refund policy'],
+          grounding_chunks=[
+              types.GroundingChunk(
+                  retrieved_context=types.GroundingChunkRetrievedContext(
+                      uri='gs://bucket/policy.pdf', title='policy'
+                  )
+              ),
+          ],
+      ),
+  )
+
+  trace_inference_result(invocation_context, mock_span_fixture, llm_response)
+
+  assert _grounding_attributes_set_on(mock_span_fixture) == {
+      _adk_attributes.ADK_EXPERIMENTAL_GROUNDING_QUERY_COUNT: 0,
+      _adk_attributes.ADK_EXPERIMENTAL_GROUNDING_CHUNK_COUNT: 1,
+      _adk_attributes.ADK_EXPERIMENTAL_GROUNDING_SOURCE_URIS: [
+          'gs://bucket/policy.pdf'
+      ],
+  }
+
+
+@pytest.mark.asyncio
+async def test_trace_inference_result_withholds_grounding_content_by_default(
+    mock_span_fixture,
+):
+  """Test the generate_content span withholds grounding content by default."""
+  invocation_context = await _create_invocation_context(
+      LlmAgent(name='test_agent'),
+      run_config=_EXPERIMENTAL_TELEMETRY_ON,
+  )
+  llm_response = LlmResponse(
+      turn_complete=True,
+      finish_reason=types.FinishReason.STOP,
+      grounding_metadata=_web_grounding_metadata(),
+  )
+
+  trace_inference_result(invocation_context, mock_span_fixture, llm_response)
+
+  assert _grounding_attributes_set_on(mock_span_fixture) == {
+      _adk_attributes.ADK_EXPERIMENTAL_GROUNDING_QUERY_COUNT: 2,
+      _adk_attributes.ADK_EXPERIMENTAL_GROUNDING_CHUNK_COUNT: 2,
+  }
+
+
+@pytest.mark.asyncio
+async def test_trace_inference_result_sets_response_model_from_model_version(
+    mock_span_fixture,
+):
+  """The generate_content span carries the served model, not the request's."""
+  agent = LlmAgent(name='test_agent')
+  invocation_context = await _create_invocation_context(agent)
+  llm_response = LlmResponse(
+      turn_complete=True,
+      model_version='served-model-v2',
+  )
+
+  trace_inference_result(invocation_context, mock_span_fixture, llm_response)
+
+  mock_span_fixture.set_attribute.assert_any_call(
+      GEN_AI_RESPONSE_MODEL, 'served-model-v2'
+  )
+
+
+@pytest.mark.asyncio
+async def test_trace_inference_result_falls_back_to_inherited_agent_model(
+    mock_span_fixture,
+):
+  """Without model_version, the span falls back to the inherited agent model."""
+  sub_agent = LlmAgent(name='sub_agent')
+  LlmAgent(
+      name='parent_agent',
+      model='gemini-2.0-flash',
+      sub_agents=[sub_agent],
+  )
+  invocation_context = await _create_invocation_context(sub_agent)
+  llm_response = LlmResponse(turn_complete=True)
+
+  trace_inference_result(invocation_context, mock_span_fixture, llm_response)
+
+  mock_span_fixture.set_attribute.assert_any_call(
+      GEN_AI_RESPONSE_MODEL, 'gemini-2.0-flash'
+  )
+
+
+@pytest.mark.asyncio
+async def test_trace_inference_result_omits_response_model_without_any_model(
+    mock_span_fixture,
+):
+  """No model is known anywhere, so the attribute must not be published."""
+  llm_response = LlmResponse(turn_complete=True)
+
+  trace_inference_result(None, mock_span_fixture, llm_response)
+
+  set_calls = [
+      call.args[0] for call in mock_span_fixture.set_attribute.call_args_list
+  ]
+  assert GEN_AI_RESPONSE_MODEL not in set_calls
+
+
 @pytest.mark.asyncio
 async def test_trace_inference_result_allows_a_response_without_cache_metadata(
     mock_span_fixture,
@@ -509,6 +1155,32 @@ async def test_trace_inference_result_allows_a_response_without_cache_metadata(
 
   trace_inference_result(
       invocation_context, mock_span_fixture, ResponseWithoutCacheMetadata()
+  )
+
+
+@pytest.mark.asyncio
+async def test_trace_inference_result_allows_a_response_without_model_version(
+    mock_span_fixture,
+):
+  """A response without model_version falls back to the agent model."""
+
+  class ResponseWithoutModelVersion:
+    """Stands in for a caller's response type outside adk."""
+
+    partial = False
+    finish_reason = types.FinishReason.STOP
+    usage_metadata = None
+    content = None
+
+  agent = LlmAgent(name='test_agent', model='gemini-2.5-flash')
+  invocation_context = await _create_invocation_context(agent)
+
+  trace_inference_result(
+      invocation_context, mock_span_fixture, ResponseWithoutModelVersion()
+  )
+
+  mock_span_fixture.set_attribute.assert_any_call(
+      GEN_AI_RESPONSE_MODEL, 'gemini-2.5-flash'
   )
 
 
@@ -560,9 +1232,12 @@ async def test_trace_call_llm_with_binary_content(
   # Verify basic telemetry attributes are set
   expected_calls = [
       mock.call('gen_ai.system', 'gcp.vertex.agent'),
+      mock.call(GEN_AI_RESPONSE_MODEL, 'gemini-pro'),
   ]
-  assert mock_span_fixture.set_attribute.call_count == 7
-  mock_span_fixture.set_attribute.assert_has_calls(expected_calls)
+  assert mock_span_fixture.set_attribute.call_count == 8
+  mock_span_fixture.set_attribute.assert_has_calls(
+      expected_calls, any_order=True
+  )
 
   # Verify binary values are properly serialized as base64
   llm_request_json_str = None
@@ -739,7 +1414,7 @@ def test_trace_tool_call_with_scalar_response(
       'opentelemetry.trace.get_current_span', lambda: mock_span_fixture
   )
 
-  test_args: Dict[str, object] = {'param_a': 'value_a', 'param_b': 100}
+  test_args: dict[str, object] = {'param_a': 'value_a', 'param_b': 100}
   test_tool_call_id: str = 'tool_call_id_001'
   test_event_id: str = 'event_id_001'
   scalar_function_response: object = 'Scalar result'
@@ -798,10 +1473,10 @@ def test_trace_tool_call_with_dict_response(
       'opentelemetry.trace.get_current_span', lambda: mock_span_fixture
   )
 
-  test_args: Dict[str, object] = {'query': 'details', 'id_list': [1, 2, 3]}
+  test_args: dict[str, object] = {'query': 'details', 'id_list': [1, 2, 3]}
   test_tool_call_id: str = 'tool_call_id_002'
   test_event_id: str = 'event_id_dict_002'
-  dict_function_response: Dict[str, object] = {
+  dict_function_response: dict[str, object] = {
       'data': 'structured_data',
       'count': 5,
   }
@@ -872,7 +1547,8 @@ def test_trace_tool_call_with_dict_response(
                     ),
                 )
             },
-            'legit-client-id',
+            # A live credential is masked by type, as tool args are.
+            '<redacted>',
         ),
         (
             {
@@ -1147,6 +1823,7 @@ def test_trace_mcp_http_exchange_sets_error_type_on_failure(mock_otel_logger):
 def test_trace_merged_tool_calls_sets_correct_attributes(
     monkeypatch, mock_span_fixture, mock_event_fixture
 ):
+  monkeypatch.setenv('ADK_TELEMETRY_SCHEMA_VERSION_OPT_IN', '1')
   monkeypatch.setattr(
       'opentelemetry.trace.get_current_span', lambda: mock_span_fixture
   )
@@ -1206,10 +1883,48 @@ def test_trace_merged_tool_calls_sets_correct_attributes(
   assert 'merged_details' in recorded_response
 
 
+def test_trace_merged_tool_calls_records_no_content_under_schema_v2(
+    monkeypatch, mock_span_fixture, mock_event_fixture
+):
+  monkeypatch.setenv('ADK_TELEMETRY_SCHEMA_VERSION_OPT_IN', '2')
+  monkeypatch.setenv(
+      'OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT', 'SPAN_ONLY'
+  )
+  monkeypatch.setattr(
+      'opentelemetry.trace.get_current_span', lambda: mock_span_fixture
+  )
+  mock_event_fixture.content = types.Content(
+      role='user',
+      parts=[
+          types.Part(
+              function_response=types.FunctionResponse(
+                  id='tool_call_id_003',
+                  name='test_function_1',
+                  response={'data': 'merged_details'},
+              )
+          ),
+      ],
+  )
+
+  trace_merged_tool_calls(
+      response_event_id='merged_evt_id_001',
+      function_response_event=mock_event_fixture,
+  )
+
+  assert mock_span_fixture.set_attribute.call_args_list == [
+      mock.call('gen_ai.operation.name', 'execute_tool'),
+      mock.call('gen_ai.tool.name', '(merged tools)'),
+      mock.call('gen_ai.tool.description', '(merged tools)'),
+      mock.call('gen_ai.tool.call.id', 'merged_evt_id_001'),
+      mock.call('gcp.vertex.agent.event_id', 'merged_evt_id_001'),
+  ]
+
+
 def test_trace_merged_tool_calls_omits_event_actions(
     monkeypatch, mock_span_fixture, mock_event_fixture
 ):
   """Only the responses are recorded, not the state a tool wrote."""
+  monkeypatch.setenv('ADK_TELEMETRY_SCHEMA_VERSION_OPT_IN', '1')
   monkeypatch.setattr(
       'opentelemetry.trace.get_current_span', lambda: mock_span_fixture
   )
@@ -1436,10 +2151,10 @@ def test_trace_tool_call_disabling_request_response_content(
       'opentelemetry.trace.get_current_span', lambda: mock_span_fixture
   )
 
-  test_args: Dict[str, object] = {'query': 'details', 'id_list': [1, 2, 3]}
+  test_args: dict[str, object] = {'query': 'details', 'id_list': [1, 2, 3]}
   test_tool_call_id: str = 'tool_call_id_002'
   test_event_id: str = 'event_id_dict_002'
-  dict_function_response: Dict[str, object] = {
+  dict_function_response: dict[str, object] = {
       'data': 'structured_data',
       'count': 5,
   }
@@ -1696,7 +2411,7 @@ async def test_generate_content_span(
       env_capture_value,
   )
   monkeypatch.setattr(
-      'google.adk.telemetry.tracing._instrumented_with_opentelemetry_instrumentation_google_genai',
+      'google.adk.telemetry._genai_instrumentor.is_instrumented',
       lambda: False,
   )
 
@@ -1716,7 +2431,11 @@ async def test_generate_content_span(
   llm_request = LlmRequest(
       model='some-model',
       contents=[user_content1, user_content2],
-      config=types.GenerateContentConfig(system_instruction=system_instruction),
+      config=types.GenerateContentConfig(
+          system_instruction=system_instruction,
+          top_p=0.5,
+          max_output_tokens=100,
+      ),
   )
   llm_response = LlmResponse(
       content=model_content,
@@ -1752,6 +2471,8 @@ async def test_generate_content_span(
       GEN_AI_OPERATION_NAME, 'generate_content'
   )
   mock_span.set_attribute.assert_any_call(GEN_AI_REQUEST_MODEL, 'some-model')
+  mock_span.set_attribute.assert_any_call('gen_ai.request.top_p', 0.5)
+  mock_span.set_attribute.assert_any_call('gen_ai.request.max_tokens', 100)
   mock_span.set_attribute.assert_any_call(
       GEN_AI_RESPONSE_FINISH_REASONS, ['stop']
   )
@@ -1835,8 +2556,12 @@ async def test_generate_content_span_with_genai_instrumentation(
 ):
   """Test that genai-instrumentation delegation branch does not forward USER_ID in attributes."""
   monkeypatch.setattr(
-      'google.adk.telemetry.tracing._instrumented_with_opentelemetry_instrumentation_google_genai',
+      'google.adk.telemetry._genai_instrumentor.is_instrumented',
       lambda: True,
+  )
+  # ADK delegates only the experimental semconv to the instrumentor.
+  monkeypatch.setenv(
+      'OTEL_SEMCONV_STABILITY_OPT_IN', 'gen_ai_latest_experimental'
   )
   # _is_gemini_agent returns true for gemini models.
   agent = LlmAgent(name='test_agent', model='gemini-1.5-pro')
@@ -1869,6 +2594,100 @@ async def test_generate_content_span_with_genai_instrumentation(
 
   # USER_ID should NOT be in common_attributes passed to the genai instrumentor
   assert USER_ID not in common_attributes
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    'through_workflow_agent',
+    [False, True],
+    ids=['direct_parent', 'through_sequential_agent'],
+)
+@mock.patch('google.adk.telemetry.tracing.tracer')
+async def test_generate_content_span_with_inherited_non_gemini_model(
+    mock_tracer,
+    monkeypatch,
+    through_workflow_agent,
+):
+  """A sub-agent inheriting a non-Gemini model gets ADK's own span."""
+  monkeypatch.setattr(
+      'google.adk.telemetry._genai_instrumentor.is_instrumented',
+      lambda: True,
+  )
+  # ADK delegates only the experimental semconv to the instrumentor.
+  monkeypatch.setenv(
+      'OTEL_SEMCONV_STABILITY_OPT_IN', 'gen_ai_latest_experimental'
+  )
+  agent = LlmAgent(name='test_agent')
+  child = (
+      SequentialAgent(name='workflow_agent', sub_agents=[agent])
+      if through_workflow_agent
+      else agent
+  )
+  LlmAgent(
+      name='parent_agent',
+      model=MockModel(model='not-a-gemini-model', responses=[]),
+      sub_agents=[child],
+  )
+  invocation_context = await _create_invocation_context(agent)
+
+  llm_request = LlmRequest(
+      model='not-a-gemini-model',
+      contents=[types.Content(role='user', parts=[types.Part(text='Hello')])],
+  )
+
+  model_response_event = mock.MagicMock()
+  model_response_event.id = 'event-123'
+
+  mock_span = (
+      mock_tracer.start_as_current_span.return_value.__enter__.return_value
+  )
+
+  async with use_inference_span(
+      llm_request, invocation_context, model_response_event
+  ) as gc_span:
+    pass
+
+  mock_tracer.start_as_current_span.assert_called_once_with(
+      'generate_content not-a-gemini-model'
+  )
+  assert gc_span.span is mock_span
+
+
+@pytest.mark.asyncio
+@mock.patch('google.adk.telemetry.tracing.tracer')
+async def test_generate_content_span_with_inherited_gemini_model(
+    mock_tracer,
+    monkeypatch,
+):
+  """A sub-agent inheriting Gemini under a non-Gemini default is not doubled."""
+  monkeypatch.setattr(
+      'google.adk.telemetry._genai_instrumentor.is_instrumented',
+      lambda: True,
+  )
+  # ADK delegates only the experimental semconv to the instrumentor.
+  monkeypatch.setenv(
+      'OTEL_SEMCONV_STABILITY_OPT_IN', 'gen_ai_latest_experimental'
+  )
+  monkeypatch.setattr(LlmAgent, '_default_model', 'not-a-gemini-model')
+  agent = LlmAgent(name='test_agent')
+  LlmAgent(name='parent_agent', model='gemini-1.5-pro', sub_agents=[agent])
+  invocation_context = await _create_invocation_context(agent)
+
+  llm_request = LlmRequest(
+      model='gemini-1.5-pro',
+      contents=[types.Content(role='user', parts=[types.Part(text='Hello')])],
+  )
+
+  model_response_event = mock.MagicMock()
+  model_response_event.id = 'event-123'
+
+  async with use_inference_span(
+      llm_request, invocation_context, model_response_event
+  ) as gc_span:
+    pass
+
+  mock_tracer.start_as_current_span.assert_not_called()
+  assert gc_span is None
 
 
 def _mock_callable_tool():
@@ -1929,7 +2748,7 @@ async def test_generate_content_span_with_experimental_semconv(
       'gen_ai_latest_experimental',
   )
   monkeypatch.setattr(
-      'google.adk.telemetry.tracing._instrumented_with_opentelemetry_instrumentation_google_genai',
+      'google.adk.telemetry._genai_instrumentor.is_instrumented',
       lambda: False,
   )
 
@@ -2202,6 +3021,8 @@ async def test_generate_content_span_with_experimental_semconv(
   assert attributes[GEN_AI_AGENT_NAME] == invocation_context.agent.name
   assert GEN_AI_CONVERSATION_ID in attributes
   assert attributes[GEN_AI_CONVERSATION_ID] == invocation_context.session.id
+  # Schema v1 keeps `gen_ai.system` only; `gen_ai.provider.name` is v2.
+  assert GEN_AI_PROVIDER_NAME not in attributes
 
 
 def test_trace_tool_call_with_tool_execution_error(
@@ -2211,7 +3032,7 @@ def test_trace_tool_call_with_tool_execution_error(
       'opentelemetry.trace.get_current_span', lambda: mock_span_fixture
   )
 
-  test_args: Dict[str, object] = {'param_a': 'value_a'}
+  test_args: dict[str, object] = {'param_a': 'value_a'}
   test_error = ToolExecutionError(
       message='Internal server error',
       error_type=ToolErrorType.INTERNAL_SERVER_ERROR,
@@ -2251,7 +3072,7 @@ def test_trace_tool_call_with_timeout_error(
       'opentelemetry.trace.get_current_span', lambda: mock_span_fixture
   )
 
-  test_args: Dict[str, object] = {'param_a': 'value_a'}
+  test_args: dict[str, object] = {'param_a': 'value_a'}
   test_error = ToolExecutionError(
       message='Request timed out',
       error_type=ToolErrorType.REQUEST_TIMEOUT,
@@ -2277,7 +3098,7 @@ def test_trace_tool_call_with_standard_error(
       'opentelemetry.trace.get_current_span', lambda: mock_span_fixture
   )
 
-  test_args: Dict[str, object] = {'param': 1}
+  test_args: dict[str, object] = {'param': 1}
   test_error = ValueError('Invalid arguments')
 
   trace_tool_call(
@@ -2422,7 +3243,7 @@ async def test_generate_content_span_system_name_follows_model(
 ):
   """The system name follows the served model, not just the deployment env."""
   monkeypatch.setattr(
-      'google.adk.telemetry.tracing._instrumented_with_opentelemetry_instrumentation_google_genai',
+      'google.adk.telemetry._genai_instrumentor.is_instrumented',
       lambda: False,
   )
   agent = LlmAgent(name='test_agent', model=model)
@@ -2450,6 +3271,69 @@ async def test_generate_content_span_system_name_follows_model(
   assert log_records
   for log_record in log_records:
     assert log_record.attributes[GEN_AI_SYSTEM] == expected_system
+
+
+@pytest.mark.asyncio
+@mock.patch('google.adk.telemetry.tracing.otel_logger')
+@mock.patch('google.adk.telemetry.tracing.tracer')
+@mock.patch(
+    'google.adk.telemetry.tracing._guess_gemini_system_name',
+    return_value='gemini',
+)
+@pytest.mark.parametrize(
+    'request_model,model_version,expected_system',
+    [
+        # LiteLLM returns model_version without the provider prefix.
+        ('openai/gpt-4o', 'gpt-4o', 'openai'),
+        ('groq/llama-3.1-8b-instant', 'llama-3.1-8b-instant', 'groq'),
+        # Anthropic bare ids already resolve; keep working with model_version.
+        ('anthropic/claude-sonnet-4-5', 'claude-sonnet-4-5', 'anthropic'),
+        # Gemini model_version must still resolve to the deployment default.
+        ('gemini-2.0-flash', 'gemini-2.0-flash', 'gemini'),
+    ],
+)
+async def test_choice_log_system_name_when_model_version_lacks_provider(
+    mock_guess_system_name: mock.MagicMock,
+    mock_tracer: mock.MagicMock,
+    mock_otel_logger: mock.MagicMock,
+    monkeypatch: pytest.MonkeyPatch,
+    request_model: str,
+    model_version: str,
+    expected_system: str,
+) -> None:
+  """Choice logs match the span when LiteLLM omits the provider prefix."""
+  monkeypatch.setattr(
+      'google.adk.telemetry._genai_instrumentor.is_instrumented',
+      lambda: False,
+  )
+  agent = LlmAgent(name='test_agent', model=request_model)
+  invocation_context = await _create_invocation_context(agent)
+  llm_request = LlmRequest(model=request_model, contents=[])
+  llm_response = LlmResponse(
+      content=types.Content(role='model', parts=[types.Part(text='hi')]),
+      finish_reason=types.FinishReason.STOP,
+      model_version=model_version,
+  )
+  model_response_event = Event(author='test_agent', id='event-123')
+  mock_span = (
+      mock_tracer.start_as_current_span.return_value.__enter__.return_value
+  )
+
+  async with use_inference_span(
+      llm_request, invocation_context, model_response_event
+  ) as gc_span:
+    trace_inference_result(invocation_context, gc_span, llm_response)
+
+  mock_span.set_attribute.assert_any_call(GEN_AI_SYSTEM, expected_system)
+  choice_logs: list[LogRecord] = [
+      call.args[0]
+      for call in mock_otel_logger.emit.call_args_list
+      if call.args[0].event_name == 'gen_ai.choice'
+  ]
+  assert choice_logs
+  for choice_log in choice_logs:
+    assert choice_log.attributes is not None
+    assert choice_log.attributes[GEN_AI_SYSTEM] == expected_system
 
 
 # Model ids that are resource paths: the leading segment is a resource
@@ -2586,7 +3470,7 @@ class _ErrorDetectingTool(BaseTool):
   async def run_async(self, *, args, tool_context):
     return 'result'
 
-  def _detect_error_in_response(self, response: Any) -> Optional[str]:
+  def _detect_error_in_response(self, response: Any) -> str | None:
     raise RuntimeError('detection exploded')
 
 
@@ -3085,7 +3969,7 @@ async def test_use_generate_content_span_yields_the_bare_span(
   takes a plain span.
   """
   monkeypatch.setattr(
-      'google.adk.telemetry.tracing._instrumented_with_opentelemetry_instrumentation_google_genai',
+      'google.adk.telemetry._genai_instrumentor.is_instrumented',
       lambda: False,
   )
   agent = LlmAgent(name='test_agent', model='not-a-gemini-model')
@@ -3136,8 +4020,12 @@ async def test_use_generate_content_span_delegates_to_the_genai_instrumentor(
   only stashed on the context for the library to pick up.
   """
   monkeypatch.setattr(
-      'google.adk.telemetry.tracing._instrumented_with_opentelemetry_instrumentation_google_genai',
+      'google.adk.telemetry._genai_instrumentor.is_instrumented',
       lambda: True,
+  )
+  # ADK delegates only the experimental semconv to the instrumentor.
+  monkeypatch.setenv(
+      'OTEL_SEMCONV_STABILITY_OPT_IN', 'gen_ai_latest_experimental'
   )
   agent = LlmAgent(name='test_agent', model='gemini-1.5-pro')
   invocation_context = await _create_invocation_context(agent)
@@ -3236,3 +4124,62 @@ def test_trace_generate_content_result_without_a_span_emits_nothing(
   )
 
   mock_otel_logger.emit.assert_not_called()
+
+
+def test_build_llm_request_for_trace_traces_content_without_parts():
+  from google.adk.telemetry.tracing import _build_llm_request_for_trace
+
+  llm_request = LlmRequest(
+      model='gemini-2.0-flash',
+      contents=[types.Content(role='user', parts=None)],
+  )
+
+  result = _build_llm_request_for_trace(llm_request)
+
+  assert result['contents'] == [{'role': 'user', 'parts': []}]
+
+
+@pytest.mark.asyncio
+async def test_use_inference_span_rejects_context_without_agent():
+  invocation_context = await _create_invocation_context(
+      LlmAgent(name='test_agent', model='gemini-pro')
+  )
+  invocation_context.agent = None
+
+  with pytest.raises(ValueError, match='must have an agent'):
+    async with use_inference_span(
+        LlmRequest(model='gemini-pro'), invocation_context, mock.MagicMock()
+    ):
+      pass
+
+
+@pytest.mark.asyncio
+async def test_use_generate_content_span_rejects_context_without_agent():
+  invocation_context = await _create_invocation_context(
+      LlmAgent(name='test_agent', model='gemini-pro')
+  )
+  invocation_context.agent = None
+
+  with pytest.raises(ValueError, match='must have an agent'):
+    with use_generate_content_span(
+        LlmRequest(model='gemini-pro'), invocation_context, mock.MagicMock()
+    ):
+      pass
+
+
+@mock.patch('google.adk.telemetry.tracing.otel_logger')
+def test_trace_generate_content_result_sets_response_model(
+    mock_otel_logger, mock_span_fixture
+):
+  """trace_generate_content_result sets gen_ai.response.model."""
+  del mock_otel_logger
+  llm_response = LlmResponse(
+      model_version='gemini-2.5-flash-001',
+      finish_reason=types.FinishReason.STOP,
+  )
+
+  trace_generate_content_result(mock_span_fixture, llm_response)
+
+  mock_span_fixture.set_attribute.assert_any_call(
+      GEN_AI_RESPONSE_MODEL, 'gemini-2.5-flash-001'
+  )

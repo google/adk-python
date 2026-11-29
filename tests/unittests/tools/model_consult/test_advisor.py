@@ -17,20 +17,29 @@
 from __future__ import annotations
 
 import asyncio
+import enum
+from importlib import metadata
 from typing import AsyncGenerator
 from unittest import mock
 
+from google.adk import version
 from google.adk.models.base_llm import BaseLlm
 from google.adk.models.llm_request import LlmRequest
 from google.adk.models.llm_response import LlmResponse
 from google.adk.models.registry import LLMRegistry
+from google.adk.telemetry import _genai_instrumentor
 from google.adk.telemetry import _metrics
-from google.adk.telemetry import tracing
+from google.adk.tools.model_consult._advisor import _thinking_levels_by_name
 from google.adk.tools.model_consult._advisor import AdvisorError
 from google.adk.tools.model_consult._advisor import AdvisorUsage
 from google.adk.tools.model_consult._advisor import call_advisor
 from google.adk.tools.model_consult._advisor import resolve_advisor_llm
 from google.adk.tools.model_consult._advisor import resolve_thinking_level
+from google.adk.utils import _client_labels_utils
+from google.adk.utils._client_labels_utils import client_label_context
+from google.adk.utils._client_labels_utils import EVAL_CLIENT_LABEL
+from google.adk.utils._client_labels_utils import get_client_labels
+from google.adk.utils._client_labels_utils import MODEL_CONSULT_CLIENT_LABEL
 from google.genai import types
 from pydantic import Field
 import pytest
@@ -103,6 +112,45 @@ def test_resolve_thinking_level_invalid_raises(bad_level):
   """Raises ValueError when given an unrecognized thinking level."""
   with pytest.raises(ValueError, match='Invalid advisor thinking_level'):
     resolve_thinking_level(bad_level)
+
+
+def test_resolve_thinking_level_resolves_every_sdk_member():
+  """Resolves every specified ThinkingLevel member defined by google-genai."""
+  members = [
+      member
+      for member in types.ThinkingLevel
+      if member != types.ThinkingLevel.THINKING_LEVEL_UNSPECIFIED
+  ]
+  assert members
+  for member in members:
+    assert resolve_thinking_level(member.name.lower()) == member
+    assert resolve_thinking_level(f'  {member.name}  ') == member
+    assert resolve_thinking_level(member) == member
+  with pytest.raises(ValueError, match='Invalid advisor thinking_level'):
+    resolve_thinking_level('thinking_level_unspecified')
+
+
+def test_thinking_levels_by_name_includes_levels_the_old_list_lacked():
+  """Names every level of the given enum except the unspecified one."""
+
+  class _Levels(enum.Enum):
+    THINKING_LEVEL_UNSPECIFIED = 'THINKING_LEVEL_UNSPECIFIED'
+    HIGH = 'HIGH'
+    XHIGH = 'XHIGH'
+
+  assert _thinking_levels_by_name(_Levels) == {
+      'high': _Levels.HIGH,
+      'xhigh': _Levels.XHIGH,
+  }
+
+
+@pytest.mark.skipif(
+    not hasattr(types.ThinkingLevel, 'XHIGH'),
+    reason='The installed google-genai has no ThinkingLevel.XHIGH.',
+)
+def test_resolve_thinking_level_accepts_xhigh():
+  """Resolves 'xhigh' on an SDK that defines ThinkingLevel.XHIGH."""
+  assert resolve_thinking_level('xhigh') == types.ThinkingLevel.XHIGH
 
 
 def test_resolve_advisor_llm_passes_through_instance():
@@ -263,6 +311,7 @@ async def test_call_advisor_happy_path_filters_thoughts_and_partials():
       total_tokens=100,
   )
   assert result.latency_ms > 0.0
+  assert result.thinking_level == types.ThinkingLevel.HIGH
 
   assert llm.recorded_streams == [False]
   assert len(llm.recorded_requests) == 1
@@ -343,6 +392,7 @@ async def test_call_advisor_retries_without_thinking_config_on_rejection(
     )
 
   assert result.text == 'Fallback succeeded.'
+  assert result.thinking_level is None
   assert len(llm.recorded_requests) == 2
   assert llm.recorded_requests[0].config.thinking_config is not None
   assert llm.recorded_requests[1].config.thinking_config is None
@@ -559,6 +609,26 @@ async def test_call_advisor_response_error_code_raises_and_records_telemetry():
 
 
 @pytest.mark.asyncio
+async def test_call_advisor_records_inference_tokens_when_call_raises():
+  """Records the inference token metrics when the advisor call raises."""
+  error = RuntimeError('boom')
+  llm = _FakeAdvisorLlm(scripted_outcomes=[error])
+
+  with mock.patch.object(
+      _metrics, 'record_inference_token_usage', autospec=True
+  ) as mock_inference_tokens:
+    with pytest.raises(AdvisorError):
+      await call_advisor(
+          llm,
+          _sample_contents(),
+          system_instruction='Advisor system prompt.',
+      )
+  mock_inference_tokens.assert_called_once()
+  assert mock_inference_tokens.call_args.kwargs['error'] is error
+  assert mock_inference_tokens.call_args.kwargs['responses'] == []
+
+
+@pytest.mark.asyncio
 async def test_call_advisor_telemetry_failure_does_not_break_call():
   """Swallows telemetry recording errors so advisor calls still succeed."""
   llm = _FakeAdvisorLlm(
@@ -663,8 +733,33 @@ async def test_call_advisor_timeout_bounds_total_wall_clock_across_retry():
 
 
 @pytest.mark.asyncio
-async def test_call_advisor_skips_native_telemetry_when_genai_instrumented():
-  """Skips native OTel metrics for Gemini when genai OTel lib is active."""
+@pytest.mark.parametrize(
+    ('util_genai_version', 'emit_inference_tokens'),
+    [('1.3b0', True), ('1.4b0', False)],
+)
+async def test_call_advisor_skips_native_telemetry_when_genai_instrumented(
+    monkeypatch: pytest.MonkeyPatch,
+    util_genai_version: str,
+    emit_inference_tokens: bool,
+):
+  """Skips native OTel metrics for Gemini when genai OTel lib is active.
+
+  The inference token metrics are still recorded when util-genai doesn't record
+  them itself.
+  """
+  monkeypatch.setenv(
+      'OTEL_SEMCONV_STABILITY_OPT_IN', 'gen_ai_latest_experimental'
+  )
+  real_version = metadata.version
+  monkeypatch.setattr(
+      metadata,
+      'version',
+      lambda name: (
+          util_genai_version
+          if name == 'opentelemetry-util-genai'
+          else real_version(name)
+      ),
+  )
   gemini_llm = _FakeAdvisorLlm(
       model='gemini-2.5-pro',
       scripted_outcomes=[[
@@ -702,8 +797,8 @@ async def test_call_advisor_skips_native_telemetry_when_genai_instrumented():
 
   with (
       mock.patch.object(
-          tracing,
-          '_instrumented_with_opentelemetry_instrumentation_google_genai',
+          _genai_instrumentor,
+          'is_instrumented',
           return_value=True,
       ),
       mock.patch.object(
@@ -712,6 +807,9 @@ async def test_call_advisor_skips_native_telemetry_when_genai_instrumented():
       mock.patch.object(
           _metrics, 'record_client_token_usage', autospec=True
       ) as mock_tokens,
+      mock.patch.object(
+          _metrics, 'record_inference_token_usage', autospec=True
+      ) as mock_inference_tokens,
   ):
     await call_advisor(
         gemini_llm,
@@ -720,7 +818,9 @@ async def test_call_advisor_skips_native_telemetry_when_genai_instrumented():
     )
     mock_duration.assert_not_called()
     mock_tokens.assert_not_called()
+    assert mock_inference_tokens.called is emit_inference_tokens
 
+    mock_inference_tokens.reset_mock()
     await call_advisor(
         non_gemini_llm,
         _sample_contents(),
@@ -728,3 +828,194 @@ async def test_call_advisor_skips_native_telemetry_when_genai_instrumented():
     )
     mock_duration.assert_called_once()
     mock_tokens.assert_called_once()
+    mock_inference_tokens.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_call_advisor_enters_client_label_context():
+  """Enters client_label_context with MODEL_CONSULT_CLIENT_LABEL during call."""
+  observed_labels_during_call: list[list[str]] = []
+
+  class _LabelInspectingLlm(_FakeAdvisorLlm):
+
+    async def generate_content_async(
+        self, llm_request: LlmRequest, stream: bool = False
+    ) -> AsyncGenerator[LlmResponse, None]:
+      observed_labels_during_call.append(get_client_labels())
+      async for resp in super().generate_content_async(
+          llm_request, stream=stream
+      ):
+        yield resp
+
+  llm = _LabelInspectingLlm(
+      scripted_outcomes=[[
+          LlmResponse(
+              finish_reason=types.FinishReason.STOP,
+              content=types.Content(
+                  role='model',
+                  parts=[types.Part.from_text(text='Tagged advice.')],
+              ),
+          )
+      ]]
+  )
+
+  await call_advisor(
+      llm,
+      _sample_contents(),
+      system_instruction='Advisor system prompt.',
+  )
+
+  assert observed_labels_during_call == [[
+      f'google-adk/{version.__version__}',
+      observed_labels_during_call[0][1],
+      MODEL_CONSULT_CLIENT_LABEL,
+  ]]
+  # ContextVar resets cleanly after the call completes.
+  assert MODEL_CONSULT_CLIENT_LABEL not in get_client_labels()
+  # No manual headers are injected into config.http_options so adapters like
+  # LiteLlm do not forward ADK tracking headers to non-Google providers.
+  assert llm.recorded_requests[0].config.http_options is None
+
+
+@pytest.mark.asyncio
+async def test_call_advisor_preserves_custom_http_options_and_outer_label():
+  """Preserves outer client_label_context and caller http_options untouched."""
+  base_cfg = types.GenerateContentConfig(
+      http_options=types.HttpOptions(
+          timeout=5000,
+          headers={'x-custom': 'keep-me'},
+      )
+  )
+  observed_labels_during_call: list[list[str]] = []
+
+  class _LabelInspectingLlm(_FakeAdvisorLlm):
+
+    async def generate_content_async(
+        self, llm_request: LlmRequest, stream: bool = False
+    ) -> AsyncGenerator[LlmResponse, None]:
+      observed_labels_during_call.append(get_client_labels())
+      async for resp in super().generate_content_async(
+          llm_request, stream=stream
+      ):
+        yield resp
+
+  llm = _LabelInspectingLlm(
+      scripted_outcomes=[[
+          LlmResponse(
+              finish_reason=types.FinishReason.STOP,
+              content=types.Content(
+                  role='model',
+                  parts=[types.Part.from_text(text='Nested label advice.')],
+              ),
+          )
+      ]]
+  )
+
+  with client_label_context(EVAL_CLIENT_LABEL):
+    await call_advisor(
+        llm,
+        _sample_contents(),
+        system_instruction='Advisor system prompt.',
+        generate_content_config=base_cfg,
+    )
+
+  assert observed_labels_during_call == [[
+      f'google-adk/{version.__version__}',
+      observed_labels_during_call[0][1],
+      EVAL_CLIENT_LABEL,
+  ]]
+  sent_http = llm.recorded_requests[0].config.http_options
+  assert sent_http.timeout == 5000
+  assert sent_http.headers == {'x-custom': 'keep-me'}
+
+
+@pytest.mark.asyncio
+async def test_call_advisor_enters_client_label_context_with_extra_default_labels(
+    monkeypatch: pytest.MonkeyPatch,
+):
+  """Enters client_label_context even when more than two default labels exist."""
+  extra_defaults = [
+      f'google-adk/{version.__version__}',
+      'adk-runtime/cloud_run',
+      'gl-python/3.12.0',
+      'adk-deployed-by/adk-cli-2.11.0',
+  ]
+  monkeypatch.setattr(
+      _client_labels_utils,
+      '_get_default_labels',
+      lambda framework_label=None, *, exclude_runtime_tag=False: list(
+          extra_defaults
+      ),
+  )
+
+  observed_labels_during_call: list[list[str]] = []
+
+  class _LabelInspectingLlm(_FakeAdvisorLlm):
+
+    async def generate_content_async(
+        self, llm_request: LlmRequest, stream: bool = False
+    ) -> AsyncGenerator[LlmResponse, None]:
+      observed_labels_during_call.append(get_client_labels())
+      async for resp in super().generate_content_async(
+          llm_request, stream=stream
+      ):
+        yield resp
+
+  llm = _LabelInspectingLlm(
+      scripted_outcomes=[[
+          LlmResponse(
+              finish_reason=types.FinishReason.STOP,
+              content=types.Content(
+                  role='model',
+                  parts=[types.Part.from_text(text='Tagged advice.')],
+              ),
+          )
+      ]]
+  )
+
+  await call_advisor(
+      llm,
+      _sample_contents(),
+      system_instruction='Advisor system prompt.',
+  )
+
+  assert observed_labels_during_call == [
+      [*extra_defaults, MODEL_CONSULT_CLIENT_LABEL]
+  ]
+  assert get_client_labels() == extra_defaults
+
+
+@pytest.mark.asyncio
+async def test_call_advisor_records_native_telemetry_on_schema_v1(
+    monkeypatch: pytest.MonkeyPatch,
+):
+  """Schema v1 keeps ADK's stable-semconv metrics even when instrumented."""
+  monkeypatch.setenv('ADK_TELEMETRY_SCHEMA_VERSION_OPT_IN', '1')
+  monkeypatch.delenv('OTEL_SEMCONV_STABILITY_OPT_IN', raising=False)
+  gemini_llm = _FakeAdvisorLlm(
+      model='gemini-2.5-pro',
+      scripted_outcomes=[[
+          LlmResponse(
+              finish_reason=types.FinishReason.STOP,
+              content=types.Content(
+                  role='model', parts=[types.Part.from_text(text='Advice.')]
+              ),
+          )
+      ]],
+  )
+
+  with (
+      mock.patch.object(
+          _genai_instrumentor, 'is_instrumented', return_value=True
+      ),
+      mock.patch.object(
+          _metrics, 'record_client_operation_duration', autospec=True
+      ) as mock_duration,
+  ):
+    await call_advisor(
+        gemini_llm,
+        _sample_contents(),
+        system_instruction='Advisor system prompt.',
+    )
+
+  mock_duration.assert_called_once()

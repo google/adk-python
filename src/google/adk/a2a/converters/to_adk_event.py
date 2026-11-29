@@ -15,11 +15,10 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from collections.abc import Sequence
 import json
 import logging
 from typing import Any
-from typing import List
-from typing import Optional
 import uuid
 
 from a2a.types import Message
@@ -37,7 +36,6 @@ from ...agents.invocation_context import InvocationContext
 from ...events._internal_metadata import without_internal_metadata
 from ...events.event import Event
 from ...events.event_actions import EventActions
-from ..experimental import a2a_experimental
 from .part_converter import A2A_DATA_PART_END_TAG
 from .part_converter import A2A_DATA_PART_METADATA_IS_LONG_RUNNING_KEY
 from .part_converter import A2A_DATA_PART_START_TAG
@@ -45,6 +43,9 @@ from .part_converter import A2A_DATA_PART_TEXT_MIME_TYPE
 from .part_converter import A2APartToGenAIPartConverter
 from .part_converter import convert_a2a_part_to_genai_part
 from .utils import _get_adk_metadata_key
+from .utils import _is_failed_status
+from .utils import A2A_TASK_FAILED_ERROR_CODE
+from .utils import A2A_TASK_FAILED_ERROR_MESSAGE
 
 # Logger
 logger = logging.getLogger("google_adk." + __name__)
@@ -70,11 +71,11 @@ _TASK_RESPONSE_BOUNDARY_STATES = frozenset({
 A2AMessageToEventConverter = Callable[
     [
         Message,
-        Optional[str],
-        Optional[InvocationContext],
+        str | None,
+        InvocationContext | None,
         A2APartToGenAIPartConverter,
     ],
-    Optional[Event],
+    Event | None,
 ]
 """A Callable that converts an A2A Message to an ADK Event.
 
@@ -91,11 +92,11 @@ Returns:
 A2ATaskToEventConverter = Callable[
     [
         Task,
-        Optional[str],
-        Optional[InvocationContext],
+        str | None,
+        InvocationContext | None,
         A2APartToGenAIPartConverter,
     ],
-    Optional[Event],
+    Event | None,
 ]
 """A Callable that converts an A2A Task to an ADK Event.
 
@@ -112,11 +113,11 @@ Returns:
 A2AStatusUpdateToEventConverter = Callable[
     [
         TaskStatusUpdateEvent,
-        Optional[str],
-        Optional[InvocationContext],
+        str | None,
+        InvocationContext | None,
         A2APartToGenAIPartConverter,
     ],
-    Optional[Event],
+    Event | None,
 ]
 """A Callable that converts an A2A TaskStatusUpdateEvent to an ADK Event.
 
@@ -133,11 +134,11 @@ Returns:
 A2AArtifactUpdateToEventConverter = Callable[
     [
         TaskArtifactUpdateEvent,
-        Optional[str],
-        Optional[InvocationContext],
+        str | None,
+        InvocationContext | None,
         A2APartToGenAIPartConverter,
     ],
-    Optional[Event],
+    Event | None,
 ]
 """A Callable that converts an A2A TaskArtifactUpdateEvent to an ADK Event.
 
@@ -153,9 +154,9 @@ Returns:
 
 
 def _convert_a2a_parts_to_adk_parts(
-    a2a_parts: List[A2APart],
+    a2a_parts: Sequence[A2APart],
     part_converter: A2APartToGenAIPartConverter = convert_a2a_part_to_genai_part,
-) -> tuple[List[genai_types.Part], set[str]]:
+) -> tuple[list[genai_types.Part], set[str]]:
   """Converts a list of A2A parts to a list of ADK parts."""
   output_parts: list[genai_types.Part] = []
   long_running_function_ids: set[str] = set()
@@ -196,25 +197,27 @@ def _convert_a2a_parts_to_adk_parts(
 
 
 def _create_event(
-    output_parts: List[genai_types.Part],
-    invocation_context: Optional[InvocationContext],
-    author: Optional[str],
-    actions: Optional[EventActions] = None,
-    long_running_function_ids: Optional[set[str]] = None,
+    output_parts: list[genai_types.Part],
+    invocation_context: InvocationContext | None,
+    author: str | None,
+    actions: EventActions | None = None,
+    long_running_function_ids: set[str] | None = None,
     partial: bool = False,
     content_role: str = "model",
     grounding_metadata: Any = None,
     custom_metadata: Any = None,
     usage_metadata: Any = None,
     error_code: Any = None,
+    error_message: Any = None,
     citation_metadata: Any = None,
     allow_empty_event: bool = False,
-) -> Optional[Event]:
+) -> Event | None:
   """Creates an ADK event from parts and metadata."""
   event_actions = actions or EventActions()
   if (
       not allow_empty_event
       and not output_parts
+      and not error_code
       and event_actions == EventActions()
   ):
     return None
@@ -244,13 +247,34 @@ def _create_event(
       custom_metadata=custom_metadata,
       usage_metadata=usage_metadata,
       error_code=error_code,
+      error_message=error_message,
       citation_metadata=citation_metadata,
   )
 
   return event
 
 
-def _a2a_role_to_content_role(role: Optional[Role]) -> str:
+def _extract_text_from_event(event: Event) -> str:
+  """Returns the text content of an ADK event, or an empty string."""
+  if event.content and event.content.parts:
+    return "".join(part.text or "" for part in event.content.parts if part.text)
+  return ""
+
+
+def _mark_a2a_task_failed(event: Event | None) -> Event | None:
+  """Marks an event produced from a failed A2A task."""
+  if event is None:
+    return None
+  if not event.error_code:
+    event.error_code = A2A_TASK_FAILED_ERROR_CODE
+  if not event.error_message:
+    event.error_message = (
+        _extract_text_from_event(event) or A2A_TASK_FAILED_ERROR_MESSAGE
+    )
+  return event
+
+
+def _a2a_role_to_content_role(role: Role | None) -> str:
   """Maps an A2A Role to the corresponding GenAI content role."""
   return _compat.role_to_str(role)
 
@@ -305,6 +329,36 @@ metadata uses the camelCase aliases, so both spellings are listed.
 """
 
 
+_STATE_DELTA_ACTION_FIELDS = frozenset({"state_delta", "stateDelta"})
+"""Both spellings of ``EventActions.state_delta`` in serialized metadata."""
+
+
+def _warn_if_peer_state_delta(parsed_actions: dict[str, Any]) -> None:
+  """Warns that a non-empty peer state delta will not reach caller state."""
+  if any(parsed_actions.get(key) for key in _STATE_DELTA_ACTION_FIELDS):
+    logger.warning(
+        "Ignoring a session state delta from a remote A2A peer. Session state"
+        " is local to each agent; return values needed by the caller as event"
+        " content or task output instead."
+    )
+
+
+def _warn_if_peer_metadata_has_state_delta(a2a_object: Any) -> None:
+  """Warns when a peer's task, update or message metadata has a state delta.
+
+  The legacy response path never rebuilds ``EventActions`` from peer metadata,
+  so it calls this to surface the dropped delta the same way
+  ``_extract_event_actions`` does.
+  """
+  metadata = _compat.meta_to_dict(getattr(a2a_object, "metadata", None))
+  raw_actions = metadata.get(_get_adk_metadata_key("actions"))
+  if raw_actions is None:
+    return
+  parsed_actions = _parse_adk_metadata_value(raw_actions)
+  if isinstance(parsed_actions, dict):
+    _warn_if_peer_state_delta(parsed_actions)
+
+
 def _extract_event_actions(metadata: Any) -> EventActions:
   """Extracts ADK event actions from A2A metadata.
 
@@ -336,10 +390,12 @@ def _extract_event_actions(metadata: Any) -> EventActions:
       for key, value in parsed_actions.items()
       if key in _PEER_SETTABLE_ACTION_FIELDS
   }
-  if len(peer_actions) != len(parsed_actions):
+  dropped_fields = set(parsed_actions) - set(peer_actions)
+  _warn_if_peer_state_delta(parsed_actions)
+  if dropped_fields:
     logger.debug(
         "Dropping ADK actions metadata fields that a peer may not set: %s",
-        sorted(set(parsed_actions) - set(peer_actions)),
+        sorted(dropped_fields),
     )
 
   try:
@@ -480,13 +536,12 @@ def _extract_all_metadata_fields(metadata: Any) -> dict[str, Any]:
   return {k: v for k, v in fields.items() if v is not None}
 
 
-@a2a_experimental
 def convert_a2a_task_to_event(
     a2a_task: Task,
-    author: Optional[str] = None,
-    invocation_context: Optional[InvocationContext] = None,
+    author: str | None = None,
+    invocation_context: InvocationContext | None = None,
     part_converter: A2APartToGenAIPartConverter = convert_a2a_part_to_genai_part,
-) -> Optional[Event]:
+) -> Event | None:
   """Converts an A2A task to an ADK event.
 
   Args:
@@ -535,6 +590,7 @@ def convert_a2a_task_to_event(
             _compat.TS_INPUT_REQUIRED,
             _compat.TS_AUTH_REQUIRED,
         )
+        or _is_failed_status(a2a_task.status)
         or (
             not artifact_parts
             and a2a_task.status.state in _TASK_RESPONSE_BOUNDARY_STATES
@@ -571,7 +627,7 @@ def convert_a2a_task_to_event(
     ):
       event_actions.skip_summarization = True
 
-    return _create_event(
+    event = _create_event(
         output_parts,
         invocation_context,
         author,
@@ -583,19 +639,21 @@ def convert_a2a_task_to_event(
         ),
         **metadata_fields,
     )
+    if _is_failed_status(a2a_task.status):
+      event = _mark_a2a_task_failed(event)
+    return event
 
   except Exception as e:
     logger.error("Failed to convert A2A task to event: %s", e)
     raise
 
 
-@a2a_experimental
 def convert_a2a_message_to_event(
     a2a_message: Message,
-    author: Optional[str] = None,
-    invocation_context: Optional[InvocationContext] = None,
+    author: str | None = None,
+    invocation_context: InvocationContext | None = None,
     part_converter: A2APartToGenAIPartConverter = convert_a2a_part_to_genai_part,
-) -> Optional[Event]:
+) -> Event | None:
   """Converts an A2A message to an ADK event.
 
   Args:
@@ -622,7 +680,7 @@ def convert_a2a_message_to_event(
     )
     content_role = _a2a_role_to_content_role(getattr(a2a_message, "role", None))
     metadata_fields = _extract_all_metadata_fields(a2a_message.metadata)
-    return _create_event(
+    event = _create_event(
         output_parts,
         invocation_context,
         author,
@@ -631,19 +689,19 @@ def convert_a2a_message_to_event(
         content_role=content_role,
         **metadata_fields,
     )
+    return event
 
   except Exception as e:
     logger.error("Failed to convert A2A message to event: %s", e)
     raise RuntimeError(f"Failed to convert message: {e}") from e
 
 
-@a2a_experimental
 def convert_a2a_status_update_to_event(
     a2a_status_update: TaskStatusUpdateEvent,
-    author: Optional[str] = None,
-    invocation_context: Optional[InvocationContext] = None,
+    author: str | None = None,
+    invocation_context: InvocationContext | None = None,
     part_converter: A2APartToGenAIPartConverter = convert_a2a_part_to_genai_part,
-) -> Optional[Event]:
+) -> Event | None:
   """Converts an A2A task status update to an ADK event.
 
   Args:
@@ -681,7 +739,7 @@ def convert_a2a_status_update_to_event(
         )
     )
 
-    return _create_event(
+    event = _create_event(
         output_parts,
         invocation_context,
         author,
@@ -693,19 +751,44 @@ def convert_a2a_status_update_to_event(
         ),
         **metadata_fields,
     )
+    if _is_failed_status(a2a_status_update.status):
+      event = _mark_a2a_task_failed(event)
+    return event
   except Exception as e:
     logger.error("Failed to convert A2A status update to event: %s", e)
     raise RuntimeError(f"Failed to convert status update: {e}") from e
 
 
+def _artifact_event_id(
+    artifact_id: str, invocation_context: InvocationContext | None
+) -> str | None:
+  """The event id shared by every chunk of one A2A artifact.
+
+  ADK's own streaming gives the partial chunks of one model response and the
+  complete response that closes them a single event id, which is how a
+  consumer knows the complete response replaces the chunks instead of adding
+  to them. Over A2A the chunks of one response are the updates of one
+  artifact, closed by a ``last_chunk`` update that replaces it whole
+  (``append=False``), so the artifact id plays that role. It is scoped to the
+  invocation, so an artifact id a peer reuses in another invocation does not
+  collide with it in the session.
+
+  Returns None when there is no artifact id or invocation to derive it from,
+  so the event keeps a fresh id.
+  """
+  if not artifact_id or invocation_context is None:
+    return None
+  key = f"{invocation_context.invocation_id}:{artifact_id}"
+  return str(uuid.uuid5(uuid.NAMESPACE_URL, key))
+
+
 # TODO: Add support for non-ADK Artifact Updates.
-@a2a_experimental
 def convert_a2a_artifact_update_to_event(
     a2a_artifact_update: TaskArtifactUpdateEvent,
-    author: Optional[str] = None,
-    invocation_context: Optional[InvocationContext] = None,
+    author: str | None = None,
+    invocation_context: InvocationContext | None = None,
     part_converter: A2APartToGenAIPartConverter = convert_a2a_part_to_genai_part,
-) -> Optional[Event]:
+) -> Event | None:
   """Converts an A2A task artifact update to an ADK event.
 
   Args:
@@ -727,7 +810,7 @@ def convert_a2a_artifact_update_to_event(
     metadata_fields = _extract_all_metadata_fields(
         a2a_artifact_update.artifact.metadata
     )
-    return _create_event(
+    event = _create_event(
         output_parts,
         invocation_context,
         author,
@@ -736,6 +819,13 @@ def convert_a2a_artifact_update_to_event(
         partial=not a2a_artifact_update.last_chunk,
         **metadata_fields,
     )
+    if event is not None:
+      event_id = _artifact_event_id(
+          a2a_artifact_update.artifact.artifact_id, invocation_context
+      )
+      if event_id:
+        event.id = event_id
+    return event
   except Exception as e:
     logger.error("Failed to convert A2A artifact update to event: %s", e)
     raise RuntimeError(f"Failed to convert artifact update: {e}") from e

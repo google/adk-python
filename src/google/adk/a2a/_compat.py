@@ -23,6 +23,8 @@ installed a2a-sdk version.
 from __future__ import annotations
 
 import base64
+from collections.abc import Sequence
+import copy
 import dataclasses
 from datetime import datetime
 from datetime import timezone
@@ -33,13 +35,12 @@ from typing import Any
 from typing import AsyncGenerator
 from typing import Callable
 from typing import cast
-from typing import Optional
 from typing import TYPE_CHECKING
 from typing import TypeAlias
 from typing import TypeVar
 
 from a2a.client.client import ClientConfig as A2AClientConfig
-from a2a.client.client_factory import ClientFactory as A2AClientFactory
+from a2a.client.client_factory import ClientFactory as _ClientFactory
 from a2a.types import AgentCard
 from a2a.types import AgentSkill
 from a2a.types import APIKeySecurityScheme
@@ -57,6 +58,9 @@ from google.protobuf.json_format import MessageToDict
 from google.protobuf.json_format import ParseDict
 
 from ..utils.context_utils import Aclosing
+
+# Re-exported: callers construct factories via ``_compat.A2AClientFactory``.
+A2AClientFactory = _ClientFactory
 
 # -----------------------------------------------------------------------------
 # Version detection
@@ -103,7 +107,7 @@ def _as_factory(target: type[_T]) -> Callable[..., _T]:
   return cast(Callable[..., _T], target)
 
 
-def _make_proto_timestamp(dt: Optional[datetime] = None) -> Any:
+def _make_proto_timestamp(dt: datetime | None = None) -> Any:
   """Build a google.protobuf.Timestamp from a datetime (or now). 1.x only."""
   ts = timestamp_pb2.Timestamp()  # type: ignore[possibly-undefined]
   ts.FromDatetime(dt or datetime.now(timezone.utc))
@@ -139,17 +143,17 @@ else:
 
 if IS_A2A_V1:
   # 1.x: protobuf EnumTypeWrapper — access values as integer constants.
-  ROLE_USER = Role.Value("ROLE_USER")
-  ROLE_AGENT = Role.Value("ROLE_AGENT")
-  TS_UNKNOWN = TaskState.Value("TASK_STATE_UNSPECIFIED")
-  TS_SUBMITTED = TaskState.Value("TASK_STATE_SUBMITTED")
-  TS_WORKING = TaskState.Value("TASK_STATE_WORKING")
-  TS_COMPLETED = TaskState.Value("TASK_STATE_COMPLETED")
-  TS_FAILED = TaskState.Value("TASK_STATE_FAILED")
-  TS_INPUT_REQUIRED = TaskState.Value("TASK_STATE_INPUT_REQUIRED")
-  TS_AUTH_REQUIRED = TaskState.Value("TASK_STATE_AUTH_REQUIRED")
-  TS_CANCELED = TaskState.Value("TASK_STATE_CANCELED")
-  TS_REJECTED = TaskState.Value("TASK_STATE_REJECTED")
+  ROLE_USER = Role.ROLE_USER
+  ROLE_AGENT = Role.ROLE_AGENT
+  TS_UNKNOWN = TaskState.TASK_STATE_UNSPECIFIED
+  TS_SUBMITTED = TaskState.TASK_STATE_SUBMITTED
+  TS_WORKING = TaskState.TASK_STATE_WORKING
+  TS_COMPLETED = TaskState.TASK_STATE_COMPLETED
+  TS_FAILED = TaskState.TASK_STATE_FAILED
+  TS_INPUT_REQUIRED = TaskState.TASK_STATE_INPUT_REQUIRED
+  TS_AUTH_REQUIRED = TaskState.TASK_STATE_AUTH_REQUIRED
+  TS_CANCELED = TaskState.TASK_STATE_CANCELED
+  TS_REJECTED = TaskState.TASK_STATE_REJECTED
 
   TP_JSONRPC = TransportProtocol.JSONRPC
   TP_HTTP_JSON = TransportProtocol.HTTP_JSON
@@ -277,7 +281,7 @@ def set_part_metadata(p: Part, metadata: dict[str, Any]) -> None:
 #        ``Part(root=DataPart(data=..., metadata=...))``
 # -----------------------------------------------------------------------------
 def make_file_part_with_uri(
-    *, uri: str, mime_type: str = "", name: Optional[str] = None
+    *, uri: str, mime_type: str = "", name: str | None = None
 ) -> Part:
   """Builds a file Part referencing a URI."""
   if IS_A2A_V1:
@@ -297,7 +301,7 @@ def make_file_part_with_uri(
 
 
 def make_file_part_with_bytes(
-    *, data: bytes, mime_type: str = "", name: Optional[str] = None
+    *, data: bytes, mime_type: str = "", name: str | None = None
 ) -> Part:
   """Builds a file Part carrying raw bytes.
 
@@ -326,7 +330,7 @@ def make_file_part_with_bytes(
 
 
 def make_data_part(
-    *, data: dict[str, Any], metadata: Optional[dict[str, Any]] = None
+    *, data: dict[str, Any], metadata: dict[str, Any] | None = None
 ) -> Part:
   """Builds a structured-data Part."""
   if IS_A2A_V1:
@@ -342,7 +346,7 @@ def make_data_part(
 
 
 def make_data_part_from_blob(
-    raw_json: bytes, *, extra_metadata: Optional[dict[str, Any]] = None
+    raw_json: bytes, *, extra_metadata: dict[str, Any] | None = None
 ) -> Part:
   """Rebuilds a data Part from a generic inline-blob payload.
 
@@ -367,7 +371,7 @@ def make_data_part_from_blob(
     return _as_factory(Part)(root=inner)
 
 
-def file_part_uri(p: Part) -> Optional[str]:
+def file_part_uri(p: Part) -> str | None:
   """Returns the URI of a URI-backed file Part, else None."""
   if IS_A2A_V1:
     return p.url if p.WhichOneof("content") == "url" else None
@@ -379,7 +383,7 @@ def file_part_uri(p: Part) -> Optional[str]:
     return getattr(file, "uri", None) if isinstance(file, FileWithUri) else None
 
 
-def file_part_bytes(p: Part) -> Optional[bytes]:
+def file_part_bytes(p: Part) -> bytes | None:
   """Returns the raw (decoded) bytes of a bytes-backed file Part, else None."""
   if IS_A2A_V1:
     return p.raw if p.WhichOneof("content") == "raw" else None
@@ -393,7 +397,7 @@ def file_part_bytes(p: Part) -> Optional[bytes]:
     return None
 
 
-def file_part_mime_type(p: Part) -> Optional[str]:
+def file_part_mime_type(p: Part) -> str | None:
   """Returns the media type of a file Part."""
   if IS_A2A_V1:
     return p.media_type or None
@@ -402,7 +406,7 @@ def file_part_mime_type(p: Part) -> Optional[str]:
     return getattr(file, "mime_type", None) if file is not None else None
 
 
-def file_part_name(p: Part) -> Optional[str]:
+def file_part_name(p: Part) -> str | None:
   """Returns the display name / filename of a file Part."""
   if IS_A2A_V1:
     return p.filename or None
@@ -491,12 +495,12 @@ def build_agent_card(
     version: str,
     url: str,
     protocol_binding: str,
-    protocol_version: Optional[str] = None,
+    protocol_version: str | None = None,
     skills: Any = (),
     capabilities: Any = None,
     provider: Any = None,
     security_schemes: Any = None,
-    doc_url: Optional[str] = None,
+    doc_url: str | None = None,
     default_input_modes: Any = ("text/plain",),
     default_output_modes: Any = ("text/plain",),
     supports_authenticated_extended_card: bool = False,
@@ -579,10 +583,10 @@ def build_agent_skill(
     id: str,
     name: str,
     description: str,
-    tags: list[str],
-    examples: list[str] | None = None,
-    input_modes: list[str] | None = None,
-    output_modes: list[str] | None = None,
+    tags: Sequence[str],
+    examples: Sequence[str] | None = None,
+    input_modes: Sequence[str] | None = None,
+    output_modes: Sequence[str] | None = None,
     security: list[dict[str, list[str]]] | None = None,
 ) -> AgentSkill:
   """Builds an ``AgentSkill`` from primitive fields."""
@@ -675,7 +679,7 @@ def agent_card_url(
     card: AgentCard,
     *,
     protocol_binding: str = TP_JSONRPC,
-) -> Optional[str]:
+) -> str | None:
   """Returns the RPC URL for a given protocol binding from an AgentCard.
 
   1.x: URL lives in ``supported_interfaces[i].url``; pick the first interface
@@ -690,9 +694,9 @@ def agent_card_url(
       return None
     for iface in interfaces:
       if getattr(iface, "protocol_binding", None) == protocol_binding:
-        matched_url: Optional[str] = iface.url
+        matched_url: str | None = iface.url
         return matched_url
-    first_url: Optional[str] = interfaces[0].url
+    first_url: str | None = interfaces[0].url
     return first_url
   else:
     del protocol_binding  # Only used by the v1.x path.
@@ -774,7 +778,7 @@ def make_stream_normalizer() -> Callable[[Any], Any]:
   state: dict[str, Any] = {"task": None}
 
   def _ensure_task(payload: Any) -> Task:
-    task: Optional[Task] = state["task"]
+    task: Task | None = state["task"]
     if task is None:
       task = Task(
           id=getattr(payload, "task_id", "") or "",
@@ -797,7 +801,7 @@ def make_stream_normalizer() -> Callable[[Any], Any]:
     if kind == "task":
       # A full task state is already passed; use it as the aggregate. Carry over
       # any artifacts the running aggregate already holds that the snapshot lacks.
-      running: Optional[Task] = state["task"]
+      running: Task | None = state["task"]
       aggregate = _snapshot(payload)
       if running is not None and running.artifacts:
         known = {a.artifact_id for a in aggregate.artifacts}
@@ -831,7 +835,7 @@ async def send_message(
     client: Any,
     *,
     request: Any,
-    request_metadata: Optional[dict[str, Any]] = None,
+    request_metadata: dict[str, Any] | None = None,
     context: Any = None,
 ) -> AsyncGenerator[Any, None]:
   """Version-agnostic send_message invocation; yields raw stream items.
@@ -892,33 +896,56 @@ def make_client_config(*, httpx_client: Any, **kwargs: Any) -> Any:
     return A2AClientConfig(httpx_client=httpx_client, **kwargs)
 
 
+def a2a_version_headers() -> dict[str, str]:
+  """Returns the A2A version headers for HTTP clients ADK creates.
+
+  1.x:   ``{"A2A-Version": PROTOCOL_VERSION_CURRENT}``; servers treat requests
+         without it as 0.3.
+  0.3.x: ``{}``.
+  """
+  if IS_A2A_V1:
+    from a2a.utils.constants import PROTOCOL_VERSION_CURRENT
+    from a2a.utils.constants import VERSION_HEADER
+
+    return {VERSION_HEADER: PROTOCOL_VERSION_CURRENT}
+  return {}
+
+
 def rebind_client_factory_httpx(factory: Any, httpx_client: Any) -> Any:
   """Returns a client factory bound to ``httpx_client``.
 
-  0.3.x: the factory is rebuilt preserving its internal state — the existing
-         ``ClientConfig`` (with the new httpx client swapped in via
-         ``dataclasses.replace``), its ``consumers``, and any custom transports
-         re-registered from ``_registry``. This keeps custom transports working.
-  1.x:   the ``ClientFactory`` constructor only accepts ``config`` (no
-         ``consumers``/registry to carry over), so a fresh factory is created
-         with only the standard protocol bindings (custom transports are not
-         carried over — intended behavior).
+  0.3.x: the factory is copied preserving its internal state (consumers and
+         custom transports), with ``_config.httpx_client`` rebound to
+         ``httpx_client``.
+  1.x:   the factory is copied preserving subclass state, with
+         ``_config.httpx_client`` and ``_httpx_client`` rebound to
+         ``httpx_client``, and default protocol bindings applied if none were
+         set.
   """
-  if IS_A2A_V1:
-    return A2AClientFactory(
-        config=make_client_config(httpx_client=httpx_client)
-    )
+  if hasattr(factory, "_config") and factory._config is not None:
+    config = dataclasses.replace(factory._config, httpx_client=httpx_client)
+    if IS_A2A_V1:
+      if not getattr(config, "supported_protocol_bindings", None):
+        config = dataclasses.replace(
+            config,
+            supported_protocol_bindings=[
+                TP_JSONRPC,
+                TP_HTTP_JSON,
+            ],
+        )
+  else:
+    config = make_client_config(httpx_client=httpx_client)
 
-  registry = factory._registry  # pylint: disable=protected-access
-  new_factory: Any = _as_factory(A2AClientFactory)(
-      config=dataclasses.replace(
-          factory._config,  # pylint: disable=protected-access
-          httpx_client=httpx_client,
-      ),
-      consumers=factory._consumers,  # pylint: disable=protected-access
-  )
-  for label, generator in registry.items():
-    new_factory.register(label, generator)
+  new_factory = copy.copy(factory)
+  new_factory._config = config
+  if hasattr(new_factory, "_httpx_client"):
+    new_factory._httpx_client = httpx_client
+  if hasattr(new_factory, "_registry") and new_factory._registry is not None:
+    new_factory._registry = copy.copy(factory._registry)
+  if hasattr(new_factory, "_register_defaults"):
+    bindings = getattr(config, "supported_protocol_bindings", None)
+    if bindings is not None:
+      new_factory._register_defaults(bindings)
   return new_factory
 
 
@@ -1117,12 +1144,20 @@ def make_message(
   )
 
 
-def make_task(*, id: str, status: Any, **kwargs: Any) -> Any:
+def make_task(
+    *,
+    id: str,
+    status: Any,
+    context_id: str = "",
+    **kwargs: Any,
+) -> Any:
   """Build a Task, dropping 0.3-only kwargs (``kind``, ``metadata_version``) on 1.x."""
+  if "contextId" in kwargs:
+    context_id = kwargs.pop("contextId")
   if IS_A2A_V1:
     kwargs.pop("kind", None)
     kwargs.pop("metadata_version", None)
-  return Task(id=id, status=status, **kwargs)
+  return Task(id=id, context_id=context_id, status=status, **kwargs)
 
 
 def make_artifact(*, artifact_id: str, parts: Any = None, **kwargs: Any) -> Any:

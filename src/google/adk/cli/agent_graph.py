@@ -15,7 +15,7 @@
 from __future__ import annotations
 
 import logging
-from typing import Union
+from typing import TYPE_CHECKING
 
 import graphviz
 
@@ -27,6 +27,9 @@ from ..agents.sequential_agent import SequentialAgent
 from ..tools.agent_tool import AgentTool
 from ..tools.base_tool import BaseTool
 from ..tools.function_tool import FunctionTool
+
+if TYPE_CHECKING:
+  from collections.abc import Sequence
 
 logger = logging.getLogger('google_adk.' + __name__)
 
@@ -41,7 +44,9 @@ else:
 async def build_graph(
     graph: graphviz.Digraph,
     agent: BaseAgent,
-    highlight_pairs: list[tuple[str, str]] | None,
+    highlight_pairs: (
+        list[tuple[str, str]] | Sequence[tuple[str | None, str | None]] | None
+    ),
     parent_agent: BaseAgent | None = None,
 ) -> None:
   """
@@ -63,7 +68,7 @@ async def build_graph(
   light_gray = '#cccccc'
   white = '#ffffff'
 
-  def get_node_name(tool_or_agent: Union[BaseAgent, BaseTool]) -> str:
+  def get_node_name(tool_or_agent: BaseAgent | BaseTool) -> str:
     if isinstance(tool_or_agent, BaseAgent):
       # Added Workflow Agent checks for different agent types
       if isinstance(tool_or_agent, SequentialAgent):
@@ -81,7 +86,7 @@ async def build_graph(
     else:
       raise ValueError(f'Unsupported tool type: {tool_or_agent}')
 
-  def get_node_caption(tool_or_agent: Union[BaseAgent, BaseTool]) -> str:
+  def get_node_caption(tool_or_agent: BaseAgent | BaseTool) -> str:
 
     if isinstance(tool_or_agent, BaseAgent):
       return '🤖 ' + tool_or_agent.name
@@ -105,7 +110,7 @@ async def build_graph(
       )
       return f'❓ Unsupported tool type: {type(tool_or_agent)}'
 
-  def get_node_shape(tool_or_agent: Union[BaseAgent, BaseTool]) -> str:
+  def get_node_shape(tool_or_agent: BaseAgent | BaseTool) -> str:
     if isinstance(tool_or_agent, BaseAgent):
       return 'ellipse'
     elif retrieval_tool_module_loaded and isinstance(
@@ -127,7 +132,7 @@ async def build_graph(
       return 'cylinder'
 
   def should_build_agent_cluster(
-      tool_or_agent: Union[BaseAgent, BaseTool],
+      tool_or_agent: BaseAgent | BaseTool,
   ) -> bool:
     if isinstance(tool_or_agent, Workflow):
       return True
@@ -197,12 +202,12 @@ async def build_graph(
         await build_graph(child, sub_agent, highlight_pairs)
         if parent_agent:
           draw_edge(parent_agent.name, sub_agent.name)
-    elif isinstance(agent, Workflow) and agent._graph is not None:
-      for wf_node in agent._graph.nodes:
+    elif isinstance(agent, Workflow) and agent.graph is not None:
+      for wf_node in agent.graph.nodes:
         if wf_node.name == START.name:
           continue
         await build_graph(child, wf_node, highlight_pairs)
-      for edge in agent._graph.edges:
+      for edge in agent.graph.edges:
         if edge.from_node.name == START.name:
           continue
         label = str(edge.route) if edge.route is not None else ''
@@ -219,7 +224,7 @@ async def build_graph(
         fontcolor=light_gray,
     )
 
-  async def draw_node(tool_or_agent: Union[BaseAgent, BaseTool]) -> None:
+  async def draw_node(tool_or_agent: BaseAgent | BaseTool) -> None:
     name = get_node_name(tool_or_agent)
     shape = get_node_shape(tool_or_agent)
     caption = get_node_caption(tool_or_agent)
@@ -302,8 +307,11 @@ async def build_graph(
 
 
 async def get_agent_graph(
-    root_agent, highlights_pairs, image=False, dark_mode=True
-):
+    root_agent: BaseAgent,
+    highlights_pairs: Sequence[tuple[str | None, str | None]] | None,
+    image: bool = False,
+    dark_mode: bool = True,
+) -> graphviz.Digraph | bytes:
   bg_color = '#333537' if dark_mode else '#ffffff'
   graph = graphviz.Digraph(
       graph_attr={'rankdir': 'LR', 'bgcolor': bg_color}, strict=True

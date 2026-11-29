@@ -15,7 +15,6 @@
 """Tests for the replay plugin's load / replay / cleanup lifecycle."""
 
 from typing import Any
-from typing import Optional
 
 from google.adk.agents.callback_context import CallbackContext
 from google.adk.cli.plugins.recordings_schema import Recording
@@ -55,8 +54,8 @@ def _recording(
     agent_name: str = 'agent_a',
     user_message_index: int = 0,
     tool_name: str = 'roll_die',
-    args: Optional[dict[str, Any]] = None,
-    response: Optional[dict[str, Any]] = None,
+    args: dict[str, Any] | None = None,
+    response: dict[str, Any] | None = None,
     call_id: str = 'fc-1',
 ) -> Recording:
   return Recording(
@@ -85,7 +84,7 @@ async def _make_invocation(
     *,
     case_dir=None,
     user_message_index: int = 0,
-    streaming_mode: Optional[str] = 'none',
+    streaming_mode: str | None = 'none',
     agent_names: tuple[str, ...] = ('agent_a',),
 ):
   """Builds one invocation plus a per-agent context sharing its session."""
@@ -328,6 +327,44 @@ async def test_before_tool_args_mismatch_raises_verification_error(tmp_path):
   message = str(exc_info.value)
   assert 'Tool args mismatch' in message
   assert "'sides': 20" in message
+
+
+async def test_before_tool_recording_without_tool_call_raises_value_error(
+    tmp_path,
+):
+  recording = _recording()
+  recording.tool_recording.tool_call = None
+  _write_recordings(tmp_path, [recording])
+  plugin = ReplayPlugin()
+  invocation_context, contexts = await _make_invocation(case_dir=tmp_path)
+
+  await plugin.before_run_callback(invocation_context=invocation_context)
+  with pytest.raises(ValueError, match='no tool_call'):
+    await plugin.before_tool_callback(
+        tool=_SpyTool(),
+        tool_args={'sides': 6},
+        tool_context=contexts['agent_a'],
+    )
+
+
+async def test_before_tool_recording_without_tool_response_raises_value_error(
+    tmp_path,
+):
+  recording = _recording()
+  recording.tool_recording.tool_response = None
+  _write_recordings(tmp_path, [recording])
+  plugin = ReplayPlugin()
+  invocation_context, contexts = await _make_invocation(case_dir=tmp_path)
+  tool = _SpyTool()
+
+  await plugin.before_run_callback(invocation_context=invocation_context)
+  with pytest.raises(ValueError, match='no tool_response'):
+    await plugin.before_tool_callback(
+        tool=tool,
+        tool_args={'sides': 6},
+        tool_context=contexts['agent_a'],
+    )
+  assert tool.live_calls == [{'sides': 6}]
 
 
 async def test_before_tool_beyond_recorded_calls_raises_verification_error(

@@ -20,9 +20,6 @@ import os
 from pathlib import Path
 import subprocess
 from typing import Any
-from typing import Dict
-from typing import List
-from typing import Tuple
 
 import click
 import google.adk.cli.cli_create as cli_create
@@ -36,7 +33,7 @@ class _Recorder:
   """A callable object that records every invocation."""
 
   def __init__(self) -> None:
-    self.calls: List[Tuple[Tuple[Any, ...], Dict[str, Any]]] = []
+    self.calls: list[tuple[tuple[Any, ...], dict[str, Any]]] = []
 
   def __call__(self, *args: Any, **kwargs: Any) -> None:  # noqa: D401
     self.calls.append((args, kwargs))
@@ -71,7 +68,9 @@ def test_generate_files_with_api_key(agent_folder: Path) -> None:
   assert "GOOGLE_GENAI_USE_ENTERPRISE=0" in env_content
   assert (agent_folder / ".gitignore").read_text() == ".env\n.adk/\n"
   assert (agent_folder / "agent.py").exists()
-  assert (agent_folder / "__init__.py").exists()
+  assert (
+      agent_folder / "__init__.py"
+  ).read_text() == "from . import agent as agent\n"
 
 
 def test_generate_files_with_gcp(agent_folder: Path) -> None:
@@ -256,6 +255,72 @@ def test_run_cmd_invalid_app_name(
     )
 
 
+@pytest.mark.parametrize("agent_type", ["code", "config", None])
+@pytest.mark.parametrize(
+    "invalid_name",
+    [
+        "my-agent",
+        "class",
+    ],
+)
+def test_run_cmd_rejects_non_identifier_or_keyword_agent_name(
+    invalid_name: str,
+    agent_type: str | None,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+  """Kebab-case and Python keywords should be rejected before any dialogs."""
+  monkeypatch.setattr(os, "getcwd", lambda: str(tmp_path))
+  prompt_called = False
+
+  def _fail_if_prompted() -> str:
+    nonlocal prompt_called
+    prompt_called = True
+    return "gemini-2.5-flash"
+
+  monkeypatch.setattr(cli_create, "_prompt_for_model", _fail_if_prompted)
+  monkeypatch.setattr(cli_create, "_prompt_to_choose_type", _fail_if_prompted)
+
+  with pytest.raises(
+      click.BadParameter, match="must be a valid Python identifier"
+  ):
+    cli_create.run_cmd(
+        invalid_name,
+        model=None,
+        google_api_key="test-key",
+        google_cloud_project=None,
+        google_cloud_region=None,
+        type=agent_type,
+    )
+  assert not prompt_called
+  assert not (tmp_path / invalid_name).exists()
+
+
+@pytest.mark.parametrize(
+    "valid_name",
+    [
+        "my_agent",
+        "MyAgent",
+        "myAgent",
+    ],
+)
+def test_run_cmd_accepts_valid_identifier_names(
+    valid_name: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+  """snake_case, PascalCase, and camelCase should be accepted."""
+  monkeypatch.setattr(os, "getcwd", lambda: str(tmp_path))
+
+  cli_create.run_cmd(
+      valid_name,
+      model="gemini-2.5-flash",
+      google_api_key="test-key",
+      google_cloud_project=None,
+      google_cloud_region=None,
+      type="code",
+  )
+  assert (tmp_path / valid_name / "agent.py").exists()
+
+
 def test_run_cmd_with_type_config(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
@@ -380,7 +445,7 @@ def test_prompt_for_model_gemini_38_flash(
 
 def test_prompt_for_model_other(monkeypatch: pytest.MonkeyPatch) -> None:
   """Selecting option '3' should return placeholder and call secho."""
-  called: Dict[str, bool] = {}
+  called: dict[str, bool] = {}
 
   monkeypatch.setattr(click, "prompt", lambda *a, **k: "3")
 
@@ -518,6 +583,7 @@ def test_handle_login_with_google_option_2(
 ) -> None:
   """User selects 2, goes through express sign up."""
   monkeypatch.setattr(gcp_utils, "check_adc", lambda: True)
+  monkeypatch.setattr(_onboarding, "get_gcp_project_from_gcloud", lambda: "")
   monkeypatch.setattr(gcp_utils, "retrieve_express_project", lambda: None)
   monkeypatch.setattr(gcp_utils, "list_gcp_projects", lambda limit: [])
   monkeypatch.setattr(gcp_utils, "check_express_eligibility", lambda: True)
@@ -592,6 +658,7 @@ def test_handle_login_with_google_option_3(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
   """User selects 3, aborts."""
+  monkeypatch.setattr(gcp_utils, "check_adc", lambda: True)
   monkeypatch.setattr(gcp_utils, "retrieve_express_project", lambda: None)
   monkeypatch.setattr(gcp_utils, "list_gcp_projects", lambda limit: [])
   monkeypatch.setattr(click, "prompt", lambda *a, **k: "3")
@@ -635,7 +702,7 @@ def test_get_gcp_region_from_gcloud_fail(
 
 
 # express_mode_action telemetry
-def _onboard_and_get_root_meta() -> Dict[str, Any]:
+def _onboard_and_get_root_meta() -> dict[str, Any]:
   """Runs onboarding under a nested context and returns the *root* context meta.
 
   `TelemetryGroup` reads `express_mode_action` off the root context, so the
