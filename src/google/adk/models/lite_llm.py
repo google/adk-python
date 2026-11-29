@@ -50,6 +50,7 @@ if not TYPE_CHECKING and importlib.util.find_spec("litellm") is None:
 from pydantic import BaseModel
 from pydantic import Field
 from pydantic import PrivateAttr
+from pydantic_core import to_jsonable_python
 from typing_extensions import NotRequired
 from typing_extensions import override
 from typing_extensions import Required
@@ -1336,6 +1337,14 @@ class LiteLLMClient:
 def _safe_json_serialize(obj: object) -> str:
   """Convert any Python object to a JSON-serializable type or string.
 
+  Tool results can hold values the json module cannot encode, such as dates,
+  Decimals, enums, UUIDs or Pydantic models. An AgentTool wrapping an agent
+  with an output_schema returns these, since the schema is dumped in Python
+  mode. They are converted the way the Gemini and Gemma paths convert a
+  function response, so the model still gets JSON instead of the Python repr
+  of the whole payload. Only a payload that Pydantic cannot serialize either
+  falls back to str().
+
   Args:
     obj: The object to serialize.
 
@@ -1346,6 +1355,13 @@ def _safe_json_serialize(obj: object) -> str:
   try:
     # Try direct JSON serialization first
     return json.dumps(obj, ensure_ascii=False)
+  except (TypeError, ValueError, OverflowError, RecursionError):
+    pass
+  try:
+    jsonable = to_jsonable_python(
+        obj, by_alias=False, exclude_none=True, bytes_mode="base64"
+    )
+    return json.dumps(jsonable, ensure_ascii=False)
   except (TypeError, ValueError, OverflowError, RecursionError):
     return str(obj)
 
