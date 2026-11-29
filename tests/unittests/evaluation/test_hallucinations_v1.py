@@ -2328,3 +2328,35 @@ async def test_evaluate_invocations_cancels_in_flight_judge_calls_on_error(
     await metric.evaluate_invocations(invocations)
 
   assert cancelled
+
+
+def test_hallucinations_v1_accepts_base_llm_instance(mocker):
+  from google.adk.models.base_llm import BaseLlm
+
+  class _CustomJudgeLlm(BaseLlm):
+    model: str = "custom-hallucinations-judge"
+
+    async def generate_content_async(self, llm_request, stream=False):
+      del llm_request, stream
+      if False:
+        yield
+
+  custom_llm = _CustomJudgeLlm()
+  mocker.patch(
+      "google.adk.evaluation.hallucinations_v1.LLMRegistry",
+      side_effect=AssertionError("LLMRegistry should not be called"),
+  )
+  metric = HallucinationsV1Evaluator(
+      EvalMetric(
+          metric_name="hallucinations_v1",
+          threshold=0.5,
+          criterion=HallucinationsCriterion(
+              threshold=0.5,
+              judge_model_options=JudgeModelOptions(
+                  judge_model=custom_llm, num_samples=1
+              ),
+          ),
+      )
+  )
+  assert metric._judge_model is custom_llm
+  assert metric._model == "custom-hallucinations-judge"

@@ -24,7 +24,6 @@ from typing import Generic
 from typing import TypeVar
 
 from google.genai import types as genai_types
-from pydantic import ValidationError
 from typing_extensions import override
 
 from ..models.base_llm import BaseLlm
@@ -48,6 +47,9 @@ from .evaluator import Evaluator
 from .evaluator import PerInvocationResult
 from .llm_as_judge_utils import build_judge_request_config
 from .llm_as_judge_utils import get_eval_status
+from .llm_as_judge_utils import get_judge_model_name
+from .llm_as_judge_utils import resolve_judge_model
+from .llm_as_judge_utils import validate_judge_criterion
 
 logger = logging.getLogger("google_adk." + __name__)
 
@@ -89,20 +91,9 @@ class LlmAsJudge(Evaluator, Generic[_CriterionT]):
     self._eval_metric = eval_metric
     self._expected_invocations_required = expected_invocations_required
 
-    expected_criterion_type_error = ValueError(
-        f"`{eval_metric.metric_name}` metric expects a criterion of type"
-        f" `{criterion_type}`."
+    self._criterion: _CriterionT = validate_judge_criterion(
+        self._eval_metric.criterion, criterion_type, eval_metric.metric_name
     )
-
-    try:
-      if self._eval_metric.criterion is None:
-        raise expected_criterion_type_error
-
-      self._criterion: _CriterionT = criterion_type.model_validate(
-          self._eval_metric.criterion.model_dump()
-      )
-    except ValidationError as e:
-      raise expected_criterion_type_error from e
 
     self._judge_model_options = self._criterion.judge_model_options
     self._judge_model_config = build_judge_request_config(
@@ -243,7 +234,7 @@ class LlmAsJudge(Evaluator, Generic[_CriterionT]):
     ):
       auto_rater_prompt = self.format_auto_rater_prompt(actual, expected)
       llm_request = LlmRequest(
-          model=self._judge_model_options.judge_model,
+          model=get_judge_model_name(self._judge_model_options.judge_model),
           contents=[
               genai_types.Content(
                   parts=[genai_types.Part(text=auto_rater_prompt)],
@@ -306,7 +297,6 @@ class LlmAsJudge(Evaluator, Generic[_CriterionT]):
     return EvaluationResult()
 
   def _setup_auto_rater(self) -> BaseLlm:
-    model_id = self._judge_model_options.judge_model
-    llm_registry = LLMRegistry()
-    llm_class = llm_registry.resolve(model_id)
-    return llm_class(model=model_id)
+    return resolve_judge_model(
+        self._judge_model_options.judge_model, registry_cls=LLMRegistry
+    )
