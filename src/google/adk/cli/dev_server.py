@@ -98,6 +98,7 @@ from .api_server import ApiServer
 NESTED_APP_SEPARATOR = "."
 from .utils import common
 from .utils import evals
+from .utils.base_agent_loader import _AgentLoadError
 from .utils.graph_serialization import serialize_app_info
 from .utils.graph_visualization import plot_workflow_graph
 from .utils.state import create_empty_state
@@ -1105,7 +1106,20 @@ class DevServer(ApiServer):
             status_code=400, detail=f"Eval set `{eval_set_id}` not found."
         )
 
-      agent_or_app = self.agent_loader.load_agent(app_name)
+      # Like `_load_agent_or_raise`, but a missing package also names the
+      # module, so the Dev UI can say what to install. Only the module name
+      # is returned: the rest of a load error can carry paths or config, so
+      # it goes to the log, as it does for the run endpoints.
+      try:
+        agent_or_app = self.agent_loader.load_agent(app_name)
+      except ValueError as e:
+        raise HTTPException(status_code=404, detail=str(e)) from e
+      except (_AgentLoadError, ModuleNotFoundError) as e:
+        logger.exception("Failed to load agent %s", app_name)
+        detail = "Failed to load agent"
+        if isinstance(e, ModuleNotFoundError) and e.name:
+          detail += f": missing module {e.name!r}"
+        raise HTTPException(status_code=500, detail=detail) from e
       root_agent = self._get_root_agent(agent_or_app)
       app = agent_or_app if isinstance(agent_or_app, App) else None
 
