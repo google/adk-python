@@ -936,24 +936,57 @@ def test_run_eval_without_eval_set_results_manager_succeeds(
   assert response.json() == {"runEvalResults": []}
 
 
-def test_run_eval_agent_import_error_is_not_reported_as_missing_eval_deps(
+@pytest.mark.parametrize(
+    ("error", "detail"),
+    [
+        pytest.param(
+            ModuleNotFoundError(
+                "Fail to load 'test_app' module. No module named"
+                " 'some_llm_sdk'",
+                name="some_llm_sdk",
+            ),
+            "Failed to load agent: missing module 'some_llm_sdk'",
+            id="missing_module_is_named",
+        ),
+        pytest.param(
+            ModuleNotFoundError("No module named 'some_llm_sdk'"),
+            "Failed to load agent",
+            id="missing_module_without_name",
+        ),
+        pytest.param(
+            "agent_load_error",
+            "Failed to load agent",
+            id="load_error_text_is_not_returned",
+        ),
+    ],
+)
+def test_run_eval_agent_load_error_is_not_reported_as_missing_eval_deps(
+    error,
+    detail,
     tmp_path,
     mock_session_service,
     mock_artifact_service,
     mock_memory_service,
 ):
-  """An agent's own missing import surfaces as itself, not the eval hint."""
+  """A failed agent load is reported as such, not as the eval-install hint.
+
+  Only a missing module's name is returned; other load error text (which can
+  carry paths or config) stays in the log.
+  """
   from google.adk.cli.dev_server import DevServer
+  from google.adk.cli.utils.base_agent_loader import _AgentLoadError
   from google.adk.cli.utils.base_agent_loader import BaseAgentLoader
   from google.adk.evaluation.in_memory_eval_sets_manager import InMemoryEvalSetsManager
 
-  class MissingDependencyLoader(BaseAgentLoader):
+  if error == "agent_load_error":
+    error = _AgentLoadError(
+        "Fail to load 'test_app' module. /secret/path/agent.py: bad config"
+    )
+
+  class FailingLoader(BaseAgentLoader):
 
     def load_agent(self, agent_name: str):
-      raise ModuleNotFoundError(
-          f"Fail to load '{agent_name}' module. No module named 'some_llm_sdk'",
-          name="some_llm_sdk",
-      )
+      raise error
 
     def list_agents(self) -> list[str]:
       return ["test_app"]
@@ -961,7 +994,7 @@ def test_run_eval_agent_import_error_is_not_reported_as_missing_eval_deps(
   eval_sets_manager = InMemoryEvalSetsManager()
   eval_sets_manager.create_eval_set("test_app", "s")
   dev_server = DevServer(
-      agent_loader=MissingDependencyLoader(),
+      agent_loader=FailingLoader(),
       session_service=mock_session_service,
       memory_service=mock_memory_service,
       artifact_service=mock_artifact_service,
@@ -974,7 +1007,6 @@ def test_run_eval_agent_import_error_is_not_reported_as_missing_eval_deps(
       dev_server.get_fast_api_app(),
       base_url=_LOOPBACK_BASE_URL,
       client=("127.0.0.1", 51234),
-      raise_server_exceptions=False,
   )
 
   response = client.post(
@@ -983,7 +1015,7 @@ def test_run_eval_agent_import_error_is_not_reported_as_missing_eval_deps(
   )
 
   assert response.status_code == 500
-  assert "google-adk[eval]" not in response.text
+  assert response.json() == {"detail": detail}
 
 
 @pytest.fixture
