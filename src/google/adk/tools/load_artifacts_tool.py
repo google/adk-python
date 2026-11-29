@@ -529,10 +529,24 @@ web UI)."""),
 
     # Attach the content of the artifacts if the model requests them.
     # This only adds the content to the model request, instead of the session.
-    if llm_request.contents and llm_request.contents[-1].parts:
+    # Transient user contents (e.g. from PreloadMemoryTool) may have been
+    # appended after the function response in llm_request.contents, so inspect
+    # the latest non-transient content instead of assuming contents[-1].
+    transient_content_ids = {
+        id(c) for c in getattr(llm_request, '_transient_user_contents', ())
+    }
+    last_content = next(
+        (
+            c
+            for c in reversed(llm_request.contents)
+            if id(c) not in transient_content_ids
+        ),
+        None,
+    )
+    if last_content and last_content.parts:
       available_names = set(artifact_names)
       withheld_names = raw_names - available_names
-      for part in llm_request.contents[-1].parts:
+      for part in last_content.parts:
         function_response = part.function_response
         if function_response and function_response.name == 'load_artifacts':
           response = function_response.response or {}
