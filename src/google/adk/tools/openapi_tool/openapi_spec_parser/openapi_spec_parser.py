@@ -45,6 +45,33 @@ _VALID_SCHEMA_TYPES: Set[str] = frozenset({
 })
 
 _SCHEMA_CONTAINER_KEYS: Set[str] = frozenset({"schema", "schemas"})
+_SCHEMA_MAP_KEYS: Set[str] = frozenset({
+    "$defs",
+    "definitions",
+    "dependentSchemas",
+    "patternProperties",
+    "properties",
+})
+_SCHEMA_LIST_KEYS: Set[str] = frozenset({
+    "allOf",
+    "anyOf",
+    "oneOf",
+    "prefixItems",
+})
+_NESTED_SCHEMA_KEYS: Set[str] = frozenset({
+    "additionalItems",
+    "additionalProperties",
+    "contains",
+    "contentSchema",
+    "else",
+    "if",
+    "items",
+    "not",
+    "propertyNames",
+    "then",
+    "unevaluatedItems",
+    "unevaluatedProperties",
+})
 
 
 class OperationEndpoint(BaseModel):
@@ -152,24 +179,37 @@ class OpenApiSpecParser:
         else:
           del schema_dict["type"]
 
-    def sanitize_recursive(obj: Any, *, in_schema: bool) -> Any:
+    def sanitize_recursive(obj: Any, *, position: str) -> Any:
+      if position == "value":
+        return obj
       if isinstance(obj, dict):
-        if in_schema:
+        if position == "schema":
           sanitize_type_field(obj)
 
-        # Recursively process all values in the dict
         for key, value in obj.items():
-          obj[key] = sanitize_recursive(
-              value,
-              in_schema=in_schema or key in _SCHEMA_CONTAINER_KEYS,
-          )
+          child_position = "value" if position == "schema" else "other"
+          if position == "schema_map":
+            child_position = "schema"
+          elif position == "schema":
+            if key in _NESTED_SCHEMA_KEYS:
+              child_position = "schema"
+            elif key in _SCHEMA_MAP_KEYS:
+              child_position = "schema_map"
+            elif key in _SCHEMA_LIST_KEYS:
+              child_position = "schema_list"
+          elif key in _SCHEMA_CONTAINER_KEYS:
+            child_position = "schema" if key == "schema" else "schema_map"
+          obj[key] = sanitize_recursive(value, position=child_position)
         return obj
       elif isinstance(obj, list):
-        return [sanitize_recursive(item, in_schema=in_schema) for item in obj]
+        child_position = "schema" if position == "schema_list" else "other"
+        return [
+            sanitize_recursive(item, position=child_position) for item in obj
+        ]
       else:
         return obj
 
-    return sanitize_recursive(openapi_spec, in_schema=False)
+    return sanitize_recursive(openapi_spec, position="other")
 
   def _collect_operations(
       self, openapi_spec: Dict[str, Any]
