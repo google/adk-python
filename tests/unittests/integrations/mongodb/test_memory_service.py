@@ -937,7 +937,10 @@ async def test_vector_mode_ingest_embeds_in_one_batch() -> None:
   )
 
   embed_call = genai_client.aio.models.embed_content.await_args
-  assert embed_call.kwargs["contents"] == ["first memory", "second memory"]
+  assert embed_call.kwargs["contents"] == [
+      types.Content(parts=[types.Part(text="first memory")]),
+      types.Content(parts=[types.Part(text="second memory")]),
+  ]
   assert embed_call.kwargs["model"] == "text-embedding-005"
   docs = list(client["test_db"]["memories"]._docs.values())
   assert len(docs) == 2
@@ -1187,7 +1190,8 @@ async def test_vector_mode_ingest_embeds_in_batches() -> None:
     del model, config
     return mock.MagicMock(
         embeddings=[
-            mock.MagicMock(values=[float(text.split()[1])]) for text in contents
+            mock.MagicMock(values=[float(content.parts[0].text.split()[1])])
+            for content in contents
         ]
     )
 

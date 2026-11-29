@@ -530,9 +530,15 @@ class MongoDbMemoryService(BaseMemoryService):
     for start in range(0, len(texts), _EMBED_BATCH_SIZE):
       batch = texts[start : start + _EMBED_BATCH_SIZE]
       try:
+        # One Content per text. A plain list of strings is read by some
+        # models (gemini-embedding-2) as the parts of a single input, which
+        # yields one combined vector for the whole batch.
         response = await client.aio.models.embed_content(
             model=self._embedding_model_name,
-            contents=list(batch),
+            contents=[
+                genai_types.Content(parts=[genai_types.Part(text=text)])
+                for text in batch
+            ],
             config=config,
         )
       except Exception as ex:
