@@ -13453,6 +13453,76 @@ async def test_get_completion_inputs_tool_choice_required_for_any_mode():
 
 
 @pytest.mark.asyncio
+async def test_get_completion_inputs_tool_choice_forces_single_allowed_function():
+  llm_request = LlmRequest(
+      contents=[
+          types.Content(role="user", parts=[types.Part.from_text(text="Hello")])
+      ],
+      config=types.GenerateContentConfig(
+          tools=[
+              types.Tool(
+                  function_declarations=[
+                      types.FunctionDeclaration(
+                          name="my_func", description="A func"
+                      ),
+                      types.FunctionDeclaration(
+                          name="other_func", description="Another func"
+                      ),
+                  ]
+              )
+          ],
+          tool_config=types.ToolConfig(
+              function_calling_config=types.FunctionCallingConfig(
+                  mode=types.FunctionCallingConfigMode.ANY,
+                  allowed_function_names=["my_func"],
+              )
+          ),
+      ),
+  )
+
+  _, _, _, _, tool_choice = await _get_completion_inputs(
+      llm_request, model="openai/gpt-4o"
+  )
+
+  assert tool_choice == {"type": "function", "function": {"name": "my_func"}}
+
+
+@pytest.mark.asyncio
+async def test_get_completion_inputs_tool_choice_required_for_multiple_allowed_functions():
+  llm_request = LlmRequest(
+      contents=[
+          types.Content(role="user", parts=[types.Part.from_text(text="Hello")])
+      ],
+      config=types.GenerateContentConfig(
+          tools=[
+              types.Tool(
+                  function_declarations=[
+                      types.FunctionDeclaration(
+                          name="my_func", description="A func"
+                      ),
+                      types.FunctionDeclaration(
+                          name="other_func", description="Another func"
+                      ),
+                  ]
+              )
+          ],
+          tool_config=types.ToolConfig(
+              function_calling_config=types.FunctionCallingConfig(
+                  mode=types.FunctionCallingConfigMode.ANY,
+                  allowed_function_names=["my_func", "other_func"],
+              )
+          ),
+      ),
+  )
+
+  _, _, _, _, tool_choice = await _get_completion_inputs(
+      llm_request, model="openai/gpt-4o"
+  )
+
+  assert tool_choice == "required"
+
+
+@pytest.mark.asyncio
 async def test_get_completion_inputs_tool_choice_none_for_none_mode():
   """tool_choice must be 'none' when mode=NONE and tools are present."""
   llm_request = LlmRequest(

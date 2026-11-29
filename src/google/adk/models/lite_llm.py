@@ -4068,7 +4068,7 @@ async def _build_completion_inputs(
     list[dict[str, Any]] | None,
     dict[str, Any] | None,
     dict[str, Any] | None,
-    str | None,
+    str | dict[str, Any] | None,
     int | None,
 ]:
   """Converts an LlmRequest to litellm inputs, generation params, and cache index.
@@ -4372,15 +4372,29 @@ async def _build_completion_inputs(
       generation_params = None
 
   # 5. Extract tool_choice from tool_config
-  tool_choice: str | None = None
+  tool_choice: str | dict[str, Any] | None = None
   if (
       llm_request.config
       and llm_request.config.tool_config
       and llm_request.config.tool_config.function_calling_config
   ):
-    mode = llm_request.config.tool_config.function_calling_config.mode
+    function_calling_config = (
+        llm_request.config.tool_config.function_calling_config
+    )
+    mode = function_calling_config.mode
     if mode == types.FunctionCallingConfigMode.ANY:
       tool_choice = "required"
+      allowed_names = function_calling_config.allowed_function_names
+      # A single allowed name forces that specific tool.
+      if allowed_names and len(allowed_names) == 1:
+        declared_names = {
+            tool.get("function", {}).get("name") for tool in tools or []
+        }
+        if allowed_names[0] in declared_names:
+          tool_choice = {
+              "type": "function",
+              "function": {"name": allowed_names[0]},
+          }
     elif mode == types.FunctionCallingConfigMode.NONE:
       tool_choice = "none"
     # AUTO → None (provider default)
@@ -4414,7 +4428,7 @@ async def _get_completion_inputs(
     list[dict[str, Any]] | None,
     dict[str, Any] | None,
     dict[str, Any] | None,
-    str | None,
+    str | dict[str, Any] | None,
 ]:
   """Converts an LlmRequest to litellm inputs and extracts generation params."""
   messages, tools, response_format, generation_params, tool_choice, _ = (
