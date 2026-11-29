@@ -19,7 +19,6 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Iterable
 import itertools
-import re
 
 from google.adk.agents.llm_agent import Agent
 from google.adk.agents.run_config import RunConfig
@@ -29,6 +28,7 @@ from google.adk.telemetry import TelemetryConfig
 from google.adk.telemetry import tracing
 from google.adk.telemetry._experimental_semconv import set_operation_details_common_attributes
 from google.adk.telemetry.context import _ExperimentalFeature
+from google.adk.telemetry.context import _warnings_cache
 from google.adk.telemetry.context import ADK_TELEMETRY_IGNORE_RUN_CONFIG
 from google.adk.telemetry.tracing import trace_inference_result
 from google.genai.types import Part
@@ -76,6 +76,14 @@ def _set_env(monkeypatch: pytest.MonkeyPatch, **env: str | None) -> None:
   for name, value in env.items():
     if value is not None:
       monkeypatch.setenv(name, value)
+
+
+@pytest.fixture(autouse=True)
+def _clear_env_warning_cache():
+  """Keeps once-per-value warning assertions isolated between tests."""
+  _warnings_cache.clear()
+  yield
+  _warnings_cache.clear()
 
 
 def test_telemetry_config_is_frozen():
@@ -285,6 +293,103 @@ def test_capture_mode_env_legacy_coercion_is_silent(
   assert not caplog.records, (
       'legacy-value coercion must be silent; got log records:'
       f' {[(r.levelname, r.message) for r in caplog.records]}'
+  )
+
+
+@pytest.mark.parametrize(
+    'env_name,rejected,fallback,accepted',
+    [
+        (
+            _ENV_CAPTURE,
+            'bogus',
+            'NO_CONTENT',
+            'NO_CONTENT, EVENT_ONLY, SPAN_ONLY, SPAN_AND_EVENT',
+        ),
+        (
+            _ENV_SCHEMA_VERSION,
+            'v3',
+            '2 (semconv aligned)',
+            '1, 2, otel_semconv_1_36, otel_semconv_1_44',
+        ),
+    ],
+)
+def test_invalid_telemetry_env_value_warns_once(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    env_name: str,
+    rejected: str,
+    fallback: str,
+    accepted: str,
+):
+  """Invalid env values name the variable, value, fallback and accepted set."""
+  _set_env(monkeypatch, **{env_name: rejected})
+  with caplog.at_level('WARNING', logger='google_adk'):
+    cfg = TelemetryConfig()
+    TelemetryConfig()
+
+  if env_name == _ENV_CAPTURE:
+    assert cfg.content_capturing_mode_value == ''
+  else:
+    assert cfg._env_schema_version == 2
+  assert [r.levelname for r in caplog.records] == ['WARNING']
+  message = caplog.records[0].getMessage()
+  assert env_name in message
+  assert rejected in message
+  assert fallback in message
+  assert accepted in message
+
+
+@pytest.mark.parametrize('value', [None, '', '  '])
+def test_empty_capture_env_value_is_silent(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    value: str | None,
+):
+  """An absent or blank capture env value is the default, not a typo."""
+  _set_env(monkeypatch, **{_ENV_CAPTURE: value})
+  with caplog.at_level('WARNING', logger='google_adk'):
+    cfg = TelemetryConfig()
+
+  assert cfg.content_capturing_mode_value == ''
+  assert not caplog.records
+
+
+def test_invalid_env_warning_is_keyed_by_variable_and_value(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+):
+  """Repeated values are silent, but each variable/value pair warns once."""
+  _set_env(monkeypatch, **{_ENV_CAPTURE: 'bogus', _ENV_SCHEMA_VERSION: 'bogus'})
+  with caplog.at_level('WARNING', logger='google_adk'):
+    TelemetryConfig()
+    TelemetryConfig()
+    monkeypatch.setenv(_ENV_CAPTURE, 'other')
+    TelemetryConfig()
+    TelemetryConfig()
+
+  messages = [r.getMessage() for r in caplog.records]
+  assert len(messages) == 3
+  assert sum(_ENV_CAPTURE in m and 'bogus' in m for m in messages) == 1
+  assert sum(_ENV_SCHEMA_VERSION in m and 'bogus' in m for m in messages) == 1
+  assert sum(_ENV_CAPTURE in m and 'other' in m for m in messages) == 1
+
+
+@pytest.mark.parametrize(
+    'value', ['', '1', '2', 'otel_semconv_1_36', 'otel_semconv_1_44']
+)
+def test_documented_schema_values_are_silent(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    value: str,
+):
+  """Documented schema aliases and an empty value need no warning."""
+  _set_env(monkeypatch, **{_ENV_SCHEMA_VERSION: value})
+  with caplog.at_level('WARNING', logger='google_adk'):
+    cfg = TelemetryConfig()
+
+  assert not caplog.records
+  assert cfg._env_schema_version == (
+      1 if value in ('1', 'otel_semconv_1_36') else 2
   )
 
 
