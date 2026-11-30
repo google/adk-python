@@ -108,7 +108,7 @@ def _with_completion_tool(agent: LlmAgent) -> LlmAgent:
   if any(_tool_name(tool) == task_completed.__name__ for tool in agent.tools):
     return agent
 
-  return agent.clone(
+  live_agent = agent.clone(
       update={
           'tools': [*agent.tools, task_completed],
           'instruction': _append_instruction(
@@ -116,6 +116,9 @@ def _with_completion_tool(agent: LlmAgent) -> LlmAgent:
           ),
       }
   )
+  # Keep ancestor model resolution for the invocation-local copy.
+  live_agent.parent_agent = agent.parent_agent
+  return live_agent
 
 
 class SequentialAgentState(BaseAgentState):

@@ -270,6 +270,7 @@ async def test_run_live_leaves_the_shared_sub_agent_alone(
           for tool in self.tools
       ]
       seen['instruction'] = self.instruction
+      seen['model'] = self.canonical_live_model.model
       yield Event(
           author=self.name,
           invocation_id=ctx.invocation_id,
@@ -284,6 +285,9 @@ async def test_run_live_leaves_the_shared_sub_agent_alone(
       name='live_sub_agent', instruction='initial', tools=[echo]
   )
   sequential_agent = SequentialAgent(name='seq_agent', sub_agents=[sub_agent])
+  root = LlmAgent(
+      name='root', model='gemini-2.5-flash', sub_agents=[sequential_agent]
+  )
   parent_ctx = await _create_parent_invocation_context(
       request.function.__name__, sequential_agent
   )
@@ -294,6 +298,7 @@ async def test_run_live_leaves_the_shared_sub_agent_alone(
   assert seen['tools'] == ['echo', 'task_completed']
   assert isinstance(seen['instruction'], str)
   assert seen['instruction'].startswith('initial')
+  assert seen['model'] == root.canonical_live_model.model
   assert 'task_completed' in seen['instruction']
 
   # ... but the agent the caller built is unchanged.
