@@ -8682,5 +8682,19 @@ async def test_default_app_rewrite_handles_websocket_non_ascii_path():
   assert scope["raw_path"] == expected_raw_path
 
 
+async def test_default_app_rewrite_keeps_websocket_latin1_path_bytes():
+  """A latin-1 websocket path must keep the client's percent-encoding."""
+  middleware = api_server_module._DefaultAppRewriteMiddleware(
+      _noop_app, "data_agent"
+  )
+  scope = _make_rewrite_scope("/live/é", scope_type="websocket")
+  expected_raw_path = scope["raw_path"]
+
+  await middleware(scope, None, None)
+
+  assert scope["path"] == "/live/é"
+  assert scope["raw_path"] == expected_raw_path
+
+
 if __name__ == "__main__":
   pytest.main(["-xvs", __file__])
