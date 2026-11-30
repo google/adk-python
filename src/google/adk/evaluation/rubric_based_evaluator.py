@@ -17,14 +17,13 @@ from __future__ import annotations
 import abc
 import logging
 import re
-from typing import Optional
 import unicodedata
 
 from typing_extensions import override
 
 from ..models.llm_response import LlmResponse
-from ..utils.feature_decorator import experimental
 from .common import EvalBaseModel
+from .eval_case import Invocation
 from .eval_metrics import EvalMetric
 from .eval_metrics import RubricsBasedCriterion
 from .eval_rubrics import Rubric
@@ -43,10 +42,10 @@ logger = logging.getLogger("google_adk." + __name__)
 class RubricResponse(EvalBaseModel):
   """Internal data model to represent a rubric's response from the auto-rater."""
 
-  rubric_id: Optional[str] = None
-  property_text: Optional[str] = None
-  rationale: Optional[str] = None
-  score: Optional[float] = None
+  rubric_id: str | None = None
+  property_text: str | None = None
+  rationale: str | None = None
+  score: float | None = None
 
 
 class AutoRaterResponseParser(abc.ABC):
@@ -325,7 +324,6 @@ def _normalize_text(text: object) -> str:
   return _WHITESPACE_PATTERN.sub(" ", text).strip(_DECORATION_CHARS).lower()
 
 
-@experimental
 class RubricBasedEvaluator(LlmAsJudge[RubricsBasedCriterion]):
   """A base class for rubric based evaluators."""
 
@@ -342,7 +340,7 @@ class RubricBasedEvaluator(LlmAsJudge[RubricsBasedCriterion]):
       invocation_results_summarizer: InvocationResultsSummarizer = (
           MeanInvocationResultsSummarizer()
       ),
-      rubric_type: Optional[str] = None,
+      rubric_type: str | None = None,
   ):
     """Initializes the RubricBasedEvaluator.
 
@@ -371,7 +369,7 @@ class RubricBasedEvaluator(LlmAsJudge[RubricsBasedCriterion]):
     self._invocation_results_summarizer = invocation_results_summarizer
 
     self._rubrics: list[Rubric] = self._criterion.rubrics or []
-    self._effective_rubrics_list: Optional[list[Rubric]] = None
+    self._effective_rubrics_list: list[Rubric] | None = None
 
     self._normalized_rubric_to_id_map = {
         _normalize_text(r.rubric_content.text_property): r.rubric_id
@@ -380,7 +378,7 @@ class RubricBasedEvaluator(LlmAsJudge[RubricsBasedCriterion]):
 
   def create_effective_rubrics_list(
       self,
-      invocation_rubrics: Optional[list[Rubric]],
+      invocation_rubrics: list[Rubric] | None,
   ) -> None:
     rubrics_by_id = {}
 
@@ -417,6 +415,23 @@ class RubricBasedEvaluator(LlmAsJudge[RubricsBasedCriterion]):
     return self._effective_rubrics_list
 
   @override
+  def _convert_auto_rater_response_to_score_for_invocation(
+      self,
+      auto_rater_response: LlmResponse,
+      *,
+      actual: Invocation,
+      expected: Invocation | None,
+  ) -> AutoRaterScore:
+    # Every prompt is formatted before any response arrives, so the effective
+    # list now holds the last invocation's rubrics. Rebuild it from
+    # `actual.rubrics`, as the prompt was; nothing awaits before the parse, so
+    # concurrent samples cannot interleave.
+    self.create_effective_rubrics_list(actual.rubrics)
+    return super()._convert_auto_rater_response_to_score_for_invocation(
+        auto_rater_response, actual=actual, expected=expected
+    )
+
+  @override
   def convert_auto_rater_response_to_score(
       self,
       auto_rater_response: LlmResponse,
@@ -442,7 +457,8 @@ class RubricBasedEvaluator(LlmAsJudge[RubricsBasedCriterion]):
 
     normalized_rubric_to_rubric_map = {}
     rubric_by_id = {}
-    for r in self.get_effective_rubrics_list():
+    effective_rubrics = self.get_effective_rubrics_list()
+    for r in effective_rubrics:
       normalized_rubric_to_rubric_map[
           _normalize_text(r.rubric_content.text_property)
       ] = r
@@ -469,6 +485,26 @@ class RubricBasedEvaluator(LlmAsJudge[RubricsBasedCriterion]):
             f"Rubric {rubric_response.property_text} not found in the rubrics"
             " provided to the metric."
         )
+
+    # Like a partial parse, a rubric left without a verdict (never answered,
+    # answered under an id and text that match no rubric, or given a verdict
+    # that is neither yes nor no) would drop out of the average and inflate the
+    # score, so the sample is not scored at all.
+    answered_rubric_ids = {
+        s.rubric_id for s in rubric_scores if s.score is not None
+    }
+    missing_rubric_ids = [
+        r.rubric_id
+        for r in effective_rubrics
+        if r.rubric_id not in answered_rubric_ids
+    ]
+    if rubric_responses and missing_rubric_ids:
+      logger.warning(
+          "Auto-rater response has no verdict for rubric(s) %s; this sample"
+          " will not be scored.",
+          missing_rubric_ids,
+      )
+      return AutoRaterScore(rubric_scores=[])
 
     aggregated_score = get_average_rubric_score(rubric_scores)
     return AutoRaterScore(score=aggregated_score, rubric_scores=rubric_scores)

@@ -33,9 +33,9 @@ from google.adk.models.lite_llm import _append_fallback_user_content_if_missing
 from google.adk.models.lite_llm import _apply_provider_finish_reason
 from google.adk.models.lite_llm import _BraceDepthTracker
 from google.adk.models.lite_llm import _build_function_declaration_log
+from google.adk.models.lite_llm import _build_tool_call_from_json_dict
 from google.adk.models.lite_llm import _content_to_message_param
 from google.adk.models.lite_llm import _convert_reasoning_value_to_parts
-from google.adk.models.lite_llm import _enforce_strict_openai_schema
 from google.adk.models.lite_llm import _extract_gemini_model_from_litellm
 from google.adk.models.lite_llm import _extract_json_from_deepseek_args
 from google.adk.models.lite_llm import _extract_reasoning_value
@@ -79,6 +79,7 @@ from google.adk.models.lite_llm import TextChunk
 from google.adk.models.lite_llm import UsageMetadataChunk
 from google.adk.models.llm_request import LlmRequest
 from google.adk.models.llm_response import LlmResponse
+from google.adk.utils._schema_utils import enforce_strict_openai_schema
 from google.genai import types
 import litellm
 from litellm import ChatCompletionAssistantMessage
@@ -463,7 +464,7 @@ def test_enforce_strict_openai_schema_adds_additional_properties_recursively():
   """additionalProperties: false must appear on all object schemas."""
   schema = _OuterModel.model_json_schema()
 
-  _enforce_strict_openai_schema(schema)
+  enforce_strict_openai_schema(schema)
 
   # Root level
   assert schema["additionalProperties"] is False
@@ -476,7 +477,7 @@ def test_enforce_strict_openai_schema_marks_all_properties_required():
   """All properties must appear in 'required', including optional fields."""
   schema = _InnerModel.model_json_schema()
 
-  _enforce_strict_openai_schema(schema)
+  enforce_strict_openai_schema(schema)
 
   assert sorted(schema["required"]) == ["optional_field", "value"]
 
@@ -489,17 +490,135 @@ def test_enforce_strict_openai_schema_strips_ref_sibling_keywords():
   assert "$ref" in inner_prop, "Expected Pydantic to generate a $ref property"
   assert len(inner_prop) > 1, "Expected sibling keywords alongside $ref"
 
-  _enforce_strict_openai_schema(schema)
+  enforce_strict_openai_schema(schema)
 
   inner_prop = schema["properties"]["inner"]
   assert list(inner_prop.keys()) == ["$ref"]
+
+
+class _TreeNode(BaseModel):
+  name: str
+  children: list["_TreeNode"] = []
+
+
+_STRICT_TREE_NODE_SCHEMA = {
+    "properties": {
+        "name": {"title": "Name", "type": "string"},
+        "children": {
+            "default": [],
+            "items": {"$ref": "#/$defs/_TreeNode"},
+            "title": "Children",
+            "type": "array",
+        },
+    },
+    "required": ["children", "name"],
+    "title": "_TreeNode",
+    "type": "object",
+    "additionalProperties": False,
+}
+_EXPECTED_STRICT_RECURSIVE_SCHEMA = {
+    **_STRICT_TREE_NODE_SCHEMA,
+    "$defs": {"_TreeNode": _STRICT_TREE_NODE_SCHEMA},
+}
+
+
+def test_enforce_strict_openai_schema_inlines_root_ref():
+  """A self-referencing model must keep the $defs its root $ref points to."""
+  schema = _TreeNode.model_json_schema()
+  # Pydantic v2 emits a root {"$defs": ..., "$ref": ...} for recursive models.
+  assert sorted(schema) == ["$defs", "$ref"]
+
+  enforce_strict_openai_schema(schema)
+
+  assert schema == _EXPECTED_STRICT_RECURSIVE_SCHEMA
+
+
+def test_to_litellm_response_format_recursive_schema():
+  """A recursive model must keep $defs in _to_litellm_response_format."""
+  result = _to_litellm_response_format(_TreeNode, model="openai/gpt-4o-mini")
+
+  assert result == {
+      "type": "json_schema",
+      "json_schema": {
+          "name": "_TreeNode",
+          "strict": True,
+          "schema": _EXPECTED_STRICT_RECURSIVE_SCHEMA,
+      },
+  }
+
+
+_STRICT_X_OBJECT = {
+    "type": "object",
+    "properties": {"x": {"type": "integer"}},
+    "additionalProperties": False,
+    "required": ["x"],
+}
+
+
+@pytest.mark.parametrize(
+    ("schema", "expected"),
+    [
+        pytest.param(
+            {
+                "$ref": "#/$defs/A",
+                "$defs": {
+                    "A": {"$ref": "#/$defs/B"},
+                    "B": {
+                        "type": "object",
+                        "properties": {"x": {"type": "integer"}},
+                    },
+                },
+            },
+            {
+                **_STRICT_X_OBJECT,
+                "$defs": {"A": {"$ref": "#/$defs/B"}, "B": _STRICT_X_OBJECT},
+            },
+            id="multi_hop_chain",
+        ),
+        pytest.param(
+            {
+                "$ref": "#/$defs/A",
+                "$defs": {
+                    "A": {"$ref": "#/$defs/B"},
+                    "B": {"$ref": "#/$defs/A"},
+                },
+            },
+            {"$ref": "#/$defs/A"},
+            id="cycle",
+        ),
+        pytest.param(
+            {
+                "$ref": "#/$defs/A",
+                "description": "root",
+                "$defs": {
+                    "A": {
+                        "type": "object",
+                        "description": "def",
+                        "properties": {"x": {"type": "integer"}},
+                    }
+                },
+            },
+            {
+                **_STRICT_X_OBJECT,
+                "description": "root",
+                "$defs": {"A": {**_STRICT_X_OBJECT, "description": "def"}},
+            },
+            id="root_keys_win",
+        ),
+    ],
+)
+def test_enforce_strict_openai_schema_root_ref_edge_cases(schema, expected):
+  """Root $ref chains resolve, cycles stop, and root keys are kept."""
+  enforce_strict_openai_schema(schema)
+
+  assert schema == expected
 
 
 def test_enforce_strict_openai_schema_handles_array_items():
   """Array item schemas should also be recursively transformed."""
   schema = _WithList.model_json_schema()
 
-  _enforce_strict_openai_schema(schema)
+  enforce_strict_openai_schema(schema)
 
   assert schema["additionalProperties"] is False
   inner_def = schema["$defs"]["_InnerModel"]
@@ -511,7 +630,7 @@ def test_enforce_strict_openai_schema_preserves_anyof_and_default():
   """anyOf structure and default value for Optional fields must be preserved."""
   schema = _InnerModel.model_json_schema()
 
-  _enforce_strict_openai_schema(schema)
+  enforce_strict_openai_schema(schema)
 
   opt_prop = schema["properties"]["optional_field"]
   assert opt_prop["anyOf"] == [{"type": "string"}, {"type": "null"}]
@@ -3590,6 +3709,84 @@ def test_message_to_generate_content_response_reports_non_object_tool_call(
   assert [part.text for part in response.content.parts] == ["Looking that up."]
 
 
+# Deeper than the json decoder can go. Its limit depends on the Python version
+# and the stack size (3.14 decodes 100,000 levels on some machines), so leave
+# a wide margin.
+_DEEPLY_NESTED = "[" * 1_000_000 + "]" * 1_000_000
+# Balanced braces, so a stream also checks it for completion as it arrives.
+_DEEPLY_NESTED_OBJECT = '{"a":' * 1_000_000 + "1" + "}" * 1_000_000
+
+# Arguments that used to raise out of response parsing instead of being
+# reported, either from the parsers or from building the function call.
+_UNUSABLE_TOOL_CALL_ARGUMENTS = [
+    pytest.param("{[]: 1}", id="unhashable_key"),
+    pytest.param("{1: 2}", id="non_string_key"),
+    pytest.param("{'a': {1: 2}}", id="nested_non_string_key"),
+    pytest.param("{'a': [{1: 2}]}", id="non_string_key_in_list"),
+    pytest.param("{'a': ({1: 2},)}", id="non_string_key_in_tuple"),
+    pytest.param("{'a': {1, 2}}", id="set_value"),
+    pytest.param("{'a': b'x'}", id="bytes_value"),
+    pytest.param(_DEEPLY_NESTED, id="deeply_nested"),
+    pytest.param(_DEEPLY_NESTED_OBJECT, id="deeply_nested_object"),
+    # Over the int max str digits limit, which raises a plain ValueError.
+    pytest.param('{"a": ' + "1" * 5000 + "}", id="huge_integer"),
+]
+
+
+@pytest.mark.parametrize("arguments", _UNUSABLE_TOOL_CALL_ARGUMENTS)
+def test_message_to_generate_content_response_reports_unusable_tool_call(
+    arguments,
+):
+  """Arguments no repair can turn into a function call are reported."""
+  message = ChatCompletionAssistantMessage(
+      role="assistant",
+      content="Looking that up.",
+      tool_calls=[
+          ChatCompletionMessageToolCall(
+              type="function",
+              id="test_tool_call_id",
+              function=Function(
+                  name="test_function",
+                  arguments=arguments,
+              ),
+          )
+      ],
+  )
+
+  response = _message_to_generate_content_response(message)
+
+  assert response.finish_reason == types.FinishReason.MALFORMED_FUNCTION_CALL
+  assert response.error_code == types.FinishReason.MALFORMED_FUNCTION_CALL
+  assert "test_function" in response.error_message
+  assert [part.text for part in response.content.parts] == ["Looking that up."]
+
+
+def test_build_tool_call_from_json_dict_too_deep_to_encode_returns_none():
+  """Arguments that decoded but cannot be re-encoded leave the text as text.
+
+  How deep that is depends on the Python version and the stack size, so the
+  encoder is made to fail instead.
+  """
+  candidate = {"name": "test_function", "arguments": {"a": 1}}
+
+  with patch.object(json, "dumps", side_effect=RecursionError):
+    tool_call = _build_tool_call_from_json_dict(candidate, index=0)
+
+  assert tool_call is None
+
+
+def test_message_to_generate_content_response_keeps_deeply_nested_text():
+  """Text that only looks like the start of a JSON tool call stays text."""
+  message = ChatCompletionAssistantMessage(
+      role="assistant",
+      content=_DEEPLY_NESTED,
+  )
+
+  response = _message_to_generate_content_response(message)
+
+  assert [part.text for part in response.content.parts] == [_DEEPLY_NESTED]
+
+
 @pytest.mark.parametrize("arguments", [42, 3.14, True, ["test_arg"]])
 def test_message_to_generate_content_response_reports_non_string_arguments(
     arguments,
@@ -4920,6 +5117,22 @@ def test_parse_deepseek_unwrapped_call_before_wrapped_block():
 def test_extract_json_from_deepseek_args_invalid_fence_returns_none():
   """Invalid JSON inside a code fence is rejected rather than returned."""
   assert _extract_json_from_deepseek_args('```json\n{"a": 1,}\n```') is None
+
+
+@pytest.mark.parametrize(
+    "args_text",
+    [
+        pytest.param(_DEEPLY_NESTED_OBJECT, id="bare"),
+        pytest.param(
+            "```json\n" + _DEEPLY_NESTED_OBJECT + "\n```", id="fenced"
+        ),
+    ],
+)
+def test_extract_json_from_deepseek_args_deeply_nested_returns_none(
+    args_text,
+):
+  """Arguments nested past the decoder's limit are rejected, not raised."""
+  assert _extract_json_from_deepseek_args(args_text) is None
 
 
 @pytest.mark.parametrize(
@@ -6703,6 +6916,126 @@ async def test_generate_content_async_stream_sets_finish_reason(
 
   assert responses[-1].partial is False
   assert responses[-1].finish_reason == types.FinishReason.STOP
+  assert responses[-1].content.parts[0].text == "Hello world"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "field, thought",
+    [
+        pytest.param("content", None, id="text"),
+        pytest.param("reasoning_content", True, id="reasoning"),
+    ],
+)
+async def test_generate_content_async_stream_without_finish_reports_truncation(
+    mock_completion, lite_llm_instance, field, thought
+):
+  """A text or reasoning stream ending without a finish chunk is not a stop.
+
+  Reachable through custom ``llm_client`` implementations streaming raw
+  chunks (litellm itself substitutes a synthetic stop); the buffered text
+  is kept but finalized with an error so callers and telemetry can tell the
+  answer was cut off.
+  """
+  mock_completion.return_value = iter([
+      ModelResponseStream(
+          model="test_model",
+          choices=[
+              StreamingChoices(
+                  finish_reason=None,
+                  delta=Delta(role="assistant", **{field: "Oslo is "}),
+              )
+          ],
+      ),
+      ModelResponseStream(
+          model="test_model",
+          choices=[
+              StreamingChoices(
+                  finish_reason=None, delta=Delta(**{field: "4C and"})
+              )
+          ],
+      ),
+  ])
+
+  llm_request = LlmRequest(
+      contents=[
+          types.Content(
+              role="user", parts=[types.Part.from_text(text="Test prompt")]
+          )
+      ],
+  )
+
+  responses = [
+      response
+      async for response in lite_llm_instance.generate_content_async(
+          llm_request, stream=True
+      )
+      if not response.partial
+  ]
+
+  assert len(responses) == 1
+  assert [(part.text, part.thought) for part in responses[0].content.parts] == [
+      ("Oslo is 4C and", thought)
+  ]
+  assert responses[0].finish_reason == types.FinishReason.OTHER
+  assert responses[0].error_code == types.FinishReason.OTHER
+  assert responses[0].error_message == (
+      "The stream ended without a finish reason; the response may be truncated."
+  )
+
+
+@pytest.mark.asyncio
+async def test_generate_content_async_stream_trailing_usage_chunk_keeps_stop(
+    mock_completion, lite_llm_instance
+):
+  """A finish chunk followed by a usage-only chunk keeps its clean stop.
+
+  The finish reason belongs to the segment it ended; a later chunk without
+  one must not demote the finalized reason to a truncation report.
+  """
+  mock_completion.return_value = iter([
+      ModelResponseStream(
+          model="test_model",
+          choices=[
+              StreamingChoices(
+                  finish_reason=None,
+                  delta=Delta(role="assistant", content="Hello world"),
+              )
+          ],
+      ),
+      ModelResponseStream(
+          model="test_model",
+          choices=[StreamingChoices(finish_reason="stop", delta=Delta())],
+      ),
+      ModelResponseStream(
+          model="test_model",
+          choices=[StreamingChoices(finish_reason=None, delta=Delta())],
+          usage={
+              "prompt_tokens": 5,
+              "completion_tokens": 2,
+              "total_tokens": 7,
+          },
+      ),
+  ])
+
+  llm_request = LlmRequest(
+      contents=[
+          types.Content(
+              role="user", parts=[types.Part.from_text(text="Test prompt")]
+          )
+      ],
+  )
+
+  responses = [
+      response
+      async for response in lite_llm_instance.generate_content_async(
+          llm_request, stream=True
+      )
+  ]
+
+  assert responses[-1].partial is False
+  assert responses[-1].finish_reason == types.FinishReason.STOP
+  assert responses[-1].error_code is None
   assert responses[-1].content.parts[0].text == "Hello world"
 
 
@@ -8863,6 +9196,54 @@ async def test_streaming_tool_call_non_object_json_arguments_reports_malformed(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("arguments", _UNUSABLE_TOOL_CALL_ARGUMENTS)
+async def test_streaming_tool_call_unusable_arguments_reports_malformed(
+    arguments, mock_completion, lite_llm_instance
+):
+  """Streamed arguments no repair can turn into a function call are refused."""
+  stream_chunks = [
+      ModelResponseStream(
+          choices=[
+              StreamingChoices(
+                  finish_reason=None,
+                  delta=Delta(
+                      role="assistant",
+                      content="Looking that up.",
+                      tool_calls=[
+                          ChatCompletionDeltaToolCall(
+                              type="function",
+                              id="call_789",
+                              function=Function(
+                                  name="test_function",
+                                  arguments=arguments,
+                              ),
+                              index=0,
+                          )
+                      ],
+                  ),
+              )
+          ]
+      ),
+      ModelResponseStream(
+          choices=[StreamingChoices(finish_reason="tool_calls", delta=Delta())]
+      ),
+  ]
+  mock_completion.return_value = iter(stream_chunks)
+
+  responses = [
+      response
+      async for response in lite_llm_instance.generate_content_async(
+          LLM_REQUEST_WITH_FUNCTION_DECLARATION, stream=True
+      )
+  ]
+
+  final_response = responses[-1]
+  assert final_response.error_code == types.FinishReason.MALFORMED_FUNCTION_CALL
+  # The stream path refuses the call like any other unparseable arguments.
+  assert final_response.content is None
+
+
+@pytest.mark.asyncio
 async def test_streaming_tool_call_non_object_json_arguments_with_length_reports_max_tokens(
     mock_completion, lite_llm_instance
 ):
@@ -9720,6 +10101,64 @@ async def test_get_completion_inputs_maps_include_thoughts(
     expected: dict[str, object] | None,
 ) -> None:
   """Maps include_thoughts when no explicit level or budget is set."""
+  req = LlmRequest(
+      contents=[
+          types.Content(role="user", parts=[types.Part.from_text(text="hi")]),
+      ],
+      config=types.GenerateContentConfig(thinking_config=thinking_config),
+  )
+
+  _, _, _, generation_params, _ = await _get_completion_inputs(req, model=model)
+  assert generation_params == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "model",
+    [
+        "gemini/gemini-4-hydrogen",
+        "vertex_ai/gemini-4-hydrogen",
+        "litellm_proxy/vertex_ai/gemini-4-hydrogen",
+        "openrouter/google/gemini-4-hydrogen",
+        "openrouter/google/gemini-4-hydrogen:online",
+        "vertex_ai/projects/my-project/locations/global/publishers/google/models/gemini-4-hydrogen",
+        "projects/my-project/locations/global/publishers/google/models/gemini-4-hydrogen",
+        "gemini/gemini-5-pro",
+    ],
+)
+@pytest.mark.parametrize(
+    ("thinking_config", "expected"),
+    [
+        (
+            types.ThinkingConfig(thinking_budget=512),
+            {"reasoning_effort": "low"},
+        ),
+        (
+            types.ThinkingConfig(thinking_budget=2048),
+            {"reasoning_effort": "medium"},
+        ),
+        (
+            types.ThinkingConfig(thinking_budget=4096),
+            {"reasoning_effort": "high"},
+        ),
+        (types.ThinkingConfig(thinking_budget=0), {"reasoning_effort": "none"}),
+        (types.ThinkingConfig(include_thoughts=True), None),
+    ],
+)
+async def test_get_completion_inputs_gemini_4_and_later_model_shapes(
+    mocker,
+    model: str,
+    thinking_config: types.ThinkingConfig,
+    expected: dict[str, object] | None,
+) -> None:
+  """Treats Gemini 4+ across provider and path shapes as Gemini 3 or newer."""
+  mocker.patch.object(litellm, "supports_reasoning", return_value=True)
+  mocker.patch.object(
+      litellm,
+      "get_supported_openai_params",
+      return_value=["reasoning_effort", "thinking"],
+  )
+  mocker.patch.object(litellm, "get_model_info", return_value=None)
   req = LlmRequest(
       contents=[
           types.Content(role="user", parts=[types.Part.from_text(text="hi")]),
@@ -13259,13 +13698,17 @@ async def test_generate_content_async_omits_tool_choice_when_functions_override(
   assert "tool_choice" not in kwargs
 
 
-def _cache_llm_request(cache_config=None):
+def _cache_llm_request(cache_config=None, contents=None):
   return LlmRequest(
-      contents=[
-          types.Content(
-              role="user", parts=[types.Part.from_text(text="Cache this")]
-          )
-      ],
+      contents=(
+          list(contents)
+          if contents is not None
+          else [
+              types.Content(
+                  role="user", parts=[types.Part.from_text(text="Cache this")]
+              )
+          ]
+      ),
       config=types.GenerateContentConfig(
           system_instruction="You are a helpful assistant",
       ),
@@ -13944,10 +14387,25 @@ class TestParseToolCallArguments:
           'I will call the tool with {"path": "/x"}',
           'Here is the result: ```json\n{"a": 1}\n```',
           "```json" + "\n" * 10000,
+          *_UNUSABLE_TOOL_CALL_ARGUMENTS,
+          pytest.param("{a: " + _DEEPLY_NESTED + "}", id="unquoted_deep"),
+          # ast.literal_eval raises MemoryError and RecursionError for these.
+          pytest.param("-" * 100_000 + "1", id="literal_eval_memory_error"),
+          pytest.param("1" + "+1" * 100_000, id="literal_eval_recursion_error"),
+          pytest.param(
+              "```json\n" + _DEEPLY_NESTED + "\n```", id="fenced_deep"
+          ),
       ],
   )
   def test_ambiguous_and_malformed_arguments_raise(self, arguments):
     """Ambiguous or unrecoverable inputs raise JSONDecodeError."""
+    with pytest.raises(json.JSONDecodeError):
+      _parse_tool_call_arguments(arguments)
+
+  def test_self_referencing_arguments_raise(self):
+    """A dict that contains itself is reported, not walked forever."""
+    arguments = {}
+    arguments["a"] = arguments
     with pytest.raises(json.JSONDecodeError):
       _parse_tool_call_arguments(arguments)
 
@@ -14023,3 +14481,155 @@ class TestParseToolCallArguments:
     with caplog.at_level(logging.WARNING, logger="google_adk"):
       _parse_tool_call_arguments('{"a": 1}', function_name="test_fn")
     assert "Repaired" not in caplog.text
+
+
+def test_append_fallback_user_content_skips_transient_content():
+  transient = types.Content(
+      role="user", parts=[types.Part.from_text(text="dynamic instruction")]
+  )
+  transient_only = LlmRequest()
+  transient_only._insert_transient_user_content([transient])
+  _append_fallback_user_content_if_missing(transient_only)
+  assert len(transient_only.contents) == 2
+  assert "Handle the requests" in transient_only.contents[-1].parts[0].text
+
+  empty_user = types.Content(role="user", parts=[])
+  model_turn = types.Content(
+      role="model", parts=[types.Part.from_text(text="model reply")]
+  )
+  with_empty_user = LlmRequest(contents=[empty_user, model_turn])
+  transient_after_model = transient.model_copy(deep=True)
+  with_empty_user._insert_transient_user_content([transient_after_model])
+  assert with_empty_user.contents[-1] is transient_after_model
+  _append_fallback_user_content_if_missing(with_empty_user)
+  assert len(with_empty_user.contents) == 3
+  assert "Handle the requests" in empty_user.parts[0].text
+
+
+@pytest.mark.parametrize(
+    "model_name,custom_llm_provider,expected_routed",
+    [
+        ("openai/gpt-4o", None, True),
+        ("anthropic/claude-sonnet-4-20250514", None, True),
+        ("azure/gpt-4o", None, True),
+        ("gemini/gemini-2.5-flash", None, True),
+        ("gemini/gemma-3-27b-it", None, False),
+        ("bedrock/anthropic.claude-3-5-sonnet-20240620-v1:0", None, True),
+        ("bedrock/us.anthropic.claude-sonnet-4-20250514-v1:0", None, True),
+        ("bedrock_converse/anthropic.claude-sonnet-4-v1:0", None, True),
+        ("bedrock_converse/mistral.mistral-large-2407-v1:0", None, False),
+        ("anthropic.claude-3-5-sonnet-20240620-v1:0", "bedrock", True),
+        ("converse/anthropic.claude-sonnet-4-v1:0", "bedrock", True),
+        ("bedrock/mistral.mistral-large-2407-v1:0", None, False),
+        ("bedrock/meta.llama3-70b-instruct-v1:0", None, False),
+        ("mistral.mistral-large-2407-v1:0", "bedrock", False),
+        ("vertex_ai/gemini-2.5-flash", None, True),
+        ("vertex_ai/Gemini-2.5-Flash", None, True),
+        ("vertex_ai/google/gemini-2.5-flash", None, True),
+        ("vertex_ai_beta/gemini-2.5-flash", None, True),
+        ("vertex_ai/claude-sonnet-4", None, True),
+        ("publishers/anthropic/models/claude-sonnet-4", "vertex_ai", True),
+        ("gemini-2.5-flash", "vertex_ai", True),
+        ("litellm_proxy/gemini-2.5-flash", "vertex_ai", True),
+        ("vertex_ai/mistral-large-2411", None, False),
+        ("openai/gpt-4o", "litellm_proxy", True),
+        ("litellm_proxy/openai/gpt-4o", None, True),
+        ("mistral/mistral-large-latest", "litellm_proxy", False),
+        ("mistral/mistral-large-latest", None, False),
+        ("perplexity/sonar", None, False),
+        ("ollama_chat/llama3", None, False),
+        ("mistral-large-latest", "mistral", False),
+    ],
+)
+def test_supports_dynamic_instruction_routing_by_provider(
+    model_name, custom_llm_provider, expected_routed
+):
+  kwargs = (
+      {"custom_llm_provider": custom_llm_provider}
+      if custom_llm_provider
+      else {}
+  )
+  llm = LiteLlm(model=model_name, **kwargs)
+  assert llm._supports_dynamic_instruction_routing() is expected_routed
+
+
+@pytest.mark.parametrize(
+    "contents,expected_indices",
+    [
+        pytest.param(
+            [
+                types.Content(
+                    role="user", parts=[types.Part.from_text(text="Turn 1")]
+                ),
+                types.Content(
+                    role="model", parts=[types.Part.from_text(text="Reply 1")]
+                ),
+                types.Content(
+                    role="user", parts=[types.Part.from_text(text="Turn 2")]
+                ),
+            ],
+            [2],
+            id="multi_turn",
+        ),
+        pytest.param(
+            [
+                types.Content(
+                    role="user", parts=[types.Part.from_text(text="Turn 1")]
+                ),
+                types.Content(
+                    role="model",
+                    parts=[types.Part(text="internal reasoning", thought=True)],
+                ),
+                types.Content(
+                    role="user", parts=[types.Part.from_text(text="Turn 2")]
+                ),
+            ],
+            [1],
+            id="skips_thinking_only_assistant",
+        ),
+        pytest.param(
+            [
+                types.Content(
+                    role="user", parts=[types.Part.from_text(text="Turn 1")]
+                ),
+            ],
+            [],
+            id="first_turn",
+        ),
+    ],
+)
+@pytest.mark.asyncio
+async def test_cache_control_injection_points_bound_before_transient_content(
+    mock_client, mock_acompletion, contents, expected_indices
+):
+  llm = LiteLlm(
+      model="anthropic/claude-sonnet-4-20250514", llm_client=mock_client
+  )
+  request = _cache_llm_request(
+      cache_config=ContextCacheConfig(), contents=contents
+  )
+  request._insert_transient_user_content([
+      types.Content(
+          role="user", parts=[types.Part.from_text(text="dynamic instruction")]
+      )
+  ])
+
+  async for _ in llm.generate_content_async(request):
+    pass
+
+  expected = [
+      {
+          "location": "message",
+          "role": "system",
+          "control": {"type": "ephemeral"},
+      },
+      *[
+          {
+              "location": "message",
+              "index": idx,
+              "control": {"type": "ephemeral"},
+          }
+          for idx in expected_indices
+      ],
+  ]
+  assert _injection_points(mock_acompletion) == expected

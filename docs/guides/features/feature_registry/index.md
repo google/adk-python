@@ -47,9 +47,10 @@ export ADK_DISABLE_JSON_SCHEMA_FOR_FUNC_DECL=1
 ```
 
 The variable name is `ADK_ENABLE_` or `ADK_DISABLE_` followed by the flag's
-name, which is the `FeatureName` member spelled exactly as it appears. Only the
-values `1` and `true`, case-insensitive, count as set. Any other value, with
-`yes`, `on` and `0` included, is treated as unset, which means the flag falls
+name, which is the value of its `FeatureName` member (for a public member, the
+member name itself). The values `1`, `true`, `yes` and `on` count as set,
+case-insensitively and with surrounding whitespace ignored. Any other value,
+with `0` and `false` included, is treated as unset, which means the flag falls
 through to the next rule rather than being forced off.
 
 Where environment variables are awkward, such as a notebook or a test, set the
@@ -77,8 +78,9 @@ that applies.
 1.  **A programmatic override.** If `override_feature_enabled` has been called
     for this flag, that value wins outright.
 2.  **Environment variables.** `ADK_ENABLE_<NAME>` is checked first and returns
-    `True` if set to `1` or `true`. Then `ADK_DISABLE_<NAME>` is checked and
-    returns `False` on the same values. Setting both means enable wins.
+    `True` if set to `1`, `true`, `yes` or `on`. Then `ADK_DISABLE_<NAME>` is
+    checked and returns `False` on the same values. Setting both means enable
+    wins.
 3.  **The registry default.** Each flag carries a stage and a default, and that
     default is the answer.
 
@@ -93,8 +95,9 @@ Whenever the resolution ends in "enabled" for a flag whose stage is not stable,
 ADK emits a `UserWarning` whose text starts `[EXPERIMENTAL] feature` or
 `[WIP] feature` and names the flag. It is emitted once per flag per process,
 from `is_feature_enabled` itself, and it is purely informational, so nothing is
-failing when you see it. Suppress it with the standard `warnings` filters if it
-is noise in your logs.
+failing when you see it. If it is noise in your logs, set
+`ADK_SUPPRESS_EXPERIMENTAL_FEATURE_WARNINGS=1` to silence the `[EXPERIMENTAL]`
+ones, or use the standard `warnings` filters, which also cover `[WIP]`.
 
 Nothing is cached. Every call re-reads the override dictionary and
 `os.environ`, so changing an environment variable mid-process does take effect.
@@ -118,16 +121,17 @@ only after deliberately disabling one.
 selects between an old and a new behavior. Nothing raises. The flag changes
 what happens, and the only way to know is the release note or the source.
 
-**A label with no flag.** Some older classes and functions, such as several
-evaluators and optimizers, carry the legacy `@experimental` from
+**A label with no flag.** The two GEPA optimizers, `GEPARootAgentOptimizer` and
+`GEPARootAgentPromptOptimizer`, carry the legacy `@experimental` from
 `google.adk.utils.feature_decorator` instead. It predates the registry: it
 has no `FeatureName`, so `ADK_ENABLE_<NAME>` and `ADK_DISABLE_<NAME>` do not
 apply, and it never blocks anything. It only warns, once per unit, with text of
 the form `[EXPERIMENTAL] <ClassName>: <message>`. Set
-`ADK_SUPPRESS_EXPERIMENTAL_FEATURE_WARNINGS=1` to silence those warnings; that
-variable has no effect on the registry's `[EXPERIMENTAL] feature <name>`
-warnings. New code does not use the legacy decorator, and a compliance check
-rejects new imports of it.
+`ADK_SUPPRESS_EXPERIMENTAL_FEATURE_WARNINGS=1` to silence those warnings; the
+same variable also silences the registry's `[EXPERIMENTAL] feature <name>`
+warnings, but not its `[WIP] feature <name>` ones. New code does not use the
+legacy decorator or the A2A-only `a2a_experimental` built on it, and a
+compliance check rejects new imports of either.
 
 ## Functions and types
 
@@ -187,18 +191,20 @@ experimental feature you have decided not to take yet.
 *   **An override cannot be cleared.** The public API can set an override to
     `True` or `False`, but not remove it, so a process cannot return to
     environment-driven or default resolution once it has overridden a flag.
-*   **`ADK_ENABLE_X=0` does not disable.** Only `1` and `true` are recognized as
-    set, so a `0` reads as "not set" and resolution falls through to the
-    registry default. Use `ADK_DISABLE_X=1` to actually turn something off.
+*   **`ADK_ENABLE_X=0` does not disable.** Only `1`, `true`, `yes` and `on` are
+    recognized as set, so a `0` reads as "not set" and resolution falls through
+    to the registry default. Use `ADK_DISABLE_X=1` to actually turn something
+    off.
 *   **The flag set is not stable across releases.** Members are added and
     removed as features graduate, and a variable naming a flag that no longer
     exists is ignored, with no warning and no error.
 *   **When a flag is read is feature-specific.** Some units read their flag at
     construction, some on every call. Setting a variable after the relevant
     object exists may have no effect.
-*   **The warning has no per-flag switch.** Silencing the experimental warning
-    means a `warnings` filter, which also hides other `UserWarning`s unless
-    you match on the message.
+*   **The warning has no per-flag switch.**
+    `ADK_SUPPRESS_EXPERIMENTAL_FEATURE_WARNINGS` silences every `[EXPERIMENTAL]`
+    warning at once; to silence one flag, or a `[WIP]` warning, use a `warnings`
+    filter that matches on the message.
 
 ## Related guides
 

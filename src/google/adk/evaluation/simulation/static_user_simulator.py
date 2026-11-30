@@ -15,12 +15,10 @@
 from __future__ import annotations
 
 import logging
-from typing import Optional
 
 from typing_extensions import override
 
 from ...events.event import Event
-from ...utils.feature_decorator import experimental
 from ..eval_case import StaticConversation
 from ..evaluator import Evaluator
 from .user_simulator import BaseUserSimulatorConfig
@@ -31,7 +29,6 @@ from .user_simulator import UserSimulator
 logger = logging.getLogger("google_adk." + __name__)
 
 
-@experimental
 class StaticUserSimulator(UserSimulator):
   """A UserSimulator that returns a static list of user messages."""
 
@@ -74,6 +71,6 @@ class StaticUserSimulator(UserSimulator):
   @override
   def get_simulation_evaluator(
       self,
-  ) -> Optional[Evaluator]:
+  ) -> Evaluator | None:
     """The StaticUserSimulator does not require an evaluator."""
     return None

@@ -34,8 +34,10 @@ from google.adk.skills import load_skill_from_dir as _load_skill_from_dir
 from google.adk.skills import load_skill_from_dir_async as _load_skill_from_dir_async
 from google.adk.skills import load_skill_from_gcs_dir as _load_skill_from_gcs_dir
 from google.adk.skills import load_skill_from_gcs_dir_async as _load_skill_from_gcs_dir_async
+from google.adk.skills import load_skill_from_markdown
 from google.adk.skills import load_skills_from_dir as _load_skills_from_dir
 from google.adk.skills import load_skills_from_dir_async as _load_skills_from_dir_async
+from google.adk.skills import Resources
 from google.adk.skills._utils import _load_skill_from_zip_bytes
 from google.adk.skills._utils import _MAX_ZIP_ENTRIES
 from google.adk.skills._utils import _MAX_ZIP_UNCOMPRESSED_BYTES
@@ -304,6 +306,54 @@ Body
 
   with pytest.raises(ValueError, match="does not match directory"):
     _load_skill_from_dir(skill_dir)
+
+
+def test_load_skill_from_markdown():
+  """SKILL.md text becomes a skill carrying the given resources."""
+  resources = Resources(references={"policy.md": "Open 9 to 5."})
+
+  skill = load_skill_from_markdown(
+      "---\nname: support-hours\ndescription: Check support hours\n---\n"
+      "Read references/policy.md.\n",
+      resources=resources,
+  )
+
+  assert skill.name == "support-hours"
+  assert skill.description == "Check support hours"
+  assert skill.instructions == "Read references/policy.md."
+  assert skill.resources == resources
+
+
+def test_load_skill_from_markdown_without_resources_has_none():
+  """A skill built from text alone has no references, assets or scripts."""
+  skill = load_skill_from_markdown(
+      "---\nname: support-hours\ndescription: Check support hours\n---\nBody"
+  )
+
+  assert skill.resources == Resources()
+
+
+@pytest.mark.parametrize(
+    "markdown, match",
+    [
+        ("name: my-skill\ndescription: A skill\nBody", "must start with YAML"),
+        ("---\nname: my-skill\ndescription: A skill\nBody", "not properly"),
+        ("---\nname: [my-skill\n---\nBody", "Invalid YAML"),
+        ("---\n- my-skill\n---\nBody", "must be a YAML mapping"),
+        ("---\nname: My Skill\ndescription: A skill\n---\nBody", "name must"),
+    ],
+    ids=[
+        "no_frontmatter",
+        "unclosed",
+        "invalid_yaml",
+        "not_a_mapping",
+        "invalid_name",
+    ],
+)
+def test_load_skill_from_markdown_rejects_invalid_skill_md(markdown, match):
+  """Malformed frontmatter, or frontmatter that fails validation, raises."""
+  with pytest.raises(ValueError, match=match):
+    load_skill_from_markdown(markdown)
 
 
 def test_validate_skill_dir_valid(tmp_path):
@@ -714,6 +764,33 @@ def test_list_skills_in_dir_on_error_can_abort(tmp_path):
 
   with pytest.raises(ValueError, match="does not match directory"):
     list_skills_in_dir(_skills_dir_with_one_invalid(tmp_path), on_error=strict)
+
+
+def test_list_skills_in_dir_reports_unreadable_skill_md_to_on_error(tmp_path):
+  """A SKILL.md that cannot be read is reported and other skills are kept."""
+  skills_dir = tmp_path / "skills"
+  for name in ("good", "blocked"):
+    (skills_dir / name).mkdir(parents=True)
+    (skills_dir / name / "SKILL.md").write_text(
+        f"---\nname: {name}\ndescription: desc\n---\nbody"
+    )
+  real_read_text = pathlib.Path.read_text
+
+  def fake_read_text(self, *args, **kwargs):
+    if self.parent.name == "blocked":
+      raise PermissionError(13, "Permission denied", str(self))
+    return real_read_text(self, *args, **kwargs)
+
+  failures = []
+  with mock.patch.object(pathlib.Path, "read_text", fake_read_text):
+    skills = list_skills_in_dir(
+        skills_dir,
+        on_error=lambda skill_id, error: failures.append((skill_id, error)),
+    )
+
+  assert list(skills) == ["good"]
+  assert [skill_id for skill_id, _ in failures] == ["blocked"]
+  assert isinstance(failures[0][1], PermissionError)
 
 
 def test__load_skill_from_zip_bytes():

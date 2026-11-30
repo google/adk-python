@@ -16,6 +16,7 @@
 
 from ._base_classifier import BaseClassifier
 from ._classifier_node import ClassifierNode
+from ._gemini_decisions_classifier import GeminiDecisionsClassifier
 from ._llm_classifier import LlmClassifier
 from ._types import Answer
 from ._types import Binary
@@ -26,6 +27,7 @@ from ._types import ClassifierInput
 from ._types import ClassifierResponse
 from ._types import JSONContent
 from ._types import Question
+from ._types import RefusalAnswer
 from ._types import Score
 from ._types import ScoreAnswer
 
@@ -39,9 +41,11 @@ __all__ = [
     'ClassifierNode',
     'ClassifierInput',
     'ClassifierResponse',
+    'GeminiDecisionsClassifier',
     'JSONContent',
     'LlmClassifier',
     'Question',
+    'RefusalAnswer',
     'Score',
     'ScoreAnswer',
 ]

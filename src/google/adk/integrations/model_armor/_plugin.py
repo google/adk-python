@@ -39,6 +39,7 @@ from google.genai import types
 
 from ... import version
 from ...agents.callback_context import CallbackContext
+from ...models.llm_request import _is_transient_user_content
 from ...models.llm_request import LlmRequest
 from ...models.llm_response import LlmResponse
 from ...plugins.base_plugin import BasePlugin
@@ -256,10 +257,12 @@ class ModelArmorPlugin(BasePlugin):
     return None
 
   async def close(self) -> None:
-    """Closes the client built for the running event loop."""
-    clients = self._clients_on_running_loop()
-    if clients:
-      await clients.pop().transport.close()
+    """Leaves the per-loop clients open, since runners on a loop share them.
+
+    Closing one runner must not tear down a transport that sibling runners on
+    the same loop are still screening through. Each client is released with
+    its event loop.
+    """
 
   def _handle_sanitization_result(
       self,
@@ -369,6 +372,8 @@ def _latest_user_text_content(
     return None
   for content in reversed(llm_request.contents):
     if content.role != 'user':
+      continue
+    if _is_transient_user_content(llm_request, content):
       continue
     if _content_text(content):
       return content

@@ -16,11 +16,9 @@ from __future__ import annotations
 
 import logging
 from typing import ClassVar
-from typing import Optional
 
 from typing_extensions import override
 
-from ..utils.feature_decorator import experimental
 from .eval_case import Invocation
 from .eval_metrics import EvalMetric
 from .eval_metrics import RubricsBasedCriterion
@@ -131,7 +129,6 @@ IMPORTANT: Make sure for each of the property listed, follow the example steps a
 """
 
 
-@experimental
 class RubricBasedToolUseV1Evaluator(RubricBasedEvaluator):
   """An Evaluator for rubric based assessment of the agent's usage of Tools.
 
@@ -174,7 +171,7 @@ class RubricBasedToolUseV1Evaluator(RubricBasedEvaluator):
   def format_auto_rater_prompt(
       self,
       actual_invocation: Invocation,
-      _: Optional[Invocation],
+      _: Invocation | None,
   ) -> str:
     """Returns the autorater prompt."""
     self.create_effective_rubrics_list(actual_invocation.rubrics)
