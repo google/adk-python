@@ -1710,8 +1710,12 @@ async def test_perform_inference_num_runs_user_reference_into_pinned_session(
       )
   ]
 
+  assert len(results) == 2
   assert all(r.status == InferenceStatus.SUCCESS for r in results)
-  for session_id in {r.session_id for r in results}:
+  run_session_ids = {r.session_id for r in results}
+  assert len(run_session_ids) == 2
+  assert "fixed" not in run_session_ids
+  for session_id in run_session_ids:
     copied = await artifact_service.load_artifact(
         app_name="test_app",
         user_id="u",
