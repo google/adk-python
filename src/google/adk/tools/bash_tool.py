@@ -174,6 +174,14 @@ def _kill_process_group(process: asyncio.subprocess.Process) -> None:
     process.kill()
 
 
+async def _read_output(
+    stream: Optional[asyncio.StreamReader], output: bytearray
+) -> None:
+  if stream is not None:
+    while chunk := await stream.read(65536):
+      output.extend(chunk)
+
+
 class ExecuteBashTool(BaseTool):
   """Tool to execute a validated bash command within a workspace directory."""
 
@@ -250,8 +258,8 @@ class ExecuteBashTool(BaseTool):
     if os.name != "posix":
       return {"error": "ExecuteBashTool is only supported on POSIX systems."}
 
-    stdout = None
-    stderr = None
+    stdout = bytearray()
+    stderr = bytearray()
     try:
       process = await asyncio.create_subprocess_exec(
           *shlex.split(command),
@@ -262,9 +270,14 @@ class ExecuteBashTool(BaseTool):
           preexec_fn=lambda: _set_resource_limits(self._policy),
       )
 
-      communication = asyncio.create_task(process.communicate())
+      # Keep captured chunks available if the readers must be cancelled.
+      communication = asyncio.gather(
+          _read_output(process.stdout, stdout),
+          _read_output(process.stderr, stderr),
+          process.wait(),
+      )
       try:
-        stdout, stderr = await asyncio.wait_for(
+        await asyncio.wait_for(
             asyncio.shield(communication), timeout=self._policy.timeout_seconds
         )
       except asyncio.TimeoutError:
@@ -284,7 +297,7 @@ class ExecuteBashTool(BaseTool):
         ):
           await asyncio.sleep(0.01)
         try:
-          stdout, stderr = await asyncio.wait_for(
+          await asyncio.wait_for(
               asyncio.shield(communication), _OUTPUT_DRAIN_GRACE_SECONDS
           )
         except asyncio.TimeoutError:
@@ -292,11 +305,13 @@ class ExecuteBashTool(BaseTool):
           # subprocess transport closes our pipe ends and feeds EOF to the
           # existing readers, preserving bytes consumed before the timeout.
           # asyncio.Process has no public transport-close API.
-          transport = getattr(process, "_transport")
-          transport.close()
-          stdout, stderr = await asyncio.wait_for(
-              communication, _OUTPUT_DRAIN_GRACE_SECONDS
-          )
+          transport = getattr(process, "_transport", None)
+          if transport is not None:
+            transport.close()
+          try:
+            await asyncio.wait_for(communication, _OUTPUT_DRAIN_GRACE_SECONDS)
+          except asyncio.TimeoutError:
+            pass
         return {
             "error": (
                 f"Command timed out after {self._policy.timeout_seconds}"
@@ -312,11 +327,17 @@ class ExecuteBashTool(BaseTool):
                 if stderr
                 else "<no stderr captured>"
             ),
-            "returncode": process.returncode,
+            "returncode": (
+                process.returncode
+                if process.returncode is not None
+                else -signal.SIGKILL
+            ),
         }
       finally:
         if not communication.done():
-          getattr(process, "_transport").close()
+          transport = getattr(process, "_transport", None)
+          if transport is not None:
+            transport.close()
           communication.cancel()
           await asyncio.gather(communication, return_exceptions=True)
         try:

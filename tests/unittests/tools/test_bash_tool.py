@@ -15,10 +15,11 @@
 import asyncio
 import logging
 import os
+from pathlib import Path
 import shlex
 import signal
 import sys
-import time
+from typing import Any
 from unittest import mock
 
 import pytest
@@ -296,6 +297,50 @@ class TestExecuteBashTool:
     assert result["returncode"] == 42
 
   @pytest.mark.asyncio
+  async def test_timeout(
+      self,
+      workspace: Path,
+      tool_context_confirmed: tool_context.ToolContext,
+      monkeypatch: pytest.MonkeyPatch,
+  ) -> None:
+    """A stalled drain still reports the timeout and bytes already read."""
+    policy = bash_tool.BashToolPolicy(timeout_seconds=0)
+    tool = bash_tool.ExecuteBashTool(workspace=workspace, policy=policy)
+    mock_process = mock.create_autospec(
+        asyncio.subprocess.Process, instance=True
+    )
+    mock_process.pid = 12345
+    mock_process.returncode = None
+    mock_process.stdout = asyncio.StreamReader()
+    mock_process.stdout.feed_data(b"partial stdout")
+    mock_process.stderr = asyncio.StreamReader()
+    mock_process.stderr.feed_data(b"partial stderr")
+    monkeypatch.setattr(bash_tool, "_PROCESS_EXIT_GRACE_SECONDS", 0)
+    monkeypatch.setattr(bash_tool, "_OUTPUT_DRAIN_GRACE_SECONDS", 0.01)
+
+    with (
+        mock.patch.object(
+            asyncio,
+            "create_subprocess_exec",
+            autospec=True,
+            return_value=mock_process,
+        ),
+        mock.patch("os.killpg") as mock_killpg,
+    ):
+      result = await tool.run_async(
+          args={"command": "python scripts/do_thing.py"},
+          tool_context=tool_context_confirmed,
+      )
+
+    mock_killpg.assert_called_with(12345, signal.SIGKILL)
+    assert result == {
+        "error": "Command timed out after 0 seconds.",
+        "stdout": "partial stdout",
+        "stderr": "partial stderr",
+        "returncode": -signal.SIGKILL,
+    }
+
+  @pytest.mark.asyncio
   async def test_cwd_is_workspace(self, workspace, tool_context_confirmed):
     tool = bash_tool.ExecuteBashTool(workspace=workspace)
     result = await tool.run_async(
@@ -335,7 +380,8 @@ class TestExecuteBashTool:
     tool = bash_tool.ExecuteBashTool(workspace=workspace, policy=policy)
     mock_process = mock.AsyncMock()
     mock_process.pid = None  # Ensure finally block doesn't try to kill it
-    mock_process.communicate.return_value = (b"", b"")
+    mock_process.stdout = None
+    mock_process.stderr = None
     mock_exec = mock.AsyncMock(return_value=mock_process)
 
     with mock.patch("asyncio.create_subprocess_exec", mock_exec):
@@ -380,37 +426,76 @@ class TestExecuteBashTool:
 @pytest.mark.parametrize("escaped_child", [False, True])
 @pytest.mark.asyncio
 async def test_real_timeout_preserves_output(
-    workspace, tool_context_confirmed, escaped_child
-):
+    workspace: Path,
+    tool_context_confirmed: tool_context.ToolContext,
+    escaped_child: bool,
+) -> None:
   """Timeouts return promptly even when an escaped child holds both pipes."""
   pid_file = workspace / "child.pid"
+  ready_file = workspace / "ready"
   script = (
-      "import subprocess, time, pathlib; child = subprocess.Popen(['sleep',"
-      f" '30'], start_new_session={escaped_child});"
+      "import pathlib, subprocess, sys, time;"
+      " child = subprocess.Popen(['sleep', '30'],"
+      f" start_new_session={escaped_child});"
       f" pathlib.Path({str(pid_file)!r}).write_text(str(child.pid));"
-      " print('before timeout', flush=True); import sys; print('stderr before"
-      " timeout', file=sys.stderr, flush=True); time.sleep(30)"
+      " print('before timeout', flush=True);"
+      " print('stderr before timeout', file=sys.stderr, flush=True);"
+      f" pathlib.Path({str(ready_file)!r}).touch();"
+      " time.sleep(30)"
   )
+  create_subprocess_exec = asyncio.create_subprocess_exec
+  loop = asyncio.get_running_loop()
+  ready_at = 0.0
+
+  async def launch_and_wait_until_ready(
+      *args: Any, **kwargs: Any
+  ) -> asyncio.subprocess.Process:
+    nonlocal ready_at
+    process = await create_subprocess_exec(*args, **kwargs)
+
+    async def wait_until_ready() -> None:
+      while not await asyncio.to_thread(ready_file.exists):
+        await asyncio.sleep(0.01)
+
+    try:
+      await asyncio.wait_for(wait_until_ready(), timeout=10)
+    except (asyncio.TimeoutError, asyncio.CancelledError):
+      try:
+        os.killpg(process.pid, signal.SIGKILL)
+      except ProcessLookupError:
+        pass
+      transport = getattr(process, "_transport", None)
+      if transport is not None:
+        transport.close()
+      await process.wait()
+      raise
+    ready_at = loop.time()
+    return process
+
   tool = bash_tool.ExecuteBashTool(
       workspace=workspace, policy=bash_tool.BashToolPolicy(timeout_seconds=1)
   )
-  started = time.monotonic()
   try:
-    result = await asyncio.wait_for(
-        tool.run_async(
-            args={"command": shlex.join([sys.executable, "-c", script])},
-            tool_context=tool_context_confirmed,
-        ),
-        timeout=6,
-    )
-    assert time.monotonic() - started < 6
+    with mock.patch(
+        "asyncio.create_subprocess_exec", launch_and_wait_until_ready
+    ):
+      result = await asyncio.wait_for(
+          tool.run_async(
+              args={"command": shlex.join([sys.executable, "-c", script])},
+              tool_context=tool_context_confirmed,
+          ),
+          timeout=16,
+      )
+    assert loop.time() - ready_at < 6
     assert result["error"] == "Command timed out after 1 seconds."
     assert "before timeout" in result["stdout"]
     assert "stderr before timeout" in result["stderr"]
     assert result["returncode"] == -signal.SIGKILL
   finally:
-    if pid_file.exists():
+    if escaped_child:
       try:
-        os.kill(int(pid_file.read_text()), signal.SIGKILL)
-      except ProcessLookupError:
+        pid = int(await asyncio.to_thread(pid_file.read_text))
+        if pid > 0 and os.getpgid(pid) == pid:
+          os.kill(pid, signal.SIGKILL)
+      except (FileNotFoundError, ValueError, ProcessLookupError):
         pass
