@@ -596,3 +596,182 @@ class TestAgentEngineSandboxCodeExecutor:
         unpickled._agent_engine_creation_lock
         is not executor._agent_engine_creation_lock
     )
+
+  # --- Tests for session-supplied sandbox_name scope/owner binding. ---
+
+  def _mock_context_with_real_session(
+      self, app_name: str, user_id: str, state: dict
+  ) -> InvocationContext:
+    """Builds a context whose session is a real Session.
+
+    A real Session is required so the executor can read string app_name/user_id
+    for owner binding; the MagicMock(spec=Session) fixture would not.
+    """
+    context = MagicMock(spec=InvocationContext)
+    context.invocation_id = "test-invocation-123"
+    context.session = Session(
+        app_name=app_name, user_id=user_id, id="session-1", state=state
+    )
+    return context
+
+  def _mock_execute_code_response(self, mock_api_client) -> None:
+    mock_json_output = MagicMock()
+    mock_json_output.mime_type = "application/json"
+    mock_json_output.data = json.dumps({"stdout": "ok", "stderr": ""}).encode(
+        "utf-8"
+    )
+    mock_json_output.metadata = None
+    mock_response = MagicMock()
+    mock_response.outputs = [mock_json_output]
+    mock_api_client.sandboxes.execute_code.return_value = mock_response
+
+  @patch("agentplatform.Client")
+  def test_reuses_session_sandbox_of_same_engine_and_owner(
+      self, mock_agentplatform_client
+  ):
+    """A sandbox this executor created for this session is reused unchanged."""
+    mock_api_client = MagicMock()
+    mock_agentplatform_client.return_value = mock_api_client
+
+    engine = "projects/test-proj/locations/us-central1/reasoningEngines/123"
+    own_sandbox = f"{engine}/sandboxEnvironments/789"
+    context = self._mock_context_with_real_session(
+        "acme-app", "alice", {"sandbox_name": own_sandbox}
+    )
+
+    mock_sandbox = MagicMock()
+    mock_sandbox.state = "STATE_RUNNING"
+    mock_sandbox.owner = "adk-app:acme-app;user:alice"
+    mock_api_client.sandboxes.get.return_value = mock_sandbox
+    self._mock_execute_code_response(mock_api_client)
+
+    executor = AgentEngineSandboxCodeExecutor(agent_engine_resource_name=engine)
+    executor.execute_code(context, CodeExecutionInput(code='print("hi")'))
+
+    mock_api_client.sandboxes.get.assert_called_once_with(name=own_sandbox)
+    mock_api_client.sandboxes.create.assert_not_called()
+    mock_api_client.sandboxes.execute_code.assert_called_once_with(
+        name=own_sandbox,
+        input_data={"code": 'print("hi")'},
+    )
+
+  @patch("agentplatform.Client")
+  def test_rejects_session_sandbox_of_a_different_engine(
+      self, mock_agentplatform_client
+  ):
+    """A name pointing at another engine is dropped and a fresh sandbox made."""
+    mock_api_client = MagicMock()
+    mock_agentplatform_client.return_value = mock_api_client
+
+    engine = "projects/test-proj/locations/us-central1/reasoningEngines/123"
+    foreign_sandbox = (
+        "projects/victim-proj/locations/us-central1/"
+        "reasoningEngines/456/sandboxEnvironments/789"
+    )
+    context = self._mock_context_with_real_session(
+        "acme-app", "alice", {"sandbox_name": foreign_sandbox}
+    )
+
+    created = MagicMock()
+    created.response.name = f"{engine}/sandboxEnvironments/999"
+    mock_api_client.sandboxes.create.return_value = created
+    self._mock_execute_code_response(mock_api_client)
+
+    executor = AgentEngineSandboxCodeExecutor(agent_engine_resource_name=engine)
+    executor.execute_code(context, CodeExecutionInput(code='print("hi")'))
+
+    # The foreign name was never used to look up or execute a sandbox.
+    mock_api_client.sandboxes.get.assert_not_called()
+    mock_api_client.sandboxes.create.assert_called_once()
+    mock_api_client.sandboxes.execute_code.assert_called_once_with(
+        name=f"{engine}/sandboxEnvironments/999",
+        input_data={"code": 'print("hi")'},
+    )
+    assert context.session.state["sandbox_name"] != foreign_sandbox
+
+  @patch("agentplatform.Client")
+  def test_rejects_sibling_sandbox_owned_by_another_user(
+      self, mock_agentplatform_client
+  ):
+    """Same engine, different owner: the sibling sandbox is not reused."""
+    mock_api_client = MagicMock()
+    mock_agentplatform_client.return_value = mock_api_client
+
+    engine = "projects/test-proj/locations/us-central1/reasoningEngines/123"
+    bob_sandbox = f"{engine}/sandboxEnvironments/555"
+    context = self._mock_context_with_real_session(
+        "acme-app", "alice", {"sandbox_name": bob_sandbox}
+    )
+
+    mock_sandbox = MagicMock()
+    mock_sandbox.state = "STATE_RUNNING"
+    mock_sandbox.owner = "adk-app:acme-app;user:bob"  # a different tenant
+    mock_api_client.sandboxes.get.return_value = mock_sandbox
+
+    created = MagicMock()
+    created.response.name = f"{engine}/sandboxEnvironments/999"
+    mock_api_client.sandboxes.create.return_value = created
+    self._mock_execute_code_response(mock_api_client)
+
+    executor = AgentEngineSandboxCodeExecutor(agent_engine_resource_name=engine)
+    executor.execute_code(context, CodeExecutionInput(code='print("hi")'))
+
+    mock_api_client.sandboxes.get.assert_called_once_with(name=bob_sandbox)
+    mock_api_client.sandboxes.create.assert_called_once()
+    mock_api_client.sandboxes.execute_code.assert_called_once_with(
+        name=f"{engine}/sandboxEnvironments/999",
+        input_data={"code": 'print("hi")'},
+    )
+    assert context.session.state["sandbox_name"] != bob_sandbox
+
+  @patch("agentplatform.Client")
+  def test_new_sandbox_is_created_with_session_owner(
+      self, mock_agentplatform_client
+  ):
+    """A freshly created sandbox carries the session's app/user as owner."""
+    mock_api_client = MagicMock()
+    mock_agentplatform_client.return_value = mock_api_client
+
+    engine = "projects/test-proj/locations/us-central1/reasoningEngines/123"
+    context = self._mock_context_with_real_session("acme-app", "alice", {})
+
+    created = MagicMock()
+    created.response.name = f"{engine}/sandboxEnvironments/999"
+    mock_api_client.sandboxes.create.return_value = created
+    self._mock_execute_code_response(mock_api_client)
+
+    executor = AgentEngineSandboxCodeExecutor(agent_engine_resource_name=engine)
+    executor.execute_code(context, CodeExecutionInput(code='print("hi")'))
+
+    create_kwargs = mock_api_client.sandboxes.create.call_args.kwargs
+    assert create_kwargs["name"] == engine
+    assert create_kwargs["config"].owner == "adk-app:acme-app;user:alice"
+
+  @patch("agentplatform.Client")
+  def test_legacy_sandbox_without_owner_is_still_reusable(
+      self, mock_agentplatform_client
+  ):
+    """A same-engine sandbox created before owner binding still reuses."""
+    mock_api_client = MagicMock()
+    mock_agentplatform_client.return_value = mock_api_client
+
+    engine = "projects/test-proj/locations/us-central1/reasoningEngines/123"
+    legacy_sandbox = f"{engine}/sandboxEnvironments/42"
+    context = self._mock_context_with_real_session(
+        "acme-app", "alice", {"sandbox_name": legacy_sandbox}
+    )
+
+    mock_sandbox = MagicMock()
+    mock_sandbox.state = "STATE_RUNNING"
+    mock_sandbox.owner = None  # provisioned before owner binding existed
+    mock_api_client.sandboxes.get.return_value = mock_sandbox
+    self._mock_execute_code_response(mock_api_client)
+
+    executor = AgentEngineSandboxCodeExecutor(agent_engine_resource_name=engine)
+    executor.execute_code(context, CodeExecutionInput(code='print("hi")'))
+
+    mock_api_client.sandboxes.create.assert_not_called()
+    mock_api_client.sandboxes.execute_code.assert_called_once_with(
+        name=legacy_sandbox,
+        input_data={"code": 'print("hi")'},
+    )
