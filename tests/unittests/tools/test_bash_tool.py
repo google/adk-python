@@ -14,8 +14,11 @@
 
 import asyncio
 import logging
+import os
+import shlex
 import signal
 import sys
+import time
 from unittest import mock
 
 import pytest
@@ -293,32 +296,6 @@ class TestExecuteBashTool:
     assert result["returncode"] == 42
 
   @pytest.mark.asyncio
-  async def test_timeout(self, workspace, tool_context_confirmed):
-    tool = bash_tool.ExecuteBashTool(workspace=workspace)
-    mock_process = mock.AsyncMock()
-    mock_process.pid = 12345
-    mock_process.communicate.return_value = (b"", b"")
-    with (
-        mock.patch.object(
-            asyncio,
-            "create_subprocess_exec",
-            autospec=True,
-            return_value=mock_process,
-        ),
-        mock.patch.object(
-            asyncio, "wait_for", autospec=True, side_effect=asyncio.TimeoutError
-        ),
-        mock.patch("os.killpg") as mock_killpg,
-    ):
-      result = await tool.run_async(
-          args={"command": "python scripts/do_thing.py"},
-          tool_context=tool_context_confirmed,
-      )
-      mock_killpg.assert_called_with(12345, signal.SIGKILL)
-    assert "error" in result
-    assert "timed out" in result["error"].lower()
-
-  @pytest.mark.asyncio
   async def test_cwd_is_workspace(self, workspace, tool_context_confirmed):
     tool = bash_tool.ExecuteBashTool(workspace=workspace)
     result = await tool.run_async(
@@ -397,3 +374,43 @@ class TestExecuteBashTool:
 
     assert result["returncode"] != 0
     assert (workspace / "out.bin").stat().st_size == 0
+
+
+@pytest.mark.skipif(os.name != "posix", reason="requires POSIX process groups")
+@pytest.mark.parametrize("escaped_child", [False, True])
+@pytest.mark.asyncio
+async def test_real_timeout_preserves_output(
+    workspace, tool_context_confirmed, escaped_child
+):
+  """Timeouts return promptly even when an escaped child holds both pipes."""
+  pid_file = workspace / "child.pid"
+  script = (
+      "import subprocess, time, pathlib; child = subprocess.Popen(['sleep',"
+      f" '30'], start_new_session={escaped_child});"
+      f" pathlib.Path({str(pid_file)!r}).write_text(str(child.pid));"
+      " print('before timeout', flush=True); import sys; print('stderr before"
+      " timeout', file=sys.stderr, flush=True); time.sleep(30)"
+  )
+  tool = bash_tool.ExecuteBashTool(
+      workspace=workspace, policy=bash_tool.BashToolPolicy(timeout_seconds=1)
+  )
+  started = time.monotonic()
+  try:
+    result = await asyncio.wait_for(
+        tool.run_async(
+            args={"command": shlex.join([sys.executable, "-c", script])},
+            tool_context=tool_context_confirmed,
+        ),
+        timeout=6,
+    )
+    assert time.monotonic() - started < 6
+    assert result["error"] == "Command timed out after 1 seconds."
+    assert "before timeout" in result["stdout"]
+    assert "stderr before timeout" in result["stderr"]
+    assert result["returncode"] == -signal.SIGKILL
+  finally:
+    if pid_file.exists():
+      try:
+        os.kill(int(pid_file.read_text()), signal.SIGKILL)
+      except ProcessLookupError:
+        pass
