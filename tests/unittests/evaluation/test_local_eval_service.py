@@ -28,6 +28,8 @@ from google.adk.agents.base_agent import BaseAgent
 from google.adk.agents.invocation_context import InvocationContext
 from google.adk.agents.llm_agent import LlmAgent
 from google.adk.apps.app import App
+from google.adk.artifacts import artifact_util
+from google.adk.errors.input_validation_error import InputValidationError
 from google.adk.errors.not_found_error import NotFoundError
 from google.adk.evaluation import local_eval_service
 from google.adk.evaluation import metric_evaluator_registry
@@ -1633,6 +1635,98 @@ async def test_perform_inference_num_runs_copies_pinned_session_artifacts(
   assert await artifact_service.list_versions(
       app_name="test_app", user_id="u", filename="user:profile.txt"
   ) == [0]
+
+
+@pytest.mark.asyncio
+async def test_perform_inference_num_runs_user_reference_into_pinned_session(
+    eval_service, mocker
+):
+  """A `user:` reference into the pinned session is not resolved in a fresh run.
+
+  Session-scoped references must stay within their session, so a shared
+  `user:` artifact pointing into the pinned session cannot be loaded from
+  each run's fresh session. The file it points to is copied and stays
+  loadable by name.
+  """
+  eval_case = EvalCase(
+      eval_id="case1",
+      conversation=[],
+      session_input=SessionInput(
+          app_name="test_app", user_id="u", session_id="fixed"
+      ),
+  )
+  eval_service._eval_sets_manager.get_eval_set.return_value = EvalSet(
+      eval_set_id="es1", eval_cases=[eval_case]
+  )
+  artifact_service = eval_service._artifact_service
+  await artifact_service.save_artifact(
+      app_name="test_app",
+      user_id="u",
+      session_id="fixed",
+      filename="doc.txt",
+      artifact=genai_types.Part(text="hello"),
+  )
+  await artifact_service.save_artifact(
+      app_name="test_app",
+      user_id="u",
+      session_id="fixed",
+      filename="user:doc_alias",
+      artifact=genai_types.Part(
+          file_data=genai_types.FileData(
+              file_uri=artifact_util.get_artifact_uri(
+                  app_name="test_app",
+                  user_id="u",
+                  filename="doc.txt",
+                  version=0,
+                  session_id="fixed",
+              )
+          )
+      ),
+  )
+
+  mock_user_sim = mocker.MagicMock()
+  mock_user_sim.get_next_user_message = mocker.AsyncMock(
+      return_value=NextUserMessage(
+          status=UserSimulatorStatus.STOP_SIGNAL_DETECTED
+      )
+  )
+  eval_service._user_simulator_provider.provide = mocker.MagicMock(
+      return_value=mock_user_sim
+  )
+  mock_runner = mocker.patch(
+      "google.adk.evaluation.evaluation_generator.Runner"
+  ).return_value
+  mock_runner.__aenter__ = mocker.AsyncMock(return_value=mock_runner)
+  mock_runner.__aexit__ = mocker.AsyncMock(return_value=None)
+
+  results = [
+      result
+      async for result in eval_service.perform_inference(
+          inference_request=InferenceRequest(
+              app_name="test_app",
+              eval_set_id="es1",
+              inference_config=InferenceConfig(parallelism=1, num_runs=2),
+          )
+      )
+  ]
+
+  assert all(r.status == InferenceStatus.SUCCESS for r in results)
+  for session_id in {r.session_id for r in results}:
+    copied = await artifact_service.load_artifact(
+        app_name="test_app",
+        user_id="u",
+        session_id=session_id,
+        filename="doc.txt",
+    )
+    assert copied is not None
+    assert copied.text == "hello"
+    with pytest.raises(InputValidationError):
+      await artifact_service.load_artifact(
+          app_name="test_app",
+          user_id="u",
+          session_id=session_id,
+          filename="user:doc_alias",
+      )
 
 
 @pytest.mark.asyncio

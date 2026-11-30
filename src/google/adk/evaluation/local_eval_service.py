@@ -132,7 +132,9 @@ async def _copy_session_artifacts(
   before the eval. When each run gets a fresh session instead, copying them
   keeps them loadable. Every version is copied, oldest first, so version
   numbers match. `user:` artifacts are shared by the user's sessions and are
-  not copied.
+  not copied. A `user:` artifact that is an `artifact://` reference into the
+  pinned session cannot be loaded from a run's fresh session, because a
+  session-scoped reference must stay within its own session.
 
   Args:
     artifact_service: The artifact service the eval runs use.
