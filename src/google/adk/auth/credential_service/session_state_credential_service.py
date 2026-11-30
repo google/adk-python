@@ -15,7 +15,6 @@
 from __future__ import annotations
 
 import logging
-from typing import Optional
 
 from typing_extensions import override
 
@@ -46,7 +45,7 @@ class SessionStateCredentialService(BaseCredentialService):
       self,
       auth_config: AuthConfig,
       callback_context: CallbackContext,
-  ) -> Optional[AuthCredential]:
+  ) -> AuthCredential | None:
     """
     Loads the credential by auth config and current callback context from the
     backend credential store.
@@ -60,7 +59,7 @@ class SessionStateCredentialService(BaseCredentialService):
         trying to load the credential.
 
     Returns:
-        Optional[AuthCredential]: the credential saved in the store.
+        AuthCredential | None: the credential saved in the store.
 
     """
     stored = callback_context.state.get(auth_config.credential_key)
