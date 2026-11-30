@@ -14,7 +14,6 @@
 
 """Tests for toolset authentication functionality."""
 
-from typing import Optional
 from unittest.mock import AsyncMock
 from unittest.mock import MagicMock
 from unittest.mock import Mock
@@ -45,14 +44,14 @@ class MockToolset(BaseToolset):
 
   def __init__(
       self,
-      auth_config: Optional[AuthConfig] = None,
-      tools: Optional[list[BaseTool]] = None,
+      auth_config: AuthConfig | None = None,
+      tools: list[BaseTool] | None = None,
   ):
     super().__init__()
     self._auth_config = auth_config
     self._tools = tools or []
 
-  def get_auth_config(self) -> Optional[AuthConfig]:
+  def get_auth_config(self) -> AuthConfig | None:
     return self._auth_config
 
   async def get_tools(self, readonly_context=None) -> list[BaseTool]:
