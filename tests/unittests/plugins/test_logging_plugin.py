@@ -18,7 +18,6 @@ from __future__ import annotations
 
 import logging
 from typing import Any
-from typing import Optional
 from unittest.mock import Mock
 
 from google.adk.agents.callback_context import CallbackContext
@@ -68,7 +67,7 @@ def _tool(name: str) -> BaseTool:
 
 
 def _node_event(
-    *, message_as_output: Optional[bool] = None, **fields: Any
+    *, message_as_output: bool | None = None, **fields: Any
 ) -> Event:
   """Returns an event of the workflow node at path ``wf@1/step@2``."""
   return Event(
