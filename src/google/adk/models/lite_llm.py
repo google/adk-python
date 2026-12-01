@@ -982,7 +982,7 @@ def _convert_reasoning_value_to_parts(reasoning_value: Any) -> list[types.Part]:
         if block_type == "redacted":
           continue
         if block_type == "thinking":
-          thinking_text = block.get("thinking", "")
+          thinking_text = block.get("thinking") or ""
           signature = block.get("signature")
           # Anthropic streams a signature in a final chunk with empty text.
           # Preserve signature-only blocks so the signature survives aggregation.
@@ -1028,7 +1028,11 @@ def _aggregate_streaming_thought_parts(
     if part.thought_signature:
       aggregated.append(
           types.Part(
-              text="".join(current_texts),
+              text=(
+                  "".join(current_texts)
+                  if current_texts or part.text is not None
+                  else None
+              ),
               thought=True,
               thought_signature=part.thought_signature,
           )
@@ -1895,11 +1899,12 @@ async def _content_to_message_param(
     # Streaming splits one Anthropic thinking block across many deltas:
     # text-only chunks followed by a signature-only chunk at block_stop.
     # Aggregate them back into one thinking block for outbound.
+    aggregated_parts: list[types.Part] | None = None
     if model and _is_anthropic_model(model) and reasoning_parts:
       aggregated_parts = _aggregate_streaming_thought_parts(reasoning_parts)
       thinking_blocks: list[_ThinkingBlock] = []
       for part in aggregated_parts:
-        if part.text and part.thought_signature:
+        if part.text is not None and part.thought_signature:
           signature: str | bytes = part.thought_signature
           if isinstance(signature, bytes):
             signature = base64.b64encode(signature).decode("utf-8")
@@ -1925,9 +1930,11 @@ async def _content_to_message_param(
     # multi-turn conversations. On multi-model platforms (bedrock, vertex_ai)
     # this must only apply to actual Claude models, not Gemini/Llama/etc.
     if reasoning_parts and _is_anthropic_route(provider, model):
+      if aggregated_parts is None:
+        aggregated_parts = _aggregate_streaming_thought_parts(reasoning_parts)
       content_list: list[_AssistantContentObject] = []
-      for part in reasoning_parts:
-        if part.text:
+      for part in aggregated_parts:
+        if part.text is not None and (part.text or part.thought_signature):
           block = _ThinkingBlock(type="thinking", thinking=part.text)
           if part.thought_signature:
             block_sig: str | bytes = part.thought_signature
