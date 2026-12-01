@@ -772,6 +772,23 @@ class InvocationContext(BaseModel):
       results = [e for e in results if _is_branch_match(e)]
     return results
 
+  def _is_waiting_on_long_running_call(self) -> bool:
+    """Returns whether this branch is still paused on a long-running call.
+
+    The branch is paused while a pausing function call is among its last two
+    events (the second may be the tool's own immediate response). User events
+    without content, appended by resumes that only carry a state_delta, answer
+    no call, so they are skipped.
+    """
+    events = [
+        event
+        for event in self._get_events(
+            current_invocation=True, current_branch=True
+        )
+        if event.author != "user" or (event.content and event.content.parts)
+    ]
+    return any(self.should_pause_invocation(event) for event in events[-2:])
+
   def should_pause_invocation(self, event: Event) -> bool:
     """Returns whether to pause the invocation right after this event.
 

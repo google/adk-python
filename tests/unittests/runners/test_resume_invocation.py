@@ -498,13 +498,18 @@ async def test_resumable_parallel_agent_escalation_short_circuits_persisted_run(
   )
 
 
-def _build_paused_child_app(root_kind: str) -> tuple[App, LlmAgent]:
-  """Builds an app whose LlmAgent `child` pauses on a long-running tool."""
+def _build_paused_child_app(
+    root_kind: str, num_calls: int = 1
+) -> tuple[App, LlmAgent]:
+  """Builds an app whose LlmAgent `child` pauses on long-running tool calls."""
   child = LlmAgent(
       name="child",
       model=testing_utils.MockModel.create(
           responses=[
-              Part.from_function_call(name="test_tool", args={}),
+              [
+                  Part.from_function_call(name="test_tool", args={})
+                  for _ in range(num_calls)
+              ],
               "child response after resume",
           ]
       ),
@@ -529,13 +534,13 @@ def _build_paused_child_app(root_kind: str) -> tuple[App, LlmAgent]:
 
 
 async def _pause_child(
-    runner: testing_utils.InMemoryRunner,
-) -> tuple[str, str]:
-  """Runs a first turn and returns (invocation_id, paused function_call_id)."""
+    runner: testing_utils.InMemoryRunner, num_calls: int = 1
+) -> tuple[str, list[str]]:
+  """Runs a first turn and returns (invocation_id, paused function_call_ids)."""
   events = await runner.run_async("test user query")
   function_calls = [fc for event in events for fc in event.get_function_calls()]
-  assert [fc.name for fc in function_calls] == ["test_tool"]
-  return events[0].invocation_id, function_calls[0].id
+  assert [fc.name for fc in function_calls] == ["test_tool"] * num_calls
+  return events[0].invocation_id, [fc.id for fc in function_calls]
 
 
 async def _resume(
@@ -557,7 +562,7 @@ async def _resume(
   ]
 
 
-def _function_response(function_call_id: str) -> types.Content:
+def _function_response(*function_call_ids: str) -> types.Content:
   return types.Content(
       role="user",
       parts=[
@@ -568,6 +573,7 @@ def _function_response(function_call_id: str) -> types.Content:
                   response={"result": "done"},
               )
           )
+          for function_call_id in function_call_ids
       ],
   )
 
@@ -584,42 +590,86 @@ def _texts(events: list[Event]) -> list[str]:
 
 _ROOT_KINDS = ["llm", "sequential", "parallel", "loop"]
 
+# Resumes that answer none of the paused calls.
+_UNANSWERED_RESUMES = {
+    "state_delta": [{"state_delta": {"k": "v"}}],
+    "state_delta_twice": [
+        {"state_delta": {"k": "v1"}},
+        {"state_delta": {"k": "v"}},
+    ],
+    "no_input": [{}],
+    "text": [{
+        "new_message": types.Content(
+            role="user", parts=[Part(text="still there?")]
+        )
+    }],
+}
+
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("resume_kind", list(_UNANSWERED_RESUMES))
 @pytest.mark.parametrize("root_kind", _ROOT_KINDS)
-async def test_state_delta_only_resume_of_paused_child_applies_delta(
-    root_kind: str,
+async def test_unanswered_resume_keeps_paused_child_resumable(
+    root_kind: str, resume_kind: str
 ):
-  """A delta-only resume must not mistake its content-less event for a response."""
+  """A resume that answers no call keeps the child paused for a later answer."""
   app, child = _build_paused_child_app(root_kind)
   runner = testing_utils.InMemoryRunner(app=app)
-  invocation_id, _ = await _pause_child(runner)
+  invocation_id, function_call_ids = await _pause_child(runner)
 
-  events = await _resume(runner, invocation_id, state_delta={"k": "v"})
+  for resume_kwargs in _UNANSWERED_RESUMES[resume_kind]:
+    events = await _resume(runner, invocation_id, **resume_kwargs)
 
-  assert runner.session.state["k"] == "v"
-  # Nothing answered the paused call, so the child must not call the model.
-  assert child.model.response_index == 0
-  assert not _texts(events)
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("root_kind", ["llm", "parallel"])
-async def test_function_response_resume_after_state_delta_only_resume(
-    root_kind: str,
-):
-  """The paused child still completes once the function response arrives."""
-  app, _ = _build_paused_child_app(root_kind)
-  runner = testing_utils.InMemoryRunner(app=app)
-  invocation_id, function_call_id = await _pause_child(runner)
-  await _resume(runner, invocation_id, state_delta={"k": "v"})
+    # Nothing answered the paused call, so the child must not call the model,
+    # and no agent may end the paused invocation.
+    assert child.model.response_index == 0
+    assert not _texts(events)
+    assert not any(event.actions.end_of_agent for event in events)
+  if resume_kind.startswith("state_delta"):
+    assert runner.session.state["k"] == "v"
 
   events = await _resume(
-      runner, invocation_id, new_message=_function_response(function_call_id)
+      runner, invocation_id, new_message=_function_response(*function_call_ids)
   )
 
   assert _texts(events) == ["child response after resume"]
-  assert runner.session.state["k"] == "v"
+
+
+async def _answer_calls_one_by_one(
+    root_kind: str, *, state_delta_before_each: bool
+) -> list[list[str]]:
+  """Pauses on two calls, answers them one at a time, returns texts per step."""
+  app, _ = _build_paused_child_app(root_kind, num_calls=2)
+  runner = testing_utils.InMemoryRunner(app=app)
+  invocation_id, function_call_ids = await _pause_child(runner, num_calls=2)
+  texts = []
+  for function_call_id in function_call_ids:
+    if state_delta_before_each:
+      events = await _resume(runner, invocation_id, state_delta={"k": "v"})
+      assert not _texts(events)
+      assert not any(event.actions.end_of_agent for event in events)
+    events = await _resume(
+        runner, invocation_id, new_message=_function_response(function_call_id)
+    )
+    texts.append(_texts(events))
+  return texts
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("root_kind", _ROOT_KINDS)
+async def test_state_delta_only_resumes_with_multiple_pending_calls(
+    root_kind: str,
+):
+  """Delta-only resumes between answers don't change how the calls resume."""
+  with_deltas = await _answer_calls_one_by_one(
+      root_kind, state_delta_before_each=True
+  )
+  without_deltas = await _answer_calls_one_by_one(
+      root_kind, state_delta_before_each=False
+  )
+
+  assert with_deltas == without_deltas
+  assert with_deltas[-1] == ["child response after resume"]
 
 
 @pytest.mark.asyncio
@@ -628,12 +678,12 @@ async def test_function_response_resume_with_state_delta(root_kind: str):
   """A function response resume that also carries a delta still completes."""
   app, _ = _build_paused_child_app(root_kind)
   runner = testing_utils.InMemoryRunner(app=app)
-  invocation_id, function_call_id = await _pause_child(runner)
+  invocation_id, function_call_ids = await _pause_child(runner)
 
   events = await _resume(
       runner,
       invocation_id,
-      new_message=_function_response(function_call_id),
+      new_message=_function_response(*function_call_ids),
       state_delta={"k": "v"},
   )
 
@@ -647,10 +697,10 @@ async def test_function_response_resume_of_paused_child(root_kind: str):
   """A plain function response resume completes the paused child."""
   app, _ = _build_paused_child_app(root_kind)
   runner = testing_utils.InMemoryRunner(app=app)
-  invocation_id, function_call_id = await _pause_child(runner)
+  invocation_id, function_call_ids = await _pause_child(runner)
 
   events = await _resume(
-      runner, invocation_id, new_message=_function_response(function_call_id)
+      runner, invocation_id, new_message=_function_response(*function_call_ids)
   )
 
   assert _texts(events) == ["child response after resume"]

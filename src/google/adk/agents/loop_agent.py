@@ -113,6 +113,7 @@ class LoopAgent(BaseAgent):
           ctx.set_agent_state(self.name, agent_state=agent_state)
           yield self._create_agent_state_event(ctx)
 
+        resuming_sub_agent = is_resuming_at_current_agent
         is_resuming_at_current_agent = False
 
         async with Aclosing(sub_agent.run_async(ctx)) as agen:
@@ -122,6 +123,10 @@ class LoopAgent(BaseAgent):
               should_exit = True
             if ctx.should_pause_invocation(event):
               pause_invocation = True
+        # A resumed sub-agent stays paused when the resume answered none of its
+        # pending calls (e.g. it only carried a state_delta).
+        if resuming_sub_agent and ctx._is_waiting_on_long_running_call():
+          pause_invocation = True
 
         if should_exit or pause_invocation:
           break  # break inner for loop
