@@ -5321,3 +5321,108 @@ async def test_gcs_legacy_custom_metadata_stays_strings():
 
   assert fetched.custom_metadata == metadata
   assert listed[0].custom_metadata == metadata
+
+
+async def test_gcs_mixed_legacy_and_json_metadata_versions():
+  """Legacy string blobs and JSON blobs can share one version list."""
+  service = mock_gcs_artifact_service()
+  scope = dict(
+      app_name="app",
+      user_id="user",
+      session_id="session",
+      filename="report.txt",
+  )
+  typed = {"count": 3, "approved": False, "tags": ["a"], "none": None}
+  for _ in range(3):
+    await service.save_artifact(
+        **scope, artifact=types.Part(text="hello"), custom_metadata=typed
+    )
+  legacy = {"count": "3", "approved": "false"}
+  for version in (0, 2):
+    blob = service.bucket.blob(f"app/user/session/report.txt/{version}")
+    blob.metadata = {**legacy, "adkIsText": "true"}
+
+  listed = await service.list_artifact_versions(**scope)
+  fetched = [
+      (await service.get_artifact_version(**scope, version=v)).custom_metadata
+      for v in range(3)
+  ]
+
+  assert [v.custom_metadata for v in listed] == [legacy, typed, legacy]
+  assert fetched == [legacy, typed, legacy]
+
+
+async def test_gcs_custom_metadata_hides_reserved_keys():
+  """The JSON envelope and caller-supplied reserved keys are never returned."""
+  service = mock_gcs_artifact_service()
+  scope = dict(
+      app_name="app",
+      user_id="user",
+      session_id="session",
+      filename="report.txt",
+  )
+  await service.save_artifact(
+      **scope,
+      artifact=types.Part(text="hello"),
+      custom_metadata={"adkCustomMetadata": '{"x": 1}', "key": 1},
+  )
+
+  fetched = await service.get_artifact_version(**scope)
+  listed = await service.list_artifact_versions(**scope)
+
+  assert fetched.custom_metadata == {"key": 1}
+  assert listed[0].custom_metadata == {"key": 1}
+
+
+@pytest.mark.parametrize(
+    "value",
+    [datetime(2025, 1, 1), b"bytes", object(), {1, 2}],
+    ids=["datetime", "bytes", "object", "set"],
+)
+async def test_gcs_rejects_non_json_custom_metadata(value):
+  """Values JSON cannot represent fail before any blob is written."""
+  service = mock_gcs_artifact_service()
+  scope = dict(
+      app_name="app",
+      user_id="user",
+      session_id="session",
+      filename="report.txt",
+  )
+
+  with pytest.raises(InputValidationError, match="JSON-serializable"):
+    await service.save_artifact(
+        **scope,
+        artifact=types.Part(text="hello"),
+        custom_metadata={"value": value},
+    )
+  assert await service.list_versions(**scope) == []
+
+
+async def test_gcs_rejects_custom_metadata_over_size_limit():
+  """Metadata over the GCS 8 KiB limit fails before upload, not truncated."""
+  service = mock_gcs_artifact_service()
+  scope = dict(
+      app_name="app",
+      user_id="user",
+      session_id="session",
+      filename="report.txt",
+  )
+  artifact = types.Part(text="hello")
+  # Stored as {"adkCustomMetadata": '{"v":"..."}', "adkIsText": "true"}.
+  overhead = len("adkCustomMetadata") + len('{"v":""}') + len("adkIsTexttrue")
+  fits = {"v": "x" * (8 * 1024 - overhead)}
+
+  assert (
+      await service.save_artifact(
+          **scope, artifact=artifact, custom_metadata=fits
+      )
+      == 0
+  )
+  with pytest.raises(InputValidationError, match="8192-byte"):
+    await service.save_artifact(
+        **scope,
+        artifact=artifact,
+        custom_metadata={"v": fits["v"] + "x"},
+    )
+  assert await service.list_versions(**scope) == [0]
+  assert (await service.get_artifact_version(**scope)).custom_metadata == fits

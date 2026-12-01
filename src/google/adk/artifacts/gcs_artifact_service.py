@@ -48,6 +48,8 @@ _GCS_IS_TEXT_METADATA_KEY = "adkIsText"
 _GCS_FILE_URI_METADATA_KEY = "adkFileUri"
 _GCS_FILE_MIME_TYPE_METADATA_KEY = "adkFileMimeType"
 _LEGACY_GCS_FILE_URI_METADATA_KEY = "file_uri"
+# GCS metadata values are strings only, so the caller's custom_metadata is
+# stored as a single JSON document under this key to keep its value types.
 _GCS_CUSTOM_METADATA_KEY = "adkCustomMetadata"
 # Blob metadata keys reserved for this service's own bookkeeping. They are
 # dropped from custom_metadata on save and hidden from it on read.
@@ -60,6 +62,9 @@ _INTERNAL_METADATA_KEYS = frozenset({
     _GCS_CUSTOM_METADATA_KEY,
 })
 _MAX_SAVE_VERSION_ATTEMPTS = 10
+# GCS limit on the combined size of an object's custom metadata keys and
+# values.
+_GCS_MAX_CUSTOM_METADATA_BYTES = 8 * 1024
 
 
 def _user_metadata(
@@ -73,6 +78,18 @@ def _user_metadata(
       for key, value in blob_metadata.items()
       if key not in _INTERNAL_METADATA_KEYS
   }
+
+
+def _encode_user_metadata(custom_metadata: dict[str, Any] | None) -> str:
+  """Encodes caller metadata as the JSON document stored on the blob."""
+  try:
+    return json.dumps(_user_metadata(custom_metadata), separators=(",", ":"))
+  except (TypeError, ValueError) as e:
+    raise InputValidationError(
+        "custom_metadata must contain only JSON-serializable values (str,"
+        " int, float, bool, None, list, dict) to be stored in GCS. Convert"
+        f" other values, such as datetime or bytes, before saving: {e}"
+    ) from e
 
 
 def _decode_user_metadata(
@@ -308,7 +325,7 @@ class GcsArtifactService(BaseArtifactService):
 
     artifact = ensure_part(artifact)
     blob_metadata = {
-        _GCS_CUSTOM_METADATA_KEY: json.dumps(_user_metadata(custom_metadata))
+        _GCS_CUSTOM_METADATA_KEY: _encode_user_metadata(custom_metadata)
     }
     if artifact.inline_data and artifact.inline_data.display_name:
       blob_metadata[_GCS_DISPLAY_NAME_METADATA_KEY] = (
@@ -358,6 +375,18 @@ class GcsArtifactService(BaseArtifactService):
     else:
       raise InputValidationError(
           "Artifact must have either inline_data or text."
+      )
+
+    metadata_size = sum(
+        len(key.encode("utf-8")) + len(value.encode("utf-8"))
+        for key, value in blob_metadata.items()
+    )
+    if metadata_size > _GCS_MAX_CUSTOM_METADATA_BYTES:
+      raise InputValidationError(
+          f"Artifact metadata is {metadata_size} bytes when stored in GCS,"
+          f" over the {_GCS_MAX_CUSTOM_METADATA_BYTES}-byte custom metadata"
+          " limit. Reduce custom_metadata or store large values in the"
+          " artifact itself."
       )
 
     versions = self._list_versions(
