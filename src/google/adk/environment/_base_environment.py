@@ -327,7 +327,10 @@ def resolve_sandbox_path(
   """
   candidate = PurePosixPath(os.fspath(path))
   if candidate.is_absolute():
-    absolute = str(candidate)
+    # PurePosixPath preserves exactly two leading slashes, which the kernel
+    # collapses to one, so canonicalize them before the workspace-prefix
+    # check or '//workspace/..' bypasses it.
+    absolute = "/" + str(candidate).lstrip("/")
     if absolute != workspace_root and not absolute.startswith(
         workspace_root + "/"
     ):

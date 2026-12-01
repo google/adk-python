@@ -69,11 +69,25 @@ def test_resolve_sandbox_path_passes_outer_absolute_paths_through(path):
         '/workspace/../../etc/passwd',
         '/workspace/sub/../../etc/passwd',
         '/workspace/../outside.txt',
+        # PurePosixPath preserves exactly two leading slashes and the kernel
+        # collapses them, so the same traversal with a '//' prefix must be
+        # refused too.
+        '//workspace/../../etc/passwd',
+        '//workspace/sub/../../etc/passwd',
     ],
 )
 def test_resolve_sandbox_path_rejects_absolute_traversal_under_root(path):
   with pytest.raises(ValueError, match='escapes working directory'):
     resolve_sandbox_path(path, '/workspace')
+
+
+def test_resolve_sandbox_path_canonicalizes_leading_double_slash():
+  # Exactly two leading slashes survive PurePosixPath, so they are collapsed
+  # before the prefix check; outer absolute paths come back canonicalized.
+  assert resolve_sandbox_path('//etc/passwd', '/workspace') == '/etc/passwd'
+  assert resolve_sandbox_path('//workspaces/../../etc', '/workspace') == (
+      '/workspaces/../../etc'
+  )
 
 
 def test_resolve_sandbox_path_accepts_pathlike():
