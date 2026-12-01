@@ -572,8 +572,14 @@ class MongoDbMemoryService(BaseMemoryService):
     if _embeds_one_content_per_request(client, self._embedding_model_name):
       for start in range(0, len(contents), _EMBED_CONCURRENCY):
         chunk = contents[start : start + _EMBED_CONCURRENCY]
-        results = await asyncio.gather(*(embed([c]) for c in chunk))
-        vectors.extend(vector for result in results for vector in result)
+        # TaskGroup, not gather: a failed request cancels its siblings
+        # instead of leaving them running.
+        try:
+          async with asyncio.TaskGroup() as group:
+            tasks = [group.create_task(embed([c])) for c in chunk]
+        except ExceptionGroup as group_error:
+          raise group_error.exceptions[0] from None
+        vectors.extend(vector for task in tasks for vector in task.result())
     else:
       for start in range(0, len(contents), _EMBED_BATCH_SIZE):
         vectors.extend(await embed(contents[start : start + _EMBED_BATCH_SIZE]))

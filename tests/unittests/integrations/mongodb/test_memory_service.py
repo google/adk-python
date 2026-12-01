@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import copy
 from datetime import datetime
 from datetime import timedelta
@@ -25,6 +26,7 @@ from unittest import mock
 
 from google.adk.events.event import Event
 from google.adk.integrations.mongodb import _client
+from google.adk.integrations.mongodb import _memory_service
 from google.adk.integrations.mongodb import MongoDbMemoryService
 from google.adk.sessions.session import Session
 from google.genai import types
@@ -1273,6 +1275,71 @@ async def test_vertex_batch_model_embeds_in_one_call() -> None:
   assert genai_client.aio.models.embed_content.await_count == 1
   assert embed_call.kwargs["model"] == "text-embedding-005"
   assert len(embed_call.kwargs["contents"]) == 3
+
+
+@pytest.mark.parametrize(
+    "model",
+    [
+        "gemini-embedding-2",
+        "gemini-embedding-001",
+        "gemini-embedding-exp-03-07",
+        "text-embedding-005",
+        "text-multilingual-embedding-002",
+        "multimodalembedding@001",
+        "publishers/meta/models/some-embedding-maas",
+    ],
+)
+def test_one_content_per_request_matches_sdk(model: str) -> None:
+  """The Vertex single-content rule tracks the SDK's private helper."""
+  transformers = pytest.importorskip("google.genai._transformers")
+  sdk_rule = getattr(transformers, "t_is_vertex_embed_content_model", None)
+  if sdk_rule is None:
+    pytest.skip("google-genai no longer has t_is_vertex_embed_content_model")
+
+  vertex = mock.MagicMock(vertexai=True)
+  ai_studio = mock.MagicMock(vertexai=False)
+
+  assert _memory_service._embeds_one_content_per_request(
+      vertex, model
+  ) == sdk_rule(model)
+  assert not _memory_service._embeds_one_content_per_request(ai_studio, model)
+
+
+async def test_vertex_failed_embed_cancels_sibling_requests() -> None:
+  """One failed single-text request cancels the rest of its chunk."""
+  client: Any = _FakeMongoClient()
+  genai_client = mock.MagicMock(vertexai=True)
+  cancelled = []
+
+  async def embed_content(*, model, contents, config):
+    del model, config
+    text = contents[0].parts[0].text
+    if text == "memory 1":
+      raise RuntimeError("quota exceeded")
+    try:
+      await asyncio.sleep(10)
+    except asyncio.CancelledError:
+      cancelled.append(text)
+      raise
+    return mock.MagicMock(embeddings=[mock.MagicMock(values=[0.1])])
+
+  genai_client.aio.models.embed_content = mock.AsyncMock(
+      side_effect=embed_content
+  )
+  svc = _vector_service(
+      mongo_client=client,
+      genai_client=genai_client,
+      embedding_model_name="gemini-embedding-2",
+      embedding_output_dimensionality=1,
+  )
+
+  with pytest.raises(RuntimeError, match="Failed to embed memory texts"):
+    await svc.add_session_to_memory(
+        _session_with_texts("memory 0", "memory 1", "memory 2")
+    )
+
+  assert sorted(cancelled) == ["memory 0", "memory 2"]
+  assert not client["test_db"]["memories"]._docs
 
 
 async def test_embedding_count_mismatch_raises() -> None:
