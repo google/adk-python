@@ -3786,6 +3786,32 @@ async def test_gcs_load_artifact_file_data_fallback_compatibility() -> None:
 
 
 @pytest.mark.asyncio  # type: ignore[untyped-decorator]
+async def test_gcs_load_artifact_file_data_empty_display_name_is_none() -> None:
+  """GcsArtifactService loads an empty stored display name as None."""
+  service = mock_gcs_artifact_service()  # type: ignore[no-untyped-call]
+  blob_name = service._get_blob_name("app", "user1", "report.pdf", 0, "sess1")
+  blob = service.bucket.blob(blob_name)
+  blob.metadata = {
+      "adkFileUri": "gs://my-bucket/report.pdf",
+      "adkDisplayName": "",
+  }
+  blob.upload_from_string(b"", content_type="application/pdf")
+
+  loaded = await service.load_artifact(
+      app_name="app",
+      user_id="user1",
+      session_id="sess1",
+      filename="report.pdf",
+  )
+
+  assert loaded == types.Part(
+      file_data=types.FileData(
+          file_uri="gs://my-bucket/report.pdf", mime_type="application/pdf"
+      )
+  )
+
+
+@pytest.mark.asyncio  # type: ignore[untyped-decorator]
 async def test_gcs_list_versions_is_sorted_numerically() -> None:
   """GcsArtifactService orders versions numerically, not lexicographically."""
   service = mock_gcs_artifact_service()  # type: ignore[no-untyped-call]
@@ -4304,6 +4330,60 @@ async def test_load_artifact_preserves_inline_data_display_name(
   assert loaded is not None
   assert loaded.inline_data is not None
   assert loaded.inline_data.display_name == display_name
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "service_type",
+    [
+        ArtifactServiceType.IN_MEMORY,
+        ArtifactServiceType.GCS,
+        ArtifactServiceType.FSSPEC,
+        ArtifactServiceType.FSSPEC_S3,
+        ArtifactServiceType.FSSPEC_AZURE,
+        FSSPEC_MEMORY_REQUIRES_METADATA,
+    ],
+)
+@pytest.mark.parametrize(
+    "display_name",
+    [
+        pytest.param(None, id="no-label"),
+        pytest.param("Quarterly report (final).pdf", id="ascii-label"),
+        pytest.param(" \u56fe 100%.pdf ", id="non-ascii-label"),
+    ],
+)
+async def test_load_artifact_preserves_file_data_display_name(
+    service_type: ArtifactServiceType,
+    display_name: str | None,
+    artifact_service_factory: Callable[
+        [ArtifactServiceType], BaseArtifactService
+    ],
+) -> None:
+  """URI artifact load restores file_data.display_name after save."""
+  service = artifact_service_factory(service_type)
+  artifact = types.Part(
+      file_data=types.FileData(
+          file_uri="gs://my-bucket/report.pdf",
+          mime_type="application/pdf",
+          display_name=display_name,
+      )
+  )
+
+  await service.save_artifact(
+      app_name="app0",
+      user_id="user0",
+      session_id="sess0",
+      filename="report.pdf",
+      artifact=artifact,
+  )
+  loaded = await service.load_artifact(
+      app_name="app0",
+      user_id="user0",
+      session_id="sess0",
+      filename="report.pdf",
+  )
+
+  assert loaded == artifact
 
 
 @pytest.mark.asyncio
