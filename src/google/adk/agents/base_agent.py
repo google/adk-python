@@ -38,7 +38,7 @@ from typing_extensions import deprecated
 from typing_extensions import override
 from typing_extensions import TypeAlias
 
-from ..events._node_path_builder import _NodePathBuilder
+from ..events._node_path_builder import NodePathBuilder
 from ..events.event import Event
 from ..events.event_actions import EventActions
 from ..utils._callback_pipeline import _normalize_callbacks
@@ -91,7 +91,7 @@ def _agent_state_key(ctx: Any, agent_name: str) -> str:
   if (
       isinstance(node_path, str)
       and node_path
-      and _NodePathBuilder.from_string(node_path).node_name == agent_name
+      and NodePathBuilder.from_string(node_path).node_name == agent_name
   ):
     return node_path
   return agent_name

@@ -30,7 +30,7 @@ from google.adk.agents.context import Context
 from google.adk.apps.app import App
 from google.adk.apps.app import ResumabilityConfig
 from google.adk.events._interrupts import extract_event_interrupt_ids
-from google.adk.events._node_path_builder import _NodePathBuilder
+from google.adk.events._node_path_builder import NodePathBuilder
 from google.adk.events.event import Event
 from google.adk.events.event import Event as AdkEvent
 from google.adk.events.request_input import RequestInput
@@ -1173,8 +1173,8 @@ async def test_output_schema_inferred_validates_dict(
       for e in events
       if isinstance(e, Event)
       and e.output is not None
-      and _NodePathBuilder.from_string(e.node_info.path).is_direct_child_of(
-          _NodePathBuilder.from_string('wf@1')
+      and NodePathBuilder.from_string(e.node_info.path).is_direct_child_of(
+          NodePathBuilder.from_string('wf@1')
       )
   ]
   assert len(data_events) == 1
@@ -1247,8 +1247,8 @@ async def test_output_schema_inferred_coerces_defaults(
       for e in events
       if isinstance(e, Event)
       and e.output is not None
-      and _NodePathBuilder.from_string(e.node_info.path).is_direct_child_of(
-          _NodePathBuilder.from_string('wf@1')
+      and NodePathBuilder.from_string(e.node_info.path).is_direct_child_of(
+          NodePathBuilder.from_string('wf@1')
       )
   ]
   assert len(data_events) == 1
@@ -1279,8 +1279,8 @@ async def test_output_schema_inferred_from_return_hint(
       for e in events
       if isinstance(e, Event)
       and e.output is not None
-      and _NodePathBuilder.from_string(e.node_info.path).is_direct_child_of(
-          _NodePathBuilder.from_string('wf@1')
+      and NodePathBuilder.from_string(e.node_info.path).is_direct_child_of(
+          NodePathBuilder.from_string('wf@1')
       )
   ]
   assert len(data_events) == 1
@@ -1315,8 +1315,8 @@ async def test_output_schema_inferred_type_coercion(
       for e in events
       if isinstance(e, Event)
       and e.output is not None
-      and _NodePathBuilder.from_string(e.node_info.path).is_direct_child_of(
-          _NodePathBuilder.from_string('wf@1')
+      and NodePathBuilder.from_string(e.node_info.path).is_direct_child_of(
+          NodePathBuilder.from_string('wf@1')
       )
   ]
   assert len(data_events) == 1
@@ -1344,8 +1344,8 @@ async def test_output_schema_none_return(request: pytest.FixtureRequest):
       for e in events
       if isinstance(e, Event)
       and e.output is not None
-      and _NodePathBuilder.from_string(e.node_info.path).is_direct_child_of(
-          _NodePathBuilder.from_string('wf@1')
+      and NodePathBuilder.from_string(e.node_info.path).is_direct_child_of(
+          NodePathBuilder.from_string('wf@1')
       )
   ]
   assert len(data_events) == 1
@@ -1372,8 +1372,8 @@ async def test_output_schema_validates_returned_event_data(
       for e in events
       if isinstance(e, Event)
       and e.output is not None
-      and _NodePathBuilder.from_string(e.node_info.path).is_direct_child_of(
-          _NodePathBuilder.from_string('wf@1')
+      and NodePathBuilder.from_string(e.node_info.path).is_direct_child_of(
+          NodePathBuilder.from_string('wf@1')
       )
   ]
   assert len(data_events) == 1
@@ -1562,8 +1562,8 @@ async def test_input_schema_none_passthrough(request: pytest.FixtureRequest):
       for e in events
       if isinstance(e, Event)
       and e.output is not None
-      and _NodePathBuilder.from_string(e.node_info.path).is_direct_child_of(
-          _NodePathBuilder.from_string('wf@1')
+      and NodePathBuilder.from_string(e.node_info.path).is_direct_child_of(
+          NodePathBuilder.from_string('wf@1')
       )
   ]
   assert any(e.output == 'got: None' for e in data_events)

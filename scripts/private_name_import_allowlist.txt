@@ -53,12 +53,10 @@ src/google/adk/a2a/executor/task_result_aggregator.py: google.adk.a2a.converters
 src/google/adk/a2a/executor/task_result_aggregator.py: google.adk.events._abort_events._INVOCATION_ABORTED
 src/google/adk/a2a/executor/utils.py: google.adk.events._abort_events._INVOCATION_ABORTED
 src/google/adk/a2a/executor/utils.py: google.adk.events._branch_path._BranchPath
-src/google/adk/a2a/executor/utils.py: google.adk.events._node_path_builder._NodePathBuilder
 src/google/adk/a2a/experimental.py: google.adk.utils.feature_decorator._make_feature_decorator
 src/google/adk/a2a/utils/agent_to_a2a.py: google.adk.a2a.utils._bounded_task_store._BoundedTaskStore
 src/google/adk/agents/_agent_router.py: google.adk.events._abort_events._is_abort_event
 src/google/adk/agents/_agent_router.py: google.adk.events._branch_path._BranchPath
-src/google/adk/agents/_agent_router.py: google.adk.events._node_path_builder._NodePathBuilder
 src/google/adk/agents/_agent_router.py: google.adk.events._rewind_events._apply_rewinds
 src/google/adk/agents/_agent_router.py: google.adk.flows.llm_flows.extensions._agent_transfer._get_transfer_targets
 src/google/adk/agents/_agent_router.py: google.adk.flows.llm_flows.tools._functions._collect_function_call_ids
@@ -69,13 +67,11 @@ src/google/adk/agents/_managed_agent.py: google.adk.models.interactions_utils._c
 src/google/adk/agents/base_agent.py: google.adk.agents.config_agent_utils._AgentConfigMapper
 src/google/adk/agents/base_agent.py: google.adk.agents.config_agent_utils._enforce_yaml_key_denylist
 src/google/adk/agents/base_agent.py: google.adk.agents.config_agent_utils._underlying
-src/google/adk/agents/base_agent.py: google.adk.events._node_path_builder._NodePathBuilder
 src/google/adk/agents/base_agent.py: google.adk.utils._callback_pipeline._normalize_callbacks
 src/google/adk/agents/base_agent.py: google.adk.utils._callback_pipeline._run_callbacks
 src/google/adk/agents/base_agent.py: google.adk.utils._callback_pipeline._stop_on_truthy
 src/google/adk/agents/invocation_context.py: google.adk.agents.base_agent._agent_state_key
 src/google/adk/agents/invocation_context.py: google.adk.events._branch_path._BranchPath
-src/google/adk/agents/invocation_context.py: google.adk.events._node_path_builder._NodePathBuilder
 src/google/adk/agents/llm/task/_finish_task_tool.py: google.adk.agents.llm.task._task_models._DefaultTaskOutput
 src/google/adk/agents/llm_agent.py: google.adk.flows.llm_flows.extensions._agent_transfer._get_transfer_targets
 src/google/adk/agents/llm_agent.py: google.adk.tools.agent_tool._SingleTurnAgentTool
@@ -96,7 +92,6 @@ src/google/adk/auth/credential_service/session_state_credential_service.py: goog
 src/google/adk/auth/refresher/oauth2_credential_refresher.py: google.adk.auth.refresher.base_credential_refresher._CredentialRevokedError
 src/google/adk/cli/adk_web_server.py: google.adk.cli.api_server._parse_cors_origins
 src/google/adk/cli/agent_test_runner.py: google.adk.events._branch_path._BranchPath
-src/google/adk/cli/agent_test_runner.py: google.adk.events._node_path_builder._NodePathBuilder
 src/google/adk/cli/agent_test_runner.py: google.adk.workflow._parallel_worker._ParallelWorker
 src/google/adk/cli/api_server.py: google.adk.auth.auth_credential._redact_credential_secrets
 src/google/adk/cli/api_server.py: google.adk.cli.cli._override_default_llm_model
@@ -169,7 +164,6 @@ src/google/adk/evaluation/trajectory_evaluator.py: google.adk.evaluation.evaluat
 src/google/adk/evaluation/vertex_ai_eval_facade.py: google.adk.evaluation.evaluator._validate_invocation_lengths
 src/google/adk/events/_interrupts.py: google.adk.events._branch_path._BranchPath
 src/google/adk/events/_isolation_scope.py: google.adk.events._abort_events._is_abort_event
-src/google/adk/events/event.py: google.adk.events._node_path_builder._NodePathBuilder
 src/google/adk/features/_feature_decorator.py: google.adk.features._feature_registry._feature_display_name
 src/google/adk/features/_feature_decorator.py: google.adk.features._feature_registry._get_feature_config
 src/google/adk/features/_feature_decorator.py: google.adk.features._feature_registry._register_feature
@@ -229,7 +223,6 @@ src/google/adk/flows/llm_flows/context/_compaction.py: google.adk.apps.compactio
 src/google/adk/flows/llm_flows/context/_compaction.py: google.adk.apps.compaction._has_token_threshold_config
 src/google/adk/flows/llm_flows/context/_compaction.py: google.adk.apps.compaction._run_compaction_for_token_threshold_config
 src/google/adk/flows/llm_flows/context/_contents.py: google.adk.events._branch_path._BranchPath
-src/google/adk/flows/llm_flows/context/_contents.py: google.adk.events._node_path_builder._NodePathBuilder
 src/google/adk/flows/llm_flows/context/_contents.py: google.adk.events._rewind_events._apply_rewinds
 src/google/adk/flows/llm_flows/context/_contents.py: google.adk.flows.llm_flows.context._compaction._process_compaction_events
 src/google/adk/flows/llm_flows/context/_contents.py: google.adk.flows.llm_flows.context._compaction._recover_compacted_function_calls
@@ -532,7 +525,6 @@ src/google/adk/utils/instructions_utils.py: google.adk.flows.llm_flows.prompt._i
 src/google/adk/workflow/_base_node.py: google.adk.utils._sync_runner._use_sync_callable_context
 src/google/adk/workflow/_dynamic_node_scheduler.py: google.adk.agents.context._derive_node_path
 src/google/adk/workflow/_dynamic_node_scheduler.py: google.adk.events._branch_path._BranchPath
-src/google/adk/workflow/_dynamic_node_scheduler.py: google.adk.events._node_path_builder._NodePathBuilder
 src/google/adk/workflow/_dynamic_node_scheduler.py: google.adk.workflow.utils._rehydration_utils._ChildScanState
 src/google/adk/workflow/_dynamic_node_scheduler.py: google.adk.workflow.utils._rehydration_utils._reconstruct_node_states
 src/google/adk/workflow/_function_node.py: google.adk.tools._function_tool_declarations._build_parameters_json_schema
@@ -544,7 +536,6 @@ src/google/adk/workflow/_function_node.py: google.adk.utils._sync_runner._use_sy
 src/google/adk/workflow/_llm_agent_wrapper.py: google.adk.events._rewind_events._apply_rewinds
 src/google/adk/workflow/_llm_agent_wrapper.py: google.adk.tools.agent_tool._TaskAgentTool
 src/google/adk/workflow/_node_runner.py: google.adk.events._branch_path._BranchPath
-src/google/adk/workflow/_node_runner.py: google.adk.events._node_path_builder._NodePathBuilder
 src/google/adk/workflow/_node_runner.py: google.adk.events._rewind_events._apply_rewinds
 src/google/adk/workflow/_node_runner.py: google.adk.sessions.state._validate_state_entry
 src/google/adk/workflow/_node_runner.py: google.adk.workflow.utils._rehydration_utils._reconstruct_node_states
@@ -560,14 +551,12 @@ src/google/adk/workflow/_workflow.py: google.adk.workflow.utils._rehydration_uti
 src/google/adk/workflow/_workflow.py: google.adk.workflow.utils._retry_utils._has_own_retry_config
 src/google/adk/workflow/_workflow.py: google.adk.workflow.utils._retry_utils._with_retry_config
 src/google/adk/workflow/utils/_rehydration_utils.py: google.adk.events._branch_path._BranchPath
-src/google/adk/workflow/utils/_rehydration_utils.py: google.adk.events._node_path_builder._NodePathBuilder
 src/google/adk/workflow/utils/_rehydration_utils.py: google.adk.flows.llm_flows.tools._functions._collect_function_call_ids
 src/google/adk/workflow/utils/_rehydration_utils.py: google.adk.utils._schema_utils._strip_json_code_fence
 src/google/adk/workflow/utils/_rehydration_utils.py: google.adk.workflow._function_node._GENERATOR_ORIGINS
 src/google/adk/workflow/utils/_replay_interceptor.py: google.adk.workflow.utils._rehydration_utils._ChildScanState
 src/google/adk/workflow/utils/_replay_interceptor.py: google.adk.workflow.utils._rehydration_utils._process_rehydrated_output
 src/google/adk/workflow/utils/_replay_manager.py: google.adk.events._branch_path._BranchPath
-src/google/adk/workflow/utils/_replay_manager.py: google.adk.events._node_path_builder._NodePathBuilder
 src/google/adk/workflow/utils/_replay_manager.py: google.adk.events._rewind_events._apply_rewinds
 src/google/adk/workflow/utils/_replay_manager.py: google.adk.workflow.utils._rehydration_utils._ChildScanState
 src/google/adk/workflow/utils/_replay_manager.py: google.adk.workflow.utils._rehydration_utils._event_has_result
