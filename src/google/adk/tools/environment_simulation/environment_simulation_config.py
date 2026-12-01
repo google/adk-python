@@ -53,7 +53,10 @@ class InjectionConfig(BaseModel):
   """1-based numbers of this tool's calls within one invocation at which the
   injection may apply. Every call to the tool counts, whether or not an
   injection applied. A call at any other number skips this injection without
-  drawing against injection_probability. None means every call."""
+  drawing against injection_probability. A run paused for a tool confirmation
+  or credential request keeps counting when it is resumed. A call held for
+  confirmation is counted when first attempted and again when it re-executes
+  on resume. None means every call."""
 
   match_args: Optional[Dict[str, Any]] = None
   """Only apply injection if the request matches the match_args.

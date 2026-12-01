@@ -187,7 +187,9 @@ class EnvironmentSimulationEngine:
     counts[tool_name] = counts.get(tool_name, 0) + 1
     return counts[tool_name]
 
-  def release_invocation(self, invocation_context: Any) -> None:
+  def release_invocation(
+      self, invocation_context: Any, *, keep_call_counts: bool = False
+  ) -> None:
     """Drops the per-invocation state kept for a finished invocation.
 
     The session's call counts are dropped only if they still belong to this
@@ -196,7 +198,11 @@ class EnvironmentSimulationEngine:
 
     Args:
       invocation_context: The context of the invocation that ended.
+      keep_call_counts: Whether to keep the invocation's call counts, as for
+        a run that paused and will be resumed under the same invocation id.
     """
+    if keep_call_counts:
+      return
     session = invocation_context.session
     key = (session.app_name, session.user_id, session.id)
     entry = self._call_counts.get(key)
