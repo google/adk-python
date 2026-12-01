@@ -37,7 +37,7 @@ from ..auth.credential_service.base_credential_service import BaseCredentialServ
 from ..events._branch_path import _BranchPath
 from ..events._internal_metadata import without_internal_metadata
 from ..events._interrupts import extract_event_interrupt_ids
-from ..events._node_path_builder import _NodePathBuilder
+from ..events._node_path_builder import NodePathBuilder
 from ..events.event import Event
 from ..live import _active_background_tool
 from ..live._active_streaming_tool import ActiveStreamingTool
@@ -695,12 +695,12 @@ class InvocationContext(BaseModel):
           }
         return branch_fc_ids
 
-      self_node_path: _NodePathBuilder | None = None
+      self_node_path: NodePathBuilder | None = None
       if (
           getattr(self.agent, "mode", None) == AgentMode.SINGLE_TURN
           and self.node_path
       ):
-        self_node_path = _NodePathBuilder.from_string(self.node_path)
+        self_node_path = NodePathBuilder.from_string(self.node_path)
 
       def _is_branch_match(event: Event) -> bool:
         """Determines whether an event is part of this invocation's subtree.

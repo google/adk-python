@@ -22,7 +22,7 @@ from unittest.mock import MagicMock
 from google.adk.agents.context import Context
 from google.adk.agents.invocation_context import InvocationContext
 from google.adk.events._abort_events import _build_abort_events
-from google.adk.events._node_path_builder import _NodePathBuilder
+from google.adk.events._node_path_builder import NodePathBuilder
 from google.adk.events.event import Event
 from google.adk.events.event import NodeInfo
 from google.adk.events.event_actions import EventActions
@@ -173,7 +173,7 @@ def test_build_event_index_parses_no_paths_for_plain_events() -> None:
   mgr = ReplayManager()
 
   with mock.patch.object(
-      _NodePathBuilder, "from_string", wraps=_NodePathBuilder.from_string
+      NodePathBuilder, "from_string", wraps=NodePathBuilder.from_string
   ) as from_string:
     mgr._build_event_index(events)
 
