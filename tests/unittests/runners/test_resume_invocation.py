@@ -813,3 +813,103 @@ async def test_unanswered_resume_with_sibling_branch_events(
   )
 
   assert _texts(events) == ["child response after resume"]
+
+
+def _build_parallel_in_root_app(
+    root_kind: str, num_paused: int
+) -> tuple[App, LlmAgent]:
+  """Builds root(par(a, b), after) where the first `num_paused` of a, b pause."""
+  parallel_children = []
+  for i, name in enumerate(["a", "b"]):
+    if i < num_paused:
+      parallel_children.append(
+          LlmAgent(
+              name=name,
+              model=testing_utils.MockModel.create(
+                  responses=[
+                      Part.from_function_call(name="test_tool", args={}),
+                      f"{name} done",
+                  ]
+              ),
+              tools=[LongRunningFunctionTool(func=test_tool)],
+          )
+      )
+    else:
+      parallel_children.append(
+          LlmAgent(
+              name=name,
+              model=testing_utils.MockModel.create(responses=[f"{name} done"]),
+          )
+      )
+  after = LlmAgent(
+      name="after",
+      model=testing_utils.MockModel.create(responses=["after done"]),
+  )
+  sub_agents = [ParallelAgent(name="par", sub_agents=parallel_children), after]
+  if root_kind == "sequential":
+    root_agent = SequentialAgent(name="root_agent", sub_agents=sub_agents)
+  else:
+    root_agent = LoopAgent(
+        name="root_agent", sub_agents=sub_agents, max_iterations=1
+    )
+  app = App(
+      name="test_app",
+      root_agent=root_agent,
+      resumability_config=ResumabilityConfig(is_resumable=True),
+  )
+  return app, after
+
+
+def _root_ended(events: list[Event]) -> bool:
+  return any(
+      event.author == "root_agent" and event.actions.end_of_agent
+      for event in events
+  )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("root_kind", ["sequential", "loop"])
+async def test_nested_parallel_children_complete_without_pause(root_kind: str):
+  """A nested ParallelAgent whose children all finish lets the root complete."""
+  app, after = _build_parallel_in_root_app(root_kind, num_paused=0)
+  runner = testing_utils.InMemoryRunner(app=app)
+
+  events = await runner.run_async("test user query")
+
+  assert sorted(_texts(events)) == ["a done", "after done", "b done"]
+  assert after.model.response_index == 0
+  assert _root_ended(events)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("num_paused", [1, 2])
+@pytest.mark.parametrize("root_kind", ["sequential", "loop"])
+async def test_nested_parallel_completes_once_paused_children_answered(
+    root_kind: str, num_paused: int
+):
+  """The root waits for every paused parallel child, then runs `after`."""
+  app, after = _build_parallel_in_root_app(root_kind, num_paused)
+  runner = testing_utils.InMemoryRunner(app=app)
+  events = await runner.run_async("test user query")
+  function_calls = [fc for event in events for fc in event.get_function_calls()]
+  assert len(function_calls) == num_paused
+  assert after.model.response_index == -1
+  assert not _root_ended(events)
+  invocation_id = events[0].invocation_id
+
+  # A delta-only resume must not unpause the root either.
+  events = await _resume(runner, invocation_id, state_delta={"k": "v"})
+  assert not _texts(events)
+  assert not _root_ended(events)
+
+  for i, function_call in enumerate(function_calls):
+    events = await _resume(
+        runner, invocation_id, new_message=_function_response(function_call.id)
+    )
+    if i < len(function_calls) - 1:
+      assert after.model.response_index == -1
+      assert not _root_ended(events)
+
+  assert _texts(events)[-1] == "after done"
+  assert after.model.response_index == 0
+  assert _root_ended(events)
