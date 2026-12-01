@@ -704,3 +704,112 @@ async def test_function_response_resume_of_paused_child(root_kind: str):
   )
 
   assert _texts(events) == ["child response after resume"]
+
+
+async def _wait_for_paused_call(callback_context, llm_request):
+  """Holds the sibling's model call until the paused call is in the session."""
+  while not any(
+      event.get_function_calls() for event in callback_context.session.events
+  ):
+    await asyncio.sleep(0)
+
+
+def _build_app_with_sibling_branch(layout: str) -> tuple[App, LlmAgent]:
+  """Pauses `child` while a sibling's events land on another branch after it."""
+  child = LlmAgent(
+      name="child",
+      model=testing_utils.MockModel.create(
+          responses=[
+              Part.from_function_call(name="test_tool", args={}),
+              "child response after resume",
+          ]
+      ),
+      tools=[LongRunningFunctionTool(func=test_tool)],
+  )
+  sibling = LlmAgent(
+      name="sibling",
+      model=testing_utils.MockModel.create(responses=["sibling"]),
+      before_model_callback=_wait_for_paused_call,
+  )
+  if layout == "sequential_in_parallel":
+    root_agent = ParallelAgent(
+        name="root_agent",
+        sub_agents=[SequentialAgent(name="seq", sub_agents=[child]), sibling],
+    )
+  elif layout == "loop_in_parallel":
+    root_agent = ParallelAgent(
+        name="root_agent",
+        sub_agents=[
+            LoopAgent(name="loop", sub_agents=[child], max_iterations=1),
+            sibling,
+        ],
+    )
+  elif layout == "parallel_in_sequential":
+    root_agent = SequentialAgent(
+        name="root_agent",
+        sub_agents=[ParallelAgent(name="par", sub_agents=[child, sibling])],
+    )
+  else:
+    root_agent = LoopAgent(
+        name="root_agent",
+        sub_agents=[ParallelAgent(name="par", sub_agents=[child, sibling])],
+        max_iterations=1,
+    )
+  app = App(
+      name="test_app",
+      root_agent=root_agent,
+      resumability_config=ResumabilityConfig(is_resumable=True),
+  )
+  return app, child
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("resume_kind", list(_UNANSWERED_RESUMES))
+@pytest.mark.parametrize(
+    "layout",
+    [
+        "sequential_in_parallel",
+        "loop_in_parallel",
+        "parallel_in_sequential",
+        "parallel_in_loop",
+    ],
+)
+async def test_unanswered_resume_with_sibling_branch_events(
+    layout: str, resume_kind: str
+):
+  """Events a sibling branch adds after the paused call don't end the pause."""
+  app, child = _build_app_with_sibling_branch(layout)
+  runner = testing_utils.InMemoryRunner(app=app)
+  events = await runner.run_async("test user query")
+  [function_call] = [
+      fc for event in events for fc in event.get_function_calls()
+  ]
+  call_index = next(
+      i
+      for i, event in enumerate(runner.session.events)
+      if event.get_function_calls()
+  )
+  sibling_branch = next(
+      event.branch
+      for event in runner.session.events
+      if event.author == "sibling"
+  )
+  assert any(
+      event.branch == sibling_branch
+      for event in runner.session.events[call_index + 1 :]
+  )
+  assert sibling_branch != runner.session.events[call_index].branch
+  invocation_id = events[0].invocation_id
+
+  for resume_kwargs in _UNANSWERED_RESUMES[resume_kind]:
+    events = await _resume(runner, invocation_id, **resume_kwargs)
+
+    assert child.model.response_index == 0
+    assert not _texts(events)
+    assert not any(event.actions.end_of_agent for event in events)
+
+  events = await _resume(
+      runner, invocation_id, new_message=_function_response(function_call.id)
+  )
+
+  assert _texts(events) == ["child response after resume"]

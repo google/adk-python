@@ -125,7 +125,9 @@ class LoopAgent(BaseAgent):
               pause_invocation = True
         # A resumed sub-agent stays paused when the resume answered none of its
         # pending calls (e.g. it only carried a state_delta).
-        if resuming_sub_agent and ctx._is_waiting_on_long_running_call():
+        if resuming_sub_agent and ctx._is_waiting_on_long_running_call(
+            include_sub_branches=True
+        ):
           pause_invocation = True
 
         if should_exit or pause_invocation:

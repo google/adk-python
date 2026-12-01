@@ -136,7 +136,8 @@ class SequentialAgent(BaseAgent):
       # sub-agent stays paused when the resume answered none of its pending
       # calls (e.g. it only carried a state_delta).
       if pause_invocation or (
-          resuming_sub_agent and ctx._is_waiting_on_long_running_call()
+          resuming_sub_agent
+          and ctx._is_waiting_on_long_running_call(include_sub_branches=True)
       ):
         return
 

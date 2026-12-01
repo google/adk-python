@@ -772,22 +772,48 @@ class InvocationContext(BaseModel):
       results = [e for e in results if _is_branch_match(e)]
     return results
 
-  def _is_waiting_on_long_running_call(self) -> bool:
+  def _is_waiting_on_long_running_call(
+      self, *, include_sub_branches: bool = False
+  ) -> bool:
     """Returns whether this branch is still paused on a long-running call.
 
     The branch is paused while a pausing function call is among its last two
     events (the second may be the tool's own immediate response). User events
     without content, appended by resumes that only carry a state_delta, answer
-    no call, so they are skipped.
+    no call, so they are skipped. Events of other branches never count.
+
+    Args:
+      include_sub_branches: Also check each branch below this one (e.g. a
+        ParallelAgent sub-agent's) on its own, so a paused sub-branch counts
+        even when its siblings added events after its call.
     """
-    events = [
-        event
-        for event in self._get_events(
-            current_invocation=True, current_branch=True
-        )
-        if event.author != "user" or (event.content and event.content.parts)
-    ]
-    return any(self.should_pause_invocation(event) for event in events[-2:])
+
+    def _is_paused(events: list[Event]) -> bool:
+      events = [
+          event
+          for event in events
+          if event.author != "user" or (event.content and event.content.parts)
+      ]
+      return any(self.should_pause_invocation(event) for event in events[-2:])
+
+    if _is_paused(
+        self._get_events(current_invocation=True, current_branch=True)
+    ):
+      return True
+    if not include_sub_branches:
+      return False
+    sub_branch_events: dict[str, list[Event]] = {}
+    for event in self._get_events(current_invocation=True):
+      if (
+          event.branch
+          and event.branch != self.branch
+          and (
+              not self.branch
+              or _BranchPath.is_same_or_below(event.branch, self.branch)
+          )
+      ):
+        sub_branch_events.setdefault(event.branch, []).append(event)
+    return any(_is_paused(events) for events in sub_branch_events.values())
 
   def should_pause_invocation(self, event: Event) -> bool:
     """Returns whether to pause the invocation right after this event.
