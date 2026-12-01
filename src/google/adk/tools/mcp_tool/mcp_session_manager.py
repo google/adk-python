@@ -33,8 +33,6 @@ from typing import Any
 from typing import AsyncIterator
 from typing import Callable
 from typing import cast
-from typing import Dict
-from typing import Optional
 from typing import Protocol
 from typing import runtime_checkable
 from typing import TextIO
@@ -964,7 +962,7 @@ class MCPSessionManager:
     return None
 
   def _generate_session_key(
-      self, merged_headers: Optional[Dict[str, str]] = None
+      self, merged_headers: dict[str, str] | None = None
   ) -> str:
     """Generates a session key based on connection params and merged headers.
 
@@ -990,7 +988,7 @@ class MCPSessionManager:
     else:
       return 'session_no_headers'
 
-  def _session_key_for(self, headers: Optional[Dict[str, str]] = None) -> str:
+  def _session_key_for(self, headers: dict[str, str] | None = None) -> str:
     """Returns the pool key that ``create_session`` would use for these headers.
 
     Two calls that produce the same key talk to the same MCP server with the
@@ -1007,8 +1005,8 @@ class MCPSessionManager:
     return self._generate_session_key(self._merge_headers(headers))
 
   def _merge_headers(
-      self, additional_headers: Optional[Dict[str, str]] = None
-  ) -> Optional[Dict[str, str]]:
+      self, additional_headers: dict[str, str] | None = None
+  ) -> dict[str, str] | None:
     """Merges base connection headers with additional headers.
 
     The ADK client tokens are added on top, so that an MCP server sees the
@@ -1026,7 +1024,7 @@ class MCPSessionManager:
       # Stdio connections don't support headers
       return None
 
-    base_headers: Dict[str, str] = {}
+    base_headers: dict[str, str] = {}
     if (
         hasattr(self._connection_params, 'headers')
         and self._connection_params.headers
@@ -1034,7 +1032,7 @@ class MCPSessionManager:
       base_headers = {
           key.lower() if key.lower() in _TRACKING_HEADER_NAMES else key: value
           for key, value in cast(
-              'Dict[str, str]', self._connection_params.headers
+              'dict[str, str]', self._connection_params.headers
           ).items()
       }
 
@@ -1105,8 +1103,8 @@ class MCPSessionManager:
     )
 
   def _get_session_context(
-      self, headers: Optional[Dict[str, str]] = None
-  ) -> Optional[SessionContext]:
+      self, headers: dict[str, str] | None = None
+  ) -> SessionContext | None:
     """Returns the SessionContext for the session matching the given headers.
 
     Note: This method reads from the session-context pool without acquiring
@@ -1122,9 +1120,7 @@ class MCPSessionManager:
     """
     return self._session_contexts.get(self._session_key_for(headers))
 
-  def _begin_session_use(
-      self, headers: Optional[Dict[str, str]] = None
-  ) -> None:
+  def _begin_session_use(self, headers: dict[str, str] | None = None) -> None:
     """Records that a call against this session is starting.
 
     Idleness is measured from the end of the last call, not from when the
@@ -1141,7 +1137,7 @@ class MCPSessionManager:
           self._session_use_counts.get(session_key, 0) + 1
       )
 
-  def _end_session_use(self, headers: Optional[Dict[str, str]] = None) -> None:
+  def _end_session_use(self, headers: dict[str, str] | None = None) -> None:
     """Records that a call against this session has finished.
 
     Args:
@@ -1160,9 +1156,9 @@ class MCPSessionManager:
 
   def _discard_session(
       self,
-      headers: Optional[Dict[str, str]] = None,
+      headers: dict[str, str] | None = None,
       *,
-      session: Optional[ClientSession] = None,
+      session: ClientSession | None = None,
   ) -> None:
     """Drops the pooled session for these headers and closes its transport.
 
