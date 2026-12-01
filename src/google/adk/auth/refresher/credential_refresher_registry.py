@@ -16,9 +16,6 @@
 
 from __future__ import annotations
 
-from typing import Dict
-from typing import Optional
-
 from google.adk.auth.auth_credential import AuthCredentialTypes
 
 from .base_credential_refresher import BaseCredentialRefresher
@@ -28,7 +25,7 @@ class CredentialRefresherRegistry:
   """Registry for credential refresher instances."""
 
   def __init__(self) -> None:
-    self._refreshers: Dict[AuthCredentialTypes, BaseCredentialRefresher] = {}
+    self._refreshers: dict[AuthCredentialTypes, BaseCredentialRefresher] = {}
 
   def register(
       self,
@@ -45,7 +42,7 @@ class CredentialRefresherRegistry:
 
   def get_refresher(
       self, credential_type: AuthCredentialTypes
-  ) -> Optional[BaseCredentialRefresher]:
+  ) -> BaseCredentialRefresher | None:
     """Get the refresher instance for a credential type.
 
     Args:

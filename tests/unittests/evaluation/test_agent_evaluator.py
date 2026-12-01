@@ -51,6 +51,7 @@ from google.adk.workflow import Workflow
 from google.genai import types as genai_types
 import pandas as pd
 import pytest
+import tabulate
 
 _NON_ASCII_TEXT = "😀 你好 café"
 _real_open = builtins.open
@@ -877,6 +878,93 @@ def test_process_metrics_informational_metric_is_never_a_failure():
   )
 
   assert failures == []
+
+
+def test_process_metrics_prints_details_for_a_metric_without_a_threshold(
+    capsys,
+    monkeypatch,
+):
+  """An informational metric prints its detail table instead of raising.
+
+  The efficiency metrics are appended to every eval and carry no threshold, so
+  the threshold column of the printed table holds no value at all. tabulate
+  older than 0.10 raises on such a cell once `maxcolwidths` is set, and the
+  version CI installs does not, so tabulate is patched to reject one here.
+  """
+  real_tabulate = tabulate.tabulate
+
+  def tabulate_rejecting_none_cells(data, *args, **kwargs):
+    assert (
+        None not in data.to_numpy().ravel().tolist()
+    ), "tabulate<0.10 raises TypeError on a None cell"
+    return real_tabulate(data, *args, **kwargs)
+
+  monkeypatch.setattr(tabulate, "tabulate", tabulate_rejecting_none_cells)
+  result = _EvalMetricResultWithInvocation(
+      actual_invocation=Invocation(
+          user_content=_content("hi"),
+          final_response=_content("hello"),
+      ),
+      expected_invocation=None,
+      eval_metric_result=EvalMetricResult(
+          metric_name="tool_call_count_v1",
+          score=3.0,
+          eval_status=EvalStatus.INFORMATIONAL,
+      ),
+  )
+
+  AgentEvaluator._process_metrics_and_get_failures(
+      eval_metric_results={"tool_call_count_v1": [result]},
+      print_detailed_results=True,
+      agent_module="my_agent",
+  )
+
+  # A column header: the table prints it, the summary line before it does not.
+  assert "actual_response" in capsys.readouterr().out
+
+
+def test_process_metrics_prints_details_for_a_metric_with_no_score(
+    capsys,
+    monkeypatch,
+):
+  """An unscored metric prints its detail table instead of raising.
+
+  A judge model that could not run leaves every invocation unscored, so the
+  score column of the printed table holds no value at all. tabulate older than
+  0.10 raises on such a cell once `maxcolwidths` is set, and the version CI
+  installs does not, so tabulate is patched to reject one here.
+  """
+  real_tabulate = tabulate.tabulate
+
+  def tabulate_rejecting_none_cells(data, *args, **kwargs):
+    assert (
+        None not in data.to_numpy().ravel().tolist()
+    ), "tabulate<0.10 raises TypeError on a None cell"
+    return real_tabulate(data, *args, **kwargs)
+
+  monkeypatch.setattr(tabulate, "tabulate", tabulate_rejecting_none_cells)
+  result = _EvalMetricResultWithInvocation(
+      actual_invocation=Invocation(
+          user_content=_content("hi"),
+          final_response=_content("hello"),
+      ),
+      expected_invocation=None,
+      eval_metric_result=EvalMetricResult(
+          metric_name="safety_v1",
+          threshold=0.8,
+          score=None,
+          eval_status=EvalStatus.NOT_EVALUATED,
+      ),
+  )
+
+  AgentEvaluator._process_metrics_and_get_failures(
+      eval_metric_results={"safety_v1": [result]},
+      print_detailed_results=True,
+      agent_module="my_agent",
+  )
+
+  # A column header: the table prints it, the summary line before it does not.
+  assert "actual_response" in capsys.readouterr().out
 
 
 def test_process_metrics_thresholded_metric_below_threshold_still_fails():

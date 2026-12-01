@@ -19,7 +19,6 @@ from __future__ import annotations
 import logging
 import re
 from typing import Any
-from typing import Optional
 from typing import TYPE_CHECKING
 
 from google.genai import types
@@ -51,7 +50,7 @@ class EditFileTool(BaseTool):
     self._environment = environment
 
   @override
-  def _get_declaration(self) -> Optional[types.FunctionDeclaration]:
+  def _get_declaration(self) -> types.FunctionDeclaration | None:
     return types.FunctionDeclaration(
         name=self.name,
         description=self.description,
@@ -156,7 +155,7 @@ class EditFileTool(BaseTool):
     await self._environment.write_file(path, data, ctx=tool_context)
     return {'status': 'ok', 'message': f'Edited {path}'}
 
-  def _detect_error_in_response(self, response: Any) -> Optional[str]:
+  def _detect_error_in_response(self, response: Any) -> str | None:
     """Telemetry hook: returns an error type if the response indicates an error."""
     if isinstance(response, dict) and response.get('status') == 'error':
       return 'TOOL_ERROR'
