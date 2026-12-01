@@ -178,8 +178,7 @@ def _is_rewind_tombstone(artifact: types.Part) -> bool:
 
 # GCS object metadata values are strings only, so GcsArtifactService stores the
 # caller's custom_metadata as one JSON object under this key.
-# FsspecArtifactService decodes it the same way, so objects written by either
-# service load identically through both.
+# FsspecArtifactService decodes it the same way when reading such objects.
 _GCS_CUSTOM_METADATA_KEY = "adkCustomMetadata"
 
 
@@ -190,9 +189,11 @@ def _decode_gcs_custom_metadata(
 
   Objects written before custom_metadata was stored as JSON hold the caller's
   values as plain strings. They are returned unchanged rather than parsed, so a
-  legacy ``"3"`` or ``"false"`` stays a string. An object whose reserved key
-  does not hold a JSON object, such as one where the caller used that key
-  before it was reserved, is treated as legacy too. Decoding never raises.
+  legacy ``"3"`` or ``"false"`` stays a string. The reserved key is decoded only
+  when it is the object's sole user key and holds a JSON object, as on objects
+  written with JSON metadata. Otherwise, such as when the caller used that key
+  alongside others before it was reserved, the object is treated as legacy.
+  Decoding never raises.
 
   Args:
       user_metadata: The object's metadata without ADK's other bookkeeping
@@ -203,7 +204,7 @@ def _decode_gcs_custom_metadata(
       ``user_metadata`` unchanged for legacy objects.
   """
   encoded = user_metadata.get(_GCS_CUSTOM_METADATA_KEY)
-  if isinstance(encoded, str):
+  if len(user_metadata) == 1 and isinstance(encoded, str):
     try:
       decoded = json.loads(encoded)
     except (ValueError, RecursionError):

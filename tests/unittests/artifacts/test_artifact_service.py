@@ -5465,12 +5465,18 @@ async def test_gcs_rejects_custom_metadata_over_size_limit():
         '"text"',
         "{",
         pytest.param("[" * 100_000 + "]" * 100_000, id="too_deep"),
+        pytest.param('{"x": 1}', id="json_object"),
+        pytest.param("{}", id="empty_json_object"),
     ],
 )
-async def test_gcs_legacy_reserved_key_without_json_object_stays_strings(
+async def test_gcs_legacy_reserved_key_with_other_keys_stays_strings(
     reserved_value,
 ):
-  """A legacy caller value under the reserved key is read as legacy strings."""
+  """A legacy caller value under the reserved key is read as legacy strings.
+
+  The reserved key is decoded only when it is the sole user key, so a legacy
+  JSON object stored there next to other keys does not hide those keys.
+  """
   service = mock_gcs_artifact_service()
   scope = dict(
       app_name="app",
@@ -5544,3 +5550,54 @@ async def test_gcs_custom_metadata_json_round_trip_coercions():
   fetched = await service.get_artifact_version(**scope)
 
   assert fetched.custom_metadata == {"pair": [1, 2], "pages": {"1": "intro"}}
+
+
+@pytest.mark.parametrize(
+    "custom_metadata",
+    [None, {}, {"adkCustomMetadata": '{"x": 1}'}, {"adkIsText": "false"}],
+    ids=["none", "empty", "reserved_only", "internal_only"],
+)
+async def test_gcs_empty_custom_metadata_is_not_stored(custom_metadata):
+  """Without caller metadata, no JSON key is written, as before this change."""
+  service = mock_gcs_artifact_service()
+  scope = dict(
+      app_name="app",
+      user_id="user",
+      session_id="session",
+      filename="report.txt",
+  )
+  await service.save_artifact(
+      **scope,
+      artifact=types.Part(text="hello"),
+      custom_metadata=custom_metadata,
+  )
+
+  stored = service.bucket.blob("app/user/session/report.txt/0").metadata
+  assert stored == {"adkIsText": "true"}
+  assert (await service.get_artifact_version(**scope)).custom_metadata == {}
+  listed = await service.list_artifact_versions(**scope)
+  assert [v.custom_metadata for v in listed] == [{}]
+
+
+@pytest.mark.parametrize(
+    "value",
+    [float("nan"), float("inf"), float("-inf"), [1.0, float("nan")]],
+    ids=["nan", "inf", "negative_inf", "nested_nan"],
+)
+async def test_gcs_rejects_non_finite_float_custom_metadata(value):
+  """NaN and infinity are not valid JSON and fail before any blob is written."""
+  service = mock_gcs_artifact_service()
+  scope = dict(
+      app_name="app",
+      user_id="user",
+      session_id="session",
+      filename="report.txt",
+  )
+
+  with pytest.raises(InputValidationError, match="finite float"):
+    await service.save_artifact(
+        **scope,
+        artifact=types.Part(text="hello"),
+        custom_metadata={"value": value},
+    )
+  assert await service.list_versions(**scope) == []

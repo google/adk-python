@@ -78,7 +78,9 @@ def _user_metadata(
   }
 
 
-def _encode_user_metadata(custom_metadata: dict[str, Any] | None) -> str:
+def _encode_user_metadata(
+    custom_metadata: dict[str, Any] | None,
+) -> str | None:
   """Encodes caller metadata as the JSON object stored on the blob.
 
   A JSON round trip returns tuples as lists and non-string dict keys as
@@ -89,26 +91,33 @@ def _encode_user_metadata(custom_metadata: dict[str, Any] | None) -> str:
 
   Returns:
       The compact JSON object, with non-ASCII characters kept as is so they
-      count once toward the GCS metadata size limit.
+      count once toward the GCS metadata size limit, or None if there is no
+      caller metadata to store.
 
   Raises:
-      InputValidationError: If a value cannot be represented as JSON, or a
-        key or string is not valid Unicode text.
+      InputValidationError: If a value cannot be represented as JSON, such as
+        NaN or infinity, or a key or string is not valid Unicode text.
   """
   user_metadata = {
       key: value
       for key, value in _user_metadata(custom_metadata).items()
       if key != _GCS_CUSTOM_METADATA_KEY
   }
+  if not user_metadata:
+    return None
   try:
     encoded = json.dumps(
-        user_metadata, ensure_ascii=False, separators=(",", ":")
+        user_metadata,
+        ensure_ascii=False,
+        allow_nan=False,
+        separators=(",", ":"),
     )
   except (TypeError, ValueError) as e:
     raise InputValidationError(
         "custom_metadata must contain only JSON-serializable values (str,"
-        " int, float, bool, None, list, dict) to be stored in GCS. Convert"
-        f" other values, such as datetime or bytes, before saving: {e}"
+        " int, finite float, bool, None, list, dict) to be stored in GCS."
+        " Convert other values, such as datetime, bytes, or NaN, before"
+        f" saving: {e}"
     ) from e
   try:
     # GCS stores metadata as UTF-8, which cannot hold lone surrogates.
@@ -353,9 +362,10 @@ class GcsArtifactService(BaseArtifactService):
       artifact_util._validate_session_id_for_flat_storage(session_id)
 
     artifact = ensure_part(artifact)
-    blob_metadata = {
-        _GCS_CUSTOM_METADATA_KEY: _encode_user_metadata(custom_metadata)
-    }
+    blob_metadata: dict[str, str] = {}
+    encoded_metadata = _encode_user_metadata(custom_metadata)
+    if encoded_metadata is not None:
+      blob_metadata[_GCS_CUSTOM_METADATA_KEY] = encoded_metadata
     if artifact.inline_data and artifact.inline_data.display_name:
       blob_metadata[_GCS_DISPLAY_NAME_METADATA_KEY] = (
           artifact.inline_data.display_name

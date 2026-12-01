@@ -2041,8 +2041,14 @@ async def test_reads_and_versions_match_artifacts_written_by_gcs_service(
         {"step": "0"},
         {"adkCustomMetadata": "caller value", "step": "0"},
         {"adkCustomMetadata": "[1]", "step": "0"},
+        {"adkCustomMetadata": '{"x": 1}', "step": "0"},
     ],
-    ids=["plain", "reserved_key_not_json", "reserved_key_not_object"],
+    ids=[
+        "plain",
+        "reserved_key_not_json",
+        "reserved_key_not_object",
+        "reserved_key_object_with_other_keys",
+    ],
 )
 async def test_reads_typed_and_legacy_metadata_written_for_gcs_service(
     store: FakeFsspecObjectStore, legacy: dict[str, str]
