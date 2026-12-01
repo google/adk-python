@@ -1283,6 +1283,71 @@ class TestGenerateInferencesFromRootAgent:
     # Verify that the _LiveSession constructor was called
     mock_live_session_cls.assert_called_once()
 
+  @pytest.mark.asyncio
+  async def test_records_a_duration_for_each_live_invocation(
+      self, mocker, mock_runner, mock_session_service
+  ):
+    """Live turns are timed too, so invocation_duration_v1 is not n/a."""
+    mock_user_sim = mocker.MagicMock(spec=UserSimulator)
+
+    async def get_next_user_message_side_effect(*args, **kwargs):
+      count = mock_user_sim.get_next_user_message.call_count
+      if count <= 2:
+        return NextUserMessage(
+            status=UserSimulatorStatus.SUCCESS,
+            user_message=types.Content(
+                parts=[types.Part(text=f"message {count}")]
+            ),
+        )
+      return NextUserMessage(status=UserSimulatorStatus.STOP_SIGNAL_DETECTED)
+
+    mock_user_sim.get_next_user_message = mocker.AsyncMock(
+        side_effect=get_next_user_message_side_effect
+    )
+    mock_generate_inferences_live = mocker.patch(
+        "google.adk.evaluation.evaluation_generator.EvaluationGenerator._generate_inferences_for_single_user_invocation_live"
+    )
+    mocker.patch(
+        "google.adk.evaluation.evaluation_generator.EvaluationGenerator._get_app_details_by_invocation_id"
+    )
+    mock_convert = mocker.patch(
+        "google.adk.evaluation.evaluation_generator.EvaluationGenerator.convert_events_to_eval_invocations"
+    )
+    mock_live_session = mocker.MagicMock()
+    mock_live_session.__aenter__ = mocker.AsyncMock(
+        return_value=mock_live_session
+    )
+    mock_live_session.__aexit__ = mocker.AsyncMock(return_value=None)
+    mock_live_session.live_finished = asyncio.Event()
+    mocker.patch(
+        "google.adk.evaluation.evaluation_generator._LiveSession",
+        return_value=mock_live_session,
+    )
+
+    invocation_ids = []
+
+    async def mock_generate_inferences_live_side_effect(*args, **kwargs):
+      invocation_id = kwargs["current_invocation_id"]
+      invocation_ids.append(invocation_id)
+      yield _build_event("user", kwargs["user_message"].parts, invocation_id)
+      yield _build_event("agent", [types.Part(text="ok")], invocation_id)
+
+    mock_generate_inferences_live.side_effect = (
+        mock_generate_inferences_live_side_effect
+    )
+
+    await EvaluationGenerator._generate_inferences_from_root_agent_live(
+        root_agent=mocker.MagicMock(),
+        user_simulator=mock_user_sim,
+    )
+
+    durations = mock_convert.call_args.args[2]
+    # One entry per turn, keyed by that turn's invocation id.
+    assert len(invocation_ids) == 2
+    assert set(durations) == set(invocation_ids)
+    assert all(value >= 0 for value in durations.values())
+    assert all(value == round(value, 3) for value in durations.values())
+
 
 class TestGenerateResponses:
   """Test cases for EvaluationGenerator.generate_responses method."""

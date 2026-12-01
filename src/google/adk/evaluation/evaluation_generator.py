@@ -834,6 +834,7 @@ class EvaluationGenerator:
       live_session = _LiveSession(runner, session, user_id, session_id)
       await live_session.__aenter__()
 
+      durations_by_invocation_id: dict[str, float] = {}
       try:
         turn_idx = 0
         while True:
@@ -854,6 +855,12 @@ class EvaluationGenerator:
 
             logger.info("Waiting for model to complete turn %d...", turn_idx)
 
+            # Times the agent's turn: from sending the user turn until the
+            # model reports turn completion. The simulator's turnaround stays
+            # outside, as on the non-live path. Model and tool time are not
+            # split out: the model streams over one connection held open for
+            # the whole session, so there is no per-turn model call to time.
+            started_at = time.monotonic()
             async for (
                 event
             ) in EvaluationGenerator._generate_inferences_for_single_user_invocation_live(
@@ -867,8 +874,14 @@ class EvaluationGenerator:
               events.append(event)
 
             if live_session.live_finished.is_set():
+              # The session ended mid-turn, so the turn never completed and
+              # its time is not a turn duration.
               logger.info("Live session finished signal detected.")
               break
+            # Rounded to milliseconds, as on the non-live path.
+            durations_by_invocation_id[live_session.current_invocation_id] = (
+                round(time.monotonic() - started_at, 3)
+            )
           else:  # no message generated
             break
       finally:
@@ -882,6 +895,7 @@ class EvaluationGenerator:
       return EvaluationGenerator.convert_events_to_eval_invocations(
           EvaluationGenerator._normalize_live_transcriptions(events),
           app_details_by_invocation_id,
+          durations_by_invocation_id,
       )
 
   @staticmethod
