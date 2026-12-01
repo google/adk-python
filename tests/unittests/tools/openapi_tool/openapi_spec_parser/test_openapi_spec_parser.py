@@ -16,6 +16,7 @@ from typing import Any
 from typing import Dict
 
 from google.adk.tools.openapi_tool.openapi_spec_parser.openapi_spec_parser import OpenApiSpecParser
+from jsonschema import Draft202012Validator
 import pytest
 
 
@@ -960,3 +961,30 @@ def test_sanitize_schema_types_removes_all_invalid_list(openapi_spec_generator):
 
   # Type field should be removed entirely
   assert "type" not in sanitized["schema"]
+
+
+def test_parse_preserves_object_values_in_schema_examples_and_defaults(
+    openapi_spec_generator,
+):
+  """Schema instance values remain valid after parsing an operation."""
+  value = {"type": "invoice", "amount": 1}
+  schema = {
+      "type": "object",
+      "properties": {"amount": {"type": "INTEGER"}},
+      "default": value,
+      "enum": [value],
+      "examples": [{"type": "STRING", "amount": 1}],
+  }
+  spec = create_minimal_openapi_spec()
+  spec["paths"]["/test"]["get"]["parameters"] = [
+      {"name": "filter", "in": "query", "schema": schema}
+  ]
+
+  parsed = openapi_spec_generator.parse(spec)[0].parameters[0].param_schema
+  result = parsed.model_dump(exclude_none=True)
+
+  assert parsed.default == value
+  assert parsed.enum == [value]
+  assert parsed.examples == [{"type": "STRING", "amount": 1}]
+  assert result["properties"]["amount"]["type"] == "integer"
+  assert Draft202012Validator(result).is_valid(value)
