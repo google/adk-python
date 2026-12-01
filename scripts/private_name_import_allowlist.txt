@@ -130,7 +130,6 @@ src/google/adk/evaluation/_eval_case_result_multi_run_aggregator.py: google.adk.
 src/google/adk/evaluation/_tool_parameter_match_evaluator.py: google.adk.evaluation.eval_metrics._get_metric_threshold
 src/google/adk/evaluation/_tool_parameter_match_evaluator.py: google.adk.evaluation.evaluator._validate_invocation_lengths
 src/google/adk/evaluation/agent_evaluator.py: google.adk.evaluation.eval_metrics._get_metric_threshold
-src/google/adk/evaluation/custom_metric_evaluator.py: google.adk.utils._sync_runner._is_async_callable
 src/google/adk/evaluation/evaluation_generator.py: google.adk.evaluation.request_intercepter_plugin._RequestIntercepterPlugin
 src/google/adk/evaluation/final_response_match_v1.py: google.adk.evaluation.eval_metrics._get_metric_threshold
 src/google/adk/evaluation/final_response_match_v1.py: google.adk.evaluation.evaluator._validate_invocation_lengths
@@ -138,7 +137,6 @@ src/google/adk/evaluation/hallucinations_v1.py: google.adk.evaluation.evaluator.
 src/google/adk/evaluation/llm_as_judge.py: google.adk.evaluation.eval_metrics._get_metric_threshold
 src/google/adk/evaluation/llm_as_judge.py: google.adk.evaluation.evaluator._validate_invocation_lengths
 src/google/adk/evaluation/local_eval_service.py: google.adk.evaluation.evaluation_generator._get_eval_session_app_name_and_user_id
-src/google/adk/evaluation/local_eval_service.py: google.adk.utils._sync_runner._is_async_callable
 src/google/adk/evaluation/metric_evaluator_registry.py: google.adk.evaluation._efficiency_evaluators._InferenceCallCountV1Evaluator
 src/google/adk/evaluation/metric_evaluator_registry.py: google.adk.evaluation._efficiency_evaluators._InvocationDurationV1Evaluator
 src/google/adk/evaluation/metric_evaluator_registry.py: google.adk.evaluation._efficiency_evaluators._TokenUsageV1Evaluator
@@ -275,10 +273,7 @@ src/google/adk/flows/llm_flows/functions.py: google.adk.flows.llm_flows.tools._l
 src/google/adk/flows/llm_flows/functions.py: google.adk.flows.llm_flows.tools._live_caller._launch_non_blocking_call_live
 src/google/adk/flows/llm_flows/functions.py: google.adk.flows.llm_flows.tools._live_caller._message_content_for_user
 src/google/adk/flows/llm_flows/functions.py: google.adk.flows.llm_flows.tools._live_caller._process_function_live_helper
-src/google/adk/flows/llm_flows/functions.py: google.adk.flows.llm_flows.tools._thread_pool._TOOL_THREAD_POOLS
-src/google/adk/flows/llm_flows/functions.py: google.adk.flows.llm_flows.tools._thread_pool._TOOL_THREAD_POOL_LOCK
 src/google/adk/flows/llm_flows/functions.py: google.adk.flows.llm_flows.tools._thread_pool._call_tool_in_thread_pool
-src/google/adk/flows/llm_flows/functions.py: google.adk.flows.llm_flows.tools._thread_pool._get_tool_thread_pool
 src/google/adk/flows/llm_flows/functions.py: google.adk.flows.llm_flows.tools._thread_pool._is_sync_tool
 src/google/adk/flows/llm_flows/identity.py: google.adk.flows.llm_flows.prompt._identity._IdentityLlmRequestProcessor
 src/google/adk/flows/llm_flows/instructions.py: google.adk.flows.llm_flows.prompt._instructions._INSTRUCTION_BEGIN
@@ -323,10 +318,6 @@ src/google/adk/flows/llm_flows/tools/_live_caller.py: google.adk.flows.llm_flows
 src/google/adk/flows/llm_flows/tools/_live_caller.py: google.adk.flows.llm_flows.tools._caller._execute_single_prepared_call
 src/google/adk/flows/llm_flows/tools/_live_caller.py: google.adk.flows.llm_flows.tools._caller._prepare_single
 src/google/adk/flows/llm_flows/tools/_live_caller.py: google.adk.flows.llm_flows.tools._thread_pool._call_tool_in_thread_pool
-src/google/adk/flows/llm_flows/tools/_thread_pool.py: google.adk.utils._sync_runner._TOOL_THREAD_POOLS
-src/google/adk/flows/llm_flows/tools/_thread_pool.py: google.adk.utils._sync_runner._TOOL_THREAD_POOL_LOCK
-src/google/adk/flows/llm_flows/tools/_thread_pool.py: google.adk.utils._sync_runner._get_tool_thread_pool
-src/google/adk/flows/llm_flows/tools/_thread_pool.py: google.adk.utils._sync_runner._use_executor_for_sync_callables
 src/google/adk/integrations/agent_identity/gcp_auth_provider.py: google.adk.integrations.agent_identity._agent_identity_credentials_provider._AgentIdentityCredentialsProvider
 src/google/adk/integrations/agent_identity/gcp_auth_provider.py: google.adk.integrations.agent_identity._iam_connector_credentials_provider._IamConnectorCredentialsProvider
 src/google/adk/integrations/bigquery/client.py: google.adk.utils._telemetry_context._surface_user_agent
@@ -442,7 +433,6 @@ src/google/adk/telemetry/tracing.py: google.adk.auth.auth_credential._redact_cre
 src/google/adk/telemetry/tracing.py: google.adk.telemetry._serialization._mask_credential_values
 src/google/adk/telemetry/tracing.py: google.adk.telemetry.context._TRUTHY_ENV_VALUES
 src/google/adk/tools/_automatic_function_calling_util.py: google.adk.tools._gemini_schema_util._sanitize_schema_formats_for_gemini
-src/google/adk/tools/_automatic_function_calling_util.py: google.adk.utils._callable_utils._is_routine
 src/google/adk/tools/_function_parameter_parse_util.py: google.adk.tools._gemini_schema_util._dereference_schema
 src/google/adk/tools/_google_credentials.py: google.adk.auth._kms_encryptor._check_kms_encrypted_fields
 src/google/adk/tools/_node_tool.py: google.adk.workflow._parallel_worker._ParallelWorker
@@ -461,9 +451,7 @@ src/google/adk/tools/computer_use/computer_use_toolset.py: google.adk.utils.mode
 src/google/adk/tools/environment_simulation/environment_simulation_engine.py: google.adk.tools.environment_simulation.environment_simulation_config._DEFAULT_THINKING_CONFIG
 src/google/adk/tools/environment_simulation/environment_simulation_engine.py: google.adk.utils.model_name_utils._with_gemini_4_thinking_level
 src/google/adk/tools/function_tool.py: google.adk.tools._node_tool._run_node_in_tool_context
-src/google/adk/tools/function_tool.py: google.adk.utils._sync_runner._invoke_callable
 src/google/adk/tools/function_tool.py: google.adk.utils._sync_runner._use_sync_callable_context
-src/google/adk/tools/function_tool.py: google.adk.utils._sync_runner._use_sync_callable_runner
 src/google/adk/tools/google_search_tool.py: google.adk.utils.model_name_utils._is_managed_agent
 src/google/adk/tools/load_web_page.py: google.adk.tools._url_validator._RequestTarget
 src/google/adk/tools/load_web_page.py: google.adk.tools._url_validator._ResolvedAddress
@@ -478,8 +466,6 @@ src/google/adk/tools/load_web_page.py: google.adk.tools._url_validator._resolve_
 src/google/adk/tools/mcp_tool/mcp_tool.py: google.adk.tools._gemini_schema_util._to_gemini_schema
 src/google/adk/tools/mcp_tool/mcp_tool.py: google.adk.tools.mcp_tool.mcp_session_manager._http_debug_var
 src/google/adk/tools/mcp_tool/mcp_tool.py: google.adk.tools.mcp_tool.mcp_session_manager._is_session_terminated_error
-src/google/adk/tools/mcp_tool/mcp_tool.py: google.adk.utils._sync_runner._invoke_callable
-src/google/adk/tools/mcp_tool/mcp_tool.py: google.adk.utils._sync_runner._is_async_callable
 src/google/adk/tools/mcp_tool/mcp_toolset.py: google.adk.tools.mcp_tool.mcp_session_manager._http_debug_var
 src/google/adk/tools/mcp_tool/mcp_toolset.py: google.adk.tools.mcp_tool.mcp_session_manager._is_session_terminated_error
 src/google/adk/tools/mcp_tool/mcp_toolset.py: google.adk.tools.mcp_tool.mcp_tool._RESERVED_TOOL_NAMES
@@ -530,9 +516,6 @@ src/google/adk/workflow/_dynamic_node_scheduler.py: google.adk.workflow.utils._r
 src/google/adk/workflow/_function_node.py: google.adk.tools._function_tool_declarations._build_parameters_json_schema
 src/google/adk/workflow/_function_node.py: google.adk.tools._function_tool_declarations._build_response_json_schema
 src/google/adk/workflow/_function_node.py: google.adk.utils._schema_utils._unwrap_content_payload
-src/google/adk/workflow/_function_node.py: google.adk.utils._sync_runner._invoke_callable
-src/google/adk/workflow/_function_node.py: google.adk.utils._sync_runner._resolve_sync_callable_runner
-src/google/adk/workflow/_function_node.py: google.adk.utils._sync_runner._use_sync_callable_runner
 src/google/adk/workflow/_llm_agent_wrapper.py: google.adk.events._rewind_events._apply_rewinds
 src/google/adk/workflow/_llm_agent_wrapper.py: google.adk.tools.agent_tool._TaskAgentTool
 src/google/adk/workflow/_node_runner.py: google.adk.events._branch_path._BranchPath

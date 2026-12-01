@@ -35,8 +35,8 @@ from . import _function_parameter_parse_util
 from . import _function_tool_declarations
 from ..features import FeatureName
 from ..features import is_feature_enabled
-from ..utils._callable_utils import _is_routine
 from ..utils._callable_utils import get_callable_doc
+from ..utils._callable_utils import is_routine
 from ..utils._callable_utils import unwrap_callable
 from ..utils.variant_utils import GoogleLLMVariant
 from ._gemini_schema_util import _sanitize_schema_formats_for_gemini
@@ -220,7 +220,7 @@ def _get_return_type(func: Callable[..., Any]) -> types.Type:
 
 def _get_legacy_callable_doc(func: Callable[..., Any]) -> str | None:
   """Preserves raw __doc__ for routines, falling back to get_callable_doc."""
-  if _is_routine(func):
+  if is_routine(func):
     return func.__doc__
   return get_callable_doc(func) or None
 

@@ -36,7 +36,7 @@ from google.adk.events.event import Event as AdkEvent
 from google.adk.events.request_input import RequestInput
 from google.adk.runners import Runner
 from google.adk.sessions import InMemorySessionService
-from google.adk.utils._sync_runner import _use_sync_callable_runner
+from google.adk.utils._sync_runner import use_sync_callable_runner
 from google.adk.workflow import FunctionNode
 from google.adk.workflow import START
 from google.adk.workflow._function_node import _sync_to_async_gen
@@ -2116,7 +2116,7 @@ async def test_sync_generator_cancelled_mid_next_raises_cancelled_error() -> (
     )
 
   try:
-    with _use_sync_callable_runner(run_on_executor):
+    with use_sync_callable_runner(run_on_executor):
       agen = _sync_to_async_gen(slow_gen())
       next_task = asyncio.create_task(agen.__anext__())
       await asyncio.to_thread(started.wait, 5)
@@ -2161,7 +2161,7 @@ async def test_sync_generator_preserves_thread_local_state_across_yields() -> (
     )
 
   try:
-    with _use_sync_callable_runner(run_on_executor):
+    with use_sync_callable_runner(run_on_executor):
       items = [item async for item in _sync_to_async_gen(stateful_gen())]
   finally:
     executor.shutdown(wait=True)
@@ -2203,7 +2203,7 @@ async def test_sync_generator_driving_nested_generator_does_not_deadlock() -> (
     return [item async for item in _sync_to_async_gen(outer_gen())]
 
   try:
-    with _use_sync_callable_runner(run_on_executor):
+    with use_sync_callable_runner(run_on_executor):
       items = await asyncio.wait_for(drain_outer(), timeout=5)
   finally:
     executor.shutdown(wait=True, cancel_futures=True)
@@ -2229,7 +2229,7 @@ async def test_concurrent_sync_generators_do_not_hold_pool_workers_between_yield
     )
 
   try:
-    with _use_sync_callable_runner(run_on_executor):
+    with use_sync_callable_runner(run_on_executor):
       gens = [_sync_to_async_gen(two_step_gen(i)) for i in range(3)]
       try:
         first_items = [
@@ -2279,7 +2279,7 @@ async def test_concurrent_sync_generator_steps_are_bounded_by_max_workers() -> (
     return [item async for item in _sync_to_async_gen(slow_gen(idx))]
 
   try:
-    with _use_sync_callable_runner(run_on_executor):
+    with use_sync_callable_runner(run_on_executor):
       results = await asyncio.wait_for(
           asyncio.gather(*(consume(i) for i in range(3))), timeout=10
       )
@@ -2310,7 +2310,7 @@ async def test_sync_generator_finally_raising_does_not_hang_pool_worker() -> (
     )
 
   try:
-    with _use_sync_callable_runner(run_on_executor):
+    with use_sync_callable_runner(run_on_executor):
       # Exhaustion path: finally raises inside next().
       agen = _sync_to_async_gen(raising_finally_gen())
       assert await asyncio.wait_for(agen.__anext__(), timeout=2) == 1
@@ -2357,7 +2357,7 @@ async def test_sync_generator_closed_as_step_enters_pool_does_not_hang() -> (
     )
 
   try:
-    with _use_sync_callable_runner(gated_runner):
+    with use_sync_callable_runner(gated_runner):
       agen = _sync_to_async_gen(simple_gen())
       gate.set()
       assert await asyncio.wait_for(agen.__anext__(), timeout=2) == 1

@@ -37,9 +37,9 @@ from ..utils import _schema_utils
 from ..utils._callable_utils import CallableSpec
 from ..utils._callable_utils import unwrap_callable
 # Re-exported for callers importing from `function_tool`.
-from ..utils._sync_runner import _invoke_callable
 from ..utils._sync_runner import _use_sync_callable_context
-from ..utils._sync_runner import _use_sync_callable_runner  # noqa: F401
+from ..utils._sync_runner import invoke_callable as _invoke_callable
+from ..utils._sync_runner import use_sync_callable_runner as _use_sync_callable_runner  # noqa: F401
 from ..utils.variant_utils import GoogleLLMVariant
 from ._automatic_function_calling_util import build_function_declaration
 from .base_tool import BaseTool
@@ -472,7 +472,7 @@ class FunctionTool(BaseTool):
       return True
 
     # For callables without Python code objects (e.g. C builtins like bin):
-    # Traceback terminates in utils._sync_runner._invoke_callable (or
+    # Traceback terminates in utils._sync_runner.invoke_callable (or
     # FunctionTool._invoke_callable / invoke / run_async). We check both the
     # code object and frame function name to confirm the TypeError originated at
     # the invocation call-site.
@@ -483,6 +483,7 @@ class FunctionTool(BaseTool):
         curr.tb_frame.f_code is _invoke_callable.__code__
         or curr.tb_frame.f_code.co_name
         in (
+            "invoke_callable",
             "_invoke_callable",
             "invoke",
             "run_async",
