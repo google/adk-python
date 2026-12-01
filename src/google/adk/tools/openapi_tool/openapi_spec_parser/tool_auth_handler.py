@@ -23,7 +23,6 @@ from typing import Final
 from typing import Iterator
 from typing import Literal
 from typing import NamedTuple
-from typing import Optional
 
 from pydantic import BaseModel
 
@@ -76,8 +75,8 @@ class AuthPreparationResult(BaseModel):
   """Result of the credential preparation process."""
 
   state: AuthPreparationState
-  auth_scheme: Optional[AuthScheme] = None
-  auth_credential: Optional[AuthCredential] = None
+  auth_scheme: AuthScheme | None = None
+  auth_credential: AuthCredential | None = None
 
 
 def _scheme_type_name(auth_scheme: AuthScheme) -> str:
@@ -97,8 +96,8 @@ class ToolContextCredentialStore:
 
   def _get_legacy_credential_key(
       self,
-      auth_scheme: Optional[AuthScheme],
-      auth_credential: Optional[AuthCredential],
+      auth_scheme: AuthScheme | None,
+      auth_credential: AuthCredential | None,
   ) -> str:
     if auth_credential and auth_credential.oauth2:
       auth_credential = auth_credential.model_copy(deep=True)
@@ -126,8 +125,8 @@ class ToolContextCredentialStore:
 
   def get_credential_key(
       self,
-      auth_scheme: Optional[AuthScheme],
-      auth_credential: Optional[AuthCredential],
+      auth_scheme: AuthScheme | None,
+      auth_credential: AuthCredential | None,
   ) -> str:
     """Generates a unique key for the given auth scheme and credential."""
 
@@ -162,9 +161,9 @@ class ToolContextCredentialStore:
 
   def get_credential(
       self,
-      auth_scheme: Optional[AuthScheme],
-      auth_credential: Optional[AuthCredential],
-  ) -> Optional[AuthCredential]:
+      auth_scheme: AuthScheme | None,
+      auth_credential: AuthCredential | None,
+  ) -> AuthCredential | None:
     if not self.tool_context:
       return None
 
@@ -190,7 +189,7 @@ class ToolContextCredentialStore:
   def store_credential(
       self,
       key: str,
-      auth_credential: Optional[AuthCredential],
+      auth_credential: AuthCredential | None,
   ) -> None:
     if self.tool_context:
       if auth_credential is None:
@@ -229,12 +228,12 @@ class ToolAuthHandler:
   def __init__(
       self,
       tool_context: ToolContext | None,
-      auth_scheme: Optional[AuthScheme],
-      auth_credential: Optional[AuthCredential],
-      credential_exchanger: Optional[BaseAuthCredentialExchanger] = None,
-      credential_store: Optional["ToolContextCredentialStore"] = None,
+      auth_scheme: AuthScheme | None,
+      auth_credential: AuthCredential | None,
+      credential_exchanger: BaseAuthCredentialExchanger | None = None,
+      credential_store: ToolContextCredentialStore | None = None,
       *,
-      credential_key: Optional[str] = None,
+      credential_key: str | None = None,
   ):
     self.tool_context = tool_context
     self.auth_scheme = (
@@ -250,7 +249,7 @@ class ToolAuthHandler:
     self.credential_store = credential_store
     self.should_store_credential = True
 
-  def _get_credential_key_override(self) -> Optional[str]:
+  def _get_credential_key_override(self) -> str | None:
     """Returns a user-provided credential_key if available."""
     if self._credential_key:
       return self._credential_key
@@ -276,12 +275,12 @@ class ToolAuthHandler:
   def from_tool_context(
       cls,
       tool_context: ToolContext | None,
-      auth_scheme: Optional[AuthScheme],
-      auth_credential: Optional[AuthCredential],
-      credential_exchanger: Optional[BaseAuthCredentialExchanger] = None,
+      auth_scheme: AuthScheme | None,
+      auth_credential: AuthCredential | None,
+      credential_exchanger: BaseAuthCredentialExchanger | None = None,
       *,
-      credential_key: Optional[str] = None,
-  ) -> "ToolAuthHandler":
+      credential_key: str | None = None,
+  ) -> ToolAuthHandler:
     """Creates a ToolAuthHandler instance from a ToolContext."""
     credential_store = ToolContextCredentialStore(tool_context)
     return cls(
@@ -295,7 +294,7 @@ class ToolAuthHandler:
 
   async def _get_existing_credential(
       self,
-  ) -> Optional[AuthCredential]:
+  ) -> AuthCredential | None:
     """Checks for and returns an existing, exchanged credential."""
     if self.credential_store:
       existing_credential = self.credential_store.get_credential(

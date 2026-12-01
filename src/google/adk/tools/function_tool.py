@@ -24,9 +24,7 @@ from typing import Any
 from typing import Callable
 from typing import cast
 from typing import Iterable
-from typing import Optional
 from typing import TYPE_CHECKING
-from typing import Union
 
 from google.genai import types
 import pydantic
@@ -185,7 +183,7 @@ class FunctionTool(BaseTool):
       self,
       func: Callable[..., Any],
       *,
-      require_confirmation: Union[bool, Callable[..., bool]] = False,
+      require_confirmation: bool | Callable[..., bool] = False,
   ):
     """Initializes the FunctionTool. Extracts metadata from a callable object.
 
@@ -230,7 +228,7 @@ class FunctionTool(BaseTool):
     return cached[1]
 
   @override
-  def _get_declaration(self) -> Optional[types.FunctionDeclaration]:
+  def _get_declaration(self) -> types.FunctionDeclaration | None:
     if self.func is None:
       return None
     # `ignore_params` drops the function context and input_stream (for streaming
@@ -466,7 +464,7 @@ class FunctionTool(BaseTool):
       target_code = getattr(target.__call__, "__code__", None)
 
     if target_code is not None:
-      curr: Optional[TracebackType] = tb
+      curr: TracebackType | None = tb
       while curr:
         if curr.tb_frame.f_code is target_code:
           return False
@@ -640,7 +638,7 @@ You could retry calling this tool, but it is IMPORTANT for you to provide all th
         tool_context=tool_context,
     )
 
-  def _detect_error_in_response(self, response: Any) -> Optional[str]:
+  def _detect_error_in_response(self, response: Any) -> str | None:
     """Telemetry hook: returns an error type if the response indicates an error."""
     if isinstance(response, dict) and response.get("error"):
       return "TOOL_ERROR"

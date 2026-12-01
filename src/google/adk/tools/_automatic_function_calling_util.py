@@ -24,7 +24,6 @@ from typing import Callable
 from typing import cast
 from typing import get_args
 from typing import get_origin
-from typing import Union
 
 from google.genai import types
 import pydantic
@@ -227,7 +226,7 @@ def _get_legacy_callable_doc(func: Callable[..., Any]) -> str | None:
 
 
 def build_function_declaration(
-    func: Union[Callable[..., Any], BaseModel],
+    func: Callable[..., Any] | BaseModel,
     ignore_params: list[str] | None = None,
     variant: GoogleLLMVariant = GoogleLLMVariant.GEMINI_API,
 ) -> types.FunctionDeclaration:
@@ -361,7 +360,7 @@ def build_function_declaration_util(
 def from_function_with_options(
     func: Callable[..., Any],
     variant: GoogleLLMVariant = GoogleLLMVariant.GEMINI_API,
-) -> 'types.FunctionDeclaration':
+) -> types.FunctionDeclaration:
 
   # Same derivation the JSON-schema builder and FunctionTool use, so a callable
   # object is declared under the name it is registered under instead of raising.

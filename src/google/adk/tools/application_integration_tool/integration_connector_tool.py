@@ -16,9 +16,6 @@ from __future__ import annotations
 
 import logging
 from typing import Any
-from typing import Dict
-from typing import Optional
-from typing import Union
 
 from google.genai.types import FunctionDeclaration
 from typing_extensions import override
@@ -76,13 +73,13 @@ class IntegrationConnectorTool(BaseTool):
       connection_name: str,
       connection_host: str,
       connection_service_name: str,
-      entity: Optional[str],
+      entity: str | None,
       operation: str,
-      action: Optional[str],
+      action: str | None,
       rest_api_tool: RestApiTool,
-      auth_scheme: Optional[Union[AuthScheme, str]] = None,
-      auth_credential: Optional[Union[AuthCredential, str]] = None,
-      credential_key: Optional[str] = None,
+      auth_scheme: AuthScheme | str | None = None,
+      auth_credential: AuthCredential | str | None = None,
+      credential_key: str | None = None,
   ):
     """Initializes the ApplicationIntegrationTool.
 
@@ -174,8 +171,8 @@ class IntegrationConnectorTool(BaseTool):
 
   @override
   async def run_async(
-      self, *, args: dict[str, Any], tool_context: Optional[ToolContext]
-  ) -> Dict[str, Any]:
+      self, *, args: dict[str, Any], tool_context: ToolContext | None
+  ) -> dict[str, Any]:
     tool_auth_handler = ToolAuthHandler.from_tool_context(
         tool_context,
         self._auth_scheme,

@@ -18,8 +18,6 @@ import asyncio
 import json
 import logging
 import os
-from typing import List
-from typing import Optional
 
 from fastapi.openapi.models import OAuth2
 from fastapi.openapi.models import OAuthFlowAuthorizationCode
@@ -48,7 +46,7 @@ class BaseGoogleCredentialsConfig(BaseModel):
 
   # Configure the model to allow arbitrary types like Credentials
   model_config = ConfigDict(arbitrary_types_allowed=True, extra="forbid")
-  credentials: Optional[google.auth.credentials.Credentials] = None
+  credentials: google.auth.credentials.Credentials | None = None
   """The existing auth credentials to use. If set, this credential will be used
   for every end user, end users don't need to be involved in the oauthflow. This
   field is mutually exclusive with client_id, client_secret and scopes.
@@ -76,22 +74,22 @@ class BaseGoogleCredentialsConfig(BaseModel):
   consider setting below client_id, client_secret and scope for end users to go
   through oauth flow, so that agent can access the user data.
   """
-  external_access_token_key: Optional[str] = None
+  external_access_token_key: str | None = None
   """ The key to retrieve access token from tool_context.state.
   If provided, the credential manager will fetch access token from
   tool_context.state using this key, and use it for authentication.
   This field is mutually exclusive with credentials.
   """
-  client_id: Optional[str] = None
+  client_id: str | None = None
   """the oauth client ID to use."""
-  client_secret: Optional[str] = None
+  client_secret: str | None = None
   """the oauth client secret to use."""
-  scopes: Optional[List[str]] = None
+  scopes: list[str] | None = None
   """the scopes to use."""
-  kms_key_name: Optional[str] = None
+  kms_key_name: str | None = None
   """The KMS key name to encrypt sensitive credentials fields."""
 
-  _token_cache_key: Optional[str] = None
+  _token_cache_key: str | None = None
   """The key to cache the token in the tool context."""
 
   @model_validator(mode="after")
@@ -189,7 +187,7 @@ class GoogleCredentialsManager:
 
   async def get_valid_credentials(
       self, tool_context: ToolContext
-  ) -> Optional[google.auth.credentials.Credentials]:
+  ) -> google.auth.credentials.Credentials | None:
     """Get valid credentials, handling refresh and OAuth flow as needed.
 
     Args:
@@ -312,7 +310,7 @@ class GoogleCredentialsManager:
 
   async def _perform_oauth_flow(
       self, tool_context: ToolContext
-  ) -> Optional[google.oauth2.credentials.Credentials]:
+  ) -> google.oauth2.credentials.Credentials | None:
     """Perform OAuth flow to get new credentials.
 
     Args:

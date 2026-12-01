@@ -18,12 +18,8 @@ import base64
 import json
 from typing import Any
 from typing import cast
-from typing import Dict
-from typing import List
 from typing import Literal
-from typing import Optional
 from typing import overload
-from typing import Tuple
 
 from fastapi.openapi.models import APIKey
 from fastapi.openapi.models import APIKeyIn
@@ -74,7 +70,7 @@ class OpenIdConfig(BaseModel):
   auth_uri: str
   token_uri: str
   client_secret: str
-  redirect_uri: Optional[str]
+  redirect_uri: str | None
 
 
 @overload
@@ -210,9 +206,9 @@ def _service_account_auth_scheme() -> OAuth2:
 
 
 def service_account_dict_to_scheme_credential(
-    config: Dict[str, Any],
-    scopes: List[str],
-) -> Tuple[AuthScheme, AuthCredential]:
+    config: dict[str, Any],
+    scopes: list[str],
+) -> tuple[AuthScheme, AuthCredential]:
   """Creates AuthScheme and AuthCredential for Google Service Account.
 
   Returns an OAuth2 client-credentials scheme (so CredentialManager can
@@ -242,7 +238,7 @@ def service_account_dict_to_scheme_credential(
 
 def service_account_scheme_credential(
     config: ServiceAccount,
-) -> Tuple[AuthScheme, AuthCredential]:
+) -> tuple[AuthScheme, AuthCredential]:
   """Creates AuthScheme and AuthCredential for Google Service Account.
 
   Returns an OAuth2 client-credentials scheme (so CredentialManager can
@@ -263,10 +259,10 @@ def service_account_scheme_credential(
 
 
 def openid_dict_to_scheme_credential(
-    config_dict: Dict[str, Any],
-    scopes: List[str],
-    credential_dict: Dict[str, Any],
-) -> Tuple[OpenIdConnectWithConfig, AuthCredential]:
+    config_dict: dict[str, Any],
+    scopes: list[str],
+    credential_dict: dict[str, Any],
+) -> tuple[OpenIdConnectWithConfig, AuthCredential]:
   """Constructs OpenID scheme and credential from configuration and credential dictionaries.
 
   Args:
@@ -329,8 +325,8 @@ def openid_dict_to_scheme_credential(
 
 
 def openid_url_to_scheme_credential(
-    openid_url: str, scopes: List[str], credential_dict: Dict[str, Any]
-) -> Tuple[OpenIdConnectWithConfig, AuthCredential]:
+    openid_url: str, scopes: list[str], credential_dict: dict[str, Any]
+) -> tuple[OpenIdConnectWithConfig, AuthCredential]:
   """Constructs OpenID scheme and credential from OpenID URL, scopes, and credential dictionary.
 
   Fetches OpenID configuration from the provided URL.
@@ -377,7 +373,7 @@ INTERNAL_AUTH_PREFIX = "_auth_prefix_vaf_"
 def credential_to_param(
     auth_scheme: AuthScheme,
     auth_credential: AuthCredential,
-) -> Tuple[Optional[ApiParameter], Optional[Dict[str, Any]]]:
+) -> tuple[ApiParameter | None, dict[str, Any] | None]:
   """Converts AuthCredential and AuthScheme to a Parameter and a dictionary for additional kwargs.
 
   This function now supports all credential types returned by the exchangers:
@@ -514,7 +510,7 @@ def credential_to_param(
     raise ValueError("Invalid security scheme and credential combination")
 
 
-def dict_to_auth_scheme(data: Dict[str, Any]) -> AuthScheme:
+def dict_to_auth_scheme(data: dict[str, Any]) -> AuthScheme:
   """Converts a dictionary to a FastAPI AuthScheme object.
 
   Args:

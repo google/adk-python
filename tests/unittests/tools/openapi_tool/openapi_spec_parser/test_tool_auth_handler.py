@@ -16,7 +16,6 @@ import asyncio
 from contextlib import asynccontextmanager
 import threading
 import time
-from typing import Optional
 from unittest.mock import AsyncMock
 from unittest.mock import create_autospec
 from unittest.mock import MagicMock
@@ -76,7 +75,7 @@ class MockOpenIdConnectCredentialExchanger(OAuth2CredentialExchanger):
   def exchange_credential(
       self,
       auth_scheme: AuthScheme,
-      auth_credential: Optional[AuthCredential] = None,
+      auth_credential: AuthCredential | None = None,
   ) -> AuthCredential:
     if auth_credential.oauth2 and (
         auth_credential.oauth2.auth_response_uri

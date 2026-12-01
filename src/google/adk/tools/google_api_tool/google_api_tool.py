@@ -15,8 +15,6 @@
 from __future__ import annotations
 
 from typing import Any
-from typing import Dict
-from typing import Optional
 
 from google.genai.types import FunctionDeclaration
 from typing_extensions import override
@@ -36,11 +34,11 @@ class GoogleApiTool(BaseTool):
   def __init__(
       self,
       rest_api_tool: RestApiTool,
-      client_id: Optional[str] = None,
-      client_secret: Optional[str] = None,
-      service_account: Optional[ServiceAccount] = None,
+      client_id: str | None = None,
+      client_secret: str | None = None,
+      service_account: ServiceAccount | None = None,
       *,
-      additional_headers: Optional[Dict[str, str]] = None,
+      additional_headers: dict[str, str] | None = None,
   ):
     super().__init__(
         name=rest_api_tool.name,
@@ -61,8 +59,8 @@ class GoogleApiTool(BaseTool):
 
   @override
   async def run_async(
-      self, *, args: Dict[str, Any], tool_context: Optional[ToolContext]
-  ) -> Dict[str, Any]:
+      self, *, args: dict[str, Any], tool_context: ToolContext | None
+  ) -> dict[str, Any]:
     return await self._rest_api_tool.run_async(
         args=args, tool_context=tool_context
     )

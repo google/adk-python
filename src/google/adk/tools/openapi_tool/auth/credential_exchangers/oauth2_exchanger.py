@@ -18,7 +18,6 @@ from __future__ import annotations
 
 import logging
 from typing import cast
-from typing import Optional
 
 from authlib.common.errors import AuthlibBaseError
 from authlib.oauth2.rfc6749 import OAuth2Token
@@ -44,7 +43,7 @@ class OAuth2CredentialExchanger(BaseAuthCredentialExchanger):
   def _check_scheme_credential_type(
       self,
       auth_scheme: AuthScheme,
-      auth_credential: Optional[AuthCredential] = None,
+      auth_credential: AuthCredential | None = None,
   ) -> None:
     if not auth_credential:
       raise ValueError(
@@ -69,7 +68,7 @@ class OAuth2CredentialExchanger(BaseAuthCredentialExchanger):
 
   def generate_auth_token(
       self,
-      auth_credential: Optional[AuthCredential] = None,
+      auth_credential: AuthCredential | None = None,
   ) -> AuthCredential:
     """Generates an auth token from the authorization response.
 
@@ -143,7 +142,7 @@ class OAuth2CredentialExchanger(BaseAuthCredentialExchanger):
   def exchange_credential(
       self,
       auth_scheme: AuthScheme,
-      auth_credential: Optional[AuthCredential] = None,
+      auth_credential: AuthCredential | None = None,
   ) -> AuthCredential | None:
     """Exchanges the OpenID Connect auth credential for an access token or an auth URI.
 

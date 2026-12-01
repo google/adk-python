@@ -17,9 +17,6 @@ from __future__ import annotations
 import copy
 from typing import Any
 from typing import cast
-from typing import Dict
-from typing import List
-from typing import Optional
 
 from fastapi.openapi.models import Operation
 from pydantic import BaseModel
@@ -58,11 +55,11 @@ class ParsedOperation(BaseModel):
   description: str
   endpoint: OperationEndpoint
   operation: Operation
-  parameters: List[ApiParameter]
+  parameters: list[ApiParameter]
   return_value: ApiParameter
-  auth_scheme: Optional[AuthScheme] = None
-  auth_credential: Optional[AuthCredential] = None
-  additional_context: Optional[Any] = None
+  auth_scheme: AuthScheme | None = None
+  auth_credential: AuthCredential | None = None
+  additional_context: Any | None = None
 
 
 class OpenApiSpecParser:
@@ -83,7 +80,7 @@ class OpenApiSpecParser:
     """
     self._preserve_property_names = preserve_property_names
 
-  def parse(self, openapi_spec_dict: Dict[str, Any]) -> List[ParsedOperation]:
+  def parse(self, openapi_spec_dict: dict[str, Any]) -> list[ParsedOperation]:
     """Extracts an OpenAPI spec dict into a list of ParsedOperation objects.
 
     ParsedOperation objects are further used for generating RestApiTool.
@@ -101,8 +98,8 @@ class OpenApiSpecParser:
     return operations
 
   def _sanitize_schema_types(
-      self, openapi_spec: Dict[str, Any]
-  ) -> Dict[str, Any]:
+      self, openapi_spec: dict[str, Any]
+  ) -> dict[str, Any]:
     """Recursively sanitizes schema types in an OpenAPI specification.
 
     Pydantic 2.11+ strictly validates that schema types are one of:
@@ -120,7 +117,7 @@ class OpenApiSpecParser:
     """
     openapi_spec = copy.deepcopy(openapi_spec)
 
-    def sanitize_type_field(schema_dict: Dict[str, Any]) -> None:
+    def sanitize_type_field(schema_dict: dict[str, Any]) -> None:
       if "type" not in schema_dict:
         return
 
@@ -173,8 +170,8 @@ class OpenApiSpecParser:
     return openapi_spec
 
   def _collect_operations(
-      self, openapi_spec: Dict[str, Any]
-  ) -> List[ParsedOperation]:
+      self, openapi_spec: dict[str, Any]
+  ) -> list[ParsedOperation]:
     """Collects operations from an OpenAPI spec."""
     operations = []
 
@@ -260,7 +257,7 @@ class OpenApiSpecParser:
 
     return operations
 
-  def _resolve_references(self, openapi_spec: Dict[str, Any]) -> Dict[str, Any]:
+  def _resolve_references(self, openapi_spec: dict[str, Any]) -> dict[str, Any]:
     """Recursively resolves all $ref references in an OpenAPI specification.
 
     Handles circular references correctly.
