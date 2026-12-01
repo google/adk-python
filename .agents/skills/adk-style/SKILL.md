@@ -40,7 +40,7 @@ surfacing in review. Read the one reference for the topic you are touching.
 | Failing check | Reference |
 | --- | --- |
 | `check-new-py-prefix` | [visibility.md](references/visibility.md) |
-| `compliance-checks` | [logging.md](references/logging.md) (logger name), [typing.md](references/typing.md) (`from __future__ import annotations`), [imports.md](references/imports.md) (`cli/` import direction) |
+| `compliance-checks` | [logging.md](references/logging.md) (logger name), [typing.md](references/typing.md) (`from __future__ import annotations`), [imports.md](references/imports.md) (`cli/` import direction), [visibility.md](references/visibility.md) (importing another module's `_` name) |
 | `pyink`, `isort`, `ruff`, `addlicense`, `codespell` | [formatting.md](references/formatting.md) |
 | Mypy Check CI job | [typing.md](references/typing.md) |
 | `tests/unittests/test_import_loading.py` | [imports.md](references/imports.md) |

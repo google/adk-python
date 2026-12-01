@@ -79,6 +79,15 @@ _LEGACY_FEATURE_DECORATOR_HOME = {
     'tests/unittests/utils/test_feature_decorator.py',
 }
 
+_REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
+
+# Imports of another ADK module's private (`_`-prefixed) name that predate the
+# private-name check, one `<file>: <module>.<name>` per line. A line belongs
+# there only while its import still exists; the change that renames the helper
+# or drops the import deletes it. Do not add new imports to the list.
+_PRIVATE_NAME_IMPORT_ALLOWLIST = (
+    _REPO_ROOT / 'scripts' / 'private_name_import_allowlist.txt'
+)
 
 def check_logger(content: str) -> bool:
   # Forbidden: getLogger(__name__) without the 'google_adk.' prefix.
@@ -214,6 +223,129 @@ def check_legacy_feature_decorator_import(content: str, filename: str) -> bool:
   return not _imports_legacy_feature_decorator(content, filename)
 
 
+def _is_private_name(name: str) -> bool:
+  """Whether a name is private by the leading-underscore convention."""
+  return name.startswith('_') and not (
+      name.startswith('__') and name.endswith('__')
+  )
+
+
+def _source_location(filename: str) -> tuple[pathlib.Path, str] | None:
+  """Locates a file under src/google/.
+
+  Args:
+    filename: The file's path, relative to the repository root or absolute.
+
+  Returns:
+    The src/ directory the file sits in, resolved against the repository root
+    when the path is relative, and the file's path starting at src/. None for
+    files outside src/.
+  """
+  parts = pathlib.PurePosixPath(filename).parts
+  for i in range(len(parts) - 1):
+    if parts[i] == 'src' and parts[i + 1] == 'google':
+      src_dir = pathlib.Path(*parts[: i + 1])
+      if not src_dir.is_absolute():
+        src_dir = _REPO_ROOT / src_dir
+      return src_dir, str(pathlib.PurePosixPath(*parts[i:]))
+  return None
+
+
+def _is_module(src_dir: pathlib.Path, dotted: str) -> bool:
+  """Whether a dotted name is a module or package under src_dir."""
+  path = src_dir.joinpath(*dotted.split('.'))
+  return (
+      path.with_name(path.name + '.py').is_file()
+      or (path / '__init__.py').is_file()
+  )
+
+
+def find_private_name_imports(
+    content: str, filename: str
+) -> list[tuple[int, str]]:
+  """Finds imports of another ADK module's private names.
+
+  A leading underscore keeps a name inside the module that defines it. A
+  helper that other ADK modules need drops the underscore instead, and stays
+  internal by living in a `_` module that no __init__.py exports. Importing a
+  private module, as in `from . import _lazy`, is fine.
+
+  Files outside src/ are not checked, because tests may import the private
+  names of the module under test.
+
+  Args:
+    content: The file's source.
+    filename: The file's path, which places its relative imports.
+
+  Returns:
+    One (line number, `module.name`) pair per private name imported, sorted.
+  """
+  location = _source_location(filename)
+  if location is None:
+    return []
+  src_dir, _ = location
+  try:
+    tree = ast.parse(content)
+  except SyntaxError:
+    # The formatter and the type checker both report syntax errors already.
+    return []
+  found: list[tuple[int, str]] = []
+  for node in ast.walk(tree):
+    if not isinstance(node, ast.ImportFrom):
+      continue
+    module = _resolve_import_from(node, filename) or ''
+    if module != 'google.adk' and not module.startswith('google.adk.'):
+      continue
+    for alias in node.names:
+      dotted = f'{module}.{alias.name}'
+      if _is_private_name(alias.name) and not _is_module(src_dir, dotted):
+        found.append((node.lineno, dotted))
+  return sorted(found)
+
+
+def _load_private_name_import_allowlist() -> dict[str, set[str]]:
+  """Maps each allowlisted file to the private names it may still import."""
+  allowlist: dict[str, set[str]] = {}
+  text = _PRIVATE_NAME_IMPORT_ALLOWLIST.read_text(encoding='utf-8')
+  for line in text.splitlines():
+    line = line.split('#', 1)[0].strip()
+    if not line:
+      continue
+    path, _, name = line.partition(': ')
+    allowlist.setdefault(path, set()).add(name.strip())
+  return allowlist
+
+
+def check_private_name_imports(
+    content: str,
+    filename: str,
+    allowlist: dict[str, set[str]] | None = None,
+) -> tuple[list[tuple[int, str]], list[str]]:
+  """Checks one file's imports of other ADK modules' private names.
+
+  Args:
+    content: The file's source.
+    filename: The file's path.
+    allowlist: The parsed allowlist; read from disk when not given.
+
+  Returns:
+    The imports the allowlist does not cover, as (line number, `module.name`)
+    pairs, and the allowlist entries for this file that no longer match an
+    import. Reporting stale entries is what keeps the allowlist shrinking.
+  """
+  location = _source_location(filename)
+  if location is None:
+    return [], []
+  _, path = location
+  if allowlist is None:
+    allowlist = _load_private_name_import_allowlist()
+  allowed = allowlist.get(path, set())
+  found = find_private_name_imports(content, filename)
+  unlisted = [(lineno, name) for lineno, name in found if name not in allowed]
+  stale = sorted(allowed - {name for _, name in found})
+  return unlisted, stale
+
+
 # Methods on a FastAPI app or router that register a request handler.
 _ROUTE_DECORATOR_METHODS = frozenset({
     'api_route',
@@ -295,6 +427,7 @@ def main() -> None:
   args = parser.parse_args()
 
   failed = False
+  private_name_allowlist = _load_private_name_import_allowlist()
   for f in args.files:
     # Skip directories if they are passed accidentally
     if not os.path.isfile(f):
@@ -354,6 +487,25 @@ def main() -> None:
           f'❌ {f}:{lineno}: @{decorator} sits above a FastAPI routing'
           ' decorator, so it never runs for a request. Move the routing'
           ' decorator to the top of the stack.'
+      )
+      failed = True
+
+    unlisted, stale = check_private_name_imports(
+        content, f, private_name_allowlist
+    )
+    for lineno, name in unlisted:
+      print(
+          f'❌ {f}:{lineno}: Imports {name}, which is private to its module.'
+          ' If other ADK modules need it, drop the leading underscore where'
+          ' it is defined. It stays internal while its module is a `_` file'
+          ' that no __init__.py exports. See'
+          ' .agents/skills/adk-style/references/visibility.md.'
+      )
+      failed = True
+    for name in stale:
+      print(
+          f'❌ {f}: No longer imports {name}. Delete its line from'
+          f' scripts/{_PRIVATE_NAME_IMPORT_ALLOWLIST.name}.'
       )
       failed = True
 
