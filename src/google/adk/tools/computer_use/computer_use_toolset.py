@@ -38,11 +38,10 @@ from typing_extensions import override
 from ...agents.readonly_context import ReadonlyContext
 from ...models.llm_request import LlmRequest
 from ...utils.model_name_utils import _gemini_major_version
-from .._url_validator import _is_blocked_address
 from .._url_validator import _is_blocked_hostname
 from .._url_validator import _parse_request_target
 from .._url_validator import _resolve_direct_addresses
-from .._url_validator import _resolve_host_addresses
+from .._url_validator import BlockedHostError
 from ..base_toolset import BaseToolset
 from ..tool_context import ToolContext
 from .base_computer import BaseComputer
@@ -536,10 +535,10 @@ class ComputerUseToolset(BaseToolset):
         if _is_blocked_hostname(parsed.hostname):
           unsafe = True
         else:
-          addresses = await asyncio.to_thread(
-              _resolve_host_addresses, parsed.hostname
-          )
-          unsafe = any(_is_blocked_address(address) for address in addresses)
+          try:
+            await asyncio.to_thread(_resolve_direct_addresses, parsed.hostname)
+          except BlockedHostError:
+            unsafe = True
         if not unsafe:
           return state
     except (ValueError, OSError):

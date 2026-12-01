@@ -44,6 +44,10 @@ _BLOCKED_HOSTNAME_SUFFIXES = (
 _ResolvedAddress = ipaddress.IPv4Address | ipaddress.IPv6Address
 
 
+class BlockedHostError(ValueError):
+  """A host resolved to an address that is not publicly routable."""
+
+
 @dataclass(frozen=True)
 class _RequestTarget:
   parsed_url: ParseResult
@@ -205,7 +209,7 @@ def _resolve_host_addresses(hostname: str) -> tuple[_ResolvedAddress, ...]:
 def _resolve_direct_addresses(hostname: str) -> tuple[_ResolvedAddress, ...]:
   resolved_addresses = tuple(dict.fromkeys(_resolve_host_addresses(hostname)))
   if any(_is_blocked_address(address) for address in resolved_addresses):
-    raise ValueError(f'Blocked host: {hostname}')
+    raise BlockedHostError(f'Blocked host: {hostname}')
   return resolved_addresses
 
 
@@ -241,4 +245,4 @@ def _reject_blocked_proxied_hostname(hostname: str) -> None:
   except ValueError:
     return
   if any(_is_blocked_address(address) for address in resolved_addresses):
-    raise ValueError(f'Blocked host: {hostname}')
+    raise BlockedHostError(f'Blocked host: {hostname}')
