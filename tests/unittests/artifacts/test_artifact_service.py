@@ -5398,6 +5398,32 @@ async def test_gcs_rejects_non_json_custom_metadata(value):
   assert await service.list_versions(**scope) == []
 
 
+@pytest.mark.parametrize(
+    "custom_metadata",
+    [{"value": "\ud800"}, {"\udfff": "value"}, {"value": ["ok", "\ud800"]}],
+    ids=["value", "key", "nested"],
+)
+async def test_gcs_rejects_custom_metadata_with_lone_surrogates(
+    custom_metadata,
+):
+  """Strings that are not valid UTF-8 fail before any blob is written."""
+  service = mock_gcs_artifact_service()
+  scope = dict(
+      app_name="app",
+      user_id="user",
+      session_id="session",
+      filename="report.txt",
+  )
+
+  with pytest.raises(InputValidationError, match="unpaired surrogates"):
+    await service.save_artifact(
+        **scope,
+        artifact=types.Part(text="hello"),
+        custom_metadata=custom_metadata,
+    )
+  assert await service.list_versions(**scope) == []
+
+
 async def test_gcs_rejects_custom_metadata_over_size_limit():
   """Metadata over the GCS 8 KiB limit fails before upload, not truncated."""
   service = mock_gcs_artifact_service()
@@ -5430,7 +5456,16 @@ async def test_gcs_rejects_custom_metadata_over_size_limit():
 
 @pytest.mark.parametrize(
     "reserved_value",
-    ["caller value", "", "3", "null", "[1]", '"text"', "{"],
+    [
+        "caller value",
+        "",
+        "3",
+        "null",
+        "[1]",
+        '"text"',
+        "{",
+        pytest.param("[" * 100_000 + "]" * 100_000, id="too_deep"),
+    ],
 )
 async def test_gcs_legacy_reserved_key_without_json_object_stays_strings(
     reserved_value,

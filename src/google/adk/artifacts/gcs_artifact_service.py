@@ -92,7 +92,8 @@ def _encode_user_metadata(custom_metadata: dict[str, Any] | None) -> str:
       count once toward the GCS metadata size limit.
 
   Raises:
-      InputValidationError: If a value cannot be represented as JSON.
+      InputValidationError: If a value cannot be represented as JSON, or a
+        key or string is not valid Unicode text.
   """
   user_metadata = {
       key: value
@@ -100,13 +101,24 @@ def _encode_user_metadata(custom_metadata: dict[str, Any] | None) -> str:
       if key != _GCS_CUSTOM_METADATA_KEY
   }
   try:
-    return json.dumps(user_metadata, ensure_ascii=False, separators=(",", ":"))
+    encoded = json.dumps(
+        user_metadata, ensure_ascii=False, separators=(",", ":")
+    )
   except (TypeError, ValueError) as e:
     raise InputValidationError(
         "custom_metadata must contain only JSON-serializable values (str,"
         " int, float, bool, None, list, dict) to be stored in GCS. Convert"
         f" other values, such as datetime or bytes, before saving: {e}"
     ) from e
+  try:
+    # GCS stores metadata as UTF-8, which cannot hold lone surrogates.
+    encoded.encode("utf-8")
+  except UnicodeEncodeError as e:
+    raise InputValidationError(
+        "custom_metadata keys and strings must be valid Unicode text to be"
+        f" stored in GCS, without unpaired surrogates: {e}"
+    ) from e
+  return encoded
 
 
 def _decode_user_metadata(
