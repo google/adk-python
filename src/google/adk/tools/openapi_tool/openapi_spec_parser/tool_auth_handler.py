@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+from enum import Enum
 import hashlib
 import logging
 from typing import Final
@@ -79,10 +80,16 @@ class AuthPreparationResult(BaseModel):
   auth_credential: Optional[AuthCredential] = None
 
 
+def _scheme_type_name(auth_scheme: AuthScheme) -> str:
+  # A CustomAuthScheme may carry its type as a plain str rather than an enum.
+  type_ = auth_scheme.type_
+  return type_.name if isinstance(type_, Enum) else type_.replace(":", "_")
+
+
 class ToolContextCredentialStore:
   """Handles storage and retrieval of credentials within a ToolContext."""
 
-  def __init__(self, tool_context: ToolContext):
+  def __init__(self, tool_context: ToolContext | None):
     self.tool_context = tool_context
 
   def _legacy_stable_digest(self, text: str) -> str:
@@ -106,7 +113,7 @@ class ToolContextCredentialStore:
         auth_credential.oauth2.expires_in = None
         auth_credential.oauth2.redirect_uri = None
     scheme_name = (
-        f"{auth_scheme.type_.name}_{self._legacy_stable_digest(auth_scheme.model_dump_json())}"
+        f"{_scheme_type_name(auth_scheme)}_{self._legacy_stable_digest(auth_scheme.model_dump_json())}"
         if auth_scheme
         else ""
     )
@@ -137,7 +144,7 @@ class ToolContextCredentialStore:
         auth_credential.oauth2.expires_in = None
         auth_credential.oauth2.redirect_uri = None
     scheme_name = (
-        f"{auth_scheme.type_.name}_{_stable_model_digest(auth_scheme)}"
+        f"{_scheme_type_name(auth_scheme)}_{_stable_model_digest(auth_scheme)}"
         if auth_scheme
         else ""
     )
@@ -184,8 +191,10 @@ class ToolContextCredentialStore:
       self,
       key: str,
       auth_credential: Optional[AuthCredential],
-  ):
+  ) -> None:
     if self.tool_context:
+      if auth_credential is None:
+        raise ValueError("auth_credential is required to store a credential.")
       self.tool_context.state[key] = auth_credential.model_dump(
           exclude_none=True
       )
@@ -219,7 +228,7 @@ class ToolAuthHandler:
 
   def __init__(
       self,
-      tool_context: ToolContext,
+      tool_context: ToolContext | None,
       auth_scheme: Optional[AuthScheme],
       auth_credential: Optional[AuthCredential],
       credential_exchanger: Optional[BaseAuthCredentialExchanger] = None,
@@ -266,7 +275,7 @@ class ToolAuthHandler:
   @classmethod
   def from_tool_context(
       cls,
-      tool_context: ToolContext,
+      tool_context: ToolContext | None,
       auth_scheme: Optional[AuthScheme],
       auth_credential: Optional[AuthCredential],
       credential_exchanger: Optional[BaseAuthCredentialExchanger] = None,
@@ -305,14 +314,14 @@ class ToolAuthHandler:
     return None
 
   def _exchange_credential(
-      self, auth_credential: AuthCredential
-  ) -> Optional[AuthPreparationResult]:
+      self, auth_scheme: AuthScheme, auth_credential: AuthCredential
+  ) -> AuthCredential | None:
     """Handles an OpenID Connect authorization response."""
 
     exchanged_credential = None
     try:
       exchanged_credential = self.credential_exchanger.exchange_credential(
-          self.auth_scheme, auth_credential
+          auth_scheme, auth_credential
       )
     except Exception as e:
       logger.error("Failed to exchange credential: %s", e)
@@ -599,9 +608,15 @@ class ToolAuthHandler:
     # to read and write the counts. Without both there is nowhere to record an
     # attempt, so the budgets are skipped rather than silently reset to zero on
     # every call.
-    can_budget = bool(self.tool_context and self.credential_store)
-    refresh_key = self._refresh_budget_key() if can_budget else ""
-    refreshes = self.tool_context.state.get(refresh_key, 0) if can_budget else 0
+    budget_context = (
+        self.tool_context
+        if self.tool_context and self.credential_store
+        else None
+    )
+    refresh_key = self._refresh_budget_key() if budget_context else ""
+    refreshes = (
+        budget_context.state.get(refresh_key, 0) if budget_context else 0
+    )
 
     if self.credential_store:
       existing_credential = self.credential_store.get_credential(
@@ -641,8 +656,8 @@ class ToolAuthHandler:
           # a new access token or rotated the refresh token. One that failed
           # without moving either token leaves the budget alone, since asking
           # the user is still untried.
-          if can_budget:
-            self.tool_context.state[refresh_key] = refreshes + 1
+          if budget_context:
+            budget_context.state[refresh_key] = refreshes + 1
         if outcome.new_access_token:
           return "refreshed"
 
@@ -658,8 +673,8 @@ class ToolAuthHandler:
     ):
       return "failed"
 
-    budget_key = self._reauth_budget_key() if can_budget else ""
-    requests = self.tool_context.state.get(budget_key, 0) if can_budget else 0
+    budget_key = self._reauth_budget_key() if budget_context else ""
+    requests = budget_context.state.get(budget_key, 0) if budget_context else 0
     if requests >= _MAX_REAUTH_REQUESTS:
       # The user has already re-authorized this credential and the API still
       # rejected it, so asking again would ask for exactly what was just
@@ -688,8 +703,8 @@ class ToolAuthHandler:
 
     # Spent only once a request has actually been issued, so a scheme that
     # could not ask the user keeps its budget intact.
-    if can_budget:
-      self.tool_context.state[budget_key] = requests + 1
+    if budget_context:
+      budget_context.state[budget_key] = requests + 1
 
     # Only now is the stale credential safe to drop: a re-authorization is
     # pending, so the next call has something to replace it with. It does have
@@ -700,6 +715,8 @@ class ToolAuthHandler:
 
   def _request_credential(self) -> None:
     """Handles the case where an OpenID Connect or OAuth2 authentication request is needed."""
+    if self.auth_scheme is None:
+      raise ValueError("auth_scheme is required to request a credential.")
     if self.auth_scheme.type_ in (
         AuthSchemeType.openIdConnect,
         AuthSchemeType.oauth2,
@@ -715,21 +732,27 @@ class ToolAuthHandler:
             "OAuth2 credentials client_id is missing."
         )
 
+    if self.tool_context is None:
+      raise ValueError("tool_context is required to request a credential.")
     self.tool_context.request_credential(self._build_auth_config())
     return None
 
-  def _get_auth_response(self) -> AuthCredential:
+  def _get_auth_response(self) -> AuthCredential | None:
+    if self.tool_context is None:
+      raise ValueError("tool_context is required to read an auth response.")
     return self.tool_context.get_auth_response(self._build_auth_config())
 
-  def _external_exchange_required(self, credential) -> bool:
-    return (
-        credential.auth_type
-        in (
-            AuthCredentialTypes.OAUTH2,
-            AuthCredentialTypes.OPEN_ID_CONNECT,
-        )
-        and not credential.oauth2.access_token
-    )
+  def _external_exchange_required(self, credential: AuthCredential) -> bool:
+    if credential.auth_type not in (
+        AuthCredentialTypes.OAUTH2,
+        AuthCredentialTypes.OPEN_ID_CONNECT,
+    ):
+      return False
+    if credential.oauth2 is None:
+      raise ValueError(
+          f"auth_credential of type {credential.auth_type} has no oauth2."
+      )
+    return not credential.oauth2.access_token
 
   async def prepare_auth_credentials(
       self,
@@ -737,7 +760,8 @@ class ToolAuthHandler:
     """Prepares authentication credentials, handling exchange and user interaction."""
 
     # no auth is needed
-    if not self.auth_scheme:
+    auth_scheme = self.auth_scheme
+    if not auth_scheme:
       return AuthPreparationResult(state="done")
 
     # Check for existing credential.
@@ -774,7 +798,7 @@ class ToolAuthHandler:
     # 2. blow line should only do credential conversion
 
     exchanged_credential = await asyncio.to_thread(
-        self._exchange_credential, credential
+        self._exchange_credential, auth_scheme, credential
     )
     return AuthPreparationResult(
         state="done",

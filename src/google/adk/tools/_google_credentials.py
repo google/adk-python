@@ -323,18 +323,15 @@ class GoogleCredentialsManager:
     """
 
     # Create OAuth configuration
-    auth_scheme = OAuth2(
-        flows=OAuthFlows(
-            authorizationCode=OAuthFlowAuthorizationCode(
-                authorizationUrl="https://accounts.google.com/o/oauth2/auth",
-                tokenUrl="https://oauth2.googleapis.com/token",
-                scopes={
-                    scope: f"Access to {scope}"
-                    for scope in self.credentials_config.scopes or []
-                },
-            )
-        )
+    authorization_code = OAuthFlowAuthorizationCode(
+        authorizationUrl="https://accounts.google.com/o/oauth2/auth",
+        tokenUrl="https://oauth2.googleapis.com/token",
+        scopes={
+            scope: f"Access to {scope}"
+            for scope in self.credentials_config.scopes or []
+        },
     )
+    auth_scheme = OAuth2(flows=OAuthFlows(authorizationCode=authorization_code))
 
     auth_credential = AuthCredential(
         auth_type=AuthCredentialTypes.OAUTH2,
@@ -350,10 +347,13 @@ class GoogleCredentialsManager:
     )
 
     if auth_response:
+      oauth2 = auth_response.oauth2
+      if oauth2 is None:
+        raise ValueError("The OAuth response has no OAuth2 credential.")
       # OAuth flow completed, create credentials
-      access_token = auth_response.oauth2.access_token
-      refresh_token = auth_response.oauth2.refresh_token
-      token_uri = auth_scheme.flows.authorizationCode.tokenUrl
+      access_token = oauth2.access_token
+      refresh_token = oauth2.refresh_token
+      token_uri = authorization_code.tokenUrl
       scopes = (
           list(self.credentials_config.scopes)
           if self.credentials_config.scopes

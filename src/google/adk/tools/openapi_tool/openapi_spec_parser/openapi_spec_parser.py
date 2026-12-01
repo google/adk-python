@@ -16,10 +16,10 @@ from __future__ import annotations
 
 import copy
 from typing import Any
+from typing import cast
 from typing import Dict
 from typing import List
 from typing import Optional
-from typing import Set
 
 from fastapi.openapi.models import Operation
 from pydantic import BaseModel
@@ -34,7 +34,7 @@ from .operation_parser import OperationParser
 # Valid JSON Schema types as per OpenAPI 3.0/3.1 specification.
 #
 # These are the only types accepted by Pydantic 2.11+ for Schema.type.
-_VALID_SCHEMA_TYPES: Set[str] = frozenset({
+_VALID_SCHEMA_TYPES: frozenset[str] = frozenset({
     "array",
     "boolean",
     "integer",
@@ -44,7 +44,7 @@ _VALID_SCHEMA_TYPES: Set[str] = frozenset({
     "string",
 })
 
-_SCHEMA_CONTAINER_KEYS: Set[str] = frozenset({"schema", "schemas"})
+_SCHEMA_CONTAINER_KEYS: frozenset[str] = frozenset({"schema", "schemas"})
 
 
 class OperationEndpoint(BaseModel):
@@ -169,7 +169,8 @@ class OpenApiSpecParser:
       else:
         return obj
 
-    return sanitize_recursive(openapi_spec, in_schema=False)
+    sanitize_recursive(openapi_spec, in_schema=False)
+    return openapi_spec
 
   def _collect_operations(
       self, openapi_spec: Dict[str, Any]
@@ -273,9 +274,9 @@ class OpenApiSpecParser:
     """
 
     openapi_spec = copy.deepcopy(openapi_spec)  # Work on a copy
-    resolved_cache = {}  # Cache resolved references
+    resolved_cache: dict[str, object] = {}  # Cache resolved references
 
-    def resolve_ref(ref_string, current_doc):
+    def resolve_ref(ref_string: str, current_doc: dict[str, Any]) -> object:
       """Resolves a single $ref string."""
       parts = ref_string.split("/")
       if parts[0] != "#":
@@ -289,7 +290,11 @@ class OpenApiSpecParser:
           return None  # Reference not found
       return current
 
-    def recursive_resolve(obj, current_doc, seen_refs=None):
+    def recursive_resolve(
+        obj: object,
+        current_doc: dict[str, Any],
+        seen_refs: set[str] | None = None,
+    ) -> object:
       """Recursively resolves references, handling circularity.
 
       Args:
@@ -334,7 +339,7 @@ class OpenApiSpecParser:
             return obj  # return original if no resolved value.
 
         else:
-          new_dict = {}
+          new_dict: dict[object, object] = {}
           for key, value in obj.items():
             new_dict[key] = recursive_resolve(value, current_doc, seen_refs)
           return new_dict
@@ -344,4 +349,5 @@ class OpenApiSpecParser:
       else:
         return obj
 
-    return recursive_resolve(openapi_spec, openapi_spec)
+    # An OpenAPI document's root is an object and is never itself a $ref.
+    return cast(dict[str, Any], recursive_resolve(openapi_spec, openapi_spec))

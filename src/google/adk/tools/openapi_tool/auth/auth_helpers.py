@@ -15,11 +15,14 @@
 from __future__ import annotations
 
 import base64
+import json
 from typing import Any
+from typing import cast
 from typing import Dict
 from typing import List
 from typing import Literal
 from typing import Optional
+from typing import overload
 from typing import Tuple
 
 from fastapi.openapi.models import APIKey
@@ -74,12 +77,43 @@ class OpenIdConfig(BaseModel):
   redirect_uri: Optional[str]
 
 
+@overload
 def token_to_scheme_credential(
     token_type: Literal["apikey", "oauth2Token"],
-    location: Optional[Literal["header", "query", "cookie"]] = None,
-    name: Optional[str] = None,
-    credential_value: Optional[str] = None,
-) -> Tuple[AuthScheme, AuthCredential]:
+    location: Literal["header", "query", "cookie"] | None = None,
+    name: str | None = None,
+    credential_value: None = None,
+) -> tuple[AuthScheme, None]:
+  ...
+
+
+# Kept non-optional for existing callers; "" still returns None at runtime.
+@overload
+def token_to_scheme_credential(
+    token_type: Literal["apikey", "oauth2Token"],
+    location: Literal["header", "query", "cookie"] | None = None,
+    name: str | None = None,
+    credential_value: str = ...,
+) -> tuple[AuthScheme, AuthCredential]:
+  ...
+
+
+@overload
+def token_to_scheme_credential(
+    token_type: Literal["apikey", "oauth2Token"],
+    location: Literal["header", "query", "cookie"] | None = None,
+    name: str | None = None,
+    credential_value: str | None = None,
+) -> tuple[AuthScheme, AuthCredential | None]:
+  ...
+
+
+def token_to_scheme_credential(
+    token_type: Literal["apikey", "oauth2Token"],
+    location: Literal["header", "query", "cookie"] | None = None,
+    name: str | None = None,
+    credential_value: str | None = None,
+) -> tuple[AuthScheme, AuthCredential] | tuple[AuthScheme, None]:
   """Creates a AuthScheme and AuthCredential for API key or bearer token.
 
   Examples:
@@ -104,7 +138,8 @@ def token_to_scheme_credential(
       credential_value:  The value of the API Key/ Token.
 
   Returns:
-      Tuple: (AuthScheme, AuthCredential)
+      Tuple: (AuthScheme, AuthCredential). The credential is None when
+      credential_value is None or empty.
 
   Raises:
       ValueError: For invalid type or location.
@@ -119,19 +154,16 @@ def token_to_scheme_credential(
       in_ = APIKeyIn.cookie
     else:
       raise ValueError(f"Invalid location for apiKey: {location}")
-    auth_scheme = APIKey(**{
+    auth_scheme: AuthScheme = APIKey(**{
         "type": AuthSchemeType.apiKey,
         "in": in_,
         "name": name,
     })
     if credential_value:
-      auth_credential = AuthCredential(
+      return auth_scheme, AuthCredential(
           auth_type=AuthCredentialTypes.API_KEY, api_key=credential_value
       )
-    else:
-      auth_credential = None
-
-    return auth_scheme, auth_credential
+    return auth_scheme, None
 
   elif token_type == "oauth2Token":
     # ignore location. OAuth2 Bearer Token is always in Authorization header.
@@ -139,17 +171,14 @@ def token_to_scheme_credential(
         bearerFormat="JWT"
     )  # Common format, can be omitted.
     if credential_value:
-      auth_credential = AuthCredential(
+      return auth_scheme, AuthCredential(
           auth_type=AuthCredentialTypes.HTTP,
           http=HttpAuth(
               scheme="bearer",
               credentials=HttpCredentials(token=credential_value),
           ),
       )
-    else:
-      auth_credential = None
-
-    return auth_scheme, auth_credential
+    return auth_scheme, None
 
   else:
     raise ValueError(f"Invalid security scheme type: {type}")
@@ -377,25 +406,27 @@ def credential_to_param(
       and auth_credential
       and auth_credential.api_key
   ):
-    param_name = auth_scheme.name or ""
+    # A scheme of type apiKey carries APIKey's name and in_ fields.
+    api_key_scheme = cast(APIKey, auth_scheme)
+    param_name = api_key_scheme.name or ""
     python_name = INTERNAL_AUTH_PREFIX + param_name
-    if auth_scheme.in_ == APIKeyIn.header:
+    if api_key_scheme.in_ == APIKeyIn.header:
       param_location = "header"
-    elif auth_scheme.in_ == APIKeyIn.query:
+    elif api_key_scheme.in_ == APIKeyIn.query:
       param_location = "query"
-    elif auth_scheme.in_ == APIKeyIn.cookie:
+    elif api_key_scheme.in_ == APIKeyIn.cookie:
       param_location = "cookie"
     else:
-      raise ValueError(f"Invalid API Key location: {auth_scheme.in_}")
+      raise ValueError(f"Invalid API Key location: {api_key_scheme.in_}")
 
     param = ApiParameter(
         original_name=param_name,
         param_location=param_location,
         param_schema=Schema(type="string"),
-        description=auth_scheme.description or "",
+        description=api_key_scheme.description or "",
         py_name=python_name,
     )
-    kwargs = {param.py_name: auth_credential.api_key}
+    kwargs = {python_name: auth_credential.api_key}
     return param, kwargs
 
   # TODO: Split handling for OpenIDConnect scheme and native HTTPBearer
@@ -409,16 +440,17 @@ def credential_to_param(
         and auth_credential.http.credentials
         and auth_credential.http.credentials.token
     ):
+      python_name = INTERNAL_AUTH_PREFIX + "Authorization"
       param = ApiParameter(
           original_name="Authorization",
           param_location="header",
           param_schema=Schema(type="string"),
-          description=auth_scheme.description or "Bearer token",
-          py_name=INTERNAL_AUTH_PREFIX + "Authorization",
+          description=(
+              getattr(auth_scheme, "description", None) or "Bearer token"
+          ),
+          py_name=python_name,
       )
-      kwargs = {
-          param.py_name: f"Bearer {auth_credential.http.credentials.token}"
-      }
+      kwargs = {python_name: f"Bearer {auth_credential.http.credentials.token}"}
       return param, kwargs
     elif (
         auth_credential
@@ -467,16 +499,15 @@ def credential_to_param(
         and auth_credential.http.credentials
         and auth_credential.http.credentials.token
     ):
+      python_name = INTERNAL_AUTH_PREFIX + "Authorization"
       param = ApiParameter(
           original_name="Authorization",
           param_location="header",
           param_schema=Schema(type="string"),
           description=auth_scheme.description or "Bearer token",
-          py_name=INTERNAL_AUTH_PREFIX + "Authorization",
+          py_name=python_name,
       )
-      kwargs = {
-          param.py_name: f"Bearer {auth_credential.http.credentials.token}"
-      }
+      kwargs = {python_name: f"Bearer {auth_credential.http.credentials.token}"}
       return param, kwargs
     return None, None
   else:
@@ -555,3 +586,23 @@ def dict_to_auth_scheme(data: Dict[str, Any]) -> AuthScheme:
 
   except ValidationError as e:
     raise ValueError(f"Invalid security scheme data: {e}") from e
+
+
+def _json_to_auth_scheme(data: str) -> AuthScheme | None:
+  """Parses a JSON security scheme; an empty string means no scheme."""
+  if not data:
+    return None
+  parsed = json.loads(data)
+  if not isinstance(parsed, dict):
+    raise ValueError(
+        "Expected a JSON object for security scheme, got"
+        f" {type(parsed).__name__}."
+    )
+  return dict_to_auth_scheme(parsed)
+
+
+def _json_to_auth_credential(data: str) -> AuthCredential | None:
+  """Parses a JSON auth credential; an empty string means no credential."""
+  if not data:
+    return None
+  return AuthCredential.model_validate_json(data)

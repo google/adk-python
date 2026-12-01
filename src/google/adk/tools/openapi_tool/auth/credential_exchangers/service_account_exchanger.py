@@ -64,7 +64,7 @@ def _get_cache_key(sa_config: ServiceAccount) -> tuple[Any, ...]:
     )
 
 
-def _reset_cache():
+def _reset_cache() -> None:
   global _access_token_cache, _id_token_cache
   _access_token_cache.clear()
   _id_token_cache.clear()

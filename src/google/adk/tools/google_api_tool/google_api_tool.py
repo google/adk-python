@@ -67,7 +67,7 @@ class GoogleApiTool(BaseTool):
         args=args, tool_context=tool_context
     )
 
-  def configure_auth(self, client_id: str, client_secret: str):
+  def configure_auth(self, client_id: str, client_secret: str) -> None:
     self._rest_api_tool.auth_credential = AuthCredential(
         auth_type=AuthCredentialTypes.OPEN_ID_CONNECT,
         oauth2=OAuth2Auth(
@@ -76,7 +76,7 @@ class GoogleApiTool(BaseTool):
         ),
     )
 
-  def configure_sa_auth(self, service_account: ServiceAccount):
+  def configure_sa_auth(self, service_account: ServiceAccount) -> None:
     auth_scheme, auth_credential = service_account_scheme_credential(
         service_account
     )
