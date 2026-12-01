@@ -51,6 +51,7 @@ class ScriptedModel(BaseLlm):
 
   model: str = "offline"
   resuming: bool = False
+  retry_missing_result: bool = False
   seen: list = Field(default_factory=list)
 
   async def generate_content_async(self, llm_request, stream=False):
@@ -67,8 +68,8 @@ class ScriptedModel(BaseLlm):
         if p.function_response
     ]
     self.seen.append(dict(texts=texts, calls=calls, replies=replies))
-    if self.resuming:
-      # Always finish so an error in one sibling cannot suppress the other's observation.
+    if self.resuming and (replies or not self.retry_missing_result):
+      # In graphs with siblings, finish so each model records its request.
       text = "missing tool result"
       if calls and replies and calls[-1]["id"] == replies[-1]["id"]:
         text = "resumed:" + calls[-1]["args"]["token"]
@@ -109,6 +110,7 @@ class Scenario:
         ("b",) if topology == "completed-sibling" else self.labels
     )
     self.entered = asyncio.Event()
+    self.exit_in_tool = asyncio.Event()
     self.tool_calls = []
     self.models = {}
     self.resuming = resuming
@@ -116,7 +118,10 @@ class Scenario:
     edges = []
     join = JoinNode(name="join") if self.parallel else None
     for label in self.labels:
-      model = ScriptedModel(resuming=resuming)
+      # The plain worker plans another call if its saved result is missing.
+      model = ScriptedModel(
+          resuming=resuming, retry_missing_result=topology == "plain"
+      )
       self.models[label] = model
       agent = Agent(
           name="worker_" + label, model=model, tools=[FunctionTool(self.echo)]
@@ -161,7 +166,8 @@ class Scenario:
       self.active_calls += 1
       if self.active_calls == len(self.pending_labels):
         self.entered.set()
-      await asyncio.Event().wait()
+      await self.exit_in_tool.wait()
+      os._exit(STOPPED_IN_TOOL)
     return {"echo": token}
 
   async def invoke(self, invocation, text):
@@ -212,8 +218,9 @@ async def stop_first_process(db, topology, interruption):
             break
           await asyncio.sleep(0.01)
     if interruption == "process-loss":
-      # Only this test child exits. The original tool call is already in SQLite.
-      os._exit(STOPPED_IN_TOOL)
+      # Let the blocked tool exit this child after the checkpoint is in SQLite.
+      scenario.exit_in_tool.set()
+      await task
   finally:
     task.cancel()
     await asyncio.gather(task, return_exceptions=True)
@@ -249,7 +256,7 @@ def terminal_outputs(events):
 
 
 @pytest.mark.parametrize(
-    "topology", ["parallel", "completed-sibling", "reuse", "loop"]
+    "topology", ["plain", "parallel", "completed-sibling", "reuse", "loop"]
 )
 @pytest.mark.parametrize("interruption", ["cancel", "process-loss"])
 @pytest.mark.asyncio
@@ -276,7 +283,8 @@ async def test_resumed_node_receives_its_own_result(
   }
   scenario = Scenario(service, topology, resuming=True)
   expected_tokens = {"marker/active/" + label for label in scenario.labels}
-  assert set(active) == expected_tokens and len(before) == 2
+  assert set(active) == expected_tokens
+  assert len(before) == (1 if topology == "plain" else 2)
   if topology in ("reuse", "loop"):
     old = [x for x in before if x[1] == "marker/earlier/a"]
     assert len(old) == 1
@@ -308,11 +316,11 @@ async def test_resumed_node_receives_its_own_result(
   )
   after, replies_after = history(await service.get_session(**SESSION))
   observations = {label: model.seen for label, model in scenario.models.items()}
-  assert after == before
   executions = [(call_id, token) for token, (call_id, _) in pending.items()]
   assert sorted(scenario.tool_calls) == (
       sorted(executions) if interruption == "process-loss" else []
   )
+  assert after == before
   for label, requests in observations.items():
     token = "marker/active/" + label
     if label not in scenario.pending_labels:
