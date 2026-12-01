@@ -250,6 +250,89 @@ async def test_run_async_yields_persisted_user_event(
       assert events[0].content is not None
       assert events[0].content.parts is not None
       assert events[0].content.parts[0].text == "modified"
+  # The user event, when yielded, comes first and is followed by the
+  # agent's (or the short-circuiting before_run callback's) events.
+  assert events[len(user_events) :]
+  assert all(e.author != "user" for e in events[len(user_events) :])
+  await runner.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("yield_message", [False, True])
+@pytest.mark.parametrize("root_kind", ["sequential", "parallel", "loop"])
+@pytest.mark.parametrize("scenario", ["resume_only", "resume_delta"])
+async def test_run_async_resume_of_finished_invocation_yields_stored_events(
+    root_kind: str, yield_message: bool, scenario: str
+) -> None:
+  """Resuming a finished invocation runs nothing; stored events still yield."""
+  from google.adk.agents import LoopAgent
+  from google.adk.agents import SequentialAgent
+
+  model = testing_utils.MockModel.create(responses=["reply", "unexpected"])
+  child = LlmAgent(name="child", model=model)
+  root_type = {
+      "sequential": SequentialAgent,
+      "parallel": ParallelAgent,
+      "loop": LoopAgent,
+  }[root_kind]
+  options = {"max_iterations": 1} if root_kind == "loop" else {}
+  service = InMemorySessionService()
+  runner = Runner(
+      app=App(
+          name=TEST_APP_ID,
+          root_agent=root_type(name="root", sub_agents=[child], **options),
+          resumability_config=ResumabilityConfig(is_resumable=True),
+      ),
+      session_service=service,
+  )
+  session = await service.create_session(
+      app_name=TEST_APP_ID, user_id=TEST_USER_ID
+  )
+  first_run = [
+      event
+      async for event in runner.run_async(
+          user_id=TEST_USER_ID,
+          session_id=session.id,
+          new_message=types.UserContent(parts=[types.Part(text="hello")]),
+      )
+  ]
+  invocation_id = first_run[-1].invocation_id
+  saved = await service.get_session(
+      app_name=TEST_APP_ID, user_id=TEST_USER_ID, session_id=session.id
+  )
+  assert saved is not None
+  before_count = len(saved.events)
+  responses_used = model.response_index
+  state_delta = {"key": "value"} if scenario == "resume_delta" else None
+
+  events = [
+      event
+      async for event in runner.run_async(
+          user_id=TEST_USER_ID,
+          session_id=session.id,
+          invocation_id=invocation_id,
+          state_delta=state_delta,
+          yield_user_message=yield_message,
+      )
+  ]
+
+  saved = await service.get_session(
+      app_name=TEST_APP_ID, user_id=TEST_USER_ID, session_id=session.id
+  )
+  assert saved is not None
+  appended = saved.events[before_count:]
+  assert model.response_index == responses_used
+  if scenario == "resume_delta":
+    assert len(appended) == 1
+    assert appended[0].author == "user"
+    assert appended[0].content is None
+    assert appended[0].actions.state_delta == state_delta
+  else:
+    assert not appended
+  assert events == (appended if yield_message else [])
+  assert [e.id for e in events] == (
+      [e.id for e in appended] if yield_message else []
+  )
   await runner.close()
 
 

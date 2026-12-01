@@ -1339,6 +1339,11 @@ class Runner:
           invocation_ended = bool(
               invocation_context.end_of_agents.get(active_agent.name)
           )
+      # Yield the user events stored by the setup above (a new message or a
+      # state-delta-only resume event), reusing the stored objects so their
+      # ids match the session. Like the node runtime path, this happens before
+      # before_run callbacks, and also when the resumed invocation has already
+      # finished and nothing else runs.
       if yield_user_message:
         for event in invocation_context.session.events[
             event_count_before_setup:
