@@ -133,9 +133,9 @@ class EnvironmentSimulationEngine:
               injection_config.random_seed
           )
     # Per session, the invocation being counted and the number of calls each
-    # tool has received in it. Keyed by (app_name, user_id, session_id). A
-    # call from a new invocation replaces the session's entry, so memory is
-    # bounded by the number of sessions.
+    # tool has received in it. Keyed by (app_name, user_id, session_id).
+    # release_invocation drops the entry when a run ends; without it (as with
+    # create_callback), a call from a new invocation replaces the entry.
     self._call_counts: dict[
         tuple[str, str, str], tuple[str, dict[str, int]]
     ] = {}
@@ -186,6 +186,22 @@ class EnvironmentSimulationEngine:
     counts = entry[1]
     counts[tool_name] = counts.get(tool_name, 0) + 1
     return counts[tool_name]
+
+  def release_invocation(self, invocation_context: Any) -> None:
+    """Drops the per-invocation state kept for a finished invocation.
+
+    The session's call counts are dropped only if they still belong to this
+    invocation, so a release that arrives after a newer invocation started
+    leaves the newer counts in place.
+
+    Args:
+      invocation_context: The context of the invocation that ended.
+    """
+    session = invocation_context.session
+    key = (session.app_name, session.user_id, session.id)
+    entry = self._call_counts.get(key)
+    if entry is not None and entry[0] == invocation_context.invocation_id:
+      del self._call_counts[key]
 
   @staticmethod
   def _is_eligible(injection_config: InjectionConfig, call_number: int) -> bool:

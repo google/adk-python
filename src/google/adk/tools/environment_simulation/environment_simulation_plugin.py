@@ -18,6 +18,7 @@ from typing import Any
 from typing import Dict
 from typing import Optional
 
+from google.adk.agents.invocation_context import InvocationContext
 from google.adk.plugins import BasePlugin
 from google.adk.tools.base_tool import BaseTool
 from google.adk.tools.environment_simulation.environment_simulation_engine import EnvironmentSimulationEngine
@@ -37,3 +38,9 @@ class EnvironmentSimulationPlugin(BasePlugin):
   ) -> Optional[Dict[str, Any]]:
     """Invokes the EnvironmentSimulationEngine before a tool call."""
     return await self._simulator_engine.simulate(tool, tool_args, tool_context)
+
+  async def after_run_callback(
+      self, *, invocation_context: InvocationContext
+  ) -> None:
+    """Releases the engine's per-invocation state once a run ends."""
+    self._simulator_engine.release_invocation(invocation_context)

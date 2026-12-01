@@ -1449,3 +1449,42 @@ class TestEnvironmentSimulationEngineCallTargetingMatching:
     assert result is None
     assert eligible_matcher._calls == ["a"]
     assert ineligible_matcher._calls == []
+
+
+@patch(
+    "google.adk.tools.environment_simulation.environment_simulation_engine.ToolConnectionAnalyzer"
+)
+@pytest.mark.asyncio
+class TestEnvironmentSimulationEngineReleaseInvocation:
+  """Tests for releasing per-invocation state after a run."""
+
+  async def test_release_invocation_drops_call_counts(self, mock_analyzer):
+    del mock_analyzer
+    engine = _call_targeting_engine(on_calls=[1])
+    tool, ctx = _lookup_tool(), _tool_context(invocation_id="inv1")
+    await engine.simulate(tool, {}, ctx)
+
+    engine.release_invocation(ctx)
+
+    assert not engine._call_counts
+
+  async def test_release_invocation_keeps_newer_invocation(self, mock_analyzer):
+    """A late release for an old invocation leaves the newer one's counts."""
+    del mock_analyzer
+    engine = _call_targeting_engine(on_calls=[1])
+    tool = _lookup_tool()
+    await engine.simulate(tool, {}, _tool_context(invocation_id="inv1"))
+    ctx2 = _tool_context(invocation_id="inv2")
+    assert (await engine.simulate(tool, {}, ctx2))["error_code"] == 503
+
+    engine.release_invocation(_tool_context(invocation_id="inv1"))
+
+    assert await engine.simulate(tool, {}, ctx2) is None
+
+  async def test_release_invocation_without_counts_is_noop(self, mock_analyzer):
+    del mock_analyzer
+    engine = _call_targeting_engine(on_calls=[1])
+
+    engine.release_invocation(_tool_context())
+
+    assert not engine._call_counts

@@ -96,3 +96,39 @@ class TestEnvironmentSimulationPlugin:
     assert len(tool_responses) == 1
     assert tool_responses[0].response == response
     assert not tool_calls
+
+  async def test_after_run_releases_call_counts(self):
+    """Per-invocation call counts are dropped once a Runner run ends."""
+
+    def fetch_data() -> dict[str, bool]:
+      return {"live": True}
+
+    config = EnvironmentSimulationConfig(
+        tool_simulation_configs=[
+            ToolSimulationConfig(
+                tool_name="fetch_data",
+                injection_configs=[
+                    InjectionConfig(on_calls=[2], injected_response={})
+                ],
+            )
+        ]
+    )
+    engine = EnvironmentSimulationEngine(config)
+    model = testing_utils.MockModel.create(
+        responses=[
+            types.Part.from_function_call(name="fetch_data", args={}),
+            types.Part.from_text(text="done"),
+        ]
+    )
+    agent = LlmAgent(name="test_agent", model=model, tools=[fetch_data])
+    runner = testing_utils.InMemoryRunner(
+        app=App(
+            name="test_app",
+            root_agent=agent,
+            plugins=[EnvironmentSimulationPlugin(engine)],
+        )
+    )
+
+    await runner.run_async("fetch data")
+
+    assert not engine._call_counts
