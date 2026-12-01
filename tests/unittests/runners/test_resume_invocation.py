@@ -20,7 +20,9 @@ from typing import AsyncGenerator
 from google.adk.agents.base_agent import BaseAgent
 from google.adk.agents.invocation_context import InvocationContext
 from google.adk.agents.llm_agent import LlmAgent
+from google.adk.agents.loop_agent import LoopAgent
 from google.adk.agents.parallel_agent import ParallelAgent
+from google.adk.agents.sequential_agent import SequentialAgent
 from google.adk.apps.app import App
 from google.adk.apps.app import ResumabilityConfig
 from google.adk.events.event import Event
@@ -494,3 +496,161 @@ async def test_resumable_parallel_agent_escalation_short_circuits_persisted_run(
   assert not await runner.run_async(
       invocation_id=invocation_events[0].invocation_id
   )
+
+
+def _build_paused_child_app(root_kind: str) -> tuple[App, LlmAgent]:
+  """Builds an app whose LlmAgent `child` pauses on a long-running tool."""
+  child = LlmAgent(
+      name="child",
+      model=testing_utils.MockModel.create(
+          responses=[
+              Part.from_function_call(name="test_tool", args={}),
+              "child response after resume",
+          ]
+      ),
+      tools=[LongRunningFunctionTool(func=test_tool)],
+  )
+  if root_kind == "llm":
+    root_agent = child
+  elif root_kind == "sequential":
+    root_agent = SequentialAgent(name="root_agent", sub_agents=[child])
+  elif root_kind == "parallel":
+    root_agent = ParallelAgent(name="root_agent", sub_agents=[child])
+  else:
+    root_agent = LoopAgent(
+        name="root_agent", sub_agents=[child], max_iterations=1
+    )
+  app = App(
+      name="test_app",
+      root_agent=root_agent,
+      resumability_config=ResumabilityConfig(is_resumable=True),
+  )
+  return app, child
+
+
+async def _pause_child(
+    runner: testing_utils.InMemoryRunner,
+) -> tuple[str, str]:
+  """Runs a first turn and returns (invocation_id, paused function_call_id)."""
+  events = await runner.run_async("test user query")
+  function_calls = [fc for event in events for fc in event.get_function_calls()]
+  assert [fc.name for fc in function_calls] == ["test_tool"]
+  return events[0].invocation_id, function_calls[0].id
+
+
+async def _resume(
+    runner: testing_utils.InMemoryRunner,
+    invocation_id: str,
+    *,
+    new_message: types.Content | None = None,
+    state_delta: dict[str, str] | None = None,
+) -> list[Event]:
+  return [
+      event
+      async for event in runner.runner.run_async(
+          user_id=runner.session.user_id,
+          session_id=runner.session.id,
+          invocation_id=invocation_id,
+          new_message=new_message,
+          state_delta=state_delta,
+      )
+  ]
+
+
+def _function_response(function_call_id: str) -> types.Content:
+  return types.Content(
+      role="user",
+      parts=[
+          Part(
+              function_response=FunctionResponse(
+                  id=function_call_id,
+                  name="test_tool",
+                  response={"result": "done"},
+              )
+          )
+      ],
+  )
+
+
+def _texts(events: list[Event]) -> list[str]:
+  return [
+      part.text
+      for event in events
+      if event.content and event.content.parts
+      for part in event.content.parts
+      if part.text
+  ]
+
+
+_ROOT_KINDS = ["llm", "sequential", "parallel", "loop"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("root_kind", _ROOT_KINDS)
+async def test_state_delta_only_resume_of_paused_child_applies_delta(
+    root_kind: str,
+):
+  """A delta-only resume must not mistake its content-less event for a response."""
+  app, child = _build_paused_child_app(root_kind)
+  runner = testing_utils.InMemoryRunner(app=app)
+  invocation_id, _ = await _pause_child(runner)
+
+  events = await _resume(runner, invocation_id, state_delta={"k": "v"})
+
+  assert runner.session.state["k"] == "v"
+  # Nothing answered the paused call, so the child must not call the model.
+  assert child.model.response_index == 0
+  assert not _texts(events)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("root_kind", ["llm", "parallel"])
+async def test_function_response_resume_after_state_delta_only_resume(
+    root_kind: str,
+):
+  """The paused child still completes once the function response arrives."""
+  app, _ = _build_paused_child_app(root_kind)
+  runner = testing_utils.InMemoryRunner(app=app)
+  invocation_id, function_call_id = await _pause_child(runner)
+  await _resume(runner, invocation_id, state_delta={"k": "v"})
+
+  events = await _resume(
+      runner, invocation_id, new_message=_function_response(function_call_id)
+  )
+
+  assert _texts(events) == ["child response after resume"]
+  assert runner.session.state["k"] == "v"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("root_kind", _ROOT_KINDS)
+async def test_function_response_resume_with_state_delta(root_kind: str):
+  """A function response resume that also carries a delta still completes."""
+  app, _ = _build_paused_child_app(root_kind)
+  runner = testing_utils.InMemoryRunner(app=app)
+  invocation_id, function_call_id = await _pause_child(runner)
+
+  events = await _resume(
+      runner,
+      invocation_id,
+      new_message=_function_response(function_call_id),
+      state_delta={"k": "v"},
+  )
+
+  assert _texts(events) == ["child response after resume"]
+  assert runner.session.state["k"] == "v"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("root_kind", _ROOT_KINDS)
+async def test_function_response_resume_of_paused_child(root_kind: str):
+  """A plain function response resume completes the paused child."""
+  app, _ = _build_paused_child_app(root_kind)
+  runner = testing_utils.InMemoryRunner(app=app)
+  invocation_id, function_call_id = await _pause_child(runner)
+
+  events = await _resume(
+      runner, invocation_id, new_message=_function_response(function_call_id)
+  )
+
+  assert _texts(events) == ["child response after resume"]
