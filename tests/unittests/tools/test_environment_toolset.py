@@ -18,7 +18,6 @@ import asyncio
 from pathlib import Path
 import pickle
 from typing import Any
-from typing import Optional
 from unittest import mock
 
 from google.adk.agents.llm_agent import Agent
@@ -71,7 +70,7 @@ class _FakeEnvironment(BaseEnvironment):
       self,
       command: str,
       *,
-      timeout: Optional[float] = None,
+      timeout: float | None = None,
       ctx: Any = None,
   ) -> ExecutionResult:
     self.contexts.append(("execute", ctx))

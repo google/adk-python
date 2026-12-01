@@ -13,8 +13,6 @@
 # limitations under the License.
 
 from typing import Any
-from typing import Dict
-from typing import List
 
 from fastapi.openapi.models import Response
 from fastapi.openapi.models import Schema
@@ -25,7 +23,7 @@ from google.adk.tools.openapi_tool.common.common import TypeHintHelper
 import pytest
 
 
-def dict_to_responses(input: Dict[str, Any]) -> Dict[str, Response]:
+def dict_to_responses(input: dict[str, Any]) -> dict[str, Response]:
   return {k: Response.model_validate(input[k]) for k in input}
 
 
@@ -200,12 +198,12 @@ class TestApiParameter:
           ),
           (
               {'type': 'array', 'items': {'type': 'integer'}},
-              List[int],
+              list[int],
               'List[int]',
           ),
           (
               {'type': 'array', 'items': {'type': 'string'}},
-              List[str],
+              list[str],
               'List[str]',
           ),
           (
@@ -213,10 +211,10 @@ class TestApiParameter:
                   'type': 'array',
                   'items': {'type': 'object'},
               },
-              List[Dict[str, Any]],
+              list[dict[str, Any]],
               'List[Dict[str, Any]]',
           ),
-          ({'type': 'object'}, Dict[str, Any], 'Dict[str, Any]'),
+          ({'type': 'object'}, dict[str, Any], 'Dict[str, Any]'),
           ({}, Any, 'Any'),
       ],
   )
@@ -268,7 +266,7 @@ class TestTypeHintHelper:
                   'type': 'array',
                   'items': {'type': 'string'},
               },
-              List[str],
+              list[str],
               'List[str]',
           ),
       ],

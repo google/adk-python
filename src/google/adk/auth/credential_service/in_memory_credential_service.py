@@ -28,7 +28,7 @@ class InMemoryCredentialService(BaseCredentialService):
   def __init__(self) -> None:
     super().__init__()
     self._credentials: dict[
-        str, dict[str, dict[str | None, AuthCredential | None]]
+        str, dict[str, dict[str, AuthCredential | None]]
     ] = {}
 
   @override
@@ -37,6 +37,8 @@ class InMemoryCredentialService(BaseCredentialService):
       auth_config: AuthConfig,
       callback_context: CallbackContext,
   ) -> AuthCredential | None:
+    if not auth_config.credential_key:
+      return None
     credential_bucket = self._get_bucket_for_current_context(callback_context)
     return credential_bucket.get(auth_config.credential_key)
 
@@ -46,6 +48,13 @@ class InMemoryCredentialService(BaseCredentialService):
       auth_config: AuthConfig,
       callback_context: CallbackContext,
   ) -> None:
+    """Saves the exchanged_auth_credential under auth_config.credential_key.
+
+    Raises:
+        ValueError: If auth_config.credential_key is empty.
+    """
+    if not auth_config.credential_key:
+      raise ValueError("credential_key is empty.")
     credential_bucket = self._get_bucket_for_current_context(callback_context)
     credential_bucket[auth_config.credential_key] = (
         auth_config.exchanged_auth_credential
@@ -53,7 +62,7 @@ class InMemoryCredentialService(BaseCredentialService):
 
   def _get_bucket_for_current_context(
       self, callback_context: CallbackContext
-  ) -> dict[str | None, AuthCredential | None]:
+  ) -> dict[str, AuthCredential | None]:
     app_name = callback_context._invocation_context.app_name
     user_id = callback_context._invocation_context.user_id
 
