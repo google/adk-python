@@ -1360,3 +1360,92 @@ class TestEnvironmentSimulationEngineCallTargeting:
     tool, ctx = _lookup_tool(), MagicMock()
     assert (await engine.simulate(tool, {}, ctx))["error_code"] == 503
     assert await engine.simulate(tool, {}, ctx) is None
+
+
+@patch(
+    "google.adk.tools.environment_simulation.environment_simulation_engine.ToolConnectionAnalyzer"
+)
+@pytest.mark.asyncio
+class TestEnvironmentSimulationEngineCallTargetingMatching:
+  """on_calls with args_matcher comparisons and config priority."""
+
+  async def test_ineligible_args_matcher_config_starts_no_comparison(
+      self, mock_analyzer
+  ):
+    del mock_analyzer
+    matcher = _ScriptedMatcher(answers={"x": True})
+    engine = EnvironmentSimulationEngine(
+        _semantic_config([
+            InjectionConfig(
+                on_calls=[2],
+                match_args={"query": "x"},
+                args_matcher=ToolArgsMatcher(default_matcher=matcher),
+                injected_response={"injected": True},
+            )
+        ])
+    )
+    tool, ctx = _search_tool(), _tool_context()
+
+    # Call 1 is ineligible: no comparison is started and nothing is injected.
+    assert await engine.simulate(tool, {"query": "y"}, ctx) is None
+    assert matcher._calls == []
+
+    # Call 2 is eligible: the comparison runs and the injection applies.
+    assert await engine.simulate(tool, {"query": "y"}, ctx) == {
+        "injected": True
+    }
+    assert matcher._calls == ["x"]
+
+    # Call 3 is ineligible again.
+    assert await engine.simulate(tool, {"query": "y"}, ctx) is None
+    assert matcher._calls == ["x"]
+
+  async def test_ineligible_catch_all_does_not_block_later_exact_config(
+      self, mock_analyzer
+  ):
+    del mock_analyzer
+    engine = EnvironmentSimulationEngine(
+        _semantic_config([
+            InjectionConfig(on_calls=[2], injected_response={"from": "all"}),
+            InjectionConfig(
+                match_args={"query": "x"}, injected_response={"from": "exact"}
+            ),
+        ])
+    )
+    tool, ctx = _search_tool(), _tool_context()
+
+    assert await engine.simulate(tool, {"query": "x"}, ctx) == {"from": "exact"}
+    assert await engine.simulate(tool, {"query": "x"}, ctx) == {"from": "all"}
+
+  async def test_ineligible_config_is_not_compared_while_others_wait(
+      self, mock_analyzer
+  ):
+    """An ineligible config starts no comparison even when the loop yields."""
+    del mock_analyzer
+    eligible_matcher = _ScriptedMatcher(answers={"a": False})
+    ineligible_matcher = _ScriptedMatcher(answers={"b": True})
+    engine = EnvironmentSimulationEngine(
+        _semantic_config([
+            InjectionConfig(
+                match_args={"query": "a"},
+                args_matcher=ToolArgsMatcher(default_matcher=eligible_matcher),
+                injected_response={"from": "a"},
+            ),
+            InjectionConfig(
+                on_calls=[2],
+                match_args={"query": "b"},
+                args_matcher=ToolArgsMatcher(
+                    default_matcher=ineligible_matcher
+                ),
+                injected_response={"from": "b"},
+            ),
+        ])
+    )
+
+    result = await engine.simulate(
+        _search_tool(), {"query": "z"}, _tool_context()
+    )
+
+    assert result is None
+    assert eligible_matcher._calls == ["a"]
+    assert ineligible_matcher._calls == []
