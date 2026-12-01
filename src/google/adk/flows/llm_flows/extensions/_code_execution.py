@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+from collections.abc import Container
 import copy
 import dataclasses
 import datetime
@@ -363,6 +364,9 @@ async def _run_post_processor(
           timestamp = now.strftime('%Y%m%d_%H%M%S')
           file_extension = (inline_data.mime_type or 'image').split('/')[-1]
           file_name = f'{timestamp}.{file_extension}'
+        # Two images of one response can share a name; saving both under it
+        # would make the second a new version of the first.
+        file_name = _unique_file_name(file_name, event_actions.artifact_delta)
 
         data = inline_data.data
         if not isinstance(data, bytes):
@@ -477,6 +481,17 @@ def _split_thoughts(
   if not thoughts:
     return content, []
   return content.model_copy(update={'parts': kept}), thoughts
+
+
+def _unique_file_name(file_name: str, taken: Container[str]) -> str:
+  """Returns ``file_name``, or ``<stem>_<n><ext>`` if it is in ``taken``."""
+  if file_name not in taken:
+    return file_name
+  stem, extension = os.path.splitext(file_name)
+  number = 1
+  while f'{stem}_{number}{extension}' in taken:
+    number += 1
+  return f'{stem}_{number}{extension}'
 
 
 def _extract_and_replace_inline_files(
