@@ -25,8 +25,6 @@ import time
 from google.adk.agents.callback_context import CallbackContext
 from google.adk.auth.auth_credential import AuthCredential
 from google.adk.auth.auth_credential import AuthCredentialTypes
-from google.adk.auth.auth_credential import HttpAuth
-from google.adk.auth.auth_credential import HttpCredentials
 from google.adk.auth.auth_credential import OAuth2Auth
 from google.adk.utils._function_call_names import REQUEST_EUC_FUNCTION_CALL_NAME
 from google.api_core.client_options import ClientOptions
@@ -43,6 +41,7 @@ except ImportError as e:
       'Please install with: pip install "google-adk[agent-identity]"'
   ) from e
 
+from ._credential_headers import _credential_from_header_token
 from .gcp_auth_provider_scheme import GcpAuthProviderScheme
 
 logger = logging.getLogger("google_adk." + __name__)
@@ -53,6 +52,7 @@ NON_INTERACTIVE_TOKEN_POLL_TIMEOUT_SEC: float = 10.0
 
 def _construct_auth_credential(
     response: RetrieveCredentialsResponse,
+    auth_scheme: GcpAuthProviderScheme,
 ) -> AuthCredential:
   """Constructs a simplified HTTP auth credential from the header-token tuple
   returned by the upstream service.
@@ -63,31 +63,8 @@ def _construct_auth_credential(
         " Credentials service."
     )
 
-  header_name, _, header_value = response.success.header.partition(":")
-  if (
-      header_name.strip().lower() == "authorization"
-      and header_value.strip().lower().startswith("bearer")
-  ):
-    return AuthCredential(
-        auth_type=AuthCredentialTypes.HTTP,
-        http=HttpAuth(
-            scheme="Bearer",
-            credentials=HttpCredentials(token=response.success.token),
-        ),
-    )
-
-  # Handle custom header.
-  return AuthCredential(
-      auth_type=AuthCredentialTypes.HTTP,
-      http=HttpAuth(
-          # For custom headers, scheme and credentials fields are not used.
-          scheme="",
-          credentials=HttpCredentials(),
-          additional_headers={
-              response.success.header: response.success.token,
-              "X-GOOG-API-KEY": response.success.token,
-          },
-      ),
+  return _credential_from_header_token(
+      response.success.header, response.success.token, auth_scheme
   )
 
 
@@ -215,7 +192,7 @@ class _AgentIdentityCredentialsProvider:
 
     if "success" in response:
       logger.debug("Auth credential obtained immediately.")
-      return _construct_auth_credential(response)
+      return _construct_auth_credential(response, auth_scheme)
 
     if "pending" in response:
       # Get 2-legged OAuth token. Allow enough time for token exchange.
@@ -229,7 +206,7 @@ class _AgentIdentityCredentialsProvider:
           raise RuntimeError("Operation failed: User consent rejected.")
         if "success" in response:
           logger.debug("Auth credential obtained after polling.")
-          return _construct_auth_credential(response)
+          return _construct_auth_credential(response, auth_scheme)
       except (GoogleAPIError, GoogleAuthError, TimeoutError) as e:
         raise RuntimeError(
             f"Failed to retrieve credential for user '{user_id}' on"

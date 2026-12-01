@@ -318,7 +318,9 @@ class McpToolset(BaseToolset):
     if not credential:
       credential = self._auth_config.exchanged_auth_credential
 
-    return build_auth_headers(credential, self._auth_config.auth_scheme)
+    headers = build_auth_headers(credential, self._auth_config.auth_scheme)
+    self._mcp_session_manager._register_auth_headers(headers)
+    return headers
 
   @property
   def connection_params(self) -> Union[

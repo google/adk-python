@@ -224,6 +224,16 @@ class AgentRegistrySingleMcpToolset(McpToolset):
         resource_id,
         source_identifier,
     )
+    previous_scheme = self._auth_scheme
+    if isinstance(previous_scheme, GcpAuthProviderScheme) and (
+        previous_scheme.header_name is not None
+    ):
+      auth_scheme = auth_scheme.model_copy(
+          update={
+              "header_name": previous_scheme.header_name,
+              "token_prefix": previous_scheme.token_prefix,
+          }
+      )
     self._auth_scheme = auth_scheme
     self._auth_config = AuthConfig(
         auth_scheme=auth_scheme, raw_auth_credential=self._auth_credential
@@ -757,6 +767,8 @@ class AgentRegistry:
       auth_credential: AuthCredential | None = None,
       *,
       continue_uri: str | None = None,
+      header_name: str | None = None,
+      token_prefix: str | None = None,
   ) -> McpToolset:
     """Constructs an McpToolset from a registered MCP Server.
 
@@ -769,10 +781,25 @@ class AgentRegistry:
       auth_credential: Optional auth credential.
       continue_uri: Optional continue URI. Overrides the one on the binding
         and on the auth provider; only needed when neither has one.
+      header_name: Optional header for the token returned by the resolved
+        auth provider. Replaces the service's default credential headers.
+      token_prefix: Optional HTTP token prefix, for example "Bearer". Requires
+        `header_name`. Without a prefix, the header value is the raw token.
 
     Returns:
       An McpToolset for the MCP server.
+
+    Raises:
+      ValueError: If the endpoint cannot be resolved, the credential header
+        options are invalid, or those options are used without a resolved
+        auth provider binding.
     """
+    override_header = header_name is not None or token_prefix is not None
+    if override_header and auth_scheme is not None:
+      raise ValueError(
+          "Credential header overrides cannot be used with explicit"
+          " auth_scheme."
+      )
     server_details = self.get_mcp_server(mcp_server_name)
     name = self._clean_name(server_details.get("displayName", mcp_server_name))
     mcp_server_id = server_details.get("mcpServerId")
@@ -811,10 +838,21 @@ class AgentRegistry:
       )
 
     binding_registry = None
-    if not auth_scheme:
+    if auth_scheme is None:
       auth_scheme = self._resolve_auth_provider_scheme(
           mcp_server_id, mcp_server_name, continue_uri=continue_uri
       )
+      if override_header:
+        if auth_scheme is None:
+          raise ValueError(
+              "Credential header overrides require a resolved auth provider"
+              " binding."
+          )
+        auth_scheme = GcpAuthProviderScheme.model_validate({
+            **auth_scheme.model_dump(),
+            "header_name": header_name,
+            "token_prefix": token_prefix,
+        })
       # Without a binding, combined_header_provider sends default credentials
       # to Google API endpoints, so only a binding's scheme is re-resolved.
       if auth_scheme:

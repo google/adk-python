@@ -1476,6 +1476,49 @@ class TestAgentRegistry:
     )
 
   @patch.object(AgentRegistry, "_make_request")
+  def test_mcp_credential_header_override_survives_deployment_rebind(
+      self, mock_make_request, registry, monkeypatch
+  ):
+    mock_make_request.side_effect = _mcp_server_side_effect(
+        list_bindings=[_mcp_binding("stale", "2026-09-02T00:00:00Z")],
+        available_bindings=[_mcp_binding("current", "2026-09-01T00:00:00Z")],
+    )
+    default = registry.get_mcp_toolset("test-mcp")
+    toolset = registry.get_mcp_toolset(
+        "test-mcp", header_name="Authorization", token_prefix="Bearer"
+    )
+    assert (
+        toolset.get_auth_config().credential_key
+        != default.get_auth_config().credential_key
+    )
+    _enter_agent_engine(monkeypatch)
+
+    scheme = toolset.get_auth_config().auth_scheme
+
+    assert scheme.name == _auth_provider("current")
+    assert scheme.header_name == "Authorization"
+    assert scheme.token_prefix == "Bearer"
+
+  @patch.object(AgentRegistry, "_make_request")
+  def test_mcp_credential_header_override_requires_a_binding(
+      self, mock_make_request, registry
+  ):
+    mock_make_request.side_effect = _mcp_server_side_effect(list_bindings=[])
+
+    with pytest.raises(ValueError, match="resolved auth provider binding"):
+      registry.get_mcp_toolset("test-mcp", header_name="X-Service-Token")
+
+  def test_mcp_credential_header_override_rejects_explicit_auth_scheme(
+      self, registry
+  ):
+    scheme = GcpAuthProviderScheme(name=_auth_provider("explicit"))
+
+    with pytest.raises(ValueError, match="explicit auth_scheme"):
+      registry.get_mcp_toolset(
+          "test-mcp", auth_scheme=scheme, header_name="X-Service-Token"
+      )
+
+  @patch.object(AgentRegistry, "_make_request")
   def test_rebind_uses_new_binding_continue_uri(
       self, mock_make_request, registry, monkeypatch
   ):

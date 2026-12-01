@@ -1034,6 +1034,7 @@ class McpTool(BaseAuthenticatedTool):
             " session creation"
         )
 
+    self._mcp_session_manager._register_auth_headers(headers)
     return headers
 
 
