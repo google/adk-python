@@ -9,9 +9,10 @@ is the enumeration of the flags that exist.
 
 ## Introduction
 
-You construct something, an `EventarcToolset` for instance, and get a `UserWarning`
-reading `[EXPERIMENTAL] feature <name> is enabled.` Or you disable something and
-the next construction raises `RuntimeError: Feature <name> is not enabled.`
+You construct an experimental class, a toolset for instance, and get a
+`UserWarning` reading `[EXPERIMENTAL] feature <name> is enabled.` Or you disable
+something and the next construction raises `RuntimeError: Feature <name> is not
+enabled.`
 
 Both come from the feature registry. The warning says you are using a feature
 that works but whose API may change; nothing is wrong. The `RuntimeError` says
@@ -110,12 +111,13 @@ There are two enforcement styles, and the symptom differs.
 
 **A gated unit.** Some classes and functions carry one of the `@experimental`,
 `@working_in_progress` or `@stable` decorators, which call `is_feature_enabled`
-before running. `EventarcToolset`, `MongoDbToolset` and `FallbackModel` are all
-gated this way. If the flag is off, constructing the
-class or calling the function raises a `RuntimeError` saying the feature is not
-enabled. The object is not half-built; the failure is immediate and total. Every
-such flag defaults to on in the releases shipped so far, so you reach this error
-only after deliberately disabling one.
+before running. Most experimental toolsets, models and services are gated this
+way. If the flag is off, constructing the class or calling the function raises a
+`RuntimeError` saying the feature is not enabled. The object is not half-built;
+the failure is immediate and total. Most such flags default to on, so you
+usually reach this error only after deliberately disabling one. Some default to
+off, such as `FsspecArtifactService`, which needs
+`ADK_ENABLE_FSSPEC_ARTIFACT_SERVICE=1`.
 
 **A gated code path.** Elsewhere the check sits inside a working feature and
 selects between an old and a new behavior. Nothing raises. The flag changes
