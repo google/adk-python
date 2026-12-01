@@ -16,7 +16,6 @@ from __future__ import annotations
 
 from typing import Any
 from typing import Literal
-from typing import Optional
 
 from google.genai import types
 
@@ -97,7 +96,7 @@ class MultimodalToolResultsPlugin(BasePlugin):
       tool_args: dict[str, Any],
       tool_context: ToolContext,
       result: dict[str, Any],
-  ) -> Optional[dict[str, Any]]:
+  ) -> dict[str, Any] | None:
     """Saves parts returned by the tool in ToolContext.
 
     Later these are passed to LLM's context as-is. A part the function
@@ -163,7 +162,7 @@ class MultimodalToolResultsPlugin(BasePlugin):
 
   async def before_model_callback(
       self, *, callback_context: CallbackContext, llm_request: LlmRequest
-  ) -> Optional[LlmResponse]:
+  ) -> LlmResponse | None:
     """Attach saved list[google.genai.types.Part] returned by the tool to llm_request."""
 
     if not llm_request.contents:

@@ -303,3 +303,26 @@ def test_exchange_credential_expired_no_refresh_token_no_refresh(
   mock_create_session.assert_not_called()
   assert updated_credential.auth_type == AuthCredentialTypes.HTTP
   assert updated_credential.http.credentials.token == "stale_access_token"
+
+
+@pytest.mark.parametrize(
+    "auth_credential",
+    [None, AuthCredential(auth_type=AuthCredentialTypes.OAUTH2)],
+)
+def test_generate_auth_token_without_oauth2_raises(
+    oauth2_exchanger, auth_credential
+):
+  with pytest.raises(ValueError, match="configured with OAuth2Auth"):
+    oauth2_exchanger.generate_auth_token(auth_credential)
+
+
+def test_is_token_expired_without_oauth2_raises(oauth2_exchanger):
+  auth_credential = AuthCredential(auth_type=AuthCredentialTypes.OAUTH2)
+  with pytest.raises(ValueError, match="configured with OAuth2Auth"):
+    oauth2_exchanger._is_token_expired(auth_credential)
+
+
+def test_refresh_token_without_oauth2_raises(oauth2_exchanger, auth_scheme):
+  auth_credential = AuthCredential(auth_type=AuthCredentialTypes.OAUTH2)
+  with pytest.raises(ValueError, match="configured with OAuth2Auth"):
+    oauth2_exchanger._refresh_token(auth_scheme, auth_credential)
