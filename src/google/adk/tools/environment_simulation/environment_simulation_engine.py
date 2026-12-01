@@ -132,6 +132,13 @@ class EnvironmentSimulationEngine:
           self._seeded_generators[(c.tool_name, i)] = random.Random(
               injection_config.random_seed
           )
+    # Per session, the invocation being counted and the number of calls each
+    # tool has received in it. Keyed by (app_name, user_id, session_id). A
+    # call from a new invocation replaces the session's entry, so memory is
+    # bounded by the number of sessions.
+    self._call_counts: dict[
+        tuple[str, str, str], tuple[str, dict[str, int]]
+    ] = {}
     self._environment_data = config.environment_data
     self._tracing = config.tracing
 
@@ -163,6 +170,30 @@ class EnvironmentSimulationEngine:
         {name: r.matched for name, r in result.per_arg.items()},
     )
     return result.matched
+
+  def _next_call_number(self, tool_context: Any, tool_name: str) -> int:
+    """Counts a call to a tool and returns its 1-based number.
+
+    The count covers the tool's calls within one invocation of one session.
+    """
+    session = tool_context.session
+    key = (session.app_name, session.user_id, session.id)
+    invocation_id = tool_context.invocation_id
+    entry = self._call_counts.get(key)
+    if entry is None or entry[0] != invocation_id:
+      entry = (invocation_id, {})
+      self._call_counts[key] = entry
+    counts = entry[1]
+    counts[tool_name] = counts.get(tool_name, 0) + 1
+    return counts[tool_name]
+
+  @staticmethod
+  def _is_eligible(injection_config: InjectionConfig, call_number: int) -> bool:
+    """Checks whether an injection config may apply to this call number."""
+    return (
+        injection_config.on_calls is None
+        or call_number in injection_config.on_calls
+    )
 
   @staticmethod
   def _matches_exactly(
@@ -199,8 +230,12 @@ class EnvironmentSimulationEngine:
       args: dict[str, Any],
       injection_configs: list[InjectionConfig],
       drawn: set[int],
+      call_number: int,
   ) -> InjectionConfig | None:
     """Finds the first applicable config among those not yet drawn.
+
+    Configs whose on_calls excludes this call number are skipped without a
+    comparison or a draw.
 
     Comparisons through an args_matcher may call a model, so they start
     together and run concurrently. The engine semaphore admits them in
@@ -218,12 +253,15 @@ class EnvironmentSimulationEngine:
         )
         for index, injection_config in enumerate(injection_configs)
         if index not in drawn
+        and self._is_eligible(injection_config, call_number)
         and injection_config.match_args
         and (tool_name, index) in self._args_matchers
     }
     try:
       for index, injection_config in enumerate(injection_configs):
-        if index in drawn:
+        if index in drawn or not self._is_eligible(
+            injection_config, call_number
+        ):
           continue
         if index in pending_matches:
           if not await pending_matches[index]:
@@ -247,6 +285,7 @@ class EnvironmentSimulationEngine:
       return None
 
     tool_sim_config = self._tool_sim_configs[tool.name]
+    call_number = self._next_call_number(tool_context, tool.name)
 
     if not self._is_analyzed and any(
         c.mock_strategy_type != MockStrategyEnum.MOCK_STRATEGY_UNSPECIFIED
@@ -265,9 +304,13 @@ class EnvironmentSimulationEngine:
     # without match_args: such a config applies to every call, so it keeps its
     # priority over the configs after it. Each config is drawn at most once per
     # call: one that matched exactly but lost its draw is not compared again.
+    # A config whose on_calls excludes this call number is skipped without a
+    # draw, so it does not advance a seeded sequence.
     drawn: set[int] = set()
     matched_injection = None
     for index, injection_config in enumerate(injection_configs):
+      if not self._is_eligible(injection_config, call_number):
+        continue
       if not injection_config.match_args:
         break
       if not self._matches_exactly(args, injection_config):
@@ -283,6 +326,7 @@ class EnvironmentSimulationEngine:
           args=args,
           injection_configs=injection_configs,
           drawn=drawn,
+          call_number=call_number,
       )
 
     if matched_injection is not None:
