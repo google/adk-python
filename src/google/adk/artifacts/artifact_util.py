@@ -15,7 +15,10 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
+import json
 import re
+from typing import Any
 from typing import NamedTuple
 
 from google.genai import types
@@ -171,6 +174,43 @@ def _is_rewind_tombstone(artifact: types.Part) -> bool:
       otherwise.
   """
   return artifact == _REWIND_TOMBSTONE
+
+
+# GCS object metadata values are strings only, so GcsArtifactService stores the
+# caller's custom_metadata as one JSON object under this key.
+# FsspecArtifactService decodes it the same way, so objects written by either
+# service load identically through both.
+_GCS_CUSTOM_METADATA_KEY = "adkCustomMetadata"
+
+
+def _decode_gcs_custom_metadata(
+    user_metadata: Mapping[str, Any],
+) -> dict[str, Any]:
+  """Returns the caller's custom_metadata stored on a GCS object.
+
+  Objects written before custom_metadata was stored as JSON hold the caller's
+  values as plain strings. They are returned unchanged rather than parsed, so a
+  legacy ``"3"`` or ``"false"`` stays a string. An object whose reserved key
+  does not hold a JSON object, such as one where the caller used that key
+  before it was reserved, is treated as legacy too. Decoding never raises.
+
+  Args:
+      user_metadata: The object's metadata without ADK's other bookkeeping
+        keys.
+
+  Returns:
+      The JSON object stored under the reserved key, or every key of
+      ``user_metadata`` unchanged for legacy objects.
+  """
+  encoded = user_metadata.get(_GCS_CUSTOM_METADATA_KEY)
+  if isinstance(encoded, str):
+    try:
+      decoded = json.loads(encoded)
+    except (ValueError, RecursionError):
+      decoded = None
+    if isinstance(decoded, dict):
+      return decoded
+  return dict(user_metadata)
 
 
 def validate_artifact_reference_scope(

@@ -2035,6 +2035,69 @@ async def test_reads_and_versions_match_artifacts_written_by_gcs_service(
       )
 
 
+@pytest.mark.parametrize(
+    "legacy",
+    [
+        {"step": "0"},
+        {"adkCustomMetadata": "caller value", "step": "0"},
+        {"adkCustomMetadata": "[1]", "step": "0"},
+    ],
+    ids=["plain", "reserved_key_not_json", "reserved_key_not_object"],
+)
+async def test_reads_typed_and_legacy_metadata_written_for_gcs_service(
+    store: FakeFsspecObjectStore, legacy: dict[str, str]
+) -> None:
+  """Typed GCS metadata and legacy string metadata read the same via fsspec."""
+  gcs = mock_gcs_artifact_service()
+  typed = {"count": 3, "approved": False, "none": None, "unicode": "café"}
+  for _ in range(2):
+    await gcs.save_artifact(
+        **SCOPE,
+        filename="report.txt",
+        artifact=types.Part(text="hello"),
+        custom_metadata=typed,
+    )
+  gcs.bucket.blob("app/u/s/report.txt/0").metadata = {
+      **legacy,
+      "adkIsText": "true",
+  }
+  for name, blob in gcs.bucket.blobs.items():
+    store.put(
+        f"test_bucket/{name}",
+        blob.content or b"",
+        contentType=blob.content_type,
+        metadata=dict(blob.metadata),
+    )
+  service = FsspecArtifactService("gs://test_bucket", fs=store)
+  scope = {**SCOPE, "filename": "report.txt"}
+
+  listed = await service.list_artifact_versions(**scope)
+
+  assert [v.custom_metadata for v in listed] == [legacy, typed]
+  assert listed == await gcs.list_artifact_versions(**scope)
+  for version in (0, 1):
+    assert await service.get_artifact_version(
+        **scope, version=version
+    ) == await gcs.get_artifact_version(**scope, version=version)
+
+
+async def test_save_drops_gcs_reserved_custom_metadata_key(
+    store: FakeFsspecObjectStore,
+) -> None:
+  """A caller value under GcsArtifactService's JSON key is dropped on save."""
+  service = FsspecArtifactService("gs://test_bucket", fs=store)
+  scope = {**SCOPE, "filename": "report.txt"}
+  await service.save_artifact(
+      **scope,
+      artifact=types.Part(text="hello"),
+      custom_metadata={"adkCustomMetadata": '{"x": 1}', "key": "v"},
+  )
+
+  assert (await service.get_artifact_version(**scope)).custom_metadata == {
+      "key": "v"
+  }
+
+
 async def test_gcs_service_reads_and_versions_match_artifacts_written_by_fsspec(
     store: FakeFsspecObjectStore,
 ) -> None:

@@ -48,9 +48,7 @@ _GCS_IS_TEXT_METADATA_KEY = "adkIsText"
 _GCS_FILE_URI_METADATA_KEY = "adkFileUri"
 _GCS_FILE_MIME_TYPE_METADATA_KEY = "adkFileMimeType"
 _LEGACY_GCS_FILE_URI_METADATA_KEY = "file_uri"
-# GCS metadata values are strings only, so the caller's custom_metadata is
-# stored as a single JSON document under this key to keep its value types.
-_GCS_CUSTOM_METADATA_KEY = "adkCustomMetadata"
+_GCS_CUSTOM_METADATA_KEY = artifact_util._GCS_CUSTOM_METADATA_KEY
 # Blob metadata keys reserved for this service's own bookkeeping. They are
 # dropped from custom_metadata on save and hidden from it on read.
 _INTERNAL_METADATA_KEYS = frozenset({
@@ -59,11 +57,11 @@ _INTERNAL_METADATA_KEYS = frozenset({
     _GCS_FILE_URI_METADATA_KEY,
     _GCS_FILE_MIME_TYPE_METADATA_KEY,
     _LEGACY_GCS_FILE_URI_METADATA_KEY,
-    _GCS_CUSTOM_METADATA_KEY,
 })
 _MAX_SAVE_VERSION_ATTEMPTS = 10
 # GCS limit on the combined size of an object's custom metadata keys and
-# values.
+# values, checked against the UTF-8 bytes of every key and value this service
+# sends, including its own bookkeeping keys.
 _GCS_MAX_CUSTOM_METADATA_BYTES = 8 * 1024
 
 
@@ -81,9 +79,28 @@ def _user_metadata(
 
 
 def _encode_user_metadata(custom_metadata: dict[str, Any] | None) -> str:
-  """Encodes caller metadata as the JSON document stored on the blob."""
+  """Encodes caller metadata as the JSON object stored on the blob.
+
+  A JSON round trip returns tuples as lists and non-string dict keys as
+  strings.
+
+  Args:
+      custom_metadata: The caller's metadata. Reserved keys are dropped.
+
+  Returns:
+      The compact JSON object, with non-ASCII characters kept as is so they
+      count once toward the GCS metadata size limit.
+
+  Raises:
+      InputValidationError: If a value cannot be represented as JSON.
+  """
+  user_metadata = {
+      key: value
+      for key, value in _user_metadata(custom_metadata).items()
+      if key != _GCS_CUSTOM_METADATA_KEY
+  }
   try:
-    return json.dumps(_user_metadata(custom_metadata), separators=(",", ":"))
+    return json.dumps(user_metadata, ensure_ascii=False, separators=(",", ":"))
   except (TypeError, ValueError) as e:
     raise InputValidationError(
         "custom_metadata must contain only JSON-serializable values (str,"
@@ -95,10 +112,10 @@ def _encode_user_metadata(custom_metadata: dict[str, Any] | None) -> str:
 def _decode_user_metadata(
     blob_metadata: dict[str, Any] | None,
 ) -> dict[str, Any]:
-  """Decodes new JSON metadata, leaving legacy string values unchanged."""
-  if blob_metadata and _GCS_CUSTOM_METADATA_KEY in blob_metadata:
-    return _user_metadata(json.loads(blob_metadata[_GCS_CUSTOM_METADATA_KEY]))
-  return _user_metadata(blob_metadata)
+  """Decodes JSON metadata, leaving legacy string values unchanged."""
+  return artifact_util._decode_gcs_custom_metadata(
+      _user_metadata(blob_metadata)
+  )
 
 
 def _get_file_uri(

@@ -312,8 +312,12 @@ class FsspecArtifactService(BaseArtifactService):
       artifact_util._validate_session_id_for_flat_storage(session_id)
 
     part = ensure_part(artifact)
+    # The key GcsArtifactService stores JSON metadata under is reserved, as it
+    # is there, so a caller value is never decoded as that JSON on read.
     blob_metadata = {
-        k: str(v) for k, v in _user_metadata(custom_metadata).items()
+        k: str(v)
+        for k, v in _user_metadata(custom_metadata).items()
+        if k != artifact_util._GCS_CUSTOM_METADATA_KEY
     }
 
     data: bytes
