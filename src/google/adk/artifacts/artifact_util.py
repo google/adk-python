@@ -179,10 +179,10 @@ def _is_rewind_tombstone(artifact: types.Part) -> bool:
 # GCS object metadata values are strings only, so GcsArtifactService stores the
 # caller's custom_metadata as one JSON object under this key.
 # FsspecArtifactService decodes it the same way when reading such objects.
-_GCS_CUSTOM_METADATA_KEY = "adkCustomMetadata"
+GCS_CUSTOM_METADATA_KEY = "adkCustomMetadata"
 
 
-def _decode_gcs_custom_metadata(
+def decode_gcs_custom_metadata(
     user_metadata: Mapping[str, Any],
 ) -> dict[str, Any]:
   """Returns the caller's custom_metadata stored on a GCS object.
@@ -203,7 +203,7 @@ def _decode_gcs_custom_metadata(
       The JSON object stored under the reserved key, or every key of
       ``user_metadata`` unchanged for legacy objects.
   """
-  encoded = user_metadata.get(_GCS_CUSTOM_METADATA_KEY)
+  encoded = user_metadata.get(GCS_CUSTOM_METADATA_KEY)
   if len(user_metadata) == 1 and isinstance(encoded, str):
     try:
       decoded = json.loads(encoded)

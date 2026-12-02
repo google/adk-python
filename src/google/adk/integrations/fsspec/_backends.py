@@ -270,7 +270,7 @@ class _ObjectMetadata:
     Metadata that ``GcsArtifactService`` stored as JSON is decoded the same way
     that service decodes it.
     """
-    return artifact_util._decode_gcs_custom_metadata(
+    return artifact_util.decode_gcs_custom_metadata(
         _user_metadata(self.raw_metadata)
     )
 

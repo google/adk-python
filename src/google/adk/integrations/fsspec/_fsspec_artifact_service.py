@@ -315,7 +315,7 @@ class FsspecArtifactService(BaseArtifactService):
     blob_metadata = {
         k: str(v)
         for k, v in _user_metadata(custom_metadata).items()
-        if k != artifact_util._GCS_CUSTOM_METADATA_KEY
+        if k != artifact_util.GCS_CUSTOM_METADATA_KEY
     }
 
     data: bytes

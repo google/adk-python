@@ -48,7 +48,6 @@ _GCS_IS_TEXT_METADATA_KEY = "adkIsText"
 _GCS_FILE_URI_METADATA_KEY = "adkFileUri"
 _GCS_FILE_MIME_TYPE_METADATA_KEY = "adkFileMimeType"
 _LEGACY_GCS_FILE_URI_METADATA_KEY = "file_uri"
-_GCS_CUSTOM_METADATA_KEY = artifact_util._GCS_CUSTOM_METADATA_KEY
 # Blob metadata keys reserved for this service's own bookkeeping. They are
 # dropped from custom_metadata on save and hidden from it on read.
 _INTERNAL_METADATA_KEYS = frozenset({
@@ -101,7 +100,7 @@ def _encode_user_metadata(
   user_metadata = {
       key: value
       for key, value in _user_metadata(custom_metadata).items()
-      if key != _GCS_CUSTOM_METADATA_KEY
+      if key != artifact_util.GCS_CUSTOM_METADATA_KEY
   }
   if not user_metadata:
     return None
@@ -134,9 +133,7 @@ def _decode_user_metadata(
     blob_metadata: dict[str, Any] | None,
 ) -> dict[str, Any]:
   """Decodes JSON metadata, leaving legacy string values unchanged."""
-  return artifact_util._decode_gcs_custom_metadata(
-      _user_metadata(blob_metadata)
-  )
+  return artifact_util.decode_gcs_custom_metadata(_user_metadata(blob_metadata))
 
 
 def _get_file_uri(
@@ -365,7 +362,7 @@ class GcsArtifactService(BaseArtifactService):
     blob_metadata: dict[str, str] = {}
     encoded_metadata = _encode_user_metadata(custom_metadata)
     if encoded_metadata is not None:
-      blob_metadata[_GCS_CUSTOM_METADATA_KEY] = encoded_metadata
+      blob_metadata[artifact_util.GCS_CUSTOM_METADATA_KEY] = encoded_metadata
     if artifact.inline_data and artifact.inline_data.display_name:
       blob_metadata[_GCS_DISPLAY_NAME_METADATA_KEY] = (
           artifact.inline_data.display_name
