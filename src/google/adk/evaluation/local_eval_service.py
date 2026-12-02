@@ -33,7 +33,7 @@ from ..sessions.base_session_service import BaseSessionService
 from ..sessions.in_memory_session_service import InMemorySessionService
 from ..utils._client_labels_utils import client_label_context
 from ..utils._client_labels_utils import EVAL_CLIENT_LABEL
-from ..utils._sync_runner import _is_async_callable
+from ..utils._sync_runner import is_async_callable as _is_async_callable
 from ..workflow._base_node import BaseNode
 from ._eval_case_result_multi_run_aggregator import summarize_eval_case_results
 from .base_eval_service import BaseEvalService

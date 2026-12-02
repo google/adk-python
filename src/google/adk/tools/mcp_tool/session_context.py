@@ -23,7 +23,6 @@ import logging
 from types import TracebackType
 from typing import Any
 from typing import Coroutine
-from typing import Optional
 from typing import TypeVar
 
 from ...dependencies._mcp import ClientSession
@@ -112,7 +111,7 @@ async def _cancel_and_drain(
     raise
 
 
-def _read_timeout(seconds: Optional[float]) -> Optional[float | timedelta]:
+def _read_timeout(seconds: float | None) -> float | timedelta | None:
   """Converts a timeout in seconds to the type ``ClientSession`` expects.
 
   ADK carries every timeout as float seconds. MCP SDK 1.x wants a
@@ -232,7 +231,7 @@ class SessionContext:
     self._message_handler = message_handler
 
   @property
-  def session(self) -> Optional[ClientSession]:
+  def session(self) -> ClientSession | None:
     """Get the managed ClientSession, if available."""
     return self._session
 
