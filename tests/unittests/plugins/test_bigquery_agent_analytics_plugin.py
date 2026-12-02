@@ -13459,6 +13459,9 @@ class _EvalViewSqlEvaluator:
       while self._accept(","):
         args.append(self._parse_expr())
       ignore_nulls = self._accept("IGNORE", "NULLS")
+      assert (
+          not ignore_nulls or word == "ARRAY_AGG"
+      ), f"{word} does not support IGNORE NULLS"
       order_by = self._parse_order_by() if self._accept("ORDER", "BY") else []
       limit = int(self._next()[1]) if self._accept("LIMIT") else None
       self._expect(")")
@@ -15352,6 +15355,7 @@ class TestEvalViews:
         ("root_agent", "model", "function_call", "lookup_order"),
         ("root_agent", "user", "function_response", "lookup_order"),
         ("root_agent", "model", "function_call", "transfer_to_agent"),
+        ("root_agent", "user", "function_response", "transfer_to_agent"),
         ("helper_agent", "model", "text", "Order 42 has shipped."),
     ]
     assert [describe(agent_event) for agent_event in turns[1]["events"]] == [
@@ -15389,6 +15393,7 @@ class TestEvalViews:
     assert payload(0, 1)["args"] == {"order_id": "42"}
     assert payload(0, 2)["response"] == {"result": "shipped"}
     assert payload(0, 3)["args"] == {"agent_name": "helper_agent"}
+    assert payload(0, 4)["response"] == {}
     assert payload(1, 3)["args"] == {
         "originalFunctionCall": {"name": "cancel_order"}
     }
@@ -18957,6 +18962,211 @@ class TestEvalViews:
           True,
       )
 
+  def test_eval_agent_transfer_pairs_function_response_in_trace(self) -> None:
+    """AGENT_TRANSFER emits a paired transfer_to_agent function_response."""
+    session_view, turn_view = self._eval_views()
+    event = self._event
+
+    # Includes both TransferToAgentTool logs (TOOL_STARTING/TOOL_COMPLETED
+    # logged before AGENT_TRANSFER) and an EventActions transfer with no
+    # tool rows.
+    rows = [
+        event(
+            "inv-1", 0, "USER_MESSAGE_RECEIVED", {"text_summary": "Route me"}
+        ),
+        event(
+            "inv-1",
+            1,
+            "TOOL_STARTING",
+            {"tool": "transfer_to_agent", "args": {"agent_name": "helper"}},
+        ),
+        event(
+            "inv-1",
+            2,
+            "TOOL_COMPLETED",
+            {"tool": "transfer_to_agent", "result": None},
+        ),
+        event(
+            "inv-1",
+            3,
+            "AGENT_TRANSFER",
+            {"from_agent": "root_agent", "to_agent": "helper"},
+        ),
+        event(
+            "inv-1",
+            4,
+            "AGENT_TRANSFER",
+            {"from_agent": "helper", "to_agent": "specialist"},
+            agent="helper",
+        ),
+        event(
+            "inv-1",
+            5,
+            "AGENT_RESPONSE",
+            {"response": "text: 'Handled.'"},
+            agent="specialist",
+        ),
+        event("inv-1", 6, "INVOCATION_COMPLETED"),
+    ]
+
+    for view in (turn_view, session_view):
+      (row,) = view.run(rows)
+      events = row["trace"]["turns"][0]["events"]
+      assert [
+          (e["author"], e["content"]["role"], e["content"]["parts"])
+          for e in events
+      ] == [
+          ("user", "user", [{"text": "Route me"}]),
+          (
+              "root_agent",
+              "model",
+              [{
+                  "function_call": {
+                      "name": "transfer_to_agent",
+                      "args": {"agent_name": "helper"},
+                  }
+              }],
+          ),
+          (
+              "root_agent",
+              "user",
+              [{
+                  "function_response": {
+                      "name": "transfer_to_agent",
+                      "response": {},
+                  }
+              }],
+          ),
+          (
+              "helper",
+              "model",
+              [{
+                  "function_call": {
+                      "name": "transfer_to_agent",
+                      "args": {"agent_name": "specialist"},
+                  }
+              }],
+          ),
+          (
+              "helper",
+              "user",
+              [{
+                  "function_response": {
+                      "name": "transfer_to_agent",
+                      "response": {},
+                  }
+              }],
+          ),
+          ("specialist", "model", [{"text": "Handled."}]),
+      ]
+      assert row["tool_call_count"] == 0
+      assert row["distinct_tools_used"] == []
+      assert row["eval_ready"] is True
+
+  def test_eval_same_timestamp_tool_and_transfer_do_not_interleave(
+      self,
+  ) -> None:
+    """Same-timestamp tool completion precedes AGENT_TRANSFER in trace order."""
+    session_view, turn_view = self._eval_views()
+    event = self._event
+    # All four post-prompt events share timestamp=1 and their event_ids sort
+    # in reverse lifecycle order, so only event_seq keeps each call adjacent to
+    # its own response.
+    rows = [
+        event(
+            "inv-1",
+            0,
+            "USER_MESSAGE_RECEIVED",
+            {"text_summary": "Check and route"},
+        ),
+        event(
+            "inv-1",
+            1,
+            "TOOL_STARTING",
+            {"tool": "lookup", "args": {"id": 1}},
+            event_id="d-call",
+        ),
+        event(
+            "inv-1",
+            1,
+            "TOOL_COMPLETED",
+            {"tool": "lookup", "result": {"ok": True}},
+            event_id="c-done",
+        ),
+        event(
+            "inv-1",
+            1,
+            "AGENT_TRANSFER",
+            {"from_agent": "root_agent", "to_agent": "helper"},
+            event_id="b-transfer",
+        ),
+        event(
+            "inv-1",
+            1,
+            "AGENT_RESPONSE",
+            {"response": "text: 'Done.'"},
+            agent="helper",
+            event_id="a-reply",
+        ),
+        event("inv-1", 2, "INVOCATION_COMPLETED"),
+    ]
+
+    for view in (turn_view, session_view):
+      (row,) = view.run(rows)
+      events = row["trace"]["turns"][0]["events"]
+      assert [
+          (e["author"], e["content"]["role"], e["content"]["parts"])
+          for e in events
+      ] == [
+          ("user", "user", [{"text": "Check and route"}]),
+          (
+              "root_agent",
+              "model",
+              [{"function_call": {"name": "lookup", "args": {"id": 1}}}],
+          ),
+          (
+              "root_agent",
+              "user",
+              [{
+                  "function_response": {
+                      "name": "lookup",
+                      "response": {"ok": True},
+                  }
+              }],
+          ),
+          (
+              "root_agent",
+              "model",
+              [{
+                  "function_call": {
+                      "name": "transfer_to_agent",
+                      "args": {"agent_name": "helper"},
+                  }
+              }],
+          ),
+          (
+              "root_agent",
+              "user",
+              [{
+                  "function_response": {
+                      "name": "transfer_to_agent",
+                      "response": {},
+                  }
+              }],
+          ),
+          ("helper", "model", [{"text": "Done."}]),
+      ]
+
+  def test_eval_empty_turn_has_empty_events_and_not_ready(self) -> None:
+    """Turn with no trace events has empty events and eval_ready=False."""
+    session_view, turn_view = self._eval_views()
+    empty_rows = [self._event("inv-empty", 0, "INVOCATION_COMPLETED")]
+
+    for view in (turn_view, session_view):
+      (empty_row,) = view.run(empty_rows)
+      assert empty_row["trace"]["turns"][0]["events"] == []
+      assert empty_row["eval_ready"] is False
+
   def test_eval_tiebreakers_and_session_root_agent_are_deterministic(
       self,
   ) -> None:
@@ -19407,6 +19617,30 @@ class TestEvalViews:
     ]
     with pytest.raises(AssertionError, match="ELSE"):
       _EvalViewSqlEvaluator(without_else)
+
+  @pytest.mark.parametrize(
+      "agg_expr,expected_agg",
+      [
+          ("ARRAY_CONCAT_AGG(a IGNORE NULLS)", "ARRAY_CONCAT_AGG"),
+          ("SUM(a IGNORE NULLS)", "SUM"),
+      ],
+  )
+  def test_eval_view_evaluator_restricts_ignore_nulls_to_array_agg(
+      self, agg_expr: str, expected_agg: str
+  ) -> None:
+    """Only ARRAY_AGG may carry IGNORE NULLS, matching BigQuery SQL."""
+    valid = (
+        "WITH x AS (SELECT ARRAY_AGG(a IGNORE NULLS) AS y FROM t)"
+        " SELECT y FROM x"
+    )
+    assert _EvalViewSqlEvaluator(valid).run([{"a": None}, {"a": 1}]) == [
+        {"y": [1]}
+    ]
+    invalid = f"WITH x AS (SELECT {agg_expr} AS y FROM t) SELECT y FROM x"
+    with pytest.raises(
+        AssertionError, match=f"{expected_agg} does not support IGNORE NULLS"
+    ):
+      _EvalViewSqlEvaluator(invalid)
 
 
 # ==============================================================================

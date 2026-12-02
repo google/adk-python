@@ -6115,7 +6115,8 @@ WHERE
 # ``google.cloud.aiplatform.v1beta1.AgentData`` JSON in a ``trace`` column
 # for agent evaluation:
 # - USER_MESSAGE_RECEIVED becomes user text; TOOL_STARTING and HITL_*_REQUEST
-#   a function_call; AGENT_TRANSFER a ``transfer_to_agent`` function_call; and
+#   a function_call; AGENT_TRANSFER a ``transfer_to_agent`` function_call
+#   paired with an empty ``transfer_to_agent`` function_response; and
 #   TOOL_COMPLETED and HITL_*_REQUEST_COMPLETED a function_response whose
 #   non-object result is wrapped as ``{"result": ...}``.  TOOL_ERROR, which is
 #   logged instead of TOOL_COMPLETED when a tool raises, becomes a
@@ -6164,7 +6165,8 @@ WHERE
 # - Tool metrics (``tool_call_count``, ``tool_error_count``,
 #   ``distinct_tools_used`` and the consecutive-call columns) skip the
 #   ``transfer_to_agent`` tool, whose handoff the trace carries as the
-#   AGENT_TRANSFER function_call, and the ``adk_request_credential``,
+#   AGENT_TRANSFER function_call and paired function_response, and the
+#   ``adk_request_credential``,
 #   ``adk_request_confirmation`` and ``adk_request_input`` tools, which the
 #   framework calls to pause for a credential, a confirmation or the user's
 #   input.  A TOOL_STARTING row that names no tool is not a tool call, though
