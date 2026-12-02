@@ -26,7 +26,6 @@ from typing import Any
 from typing import AsyncGenerator
 from typing import AsyncIterator
 from typing import Callable
-from typing import Optional
 from unittest import mock
 
 from google.adk.live import _gemini_stt
@@ -132,7 +131,7 @@ class _FakeLive:
     self.configs: list[types.LiveConnectConfig] = []
     # Raised, in order, by the next attempts to open a session; `None` lets
     # that attempt succeed.
-    self.connect_errors: list[Optional[Exception]] = []
+    self.connect_errors: list[Exception | None] = []
     self.connect_attempts = 0
 
   @contextlib.asynccontextmanager

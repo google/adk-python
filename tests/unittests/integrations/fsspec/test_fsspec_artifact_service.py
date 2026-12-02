@@ -35,7 +35,6 @@ import sys
 import threading
 from types import SimpleNamespace
 from typing import Any
-from typing import Optional
 from unittest import mock
 import uuid
 
@@ -355,7 +354,7 @@ async def test_session_scoped_methods_require_session_id(
 
 @pytest.mark.parametrize("session_id", ["", "../ignored", "user", None])
 async def test_user_scoped_methods_ignore_session_id(
-    svc: FsspecArtifactService, session_id: Optional[str]
+    svc: FsspecArtifactService, session_id: str | None
 ) -> None:
   """User-scoped operations ignore placeholder or invalid session_id values."""
   scope = {"app_name": "app", "user_id": "u", "session_id": session_id}
@@ -474,9 +473,9 @@ class _FakeRapidStream:
       store: FakeFsspecObjectStore,
       key: str,
       *,
-      generation: Optional[int],
-      error_on_write: Optional[Exception] = None,
-      error_after_create: Optional[Exception] = None,
+      generation: int | None,
+      error_on_write: Exception | None = None,
+      error_after_create: Exception | None = None,
   ) -> None:
     self._store = store
     self._key = key
@@ -484,7 +483,7 @@ class _FakeRapidStream:
     self._error_on_write = error_on_write
     self._error_after_create = error_after_create
     self._buf = bytearray()
-    self.aaow: Optional[object] = None
+    self.aaow: object | None = None
     self.closed = False
 
   def _ensure_created(self) -> None:
@@ -518,14 +517,14 @@ class _FakeRapidStore(FakeFsspecObjectStore):
   def __init__(
       self,
       *,
-      error_on_write: Optional[Exception] = None,
-      error_after_create: Optional[Exception] = None,
-      error_on_setxattrs: Optional[Exception] = None,
+      error_on_write: Exception | None = None,
+      error_after_create: Exception | None = None,
+      error_on_setxattrs: Exception | None = None,
   ) -> None:
     super().__init__()
     self.open_calls: list[tuple[str, str, dict[str, Any]]] = []
     self.streams: list[_FakeRapidStream] = []
-    self.setxattrs_calls: list[tuple[str, Optional[str], dict[str, Any]]] = []
+    self.setxattrs_calls: list[tuple[str, str | None, dict[str, Any]]] = []
     self.removed_keys: list[str] = []
     self._error_on_write = error_on_write
     self._error_after_create = error_after_create
@@ -556,7 +555,7 @@ class _FakeRapidStore(FakeFsspecObjectStore):
   def setxattrs(
       self,
       path: str,
-      content_type: Optional[str] = None,
+      content_type: str | None = None,
       **metadata_kwargs: Any,
   ) -> dict[str, Any]:
     self.setxattrs_calls.append((path, content_type, dict(metadata_kwargs)))
@@ -1254,7 +1253,7 @@ async def test_s3_metadata_keys_follow_s3_key_rules() -> None:
 )
 async def test_s3_rejects_metadata_it_cannot_store(
     artifact: types.Part,
-    custom_metadata: Optional[dict[str, Any]],
+    custom_metadata: dict[str, Any] | None,
     match: str,
 ) -> None:
   s3 = FakeS3ObjectStore()

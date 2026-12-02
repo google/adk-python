@@ -23,9 +23,7 @@ from typing import Any
 from typing import AsyncGenerator
 from typing import AsyncIterator
 from typing import cast
-from typing import Optional
 from typing import TYPE_CHECKING
-from typing import Union
 import weakref
 
 from google.genai import types
@@ -85,7 +83,7 @@ def _split_segment(
     *,
     max_chars: int,
     min_chars: int = 0,
-) -> tuple[Optional[str], str]:
+) -> tuple[str | None, str]:
   """Splits the leading segment off `buffer`.
 
   The segment keeps the whitespace that followed it, so joining every
@@ -164,7 +162,7 @@ class _Segment:
     self.audio: asyncio.Queue[Any] = asyncio.Queue()
     # Set once any audio is queued, after which a failure is not retried.
     self.has_audio = False
-    self.task: Optional[asyncio.Task[None]] = None
+    self.task: asyncio.Task[None] | None = None
 
 
 @experimental(FeatureName.CASCADE_LIVE)
@@ -196,7 +194,7 @@ class GeminiTTS(LiveEgress):
   def __init__(
       self,
       *,
-      model: Union[str, Gemini] = _DEFAULT_MODEL,
+      model: str | Gemini = _DEFAULT_MODEL,
       speech_config: types.SpeechConfigUnion = _DEFAULT_VOICE,
       min_segment_chars: int = 50,
       max_segment_chars: int = 240,

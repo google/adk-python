@@ -28,7 +28,7 @@ from google.adk.apps.app import App
 from google.adk.artifacts.in_memory_artifact_service import InMemoryArtifactService
 from google.adk.cli.utils.agent_loader import AgentLoader
 from google.adk.events._branch_path import _BranchPath
-from google.adk.events._node_path_builder import _NodePathBuilder
+from google.adk.events._node_path_builder import NodePathBuilder
 from google.adk.events.event import Event as AdkEvent
 from google.adk.memory.in_memory_memory_service import InMemoryMemoryService
 from google.adk.models.base_llm import BaseLlm
@@ -578,7 +578,7 @@ def test_agent_replay(agent_dir, test_file, monkeypatch):
                 break
               if (
                   fc_name == "adk_request_input"
-                  and _NodePathBuilder.from_string(node_path).parent is not None
+                  and NodePathBuilder.from_string(node_path).parent is not None
               ):
                 is_workflow_hitl = True
                 break

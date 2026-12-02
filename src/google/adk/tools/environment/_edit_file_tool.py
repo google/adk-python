@@ -103,6 +103,8 @@ class EditFileTool(BaseTool):
       content = data_bytes.decode('utf-8', errors='surrogateescape')
     except FileNotFoundError:
       return {'status': 'error', 'error': f'File not found: {path}'}
+    except ValueError as e:
+      return {'status': 'error', 'error': str(e)}
 
     # Normalize line breaks in old_string to \n and use regex for flexible matching
     normalized_old = old_string.replace('\r\n', '\n')
@@ -152,7 +154,10 @@ class EditFileTool(BaseTool):
 
     new_content = re.sub(pattern, lambda m: new_string, content, count=1)
     data = new_content.encode('utf-8', errors='surrogateescape')
-    await self._environment.write_file(path, data, ctx=tool_context)
+    try:
+      await self._environment.write_file(path, data, ctx=tool_context)
+    except ValueError as e:
+      return {'status': 'error', 'error': str(e)}
     return {'status': 'ok', 'message': f'Edited {path}'}
 
   def _detect_error_in_response(self, response: Any) -> str | None:

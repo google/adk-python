@@ -23,7 +23,6 @@ import re
 import time
 from typing import Any
 from typing import AsyncGenerator
-from typing import Optional
 from typing import TYPE_CHECKING
 
 from google.genai import types
@@ -179,9 +178,9 @@ class CascadeLiveConnection(BaseLlmConnection):
 
     # Client audio frames consumed by the STT transform; `None` ends the
     # current audio segment.
-    self._audio_in: asyncio.Queue[Optional[types.Blob]] = asyncio.Queue()
+    self._audio_in: asyncio.Queue[types.Blob | None] = asyncio.Queue()
     # Non-audio MIME types already logged as dropped.
-    self._dropped_mime_types: set[Optional[str]] = set()
+    self._dropped_mime_types: set[str | None] = set()
     # Responses yielded by `receive()`; `_CLOSED` ends the stream.
     self._out: asyncio.Queue[Any] = asyncio.Queue()
 
@@ -199,21 +198,21 @@ class CascadeLiveConnection(BaseLlmConnection):
     # synthesized (in ms).
     self._sentence_start_ms: float = 0.0
     # Wall-clock timestamp (`_now()`) when audio playback began, or None.
-    self._playback_start: Optional[float] = None
+    self._playback_start: float | None = None
 
     # Set by `close()`; stops new turns and drops further emitted responses.
     self._closed = False
     # Ingress failure that closed the connection; re-raised by `receive()`.
-    self._error: Optional[Exception] = None
+    self._error: Exception | None = None
     # Function call from the LLM, emitted after the turn's speech ends.
-    self._pending_function_call: Optional[LlmResponse] = None
+    self._pending_function_call: LlmResponse | None = None
     # Set when new input needs a turn; `_run_turns` starts it once the current
     # turn has ended.
     self._input_ready = asyncio.Event()
     # Runs `_run_turns`, started by the first input.
-    self._turn_loop: Optional[asyncio.Task[None]] = None
+    self._turn_loop: asyncio.Task[None] | None = None
     # Runs `_run_turn` for the current turn.
-    self._turn: Optional[asyncio.Task[None]] = None
+    self._turn: asyncio.Task[None] | None = None
     # Runs `_pump_ingress` for the connection's lifetime.
     self._ingress_task = asyncio.create_task(self._pump_ingress())
 

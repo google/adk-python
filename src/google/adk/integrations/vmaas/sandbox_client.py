@@ -104,7 +104,7 @@ class SandboxClient:
 
   def __init__(
       self,
-      vertexai_client: "agentplatform.Client",
+      vertexai_client: agentplatform.Client,
       sandbox: Any,
       access_token: str,
   ):
