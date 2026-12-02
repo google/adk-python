@@ -57,7 +57,7 @@ def _server_url(server: Dict[str, Any]) -> str:
   A server URL such as ``https://{region}.example.com`` is a template, and
   OpenAPI requires the default value to be used when no other is supplied.
   A placeholder that has no variable, or whose variable is not an object with
-  a ``default``, is left as is and a warning is logged, since requests to
+  a non-null ``default``, is left as is and a warning is logged, since requests to
   that URL will fail.
   """
   url = server.get("url", "")
@@ -68,8 +68,9 @@ def _server_url(server: Dict[str, Any]) -> str:
   def _default(match: re.Match[str]) -> str:
     name = match.group(1)
     variable = variables.get(name)
-    if isinstance(variable, dict) and "default" in variable:
-      return str(variable["default"])
+    default = variable.get("default") if isinstance(variable, dict) else None
+    if default is not None:
+      return str(default)
     if variable is None:
       reason = "no server variable defines it"
     elif not isinstance(variable, dict):
@@ -219,7 +220,8 @@ class OpenApiSpecParser:
     operations = []
 
     # Use the first server's URL, with its server variables replaced by their
-    # defaults, or an empty string if no server is defined.
+    # defaults, or an empty string if no server is defined. Path-level and
+    # operation-level `servers` overrides are not supported yet.
     base_url = ""
     if openapi_spec.get("servers"):
       base_url = _server_url(openapi_spec["servers"][0])

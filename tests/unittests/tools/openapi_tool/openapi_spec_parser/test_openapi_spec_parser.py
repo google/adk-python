@@ -326,6 +326,14 @@ def test_parse_spec_with_server_variables(openapi_spec_generator):
             id="missing_default",
         ),
         pytest.param(
+            "https://{region}.api.example.com",
+            {"region": {"default": None}},
+            "https://{region}.api.example.com",
+            "region",
+            "has no default",
+            id="null_default",
+        ),
+        pytest.param(
             "https://{region}.api.example.com/{version}",
             {"region": {"default": "us"}},
             "https://us.api.example.com/{version}",
