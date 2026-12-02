@@ -74,6 +74,7 @@ from google.auth import exceptions as auth_exceptions
 import google.auth.credentials
 from google.cloud import bigquery
 from google.cloud import exceptions as cloud_exceptions
+from google.cloud.bigquery import schema as bq_schema
 from google.genai import types
 from opentelemetry import trace
 import pyarrow as pa
@@ -1427,6 +1428,12 @@ class TestBigQueryAgentAnalyticsPlugin:
       self, bq_plugin_inst, mock_write_client, invocation_context
   ):
     """Test that retryable BigQuery errors are logged and retried."""
+    # Retry once without backoff so the test does not sleep.
+    bq_plugin_inst.batch_processor.retry_config = (
+        bigquery_agent_analytics_plugin.RetryConfig(
+            max_retries=1, initial_delay=0.0, multiplier=1.0, max_delay=0.0
+        )
+    )
 
     async def fake_append_rows_with_retryable_error(requests, **kwargs):
       mock_append_rows_response = mock.MagicMock()
@@ -1453,8 +1460,8 @@ class TestBigQueryAgentAnalyticsPlugin:
           10,
           "Test BQ Retryable Error",
       )
-    # Should be called at least once. Retries are hard to test due to async backoff.
-    assert mock_write_client.append_rows.call_count >= 1
+    # The first attempt and its one retry.
+    assert mock_write_client.append_rows.call_count == 2
 
   @pytest.mark.asyncio
   async def test_schema_mismatch_error_handling(
@@ -8552,6 +8559,241 @@ class TestSchemaAutoUpgrade:
     assert created_coros[1][1].cr_frame is None
     assert "on_schema_error returned a coroutine" in caplog.text
 
+  def test_schema_match_is_case_insensitive_no_duplicate_columns(self):
+    """Existing columns differing only in case are treated as present."""
+    plugin = self._make_plugin(auto_schema_upgrade=True)
+    plugin.config.create_views = False
+
+    def _upper_field(field: bigquery.SchemaField) -> bigquery.SchemaField:
+      return bigquery.SchemaField(
+          field.name.upper(),
+          field.field_type,
+          mode=field.mode,
+          description=field.description,
+          fields=[_upper_field(sf) for sf in field.fields],
+      )
+
+    existing = mock.MagicMock(spec=bigquery.Table)
+    existing.schema = [_upper_field(f) for f in plugin._schema]
+    existing.labels = {
+        bigquery_agent_analytics_plugin._SCHEMA_VERSION_LABEL_KEY: (
+            bigquery_agent_analytics_plugin._SCHEMA_VERSION
+        ),
+    }
+    plugin.client.get_table.return_value = existing
+
+    plugin._ensure_schema_exists()
+    plugin.client.update_table.assert_not_called()
+
+  def test_schema_upgrade_case_insensitive_preserves_existing_casing(self):
+    """Upgrade matches existing columns case-insensitively without renaming."""
+    plugin = self._make_plugin(auto_schema_upgrade=True)
+    plugin.config.create_views = False
+    existing = mock.MagicMock(spec=bigquery.Table)
+    existing.schema = [
+        bigquery.SchemaField("TIMESTAMP", "TIMESTAMP", mode="REQUIRED"),
+        bigquery.SchemaField("Event_Type", "STRING"),
+    ]
+    existing.labels = {}
+    plugin.client.get_table.return_value = existing
+
+    plugin._ensure_schema_exists()
+
+    plugin.client.update_table.assert_called_once()
+    updated_table = plugin.client.update_table.call_args[0][0]
+    updated_names = [f.name for f in updated_table.schema]
+    assert updated_names[0] == "TIMESTAMP"
+    assert updated_names[1] == "Event_Type"
+    assert "timestamp" not in updated_names
+    assert "event_type" not in updated_names
+    assert "agent" in updated_names
+    assert "content" in updated_names
+
+  @pytest.mark.parametrize(
+      ("existing_type", "existing_mode"),
+      [("STRING", "REQUIRED"), ("TIMESTAMP", "NULLABLE")],
+      ids=("type", "mode"),
+  )
+  def test_schema_match_case_insensitive_rejects_incompatible_field(
+      self, existing_type, existing_mode
+  ):
+    """Incompatible existing fields differing in case raise ValueError."""
+    plugin = self._make_plugin(auto_schema_upgrade=True)
+    existing = mock.MagicMock(spec=bigquery.Table)
+    existing.schema = [
+        bigquery.SchemaField("TIMESTAMP", existing_type, mode=existing_mode),
+    ]
+    existing.labels = {}
+    plugin.client.get_table.return_value = existing
+
+    with pytest.raises(ValueError, match="timestamp"):
+      plugin._ensure_schema_exists()
+    plugin.client.update_table.assert_not_called()
+
+  def test_last_upgrade_table_had_schema_version_initial_and_pickle_reset(self):
+    """Schema version probe starts as None and resets on pickling and fork."""
+    plugin = self._make_plugin(auto_schema_upgrade=True)
+    assert plugin._last_upgrade_table_had_schema_version is None
+
+    plugin._last_upgrade_table_had_schema_version = False
+    unpickled = pickle.loads(pickle.dumps(plugin))
+    assert unpickled._last_upgrade_table_had_schema_version is None
+
+    # Legacy pickled state without the attribute still initializes to None.
+    legacy_state = plugin.__getstate__()
+    legacy_state.pop("_last_upgrade_table_had_schema_version", None)
+    restored = object.__new__(
+        bigquery_agent_analytics_plugin.BigQueryAgentAnalyticsPlugin
+    )
+    restored.__setstate__(legacy_state)
+    assert restored._last_upgrade_table_had_schema_version is None
+
+    # The fork path resets it too.
+    plugin._last_upgrade_table_had_schema_version = True
+    plugin._reset_runtime_state()
+    assert plugin._last_upgrade_table_had_schema_version is None
+
+  @pytest.mark.parametrize("labels_value", [{}, None, {"team": "analytics"}])
+  def test_last_upgrade_table_had_schema_version_false_on_foreign_mismatch(
+      self, labels_value
+  ):
+    """Probe is False before on_schema_error on unlabeled incompatible table."""
+    observed: list[bool | None] = []
+    plugin = self._make_plugin(
+        auto_schema_upgrade=True,
+        on_schema_error=lambda _exc: observed.append(
+            plugin._last_upgrade_table_had_schema_version
+        ),
+    )
+    existing = mock.MagicMock(spec=bigquery.Table)
+    existing.schema = [
+        bigquery.SchemaField("timestamp", "STRING", mode="REQUIRED"),
+    ]
+    existing.labels = labels_value
+    plugin.client.get_table.return_value = existing
+
+    with pytest.raises(ValueError, match="timestamp"):
+      plugin._ensure_schema_exists()
+
+    assert observed == [False]
+    assert plugin._last_upgrade_table_had_schema_version is False
+
+  def test_last_upgrade_table_had_schema_version_false_on_update_bad_request(
+      self,
+  ):
+    """Probe stays False if update_table fails after staging label locally."""
+    observed: list[bool | None] = []
+    plugin = self._make_plugin(
+        auto_schema_upgrade=True,
+        on_schema_error=lambda _exc: observed.append(
+            plugin._last_upgrade_table_had_schema_version
+        ),
+    )
+    existing = mock.MagicMock(spec=bigquery.Table)
+    existing.schema = [
+        bigquery.SchemaField("timestamp", "TIMESTAMP", mode="REQUIRED"),
+    ]
+    existing.labels = {}
+    plugin.client.get_table.return_value = existing
+    plugin.client.update_table.side_effect = api_exceptions.BadRequest(
+        "schema incompatible"
+    )
+
+    with pytest.raises(api_exceptions.BadRequest):
+      plugin._ensure_schema_exists()
+
+    assert observed == [False]
+    assert plugin._last_upgrade_table_had_schema_version is False
+
+  @pytest.mark.parametrize(
+      "label_version",
+      ["", "1", bigquery_agent_analytics_plugin._SCHEMA_VERSION],
+  )
+  def test_last_upgrade_table_had_schema_version_true_on_adk_labeled_table(
+      self, label_version
+  ):
+    """Probe is True before on_schema_error when adk_schema_version exists."""
+    observed: list[bool | None] = []
+    plugin = self._make_plugin(
+        auto_schema_upgrade=True,
+        on_schema_error=lambda _exc: observed.append(
+            plugin._last_upgrade_table_had_schema_version
+        ),
+    )
+    existing = mock.MagicMock(spec=bigquery.Table)
+    existing.schema = [
+        bigquery.SchemaField("timestamp", "STRING", mode="REQUIRED"),
+    ]
+    existing.labels = {
+        bigquery_agent_analytics_plugin._SCHEMA_VERSION_LABEL_KEY: (
+            label_version
+        ),
+    }
+    plugin.client.get_table.return_value = existing
+
+    with pytest.raises(ValueError, match="timestamp"):
+      plugin._ensure_schema_exists()
+
+    assert observed == [True]
+    assert plugin._last_upgrade_table_had_schema_version is True
+
+  def test_last_upgrade_table_had_schema_version_resets_across_passes(self):
+    """Probe resets to None on each _ensure_schema_exists pass."""
+    observed: list[bool | None] = []
+    plugin = self._make_plugin(
+        auto_schema_upgrade=True,
+        on_schema_error=lambda _exc: observed.append(
+            plugin._last_upgrade_table_had_schema_version
+        ),
+    )
+
+    # Pass 1: existing unlabeled foreign table -> False.
+    foreign = mock.MagicMock(spec=bigquery.Table)
+    foreign.schema = [
+        bigquery.SchemaField("timestamp", "STRING", mode="REQUIRED"),
+    ]
+    foreign.labels = {}
+    plugin.client.get_table.return_value = foreign
+    with pytest.raises(ValueError):
+      plugin._ensure_schema_exists()
+    assert observed == [False]
+
+    # Pass 2: table missing and create_table fails -> reset to None.
+    plugin.client.get_table.side_effect = cloud_exceptions.NotFound("missing")
+    plugin.client.create_table.side_effect = api_exceptions.BadRequest(
+        "create failed"
+    )
+    with pytest.raises(api_exceptions.BadRequest):
+      plugin._ensure_schema_exists()
+    assert observed == [False, None]
+    assert plugin._last_upgrade_table_had_schema_version is None
+
+    # Pass 3: create_table Conflict re-fetches unlabeled foreign table -> False.
+    plugin.client.get_table.side_effect = [
+        cloud_exceptions.NotFound("missing"),
+        foreign,
+    ]
+    plugin.client.create_table.side_effect = cloud_exceptions.Conflict(
+        "already exists"
+    )
+    with pytest.raises(ValueError):
+      plugin._ensure_schema_exists()
+    assert observed == [False, None, False]
+    assert plugin._last_upgrade_table_had_schema_version is False
+
+  def test_last_upgrade_table_had_schema_version_resets_when_client_missing(
+      self,
+  ):
+    """Probe resets to None even if _require_client() raises RuntimeError."""
+    plugin = self._make_plugin(auto_schema_upgrade=True)
+    plugin._last_upgrade_table_had_schema_version = False
+    plugin.client = None
+
+    with pytest.raises(RuntimeError, match="BigQuery client"):
+      plugin._ensure_schema_exists()
+
+    assert plugin._last_upgrade_table_had_schema_version is None
+
 
 class TestToolProvenance:
   """Tests for _get_tool_origin helper."""
@@ -12120,6 +12362,7 @@ class TestForkSafety:
     plugin.offloader = mock.MagicMock()
     plugin.parser = mock.MagicMock()
     plugin._setup_future = mock.MagicMock()
+    plugin._last_upgrade_table_had_schema_version = False
     # Keep pure-data fields
     plugin._schema = ["kept"]
     plugin.arrow_schema = "kept_arrow"
@@ -12135,6 +12378,7 @@ class TestForkSafety:
     assert plugin.offloader is None
     assert plugin.parser is None
     assert plugin._setup_future is None
+    assert plugin._last_upgrade_table_had_schema_version is None
     # Pure-data fields are preserved
     assert plugin._schema == ["kept"]
     assert plugin.arrow_schema == "kept_arrow"
@@ -20291,8 +20535,6 @@ class TestSchemaUpgradeNestedFields:
 
   def test_nested_upgrade_preserves_policy_tags(self):
     """RECORD field metadata (e.g. policy_tags) is preserved on upgrade."""
-    from google.cloud.bigquery import schema as bq_schema
-
     plugin = self._make_plugin()
 
     existing_record = bigquery.SchemaField(
@@ -20342,6 +20584,132 @@ class TestSchemaUpgradeNestedFields:
         "projects/p/locations/us/taxonomies/t/policyTags/pt"
         in metadata_field.policy_tags.names
     )
+
+  def test_nested_record_case_insensitive_merge_preserves_casing_and_tags(self):
+    """Case-insensitive nested RECORD upgrades preserve original casing."""
+    plugin = self._make_plugin()
+    existing_record = bigquery.SchemaField(
+        "METADATA",
+        "RECORD",
+        policy_tags=bq_schema.PolicyTagList(
+            names=["projects/p/locations/us/taxonomies/t/policyTags/pt"]
+        ),
+        fields=[
+            bigquery.SchemaField("KEY", "STRING"),
+            bigquery.SchemaField(
+                "NESTED",
+                "RECORD",
+                fields=[bigquery.SchemaField("INNER_A", "STRING")],
+            ),
+        ],
+    )
+    desired_record = bigquery.SchemaField(
+        "metadata",
+        "RECORD",
+        fields=[
+            bigquery.SchemaField("key", "STRING"),
+            bigquery.SchemaField("value", "STRING"),
+            bigquery.SchemaField(
+                "nested",
+                "RECORD",
+                fields=[
+                    bigquery.SchemaField("inner_a", "STRING"),
+                    bigquery.SchemaField("inner_b", "STRING"),
+                ],
+            ),
+        ],
+    )
+    plugin._schema = [
+        bigquery.SchemaField("timestamp", "TIMESTAMP"),
+        desired_record,
+    ]
+    existing = mock.MagicMock(spec=bigquery.Table)
+    existing.schema = [
+        bigquery.SchemaField("TIMESTAMP", "TIMESTAMP"),
+        existing_record,
+    ]
+    existing.labels = {}
+    plugin.client.get_table.return_value = existing
+
+    plugin._ensure_schema_exists()
+
+    plugin.client.update_table.assert_called_once()
+    updated_table = plugin.client.update_table.call_args[0][0]
+    top_names = [f.name for f in updated_table.schema]
+    assert top_names == ["TIMESTAMP", "METADATA"]
+    metadata_field = updated_table.schema[1]
+    assert [sf.name for sf in metadata_field.fields] == [
+        "KEY",
+        "NESTED",
+        "value",
+    ]
+    nested_field = metadata_field.fields[1]
+    assert [sf.name for sf in nested_field.fields] == ["INNER_A", "inner_b"]
+    assert metadata_field.policy_tags is not None
+    assert (
+        "projects/p/locations/us/taxonomies/t/policyTags/pt"
+        in metadata_field.policy_tags.names
+    )
+    # SchemaField.to_api_repr() returns the field's live properties, so the
+    # merge must rebuild records from copies and leave the existing fields
+    # unchanged at every level.
+    assert [sf.name for sf in existing_record.fields] == ["KEY", "NESTED"]
+    assert [sf.name for sf in existing_record.fields[1].fields] == ["INNER_A"]
+
+  def test_nested_record_case_insensitive_rejects_incompatible_subfield(self):
+    """Incompatible nested subfield differing in case raises ValueError."""
+    plugin = self._make_plugin()
+    plugin._schema = [
+        bigquery.SchemaField(
+            "metadata",
+            "RECORD",
+            fields=[bigquery.SchemaField("key", "STRING", mode="REQUIRED")],
+        )
+    ]
+    existing = mock.MagicMock(spec=bigquery.Table)
+    existing.schema = [
+        bigquery.SchemaField(
+            "METADATA",
+            "RECORD",
+            fields=[bigquery.SchemaField("KEY", "STRING", mode="NULLABLE")],
+        )
+    ]
+    existing.labels = {}
+    plugin.client.get_table.return_value = existing
+
+    with pytest.raises(ValueError, match=r"metadata\.key"):
+      plugin._ensure_schema_exists()
+    plugin.client.update_table.assert_not_called()
+
+  def test_nested_record_case_insensitive_no_change_when_matched(self):
+    """Matching nested RECORD fields differing in case trigger no update."""
+    plugin = self._make_plugin()
+    plugin._schema = [
+        bigquery.SchemaField("timestamp", "TIMESTAMP"),
+        bigquery.SchemaField(
+            "metadata",
+            "RECORD",
+            fields=[bigquery.SchemaField("key", "STRING")],
+        ),
+    ]
+    existing = mock.MagicMock(spec=bigquery.Table)
+    existing.schema = [
+        bigquery.SchemaField("TIMESTAMP", "TIMESTAMP"),
+        bigquery.SchemaField(
+            "METADATA",
+            "RECORD",
+            fields=[bigquery.SchemaField("KEY", "STRING")],
+        ),
+    ]
+    existing.labels = {
+        bigquery_agent_analytics_plugin._SCHEMA_VERSION_LABEL_KEY: (
+            bigquery_agent_analytics_plugin._SCHEMA_VERSION
+        ),
+    }
+    plugin.client.get_table.return_value = existing
+
+    plugin._ensure_schema_exists()
+    plugin.client.update_table.assert_not_called()
 
 
 class TestMultiLoopShutdownDrainsOtherLoops:
@@ -22010,6 +22378,204 @@ class TestDropStats:
         project_id=PROJECT_ID, dataset_id=DATASET_ID, table_id=TABLE_ID
     )
     assert plugin.get_drop_stats() == {}
+
+  @pytest.mark.asyncio
+  @pytest.mark.parametrize("raise_while_iterating", [False, True])
+  async def test_aborted_error_is_retried_and_succeeds(
+      self, dummy_arrow_schema, caplog, raise_while_iterating
+  ):
+    """api_exceptions.Aborted is retried as a transient write error."""
+    retry_config = bigquery_agent_analytics_plugin.RetryConfig(
+        max_retries=1, initial_delay=0.0, multiplier=1.0, max_delay=0.0
+    )
+    bp = self._make_processor(dummy_arrow_schema, retry_config=retry_config)
+    self._stub_arrow_prep(bp)
+    calls = 0
+
+    async def fake_append_rows(requests, **kwargs):
+      nonlocal calls
+      del kwargs
+      await anext(requests)
+      calls += 1
+      if calls == 1:
+        err = api_exceptions.Aborted("stream aborted")
+        if raise_while_iterating:
+          return _FailingAsyncIterator(err)
+        raise err
+      resp = mock.MagicMock()
+      resp.error = mock.MagicMock()
+      resp.error.code = 0
+      return _async_gen(resp)
+
+    bp.write_client.append_rows.side_effect = fake_append_rows
+
+    with caplog.at_level(
+        logging.WARNING,
+        logger="google_adk.google.adk.plugins.bigquery_agent_analytics_plugin",
+    ):
+      await bp._write_rows_with_retry([{"a": 1}])
+
+    assert bp.write_client.append_rows.call_count == 2
+    assert bp.dropped_event_count == 0
+    assert "Error: Aborted: 409 stream aborted" in caplog.text
+
+  @pytest.mark.asyncio
+  async def test_aborted_error_exhausts_retries_under_retry_exhausted(
+      self, dummy_arrow_schema, caplog
+  ):
+    """Repeated Aborted errors drop as retry_exhausted, logging code too."""
+    retry_config = bigquery_agent_analytics_plugin.RetryConfig(
+        max_retries=1, initial_delay=0.0, multiplier=1.0, max_delay=0.0
+    )
+    bp = self._make_processor(dummy_arrow_schema, retry_config=retry_config)
+    self._stub_arrow_prep(bp)
+
+    async def fake_append_rows(requests, **kwargs):
+      del kwargs
+      await anext(requests)
+      raise api_exceptions.Aborted("stream aborted")
+
+    bp.write_client.append_rows.side_effect = fake_append_rows
+
+    with caplog.at_level(
+        logging.WARNING,
+        logger="google_adk.google.adk.plugins.bigquery_agent_analytics_plugin",
+    ):
+      await bp._write_rows_with_retry([{"a": 1}])
+
+    assert bp.write_client.append_rows.call_count == 2
+    assert bp.get_drop_stats()["retry_exhausted"] == 1
+    assert bp.get_drop_stats().get("unexpected_error", 0) == 0
+    assert "Error: Aborted: 409 stream aborted" in caplog.text
+    assert "Last error: Aborted: 409 stream aborted." in caplog.text
+
+  @pytest.mark.asyncio
+  async def test_empty_timeout_error_logs_type_name_on_retry_and_drop(
+      self, dummy_arrow_schema, caplog
+  ):
+    """A blank asyncio.TimeoutError() still logs its type name."""
+    retry_config = bigquery_agent_analytics_plugin.RetryConfig(
+        max_retries=1, initial_delay=0.0, multiplier=1.0, max_delay=0.0
+    )
+    bp = self._make_processor(dummy_arrow_schema, retry_config=retry_config)
+    self._stub_arrow_prep(bp)
+
+    async def fake_append_rows(requests, **kwargs):
+      del kwargs
+      await anext(requests)
+      raise asyncio.TimeoutError()
+
+    bp.write_client.append_rows.side_effect = fake_append_rows
+
+    with caplog.at_level(
+        logging.WARNING,
+        logger="google_adk.google.adk.plugins.bigquery_agent_analytics_plugin",
+    ):
+      await bp._write_rows_with_retry([{"a": 1}])
+
+    assert bp.write_client.append_rows.call_count == 2
+    assert bp.get_drop_stats()["retry_exhausted"] == 1
+    assert "Error: TimeoutError: \n" in caplog.text
+    assert "Last error: TimeoutError: ." in caplog.text
+    assert "Last error: ." not in caplog.text
+
+  @pytest.mark.asyncio
+  async def test_api_error_details_are_logged_on_retry_and_drop(
+      self, dummy_arrow_schema, caplog
+  ):
+    """Retry and drop logs keep a GoogleAPICallError's code and details."""
+    retry_config = bigquery_agent_analytics_plugin.RetryConfig(
+        max_retries=1, initial_delay=0.0, multiplier=1.0, max_delay=0.0
+    )
+    bp = self._make_processor(dummy_arrow_schema, retry_config=retry_config)
+    self._stub_arrow_prep(bp)
+
+    async def fake_append_rows(requests, **kwargs):
+      del kwargs
+      await anext(requests)
+      raise api_exceptions.ServiceUnavailable(
+          "backend down", details=["retry_delay { seconds: 1 }"]
+      )
+
+    bp.write_client.append_rows.side_effect = fake_append_rows
+
+    with caplog.at_level(
+        logging.WARNING,
+        logger="google_adk.google.adk.plugins.bigquery_agent_analytics_plugin",
+    ):
+      await bp._write_rows_with_retry([{"a": 1}])
+
+    assert bp.get_drop_stats()["retry_exhausted"] == 1
+    expected = (
+        "ServiceUnavailable: 503 backend down ['retry_delay { seconds: 1 }']"
+    )
+    assert f"Error: {expected}\n" in caplog.text
+    assert f"Last error: {expected}." in caplog.text
+
+  @pytest.mark.asyncio
+  async def test_in_band_aborted_is_retried_and_drop_log_keeps_code(
+      self, dummy_arrow_schema, caplog
+  ):
+    """An in-band ABORTED response is retried and its code is logged."""
+    retry_config = bigquery_agent_analytics_plugin.RetryConfig(
+        max_retries=1, initial_delay=0.0, multiplier=1.0, max_delay=0.0
+    )
+    bp = self._make_processor(dummy_arrow_schema, retry_config=retry_config)
+    self._stub_arrow_prep(bp)
+
+    async def fake_append_rows(requests, **kwargs):
+      del kwargs
+      await anext(requests)
+      resp = mock.MagicMock()
+      resp.row_errors = []
+      resp.error = mock.MagicMock()
+      resp.error.code = bigquery_agent_analytics_plugin._GRPC_ABORTED
+      resp.error.message = "stream aborted"
+      return _async_gen(resp)
+
+    bp.write_client.append_rows.side_effect = fake_append_rows
+
+    with caplog.at_level(
+        logging.WARNING,
+        logger="google_adk.google.adk.plugins.bigquery_agent_analytics_plugin",
+    ):
+      await bp._write_rows_with_retry([{"a": 1}])
+
+    assert bp.write_client.append_rows.call_count == 2
+    assert bp.get_drop_stats()["retry_exhausted"] == 1
+    assert bp.get_drop_stats().get("non_retryable", 0) == 0
+    assert (
+        "Last error: _RetryableWriteResponseError: 10: stream aborted."
+        in caplog.text
+    )
+
+  @pytest.mark.asyncio
+  async def test_refresh_error_is_not_retried(self, dummy_arrow_schema):
+    """An auth RefreshError drops the batch without a retry."""
+    retry_config = bigquery_agent_analytics_plugin.RetryConfig(
+        max_retries=2, initial_delay=0.0, multiplier=1.0, max_delay=0.0
+    )
+    bp = self._make_processor(dummy_arrow_schema, retry_config=retry_config)
+    self._stub_arrow_prep(bp)
+
+    async def fake_append_rows(requests, **kwargs):
+      del kwargs
+      await anext(requests)
+      raise auth_exceptions.RefreshError("token refresh failed")
+
+    bp.write_client.append_rows.side_effect = fake_append_rows
+
+    await bp._write_rows_with_retry([{"a": 1}])
+
+    assert bp.write_client.append_rows.call_count == 1
+    assert bp.get_drop_stats()["unexpected_error"] == 1
+    assert bp.get_drop_stats().get("retry_exhausted", 0) == 0
+
+  def test_logger_config_default_batch_size_is_one(self):
+    """BigQueryLoggerConfig keeps writing one row per append by default."""
+    assert (
+        bigquery_agent_analytics_plugin.BigQueryLoggerConfig().batch_size == 1
+    )
 
 
 class TestExactlyOnceDelivery:
