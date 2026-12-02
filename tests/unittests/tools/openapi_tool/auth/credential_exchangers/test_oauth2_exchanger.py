@@ -209,6 +209,42 @@ def test_exchange_credential_refreshes_expired_token(
   assert updated_credential.http.credentials.token == "refreshed_access_token"
 
 
+def test_exchange_credential_refresh_preserves_omitted_refresh_token(
+    oauth2_exchanger, auth_scheme
+):
+  """Refresh responses omitting refresh_token (RFC 6749 §6) keep the existing one."""
+  auth_credential = _oauth2_credential(
+      access_token="stale_access_token",
+      refresh_token="original_refresh_token",
+      expires_at=int(time.time()) - 3600,
+  )
+
+  mock_client = MagicMock()
+  mock_client.refresh_token.return_value = {
+      "access_token": "refreshed_access_token",
+      "expires_at": int(time.time()) + 3600,
+      "expires_in": 3600,
+  }
+
+  with patch(_CREATE_OAUTH2_SESSION) as mock_create_session:
+    mock_create_session.return_value = (
+        mock_client,
+        "https://example.com/token",
+    )
+    updated_credential = oauth2_exchanger.exchange_credential(
+        auth_scheme, auth_credential
+    )
+
+  mock_client.refresh_token.assert_called_once_with(
+      url="https://example.com/token",
+      refresh_token="original_refresh_token",
+  )
+  assert auth_credential.oauth2 is not None
+  assert auth_credential.oauth2.refresh_token == "original_refresh_token"
+  assert updated_credential.auth_type == AuthCredentialTypes.HTTP
+  assert updated_credential.http.credentials.token == "refreshed_access_token"
+
+
 @pytest.mark.parametrize(
     "error",
     [
