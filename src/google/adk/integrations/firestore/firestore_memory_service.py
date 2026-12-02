@@ -21,7 +21,6 @@ from collections.abc import Sequence
 import hashlib
 import logging
 import re
-from typing import Optional
 from typing import TYPE_CHECKING
 
 from google.cloud.firestore_v1.base_query import FieldFilter
@@ -61,15 +60,16 @@ def _memory_doc_id(
 class FirestoreMemoryService(BaseMemoryService):  # type: ignore[misc]
   """Memory service that uses Google Cloud Firestore as the backend.
 
-  It uses the existing session data to create memories in a top-level memory collection.
+  It uses the existing session data to create memories in a top-level memory
+  collection.
   """
 
   def __init__(
       self,
-      client: Optional[firestore.AsyncClient] = None,
-      events_collection: Optional[str] = None,
-      stop_words: Optional[set[str]] = None,
-      memories_collection: Optional[str] = None,
+      client: firestore.AsyncClient | None = None,
+      events_collection: str | None = None,
+      stop_words: set[str] | None = None,
+      memories_collection: str | None = None,
   ):
     """Initializes the Firestore memory service.
 

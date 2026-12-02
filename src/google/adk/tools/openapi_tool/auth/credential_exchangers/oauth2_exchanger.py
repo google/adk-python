@@ -17,7 +17,7 @@ from __future__ import annotations
 """Credential fetcher for OpenID Connect."""
 
 import logging
-from typing import Optional
+from typing import cast
 
 from authlib.common.errors import AuthlibBaseError
 from authlib.oauth2.rfc6749 import OAuth2Token
@@ -27,6 +27,7 @@ from .....auth.auth_credential import AuthCredential
 from .....auth.auth_credential import AuthCredentialTypes
 from .....auth.auth_credential import HttpAuth
 from .....auth.auth_credential import HttpCredentials
+from .....auth.auth_credential import OAuth2Auth
 from .....auth.auth_schemes import AuthScheme
 from .....auth.auth_schemes import AuthSchemeType
 from .....auth.oauth2_credential_util import create_oauth2_session
@@ -42,8 +43,8 @@ class OAuth2CredentialExchanger(BaseAuthCredentialExchanger):
   def _check_scheme_credential_type(
       self,
       auth_scheme: AuthScheme,
-      auth_credential: Optional[AuthCredential] = None,
-  ):
+      auth_credential: AuthCredential | None = None,
+  ) -> None:
     if not auth_credential:
       raise ValueError(
           "auth_credential is empty. Please create AuthCredential using"
@@ -67,7 +68,7 @@ class OAuth2CredentialExchanger(BaseAuthCredentialExchanger):
 
   def generate_auth_token(
       self,
-      auth_credential: Optional[AuthCredential] = None,
+      auth_credential: AuthCredential | None = None,
   ) -> AuthCredential:
     """Generates an auth token from the authorization response.
 
@@ -78,7 +79,13 @@ class OAuth2CredentialExchanger(BaseAuthCredentialExchanger):
     Returns:
         An AuthCredential object containing the HTTP bearer access token. If the
         HTTP bearer token cannot be generated, return the original credential.
+
+    Raises:
+        ValueError: If auth_credential is None or has no oauth2 configuration.
     """
+
+    if auth_credential is None or auth_credential.oauth2 is None:
+      raise ValueError("auth_credential must be configured with OAuth2Auth.")
 
     if not auth_credential.oauth2.access_token:
       return auth_credential
@@ -96,6 +103,8 @@ class OAuth2CredentialExchanger(BaseAuthCredentialExchanger):
     return updated_credential
 
   def _is_token_expired(self, auth_credential: AuthCredential) -> bool:
+    if auth_credential.oauth2 is None:
+      raise ValueError("auth_credential must be configured with OAuth2Auth.")
     return bool(
         OAuth2Token({
             "expires_at": auth_credential.oauth2.expires_at,
@@ -109,6 +118,9 @@ class OAuth2CredentialExchanger(BaseAuthCredentialExchanger):
       auth_credential: AuthCredential,
   ) -> None:
     """Refreshes the OAuth2 token in place, keeping the stale token on failure."""
+    if auth_credential.oauth2 is None:
+      raise ValueError("auth_credential must be configured with OAuth2Auth.")
+
     client, token_endpoint = create_oauth2_session(auth_scheme, auth_credential)
     if not client:
       logger.warning("Could not create OAuth2 session for token refresh")
@@ -130,8 +142,8 @@ class OAuth2CredentialExchanger(BaseAuthCredentialExchanger):
   def exchange_credential(
       self,
       auth_scheme: AuthScheme,
-      auth_credential: Optional[AuthCredential] = None,
-  ) -> AuthCredential:
+      auth_credential: AuthCredential | None = None,
+  ) -> AuthCredential | None:
     """Exchanges the OpenID Connect auth credential for an access token or an auth URI.
 
     Args:
@@ -139,12 +151,14 @@ class OAuth2CredentialExchanger(BaseAuthCredentialExchanger):
         auth_credential: The auth credential.
 
     Returns:
-        An AuthCredential object containing the HTTP Bearer access token.
+        An AuthCredential object containing the HTTP Bearer access token, or
+        None if the credential has no access token.
 
     Raises:
         ValueError: If the auth scheme or auth credential is invalid.
     """
     self._check_scheme_credential_type(auth_scheme, auth_credential)
+    auth_credential = cast(AuthCredential, auth_credential)  # checked above
 
     # If token is already HTTPBearer token, do nothing assuming that this token
     #  is valid.
@@ -152,11 +166,11 @@ class OAuth2CredentialExchanger(BaseAuthCredentialExchanger):
       return auth_credential
 
     # If access token is exchanged, exchange a HTTPBearer token.
-    if auth_credential.oauth2.access_token:
+    # The check above rejects credentials with neither oauth2 nor http.
+    oauth2 = cast(OAuth2Auth, auth_credential.oauth2)
+    if oauth2.access_token:
       # Refresh an expired access token first so the stale one is not wrapped.
-      if auth_credential.oauth2.refresh_token and self._is_token_expired(
-          auth_credential
-      ):
+      if oauth2.refresh_token and self._is_token_expired(auth_credential):
         self._refresh_token(auth_scheme, auth_credential)
       return self.generate_auth_token(auth_credential)
 

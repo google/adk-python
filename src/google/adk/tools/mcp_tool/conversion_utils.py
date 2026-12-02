@@ -15,7 +15,6 @@
 from __future__ import annotations
 
 from typing import Any
-from typing import Dict
 
 from google.genai.types import Schema
 from google.genai.types import Type
@@ -107,7 +106,7 @@ def _convert_nullable_schema(schema: Any) -> Any:
   return result
 
 
-def gemini_to_json_schema(gemini_schema: Schema) -> Dict[str, Any]:
+def gemini_to_json_schema(gemini_schema: Schema) -> dict[str, Any]:
   """Converts a Gemini Schema object into a JSON Schema dictionary.
 
   Args:
@@ -125,7 +124,7 @@ def gemini_to_json_schema(gemini_schema: Schema) -> Dict[str, Any]:
         f"Input must be an instance of Schema, got {type(gemini_schema)}"
     )
 
-  json_schema_dict: Dict[str, Any] = {}
+  json_schema_dict: dict[str, Any] = {}
 
   # Omitted/unspecified types impose no JSON Schema type constraint. In
   # particular, anyOf-only schemas must not also be restricted to null.

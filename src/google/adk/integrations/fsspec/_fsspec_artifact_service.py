@@ -21,9 +21,7 @@ from collections.abc import Mapping
 import logging
 import mimetypes
 from typing import Any
-from typing import Optional
 from typing import TYPE_CHECKING
-from typing import Union
 
 from google.genai import types
 from typing_extensions import override
@@ -94,7 +92,7 @@ def _validate_filename(filename: str) -> None:
     )
 
 
-def _parse_version(suffix: str) -> Optional[int]:
+def _parse_version(suffix: str) -> int | None:
   """Returns ``suffix`` as a version number, or None if it is not one.
 
   Like GcsArtifactService, only plain ASCII digits are accepted, so values
@@ -140,9 +138,13 @@ class FsspecArtifactService(BaseArtifactService):
 
   S3 (``s3fs``) also stores content type and custom metadata. Its
   ``custom_metadata`` keys come back lowercased with ``_`` turned into ``-``.
-  ``custom_metadata`` keys and values must be ASCII, and caller keys that S3
-  would read back as ADK's own keys are rejected. Azure metadata is not
-  supported yet.
+  ``custom_metadata`` keys must be HTTP header names, and caller keys that S3
+  would read back as ADK's own keys or as each other are rejected.
+
+  Azure (``adlfs``) also stores content type and custom metadata. Its
+  ``custom_metadata`` keys must be C# identifiers that stay distinct and do not
+  match ADK's or adlfs's own keys when case is ignored. On both stores, values
+  must be printable ASCII without spaces at either end.
 
   Requires ``fsspec`` (``pip install "google-adk[fsspec]"``) and the backend
   implementation for the target storage protocol, such as ``gcsfs`` for
@@ -171,7 +173,7 @@ class FsspecArtifactService(BaseArtifactService):
       self,
       base_url: str,
       *,
-      fs: Optional[fsspec.AbstractFileSystem] = None,
+      fs: fsspec.AbstractFileSystem | None = None,
       **storage_options: Any,
   ) -> None:
     try:
@@ -206,7 +208,7 @@ class FsspecArtifactService(BaseArtifactService):
       )
 
     self._fs: fsspec.AbstractFileSystem = fs
-    self._scheme: Optional[str] = protocol
+    self._scheme: str | None = protocol
     # Keep the root exactly as the filesystem normalizes it: object stores
     # return "bucket/prefix" while POSIX-like filesystems (file, sftp, hdfs)
     # return an absolute "/path" whose leading slash is significant. A bare
@@ -231,7 +233,7 @@ class FsspecArtifactService(BaseArtifactService):
       self,
       app_name: str,
       user_id: str,
-      session_id: Optional[str],
+      session_id: str | None,
       filename: str,
   ) -> str:
     """Returns the session or user scope path that holds ``filename``."""
@@ -248,7 +250,7 @@ class FsspecArtifactService(BaseArtifactService):
       self,
       app_name: str,
       user_id: str,
-      session_id: Optional[str],
+      session_id: str | None,
       filename: str,
   ) -> str:
     """Validates inputs and returns the path under which versions live."""
@@ -258,12 +260,12 @@ class FsspecArtifactService(BaseArtifactService):
     scope = self._scope_path(app_name, user_id, session_id, filename)
     return f"{scope}/{filename}"
 
-  def _find_detail(self, path: str) -> dict[str, dict[str, Any]]:
+  def _find_detail(self, path: str) -> dict[str, Mapping[str, Any]]:
     """Returns file detail mappings under ``path``, keyed by relative path."""
     prefix = self._fs._strip_protocol(path) + "/"
     self._fs.invalidate_cache(path)
     try:
-      detail = self._fs.find(prefix, detail=True)
+      detail = self._backend_adapter.find_detail(prefix)
     except (FileNotFoundError, NotADirectoryError):
       return {}
     return {
@@ -280,9 +282,9 @@ class FsspecArtifactService(BaseArtifactService):
       app_name: str,
       user_id: str,
       filename: str,
-      artifact: Union[types.Part, dict[str, Any]],
-      session_id: Optional[str] = None,
-      custom_metadata: Optional[dict[str, Any]] = None,
+      artifact: types.Part | dict[str, Any],
+      session_id: str | None = None,
+      custom_metadata: dict[str, Any] | None = None,
   ) -> int:
     return await asyncio.to_thread(
         self._save_artifact,
@@ -298,10 +300,10 @@ class FsspecArtifactService(BaseArtifactService):
       self,
       app_name: str,
       user_id: str,
-      session_id: Optional[str],
+      session_id: str | None,
       filename: str,
-      artifact: Union[types.Part, dict[str, Any]],
-      custom_metadata: Optional[dict[str, Any]],
+      artifact: types.Part | dict[str, Any],
+      custom_metadata: dict[str, Any] | None,
   ) -> int:
     artifact_path = self._artifact_path(app_name, user_id, session_id, filename)
     if session_id is not None and not _file_has_user_namespace(filename):
@@ -313,14 +315,14 @@ class FsspecArtifactService(BaseArtifactService):
     }
 
     data: bytes
-    content_type: Optional[str]
+    content_type: str | None
     if part.inline_data is not None:
       if part.inline_data.data is None:
         raise InputValidationError("Artifact inline_data must contain data.")
       if blob_metadata and not self._backend_adapter.stores_custom_metadata:
         raise InputValidationError(
-            "Saving custom_metadata requires a filesystem backend that"
-            " persists custom object metadata (such as gs:// or s3://)."
+            "Saving custom_metadata requires a filesystem backend that persists"
+            " custom object metadata (such as gs://, s3:// or abfs://)."
         )
       data = part.inline_data.data
       content_type = part.inline_data.mime_type
@@ -331,8 +333,8 @@ class FsspecArtifactService(BaseArtifactService):
     elif part.text is not None:
       if not self._backend_adapter.stores_custom_metadata:
         raise InputValidationError(
-            "Saving text artifacts requires a filesystem backend that"
-            " persists custom object metadata (such as gs:// or s3://)."
+            "Saving text artifacts requires a filesystem backend that persists"
+            " custom object metadata (such as gs://, s3:// or abfs://)."
         )
       data = part.text.encode("utf-8")
       content_type = "text/plain"
@@ -343,8 +345,9 @@ class FsspecArtifactService(BaseArtifactService):
         raise InputValidationError("Artifact file_data must have a file_uri.")
       if not self._backend_adapter.stores_custom_metadata:
         raise InputValidationError(
-            "Saving file_data URI references requires a filesystem backend"
-            " that persists custom object metadata (such as gs:// or s3://)."
+            "Saving file_data URI references requires a filesystem backend that"
+            " persists custom object metadata (such as gs://, s3:// or"
+            " abfs://)."
         )
       if artifact_util.is_artifact_ref(part):
         parsed_uri = artifact_util.parse_artifact_uri(file_uri)
@@ -362,6 +365,10 @@ class FsspecArtifactService(BaseArtifactService):
       if part.file_data.mime_type:
         blob_metadata[_ADK_FILE_MIME_TYPE_METADATA_KEY] = (
             part.file_data.mime_type
+        )
+      if part.file_data.display_name:
+        blob_metadata[_ADK_DISPLAY_NAME_METADATA_KEY] = (
+            part.file_data.display_name
         )
       data = b""
       content_type = part.file_data.mime_type or None
@@ -400,9 +407,9 @@ class FsspecArtifactService(BaseArtifactService):
       app_name: str,
       user_id: str,
       filename: str,
-      session_id: Optional[str] = None,
-      version: Optional[int] = None,
-  ) -> Optional[types.Part]:
+      session_id: str | None = None,
+      version: int | None = None,
+  ) -> types.Part | None:
     return await asyncio.to_thread(
         self._load_artifact,
         app_name,
@@ -416,12 +423,12 @@ class FsspecArtifactService(BaseArtifactService):
       self,
       app_name: str,
       user_id: str,
-      session_id: Optional[str],
+      session_id: str | None,
       filename: str,
-      version: Optional[int],
+      version: int | None,
       *,
       max_depth: int = artifact_util._MAX_ARTIFACT_REFERENCE_DEPTH,
-  ) -> Optional[types.Part]:
+  ) -> types.Part | None:
     artifact_path = self._artifact_path(app_name, user_id, session_id, filename)
     if version is None:
       versions = self._versions_under(artifact_path)
@@ -458,6 +465,7 @@ class FsspecArtifactService(BaseArtifactService):
           file_data=types.FileData(
               file_uri=file_uri,
               mime_type=metadata.file_mime_type or metadata.content_type,
+              display_name=metadata.display_name,
           )
       )
 
@@ -494,7 +502,7 @@ class FsspecArtifactService(BaseArtifactService):
       *,
       app_name: str,
       user_id: str,
-      session_id: Optional[str] = None,
+      session_id: str | None = None,
   ) -> list[str]:
     return await asyncio.to_thread(
         self._list_artifact_keys, app_name, user_id, session_id
@@ -504,7 +512,7 @@ class FsspecArtifactService(BaseArtifactService):
       self,
       app_name: str,
       user_id: str,
-      session_id: Optional[str],
+      session_id: str | None,
   ) -> list[str]:
     artifact_util.validate_path_segment(app_name, "app_name")
     artifact_util.validate_path_segment(user_id, "user_id")
@@ -528,7 +536,7 @@ class FsspecArtifactService(BaseArtifactService):
       app_name: str,
       user_id: str,
       filename: str,
-      session_id: Optional[str] = None,
+      session_id: str | None = None,
   ) -> None:
     await asyncio.to_thread(
         self._delete_artifact, app_name, user_id, session_id, filename
@@ -538,7 +546,7 @@ class FsspecArtifactService(BaseArtifactService):
       self,
       app_name: str,
       user_id: str,
-      session_id: Optional[str],
+      session_id: str | None,
       filename: str,
   ) -> None:
     artifact_path = self._artifact_path(app_name, user_id, session_id, filename)
@@ -558,7 +566,7 @@ class FsspecArtifactService(BaseArtifactService):
       app_name: str,
       user_id: str,
       filename: str,
-      session_id: Optional[str] = None,
+      session_id: str | None = None,
   ) -> list[int]:
     return await asyncio.to_thread(
         self._list_versions, app_name, user_id, session_id, filename
@@ -568,7 +576,7 @@ class FsspecArtifactService(BaseArtifactService):
       self,
       app_name: str,
       user_id: str,
-      session_id: Optional[str],
+      session_id: str | None,
       filename: str,
   ) -> list[int]:
     return self._versions_under(
@@ -617,7 +625,7 @@ class FsspecArtifactService(BaseArtifactService):
       app_name: str,
       user_id: str,
       filename: str,
-      session_id: Optional[str] = None,
+      session_id: str | None = None,
   ) -> list[ArtifactVersion]:
     return await asyncio.to_thread(
         self._list_artifact_versions, app_name, user_id, session_id, filename
@@ -627,7 +635,7 @@ class FsspecArtifactService(BaseArtifactService):
       self,
       app_name: str,
       user_id: str,
-      session_id: Optional[str],
+      session_id: str | None,
       filename: str,
   ) -> list[ArtifactVersion]:
     artifact_path = self._artifact_path(app_name, user_id, session_id, filename)
@@ -654,9 +662,9 @@ class FsspecArtifactService(BaseArtifactService):
       app_name: str,
       user_id: str,
       filename: str,
-      session_id: Optional[str] = None,
-      version: Optional[int] = None,
-  ) -> Optional[ArtifactVersion]:
+      session_id: str | None = None,
+      version: int | None = None,
+  ) -> ArtifactVersion | None:
     return await asyncio.to_thread(
         self._get_artifact_version,
         app_name,
@@ -670,10 +678,10 @@ class FsspecArtifactService(BaseArtifactService):
       self,
       app_name: str,
       user_id: str,
-      session_id: Optional[str],
+      session_id: str | None,
       filename: str,
-      version: Optional[int],
-  ) -> Optional[ArtifactVersion]:
+      version: int | None,
+  ) -> ArtifactVersion | None:
     artifact_path = self._artifact_path(app_name, user_id, session_id, filename)
     if version is None:
       versions = self._versions_under(artifact_path)

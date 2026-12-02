@@ -69,10 +69,10 @@ from .tools._live_caller import _message_content_for_user as _message_content_fo
 from .tools._live_caller import _MESSAGE_EVENT_FIELDS as _MESSAGE_EVENT_FIELDS
 from .tools._live_caller import _process_function_live_helper as _process_function_live_helper
 from .tools._thread_pool import _call_tool_in_thread_pool as _call_tool_in_thread_pool
-from .tools._thread_pool import _get_tool_thread_pool as _get_tool_thread_pool
 from .tools._thread_pool import _is_sync_tool as _is_sync_tool
-from .tools._thread_pool import _TOOL_THREAD_POOL_LOCK as _TOOL_THREAD_POOL_LOCK
-from .tools._thread_pool import _TOOL_THREAD_POOLS as _TOOL_THREAD_POOLS
+from .tools._thread_pool import get_tool_thread_pool as _get_tool_thread_pool
+from .tools._thread_pool import TOOL_THREAD_POOL_LOCK as _TOOL_THREAD_POOL_LOCK
+from .tools._thread_pool import TOOL_THREAD_POOLS as _TOOL_THREAD_POOLS
 
 __all__ = [
     'AF_FUNCTION_CALL_ID_PREFIX',

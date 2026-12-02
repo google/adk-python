@@ -18,7 +18,6 @@ import json
 import re
 from typing import Any
 from typing import cast
-from typing import Dict
 
 from google.adk.models.llm_request import LlmRequest
 from google.adk.models.registry import LLMRegistry
@@ -104,13 +103,13 @@ class ToolSpecMockStrategy(MockStrategy):
   async def mock(
       self,
       tool: BaseTool,
-      args: Dict[str, Any],
+      args: dict[str, Any],
       tool_context: Any,
       tool_connection_map: ToolConnectionMap | None,
-      state_store: Dict[str, Any],
+      state_store: dict[str, Any],
       environment_data: str | None = None,
       tracing: str | None = None,
-  ) -> Dict[str, Any]:
+  ) -> dict[str, Any]:
     declaration = tool._get_declaration()
     if not declaration:
       return {
