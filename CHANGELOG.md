@@ -3,6 +3,18 @@
 ## [2.16.0](https://github.com/google/adk-python/compare/v2.15.1...v2.16.0) (2026-12-02)
 
 
+### Highlights
+
+This release expands agent evaluation and tuning capabilities with new grounding verification tools, multi-objective optimization, and flexible skill loading.
+
+* **Integrations**: Verify model output accuracy against session and turn-scoped facts using the new GroundingPlugin. ([9efe125](https://github.com/google/adk-python/commit/9efe1252791a76a0eaaa60e72af1c3b2046fa581))
+* **Optimization**: Evaluate and fine-tune agent performance across multiple goals using the GridSearchAgentOptimizer. ([276b7e0](https://github.com/google/adk-python/commit/276b7e0e65feb2f31001882702ef476126af34e0))
+* **Skills**: Load agent skills directly from SKILL.md markdown files using `load_skill_from_markdown`. ([6686413](https://github.com/google/adk-python/commit/6686413c26490e67c7200d4908e6cea6ff995aad))
+* **Classifiers**: Support decision-making workflows via the Gemini Decisions API using the new GeminiDecisionsClassifier. ([b4ae4fb](https://github.com/google/adk-python/commit/b4ae4fb8dde4fb45644b0a02a455a9ab94b14df0))
+
+<details>
+<summary>All changes</summary>
+
 ### Features
 
 * add GroundingPlugin for grounding verification ([9efe125](https://github.com/google/adk-python/commit/9efe1252791a76a0eaaa60e72af1c3b2046fa581))
@@ -43,7 +55,7 @@
 * reject paths that escape remote sandbox workspaces ([b72f466](https://github.com/google/adk-python/commit/b72f46698c41d43d4fa552e4ecf35aa85e72725b)), closes [#7699](https://github.com/google/adk-python/issues/7699)
 * report Apigee tool calls whose arguments are not a JSON object ([7b07e7d](https://github.com/google/adk-python/commit/7b07e7df7f4a35687f2a2fff079dbecb59532c0e)), closes [#7740](https://github.com/google/adk-python/issues/7740)
 * save each image of a code execution response as its own artifact ([3b4c72e](https://github.com/google/adk-python/commit/3b4c72e99f5c81638fd9204624e68f23b6d4adc0))
-* **telemetry:** Record a Gemini inference once when the google-genai instrumentor is installed ([8c0d2f8](https://github.com/google/adk-python/commit/8c0d2f88064dc4f4661a02accb01fe4fb6c25efa))
+* **telemetry:** record a Gemini inference once when the google-genai instrumentor is installed ([8c0d2f8](https://github.com/google/adk-python/commit/8c0d2f88064dc4f4661a02accb01fe4fb6c25efa))
 * **telemetry:** record invocation_id on workflow and node spans ([b1566b8](https://github.com/google/adk-python/commit/b1566b855e2f17926b2f91576c1a9fbade28d5a4))
 * track transient instructions and gate dynamic instruction routing ([9c22a89](https://github.com/google/adk-python/commit/9c22a89fe2d212a0672ea0bdfcc155ac8d361b5e)), closes [#8217](https://github.com/google/adk-python/issues/8217)
 * **workflow:** retry a failed workflow child in place ([f04b5fe](https://github.com/google/adk-python/commit/f04b5fe424dbe2c8368682b54bc40ba070a0148d))
@@ -59,6 +71,8 @@
 * add SECURITY.md with the ADK threat model, scope, and hardening guidance ([740eacc](https://github.com/google/adk-python/commit/740eacc9ddda569c7e66f6f477311395784e4488))
 * fix the threat model image path in SECURITY.md ([2b90353](https://github.com/google/adk-python/commit/2b90353cd2f1ee0a8a52262a7843333b6f7d2c8d))
 * **skills:** update the bigquery-ai-ml skill ([36873b3](https://github.com/google/adk-python/commit/36873b39e918038814f7ad615868f471541d269d))
+
+</details>
 
 ## [2.15.1](https://github.com/google/adk-python/compare/v2.15.0...v2.15.1) (2026-11-24)
 
