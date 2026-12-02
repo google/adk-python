@@ -15,9 +15,6 @@
 from __future__ import annotations
 
 from enum import Enum
-from typing import List
-from typing import Optional
-from typing import Union
 
 from fastapi.openapi.models import OAuth2
 from fastapi.openapi.models import OAuthFlows
@@ -35,11 +32,11 @@ class OpenIdConnectWithConfig(SecurityBase):
   )
   authorization_endpoint: str
   token_endpoint: str
-  userinfo_endpoint: Optional[str] = None
-  revocation_endpoint: Optional[str] = None
-  token_endpoint_auth_methods_supported: Optional[List[str]] = None
-  grant_types_supported: Optional[List[str]] = None
-  scopes: Optional[List[str]] = None
+  userinfo_endpoint: str | None = None
+  revocation_endpoint: str | None = None
+  token_endpoint_auth_methods_supported: list[str] | None = None
+  grant_types_supported: list[str] | None = None
+  scopes: list[str] | None = None
 
 
 class CustomAuthScheme(BaseModelWithConfig):
@@ -55,7 +52,7 @@ class CustomAuthScheme(BaseModelWithConfig):
 # AuthSchemes contains SecuritySchemes from OpenAPI 3.0, an extra flattened
 # OpenIdConnectWithConfig, and supports external schemes
 # that subclass CustomAuthScheme.
-AuthScheme = Union[SecurityScheme, OpenIdConnectWithConfig, CustomAuthScheme]
+AuthScheme = SecurityScheme | OpenIdConnectWithConfig | CustomAuthScheme
 
 
 class OAuthGrantType(str, Enum):
@@ -67,7 +64,7 @@ class OAuthGrantType(str, Enum):
   PASSWORD = "password"
 
   @staticmethod
-  def from_flow(flow: OAuthFlows) -> Optional["OAuthGrantType"]:
+  def from_flow(flow: OAuthFlows) -> OAuthGrantType | None:
     """Converts an OAuthFlows object to a OAuthGrantType."""
     if flow.clientCredentials:
       return OAuthGrantType.CLIENT_CREDENTIALS
@@ -87,4 +84,4 @@ AuthSchemeType = SecuritySchemeType
 class ExtendedOAuth2(OAuth2):
   """OAuth2 scheme that incorporates auto-discovery for endpoints."""
 
-  issuer_url: Optional[str] = None  # Used for endpoint-discovery
+  issuer_url: str | None = None  # Used for endpoint-discovery

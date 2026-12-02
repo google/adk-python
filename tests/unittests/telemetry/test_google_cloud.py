@@ -16,6 +16,7 @@ import os
 from unittest import mock
 
 from google.adk.telemetry import _agent_engine
+from google.adk.telemetry import _gcp_resource
 from google.adk.telemetry import google_cloud
 from google.adk.telemetry._agent_engine import telemetry_user_agent_headers
 from google.adk.telemetry._agent_engine_metric_exporter import MIN_EXPORT_INTERVAL_MS
@@ -58,13 +59,22 @@ def mock_fetch_project():
       return _Project(id=f"{project}-id", number=project)
     return _Project(id=project, number=f"{project}-number")
 
-  with mock.patch.object(
-      google_cloud,
-      "_fetch_project",
-      autospec=True,
-      side_effect=fake_fetch_project,
-  ) as fetch_project:
-    yield fetch_project
+  # Both modules hold their own reference to it.
+  with (
+      mock.patch.object(
+          google_cloud,
+          "_fetch_project",
+          autospec=True,
+          side_effect=fake_fetch_project,
+      ),
+      mock.patch.object(
+          _gcp_resource,
+          "_fetch_project",
+          autospec=True,
+          side_effect=fake_fetch_project,
+      ),
+  ):
+    yield
 
 
 @pytest.mark.parametrize("enable_cloud_tracing", [True, False])
