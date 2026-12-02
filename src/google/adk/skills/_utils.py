@@ -20,11 +20,10 @@ import asyncio
 import io
 import logging
 import pathlib
+import re
 from typing import Any
 from typing import Callable
 from typing import cast
-from typing import Dict
-from typing import Union
 import zipfile
 
 from google.auth import credentials as auth
@@ -32,6 +31,30 @@ from pydantic import ValidationError
 import yaml
 
 from . import models
+
+
+def _validate_path_segment(value: str, field_name: str) -> None:
+  """Rejects values that could alter a storage blob path.
+
+  Args:
+    value: The caller-supplied identifier.
+    field_name: Human-readable field name used in error messages.
+
+  Raises:
+    ValueError: If the value contains backslashes, traversal segments, or null
+      bytes.
+  """
+  if not value:
+    raise ValueError(f"{field_name} must not be empty.")
+  if "\x00" in value:
+    raise ValueError(f"{field_name} must not contain null bytes.")
+  if "\\" in value:
+    raise ValueError(f"{field_name} {value!r} must not contain backslashes.")
+  if value in (".", ".."):
+    raise ValueError(
+        f"{field_name} {value!r} must not contain traversal segments."
+    )
+
 
 # Bounds on a skill archive, which may come from a remote registry and is
 # untrusted until it has been loaded. They are generous relative to any
@@ -41,6 +64,12 @@ _MAX_ZIP_UNCOMPRESSED_BYTES = 32 * 1024 * 1024
 # How much of a member is decompressed per step. Reading in steps keeps the
 # transient buffer this size however much the member really expands.
 _ZIP_READ_CHUNK_BYTES = 64 * 1024
+
+# The frontmatter delimiters are whole `---` lines, so a `---` inside a value
+# (for example "A --- B" in a description) does not end the frontmatter.
+_FRONTMATTER_PATTERN = re.compile(
+    r"\A---[ \t]*\r?\n(.*?)^---[ \t]*\r?$(.*)\Z", re.DOTALL | re.MULTILINE
+)
 
 _ALLOWED_FRONTMATTER_KEYS = frozenset({
     "name",
@@ -85,7 +114,7 @@ def _validate_relative_resource_path(path: str) -> str:
   return normalized
 
 
-def _load_dir(directory: pathlib.Path) -> dict[str, Union[str, bytes]]:
+def _load_dir(directory: pathlib.Path) -> dict[str, str | bytes]:
   """Recursively load files from a directory into a dictionary.
 
   Keys are forward-slash POSIX relative paths regardless of the host OS, so
@@ -98,7 +127,7 @@ def _load_dir(directory: pathlib.Path) -> dict[str, Union[str, bytes]]:
     Dictionary mapping relative file paths to their content: a `str` for
     UTF-8 text files, or raw `bytes` for binary files.
   """
-  files: dict[str, Union[str, bytes]] = {}
+  files: dict[str, str | bytes] = {}
   if directory.exists() and directory.is_dir():
     for file_path in directory.rglob("*"):
       if "__pycache__" in file_path.parts:
@@ -115,7 +144,7 @@ def _load_dir(directory: pathlib.Path) -> dict[str, Union[str, bytes]]:
 
 
 def _build_scripts(
-    raw_scripts: dict[str, Union[str, bytes]],
+    raw_scripts: dict[str, str | bytes],
 ) -> dict[str, models.Script]:
   """Wrap raw script sources in `Script` models.
 
@@ -153,12 +182,12 @@ def _parse_skill_md_content(content: str) -> tuple[dict[str, Any], str]:
   if not content.startswith("---"):
     raise ValueError("SKILL.md must start with YAML frontmatter (---)")
 
-  parts = content.split("---", 2)
-  if len(parts) < 3:
+  match = _FRONTMATTER_PATTERN.match(content)
+  if match is None:
     raise ValueError("SKILL.md frontmatter not properly closed with ---")
 
-  frontmatter_str = parts[1]
-  body = parts[2].strip()
+  frontmatter_str = match.group(1)
+  body = match.group(2).strip()
 
   try:
     parsed = yaml.safe_load(frontmatter_str)
@@ -207,7 +236,33 @@ def _parse_skill_md(
   return parsed, body, skill_md
 
 
-def _load_skill_from_dir(skill_dir: Union[str, pathlib.Path]) -> models.Skill:
+def _load_skill_from_markdown(
+    markdown: str, *, resources: models.Resources | None = None
+) -> models.Skill:
+  """Load a skill from the text of a SKILL.md file.
+
+  The skill name is not compared with a directory name, since there is none.
+
+  Args:
+    markdown: The SKILL.md text: YAML frontmatter between `---` lines, then the
+      instructions.
+    resources: The skill's references, assets and scripts.
+
+  Returns:
+    Skill object built from the frontmatter, instructions and resources.
+
+  Raises:
+    ValueError: If the frontmatter is missing, malformed, or fails validation.
+  """
+  parsed, body = _parse_skill_md_content(markdown)
+  return models.Skill(
+      frontmatter=models.Frontmatter.model_validate(parsed),
+      instructions=body,
+      resources=resources if resources is not None else models.Resources(),
+  )
+
+
+def _load_skill_from_dir(skill_dir: str | pathlib.Path) -> models.Skill:
   """Load a complete skill from a directory.
 
   Args:
@@ -255,7 +310,7 @@ def _load_skill_from_dir(skill_dir: Union[str, pathlib.Path]) -> models.Skill:
 
 
 def _load_skills_from_dir(
-    skills_dir: Union[str, pathlib.Path],
+    skills_dir: str | pathlib.Path,
 ) -> list[models.Skill]:
   """Load all skills from subdirectories within a directory.
 
@@ -292,7 +347,7 @@ def _load_skills_from_dir(
 
 def _read_zip_member(
     z: zipfile.ZipFile,
-    member: Union[str, zipfile.ZipInfo],
+    member: str | zipfile.ZipInfo,
     budget: int,
 ) -> tuple[bytes, int]:
   """Read one archive member in fixed steps, against a byte budget.
@@ -414,9 +469,9 @@ def _load_skill_from_zip_bytes(zip_bytes: bytes) -> models.Skill:
     frontmatter = models.Frontmatter.model_validate(parsed)
 
     # Helper to load files under a directory prefix inside the zip
-    def _load_zip_dir(prefix: str) -> dict[str, Union[str, bytes]]:
+    def _load_zip_dir(prefix: str) -> dict[str, str | bytes]:
       nonlocal budget
-      result: dict[str, Union[str, bytes]] = {}
+      result: dict[str, str | bytes] = {}
       if not prefix.endswith("/"):
         prefix += "/"
       for info in z.infolist():
@@ -460,7 +515,7 @@ def _load_skill_from_zip_bytes(zip_bytes: bytes) -> models.Skill:
 
 
 def _validate_skill_dir(
-    skill_dir: Union[str, pathlib.Path],
+    skill_dir: str | pathlib.Path,
 ) -> list[str]:
   """Validate a skill directory without fully loading it.
 
@@ -515,7 +570,7 @@ def _validate_skill_dir(
 
 
 def _read_skill_properties(
-    skill_dir: Union[str, pathlib.Path],
+    skill_dir: str | pathlib.Path,
 ) -> models.Frontmatter:
   """Read only the frontmatter properties from a skill directory.
 
@@ -538,7 +593,7 @@ def _read_skill_properties(
 
 
 def _list_skills_in_dir(
-    skills_base_path: Union[str, pathlib.Path],
+    skills_base_path: str | pathlib.Path,
     on_error: Callable[[str, Exception], None] | None = None,
 ) -> dict[str, models.Frontmatter]:
   """List skills in a local directory.
@@ -579,7 +634,7 @@ def _list_skills_in_dir(
             f" name '{skill_id}'."
         )
       skills[skill_id] = frontmatter
-    except (FileNotFoundError, ValueError, ValidationError) as e:
+    except (OSError, ValueError, ValidationError) as e:
       if on_error is not None:
         on_error(skill_id, e)
         continue
@@ -599,7 +654,7 @@ def _list_skills_in_gcs_dir(
     project_id: str | None = None,
     credentials: auth.Credentials | None = None,
     on_error: Callable[[str, Exception], None] | None = None,
-) -> Dict[str, models.Frontmatter]:
+) -> dict[str, models.Frontmatter]:
   """List skills in a GCS directory.
 
   Args:
@@ -688,9 +743,20 @@ def _load_skill_from_gcs_dir(
 
   Raises:
     FileNotFoundError: If the skill directory or SKILL.md is not found.
-    ValueError: If SKILL.md is invalid or the skill name does not match
-      the directory name.
+    ValueError: If SKILL.md is invalid, the skill name does not match the
+      directory name, or if skill_id contains empty, null-byte, backslash, or
+      '.'/'..' segments.
   """
+  # skill_id identifies which of potentially many skill directories under
+  # a shared bucket gets loaded. An application may resolve it from a
+  # caller- or model-selected skill name rather than a fixed,
+  # developer-authored constant, so it is validated the same
+  # way app_name/eval_set_id are validated in the evaluation GCS managers
+  # before being interpolated into a blob prefix.
+  skill_id = skill_id.strip("/")
+  for segment in skill_id.split("/"):
+    _validate_path_segment(segment, "skill_id")
+
   try:
     from google.cloud import storage
   except ImportError as e:
@@ -720,14 +786,14 @@ def _load_skill_from_gcs_dir(
   frontmatter = models.Frontmatter.model_validate(parsed)
 
   # Validate that skill name matches the directory name
-  skill_name_expected = skill_id.strip("/").split("/")[-1]
+  skill_name_expected = skill_id.split("/")[-1]
   if skill_name_expected != frontmatter.name:
     raise ValueError(
         f"Skill name '{frontmatter.name}' does not match directory"
         f" name '{skill_name_expected}'."
     )
 
-  def _load_files_in_dir(subdir: str) -> dict[str, Union[str, bytes]]:
+  def _load_files_in_dir(subdir: str) -> dict[str, str | bytes]:
     prefix = f"{skill_dir_prefix}{subdir}/"
     blobs = bucket.list_blobs(prefix=prefix)
     result: dict[str, str | bytes] = {}
@@ -843,8 +909,9 @@ async def _load_skill_from_gcs_dir_async(
   Raises:
     ImportError: If google-cloud-storage is not installed.
     FileNotFoundError: If the skill directory or SKILL.md is not found.
-    ValueError: If SKILL.md is invalid or the skill name does not match
-      the directory name.
+    ValueError: If SKILL.md is invalid, the skill name does not match the
+      directory name, or if skill_id contains empty, null-byte, backslash, or
+      '.'/'..' segments.
   """
   return await asyncio.to_thread(
       _load_skill_from_gcs_dir,

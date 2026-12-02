@@ -17,8 +17,6 @@ from __future__ import annotations
 import logging
 from typing import Any
 from typing import cast
-from typing import List
-from typing import Optional
 
 from fastapi.openapi.models import HTTPBearer
 from typing_extensions import override
@@ -35,6 +33,7 @@ from ..base_toolset import BaseToolset
 from ..base_toolset import ToolPredicate
 from ..openapi_tool.auth.auth_helpers import service_account_scheme_credential
 from ..openapi_tool.openapi_spec_parser.openapi_spec_parser import OpenApiSpecParser
+from ..openapi_tool.openapi_spec_parser.openapi_toolset import _disambiguate_tool_names
 from ..openapi_tool.openapi_spec_parser.openapi_toolset import OpenAPIToolset
 from ..openapi_tool.openapi_spec_parser.rest_api_tool import RestApiTool
 from .clients.connections_client import ConnectionsClient
@@ -245,8 +244,8 @@ class ApplicationIntegrationToolset(BaseToolset):
       operation = cast(
           str, getattr(open_api_operation.operation, "x-operation")
       )
-      entity: Optional[str] = None
-      action: Optional[str] = None
+      entity: str | None = None
+      action: str | None = None
       if hasattr(open_api_operation.operation, "x-entity"):
         entity = cast(str, getattr(open_api_operation.operation, "x-entity"))
       elif hasattr(open_api_operation.operation, "x-action"):
@@ -297,6 +296,10 @@ class ApplicationIntegrationToolset(BaseToolset):
           )
       )
 
+    _disambiguate_tool_names(self._tools)
+    for tool in self._tools:
+      tool._rest_api_tool.name = tool.name
+
   def _clone_connector_tool_with_auth_credential(
       self,
       tool: IntegrationConnectorTool,
@@ -318,11 +321,10 @@ class ApplicationIntegrationToolset(BaseToolset):
     )
 
   @override
-  # typing.List rather than list, so the released annotation is unchanged.
   async def get_tools(
       self,
       readonly_context: ReadonlyContext | None = None,
-  ) -> List[BaseTool]:
+  ) -> list[BaseTool]:
     if self._openapi_toolset is not None:
       # A new list, because list is invariant and the toolset hands back the
       # narrower list[RestApiTool].

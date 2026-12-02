@@ -17,7 +17,6 @@ from __future__ import annotations
 import json
 import logging
 import re
-from typing import List
 
 from google.adk.models.llm_request import LlmRequest
 from google.adk.models.registry import LLMRegistry
@@ -25,9 +24,6 @@ from google.adk.tools.base_tool import BaseTool
 from google.adk.tools.environment_simulation.tool_connection_map import ToolConnectionMap
 from google.adk.utils.context_utils import Aclosing
 from google.genai import types as genai_types
-
-from ...features import experimental
-from ...features import FeatureName
 
 _TOOL_CONNECTION_ANALYSIS_PROMPT_TEMPLATE = """
   You are an expert software architect analyzing a set of tools to understand
@@ -74,7 +70,6 @@ _TOOL_CONNECTION_ANALYSIS_PROMPT_TEMPLATE = """
   """
 
 
-@experimental(FeatureName.ENVIRONMENT_SIMULATION)
 class ToolConnectionAnalyzer:
   """
   Uses an LLM to analyze stateful connections between tools. For example,
@@ -91,7 +86,7 @@ class ToolConnectionAnalyzer:
     llm_class = llm_registry.resolve(self._llm_name)
     self._llm = llm_class(model=self._llm_name)
 
-  async def analyze(self, tools: List[BaseTool]) -> ToolConnectionMap:
+  async def analyze(self, tools: list[BaseTool]) -> ToolConnectionMap:
     """
     Analyzes a list of tools and returns a map of their connections.
     """

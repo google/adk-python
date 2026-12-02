@@ -15,16 +15,17 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import nullcontext
 import logging
 import sys
 from typing import Any
-from typing import List
 from typing import Literal
-from typing import Optional
 from typing import TYPE_CHECKING
 
 from google.genai import types
 
+from ..agents._callback_metadata import _callback_scope
+from ..agents._callback_metadata import CallbackType
 from .base_plugin import BasePlugin
 
 if TYPE_CHECKING:
@@ -56,6 +57,18 @@ PluginCallbackName = Literal[
     "on_run_error_callback",
 ]
 
+_CALLBACK_TYPE_BY_NAME: dict[str, CallbackType] = {
+    "before_agent_callback": CallbackType.BEFORE_AGENT,
+    "after_agent_callback": CallbackType.AFTER_AGENT,
+    "before_tool_callback": CallbackType.BEFORE_TOOL,
+    "after_tool_callback": CallbackType.AFTER_TOOL,
+    "before_model_callback": CallbackType.BEFORE_MODEL,
+    "after_model_callback": CallbackType.AFTER_MODEL,
+    "on_tool_error_callback": CallbackType.ON_TOOL_ERROR,
+    "on_model_error_callback": CallbackType.ON_MODEL_ERROR,
+    "on_agent_error_callback": CallbackType.ON_AGENT_ERROR,
+}
+
 logger = logging.getLogger("google_adk." + __name__)
 
 
@@ -76,7 +89,7 @@ class PluginManager:
 
   def __init__(
       self,
-      plugins: Optional[List[BasePlugin]] = None,
+      plugins: list[BasePlugin] | None = None,
       close_timeout: float = 5.0,
   ):
     """Initializes the plugin service.
@@ -85,7 +98,7 @@ class PluginManager:
       plugins: An optional list of plugins to register upon initialization.
       close_timeout: The timeout in seconds for each plugin's close method.
     """
-    self.plugins: List[BasePlugin] = []
+    self.plugins: list[BasePlugin] = []
     self._close_timeout = close_timeout
     self._skip_closing_plugins = False
     if plugins:
@@ -120,7 +133,7 @@ class PluginManager:
     self.plugins.append(plugin)
     logger.info("Plugin '%s' registered.", plugin.name)
 
-  def get_plugin(self, plugin_name: str) -> Optional[BasePlugin]:
+  def get_plugin(self, plugin_name: str) -> BasePlugin | None:
     """Retrieves a registered plugin by its name.
 
     Args:
@@ -136,7 +149,7 @@ class PluginManager:
       *,
       user_message: types.Content,
       invocation_context: InvocationContext,
-  ) -> Optional[types.Content]:
+  ) -> types.Content | None:
     """Runs the `on_user_message_callback` for all plugins."""
     return await self._run_callbacks(
         "on_user_message_callback",
@@ -146,7 +159,7 @@ class PluginManager:
 
   async def run_before_run_callback(
       self, *, invocation_context: InvocationContext
-  ) -> Optional[types.Content]:
+  ) -> types.Content | None:
     """Runs the `before_run_callback` for all plugins."""
     return await self._run_callbacks(
         "before_run_callback", invocation_context=invocation_context
@@ -154,7 +167,7 @@ class PluginManager:
 
   async def run_after_run_callback(
       self, *, invocation_context: InvocationContext
-  ) -> Optional[None]:
+  ) -> None:
     """Runs the `after_run_callback` for all plugins."""
     await self._run_callbacks(
         "after_run_callback", invocation_context=invocation_context
@@ -162,7 +175,7 @@ class PluginManager:
 
   async def run_on_event_callback(
       self, *, invocation_context: InvocationContext, event: Event
-  ) -> Optional[Event]:
+  ) -> Event | None:
     """Runs the `on_event_callback` for all plugins."""
     return await self._run_callbacks(
         "on_event_callback",
@@ -172,7 +185,7 @@ class PluginManager:
 
   async def run_before_agent_callback(
       self, *, agent: BaseAgent, callback_context: CallbackContext
-  ) -> Optional[types.Content]:
+  ) -> types.Content | None:
     """Runs the `before_agent_callback` for all plugins."""
     return await self._run_callbacks(
         "before_agent_callback",
@@ -182,7 +195,7 @@ class PluginManager:
 
   async def run_after_agent_callback(
       self, *, agent: BaseAgent, callback_context: CallbackContext
-  ) -> Optional[types.Content]:
+  ) -> types.Content | None:
     """Runs the `after_agent_callback` for all plugins."""
     return await self._run_callbacks(
         "after_agent_callback",
@@ -196,7 +209,7 @@ class PluginManager:
       tool: BaseTool,
       tool_args: dict[str, Any],
       tool_context: ToolContext,
-  ) -> Optional[dict[str, Any]]:
+  ) -> dict[str, Any] | None:
     """Runs the `before_tool_callback` for all plugins."""
     return await self._run_callbacks(
         "before_tool_callback",
@@ -212,7 +225,7 @@ class PluginManager:
       tool_args: dict[str, Any],
       tool_context: ToolContext,
       result: dict[str, Any],
-  ) -> Optional[dict[str, Any]]:
+  ) -> dict[str, Any] | None:
     """Runs the `after_tool_callback` for all plugins."""
     return await self._run_callbacks(
         "after_tool_callback",
@@ -228,7 +241,7 @@ class PluginManager:
       callback_context: CallbackContext,
       llm_request: LlmRequest,
       error: Exception,
-  ) -> Optional[LlmResponse]:
+  ) -> LlmResponse | None:
     """Runs the `on_model_error_callback` for all plugins."""
     return await self._run_callbacks(
         "on_model_error_callback",
@@ -239,7 +252,7 @@ class PluginManager:
 
   async def run_before_model_callback(
       self, *, callback_context: CallbackContext, llm_request: LlmRequest
-  ) -> Optional[LlmResponse]:
+  ) -> LlmResponse | None:
     """Runs the `before_model_callback` for all plugins."""
     return await self._run_callbacks(
         "before_model_callback",
@@ -249,7 +262,7 @@ class PluginManager:
 
   async def run_after_model_callback(
       self, *, callback_context: CallbackContext, llm_response: LlmResponse
-  ) -> Optional[LlmResponse]:
+  ) -> LlmResponse | None:
     """Runs the `after_model_callback` for all plugins."""
     return await self._run_callbacks(
         "after_model_callback",
@@ -264,7 +277,7 @@ class PluginManager:
       tool_args: dict[str, Any],
       tool_context: ToolContext,
       error: Exception,
-  ) -> Optional[dict[str, Any]]:
+  ) -> dict[str, Any] | None:
     """Runs the `on_tool_error_callback` for all plugins."""
     return await self._run_callbacks(
         "on_tool_error_callback",
@@ -276,7 +289,7 @@ class PluginManager:
 
   async def _run_callbacks(
       self, callback_name: PluginCallbackName, **kwargs: Any
-  ) -> Optional[Any]:
+  ) -> Any | None:
     """Executes a specific callback for all registered plugins.
 
     This private method iterates through the plugins and calls the specified
@@ -298,28 +311,40 @@ class PluginManager:
       RuntimeError: If a plugin encounters an unhandled exception during
         execution. The original exception is chained.
     """
-    for plugin in self.plugins:
-      # Each plugin might not implement all callbacks. The base class provides
-      # default `pass` implementations, so `getattr` will always succeed.
-      callback_method = getattr(plugin, callback_name)
-      try:
-        result = await callback_method(**kwargs)
-        if result is not None:
-          # Early exit: A plugin has returned a value. We stop
-          # processing further plugins and return this value immediately.
-          logger.debug(
-              "Plugin '%s' returned a value for callback '%s', exiting early.",
-              plugin.name,
-              callback_name,
+    callback_context = kwargs.get("callback_context")
+    if callback_context is None:
+      callback_context = kwargs.get("tool_context")
+    callback_type = _CALLBACK_TYPE_BY_NAME.get(callback_name)
+    callback_scope = (
+        _callback_scope(callback_type, callback_context)
+        if callback_context is not None and callback_type is not None
+        else nullcontext()
+    )
+
+    with callback_scope:
+      for plugin in self.plugins:
+        # Each plugin might not implement all callbacks. The base class provides
+        # default `pass` implementations, so `getattr` will always succeed.
+        callback_method = getattr(plugin, callback_name)
+        try:
+          result = await callback_method(**kwargs)
+          if result is not None:
+            # Early exit: A plugin has returned a value. We stop
+            # processing further plugins and return this value immediately.
+            logger.debug(
+                "Plugin '%s' returned a value for callback '%s', exiting"
+                " early.",
+                plugin.name,
+                callback_name,
+            )
+            return result
+        except Exception as e:
+          error_message = (
+              f"Error in plugin '{plugin.name}' during '{callback_name}'"
+              f" callback: {e}"
           )
-          return result
-      except Exception as e:
-        error_message = (
-            f"Error in plugin '{plugin.name}' during '{callback_name}'"
-            f" callback: {e}"
-        )
-        logger.error(error_message, exc_info=True)
-        raise RuntimeError(error_message) from e
+          logger.error(error_message, exc_info=True)
+          raise RuntimeError(error_message) from e
 
     return None
 
@@ -365,18 +390,27 @@ class PluginManager:
       callback_name: The name of the callback method to execute.
       **kwargs: Keyword arguments to be passed to the callback method.
     """
-    for plugin in self.plugins:
-      callback_method = getattr(plugin, callback_name)
-      try:
-        await callback_method(**kwargs)
-      except Exception as e:
-        logger.error(
-            "Error in plugin '%s' during '%s' callback: %s",
-            plugin.name,
-            callback_name,
-            e,
-            exc_info=True,
-        )
+    callback_context = kwargs.get("callback_context")
+    callback_type = _CALLBACK_TYPE_BY_NAME.get(callback_name)
+    callback_scope = (
+        _callback_scope(callback_type, callback_context)
+        if callback_context is not None and callback_type is not None
+        else nullcontext()
+    )
+
+    with callback_scope:
+      for plugin in self.plugins:
+        callback_method = getattr(plugin, callback_name)
+        try:
+          await callback_method(**kwargs)
+        except Exception as e:
+          logger.error(
+              "Error in plugin '%s' during '%s' callback: %s",
+              plugin.name,
+              callback_name,
+              e,
+              exc_info=True,
+          )
 
   async def close(self) -> None:
     """Calls the close method on all registered plugins sequentially.

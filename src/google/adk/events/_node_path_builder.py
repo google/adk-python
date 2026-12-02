@@ -17,7 +17,37 @@
 from __future__ import annotations
 
 
-class _NodePathBuilder:
+def parent_node_path(path: str) -> str:
+  """Returns the parent of a node path string, as `NodePathBuilder` does.
+
+  Args:
+    path: A node path such as 'wf@1/node@2'.
+
+  Returns:
+    The parent path, or '' for a top-level or empty path.
+  """
+  parent, separator, _ = path.rpartition('/')
+  return parent if separator else ''
+
+
+def join_node_path(
+    parent_path: str | None, node_name: str, run_id: str | None = None
+) -> str:
+  """Appends a child segment to a node path, as `NodePathBuilder` does.
+
+  Args:
+    parent_path: The parent node path, empty for a top-level node.
+    node_name: The child node's name.
+    run_id: The child node's run id, if it has one.
+
+  Returns:
+    The child's node path, such as 'wf@1/node@2'.
+  """
+  segment = NodePathBuilder.segment(node_name, run_id=run_id)
+  return f'{parent_path}/{segment}' if parent_path else segment
+
+
+class NodePathBuilder:
   """Represents a path to a node in a hierarchical workflow.
 
   A node path is a sequence of segments, each identifying a node instance,
@@ -25,12 +55,12 @@ class _NodePathBuilder:
   """
 
   def __init__(self, segments: list[str]):
-    """Initializes a _NodePathBuilder with a list of segments."""
+    """Initializes a NodePathBuilder with a list of segments."""
     self._segments = segments
 
   @classmethod
-  def from_string(cls, path_str: str) -> _NodePathBuilder:
-    """Parses a _NodePathBuilder from a string representation.
+  def from_string(cls, path_str: str) -> NodePathBuilder:
+    """Parses a NodePathBuilder from a string representation.
 
     Example: 'wf@1/node@2'.
     """
@@ -44,7 +74,7 @@ class _NodePathBuilder:
 
   def __eq__(self, other: object) -> bool:
     """Returns True if segments are equal."""
-    if not isinstance(other, _NodePathBuilder):
+    if not isinstance(other, NodePathBuilder):
       return NotImplemented
     return self._segments == other._segments
 
@@ -80,28 +110,32 @@ class _NodePathBuilder:
     return parts[1] if len(parts) > 1 else None
 
   @property
-  def parent(self) -> _NodePathBuilder | None:
-    """Returns the parent _NodePathBuilder, or None if this is a root path."""
+  def parent(self) -> NodePathBuilder | None:
+    """Returns the parent NodePathBuilder, or None if this is a root path."""
     if len(self._segments) <= 1:
       return None
-    return _NodePathBuilder(self._segments[:-1])
+    return NodePathBuilder(self._segments[:-1])
+
+  @staticmethod
+  def segment(node_name: str, *, run_id: str | None = None) -> str:
+    """Returns the path segment for a node run, such as 'node@2'."""
+    return f'{node_name}@{run_id}' if run_id else node_name
 
   def append(
       self, node_name: str, run_id: str | None = None
-  ) -> _NodePathBuilder:
-    """Returns a new _NodePathBuilder with the child segment appended."""
-    segment = node_name
-    if run_id:
-      segment = f'{node_name}@{run_id}'
-    return _NodePathBuilder(self._segments + [segment])
+  ) -> NodePathBuilder:
+    """Returns a new NodePathBuilder with the child segment appended."""
+    return NodePathBuilder(
+        self._segments + [self.segment(node_name, run_id=run_id)]
+    )
 
-  def is_descendant_of(self, ancestor: _NodePathBuilder) -> bool:  # pylint: disable=protected-access
+  def is_descendant_of(self, ancestor: NodePathBuilder) -> bool:  # pylint: disable=protected-access
     """Checks if this path is a descendant of the ancestor path."""
     if len(self._segments) <= len(ancestor._segments):
       return False
     return self._segments[: len(ancestor._segments)] == ancestor._segments
 
-  def is_direct_child_of(self, parent: _NodePathBuilder) -> bool:  # pylint: disable=protected-access
+  def is_direct_child_of(self, parent: NodePathBuilder) -> bool:  # pylint: disable=protected-access
     """Checks if this path is a direct child of the parent path."""
     if len(self._segments) != len(parent._segments) + 1:
       return False
@@ -111,13 +145,13 @@ class _NodePathBuilder:
     """Checks if an event's ``node_path`` is empty, equals self, or is in self's subtree."""
     if not node_path:
       return True
-    path = _NodePathBuilder.from_string(node_path)
+    path = NodePathBuilder.from_string(node_path)
     return path == self or path.is_descendant_of(self)
 
-  def get_direct_child(self, descendant: _NodePathBuilder) -> _NodePathBuilder:  # pylint: disable=protected-access
-    """Returns a new _NodePathBuilder for the direct child towards the descendant."""
+  def get_direct_child(self, descendant: NodePathBuilder) -> NodePathBuilder:  # pylint: disable=protected-access
+    """Returns a new NodePathBuilder for the direct child to the descendant."""
     if len(descendant._segments) <= len(self._segments):
       raise ValueError('Descendant path is not longer than self path')
     if descendant._segments[: len(self._segments)] != self._segments:
       raise ValueError('Descendant path does not start with self path')
-    return _NodePathBuilder(descendant._segments[: len(self._segments) + 1])
+    return NodePathBuilder(descendant._segments[: len(self._segments) + 1])

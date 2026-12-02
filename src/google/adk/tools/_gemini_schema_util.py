@@ -18,7 +18,6 @@ import json
 import re
 from typing import Any
 from typing import Literal
-from typing import Optional
 import urllib.parse
 
 from google.genai.types import JSONSchema
@@ -30,7 +29,7 @@ from ..utils.variant_utils import GoogleLLMVariant
 
 
 class _ExtendedJSONSchema(JSONSchema):
-  property_ordering: Optional[list[str]] = Field(
+  property_ordering: list[str] | None = Field(
       default=None,
       description="""Optional. The order of the properties. Not a standard field in open api spec. Only used to support the order of the properties.""",
   )

@@ -25,10 +25,6 @@ from pathlib import Path
 import sys
 from types import SimpleNamespace
 from typing import Any
-from typing import Dict
-from typing import List
-from typing import Optional
-from typing import Tuple
 from unittest import mock
 
 import click
@@ -38,12 +34,20 @@ from google.adk.agents.run_config import StreamingMode
 from google.adk.cli import cli_tools_click
 from google.adk.cli.deployers import DeployerFactory
 from google.adk.cli.utils import gcp_utils
+from google.adk.evaluation.base_eval_service import EvaluateConfig
+from google.adk.evaluation.base_eval_service import InferenceConfig
 from google.adk.evaluation.eval_case import EvalCase
+from google.adk.evaluation.eval_case import Invocation
+from google.adk.evaluation.eval_metrics import EvalMetricResult
+from google.adk.evaluation.eval_metrics import EvalMetricResultPerInvocation
+from google.adk.evaluation.eval_metrics import EvalStatus
+from google.adk.evaluation.eval_result import EvalCaseResult
 from google.adk.evaluation.eval_set import EvalSet
 from google.adk.evaluation.local_eval_set_results_manager import LocalEvalSetResultsManager
 from google.adk.evaluation.local_eval_sets_manager import LocalEvalSetsManager
 from google.adk.events.event import Event
 from google.genai import types
+from google.genai import types as genai_types
 from pydantic import BaseModel
 import pytest
 
@@ -86,7 +90,7 @@ def mock_get_root_agent():
 class _Recorder(BaseModel):
   """Callable that records every invocation."""
 
-  calls: List[Tuple[Tuple[Any, ...], Dict[str, Any]]] = []
+  calls: list[tuple[tuple[Any, ...], dict[str, Any]]] = []
 
   def __call__(self, *args: Any, **kwargs: Any) -> None:  # noqa: D401
     self.calls.append((args, kwargs))
@@ -554,9 +558,9 @@ def test_cli_run_service_uris(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     cli_args: list,
-    expected_session_uri: Optional[str],
-    expected_artifact_uri: Optional[str],
-    expected_memory_uri: Optional[str],
+    expected_session_uri: str | None,
+    expected_artifact_uri: str | None,
+    expected_memory_uri: str | None,
 ) -> None:
   """`adk run` should forward service URIs correctly to run_cli."""
   agent_dir = tmp_path / "agent"
@@ -1960,6 +1964,23 @@ def test_cli_eval_missing_deps_raises(
   assert MISSING_EVAL_DEPENDENCIES_MESSAGE in result.output
 
 
+def test_cli_eval_rejects_num_runs_less_than_one(tmp_path: Path) -> None:
+  agent_dir = tmp_path / "agent_num_runs_validation"
+  agent_dir.mkdir()
+  (agent_dir / "__init__.py").touch()
+  eval_file = tmp_path / "dummy.evalset.json"
+  eval_file.touch()
+
+  runner = CliRunner()
+  result = runner.invoke(
+      cli_tools_click.main,
+      ["eval", str(agent_dir), str(eval_file), "--num_runs", "0"],
+  )
+
+  assert result.exit_code != 0
+  assert "Invalid value for '--num_runs'" in result.output
+
+
 # cli web & api_server (uvicorn patched)
 @pytest.fixture()
 def _patch_uvicorn(monkeypatch: pytest.MonkeyPatch) -> _Recorder:
@@ -2127,8 +2148,8 @@ def test_cli_arms_rebinding_guard_with_the_address_it_binds(
   agents_dir = tmp_path / "agents"
   agents_dir.mkdir()
 
-  app_kwargs: Dict[str, Any] = {}
-  uvicorn_kwargs: Dict[str, Any] = {}
+  app_kwargs: dict[str, Any] = {}
+  uvicorn_kwargs: dict[str, Any] = {}
 
   def _record_get_fast_api_app(**kwargs: Any) -> object:
     app_kwargs.update(kwargs)
@@ -2400,6 +2421,872 @@ def test_cli_eval_empty_results_exits_nonzero(
       result.output,
       result.exception,
   )
+
+
+def _make_agent_with_eval_set(
+    tmp_path: Path, app_name: str, eval_set_id: str
+) -> Path:
+  """Creates an agent folder whose eval set holds a single eval case, case1."""
+  agent_path = tmp_path / app_name
+  agent_path.mkdir()
+  (agent_path / "__init__.py").touch()
+  eval_sets_manager = LocalEvalSetsManager(agents_dir=str(tmp_path))
+  eval_sets_manager.create_eval_set(app_name=app_name, eval_set_id=eval_set_id)
+  eval_sets_manager.add_eval_case(
+      app_name=app_name,
+      eval_set_id=eval_set_id,
+      eval_case=EvalCase(eval_id="case1", conversation=[]),
+  )
+  return agent_path
+
+
+def _run_result(
+    *, eval_set_id: str, score: float, repetition_index: int | None
+) -> EvalCaseResult:
+  """Returns the result of one run of case1, scored on a single invocation."""
+  metric_result = EvalMetricResult(
+      metric_name="response_match_score",
+      threshold=0.8,
+      score=score,
+      eval_status=(EvalStatus.PASSED if score >= 0.8 else EvalStatus.FAILED),
+  )
+  return EvalCaseResult(
+      eval_set_id=eval_set_id,
+      eval_id="case1",
+      final_eval_status=metric_result.eval_status,
+      overall_eval_metric_results=[metric_result],
+      eval_metric_result_per_invocation=[
+          EvalMetricResultPerInvocation(
+              actual_invocation=Invocation(
+                  user_content=genai_types.Content(
+                      parts=[genai_types.Part(text="hi")]
+                  )
+              ),
+              eval_metric_results=[metric_result],
+          )
+      ],
+      session_id=f"session_{repetition_index}",
+      repetition_index=repetition_index,
+  )
+
+
+def _fake_inference_and_scoring(
+    monkeypatch: pytest.MonkeyPatch, eval_results: list[EvalCaseResult]
+) -> list[InferenceConfig]:
+  """Fakes inference and scoring so that scoring returns `eval_results`.
+
+  Returns:
+    A list that collects the inference config of each inference request the
+    CLI makes. The eval service, not the CLI, repeats the runs.
+  """
+  inference_configs: list[InferenceConfig] = []
+
+  async def _fake_collect_inferences(inference_requests, eval_service):
+    del eval_service
+    inference_configs.extend(
+        request.inference_config for request in inference_requests
+    )
+    return []
+
+  async def _fake_collect_eval_results(
+      inference_results,
+      eval_service,
+      eval_metrics,
+      *,
+      parallelism=None,
+      multi_run_config=None,
+  ):
+    del (
+        inference_results,
+        eval_service,
+        eval_metrics,
+        parallelism,
+        multi_run_config,
+    )
+    return eval_results
+
+  monkeypatch.setattr(
+      "google.adk.cli.cli_eval._collect_inferences", _fake_collect_inferences
+  )
+  monkeypatch.setattr(
+      "google.adk.cli.cli_eval._collect_eval_results",
+      _fake_collect_eval_results,
+  )
+  return inference_configs
+
+
+@pytest.mark.unmute_click
+def test_cli_eval_with_num_runs_aggregates_per_eval_case(
+    mock_get_root_agent,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+):
+  """The runs of an eval case are judged together in the summary."""
+  eval_set_id = "test_eval_set_num_runs"
+  agent_path = _make_agent_with_eval_set(
+      tmp_path, "test_app_num_runs", eval_set_id
+  )
+  # Two runs of one case: the mean over invocations is (1.0 + 0.6) / 2 = 0.8,
+  # which meets the 0.8 threshold although the second run alone fails.
+  inference_configs = _fake_inference_and_scoring(
+      monkeypatch,
+      [
+          _run_result(eval_set_id=eval_set_id, score=1.0, repetition_index=0),
+          _run_result(eval_set_id=eval_set_id, score=0.6, repetition_index=1),
+      ],
+  )
+
+  result = CliRunner().invoke(
+      cli_tools_click.main,
+      ["eval", str(agent_path), eval_set_id, "--num_runs", "2"],
+  )
+
+  assert result.exit_code == 0
+  assert [c.num_runs for c in inference_configs] == [2]
+  assert (
+      "Each eval case was run 2 times and judged on all 2 runs."
+      in result.output
+  )
+  assert "Tests passed: 1" in result.output
+  assert "Tests failed: 0" in result.output
+  assert "case1  PASSED  PF  1/2 (50%)" in result.output
+  assert (
+      "response_match_score: 0.80 (threshold 0.80, PASSED, runs: [1.00, 0.60])"
+      in result.output
+  )
+
+
+@pytest.mark.unmute_click
+def test_cli_eval_runs_each_case_once_by_default(
+    mock_get_root_agent,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+):
+  """With no --num_runs and no multi_run_config, each case runs once."""
+  eval_set_id = "test_eval_set_default_runs"
+  agent_path = _make_agent_with_eval_set(
+      tmp_path, "test_app_default_runs", eval_set_id
+  )
+  inference_configs = _fake_inference_and_scoring(
+      monkeypatch,
+      [_run_result(eval_set_id=eval_set_id, score=1.0, repetition_index=0)],
+  )
+
+  result = CliRunner().invoke(
+      cli_tools_click.main,
+      ["eval", str(agent_path), eval_set_id, "--print_detailed_results"],
+  )
+
+  assert result.exit_code == 0
+  assert [c.num_runs for c in inference_configs] == [1]
+  assert "Each eval case was run" not in result.output
+  assert "Run: " not in result.output
+
+
+@pytest.mark.unmute_click
+def test_cli_eval_reads_num_runs_from_eval_config(
+    mock_get_root_agent,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+):
+  """Without --num_runs, multi_run_config in the eval config sets the runs."""
+  eval_set_id = "test_eval_set_config_runs"
+  agent_path = _make_agent_with_eval_set(
+      tmp_path, "test_app_config_runs", eval_set_id
+  )
+  config_path = tmp_path / "eval_config.json"
+  config_path.write_text(
+      json.dumps({
+          "criteria": {"response_match_score": 0.8},
+          "multi_run_config": {"num_runs": 3},
+      })
+  )
+  inference_configs = _fake_inference_and_scoring(
+      monkeypatch,
+      [_run_result(eval_set_id=eval_set_id, score=1.0, repetition_index=0)],
+  )
+
+  result = CliRunner().invoke(
+      cli_tools_click.main,
+      [
+          "eval",
+          str(agent_path),
+          eval_set_id,
+          "--config_file_path",
+          str(config_path),
+      ],
+  )
+
+  assert result.exit_code == 0
+  assert [c.num_runs for c in inference_configs] == [3]
+  assert "Each eval case was run 3 times" in result.output
+
+
+def test_cli_eval_runs_each_case_once_when_the_config_omits_num_runs(
+    mock_get_root_agent,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+):
+  """With rules but no num_runs, and no --num_runs, each case runs once."""
+  eval_set_id = "test_eval_set_rules_only"
+  agent_path = _make_agent_with_eval_set(
+      tmp_path, "test_app_rules_only", eval_set_id
+  )
+  config_path = tmp_path / "eval_config.json"
+  config_path.write_text(
+      json.dumps({
+          "criteria": {"response_match_score": 0.8},
+          "multi_run_config": {"cross_run_scoring": "min_over_runs"},
+      })
+  )
+  inference_configs = _fake_inference_and_scoring(
+      monkeypatch,
+      [_run_result(eval_set_id=eval_set_id, score=1.0, repetition_index=0)],
+  )
+
+  result = CliRunner().invoke(
+      cli_tools_click.main,
+      [
+          "eval",
+          str(agent_path),
+          eval_set_id,
+          "--config_file_path",
+          str(config_path),
+      ],
+  )
+
+  assert result.exit_code == 0
+  assert [c.num_runs for c in inference_configs] == [1]
+
+
+def test_cli_eval_num_runs_flag_overrides_eval_config(
+    mock_get_root_agent,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+):
+  """--num_runs takes precedence over multi_run_config in the eval config."""
+  eval_set_id = "test_eval_set_flag_runs"
+  agent_path = _make_agent_with_eval_set(
+      tmp_path, "test_app_flag_runs", eval_set_id
+  )
+  config_path = tmp_path / "eval_config.json"
+  config_path.write_text(
+      json.dumps({
+          "criteria": {"response_match_score": 0.8},
+          "multi_run_config": {"num_runs": 3},
+      })
+  )
+  inference_configs = _fake_inference_and_scoring(
+      monkeypatch,
+      [_run_result(eval_set_id=eval_set_id, score=1.0, repetition_index=0)],
+  )
+
+  result = CliRunner().invoke(
+      cli_tools_click.main,
+      [
+          "eval",
+          str(agent_path),
+          eval_set_id,
+          "--config_file_path",
+          str(config_path),
+          "--num_runs",
+          "2",
+      ],
+  )
+
+  assert result.exit_code == 0
+  assert [c.num_runs for c in inference_configs] == [2]
+
+
+def test_cli_eval_with_num_runs_in_live_mode(
+    mock_get_root_agent,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+):
+  """--num_runs also reaches the eval service when the agent runs live."""
+  eval_set_id = "test_eval_set_live_runs"
+  agent_path = _make_agent_with_eval_set(
+      tmp_path, "test_app_live_runs", eval_set_id
+  )
+  config_path = tmp_path / "eval_config.json"
+  config_path.write_text(
+      json.dumps({
+          "criteria": {"response_match_score": 0.8},
+          "live_model_config": {"timeout_seconds": 30},
+      })
+  )
+  inference_configs = _fake_inference_and_scoring(
+      monkeypatch,
+      [_run_result(eval_set_id=eval_set_id, score=1.0, repetition_index=0)],
+  )
+
+  result = CliRunner().invoke(
+      cli_tools_click.main,
+      [
+          "eval",
+          str(agent_path),
+          eval_set_id,
+          "--config_file_path",
+          str(config_path),
+          "--num_runs",
+          "2",
+      ],
+  )
+
+  assert result.exit_code == 0
+  assert [(c.use_live, c.num_runs) for c in inference_configs] == [(True, 2)]
+
+
+@pytest.mark.unmute_click
+def test_cli_eval_with_num_runs_prints_runs_after_the_case_verdict(
+    mock_get_root_agent,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+):
+  """Detailed results show a case's verdict across runs, then each run.
+
+  Setup: two runs of one case, which arrive with the second run first.
+  Assert: the verdict across both runs, with the pooled score, is printed
+    first, followed by "Run: 1 of 2" and then "Run: 2 of 2".
+  """
+  eval_set_id = "test_eval_set_num_runs_details"
+  agent_path = _make_agent_with_eval_set(
+      tmp_path, "test_app_num_runs_details", eval_set_id
+  )
+  _fake_inference_and_scoring(
+      monkeypatch,
+      [
+          _run_result(eval_set_id=eval_set_id, score=0.6, repetition_index=1),
+          _run_result(eval_set_id=eval_set_id, score=1.0, repetition_index=0),
+      ],
+  )
+
+  result = CliRunner().invoke(
+      cli_tools_click.main,
+      [
+          "eval",
+          str(agent_path),
+          eval_set_id,
+          "--num_runs",
+          "2",
+          "--print_detailed_results",
+      ],
+  )
+
+  assert result.exit_code == 0
+  verdict_at = result.output.index(
+      "Overall Eval Status across 2 runs (1 of 2 runs passed): PASSED"
+  )
+  first_run_at = result.output.index("Run: 1 of 2")
+  second_run_at = result.output.index("Run: 2 of 2")
+  assert verdict_at < first_run_at < second_run_at
+  assert (
+      "Metric: response_match_score, Method: mean_over_invocations,"
+      " Value: 0.8, Threshold: 0.8, Status: PASSED"
+      in result.output[verdict_at:first_run_at]
+  )
+
+
+@pytest.mark.unmute_click
+def test_cli_eval_judges_runs_by_the_multi_run_config(
+    mock_get_root_agent,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+):
+  """The eval config's rules for combining runs decide the case.
+
+  Setup: two runs of one case score 1.0 and 0.6, whose mean meets the 0.8
+    threshold, but a cross-run criterion asks for 80% of the runs to pass.
+  Assert: only one of the two runs passed, so the case fails.
+  """
+  eval_set_id = "test_eval_set_cross_run_criteria"
+  agent_path = _make_agent_with_eval_set(
+      tmp_path, "test_app_cross_run_criteria", eval_set_id
+  )
+  config_path = tmp_path / "eval_config.json"
+  config_path.write_text(
+      json.dumps({
+          "criteria": {"response_match_score": 0.8},
+          "multi_run_config": {
+              "num_runs": 2,
+              "cross_run_criteria": [{"method": "pass_rate", "threshold": 0.8}],
+          },
+      })
+  )
+  _fake_inference_and_scoring(
+      monkeypatch,
+      [
+          _run_result(eval_set_id=eval_set_id, score=1.0, repetition_index=0),
+          _run_result(eval_set_id=eval_set_id, score=0.6, repetition_index=1),
+      ],
+  )
+
+  result = CliRunner().invoke(
+      cli_tools_click.main,
+      [
+          "eval",
+          str(agent_path),
+          eval_set_id,
+          "--config_file_path",
+          str(config_path),
+      ],
+  )
+
+  assert result.exit_code == 1
+  assert "Tests failed: 1" in result.output
+
+
+@pytest.mark.unmute_click
+def test_cli_eval_prints_a_single_run_judged_by_cross_run_criteria(
+    mock_get_root_agent,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+):
+  """A case run once prints its verdict on its cross-run criteria."""
+  eval_set_id = "test_eval_set_single_run_criteria"
+  agent_path = _make_agent_with_eval_set(
+      tmp_path, "test_app_single_run_criteria", eval_set_id
+  )
+  config_path = tmp_path / "eval_config.json"
+  config_path.write_text(
+      json.dumps({
+          "criteria": {"response_match_score": 0.8},
+          "multi_run_config": {
+              "cross_run_criteria": [{"method": "pass_rate", "threshold": 0.8}]
+          },
+      })
+  )
+  _fake_inference_and_scoring(
+      monkeypatch,
+      [_run_result(eval_set_id=eval_set_id, score=1.0, repetition_index=0)],
+  )
+
+  result = CliRunner().invoke(
+      cli_tools_click.main,
+      [
+          "eval",
+          str(agent_path),
+          eval_set_id,
+          "--config_file_path",
+          str(config_path),
+          "--print_detailed_results",
+      ],
+  )
+
+  assert result.exit_code == 0
+  assert (
+      "Overall Eval Status across 1 run (1 of 1 runs passed): PASSED"
+      in result.output
+  )
+  assert (
+      "Cross-run criterion: pass_rate, Value: 1.0, Threshold: 0.8,"
+      " Status: PASSED"
+      in result.output
+  )
+
+
+def test_cli_eval_fails_before_inference_when_a_custom_method_cannot_load(
+    mock_get_root_agent,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+):
+  """A custom method that cannot be imported stops the eval first.
+
+  Setup: the eval config declares a custom method whose module does not exist.
+  Assert: the command fails with an error that names the method, and no
+    inference was requested.
+  """
+  eval_set_id = "test_eval_set_bad_custom_method"
+  agent_path = _make_agent_with_eval_set(
+      tmp_path, "test_app_bad_custom_method", eval_set_id
+  )
+  config_path = tmp_path / "eval_config.json"
+  config_path.write_text(
+      json.dumps({
+          "criteria": {"response_match_score": 0.8},
+          "multi_run_config": {
+              "num_runs": 2,
+              "custom_methods": {
+                  "median_of_runs": {
+                      "code_config": {
+                          "name": "no_such_module_for_adk_tests.median_of_runs"
+                      },
+                      "uses_scores": True,
+                  }
+              },
+              "cross_run_scoring": "median_of_runs",
+          },
+      })
+  )
+  inference_configs = _fake_inference_and_scoring(monkeypatch, [])
+
+  result = CliRunner().invoke(
+      cli_tools_click.main,
+      [
+          "eval",
+          str(agent_path),
+          eval_set_id,
+          "--config_file_path",
+          str(config_path),
+      ],
+  )
+
+  assert result.exit_code != 0
+  assert "Could not import custom method 'median_of_runs'" in result.output
+  assert not inference_configs
+
+
+def _fake_eval_service_configs(
+    monkeypatch: pytest.MonkeyPatch, eval_results: list[EvalCaseResult]
+) -> tuple[list[InferenceConfig], list[EvaluateConfig]]:
+  """Records the configs `LocalEvalService` receives for each phase."""
+  inference_configs: list[InferenceConfig] = []
+  evaluate_configs: list[EvaluateConfig] = []
+
+  async def _fake_perform_inference(self, inference_request):
+    del self
+    inference_configs.append(inference_request.inference_config)
+    return
+    yield  # pragma: no cover
+
+  async def _fake_evaluate(self, evaluate_request):
+    del self
+    evaluate_configs.append(evaluate_request.evaluate_config)
+    for eval_result in eval_results:
+      yield eval_result
+
+  monkeypatch.setattr(
+      "google.adk.evaluation.local_eval_service.LocalEvalService"
+      ".perform_inference",
+      _fake_perform_inference,
+  )
+  monkeypatch.setattr(
+      "google.adk.evaluation.local_eval_service.LocalEvalService.evaluate",
+      _fake_evaluate,
+  )
+  return inference_configs, evaluate_configs
+
+
+def test_cli_eval_reads_parallelism_from_eval_config(
+    mock_get_root_agent,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+):
+  """`parallelism` in the eval config reaches both inference and scoring."""
+  eval_set_id = "test_eval_set_config_parallelism"
+  agent_path = _make_agent_with_eval_set(
+      tmp_path, "test_app_config_parallelism", eval_set_id
+  )
+  config_path = tmp_path / "eval_config.json"
+  config_path.write_text(
+      json.dumps({
+          "criteria": {"response_match_score": 0.8},
+          "parallelism": 8,
+      })
+  )
+  inference_configs, evaluate_configs = _fake_eval_service_configs(
+      monkeypatch,
+      [_run_result(eval_set_id=eval_set_id, score=1.0, repetition_index=0)],
+  )
+
+  result = CliRunner().invoke(
+      cli_tools_click.main,
+      [
+          "eval",
+          str(agent_path),
+          eval_set_id,
+          "--config_file_path",
+          str(config_path),
+      ],
+  )
+
+  assert result.exit_code == 0
+  assert [c.parallelism for c in inference_configs] == [8]
+  assert [c.parallelism for c in evaluate_configs] == [8]
+
+
+def test_cli_eval_parallelism_flag_overrides_eval_config(
+    mock_get_root_agent,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+):
+  """`--parallelism` takes precedence over `parallelism` in the eval config."""
+  eval_set_id = "test_eval_set_flag_parallelism"
+  agent_path = _make_agent_with_eval_set(
+      tmp_path, "test_app_flag_parallelism", eval_set_id
+  )
+  config_path = tmp_path / "eval_config.json"
+  config_path.write_text(
+      json.dumps({
+          "criteria": {"response_match_score": 0.8},
+          "parallelism": 8,
+      })
+  )
+  inference_configs, evaluate_configs = _fake_eval_service_configs(
+      monkeypatch,
+      [_run_result(eval_set_id=eval_set_id, score=1.0, repetition_index=0)],
+  )
+
+  result = CliRunner().invoke(
+      cli_tools_click.main,
+      [
+          "eval",
+          str(agent_path),
+          eval_set_id,
+          "--config_file_path",
+          str(config_path),
+          "--parallelism",
+          "2",
+      ],
+  )
+
+  assert result.exit_code == 0
+  assert [c.parallelism for c in inference_configs] == [2]
+  assert [c.parallelism for c in evaluate_configs] == [2]
+
+
+def test_cli_eval_with_parallelism_in_live_mode(
+    mock_get_root_agent,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+):
+  """`--parallelism` also reaches the eval service when the agent runs live."""
+  eval_set_id = "test_eval_set_live_parallelism"
+  agent_path = _make_agent_with_eval_set(
+      tmp_path, "test_app_live_parallelism", eval_set_id
+  )
+  config_path = tmp_path / "eval_config.json"
+  config_path.write_text(
+      json.dumps({
+          "criteria": {"response_match_score": 0.8},
+          "live_model_config": {"timeout_seconds": 30},
+      })
+  )
+  inference_configs, evaluate_configs = _fake_eval_service_configs(
+      monkeypatch,
+      [_run_result(eval_set_id=eval_set_id, score=1.0, repetition_index=0)],
+  )
+
+  result = CliRunner().invoke(
+      cli_tools_click.main,
+      [
+          "eval",
+          str(agent_path),
+          eval_set_id,
+          "--config_file_path",
+          str(config_path),
+          "--parallelism",
+          "6",
+      ],
+  )
+
+  assert result.exit_code == 0
+  assert [(c.use_live, c.parallelism) for c in inference_configs] == [(True, 6)]
+  assert [c.parallelism for c in evaluate_configs] == [6]
+
+
+@pytest.mark.parametrize("parallelism", ["0", "-1"])
+def test_cli_eval_rejects_parallelism_below_one(
+    parallelism: str,
+    tmp_path: Path,
+):
+  """`--parallelism` below 1 is rejected by Click before running."""
+  agent_path = tmp_path / "test_app_invalid_parallelism"
+  agent_path.mkdir()
+  (agent_path / "__init__.py").touch()
+
+  result = CliRunner().invoke(
+      cli_tools_click.main,
+      ["eval", str(agent_path), "some_eval_set", "--parallelism", parallelism],
+  )
+
+  assert result.exit_code != 0
+  assert "Invalid value for '--parallelism'" in result.output
+
+
+def test_cli_eval_fails_before_inference_when_k_exceeds_the_num_runs_flag(
+    mock_get_root_agent,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+):
+  """A pass@k criterion's k is checked against the runs that --num_runs sets.
+
+  Setup: the eval config sets no num_runs and asks for pass^4, and
+    `--num_runs 2` runs each case twice.
+  Assert: the command fails with a usage error naming the criterion, and no
+    inference was requested.
+  """
+  eval_set_id = "test_eval_set_k_above_flag"
+  agent_path = _make_agent_with_eval_set(
+      tmp_path, "test_app_k_above_flag", eval_set_id
+  )
+  config_path = tmp_path / "eval_config.json"
+  config_path.write_text(
+      json.dumps({
+          "criteria": {"response_match_score": 0.8},
+          "multi_run_config": {
+              "cross_run_criteria": [{"method": "pass_hat_k", "k": 4}]
+          },
+      })
+  )
+  inference_configs = _fake_inference_and_scoring(monkeypatch, [])
+
+  result = CliRunner().invoke(
+      cli_tools_click.main,
+      [
+          "eval",
+          str(agent_path),
+          eval_set_id,
+          "--config_file_path",
+          str(config_path),
+          "--num_runs",
+          "2",
+      ],
+  )
+
+  assert result.exit_code != 0
+  assert "cross_run_criteria[0]: k=4 is more than the 2 run" in result.output
+  assert not inference_configs
+
+
+def test_cli_eval_accepts_k_within_a_num_runs_flag_above_the_config(
+    mock_get_root_agent,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+):
+  """--num_runs can raise the runs above the config's, which k then fits."""
+  eval_set_id = "test_eval_set_k_within_flag"
+  agent_path = _make_agent_with_eval_set(
+      tmp_path, "test_app_k_within_flag", eval_set_id
+  )
+  config_path = tmp_path / "eval_config.json"
+  config_path.write_text(
+      json.dumps({
+          "criteria": {"response_match_score": 0.8},
+          "multi_run_config": {
+              "num_runs": 2,
+              "cross_run_criteria": [{"method": "pass_hat_k", "k": 4}],
+          },
+      })
+  )
+  inference_configs = _fake_inference_and_scoring(
+      monkeypatch,
+      [_run_result(eval_set_id=eval_set_id, score=1.0, repetition_index=0)],
+  )
+
+  result = CliRunner().invoke(
+      cli_tools_click.main,
+      [
+          "eval",
+          str(agent_path),
+          eval_set_id,
+          "--config_file_path",
+          str(config_path),
+          "--num_runs",
+          "5",
+      ],
+  )
+
+  assert result.exit_code == 0
+  assert [c.num_runs for c in inference_configs] == [5]
+
+
+@pytest.mark.unmute_click
+def test_cli_eval_summary_prints_each_cross_run_criterion_mean(
+    mock_get_root_agent,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+):
+  """The summary averages each cross-run criterion over the eval cases.
+
+  Setup: two cases run twice. case1 passes both runs; case2 passes one. The
+    config counts passing runs with `pass_rate` and reports `pass^2`.
+  Assert: under the pass/fail counts, each criterion's mean over the two
+    cases is printed, in config order: pass_rate 0.75, then pass^2 0.5.
+  """
+  eval_set_id = "test_eval_set_criterion_means"
+  agent_path = _make_agent_with_eval_set(
+      tmp_path, "test_app_criterion_means", eval_set_id
+  )
+  config_path = tmp_path / "eval_config.json"
+  config_path.write_text(
+      json.dumps({
+          "criteria": {"response_match_score": 0.8},
+          "multi_run_config": {
+              "num_runs": 2,
+              "cross_run_criteria": [
+                  {"method": "pass_rate", "threshold": 0.5},
+                  {"method": "pass_hat_k", "k": 2},
+              ],
+          },
+      })
+  )
+  case1 = [
+      _run_result(eval_set_id=eval_set_id, score=1.0, repetition_index=0),
+      _run_result(eval_set_id=eval_set_id, score=1.0, repetition_index=1),
+  ]
+  case2 = [
+      _run_result(eval_set_id=eval_set_id, score=1.0, repetition_index=0),
+      _run_result(eval_set_id=eval_set_id, score=0.6, repetition_index=1),
+  ]
+  _fake_inference_and_scoring(
+      monkeypatch,
+      case1 + [run.model_copy(update={"eval_id": "case2"}) for run in case2],
+  )
+
+  result = CliRunner().invoke(
+      cli_tools_click.main,
+      [
+          "eval",
+          str(agent_path),
+          eval_set_id,
+          "--config_file_path",
+          str(config_path),
+      ],
+  )
+
+  assert result.exit_code == 0
+  mean_block = (
+      f"{eval_set_id}:\n"
+      "  Tests passed: 2\n"
+      "  Tests failed: 0\n"
+      "  pass_rate: 0.75 (mean over 2 cases)\n"
+      "  pass^2: 0.50 (mean over 2 cases)\n"
+  )
+  assert mean_block in result.output
+  assert result.output.index(mean_block) < result.output.index("pass^2=1.00")
+  assert "pass^2=0.00" in result.output
+
+
+@pytest.mark.unmute_click
+def test_cli_eval_summary_has_no_criterion_lines_without_criteria(
+    mock_get_root_agent,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+):
+  """Without cross-run criteria the summary prints only the pass/fail counts."""
+  eval_set_id = "test_eval_set_no_criteria"
+  agent_path = _make_agent_with_eval_set(
+      tmp_path, "test_app_no_criteria", eval_set_id
+  )
+  _fake_inference_and_scoring(
+      monkeypatch,
+      [
+          _run_result(eval_set_id=eval_set_id, score=1.0, repetition_index=0),
+          _run_result(eval_set_id=eval_set_id, score=0.6, repetition_index=1),
+      ],
+  )
+
+  result = CliRunner().invoke(
+      cli_tools_click.main,
+      ["eval", str(agent_path), eval_set_id, "--num_runs", "2"],
+  )
+
+  assert result.exit_code == 0
+  assert (
+      f"{eval_set_id}:\n  Tests passed: 1\n  Tests failed: 0\n" in result.output
+  )
+  assert "mean over" not in result.output
 
 
 def test_cli_create_eval_set(tmp_path: Path):
@@ -3119,7 +4006,7 @@ def test_helpful_command_format_missing_arg_error_requires_param() -> None:
 # adk_services_options
 def _services_command(*, default_use_local_storage: bool = True):
   """Builds a throwaway command wired up with adk_services_options."""
-  captured: Dict[str, Any] = {}
+  captured: dict[str, Any] = {}
 
   @click.command()
   @cli_tools_click.adk_services_options(
@@ -3204,7 +4091,7 @@ def test_adk_services_options_honours_default_use_local_storage_false() -> None:
 # fast_api_common_options
 def _fast_api_command():
   """Builds a throwaway command wired up with fast_api_common_options."""
-  captured: Dict[str, Any] = {}
+  captured: dict[str, Any] = {}
 
   @click.command()
   @cli_tools_click.fast_api_common_options()
@@ -3350,6 +4237,28 @@ def test_fast_api_common_options_rejects_missing_avatar_config_file(
   assert "missing_avatar.json" in result.output
 
 
+@pytest.mark.parametrize(
+    "contents",
+    [b'{"avatarName":"\xff"}', '{"avatarName":"Kai"}'.encode("utf-16")],
+    ids=["invalid-utf8", "utf16"],
+)
+def test_fast_api_common_options_rejects_non_utf8_avatar_config_file(
+    tmp_path: Path, contents: bytes
+) -> None:
+  """Non-UTF-8 avatar files produce a usage error before server startup."""
+  command, captured = _fast_api_command()
+  config_path = tmp_path / "avatar.json"
+  config_path.write_bytes(contents)
+
+  result = CliRunner().invoke(command, ["--avatar_config", str(config_path)])
+
+  assert result.exit_code == 2
+  assert "--avatar_config" in result.output
+  assert "could not read avatar configuration file" in result.output
+  assert "avatar.json" in result.output
+  assert captured == {}
+
+
 def test_fast_api_common_options_parses_max_llm_calls() -> None:
   """The common server option parses an explicit per-run LLM call limit."""
   command, captured = _fast_api_command()
@@ -3364,7 +4273,7 @@ def test_fast_api_common_options_parses_max_llm_calls() -> None:
 @pytest.fixture
 def fake_pytest_run(monkeypatch: pytest.MonkeyPatch):
   """Captures the argv that `adk test` hands to its pytest subprocess."""
-  runs: List[List[str]] = []
+  runs: list[list[str]] = []
   returncode = {"value": 0}
 
   def _fake_run(cmd, *args: Any, **kwargs: Any):
@@ -3423,7 +4332,7 @@ def test_cli_test_rebuild_skips_the_pytest_subprocess(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fake_pytest_run
 ) -> None:
   """--rebuild regenerates the fixtures and stops; it does not run tests."""
-  rebuilt: List[str] = []
+  rebuilt: list[str] = []
   monkeypatch.setattr(
       "google.adk.cli.agent_test_runner.rebuild_tests", rebuilt.append
   )
@@ -3459,7 +4368,7 @@ def test_cli_test_rejects_args_between_folder_and_double_dash(
 @pytest.fixture
 def fake_conformance_record(monkeypatch: pytest.MonkeyPatch):
   """Captures the (paths, streaming_mode) the record command dispatches."""
-  calls: List[Tuple[Any, Any]] = []
+  calls: list[tuple[Any, Any]] = []
 
   async def _fake_record(paths, streaming_mode):
     calls.append((paths, streaming_mode))
@@ -3474,7 +4383,7 @@ def fake_conformance_record(monkeypatch: pytest.MonkeyPatch):
 @pytest.fixture
 def fake_conformance_test(monkeypatch: pytest.MonkeyPatch):
   """Captures the kwargs the conformance test command dispatches."""
-  calls: List[Dict[str, Any]] = []
+  calls: list[dict[str, Any]] = []
 
   async def _fake_test(**kwargs: Any):
     calls.append(kwargs)
@@ -3887,7 +4796,7 @@ def test_cli_migrate_session_defaults_to_safe_unpickling(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
   """Unsafe pickle loading must be opt-in, never the default."""
-  seen: List[bool] = []
+  seen: list[bool] = []
 
   def fake_upgrade(
       source_db_url: str,

@@ -18,10 +18,7 @@ import json
 import re
 from typing import Any
 from typing import cast
-from typing import Dict
 
-from google.adk.features import experimental
-from google.adk.features import FeatureName
 from google.adk.models.llm_request import LlmRequest
 from google.adk.models.registry import LLMRegistry
 from google.adk.tools.base_tool import BaseTool
@@ -91,7 +88,6 @@ def _find_value_by_key(data: object, target_key: str) -> object | None:
   return None
 
 
-@experimental(FeatureName.ENVIRONMENT_SIMULATION)
 class ToolSpecMockStrategy(MockStrategy):
   """Mocks a tool response based on the tool's specification."""
 
@@ -107,13 +103,13 @@ class ToolSpecMockStrategy(MockStrategy):
   async def mock(
       self,
       tool: BaseTool,
-      args: Dict[str, Any],
+      args: dict[str, Any],
       tool_context: Any,
       tool_connection_map: ToolConnectionMap | None,
-      state_store: Dict[str, Any],
+      state_store: dict[str, Any],
       environment_data: str | None = None,
       tracing: str | None = None,
-  ) -> Dict[str, Any]:
+  ) -> dict[str, Any]:
     declaration = tool._get_declaration()
     if not declaration:
       return {

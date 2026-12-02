@@ -21,7 +21,6 @@ from collections.abc import Sequence
 import logging
 from typing import cast
 from typing import Generic
-from typing import Optional
 from typing import TypeVar
 
 from google.genai import types as genai_types
@@ -33,7 +32,6 @@ from ..models.llm_request import LlmRequest
 from ..models.llm_response import LlmResponse
 from ..models.registry import LLMRegistry
 from ..utils.context_utils import Aclosing
-from ..utils.feature_decorator import experimental
 from ._retry_options_utils import add_default_retry_options_if_not_present
 from .common import EvalBaseModel
 from .eval_case import ConversationScenario
@@ -55,8 +53,8 @@ logger = logging.getLogger("google_adk." + __name__)
 
 
 class AutoRaterScore(EvalBaseModel):
-  score: Optional[float] = None
-  rubric_scores: Optional[list[RubricScore]] = None
+  score: float | None = None
+  rubric_scores: list[RubricScore] | None = None
 
 
 # RubricsBasedCriterion is a sibling of LlmAsAJudgeCriterion, not a subclass,
@@ -67,7 +65,6 @@ _CriterionT = TypeVar(
 )
 
 
-@experimental
 class LlmAsJudge(Evaluator, Generic[_CriterionT]):
   """Evaluator based on a LLM.
 
@@ -116,7 +113,7 @@ class LlmAsJudge(Evaluator, Generic[_CriterionT]):
 
   @abstractmethod
   def format_auto_rater_prompt(
-      self, actual: Invocation, expected: Optional[Invocation]
+      self, actual: Invocation, expected: Invocation | None
   ) -> str:
     """Formats the auto-rater prompt to evaluate the given invocation."""
 
@@ -140,11 +137,36 @@ class LlmAsJudge(Evaluator, Generic[_CriterionT]):
   ) -> EvaluationResult:
     """Aggregates the per invocation results to get the overall score."""
 
+  def _convert_auto_rater_response_to_score_for_invocation(
+      self,
+      auto_rater_response: LlmResponse,
+      *,
+      actual: Invocation,
+      expected: Invocation | None,
+  ) -> AutoRaterScore:
+    """Returns the score in a judge response to the prompt for an invocation.
+
+    `evaluate_invocations` formats the prompts of all invocations before any
+    judge response arrives. A subclass that keeps per-invocation state while
+    formatting a prompt overrides this method to restore that state before the
+    response is parsed.
+
+    Args:
+      auto_rater_response: The judge response to parse.
+      actual: The actual invocation the prompt was formatted for.
+      expected: The expected invocation the prompt was formatted for, if any.
+
+    Returns:
+      The score parsed from the response.
+    """
+    del actual, expected  # Parsing needs only the response by default.
+    return self.convert_auto_rater_response_to_score(auto_rater_response)
+
   async def _evaluate_single_sample(
       self,
       llm_request: LlmRequest,
       actual: Invocation,
-      expected: Optional[Invocation],
+      expected: Invocation | None,
   ) -> PerInvocationResult:
     """Evaluates a single sample for an invocation.
 
@@ -161,8 +183,10 @@ class LlmAsJudge(Evaluator, Generic[_CriterionT]):
     ) as agen:
       async for llm_response in agen:
         # Non-streaming call, so there is only one response content.
-        auto_rater_score = self.convert_auto_rater_response_to_score(
-            llm_response
+        auto_rater_score = (
+            self._convert_auto_rater_response_to_score_for_invocation(
+                llm_response, actual=actual, expected=expected
+            )
         )
         return PerInvocationResult(
             actual_invocation=actual,
@@ -182,8 +206,8 @@ class LlmAsJudge(Evaluator, Generic[_CriterionT]):
   async def evaluate_invocations(
       self,
       actual_invocations: list[Invocation],
-      expected_invocations: Optional[list[Invocation]] = None,
-      conversation_scenario: Optional[ConversationScenario] = None,
+      expected_invocations: list[Invocation] | None = None,
+      conversation_scenario: ConversationScenario | None = None,
   ) -> EvaluationResult:
     if self._expected_invocations_required and expected_invocations is None:
       raise ValueError("expected_invocations is needed by this metric.")
@@ -194,7 +218,7 @@ class LlmAsJudge(Evaluator, Generic[_CriterionT]):
     # supplied, we provide a list of None.
     # Sequence rather than list: it is covariant, so the supplied
     # list[Invocation] is accepted without copying it.
-    resolved_expected: Sequence[Optional[Invocation]] = (
+    resolved_expected: Sequence[Invocation | None] = (
         [None] * len(actual_invocations)
         if expected_invocations is None
         else expected_invocations
@@ -209,7 +233,7 @@ class LlmAsJudge(Evaluator, Generic[_CriterionT]):
     async def _evaluate_single_sample_with_sem(
         llm_request: LlmRequest,
         actual: Invocation,
-        expected: Optional[Invocation],
+        expected: Invocation | None,
     ) -> PerInvocationResult:
       async with semaphore:
         return await self._evaluate_single_sample(llm_request, actual, expected)

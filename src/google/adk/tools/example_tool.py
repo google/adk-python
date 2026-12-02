@@ -15,7 +15,6 @@
 from __future__ import annotations
 
 from typing import TYPE_CHECKING
-from typing import Union
 
 from pydantic import TypeAdapter
 from typing_extensions import override
@@ -42,7 +41,7 @@ class ExampleTool(BaseTool):
     examples: The examples to add to the LLM request.
   """
 
-  def __init__(self, examples: Union[list[Example], BaseExampleProvider]):
+  def __init__(self, examples: list[Example] | BaseExampleProvider):
     # Name and description are not used because this tool only changes
     # llm_request.
     super().__init__(name='example_tool', description='example tool')
@@ -101,6 +100,6 @@ class ExampleTool(BaseTool):
 
 
 class ExampleToolConfig(BaseToolConfig):
-  examples: Union[list[Example], str]
+  examples: list[Example] | str
   """The examples to add to the LLM request. User can either provide a list of
   examples or a fully-qualified name to a BaseExampleProvider object in code."""

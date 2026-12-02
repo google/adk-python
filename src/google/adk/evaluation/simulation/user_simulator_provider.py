@@ -15,10 +15,8 @@
 from __future__ import annotations
 
 from typing import cast
-from typing import Optional
 from typing import Protocol
 
-from ...utils.feature_decorator import experimental
 from ..conversation_scenarios import ConversationScenario
 from ..eval_case import EvalCase
 from ._llm_audio_user_simulator import _LlmAudioUserSimulator
@@ -60,7 +58,6 @@ class _ScenarioUserSimulatorFactory(Protocol):
     """Creates a scenario-driven simulator from registered configuration."""
 
 
-@experimental
 class UserSimulatorProvider:
   """Provides a UserSimulator instance per EvalCase, mixing configuration data
 
@@ -76,7 +73,7 @@ class UserSimulatorProvider:
 
   def __init__(
       self,
-      user_simulator_config: Optional[BaseUserSimulatorConfig] = None,
+      user_simulator_config: BaseUserSimulatorConfig | None = None,
   ):
     if user_simulator_config is None:
       # No config supplied: fall back to the legacy default subclass so that

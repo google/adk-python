@@ -21,7 +21,6 @@ import inspect
 import logging
 from typing import Any
 from typing import Callable
-from typing import List
 
 from google.adk.agents.readonly_context import ReadonlyContext
 from google.auth.credentials import Credentials
@@ -30,8 +29,6 @@ from typing_extensions import override
 
 from . import metadata_tool
 from . import query_tool
-from ...features import experimental
-from ...features import FeatureName
 from ...tools.base_tool import BaseTool
 from ...tools.base_toolset import BaseToolset
 from ...tools.base_toolset import ToolPredicate
@@ -290,7 +287,6 @@ class BigtableParameterizedViewTool(GoogleTool):
 DEFAULT_BIGTABLE_TOOL_NAME_PREFIX = "bigtable"
 
 
-@experimental(FeatureName.BIGTABLE_TOOLSET)
 class BigtableToolset(BaseToolset):
   """Bigtable Toolset contains tools for interacting with Bigtable data and metadata.
 
@@ -395,7 +391,7 @@ class BigtableToolset(BaseToolset):
   @override
   async def get_tools(
       self, readonly_context: ReadonlyContext | None = None
-  ) -> List[BaseTool]:
+  ) -> list[BaseTool]:
     """Get tools from the toolset."""
     tool_functions: tuple[Callable[..., Any], ...] = (
         metadata_tool.list_instances,

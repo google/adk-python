@@ -30,8 +30,6 @@ from typing import cast
 from typing import Literal
 from typing import TYPE_CHECKING
 
-from ...features import experimental
-from ...features import FeatureName
 from ...tools.computer_use.base_computer import BaseComputer
 from ...tools.computer_use.base_computer import ComputerEnvironment
 from ...tools.computer_use.base_computer import ComputerState
@@ -79,7 +77,6 @@ def _get_bound_resources() -> dict[str, str]:
   return resources
 
 
-@experimental(FeatureName.COMPUTER_USE)
 class AgentEngineSandboxComputer(BaseComputer):
   """Computer implementation using Vertex AI Agent Engine Sandbox.
 
@@ -120,7 +117,7 @@ class AgentEngineSandboxComputer(BaseComputer):
       sandbox_snapshot_name: str | None = None,
       sandbox_ttl_seconds: int = 3600,
       search_engine_url: str = "https://www.google.com",
-      vertexai_client: "agentplatform.Client | None" = None,
+      vertexai_client: agentplatform.Client | None = None,
   ):
     """Initialize the sandbox computer.
 
@@ -198,7 +195,7 @@ class AgentEngineSandboxComputer(BaseComputer):
     self._access_token: str | None = None
     self._token_expiry: float = 0.0
 
-  async def prepare(self, tool_context: "ToolContext") -> None:
+  async def prepare(self, tool_context: ToolContext) -> None:
     """Bind the sandbox resources of the invocation's session."""
     session = tool_context.session
     key = (session.app_name, session.user_id, session.id)
@@ -208,7 +205,7 @@ class AgentEngineSandboxComputer(BaseComputer):
         self._resources_by_session.popitem(last=False)
     _bound_resources.set(self._resources_by_session[key])
 
-  def _get_client(self) -> "agentplatform.Client":
+  def _get_client(self) -> agentplatform.Client:
     """Get or create the Agent Platform client."""
     if self._client is None:
       from ...dependencies._agentplatform import agentplatform

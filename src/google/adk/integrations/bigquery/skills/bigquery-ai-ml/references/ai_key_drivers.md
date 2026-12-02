@@ -23,52 +23,15 @@ FROM
 
 ### Input Arguments
 
-| Argument                  | Requirement  | Type            | Description                |
-| :------------------------ | :----------- | :-------------- | :------------------------- |
-| **`input_data`**          | **Required** |                 | The source table or        |
-:                           :              :                 : subquery containing the    :
-:                           :              :                 : data to analyze.           :
-| **`metric_col`**          | **Required** | `STRING`        | Metric column name. Must   |
-:                           :              :                 : be of type\: INT64,        :
-:                           :              :                 : NUMERIC, BIGNUMERIC, or    :
-:                           :              :                 : FLOAT64.                   :
-| **`interest_label_col`**  | **Required** | `STRING`        | Boolean column name:       |
-:                           :              :                 : `TRUE` for interest group, :
-:                           :              :                 : `FALSE` for reference      :
-:                           :              :                 : group.                     :
-| **`dimension_cols`**      | **Required** | `ARRAY<STRING>` | 1-12 dimension columns     |
-:                           :              :                 : (INT64, BOOL, STRING);     :
-:                           :              :                 : cannot be `metric_col` or  :
-:                           :              :                 : `interest_label_col`.      :
-| **`min_apriori_support`** | Optional     | `FLOAT64`       | Minimum apriori support    |
-:                           :              :                 : threshold [0, 1] for       :
-:                           :              :                 : output segments. Default\: :
-:                           :              :                 : 0.1. Cannot be used with   :
-:                           :              :                 : `top_k`.                   :
-| **`top_k`**               | Optional     | `INT64`         | Return top k insights [1,  |
-:                           :              :                 : 1M] by apriori support. If :
-:                           :              :                 : unset, uses                :
-:                           :              :                 : `min_apriori_support=0.1`. :
-:                           :              :                 : Cannot be used with        :
-:                           :              :                 : `min_apriori_support`.     :
-| **`enable_pruning`**      | Optional     | `BOOL`          | If `TRUE` (default),       |
-:                           :              :                 : redundant insights are     :
-:                           :              :                 : pruned. If `FALSE`, all    :
-:                           :              :                 : insights meeting           :
-:                           :              :                 : thresholds are returned.   :
-:                           :              :                 : Two segments are redundant :
-:                           :              :                 : if two conditions are      :
-:                           :              :                 : met\: 1) their metric      :
-:                           :              :                 : values are equal 2) The    :
-:                           :              :                 : dimensions and             :
-:                           :              :                 : corresponding values of    :
-:                           :              :                 : one row are a subset of    :
-:                           :              :                 : the dimensions and         :
-:                           :              :                 : corresponding values of    :
-:                           :              :                 : the other. In this case,   :
-:                           :              :                 : the row with more          :
-:                           :              :                 : dimensions (the more       :
-:                           :              :                 : descriptive row) is kept.  :
+Argument                  | Requirement  | Type            | Description
+:------------------------ | :----------- | :-------------- | :----------
+**`input_data`**          | **Required** |                 | The source table or subquery containing the data to analyze.
+**`metric_col`**          | **Required** | `STRING`        | Metric column name. Must be of type: INT64, NUMERIC, BIGNUMERIC, or FLOAT64. The values in the metric column that you use in the `metric_col` option must be non-negative, unless you specify 0 for the `min_apriori_support` value.
+**`interest_label_col`**  | **Required** | `STRING`        | Boolean column name: `TRUE` for interest group, `FALSE` for reference group.
+**`dimension_cols`**      | **Required** | `ARRAY<STRING>` | 1-12 dimension columns (INT64, BOOL, STRING); cannot be `metric_col` or `interest_label_col`.
+**`min_apriori_support`** | Optional     | `FLOAT64`       | Minimum apriori support threshold [0, 1] for output segments. Default: 0.1. Cannot be used with `top_k`.
+**`top_k`**               | Optional     | `INT64`         | Return top k insights [1, 1M] by apriori support. If unset, uses `min_apriori_support=0.1`. Cannot be used with `min_apriori_support`.
+**`enable_pruning`**      | Optional     | `BOOL`          | If `TRUE` (default), redundant insights are pruned. If `FALSE`, all insights meeting thresholds are returned. Two segments are redundant if two conditions are met: 1) their metric values are equal 2) The dimensions and corresponding values of one row are a subset of the dimensions and corresponding values of the other. In this case, the row with more dimensions (the more descriptive row) is kept.
 
 ### Output Schema
 

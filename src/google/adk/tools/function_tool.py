@@ -14,6 +14,7 @@
 
 from __future__ import annotations
 
+from enum import Enum
 import functools
 import inspect
 import logging
@@ -23,9 +24,7 @@ from typing import Any
 from typing import Callable
 from typing import cast
 from typing import Iterable
-from typing import Optional
 from typing import TYPE_CHECKING
-from typing import Union
 
 from google.genai import types
 import pydantic
@@ -38,9 +37,9 @@ from ..utils import _schema_utils
 from ..utils._callable_utils import CallableSpec
 from ..utils._callable_utils import unwrap_callable
 # Re-exported for callers importing from `function_tool`.
-from ..utils._sync_runner import _invoke_callable
 from ..utils._sync_runner import _use_sync_callable_context
-from ..utils._sync_runner import _use_sync_callable_runner  # noqa: F401
+from ..utils._sync_runner import invoke_callable as _invoke_callable
+from ..utils._sync_runner import use_sync_callable_runner as _use_sync_callable_runner  # noqa: F401
 from ..utils.variant_utils import GoogleLLMVariant
 from ._automatic_function_calling_util import build_function_declaration
 from .base_tool import BaseTool
@@ -50,6 +49,22 @@ if TYPE_CHECKING:
   from ..workflow._function_node import FunctionNode
 
 logger = logging.getLogger("google_adk." + __name__)
+
+
+def _enum_members_to_values(args: dict[str, Any]) -> dict[str, Any]:
+  """Returns args with each Enum member, alone or in a list, as its value."""
+
+  def to_value(value: Any) -> Any:
+    return value.value if isinstance(value, Enum) else value
+
+  return {
+      name: (
+          [to_value(item) for item in value]
+          if isinstance(value, list)
+          else to_value(value)
+      )
+      for name, value in args.items()
+  }
 
 
 @functools.lru_cache(maxsize=1024)
@@ -168,7 +183,7 @@ class FunctionTool(BaseTool):
       self,
       func: Callable[..., Any],
       *,
-      require_confirmation: Union[bool, Callable[..., bool]] = False,
+      require_confirmation: bool | Callable[..., bool] = False,
   ):
     """Initializes the FunctionTool. Extracts metadata from a callable object.
 
@@ -177,7 +192,8 @@ class FunctionTool(BaseTool):
       require_confirmation: Whether this tool requires confirmation. A boolean or
         a callable that takes the function's arguments and returns a boolean. If
         the callable returns True, the tool will require confirmation from the
-        user.
+        user. The callable gets Enum arguments as the values the model sent,
+        not as members, unless FUNCTION_TOOL_ARG_VALIDATION is on.
     """
     self._spec = CallableSpec(func)
     name = _function_tool_declarations.get_callable_name(func)
@@ -212,7 +228,7 @@ class FunctionTool(BaseTool):
     return cached[1]
 
   @override
-  def _get_declaration(self) -> Optional[types.FunctionDeclaration]:
+  def _get_declaration(self) -> types.FunctionDeclaration | None:
     if self.func is None:
       return None
     # `ignore_params` drops the function context and input_stream (for streaming
@@ -261,7 +277,9 @@ class FunctionTool(BaseTool):
       signature = self._spec.signature
     else:
       signature = None
-    return _schema_utils.preprocess_args(args, signature, self._spec.type_hints)
+    return _schema_utils.preprocess_args(
+        args, signature, self._spec.get_best_effort_type_hints()
+    )
 
   def _preprocess_args_with_validation(
       self, args: dict[str, Any]
@@ -293,7 +311,7 @@ class FunctionTool(BaseTool):
       return preprocessed_args, []
 
     signature = self._spec.signature
-    type_hints = self._spec.type_hints
+    type_hints = self._spec.get_best_effort_type_hints()
 
     return self._validate_args(
         preprocessed_args,
@@ -391,8 +409,7 @@ class FunctionTool(BaseTool):
 
     # In live mode (bidirectional streaming), tools may accept an 'input_stream'
     # parameter (e.g., LiveRequestQueue) to receive real-time streaming data.
-    # _process_function_live_helper registers each call with its own stream,
-    # keyed by function call id; inject the stream of this call.
+    # Each function call gets its own stream, keyed by function call id.
     if "input_stream" in valid_params and tool_context.function_call_id:
       active_tools = (
           tool_context._invocation_context._active_background_tools or {}
@@ -411,6 +428,12 @@ class FunctionTool(BaseTool):
     """Returns whether the tool requires confirmation for the given args."""
     if callable(self._require_confirmation):
       preprocessed_args, _ = self._preprocess_args_with_validation(args)
+      if not is_feature_enabled(FeatureName.FUNCTION_TOOL_ARG_VALIDATION):
+        # Preprocessing turns the values the model sent for Enum, Optional[Enum]
+        # and list[Enum] parameters into members. The callable gets the values
+        # back, as before_tool_callback does; only the tool function gets the
+        # members. With validation on, it has always gotten the members.
+        preprocessed_args = _enum_members_to_values(preprocessed_args)
       args_to_call = self._prepare_invocation_args(
           preprocessed_args, tool_context
       )
@@ -441,7 +464,7 @@ class FunctionTool(BaseTool):
       target_code = getattr(target.__call__, "__code__", None)
 
     if target_code is not None:
-      curr: Optional[TracebackType] = tb
+      curr: TracebackType | None = tb
       while curr:
         if curr.tb_frame.f_code is target_code:
           return False
@@ -449,7 +472,7 @@ class FunctionTool(BaseTool):
       return True
 
     # For callables without Python code objects (e.g. C builtins like bin):
-    # Traceback terminates in utils._sync_runner._invoke_callable (or
+    # Traceback terminates in utils._sync_runner.invoke_callable (or
     # FunctionTool._invoke_callable / invoke / run_async). We check both the
     # code object and frame function name to confirm the TypeError originated at
     # the invocation call-site.
@@ -460,6 +483,7 @@ class FunctionTool(BaseTool):
         curr.tb_frame.f_code is _invoke_callable.__code__
         or curr.tb_frame.f_code.co_name
         in (
+            "invoke_callable",
             "_invoke_callable",
             "invoke",
             "run_async",
@@ -615,7 +639,7 @@ You could retry calling this tool, but it is IMPORTANT for you to provide all th
         tool_context=tool_context,
     )
 
-  def _detect_error_in_response(self, response: Any) -> Optional[str]:
+  def _detect_error_in_response(self, response: Any) -> str | None:
     """Telemetry hook: returns an error type if the response indicates an error."""
     if isinstance(response, dict) and response.get("error"):
       return "TOOL_ERROR"

@@ -16,18 +16,22 @@
 
 from __future__ import annotations
 
+from collections.abc import AsyncGenerator
+from collections.abc import AsyncIterator
+import contextlib
 import logging
 import os
 from pathlib import Path
 from pathlib import PurePosixPath
+from typing import cast
+from typing import Protocol
 from typing import TYPE_CHECKING
 
 from typing_extensions import override
 
 from ...environment._base_environment import BaseEnvironment
 from ...environment._base_environment import ExecutionResult
-from ...features import experimental
-from ...features import FeatureName
+from ...environment._base_environment import resolve_sandbox_path
 
 if TYPE_CHECKING:
   from daytona import AsyncDaytona
@@ -35,13 +39,27 @@ if TYPE_CHECKING:
   from daytona import ExecuteResponse
   from daytona import Image
 
+  from ...agents.context import Context
+
+
+class _ClosableBytesStream(Protocol):
+
+  def __aiter__(self) -> AsyncIterator[bytes]:
+    ...
+
+  async def __anext__(self) -> bytes:
+    ...
+
+  async def aclose(self) -> object:
+    ...
+
+
 logger = logging.getLogger("google_adk." + __name__)
 
 _DEFAULT_TIMEOUT = 300
 _SANDBOX_HOME = "/workspaces"
 
 
-@experimental(FeatureName.DAYTONA_ENVIRONMENT)
 class DaytonaEnvironment(BaseEnvironment):
   """A persistent remote workspace backed by a Daytona sandbox.
 
@@ -80,12 +98,11 @@ class DaytonaEnvironment(BaseEnvironment):
   @property
   @override
   def working_dir(self) -> Path:
-    if self._sandbox is None:
-      raise RuntimeError("Sandbox is not started. Call initialize() first.")
+    # A fixed path in every sandbox, known before `initialize` starts one.
     return Path(_SANDBOX_HOME)
 
   @override
-  async def initialize(self) -> None:
+  async def initialize(self, *, ctx: Context | None = None) -> None:
     if self._sandbox is not None:
       return
     self._sandbox = await self._create_sandbox()
@@ -109,6 +126,7 @@ class DaytonaEnvironment(BaseEnvironment):
       command: str,
       *,
       timeout: float | None = None,
+      ctx: Context | None = None,
   ) -> ExecutionResult:
     sandbox = await self._ensure_sandbox()
 
@@ -138,9 +156,14 @@ class DaytonaEnvironment(BaseEnvironment):
     )
 
   @override
-  async def read_file(self, path: str | os.PathLike[str]) -> bytes:
-    sandbox = await self._ensure_sandbox()
+  async def read_file(
+      self,
+      path: str | os.PathLike[str],
+      *,
+      ctx: Context | None = None,
+  ) -> bytes:
     resolved = self._resolve_path(path)
+    sandbox = await self._ensure_sandbox()
     try:
       content = await sandbox.fs.download_file(resolved)
       if content is None:
@@ -154,11 +177,54 @@ class DaytonaEnvironment(BaseEnvironment):
       raise e
 
   @override
-  async def write_file(
-      self, path: str | os.PathLike[str], content: str | bytes
-  ) -> None:
-    sandbox = await self._ensure_sandbox()
+  async def read_file_stream(
+      self,
+      path: str | os.PathLike[str],
+      *,
+      ctx: Context | None = None,
+  ) -> AsyncGenerator[bytes, None]:
+    from daytona import DaytonaError
+    from daytona import DaytonaNotFoundError
+
     resolved = self._resolve_path(path)
+    sandbox = await self._ensure_sandbox()
+    received = False
+    try:
+      # SDK stub types the stream as AsyncIterator, omitting aclose().
+      chunks = cast(
+          _ClosableBytesStream,
+          await sandbox.fs.download_file_stream(resolved),
+      )
+      async with contextlib.aclosing(chunks):
+        async for chunk in chunks:
+          received = True
+          yield bytes(chunk)
+      return
+    except DaytonaNotFoundError as e:
+      raise FileNotFoundError(resolved) from e
+    except DaytonaError as e:
+      # download_file_stream raises this for an empty file, where read_file
+      # returns b''; only then fall back to read_file so both agree.
+      if (
+          received
+          or e.status_code is not None
+          or not str(e).endswith(f"No file data received for: {resolved}")
+      ):
+        raise
+    content = await self.read_file(path)
+    if content:
+      yield content
+
+  @override
+  async def write_file(
+      self,
+      path: str | os.PathLike[str],
+      content: str | bytes,
+      *,
+      ctx: Context | None = None,
+  ) -> None:
+    resolved = self._resolve_path(path)
+    sandbox = await self._ensure_sandbox()
 
     # Create parent directory recursively to prevent upload failures
     resolved_path = PurePosixPath(resolved)
@@ -242,7 +308,4 @@ class DaytonaEnvironment(BaseEnvironment):
 
   def _resolve_path(self, path: str | os.PathLike[str]) -> str:
     """Resolve a relative path against the sandbox working directory."""
-    pure = PurePosixPath(os.fspath(path))
-    if pure.is_absolute():
-      return str(pure)
-    return str(PurePosixPath(_SANDBOX_HOME) / pure)
+    return resolve_sandbox_path(path, workspace_root=_SANDBOX_HOME)

@@ -14,6 +14,8 @@
 
 """Tests for E2BEnvironment."""
 
+import contextlib
+from pathlib import Path
 from unittest import mock
 
 from e2b import CommandExitException
@@ -88,10 +90,9 @@ async def test_close_kills_sandbox_and_is_idempotent(create_patch, sandbox):
 
 
 @pytest.mark.asyncio
-async def test_working_dir_requires_initialize():
+async def test_working_dir_is_known_before_initialize():
   env = E2BEnvironment()
-  with pytest.raises(RuntimeError):
-    _ = env.working_dir
+  assert env.working_dir == Path('/home/user')
 
 
 @pytest.mark.asyncio
@@ -182,6 +183,74 @@ async def test_read_file_missing_raises(create_patch, sandbox):
 
 
 @pytest.mark.asyncio
+async def test_read_file_stream_matches_read_file(create_patch, sandbox):
+  async def _stream():
+    yield b'da'
+    yield b'ta'
+
+  async def _read(path: str, format: str):
+    return _stream() if format == 'stream' else bytearray(b'data')
+
+  sandbox.files.read.side_effect = _read
+  env = E2BEnvironment()
+  await env.initialize()
+
+  chunks = [chunk async for chunk in env.read_file_stream('notes.txt')]
+
+  assert chunks == [b'da', b'ta']
+  assert b''.join(chunks) == await env.read_file('notes.txt')
+  sandbox.files.read.assert_any_await('/home/user/notes.txt', format='stream')
+
+
+@pytest.mark.asyncio
+async def test_read_file_stream_missing_raises(create_patch, sandbox):
+  sandbox.files.read.side_effect = FileNotFoundException('nope')
+  env = E2BEnvironment()
+  await env.initialize()
+
+  with pytest.raises(FileNotFoundError):
+    async for _ in env.read_file_stream('missing.txt'):
+      pass
+
+
+@pytest.mark.asyncio
+async def test_read_file_stream_closes_sdk_stream_on_early_exit(
+    create_patch, sandbox
+):
+  class _FakeStreamReader:
+
+    def __init__(self):
+      self._chunks = iter([b'first', b'second'])
+      self.closed = False
+
+    def __aiter__(self):
+      return self
+
+    async def __anext__(self) -> bytes:
+      try:
+        return next(self._chunks)
+      except StopIteration as e:
+        raise StopAsyncIteration from e
+
+    async def aclose(self) -> None:
+      self.closed = True
+
+  reader = _FakeStreamReader()
+  sandbox.files.read.return_value = reader
+  env = E2BEnvironment()
+  await env.initialize()
+
+  read_chunks: list[bytes] = []
+  async with contextlib.aclosing(env.read_file_stream('notes.txt')) as stream:
+    async for chunk in stream:
+      read_chunks.append(chunk)
+      break
+
+  assert read_chunks == [b'first']
+  assert reader.closed is True
+
+
+@pytest.mark.asyncio
 async def test_write_file_resolves_relative_path(create_patch, sandbox):
   env = E2BEnvironment()
   await env.initialize()
@@ -222,3 +291,37 @@ async def test_lazy_recreate_when_expired(sandbox):
   assert create.await_count == 2
   assert env._sandbox is fresh
   expired.set_timeout.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    'path',
+    [
+        '../../etc/passwd',
+        '/home/user/../../etc/passwd',
+        '//home/user/../../etc/passwd',
+    ],
+)
+async def test_read_file_rejects_path_escape(create_patch, sandbox, path):
+  """Model-supplied '..' paths cannot resolve outside the sandbox home."""
+  env = E2BEnvironment()
+  await env.initialize()
+
+  with pytest.raises(ValueError, match='escapes working directory'):
+    await env.read_file(path)
+
+  sandbox.is_running.assert_not_awaited()
+  sandbox.files.read.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_read_file_normalizes_relative_path(create_patch, sandbox):
+  sandbox.files.read.return_value = b'x'
+  env = E2BEnvironment()
+  await env.initialize()
+
+  await env.read_file('sub/../notes.txt')
+
+  sandbox.files.read.assert_awaited_once_with(
+      '/home/user/notes.txt', format='bytes'
+  )

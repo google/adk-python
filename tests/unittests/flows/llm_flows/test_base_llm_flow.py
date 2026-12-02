@@ -17,7 +17,6 @@
 import asyncio
 import logging
 import ssl
-from typing import Optional
 from unittest import mock
 from unittest.mock import AsyncMock
 
@@ -32,6 +31,7 @@ from google.adk.code_executors.base_code_executor import BaseCodeExecutor
 from google.adk.code_executors.code_execution_utils import CodeExecutionInput
 from google.adk.code_executors.code_execution_utils import CodeExecutionResult
 from google.adk.events.event import Event
+from google.adk.features import _feature_registry
 from google.adk.features import FeatureName
 from google.adk.features._feature_registry import temporary_feature_override
 from google.adk.flows.llm_flows.base_llm_flow import _finalize_dynamic_instructions
@@ -47,9 +47,12 @@ from google.adk.live._flow_utils import run_config_for_new_live_session
 from google.adk.models.base_llm import BaseLlm
 from google.adk.models.base_llm_connection import BaseLlmConnection
 from google.adk.models.google_llm import Gemini
+from google.adk.models.llm_request import _is_transient_user_content
 from google.adk.models.llm_request import LlmRequest
 from google.adk.models.llm_response import LlmResponse
 from google.adk.models.registry import LLMRegistry
+from google.adk.planners.base_planner import BasePlanner
+from google.adk.platform import time as platform_time
 from google.adk.plugins.base_plugin import BasePlugin
 from google.adk.sessions.in_memory_session_service import InMemorySessionService
 from google.adk.tools.base_toolset import BaseToolset
@@ -1944,7 +1947,7 @@ async def test_run_live_clears_resumption_handle_on_transfer():
 @pytest.mark.asyncio
 async def test_run_live_transfer_is_independent_of_response_order(
     function_response_names: tuple[str, ...],
-    transfer_action: Optional[str],
+    transfer_action: str | None,
     expect_transfer: bool,
 ):
   """Live transfer keys off the action, not the transfer response's position."""
@@ -2828,52 +2831,6 @@ async def test_thought_before_tool_call_in_non_progressive_sse_does_not_error():
 
 
 @pytest.mark.asyncio
-async def test_postprocess_live_skips_none_function_response_event():
-  """When every live function call defers, no None event must be yielded.
-
-  handle_function_calls_live returns None if all calls are long-running, and
-  yielding that None downstream crashes the live receive loop.
-  """
-  from google.adk.flows.llm_flows import base_llm_flow as blf
-
-  agent = Agent(name='test_agent', model='gemini-2.0-flash')
-  invocation_context = await testing_utils.create_invocation_context(
-      agent=agent
-  )
-  flow = BaseLlmFlowForTesting()
-
-  fc_part = types.Part(
-      function_call=types.FunctionCall(name='lro', id='1', args={})
-  )
-  content = types.Content(role='model', parts=[fc_part])
-  model_response_event = Event(
-      invocation_id=invocation_context.invocation_id,
-      author=agent.name,
-      content=content,
-  )
-  llm_request = LlmRequest(model='gemini-2.0-flash')
-  llm_response = LlmResponse(content=content)
-
-  with mock.patch.object(
-      blf.functions,
-      'handle_function_calls_live',
-      new=AsyncMock(return_value=None),
-  ):
-    events = [
-        event
-        async for event in _live_llm_flow.postprocess_live_flow(
-            flow,
-            invocation_context,
-            llm_request,
-            llm_response,
-            model_response_event,
-        )
-    ]
-
-  assert all(event is not None for event in events)
-
-
-@pytest.mark.asyncio
 async def test_send_to_model_rejects_function_call():
   """Test that send_to_model raises ValueError if user message contains function calls."""
   agent = Agent(name='test_agent')
@@ -2997,6 +2954,7 @@ async def test_finalize_dynamic_instructions_with_static_instruction():
   assert llm_request.config.system_instruction is None
   assert len(llm_request.contents) == 2
   assert llm_request.contents[0].role == 'user'
+  assert _is_transient_user_content(llm_request, llm_request.contents[0])
   # The tool's instruction rides the same user-role carrier as the agent's, so
   # it is labelled the same way rather than sent as bare prose.
   instruction_text = llm_request.contents[0].parts[0].text
@@ -3004,6 +2962,67 @@ async def test_finalize_dynamic_instructions_with_static_instruction():
   assert 'was said by the user' in instruction_text
   assert llm_request.contents[1].role == 'user'
   assert llm_request.contents[1].parts[0].text == 'user question'
+
+
+class _UnsupportedRoutingLlm(testing_utils.MockModel):
+
+  def _supports_dynamic_instruction_routing(self) -> bool:
+    return False
+
+
+@pytest.mark.parametrize(
+    'model,is_live,support_cfc',
+    [
+        pytest.param('gemini-2.5-flash', True, False, id='live'),
+        pytest.param('gemini-2.5-flash', False, True, id='support_cfc'),
+        pytest.param(
+            Gemini(model='gemini-2.5-flash', use_interactions_api=True),
+            False,
+            False,
+            id='interactions',
+        ),
+        pytest.param(
+            _UnsupportedRoutingLlm(responses=[]),
+            False,
+            False,
+            id='unsupported_model',
+        ),
+    ],
+)
+@pytest.mark.asyncio
+async def test_finalize_dynamic_instructions_keeps_system_instruction_for_unsupported_paths(
+    model, is_live, support_cfc, monkeypatch, recwarn
+):
+  monkeypatch.delenv(
+      'ADK_SUPPRESS_EXPERIMENTAL_FEATURE_WARNINGS', raising=False
+  )
+  agent = Agent(name='test_agent', model=model)
+  invocation_context = mock.Mock(spec=InvocationContext)
+  invocation_context.agent = agent
+  invocation_context.live_request_queue = (
+      LiveRequestQueue() if is_live else None
+  )
+  invocation_context.run_config = RunConfig(support_cfc=support_cfc)
+
+  llm_request = LlmRequest()
+  llm_request._append_dynamic_instructions(['dynamic 1'])
+  llm_request.contents.append(
+      types.Content(
+          role='user', parts=[types.Part.from_text(text='user question')]
+      )
+  )
+
+  with (
+      mock.patch.object(_feature_registry, '_WARNED_FEATURES', set()),
+      temporary_feature_override(FeatureName.DYNAMIC_INSTRUCTION_ROUTING, True),
+  ):
+    await _finalize_dynamic_instructions(invocation_context, llm_request)
+
+  assert llm_request.config.system_instruction == 'dynamic 1'
+  assert [c.parts[0].text for c in llm_request.contents] == ['user question']
+  assert not [
+      w for w in recwarn if 'DYNAMIC_INSTRUCTION_ROUTING' in str(w.message)
+  ]
 
 
 @pytest.mark.asyncio
@@ -3868,3 +3887,56 @@ async def test_run_async_aborted_between_steps_breaks_outer_loop():
 
   assert step_invocations == 1
   assert yielded_events == [fc_event]
+
+
+@pytest.mark.asyncio
+async def test_model_response_event_timestamp_matches_yield_order():
+  """Model-response event is stamped when built, after earlier step events."""
+  now = 1_000.0
+  platform_time.set_time_provider(lambda: now)
+
+  class _ClockAdvancingLlm(BaseLlm):
+    model: str = 'clock-advancing'
+
+    async def generate_content_async(self, llm_request, stream=False):
+      nonlocal now
+      now = 2_000.0
+      yield LlmResponse(
+          content=types.Content(
+              role='model', parts=[types.Part.from_text(text='hi')]
+          )
+      )
+
+  class _StateUpdatingPlanner(BasePlanner):
+
+    def build_planning_instruction(self, readonly_context, llm_request):
+      return None
+
+    def process_planning_response(self, callback_context, response_parts):
+      nonlocal now
+      now = 3_000.0
+      callback_context.state['plan'] = 'step 1'
+      return None
+
+  try:
+    agent = Agent(
+        name='test_agent',
+        model=_ClockAdvancingLlm(),
+        planner=_StateUpdatingPlanner(),
+    )
+    invocation_context = await testing_utils.create_invocation_context(
+        agent=agent, user_content='test message'
+    )
+    flow = SingleFlow()
+
+    events = []
+    async for event in flow.run_async(invocation_context):
+      events.append(event)
+      now += 1_000.0
+  finally:
+    platform_time.reset_time_provider()
+
+  assert len(events) == 2
+  assert events[0].actions.state_delta == {'plan': 'step 1'}
+  assert events[1].content.parts[0].text == 'hi'
+  assert [e.timestamp for e in events] == [3_000.0, 4_000.0]

@@ -23,12 +23,12 @@ import logging
 from types import TracebackType
 from typing import Any
 from typing import Coroutine
-from typing import Optional
 from typing import TypeVar
 
 from ...dependencies._mcp import ClientSession
 from ...dependencies._mcp import ElicitationFnT
 from ...dependencies._mcp import IS_MCP_SDK_V2
+from ...dependencies._mcp import MessageHandlerFnT
 from ...dependencies._mcp import negotiate_auto
 from ...dependencies._mcp import SamplingCapability
 from ...dependencies._mcp import SamplingFnT
@@ -111,7 +111,7 @@ async def _cancel_and_drain(
     raise
 
 
-def _read_timeout(seconds: Optional[float]) -> Optional[float | timedelta]:
+def _read_timeout(seconds: float | None) -> float | timedelta | None:
   """Converts a timeout in seconds to the type ``ClientSession`` expects.
 
   ADK carries every timeout as float seconds. MCP SDK 1.x wants a
@@ -193,6 +193,7 @@ class SessionContext:
       sampling_callback: SamplingFnT | None = None,
       sampling_capabilities: SamplingCapability | None = None,
       elicitation_callback: ElicitationFnT | None = None,
+      message_handler: MessageHandlerFnT | None = None,
   ):
     """Initializes SessionContext.
 
@@ -210,6 +211,10 @@ class SessionContext:
       sampling_capabilities: Optional capabilities for sampling.
       elicitation_callback: Optional callback to handle elicitation requests
         from the MCP server (``elicitation/create``).
+      message_handler: Optional async callback for incoming MCP messages,
+        including server notifications. On MCP SDK 1.x it runs inside the
+        session's receive loop, so it must not await requests on this
+        session; offload follow-up work with ``asyncio.create_task(...)``.
     """
     self._client = client
     self._timeout = timeout
@@ -223,9 +228,10 @@ class SessionContext:
     self._sampling_callback = sampling_callback
     self._sampling_capabilities = sampling_capabilities
     self._elicitation_callback = elicitation_callback
+    self._message_handler = message_handler
 
   @property
-  def session(self) -> Optional[ClientSession]:
+  def session(self) -> ClientSession | None:
     """Get the managed ClientSession, if available."""
     return self._session
 
@@ -452,6 +458,7 @@ class SessionContext:
                   sampling_callback=self._sampling_callback,
                   sampling_capabilities=self._sampling_capabilities,
                   elicitation_callback=self._elicitation_callback,
+                  message_handler=self._message_handler,
                   client_info=_CLIENT_INFO,
               )
           )
@@ -467,6 +474,7 @@ class SessionContext:
                   sampling_callback=self._sampling_callback,
                   sampling_capabilities=self._sampling_capabilities,
                   elicitation_callback=self._elicitation_callback,
+                  message_handler=self._message_handler,
                   client_info=_CLIENT_INFO,
               )
           )

@@ -15,15 +15,12 @@
 from __future__ import annotations
 
 import logging
-from typing import Optional
-from typing import Tuple
 
 from authlib.integrations.requests_client import OAuth2Session
 from authlib.oauth2.rfc6749 import OAuth2Token
 from fastapi.openapi.models import OAuth2
 
 from ..utils import _mtls_utils
-from ..utils.feature_decorator import experimental
 from .auth_credential import AuthCredential
 from .auth_schemes import AuthScheme
 from .auth_schemes import OpenIdConnectWithConfig
@@ -37,8 +34,8 @@ _TOKEN_REQUEST_TIMEOUT_SECONDS = 10
 
 
 def _credential_without_client_secret(
-    credential: Optional[AuthCredential],
-) -> Optional[AuthCredential]:
+    credential: AuthCredential | None,
+) -> AuthCredential | None:
   """Returns a copy of credential with the OAuth2 client secret removed.
 
   The client secret identifies the agent's OAuth2 client, not the end user, so
@@ -56,9 +53,9 @@ def _credential_without_client_secret(
 
 def _with_configured_client_secret(
     *,
-    credential: Optional[AuthCredential],
-    raw_credential: Optional[AuthCredential],
-) -> Optional[AuthCredential]:
+    credential: AuthCredential | None,
+    raw_credential: AuthCredential | None,
+) -> AuthCredential | None:
   """Returns credential with the configured OAuth2 client secret restored.
 
   The inverse of `_credential_without_client_secret`: a credential read back
@@ -81,9 +78,9 @@ def _with_configured_client_secret(
 
 def _with_configured_client(
     *,
-    credential: Optional[AuthCredential],
-    raw_credential: Optional[AuthCredential],
-) -> Optional[AuthCredential]:
+    credential: AuthCredential | None,
+    raw_credential: AuthCredential | None,
+) -> AuthCredential | None:
   """Returns credential with the whole configured OAuth2 client restored.
 
   For credentials that came back through the client, which must not be able to
@@ -104,11 +101,10 @@ def _with_configured_client(
   return restored
 
 
-@experimental
 def create_oauth2_session(
     auth_scheme: AuthScheme,
     auth_credential: AuthCredential,
-) -> Tuple[Optional[OAuth2Session], Optional[str]]:
+) -> tuple[OAuth2Session | None, str | None]:
   """Create an OAuth2 session for token operations.
 
   Args:
@@ -200,7 +196,6 @@ def create_oauth2_session(
   return session, token_endpoint
 
 
-@experimental
 def update_credential_with_tokens(
     auth_credential: AuthCredential, tokens: OAuth2Token
 ) -> None:

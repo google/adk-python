@@ -96,7 +96,7 @@ At call time:
     `agent_executor_factory=`, in which case your factory is called with the
     runner and must return the executor.
 3.  The task store and the push-notification config store are resolved,
-    defaulting to `InMemoryTaskStore` and
+    defaulting to a bounded in-memory task store (see `task_store` below) and
     `InMemoryPushNotificationConfigStore`.
 4.  The advertised RPC URL is composed from `protocol`, `host`, `port` and
     `rpc_path`, the last with leading and trailing slashes stripped. That string
@@ -185,9 +185,14 @@ result back here.
 the published card only; the Starlette application does not enforce
 authentication or scopes on incoming requests.
 
-**`task_store`.** The default `InMemoryTaskStore` forgets every task when the
+**`task_store`.** The default in-memory store forgets every task when the
 process exits, which means a client cannot poll for a long-running task across
-a restart. If you pass a store that owns a resource, such as
+a restart. It also returns a task only to the user who created it, as named by
+`context.user.user_name` (every unauthenticated caller shares the empty name),
+drops a task in a terminal state an hour after it finishes, and holds at most
+10,000 tasks, dropping the least recently updated one first. A client that asks
+for a dropped task gets a task-not-found error. If you pass a store that owns a
+resource, such as
 `DatabaseTaskStore` over a SQLAlchemy engine, you also own disposing of it;
 `to_a2a` will not close it for you. Use `lifespan` for that.
 
@@ -294,11 +299,6 @@ because the URL was set correctly by hand.
 
 ## Limitations
 
-*   **Experimental.** `to_a2a` is decorated `@a2a_experimental`, so every call
-    emits a `UserWarning` saying the ADK A2A implementation is subject to
-    breaking changes. Set `ADK_SUPPRESS_A2A_EXPERIMENTAL_FEATURE_WARNINGS` to
-    `1`, `true`, `yes`, or `on` to silence it. The A2A protocol itself is not
-    experimental; only ADK's implementation of it is.
 *   **Nothing binds.** `host`, `port`, and `protocol` shape a string in the
     agent card and nothing else. Listening is the ASGI server's job.
 *   **The card is a startup snapshot.** It is built once, inside the lifespan,

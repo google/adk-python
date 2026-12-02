@@ -14,9 +14,10 @@
 
 import asyncio
 from contextlib import asynccontextmanager
+import threading
 import time
-from typing import Optional
 from unittest.mock import AsyncMock
+from unittest.mock import create_autospec
 from unittest.mock import MagicMock
 from unittest.mock import patch
 
@@ -29,6 +30,7 @@ from google.adk.auth.auth_credential import HttpAuth
 from google.adk.auth.auth_credential import HttpCredentials
 from google.adk.auth.auth_credential import OAuth2Auth
 from google.adk.auth.auth_schemes import AuthScheme
+from google.adk.auth.auth_schemes import CustomAuthScheme
 from google.adk.auth.refresher.oauth2_credential_refresher import OAuth2CredentialRefresher
 from google.adk.events.event import Event
 from google.adk.sessions.in_memory_session_service import InMemorySessionService
@@ -38,6 +40,7 @@ from google.adk.sessions.state import StateSchemaError
 from google.adk.tools.openapi_tool.auth.auth_helpers import openid_dict_to_scheme_credential
 from google.adk.tools.openapi_tool.auth.auth_helpers import token_to_scheme_credential
 from google.adk.tools.openapi_tool.auth.credential_exchangers.auto_auth_credential_exchanger import OAuth2CredentialExchanger
+from google.adk.tools.openapi_tool.auth.credential_exchangers.base_credential_exchanger import BaseAuthCredentialExchanger
 from google.adk.tools.openapi_tool.openapi_spec_parser import tool_auth_handler
 from google.adk.tools.openapi_tool.openapi_spec_parser.tool_auth_handler import ToolAuthHandler
 from google.adk.tools.openapi_tool.openapi_spec_parser.tool_auth_handler import ToolContextCredentialStore
@@ -72,7 +75,7 @@ class MockOpenIdConnectCredentialExchanger(OAuth2CredentialExchanger):
   def exchange_credential(
       self,
       auth_scheme: AuthScheme,
-      auth_credential: Optional[AuthCredential] = None,
+      auth_credential: AuthCredential | None = None,
   ) -> AuthCredential:
     if auth_credential.oauth2 and (
         auth_credential.oauth2.auth_response_uri
@@ -209,6 +212,40 @@ async def test_openid_connect_no_auth_response(
   result = await handler.prepare_auth_credentials()
   assert result.state == 'pending'
   assert result.auth_credential == openid_connect_credential
+
+
+@pytest.mark.asyncio
+async def test_credential_exchange_keeps_loop_running(openid_connect_scheme):
+  """The blocking credential exchange runs off the event loop."""
+  _, credential = token_to_scheme_credential(
+      'oauth2Token', 'header', 'bearer', 'token'
+  )
+  loop_ran = threading.Event()
+  loop_ran_during_exchange = []
+  exchanged_credential = AuthCredential(
+      auth_type=AuthCredentialTypes.HTTP,
+      http=HttpAuth(scheme='bearer', credentials=HttpCredentials(token='new')),
+  )
+
+  def exchange_credential(*_):
+    loop_ran_during_exchange.append(loop_ran.wait(timeout=5))
+    return exchanged_credential
+
+  exchanger = create_autospec(BaseAuthCredentialExchanger, instance=True)
+  exchanger.exchange_credential.side_effect = exchange_credential
+  handler = ToolAuthHandler(
+      create_mock_tool_context(),
+      openid_connect_scheme,
+      credential,
+      credential_exchanger=exchanger,
+  )
+
+  asyncio.get_running_loop().call_soon(loop_ran.set)
+  result = await handler.prepare_auth_credentials()
+
+  assert loop_ran_during_exchange == [True]
+  assert result.state == 'done'
+  assert result.auth_credential == exchanged_credential
 
 
 @pytest.mark.asyncio
@@ -2019,3 +2056,75 @@ async def test_a_working_call_lets_a_later_turn_ask_again(
       openid_connect_credential,
       3,
   ) == ('reauth_requested', True)
+
+
+def test_store_credential_none_raises():
+  store = ToolContextCredentialStore(tool_context=create_mock_tool_context())
+
+  with pytest.raises(ValueError, match='auth_credential is required'):
+    store.store_credential('key', None)
+
+
+def test_request_credential_without_auth_scheme_raises():
+  handler = ToolAuthHandler(create_mock_tool_context(), None, None)
+
+  with pytest.raises(ValueError, match='auth_scheme is required'):
+    handler._request_credential()
+
+
+def test_request_credential_without_tool_context_raises(
+    openid_connect_scheme, openid_connect_credential
+):
+  handler = ToolAuthHandler(
+      None, openid_connect_scheme, openid_connect_credential
+  )
+
+  with pytest.raises(ValueError, match='tool_context is required'):
+    handler._request_credential()
+
+
+def test_get_auth_response_without_tool_context_raises(
+    openid_connect_scheme, openid_connect_credential
+):
+  handler = ToolAuthHandler(
+      None, openid_connect_scheme, openid_connect_credential
+  )
+
+  with pytest.raises(ValueError, match='tool_context is required'):
+    handler._get_auth_response()
+
+
+def test_external_exchange_required_oauth2_type_without_oauth2_raises(
+    openid_connect_scheme,
+):
+  handler = ToolAuthHandler(
+      create_mock_tool_context(), openid_connect_scheme, None
+  )
+  credential = AuthCredential(auth_type=AuthCredentialTypes.OAUTH2)
+
+  with pytest.raises(ValueError, match='has no oauth2'):
+    handler._external_exchange_required(credential)
+
+
+def test_credential_keys_accept_custom_scheme_with_str_type():
+  store = ToolContextCredentialStore(tool_context=create_mock_tool_context())
+  scheme = CustomAuthScheme(type='my_custom')
+
+  key = store.get_credential_key(scheme, None)
+  legacy_key = store._get_legacy_credential_key(scheme, None)
+
+  assert key.startswith('my_custom_')
+  assert legacy_key.startswith('my_custom_')
+
+
+def test_credential_keys_escape_state_prefix_in_custom_scheme_type():
+  store = ToolContextCredentialStore(tool_context=create_mock_tool_context())
+  scheme = CustomAuthScheme(type='app:custom')
+
+  key = store.get_credential_key(scheme, None)
+  legacy_key = store._get_legacy_credential_key(scheme, None)
+
+  assert key.startswith('app_custom_')
+  assert legacy_key.startswith('app_custom_')
+  assert ':' not in key
+  assert ':' not in legacy_key

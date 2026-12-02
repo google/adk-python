@@ -18,7 +18,6 @@ from __future__ import annotations
 
 import re
 from typing import Any
-from typing import Optional
 import unicodedata
 
 from pydantic import BaseModel
@@ -29,9 +28,10 @@ from pydantic import field_validator
 from ..features import FeatureName
 from ..features import is_feature_enabled
 
-_KEBAB_NAME_PATTERN = re.compile(r"^[a-z0-9]+(-[a-z0-9]+)*$")
+# `\Z` rather than `$`, which also matches just before a trailing newline.
+_KEBAB_NAME_PATTERN = re.compile(r"^[a-z0-9]+(-[a-z0-9]+)*\Z")
 _SNAKE_OR_KEBAB_NAME_PATTERN = re.compile(
-    r"^([a-z0-9]+(-[a-z0-9]+)*|[a-z0-9]+(_[a-z0-9]+)*)$"
+    r"^([a-z0-9]+(-[a-z0-9]+)*|[a-z0-9]+(_[a-z0-9]+)*)\Z"
 )
 
 
@@ -66,9 +66,9 @@ class Frontmatter(BaseModel):
 
   name: str
   description: str
-  license: Optional[str] = None
-  compatibility: Optional[str] = None
-  allowed_tools: Optional[str] = Field(
+  license: str | None = None
+  compatibility: str | None = None
+  allowed_tools: str | None = Field(
       default=None,
       alias="allowed-tools",
       serialization_alias="allowed-tools",
@@ -126,7 +126,7 @@ class Frontmatter(BaseModel):
 
   @field_validator("compatibility")
   @classmethod
-  def _validate_compatibility(cls, v: Optional[str]) -> Optional[str]:
+  def _validate_compatibility(cls, v: str | None) -> str | None:
     if v is not None and len(v) > 500:
       raise ValueError("compatibility must be at most 500 characters")
     return v
@@ -161,7 +161,7 @@ class Resources(BaseModel):
   assets: dict[str, str | bytes] = {}
   scripts: dict[str, Script] = {}
 
-  def get_reference(self, reference_id: str) -> Optional[str | bytes]:
+  def get_reference(self, reference_id: str) -> str | bytes | None:
     """Get content of a reference file.
 
     Args:
@@ -172,7 +172,7 @@ class Resources(BaseModel):
     """
     return self.references.get(reference_id)
 
-  def get_asset(self, asset_id: str) -> Optional[str | bytes]:
+  def get_asset(self, asset_id: str) -> str | bytes | None:
     """Get content of an asset file.
 
     Args:
@@ -183,7 +183,7 @@ class Resources(BaseModel):
     """
     return self.assets.get(asset_id)
 
-  def get_script(self, script_id: str) -> Optional[Script]:
+  def get_script(self, script_id: str) -> Script | None:
     """Get content of a script file.
 
     Args:
@@ -226,7 +226,7 @@ class Skill(BaseModel):
   instructions: str
   resources: Resources = Resources()
 
-  _uri: Optional[str] = None
+  _uri: str | None = None
   """Location the skill was loaded from, used for telemetry.
   Should be compliant with RFC 3986.
   """

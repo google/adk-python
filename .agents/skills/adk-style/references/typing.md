@@ -15,9 +15,9 @@
   `contributing/samples/`.
 - **No quoted type hints.** Deferred annotations make forward references work
   unquoted, so write `list[str]`, not `"list[str]"`.
-- **Builtin generics** for new code: `list[str]`, `dict[str, int]`,
-  `tuple[str, ...]`. `typing.List` / `typing.Dict` survive in older modules;
-  don't add more, and don't churn existing ones.
+- **Builtin generics**: `list[str]`, `dict[str, int]`, `tuple[str, ...]`,
+  `set[str]`, `type[Foo]`. Never `typing.List`, `Dict`, `Tuple`, `Set`,
+  `FrozenSet`, or `Type`.
 
 ## Mypy
 
@@ -43,13 +43,34 @@ Fix a type error rather than silencing it. When you can't:
   change, use a `cast` rather than a new `isinstance` check that raises: test
   doubles and protobuf maps reach that check.
 
-## `Optional[X]` vs `X | None`
+## `X | None` and `X | Y`, not `Optional` and `Union`
 
-Both appear in the codebase. Follow this convention:
+Write `X | None` instead of `Optional[X]` and `X | Y` instead of
+`Union[X, Y]`. This applies everywhere: annotations, type aliases, and runtime
+type arguments such as `TypeAdapter(int | None)`.
 
-- **New code** (especially in `workflow/`): prefer `X | None`.
-- **Existing files**: match the style already in the file.
-- Do not refactor one into the other without a reason.
+```python
+# Bad
+def load(name: Optional[str] = None) -> Union[Agent, App]:
+  ...
+
+# Good
+def load(name: str | None = None) -> Agent | App:
+  ...
+```
+
+Two places keep `typing.Union` on purpose:
+
+- A union built from a computed tuple, such as `Union[tuple(members)]`, which
+  `|` cannot express.
+- Tests and samples whose subject is the `Optional` or `Union` spelling
+  itself. Users write both forms in tool signatures, so ADK's parsers must
+  keep handling `typing.Union`.
+
+Code that inspects annotations at runtime must accept both spellings:
+`get_origin()` returns `typing.Union` for `Optional[X]` but `types.UnionType`
+for `X | None` (before Python 3.14). Check
+`get_origin(tp) in (Union, UnionType)`, never `get_origin(tp) is Union`.
 
 ## Agent Mode Constants and Type Aliases
 
@@ -91,13 +112,13 @@ def run_agent(
     ...
 ```
 
-## Path and Node Builders (`_NodePathBuilder`, `_BranchPath`, `build_node`)
+## Path and Node Builders (`NodePathBuilder`, `_BranchPath`, `build_node`)
 
 Never manipulate workflow node paths or execution branch strings with ad-hoc
 `str.split`, `str.startswith`, or f-string concatenation, and never manually
 wrap or mutate `NodeLike` targets in place:
 
-- **Workflow node paths (`'wf@1/node@2'`)**: use `_NodePathBuilder` from
+- **Workflow node paths (`'wf@1/node@2'`)**: use `NodePathBuilder` from
   `google.adk.events._node_path_builder` (`.from_string()`, `.append()`,
   `.parent`, `.node_name`, `.run_id`, `.static_path`, `.is_descendant_of()`,
   `.is_direct_child_of()`, `.get_direct_child()`).
@@ -118,11 +139,11 @@ sub_branch = f'{ctx.branch}.{agent.name}' if ctx.branch else agent.name
 
 # Good — structured builders handle run_ids and hierarchy checks
 from ..events._branch_path import _BranchPath
-from ..events._node_path_builder import _NodePathBuilder
+from ..events._node_path_builder import NodePathBuilder
 from ..workflow.utils._workflow_graph_utils import build_node
 
-self_path = _NodePathBuilder.from_string(node_path)
-ev_path = _NodePathBuilder.from_string(event_path)
+self_path = NodePathBuilder.from_string(node_path)
+ev_path = NodePathBuilder.from_string(event_path)
 if ev_path == self_path or ev_path.is_descendant_of(self_path):
   ...
 sub_branch = str(

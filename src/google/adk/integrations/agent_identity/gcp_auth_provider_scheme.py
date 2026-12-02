@@ -14,9 +14,7 @@
 
 from __future__ import annotations
 
-from typing import List
 from typing import Literal
-from typing import Optional
 
 from google.adk.auth.auth_schemes import CustomAuthScheme
 from pydantic import Field
@@ -44,5 +42,5 @@ class GcpAuthProviderScheme(CustomAuthScheme):
       default="gcpAuthProviderScheme", alias="type"
   )
   name: str
-  scopes: Optional[List[str]] = None
-  continue_uri: Optional[str] = None
+  scopes: list[str] | None = None
+  continue_uri: str | None = None

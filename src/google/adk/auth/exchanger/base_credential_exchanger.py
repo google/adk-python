@@ -18,9 +18,7 @@ from __future__ import annotations
 
 import abc
 from typing import NamedTuple
-from typing import Optional
 
-from ...utils.feature_decorator import experimental
 from ..auth_credential import AuthCredential
 from ..auth_schemes import AuthScheme
 
@@ -34,7 +32,6 @@ class ExchangeResult(NamedTuple):
   was_exchanged: bool
 
 
-@experimental
 class BaseCredentialExchanger(abc.ABC):
   """Base interface for credential exchangers.
 
@@ -46,7 +43,7 @@ class BaseCredentialExchanger(abc.ABC):
   async def exchange(
       self,
       auth_credential: AuthCredential,
-      auth_scheme: Optional[AuthScheme] = None,
+      auth_scheme: AuthScheme | None = None,
   ) -> ExchangeResult:
     """Exchange credential if needed.
 

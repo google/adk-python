@@ -20,9 +20,6 @@ import functools
 import inspect
 from typing import Any
 from typing import get_type_hints
-from typing import List
-from typing import Optional
-from typing import Union
 
 from google.adk.agents.readonly_context import ReadonlyContext
 from typing_extensions import override
@@ -56,14 +53,33 @@ def _wrap_async(func: Callable[..., Any]) -> Callable[..., Any]:
 
 
 class BigQueryToolset(BaseToolset):
-  """BigQuery Toolset contains tools for interacting with BigQuery data and metadata."""
+  """Toolset with tools for interacting with BigQuery data and metadata.
+
+  To equip your agent with curated instructions for BigQuery AI/ML functions
+  (``"bigquery-ai-ml"``) or Graph Query Language (GQL) / SQL/PGQ queries
+  (``"bigquery-graph"``) alongside these tools, pair ``BigQueryToolset`` with
+  :func:`get_bigquery_skill` and ``SkillToolset``:
+
+    from google.adk.integrations.bigquery import BigQueryToolset
+    from google.adk.integrations.bigquery import get_bigquery_skill
+    from google.adk.tools.skill_toolset import SkillToolset
+
+    bigquery_toolset = BigQueryToolset(...)
+    skill_toolset = SkillToolset(
+        skills=[
+            get_bigquery_skill("bigquery-ai-ml"),
+            get_bigquery_skill("bigquery-graph"),
+        ]
+    )
+    agent = LlmAgent(tools=[bigquery_toolset, skill_toolset])
+  """
 
   def __init__(
       self,
       *,
-      tool_filter: Optional[Union[ToolPredicate, List[str]]] = None,
-      credentials_config: Optional[BigQueryCredentialsConfig] = None,
-      bigquery_tool_config: Optional[BigQueryToolConfig] = None,
+      tool_filter: ToolPredicate | list[str] | None = None,
+      credentials_config: BigQueryCredentialsConfig | None = None,
+      bigquery_tool_config: BigQueryToolConfig | None = None,
   ):
     super().__init__(tool_filter=tool_filter)
     self._credentials_config = credentials_config
@@ -72,7 +88,7 @@ class BigQueryToolset(BaseToolset):
     )
 
   def _is_tool_selected(
-      self, tool: BaseTool, readonly_context: Optional[ReadonlyContext]
+      self, tool: BaseTool, readonly_context: ReadonlyContext | None
   ) -> bool:
     if self.tool_filter is None:
       return True
@@ -87,8 +103,8 @@ class BigQueryToolset(BaseToolset):
 
   @override
   async def get_tools(
-      self, readonly_context: Optional[ReadonlyContext] = None
-  ) -> List[BaseTool]:
+      self, readonly_context: ReadonlyContext | None = None
+  ) -> list[BaseTool]:
     """Get tools from the toolset."""
     funcs: list[Callable[..., Any]] = [
         metadata_tool.get_dataset_info,

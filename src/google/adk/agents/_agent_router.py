@@ -18,13 +18,12 @@ from __future__ import annotations
 
 import logging
 from typing import Any
-from typing import Optional
 from typing import TYPE_CHECKING
 
 from ..events._abort_events import _is_abort_event
 from ..events._branch_path import _BranchPath
 from ..events._interrupts import index_open_interrupts
-from ..events._node_path_builder import _NodePathBuilder
+from ..events._node_path_builder import NodePathBuilder
 from ..events._rewind_events import _apply_rewinds
 from ..events.event import Event
 from ..flows.llm_flows.core._resume import decide_resume_action
@@ -48,7 +47,7 @@ def _resolve_resumed_agent(
     root_agent: BaseAgent,
     call_event: Event,
     events: list[Event],
-) -> Optional[BaseAgent]:
+) -> BaseAgent | None:
   """Resolves the agent in `root_agent`'s hierarchy that owns `call_event`.
 
   Consults `index_open_interrupts(events[:-1])` first when the trailing
@@ -147,7 +146,7 @@ def _resolve_task_delegator(
 def find_agent_to_run(
     session: Session,
     root_agent: BaseAgent,
-    resumability_config: Optional[ResumabilityConfig] = None,
+    resumability_config: ResumabilityConfig | None = None,
 ) -> BaseAgent:
   """Finds the agent to run to continue the session.
 
@@ -271,7 +270,7 @@ def restore_branch_from_history(
     node: BaseNode,
     *,
     root: BaseNode,
-    invocation_id: Optional[str] = None,
+    invocation_id: str | None = None,
 ) -> None:
   """Restores a non-root node's branch from its latest matching event.
 
@@ -315,7 +314,7 @@ def restore_branch_from_history(
       continue
     matched = False
     if expected_static_path and event.node_info.path:
-      event_static_path = _NodePathBuilder.from_string(
+      event_static_path = NodePathBuilder.from_string(
           event.node_info.path
       ).static_path
       if event_static_path == expected_static_path:

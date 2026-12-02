@@ -16,6 +16,8 @@
 
 from __future__ import annotations
 
+import asyncio
+from collections.abc import Awaitable
 from enum import Enum
 import logging
 import os
@@ -24,12 +26,9 @@ import threading
 from typing import Any
 from typing import Callable
 from typing import cast
-from typing import Dict
-from typing import List
 from typing import Literal
 from typing import Mapping
 from typing import TypedDict
-from urllib.parse import urlparse
 
 from google.adk.agents.readonly_context import ReadonlyContext
 from google.adk.auth.auth_credential import AuthCredential
@@ -105,12 +104,17 @@ class AgentRegistrySingleMcpToolset(McpToolset):
       ),
       tool_name_prefix: str | None = None,
       header_provider: (
-          Callable[[ReadonlyContext], Dict[str, str]] | None
+          Callable[
+              [ReadonlyContext],
+              dict[str, str] | Awaitable[dict[str, str]],
+          ]
+          | None
       ) = None,
       auth_scheme: AuthScheme | None = None,
       auth_credential: AuthCredential | None = None,
       binding_registry: AgentRegistry | None = None,
       mcp_server_id: str | None = None,
+      continue_uri: str | None = None,
   ):
     super().__init__(
         connection_params=connection_params,
@@ -122,16 +126,25 @@ class AgentRegistrySingleMcpToolset(McpToolset):
     self.destination_resource_id = destination_resource_id
     self._mcp_server_id = mcp_server_id
     self._binding_registry = binding_registry
+    # The caller's continue URI, kept apart from the scheme's so a rebind
+    # takes the new binding's continue URI rather than the old one's.
+    self._continue_uri = continue_uri
     self._rebind_lock = threading.Lock()
 
-  def __getstate__(self) -> Dict[str, Any]:
-    state: Dict[str, Any] = super().__getstate__()  # type: ignore[no-untyped-call]
+  def __getstate__(self) -> dict[str, Any]:
+    state: dict[str, Any] = super().__getstate__()  # type: ignore[no-untyped-call]
     state.pop("_rebind_lock", None)
     return state
 
-  def __setstate__(self, state: Dict[str, Any]) -> None:
+  def __setstate__(self, state: dict[str, Any]) -> None:
     super().__setstate__(state)  # type: ignore[no-untyped-call]
     self._rebind_lock = threading.Lock()
+    if "_continue_uri" not in state:
+      # Older versions ignored the binding's continue URI, so the scheme's
+      # could only have come from the caller.
+      self._continue_uri = getattr(
+          state.get("_auth_scheme"), "continue_uri", None
+      )
 
   @override
   def get_auth_config(self) -> AuthConfig | None:
@@ -179,14 +192,9 @@ class AgentRegistrySingleMcpToolset(McpToolset):
           resource_id,
       )
       return
-    continue_uri = (
-        self._auth_scheme.continue_uri
-        if isinstance(self._auth_scheme, GcpAuthProviderScheme)
-        else None
-    )
     try:
       auth_scheme = registry._fetch_available_auth_scheme(  # pylint: disable=protected-access
-          resource_id, source_identifier, continue_uri=continue_uri
+          resource_id, source_identifier, continue_uri=self._continue_uri
       )
     except Exception as e:  # pylint: disable=broad-except
       logger.warning(
@@ -222,8 +230,8 @@ class AgentRegistrySingleMcpToolset(McpToolset):
   @override
   async def get_tools(
       self, readonly_context: ReadonlyContext | None = None
-  ) -> List[BaseTool]:
-    tools: List[BaseTool] = await super().get_tools(readonly_context)
+  ) -> list[BaseTool]:
+    tools: list[BaseTool] = await super().get_tools(readonly_context)
 
     # Noop if there is no destination_resource_id
     if self.destination_resource_id is None:
@@ -269,24 +277,13 @@ class Endpoint(TypedDict, total=False):
   endpointId: str
   displayName: str
   description: str
-  interfaces: List[Interface]
+  interfaces: list[Interface]
   createTime: str
   updateTime: str
-  attributes: Dict[str, Any]
+  attributes: dict[str, Any]
 
 
-def _is_google_api(url: str) -> bool:
-  """Checks if the given URL points to a Google API endpoint over https."""
-  parsed_url = urlparse(url)
-  if parsed_url.scheme != "https" or not parsed_url.hostname:
-    return False
-  return (
-      parsed_url.hostname == "googleapis.com"
-      or parsed_url.hostname.endswith(".googleapis.com")
-  )
-
-
-def _update_time_key(binding: Dict[str, Any]) -> tuple[str, str]:
+def _update_time_key(binding: dict[str, Any]) -> tuple[str, str]:
   """Returns a sort key for a binding's `updateTime`, which is always in UTC."""
   # The fraction has 0, 3, 6 or 9 digits, so pad it before comparing.
   seconds, _, fraction = (
@@ -295,10 +292,10 @@ def _update_time_key(binding: Dict[str, Any]) -> tuple[str, str]:
   return seconds, fraction.ljust(9, "0")
 
 
-def _select_auth_provider(
-    bindings: List[Dict[str, Any]], resource_name: str
-) -> str | None:
-  """Returns the auth provider of the most recently updated binding.
+def _select_auth_provider_binding(
+    bindings: list[dict[str, Any]], resource_name: str
+) -> dict[str, Any] | None:
+  """Returns the `authProviderBinding` of the most recently updated binding.
 
   Args:
     bindings: Bindings targeting the resource with an auth provider.
@@ -307,7 +304,8 @@ def _select_auth_provider(
   if not bindings:
     return None
   newest = max(bindings, key=_update_time_key)
-  chosen: str = newest["authProviderBinding"]["authProvider"]
+  auth_provider_binding: dict[str, Any] = newest["authProviderBinding"]
+  chosen = auth_provider_binding["authProvider"]
   auth_providers = sorted(
       {b["authProviderBinding"]["authProvider"] for b in bindings}
   )
@@ -320,7 +318,28 @@ def _select_auth_provider(
         ", ".join(auth_providers),
         chosen,
     )
-  return chosen
+  return auth_provider_binding
+
+
+def _scheme_from_binding(
+    auth_provider_binding: dict[str, Any] | None, continue_uri: str | None
+) -> GcpAuthProviderScheme | None:
+  """Builds the auth scheme for a binding's auth provider.
+
+  Args:
+    auth_provider_binding: The binding's `authProviderBinding`, or None.
+    continue_uri: The caller's continue URI. It takes precedence over the
+      binding's.
+  """
+  if not auth_provider_binding:
+    return None
+  return GcpAuthProviderScheme(
+      name=auth_provider_binding["authProvider"],
+      scopes=auth_provider_binding.get("scopes") or None,
+      continue_uri=continue_uri
+      or auth_provider_binding.get("continueUri")
+      or None,
+  )
 
 
 class AgentRegistry:
@@ -341,7 +360,7 @@ class AgentRegistry:
       project_id: str | None = None,
       location: str | None = None,
       header_provider: (
-          Callable[[ReadonlyContext], Dict[str, str]] | None
+          Callable[[ReadonlyContext], dict[str, str]] | None
       ) = None,
   ):
     """Initializes the AgentRegistry client.
@@ -360,6 +379,7 @@ class AgentRegistry:
     self._base_path = f"projects/{self.project_id}/locations/{self.location}"
     self._header_provider = header_provider
     self._connect_lock = threading.Lock()
+    self._auth_refresh_lock = threading.Lock()
     self._connect()
 
   def _connect(self) -> None:
@@ -398,7 +418,7 @@ class AgentRegistry:
       if self._session is None:
         self._connect()
 
-  def __getstate__(self) -> Dict[str, Any]:
+  def __getstate__(self) -> dict[str, Any]:
     state = self.__dict__.copy()
     # Toolsets built here are pickled when an agent is deployed. Carrying the
     # credentials along would ship the deployer's default credentials, refresh
@@ -407,36 +427,40 @@ class AgentRegistry:
     state["_credentials"] = None
     state["_session"] = None
     del state["_connect_lock"]
+    del state["_auth_refresh_lock"]
     return state
 
-  def __setstate__(self, state: Dict[str, Any]) -> None:
+  def __setstate__(self, state: dict[str, Any]) -> None:
     self.__dict__.update(state)
     self._connect_lock = threading.Lock()
+    self._auth_refresh_lock = threading.Lock()
 
-  def _get_auth_headers(self) -> Dict[str, str]:
-    """Refreshes credentials and returns authorization headers."""
+  def _get_auth_headers(self) -> dict[str, str]:
+    """Refreshes credentials if needed and returns authorization headers."""
     self._ensure_connected()
-    try:
-      request = google.auth.transport.requests.Request()
-      self._credentials.refresh(request)
-      headers = {
-          "Authorization": f"Bearer {self._credentials.token}",
-          "Content-Type": "application/json",
-      }
-      return headers
-    except google.auth.exceptions.RefreshError as e:
-      raise RuntimeError(
-          f"Failed to refresh Google Cloud credentials: {e}"
-      ) from e
+    with self._auth_refresh_lock:
+      if not self._credentials.valid:
+        try:
+          request = google.auth.transport.requests.Request()
+          self._credentials.refresh(request)
+        except google.auth.exceptions.RefreshError as e:
+          raise RuntimeError(
+              f"Failed to refresh Google Cloud credentials: {e}"
+          ) from e
+      token = self._credentials.token
+    return {
+        "Authorization": f"Bearer {token}",
+        "Content-Type": "application/json",
+    }
 
   def _make_request(
       self,
       path: str,
       method: str = "GET",
-      params: Dict[str, Any] | None = None,
-      json_data: Dict[str, Any] | None = None,
+      params: dict[str, Any] | None = None,
+      json_data: dict[str, Any] | None = None,
       timeout: float | None = None,
-  ) -> Dict[str, Any]:
+  ) -> dict[str, Any]:
     """Helper function to make requests to the Agent Registry API."""
     self._ensure_connected()
     if path.startswith("projects/"):
@@ -460,7 +484,7 @@ class AgentRegistry:
             url, headers=headers, params=params, **kwargs
         )
       response.raise_for_status()
-      data: Dict[str, Any] = response.json()
+      data: dict[str, Any] = response.json()
       return data
     except requests.exceptions.HTTPError as e:
       # Only raise_for_status raises HTTPError here, and it sets the response.
@@ -484,7 +508,7 @@ class AgentRegistry:
       order_by: str | None = None,
       page_size: int | None = None,
       page_token: str | None = None,
-  ) -> Dict[str, Any]:
+  ) -> dict[str, Any]:
     """Helper function to execute search requests."""
     json_data: dict[str, Any] = {}
     if search_string is not None:
@@ -542,8 +566,8 @@ class AgentRegistry:
       resource_id: The stable identifier of the resource (for example an
         `agentId` or an `mcpServerId`), matched against the binding targets.
       resource_name: The resource name, only used for logging.
-      continue_uri: Optional continue URI to override what is in the auth
-        provider.
+      continue_uri: Optional continue URI to override the binding's and the
+        auth provider's.
 
     Returns:
       The scheme for the bound auth provider, or None if the resource is not
@@ -552,16 +576,14 @@ class AgentRegistry:
     if not resource_id:
       return None
     try:
-      auth_provider = _select_auth_provider(
+      auth_provider_binding = _select_auth_provider_binding(
           self._list_auth_provider_bindings("bindings", resource_id),
           resource_name,
       )
     except Exception as e:  # pylint: disable=broad-except
       logger.warning("Failed to fetch bindings for %s: %s", resource_name, e)
       return None
-    if not auth_provider:
-      return None
-    return GcpAuthProviderScheme(name=auth_provider, continue_uri=continue_uri)
+    return _scheme_from_binding(auth_provider_binding, continue_uri)
 
   def _get_deployed_agent_id(self) -> str | None:
     """Returns the Agent Registry ID of the Agent Engine deployment, if found.
@@ -614,8 +636,8 @@ class AgentRegistry:
     Args:
       resource_id: The stable identifier of the target resource.
       source_identifier: The deployed agent's Agent Registry identifier.
-      continue_uri: Optional continue URI to override what is in the auth
-        provider.
+      continue_uri: Optional continue URI to override the binding's and the
+        auth provider's.
 
     Returns:
       The scheme, or None if no binding is available to the agent.
@@ -637,18 +659,18 @@ class AgentRegistry:
         for b in bindings
         if b.get("source", {}).get("identifier") == source_identifier
     ]
-    auth_provider = _select_auth_provider(own_bindings or bindings, resource_id)
-    if not auth_provider:
-      return None
-    return GcpAuthProviderScheme(name=auth_provider, continue_uri=continue_uri)
+    return _scheme_from_binding(
+        _select_auth_provider_binding(own_bindings or bindings, resource_id),
+        continue_uri,
+    )
 
   def _list_auth_provider_bindings(
       self,
       path: str,
       resource_id: str,
-      params: Dict[str, str] | None = None,
+      params: dict[str, str] | None = None,
       timeout: float | None = None,
-  ) -> List[Dict[str, Any]]:
+  ) -> list[dict[str, Any]]:
     """Returns every binding at `path` targeting `resource_id` with an auth provider.
 
     Args:
@@ -690,7 +712,7 @@ class AgentRegistry:
       filter_str: str | None = None,
       page_size: int | None = None,
       page_token: str | None = None,
-  ) -> Dict[str, Any]:
+  ) -> dict[str, Any]:
     """Fetches a list of MCP Servers."""
     params = {}
     if filter_str:
@@ -710,7 +732,7 @@ class AgentRegistry:
       order_by: str | None = None,
       page_size: int | None = None,
       page_token: str | None = None,
-  ) -> Dict[str, Any]:
+  ) -> dict[str, Any]:
     """Searches registered MCP Servers."""
     return self._search(
         "mcpServers",
@@ -722,7 +744,7 @@ class AgentRegistry:
         page_token=page_token,
     )
 
-  def get_mcp_server(self, name: str) -> Dict[str, Any]:
+  def get_mcp_server(self, name: str) -> dict[str, Any]:
     """Retrieves details of a specific MCP Server."""
     return self._make_request(name)
 
@@ -743,8 +765,8 @@ class AgentRegistry:
       mcp_server_name: Resource name of the MCP Server.
       auth_scheme: Optional auth scheme. Resolved via bindings if omitted.
       auth_credential: Optional auth credential.
-      continue_uri: Optional continue URI to override what is in the auth
-        provider.
+      continue_uri: Optional continue URI. Overrides the one on the binding
+        and on the auth provider; only needed when neither has one.
 
     Returns:
       An McpToolset for the MCP server.
@@ -800,14 +822,16 @@ class AgentRegistry:
         url=endpoint_uri,
     )
 
-    def combined_header_provider(context: ReadonlyContext) -> Dict[str, str]:
-      headers = {}
+    async def combined_header_provider(
+        context: ReadonlyContext,
+    ) -> dict[str, str]:
+      headers: dict[str, str] = {}
       if (
           not auth_scheme
           and not auth_credential
-          and _is_google_api(endpoint_uri)
+          and _mtls_utils.is_googleapis_url(endpoint_uri)
       ):
-        headers.update(self._get_auth_headers())
+        headers.update(await asyncio.to_thread(self._get_auth_headers))
       if self._header_provider:
         headers.update(self._header_provider(context))
       return headers
@@ -821,6 +845,7 @@ class AgentRegistry:
         auth_credential=auth_credential,
         binding_registry=binding_registry,
         mcp_server_id=mcp_server_id,
+        continue_uri=continue_uri,
     )
 
   # --- Endpoint Methods ---
@@ -830,7 +855,7 @@ class AgentRegistry:
       filter_str: str | None = None,
       page_size: int | None = None,
       page_token: str | None = None,
-  ) -> Dict[str, Any]:
+  ) -> dict[str, Any]:
     """Fetches a list of Endpoints."""
     params = {}
     if filter_str:
@@ -880,7 +905,7 @@ class AgentRegistry:
       filter_str: str | None = None,
       page_size: int | None = None,
       page_token: str | None = None,
-  ) -> Dict[str, Any]:
+  ) -> dict[str, Any]:
     """Fetches a list of registered A2A Agents."""
     params = {}
     if filter_str:
@@ -900,7 +925,7 @@ class AgentRegistry:
       order_by: str | None = None,
       page_size: int | None = None,
       page_token: str | None = None,
-  ) -> Dict[str, Any]:
+  ) -> dict[str, Any]:
     """Searches registered A2A Agents."""
     return self._search(
         "agents",
@@ -912,7 +937,7 @@ class AgentRegistry:
         page_token=page_token,
     )
 
-  def get_agent_info(self, name: str) -> Dict[str, Any]:
+  def get_agent_info(self, name: str) -> dict[str, Any]:
     """Retrieves detailed metadata of a specific A2A Agent."""
     return self._make_request(name)
 
@@ -935,8 +960,8 @@ class AgentRegistry:
       auth_scheme: Optional auth scheme. Resolved via bindings if omitted.
       auth_credential: Optional auth credential.
       httpx_client: Optional shared HTTP client.
-      continue_uri: Optional continue URI to override what is in the auth
-        provider.
+      continue_uri: Optional continue URI. Overrides the one on the binding
+        and on the auth provider; only needed when neither has one.
 
     Returns:
       A RemoteA2aAgent for the registered agent.

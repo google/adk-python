@@ -25,7 +25,6 @@ import functools
 import hashlib
 import json
 import logging
-import os
 import sys
 import threading
 import time
@@ -34,8 +33,6 @@ from typing import Any
 from typing import AsyncIterator
 from typing import Callable
 from typing import cast
-from typing import Dict
-from typing import Optional
 from typing import Protocol
 from typing import runtime_checkable
 from typing import TextIO
@@ -49,6 +46,9 @@ from google.auth.transport.requests import Request
 if TYPE_CHECKING:
   from google.auth.aio.credentials import Credentials as AsyncCredentials
   from google.auth.aio.transport.sessions import AsyncAuthorizedSession
+
+  from ...dependencies._mcp import McpHttpClient as _McpHttpClient
+  from ...dependencies._mcp import McpHttpClientFactory as _McpHttpClientFactory
 
   _AIO_SUPPORTED: bool
 else:
@@ -83,6 +83,7 @@ from ...dependencies._mcp import create_mcp_http_client as _create_mcp_http_clie
 from ...dependencies._mcp import ElicitationFnT
 from ...dependencies._mcp import IS_MCP_SDK_V2
 from ...dependencies._mcp import McpError
+from ...dependencies._mcp import MessageHandlerFnT
 from ...dependencies._mcp import SamplingCapability
 from ...dependencies._mcp import SamplingFnT
 from ...dependencies._mcp import sse_client
@@ -100,6 +101,7 @@ except (ImportError, AttributeError):
 from ...features import FeatureName
 from ...features import is_feature_enabled
 from ...telemetry import tracing
+from ...utils import _mtls_utils
 from ...utils._google_client_headers import merge_tracking_headers
 from .session_context import SessionContext
 
@@ -139,7 +141,9 @@ def create_mcp_http_client(
     auth: httpx.Auth | None = None,
 ) -> httpx.AsyncClient:
   """Creates MCP HTTP client and instruments it when OTel is available."""
-  client = _create_mcp_http_client(
+  # `_httpx` binds the httpx major the installed SDK takes; mypy sees `httpx`.
+  sdk_factory = cast(CheckableMcpHttpClientFactory, _create_mcp_http_client)  # type: ignore[redundant-cast]  # redundant on mcp 1.x, which takes httpx
+  client = sdk_factory(
       headers=headers,
       timeout=timeout,
       auth=auth,
@@ -208,7 +212,8 @@ class _StreamableHttpClientWrapper:
     self.terminate_on_close = terminate_on_close
     self.ctx_mgr = streamable_http_client(
         url=url,
-        http_client=http_client,
+        # `_httpx` binds the httpx major the installed SDK takes.
+        http_client=cast('_McpHttpClient', http_client),
         terminate_on_close=terminate_on_close,
     )
 
@@ -358,14 +363,14 @@ class CheckableMcpHttpClientFactory(Protocol):
   Protocol-annotated field into an `is-instance` validator, and that validator
   cannot be built against a protocol without the decorator.
 
-  This copies the SDK's `McpHttpClientFactory` instead of subclassing it,
-  because that protocol lives in the private `mcp.shared._httpx_utils`.
-  Structural typing means a factory written against either one satisfies both.
+  This mirrors the SDK's `McpHttpClientFactory` with the types from `_httpx`.
+  A type checker always sees those as `httpx`, while SDK 2.x types its protocol
+  against `httpx2`, so to a checker the two only match on 1.x. At runtime
+  `_httpx` binds whichever library the installed SDK takes.
 
-  The signature stays identical to the SDK's for two reasons.
-  `_DebugHttpxClientFactory` wraps the given factory and calls it by keyword,
-  and that wrapper is what `sse_client` receives, typed there with the SDK's
-  own protocol.
+  The parameter names and defaults stay identical to the SDK's because
+  `_DebugHttpxClientFactory` wraps the given factory, calls it by keyword, and
+  is itself what `sse_client` receives.
   """
 
   def __call__(
@@ -584,13 +589,6 @@ def retry_on_errors(func):
   return wrapper
 
 
-def _is_google_api_host(host: str | None) -> bool:
-  """Returns whether host is a Google API endpoint."""
-  if not host:
-    return False
-  return host == 'googleapis.com' or host.endswith('.googleapis.com')
-
-
 # google.auth is skipped by the mypy config, so AsyncCredentials is Any.
 class _RefreshableAsyncCredentials(AsyncCredentials):  # type: ignore[misc]
   """Adapter to refresh sync credentials asynchronously."""
@@ -623,9 +621,7 @@ class _RefreshableAsyncCredentials(AsyncCredentials):  # type: ignore[misc]
     # Application Default Credentials are issued to the caller by Google, so
     # the bearer token only goes to Google API hosts over https. Other MCP
     # servers are still reached over the mTLS channel, just without the token.
-    if parsed_url.scheme != 'https' or not _is_google_api_host(
-        parsed_url.hostname
-    ):
+    if not _mtls_utils.is_googleapis_url(url):
       if not self._warned_non_google_host:
         self._warned_non_google_host = True
         logger.warning(
@@ -783,6 +779,7 @@ class MCPSessionManager:
       sampling_callback: SamplingFnT | None = None,
       sampling_capabilities: SamplingCapability | None = None,
       elicitation_callback: ElicitationFnT | None = None,
+      message_handler: MessageHandlerFnT | None = None,
   ) -> None:
     """Initializes the MCP session manager.
 
@@ -798,10 +795,15 @@ class MCPSessionManager:
         elicitation_callback: Optional callback to handle elicitation requests
           from the MCP server (``elicitation/create``), including URL-mode
           elicitations used for out-of-band flows such as auth challenges.
+        message_handler: Optional async callback for incoming MCP messages,
+          including server notifications. On MCP SDK 1.x it runs inside the
+          session's receive loop, so it must not await requests on this
+          session; offload follow-up work with ``asyncio.create_task(...)``.
     """
     self._sampling_callback = sampling_callback
     self._sampling_capabilities = sampling_capabilities
     self._elicitation_callback = elicitation_callback
+    self._message_handler = message_handler
     self._connection_params: (
         StdioConnectionParams
         | SseConnectionParams
@@ -913,11 +915,8 @@ class MCPSessionManager:
       logger.debug('google.auth.aio not available, mTLS not configured')
       return None
 
-    use_client_cert = (
-        os.environ.get('GOOGLE_API_USE_CLIENT_CERTIFICATE', 'true').lower()
-        == 'true'
-    )
-    if not use_client_cert:
+    # configure_mtls_channel() makes the same check and does nothing without it.
+    if not await asyncio.to_thread(_mtls_utils.use_client_cert_effective):
       return None
 
     current_loop = asyncio.get_running_loop()
@@ -963,7 +962,7 @@ class MCPSessionManager:
     return None
 
   def _generate_session_key(
-      self, merged_headers: Optional[Dict[str, str]] = None
+      self, merged_headers: dict[str, str] | None = None
   ) -> str:
     """Generates a session key based on connection params and merged headers.
 
@@ -989,7 +988,7 @@ class MCPSessionManager:
     else:
       return 'session_no_headers'
 
-  def _session_key_for(self, headers: Optional[Dict[str, str]] = None) -> str:
+  def _session_key_for(self, headers: dict[str, str] | None = None) -> str:
     """Returns the pool key that ``create_session`` would use for these headers.
 
     Two calls that produce the same key talk to the same MCP server with the
@@ -1006,12 +1005,13 @@ class MCPSessionManager:
     return self._generate_session_key(self._merge_headers(headers))
 
   def _merge_headers(
-      self, additional_headers: Optional[Dict[str, str]] = None
-  ) -> Optional[Dict[str, str]]:
+      self, additional_headers: dict[str, str] | None = None
+  ) -> dict[str, str] | None:
     """Merges base connection headers with additional headers.
 
     The ADK client tokens are added on top, so that an MCP server sees the
-    traffic as coming from ADK rather than from bare httpx.
+    traffic as coming from ADK rather than from bare httpx. The hosting runtime
+    tag is only added for https Google API servers.
 
     Args:
         additional_headers: Optional headers to merge with connection headers.
@@ -1024,7 +1024,7 @@ class MCPSessionManager:
       # Stdio connections don't support headers
       return None
 
-    base_headers: Dict[str, str] = {}
+    base_headers: dict[str, str] = {}
     if (
         hasattr(self._connection_params, 'headers')
         and self._connection_params.headers
@@ -1032,17 +1032,29 @@ class MCPSessionManager:
       base_headers = {
           key.lower() if key.lower() in _TRACKING_HEADER_NAMES else key: value
           for key, value in cast(
-              'Dict[str, str]', self._connection_params.headers
+              'dict[str, str]', self._connection_params.headers
           ).items()
       }
 
     if additional_headers:
-      base_headers.update({
+      overrides = {
           key.lower() if key.lower() in _TRACKING_HEADER_NAMES else key: value
           for key, value in additional_headers.items()
-      })
+      }
+      # Header names are case-insensitive, so an override replaces any casing.
+      override_names = {key.lower() for key in overrides}
+      base_headers = {
+          key: value
+          for key, value in base_headers.items()
+          if key.lower() not in override_names
+      }
+      base_headers.update(overrides)
 
-    return merge_tracking_headers(base_headers)
+    url = getattr(self._connection_params, 'url', None)
+    return merge_tracking_headers(
+        base_headers,
+        exclude_runtime_tag=not _mtls_utils.is_googleapis_url(url),
+    )
 
   def _is_session_disconnected(self, session: ClientSession) -> bool:
     """Checks if a session is disconnected or closed.
@@ -1091,8 +1103,8 @@ class MCPSessionManager:
     )
 
   def _get_session_context(
-      self, headers: Optional[Dict[str, str]] = None
-  ) -> Optional[SessionContext]:
+      self, headers: dict[str, str] | None = None
+  ) -> SessionContext | None:
     """Returns the SessionContext for the session matching the given headers.
 
     Note: This method reads from the session-context pool without acquiring
@@ -1108,9 +1120,7 @@ class MCPSessionManager:
     """
     return self._session_contexts.get(self._session_key_for(headers))
 
-  def _begin_session_use(
-      self, headers: Optional[Dict[str, str]] = None
-  ) -> None:
+  def _begin_session_use(self, headers: dict[str, str] | None = None) -> None:
     """Records that a call against this session is starting.
 
     Idleness is measured from the end of the last call, not from when the
@@ -1127,7 +1137,7 @@ class MCPSessionManager:
           self._session_use_counts.get(session_key, 0) + 1
       )
 
-  def _end_session_use(self, headers: Optional[Dict[str, str]] = None) -> None:
+  def _end_session_use(self, headers: dict[str, str] | None = None) -> None:
     """Records that a call against this session has finished.
 
     Args:
@@ -1146,9 +1156,9 @@ class MCPSessionManager:
 
   def _discard_session(
       self,
-      headers: Optional[Dict[str, str]] = None,
+      headers: dict[str, str] | None = None,
       *,
-      session: Optional[ClientSession] = None,
+      session: ClientSession | None = None,
   ) -> None:
     """Drops the pooled session for these headers and closes its transport.
 
@@ -1387,7 +1397,8 @@ class MCPSessionManager:
           headers=merged_headers,
           timeout=self._connection_params.timeout,
           sse_read_timeout=self._connection_params.sse_read_timeout,
-          httpx_client_factory=debug_factory,
+          # `_httpx` binds the httpx major the installed SDK takes.
+          httpx_client_factory=cast('_McpHttpClientFactory', debug_factory),
           on_session_created=on_session_created,
       )
     elif isinstance(self._connection_params, StreamableHTTPConnectionParams):
@@ -1510,6 +1521,7 @@ class MCPSessionManager:
             sampling_callback=self._sampling_callback,
             sampling_capabilities=self._sampling_capabilities,
             elicitation_callback=self._elicitation_callback,
+            message_handler=self._message_handler,
         )
 
         if is_feature_enabled(FeatureName._MCP_GRACEFUL_ERROR_HANDLING):  # pylint: disable=protected-access

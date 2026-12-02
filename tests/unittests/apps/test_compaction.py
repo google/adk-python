@@ -12,17 +12,18 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import asyncio
 import json
 import unittest
 from unittest.mock import AsyncMock
 from unittest.mock import Mock
 
 from google.adk.agents.base_agent import BaseAgent
+from google.adk.apps import compaction as compaction_module
 from google.adk.apps.app import App
 from google.adk.apps.app import EventsCompactionConfig
 from google.adk.apps.base_events_summarizer import BaseEventsSummarizer
 from google.adk.apps.compaction import _run_compaction_for_sliding_window
-import google.adk.apps.compaction as compaction_module
 from google.adk.apps.llm_event_summarizer import LlmEventSummarizer
 from google.adk.auth.auth_schemes import CustomAuthScheme
 from google.adk.auth.auth_tool import AuthConfig
@@ -31,8 +32,11 @@ from google.adk.events.event_actions import EventActions
 from google.adk.events.event_actions import EventCompaction
 from google.adk.flows.llm_flows import contents as _contents
 from google.adk.sessions.base_session_service import BaseSessionService
+from google.adk.sessions.in_memory_session_service import InMemorySessionService
 from google.adk.sessions.session import Session
 from google.adk.tools.tool_confirmation import ToolConfirmation
+from google.genai import _extra_utils as genai_extra_utils
+from google.genai import errors as genai_errors
 from google.genai import types
 from google.genai.types import Content
 from google.genai.types import Part
@@ -546,9 +550,10 @@ class TestCompaction(unittest.IsolatedAsyncioTestCase):
         self._create_compacted_event(1.0, 1.0, 'S'),
         self._create_event(2.0, 'inv2', 'b' * 20, prompt_token_count=50),
     ]
+    # The count misses the event that reports it, so its 20 chars are added.
     self.assertEqual(
         compaction_module._latest_prompt_token_count(events_with_post_count),
-        50,
+        50 + 20 // 4,
     )
 
   def test_latest_prompt_token_count_fallback_uses_effective_contents(self):
@@ -596,7 +601,8 @@ class TestCompaction(unittest.IsolatedAsyncioTestCase):
         events, agent_name='worker'
     )
 
-    self.assertEqual(token_count, 5000)
+    # The worker's count, plus an estimate for the events from it onward.
+    self.assertGreaterEqual(token_count, 5000)
 
   def test_latest_prompt_token_count_without_agent_name_uses_latest(self):
     events = [
@@ -606,7 +612,81 @@ class TestCompaction(unittest.IsolatedAsyncioTestCase):
 
     token_count = compaction_module._latest_prompt_token_count(events)
 
-    self.assertEqual(token_count, 100)
+    # The formatter's count, plus its own 'response' text.
+    self.assertEqual(token_count, 100 + len('response') // 4)
+
+  def test_latest_prompt_token_count_counts_resumed_long_running_response(
+      self,
+  ):
+    long_running_call = types.FunctionCall(id='lr1', name='approve', args={})
+    events = [
+        self._create_event(1.0, 'inv1', 'hi'),
+        Event(
+            timestamp=2.0,
+            invocation_id='inv1',
+            author='agent',
+            content=Content(
+                role='model', parts=[Part(function_call=long_running_call)]
+            ),
+            long_running_tool_ids={'lr1'},
+            usage_metadata=types.GenerateContentResponseUsageMetadata(
+                prompt_token_count=100
+            ),
+        ),
+        Event(
+            timestamp=3.0,
+            invocation_id='inv1',
+            author='agent',
+            content=Content(
+                role='user',
+                parts=[
+                    Part(
+                        function_response=types.FunctionResponse(
+                            id='lr1',
+                            name='approve',
+                            response={'status': 'pending'},
+                        )
+                    )
+                ],
+            ),
+        ),
+        Event(
+            timestamp=4.0,
+            invocation_id='inv1',
+            author='agent',
+            content=Content(
+                role='model', parts=[Part(text='waiting for approval')]
+            ),
+            usage_metadata=types.GenerateContentResponseUsageMetadata(
+                prompt_token_count=150
+            ),
+        ),
+        Event(
+            timestamp=5.0,
+            invocation_id='inv2',
+            author='user',
+            content=Content(
+                role='user',
+                parts=[
+                    Part(
+                        function_response=types.FunctionResponse(
+                            id='lr1',
+                            name='approve',
+                            response={'result': 'a' * 4000},
+                        )
+                    )
+                ],
+            ),
+        ),
+    ]
+
+    with self.assertNoLogs('google_adk', level='WARNING'):
+      token_count = compaction_module._latest_prompt_token_count(
+          events, agent_name='agent'
+      )
+
+    # The resumed result answers a call made before the latest count.
+    self.assertGreaterEqual(token_count, 150 + 4000 // 4)
 
   async def test_summarizer_failure_does_not_end_the_invocation(self):
     app = App(
@@ -2305,6 +2385,86 @@ async def test_run_compaction_for_token_threshold_with_agent_name():
 
 
 @pytest.mark.asyncio
+async def test_token_threshold_counts_tool_responses_after_latest_prompt_count():
+  """Tool output appended after the last model call counts toward the threshold.
+
+  The last model call measured 200 prompt tokens, under the threshold of 300,
+  but the tool response it triggered adds ~500 more, so the next request is
+  over the threshold and must be compacted before it is sent.
+  """
+  # pylint: disable=protected-access
+  session = Session(
+      app_name='app',
+      user_id='user',
+      id='session-id',
+      events=[
+          _create_trace_test_event(
+              timestamp=1.0, invocation_id='inv1', text='question'
+          ),
+          Event(
+              timestamp=2.0,
+              invocation_id='inv1',
+              author='agent',
+              content=Content(
+                  role='model',
+                  parts=[
+                      Part(
+                          function_call=types.FunctionCall(
+                              id='call1', name='read_file', args={}
+                          )
+                      )
+                  ],
+              ),
+              usage_metadata=types.GenerateContentResponseUsageMetadata(
+                  prompt_token_count=200
+              ),
+          ),
+          Event(
+              timestamp=3.0,
+              invocation_id='inv1',
+              author='agent',
+              content=Content(
+                  role='user',
+                  parts=[
+                      Part(
+                          function_response=types.FunctionResponse(
+                              id='call1',
+                              name='read_file',
+                              response={'result': 'a' * 2000},
+                          )
+                      )
+                  ],
+              ),
+          ),
+      ],
+  )
+  session_service = AsyncMock(spec=BaseSessionService)
+  compacted_event = _create_trace_compacted_event(
+      start_ts=1.0, end_ts=3.0, summary_text='summary'
+  )
+  summarizer = _StubSummarizer(compacted_event)
+  config = EventsCompactionConfig(
+      summarizer=summarizer,
+      compaction_interval=999,
+      overlap_size=0,
+      token_threshold=300,
+      event_retention_size=0,
+  )
+
+  compacted = (
+      await compaction_module._run_compaction_for_token_threshold_config(
+          config=config,
+          session=session,
+          session_service=session_service,
+          agent=Mock(spec=BaseAgent),
+          agent_name='agent',
+      )
+  )
+
+  assert compacted
+
+
+@pytest.mark.asyncio
 async def test_run_compaction_for_sliding_window_adds_summary_trace(
     span_exporter: InMemorySpanExporter,
 ):
@@ -2362,15 +2522,23 @@ async def test_run_compaction_for_sliding_window_adds_summary_trace(
       summary_span.attributes['gen_ai.compaction.result_event_id']
       == 'compacted-event-id'
   )
+  assert 'error.type' not in summary_span.attributes
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    'error, expected_error_type',
+    [
+        (RuntimeError('summarizer model is unavailable'), 'RuntimeError'),
+        (genai_errors.ClientError(429, {'message': 'quota exceeded'}), '429'),
+    ],
+)
 async def test_summarizer_failure_marks_the_compaction_span_as_error(
     span_exporter: InMemorySpanExporter,
+    error: Exception,
+    expected_error_type: str,
 ):
-  summarizer = _StubSummarizer(
-      None, error=RuntimeError('summarizer model is unavailable')
-  )
+  summarizer = _StubSummarizer(None, error=error)
   app = App(
       name='test',
       root_agent=Mock(spec=BaseAgent),
@@ -2406,7 +2574,8 @@ async def test_summarizer_failure_marks_the_compaction_span_as_error(
       if span.name == 'compact_events sliding_window'
   )
   assert summary_span.status.status_code == StatusCode.ERROR
-  assert summary_span.status.description == 'RuntimeError'
+  assert summary_span.status.description == type(error).__name__
+  assert summary_span.attributes['error.type'] == expected_error_type
 
 
 @pytest.mark.asyncio
@@ -3028,3 +3197,241 @@ def test_find_active_task_scope_ignores_compaction_events_with_synthetic_invocat
 
   # Act / Assert
   assert runners._find_active_task_scope(session) is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('mode', ['sliding', 'token'])
+@pytest.mark.parametrize(
+    'pre_abort', [False, True], ids=['inflight', 'pre_abort']
+)
+async def test_compaction_cancels_inflight_summarizer_on_abort(
+    mode: str, pre_abort: bool
+):
+  """Cancels in-flight summarization and skips persisting on abort."""
+  # pylint: disable=protected-access
+  started, cancelled, sig = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+  async def _slow(*, events):
+    del events
+    started.set()
+    try:
+      await asyncio.sleep(10)
+    except asyncio.CancelledError:
+      cancelled.set()
+      raise
+
+  summarizer = AsyncMock(spec=BaseEventsSummarizer)
+  summarizer.maybe_summarize_events.side_effect = _slow
+  svc, agent = AsyncMock(spec=BaseSessionService), BaseAgent(name='root')
+  ev = _create_trace_test_event(
+      timestamp=1.0, invocation_id='inv1', text='x' * 400
+  )
+  session = Session(app_name='t', user_id='u', id='s', events=[ev])
+  cfg = EventsCompactionConfig(
+      summarizer=summarizer,
+      compaction_interval=1,
+      overlap_size=0,
+      token_threshold=10 if mode == 'token' else None,
+      event_retention_size=0 if mode == 'token' else None,
+  )
+  app = App(name='t', root_agent=agent, events_compaction_config=cfg)
+
+  async def _drive():
+    if mode == 'sliding':
+      return [
+          e
+          async for e in _run_compaction_for_sliding_window(
+              app, session, svc, abort_signal=sig
+          )
+      ]
+    return await compaction_module._run_compaction_for_token_threshold_config(
+        config=cfg,
+        session=session,
+        session_service=svc,
+        agent=agent,
+        abort_signal=sig,
+    )
+
+  if pre_abort:
+    sig.set()
+    assert not await _drive()
+    assert not started.is_set()
+  else:
+    task = asyncio.create_task(_drive())
+    await started.wait()
+    sig.set()
+    assert not await asyncio.wait_for(task, timeout=0.5)
+    assert cancelled.is_set()
+  svc.append_event.assert_not_called()
+
+
+def _merge_continuation_usage(
+    hop0_prompt_tokens: int, hop1_prompt_tokens: int
+) -> types.GenerateContentResponseUsageMetadata:
+  """Merges two continuation hops with the GenAI SDK's real model merger."""
+  hop0 = types.GenerateContentResponseUsageMetadata(
+      prompt_token_count=hop0_prompt_tokens,
+      candidates_token_count=65_000,
+      total_token_count=hop0_prompt_tokens + 65_000,
+  )
+  hop1 = types.GenerateContentResponseUsageMetadata(
+      prompt_token_count=hop1_prompt_tokens,
+      candidates_token_count=60_000,
+      total_token_count=hop1_prompt_tokens + 60_000,
+  )
+  return genai_extra_utils.merge_pydantic_models(hop0, hop1)
+
+
+def test_latest_prompt_token_count_uses_initial_prompt_on_multihop():
+  """Uses hop 0 prompt tokens rather than the cumulative multi-hop total."""
+  # pylint: disable=protected-access
+  merged_usage = _merge_continuation_usage(80_000, 145_000)
+  event = Event(
+      timestamp=1.0,
+      invocation_id='inv1',
+      author='agent',
+      content=Content(role='model', parts=[Part(text='done')]),
+      usage_metadata=merged_usage,
+  )
+
+  token_count = compaction_module._latest_prompt_token_count(
+      [event], agent_name='agent'
+  )
+
+  assert merged_usage.prompt_token_count == 225_000
+  assert token_count == 80_000 + len('done') // 4
+
+
+@pytest.mark.asyncio
+async def test_token_threshold_does_not_compact_on_multihop_sum():
+  """Skips compaction when hop 0 plus tail stays below the token threshold."""
+  # pylint: disable=protected-access
+  merged_usage = _merge_continuation_usage(80_000, 145_000)
+  session = Session(
+      app_name='app',
+      user_id='user',
+      id='session-id',
+      events=[
+          _create_trace_test_event(
+              timestamp=1.0, invocation_id='inv1', text='first turn'
+          ),
+          _create_trace_test_event(
+              timestamp=2.0, invocation_id='inv2', text='second turn'
+          ),
+          Event(
+              timestamp=3.0,
+              invocation_id='inv3',
+              author='agent',
+              content=Content(role='model', parts=[Part(text='done')]),
+              usage_metadata=merged_usage,
+          ),
+      ],
+  )
+  session_service = AsyncMock(spec=BaseSessionService)
+  compacted_event = _create_trace_compacted_event(
+      start_ts=1.0, end_ts=2.0, summary_text='summary'
+  )
+  summarizer = _StubSummarizer(compacted_event)
+  config = EventsCompactionConfig(
+      summarizer=summarizer,
+      token_threshold=100_000,
+      event_retention_size=1,
+  )
+
+  compacted = (
+      await compaction_module._run_compaction_for_token_threshold_config(
+          config=config,
+          session=session,
+          session_service=session_service,
+          agent=Mock(spec=BaseAgent),
+          agent_name='agent',
+      )
+  )
+
+  assert not compacted
+  assert summarizer.called_with_events is None
+  session_service.append_event.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_in_memory_session_preserves_initial_prompt_token_count():
+  """InMemorySessionService keeps hop 0 prompt tokens across reloads."""
+  # pylint: disable=protected-access
+  merged_usage = _merge_continuation_usage(80_000, 145_000)
+  session_service = InMemorySessionService()
+  session = await session_service.create_session(
+      app_name='app', user_id='user', session_id='s1'
+  )
+  event = Event(
+      timestamp=1.0,
+      invocation_id='inv1',
+      author='agent',
+      content=Content(role='model', parts=[Part(text='done')]),
+      usage_metadata=merged_usage,
+  )
+
+  await session_service.append_event(session, event)
+  reloaded = await session_service.get_session(
+      app_name='app', user_id='user', session_id='s1'
+  )
+
+  assert reloaded is not None
+  assert len(reloaded.events) == 1
+  reloaded_usage = reloaded.events[0].usage_metadata
+  assert reloaded_usage is not None
+  assert reloaded_usage is not merged_usage
+  assert reloaded_usage.prompt_token_count == 225_000
+  assert reloaded_usage.initial_prompt_token_count == 80_000
+  assert (
+      compaction_module._latest_prompt_token_count(
+          reloaded.events, agent_name='agent'
+      )
+      == 80_000 + len('done') // 4
+  )
+
+
+@pytest.mark.parametrize('prompt_token_count', [0, 500])
+def test_latest_prompt_token_count_single_hop_unchanged(
+    prompt_token_count: int,
+):
+  """Single-hop responses keep using prompt_token_count plus unmeasured tail."""
+  # pylint: disable=protected-access
+  usage_metadata = types.GenerateContentResponseUsageMetadata(
+      prompt_token_count=prompt_token_count,
+      candidates_token_count=20,
+  )
+  event = Event(
+      timestamp=1.0,
+      invocation_id='inv1',
+      author='agent',
+      content=Content(role='model', parts=[Part(text='done')]),
+      usage_metadata=usage_metadata,
+  )
+
+  token_count = compaction_module._latest_prompt_token_count(
+      [event], agent_name='agent'
+  )
+
+  assert usage_metadata.initial_prompt_token_count == prompt_token_count
+  assert token_count == prompt_token_count + len('done') // 4
+
+
+def test_latest_prompt_token_count_none_prompt_falls_back_to_estimate():
+  """Usage metadata with prompt_token_count=None falls back to char estimate."""
+  # pylint: disable=protected-access
+  event = Event(
+      timestamp=1.0,
+      invocation_id='inv1',
+      author='agent',
+      content=Content(role='model', parts=[Part(text='abcdefgh')]),
+      usage_metadata=types.GenerateContentResponseUsageMetadata(
+          prompt_token_count=None,
+          candidates_token_count=20,
+      ),
+  )
+
+  token_count = compaction_module._latest_prompt_token_count(
+      [event], agent_name='agent'
+  )
+
+  assert token_count == len('abcdefgh') // 4

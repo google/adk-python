@@ -30,13 +30,13 @@ from google.adk.agents.context import Context
 from google.adk.apps.app import App
 from google.adk.apps.app import ResumabilityConfig
 from google.adk.events._interrupts import extract_event_interrupt_ids
-from google.adk.events._node_path_builder import _NodePathBuilder
+from google.adk.events._node_path_builder import NodePathBuilder
 from google.adk.events.event import Event
 from google.adk.events.event import Event as AdkEvent
 from google.adk.events.request_input import RequestInput
 from google.adk.runners import Runner
 from google.adk.sessions import InMemorySessionService
-from google.adk.utils._sync_runner import _use_sync_callable_runner
+from google.adk.utils._sync_runner import use_sync_callable_runner
 from google.adk.workflow import FunctionNode
 from google.adk.workflow import START
 from google.adk.workflow._function_node import _sync_to_async_gen
@@ -1173,8 +1173,8 @@ async def test_output_schema_inferred_validates_dict(
       for e in events
       if isinstance(e, Event)
       and e.output is not None
-      and _NodePathBuilder.from_string(e.node_info.path).is_direct_child_of(
-          _NodePathBuilder.from_string('wf@1')
+      and NodePathBuilder.from_string(e.node_info.path).is_direct_child_of(
+          NodePathBuilder.from_string('wf@1')
       )
   ]
   assert len(data_events) == 1
@@ -1247,8 +1247,8 @@ async def test_output_schema_inferred_coerces_defaults(
       for e in events
       if isinstance(e, Event)
       and e.output is not None
-      and _NodePathBuilder.from_string(e.node_info.path).is_direct_child_of(
-          _NodePathBuilder.from_string('wf@1')
+      and NodePathBuilder.from_string(e.node_info.path).is_direct_child_of(
+          NodePathBuilder.from_string('wf@1')
       )
   ]
   assert len(data_events) == 1
@@ -1279,8 +1279,8 @@ async def test_output_schema_inferred_from_return_hint(
       for e in events
       if isinstance(e, Event)
       and e.output is not None
-      and _NodePathBuilder.from_string(e.node_info.path).is_direct_child_of(
-          _NodePathBuilder.from_string('wf@1')
+      and NodePathBuilder.from_string(e.node_info.path).is_direct_child_of(
+          NodePathBuilder.from_string('wf@1')
       )
   ]
   assert len(data_events) == 1
@@ -1315,8 +1315,8 @@ async def test_output_schema_inferred_type_coercion(
       for e in events
       if isinstance(e, Event)
       and e.output is not None
-      and _NodePathBuilder.from_string(e.node_info.path).is_direct_child_of(
-          _NodePathBuilder.from_string('wf@1')
+      and NodePathBuilder.from_string(e.node_info.path).is_direct_child_of(
+          NodePathBuilder.from_string('wf@1')
       )
   ]
   assert len(data_events) == 1
@@ -1344,8 +1344,8 @@ async def test_output_schema_none_return(request: pytest.FixtureRequest):
       for e in events
       if isinstance(e, Event)
       and e.output is not None
-      and _NodePathBuilder.from_string(e.node_info.path).is_direct_child_of(
-          _NodePathBuilder.from_string('wf@1')
+      and NodePathBuilder.from_string(e.node_info.path).is_direct_child_of(
+          NodePathBuilder.from_string('wf@1')
       )
   ]
   assert len(data_events) == 1
@@ -1372,8 +1372,8 @@ async def test_output_schema_validates_returned_event_data(
       for e in events
       if isinstance(e, Event)
       and e.output is not None
-      and _NodePathBuilder.from_string(e.node_info.path).is_direct_child_of(
-          _NodePathBuilder.from_string('wf@1')
+      and NodePathBuilder.from_string(e.node_info.path).is_direct_child_of(
+          NodePathBuilder.from_string('wf@1')
       )
   ]
   assert len(data_events) == 1
@@ -1562,8 +1562,8 @@ async def test_input_schema_none_passthrough(request: pytest.FixtureRequest):
       for e in events
       if isinstance(e, Event)
       and e.output is not None
-      and _NodePathBuilder.from_string(e.node_info.path).is_direct_child_of(
-          _NodePathBuilder.from_string('wf@1')
+      and NodePathBuilder.from_string(e.node_info.path).is_direct_child_of(
+          NodePathBuilder.from_string('wf@1')
       )
   ]
   assert any(e.output == 'got: None' for e in data_events)
@@ -2116,7 +2116,7 @@ async def test_sync_generator_cancelled_mid_next_raises_cancelled_error() -> (
     )
 
   try:
-    with _use_sync_callable_runner(run_on_executor):
+    with use_sync_callable_runner(run_on_executor):
       agen = _sync_to_async_gen(slow_gen())
       next_task = asyncio.create_task(agen.__anext__())
       await asyncio.to_thread(started.wait, 5)
@@ -2161,7 +2161,7 @@ async def test_sync_generator_preserves_thread_local_state_across_yields() -> (
     )
 
   try:
-    with _use_sync_callable_runner(run_on_executor):
+    with use_sync_callable_runner(run_on_executor):
       items = [item async for item in _sync_to_async_gen(stateful_gen())]
   finally:
     executor.shutdown(wait=True)
@@ -2203,7 +2203,7 @@ async def test_sync_generator_driving_nested_generator_does_not_deadlock() -> (
     return [item async for item in _sync_to_async_gen(outer_gen())]
 
   try:
-    with _use_sync_callable_runner(run_on_executor):
+    with use_sync_callable_runner(run_on_executor):
       items = await asyncio.wait_for(drain_outer(), timeout=5)
   finally:
     executor.shutdown(wait=True, cancel_futures=True)
@@ -2229,7 +2229,7 @@ async def test_concurrent_sync_generators_do_not_hold_pool_workers_between_yield
     )
 
   try:
-    with _use_sync_callable_runner(run_on_executor):
+    with use_sync_callable_runner(run_on_executor):
       gens = [_sync_to_async_gen(two_step_gen(i)) for i in range(3)]
       try:
         first_items = [
@@ -2279,7 +2279,7 @@ async def test_concurrent_sync_generator_steps_are_bounded_by_max_workers() -> (
     return [item async for item in _sync_to_async_gen(slow_gen(idx))]
 
   try:
-    with _use_sync_callable_runner(run_on_executor):
+    with use_sync_callable_runner(run_on_executor):
       results = await asyncio.wait_for(
           asyncio.gather(*(consume(i) for i in range(3))), timeout=10
       )
@@ -2310,7 +2310,7 @@ async def test_sync_generator_finally_raising_does_not_hang_pool_worker() -> (
     )
 
   try:
-    with _use_sync_callable_runner(run_on_executor):
+    with use_sync_callable_runner(run_on_executor):
       # Exhaustion path: finally raises inside next().
       agen = _sync_to_async_gen(raising_finally_gen())
       assert await asyncio.wait_for(agen.__anext__(), timeout=2) == 1
@@ -2357,7 +2357,7 @@ async def test_sync_generator_closed_as_step_enters_pool_does_not_hang() -> (
     )
 
   try:
-    with _use_sync_callable_runner(gated_runner):
+    with use_sync_callable_runner(gated_runner):
       agen = _sync_to_async_gen(simple_gen())
       gate.set()
       assert await asyncio.wait_for(agen.__anext__(), timeout=2) == 1
@@ -2475,3 +2475,147 @@ async def test_node_input_binding_coerces_parameters_once() -> None:
       '7:5',
   ]
   assert validations == 1
+
+
+@pytest.mark.asyncio
+async def test_function_node_with_type_checking_context_and_unresolved_hint() -> (
+    None
+):
+  """FunctionNode resolves Context and sibling hints when a parameter is TYPE_CHECKING-only."""
+  import types as py_types
+
+  isolated_globals = {
+      '__builtins__': __builtins__,
+      '_OutputModel': _OutputModel,
+  }
+  fn = py_types.FunctionType(
+      (
+          lambda ctx, item, helper='fallback': (
+              f'{item.name}:{item.value}:{helper}'
+          )
+      ).__code__,
+      isolated_globals,
+      name='step_with_unresolved',
+      argdefs=('fallback',),
+  )
+  fn.__annotations__ = {
+      'ctx': 'Context',
+      'item': '_OutputModel',
+      'helper': 'UnresolvedHelper | str',
+      'return': 'str',
+  }
+
+  node = FunctionNode(func=fn, parameter_binding='node_input')
+
+  def produce() -> dict[str, Any]:
+    return {'item': {'name': 'ok', 'value': 9}, 'helper': 'custom'}
+
+  agent = Workflow(
+      name='wf_unresolved_hint',
+      edges=[(START, produce), (produce, node)],
+  )
+  events, _, _ = await run_workflow(agent)
+  assert [e.output for e in get_output_events(events)] == [
+      {'item': {'name': 'ok', 'value': 9}, 'helper': 'custom'},
+      'ok:9:custom',
+  ]
+
+
+@pytest.mark.asyncio
+async def test_function_node_coerce_param_skips_arbitrary_non_pydantic_type(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+  """FunctionNode logs warnings and passes through arbitrary types TypeAdapter cannot build."""
+  import logging
+
+  class _ArbitraryCustomObj:
+
+    def __init__(self, val: int):
+      self.val = val
+
+  custom = _ArbitraryCustomObj(42)
+
+  def produce() -> dict[str, Any]:
+    return {'obj': custom}
+
+  def consume(obj: _ArbitraryCustomObj) -> int:
+    return obj.val
+
+  with caplog.at_level(
+      logging.WARNING, logger='google_adk.google.adk.workflow._function_node'
+  ):
+    node = FunctionNode(func=consume, parameter_binding='node_input')
+    agent = Workflow(
+        name='wf_arbitrary_type',
+        edges=[(START, produce), (produce, node)],
+    )
+    events_first, _, _ = await run_workflow(agent)
+    events_second, _, _ = await run_workflow(agent)
+
+  assert [e.output for e in get_output_events(events_first)] == [
+      {'obj': custom},
+      42,
+  ]
+  assert [e.output for e in get_output_events(events_second)] == [
+      {'obj': custom},
+      42,
+  ]
+  coercion_warnings = [
+      record
+      for record in caplog.records
+      if "Skipping coercion for parameter 'obj' of FunctionNode 'consume'"
+      in record.getMessage()
+  ]
+  assert len(coercion_warnings) == 1
+  assert any(
+      "Skipping input schema inference for FunctionNode 'consume'"
+      in record.getMessage()
+      for record in caplog.records
+  )
+
+
+@pytest.mark.asyncio
+async def test_function_node_coerce_param_skips_incomplete_pydantic_model(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+  """FunctionNode logs a warning once and skips coercion when a BaseModel has an unresolved forward ref."""
+  import logging
+
+  class _IncompleteModel(BaseModel):
+    x: int
+    missing: '_UnresolvedForwardRefType | None' = None  # noqa: F821
+
+  raw_payload = {'x': 7}
+
+  def produce() -> dict[str, Any]:
+    return {'payload': raw_payload}
+
+  def consume(payload: _IncompleteModel) -> int:
+    return payload['x']  # type: ignore[index]
+
+  with caplog.at_level(
+      logging.WARNING, logger='google_adk.google.adk.workflow._function_node'
+  ):
+    node = FunctionNode(func=consume, parameter_binding='node_input')
+    agent = Workflow(
+        name='wf_incomplete_model',
+        edges=[(START, produce), (produce, node)],
+    )
+    events_first, _, _ = await run_workflow(agent)
+    events_second, _, _ = await run_workflow(agent)
+
+  assert [e.output for e in get_output_events(events_first)] == [
+      {'payload': raw_payload},
+      7,
+  ]
+  assert [e.output for e in get_output_events(events_second)] == [
+      {'payload': raw_payload},
+      7,
+  ]
+  coercion_warnings = [
+      record
+      for record in caplog.records
+      if "Skipping coercion for parameter 'payload' of FunctionNode 'consume'"
+      in record.getMessage()
+  ]
+  assert len(coercion_warnings) == 1

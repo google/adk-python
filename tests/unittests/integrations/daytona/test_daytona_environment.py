@@ -14,6 +14,8 @@
 
 """Tests for DaytonaEnvironment."""
 
+import contextlib
+from pathlib import Path
 from unittest import mock
 
 import daytona
@@ -118,10 +120,9 @@ async def test_close_deletes_sandbox_and_is_idempotent(daytona_patch, sandbox):
   client.close.assert_awaited_once()
 
 
-async def test_working_dir_requires_initialize():
+async def test_working_dir_is_known_before_initialize():
   env = DaytonaEnvironment()
-  with pytest.raises(RuntimeError):
-    _ = env.working_dir
+  assert env.working_dir == Path("/workspaces")
 
 
 async def test_execute_before_initialize_raises():
@@ -194,6 +195,120 @@ async def test_read_file_missing_raises(daytona_patch, sandbox):
     await env.read_file("missing.txt")
 
 
+async def test_read_file_stream_matches_read_file(daytona_patch, sandbox):
+  async def _stream():
+    yield b"da"
+    yield b"ta"
+
+  sandbox.fs.download_file.return_value = b"data"
+  sandbox.fs.download_file_stream = mock.AsyncMock(return_value=_stream())
+  env = DaytonaEnvironment()
+  await env.initialize()
+
+  chunks = [chunk async for chunk in env.read_file_stream("notes.txt")]
+
+  assert chunks == [b"da", b"ta"]
+  assert b"".join(chunks) == await env.read_file("notes.txt")
+  sandbox.fs.download_file_stream.assert_awaited_once_with(
+      "/workspaces/notes.txt"
+  )
+
+
+async def test_read_file_stream_raises_file_not_found_on_daytona_not_found(
+    daytona_patch, sandbox
+):
+  async def _stream():
+    raise DaytonaNotFoundError("not found")
+    yield b""  # Makes this an async generator.
+
+  sandbox.fs.download_file_stream = mock.AsyncMock(return_value=_stream())
+  env = DaytonaEnvironment()
+  await env.initialize()
+
+  with pytest.raises(FileNotFoundError):
+    async for _ in env.read_file_stream("missing.txt"):
+      pass
+
+
+async def test_read_file_stream_empty_file_matches_read_file(
+    daytona_patch, sandbox
+):
+  async def _stream():
+    raise DaytonaError("No file data received for: /workspaces/empty.txt")
+    yield b""  # Makes this an async generator.
+
+  sandbox.fs.download_file.return_value = b""
+  sandbox.fs.download_file_stream = mock.AsyncMock(return_value=_stream())
+  env = DaytonaEnvironment()
+  await env.initialize()
+
+  chunks = [chunk async for chunk in env.read_file_stream("empty.txt")]
+
+  assert b"".join(chunks) == b""
+  sandbox.fs.download_file.assert_awaited_once_with("/workspaces/empty.txt")
+
+
+async def test_read_file_stream_error_before_data_propagates(
+    daytona_patch, sandbox
+):
+  async def _stream():
+    raise DaytonaError("permission denied")
+    yield b""  # Makes this an async generator.
+
+  sandbox.fs.download_file_stream = mock.AsyncMock(return_value=_stream())
+  env = DaytonaEnvironment()
+  await env.initialize()
+
+  with pytest.raises(DaytonaError, match="permission denied"):
+    async for _ in env.read_file_stream("notes.txt"):
+      pass
+  sandbox.fs.download_file.assert_not_awaited()
+
+
+async def test_read_file_stream_error_after_data_propagates(
+    daytona_patch, sandbox
+):
+  async def _stream():
+    yield b"da"
+    raise DaytonaError("connection reset")
+
+  sandbox.fs.download_file_stream = mock.AsyncMock(return_value=_stream())
+  env = DaytonaEnvironment()
+  await env.initialize()
+
+  with pytest.raises(DaytonaError, match="connection reset"):
+    async for _ in env.read_file_stream("notes.txt"):
+      pass
+  sandbox.fs.download_file.assert_not_awaited()
+
+
+async def test_read_file_stream_closes_sdk_stream_on_early_exit(
+    daytona_patch, sandbox
+):
+  closed = False
+
+  async def _stream():
+    nonlocal closed
+    try:
+      yield b"first"
+      yield b"second"
+    finally:
+      closed = True
+
+  sandbox.fs.download_file_stream = mock.AsyncMock(return_value=_stream())
+  env = DaytonaEnvironment()
+  await env.initialize()
+
+  read_chunks: list[bytes] = []
+  async with contextlib.aclosing(env.read_file_stream("notes.txt")) as stream:
+    async for chunk in stream:
+      read_chunks.append(chunk)
+      break
+
+  assert read_chunks == [b"first"]
+  assert closed is True
+
+
 async def test_write_file_resolves_relative_path(daytona_patch, sandbox):
   env = DaytonaEnvironment()
   await env.initialize()
@@ -245,3 +360,33 @@ async def test_read_file_raises_file_not_found_on_daytona_not_found(
 
   with pytest.raises(FileNotFoundError):
     await env.read_file("missing.txt")
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "../../etc/passwd",
+        "/workspaces/../../etc/passwd",
+        "//workspaces/../../etc/passwd",
+    ],
+)
+async def test_read_file_rejects_path_escape(daytona_patch, sandbox, path):
+  """Model-supplied '..' paths cannot resolve outside the sandbox workspace."""
+  env = DaytonaEnvironment()
+  await env.initialize()
+
+  with pytest.raises(ValueError, match="escapes working directory"):
+    await env.read_file(path)
+
+  sandbox.refresh_activity.assert_not_awaited()
+  sandbox.fs.download_file.assert_not_awaited()
+
+
+async def test_read_file_normalizes_relative_path(daytona_patch, sandbox):
+  sandbox.fs.download_file.return_value = b"x"
+  env = DaytonaEnvironment()
+  await env.initialize()
+
+  await env.read_file("sub/../notes.txt")
+
+  sandbox.fs.download_file.assert_awaited_once_with("/workspaces/notes.txt")

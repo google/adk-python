@@ -14,12 +14,14 @@
 
 from __future__ import annotations
 
+from importlib import metadata
 from typing import Any
 from typing import AsyncGenerator
 
 from google.adk.models.llm_response import LlmResponse
 from google.adk.telemetry import _genai_instrumentor
 from google.adk.telemetry import tracing
+from opentelemetry.instrumentation.dependencies import get_dependency_conflicts
 from opentelemetry.instrumentation.google_genai import GoogleGenAiSdkInstrumentor
 from opentelemetry.sdk._logs.export import InMemoryLogRecordExporter
 from opentelemetry.sdk.metrics.export import InMemoryMetricReader
@@ -252,6 +254,10 @@ async def test_who_records_the_inference_when_already_instrumented(
 
 def test_is_instrumented():
   instrumentor = GoogleGenAiSdkInstrumentor()
+  if conflict := get_dependency_conflicts(
+      instrumentor.instrumentation_dependencies()
+  ):
+    pytest.skip(str(conflict))
 
   assert not _genai_instrumentor.is_instrumented()
   try:
@@ -260,6 +266,46 @@ def test_is_instrumented():
   finally:
     instrumentor.uninstrument()
   assert not _genai_instrumentor.is_instrumented()
+
+
+@pytest.mark.parametrize(
+    ("installed_util_version", "expected"),
+    [("0.3b0", True), ("1.2b0", True), ("1.3b0", True), ("1.4b0", False)],
+)
+def test_should_emit_inference_token_metrics_under_the_instrumentor(
+    monkeypatch: pytest.MonkeyPatch, installed_util_version: str, expected: bool
+):
+  """ADK records them beside a util-genai verified not to record them."""
+  real_version = metadata.version
+  monkeypatch.setattr(
+      metadata,
+      "version",
+      lambda name: installed_util_version
+      if name == "opentelemetry-util-genai"
+      else real_version(name),
+  )
+  instrumentor = GoogleGenAiSdkInstrumentor()
+  if conflict := get_dependency_conflicts(
+      instrumentor.instrumentation_dependencies()
+  ):
+    pytest.skip(str(conflict))
+
+  assert _genai_instrumentor.should_emit_inference_token_metrics(
+      "gemini-2.5-flash"
+  )
+  try:
+    instrumentor.instrument()
+    assert (
+        _genai_instrumentor.should_emit_inference_token_metrics(
+            "gemini-2.5-flash"
+        )
+        is expected
+    )
+    assert _genai_instrumentor.should_emit_inference_token_metrics(
+        "claude-3-7-sonnet"
+    )
+  finally:
+    instrumentor.uninstrument()
 
 
 def test_instrumented_detection_normalizes_windows_path_separators(

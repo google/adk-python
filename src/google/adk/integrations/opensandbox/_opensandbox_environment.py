@@ -30,6 +30,7 @@ from typing_extensions import override
 
 from ...environment._base_environment import BaseEnvironment
 from ...environment._base_environment import ExecutionResult
+from ...environment._base_environment import resolve_sandbox_path
 from ...features import experimental
 from ...features import FeatureName
 
@@ -39,6 +40,8 @@ if TYPE_CHECKING:
   from opensandbox.models.execd import Execution
   from opensandbox.models.sandboxes import NetworkPolicy
   from opensandbox.models.sandboxes import SandboxImageSpec
+
+  from ...agents.context import Context
 
 logger = logging.getLogger("google_adk." + __name__)
 
@@ -146,12 +149,11 @@ class OpenSandboxEnvironment(BaseEnvironment):
   @property
   @override
   def working_dir(self) -> Path:
-    if self._sandbox is None:
-      raise RuntimeError("Sandbox is not started. Call initialize() first.")
+    # A fixed path in every sandbox, known before `initialize` starts one.
     return Path(_SANDBOX_HOME)
 
   @override
-  async def initialize(self) -> None:
+  async def initialize(self, *, ctx: Context | None = None) -> None:
     if self._sandbox is not None:
       return
 
@@ -192,6 +194,7 @@ class OpenSandboxEnvironment(BaseEnvironment):
       command: str,
       *,
       timeout: float | None = None,
+      ctx: Context | None = None,
   ) -> ExecutionResult:
     if timeout is not None and timeout < 0:
       raise ValueError("timeout must be non-negative or None")
@@ -238,7 +241,12 @@ class OpenSandboxEnvironment(BaseEnvironment):
     )
 
   @override
-  async def read_file(self, path: str | os.PathLike[str]) -> bytes:
+  async def read_file(
+      self,
+      path: str | os.PathLike[str],
+      *,
+      ctx: Context | None = None,
+  ) -> bytes:
     from opensandbox.exceptions import SandboxApiException
 
     sandbox = await self._get_sandbox()
@@ -252,7 +260,11 @@ class OpenSandboxEnvironment(BaseEnvironment):
 
   @override
   async def write_file(
-      self, path: str | os.PathLike[str], content: str | bytes
+      self,
+      path: str | os.PathLike[str],
+      content: str | bytes,
+      *,
+      ctx: Context | None = None,
   ) -> None:
     from opensandbox.models.filesystem import WriteEntry
 
@@ -384,10 +396,7 @@ class OpenSandboxEnvironment(BaseEnvironment):
 
   @staticmethod
   def _resolve_path(path: str | os.PathLike[str]) -> str:
-    pure = PurePosixPath(os.fspath(path))
-    if pure.is_absolute():
-      return str(pure)
-    return str(PurePosixPath(_SANDBOX_HOME) / pure)
+    return resolve_sandbox_path(path, workspace_root=_SANDBOX_HOME)
 
   @staticmethod
   def _command_timeout(timeout: float | None) -> timedelta | None:

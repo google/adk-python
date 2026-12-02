@@ -29,6 +29,7 @@ from fastapi.openapi.models import OAuthFlowAuthorizationCode
 from fastapi.openapi.models import OAuthFlows
 from fastapi.openapi.models import Operation
 from fastapi.openapi.models import Parameter as OpenAPIParameter
+from fastapi.openapi.models import Reference
 from fastapi.openapi.models import RequestBody
 from fastapi.openapi.models import Schema as OpenAPISchema
 from google.adk.auth.auth_credential import AuthCredential
@@ -1740,6 +1741,191 @@ class TestRestApiTool:
         "flag": False,
         "offset": 0,
         "empty_param": "",
+    }
+
+  @pytest.mark.parametrize(
+      "schema_type, style, explode, value, expected",
+      [
+          # style=form, explode=true is the default for query parameters.
+          (
+              "object",
+              None,
+              None,
+              {"status": "open", "priority": "P1"},
+              {"status": "open", "priority": "P1"},
+          ),
+          (
+              "object",
+              None,
+              None,
+              {"status": "open", "priority": "P1", "undeclared": "dropped"},
+              {"status": "open", "priority": "P1"},
+          ),
+          (
+              "object",
+              "form",
+              False,
+              {"status": "open", "priority": None, "active": True},
+              {"match": "status,open,active,true"},
+          ),
+          (
+              "object",
+              "form",
+              False,
+              {"priority": None},
+              {},
+          ),
+          (
+              "object",
+              "deepObject",
+              True,
+              {"status": "open", "priority": "P1"},
+              {"match[status]": "open", "match[priority]": "P1"},
+          ),
+          ("array", None, None, ["a", None, "b"], {"match": ["a", "b"]}),
+          ("array", "form", False, ["a", None, "b"], {"match": "a,b"}),
+          ("array", "form", False, [None], {}),
+          ("array", "spaceDelimited", False, ["a", "b"], {"match": "a b"}),
+          ("array", "pipeDelimited", False, ["a", "b"], {"match": "a|b"}),
+          ("string", "form", False, "plain", {"match": "plain"}),
+      ],
+  )
+  def test_prepare_request_params_query_style_and_explode(
+      self,
+      sample_endpoint,
+      schema_type,
+      style,
+      explode,
+      value,
+      expected,
+  ):
+    """httpx sends a dict query value as its Python repr, never per the spec."""
+    tool = RestApiTool(
+        name="test_tool",
+        description="test",
+        endpoint=sample_endpoint,
+        operation=Operation(operationId="test_op"),
+    )
+    properties = (
+        {
+            "status": OpenAPISchema(type="string"),
+            "priority": OpenAPISchema(type="string"),
+            "active": OpenAPISchema(type="boolean"),
+        }
+        if schema_type == "object"
+        else None
+    )
+    params = [
+        ApiParameter(
+            original_name="match",
+            py_name="match",
+            param_location="query",
+            param_schema=OpenAPISchema(type=schema_type, properties=properties),
+            style=style,
+            explode=explode,
+        )
+    ]
+
+    request_params = tool._prepare_request_params(params, {"match": value})
+
+    assert request_params["params"] == expected
+
+  @pytest.mark.parametrize(
+      "schema",
+      [
+          OpenAPISchema(type="object"),
+          OpenAPISchema(
+              type="object", additionalProperties=OpenAPISchema(type="string")
+          ),
+      ],
+  )
+  def test_prepare_request_params_query_object_without_properties(
+      self,
+      sample_endpoint,
+      schema,
+  ):
+    tool = RestApiTool(
+        name="test_tool",
+        description="test",
+        endpoint=sample_endpoint,
+        operation=Operation(operationId="test_op"),
+    )
+    params = [
+        ApiParameter(
+            original_name="filter",
+            py_name="filter",
+            param_location="query",
+            param_schema=schema,
+        )
+    ]
+
+    request_params = tool._prepare_request_params(
+        params, {"filter": {"status": "open", "priority": "P1"}}
+    )
+
+    assert request_params["params"] == {"status": "open", "priority": "P1"}
+
+  def test_prepare_request_params_exploded_object_preserves_other_query_params(
+      self,
+  ):
+    endpoint = OperationEndpoint(
+        base_url="https://example.com",
+        path="/items?api-version=2024-01-01",
+        method="GET",
+    )
+    tool = RestApiTool(
+        name="test_tool",
+        description="test",
+        endpoint=endpoint,
+        operation=Operation(operationId="test_op"),
+    )
+    params = [
+        ApiParameter(
+            original_name="api_key",
+            py_name="api_key",
+            param_location="query",
+            param_schema=OpenAPISchema(type="string"),
+        ),
+        ApiParameter(
+            original_name="limit",
+            py_name="limit",
+            param_location="query",
+            param_schema=OpenAPISchema(type="integer"),
+        ),
+        ApiParameter(
+            original_name="page",
+            py_name="page",
+            param_location="query",
+            param_schema=OpenAPISchema(type="integer"),
+        ),
+        ApiParameter(
+            original_name="filter",
+            py_name="filter",
+            param_location="query",
+            param_schema=OpenAPISchema(type="object"),
+        ),
+    ]
+
+    request_params = tool._prepare_request_params(
+        params,
+        {
+            "api_key": "secret",
+            "limit": 10,
+            "filter": {
+                "status": "open",
+                "api_key": "spoofed",
+                "limit": 999,
+                "page": 2,
+                "api-version": "spoofed",
+            },
+        },
+    )
+
+    assert request_params["params"] == {
+        "api_key": "secret",
+        "limit": 10,
+        "status": "open",
+        "api-version": "2024-01-01",
     }
 
   def test_prepare_request_params_array(
@@ -3594,6 +3780,60 @@ class TestRestApiToolFromParsedOperation:
 
     assert tool.name == "list_pets_by_status"
 
+  def test_from_parsed_operation_str_preserves_style_and_explode(self):
+    parsed = _build_parsed_operation(
+        Operation(operationId="ListTickets", description="List tickets."),
+        parameters=[
+            ApiParameter(
+                original_name="filter",
+                py_name="filter",
+                param_location="query",
+                param_schema=OpenAPISchema(type="object"),
+                style="deepObject",
+                explode=True,
+            )
+        ],
+    )
+
+    tool = RestApiTool.from_parsed_operation_str(parsed.model_dump_json())
+
+    param = tool._operation_parser.get_parameters()[0]
+    assert param.style == "deepObject"
+    assert param.explode is True
+
+  def test_from_parsed_operation_str_preserves_required(self):
+    parsed = _build_parsed_operation(
+        Operation(operationId="GetItem", description="Get an item."),
+        parameters=[
+            ApiParameter(
+                original_name="id",
+                py_name="id",
+                param_location="path",
+                param_schema=OpenAPISchema(type="string"),
+                required=True,
+            ),
+            ApiParameter(
+                original_name="tenant",
+                py_name="tenant",
+                param_location="query",
+                param_schema=OpenAPISchema(type="string"),
+                required=True,
+            ),
+            ApiParameter(
+                original_name="limit",
+                py_name="limit",
+                param_location="query",
+                param_schema=OpenAPISchema(type="integer"),
+                required=False,
+            ),
+        ],
+    )
+
+    tool = RestApiTool.from_parsed_operation_str(parsed.model_dump_json())
+
+    schema = tool._operation_parser.get_json_schema()
+    assert schema["required"] == ["id", "tenant"]
+
   def test_from_parsed_operation_truncates_long_name_to_60_chars(self):
     # Gemini rejects function names of 64 characters or more.
     operation_id = "get" + "Extremely" * 10 + "LongOperationName"
@@ -3729,6 +3969,45 @@ class TestRestApiToolAuthConfiguration:
     assert isinstance(tool.auth_scheme, APIKey)
     assert tool.auth_scheme.name == "X-API-Key"
     assert tool.auth_scheme.in_.value == "header"
+
+  def test_configure_auth_scheme_parses_json_string(self, tool):
+    tool.configure_auth_scheme(
+        json.dumps({"type": "apiKey", "in": "header", "name": "X-API-Key"})
+    )
+
+    assert isinstance(tool.auth_scheme, APIKey)
+    assert tool.auth_scheme.name == "X-API-Key"
+
+  def test_configure_auth_scheme_empty_string_clears_existing_scheme(
+      self, tool, sample_auth_scheme
+  ):
+    tool.configure_auth_scheme(sample_auth_scheme)
+
+    tool.configure_auth_scheme("")
+
+    assert tool.auth_scheme is None
+
+  def test_configure_auth_credential_empty_string_clears_existing_credential(
+      self, tool, sample_auth_credential
+  ):
+    tool.configure_auth_credential(sample_auth_credential)
+
+    tool.configure_auth_credential("")
+
+    assert tool.auth_credential is None
+
+  def test_prepare_auth_request_params_without_scheme(self, tool):
+    assert tool._prepare_auth_request_params(None, None) == (None, {})
+
+  def test_prepare_auth_request_params_no_param_returns_empty_kwargs(
+      self, tool
+  ):
+    scheme = OAuth2(flows=OAuthFlows())
+    credential = AuthCredential(
+        auth_type=AuthCredentialTypes.OAUTH2, oauth2=OAuth2Auth()
+    )
+
+    assert tool._prepare_auth_request_params(scheme, credential) == (None, {})
 
   def test_configure_auth_credential_parses_json_string(self, tool):
     credential = AuthCredential(
@@ -4563,3 +4842,62 @@ class TestRequestSsrfProtection:
           ]._rest_api_tool._allow_private_network_access
           is True
       )
+
+
+def test_prepare_request_params_body_without_schema(sample_endpoint):
+  operation = Operation(
+      operationId="test_op",
+      requestBody=RequestBody(
+          content={"application/octet-stream": MediaType()}
+      ),
+  )
+  tool = RestApiTool(
+      name="test_tool",
+      description="Test Tool",
+      endpoint=sample_endpoint,
+      operation=operation,
+  )
+  params = OperationParser(operation).get_parameters()
+
+  request_params = tool._prepare_request_params(params, {"body": b"payload"})
+
+  assert request_params["data"] == b"payload"
+  assert request_params["headers"]["Content-Type"] == "application/octet-stream"
+
+
+def test_prepare_request_params_unresolved_body_ref_raises(sample_endpoint):
+  tool = RestApiTool(
+      name="test_tool",
+      description="Test Tool",
+      endpoint=sample_endpoint,
+      operation=Operation(
+          operationId="test_op",
+          requestBody=Reference(**{"$ref": "#/components/requestBodies/B"}),
+      ),
+      should_parse_operation=False,
+  )
+
+  with pytest.raises(ValueError, match="unresolved"):
+    tool._prepare_request_params([], {})
+
+
+def test_prepare_request_params_unresolved_schema_ref_raises(sample_endpoint):
+  tool = RestApiTool(
+      name="test_tool",
+      description="Test Tool",
+      endpoint=sample_endpoint,
+      operation=Operation(
+          operationId="test_op",
+          requestBody=RequestBody(
+              content={
+                  "application/json": MediaType(
+                      schema=Reference(**{"$ref": "#/components/schemas/B"})
+                  )
+              }
+          ),
+      ),
+      should_parse_operation=False,
+  )
+
+  with pytest.raises(ValueError, match="unresolved"):
+    tool._prepare_request_params([], {})

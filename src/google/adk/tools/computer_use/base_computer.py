@@ -17,7 +17,6 @@ from __future__ import annotations
 import abc
 from enum import Enum
 from typing import Literal
-from typing import Optional
 from typing import TYPE_CHECKING
 
 import pydantic
@@ -25,11 +24,7 @@ import pydantic
 if TYPE_CHECKING:
   from ..tool_context import ToolContext
 
-from ...features import experimental
-from ...features import FeatureName
 
-
-@experimental(FeatureName.COMPUTER_USE)
 class ComputerEnvironment(str, Enum):
   """Case insensitive enum for computer environments."""
 
@@ -39,24 +34,23 @@ class ComputerEnvironment(str, Enum):
   """Operates in a web browser."""
 
 
-@experimental(FeatureName.COMPUTER_USE)
 class ComputerState(pydantic.BaseModel):
   """Represents the current state of the computer environment.
 
   Attributes:
-    screenshot: The screenshot in PNG format as bytes.
+    screenshot: The screenshot in PNG format as bytes, or None if none was
+      captured.
     url: The current URL of the webpage being displayed.
   """
 
-  screenshot: bytes = pydantic.Field(
+  screenshot: bytes | None = pydantic.Field(
       default=None, description="Screenshot in PNG format"
   )
-  url: Optional[str] = pydantic.Field(
+  url: str | None = pydantic.Field(
       default=None, description="Current webpage URL"
   )
 
 
-@experimental(FeatureName.COMPUTER_USE)
 class BaseComputer(abc.ABC):
   """async defines an interface for computer environments.
 
@@ -64,7 +58,7 @@ class BaseComputer(abc.ABC):
   computer environments, including web browsers and other interactive systems.
   """
 
-  async def prepare(self, tool_context: "ToolContext") -> None:
+  async def prepare(self, tool_context: ToolContext) -> None:
     """Called before each tool invocation to prepare resources.
 
     Override this to set up session-level resources (sandbox, tokens, etc.)
@@ -168,7 +162,7 @@ class BaseComputer(abc.ABC):
     Returns:
       The current state after typing.
     """
-    state: Optional[ComputerState] = None
+    state: ComputerState | None = None
     for char in text:
       state = await self.key_combination([char])
     if press_enter:

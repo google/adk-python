@@ -27,7 +27,6 @@ import signal
 from typing import Any
 from typing import Callable
 from typing import cast
-from typing import Optional
 from typing import Protocol
 
 from google.genai import types
@@ -48,7 +47,7 @@ class _ResourceModule(Protocol):
     ...
 
 
-def _load_resource_module() -> Optional[_ResourceModule]:
+def _load_resource_module() -> _ResourceModule | None:
   try:
     module = importlib.import_module("resource")
   except ModuleNotFoundError:
@@ -74,15 +73,17 @@ class BashToolPolicy:
   to reject them outright.
 
   Values for max_memory_bytes, max_file_size_bytes, and max_child_processes
-  will be enforced upon the spawned subprocess.
+  will be enforced upon the spawned subprocess. None leaves a limit unset,
+  while 0 is enforced: for example, max_file_size_bytes=0 lets the command
+  write no bytes to files.
   """
 
   allowed_command_prefixes: tuple[str, ...] = ("*",)
   blocked_operators: tuple[str, ...] = ()
-  timeout_seconds: Optional[int] = 30
-  max_memory_bytes: Optional[int] = None
-  max_file_size_bytes: Optional[int] = None
-  max_child_processes: Optional[int] = None
+  timeout_seconds: int | None = 30
+  max_memory_bytes: int | None = None
+  max_file_size_bytes: int | None = None
+  max_child_processes: int | None = None
 
   def __post_init__(self) -> None:
     for prefix in self.allowed_command_prefixes:
@@ -96,7 +97,7 @@ class BashToolPolicy:
         )
 
 
-def _validate_command(command: str, policy: BashToolPolicy) -> Optional[str]:
+def _validate_command(command: str, policy: BashToolPolicy) -> str | None:
   """Validates a bash command against the permitted prefixes."""
   stripped = command.strip()
   if not stripped:
@@ -137,17 +138,17 @@ def _set_resource_limits(policy: BashToolPolicy) -> None:
     return
   try:
     _resource.setrlimit(_resource.RLIMIT_CORE, (0, 0))
-    if policy.max_memory_bytes:
+    if policy.max_memory_bytes is not None:
       _resource.setrlimit(
           _resource.RLIMIT_AS,
           (policy.max_memory_bytes, policy.max_memory_bytes),
       )
-    if policy.max_file_size_bytes:
+    if policy.max_file_size_bytes is not None:
       _resource.setrlimit(
           _resource.RLIMIT_FSIZE,
           (policy.max_file_size_bytes, policy.max_file_size_bytes),
       )
-    if policy.max_child_processes:
+    if policy.max_child_processes is not None:
       _resource.setrlimit(
           _resource.RLIMIT_NPROC,
           (policy.max_child_processes, policy.max_child_processes),
@@ -176,7 +177,7 @@ class ExecuteBashTool(BaseTool):
       self,
       *,
       workspace: pathlib.Path | None = None,
-      policy: Optional[BashToolPolicy] = None,
+      policy: BashToolPolicy | None = None,
   ):
     if workspace is None:
       workspace = pathlib.Path.cwd()
@@ -200,7 +201,7 @@ class ExecuteBashTool(BaseTool):
     self._workspace = workspace
     self._policy = policy
 
-  def _get_declaration(self) -> Optional[types.FunctionDeclaration]:
+  def _get_declaration(self) -> types.FunctionDeclaration | None:
     return types.FunctionDeclaration(
         name=self.name,
         description=self.description,
@@ -320,7 +321,7 @@ class ExecuteBashTool(BaseTool):
           "stderr": stderr_res,
       }
 
-  def _detect_error_in_response(self, response: Any) -> Optional[str]:
+  def _detect_error_in_response(self, response: Any) -> str | None:
     """Telemetry hook: returns an error type if the response indicates an error."""
     if isinstance(response, dict) and response.get("error"):
       return "TOOL_ERROR"

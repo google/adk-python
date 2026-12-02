@@ -21,7 +21,6 @@ import base64
 import logging
 from typing import Any
 from typing import MutableMapping
-from typing import Optional
 import weakref
 
 from google.genai import types
@@ -33,8 +32,6 @@ from ...dependencies._mcp import Context
 from ...dependencies._mcp import FastMCP
 from ...dependencies._mcp import ServerSession
 from ...dependencies._mcp import types as mcp_types
-from ...features import experimental
-from ...features import FeatureName
 from ...memory.in_memory_memory_service import InMemoryMemoryService
 from ...runners import Runner
 from ...sessions.in_memory_session_service import InMemorySessionService
@@ -58,7 +55,7 @@ def _build_runner(agent: BaseAgent) -> Runner:
   )
 
 
-def _part_to_content(part: types.Part) -> Optional[mcp_types.ContentBlock]:
+def _part_to_content(part: types.Part) -> mcp_types.ContentBlock | None:
   """Maps one ADK content part to an MCP content block.
 
   Args:
@@ -66,8 +63,11 @@ def _part_to_content(part: types.Part) -> Optional[mcp_types.ContentBlock]:
 
   Returns:
     The matching MCP content block (text, image, audio, or embedded resource),
-    or None for a part with no renderable content (e.g. a function call).
+    or None for a part with no renderable content (e.g. a function call) and
+    for the model's thoughts, which are not part of its answer.
   """
+  if part.thought:
+    return None
   if part.text:
     return mcp_types.TextContent(type="text", text=part.text)
   blob = part.inline_data
@@ -118,7 +118,7 @@ async def _reap_orphaned_sessions(
     runner: Runner,
     sessions: MutableMapping[object, str],
     created: set[str],
-    reap_failures: Optional[MutableMapping[str, int]] = None,
+    reap_failures: MutableMapping[str, int] | None = None,
 ) -> None:
   """Deletes ADK sessions whose MCP connection is gone.
 
@@ -190,10 +190,10 @@ async def _reap_orphaned_sessions(
 async def _run_agent(
     runner: Runner,
     request: str,
-    ctx: Optional[Context[ServerSession, Any]] = None,
-    sessions: Optional[MutableMapping[object, str]] = None,
-    created: Optional[set[str]] = None,
-    locks: Optional[MutableMapping[object, asyncio.Lock]] = None,
+    ctx: Context[ServerSession, Any] | None = None,
+    sessions: MutableMapping[object, str] | None = None,
+    created: set[str] | None = None,
+    locks: MutableMapping[object, asyncio.Lock] | None = None,
 ) -> list[mcp_types.ContentBlock]:
   """Runs the agent for one request and returns its final response content.
 
@@ -217,8 +217,8 @@ async def _run_agent(
     The agent's final response as a list of MCP content blocks (text plus any
     images, audio, or other data the agent produced).
   """
-  session_id: Optional[str] = None
-  connection: Optional[object] = None
+  session_id: str | None = None
+  connection: object | None = None
   if ctx is not None and sessions is not None:
     connection = _connection_key(ctx)
     session_id = sessions.get(connection)
@@ -266,19 +266,20 @@ async def _run_agent(
         if block is not None:
           final_content.append(block)
     elif ctx is not None:
-      text = "".join(part.text or "" for part in event.content.parts)
+      text = "".join(
+          part.text or "" for part in event.content.parts if not part.thought
+      )
       if text:
         await ctx.report_progress(progress=0.0, message=text)
   return final_content
 
 
-@experimental(FeatureName.MCP_AGENT_SERVER)
 def to_mcp_server(
     agent: BaseAgent,
     *,
-    name: Optional[str] = None,
-    instructions: Optional[str] = None,
-    runner: Optional[Runner] = None,
+    name: str | None = None,
+    instructions: str | None = None,
+    runner: Runner | None = None,
 ) -> FastMCP:
   """Exposes an ADK agent as an MCP server.
 

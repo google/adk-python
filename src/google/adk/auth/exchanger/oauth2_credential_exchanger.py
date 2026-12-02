@@ -19,7 +19,6 @@ from __future__ import annotations
 import asyncio
 import concurrent.futures
 import logging
-from typing import Optional
 
 from fastapi.openapi.models import OAuth2
 from google.adk.auth.auth_credential import AuthCredential
@@ -28,7 +27,6 @@ from google.adk.auth.auth_schemes import OAuthGrantType
 from google.adk.auth.auth_schemes import OpenIdConnectWithConfig
 from google.adk.auth.oauth2_credential_util import create_oauth2_session
 from google.adk.auth.oauth2_credential_util import update_credential_with_tokens
-from google.adk.utils.feature_decorator import experimental
 from typing_extensions import override
 
 from .base_credential_exchanger import BaseCredentialExchanger
@@ -45,7 +43,6 @@ except ImportError:
 logger = logging.getLogger("google_adk." + __name__)
 
 
-@experimental
 class OAuth2CredentialExchanger(BaseCredentialExchanger):
   """Exchanges OAuth2 credentials from authorization responses."""
 
@@ -53,7 +50,7 @@ class OAuth2CredentialExchanger(BaseCredentialExchanger):
   async def exchange(
       self,
       auth_credential: AuthCredential,
-      auth_scheme: Optional[AuthScheme] = None,
+      auth_scheme: AuthScheme | None = None,
   ) -> ExchangeResult:
     """Exchange OAuth2 credential from authorization response.
 
@@ -106,7 +103,7 @@ class OAuth2CredentialExchanger(BaseCredentialExchanger):
   def _exchange_sync(
       self,
       auth_credential: AuthCredential,
-      auth_scheme: Optional[AuthScheme] = None,
+      auth_scheme: AuthScheme | None = None,
   ) -> ExchangeResult:
     """Same as `exchange`, for framework callers that cannot await.
 
@@ -120,7 +117,7 @@ class OAuth2CredentialExchanger(BaseCredentialExchanger):
 
   def _determine_grant_type(
       self, auth_scheme: AuthScheme
-  ) -> Optional[OAuthGrantType]:
+  ) -> OAuthGrantType | None:
     """Determine the OAuth2 grant type from the auth scheme.
 
     Args:

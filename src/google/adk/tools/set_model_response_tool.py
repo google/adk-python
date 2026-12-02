@@ -23,7 +23,6 @@ from typing import cast
 from typing import Final
 from typing import get_args
 from typing import get_origin
-from typing import Optional
 from typing import Union
 
 from google.genai import types
@@ -142,7 +141,7 @@ class SetModelResponseTool(BaseTool):
       output_schema = output_schema.model_dump(exclude_none=True)
 
     self.output_schema = output_schema
-    self._model_type: Optional[type[BaseModel]] = (
+    self._model_type: type[BaseModel] | None = (
         cast('type[BaseModel]', output_schema)
         if is_basemodel_schema(output_schema)
         else None
@@ -266,7 +265,7 @@ class SetModelResponseTool(BaseTool):
           )
 
   @override
-  def _get_declaration(self) -> Optional[types.FunctionDeclaration]:
+  def _get_declaration(self) -> types.FunctionDeclaration | None:
     """Gets the OpenAPI specification of this tool."""
     function_decl = types.FunctionDeclaration.model_validate(
         build_function_declaration(
@@ -299,8 +298,9 @@ class SetModelResponseTool(BaseTool):
     result: object
     try:
       if self._model_type is not None:
-        # For regular BaseModel, validate directly
-        validated_model = self._model_type.model_validate(args)
+        # For regular BaseModel, validate directly. The declaration lists
+        # field names, so accept them even when the fields have aliases.
+        validated_model = self._model_type.model_validate(args, by_name=True)
         result = validated_model.model_dump(mode='json', exclude_none=True)
       elif self._list_model_type is not None:
         # For list[BaseModel], extract and validate the 'items' field

@@ -15,7 +15,6 @@
 from __future__ import annotations
 
 from typing import Any
-from typing import Optional
 
 from google.adk.platform import time as platform_time
 from google.adk.platform import uuid as platform_uuid
@@ -28,18 +27,32 @@ from pydantic import model_validator
 
 from ..models.llm_response import LlmResponse
 from ..utils import _model_copy
-from ._node_path_builder import _NodePathBuilder
+from ..utils._schema_utils import top_level_input_keys
+from ._node_path_builder import NodePathBuilder
 from .event_actions import EventActions
 
+_CONVENIENCE_KWARGS = frozenset({'message', 'state', 'route', 'node_path'})
 
+TOOL_DISPLAY_NAMES_METADATA_KEY = 'adk:tool_display_names'
+"""``Event.custom_metadata`` key mapping called tool names to display titles.
+
+Populated on finalized model response events when one or more called tools
+declare a non-empty ``BaseTool.title``. Its value is a ``dict[str, str]`` of
+``{function_call_name: title}``. Read it via this constant rather than the
+string literal.
+"""
+
+
+### BEGIN_GENERATED_CODE: NodeInfo
+### Do not edit, code generation overwrites it.
 class NodeInfo(BaseModel):
   """Workflow node metadata attached to an Event."""
 
   model_config = ConfigDict(
-      ser_json_bytes='base64',
-      val_json_bytes='base64',
       alias_generator=alias_generators.to_camel,
       populate_by_name=True,
+      ser_json_bytes='base64',
+      val_json_bytes='base64',
   )
 
   path: str = ''
@@ -63,17 +76,18 @@ class NodeInfo(BaseModel):
   No separate output event is needed — the content event already
   carries the output value.
   """
+  ### END_GENERATED_CODE: NodeInfo
 
   @property
   def run_id(self) -> str:
     """The run ID of the node that generated the event."""
-    return _NodePathBuilder.from_string(self.path).run_id or ''
+    return NodePathBuilder.from_string(self.path).run_id or ''
 
   @property
   def parent_run_id(self) -> str | None:
     """The run ID of the parent node that dynamically scheduled
     this node. Used to reconstruct dynamic node state from session events."""
-    builder = _NodePathBuilder.from_string(self.path)
+    builder = NodePathBuilder.from_string(self.path)
     if builder.parent:
       return builder.parent.run_id
     return None
@@ -81,32 +95,45 @@ class NodeInfo(BaseModel):
   @property
   def name(self) -> str:
     """The clean name of the node (without @run_id)."""
-    return _NodePathBuilder.from_string(self.path).node_name
+    return NodePathBuilder.from_string(self.path).node_name
 
 
+### BEGIN_GENERATED_CODE: Event
+### Do not edit, code generation overwrites it.
 class Event(LlmResponse):
   """Represents an event in a conversation between agents and users.
 
   It is used to store the content of the conversation, as well as the actions
   taken by the agents like function calls, etc.
+
+  When a function-call event invokes tools that declare a non-empty
+  ``BaseTool.title``, ``custom_metadata[TOOL_DISPLAY_NAMES_METADATA_KEY]``
+  carries ``{function_call_name: title}``.
   """
 
   model_config = ConfigDict(
+      alias_generator=alias_generators.to_camel,
       extra='ignore',
+      populate_by_name=True,
       ser_json_bytes='base64',
       val_json_bytes='base64',
-      alias_generator=alias_generators.to_camel,
-      populate_by_name=True,
   )
   """The pydantic model config."""
 
-  __deepcopy__ = _model_copy.deep_copy_model
+  id: str = ''
+  """The unique identifier of the event.
+
+  Computed: do not assign the ID. It will be assigned by the session.
+  """
 
   invocation_id: str = ''
   """The invocation ID of the event. Should be non-empty before appending to a session."""
+
   author: str = ''
   """'user' or the name of the agent, indicating who appended the event to the
-  session."""
+  session.
+  """
+
   actions: EventActions = Field(default_factory=EventActions)
   """The actions taken by the agent."""
 
@@ -131,6 +158,7 @@ class Event(LlmResponse):
   Branch is used when multiple sub-agent shouldn't see their peer agents'
   conversation history.
   """
+
   isolation_scope: str | None = None
   """Scope tag indicating which logical context this event belongs to.
 
@@ -146,12 +174,14 @@ class Event(LlmResponse):
   rely on its semantics.
   """
 
-  # The following are computed fields.
-  # Do not assign the ID. It will be assigned by the session.
-  id: str = ''
-  """The unique identifier of the event."""
   timestamp: float = Field(default_factory=lambda: platform_time.get_time())
-  """The timestamp of the event."""
+  """The timestamp of the event.
+
+  Computed: set to the current time when the event is created.
+  """
+  ### END_GENERATED_CODE: Event
+
+  __deepcopy__ = _model_copy.deep_copy_model
 
   @field_serializer('long_running_tool_ids')
   def _serialize_long_running_tool_ids(
@@ -181,11 +211,13 @@ class Event(LlmResponse):
     if not isinstance(data, dict):
       return data
 
+    # Fast path: no convenience kwarg present, so there is nothing to route;
+    # skip the field-table build and the dict copy.
+    if _CONVENIENCE_KWARGS.isdisjoint(data):
+      return data
+
     data = dict(data)
-    field_names: set[str] = set(cls.model_fields.keys())
-    for f in cls.model_fields.values():
-      if f.alias:
-        field_names.add(f.alias)
+    field_names = top_level_input_keys(cls.model_fields)
     message = None if 'message' in field_names else data.pop('message', None)
     state = None if 'state' in field_names else data.pop('state', None)
     route = None if 'route' in field_names else data.pop('route', None)
@@ -205,7 +237,7 @@ class Event(LlmResponse):
 
     if state is not None or route is not None:
       actions = data.get('actions')
-      actions_dict: Optional[dict[str, Any]] = None
+      actions_dict: dict[str, Any] | None = None
       if actions is None:
         actions_dict = {}
       elif isinstance(actions, EventActions):
@@ -223,7 +255,7 @@ class Event(LlmResponse):
 
     if node_path is not None:
       node_info = data.get('node_info')
-      node_info_dict: Optional[dict[str, Any]] = None
+      node_info_dict: dict[str, Any] | None = None
       if node_info is None:
         node_info_dict = {}
       elif isinstance(node_info, NodeInfo):
