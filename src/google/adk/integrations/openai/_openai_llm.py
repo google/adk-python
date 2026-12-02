@@ -270,7 +270,7 @@ def _split_completion_tokens(
   and xAI, count reasoning outside ``completion_tokens`` instead. Their
   ``total_tokens`` then equals prompt plus completion plus reasoning, which
   OpenAI's total never does when reasoning is reported, and their counts are
-  kept as they are.
+  kept as they are. Any other total is read as OpenAI's shape.
   """
   prompt = usage.prompt_tokens
   completion = usage.completion_tokens
