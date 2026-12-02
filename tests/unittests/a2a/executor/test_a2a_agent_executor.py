@@ -2201,7 +2201,7 @@ async def test_cancel_after_failure_ends_canceled_without_failure_message() -> (
   exec_task = asyncio.create_task(executor.execute(context, event_queue))
   await asyncio.wait_for(tool_started.wait(), timeout=5.0)
   await executor.cancel(context, event_queue)
-  await exec_task
+  await asyncio.wait_for(exec_task, timeout=10.0)
 
   finals = _final_events([((e,),) for e in enqueued])
   assert [e.status.state for e in finals] == [_compat.TS_CANCELED]
