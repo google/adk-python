@@ -13493,6 +13493,10 @@ class _EvalViewSqlEvaluator:
       return None if args[0] is None else len(args[0])
     if name == "TRIM":
       return None if args[0] is None else args[0].strip()
+    if name == "SPLIT":
+      # As in GoogleSQL, splitting '' yields [''] rather than [].
+      value, delimiter = args
+      return None if value is None else value.split(delimiter)
     if name == "CHR":
       return chr(args[0])
     if name in ("REGEXP_CONTAINS", "REGEXP_REPLACE"):
@@ -13714,6 +13718,63 @@ class TestEvalViews:
             invocation_id, second + 2, "INVOCATION_COMPLETED", **columns
         ),
     ]
+
+  @staticmethod
+  def _content_part(
+      index: int,
+      text: str | None,
+      mime_type: str = "text/plain",
+      **fields: Any,
+  ) -> dict[str, Any]:
+    """Returns a content_parts entry as the plugin's parser writes it."""
+    return {
+        "part_index": index,
+        "mime_type": mime_type,
+        "text": text,
+        "part_attributes": "{}",
+        "storage_mode": "INLINE",
+        **fields,
+    }
+
+  def _run_user_message_turn(
+      self,
+      session_view: _EvalViewSqlEvaluator,
+      turn_view: _EvalViewSqlEvaluator,
+      session_id: str,
+      content: Any,
+      parts: list[dict[str, Any]],
+  ) -> tuple[str | None, bool, bool]:
+    """Returns message_text and the turn's and session's eval_ready."""
+    rows = [
+        self._event(
+            "inv-1",
+            0,
+            "USER_MESSAGE_RECEIVED",
+            content,
+            session_id=session_id,
+            content_parts=parts,
+        ),
+        self._event(
+            "inv-1",
+            1,
+            "AGENT_RESPONSE",
+            {"response": "text: 'Done.'"},
+            session_id=session_id,
+        ),
+        self._event("inv-1", 2, "INVOCATION_COMPLETED", session_id=session_id),
+    ]
+    (typed,) = [
+        r
+        for r in turn_view.run(rows, cte="TypedEvents")
+        if r["event_type"] == "USER_MESSAGE_RECEIVED"
+    ]
+    (turn_row,) = turn_view.run(rows)
+    (session_row,) = session_view.run(rows)
+    return (
+        typed["message_text"],
+        turn_row["eval_ready"],
+        session_row["eval_ready"],
+    )
 
   @staticmethod
   def _condition_sql(param: str, condition: str) -> str:
@@ -14348,23 +14409,12 @@ class TestEvalViews:
     """
     session_view, turn_view = self._eval_views()
 
-    def part(index, text, mime_type="text/plain", **fields):
-      """Returns a content_parts entry as the plugin's parser writes it."""
-      return {
-          "part_index": index,
-          "mime_type": mime_type,
-          "text": text,
-          "part_attributes": "{}",
-          "storage_mode": "INLINE",
-          **fields,
-      }
-
     def function_response(tool):
       """Returns the content and content_parts of a function_response."""
       summary = f"Function response: {tool}"
       attributes = {"function_response": {"name": tool, "response": {}}}
       return {"text_summary": summary}, [
-          part(
+          self._content_part(
               0,
               summary,
               "application/json",
@@ -14389,31 +14439,38 @@ class TestEvalViews:
     code_attributes = {"executable_code": {"code": "print(1)"}}
     assert user_message(
         {"text_summary": "Hello | world"},
-        part(3, "world"),
-        part(2, "print(1)", part_attributes=json.dumps(code_attributes)),
-        part(1, "[BINARY DATA]", "image/png"),
-        part(0, "Hello"),
+        self._content_part(3, "world"),
+        self._content_part(
+            2, "print(1)", part_attributes=json.dumps(code_attributes)
+        ),
+        self._content_part(1, "[BINARY DATA]", "image/png"),
+        self._content_part(0, "Hello"),
     ) == ("Hello\nworld", False)
     # Image-only input and text offloaded to GCS leave no user text.
     assert user_message(
-        {"text_summary": ""}, part(0, "[BINARY DATA]", "image/png")
+        {"text_summary": ""},
+        self._content_part(0, "[BINARY DATA]", "image/png"),
     ) == (None, False)
     # Rows logged before placeholders kept the blob's MIME type have
     # text/plain placeholders, which are not user text either.
     assert user_message(
-        {"text_summary": ""}, part(0, "[BINARY DATA]", "text/plain")
+        {"text_summary": ""},
+        self._content_part(0, "[BINARY DATA]", "text/plain"),
     ) == (None, False)
     assert user_message(
-        {"text_summary": ""}, part(0, "[UPLOAD FAILED]", "text/plain")
+        {"text_summary": ""},
+        self._content_part(0, "[UPLOAD FAILED]", "text/plain"),
     ) == (None, False)
     assert user_message(
         {"text_summary": "Hello | [BINARY DATA]"},
-        part(0, "Hello"),
-        part(1, "[BINARY DATA]", "text/plain"),
+        self._content_part(0, "Hello"),
+        self._content_part(1, "[BINARY DATA]", "text/plain"),
     ) == ("Hello", False)
     assert user_message(
         {"text_summary": ""},
-        part(0, "Long text... [OFFLOADED]", storage_mode="GCS_REFERENCE"),
+        self._content_part(
+            0, "Long text... [OFFLOADED]", storage_mode="GCS_REFERENCE"
+        ),
     ) == (None, False)
     # A function_response is not user text, with or without content_parts.
     resume_content, resume_parts = function_response("lookup")
@@ -14424,10 +14481,10 @@ class TestEvalViews:
     assert user_message("Hello") == ("Hello", False)
     assert user_message({"text_summary": ""}) == (None, False)
 
-    text_input = ({"text_summary": "Hello"}, [part(0, "Hello")])
+    text_input = ({"text_summary": "Hello"}, [self._content_part(0, "Hello")])
     image_input = (
         {"text_summary": ""},
-        [part(0, "[BINARY DATA]", "image/png")],
+        [self._content_part(0, "[BINARY DATA]", "image/png")],
     )
     reply = ("AGENT_RESPONSE", {"response": "text: 'Done.'"})
     completed = ("INVOCATION_COMPLETED", None)
@@ -17723,6 +17780,938 @@ class TestEvalViews:
     assert model_parts == (
         [[{"text": expected}]] if expected is not None else []
     )
+
+  @pytest.mark.parametrize(
+      "session_id, content, part_specs, expected",
+      [
+          (
+              "s-gcs",
+              {"text_summary": "Roll a 6-sided die"},
+              [(
+                  0,
+                  "Roll a 6-sided die... [OFFLOADED]",
+                  "text/plain",
+                  {"storage_mode": "GCS_REFERENCE"},
+              )],
+              "Roll a 6-sided die",
+          ),
+          (
+              "s-gcs-placeholder-summary",
+              {"text_summary": "Summarize offloaded prompt"},
+              [(
+                  0,
+                  "[MEDIA OFFLOADED]",
+                  "text/plain",
+                  {"storage_mode": "GCS_REFERENCE"},
+              )],
+              "Summarize offloaded prompt",
+          ),
+          (
+              "s-image-caption",
+              {"text_summary": "Describe this receipt"},
+              [(0, "[BINARY DATA]", "image/png", {})],
+              "Describe this receipt",
+          ),
+          (
+              "s-external-uri",
+              {"text_summary": "Summarize the attached PDF"},
+              [(
+                  0,
+                  None,
+                  "application/pdf",
+                  {"storage_mode": "EXTERNAL_URI"},
+              )],
+              "Summarize the attached PDF",
+          ),
+          (
+              "s-custom-attrs",
+              {"text_summary": "Book a flight"},
+              [(
+                  0,
+                  "Book a flight",
+                  "text/plain",
+                  {"part_attributes": '{"source": "voice"}'},
+              )],
+              "Book a flight",
+          ),
+          (
+              "s-empty-inline-fallback",
+              {"text_summary": "Custom summary"},
+              [(0, "", "text/plain", {})],
+              "Custom summary",
+          ),
+          (
+              "s-scalar-content-non-inline",
+              "Summarize the attached PDF",
+              [(
+                  0,
+                  None,
+                  "application/pdf",
+                  {"storage_mode": "EXTERNAL_URI"},
+              )],
+              "Summarize the attached PDF",
+          ),
+      ],
+      ids=[
+          "gcs-offloaded-text",
+          "gcs-media-placeholder",
+          "image-caption",
+          "external-uri",
+          "custom-part-attributes",
+          "empty-inline-text",
+          "scalar-content-with-non-inline-part",
+      ],
+  )
+  def test_eval_user_message_falls_back_to_text_summary_when_parts_non_inline(
+      self,
+      session_id: str,
+      content: Any,
+      part_specs: list[tuple[int, str | None, str, dict[str, Any]]],
+      expected: str,
+  ) -> None:
+    """Custom non-inline rows fall back to text_summary or scalar content."""
+    session_view, turn_view = self._eval_views()
+    parts = [
+        self._content_part(idx, text, mime_type, **fields)
+        for idx, text, mime_type, fields in part_specs
+    ]
+
+    result = self._run_user_message_turn(
+        session_view, turn_view, session_id, content, parts
+    )
+
+    assert result == (expected, True, True)
+
+  @pytest.mark.parametrize(
+      "part_attributes",
+      ["", "   "],
+      ids=["empty", "whitespace"],
+  )
+  def test_eval_user_message_extracts_inline_text_with_blank_part_attributes(
+      self, part_attributes: str
+  ) -> None:
+    """Inline text parts with blank part_attributes provide user text."""
+    session_view, turn_view = self._eval_views()
+    parts = [
+        self._content_part(
+            0, "Inline blank attrs", part_attributes=part_attributes
+        )
+    ]
+
+    result = self._run_user_message_turn(
+        session_view,
+        turn_view,
+        "s-inline-blank-attrs",
+        {"text_summary": ""},
+        parts,
+    )
+
+    assert result == ("Inline blank attrs", True, True)
+
+  @pytest.mark.parametrize(
+      "session_id, raw_content, expected_uploads",
+      [
+          (
+              "s-py-gcs",
+              types.Content(parts=[types.Part(text="X" * 30)]),
+              1,
+          ),
+          (
+              "s-py-image",
+              types.Content(
+                  parts=[
+                      types.Part(
+                          inline_data=types.Blob(
+                              data=b"\x89PNG", mime_type="image/png"
+                          )
+                      )
+                  ]
+              ),
+              1,
+          ),
+          (
+              "s-py-ext-uri",
+              types.Content(
+                  parts=[
+                      types.Part(
+                          file_data=types.FileData(
+                              file_uri="gs://bucket/doc.pdf",
+                              mime_type="application/pdf",
+                          )
+                      )
+                  ]
+              ),
+              0,
+          ),
+      ],
+      ids=["gcs-text", "inline-image", "external-uri"],
+  )
+  def test_eval_user_message_stock_parser_non_inline_parts_yield_no_text(
+      self,
+      session_id: str,
+      raw_content: types.Content,
+      expected_uploads: int,
+  ) -> None:
+    """Stock HybridContentParser emits empty summaries for non-inline parts."""
+    session_view, turn_view = self._eval_views()
+    mock_offloader = mock.create_autospec(
+        bigquery_agent_analytics_plugin.GCSOffloader, instance=True
+    )
+    mock_offloader.upload_content.return_value = "gs://bucket/offloaded.txt"
+    parser = bigquery_agent_analytics_plugin.HybridContentParser(
+        offloader=mock_offloader,
+        trace_id="trace-1",
+        span_id="span-1",
+        max_length=10,
+    )
+
+    parsed_content, parsed_parts, _ = asyncio.run(parser.parse(raw_content))
+    result = self._run_user_message_turn(
+        session_view, turn_view, session_id, parsed_content, parsed_parts
+    )
+
+    assert parsed_content == {"text_summary": ""}
+    assert mock_offloader.upload_content.await_count == expected_uploads
+    assert result == (None, False, False)
+
+  def test_eval_user_message_java_offloaded_preview_marks_turn_truncated(
+      self,
+  ) -> None:
+    """Java Parser offloaded preview marks turn truncated and not eval_ready."""
+    session_view, turn_view = self._eval_views()
+    preview = "x" * 200 + "... [OFFLOADED]"
+    rows = [
+        self._event(
+            "inv-1",
+            0,
+            "USER_MESSAGE_RECEIVED",
+            {"text_summary": preview},
+            session_id="s-java-offloaded",
+            content_parts=[
+                self._content_part(0, preview, storage_mode="GCS_REFERENCE")
+            ],
+            is_truncated=True,
+        ),
+        self._event(
+            "inv-1",
+            1,
+            "AGENT_RESPONSE",
+            {"response": "text: 'Done.'"},
+            session_id="s-java-offloaded",
+        ),
+        self._event(
+            "inv-1",
+            2,
+            "INVOCATION_COMPLETED",
+            session_id="s-java-offloaded",
+        ),
+    ]
+
+    (typed,) = [
+        r
+        for r in turn_view.run(rows, cte="TypedEvents")
+        if r["event_type"] == "USER_MESSAGE_RECEIVED"
+    ]
+    (turn_row,) = turn_view.run(rows)
+    (session_row,) = session_view.run(rows)
+
+    assert typed["message_text"] == preview
+    assert turn_row["has_truncated_content"] is True
+    assert turn_row["eval_ready"] is False
+    assert session_row["has_truncated_content"] is True
+    assert session_row["eval_ready"] is False
+
+  @pytest.mark.parametrize(
+      "prompt_text",
+      [
+          "Executable code examples for pandas?",
+          "Code execution result looks wrong",
+      ],
+      ids=["executable-code-phrase", "code-result-phrase"],
+  )
+  @pytest.mark.parametrize(
+      "part_specs",
+      [
+          [],
+          [(0, "[BINARY DATA]", "image/png", {})],
+      ],
+      ids=["empty-parts", "media-part"],
+  )
+  def test_eval_user_message_preserves_code_like_user_prompts(
+      self,
+      prompt_text: str,
+      part_specs: list[tuple[int, str | None, str, dict[str, Any]]],
+  ) -> None:
+    """Prompts starting with code-like phrases without '(' stay user text."""
+    session_view, turn_view = self._eval_views()
+    parts = [
+        self._content_part(idx, text, mime_type, **fields)
+        for idx, text, mime_type, fields in part_specs
+    ]
+
+    result = self._run_user_message_turn(
+        session_view,
+        turn_view,
+        "s-code-prompt",
+        {"text_summary": prompt_text},
+        parts,
+    )
+
+    assert result == (prompt_text, True, True)
+
+  @pytest.mark.parametrize(
+      "sentinel",
+      (
+          "[BINARY DATA]",
+          "[UPLOAD FAILED]",
+          "[MEDIA OFFLOADED]",
+          *sorted(bigquery_agent_analytics_plugin._RESPONSE_TEXT_SENTINELS),
+      ),
+  )
+  @pytest.mark.parametrize(
+      "parts_kind",
+      ["gcs_media", "inline_text", "empty"],
+      ids=["gcs-media", "inline-text", "empty-parts"],
+  )
+  def test_eval_user_message_blocks_sentinel_summaries(
+      self, sentinel: str, parts_kind: str
+  ) -> None:
+    """Placeholder sentinels never fall back to message_text."""
+    session_view, turn_view = self._eval_views()
+    if parts_kind == "gcs_media":
+      parts = [
+          self._content_part(
+              0,
+              "[MEDIA OFFLOADED]",
+              "image/png",
+              storage_mode="GCS_REFERENCE",
+          )
+      ]
+    elif parts_kind == "inline_text":
+      parts = [self._content_part(0, sentinel)]
+    else:
+      parts = []
+
+    result = self._run_user_message_turn(
+        session_view,
+        turn_view,
+        f"s-blocked-{parts_kind}",
+        {"text_summary": sentinel},
+        parts,
+    )
+
+    assert result == (None, False, False)
+
+  @pytest.mark.parametrize(
+      "session_id, summary, texts, expected",
+      [
+          (
+              "s-mixed-text-then-sentinel",
+              "Hello | [MEDIA OFFLOADED]",
+              ["Hello", "[MEDIA OFFLOADED]"],
+              ("Hello", True, True),
+          ),
+          (
+              "s-mixed-sentinel-then-text",
+              "[MEDIA OFFLOADED] | Hello",
+              ["[MEDIA OFFLOADED]", "Hello"],
+              ("Hello", True, True),
+          ),
+          (
+              "s-sentinel-blocks-non-sentinel-summary",
+              "Hello",
+              ["[MEDIA OFFLOADED]"],
+              (None, False, False),
+          ),
+          (
+              "s-blank-and-sentinel-blocks-summary",
+              "Hello",
+              ["   ", "[MEDIA OFFLOADED]"],
+              (None, False, False),
+          ),
+          (
+              "s-blank-inline-falls-back-to-summary",
+              "Fallback prompt",
+              ["   "],
+              ("Fallback prompt", True, True),
+          ),
+      ],
+      ids=[
+          "text-then-sentinel",
+          "sentinel-then-text",
+          "sentinel-blocks-summary",
+          "blank-and-sentinel-blocks-summary",
+          "blank-inline-falls-back",
+      ],
+  )
+  def test_eval_user_message_inline_sentinel_and_blank_fallback_behavior(
+      self,
+      session_id: str,
+      summary: str,
+      texts: list[str],
+      expected: tuple[str | None, bool, bool],
+  ) -> None:
+    """Inline sentinels drop out beside text, block alone, while blanks fall back."""
+    session_view, turn_view = self._eval_views()
+    parts = [self._content_part(idx, text) for idx, text in enumerate(texts)]
+
+    result = self._run_user_message_turn(
+        session_view,
+        turn_view,
+        session_id,
+        {"text_summary": summary},
+        parts,
+    )
+
+    assert result == expected
+
+  @pytest.mark.parametrize(
+      "session_id, summary, part_specs",
+      [
+          (
+              "s-fn-resp",
+              "Custom tool summary",
+              [(
+                  0,
+                  "Function response: lookup",
+                  "application/json",
+                  {
+                      "part_attributes": (
+                          '{"function_response": {"name": "lookup"}}'
+                      )
+                  },
+              )],
+          ),
+          (
+              "s-blocked-fn-resp-summary",
+              "Function response: lookup",
+              [(
+                  0,
+                  "[MEDIA OFFLOADED]",
+                  "image/png",
+                  {"storage_mode": "GCS_REFERENCE"},
+              )],
+          ),
+          (
+              "s-blocked-exec-code-summary",
+              "Executable code (PYTHON): print(1)",
+              [(
+                  0,
+                  "[MEDIA OFFLOADED]",
+                  "image/png",
+                  {"storage_mode": "GCS_REFERENCE"},
+              )],
+          ),
+          (
+              "s-blocked-code-result-summary",
+              "Code execution result (OUTCOME_OK): 1",
+              [(
+                  0,
+                  "[MEDIA OFFLOADED]",
+                  "image/png",
+                  {"storage_mode": "GCS_REFERENCE"},
+              )],
+          ),
+          (
+              "s-blocked-multi-redacted",
+              "[REDACTED] | [REDACTED]",
+              [
+                  (0, "[REDACTED]", "text/plain", {}),
+                  (1, "[REDACTED]", "text/plain", {}),
+              ],
+          ),
+          (
+              "s-blocked-multi-redacted-empty",
+              "[REDACTED] | [REDACTED]",
+              [],
+          ),
+          (
+              "s-blocked-multi-media",
+              "[BINARY DATA] | [UPLOAD FAILED]",
+              [
+                  (0, "[BINARY DATA]", "image/png", {}),
+                  (1, "[UPLOAD FAILED]", "image/png", {}),
+              ],
+          ),
+          (
+              "s-blocked-multi-media-empty",
+              "[BINARY DATA] | [UPLOAD FAILED]",
+              [],
+          ),
+          (
+              "s-blocked-multi-offloaded",
+              "[MEDIA OFFLOADED] | [BINARY DATA]",
+              [
+                  (
+                      0,
+                      "[MEDIA OFFLOADED]",
+                      "image/png",
+                      {"storage_mode": "GCS_REFERENCE"},
+                  ),
+                  (1, "[BINARY DATA]", "image/png", {}),
+              ],
+          ),
+          (
+              "s-blocked-multi-offloaded-empty",
+              "[MEDIA OFFLOADED] | [BINARY DATA]",
+              [],
+          ),
+          (
+              "s-blocked-trimmed-empty-attrs",
+              " [UPLOAD FAILED] | other",
+              [(0, " [UPLOAD FAILED] ", "text/plain", {"part_attributes": ""})],
+          ),
+          (
+              "s-blocked-redacted-code",
+              "[REDACTED] | Executable code (PYTHON): print(1)",
+              [
+                  (0, "[REDACTED]", "text/plain", {}),
+                  (
+                      1,
+                      "print(1)",
+                      "text/plain",
+                      {
+                          "part_attributes": (
+                              '{"executable_code": {"code": "print(1)"}}'
+                          )
+                      },
+                  ),
+              ],
+          ),
+          (
+              "s-whitespace-inline",
+              "   ",
+              [(0, "   ", "text/plain", {})],
+          ),
+          (
+              "s-whitespace-no-parts",
+              "   ",
+              [],
+          ),
+          (
+              "s-whitespace-gcs",
+              " \n\t ",
+              [(
+                  0,
+                  "[MEDIA OFFLOADED]",
+                  "text/plain",
+                  {"storage_mode": "GCS_REFERENCE"},
+              )],
+          ),
+      ],
+      ids=[
+          "function-response-part",
+          "function-response-summary",
+          "executable-code-summary",
+          "code-execution-result-summary",
+          "multi-redacted-with-parts",
+          "multi-redacted-empty-parts",
+          "multi-media-with-parts",
+          "multi-media-empty-parts",
+          "multi-offloaded-with-parts",
+          "multi-offloaded-empty-parts",
+          "trimmed-sentinel-empty-attrs",
+          "redacted-and-code-part",
+          "whitespace-inline",
+          "whitespace-empty-parts",
+          "whitespace-gcs",
+      ],
+  )
+  def test_eval_user_message_blocks_guarded_non_user_payloads(
+      self,
+      session_id: str,
+      summary: str,
+      part_specs: list[tuple[int, str | None, str, dict[str, Any]]],
+  ) -> None:
+    """Guarded parts, summaries, and whitespace yield no user message text."""
+    session_view, turn_view = self._eval_views()
+    parts = [
+        self._content_part(idx, text, mime_type, **fields)
+        for idx, text, mime_type, fields in part_specs
+    ]
+
+    result = self._run_user_message_turn(
+        session_view,
+        turn_view,
+        session_id,
+        {"text_summary": summary},
+        parts,
+    )
+
+    assert result == (None, False, False)
+
+  def test_eval_user_message_null_event_type_yields_no_message_text(
+      self,
+  ) -> None:
+    """A row with NULL event_type yields NULL message_text."""
+    _, turn_view = self._eval_views()
+    null_type_row = self._event(
+        "inv-1",
+        0,
+        None,
+        {"text_summary": "Hello"},
+        session_id="s-null-event-type",
+        content_parts=[],
+    )
+
+    (null_typed,) = turn_view.run([null_type_row], cte="TypedEvents")
+
+    assert null_typed["message_text"] is None
+
+  def test_eval_user_message_checks_each_pipe_joined_summary_segment(
+      self,
+  ) -> None:
+    """The text_summary fallback checks each ' | '-joined segment on its own.
+
+    The plugin's parser joins the summaries of a message's parts with ' | ',
+    and a table may hold no content_parts to check, as when
+    log_multi_modal_content is off or the column is denied.  A summary whose
+    segments are all blank or sentinels, or that has a segment of a
+    serialized function response or code part, is not user text, while a
+    prompt that holds ' | ' keeps its exact text.
+    """
+    session_view, turn_view = self._eval_views()
+    parser = bigquery_agent_analytics_plugin.HybridContentParser(
+        offloader=None, trace_id="trace-1", span_id="span-1"
+    )
+
+    def parse(*parts):
+      """Returns the content and content_parts that the parser writes."""
+      content, content_parts, truncated = asyncio.run(
+          parser.parse(types.Content(role="user", parts=list(parts)))
+      )
+      assert not truncated
+      return content, content_parts
+
+    blank = types.Part(text="   ")
+    executable_code = types.Part(
+        executable_code=types.ExecutableCode(
+            language=types.Language.PYTHON, code="print(1)"
+        )
+    )
+    code_execution_result = types.Part(
+        code_execution_result=types.CodeExecutionResult(
+            outcome=types.Outcome.OUTCOME_OK, output="42"
+        )
+    )
+    # Each input that has no user text, and the summary the parser writes.
+    not_user_text = {
+        # Every segment is a sentinel: redacted or media placeholder text.
+        "s-redacted": (
+            [types.Part(text="[REDACTED]"), types.Part(text="[REDACTED]")],
+            "[REDACTED] | [REDACTED]",
+        ),
+        "s-media": (
+            [
+                types.Part(text="[BINARY DATA]"),
+                types.Part(text="[UPLOAD FAILED]"),
+            ],
+            "[BINARY DATA] | [UPLOAD FAILED]",
+        ),
+        # A blank text part before a code part.
+        "s-executable-code": (
+            [blank, executable_code],
+            "    | Executable code (PYTHON): print(1)",
+        ),
+        "s-code-execution-result": (
+            [blank, code_execution_result],
+            "    | Code execution result (OUTCOME_OK): 42",
+        ),
+        # Blank text parts only.
+        "s-blank-parts": ([blank, blank], "    |    "),
+    }
+    for session_id, (parts, summary) in not_user_text.items():
+      content, content_parts = parse(*parts)
+      assert content == {"text_summary": summary}
+      # With the parts that the parser writes, and with none, as in a table
+      # that withholds content_parts.
+      for logged_parts in (content_parts, []):
+        result = self._run_user_message_turn(
+            session_view, turn_view, session_id, content, logged_parts
+        )
+        assert result == (None, False, False), session_id
+
+    # A custom summary beside a code part: the part alone rules the fallback
+    # out, as a function response part does.
+    for code_part in (executable_code, code_execution_result):
+      _, content_parts = parse(code_part)
+      custom = {"text_summary": "Run it"}
+      result = self._run_user_message_turn(
+          session_view, turn_view, "s-custom-summary", custom, content_parts
+      )
+      assert result == (None, False, False), content_parts
+
+    # A text part and a code part: the inline text is the user text, and
+    # without content_parts the summary, which holds the code, is not.
+    content, content_parts = parse(types.Part(text="Run this"), executable_code)
+    assert content == {
+        "text_summary": "Run this | Executable code (PYTHON): print(1)"
+    }
+    result = self._run_user_message_turn(
+        session_view, turn_view, "s-text-and-code", content, content_parts
+    )
+    assert result == ("Run this", True, True)
+    result = self._run_user_message_turn(
+        session_view, turn_view, "s-text-and-code-no-parts", content, []
+    )
+    assert result == (None, False, False)
+
+    # An earlier part ending with ' |' or ' | ' produces ' | | ' or ' |  | '
+    # before the serialized code/response prefix; direct delimiter matching
+    # still blocks fallback when content_parts is empty.
+    pipe_tail_cases = {
+        "s-pipe-tail-exec-code": (
+            [types.Part(text="a |"), executable_code],
+            "a | | Executable code (PYTHON): print(1)",
+        ),
+        "s-pipe-tail-code-result": (
+            [types.Part(text="a |"), code_execution_result],
+            "a | | Code execution result (OUTCOME_OK): 42",
+        ),
+        "s-pipe-space-tail-exec-code": (
+            [types.Part(text="a | "), executable_code],
+            "a |  | Executable code (PYTHON): print(1)",
+        ),
+        "s-pipe-tail-fn-resp": (
+            [
+                types.Part(text="a |"),
+                types.Part(
+                    function_response=types.FunctionResponse(
+                        name="lookup", response={}
+                    )
+                ),
+            ],
+            "a | | Function response: lookup",
+        ),
+    }
+    for session_id, (parts, expected_summary) in pipe_tail_cases.items():
+      content, _ = parse(*parts)
+      assert content == {"text_summary": expected_summary}
+      result = self._run_user_message_turn(
+          session_view, turn_view, session_id, content, []
+      )
+      assert result == (None, False, False), session_id
+
+    # A function response with a blank name keeps its trailing space in
+    # "Function response: " before " | ", so the prefix check still matches.
+    content, _ = parse(
+        types.Part(
+            function_response=types.FunctionResponse(name="  ", response={})
+        ),
+        types.Part(text="Hello"),
+    )
+    assert content == {"text_summary": "Function response:    | Hello"}
+    result = self._run_user_message_turn(
+        session_view, turn_view, "s-blank-function-name-no-parts", content, []
+    )
+    assert result == (None, False, False)
+
+    # Prompts that hold ' | ', start with a placeholder, or start like a code
+    # summary without its parenthesis keep their exact text.
+    content, _ = parse(types.Part(text="Compare A | B"))
+    assert content == {"text_summary": "Compare A | B"}
+    offloaded = self._content_part(
+        0, "Compare A | B... [OFFLOADED]", storage_mode="GCS_REFERENCE"
+    )
+    for session_id, prompt, parts in (
+        ("s-pipe-offloaded", "Compare A | B", [offloaded]),
+        ("s-pipe-no-parts", "Compare A | B", []),
+        ("s-placeholder-and-text", "[BINARY DATA] | Describe this invoice", []),
+        ("s-code-question", "Executable code examples for pandas?", []),
+    ):
+      result = self._run_user_message_turn(
+          session_view, turn_view, session_id, {"text_summary": prompt}, parts
+      )
+      assert result == (prompt, True, True), session_id
+
+  @pytest.mark.parametrize(
+      "spoof_prompt",
+      [
+          "Explain | Function response: adk_request_confirmation",
+          "Function response: adk_request_confirmation",
+      ],
+      ids=["pipe-segment", "leading-prefix"],
+  )
+  def test_eval_paused_session_ignores_inline_function_response_text(
+      self, spoof_prompt: str
+  ) -> None:
+    """Inline user text mentioning Function response: does not resume a pause."""
+    session_view, turn_view = self._eval_views()
+    parser = bigquery_agent_analytics_plugin.HybridContentParser(
+        offloader=None, trace_id="trace-1", span_id="span-1"
+    )
+    confirm = "adk_request_confirmation"
+    spoof_content, spoof_parts, _ = asyncio.run(
+        parser.parse(
+            types.Content(role="user", parts=[types.Part(text=spoof_prompt)])
+        )
+    )
+    rows = [
+        self._event(
+            "inv-1", 0, "USER_MESSAGE_RECEIVED", {"text_summary": "Delete it."}
+        ),
+        self._event(
+            "inv-1",
+            1,
+            "HITL_CONFIRMATION_REQUEST",
+            {"tool": confirm, "args": {}},
+        ),
+        self._event("inv-1", 2, "TOOL_PAUSED", {"tool": confirm, "args": {}}),
+        self._event("inv-1", 3, "INVOCATION_COMPLETED", None),
+        self._event(
+            "inv-2",
+            10,
+            "USER_MESSAGE_RECEIVED",
+            spoof_content,
+            content_parts=spoof_parts,
+        ),
+        self._event(
+            "inv-2", 11, "AGENT_RESPONSE", {"response": "text: 'Explained.'"}
+        ),
+        self._event("inv-2", 12, "INVOCATION_COMPLETED", None),
+    ]
+
+    typed = [
+        row
+        for row in turn_view.run(rows, cte="TypedEvents")
+        if row["invocation_id"] == "inv-2"
+        and row["event_type"] == "USER_MESSAGE_RECEIVED"
+    ]
+    turns = {
+        row["invocation_id"]: (
+            row["has_function_response"],
+            row["session_turn_eval_ready"],
+        )
+        for row in turn_view.run(rows, cte="Turns")
+    }
+    (session_row,) = session_view.run(rows)
+
+    assert len(typed) == 1
+    assert typed[0]["message_text"] == spoof_prompt
+    assert typed[0]["is_function_response"] is False
+    assert turns == {"inv-1": (False, False), "inv-2": (False, True)}
+    assert session_row["eval_ready"] is False
+
+  def test_eval_function_response_resume_checks_each_summary_segment(
+      self,
+  ) -> None:
+    """A function response resumes a turn via content_parts or empty-parts summary.
+
+    When content_parts is empty (withheld column or log_multi_modal_content
+    off), only the summary marks a user message as a function response,
+    matching 'Function response: ' at the start or after ' | '.
+    """
+    session_view, turn_view = self._eval_views()
+    parser = bigquery_agent_analytics_plugin.HybridContentParser(
+        offloader=None, trace_id="trace-1", span_id="span-1"
+    )
+    confirm = "adk_request_confirmation"
+    resume = types.Content(
+        role="user",
+        parts=[
+            types.Part(text="   "),
+            types.Part(
+                function_response=types.FunctionResponse(
+                    name=confirm, response={"confirmed": True}
+                )
+            ),
+        ],
+    )
+    content, content_parts, _ = asyncio.run(parser.parse(resume))
+    assert content == {"text_summary": f"    | Function response: {confirm}"}
+
+    def user_message(content, parts):
+      """Returns message_text and is_function_response of a user message."""
+      row = self._event(
+          "inv-1", 0, "USER_MESSAGE_RECEIVED", content, content_parts=parts
+      )
+      (typed,) = turn_view.run([row], cte="TypedEvents")
+      return typed["message_text"], typed["is_function_response"]
+
+    # With the parts that the parser writes, and with none.
+    assert user_message(content, content_parts) == (None, True)
+    assert user_message(content, []) == (None, True)
+    # Earlier part ending in ' |' produces 'a | | Function response: ...';
+    # direct delimiter matching catches it for both empty and NULL parts.
+    pipe_tail_content, _, _ = asyncio.run(
+        parser.parse(
+            types.Content(
+                role="user",
+                parts=[
+                    types.Part(text="a |"),
+                    types.Part(
+                        function_response=types.FunctionResponse(
+                            name=confirm, response={}
+                        )
+                    ),
+                ],
+            )
+        )
+    )
+    assert pipe_tail_content == {
+        "text_summary": f"a | | Function response: {confirm}"
+    }
+    assert user_message(pipe_tail_content, []) == (None, True)
+    assert user_message(pipe_tail_content, None) == (None, True)
+    # A blank function name keeps its trailing space before ' | ' and still
+    # counts when content_parts is empty.
+    blank_name = {"text_summary": "Function response:    | Hello"}
+    assert user_message(blank_name, []) == (None, True)
+    # A prompt that only mentions a function response, or holds ' | ', is
+    # user text.
+    for prompt in ("Explain Function response: syntax", "Compare A | B"):
+      assert user_message({"text_summary": prompt}, []) == (prompt, False)
+
+    def resumed_session(parts):
+      """Returns each turn's flags and the session's eval_ready."""
+      paused = [
+          ("USER_MESSAGE_RECEIVED", {"text_summary": "Delete it."}),
+          ("HITL_CONFIRMATION_REQUEST", {"tool": confirm, "args": {}}),
+          ("TOOL_PAUSED", {"tool": confirm, "args": {}}),
+          ("INVOCATION_COMPLETED", None),
+      ]
+      resumed = [
+          (
+              "HITL_CONFIRMATION_REQUEST_COMPLETED",
+              {"tool": confirm, "result": {"confirmed": True}},
+          ),
+          ("AGENT_RESPONSE", {"response": "text: 'Deleted.'"}),
+          ("INVOCATION_COMPLETED", None),
+      ]
+      rows = [
+          *(
+              self._event("inv-1", second, event_type, event_content)
+              for second, (event_type, event_content) in enumerate(paused)
+          ),
+          self._event(
+              "inv-2",
+              10,
+              "USER_MESSAGE_RECEIVED",
+              content,
+              content_parts=parts,
+          ),
+          *(
+              self._event("inv-2", second, event_type, event_content)
+              for second, (event_type, event_content) in enumerate(resumed, 11)
+          ),
+      ]
+      turns = {
+          row["invocation_id"]: (
+              row["has_function_response"],
+              row["session_turn_eval_ready"],
+          )
+          for row in turn_view.run(rows, cte="Turns")
+      }
+      (session_row,) = session_view.run(rows)
+      return turns, session_row["eval_ready"]
+
+    # The function response resumes the turn that paused for the
+    # confirmation, so the two turns are ready together in the session.
+    for parts in (content_parts, []):
+      assert resumed_session(parts) == (
+          {"inv-1": (False, True), "inv-2": (True, True)},
+          True,
+      )
 
   def test_eval_tiebreakers_and_session_root_agent_are_deterministic(
       self,
