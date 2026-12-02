@@ -37,6 +37,7 @@ from ..auth.credential_service.base_credential_service import BaseCredentialServ
 from ..events._branch_path import _BranchPath
 from ..events._internal_metadata import without_internal_metadata
 from ..events._interrupts import extract_event_interrupt_ids
+from ..events._interrupts import index_open_interrupts
 from ..events._node_path_builder import NodePathBuilder
 from ..events.event import Event
 from ..live import _active_background_tool
@@ -828,6 +829,18 @@ class InvocationContext(BaseModel):
           return True
 
     return False
+
+  def _has_open_interrupts(self) -> bool:
+    """Returns whether a call of this invocation still awaits its answer.
+
+    A resumed agent whose long-running call is still unanswered ends its run
+    without yielding the call again, so its parent sees no pausing event. The
+    parent checks this before moving on, so that answering one of several
+    long-running calls does not end the invocation with the rest unanswered.
+    """
+    return bool(
+        index_open_interrupts(self._get_events(current_invocation=True))
+    )
 
 
 def new_invocation_context_id() -> str:
