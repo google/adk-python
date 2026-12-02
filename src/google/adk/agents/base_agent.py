@@ -196,7 +196,8 @@ class BaseAgent(BaseNode, abc.ABC):
   Returns:
     Optional[types.Content]: The content to return to the user.
       When the content is truthy, the agent run will be skipped and the
-      provided content will be returned to user.
+      provided content will be returned to user. Setting event actions such
+      as escalate without returning content does not skip the agent run.
   """
   after_agent_callback: AfterAgentCallback | None = None
   """Callback or list of callbacks to be invoked after the agent run.
