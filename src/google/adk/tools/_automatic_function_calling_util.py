@@ -335,6 +335,11 @@ def build_function_declaration_util(
     func: Callable[..., Any],
     before_param_pydantic_schema: _JsonSchema,
 ) -> types.FunctionDeclaration:
+  before_param_pydantic_schema = (
+      _function_parameter_parse_util._normalize_tuple_schema_for_genai_schema(
+          before_param_pydantic_schema
+      )
+  )
   _map_pydantic_type_to_schema_type(before_param_pydantic_schema)
   properties = before_param_pydantic_schema.get('properties', {})
   required = before_param_pydantic_schema.get('required', [])
