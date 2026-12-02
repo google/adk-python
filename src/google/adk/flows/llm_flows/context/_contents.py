@@ -26,7 +26,7 @@ from typing_extensions import override
 
 from ....agents.invocation_context import InvocationContext
 from ....events._branch_path import _BranchPath
-from ....events._node_path_builder import _NodePathBuilder
+from ....events._node_path_builder import NodePathBuilder
 from ....events._rewind_events import _apply_rewinds
 from ....events.event import Event
 from ....models.base_llm import BaseLlm
@@ -454,14 +454,14 @@ def _filter_single_turn_node_events(
   ]
   if not node_path:
     return filtered
-  self_path = _NodePathBuilder.from_string(node_path)
+  self_path = NodePathBuilder.from_string(node_path)
   if allow_ancestor_node_paths:
     return [
         e
         for e in filtered
         if self_path.includes_node_path(e.node_info.path)
         or self_path.is_descendant_of(
-            _NodePathBuilder.from_string(e.node_info.path)
+            NodePathBuilder.from_string(e.node_info.path)
         )
     ]
   return [e for e in filtered if self_path.includes_node_path(e.node_info.path)]

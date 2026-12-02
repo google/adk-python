@@ -28,7 +28,7 @@ from pydantic import model_validator
 from ..models.llm_response import LlmResponse
 from ..utils import _model_copy
 from ..utils._schema_utils import top_level_input_keys
-from ._node_path_builder import _NodePathBuilder
+from ._node_path_builder import NodePathBuilder
 from .event_actions import EventActions
 
 _CONVENIENCE_KWARGS = frozenset({'message', 'state', 'route', 'node_path'})
@@ -81,13 +81,13 @@ class NodeInfo(BaseModel):
   @property
   def run_id(self) -> str:
     """The run ID of the node that generated the event."""
-    return _NodePathBuilder.from_string(self.path).run_id or ''
+    return NodePathBuilder.from_string(self.path).run_id or ''
 
   @property
   def parent_run_id(self) -> str | None:
     """The run ID of the parent node that dynamically scheduled
     this node. Used to reconstruct dynamic node state from session events."""
-    builder = _NodePathBuilder.from_string(self.path)
+    builder = NodePathBuilder.from_string(self.path)
     if builder.parent:
       return builder.parent.run_id
     return None
@@ -95,7 +95,7 @@ class NodeInfo(BaseModel):
   @property
   def name(self) -> str:
     """The clean name of the node (without @run_id)."""
-    return _NodePathBuilder.from_string(self.path).node_name
+    return NodePathBuilder.from_string(self.path).node_name
 
 
 ### BEGIN_GENERATED_CODE: Event

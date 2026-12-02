@@ -28,8 +28,6 @@ from typing import Any
 from typing import Callable
 from typing import cast
 from typing import Literal
-from typing import Optional
-from typing import Union
 import weakref
 
 from google.genai import types
@@ -131,7 +129,7 @@ def _expand_local_exclusions(excluded_names: Iterable[str]) -> set[str]:
   return expanded
 
 
-def _is_legacy_gemini_model(model_string: Optional[str]) -> bool:
+def _is_legacy_gemini_model(model_string: str | None) -> bool:
   """Returns True if model_string is explicitly a Gemini 1.x or 2.x model.
 
   Args:
@@ -145,10 +143,10 @@ def _is_legacy_gemini_model(model_string: Optional[str]) -> bool:
 
 
 def _resolve_excluded_predefined_functions_for_model(
-    excluded_names: Optional[list[str]],
-    model: Optional[str],
+    excluded_names: list[str] | None,
+    model: str | None,
     unimplemented_modern_actions: Iterable[str] = (),
-) -> Optional[list[str]]:
+) -> list[str] | None:
   """Translates excluded function names for the target model schema."""
   if _is_legacy_gemini_model(model):
     if excluded_names is None:
@@ -205,7 +203,7 @@ _URL_REFUSED_ERROR = (
 _COMPUTER_EXECUTION_LOCKS: dict[
     int,
     tuple[
-        Optional[weakref.ref[BaseComputer]],
+        weakref.ref[BaseComputer] | None,
         weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock],
     ],
 ] = {}
@@ -233,7 +231,7 @@ def _get_computer_execution_lock(computer: BaseComputer) -> asyncio.Lock:
           asyncio.AbstractEventLoop, asyncio.Lock
       ] = weakref.WeakKeyDictionary()
       try:
-        comp_ref: Optional[weakref.ref[BaseComputer]] = weakref.ref(
+        comp_ref: weakref.ref[BaseComputer] | None = weakref.ref(
             computer,
             functools.partial(_cleanup_computer_execution_locks, computer_id),
         )
@@ -260,7 +258,7 @@ class ComputerUseToolset(BaseToolset):
       self,
       *,
       computer: BaseComputer,
-      excluded_predefined_functions: Optional[list[str]] = None,
+      excluded_predefined_functions: list[str] | None = None,
       allow_private_network_access: bool = False,
   ):
     """Initializes the ComputerUseToolset.
@@ -284,7 +282,7 @@ class ComputerUseToolset(BaseToolset):
     self._allow_private_network_access = allow_private_network_access
     self._initialized = False
     self._closed = False
-    self._tools: Optional[list[ComputerUseTool]] = None
+    self._tools: list[ComputerUseTool] | None = None
     self._init_lock_map: dict[asyncio.AbstractEventLoop, asyncio.Lock] = {}
     self._lock_map_lock = threading.Lock()
 
@@ -404,7 +402,7 @@ class ComputerUseToolset(BaseToolset):
       self,
       method: Callable[..., Any],
       *,
-      tool_name: Optional[str] = None,
+      tool_name: str | None = None,
   ) -> Callable[..., Any]:
     """Wrap a computer method to bind session state from tool_context.
 
@@ -443,7 +441,7 @@ class ComputerUseToolset(BaseToolset):
     @functools.wraps(method)
     async def wrapper(
         *args: Any,
-        tool_context: Optional[ToolContext] = None,
+        tool_context: ToolContext | None = None,
         **kwargs: Any,
     ) -> Any:
       # Serialize concurrent computer actions on this computer (both when
@@ -677,10 +675,10 @@ class ComputerUseToolset(BaseToolset):
   @staticmethod
   async def adapt_computer_use_tool(
       method_name: str,
-      adapter_func: Union[
-          Callable[[Callable[..., Any]], Callable[..., Any]],
-          Callable[[Callable[..., Any]], Any],
-      ],
+      adapter_func: (
+          Callable[[Callable[..., Any]], Callable[..., Any]]
+          | Callable[[Callable[..., Any]], Any]
+      ),
       llm_request: LlmRequest,
   ) -> None:
     """Adapts a computer use tool by replacing it with a modified version.
@@ -748,7 +746,7 @@ class ComputerUseToolset(BaseToolset):
   # override; widening it to BaseTool would change this public signature.
   async def get_tools(  # type: ignore[override]
       self,
-      readonly_context: Optional[ReadonlyContext] = None,
+      readonly_context: ReadonlyContext | None = None,
   ) -> list[ComputerUseTool]:
     if self._tools:
       return self._tools

@@ -24,8 +24,6 @@ import re
 from typing import Any
 from typing import Callable
 from typing import cast
-from typing import Dict
-from typing import Union
 import zipfile
 
 from google.auth import credentials as auth
@@ -116,7 +114,7 @@ def _validate_relative_resource_path(path: str) -> str:
   return normalized
 
 
-def _load_dir(directory: pathlib.Path) -> dict[str, Union[str, bytes]]:
+def _load_dir(directory: pathlib.Path) -> dict[str, str | bytes]:
   """Recursively load files from a directory into a dictionary.
 
   Keys are forward-slash POSIX relative paths regardless of the host OS, so
@@ -129,7 +127,7 @@ def _load_dir(directory: pathlib.Path) -> dict[str, Union[str, bytes]]:
     Dictionary mapping relative file paths to their content: a `str` for
     UTF-8 text files, or raw `bytes` for binary files.
   """
-  files: dict[str, Union[str, bytes]] = {}
+  files: dict[str, str | bytes] = {}
   if directory.exists() and directory.is_dir():
     for file_path in directory.rglob("*"):
       if "__pycache__" in file_path.parts:
@@ -146,7 +144,7 @@ def _load_dir(directory: pathlib.Path) -> dict[str, Union[str, bytes]]:
 
 
 def _build_scripts(
-    raw_scripts: dict[str, Union[str, bytes]],
+    raw_scripts: dict[str, str | bytes],
 ) -> dict[str, models.Script]:
   """Wrap raw script sources in `Script` models.
 
@@ -264,7 +262,7 @@ def _load_skill_from_markdown(
   )
 
 
-def _load_skill_from_dir(skill_dir: Union[str, pathlib.Path]) -> models.Skill:
+def _load_skill_from_dir(skill_dir: str | pathlib.Path) -> models.Skill:
   """Load a complete skill from a directory.
 
   Args:
@@ -312,7 +310,7 @@ def _load_skill_from_dir(skill_dir: Union[str, pathlib.Path]) -> models.Skill:
 
 
 def _load_skills_from_dir(
-    skills_dir: Union[str, pathlib.Path],
+    skills_dir: str | pathlib.Path,
 ) -> list[models.Skill]:
   """Load all skills from subdirectories within a directory.
 
@@ -349,7 +347,7 @@ def _load_skills_from_dir(
 
 def _read_zip_member(
     z: zipfile.ZipFile,
-    member: Union[str, zipfile.ZipInfo],
+    member: str | zipfile.ZipInfo,
     budget: int,
 ) -> tuple[bytes, int]:
   """Read one archive member in fixed steps, against a byte budget.
@@ -471,9 +469,9 @@ def _load_skill_from_zip_bytes(zip_bytes: bytes) -> models.Skill:
     frontmatter = models.Frontmatter.model_validate(parsed)
 
     # Helper to load files under a directory prefix inside the zip
-    def _load_zip_dir(prefix: str) -> dict[str, Union[str, bytes]]:
+    def _load_zip_dir(prefix: str) -> dict[str, str | bytes]:
       nonlocal budget
-      result: dict[str, Union[str, bytes]] = {}
+      result: dict[str, str | bytes] = {}
       if not prefix.endswith("/"):
         prefix += "/"
       for info in z.infolist():
@@ -517,7 +515,7 @@ def _load_skill_from_zip_bytes(zip_bytes: bytes) -> models.Skill:
 
 
 def _validate_skill_dir(
-    skill_dir: Union[str, pathlib.Path],
+    skill_dir: str | pathlib.Path,
 ) -> list[str]:
   """Validate a skill directory without fully loading it.
 
@@ -572,7 +570,7 @@ def _validate_skill_dir(
 
 
 def _read_skill_properties(
-    skill_dir: Union[str, pathlib.Path],
+    skill_dir: str | pathlib.Path,
 ) -> models.Frontmatter:
   """Read only the frontmatter properties from a skill directory.
 
@@ -595,7 +593,7 @@ def _read_skill_properties(
 
 
 def _list_skills_in_dir(
-    skills_base_path: Union[str, pathlib.Path],
+    skills_base_path: str | pathlib.Path,
     on_error: Callable[[str, Exception], None] | None = None,
 ) -> dict[str, models.Frontmatter]:
   """List skills in a local directory.
@@ -656,7 +654,7 @@ def _list_skills_in_gcs_dir(
     project_id: str | None = None,
     credentials: auth.Credentials | None = None,
     on_error: Callable[[str, Exception], None] | None = None,
-) -> Dict[str, models.Frontmatter]:
+) -> dict[str, models.Frontmatter]:
   """List skills in a GCS directory.
 
   Args:
@@ -795,7 +793,7 @@ def _load_skill_from_gcs_dir(
         f" name '{skill_name_expected}'."
     )
 
-  def _load_files_in_dir(subdir: str) -> dict[str, Union[str, bytes]]:
+  def _load_files_in_dir(subdir: str) -> dict[str, str | bytes]:
     prefix = f"{skill_dir_prefix}{subdir}/"
     blobs = bucket.list_blobs(prefix=prefix)
     result: dict[str, str | bytes] = {}

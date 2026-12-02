@@ -24,8 +24,6 @@ from typing import Callable
 from typing import get_args
 from typing import get_origin
 from typing import get_type_hints
-from typing import Optional
-from typing import Type
 from typing import TYPE_CHECKING
 from typing import TypeVar
 from typing import Union
@@ -62,7 +60,7 @@ class BaseTool(ABC):
   """The name of the tool."""
   description: str
   """The description of the tool."""
-  title: Optional[str] = None
+  title: str | None = None
   """Optional human-readable display title; consumers fall back to ``name``
   when unset."""
 
@@ -91,7 +89,7 @@ class BaseTool(ABC):
   Not part of the public API and may change without notice.
   """
 
-  custom_metadata: Optional[dict[str, Any]] = None
+  custom_metadata: dict[str, Any] | None = None
   """The custom metadata of the BaseTool.
 
   An optional key-value pair for storing and retrieving tool-specific metadata,
@@ -100,7 +98,7 @@ class BaseTool(ABC):
   NOTE: the entire dict must be JSON serializable.
   """
 
-  behavior: Optional[types.Behavior] = None
+  behavior: types.Behavior | None = None
   """Controls whether the model waits for the tool's response (Live API only).
 
   Sent on the tool's function declaration. In live mode, ADK runs every
@@ -114,7 +112,7 @@ class BaseTool(ABC):
     otherwise left unset, so the model backend's default applies.
   """
 
-  response_scheduling: Optional[types.FunctionResponseScheduling] = None
+  response_scheduling: types.FunctionResponseScheduling | None = None
   """Controls when the model reacts to the tool's response (Live API only).
 
   Applied to the emitted ``FunctionResponse`` for asynchronous function calling:
@@ -136,11 +134,11 @@ class BaseTool(ABC):
       *,
       name: str,
       description: str,
-      title: Optional[str] = None,
+      title: str | None = None,
       is_long_running: bool = False,
-      custom_metadata: Optional[dict[str, Any]] = None,
-      behavior: Optional[types.Behavior] = None,
-      response_scheduling: Optional[types.FunctionResponseScheduling] = None,
+      custom_metadata: dict[str, Any] | None = None,
+      behavior: types.Behavior | None = None,
+      response_scheduling: types.FunctionResponseScheduling | None = None,
   ):
     self.name = name
     self.description = description
@@ -152,7 +150,7 @@ class BaseTool(ABC):
     self.behavior = behavior
     self.response_scheduling = response_scheduling
 
-  def _get_declaration(self) -> Optional[types.FunctionDeclaration]:
+  def _get_declaration(self) -> types.FunctionDeclaration | None:
     """Gets the OpenAPI specification of this tool in the form of a FunctionDeclaration.
 
     NOTE:
@@ -214,7 +212,7 @@ class BaseTool(ABC):
 
   @classmethod
   def from_config(
-      cls: Type[SelfTool], config: ToolArgsConfig, config_abs_path: str
+      cls: type[SelfTool], config: ToolArgsConfig, config_abs_path: str
   ) -> SelfTool:
     """Creates a tool instance from a config.
 

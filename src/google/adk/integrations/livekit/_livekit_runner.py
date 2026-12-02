@@ -30,7 +30,6 @@ import json
 import logging
 import time
 from typing import Any
-from typing import Optional
 
 from google.genai import types
 
@@ -130,9 +129,9 @@ class LiveKitRunner:
       *,
       user_id: str,
       session_id: str,
-      run_config: Optional[RunConfig] = None,
+      run_config: RunConfig | None = None,
       create_session: bool = True,
-      wait_for_participant: Optional[float] = _DEFAULT_PARTICIPANT_WAIT,
+      wait_for_participant: float | None = _DEFAULT_PARTICIPANT_WAIT,
   ):
     """Initializes the runner.
 
@@ -164,20 +163,20 @@ class LiveKitRunner:
     # Playback is paced by the audio source, so it gets its own task rather
     # than throttling the event pump to realtime.
     self._playback: asyncio.Queue[bytes | _EndOfPlayback] = asyncio.Queue()
-    self._playback_task: Optional[asyncio.Task[None]] = None
-    self._output_track_sid: Optional[str] = None
+    self._playback_task: asyncio.Task[None] | None = None
+    self._output_track_sid: str | None = None
     self._forward_tasks: set[asyncio.Task[None]] = set()
     self._ended = asyncio.Event()
     # Set at start, so a tool running off the loop can still end the call.
-    self._loop: Optional[asyncio.AbstractEventLoop] = None
-    self._agent_state: Optional[str] = None
+    self._loop: asyncio.AbstractEventLoop | None = None
+    self._agent_state: str | None = None
     self._last_caller_state: dict[str, Any] = {}
     # One in-flight transcription segment per side of the call: ADK reports
     # inbound speech as the user's, whoever in the room actually said it.
     self._segments: dict[str, TranscriptSegment] = {}
     self._dtmf_digits: list[str] = []
-    self._dtmf_identity: Optional[str] = None
-    self._dtmf_flush_handle: Optional[asyncio.TimerHandle] = None
+    self._dtmf_identity: str | None = None
+    self._dtmf_flush_handle: asyncio.TimerHandle | None = None
     self._call = LiveKitCall(
         room=room,
         user_id=user_id,
@@ -201,8 +200,8 @@ class LiveKitRunner:
     """
     self._loop = asyncio.get_running_loop()
     # Named up front: teardown runs even if setup fails before these exist.
-    session: Optional[asyncio.Task[None]] = None
-    hung_up: Optional[asyncio.Task[bool]] = None
+    session: asyncio.Task[None] | None = None
+    hung_up: asyncio.Task[bool] | None = None
     # Registered around the whole call rather than around `run_live`, so a
     # tool still resolves it during teardown, and deregistered on the way out
     # however the call ends.
@@ -443,8 +442,8 @@ class LiveKitRunner:
       self,
       track: rtc.Track,
       *,
-      track_sid: Optional[str] = None,
-      identity: Optional[str] = None,
+      track_sid: str | None = None,
+      identity: str | None = None,
   ) -> None:
     if track.kind == rtc.TrackKind.KIND_AUDIO:
       task = asyncio.create_task(
@@ -462,8 +461,8 @@ class LiveKitRunner:
       self,
       track: rtc.Track,
       *,
-      track_sid: Optional[str] = None,
-      identity: Optional[str] = None,
+      track_sid: str | None = None,
+      identity: str | None = None,
   ) -> None:
     """Streams a room audio track into the queue as 16kHz PCM blobs.
 
@@ -583,7 +582,7 @@ class LiveKitRunner:
     task.add_done_callback(self._forward_tasks.discard)
 
   async def _publish_keypad_entry(
-      self, digits: str, identity: Optional[str]
+      self, digits: str, identity: str | None
   ) -> None:
     """Publishes a keypad entry on the chat topic, as the caller.
 
@@ -779,7 +778,7 @@ class LiveKitRunner:
 
   # -- Outbound agent state --------------------------------------------------
 
-  async def _set_agent_state(self, state: Optional[str]) -> None:
+  async def _set_agent_state(self, state: str | None) -> None:
     """Publishes the agent's state for LiveKit's voice-assistant UI."""
     if state is None or state == self._agent_state:
       return
@@ -795,7 +794,7 @@ class LiveKitRunner:
     self._agent_state = state
 
 
-def _running_loop() -> Optional[asyncio.AbstractEventLoop]:
+def _running_loop() -> asyncio.AbstractEventLoop | None:
   """Returns the loop running on this thread, or None if there is none."""
   try:
     return asyncio.get_running_loop()
@@ -803,7 +802,7 @@ def _running_loop() -> Optional[asyncio.AbstractEventLoop]:
     return None
 
 
-def _next_agent_state(event: Event, has_audio: bool) -> Optional[str]:
+def _next_agent_state(event: Event, has_audio: bool) -> str | None:
   """Maps an event to the state LiveKit clients should show, if it changed."""
   if event.turn_complete:
     return _STATE_LISTENING
@@ -816,7 +815,7 @@ def _next_agent_state(event: Event, has_audio: bool) -> Optional[str]:
   return None
 
 
-def _with_live_defaults(run_config: Optional[RunConfig]) -> RunConfig:
+def _with_live_defaults(run_config: RunConfig | None) -> RunConfig:
   """Completes a run config with the settings a voice call needs.
 
   Only unset fields are filled, so a caller's own choices survive and a config
@@ -866,7 +865,7 @@ def _encode_jpeg(frame: rtc.VideoFrame) -> bytes:
   return buffer.getvalue()
 
 
-def _inbound_text(data: bytes) -> Optional[str]:
+def _inbound_text(data: bytes) -> str | None:
   """Extracts the text of an inbound `{"type": "text", "text": ...}` message."""
   with contextlib.suppress(UnicodeDecodeError, json.JSONDecodeError):
     message = json.loads(data.decode("utf-8"))
