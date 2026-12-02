@@ -117,10 +117,16 @@ WITH
   -- sessions created by nested AgentTool calls (which carry
   -- attributes.adk.parent_session_id and already appear as tool calls inside
   -- their parent session's trace).  Rows without that field, or from tables
-  -- that withhold attributes, evaluate to NULL and are kept.
+  -- that withhold attributes, evaluate to NULL and are kept.  Each event also
+  -- gets content_text_summary, read once for the later steps: the
+  -- text_summary of its JSON content, else the content when it is a scalar,
+  -- else ''.
   SessionEvents AS (
     SELECT
-      *
+      *,
+      COALESCE(
+        JSON_VALUE(content, '$.text_summary'), JSON_VALUE(content, '$'), ''
+      ) AS content_text_summary
     FROM
       RawEvents
     WHERE
@@ -148,54 +154,124 @@ WITH
         'adk_request_input'
       ) AS is_framework_tool,
       TO_JSON_STRING(JSON_QUERY(content, '$.args')) AS tool_args_json,
-      CASE
-        WHEN event_type != 'USER_MESSAGE_RECEIVED' THEN NULL
-        WHEN COALESCE(ARRAY_LENGTH(content_parts), 0) > 0 THEN (
-          SELECT
-            STRING_AGG(p.text, '\n' ORDER BY p.part_index)
-          FROM
-            UNNEST(content_parts) AS p
-          WHERE
-            p.mime_type = 'text/plain'
-            AND COALESCE(p.storage_mode, 'INLINE') = 'INLINE'
-            AND COALESCE(
-              p.part_attributes, TO_JSON_STRING(JSON_OBJECT())
-            ) = TO_JSON_STRING(JSON_OBJECT())
-            AND p.text IS NOT NULL
-            AND p.text NOT IN ('', '[BINARY DATA]', '[UPLOAD FAILED]')
-        )
-        WHEN NOT REGEXP_CONTAINS(
+      IF(
+        event_type = 'USER_MESSAGE_RECEIVED',
+        NULLIF(
           COALESCE(
-            JSON_VALUE(content, '$.text_summary'),
-            JSON_VALUE(content, '$'),
-            ''
-          ),
-          r'^Function response: '
-        ) THEN NULLIF(
-          COALESCE(
-            JSON_VALUE(content, '$.text_summary'), JSON_VALUE(content, '$')
+            (
+              SELECT
+                COALESCE(
+                  STRING_AGG(
+                    IF(
+                      TRIM(p.text) IN (
+                        '[BINARY DATA]',
+                        '[UPLOAD FAILED]',
+                        '[MEDIA OFFLOADED]',
+                        '[FORMATTER_FAILED]',
+                        '[FORMATTING FAILED]',
+                        '[REDACTED]',
+                        '[CONTENT_PARSE_FAILED]',
+                        '[UNPARSEABLE_JSON_BLOB]',
+                        '[UNSUPPORTED_OBJECT]',
+                        '[REDACTED_SENSITIVE_TEXT]'
+                      ),
+                      NULL,
+                      p.text
+                    ),
+                    '\n'
+                    ORDER BY p.part_index
+                  ),
+                  -- Any surviving inline text row that STRING_AGG skipped was
+                  -- a sentinel.  Emit '' so COALESCE does not fall back to the
+                  -- summary, then NULLIF maps '' to NULL.
+                  IF(COUNT(*) > 0, '', NULL)
+                )
+              FROM
+                UNNEST(content_parts) AS p
+              WHERE
+                p.mime_type = 'text/plain'
+                AND COALESCE(p.storage_mode, 'INLINE') = 'INLINE'
+                AND (
+                  p.part_attributes IS NULL
+                  OR TRIM(p.part_attributes) IN (
+                    '', TO_JSON_STRING(JSON_OBJECT())
+                  )
+                )
+                AND p.text IS NOT NULL
+                AND TRIM(p.text) != ''
+            ),
+            -- Without inline user text (and with no inline text sentinel), the
+            -- text summary stands in, unless a part is a function response or
+            -- code part, or the summary is not user text.  The plugin joins
+            -- the summaries of a message's parts with ' | ', and content_parts
+            -- is empty when the table withholds it or when
+            -- log_multi_modal_content=False, so the prefix check matches at
+            -- the start or after ' | ' directly (avoiding SPLIT misses when an
+            -- earlier part ends with ' |') and a summary whose ' | ' segments
+            -- are all blank or sentinels gives no user text.
+            IF(
+              EXISTS(
+                SELECT 1
+                FROM UNNEST(content_parts) AS p
+                WHERE
+                  JSON_QUERY(p.part_attributes, '$.function_response')
+                  IS NOT NULL
+                  OR JSON_QUERY(p.part_attributes, '$.executable_code')
+                  IS NOT NULL
+                  OR JSON_QUERY(p.part_attributes, '$.code_execution_result')
+                  IS NOT NULL
+              )
+              OR REGEXP_CONTAINS(
+                content_text_summary,
+                r'(?:^| [|] )(?:Function response: |Executable code \(|Code execution result \()'
+              )
+              OR NOT EXISTS(
+                SELECT 1
+                FROM UNNEST(SPLIT(content_text_summary, ' | ')) AS seg
+                WHERE
+                  TRIM(seg) NOT IN (
+                    '',
+                    '[BINARY DATA]',
+                    '[UPLOAD FAILED]',
+                    '[MEDIA OFFLOADED]',
+                    '[FORMATTER_FAILED]',
+                    '[FORMATTING FAILED]',
+                    '[REDACTED]',
+                    '[CONTENT_PARSE_FAILED]',
+                    '[UNPARSEABLE_JSON_BLOB]',
+                    '[UNSUPPORTED_OBJECT]',
+                    '[REDACTED_SENSITIVE_TEXT]'
+                  )
+              ),
+              NULL,
+              content_text_summary
+            )
           ),
           ''
-        )
-        ELSE NULL
-      END AS message_text,
+        ),
+        NULL
+      ) AS message_text,
+      -- A user message is a function response, such as one that resumes a
+      -- paused turn, when a part holds one, or when content_parts is empty
+      -- (withheld column or log_multi_modal_content=False) and the summary has
+      -- a function-response segment at the start or after ' | '.  Populated
+      -- content_parts never fall back to the summary, so inline user text
+      -- containing ' | Function response: ' cannot mark a paused session ready.
       (
         event_type = 'USER_MESSAGE_RECEIVED'
         AND (
-          REGEXP_CONTAINS(
-            COALESCE(
-              JSON_VALUE(content, '$.text_summary'),
-              JSON_VALUE(content, '$'),
-              ''
-            ),
-            r'^Function response: '
-          )
-          OR EXISTS(
+          EXISTS(
             SELECT 1
             FROM UNNEST(content_parts) AS p
             WHERE
               JSON_QUERY(p.part_attributes, '$.function_response')
               IS NOT NULL
+          )
+          OR (
+            COALESCE(ARRAY_LENGTH(content_parts), 0) = 0
+            AND REGEXP_CONTAINS(
+              content_text_summary, r'(?:^| [|] )Function response: '
+            )
           )
         )
       ) AS is_function_response,

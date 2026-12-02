@@ -34,6 +34,7 @@ from google.adk.auth.auth_schemes import CustomAuthScheme
 from google.adk.auth.auth_schemes import OpenIdConnectWithConfig
 from google.adk.auth.auth_tool import AuthConfig
 from google.adk.auth.credential_manager import CredentialManager
+from google.adk.tools.openapi_tool.auth.auth_helpers import _json_to_auth_scheme
 from google.adk.tools.openapi_tool.auth.auth_helpers import credential_to_param
 from google.adk.tools.openapi_tool.auth.auth_helpers import dict_to_auth_scheme
 from google.adk.tools.openapi_tool.auth.auth_helpers import INTERNAL_AUTH_PREFIX
@@ -585,6 +586,21 @@ def test_credential_to_param_http_basic_custom_auth_scheme():
   }
 
 
+def test_credential_to_param_http_bearer_custom_auth_scheme():
+  auth_scheme = CustomAuthScheme(type="http")
+  auth_credential = AuthCredential(
+      auth_type=AuthCredentialTypes.HTTP,
+      http=HttpAuth(
+          scheme="bearer", credentials=HttpCredentials(token="test_token")
+      ),
+  )
+
+  param, kwargs = credential_to_param(auth_scheme, auth_credential)
+
+  assert param.description == "Bearer token"
+  assert kwargs == {INTERNAL_AUTH_PREFIX + "Authorization": "Bearer test_token"}
+
+
 def test_credential_to_param_http_invalid_credentials_no_http():
   auth_scheme = HTTPBase(scheme="basic")
   auth_credential = AuthCredential(auth_type=AuthCredentialTypes.HTTP)
@@ -739,6 +755,12 @@ def test_dict_to_auth_scheme_invalid_data():
   data = {"type": "apiKey", "in": "header"}  # Missing 'name'
   with pytest.raises(ValueError, match="Invalid security scheme data"):
     dict_to_auth_scheme(data)
+
+
+@pytest.mark.parametrize("raw_json", ["null", '["type"]', "123", '"http"'])
+def test_json_to_auth_scheme_non_object_raises_value_error(raw_json):
+  with pytest.raises(ValueError, match="Expected a JSON object"):
+    _json_to_auth_scheme(raw_json)
 
 
 if __name__ == "__main__":

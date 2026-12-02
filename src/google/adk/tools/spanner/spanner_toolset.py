@@ -16,7 +16,6 @@ from __future__ import annotations
 
 from typing import Any
 from typing import Callable
-from typing import List
 
 from google.adk.agents.readonly_context import ReadonlyContext
 from google.adk.tools.spanner import metadata_tool
@@ -84,7 +83,7 @@ class SpannerToolset(BaseToolset):
   @override
   async def get_tools(
       self, readonly_context: ReadonlyContext | None = None
-  ) -> List[BaseTool]:
+  ) -> list[BaseTool]:
     """Get tools from the toolset."""
     # Metadata tools
     funcs: list[Callable[..., Any]] = [

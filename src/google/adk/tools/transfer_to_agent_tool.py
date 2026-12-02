@@ -15,7 +15,6 @@
 from __future__ import annotations
 
 import inspect
-from typing import Optional
 
 from google.genai import types
 from typing_extensions import override
@@ -97,7 +96,7 @@ class TransferToAgentTool(FunctionTool):
       self.description = _DOCSTRING_WITHOUT_REASON
 
   @override
-  def _get_declaration(self) -> Optional[types.FunctionDeclaration]:
+  def _get_declaration(self) -> types.FunctionDeclaration | None:
     """Add enum constraint to the agent_name parameter.
 
     Returns:

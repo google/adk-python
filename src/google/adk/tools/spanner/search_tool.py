@@ -21,9 +21,6 @@ import json
 import re
 from typing import Any
 from typing import cast
-from typing import Dict
-from typing import List
-from typing import Optional
 
 from google.auth.credentials import Credentials
 from google.cloud.spanner_admin_database_v1.types import DatabaseDialect
@@ -105,7 +102,7 @@ def _validate_identifier(value: str, param_name: str) -> str:
   return value.strip()
 
 
-def _validate_column_list(columns: List[str], param_name: str) -> List[str]:
+def _validate_column_list(columns: list[str], param_name: str) -> list[str]:
   """Validate that each column name in a list is a safe SQL identifier."""
   validated = []
   for col in columns:
@@ -115,8 +112,8 @@ def _validate_column_list(columns: List[str], param_name: str) -> List[str]:
 
 
 def _validate_additional_filter(
-    filter_value: Optional[str],
-) -> Optional[str]:
+    filter_value: str | None,
+) -> str | None:
   """Validate that an additional_filter does not contain injection patterns.
 
   This is a defense-in-depth measure. The additional_filter field is
@@ -177,8 +174,8 @@ _POSTGRESQL_PARAMETER_QUERY_EMBEDDING = "1"
 # parsed rather than trusted: they end up in the generated SQL, and pydantic
 # accepts the numeric strings a model tends to emit while rejecting anything
 # that is not a number.
-_OPTIONAL_STR: TypeAdapter[Optional[str]] = TypeAdapter(Optional[str])
-_OPTIONAL_INT: TypeAdapter[Optional[int]] = TypeAdapter(Optional[int])
+_OPTIONAL_STR: TypeAdapter[str | None] = TypeAdapter(str | None)
+_OPTIONAL_INT: TypeAdapter[int | None] = TypeAdapter(int | None)
 
 
 def _optional_str_option(options: Mapping[str, object], key: str) -> str | None:
@@ -393,12 +390,12 @@ async def similarity_search(
     table_name: str,
     query: str,
     embedding_column_to_search: str,
-    columns: List[str],
-    embedding_options: Dict[str, str],
+    columns: list[str],
+    embedding_options: dict[str, str],
     credentials: Credentials,
-    additional_filter: Optional[str] = None,
-    search_options: Optional[Dict[str, Any]] = None,
-) -> Dict[str, Any]:
+    additional_filter: str | None = None,
+    search_options: dict[str, Any] | None = None,
+) -> dict[str, Any]:
   # fmt: off
   """Similarity search in Spanner using a text query.
 
@@ -577,12 +574,12 @@ async def _similarity_search_internal(
     table_name: str,
     query: str,
     embedding_column_to_search: str,
-    columns: List[str],
-    embedding_options: Dict[str, str],
+    columns: list[str],
+    embedding_options: dict[str, str],
     credentials: Credentials,
-    additional_filter: Optional[str] = None,
-    search_options: Optional[Dict[str, Any]] = None,
-) -> Dict[str, Any]:
+    additional_filter: str | None = None,
+    search_options: dict[str, Any] | None = None,
+) -> dict[str, Any]:
   spanner_client: client._SpannerClient | None = None
   database: client._SpannerDatabase | None = None
   try:
@@ -771,7 +768,7 @@ async def vector_store_similarity_search(
     query: str,
     credentials: Credentials,
     settings: SpannerToolSettings,
-) -> Dict[str, Any]:
+) -> dict[str, Any]:
   """Performs a semantic similarity search to retrieve relevant context from the Spanner vector store.
 
   This function performs vector similarity search directly on a vector store
@@ -821,7 +818,7 @@ async def vector_store_similarity_search(
     # Get the embedding model settings. The output dimensionality is an
     # integer, so this is wider than the string values `similarity_search`
     # declares; it is passed as declared rather than reshaped.
-    embedding_options: Dict[str, Any] = {
+    embedding_options: dict[str, Any] = {
         _VERTEX_AI_EMBEDDING_MODEL_NAME: (
             settings.vector_store_settings.vertex_ai_embedding_model_name
         ),
@@ -829,7 +826,7 @@ async def vector_store_similarity_search(
     }
 
     # Get the search settings.
-    search_options: Dict[str, Any] = {
+    search_options: dict[str, Any] = {
         _TOP_K: settings.vector_store_settings.top_k,
         _DISTANCE_TYPE: settings.vector_store_settings.distance_type,
         _NEAREST_NEIGHBORS_ALGORITHM: (

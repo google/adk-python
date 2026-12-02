@@ -24,12 +24,16 @@ from typing import AsyncGenerator
 from typing import Iterator
 from unittest import mock
 
+from google.adk.agents.base_agent import BaseAgent
 from google.adk.agents.context import Context
 from google.adk.agents.invocation_context import InvocationContext
 from google.adk.agents.llm_agent import LlmAgent
 from google.adk.agents.run_config import RunConfig
 from google.adk.agents.run_config import StreamingMode
+from google.adk.apps.app import App
+from google.adk.apps.app import ResumabilityConfig
 from google.adk.events.event import Event
+from google.adk.events.event_actions import EventActions
 from google.adk.models.llm_request import LlmRequest
 from google.adk.models.llm_response import LlmResponse
 from google.adk.plugins.base_plugin import BasePlugin
@@ -1893,17 +1897,19 @@ def _root_context(
   return context
 
 
-async def _run_once(runner: InMemoryRunner) -> None:
-  """Runs one turn of ``runner`` in a new session."""
+async def _run_once(runner: InMemoryRunner) -> list[Event]:
+  """Runs one turn of ``runner`` in a new session and returns its events."""
   session = await runner.session_service.create_session(
       app_name=runner.app_name, user_id="test_user"
   )
-  async for _ in runner.run_async(
+  events: list[Event] = []
+  async for event in runner.run_async(
       user_id="test_user",
       session_id=session.id,
       new_message=types.Content(role="user", parts=[types.Part(text="hi")]),
   ):
-    pass
+    events.append(event)
+  return events
 
 
 @pytest.mark.asyncio
@@ -2255,6 +2261,321 @@ async def test_a_runner_started_by_a_plugin_keeps_its_own_entrypoint_span(
           2,
       ),
   ]
+
+
+class _StubBaseAgent(BaseAgent):
+  """Minimal non-LlmAgent BaseAgent subclass to exercise _run_with_trace."""
+
+  async def _run_async_impl(
+      self, invocation_context: InvocationContext
+  ) -> AsyncGenerator[Event, None]:
+    yield Event(
+        invocation_id=invocation_context.invocation_id,
+        author=self.name,
+        content=types.Content(role="model", parts=[types.Part(text="done")]),
+    )
+
+
+def test_set_invocation_id_leaves_legacy_invocation_span_untouched(
+    telemetry: _Telemetry, monkeypatch: pytest.MonkeyPatch
+):
+  """Schema v1's bare ``invocation`` span never receives ``invocation_id``."""
+  monkeypatch.setenv("ADK_TELEMETRY_SCHEMA_VERSION_OPT_IN", "1")
+
+  with _instrumentation.record_invocation(_agent(), "conversation-1") as (
+      invocation_context,
+      _,
+  ):
+    _instrumentation.set_invocation_id(invocation_context, "inv-123")
+
+  span = telemetry.only_span()
+  assert span.name == "invocation"
+  assert dict(span.attributes or {}) == {}
+
+
+def test_set_invocation_id_omits_empty_id_and_skips_non_recording_spans(
+    telemetry: _Telemetry, monkeypatch: pytest.MonkeyPatch
+):
+  """Empty ids are omitted and sampled-out spans are ignored safely."""
+  monkeypatch.setenv("ADK_TELEMETRY_SCHEMA_VERSION_OPT_IN", "2")
+
+  with _instrumentation.record_invocation(_agent(), "conversation-1") as (
+      invocation_context,
+      _,
+  ):
+    _instrumentation.set_invocation_id(invocation_context, "")
+
+  span = telemetry.only_span()
+  assert "gcp.vertex.agent.invocation_id" not in (span.attributes or {})
+
+  sampled_out_tracer = TracerProvider(sampler=ALWAYS_OFF).get_tracer(__name__)
+  monkeypatch.setattr(node_tracing, "tracer", sampled_out_tracer)
+  with _instrumentation.record_invocation(_agent(), "conversation-1") as (
+      sampled_out_context,
+      _,
+  ):
+    _instrumentation.set_invocation_id(sampled_out_context, "inv-123")
+
+  assert len(telemetry.spans()) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("schema_version", ["1", "2"])
+async def test_workflow_entrypoint_records_invocation_id_on_workflow_and_nodes(
+    telemetry: _Telemetry, monkeypatch: pytest.MonkeyPatch, schema_version: str
+):
+  """Workflow and plain-node spans carry the turn's invocation id."""
+  monkeypatch.setenv("ADK_TELEMETRY_SCHEMA_VERSION_OPT_IN", schema_version)
+
+  async def step_node(ctx, node_input):
+    del ctx, node_input
+    return "done"
+
+  events = await _run_once(
+      InMemoryRunner(
+          app_name="test_app",
+          node=Workflow(name="my_workflow", edges=[(START, step_node)]),
+      )
+  )
+
+  invocation_id = events[0].invocation_id
+  (workflow_span,) = _workflow_spans(telemetry)
+  (node_span,) = [
+      span for span in telemetry.spans() if span.name == "invoke_node step_node"
+  ]
+  assert workflow_span.attributes["gcp.vertex.agent.invocation_id"] == (
+      invocation_id
+  )
+  assert node_span.attributes["gcp.vertex.agent.invocation_id"] == invocation_id
+  if schema_version == "1":
+    (invocation_span,) = [
+        span for span in telemetry.spans() if span.name == "invocation"
+    ]
+    assert dict(invocation_span.attributes or {}) == {}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("schema_version", ["1", "2"])
+@pytest.mark.parametrize("inner_kind", ["llm_agent", "base_agent"])
+async def test_nested_agent_runner_preserves_outer_workflow_invocation_id(
+    telemetry: _Telemetry,
+    monkeypatch: pytest.MonkeyPatch,
+    schema_version: str,
+    inner_kind: str,
+):
+  """A nested BaseAgent runner never overwrites an outer workflow's id."""
+  monkeypatch.setenv("ADK_TELEMETRY_SCHEMA_VERSION_OPT_IN", schema_version)
+  inner_invocation_ids: list[str] = []
+
+  async def call_nested_agent(ctx, node_input):
+    del ctx, node_input
+    if inner_kind == "llm_agent":
+      inner_agent: BaseAgent = LlmAgent(
+          name="inner_agent",
+          model=MockModel.create(responses=[_llm_response()]),
+      )
+    else:
+      inner_agent = _StubBaseAgent(name="inner_agent")
+    inner_events = await _run_once(
+        InMemoryRunner(app_name="nested_app", agent=inner_agent)
+    )
+    inner_invocation_ids.append(inner_events[0].invocation_id)
+    return "done"
+
+  outer_events = await _run_once(
+      InMemoryRunner(
+          app_name="test_app",
+          node=Workflow(
+              name="outer_workflow", edges=[(START, call_nested_agent)]
+          ),
+      )
+  )
+
+  outer_id = outer_events[0].invocation_id
+  (inner_id,) = inner_invocation_ids
+  assert outer_id != inner_id
+
+  outer_workflow_spans = [
+      span
+      for span in _workflow_spans(telemetry)
+      if span.name == "invoke_workflow outer_workflow"
+  ]
+  assert len(outer_workflow_spans) == 1
+  assert (
+      outer_workflow_spans[0].attributes["gcp.vertex.agent.invocation_id"]
+      == outer_id
+  )
+  if schema_version == "2":
+    inner_workflow_spans = [
+        span
+        for span in _workflow_spans(telemetry)
+        if span.name == "invoke_workflow inner_agent"
+    ]
+    assert len(inner_workflow_spans) == 1
+    assert inner_workflow_spans[0].attributes["gen_ai.workflow.nested"]
+    assert (
+        inner_workflow_spans[0].attributes["gcp.vertex.agent.invocation_id"]
+        == inner_id
+    )
+  else:
+    invocation_spans = [
+        span for span in telemetry.spans() if span.name == "invocation"
+    ]
+    assert all(dict(span.attributes or {}) == {} for span in invocation_spans)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("agent_kind", ["llm_agent", "base_agent"])
+async def test_base_agent_entrypoint_records_invocation_id_under_schema_v2(
+    telemetry: _Telemetry, monkeypatch: pytest.MonkeyPatch, agent_kind: str
+):
+  """Schema v2 stamps invocation_id for both LlmAgent and custom BaseAgent."""
+  monkeypatch.setenv("ADK_TELEMETRY_SCHEMA_VERSION_OPT_IN", "2")
+  if agent_kind == "llm_agent":
+    agent: BaseAgent = LlmAgent(
+        name="root_agent",
+        model=MockModel.create(responses=[_llm_response()]),
+    )
+  else:
+    agent = _StubBaseAgent(name="root_agent")
+
+  events = await _run_once(InMemoryRunner(app_name="test_app", agent=agent))
+
+  (workflow_span,) = _workflow_spans(telemetry)
+  assert workflow_span.name == "invoke_workflow root_agent"
+  assert (
+      workflow_span.attributes["gcp.vertex.agent.invocation_id"]
+      == events[0].invocation_id
+  )
+
+
+@pytest.mark.asyncio
+async def test_resumed_completed_base_agent_records_invocation_id_under_schema_v2(
+    telemetry: _Telemetry, monkeypatch: pytest.MonkeyPatch
+):
+  """Early exit on a finalized resumed BaseAgent still stamps invocation_id."""
+  monkeypatch.setenv("ADK_TELEMETRY_SCHEMA_VERSION_OPT_IN", "2")
+  app = App(
+      name="test_app",
+      root_agent=_StubBaseAgent(name="custom_agent"),
+      resumability_config=ResumabilityConfig(is_resumable=True),
+  )
+  runner = InMemoryRunner(app=app)
+  session = await runner.session_service.create_session(
+      app_name="test_app", user_id="test_user"
+  )
+  await runner.session_service.append_event(
+      session,
+      Event(
+          invocation_id="inv_resumed",
+          author="user",
+          content=types.UserContent(parts=[types.Part(text="start")]),
+      ),
+  )
+  await runner.session_service.append_event(
+      session,
+      Event(
+          invocation_id="inv_resumed",
+          author="custom_agent",
+          actions=EventActions(end_of_agent=True),
+      ),
+  )
+
+  events = [
+      event
+      async for event in runner.run_async(
+          user_id="test_user",
+          session_id=session.id,
+          invocation_id="inv_resumed",
+      )
+  ]
+
+  assert events == []
+  (workflow_span,) = _workflow_spans(telemetry)
+  assert workflow_span.name == "invoke_workflow custom_agent"
+  assert (
+      workflow_span.attributes["gcp.vertex.agent.invocation_id"]
+      == "inv_resumed"
+  )
+
+
+@pytest.mark.asyncio
+async def test_callback_fr_rewrite_restamps_workflow_invocation_id(
+    telemetry: _Telemetry, monkeypatch: pytest.MonkeyPatch
+):
+  """Replacing a user message with a FunctionResponse restamps resolved_inv_id."""
+  monkeypatch.setenv("ADK_TELEMETRY_SCHEMA_VERSION_OPT_IN", "2")
+
+  class _ReplaceWithFunctionResponsePlugin(BasePlugin):
+
+    async def on_user_message_callback(
+        self,
+        *,
+        invocation_context: InvocationContext,
+        user_message: types.Content,
+    ) -> types.Content | None:
+      del invocation_context, user_message
+      fr_part = types.Part.from_function_response(
+          name="lro_tool", response={"status": "done"}
+      )
+      fr_part.function_response.id = "fc_lro"
+      return types.UserContent(parts=[fr_part])
+
+  root_agent = LlmAgent(
+      name="root_agent",
+      model=MockModel.create(responses=[_llm_response()]),
+  )
+  runner = InMemoryRunner(
+      app_name="test_app",
+      agent=root_agent,
+      plugins=[_ReplaceWithFunctionResponsePlugin(name="replace_with_fr")],
+  )
+  session = await runner.session_service.create_session(
+      app_name="test_app", user_id="test_user"
+  )
+  await runner.session_service.append_event(
+      session,
+      Event(
+          invocation_id="inv_prior",
+          author="user",
+          content=types.UserContent(parts=[types.Part(text="start")]),
+      ),
+  )
+  await runner.session_service.append_event(
+      session,
+      Event(
+          invocation_id="inv_prior",
+          author="root_agent",
+          long_running_tool_ids={"fc_lro"},
+          content=types.Content(
+              role="model",
+              parts=[
+                  types.Part(
+                      function_call=types.FunctionCall(
+                          id="fc_lro", name="lro_tool", args={}
+                      )
+                  )
+              ],
+          ),
+      ),
+  )
+
+  events = [
+      event
+      async for event in runner.run_async(
+          user_id="test_user",
+          session_id=session.id,
+          new_message=types.UserContent(parts=[types.Part(text="approve")]),
+      )
+  ]
+
+  assert events
+  assert events[0].invocation_id == "inv_prior"
+  (workflow_span,) = _workflow_spans(telemetry)
+  assert workflow_span.name == "invoke_workflow root_agent"
+  assert (
+      workflow_span.attributes["gcp.vertex.agent.invocation_id"] == "inv_prior"
+  )
 
 
 @pytest.mark.asyncio

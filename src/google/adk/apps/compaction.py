@@ -368,20 +368,20 @@ def _latest_prompt_token_count(
     if event.actions and event.actions.compaction:
       # Counts at or before a summarization describe a prompt it replaced.
       break
-    if (
-        event.usage_metadata
-        and event.usage_metadata.prompt_token_count is not None
-        and (not agent_name or event.author == agent_name)
-    ):
+    if not event.usage_metadata or (agent_name and event.author != agent_name):
+      continue
+    # On multi-hop continuations, prompt_token_count totals input tokens across
+    # all hops; initial_prompt_token_count reports the first hop's prompt size
+    # and falls back to prompt_token_count on single-hop responses.
+    prompt_token_count = event.usage_metadata.initial_prompt_token_count
+    if prompt_token_count is not None:
       unmeasured_token_count = _estimate_prompt_token_count(
           events=_earlier_calls_answered_by(events, index) + events[index:],
           current_branch=current_branch,
           agent_name=agent_name,
           isolation_scope=isolation_scope,
       )
-      return event.usage_metadata.prompt_token_count + (
-          unmeasured_token_count or 0
-      )
+      return prompt_token_count + (unmeasured_token_count or 0)
   return _estimate_prompt_token_count(
       events=events,
       current_branch=current_branch,

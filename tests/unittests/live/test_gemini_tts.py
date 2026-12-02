@@ -25,7 +25,6 @@ import asyncio
 from typing import Any
 from typing import AsyncIterator
 from typing import Callable
-from typing import Optional
 from unittest import mock
 
 from google.adk.live import _gemini_tts
@@ -78,7 +77,7 @@ class _FakeSynthesizer:
     self.errors_after_audio: dict[str, Exception] = {}
     # Streamed before the audio of every text.
     self.preamble: list[types.GenerateContentResponse] = []
-    self.metadata_error: Optional[Exception] = None
+    self.metadata_error: Exception | None = None
     self.metadata_requests = 0
 
   async def generate_content_stream(
@@ -140,7 +139,7 @@ async def _text(*deltas: str) -> AsyncIterator[str]:
 
 
 async def _speak(
-    tts: GeminiTTS, *deltas: str, cancel: Optional[asyncio.Event] = None
+    tts: GeminiTTS, *deltas: str, cancel: asyncio.Event | None = None
 ) -> list[Any]:
   return [
       event
