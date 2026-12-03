@@ -131,7 +131,7 @@ async def _copy_session_artifacts(
   An eval case that pins a session may rely on files saved under that session
   before the eval. When each run gets a fresh session instead, copying them
   keeps them loadable. Every version is copied, oldest first, so version
-  numbers match. `user:` artifacts are shared by the user's sessions and are
+  numbers match, along with its custom metadata. `user:` artifacts are shared by the user's sessions and are
   not copied. A `user:` artifact that is an `artifact://` reference into the
   pinned session cannot be loaded from a run's fresh session, because a
   session-scoped reference must stay within its own session.
@@ -165,12 +165,22 @@ async def _copy_session_artifacts(
       )
       if artifact is None:
         continue
+      artifact_version = await artifact_service.get_artifact_version(
+          app_name=app_name,
+          user_id=user_id,
+          filename=filename,
+          session_id=from_session_id,
+          version=version,
+      )
       await artifact_service.save_artifact(
           app_name=app_name,
           user_id=user_id,
           filename=filename,
           artifact=artifact,
           session_id=to_session_id,
+          custom_metadata=(
+              artifact_version.custom_metadata if artifact_version else None
+          ),
       )
 
 

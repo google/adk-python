@@ -1548,7 +1548,8 @@ async def test_perform_inference_num_runs_copies_pinned_session_artifacts(
 
   With `num_runs` above 1 every run starts a fresh session, so files saved
   under the pinned session before the eval are copied into each one, with
-  all their versions. `user:` artifacts are shared and stay where they are.
+  all their versions and their custom metadata. `user:` artifacts are shared
+  and stay where they are.
   """
   eval_case = EvalCase(
       eval_id="case1",
@@ -1568,6 +1569,7 @@ async def test_perform_inference_num_runs_copies_pinned_session_artifacts(
         session_id="fixed",
         filename="doc.txt",
         artifact=genai_types.Part(text=text),
+        custom_metadata={"origin": f"preloaded-{text}"},
     )
   await artifact_service.save_artifact(
       app_name="test_app",
@@ -1624,6 +1626,15 @@ async def test_perform_inference_num_runs_copies_pinned_session_artifacts(
       )
       assert loaded is not None
       assert loaded.text == text
+      artifact_version = await artifact_service.get_artifact_version(
+          app_name="test_app",
+          user_id="u",
+          session_id=session_id,
+          filename="doc.txt",
+          version=version,
+      )
+      assert artifact_version is not None
+      assert artifact_version.custom_metadata == {"origin": f"preloaded-{text}"}
     shared = await artifact_service.load_artifact(
         app_name="test_app",
         user_id="u",
