@@ -32,7 +32,6 @@ from typing import Any
 from typing import AsyncGenerator
 from typing import AsyncIterator
 from typing import NamedTuple
-from typing import Optional
 from unittest import mock
 
 from google.adk.agents.live_request_queue import LiveRequestQueue
@@ -106,7 +105,7 @@ class FakeTts(LiveEgress):
 
   PREFIX = b'<tts>'
 
-  def __init__(self, *, fail_on: Optional[str] = None) -> None:
+  def __init__(self, *, fail_on: str | None = None) -> None:
     self.synthesized: list[str] = []
     # Raises instead of synthesizing this chunk.
     self.fail_on = fail_on
@@ -201,7 +200,7 @@ def _replayed(request: LlmRequest) -> list[str]:
   return rendered
 
 
-def _model_text(text: str, *, partial: Optional[bool] = None) -> LlmResponse:
+def _model_text(text: str, *, partial: bool | None = None) -> LlmResponse:
   """A text response, optionally marked as a streaming fragment."""
   return LlmResponse(
       content=types.Content(role='model', parts=[types.Part(text=text)]),
@@ -308,7 +307,7 @@ async def _run_live(
     tts: FakeTts,
     *,
     utterances: tuple[str, ...] = (_UTTERANCE,),
-    tools: Optional[list[Any]] = None,
+    tools: list[Any] | None = None,
 ) -> _Run:
   """Speaks each utterance in turn and collects what the client would see.
 
@@ -866,7 +865,7 @@ async def _ask_in_new_connection(
     session_id: str,
     utterance: str,
     *,
-    resumption_handle: Optional[str] = None,
+    resumption_handle: str | None = None,
 ) -> None:
   """Opens a live connection with `save_live_blob`, for one spoken turn."""
   run_config = RunConfig(response_modalities=['AUDIO'], save_live_blob=True)
@@ -906,7 +905,7 @@ async def _ask_in_new_connection(
     ids=['send_history', 'connect_request'],
 )
 async def test_saved_live_audio_is_not_replayed_to_the_reasoner(
-    resumption_handle: Optional[str],
+    resumption_handle: str | None,
 ):
   """A later connection replays the transcripts, not the saved audio.
 

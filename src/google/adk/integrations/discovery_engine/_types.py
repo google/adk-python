@@ -46,6 +46,16 @@ class FactChunk(BaseModel):
   """Optional key-value metadata, returned with citations."""
 
 
+class FactScope(enum.StrEnum):
+  """Which responses a fact registered with ``register_fact`` applies to."""
+
+  SESSION = 'session'
+  """Responses in one session, kept in that session's state."""
+
+  TURN = 'turn'
+  """Responses in one invocation, dropped when the run ends."""
+
+
 def _content_id(data: dict[str, Any]) -> str:
   key = '\0'.join((
       data.get('title') or '',

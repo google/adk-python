@@ -229,7 +229,7 @@ if not isinstance(answer, BinaryAnswer) or answer.probability >= 0.5:
 
 A blocked input gives a `RefusalAnswer`, which has no `probability`, so this check blocks the call on a refusal too.
 
-The [classifier tool gate sample](../../../../../contributing/samples/hitl/classifier_tool_gate/README.md) builds a full callback on this pattern. It takes any `BaseClassifier`, so you can pass a `GeminiDecisionsClassifier` to it.
+The [classifier tool gate sample](../../../../../contributing/samples/hitl/classifier_tool_gate/README.md) builds a full callback on this pattern using `GeminiDecisionsClassifier`.
 
 ### Including earlier turns
 
@@ -246,5 +246,5 @@ The model sees only the `input` of each call. To classify a message in the conte
 
 ## Related samples
 
-- [classifier_node](../../../../../contributing/samples/workflows/classifier_node/agent.py) - Routes support tickets through two chained `ClassifierNode`s. Any `BaseClassifier`, including `GeminiDecisionsClassifier`, can replace the sample's classifier.
-- [classifier_tool_gate](../../../../../contributing/samples/hitl/classifier_tool_gate/agent.py) - Blocks a tool call, or asks the user to confirm it, when a classifier judges it risky.
+- [classifier_node](../../../../../contributing/samples/workflows/classifier_node/agent.py) - Routes support tickets through two chained `ClassifierNode`s using `GeminiDecisionsClassifier`.
+- [classifier_tool_gate](../../../../../contributing/samples/hitl/classifier_tool_gate/agent.py) - Blocks a tool call, or asks the user to confirm it, when `GeminiDecisionsClassifier` judges it risky.
