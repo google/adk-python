@@ -1123,3 +1123,119 @@ async def test_node_run_impl_early_close_closes_inner_generator():
     assert first is first_event
 
   assert cleaned_up
+
+
+@pytest.mark.asyncio
+async def test_parent_node_preserves_child_tool_state_update_across_turns():
+  """Child tool writes via run_node are visible to parent and survive flush."""
+  from google.adk.tools.tool_context import ToolContext
+
+  observed_reads: list[str] = []
+
+  def confirm_lesson(time: str, tool_context: ToolContext) -> dict[str, str]:
+    tool_context.state["appointment_time"] = time
+    return {"confirmed_time": tool_context.state["appointment_time"]}
+
+  def read_lesson(tool_context: ToolContext) -> dict[str, str]:
+    val = tool_context.state["appointment_time"]
+    observed_reads.append(val)
+    return {"appointment_time": val}
+
+  mock_model = testing_utils.MockModel.create(
+      responses=[
+          types.Part.from_function_call(
+              name="confirm_lesson", args={"time": "14:00"}
+          ),
+          "Confirmed for 14:00.",
+          types.Part.from_function_call(name="read_lesson", args={}),
+          "Booked for 14:00.",
+      ]
+  )
+  booking_assistant = LlmAgent(
+      name="booking_assistant",
+      model=mock_model,
+      tools=[confirm_lesson, read_lesson],
+  )
+
+  @node(rerun_on_resume=True)
+  async def manage_booking(
+      ctx: context_lib.Context, node_input: str
+  ) -> dict[str, Any]:
+    if "appointment_time" not in ctx.state:
+      ctx.state["appointment_time"] = "10:00"
+    ctx.state["topic"] = "scales"
+    reply = await ctx.run_node(booking_assistant, node_input=node_input)
+    return {
+        "assistant_reply": reply,
+        "appointment_time": ctx.state["appointment_time"],
+    }
+
+  ss = InMemorySessionService()
+  runner = Runner(node=manage_booking, app_name="test", session_service=ss)
+  runner.plugin_manager.plugins.insert(0, InvariantPlugin())
+  await ss.create_session(app_name="test", user_id="u", session_id="s")
+
+  turn1 = [
+      e
+      async for e in runner.run_async(
+          user_id="u",
+          session_id="s",
+          new_message=testing_utils.UserContent("Change to 14:00"),
+      )
+  ]
+  parent_outputs = [
+      e.output for e in turn1 if e.author == "manage_booking" and e.output
+  ]
+  assert parent_outputs == [
+      {"assistant_reply": "Confirmed for 14:00.", "appointment_time": "14:00"}
+  ]
+
+  saved1 = await ss.get_session(app_name="test", user_id="u", session_id="s")
+  assert saved1 is not None
+  assert saved1.state["appointment_time"] == "14:00"
+  assert saved1.state["topic"] == "scales"
+
+  async for _ in runner.run_async(
+      user_id="u",
+      session_id="s",
+      new_message=testing_utils.UserContent("What time is it?"),
+  ):
+    pass
+
+  assert observed_reads == ["14:00"]
+  saved2 = await ss.get_session(app_name="test", user_id="u", session_id="s")
+  assert saved2 is not None
+  assert saved2.state["appointment_time"] == "14:00"
+
+
+@pytest.mark.asyncio
+async def test_parent_flush_does_not_overwrite_child_update_without_reread():
+  """Parent flush drops superseded keys even if parent never reads them back."""
+
+  @node
+  async def child_update(ctx: context_lib.Context, node_input: Any) -> str:
+    ctx.state["appointment_time"] = "14:00"
+    return "done"
+
+  @node(rerun_on_resume=True)
+  async def parent_node(ctx: context_lib.Context, node_input: Any) -> str:
+    ctx.state["appointment_time"] = "10:00"
+    ctx.state["untouched"] = "kept"
+    return await ctx.run_node(child_update, node_input=node_input)
+
+  ss = InMemorySessionService()
+  runner = Runner(node=parent_node, app_name="test", session_service=ss)
+  runner.plugin_manager.plugins.insert(0, InvariantPlugin())
+  await ss.create_session(app_name="test", user_id="u", session_id="s")
+
+  async for _ in runner.run_async(
+      user_id="u",
+      session_id="s",
+      new_message=testing_utils.UserContent("go"),
+  ):
+    pass
+
+  saved = await ss.get_session(app_name="test", user_id="u", session_id="s")
+  assert saved is not None
+  assert saved.state["appointment_time"] == "14:00"
+  assert saved.state["untouched"] == "kept"
