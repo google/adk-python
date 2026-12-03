@@ -17,7 +17,6 @@
 from __future__ import annotations
 
 import logging
-from typing import Optional
 import uuid
 
 from ._rtc import rtc
@@ -41,15 +40,15 @@ class TranscriptSegment:
   def __init__(
       self,
       *,
-      track_sid: Optional[str] = None,
-      identity: Optional[str] = None,
+      track_sid: str | None = None,
+      identity: str | None = None,
   ):
     self._track_sid = track_sid
     self._identity = identity
     self._segment_id = uuid.uuid4().hex
-    self._writer: Optional[rtc.TextStreamWriter] = None
+    self._writer: rtc.TextStreamWriter | None = None
 
-  def bind(self, *, track_sid: Optional[str], identity: Optional[str]) -> None:
+  def bind(self, *, track_sid: str | None, identity: str | None) -> None:
     """Attaches the speaker's track and identity, once they are known."""
     if track_sid is not None:
       self._track_sid = track_sid

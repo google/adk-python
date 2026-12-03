@@ -18,7 +18,6 @@ import logging
 import signal
 import subprocess
 import sys
-from typing import Optional
 
 from pydantic import Field
 from typing_extensions import override
@@ -80,7 +79,7 @@ class CloudRunSandboxCodeExecutor(BaseCodeExecutor):
   # Overrides the BaseCodeExecutor attribute: the base default of None waits
   # for the sandbox forever, which non-terminating generated code turns into a
   # hung agent.
-  timeout_seconds: Optional[int] = 300
+  timeout_seconds: int | None = 300
   """The wall-clock timeout in seconds for a single code execution.
 
   Defaults to 300, matching ``ContainerCodeExecutor`` and ``GkeCodeExecutor``.

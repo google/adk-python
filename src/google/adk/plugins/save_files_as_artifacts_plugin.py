@@ -16,7 +16,6 @@ from __future__ import annotations
 
 import copy
 import logging
-from typing import Optional
 import urllib.parse
 
 from google.genai import types
@@ -76,7 +75,7 @@ class SaveFilesAsArtifactsPlugin(BasePlugin):
       *,
       invocation_context: InvocationContext,
       user_message: types.Content,
-  ) -> Optional[types.Content]:
+  ) -> types.Content | None:
     """Process user message and save any attached files as artifacts."""
     if not invocation_context.artifact_service:
       logger.warning(
@@ -174,7 +173,7 @@ class SaveFilesAsArtifactsPlugin(BasePlugin):
 
   async def before_agent_callback(
       self, *, agent: BaseAgent, callback_context: CallbackContext
-  ) -> Optional[types.Content]:
+  ) -> types.Content | None:
     """Writes the pending delta to event actions."""
     pending_delta = callback_context.state.get(self.name + ":pending_delta")
     if pending_delta:
@@ -192,9 +191,9 @@ class SaveFilesAsArtifactsPlugin(BasePlugin):
       invocation_context: InvocationContext,
       filename: str,
       version: int,
-      mime_type: Optional[str],
+      mime_type: str | None,
       display_name: str,
-  ) -> Optional[types.Part]:
+  ) -> types.Part | None:
     """Constructs a file reference part if the artifact URI is model-accessible."""
 
     artifact_service = invocation_context.artifact_service

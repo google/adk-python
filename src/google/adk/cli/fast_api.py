@@ -176,8 +176,10 @@ def get_fast_api_app(
     allow_origins: List of allowed origins for CORS.
     web: Whether to enable the web UI and serve its assets.
     a2a: Whether to enable Agent-to-Agent (A2A) protocol support.
-    task_store_uri: URI for the A2A task store. Uses in-memory task store if
-      None. Only used when ``a2a=True``.
+    task_store_uri: URI for the A2A task store. If None, uses an in-memory
+      store that returns a task only to the user who created it, drops a
+      finished task an hour after it finishes, and holds at most 10,000 tasks.
+      Only used when ``a2a=True``.
     host: Host address for the server (defaults to 127.0.0.1). Unused by the
       returned app; pass ``bind_host`` to guard it.
     bind_host: The address the caller will bind the returned app to. A loopback

@@ -19,7 +19,6 @@ import copy
 import json
 import logging
 from typing import Any
-from typing import Optional
 from typing import TYPE_CHECKING
 
 from google.genai import types
@@ -54,8 +53,8 @@ if TYPE_CHECKING:
 
 
 def _nested_compaction_config(
-    invocation_context: Optional[InvocationContext],
-) -> Optional[EventsCompactionConfig]:
+    invocation_context: InvocationContext | None,
+) -> EventsCompactionConfig | None:
   """Returns the caller's token-threshold compaction settings for a nested run.
 
   Only the in-flow token-threshold trigger applies: it compacts the nested
@@ -96,7 +95,7 @@ def _part_to_text(part: types.Part) -> str:
   return ''
 
 
-def _get_input_schema(agent: BaseAgent) -> Optional[type[BaseModel]]:
+def _get_input_schema(agent: BaseAgent) -> type[BaseModel] | None:
   """Extracts the input_schema from an agent.
 
   For LlmAgent, returns its input_schema directly.
@@ -121,7 +120,7 @@ def _get_input_schema(agent: BaseAgent) -> Optional[type[BaseModel]]:
   return None
 
 
-def _get_output_schema(agent: BaseAgent) -> Optional[SchemaType]:
+def _get_output_schema(agent: BaseAgent) -> SchemaType | None:
   """Extracts the output_schema from an agent.
 
   For LlmAgent, returns its output_schema directly.
@@ -442,7 +441,7 @@ class AgentTool(BaseTool):
     caller_loop = getattr(
         getattr(invocation_context, '_abort_state', None), 'loop', None
     )
-    abort_signal: Optional[asyncio.Event] = (
+    abort_signal: asyncio.Event | None = (
         invocation_context._abort_signal  # pylint: disable=protected-access
     )
     if not isinstance(abort_signal, asyncio.Event):
