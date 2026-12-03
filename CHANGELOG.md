@@ -3,6 +3,22 @@
 ## [2.16.0](https://github.com/google/adk-python/compare/v2.15.1...v2.16.0) (2026-12-03)
 
 
+### Highlights
+
+This release introduces grounding verification tools, multi-objective agent optimization capabilities, support for the Gemini Decisions API, and streamlined skill loading from markdown files.
+
+* **Grounding**: Verify agent response factual accuracy using the new GroundingPlugin. ([9efe125](https://github.com/google/adk-python/commit/9efe1252791a76a0eaaa60e72af1c3b2046fa581))
+* **Optimization**: Fine-tune agent behavior across multiple performance goals using the multi-objective GridSearchAgentOptimizer. ([276b7e0](https://github.com/google/adk-python/commit/276b7e0e65feb2f31001882702ef476126af34e0))
+* **Classifiers**: Run decision-making workflows using the new GeminiDecisionsClassifier for the Gemini Decisions API. ([b4ae4fb](https://github.com/google/adk-python/commit/b4ae4fb8dde4fb45644b0a02a455a9ab94b14df0))
+* **Skills**: Construct skills directly from markdown text using `load_skill_from_markdown`. ([6686413](https://github.com/google/adk-python/commit/6686413c26490e67c7200d4908e6cea6ff995aad))
+
+#### Breaking changes
+
+Update trace parsers skipping `transfer_to_agent` `function_call` parts in `eval_view_ctes_v1.sql` to also skip the newly paired empty `transfer_to_agent` `function_response` parts.
+
+<details>
+<summary>All changes</summary>
+
 ### ⚠ BREAKING CHANGES
 
 * **plugins:** `AGENT_TRANSFER` rows in `eval_view_ctes_v1.sql` traces now emit a paired empty `transfer_to_agent` `function_response`. Parsers skipping `transfer_to_agent` `function_call` parts must also skip `transfer_to_agent` `function_response` parts. `v1` changes in place because all 6 placeholders and output columns stay unchanged, avoiding `v1`/`v2` skew across evaluators.
@@ -51,7 +67,7 @@
 * reject paths that escape remote sandbox workspaces ([b72f466](https://github.com/google/adk-python/commit/b72f46698c41d43d4fa552e4ecf35aa85e72725b)), closes [#7699](https://github.com/google/adk-python/issues/7699)
 * report Apigee tool calls whose arguments are not a JSON object ([7b07e7d](https://github.com/google/adk-python/commit/7b07e7df7f4a35687f2a2fff079dbecb59532c0e)), closes [#7740](https://github.com/google/adk-python/issues/7740)
 * save each image of a code execution response as its own artifact ([3b4c72e](https://github.com/google/adk-python/commit/3b4c72e99f5c81638fd9204624e68f23b6d4adc0))
-* **telemetry:** Record a Gemini inference once when the google-genai instrumentor is installed ([8c0d2f8](https://github.com/google/adk-python/commit/8c0d2f88064dc4f4661a02accb01fe4fb6c25efa))
+* **telemetry:** record a Gemini inference once when the google-genai instrumentor is installed ([8c0d2f8](https://github.com/google/adk-python/commit/8c0d2f88064dc4f4661a02accb01fe4fb6c25efa))
 * **telemetry:** record invocation_id on workflow and node spans ([b1566b8](https://github.com/google/adk-python/commit/b1566b855e2f17926b2f91576c1a9fbade28d5a4))
 * track transient instructions and gate dynamic instruction routing ([9c22a89](https://github.com/google/adk-python/commit/9c22a89fe2d212a0672ea0bdfcc155ac8d361b5e)), closes [#8217](https://github.com/google/adk-python/issues/8217)
 * **workflow:** retry a failed workflow child in place ([f04b5fe](https://github.com/google/adk-python/commit/f04b5fe424dbe2c8368682b54bc40ba070a0148d))
@@ -68,6 +84,8 @@
 * **classifiers:** default classifier samples to GeminiDecisionsClassifier ([5697bbd](https://github.com/google/adk-python/commit/5697bbd80a05868f60754307b728345552ec5835))
 * fix the threat model image path in SECURITY.md ([2b90353](https://github.com/google/adk-python/commit/2b90353cd2f1ee0a8a52262a7843333b6f7d2c8d))
 * **skills:** update the bigquery-ai-ml skill ([36873b3](https://github.com/google/adk-python/commit/36873b39e918038814f7ad615868f471541d269d))
+
+</details>
 
 ## [2.15.1](https://github.com/google/adk-python/compare/v2.15.0...v2.15.1) (2026-11-24)
 
