@@ -3194,6 +3194,29 @@ class TestIsSessionTerminatedError:
     err = make_mcp_error(-32600, "Session terminated")
     assert _is_session_terminated_error(err)
 
+  @pytest.mark.parametrize(
+      ("code", "message"),
+      [
+          # python-sdk 2.x server, 404 body passed through by the 2.x client.
+          (-32600, "Session not found"),
+          # Older python-sdk servers.
+          (-32600, "Not Found: Invalid or expired session ID"),
+          (-32600, "Not Found: Session has been terminated"),
+          # TypeScript SDK servers.
+          (-32001, "Session not found"),
+      ],
+  )
+  def test_the_servers_own_404_body_is_recognized(self, code, message):
+    """A 404 with a JSON-RPC error body reaches ADK as the server's error,
+    not as the SDK's "Session terminated"."""
+    assert _is_session_terminated_error(make_mcp_error(code, message))
+
+  def test_an_unrelated_session_error_code_is_not_session_terminated(self):
+    """-32001 is a server-defined code; only its session-lost spelling counts."""
+    assert not _is_session_terminated_error(
+        make_mcp_error(-32001, "Request timed out")
+    )
+
   def test_an_ordinary_invalid_request_is_not_session_terminated(self):
     """2.x also raises INVALID_REQUEST for a request it merely dislikes."""
     err = make_mcp_error(-32600, "Unexpected content type: text/plain")
