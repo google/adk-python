@@ -530,7 +530,7 @@ def _get_contents(
               and _is_other_agent_reply(agent_name, e)
           ),
       )
-      and not _is_tool_sub_branch_event(
+      and not is_tool_sub_branch_event(
           current_branch, e, agent_name, tool_call_ids
       )
   ]
@@ -743,7 +743,7 @@ def _get_current_turn_contents(
         and (event.author == 'user' or _is_other_agent_reply(agent_name, event))
         and not _is_direct_transfer(event)
         and not is_submitted_result
-        and not _is_tool_sub_branch_event(
+        and not is_tool_sub_branch_event(
             current_branch, event, agent_name, tool_call_ids
         )
     ):
@@ -776,7 +776,7 @@ def _is_event_belongs_to_branch(
   return _BranchPath.is_same_or_below(invocation_branch, event_branch)
 
 
-def _is_tool_sub_branch_event(
+def is_tool_sub_branch_event(
     current_branch: str | None,
     event: Event,
     agent_name: str,

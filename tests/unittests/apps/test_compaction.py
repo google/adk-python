@@ -3119,6 +3119,108 @@ async def test_token_threshold_compaction_scopes_to_target_isolation_scope():
   assert appended_event.isolation_scope == 'task-scope-1'
 
 
+@pytest.mark.asyncio
+async def test_token_threshold_compaction_on_tool_branch_keeps_own_events():
+  """An agent on a tool's sub-branch keeps its own events in the summary.
+
+  Setup: an agent runs on `workflow_tool@fc-1`, the branch of the tool call
+    that started it, and calls `helper_tool`, which publishes progress on
+    `workflow_tool@fc-1.helper_tool@fc-2`.
+  Act: token-threshold compaction for that agent.
+  Assert: the summarizer gets the agent's own events, including its call to
+    `helper_tool` and the response, but not the progress below its branch.
+  """
+  # Arrange
+  from google.adk.apps.compaction import _run_compaction_for_token_threshold_config
+
+  branch = 'workflow_tool@fc-1'
+
+  def _event(timestamp, *, branch, author, role, part):
+    return Event(
+        timestamp=timestamp,
+        invocation_id='inv1',
+        author=author,
+        branch=branch,
+        content=Content(role=role, parts=[part]),
+    )
+
+  own_text = _event(
+      1.0,
+      branch=branch,
+      author='inner',
+      role='model',
+      part=Part(text=_LONG_TURN),
+  )
+  helper_call = _event(
+      2.0,
+      branch=branch,
+      author='inner',
+      role='model',
+      part=Part(
+          function_call=types.FunctionCall(
+              id='fc-2', name='helper_tool', args={}
+          )
+      ),
+  )
+  helper_progress = _event(
+      3.0,
+      branch=f'{branch}.helper_tool@fc-2',
+      author='helper_tool',
+      role='model',
+      part=Part(text=_LONG_TURN),
+  )
+  helper_response = _event(
+      4.0,
+      branch=branch,
+      author='inner',
+      role='user',
+      part=Part(
+          function_response=types.FunctionResponse(
+              id='fc-2', name='helper_tool', response={'ok': True}
+          )
+      ),
+  )
+  latest = _event(
+      5.0,
+      branch=branch,
+      author='inner',
+      role='model',
+      part=Part(text=_LONG_TURN),
+  )
+  summarizer = _StubSummarizer(
+      _create_trace_compacted_event(
+          start_ts=1.0, end_ts=4.0, summary_text='inner summary'
+      )
+  )
+  config = EventsCompactionConfig(
+      summarizer=summarizer, token_threshold=10, event_retention_size=1
+  )
+  session = Session(
+      app_name='test',
+      user_id='u1',
+      id='session-id',
+      events=[own_text, helper_call, helper_progress, helper_response, latest],
+  )
+
+  # Act
+  compacted = await _run_compaction_for_token_threshold_config(
+      config=config,
+      session=session,
+      session_service=AsyncMock(spec=BaseSessionService),
+      agent=Mock(spec=BaseAgent),
+      agent_name='inner',
+      current_branch=branch,
+  )
+
+  # Assert
+  assert compacted is True
+  assert summarizer.called_with_events == [
+      own_text,
+      helper_call,
+      helper_response,
+  ]
+
+
 def test_latest_prompt_token_count_includes_parent_task_delegation_input():
   """Token estimation for a child isolation_scope includes the parent task FC args."""
   # Arrange
