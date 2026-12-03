@@ -144,7 +144,9 @@ def to_user_content(value: Any) -> types.Content:
   elif isinstance(value, BaseModel):
     text = value.model_dump_json()
   elif isinstance(value, (dict, list)):
-    text = json.dumps(to_jsonable_python(value), ensure_ascii=False)
+    text = json.dumps(
+        to_jsonable_python(value, by_alias=False), ensure_ascii=False
+    )
   else:
     text = str(value)
   return types.Content(role='user', parts=[types.Part(text=text)])

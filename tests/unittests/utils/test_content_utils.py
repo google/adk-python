@@ -14,12 +14,13 @@
 
 from __future__ import annotations
 
-import json
 from datetime import date
 from datetime import datetime
 from decimal import Decimal
+import json
 from uuid import UUID
 
+from google.adk.utils._schema_utils import validate_node_data
 from google.adk.utils.content_utils import _filter_media_history
 from google.adk.utils.content_utils import _filter_media_parts
 from google.adk.utils.content_utils import _is_adk_live_artifact_part
@@ -28,9 +29,9 @@ from google.adk.utils.content_utils import filter_audio_parts
 from google.adk.utils.content_utils import is_audio_part
 from google.adk.utils.content_utils import SKIP_THOUGHT_SIGNATURE_VALIDATOR
 from google.adk.utils.content_utils import to_user_content
-from google.adk.utils._schema_utils import validate_node_data
 from google.genai import types
 from pydantic import BaseModel
+from pydantic import Field
 import pytest
 
 
@@ -94,12 +95,23 @@ def test_to_user_content_serializes_validated_node_data():
   )
   text = to_user_content(value).parts[0].text
 
+  assert value['day'] == date(2026, 10, 17)
+  assert value['amount'] == Decimal('12.50')
   assert json.loads(text) == {
       'day': '2026-10-17',
       'at': '2026-10-17T12:34:56',
       'amount': '12.50',
       'event_id': '12345678-1234-5678-1234-567812345678',
   }
+
+
+def test_to_user_content_uses_field_names_for_nested_models():
+  class EventInput(BaseModel):
+    user_id: str = Field(alias='userId')
+
+  text = to_user_content({'event': EventInput(userId='user-1')}).parts[0].text
+
+  assert json.loads(text) == {'event': {'user_id': 'user-1'}}
 
 
 def test_to_user_content_other_input_is_str():
