@@ -19,6 +19,7 @@ from typing import Any
 
 from google.genai import types
 from pydantic import BaseModel
+from pydantic_core import to_jsonable_python
 
 SKIP_THOUGHT_SIGNATURE_VALIDATOR: bytes = b'skip_thought_signature_validator'
 """Placeholder ``Part.thought_signature`` that bypasses backend validation.
@@ -132,7 +133,8 @@ def to_user_content(value: Any) -> types.Content:
     deep-copied)
   - str -> single text part
   - BaseModel -> model_dump_json() text part
-  - dict/list -> json.dumps() text part (non-ASCII preserved, not escaped)
+  - dict/list -> Pydantic-compatible JSON text part (non-ASCII preserved, not
+    escaped)
   - anything else -> str() text part
   """
   if isinstance(value, types.Content):
@@ -142,7 +144,7 @@ def to_user_content(value: Any) -> types.Content:
   elif isinstance(value, BaseModel):
     text = value.model_dump_json()
   elif isinstance(value, (dict, list)):
-    text = json.dumps(value, ensure_ascii=False)
+    text = json.dumps(to_jsonable_python(value), ensure_ascii=False)
   else:
     text = str(value)
   return types.Content(role='user', parts=[types.Part(text=text)])
