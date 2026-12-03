@@ -1328,8 +1328,17 @@ class TestBuildFunctionDeclarationFromSchemaDict:
         (tuple[str, int], False, ['STRING', 'INTEGER']),
         (tuple[float, float] | None, False, ['NUMBER']),
         (list[tuple[float, float]], True, ['NUMBER']),
+        (tuple[()], False, []),
+        (list[tuple[()]], True, []),
     ],
-    ids=['fixed', 'heterogeneous', 'nullable', 'nested'],
+    ids=[
+        'fixed',
+        'heterogeneous',
+        'nullable',
+        'nested',
+        'empty',
+        'nested-empty',
+    ],
 )
 def test_adapter_declares_tuple_parameters(
     adapter: str,
@@ -1366,8 +1375,12 @@ def test_adapter_declares_tuple_parameters(
   assert parameter.type == 'ARRAY'
   tuple_schema = parameter.items if nested else parameter
   assert tuple_schema.type == 'ARRAY'
-  assert tuple_schema.min_items == 2
-  assert tuple_schema.max_items == 2
+  expected_length = 2 if item_types else 0
+  assert tuple_schema.min_items == expected_length
+  assert tuple_schema.max_items == expected_length
+  if not item_types:
+    assert tuple_schema.items is None
+    return
   if len(item_types) == 1:
     assert tuple_schema.items.type == item_types[0]
   else:

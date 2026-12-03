@@ -191,7 +191,7 @@ def _map_pydantic_type_to_property_schema(
     property_schema['type'] = _py_type_2_schema_type.get(
         property_schema['type'], 'TYPE_UNSPECIFIED'
     )
-    if property_schema['type'] == 'ARRAY':
+    if property_schema['type'] == 'ARRAY' and 'items' in property_schema:
       _map_pydantic_type_to_property_schema(property_schema['items'])
   for type_ in property_schema.get('anyOf', []):
     if 'type' in type_:
