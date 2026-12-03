@@ -12891,6 +12891,271 @@ class TestAnalyticsViews:
       bigquery_agent_analytics_plugin.BigQueryAgentAnalyticsPlugin(**kwargs)
 
 
+class _FakeViewDataset:
+  """In-memory stand-in for the BigQuery client calls of view setup.
+
+  ``query`` runs ``CREATE OR REPLACE VIEW`` statements and stores each view's
+  query as BigQuery does: the text after ``AS``, without the trailing
+  newline. ``list_tables`` and ``get_table`` read the views back, and
+  ``get_table`` returns ``events_table`` for the events table.
+  """
+
+  def __init__(self, events_table):
+    self.events_table = events_table
+    self.views: dict[str, str] = {}
+    self.ddl: list[str] = []
+    self.fetched: list[str] = []
+    self.fail: set[str] = set()
+    self.ddl_delay = 0.0
+    self.active = 0
+    self.max_active = 0
+    self._lock = threading.Lock()
+
+  def query(self, sql, *args, **kwargs):
+    del args, kwargs
+    name = sql.split("`", 2)[1].rsplit(".", 1)[1]
+    with self._lock:
+      self.ddl.append(name)
+      self.active += 1
+      self.max_active = max(self.max_active, self.active)
+    try:
+      time.sleep(self.ddl_delay)
+      if name in self.fail:
+        raise RuntimeError(f"DDL for {name} rejected")
+      with self._lock:
+        self.views[name] = sql.split(" AS\n", 1)[1].rstrip("\n")
+    finally:
+      with self._lock:
+        self.active -= 1
+    return mock.MagicMock()
+
+  def list_tables(self, dataset, *args, **kwargs):
+    del dataset, args, kwargs
+    return [
+        SimpleNamespace(table_id=name, table_type="VIEW")
+        for name in list(self.views)
+    ]
+
+  def get_table(self, table, *args, **kwargs):
+    del args, kwargs
+    name = str(table).rsplit(".", 1)[1]
+    if name == TABLE_ID:
+      return self.events_table
+    with self._lock:
+      self.fetched.append(name)
+      view_query = self.views.get(name)
+    if view_query is None:
+      raise cloud_exceptions.NotFound(name)
+    return SimpleNamespace(table_id=name, view_query=view_query)
+
+
+class TestViewsSkippedWhenUnchanged:
+  """Setup recreates only the views that are missing or out of date."""
+
+  ANALYTICS_VIEWS = sorted(
+      "v_" + event_type.lower()
+      for event_type in bigquery_agent_analytics_plugin._EVENT_VIEW_DEFS
+  )
+
+  def _dataset(self):
+    events_table = mock.MagicMock(spec=bigquery.Table)
+    events_table.schema = bigquery_agent_analytics_plugin._get_events_schema()
+    events_table.labels = {
+        bigquery_agent_analytics_plugin._SCHEMA_VERSION_LABEL_KEY: (
+            bigquery_agent_analytics_plugin._SCHEMA_VERSION
+        ),
+    }
+    return _FakeViewDataset(events_table)
+
+  def _make_plugin(self, dataset, **config_kwargs):
+    config = bigquery_agent_analytics_plugin.BigQueryLoggerConfig(
+        **config_kwargs
+    )
+    plugin = bigquery_agent_analytics_plugin.BigQueryAgentAnalyticsPlugin(
+        project_id=PROJECT_ID,
+        dataset_id=DATASET_ID,
+        table_id=TABLE_ID,
+        config=config,
+    )
+    plugin.client = dataset
+    plugin.full_table_id = f"{PROJECT_ID}.{DATASET_ID}.{TABLE_ID}"
+    plugin._schema = bigquery_agent_analytics_plugin._project_schema(
+        bigquery_agent_analytics_plugin._get_events_schema(),
+        plugin._denied_columns,
+    )
+    return plugin
+
+  def test_restart_does_not_recreate_up_to_date_views(self):
+    """A new process on a dataset that already has the views runs no DDL."""
+    dataset = self._dataset()
+    assert self._make_plugin(dataset)._ensure_schema_exists() is True
+    assert sorted(dataset.ddl) == self.ANALYTICS_VIEWS
+
+    dataset.ddl.clear()
+    assert self._make_plugin(dataset)._ensure_schema_exists() is True
+
+    assert dataset.ddl == []
+
+  def test_missing_and_changed_views_are_recreated(self):
+    """Only a dropped view and a view with another definition are replaced."""
+    dataset = self._dataset()
+    assert self._make_plugin(dataset)._ensure_schema_exists() is True
+    expected = dict(dataset.views)
+    del dataset.views["v_llm_request"]
+    dataset.views["v_tool_error"] = "SELECT 1"
+    dataset.ddl.clear()
+
+    assert self._make_plugin(dataset)._ensure_schema_exists() is True
+
+    assert sorted(dataset.ddl) == ["v_llm_request", "v_tool_error"]
+    assert dataset.views == expected
+
+  def test_changed_projection_recreates_affected_views(self):
+    """A denylisted payload column changes the SQL, so those views change."""
+    dataset = self._dataset()
+    assert self._make_plugin(dataset)._ensure_schema_exists() is True
+    dataset.ddl.clear()
+
+    plugin = self._make_plugin(dataset, payload_column_denylist=["latency_ms"])
+    dataset.events_table.schema = plugin._schema
+    assert plugin._ensure_schema_exists() is True
+
+    assert dataset.ddl
+    assert len(dataset.ddl) < len(self.ANALYTICS_VIEWS)
+    assert not any("latency_ms" in dataset.views[name] for name in dataset.ddl)
+
+  def test_failed_view_is_retried_alone(self):
+    """A view that failed is created on the next pass, and only that view."""
+    dataset = self._dataset()
+    dataset.fail = {"v_tool_error"}
+    plugin = self._make_plugin(dataset)
+
+    assert plugin._ensure_schema_exists() is False
+    assert "v_tool_error" not in dataset.views
+
+    dataset.fail.clear()
+    dataset.ddl.clear()
+    assert plugin._ensure_schema_exists() is True
+
+    assert dataset.ddl == ["v_tool_error"]
+
+  def test_lookup_failure_recreates_every_view(self):
+    """If existing views cannot be read, setup falls back to replacing all."""
+    dataset = self._dataset()
+    assert self._make_plugin(dataset)._ensure_schema_exists() is True
+    dataset.ddl.clear()
+    plugin = self._make_plugin(dataset)
+
+    with (
+        mock.patch.object(
+            dataset, "list_tables", side_effect=RuntimeError("list denied")
+        ),
+        mock.patch.object(
+            bigquery_agent_analytics_plugin.logger, "warning"
+        ) as mock_warn,
+    ):
+      assert plugin._ensure_schema_exists() is True
+
+    assert sorted(dataset.ddl) == self.ANALYTICS_VIEWS
+    assert any(
+        "recreating" in str(call.args[0]) for call in mock_warn.call_args_list
+    )
+
+  def test_only_this_plugins_views_are_read(self):
+    """Other views and tables in the dataset are not fetched or replaced."""
+    dataset = self._dataset()
+    dataset.views["v_custom_report"] = "SELECT 1"
+    dataset.views["other_view"] = "SELECT 2"
+
+    assert self._make_plugin(dataset)._ensure_schema_exists() is True
+
+    assert set(dataset.fetched) <= set(self.ANALYTICS_VIEWS)
+    assert dataset.views["v_custom_report"] == "SELECT 1"
+    assert dataset.views["other_view"] == "SELECT 2"
+
+  def test_view_ddl_runs_concurrently(self):
+    """Views that need DDL are created in parallel, not one at a time."""
+    dataset = self._dataset()
+    dataset.ddl_delay = 0.05
+
+    assert self._make_plugin(dataset)._ensure_schema_exists() is True
+
+    assert sorted(dataset.ddl) == self.ANALYTICS_VIEWS
+    assert 1 < dataset.max_active
+    assert (
+        dataset.max_active
+        <= bigquery_agent_analytics_plugin._VIEW_SETUP_MAX_WORKERS
+    )
+
+  def test_up_to_date_eval_views_are_not_recreated(self):
+    """The eval views are compared the same way, and created in order."""
+    dataset = self._dataset()
+    config = {"create_views": False, "create_eval_views": True}
+    assert self._make_plugin(dataset, **config)._ensure_schema_exists() is True
+    assert dataset.ddl == ["v_eval_session", "v_eval_turn"]
+
+    dataset.ddl.clear()
+    assert self._make_plugin(dataset, **config)._ensure_schema_exists() is True
+
+    assert dataset.ddl == []
+
+  def test_explicit_refresh_still_replaces_every_view(self):
+    """create_analytics_views() is a refresh: it does not skip any view."""
+    dataset = self._dataset()
+    plugin = self._make_plugin(dataset)
+    assert plugin._ensure_schema_exists() is True
+    dataset.ddl.clear()
+
+    assert plugin._create_analytics_views() is True
+
+    assert sorted(dataset.ddl) == self.ANALYTICS_VIEWS
+
+  @pytest.mark.asyncio
+  async def test_shutdown_during_view_setup(
+      self, mock_auth_default, mock_bq_client, mock_write_client
+  ):
+    """Shutdown does not wait for view DDL, and the setup it races aborts."""
+    plugin = bigquery_agent_analytics_plugin.BigQueryAgentAnalyticsPlugin(
+        project_id=PROJECT_ID,
+        dataset_id=DATASET_ID,
+        table_id=TABLE_ID,
+    )
+    entered = threading.Event()
+    release = threading.Event()
+
+    def slow_ddl(sql, *args, **kwargs):
+      del sql, args, kwargs
+      entered.set()
+      release.wait(5)
+      return mock.MagicMock()
+
+    mock_bq_client.query.side_effect = slow_ddl
+    with mock.patch.object(
+        bigquery_agent_analytics_plugin.logger, "error"
+    ) as mock_error:
+      owner = asyncio.create_task(plugin._ensure_started())
+      try:
+        assert await asyncio.to_thread(entered.wait, 5)
+        await asyncio.wait_for(plugin.shutdown(), 5)
+        assert plugin._started is False
+        assert plugin.client is None
+      finally:
+        release.set()
+      assert await asyncio.wait_for(owner, 5) == "aborted"
+
+    assert plugin._started is False
+    # The statements still in flight keep the client they started with, so
+    # shutdown clearing plugin.client does not fail the remaining views.
+    assert mock_bq_client.query.call_count == len(
+        bigquery_agent_analytics_plugin._EVENT_VIEW_DEFS
+    )
+    assert not [
+        call
+        for call in mock_error.call_args_list
+        if "Failed to create view" in str(call.args[0])
+    ]
+
+
 class TestSchemaReadinessMemo:
   """Tests that a successful table readiness pass is not repeated."""
 
