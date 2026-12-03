@@ -382,7 +382,12 @@ class SessionContext:
     ) from exc
 
   async def close(self) -> None:
-    """Signal the context task to close and wait for cleanup."""
+    """Signal the context task to close and wait for cleanup.
+
+    Raises:
+      asyncio.CancelledError: If the calling task is cancelled while waiting
+        for cleanup. Cancellation of `self._task` itself is absorbed.
+    """
     # Set the close event to signal the task to close.
     # Even if start has not been called, we need to set the close event
     # to signal the task to close right away.
@@ -396,13 +401,20 @@ class SessionContext:
     if not self._ready_event.is_set():
       self._task.cancel()
 
+    curr = asyncio.current_task()
+    cancelling_before = curr.cancelling() if curr is not None else 0
     try:
       await asyncio.wait_for(self._task, timeout=self._timeout)
     except asyncio.TimeoutError:
       logger.warning('Failed to close MCP session: task timed out')
       self._task.cancel()
     except asyncio.CancelledError:
-      pass
+      # Re-raise if this caller was cancelled while waiting; only absorb a
+      # CancelledError raised by `self._task` itself (e.g. unready cancel).
+      if curr is not None and curr.cancelling() > cancelling_before:
+        if not self._task.done():
+          self._task.cancel()
+        raise
     except Exception as e:
       logger.warning(f'Failed to close MCP session: {e}')
 
