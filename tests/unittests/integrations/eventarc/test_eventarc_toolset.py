@@ -75,8 +75,8 @@ class TestEventarcToolset(unittest.IsolatedAsyncioTestCase):
   @mock.patch.dict(
       os.environ, {"ADK_SUPPRESS_EXPERIMENTAL_FEATURE_WARNINGS": "0"}
   )
-  def test_eventarc_toolset_experimental_warning(self):
-    """Test that EventarcToolset warns when instantiated."""
+  def test_eventarc_toolset_does_not_warn(self):
+    """EventarcToolset is stable, so constructing it does not warn."""
     _WARNED_FEATURES.clear()
     with warnings.catch_warnings(record=True) as w:
       warnings.simplefilter("always")
@@ -85,25 +85,39 @@ class TestEventarcToolset(unittest.IsolatedAsyncioTestCase):
               credentials=google.oauth2.credentials.Credentials(token="fake")
           )
       )
-      self.assertTrue(
-          any("EVENTARC_TOOLSET is enabled." in str(warn.message) for warn in w)
-      )
+    self.assertFalse(
+        [warn for warn in w if "EVENTARC_" in str(warn.message)],
+    )
 
   @mock.patch.dict(
       os.environ, {"ADK_SUPPRESS_EXPERIMENTAL_FEATURE_WARNINGS": "0"}
   )
-  def test_eventarc_tool_config_experimental_warning(self):
-    """Test that EventarcToolConfig warns when instantiated."""
+  def test_eventarc_tool_config_does_not_warn(self):
+    """EventarcToolConfig is stable, so constructing it does not warn."""
     _WARNED_FEATURES.clear()
     with warnings.catch_warnings(record=True) as w:
       warnings.simplefilter("always")
       EventarcToolConfig()
-      self.assertTrue(
-          any(
-              "EVENTARC_TOOL_CONFIG is enabled." in str(warn.message)
-              for warn in w
-          )
-      )
+    self.assertFalse(
+        [warn for warn in w if "EVENTARC_" in str(warn.message)],
+    )
+
+  @mock.patch.dict(
+      os.environ,
+      {
+          "ADK_DISABLE_EVENTARC_TOOLSET": "1",
+          "ADK_DISABLE_EVENTARC_TOOL_CONFIG": "1",
+      },
+  )
+  def test_disable_env_vars_do_not_block_construction(self):
+    """ADK_DISABLE_EVENTARC_* do not block the toolset or its config."""
+    toolset = EventarcToolset(
+        tool_config=EventarcToolConfig(),
+        credentials_config=EventarcCredentialsConfig(
+            credentials=google.oauth2.credentials.Credentials(token="fake")
+        ),
+    )
+    self.assertIsInstance(toolset.tool_config, EventarcToolConfig)
 
 
 if __name__ == "__main__":

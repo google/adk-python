@@ -15,7 +15,6 @@
 from __future__ import annotations
 
 import abc
-from typing import Optional
 
 from .....auth.auth_credential import AuthCredential
 from .....auth.auth_schemes import AuthScheme
@@ -36,9 +35,13 @@ class BaseAuthCredentialExchanger:
   def exchange_credential(
       self,
       auth_scheme: AuthScheme,
-      auth_credential: Optional[AuthCredential] = None,
-  ) -> Optional[AuthCredential]:
+      auth_credential: AuthCredential | None = None,
+  ) -> AuthCredential | None:
     """Exchanges the provided authentication credential for a usable token/credential.
+
+    Called from a worker thread, so implementations cannot rely on a running
+    event loop or on thread-local state, and may run concurrently with other
+    tool calls.
 
     Args:
         auth_scheme: The security scheme.

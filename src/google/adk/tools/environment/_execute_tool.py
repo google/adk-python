@@ -18,7 +18,6 @@ from __future__ import annotations
 
 import logging
 from typing import Any
-from typing import Optional
 from typing import TYPE_CHECKING
 
 from google.genai import types
@@ -29,6 +28,7 @@ from ...environment._base_environment import ExecutionResult
 from ..base_tool import BaseTool
 from ._constants import DEFAULT_TIMEOUT
 from ._constants import MAX_OUTPUT_CHARS
+from ._utils import ensure_initialized
 from ._utils import truncate as _truncate
 
 if TYPE_CHECKING:
@@ -54,7 +54,7 @@ class ExecuteTool(BaseTool):
       self,
       environment: BaseEnvironment,
       *,
-      max_output_chars: Optional[int] = None,
+      max_output_chars: int | None = None,
   ):
     super().__init__(
         name='Execute',
@@ -66,7 +66,7 @@ class ExecuteTool(BaseTool):
     )
 
   @override
-  def _get_declaration(self) -> Optional[types.FunctionDeclaration]:
+  def _get_declaration(self) -> types.FunctionDeclaration | None:
     return types.FunctionDeclaration(
         name=self.name,
         description=self.description,
@@ -93,10 +93,12 @@ class ExecuteTool(BaseTool):
     if not command:
       return {'status': 'error', 'error': '`command` is required.'}
 
+    await ensure_initialized(self._environment, tool_context)
+
     logger.debug('Execute command: %s', command)
     try:
       execution_result: ExecutionResult = await self._environment.execute(
-          command, timeout=DEFAULT_TIMEOUT
+          command, timeout=DEFAULT_TIMEOUT, ctx=tool_context
       )
       logger.debug(
           'Execute result: exit_code=%d, stdout=%r, stderr=%r, timed_out=%r',
@@ -128,7 +130,7 @@ class ExecuteTool(BaseTool):
       result['error'] = f'Command timed out after {DEFAULT_TIMEOUT}s.'
     return result
 
-  def _detect_error_in_response(self, response: Any) -> Optional[str]:
+  def _detect_error_in_response(self, response: Any) -> str | None:
     """Telemetry hook: returns an error type if the response indicates an error."""
     if isinstance(response, dict) and response.get('status') == 'error':
       return 'TOOL_ERROR'

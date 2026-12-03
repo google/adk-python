@@ -77,6 +77,13 @@
 -- has_user_message and is_complete, so a truncated turn may also be
 -- unfinished or lack user text.
 --
+-- Nested sub-agent sessions: an AgentTool call runs its sub-agent in a
+-- throwaway child session whose rows carry attributes.adk.parent_session_id.
+-- SessionEvents excludes those child-session rows because the parent
+-- session's trace already records the AgentTool call and response as a tool
+-- step.  Rows without that field, or from tables where attributes is
+-- withheld, evaluate to NULL and are kept.
+--
 -- Versioning: the _v1 in the file name is the version of this contract.  A
 -- backward-compatible fix, which keeps the placeholders and the output
 -- columns, edits the file in place; a change to either needs a new _v2 file.
@@ -106,6 +113,25 @@ WITH
       session_id IS NOT NULL
       AND invocation_id IS NOT NULL{raw_where_clause}
   ),
+  -- Keeps only top-level session events, excluding throwaway in-memory
+  -- sessions created by nested AgentTool calls (which carry
+  -- attributes.adk.parent_session_id and already appear as tool calls inside
+  -- their parent session's trace).  Rows without that field, or from tables
+  -- that withhold attributes, evaluate to NULL and are kept.  Each event also
+  -- gets content_text_summary, read once for the later steps: the
+  -- text_summary of its JSON content, else the content when it is a scalar,
+  -- else ''.
+  SessionEvents AS (
+    SELECT
+      *,
+      COALESCE(
+        JSON_VALUE(content, '$.text_summary'), JSON_VALUE(content, '$'), ''
+      ) AS content_text_summary
+    FROM
+      RawEvents
+    WHERE
+      JSON_VALUE(attributes, '$.adk.parent_session_id') IS NULL
+  ),
   -- Each event with the fields that later steps read parsed out of its JSON
   -- payload: its author, the tool name and args, whether the tool is a
   -- framework tool, the user text, the model response before it is unwrapped,
@@ -128,57 +154,131 @@ WITH
         'adk_request_input'
       ) AS is_framework_tool,
       TO_JSON_STRING(JSON_QUERY(content, '$.args')) AS tool_args_json,
-      CASE
-        WHEN event_type != 'USER_MESSAGE_RECEIVED' THEN NULL
-        WHEN COALESCE(ARRAY_LENGTH(content_parts), 0) > 0 THEN (
-          SELECT
-            STRING_AGG(p.text, '\n' ORDER BY p.part_index)
-          FROM
-            UNNEST(content_parts) AS p
-          WHERE
-            p.mime_type = 'text/plain'
-            AND COALESCE(p.storage_mode, 'INLINE') = 'INLINE'
-            AND COALESCE(
-              p.part_attributes, TO_JSON_STRING(JSON_OBJECT())
-            ) = TO_JSON_STRING(JSON_OBJECT())
-            AND p.text IS NOT NULL
-            AND p.text NOT IN ('', '[BINARY DATA]', '[UPLOAD FAILED]')
-        )
-        WHEN NOT REGEXP_CONTAINS(
+      IF(
+        event_type = 'USER_MESSAGE_RECEIVED',
+        NULLIF(
           COALESCE(
-            JSON_VALUE(content, '$.text_summary'),
-            JSON_VALUE(content, '$'),
-            ''
-          ),
-          r'^Function response: '
-        ) THEN NULLIF(
-          COALESCE(
-            JSON_VALUE(content, '$.text_summary'), JSON_VALUE(content, '$')
+            (
+              SELECT
+                COALESCE(
+                  STRING_AGG(
+                    IF(
+                      TRIM(p.text) IN (
+                        '[BINARY DATA]',
+                        '[UPLOAD FAILED]',
+                        '[MEDIA OFFLOADED]',
+                        '[FORMATTER_FAILED]',
+                        '[FORMATTING FAILED]',
+                        '[REDACTED]',
+                        '[CONTENT_PARSE_FAILED]',
+                        '[UNPARSEABLE_JSON_BLOB]',
+                        '[UNSUPPORTED_OBJECT]',
+                        '[REDACTED_SENSITIVE_TEXT]'
+                      ),
+                      NULL,
+                      p.text
+                    ),
+                    '\n'
+                    ORDER BY p.part_index
+                  ),
+                  -- Any surviving inline text row that STRING_AGG skipped was
+                  -- a sentinel.  Emit '' so COALESCE does not fall back to the
+                  -- summary, then NULLIF maps '' to NULL.
+                  IF(COUNT(*) > 0, '', NULL)
+                )
+              FROM
+                UNNEST(content_parts) AS p
+              WHERE
+                p.mime_type = 'text/plain'
+                AND COALESCE(p.storage_mode, 'INLINE') = 'INLINE'
+                AND (
+                  p.part_attributes IS NULL
+                  OR TRIM(p.part_attributes) IN (
+                    '', TO_JSON_STRING(JSON_OBJECT())
+                  )
+                )
+                AND p.text IS NOT NULL
+                AND TRIM(p.text) != ''
+            ),
+            -- Without inline user text (and with no inline text sentinel), the
+            -- text summary stands in, unless a part is a function response or
+            -- code part, or the summary is not user text.  The plugin joins
+            -- the summaries of a message's parts with ' | ', and content_parts
+            -- is empty when the table withholds it or when
+            -- log_multi_modal_content=False, so the prefix check matches at
+            -- the start or after ' | ' directly (avoiding SPLIT misses when an
+            -- earlier part ends with ' |') and a summary whose ' | ' segments
+            -- are all blank or sentinels gives no user text.
+            IF(
+              EXISTS(
+                SELECT 1
+                FROM UNNEST(content_parts) AS p
+                WHERE
+                  JSON_QUERY(p.part_attributes, '$.function_response')
+                  IS NOT NULL
+                  OR JSON_QUERY(p.part_attributes, '$.executable_code')
+                  IS NOT NULL
+                  OR JSON_QUERY(p.part_attributes, '$.code_execution_result')
+                  IS NOT NULL
+              )
+              OR REGEXP_CONTAINS(
+                content_text_summary,
+                r'(?:^| [|] )(?:Function response: |Executable code \(|Code execution result \()'
+              )
+              OR NOT EXISTS(
+                SELECT 1
+                FROM UNNEST(SPLIT(content_text_summary, ' | ')) AS seg
+                WHERE
+                  TRIM(seg) NOT IN (
+                    '',
+                    '[BINARY DATA]',
+                    '[UPLOAD FAILED]',
+                    '[MEDIA OFFLOADED]',
+                    '[FORMATTER_FAILED]',
+                    '[FORMATTING FAILED]',
+                    '[REDACTED]',
+                    '[CONTENT_PARSE_FAILED]',
+                    '[UNPARSEABLE_JSON_BLOB]',
+                    '[UNSUPPORTED_OBJECT]',
+                    '[REDACTED_SENSITIVE_TEXT]'
+                  )
+              ),
+              NULL,
+              content_text_summary
+            )
           ),
           ''
-        )
-        ELSE NULL
-      END AS message_text,
+        ),
+        NULL
+      ) AS message_text,
+      -- A user message is a function response, such as one that resumes a
+      -- paused turn, when a part holds one, or when content_parts is empty
+      -- (withheld column or log_multi_modal_content=False) and the summary has
+      -- a function-response segment at the start or after ' | '.  Populated
+      -- content_parts never fall back to the summary, so inline user text
+      -- containing ' | Function response: ' cannot mark a paused session ready.
       (
         event_type = 'USER_MESSAGE_RECEIVED'
         AND (
-          REGEXP_CONTAINS(
-            COALESCE(
-              JSON_VALUE(content, '$.text_summary'),
-              JSON_VALUE(content, '$'),
-              ''
-            ),
-            r'^Function response: '
-          )
-          OR EXISTS(
+          EXISTS(
             SELECT 1
             FROM UNNEST(content_parts) AS p
             WHERE
               JSON_QUERY(p.part_attributes, '$.function_response')
               IS NOT NULL
           )
+          OR (
+            COALESCE(ARRAY_LENGTH(content_parts), 0) = 0
+            AND REGEXP_CONTAINS(
+              content_text_summary, r'(?:^| [|] )Function response: '
+            )
+          )
         )
       ) AS is_function_response,
+      -- Keep sentinels on $.text_summary and $.response in TypedEvents so
+      -- COALESCE fails closed instead of falling back to $.response.
+      -- ResponseEvents maps those sentinels to NULL, while top-level string
+      -- content excludes them directly below.
       IF(
         event_type = 'AGENT_RESPONSE',
         COALESCE(
@@ -188,11 +288,30 @@ WITH
             JSON_VALUE(content, '$.text_summary'),
             NULL
           ),
-          NULLIF(JSON_VALUE(content, '$.response'), ''),
+          IF(
+            TRIM(JSON_VALUE(content, '$.response')) != '',
+            JSON_VALUE(content, '$.response'),
+            NULL
+          ),
           IF(
             JSON_TYPE(JSON_QUERY(content, '$.response'))
               IN ('object', 'array'),
             TO_JSON_STRING(JSON_QUERY(content, '$.response')),
+            NULL
+          ),
+          IF(
+            JSON_TYPE(content) = 'string'
+              AND TRIM(JSON_VALUE(content, '$')) != ''
+              AND JSON_VALUE(content, '$') NOT IN (
+                '[FORMATTER_FAILED]',
+                '[FORMATTING FAILED]',
+                '[REDACTED]',
+                '[CONTENT_PARSE_FAILED]',
+                '[UNPARSEABLE_JSON_BLOB]',
+                '[UNSUPPORTED_OBJECT]',
+                '[REDACTED_SENSITIVE_TEXT]'
+              ),
+            JSON_VALUE(content, '$'),
             NULL
           )
         ),
@@ -212,7 +331,7 @@ WITH
         AS usage_completion,
       SAFE_CAST(JSON_VALUE(latency_ms, '$.total_ms') AS INT64) AS total_ms
     FROM
-      RawEvents
+      SessionEvents
   ),
   -- Marks the real tool calls, the calls of tools other than the framework
   -- tools, and unwraps the text of each model response.  It also counts the
@@ -249,16 +368,38 @@ WITH
           REGEXP_CONTAINS(formatted_response, r"(?s)^text: '.*'$")
           AND NOT REGEXP_CONTAINS(
             formatted_response,
-            r' [|] (?:call: |resp: |Executable code |Code execution result )'
+            r"' [|] (?:call: |resp: |Executable code |Code execution result )"
           )
-          AND NOT REGEXP_CONTAINS(formatted_response, r' [|] other(?: [|] |$)')
-          THEN NULLIF(
+          AND NOT REGEXP_CONTAINS(
+            formatted_response, r"' [|] other(?: [|] |$)"
+          )
+          THEN IF(
+            TRIM(
+              REGEXP_REPLACE(
+                REGEXP_REPLACE(formatted_response, r"^text: '|'$", ''),
+                r"' [|] text: '",
+                CHR(10)
+              )
+            ) != ''
+              AND REGEXP_REPLACE(
+                REGEXP_REPLACE(formatted_response, r"^text: '|'$", ''),
+                r"' [|] text: '",
+                CHR(10)
+              ) NOT IN (
+                '[FORMATTER_FAILED]',
+                '[FORMATTING FAILED]',
+                '[REDACTED]',
+                '[CONTENT_PARSE_FAILED]',
+                '[UNPARSEABLE_JSON_BLOB]',
+                '[UNSUPPORTED_OBJECT]',
+                '[REDACTED_SENSITIVE_TEXT]'
+              ),
             REGEXP_REPLACE(
               REGEXP_REPLACE(formatted_response, r"^text: '|'$", ''),
               r"' [|] text: '",
               CHR(10)
             ),
-            ''
+            NULL
           )
         WHEN
           NOT REGEXP_CONTAINS(
@@ -268,7 +409,17 @@ WITH
           AND NOT REGEXP_CONTAINS(
             formatted_response, r"^(?:None$|text: '|other(?: [|] |$))"
           )
-          THEN NULLIF(formatted_response, '')
+          AND TRIM(formatted_response) != ''
+          AND formatted_response NOT IN (
+            '[FORMATTER_FAILED]',
+            '[FORMATTING FAILED]',
+            '[REDACTED]',
+            '[CONTENT_PARSE_FAILED]',
+            '[UNPARSEABLE_JSON_BLOB]',
+            '[UNSUPPORTED_OBJECT]',
+            '[REDACTED_SENSITIVE_TEXT]'
+          )
+          THEN formatted_response
         ELSE NULL
       END AS response_text
     FROM
@@ -345,7 +496,9 @@ WITH
       usage_completion,
       total_ms,
       -- Orders the events that share a timestamp: the user message, a call, a
-      -- transfer, a response, and then the rest.
+      -- response, a transfer, and then the rest.  A transfer adds its call
+      -- and its paired response together, so it must not sort between another
+      -- tool's call and its response.
       CASE
         WHEN event_type = 'USER_MESSAGE_RECEIVED' THEN 1
         WHEN
@@ -356,7 +509,6 @@ WITH
             'HITL_INPUT_REQUEST'
           )
           THEN 2
-        WHEN event_type = 'AGENT_TRANSFER' THEN 3
         WHEN
           event_type IN (
             'TOOL_COMPLETED',
@@ -365,7 +517,8 @@ WITH
             'HITL_CONFIRMATION_REQUEST_COMPLETED',
             'HITL_INPUT_REQUEST_COMPLETED'
           )
-          THEN 4
+          THEN 3
+        WHEN event_type = 'AGENT_TRANSFER' THEN 4
         ELSE 5
       END AS event_seq,
       CASE event_type
@@ -374,6 +527,7 @@ WITH
           THEN COALESCE(JSON_VALUE(content, '$.from_agent'), author)
         ELSE author
       END AS event_author,
+      FORMAT_TIMESTAMP('%Y-%m-%dT%H:%M:%E6SZ', timestamp) AS event_time,
       CASE
         WHEN event_type = 'USER_MESSAGE_RECEIVED' AND message_text IS NOT NULL
           THEN JSON_OBJECT(
@@ -479,13 +633,13 @@ WITH
       session_id,
       invocation_id,
       ARRAY_AGG(
-        user_id IGNORE NULLS ORDER BY timestamp LIMIT 1
+        user_id IGNORE NULLS ORDER BY timestamp, event_id LIMIT 1
       )[SAFE_OFFSET(0)] AS user_id,
       ARRAY_AGG(
-        root_agent_name IGNORE NULLS ORDER BY timestamp LIMIT 1
+        root_agent_name IGNORE NULLS ORDER BY timestamp, event_id LIMIT 1
       )[SAFE_OFFSET(0)] AS first_root_agent_name,
       ARRAY_AGG(
-        agent IGNORE NULLS ORDER BY timestamp LIMIT 1
+        agent IGNORE NULLS ORDER BY timestamp, event_id LIMIT 1
       )[SAFE_OFFSET(0)] AS first_agent,
       MIN(timestamp) AS turn_start_timestamp,
       MAX(timestamp) AS turn_end_timestamp,
@@ -564,18 +718,43 @@ WITH
       ) AS has_user_message,
       COALESCE(LOGICAL_OR(is_function_response), FALSE)
         AS has_function_response,
-      ARRAY_AGG(
-        IF(
-          event_content IS NULL,
-          NULL,
-          JSON_OBJECT(
-            'author', event_author,
-            'content', event_content,
-            'event_time',
-            FORMAT_TIMESTAMP('%Y-%m-%dT%H:%M:%E6SZ', timestamp)
-          )
-        )
-        IGNORE NULLS
+      -- Emits a paired empty transfer_to_agent function_response after each
+      -- AGENT_TRANSFER function_call so transfers stay matched even when the
+      -- framework tool rows are filtered out or absent.
+      ARRAY_CONCAT_AGG(
+        CASE
+          WHEN event_content IS NULL THEN NULL
+          WHEN event_type = 'AGENT_TRANSFER'
+            THEN ARRAY<JSON>[
+              JSON_OBJECT(
+                'author', event_author,
+                'content', event_content,
+                'event_time', event_time
+              ),
+              JSON_OBJECT(
+                'author', event_author,
+                'content', JSON_OBJECT(
+                  'role', 'user',
+                  'parts', JSON_ARRAY(
+                    JSON_OBJECT(
+                      'function_response', JSON_OBJECT(
+                        'name', 'transfer_to_agent',
+                        'response', JSON_OBJECT()
+                      )
+                    )
+                  )
+                ),
+                'event_time', event_time
+              )
+            ]
+          ELSE ARRAY<JSON>[
+            JSON_OBJECT(
+              'author', event_author,
+              'content', event_content,
+              'event_time', event_time
+            )
+          ]
+        END
         ORDER BY timestamp, event_seq, event_id
       ) AS events
     FROM
@@ -640,14 +819,16 @@ WITH
   ),
   -- One row per event of an agent, with the parts of its configuration that
   -- the event logs: the instruction, description and sub agents of
-  -- AGENT_STARTING, and the tool declarations of LLM_REQUEST.  An instruction
-  -- that is a callable, logged as its repr, is dropped.
+  -- AGENT_STARTING, and the tool declarations and system prompt of
+  -- LLM_REQUEST.  An instruction that is a callable, logged as its repr, is
+  -- dropped.
   AgentRows AS (
     SELECT
       session_id,
       invocation_id,
       agent AS agent_id,
       timestamp,
+      event_id,
       IF(
         event_type = 'AGENT_STARTING',
         COALESCE(
@@ -680,30 +861,43 @@ WITH
         AND JSON_TYPE(JSON_QUERY(attributes, '$.tools')) = 'array',
         JSON_QUERY(attributes, '$.tools'),
         NULL
-      ) AS tool_declarations
+      ) AS tool_declarations,
+      IF(
+        event_type = 'LLM_REQUEST'
+        AND JSON_TYPE(JSON_QUERY(content, '$.system_prompt')) = 'string'
+        AND TRIM(JSON_VALUE(content, '$.system_prompt')) != '',
+        JSON_VALUE(content, '$.system_prompt'),
+        NULL
+      ) AS system_prompt
     FROM
-      RawEvents
+      SessionEvents
     WHERE
       agent IS NOT NULL
   ),
   -- The latest logged value of each part of the configuration of each agent,
-  -- in each session or turn.
+  -- and the earliest non-blank system prompt it logged, in each session or
+  -- turn.
   AgentLatest AS (
     SELECT
       {scope_columns},
       agent_id,
       ARRAY_AGG(
-        instruction IGNORE NULLS ORDER BY timestamp DESC LIMIT 1
+        instruction IGNORE NULLS ORDER BY timestamp DESC, event_id DESC LIMIT 1
       )[SAFE_OFFSET(0)] AS instruction,
       ARRAY_AGG(
-        description IGNORE NULLS ORDER BY timestamp DESC LIMIT 1
+        description IGNORE NULLS ORDER BY timestamp DESC, event_id DESC LIMIT 1
       )[SAFE_OFFSET(0)] AS description,
       ARRAY_AGG(
-        sub_agents IGNORE NULLS ORDER BY timestamp DESC LIMIT 1
+        sub_agents IGNORE NULLS ORDER BY timestamp DESC, event_id DESC LIMIT 1
       )[SAFE_OFFSET(0)] AS sub_agents,
       ARRAY_AGG(
-        tool_declarations IGNORE NULLS ORDER BY timestamp DESC LIMIT 1
-      )[SAFE_OFFSET(0)] AS tool_declarations
+        tool_declarations IGNORE NULLS
+        ORDER BY timestamp DESC, event_id DESC
+        LIMIT 1
+      )[SAFE_OFFSET(0)] AS tool_declarations,
+      ARRAY_AGG(
+        system_prompt IGNORE NULLS ORDER BY timestamp, event_id LIMIT 1
+      )[SAFE_OFFSET(0)] AS scoped_system_prompt
     FROM
       AgentRows
     GROUP BY
@@ -763,7 +957,7 @@ WITH
         LIMIT 1
       )[SAFE_OFFSET(0)] AS logged_system_prompt
     FROM
-      RawEvents
+      SessionEvents
     WHERE
       event_type = 'LLM_REQUEST'
       AND agent IS NOT NULL
@@ -772,7 +966,8 @@ WITH
       agent
   ),
   -- The AgentConfig of each agent.  Its instruction comes from the latest
-  -- AGENT_STARTING event, else from the logged system prompt.
+  -- AGENT_STARTING event, else from the earliest system prompt logged in the
+  -- scope, else from the session's earliest logged system prompt.
   AgentConfigs AS (
     SELECT
       {scope_columns},
@@ -780,7 +975,12 @@ WITH
       JSON_OBJECT(
         'agent_id', agent_id,
         'instruction',
-        COALESCE(NULLIF(instruction, ''), logged_system_prompt, ''),
+        COALESCE(
+          NULLIF(instruction, ''),
+          scoped_system_prompt,
+          logged_system_prompt,
+          ''
+        ),
         'description', COALESCE(description, ''),
         'sub_agents', COALESCE(sub_agents, JSON_ARRAY()),
         'tools', IF(

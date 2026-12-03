@@ -885,11 +885,16 @@ class Runner:
       raise
 
   async def _synthesize_abort_events_if_needed(
-      self, ic: InvocationContext
+      self, ic: InvocationContext, keep_open: frozenset[str] = frozenset()
   ) -> list[Event]:
     """Seals an aborted invocation in session history, at most once.
 
-    Returns the synthetic events after plugin processing and persistence.
+    Args:
+      ic: The aborted invocation.
+      keep_open: Ids of calls to leave unanswered.
+
+    Returns:
+      The synthetic events after plugin processing and persistence.
     """
     if ic._abort_state.event_synthesized or ic.session is None:  # pylint: disable=protected-access
       return []
@@ -899,6 +904,7 @@ class Runner:
         invocation_id=ic.invocation_id,
         root_agent_name=self.agent.name,
         branch=ic.branch,
+        keep_open=keep_open,
     )
     return [
         await self._process_and_append_event(event=e, invocation_context=ic)
@@ -1252,6 +1258,8 @@ class Runner:
 
     root_agent = self._require_root_agent()
 
+    from .telemetry import _instrumentation
+
     async def _run_with_trace(
         new_message: types.Content | None = None,
         invocation_id: str | None = None,
@@ -1272,6 +1280,7 @@ class Runner:
       is_resumable = (
           self.resumability_config and self.resumability_config.is_resumable
       )
+      is_resumed = False
       if not is_resumable:
         if new_message is None:
           raise ValueError(
@@ -1323,15 +1332,19 @@ class Runner:
               state_delta=state_delta,
               abort_signal=abort_signal,
           )
-          active_agent = invocation_context.agent
-          if not isinstance(active_agent, BaseAgent):
-            raise RuntimeError(
-                'Resumed agent execution has no active BaseAgent.'
-            )
-          if invocation_context.end_of_agents.get(active_agent.name):
-            # Directly return if the current agent in invocation context is
-            # already final.
-            return
+          is_resumed = True
+
+      _instrumentation.set_invocation_id(
+          invocation_otel_context, invocation_context.invocation_id
+      )
+      if is_resumed:
+        active_agent = invocation_context.agent
+        if not isinstance(active_agent, BaseAgent):
+          raise RuntimeError('Resumed agent execution has no active BaseAgent.')
+        if invocation_context.end_of_agents.get(active_agent.name):
+          # Directly return if the current agent in invocation context is
+          # already final.
+          return
 
       invocation_context._abort_state.loop = asyncio.get_running_loop()  # pylint: disable=protected-access
 
@@ -1360,8 +1373,6 @@ class Runner:
       ) as agen:
         async for event in agen:
           yield event
-
-    from .telemetry import _instrumentation
 
     # For BaseAgent root agents running via _run_with_trace, events flow
     # through _run_with_trace which breaks cleanly upon abort.

@@ -20,7 +20,6 @@ from collections.abc import AsyncIterator
 import contextlib
 import logging
 from typing import Any
-from typing import Optional
 from typing import TYPE_CHECKING
 
 from google.genai import types
@@ -29,6 +28,7 @@ from typing_extensions import override
 from ...environment._base_environment import BaseEnvironment
 from ..base_tool import BaseTool
 from ._constants import MAX_OUTPUT_CHARS
+from ._utils import ensure_initialized
 from ._utils import truncate as _truncate
 
 if TYPE_CHECKING:
@@ -102,7 +102,7 @@ class ReadFileTool(BaseTool):
       self,
       environment: BaseEnvironment,
       *,
-      max_output_chars: Optional[int] = None,
+      max_output_chars: int | None = None,
   ):
     super().__init__(
         name='ReadFile',
@@ -117,7 +117,7 @@ class ReadFileTool(BaseTool):
     )
 
   @override
-  def _get_declaration(self) -> Optional[types.FunctionDeclaration]:
+  def _get_declaration(self) -> types.FunctionDeclaration | None:
     return types.FunctionDeclaration(
         name=self.name,
         description=self.description,
@@ -165,13 +165,15 @@ class ReadFileTool(BaseTool):
             'error': f'`{name}` must be an integer if provided.',
         }
 
+    await ensure_initialized(self._environment, tool_context)
+
     try:
       start = max(1, start_line or 1)
       # end_line=0 reads to the end of the file, as before.
       end_line = end_line or None
       max_bytes = self._max_output_chars * 4
       async with contextlib.aclosing(
-          self._environment.read_file_stream(path)
+          self._environment.read_file_stream(path, ctx=tool_context)
       ) as chunks:
         selected_bytes, total = await _read_line_range(
             chunks,
@@ -229,7 +231,7 @@ class ReadFileTool(BaseTool):
     except Exception as e:
       return {'status': 'error', 'error': str(e)}
 
-  def _detect_error_in_response(self, response: Any) -> Optional[str]:
+  def _detect_error_in_response(self, response: Any) -> str | None:
     """Telemetry hook: returns an error type if the response indicates an error."""
     if isinstance(response, dict) and response.get('status') == 'error':
       return 'TOOL_ERROR'

@@ -23,7 +23,6 @@ import re
 import time
 from typing import Any
 from typing import AsyncGenerator
-from typing import Optional
 from typing import TYPE_CHECKING
 
 from google.genai import types
@@ -36,6 +35,7 @@ from ..models.base_llm_connection import BaseLlmConnection
 from ..models.base_llm_connection import RealtimeInput
 from ..models.llm_request import LlmRequest
 from ..models.llm_response import LlmResponse
+from ..utils._client_labels_utils import CASCADE_LIVE_CLIENT_LABEL
 from ..utils.content_utils import _filter_media_history
 from ..utils.context_utils import Aclosing
 from ._cascade_live_events import AgentSpokenOutput
@@ -63,6 +63,42 @@ _DEFAULT_PCM_RATE = 24000
 
 # Clock for playback timing. Tests patch this instead of `time.perf_counter`.
 _now = time.perf_counter
+
+# Headers that Google APIs log as the client identity.
+_TRACKING_HEADER_KEYS = ('x-goog-api-client', 'user-agent')
+
+
+def _sends_google_tracking_headers(llm: BaseLlm) -> bool:
+  """Whether `llm` calls Google APIs, which accept ADK tracking headers.
+
+  Other models must not get them: `LiteLlm` forwards
+  `config.http_options.headers` to whichever provider it routes to.
+  """
+  from ..models.google_llm import Gemini  # pylint: disable=g-import-not-at-top
+
+  return isinstance(llm, Gemini)
+
+
+def _with_client_label(
+    config: Optional[types.GenerateContentConfig], label: str
+) -> types.GenerateContentConfig:
+  """Returns a copy of `config` whose tracking headers also carry `label`.
+
+  `Gemini` merges these headers with its own tracking headers, keeping any
+  outer label (such as the eval label) alongside `label`.
+  """
+  config = config.model_copy() if config else types.GenerateContentConfig()
+  http_options = (
+      config.http_options.model_copy()
+      if config.http_options
+      else types.HttpOptions()
+  )
+  headers = dict(http_options.headers or {})
+  for key in _TRACKING_HEADER_KEYS:
+    headers[key] = f'{headers[key]} {label}' if headers.get(key) else label
+  http_options.headers = headers
+  config.http_options = http_options
+  return config
 
 
 def _pcm_duration_ms(blob: types.Blob) -> float:
@@ -142,9 +178,9 @@ class CascadeLiveConnection(BaseLlmConnection):
 
     # Client audio frames consumed by the STT transform; `None` ends the
     # current audio segment.
-    self._audio_in: asyncio.Queue[Optional[types.Blob]] = asyncio.Queue()
+    self._audio_in: asyncio.Queue[types.Blob | None] = asyncio.Queue()
     # Non-audio MIME types already logged as dropped.
-    self._dropped_mime_types: set[Optional[str]] = set()
+    self._dropped_mime_types: set[str | None] = set()
     # Responses yielded by `receive()`; `_CLOSED` ends the stream.
     self._out: asyncio.Queue[Any] = asyncio.Queue()
 
@@ -162,21 +198,21 @@ class CascadeLiveConnection(BaseLlmConnection):
     # synthesized (in ms).
     self._sentence_start_ms: float = 0.0
     # Wall-clock timestamp (`_now()`) when audio playback began, or None.
-    self._playback_start: Optional[float] = None
+    self._playback_start: float | None = None
 
     # Set by `close()`; stops new turns and drops further emitted responses.
     self._closed = False
     # Ingress failure that closed the connection; re-raised by `receive()`.
-    self._error: Optional[Exception] = None
+    self._error: Exception | None = None
     # Function call from the LLM, emitted after the turn's speech ends.
-    self._pending_function_call: Optional[LlmResponse] = None
+    self._pending_function_call: LlmResponse | None = None
     # Set when new input needs a turn; `_run_turns` starts it once the current
     # turn has ended.
     self._input_ready = asyncio.Event()
     # Runs `_run_turns`, started by the first input.
-    self._turn_loop: Optional[asyncio.Task[None]] = None
+    self._turn_loop: asyncio.Task[None] | None = None
     # Runs `_run_turn` for the current turn.
-    self._turn: Optional[asyncio.Task[None]] = None
+    self._turn: asyncio.Task[None] | None = None
     # Runs `_pump_ingress` for the connection's lifetime.
     self._ingress_task = asyncio.create_task(self._pump_ingress())
 
@@ -262,6 +298,15 @@ class CascadeLiveConnection(BaseLlmConnection):
           raise self._error
         raise ConnectionClosedOK(None, _CLOSE_FRAME)
       yield item
+
+  async def send_context_update(
+      self,
+      *,
+      system_instruction: Optional[str] = None,
+      tools: Optional[types.ToolListUnion] = None,
+  ) -> None:
+    # Each turn copies the shared llm_request, which the flow updates.
+    return
 
   async def close(self) -> None:
     """Tears down the ingress pump and any in-flight reasoning turn."""
@@ -646,6 +691,13 @@ class CascadeLiveConnection(BaseLlmConnection):
     request = self._llm_request.model_copy(deep=False)
     request.model = self._llm.model
     request.contents = list(self._contents)
+    # Tag the reasoning request so it can be told apart from non-live turns.
+    # A per-request header, rather than `client_label_context`, keeps the label
+    # off STT and TTS requests and works across the tasks that read this turn.
+    if _sends_google_tracking_headers(self._llm):
+      request.config = _with_client_label(
+          request.config, CASCADE_LIVE_CLIENT_LABEL
+      )
     return request
 
   # ------------------------------------------------------------------
