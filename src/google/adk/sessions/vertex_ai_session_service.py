@@ -14,7 +14,6 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncGenerator
 from collections.abc import Mapping
 import copy
 import datetime
@@ -36,6 +35,7 @@ from . import _session_util
 from ..events.event import Event
 from ..events.event_actions import EventActions
 from ..events.event_actions import EventCompaction
+from ..utils._event_loop_cache import aclose_client
 from ..utils._event_loop_cache import per_loop_value
 from ..utils._google_client_headers import merge_tracking_http_options
 from ..utils.vertex_ai_utils import get_express_mode_api_key
@@ -617,26 +617,12 @@ class VertexAiSessionService(BaseSessionService):
     Returns:
       An API client for the given project and location or express mode api key.
     """
-    client, _ = per_loop_value(
-        self, '_api_client_per_loop', self._build_cached_api_client
+    return per_loop_value(
+        self,
+        '_api_client_per_loop',
+        self._build_api_client,
+        on_close=aclose_client,
     )
-    return client
-
-  def _build_cached_api_client(
-      self,
-  ) -> tuple[agentplatform.AsyncClient, AsyncGenerator[None, None] | None]:
-    client = self._build_api_client()
-    try:
-      loop = asyncio.get_running_loop()
-    except RuntimeError:
-      return client, None
-
-    # asyncio.run() awaits shutdown_asyncgens() before closing the loop.
-    # The loop tracks started generators weakly, so retain this one with the
-    # client to keep its connections open between session calls.
-    lifetime = _client_lifetime(client)
-    loop.create_task(anext(lifetime))
-    return client, lifetime
 
   def _build_api_client(self) -> agentplatform.AsyncClient:
     """Instantiates an API client for the given project and location.
@@ -661,15 +647,6 @@ class VertexAiSessionService(BaseSessionService):
         location=self._location,
         http_options=http_options,
     ).aio
-
-
-async def _client_lifetime(
-    client: agentplatform.AsyncClient,
-) -> AsyncGenerator[None, None]:
-  try:
-    yield
-  finally:
-    await client.aclose()
 
 
 def _get_raw_event(api_event_obj: object) -> dict[str, Any] | None:

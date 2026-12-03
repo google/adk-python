@@ -29,6 +29,7 @@ from typing_extensions import override
 
 from . import _utils
 from ..events._rewind_events import _apply_rewinds
+from ..utils._event_loop_cache import aclose_client
 from ..utils._event_loop_cache import per_loop_value
 from .base_memory_service import BaseMemoryService
 from .base_memory_service import SearchMemoryResponse
@@ -394,7 +395,12 @@ class VertexAiRagMemoryService(BaseMemoryService):
     The client is built once per event loop and reused, so its credentials,
     access token and connections carry over from one call to the next.
     """
-    return per_loop_value(self, "_api_client_per_loop", self._build_api_client)
+    return per_loop_value(
+        self,
+        "_api_client_per_loop",
+        self._build_api_client,
+        on_close=aclose_client,
+    )
 
   def _build_api_client(self) -> agentplatform.AsyncClient:
     """Instantiates an API client for the configured project and location."""
