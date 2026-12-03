@@ -124,14 +124,23 @@ class FirestoreMemoryService(BaseMemoryService):  # type: ignore[misc]
   ) -> None:
     """Adds events, such as the latest turn, to the memories collection.
 
-    Re-adding an event with the same session ID overwrites its entry.
+    Re-adding an event with the same session ID overwrites its entry. A rewind
+    among the events deletes the turns it took back, including turns stored by
+    an earlier call when session_id is set.
     """
     _ = custom_metadata
     await self._write_memories(
         app_name=app_name,
         user_id=user_id,
         session_id=session_id,
-        events=events,
+        events=_apply_rewinds(list(events)),
+        rewinds=[
+            (event.actions.rewind_before_invocation_id, event.timestamp)
+            for event in events
+            if session_id
+            and event.actions
+            and event.actions.rewind_before_invocation_id
+        ],
     )
 
   async def _write_memories(
@@ -142,11 +151,13 @@ class FirestoreMemoryService(BaseMemoryService):  # type: ignore[misc]
       session_id: str | None,
       events: Sequence[Event],
       rewound_event_ids: Collection[str] = (),
+      rewinds: Sequence[tuple[str, float]] = (),
   ) -> None:
     """Writes one memory document per event that has text keywords."""
     batch = self.client.batch()
     count = 0
     seen_event_ids = set()
+    written = []
 
     for event in events:
       if event.id in seen_event_ids:
@@ -174,39 +185,67 @@ class FirestoreMemoryService(BaseMemoryService):  # type: ignore[misc]
               event_id=event.id,
           )
       )
-      batch.set(
-          doc_ref,
-          {
-              "appName": app_name,
-              "userId": user_id,
-              "sessionId": session_id,
-              "keywords": list(keywords),
-              "author": event.author,
-              "content": (
-                  event.content.model_copy(update={"parts": parts}).model_dump(
-                      exclude_none=True, mode="json"
-                  )
-              ),
-              "timestamp": event.timestamp,
-          },
-      )
+      memory = {
+          "appName": app_name,
+          "userId": user_id,
+          "sessionId": session_id,
+          "keywords": list(keywords),
+          "author": event.author,
+          "content": (
+              event.content.model_copy(update={"parts": parts}).model_dump(
+                  exclude_none=True, mode="json"
+              )
+          ),
+          "timestamp": event.timestamp,
+          "invocationId": event.invocation_id,
+      }
+      batch.set(doc_ref, memory)
+      written.append((doc_ref, memory))
       count += 1
       if count >= 500:
         await batch.commit()
         batch = self.client.batch()
         count = 0
 
-    for event_id in rewound_event_ids:
-      batch.delete(
-          self.client.collection(self.memories_collection).document(
-              _memory_doc_id(
-                  app_name=app_name,
-                  user_id=user_id,
-                  session_id=session_id,
-                  event_id=event_id,
-              )
-          )
+    stale_refs = [
+        self.client.collection(self.memories_collection).document(
+            _memory_doc_id(
+                app_name=app_name,
+                user_id=user_id,
+                session_id=session_id,
+                event_id=event_id,
+            )
+        )
+        for event_id in rewound_event_ids
+    ]
+    if rewinds:
+      docs = await (
+          self.client.collection(self.memories_collection)
+          .where(filter=FieldFilter("appName", "==", app_name))
+          .where(filter=FieldFilter("userId", "==", user_id))
+          .where(filter=FieldFilter("sessionId", "==", session_id))
+          .select(["invocationId", "timestamp"])
+          .get()
       )
+      stored = [(doc.reference, doc.to_dict() or {}) for doc in docs] + written
+      for invocation_id, rewind_timestamp in rewinds:
+        starts = [
+            data.get("timestamp", 0.0)
+            for _, data in stored
+            if data.get("invocationId") == invocation_id
+        ]
+        if not starts:
+          continue
+        start = min(starts)
+        stale_refs += [
+            doc_ref
+            for doc_ref, data in stored
+            if data.get("invocationId") == invocation_id
+            or start < data.get("timestamp", 0.0) < rewind_timestamp
+        ]
+
+    for doc_ref in stale_refs:
+      batch.delete(doc_ref)
       count += 1
       if count >= 500:
         await batch.commit()

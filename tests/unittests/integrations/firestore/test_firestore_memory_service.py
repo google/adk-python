@@ -31,6 +31,7 @@ def mock_firestore_client():
   client.collection.return_value = collection_ref
 
   collection_ref.where.return_value = collection_ref
+  collection_ref.select.return_value = collection_ref
 
   doc_snapshot = mock.MagicMock()
   doc_snapshot.to_dict.return_value = {}
@@ -802,3 +803,164 @@ async def test_add_session_to_memory_keeps_turns_outside_a_truncated_session(
   await service.add_session_to_memory(session)
 
   batch.delete.assert_not_called()
+
+
+def _rewind_event(rewound_invocation_id):
+  return Event(
+      invocation_id="inv_rewind",
+      author="user",
+      actions=EventActions(rewind_before_invocation_id=rewound_invocation_id),
+  )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ingestion", ["events", "session"])
+async def test_rewind_deletes_turns_added_as_events(
+    mock_firestore_client, ingestion
+):
+  """A later rewind deletes stored turns, sent as events or with its session."""
+  service = FirestoreMemoryService(client=mock_firestore_client)
+  batch = mock_firestore_client.batch.return_value
+  batch.commit = mock.AsyncMock()
+  refs = _ref_per_doc_id(mock_firestore_client)
+  kept = _text_event("paris", "kept")
+  rewound = _text_event("baker", "rewound")
+  rewound.invocation_id = "inv_rewound"
+  await service.add_events_to_memory(
+      app_name="test_app",
+      user_id="test_user",
+      session_id="s1",
+      events=[kept, rewound],
+  )
+  kept_id, rewound_id = _written_doc_ids(mock_firestore_client)
+  mock_firestore_client.collection.return_value.get.return_value = [
+      mock.MagicMock(
+          reference=call.args[0], **{"to_dict.return_value": call.args[1]}
+      )
+      for call in batch.set.call_args_list
+  ]
+  rewind = _rewind_event("inv_rewound")
+
+  if ingestion == "session":
+    await service.add_session_to_memory(
+        Session(
+            id="s1",
+            app_name="test_app",
+            user_id="test_user",
+            events=[kept, rewound, rewind],
+        )
+    )
+  else:
+    await service.add_events_to_memory(
+        app_name="test_app",
+        user_id="test_user",
+        session_id="s1",
+        events=[rewind],
+    )
+
+  deleted = [call.args[0] for call in batch.delete.call_args_list]
+  assert refs[rewound_id] in deleted
+  assert refs[kept_id] not in deleted
+
+
+@pytest.mark.asyncio
+async def test_rewind_deletes_only_turns_from_the_rewound_one_to_itself(
+    mock_firestore_client,
+):
+  """A rewind deletes only the turns it took back, stored or sent with it."""
+  service = FirestoreMemoryService(client=mock_firestore_client)
+  batch = mock_firestore_client.batch.return_value
+  batch.commit = mock.AsyncMock()
+  memories = mock_firestore_client.collection.return_value
+  memories.document.return_value = "sent"
+  memories.get.return_value = [
+      mock.MagicMock(
+          reference=name,
+          **{
+              "to_dict.return_value": {
+                  "invocationId": f"inv_{name}",
+                  "timestamp": timestamp,
+              }
+          },
+      )
+      for name, timestamp in [
+          ("kept", 1.0),
+          ("rewound", 2.0),
+          ("later", 2.5),
+          ("after", 4.0),
+      ]
+  ]
+  sent = _text_event("rome", "sent")
+  sent.invocation_id = "inv_sent"
+  sent.timestamp = 2.7
+  rewind = _rewind_event("inv_rewound")
+  rewind.timestamp = 3.0
+
+  await service.add_events_to_memory(
+      app_name="test_app",
+      user_id="test_user",
+      session_id="s1",
+      events=[sent, rewind],
+  )
+
+  deleted = [call.args[0] for call in batch.delete.call_args_list]
+  assert sorted(deleted) == ["later", "rewound", "sent"]
+  filters = [call.kwargs["filter"] for call in memories.where.call_args_list]
+  assert {(f.field_path, f.op_string, f.value) for f in filters} == {
+      ("appName", "==", "test_app"),
+      ("userId", "==", "test_user"),
+      ("sessionId", "==", "s1"),
+  }
+  memories.select.assert_called_once_with(["invocationId", "timestamp"])
+
+
+@pytest.mark.asyncio
+async def test_rewind_in_the_same_call_skips_the_turns_it_took_back(
+    mock_firestore_client,
+):
+  """A rewind sent with the turns it took back keeps them out of memory."""
+  service = FirestoreMemoryService(client=mock_firestore_client)
+  batch = mock_firestore_client.batch.return_value
+  batch.commit = mock.AsyncMock()
+  rewound = _text_event("baker", "rewound")
+  rewound.invocation_id = "inv_rewound"
+
+  await service.add_events_to_memory(
+      app_name="test_app",
+      user_id="test_user",
+      session_id="s1",
+      events=[
+          _text_event("paris", "kept"),
+          rewound,
+          _rewind_event("inv_rewound"),
+      ],
+  )
+
+  keywords = [call.args[1]["keywords"] for call in batch.set.call_args_list]
+  assert keywords == [["paris"]]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "session_id, events",
+    [
+        ("s1", [_text_event("paris", "kept")]),
+        (None, [_rewind_event("inv_rewound")]),
+    ],
+    ids=["no_rewind", "no_session_id"],
+)
+async def test_add_events_to_memory_reads_stored_turns_only_for_a_rewind(
+    mock_firestore_client, session_id, events
+):
+  """Stored turns are read only for a rewind sent with a session ID."""
+  service = FirestoreMemoryService(client=mock_firestore_client)
+  mock_firestore_client.batch.return_value.commit = mock.AsyncMock()
+
+  await service.add_events_to_memory(
+      app_name="test_app",
+      user_id="test_user",
+      session_id=session_id,
+      events=events,
+  )
+
+  mock_firestore_client.collection.return_value.get.assert_not_called()

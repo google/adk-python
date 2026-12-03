@@ -69,6 +69,7 @@ CREATE TABLE IF NOT EXISTS memory_events (
   timestamp REAL NOT NULL,
   content_json TEXT NOT NULL,
   search_text TEXT NOT NULL,
+  invocation_id TEXT NOT NULL DEFAULT '',
   UNIQUE(app_name, user_id, session_id, event_id)
 );
 
@@ -251,6 +252,20 @@ class SqliteMemoryService(BaseMemoryService):
                   f"Unsupported schema version: {version_row[0]}. Expected"
                   f" {_SCHEMA_VERSION}."
               )
+          async with db.execute("PRAGMA table_info(memory_events)") as cursor:
+            columns = {row["name"] for row in await cursor.fetchall()}
+          if "invocation_id" not in columns:
+            try:
+              await db.execute(
+                  "ALTER TABLE memory_events ADD COLUMN invocation_id TEXT"
+                  " NOT NULL DEFAULT ''"
+              )
+            except (
+                sqlite3.OperationalError,
+                aiosqlite.OperationalError,
+            ) as exc:
+              if "duplicate column" not in str(exc).lower():
+                raise
           self._fts_available = await _setup_fts(db, self._fts_mode)
           await db.commit()
         except (sqlite3.OperationalError, aiosqlite.OperationalError) as exc:
@@ -323,12 +338,23 @@ class SqliteMemoryService(BaseMemoryService):
       session_id: str | None = None,
       custom_metadata: Mapping[str, object] | None = None,
   ) -> None:
+    """Stores events and deletes the turns a rewind among them took back.
+
+    Turns stored by an earlier call are deleted only when session_id is set.
+    """
     _ = custom_metadata
     await self._write_events_to_memory(
         app_name=app_name,
         user_id=user_id,
-        events=events,
+        events=_apply_rewinds(list(events)),
         session_id=session_id,
+        rewinds=[
+            (event.actions.rewind_before_invocation_id, event.timestamp)
+            for event in events
+            if session_id
+            and event.actions
+            and event.actions.rewind_before_invocation_id
+        ],
     )
 
   async def _write_events_to_memory(
@@ -339,10 +365,13 @@ class SqliteMemoryService(BaseMemoryService):
       events: Sequence[Event],
       session_id: str | None = None,
       rewound_event_ids: Collection[str] = (),
+      rewinds: Sequence[tuple[str, float]] = (),
   ) -> None:
     scoped_session_id = session_id or _UNKNOWN_SESSION_ID
 
-    events_to_insert: list[tuple[str, str, str, str, str, float, str, str]] = []
+    events_to_insert: list[
+        tuple[str, str, str, str, str, float, str, str, str]
+    ] = []
     for event in events:
       if not event.content or not event.content.parts:
         continue
@@ -376,9 +405,10 @@ class SqliteMemoryService(BaseMemoryService):
           event_timestamp,
           content_json,
           search_text,
+          event.invocation_id,
       ))
 
-    if not events_to_insert and not rewound_event_ids:
+    if not events_to_insert and not rewound_event_ids and not rewinds:
       return
 
     async with self._get_db_connection() as db:
@@ -397,16 +427,32 @@ class SqliteMemoryService(BaseMemoryService):
             """
             INSERT INTO memory_events (
               app_name, user_id, session_id, event_id,
-              author, timestamp, content_json, search_text
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+              author, timestamp, content_json, search_text, invocation_id
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(app_name, user_id, session_id, event_id) DO UPDATE SET
               author=excluded.author,
               timestamp=excluded.timestamp,
               content_json=excluded.content_json,
-              search_text=excluded.search_text
+              search_text=excluded.search_text,
+              invocation_id=excluded.invocation_id
             """,
             row_data,
         )
+      scope = (app_name, user_id, scoped_session_id)
+      await db.executemany(
+          """
+          DELETE FROM memory_events
+          WHERE app_name = ? AND user_id = ? AND session_id = ?
+            AND (invocation_id = ? OR (timestamp < ? AND timestamp > (
+              SELECT MIN(timestamp) FROM memory_events
+              WHERE app_name = ? AND user_id = ? AND session_id = ?
+                AND invocation_id = ?)))
+          """,
+          [
+              (*scope, invocation_id, rewind_timestamp, *scope, invocation_id)
+              for invocation_id, rewind_timestamp in rewinds
+          ],
+      )
       await db.commit()
 
   @override
