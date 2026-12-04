@@ -60,7 +60,7 @@ class GeminiLlmConnection(BaseLlmConnection):
         model_version
     )
     self._is_gemini_3_5_live_translate = (
-        model_name_utils.is_gemini_3_5_live_translate(model_version)
+        model_name_utils._is_gemini_live_translate(model_version)
     )
 
   async def send_history(self, history: list[types.Content]) -> None:
