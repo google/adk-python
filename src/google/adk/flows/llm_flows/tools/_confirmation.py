@@ -13,6 +13,7 @@
 # limitations under the License.
 from __future__ import annotations
 
+import asyncio
 import logging
 from typing import Any
 from typing import AsyncGenerator
@@ -29,10 +30,16 @@ from ....errors._stale_session_error import StaleSessionError
 from ....events._internal_metadata import CONFIRMATION_CLAIM_ATTEMPT_KEY
 from ....events._internal_metadata import CONFIRMATION_CLAIM_KEY
 from ....events._internal_metadata import CONFIRMATION_CLAIM_RELEASE_KEY
+from ....events._internal_metadata import CONFIRMATION_RESULT_KEY
 from ....events.event import Event
 from ....models.llm_request import LlmRequest
+from ....sessions._session_util import capture_confirmation_read_baseline
+from ....sessions._session_util import clear_confirmation_read_baseline
+from ....sessions._session_util import get_confirmation_read_baseline
 from ....sessions._session_util import is_stale_conflict
+from ....sessions._session_util import rebase_state_delta
 from ....sessions._session_util import rebind_session
+from ....sessions._session_util import with_rebased_delta
 from ....tools.base_tool import BaseTool
 from ....tools.tool_confirmation import ToolConfirmation
 from ....tools.tool_context import ToolContext
@@ -46,6 +53,16 @@ if TYPE_CHECKING:
   from ....agents.llm_agent import LlmAgent
 
 logger = logging.getLogger("google_adk." + __name__)
+
+def _log_store_failure(session_id: str, error: BaseException) -> None:
+  """Logs that a confirmed result could not be stored."""
+  logger.warning(
+      "Could not store the confirmed result for session %s: %s",
+      session_id,
+      error,
+      stacklevel=2,
+  )
+
 
 def _log_claimed_by_other_request(session_id: str) -> None:
   """Logs that confirmed tools were already claimed by another request."""
@@ -325,9 +342,47 @@ def _is_attempt_claim(
 
 
 _REBASED_EVENT_ATTR = "_adk_rebased_event"
+
+
+def _attach_rebased_event(event: Event, rebased_event: Event) -> None:
+  """Attaches the latest rebased event to the event the caller yielded.
+
+  The runner rebases a result's state delta against storage before
+  retrying a stale write; recovery must persist that event, not the
+  original, or the dropped keys come back and overwrite the concurrent
+  writer's update. It rides on the yielded event itself: the persistence
+  error never reaches the caller, the event does.
+  """
+  object.__setattr__(event, _REBASED_EVENT_ATTR, rebased_event)
+
+
+def _pop_rebased_event(event: Event) -> Event | None:
+  """Returns and clears the rebased event attached to an event."""
+  rebased_event = getattr(event, _REBASED_EVENT_ATTR, None)
+  if isinstance(rebased_event, Event):
+    object.__delattr__(event, _REBASED_EVENT_ATTR)
+    return rebased_event
+  return None
+
+
 def _rebased_or_original(event: Event) -> Event:
   """Returns the rebased event attached to `event`, or the event itself."""
   return _pop_rebased_event(event) or event
+
+
+def _mark_confirmed_result(event: Event) -> Event:
+  """Marks a function-response event for confirmed calls, in place.
+
+  The runner uses the mark to force the result write through before
+  yielding the event: a buffering service reports a stale write only at
+  flush time, so without it a confirmed result can be yielded without
+  becoming durable.
+  """
+  event.custom_metadata = {
+      **(event.custom_metadata or {}),
+      CONFIRMATION_RESULT_KEY: True,
+  }
+  return event
 
 
 def _owns_result_claims(
@@ -560,6 +615,166 @@ async def _reload_session_and_check_stored(
   return any(
       stored_event.id == event.id for stored_event in fresh_session.events
   )
+
+
+def _is_result_durable(
+    invocation_context: InvocationContext, event: Event
+) -> bool:
+  """Returns whether the result event is already in the live session.
+
+  The runner appends the event to the session before the yield returns,
+  so a resumed yield usually means the event is stored. When a plugin
+  marks the response partial the runner skips the append while still
+  yielding, so a resumed yield is not proof of durability on its own.
+  """
+  return any(
+      stored_event.id == event.id
+      for stored_event in invocation_context.session.events
+  )
+
+
+async def _result_is_durable(
+    invocation_context: InvocationContext, event: Event
+) -> bool:
+  """Returns whether a result event just appended is actually durable.
+
+  The live session usually carries the event the append just stored; a
+  partial event is skipped by every service, so it never appears there.
+  When the live session does not have it, storage is read once: a service
+  may store to a different session object than the one the caller holds.
+  """
+  if _is_result_durable(invocation_context, event):
+    return True
+  return await _reload_session_and_check_stored(invocation_context, event)
+
+
+async def _prepare_result_retry(
+    invocation_context: InvocationContext,
+    event: Event,
+    stale_events: list[Event],
+) -> tuple[Event | None, bool]:
+  """Reloads and decides whether storing a result may proceed.
+
+  The session is reloaded before any write: the result may already be
+  durable, and the claim may have moved to another attempt. A stored
+  result needs no retry; a claim this attempt no longer owns is no
+  longer ours to store. Otherwise the delta is rebased onto the
+  reload, so the retry never overwrites a concurrent writer's update.
+  Returns ``(event, False)`` with the event to store, ``(None, True)``
+  when already durable, and ``(None, False)`` otherwise.
+  """
+  session_service = invocation_context.session_service
+  session = invocation_context.session
+  try:
+    fresh_session = await session_service.get_session(
+        app_name=session.app_name,
+        user_id=session.user_id,
+        session_id=session.id,
+    )
+  except Exception:  # pylint: disable=broad-exception-caught
+    # Retried once: a transient read error must not lose the result. A
+    # second failure refuses instead of appending blind, since without
+    # the reload there is no proof this attempt still owns the calls.
+    try:
+      fresh_session = await session_service.get_session(
+          app_name=session.app_name,
+          user_id=session.user_id,
+          session_id=session.id,
+      )
+    except Exception as error:  # pylint: disable=broad-exception-caught
+      logger.warning(
+          "Could not reload the session to store the confirmed result for"
+          " session %s: %s",
+          session.id,
+          error,
+      )
+      return None, False
+  if fresh_session is None:
+    return None, False
+  invocation_context.session = rebind_session(session, fresh_session)
+  if any(stored_event.id == event.id for stored_event in fresh_session.events):
+    return None, True
+  result_fc_ids = [
+      response.id for response in event.get_function_responses() if response.id
+  ]
+  if not _owns_result_claims(
+      fresh_session.events,
+      invocation_context.invocation_id,
+      invocation_context.attempt_id,
+      invocation_context.branch,
+      result_fc_ids,
+  ):
+    logger.warning(
+        "Not storing the confirmed result for session %s: this attempt no"
+        " longer owns the confirmation claim.",
+        session.id,
+    )
+    return None, False
+  if event.actions and event.actions.state_delta:
+    rebased_delta = rebase_state_delta(
+        event.actions.state_delta,
+        stale_events,
+        fresh_session.events,
+        fresh_state=fresh_session.state,
+        retried_event_id=event.id,
+        before_state=get_confirmation_read_baseline(invocation_context.session),
+    )
+    if rebased_delta != event.actions.state_delta:
+      event = with_rebased_delta(event, rebased_delta)
+  return event, False
+
+
+async def _append_and_check_durable(
+    invocation_context: InvocationContext, event: Event
+) -> bool:
+  """Appends `event` and returns whether it is durable afterwards."""
+  await _append_durable_event(invocation_context, event)
+  return await _result_is_durable(invocation_context, event)
+
+
+async def _persist_result_event(
+    invocation_context: InvocationContext, event: Event
+) -> bool:
+  """Best-effort stores a result event the yield could not store.
+
+  Returns True when the result is durable, False otherwise. The
+  session is reloaded before writing: the event may already be stored,
+  and a stale conflict retries once after a reload with the same
+  checks. Without this the completed calls would stay claimed with no
+  durable response, and a retried approval would never show their
+  result. Any other failure is logged and returns False.
+  """
+  session_service = invocation_context.session_service
+  session = invocation_context.session
+  stale_events = list(session.events)
+  prepared, already_durable = await _prepare_result_retry(
+      invocation_context, event, stale_events
+  )
+  if already_durable:
+    return True
+  if prepared is None:
+    return False
+  try:
+    return await _append_and_check_durable(invocation_context, prepared)
+  except (StaleSessionError, SessionPersistenceError) as error:
+    if not is_stale_conflict(error):
+      _log_store_failure(session.id, error)
+      return False
+  except Exception as error:  # pylint: disable=broad-exception-caught
+    _log_store_failure(session.id, error)
+    return False
+  try:
+    prepared, already_durable = await _prepare_result_retry(
+        invocation_context, prepared, stale_events
+    )
+    if already_durable:
+      return True
+    if prepared is None:
+      return False
+    return await _append_and_check_durable(invocation_context, prepared)
+  except Exception as error:  # pylint: disable=broad-exception-caught
+    _log_store_failure(session.id, error)
+    return False
 
 
 async def _store_confirmation_claim(
@@ -796,14 +1011,95 @@ class _RequestConfirmationLlmRequestProcessor(BaseLlmRequestProcessor):
     if not tools_to_resume_with_confirmation:
       return
 
-    if function_response_event := await functions.handle_function_call_list_async(
-        invocation_context,
-        list(tools_to_resume_with_args.values()),
-        tools_dict,
-        set(tools_to_resume_with_confirmation.keys()),
-        tools_to_resume_with_confirmation,
-    ):
-      yield function_response_event
+    # Snapshot the effective state the confirmed batch reads, before the
+    # tools can mutate it, so a later rebase compares each delta against
+    # this snapshot instead of trusting event order.
+    capture_confirmation_read_baseline(invocation_context.session)
+    try:
+      try:
+        function_response_event = (
+            await functions.handle_function_call_list_async(
+                invocation_context,
+                list(tools_to_resume_with_args.values()),
+                tools_dict,
+                set(tools_to_resume_with_confirmation.keys()),
+                tools_to_resume_with_confirmation,
+            )
+        )
+      except (Exception, asyncio.CancelledError) as error:
+        kept_event = _pop_kept_function_response_event(error)
+        completed_ids = _function_response_ids(kept_event)
+        completed_ids &= set(owned_original_fc_ids)
+        kept_yield_error = None
+        kept_yielded = False
+        if kept_event is not None:
+          try:
+            yield _mark_confirmed_result(kept_event)
+            kept_yielded = True
+          except BaseException as error_from_yield:
+            kept_yield_error = error_from_yield
+        # Recovery runs whether or not any call failed: an all-completed
+        # batch whose result write failed still leaves the approval
+        # consumed with nothing durable. A resumed yield is not proof the
+        # result reached storage: a plugin can mark the response partial,
+        # so the runner skips the append while still yielding. The failed
+        # calls are released only once the completed result is durable.
+        if kept_event is not None:
+          if not kept_yielded:
+            recovery_event = _rebased_or_original(kept_event)
+            kept_durable = await _persist_result_event(
+                invocation_context, recovery_event
+            )
+          elif not _is_result_durable(invocation_context, kept_event):
+            kept_durable = await _persist_result_event(
+                invocation_context, kept_event
+            )
+          else:
+            kept_durable = True
+        else:
+          kept_durable = True
+        if kept_yield_error is not None and not isinstance(
+            kept_yield_error, Exception
+        ):
+          # An interruption (close, cancellation) stays one: the batch
+          # error must not replace it. Raising the batch error here would
+          # deadlock: the runner's consumer already died on the failed
+          # write, and the node runner turns a raised Exception into an
+          # error event that blocks until that dead consumer appends it.
+          raise kept_yield_error
+        if kept_yield_error is not None and not kept_durable:
+          # Recovery could not store the result, so the write failure is
+          # the operative error, not the tool failure it masked.
+          raise kept_yield_error
+        raise
+      if function_response_event:
+        try:
+          yield _mark_confirmed_result(function_response_event)
+        except BaseException as error_from_yield:
+          # The yield did not complete, so the result may not be durable.
+          # Persist it directly: the calls stay claimed either way, and a
+          # later approval must find their response in history.
+          recovery_event = _rebased_or_original(function_response_event)
+          await _persist_result_event(invocation_context, recovery_event)
+          raise
+        if not _is_result_durable(invocation_context, function_response_event):
+          # The yield completed, but the runner never stored the event: a
+          # plugin marked the response partial, so persistence was
+          # skipped while the generator resumed. Persist it directly,
+          # and fail the invocation when it cannot be stored: the calls
+          # are consumed, so a silent success would leave no durable
+          # response for them.
+          if not await _persist_result_event(
+              invocation_context, function_response_event
+          ):
+            raise SessionPersistenceError(
+                "Could not store the confirmed result for session"
+                f" {invocation_context.session.id}."
+            )
+    finally:
+      # The baseline belongs to this batch alone: a later event's rebase
+      # must compare against its own read, not this batch's.
+      clear_confirmation_read_baseline(invocation_context.session)
     return
 
 

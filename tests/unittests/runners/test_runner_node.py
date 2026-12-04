@@ -21,6 +21,8 @@ persist events to session, handle resume (HITL), and yield events correctly.
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import copy
 from typing import Any
 from typing import AsyncGenerator
 from unittest.mock import AsyncMock
@@ -32,11 +34,16 @@ from google.adk.agents.invocation_context import InvocationContext
 from google.adk.agents.llm_agent import LlmAgent
 from google.adk.agents.run_config import RunConfig
 from google.adk.apps.app import App
+from google.adk.errors._session_persistence_error import SessionPersistenceError
 from google.adk.errors._stale_session_error import StaleSessionError
+from google.adk.events._internal_metadata import CONFIRMATION_CLAIM_ATTEMPT_KEY
+from google.adk.events._internal_metadata import CONFIRMATION_CLAIM_KEY
+from google.adk.events._internal_metadata import CONFIRMATION_RESULT_KEY
 from google.adk.events.event import Event
 from google.adk.events.event_actions import EventActions
 from google.adk.plugins.base_plugin import BasePlugin
 from google.adk.runners import Runner
+from google.adk.sessions._session_util import rebase_state_delta
 from google.adk.sessions.in_memory_session_service import InMemorySessionService
 from google.adk.sessions.session import Session
 from google.adk.workflow import node
@@ -1598,55 +1605,23 @@ async def test_direct_sub_agent_resumption_with_name_collision_resolves_correctl
   assert 'ok' in outputs
 
 
-@pytest.mark.asyncio
-async def test_append_event_with_reload_retry_retries_stateless_event():
-  """A stale append of an event without a state delta is retried once."""
-  agent = LlmAgent(name='test_agent')
-  invocation_context = await testing_utils.create_invocation_context(
-      agent=agent
-  )
-  runner = Runner(
-      app_name='test_app',
-      agent=agent,
-      session_service=invocation_context.session_service,
-  )
-  service = invocation_context.session_service
-  real_append = service.append_event
-  calls = []
-
-  async def _append_once(session, event):
-    calls.append(event)
-    if len(calls) == 1:
-      raise StaleSessionError('stale')
-    return await real_append(session, event)
-
-  event = Event(
+def _claim_event_for(invocation_context: InvocationContext) -> Event:
+  """Builds a confirmation claim event owned by `invocation_context`."""
+  return Event(
+      invocation_id=invocation_context.invocation_id,
       author='agent',
-      content=types.Content(parts=[types.Part(text='done')]),
+      custom_metadata={
+          CONFIRMATION_CLAIM_KEY: ['function-call-1'],
+          CONFIRMATION_CLAIM_ATTEMPT_KEY: invocation_context.attempt_id,
+      },
   )
-  with patch.object(
-      service, 'append_event', AsyncMock(side_effect=_append_once)
-  ):
-    result = await runner._append_event_with_reload_retry(
-        event=event, invocation_context=invocation_context
-    )
-
-  assert result is event
-  assert len(calls) == 2
-  stored_session = await service.get_session(
-      app_name='test_app',
-      user_id='test_user',
-      session_id=invocation_context.session.id,
-  )
-  assert event in stored_session.events
 
 
-@pytest.mark.asyncio
-async def test_append_event_with_reload_retry_rejects_state_delta_event():
-  """A stale append of an event with a state delta is not retried.
+async def _make_reload_retry_setup():
+  """Builds the setup for a stale-append retry test.
 
-  The delta was computed from the stale snapshot, so appending it after a
-  reload would overwrite the concurrent writer's update to the same key.
+  Returns (agent, invocation_context, runner, service, session) with the
+  runner bound to the invocation context's session service.
   """
   agent = LlmAgent(name='test_agent')
   invocation_context = await testing_utils.create_invocation_context(
@@ -1657,31 +1632,466 @@ async def test_append_event_with_reload_retry_rejects_state_delta_event():
       agent=agent,
       session_service=invocation_context.session_service,
   )
-  service = invocation_context.session_service
-
-  event = Event(
-      author='agent',
-      content=types.Content(parts=[types.Part(text='done')]),
-      actions=EventActions(state_delta={'balance': 9}),
+  return (
+      agent,
+      invocation_context,
+      runner,
+      invocation_context.session_service,
+      invocation_context.session,
   )
-  with (
-      patch.object(
-          service,
-          'append_event',
-          AsyncMock(side_effect=StaleSessionError('stale')),
-      ),
-      patch.object(service, 'get_session', AsyncMock()) as mock_get_session,
+
+
+def _make_agent_event(
+    text='done', state_delta=None, custom_metadata=None
+) -> Event:
+  """Builds an agent event carrying `state_delta` for a retry test."""
+  return Event(
+      author='agent',
+      content=types.Content(parts=[types.Part(text=text)]),
+      actions=EventActions(state_delta=state_delta or {}),
+      custom_metadata=custom_metadata,
+  )
+
+
+def _reloaded_session(session, state, events) -> Session:
+  """Builds the reloaded session the service returns after a stale append."""
+  return Session(
+      app_name='test_app',
+      user_id='test_user',
+      id=session.id,
+      state=state,
+      events=events,
+      last_update_time=session.last_update_time,
+  )
+
+
+class _StaleAppendFake:
+  """Records append_event calls, failing the first ones as stale.
+
+  The first `stale_calls` calls raise StaleSessionError; later calls
+  delegate to the real append, or commit directly when `commit` is set,
+  as a buffering service does. Committing directly avoids the real
+  service deduping an equal re-delivery, which would skip applying the
+  delta the retry appends. A `stale_calls` of None fails every call.
+  Build the fake before patching the service, so it captures the real
+  append.
+  """
+
+  def __init__(self, service, stale_calls=1, commit=False):
+    self._real_append = service.append_event
+    self._service = service
+    self._stale_calls = stale_calls
+    self._commit = commit
+    self.calls = []
+
+  async def append(self, session, event):
+    self.calls.append(event)
+    if self._stale_calls is None or len(self.calls) <= self._stale_calls:
+      raise StaleSessionError('stale')
+    if self._commit:
+      return self._service._commit_event_to_session(session, event)
+    return await self._real_append(session, event)
+
+
+class _StaleFlushFake:
+  """Fails flushes as stale, recording how many were attempted.
+
+  The first `stale_calls` calls raise a stale SessionPersistenceError;
+  later calls succeed. A `stale_calls` of None fails every flush.
+  """
+
+  def __init__(self, stale_calls=1):
+    self._stale_calls = stale_calls
+    self.calls = 0
+
+  async def flush(self, **kwargs):
+    self.calls += 1
+    if self._stale_calls is None or self.calls <= self._stale_calls:
+      raise SessionPersistenceError('flush failed') from StaleSessionError(
+          'stale'
+      )
+
+
+@contextlib.contextmanager
+def _patch_service(
+    service, append, fresh_session=None, get_session=None, flush=None
+):
+  """Patches append_event, and get_session and flush_session when given."""
+  patches = [
+      patch.object(service, 'append_event', AsyncMock(side_effect=append))
+  ]
+  if get_session is not None:
+    patches.append(
+        patch.object(service, 'get_session', AsyncMock(side_effect=get_session))
+    )
+  elif fresh_session is not None:
+    patches.append(
+        patch.object(
+            service, 'get_session', AsyncMock(return_value=fresh_session)
+        )
+    )
+  if flush is not None:
+    patches.append(
+        patch.object(service, 'flush_session', AsyncMock(side_effect=flush))
+    )
+  with contextlib.ExitStack() as stack:
+    for p in patches:
+      stack.enter_context(p)
+    yield
+
+
+@pytest.mark.asyncio
+async def test_append_event_with_reload_retry_retries_stateless_event():
+  """A stale append of an event without a state delta is retried once."""
+  agent, invocation_context, runner, service, session = (
+      await _make_reload_retry_setup()
+  )
+  append_fake = _StaleAppendFake(service)
+  event = _make_agent_event()
+  with _patch_service(service, append_fake.append):
+    result = await runner._append_event_with_reload_retry(
+        event=event, invocation_context=invocation_context
+    )
+
+  assert result is event
+  assert len(append_fake.calls) == 2
+  stored_session = await service.get_session(
+      app_name='test_app',
+      user_id='test_user',
+      session_id=session.id,
+  )
+  assert event in stored_session.events
+
+
+@pytest.mark.asyncio
+async def test_append_event_with_reload_retry_rebases_state_delta_event():
+  """A stale append with a state delta retries with the delta rebased.
+
+  Keys the concurrent writer changed are dropped, so the retry never
+  overwrites the concurrent writer's update to the same key; keys it did
+  not touch keep this run's write, and the event itself is still appended.
+  """
+  agent, invocation_context, runner, service, session = (
+      await _make_reload_retry_setup()
+  )
+  concurrent_event = _make_agent_event('concurrent', {'balance': 2})
+  fresh_session = _reloaded_session(
+      session,
+      {'balance': 2, 'other': 0},
+      [_claim_event_for(invocation_context), concurrent_event],
+  )
+  event = _make_agent_event('done', {'balance': 9, 'other': 1})
+  append_fake = _StaleAppendFake(service)
+  with _patch_service(service, append_fake.append, fresh_session=fresh_session):
+    result = await runner._append_event_with_reload_retry(
+        event=event, invocation_context=invocation_context
+    )
+
+  assert len(append_fake.calls) == 2
+  assert append_fake.calls[1].actions.state_delta == {'other': 1}
+  assert result is append_fake.calls[1]
+  assert invocation_context.session.state == {'balance': 2, 'other': 1}
+
+
+@pytest.mark.asyncio
+async def test_stale_retry_after_confirmed_batch_keeps_later_write():
+  """A later stale write survives once the batch baseline is cleared.
+
+  The confirmed tool durably wrote x=1; a later ordinary tool in the
+  same invocation read 1 and wrote 2. A concurrent writer advanced an
+  unrelated key, so the later write goes stale. With the batch baseline
+  cleared, the retry compares against the event-order read value (1),
+  which matches storage, and keeps x=2.
+  """
+  agent, invocation_context, runner, service, session = (
+      await _make_reload_retry_setup()
+  )
+  await service.append_event(session, _claim_event_for(invocation_context))
+  confirmed_event = _make_agent_event('confirmed', {'x': 1})
+  await service.append_event(session, confirmed_event)
+  stale_events = list(session.events)
+  concurrent_event = _make_agent_event('concurrent', {'y': 1})
+  fresh_session = _reloaded_session(
+      session,
+      {'x': 1, 'y': 1},
+      [
+          _claim_event_for(invocation_context),
+          confirmed_event,
+          concurrent_event,
+      ],
+  )
+  event = _make_agent_event('done', {'x': 2})
+  append_fake = _StaleAppendFake(service)
+  with _patch_service(service, append_fake.append, fresh_session=fresh_session):
+    result = await runner._append_event_with_reload_retry(
+        event=event, invocation_context=invocation_context
+    )
+
+  assert len(append_fake.calls) == 2
+  assert append_fake.calls[1].actions.state_delta == {'x': 2}
+  assert result is append_fake.calls[1]
+  assert invocation_context.session.state == {'x': 2, 'y': 1}
+  # Control: the batch's old read baseline would have dropped this write.
+  assert (
+      rebase_state_delta(
+          {'x': 2},
+          stale_events,
+          fresh_session.events,
+          fresh_state=fresh_session.state,
+          retried_event_id=event.id,
+          before_state={'x': 0},
+      )
+      == {}
+  )
+
+
+@pytest.mark.asyncio
+async def test_flush_retry_after_rebase_keeps_rebased_delta():
+  """A stale flush after an append-time rebase does not restore dropped keys.
+
+  The append goes stale and the retry rebases the delta, dropping the key
+  the concurrent writer changed. The flush then goes stale too, and the
+  flush-time retry must re-append the rebased event, not the original:
+  re-appending the original would restore the dropped key and overwrite
+  the concurrent writer's value.
+  """
+  agent, invocation_context, runner, service, session = (
+      await _make_reload_retry_setup()
+  )
+  await service.append_event(
+      invocation_context.session, _claim_event_for(invocation_context)
+  )
+  concurrent_event = _make_agent_event('concurrent', {'balance': 2})
+
+  def _fresh_session() -> Session:
+    # Storage never holds the result event between the retries: a
+    # buffering service only commits it at flush time.
+    return _reloaded_session(
+        session,
+        {'balance': 2, 'other': 0},
+        [_claim_event_for(invocation_context), concurrent_event],
+    )
+
+  event = _make_agent_event(
+      'done',
+      {'balance': 9, 'other': 1},
+      custom_metadata={CONFIRMATION_RESULT_KEY: True},
+  )
+  append_fake = _StaleAppendFake(service, commit=True)
+  flush_fake = _StaleFlushFake()
+  with _patch_service(
+      service,
+      append_fake.append,
+      get_session=lambda **kwargs: _fresh_session(),
+      flush=flush_fake.flush,
   ):
+    result = await runner._append_event_with_reload_retry(
+        event=event, invocation_context=invocation_context
+    )
+
+  assert len(append_fake.calls) == 3
+  assert append_fake.calls[1].actions.state_delta == {'other': 1}
+  assert append_fake.calls[2].actions.state_delta == {'other': 1}
+
+
+@pytest.mark.asyncio
+async def test_second_stale_flush_error_carries_rebased_event():
+  """A failed confirmed-result write leaves the rebased event on the source.
+
+  The append goes stale and the retry rebases the delta, dropping the
+  key the concurrent writer changed; both flushes then go stale. The
+  event the caller yielded must carry the rebased event, not the
+  original: recovery re-appending the original would restore the dropped
+  key and overwrite the concurrent writer's value. The error itself
+  never reaches the caller, so it cannot carry anything.
+  """
+  from google.adk.flows.llm_flows.tools._confirmation import _pop_rebased_event
+
+  agent, invocation_context, runner, service, session = (
+      await _make_reload_retry_setup()
+  )
+  await service.append_event(
+      invocation_context.session, _claim_event_for(invocation_context)
+  )
+  concurrent_event = _make_agent_event('concurrent', {'balance': 2})
+
+  def _fresh_session() -> Session:
+    return _reloaded_session(
+        session,
+        {'balance': 2, 'other': 0},
+        [_claim_event_for(invocation_context), concurrent_event],
+    )
+
+  event = _make_agent_event(
+      'done',
+      {'balance': 9, 'other': 1},
+      custom_metadata={CONFIRMATION_RESULT_KEY: True},
+  )
+  append_fake = _StaleAppendFake(service, commit=True)
+  flush_fake = _StaleFlushFake(stale_calls=None)
+  with _patch_service(
+      service,
+      append_fake.append,
+      get_session=lambda **kwargs: _fresh_session(),
+      flush=flush_fake.flush,
+  ):
+    with pytest.raises(SessionPersistenceError, match='flush failed'):
+      await runner._append_event_with_reload_retry(
+          event=event, invocation_context=invocation_context
+      )
+
+  assert len(append_fake.calls) == 3
+  rebased_event = _pop_rebased_event(event)
+  assert rebased_event is not None
+  assert rebased_event.id == event.id
+  assert rebased_event.actions.state_delta == {'other': 1}
+  assert invocation_context.session.state == {'balance': 2, 'other': 1}
+
+
+@pytest.mark.asyncio
+async def test_second_stale_flush_propagates_without_a_fourth_append():
+  """A second stale flush fails the run instead of retrying again.
+
+  The append goes stale first, so the retry rebases the delta and drops
+  the key the concurrent writer changed. The first flush then goes stale
+  too, and the flush-time retry must re-append that rebased event, not
+  the original. When the verification flush after that re-append goes
+  stale as well, the error propagates: the runner retries a stale flush
+  once, and the result is appended exactly three times, never duplicated
+  by a further retry.
+  """
+  agent, invocation_context, runner, service, session = (
+      await _make_reload_retry_setup()
+  )
+  await service.append_event(
+      invocation_context.session, _claim_event_for(invocation_context)
+  )
+  concurrent_event = _make_agent_event('concurrent', {'balance': 2})
+
+  def _fresh_session() -> Session:
+    # Storage never holds the result event between the retries: a
+    # buffering service only commits it at flush time.
+    return _reloaded_session(
+        session,
+        {'balance': 2, 'other': 0},
+        [_claim_event_for(invocation_context), concurrent_event],
+    )
+
+  event = _make_agent_event(
+      'done',
+      {'balance': 9, 'other': 1},
+      custom_metadata={CONFIRMATION_RESULT_KEY: True},
+  )
+  append_fake = _StaleAppendFake(service, commit=True)
+  flush_fake = _StaleFlushFake(stale_calls=None)
+  with _patch_service(
+      service,
+      append_fake.append,
+      get_session=lambda **kwargs: _fresh_session(),
+      flush=flush_fake.flush,
+  ):
+    with pytest.raises(SessionPersistenceError, match='flush failed'):
+      await runner._append_event_with_reload_retry(
+          event=event, invocation_context=invocation_context
+      )
+
+  assert len(append_fake.calls) == 3
+  assert append_fake.calls[1].actions.state_delta == {'other': 1}
+  assert append_fake.calls[2].actions.state_delta == {'other': 1}
+
+
+@pytest.mark.asyncio
+async def test_flush_retry_does_not_duplicate_already_committed_result():
+  """A stale flush error from an earlier chain does not duplicate a result.
+
+  The result event's own write committed, but the flush reports a stale
+  error recorded from an earlier write chain. The retry must notice the
+  event is already durable and return it instead of appending it again.
+  """
+  agent, invocation_context, runner, service, session = (
+      await _make_reload_retry_setup()
+  )
+  await service.append_event(
+      invocation_context.session, _claim_event_for(invocation_context)
+  )
+  event = _make_agent_event(
+      'done',
+      {'balance': 9, 'other': 1},
+      custom_metadata={CONFIRMATION_RESULT_KEY: True},
+  )
+  concurrent_event = _make_agent_event('concurrent', {'balance': 2})
+  fresh_session = _reloaded_session(
+      session,
+      {'balance': 2, 'other': 1},
+      [_claim_event_for(invocation_context), concurrent_event, event],
+  )
+  append_fake = _StaleAppendFake(service, stale_calls=0)
+  flush_fake = _StaleFlushFake()
+  with _patch_service(
+      service,
+      append_fake.append,
+      fresh_session=fresh_session,
+      flush=flush_fake.flush,
+  ):
+    result = await runner._append_event_with_reload_retry(
+        event=event, invocation_context=invocation_context
+    )
+
+  assert len(append_fake.calls) == 1
+  # The returned event is the already-stored one, as callers see it:
+  # same id and delta, without the internal flush marker.
+  assert result.id == event.id
+  assert result.actions.state_delta == {'balance': 9, 'other': 1}
+  assert not (result.custom_metadata or {}).get(CONFIRMATION_RESULT_KEY)
+  stored_session = await service.get_session(
+      app_name='test_app',
+      user_id='test_user',
+      session_id=session.id,
+  )
+  assert [
+      stored for stored in stored_session.events if stored.id == event.id
+  ] == [event]
+
+      author='agent',
     with pytest.raises(StaleSessionError):
       await runner._append_event_with_reload_retry(
           event=event, invocation_context=invocation_context
       )
 
-  mock_get_session.assert_not_called()
 
 
 @pytest.mark.asyncio
-async def test_append_event_with_reload_retry_preserves_temp_state():
+async def test_process_and_append_event_returns_rebased_event():
+  """A stale append returns the rebased event, not the original.
+
+  When the retry drops a conflicting state delta, the caller must see
+  the event storage kept, so a stream consumer never sees a delta
+  storage discarded.
+  """
+  agent, invocation_context, runner, service, session = (
+      await _make_reload_retry_setup()
+  )
+  concurrent_event = _make_agent_event('concurrent', {'balance': 2})
+  fresh_session = _reloaded_session(
+      session,
+      {'balance': 2, 'other': 0},
+      [_claim_event_for(invocation_context), concurrent_event],
+  )
+  event = _make_agent_event('done', {'balance': 9, 'other': 1})
+  append_fake = _StaleAppendFake(service)
+  with _patch_service(service, append_fake.append, fresh_session=fresh_session):
+    result = await runner._process_and_append_event(
+        event=event, invocation_context=invocation_context
+    )
+
+  assert len(append_fake.calls) == 2
+  assert append_fake.calls[1].actions.state_delta == {'other': 1}
+  assert result is append_fake.calls[1]
+  assert result.actions.state_delta == {'other': 1}
+
+
+@pytest.mark.asyncio
+async def test_append_event_with_reload_retry_rebinds_session_and_carries_temp_state():
   """A reload rebinds to the fresh session and carries temp state over.
 
   Services that reject a failed write by session-object identity refuse
@@ -1690,48 +2100,17 @@ async def test_append_event_with_reload_retry_preserves_temp_state():
   object's state is refreshed in place so existing views observe the
   reload.
   """
-  agent = LlmAgent(name='test_agent')
-  invocation_context = await testing_utils.create_invocation_context(
-      agent=agent
+  agent, invocation_context, runner, service, session = (
+      await _make_reload_retry_setup()
   )
-  runner = Runner(
-      app_name='test_app',
-      agent=agent,
-      session_service=invocation_context.session_service,
-  )
-  service = invocation_context.session_service
-  session = invocation_context.session
   session.state.update({'temp:needed': 'x', 'keep': 1})
-
-  real_append = service.append_event
-  calls = []
-
-  async def _append_once(session, event):
-    calls.append(event)
-    if len(calls) == 1:
-      raise StaleSessionError('stale')
-    return await real_append(session, event)
-
-  fresh_session = Session(
-      app_name='test_app',
-      user_id='test_user',
-      id=session.id,
-      state={'keep': 2, 'new': 3},
-      events=[],
-      last_update_time=session.last_update_time,
+  claim_event = _claim_event_for(invocation_context)
+  append_fake = _StaleAppendFake(service)
+  fresh_session = _reloaded_session(
+      session, {'keep': 2, 'new': 3}, [claim_event]
   )
-  event = Event(
-      author='agent',
-      content=types.Content(parts=[types.Part(text='done')]),
-  )
-  with (
-      patch.object(
-          service, 'append_event', AsyncMock(side_effect=_append_once)
-      ),
-      patch.object(
-          service, 'get_session', AsyncMock(return_value=fresh_session)
-      ),
-  ):
+  event = _make_agent_event()
+  with _patch_service(service, append_fake.append, fresh_session=fresh_session):
     await runner._append_event_with_reload_retry(
         event=event, invocation_context=invocation_context
     )
@@ -1747,7 +2126,36 @@ async def test_append_event_with_reload_retry_preserves_temp_state():
       'keep': 2,
       'new': 3,
   }
-  assert session.events == []
+  assert session.events == [claim_event]
+
+
+@pytest.mark.asyncio
+async def test_append_event_with_reload_retry_returns_submitted_event_for_ordinary_append():
+  """An ordinary append returns the submitted event, not the service copy.
+
+  A copy-on-append service trims temp-scoped keys from the delta it
+  stores, so the event it returns has none. The runner yields the
+  returned event, so returning the service copy drops the temporary
+  delta from the yielded stream; the submitted event is what callers
+  must see.
+  """
+  agent, invocation_context, runner, service, session = (
+      await _make_reload_retry_setup()
+  )
+  event = _make_agent_event('done', {'temp:preview': 1})
+  real_append = service.append_event
+
+  async def _copy_on_append(session, event):
+    return await real_append(session, copy.deepcopy(event))
+
+  with _patch_service(service, _copy_on_append):
+    result = await runner._append_event_with_reload_retry(
+        event=event, invocation_context=invocation_context
+    )
+
+  assert result is event
+  assert result.actions.state_delta == {'temp:preview': 1}
+  assert invocation_context.session.events[-1].actions.state_delta == {}
 
 
 @pytest.mark.asyncio
@@ -1759,50 +2167,20 @@ async def test_append_event_with_reload_retry_existing_context_reads_refreshed_s
   otherwise a later read-modify-write computes its delta from the
   pre-conflict value.
   """
-  agent = LlmAgent(name='test_agent')
-  invocation_context = await testing_utils.create_invocation_context(
-      agent=agent
+  agent, invocation_context, runner, service, session = (
+      await _make_reload_retry_setup()
   )
-  runner = Runner(
-      app_name='test_app',
-      agent=agent,
-      session_service=invocation_context.session_service,
-  )
-  service = invocation_context.session_service
-  session = invocation_context.session
   session.state['balance'] = 1
   context = Context(invocation_context=invocation_context)
   assert context.state['balance'] == 1
-
-  real_append = service.append_event
-  calls = []
-
-  async def _append_once(session, event):
-    calls.append(event)
-    if len(calls) == 1:
-      raise StaleSessionError('stale')
-    return await real_append(session, event)
-
-  fresh_session = Session(
-      app_name='test_app',
-      user_id='test_user',
-      id=session.id,
-      state={'balance': 2},
-      events=[],
-      last_update_time=session.last_update_time,
+  append_fake = _StaleAppendFake(service)
+  fresh_session = _reloaded_session(
+      session,
+      {'balance': 2},
+      [_claim_event_for(invocation_context)],
   )
-  event = Event(
-      author='agent',
-      content=types.Content(parts=[types.Part(text='done')]),
-  )
-  with (
-      patch.object(
-          service, 'append_event', AsyncMock(side_effect=_append_once)
-      ),
-      patch.object(
-          service, 'get_session', AsyncMock(return_value=fresh_session)
-      ),
-  ):
+  event = _make_agent_event()
+  with _patch_service(service, append_fake.append, fresh_session=fresh_session):
     await runner._append_event_with_reload_retry(
         event=event, invocation_context=invocation_context
     )
@@ -1821,50 +2199,20 @@ async def test_append_event_with_reload_retry_existing_context_tracks_refreshed_
   with the mutation in the delta, and the delta must reach durable
   storage when an event carrying it is appended.
   """
-  agent = LlmAgent(name='test_agent')
-  invocation_context = await testing_utils.create_invocation_context(
-      agent=agent
+  agent, invocation_context, runner, service, session = (
+      await _make_reload_retry_setup()
   )
-  runner = Runner(
-      app_name='test_app',
-      agent=agent,
-      session_service=invocation_context.session_service,
-  )
-  service = invocation_context.session_service
-  session = invocation_context.session
   session.state['items'] = [1]
   context = Context(invocation_context=invocation_context)
   assert context.state['items'] == [1]
-
-  real_append = service.append_event
-  calls = []
-
-  async def _append_once(session, event):
-    calls.append(event)
-    if len(calls) == 1:
-      raise StaleSessionError('stale')
-    return await real_append(session, event)
-
-  fresh_session = Session(
-      app_name='test_app',
-      user_id='test_user',
-      id=session.id,
-      state={'items': [1, 2]},
-      events=[],
-      last_update_time=session.last_update_time,
+  append_fake = _StaleAppendFake(service)
+  fresh_session = _reloaded_session(
+      session,
+      {'items': [1, 2]},
+      [_claim_event_for(invocation_context)],
   )
-  event = Event(
-      author='agent',
-      content=types.Content(parts=[types.Part(text='done')]),
-  )
-  with (
-      patch.object(
-          service, 'append_event', AsyncMock(side_effect=_append_once)
-      ),
-      patch.object(
-          service, 'get_session', AsyncMock(return_value=fresh_session)
-      ),
-  ):
+  event = _make_agent_event()
+  with _patch_service(service, append_fake.append, fresh_session=fresh_session):
     await runner._append_event_with_reload_retry(
         event=event, invocation_context=invocation_context
     )
@@ -1875,11 +2223,7 @@ async def test_append_event_with_reload_retry_existing_context_tracks_refreshed_
 
   await service.append_event(
       invocation_context.session,
-      Event(
-          author='agent',
-          content=types.Content(parts=[types.Part(text='done')]),
-          actions=EventActions(state_delta=dict(context.actions.state_delta)),
-      ),
+      _make_agent_event('done', dict(context.actions.state_delta)),
   )
   stored_session = await service.get_session(
       app_name='test_app',
@@ -1898,17 +2242,9 @@ async def test_append_event_with_reload_retry_two_reloads_keep_context_connected
   observes. Otherwise a later nested mutation is computed from the first
   refreshed value and overwrites the second concurrent update.
   """
-  agent = LlmAgent(name='test_agent')
-  invocation_context = await testing_utils.create_invocation_context(
-      agent=agent
+  agent, invocation_context, runner, service, session = (
+      await _make_reload_retry_setup()
   )
-  runner = Runner(
-      app_name='test_app',
-      agent=agent,
-      session_service=invocation_context.session_service,
-  )
-  service = invocation_context.session_service
-  session = invocation_context.session
   session.state['items'] = [1]
   context = Context(invocation_context=invocation_context)
   assert context.state['items'] == [1]
@@ -1924,21 +2260,15 @@ async def test_append_event_with_reload_retry_two_reloads_keep_context_connected
     return await real_append(session, event)
 
   fresh_sessions = [
-      Session(
-          app_name='test_app',
-          user_id='test_user',
-          id=session.id,
-          state={'items': [1, 2]},
-          events=[],
-          last_update_time=session.last_update_time,
+      _reloaded_session(
+          session,
+          {'items': [1, 2]},
+          [_claim_event_for(invocation_context)],
       ),
-      Session(
-          app_name='test_app',
-          user_id='test_user',
-          id=session.id,
-          state={'items': [1, 2, 3]},
-          events=[],
-          last_update_time=session.last_update_time,
+      _reloaded_session(
+          session,
+          {'items': [1, 2, 3]},
+          [_claim_event_for(invocation_context)],
       ),
   ]
 
@@ -1946,17 +2276,11 @@ async def test_append_event_with_reload_retry_two_reloads_keep_context_connected
     get_calls.append(kwargs)
     return fresh_sessions[len(get_calls) - 1]
 
-  event = Event(
-      author='agent',
-      content=types.Content(parts=[types.Part(text='done')]),
-  )
-  with (
-      patch.object(
-          service,
-          'append_event',
-          AsyncMock(side_effect=_append_stale_on_first_attempt),
-      ),
-      patch.object(service, 'get_session', AsyncMock(side_effect=_get_session)),
+  event = _make_agent_event()
+  with _patch_service(
+      service,
+      _append_stale_on_first_attempt,
+      get_session=_get_session,
   ):
     await runner._append_event_with_reload_retry(
         event=event, invocation_context=invocation_context
@@ -1972,11 +2296,7 @@ async def test_append_event_with_reload_retry_two_reloads_keep_context_connected
 
   await service.append_event(
       invocation_context.session,
-      Event(
-          author='agent',
-          content=types.Content(parts=[types.Part(text='done')]),
-          actions=EventActions(state_delta=dict(context.actions.state_delta)),
-      ),
+      _make_agent_event('done', dict(context.actions.state_delta)),
   )
   stored_session = await service.get_session(
       app_name='test_app',

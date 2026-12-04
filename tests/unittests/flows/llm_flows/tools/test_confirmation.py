@@ -23,6 +23,7 @@ from google.adk.agents.invocation_context import InvocationContext
 from google.adk.agents.llm_agent import LlmAgent
 from google.adk.agents.run_config import RunConfig
 from google.adk.artifacts.in_memory_artifact_service import InMemoryArtifactService
+from google.adk.errors._session_persistence_error import SessionPersistenceError
 from google.adk.errors._stale_session_error import StaleSessionError
 from google.adk.events._internal_metadata import CONFIRMATION_CLAIM_ATTEMPT_KEY
 from google.adk.events._internal_metadata import CONFIRMATION_CLAIM_KEY
@@ -32,6 +33,7 @@ from google.adk.events.event_actions import EventActions
 from google.adk.flows.llm_flows import functions
 from google.adk.flows.llm_flows.tools._batch_executor import _KEPT_FUNCTION_RESPONSE_EVENT_ATTR
 from google.adk.flows.llm_flows.tools._confirmation import _drop_consumed_confirmations
+from google.adk.flows.llm_flows.tools._confirmation import _persist_result_event
 from google.adk.flows.llm_flows.tools._confirmation import _resolve_confirmation_targets
 from google.adk.flows.llm_flows.tools._confirmation import _store_confirmation_claim
 from google.adk.flows.llm_flows.tools._confirmation import request_processor
@@ -39,6 +41,7 @@ from google.adk.memory.in_memory_memory_service import InMemoryMemoryService
 from google.adk.models.llm_request import LlmRequest
 from google.adk.plugins.plugin_manager import PluginManager
 from google.adk.sessions._buffered_session_service import BufferedSessionService
+from google.adk.sessions._session_util import get_confirmation_read_baseline
 from google.adk.sessions.database_session_service import DatabaseSessionService
 from google.adk.sessions.in_memory_session_service import InMemorySessionService
 from google.adk.tools.base_tool import BaseTool
@@ -1780,6 +1783,30 @@ def _mock_handle_function_calls(**kwargs: Any) -> patch:
   )
 
 
+async def _run_processor(invocation_context: InvocationContext) -> list[Event]:
+  """Runs the confirmation processor and collects the events it yields."""
+  return [
+      event
+      async for event in request_processor.run_async(
+          invocation_context, LlmRequest()
+      )
+  ]
+
+
+async def _abandoned_first_yield(
+    invocation_context: InvocationContext,
+) -> Event:
+  """Yields the processor's first event, then closes it mid-yield.
+
+  The consumer abandons the yield after failing to append it: closing
+  the generator runs the release logic without re-raising the tool error.
+  """
+  agen = request_processor.run_async(invocation_context, LlmRequest())
+  yielded = await agen.__anext__()
+  await agen.aclose()
+  return yielded
+
+
 def _stored_responses(
     events: list[Event], *fc_ids: str
 ) -> list[types.FunctionResponse]:
@@ -2095,7 +2122,10 @@ async def test_request_confirmation_processor_claim_conflict_with_unconsumed_rel
     assert events[0] == expected_event
     assert invocation_context.end_invocation is False
     mock_handle_function_call_list_async.assert_called_once()
-    assert len(calls) == 2
+    # The claim attempt, the retried claim, and the yielded result the
+    # bare consumer never stored: the processor persists it itself.
+    assert len(calls) == 3
+    assert calls[2] == expected_event
 
 
 @pytest.mark.asyncio
@@ -2460,10 +2490,14 @@ async def test_request_confirmation_processor_claim_conflict_runs_only_unclaimed
     assert mock_handle_function_call_list_async.call_args.args[3] == {
         MOCK_FUNCTION_CALL_ID_2
     }
-    assert len(calls) == 2
-    assert calls[1].custom_metadata[_CONFIRMATION_CLAIM_KEY] == [
+    # The claim attempt, the retried claim for the unclaimed call, and
+    # the yielded result the bare consumer never stored: the processor
+    # persists it itself.
+    assert len(calls) == 3
+    assert calls[1].custom_metadata[CONFIRMATION_CLAIM_KEY] == [
         MOCK_FUNCTION_CALL_ID_2
     ]
+    assert calls[2] == expected_event
 
 
 @pytest.mark.asyncio
@@ -2667,6 +2701,295 @@ async def test_legacy_release_without_attempt_cancels_claim():
 
 
 @pytest.mark.asyncio
+async def test_all_completed_batch_with_failed_result_write_still_persists_result():
+  """An all-completed batch still recovers its kept result.
+
+  Both confirmed calls completed, so no call failed — but the runner
+  could not store the kept result. Recovery must run even with no
+  failed siblings: otherwise the approval stays consumed with no
+  durable response.
+  """
+  agent, invocation_context = await _two_call_context()
+
+  kept_event = _function_response_event(
+      agent.name,
+      (MOCK_TOOL_NAME, MOCK_FUNCTION_CALL_ID, "kept"),
+      (MOCK_TOOL_2_NAME, MOCK_FUNCTION_CALL_ID_2, "kept-2"),
+  )
+  error = _error_with_kept_event(
+      ValueError("after-tool callback failed"), kept_event
+  )
+
+  with _mock_handle_function_calls() as mock_handle_function_call_list_async:
+    mock_handle_function_call_list_async.side_effect = error
+    yielded = await _abandoned_first_yield(invocation_context)
+    assert yielded is kept_event
+
+  stored_events = invocation_context.session.events
+  kept_responses = _stored_responses(
+      stored_events, MOCK_FUNCTION_CALL_ID, MOCK_FUNCTION_CALL_ID_2
+  )
+  assert len(kept_responses) == 2
+  assert not _stored_released_ids(stored_events)
+
+
+@pytest.mark.asyncio
+async def test_completed_yield_skipped_by_partial_replacement_is_persisted():
+  """A yielded kept result the runner skipped is persisted afterwards.
+
+  The yield completed, but the runner never stored the event — an
+  on_event replacement marked the response partial, so persistence was
+  skipped while the generator resumed. A resumed yield is not proof of
+  durability: the processor checks storage and persists the result
+  itself, and only then releases the failed sibling.
+  """
+  agent, invocation_context = await _two_call_context()
+
+  kept_event = _function_response_event(
+      agent.name, (MOCK_TOOL_NAME, MOCK_FUNCTION_CALL_ID, "kept")
+  )
+  error = _error_with_kept_event(ValueError("tool 2 failed"), kept_event)
+
+  with _mock_handle_function_calls() as mock_handle_function_call_list_async:
+    mock_handle_function_call_list_async.side_effect = error
+    agen = request_processor.run_async(invocation_context, LlmRequest())
+    yielded = await agen.__anext__()
+    assert yielded is kept_event
+    # The consumer takes the event but never stores it, as when the
+    # runner skips persistence for a partial replacement. Resuming the
+    # generator re-raises the tool error after the release logic runs.
+    with pytest.raises(ValueError, match="tool 2 failed"):
+      await agen.__anext__()
+
+  stored_events = invocation_context.session.events
+  kept_responses = _stored_responses(stored_events, MOCK_FUNCTION_CALL_ID)
+  assert len(kept_responses) == 1
+  assert kept_responses[0].response == {"result": "kept"}
+  assert _stored_released_ids(stored_events) == [MOCK_FUNCTION_CALL_ID_2]
+
+
+@pytest.mark.asyncio
+async def test_success_yield_skipped_by_partial_replacement_is_persisted():
+  """A yielded success result the runner skipped is persisted afterwards.
+
+  The success-path yield completed, but the runner never stored the
+  event. The processor must not take a resumed yield as proof of
+  durability: it checks storage and persists the result itself.
+  """
+  agent, invocation_context = await _two_call_context()
+
+  result_event = _function_response_event(
+      agent.name,
+      (MOCK_TOOL_NAME, MOCK_FUNCTION_CALL_ID, "done"),
+      (MOCK_TOOL_2_NAME, MOCK_FUNCTION_CALL_ID_2, "done-2"),
+  )
+
+  with _mock_handle_function_calls() as mock_handle_function_call_list_async:
+    mock_handle_function_call_list_async.return_value = result_event
+    agen = request_processor.run_async(invocation_context, LlmRequest())
+    yielded = await agen.__anext__()
+    assert yielded is result_event
+    # The consumer takes the event but never stores it, as when the
+    # runner skips persistence for a partial replacement.
+    with pytest.raises(StopAsyncIteration):
+      await agen.__anext__()
+
+  stored_events = invocation_context.session.events
+  kept_responses = _stored_responses(
+      stored_events, MOCK_FUNCTION_CALL_ID, MOCK_FUNCTION_CALL_ID_2
+  )
+  assert len(kept_responses) == 2
+
+
+@pytest.mark.asyncio
+async def test_claim_conflict_with_own_committed_claim_runs_tool():
+  """A stale flush after the claim committed does not drop the approval.
+
+  The claim's own write committed, but the flush reports a stale error
+  recorded from an earlier write chain. The reload must recognize this
+  attempt's own claim by its event id and attempt instead of treating
+  the confirmation as claimed by another request.
+  """
+  agent, invocation_context = await _two_call_context()
+  confirmations = _two_call_confirmations()
+  service = invocation_context.session_service
+  flush_calls = []
+
+  async def _flush_once(**kwargs):
+    flush_calls.append(1)
+    if len(flush_calls) == 1:
+      raise SessionPersistenceError("flush failed") from StaleSessionError(
+          "stale"
+      )
+
+  with patch.object(
+      service, "flush_session", AsyncMock(side_effect=_flush_once)
+  ):
+    owned = await _store_confirmation_claim(
+        invocation_context,
+        confirmations,
+        [MOCK_FUNCTION_CALL_ID, MOCK_FUNCTION_CALL_ID_2],
+    )
+
+  assert owned == [MOCK_FUNCTION_CALL_ID, MOCK_FUNCTION_CALL_ID_2]
+
+
+@pytest.mark.asyncio
+async def test_release_retry_notices_already_stored_release():
+  """A release whose first store committed is not stored twice.
+
+  The release's own write committed, but the flush reports a stale
+  error from an earlier write chain. The retry must notice the release
+  is already durable instead of appending it again.
+  """
+  agent, invocation_context = await _agent_context()
+  service = invocation_context.session_service
+  real_append = service.append_event
+  append_calls = []
+
+  async def _append_recording(session, event):
+    append_calls.append(event)
+    return await real_append(session, event)
+
+  flush_calls = []
+
+  async def _flush_once(**kwargs):
+    flush_calls.append(1)
+    if len(flush_calls) == 1:
+      raise SessionPersistenceError("flush failed") from StaleSessionError(
+          "stale"
+      )
+
+  with (
+      patch.object(
+          service, "append_event", AsyncMock(side_effect=_append_recording)
+      ),
+      patch.object(
+          service, "flush_session", AsyncMock(side_effect=_flush_once)
+      ),
+  ):
+    await _release_confirmation_claim(
+        invocation_context, [MOCK_FUNCTION_CALL_ID]
+    )
+
+  release_appends = [
+      event
+      for event in append_calls
+      if (event.custom_metadata or {}).get(CONFIRMATION_CLAIM_RELEASE_KEY)
+  ]
+  assert len(release_appends) == 1
+
+
+@pytest.mark.asyncio
+async def test_persist_result_event_accepts_already_stored_result():
+  """Recovery checks storage before attempting another write.
+
+  Cancellation interrupted a flush after the result committed, so the
+  result is already durable. Recovery must accept it instead of
+  re-submitting the same id, which a database rejects as a uniqueness
+  failure even though the response is stored.
+  """
+  agent, invocation_context = await _agent_context()
+  service = invocation_context.session_service
+  claim_event = _claim_event_for(
+      MOCK_FUNCTION_CALL_ID,
+      invocation_context.attempt_id,
+      invocation_context.invocation_id,
+  )
+  await service.append_event(invocation_context.session, claim_event)
+  result_event = _function_response_event(
+      agent.name, (MOCK_TOOL_NAME, MOCK_FUNCTION_CALL_ID, "done")
+  )
+  await service.append_event(invocation_context.session, result_event)
+  append_calls = []
+
+  async def _append_rejecting_duplicate(session, event):
+    append_calls.append(event)
+    raise SessionPersistenceError("duplicate key value")
+
+  with patch.object(
+      service,
+      "append_event",
+      AsyncMock(side_effect=_append_rejecting_duplicate),
+  ):
+    durable = await _persist_result_event(invocation_context, result_event)
+
+  assert durable is True
+  assert append_calls == []
+
+
+@pytest.mark.asyncio
+async def test_persist_result_event_refuses_when_claim_is_gone():
+  """Recovery does not store a result for a claim this attempt lost.
+
+  The fresh session shows no claim owned by this attempt, so the result
+  is no longer ours to store: another attempt owns the call now, and
+  storing our copy would race its result.
+  """
+  agent, invocation_context = await _agent_context()
+  service = invocation_context.session_service
+  result_event = _function_response_event(
+      agent.name, (MOCK_TOOL_NAME, MOCK_FUNCTION_CALL_ID, "done")
+  )
+  append_calls = []
+
+  async def _append_recording(session, event):
+    append_calls.append(event)
+    return await service.append_event(session, event)
+
+  with patch.object(
+      service, "append_event", AsyncMock(side_effect=_append_recording)
+  ):
+    durable = await _persist_result_event(invocation_context, result_event)
+
+  assert durable is False
+  assert append_calls == []
+
+
+@pytest.mark.asyncio
+async def test_persist_result_event_refuses_when_claim_released_and_reclaimed():
+  """Recovery does not store a result for a call this attempt released.
+
+  This attempt claimed the call, released it when the tool failed, and
+  another attempt reclaimed it. The old claim alone does not prove this
+  attempt still owns the call: storing our result would race the new
+  owner's.
+  """
+  agent, invocation_context = await _agent_context()
+  service = invocation_context.session_service
+  for event in [
+      _claim_event_for(
+          MOCK_FUNCTION_CALL_ID,
+          invocation_context.attempt_id,
+          invocation_context.invocation_id,
+      ),
+      _release_event_for(MOCK_FUNCTION_CALL_ID, invocation_context.attempt_id),
+      _claim_event_for(
+          MOCK_FUNCTION_CALL_ID,
+          "attempt-other",
+          invocation_context.invocation_id,
+      ),
+  ]:
+    await service.append_event(invocation_context.session, event)
+  result_event = _function_response_event(
+      agent.name, (MOCK_TOOL_NAME, MOCK_FUNCTION_CALL_ID, "done")
+  )
+  append_calls = []
+
+  async def _append_recording(session, event):
+    append_calls.append(event)
+    return await service.append_event(session, event)
+
+  with patch.object(
+      service, "append_event", AsyncMock(side_effect=_append_recording)
+  ):
+    durable = await _persist_result_event(invocation_context, result_event)
+
+  assert durable is False
+  assert append_calls == []
+
+
+@pytest.mark.asyncio
 async def test_started_long_running_call_is_not_released_when_sibling_fails():
   """A started long-running call keeps its claim when a sibling fails.
 
@@ -2732,3 +3055,33 @@ async def test_child_cancelled_batch_recovers_kept_result():
 
 
 @pytest.mark.asyncio
+async def test_confirmed_batch_clears_read_baseline():
+  """A confirmed batch drops its read baseline when it finishes.
+
+  The baseline belongs to the batch alone: a later event's rebase must
+  compare against its own read, not this batch's. Without the clear, a
+  later stale write in the same invocation would be rebased against the
+  old snapshot and lose this invocation's own durable movement.
+  """
+  agent, invocation_context = await _two_call_context()
+  invocation_context.session.state["x"] = 0
+  success_event = _function_response_event(
+      agent.name,
+      (MOCK_TOOL_NAME, MOCK_FUNCTION_CALL_ID, "done"),
+      (MOCK_TOOL_2_NAME, MOCK_FUNCTION_CALL_ID_2, "done-2"),
+  )
+  seen_baselines = []
+
+  async def _handle(invocation_context, *args, **kwargs):
+    seen_baselines.append(
+        get_confirmation_read_baseline(invocation_context.session)
+    )
+    return success_event
+
+  with _mock_handle_function_calls() as mock_handle_function_call_list_async:
+    mock_handle_function_call_list_async.side_effect = _handle
+    events = await _run_processor(invocation_context)
+
+  assert seen_baselines == [{"x": 0}]
+  assert len(events) == 1
+  assert get_confirmation_read_baseline(invocation_context.session) is None

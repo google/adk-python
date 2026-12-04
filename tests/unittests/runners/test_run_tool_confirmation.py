@@ -32,8 +32,11 @@ from google.adk.apps.app import ResumabilityConfig
 from google.adk.auth.auth_credential import AuthCredential
 from google.adk.auth.auth_credential import AuthCredentialTypes
 from google.adk.auth.auth_tool import AuthConfig
+from google.adk.errors._session_persistence_error import SessionPersistenceError
 from google.adk.errors._stale_session_error import StaleSessionError
 from google.adk.events._internal_metadata import CONFIRMATION_CLAIM_KEY
+from google.adk.events.event import Event
+from google.adk.events.event_actions import EventActions
 from google.adk.events.ui_widget import UiWidget
 from google.adk.flows.llm_flows.functions import REQUEST_CONFIRMATION_FUNCTION_CALL_NAME
 from google.adk.models import BaseLlm
@@ -1413,66 +1416,23 @@ class TestHITLConfirmationReplay:
       await asyncio.sleep(0.5)
       return {"deleted": item_id}
 
-    class _ScriptedLlm(BaseLlm):
-      """Calls delete_item, then answers with text."""
-
-      model: str = "scripted"
-
-      async def generate_content_async(self, llm_request, stream=False):
-        answered = any(
-            part.function_response
-            and part.function_response.name == "delete_item"
-            for content in llm_request.contents
-            for part in content.parts or []
-        )
-        if answered:
-          part = Part(text="done")
-        else:
-          part = Part(
-              function_call=FunctionCall(
-                  name="delete_item", args={"item_id": "item-3"}
-              )
-          )
-        yield LlmResponse(content=Content(role="model", parts=[part]))
-
-    def _make_runner() -> Runner:
-      tool = FunctionTool(delete_item, require_confirmation=True)
-      agent = LlmAgent(name="agent", model=_ScriptedLlm(), tools=[tool])
-      service = DatabaseSessionService(db_url=db_url)
-      return Runner(app_name="app", agent=agent, session_service=service)
-
-    runner_a, runner_b = _make_runner(), _make_runner()
+    tool = FunctionTool(delete_item, require_confirmation=True)
+    model = _ScriptedLlm(
+        calls=[FunctionCall(name="delete_item", args={"item_id": "item-3"})],
+        wait_for="delete_item",
+    )
+    runner_a = _make_runner([tool], model, db_url=db_url)
+    runner_b = _make_runner([tool], model, db_url=db_url)
     session = await runner_a.session_service.create_session(
         app_name="app", user_id="u"
     )
 
-    async def _send(runner: Runner, part: Part) -> list:
-      message = Content(role="user", parts=[part])
-      return [
-          event
-          async for event in runner.run_async(
-              user_id="u", session_id=session.id, new_message=message
-          )
-      ]
-
-    events = await _send(runner_a, Part(text="delete item-3"))
-    confirmation_fc_id = next(
-        call.id
-        for event in events
-        for call in event.get_function_calls()
-        if call.name == REQUEST_CONFIRMATION_FUNCTION_CALL_NAME
-    )
-    confirmation = Part(
-        function_response=FunctionResponse(
-            id=confirmation_fc_id,
-            name=REQUEST_CONFIRMATION_FUNCTION_CALL_NAME,
-            response={"confirmed": True},
-        )
-    )
-    turn_a = asyncio.create_task(_send(runner_a, confirmation))
+    events = await _send(runner_a, session.id, Part(text="delete item-3"))
+    confirmation = _confirmation_part(_confirmation_fc_id(events))
+    turn_a = asyncio.create_task(_send(runner_a, session.id, confirmation))
     await tool_started.wait()
     # The same confirmation reaches replica B while A's tool runs.
-    turn_b = asyncio.create_task(_send(runner_b, confirmation))
+    turn_b = asyncio.create_task(_send(runner_b, session.id, confirmation))
     await asyncio.gather(turn_a, turn_b)
 
     assert tool_calls == ["item-3"]
@@ -1490,7 +1450,168 @@ class TestHITLConfirmationReplay:
     assert tool_results[0].response == {"deleted": "item-3"}
 
   @pytest.mark.asyncio
-  async def test_buffered_stale_claim_retry_stores_tool_result(self, tmp_path):
+  async def test_overlapping_confirmation_with_state_write_keeps_result_and_state(
+      self, tmp_path
+  ):
+    """A state-writing tool keeps its result and non-conflicting state.
+
+    The tool writes `deleted_count` and `shared` while a concurrent writer
+    changes `shared`. The result is stored, `deleted_count` survives, and
+    `shared` keeps the concurrent writer's value instead of the stale one.
+    """
+    db_url = f"sqlite+aiosqlite:///{tmp_path}/repro.db"
+    tool_calls = []
+    tool_started = asyncio.Event()
+
+    async def delete_item(item_id: str, tool_context: ToolContext) -> dict:
+      tool_calls.append(item_id)
+      tool_context.state["deleted_count"] = len(tool_calls)
+      tool_context.state["shared"] = 5
+      tool_started.set()
+      await asyncio.sleep(0.5)
+      return {"deleted": item_id}
+
+    tool = FunctionTool(delete_item, require_confirmation=True)
+    model = _ScriptedLlm(
+        calls=[FunctionCall(name="delete_item", args={"item_id": "item-3"})],
+        wait_for="delete_item",
+    )
+    runner_a = _make_runner([tool], model, db_url=db_url)
+    runner_b = _make_runner([tool], model, db_url=db_url)
+    session = await runner_a.session_service.create_session(
+        app_name="app", user_id="u"
+    )
+    # Seed the shared key the tool and the concurrent writer both change.
+    await runner_a.session_service.append_event(
+        session,
+        Event(
+            author="agent",
+            content=Content(parts=[Part(text="seed")]),
+            actions=EventActions(state_delta={"shared": 0}),
+        ),
+    )
+
+    events = await _send(runner_a, session.id, Part(text="delete item-3"))
+    confirmation = _confirmation_part(_confirmation_fc_id(events))
+    turn_a = asyncio.create_task(_send(runner_a, session.id, confirmation))
+    await tool_started.wait()
+    # A concurrent writer changes `shared` while A's tool runs.
+    concurrent_session = await runner_b.session_service.get_session(
+        app_name="app", user_id="u", session_id=session.id
+    )
+    await runner_b.session_service.append_event(
+        concurrent_session,
+        Event(
+            author="agent",
+            content=Content(parts=[Part(text="concurrent")]),
+            actions=EventActions(state_delta={"shared": 99}),
+        ),
+    )
+    # The same confirmation reaches replica B while A's tool runs.
+    turn_b = asyncio.create_task(_send(runner_b, session.id, confirmation))
+    await asyncio.gather(turn_a, turn_b)
+
+    assert tool_calls == ["item-3"]
+    stored_session = await runner_a.session_service.get_session(
+        app_name="app", user_id="u", session_id=session.id
+    )
+    tool_results = [
+        function_response
+        for event in stored_session.events
+        for function_response in event.get_function_responses()
+        if function_response.name == "delete_item"
+        and (function_response.response or {}).get("deleted") is not None
+    ]
+    assert len(tool_results) == 1
+    assert tool_results[0].response == {"deleted": "item-3"}
+    assert stored_session.state["deleted_count"] == 1
+    assert stored_session.state["shared"] == 99
+
+  @pytest.mark.asyncio
+  async def test_state_write_survives_concurrent_event_sorting_before_boundary(
+      self, tmp_path
+  ):
+    """A concurrent write sorting before the boundary does not get lost.
+
+    Stored history is ordered by timestamp, so a concurrent event whose
+    timestamp predates the snapshot's newest event sorts before the
+    rebase boundary, where the position check cannot see it. The durable
+    before-and-after state still shows `shared` moved, so the tool's
+    stale write to it is dropped while its other write survives.
+    """
+    db_url = f"sqlite+aiosqlite:///{tmp_path}/repro.db"
+    tool_calls = []
+    tool_started = asyncio.Event()
+
+    async def delete_item(item_id: str, tool_context: ToolContext) -> dict:
+      tool_calls.append(item_id)
+      tool_context.state["deleted_count"] = len(tool_calls)
+      tool_context.state["shared"] = 5
+      tool_started.set()
+      await asyncio.sleep(0.5)
+      return {"deleted": item_id}
+
+    tool = FunctionTool(delete_item, require_confirmation=True)
+    model = _ScriptedLlm(
+        calls=[FunctionCall(name="delete_item", args={"item_id": "item-3"})],
+        wait_for="delete_item",
+    )
+    runner_a = _make_runner([tool], model, db_url=db_url)
+    runner_b = _make_runner([tool], model, db_url=db_url)
+    session = await runner_a.session_service.create_session(
+        app_name="app", user_id="u"
+    )
+    # Seed the shared key the tool and the concurrent writer both change.
+    await runner_a.session_service.append_event(
+        session,
+        Event(
+            author="agent",
+            content=Content(parts=[Part(text="seed")]),
+            actions=EventActions(state_delta={"shared": 0}),
+        ),
+    )
+
+    events = await _send(runner_a, session.id, Part(text="delete item-3"))
+    confirmation = _confirmation_part(_confirmation_fc_id(events))
+    turn_a = asyncio.create_task(_send(runner_a, session.id, confirmation))
+    await tool_started.wait()
+    # A concurrent writer changes `shared` while A's tool runs, with an
+    # event timestamp older than the snapshot's newest event, so it sorts
+    # before the rebase boundary in the reloaded history.
+    concurrent_session = await runner_b.session_service.get_session(
+        app_name="app", user_id="u", session_id=session.id
+    )
+    await runner_b.session_service.append_event(
+        concurrent_session,
+        Event(
+            author="agent",
+            content=Content(parts=[Part(text="concurrent")]),
+            actions=EventActions(state_delta={"shared": 99}),
+            timestamp=1.0,
+        ),
+    )
+    # The same confirmation reaches replica B while A's tool runs.
+    turn_b = asyncio.create_task(_send(runner_b, session.id, confirmation))
+    await asyncio.gather(turn_a, turn_b)
+
+    assert tool_calls == ["item-3"]
+    stored_session = await runner_a.session_service.get_session(
+        app_name="app", user_id="u", session_id=session.id
+    )
+    tool_results = [
+        function_response
+        for event in stored_session.events
+        for function_response in event.get_function_responses()
+        if function_response.name == "delete_item"
+        and (function_response.response or {}).get("deleted") is not None
+    ]
+    assert len(tool_results) == 1
+    assert tool_results[0].response == {"deleted": "item-3"}
+    assert stored_session.state["deleted_count"] == 1
+    assert stored_session.state["shared"] == 99
+
+  @pytest.mark.asyncio
+  async def test_buffered_stale_claim_still_stores_tool_result(self, tmp_path):
     """A stale buffered claim still stores the tool result and finishes.
 
     The claim's buffered persist fails stale, so the processor reloads
@@ -1511,58 +1632,16 @@ class TestHITLConfirmationReplay:
       await asyncio.sleep(0.5)
       return {"deleted": item_id}
 
-    class _ScriptedLlm(BaseLlm):
-      """Calls delete_item, then answers with text."""
-
-      model: str = "scripted"
-
-      async def generate_content_async(self, llm_request, stream=False):
-        answered = any(
-            part.function_response
-            and part.function_response.name == "delete_item"
-            for content in llm_request.contents
-            for part in content.parts or []
-        )
-        if answered:
-          part = Part(text="done")
-        else:
-          part = Part(
-              function_call=FunctionCall(
-                  name="delete_item", args={"item_id": "item-3"}
-              )
-          )
-        yield LlmResponse(content=Content(role="model", parts=[part]))
-
     tool = FunctionTool(delete_item, require_confirmation=True)
-    agent = LlmAgent(name="agent", model=_ScriptedLlm(), tools=[tool])
-    runner = Runner(
-        app_name="app", agent=agent, session_service=session_service
+    model = _ScriptedLlm(
+        calls=[FunctionCall(name="delete_item", args={"item_id": "item-3"})],
+        wait_for="delete_item",
     )
+    runner = _make_runner([tool], model, session_service=session_service)
     session = await session_service.create_session(app_name="app", user_id="u")
 
-    async def _send(part: Part) -> list:
-      message = Content(role="user", parts=[part])
-      return [
-          event
-          async for event in runner.run_async(
-              user_id="u", session_id=session.id, new_message=message
-          )
-      ]
-
-    events = await _send(Part(text="delete item-3"))
-    confirmation_fc_id = next(
-        call.id
-        for event in events
-        for call in event.get_function_calls()
-        if call.name == REQUEST_CONFIRMATION_FUNCTION_CALL_NAME
-    )
-    confirmation = Part(
-        function_response=FunctionResponse(
-            id=confirmation_fc_id,
-            name=REQUEST_CONFIRMATION_FUNCTION_CALL_NAME,
-            response={"confirmed": True},
-        )
-    )
+    events = await _send(runner, session.id, Part(text="delete item-3"))
+    confirmation = _confirmation_part(_confirmation_fc_id(events))
 
     # The claim's persist hits a stale conflict in storage once, as after
     # another writer advanced the session.
@@ -1579,7 +1658,7 @@ class TestHITLConfirmationReplay:
       return await real_append(session, event)
 
     with mock.patch.object(delegate, "append_event", side_effect=_append_once):
-      events = await _send(confirmation)
+      events = await _send(runner, session.id, confirmation)
 
     assert claim_failed
     assert tool_calls == ["item-3"]
@@ -1771,3 +1850,313 @@ class TestHITLConfirmationReplay:
     assert not events
 
   @pytest.mark.asyncio
+  async def test_overlapping_confirmation_with_truncated_load_keeps_older_write(
+      self, tmp_path
+  ):
+    """A truncated approval load must not suppress an older tool write.
+
+    The approval turn loads only the recent events, so the older event
+    that wrote `shared_key` is missing from the stale snapshot. When the
+    result append goes stale against a concurrent writer, the rebase
+    must keep the tool's write to the older key and drop only the key
+    the concurrent writer changed. The yielded result carries the same
+    delta storage kept.
+    """
+    db_url = f"sqlite+aiosqlite:///{tmp_path}/repro.db"
+    tool_started = asyncio.Event()
+
+    async def delete_item(item_id: str, tool_context: ToolContext) -> dict:
+      tool_context.state["shared_key"] = "tool"
+      tool_context.state["fresh_key"] = 1
+      tool_started.set()
+      await asyncio.sleep(0.5)
+      return {"deleted": item_id}
+
+    tool = FunctionTool(delete_item, require_confirmation=True)
+    model = _ScriptedLlm(
+        calls=[FunctionCall(name="delete_item", args={"item_id": "item-3"})],
+        wait_for="delete_item",
+    )
+    runner_a = _make_runner([tool], model, db_url=db_url)
+    runner_b = _make_runner([tool], model, db_url=db_url)
+    service = runner_a.session_service
+    session = await service.create_session(app_name="app", user_id="u")
+    await service.append_event(
+        session,
+        Event(
+            author="agent",
+            content=Content(parts=[Part(text="old")]),
+            actions=EventActions(state_delta={"shared_key": "old"}),
+        ),
+    )
+    for index in range(4):
+      await service.append_event(
+          session,
+          Event(
+              author="user",
+              content=Content(parts=[Part(text=f"filler {index}")]),
+          ),
+      )
+
+    events = await _send(runner_a, session.id, Part(text="delete item-3"))
+    confirmation = _confirmation_part(_confirmation_fc_id(events))
+    stored = await service.get_session(
+        app_name="app", user_id="u", session_id=session.id
+    )
+    truncated = RunConfig(
+        get_session_config=GetSessionConfig(
+            num_recent_events=len(stored.events) - 1
+        )
+    )
+    turn_a = asyncio.create_task(
+        _send(runner_a, session.id, confirmation, run_config=truncated)
+    )
+    await tool_started.wait()
+    concurrent_session = await service.get_session(
+        app_name="app", user_id="u", session_id=session.id
+    )
+    await service.append_event(
+        concurrent_session,
+        Event(
+            author="user",
+            content=Content(parts=[Part(text="concurrent")]),
+            actions=EventActions(state_delta={"other_key": 99}),
+        ),
+    )
+    turn_b = asyncio.create_task(_send(runner_b, session.id, confirmation))
+    results = await asyncio.gather(turn_a, turn_b)
+
+    yielded_results = [
+        event
+        for event in results[0]
+        for function_response in event.get_function_responses()
+        if function_response.name == "delete_item"
+        and (function_response.response or {}).get("deleted") is not None
+    ]
+    assert len(yielded_results) == 1
+    assert (yielded_results[0].actions.state_delta or {}) == {
+        "shared_key": "tool",
+        "fresh_key": 1,
+    }
+    stored_session = await service.get_session(
+        app_name="app", user_id="u", session_id=session.id
+    )
+    assert stored_session.state["shared_key"] == "tool"
+    assert stored_session.state["fresh_key"] == 1
+    assert stored_session.state["other_key"] == 99
+    stored_results = [
+        event
+        for event in stored_session.events
+        for function_response in event.get_function_responses()
+        if function_response.name == "delete_item"
+        and (function_response.response or {}).get("deleted") is not None
+    ]
+    assert len(stored_results) == 1
+    assert stored_results[0].actions.state_delta == (
+        yielded_results[0].actions.state_delta or {}
+    )
+
+  @pytest.mark.asyncio
+  async def test_buffered_confirmation_result_becomes_durable_after_concurrent_writer(
+      self, tmp_path
+  ):
+    """A buffered confirmed result becomes durable despite a stale flush.
+
+    A second replica's duplicate approval advances storage while the
+    first replica's tool runs, so the buffered result write goes stale
+    and is only discovered at flush time. The result must be re-appended
+    after a reload and verified durable before it is yielded.
+    """
+    db_url = f"sqlite+aiosqlite:///{tmp_path}/buffered-repro.db"
+    delegate = DatabaseSessionService(db_url=db_url)
+    buffered = BufferedSessionService(delegate)
+    tool_calls = []
+    tool_started = asyncio.Event()
+
+    async def delete_item(item_id: str) -> dict:
+      tool_calls.append(item_id)
+      tool_started.set()
+      await asyncio.sleep(0.5)
+      return {"deleted": item_id}
+
+    tool = FunctionTool(delete_item, require_confirmation=True)
+    model = _ScriptedLlm(
+        calls=[FunctionCall(name="delete_item", args={"item_id": "item-3"})],
+        wait_for="delete_item",
+    )
+    runner_a = _make_runner([tool], model, session_service=buffered)
+    runner_b = _make_runner([tool], model, session_service=delegate)
+    session = await buffered.create_session(app_name="app", user_id="u")
+
+    events = await _send(runner_a, session.id, Part(text="delete item-3"))
+    confirmation = _confirmation_part(_confirmation_fc_id(events))
+    turn_a = asyncio.create_task(_send(runner_a, session.id, confirmation))
+    await tool_started.wait()
+    turn_b = asyncio.create_task(_send(runner_b, session.id, confirmation))
+    results = await asyncio.gather(turn_a, turn_b)
+
+    assert tool_calls == ["item-3"]
+    assert any(
+        function_response.name == "delete_item"
+        and (function_response.response or {}).get("deleted") == "item-3"
+        for event in results[0]
+        for function_response in event.get_function_responses()
+    )
+    stored_session = await delegate.get_session(
+        app_name="app", user_id="u", session_id=session.id
+    )
+    tool_results = [
+        function_response
+        for event in stored_session.events
+        for function_response in event.get_function_responses()
+        if function_response.name == "delete_item"
+        and (function_response.response or {}).get("deleted") is not None
+    ]
+    assert len(tool_results) == 1
+    assert tool_results[0].response == {"deleted": "item-3"}
+    await buffered.aclose()
+
+  @pytest.mark.asyncio
+  async def test_buffered_result_write_failure_recovers_through_generator_unwind(
+      self, tmp_path
+  ):
+    """A buffered result write that fails twice still becomes durable.
+
+    Two confirmed tools run in one batch; the first completes and the
+    second raises. The completed result's buffered write fails stale on
+    both flush attempts, so the error unwinds the confirmation generator.
+    Recovery stores the result directly and releases only the failed
+    call: the result and its state delta are durable, and a retried
+    approval runs only the failed tool again. The failed turn itself
+    raises the buffered write failure, not the tool error.
+    """
+    from google.adk.events._internal_metadata import CONFIRMATION_CLAIM_RELEASE_KEY
+    from google.adk.events._internal_metadata import CONFIRMATION_RESULT_KEY
+
+    db_url = f"sqlite+aiosqlite:///{tmp_path}/buffered-repro.db"
+    delegate = DatabaseSessionService(db_url=db_url)
+    buffered = BufferedSessionService(delegate)
+    tool_calls = []
+
+    async def delete_item(item_id: str, tool_context: ToolContext) -> dict:
+      tool_calls.append(("delete_item", item_id))
+      tool_context.state["deleted_count"] = len(tool_calls)
+      return {"deleted": item_id}
+
+    async def fail_item(item_id: str) -> dict:
+      tool_calls.append(("fail_item", item_id))
+      await asyncio.sleep(0.1)
+      raise RuntimeError("boom")
+
+    tools = [
+        FunctionTool(delete_item, require_confirmation=True),
+        FunctionTool(fail_item, require_confirmation=True),
+    ]
+    model = _ScriptedLlm(
+        calls=[
+            FunctionCall(name="delete_item", args={"item_id": "item-3"}),
+            FunctionCall(name="fail_item", args={"item_id": "item-9"}),
+        ]
+    )
+    runner = _make_runner(tools, model, session_service=buffered)
+    session = await buffered.create_session(app_name="app", user_id="u")
+
+    events, _ = await _send_collect(
+        runner,
+        session.id,
+        Content(role="user", parts=[Part(text="delete items")]),
+    )
+    confirmation_ids = [
+        call.id
+        for event in events
+        for call in event.get_function_calls()
+        if call.name == REQUEST_CONFIRMATION_FUNCTION_CALL_NAME
+    ]
+    assert len(confirmation_ids) == 2
+    confirmation = Content(
+        role="user",
+        parts=[
+            _confirmation_part(confirmation_id)
+            for confirmation_id in confirmation_ids
+        ],
+    )
+
+    # The completed result's buffered write fails stale on the first two
+    # delegate attempts (both runner flushes), then succeeds, so the
+    # generator unwinds into recovery instead of the runner's retry.
+    real_append = delegate.append_event
+    result_write_attempts = []
+
+    async def _append_failing_result_twice(session, event):
+      # Only the marked kept result counts: the turn-1 placeholder
+      # responses carry the same tool names but no marker, and failing
+      # one of those would poison the whole session before the tools run.
+      if (event.custom_metadata or {}).get(CONFIRMATION_RESULT_KEY) and any(
+          response.name == "delete_item"
+          for response in event.get_function_responses()
+      ):
+        result_write_attempts.append(event)
+        if len(result_write_attempts) <= 2:
+          raise StaleSessionError("injected database conflict")
+      return await real_append(session, event)
+
+    with mock.patch.object(
+        delegate, "append_event", side_effect=_append_failing_result_twice
+    ):
+      events, error = await _send_collect(runner, session.id, confirmation)
+
+    # The buffered write failure is the failed turn's error; recovery
+    # stored the result and released only the failed call anyway.
+    assert isinstance(error, SessionPersistenceError)
+    assert tool_calls == [
+        ("delete_item", "item-3"),
+        ("fail_item", "item-9"),
+    ]
+    # Flush without closing: the retried approval below still runs
+    # through this service, and a closed service would fail it before
+    # the tools run.
+    await buffered.flush_session(
+        app_name="app", user_id="u", session_id=session.id
+    )
+    stored_session = await delegate.get_session(
+        app_name="app", user_id="u", session_id=session.id
+    )
+    delete_results = [
+        function_response
+        for event in stored_session.events
+        for function_response in event.get_function_responses()
+        if function_response.name == "delete_item"
+        and (function_response.response or {}).get("deleted") is not None
+    ]
+    assert len(delete_results) == 1
+    assert delete_results[0].response == {"deleted": "item-3"}
+    assert stored_session.state["deleted_count"] == 1
+    released_ids = [
+        fc_id
+        for event in stored_session.events
+        for fc_id in (event.custom_metadata or {}).get(
+            CONFIRMATION_CLAIM_RELEASE_KEY, []
+        )
+    ]
+    assert len(released_ids) == 1
+
+    # The retried approval runs only the failed tool again.
+    _, error = await _send_collect(runner, session.id, confirmation)
+    assert isinstance(error, RuntimeError)
+    assert tool_calls == [
+        ("delete_item", "item-3"),
+        ("fail_item", "item-9"),
+        ("fail_item", "item-9"),
+    ]
+    await buffered.aclose()
+    stored_session = await delegate.get_session(
+        app_name="app", user_id="u", session_id=session.id
+    )
+    delete_results = [
+        function_response
+        for event in stored_session.events
+        for function_response in event.get_function_responses()
+        if function_response.name == "delete_item"
+        and (function_response.response or {}).get("deleted") is not None
+    ]
+    assert len(delete_results) == 1
