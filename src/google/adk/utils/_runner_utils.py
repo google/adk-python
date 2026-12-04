@@ -124,6 +124,30 @@ async def _notify_run_error(
     )
 
 
+@contextlib.asynccontextmanager
+async def notify_run_error_on_exception(
+    invocation_context: InvocationContext,
+) -> AsyncIterator[None]:
+  """Runs on_run_error_callback for an `Exception` raised in the block.
+
+  For runner setup steps outside `_run_invocation_lifecycle`; the exception
+  is re-raised unchanged.
+
+  Args:
+    invocation_context: Context whose plugin manager is notified.
+
+  Yields:
+    Control to the wrapped block.
+  """
+  try:
+    yield
+  except Exception as e:
+    await _notify_run_error(
+        invocation_context.plugin_manager, invocation_context, e
+    )
+    raise
+
+
 def _guarded_call_ids(invocation_context: InvocationContext) -> frozenset[str]:
   """Returns the ids of the calls an open interrupt still waits on.
 
