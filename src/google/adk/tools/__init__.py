@@ -41,6 +41,8 @@ if TYPE_CHECKING:
   from .model_consult import ModelConsultContextConfig
   from .model_consult import ModelConsultTool
   from .preload_memory_tool import preload_memory_tool as preload_memory
+  from .subagent_toolset import SubagentTaskSpec
+  from .subagent_toolset import SubagentToolset
   from .tool_context import ToolContext
   from .transfer_to_agent_tool import transfer_to_agent
   from .transfer_to_agent_tool import TransferToAgentTool
@@ -95,6 +97,8 @@ _LAZY_MAPPING = {
     'preload_memory': ('.preload_memory_tool', 'preload_memory_tool'),
     'request_input': ('._request_input_tool', 'request_input'),
     'RemoteMcpServer': ('._remote_mcp_server', 'RemoteMcpServer'),
+    'SubagentTaskSpec': ('.subagent_toolset', 'SubagentTaskSpec'),
+    'SubagentToolset': ('.subagent_toolset', 'SubagentToolset'),
     'ToolContext': ('.tool_context', 'ToolContext'),
     'transfer_to_agent': ('.transfer_to_agent_tool', 'transfer_to_agent'),
     'TransferToAgentTool': (
