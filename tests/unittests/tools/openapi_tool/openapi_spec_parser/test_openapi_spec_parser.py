@@ -179,6 +179,70 @@ def test_parse_spec_with_reference(openapi_spec_generator):
   assert op.return_value.type_value.__origin__ is dict
 
 
+def test_parse_spec_with_escaped_and_indexed_json_pointer_reference(
+    openapi_spec_generator,
+):
+  """A $ref into `paths` escapes "/" as "~1" and indexes arrays (RFC 6901)."""
+  openapi_spec = {
+      "openapi": "3.1.0",
+      "info": {"title": "API with pointer refs", "version": "1.0.0"},
+      "paths": {
+          "/pets/{petId}": {
+              "get": {
+                  "operationId": "getPet",
+                  "parameters": [{
+                      "name": "petId",
+                      "in": "path",
+                      "required": True,
+                      "schema": {"type": "string"},
+                  }],
+                  "responses": {"200": {"description": "OK"}},
+              },
+              "delete": {
+                  "operationId": "deletePet",
+                  "parameters": [
+                      {"$ref": "#/paths/~1pets~1%7BpetId%7D/get/parameters/0"}
+                  ],
+                  "responses": {"204": {"description": "Deleted"}},
+              },
+          }
+      },
+  }
+
+  parsed_operations = openapi_spec_generator.parse(openapi_spec)
+  delete_op = next(op for op in parsed_operations if op.name == "delete_pet")
+
+  assert [
+      (p.original_name, p.param_location) for p in delete_op.parameters
+  ] == [("petId", "path")]
+
+
+@pytest.mark.parametrize(
+    "schema_name, ref",
+    [
+        ("a~b", "#/components/schemas/a~0b"),
+        ("My%20Schema", "#/components/schemas/My%20Schema"),
+        ("a~1b", "#/components/schemas/a~1b"),
+    ],
+)
+def test_resolve_references_escaped_and_verbatim_keys(
+    openapi_spec_generator, schema_name, ref
+):
+  """Escaped refs resolve, and refs that use a key verbatim still resolve."""
+  openapi_spec = {
+      "components": {
+          "schemas": {
+              schema_name: {"type": "string"},
+              "Holder": {"$ref": ref},
+          }
+      }
+  }
+
+  resolved = openapi_spec_generator._resolve_references(openapi_spec)
+
+  assert resolved["components"]["schemas"]["Holder"] == {"type": "string"}
+
+
 def test_parse_spec_with_circular_reference(openapi_spec_generator):
   """Test correct handling of circular $ref (important!)."""
   openapi_spec = {

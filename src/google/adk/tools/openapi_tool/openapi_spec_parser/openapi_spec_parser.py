@@ -23,6 +23,7 @@ from pydantic import BaseModel
 
 from ....auth.auth_credential import AuthCredential
 from ....auth.auth_schemes import AuthScheme
+from ..._gemini_schema_util import _resolve_json_pointer
 from ..._gemini_schema_util import _to_snake_case
 from ..common.common import ApiParameter
 from .operation_parser import _required_scheme_name
@@ -275,16 +276,20 @@ class OpenApiSpecParser:
 
     def resolve_ref(ref_string: str, current_doc: dict[str, Any]) -> object:
       """Resolves a single $ref string."""
-      parts = ref_string.split("/")
-      if parts[0] != "#":
+      if ref_string.split("/")[0] != "#":
         raise ValueError(f"External references not supported: {ref_string}")
-
+      # A JSON Pointer escapes "/" and "~" in keys as "~1" and "~0" (RFC 6901),
+      # as in a ref into `paths`, and indexes arrays by position.
+      resolved = _resolve_json_pointer(ref_string, current_doc)
+      if resolved is not None:
+        return resolved
+      # Some specs use keys verbatim in refs without escaping them (e.g. a
+      # schema named "My%20Schema"), so fall back to an unescaped lookup.
       current = current_doc
-      for part in parts[1:]:
-        if part in current:
-          current = current[part]
-        else:
-          return None  # Reference not found
+      for part in ref_string.split("/")[1:]:
+        if not isinstance(current, dict) or part not in current:
+          return None
+        current = current[part]
       return current
 
     def recursive_resolve(
