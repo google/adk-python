@@ -371,6 +371,7 @@ class MockAsyncClient:
     """Initializes MockClient."""
     self.session_dict: dict[str, Any] = {}
     self.event_dict: dict[str, tuple[list[Any], str | None]] = {}
+    self.aclose = mock.AsyncMock()
     self.sessions = mock.AsyncMock()
     self.sessions.get.side_effect = self._get_session
     self.sessions.list.side_effect = self._list_sessions
@@ -2036,6 +2037,43 @@ def test_get_api_client_builds_a_separate_client_per_event_loop():
     asyncio.run(session_service.create_session(app_name='123', user_id='user'))
 
   assert mock_client_constructor.call_count == 2
+
+
+def test_cached_client_closes_on_its_own_loop():
+  service = mock_vertex_ai_session_service()
+  opened_on = []
+  closed_on = []
+
+  async def record_close():
+    await asyncio.sleep(0)
+    closed_on.append(asyncio.get_running_loop())
+
+  def build_client():
+    opened_on.append(asyncio.get_running_loop())
+    client = MockAsyncClient()
+    client.aclose.side_effect = record_close
+    return client
+
+  async def list_twice():
+    await service.list_sessions(app_name='123', user_id='user')
+    await service.list_sessions(app_name='123', user_id='user')
+    assert asyncio.get_running_loop() not in closed_on
+
+  with mock.patch.object(
+      service, '_build_api_client', side_effect=build_client
+  ):
+    for loop_count in (1, 2):
+      asyncio.run(list_twice())
+      assert len(opened_on) == loop_count
+      assert closed_on == opened_on
+
+
+def test_get_api_client_override_keeps_ownership_of_client():
+  service = mock_vertex_ai_session_service()
+  client = MockAsyncClient()
+  with mock.patch.object(service, '_get_api_client', return_value=client):
+    asyncio.run(service.list_sessions(app_name='123', user_id='user'))
+  client.aclose.assert_not_awaited()
 
 
 @pytest.mark.asyncio

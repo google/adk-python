@@ -30,6 +30,7 @@ from google.adk.models.apigee_llm import CompletionsHTTPClient
 from google.adk.models.llm_request import LlmRequest
 from google.adk.models.llm_response import LlmResponse
 from google.auth.credentials import Credentials
+from google.genai import Client
 from google.genai import types
 from google.genai.types import Content
 from google.genai.types import Part
@@ -1189,6 +1190,55 @@ async def test_api_client_omits_credentials_when_not_provided(
 
   _, kwargs = mock_client_constructor.call_args
   assert 'credentials' not in kwargs
+
+
+def test_api_client_closes_owned_client_on_its_own_loop() -> None:
+  apigee_llm = ApigeeLlm(
+      model=APIGEE_GEMINI_MODEL_ID,
+      proxy_url=PROXY_URL,
+  )
+  opened_on = []
+  closed_on = []
+
+  async def record_close() -> None:
+    await asyncio.sleep(0)
+    closed_on.append(asyncio.get_running_loop())
+
+  def build_client(**_kwargs: Any) -> mock.Mock:
+    opened_on.append(asyncio.get_running_loop())
+    client = mock.Mock()
+    client.aio.aclose = AsyncMock(side_effect=record_close)
+    return client
+
+  async def read_twice() -> None:
+    first = apigee_llm.api_client
+    second = apigee_llm.api_client
+    assert first is second
+    assert asyncio.get_running_loop() not in closed_on
+
+  with mock.patch('google.genai.Client', side_effect=build_client):
+    for loop_count in (1, 2):
+      asyncio.run(read_twice())
+      assert len(opened_on) == loop_count
+      assert closed_on == opened_on
+
+
+def test_api_client_does_not_close_injected_client() -> None:
+  provided_client = Client(api_key='test-key')
+  apigee_llm = ApigeeLlm(
+      model=APIGEE_GEMINI_MODEL_ID,
+      client=provided_client,
+  )
+
+  async def read_once() -> Client:
+    return apigee_llm.api_client
+
+  with mock.patch.object(
+      provided_client.aio, 'aclose', new_callable=AsyncMock
+  ) as mock_aclose:
+    assert asyncio.run(read_once()) is provided_client
+
+  mock_aclose.assert_not_awaited()
 
 
 def test_parse_response_with_refusal() -> None:
