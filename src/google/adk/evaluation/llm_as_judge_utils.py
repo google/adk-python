@@ -23,7 +23,10 @@ from typing import Any
 from typing import TypeVar
 
 from google.genai import types as genai_types
+from pydantic import ValidationError
 
+from ..models.base_llm import BaseLlm
+from ..models.registry import LLMRegistry
 from ..utils.content_utils import extract_text_from_content
 from .app_details import AppDetails
 from .common import EvalBaseModel
@@ -32,10 +35,12 @@ from .eval_case import IntermediateData
 from .eval_case import IntermediateDataType
 from .eval_case import Invocation
 from .eval_case import InvocationEvents
+from .eval_metrics import BaseCriterion
 from .eval_metrics import RubricScore
 from .evaluator import EvalStatus
 
 _T = TypeVar("_T")
+_CriterionT = TypeVar("_CriterionT", bound=BaseCriterion)
 
 
 @enum.unique
@@ -124,6 +129,57 @@ def build_judge_request_config(
       genai_types.AutomaticFunctionCallingConfig(disable=True)
   )
   return config
+
+
+def resolve_judge_model(
+    judge_model: str | BaseLlm,
+    registry_cls: type[LLMRegistry] = LLMRegistry,
+) -> BaseLlm:
+  """Returns a BaseLlm instance for a judge_model option."""
+  if isinstance(judge_model, BaseLlm):
+    return judge_model
+  llm_registry = registry_cls()
+  llm_class = llm_registry.resolve(judge_model)
+  return llm_class(model=judge_model)
+
+
+def get_judge_model_name(judge_model: str | BaseLlm) -> str:
+  """Returns the model name string for a judge_model option."""
+  if isinstance(judge_model, BaseLlm):
+    return judge_model.model
+  return judge_model
+
+
+def validate_judge_criterion(
+    criterion: BaseCriterion | None,
+    criterion_type: type[_CriterionT],
+    metric_name: str,
+) -> _CriterionT:
+  """Validates a judge metric criterion while preserving BaseLlm instances."""
+  expected_criterion_type_error = ValueError(
+      f"`{metric_name}` metric expects a criterion of type `{criterion_type}`."
+  )
+  if criterion is None:
+    raise expected_criterion_type_error
+
+  if isinstance(criterion, criterion_type):
+    return criterion
+
+  try:
+    dumped = criterion.model_dump()
+    judge_options = getattr(criterion, "judge_model_options", None)
+    original_judge_model = (
+        judge_options.get("judge_model")
+        if isinstance(judge_options, dict)
+        else getattr(judge_options, "judge_model", None)
+    )
+    if isinstance(original_judge_model, BaseLlm) and isinstance(
+        dumped.get("judge_model_options"), dict
+    ):
+      dumped["judge_model_options"]["judge_model"] = original_judge_model
+    return criterion_type.model_validate(dumped)
+  except ValidationError as e:
+    raise expected_criterion_type_error from e
 
 
 def get_average_rubric_score(
