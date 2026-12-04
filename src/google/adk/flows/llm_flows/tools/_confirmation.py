@@ -47,12 +47,26 @@ from ....utils._function_call_names import REQUEST_CONFIRMATION_FUNCTION_CALL_NA
 from .._base_llm_processor import BaseLlmRequestProcessor
 from ..agent_transfer import _build_transfer_tool
 from ..agent_transfer import _get_transfer_targets
+from ._batch_executor import _current_task_cancelling
 from ._batch_executor import _function_response_ids
+from ._batch_executor import _pop_kept_function_response_event
+from ._batch_executor import _pop_started_function_call_ids
 
 if TYPE_CHECKING:
   from ....agents.llm_agent import LlmAgent
 
 logger = logging.getLogger("google_adk." + __name__)
+
+
+def _log_release_failure(session_id: str, error: BaseException) -> None:
+  """Logs that a confirmation claim could not be released."""
+  logger.warning(
+      "Could not release the confirmation claim for session %s: %s",
+      session_id,
+      error,
+      stacklevel=2,
+  )
+
 
 def _log_store_failure(session_id: str, error: BaseException) -> None:
   """Logs that a confirmed result could not be stored."""
@@ -617,6 +631,58 @@ async def _reload_session_and_check_stored(
   )
 
 
+async def _release_confirmation_claim(
+    invocation_context: InvocationContext,
+    original_fc_ids: list[str],
+) -> None:
+  """Releases a claim whose tool call failed instead of producing a result.
+
+  Best effort: the release only unblocks a retried approval, so a failure
+  to store it is logged and never masks the tool error that triggered it.
+  A stale conflict retries once after a reload; any other failure is
+  logged as-is.
+  """
+  session = invocation_context.session
+  release_event = _confirmation_metadata_event(
+      invocation_context,
+      {
+          CONFIRMATION_CLAIM_RELEASE_KEY: sorted(original_fc_ids),
+          CONFIRMATION_CLAIM_ATTEMPT_KEY: invocation_context.attempt_id,
+      },
+  )
+  try:
+    await _append_durable_event(invocation_context, release_event)
+    return
+  except (StaleSessionError, SessionPersistenceError) as error:
+    if not is_stale_conflict(error):
+      _log_release_failure(session.id, error)
+      return
+  except Exception as error:  # pylint: disable=broad-exception-caught
+    _log_release_failure(session.id, error)
+    return
+  try:
+    if await _reload_session_and_check_stored(
+        invocation_context, release_event
+    ):
+      # The release's own write committed before the flush reported the
+      # conflict. Appending it again would store the release twice.
+      return
+    try:
+      await _append_durable_event(invocation_context, release_event)
+    except (StaleSessionError, SessionPersistenceError) as retry_error:
+      if not is_stale_conflict(retry_error):
+        raise
+      if await _reload_session_and_check_stored(
+          invocation_context, release_event
+      ):
+        # The retry's write committed before the flush reported the
+        # conflict.
+        return
+      raise retry_error
+  except Exception as error:  # pylint: disable=broad-exception-caught
+    _log_release_failure(session.id, error)
+
+
 def _is_result_durable(
     invocation_context: InvocationContext, event: Event
 ) -> bool:
@@ -996,21 +1062,28 @@ class _RequestConfirmationLlmRequestProcessor(BaseLlmRequestProcessor):
       invocation_context.end_invocation = True
       return
     owned_original_fc_ids = set(owned_original_fc_ids)
-    tools_to_resume_with_confirmation = {
-        original_fc_id: confirmation
-        for original_fc_id, confirmation in (
-            tools_to_resume_with_confirmation.items()
-        )
-        if original_fc_id in owned_original_fc_ids
-    }
-    tools_to_resume_with_args = {
-        original_fc_id: function_call
-        for original_fc_id, function_call in tools_to_resume_with_args.items()
-        if original_fc_id in owned_original_fc_ids
-    }
+
+    def _owned_only(mapping):
+      return {
+          key: value
+          for key, value in mapping.items()
+          if key in owned_original_fc_ids
+      }
+
+    tools_to_resume_with_confirmation = _owned_only(
+        tools_to_resume_with_confirmation
+    )
+    tools_to_resume_with_args = _owned_only(tools_to_resume_with_args)
     if not tools_to_resume_with_confirmation:
       return
 
+    # A dispatch that raises leaves no function response for the failed
+    # calls, so without a release the claim would consume the confirmation
+    # forever and a retried approval would be silently ignored. Release
+    # only the calls that did not complete: a sibling that finished keeps
+    # its response, which is yielded first and stored before the release
+    # lands, so a retried approval must not run it again. Interruptions
+    # are not caught here, so a paused invocation keeps its claim.
     # Snapshot the effective state the confirmed batch reads, before the
     # tools can mutate it, so a later rebase compares each delta against
     # this snapshot instead of trusting event order.
@@ -1027,9 +1100,18 @@ class _RequestConfirmationLlmRequestProcessor(BaseLlmRequestProcessor):
             )
         )
       except (Exception, asyncio.CancelledError) as error:
+        if (
+            isinstance(error, asyncio.CancelledError)
+            and _current_task_cancelling()
+        ):
+          # The invocation itself was cancelled: no recovery work, let the
+          # cancellation unwind as one.
+          raise
         kept_event = _pop_kept_function_response_event(error)
         completed_ids = _function_response_ids(kept_event)
+        completed_ids |= _pop_started_function_call_ids(error)
         completed_ids &= set(owned_original_fc_ids)
+        failed_ids = sorted(set(owned_original_fc_ids) - completed_ids)
         kept_yield_error = None
         kept_yielded = False
         if kept_event is not None:
@@ -1058,6 +1140,16 @@ class _RequestConfirmationLlmRequestProcessor(BaseLlmRequestProcessor):
             kept_durable = True
         else:
           kept_durable = True
+        if failed_ids:
+          if kept_durable:
+            await _release_confirmation_claim(invocation_context, failed_ids)
+          else:
+            logger.warning(
+                "Keeping the confirmation claim for session %s: the kept"
+                " result could not be stored, so the failed calls stay"
+                " claimed until the completed call has a durable response.",
+                invocation_context.session.id,
+            )
         if kept_yield_error is not None and not isinstance(
             kept_yield_error, Exception
         ):
