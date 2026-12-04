@@ -366,6 +366,21 @@ def _reconstruct_node_states(
           response_data = _unwrap_response(
               fr.response, parse_json=not _schema_expects_text(schema)
           )
+          if (
+              isinstance(schema, dict)
+              and schema.get('type') == 'object'
+              and isinstance(schema.get('properties'), dict)
+              and _RESULT_KEY in schema['properties']
+              and isinstance(fr.response, dict)
+              and not (
+                  isinstance(fr.response.get(_RESULT_KEY), str)
+                  and isinstance(response_data, dict)
+              )
+          ):
+            # The schema has its own "result" field, so {"result": value} is
+            # the answer itself. A text reply wrapped as {"result": "<json>"}
+            # that parses to an object is still unwrapped.
+            response_data = fr.response
           if schema:
             try:
               response_data = _validate_resume_response(response_data, schema)
