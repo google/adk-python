@@ -43,6 +43,7 @@ from pydantic import PrivateAttr
 from pydantic import StrictBool
 from typing_extensions import TypeIs
 
+from ._schema_version import ADK_TELEMETRY_SCHEMA_VERSION_OPT_IN
 from ._schema_version import resolve_schema_version
 from ._schema_version import SCHEMA_VERSION_SEMCONV_ALIGNED
 
@@ -112,6 +113,36 @@ def _is_span_bearing(mode: ContentCapturingMode) -> bool:
   )
 
 
+def _warn_invalid_env_value(
+    env_var: str, value: str, fallback: str, accepted: str
+) -> None:
+  """Warns once per distinct invalid value using the bounded warning cache."""
+  key = f'{env_var}={value}'
+  if key in _warnings_cache:
+    return
+  _warnings_cache.append(key)
+  logger.warning(
+      'Ignoring invalid %s value %r; falling back to %s. Accepted values: %s.',
+      env_var,
+      value,
+      fallback,
+      accepted,
+  )
+
+
+def _warn_invalid_schema_version() -> None:
+  """Reports an unsupported schema opt-in before it falls back to v2."""
+  value = os.getenv(ADK_TELEMETRY_SCHEMA_VERSION_OPT_IN, '').strip()
+  valid_values = ('1', '2', 'otel_semconv_1_36', 'otel_semconv_1_44')
+  if value and value not in valid_values:
+    _warn_invalid_env_value(
+        ADK_TELEMETRY_SCHEMA_VERSION_OPT_IN,
+        value,
+        '2 (semconv aligned)',
+        '1, 2, otel_semconv_1_36, otel_semconv_1_44',
+    )
+
+
 def _read_experimental_genai_semconv() -> bool:
   """Reads ``OTEL_SEMCONV_STABILITY_OPT_IN``."""
   opt_ins = os.getenv(OTEL_SEMCONV_STABILITY_OPT_IN)
@@ -131,6 +162,13 @@ def _read_content_capturing_mode() -> ContentCapturingMode:
   try:
     return ContentCapturingMode(stripped.upper())
   except ValueError:
+    if stripped:
+      _warn_invalid_env_value(
+          OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT,
+          stripped,
+          'NO_CONTENT',
+          'NO_CONTENT, EVENT_ONLY, SPAN_ONLY, SPAN_AND_EVENT; legacy 1/true',
+      )
     return ContentCapturingMode.NO_CONTENT
 
 
@@ -253,6 +291,7 @@ class TelemetryConfig(BaseModel):
         _read_enabled_experimental_features()
     )
     self._env_ignore_per_request = _read_ignore_per_request()
+    _warn_invalid_schema_version()
     self._env_schema_version = resolve_schema_version()
 
   def __eq__(self, other: object) -> bool:
