@@ -374,8 +374,10 @@ class ReplayManager:
         # it runs again rather than being replayed, so it holds no place in
         # the replay order. A later attempt that succeeds places it there.
         if event.error_code is not None and not has_result and not is_interrupt:
-          if segment in sequence and segment not in completed:
-            sequence.remove(segment)
+          if event_path_builder == child_path:
+            completed.discard(segment)
+            if segment in sequence:
+              sequence.remove(segment)
           continue
         # Ignore re-emitted echoes for already completed children.
         if segment in completed:
