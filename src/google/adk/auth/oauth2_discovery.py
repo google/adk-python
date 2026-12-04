@@ -102,13 +102,13 @@ class OAuth2DiscoveryManager:
     try:
       parsed_url = urlparse(issuer_url)
       base_url = f"{parsed_url.scheme}://{parsed_url.netloc}"
-      path = parsed_url.path
+      path = parsed_url.path.rstrip("/")
     except ValueError as e:
       logger.warning("Failed to parse issuer_url %s: %s", issuer_url, e)
       return None
 
     # Try the standard well-known endpoints in order.
-    if path and path != "/":
+    if path:
       endpoints_to_try = [
           # 1. OAuth 2.0 Authorization Server Metadata with path insertion
           f"{base_url}/.well-known/oauth-authorization-server{path}",
@@ -157,12 +157,12 @@ class OAuth2DiscoveryManager:
     try:
       parsed_url = urlparse(resource_url)
       base_url = f"{parsed_url.scheme}://{parsed_url.netloc}"
-      path = parsed_url.path
+      path = parsed_url.path.rstrip("/")
     except ValueError as e:
       logger.warning("Failed to parse resource_url %s: %s", resource_url, e)
       return None
 
-    if path and path != "/":
+    if path:
       well_known_endpoint = (
           f"{base_url}/.well-known/oauth-protected-resource{path}"
       )
@@ -177,7 +177,7 @@ class OAuth2DiscoveryManager:
             ProtectedResourceMetadata.model_validate(response.json())
         )
         # Validate resource to defend against MIX-UP attacks
-        if metadata.resource == _mtls_utils.plain_googleapis_url(
+        if metadata.resource.rstrip("/") == _mtls_utils.plain_googleapis_url(
             resource_url
         ).rstrip("/"):
           return metadata
