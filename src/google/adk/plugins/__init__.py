@@ -31,6 +31,9 @@ if TYPE_CHECKING:
   from ._reflect_retry_model_plugin import ReflectAndRetryModelPlugin
   from ._tool_call_integrity_plugin import ToolCallIntegrityError
   from ._tool_call_integrity_plugin import ToolCallIntegrityPlugin
+  from ._tool_result_context_plugin import OffloadPolicy
+  from ._tool_result_context_plugin import ToolResultContextConfig
+  from ._tool_result_context_plugin import ToolResultContextPlugin
   from .auto_tracing_plugin import AutoTracingPlugin
   from .bigquery_agent_analytics_plugin import BigQueryAgentAnalyticsPlugin
   from .context_filter_plugin import ContextFilterPlugin
@@ -50,6 +53,7 @@ __all__ = [
     "GlobalInstructionPlugin",
     "LoggingPlugin",
     "ModelConsultObservabilityPlugin",
+    "OffloadPolicy",
     "PluginManager",
     "ReflectAndRetryModelPlugin",
     "ReflectAndRetryToolPlugin",
@@ -58,6 +62,8 @@ __all__ = [
     "ToolCallIntegrityPlugin",
     "ToolResultClassification",
     "ToolResultClassifier",
+    "ToolResultContextConfig",
+    "ToolResultContextPlugin",
     "build_eval_session_query_sql",
     "build_eval_turn_query_sql",
 ]
@@ -73,6 +79,7 @@ _LAZY_MEMBERS: dict[str, str] = {
     "ModelConsultObservabilityPlugin": (
         "..tools.model_consult._observability_plugin"
     ),
+    "OffloadPolicy": "_tool_result_context_plugin",
     "ReflectAndRetryModelPlugin": "_reflect_retry_model_plugin",
     "ReflectAndRetryToolPlugin": "reflect_retry_tool_plugin",
     "SaveFilesAsArtifactsPlugin": "save_files_as_artifacts_plugin",
@@ -80,6 +87,8 @@ _LAZY_MEMBERS: dict[str, str] = {
     "ToolCallIntegrityPlugin": "_tool_call_integrity_plugin",
     "ToolResultClassification": "_callback_helpers",
     "ToolResultClassifier": "_callback_helpers",
+    "ToolResultContextConfig": "_tool_result_context_plugin",
+    "ToolResultContextPlugin": "_tool_result_context_plugin",
     # Need only the standard library, unlike BigQueryAgentAnalyticsPlugin.
     "build_eval_session_query_sql": "_bigquery_agent_analytics_eval_sql",
     "build_eval_turn_query_sql": "_bigquery_agent_analytics_eval_sql",
