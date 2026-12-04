@@ -31,10 +31,10 @@ from google.adk.apps.app import ResumabilityConfig
 from google.adk.auth.auth_credential import AuthCredential
 from google.adk.auth.auth_credential import AuthCredentialTypes
 from google.adk.auth.auth_tool import AuthConfig
-from google.adk.events.ui_widget import UiWidget
 from google.adk.errors._stale_session_error import StaleSessionError
+from google.adk.events._internal_metadata import CONFIRMATION_CLAIM_KEY
+from google.adk.events.ui_widget import UiWidget
 from google.adk.flows.llm_flows.functions import REQUEST_CONFIRMATION_FUNCTION_CALL_NAME
-from google.adk.flows.llm_flows.tools._confirmation import _CONFIRMATION_CLAIM_KEY
 from google.adk.models import BaseLlm
 from google.adk.models import LlmResponse
 from google.adk.runners import Runner
@@ -1456,7 +1456,7 @@ class TestHITLConfirmationReplay:
     async def _append_once(session, event):
       nonlocal claim_failed
       if not claim_failed and (event.custom_metadata or {}).get(
-          _CONFIRMATION_CLAIM_KEY
+          CONFIRMATION_CLAIM_KEY
       ):
         claim_failed = True
         raise StaleSessionError("injected database conflict")

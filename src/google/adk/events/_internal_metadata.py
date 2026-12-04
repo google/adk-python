@@ -40,6 +40,33 @@ session files, CLI output and A2A messages.
 RESTORED_EVENT_KEY = INTERNAL_METADATA_PREFIX + "restored_event"
 """Set on events that ADK restored into a session from outside it."""
 
+CONFIRMATION_CLAIM_KEY = INTERNAL_METADATA_PREFIX + "confirmation_claim"
+"""Set on the event that claims confirmed calls for execution.
+
+Step 2 of the confirmation processor counts a claim as consumption, so a
+second request carrying the same confirmation does not re-run the tool.
+"""
+
+CONFIRMATION_CLAIM_RELEASE_KEY = (
+    INTERNAL_METADATA_PREFIX + "confirmation_claim_release"
+)
+"""Set on the event that releases a claim whose tool call failed.
+
+A release cancels an earlier claim for the same calls, so a retried
+approval runs the tool again instead of being dropped as consumed.
+"""
+
+CONFIRMATION_CLAIM_ATTEMPT_KEY = (
+    INTERNAL_METADATA_PREFIX + "confirmation_claim_attempt"
+)
+"""Set on a claim event: the attempt id of the run that stored the claim.
+
+Overlapping requests that resume the same invocation share its
+invocation_id by design, so the invocation id alone cannot tell which
+attempt stored the claim. The attempt id binds the claim to the run that
+stored it.
+"""
+
 
 def _is_internal_key(key: Any) -> bool:
   return isinstance(key, str) and key.startswith(INTERNAL_METADATA_PREFIX)

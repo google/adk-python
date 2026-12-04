@@ -26,7 +26,9 @@ from ....agents.invocation_context import InvocationContext
 from ....agents.readonly_context import ReadonlyContext
 from ....errors._session_persistence_error import SessionPersistenceError
 from ....errors._stale_session_error import StaleSessionError
-from ....events._internal_metadata import INTERNAL_METADATA_PREFIX
+from ....events._internal_metadata import CONFIRMATION_CLAIM_ATTEMPT_KEY
+from ....events._internal_metadata import CONFIRMATION_CLAIM_KEY
+from ....events._internal_metadata import CONFIRMATION_CLAIM_RELEASE_KEY
 from ....events.event import Event
 from ....models.llm_request import LlmRequest
 from ....sessions._session_util import is_stale_conflict
@@ -44,11 +46,14 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger("google_adk." + __name__)
 
-# Key in ``Event.custom_metadata`` of the event that claims confirmed calls
-# for execution. It lives in the ADK-internal metadata namespace, so callers
-# cannot plant it on their own events. Step 2 counts a claim as consumption,
-# so a second request carrying the same confirmation does not re-run the tool.
-_CONFIRMATION_CLAIM_KEY = INTERNAL_METADATA_PREFIX + "confirmation_claim"
+def _log_claimed_by_other_request(session_id: str) -> None:
+  """Logs that confirmed tools were already claimed by another request."""
+  logger.info(
+      "Ending invocation: the confirmed tools were already claimed by"
+      " another request for session %s.",
+      session_id,
+      stacklevel=2,
+  )
 
 
 def _parse_tool_confirmation(response: dict[str, Any]) -> ToolConfirmation:
@@ -267,17 +272,58 @@ def _map_confirmation_to_original_fc_ids(
   return mapping
 
 
-def _claimed_original_fc_ids(event: Event) -> list[str]:
-  """Returns the original function call IDs a claim event claims.
+def _metadata_value(event: Event, key: str) -> Any:
+  """Returns the value recorded under `key` on `event`, if any."""
+  return (event.custom_metadata or {}).get(key)
 
-  Only string IDs from a list or tuple value count: a claim is written by
-  this module, so anything else is malformed or planted and is ignored
-  rather than crashing the scan.
+
+def _metadata_fc_ids(event: Event, key: str) -> list[str]:
+  """Returns the original function call IDs listed under `key` on `event`.
+
+  Only string IDs from a list or tuple value count: claim and release events
+  are written by this module, so anything else is malformed or planted and
+  is ignored rather than crashing the scan.
   """
-  claimed = (event.custom_metadata or {}).get(_CONFIRMATION_CLAIM_KEY, ())
-  if not isinstance(claimed, (list, tuple)):
+  listed = _metadata_value(event, key)
+  if not isinstance(listed, (list, tuple)):
     return []
-  return [fc_id for fc_id in claimed if isinstance(fc_id, str)]
+  return [fc_id for fc_id in listed if isinstance(fc_id, str)]
+
+
+def _claimed_original_fc_ids(event: Event) -> list[str]:
+  """Returns the original function call IDs a claim event claims."""
+  return _metadata_fc_ids(event, CONFIRMATION_CLAIM_KEY)
+
+
+def _released_original_fc_ids(event: Event) -> list[str]:
+  """Returns the original function call IDs a release event releases."""
+  return _metadata_fc_ids(event, CONFIRMATION_CLAIM_RELEASE_KEY)
+
+
+def _metadata_attempt_id(event: Event) -> str | None:
+  """Returns the attempt id recorded on a claim or release event, if any."""
+  attempt_id = _metadata_value(event, CONFIRMATION_CLAIM_ATTEMPT_KEY)
+  return attempt_id if isinstance(attempt_id, str) else None
+
+
+def _is_attempt_claim(
+    event: Event, invocation_id: str, attempt_id: str
+) -> bool:
+  """Returns whether `event` is a claim this attempt stored.
+
+  A claim on a user-authored event is ignored: claims are written by this
+  module with the agent as author, so one on a user event can only be
+  planted.
+  """
+  return (
+      event.invocation_id == invocation_id
+      and _metadata_attempt_id(event) == attempt_id
+      and event.author != "user"
+      and bool(_claimed_original_fc_ids(event))
+  )
+
+
+_REBASED_EVENT_ATTR = "_adk_rebased_event"
 
 
 def _drop_consumed_confirmations(
@@ -337,14 +383,43 @@ def _drop_consumed_confirmations(
         if i > last_user_event_index:
           consumed_in_current_turn = True
 
-  # A claim event appended by another request (or an earlier step of this
-  # invocation) also consumes the confirmation. The claim is stored before
-  # the tool runs, so a request that loads the session while the tool runs
-  # still sees it.
+  # A claim event appended by another request also consumes the
+  # confirmation: the claim is stored before the tool runs, so a request
+  # that loads the session while the tool runs still sees it. A release
+  # appended after the claim cancels it, since the claimed call failed
+  # instead of producing a result; a claim stored after the release
+  # consumes again. A release cancels only the claim it was issued for:
+  # claims and releases both record their attempt id. A release from
+  # the same attempt cancels its claim at any position, since storage
+  # order is not commit order under clock skew. An untagged release
+  # cancels any claim after it, as before; a release on a user event is ignored.
+  releases_by_fc_id: dict[str, list[tuple[int, str | None]]] = {}
   for i, event in enumerate(events):
     if event.author == "user":
       continue
+    for original_fc_id in _released_original_fc_ids(event):
+      releases_by_fc_id.setdefault(original_fc_id, []).append(
+          (i, _metadata_attempt_id(event))
+      )
+  for i, event in enumerate(events):
+    if event.author == "user":
+      continue
+    claim_attempt_id = _metadata_attempt_id(event)
     for original_fc_id in _claimed_original_fc_ids(event):
+      if any(
+          (
+              release_attempt_id is not None
+              and release_attempt_id == claim_attempt_id
+          )
+          or (
+              release_index > i
+              and (release_attempt_id is None or claim_attempt_id is None)
+          )
+          for release_index, release_attempt_id in releases_by_fc_id.get(
+              original_fc_id, ()
+          )
+      ):
+        continue
       confirmation_fc_id = original_to_confirmation_fc_id.get(original_fc_id)
       if (
           confirmation_fc_id
@@ -379,22 +454,66 @@ def _last_user_event_index(
   return -1
 
 
-async def _append_claim(
-    invocation_context: InvocationContext, claim_event: Event
+def _confirmation_metadata_event(
+    invocation_context: InvocationContext,
+    custom_metadata: dict[str, Any],
+) -> Event:
+  """Builds a claim or release event for the confirmed calls."""
+  agent = invocation_context.agent
+  return Event(
+      invocation_id=invocation_context.invocation_id,
+      author=agent.name if agent else "agent",
+      branch=invocation_context.branch,
+      custom_metadata=custom_metadata,
+  )
+
+
+async def _append_durable_event(
+    invocation_context: InvocationContext, event: Event
 ) -> None:
-  """Appends the claim event and waits until it is durable.
+  """Appends a claim or release event and waits until it is durable.
 
   `flush_session` is a no-op for services that persist synchronously, and
   the durability barrier for services that buffer writes: without it, a
-  second replica could start the tool before the claim reaches storage.
+  second replica could start the tool before the claim reaches storage, or
+  retry an approval before the release reaches it.
   """
   session_service = invocation_context.session_service
   session = invocation_context.session
-  await session_service.append_event(session, claim_event)
+  await session_service.append_event(session, event)
   await session_service.flush_session(
       app_name=session.app_name,
       user_id=session.user_id,
       session_id=session.id,
+  )
+
+
+async def _reload_session_and_check_stored(
+    invocation_context: InvocationContext, event: Event
+) -> bool:
+  """Reloads the session and returns whether `event` is stored in it.
+
+  A write can commit before the flush reports the conflict, so a stale
+  error after an append does not prove the event is missing. The
+  reloaded session replaces the invocation context's session, so later
+  writes go to the fresh object. Returns False when the session cannot
+  be reloaded.
+  """
+  session_service = invocation_context.session_service
+  session = invocation_context.session
+  try:
+    fresh_session = await session_service.get_session(
+        app_name=session.app_name,
+        user_id=session.user_id,
+        session_id=session.id,
+    )
+  except Exception:  # pylint: disable=broad-exception-caught
+    return False
+  if fresh_session is None:
+    return False
+  invocation_context.session = rebind_session(session, fresh_session)
+  return any(
+      stored_event.id == event.id for stored_event in fresh_session.events
   )
 
 
@@ -424,18 +543,19 @@ async def _store_confirmation_claim(
   """
   session_service = invocation_context.session_service
   session = invocation_context.session
-  agent = invocation_context.agent
 
   def _claim_event(claimed_fc_ids: list[str]) -> Event:
-    return Event(
-        invocation_id=invocation_context.invocation_id,
-        author=agent.name if agent else "agent",
-        branch=invocation_context.branch,
-        custom_metadata={_CONFIRMATION_CLAIM_KEY: sorted(claimed_fc_ids)},
+    return _confirmation_metadata_event(
+        invocation_context,
+        {
+            CONFIRMATION_CLAIM_KEY: sorted(claimed_fc_ids),
+            CONFIRMATION_CLAIM_ATTEMPT_KEY: invocation_context.attempt_id,
+        },
     )
 
+  claim_event = _claim_event(original_fc_ids)
   try:
-    await _append_claim(invocation_context, _claim_event(original_fc_ids))
+    await _append_durable_event(invocation_context, claim_event)
     return original_fc_ids
   except (StaleSessionError, SessionPersistenceError) as error:
     if not is_stale_conflict(error):
@@ -450,6 +570,15 @@ async def _store_confirmation_claim(
   if fresh_session is None:
     raise stale_error
   invocation_context.session = rebind_session(session, fresh_session)
+  if any(
+      stored_event.id == claim_event.id
+      and _metadata_attempt_id(stored_event) == invocation_context.attempt_id
+      for stored_event in fresh_session.events
+  ):
+    # The claim's own write committed before the flush reported the
+    # conflict. The approval is ours, not another request's: returning
+    # the owned calls without storing the claim again.
+    return original_fc_ids
   fresh_events = invocation_context._get_events(current_branch=True)
   remaining, _ = _drop_consumed_confirmations(
       fresh_events,
@@ -457,11 +586,7 @@ async def _store_confirmation_claim(
       _last_user_event_index(fresh_events, confirmations_by_fc_id),
   )
   if not remaining:
-    logger.info(
-        "Ending invocation: the confirmed tools were already claimed by"
-        " another request for session %s.",
-        session.id,
-    )
+    _log_claimed_by_other_request(session.id)
     return None
   confirmation_to_original_fc_id = _map_confirmation_to_original_fc_ids(
       fresh_events, set(confirmations_by_fc_id.keys())
@@ -478,15 +603,21 @@ async def _store_confirmation_claim(
       if original_to_confirmation_fc_id.get(original_fc_id) in remaining
   ]
   if not remaining_original_fc_ids:
-    logger.info(
-        "Ending invocation: the confirmed tools were already claimed by"
-        " another request for session %s.",
-        session.id,
-    )
+    _log_claimed_by_other_request(session.id)
     return None
-  await _append_claim(
-      invocation_context, _claim_event(remaining_original_fc_ids)
-  )
+  second_claim_event = _claim_event(remaining_original_fc_ids)
+  try:
+    await _append_durable_event(invocation_context, second_claim_event)
+  except (StaleSessionError, SessionPersistenceError) as error:
+    if not is_stale_conflict(error):
+      raise
+    if await _reload_session_and_check_stored(
+        invocation_context, second_claim_event
+    ):
+      # The second claim's own write committed before the flush reported
+      # the conflict. The approval is ours.
+      return remaining_original_fc_ids
+    raise
   return remaining_original_fc_ids
 
 
