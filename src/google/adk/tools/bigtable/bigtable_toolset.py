@@ -21,7 +21,6 @@ import inspect
 import logging
 from typing import Any
 from typing import Callable
-from typing import List
 
 from google.adk.agents.readonly_context import ReadonlyContext
 from google.auth.credentials import Credentials
@@ -392,7 +391,7 @@ class BigtableToolset(BaseToolset):
   @override
   async def get_tools(
       self, readonly_context: ReadonlyContext | None = None
-  ) -> List[BaseTool]:
+  ) -> list[BaseTool]:
     """Get tools from the toolset."""
     tool_functions: tuple[Callable[..., Any], ...] = (
         metadata_tool.list_instances,

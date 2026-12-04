@@ -674,6 +674,183 @@ class TestSessionContext:
       mock_logger.warning.assert_not_called()
 
   @pytest.mark.asyncio
+  async def test_close_propagates_caller_cancellation(self):
+    """Test that close() propagates cancellation of the calling task."""
+    exit_started = asyncio.Event()
+    release_exit = asyncio.Event()
+
+    class SlowExitMockClient(MockClient):
+
+      async def __aexit__(self, exc_type, exc_val, exc_tb):
+        exit_started.set()
+        await release_exit.wait()
+        self._exited = True
+        return False
+
+    mock_client = SlowExitMockClient()
+    session_context = SessionContext(
+        mock_client, timeout=5.0, sse_read_timeout=None
+    )
+    mock_session = MockClientSession()
+
+    with patch(
+        'google.adk.tools.mcp_tool.session_context.ClientSession'
+    ) as mock_session_class:
+      mock_session_class.return_value = mock_session
+      await session_context.start()
+
+      close_task = asyncio.create_task(session_context.close())
+      await asyncio.wait_for(exit_started.wait(), timeout=2.0)
+
+      close_task.cancel()
+      with pytest.raises(asyncio.CancelledError):
+        await close_task
+
+      session_task = session_context._task  # pylint: disable=protected-access
+      assert session_task is not None
+      await asyncio.wait_for(
+          asyncio.gather(session_task, return_exceptions=True),
+          timeout=2.0,
+      )
+      assert session_task.cancelled()
+
+  @pytest.mark.asyncio
+  async def test_close_absorbs_inner_task_cancel_while_unwinding_cancel(self):
+    """Test that close() in finally absorbs pre-cancelled inner task."""
+    mock_client = MockClient()
+    session_context = SessionContext(
+        mock_client, timeout=5.0, sse_read_timeout=None
+    )
+    mock_session = MockClientSession()
+    post_close_ran = False
+
+    with patch(
+        'google.adk.tools.mcp_tool.session_context.ClientSession'
+    ) as mock_session_class:
+      mock_session_class.return_value = mock_session
+      await session_context.start()
+      session_task = session_context._task  # pylint: disable=protected-access
+      assert session_task is not None
+
+      entered = asyncio.Event()
+
+      async def _run_and_close_in_finally():
+        nonlocal post_close_ran
+        try:
+          entered.set()
+          await asyncio.sleep(10)
+        finally:
+          session_task.cancel()
+          await session_context.close()
+          post_close_ran = True
+
+      outer_task = asyncio.create_task(_run_and_close_in_finally())
+      await asyncio.wait_for(entered.wait(), timeout=2.0)
+      outer_task.cancel()
+
+      with pytest.raises(asyncio.CancelledError):
+        await outer_task
+
+      assert post_close_ran
+      assert session_task.cancelled()
+
+  @pytest.mark.asyncio
+  async def test_close_propagates_second_caller_cancel_while_unwinding_cancel(
+      self,
+  ):
+    """Test that a second caller cancel during finally propagates out."""
+    exit_started = asyncio.Event()
+    release_exit = asyncio.Event()
+    entered = asyncio.Event()
+    post_close_ran = False
+
+    class SlowExitMockClient(MockClient):
+
+      async def __aexit__(self, exc_type, exc_val, exc_tb):
+        exit_started.set()
+        await release_exit.wait()
+        self._exited = True
+        return False
+
+    mock_client = SlowExitMockClient()
+    session_context = SessionContext(
+        mock_client, timeout=5.0, sse_read_timeout=None
+    )
+    mock_session = MockClientSession()
+
+    with patch(
+        'google.adk.tools.mcp_tool.session_context.ClientSession'
+    ) as mock_session_class:
+      mock_session_class.return_value = mock_session
+      await session_context.start()
+      session_task = session_context._task  # pylint: disable=protected-access
+      assert session_task is not None
+
+      async def _run_and_close_in_finally():
+        nonlocal post_close_ran
+        try:
+          entered.set()
+          await asyncio.sleep(10)
+        finally:
+          await session_context.close()
+          post_close_ran = True
+
+      outer_task = asyncio.create_task(_run_and_close_in_finally())
+      await asyncio.wait_for(entered.wait(), timeout=2.0)
+      outer_task.cancel()
+      await asyncio.wait_for(exit_started.wait(), timeout=2.0)
+
+      # Second cancellation while unwinding the first (`cancelling()` 1 -> 2).
+      outer_task.cancel()
+      with pytest.raises(asyncio.CancelledError):
+        await outer_task
+
+      assert not post_close_ran
+      await asyncio.wait_for(
+          asyncio.gather(session_task, return_exceptions=True),
+          timeout=2.0,
+      )
+      assert session_task.cancelled()
+
+  @pytest.mark.asyncio
+  async def test_close_propagates_timeout_cancellation_from_caller(self):
+    """Test that outer asyncio.wait_for timeout is not swallowed by close()."""
+    exit_started = asyncio.Event()
+    release_exit = asyncio.Event()
+
+    class SlowExitMockClient(MockClient):
+
+      async def __aexit__(self, exc_type, exc_val, exc_tb):
+        exit_started.set()
+        await release_exit.wait()
+        self._exited = True
+        return False
+
+    mock_client = SlowExitMockClient()
+    session_context = SessionContext(
+        mock_client, timeout=5.0, sse_read_timeout=None
+    )
+    mock_session = MockClientSession()
+
+    with patch(
+        'google.adk.tools.mcp_tool.session_context.ClientSession'
+    ) as mock_session_class:
+      mock_session_class.return_value = mock_session
+      await session_context.start()
+
+      with pytest.raises(asyncio.TimeoutError):
+        await asyncio.wait_for(session_context.close(), timeout=0.05)
+
+      assert exit_started.is_set()
+      session_task = session_context._task  # pylint: disable=protected-access
+      assert session_task is not None
+      await asyncio.wait_for(
+          asyncio.gather(session_task, return_exceptions=True),
+          timeout=2.0,
+      )
+      assert session_task.cancelled()
+
+  @pytest.mark.asyncio
   async def test_close_handles_exception_during_cleanup(self):
     """Test that close() handles exceptions during cleanup gracefully."""
     mock_client = MockClient()

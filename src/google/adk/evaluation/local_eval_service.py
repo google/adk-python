@@ -20,7 +20,6 @@ import inspect
 import logging
 from typing import AsyncGenerator
 from typing import Callable
-from typing import Optional
 import uuid
 
 from typing_extensions import override
@@ -34,7 +33,7 @@ from ..sessions.base_session_service import BaseSessionService
 from ..sessions.in_memory_session_service import InMemorySessionService
 from ..utils._client_labels_utils import client_label_context
 from ..utils._client_labels_utils import EVAL_CLIENT_LABEL
-from ..utils._sync_runner import _is_async_callable
+from ..utils._sync_runner import is_async_callable as _is_async_callable
 from ..workflow._base_node import BaseNode
 from ._eval_case_result_multi_run_aggregator import summarize_eval_case_results
 from .base_eval_service import BaseEvalService
@@ -145,7 +144,7 @@ def _copy_eval_case_rubrics_to_actual_invocations(
 
 
 def _copy_invocation_rubrics_to_actual_invocations(
-    expected_invocations: Optional[list[Invocation]],
+    expected_invocations: list[Invocation] | None,
     actual_invocations: list[Invocation],
 ) -> None:
   """Copies invocation level rubrics to corresponding actual invocations."""
@@ -166,15 +165,15 @@ class LocalEvalService(BaseEvalService):
       self,
       root_agent: BaseNode,
       eval_sets_manager: EvalSetsManager,
-      metric_evaluator_registry: Optional[MetricEvaluatorRegistry] = None,
-      session_service: Optional[BaseSessionService] = None,
-      artifact_service: Optional[BaseArtifactService] = None,
-      eval_set_results_manager: Optional[EvalSetResultsManager] = None,
+      metric_evaluator_registry: MetricEvaluatorRegistry | None = None,
+      session_service: BaseSessionService | None = None,
+      artifact_service: BaseArtifactService | None = None,
+      eval_set_results_manager: EvalSetResultsManager | None = None,
       session_id_supplier: Callable[[], str] = _get_session_id,
-      user_simulator_provider: Optional[UserSimulatorProvider] = None,
-      memory_service: Optional[BaseMemoryService] = None,
+      user_simulator_provider: UserSimulatorProvider | None = None,
+      memory_service: BaseMemoryService | None = None,
       *,
-      app: Optional[App] = None,
+      app: App | None = None,
   ):
     """Initializes a LocalEvalService.
 
@@ -600,8 +599,8 @@ class LocalEvalService(BaseEvalService):
       self,
       eval_metric: EvalMetric,
       actual_invocations: list[Invocation],
-      expected_invocations: Optional[list[Invocation]],
-      conversation_scenario: Optional[ConversationScenario],
+      expected_invocations: list[Invocation] | None,
+      conversation_scenario: ConversationScenario | None,
   ) -> EvaluationResult:
     """Returns EvaluationResult obtained from evaluating a metric using an Evaluator."""
 

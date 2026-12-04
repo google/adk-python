@@ -22,11 +22,16 @@ from collections.abc import AsyncGenerator
 import dataclasses
 import functools
 import inspect
+import os
 from pathlib import Path
+from pathlib import PurePosixPath
+import posixpath
 from typing import Any
 from typing import Callable
 from typing import TYPE_CHECKING
 import warnings
+
+from ._environment_scope import EnvironmentScope
 
 if TYPE_CHECKING:
   from ..agents.context import Context
@@ -151,6 +156,28 @@ class BaseEnvironment(ABC):
   def is_initialized(self, value: bool) -> None:
     self._is_initialized = value
 
+  @property
+  def scope(self) -> EnvironmentScope:
+    """Which agent runs share one resource of this environment.
+
+    The environment and skill toolsets run ``initialize`` one call at a time
+    within a scope: for the whole environment with ``SHARED``, per user with
+    ``USER`` and per session with ``SESSION``. An environment that keeps a
+    resource per user or per session overrides this to say so, which lets
+    other users or sessions initialize at the same time. Such an environment
+    must make ``initialize`` safe to run concurrently for different users or
+    sessions, including from different threads. With every scope, a toolset
+    closes the environment only while no ``initialize`` call is running.
+
+    The toolsets serialize these calls within one process. When the agent
+    runs as several instances, calls that reach different instances are not
+    serialized.
+
+    The value must not change during the life of the environment. The
+    default implementation returns ``SHARED``.
+    """
+    return EnvironmentScope.SHARED
+
   async def initialize(self, *, ctx: Context | None = None) -> None:
     """Initialize the environment (e.g. create working directory).
 
@@ -163,6 +190,9 @@ class BaseEnvironment(ABC):
     keeps resources per session, such as a sandbox whose name it stores
     in ``ctx.state``, looks them up here and creates them when missing;
     ``is_initialized`` describes only the environment as a whole.
+
+    An exception raised here is raised from the tool call that triggered
+    it, so it reaches ``on_tool_error_callback``.
 
     Args:
       ctx: Context of the agent run that triggered initialization, or
@@ -185,6 +215,9 @@ class BaseEnvironment(ABC):
     for example a temporary directory that ``initialize`` creates. An
     environment whose working directory is a fixed path returns it before
     ``initialize``. The default implementation returns ``None``.
+
+    The property takes no context, so an environment with a ``USER`` or
+    ``SESSION`` scope uses the same path in each of its resources.
     """
     return None
 
@@ -224,6 +257,8 @@ class BaseEnvironment(ABC):
 
     Raises:
       FileNotFoundError: If the file does not exist.
+      ValueError: If the environment rejects the path, such as a relative
+        path or an absolute path under the working directory that escapes it.
     """
 
   async def read_file_stream(
@@ -243,6 +278,8 @@ class BaseEnvironment(ABC):
 
     Raises:
       FileNotFoundError: If the file does not exist.
+      ValueError: If the environment rejects the path, such as a relative
+        path or an absolute path under the working directory that escapes it.
     """
     yield await self.read_file(path, ctx=ctx)
 
@@ -264,4 +301,52 @@ class BaseEnvironment(ABC):
       content: The string or raw bytes to write.
       ctx: Context of the calling agent run, or ``None`` when called
         outside an agent run.
+
+    Raises:
+      ValueError: If the environment rejects the path, such as a relative
+        path or an absolute path under the working directory that escapes it.
     """
+
+
+def resolve_sandbox_path(
+    path: str | os.PathLike[str], *, workspace_root: str
+) -> str:
+  """Resolves a file path against a remote sandbox workspace root.
+
+  Relative paths are anchored at ``workspace_root`` and normalized lexically;
+  a relative path whose normalization escapes the root raises ``ValueError``,
+  so model-supplied ``..`` segments cannot reach files outside the workspace.
+  An absolute path passes through unchanged (with leading slashes
+  canonicalized) unless it starts with ``workspace_root``: such a path claims
+  to be inside the workspace, so it is validated the same way and a ``..``
+  traversal spelled in absolute form is refused too. Normalization is lexical
+  only: the filesystem that would resolve symlinks lives inside the sandbox,
+  not in this process.
+
+  Args:
+    path: The model-supplied path to resolve.
+    workspace_root: The absolute workspace root relative paths anchor at.
+
+  Returns:
+    The resolved POSIX path.
+
+  Raises:
+    ValueError: If a relative path escapes ``workspace_root``, or an absolute
+      path under ``workspace_root`` normalizes outside it.
+  """
+  candidate = PurePosixPath(os.fspath(path))
+  root = PurePosixPath(workspace_root)
+  root_str = str(root)
+  if candidate.is_absolute():
+    # PurePosixPath preserves exactly two leading slashes, which the kernel
+    # collapses to one, so canonicalize them before the workspace-prefix
+    # check or '//workspace/..' bypasses it.
+    absolute = "/" + str(candidate).lstrip("/")
+    if absolute != root_str and not absolute.startswith(root_str + "/"):
+      return absolute
+    anchored = PurePosixPath(posixpath.normpath(absolute))
+  else:
+    anchored = PurePosixPath(posixpath.normpath(str(root / candidate)))
+  if not anchored.is_relative_to(root):
+    raise ValueError(f"Path escapes working directory: {path}")
+  return str(anchored)

@@ -30,7 +30,6 @@ from __future__ import annotations
 import json
 import logging
 from typing import Any
-from typing import Optional
 
 from google.api_core.client_options import ClientOptions
 from google.api_core.gapic_v1.client_info import ClientInfo
@@ -39,6 +38,7 @@ from google.genai import types
 
 from ... import version
 from ...agents.callback_context import CallbackContext
+from ...models.llm_request import _is_transient_user_content
 from ...models.llm_request import LlmRequest
 from ...models.llm_response import LlmResponse
 from ...plugins.base_plugin import BasePlugin
@@ -78,8 +78,8 @@ class ModelArmorPlugin(BasePlugin):
       *,
       config: ModelArmorConfig,
       name: str = 'model_armor_plugin',
-      client: Optional[modelarmor_v1.ModelArmorAsyncClient] = None,
-      credentials: Optional[Credentials] = None,
+      client: modelarmor_v1.ModelArmorAsyncClient | None = None,
+      credentials: Credentials | None = None,
   ):
     """Initializes the Model Armor plugin.
 
@@ -105,7 +105,7 @@ class ModelArmorPlugin(BasePlugin):
 
   async def before_model_callback(
       self, *, callback_context: CallbackContext, llm_request: LlmRequest
-  ) -> Optional[LlmResponse]:
+  ) -> LlmResponse | None:
     """Screens user input text against the configured prompt template."""
     if not self._config.prompt_template_name:
       return None
@@ -138,7 +138,7 @@ class ModelArmorPlugin(BasePlugin):
 
   async def after_model_callback(
       self, *, callback_context: CallbackContext, llm_response: LlmResponse
-  ) -> Optional[LlmResponse]:
+  ) -> LlmResponse | None:
     """Screens model output text against the configured response template."""
     if not self._config.response_template_name:
       return None
@@ -226,7 +226,7 @@ class ModelArmorPlugin(BasePlugin):
       tool_args: dict[str, Any],
       tool_context: ToolContext,
       result: dict[str, Any],
-  ) -> Optional[dict[str, Any]]:
+  ) -> dict[str, Any] | None:
     """Screens tool output text against the configured tool output template."""
     if not self._config.tool_output_template_name:
       return None
@@ -256,10 +256,12 @@ class ModelArmorPlugin(BasePlugin):
     return None
 
   async def close(self) -> None:
-    """Closes the client built for the running event loop."""
-    clients = self._clients_on_running_loop()
-    if clients:
-      await clients.pop().transport.close()
+    """Leaves the per-loop clients open, since runners on a loop share them.
+
+    Closing one runner must not tear down a transport that sibling runners on
+    the same loop are still screening through. Each client is released with
+    its event loop.
+    """
 
   def _handle_sanitization_result(
       self,
@@ -267,7 +269,7 @@ class ModelArmorPlugin(BasePlugin):
       *,
       direction: str,
       blocked_message: str,
-  ) -> Optional[LlmResponse]:
+  ) -> LlmResponse | None:
     """Handles a Model Armor sanitization result."""
     if self._should_block(result, direction=direction):
       return self._blocked_response(blocked_message)
@@ -296,7 +298,7 @@ class ModelArmorPlugin(BasePlugin):
 
   def _deidentified_text(
       self, result: modelarmor_v1.SanitizationResult, *, direction: str
-  ) -> Optional[str]:
+  ) -> str | None:
     """Returns the text to continue with, or None to fall back to blocking.
 
     Model Armor returns de-identified text whenever the SDP filter matched,
@@ -344,7 +346,7 @@ class ModelArmorPlugin(BasePlugin):
 
   def _handle_screening_failure(
       self, blocked_message: str
-  ) -> Optional[LlmResponse]:
+  ) -> LlmResponse | None:
     """Handles a Model Armor screening failure or exception."""
     if self._config.block_on_screening_failure:
       return self._blocked_response(blocked_message)
@@ -363,19 +365,21 @@ class ModelArmorPlugin(BasePlugin):
 
 def _latest_user_text_content(
     llm_request: LlmRequest,
-) -> Optional[types.Content]:
+) -> types.Content | None:
   """Returns the most recent user content that has screenable text."""
   if not llm_request.contents:
     return None
   for content in reversed(llm_request.contents):
     if content.role != 'user':
       continue
+    if _is_transient_user_content(llm_request, content):
+      continue
     if _content_text(content):
       return content
   return None
 
 
-def _extract_response_text(llm_response: LlmResponse) -> Optional[str]:
+def _extract_response_text(llm_response: LlmResponse) -> str | None:
   """Extracts screenable model output text from an LlmResponse.
 
   Prefers the output transcription for live bidi streaming, falls back to
@@ -389,7 +393,7 @@ def _extract_response_text(llm_response: LlmResponse) -> Optional[str]:
   return _content_text(llm_response.content)
 
 
-def _content_text(content: Optional[types.Content]) -> Optional[str]:
+def _content_text(content: types.Content | None) -> str | None:
   """Joins all visible text parts of a Content into a single string."""
   if not content or not content.parts:
     return None
@@ -466,7 +470,7 @@ def _filter_screenable_value(value: object) -> object:
   return value
 
 
-def _extract_tool_result_text(result: Any) -> Optional[str]:
+def _extract_tool_result_text(result: Any) -> str | None:
   """Extracts screenable text from a tool result."""
   if result is None:
     return None
@@ -492,7 +496,7 @@ def _regional_endpoint(location: str) -> str:
   )
 
 
-def _shared_template_location(*template_names: Optional[str]) -> str:
+def _shared_template_location(*template_names: str | None) -> str:
   """Returns the location shared by the given templates.
 
   One client targets one regional endpoint, so every template it screens

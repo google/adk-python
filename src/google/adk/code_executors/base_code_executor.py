@@ -15,8 +15,6 @@
 from __future__ import annotations
 
 import abc
-from typing import List
-from typing import Optional
 from typing import TYPE_CHECKING
 
 from pydantic import BaseModel
@@ -61,7 +59,7 @@ class BaseCodeExecutor(BaseModel):
   error_retry_attempts: int = 2
   """The number of attempts to retry on consecutive code execution errors. Default to 2."""
 
-  code_block_delimiters: List[tuple[str, str]] = [
+  code_block_delimiters: list[tuple[str, str]] = [
       ('```tool_code\n', '\n```'),
       ('```python\n', '\n```'),
   ]
@@ -78,7 +76,7 @@ class BaseCodeExecutor(BaseModel):
   execution_result_delimiters: tuple[str, str] = ('```tool_output\n', '\n```')
   """The delimiters to format the code execution result."""
 
-  timeout_seconds: Optional[int] = None
+  timeout_seconds: int | None = None
   """The timeout in seconds for the code execution."""
 
   @abc.abstractmethod

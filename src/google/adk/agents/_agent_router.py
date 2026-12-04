@@ -23,7 +23,7 @@ from typing import TYPE_CHECKING
 from ..events._abort_events import _is_abort_event
 from ..events._branch_path import _BranchPath
 from ..events._interrupts import index_open_interrupts
-from ..events._node_path_builder import _NodePathBuilder
+from ..events._node_path_builder import NodePathBuilder
 from ..events._rewind_events import _apply_rewinds
 from ..events.event import Event
 from ..flows.llm_flows.core._resume import decide_resume_action
@@ -314,7 +314,7 @@ def restore_branch_from_history(
       continue
     matched = False
     if expected_static_path and event.node_info.path:
-      event_static_path = _NodePathBuilder.from_string(
+      event_static_path = NodePathBuilder.from_string(
           event.node_info.path
       ).static_path
       if event_static_path == expected_static_path:

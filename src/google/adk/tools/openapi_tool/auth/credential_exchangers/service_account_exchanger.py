@@ -19,7 +19,6 @@ from __future__ import annotations
 import calendar
 import time
 from typing import Any
-from typing import Optional
 
 import google.auth
 from google.auth import exceptions as google_auth_exceptions
@@ -64,7 +63,7 @@ def _get_cache_key(sa_config: ServiceAccount) -> tuple[Any, ...]:
     )
 
 
-def _reset_cache():
+def _reset_cache() -> None:
   global _access_token_cache, _id_token_cache
   _access_token_cache.clear()
   _id_token_cache.clear()
@@ -86,7 +85,7 @@ class ServiceAccountCredentialExchanger(BaseAuthCredentialExchanger):
   def exchange_credential(
       self,
       auth_scheme: AuthScheme,
-      auth_credential: Optional[AuthCredential] = None,
+      auth_credential: AuthCredential | None = None,
   ) -> AuthCredential:
     """Exchanges the service account auth credential for a token.
 

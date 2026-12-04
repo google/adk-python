@@ -16,7 +16,6 @@ from __future__ import annotations
 
 from typing import Any
 from typing import Callable
-from typing import List
 
 from google.adk.agents.readonly_context import ReadonlyContext
 from typing_extensions import override
@@ -66,7 +65,7 @@ class DataAgentToolset(BaseToolset):
   @override
   async def get_tools(
       self, readonly_context: ReadonlyContext | None = None
-  ) -> List[BaseTool]:
+  ) -> list[BaseTool]:
     funcs: list[Callable[..., Any]] = [
         data_agent_tool.list_accessible_data_agents,
         data_agent_tool.get_data_agent_info,
