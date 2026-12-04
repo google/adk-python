@@ -3250,3 +3250,34 @@ async def test_record_tool_execution_marks_cancelled_span_as_error(
   assert isinstance(
       mock_record.call_args.kwargs["error"], asyncio.CancelledError
   )
+
+
+@pytest.mark.asyncio
+async def test_record_tool_execution_does_not_mark_generator_exit_as_error(
+    telemetry: _Telemetry,
+):
+  """GeneratorExit is not caught as a tool error."""
+  tool = mock.MagicMock()
+  tool.name = "gen_tool"
+  tool.description = "A generator tool"
+  tool.custom_metadata = None
+  agent = _agent()
+  ctx = await _invocation_context(agent)
+
+  with pytest.raises(GeneratorExit):
+    async with _instrumentation.record_tool_execution(
+        tool=tool,
+        agent=agent,
+        function_args={},
+        invocation_context=ctx,
+    ):
+      raise GeneratorExit()
+
+  spans = [
+      s for s in telemetry._span_exporter.get_finished_spans()
+      if s.name == "execute_tool gen_tool"
+  ]
+  assert len(spans) == 1
+  span = spans[0]
+  assert span.status.status_code != trace.StatusCode.ERROR
+  assert "error.type" not in (span.attributes or {})

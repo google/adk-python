@@ -14,6 +14,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import dataclasses
 import logging
@@ -1038,7 +1039,7 @@ async def record_tool_execution(
       )
       try:
         yield tel_ctx
-      except BaseException as e:
+      except (Exception, asyncio.CancelledError) as e:
         caught_error = e
         raise
       finally:
