@@ -132,8 +132,13 @@ class SequentialAgent(BaseAgent):
           if ctx.should_pause_invocation(event):
             pause_invocation = True
 
-      # Skip the rest of the sub-agents if the invocation is paused.
-      if pause_invocation:
+      # Skip the rest of the sub-agents if the invocation is paused. A resumed
+      # sub-agent stays paused when the resume answered none of its pending
+      # calls (e.g. it only carried a state_delta).
+      if pause_invocation or (
+          resuming_sub_agent
+          and ctx._is_waiting_on_long_running_call(include_sub_branches=True)
+      ):
         return
 
       # Reset the flag for the next sub-agent.
