@@ -3243,6 +3243,18 @@ class TestIsSessionTerminatedError:
     err = make_mcp_error(-32603, "invalid arguments")
     assert not _is_session_terminated_error(err)
 
+  @pytest.mark.parametrize(
+      "message",
+      [
+          "Browser session not found for tab 3",
+          "Chat session not found: abc123",
+          "Login failed: expired session cookie",
+      ],
+  )
+  def test_a_tools_own_session_error_is_not_session_terminated(self, message):
+    """A tool mentioning 'session' in its own error must not trigger recovery."""
+    assert not _is_session_terminated_error(make_mcp_error(-32600, message))
+
   def test_transport_and_timeout_failures_are_not_session_terminated(self):
     """Only the server's own report counts; a dropped socket does not."""
     assert not _is_session_terminated_error(ConnectionError("broken pipe"))
