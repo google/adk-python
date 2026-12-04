@@ -196,7 +196,8 @@ class BaseAgent(BaseNode, abc.ABC):
   Returns:
     Optional[types.Content]: The content to return to the user.
       When the content is truthy, the agent run will be skipped and the
-      provided content will be returned to user.
+      provided content will be returned to user. Setting event actions such
+      as escalate without returning content does not skip the agent run.
   """
   after_agent_callback: AfterAgentCallback | None = None
   """Callback or list of callbacks to be invoked after the agent run.
@@ -596,8 +597,8 @@ class BaseAgent(BaseNode, abc.ABC):
       end_invocation_on_content: Whether returned content ends the invocation.
 
     Returns:
-      Optional[Event]: an event if a callback provides content or changed state
-        or artifacts.
+      Optional[Event]: an event if a callback provides content or changes
+        event actions.
     """
     callback_context = CallbackContext(ctx)
 
@@ -634,15 +635,14 @@ class BaseAgent(BaseNode, abc.ABC):
         ctx.end_invocation = True
       return ret_event
 
-    if (
-        callback_context.state.has_delta()
-        or callback_context._event_actions.artifact_delta
-    ):
+    # Accessing actions also flushes nested state writes into the state delta.
+    actions = callback_context.actions
+    if actions != EventActions():
       return Event(
           invocation_id=ctx.invocation_id,
           author=self.name,
           branch=ctx.branch,
-          actions=callback_context._event_actions,
+          actions=actions,
       )
 
     return None
@@ -656,8 +656,8 @@ class BaseAgent(BaseNode, abc.ABC):
       ctx: InvocationContext, the invocation context for this agent.
 
     Returns:
-      Optional[Event]: an event if a callback provides content or changed state
-        or artifacts.
+      Optional[Event]: an event if a callback provides content or changes
+        event actions.
     """
     return await self._handle_agent_callbacks(
         ctx,
@@ -677,8 +677,8 @@ class BaseAgent(BaseNode, abc.ABC):
         agent.
 
     Returns:
-      Optional[Event]: an event if a callback provides content or changed state
-        or artifacts.
+      Optional[Event]: an event if a callback provides content or changes
+        event actions.
     """
     return await self._handle_agent_callbacks(
         invocation_context,
