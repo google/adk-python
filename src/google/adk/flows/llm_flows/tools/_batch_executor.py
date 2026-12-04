@@ -264,6 +264,20 @@ def _mark_tool_started() -> None:
     setattr(task, _TOOL_STARTED_ATTR, True)
 
 
+def _pop_started_function_call_ids(error: BaseException) -> set[str]:
+  """Returns and clears the started call ids recorded on a batch error.
+
+  The batch executor records every call whose tool started that produced
+  no response: a long-running call whose real response arrives later, or
+  a sibling cancelled when another call failed. Their claims must stay
+  held — a retried approval must not run them again — while a call that
+  failed, or never started its tool, is released for retry.
+  """
+  started_ids = getattr(error, _STARTED_FUNCTION_CALL_IDS_ATTR, None)
+  if isinstance(started_ids, (set, frozenset)):
+    delattr(error, _STARTED_FUNCTION_CALL_IDS_ATTR)
+    return set(started_ids)
+  return set()
 
 
 async def _execute_prepared_function_calls(
@@ -365,6 +379,12 @@ def _keep_completed_responses(
   return _merge_and_trace_function_response_events(
       invocation_context, completed
   )
+
+
+def _current_task_cancelling() -> bool:
+  """Returns whether the current task itself is being cancelled."""
+  task = asyncio.current_task()
+  return task is not None and task.cancelling() > 0
 
 
 def _function_response_ids(event: Event | None) -> set[str]:

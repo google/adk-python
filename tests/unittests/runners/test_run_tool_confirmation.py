@@ -1611,6 +1611,54 @@ class TestHITLConfirmationReplay:
     assert stored_session.state["shared"] == 99
 
   @pytest.mark.asyncio
+  async def test_confirmation_retry_after_tool_failure_runs_tool_again(
+      self, tmp_path
+  ):
+    """A retried approval runs the tool again after it raised.
+
+    The claim is released when the tool call fails, so the approval is
+    not silently ignored: the retry re-runs the tool and stores its result.
+    """
+    db_url = f"sqlite+aiosqlite:///{tmp_path}/repro.db"
+    tool_calls = []
+
+    async def delete_item(item_id: str) -> dict:
+      tool_calls.append(item_id)
+      if len(tool_calls) == 1:
+        raise RuntimeError("boom")
+      return {"deleted": item_id}
+
+    tool = FunctionTool(delete_item, require_confirmation=True)
+    model = _ScriptedLlm(
+        calls=[FunctionCall(name="delete_item", args={"item_id": "item-3"})],
+        wait_for="delete_item",
+    )
+    runner = _make_runner([tool], model, db_url=db_url)
+    service = runner.session_service
+    session = await service.create_session(app_name="app", user_id="u")
+
+    events = await _send(runner, session.id, Part(text="delete item-3"))
+    confirmation = _confirmation_part(_confirmation_fc_id(events))
+    with pytest.raises(RuntimeError, match="boom"):
+      await _send(runner, session.id, confirmation)
+    assert tool_calls == ["item-3"]
+
+    await _send(runner, session.id, confirmation)
+    assert tool_calls == ["item-3", "item-3"]
+    stored_session = await service.get_session(
+        app_name="app", user_id="u", session_id=session.id
+    )
+    tool_results = [
+        function_response
+        for event in stored_session.events
+        for function_response in event.get_function_responses()
+        if function_response.name == "delete_item"
+        and (function_response.response or {}).get("deleted") is not None
+    ]
+    assert len(tool_results) == 1
+    assert tool_results[0].response == {"deleted": "item-3"}
+
+  @pytest.mark.asyncio
   async def test_buffered_stale_claim_still_stores_tool_result(self, tmp_path):
     """A stale buffered claim still stores the tool result and finishes.
 

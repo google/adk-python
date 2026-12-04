@@ -34,6 +34,7 @@ from google.adk.flows.llm_flows import functions
 from google.adk.flows.llm_flows.tools._batch_executor import _KEPT_FUNCTION_RESPONSE_EVENT_ATTR
 from google.adk.flows.llm_flows.tools._confirmation import _drop_consumed_confirmations
 from google.adk.flows.llm_flows.tools._confirmation import _persist_result_event
+from google.adk.flows.llm_flows.tools._confirmation import _release_confirmation_claim
 from google.adk.flows.llm_flows.tools._confirmation import _resolve_confirmation_targets
 from google.adk.flows.llm_flows.tools._confirmation import _store_confirmation_claim
 from google.adk.flows.llm_flows.tools._confirmation import request_processor
@@ -1775,6 +1776,22 @@ def _error_with_kept_event(error: Exception, kept_event: Event) -> Exception:
   return error
 
 
+def _untagged_claim_event(agent_name: str, fc_id: str) -> Event:
+  """Builds a claim event with no attempt tag, authored by the agent."""
+  return Event(
+      author=agent_name,
+      custom_metadata={CONFIRMATION_CLAIM_KEY: [fc_id]},
+  )
+
+
+def _untagged_release_event(agent_name: str, fc_id: str) -> Event:
+  """Builds a release event with no attempt tag, authored by the agent."""
+  return Event(
+      author=agent_name,
+      custom_metadata={CONFIRMATION_CLAIM_RELEASE_KEY: [fc_id]},
+  )
+
+
 def _mock_handle_function_calls(**kwargs: Any) -> patch:
   """Patches the function-call handler the processor dispatches to."""
   return patch(
@@ -1831,6 +1848,33 @@ def _stored_released_ids(events: list[Event]) -> list[str]:
 
 
 @pytest.mark.asyncio
+async def test_request_confirmation_processor_released_claim_runs_tool_again():
+  """A released claim does not consume the confirmation.
+
+  The claimed tool call failed instead of producing a result, so the
+  processor released the claim. A retried approval must run the tool
+  again instead of being dropped as already consumed.
+  """
+  agent, invocation_context = await _agent_context(mock_tool)
+  events = _build_claimed_confirmation_events(
+      agent.name, duplicate_approval=True
+  )
+  events.append(_untagged_release_event(agent.name, MOCK_FUNCTION_CALL_ID))
+  invocation_context.session.events.extend(events)
+
+  with _mock_handle_function_calls() as mock_handle_function_call_list_async:
+    mock_handle_function_call_list_async.return_value = (
+        _function_response_event(
+            agent.name, (MOCK_TOOL_NAME, MOCK_FUNCTION_CALL_ID, "ok")
+        )
+    )
+
+    yielded = await _run_processor(invocation_context)
+
+    assert len(yielded) == 1
+    mock_handle_function_call_list_async.assert_called_once()
+
+
 def _build_two_call_confirmation_events(agent_name: str) -> list[Event]:
   """Builds a session with two confirmed tool calls awaiting execution."""
   calls = [
@@ -1917,6 +1961,104 @@ def _build_two_call_confirmation_events(agent_name: str) -> list[Event]:
 
 
 @pytest.mark.asyncio
+async def test_failed_yield_of_kept_result_persists_it_before_releasing_siblings():
+  """A kept result whose yield fails is stored before failed calls release.
+
+  The consumer abandons the kept-result yield after failing to append
+  it. The completed call must not stay claimed with no durable response:
+  the result is persisted directly, and only then is the failed
+  sibling's claim released, so a retried approval runs the failed call
+  again without re-running the completed one.
+  """
+  agent, invocation_context = await _two_call_context()
+
+  kept_event = _function_response_event(
+      agent.name, (MOCK_TOOL_NAME, MOCK_FUNCTION_CALL_ID, "kept")
+  )
+  error = _error_with_kept_event(ValueError("tool 2 failed"), kept_event)
+
+  with _mock_handle_function_calls() as mock_handle_function_call_list_async:
+    mock_handle_function_call_list_async.side_effect = error
+    yielded = await _abandoned_first_yield(invocation_context)
+    assert yielded is kept_event
+
+  stored_events = invocation_context.session.events
+  kept_responses = _stored_responses(stored_events, MOCK_FUNCTION_CALL_ID)
+  assert len(kept_responses) == 1
+  assert kept_responses[0].response == {"result": "kept"}
+  assert _stored_released_ids(stored_events) == [MOCK_FUNCTION_CALL_ID_2]
+
+
+@pytest.mark.asyncio
+async def test_failed_yield_and_failed_recovery_keeps_failed_calls_claimed():
+  """When the kept result cannot be stored either, nothing is released.
+
+  The yield failed and persisting the result directly failed too, so
+  releasing the failed sibling would leave the completed call claimed
+  with no durable response. The failed call stays claimed until the
+  completed call has a stored response.
+  """
+  agent, invocation_context = await _two_call_context()
+
+  kept_event = _function_response_event(
+      agent.name, (MOCK_TOOL_NAME, MOCK_FUNCTION_CALL_ID, "kept")
+  )
+  error = _error_with_kept_event(ValueError("tool 2 failed"), kept_event)
+
+  service = invocation_context.session_service
+  real_append = service.append_event
+
+  async def _append_failing_for_kept_result(session, event):
+    # Only storing the kept result fails: the claim and a release still
+    # store fine, so an unconditional release would land and fail the
+    # test instead of being masked by the store failure.
+    if any(
+        response.id == MOCK_FUNCTION_CALL_ID
+        for response in event.get_function_responses()
+    ):
+      raise RuntimeError("store down")
+    return await real_append(session, event)
+
+  with (
+      _mock_handle_function_calls() as mock_handle_function_call_list_async,
+      patch.object(
+          service,
+          "append_event",
+          AsyncMock(side_effect=_append_failing_for_kept_result),
+      ),
+  ):
+    mock_handle_function_call_list_async.side_effect = error
+    yielded = await _abandoned_first_yield(invocation_context)
+    assert yielded is kept_event
+
+  stored_events = invocation_context.session.events
+  assert not _stored_responses(stored_events, MOCK_FUNCTION_CALL_ID)
+  assert not _stored_released_ids(stored_events)
+
+
+@pytest.mark.asyncio
+async def test_request_confirmation_processor_reclaim_after_release_consumes_again():
+  """A claim stored after a release consumes the confirmation again.
+
+  The retried approval claimed the call again, so a further duplicate
+  approval must not run the tool a third time.
+  """
+  agent, invocation_context = await _agent_context(mock_tool)
+  events = _build_claimed_confirmation_events(
+      agent.name, duplicate_approval=True
+  )
+  events.append(_untagged_release_event(agent.name, MOCK_FUNCTION_CALL_ID))
+  events.append(_untagged_claim_event(agent.name, MOCK_FUNCTION_CALL_ID))
+  invocation_context.session.events.extend(events)
+
+  with _mock_handle_function_calls() as mock_handle_function_call_list_async:
+    yielded = await _run_processor(invocation_context)
+
+    assert not yielded
+    assert invocation_context.end_invocation is False
+    mock_handle_function_call_list_async.assert_not_called()
+
+
 @pytest.mark.asyncio
 async def test_request_confirmation_processor_claims_before_running_tool():
   """The processor stores a claim before re-executing a confirmed tool."""

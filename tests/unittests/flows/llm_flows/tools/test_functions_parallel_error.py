@@ -19,7 +19,7 @@ from typing import Any
 from google.adk.agents.llm_agent import Agent
 from google.adk.agents.run_config import RunConfig
 from google.adk.agents.run_config import StreamingMode
-from google.adk.flows.llm_flows import functions
+from google.adk.events.event import Event
 from google.adk.tools.tool_context import ToolContext
 from google.genai import types
 import pytest
@@ -105,13 +105,15 @@ async def _run_parallel_child_cancel(
     stopper,
     sibling,
     execution: str = 'run_async',
-) -> None:
+    after_tool_callback=None,
+) -> list[Event]:
   agent = Agent(
       name='root_agent',
       model=testing_utils.MockModel.create(
           responses=_parallel_tool_responses()
       ),
       tools=[stopper, sibling],
+      after_tool_callback=after_tool_callback,
   )
   runner = testing_utils.InMemoryRunner(agent, check_invariants=False)
   session = runner.session
@@ -122,6 +124,7 @@ async def _run_parallel_child_cancel(
   streaming_mode = (
       StreamingMode.SSE if execution == 'sse' else StreamingMode.NONE
   )
+  yielded = []
   async with aclosing(
       runner.runner.run_async(
           user_id=session.user_id,
@@ -130,8 +133,9 @@ async def _run_parallel_child_cancel(
           run_config=RunConfig(streaming_mode=streaming_mode),
       )
   ) as agen:
-    async for _ in agen:
-      pass
+    async for event in agen:
+      yielded.append(event)
+  return yielded
 
 
 _EXECUTIONS = [
@@ -179,6 +183,43 @@ async def test_parallel_function_call_cancels_siblings_on_cancelled_error(
   assert sibling_cancelled
   assert not sibling_completed
   assert not pending
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('execution', _EXECUTIONS)
+async def test_parallel_child_cancel_does_not_yield_completed_responses(
+    execution: str,
+) -> None:
+  """A child cancellation yields no completed sibling response.
+
+  A tool whose after-tool callback cancels itself makes the batch raise
+  CancelledError, and the ordinary postprocessor lets it propagate
+  without yielding the sibling that already finished: the sibling's
+  response is recovered only in the confirmation flow, where a retried
+  approval must not run it again. The runner swallows the cancellation
+  as before.
+  """
+
+  async def stopper(tool_context: ToolContext) -> dict:
+    return {'done': 'stopper'}
+
+  async def sibling(tool_context: ToolContext) -> dict:
+    return {'done': 'sibling'}
+
+  async def after_tool(tool, args, tool_context, tool_response) -> None:
+    if tool.name == 'stopper':
+      raise asyncio.CancelledError()
+
+  yielded = await _run_parallel_child_cancel(
+      stopper, sibling, execution=execution, after_tool_callback=after_tool
+  )
+
+  responded = {
+      response.name
+      for event in yielded
+      for response in event.get_function_responses()
+  }
+  assert responded == set()
 
 
 @pytest.mark.asyncio
