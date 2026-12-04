@@ -6036,30 +6036,108 @@ async def test_get_content_file_uri_azure_preserves_assistant_file_id():
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "provider,model",
-    [
-        ("openai", "openai/gpt-4o"),
-        ("azure", "azure/gpt-4"),
-    ],
-)
-async def test_get_content_file_uri_http_pdf_file_id_required_raises_error(
-    provider, model
-):
+async def test_get_content_file_uri_http_pdf_openai_uses_file():
+  """OpenAI PDF URLs are forwarded to LiteLLM as file blocks."""
+  file_uri = "https://example.com/document.pdf"
   parts = [
       types.Part(
           file_data=types.FileData(
-              file_uri="https://example.com/document.pdf",
+              file_uri=file_uri,
               mime_type="application/pdf",
               display_name="document.pdf",
           )
       )
   ]
+  content = await _get_content(
+      parts, provider="openai", model="openai/gpt-4o"
+  )
+  assert content == [{
+      "type": "file",
+      "file": {"file_id": file_uri, "format": "application/pdf"},
+  }]
+
+
+@pytest.mark.asyncio
+async def test_get_content_file_uri_http_pdf_infers_mime_type():
+  """HTTP PDF URLs still emit a file block when MIME is inferred from the URI."""
+  file_uri = "https://example.com/report.pdf"
+  parts = [types.Part(file_data=types.FileData(file_uri=file_uri))]
+  content = await _get_content(
+      parts, provider="openai", model="openai/gpt-4o"
+  )
+  assert content == [{
+      "type": "file",
+      "file": {"file_id": file_uri, "format": "application/pdf"},
+  }]
+
+
+@pytest.mark.asyncio
+async def test_generate_content_async_http_pdf_file_uri_uses_file_block(
+    mock_acompletion, mock_completion
+):
+  """LiteLlm request assembly forwards an HTTP PDF as a file block."""
+  llm = LiteLlm(
+      model="openai/gpt-4o", llm_client=MockLLMClient(mock_acompletion, mock_completion)
+  )
+  file_uri = "https://example.com/report.pdf"
+  llm_request = LlmRequest(
+      contents=[
+          types.Content(
+              role="user",
+              parts=[
+                  types.Part.from_text(text="Summarize this document."),
+                  types.Part(
+                      file_data=types.FileData(
+                          file_uri=file_uri,
+                          mime_type="application/pdf",
+                      )
+                  ),
+              ],
+          )
+      ]
+  )
+
+  async for _ in llm.generate_content_async(llm_request):
+    pass
+
+  mock_acompletion.assert_called_once()
+  _, kwargs = mock_acompletion.call_args
+  assert kwargs["messages"][0]["content"] == [
+      {"type": "text", "text": "Summarize this document."},
+      {
+          "type": "file",
+          "file": {"file_id": file_uri, "format": "application/pdf"},
+      },
+  ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "provider,model,filename,mime_type",
+    [
+        ("azure", "azure/gpt-4o", "document.pdf", "application/pdf"),
+        ("azure", "azure/o3", "document.pdf", "application/pdf"),
+        (
+            "openai",
+            "openai/gpt-4o",
+            "document.docx",
+            "application/vnd.openxmlformats-officedocument."
+            "wordprocessingml.document",
+        ),
+    ],
+)
+async def test_get_content_file_uri_other_document_urls_still_rejected(
+    provider, model, filename, mime_type
+):
+  parts = [
+      types.Part.from_uri(
+          file_uri=f"https://example.com/{filename}", mime_type=mime_type
+      )
+  ]
   with pytest.raises(
-      ValueError,
-      match=f"File URI `document.pdf` not supported for provider: {provider}",
+      ValueError, match=f"not supported for provider: {provider}"
   ):
-    _ = await _get_content(parts, provider=provider, model=model)
+    await _get_content(parts, provider=provider, model=model)
 
 
 @pytest.mark.asyncio

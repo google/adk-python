@@ -2189,8 +2189,9 @@ async def _get_content(
       if file_mime_type:
         file_mime_type = _normalize_mime_type(file_mime_type)
 
-      # For OpenAI/Azure: HTTP media URLs (image, video, audio) are sent as
-      # typed URL blocks and must be handled before the generic text fallback.
+      # Handle HTTP image/video URLs before the generic file URI checks.
+      # For OpenAI only, LiteLLM also converts PDF URLs into inline file data.
+      # Do not forward an unverified document or Azure URL as an uploaded ID.
       if provider in _FILE_ID_REQUIRED_PROVIDERS and _is_http_url(
           part.file_data.file_uri
       ):
@@ -2209,6 +2210,17 @@ async def _get_content(
                 _VideoContentObject(
                     type="video_url",
                     video_url={"url": part.file_data.file_uri},
+                )
+            )
+            continue
+          if provider == "openai" and file_mime_type == "application/pdf":
+            content_objects.append(
+                _FileContentObject(
+                    type="file",
+                    file={
+                        "file_id": part.file_data.file_uri,
+                        "format": file_mime_type,
+                    },
                 )
             )
             continue
