@@ -2634,6 +2634,94 @@ class TestConvertInteractionEventToLlmResponse:
     assert part.function_response.response == {'temp': 72}
     assert len(state.parts) == 1
 
+  def test_function_result_delta_without_call_id_uses_step_start(self):
+    """Call id and name come from the step start when the delta omits them."""
+    state = interactions_utils._StreamState()
+    conv = interactions_utils.convert_interaction_event_to_llm_response
+    conv(
+        StepStart(
+            event_type='step.start',
+            index=2,
+            step=FunctionResultStep(
+                type='function_result',
+                call_id='call_7',
+                name='get_temperature',
+                result='',
+            ),
+        ),
+        state,
+        interaction_id='int_fr',
+    )
+    result = conv(
+        StepDelta(
+            event_type='step.delta',
+            index=2,
+            delta={
+                'type': 'function_result',
+                'result': {'temp': 72},
+            },
+        ),
+        state,
+        interaction_id='int_fr',
+    )
+    assert result is not None
+    part = result.content.parts[0]
+    assert part.function_response.id == 'call_7'
+    assert part.function_response.name == 'get_temperature'
+    assert part.function_response.response == {'temp': 72}
+
+  def test_function_result_delta_name_overrides_step_start_name(self):
+    """A name on the delta wins over the one from the step start."""
+    state = interactions_utils._StreamState()
+    conv = interactions_utils.convert_interaction_event_to_llm_response
+    conv(
+        StepStart(
+            event_type='step.start',
+            index=2,
+            step=FunctionResultStep(
+                type='function_result',
+                call_id='call_7',
+                name='stale_name',
+                result='',
+            ),
+        ),
+        state,
+        interaction_id='int_fr',
+    )
+    result = conv(
+        StepDelta(
+            event_type='step.delta',
+            index=2,
+            delta={
+                'type': 'function_result',
+                'name': 'get_temperature',
+                'result': {'temp': 72},
+            },
+        ),
+        state,
+        interaction_id='int_fr',
+    )
+    assert result is not None
+    assert result.content.parts[0].function_response.name == 'get_temperature'
+
+  def test_function_result_delta_without_any_call_id(self):
+    """A delta with no call id anywhere yields an empty id, not an error."""
+    event = StepDelta(
+        event_type='step.delta',
+        index=0,
+        delta={
+            'type': 'function_result',
+            'name': 'get_temperature',
+            'result': {'temp': 72},
+        },
+    )
+    state = interactions_utils._StreamState()
+    result = interactions_utils.convert_interaction_event_to_llm_response(
+        event, state, interaction_id='int_fr'
+    )
+    assert result is not None
+    assert result.content.parts[0].function_response.id == ''
+
   def test_grounding_accumulated_into_final_event(self):
     """Grounding from partial deltas is reattached to the final event."""
     state = interactions_utils._StreamState()
