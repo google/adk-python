@@ -12,6 +12,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import asyncio
+from collections.abc import Callable
+from typing import Any
 from unittest.mock import AsyncMock
 from unittest.mock import create_autospec
 from unittest.mock import patch
@@ -27,6 +30,7 @@ from google.adk.events._internal_metadata import CONFIRMATION_CLAIM_RELEASE_KEY
 from google.adk.events.event import Event
 from google.adk.events.event_actions import EventActions
 from google.adk.flows.llm_flows import functions
+from google.adk.flows.llm_flows.tools._batch_executor import _KEPT_FUNCTION_RESPONSE_EVENT_ATTR
 from google.adk.flows.llm_flows.tools._confirmation import _drop_consumed_confirmations
 from google.adk.flows.llm_flows.tools._confirmation import _resolve_confirmation_targets
 from google.adk.flows.llm_flows.tools._confirmation import _store_confirmation_claim
@@ -1703,6 +1707,26 @@ async def test_request_confirmation_processor_claim_in_current_turn_keeps_turn_o
     mock_handle_function_call_list_async.assert_not_called()
 
 
+async def _agent_context(
+    *tool_fns: Callable[..., Any],
+) -> tuple[LlmAgent, InvocationContext]:
+  """Builds a test agent with confirmation-gated tools and a context."""
+  agent = LlmAgent(
+      name="test_agent",
+      tools=[FunctionTool(fn, require_confirmation=True) for fn in tool_fns],
+  )
+  return agent, await testing_utils.create_invocation_context(agent=agent)
+
+
+async def _two_call_context() -> tuple[LlmAgent, InvocationContext]:
+  """Builds a two-tool agent and context with two confirmed calls."""
+  agent, invocation_context = await _agent_context(mock_tool, mock_tool_2)
+  invocation_context.session.events.extend(
+      _build_two_call_confirmation_events(agent.name)
+  )
+  return agent, invocation_context
+
+
 def _two_call_confirmations() -> dict[str, ToolConfirmation]:
   """Confirms both calls of a two-call approval."""
   return {
@@ -1723,6 +1747,63 @@ def _remaining_two_call_confirmations(
   return remaining
 
 
+def _function_response_event(
+    author: str, *responses: tuple[str, str, Any]
+) -> Event:
+  """Builds an event carrying one response per (tool name, call id, result)."""
+  return Event(
+      author=author,
+      content=types.Content(
+          parts=[
+              types.Part(
+                  function_response=types.FunctionResponse(
+                      name=name, id=fc_id, response={"result": result}
+                  )
+              )
+              for name, fc_id, result in responses
+          ]
+      ),
+  )
+
+
+def _error_with_kept_event(error: Exception, kept_event: Event) -> Exception:
+  """Stashes a completed response event on an error, as the batch does."""
+  setattr(error, _KEPT_FUNCTION_RESPONSE_EVENT_ATTR, kept_event)
+  return error
+
+
+def _mock_handle_function_calls(**kwargs: Any) -> patch:
+  """Patches the function-call handler the processor dispatches to."""
+  return patch(
+      "google.adk.flows.llm_flows.functions.handle_function_call_list_async",
+      **kwargs,
+  )
+
+
+def _stored_responses(
+    events: list[Event], *fc_ids: str
+) -> list[types.FunctionResponse]:
+  """Returns the stored function responses for the given call ids."""
+  return [
+      response
+      for event in events
+      for response in event.get_function_responses()
+      if response.id in fc_ids
+  ]
+
+
+def _stored_released_ids(events: list[Event]) -> list[str]:
+  """Returns the call ids released by stored claim-release events."""
+  return [
+      fc_id
+      for event in events
+      for fc_id in (event.custom_metadata or {}).get(
+          CONFIRMATION_CLAIM_RELEASE_KEY, []
+      )
+  ]
+
+
+@pytest.mark.asyncio
 def _build_two_call_confirmation_events(agent_name: str) -> list[Event]:
   """Builds a session with two confirmed tool calls awaiting execution."""
   calls = [
@@ -2583,6 +2664,71 @@ async def test_legacy_release_without_attempt_cancels_claim():
   )
 
   assert MOCK_CONFIRMATION_FUNCTION_CALL_ID in remaining
+
+
+@pytest.mark.asyncio
+async def test_started_long_running_call_is_not_released_when_sibling_fails():
+  """A started long-running call keeps its claim when a sibling fails.
+
+  The long-running call returned nothing, so the batch has no response
+  event for it — but it already started, and its real response arrives
+  later. Releasing its claim would let a retried approval run it again
+  while the first run is still going. Only the failed sibling's claim
+  is released.
+  """
+  from google.adk.flows.llm_flows.tools._batch_executor import _STARTED_FUNCTION_CALL_IDS_ATTR
+
+  agent, invocation_context = await _two_call_context()
+
+  error = ValueError("tool 2 failed")
+  setattr(
+      error,
+      _STARTED_FUNCTION_CALL_IDS_ATTR,
+      {MOCK_FUNCTION_CALL_ID},
+  )
+
+  with _mock_handle_function_calls() as mock_handle_function_call_list_async:
+    mock_handle_function_call_list_async.side_effect = error
+    with pytest.raises(ValueError, match="tool 2 failed"):
+      async for _ in request_processor.run_async(
+          invocation_context, LlmRequest()
+      ):
+        pass
+
+  stored_events = invocation_context.session.events
+  assert _stored_released_ids(stored_events) == [MOCK_FUNCTION_CALL_ID_2]
+
+
+async def test_child_cancelled_batch_recovers_kept_result():
+  """A callback cancelling itself does not lose the confirmed batch.
+
+  The batch raises CancelledError from a child while the invocation
+  itself was not cancelled. The confirmation flow harvests the kept
+  result, persists it, and releases only the failed call's claim — and
+  the cancellation still unwinds as a CancelledError, so the runner
+  swallows it as before.
+  """
+  agent, invocation_context = await _two_call_context()
+
+  kept_event = _function_response_event(
+      agent.name, (MOCK_TOOL_NAME, MOCK_FUNCTION_CALL_ID, "kept")
+  )
+  error = _error_with_kept_event(asyncio.CancelledError(), kept_event)
+
+  with _mock_handle_function_calls() as mock_handle_function_call_list_async:
+    mock_handle_function_call_list_async.side_effect = error
+    yielded = []
+    with pytest.raises(asyncio.CancelledError):
+      async for event in request_processor.run_async(
+          invocation_context, LlmRequest()
+      ):
+        yielded.append(event)
+
+  assert yielded and yielded[0] is kept_event
+
+  stored_events = invocation_context.session.events
+  assert _stored_responses(stored_events, MOCK_FUNCTION_CALL_ID)
+  assert _stored_released_ids(stored_events) == [MOCK_FUNCTION_CALL_ID_2]
 
 
 @pytest.mark.asyncio

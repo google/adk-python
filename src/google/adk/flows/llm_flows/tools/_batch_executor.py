@@ -34,7 +34,6 @@ from ....telemetry.tracing import trace_merged_tool_calls
 from ....telemetry.tracing import tracer
 from ....tools.base_tool import BaseTool
 from ....tools.tool_confirmation import ToolConfirmation
-from ....workflow._errors import NodeInterruptedError
 from ..core._utils import as_llm_agent as _as_llm_agent
 from ._caller import _execute_single_prepared_call_async
 from ._caller import _prepare_single
@@ -248,6 +247,23 @@ async def _prepare_function_calls(
 
 
 _KEPT_FUNCTION_RESPONSE_EVENT_ATTR = '_adk_kept_function_response_event'
+_STARTED_FUNCTION_CALL_IDS_ATTR = '_adk_started_function_call_ids'
+_TOOL_STARTED_ATTR = '_adk_tool_started'
+
+
+def _mark_tool_started() -> None:
+  """Marks the current task as having started its tool body.
+
+  The batch executor reads the mark to tell a call whose tool already
+  ran from one cancelled before its tool started: only the former must
+  keep its confirmation claim held, so a retried approval does not run
+  it again.
+  """
+  task = asyncio.current_task()
+  if task is not None:
+    setattr(task, _TOOL_STARTED_ATTR, True)
+
+
 
 
 async def _execute_prepared_function_calls(
@@ -272,14 +288,25 @@ async def _execute_prepared_function_calls(
   # Wait for all tasks to complete
   try:
     maybe_function_response_events = await _gather_or_cancel(tasks)
-  except (Exception, NodeInterruptedError) as e:
+  except BaseException as e:
     # A call raised and its unfinished siblings were cancelled. Calls that had
     # already finished may have had side effects, so keep their real results
     # for the postprocessor to yield before the error unwinds the agent.
-    if (
-        kept_event := _keep_completed_responses(invocation_context, tasks)
-    ) is not None:
+    # Calls that started but produced no response are recorded too: the
+    # confirmation flow must not release a call that already started.
+    kept_event = _keep_completed_responses(invocation_context, tasks)
+    started_ids = _started_call_ids_without_response(
+        prepared_calls, tasks, kept_event, e
+    )
+    # A child raising CancelledError stays a CancelledError: the runner
+    # swallows one at root-task cleanup, so converting it would turn a
+    # torn-down batch into a hard failure. The harvest rides on the error
+    # itself, and the callers that yield it — the postprocessor and the
+    # confirmation flow — handle a cancellation from a child themselves.
+    if kept_event is not None:
       setattr(e, _KEPT_FUNCTION_RESPONSE_EVENT_ATTR, kept_event)
+    if started_ids:
+      setattr(e, _STARTED_FUNCTION_CALL_IDS_ATTR, started_ids)
     raise
 
   # Filter out None results
@@ -303,33 +330,83 @@ def _keep_completed_responses(
     invocation_context: InvocationContext,
     tasks: list[asyncio.Task[Event | None]],
 ) -> Event | None:
-  """Keeps the responses of calls that finished before their batch ended early.
+  """Keeps the responses of calls that finished before the batch ended early.
 
-  Only plain tool results are kept: a call that was cancelled, raised or
-  returned no event gets nothing. They are merged as a complete batch would
-  be and returned for the flow postprocessor to yield before re-raising. Live
-  mode and aborted invocations are skipped.
+  Only plain tool results are kept: a call that raised, was cancelled
+  before its tool finished, or returned no event gets nothing. A call
+  whose after-tool callback raised or was cancelled after the tool
+  produced a response keeps that response, so it is not re-run on
+  retry. Responses merge as a complete batch would and are returned
+  for the postprocessor to yield before re-raising. Live mode and
+  aborted invocations are skipped.
   """
   if (
       invocation_context.live_request_queue is not None
       or invocation_context.is_aborted
   ):
     return None
-  finished = [
-      t.result()
-      for t in tasks
-      if t.done() and not t.cancelled() and t.exception() is None
-  ]
-  completed = [
-      event
-      for event in finished
-      if event is not None and _is_plain_result(event)
-  ]
+  completed: list[Event] = []
+  for task in tasks:
+    if not task.done():
+      continue
+    if task.cancelled():
+      result = getattr(task, _KEPT_FUNCTION_RESPONSE_EVENT_ATTR, None)
+    else:
+      error = task.exception()
+      result = (
+          task.result()
+          if error is None
+          else getattr(error, _KEPT_FUNCTION_RESPONSE_EVENT_ATTR, None)
+      )
+    if isinstance(result, Event) and _is_plain_result(result):
+      completed.append(result)
   if not completed:
     return None
   return _merge_and_trace_function_response_events(
       invocation_context, completed
   )
+
+
+def _function_response_ids(event: Event | None) -> set[str]:
+  """Returns the ids of the function responses carried by `event`."""
+  if event is None:
+    return set()
+  return {
+      response.id for response in event.get_function_responses() if response.id
+  }
+
+
+def _started_call_ids_without_response(
+    prepared_calls: list[_PreparedFunctionCall],
+    tasks: list[asyncio.Task[Event | None]],
+    kept_event: Event | None,
+    error: BaseException,
+) -> set[str]:
+  """Returns the started calls that produced no response in this batch.
+
+  A call with a kept response completed; a call whose tool raised failed
+  and stays retryable. Every other call whose tool started — a
+  long-running call whose response arrives later, or a sibling cancelled
+  when the batch ended early — already ran its tool, so its claim must
+  stay held instead of being released for a re-run. A call cancelled
+  before its tool started never ran, so its claim is released.
+  """
+  kept_ids = _function_response_ids(kept_event)
+  erroring_ids: set[str] = set()
+  candidates: set[str] = set()
+  for prepared_call, task in zip(prepared_calls, tasks):
+    fc_id = prepared_call.function_call.id
+    if not fc_id:
+      continue
+    if task.done() and not task.cancelled() and task.exception() is not None:
+      erroring_ids.add(fc_id)
+    elif getattr(task, _TOOL_STARTED_ATTR, False):
+      candidates.add(fc_id)
+  return {
+      fc_id
+      for fc_id in candidates
+      if fc_id not in kept_ids and fc_id not in erroring_ids
+  }
 
 
 def _pop_kept_function_response_event(
