@@ -12213,6 +12213,23 @@ def test_aggregate_streaming_thought_parts():
   assert aggregated[2].thought_signature is None
 
 
+def test_aggregate_streaming_thought_parts_preserves_empty_vs_none_text():
+  """Standalone signed thought parts preserve text='' vs text=None."""
+  empty_text_parts = _aggregate_streaming_thought_parts([
+      types.Part(text="", thought=True, thought_signature=b"sig_empty"),
+  ])
+  assert len(empty_text_parts) == 1
+  assert empty_text_parts[0].text == ""
+  assert empty_text_parts[0].thought_signature == b"sig_empty"
+
+  none_text_parts = _aggregate_streaming_thought_parts([
+      types.Part(text=None, thought=True, thought_signature=b"sig_none"),
+  ])
+  assert len(none_text_parts) == 1
+  assert none_text_parts[0].text is None
+  assert none_text_parts[0].thought_signature == b"sig_none"
+
+
 def test_convert_reasoning_value_to_parts_flat_string_unchanged():
   """Flat string reasoning still produces thought parts without signature."""
   parts = _convert_reasoning_value_to_parts("simple reasoning text")
@@ -12309,6 +12326,161 @@ async def test_content_to_message_param_anthropic_split_thinking_and_signature()
   assert blocks[0]["thinking"] == "deep thought"
   assert blocks[0]["signature"] == "c2lnX3JvdW5kX3RyaXA="
   assert result["content"] == "Hello!"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "provider,model",
+    [
+        ("anthropic", ""),
+        ("vertex_ai", "claude-3-7-sonnet@20250219"),
+        ("bedrock", "us.anthropic.claude-3-5-sonnet-20241022-v2:0"),
+    ],
+)
+async def test_content_to_message_param_anthropic_route_preserves_empty_text_signed_thinking(
+    provider,
+    model,
+):
+  """Anthropic route fallback replays signed empty-text thinking blocks."""
+  content = types.Content(
+      role="model",
+      parts=[
+          types.Part(
+              text="",
+              thought=True,
+              thought_signature=b"sig_empty_text",
+          ),
+          types.Part(text="", thought=True),
+          types.Part(
+              text=None,
+              thought=True,
+              thought_signature=b"opaque_other_provider",
+          ),
+          types.Part(text="Answer"),
+      ],
+  )
+  result = await _content_to_message_param(
+      content,
+      provider=provider,
+      model=model,
+  )
+  assert "thinking_blocks" not in result
+  assert result["content"] == [
+      {
+          "type": "thinking",
+          "thinking": "",
+          "signature": "c2lnX2VtcHR5X3RleHQ=",
+      },
+      {"type": "text", "text": "Answer"},
+  ]
+  assert result.get("reasoning_content") is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "provider,model",
+    [
+        ("anthropic", ""),
+        ("vertex_ai", "claude-3-7-sonnet@20250219"),
+        ("bedrock", "us.anthropic.claude-3-5-sonnet-20241022-v2:0"),
+    ],
+)
+async def test_content_to_message_param_anthropic_route_aggregates_split_thinking(
+    provider,
+    model,
+):
+  """Anthropic route fallback aggregates fragmented streaming thought parts."""
+  content = types.Content(
+      role="model",
+      parts=[
+          types.Part(text="deep ", thought=True),
+          types.Part(text="thought", thought=True),
+          types.Part(text="", thought=True, thought_signature=b"sig_split"),
+          types.Part(text="Answer"),
+      ],
+  )
+  result = await _content_to_message_param(
+      content,
+      provider=provider,
+      model=model,
+  )
+  assert "thinking_blocks" not in result
+  assert result["content"] == [
+      {
+          "type": "thinking",
+          "thinking": "deep thought",
+          "signature": "c2lnX3NwbGl0",
+      },
+      {"type": "text", "text": "Answer"},
+  ]
+  assert result.get("reasoning_content") is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("thinking_text", ["", None])
+async def test_content_to_message_param_anthropic_preserves_empty_text_signed_thinking(
+    thinking_text,
+):
+  """Empty-text signed thinking blocks survive round-trip for Anthropic models."""
+  response_message = {
+      "role": "assistant",
+      "content": "Final answer",
+      "thinking_blocks": [{
+          "type": "thinking",
+          "thinking": thinking_text,
+          "signature": "c2lnX2VtcHR5X3RleHQ=",
+      }],
+  }
+  parts = _convert_reasoning_value_to_parts(
+      _extract_reasoning_value(response_message)
+  )
+  assert len(parts) == 1
+  assert parts[0].text == ""
+  assert parts[0].thought is True
+  assert parts[0].thought_signature == b"sig_empty_text"
+  content = types.Content(
+      role="model",
+      parts=parts + [types.Part(text="Final answer")],
+  )
+  result = await _content_to_message_param(
+      content,
+      provider="anthropic",
+      model="anthropic/claude-4-sonnet",
+  )
+  assert result["thinking_blocks"] == [{
+      "type": "thinking",
+      "thinking": "",
+      "signature": "c2lnX2VtcHR5X3RleHQ=",
+  }]
+  assert result.get("reasoning_content") is None
+  assert result["content"] == "Final answer"
+
+
+@pytest.mark.asyncio
+async def test_content_to_message_param_anthropic_skips_none_text_opaque_signature():
+  """Opaque signature-only thought parts with text=None are not sent to Claude."""
+  content = types.Content(
+      role="model",
+      parts=[
+          types.Part(
+              text=None,
+              thought=True,
+              thought_signature=b"opaque_other_provider",
+          ),
+          types.Part(text="Answer"),
+      ],
+  )
+  model_result = await _content_to_message_param(
+      content, model="anthropic/claude-4-sonnet"
+  )
+  assert "thinking_blocks" not in model_result
+  assert model_result["content"] == "Answer"
+
+  provider_result = await _content_to_message_param(
+      content, provider="anthropic", model="anthropic/claude-4-sonnet"
+  )
+  assert "thinking_blocks" not in provider_result
+  assert provider_result["content"] == [{"type": "text", "text": "Answer"}]
 
 
 @pytest.mark.asyncio
@@ -13698,13 +13870,17 @@ async def test_generate_content_async_omits_tool_choice_when_functions_override(
   assert "tool_choice" not in kwargs
 
 
-def _cache_llm_request(cache_config=None):
+def _cache_llm_request(cache_config=None, contents=None):
   return LlmRequest(
-      contents=[
-          types.Content(
-              role="user", parts=[types.Part.from_text(text="Cache this")]
-          )
-      ],
+      contents=(
+          list(contents)
+          if contents is not None
+          else [
+              types.Content(
+                  role="user", parts=[types.Part.from_text(text="Cache this")]
+              )
+          ]
+      ),
       config=types.GenerateContentConfig(
           system_instruction="You are a helpful assistant",
       ),
@@ -14477,3 +14653,155 @@ class TestParseToolCallArguments:
     with caplog.at_level(logging.WARNING, logger="google_adk"):
       _parse_tool_call_arguments('{"a": 1}', function_name="test_fn")
     assert "Repaired" not in caplog.text
+
+
+def test_append_fallback_user_content_skips_transient_content():
+  transient = types.Content(
+      role="user", parts=[types.Part.from_text(text="dynamic instruction")]
+  )
+  transient_only = LlmRequest()
+  transient_only._insert_transient_user_content([transient])
+  _append_fallback_user_content_if_missing(transient_only)
+  assert len(transient_only.contents) == 2
+  assert "Handle the requests" in transient_only.contents[-1].parts[0].text
+
+  empty_user = types.Content(role="user", parts=[])
+  model_turn = types.Content(
+      role="model", parts=[types.Part.from_text(text="model reply")]
+  )
+  with_empty_user = LlmRequest(contents=[empty_user, model_turn])
+  transient_after_model = transient.model_copy(deep=True)
+  with_empty_user._insert_transient_user_content([transient_after_model])
+  assert with_empty_user.contents[-1] is transient_after_model
+  _append_fallback_user_content_if_missing(with_empty_user)
+  assert len(with_empty_user.contents) == 3
+  assert "Handle the requests" in empty_user.parts[0].text
+
+
+@pytest.mark.parametrize(
+    "model_name,custom_llm_provider,expected_routed",
+    [
+        ("openai/gpt-4o", None, True),
+        ("anthropic/claude-sonnet-4-20250514", None, True),
+        ("azure/gpt-4o", None, True),
+        ("gemini/gemini-2.5-flash", None, True),
+        ("gemini/gemma-3-27b-it", None, False),
+        ("bedrock/anthropic.claude-3-5-sonnet-20240620-v1:0", None, True),
+        ("bedrock/us.anthropic.claude-sonnet-4-20250514-v1:0", None, True),
+        ("bedrock_converse/anthropic.claude-sonnet-4-v1:0", None, True),
+        ("bedrock_converse/mistral.mistral-large-2407-v1:0", None, False),
+        ("anthropic.claude-3-5-sonnet-20240620-v1:0", "bedrock", True),
+        ("converse/anthropic.claude-sonnet-4-v1:0", "bedrock", True),
+        ("bedrock/mistral.mistral-large-2407-v1:0", None, False),
+        ("bedrock/meta.llama3-70b-instruct-v1:0", None, False),
+        ("mistral.mistral-large-2407-v1:0", "bedrock", False),
+        ("vertex_ai/gemini-2.5-flash", None, True),
+        ("vertex_ai/Gemini-2.5-Flash", None, True),
+        ("vertex_ai/google/gemini-2.5-flash", None, True),
+        ("vertex_ai_beta/gemini-2.5-flash", None, True),
+        ("vertex_ai/claude-sonnet-4", None, True),
+        ("publishers/anthropic/models/claude-sonnet-4", "vertex_ai", True),
+        ("gemini-2.5-flash", "vertex_ai", True),
+        ("litellm_proxy/gemini-2.5-flash", "vertex_ai", True),
+        ("vertex_ai/mistral-large-2411", None, False),
+        ("openai/gpt-4o", "litellm_proxy", True),
+        ("litellm_proxy/openai/gpt-4o", None, True),
+        ("mistral/mistral-large-latest", "litellm_proxy", False),
+        ("mistral/mistral-large-latest", None, False),
+        ("perplexity/sonar", None, False),
+        ("ollama_chat/llama3", None, False),
+        ("mistral-large-latest", "mistral", False),
+    ],
+)
+def test_supports_dynamic_instruction_routing_by_provider(
+    model_name, custom_llm_provider, expected_routed
+):
+  kwargs = (
+      {"custom_llm_provider": custom_llm_provider}
+      if custom_llm_provider
+      else {}
+  )
+  llm = LiteLlm(model=model_name, **kwargs)
+  assert llm._supports_dynamic_instruction_routing() is expected_routed
+
+
+@pytest.mark.parametrize(
+    "contents,expected_indices",
+    [
+        pytest.param(
+            [
+                types.Content(
+                    role="user", parts=[types.Part.from_text(text="Turn 1")]
+                ),
+                types.Content(
+                    role="model", parts=[types.Part.from_text(text="Reply 1")]
+                ),
+                types.Content(
+                    role="user", parts=[types.Part.from_text(text="Turn 2")]
+                ),
+            ],
+            [2],
+            id="multi_turn",
+        ),
+        pytest.param(
+            [
+                types.Content(
+                    role="user", parts=[types.Part.from_text(text="Turn 1")]
+                ),
+                types.Content(
+                    role="model",
+                    parts=[types.Part(text="internal reasoning", thought=True)],
+                ),
+                types.Content(
+                    role="user", parts=[types.Part.from_text(text="Turn 2")]
+                ),
+            ],
+            [1],
+            id="skips_thinking_only_assistant",
+        ),
+        pytest.param(
+            [
+                types.Content(
+                    role="user", parts=[types.Part.from_text(text="Turn 1")]
+                ),
+            ],
+            [],
+            id="first_turn",
+        ),
+    ],
+)
+@pytest.mark.asyncio
+async def test_cache_control_injection_points_bound_before_transient_content(
+    mock_client, mock_acompletion, contents, expected_indices
+):
+  llm = LiteLlm(
+      model="anthropic/claude-sonnet-4-20250514", llm_client=mock_client
+  )
+  request = _cache_llm_request(
+      cache_config=ContextCacheConfig(), contents=contents
+  )
+  request._insert_transient_user_content([
+      types.Content(
+          role="user", parts=[types.Part.from_text(text="dynamic instruction")]
+      )
+  ])
+
+  async for _ in llm.generate_content_async(request):
+    pass
+
+  expected = [
+      {
+          "location": "message",
+          "role": "system",
+          "control": {"type": "ephemeral"},
+      },
+      *[
+          {
+              "location": "message",
+              "index": idx,
+              "control": {"type": "ephemeral"},
+          }
+          for idx in expected_indices
+      ],
+  ]
+  assert _injection_points(mock_acompletion) == expected

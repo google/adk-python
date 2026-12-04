@@ -20,9 +20,6 @@ import functools
 import inspect
 from typing import Any
 from typing import get_type_hints
-from typing import List
-from typing import Optional
-from typing import Union
 
 from google.adk.agents.readonly_context import ReadonlyContext
 from typing_extensions import override
@@ -80,9 +77,9 @@ class BigQueryToolset(BaseToolset):
   def __init__(
       self,
       *,
-      tool_filter: Optional[Union[ToolPredicate, List[str]]] = None,
-      credentials_config: Optional[BigQueryCredentialsConfig] = None,
-      bigquery_tool_config: Optional[BigQueryToolConfig] = None,
+      tool_filter: ToolPredicate | list[str] | None = None,
+      credentials_config: BigQueryCredentialsConfig | None = None,
+      bigquery_tool_config: BigQueryToolConfig | None = None,
   ):
     super().__init__(tool_filter=tool_filter)
     self._credentials_config = credentials_config
@@ -91,7 +88,7 @@ class BigQueryToolset(BaseToolset):
     )
 
   def _is_tool_selected(
-      self, tool: BaseTool, readonly_context: Optional[ReadonlyContext]
+      self, tool: BaseTool, readonly_context: ReadonlyContext | None
   ) -> bool:
     if self.tool_filter is None:
       return True
@@ -106,8 +103,8 @@ class BigQueryToolset(BaseToolset):
 
   @override
   async def get_tools(
-      self, readonly_context: Optional[ReadonlyContext] = None
-  ) -> List[BaseTool]:
+      self, readonly_context: ReadonlyContext | None = None
+  ) -> list[BaseTool]:
     """Get tools from the toolset."""
     funcs: list[Callable[..., Any]] = [
         metadata_tool.get_dataset_info,

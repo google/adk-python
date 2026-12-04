@@ -15,7 +15,7 @@
 """Binds the executor that runs synchronous user callables.
 
 Synchronous callables in ``FunctionTool`` and ``FunctionNode`` resolve their
-runner from an explicit ``_use_sync_callable_runner`` scope when active, or
+runner from an explicit ``use_sync_callable_runner`` scope when active, or
 otherwise from ``RunConfig.tool_thread_pool_config`` on the execution context.
 """
 
@@ -55,11 +55,11 @@ _SYNC_CALLABLE_CONTEXT: contextvars.ContextVar[Context | None] = (
 # dedicated to tools keeps blocking callables from starving the loop's own
 # default executor. A pool is released when its loop is closed or collected,
 # whichever happens first -- see _shutdown_closed_loop_pools.
-_TOOL_THREAD_POOLS: weakref.WeakKeyDictionary[
+TOOL_THREAD_POOLS: weakref.WeakKeyDictionary[
     asyncio.AbstractEventLoop, dict[int, ThreadPoolExecutor]
 ] = weakref.WeakKeyDictionary()
 # Loops on other threads reach this registry concurrently.
-_TOOL_THREAD_POOL_LOCK = threading.Lock()
+TOOL_THREAD_POOL_LOCK = threading.Lock()
 
 
 def _shutdown_closed_loop_pools() -> None:
@@ -78,19 +78,19 @@ def _shutdown_closed_loop_pools() -> None:
   the accumulation does not stop until the process restarts. Sweeping on every
   acquisition bounds it to the loops closed since the previous call.
 
-  The caller must hold ``_TOOL_THREAD_POOL_LOCK``.
+  The caller must hold ``TOOL_THREAD_POOL_LOCK``.
   """
   # Materialize the keys first: popping inside the loop would mutate the
   # mapping that is being iterated.
-  for closed_loop in [loop for loop in _TOOL_THREAD_POOLS if loop.is_closed()]:
-    for pool in _TOOL_THREAD_POOLS.pop(closed_loop, {}).values():
+  for closed_loop in [loop for loop in TOOL_THREAD_POOLS if loop.is_closed()]:
+    for pool in TOOL_THREAD_POOLS.pop(closed_loop, {}).values():
       # wait=False so that whichever caller happens to sweep is not made to
       # join another loop's tool threads. Work already submitted still runs;
       # shutdown only stops new work and lets the threads exit after it.
       pool.shutdown(wait=False)
 
 
-def _get_tool_thread_pool(max_workers: int = 4) -> ThreadPoolExecutor:
+def get_tool_thread_pool(max_workers: int = 4) -> ThreadPoolExecutor:
   """Gets or creates the running loop's thread pool executor for tool execution.
 
   The pool is only used for tool and node calls, so a blocking call cannot
@@ -105,9 +105,9 @@ def _get_tool_thread_pool(max_workers: int = 4) -> ThreadPoolExecutor:
     event loop that created it is closed or collected.
   """
   loop = asyncio.get_running_loop()
-  with _TOOL_THREAD_POOL_LOCK:
+  with TOOL_THREAD_POOL_LOCK:
     _shutdown_closed_loop_pools()
-    pools = _TOOL_THREAD_POOLS.setdefault(loop, {})
+    pools = TOOL_THREAD_POOLS.setdefault(loop, {})
     pool = pools.get(max_workers)
     if pool is None:
       pool = ThreadPoolExecutor(
@@ -119,7 +119,7 @@ def _get_tool_thread_pool(max_workers: int = 4) -> ThreadPoolExecutor:
 
 
 @contextmanager
-def _use_sync_callable_runner(
+def use_sync_callable_runner(
     runner: _SyncCallableRunner | None = None,
 ) -> Iterator[None]:
   """Binds the runner used for synchronous callables.
@@ -147,7 +147,7 @@ def _make_executor_sync_callable_runner(
     call_context = contextvars.copy_context()
 
     def invoke() -> Any:
-      with _use_sync_callable_runner(None):
+      with use_sync_callable_runner(None):
         return target(**call_args)
 
     return await asyncio.get_running_loop().run_in_executor(
@@ -159,7 +159,7 @@ def _make_executor_sync_callable_runner(
 
 
 @contextmanager
-def _use_executor_for_sync_callables(
+def use_executor_for_sync_callables(
     executor: ThreadPoolExecutor,
 ) -> Iterator[None]:
   """Binds a sync callable runner that calls each callable on ``executor``.
@@ -167,7 +167,7 @@ def _use_executor_for_sync_callables(
   The callable runs with a copy of the caller's context variables and with no
   runner bound, so a nested call it makes runs inline on its worker thread.
   """
-  with _use_sync_callable_runner(_make_executor_sync_callable_runner(executor)):
+  with use_sync_callable_runner(_make_executor_sync_callable_runner(executor)):
     yield
 
 
@@ -175,7 +175,7 @@ def _use_executor_for_sync_callables(
 def _use_sync_callable_context(
     context: Context | None,
 ) -> Iterator[None]:
-  """Binds fallback ``Context`` for nested ``_invoke_callable`` calls."""
+  """Binds fallback ``Context`` for nested ``invoke_callable`` calls."""
   token = _SYNC_CALLABLE_CONTEXT.set(context)
   try:
     yield
@@ -183,7 +183,7 @@ def _use_sync_callable_context(
     _SYNC_CALLABLE_CONTEXT.reset(token)
 
 
-def _resolve_sync_callable_runner() -> _SyncCallableRunner | None:
+def resolve_sync_callable_runner() -> _SyncCallableRunner | None:
   """Returns the active sync callable runner, falling back to bound context."""
   runner = _SYNC_CALLABLE_RUNNER.get()
   if runner is not None or _SYNC_CALLABLE_INLINE.get():
@@ -196,12 +196,12 @@ def _resolve_sync_callable_runner() -> _SyncCallableRunner | None:
   max_workers = getattr(thread_pool_config, "max_workers", None)
   if isinstance(max_workers, int) and not isinstance(max_workers, bool):
     return _make_executor_sync_callable_runner(
-        _get_tool_thread_pool(max_workers)
+        get_tool_thread_pool(max_workers)
     )
   return None
 
 
-def _is_async_callable(target: Any) -> bool:
+def is_async_callable(target: Any) -> bool:
   """Returns whether calling ``target`` returns a coroutine."""
   return inspect.iscoroutinefunction(target) or (
       hasattr(target, "__call__")
@@ -209,7 +209,7 @@ def _is_async_callable(target: Any) -> bool:
   )
 
 
-async def _invoke_callable(
+async def invoke_callable(
     target: Callable[..., Any],
     kwargs: dict[str, Any],
     *,
@@ -218,14 +218,14 @@ async def _invoke_callable(
   """Invokes a sync or async callable, using the sync runner when configured.
 
   Note:
-    The function name `_invoke_callable` is part of the traceback frame contract
+    The function name `invoke_callable` is part of the traceback frame contract
     checked by `FunctionTool._is_invocation_type_error` to detect call-site
     TypeErrors for callables without Python code objects (e.g. C builtins).
   """
   check_target = unwrapped or target
-  if _is_async_callable(check_target):
+  if is_async_callable(check_target):
     return await target(**kwargs)
-  runner = _resolve_sync_callable_runner()
+  runner = resolve_sync_callable_runner()
   if runner is not None:
     result = await runner(target, kwargs)
   else:

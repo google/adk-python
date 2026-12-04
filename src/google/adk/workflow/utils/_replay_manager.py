@@ -22,7 +22,7 @@ from ...agents.context import Context
 from ...events._branch_path import _BranchPath
 from ...events._interrupts import extract_event_interrupt_ids
 from ...events._interrupts import is_interrupt_event
-from ...events._node_path_builder import _NodePathBuilder
+from ...events._node_path_builder import NodePathBuilder
 from ...events._node_path_builder import parent_node_path
 from ...events._rewind_events import _apply_rewinds
 from ...events.event import Event
@@ -287,7 +287,7 @@ class ReplayManager:
     Returns the sequence and the keys in it placed by a recorded result rather
     than an interrupt.
     """
-    base_path_builder = _NodePathBuilder.from_string(base_path)
+    base_path_builder = NodePathBuilder.from_string(base_path)
     sequence: list[str] = []
     completed: set[str] = set()
     interrupt_owner: dict[str, str] = {}
@@ -337,7 +337,7 @@ class ReplayManager:
       if not event_node_path:
         continue
 
-      event_path_builder = _NodePathBuilder.from_string(event_node_path)
+      event_path_builder = NodePathBuilder.from_string(event_node_path)
 
       if not event_path_builder.is_descendant_of(base_path_builder):
         continue
@@ -374,8 +374,10 @@ class ReplayManager:
         # it runs again rather than being replayed, so it holds no place in
         # the replay order. A later attempt that succeeds places it there.
         if event.error_code is not None and not has_result and not is_interrupt:
-          if segment in sequence and segment not in completed:
-            sequence.remove(segment)
+          if event_path_builder == child_path:
+            completed.discard(segment)
+            if segment in sequence:
+              sequence.remove(segment)
           continue
         # Ignore re-emitted echoes for already completed children.
         if segment in completed:

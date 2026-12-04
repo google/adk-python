@@ -43,9 +43,9 @@ from ..platform.thread import create_thread
 from ..utils._callable_utils import CallableSpec
 from ..utils._schema_utils import _unwrap_content_payload
 from ..utils._schema_utils import annotation_expects_str
-from ..utils._sync_runner import _invoke_callable
-from ..utils._sync_runner import _resolve_sync_callable_runner
-from ..utils._sync_runner import _use_sync_callable_runner
+from ..utils._sync_runner import invoke_callable
+from ..utils._sync_runner import resolve_sync_callable_runner
+from ..utils._sync_runner import use_sync_callable_runner
 from ..utils.context_utils import Aclosing
 from ._base_node import BaseNode
 from ._errors import WorkflowConfigurationError
@@ -74,7 +74,7 @@ async def _sync_to_async_gen(
   execute at once; between yields the dedicated thread is parked and holds no
   pool worker, so suspended generators cannot starve the pool.
   """
-  runner = _resolve_sync_callable_runner()
+  runner = resolve_sync_callable_runner()
   if runner is None:
     try:
       for item in sync_gen:
@@ -101,7 +101,7 @@ async def _sync_to_async_gen(
     # Like any sync callable on the pool, the generator body runs with no
     # runner bound, so a nested sync call runs inline on its thread instead of
     # waiting for the pool worker that this step is holding.
-    with _use_sync_callable_runner(None):
+    with use_sync_callable_runner(None):
       try:
         while True:
           want_next.wait()
@@ -799,7 +799,7 @@ class FunctionNode(BaseNode):
             k: v for k, v in args_to_call.items() if k in valid_params
         }
     return bool(
-        await _invoke_callable(
+        await invoke_callable(
             self.require_confirmation,
             args_to_call,
             unwrapped=pred_spec.unwrapped_func,
@@ -868,7 +868,7 @@ class FunctionNode(BaseNode):
             emitted_event = True
             yield event
     else:
-      result = await _invoke_callable(
+      result = await invoke_callable(
           self._func, kwargs, unwrapped=unwrapped_func
       )
       event = self._to_event(ctx, result)

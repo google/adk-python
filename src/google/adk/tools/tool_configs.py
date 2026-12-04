@@ -14,8 +14,6 @@
 
 from __future__ import annotations
 
-from typing import Optional
-
 from pydantic import BaseModel
 from pydantic import ConfigDict
 from pydantic import Field
@@ -118,6 +116,6 @@ or `AgentTool`.
 For user-defined tools, the name is the fully qualified path to the tool, e.g.
 `my_package.my_module.my_tool`.""")
 
-  args: Optional[ToolArgsConfig] = Field(
+  args: ToolArgsConfig | None = Field(
       default=None, description="The args for the tool."
   )

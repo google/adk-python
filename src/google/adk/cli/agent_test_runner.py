@@ -21,7 +21,6 @@ from pathlib import Path
 from typing import Any
 from typing import AsyncGenerator
 from typing import cast
-from typing import Optional
 from typing import TYPE_CHECKING
 from unittest import mock
 
@@ -29,7 +28,7 @@ from google.adk.apps.app import App
 from google.adk.artifacts.in_memory_artifact_service import InMemoryArtifactService
 from google.adk.cli.utils.agent_loader import AgentLoader
 from google.adk.events._branch_path import _BranchPath
-from google.adk.events._node_path_builder import _NodePathBuilder
+from google.adk.events._node_path_builder import NodePathBuilder
 from google.adk.events.event import Event as AdkEvent
 from google.adk.memory.in_memory_memory_service import InMemoryMemoryService
 from google.adk.models.base_llm import BaseLlm
@@ -299,7 +298,7 @@ def _make_nodes_sequential(
       _make_nodes_sequential(obj._node, visited)
 
 
-def _extract_user_content(event: Mapping[str, Any]) -> Optional[types.Content]:
+def _extract_user_content(event: Mapping[str, Any]) -> types.Content | None:
   """Extracts user content from an event dict and returns a types.Content object.
 
   Agent-emitted user-role events (e.g., task FRs synthesized by the Task
@@ -579,7 +578,7 @@ def test_agent_replay(agent_dir, test_file, monkeypatch):
                 break
               if (
                   fc_name == "adk_request_input"
-                  and _NodePathBuilder.from_string(node_path).parent is not None
+                  and NodePathBuilder.from_string(node_path).parent is not None
               ):
                 is_workflow_hitl = True
                 break

@@ -18,7 +18,6 @@ from __future__ import annotations
 
 from typing import Any
 from typing import Callable
-from typing import Optional
 
 from google.auth.credentials import Credentials
 from google.genai import types
@@ -50,8 +49,8 @@ class BigQueryTool(GoogleTool):
       self,
       func: Callable[..., Any],
       *,
-      credentials_config: Optional[BaseGoogleCredentialsConfig] = None,
-      tool_settings: Optional[BigQueryToolConfig] = None,
+      credentials_config: BaseGoogleCredentialsConfig | None = None,
+      tool_settings: BigQueryToolConfig | None = None,
   ):
     super().__init__(
         func=func,
@@ -68,7 +67,7 @@ class BigQueryTool(GoogleTool):
         self._arg_defaults[arg] = value
 
   @override
-  def _get_declaration(self) -> Optional[types.FunctionDeclaration]:
+  def _get_declaration(self) -> types.FunctionDeclaration | None:
     declaration = super()._get_declaration()
     if declaration is None or not self._arg_defaults:
       return declaration
@@ -96,13 +95,11 @@ class BigQueryTool(GoogleTool):
 
     return declaration
 
-  def _describe_default(self, name: str, description: Optional[str]) -> str:
+  def _describe_default(self, name: str, description: str | None) -> str:
     sentence = f"Defaults to {self._arg_defaults[name]!r} when not provided."
     return f"{description} {sentence}" if description else sentence
 
-  def _drop_defaulted(
-      self, required: Optional[list[str]]
-  ) -> Optional[list[str]]:
+  def _drop_defaulted(self, required: list[str] | None) -> list[str] | None:
     if not required:
       return None
     return [name for name in required if name not in self._arg_defaults] or None
@@ -110,8 +107,8 @@ class BigQueryTool(GoogleTool):
   @override
   async def _run_async_with_credential(
       self,
-      credentials: Optional[Credentials],
-      tool_settings: Optional[BaseModel],
+      credentials: Credentials | None,
+      tool_settings: BaseModel | None,
       args: dict[str, Any],
       tool_context: ToolContext,
   ) -> Any:

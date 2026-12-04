@@ -18,7 +18,6 @@ from __future__ import annotations
 
 import asyncio
 from typing import Any
-from typing import Optional
 
 from google.genai import types
 from pydantic import BaseModel
@@ -36,20 +35,20 @@ class LiveRequest(BaseModel):
   model_config = ConfigDict(ser_json_bytes='base64', val_json_bytes='base64')
   """The pydantic model config."""
 
-  content: Optional[types.Content] = None
+  content: types.Content | None = None
   """If set, send the content to the model in turn-by-turn mode."""
 
-  blob: Optional[types.Blob] = None
+  blob: types.Blob | None = None
   """If set, send the blob to the model in realtime mode."""
 
-  activity_start: Optional[types.ActivityStart] = None
+  activity_start: types.ActivityStart | None = None
   """If set, signal the start of user activity to the model.
 
   Only used when server-side Voice Activity Detection is disabled, i.e. when
   the client performs its own (client-side) VAD.
   """
 
-  activity_end: Optional[types.ActivityEnd] = None
+  activity_end: types.ActivityEnd | None = None
   """If set, signal the end of user activity to the model.
 
   Only used when server-side Voice Activity Detection is disabled, i.e. when
@@ -70,7 +69,7 @@ class LiveRequest(BaseModel):
   partial: bool = False
   """If set, the content is a partial turn update that does not complete the current model turn."""
 
-  state_delta: Optional[dict[str, Any]] = None
+  state_delta: dict[str, Any] | None = None
   """If set, these state changes are applied to the session, so they take
   effect even when the request carries no content or a partial/
   function-response turn."""

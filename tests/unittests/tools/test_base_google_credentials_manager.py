@@ -490,6 +490,17 @@ class TestGoogleCredentialsManager:
     assert isinstance(call_args, AuthConfig)
 
   @pytest.mark.asyncio
+  async def test_oauth_response_without_oauth2_raises(
+      self, manager, mock_tool_context
+  ):
+    mock_auth_response = Mock()
+    mock_auth_response.oauth2 = None
+    mock_tool_context.get_auth_response.return_value = mock_auth_response
+
+    with pytest.raises(ValueError, match="no OAuth2 credential"):
+      await manager.get_valid_credentials(mock_tool_context)
+
+  @pytest.mark.asyncio
   async def test_cache_persistence_across_manager_instances(
       self, credentials_config, mock_tool_context
   ):

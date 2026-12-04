@@ -1768,18 +1768,50 @@ class TestMCPSessionManager:
       assert transport is None
 
   @pytest.mark.asyncio
+  @pytest.mark.parametrize(
+      "connection_params",
+      [
+          StreamableHTTPConnectionParams(url="http://127.0.0.1:8080/mcp"),
+          SseConnectionParams(url="http://localhost:8000/sse"),
+          StreamableHTTPConnectionParams(url="HTTP://127.0.0.1:8080/mcp"),
+          StreamableHTTPConnectionParams(url=""),
+          object(),
+      ],
+  )
+  async def test_get_mtls_transport_skips_non_https_urls(
+      self, connection_params
+  ):
+    """Non-HTTPS MCP URLs skip mTLS setup without probing credentials."""
+    manager = MCPSessionManager(connection_params)
+
+    with patch.object(mcp_session_manager_module, "_AIO_SUPPORTED", True):
+      with patch(
+          "google.adk.utils._mtls_utils.use_client_cert_effective",
+          return_value=True,
+      ) as mock_use_client_cert:
+        with patch("google.auth.default") as mock_auth_default:
+          transport = await manager._get_mtls_transport()
+
+    assert transport is None
+    mock_use_client_cert.assert_not_called()
+    mock_auth_default.assert_not_called()
+
+  @pytest.mark.asyncio
   @pytest.mark.skipif(not AIO_SUPPORTED, reason="google.auth.aio not supported")
   @pytest.mark.parametrize(
-      ("use_client_cert", "expected_probes"), [(False, 0), (True, 1)]
+      ("url", "use_client_cert", "expected_probes"),
+      [
+          ("https://localhost:8000/mcp", False, 0),
+          ("https://localhost:8000/mcp", True, 1),
+          ("HTTPS://localhost:8000/mcp", True, 1),
+      ],
   )
   async def test_mtls_probe_follows_google_auth_client_cert_decision(
-      self, monkeypatch, use_client_cert, expected_probes
+      self, monkeypatch, url, use_client_cert, expected_probes
   ):
     """An unset GOOGLE_API_USE_CLIENT_CERTIFICATE defers to google-auth."""
     monkeypatch.delenv("GOOGLE_API_USE_CLIENT_CERTIFICATE", raising=False)
-    manager = MCPSessionManager(
-        StreamableHTTPConnectionParams(url="http://localhost:8000/mcp")
-    )
+    manager = MCPSessionManager(StreamableHTTPConnectionParams(url=url))
 
     with patch(
         "google.auth.transport.mtls.should_use_client_cert",
@@ -1871,7 +1903,7 @@ class TestMCPSessionManager:
   async def test_mtls_probe_runs_once_across_session_creations(self):
     """A server that offers no mTLS is probed once, not once per session."""
     manager = MCPSessionManager(
-        StreamableHTTPConnectionParams(url="http://example.com/mcp")
+        StreamableHTTPConnectionParams(url="https://example.com/mcp")
     )
 
     with patch.dict(
