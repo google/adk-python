@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import copy
 from datetime import datetime
 from datetime import timedelta
@@ -25,6 +26,7 @@ from unittest import mock
 
 from google.adk.events.event import Event
 from google.adk.integrations.mongodb import _client
+from google.adk.integrations.mongodb import _memory_service
 from google.adk.integrations.mongodb import MongoDbMemoryService
 from google.adk.sessions.session import Session
 from google.genai import types
@@ -920,7 +922,7 @@ def _vector_service(**kwargs: Any) -> MongoDbMemoryService:
 async def test_vector_mode_ingest_embeds_in_one_batch() -> None:
   """Vector mode embeds all event texts in one call and stores the vectors."""
   client: Any = _FakeMongoClient()
-  genai_client = mock.MagicMock()
+  genai_client = mock.MagicMock(vertexai=False)
   embedding = mock.MagicMock()
   embedding.values = [0.1, 0.2]
   genai_client.aio.models.embed_content = mock.AsyncMock(
@@ -937,7 +939,10 @@ async def test_vector_mode_ingest_embeds_in_one_batch() -> None:
   )
 
   embed_call = genai_client.aio.models.embed_content.await_args
-  assert embed_call.kwargs["contents"] == ["first memory", "second memory"]
+  assert embed_call.kwargs["contents"] == [
+      types.Content(parts=[types.Part(text="first memory")]),
+      types.Content(parts=[types.Part(text="second memory")]),
+  ]
   assert embed_call.kwargs["model"] == "text-embedding-005"
   docs = list(client["test_db"]["memories"]._docs.values())
   assert len(docs) == 2
@@ -978,7 +983,7 @@ async def test_vector_mode_recall_runs_vector_search(
 async def test_auto_mode_ingest_stores_plain_text_without_embeddings() -> None:
   """Auto mode stores plain text; Atlas embeds it, not the genai client."""
   client: Any = _FakeMongoClient()
-  genai_client = mock.MagicMock()
+  genai_client = mock.MagicMock(vertexai=False)
   svc = MongoDbMemoryService(
       mongo_client=client,
       database_name="test_db",
@@ -1027,7 +1032,7 @@ async def test_auto_mode_recall_sends_query_text(
 
 def _embedding_client(dims: int) -> mock.MagicMock:
   """A genai client mock that embeds every text as a `dims`-long vector."""
-  genai_client = mock.MagicMock()
+  genai_client = mock.MagicMock(vertexai=False)
 
   async def embed_content(*, model, contents, config):
     del model, config
@@ -1136,7 +1141,7 @@ async def test_memories_collection_created_concurrently_is_tolerated() -> None:
 async def test_blank_query_skips_vector_search() -> None:
   """A blank query returns nothing without embedding or searching."""
   client: Any = _FakeMongoClient()
-  genai_client = mock.MagicMock()
+  genai_client = mock.MagicMock(vertexai=False)
   svc = _vector_service(mongo_client=client, genai_client=genai_client)
 
   response = await svc.search_memory(app_name=APP, user_id=USER, query="  ")
@@ -1149,7 +1154,7 @@ async def test_blank_query_skips_vector_search() -> None:
 async def test_embedding_dimension_mismatch_raises() -> None:
   """Vectors not sized for the index are rejected instead of lost."""
   client: Any = _FakeMongoClient()
-  genai_client = mock.MagicMock()
+  genai_client = mock.MagicMock(vertexai=False)
   genai_client.aio.models.embed_content = mock.AsyncMock(
       return_value=mock.MagicMock(embeddings=[mock.MagicMock(values=[0.1])])
   )
@@ -1181,13 +1186,14 @@ async def test_vector_index_created_concurrently_is_tolerated() -> None:
 async def test_vector_mode_ingest_embeds_in_batches() -> None:
   """Large sessions are embedded in several requests, in order."""
   client: Any = _FakeMongoClient()
-  genai_client = mock.MagicMock()
+  genai_client = mock.MagicMock(vertexai=False)
 
   async def embed_content(*, model, contents, config):
     del model, config
     return mock.MagicMock(
         embeddings=[
-            mock.MagicMock(values=[float(text.split()[1])]) for text in contents
+            mock.MagicMock(values=[float(content.parts[0].text.split()[1])])
+            for content in contents
         ]
     )
 
@@ -1211,10 +1217,135 @@ async def test_vector_mode_ingest_embeds_in_batches() -> None:
   )
 
 
+async def test_vertex_single_content_model_embeds_one_text_per_call() -> None:
+  """On Vertex, gemini-embedding-2 gets one request per text, in order."""
+  client: Any = _FakeMongoClient()
+  genai_client = mock.MagicMock(vertexai=True)
+
+  async def embed_content(*, model, contents, config):
+    del model, config
+    assert len(contents) == 1
+    return mock.MagicMock(
+        embeddings=[
+            mock.MagicMock(values=[float(contents[0].parts[0].text.split()[1])])
+        ]
+    )
+
+  genai_client.aio.models.embed_content = mock.AsyncMock(
+      side_effect=embed_content
+  )
+  svc = _vector_service(
+      mongo_client=client,
+      genai_client=genai_client,
+      embedding_model_name="gemini-embedding-2",
+      embedding_output_dimensionality=1,
+  )
+  texts = [f"memory {i}" for i in range(25)]
+
+  await svc.add_session_to_memory(_session_with_texts(*texts))
+
+  calls = genai_client.aio.models.embed_content.await_args_list
+  assert sorted(c.kwargs["contents"][0].parts[0].text for c in calls) == sorted(
+      texts
+  )
+  docs = client["test_db"]["memories"]._docs.values()
+  assert len(docs) == 25
+  assert all(
+      doc["embedding"] == [float(doc["text"].split()[1])] for doc in docs
+  )
+
+
+async def test_vertex_batch_model_embeds_in_one_call() -> None:
+  """On Vertex, text-embedding-005 still embeds a batch in one request."""
+  client: Any = _FakeMongoClient()
+  genai_client = mock.MagicMock(vertexai=True)
+  embedding = mock.MagicMock(values=[0.1, 0.2])
+  genai_client.aio.models.embed_content = mock.AsyncMock(
+      return_value=mock.MagicMock(embeddings=[embedding, embedding, embedding])
+  )
+  svc = _vector_service(
+      mongo_client=client,
+      genai_client=genai_client,
+      embedding_output_dimensionality=2,
+  )
+
+  await svc.add_session_to_memory(_session_with_texts("one", "two", "three"))
+
+  embed_call = genai_client.aio.models.embed_content.await_args
+  assert genai_client.aio.models.embed_content.await_count == 1
+  assert embed_call.kwargs["model"] == "text-embedding-005"
+  assert len(embed_call.kwargs["contents"]) == 3
+
+
+@pytest.mark.parametrize(
+    "model",
+    [
+        "gemini-embedding-2",
+        "gemini-embedding-001",
+        "gemini-embedding-exp-03-07",
+        "text-embedding-005",
+        "text-multilingual-embedding-002",
+        "multimodalembedding@001",
+        "publishers/meta/models/some-embedding-maas",
+    ],
+)
+def test_one_content_per_request_matches_sdk(model: str) -> None:
+  """The Vertex single-content rule tracks the SDK's private helper."""
+  transformers = pytest.importorskip("google.genai._transformers")
+  sdk_rule = getattr(transformers, "t_is_vertex_embed_content_model", None)
+  if sdk_rule is None:
+    pytest.skip("google-genai no longer has t_is_vertex_embed_content_model")
+
+  vertex = mock.MagicMock(vertexai=True)
+  ai_studio = mock.MagicMock(vertexai=False)
+
+  assert _memory_service._embeds_one_content_per_request(
+      vertex, model
+  ) == sdk_rule(model)
+  assert not _memory_service._embeds_one_content_per_request(ai_studio, model)
+
+
+async def test_vertex_failed_embed_cancels_sibling_requests() -> None:
+  """One failed single-text request cancels the rest of its chunk."""
+  client: Any = _FakeMongoClient()
+  genai_client = mock.MagicMock(vertexai=True)
+  cancelled = []
+
+  async def embed_content(*, model, contents, config):
+    del model, config
+    text = contents[0].parts[0].text
+    if text == "memory 1":
+      raise RuntimeError("quota exceeded")
+    try:
+      await asyncio.sleep(10)
+    except asyncio.CancelledError:
+      cancelled.append(text)
+      raise
+    return mock.MagicMock(embeddings=[mock.MagicMock(values=[0.1])])
+
+  genai_client.aio.models.embed_content = mock.AsyncMock(
+      side_effect=embed_content
+  )
+  svc = _vector_service(
+      mongo_client=client,
+      genai_client=genai_client,
+      embedding_model_name="gemini-embedding-2",
+      embedding_output_dimensionality=1,
+  )
+
+  with pytest.raises(RuntimeError, match="Failed to embed memory texts"):
+    await svc.add_session_to_memory(
+        _session_with_texts("memory 0", "memory 1", "memory 2")
+    )
+
+  assert sorted(cancelled) == ["memory 0", "memory 2"]
+  assert not client["test_db"]["memories"]._docs
+
+
 async def test_embedding_count_mismatch_raises() -> None:
   """A response with the wrong number of embeddings is rejected."""
   client: Any = _FakeMongoClient()
-  genai_client = mock.MagicMock()
+  genai_client = mock.MagicMock(vertexai=False)
   embedding = mock.MagicMock(values=[0.1])
   genai_client.aio.models.embed_content = mock.AsyncMock(
       return_value=mock.MagicMock(embeddings=[embedding])
