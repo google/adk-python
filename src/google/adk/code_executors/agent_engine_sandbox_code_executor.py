@@ -40,6 +40,13 @@ logger = logging.getLogger('google_adk.' + __name__)
 if TYPE_CHECKING:
   import agentplatform
 
+# Segment separating a sandbox resource name from its parent Agent Engine name.
+# Used to bind a session-supplied sandbox name to this executor's engine. The
+# parent prefix is compared as a string rather than matched against a strict
+# pattern because engine and sandbox IDs are opaque identifiers, and a strict
+# pattern would reject valid names the service itself returned.
+_SANDBOX_SEGMENT = '/sandboxEnvironments/'
+
 
 class AgentEngineSandboxCodeExecutor(BaseCodeExecutor):
   """A code executor that uses Agent Engine Code Execution Sandbox to execute code.
@@ -204,11 +211,41 @@ class AgentEngineSandboxCodeExecutor(BaseCodeExecutor):
       create_new_sandbox = False
       if sandbox_name is None:
         create_new_sandbox = True
+      elif not self._is_sandbox_name_in_scope(sandbox_name):
+        # The name came from session state, which callers can populate through
+        # the session APIs, so it is not trusted input. Reusing it without
+        # binding it to this executor's engine lets a caller direct code
+        # execution into a sandbox belonging to another user or tenant of the
+        # same shared engine, which this executor's service identity is still
+        # authorized to reach. Drop it and provision our own instead.
+        logger.warning(
+            'Ignoring session-supplied sandbox name %r: it is not a sandbox of'
+            ' this executor Agent Engine %r. Provisioning a new sandbox.',
+            sandbox_name,
+            self.agent_engine_resource_name,
+        )
+        sandbox_name = None
+        create_new_sandbox = True
       else:
         # Check if the sandbox is still running OR already expired due to ttl.
         try:
           sandbox = self._get_api_client().sandboxes.get(name=sandbox_name)
           if sandbox is None or sandbox.state != 'STATE_RUNNING':
+            create_new_sandbox = True
+          elif not self._is_sandbox_owned_by_session(
+              sandbox, invocation_context.session
+          ):
+            # The sandbox belongs to this engine but was provisioned for a
+            # different app/user. Sandboxes of a shared engine are siblings
+            # the executor's service identity is authorized to reach, so this
+            # is the only check that keeps one tenant out of another's.
+            logger.warning(
+                'Ignoring session-supplied sandbox name %r: it is owned by a'
+                ' different app/user than session %r. Provisioning a new'
+                ' sandbox.',
+                sandbox_name,
+                getattr(invocation_context.session, 'id', None),
+            )
             create_new_sandbox = True
         except exceptions.NotFound:
           create_new_sandbox = True
@@ -230,6 +267,7 @@ class AgentEngineSandboxCodeExecutor(BaseCodeExecutor):
                 # state will be lost.
                 display_name='default_sandbox',
                 ttl='31536000s',
+                owner=self._expected_sandbox_owner(invocation_context.session),
             ),
         )
         sandbox_name = cast(str, operation.response.name)
@@ -331,3 +369,77 @@ class AgentEngineSandboxCodeExecutor(BaseCodeExecutor):
       raise ValueError(f'resource name {resource_name} is not valid.')
 
     return match.groups()[0], match.groups()[1]
+
+  def _is_sandbox_name_in_scope(self, sandbox_name: object) -> bool:
+    """Returns whether a session-supplied sandbox name belongs to this engine.
+
+    The sandbox name is read from ``session.state``, which a caller can
+    populate through the session APIs, so it is not trusted input. A sandbox is
+    only usable by this executor if its name is a sandbox resource name whose
+    parent is this executor's own Agent Engine.
+
+    Sandboxes are created with ``name=self.agent_engine_resource_name``, so in a
+    multi-tenant deployment every user's sandbox is a sibling under one shared
+    engine that the executor's service identity legitimately owns. No
+    server-side authorization check can tell one user's sandbox from another's,
+    which makes this binding the only thing separating tenants.
+
+    Args:
+      sandbox_name: The resource name read from session state.
+
+    Returns:
+      True if the name is a sandbox of ``self.agent_engine_resource_name``.
+    """
+    if self.agent_engine_resource_name is None:
+      # No engine to bind against, so no session-supplied name can be trusted.
+      return False
+    if not isinstance(sandbox_name, str):
+      return False
+
+    separator = sandbox_name.find(_SANDBOX_SEGMENT)
+    if separator <= 0:
+      return False
+
+    parent_engine = sandbox_name[:separator]
+    return parent_engine == self.agent_engine_resource_name
+
+  def _expected_sandbox_owner(self, session: object) -> str | None:
+    """Returns the owner string that ties a sandbox to this session's tenant.
+
+    Returns None when the session does not carry usable identity, in which case
+    no owner binding is applied or enforced.
+    """
+    app_name = getattr(session, 'app_name', None)
+    user_id = getattr(session, 'user_id', None)
+    if not isinstance(app_name, str) or not isinstance(user_id, str):
+      return None
+    return f'adk-app:{app_name};user:{user_id}'
+
+  def _is_sandbox_owned_by_session(
+      self, sandbox: object, session: object
+  ) -> bool:
+    """Returns whether a fetched sandbox was provisioned for this session.
+
+    The ``owner`` attribute is a server-side field set at creation time, so
+    unlike the name in session state it cannot be forged by a caller who can
+    only write their own state. Sandboxes created before owner binding existed
+    have no owner; those are still engine-scoped and remain reusable.
+
+    Args:
+      sandbox: The resource returned by ``sandboxes.get``.
+      session: The session whose code execution is being served.
+
+    Returns:
+      True if the sandbox may be reused by this session.
+    """
+    expected_owner = self._expected_sandbox_owner(session)
+    if expected_owner is None:
+      # No session identity available to bind against.
+      return True
+
+    owner = getattr(sandbox, 'owner', None)
+    if not isinstance(owner, str) or not owner:
+      # Legacy sandbox provisioned without an owner.
+      return True
+
+    return owner == expected_owner
