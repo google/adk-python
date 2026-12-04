@@ -35,6 +35,7 @@ from packaging.version import InvalidVersion
 from packaging.version import Version
 from typing_extensions import override
 
+from ...artifacts import artifact_util
 from ...errors.input_validation_error import InputValidationError
 from ...platform import time as platform_time
 
@@ -264,8 +265,14 @@ class _ObjectMetadata:
 
   @property
   def user_metadata(self) -> dict[str, Any]:
-    """Returns caller-supplied metadata with ADK bookkeeping keys removed."""
-    return _user_metadata(self.raw_metadata)
+    """Returns caller-supplied metadata with ADK bookkeeping keys removed.
+
+    Metadata that ``GcsArtifactService`` stored as JSON is decoded the same way
+    that service decodes it.
+    """
+    return artifact_util.decode_gcs_custom_metadata(
+        _user_metadata(self.raw_metadata)
+    )
 
 
 class _BackendAdapter(abc.ABC):
