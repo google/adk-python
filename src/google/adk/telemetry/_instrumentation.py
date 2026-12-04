@@ -14,6 +14,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import dataclasses
 import logging
@@ -1022,7 +1023,7 @@ async def record_tool_execution(
   start_time = time.monotonic()
   workflow_scope = _workflow_scope()
   busy_intervals = _busy_intervals()
-  caught_error: Exception | None = None
+  caught_error: BaseException | None = None
   detected_error_type: str | None = None
   span: trace.Span | None = None
   span_name = f"execute_tool {tool.name}"
@@ -1038,7 +1039,7 @@ async def record_tool_execution(
       )
       try:
         yield tel_ctx
-      except Exception as e:
+      except (Exception, asyncio.CancelledError) as e:
         caught_error = e
         raise
       finally:
@@ -1249,7 +1250,7 @@ def _dispatch_skill_telemetry(
     skill_telemetry: SkillTelemetry,
     invocation_context: InvocationContext,
     workflow_scope: _WorkflowScope | None,
-    error: Exception | None = None,
+    error: BaseException | None = None,
     error_type: str | None = None,
 ) -> None:
   """Selects and attaches the correct skill telemetry to the enclosing tool execution span.
