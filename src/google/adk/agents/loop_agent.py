@@ -123,6 +123,11 @@ class LoopAgent(BaseAgent):
             if ctx.should_pause_invocation(event):
               pause_invocation = True
 
+        # A resumed sub-agent still waiting on a long-running call yields no
+        # pausing event, so check for unanswered calls before moving on.
+        if ctx.is_resumable and ctx._has_open_interrupts():
+          pause_invocation = True
+
         if should_exit or pause_invocation:
           break  # break inner for loop
 

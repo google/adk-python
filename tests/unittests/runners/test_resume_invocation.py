@@ -20,7 +20,9 @@ from typing import AsyncGenerator
 from google.adk.agents.base_agent import BaseAgent
 from google.adk.agents.invocation_context import InvocationContext
 from google.adk.agents.llm_agent import LlmAgent
+from google.adk.agents.loop_agent import LoopAgent
 from google.adk.agents.parallel_agent import ParallelAgent
+from google.adk.agents.sequential_agent import SequentialAgent
 from google.adk.apps.app import App
 from google.adk.apps.app import ResumabilityConfig
 from google.adk.events.event import Event
@@ -494,3 +496,139 @@ async def test_resumable_parallel_agent_escalation_short_circuits_persisted_run(
   assert not await runner.run_async(
       invocation_id=invocation_events[0].invocation_id
   )
+
+
+def _long_running_calls(events: list[Event]) -> list[types.FunctionCall]:
+  return [
+      fc
+      for event in events
+      for fc in event.get_function_calls()
+      if fc.name == "test_tool"
+  ]
+
+
+def _answer(function_call: types.FunctionCall) -> types.Content:
+  return testing_utils.UserContent(
+      Part(
+          function_response=FunctionResponse(
+              id=function_call.id,
+              name=function_call.name,
+              response={"result": "approved"},
+          )
+      )
+  )
+
+
+def _texts(events: list[Event]) -> list[tuple[str, str]]:
+  return [
+      (event.author, part.text)
+      for event in events
+      if event.content
+      for part in event.content.parts or []
+      if part.text
+  ]
+
+
+@pytest.mark.parametrize("workflow_agent_cls", [SequentialAgent, LoopAgent])
+@pytest.mark.asyncio
+async def test_answering_one_of_two_long_running_calls_keeps_workflow_paused(
+    workflow_agent_cls,
+):
+  """A sub-agent still waiting on a call keeps its workflow paused."""
+  first_agent = LlmAgent(
+      name="first_agent",
+      model=testing_utils.MockModel.create(
+          responses=[
+              [
+                  Part.from_function_call(name="test_tool", args={}),
+                  Part.from_function_call(name="test_tool", args={}),
+              ],
+              "first agent done",
+          ]
+      ),
+      tools=[LongRunningFunctionTool(func=test_tool)],
+  )
+  next_agent = LlmAgent(
+      name="next_agent",
+      model=testing_utils.MockModel.create(responses=["next agent done"]),
+  )
+  kwargs = {"max_iterations": 1} if workflow_agent_cls is LoopAgent else {}
+  runner = testing_utils.InMemoryRunner(
+      app=App(
+          name="test_app",
+          root_agent=workflow_agent_cls(
+              name="root_agent",
+              sub_agents=[first_agent, next_agent],
+              **kwargs,
+          ),
+          resumability_config=ResumabilityConfig(is_resumable=True),
+      )
+  )
+  first_call, second_call = _long_running_calls(
+      await runner.run_async("test user query")
+  )
+
+  # The second call is still unanswered, so nothing may run yet.
+  assert not await runner.run_async(new_message=_answer(first_call))
+
+  events = await runner.run_async(new_message=_answer(second_call))
+  assert _texts(events) == [
+      ("first_agent", "first agent done"),
+      ("next_agent", "next agent done"),
+  ]
+  assert events[-1].author == "root_agent"
+  assert events[-1].actions.end_of_agent
+
+
+@pytest.mark.asyncio
+async def test_answering_one_parallel_branch_keeps_sequential_agent_paused():
+  """The step after a ParallelAgent waits for every branch's answer."""
+
+  def branch(name: str) -> LlmAgent:
+    return LlmAgent(
+        name=name,
+        model=testing_utils.MockModel.create(
+            responses=[
+                Part.from_function_call(name="test_tool", args={}),
+                f"{name} done",
+            ]
+        ),
+        tools=[LongRunningFunctionTool(func=test_tool)],
+    )
+
+  next_agent = LlmAgent(
+      name="next_agent",
+      model=testing_utils.MockModel.create(responses=["next agent done"]),
+  )
+  runner = testing_utils.InMemoryRunner(
+      app=App(
+          name="test_app",
+          root_agent=SequentialAgent(
+              name="root_agent",
+              sub_agents=[
+                  ParallelAgent(
+                      name="parallel_agent",
+                      sub_agents=[branch("branch_a"), branch("branch_b")],
+                  ),
+                  next_agent,
+              ],
+          ),
+          resumability_config=ResumabilityConfig(is_resumable=True),
+      )
+  )
+  calls = {
+      event.author: fc
+      for event in await runner.run_async("test user query")
+      for fc in event.get_function_calls()
+  }
+
+  events = await runner.run_async(new_message=_answer(calls["branch_a"]))
+  assert _texts(events) == [("branch_a", "branch_a done")]
+
+  events = await runner.run_async(new_message=_answer(calls["branch_b"]))
+  assert _texts(events) == [
+      ("branch_b", "branch_b done"),
+      ("next_agent", "next agent done"),
+  ]
+  assert events[-1].author == "root_agent"
+  assert events[-1].actions.end_of_agent
