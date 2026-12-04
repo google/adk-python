@@ -127,11 +127,16 @@ class OAuth2CredentialExchanger(BaseAuthCredentialExchanger):
       return
 
     try:
+      old_refresh_token = auth_credential.oauth2.refresh_token
       tokens = client.refresh_token(
           url=token_endpoint,
-          refresh_token=auth_credential.oauth2.refresh_token,
+          refresh_token=old_refresh_token,
       )
       update_credential_with_tokens(auth_credential, tokens)
+      # RFC 6749 section 6: issuing a new refresh_token is optional;
+      # keep the existing one when the authorization server omits it.
+      if not auth_credential.oauth2.refresh_token:
+        auth_credential.oauth2.refresh_token = old_refresh_token
       logger.debug("Successfully refreshed OAuth2 tokens")
     except (AuthlibBaseError, RequestException) as e:
       logger.warning(

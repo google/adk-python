@@ -148,6 +148,60 @@ class TestOAuth2CredentialRefresher:
     assert result.oauth2.refresh_token == "refreshed_refresh_token"
     mock_client.refresh_token.assert_called_once()
 
+  @patch("google.adk.auth.oauth2_credential_util.OAuth2Session")
+  @pytest.mark.asyncio
+  async def test_refresh_token_omitted_preserves_existing_refresh_token(
+      self, mock_oauth2_session
+  ):
+    """RFC 6749 §6: omitting refresh_token preserves it across refreshes."""
+    mock_client = Mock()
+    mock_oauth2_session.return_value = mock_client
+    now = int(time.time())
+    mock_client.refresh_token.side_effect = [
+        OAuth2Token({
+            "access_token": "fresh_token_2",
+            "expires_at": now - 10,
+            "expires_in": 3600,
+        }),
+        OAuth2Token({
+            "access_token": "fresh_token_3",
+            "expires_at": now + 3600,
+            "expires_in": 3600,
+        }),
+    ]
+
+    scheme = OpenIdConnectWithConfig(
+        type_="openIdConnect",
+        openId_connect_url=(
+            "https://example.com/.well-known/openid_configuration"
+        ),
+        authorization_endpoint="https://example.com/auth",
+        token_endpoint="https://example.com/token",
+        scopes=["openid"],
+    )
+    credential = AuthCredential(
+        auth_type=AuthCredentialTypes.OPEN_ID_CONNECT,
+        oauth2=OAuth2Auth(
+            client_id="test_client_id",
+            client_secret="test_client_secret",
+            access_token="expired_token_1",
+            refresh_token="rt_original",
+            expires_at=now - 60,
+        ),
+    )
+
+    refresher = OAuth2CredentialRefresher()
+    first = await refresher.refresh(credential, scheme)
+    assert first.oauth2 is not None
+    assert first.oauth2.access_token == "fresh_token_2"
+    assert first.oauth2.refresh_token == "rt_original"
+
+    second = await refresher.refresh(first, scheme)
+    assert second.oauth2 is not None
+    assert second.oauth2.access_token == "fresh_token_3"
+    assert second.oauth2.refresh_token == "rt_original"
+    assert mock_client.refresh_token.call_count == 2
+
   @pytest.mark.asyncio
   async def test_refresh_no_oauth2_credential(self):
     """Test refresh with no OAuth2 credential returns original."""
