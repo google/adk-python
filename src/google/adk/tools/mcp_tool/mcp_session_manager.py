@@ -908,7 +908,15 @@ class MCPSessionManager:
 
   async def _get_mtls_transport(self) -> _GoogleAuthAsyncTransport | None:
     """Attempts to create a _GoogleAuthAsyncTransport for mTLS, caching the outcome per loop."""
-    if isinstance(self._connection_params, StdioConnectionParams):
+    if not isinstance(
+        self._connection_params,
+        (SseConnectionParams, StreamableHTTPConnectionParams),
+    ):
+      return None
+
+    # Client certificates only apply to TLS; skip probing on plain HTTP URLs.
+    parsed_url = urllib.parse.urlparse(self._connection_params.url)
+    if parsed_url.scheme != 'https':
       return None
 
     if not _AIO_SUPPORTED:
@@ -936,8 +944,7 @@ class MCPSessionManager:
           google.auth.default, scopes=scopes
       )
 
-      target_url = self._connection_params.url
-      target_host = urllib.parse.urlparse(target_url).netloc
+      target_host = parsed_url.netloc
 
       credentials = _RefreshableAsyncCredentials(
           sync_credentials, target_host=target_host
