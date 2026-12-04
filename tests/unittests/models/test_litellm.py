@@ -19,6 +19,10 @@ import logging
 import os
 import sys
 import tempfile
+from typing import Annotated
+from typing import Callable
+from typing import ForwardRef
+from typing import Literal
 import unittest
 from unittest.mock import ANY
 from unittest.mock import AsyncMock
@@ -62,6 +66,7 @@ from google.adk.models.lite_llm import _model_response_to_generate_content_respo
 from google.adk.models.lite_llm import _parse_deepseek_tool_calls_from_text
 from google.adk.models.lite_llm import _parse_tool_call_arguments
 from google.adk.models.lite_llm import _parse_tool_calls_from_text
+from google.adk.models.lite_llm import _prepare_litellm_response_format
 from google.adk.models.lite_llm import _redact_file_uri_for_log
 from google.adk.models.lite_llm import _redirect_litellm_loggers_to_stdout
 from google.adk.models.lite_llm import _safe_json_serialize
@@ -14653,6 +14658,179 @@ class TestParseToolCallArguments:
     with caplog.at_level(logging.WARNING, logger="google_adk"):
       _parse_tool_call_arguments('{"a": 1}', function_name="test_fn")
     assert "Repaired" not in caplog.text
+
+
+_ENUM_OUTPUT_SCHEMA = {"type": "string", "enum": ["yes", "no"]}
+_ARRAY_OUTPUT_SCHEMA = {"type": "array", "items": {"type": "integer"}}
+_MAP_OUTPUT_SCHEMA = {
+    "type": "object",
+    "additionalProperties": {"type": "integer"},
+}
+
+
+@pytest.mark.parametrize("model", ["openai/gpt-4o", "gemini/gemini-2.5-flash"])
+@pytest.mark.parametrize(
+    "schema,expected",
+    [
+        (
+            list[_StructuredOutput],
+            {"type": "array", "items": {"$ref": "#/$defs/_StructuredOutput"}},
+        ),
+        (int, {"type": "integer"}),
+        (dict[str, int], _MAP_OUTPUT_SCHEMA),
+        (Literal["yes", "no"], _ENUM_OUTPUT_SCHEMA),
+        (_ARRAY_OUTPUT_SCHEMA, _ARRAY_OUTPUT_SCHEMA),
+        (_MAP_OUTPUT_SCHEMA, _MAP_OUTPUT_SCHEMA),
+        (Annotated[_StructuredOutput, Field(description="d")], None),
+    ],
+)
+def test_output_schema_format(schema, expected, model, caplog):
+  gemini = model.startswith("gemini/")
+  formatted = _to_litellm_response_format(schema, model)
+  if expected and "additionalProperties" in expected and not gemini:
+    assert (
+        formatted is None and "Unsupported response_schema type" in caplog.text
+    )
+    return
+  assert formatted["type"] == ("json_object" if gemini else "json_schema")
+  if not gemini:
+    assert formatted["json_schema"]["strict"] is True
+  actual = dict(
+      formatted["response_schema"]
+      if gemini
+      else formatted["json_schema"]["schema"]
+  )
+  defs = actual.pop("$defs", {})
+  if expected is None:
+    assert "value" in defs["_StructuredOutput"]["properties"]
+    assert actual["description"] == "d"
+    if gemini:
+      assert actual["$ref"] == "#/$defs/_StructuredOutput"
+    else:
+      assert actual["type"] == "object" and "$ref" not in actual
+      assert actual["properties"] == defs["_StructuredOutput"]["properties"]
+      assert actual["required"] == ["value"]
+  else:
+    if schema == list[_StructuredOutput]:
+      assert "_StructuredOutput" in defs
+    assert actual == (
+        expected
+        if gemini
+        else {
+            "type": "object",
+            "properties": {"response": expected},
+            "required": ["response"],
+            "additionalProperties": False,
+        }
+    )
+
+
+@pytest.mark.parametrize("model", ["openai/gpt-4o", "gemini/gemini-2.5-flash"])
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize(
+    "case",
+    "integer zero list literal array model object map malformed missing "
+    "fallback precedence basemodel override unicode unicode-malformed".split(),
+)
+async def test_output_schema_reply(
+    case, model, stream, mock_client, mock_acompletion, mock_completion
+):
+  class ResponseModel(BaseModel):
+    response: int
+
+  schema, wire, expected = {
+      "integer": (int, '{"response": 7}', "7"),
+      "zero": (int, '{"response": 0}', "0"),
+      "list": (
+          list[_StructuredOutput],
+          '{"response": [{"value": 2}]}',
+          '[{"value": 2}]',
+      ),
+      "literal": (Literal["yes", "no"], '{"response": "yes"}', '"yes"'),
+      "array": (_ARRAY_OUTPUT_SCHEMA, '{"response": []}', "[]"),
+      "model": (_StructuredOutput, '{"value": 7}', '{"value": 7}'),
+      "object": (
+          {"type": "object", "properties": {"response": {"type": "integer"}}},
+          '{"response": 7}',
+          '{"response": 7}',
+      ),
+      "map": (dict[str, int], '{"response": 7}', '{"response": 7}'),
+      "malformed": (int, '{"response":', '{"response":'),
+      "missing": (int, '{"other": 7}', '{"other": 7}'),
+      "fallback": (_ENUM_OUTPUT_SCHEMA, '{"response": "yes"}', '"yes"'),
+      "precedence": (_StructuredOutput, '{"value": 7}', '{"value": 7}'),
+      "basemodel": (ResponseModel, '{"response": 7}', '{"response": 7}'),
+      "override": (int, '{"response": 7}', '{"response": 7}'),
+      "unicode": (str, '{"response": "héllo"}', '"héllo"'),
+      "unicode-malformed": (str, '{"response": "héllo', '{"response": "héllo'),
+  }[case]
+  request = LlmRequest(model=model)
+  request.set_output_schema(schema)
+  if case in ("fallback", "precedence"):
+    request.config.response_json_schema = _ENUM_OUTPUT_SCHEMA
+    request.config.response_schema = schema if case == "precedence" else None
+    if case == "fallback" and model.startswith("gemini/"):
+      wire = expected
+  caller_format = {"type": "json_object"}
+  llm = LiteLlm(
+      model=model,
+      llm_client=mock_client,
+      **({"response_format": caller_format} if case == "override" else {}),
+  )
+  thoughts = case.startswith("unicode")
+  fragments = [wire[:3], wire[3:]]
+  if stream:
+    deltas = [{"reasoning_content": "thinking..."}] if thoughts else []
+    mock_completion.return_value = iter(
+        _reasoning_stream_chunks(deltas + [{"content": t} for t in fragments])
+    )
+  else:
+    message = ChatCompletionAssistantMessage(
+        role="assistant",
+        content=wire,
+        **({"reasoning_content": "thinking..."} if thoughts else {}),
+    )
+    mock_acompletion.return_value = ModelResponse(
+        choices=[Choices(message=message)]
+    )
+  responses = [
+      r async for r in llm.generate_content_async(request, stream=stream)
+  ]
+  call = mock_completion.call_args if stream else mock_acompletion.call_args
+  assert call.kwargs["response_format"] == (
+      caller_format
+      if case == "override"
+      else _to_litellm_response_format(schema, model)
+  )
+  parts = responses[-1].content.parts
+  assert parts[-1].text == (wire if model.startswith("gemini/") else expected)
+  if thoughts:
+    assert (
+        len(parts) == 2 and parts[0].thought and parts[0].text == "thinking..."
+    )
+    assert not parts[1].thought
+  elif stream:
+    assert [
+        r.content.parts[0].text for r in responses if r.partial
+    ] == fragments
+
+
+@pytest.mark.parametrize("model", ["openai/gpt-4o", "gemini/gemini-2.5-flash"])
+@pytest.mark.parametrize(
+    "schema",
+    [
+        object(),
+        Callable[[int], str],
+        ForwardRef("MissingSchema"),
+        Annotated[int, Field(discriminator="kind")],
+    ],
+)
+def test_unsupported_output_schema_warns_and_skips_format(
+    schema, model, caplog
+):
+  assert _to_litellm_response_format(schema, model) is None
+  assert _prepare_litellm_response_format(schema, model) == (None, False)
+  assert "Unsupported response_schema type" in caplog.text
 
 
 def test_append_fallback_user_content_skips_transient_content():
