@@ -25,6 +25,7 @@ import functools
 import hashlib
 import json
 import logging
+import re
 import sys
 import threading
 import time
@@ -281,15 +282,35 @@ _INVALID_REQUEST_ERROR_CODE = -32600
 # 2.x raises INVALID_REQUEST for ordinary bad requests too, so that spelling
 # counts only alongside the message the SDK pairs with the 404.
 _SESSION_TERMINATED_MESSAGE = 'Session terminated'
+# When the 404 carries a JSON-RPC error body, the 2.x SDK surfaces the
+# server's own error instead of the message above: python-sdk servers answer
+# INVALID_REQUEST ("Session not found", or "Not Found: Invalid or expired
+# session ID" in older releases) and TypeScript SDK servers answer -32001
+# ("Session not found").
+_SESSION_NOT_FOUND_ERROR_CODE = -32001
+# Matched whole: a tool's own INVALID_REQUEST about some other session (a
+# browser or chat session, say) must not pass for a lost MCP session, since that
+# triggers a retry that assumes the tool never ran.
+_SESSION_LOST_MESSAGE = re.compile(
+    r'session not found'
+    r'|not found: invalid or expired session id'
+    r'|not found: session has been terminated',
+    re.IGNORECASE,
+)
 
 
 def _reports_session_terminated(exc: McpError) -> bool:
   """Whether this MCP error is the server's own session-terminated report."""
   if exc.error.code == _SESSION_TERMINATED_ERROR_CODE:
     return True
+  if exc.error.code == _INVALID_REQUEST_ERROR_CODE and (
+      exc.error.message == _SESSION_TERMINATED_MESSAGE
+  ):
+    return True
   return bool(
-      exc.error.code == _INVALID_REQUEST_ERROR_CODE
-      and exc.error.message == _SESSION_TERMINATED_MESSAGE
+      exc.error.code
+      in (_INVALID_REQUEST_ERROR_CODE, _SESSION_NOT_FOUND_ERROR_CODE)
+      and _SESSION_LOST_MESSAGE.fullmatch((exc.error.message or '').strip())
   )
 
 
