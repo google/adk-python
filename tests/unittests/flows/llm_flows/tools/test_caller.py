@@ -29,11 +29,13 @@ from google.adk.agents.llm_agent import LlmAgent
 from google.adk.events.event_actions import EventActions
 from google.adk.flows.llm_flows import functions
 from google.adk.flows.llm_flows.tools import _caller as _tool_caller
+from google.adk.flows.llm_flows.tools._batch_executor import _KEPT_FUNCTION_RESPONSE_EVENT_ATTR
 from google.adk.plugins.base_plugin import BasePlugin
 from google.adk.plugins.multimodal_tool_results_plugin import MultimodalToolResultsPlugin
 from google.adk.telemetry import tracing
 from google.adk.tools.base_tool import BaseTool
 from google.adk.tools.function_tool import FunctionTool
+from google.adk.tools.tool_confirmation import ToolConfirmation
 from google.adk.tools.tool_context import ToolContext
 from google.genai import types
 from opentelemetry.sdk.trace import TracerProvider
@@ -179,6 +181,74 @@ async def test_execute_single_prepared_call_runs_tool_runner() -> None:
   fr = event.content.parts[0].function_response
   assert fr is not None
   assert fr.response == {'val': 84}
+
+
+@pytest.mark.asyncio
+async def test_execute_single_prepared_call_keeps_none_result_when_after_tool_callback_raises() -> (
+    None
+):
+  """A None tool result survives an after-tool callback raising.
+
+  The resumed confirmed call's tool returned nothing, so its response
+  is `{'result': None}`. The callback failure must not lose it: the
+  error carries the completed response event, so a retried approval
+  does not run the tool again.
+  """
+  tool = BaseTool(name='none_tool', description='desc')
+  tool_context = mock.create_autospec(ToolContext, instance=True)
+  tool_context.actions = EventActions()
+  tool_context.function_call_id = 'call-1'
+  tool_context.tool_confirmation = ToolConfirmation(confirmed=True)
+
+  fc = types.FunctionCall(name='none_tool', id='call-1', args={})
+  prepared = _tool_caller._PreparedFunctionCall(
+      function_call=fc,
+      tool=tool,
+      tool_context=tool_context,
+      function_args={},
+      contextvars_snapshot=contextvars.copy_context(),
+  )
+
+  invocation_context = mock.create_autospec(InvocationContext, instance=True)
+  invocation_context.invocation_id = 'inv-1'
+  invocation_context.branch = 'main'
+  invocation_context.agent = mock.Mock()
+  invocation_context.agent.name = 'test_agent'
+  invocation_context.plugin_manager = mock.AsyncMock()
+  invocation_context.plugin_manager.run_before_tool_callback.return_value = None
+  invocation_context.plugin_manager.run_after_tool_callback.return_value = None
+
+  def raising_after_tool(
+      tool: BaseTool,
+      args: dict[str, Any],
+      tool_context: ToolContext,
+      tool_response: dict[str, Any],
+  ) -> None:
+    raise RuntimeError('callback failed')
+
+  agent = mock.create_autospec(LlmAgent, instance=True)
+  agent.name = 'test_agent'
+  agent.canonical_before_tool_callbacks = []
+  agent.canonical_after_tool_callbacks = [raising_after_tool]
+
+  async def mock_runner() -> None:
+    return None
+
+  with pytest.raises(RuntimeError, match='callback failed') as exc_info:
+    await _tool_caller._execute_single_prepared_call(
+        invocation_context,
+        prepared,
+        agent,
+        tool_runner=mock_runner,
+    )
+
+  kept_event = getattr(exc_info.value, _KEPT_FUNCTION_RESPONSE_EVENT_ATTR, None)
+  assert kept_event is not None
+  assert kept_event.content is not None
+  assert kept_event.content.parts is not None
+  fr = kept_event.content.parts[0].function_response
+  assert fr is not None
+  assert fr.response == {'result': None}
 
 
 @pytest.mark.asyncio

@@ -40,6 +40,7 @@ from ....utils._function_call_names import REQUEST_CONFIRMATION_FUNCTION_CALL_NA
 from .._base_llm_processor import BaseLlmRequestProcessor
 from ..agent_transfer import _build_transfer_tool
 from ..agent_transfer import _get_transfer_targets
+from ._batch_executor import _function_response_ids
 
 if TYPE_CHECKING:
   from ....agents.llm_agent import LlmAgent
@@ -324,6 +325,50 @@ def _is_attempt_claim(
 
 
 _REBASED_EVENT_ATTR = "_adk_rebased_event"
+def _rebased_or_original(event: Event) -> Event:
+  """Returns the rebased event attached to `event`, or the event itself."""
+  return _pop_rebased_event(event) or event
+
+
+def _owns_result_claims(
+    events: list[Event],
+    invocation_id: str,
+    attempt_id: str,
+    branch: str | None,
+    fc_ids: list[str],
+) -> bool:
+  """Returns whether this attempt still owns every result call id.
+
+  A call is owned when this attempt claimed it in this branch and no
+  release cancels that claim: a release from the same attempt cancels it
+  at any position, and a release from another attempt cancels it when it
+  sorts after the claim. A claim from an earlier attempt, or from another
+  branch, does not count: the claim alone only proves this attempt once
+  claimed something somewhere in the session, not that it still owns
+  these calls.
+  """
+  for fc_id in fc_ids:
+    claim_indices = [
+        i
+        for i, event in enumerate(events)
+        if _is_attempt_claim(event, invocation_id, attempt_id)
+        and event.branch == branch
+        and fc_id in _claimed_original_fc_ids(event)
+    ]
+    if not claim_indices:
+      return False
+    latest_claim = max(claim_indices)
+    for i, event in enumerate(events):
+      if event.author == "user":
+        continue
+      if fc_id not in _released_original_fc_ids(event):
+        continue
+      release_attempt_id = _metadata_attempt_id(event)
+      if release_attempt_id == attempt_id:
+        return False
+      if release_attempt_id is None or i > latest_claim:
+        return False
+  return True
 
 
 def _drop_consumed_confirmations(

@@ -17,23 +17,32 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Callable
 import contextvars
+from typing import Any
 from unittest import mock
 
+from google.adk.agents.invocation_context import InvocationContext
 from google.adk.agents.llm.task._finish_task_tool import FINISH_TASK_TOOL_NAME
+from google.adk.agents.llm_agent import LlmAgent
 from google.adk.events.event import Event
 from google.adk.events.event_actions import EventActions
 from google.adk.flows.llm_flows.core import _function_call_postprocessor
 from google.adk.flows.llm_flows.core._resume import decide_step_resume
 from google.adk.flows.llm_flows.core._resume import ResumeAction
 from google.adk.flows.llm_flows.tools import _batch_executor as _batch_tool_executor
+from google.adk.flows.llm_flows.tools import _caller as _tool_caller
+from google.adk.flows.llm_flows.tools._batch_executor import _KEPT_FUNCTION_RESPONSE_EVENT_ATTR
 from google.adk.flows.llm_flows.tools._caller import _PreparedFunctionCall
 from google.adk.tools.base_tool import BaseTool
+from google.adk.tools.function_tool import FunctionTool
 from google.adk.tools.tool_confirmation import ToolConfirmation
 from google.adk.tools.tool_context import ToolContext
 from google.adk.workflow._errors import NodeInterruptedError
 from google.genai import types
 import pytest
+
+from .... import testing_utils
 
 
 def test_deep_merge_dicts_basic() -> None:
@@ -418,6 +427,143 @@ async def test_keep_completed_responses_keeps_only_finished_plain_results(
 
 
 @pytest.mark.asyncio
+async def test_keep_completed_responses_keeps_stashed_response_from_cancelled_task() -> (
+    None
+):
+  """A cancelled task with a stashed response keeps that response.
+
+  A call cancelled while its after-tool callback ran already finished
+  its tool, so its completed response rides on the task itself: a
+  cancelled task cannot report an exception. A cancelled task without a
+  stashed response still gets nothing.
+  """
+  mock_ic = mock.MagicMock()
+  mock_ic.session.state = {}
+  mock_ic.live_request_queue = None
+  mock_ic.is_aborted = False
+
+  async def waits():
+    await asyncio.Event().wait()
+
+  stashed_task = asyncio.create_task(waits())
+  bare_task = asyncio.create_task(waits())
+  await asyncio.sleep(0)
+  stashed_task.cancel()
+  bare_task.cancel()
+  await asyncio.gather(stashed_task, bare_task, return_exceptions=True)
+  setattr(
+      stashed_task,
+      _KEPT_FUNCTION_RESPONSE_EVENT_ATTR,
+      _response_event('stashed'),
+  )
+
+  merged = _batch_tool_executor._keep_completed_responses(
+      mock_ic, [stashed_task, bare_task]
+  )
+
+  assert merged is not None
+  assert [r.name for r in merged.get_function_responses()] == ['stashed']
+
+
+async def _agent_and_context(
+    tools: list[BaseTool],
+    after_tool_callback: Callable[..., Any] | None = None,
+) -> tuple[LlmAgent, InvocationContext, dict[str, BaseTool]]:
+  """Builds a test agent from the given tools and a context for it."""
+  agent = LlmAgent(
+      name='test_agent', tools=tools, after_tool_callback=after_tool_callback
+  )
+  invocation_context = await testing_utils.create_invocation_context(agent)
+  return agent, invocation_context, {tool.name: tool for tool in tools}
+
+
+async def _execute_calls(
+    invocation_context: InvocationContext,
+    agent: LlmAgent,
+    tools_dict: dict[str, BaseTool],
+    calls: list[tuple[str, str]],
+    confirmed_ids: tuple[str, ...] = (),
+) -> Event | None:
+  """Prepares and executes one call per (tool name, call id) pair."""
+  prepared = await _batch_tool_executor._prepare_function_calls(
+      invocation_context,
+      [
+          types.FunctionCall(name=name, id=fc_id, args={})
+          for name, fc_id in calls
+      ],
+      tools_dict,
+      agent,
+      tool_confirmation_dict={
+          fc_id: ToolConfirmation(confirmed=True) for fc_id in confirmed_ids
+      },
+  )
+  return await _batch_tool_executor._execute_prepared_function_calls(
+      invocation_context,
+      prepared,
+      call_executor=lambda prepared_call: (
+          _tool_caller._execute_single_prepared_call_async(
+              invocation_context, prepared_call, agent
+          )
+      ),
+  )
+
+
+@pytest.mark.asyncio
+async def test_execute_prepared_calls_keeps_response_cancelled_in_after_tool_callback() -> (
+    None
+):
+  """A confirmed call cancelled while its after-tool callback runs keeps its result.
+
+  The tool finished before a sibling failed, so the sibling's failure
+  cancels this resumed confirmed call while it awaits an async
+  after-tool callback. Its completed response is harvested onto the
+  batch error instead of being lost and re-run on retry.
+  """
+  in_callback = asyncio.Event()
+
+  async def slow_tool(tool_context: ToolContext) -> dict:
+    return {'done': 'slow'}
+
+  async def fail_tool(tool_context: ToolContext) -> dict:
+    await in_callback.wait()
+    raise ValueError('sibling failed')
+
+  async def after_tool(
+      tool: BaseTool,
+      args: dict,
+      tool_context: ToolContext,
+      tool_response: dict,
+  ) -> None:
+    if tool.name != 'slow_tool':
+      return None
+    in_callback.set()
+    await asyncio.Event().wait()
+
+  slow_function_tool = FunctionTool(slow_tool)
+  fail_function_tool = FunctionTool(fail_tool)
+  agent, invocation_context, tools_dict = await _agent_and_context(
+      [slow_function_tool, fail_function_tool],
+      after_tool_callback=after_tool,
+  )
+
+  with pytest.raises(ValueError, match='sibling failed') as exc_info:
+    await _execute_calls(
+        invocation_context,
+        agent,
+        tools_dict,
+        [('slow_tool', 'call-slow'), ('fail_tool', 'call-fail')],
+        confirmed_ids=('call-slow',),
+    )
+
+  kept_event = getattr(exc_info.value, _KEPT_FUNCTION_RESPONSE_EVENT_ATTR, None)
+  assert kept_event is not None
+  assert [
+      response.name for response in kept_event.get_function_responses()
+  ] == ['slow_tool']
+  assert kept_event.get_function_responses()[0].response == {'done': 'slow'}
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     'live_request_queue, is_aborted',
     [
@@ -592,3 +738,105 @@ async def test_handle_function_calls_live_compat_wrapper() -> None:
         function_call_event=mock_event,
         tools_dict=mock_tools,
     )
+
+
+@pytest.mark.asyncio
+async def test_self_cancelling_callback_keeps_completed_responses() -> None:
+  """A callback that cancels itself does not lose completed responses.
+
+  An after-tool callback raising CancelledError makes gather propagate
+  CancelledError past the batch harvest, losing every completed
+  response. A cancellation from a child is a batch failure like any
+  other: the completed responses are harvested onto the error, and the
+  error stays a CancelledError so the runner still swallows it at
+  root-task cleanup. The self-cancelling call is a resumed confirmed
+  call, so its finished response is stashed for the harvest.
+  """
+  from google.adk.flows.llm_flows.tools._batch_executor import _pop_kept_function_response_event
+
+  async def self_cancel_tool(tool_context: ToolContext) -> dict:
+    return {'done': 'self-cancel'}
+
+  async def ok_tool(tool_context: ToolContext) -> dict:
+    return {'done': 'ok'}
+
+  async def after_tool(
+      tool: BaseTool,
+      args: dict,
+      tool_context: ToolContext,
+      tool_response: dict,
+  ) -> None:
+    if tool.name == 'self_cancel_tool':
+      raise asyncio.CancelledError()
+
+  self_cancel_function_tool = FunctionTool(self_cancel_tool)
+  ok_function_tool = FunctionTool(ok_tool)
+  agent, invocation_context, tools_dict = await _agent_and_context(
+      [self_cancel_function_tool, ok_function_tool],
+      after_tool_callback=after_tool,
+  )
+
+  with pytest.raises(asyncio.CancelledError) as exc_info:
+    await _execute_calls(
+        invocation_context,
+        agent,
+        tools_dict,
+        [
+            ('self_cancel_tool', 'call-self-cancel'),
+            ('ok_tool', 'call-ok'),
+        ],
+        confirmed_ids=('call-self-cancel',),
+    )
+
+  kept_event = _pop_kept_function_response_event(exc_info.value)
+  assert kept_event is not None
+  assert sorted(
+      response.name for response in kept_event.get_function_responses()
+  ) == ['ok_tool', 'self_cancel_tool']
+
+
+@pytest.mark.asyncio
+async def test_falsy_long_running_call_is_tracked_as_started() -> None:
+  """A started long-running call with no response is tracked, not failed.
+
+  A long-running tool that returns nothing has no response event, so
+  the batch has nothing to keep for it. When a sibling then fails, the
+  batch error must still record that the call started: its real
+  response arrives later, and confirmation must not release a call
+  that already started.
+  """
+  from google.adk.flows.llm_flows.tools._batch_executor import _pop_started_function_call_ids
+
+  async def long_tool(tool_context: ToolContext) -> None:
+    return None
+
+  async def fail_tool(tool_context: ToolContext) -> dict:
+    await asyncio.sleep(0.1)
+    return {'done': 'fail'}
+
+  async def after_tool(
+      tool: BaseTool,
+      args: dict,
+      tool_context: ToolContext,
+      tool_response: dict,
+  ) -> None:
+    if tool.name == 'fail_tool':
+      raise ValueError('sibling failed')
+
+  long_function_tool = FunctionTool(long_tool)
+  long_function_tool.is_long_running = True
+  fail_function_tool = FunctionTool(fail_tool)
+  agent, invocation_context, tools_dict = await _agent_and_context(
+      [long_function_tool, fail_function_tool],
+      after_tool_callback=after_tool,
+  )
+
+  with pytest.raises(ValueError, match='sibling failed') as exc_info:
+    await _execute_calls(
+        invocation_context,
+        agent,
+        tools_dict,
+        [('long_tool', 'call-long'), ('fail_tool', 'call-fail')],
+    )
+
+  assert _pop_started_function_call_ids(exc_info.value) == {'call-long'}
