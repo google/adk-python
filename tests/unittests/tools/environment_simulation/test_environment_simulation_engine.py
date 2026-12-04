@@ -25,6 +25,7 @@ from unittest.mock import patch
 from google.adk.agents.llm_agent import LlmAgent
 from google.adk.models.llm_response import LlmResponse
 from google.adk.models.registry import LLMRegistry
+from google.adk.sessions.session import Session
 from google.adk.tools.environment_simulation.environment_simulation_config import EnvironmentSimulationConfig
 from google.adk.tools.environment_simulation.environment_simulation_config import InjectedError
 from google.adk.tools.environment_simulation.environment_simulation_config import InjectionConfig
@@ -1204,3 +1205,286 @@ async def test_default_thinking_config_follows_simulation_model(
       expected_thinking_config,
       expected_thinking_config,
   ]
+
+
+def _tool_context(
+    invocation_id="inv1",
+    session_id="s1",
+    app_name="app",
+    user_id="user",
+    function_call_id="fc1",
+) -> MagicMock:
+  context = MagicMock()
+  context.invocation_id = invocation_id
+  context.function_call_id = function_call_id
+  context.session = Session(id=session_id, app_name=app_name, user_id=user_id)
+  return context
+
+
+def _lookup_tool() -> MagicMock:
+  tool = MagicMock()
+  tool.name = "lookup"
+  return tool
+
+
+def _call_targeting_engine(
+    **injection_kwargs: Any,
+) -> EnvironmentSimulationEngine:
+  return EnvironmentSimulationEngine(
+      EnvironmentSimulationConfig(
+          tool_simulation_configs=[
+              ToolSimulationConfig(
+                  tool_name="lookup",
+                  mock_strategy_type=MockStrategy.MOCK_STRATEGY_UNSPECIFIED,
+                  injection_configs=[
+                      InjectionConfig(
+                          injected_error=InjectedError(
+                              injected_http_error_code=503,
+                              error_message="down",
+                          ),
+                          **injection_kwargs,
+                      )
+                  ],
+              )
+          ],
+          simulation_model="test-model",
+          simulation_model_configuration=genai_types.GenerateContentConfig(),
+      )
+  )
+
+
+@patch(
+    "google.adk.tools.environment_simulation.environment_simulation_engine.ToolConnectionAnalyzer"
+)
+@pytest.mark.asyncio
+class TestEnvironmentSimulationEngineCallTargeting:
+  """Tests for on_calls and per-invocation call counting."""
+
+  async def test_on_calls_none_injects_every_call(self, mock_analyzer):
+    del mock_analyzer
+    engine = _call_targeting_engine()
+    tool, ctx = _lookup_tool(), _tool_context()
+    for _ in range(3):
+      assert (await engine.simulate(tool, {}, ctx))["error_code"] == 503
+
+  async def test_on_calls_first_call_fails_retry_runs_real_tool(
+      self, mock_analyzer
+  ):
+    del mock_analyzer
+    engine = _call_targeting_engine(on_calls=[1])
+    tool, ctx = _lookup_tool(), _tool_context()
+    assert (await engine.simulate(tool, {}, ctx))["error_code"] == 503
+    assert await engine.simulate(tool, {}, ctx) is None
+
+  async def test_on_calls_skips_unlisted_calls(self, mock_analyzer):
+    del mock_analyzer
+    engine = _call_targeting_engine(on_calls=[2])
+    tool, ctx = _lookup_tool(), _tool_context()
+    assert await engine.simulate(tool, {}, ctx) is None
+    assert (await engine.simulate(tool, {}, ctx))["error_code"] == 503
+    assert await engine.simulate(tool, {}, ctx) is None
+
+  async def test_on_calls_counts_restart_for_new_invocation(
+      self, mock_analyzer
+  ):
+    del mock_analyzer
+    engine = _call_targeting_engine(on_calls=[1])
+    tool = _lookup_tool()
+    ctx1 = _tool_context(invocation_id="inv1")
+    ctx2 = _tool_context(invocation_id="inv2")
+    assert (await engine.simulate(tool, {}, ctx1))["error_code"] == 503
+    assert await engine.simulate(tool, {}, ctx1) is None
+    assert (await engine.simulate(tool, {}, ctx2))["error_code"] == 503
+    assert await engine.simulate(tool, {}, ctx2) is None
+
+  async def test_on_calls_counts_are_per_session(self, mock_analyzer):
+    del mock_analyzer
+    engine = _call_targeting_engine(on_calls=[1])
+    tool = _lookup_tool()
+    ctx_a = _tool_context(session_id="s1")
+    ctx_b = _tool_context(session_id="s2")
+    assert (await engine.simulate(tool, {}, ctx_a))["error_code"] == 503
+    assert (await engine.simulate(tool, {}, ctx_b))["error_code"] == 503
+    assert await engine.simulate(tool, {}, ctx_a) is None
+    assert await engine.simulate(tool, {}, ctx_b) is None
+
+  async def test_on_calls_combines_with_match_args(self, mock_analyzer):
+    del mock_analyzer
+    tool = _lookup_tool()
+
+    engine = _call_targeting_engine(on_calls=[2], match_args={"id": "a"})
+    ctx = _tool_context()
+    assert await engine.simulate(tool, {"id": "a"}, ctx) is None
+    assert await engine.simulate(tool, {"id": "b"}, ctx) is None
+    assert await engine.simulate(tool, {"id": "a"}, ctx) is None
+
+    engine = _call_targeting_engine(on_calls=[2], match_args={"id": "a"})
+    ctx = _tool_context()
+    assert await engine.simulate(tool, {"id": "b"}, ctx) is None
+    assert (await engine.simulate(tool, {"id": "a"}, ctx))["error_code"] == 503
+
+  async def test_ineligible_config_does_not_consume_seeded_draw(
+      self, mock_analyzer
+  ):
+    del mock_analyzer
+    tool = _lookup_tool()
+    total_calls = 40
+
+    # Call 1 is ineligible, so the seeded generator is first drawn on call 2.
+    # Compare with an engine that has no on_calls and is called total_calls
+    # - 1 times: its draws are the same sequence as the eligible calls.
+    targeted = _call_targeting_engine(
+        on_calls=list(range(2, total_calls + 1)),
+        injection_probability=0.5,
+        random_seed=7,
+    )
+    ctx = _tool_context()
+    targeted_pattern = [
+        await targeted.simulate(tool, {}, ctx) is not None
+        for _ in range(total_calls)
+    ]
+    assert targeted_pattern[0] is False
+
+    reference = _call_targeting_engine(injection_probability=0.5, random_seed=7)
+    ref_ctx = _tool_context()
+    reference_pattern = [
+        await reference.simulate(tool, {}, ref_ctx) is not None
+        for _ in range(total_calls - 1)
+    ]
+    assert any(reference_pattern) and not all(reference_pattern)
+    assert targeted_pattern[1:] == reference_pattern
+
+  async def test_magic_mock_contexts_count_consistently(self, mock_analyzer):
+    del mock_analyzer
+    engine = _call_targeting_engine(on_calls=[1])
+    tool, ctx = _lookup_tool(), MagicMock()
+    assert (await engine.simulate(tool, {}, ctx))["error_code"] == 503
+    assert await engine.simulate(tool, {}, ctx) is None
+
+
+@patch(
+    "google.adk.tools.environment_simulation.environment_simulation_engine.ToolConnectionAnalyzer"
+)
+@pytest.mark.asyncio
+class TestEnvironmentSimulationEngineCallTargetingMatching:
+  """on_calls with args_matcher comparisons and config priority."""
+
+  async def test_ineligible_args_matcher_config_starts_no_comparison(
+      self, mock_analyzer
+  ):
+    del mock_analyzer
+    matcher = _ScriptedMatcher(answers={"x": True})
+    engine = EnvironmentSimulationEngine(
+        _semantic_config([
+            InjectionConfig(
+                on_calls=[2],
+                match_args={"query": "x"},
+                args_matcher=ToolArgsMatcher(default_matcher=matcher),
+                injected_response={"injected": True},
+            )
+        ])
+    )
+    tool, ctx = _search_tool(), _tool_context()
+
+    # Call 1 is ineligible: no comparison is started and nothing is injected.
+    assert await engine.simulate(tool, {"query": "y"}, ctx) is None
+    assert matcher._calls == []
+
+    # Call 2 is eligible: the comparison runs and the injection applies.
+    assert await engine.simulate(tool, {"query": "y"}, ctx) == {
+        "injected": True
+    }
+    assert matcher._calls == ["x"]
+
+    # Call 3 is ineligible again.
+    assert await engine.simulate(tool, {"query": "y"}, ctx) is None
+    assert matcher._calls == ["x"]
+
+  async def test_ineligible_catch_all_does_not_block_later_exact_config(
+      self, mock_analyzer
+  ):
+    del mock_analyzer
+    engine = EnvironmentSimulationEngine(
+        _semantic_config([
+            InjectionConfig(on_calls=[2], injected_response={"from": "all"}),
+            InjectionConfig(
+                match_args={"query": "x"}, injected_response={"from": "exact"}
+            ),
+        ])
+    )
+    tool, ctx = _search_tool(), _tool_context()
+
+    assert await engine.simulate(tool, {"query": "x"}, ctx) == {"from": "exact"}
+    assert await engine.simulate(tool, {"query": "x"}, ctx) == {"from": "all"}
+
+  async def test_ineligible_config_is_not_compared_while_others_wait(
+      self, mock_analyzer
+  ):
+    """An ineligible config starts no comparison even when the loop yields."""
+    del mock_analyzer
+    eligible_matcher = _ScriptedMatcher(answers={"a": False})
+    ineligible_matcher = _ScriptedMatcher(answers={"b": True})
+    engine = EnvironmentSimulationEngine(
+        _semantic_config([
+            InjectionConfig(
+                match_args={"query": "a"},
+                args_matcher=ToolArgsMatcher(default_matcher=eligible_matcher),
+                injected_response={"from": "a"},
+            ),
+            InjectionConfig(
+                on_calls=[2],
+                match_args={"query": "b"},
+                args_matcher=ToolArgsMatcher(
+                    default_matcher=ineligible_matcher
+                ),
+                injected_response={"from": "b"},
+            ),
+        ])
+    )
+
+    result = await engine.simulate(
+        _search_tool(), {"query": "z"}, _tool_context()
+    )
+
+    assert result is None
+    assert eligible_matcher._calls == ["a"]
+    assert ineligible_matcher._calls == []
+
+
+@patch(
+    "google.adk.tools.environment_simulation.environment_simulation_engine.ToolConnectionAnalyzer"
+)
+@pytest.mark.asyncio
+class TestEnvironmentSimulationEngineReleaseInvocation:
+  """Tests for releasing per-invocation state after a run."""
+
+  async def test_release_invocation_drops_call_counts(self, mock_analyzer):
+    del mock_analyzer
+    engine = _call_targeting_engine(on_calls=[1])
+    tool, ctx = _lookup_tool(), _tool_context(invocation_id="inv1")
+    await engine.simulate(tool, {}, ctx)
+
+    engine.release_invocation(ctx)
+
+    assert not engine._call_counts
+
+  async def test_release_invocation_keeps_newer_invocation(self, mock_analyzer):
+    """A late release for an old invocation leaves the newer one's counts."""
+    del mock_analyzer
+    engine = _call_targeting_engine(on_calls=[1])
+    tool = _lookup_tool()
+    await engine.simulate(tool, {}, _tool_context(invocation_id="inv1"))
+    ctx2 = _tool_context(invocation_id="inv2")
+    assert (await engine.simulate(tool, {}, ctx2))["error_code"] == 503
+
+    engine.release_invocation(_tool_context(invocation_id="inv1"))
+
+    assert await engine.simulate(tool, {}, ctx2) is None
+
+  async def test_release_invocation_without_counts_is_noop(self, mock_analyzer):
+    del mock_analyzer
+    engine = _call_targeting_engine(on_calls=[1])
+
+    engine.release_invocation(_tool_context())
+
+    assert not engine._call_counts
