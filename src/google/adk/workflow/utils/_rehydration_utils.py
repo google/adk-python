@@ -526,16 +526,20 @@ def _reconstruct_node_states(
 
       # The node's outcome is whatever its latest attempt recorded, so a
       # later non-error event or result clears the error left by an earlier
-      # failed attempt. A result wins on the same event too: an LlmAgent
-      # node's output rides on the response event, which carries an error
-      # code for any finish reason other than STOP, and that node did
-      # produce a result.
+      # failed attempt. An error without a result clears prior output, route,
+      # and transfer so a retry cannot inherit them. A result wins on the
+      # same event too: an LlmAgent node's output rides on the response
+      # event, which carries an error code for any finish reason other than
+      # STOP, and that node did produce a result.
       if _event_has_result(event) or (
           event.error_code is None and not event.partial
       ):
         child.error_code = None
       elif event.error_code is not None:
         child.error_code = event.error_code
+        child.output = None
+        child.route = None
+        child.transfer_to_agent = None
 
     # 6. Extract interrupts and their schemas
     interrupt_ids_to_process = extract_event_interrupt_ids(event)

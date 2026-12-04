@@ -29,6 +29,7 @@ from google.adk.apps.app import App
 from google.adk.apps.app import ResumabilityConfig
 from google.adk.events._interrupts import extract_event_interrupt_ids
 from google.adk.events.event import Event
+from google.adk.events.request_input import RequestInput
 from google.adk.plugins.base_plugin import BasePlugin
 # Added for the moved test
 from google.adk.runners import Runner
@@ -1752,6 +1753,90 @@ async def test_retried_node_not_rerun_on_resume(
   )
 
   assert flaky_in_graph.tracker['iteration_count'] == 2
+
+
+@pytest.mark.parametrize(
+    'retry_route',
+    [None, 'r'],
+    ids=['state_delta_retry', 'route_only_retry'],
+)
+async def test_resumed_retried_node_does_not_replay_failed_attempt_output(
+    request: pytest.FixtureRequest,
+    retry_route: str | None,
+):
+  """A retried node that succeeded without output replays None on resume.
+
+  Attempt 1 emits 'stale' then raises; attempt 2 succeeds via a state delta
+  or route-only event. Resuming must pass None to the downstream node.
+  """
+  attempts = 0
+  received_inputs: list[Any] = []
+
+  class _FlakyOutputNode(BaseNode):
+
+    @override
+    async def _run_impl(
+        self,
+        *,
+        ctx: Context,
+        node_input: Any,
+    ) -> AsyncGenerator[Any, None]:
+      nonlocal attempts
+      attempts += 1
+      if attempts == 1:
+        yield Event(output='stale')
+        raise CustomRetryableError('transient')
+      if retry_route is not None:
+        yield Event(route=retry_route)
+      else:
+        ctx.state['k'] = 'v'
+
+  class _RecordingPauseNode(BaseNode):
+
+    @override
+    async def _run_impl(
+        self,
+        *,
+        ctx: Context,
+        node_input: Any,
+    ) -> AsyncGenerator[Any, None]:
+      received_inputs.append(node_input)
+      if 'ask' not in ctx.resume_inputs:
+        yield RequestInput(interrupt_id='ask', message='continue?')
+        return
+      yield Event(output='done')
+
+  flaky = _FlakyOutputNode(
+      name='flaky',
+      retry_config=RetryConfig(
+          initial_delay=0.0,
+          exceptions=['CustomRetryableError'],
+      ),
+  )
+  pause = _RecordingPauseNode(name='pause', rerun_on_resume=True)
+  edge_to_pause = (
+      Edge(from_node=flaky, to_node=pause, route=retry_route)
+      if retry_route is not None
+      else (flaky, pause)
+  )
+  wf = Workflow(
+      name='test_resume_retried_no_stale_output',
+      edges=[(START, flaky), edge_to_pause],
+  )
+  runner = _resumable_runner(wf, request)
+
+  events = await runner.run_async(testing_utils.get_user_content('start'))
+  assert attempts == 2
+  assert received_inputs == [None]
+
+  user_input = create_request_input_response('ask', {'ok': True})
+  await runner.run_async(
+      new_message=testing_utils.UserContent(user_input),
+      invocation_id=events[0].invocation_id,
+  )
+
+  assert attempts == 2
+  assert received_inputs == [None, None]
 
 
 @pytest.mark.asyncio
