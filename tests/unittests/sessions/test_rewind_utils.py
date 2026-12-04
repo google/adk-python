@@ -157,6 +157,7 @@ async def test_compute_artifact_delta_records_version_returned_by_service():
   artifact_service.load_artifact.return_value = types.Part.from_text(
       text="first"
   )
+  artifact_service.get_artifact_version.return_value = None
   artifact_service.save_artifact.return_value = 7
 
   delta = await _rewind_utils.compute_artifact_delta_for_rewind(
@@ -456,3 +457,135 @@ async def test_compute_artifact_delta_rewinds_only_changed_session_artifacts():
   assert delta == {"doc.txt": 2, "later.txt": 1, "missing_in_store.txt": 0}
   assert await _load(artifact_service, "missing_in_store.txt") is None
   assert await _load(artifact_service, "unchanged.txt") == _UNCHANGED
+
+
+@pytest.mark.parametrize(
+    "metadata_at_rewind_point, expected_restored_metadata",
+    [
+        pytest.param({"unit": "km"}, {"unit": "km"}, id="metadata_restored"),
+        pytest.param(None, {}, id="no_metadata_stays_empty"),
+    ],
+)
+async def test_compute_artifact_delta_restores_custom_metadata(
+    metadata_at_rewind_point, expected_restored_metadata
+):
+  """The restored version carries the custom metadata of the rewind-point version."""
+  artifact_service = InMemoryArtifactService()
+  for text, custom_metadata in [
+      ("Riverside,5", metadata_at_rewind_point),
+      ("Lakeside,8", {"unit": "mi"}),
+  ]:
+    await artifact_service.save_artifact(
+        app_name="app",
+        user_id="u1",
+        session_id="s1",
+        filename="route.csv",
+        artifact=types.Part.from_text(text=text),
+        custom_metadata=custom_metadata,
+    )
+  session = Session(
+      id="s1",
+      app_name="app",
+      user_id="u1",
+      events=[
+          Event(
+              invocation_id="inv1",
+              actions=EventActions(artifact_delta={"route.csv": 0}),
+          ),
+          Event(
+              invocation_id="inv2",
+              actions=EventActions(artifact_delta={"route.csv": 1}),
+          ),
+      ],
+  )
+
+  delta = await _rewind_utils.compute_artifact_delta_for_rewind(
+      session, 1, artifact_service=artifact_service, app_name="app"
+  )
+
+  assert delta == {"route.csv": 2}
+  restored = await artifact_service.get_artifact_version(
+      app_name="app", user_id="u1", session_id="s1", filename="route.csv"
+  )
+  assert restored is not None
+  assert restored.version == 2
+  assert restored.custom_metadata == expected_restored_metadata
+  assert await _load(artifact_service, "route.csv") == types.Part.from_text(
+      text="Riverside,5"
+  )
+
+
+async def test_compute_artifact_delta_tombstone_has_no_custom_metadata():
+  """An artifact created after the rewind point is tombstoned without metadata."""
+  artifact_service = InMemoryArtifactService()
+  await artifact_service.save_artifact(
+      app_name="app",
+      user_id="u1",
+      session_id="s1",
+      filename="later.csv",
+      artifact=types.Part.from_text(text="created in inv2"),
+      custom_metadata={"unit": "mi"},
+  )
+  session = Session(
+      id="s1",
+      app_name="app",
+      user_id="u1",
+      events=[
+          Event(invocation_id="inv1"),
+          Event(
+              invocation_id="inv2",
+              actions=EventActions(artifact_delta={"later.csv": 0}),
+          ),
+      ],
+  )
+
+  delta = await _rewind_utils.compute_artifact_delta_for_rewind(
+      session, 1, artifact_service=artifact_service, app_name="app"
+  )
+
+  assert delta == {"later.csv": 1}
+  tombstone = await artifact_service.get_artifact_version(
+      app_name="app", user_id="u1", session_id="s1", filename="later.csv"
+  )
+  assert tombstone is not None
+  assert tombstone.custom_metadata == {}
+
+
+async def test_compute_artifact_delta_restores_data_when_version_metadata_missing():
+  """If the version metadata cannot be found, the data is still restored."""
+  restored_part = types.Part.from_text(text="first")
+  artifact_service = mock.create_autospec(BaseArtifactService, instance=True)
+  artifact_service.load_artifact.return_value = restored_part
+  artifact_service.get_artifact_version.return_value = None
+  artifact_service.save_artifact.return_value = 2
+  session = Session(
+      id="s1",
+      app_name="app",
+      user_id="u1",
+      events=[
+          Event(
+              invocation_id="inv1",
+              actions=EventActions(artifact_delta={"route.csv": 0}),
+          ),
+          Event(
+              invocation_id="inv2",
+              actions=EventActions(artifact_delta={"route.csv": 1}),
+          ),
+      ],
+  )
+
+  delta = await _rewind_utils.compute_artifact_delta_for_rewind(
+      session, 1, artifact_service=artifact_service, app_name="app"
+  )
+
+  assert delta == {"route.csv": 2}
+  artifact_service.get_artifact_version.assert_awaited_once_with(
+      app_name="app",
+      user_id="u1",
+      session_id="s1",
+      filename="route.csv",
+      version=0,
+  )
+  save_kwargs = artifact_service.save_artifact.await_args.kwargs
+  assert save_kwargs["artifact"] == restored_part
+  assert save_kwargs["custom_metadata"] is None

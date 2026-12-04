@@ -138,6 +138,7 @@ async def compute_artifact_delta_for_rewind(
       raise InputValidationError("app_name must not be empty.")
 
     artifact: types.Part
+    custom_metadata: dict[str, Any] | None = None
     if vt is None:
       # Artifact did not exist at rewind point. Mark it as inaccessible.
       artifact = artifact_util._new_rewind_tombstone()
@@ -162,12 +163,24 @@ async def compute_artifact_delta_for_rewind(
         artifact = artifact_util._new_rewind_tombstone()
       else:
         artifact = loaded_artifact
+        # load_artifact returns only the payload; the version's custom metadata
+        # has to be read separately so the restored version keeps it.
+        artifact_version = await artifact_service.get_artifact_version(
+            app_name=effective_app_name,
+            user_id=session.user_id,
+            session_id=session.id,
+            filename=filename,
+            version=vt,
+        )
+        if artifact_version is not None:
+          custom_metadata = artifact_version.custom_metadata or None
     rewind_artifact_delta[filename] = await artifact_service.save_artifact(
         app_name=effective_app_name,
         user_id=session.user_id,
         session_id=session.id,
         filename=filename,
         artifact=artifact,
+        custom_metadata=custom_metadata,
     )
 
   return rewind_artifact_delta
