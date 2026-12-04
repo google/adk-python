@@ -1622,6 +1622,13 @@ class Runner:
   ) -> Event:
     """Appends a run-generated event, reloading the session once if stale.
 
+    Another writer can advance the session while this run is still
+    generating events. A state-delta event is retried only by an
+    invocation that stored a confirmation claim; other events retry
+    as before, and other invocations keep the old fail-fast behaviour
+    so plain turns fail instead of interleaving. The retried delta is
+    rebased onto the reload. Returns the submitted event, or the event
+    as appended after a reload retry.
     """
     # The service returns a copy with temp state trimmed, but the caller
     # must see the submitted event, so the plain append paths ignore the
@@ -1679,8 +1686,26 @@ class Runner:
       *,
       source_event: Event,
   ) -> Event:
+    """Reloads the session and retries one stale append.
+
+    Only an invocation that stored a confirmation claim for this attempt
+    retries; other invocations keep the old fail-fast behaviour, so plain
+    turns fail instead of interleaving. The claim is read from the freshly
+    loaded session and must carry this attempt's id. The delta is rebased
+    onto the reload, so the retry never overwrites a concurrent writer's
+    update. If the session is gone, no claim was stored, or the retry
+    also goes stale, the original stale error propagates.
+    """
     stale_events = list(invocation_context.session.events)
     fresh_session = await self._get_fresh_session(invocation_context, error)
+    from .flows.llm_flows.tools._confirmation import owns_confirmation_claim
+
+    if not owns_confirmation_claim(
+        fresh_session.events,
+        invocation_context.invocation_id,
+        invocation_context.attempt_id,
+    ):
+      raise error
     stored_event = next(
         (stored for stored in fresh_session.events if stored.id == event.id),
         None,

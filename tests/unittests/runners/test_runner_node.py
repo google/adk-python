@@ -2052,12 +2052,64 @@ async def test_flush_retry_does_not_duplicate_already_committed_result():
       stored for stored in stored_session.events if stored.id == event.id
   ] == [event]
 
+
+@pytest.mark.asyncio
+async def test_append_event_with_reload_retry_rejects_claim_from_another_attempt():
+  """A stale append with a state delta and a claim from another attempt fails fast.
+
+  Overlapping requests that resume the same invocation share its
+  invocation id by design, so the id alone cannot tell which attempt
+  stored the claim. A claim carrying a different attempt id does not
+  grant this attempt the stale-append retry.
+  """
+  agent, invocation_context, runner, service, session = (
+      await _make_reload_retry_setup()
+  )
+  other_attempt_claim = Event(
+      invocation_id=invocation_context.invocation_id,
       author='agent',
+      custom_metadata={
+          CONFIRMATION_CLAIM_KEY: ['function-call-1'],
+          CONFIRMATION_CLAIM_ATTEMPT_KEY: 'attempt-other',
+      },
+  )
+  fresh_session = _reloaded_session(session, {}, [other_attempt_claim])
+  event = _make_agent_event('done', {'other': 1})
+  append_fake = _StaleAppendFake(service, stale_calls=None)
+  with _patch_service(service, append_fake.append, fresh_session=fresh_session):
     with pytest.raises(StaleSessionError):
       await runner._append_event_with_reload_retry(
           event=event, invocation_context=invocation_context
       )
 
+  assert len(append_fake.calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_append_event_with_reload_retry_rejects_claim_without_attempt():
+  """A stale append with a state delta and a claim without an attempt id fails fast.
+
+  A claim stored before the attempt id existed cannot be tied to this
+  attempt, so it does not grant the stale-append retry.
+  """
+  agent, invocation_context, runner, service, session = (
+      await _make_reload_retry_setup()
+  )
+  claim_without_attempt = Event(
+      invocation_id=invocation_context.invocation_id,
+      author='agent',
+      custom_metadata={CONFIRMATION_CLAIM_KEY: ['function-call-1']},
+  )
+  fresh_session = _reloaded_session(session, {}, [claim_without_attempt])
+  event = _make_agent_event('done', {'other': 1})
+  append_fake = _StaleAppendFake(service, stale_calls=None)
+  with _patch_service(service, append_fake.append, fresh_session=fresh_session):
+    with pytest.raises(StaleSessionError):
+      await runner._append_event_with_reload_retry(
+          event=event, invocation_context=invocation_context
+      )
+
+  assert len(append_fake.calls) == 1
 
 
 @pytest.mark.asyncio

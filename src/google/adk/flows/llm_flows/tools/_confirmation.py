@@ -399,6 +399,23 @@ def _mark_confirmed_result(event: Event) -> Event:
   return event
 
 
+def owns_confirmation_claim(
+    events: list[Event], invocation_id: str, attempt_id: str
+) -> bool:
+  """Returns whether this attempt stored a confirmation claim in `events`.
+
+  The durable claim is the proof an invocation owns confirmed calls, so
+  the runner can tell a confirmation resume from a plain turn without a
+  per-invocation flag. A claim on a user-authored event is ignored: claims
+  are written by this module with the agent as author. The attempt id must
+  match too: overlapping requests resuming the same invocation share its
+  invocation id, so a claim from another attempt grants no stale retry.
+  """
+  return any(
+      _is_attempt_claim(event, invocation_id, attempt_id) for event in events
+  )
+
+
 def _owns_result_claims(
     events: list[Event],
     invocation_id: str,
