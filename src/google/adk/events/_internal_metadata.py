@@ -67,6 +67,15 @@ attempt stored the claim. The attempt id binds the claim to the run that
 stored it.
 """
 
+CONFIRMATION_RESULT_KEY = INTERNAL_METADATA_PREFIX + "confirmation_result"
+"""Set on a function-response event for confirmed calls.
+
+The runner uses it to force the result write through before yielding the
+event: a buffering service reports a stale write only at flush time, so
+without the barrier a confirmed result can be yielded without becoming
+durable.
+"""
+
 
 def _is_internal_key(key: Any) -> bool:
   return isinstance(key, str) and key.startswith(INTERNAL_METADATA_PREFIX)

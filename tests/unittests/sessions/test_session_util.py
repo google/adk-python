@@ -23,10 +23,12 @@ import datetime
 import logging
 
 from google.adk.events.event import Event
+from google.adk.events.event_actions import EventActions
 from google.adk.sessions._session_util import decode_model
 from google.adk.sessions._session_util import event_fields_not_stored
 from google.adk.sessions._session_util import extract_state_delta
 from google.adk.sessions._session_util import make_json_safe_state
+from google.adk.sessions._session_util import rebase_state_delta
 from google.adk.sessions._session_util import warn_event_fields_not_stored
 from google.genai import types
 from pydantic import BaseModel
@@ -221,3 +223,341 @@ class TestEventFieldsNotStored:
       )
 
     assert not caplog.records
+
+
+def _delta_event(event_id, state_delta=None):
+  """Builds an agent event with the given id and state delta."""
+  return Event(
+      id=event_id,
+      author="agent",
+      content=types.Content(parts=[types.Part(text="event")]),
+      actions=EventActions(state_delta=state_delta or {}),
+  )
+
+
+def _rebase(
+    delta, stale, fresh, fresh_state, before_state=None, retried_event_id=None
+):
+  """Rebases `delta` from event specs given as (id, state_delta) pairs.
+
+  `stale` and `fresh` are lists of (event_id, state_delta) pairs; a None
+  delta means the event carries no state write.
+  """
+  return rebase_state_delta(
+      delta,
+      [_delta_event(event_id, state_delta) for event_id, state_delta in stale],
+      [_delta_event(event_id, state_delta) for event_id, state_delta in fresh],
+      fresh_state=fresh_state,
+      before_state=before_state,
+      retried_event_id=retried_event_id,
+  )
+
+
+class TestRebaseStateDelta:
+  """Tests for rebase_state_delta."""
+
+  def test_keeps_write_to_key_written_before_the_stale_snapshot(self):
+    """A truncated stale load must not suppress an older tool write.
+
+    The stale snapshot was loaded with only the recent events, so the
+    older event that wrote `shared_key` is missing from it. That key is
+    not a concurrent write, so the tool's write to it survives; only the
+    key a writer after the snapshot changed is dropped.
+    """
+    rebased = _rebase(
+        {"shared_key": "tool", "fresh_key": 1},
+        stale=[("recent", None)],
+        fresh=[
+            ("old", {"shared_key": "old"}),
+            ("recent", None),
+            ("concurrent", {"other_key": 99}),
+        ],
+        fresh_state={"shared_key": "old", "other_key": 99},
+    )
+
+    assert rebased == {"shared_key": "tool", "fresh_key": 1}
+
+  def test_drops_write_to_key_a_concurrent_writer_changed(self):
+    """A key a writer after the snapshot changed keeps the writer's value."""
+    rebased = _rebase(
+        {"shared_key": "tool", "fresh_key": 1},
+        stale=[("first", {"shared_key": 0})],
+        fresh=[
+            ("first", {"shared_key": 0}),
+            ("concurrent", {"shared_key": 99}),
+        ],
+        fresh_state={"shared_key": 99},
+    )
+
+    assert rebased == {"fresh_key": 1}
+
+  def test_duplicate_ids_err_toward_dropping_the_tool_write(self):
+    """A concurrent event sharing a stale id is still treated as concurrent.
+
+    The boundary is the first occurrence of each stale event id, so a
+    concurrent event that reuses an id cannot push the boundary past
+    itself and let the tool overwrite its write.
+    """
+    rebased = _rebase(
+        {"first_key": 9, "second_key": 9, "third_key": 9},
+        stale=[
+            ("shared-id", {"first_key": 1}),
+            ("other-id", {"second_key": 2}),
+        ],
+        fresh=[
+            ("shared-id", {"first_key": 1}),
+            ("other-id", {"second_key": 2}),
+            ("shared-id", {"third_key": 3}),
+        ],
+        fresh_state={"first_key": 1, "second_key": 2, "third_key": 3},
+    )
+
+    assert rebased == {"first_key": 9, "second_key": 9}
+
+  def test_empty_stale_load_treats_all_fresh_events_as_concurrent(self):
+    """With nothing in the stale snapshot, every fresh write is concurrent."""
+    rebased = _rebase(
+        {"shared_key": "tool", "fresh_key": 1},
+        stale=[],
+        fresh=[("only", {"shared_key": 99})],
+        fresh_state={"shared_key": 99},
+    )
+
+    assert rebased == {"fresh_key": 1}
+
+  def test_drops_write_when_concurrent_event_sorts_before_the_boundary(self):
+    """A concurrent write is dropped even when it sorts before the boundary.
+
+    Stored history is ordered by timestamp, so under clock skew or a
+    timestamp tie a concurrent event can land before the stale snapshot's
+    newest event, where the position check cannot see it. The durable
+    before-and-after state still shows the key moved, so the tool's write
+    to it is dropped. The seed event the snapshot loaded holds the value
+    the tool read.
+    """
+    # The concurrent event committed after the snapshot was loaded, but
+    # its timestamp sorts it ahead of the snapshot's newest event.
+    rebased = _rebase(
+        {"shared_key": "tool", "fresh_key": 1},
+        stale=[("seed", {"shared_key": "old"}), ("recent", None)],
+        fresh=[
+            ("concurrent", {"shared_key": 99}),
+            ("seed", {"shared_key": "old"}),
+            ("recent", None),
+        ],
+        fresh_state={"shared_key": 99},
+    )
+
+    assert rebased == {"fresh_key": 1}
+
+  def test_keeps_key_absent_from_read_state_when_writer_predates_boundary(
+      self,
+  ):
+    """A key absent from the read state is kept when position cannot blame it.
+
+    The key was absent when the tool read the state and storage has it
+    now. That may be a concurrent writer adding it after the read, or an
+    older event the stale snapshot never loaded: the two cannot be told
+    apart from the durable state alone, so the position signal decides.
+    Here the writer sorts before the boundary, so the tool's write is
+    kept.
+    """
+    rebased = _rebase(
+        {"new_key": 1, "fresh_key": 2},
+        stale=[("recent", None)],
+        fresh=[("concurrent", {"new_key": 5}), ("recent", None)],
+        fresh_state={"new_key": 5},
+    )
+
+    assert rebased == {"new_key": 1, "fresh_key": 2}
+
+  def test_keeps_write_when_retried_event_overlaid_the_read_state(self):
+    """The read value comes from an earlier stale event when overlaid.
+
+    A buffering service applies the failed event to the live session
+    before the write fails at flush time, so the live session state
+    holds the retried delta instead of the read values and cannot
+    supply them. The latest earlier stale event that wrote the key
+    still holds the value the tool read, so an unchanged key survives.
+    """
+    rebased = _rebase(
+        {"shared_key": "tool", "fresh_key": 1},
+        stale=[
+            ("earlier", {"shared_key": 1}),
+            ("failed", {"shared_key": 9}),
+        ],
+        fresh=[
+            ("earlier", {"shared_key": 1}),
+            ("concurrent", {"other_key": 99}),
+        ],
+        fresh_state={"shared_key": 1, "other_key": 99},
+        retried_event_id="failed",
+    )
+
+    assert rebased == {"shared_key": "tool", "fresh_key": 1}
+
+  def test_unknown_before_value_falls_back_to_position(self):
+    """With no earlier writer and an overlaid read state, position decides.
+
+    The retried event is in the stale snapshot and no earlier event wrote
+    the key, so the read value cannot be recovered and only the position
+    signal decides: a concurrent write after the boundary drops the key.
+    """
+    rebased = _rebase(
+        {"shared_key": "tool", "fresh_key": 1},
+        stale=[("failed", {"shared_key": 9})],
+        fresh=[("concurrent", {"shared_key": 99})],
+        fresh_state={"shared_key": 99},
+        retried_event_id="failed",
+    )
+
+    assert rebased == {"fresh_key": 1}
+
+  def test_keeps_temp_keys(self):
+    """Temporary keys never reach storage, so they are always kept."""
+    rebased = _rebase(
+        {"temp:scratch": 1, "shared_key": "tool"},
+        stale=[("first", {"shared_key": 0})],
+        fresh=[
+            ("first", {"shared_key": 0}),
+            ("concurrent", {"shared_key": 99}),
+        ],
+        fresh_state={"shared_key": 99},
+    )
+
+    assert rebased == {"temp:scratch": 1}
+
+  def test_json_form_equality_is_not_a_concurrent_change(self):
+    """A value that only changed by JSON normalization is not concurrent."""
+    rebased = _rebase(
+        {"when": "tool"},
+        stale=[("first", {"when": datetime.datetime(2026, 1, 2, 3, 4, 5)})],
+        fresh=[("first", {"when": datetime.datetime(2026, 1, 2, 3, 4, 5)})],
+        fresh_state={"when": "2026-01-02T03:04:05"},
+    )
+
+    assert rebased == {"when": "tool"}
+
+  def test_snapshot_keeps_valid_write_after_preexisting_skew(self):
+    """A snapshot baseline survives history that is already skewed.
+
+    Balance=2 committed last but carries an older timestamp than the
+    balance=0 event, so event order says the tool read 0 while the
+    effective state it read held 2. The snapshot is that effective
+    state, so the concurrent writer (who did not touch balance) does
+    not make the tool's write look conflicting.
+    """
+    rebased = _rebase(
+        {"balance": 9, "other": 1},
+        stale=[("ev2", {"balance": 2}), ("ev0", {"balance": 0})],
+        fresh=[("ev2", {"balance": 2}), ("ev0", {"balance": 0})],
+        fresh_state={"balance": 2, "other": 0},
+        before_state={"balance": 2, "other": 0},
+    )
+
+    assert rebased == {"balance": 9, "other": 1}
+
+  def test_snapshot_drops_skewed_concurrent_add(self):
+    """A concurrent add sorting before the boundary is dropped.
+
+    The key was absent when the tool read the state, and storage has it
+    now. The snapshot is the effective read state, so unlike the
+    event-derived read value there is no truncated-load ambiguity: an
+    older event the snapshot never loaded would have put the key in the
+    effective state, so a fresh value can only be a concurrent add.
+    """
+    rebased = _rebase(
+        {"new_key": 1, "fresh_key": 2},
+        stale=[("recent", None)],
+        fresh=[("concurrent", {"new_key": 5}), ("recent", None)],
+        fresh_state={"new_key": 5},
+        before_state={},
+    )
+
+    assert rebased == {"fresh_key": 2}
+
+  def test_snapshot_keeps_write_from_omitted_event(self):
+    """A write to a key from an event the load never saw is kept.
+
+    The stale snapshot was truncated, so the older event that wrote
+    `shared_key` is missing from it — but the effective state the tool
+    read still holds that value, and the snapshot carries it. The key
+    is unchanged in storage, so the tool's write survives.
+    """
+    rebased = _rebase(
+        {"shared_key": "tool", "fresh_key": 1},
+        stale=[("recent", None)],
+        fresh=[
+            ("old", {"shared_key": "old"}),
+            ("recent", None),
+            ("concurrent", {"other_key": 99}),
+        ],
+        fresh_state={"shared_key": "old", "other_key": 99},
+        before_state={"shared_key": "old"},
+    )
+
+    assert rebased == {"shared_key": "tool", "fresh_key": 1}
+
+  def test_snapshot_drops_concurrent_delete(self):
+    """A key the concurrent writer deleted keeps the deletion."""
+    rebased = _rebase(
+        {"shared_key": "tool", "fresh_key": 1},
+        stale=[("first", {"shared_key": "old"})],
+        fresh=[("first", {"shared_key": "old"})],
+        fresh_state={},
+        before_state={"shared_key": "old"},
+    )
+
+    assert rebased == {"fresh_key": 1}
+
+  def test_snapshot_keeps_temp_keys(self):
+    """Temporary keys are always kept, even with a snapshot baseline."""
+    rebased = _rebase(
+        {"temp:scratch": 1, "shared_key": "tool"},
+        stale=[("first", {"shared_key": 0})],
+        fresh=[
+            ("first", {"shared_key": 0}),
+            ("concurrent", {"shared_key": 99}),
+        ],
+        fresh_state={"shared_key": 99},
+        before_state={"shared_key": 0},
+    )
+
+    assert rebased == {"temp:scratch": 1}
+
+  def test_snapshot_ignores_position_when_value_is_unchanged(self):
+    """A later event writing the same value is not a concurrent change.
+
+    The position signal would drop the key because a fresh event after
+    the boundary wrote it, but the durable value never moved from what
+    the tool read, so with a snapshot baseline the write is kept.
+    """
+    rebased = _rebase(
+        {"shared_key": "tool"},
+        stale=[("first", {"shared_key": 0})],
+        fresh=[
+            ("first", {"shared_key": 0}),
+            ("concurrent", {"shared_key": 0}),
+        ],
+        fresh_state={"shared_key": 0},
+        before_state={"shared_key": 0},
+    )
+
+    assert rebased == {"shared_key": "tool"}
+
+  def test_snapshot_drops_bool_to_number_change(self):
+    """A concurrent change from False to 0 is a real change.
+
+    Python equates False and 0, but JSON does not: a writer that changed
+    a boolean flag to the number 0 changed the value, so the tool's
+    write to the same key must not overwrite it.
+    """
+    rebased = _rebase(
+        {"flag": True},
+        stale=[],
+        fresh=[],
+        fresh_state={"flag": 0},
+        before_state={"flag": False},
+    )
+
+    assert rebased == {}

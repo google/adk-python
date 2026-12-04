@@ -50,6 +50,205 @@ def is_stale_conflict(error: BaseException) -> bool:
   )
 
 
+_MISSING: Any = object()
+
+
+def _state_values_equal(first: Any, second: Any) -> bool:
+  """Returns whether two state values are equal as stored.
+
+  Stored values are JSON-normalized, so a value read back from storage can
+  differ in type from the object the writer held (for example, a datetime
+  becomes an ISO string). Comparing the JSON forms keeps that from looking
+  like a concurrent change. The comparison is type-strict within JSON: a
+  boolean is not equal to a number, so a concurrent change from `False`
+  to `0` is a real change.
+  """
+  if first is second:
+    return True
+  try:
+    first_json = to_jsonable_python(first)
+    second_json = to_jsonable_python(second)
+  except Exception:  # pylint: disable=broad-exception-caught
+    return False
+  return _json_values_equal(first_json, second_json)
+
+
+def _json_values_equal(first: Any, second: Any) -> bool:
+  """Returns whether two JSON-normalized values are equal, type-strictly."""
+  if isinstance(first, bool) or isinstance(second, bool):
+    return (
+        isinstance(first, bool) and isinstance(second, bool) and first == second
+    )
+  if isinstance(first, (int, float)) and isinstance(second, (int, float)):
+    return first == second
+  if isinstance(first, list) and isinstance(second, list):
+    return len(first) == len(second) and all(
+        _json_values_equal(a, b) for a, b in zip(first, second)
+    )
+  if isinstance(first, dict) and isinstance(second, dict):
+    return first.keys() == second.keys() and all(
+        _json_values_equal(first[key], second[key]) for key in first
+    )
+  return type(first) is type(second) and first == second
+
+
+def rebase_state_delta(
+    state_delta: dict[str, Any],
+    stale_events: list[Event],
+    fresh_events: list[Event],
+    *,
+    fresh_state: dict[str, Any] | None = None,
+    retried_event_id: str | None = None,
+    before_state: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+  """Returns `state_delta` without keys a concurrent writer changed.
+
+  The delta was computed from the stale snapshot, so appending it after a
+  reload would overwrite the concurrent writer's update: the service
+  merges deltas last-writer-wins. With a read baseline, a key whose stored
+  value moved since the read was changed by someone else. Without one,
+  two signals decide: a fresh event after the stale snapshot's newest
+  event that wrote the key, or a fresh state value that differs from the
+  value the tool read. Temporary keys never reach storage, so they are kept.
+  """
+  if before_state is not None and fresh_state is not None:
+    kept: dict[str, Any] = {}
+    for key, value in state_delta.items():
+      if key.startswith(State.TEMP_PREFIX):
+        kept[key] = value
+        continue
+      if key not in before_state:
+        if key not in fresh_state:
+          # The tool's own new key, untouched by anyone else.
+          kept[key] = value
+        # Otherwise a concurrent writer added it after the read.
+        continue
+      if key not in fresh_state:
+        # A concurrent writer deleted it after the read.
+        continue
+      if _state_values_equal(fresh_state[key], before_state[key]):
+        kept[key] = value
+    return kept
+
+  boundary = -1
+  if stale_events:
+    stale_ids = {event.id for event in stale_events}
+    seen: set[str] = set()
+    for index, event in enumerate(fresh_events):
+      if event.id in stale_ids and event.id not in seen:
+        seen.add(event.id)
+        boundary = max(boundary, index)
+        if len(seen) == len(stale_ids):
+          break
+  position_changed_keys: set[str] = set()
+  for event in fresh_events[boundary + 1 :]:
+    if event.actions:
+      position_changed_keys.update(event.actions.state_delta or {})
+
+  kept: dict[str, Any] = {}
+  for key, value in state_delta.items():
+    if key in position_changed_keys:
+      continue
+    if key.startswith(State.TEMP_PREFIX):
+      kept[key] = value
+      continue
+    if fresh_state is None:
+      kept[key] = value
+      continue
+    before_known, before = _read_before_value(
+        key, stale_events, retried_event_id
+    )
+    if not before_known:
+      kept[key] = value
+      continue
+    if key not in fresh_state:
+      # The key is not in storage: nothing stored overwrote it. A key
+      # the stale snapshot holds only in memory (for example, written
+      # earlier in this run and not yet flushed) is not a concurrent
+      # change.
+      kept[key] = value
+      continue
+    if _state_values_equal(fresh_state[key], before):
+      kept[key] = value
+  return kept
+
+
+def with_rebased_delta(event: Event, rebased_delta: dict[str, Any]) -> Event:
+  """Returns a copy of `event` with its state delta replaced.
+
+  Callers only use it when the rebased delta differs from the event's
+  own, so `event.actions` is always present here.
+  """
+  actions = event.actions
+  if actions is None:
+    return event
+  return event.model_copy(
+      update={
+          "actions": actions.model_copy(update={"state_delta": rebased_delta})
+      }
+  )
+
+
+_ADK_CONFIRMATION_READ_BASELINE = "_adk_confirmation_read_baseline"
+
+
+def capture_confirmation_read_baseline(session: Session) -> None:
+  """Snapshots the effective session state before a confirmed batch runs.
+
+  The snapshot is the read baseline for the batch's state deltas: a later
+  rebase compares each delta key against it instead of deriving the read
+  value from event order. It is stored on the session object, not in the
+  state dict or any event, and carried across reloads by `rebind_session`.
+  The copy is detached and JSON-normalized, so the batch's own writes
+  into the live state cannot move it.
+  """
+  object.__setattr__(
+      session,
+      _ADK_CONFIRMATION_READ_BASELINE,
+      make_json_safe_state(session.state),
+  )
+
+
+def get_confirmation_read_baseline(session: Session) -> dict[str, Any] | None:
+  """Returns the read baseline captured for the current confirmed batch."""
+  baseline = getattr(session, _ADK_CONFIRMATION_READ_BASELINE, None)
+  return baseline if isinstance(baseline, dict) else None
+
+
+def clear_confirmation_read_baseline(session: Session) -> None:
+  """Drops the read baseline captured for the confirmed batch just run.
+
+  The baseline belongs to one batch: a later event's rebase must compare
+  against its own read, not this batch's. Without the clear, the stale
+  baseline would drop a later write whose value happens to differ from
+  the old read.
+  """
+  if hasattr(session, _ADK_CONFIRMATION_READ_BASELINE):
+    object.__delattr__(session, _ADK_CONFIRMATION_READ_BASELINE)
+
+
+def _read_before_value(
+    key: str,
+    stale_events: list[Event],
+    retried_event_id: str | None,
+) -> tuple[bool, Any]:
+  """Returns the value the tool read for `key`, if it can be known.
+
+  The latest earlier stale event that wrote the key determines the read
+  value, excluding the retried event itself: its delta holds the tool's
+  new values, not the read ones. A batch's results are merged into one
+  event before they are appended, so the other delta-writing events in
+  the snapshot predate the read. When no earlier event wrote the key,
+  the read value is unknown. Returns a (known, value) pair.
+  """
+  for event in reversed(stale_events):
+    if event.id == retried_event_id:
+      continue
+    if event.actions and key in (event.actions.state_delta or {}):
+      return True, event.actions.state_delta[key]
+  return False, _MISSING
+
+
 def rebind_session(session: Session, fresh_session: Session) -> Session:
   """Returns the freshly loaded session with temp state carried over.
 
@@ -89,6 +288,11 @@ def rebind_session(session: Session, fresh_session: Session) -> Session:
   session.state.update(fresh_session.state)
   session.state.update(temp_state)
   fresh_session.state = session.state
+  baseline = get_confirmation_read_baseline(session)
+  if baseline is not None:
+    # The batch the snapshot was taken for is still running on the new
+    # session, so the baseline moves with the rebind.
+    object.__setattr__(fresh_session, _ADK_CONFIRMATION_READ_BASELINE, baseline)
   return fresh_session
 
 
