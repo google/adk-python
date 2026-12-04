@@ -196,7 +196,14 @@ async def _summarize_events_with_trace(
 
 
 def _count_chars_in_content(content: types.Content | None) -> int:
-  """Returns the number of characters in a content object."""
+  """Returns the number of characters in a content object.
+
+  JSON-serialized tool args/responses are measured with
+  ``ensure_ascii=False`` so non-ASCII characters are not inflated into
+  six-character ``\\uXXXX`` escapes, which would make the prompt-size
+  estimate (and hence token-threshold compaction) fire far earlier than the
+  real prompt size for CJK/Cyrillic/Greek content.
+  """
   total_chars = 0
   if content and content.parts:
     for part in content.parts:
@@ -206,7 +213,9 @@ def _count_chars_in_content(content: types.Content | None) -> int:
         total_chars += len(part.function_call.name or '')
         if part.function_call.args:
           try:
-            total_chars += len(json.dumps(part.function_call.args))
+            total_chars += len(
+                json.dumps(part.function_call.args, ensure_ascii=False)
+            )
           except Exception:  # pylint: disable=broad-exception-caught
             logger.debug(
                 'Failed to serialize function_call.args, falling back to str',
@@ -217,7 +226,9 @@ def _count_chars_in_content(content: types.Content | None) -> int:
         total_chars += len(part.function_response.name or '')
         if part.function_response.response:
           try:
-            total_chars += len(json.dumps(part.function_response.response))
+            total_chars += len(
+                json.dumps(part.function_response.response, ensure_ascii=False)
+            )
           except Exception:  # pylint: disable=broad-exception-caught
             logger.debug(
                 'Failed to serialize function_response.response, falling back'

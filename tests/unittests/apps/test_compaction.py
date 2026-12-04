@@ -2683,6 +2683,71 @@ def test_count_chars_in_content():
   assert compaction_module._count_chars_in_content(content) == 7 + 15
 
 
+def test_count_chars_in_content_non_ascii_response_not_escaped():
+  """Non-ASCII tool responses must not be inflated by JSON escaping.
+
+  ``json.dumps`` defaults to ``ensure_ascii=True``, turning each non-ASCII
+  character into a 6-character ``\\uXXXX`` escape. Counting the escaped string
+  overestimates the prompt size ~2-3x for CJK/Cyrillic/Greek content, so the
+  token-threshold compaction fires long before the prompt reaches the limit.
+  """
+  # pylint: disable=protected-access
+  text = (  # "Відповідно"
+      '\u0412\u0456\u0434\u043f\u043e\u0432\u0456\u0434\u043d\u043e'
+  )
+  content = types.Content(
+      role='user',
+      parts=[
+          types.Part(
+              function_response=types.FunctionResponse(
+                  id='call1',
+                  name='my_tool',
+                  response={'text': text},
+              )
+          )
+      ],
+  )
+  # "my_tool" (7) plus the JSON-rendered payload. With ensure_ascii=False the
+  # 8 non-ASCII characters stay one character each instead of \uXXXX (6 each).
+  unescaped_len = len(json.dumps({'text': text}, ensure_ascii=False))
+  escaped_len = len(json.dumps({'text': text}))
+  counted = compaction_module._count_chars_in_content(content)
+  assert counted == 7 + unescaped_len
+  assert counted < 7 + escaped_len
+
+
+def test_count_chars_in_content_function_call_args_non_ascii():
+  """``function_call.args`` is measured without JSON escaping.
+
+  The default ``json.dumps`` escapes every non-ASCII character to a
+  six-character ``\\uXXXX`` run; counting the escaped form over-states how
+  much prompt space the arguments actually occupy.
+  """
+  # pylint: disable=protected-access
+  args = {
+      'query': (
+          '\u0412\u0456\u0434\u043f\u043e\u0432\u0456\u0434\u043d\u043e'
+          ' \u0434\u043e \u0441\u0442\u0430\u0442\u0442\u0456 242'
+      )
+  }
+  content = types.Content(
+      role='model',
+      parts=[
+          types.Part(
+              function_call=types.FunctionCall(
+                  id='c1', name='search', args=args
+              )
+          )
+      ],
+  )
+  unescaped = len(json.dumps(args, ensure_ascii=False))
+  escaped = len(json.dumps(args))
+  assert escaped > unescaped  # sanity: escaping adds characters
+  counted = compaction_module._count_chars_in_content(content)
+  assert counted == len('search') + unescaped
+  assert counted < len('search') + escaped
+
+
 _LONG_TURN = 'a turn long enough to be worth summarizing. ' * 50
 _SHORT_TURN = 'and one that is not.'
 
