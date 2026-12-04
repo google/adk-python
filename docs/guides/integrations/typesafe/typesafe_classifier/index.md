@@ -129,6 +129,18 @@ The classifier picks the base URL in this order:
 3. The `TYPESAFE_BASE_URL` environment variable.
 4. `https://api.typesafe.ai`.
 
+Other services that serve the `/v1/systemone` API work through `base_url`, such as [Levanto Sage](https://docs.levanto.ai/integrations/google-adk):
+
+```python
+import os
+
+classifier = TypesafeClassifier(
+    model="sage-latest",
+    base_url="https://api.levanto.ai",
+    api_key=os.environ["LEVANTO_API_KEY"],
+)
+```
+
 ### timeout
 
 `timeout` applies to each attempt, not to the whole call with its retries. When it is not set, a request uses the timeout of `http_client`, or 30 seconds when there is no `http_client`.
