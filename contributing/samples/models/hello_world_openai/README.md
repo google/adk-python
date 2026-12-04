@@ -19,7 +19,7 @@ the environment (the openai SDK's default client). Override the model with
 1. Install the OpenAI extra from the repository root:
 
    ```bash
-   uv sync --extra extensions
+   uv sync --extra openai
    ```
 
 1. Set your OpenAI API key (and optionally a model):
@@ -45,10 +45,10 @@ exiting non-zero on failure.
 
 ```bash
 # Non-streaming
-uv run --extra extensions python contributing/samples/models/hello_world_openai/run.py
+uv run --extra openai python contributing/samples/models/hello_world_openai/run.py
 
 # Streaming (StreamingMode.SSE)
-uv run --extra extensions python contributing/samples/models/hello_world_openai/run.py --stream
+uv run --extra openai python contributing/samples/models/hello_world_openai/run.py --stream
 ```
 
 Expected output ends with:
@@ -69,7 +69,7 @@ OVERALL: PASS
 The Dev UI discovers `agent.py` from the sample directory:
 
 ```bash
-uv run --extra extensions adk web contributing/samples/models/hello_world_openai
+uv run --extra openai adk web contributing/samples/models/hello_world_openai
 ```
 
 Open the printed URL, select `hello_world_openai`, and try
