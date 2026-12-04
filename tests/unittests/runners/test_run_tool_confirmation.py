@@ -1659,6 +1659,59 @@ class TestHITLConfirmationReplay:
     assert tool_results[0].response == {"deleted": "item-3"}
 
   @pytest.mark.asyncio
+  async def test_overlapping_plain_turns_serialize(self, tmp_path):
+    """Two overlapping plain turns both complete, serialized in storage.
+
+    A stateless append that goes stale retries after a reload, as at the
+    PR head: only a state-delta append needs a confirmation claim to
+    retry. Turn B answers later, so turn A's retry lands before B's
+    response and neither turn fails.
+    """
+    db_url = f"sqlite+aiosqlite:///{tmp_path}/repro.db"
+
+    class _TextLlm(BaseLlm):
+      """Answers with text after a pause, so two turns can overlap."""
+
+      model: str = "text"
+      delay: float = 0.5
+
+      async def generate_content_async(self, llm_request, stream=False):
+        await asyncio.sleep(self.delay)
+        yield LlmResponse(
+            content=Content(role="model", parts=[Part(text="hi")])
+        )
+
+    runner_a = _make_runner([], _TextLlm(), db_url=db_url)
+    runner_b = _make_runner([], _TextLlm(delay=1.5), db_url=db_url)
+    session = await runner_a.session_service.create_session(
+        app_name="app", user_id="u"
+    )
+
+    turn_a = asyncio.create_task(_send(runner_a, session.id, Part(text="one")))
+    # Start B once A's user event is stored, while A still runs.
+    for _ in range(100):
+      stored = await runner_a.session_service.get_session(
+          app_name="app", user_id="u", session_id=session.id
+      )
+      if len(stored.events) >= 1:
+        break
+      await asyncio.sleep(0.05)
+    turn_b = asyncio.create_task(_send(runner_b, session.id, Part(text="two")))
+    results = await asyncio.gather(turn_a, turn_b, return_exceptions=True)
+
+    assert not isinstance(results[0], BaseException)
+    assert not isinstance(results[1], BaseException)
+    stored_session = await runner_a.session_service.get_session(
+        app_name="app", user_id="u", session_id=session.id
+    )
+    assert [
+        part.text
+        for event in stored_session.events
+        for part in event.content.parts or []
+        if part.text and event.content
+    ] == ["one", "two", "hi", "hi"]
+
+  @pytest.mark.asyncio
   async def test_buffered_stale_claim_still_stores_tool_result(self, tmp_path):
     """A stale buffered claim still stores the tool result and finishes.
 
