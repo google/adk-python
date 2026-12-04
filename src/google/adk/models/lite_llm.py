@@ -4970,7 +4970,13 @@ class LiteLlm(BaseLlm):
         completion_args["num_retries"] = http_opts.retry_options.attempts
 
       if http_opts.extra_body is not None:
-        completion_args["extra_body"] = http_opts.extra_body
+        # Merge into the constructor's extra_body, as with extra_headers above.
+        extra_body = completion_args.get("extra_body")
+        if isinstance(extra_body, dict):
+          extra_body = {**extra_body, **http_opts.extra_body}
+        else:
+          extra_body = dict(http_opts.extra_body)
+        completion_args["extra_body"] = extra_body
 
     include_thoughts = (
         llm_request.config.thinking_config.include_thoughts
