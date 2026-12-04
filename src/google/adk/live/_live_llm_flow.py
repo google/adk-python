@@ -491,7 +491,7 @@ async def _merge_function_responses(
     function_response_queue: asyncio.Queue[Event],
 ) -> AsyncGenerator[Event, None]:
   """Merges model events and function responses into a single stream."""
-  merged: asyncio.Queue[Optional[tuple[Event, asyncio.Event]]] = asyncio.Queue()
+  merged: asyncio.Queue[tuple[Event, asyncio.Event] | None] = asyncio.Queue()
 
   async def pump_model_events() -> None:
     async with Aclosing(model_events) as agen:
