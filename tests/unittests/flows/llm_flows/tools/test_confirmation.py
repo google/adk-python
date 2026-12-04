@@ -19,28 +19,24 @@ from unittest.mock import patch
 from google.adk.agents.invocation_context import InvocationContext
 from google.adk.agents.llm_agent import LlmAgent
 from google.adk.agents.run_config import RunConfig
-from google.adk.artifacts.in_memory_artifact_service import (
-    InMemoryArtifactService,
-)
+from google.adk.artifacts.in_memory_artifact_service import InMemoryArtifactService
 from google.adk.errors._stale_session_error import StaleSessionError
+from google.adk.events._internal_metadata import CONFIRMATION_CLAIM_ATTEMPT_KEY
+from google.adk.events._internal_metadata import CONFIRMATION_CLAIM_KEY
+from google.adk.events._internal_metadata import CONFIRMATION_CLAIM_RELEASE_KEY
 from google.adk.events.event import Event
 from google.adk.events.event_actions import EventActions
 from google.adk.flows.llm_flows import functions
-from google.adk.flows.llm_flows.tools._confirmation import _CONFIRMATION_CLAIM_KEY
+from google.adk.flows.llm_flows.tools._confirmation import _drop_consumed_confirmations
 from google.adk.flows.llm_flows.tools._confirmation import _resolve_confirmation_targets
+from google.adk.flows.llm_flows.tools._confirmation import _store_confirmation_claim
 from google.adk.flows.llm_flows.tools._confirmation import request_processor
 from google.adk.memory.in_memory_memory_service import InMemoryMemoryService
-from google.adk.plugins.plugin_manager import PluginManager
-from google.adk.sessions._buffered_session_service import (
-    BufferedSessionService,
-)
-from google.adk.sessions.database_session_service import (
-    DatabaseSessionService,
-)
-from google.adk.sessions.in_memory_session_service import (
-    InMemorySessionService,
-)
 from google.adk.models.llm_request import LlmRequest
+from google.adk.plugins.plugin_manager import PluginManager
+from google.adk.sessions._buffered_session_service import BufferedSessionService
+from google.adk.sessions.database_session_service import DatabaseSessionService
+from google.adk.sessions.in_memory_session_service import InMemorySessionService
 from google.adk.tools.base_tool import BaseTool
 from google.adk.tools.function_tool import FunctionTool
 from google.adk.tools.tool_confirmation import ToolConfirmation
@@ -1631,7 +1627,7 @@ def _build_claimed_confirmation_events(
       # 4. Another request claims the confirmed call before running it.
       Event(
           author=agent_name,
-          custom_metadata={_CONFIRMATION_CLAIM_KEY: [MOCK_FUNCTION_CALL_ID]},
+          custom_metadata={CONFIRMATION_CLAIM_KEY: [MOCK_FUNCTION_CALL_ID]},
       ),
   ]
   if duplicate_approval:
@@ -1707,6 +1703,112 @@ async def test_request_confirmation_processor_claim_in_current_turn_keeps_turn_o
     mock_handle_function_call_list_async.assert_not_called()
 
 
+def _two_call_confirmations() -> dict[str, ToolConfirmation]:
+  """Confirms both calls of a two-call approval."""
+  return {
+      MOCK_CONFIRMATION_FUNCTION_CALL_ID: ToolConfirmation(confirmed=True),
+      MOCK_CONFIRMATION_FUNCTION_CALL_ID_2: ToolConfirmation(confirmed=True),
+  }
+
+
+def _remaining_two_call_confirmations(
+    *extra_events: Event,
+) -> dict[str, ToolConfirmation]:
+  """Drops consumed confirmations from a two-call approval plus events."""
+  events = _build_two_call_confirmation_events("test_agent")
+  events.extend(extra_events)
+  remaining, _ = _drop_consumed_confirmations(
+      events, _two_call_confirmations(), 3
+  )
+  return remaining
+
+
+def _build_two_call_confirmation_events(agent_name: str) -> list[Event]:
+  """Builds a session with two confirmed tool calls awaiting execution."""
+  calls = [
+      (
+          MOCK_TOOL_NAME,
+          MOCK_FUNCTION_CALL_ID,
+          MOCK_CONFIRMATION_FUNCTION_CALL_ID,
+          {"param1": "test"},
+      ),
+      (
+          MOCK_TOOL_2_NAME,
+          MOCK_FUNCTION_CALL_ID_2,
+          MOCK_CONFIRMATION_FUNCTION_CALL_ID_2,
+          {"param1": "test2"},
+      ),
+  ]
+  events = [
+      Event(
+          author=agent_name,
+          content=types.Content(
+              parts=[
+                  types.Part(
+                      function_call=types.FunctionCall(
+                          name=name, args=args, id=fc_id
+                      )
+                  )
+                  for name, fc_id, _, args in calls
+              ]
+          ),
+      )
+  ]
+  for name, fc_id, confirmation_fc_id, args in calls:
+    original_function_call = types.FunctionCall(name=name, args=args, id=fc_id)
+    tool_confirmation_args = {
+        "originalFunctionCall": original_function_call.model_dump(
+            exclude_none=True, by_alias=True
+        ),
+        "toolConfirmation": (
+            ToolConfirmation(confirmed=False, hint="test hint").model_dump(
+                by_alias=True, exclude_none=True
+            )
+        ),
+    }
+    events.append(
+        Event(
+            author=agent_name,
+            content=types.Content(
+                parts=[
+                    types.Part(
+                        function_call=types.FunctionCall(
+                            name=functions.REQUEST_CONFIRMATION_FUNCTION_CALL_NAME,
+                            args=tool_confirmation_args,
+                            id=confirmation_fc_id,
+                        )
+                    )
+                ]
+            ),
+        )
+    )
+  events.append(
+      Event(
+          author="user",
+          content=types.Content(
+              parts=[
+                  types.Part(
+                      function_response=types.FunctionResponse(
+                          name=functions.REQUEST_CONFIRMATION_FUNCTION_CALL_NAME,
+                          id=confirmation_fc_id,
+                          response={
+                              "response": (
+                                  ToolConfirmation(
+                                      confirmed=True
+                                  ).model_dump_json()
+                              )
+                          },
+                      )
+                  )
+                  for _, _, confirmation_fc_id, _ in calls
+              ]
+          ),
+      )
+  )
+  return events
+
+
+@pytest.mark.asyncio
 @pytest.mark.asyncio
 async def test_request_confirmation_processor_claims_before_running_tool():
   """The processor stores a claim before re-executing a confirmed tool."""
@@ -1761,10 +1863,10 @@ async def test_request_confirmation_processor_claims_before_running_tool():
   claim_events = [
       event
       for event in stored_session.events
-      if (event.custom_metadata or {}).get(_CONFIRMATION_CLAIM_KEY)
+      if (event.custom_metadata or {}).get(CONFIRMATION_CLAIM_KEY)
   ]
   assert len(claim_events) == 1
-  assert claim_events[0].custom_metadata[_CONFIRMATION_CLAIM_KEY] == [
+  assert claim_events[0].custom_metadata[CONFIRMATION_CLAIM_KEY] == [
       MOCK_FUNCTION_CALL_ID
   ]
 
@@ -1804,7 +1906,7 @@ async def test_request_confirmation_processor_claim_conflict_with_consumed_reloa
       stored_session,
       Event(
           author=agent.name,
-          custom_metadata={_CONFIRMATION_CLAIM_KEY: [MOCK_FUNCTION_CALL_ID]},
+          custom_metadata={CONFIRMATION_CLAIM_KEY: [MOCK_FUNCTION_CALL_ID]},
       ),
   )
 
@@ -1932,9 +2034,7 @@ async def test_request_confirmation_processor_claim_on_user_event_is_ignored():
   history = _build_claimed_confirmation_events(
       agent.name, duplicate_approval=False
   )[:3]
-  history[2].custom_metadata = {
-      _CONFIRMATION_CLAIM_KEY: [MOCK_FUNCTION_CALL_ID]
-  }
+  history[2].custom_metadata = {CONFIRMATION_CLAIM_KEY: [MOCK_FUNCTION_CALL_ID]}
   invocation_context.session.events.extend(history)
 
   with patch(
@@ -1986,7 +2086,7 @@ async def test_request_confirmation_processor_malformed_claim_is_ignored(
   invocation_context.session.events.append(
       Event(
           author=agent.name,
-          custom_metadata={_CONFIRMATION_CLAIM_KEY: bad_claim},
+          custom_metadata={CONFIRMATION_CLAIM_KEY: bad_claim},
       )
   )
 
@@ -2062,7 +2162,7 @@ async def test_request_confirmation_processor_claim_is_durable_before_tool_runs(
     )
     claim_durable_at_tool_time.append(
         any(
-            (event.custom_metadata or {}).get(_CONFIRMATION_CLAIM_KEY)
+            (event.custom_metadata or {}).get(CONFIRMATION_CLAIM_KEY)
             for event in stored_session.events
         )
     )
@@ -2226,7 +2326,7 @@ async def test_request_confirmation_processor_claim_conflict_runs_only_unclaimed
       stored_session,
       Event(
           author=agent.name,
-          custom_metadata={_CONFIRMATION_CLAIM_KEY: [MOCK_FUNCTION_CALL_ID]},
+          custom_metadata={CONFIRMATION_CLAIM_KEY: [MOCK_FUNCTION_CALL_ID]},
       ),
   )
 
@@ -2394,10 +2494,95 @@ async def test_request_confirmation_processor_buffered_stale_flush_retries_claim
   claim_events = [
       event
       for event in stored_session.events
-      if (event.custom_metadata or {}).get(_CONFIRMATION_CLAIM_KEY)
+      if (event.custom_metadata or {}).get(CONFIRMATION_CLAIM_KEY)
   ]
   assert len(claim_events) == 1
-  assert claim_events[0].custom_metadata[_CONFIRMATION_CLAIM_KEY] == [
+  assert claim_events[0].custom_metadata[CONFIRMATION_CLAIM_KEY] == [
       MOCK_FUNCTION_CALL_ID
   ]
   await session_service.aclose()
+
+
+def _claim_event_for(
+    fc_id: str, attempt_id: str, invocation_id: str = "invocation-1"
+) -> Event:
+  """Builds a claim event for one call under one attempt."""
+  return Event(
+      invocation_id=invocation_id,
+      author="agent",
+      custom_metadata={
+          CONFIRMATION_CLAIM_KEY: [fc_id],
+          CONFIRMATION_CLAIM_ATTEMPT_KEY: attempt_id,
+      },
+  )
+
+
+def _release_event_for(fc_id: str, attempt_id: str | None = None) -> Event:
+  """Builds a release event, optionally tagged with the attempt it cancels."""
+  metadata = {CONFIRMATION_CLAIM_RELEASE_KEY: [fc_id]}
+  if attempt_id is not None:
+    metadata[CONFIRMATION_CLAIM_ATTEMPT_KEY] = attempt_id
+  return Event(
+      invocation_id="invocation-1",
+      author="agent",
+      custom_metadata=metadata,
+  )
+
+
+@pytest.mark.asyncio
+async def test_release_cancels_only_the_claim_it_was_issued_for():
+  """A release does not cancel a newer claim from another attempt.
+
+  Replica A claimed the call and released it. Replica B reclaimed the
+  call with an earlier clock, so B's claim sorts before A's release in
+  load order. The old release must not cancel B's claim: B owns the
+  call, so the confirmation still counts as consumed.
+  """
+  remaining = _remaining_two_call_confirmations(
+      _claim_event_for(MOCK_FUNCTION_CALL_ID, "attempt-b"),
+      _claim_event_for(MOCK_FUNCTION_CALL_ID, "attempt-a"),
+      _release_event_for(MOCK_FUNCTION_CALL_ID, "attempt-a"),
+  )
+
+  assert MOCK_CONFIRMATION_FUNCTION_CALL_ID not in remaining
+
+
+@pytest.mark.asyncio
+async def test_matching_release_cancels_its_own_claim():
+  """A release tagged with the claim's attempt cancels that claim."""
+  remaining = _remaining_two_call_confirmations(
+      _claim_event_for(MOCK_FUNCTION_CALL_ID, "attempt-a"),
+      _release_event_for(MOCK_FUNCTION_CALL_ID, "attempt-a"),
+  )
+
+  assert MOCK_CONFIRMATION_FUNCTION_CALL_ID in remaining
+
+
+@pytest.mark.asyncio
+async def test_matching_release_before_claim_cancels_it():
+  """A same-attempt release sorting before its claim cancels it.
+
+  Storage order is not commit order under clock skew: a release from
+  the same attempt cancels its claim at any position, so a claim whose
+  release sorts before it does not consume the confirmation.
+  """
+  remaining = _remaining_two_call_confirmations(
+      _release_event_for(MOCK_FUNCTION_CALL_ID, "attempt-a"),
+      _claim_event_for(MOCK_FUNCTION_CALL_ID, "attempt-a"),
+  )
+
+  assert MOCK_CONFIRMATION_FUNCTION_CALL_ID in remaining
+
+
+@pytest.mark.asyncio
+async def test_legacy_release_without_attempt_cancels_claim():
+  """A release written before attempt tagging still cancels the claim."""
+  remaining = _remaining_two_call_confirmations(
+      _claim_event_for(MOCK_FUNCTION_CALL_ID, "attempt-b"),
+      _release_event_for(MOCK_FUNCTION_CALL_ID),
+  )
+
+  assert MOCK_CONFIRMATION_FUNCTION_CALL_ID in remaining
+
+
+@pytest.mark.asyncio

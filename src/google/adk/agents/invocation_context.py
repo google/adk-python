@@ -126,6 +126,11 @@ class _AbortState:
     return self
 
 
+def _new_attempt_id() -> str:
+  """Returns a fresh id for one Runner run attempt."""
+  return "attempt-" + platform_uuid.new_uuid()
+
+
 class InvocationContext(BaseModel):
   """An invocation context represents the data of a single invocation of an agent.
 
@@ -180,6 +185,17 @@ class InvocationContext(BaseModel):
 
   invocation_id: str
   """The id of this invocation context. Readonly."""
+
+  attempt_id: str = Field(default_factory=_new_attempt_id)
+  """A unique id for this run attempt, shared by every context copy in it.
+
+  Overlapping requests that resume the same invocation share its
+  invocation_id by design, so that id cannot tell which attempt stored a
+  confirmation claim. The attempt id is minted once per Runner run and
+  copied with the context, so only the attempt that stored the claim can
+  borrow its stale-append retry.
+  """
+
   branch: str | None = None
   """The branch of the invocation context.
 
