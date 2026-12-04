@@ -1404,9 +1404,12 @@ _materialize_and_run()
             'returncode': _r.returncode,
         }}))
       except subprocess.TimeoutExpired as _e:
+        _stdout = _e.stdout
+        if isinstance(_stdout, bytes):
+          _stdout = _stdout.decode('utf-8', errors='replace')
         print('\\n' + _json.dumps({{
             '__shell_result__': True,
-            'stdout': _e.stdout or '',
+            'stdout': _stdout or '',
             'stderr': 'Timed out after {timeout}s',
             'returncode': -1,
             'timeout': True,
