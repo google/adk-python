@@ -1935,6 +1935,105 @@ def test_convert_events_preserves_tool_calls_when_skip_summarization():
   assert tool_calls[0].args == {"project_id": "my-proj", "query": "SELECT 1"}
 
 
+def _confirmation_session_events() -> list[Event]:
+  """Events of one invocation where a tool needed confirmation.
+
+  The user's reply to `adk_request_confirmation` is a user event in the same
+  invocation, after the user's message, as a real session records it.
+  """
+
+  def function_call(call_id: str, name: str, args: dict) -> types.Part:
+    return types.Part(
+        function_call=types.FunctionCall(id=call_id, name=name, args=args)
+    )
+
+  def function_response(call_id: str, name: str, response: dict) -> types.Part:
+    return types.Part(
+        function_response=types.FunctionResponse(
+            id=call_id, name=name, response=response
+        )
+    )
+
+  def event(author: str, part: types.Part, timestamp: float) -> Event:
+    return Event(
+        invocation_id="inv1",
+        author=author,
+        content=types.Content(
+            parts=[part], role="user" if author == "user" else "model"
+        ),
+        timestamp=timestamp,
+    )
+
+  return [
+      event("user", types.Part(text="Cancel order 42"), 1000.0),
+      event(
+          "agent",
+          function_call("call_1", "cancel_order", {"order_id": "42"}),
+          1001.0,
+      ),
+      event(
+          "agent",
+          function_call(
+              "adk-confirm-1",
+              "adk_request_confirmation",
+              {"originalFunctionCall": {"id": "call_1"}},
+          ),
+          1002.0,
+      ),
+      event(
+          "user",
+          function_response(
+              "adk-confirm-1", "adk_request_confirmation", {"confirmed": True}
+          ),
+          1010.0,
+      ),
+      event(
+          "agent",
+          function_response("call_1", "cancel_order", {"status": "cancelled"}),
+          1011.0,
+      ),
+      event("agent", types.Part(text="Order 42 is cancelled."), 1012.0),
+  ]
+
+
+def test_convert_events_keeps_user_message_after_confirmation_reply():
+  """The reply to a tool confirmation does not replace the user's message.
+
+  Previously the reply, a later user event in the same invocation, became the
+  invocation's `user_content`. An eval case saved from such a session then
+  sent that function response as the first message of a new session, and
+  running it failed with "Function call not found for function response ids".
+  """
+  invocations = EvaluationGenerator.convert_events_to_eval_invocations(
+      _confirmation_session_events()
+  )
+
+  assert len(invocations) == 1
+  invocation = invocations[0]
+  assert invocation.user_content.parts[0].text == "Cancel order 42"
+  assert invocation.creation_timestamp == 1000.0
+  assert invocation.final_response.parts[0].text == "Order 42 is cancelled."
+  tool_calls = get_all_tool_calls(invocation.intermediate_data)
+  assert [call.name for call in tool_calls] == ["cancel_order"]
+
+
+def test_convert_events_uses_function_response_when_it_is_the_only_user_event():
+  """A function-response-only user event still counts when nothing precedes it.
+
+  An invocation can start with the user answering a function call, for
+  example a long-running tool's result sent in a later invocation. With no
+  user message before it, that event stays the invocation's user content.
+  """
+  events = _confirmation_session_events()[3:]
+
+  invocations = EvaluationGenerator.convert_events_to_eval_invocations(events)
+
+  assert len(invocations) == 1
+  user_part = invocations[0].user_content.parts[0]
+  assert user_part.function_response.name == "adk_request_confirmation"
+  assert invocations[0].creation_timestamp == 1010.0
+
+
 class _SpyPlugin(BasePlugin):
   """A user-defined plugin used to assert merge behavior."""
 
