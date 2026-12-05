@@ -245,6 +245,8 @@ class BufferedSessionService(BaseSessionService):
 
   def _apply_to_live_session(self, session: Session, event: Event) -> Event:
     """Applies the event to the session as a store's `append_event` does."""
+    if any(e == event for e in session.events if e.id == event.id):
+      return event
     self._apply_temp_state(session, event)
     event = self._trim_temp_delta_state(event)
     appended = self._commit_event_to_session(session, event)
