@@ -583,7 +583,7 @@ class InvocationContext(BaseModel):
     if not agent:
       return
 
-    for sub_agent in agent.sub_agents:
+    for sub_agent in getattr(agent, "sub_agents", None) or ():
       # Reset the sub-agent's state in the context to ensure that each
       # sub-agent starts fresh.
       self.set_agent_state(sub_agent.name)

@@ -185,7 +185,11 @@ def build_node(
       return cast(BaseNode, agent)
     else:
       if kwargs:
-        return node_like.model_copy(update=kwargs)
+        copied = node_like.model_copy(update=kwargs)
+        parent_agent = getattr(node_like, 'parent_agent', None)
+        if parent_agent is not None and hasattr(copied, 'parent_agent'):
+          cast(Any, copied).parent_agent = parent_agent
+        return copied
       return node_like
   elif isinstance(node_like, BaseTool):
     # Lazy imports to avoid circular dependency

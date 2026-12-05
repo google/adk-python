@@ -24,6 +24,7 @@ from ....agents.invocation_context import InvocationContext
 from ....events.event import Event
 from ....models.llm_request import LlmRequest
 from ....utils.context_utils import Aclosing
+from ....workflow import Workflow
 from ....workflow._errors import NodeInterruptedError
 from ..prompt import _schema as _output_schema_processor
 from ..tools._batch_executor import _pop_kept_function_response_event
@@ -32,7 +33,7 @@ from ._utils import require_agent as _require_agent
 
 def get_agent_to_run(
     invocation_context: InvocationContext, agent_name: str
-) -> BaseAgent:
+) -> BaseAgent | Workflow:
   """Resolves and validates the target agent for a `transfer_to_agent` action."""
   agent = _require_agent(invocation_context)
   root_agent = agent.root_agent

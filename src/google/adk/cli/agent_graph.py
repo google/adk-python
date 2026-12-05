@@ -31,6 +31,8 @@ from ..tools.function_tool import FunctionTool
 if TYPE_CHECKING:
   from collections.abc import Sequence
 
+  from ..workflow import BaseNode
+
 logger = logging.getLogger('google_adk.' + __name__)
 
 try:
@@ -43,11 +45,11 @@ else:
 
 async def build_graph(
     graph: graphviz.Digraph,
-    agent: BaseAgent,
+    agent: BaseNode,
     highlight_pairs: (
         list[tuple[str, str]] | Sequence[tuple[str | None, str | None]] | None
     ),
-    parent_agent: BaseAgent | None = None,
+    parent_agent: BaseNode | None = None,
 ) -> None:
   """
   Build a graph of the agent and its sub-agents.
@@ -68,7 +70,7 @@ async def build_graph(
   light_gray = '#cccccc'
   white = '#ffffff'
 
-  def get_node_name(tool_or_agent: BaseAgent | BaseTool) -> str:
+  def get_node_name(tool_or_agent: BaseNode | BaseTool) -> str:
     if isinstance(tool_or_agent, BaseAgent):
       # Added Workflow Agent checks for different agent types
       if isinstance(tool_or_agent, SequentialAgent):
@@ -86,7 +88,7 @@ async def build_graph(
     else:
       raise ValueError(f'Unsupported tool type: {tool_or_agent}')
 
-  def get_node_caption(tool_or_agent: BaseAgent | BaseTool) -> str:
+  def get_node_caption(tool_or_agent: BaseNode | BaseTool) -> str:
 
     if isinstance(tool_or_agent, BaseAgent):
       return '🤖 ' + tool_or_agent.name
@@ -110,7 +112,7 @@ async def build_graph(
       )
       return f'❓ Unsupported tool type: {type(tool_or_agent)}'
 
-  def get_node_shape(tool_or_agent: BaseAgent | BaseTool) -> str:
+  def get_node_shape(tool_or_agent: BaseNode | BaseTool) -> str:
     if isinstance(tool_or_agent, BaseAgent):
       return 'ellipse'
     elif retrieval_tool_module_loaded and isinstance(
@@ -132,7 +134,7 @@ async def build_graph(
       return 'cylinder'
 
   def should_build_agent_cluster(
-      tool_or_agent: BaseAgent | BaseTool,
+      tool_or_agent: BaseNode | BaseTool,
   ) -> bool:
     if isinstance(tool_or_agent, Workflow):
       return True
@@ -157,7 +159,7 @@ async def build_graph(
       return False
 
   async def build_cluster(
-      child: graphviz.Digraph, agent: BaseAgent, name: str
+      child: graphviz.Digraph, agent: BaseNode, name: str
   ) -> None:
     if isinstance(agent, LoopAgent):
       # Draw the edge from the parent agent to the first sub-agent
@@ -213,7 +215,7 @@ async def build_graph(
         label = str(edge.route) if edge.route is not None else ''
         draw_edge(edge.from_node.name, edge.to_node.name)
     else:
-      for sub_agent in agent.sub_agents:
+      for sub_agent in getattr(agent, 'sub_agents', None) or ():
         await build_graph(child, sub_agent, highlight_pairs)
         draw_edge(agent.name, sub_agent.name)
 
@@ -224,7 +226,7 @@ async def build_graph(
         fontcolor=light_gray,
     )
 
-  async def draw_node(tool_or_agent: BaseAgent | BaseTool) -> None:
+  async def draw_node(tool_or_agent: BaseNode | BaseTool) -> None:
     name = get_node_name(tool_or_agent)
     shape = get_node_shape(tool_or_agent)
     caption = get_node_caption(tool_or_agent)

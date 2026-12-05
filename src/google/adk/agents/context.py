@@ -81,8 +81,9 @@ def _derive_node_path(
 
   derived_run_id = run_id or '1'
 
-  if not parent_path and isinstance(node, BaseAgent) and node.parent_agent:
-    curr: BaseAgent | None = node.parent_agent
+  parent_agent = getattr(node, 'parent_agent', None)
+  if not parent_path and isinstance(parent_agent, BaseAgent):
+    curr: BaseAgent | None = parent_agent
     parent_agents: list[BaseAgent] = []
     depth = 0
     while curr is not None and depth < _MAX_PARENT_DEPTH:
