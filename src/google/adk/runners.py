@@ -187,18 +187,37 @@ def _can_transfer_between_agents(root: Any) -> bool:
 
 
 def _stamp_event_branch_context(ic: InvocationContext, event: Event) -> None:
-  """Stamps the event with the branch and isolation scope of its matching function call."""
+  """Stamps the event with the branch and isolation scope of its matching function calls."""
+  from .flows.llm_flows.tools._functions import find_event_by_function_call_id
   from .flows.llm_flows.tools._functions import find_matching_function_call
 
-  if function_call := find_matching_function_call(
-      ic._get_events(current_invocation=True), event
-  ):
-    event.branch = function_call.branch
-    if (
-        event.isolation_scope is None
-        and function_call.isolation_scope is not None
-    ):
-      event.isolation_scope = function_call.isolation_scope
+  responses = event.get_function_responses()
+  if not responses:
+    return
+
+  events = ic._get_events(current_invocation=True)
+  search_space = events[:-1] if events and events[-1].id == event.id else events
+  matched_calls = [
+      fc_event
+      for resp in responses
+      if resp.id
+      and (fc_event := find_event_by_function_call_id(search_space, resp.id))
+      is not None
+  ]
+  if not matched_calls:
+    fallback = find_matching_function_call(events, event)
+    if fallback is None:
+      return
+    matched_calls = [fallback]
+
+  branches = {fc.branch for fc in matched_calls}
+  if len(branches) == 1:
+    event.branch = next(iter(branches))
+  scopes = {fc.isolation_scope for fc in matched_calls}
+  if event.isolation_scope is None and len(scopes) == 1:
+    only_scope = next(iter(scopes))
+    if only_scope is not None:
+      event.isolation_scope = only_scope
 
 
 class Runner:
