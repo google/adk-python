@@ -41,10 +41,12 @@ from .agents.invocation_context import new_invocation_context_id
 from .agents.run_config import RunConfig
 from .artifacts.base_artifact_service import BaseArtifactService
 from .auth.credential_service.base_credential_service import BaseCredentialService
+from .errors._session_persistence_error import SessionPersistenceError
 from .errors._stale_session_error import StaleSessionError
 from .errors.session_not_found_error import SessionNotFoundError
 from .events._abort_events import _build_abort_events
 from .events._abort_events import _is_abort_event
+from .events._internal_metadata import CONFIRMATION_RESULT_KEY
 from .events._internal_metadata import internal_metadata
 from .events._internal_metadata import without_internal_metadata
 from .events._isolation_scope import _find_finished_scope_runs
@@ -56,6 +58,11 @@ from .memory.base_memory_service import BaseMemoryService
 from .platform.thread import create_thread
 from .plugins.base_plugin import BasePlugin
 from .plugins.plugin_manager import PluginManager
+from .sessions._session_util import get_confirmation_read_baseline
+from .sessions._session_util import is_stale_conflict
+from .sessions._session_util import rebase_state_delta
+from .sessions._session_util import rebind_session
+from .sessions._session_util import with_rebased_delta
 from .sessions.base_session_service import BaseSessionService
 from .sessions.base_session_service import GetSessionConfig
 from .sessions.session import Session
@@ -199,6 +206,32 @@ def _stamp_event_branch_context(ic: InvocationContext, event: Event) -> None:
         and function_call.isolation_scope is not None
     ):
       event.isolation_scope = function_call.isolation_scope
+
+
+def _event_as_appended(returned: Any, submitted: Event) -> Event:
+  """Returns the event a session service stored.
+
+  Services return the appended event, which may be a copy with temp
+  state trimmed. A service that returns something else stored no
+  different event, so the submitted event is what the caller must see.
+  """
+  return returned if isinstance(returned, Event) else submitted
+
+
+def _attach_rebased_event_for_recovery(
+    source_event: Event, rebased_event: Event
+) -> None:
+  """Attaches a rebased event to the yielded event for recovery.
+
+  Recovery must persist the rebased event, not the original, or the
+  dropped keys come back and overwrite the concurrent writer's update.
+  The rebased event rides on the event the caller yielded, which the
+  caller still holds; the error itself never reaches it. The import is
+  local: the confirmation module imports the runner's context types.
+  """
+  from .flows.llm_flows.tools._confirmation import _attach_rebased_event
+
+  _attach_rebased_event(source_event, rebased_event)
 
 
 class Runner:
@@ -830,8 +863,8 @@ class Runner:
           ):
             output_event = output_event.model_copy()
             output_event.output = None
-          await self.session_service.append_event(
-              session=ic.session, event=output_event
+          output_event = await self._append_event_with_reload_retry(
+              event=output_event, invocation_context=ic
           )
         yield output_event
 
@@ -1556,15 +1589,192 @@ class Runner:
             output_event.id,
             output_event.author,
         )
-        await self.session_service.append_event(
-            session=invocation_context.session, event=output_event
+        output_event = await self._append_event_with_reload_retry(
+            event=output_event, invocation_context=invocation_context
         )
     else:
       if output_event.partial is not True:
-        await self.session_service.append_event(
-            session=invocation_context.session, event=output_event
+        output_event = await self._append_event_with_reload_retry(
+            event=output_event, invocation_context=invocation_context
         )
     return output_event
+
+  async def _get_fresh_session(
+      self,
+      invocation_context: InvocationContext,
+      error: StaleSessionError | SessionPersistenceError,
+  ) -> Session:
+    """Loads the session from storage, raising the stale error if gone."""
+    fresh_session = await self.session_service.get_session(
+        app_name=invocation_context.session.app_name,
+        user_id=invocation_context.session.user_id,
+        session_id=invocation_context.session.id,
+    )
+    if fresh_session is None:
+      raise error
+    return fresh_session
+
+  async def _append_event_with_reload_retry(
+      self,
+      *,
+      event: Event,
+      invocation_context: InvocationContext,
+  ) -> Event:
+    """Appends a run-generated event, reloading the session once if stale.
+
+    Another writer can advance the session while this run is still
+    generating events. A stale append is retried only by an invocation
+    that stored a confirmation claim; other invocations keep the old
+    fail-fast behaviour so plain turns fail instead of interleaving.
+    The retried delta is rebased onto the reload. Returns the submitted
+    event, or the event as appended after a reload retry.
+    """
+    # The service returns a copy with temp state trimmed, but the caller
+    # must see the submitted event, so the plain append paths ignore the
+    # service return value. Only a retry returns the event as appended
+    # instead.
+    try:
+      await self.session_service.append_event(
+          session=invocation_context.session, event=event
+      )
+      appended_event = event
+    except (StaleSessionError, SessionPersistenceError) as error:
+      if not is_stale_conflict(error):
+        raise
+      appended_event = await self._append_after_reload(
+          event, invocation_context, error, source_event=event
+      )
+    if (event.custom_metadata or {}).get(CONFIRMATION_RESULT_KEY):
+      appended_event = await self._flush_confirmed_result(
+          invocation_context, appended_event, source_event=event
+      )
+    metadata = appended_event.custom_metadata
+    if metadata and CONFIRMATION_RESULT_KEY in metadata:
+      # The marker only tells this method to flush the result before
+      # yielding it. It must not leak into the event the caller sees:
+      # stored events keep internal keys, yielded ones do not.
+      appended_event = appended_event.model_copy(
+          update={
+              'custom_metadata': (
+                  {
+                      key: value
+                      for key, value in metadata.items()
+                      if key != CONFIRMATION_RESULT_KEY
+                  }
+                  or None
+              )
+          }
+      )
+    return appended_event
+
+  async def _append_after_reload(
+      self,
+      event: Event,
+      invocation_context: InvocationContext,
+      error: StaleSessionError | SessionPersistenceError,
+      *,
+      source_event: Event,
+  ) -> Event:
+    """Reloads the session and retries one stale append.
+
+    Only an invocation that stored a confirmation claim for this attempt
+    retries; other invocations keep the old fail-fast behaviour, so plain
+    turns fail instead of interleaving. The claim is read from the freshly
+    loaded session and must carry this attempt's id. The delta is rebased
+    onto the reload, so the retry never overwrites a concurrent writer's
+    update. If the session is gone, no claim was stored, or the retry
+    also goes stale, the original stale error propagates.
+    """
+    stale_events = list(invocation_context.session.events)
+    fresh_session = await self._get_fresh_session(invocation_context, error)
+    from .flows.llm_flows.tools._confirmation import owns_confirmation_claim
+
+    if not owns_confirmation_claim(
+        fresh_session.events,
+        invocation_context.invocation_id,
+        invocation_context.attempt_id,
+    ):
+      raise error
+    stored_event = next(
+        (stored for stored in fresh_session.events if stored.id == event.id),
+        None,
+    )
+    if stored_event is not None:
+      # The event is already durable: the stale error came from a
+      # different write chain, not from this event's write. A buffering
+      # service reports the session's recorded failure, which can be an
+      # earlier chain's, even when this event's own write committed.
+      # Re-appending it would store the result twice.
+      invocation_context.session = rebind_session(
+          invocation_context.session, fresh_session
+      )
+      return stored_event
+    if event.actions and event.actions.state_delta:
+      rebased_delta = rebase_state_delta(
+          event.actions.state_delta,
+          stale_events,
+          fresh_session.events,
+          fresh_state=fresh_session.state,
+          retried_event_id=event.id,
+          before_state=get_confirmation_read_baseline(
+              invocation_context.session
+          ),
+      )
+      if rebased_delta != event.actions.state_delta:
+        event = with_rebased_delta(event, rebased_delta)
+    invocation_context.session = rebind_session(
+        invocation_context.session, fresh_session
+    )
+    try:
+      return _event_as_appended(
+          await self.session_service.append_event(
+              session=invocation_context.session, event=event
+          ),
+          event,
+      )
+    except (StaleSessionError, SessionPersistenceError) as retry_error:
+      _attach_rebased_event_for_recovery(source_event, event)
+      raise
+
+  async def _flush_session(self, invocation_context: InvocationContext) -> None:
+    """Flushes the invocation's session, verifying buffered writes."""
+    await self.session_service.flush_session(
+        app_name=invocation_context.session.app_name,
+        user_id=invocation_context.session.user_id,
+        session_id=invocation_context.session.id,
+    )
+
+  async def _flush_confirmed_result(
+      self,
+      invocation_context: InvocationContext,
+      appended_event: Event,
+      *,
+      source_event: Event,
+  ) -> Event:
+    """Forces a confirmed result write through before it is yielded.
+
+    A buffering service reports a stale write only at flush time, so a
+    confirmed result can be yielded without becoming durable. Flushing
+    here turns that late failure into one the retry path can handle: on
+    a stale flush failure the event is re-appended after a reload and
+    flushed again to verify it. If the second flush also goes stale, the
+    error propagates instead of yielding an undurable result. The retry
+    re-appends the event as appended, not the original, so a rebase survives.
+    """
+    try:
+      await self._flush_session(invocation_context)
+    except SessionPersistenceError as error:
+      if not is_stale_conflict(error):
+        raise
+      appended_event = await self._append_after_reload(
+          appended_event, invocation_context, error, source_event=source_event
+      )
+      try:
+        await self._flush_session(invocation_context)
+      except SessionPersistenceError as flush_error:
+        _attach_rebased_event_for_recovery(source_event, appended_event)
+        raise
+    return appended_event
 
   async def _exec_with_plugin(
       self,

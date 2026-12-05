@@ -582,6 +582,9 @@ async def _execute_single_prepared_call(
               tool, function_args, tool_context
           )
           if function_response is None:
+            from ._batch_executor import _mark_tool_started
+
+            _mark_tool_started()
             function_response = await tool_runner()
           elif tool_context.tool_confirmation is None:
             # The pause is not a tool result for the model to summarize; without
@@ -612,60 +615,114 @@ async def _execute_single_prepared_call(
         else:
           raise tool_error
 
-    # Step 4: Check if plugin after_tool_callback overrides the function
-    # response.
-    callback_tool_response = _as_callback_result(function_response)
-    altered_function_response = (
-        await invocation_context.plugin_manager.run_after_tool_callback(
-            tool=tool,
-            tool_args=function_args,
-            tool_context=tool_context,
-            result=callback_tool_response,
-        )
-    )
+    def _completed_response_event() -> Event | None:
+      """Builds the response event for a confirmed call whose tool finished.
 
-    # Step 5: If no overrides are provided from the plugins, further run the
-    # canonical after_tool_callbacks.
-    if altered_function_response is None:
-      altered_function_response = await _run_callbacks(
-          agent.canonical_after_tool_callbacks,  # type: ignore[arg-type]
-          _stop_on_non_none,
-          tool=tool,
-          args=function_args,
-          tool_context=tool_context,
-          tool_response=callback_tool_response,
-          callback_type=CallbackType.AFTER_TOOL,
+      A resumed confirmed call keeps its response even when an after-tool
+      callback raises or the call is cancelled while one runs: without it
+      a successful call lost to a callback failure would run again on a
+      retried approval. An ordinary call keeps the old behaviour: a
+      callback failure drops its response. A tool that returns nothing
+      still answers with a `None` result, unless it defers its response
+      to later. The build is best-effort and never masks the error.
+      """
+      if tool_context.tool_confirmation is None:
+        return None
+      if (
+          tool.is_long_running or tool._defers_response
+      ) and not function_response:
+        return None
+      try:
+        return _build_response_event(
+            tool, function_response, tool_context, invocation_context
+        )
+      except Exception:  # pylint: disable=broad-exception-caught
+        return None
+
+    try:
+      # Step 4: Check if plugin after_tool_callback overrides the function
+      # response.
+      callback_tool_response = _as_callback_result(function_response)
+      altered_function_response = (
+          await invocation_context.plugin_manager.run_after_tool_callback(
+              tool=tool,
+              tool_args=function_args,
+              tool_context=tool_context,
+              result=callback_tool_response,
+          )
       )
 
-    # Step 6: If alternative response exists from after_tool_callback, use it
-    # instead of the original function response.
-    if altered_function_response is not None:
-      if altered_function_response is not callback_tool_response:
-        response_source = 'after_tool_callback'
-      function_response = altered_function_response
+      # Step 5: If no overrides are provided from the plugins, further run
+      # the canonical after_tool_callbacks.
+      if altered_function_response is None:
+        altered_function_response = await _run_callbacks(
+            agent.canonical_after_tool_callbacks,  # type: ignore[arg-type]
+            _stop_on_non_none,
+            tool=tool,
+            args=function_args,
+            tool_context=tool_context,
+            tool_response=callback_tool_response,
+            callback_type=CallbackType.AFTER_TOOL,
+        )
 
-    if (
-        tool.is_long_running or tool._defers_response
-    ) and not function_response:
-      # The tool either runs long (FR will arrive later via session
-      # injection) or defers its response by design (e.g., the LlmAgent
-      # wrapper for task delegation synthesizes the FR after the
-      # sub-agent completes).  Either way, skip the auto-FR build when
-      # the tool returned nothing.  Truthiness is deliberate here, unlike
-      # the callback chains above: the real FR still arrives later, so an
-      # empty dict must not answer the call early.
-      return None
+      # Step 6: If alternative response exists from after_tool_callback,
+      # use it instead of the original function response.
+      if altered_function_response is not None:
+        if altered_function_response is not callback_tool_response:
+          response_source = 'after_tool_callback'
+        function_response = altered_function_response
 
-    detected_error_type = _tool_error_handler.detect_error_type_for_telemetry(
-        tool, tool_context, function_response
-    )
+      if (
+          tool.is_long_running or tool._defers_response
+      ) and not function_response:
+        # The tool either runs long (FR will arrive later via session
+        # injection) or defers its response by design (e.g., the LlmAgent
+        # wrapper for task delegation synthesizes the FR after the
+        # sub-agent completes).  Either way, skip the auto-FR build when
+        # the tool returned nothing.  Truthiness is deliberate here,
+        # unlike the callback chains above: the real FR still arrives
+        # later, so an empty dict must not answer the call early.
+        return None
 
-    # Note: State deltas are not applied here - they are collected in
-    # tool_context.actions.state_delta and applied later when the session
-    # service processes the events
-    return _build_response_event(
-        tool, function_response, tool_context, invocation_context
-    )
+      detected_error_type = _tool_error_handler.detect_error_type_for_telemetry(
+          tool, tool_context, function_response
+      )
+
+      # Note: State deltas are not applied here - they are collected in
+      # tool_context.actions.state_delta and applied later when the session
+      # service processes the events
+      return _build_response_event(
+          tool, function_response, tool_context, invocation_context
+      )
+    except asyncio.CancelledError:
+      # The tool already finished when the call was cancelled while an
+      # after-tool callback ran, so stash its response on the task: the
+      # batch executor harvests completed responses from cancelled tasks
+      # the same way it harvests them from the error of a call whose
+      # callback raised. A task's exception is unusable once cancelled,
+      # so the event rides on the task itself.
+      completed_event = _completed_response_event()
+      if completed_event is not None:
+        task = asyncio.current_task()
+        if task is not None:
+          from ._batch_executor import _KEPT_FUNCTION_RESPONSE_EVENT_ATTR
+
+          setattr(task, _KEPT_FUNCTION_RESPONSE_EVENT_ATTR, completed_event)
+      raise
+    except Exception as error:
+      # The tool already produced a response before its after-tool callback
+      # raised, so keep that response for the batch executor: it attaches
+      # completed responses to the batch error, and the confirmation flow
+      # yields them before releasing only the failed calls. Without this,
+      # a successful call lost to a callback failure would run again on a
+      # retried approval. The build is best-effort and never masks the
+      # callback error.
+      completed_event = _completed_response_event()
+      if completed_event is not None:
+        from ._batch_executor import _KEPT_FUNCTION_RESPONSE_EVENT_ATTR
+
+        setattr(error, _KEPT_FUNCTION_RESPONSE_EVENT_ATTR, completed_event)
+      raise
 
   async with _instrumentation.record_tool_execution(
       tool, agent, function_args, invocation_context=invocation_context
