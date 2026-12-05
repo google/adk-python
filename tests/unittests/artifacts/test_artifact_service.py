@@ -5333,3 +5333,305 @@ async def test_in_memory_plain_identifier_keys_are_unchanged():
       "app/u1/s1/notes.txt",
       "app/u1/user/user:prefs.json",
   }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("first", "second"),
+    [
+        (
+            ("team/project", "alice", "s1", "notes.txt"),
+            ("team", "project/alice", "s1", "notes.txt"),
+        ),
+        (
+            ("team", "project/alice", "s1", "notes.txt"),
+            ("team/project", "alice", "s1", "notes.txt"),
+        ),
+        (
+            ("team/project", "alice", "s1", "user:notes.txt"),
+            ("team", "project/alice", "s1", "user:notes.txt"),
+        ),
+        (
+            ("app", "team/alice", "s1", "secret.txt"),
+            ("app", "team", "alice/s1", "secret.txt"),
+        ),
+        (
+            ("app", "team", "alice/s1", "secret.txt"),
+            ("app", "team/alice", "s1", "secret.txt"),
+        ),
+        (
+            ("app", "team/alice", None, "user:x"),
+            ("app", "team", "alice", "user/user:x"),
+        ),
+        (
+            ("app", "team", "alice", "user/user:x"),
+            ("app", "team/alice", None, "user:x"),
+        ),
+        (
+            ("a/b", "c", None, "user:x"),
+            ("a", "b", "c", "user/user:x"),
+        ),
+        (
+            ("app", "alice", "s1/a", "notes.txt"),
+            ("app", "alice", "s1", "a/notes.txt"),
+        ),
+        (
+            ("team%2Fproject", "alice", "s1", "notes.txt"),
+            ("team/project", "alice", "s1", "notes.txt"),
+        ),
+        (
+            ("app", "team%2Falice", "s1", "notes.txt"),
+            ("app", "team/alice", "s1", "notes.txt"),
+        ),
+        (
+            ("app", "alice", "s1%2Fa", "notes.txt"),
+            ("app", "alice", "s1/a", "notes.txt"),
+        ),
+    ],
+)
+async def test_gcs_slash_in_identifiers_keeps_scopes_separate(first, second):
+  """Distinct GCS scopes whose identifiers contain '/' or '%' stay isolated.
+
+  The shared validator allows '/' inside identifiers, so joining raw
+  identifiers into one blob prefix would let either scope list, read,
+  version, inspect, and delete the other's artifacts.
+  """
+  artifact_service = mock_gcs_artifact_service()
+  saved = types.Part.from_text(text="first scope value")
+  assert (
+      await artifact_service.save_artifact(
+          app_name=first[0],
+          user_id=first[1],
+          session_id=first[2],
+          filename=first[3],
+          artifact=saved,
+      )
+      == 0
+  )
+  assert await artifact_service.list_artifact_keys(
+      app_name=first[0], user_id=first[1], session_id=first[2]
+  ) == [first[3]]
+
+  # The second scope has its own empty history across all read/list methods.
+  assert (
+      await artifact_service.load_artifact(
+          app_name=second[0],
+          user_id=second[1],
+          session_id=second[2],
+          filename=second[3],
+      )
+      is None
+  )
+  assert (
+      await artifact_service.list_versions(
+          app_name=second[0],
+          user_id=second[1],
+          session_id=second[2],
+          filename=second[3],
+      )
+      == []
+  )
+  assert (
+      await artifact_service.list_artifact_versions(
+          app_name=second[0],
+          user_id=second[1],
+          session_id=second[2],
+          filename=second[3],
+      )
+      == []
+  )
+  assert (
+      await artifact_service.get_artifact_version(
+          app_name=second[0],
+          user_id=second[1],
+          session_id=second[2],
+          filename=second[3],
+      )
+      is None
+  )
+  assert (
+      await artifact_service.list_artifact_keys(
+          app_name=second[0], user_id=second[1], session_id=second[2]
+      )
+      == []
+  )
+  assert (
+      await artifact_service.get_authenticated_url(
+          app_name=second[0],
+          user_id=second[1],
+          session_id=second[2],
+          filename=second[3],
+      )
+      is None
+  )
+  assert (
+      await artifact_service.get_signed_url(
+          app_name=second[0],
+          user_id=second[1],
+          session_id=second[2],
+          filename=second[3],
+      )
+      is None
+  )
+
+  # Saving through the second scope allocates its own version 0.
+  assert (
+      await artifact_service.save_artifact(
+          app_name=second[0],
+          user_id=second[1],
+          session_id=second[2],
+          filename=second[3],
+          artifact=types.Part.from_text(text="second scope value"),
+      )
+      == 0
+  )
+  loaded_first = await artifact_service.load_artifact(
+      app_name=first[0],
+      user_id=first[1],
+      session_id=first[2],
+      filename=first[3],
+  )
+  assert loaded_first is not None
+  assert loaded_first.text == "first scope value"
+  assert await artifact_service.list_versions(
+      app_name=first[0],
+      user_id=first[1],
+      session_id=first[2],
+      filename=first[3],
+  ) == [0]
+  assert await artifact_service.list_artifact_keys(
+      app_name=first[0], user_id=first[1], session_id=first[2]
+  ) == [first[3]]
+
+  loaded_second = await artifact_service.load_artifact(
+      app_name=second[0],
+      user_id=second[1],
+      session_id=second[2],
+      filename=second[3],
+  )
+  assert loaded_second is not None
+  assert loaded_second.text == "second scope value"
+  assert await artifact_service.list_artifact_keys(
+      app_name=second[0], user_id=second[1], session_id=second[2]
+  ) == [second[3]]
+
+  # Deleting through the second scope leaves the first scope intact.
+  await artifact_service.delete_artifact(
+      app_name=second[0],
+      user_id=second[1],
+      session_id=second[2],
+      filename=second[3],
+  )
+  assert (
+      await artifact_service.load_artifact(
+          app_name=second[0],
+          user_id=second[1],
+          session_id=second[2],
+          filename=second[3],
+      )
+      is None
+  )
+  reloaded_first = await artifact_service.load_artifact(
+      app_name=first[0],
+      user_id=first[1],
+      session_id=first[2],
+      filename=first[3],
+  )
+  assert reloaded_first is not None
+  assert reloaded_first.text == "first scope value"
+  assert await artifact_service.list_versions(
+      app_name=first[0],
+      user_id=first[1],
+      session_id=first[2],
+      filename=first[3],
+  ) == [0]
+
+
+@pytest.mark.asyncio
+async def test_gcs_plain_identifier_blob_names_are_unchanged():
+  """Blob names for identifiers without '/' or '%' keep the raw joined layout.
+
+  Existing GCS buckets already store artifacts under the unescaped layout for
+  plain identifiers, so escaping must not alter their blob names or URIs.
+  """
+  artifact_service = mock_gcs_artifact_service()
+  await artifact_service.save_artifact(
+      app_name="app",
+      user_id="u1",
+      session_id="s1",
+      filename="notes.txt",
+      artifact=types.Part.from_text(text="session value"),
+  )
+  await artifact_service.save_artifact(
+      app_name="app",
+      user_id="u1",
+      session_id="s1",
+      filename="sub/notes.txt",
+      artifact=types.Part.from_text(text="nested session value"),
+  )
+  await artifact_service.save_artifact(
+      app_name="app",
+      user_id="u1",
+      session_id="s1",
+      filename="user:prefs.json",
+      artifact=types.Part.from_text(text="user value"),
+  )
+  await artifact_service.save_artifact(
+      app_name="app",
+      user_id="u1",
+      session_id=None,
+      filename="user:prefs/sub/style.json",
+      artifact=types.Part.from_text(text="nested user value"),
+  )
+
+  assert set(artifact_service.bucket.blobs) == {
+      "app/u1/s1/notes.txt/0",
+      "app/u1/s1/sub/notes.txt/0",
+      "app/u1/user/user:prefs.json/0",
+      "app/u1/user/user:prefs/sub/style.json/0",
+  }
+  assert await artifact_service.list_artifact_keys(
+      app_name="app", user_id="u1", session_id="s1"
+  ) == [
+      "notes.txt",
+      "sub/notes.txt",
+      "user:prefs.json",
+      "user:prefs/sub/style.json",
+  ]
+
+
+@pytest.mark.asyncio
+async def test_gcs_encoded_scope_canonical_uri_and_authenticated_url():
+  """Encoded scope segments produce accurate gs:// URIs and browser URLs."""
+  artifact_service = mock_gcs_artifact_service()
+  await artifact_service.save_artifact(
+      app_name="team/app",
+      user_id="org/alice",
+      session_id="s1/part",
+      filename="secret.txt",
+      artifact=types.Part.from_text(text="v0"),
+  )
+
+  version_info = await artifact_service.get_artifact_version(
+      app_name="team/app",
+      user_id="org/alice",
+      session_id="s1/part",
+      filename="secret.txt",
+  )
+  assert version_info is not None
+  assert (
+      version_info.canonical_uri
+      == "gs://test_bucket/team%2Fapp/org%2Falice/s1%2Fpart/secret.txt/0"
+  )
+
+  url = await artifact_service.get_authenticated_url(
+      app_name="team/app",
+      user_id="org/alice",
+      session_id="s1/part",
+      filename="secret.txt",
+  )
+  assert (
+      url
+      == "https://storage.cloud.google.com/test_bucket/"
+      "team%252Fapp/org%252Falice/s1%252Fpart/secret.txt/0"
+  )
