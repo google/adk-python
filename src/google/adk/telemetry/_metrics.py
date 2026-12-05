@@ -503,7 +503,7 @@ _skill_loads = meter.create_counter(
 def record_agent_invocation_duration(
     agent_name: str,
     elapsed_s: float,
-    error: Exception | None = None,
+    error: BaseException | None = None,
 ) -> None:
   """Records the duration of the agent invocation."""
   attrs = {gen_ai_attributes.GEN_AI_AGENT_NAME: agent_name}
