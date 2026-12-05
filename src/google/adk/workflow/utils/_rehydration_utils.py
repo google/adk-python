@@ -363,9 +363,18 @@ def _reconstruct_node_states(
         fr = part.function_response
         if fr and fr.id:
           schema = schemas_by_id.get(fr.id)
-          response_data = _unwrap_response(
-              fr.response, parse_json=not _schema_expects_text(schema)
-          )
+          if (
+              isinstance(schema, dict)
+              and schema.get('type') == 'object'
+              and _schema_expects_text(
+                  (schema.get('properties') or {}).get(_RESULT_KEY)
+              )
+          ):
+            response_data = fr.response
+          else:
+            response_data = _unwrap_response(
+                fr.response, parse_json=not _schema_expects_text(schema)
+            )
           if schema:
             try:
               response_data = _validate_resume_response(response_data, schema)
