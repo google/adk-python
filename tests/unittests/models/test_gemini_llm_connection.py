@@ -102,14 +102,18 @@ async def test_send_realtime_unsupported_liveClientRealtimeInput(
   mock_gemini_session.send.assert_not_called()
 
 
+@pytest.mark.parametrize(
+    'model_version',
+    ['gemini-3.5-live-translate-preview', 'gemini-4-live-translate'],
+)
 async def test_send_realtime_audio_uses_audio_channel_for_live_translate(
-    mock_gemini_session, test_blob
+    mock_gemini_session, test_blob, model_version
 ):
   """Live Translate models stream audio via the dedicated `audio=` channel."""
   connection = GeminiLlmConnection(
       mock_gemini_session,
       api_backend=GoogleLLMVariant.GEMINI_API,
-      model_version='gemini-3.5-live-translate-preview',
+      model_version=model_version,
   )
 
   await connection.send_realtime(test_blob)
@@ -1660,14 +1664,18 @@ async def test_receive_multiple_tool_calls_buffered_until_turn_complete(
 
 
 @pytest.mark.asyncio
-async def test_receive_tool_calls_yielded_immediately_for_gemini_3_1(
-    mock_gemini_session,
+@pytest.mark.parametrize(
+    'model_version',
+    ['gemini-3.1-flash-live-preview', 'gemini-4-live'],
+)
+async def test_receive_tool_calls_yielded_immediately_for_gemini_3_or_newer(
+    mock_gemini_session, model_version
 ):
-  """Test that tool calls are yielded immediately for Gemini 3.1."""
+  """Test that tool calls are yielded immediately for Gemini 3 and later."""
   connection = GeminiLlmConnection(
       mock_gemini_session,
       api_backend=GoogleLLMVariant.VERTEX_AI,
-      model_version='gemini-3.1-flash-live-preview',
+      model_version=model_version,
   )
 
   mock_tool_call_msg = mock.create_autospec(
@@ -1689,6 +1697,7 @@ async def test_receive_tool_calls_yielded_immediately_for_gemini_3_1(
 
   async def mock_receive_generator():
     yield mock_tool_call_msg
+    pytest.fail('Tool call was held back waiting for a turn_complete.')
 
   receive_mock = mock.Mock(return_value=mock_receive_generator())
   mock_gemini_session.receive = receive_mock
@@ -2770,3 +2779,29 @@ async def test_receive_voice_activity(gemini_connection, mock_gemini_session):
 
   assert len(responses) == 1
   assert responses[0].voice_activity == mock_vad
+
+
+async def test_send_context_update_sends_instruction_as_system_content(
+    mock_gemini_session,
+):
+  connection = GeminiLlmConnection(
+      mock_gemini_session, model_version='gemini-3.8-live'
+  )
+
+  await connection.send_context_update(system_instruction='Be brief.')
+
+  mock_gemini_session.send_context_update.assert_awaited_once_with(
+      system_instruction=types.Content(
+          role='system', parts=[types.Part.from_text(text='Be brief.')]
+      ),
+      tools=None,
+  )
+
+
+async def test_send_context_update_raises_for_gemini_2_5(mock_gemini_session):
+  connection = GeminiLlmConnection(
+      mock_gemini_session, model_version='gemini-2.5-flash-native-audio'
+  )
+
+  with pytest.raises(RuntimeError):
+    await connection.send_context_update(system_instruction='Be brief.')

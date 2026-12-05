@@ -14,7 +14,6 @@
 
 """Unit tests for BaseToolset."""
 
-from typing import Optional
 from unittest import mock
 
 from google.adk.agents.invocation_context import InvocationContext
@@ -40,12 +39,12 @@ class _TestingTool(BaseTool):
 class _TestingToolset(BaseToolset):
   """A test implementation of BaseToolset."""
 
-  def __init__(self, *args, tools: Optional[list[BaseTool]] = None, **kwargs):
+  def __init__(self, *args, tools: list[BaseTool] | None = None, **kwargs):
     super().__init__(*args, **kwargs)
     self._tools = tools or []
 
   async def get_tools(
-      self, readonly_context: Optional[ReadonlyContext] = None
+      self, readonly_context: ReadonlyContext | None = None
   ) -> list[BaseTool]:
     return self._tools
 
@@ -489,14 +488,14 @@ async def test_get_tools_override_can_replace_a_failed_listing():
   class _FailingToolset(_TestingToolset):
 
     async def get_tools(
-        self, readonly_context: Optional[ReadonlyContext] = None
+        self, readonly_context: ReadonlyContext | None = None
     ) -> list[BaseTool]:
       raise ConnectionError('HTTP 401 Unauthorized')
 
   class _OAuthPromptingToolset(_FailingToolset):
 
     async def get_tools(
-        self, readonly_context: Optional[ReadonlyContext] = None
+        self, readonly_context: ReadonlyContext | None = None
     ) -> list[BaseTool]:
       try:
         return await super().get_tools(readonly_context)
@@ -522,14 +521,14 @@ async def test_canonical_tools_resolves_placeholders_from_overridden_toolset():
   class _FailingToolset(_TestingToolset):
 
     async def get_tools(
-        self, readonly_context: Optional[ReadonlyContext] = None
+        self, readonly_context: ReadonlyContext | None = None
     ) -> list[BaseTool]:
       raise ConnectionError('HTTP 401 Unauthorized')
 
   class _OAuthPromptingToolset(_FailingToolset):
 
     async def get_tools(
-        self, readonly_context: Optional[ReadonlyContext] = None
+        self, readonly_context: ReadonlyContext | None = None
     ) -> list[BaseTool]:
       try:
         return await super().get_tools(readonly_context)

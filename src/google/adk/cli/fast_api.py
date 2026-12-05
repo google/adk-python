@@ -176,16 +176,17 @@ def get_fast_api_app(
     allow_origins: List of allowed origins for CORS.
     web: Whether to enable the web UI and serve its assets.
     a2a: Whether to enable Agent-to-Agent (A2A) protocol support.
-    task_store_uri: URI for the A2A task store. Uses in-memory task store if
-      None. Only used when ``a2a=True``.
+    task_store_uri: URI for the A2A task store. If None, uses an in-memory
+      store that returns a task only to the user who created it, drops a
+      finished task an hour after it finishes, and holds at most 10,000 tasks.
+      Only used when ``a2a=True``.
     host: Host address for the server (defaults to 127.0.0.1). Unused by the
       returned app; pass ``bind_host`` to guard it.
     bind_host: The address the caller will bind the returned app to. A loopback
       value turns on DNS-rebinding protection, which rejects requests addressed
       to any other host. A non-loopback value logs a startup warning that the
       app has no authentication. Leave it None to serve the app yourself
-      without either. Internal agents, such as the agent builder assistant,
-      are served only when this is a loopback address.
+      without either.
     port: Port number for the server (defaults to 8000).
     url_prefix: Optional prefix for all URL routes.
     trace_to_cloud: Whether to export traces to Google Cloud Trace.
@@ -273,16 +274,6 @@ def get_fast_api_app(
     if is_single_agent and isinstance(agent_loader, this_module.AgentLoader):
       if single_agent_name is not None:
         agent_loader._set_single_agent_mode(single_agent_name, agents_dir)
-  # The built-in agents include the agent builder assistant, which writes
-  # arbitrary files -- Python included -- that the server then imports. The
-  # dev server has no authentication, so they are only safe where nobody else
-  # can reach it: a loopback bind, which the DNS-rebinding and Origin guards
-  # also cover. An unknown bind (None) is treated as exposed.
-  allow_special_agents = (
-      web and bind_host is not None and _is_loopback_address(bind_host)
-  )
-  agent_loader._allow_special_agents = allow_special_agents
-
   # services.py lives in the folder the user passed, not the rewritten parent.
   load_services_module(original_agents_dir)
 
@@ -364,14 +355,6 @@ def get_fast_api_app(
       avatar_config=avatar_config,
       max_llm_calls=max_llm_calls,
   )
-  # DevServer allows the built-in agents by default. Follow the loader, so a
-  # refused request gets the server's 403 rather than a 500 from the loader's
-  # PermissionError. Only ever narrows: ApiServer stays closed even if web fell
-  # back to it.
-  adk_web_server._allow_special_agents = (
-      adk_web_server._allow_special_agents and allow_special_agents
-  )
-
   # In single agent mode, use that agent as the default app.
   if is_single_agent:
     adk_web_server.default_app_name = single_agent_name

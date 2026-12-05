@@ -19,7 +19,6 @@ from __future__ import annotations
 import logging
 import re
 from typing import Any
-from typing import Optional
 from typing import TYPE_CHECKING
 
 from google.genai import types
@@ -51,7 +50,7 @@ class EditFileTool(BaseTool):
     self._environment = environment
 
   @override
-  def _get_declaration(self) -> Optional[types.FunctionDeclaration]:
+  def _get_declaration(self) -> types.FunctionDeclaration | None:
     return types.FunctionDeclaration(
         name=self.name,
         description=self.description,
@@ -104,6 +103,8 @@ class EditFileTool(BaseTool):
       content = data_bytes.decode('utf-8', errors='surrogateescape')
     except FileNotFoundError:
       return {'status': 'error', 'error': f'File not found: {path}'}
+    except ValueError as e:
+      return {'status': 'error', 'error': str(e)}
 
     # Normalize line breaks in old_string to \n and use regex for flexible matching
     normalized_old = old_string.replace('\r\n', '\n')
@@ -153,10 +154,13 @@ class EditFileTool(BaseTool):
 
     new_content = re.sub(pattern, lambda m: new_string, content, count=1)
     data = new_content.encode('utf-8', errors='surrogateescape')
-    await self._environment.write_file(path, data, ctx=tool_context)
+    try:
+      await self._environment.write_file(path, data, ctx=tool_context)
+    except ValueError as e:
+      return {'status': 'error', 'error': str(e)}
     return {'status': 'ok', 'message': f'Edited {path}'}
 
-  def _detect_error_in_response(self, response: Any) -> Optional[str]:
+  def _detect_error_in_response(self, response: Any) -> str | None:
     """Telemetry hook: returns an error type if the response indicates an error."""
     if isinstance(response, dict) and response.get('status') == 'error':
       return 'TOOL_ERROR'
