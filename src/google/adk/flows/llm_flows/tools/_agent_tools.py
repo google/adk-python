@@ -31,6 +31,7 @@ from ....models.llm_request import LlmRequest
 from ....tools.base_toolset import BaseToolset
 from ....tools.tool_context import ToolContext
 from .._base_llm_processor import BaseLlmRequestProcessor
+from ._batch_executor import _gather_or_cancel
 from ._live_caller import _is_streaming_tool
 
 if TYPE_CHECKING:
@@ -82,21 +83,21 @@ async def process_agent_tools(
 
   from ....agents.llm_agent import _convert_tool_union_to_tools
 
-  # Resolve tool_unions in parallel. ``asyncio.gather`` preserves
-  # input order in the returned list, so the serial commit phase below
-  # still observes ``agent.tools`` order. If any resolution raises,
-  # gather cancels the siblings and propagates -- same observable
-  # behavior as the previous serial loop, which would propagate the
-  # first exception and abandon the rest.
-  resolved_tools_per_union = await asyncio.gather(*(
-      _convert_tool_union_to_tools(
-          tool_union,
-          ReadonlyContext(invocation_context),
-          model,
-          multiple_tools,
+  # Resolve tool_unions in parallel. ``_gather_or_cancel`` preserves
+  # input order in the returned list and cancels/awaits sibling tasks if any
+  # listing fails or raises ``asyncio.CancelledError``.
+  tasks = [
+      asyncio.create_task(
+          _convert_tool_union_to_tools(
+              tool_union,
+              ReadonlyContext(invocation_context),
+              model,
+              multiple_tools,
+          )
       )
       for tool_union in agent.tools
-  ))
+  ]
+  resolved_tools_per_union = await _gather_or_cancel(tasks)
 
   # Serial commit phase, in original ``agent.tools`` order. Mutations
   # to ``llm_request`` and reads of its state (model, config.tools,
