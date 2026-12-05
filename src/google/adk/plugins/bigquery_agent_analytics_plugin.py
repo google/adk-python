@@ -6113,6 +6113,9 @@ WHERE
 
 # Upper bound on the view lookups and view DDL jobs that setup runs at once.
 _VIEW_SETUP_MAX_WORKERS = 8
+# Tables per page when listing the dataset for existing views (the API
+# default is 50, which costs extra round trips on shared datasets).
+_VIEW_LIST_PAGE_SIZE = 1000
 
 _VIEW_DDL_PREFIX = re.compile(r"\ACREATE OR REPLACE VIEW `[^`]+` AS\s")
 
@@ -6127,9 +6130,15 @@ def _view_query_of(ddl: str) -> str:
   """Returns the query of a ``CREATE OR REPLACE VIEW`` statement.
 
   BigQuery stores a view's query as the text after ``AS``, without the
-  trailing newline; both sides are trimmed before they are compared.
+  trailing newline; both sides are normalized with ``_normalized_view_query``
+  before they are compared.
   """
-  return _VIEW_DDL_PREFIX.sub("", ddl.strip(), count=1).strip()
+  return _normalized_view_query(_VIEW_DDL_PREFIX.sub("", ddl.strip(), count=1))
+
+
+def _normalized_view_query(query: str) -> str:
+  """Trims a view query and normalizes its line endings to ``\\n``."""
+  return query.replace("\r\n", "\n").strip()
 
 
 # The eval views rebuild event rows into the
@@ -7704,6 +7713,15 @@ class BigQueryAgentAnalyticsPlugin(BasePlugin):
       ))
     return statements
 
+  def _view_setup_aborted(self, client: bigquery.Client) -> bool:
+    """Whether shutdown has started or replaced the client of a setup pass.
+
+    ``shutdown()`` clears ``self.client`` and closes its HTTP session while
+    queued view lookups and statements may still be waiting for a worker;
+    they check this first so that no call is sent through a closed client.
+    """
+    return self._is_shutting_down or self.client is not client
+
   def _run_view_ddl(
       self, client: bigquery.Client, view_name: str, sql: str
   ) -> bool:
@@ -7711,8 +7729,13 @@ class BigQueryAgentAnalyticsPlugin(BasePlugin):
 
     The caller passes the client it read once for the whole readiness pass:
     shutdown clears ``self.client`` while the statements may still be
-    running.
+    running. A statement that has not started when shutdown begins is
+    skipped and reported as not created, so the pass is not remembered as
+    complete.
     """
+    if self._view_setup_aborted(client):
+      logger.debug("Skipping view %s: the plugin is shutting down.", view_name)
+      return False
     try:
       client.query(sql).result()
     except cloud_exceptions.Conflict:
@@ -7739,29 +7762,49 @@ class BigQueryAgentAnalyticsPlugin(BasePlugin):
 
     One ``list_tables`` call finds which of the views exist, and their
     definitions are fetched in parallel. Other tables and views in the
-    dataset are not read.
+    dataset are not read. A view whose definition cannot be read, or that
+    uses legacy SQL, is left out of the result, so only that view is
+    replaced.
 
     Returns:
-      A mapping from view name to its stored query, trimmed, or None when
-      the lookup failed and every view should be replaced.
+      A mapping from view name to its stored query, normalized, or None when
+      the listing failed and every view should be replaced.
     """
     dataset = f"{self.project_id}.{self.dataset_id}"
     wanted = set(view_names)
+    if self._view_setup_aborted(client):
+      return {}
 
     def fetch(view_name: str) -> Optional[tuple[str, str]]:
+      if self._view_setup_aborted(client):
+        return None
       try:
         view = client.get_table(f"{dataset}.{view_name}")
       except cloud_exceptions.NotFound:
         return None  # Dropped since the listing; create it again.
-      return view_name, (view.view_query or "").strip()
+      except Exception as e:
+        logger.warning(
+            "Could not read view %s, recreating it: %s", view_name, e
+        )
+        return None
+      if getattr(view, "view_use_legacy_sql", None) is True:
+        return None  # Never equal to the standard SQL this plugin writes.
+      return view_name, _normalized_view_query(view.view_query or "")
+
+    def listing() -> collections.abc.Iterable[Any]:
+      try:
+        return client.list_tables(dataset, page_size=_VIEW_LIST_PAGE_SIZE)
+      except TypeError:
+        # An older client or a stub without the page_size argument.
+        return client.list_tables(dataset)
 
     try:
       existing = [
           item.table_id
-          for item in client.list_tables(dataset)
+          for item in listing()
           if item.table_type == "VIEW" and item.table_id in wanted
       ]
-      if not existing:
+      if not existing or self._view_setup_aborted(client):
         return {}
       with ThreadPoolExecutor(
           max_workers=min(_VIEW_SETUP_MAX_WORKERS, len(existing)),
@@ -7796,6 +7839,8 @@ class BigQueryAgentAnalyticsPlugin(BasePlugin):
     if self.config.create_eval_views:
       wanted += [self.config.view_prefix + "_" + s for s, _ in _EVAL_VIEWS]
     existing = self._existing_view_queries(client, wanted)
+    if self._view_setup_aborted(client):
+      return False
     views_ok = True
     if self.config.create_views:
       views_ok = (

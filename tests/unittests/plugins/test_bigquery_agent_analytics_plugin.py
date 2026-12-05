@@ -12906,6 +12906,9 @@ class _FakeViewDataset:
     self.ddl: list[str] = []
     self.fetched: list[str] = []
     self.fail: set[str] = set()
+    self.lookup_fail: set[str] = set()
+    self.legacy: set[str] = set()
+    self.list_kwargs: list[dict] = []
     self.ddl_delay = 0.0
     self.active = 0
     self.max_active = 0
@@ -12930,7 +12933,8 @@ class _FakeViewDataset:
     return mock.MagicMock()
 
   def list_tables(self, dataset, *args, **kwargs):
-    del dataset, args, kwargs
+    del dataset, args
+    self.list_kwargs.append(kwargs)
     return [
         SimpleNamespace(table_id=name, table_type="VIEW")
         for name in list(self.views)
@@ -12946,7 +12950,13 @@ class _FakeViewDataset:
       view_query = self.views.get(name)
     if view_query is None:
       raise cloud_exceptions.NotFound(name)
-    return SimpleNamespace(table_id=name, view_query=view_query)
+    if name in self.lookup_fail:
+      raise RuntimeError(f"lookup of {name} failed")
+    return SimpleNamespace(
+        table_id=name,
+        view_query=view_query,
+        view_use_legacy_sql=name in self.legacy,
+    )
 
 
 class TestViewsSkippedWhenUnchanged:
@@ -13061,6 +13071,88 @@ class TestViewsSkippedWhenUnchanged:
         "recreating" in str(call.args[0]) for call in mock_warn.call_args_list
     )
 
+  def test_one_failed_lookup_recreates_only_that_view(self):
+    """A view whose definition cannot be read is the only one replaced."""
+    dataset = self._dataset()
+    assert self._make_plugin(dataset)._ensure_schema_exists() is True
+    dataset.ddl.clear()
+    dataset.lookup_fail = {"v_tool_error"}
+
+    with mock.patch.object(
+        bigquery_agent_analytics_plugin.logger, "warning"
+    ) as mock_warn:
+      assert self._make_plugin(dataset)._ensure_schema_exists() is True
+
+    assert dataset.ddl == ["v_tool_error"]
+    assert any(
+        "v_tool_error" in str(call.args) for call in mock_warn.call_args_list
+    )
+
+  def test_legacy_sql_view_is_replaced(self):
+    """A legacy SQL view with the same text is not treated as up to date."""
+    dataset = self._dataset()
+    assert self._make_plugin(dataset)._ensure_schema_exists() is True
+    dataset.ddl.clear()
+    dataset.legacy = {"v_llm_request"}
+
+    assert self._make_plugin(dataset)._ensure_schema_exists() is True
+
+    assert dataset.ddl == ["v_llm_request"]
+
+  def test_crlf_line_endings_still_match(self):
+    """A stored query with CRLF line endings matches the generated SQL."""
+    dataset = self._dataset()
+    assert self._make_plugin(dataset)._ensure_schema_exists() is True
+    dataset.views = {
+        name: query.replace("\n", "\r\n")
+        for name, query in dataset.views.items()
+    }
+    dataset.ddl.clear()
+
+    assert self._make_plugin(dataset)._ensure_schema_exists() is True
+
+    assert dataset.ddl == []
+
+  def test_listing_asks_for_large_pages(self):
+    """The dataset is listed with a page size larger than the default 50."""
+    dataset = self._dataset()
+
+    assert self._make_plugin(dataset)._ensure_schema_exists() is True
+
+    assert dataset.list_kwargs == [
+        {"page_size": bigquery_agent_analytics_plugin._VIEW_LIST_PAGE_SIZE}
+    ]
+
+  def test_listing_falls_back_without_page_size(self):
+    """A client whose list_tables takes no page_size is still supported."""
+    dataset = self._dataset()
+    assert self._make_plugin(dataset)._ensure_schema_exists() is True
+    dataset.ddl.clear()
+    views = dict(dataset.views)
+
+    def list_tables(dataset_id):
+      del dataset_id
+      return [
+          SimpleNamespace(table_id=name, table_type="VIEW") for name in views
+      ]
+
+    with mock.patch.object(dataset, "list_tables", side_effect=list_tables):
+      assert self._make_plugin(dataset)._ensure_schema_exists() is True
+
+    assert dataset.ddl == []
+
+  def test_aborted_setup_sends_no_calls(self):
+    """After shutdown replaced the client, a pass reads and creates nothing."""
+    dataset = self._dataset()
+    plugin = self._make_plugin(dataset)
+    plugin.client = None
+
+    assert plugin._ensure_views(dataset) is False
+
+    assert dataset.list_kwargs == []
+    assert dataset.fetched == []
+    assert dataset.ddl == []
+
   def test_only_this_plugins_views_are_read(self):
     """Other views and tables in the dataset are not fetched or replaced."""
     dataset = self._dataset()
@@ -13144,10 +13236,13 @@ class TestViewsSkippedWhenUnchanged:
       assert await asyncio.wait_for(owner, 5) == "aborted"
 
     assert plugin._started is False
-    # The statements still in flight keep the client they started with, so
-    # shutdown clearing plugin.client does not fail the remaining views.
-    assert mock_bq_client.query.call_count == len(
-        bigquery_agent_analytics_plugin._EVENT_VIEW_DEFS
+    assert plugin._schema_ready is False
+    # The statements in flight finish with the client they started with; the
+    # ones still queued when shutdown began are skipped instead of being sent
+    # through the closed client, and none of this is logged as a failure.
+    assert (
+        mock_bq_client.query.call_count
+        <= bigquery_agent_analytics_plugin._VIEW_SETUP_MAX_WORKERS
     )
     assert not [
         call
