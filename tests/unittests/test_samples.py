@@ -1110,3 +1110,282 @@ def test_answering_workflows_omit_unused_secrets(
 ) -> None:
   """Answering bot workflows do not pass unused raw keys or PATs to scripts."""
   assert forbidden_key not in _step_env_keys(workflow_name, job_name, step_name)
+
+
+_PLIMSOLL_SAMPLE = (
+    SAMPLES_DIR / "environment_and_skills" / "plimsoll_environment"
+)
+_PLIMSOLL_NO_NOTE = "cat: note.txt: No such file or directory"
+
+
+def _plimsoll_sample(
+    monkeypatch, gates: dict[str, asyncio.Event] | None = None
+) -> tuple[Any, Any, list[Any]]:
+  """The Plimsoll sample over a mocked client, with a scripted model.
+
+  Returns the sample's agent, the client its environment builds, and the
+  sandboxes that client opened, each with files of its own. For "keep WORD"
+  the model writes WORD to note.txt, waits for the word's gate if it has one,
+  and runs `cat note.txt`; for "show" it only runs that. It answers with what
+  the command printed.
+  """
+  from google.adk.models.base_llm import BaseLlm
+  from google.adk.models.llm_response import LlmResponse
+
+  plimsoll_client = pytest.importorskip("plimsoll_client")
+  sandboxes = []
+
+  def open_session(**kwargs):
+    del kwargs
+    # The environment holds one sandbox at a time.
+    assert all(sandbox.close.called for sandbox in sandboxes)
+    sandbox = mock.MagicMock(name=f"Session {len(sandboxes)}")
+    sandbox.isolation = "kernel"
+    sandbox.stopped = None
+    sandbox.ended = None
+    sandbox.files = {}
+    sandboxes.append(sandbox)
+    return sandbox
+
+  def workspace(session, **kwargs):
+    del kwargs
+    files = session.files
+
+    def write(path, data, *, cancel):
+      del cancel
+      assert not session.close.called
+      # The environment sends the path resolved against the working
+      # directory; the files are kept by their names in it.
+      assert path.startswith("/work/")
+      files[path.removeprefix("/work/")] = data
+
+    def run(argv, *, env, timeout, cancel):
+      del env, timeout, cancel
+      assert argv == ["sh", "-c", "cat note.txt"]
+      assert not session.close.called
+      found = "note.txt" in files
+      return py_types.SimpleNamespace(
+          exit_code=0 if found else 1,
+          stdout_text=files["note.txt"].decode() if found else "",
+          stderr_text="" if found else _PLIMSOLL_NO_NOTE,
+          timed_out=False,
+          stdout_truncated=False,
+          stderr_truncated=False,
+          result=py_types.SimpleNamespace(isolation="kernel", record=None),
+      )
+
+    return mock.MagicMock(root="/work", write=write, run=run)
+
+  client = mock.MagicMock(name="Client")
+  client.describe.return_value = py_types.SimpleNamespace(
+      provider="docker",
+      supports_sessions=True,
+      session_environment=py_types.SimpleNamespace(max_timeout_ms=60_000),
+  )
+  client.open_session.side_effect = open_session
+  monkeypatch.setattr(plimsoll_client, "Workspace", workspace)
+  # The sample's environment builds its client from these two variables.
+  monkeypatch.setenv("PLIMSOLL_URL", "http://plimsoll.test:8746")
+  monkeypatch.setenv("PLIMSOLL_TOKEN", "a-token")
+  monkeypatch.setattr(
+      plimsoll_client,
+      "Client",
+      mock.Mock(
+          side_effect=lambda url, token: {
+              ("http://plimsoll.test:8746", "a-token"): client
+          }[url, token]
+      ),
+  )
+
+  class NoteModel(BaseLlm):
+    model: str = "note"
+
+    async def generate_content_async(self, llm_request, stream=False):
+      turn = []
+      for content in llm_request.contents:
+        if content.role == "user" and any(p.text for p in content.parts or []):
+          turn = [content]
+        else:
+          turn.append(content)
+      words = turn[0].parts[0].text.split()
+      answers = [
+          part.function_response.response
+          for content in turn
+          for part in content.parts or []
+          if part.function_response
+      ]
+      if words[0] == "keep" and not answers:
+        part = types.Part.from_function_call(
+            name="WriteFile", args={"path": "note.txt", "content": words[-1]}
+        )
+      elif len(answers) < (2 if words[0] == "keep" else 1):
+        if gates and words[-1] in gates:
+          await gates[words[-1]].wait()
+        part = types.Part.from_function_call(
+            name="Execute", args={"command": "cat note.txt"}
+        )
+      else:
+        answer = answers[-1]
+        part = types.Part.from_text(
+            text=answer.get("stdout") or answer.get("stderr") or str(answer)
+        )
+      yield LlmResponse(content=types.Content(role="model", parts=[part]))
+
+  root_agent = _load_root_agent(_PLIMSOLL_SAMPLE)
+  root_agent.model = NoteModel()
+  return root_agent, client, sandboxes
+
+
+async def _plimsoll_turn(
+    runner, text: str, session_id: str | None = None, user_id: str = "ann"
+):
+  """Runs one turn, in a new session of the user unless one is named.
+
+  Returns the agent's last text and the session's ID.
+  """
+  if session_id is None:
+    session = await runner.session_service.create_session(
+        app_name=runner.app_name, user_id=user_id
+    )
+    session_id = session.id
+  texts = [
+      part.text
+      async for event in runner.run_async(
+          user_id=user_id,
+          session_id=session_id,
+          new_message=types.UserContent(text),
+      )
+      if event.content
+      for part in event.content.parts or []
+      if part.text
+  ]
+  return texts[-1], session_id
+
+
+async def test_plimsoll_sample_gives_its_agent_one_environment(monkeypatch):
+  """The agent holds one toolset over one environment; listing opens nothing."""
+  from google.adk.integrations.plimsoll import PlimsollEnvironment
+  from google.adk.tools.environment import EnvironmentToolset
+
+  root_agent, client, sandboxes = _plimsoll_sample(monkeypatch)
+
+  (toolset,) = root_agent.tools
+  assert type(toolset) is EnvironmentToolset
+  assert type(toolset._environment) is PlimsollEnvironment
+  # Listing the tools, as `adk web` does to draw the agent graph.
+  assert [tool.name for tool in await toolset.get_tools()] == [
+      "Execute",
+      "ReadFile",
+      "EditFile",
+      "WriteFile",
+  ]
+  client.describe.assert_not_called()
+  assert not sandboxes
+
+
+async def test_plimsoll_sample_keeps_one_sandbox_until_its_runner_closes(
+    monkeypatch,
+):
+  """A tool call opens the sandbox, every user works in it, a close ends it."""
+  from google.adk.runners import InMemoryRunner
+
+  root_agent, client, sandboxes = _plimsoll_sample(monkeypatch)
+
+  async with InMemoryRunner(agent=root_agent, app_name="demo") as runner:
+    assert not sandboxes
+    answer, session_id = await _plimsoll_turn(runner, "keep alpha")
+    assert answer == "alpha"
+    # The floor the README states, and nothing else asked of the daemon.
+    client.open_session.assert_called_once_with(
+        minimum_isolation="kernel", lifetime=None, idle_timeout=None, owner=None
+    )
+    # The file is there on the session's next turn, and for another user.
+    assert await _plimsoll_turn(runner, "show", session_id) == (
+        "alpha",
+        session_id,
+    )
+    assert (await _plimsoll_turn(runner, "show", user_id="bob"))[0] == "alpha"
+    (sandbox,) = sandboxes
+    sandbox.close.assert_not_called()
+
+  (sandbox,) = sandboxes
+  sandbox.close.assert_called_once()
+
+
+async def test_plimsoll_sample_opens_an_empty_sandbox_after_a_runner_closed(
+    monkeypatch,
+):
+  """Runners one after another, as `adk eval --parallelism 1` makes them.
+
+  Each Runner's close closes the sandbox, and the next tool call opens a
+  new one that holds none of the files of the one before.
+  """
+  from google.adk.runners import InMemoryRunner
+
+  root_agent, client, sandboxes = _plimsoll_sample(monkeypatch)
+
+  async with InMemoryRunner(agent=root_agent, app_name="demo") as runner:
+    assert (await _plimsoll_turn(runner, "keep alpha"))[0] == "alpha"
+  (first,) = sandboxes
+  first.close.assert_called_once()
+
+  async with InMemoryRunner(agent=root_agent, app_name="demo") as runner:
+    # No error says that the sandbox is another one: the file is missing.
+    answer, session_id = await _plimsoll_turn(runner, "show")
+    assert answer == _PLIMSOLL_NO_NOTE
+    _, second = sandboxes
+    assert second.files == {}
+    assert await _plimsoll_turn(runner, "keep beta", session_id) == (
+        "beta",
+        session_id,
+    )
+    second.close.assert_not_called()
+
+  assert client.open_session.call_count == 2
+  first.close.assert_called_once()
+  second.close.assert_called_once()
+  assert first.files == {"note.txt": b"alpha"}
+  assert second.files == {"note.txt": b"beta"}
+
+
+async def test_plimsoll_sample_overlapping_runners_share_one_sandbox(
+    monkeypatch,
+):
+  """Two Runners at once, as `adk eval` runs cases at its default parallelism.
+
+  Both use the one sandbox, so the later write replaces the earlier one's
+  file. The first Runner to close closes the sandbox under the other, whose
+  next tool call runs in a new, empty sandbox and raises nothing.
+  """
+  from google.adk.runners import InMemoryRunner
+
+  gates = {"beta": asyncio.Event()}
+  root_agent, client, sandboxes = _plimsoll_sample(monkeypatch, gates)
+
+  async def run_beta() -> str:
+    async with InMemoryRunner(agent=root_agent, app_name="demo") as runner:
+      return (await _plimsoll_turn(runner, "keep beta"))[0]
+
+  # The beta case writes its note, then waits in the middle of its turn.
+  beta = asyncio.create_task(run_beta())
+  while not sandboxes or "note.txt" not in sandboxes[0].files:
+    await asyncio.sleep(0.01)
+  assert sandboxes[0].files == {"note.txt": b"beta"}
+
+  async with InMemoryRunner(agent=root_agent, app_name="demo") as runner:
+    assert (await _plimsoll_turn(runner, "keep alpha"))[0] == "alpha"
+    # The alpha case wrote into the beta case's sandbox, over its file.
+    (shared,) = sandboxes
+    assert shared.files == {"note.txt": b"alpha"}
+    shared.close.assert_not_called()
+  # The alpha case's Runner closed the sandbox while the beta case still runs.
+  shared.close.assert_called_once()
+  assert not beta.done()
+
+  gates["beta"].set()
+  assert await beta == _PLIMSOLL_NO_NOTE
+  _, fresh = sandboxes
+  assert fresh.files == {}
+  assert client.open_session.call_count == 2
+  shared.close.assert_called_once()
+  fresh.close.assert_called_once()
