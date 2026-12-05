@@ -28,6 +28,7 @@ from typing_extensions import override
 from ..events._branch_path import _BranchPath
 from ..events.event import Event
 from ..utils.context_utils import Aclosing
+from ..workflow import BaseNode
 from .base_agent import BaseAgent
 from .base_agent import BaseAgentState
 from .base_agent_config import BaseAgentConfig
@@ -53,7 +54,7 @@ class _AgentRunComplete:
 
 def _create_branch_ctx_for_sub_agent(
     agent: BaseAgent,
-    sub_agent: BaseAgent,
+    sub_agent: BaseNode,
     invocation_context: InvocationContext,
 ) -> InvocationContext:
   """Create isolated branch for every sub-agent."""
@@ -171,7 +172,7 @@ _merge_agent_run_pre_3_11 = _merge_agent_run
 
 @deprecated(
     'ParallelAgent is deprecated in favor of Workflow and will be removed in'
-    ' a future version. Workflow cannot yet be used as an LlmAgent sub-agent.'
+    ' a future version.'
 )
 class ParallelAgent(BaseAgent):
   """A shell agent that runs its sub-agents in parallel on separate branches.
@@ -189,7 +190,7 @@ class ParallelAgent(BaseAgent):
 
   .. deprecated::
     ParallelAgent is deprecated in favor of Workflow and will be removed in a
-    future version. Workflow cannot yet be used as an LlmAgent sub-agent.
+    future version.
   """
 
   config_type: ClassVar[type[BaseAgentConfig]] = ParallelAgentConfig

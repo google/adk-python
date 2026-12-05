@@ -713,7 +713,7 @@ class AgentEvaluator:
       selected_agent = root_agent.find_agent(agent_name)
       if selected_agent is None:
         raise ValueError(f"Sub-Agent {agent_name!r} not found.")
-      return selected_agent, app
+      return cast(BaseAgent, selected_agent), app
 
     # LocalEvalService only forwards root_agent to EvaluationGenerator, which
     # accepts any BaseNode root.

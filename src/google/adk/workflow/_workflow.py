@@ -55,7 +55,10 @@ from .utils._retry_utils import _has_own_retry_config
 from .utils._retry_utils import _with_retry_config
 
 if TYPE_CHECKING:
+  from ..agents.base_agent import BaseAgent
   from ..agents.context import Context
+  from ..agents.invocation_context import InvocationContext
+  from ..events.event import Event
 
 logger = logging.getLogger("google_adk." + __name__)
 
@@ -174,6 +177,16 @@ class Workflow(BaseNode):
   - FINALIZE: collect terminal outputs
   """
 
+  if TYPE_CHECKING:
+    parent_agent: BaseAgent | None = Field(
+        default=None, init=False, exclude=True, repr=False
+    )
+  else:
+    parent_agent: Any = Field(
+        default=None, init=False, exclude=True, repr=False
+    )
+  """The parent agent of this workflow when attached via ``sub_agents``."""
+
   rerun_on_resume: bool = Field(default=True)
 
   retry_config: RetryConfig | None = Field(default=None, frozen=True)
@@ -263,6 +276,168 @@ class Workflow(BaseNode):
     if "graph" in update or "retry_config" in update:
       copied._inherit_retry_config()
     return copied
+
+  def clone(self, update: Mapping[str, Any] | None = None) -> Workflow:
+    """Creates a copy of this workflow, cloning its static child nodes."""
+    if update is not None and "parent_agent" in update:
+      raise ValueError(
+          "Cannot update `parent_agent` field in clone. Parent agent is set"
+          " only when the parent agent is instantiated with the sub-agents."
+      )
+    allowed_fields = set(self.__class__.model_fields)
+    if update is not None:
+      invalid_fields = set(update) - allowed_fields
+      if invalid_fields:
+        raise ValueError(
+            f"Cannot update nonexistent fields in {self.__class__.__name__}:"
+            f" {invalid_fields}"
+        )
+
+    cloned = self.model_copy(update=update)
+    if self.graph is not None and (update is None or "graph" not in update):
+      node_map: dict[int, BaseNode] = {}
+
+      def _clone_node(node: BaseNode) -> BaseNode:
+        node_id = id(node)
+        resolved = node_map.get(node_id)
+        if resolved is None:
+          if node.name == START.name:
+            resolved = node
+          elif hasattr(node, "clone"):
+            resolved = node.clone()  # type: ignore[attr-defined]
+          else:
+            resolved = node.model_copy()
+          node_map[node_id] = resolved
+        return resolved
+
+      cloned_edges = [
+          edge.model_copy(
+              update={
+                  "from_node": _clone_node(edge.from_node),
+                  "to_node": _clone_node(edge.to_node),
+              }
+          )
+          for edge in self.graph.edges
+      ]
+      cloned.graph = self.graph.model_copy(
+          update={
+              "edges": cloned_edges,
+              "nodes": [_clone_node(node) for node in self.graph.nodes],
+          }
+      )
+    cloned.parent_agent = None
+    return cloned
+
+  @property
+  def root_agent(self) -> BaseAgent | Workflow:
+    """Gets the root agent (or root workflow) of this workflow."""
+    curr: BaseAgent | Workflow = self
+    while curr.parent_agent is not None:
+      curr = curr.parent_agent
+    return curr
+
+  def find_agent(self, name: str) -> BaseAgent | Workflow | None:
+    """Finds the agent or workflow with ``name`` in this workflow subtree."""
+    return self._find_agent_visited(name, set())
+
+  def find_sub_agent(self, name: str) -> BaseAgent | Workflow | None:
+    """Finds the agent or workflow with ``name`` in static graph children."""
+    visited: set[int] = {id(self)}
+    for child in self._iter_static_children():
+      found = self._search_child_node(child, name, visited)
+      if found is not None:
+        return found
+    return None
+
+  def _find_agent_visited(
+      self, name: str, visited: set[int]
+  ) -> BaseAgent | Workflow | None:
+    if id(self) in visited:
+      return None
+    visited.add(id(self))
+    if self.name == name:
+      return self
+    for child in self._iter_static_children():
+      found = self._search_child_node(child, name, visited)
+      if found is not None:
+        return found
+    return None
+
+  @staticmethod
+  def _search_child_node(
+      child: BaseNode, name: str, visited: set[int]
+  ) -> BaseAgent | Workflow | None:
+    if id(child) in visited:
+      return None
+    if isinstance(child, Workflow):
+      return child._find_agent_visited(name, visited)
+    find_fn = getattr(child, "find_agent", None)
+    if callable(find_fn):
+      visited.add(id(child))
+      return find_fn(name)  # type: ignore[no-any-return]
+    return None
+
+  async def run_async(
+      self,
+      parent_context: InvocationContext,
+  ) -> AsyncGenerator[Event, None]:
+    """Runs this workflow under an ``InvocationContext`` (sub-agent bridge)."""
+    from contextlib import aclosing
+
+    from ..agents.context import Context
+    from ._node_runner import NodeRunner
+
+    local_queue: asyncio.Queue[tuple[object, asyncio.Event | None]] = (
+        asyncio.Queue()
+    )
+    ic = parent_context.model_copy()
+    ic._event_queue = local_queue  # pylint: disable=protected-access
+    ctx = Context(ic)
+    done_sentinel = object()
+    runner_error: BaseException | None = None
+
+    async def _drive() -> None:
+      nonlocal runner_error
+      try:
+        node_runner = NodeRunner(node=self, parent_ctx=ctx)
+        child_ctx = await node_runner.run(node_input=ic.user_content)
+        if child_ctx.error is not None:
+          runner_error = child_ctx.error
+      except BaseException as exc:  # pylint: disable=broad-except
+        runner_error = exc
+      finally:
+        await local_queue.put((done_sentinel, None))
+
+    task = asyncio.create_task(_drive())
+    try:
+      while True:
+        item, processed_signal = await local_queue.get()
+        if item is done_sentinel:
+          break
+        if item is None and isinstance(processed_signal, asyncio.Event):
+          processed_signal.set()
+          continue
+        if isinstance(processed_signal, asyncio.Event):
+          processed_signal.set()
+        yield item  # type: ignore[misc]
+    finally:
+      if not task.done():
+        task.cancel()
+      async with aclosing(self._await_cancelled(task)):
+        pass
+    if runner_error is not None:
+      raise runner_error
+
+  @staticmethod
+  async def _await_cancelled(
+      task: asyncio.Task[None],
+  ) -> AsyncGenerator[None, None]:
+    try:
+      await task
+    except asyncio.CancelledError:
+      pass
+    return
+    yield
 
   def _inherit_retry_config(self) -> None:
     """Applies ``retry_config`` to static children without their own.
