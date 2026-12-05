@@ -801,7 +801,9 @@ async def run_node_internal(
   )
   built_node = build_node(node, default_llm_mode=default_llm_mode)
 
-  if isinstance(node, BaseAgent) and isinstance(built_node, BaseAgent):
+  if isinstance(node, (BaseAgent, Workflow)) and isinstance(
+      built_node, (BaseAgent, Workflow)
+  ):
     built_node.parent_agent = node.parent_agent
 
   if use_as_output:
