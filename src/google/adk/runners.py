@@ -1623,17 +1623,16 @@ class Runner:
     """Appends a run-generated event, reloading the session once if stale.
 
     Another writer can advance the session while this run is still
-    generating events. A state-delta event is retried only by an
-    invocation that stored a confirmation claim; other events retry
-    as before, and other invocations keep the old fail-fast behaviour
-    so plain turns fail instead of interleaving. The retried delta is
-    rebased onto the reload. Returns the submitted event, or the event
-    as appended after a reload retry.
+    generating events. A stale append is retried only by an invocation
+    that stored a confirmation claim; other invocations keep the old
+    fail-fast behaviour so plain turns fail instead of interleaving.
+    The retried delta is rebased onto the reload. Returns the submitted
+    event, or the event as appended after a reload retry.
     """
     # The service returns a copy with temp state trimmed, but the caller
     # must see the submitted event, so the plain append paths ignore the
-    # service return value. Only a retry that rebased the delta returns
-    # the event as appended instead.
+    # service return value. Only a retry returns the event as appended
+    # instead.
     try:
       await self.session_service.append_event(
           session=invocation_context.session, event=event
@@ -1642,19 +1641,9 @@ class Runner:
     except (StaleSessionError, SessionPersistenceError) as error:
       if not is_stale_conflict(error):
         raise
-      if event.actions and event.actions.state_delta:
-        appended_event = await self._append_after_reload(
-            event, invocation_context, error, source_event=event
-        )
-      else:
-        fresh_session = await self._get_fresh_session(invocation_context, error)
-        invocation_context.session = rebind_session(
-            invocation_context.session, fresh_session
-        )
-        await self.session_service.append_event(
-            session=invocation_context.session, event=event
-        )
-        appended_event = event
+      appended_event = await self._append_after_reload(
+          event, invocation_context, error, source_event=event
+      )
     if (event.custom_metadata or {}).get(CONFIRMATION_RESULT_KEY):
       appended_event = await self._flush_confirmed_result(
           invocation_context, appended_event, source_event=event

@@ -1742,13 +1742,20 @@ def _patch_service(
 
 @pytest.mark.asyncio
 async def test_append_event_with_reload_retry_retries_stateless_event():
-  """A stale append of an event without a state delta is retried once."""
+  """A stale append of an event without a state delta is retried once.
+
+  The retry still needs a confirmation claim: a plain turn's stateless
+  append fails fast instead.
+  """
   agent, invocation_context, runner, service, session = (
       await _make_reload_retry_setup()
   )
   append_fake = _StaleAppendFake(service)
+  fresh_session = _reloaded_session(
+      session, {}, [_claim_event_for(invocation_context)]
+  )
   event = _make_agent_event()
-  with _patch_service(service, append_fake.append):
+  with _patch_service(service, append_fake.append, fresh_session=fresh_session):
     result = await runner._append_event_with_reload_retry(
         event=event, invocation_context=invocation_context
     )

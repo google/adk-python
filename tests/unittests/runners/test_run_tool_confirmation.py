@@ -1659,13 +1659,12 @@ class TestHITLConfirmationReplay:
     assert tool_results[0].response == {"deleted": "item-3"}
 
   @pytest.mark.asyncio
-  async def test_overlapping_plain_turns_serialize(self, tmp_path):
-    """Two overlapping plain turns both complete, serialized in storage.
+  async def test_overlapping_plain_turns_fail_fast(self, tmp_path):
+    """Two overlapping plain turns do not interleave in storage.
 
-    A stateless append that goes stale retries after a reload, as at the
-    PR head: only a state-delta append needs a confirmation claim to
-    retry. Turn B answers later, so turn A's retry lands before B's
-    response and neither turn fails.
+    A stateless append that goes stale fails fast without a confirmation
+    claim to retry it, as before the PR: turn A raises StaleSessionError
+    and turn B completes with the only stored response.
     """
     db_url = f"sqlite+aiosqlite:///{tmp_path}/repro.db"
 
@@ -1699,7 +1698,7 @@ class TestHITLConfirmationReplay:
     turn_b = asyncio.create_task(_send(runner_b, session.id, Part(text="two")))
     results = await asyncio.gather(turn_a, turn_b, return_exceptions=True)
 
-    assert not isinstance(results[0], BaseException)
+    assert isinstance(results[0], StaleSessionError)
     assert not isinstance(results[1], BaseException)
     stored_session = await runner_a.session_service.get_session(
         app_name="app", user_id="u", session_id=session.id
@@ -1709,7 +1708,7 @@ class TestHITLConfirmationReplay:
         for event in stored_session.events
         for part in event.content.parts or []
         if part.text and event.content
-    ] == ["one", "two", "hi", "hi"]
+    ] == ["one", "two", "hi"]
 
   @pytest.mark.asyncio
   async def test_buffered_stale_claim_still_stores_tool_result(self, tmp_path):
