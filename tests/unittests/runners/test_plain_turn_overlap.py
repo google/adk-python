@@ -137,13 +137,12 @@ async def test_plain_turn_overlapped_by_another_runs_its_tool_once(
   turn_b = asyncio.create_task(
       _send(runner_b, session.id, types.Part(text="and item-3 again"))
   )
-  result_a, _ = await asyncio.gather(turn_a, turn_b, return_exceptions=True)
+  result_a, result_b = await asyncio.gather(turn_a, turn_b, return_exceptions=True)
   await runner_a.close()
   await runner_b.close()
 
-  # The overlapped turn may fail fast or finish. It must not repeat its tool.
+  # The overlapped turn fails fast. It must not repeat its tool, and the
+  # other turn completes.
   assert tool_a.executions == 1
-  assert isinstance(result_a, StaleSessionError) or (
-      not isinstance(result_a, BaseException)
-      and result_a[-1].content.parts[0].text == "done"
-  )
+  assert isinstance(result_a, StaleSessionError)
+  assert not isinstance(result_b, BaseException)
