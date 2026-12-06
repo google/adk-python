@@ -2248,11 +2248,21 @@ async def _content_to_message_param(
         aggregated_parts = _aggregate_streaming_thought_parts(reasoning_parts)
       content_list: list[_AssistantContentObject] = []
       for part in aggregated_parts:
-        if part.text is not None and (part.text or part.thought_signature):
+        # A reasoning_details envelope riding on the thought_signature
+        # belongs to an OpenRouter turn: it must not leak into the Anthropic
+        # thinking-block signature when a session switches providers, and a
+        # textless carrier that held nothing but the envelope is not
+        # Anthropic thinking at all, so nothing is sent for it.
+        if part.text is not None and (
+            part.text
+            or (
+                part.thought_signature
+                and not _decode_reasoning_details_envelope(
+                    part.thought_signature
+                )
+            )
+        ):
           block = _ThinkingBlock(type="thinking", thinking=part.text)
-          # A reasoning_details envelope riding on the thought_signature
-          # belongs to an OpenRouter turn; it must not leak into the Anthropic
-          # thinking-block signature when a session switches providers.
           if part.thought_signature and not _decode_reasoning_details_envelope(
               part.thought_signature
           ):

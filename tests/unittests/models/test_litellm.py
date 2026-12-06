@@ -15107,6 +15107,31 @@ async def test_content_to_message_param_no_envelope_leak_into_anthropic_signatur
 
 
 @pytest.mark.asyncio
+async def test_content_to_message_param_drops_textless_envelope_carrier_on_anthropic_route():
+  # An encrypted-only OpenRouter turn leaves a textless carrier part. On the
+  # direct Anthropic route it is not Claude thinking, so nothing is sent for
+  # it; the turn's answer text still is.
+  carrier = types.Part(
+      text="",
+      thought=True,
+      thought_signature=_details_envelope(
+          _OPENROUTER_REASONING_DETAILS,
+          model="openrouter/anthropic/claude-sonnet-4",
+      ),
+  )
+  content = types.Content(
+      role="model",
+      parts=[carrier, types.Part.from_text(text="It is sunny.")],
+  )
+
+  message = await _content_to_message_param(
+      content, provider="anthropic", model="anthropic/claude-sonnet-4"
+  )
+
+  assert message["content"] == [{"type": "text", "text": "It is sunny."}]
+
+
+@pytest.mark.asyncio
 async def test_generate_content_async_skips_replay_after_model_switch():
   first_response = ModelResponse(
       model="openrouter/openai/gpt-5",
