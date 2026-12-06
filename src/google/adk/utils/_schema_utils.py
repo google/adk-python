@@ -22,6 +22,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 import copy
+import dataclasses
 from enum import Enum
 import inspect
 import json
@@ -121,6 +122,26 @@ def get_list_inner_type(schema: SchemaType) -> type[BaseModel] | None:
     inner_type = get_args(inner_type)[0]
   # is_list_of_basemodel verified inner_type is a BaseModel subclass.
   return cast(type[BaseModel], inner_type)
+
+
+def _is_dataclass_type(annotation: object) -> bool:
+  """Returns True if the annotation is a dataclass class, stdlib or Pydantic."""
+  return inspect.isclass(annotation) and dataclasses.is_dataclass(annotation)
+
+
+def _get_list_dataclass_inner_type(annotation: object) -> type | None:
+  """Returns T from a list[T] annotation where T is a dataclass, else None."""
+  if get_origin(annotation) is Annotated:
+    annotation = get_args(annotation)[0]
+  if get_origin(annotation) is not list:
+    return None
+  args = get_args(annotation)
+  if not args:
+    return None
+  inner_type = args[0]
+  if get_origin(inner_type) is Annotated:
+    inner_type = get_args(inner_type)[0]
+  return inner_type if _is_dataclass_type(inner_type) else None
 
 
 def schema_to_json_schema(schema: SchemaType) -> dict[str, Any]:
@@ -496,9 +517,11 @@ def preprocess_args(
   """Preprocess and convert incoming argument dictionary before invocation.
 
   Converts dictionary values to Pydantic model instances where the function
-  signature expects a BaseModel subclass, an Optional or list of one, raw
-  values to the member where it expects an Enum, Optional[Enum] or
-  list[Enum], and integral floats to int where it expects int or list[int].
+  signature expects a BaseModel subclass, an Optional or list of one, and to
+  dataclass instances (stdlib or Pydantic) where it expects a dataclass, an
+  Optional or list of one. Also converts raw values to the member where it
+  expects an Enum, Optional[Enum] or list[Enum], and integral floats to int
+  where it expects int or list[int].
 
   Args:
     args: The incoming argument dictionary to preprocess.
@@ -508,7 +531,7 @@ def preprocess_args(
 
   Returns:
     A copy of args with applicable values converted to Pydantic model
-    instances, Enum members or ints.
+    instances, dataclass instances, Enum members or ints.
   """
   converted_args = args.copy()
   if signature is None:
@@ -670,6 +693,48 @@ def preprocess_args(
                   e,
               )
             continue
+
+        # The declaration describes a dataclass as a JSON object, so the model
+        # sends a dict back. Build the dataclass the function declared.
+        if _is_dataclass_type(target_type):
+          if isinstance(args[param_name], dict):
+            try:
+              converted_args[param_name] = TypeAdapter(
+                  target_type
+              ).validate_python(args[param_name])
+            except Exception as e:
+              logger.warning(
+                  "Failed to convert argument '%s' to dataclass %s: %s",
+                  param_name,
+                  target_type,
+                  e,
+              )
+          continue
+
+        dataclass_item_type = _get_list_dataclass_inner_type(target_type)
+        if dataclass_item_type is not None and isinstance(
+            args[param_name], list
+        ):
+          item_adapter = TypeAdapter(dataclass_item_type)
+          converted_dataclass_items: list[object] = []
+          for item in args[param_name]:
+            if isinstance(item, dict):
+              try:
+                converted_dataclass_items.append(
+                    item_adapter.validate_python(item)
+                )
+              except Exception as e:
+                logger.warning(
+                    "Failed to convert item in '%s' to dataclass %s: %s",
+                    param_name,
+                    dataclass_item_type,
+                    e,
+                )
+                converted_dataclass_items.append(item)
+            else:
+              converted_dataclass_items.append(item)
+          converted_args[param_name] = converted_dataclass_items
+          continue
 
         # Handle list of BaseModel subclasses
         if is_list_of_basemodel(target_type) and isinstance(
