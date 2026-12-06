@@ -566,6 +566,7 @@ class McpToolset(BaseToolset):
     if self._use_mcp_resources:
       load_resource_tool = LoadMcpResourceTool(
           mcp_toolset=self,
+          require_confirmation=self._require_confirmation,
       )
       tools.append(load_resource_tool)
 
