@@ -63,17 +63,6 @@ _INTERNAL_METADATA_KEYS = frozenset({
 _MAX_SAVE_VERSION_ATTEMPTS = 10
 
 
-def _encode_segment(value: str) -> str:
-  """Escapes ``%`` and ``/`` so a scope identifier is one blob name segment.
-
-  Identifiers may contain ``/`` by design, so joining them raw lets distinct
-  scopes share a blob name. Only ``%`` and ``/`` are escaped, so the blob name
-  of an identifier without either is unchanged. Mirrors
-  ``InMemoryArtifactService``.
-  """
-  return value.replace("%", "%25").replace("/", "%2F")
-
-
 def _user_metadata(
     blob_metadata: dict[str, Any] | None,
 ) -> dict[str, Any]:
@@ -257,8 +246,8 @@ class GcsArtifactService(BaseArtifactService):
     """Constructs the blob name prefix in GCS for a given artifact."""
     artifact_util.validate_path_segment(app_name, "app_name")
     artifact_util.validate_path_segment(user_id, "user_id")
-    app = _encode_segment(app_name)
-    user = _encode_segment(user_id)
+    app = artifact_util.encode_path_segment(app_name)
+    user = artifact_util.encode_path_segment(user_id)
     if self._file_has_user_namespace(filename):
       return f"{app}/{user}/user/{filename}"
 
@@ -267,7 +256,8 @@ class GcsArtifactService(BaseArtifactService):
           "Session ID must be provided for session-scoped artifacts."
       )
     artifact_util.validate_path_segment(session_id, "session_id")
-    return f"{app}/{user}/{_encode_segment(session_id)}/{filename}"
+    session = artifact_util.encode_path_segment(session_id)
+    return f"{app}/{user}/{session}/{filename}"
 
   def _get_blob_name(
       self,
@@ -491,11 +481,13 @@ class GcsArtifactService(BaseArtifactService):
     if session_id is not None:
       artifact_util.validate_path_segment(session_id, "session_id")
     filenames = set()
-    app = _encode_segment(app_name)
-    user = _encode_segment(user_id)
+    app = artifact_util.encode_path_segment(app_name)
+    user = artifact_util.encode_path_segment(user_id)
 
     if session_id:
-      session_prefix = f"{app}/{user}/{_encode_segment(session_id)}/"
+      session_prefix = (
+          f"{app}/{user}/{artifact_util.encode_path_segment(session_id)}/"
+      )
       session_blobs = self.storage_client.list_blobs(
           self.bucket, prefix=session_prefix
       )
