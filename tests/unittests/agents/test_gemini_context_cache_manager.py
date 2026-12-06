@@ -550,6 +550,63 @@ class TestGeminiContextCacheManager:
     assert create_config.contents == [first_user, first_model]
     assert next_request.contents == [next_user]
 
+  async def test_cached_contents_drop_reasoning_details_envelopes(self):
+    """A cached prefix carries no other provider's reasoning_details envelope.
+
+    `LiteLlm` keeps an OpenRouter reasoning_details array in a thought part's
+    signature slot. Cached like that, the envelope would reach Gemini as a
+    thought signature it never issued.
+    """
+    first_user = types.Content(
+        role="user", parts=[types.Part(text="First question")]
+    )
+    first_model = types.Content(
+        role="model",
+        parts=[
+            types.Part(
+                text="Let me think.",
+                thought=True,
+                thought_signature=(
+                    b'{"adk_reasoning_details":'
+                    b'[{"type":"reasoning.encrypted","data":"YWJj"}]}'
+                ),
+            ),
+            types.Part(text="First answer"),
+        ],
+    )
+    next_user = types.Content(
+        role="user", parts=[types.Part(text="Next question")]
+    )
+    first_request = self.create_llm_request(contents_count=0)
+    first_request.contents = [first_user]
+
+    first_metadata = await self.manager.handle_context_caching(first_request)
+
+    assert first_metadata is not None
+    next_request = self.create_llm_request(
+        cache_metadata=first_metadata, contents_count=0
+    )
+    next_request.contents = [first_user, first_model, next_user]
+    next_request.cacheable_contents_token_count = 30_000
+    cached_content = AsyncMock()
+    cached_content.name = "cachedContents/stripped-prefix"
+    self.manager.genai_client.aio.caches.create = AsyncMock(
+        return_value=cached_content
+    )
+
+    next_metadata = await self.manager.handle_context_caching(next_request)
+
+    assert next_metadata is not None
+    create_config = (
+        self.manager.genai_client.aio.caches.create.call_args.kwargs["config"]
+    )
+    cached_thought = create_config.contents[1].parts[0]
+    assert cached_thought.text == "Let me think."
+    assert cached_thought.thought_signature is None
+    # The session's own contents keep the envelope for the provider that
+    # produced it.
+    assert first_model.parts[0].thought_signature is not None
+
   async def test_cache_reuse_keeps_final_content_in_request(self):
     """A cache covering the whole request still leaves a content to send."""
     only_user = types.Content(

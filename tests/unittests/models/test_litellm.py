@@ -14,6 +14,7 @@
 
 import base64
 import contextlib
+import copy
 import json
 import logging
 import os
@@ -15228,6 +15229,324 @@ async def test_content_to_message_param_replays_on_proxy_routed_model(
   )
 
   assert message["reasoning_details"] == _OPENROUTER_REASONING_DETAILS
+
+
+async def _openrouter_tool_turn_assistant(
+    model_kwargs, include_thoughts, stream
+):
+  """Runs one OpenRouter tool turn and returns the assistant message of the
+  follow-up request, as built by the real `generate_content_async` call site."""
+  # LiteLLM reports the model without the `openrouter/` prefix.
+  reported = (
+      "anthropic/claude-sonnet-4"
+      if "claude" in model_kwargs["model"]
+      else "openai/gpt-5"
+  )
+  first_response = ModelResponse(
+      model=reported,
+      id="resp-1",
+      choices=[
+          Choices(
+              finish_reason="tool_calls",
+              message={
+                  "role": "assistant",
+                  "content": None,
+                  "reasoning_content": "Let me think about this step by step.",
+                  "provider_specific_fields": {
+                      "reasoning_details": _OPENROUTER_REASONING_DETAILS
+                  },
+                  "tool_calls": [{
+                      "type": "function",
+                      "id": "call_1",
+                      "function": {
+                          "name": "get_weather",
+                          "arguments": '{"city": "Zurich"}',
+                      },
+                  }],
+              },
+          )
+      ],
+  )
+  stream_chunks = [
+      ModelResponseStream(
+          model=reported,
+          choices=[
+              StreamingChoices(
+                  finish_reason=None,
+                  delta=Delta(
+                      role="assistant",
+                      reasoning_content="Let me think about this step by step.",
+                  ),
+              )
+          ],
+      ),
+      ModelResponseStream(
+          model=reported,
+          choices=[
+              StreamingChoices(
+                  finish_reason=None,
+                  delta=Delta(
+                      role="assistant",
+                      provider_specific_fields={
+                          "reasoning_details": _OPENROUTER_REASONING_DETAILS
+                      },
+                      tool_calls=[
+                          ChatCompletionDeltaToolCall(
+                              type="function",
+                              id="call_1",
+                              function=Function(
+                                  name="get_weather",
+                                  arguments='{"city": "Zurich"}',
+                              ),
+                              index=0,
+                          )
+                      ],
+                  ),
+              )
+          ],
+      ),
+      ModelResponseStream(
+          model=reported,
+          choices=[StreamingChoices(finish_reason="tool_calls", delta=Delta())],
+      ),
+  ]
+  second_response = ModelResponse(
+      id="resp-2",
+      choices=[
+          Choices(
+              finish_reason="stop",
+              message={"role": "assistant", "content": "It is sunny."},
+          )
+      ],
+  )
+  second_stream = [
+      ModelResponseStream(
+          model=reported,
+          choices=[
+              StreamingChoices(
+                  finish_reason=None,
+                  delta=Delta(role="assistant", content="It is sunny."),
+              )
+          ],
+      ),
+      ModelResponseStream(
+          model=reported,
+          choices=[
+              StreamingChoices(
+                  finish_reason="stop", delta=Delta(role="assistant")
+              )
+          ],
+      ),
+  ]
+  acompletion = AsyncMock(side_effect=[first_response, second_response])
+  completion = Mock(
+      side_effect=[
+          iter(stream_chunks),
+          iter(second_stream),
+          iter(stream_chunks),
+      ]
+  )
+  client = MockLLMClient(acompletion, completion)
+  model = LiteLlm(llm_client=client, **model_kwargs)
+
+  config = copy.deepcopy(LLM_REQUEST_WITH_FUNCTION_DECLARATION.config)
+  if include_thoughts is not None:
+    config.thinking_config = types.ThinkingConfig(
+        include_thoughts=include_thoughts
+    )
+  first_request = LlmRequest(
+      contents=LLM_REQUEST_WITH_FUNCTION_DECLARATION.contents, config=config
+  )
+  first_llm_response = None
+  async for response in model.generate_content_async(
+      first_request, stream=stream
+  ):
+    if not response.partial:
+      first_llm_response = response
+  follow_up_request = LlmRequest(
+      contents=[
+          *first_request.contents,
+          first_llm_response.content,
+          types.Content(
+              role="user",
+              parts=[
+                  types.Part(
+                      function_response=types.FunctionResponse(
+                          id="call_1",
+                          name="get_weather",
+                          response={"result": "sunny"},
+                      )
+                  )
+              ],
+          ),
+      ],
+      config=config,
+  )
+  async for _ in model.generate_content_async(follow_up_request, stream=stream):
+    pass
+
+  if stream:
+    messages = completion.call_args_list[1].kwargs["messages"]
+  else:
+    messages = acompletion.await_args_list[1].kwargs["messages"]
+  assistant_messages = [m for m in messages if m.get("role") == "assistant"]
+  assert len(assistant_messages) == 1
+  return assistant_messages[0]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("include_thoughts", [None, False])
+@pytest.mark.parametrize(
+    "model_kwargs",
+    [
+        {"model": "openrouter/anthropic/claude-sonnet-4"},
+        # The provider override resolves to the same OpenRouter route.
+        {
+            "model": "anthropic/claude-sonnet-4",
+            "custom_llm_provider": "openrouter",
+        },
+    ],
+)
+async def test_generate_content_async_openrouter_claude_replays_reasoning_details(
+    model_kwargs, include_thoughts, stream
+):
+  # OpenRouter reaches the same Claude model under either name, and LiteLLM
+  # reports both without the `openrouter/` prefix. The reasoning_details array
+  # must reach the second request on every naming, in streaming and not, and
+  # on a tool-call turn even when thoughts are not returned to the app.
+  # Streamed entries are delivered inside the deltas here, which is the
+  # client behavior the default transport does not produce.
+  assistant = await _openrouter_tool_turn_assistant(
+      model_kwargs, include_thoughts, stream
+  )
+
+  assert assistant["reasoning_details"] == _OPENROUTER_REASONING_DETAILS
+  assert "thinking_blocks" not in assistant
+  assert not any(
+      isinstance(block, dict) and block.get("type") == "thinking"
+      for block in assistant.get("content") or []
+      if not isinstance(assistant.get("content"), str)
+  )
+  assert assistant["tool_calls"][0]["id"] == "call_1"
+
+
+@pytest.mark.asyncio
+async def test_content_to_message_param_replays_only_the_destination_models_entries():
+  # One assistant turn can carry reasoning from two models. OpenRouter only
+  # accepts the entries the destination model produced, so the other model's
+  # entries are left out whichever order the envelopes come in.
+  other = [
+      {"type": "reasoning.encrypted", "data": "b3RoZXI=", "id": "reasoning-o1"}
+  ]
+  for envelopes in (
+      (
+          _details_envelope(_OPENROUTER_REASONING_DETAILS),
+          _details_envelope(other, model="openai/gpt-4o"),
+      ),
+      (
+          _details_envelope(other, model="openai/gpt-4o"),
+          _details_envelope(_OPENROUTER_REASONING_DETAILS),
+      ),
+  ):
+    content = types.Content(
+        role="model",
+        parts=[
+            types.Part(
+                text="Let me think about this step by step.",
+                thought=True,
+                thought_signature=envelopes[0],
+            ),
+            types.Part(text="More reasoning.", thought=True),
+            types.Part(text="", thought=True, thought_signature=envelopes[1]),
+        ],
+    )
+
+    message = await _content_to_message_param(
+        content, model="openrouter/openai/gpt-5"
+    )
+
+    assert message["reasoning_details"] == _OPENROUTER_REASONING_DETAILS
+    assert message["reasoning_content"] is None
+
+
+@pytest.mark.asyncio
+async def test_content_to_message_param_no_replay_when_no_entry_matches():
+  # None of the entries belongs to the destination model: nothing is sent.
+  other = [
+      {"type": "reasoning.encrypted", "data": "b3RoZXI=", "id": "reasoning-o1"}
+  ]
+  content = types.Content(
+      role="model",
+      parts=[
+          types.Part(
+              text="Let me think about this step by step.",
+              thought=True,
+              thought_signature=_details_envelope(other, model="openai/gpt-5"),
+          )
+      ],
+  )
+
+  message = await _content_to_message_param(
+      content, model="openrouter/anthropic/claude-sonnet-4"
+  )
+
+  assert "reasoning_details" not in message
+  assert message["reasoning_content"] == "Let me think about this step by step."
+
+
+@pytest.mark.asyncio
+async def test_generate_content_async_stream_keeps_repeated_reasoning_details_once():
+  # A client that repeats the array on several deltas must not get it back
+  # twice: duplicate entries are not what the model produced.
+  details_delta = Delta(
+      role="assistant",
+      reasoning_details=_OPENROUTER_REASONING_DETAILS,
+  )
+  mock_completion = Mock(
+      side_effect=[
+          iter([
+              ModelResponseStream(
+                  model="openai/gpt-5",
+                  choices=[
+                      StreamingChoices(
+                          finish_reason=None, delta=details_delta.model_copy()
+                      )
+                  ],
+              ),
+              ModelResponseStream(
+                  model="openai/gpt-5",
+                  choices=[
+                      StreamingChoices(
+                          finish_reason="stop", delta=details_delta.model_copy()
+                      )
+                  ],
+              ),
+          ]),
+          iter([]),
+      ]
+  )
+  model = LiteLlm(
+      model="openrouter/openai/gpt-5",
+      llm_client=MockLLMClient(Mock(), mock_completion),
+  )
+
+  responses = [
+      response
+      async for response in model.generate_content_async(
+          LLM_REQUEST_WITH_FUNCTION_DECLARATION, stream=True
+      )
+  ]
+
+  final = responses[-1]
+  carriers = [
+      p for p in final.content.parts if p.thought and p.thought_signature
+  ]
+  assert len(carriers) == 1
+  assert (
+      _decode_reasoning_details_envelope(carriers[0].thought_signature)
+      == _OPENROUTER_REASONING_DETAILS
+  )
 
 
 def test_append_fallback_user_content_skips_transient_content():

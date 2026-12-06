@@ -63,6 +63,9 @@ from ..utils._schema_utils import lowercase_schema_types
 from ..utils.model_name_utils import _is_gemini_3_or_newer
 from ..utils.model_name_utils import is_gemini_model
 from ._capabilities import LlmCapabilities
+from ._reasoning_details_envelope import decode_reasoning_details_envelope
+from ._reasoning_details_envelope import REASONING_DETAILS_ENVELOPE_KEY
+from ._reasoning_details_envelope import REASONING_MODEL_ENVELOPE_KEY
 from .base_llm import BaseLlm
 from .interactions_utils import extract_system_instruction
 from .llm_request import _is_transient_user_content
@@ -1080,8 +1083,8 @@ def _extract_reasoning_value(message: Message | Delta | None) -> Any:
 # The producing model is stored with the array, and it is replayed only while
 # the outgoing request still targets the same OpenRouter model; other providers
 # reject the field.
-_REASONING_DETAILS_ENVELOPE_KEY = "adk_reasoning_details"
-_REASONING_MODEL_ENVELOPE_KEY = "adk_reasoning_model"
+_REASONING_DETAILS_ENVELOPE_KEY = REASONING_DETAILS_ENVELOPE_KEY
+_REASONING_MODEL_ENVELOPE_KEY = REASONING_MODEL_ENVELOPE_KEY
 
 
 def _is_reasoning_details(value: Any) -> TypeGuard[list[dict[str, Any]]]:
@@ -1154,18 +1157,7 @@ def _decode_reasoning_details_envelope(
     The stored reasoning_details entry list, or None when the value is some
     other kind of signature (Anthropic or Gemini), which must stay untouched.
   """
-  if not isinstance(value, (bytes, str)) or not value:
-    return None
-  try:
-    parsed = json.loads(value)
-  except (ValueError, TypeError):
-    return None
-  if not isinstance(parsed, dict):
-    return None
-  details = parsed.get(_REASONING_DETAILS_ENVELOPE_KEY)
-  if _is_reasoning_details(details):
-    return details
-  return None
+  return decode_reasoning_details_envelope(value)
 
 
 def _decode_reasoning_envelope_model(value: Any) -> str | None:
@@ -1221,27 +1213,77 @@ def _attach_reasoning_details_envelope(
   ]
 
 
-def _extract_outbound_reasoning_envelope(
+def _extract_replayable_reasoning_details(
     reasoning_parts: Iterable[types.Part],
-) -> tuple[list[dict[str, Any]], str | None] | None:
-  """Collects reasoning_details envelopes from thought parts, in order.
+    model: str,
+    custom_llm_provider: str | None = None,
+) -> list[dict[str, Any]] | None:
+  """Collects the reasoning_details entries a request may replay.
+
+  Each envelope is checked on its own, against the model that produced it:
+  one assistant turn can hold reasoning from several models (an agent whose
+  model changed mid-session), and OpenRouter only accepts the entries the
+  destination model produced.
 
   Args:
     reasoning_parts: The thought parts of an assistant turn.
+    model: The LiteLLM model string of the outgoing request.
+    custom_llm_provider: The `custom_llm_provider` argument, when set.
 
   Returns:
-    The concatenated reasoning_details entries and the model that produced
-    them, or None when no part carries an envelope (plain-text reasoning keeps
-    its current replay behavior).
+    The entries eligible for this request, or None when no envelope is
+    eligible (plain-text reasoning keeps its current replay behavior).
   """
   details: list[dict[str, Any]] = []
-  model: str | None = None
   for part in reasoning_parts:
     decoded = _decode_reasoning_details_envelope(part.thought_signature)
-    if decoded:
+    if not decoded:
+      continue
+    envelope_model = _decode_reasoning_envelope_model(part.thought_signature)
+    if _should_replay_reasoning_details(
+        model, envelope_model, custom_llm_provider
+    ):
       details.extend(decoded)
-      model = _decode_reasoning_envelope_model(part.thought_signature) or model
-  return (details, model) if details else None
+  return details or None
+
+
+def _drop_repeated_reasoning_details(
+    new_parts: list[types.Part],
+    streamed_parts: list[types.Part],
+) -> list[types.Part]:
+  """Clears envelopes a stream already delivered, and drops empty carriers.
+
+  A client may repeat the reasoning_details array on several deltas of one
+  response. Replaying a repeated array would send the provider duplicate
+  entries, so only the first delivery is kept.
+
+  Args:
+    new_parts: The thought parts of the delta just received.
+    streamed_parts: The thought parts already received in this response.
+
+  Returns:
+    The new parts with a repeated envelope cleared. A textless carrier left
+    without its envelope is left out.
+  """
+  delivered = [
+      decoded
+      for decoded in (
+          _decode_reasoning_details_envelope(part.thought_signature)
+          for part in streamed_parts
+      )
+      if decoded
+  ]
+  if not delivered:
+    return new_parts
+  kept: list[types.Part] = []
+  for part in new_parts:
+    decoded = _decode_reasoning_details_envelope(part.thought_signature)
+    if decoded and any(decoded == seen for seen in delivered):
+      part = part.model_copy(update={"thought_signature": None})
+      if not part.text:
+        continue
+    kept.append(part)
+  return kept
 
 
 def _is_openrouter_route(
@@ -2149,7 +2191,18 @@ async def _content_to_message_param(
     # text-only chunks followed by a signature-only chunk at block_stop.
     # Aggregate them back into one thinking block for outbound.
     aggregated_parts: list[types.Part] | None = None
-    if model and _is_anthropic_model(model) and reasoning_parts:
+    # An OpenRouter route reaches the same Claude model under either name
+    # (`openrouter/anthropic/...`, or `anthropic/...` with
+    # `custom_llm_provider="openrouter"`), and it takes the reasoning as the
+    # reasoning_details array, never as thinking blocks. The route is checked
+    # before the model name in both Anthropic branches below.
+    openrouter_route = _is_openrouter_route(model, custom_llm_provider)
+    if (
+        not openrouter_route
+        and model
+        and _is_anthropic_model(model)
+        and reasoning_parts
+    ):
       aggregated_parts = _aggregate_streaming_thought_parts(reasoning_parts)
       thinking_blocks: list[_ThinkingBlock] = []
       for part in aggregated_parts:
@@ -2186,7 +2239,11 @@ async def _content_to_message_param(
     # turn. Signatures are required by the Anthropic API for thinking blocks in
     # multi-turn conversations. On multi-model platforms (bedrock, vertex_ai)
     # this must only apply to actual Claude models, not Gemini/Llama/etc.
-    if reasoning_parts and _is_anthropic_route(provider, model):
+    if (
+        not openrouter_route
+        and reasoning_parts
+        and _is_anthropic_route(provider, model)
+    ):
       if aggregated_parts is None:
         aggregated_parts = _aggregate_streaming_thought_parts(reasoning_parts)
       content_list: list[_AssistantContentObject] = []
@@ -2221,14 +2278,14 @@ async def _content_to_message_param(
     # providers reject the field, so it is only sent while the request still
     # targets the same OpenRouter model; otherwise the plain reasoning text is
     # replayed instead.
-    reasoning_envelope = _extract_outbound_reasoning_envelope(reasoning_parts)
-    if reasoning_envelope is not None and _should_replay_reasoning_details(
-        model, reasoning_envelope[1], custom_llm_provider
-    ):
+    reasoning_details = _extract_replayable_reasoning_details(
+        reasoning_parts, model, custom_llm_provider
+    )
+    if reasoning_details is not None:
       return _assistant_message(
           content=final_content,
           tool_calls=tool_calls or None,
-          reasoning_details=reasoning_envelope[0],
+          reasoning_details=reasoning_details,
       )
 
     reasoning_content = _merge_reasoning_texts(reasoning_parts)
@@ -3825,6 +3882,7 @@ def _model_response_to_chunk(
         or message.get("reasoning_content")
         or message.get("reasoning")
         or message.get("thinking_blocks")
+        or _extract_reasoning_details(message)
     )
 
   if isinstance(response, ModelResponseStream):
@@ -3869,6 +3927,17 @@ def _model_response_to_chunk(
       reasoning_value = _extract_reasoning_value(message)
       if reasoning_value:
         reasoning_parts = _convert_reasoning_value_to_parts(reasoning_value)
+      # A client can deliver reasoning_details in a delta (LiteLLM only
+      # forwards them from the non-streaming message). The array arrives
+      # whole, so it is attached to this delta's thought parts, and the
+      # aggregator below keeps it through the streamed text.
+      reasoning_details = _extract_reasoning_details(message)
+      if reasoning_details:
+        reasoning_parts = _attach_reasoning_details_envelope(
+            reasoning_parts,
+            reasoning_details,
+            model=getattr(response, "model", None),
+        )
 
     if reasoning_parts:
       yield ReasoningChunk(parts=reasoning_parts), finish_reason
@@ -5622,11 +5691,14 @@ class LiteLlm(BaseLlm):
             )
           elif isinstance(chunk, ReasoningChunk):
             if chunk.parts:
-              reasoning_parts.extend(chunk.parts)
-              if include_thoughts is not False:
+              new_reasoning_parts = _drop_repeated_reasoning_details(
+                  list(chunk.parts), reasoning_parts
+              )
+              reasoning_parts.extend(new_reasoning_parts)
+              if include_thoughts is not False and new_reasoning_parts:
                 yield LlmResponse(
                     content=types.Content(
-                        role="model", parts=list(chunk.parts)
+                        role="model", parts=list(new_reasoning_parts)
                     ),
                     partial=True,
                     model_version=part.model,

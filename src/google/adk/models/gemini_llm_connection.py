@@ -26,6 +26,7 @@ from ..utils import model_name_utils
 from ..utils.content_utils import _filter_media_history
 from ..utils.context_utils import Aclosing
 from ..utils.variant_utils import GoogleLLMVariant
+from ._reasoning_details_envelope import strip_reasoning_details_envelopes
 from .base_llm_connection import BaseLlmConnection
 from .base_llm_connection import RealtimeInput
 from .llm_response import LlmResponse
@@ -87,7 +88,7 @@ class GeminiLlmConnection(BaseLlmConnection):
     # 1. Agent transfer to a new agent
     # 2. Establishing a new live connection with previous ADK session history
 
-    contents = _filter_media_history(history)
+    contents = strip_reasoning_details_envelopes(_filter_media_history(history))
 
     if contents:
       logger.debug('Sending history to live connection: %s', contents)

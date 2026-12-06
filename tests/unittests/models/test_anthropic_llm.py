@@ -3205,6 +3205,67 @@ def test_content_to_message_param_keeps_signature_on_real_content():
   ]
 
 
+def _reasoning_details_envelope():
+  """The carrier `LiteLlm` keeps an OpenRouter reasoning_details array in."""
+  return (
+      b'{"adk_reasoning_details":'
+      b'[{"type":"reasoning.encrypted","data":"YWJj"}]}'
+  )
+
+
+def test_content_to_message_param_drops_reasoning_details_envelope_carrier():
+  """The OpenRouter reasoning_details envelope is not Claude state.
+
+  `LiteLlm` keeps a provider's reasoning_details array in a textless thought
+  part's signature slot. Sent as a Claude signature or redacted thinking it is
+  foreign state the API cannot verify, so the part is dropped like any other
+  signature from another model.
+  """
+  from google.adk.models.anthropic_llm import content_to_message_param
+
+  content = types.Content(
+      role="model",
+      parts=[
+          types.Part(
+              text="",
+              thought=True,
+              thought_signature=_reasoning_details_envelope(),
+          ),
+          types.Part(text="hello"),
+      ],
+  )
+
+  message = content_to_message_param(content)
+
+  assert [block["type"] for block in message["content"]] == ["text"]
+
+
+def test_content_to_message_param_sends_envelope_thinking_unsigned():
+  """Reasoning text that carries the envelope goes without a signature.
+
+  The text is the model's reasoning and is kept; the envelope in the signature
+  slot is not a Claude signature, so it is not sent as one.
+  """
+  from google.adk.models.anthropic_llm import content_to_message_param
+
+  content = types.Content(
+      role="model",
+      parts=[
+          types.Part(
+              text="Let me think.",
+              thought=True,
+              thought_signature=_reasoning_details_envelope(),
+          ),
+      ],
+  )
+
+  message = content_to_message_param(content)
+
+  assert message["content"] == [
+      {"type": "thinking", "thinking": "Let me think.", "signature": ""}
+  ]
+
+
 def test_message_to_generate_content_response_with_thinking():
   """Message with ThinkingBlock + TextBlock yields both parts."""
   from google.adk.models.anthropic_llm import message_to_generate_content_response

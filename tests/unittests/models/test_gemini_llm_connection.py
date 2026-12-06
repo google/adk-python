@@ -173,6 +173,57 @@ async def test_send_history_filters_out_adk_live_artifact_parts(
 
 
 @pytest.mark.asyncio
+async def test_send_history_drops_reasoning_details_envelopes(
+    gemini_connection, mock_gemini_session
+):
+  """An OpenRouter reasoning_details envelope is not a Gemini thought signature.
+
+  `LiteLlm` keeps the array in a thought part's signature slot. Replayed over
+  a Live connection it would be sent as a signature Gemini never issued, so it
+  is cleared; real signatures are kept and the history itself is not modified.
+  """
+  envelope = (
+      b'{"adk_reasoning_details":'
+      b'[{"type":"reasoning.encrypted","data":"YWJj"}]}'
+  )
+  model_turn = types.Content(
+      role='model',
+      parts=[
+          types.Part(
+              text='Let me think.', thought=True, thought_signature=envelope
+          ),
+          types.Part(text='', thought=True, thought_signature=envelope),
+          types.Part(
+              text='Signed by Gemini.',
+              thought=True,
+              thought_signature=b'gemini-signature',
+          ),
+          types.Part.from_text(text='Answer'),
+      ],
+  )
+  history = [
+      types.Content(role='user', parts=[types.Part.from_text(text='Hello')]),
+      model_turn,
+  ]
+
+  await gemini_connection.send_history(history)
+
+  turns = mock_gemini_session.send_client_content.call_args[1]['turns']
+  sent_parts = turns[1].parts
+  assert [p.text for p in sent_parts] == [
+      'Let me think.',
+      'Signed by Gemini.',
+      'Answer',
+  ]
+  assert [p.thought_signature for p in sent_parts] == [
+      None,
+      b'gemini-signature',
+      None,
+  ]
+  assert model_turn.parts[0].thought_signature == envelope
+
+
+@pytest.mark.asyncio
 async def test_send_content_text(gemini_connection, mock_gemini_session):
   """Test send_content with text content."""
   content = types.Content(

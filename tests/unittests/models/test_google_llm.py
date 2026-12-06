@@ -1043,6 +1043,85 @@ async def test_generate_content_async(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+async def test_generate_content_async_drops_reasoning_details_envelopes(
+    gemini_llm, generate_content_response, stream
+):
+  """An OpenRouter reasoning_details envelope is not a Gemini thought signature.
+
+  `LiteLlm` keeps the array in a thought part's signature slot. A session that
+  switches from OpenRouter to Gemini must not send it as a signature Gemini
+  never issued; real signatures are kept and the request is not modified.
+  """
+  envelope = (
+      b'{"adk_reasoning_details":'
+      b'[{"type":"reasoning.encrypted","data":"YWJj"}]}'
+  )
+  model_turn = Content(
+      role="model",
+      parts=[
+          Part(
+              text="Let me think.",
+              thought=True,
+              thought_signature=envelope,
+          ),
+          Part(
+              text="Signed by Gemini.",
+              thought=True,
+              thought_signature=b"gemini-signature",
+          ),
+          Part.from_text(text="Answer"),
+      ],
+  )
+  request = LlmRequest(
+      model="gemini-2.5-flash",
+      contents=[
+          Content(role="user", parts=[Part.from_text(text="Hello")]),
+          model_turn,
+          Content(role="user", parts=[Part.from_text(text="Next question")]),
+      ],
+  )
+
+  with mock.patch.object(gemini_llm, "api_client") as mock_client:
+
+    if stream:
+      mock_client.aio.models.generate_content_stream = AsyncMock(
+          return_value=MockAsyncIterator([generate_content_response])
+      )
+    else:
+      mock_client.aio.models.generate_content = AsyncMock(
+          return_value=generate_content_response
+      )
+
+    _ = [
+        response
+        async for response in gemini_llm.generate_content_async(
+            request, stream=stream
+        )
+    ]
+
+    call = (
+        mock_client.aio.models.generate_content_stream
+        if stream
+        else mock_client.aio.models.generate_content
+    )
+    call.assert_called_once()
+    sent = call.call_args.kwargs["contents"][1].parts
+    assert [p.text for p in sent] == [
+        "Let me think.",
+        "Signed by Gemini.",
+        "Answer",
+    ]
+    assert [p.thought_signature for p in sent] == [
+        None,
+        b"gemini-signature",
+        None,
+    ]
+  assert model_turn.parts[0].thought_signature == envelope
+  assert request.contents[1] is model_turn
+
+
+@pytest.mark.asyncio
 async def test_generate_content_async_multiple_candidates_logs_error(
     gemini_llm, llm_request, generate_content_response, caplog
 ):

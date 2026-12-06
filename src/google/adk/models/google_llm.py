@@ -49,6 +49,7 @@ from ..utils.streaming_utils import StreamingResponseAggregator
 from ..utils.variant_utils import GoogleLLMVariant
 from ._capabilities import gemini_output_schema_and_tools
 from ._capabilities import LlmCapabilities
+from ._reasoning_details_envelope import strip_reasoning_details_envelopes
 from .base_llm import BaseLlm
 from .base_llm_connection import BaseLlmConnection
 from .gemini_llm_connection import GeminiLlmConnection
@@ -323,7 +324,10 @@ class Gemini(BaseLlm):
             api_models.generate_content_stream
         )(
             model=model,
-            contents=cast(list[types.ContentUnion], llm_request.contents),
+            contents=cast(
+                list[types.ContentUnion],
+                strip_reasoning_details_envelopes(llm_request.contents),
+            ),
             config=llm_request.config,
         )
 
@@ -386,7 +390,10 @@ class Gemini(BaseLlm):
             api_models.generate_content
         )(
             model=model,
-            contents=cast(list[types.ContentUnion], llm_request.contents),
+            contents=cast(
+                list[types.ContentUnion],
+                strip_reasoning_details_envelopes(llm_request.contents),
+            ),
             config=llm_request.config,
         )
         logger.info('Response received from the model.')

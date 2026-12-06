@@ -59,6 +59,7 @@ from ..utils._dependency import missing_extra
 from ..utils._google_client_headers import get_tracking_headers
 from ..utils._schema_utils import lowercase_schema_types
 from ..utils._schema_utils import schema_to_json_schema
+from ._reasoning_details_envelope import is_reasoning_details_envelope
 from .base_llm import BaseLlm
 from .interactions_utils import extract_system_instruction
 from .llm_request import _is_transient_user_content
@@ -703,7 +704,11 @@ def _part_to_message_block(
 ) -> _MessageBlockParam:
   if part.thought and part.text is not None:
     signature = ""
-    if part.thought_signature:
+    # A reasoning_details envelope is another provider's state kept in the
+    # signature slot, not a Claude signature; send the thinking unsigned.
+    if part.thought_signature and not is_reasoning_details_envelope(
+        part.thought_signature
+    ):
       signature = part.thought_signature.decode("utf-8")
     return anthropic_types.ThinkingBlockParam(
         type="thinking",
@@ -918,6 +923,17 @@ def _content_to_message_param(
     # A signature with nothing to send beside it: there is no block to build
     # from it, and it used to raise and wedge the session for good.
     if _is_content_free_signature(part):
+      logger.warning("Dropping a thought signature from another model.")
+      continue
+
+    # The reasoning_details of an OpenRouter turn ride on a textless thought
+    # part (see lite_llm). It is not Claude state, so nothing is sent for it.
+    if (
+        part.thought
+        and not part.text
+        and part.thought_signature
+        and is_reasoning_details_envelope(part.thought_signature)
+    ):
       logger.warning("Dropping a thought signature from another model.")
       continue
 

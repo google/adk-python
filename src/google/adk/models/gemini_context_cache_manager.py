@@ -28,6 +28,7 @@ from typing import TYPE_CHECKING
 from google.genai import types
 
 from ..agents.context_cache_config import ContextCacheConfig
+from ._reasoning_details_envelope import strip_reasoning_details_envelopes
 from .cache_metadata import CacheMetadata
 from .llm_request import LlmRequest
 from .llm_response import LlmResponse
@@ -627,7 +628,12 @@ class GeminiContextCacheManager:
       model = _require_model(llm_request)
 
       # Prepare cache contents (first N contents + system instruction + tools)
-      cache_contents = llm_request.contents[:cache_contents_count] or None
+      cache_contents = (
+          strip_reasoning_details_envelopes(
+              llm_request.contents[:cache_contents_count]
+          )
+          or None
+      )
 
       cache_config = types.CreateCachedContentConfig(
           contents=cache_contents,

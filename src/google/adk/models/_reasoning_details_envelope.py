@@ -1,0 +1,138 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Recognizes the reasoning_details envelope stored on a thought part.
+
+OpenRouter-style providers return the model's reasoning as an opaque
+`reasoning_details` array that clients must replay unchanged on the next
+turn. `LiteLlm` keeps that array in a thought part's `thought_signature`
+(see `_attach_reasoning_details_envelope`), the same slot that carries
+Anthropic and Gemini thought signatures. The native adapters read that slot
+as their own provider's signature, so they need to tell an envelope apart
+from a real signature without importing LiteLlm. Only that recognition lives
+here; the envelope stays an implementation detail of `lite_llm`.
+
+The envelope is a JSON object with one required key holding the entry list.
+Provider signatures are opaque binary or base64 blobs and never decode to
+that object.
+"""
+
+from __future__ import annotations
+
+import json
+from typing import Any
+from typing import TypeGuard
+
+from google.genai import types
+
+REASONING_DETAILS_ENVELOPE_KEY = "adk_reasoning_details"
+REASONING_MODEL_ENVELOPE_KEY = "adk_reasoning_model"
+
+
+def is_reasoning_details(value: Any) -> TypeGuard[list[dict[str, Any]]]:
+  """Returns True if value is a non-empty reasoning_details entry list."""
+  return (
+      isinstance(value, list)
+      and bool(value)
+      and all(isinstance(entry, dict) for entry in value)
+  )
+
+
+def decode_reasoning_details_envelope(
+    value: Any,
+) -> list[dict[str, Any]] | None:
+  """Decodes a reasoning_details envelope stored on a thought part.
+
+  Args:
+    value: The thought_signature bytes (or str) to decode.
+
+  Returns:
+    The stored reasoning_details entry list, or None when the value is some
+    other kind of signature (Anthropic or Gemini), which must stay untouched.
+  """
+  if not isinstance(value, (bytes, str)) or not value:
+    return None
+  try:
+    parsed = json.loads(value)
+  except (ValueError, TypeError):
+    return None
+  if not isinstance(parsed, dict):
+    return None
+  details = parsed.get(REASONING_DETAILS_ENVELOPE_KEY)
+  if is_reasoning_details(details):
+    return details
+  return None
+
+
+def is_reasoning_details_envelope(value: Any) -> bool:
+  """Returns True when a thought_signature holds a reasoning_details envelope."""
+  return decode_reasoning_details_envelope(value) is not None
+
+
+def strip_reasoning_details_envelopes(
+    contents: list[types.Content] | None,
+) -> list[types.Content] | None:
+  """Removes reasoning_details envelopes from the thought parts of contents.
+
+  A native adapter sends `thought_signature` as its own provider's signature.
+  An envelope there is another provider's state, not a signature, so it is
+  cleared before the contents leave ADK. Everything else, real signatures
+  included, is kept.
+
+  Args:
+    contents: The contents about to be sent, or cached, by a native adapter.
+
+  Returns:
+    The same list object when no part carries an envelope; otherwise a new
+    list in which only the affected parts are copied with the envelope
+    cleared. A thought part that held nothing but the envelope is left out.
+    The caller's contents are never modified.
+  """
+  if not contents:
+    return contents
+  carries_envelope = any(
+      part.thought_signature
+      and is_reasoning_details_envelope(part.thought_signature)
+      for content in contents
+      for part in content.parts or []
+  )
+  if not carries_envelope:
+    return contents
+  stripped: list[types.Content] = []
+  for content in contents:
+    parts = content.parts or []
+    if not any(
+        part.thought_signature
+        and is_reasoning_details_envelope(part.thought_signature)
+        for part in parts
+    ):
+      stripped.append(content)
+      continue
+    new_parts: list[types.Part] = []
+    for part in parts:
+      if not (
+          part.thought_signature
+          and is_reasoning_details_envelope(part.thought_signature)
+      ):
+        new_parts.append(part)
+        continue
+      cleared = part.model_copy(update={"thought_signature": None})
+      # A textless carrier held nothing but the envelope, so it is left out.
+      if set(cleared.model_dump(exclude_none=True)) <= {"thought", "text"}:
+        if cleared.text:
+          new_parts.append(cleared)
+        continue
+      new_parts.append(cleared)
+    stripped.append(content.model_copy(update={"parts": new_parts}))
+  return stripped
