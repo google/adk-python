@@ -120,6 +120,7 @@ else:
   from google.genai.interactions import Interaction
 
 from ..utils._google_client_headers import merge_tracking_headers
+from ._reasoning_details_envelope import strip_reasoning_details_envelopes
 from ._service_tier import ServiceTier
 from .llm_request import LlmRequest
 from .llm_response import LlmResponse
@@ -2013,8 +2014,15 @@ async def generate_content_via_interactions(
     )
 
   # When previous_interaction_id is set, only send the latest continuous
-  # user messages (the current turn) instead of full conversation history
-  contents = llm_request.contents
+  # user messages (the current turn) instead of full conversation history.
+  # A reasoning_details envelope another provider kept in a thought part's
+  # signature slot is not a Gemini thought signature, so it is cleared
+  # before the turn window picks signed parts to carry across; the
+  # request's own contents are never modified.
+  contents = cast(
+      'list[types.Content]',
+      strip_reasoning_details_envelopes(llm_request.contents),
+  )
   if llm_request.previous_interaction_id and contents:
     contents = _get_latest_user_contents(contents)
 

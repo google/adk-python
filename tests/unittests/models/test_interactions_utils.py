@@ -4207,6 +4207,91 @@ async def test_generate_content_via_interactions_runtime_tag(
   assert token.endswith('+remote_reasoning_engine') is not exclude_runtime_tag
 
 
+@pytest.mark.parametrize('chained', [False, True])
+async def test_generate_content_via_interactions_drops_reasoning_details_envelopes(
+    chained,
+):
+  """An OpenRouter reasoning_details envelope is not a Gemini thought signature.
+
+  `LiteLlm` keeps the array in a thought part's signature slot. A chained turn
+  re-sends the preceding model turn's signed parts, and a first turn sends the
+  whole history, so the envelope would carry the reasoning text and an empty
+  model-output step into the request. It is cleared instead, the real
+  signature still travels, and the request's own contents keep the envelope.
+  """
+  envelope = (
+      b'{"adk_reasoning_details":'
+      b'[{"type":"reasoning.encrypted","data":"YWJj"}]}'
+  )
+  model_turn = types.Content(
+      role='model',
+      parts=[
+          types.Part(
+              text='Let me think.', thought=True, thought_signature=envelope
+          ),
+          types.Part(text='', thought=True, thought_signature=envelope),
+          types.Part(thought=True, thought_signature=b'gemini-signature'),
+          types.Part.from_text(text='Answer'),
+      ],
+  )
+  llm_request = LlmRequest(
+      model='gemini-2.5-flash',
+      contents=[
+          model_turn,
+          types.Content(role='user', parts=[types.Part(text='Next question')]),
+      ],
+      config=types.GenerateContentConfig(),
+  )
+  if chained:
+    llm_request.previous_interaction_id = 'interaction-1'
+  api_client = _FakeApiClient(interaction=_build_non_streaming_interaction())
+
+  await _drain(
+      interactions_utils.generate_content_via_interactions(
+          api_client, llm_request, stream=False
+      )
+  )
+
+  assert len(api_client.create_calls) == 1
+  steps = typing.cast(
+      'list[dict[str, object]]', api_client.create_calls[0]['input']
+  )
+  gemini_signature = base64.b64encode(b'gemini-signature').decode('utf-8')
+  if chained:
+    # Only the part holding a real signature crosses the chained-turn window;
+    # the envelope parts stay with the turn that is already server-side.
+    assert steps == [
+        {'type': 'thought', 'signature': gemini_signature},
+        {
+            'type': 'user_input',
+            'content': [{'type': 'text', 'text': 'Next question'}],
+        },
+    ]
+  else:
+    # The reasoning text still replays as model output the way it did before
+    # envelopes existed; the textless carrier produces no step, and the only
+    # signature on the wire is the real Gemini one.
+    assert steps == [
+        {
+            'type': 'model_output',
+            'content': [{'type': 'text', 'text': 'Let me think.'}],
+        },
+        {'type': 'thought', 'signature': gemini_signature},
+        {
+            'type': 'model_output',
+            'content': [{'type': 'text', 'text': 'Answer'}],
+        },
+        {
+            'type': 'user_input',
+            'content': [{'type': 'text', 'text': 'Next question'}],
+        },
+    ]
+  # The request's own contents keep the envelope for the provider that
+  # produced it.
+  assert model_turn.parts[0].thought_signature == envelope
+  assert model_turn.parts[1].thought_signature == envelope
+
+
 class TestServiceTier:
   """Tests for forwarding a serving tier on the interactions create call.
 
