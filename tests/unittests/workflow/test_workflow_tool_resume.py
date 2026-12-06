@@ -102,7 +102,9 @@ def finish(node_input: str) -> str:
 class Scenario:
   """Build the same graph for the interrupted and resumed Runner processes."""
 
-  def __init__(self, service, topology, *, resuming=False):
+  def __init__(
+      self, service, topology, *, resuming=False, include_contents=None
+  ):
     self.topology = topology
     self.parallel = topology in ("parallel", "completed-sibling")
     self.labels = ("a", "b") if self.parallel else ("a",)
@@ -126,6 +128,8 @@ class Scenario:
       agent = Agent(
           name="worker_" + label, model=model, tools=[FunctionTool(self.echo)]
       )
+      if include_contents is not None:
+        agent.include_contents = include_contents
       if self.parallel:
         prepare = FunctionNode(
             name="prepare_" + label, func=self.make_input(label)
@@ -255,15 +259,7 @@ def terminal_outputs(events):
   return values
 
 
-@pytest.mark.parametrize(
-    "topology", ["plain", "parallel", "completed-sibling", "reuse", "loop"]
-)
-@pytest.mark.parametrize("interruption", ["cancel", "process-loss"])
-@pytest.mark.asyncio
-async def test_resumed_node_receives_its_own_result(
-    tmp_path, topology, interruption
-):
-  db = str(tmp_path / "history.sqlite3")
+async def stop_in_child_process(db, topology, interruption):
   child = await asyncio.create_subprocess_exec(
       sys.executable, str(Path(__file__).resolve()), db, topology, interruption
   )
@@ -274,6 +270,18 @@ async def test_resumed_node_receives_its_own_result(
     await child.wait()
     raise
   assert code == (STOPPED_IN_TOOL if interruption == "process-loss" else 0)
+
+
+@pytest.mark.parametrize(
+    "topology", ["plain", "parallel", "completed-sibling", "reuse", "loop"]
+)
+@pytest.mark.parametrize("interruption", ["cancel", "process-loss"])
+@pytest.mark.asyncio
+async def test_resumed_node_receives_its_own_result(
+    tmp_path, topology, interruption
+):
+  db = str(tmp_path / "history.sqlite3")
+  await stop_in_child_process(db, topology, interruption)
   service = SqliteSessionService(db)
   before, replies_before = history(await service.get_session(**SESSION))
   active = {
@@ -354,6 +362,60 @@ async def test_resumed_node_receives_its_own_result(
   else:
     expected = "resumed:marker/active/a"
   assert expected in terminal_outputs(events)
+
+
+@pytest.mark.parametrize("include_contents", ["default", "none"])
+@pytest.mark.parametrize("interruption", ["cancel", "process-loss"])
+@pytest.mark.asyncio
+async def test_resumed_node_ignores_newer_invocation_on_same_path(
+    tmp_path, interruption, include_contents
+):
+  db = str(tmp_path / "history.sqlite3")
+  await stop_in_child_process(db, "plain", interruption)
+  service = SqliteSessionService(db)
+  interrupted_input = "marker/active/a"
+  later_input = "marker/later/a"
+  later = Scenario(service, "plain")
+  completed = await later.invoke("later-invocation", later_input)
+  assert f"finished:{later_input}" in terminal_outputs(completed)
+
+  before, _ = history(await service.get_session(**SESSION))
+  (call_id, token, path, invocation), (_, later_token, later_path, later_id) = (
+      before
+  )
+  assert (token, invocation) == (interrupted_input, ACTIVE)
+  assert (later_token, later_path, later_id) == (
+      later_input,
+      path,
+      "later-invocation",
+  )
+
+  resumed = Scenario(
+      service, "plain", resuming=True, include_contents=include_contents
+  )
+  events = await asyncio.wait_for(resumed.invoke(ACTIVE, interrupted_input), 15)
+  after, replies = history(await service.get_session(**SESSION))
+  [request] = resumed.models["a"].seen
+  assert request["texts"] == [interrupted_input]
+  assert [(c["id"], c["args"]) for c in request["calls"]] == [
+      (call_id, {"token": interrupted_input})
+  ]
+  [reply] = request["replies"]
+  assert reply["id"] == call_id
+  assert after == before
+  [(saved_response, error_code)] = [
+      (response, error)
+      for reply_id, response, error in replies
+      if reply_id == call_id
+  ]
+  assert reply["response"] == saved_response
+  if interruption == "process-loss":
+    assert resumed.tool_calls == [(call_id, interrupted_input)]
+    assert saved_response == {"echo": interrupted_input}
+  else:
+    assert not resumed.tool_calls
+    assert error_code == "INVOCATION_ABORTED"
+  assert f"resumed:{interrupted_input}" in terminal_outputs(events)
 
 
 if __name__ == "__main__":

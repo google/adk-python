@@ -440,6 +440,8 @@ def prepare_llm_agent_input(
     # Align with the node's first event so compaction sorting preserves order.
     user_event.timestamp = ctx.session.events[insert_index].timestamp
     ctx.session.events.insert(insert_index, user_event)
+    if not ctx.resume_inputs:
+      ctx._invocation_context._restored_node_input = user_event
   else:
     ctx.session.events.append(user_event)
   return user_event

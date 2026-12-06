@@ -310,6 +310,9 @@ class InvocationContext(BaseModel):
   _private_metadata: dict[str, Any] = PrivateAttr(default_factory=dict)
   """Private metadata for internal caching, not exposed to user code."""
 
+  _restored_node_input: Event | None = PrivateAttr(default=None)
+  """Transient input anchoring model history during ordinary node recovery."""
+
   _parent_invocation_id: str | None = PrivateAttr(default=None)
   """The caller's invocation_id when this invocation runs nested inside it.
 
