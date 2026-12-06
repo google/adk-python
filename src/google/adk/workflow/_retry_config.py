@@ -66,10 +66,12 @@ class RetryConfig(BaseModel):
     """Converts exception classes to their class names for uniform handling."""
     if v is None:
       return None
-    if isinstance(v, (str, bytes, bytearray)) or not isinstance(v, Sequence):
+    if isinstance(v, (str, bytes, bytearray)) or not isinstance(
+        v, (Sequence, set, frozenset)
+    ):
       raise WorkflowConfigurationError(
-          'exceptions must be a sequence of exception class names (str) or'
-          f' exception classes, got {type(v).__name__}: {v!r}'
+          'exceptions must be a sequence or set of exception class names (str)'
+          f' or exception classes, got {type(v).__name__}: {v!r}'
       )
     normalized = []
     for item in v:
