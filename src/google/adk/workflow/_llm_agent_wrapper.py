@@ -445,6 +445,8 @@ def prepare_llm_agent_input(
   # through the session service, so it must not change the session's storage
   # version either.
   add_unstored_event(ctx.session, user_event, insert_index)
+  if insert_index is not None and not ctx.resume_inputs:
+    ctx._invocation_context._restored_node_input = user_event
   return user_event
 
 
