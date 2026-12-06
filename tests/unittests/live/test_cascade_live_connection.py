@@ -737,6 +737,40 @@ async def test_call_only_turn_still_records_the_call():
 
 
 @pytest.mark.asyncio
+async def test_reasoning_details_carrier_reaches_private_tool_history_only():
+  stt, tts = FakeStt(), FakeTts()
+  envelope = (
+      b'{"adk_reasoning_details":'
+      b'[{"type":"reasoning.encrypted","data":"YWJj"}]}'
+  )
+  call = _call('get_weather', {'city': 'Tokyo'})
+  assert call.content and call.content.parts
+  call.content.parts.extend([
+      types.Part(
+          text='Private thinking.', thought=True, thought_signature=envelope
+      ),
+      types.Part(thought=True, thought_signature=b'native-signature'),
+  ])
+  reasoner = ScriptedReasoner(turns=[[call], [_model_text(_ANSWER)]])
+
+  run = await _run_live(reasoner, stt, tts, tools=[_weather_tool()])
+
+  follow_up = reasoner.requests[-1]
+  assert [
+      part
+      for turn in follow_up.contents
+      for part in turn.parts or []
+      if part.thought
+  ] == [types.Part(thought=True, thought_signature=envelope)]
+  assert tts.synthesized == [_ANSWER]
+  for event in run.events + run.session.events:
+    assert not any(
+        p.thought_signature == envelope
+        for p in (event.content.parts or [] if event.content else [])
+    )
+
+
+@pytest.mark.asyncio
 async def test_thoughts_do_not_reach_history_via_the_aggregate():
   """Thought filtering has to hold for the aggregate, not just the egress.
 

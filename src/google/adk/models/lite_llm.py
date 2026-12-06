@@ -1256,15 +1256,15 @@ class _StreamedReasoningDetails:
   next request needs the entry as the model produced it, so entries sharing
   an `index` are joined into one slot (text in arrival order, the other
   fields from the delta that carries them). An array delivered a second time
-  unchanged, and an entry without an `index`, adds one entry at most. Only
-  the arrays actually delivered are looked at, so a stream of plain
-  reasoning text costs one check per part.
+  unchanged, can be collapsed for complete entries, but identical unsigned text
+  fragments are still appended in order. Only the received deltas are
+  inspected; a stream of plain reasoning text costs one check per part.
   """
 
   def __init__(self) -> None:
     self._slots: list[dict[str, Any]] = []
     self._slot_of_index: dict[int, int] = {}
-    self._seen_arrays: set[str] = set()
+    self._text_fragments: dict[int, list[str]] = {}
     self._seen_complete: set[str] = set()
     self.model: str | None = None
 
@@ -1272,10 +1272,6 @@ class _StreamedReasoningDetails:
     """Adds one delivered array to the folded entries."""
     if model and not self.model:
       self.model = model
-    array_key = json.dumps(details, sort_keys=True, default=str)
-    if array_key in self._seen_arrays:
-      return
-    self._seen_arrays.add(array_key)
     for entry in details:
       index = entry.get("index")
       if isinstance(index, int) and not isinstance(index, bool):
@@ -1285,9 +1281,15 @@ class _StreamedReasoningDetails:
           self._slots.append(dict(entry))
           continue
         slot = self._slots[slot_index]
+        # Signed text is complete. An unsigned text delta, however, can
+        # legitimately repeat a preceding token; equality is not evidence of
+        # retransmission. Buffer the fragments rather than copying the prefix.
         text = entry.get("text")
-        if isinstance(text, str):
-          slot["text"] = (slot.get("text") or "") + text
+        if not slot.get("signature") and isinstance(text, str):
+          fragments = self._text_fragments.setdefault(index, [])
+          if not fragments and isinstance(slot.get("text"), str):
+            fragments.append(slot["text"])
+          fragments.append(text)
         for key, value in entry.items():
           if key != "text" and slot.get(key) is None and value is not None:
             slot[key] = value
@@ -1299,7 +1301,13 @@ class _StreamedReasoningDetails:
 
   def entries(self) -> list[dict[str, Any]] | None:
     """Returns the folded entries, or None when none was delivered."""
-    return self._slots or None
+    if not self._slots:
+      return None
+    entries = list(self._slots)
+    for index, fragments in self._text_fragments.items():
+      slot_index = self._slot_of_index[index]
+      entries[slot_index] = {**entries[slot_index], "text": "".join(fragments)}
+    return entries
 
 
 def _take_streamed_reasoning_parts(
@@ -2196,7 +2204,15 @@ async def _content_to_message_param(
         # while the OpenAI-compatible Gemini endpoint path expects the
         # extra_content.google.thought_signature payload to survive.
         # See https://ai.google.dev/gemini-api/docs/thought-signatures.
-        if part.thought_signature:
+        if _decode_reasoning_details_envelope(part.thought_signature):
+          reasoning_parts.append(
+              types.Part(
+                  text=part.text if part.thought else None,
+                  thought=True,
+                  thought_signature=part.thought_signature,
+              )
+          )
+        elif part.thought_signature:
           sig: str | bytes = part.thought_signature
           if isinstance(sig, bytes):
             sig = base64.b64encode(sig).decode("utf-8")
@@ -4011,10 +4027,9 @@ def _model_response_to_chunk(
       reasoning_value = _extract_reasoning_value(message)
       if reasoning_value:
         reasoning_parts = _convert_reasoning_value_to_parts(reasoning_value)
-      # A client can deliver reasoning_details in a delta (LiteLLM only
-      # forwards them from the non-streaming message). The array arrives
-      # whole, so it is attached to this delta's thought parts, and the
-      # aggregator below keeps it through the streamed text.
+      # Some transports forward reasoning_details on stream deltas. Hold
+      # this delta's entries with its thought parts; the stream consumer
+      # folds the delivered entries before attaching the final envelope.
       reasoning_details = _extract_reasoning_details(message)
       if reasoning_details:
         reasoning_parts = _attach_reasoning_details_envelope(

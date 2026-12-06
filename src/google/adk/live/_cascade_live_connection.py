@@ -32,6 +32,7 @@ from websockets.frames import Close
 from ..features import experimental
 from ..features import FeatureName
 from ..models._reasoning_details_envelope import drop_reasoning_details_carrier_turns
+from ..models._reasoning_details_envelope import is_reasoning_details_envelope
 from ..models.base_llm_connection import BaseLlmConnection
 from ..models.base_llm_connection import RealtimeInput
 from ..models.llm_request import LlmRequest
@@ -532,7 +533,22 @@ class CascadeLiveConnection(BaseLlmConnection):
                 part for part in response.content.parts if part.function_call
             ],
         )
-        self._contents.append(function_calls)
+        # Keep opaque replay state with the call in private history only.
+        # It is neither spoken text nor part of the outward tool-call event.
+        replay_parts = [
+            types.Part(thought=True, thought_signature=part.thought_signature)
+            for part in response.content.parts
+            if part.thought
+            and not part.function_call
+            and is_reasoning_details_envelope(part.thought_signature)
+        ]
+        self._contents.append(
+            types.Content(
+                role='model', parts=[*function_calls.parts, *replay_parts]
+            )
+            if replay_parts
+            else function_calls
+        )
         # Do not complete the turn: it resumes when the tool response arrives
         # back through `_send_content`.
         self._state = _State.LISTENING

@@ -80,6 +80,22 @@ def is_reasoning_details_envelope(value: Any) -> bool:
   return decode_reasoning_details_envelope(value) is not None
 
 
+def without_reasoning_details_envelope(part: types.Part) -> types.Part | None:
+  """Clears a recognized envelope, dropping a part with no payload left."""
+  if part.text:
+    return part.model_copy(update={"thought_signature": None})
+  if set(part.model_dump(exclude_none=True, exclude={"thought_signature"})) <= {
+      "thought",
+      "text",
+  }:
+    return None
+  # The thought flag and empty text belonged to the carrier, not to the
+  # remaining payload. Some adapters check for text or thoughts before tools.
+  return part.model_copy(
+      update={"thought_signature": None, "thought": None, "text": None}
+  )
+
+
 def strip_reasoning_details_envelopes(
     contents: list[types.Content] | None,
 ) -> list[types.Content] | None:
@@ -129,13 +145,8 @@ def strip_reasoning_details_envelopes(
       ):
         new_parts.append(part)
         continue
-      cleared = part.model_copy(update={"thought_signature": None})
-      # A textless carrier held nothing but the envelope, so it is left out.
-      if set(cleared.model_dump(exclude_none=True)) <= {"thought", "text"}:
-        if cleared.text:
-          new_parts.append(cleared)
-        continue
-      new_parts.append(cleared)
+      if (cleared := without_reasoning_details_envelope(part)) is not None:
+        new_parts.append(cleared)
     if new_parts:
       stripped.append(content.model_copy(update={"parts": new_parts}))
   return stripped
@@ -173,5 +184,6 @@ def _is_carrier_only(content: types.Content) -> bool:
       part.thought
       and not part.text
       and is_reasoning_details_envelope(part.thought_signature)
+      and without_reasoning_details_envelope(part) is None
       for part in parts
   )

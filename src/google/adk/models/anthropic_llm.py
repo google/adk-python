@@ -60,6 +60,7 @@ from ..utils._google_client_headers import get_tracking_headers
 from ..utils._schema_utils import lowercase_schema_types
 from ..utils._schema_utils import schema_to_json_schema
 from ._reasoning_details_envelope import is_reasoning_details_envelope
+from ._reasoning_details_envelope import without_reasoning_details_envelope
 from .base_llm import BaseLlm
 from .interactions_utils import extract_system_instruction
 from .llm_request import _is_transient_user_content
@@ -928,14 +929,12 @@ def _content_to_message_param(
 
     # The reasoning_details of an OpenRouter turn ride on a textless thought
     # part (see lite_llm). It is not Claude state, so nothing is sent for it.
-    if (
-        part.thought
-        and not part.text
-        and part.thought_signature
-        and is_reasoning_details_envelope(part.thought_signature)
-    ):
-      logger.warning("Dropping a thought signature from another model.")
-      continue
+    if not part.text and is_reasoning_details_envelope(part.thought_signature):
+      cleared = without_reasoning_details_envelope(part)
+      if cleared is None:
+        logger.warning("Dropping a thought signature from another model.")
+        continue
+      part = cleared
 
     # Anthropic rejects empty text blocks; skip them rather than failing the
     # whole request with NotImplementedError.

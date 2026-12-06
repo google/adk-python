@@ -3266,6 +3266,44 @@ def test_content_to_message_param_sends_envelope_thinking_unsigned():
   ]
 
 
+@pytest.mark.parametrize("envelope", [False, True])
+def test_content_to_message_param_keeps_tool_call_with_signature(envelope):
+  from google.adk.models.anthropic_llm import content_to_message_param
+
+  signature = _reasoning_details_envelope() if envelope else b"opaque"
+  parts = (
+      [
+          types.Part(
+              thought=True,
+              thought_signature=signature,
+              function_call=types.FunctionCall(
+                  id="call-1", name="get_weather", args={}
+              ),
+          )
+      ]
+      if envelope
+      else [
+          types.Part(thought=True, thought_signature=signature),
+          types.Part(
+              function_call=types.FunctionCall(
+                  id="call-1", name="get_weather", args={}
+              )
+          ),
+      ]
+  )
+  message = content_to_message_param(types.Content(role="model", parts=parts))
+  blocks = list(message["content"])
+  assert blocks[-1] == {
+      "type": "tool_use",
+      "id": "call-1",
+      "name": "get_weather",
+      "input": {},
+  }
+  assert blocks[:-1] == (
+      [] if envelope else [{"type": "redacted_thinking", "data": "opaque"}]
+  )
+
+
 def test_message_to_generate_content_response_with_thinking():
   """Message with ThinkingBlock + TextBlock yields both parts."""
   from google.adk.models.anthropic_llm import message_to_generate_content_response

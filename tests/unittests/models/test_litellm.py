@@ -15644,7 +15644,10 @@ async def test_generate_content_async_stream_keeps_repeated_reasoning_details_on
 
 
 @pytest.mark.asyncio
-async def test_generate_content_async_stream_rejoins_a_split_reasoning_entry():
+@pytest.mark.parametrize("repeat_fragment", [False, True])
+async def test_generate_content_async_stream_rejoins_a_split_reasoning_entry(
+    repeat_fragment,
+):
   # A client can deliver one signed entry across several deltas that share
   # the entry's index, the signature coming only with a later delta. The
   # follow-up request must carry the entry as the model produced it, next to
@@ -15726,15 +15729,22 @@ async def test_generate_content_async_stream_rejoins_a_split_reasoning_entry():
           ],
       ),
   ]
-  second_response = ModelResponse(
-      id="resp-2",
-      choices=[
-          Choices(
-              finish_reason="stop",
-              message={"role": "assistant", "content": "It is sunny."},
-          )
-      ],
-  )
+  expected_text = _OPENROUTER_REASONING_DETAILS[0]["text"]
+  if repeat_fragment:
+    # An identical text delta may be a real second token, not a whole
+    # reasoning array being retransmitted.
+    fragment = ModelResponseStream(
+        model=reported,
+        choices=[
+            StreamingChoices(
+                delta=Delta(
+                    reasoning_details=[second_delta],
+                )
+            )
+        ],
+    )
+    stream_chunks[2:2] = [fragment, fragment.model_copy(deep=True)]
+    expected_text += second_delta["text"] * 2
   completion = Mock(
       side_effect=[
           iter(stream_chunks),
@@ -15794,10 +15804,36 @@ async def test_generate_content_async_stream_rejoins_a_split_reasoning_entry():
       if m.get("role") == "assistant"
   ][0]
   assert assistant["reasoning_details"] == [
-      {**_OPENROUTER_REASONING_DETAILS[0]},
+      {**_OPENROUTER_REASONING_DETAILS[0], "text": expected_text},
       encrypted,
   ]
   assert assistant["tool_calls"][0]["id"] == "call_1"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("model", ["openrouter/openai/gpt-5", "openai/gpt-5"])
+async def test_content_to_message_param_keeps_tool_call_with_envelope(model):
+  details = [_OPENROUTER_REASONING_DETAILS[1]]
+  part = types.Part(
+      text="",
+      thought=True,
+      thought_signature=_details_envelope(details, "openai/gpt-5"),
+      function_call=types.FunctionCall(
+          id="call-1", name="get_weather", args={}
+      ),
+  )
+  message = await _content_to_message_param(
+      types.Content(role="model", parts=[part]), model=model
+  )
+  assert isinstance(message, dict)
+  (call,) = message["tool_calls"]
+  assert call["id"] == "call-1"
+  assert "provider_specific_fields" not in call
+  assert "extra_content" not in call
+  if model.startswith("openrouter/"):
+    assert message["reasoning_details"] == details
+  else:
+    assert "reasoning_details" not in message
 
 
 def test_streamed_plain_reasoning_parts_are_decoded_once_each():

@@ -1314,6 +1314,55 @@ def test_construct_payload_leaves_out_a_carrier_only_turn() -> None:
   ]
 
 
+def test_construct_payload_keeps_a_tool_call_beside_an_envelope() -> None:
+  """The tool call is kept, but the foreign envelope is not sent as a signature."""
+  envelope = (
+      b'{"adk_reasoning_details":'
+      b'[{"type":"reasoning.encrypted","data":"YWJj"}]}'
+  )
+  tool_call = types.Part(
+      text='',
+      thought=True,
+      thought_signature=envelope,
+      function_call=types.FunctionCall(
+          id='call-1', name='get_weather', args={'city': 'Tokyo'}
+      ),
+  )
+  signed_tool_call = types.Part(
+      text='',
+      thought=True,
+      thought_signature=b'gemini-signature',
+      function_call=types.FunctionCall(
+          id='call-2', name='get_time', args={'zone': 'UTC'}
+      ),
+  )
+  req = LlmRequest(
+      model='apigee/openai/gpt-4o',
+      contents=[
+          types.Content(
+              role='user', parts=[types.Part(text='What is the weather?')]
+          ),
+          types.Content(role='model', parts=[tool_call]),
+          types.Content(role='model', parts=[signed_tool_call]),
+      ],
+  )
+  client = CompletionsHTTPClient(base_url='http://test')
+
+  payload = client._construct_payload(req, stream=False)
+
+  calls = payload['messages'][1]['tool_calls']
+  assert len(calls) == 1
+  assert calls[0]['function'] == {
+      'name': 'get_weather',
+      'arguments': '{"city": "Tokyo"}',
+  }
+  assert 'extra_content' not in calls[0]
+  signed_calls = payload['messages'][2]['tool_calls']
+  assert signed_calls[0]['extra_content'] == {
+      'google': {'thought_signature': 'Z2VtaW5pLXNpZ25hdHVyZQ=='}
+  }
+
+
 def test_construct_payload_rejects_non_genai_tools() -> None:
   def unsupported_tool() -> None:
     pass
