@@ -55,6 +55,7 @@ from ..evaluation.eval_result import EvalCaseResult
 from ..evaluation.eval_result import MethodResult
 from ..evaluation.eval_sets_manager import EvalSetsManager
 from ..evaluation.evaluator import EvalStatus
+from ..utils.content_utils import extract_text_from_content
 from ..utils.context_utils import Aclosing
 
 logger = logging.getLogger("google_adk." + __name__)
@@ -240,9 +241,12 @@ async def _collect_eval_results(
 def _convert_content_to_text(
     content: genai_types.Content | None,
 ) -> str:
-  if content and content.parts:
-    return "\n".join([p.text for p in content.parts if p.text])
-  return ""
+  """Returns the text of `content` as shown in result tables.
+
+  Thought parts are skipped, as the metrics skip them, so a table never shows
+  the model's reasoning as part of the response it scored.
+  """
+  return extract_text_from_content(content, splitter="\n")
 
 
 def _format_tool_call(tool_call: genai_types.FunctionCall) -> str:
