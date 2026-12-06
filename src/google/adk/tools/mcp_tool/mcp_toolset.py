@@ -67,6 +67,7 @@ from .mcp_tool import MCPTool  # pylint: disable=unused-import  # noqa: F401
 from .mcp_tool import McpTool
 from .mcp_tool import ProgressCallbackFactory
 from .mcp_tool import ProgressFnT
+from .mcp_tool import StructuredContentMode
 
 logger = logging.getLogger("google_adk." + __name__)
 
@@ -175,6 +176,7 @@ class McpToolset(BaseToolset):
       credential_key: str | None = None,
       propagate_grounding_metadata: bool = False,
       message_handler: MessageHandlerFnT | None = None,
+      structured_content_mode: StructuredContentMode = "auto",
   ) -> None:
     """Initializes the McpToolset.
 
@@ -236,6 +238,13 @@ class McpToolset(BaseToolset):
         On MCP SDK 1.x it runs inside the session's receive loop, so it must
         not await requests on this toolset (e.g. ``get_tools()``); offload
         follow-up work with ``asyncio.create_task(...)``.
+      structured_content_mode: How each tool returns a result that has
+        ``structuredContent``, to avoid sending the model the same result
+        twice. ``"auto"`` (default) drops ``structuredContent`` when
+        ``content`` is a single text block that only repeats it, and otherwise
+        keeps the result as is. ``"content"`` always drops
+        ``structuredContent``, ``"structured"`` drops ``content`` when
+        ``structuredContent`` is present, and ``"both"`` keeps both.
     """
 
     super().__init__(tool_filter=tool_filter, tool_name_prefix=tool_name_prefix)
@@ -279,6 +288,7 @@ class McpToolset(BaseToolset):
     self._auth_credential = auth_credential
     self._require_confirmation = require_confirmation
     self._propagate_grounding_metadata = propagate_grounding_metadata
+    self._structured_content_mode = structured_content_mode
     # Store auth config as instance variable so ADK can populate
     # exchanged_auth_credential in-place before calling get_tools()
     self._auth_config: AuthConfig | None = (
@@ -553,6 +563,7 @@ class McpToolset(BaseToolset):
           if hasattr(self, "_progress_callback")
           else None,
           propagate_grounding_metadata=self._propagate_grounding_metadata,
+          structured_content_mode=self._structured_content_mode,
       )
 
       if self._is_tool_selected(mcp_tool, readonly_context):
@@ -697,6 +708,7 @@ class McpToolset(BaseToolset):
         auth_credential=mcp_toolset_config.auth_credential,
         credential_key=mcp_toolset_config.credential_key,
         use_mcp_resources=mcp_toolset_config.use_mcp_resources,
+        structured_content_mode=mcp_toolset_config.structured_content_mode,
     )
 
   def __getstate__(self) -> dict[str, Any]:
@@ -755,6 +767,8 @@ class McpToolsetConfig(BaseToolConfig):
   credential_key: str | None = None
 
   use_mcp_resources: bool = False
+
+  structured_content_mode: StructuredContentMode = "auto"
 
   @model_validator(mode="after")
   def _check_only_one_params_field(self) -> McpToolsetConfig:
