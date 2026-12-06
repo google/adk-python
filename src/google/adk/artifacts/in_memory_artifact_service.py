@@ -33,16 +33,6 @@ from .base_artifact_service import ensure_part
 logger = logging.getLogger("google_adk." + __name__)
 
 
-def _encode_segment(value: str) -> str:
-  """Escapes ``%`` and ``/`` so a scope identifier is one storage-key segment.
-
-  Identifiers may contain ``/`` by design, so joining them raw lets distinct
-  scopes share a key. Only ``%`` and ``/`` are escaped, so the key of an
-  identifier without either is unchanged.
-  """
-  return value.replace("%", "%25").replace("/", "%2F")
-
-
 @dataclasses.dataclass
 class _ArtifactEntry:
   """Represents a single version of an artifact stored in memory.
@@ -97,7 +87,9 @@ class InMemoryArtifactService(BaseArtifactService, BaseModel):
     """
     artifact_util.validate_path_segment(app_name, "app_name")
     artifact_util.validate_path_segment(user_id, "user_id")
-    scope = f"{_encode_segment(app_name)}/{_encode_segment(user_id)}"
+    app = artifact_util.encode_path_segment(app_name)
+    user = artifact_util.encode_path_segment(user_id)
+    scope = f"{app}/{user}"
     if self._file_has_user_namespace(filename):
       return f"{scope}/user/{filename}"
 
@@ -106,7 +98,8 @@ class InMemoryArtifactService(BaseArtifactService, BaseModel):
           "Session ID must be provided for session-scoped artifacts."
       )
     artifact_util.validate_path_segment(session_id, "session_id")
-    return f"{scope}/{_encode_segment(session_id)}/{filename}"
+    session = artifact_util.encode_path_segment(session_id)
+    return f"{scope}/{session}/{filename}"
 
   @override
   async def save_artifact(
@@ -250,10 +243,14 @@ class InMemoryArtifactService(BaseArtifactService, BaseModel):
     artifact_util.validate_path_segment(user_id, "user_id")
     if session_id is not None:
       artifact_util.validate_path_segment(session_id, "session_id")
-    scope = f"{_encode_segment(app_name)}/{_encode_segment(user_id)}"
+    app = artifact_util.encode_path_segment(app_name)
+    user = artifact_util.encode_path_segment(user_id)
+    scope = f"{app}/{user}"
     usernamespace_prefix = f"{scope}/user/"
     session_prefix = (
-        f"{scope}/{_encode_segment(session_id)}/" if session_id else None
+        f"{scope}/{artifact_util.encode_path_segment(session_id)}/"
+        if session_id
+        else None
     )
     filenames = []
     for path in self.artifacts:

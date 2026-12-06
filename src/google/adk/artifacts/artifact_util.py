@@ -316,3 +316,13 @@ def validate_path_segment(value: str, field_name: str) -> None:
       raise input_validation_error.InputValidationError(
           f"{field_name} {value!r} must not contain reserved path segments."
       )
+
+
+def encode_path_segment(value: str) -> str:
+  """Escapes ``%`` and ``/`` so a scope identifier is one storage-key segment.
+
+  Identifiers may contain ``/`` by design, so joining them raw lets distinct
+  scopes share a key. Only ``%`` and ``/`` are escaped, so the key of an
+  identifier without either is unchanged.
+  """
+  return value.replace("%", "%25").replace("/", "%2F")
