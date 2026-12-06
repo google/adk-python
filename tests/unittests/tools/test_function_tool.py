@@ -3300,3 +3300,133 @@ async def test_generator_tool_positional_only_defaults_runner():
       if p.function_response
   ]
   assert second_req_responses == [{"total": 2}]
+
+
+@dataclasses.dataclass
+class _DataclassPoint:
+  x: int
+  y: int
+
+
+@pydantic.dataclasses.dataclass
+class _PydanticDataclassPoint:
+  x: int
+  y: int
+
+
+class _ModelPoint(pydantic.BaseModel):
+  x: int
+  y: int
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("arg_validation", [False, True])
+async def test_run_async_converts_dataclass_arg_to_instance(
+    mock_tool_context, arg_validation
+):
+  """The declaration advertises the dataclass schema, so the model sends an
+  object back. The function must receive the dataclass, not a dict.
+  """
+
+  def tool_with_dataclasses(
+      plain: _DataclassPoint,
+      validated: _PydanticDataclassPoint,
+      optional: Optional[_DataclassPoint],
+      points: list[_DataclassPoint],
+  ):
+    return {
+        "plain": type(plain).__name__,
+        "validated": type(validated).__name__,
+        "optional": type(optional).__name__,
+        "points": [type(p).__name__ for p in points],
+        "sum": plain.x + plain.y + validated.x + optional.x,
+    }
+
+  tool = FunctionTool(tool_with_dataclasses)
+  with temporary_feature_override(
+      FeatureName.FUNCTION_TOOL_ARG_VALIDATION, arg_validation
+  ):
+    result = await tool.run_async(
+        args={
+            "plain": {"x": 1, "y": 2},
+            "validated": {"x": 3, "y": 4},
+            "optional": {"x": 5, "y": 6},
+            "points": [{"x": 7, "y": 8}],
+        },
+        tool_context=mock_tool_context,
+    )
+
+  assert result == {
+      "plain": "_DataclassPoint",
+      "validated": "_PydanticDataclassPoint",
+      "optional": "_DataclassPoint",
+      "points": ["_DataclassPoint"],
+      "sum": 1 + 2 + 3 + 5,
+  }
+
+
+@pytest.mark.asyncio
+async def test_run_async_keeps_dataclass_arg_instance(mock_tool_context):
+  """A dataclass instance that is already the declared type is passed as is."""
+  point = _DataclassPoint(x=1, y=2)
+
+  def tool_with_dataclass(p: _DataclassPoint):
+    return {"same": p is point}
+
+  tool = FunctionTool(tool_with_dataclass)
+  result = await tool.run_async(
+      args={"p": point}, tool_context=mock_tool_context
+  )
+  assert result == {"same": True}
+
+
+@pytest.mark.asyncio
+async def test_run_async_converts_model_arg_alongside_dataclass_arg(
+    mock_tool_context,
+):
+  """Control: the existing Pydantic model conversion is unchanged."""
+
+  def tool_with_model_and_dataclass(m: _ModelPoint, d: _DataclassPoint):
+    return {"m": type(m).__name__, "d": type(d).__name__}
+
+  tool = FunctionTool(tool_with_model_and_dataclass)
+  result = await tool.run_async(
+      args={"m": {"x": 1, "y": 2}, "d": {"x": 3, "y": 4}},
+      tool_context=mock_tool_context,
+  )
+  assert result == {"m": "_ModelPoint", "d": "_DataclassPoint"}
+
+
+@pytest.mark.asyncio
+async def test_dataclass_arg_runner_passes_instance_to_tool():
+  """A function call with an object arg reaches the tool as a dataclass."""
+  from google.adk.agents.llm_agent import Agent
+  from google.adk.models.llm_response import LlmResponse
+  from google.genai import types
+
+  from .. import testing_utils
+
+  def move(p: _DataclassPoint):
+    return {"type": type(p).__name__, "sum": p.x + p.y}
+
+  fc = types.Part.from_function_call(name="move", args={"p": {"x": 1, "y": 2}})
+  mock_model = testing_utils.MockModel.create([
+      LlmResponse(content=types.Content(role="model", parts=[fc])),
+      LlmResponse(
+          content=types.Content(
+              role="model", parts=[types.Part.from_text(text="Done.")]
+          )
+      ),
+  ])
+  agent = Agent(name="root_agent", model=mock_model, tools=[move])
+  runner = testing_utils.InMemoryRunner(agent)
+
+  await runner.run_async("move the point")
+
+  second_req_responses = [
+      p.function_response.response
+      for c in mock_model.requests[1].contents
+      for p in c.parts or []
+      if p.function_response
+  ]
+  assert second_req_responses == [{"type": "_DataclassPoint", "sum": 3}]
