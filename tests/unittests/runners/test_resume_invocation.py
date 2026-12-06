@@ -913,3 +913,59 @@ async def test_nested_parallel_completes_once_paused_children_answered(
   assert _texts(events)[-1] == "after done"
   assert after.model.response_index == 0
   assert _root_ended(events)
+
+
+@pytest.mark.parametrize("workflow_agent_cls", [SequentialAgent, LoopAgent])
+@pytest.mark.asyncio
+async def test_answering_one_of_two_long_running_calls_keeps_workflow_paused(
+    workflow_agent_cls,
+):
+  """A sub-agent still waiting on a call keeps its workflow paused."""
+  first_agent = LlmAgent(
+      name="first_agent",
+      model=testing_utils.MockModel.create(
+          responses=[
+              [
+                  Part.from_function_call(name="test_tool", args={}),
+                  Part.from_function_call(name="test_tool", args={}),
+              ],
+              "first agent done",
+          ]
+      ),
+      tools=[LongRunningFunctionTool(func=test_tool)],
+  )
+  next_agent = LlmAgent(
+      name="next_agent",
+      model=testing_utils.MockModel.create(responses=["next agent done"]),
+  )
+  kwargs = {"max_iterations": 1} if workflow_agent_cls is LoopAgent else {}
+  runner = testing_utils.InMemoryRunner(
+      app=App(
+          name="test_app",
+          root_agent=workflow_agent_cls(
+              name="root_agent",
+              sub_agents=[first_agent, next_agent],
+              **kwargs,
+          ),
+          resumability_config=ResumabilityConfig(is_resumable=True),
+      )
+  )
+  _, (first_call_id, second_call_id) = await _pause_child(runner, num_calls=2)
+
+  # The second call is still unanswered, so nothing may run yet.
+  assert not await runner.run_async(
+      new_message=_function_response(first_call_id)
+  )
+
+  events = await runner.run_async(
+      new_message=_function_response(second_call_id)
+  )
+  assert [
+      (event.author, part.text)
+      for event in events
+      if event.content and event.content.parts
+      for part in event.content.parts
+      if part.text
+  ] == [("first_agent", "first agent done"), ("next_agent", "next agent done")]
+  assert events[-1].author == "root_agent"
+  assert events[-1].actions.end_of_agent
