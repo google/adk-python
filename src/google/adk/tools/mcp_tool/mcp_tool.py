@@ -17,10 +17,13 @@ from __future__ import annotations
 import base64
 from collections.abc import Awaitable
 import inspect
+import json
 import logging
 from typing import Any
 from typing import Callable
 from typing import cast
+from typing import get_args
+from typing import Literal
 from typing import Protocol
 from typing import runtime_checkable
 from typing import TYPE_CHECKING
@@ -173,6 +176,93 @@ def _dump_mcp_model(model: Any) -> dict[str, Any]:
     return unaliased
   aliased = model.model_dump(exclude_none=True, mode="json", by_alias=True)
   return cast(dict[str, Any], _restore_meta_keys(aliased))
+
+
+StructuredContentMode = Literal["auto", "content", "structured", "both"]
+"""Which representation of a tool result with ``structuredContent`` is kept.
+
+- ``"auto"``: when ``content`` is a single text block that is only a copy of
+  ``structuredContent``, keep ``content`` and drop ``structuredContent``.
+  Otherwise keep the result as is.
+- ``"content"``: always drop ``structuredContent``.
+- ``"structured"``: drop ``content`` when ``structuredContent`` is present.
+- ``"both"``: keep both, as ADK did before this option existed.
+"""
+
+_STRUCTURED_CONTENT_MODES: frozenset[str] = frozenset(
+    get_args(StructuredContentMode)
+)
+
+
+def _check_structured_content_mode(mode: str) -> None:
+  """Raises ValueError if ``mode`` is not a ``StructuredContentMode``."""
+  if mode not in _STRUCTURED_CONTENT_MODES:
+    raise ValueError(
+        f"Unknown structured_content_mode {mode!r}."
+        f" Expected one of {sorted(_STRUCTURED_CONTENT_MODES)}."
+    )
+
+
+def _is_copy_of_structured_content(text: str, structured: Any) -> bool:
+  """Returns whether a text block only repeats ``structuredContent``.
+
+  The MCP spec asks servers that return ``structuredContent`` to also return
+  it serialized as JSON in a text block. The MCP Python SDK also wraps a
+  non-object return value as ``{"result": value}`` and puts the value itself
+  in the text block, so a ``-> str`` tool returning ``"hi"`` sends ``"hi"``
+  and ``{"result": "hi"}``.
+
+  Args:
+    text: The text of the result's only content block.
+    structured: The result's ``structuredContent``.
+
+  Returns:
+    True if the text carries nothing that ``structuredContent`` does not.
+  """
+  try:
+    parsed = json.loads(text)
+  except ValueError:
+    parsed = _UNSET
+  if parsed is not _UNSET and parsed == structured:
+    return True
+  if isinstance(structured, dict) and structured.keys() == {"result"}:
+    value = structured["result"]
+    return text == value or (parsed is not _UNSET and parsed == value)
+  return False
+
+
+def _apply_structured_content_mode(
+    result: dict[str, Any], mode: StructuredContentMode
+) -> dict[str, Any]:
+  """Drops the representation of a tool result that ``mode`` does not keep.
+
+  Args:
+    result: The dumped ``CallToolResult``. Modified in place.
+    mode: The toolset's ``structured_content_mode``.
+
+  Returns:
+    ``result``.
+  """
+  if mode == "both" or "structuredContent" not in result:
+    return result
+  if mode == "content":
+    del result["structuredContent"]
+  elif mode == "structured":
+    result.pop("content", None)
+  else:
+    content = result.get("content")
+    if (
+        isinstance(content, list)
+        and len(content) == 1
+        and isinstance(content[0], dict)
+        and content[0].get("type") == "text"
+        and isinstance(content[0].get("text"), str)
+        and _is_copy_of_structured_content(
+            content[0]["text"], result["structuredContent"]
+        )
+    ):
+      del result["structuredContent"]
+  return result
 
 
 def _read_field(model: Any, *names: str) -> Any:
@@ -341,6 +431,7 @@ class McpTool(BaseAuthenticatedTool):
       ) = None,
       progress_callback: ProgressFnT | ProgressCallbackFactory | None = None,
       propagate_grounding_metadata: bool = False,
+      structured_content_mode: StructuredContentMode = "auto",
   ) -> None:
     """Initializes an McpTool.
 
@@ -371,16 +462,23 @@ class McpTool(BaseAuthenticatedTool):
           ``meta.adk_grounding_metadata`` from the MCP result into
           ``temp:_adk_grounding_metadata`` so the flow can attach it to
           ``LlmResponse``. Default False.
+        structured_content_mode: How a result that has ``structuredContent`` is
+          returned. ``"auto"`` (default) drops ``structuredContent`` when
+          ``content`` is a single text block that only repeats it, and
+          otherwise keeps the result as is. ``"content"`` always drops
+          ``structuredContent``, ``"structured"`` drops ``content`` when
+          ``structuredContent`` is present, and ``"both"`` keeps both.
 
     Raises:
         ValueError: If the MCP tool name collides with a reserved ADK tool
-          name.
+          name, or ``structured_content_mode`` is not a known mode.
     """
     if mcp_tool.name in _RESERVED_TOOL_NAMES:
       raise ValueError(
           f"MCP tool name '{mcp_tool.name}' collides with a reserved ADK tool"
           " name."
       )
+    _check_structured_content_mode(structured_content_mode)
 
     super().__init__(
         name=mcp_tool.name,
@@ -398,6 +496,7 @@ class McpTool(BaseAuthenticatedTool):
     self._header_provider = header_provider
     self._progress_callback = progress_callback
     self.propagate_grounding_metadata = propagate_grounding_metadata
+    self.structured_content_mode = structured_content_mode
 
   @override
   def _get_declaration(self) -> FunctionDeclaration:
@@ -758,6 +857,8 @@ class McpTool(BaseAuthenticatedTool):
     # could only be a server extra.
     if IS_MCP_SDK_V2:
       result.pop("resultType", None)
+
+    _apply_structured_content_mode(result, self.structured_content_mode)
 
     # Push UI widget to the event actions if the tool supports it. Dump the
     # tool: `payload` is a plain dict, so a model left in it gets serialized by
