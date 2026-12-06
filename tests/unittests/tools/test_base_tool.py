@@ -12,6 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import dataclasses
+from pathlib import Path
 from typing import Any
 from typing import Callable
 from typing import Optional
@@ -311,3 +313,73 @@ def test_behavior_defaults_to_none():
 
   t = SimpleTool(name='test', description='desc')
   assert t.behavior is None
+
+
+def test_from_config_parses_path_argument():
+  """A ``pathlib.Path`` arg is built from the config value, not skipped."""
+  from google.adk.tools.tool_configs import ToolArgsConfig
+
+  class PathTool(BaseTool):
+
+    def __init__(self, workspace: Path):
+      super().__init__(name='path_tool', description='desc')
+      self.workspace = workspace
+
+    async def run_async(self, **kwargs):
+      pass
+
+  config = ToolArgsConfig(workspace='/tmp/workspace')
+  tool = PathTool.from_config(config, '')
+
+  assert tool.workspace == Path('/tmp/workspace')
+
+
+@dataclasses.dataclass(frozen=True)
+class _DataclassPolicy:
+  allowed_prefixes: tuple[str, ...] = ('*',)
+  timeout_seconds: Optional[int] = 30
+  workspace: Optional[Path] = None
+
+
+def test_from_config_parses_dataclass_argument():
+  """A plain ``@dataclass`` arg is built and its fields are coerced."""
+  from google.adk.tools.tool_configs import ToolArgsConfig
+
+  class DataclassTool(BaseTool):
+
+    def __init__(self, policy: Optional[_DataclassPolicy] = None):
+      super().__init__(name='dataclass_tool', description='desc')
+      self.policy = policy
+
+    async def run_async(self, **kwargs):
+      pass
+
+  config = ToolArgsConfig(
+      policy={
+          'allowed_prefixes': ['ls', 'cat'],
+          'timeout_seconds': 5,
+          'workspace': '/tmp/workspace',
+      }
+  )
+  tool = DataclassTool.from_config(config, '')
+
+  assert tool.policy == _DataclassPolicy(
+      allowed_prefixes=('ls', 'cat'),
+      timeout_seconds=5,
+      workspace=Path('/tmp/workspace'),
+  )
+
+
+def test_from_config_parses_bash_tool_policy(tmp_path):
+  """ExecuteBashTool.from_config keeps the configured command allowlist."""
+  from google.adk.tools.bash_tool import ExecuteBashTool
+  from google.adk.tools.tool_configs import ToolArgsConfig
+
+  config = ToolArgsConfig(
+      workspace=str(tmp_path),
+      policy={'allowed_command_prefixes': ['ls', 'cat']},
+  )
+  tool = ExecuteBashTool.from_config(config, str(tmp_path / 'agent.yaml'))
+
+  assert tool._policy.allowed_command_prefixes == ('ls', 'cat')
+  assert tool._workspace == tmp_path
