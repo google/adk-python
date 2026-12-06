@@ -31,6 +31,7 @@ from google.adk.workflow.utils._retry_utils import _has_own_retry_config
 from google.adk.workflow.utils._retry_utils import _node_retry_config
 from google.adk.workflow.utils._retry_utils import _should_retry_node
 from google.adk.workflow.utils._retry_utils import _with_retry_config
+from pydantic import ValidationError
 import pytest
 
 
@@ -242,6 +243,51 @@ class TestShouldRetryNode:
     assert (
         _should_retry_node(error, config, NodeState(attempt_count=1)) is False
     )
+
+  @pytest.mark.parametrize(
+      "collection",
+      [
+          {ValueError, "TimeoutError"},
+          frozenset({ValueError, TimeoutError}),
+      ],
+      ids=["set", "frozenset"],
+  )
+  def test_accepts_set_and_frozenset_exceptions(self, collection) -> None:
+    """Sets and frozensets of exception classes/names remain valid."""
+    config = RetryConfig(exceptions=collection)
+
+    assert set(config.exceptions or []) == {"ValueError", "TimeoutError"}
+    assert (
+        _should_retry_node(TimeoutError(), config, NodeState(attempt_count=1))
+        is True
+    )
+    assert (
+        _should_retry_node(KeyError(), config, NodeState(attempt_count=1))
+        is False
+    )
+
+  @pytest.mark.parametrize(
+      "invalid_exceptions",
+      [
+          "ValueError",
+          b"ValueError",
+          ValueError,
+          123,
+          {"ValueError": True},
+      ],
+      ids=["str", "bytes", "single_class", "int", "dict"],
+  )
+  def test_non_sequence_or_string_exceptions_raises_validation_error(
+      self, invalid_exceptions
+  ) -> None:
+    """Bare strings or non-collection values must be rejected during validation.
+
+    Without an explicit guard, a bare string like ``"ValueError"`` is iterated
+    character-by-character into ``['V', 'a', ...]`` and silently never matches,
+    while non-iterable values like a bare exception class raise a raw TypeError.
+    """
+    with pytest.raises(ValidationError, match="must be a sequence or set"):
+      RetryConfig(exceptions=invalid_exceptions)
 
 
 class TestDelegatesItemRetry:
