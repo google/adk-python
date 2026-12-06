@@ -853,6 +853,35 @@ async def test_history_ending_with_a_model_turn_waits_for_input():
   assert not reasoner.requests
 
 
+@pytest.mark.asyncio
+async def test_carrier_only_history_turn_is_not_a_model_turn():
+  """A turn holding only an OpenRouter reasoning carrier does not end the turn.
+
+  `LiteLlm` adds the textless carrier when the reasoning had no text. Read as
+  the model's answer it would leave the user's question unanswered; it holds
+  no text and no call, so it is left out and the question is answered.
+  """
+  envelope = (
+      b'{"adk_reasoning_details":'
+      b'[{"type":"reasoning.encrypted","data":"YWJj"}]}'
+  )
+  carrier_turn = types.Content(
+      role='model',
+      parts=[types.Part(text='', thought=True, thought_signature=envelope)],
+  )
+  stt, tts = FakeStt(), FakeTts()
+  reasoner = ScriptedReasoner(turns=[[_model_text(_ANSWER)]])
+  connection = CascadeLiveConnection(LlmRequest(), reasoner, stt, tts)
+
+  await connection.send_history([_user(_UTTERANCE), carrier_turn])
+  responses = await _drain_turn(connection)
+  await connection.close()
+
+  assert _replayed(reasoner.requests[0]) == [f'user:{_UTTERANCE}']
+  assert tts.synthesized == [_ANSWER]
+  assert responses[-1].turn_complete
+
+
 def _has_media(contents: list[types.Content]) -> bool:
   """Whether any part carries audio or a file reference."""
   for content in contents:

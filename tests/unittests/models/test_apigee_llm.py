@@ -1278,6 +1278,42 @@ def test_construct_payload_with_refusal(
   assert messages == [expected_message]
 
 
+def test_construct_payload_leaves_out_a_carrier_only_turn() -> None:
+  """A turn holding only an OpenRouter reasoning carrier sends no message.
+
+  `LiteLlm` adds the textless carrier when the reasoning had no text. Built
+  into a message it would be an assistant entry with neither content nor
+  tool calls, which the endpoint rejects. A carrier next to real content
+  stays in a message that carries that content.
+  """
+  envelope = (
+      b'{"adk_reasoning_details":'
+      b'[{"type":"reasoning.encrypted","data":"YWJj"}]}'
+  )
+  carrier = types.Part(text='', thought=True, thought_signature=envelope)
+  req = LlmRequest(
+      model='apigee/openai/gpt-4o',
+      contents=[
+          types.Content(
+              role='user', parts=[types.Part(text='What is the weather?')]
+          ),
+          types.Content(role='model', parts=[carrier]),
+          types.Content(
+              role='model', parts=[carrier, types.Part(text='Sunny.')]
+          ),
+          types.Content(role='model', parts=[carrier, carrier]),
+      ],
+  )
+  client = CompletionsHTTPClient(base_url='http://test')
+
+  payload = client._construct_payload(req, stream=False)
+
+  assert payload['messages'] == [
+      {'role': 'user', 'content': 'What is the weather?'},
+      {'role': 'assistant', 'content': 'Sunny.'},
+  ]
+
+
 def test_construct_payload_rejects_non_genai_tools() -> None:
   def unsupported_tool() -> None:
     pass

@@ -96,8 +96,10 @@ def strip_reasoning_details_envelopes(
   Returns:
     The same list object when no part carries an envelope; otherwise a new
     list in which only the affected parts are copied with the envelope
-    cleared. A thought part that held nothing but the envelope is left out.
-    The caller's contents are never modified.
+    cleared. A thought part that held nothing but the envelope is left out,
+    and so is a turn left without any part: providers reject an empty model
+    turn, and a Live connection reads the last turn's role to decide whether
+    the turn is complete. The caller's contents are never modified.
   """
   if not contents:
     return contents
@@ -134,5 +136,42 @@ def strip_reasoning_details_envelopes(
           new_parts.append(cleared)
         continue
       new_parts.append(cleared)
-    stripped.append(content.model_copy(update={"parts": new_parts}))
+    if new_parts:
+      stripped.append(content.model_copy(update={"parts": new_parts}))
   return stripped
+
+
+def drop_reasoning_details_carrier_turns(
+    contents: list[types.Content],
+) -> list[types.Content]:
+  """Leaves out the turns that hold nothing but reasoning_details carriers.
+
+  A carrier-only turn carries no text and no function call, so a request
+  built from it has an assistant message with no content. Dropping the whole
+  turn restores the request shape the session had before the carrier was
+  stored. Turns with any other part, carriers included, are kept untouched.
+
+  Args:
+    contents: The stored contents about to be sent or replayed.
+
+  Returns:
+    The same list object when no turn is carrier-only; otherwise a new list
+    without those turns. The caller's contents are never modified.
+  """
+  kept = [
+      content
+      for content in contents
+      if content.role != "model" or not _is_carrier_only(content)
+  ]
+  return contents if len(kept) == len(contents) else kept
+
+
+def _is_carrier_only(content: types.Content) -> bool:
+  """Returns True when every part of the turn is a textless carrier."""
+  parts = content.parts or []
+  return bool(parts) and all(
+      part.thought
+      and not part.text
+      and is_reasoning_details_envelope(part.thought_signature)
+      for part in parts
+  )

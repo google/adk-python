@@ -1247,42 +1247,88 @@ def _extract_replayable_reasoning_details(
   return details or None
 
 
-def _drop_repeated_reasoning_details(
-    new_parts: list[types.Part],
-    streamed_parts: list[types.Part],
-) -> list[types.Part]:
-  """Clears envelopes a stream already delivered, and drops empty carriers.
+class _StreamedReasoningDetails:
+  """Folds the reasoning_details arrays delivered across one streamed response.
 
-  A client may repeat the reasoning_details array on several deltas of one
-  response. Replaying a repeated array would send the provider duplicate
-  entries, so only the first delivery is kept.
+  A client can deliver the array inside the stream deltas. The array then
+  arrives split: one entry's text comes in several deltas that share the
+  entry's `index`, and only a later delta carries the entry's signature. The
+  next request needs the entry as the model produced it, so entries sharing
+  an `index` are joined into one slot (text in arrival order, the other
+  fields from the delta that carries them). An array delivered a second time
+  unchanged, and an entry without an `index`, adds one entry at most. Only
+  the arrays actually delivered are looked at, so a stream of plain
+  reasoning text costs one check per part.
+  """
+
+  def __init__(self) -> None:
+    self._slots: list[dict[str, Any]] = []
+    self._slot_of_index: dict[int, int] = {}
+    self._seen_arrays: set[str] = set()
+    self._seen_complete: set[str] = set()
+    self.model: str | None = None
+
+  def fold(self, details: list[dict[str, Any]], model: str | None) -> None:
+    """Adds one delivered array to the folded entries."""
+    if model and not self.model:
+      self.model = model
+    array_key = json.dumps(details, sort_keys=True, default=str)
+    if array_key in self._seen_arrays:
+      return
+    self._seen_arrays.add(array_key)
+    for entry in details:
+      index = entry.get("index")
+      if isinstance(index, int) and not isinstance(index, bool):
+        slot_index = self._slot_of_index.get(index)
+        if slot_index is None:
+          self._slot_of_index[index] = len(self._slots)
+          self._slots.append(dict(entry))
+          continue
+        slot = self._slots[slot_index]
+        text = entry.get("text")
+        if isinstance(text, str):
+          slot["text"] = (slot.get("text") or "") + text
+        for key, value in entry.items():
+          if key != "text" and slot.get(key) is None and value is not None:
+            slot[key] = value
+        continue
+      key = json.dumps(entry, sort_keys=True, default=str)
+      if key not in self._seen_complete:
+        self._seen_complete.add(key)
+        self._slots.append(dict(entry))
+
+  def entries(self) -> list[dict[str, Any]] | None:
+    """Returns the folded entries, or None when none was delivered."""
+    return self._slots or None
+
+
+def _take_streamed_reasoning_parts(
+    new_parts: list[types.Part], folded: _StreamedReasoningDetails
+) -> list[types.Part]:
+  """Keeps a delta's reasoning parts and files its envelopes away for folding.
+
+  Every envelope of the delta is folded into `folded`; the final response
+  carries the folded array once, so no envelope stays on a streamed part.
 
   Args:
-    new_parts: The thought parts of the delta just received.
-    streamed_parts: The thought parts already received in this response.
+      new_parts: The thought parts of the delta just received.
+      folded: The folding state of this response.
 
   Returns:
-    The new parts with a repeated envelope cleared. A textless carrier left
-    without its envelope is left out.
+      The new parts without their envelopes. A part left without text is
+      left out.
   """
-  delivered = [
-      decoded
-      for decoded in (
-          _decode_reasoning_details_envelope(part.thought_signature)
-          for part in streamed_parts
-      )
-      if decoded
-  ]
-  if not delivered:
-    return new_parts
   kept: list[types.Part] = []
   for part in new_parts:
     decoded = _decode_reasoning_details_envelope(part.thought_signature)
-    if decoded and any(decoded == seen for seen in delivered):
-      part = part.model_copy(update={"thought_signature": None})
-      if not part.text:
-        continue
-    kept.append(part)
+    if not decoded:
+      kept.append(part)
+      continue
+    folded.fold(
+        decoded, _decode_reasoning_envelope_model(part.thought_signature)
+    )
+    if part.text:
+      kept.append(part.model_copy(update={"thought_signature": None}))
   return kept
 
 
@@ -5380,6 +5426,9 @@ class LiteLlm(BaseLlm):
       text_tracker = _StreamTextTracker()
       saw_structured_tool_calls = False
       reasoning_parts: list[types.Part] = []
+      # reasoning_details arrays delivered inside the deltas, folded as they
+      # arrive so the final response carries each entry once.
+      folded_details_state = _StreamedReasoningDetails()
       # Track function calls by index
       function_calls: dict[int, dict[str, Any]] = (
           {}
@@ -5402,9 +5451,20 @@ class LiteLlm(BaseLlm):
       def _finalized_thought_parts(
           *, has_tool_calls: bool
       ) -> list[types.Part] | None:
-        if not reasoning_parts:
-          return None
         thought_parts = _aggregate_streaming_thought_parts(reasoning_parts)
+        # The envelopes delivered across the deltas were folded away as they
+        # arrived; the final response carries the folded array once, on the
+        # same carrier a non-streamed response uses.
+        folded_details = folded_details_state.entries()
+        if folded_details:
+          thought_parts = [
+              *thought_parts,
+              *_attach_reasoning_details_envelope(
+                  [], folded_details, model=folded_details_state.model
+              ),
+          ]
+        if not thought_parts:
+          return None
         if include_thoughts is False:
           # Anthropic rejects a tool_use turn replayed without its signed
           # thinking, so only tool-call turns keep it.
@@ -5537,12 +5597,14 @@ class LiteLlm(BaseLlm):
         return llm_response
 
       def _reset_stream_buffers() -> None:
-        nonlocal reasoning_parts, last_finish_reason, saw_structured_tool_calls
+        nonlocal reasoning_parts, folded_details_state, last_finish_reason
+        nonlocal saw_structured_tool_calls
         text_parts.clear()
         raw_text_parts.clear()
         text_tracker.reset()
         saw_structured_tool_calls = False
         reasoning_parts = []
+        folded_details_state = _StreamedReasoningDetails()
         function_calls.clear()
         pending_signatures.clear()
         tool_call_trackers.clear()
@@ -5729,8 +5791,8 @@ class LiteLlm(BaseLlm):
             )
           elif isinstance(chunk, ReasoningChunk):
             if chunk.parts:
-              new_reasoning_parts = _drop_repeated_reasoning_details(
-                  list(chunk.parts), reasoning_parts
+              new_reasoning_parts = _take_streamed_reasoning_parts(
+                  list(chunk.parts), folded_details_state
               )
               reasoning_parts.extend(new_reasoning_parts)
               if include_thoughts is not False and new_reasoning_parts:

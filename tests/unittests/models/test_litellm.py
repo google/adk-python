@@ -71,6 +71,8 @@ from google.adk.models.lite_llm import _redirect_litellm_loggers_to_stdout
 from google.adk.models.lite_llm import _safe_json_serialize
 from google.adk.models.lite_llm import _schema_to_dict
 from google.adk.models.lite_llm import _split_message_content_and_tool_calls
+from google.adk.models.lite_llm import _StreamedReasoningDetails
+from google.adk.models.lite_llm import _take_streamed_reasoning_parts
 from google.adk.models.lite_llm import _THOUGHT_SIGNATURE_SEPARATOR
 from google.adk.models.lite_llm import _to_litellm_response_format
 from google.adk.models.lite_llm import _to_litellm_role
@@ -15639,6 +15641,191 @@ async def test_generate_content_async_stream_keeps_repeated_reasoning_details_on
       _decode_reasoning_details_envelope(carriers[0].thought_signature)
       == _OPENROUTER_REASONING_DETAILS
   )
+
+
+@pytest.mark.asyncio
+async def test_generate_content_async_stream_rejoins_a_split_reasoning_entry():
+  # A client can deliver one signed entry across several deltas that share
+  # the entry's index, the signature coming only with a later delta. The
+  # follow-up request must carry the entry as the model produced it, next to
+  # a complete entry delivered whole, not the fragments.
+  reported = "openai/gpt-5"
+  encrypted = _OPENROUTER_REASONING_DETAILS[1]
+  first_delta = {
+      "type": "reasoning.text",
+      "text": "Let me",
+      "id": "reasoning-text-1",
+      "format": "anthropic-claude-v1",
+      "index": 0,
+  }
+  second_delta = {
+      "type": "reasoning.text",
+      "text": " think about this step by step.",
+      "index": 0,
+  }
+  signed_delta = {
+      "type": "reasoning.text",
+      "text": "",
+      "signature": "sig-abc123",
+      "index": 0,
+  }
+  tool_call = ChatCompletionDeltaToolCall(
+      type="function",
+      id="call_1",
+      function=Function(name="get_weather", arguments='{"city": "Zurich"}'),
+      index=0,
+  )
+  stream_chunks = [
+      ModelResponseStream(
+          model=reported,
+          choices=[
+              StreamingChoices(
+                  finish_reason=None,
+                  delta=Delta(
+                      role="assistant",
+                      reasoning_content="Let me",
+                      provider_specific_fields={
+                          "reasoning_details": [first_delta]
+                      },
+                  ),
+              )
+          ],
+      ),
+      ModelResponseStream(
+          model=reported,
+          choices=[
+              StreamingChoices(
+                  finish_reason=None,
+                  delta=Delta(
+                      role="assistant",
+                      reasoning_content=" think about this step by step.",
+                      provider_specific_fields={
+                          "reasoning_details": [
+                              second_delta,
+                              encrypted,
+                              encrypted,
+                          ]
+                      },
+                  ),
+              )
+          ],
+      ),
+      ModelResponseStream(
+          model=reported,
+          choices=[
+              StreamingChoices(
+                  finish_reason="tool_calls",
+                  delta=Delta(
+                      role="assistant",
+                      provider_specific_fields={
+                          "reasoning_details": [signed_delta]
+                      },
+                      tool_calls=[tool_call],
+                  ),
+              )
+          ],
+      ),
+  ]
+  second_response = ModelResponse(
+      id="resp-2",
+      choices=[
+          Choices(
+              finish_reason="stop",
+              message={"role": "assistant", "content": "It is sunny."},
+          )
+      ],
+  )
+  completion = Mock(
+      side_effect=[
+          iter(stream_chunks),
+          iter([
+              ModelResponseStream(
+                  model=reported,
+                  choices=[
+                      StreamingChoices(
+                          finish_reason="stop",
+                          delta=Delta(role="assistant", content="It is sunny."),
+                      )
+                  ],
+              )
+          ]),
+      ]
+  )
+  model = LiteLlm(
+      model="openrouter/openai/gpt-5",
+      llm_client=MockLLMClient(Mock(), completion),
+  )
+
+  first_request = LlmRequest(
+      contents=LLM_REQUEST_WITH_FUNCTION_DECLARATION.contents,
+      config=copy.deepcopy(LLM_REQUEST_WITH_FUNCTION_DECLARATION.config),
+  )
+  first_llm_response = None
+  async for response in model.generate_content_async(
+      first_request, stream=True
+  ):
+    if not response.partial:
+      first_llm_response = response
+  follow_up_request = LlmRequest(
+      contents=[
+          *first_request.contents,
+          first_llm_response.content,
+          types.Content(
+              role="user",
+              parts=[
+                  types.Part(
+                      function_response=types.FunctionResponse(
+                          id="call_1",
+                          name="get_weather",
+                          response={"result": "sunny"},
+                      )
+                  )
+              ],
+          ),
+      ],
+      config=first_request.config,
+  )
+  async for _ in model.generate_content_async(follow_up_request, stream=True):
+    pass
+
+  assistant = [
+      m
+      for m in completion.call_args_list[1].kwargs["messages"]
+      if m.get("role") == "assistant"
+  ][0]
+  assert assistant["reasoning_details"] == [
+      {**_OPENROUTER_REASONING_DETAILS[0]},
+      encrypted,
+  ]
+  assert assistant["tool_calls"][0]["id"] == "call_1"
+
+
+def test_streamed_plain_reasoning_parts_are_decoded_once_each():
+  # A stream of plain reasoning text has no array to fold. Each delta is
+  # looked at once; the earlier deltas are not decoded again on every new one.
+  import google.adk.models.lite_llm as lite_llm_module
+
+  folded = _StreamedReasoningDetails()
+  plain_parts = [
+      types.Part(text=f"step {i}", thought=True) for i in range(2000)
+  ]
+  decode_calls = []
+  real_decode = _decode_reasoning_details_envelope
+
+  def counting_decode(value):
+    decode_calls.append(value)
+    return real_decode(value)
+
+  with patch.object(
+      lite_llm_module, "_decode_reasoning_details_envelope", counting_decode
+  ):
+    kept = []
+    for part in plain_parts:
+      kept.extend(_take_streamed_reasoning_parts([part], folded))
+
+  assert len(decode_calls) == len(plain_parts)
+  assert kept == plain_parts
+  assert folded.entries() is None
 
 
 def test_append_fallback_user_content_skips_transient_content():

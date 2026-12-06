@@ -4292,6 +4292,63 @@ async def test_generate_content_via_interactions_drops_reasoning_details_envelop
   assert model_turn.parts[1].thought_signature == envelope
 
 
+@pytest.mark.asyncio
+async def test_chained_turn_carries_the_signature_before_a_carrier_only_turn():
+  """A carrier-only turn is not the model turn a chained turn reads.
+
+  `LiteLlm` adds a textless carrier turn when the reasoning had no text.
+  Between the signed model turn and the user input it would be the turn the
+  chained window reads for Gemini's signature, and that signature would be
+  left out. The carrier turn carries nothing to send, so it is left out and
+  the real signature still travels.
+  """
+  envelope = (
+      b'{"adk_reasoning_details":'
+      b'[{"type":"reasoning.encrypted","data":"YWJj"}]}'
+  )
+  signed_turn = types.Content(
+      role='model',
+      parts=[
+          types.Part(thought=True, thought_signature=b'gemini-signature'),
+          types.Part.from_text(text='Answer'),
+      ],
+  )
+  carrier_turn = types.Content(
+      role='model',
+      parts=[types.Part(text='', thought=True, thought_signature=envelope)],
+  )
+  llm_request = LlmRequest(
+      model='gemini-2.5-flash',
+      contents=[
+          signed_turn,
+          carrier_turn,
+          types.Content(role='user', parts=[types.Part(text='Next question')]),
+      ],
+      config=types.GenerateContentConfig(),
+      previous_interaction_id='interaction-1',
+  )
+  api_client = _FakeApiClient(interaction=_build_non_streaming_interaction())
+
+  await _drain(
+      interactions_utils.generate_content_via_interactions(
+          api_client, llm_request, stream=False
+      )
+  )
+
+  gemini_signature = base64.b64encode(b'gemini-signature').decode('utf-8')
+  steps = typing.cast(
+      'list[dict[str, object]]', api_client.create_calls[0]['input']
+  )
+  assert steps == [
+      {'type': 'thought', 'signature': gemini_signature},
+      {
+          'type': 'user_input',
+          'content': [{'type': 'text', 'text': 'Next question'}],
+      },
+  ]
+  assert carrier_turn.parts[0].thought_signature == envelope
+
+
 class TestServiceTier:
   """Tests for forwarding a serving tier on the interactions create call.
 

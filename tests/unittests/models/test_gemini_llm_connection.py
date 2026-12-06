@@ -173,6 +173,38 @@ async def test_send_history_filters_out_adk_live_artifact_parts(
 
 
 @pytest.mark.asyncio
+async def test_send_history_leaves_out_a_carrier_only_turn(
+    gemini_connection, mock_gemini_session
+):
+  """A turn holding only an OpenRouter reasoning carrier is not replayed.
+
+  `LiteLlm` adds the textless carrier when the reasoning had no text. As the
+  last turn it would be sent as an empty model turn that leaves the
+  connection waiting for a response it never triggers. The turn before it
+  decides whether the turn is complete, as before the carrier existed.
+  """
+  envelope = (
+      b'{"adk_reasoning_details":'
+      b'[{"type":"reasoning.encrypted","data":"YWJj"}]}'
+  )
+  carrier_turn = types.Content(
+      role='model',
+      parts=[types.Part(text='', thought=True, thought_signature=envelope)],
+  )
+  history = [
+      types.Content(role='user', parts=[types.Part.from_text(text='Hello')]),
+      carrier_turn,
+  ]
+
+  await gemini_connection.send_history(history)
+
+  mock_gemini_session.send_client_content.assert_called_once_with(
+      turns=[history[0]], turn_complete=True
+  )
+  assert carrier_turn.parts[0].thought_signature == envelope
+
+
+@pytest.mark.asyncio
 async def test_send_history_drops_reasoning_details_envelopes(
     gemini_connection, mock_gemini_session
 ):

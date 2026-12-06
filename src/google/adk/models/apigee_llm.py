@@ -48,6 +48,7 @@ from ..utils._google_client_headers import merge_tracking_headers
 from ..utils._schema_utils import lowercase_schema_types
 from ..utils._schema_utils import schema_to_json_schema
 from ..utils.env_utils import is_enterprise_mode_enabled
+from ._reasoning_details_envelope import drop_reasoning_details_carrier_turns
 from .google_llm import _GEMINI_API_VERSION
 from .google_llm import Gemini
 from .llm_response import LlmResponse
@@ -779,7 +780,11 @@ class CompletionsHTTPClient:
             'content': system_content,
         })
 
-    for content in llm_request.contents:
+    # A turn that holds nothing but an OpenRouter reasoning_details carrier
+    # would become an assistant message with neither content nor tool calls,
+    # which the endpoint rejects. It carries nothing to send, so it is left
+    # out; the carrier itself is not read below.
+    for content in drop_reasoning_details_carrier_turns(llm_request.contents):
       messages += self._content_to_messages(content)
 
     payload = {

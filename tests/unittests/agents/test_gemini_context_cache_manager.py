@@ -607,6 +607,73 @@ class TestGeminiContextCacheManager:
     # produced it.
     assert first_model.parts[0].thought_signature is not None
 
+  async def test_cached_prefix_leaves_out_a_carrier_only_turn(self):
+    """A carrier-only turn is not cached and stays out of the request prefix.
+
+    `LiteLlm` adds a textless carrier turn when the reasoning had no text.
+    Cached as the last turn of the prefix it would be an empty model turn.
+    The cache is counted on the session's own contents, so the request sent
+    with it leaves the same turn out and its first turns still match the
+    cache.
+    """
+    envelope = (
+        b'{"adk_reasoning_details":'
+        b'[{"type":"reasoning.encrypted","data":"YWJj"}]}'
+    )
+    first_user = types.Content(
+        role="user", parts=[types.Part(text="First question")]
+    )
+    first_model = types.Content(
+        role="model", parts=[types.Part(text="First answer")]
+    )
+    carrier_turn = types.Content(
+        role="model",
+        parts=[types.Part(text="", thought=True, thought_signature=envelope)],
+    )
+    next_user = types.Content(
+        role="user", parts=[types.Part(text="Next question")]
+    )
+    first_request = self.create_llm_request(contents_count=0)
+    first_request.contents = [first_user]
+
+    first_metadata = await self.manager.handle_context_caching(first_request)
+
+    assert first_metadata is not None
+    next_request = self.create_llm_request(
+        cache_metadata=first_metadata, contents_count=0
+    )
+    next_request.contents = [first_user, first_model, carrier_turn, next_user]
+    next_request.cacheable_contents_token_count = 30_000
+    cached_content = AsyncMock()
+    cached_content.name = "cachedContents/carrier-prefix"
+    self.manager.genai_client.aio.caches.create = AsyncMock(
+        return_value=cached_content
+    )
+
+    next_metadata = await self.manager.handle_context_caching(next_request)
+
+    assert next_metadata is not None
+    create_config = (
+        self.manager.genai_client.aio.caches.create.call_args.kwargs["config"]
+    )
+    cached = create_config.contents
+    assert [(c.role, c.parts[0].text) for c in cached] == [
+        ("user", "First question"),
+        ("model", "First answer"),
+    ]
+    # The boundary is counted on the session's own contents, so what is left
+    # to send is still the turn after the carrier, and the request Gemini
+    # builds from the same contents starts with exactly the cached turns.
+    assert next_request.contents == [next_user]
+    assert next_metadata.contents_count == 3
+    request_contents = (
+        gemini_context_cache_manager.strip_reasoning_details_envelopes(
+            [first_user, first_model, carrier_turn, next_user]
+        )
+    )
+    assert request_contents[: len(cached)] == cached
+    assert carrier_turn.parts[0].thought_signature == envelope
+
   async def test_cache_reuse_keeps_final_content_in_request(self):
     """A cache covering the whole request still leaves a content to send."""
     only_user = types.Content(
