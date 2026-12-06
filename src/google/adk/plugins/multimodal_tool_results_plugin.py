@@ -16,12 +16,12 @@ from __future__ import annotations
 
 from typing import Any
 from typing import Literal
-from typing import Optional
 
 from google.genai import types
 
 from ..agents.callback_context import CallbackContext
 from ..flows.llm_flows.tools._caller import _as_function_response_part
+from ..models.llm_request import _last_non_transient_content
 from ..models.llm_request import LlmRequest
 from ..models.llm_response import LlmResponse
 from ..tools.base_tool import BaseTool
@@ -96,7 +96,7 @@ class MultimodalToolResultsPlugin(BasePlugin):
       tool_args: dict[str, Any],
       tool_context: ToolContext,
       result: dict[str, Any],
-  ) -> Optional[dict[str, Any]]:
+  ) -> dict[str, Any] | None:
     """Saves parts returned by the tool in ToolContext.
 
     Later these are passed to LLM's context as-is. A part the function
@@ -162,7 +162,7 @@ class MultimodalToolResultsPlugin(BasePlugin):
 
   async def before_model_callback(
       self, *, callback_context: CallbackContext, llm_request: LlmRequest
-  ) -> Optional[LlmResponse]:
+  ) -> LlmResponse | None:
     """Attach saved list[google.genai.types.Part] returned by the tool to llm_request."""
 
     if not llm_request.contents:
@@ -196,7 +196,9 @@ class MultimodalToolResultsPlugin(BasePlugin):
         callback_context.state.update({current_turn_key: []})
 
       if parts_to_attach:
-        last_content = llm_request.contents[-1]
+        last_content = (
+            _last_non_transient_content(llm_request) or llm_request.contents[-1]
+        )
         if last_content.parts is None:
           last_content.parts = []
         last_content.parts += parts_to_attach
@@ -205,7 +207,9 @@ class MultimodalToolResultsPlugin(BasePlugin):
       # Default mode
       temp_key = PARTS_RETURNED_BY_TOOLS_ID
       if temp_parts := callback_context.state.get(temp_key, None):
-        last_content = llm_request.contents[-1]
+        last_content = (
+            _last_non_transient_content(llm_request) or llm_request.contents[-1]
+        )
         if last_content.parts is None:
           last_content.parts = []
         last_content.parts += temp_parts

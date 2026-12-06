@@ -26,7 +26,6 @@ from typing import Any
 from typing import AsyncGenerator
 from typing import cast
 from typing import Iterator
-from typing import Optional
 
 from ...errors._stale_session_error import StaleSessionError
 from ...errors.already_exists_error import AlreadyExistsError
@@ -147,8 +146,8 @@ class FirestoreSessionService(BaseSessionService):  # type: ignore[misc]
 
   def __init__(
       self,
-      client: Optional[firestore.AsyncClient] = None,
-      root_collection: Optional[str] = None,
+      client: firestore.AsyncClient | None = None,
+      root_collection: str | None = None,
   ):
     """Initializes the Firestore session service.
 
@@ -203,8 +202,8 @@ class FirestoreSessionService(BaseSessionService):  # type: ignore[misc]
 
   @staticmethod
   def _merge_state(
-      app_state: Optional[dict[str, Any]],
-      user_state: Optional[dict[str, Any]],
+      app_state: dict[str, Any] | None,
+      user_state: dict[str, Any] | None,
       session_state: dict[str, Any],
   ) -> dict[str, Any]:
     """Merge app, user, and session states into a single state dictionary."""
@@ -262,8 +261,8 @@ class FirestoreSessionService(BaseSessionService):  # type: ignore[misc]
       *,
       app_name: str,
       user_id: str,
-      state: Optional[dict[str, Any]] = None,
-      session_id: Optional[str] = None,
+      state: dict[str, Any] | None = None,
+      session_id: str | None = None,
   ) -> Session:
     """Creates a new session in Firestore."""
     if not session_id:
@@ -360,8 +359,8 @@ class FirestoreSessionService(BaseSessionService):  # type: ignore[misc]
       app_name: str,
       user_id: str,
       session_id: str,
-      config: Optional[GetSessionConfig] = None,
-  ) -> Optional[Session]:
+      config: GetSessionConfig | None = None,
+  ) -> Session | None:
     """Gets a session from Firestore."""
     session_ref = self._get_session_doc_ref(app_name, user_id, session_id)
     doc = await session_ref.get()
@@ -447,7 +446,7 @@ class FirestoreSessionService(BaseSessionService):  # type: ignore[misc]
     return session
 
   async def list_sessions(
-      self, *, app_name: str, user_id: Optional[str] = None
+      self, *, app_name: str, user_id: str | None = None
   ) -> ListSessionsResponse:
     """Lists sessions from Firestore."""
     self._validate_identity_component("app_name", app_name)

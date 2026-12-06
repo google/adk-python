@@ -217,6 +217,66 @@ class TestBasicLlmRequestProcessor:
     assert llm_request.live_connect_config.proactivity is None
 
   @pytest.mark.asyncio
+  async def test_strips_affective_dialog_and_proactive_audio_for_gemini_4_live(
+      self,
+  ):
+    """Gemini 4+ Live drops affective_dialog and proactive_audio."""
+    agent = LlmAgent(
+        name='test_agent',
+        model='gemini-4-live',
+    )
+    invocation_context = await _create_invocation_context(agent)
+    invocation_context.run_config = RunConfig(
+        enable_affective_dialog=True,
+        proactivity=types.ProactivityConfig(proactive_audio=False),
+    )
+    llm_request = LlmRequest()
+    processor = _BasicLlmRequestProcessor()
+
+    async for _ in processor.run_async(invocation_context, llm_request):
+      pass
+
+    assert llm_request.live_connect_config.enable_affective_dialog is None
+    assert llm_request.live_connect_config.proactivity is None
+    assert invocation_context.run_config.proactivity == types.ProactivityConfig(
+        proactive_audio=False
+    )
+
+  @pytest.mark.asyncio
+  @pytest.mark.skipif(
+      'proactive_video' not in types.ProactivityConfig.model_fields,
+      reason='proactive_video requires google-genai >= 3.1.0',
+  )
+  async def test_keeps_proactive_video_for_gemini_4_live(self):
+    """Gemini 4+ Live strips proactive_audio, keeping other proactivity fields."""
+    agent = LlmAgent(
+        name='test_agent',
+        model='gemini-4-live',
+    )
+    invocation_context = await _create_invocation_context(agent)
+    invocation_context.run_config = RunConfig(
+        enable_affective_dialog=True,
+        proactivity=types.ProactivityConfig(
+            proactive_audio=False,
+            proactive_video=True,
+        ),
+    )
+    llm_request = LlmRequest()
+    processor = _BasicLlmRequestProcessor()
+
+    async for _ in processor.run_async(invocation_context, llm_request):
+      pass
+
+    assert llm_request.live_connect_config.enable_affective_dialog is None
+    assert llm_request.live_connect_config.proactivity == (
+        types.ProactivityConfig(proactive_video=True)
+    )
+    assert invocation_context.run_config.proactivity == types.ProactivityConfig(
+        proactive_audio=False,
+        proactive_video=True,
+    )
+
+  @pytest.mark.asyncio
   async def test_keeps_affective_dialog_and_proactivity_for_non_gemini_3_x_live(
       self,
   ):

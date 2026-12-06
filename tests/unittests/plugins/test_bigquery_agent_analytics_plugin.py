@@ -74,6 +74,7 @@ from google.auth import exceptions as auth_exceptions
 import google.auth.credentials
 from google.cloud import bigquery
 from google.cloud import exceptions as cloud_exceptions
+from google.cloud.bigquery import schema as bq_schema
 from google.genai import types
 from opentelemetry import trace
 import pyarrow as pa
@@ -1427,6 +1428,12 @@ class TestBigQueryAgentAnalyticsPlugin:
       self, bq_plugin_inst, mock_write_client, invocation_context
   ):
     """Test that retryable BigQuery errors are logged and retried."""
+    # Retry once without backoff so the test does not sleep.
+    bq_plugin_inst.batch_processor.retry_config = (
+        bigquery_agent_analytics_plugin.RetryConfig(
+            max_retries=1, initial_delay=0.0, multiplier=1.0, max_delay=0.0
+        )
+    )
 
     async def fake_append_rows_with_retryable_error(requests, **kwargs):
       mock_append_rows_response = mock.MagicMock()
@@ -1453,8 +1460,8 @@ class TestBigQueryAgentAnalyticsPlugin:
           10,
           "Test BQ Retryable Error",
       )
-    # Should be called at least once. Retries are hard to test due to async backoff.
-    assert mock_write_client.append_rows.call_count >= 1
+    # The first attempt and its one retry.
+    assert mock_write_client.append_rows.call_count == 2
 
   @pytest.mark.asyncio
   async def test_schema_mismatch_error_handling(
@@ -8552,6 +8559,241 @@ class TestSchemaAutoUpgrade:
     assert created_coros[1][1].cr_frame is None
     assert "on_schema_error returned a coroutine" in caplog.text
 
+  def test_schema_match_is_case_insensitive_no_duplicate_columns(self):
+    """Existing columns differing only in case are treated as present."""
+    plugin = self._make_plugin(auto_schema_upgrade=True)
+    plugin.config.create_views = False
+
+    def _upper_field(field: bigquery.SchemaField) -> bigquery.SchemaField:
+      return bigquery.SchemaField(
+          field.name.upper(),
+          field.field_type,
+          mode=field.mode,
+          description=field.description,
+          fields=[_upper_field(sf) for sf in field.fields],
+      )
+
+    existing = mock.MagicMock(spec=bigquery.Table)
+    existing.schema = [_upper_field(f) for f in plugin._schema]
+    existing.labels = {
+        bigquery_agent_analytics_plugin._SCHEMA_VERSION_LABEL_KEY: (
+            bigquery_agent_analytics_plugin._SCHEMA_VERSION
+        ),
+    }
+    plugin.client.get_table.return_value = existing
+
+    plugin._ensure_schema_exists()
+    plugin.client.update_table.assert_not_called()
+
+  def test_schema_upgrade_case_insensitive_preserves_existing_casing(self):
+    """Upgrade matches existing columns case-insensitively without renaming."""
+    plugin = self._make_plugin(auto_schema_upgrade=True)
+    plugin.config.create_views = False
+    existing = mock.MagicMock(spec=bigquery.Table)
+    existing.schema = [
+        bigquery.SchemaField("TIMESTAMP", "TIMESTAMP", mode="REQUIRED"),
+        bigquery.SchemaField("Event_Type", "STRING"),
+    ]
+    existing.labels = {}
+    plugin.client.get_table.return_value = existing
+
+    plugin._ensure_schema_exists()
+
+    plugin.client.update_table.assert_called_once()
+    updated_table = plugin.client.update_table.call_args[0][0]
+    updated_names = [f.name for f in updated_table.schema]
+    assert updated_names[0] == "TIMESTAMP"
+    assert updated_names[1] == "Event_Type"
+    assert "timestamp" not in updated_names
+    assert "event_type" not in updated_names
+    assert "agent" in updated_names
+    assert "content" in updated_names
+
+  @pytest.mark.parametrize(
+      ("existing_type", "existing_mode"),
+      [("STRING", "REQUIRED"), ("TIMESTAMP", "NULLABLE")],
+      ids=("type", "mode"),
+  )
+  def test_schema_match_case_insensitive_rejects_incompatible_field(
+      self, existing_type, existing_mode
+  ):
+    """Incompatible existing fields differing in case raise ValueError."""
+    plugin = self._make_plugin(auto_schema_upgrade=True)
+    existing = mock.MagicMock(spec=bigquery.Table)
+    existing.schema = [
+        bigquery.SchemaField("TIMESTAMP", existing_type, mode=existing_mode),
+    ]
+    existing.labels = {}
+    plugin.client.get_table.return_value = existing
+
+    with pytest.raises(ValueError, match="timestamp"):
+      plugin._ensure_schema_exists()
+    plugin.client.update_table.assert_not_called()
+
+  def test_last_upgrade_table_had_schema_version_initial_and_pickle_reset(self):
+    """Schema version probe starts as None and resets on pickling and fork."""
+    plugin = self._make_plugin(auto_schema_upgrade=True)
+    assert plugin._last_upgrade_table_had_schema_version is None
+
+    plugin._last_upgrade_table_had_schema_version = False
+    unpickled = pickle.loads(pickle.dumps(plugin))
+    assert unpickled._last_upgrade_table_had_schema_version is None
+
+    # Legacy pickled state without the attribute still initializes to None.
+    legacy_state = plugin.__getstate__()
+    legacy_state.pop("_last_upgrade_table_had_schema_version", None)
+    restored = object.__new__(
+        bigquery_agent_analytics_plugin.BigQueryAgentAnalyticsPlugin
+    )
+    restored.__setstate__(legacy_state)
+    assert restored._last_upgrade_table_had_schema_version is None
+
+    # The fork path resets it too.
+    plugin._last_upgrade_table_had_schema_version = True
+    plugin._reset_runtime_state()
+    assert plugin._last_upgrade_table_had_schema_version is None
+
+  @pytest.mark.parametrize("labels_value", [{}, None, {"team": "analytics"}])
+  def test_last_upgrade_table_had_schema_version_false_on_foreign_mismatch(
+      self, labels_value
+  ):
+    """Probe is False before on_schema_error on unlabeled incompatible table."""
+    observed: list[bool | None] = []
+    plugin = self._make_plugin(
+        auto_schema_upgrade=True,
+        on_schema_error=lambda _exc: observed.append(
+            plugin._last_upgrade_table_had_schema_version
+        ),
+    )
+    existing = mock.MagicMock(spec=bigquery.Table)
+    existing.schema = [
+        bigquery.SchemaField("timestamp", "STRING", mode="REQUIRED"),
+    ]
+    existing.labels = labels_value
+    plugin.client.get_table.return_value = existing
+
+    with pytest.raises(ValueError, match="timestamp"):
+      plugin._ensure_schema_exists()
+
+    assert observed == [False]
+    assert plugin._last_upgrade_table_had_schema_version is False
+
+  def test_last_upgrade_table_had_schema_version_false_on_update_bad_request(
+      self,
+  ):
+    """Probe stays False if update_table fails after staging label locally."""
+    observed: list[bool | None] = []
+    plugin = self._make_plugin(
+        auto_schema_upgrade=True,
+        on_schema_error=lambda _exc: observed.append(
+            plugin._last_upgrade_table_had_schema_version
+        ),
+    )
+    existing = mock.MagicMock(spec=bigquery.Table)
+    existing.schema = [
+        bigquery.SchemaField("timestamp", "TIMESTAMP", mode="REQUIRED"),
+    ]
+    existing.labels = {}
+    plugin.client.get_table.return_value = existing
+    plugin.client.update_table.side_effect = api_exceptions.BadRequest(
+        "schema incompatible"
+    )
+
+    with pytest.raises(api_exceptions.BadRequest):
+      plugin._ensure_schema_exists()
+
+    assert observed == [False]
+    assert plugin._last_upgrade_table_had_schema_version is False
+
+  @pytest.mark.parametrize(
+      "label_version",
+      ["", "1", bigquery_agent_analytics_plugin._SCHEMA_VERSION],
+  )
+  def test_last_upgrade_table_had_schema_version_true_on_adk_labeled_table(
+      self, label_version
+  ):
+    """Probe is True before on_schema_error when adk_schema_version exists."""
+    observed: list[bool | None] = []
+    plugin = self._make_plugin(
+        auto_schema_upgrade=True,
+        on_schema_error=lambda _exc: observed.append(
+            plugin._last_upgrade_table_had_schema_version
+        ),
+    )
+    existing = mock.MagicMock(spec=bigquery.Table)
+    existing.schema = [
+        bigquery.SchemaField("timestamp", "STRING", mode="REQUIRED"),
+    ]
+    existing.labels = {
+        bigquery_agent_analytics_plugin._SCHEMA_VERSION_LABEL_KEY: (
+            label_version
+        ),
+    }
+    plugin.client.get_table.return_value = existing
+
+    with pytest.raises(ValueError, match="timestamp"):
+      plugin._ensure_schema_exists()
+
+    assert observed == [True]
+    assert plugin._last_upgrade_table_had_schema_version is True
+
+  def test_last_upgrade_table_had_schema_version_resets_across_passes(self):
+    """Probe resets to None on each _ensure_schema_exists pass."""
+    observed: list[bool | None] = []
+    plugin = self._make_plugin(
+        auto_schema_upgrade=True,
+        on_schema_error=lambda _exc: observed.append(
+            plugin._last_upgrade_table_had_schema_version
+        ),
+    )
+
+    # Pass 1: existing unlabeled foreign table -> False.
+    foreign = mock.MagicMock(spec=bigquery.Table)
+    foreign.schema = [
+        bigquery.SchemaField("timestamp", "STRING", mode="REQUIRED"),
+    ]
+    foreign.labels = {}
+    plugin.client.get_table.return_value = foreign
+    with pytest.raises(ValueError):
+      plugin._ensure_schema_exists()
+    assert observed == [False]
+
+    # Pass 2: table missing and create_table fails -> reset to None.
+    plugin.client.get_table.side_effect = cloud_exceptions.NotFound("missing")
+    plugin.client.create_table.side_effect = api_exceptions.BadRequest(
+        "create failed"
+    )
+    with pytest.raises(api_exceptions.BadRequest):
+      plugin._ensure_schema_exists()
+    assert observed == [False, None]
+    assert plugin._last_upgrade_table_had_schema_version is None
+
+    # Pass 3: create_table Conflict re-fetches unlabeled foreign table -> False.
+    plugin.client.get_table.side_effect = [
+        cloud_exceptions.NotFound("missing"),
+        foreign,
+    ]
+    plugin.client.create_table.side_effect = cloud_exceptions.Conflict(
+        "already exists"
+    )
+    with pytest.raises(ValueError):
+      plugin._ensure_schema_exists()
+    assert observed == [False, None, False]
+    assert plugin._last_upgrade_table_had_schema_version is False
+
+  def test_last_upgrade_table_had_schema_version_resets_when_client_missing(
+      self,
+  ):
+    """Probe resets to None even if _require_client() raises RuntimeError."""
+    plugin = self._make_plugin(auto_schema_upgrade=True)
+    plugin._last_upgrade_table_had_schema_version = False
+    plugin.client = None
+
+    with pytest.raises(RuntimeError, match="BigQuery client"):
+      plugin._ensure_schema_exists()
+
+    assert plugin._last_upgrade_table_had_schema_version is None
+
 
 class TestToolProvenance:
   """Tests for _get_tool_origin helper."""
@@ -12120,6 +12362,7 @@ class TestForkSafety:
     plugin.offloader = mock.MagicMock()
     plugin.parser = mock.MagicMock()
     plugin._setup_future = mock.MagicMock()
+    plugin._last_upgrade_table_had_schema_version = False
     # Keep pure-data fields
     plugin._schema = ["kept"]
     plugin.arrow_schema = "kept_arrow"
@@ -12135,6 +12378,7 @@ class TestForkSafety:
     assert plugin.offloader is None
     assert plugin.parser is None
     assert plugin._setup_future is None
+    assert plugin._last_upgrade_table_had_schema_version is None
     # Pure-data fields are preserved
     assert plugin._schema == ["kept"]
     assert plugin.arrow_schema == "kept_arrow"
@@ -13215,6 +13459,9 @@ class _EvalViewSqlEvaluator:
       while self._accept(","):
         args.append(self._parse_expr())
       ignore_nulls = self._accept("IGNORE", "NULLS")
+      assert (
+          not ignore_nulls or word == "ARRAY_AGG"
+      ), f"{word} does not support IGNORE NULLS"
       order_by = self._parse_order_by() if self._accept("ORDER", "BY") else []
       limit = int(self._next()[1]) if self._accept("LIMIT") else None
       self._expect(")")
@@ -13493,6 +13740,10 @@ class _EvalViewSqlEvaluator:
       return None if args[0] is None else len(args[0])
     if name == "TRIM":
       return None if args[0] is None else args[0].strip()
+    if name == "SPLIT":
+      # As in GoogleSQL, splitting '' yields [''] rather than [].
+      value, delimiter = args
+      return None if value is None else value.split(delimiter)
     if name == "CHR":
       return chr(args[0])
     if name in ("REGEXP_CONTAINS", "REGEXP_REPLACE"):
@@ -13714,6 +13965,63 @@ class TestEvalViews:
             invocation_id, second + 2, "INVOCATION_COMPLETED", **columns
         ),
     ]
+
+  @staticmethod
+  def _content_part(
+      index: int,
+      text: str | None,
+      mime_type: str = "text/plain",
+      **fields: Any,
+  ) -> dict[str, Any]:
+    """Returns a content_parts entry as the plugin's parser writes it."""
+    return {
+        "part_index": index,
+        "mime_type": mime_type,
+        "text": text,
+        "part_attributes": "{}",
+        "storage_mode": "INLINE",
+        **fields,
+    }
+
+  def _run_user_message_turn(
+      self,
+      session_view: _EvalViewSqlEvaluator,
+      turn_view: _EvalViewSqlEvaluator,
+      session_id: str,
+      content: Any,
+      parts: list[dict[str, Any]],
+  ) -> tuple[str | None, bool, bool]:
+    """Returns message_text and the turn's and session's eval_ready."""
+    rows = [
+        self._event(
+            "inv-1",
+            0,
+            "USER_MESSAGE_RECEIVED",
+            content,
+            session_id=session_id,
+            content_parts=parts,
+        ),
+        self._event(
+            "inv-1",
+            1,
+            "AGENT_RESPONSE",
+            {"response": "text: 'Done.'"},
+            session_id=session_id,
+        ),
+        self._event("inv-1", 2, "INVOCATION_COMPLETED", session_id=session_id),
+    ]
+    (typed,) = [
+        r
+        for r in turn_view.run(rows, cte="TypedEvents")
+        if r["event_type"] == "USER_MESSAGE_RECEIVED"
+    ]
+    (turn_row,) = turn_view.run(rows)
+    (session_row,) = session_view.run(rows)
+    return (
+        typed["message_text"],
+        turn_row["eval_ready"],
+        session_row["eval_ready"],
+    )
 
   @staticmethod
   def _condition_sql(param: str, condition: str) -> str:
@@ -14348,23 +14656,12 @@ class TestEvalViews:
     """
     session_view, turn_view = self._eval_views()
 
-    def part(index, text, mime_type="text/plain", **fields):
-      """Returns a content_parts entry as the plugin's parser writes it."""
-      return {
-          "part_index": index,
-          "mime_type": mime_type,
-          "text": text,
-          "part_attributes": "{}",
-          "storage_mode": "INLINE",
-          **fields,
-      }
-
     def function_response(tool):
       """Returns the content and content_parts of a function_response."""
       summary = f"Function response: {tool}"
       attributes = {"function_response": {"name": tool, "response": {}}}
       return {"text_summary": summary}, [
-          part(
+          self._content_part(
               0,
               summary,
               "application/json",
@@ -14389,31 +14686,38 @@ class TestEvalViews:
     code_attributes = {"executable_code": {"code": "print(1)"}}
     assert user_message(
         {"text_summary": "Hello | world"},
-        part(3, "world"),
-        part(2, "print(1)", part_attributes=json.dumps(code_attributes)),
-        part(1, "[BINARY DATA]", "image/png"),
-        part(0, "Hello"),
+        self._content_part(3, "world"),
+        self._content_part(
+            2, "print(1)", part_attributes=json.dumps(code_attributes)
+        ),
+        self._content_part(1, "[BINARY DATA]", "image/png"),
+        self._content_part(0, "Hello"),
     ) == ("Hello\nworld", False)
     # Image-only input and text offloaded to GCS leave no user text.
     assert user_message(
-        {"text_summary": ""}, part(0, "[BINARY DATA]", "image/png")
+        {"text_summary": ""},
+        self._content_part(0, "[BINARY DATA]", "image/png"),
     ) == (None, False)
     # Rows logged before placeholders kept the blob's MIME type have
     # text/plain placeholders, which are not user text either.
     assert user_message(
-        {"text_summary": ""}, part(0, "[BINARY DATA]", "text/plain")
+        {"text_summary": ""},
+        self._content_part(0, "[BINARY DATA]", "text/plain"),
     ) == (None, False)
     assert user_message(
-        {"text_summary": ""}, part(0, "[UPLOAD FAILED]", "text/plain")
+        {"text_summary": ""},
+        self._content_part(0, "[UPLOAD FAILED]", "text/plain"),
     ) == (None, False)
     assert user_message(
         {"text_summary": "Hello | [BINARY DATA]"},
-        part(0, "Hello"),
-        part(1, "[BINARY DATA]", "text/plain"),
+        self._content_part(0, "Hello"),
+        self._content_part(1, "[BINARY DATA]", "text/plain"),
     ) == ("Hello", False)
     assert user_message(
         {"text_summary": ""},
-        part(0, "Long text... [OFFLOADED]", storage_mode="GCS_REFERENCE"),
+        self._content_part(
+            0, "Long text... [OFFLOADED]", storage_mode="GCS_REFERENCE"
+        ),
     ) == (None, False)
     # A function_response is not user text, with or without content_parts.
     resume_content, resume_parts = function_response("lookup")
@@ -14424,10 +14728,10 @@ class TestEvalViews:
     assert user_message("Hello") == ("Hello", False)
     assert user_message({"text_summary": ""}) == (None, False)
 
-    text_input = ({"text_summary": "Hello"}, [part(0, "Hello")])
+    text_input = ({"text_summary": "Hello"}, [self._content_part(0, "Hello")])
     image_input = (
         {"text_summary": ""},
-        [part(0, "[BINARY DATA]", "image/png")],
+        [self._content_part(0, "[BINARY DATA]", "image/png")],
     )
     reply = ("AGENT_RESPONSE", {"response": "text: 'Done.'"})
     completed = ("INVOCATION_COMPLETED", None)
@@ -15051,6 +15355,7 @@ class TestEvalViews:
         ("root_agent", "model", "function_call", "lookup_order"),
         ("root_agent", "user", "function_response", "lookup_order"),
         ("root_agent", "model", "function_call", "transfer_to_agent"),
+        ("root_agent", "user", "function_response", "transfer_to_agent"),
         ("helper_agent", "model", "text", "Order 42 has shipped."),
     ]
     assert [describe(agent_event) for agent_event in turns[1]["events"]] == [
@@ -15088,6 +15393,7 @@ class TestEvalViews:
     assert payload(0, 1)["args"] == {"order_id": "42"}
     assert payload(0, 2)["response"] == {"result": "shipped"}
     assert payload(0, 3)["args"] == {"agent_name": "helper_agent"}
+    assert payload(0, 4)["response"] == {}
     assert payload(1, 3)["args"] == {
         "originalFunctionCall": {"name": "cancel_order"}
     }
@@ -15610,11 +15916,12 @@ class TestEvalViews:
             "INVOCATION_COMPLETED",
             session_id="s-callable",
         ),
-        # Session 2, Turn 2: root_agent logs a later LLM_REQUEST system_prompt,
+        # Session 2, Turn 2: root_agent logs a later LLM_REQUEST system_prompt
+        # (so turn_view uses Turn 2's prompt while session_view keeps Turn 1's),
         # and sub_agent logs AGENT_STARTING with {"text_summary": ""} (to
         # exercise NULLIF(instruction, '') in AgentConfigs) without a new
-        # LLM_REQUEST; both still resolve to their earliest session
-        # system_prompt in turn_view and session_view.
+        # LLM_REQUEST (so both turn_view and session_view fall back to its
+        # earliest session system_prompt).
         event(
             "inv-callable-2",
             20,
@@ -15710,7 +16017,7 @@ class TestEvalViews:
         turn_rows["inv-callable-2"]["trace"]["agents"]["root_agent"][
             "instruction"
         ]
-        == "Earliest session system prompt."
+        == "Later turn 2 system prompt."
     )
     assert (
         session_rows["s-callable"]["trace"]["agents"]["sub_agent"][
@@ -17123,9 +17430,10 @@ class TestEvalViews:
     """A row that the where_clause picks keeps its session's earlier turns.
 
     The where_clause picks rows that are rebuilt from every event, so a turn
-    keeps its turn_index and the system prompt that its session logged first.
-    A raw_where_clause that drops the earlier turn's events rebuilds the
-    session without them.
+    keeps its turn_index and can fall back to the system prompt that its
+    session logged first when it logs no LLM_REQUEST of its own, while an agent
+    that logs a prompt in the turn keeps that turn's prompt. A raw_where_clause
+    that drops the earlier turn's events rebuilds the session without them.
     """
     event = self._event
     rows = []
@@ -17149,17 +17457,38 @@ class TestEvalViews:
           event(
               invocation_id,
               second + 3,
+              "AGENT_STARTING",
+              None,
+              agent="helper_agent",
+          ),
+      ]
+      if turn_index == 0:
+        rows.append(
+            event(
+                invocation_id,
+                second + 4,
+                "LLM_REQUEST",
+                {"system_prompt": "Helper prompt of turn 0"},
+                agent="helper_agent",
+            )
+        )
+      rows += [
+          event(
+              invocation_id,
+              second + 5,
               "AGENT_RESPONSE",
               {"response": "text: 'Done.'"},
           ),
-          event(invocation_id, second + 4, "INVOCATION_COMPLETED"),
+          event(invocation_id, second + 6, "INVOCATION_COMPLETED"),
       ]
     second_turn = "invocation_id = 'inv-1'"
 
-    def only_row(sql: str, column: str) -> tuple[Any, Any]:
-      """Returns ``column`` and the root agent's instruction of the one row."""
+    def only_row(
+        sql: str, column: str, agent: str = "root_agent"
+    ) -> tuple[Any, Any]:
+      """Returns ``column`` and ``agent``'s instruction of the one row."""
       (row,) = _EvalViewSqlEvaluator(sql).run(rows)
-      return row[column], row["trace"]["agents"]["root_agent"]["instruction"]
+      return row[column], row["trace"]["agents"][agent]["instruction"]
 
     build_session_query = (
         bigquery_agent_analytics_plugin.build_eval_session_query_sql
@@ -17168,10 +17497,20 @@ class TestEvalViews:
 
     assert only_row(
         build_turn_query("p.d.t", where_clause=second_turn), "turn_index"
-    ) == (1, "Prompt of turn 0")
+    ) == (1, "Prompt of turn 1")
+    assert only_row(
+        build_turn_query("p.d.t", where_clause=second_turn),
+        "turn_index",
+        agent="helper_agent",
+    ) == (1, "Helper prompt of turn 0")
     assert only_row(
         build_turn_query("p.d.t", raw_where_clause=second_turn), "turn_index"
     ) == (0, "Prompt of turn 1")
+    assert only_row(
+        build_turn_query("p.d.t", raw_where_clause=second_turn),
+        "turn_index",
+        agent="helper_agent",
+    ) == (0, "")
     assert only_row(
         build_session_query("p.d.t", where_clause="turn_count = 2"),
         "turn_count",
@@ -17691,6 +18030,1408 @@ class TestEvalViews:
         [[{"text": expected}]] if expected is not None else []
     )
 
+  @pytest.mark.parametrize(
+      "session_id, content, part_specs, expected",
+      [
+          (
+              "s-gcs",
+              {"text_summary": "Roll a 6-sided die"},
+              [(
+                  0,
+                  "Roll a 6-sided die... [OFFLOADED]",
+                  "text/plain",
+                  {"storage_mode": "GCS_REFERENCE"},
+              )],
+              "Roll a 6-sided die",
+          ),
+          (
+              "s-gcs-placeholder-summary",
+              {"text_summary": "Summarize offloaded prompt"},
+              [(
+                  0,
+                  "[MEDIA OFFLOADED]",
+                  "text/plain",
+                  {"storage_mode": "GCS_REFERENCE"},
+              )],
+              "Summarize offloaded prompt",
+          ),
+          (
+              "s-image-caption",
+              {"text_summary": "Describe this receipt"},
+              [(0, "[BINARY DATA]", "image/png", {})],
+              "Describe this receipt",
+          ),
+          (
+              "s-external-uri",
+              {"text_summary": "Summarize the attached PDF"},
+              [(
+                  0,
+                  None,
+                  "application/pdf",
+                  {"storage_mode": "EXTERNAL_URI"},
+              )],
+              "Summarize the attached PDF",
+          ),
+          (
+              "s-custom-attrs",
+              {"text_summary": "Book a flight"},
+              [(
+                  0,
+                  "Book a flight",
+                  "text/plain",
+                  {"part_attributes": '{"source": "voice"}'},
+              )],
+              "Book a flight",
+          ),
+          (
+              "s-empty-inline-fallback",
+              {"text_summary": "Custom summary"},
+              [(0, "", "text/plain", {})],
+              "Custom summary",
+          ),
+          (
+              "s-scalar-content-non-inline",
+              "Summarize the attached PDF",
+              [(
+                  0,
+                  None,
+                  "application/pdf",
+                  {"storage_mode": "EXTERNAL_URI"},
+              )],
+              "Summarize the attached PDF",
+          ),
+      ],
+      ids=[
+          "gcs-offloaded-text",
+          "gcs-media-placeholder",
+          "image-caption",
+          "external-uri",
+          "custom-part-attributes",
+          "empty-inline-text",
+          "scalar-content-with-non-inline-part",
+      ],
+  )
+  def test_eval_user_message_falls_back_to_text_summary_when_parts_non_inline(
+      self,
+      session_id: str,
+      content: Any,
+      part_specs: list[tuple[int, str | None, str, dict[str, Any]]],
+      expected: str,
+  ) -> None:
+    """Custom non-inline rows fall back to text_summary or scalar content."""
+    session_view, turn_view = self._eval_views()
+    parts = [
+        self._content_part(idx, text, mime_type, **fields)
+        for idx, text, mime_type, fields in part_specs
+    ]
+
+    result = self._run_user_message_turn(
+        session_view, turn_view, session_id, content, parts
+    )
+
+    assert result == (expected, True, True)
+
+  @pytest.mark.parametrize(
+      "part_attributes",
+      ["", "   "],
+      ids=["empty", "whitespace"],
+  )
+  def test_eval_user_message_extracts_inline_text_with_blank_part_attributes(
+      self, part_attributes: str
+  ) -> None:
+    """Inline text parts with blank part_attributes provide user text."""
+    session_view, turn_view = self._eval_views()
+    parts = [
+        self._content_part(
+            0, "Inline blank attrs", part_attributes=part_attributes
+        )
+    ]
+
+    result = self._run_user_message_turn(
+        session_view,
+        turn_view,
+        "s-inline-blank-attrs",
+        {"text_summary": ""},
+        parts,
+    )
+
+    assert result == ("Inline blank attrs", True, True)
+
+  @pytest.mark.parametrize(
+      "session_id, raw_content, expected_uploads",
+      [
+          (
+              "s-py-gcs",
+              types.Content(parts=[types.Part(text="X" * 30)]),
+              1,
+          ),
+          (
+              "s-py-image",
+              types.Content(
+                  parts=[
+                      types.Part(
+                          inline_data=types.Blob(
+                              data=b"\x89PNG", mime_type="image/png"
+                          )
+                      )
+                  ]
+              ),
+              1,
+          ),
+          (
+              "s-py-ext-uri",
+              types.Content(
+                  parts=[
+                      types.Part(
+                          file_data=types.FileData(
+                              file_uri="gs://bucket/doc.pdf",
+                              mime_type="application/pdf",
+                          )
+                      )
+                  ]
+              ),
+              0,
+          ),
+      ],
+      ids=["gcs-text", "inline-image", "external-uri"],
+  )
+  def test_eval_user_message_stock_parser_non_inline_parts_yield_no_text(
+      self,
+      session_id: str,
+      raw_content: types.Content,
+      expected_uploads: int,
+  ) -> None:
+    """Stock HybridContentParser emits empty summaries for non-inline parts."""
+    session_view, turn_view = self._eval_views()
+    mock_offloader = mock.create_autospec(
+        bigquery_agent_analytics_plugin.GCSOffloader, instance=True
+    )
+    mock_offloader.upload_content.return_value = "gs://bucket/offloaded.txt"
+    parser = bigquery_agent_analytics_plugin.HybridContentParser(
+        offloader=mock_offloader,
+        trace_id="trace-1",
+        span_id="span-1",
+        max_length=10,
+    )
+
+    parsed_content, parsed_parts, _ = asyncio.run(parser.parse(raw_content))
+    result = self._run_user_message_turn(
+        session_view, turn_view, session_id, parsed_content, parsed_parts
+    )
+
+    assert parsed_content == {"text_summary": ""}
+    assert mock_offloader.upload_content.await_count == expected_uploads
+    assert result == (None, False, False)
+
+  def test_eval_user_message_java_offloaded_preview_marks_turn_truncated(
+      self,
+  ) -> None:
+    """Java Parser offloaded preview marks turn truncated and not eval_ready."""
+    session_view, turn_view = self._eval_views()
+    preview = "x" * 200 + "... [OFFLOADED]"
+    rows = [
+        self._event(
+            "inv-1",
+            0,
+            "USER_MESSAGE_RECEIVED",
+            {"text_summary": preview},
+            session_id="s-java-offloaded",
+            content_parts=[
+                self._content_part(0, preview, storage_mode="GCS_REFERENCE")
+            ],
+            is_truncated=True,
+        ),
+        self._event(
+            "inv-1",
+            1,
+            "AGENT_RESPONSE",
+            {"response": "text: 'Done.'"},
+            session_id="s-java-offloaded",
+        ),
+        self._event(
+            "inv-1",
+            2,
+            "INVOCATION_COMPLETED",
+            session_id="s-java-offloaded",
+        ),
+    ]
+
+    (typed,) = [
+        r
+        for r in turn_view.run(rows, cte="TypedEvents")
+        if r["event_type"] == "USER_MESSAGE_RECEIVED"
+    ]
+    (turn_row,) = turn_view.run(rows)
+    (session_row,) = session_view.run(rows)
+
+    assert typed["message_text"] == preview
+    assert turn_row["has_truncated_content"] is True
+    assert turn_row["eval_ready"] is False
+    assert session_row["has_truncated_content"] is True
+    assert session_row["eval_ready"] is False
+
+  @pytest.mark.parametrize(
+      "prompt_text",
+      [
+          "Executable code examples for pandas?",
+          "Code execution result looks wrong",
+      ],
+      ids=["executable-code-phrase", "code-result-phrase"],
+  )
+  @pytest.mark.parametrize(
+      "part_specs",
+      [
+          [],
+          [(0, "[BINARY DATA]", "image/png", {})],
+      ],
+      ids=["empty-parts", "media-part"],
+  )
+  def test_eval_user_message_preserves_code_like_user_prompts(
+      self,
+      prompt_text: str,
+      part_specs: list[tuple[int, str | None, str, dict[str, Any]]],
+  ) -> None:
+    """Prompts starting with code-like phrases without '(' stay user text."""
+    session_view, turn_view = self._eval_views()
+    parts = [
+        self._content_part(idx, text, mime_type, **fields)
+        for idx, text, mime_type, fields in part_specs
+    ]
+
+    result = self._run_user_message_turn(
+        session_view,
+        turn_view,
+        "s-code-prompt",
+        {"text_summary": prompt_text},
+        parts,
+    )
+
+    assert result == (prompt_text, True, True)
+
+  @pytest.mark.parametrize(
+      "sentinel",
+      (
+          "[BINARY DATA]",
+          "[UPLOAD FAILED]",
+          "[MEDIA OFFLOADED]",
+          *sorted(bigquery_agent_analytics_plugin._RESPONSE_TEXT_SENTINELS),
+      ),
+  )
+  @pytest.mark.parametrize(
+      "parts_kind",
+      ["gcs_media", "inline_text", "empty"],
+      ids=["gcs-media", "inline-text", "empty-parts"],
+  )
+  def test_eval_user_message_blocks_sentinel_summaries(
+      self, sentinel: str, parts_kind: str
+  ) -> None:
+    """Placeholder sentinels never fall back to message_text."""
+    session_view, turn_view = self._eval_views()
+    if parts_kind == "gcs_media":
+      parts = [
+          self._content_part(
+              0,
+              "[MEDIA OFFLOADED]",
+              "image/png",
+              storage_mode="GCS_REFERENCE",
+          )
+      ]
+    elif parts_kind == "inline_text":
+      parts = [self._content_part(0, sentinel)]
+    else:
+      parts = []
+
+    result = self._run_user_message_turn(
+        session_view,
+        turn_view,
+        f"s-blocked-{parts_kind}",
+        {"text_summary": sentinel},
+        parts,
+    )
+
+    assert result == (None, False, False)
+
+  @pytest.mark.parametrize(
+      "session_id, summary, texts, expected",
+      [
+          (
+              "s-mixed-text-then-sentinel",
+              "Hello | [MEDIA OFFLOADED]",
+              ["Hello", "[MEDIA OFFLOADED]"],
+              ("Hello", True, True),
+          ),
+          (
+              "s-mixed-sentinel-then-text",
+              "[MEDIA OFFLOADED] | Hello",
+              ["[MEDIA OFFLOADED]", "Hello"],
+              ("Hello", True, True),
+          ),
+          (
+              "s-sentinel-blocks-non-sentinel-summary",
+              "Hello",
+              ["[MEDIA OFFLOADED]"],
+              (None, False, False),
+          ),
+          (
+              "s-blank-and-sentinel-blocks-summary",
+              "Hello",
+              ["   ", "[MEDIA OFFLOADED]"],
+              (None, False, False),
+          ),
+          (
+              "s-blank-inline-falls-back-to-summary",
+              "Fallback prompt",
+              ["   "],
+              ("Fallback prompt", True, True),
+          ),
+      ],
+      ids=[
+          "text-then-sentinel",
+          "sentinel-then-text",
+          "sentinel-blocks-summary",
+          "blank-and-sentinel-blocks-summary",
+          "blank-inline-falls-back",
+      ],
+  )
+  def test_eval_user_message_inline_sentinel_and_blank_fallback_behavior(
+      self,
+      session_id: str,
+      summary: str,
+      texts: list[str],
+      expected: tuple[str | None, bool, bool],
+  ) -> None:
+    """Inline sentinels drop out beside text, block alone, while blanks fall back."""
+    session_view, turn_view = self._eval_views()
+    parts = [self._content_part(idx, text) for idx, text in enumerate(texts)]
+
+    result = self._run_user_message_turn(
+        session_view,
+        turn_view,
+        session_id,
+        {"text_summary": summary},
+        parts,
+    )
+
+    assert result == expected
+
+  @pytest.mark.parametrize(
+      "session_id, summary, part_specs",
+      [
+          (
+              "s-fn-resp",
+              "Custom tool summary",
+              [(
+                  0,
+                  "Function response: lookup",
+                  "application/json",
+                  {
+                      "part_attributes": (
+                          '{"function_response": {"name": "lookup"}}'
+                      )
+                  },
+              )],
+          ),
+          (
+              "s-blocked-fn-resp-summary",
+              "Function response: lookup",
+              [(
+                  0,
+                  "[MEDIA OFFLOADED]",
+                  "image/png",
+                  {"storage_mode": "GCS_REFERENCE"},
+              )],
+          ),
+          (
+              "s-blocked-exec-code-summary",
+              "Executable code (PYTHON): print(1)",
+              [(
+                  0,
+                  "[MEDIA OFFLOADED]",
+                  "image/png",
+                  {"storage_mode": "GCS_REFERENCE"},
+              )],
+          ),
+          (
+              "s-blocked-code-result-summary",
+              "Code execution result (OUTCOME_OK): 1",
+              [(
+                  0,
+                  "[MEDIA OFFLOADED]",
+                  "image/png",
+                  {"storage_mode": "GCS_REFERENCE"},
+              )],
+          ),
+          (
+              "s-blocked-multi-redacted",
+              "[REDACTED] | [REDACTED]",
+              [
+                  (0, "[REDACTED]", "text/plain", {}),
+                  (1, "[REDACTED]", "text/plain", {}),
+              ],
+          ),
+          (
+              "s-blocked-multi-redacted-empty",
+              "[REDACTED] | [REDACTED]",
+              [],
+          ),
+          (
+              "s-blocked-multi-media",
+              "[BINARY DATA] | [UPLOAD FAILED]",
+              [
+                  (0, "[BINARY DATA]", "image/png", {}),
+                  (1, "[UPLOAD FAILED]", "image/png", {}),
+              ],
+          ),
+          (
+              "s-blocked-multi-media-empty",
+              "[BINARY DATA] | [UPLOAD FAILED]",
+              [],
+          ),
+          (
+              "s-blocked-multi-offloaded",
+              "[MEDIA OFFLOADED] | [BINARY DATA]",
+              [
+                  (
+                      0,
+                      "[MEDIA OFFLOADED]",
+                      "image/png",
+                      {"storage_mode": "GCS_REFERENCE"},
+                  ),
+                  (1, "[BINARY DATA]", "image/png", {}),
+              ],
+          ),
+          (
+              "s-blocked-multi-offloaded-empty",
+              "[MEDIA OFFLOADED] | [BINARY DATA]",
+              [],
+          ),
+          (
+              "s-blocked-trimmed-empty-attrs",
+              " [UPLOAD FAILED] | other",
+              [(0, " [UPLOAD FAILED] ", "text/plain", {"part_attributes": ""})],
+          ),
+          (
+              "s-blocked-redacted-code",
+              "[REDACTED] | Executable code (PYTHON): print(1)",
+              [
+                  (0, "[REDACTED]", "text/plain", {}),
+                  (
+                      1,
+                      "print(1)",
+                      "text/plain",
+                      {
+                          "part_attributes": (
+                              '{"executable_code": {"code": "print(1)"}}'
+                          )
+                      },
+                  ),
+              ],
+          ),
+          (
+              "s-whitespace-inline",
+              "   ",
+              [(0, "   ", "text/plain", {})],
+          ),
+          (
+              "s-whitespace-no-parts",
+              "   ",
+              [],
+          ),
+          (
+              "s-whitespace-gcs",
+              " \n\t ",
+              [(
+                  0,
+                  "[MEDIA OFFLOADED]",
+                  "text/plain",
+                  {"storage_mode": "GCS_REFERENCE"},
+              )],
+          ),
+      ],
+      ids=[
+          "function-response-part",
+          "function-response-summary",
+          "executable-code-summary",
+          "code-execution-result-summary",
+          "multi-redacted-with-parts",
+          "multi-redacted-empty-parts",
+          "multi-media-with-parts",
+          "multi-media-empty-parts",
+          "multi-offloaded-with-parts",
+          "multi-offloaded-empty-parts",
+          "trimmed-sentinel-empty-attrs",
+          "redacted-and-code-part",
+          "whitespace-inline",
+          "whitespace-empty-parts",
+          "whitespace-gcs",
+      ],
+  )
+  def test_eval_user_message_blocks_guarded_non_user_payloads(
+      self,
+      session_id: str,
+      summary: str,
+      part_specs: list[tuple[int, str | None, str, dict[str, Any]]],
+  ) -> None:
+    """Guarded parts, summaries, and whitespace yield no user message text."""
+    session_view, turn_view = self._eval_views()
+    parts = [
+        self._content_part(idx, text, mime_type, **fields)
+        for idx, text, mime_type, fields in part_specs
+    ]
+
+    result = self._run_user_message_turn(
+        session_view,
+        turn_view,
+        session_id,
+        {"text_summary": summary},
+        parts,
+    )
+
+    assert result == (None, False, False)
+
+  def test_eval_user_message_null_event_type_yields_no_message_text(
+      self,
+  ) -> None:
+    """A row with NULL event_type yields NULL message_text."""
+    _, turn_view = self._eval_views()
+    null_type_row = self._event(
+        "inv-1",
+        0,
+        None,
+        {"text_summary": "Hello"},
+        session_id="s-null-event-type",
+        content_parts=[],
+    )
+
+    (null_typed,) = turn_view.run([null_type_row], cte="TypedEvents")
+
+    assert null_typed["message_text"] is None
+
+  def test_eval_user_message_checks_each_pipe_joined_summary_segment(
+      self,
+  ) -> None:
+    """The text_summary fallback checks each ' | '-joined segment on its own.
+
+    The plugin's parser joins the summaries of a message's parts with ' | ',
+    and a table may hold no content_parts to check, as when
+    log_multi_modal_content is off or the column is denied.  A summary whose
+    segments are all blank or sentinels, or that has a segment of a
+    serialized function response or code part, is not user text, while a
+    prompt that holds ' | ' keeps its exact text.
+    """
+    session_view, turn_view = self._eval_views()
+    parser = bigquery_agent_analytics_plugin.HybridContentParser(
+        offloader=None, trace_id="trace-1", span_id="span-1"
+    )
+
+    def parse(*parts):
+      """Returns the content and content_parts that the parser writes."""
+      content, content_parts, truncated = asyncio.run(
+          parser.parse(types.Content(role="user", parts=list(parts)))
+      )
+      assert not truncated
+      return content, content_parts
+
+    blank = types.Part(text="   ")
+    executable_code = types.Part(
+        executable_code=types.ExecutableCode(
+            language=types.Language.PYTHON, code="print(1)"
+        )
+    )
+    code_execution_result = types.Part(
+        code_execution_result=types.CodeExecutionResult(
+            outcome=types.Outcome.OUTCOME_OK, output="42"
+        )
+    )
+    # Each input that has no user text, and the summary the parser writes.
+    not_user_text = {
+        # Every segment is a sentinel: redacted or media placeholder text.
+        "s-redacted": (
+            [types.Part(text="[REDACTED]"), types.Part(text="[REDACTED]")],
+            "[REDACTED] | [REDACTED]",
+        ),
+        "s-media": (
+            [
+                types.Part(text="[BINARY DATA]"),
+                types.Part(text="[UPLOAD FAILED]"),
+            ],
+            "[BINARY DATA] | [UPLOAD FAILED]",
+        ),
+        # A blank text part before a code part.
+        "s-executable-code": (
+            [blank, executable_code],
+            "    | Executable code (PYTHON): print(1)",
+        ),
+        "s-code-execution-result": (
+            [blank, code_execution_result],
+            "    | Code execution result (OUTCOME_OK): 42",
+        ),
+        # Blank text parts only.
+        "s-blank-parts": ([blank, blank], "    |    "),
+    }
+    for session_id, (parts, summary) in not_user_text.items():
+      content, content_parts = parse(*parts)
+      assert content == {"text_summary": summary}
+      # With the parts that the parser writes, and with none, as in a table
+      # that withholds content_parts.
+      for logged_parts in (content_parts, []):
+        result = self._run_user_message_turn(
+            session_view, turn_view, session_id, content, logged_parts
+        )
+        assert result == (None, False, False), session_id
+
+    # A custom summary beside a code part: the part alone rules the fallback
+    # out, as a function response part does.
+    for code_part in (executable_code, code_execution_result):
+      _, content_parts = parse(code_part)
+      custom = {"text_summary": "Run it"}
+      result = self._run_user_message_turn(
+          session_view, turn_view, "s-custom-summary", custom, content_parts
+      )
+      assert result == (None, False, False), content_parts
+
+    # A text part and a code part: the inline text is the user text, and
+    # without content_parts the summary, which holds the code, is not.
+    content, content_parts = parse(types.Part(text="Run this"), executable_code)
+    assert content == {
+        "text_summary": "Run this | Executable code (PYTHON): print(1)"
+    }
+    result = self._run_user_message_turn(
+        session_view, turn_view, "s-text-and-code", content, content_parts
+    )
+    assert result == ("Run this", True, True)
+    result = self._run_user_message_turn(
+        session_view, turn_view, "s-text-and-code-no-parts", content, []
+    )
+    assert result == (None, False, False)
+
+    # An earlier part ending with ' |' or ' | ' produces ' | | ' or ' |  | '
+    # before the serialized code/response prefix; direct delimiter matching
+    # still blocks fallback when content_parts is empty.
+    pipe_tail_cases = {
+        "s-pipe-tail-exec-code": (
+            [types.Part(text="a |"), executable_code],
+            "a | | Executable code (PYTHON): print(1)",
+        ),
+        "s-pipe-tail-code-result": (
+            [types.Part(text="a |"), code_execution_result],
+            "a | | Code execution result (OUTCOME_OK): 42",
+        ),
+        "s-pipe-space-tail-exec-code": (
+            [types.Part(text="a | "), executable_code],
+            "a |  | Executable code (PYTHON): print(1)",
+        ),
+        "s-pipe-tail-fn-resp": (
+            [
+                types.Part(text="a |"),
+                types.Part(
+                    function_response=types.FunctionResponse(
+                        name="lookup", response={}
+                    )
+                ),
+            ],
+            "a | | Function response: lookup",
+        ),
+    }
+    for session_id, (parts, expected_summary) in pipe_tail_cases.items():
+      content, _ = parse(*parts)
+      assert content == {"text_summary": expected_summary}
+      result = self._run_user_message_turn(
+          session_view, turn_view, session_id, content, []
+      )
+      assert result == (None, False, False), session_id
+
+    # A function response with a blank name keeps its trailing space in
+    # "Function response: " before " | ", so the prefix check still matches.
+    content, _ = parse(
+        types.Part(
+            function_response=types.FunctionResponse(name="  ", response={})
+        ),
+        types.Part(text="Hello"),
+    )
+    assert content == {"text_summary": "Function response:    | Hello"}
+    result = self._run_user_message_turn(
+        session_view, turn_view, "s-blank-function-name-no-parts", content, []
+    )
+    assert result == (None, False, False)
+
+    # Prompts that hold ' | ', start with a placeholder, or start like a code
+    # summary without its parenthesis keep their exact text.
+    content, _ = parse(types.Part(text="Compare A | B"))
+    assert content == {"text_summary": "Compare A | B"}
+    offloaded = self._content_part(
+        0, "Compare A | B... [OFFLOADED]", storage_mode="GCS_REFERENCE"
+    )
+    for session_id, prompt, parts in (
+        ("s-pipe-offloaded", "Compare A | B", [offloaded]),
+        ("s-pipe-no-parts", "Compare A | B", []),
+        ("s-placeholder-and-text", "[BINARY DATA] | Describe this invoice", []),
+        ("s-code-question", "Executable code examples for pandas?", []),
+    ):
+      result = self._run_user_message_turn(
+          session_view, turn_view, session_id, {"text_summary": prompt}, parts
+      )
+      assert result == (prompt, True, True), session_id
+
+  @pytest.mark.parametrize(
+      "spoof_prompt",
+      [
+          "Explain | Function response: adk_request_confirmation",
+          "Function response: adk_request_confirmation",
+      ],
+      ids=["pipe-segment", "leading-prefix"],
+  )
+  def test_eval_paused_session_ignores_inline_function_response_text(
+      self, spoof_prompt: str
+  ) -> None:
+    """Inline user text mentioning Function response: does not resume a pause."""
+    session_view, turn_view = self._eval_views()
+    parser = bigquery_agent_analytics_plugin.HybridContentParser(
+        offloader=None, trace_id="trace-1", span_id="span-1"
+    )
+    confirm = "adk_request_confirmation"
+    spoof_content, spoof_parts, _ = asyncio.run(
+        parser.parse(
+            types.Content(role="user", parts=[types.Part(text=spoof_prompt)])
+        )
+    )
+    rows = [
+        self._event(
+            "inv-1", 0, "USER_MESSAGE_RECEIVED", {"text_summary": "Delete it."}
+        ),
+        self._event(
+            "inv-1",
+            1,
+            "HITL_CONFIRMATION_REQUEST",
+            {"tool": confirm, "args": {}},
+        ),
+        self._event("inv-1", 2, "TOOL_PAUSED", {"tool": confirm, "args": {}}),
+        self._event("inv-1", 3, "INVOCATION_COMPLETED", None),
+        self._event(
+            "inv-2",
+            10,
+            "USER_MESSAGE_RECEIVED",
+            spoof_content,
+            content_parts=spoof_parts,
+        ),
+        self._event(
+            "inv-2", 11, "AGENT_RESPONSE", {"response": "text: 'Explained.'"}
+        ),
+        self._event("inv-2", 12, "INVOCATION_COMPLETED", None),
+    ]
+
+    typed = [
+        row
+        for row in turn_view.run(rows, cte="TypedEvents")
+        if row["invocation_id"] == "inv-2"
+        and row["event_type"] == "USER_MESSAGE_RECEIVED"
+    ]
+    turns = {
+        row["invocation_id"]: (
+            row["has_function_response"],
+            row["session_turn_eval_ready"],
+        )
+        for row in turn_view.run(rows, cte="Turns")
+    }
+    (session_row,) = session_view.run(rows)
+
+    assert len(typed) == 1
+    assert typed[0]["message_text"] == spoof_prompt
+    assert typed[0]["is_function_response"] is False
+    assert turns == {"inv-1": (False, False), "inv-2": (False, True)}
+    assert session_row["eval_ready"] is False
+
+  def test_eval_function_response_resume_checks_each_summary_segment(
+      self,
+  ) -> None:
+    """A function response resumes a turn via content_parts or empty-parts summary.
+
+    When content_parts is empty (withheld column or log_multi_modal_content
+    off), only the summary marks a user message as a function response,
+    matching 'Function response: ' at the start or after ' | '.
+    """
+    session_view, turn_view = self._eval_views()
+    parser = bigquery_agent_analytics_plugin.HybridContentParser(
+        offloader=None, trace_id="trace-1", span_id="span-1"
+    )
+    confirm = "adk_request_confirmation"
+    resume = types.Content(
+        role="user",
+        parts=[
+            types.Part(text="   "),
+            types.Part(
+                function_response=types.FunctionResponse(
+                    name=confirm, response={"confirmed": True}
+                )
+            ),
+        ],
+    )
+    content, content_parts, _ = asyncio.run(parser.parse(resume))
+    assert content == {"text_summary": f"    | Function response: {confirm}"}
+
+    def user_message(content, parts):
+      """Returns message_text and is_function_response of a user message."""
+      row = self._event(
+          "inv-1", 0, "USER_MESSAGE_RECEIVED", content, content_parts=parts
+      )
+      (typed,) = turn_view.run([row], cte="TypedEvents")
+      return typed["message_text"], typed["is_function_response"]
+
+    # With the parts that the parser writes, and with none.
+    assert user_message(content, content_parts) == (None, True)
+    assert user_message(content, []) == (None, True)
+    # Earlier part ending in ' |' produces 'a | | Function response: ...';
+    # direct delimiter matching catches it for both empty and NULL parts.
+    pipe_tail_content, _, _ = asyncio.run(
+        parser.parse(
+            types.Content(
+                role="user",
+                parts=[
+                    types.Part(text="a |"),
+                    types.Part(
+                        function_response=types.FunctionResponse(
+                            name=confirm, response={}
+                        )
+                    ),
+                ],
+            )
+        )
+    )
+    assert pipe_tail_content == {
+        "text_summary": f"a | | Function response: {confirm}"
+    }
+    assert user_message(pipe_tail_content, []) == (None, True)
+    assert user_message(pipe_tail_content, None) == (None, True)
+    # A blank function name keeps its trailing space before ' | ' and still
+    # counts when content_parts is empty.
+    blank_name = {"text_summary": "Function response:    | Hello"}
+    assert user_message(blank_name, []) == (None, True)
+    # A prompt that only mentions a function response, or holds ' | ', is
+    # user text.
+    for prompt in ("Explain Function response: syntax", "Compare A | B"):
+      assert user_message({"text_summary": prompt}, []) == (prompt, False)
+
+    def resumed_session(parts):
+      """Returns each turn's flags and the session's eval_ready."""
+      paused = [
+          ("USER_MESSAGE_RECEIVED", {"text_summary": "Delete it."}),
+          ("HITL_CONFIRMATION_REQUEST", {"tool": confirm, "args": {}}),
+          ("TOOL_PAUSED", {"tool": confirm, "args": {}}),
+          ("INVOCATION_COMPLETED", None),
+      ]
+      resumed = [
+          (
+              "HITL_CONFIRMATION_REQUEST_COMPLETED",
+              {"tool": confirm, "result": {"confirmed": True}},
+          ),
+          ("AGENT_RESPONSE", {"response": "text: 'Deleted.'"}),
+          ("INVOCATION_COMPLETED", None),
+      ]
+      rows = [
+          *(
+              self._event("inv-1", second, event_type, event_content)
+              for second, (event_type, event_content) in enumerate(paused)
+          ),
+          self._event(
+              "inv-2",
+              10,
+              "USER_MESSAGE_RECEIVED",
+              content,
+              content_parts=parts,
+          ),
+          *(
+              self._event("inv-2", second, event_type, event_content)
+              for second, (event_type, event_content) in enumerate(resumed, 11)
+          ),
+      ]
+      turns = {
+          row["invocation_id"]: (
+              row["has_function_response"],
+              row["session_turn_eval_ready"],
+          )
+          for row in turn_view.run(rows, cte="Turns")
+      }
+      (session_row,) = session_view.run(rows)
+      return turns, session_row["eval_ready"]
+
+    # The function response resumes the turn that paused for the
+    # confirmation, so the two turns are ready together in the session.
+    for parts in (content_parts, []):
+      assert resumed_session(parts) == (
+          {"inv-1": (False, True), "inv-2": (True, True)},
+          True,
+      )
+
+  def test_eval_agent_transfer_pairs_function_response_in_trace(self) -> None:
+    """AGENT_TRANSFER emits a paired transfer_to_agent function_response."""
+    session_view, turn_view = self._eval_views()
+    event = self._event
+
+    # Includes both TransferToAgentTool logs (TOOL_STARTING/TOOL_COMPLETED
+    # logged before AGENT_TRANSFER) and an EventActions transfer with no
+    # tool rows.
+    rows = [
+        event(
+            "inv-1", 0, "USER_MESSAGE_RECEIVED", {"text_summary": "Route me"}
+        ),
+        event(
+            "inv-1",
+            1,
+            "TOOL_STARTING",
+            {"tool": "transfer_to_agent", "args": {"agent_name": "helper"}},
+        ),
+        event(
+            "inv-1",
+            2,
+            "TOOL_COMPLETED",
+            {"tool": "transfer_to_agent", "result": None},
+        ),
+        event(
+            "inv-1",
+            3,
+            "AGENT_TRANSFER",
+            {"from_agent": "root_agent", "to_agent": "helper"},
+        ),
+        event(
+            "inv-1",
+            4,
+            "AGENT_TRANSFER",
+            {"from_agent": "helper", "to_agent": "specialist"},
+            agent="helper",
+        ),
+        event(
+            "inv-1",
+            5,
+            "AGENT_RESPONSE",
+            {"response": "text: 'Handled.'"},
+            agent="specialist",
+        ),
+        event("inv-1", 6, "INVOCATION_COMPLETED"),
+    ]
+
+    for view in (turn_view, session_view):
+      (row,) = view.run(rows)
+      events = row["trace"]["turns"][0]["events"]
+      assert [
+          (e["author"], e["content"]["role"], e["content"]["parts"])
+          for e in events
+      ] == [
+          ("user", "user", [{"text": "Route me"}]),
+          (
+              "root_agent",
+              "model",
+              [{
+                  "function_call": {
+                      "name": "transfer_to_agent",
+                      "args": {"agent_name": "helper"},
+                  }
+              }],
+          ),
+          (
+              "root_agent",
+              "user",
+              [{
+                  "function_response": {
+                      "name": "transfer_to_agent",
+                      "response": {},
+                  }
+              }],
+          ),
+          (
+              "helper",
+              "model",
+              [{
+                  "function_call": {
+                      "name": "transfer_to_agent",
+                      "args": {"agent_name": "specialist"},
+                  }
+              }],
+          ),
+          (
+              "helper",
+              "user",
+              [{
+                  "function_response": {
+                      "name": "transfer_to_agent",
+                      "response": {},
+                  }
+              }],
+          ),
+          ("specialist", "model", [{"text": "Handled."}]),
+      ]
+      assert row["tool_call_count"] == 0
+      assert row["distinct_tools_used"] == []
+      assert row["eval_ready"] is True
+
+  def test_eval_same_timestamp_tool_and_transfer_do_not_interleave(
+      self,
+  ) -> None:
+    """Same-timestamp tool completion precedes AGENT_TRANSFER in trace order."""
+    session_view, turn_view = self._eval_views()
+    event = self._event
+    # All four post-prompt events share timestamp=1 and their event_ids sort
+    # in reverse lifecycle order, so only event_seq keeps each call adjacent to
+    # its own response.
+    rows = [
+        event(
+            "inv-1",
+            0,
+            "USER_MESSAGE_RECEIVED",
+            {"text_summary": "Check and route"},
+        ),
+        event(
+            "inv-1",
+            1,
+            "TOOL_STARTING",
+            {"tool": "lookup", "args": {"id": 1}},
+            event_id="d-call",
+        ),
+        event(
+            "inv-1",
+            1,
+            "TOOL_COMPLETED",
+            {"tool": "lookup", "result": {"ok": True}},
+            event_id="c-done",
+        ),
+        event(
+            "inv-1",
+            1,
+            "AGENT_TRANSFER",
+            {"from_agent": "root_agent", "to_agent": "helper"},
+            event_id="b-transfer",
+        ),
+        event(
+            "inv-1",
+            1,
+            "AGENT_RESPONSE",
+            {"response": "text: 'Done.'"},
+            agent="helper",
+            event_id="a-reply",
+        ),
+        event("inv-1", 2, "INVOCATION_COMPLETED"),
+    ]
+
+    for view in (turn_view, session_view):
+      (row,) = view.run(rows)
+      events = row["trace"]["turns"][0]["events"]
+      assert [
+          (e["author"], e["content"]["role"], e["content"]["parts"])
+          for e in events
+      ] == [
+          ("user", "user", [{"text": "Check and route"}]),
+          (
+              "root_agent",
+              "model",
+              [{"function_call": {"name": "lookup", "args": {"id": 1}}}],
+          ),
+          (
+              "root_agent",
+              "user",
+              [{
+                  "function_response": {
+                      "name": "lookup",
+                      "response": {"ok": True},
+                  }
+              }],
+          ),
+          (
+              "root_agent",
+              "model",
+              [{
+                  "function_call": {
+                      "name": "transfer_to_agent",
+                      "args": {"agent_name": "helper"},
+                  }
+              }],
+          ),
+          (
+              "root_agent",
+              "user",
+              [{
+                  "function_response": {
+                      "name": "transfer_to_agent",
+                      "response": {},
+                  }
+              }],
+          ),
+          ("helper", "model", [{"text": "Done."}]),
+      ]
+
+  def test_eval_empty_turn_has_empty_events_and_not_ready(self) -> None:
+    """Turn with no trace events has empty events and eval_ready=False."""
+    session_view, turn_view = self._eval_views()
+    empty_rows = [self._event("inv-empty", 0, "INVOCATION_COMPLETED")]
+
+    for view in (turn_view, session_view):
+      (empty_row,) = view.run(empty_rows)
+      assert empty_row["trace"]["turns"][0]["events"] == []
+      assert empty_row["eval_ready"] is False
+
+  def test_eval_tiebreakers_and_session_root_agent_are_deterministic(
+      self,
+  ) -> None:
+    """Ties use event_id/invocation_id and SessionRollup keeps Turn 1 root."""
+    session_view, turn_view = self._eval_views()
+    event = self._event
+
+    # Two events at the same timestamp tested in both input orders: TurnRollup
+    # picks lowest event_id (a-first) and AgentLatest picks highest event_id
+    # (b-second) for config fields and lowest event_id for scoped_system_prompt.
+    same_ts_rows = [
+        event(
+            "inv-1",
+            0,
+            "USER_MESSAGE_RECEIVED",
+            {"text_summary": "Hi"},
+            event_id="b-second",
+            user_id="user-b",
+            agent="agent-b",
+            attributes={"root_agent_name": "root-b"},
+        ),
+        event(
+            "inv-1",
+            0,
+            "USER_MESSAGE_RECEIVED",
+            {"text_summary": "Hello"},
+            event_id="a-first",
+            user_id="user-a",
+            agent="agent-a",
+            attributes={"root_agent_name": "root-a"},
+        ),
+        event(
+            "inv-1",
+            1,
+            "AGENT_STARTING",
+            None,
+            event_id="b-second",
+            agent="agent-a",
+            attributes={
+                "agent_description": "desc-b",
+                "sub_agents": ["sub-b"],
+            },
+        ),
+        event(
+            "inv-1",
+            1,
+            "AGENT_STARTING",
+            None,
+            event_id="a-first",
+            agent="agent-a",
+            attributes={
+                "agent_description": "desc-a",
+                "sub_agents": ["sub-a"],
+            },
+        ),
+        event(
+            "inv-1",
+            1,
+            "AGENT_STARTING",
+            {"text_summary": "inst-b"},
+            event_id="b-second",
+            agent="agent-c",
+        ),
+        event(
+            "inv-1",
+            1,
+            "AGENT_STARTING",
+            {"text_summary": "inst-a"},
+            event_id="a-first",
+            agent="agent-c",
+        ),
+        event(
+            "inv-1",
+            2,
+            "LLM_REQUEST",
+            {"system_prompt": "prompt-b"},
+            event_id="b-second",
+            agent="agent-a",
+            attributes={"tools": [{"name": "tool_b", "description": "B"}]},
+        ),
+        event(
+            "inv-1",
+            2,
+            "LLM_REQUEST",
+            {"system_prompt": "prompt-a"},
+            event_id="a-first",
+            agent="agent-a",
+            attributes={"tools": [{"name": "tool_a", "description": "A"}]},
+        ),
+        event(
+            "inv-1",
+            3,
+            "AGENT_RESPONSE",
+            {"response": "text: 'Done.'"},
+            event_id="c-reply",
+            agent="agent-a",
+        ),
+        event("inv-1", 4, "INVOCATION_COMPLETED", event_id="d-done"),
+    ]
+    for rows in (same_ts_rows, same_ts_rows[::-1]):
+      (turn_row,) = turn_view.run(rows)
+      assert turn_row["user_id"] == "user-a"
+      assert turn_row["root_agent"] == "root-a"
+      assert [
+          e["content"]["parts"][0]["text"]
+          for e in turn_row["trace"]["turns"][0]["events"]
+      ] == ["Hello", "Hi", "Done."]
+      agent_cfg = turn_row["trace"]["agents"]["agent-a"]
+      assert agent_cfg["instruction"] == "prompt-a"
+      assert agent_cfg["description"] == "desc-b"
+      assert agent_cfg["sub_agents"] == ["sub-b"]
+      assert [
+          d["name"] for d in agent_cfg["tools"][0]["function_declarations"]
+      ] == ["tool_b"]
+      assert turn_row["trace"]["agents"]["agent-c"]["instruction"] == "inst-b"
+
+    # Same-timestamp events without root_agent_name must tie-break first_agent
+    # by event_id in both input orders.
+    no_root_attr_rows = [
+        event(
+            "inv-no-root",
+            0,
+            "USER_MESSAGE_RECEIVED",
+            {"text_summary": "Hi"},
+            event_id="b-second",
+            agent="agent-b",
+            attributes=None,
+        ),
+        event(
+            "inv-no-root",
+            0,
+            "USER_MESSAGE_RECEIVED",
+            {"text_summary": "Hello"},
+            event_id="a-first",
+            agent="agent-a",
+            attributes=None,
+        ),
+        event(
+            "inv-no-root",
+            1,
+            "AGENT_RESPONSE",
+            {"response": "text: 'Done.'"},
+            event_id="c-reply",
+            agent="agent-a",
+            attributes=None,
+        ),
+        event(
+            "inv-no-root",
+            2,
+            "INVOCATION_COMPLETED",
+            event_id="d-done",
+            agent="agent-a",
+            attributes=None,
+        ),
+    ]
+    for rows in (no_root_attr_rows, no_root_attr_rows[::-1]):
+      (no_root_row,) = turn_view.run(rows)
+      assert no_root_row["root_agent"] == "agent-a"
+
+    # Multi-turn root_agent split: Turn 1 has no root_agent_name attribute and
+    # logs agent='root_agent', while Turn 2 sets root_agent_name='sub_agent'.
+    # SessionRollup must keep Turn 1's root_agent, and same-timestamp turns
+    # must tie-break by invocation_id.
+    split_rows = [
+        event(
+            "inv-2",
+            10,
+            "USER_MESSAGE_RECEIVED",
+            {"text_summary": "Follow-up"},
+            session_id="s-split",
+            user_id="user-2",
+            agent="sub_agent",
+            attributes={"root_agent_name": "sub_agent"},
+        ),
+        event(
+            "inv-2",
+            11,
+            "AGENT_RESPONSE",
+            {"response": "text: 'Sub reply.'"},
+            session_id="s-split",
+            agent="sub_agent",
+            attributes={"root_agent_name": "sub_agent"},
+        ),
+        event(
+            "inv-2",
+            12,
+            "INVOCATION_COMPLETED",
+            session_id="s-split",
+            agent="sub_agent",
+            attributes={"root_agent_name": "sub_agent"},
+        ),
+        event(
+            "inv-1",
+            0,
+            "USER_MESSAGE_RECEIVED",
+            {"text_summary": "Start"},
+            session_id="s-split",
+            user_id="user-1",
+            agent="root_agent",
+            attributes=None,
+        ),
+        event(
+            "inv-1",
+            1,
+            "AGENT_RESPONSE",
+            {"response": "text: 'Root reply.'"},
+            session_id="s-split",
+            agent="root_agent",
+            attributes=None,
+        ),
+        event(
+            "inv-1",
+            2,
+            "INVOCATION_COMPLETED",
+            session_id="s-split",
+            agent="root_agent",
+            attributes=None,
+        ),
+        # Two turns starting at the exact same timestamp in reversed order.
+        event(
+            "inv-b",
+            20,
+            "USER_MESSAGE_RECEIVED",
+            {"text_summary": "B"},
+            session_id="s-tie",
+            user_id="user-b",
+            agent="agent-b",
+            attributes={"root_agent_name": "agent-b"},
+        ),
+        event(
+            "inv-b",
+            21,
+            "AGENT_RESPONSE",
+            {"response": "text: 'B.'"},
+            session_id="s-tie",
+            agent="agent-b",
+        ),
+        event("inv-b", 22, "INVOCATION_COMPLETED", session_id="s-tie"),
+        event(
+            "inv-a",
+            20,
+            "USER_MESSAGE_RECEIVED",
+            {"text_summary": "A"},
+            session_id="s-tie",
+            user_id="user-a",
+            agent="agent-a",
+            attributes={"root_agent_name": "agent-a"},
+        ),
+        event(
+            "inv-a",
+            21,
+            "AGENT_RESPONSE",
+            {"response": "text: 'A.'"},
+            session_id="s-tie",
+            agent="agent-a",
+        ),
+        event("inv-a", 22, "INVOCATION_COMPLETED", session_id="s-tie"),
+    ]
+    for rows in (split_rows, split_rows[::-1]):
+      by_session = {r["session_id"]: r for r in session_view.run(rows)}
+      assert by_session["s-split"]["root_agent"] == "root_agent"
+      assert by_session["s-split"]["user_id"] == "user-1"
+      assert by_session["s-tie"]["root_agent"] == "agent-a"
+      assert by_session["s-tie"]["user_id"] == "user-a"
+
   @pytest.fixture
   def eval_sql_dir(self, tmp_path, monkeypatch):
     """Yields an empty SQL directory beside where the SQL module now is.
@@ -17876,6 +19617,30 @@ class TestEvalViews:
     ]
     with pytest.raises(AssertionError, match="ELSE"):
       _EvalViewSqlEvaluator(without_else)
+
+  @pytest.mark.parametrize(
+      "agg_expr,expected_agg",
+      [
+          ("ARRAY_CONCAT_AGG(a IGNORE NULLS)", "ARRAY_CONCAT_AGG"),
+          ("SUM(a IGNORE NULLS)", "SUM"),
+      ],
+  )
+  def test_eval_view_evaluator_restricts_ignore_nulls_to_array_agg(
+      self, agg_expr: str, expected_agg: str
+  ) -> None:
+    """Only ARRAY_AGG may carry IGNORE NULLS, matching BigQuery SQL."""
+    valid = (
+        "WITH x AS (SELECT ARRAY_AGG(a IGNORE NULLS) AS y FROM t)"
+        " SELECT y FROM x"
+    )
+    assert _EvalViewSqlEvaluator(valid).run([{"a": None}, {"a": 1}]) == [
+        {"y": [1]}
+    ]
+    invalid = f"WITH x AS (SELECT {agg_expr} AS y FROM t) SELECT y FROM x"
+    with pytest.raises(
+        AssertionError, match=f"{expected_agg} does not support IGNORE NULLS"
+    ):
+      _EvalViewSqlEvaluator(invalid)
 
 
 # ==============================================================================
@@ -19004,8 +20769,6 @@ class TestSchemaUpgradeNestedFields:
 
   def test_nested_upgrade_preserves_policy_tags(self):
     """RECORD field metadata (e.g. policy_tags) is preserved on upgrade."""
-    from google.cloud.bigquery import schema as bq_schema
-
     plugin = self._make_plugin()
 
     existing_record = bigquery.SchemaField(
@@ -19055,6 +20818,132 @@ class TestSchemaUpgradeNestedFields:
         "projects/p/locations/us/taxonomies/t/policyTags/pt"
         in metadata_field.policy_tags.names
     )
+
+  def test_nested_record_case_insensitive_merge_preserves_casing_and_tags(self):
+    """Case-insensitive nested RECORD upgrades preserve original casing."""
+    plugin = self._make_plugin()
+    existing_record = bigquery.SchemaField(
+        "METADATA",
+        "RECORD",
+        policy_tags=bq_schema.PolicyTagList(
+            names=["projects/p/locations/us/taxonomies/t/policyTags/pt"]
+        ),
+        fields=[
+            bigquery.SchemaField("KEY", "STRING"),
+            bigquery.SchemaField(
+                "NESTED",
+                "RECORD",
+                fields=[bigquery.SchemaField("INNER_A", "STRING")],
+            ),
+        ],
+    )
+    desired_record = bigquery.SchemaField(
+        "metadata",
+        "RECORD",
+        fields=[
+            bigquery.SchemaField("key", "STRING"),
+            bigquery.SchemaField("value", "STRING"),
+            bigquery.SchemaField(
+                "nested",
+                "RECORD",
+                fields=[
+                    bigquery.SchemaField("inner_a", "STRING"),
+                    bigquery.SchemaField("inner_b", "STRING"),
+                ],
+            ),
+        ],
+    )
+    plugin._schema = [
+        bigquery.SchemaField("timestamp", "TIMESTAMP"),
+        desired_record,
+    ]
+    existing = mock.MagicMock(spec=bigquery.Table)
+    existing.schema = [
+        bigquery.SchemaField("TIMESTAMP", "TIMESTAMP"),
+        existing_record,
+    ]
+    existing.labels = {}
+    plugin.client.get_table.return_value = existing
+
+    plugin._ensure_schema_exists()
+
+    plugin.client.update_table.assert_called_once()
+    updated_table = plugin.client.update_table.call_args[0][0]
+    top_names = [f.name for f in updated_table.schema]
+    assert top_names == ["TIMESTAMP", "METADATA"]
+    metadata_field = updated_table.schema[1]
+    assert [sf.name for sf in metadata_field.fields] == [
+        "KEY",
+        "NESTED",
+        "value",
+    ]
+    nested_field = metadata_field.fields[1]
+    assert [sf.name for sf in nested_field.fields] == ["INNER_A", "inner_b"]
+    assert metadata_field.policy_tags is not None
+    assert (
+        "projects/p/locations/us/taxonomies/t/policyTags/pt"
+        in metadata_field.policy_tags.names
+    )
+    # SchemaField.to_api_repr() returns the field's live properties, so the
+    # merge must rebuild records from copies and leave the existing fields
+    # unchanged at every level.
+    assert [sf.name for sf in existing_record.fields] == ["KEY", "NESTED"]
+    assert [sf.name for sf in existing_record.fields[1].fields] == ["INNER_A"]
+
+  def test_nested_record_case_insensitive_rejects_incompatible_subfield(self):
+    """Incompatible nested subfield differing in case raises ValueError."""
+    plugin = self._make_plugin()
+    plugin._schema = [
+        bigquery.SchemaField(
+            "metadata",
+            "RECORD",
+            fields=[bigquery.SchemaField("key", "STRING", mode="REQUIRED")],
+        )
+    ]
+    existing = mock.MagicMock(spec=bigquery.Table)
+    existing.schema = [
+        bigquery.SchemaField(
+            "METADATA",
+            "RECORD",
+            fields=[bigquery.SchemaField("KEY", "STRING", mode="NULLABLE")],
+        )
+    ]
+    existing.labels = {}
+    plugin.client.get_table.return_value = existing
+
+    with pytest.raises(ValueError, match=r"metadata\.key"):
+      plugin._ensure_schema_exists()
+    plugin.client.update_table.assert_not_called()
+
+  def test_nested_record_case_insensitive_no_change_when_matched(self):
+    """Matching nested RECORD fields differing in case trigger no update."""
+    plugin = self._make_plugin()
+    plugin._schema = [
+        bigquery.SchemaField("timestamp", "TIMESTAMP"),
+        bigquery.SchemaField(
+            "metadata",
+            "RECORD",
+            fields=[bigquery.SchemaField("key", "STRING")],
+        ),
+    ]
+    existing = mock.MagicMock(spec=bigquery.Table)
+    existing.schema = [
+        bigquery.SchemaField("TIMESTAMP", "TIMESTAMP"),
+        bigquery.SchemaField(
+            "METADATA",
+            "RECORD",
+            fields=[bigquery.SchemaField("KEY", "STRING")],
+        ),
+    ]
+    existing.labels = {
+        bigquery_agent_analytics_plugin._SCHEMA_VERSION_LABEL_KEY: (
+            bigquery_agent_analytics_plugin._SCHEMA_VERSION
+        ),
+    }
+    plugin.client.get_table.return_value = existing
+
+    plugin._ensure_schema_exists()
+    plugin.client.update_table.assert_not_called()
 
 
 class TestMultiLoopShutdownDrainsOtherLoops:
@@ -20723,6 +22612,204 @@ class TestDropStats:
         project_id=PROJECT_ID, dataset_id=DATASET_ID, table_id=TABLE_ID
     )
     assert plugin.get_drop_stats() == {}
+
+  @pytest.mark.asyncio
+  @pytest.mark.parametrize("raise_while_iterating", [False, True])
+  async def test_aborted_error_is_retried_and_succeeds(
+      self, dummy_arrow_schema, caplog, raise_while_iterating
+  ):
+    """api_exceptions.Aborted is retried as a transient write error."""
+    retry_config = bigquery_agent_analytics_plugin.RetryConfig(
+        max_retries=1, initial_delay=0.0, multiplier=1.0, max_delay=0.0
+    )
+    bp = self._make_processor(dummy_arrow_schema, retry_config=retry_config)
+    self._stub_arrow_prep(bp)
+    calls = 0
+
+    async def fake_append_rows(requests, **kwargs):
+      nonlocal calls
+      del kwargs
+      await anext(requests)
+      calls += 1
+      if calls == 1:
+        err = api_exceptions.Aborted("stream aborted")
+        if raise_while_iterating:
+          return _FailingAsyncIterator(err)
+        raise err
+      resp = mock.MagicMock()
+      resp.error = mock.MagicMock()
+      resp.error.code = 0
+      return _async_gen(resp)
+
+    bp.write_client.append_rows.side_effect = fake_append_rows
+
+    with caplog.at_level(
+        logging.WARNING,
+        logger="google_adk.google.adk.plugins.bigquery_agent_analytics_plugin",
+    ):
+      await bp._write_rows_with_retry([{"a": 1}])
+
+    assert bp.write_client.append_rows.call_count == 2
+    assert bp.dropped_event_count == 0
+    assert "Error: Aborted: 409 stream aborted" in caplog.text
+
+  @pytest.mark.asyncio
+  async def test_aborted_error_exhausts_retries_under_retry_exhausted(
+      self, dummy_arrow_schema, caplog
+  ):
+    """Repeated Aborted errors drop as retry_exhausted, logging code too."""
+    retry_config = bigquery_agent_analytics_plugin.RetryConfig(
+        max_retries=1, initial_delay=0.0, multiplier=1.0, max_delay=0.0
+    )
+    bp = self._make_processor(dummy_arrow_schema, retry_config=retry_config)
+    self._stub_arrow_prep(bp)
+
+    async def fake_append_rows(requests, **kwargs):
+      del kwargs
+      await anext(requests)
+      raise api_exceptions.Aborted("stream aborted")
+
+    bp.write_client.append_rows.side_effect = fake_append_rows
+
+    with caplog.at_level(
+        logging.WARNING,
+        logger="google_adk.google.adk.plugins.bigquery_agent_analytics_plugin",
+    ):
+      await bp._write_rows_with_retry([{"a": 1}])
+
+    assert bp.write_client.append_rows.call_count == 2
+    assert bp.get_drop_stats()["retry_exhausted"] == 1
+    assert bp.get_drop_stats().get("unexpected_error", 0) == 0
+    assert "Error: Aborted: 409 stream aborted" in caplog.text
+    assert "Last error: Aborted: 409 stream aborted." in caplog.text
+
+  @pytest.mark.asyncio
+  async def test_empty_timeout_error_logs_type_name_on_retry_and_drop(
+      self, dummy_arrow_schema, caplog
+  ):
+    """A blank asyncio.TimeoutError() still logs its type name."""
+    retry_config = bigquery_agent_analytics_plugin.RetryConfig(
+        max_retries=1, initial_delay=0.0, multiplier=1.0, max_delay=0.0
+    )
+    bp = self._make_processor(dummy_arrow_schema, retry_config=retry_config)
+    self._stub_arrow_prep(bp)
+
+    async def fake_append_rows(requests, **kwargs):
+      del kwargs
+      await anext(requests)
+      raise asyncio.TimeoutError()
+
+    bp.write_client.append_rows.side_effect = fake_append_rows
+
+    with caplog.at_level(
+        logging.WARNING,
+        logger="google_adk.google.adk.plugins.bigquery_agent_analytics_plugin",
+    ):
+      await bp._write_rows_with_retry([{"a": 1}])
+
+    assert bp.write_client.append_rows.call_count == 2
+    assert bp.get_drop_stats()["retry_exhausted"] == 1
+    assert "Error: TimeoutError: \n" in caplog.text
+    assert "Last error: TimeoutError: ." in caplog.text
+    assert "Last error: ." not in caplog.text
+
+  @pytest.mark.asyncio
+  async def test_api_error_details_are_logged_on_retry_and_drop(
+      self, dummy_arrow_schema, caplog
+  ):
+    """Retry and drop logs keep a GoogleAPICallError's code and details."""
+    retry_config = bigquery_agent_analytics_plugin.RetryConfig(
+        max_retries=1, initial_delay=0.0, multiplier=1.0, max_delay=0.0
+    )
+    bp = self._make_processor(dummy_arrow_schema, retry_config=retry_config)
+    self._stub_arrow_prep(bp)
+
+    async def fake_append_rows(requests, **kwargs):
+      del kwargs
+      await anext(requests)
+      raise api_exceptions.ServiceUnavailable(
+          "backend down", details=["retry_delay { seconds: 1 }"]
+      )
+
+    bp.write_client.append_rows.side_effect = fake_append_rows
+
+    with caplog.at_level(
+        logging.WARNING,
+        logger="google_adk.google.adk.plugins.bigquery_agent_analytics_plugin",
+    ):
+      await bp._write_rows_with_retry([{"a": 1}])
+
+    assert bp.get_drop_stats()["retry_exhausted"] == 1
+    expected = (
+        "ServiceUnavailable: 503 backend down ['retry_delay { seconds: 1 }']"
+    )
+    assert f"Error: {expected}\n" in caplog.text
+    assert f"Last error: {expected}." in caplog.text
+
+  @pytest.mark.asyncio
+  async def test_in_band_aborted_is_retried_and_drop_log_keeps_code(
+      self, dummy_arrow_schema, caplog
+  ):
+    """An in-band ABORTED response is retried and its code is logged."""
+    retry_config = bigquery_agent_analytics_plugin.RetryConfig(
+        max_retries=1, initial_delay=0.0, multiplier=1.0, max_delay=0.0
+    )
+    bp = self._make_processor(dummy_arrow_schema, retry_config=retry_config)
+    self._stub_arrow_prep(bp)
+
+    async def fake_append_rows(requests, **kwargs):
+      del kwargs
+      await anext(requests)
+      resp = mock.MagicMock()
+      resp.row_errors = []
+      resp.error = mock.MagicMock()
+      resp.error.code = bigquery_agent_analytics_plugin._GRPC_ABORTED
+      resp.error.message = "stream aborted"
+      return _async_gen(resp)
+
+    bp.write_client.append_rows.side_effect = fake_append_rows
+
+    with caplog.at_level(
+        logging.WARNING,
+        logger="google_adk.google.adk.plugins.bigquery_agent_analytics_plugin",
+    ):
+      await bp._write_rows_with_retry([{"a": 1}])
+
+    assert bp.write_client.append_rows.call_count == 2
+    assert bp.get_drop_stats()["retry_exhausted"] == 1
+    assert bp.get_drop_stats().get("non_retryable", 0) == 0
+    assert (
+        "Last error: _RetryableWriteResponseError: 10: stream aborted."
+        in caplog.text
+    )
+
+  @pytest.mark.asyncio
+  async def test_refresh_error_is_not_retried(self, dummy_arrow_schema):
+    """An auth RefreshError drops the batch without a retry."""
+    retry_config = bigquery_agent_analytics_plugin.RetryConfig(
+        max_retries=2, initial_delay=0.0, multiplier=1.0, max_delay=0.0
+    )
+    bp = self._make_processor(dummy_arrow_schema, retry_config=retry_config)
+    self._stub_arrow_prep(bp)
+
+    async def fake_append_rows(requests, **kwargs):
+      del kwargs
+      await anext(requests)
+      raise auth_exceptions.RefreshError("token refresh failed")
+
+    bp.write_client.append_rows.side_effect = fake_append_rows
+
+    await bp._write_rows_with_retry([{"a": 1}])
+
+    assert bp.write_client.append_rows.call_count == 1
+    assert bp.get_drop_stats()["unexpected_error"] == 1
+    assert bp.get_drop_stats().get("retry_exhausted", 0) == 0
+
+  def test_logger_config_default_batch_size_is_one(self):
+    """BigQueryLoggerConfig keeps writing one row per append by default."""
+    assert (
+        bigquery_agent_analytics_plugin.BigQueryLoggerConfig().batch_size == 1
+    )
 
 
 class TestExactlyOnceDelivery:

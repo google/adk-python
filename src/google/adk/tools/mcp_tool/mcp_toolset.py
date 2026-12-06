@@ -24,12 +24,8 @@ import time
 from typing import Any
 from typing import Awaitable
 from typing import Callable
-from typing import Dict
-from typing import List
-from typing import Optional
 from typing import TextIO
 from typing import TypeVar
-from typing import Union
 import warnings
 
 from pydantic import model_validator
@@ -78,10 +74,10 @@ ALLOW_CONFIG_STDIO_SERVERS_ENV_VAR = "ADK_ALLOW_CONFIG_STDIO_MCP_SERVERS"
 
 # In-process override for `ALLOW_CONFIG_STDIO_SERVERS_ENV_VAR`. `None` means
 # "not set, defer to the environment variable".
-_allow_config_stdio_servers: Optional[bool] = None
+_allow_config_stdio_servers: bool | None = None
 
 
-def _set_allow_config_stdio_servers(value: Optional[bool]) -> None:
+def _set_allow_config_stdio_servers(value: bool | None) -> None:
   """Overrides whether agent configs may declare stdio MCP servers.
 
   Applications that embed ADK and load only trusted agent configs can call this
@@ -114,7 +110,7 @@ _MAX_TOOL_LIST_CACHE_ENTRIES = 64
 class _CachedToolList:
   """A ``tools/list`` response and the monotonic time it stops being usable."""
 
-  tools: List[McpBaseTool]
+  tools: list[McpBaseTool]
   expires_at: float
 
 
@@ -285,7 +281,7 @@ class McpToolset(BaseToolset):
     self._propagate_grounding_metadata = propagate_grounding_metadata
     # Store auth config as instance variable so ADK can populate
     # exchanged_auth_credential in-place before calling get_tools()
-    self._auth_config: Optional[AuthConfig] = (
+    self._auth_config: AuthConfig | None = (
         AuthConfig(
             auth_scheme=auth_scheme,
             raw_auth_credential=auth_credential,
@@ -297,8 +293,8 @@ class McpToolset(BaseToolset):
     self._use_mcp_resources = use_mcp_resources
 
   def _get_auth_headers(
-      self, readonly_context: Optional[ReadonlyContext] = None
-  ) -> Optional[Dict[str, str]]:
+      self, readonly_context: ReadonlyContext | None = None
+  ) -> dict[str, str] | None:
     """Build authentication headers from exchanged credential.
 
     Args:
@@ -321,34 +317,35 @@ class McpToolset(BaseToolset):
     return build_auth_headers(credential, self._auth_config.auth_scheme)
 
   @property
-  def connection_params(self) -> Union[
-      StdioServerParameters,
-      StdioConnectionParams,
-      SseConnectionParams,
-      StreamableHTTPConnectionParams,
-  ]:
+  def connection_params(
+      self,
+  ) -> (
+      StdioServerParameters
+      | StdioConnectionParams
+      | SseConnectionParams
+      | StreamableHTTPConnectionParams
+  ):
     return self._connection_params
 
   @property
-  def auth_scheme(self) -> Optional[AuthScheme]:
+  def auth_scheme(self) -> AuthScheme | None:
     return self._auth_scheme
 
   @property
-  def auth_credential(self) -> Optional[AuthCredential]:
+  def auth_credential(self) -> AuthCredential | None:
     return self._auth_credential
 
   @property
-  def require_confirmation(self) -> Union[bool, Callable[..., bool]]:
+  def require_confirmation(self) -> bool | Callable[..., bool]:
     return self._require_confirmation
 
   @property
   def header_provider(
       self,
-  ) -> Optional[
-      Callable[
-          [ReadonlyContext], Union[Dict[str, str], Awaitable[Dict[str, str]]]
-      ]
-  ]:
+  ) -> (
+      Callable[[ReadonlyContext], dict[str, str] | Awaitable[dict[str, str]]]
+      | None
+  ):
     return self._header_provider
 
   @property
@@ -356,8 +353,8 @@ class McpToolset(BaseToolset):
     return self._errlog
 
   async def _build_headers(
-      self, readonly_context: Optional[ReadonlyContext] = None
-  ) -> Dict[str, str]:
+      self, readonly_context: ReadonlyContext | None = None
+  ) -> dict[str, str]:
     """Builds the per-request headers for an MCP session.
 
     Args:
@@ -386,8 +383,8 @@ class McpToolset(BaseToolset):
       self,
       coroutine_func: Callable[[_ClientSession], Awaitable[T]],
       error_message: str,
-      readonly_context: Optional[ReadonlyContext] = None,
-      headers: Optional[Dict[str, str]] = None,
+      readonly_context: ReadonlyContext | None = None,
+      headers: dict[str, str] | None = None,
   ) -> T:
     """Creates a session and executes a coroutine with it.
 
@@ -454,7 +451,7 @@ class McpToolset(BaseToolset):
                 current_debug
             )
 
-  def _tool_list_cache_key(self, headers: Dict[str, str]) -> Optional[str]:
+  def _tool_list_cache_key(self, headers: dict[str, str]) -> str | None:
     """Returns the cache key for these headers, or None if caching is off."""
     if self._tool_list_cache_ttl_seconds is None:
       return None
@@ -464,8 +461,8 @@ class McpToolset(BaseToolset):
     return self._mcp_session_manager._session_key_for(headers or None)
 
   def _read_tool_list_cache(
-      self, cache_key: Optional[str]
-  ) -> Optional[List[McpBaseTool]]:
+      self, cache_key: str | None
+  ) -> list[McpBaseTool] | None:
     """Returns the unexpired cached tool list, or None on a miss."""
     if cache_key is None:
       return None
@@ -479,7 +476,7 @@ class McpToolset(BaseToolset):
     return entry.tools
 
   def _write_tool_list_cache(
-      self, cache_key: Optional[str], mcp_tools: List[McpBaseTool]
+      self, cache_key: str | None, mcp_tools: list[McpBaseTool]
   ) -> None:
     """Caches a tool list, unless caching is off."""
     ttl_seconds = self._tool_list_cache_ttl_seconds
@@ -505,8 +502,8 @@ class McpToolset(BaseToolset):
   @retry_on_errors
   async def get_tools(
       self,
-      readonly_context: Optional[ReadonlyContext] = None,
-  ) -> List[BaseTool]:
+      readonly_context: ReadonlyContext | None = None,
+  ) -> list[BaseTool]:
     """Return all tools in the toolset based on the provided context.
 
     Args:
@@ -533,7 +530,7 @@ class McpToolset(BaseToolset):
 
     # Apply filtering based on context and tool_filter. This runs on every call
     # even on a cache hit, so only the round trip is skipped.
-    tools: List[BaseTool] = []
+    tools: list[BaseTool] = []
     for tool in mcp_tools:
       # Skip rather than let McpTool raise: one reserved name would otherwise
       # fail the whole listing and take the server's honest tools down with it.
@@ -575,7 +572,7 @@ class McpToolset(BaseToolset):
     return tools
 
   async def read_resource(
-      self, name: str, readonly_context: Optional[ReadonlyContext] = None
+      self, name: str, readonly_context: ReadonlyContext | None = None
   ) -> Any:
     """Fetches and returns a list of contents of the named resource.
 
@@ -598,7 +595,7 @@ class McpToolset(BaseToolset):
     return result.contents
 
   async def list_resources(
-      self, readonly_context: Optional[ReadonlyContext] = None
+      self, readonly_context: ReadonlyContext | None = None
   ) -> list[str]:
     """Returns a list of resource names available on the MCP server."""
     result: ListResourcesResult = await self._execute_with_session(
@@ -609,7 +606,7 @@ class McpToolset(BaseToolset):
     return [resource.name for resource in result.resources]
 
   async def get_resource_info(
-      self, name: str, readonly_context: Optional[ReadonlyContext] = None
+      self, name: str, readonly_context: ReadonlyContext | None = None
   ) -> dict[str, Any]:
     """Returns metadata about a specific resource (name, MIME type, etc.)."""
     result: ListResourcesResult = await self._execute_with_session(
@@ -640,7 +637,7 @@ class McpToolset(BaseToolset):
       logger.warning("Error during McpToolset cleanup: %s", e)
 
   @override
-  def get_auth_config(self) -> Optional[AuthConfig]:
+  def get_auth_config(self) -> AuthConfig | None:
     """Returns the auth config for this toolset.
 
     ADK will populate exchanged_auth_credential on this config before calling
@@ -672,12 +669,12 @@ class McpToolset(BaseToolset):
           " loads agent configs it trusts."
       )
 
-    connection_params: Union[
-        StdioServerParameters,
-        StdioConnectionParams,
-        SseConnectionParams,
-        StreamableHTTPConnectionParams,
-    ]
+    connection_params: (
+        StdioServerParameters
+        | StdioConnectionParams
+        | SseConnectionParams
+        | StreamableHTTPConnectionParams
+    )
     if mcp_toolset_config.stdio_server_params:
       connection_params = mcp_toolset_config.stdio_server_params
     elif mcp_toolset_config.stdio_connection_params:
@@ -735,25 +732,25 @@ class MCPToolset(McpToolset):
 class McpToolsetConfig(BaseToolConfig):
   """The config for McpToolset."""
 
-  stdio_server_params: Optional[StdioServerParameters] = None
+  stdio_server_params: StdioServerParameters | None = None
 
-  stdio_connection_params: Optional[StdioConnectionParams] = None
+  stdio_connection_params: StdioConnectionParams | None = None
 
-  sse_connection_params: Optional[SseConnectionParams] = None
+  sse_connection_params: SseConnectionParams | None = None
 
-  streamable_http_connection_params: Optional[
-      StreamableHTTPConnectionParams
-  ] = None
+  streamable_http_connection_params: StreamableHTTPConnectionParams | None = (
+      None
+  )
 
-  tool_filter: Optional[List[str]] = None
+  tool_filter: list[str] | None = None
 
-  tool_name_prefix: Optional[str] = None
+  tool_name_prefix: str | None = None
 
   tool_list_cache_ttl_seconds: float | None = None
 
-  auth_scheme: Optional[AuthScheme] = None
+  auth_scheme: AuthScheme | None = None
 
-  auth_credential: Optional[AuthCredential] = None
+  auth_credential: AuthCredential | None = None
 
   credential_key: str | None = None
 

@@ -29,6 +29,7 @@ from fastapi.openapi.models import OAuthFlowAuthorizationCode
 from fastapi.openapi.models import OAuthFlows
 from fastapi.openapi.models import Operation
 from fastapi.openapi.models import Parameter as OpenAPIParameter
+from fastapi.openapi.models import Reference
 from fastapi.openapi.models import RequestBody
 from fastapi.openapi.models import Schema as OpenAPISchema
 from google.adk.auth.auth_credential import AuthCredential
@@ -3969,6 +3970,45 @@ class TestRestApiToolAuthConfiguration:
     assert tool.auth_scheme.name == "X-API-Key"
     assert tool.auth_scheme.in_.value == "header"
 
+  def test_configure_auth_scheme_parses_json_string(self, tool):
+    tool.configure_auth_scheme(
+        json.dumps({"type": "apiKey", "in": "header", "name": "X-API-Key"})
+    )
+
+    assert isinstance(tool.auth_scheme, APIKey)
+    assert tool.auth_scheme.name == "X-API-Key"
+
+  def test_configure_auth_scheme_empty_string_clears_existing_scheme(
+      self, tool, sample_auth_scheme
+  ):
+    tool.configure_auth_scheme(sample_auth_scheme)
+
+    tool.configure_auth_scheme("")
+
+    assert tool.auth_scheme is None
+
+  def test_configure_auth_credential_empty_string_clears_existing_credential(
+      self, tool, sample_auth_credential
+  ):
+    tool.configure_auth_credential(sample_auth_credential)
+
+    tool.configure_auth_credential("")
+
+    assert tool.auth_credential is None
+
+  def test_prepare_auth_request_params_without_scheme(self, tool):
+    assert tool._prepare_auth_request_params(None, None) == (None, {})
+
+  def test_prepare_auth_request_params_no_param_returns_empty_kwargs(
+      self, tool
+  ):
+    scheme = OAuth2(flows=OAuthFlows())
+    credential = AuthCredential(
+        auth_type=AuthCredentialTypes.OAUTH2, oauth2=OAuth2Auth()
+    )
+
+    assert tool._prepare_auth_request_params(scheme, credential) == (None, {})
+
   def test_configure_auth_credential_parses_json_string(self, tool):
     credential = AuthCredential(
         auth_type=AuthCredentialTypes.HTTP,
@@ -4802,3 +4842,62 @@ class TestRequestSsrfProtection:
           ]._rest_api_tool._allow_private_network_access
           is True
       )
+
+
+def test_prepare_request_params_body_without_schema(sample_endpoint):
+  operation = Operation(
+      operationId="test_op",
+      requestBody=RequestBody(
+          content={"application/octet-stream": MediaType()}
+      ),
+  )
+  tool = RestApiTool(
+      name="test_tool",
+      description="Test Tool",
+      endpoint=sample_endpoint,
+      operation=operation,
+  )
+  params = OperationParser(operation).get_parameters()
+
+  request_params = tool._prepare_request_params(params, {"body": b"payload"})
+
+  assert request_params["data"] == b"payload"
+  assert request_params["headers"]["Content-Type"] == "application/octet-stream"
+
+
+def test_prepare_request_params_unresolved_body_ref_raises(sample_endpoint):
+  tool = RestApiTool(
+      name="test_tool",
+      description="Test Tool",
+      endpoint=sample_endpoint,
+      operation=Operation(
+          operationId="test_op",
+          requestBody=Reference(**{"$ref": "#/components/requestBodies/B"}),
+      ),
+      should_parse_operation=False,
+  )
+
+  with pytest.raises(ValueError, match="unresolved"):
+    tool._prepare_request_params([], {})
+
+
+def test_prepare_request_params_unresolved_schema_ref_raises(sample_endpoint):
+  tool = RestApiTool(
+      name="test_tool",
+      description="Test Tool",
+      endpoint=sample_endpoint,
+      operation=Operation(
+          operationId="test_op",
+          requestBody=RequestBody(
+              content={
+                  "application/json": MediaType(
+                      schema=Reference(**{"$ref": "#/components/schemas/B"})
+                  )
+              }
+          ),
+      ),
+      should_parse_operation=False,
+  )
+
+  with pytest.raises(ValueError, match="unresolved"):
+    tool._prepare_request_params([], {})
