@@ -5248,3 +5248,163 @@ async def test_in_memory_plain_identifier_keys_are_unchanged():
       "app/u1/s1/notes.txt",
       "app/u1/user/user:prefs.json",
   }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("first", "second"),
+    [
+        (
+            ("team/project", "alice", "s1", "notes.txt"),
+            ("team", "project/alice", "s1", "notes.txt"),
+        ),
+        (
+            ("team", "project/alice", "s1", "notes.txt"),
+            ("team/project", "alice", "s1", "notes.txt"),
+        ),
+        (
+            ("team/project", "alice", "s1", "user:notes.txt"),
+            ("team", "project/alice", "s1", "user:notes.txt"),
+        ),
+        (
+            ("app", "alice", "s1/a", "notes.txt"),
+            ("app", "alice", "s1", "a/notes.txt"),
+        ),
+        (
+            ("app", "team/alice", "s1", "secret.txt"),
+            ("app", "team", "alice/s1", "secret.txt"),
+        ),
+        (
+            ("app", "team/alice", "s1", "user:x"),
+            ("app", "team", "alice", "user/user:x"),
+        ),
+        (
+            ("team%2Fproject", "alice", "s1", "notes.txt"),
+            ("team/project", "alice", "s1", "notes.txt"),
+        ),
+    ],
+)
+async def test_gcs_slash_in_identifiers_keeps_scopes_separate(first, second):
+  """Distinct scopes whose identifiers contain '/' or '%' stay isolated.
+
+  Joining raw identifiers into one blob name would let either scope list,
+  read, version and delete the other's artifacts.
+  """
+  artifact_service = mock_gcs_artifact_service()
+  assert (
+      await artifact_service.save_artifact(
+          app_name=first[0],
+          user_id=first[1],
+          session_id=first[2],
+          filename=first[3],
+          artifact=types.Part.from_text(text="first scope value"),
+      )
+      == 0
+  )
+
+  # The second scope has its own empty history.
+  assert (
+      await artifact_service.load_artifact(
+          app_name=second[0],
+          user_id=second[1],
+          session_id=second[2],
+          filename=second[3],
+      )
+      is None
+  )
+  assert (
+      await artifact_service.list_versions(
+          app_name=second[0],
+          user_id=second[1],
+          session_id=second[2],
+          filename=second[3],
+      )
+      == []
+  )
+  assert (
+      await artifact_service.list_artifact_keys(
+          app_name=second[0], user_id=second[1], session_id=second[2]
+      )
+      == []
+  )
+
+  # Saving through the second scope allocates its own version 0.
+  assert (
+      await artifact_service.save_artifact(
+          app_name=second[0],
+          user_id=second[1],
+          session_id=second[2],
+          filename=second[3],
+          artifact=types.Part.from_text(text="second scope value"),
+      )
+      == 0
+  )
+  loaded_first = await artifact_service.load_artifact(
+      app_name=first[0],
+      user_id=first[1],
+      session_id=first[2],
+      filename=first[3],
+  )
+  assert loaded_first is not None
+  assert loaded_first.text == "first scope value"
+  assert await artifact_service.list_versions(
+      app_name=first[0],
+      user_id=first[1],
+      session_id=first[2],
+      filename=first[3],
+  ) == [0]
+
+  # Deleting through the second scope leaves the first scope intact.
+  await artifact_service.delete_artifact(
+      app_name=second[0],
+      user_id=second[1],
+      session_id=second[2],
+      filename=second[3],
+  )
+  reloaded_first = await artifact_service.load_artifact(
+      app_name=first[0],
+      user_id=first[1],
+      session_id=first[2],
+      filename=first[3],
+  )
+  assert reloaded_first is not None
+  assert reloaded_first.text == "first scope value"
+
+
+@pytest.mark.asyncio
+async def test_gcs_plain_identifier_blob_names_are_unchanged():
+  """Blob names for identifiers without '/' or '%' keep the existing layout.
+
+  Buckets written before escaping was added must stay readable, including
+  user ids with characters such as '@' and ':'.
+  """
+  artifact_service = mock_gcs_artifact_service()
+  for user_id in ("u1", "alice@example.com", "users:42"):
+    await artifact_service.save_artifact(
+        app_name="app",
+        user_id=user_id,
+        session_id="s1",
+        filename="notes.txt",
+        artifact=types.Part.from_text(text="session value"),
+    )
+    await artifact_service.save_artifact(
+        app_name="app",
+        user_id=user_id,
+        session_id="s1",
+        filename="user:prefs.json",
+        artifact=types.Part.from_text(text="user value"),
+    )
+
+  stored = {
+      name
+      for name, blob in artifact_service.bucket.blobs.items()
+      if blob.content is not None
+  }
+  assert stored == {
+      "app/u1/s1/notes.txt/0",
+      "app/u1/user/user:prefs.json/0",
+      "app/alice@example.com/s1/notes.txt/0",
+      "app/alice@example.com/user/user:prefs.json/0",
+      "app/users:42/s1/notes.txt/0",
+      "app/users:42/user/user:prefs.json/0",
+  }

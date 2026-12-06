@@ -19,6 +19,10 @@ The blob name format used depends on whether the filename has a user namespace:
     {app_name}/{user_id}/user/{filename}/{version}
   - For regular session-scoped files:
     {app_name}/{user_id}/{session_id}/{filename}/{version}
+
+``app_name``, ``user_id`` and ``session_id`` have ``%`` and ``/`` escaped (as
+``%25`` and ``%2F``) so each one is a single blob name segment. Identifiers
+without either character map to the same blob names as before.
 """
 
 from __future__ import annotations
@@ -57,6 +61,17 @@ _INTERNAL_METADATA_KEYS = frozenset({
     _LEGACY_GCS_FILE_URI_METADATA_KEY,
 })
 _MAX_SAVE_VERSION_ATTEMPTS = 10
+
+
+def _encode_segment(value: str) -> str:
+  """Escapes ``%`` and ``/`` so a scope identifier is one blob name segment.
+
+  Identifiers may contain ``/`` by design, so joining them raw lets distinct
+  scopes share a blob name. Only ``%`` and ``/`` are escaped, so the blob name
+  of an identifier without either is unchanged. Mirrors
+  ``InMemoryArtifactService``.
+  """
+  return value.replace("%", "%25").replace("/", "%2F")
 
 
 def _user_metadata(
@@ -242,15 +257,17 @@ class GcsArtifactService(BaseArtifactService):
     """Constructs the blob name prefix in GCS for a given artifact."""
     artifact_util.validate_path_segment(app_name, "app_name")
     artifact_util.validate_path_segment(user_id, "user_id")
+    app = _encode_segment(app_name)
+    user = _encode_segment(user_id)
     if self._file_has_user_namespace(filename):
-      return f"{app_name}/{user_id}/user/{filename}"
+      return f"{app}/{user}/user/{filename}"
 
     if session_id is None:
       raise InputValidationError(
           "Session ID must be provided for session-scoped artifacts."
       )
     artifact_util.validate_path_segment(session_id, "session_id")
-    return f"{app_name}/{user_id}/{session_id}/{filename}"
+    return f"{app}/{user}/{_encode_segment(session_id)}/{filename}"
 
   def _get_blob_name(
       self,
@@ -474,9 +491,11 @@ class GcsArtifactService(BaseArtifactService):
     if session_id is not None:
       artifact_util.validate_path_segment(session_id, "session_id")
     filenames = set()
+    app = _encode_segment(app_name)
+    user = _encode_segment(user_id)
 
     if session_id:
-      session_prefix = f"{app_name}/{user_id}/{session_id}/"
+      session_prefix = f"{app}/{user}/{_encode_segment(session_id)}/"
       session_blobs = self.storage_client.list_blobs(
           self.bucket, prefix=session_prefix
       )
@@ -489,7 +508,7 @@ class GcsArtifactService(BaseArtifactService):
         filename = "/".join(fn_and_version.split("/")[:-1])
         filenames.add(filename)
 
-    user_namespace_prefix = f"{app_name}/{user_id}/user/"
+    user_namespace_prefix = f"{app}/{user}/user/"
     user_namespace_blobs = self.storage_client.list_blobs(
         self.bucket, prefix=user_namespace_prefix
     )
