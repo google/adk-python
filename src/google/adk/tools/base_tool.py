@@ -16,8 +16,10 @@ from __future__ import annotations
 
 from abc import ABC
 from collections.abc import Callable as CallableABC
+import dataclasses
 import inspect
 import logging
+from pathlib import PurePath
 from types import UnionType
 from typing import Any
 from typing import Callable
@@ -51,6 +53,62 @@ SelfTool = TypeVar("SelfTool", bound="BaseTool")
 def _is_callable_annotation(annotation: object) -> bool:
   """Returns whether a resolved annotation describes a callable."""
   return annotation is Callable or get_origin(annotation) is CallableABC
+
+
+def _unwrap_optional(annotation: object) -> object:
+  """Returns T for Optional[T] / T | None, otherwise the annotation itself."""
+  # Before Python 3.14, `T | None` has origin UnionType rather than Union.
+  if get_origin(annotation) in (Union, UnionType):
+    args = get_args(annotation)
+    if len(args) == 2 and type(None) in args:
+      return args[0] if args[1] is type(None) else args[1]
+  return annotation
+
+
+def _coerce_config_value(annotation: object, value: Any) -> Any:
+  """Coerces a config value to the declared type of a dataclass field."""
+  if value is None:
+    return None
+  annotation = _unwrap_optional(annotation)
+  origin = get_origin(annotation)
+
+  if origin is tuple:
+    args = get_args(annotation)
+    if len(args) == 2 and args[1] is Ellipsis:
+      return tuple(_coerce_config_value(args[0], item) for item in value)
+    return tuple(
+        _coerce_config_value(arg, item) for arg, item in zip(args, value)
+    )
+  if origin is list:
+    args = get_args(annotation)
+    item_type = args[0] if args else Any
+    return [_coerce_config_value(item_type, item) for item in value]
+  if origin is dict:
+    return dict(value)
+
+  if inspect.isclass(annotation):
+    if issubclass(annotation, PurePath):
+      return annotation(value)
+    if issubclass(annotation, BaseModel):
+      return annotation.model_validate(value)
+    if dataclasses.is_dataclass(annotation) and isinstance(value, dict):
+      return _build_dataclass(annotation, value)
+    if annotation in (list, set, tuple, dict) and not isinstance(value, dict):
+      return annotation(value)
+  return value
+
+
+def _build_dataclass(dataclass_type: type, values: dict[str, Any]) -> Any:
+  """Builds a plain dataclass from a config dict, coercing declared fields."""
+  field_types = get_type_hints(dataclass_type)
+  kwargs = {
+      field.name: _coerce_config_value(
+          field_types.get(field.name), values[field.name]
+      )
+      for field in dataclasses.fields(dataclass_type)
+      if field.name in values
+  }
+  return dataclass_type(**kwargs)
 
 
 class BaseTool(ABC):
@@ -245,15 +303,8 @@ class BaseTool(ABC):
       if param_name in config_dict:
         value = config_dict[param_name]
 
-        # Get the actual type T of the parameter if it's Optional[T]. Before
-        # Python 3.14, `T | None` has origin UnionType rather than Union.
-        if get_origin(param_type) in (Union, UnionType):
-          # This is Optional[T] which is Union[T, None]
-          args = get_args(param_type)
-          if len(args) == 2 and type(None) in args:
-            # Get the non-None type
-            actual_type = args[0] if args[1] is type(None) else args[1]
-            param_type = actual_type
+        # Get the actual type T of the parameter if it's Optional[T].
+        param_type = _unwrap_optional(param_type)
 
         if param_type in (int, str, bool, float):
           kwargs[param_name] = value
@@ -263,6 +314,14 @@ class BaseTool(ABC):
             and value is not None
         ):
           kwargs[param_name] = param_type.model_validate(value)
+        elif inspect.isclass(param_type) and issubclass(param_type, PurePath):
+          kwargs[param_name] = param_type(value)
+        elif (
+            inspect.isclass(param_type)
+            and dataclasses.is_dataclass(param_type)
+            and isinstance(value, dict)
+        ):
+          kwargs[param_name] = _build_dataclass(param_type, value)
         elif _is_callable_annotation(param_type):
           kwargs[param_name] = config_agent_utils.resolve_fully_qualified_name(
               value
