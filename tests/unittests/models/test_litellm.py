@@ -15132,6 +15132,73 @@ async def test_content_to_message_param_drops_textless_envelope_carrier_on_anthr
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("model", "provider", "replays"),
+    [
+        ("anthropic/claude-sonnet-4", "anthropic", False),
+        ("openai/gpt-5", "openai", False),
+        ("openrouter/anthropic/claude-sonnet-4", None, True),
+    ],
+)
+async def test_content_to_message_param_carrier_only_turn(
+    model, provider, replays
+):
+  # Encrypted-only reasoning can leave a turn with no answer text or tool
+  # calls. On another provider its envelope is dropped and the now-empty turn
+  # must be skipped; on its own OpenRouter route the envelope is the content
+  # that has to be replayed.
+  carrier = types.Part(
+      text="",
+      thought=True,
+      thought_signature=_details_envelope(
+          _OPENROUTER_REASONING_DETAILS,
+          model="openrouter/anthropic/claude-sonnet-4",
+      ),
+  )
+  content = types.Content(role="model", parts=[carrier])
+
+  message = await _content_to_message_param(
+      content, provider=provider, model=model
+  )
+
+  if replays:
+    assert message["reasoning_details"] == _OPENROUTER_REASONING_DETAILS
+    assert message["content"] is None
+  else:
+    assert message is None
+
+
+@pytest.mark.asyncio
+async def test_content_to_message_param_carrier_only_turn_next_to_tool_result():
+  # A tool result that shares its content with a carrier that is dropped must
+  # not leave a skipped (None) turn inside the returned tool messages.
+  carrier = types.Part(
+      text="",
+      thought=True,
+      thought_signature=_details_envelope(
+          _OPENROUTER_REASONING_DETAILS,
+          model="openrouter/anthropic/claude-sonnet-4",
+      ),
+  )
+  tool_result = types.Part(
+      function_response=types.FunctionResponse(
+          name="get_weather", response={"result": "sunny"}, id="call-1"
+      )
+  )
+  # The follow-up message is the non-tool remainder of the same content; when
+  # the remainder is a carrier that is dropped, only the tool result is sent.
+  content = types.Content(role="model", parts=[tool_result, carrier])
+
+  messages = await _content_to_message_param(
+      content, provider="openai", model="openai/gpt-5"
+  )
+
+  assert isinstance(messages, list) and len(messages) == 1
+  assert messages[0]["role"] == "tool"
+  assert messages[0]["tool_call_id"] == "call-1"
+
+
+@pytest.mark.asyncio
 async def test_generate_content_async_skips_replay_after_model_switch():
   first_response = ModelResponse(
       model="openrouter/openai/gpt-5",

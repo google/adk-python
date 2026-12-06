@@ -2100,9 +2100,12 @@ async def _content_to_message_param(
         is_proxied=is_proxied,
         custom_llm_provider=custom_llm_provider,
     )
-    follow_up_messages = (
-        follow_up if isinstance(follow_up, list) else [follow_up]
-    )
+    if follow_up is None:
+      follow_up_messages = []
+    elif isinstance(follow_up, list):
+      follow_up_messages = follow_up
+    else:
+      follow_up_messages = [follow_up]
     return tool_messages + follow_up_messages
 
   # Handle user or assistant messages
@@ -2275,6 +2278,19 @@ async def _content_to_message_param(
         content_list.extend(final_content)
       elif final_content:
         content_list.append(_TextContentObject(type="text", text=final_content))
+      # Dropping another provider's envelope can leave a whole turn empty.
+      # Such a turn carried nothing before envelopes existed either, so keep
+      # it out of the request instead of sending an empty assistant message.
+      # Only the envelope check is ours; other empty turns are sent as before.
+      if (
+          not content_list
+          and not tool_calls
+          and any(
+              _decode_reasoning_details_envelope(part.thought_signature)
+              for part in aggregated_parts
+          )
+      ):
+        return None
       return _assistant_message(
           content=content_list or None,
           tool_calls=tool_calls or None,
@@ -2299,6 +2315,18 @@ async def _content_to_message_param(
       )
 
     reasoning_content = _merge_reasoning_texts(reasoning_parts)
+    if (
+        not final_content
+        and not tool_calls
+        and not reasoning_content
+        and any(
+            _decode_reasoning_details_envelope(part.thought_signature)
+            for part in reasoning_parts
+        )
+    ):
+      # Only an ineligible envelope was carried on this turn. Without the
+      # envelope there is no assistant message to send.
+      return None
     return _assistant_message(
         content=final_content,
         tool_calls=tool_calls or None,
