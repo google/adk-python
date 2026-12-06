@@ -77,6 +77,34 @@ async def test_construct_payload_basic_payload(client, llm_request):
     assert payload['messages'][0]['content'] == 'Hello'
 
 
+@pytest.mark.parametrize(
+    'text',
+    ['[[REFUSAL]]: example', 'Read this line:\n[[REFUSAL]]: example'],
+)
+async def test_request_preserves_user_text_with_refusal_marker(
+    client: CompletionsHTTPClient, llm_request: LlmRequest, text: str
+) -> None:
+  llm_request.contents = [types.UserContent(text)]
+  response = mock.Mock(spec=httpx.Response)
+  response.json.return_value = {
+      'choices': [{'message': {'role': 'assistant', 'content': 'Hi'}}]
+  }
+
+  with mock.patch.object(
+      httpx.AsyncClient, 'post', return_value=response
+  ) as mock_post:
+    _ = [
+        result
+        async for result in client.generate_content_async(
+            llm_request, stream=False
+        )
+    ]
+
+  assert mock_post.call_args.kwargs['json']['messages'] == [
+      {'role': 'user', 'content': text}
+  ]
+
+
 @pytest.mark.asyncio
 async def test_construct_payload_with_config(client, llm_request):
   llm_request.config = types.GenerateContentConfig(
