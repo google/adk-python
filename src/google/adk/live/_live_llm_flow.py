@@ -20,7 +20,6 @@ import asyncio
 import logging
 from typing import AsyncGenerator
 from typing import cast
-from typing import Optional
 from typing import TYPE_CHECKING
 
 from google.genai import types
@@ -66,7 +65,7 @@ async def screen_live_user_content(
     invocation_context: InvocationContext,
     content: types.Content,
     llm_request: LlmRequest,
-) -> Optional[Event]:
+) -> Event | None:
   """Screens live user content with a before model callback."""
   config = copy_request_scoped_fields(llm_request.config)
   if config.tools:
@@ -492,7 +491,7 @@ async def _merge_function_responses(
     function_response_queue: asyncio.Queue[Event],
 ) -> AsyncGenerator[Event, None]:
   """Merges model events and function responses into a single stream."""
-  merged: asyncio.Queue[Optional[tuple[Event, asyncio.Event]]] = asyncio.Queue()
+  merged: asyncio.Queue[tuple[Event, asyncio.Event] | None] = asyncio.Queue()
 
   async def pump_model_events() -> None:
     async with Aclosing(model_events) as agen:

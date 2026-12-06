@@ -13,14 +13,13 @@
 # limitations under the License.
 
 from typing import Any
-from typing import Dict
 
 from google.adk.tools.openapi_tool.openapi_spec_parser.openapi_spec_parser import OpenApiSpecParser
 from jsonschema import Draft202012Validator
 import pytest
 
 
-def create_minimal_openapi_spec() -> Dict[str, Any]:
+def create_minimal_openapi_spec() -> dict[str, Any]:
   """Creates a minimal valid OpenAPI spec."""
   return {
       "openapi": "3.1.0",
@@ -221,7 +220,7 @@ def test_parse_spec_with_circular_reference(openapi_spec_generator):
 
   op = parsed_operations[0]
   assert op.return_value.type_value.__origin__ is dict
-  assert op.return_value.type_hint == "Dict[str, Any]"
+  assert op.return_value.type_hint == "dict[str, Any]"
 
 
 def test_parse_no_paths(openapi_spec_generator):
@@ -988,3 +987,29 @@ def test_parse_preserves_object_values_in_schema_examples_and_defaults(
   assert parsed.examples == [{"type": "STRING", "amount": 1}]
   assert result["properties"]["amount"]["type"] == "integer"
   assert Draft202012Validator(result).is_valid(value)
+
+
+@pytest.mark.parametrize("keyword", ["example", "const"])
+def test_sanitize_preserves_literal_schema_values(
+    openapi_spec_generator, keyword
+):
+  value = {"type": "invoice", "schema": {"type": "STRING"}}
+  spec = {
+      "components": {
+          "schemas": {
+              "Payload": {
+                  "type": "OBJECT",
+                  "properties": {"amount": {"type": "INTEGER"}},
+                  keyword: value,
+              }
+          }
+      }
+  }
+
+  sanitized = openapi_spec_generator._sanitize_schema_types(spec)
+  payload = sanitized["components"]["schemas"]["Payload"]
+
+  assert payload[keyword] == value
+  assert payload["type"] == "object"
+  assert payload["properties"]["amount"]["type"] == "integer"
+  assert spec["components"]["schemas"]["Payload"]["type"] == "OBJECT"

@@ -19,7 +19,6 @@ from __future__ import annotations
 import asyncio
 import json
 from typing import Any
-from typing import Optional
 from unittest import mock
 
 from google.adk.agents.llm_agent import Agent
@@ -67,7 +66,7 @@ def _sanitization_result(
 
 
 def _sdp_match_result(
-    *, deidentified_text: Optional[str], jailbreak_match: bool = False
+    *, deidentified_text: str | None, jailbreak_match: bool = False
 ):
   """A result where SDP matched, optionally with de-identified text."""
   match = modelarmor_v1.FilterMatchState.MATCH_FOUND
@@ -174,13 +173,13 @@ def _transcription_response(text: str) -> LlmResponse:
   )
 
 
-async def _screen_input(plugin, llm_request) -> Optional[LlmResponse]:
+async def _screen_input(plugin, llm_request) -> LlmResponse | None:
   return await plugin.before_model_callback(
       callback_context=mock.Mock(), llm_request=llm_request
   )
 
 
-async def _screen_output(plugin, llm_response) -> Optional[LlmResponse]:
+async def _screen_output(plugin, llm_response) -> LlmResponse | None:
   return await plugin.after_model_callback(
       callback_context=mock.Mock(), llm_response=llm_response
   )

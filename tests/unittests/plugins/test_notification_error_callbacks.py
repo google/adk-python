@@ -19,7 +19,6 @@ Validates the agent-level and runner-level error callback contract.
 
 import asyncio
 from typing import AsyncGenerator
-from typing import Optional
 from unittest.mock import Mock
 
 from google.adk.agents.base_agent import BaseAgent
@@ -135,7 +134,7 @@ class _ErrorTrackingPlugin(BasePlugin):
       *,
       agent: BaseAgent,
       callback_context: CallbackContext,
-  ) -> Optional[types.Content]:
+  ) -> types.Content | None:
     self.after_agent_called = True
     return None
 
@@ -809,7 +808,7 @@ class TestNodeRuntimeRunErrorCallback:
 
       async def before_run_callback(
           self, *, invocation_context: InvocationContext
-      ) -> Optional[types.Content]:
+      ) -> types.Content | None:
         raise RuntimeError("before_run failed")
 
     tracker = _ErrorTrackingPlugin()
@@ -851,7 +850,7 @@ class TestNodeRuntimeRunErrorCallback:
           *,
           invocation_context: InvocationContext,
           user_message: types.Content,
-      ) -> Optional[types.Content]:
+      ) -> types.Content | None:
         raise RuntimeError("user_message failed")
 
     tracker = _ErrorTrackingPlugin()

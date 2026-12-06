@@ -30,7 +30,7 @@ from a2a.types import TaskStatusUpdateEvent
 from .. import _compat
 from ...events._abort_events import _INVOCATION_ABORTED
 from ...events._branch_path import _BranchPath
-from ...events._node_path_builder import _NodePathBuilder
+from ...events._node_path_builder import NodePathBuilder
 from ...events.event import Event
 from ...utils.context_utils import Aclosing
 from .config import ExecuteInterceptor
@@ -253,7 +253,7 @@ def _is_root_agent_event(event: Event) -> bool:
   path = getattr(getattr(event, 'node_info', None), 'path', None)
   if not path or not isinstance(path, str):
     return True
-  return _NodePathBuilder.from_string(path).parent is None
+  return NodePathBuilder.from_string(path).parent is None
 
 
 def _has_result_payload(event: Event) -> bool:
