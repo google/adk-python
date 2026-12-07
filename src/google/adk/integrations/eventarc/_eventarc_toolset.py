@@ -24,8 +24,6 @@ from typing_extensions import override
 
 from . import _client as eventarc_client
 from . import _domain_specific_publish as domain_specific_publish
-from ...features import experimental
-from ...features import FeatureName
 from ...tools.base_tool import BaseTool
 from ...tools.base_toolset import BaseToolset
 from ...tools.google_tool import GoogleTool
@@ -34,7 +32,6 @@ from ._config import EventarcToolConfig
 from ._message_tool import publish_message
 
 
-@experimental(FeatureName.EVENTARC_TOOLSET)
 class EventarcToolset(BaseToolset):
   """Toolset for interacting with Google Cloud Eventarc."""
 
