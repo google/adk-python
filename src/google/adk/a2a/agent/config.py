@@ -142,8 +142,8 @@ class A2aRemoteAgentConfig(BaseModel):
   file_uri_policy: FileUriPolicy | None = None
   """Controls which file URIs returned by the remote agent may reach the model.
 
-  When unset, file URIs are copied unchanged. Mutually exclusive with a custom
-  ``a2a_part_converter``.
+  When unset, ``DEFAULT_POLICY`` applies and replaces file URIs with a text
+  placeholder. Mutually exclusive with a custom ``a2a_part_converter``.
   """
 
   request_interceptors: list[RequestInterceptor] | None = None

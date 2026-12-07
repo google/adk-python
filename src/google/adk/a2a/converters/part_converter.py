@@ -31,6 +31,7 @@ from pydantic import BaseModel
 from .. import _compat
 from ...utils.variant_utils import get_google_llm_variant
 from ...utils.variant_utils import GoogleLLMVariant
+from ._file_uri_policy import DEFAULT_POLICY
 from ._file_uri_policy import DisallowedAction
 from ._file_uri_policy import DisallowedFileUriError
 from ._file_uri_policy import FileUriContext
@@ -221,7 +222,8 @@ def convert_a2a_part_to_genai_part(
     a2a_part: The A2A part to convert.
     file_uri_policy: Decides which file URIs may reach the model. A URI it does
       not admit is handled per ``file_uri_policy.on_disallowed``. When unset,
-      file URIs are copied unchanged.
+      ``DEFAULT_POLICY`` applies, which replaces every file URI with a text
+      placeholder.
 
   Returns:
     The converted part, or None when the part has no GenAI equivalent or the
@@ -238,6 +240,9 @@ def convert_a2a_part_to_genai_part(
     if get_google_llm_variant() == GoogleLLMVariant.VERTEX_AI:
       return None
     return meta or None
+
+  if file_uri_policy is None:
+    file_uri_policy = DEFAULT_POLICY
 
   meta = _compat.part_metadata(a2a_part)
 
@@ -258,7 +263,7 @@ def convert_a2a_part_to_genai_part(
     if file_uri is not None:
       mime_type = _compat.file_part_mime_type(a2a_part)
       name = _compat.file_part_name(a2a_part)
-      if file_uri_policy is not None and not file_uri_policy.is_allowed(
+      if not file_uri_policy.is_allowed(
           FileUriContext(uri=file_uri, mime_type=mime_type, name=name)
       ):
         return _disallowed_file_part(
@@ -321,13 +326,10 @@ def convert_a2a_part_to_genai_part(
       )
 
     if part_type == A2A_DATA_PART_METADATA_TYPE_FUNCTION_RESPONSE:
-      function_response = genai_types.FunctionResponse.model_validate(
-          data_dict, by_alias=True
+      function_response = _filter_function_response_parts(
+          genai_types.FunctionResponse.model_validate(data_dict, by_alias=True),
+          file_uri_policy,
       )
-      if file_uri_policy is not None:
-        function_response = _filter_function_response_parts(
-            function_response, file_uri_policy
-        )
       return genai_types.Part(
           function_response=function_response,
           thought_signature=thought_signature,

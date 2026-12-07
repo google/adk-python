@@ -353,4 +353,7 @@ class FileUriPolicy:
     return self
 
 
+DEFAULT_POLICY = FileUriPolicy()
+"""The policy applied when none is set; it admits no file URIs."""
+
 _ALLOW_ALL_POLICY = FileUriPolicy._make_allow_all(DisallowedAction.PLACEHOLDER)

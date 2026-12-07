@@ -95,8 +95,8 @@ class A2aAgentExecutorConfig(BaseModel):
   file_uri_policy: FileUriPolicy | None = None
   """Controls which inbound A2A file URIs may reach the model.
 
-  When unset, file URIs are copied unchanged. Mutually exclusive with a custom
-  ``a2a_part_converter``.
+  When unset, ``DEFAULT_POLICY`` applies and replaces file URIs with a text
+  placeholder. Mutually exclusive with a custom ``a2a_part_converter``.
   """
   gen_ai_part_converter: GenAIPartToA2APartConverter = (
       convert_genai_part_to_a2a_part

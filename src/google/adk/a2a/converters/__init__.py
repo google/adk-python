@@ -14,12 +14,14 @@
 
 from typing import Any
 
+from ._file_uri_policy import DEFAULT_POLICY
 from ._file_uri_policy import DisallowedAction
 from ._file_uri_policy import DisallowedFileUriError
 from ._file_uri_policy import FileUriContext
 from ._file_uri_policy import FileUriPolicy
 
 __all__ = [
+    'DEFAULT_POLICY',
     'DisallowedAction',
     'DisallowedFileUriError',
     'FileUriContext',

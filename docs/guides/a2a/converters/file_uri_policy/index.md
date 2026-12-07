@@ -2,9 +2,9 @@
 
 `FileUriPolicy` controls which file URIs received over A2A may reach the model.
 
-## Why set a policy
+## Why a policy is required
 
-A model backend fetches a `FileData` URI using the agent's own credentials rather than the caller's credentials. A URI chosen by an untrusted caller or a remote agent can otherwise read storage objects the agent can access. When no policy is set, file URIs pass through unchanged. A later release will deny them by default, so set a policy now.
+A model backend fetches a `FileData` URI using the agent's own credentials rather than the caller's credentials. A URI chosen by an untrusted caller or a remote agent can otherwise read storage objects the agent can access. By default, ADK admits no file URIs over A2A and replaces each reference with a text placeholder.
 
 ## Get started
 

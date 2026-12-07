@@ -24,6 +24,7 @@ from unittest.mock import Mock
 from a2a.types import Message as A2AMessage
 from google.adk.a2a import _compat
 from google.adk.a2a.agent.config import A2aRemoteAgentConfig
+from google.adk.a2a.converters import DEFAULT_POLICY
 from google.adk.a2a.converters import DisallowedAction
 from google.adk.a2a.converters import DisallowedFileUriError
 from google.adk.a2a.converters import event_converter
@@ -126,7 +127,41 @@ def _ctx(uri: str) -> FileUriContext:
   return FileUriContext(uri=uri)
 
 
+def _function_response_part_with_file_uri() -> _compat.Part:
+  """A function response nesting one gs:// file part and one inline part."""
+  return _compat.make_data_part(
+      data={
+          'id': 'c1',
+          'name': 'tool',
+          'response': {'ok': True},
+          'parts': [
+              {
+                  'file_data': {
+                      'file_uri': 'gs://victim-bucket/secret.pdf',
+                      'mime_type': 'application/pdf',
+                      'display_name': 'secret.pdf',
+                  }
+              },
+              {
+                  'inline_data': {
+                      'data': 'aGk=',
+                      'mime_type': 'text/plain',
+                  }
+              },
+          ],
+      },
+      metadata={
+          _get_adk_metadata_key(
+              A2A_DATA_PART_METADATA_TYPE_KEY
+          ): A2A_DATA_PART_METADATA_TYPE_FUNCTION_RESPONSE
+      },
+  )
+
+
 class TestFileUriPolicy:
+
+  def test_default_policy_admits_no_uri(self):
+    assert DEFAULT_POLICY == FileUriPolicy()
 
   def test_policy_without_arguments_denies_every_uri(self):
     policy = FileUriPolicy()
@@ -314,15 +349,28 @@ class TestPartConverterPolicyActions:
     )
     assert all('secret-bucket' not in r.message for r in caplog.records)
 
-  def test_default_converter_copies_file_uri(self):
+  def test_default_converter_replaces_file_uri_with_placeholder(self):
     part = _compat.make_file_part_with_uri(
         uri='gs://bucket/file.pdf', name='file.pdf', mime_type='application/pdf'
     )
     result = convert_a2a_part_to_genai_part(part)
 
     assert result is not None
-    assert result.file_data is not None
-    assert result.file_data.file_uri == 'gs://bucket/file.pdf'
+    assert result.file_data is None
+    assert is_file_uri_placeholder(result)
+
+  def test_default_converter_strips_function_response_file_uri(self, caplog):
+    data_part = _function_response_part_with_file_uri()
+
+    with caplog.at_level(logging.WARNING):
+      result = convert_a2a_part_to_genai_part(data_part)
+
+    assert result is not None
+    assert result.function_response is not None
+    kept_parts = result.function_response.parts or []
+    assert len(kept_parts) == 1
+    assert kept_parts[0].inline_data is not None
+    assert all('victim-bucket' not in r.message for r in caplog.records)
 
   def test_file_uri_policy_keyword_applies_policy(self):
     part = _compat.make_file_part_with_uri(
@@ -373,33 +421,7 @@ class TestPartConverterPolicyActions:
     assert all('secret-bucket' not in r.message for r in caplog.records)
 
   def test_function_response_nested_file_uri_enforces_policy(self, caplog):
-    data_part = _compat.make_data_part(
-        data={
-            'id': 'c1',
-            'name': 'tool',
-            'response': {'ok': True},
-            'parts': [
-                {
-                    'file_data': {
-                        'file_uri': 'gs://victim-bucket/secret.pdf',
-                        'mime_type': 'application/pdf',
-                        'display_name': 'secret.pdf',
-                    }
-                },
-                {
-                    'inline_data': {
-                        'data': 'aGk=',
-                        'mime_type': 'text/plain',
-                    }
-                },
-            ],
-        },
-        metadata={
-            _get_adk_metadata_key(
-                A2A_DATA_PART_METADATA_TYPE_KEY
-            ): A2A_DATA_PART_METADATA_TYPE_FUNCTION_RESPONSE
-        },
-    )
+    data_part = _function_response_part_with_file_uri()
 
     with caplog.at_level(logging.WARNING):
       deny_result = make_a2a_part_converter(FileUriPolicy())(data_part)
@@ -704,7 +726,7 @@ class TestConfigAndWiring:
   @pytest.mark.parametrize(
       'policy,expected_uris',
       [
-          (None, ['gs://shared/inbox/ok.pdf', 'gs://other/secret.pdf']),
+          (None, []),
           (FileUriPolicy(), []),
           (
               FileUriPolicy.allow_prefixes('gs://shared/inbox/'),
