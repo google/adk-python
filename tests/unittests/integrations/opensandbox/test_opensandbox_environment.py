@@ -652,3 +652,74 @@ async def test_read_file_normalizes_relative_path(create_patch, sandbox):
   await env.read_file("sub/../notes.txt")
 
   sandbox.files.read_bytes.assert_awaited_once_with("/workspace/notes.txt")
+
+
+@pytest.mark.asyncio
+async def test_execute_reconstructs_newlines_when_execd_strips_line_endings(
+    create_patch, sandbox
+):
+  sandbox.commands.run.return_value = _execution(
+      exit_code=0,
+      stdout=("0", "1", "2", "3", "4"),
+      stderr=("err 1", "err 2"),
+  )
+  env = OpenSandboxEnvironment()
+  await env.initialize()
+
+  result = await env.execute("python3 -c \"print(*range(5), sep='\\n')\"")
+
+  assert result.stdout == "0\n1\n2\n3\n4"
+  assert result.stderr == "err 1\nerr 2"
+
+
+@pytest.mark.asyncio
+async def test_execute_preserves_blank_lines_from_execd_line_chunks(
+    create_patch, sandbox
+):
+  sandbox.commands.run.return_value = _execution(
+      exit_code=0,
+      stdout=("a", "\n", "b", "\n", "\n", "c"),
+      stderr=("\n", "warn"),
+  )
+  env = OpenSandboxEnvironment()
+  await env.initialize()
+
+  result = await env.execute("printf 'a\\n\\nb\\n\\n\\nc\\n'")
+
+  assert result.stdout == "a\n\nb\n\n\nc"
+  assert result.stderr == "\nwarn"
+
+
+@pytest.mark.asyncio
+async def test_execute_separates_stripped_stdout_lines_from_results(
+    create_patch, sandbox
+):
+  sandbox.commands.run.return_value = _execution(
+      exit_code=0,
+      stdout=("line 1", "line 2"),
+      results=("res 1", "res 2"),
+  )
+  env = OpenSandboxEnvironment()
+  await env.initialize()
+
+  result = await env.execute("multi-output")
+
+  assert result.stdout == "line 1\nline 2\nres 1\nres 2"
+
+
+@pytest.mark.asyncio
+async def test_execute_preserves_split_crlf_and_cr_progress_chunks(
+    create_patch, sandbox
+):
+  sandbox.commands.run.return_value = _execution(
+      exit_code=0,
+      stdout=("tail1\r", "\n", "tail2\n"),
+      stderr=("prog 50%\r", "prog 100%\r"),
+  )
+  env = OpenSandboxEnvironment()
+  await env.initialize()
+
+  result = await env.execute("progress")
+
+  assert result.stdout == "tail1\r\ntail2\n"
+  assert result.stderr == "prog 50%\rprog 100%\r"

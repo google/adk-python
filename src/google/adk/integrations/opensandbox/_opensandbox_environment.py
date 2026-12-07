@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from datetime import timedelta
 import logging
 import math
@@ -56,6 +57,41 @@ _DIRECTORY_MODE = 755
 _FILE_MODE = 644
 _HTTP_NOT_FOUND = 404
 _TIMEOUT_EXIT_CODE = -1
+_LINE_ENDINGS = ("\n", "\r", "\r\n")
+
+
+def _join_log_chunks(chunks: Sequence[str | None]) -> str:
+  """Reconstructs command output from execd log chunks across wire formats."""
+  parts = [chunk for chunk in chunks if chunk]
+  if not parts:
+    return ""
+  # Newer execd (and raw streamed chunks) keep line-ending bytes on non-empty
+  # lines; older execd (such as v1.1.0) strips terminators from each line and
+  # emits a bare "\n" for blank lines.
+  if any(
+      chunk not in _LINE_ENDINGS and ("\n" in chunk or "\r" in chunk)
+      for chunk in parts
+  ):
+    return "".join(parts)
+  return (
+      "".join(
+          chunk if chunk in _LINE_ENDINGS else f"{chunk}\n"
+          for chunk in parts[:-1]
+      )
+      + parts[-1]
+  )
+
+
+def _join_result_chunks(chunks: Sequence[str | None]) -> str:
+  """Joins execution result payloads without collapsing adjacent entries."""
+  joined: list[str] = []
+  for chunk in chunks:
+    if not chunk:
+      continue
+    if joined and not joined[-1].endswith(_LINE_ENDINGS):
+      joined.append("\n")
+    joined.append(chunk)
+  return "".join(joined)
 
 
 @experimental(FeatureName.OPENSANDBOX_ENVIRONMENT)
@@ -406,14 +442,20 @@ class OpenSandboxEnvironment(BaseEnvironment):
 
   @staticmethod
   def _stdout(execution: Execution) -> str:
-    chunks: list[str | None] = [
-        message.text for message in execution.logs.stdout
-    ]
-    chunks.extend(result.text for result in execution.result)
-    return "".join(chunk for chunk in chunks if chunk)
+    log_text = _join_log_chunks(
+        [message.text for message in execution.logs.stdout]
+    )
+    result_text = _join_result_chunks(
+        [result.text for result in execution.result]
+    )
+    if not log_text:
+      return result_text
+    if not result_text:
+      return log_text
+    if log_text.endswith(_LINE_ENDINGS):
+      return f"{log_text}{result_text}"
+    return f"{log_text}\n{result_text}"
 
   @staticmethod
   def _stderr(execution: Execution) -> str:
-    return "".join(
-        message.text for message in execution.logs.stderr if message.text
-    )
+    return _join_log_chunks([message.text for message in execution.logs.stderr])
