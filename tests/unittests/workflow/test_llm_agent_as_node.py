@@ -22,11 +22,15 @@ content isolation, output extraction, and both old/new workflow paths.
 from __future__ import annotations
 
 import asyncio as _asyncio
+import datetime
+from decimal import Decimal
+import json
 from typing import Any
 from typing import Literal
 from unittest import mock
 from unittest.mock import MagicMock
 from unittest.mock import patch
+import uuid
 
 from google.adk.agents import run_config as _run_config
 from google.adk.agents.context import Context
@@ -3762,4 +3766,106 @@ async def test_prepare_llm_agent_input_resume_skips_duplicate_and_rewound(
   assert (
       agent_wrapper.prepare_llm_agent_input(agent, ctx, 'restored again')
       is None
+  )
+
+
+class _RichSchemaInput(BaseModel):
+  start: datetime.date
+  at: datetime.datetime
+  amount: Decimal
+  ref: uuid.UUID
+  by_day: dict[datetime.date, str]
+
+
+_RICH_SCHEMA_PAYLOAD: dict[str, Any] = {
+    'start': '2026-10-17',
+    'at': '2026-10-17T12:34:56',
+    'amount': '12.50',
+    'ref': '12345678-1234-5678-1234-567812345678',
+    'by_day': {'2026-10-17': 'launch'},
+}
+
+
+def _first_user_text(contents: list[types.Content]) -> str:
+  for content in contents:
+    if content.role != 'user':
+      continue
+    for part in content.parts or []:
+      if part.text:
+        return part.text
+  raise AssertionError('No user text part found')
+
+
+@pytest.mark.asyncio
+async def test_task_sub_agent_with_rich_input_schema_completes() -> None:
+  """Task delegation succeeds when input_schema validates to rich Python types."""
+  sub_model = _testing_utils.MockModel.create(
+      responses=[
+          types.Part.from_function_call(
+              name='finish_task', args={'result': 'ok'}
+          )
+      ]
+  )
+  root_model = _testing_utils.MockModel.create(
+      responses=[
+          types.Part.from_function_call(name='sub', args=_RICH_SCHEMA_PAYLOAD),
+          'done',
+      ]
+  )
+  sub = LlmAgent(
+      name='sub',
+      model=sub_model,
+      mode=AgentMode.TASK,
+      instruction='Sub.',
+      description='A helper.',
+      input_schema=_RichSchemaInput,
+  )
+  root = LlmAgent(
+      name='root',
+      model=root_model,
+      instruction='Root.',
+      sub_agents=[sub],
+  )
+  runner = _testing_utils.InMemoryRunner(root)
+
+  events = await runner.run_async('go')
+
+  assert any(
+      e.content and any(p.text == 'done' for p in e.content.parts or [])
+      for e in events
+  )
+  assert (
+      json.loads(_first_user_text(sub_model.requests[0].contents))
+      == _RICH_SCHEMA_PAYLOAD
+  )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('mode', [AgentMode.TASK, AgentMode.SINGLE_TURN])
+async def test_workflow_llm_node_with_rich_input_schema_receives_json(
+    request: pytest.FixtureRequest,
+    mode: AgentMode,
+) -> None:
+  """Workflow LlmAgent nodes serialize validated rich input types as JSON."""
+  response = (
+      types.Part.from_function_call(name='finish_task', args={'result': 'ok'})
+      if mode == AgentMode.TASK
+      else 'done'
+  )
+  worker_model = _testing_utils.MockModel.create(responses=[response])
+  worker = LlmAgent(
+      name='worker',
+      model=worker_model,
+      mode=mode,
+      instruction='Worker.',
+      input_schema=_RichSchemaInput,
+  )
+  wf = Workflow(name='wf', edges=[(START, worker)])
+  runner = _new_workflow_runner(wf, request.function.__name__)
+
+  await runner.run_async(json.dumps(_RICH_SCHEMA_PAYLOAD))
+
+  assert (
+      json.loads(_first_user_text(worker_model.requests[0].contents))
+      == _RICH_SCHEMA_PAYLOAD
   )
