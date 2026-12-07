@@ -11,7 +11,6 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-from typing import Optional
 from unittest import mock
 
 from google.adk.agents.readonly_context import ReadonlyContext
@@ -353,7 +352,7 @@ class TestGoogleApiToolset:
       def __call__(
           self,
           tool: BaseTool,
-          readonly_context: Optional[ReadonlyContext] = None,
+          readonly_context: ReadonlyContext | None = None,
       ) -> bool:
         return tool.name == "test_tool_1"
 
@@ -497,7 +496,7 @@ class TestGoogleApiToolset:
     def new_filter_predicate(
         tool_name: str,
         tool: RestApiTool,
-        readonly_context: Optional[ReadonlyContext] = None,
+        readonly_context: ReadonlyContext | None = None,
     ) -> bool:
       return True
 

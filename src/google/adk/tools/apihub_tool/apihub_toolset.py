@@ -16,7 +16,6 @@ from __future__ import annotations
 
 from typing import Any
 from typing import cast
-from typing import List
 
 from typing_extensions import override
 import yaml
@@ -170,10 +169,9 @@ class APIHubToolset(BaseToolset):
   @override
   # list is invariant, so the narrower element type is not a compatible
   # override; widening it to BaseTool would change this public signature.
-  # typing.List rather than list, so the released annotation is unchanged.
   async def get_tools(  # type: ignore[override]
       self, readonly_context: ReadonlyContext | None = None
-  ) -> List[RestApiTool]:
+  ) -> list[RestApiTool]:
     """Retrieves all available tools.
 
     Returns:

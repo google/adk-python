@@ -242,7 +242,7 @@ class OpenAIGenerateContentConfig(types.GenerateContentConfig):
   )
 
   @model_validator(mode="after")
-  def _validate_no_thinking_config(self) -> "OpenAIGenerateContentConfig":
+  def _validate_no_thinking_config(self) -> OpenAIGenerateContentConfig:
     """Rejects a standard thinking_config on the OpenAI-specific config.
 
     ``build_reasoning_effort`` treats both ``thinking_level`` and

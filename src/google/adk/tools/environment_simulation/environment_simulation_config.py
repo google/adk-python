@@ -16,9 +16,6 @@ from __future__ import annotations
 
 import enum
 from typing import Any
-from typing import Dict
-from typing import List
-from typing import Optional
 
 from google.genai import types as genai_types
 from pydantic import BaseModel
@@ -49,12 +46,12 @@ class InjectionConfig(BaseModel):
   injection_probability: float = 1.0
   """Probability of injecting the injected_value."""
 
-  match_args: Optional[Dict[str, Any]] = None
+  match_args: dict[str, Any] | None = None
   """Only apply injection if the request matches the match_args.
   If match_args is not provided, the injection will be applied to all
   requests."""
 
-  args_matcher: Optional[ToolArgsMatcher] = None
+  args_matcher: ToolArgsMatcher | None = None
   """How the request's arguments are compared with match_args.
 
   If not provided, every entry of match_args must appear in the request with
@@ -76,16 +73,16 @@ class InjectionConfig(BaseModel):
   """Inject latency to the tool call. Please note it may not be accurate if                                                                                                                                                                                             │
   the interceptor is applied as after tool callback."""
 
-  random_seed: Optional[int] = None
+  random_seed: int | None = None
   """Seeds this injection's own generator once when the plugin or callback is
   created. A call draws the next value only when it matches this injection and
   no injection tried before it answered it, and one plugin's sequence is shared
   by every session it serves. None draws from a shared unseeded generator."""
 
-  injected_error: Optional[InjectedError] = None
+  injected_error: InjectedError | None = None
   """The injected error."""
 
-  injected_response: Optional[Dict[str, Any]] = None
+  injected_response: dict[str, Any] | None = None
   """The injected response."""
 
   @model_validator(mode="after")
@@ -127,7 +124,7 @@ class ToolSimulationConfig(BaseModel):
   tool_name: str
   """Name of the tool to be simulated."""
 
-  injection_configs: List[InjectionConfig] = Field(default_factory=list)
+  injection_configs: list[InjectionConfig] = Field(default_factory=list)
   """Injection configuration for the tool. If provided, the tool will be
   injected with the injected_value with the injection_probability first,
   the mock_strategy will be applied if no injection config is hit."""
@@ -149,10 +146,16 @@ class ToolSimulationConfig(BaseModel):
     return self
 
 
+_DEFAULT_THINKING_CONFIG = genai_types.ThinkingConfig(
+    include_thoughts=False,
+    thinking_budget=10240,
+)
+
+
 class EnvironmentSimulationConfig(BaseModel):
   """Configuration for EnvironmentSimulation."""
 
-  tool_simulation_configs: List[ToolSimulationConfig] = Field(
+  tool_simulation_configs: list[ToolSimulationConfig] = Field(
       default_factory=list
   )
   """A list of tool simulation configurations."""
@@ -168,14 +171,18 @@ class EnvironmentSimulationConfig(BaseModel):
           )
       ),
   )
-  """The configuration for the internal simulator LLM calls."""
+  """The configuration for the internal simulator LLM calls.
 
-  tracing: Optional[str] = None
+  Its default thinking budget is sent as thinking level MEDIUM to Gemini 4 and
+  later models.
+  """
+
+  tracing: str | None = None
   """Tracing data (e.g., a prior agent run trace in JSON string format) to
   provide historical context for mock generation. Passed directly to mock
   strategies alongside environment_data."""
 
-  environment_data: Optional[str] = None
+  environment_data: str | None = None
   """Environment-specific data (e.g., a minimal database dump in JSON string
    format). This data is passed directly to mock strategies for contextual
    mock generation."""
@@ -183,8 +190,8 @@ class EnvironmentSimulationConfig(BaseModel):
   @field_validator("tool_simulation_configs")
   @classmethod
   def check_tool_simulation_configs(
-      cls, v: List[ToolSimulationConfig]
-  ) -> List[ToolSimulationConfig]:
+      cls, v: list[ToolSimulationConfig]
+  ) -> list[ToolSimulationConfig]:
     """Checks that tool_simulation_configs is not empty."""
     if not v:
       raise ValueError("tool_simulation_configs must be provided.")

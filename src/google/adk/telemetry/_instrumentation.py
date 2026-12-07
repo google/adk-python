@@ -435,6 +435,37 @@ def record_invocation(
     )
 
 
+def set_invocation_id(
+    otel_context: context_api.Context,
+    invocation_id: str,
+) -> None:
+  """Stamps ``gcp.vertex.agent.invocation_id`` on an invocation workflow span.
+
+  ``record_invocation`` opens the entrypoint ``invoke_workflow`` span before
+  the runner creates or resolves ``InvocationContext``, so the runner stamps
+  the id here once it is known. Leaves schema v1's bare ``invocation`` span
+  untouched and never mutates an enclosing workflow's span.
+
+  Args:
+    otel_context: The invocation context returned by :func:`record_invocation`
+      (or a workflow scope's ``otel_context``).
+    invocation_id: The resolved ``InvocationContext.invocation_id``.
+  """
+  if not invocation_id:
+    return
+  scope = _workflow_scope(otel_context)
+  if scope is None:
+    return
+  span = trace.get_current_span(otel_context)
+  # Only stamp when ``otel_context`` owns this workflow span, not when it
+  # merely inherited an enclosing workflow's scope (for example, a schema v1
+  # BaseAgent started via AgentTool inside a workflow).
+  if span is not trace.get_current_span(scope.otel_context):
+    return
+  if span.is_recording():
+    span.set_attribute("gcp.vertex.agent.invocation_id", invocation_id)
+
+
 @dataclasses.dataclass
 class _SkillTelemetryCommon:
   """Common attributes for skill related telemetry.
@@ -1162,6 +1193,12 @@ async def record_inference_telemetry(
       ):
         _metrics.record_client_operation_duration(
             agent_name=agent.name,
+            elapsed_s=elapsed_s,
+            llm_request=llm_request,
+            responses=tel_ctx.llm_responses,
+            error=error,
+        )
+        _metrics.record_client_inference_duration(
             elapsed_s=elapsed_s,
             llm_request=llm_request,
             responses=tel_ctx.llm_responses,

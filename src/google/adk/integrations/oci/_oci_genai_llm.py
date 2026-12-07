@@ -25,7 +25,6 @@ import logging
 import os
 from typing import Any
 from typing import AsyncGenerator
-from typing import Optional
 from typing import TYPE_CHECKING
 
 from google.genai import types
@@ -48,7 +47,7 @@ __all__ = ["OCIGenAILlm"]
 logger = logging.getLogger("google_adk." + __name__)
 
 
-def _to_oci_role(role: Optional[str]) -> str:
+def _to_oci_role(role: str | None) -> str:
   """Map ADK content role to OCI GenAI role string."""
   if role in ("model", "assistant"):
     return "ASSISTANT"
@@ -57,7 +56,7 @@ def _to_oci_role(role: Optional[str]) -> str:
 
 def _build_response_format(
     cfg: types.GenerateContentConfig, oci_models: Any
-) -> Optional[Any]:
+) -> Any | None:
   """Map google.genai response config to OCI ResponseFormat.
 
   - ``response_schema`` (Pydantic class, dict, or genai Schema) →
@@ -111,8 +110,8 @@ def _media_blocks_for_part(part: types.Part) -> list[Any]:
   """
   import oci.generative_ai_inference.models as oci_models
 
-  url: Optional[str] = None
-  mime: Optional[str] = None
+  url: str | None = None
+  mime: str | None = None
 
   if part.inline_data and part.inline_data.data is not None:
     mime = part.inline_data.mime_type or "application/octet-stream"
@@ -393,14 +392,14 @@ class OCIGenAILlm(BaseLlm):
   """
 
   model: str = "google.gemini-2.5-flash"
-  endpoint_id: Optional[str] = None
-  compartment_id: Optional[str] = None
-  service_endpoint: Optional[str] = None
+  endpoint_id: str | None = None
+  compartment_id: str | None = None
+  service_endpoint: str | None = None
   auth_type: str = "API_KEY"
   auth_profile: str = "DEFAULT"
   auth_file_location: str = "~/.oci/config"
   max_tokens: int = 2048
-  reasoning_effort: Optional[str] = None
+  reasoning_effort: str | None = None
 
   @classmethod
   @override
@@ -504,7 +503,7 @@ class OCIGenAILlm(BaseLlm):
         ] + messages
 
     # Convert tool declarations if present
-    oci_tools: Optional[list[Any]] = None
+    oci_tools: list[Any] | None = None
     if llm_request.config and llm_request.config.tools:
       first_tool = llm_request.config.tools[0]
       if (

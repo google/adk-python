@@ -623,6 +623,7 @@ _GRPC_DEADLINE_EXCEEDED = 4
 _GRPC_NOT_FOUND = 5
 _GRPC_ALREADY_EXISTS = 6
 _GRPC_PERMISSION_DENIED = 7
+_GRPC_ABORTED = 10
 _GRPC_OUT_OF_RANGE = 11
 _GRPC_INTERNAL = 13
 _GRPC_UNAVAILABLE = 14
@@ -2892,7 +2893,8 @@ class BigQueryLoggerConfig:
         Each agent's ``instruction`` in the trace is the one logged by
         ``AGENT_STARTING``; when none was logged (for example a callable
         ``InstructionProvider``), it falls back to the earliest non-empty
-        ``system_prompt`` logged for that agent in the session's
+        ``system_prompt`` logged for that agent in the turn or session scope,
+        and then to the earliest non-empty ``system_prompt`` in the session's
         ``LLM_REQUEST`` events. For ``AGENT_RESPONSE``, a non-blank string
         ``$.text_summary`` (such as from a custom ``content_formatter``) takes
         precedence over ``$.response``.
@@ -4501,10 +4503,13 @@ class BatchProcessor:
                 return
               if error_code in [
                   _GRPC_DEADLINE_EXCEEDED,
+                  _GRPC_ABORTED,
                   _GRPC_INTERNAL,
                   _GRPC_UNAVAILABLE,
               ]:
-                raise _RetryableWriteResponseError(error_message)
+                raise _RetryableWriteResponseError(
+                    f"{error_code}: {error_message}"
+                )
 
               if "schema mismatch" in error_message.lower():
                 logger.error(
@@ -4584,6 +4589,7 @@ class BatchProcessor:
           ServiceUnavailable,
           TooManyRequests,
           InternalServerError,
+          api_exceptions.Aborted,
           _RetryableWriteResponseError,
           asyncio.TimeoutError,
       ) as e:
@@ -4595,9 +4601,10 @@ class BatchProcessor:
           if self.exactly_once_delivery and had_ambiguous_send:
             self._desync_stream()
           logger.error(
-              "BigQuery Batch Dropped after %s attempts. Last error: %s."
+              "BigQuery Batch Dropped after %s attempts. Last error: %s: %s."
               " Total rows dropped (retry exhausted): %s",
               self.retry_config.max_retries + 1,
+              type(e).__name__,
               e,
               total,
           )
@@ -4608,9 +4615,10 @@ class BatchProcessor:
         )
         logger.warning(
             "BigQuery write failed (Attempt %s), retrying in %.2fs..."
-            " Error: %s",
+            " Error: %s: %s",
             attempt,
             sleep_time,
+            type(e).__name__,
             e,
         )
         await asyncio.sleep(sleep_time)
@@ -6107,7 +6115,8 @@ WHERE
 # ``google.cloud.aiplatform.v1beta1.AgentData`` JSON in a ``trace`` column
 # for agent evaluation:
 # - USER_MESSAGE_RECEIVED becomes user text; TOOL_STARTING and HITL_*_REQUEST
-#   a function_call; AGENT_TRANSFER a ``transfer_to_agent`` function_call; and
+#   a function_call; AGENT_TRANSFER a ``transfer_to_agent`` function_call
+#   paired with an empty ``transfer_to_agent`` function_response; and
 #   TOOL_COMPLETED and HITL_*_REQUEST_COMPLETED a function_response whose
 #   non-object result is wrapped as ``{"result": ...}``.  TOOL_ERROR, which is
 #   logged instead of TOOL_COMPLETED when a tool raises, becomes a
@@ -6144,9 +6153,11 @@ WHERE
 #   with ``TO_JSON_STRING``).
 # - An agent's ``instruction`` comes from its latest AGENT_STARTING event.
 #   Where none logged one (a callable ``InstructionProvider`` is not logged as
-#   text), it falls back to ``logged_system_prompt`` from
-#   ``SessionAgentPrompts``, the earliest non-empty ``system_prompt`` logged
-#   for that agent in the session's LLM_REQUEST events.
+#   text), it falls back to ``scoped_system_prompt`` from ``AgentLatest`` (the
+#   earliest non-empty ``system_prompt`` logged for that agent in the turn or
+#   session scope) and then to ``logged_system_prompt`` from
+#   ``SessionAgentPrompts`` (the earliest non-empty ``system_prompt`` logged
+#   for that agent in the session's LLM_REQUEST events).
 # - ``trace`` holds only ``agents`` and ``turns``, and every nested object uses
 #   proto field names only, because unknown fields are rejected.
 # - No output column is named ``status``, avoiding collisions with
@@ -6154,7 +6165,8 @@ WHERE
 # - Tool metrics (``tool_call_count``, ``tool_error_count``,
 #   ``distinct_tools_used`` and the consecutive-call columns) skip the
 #   ``transfer_to_agent`` tool, whose handoff the trace carries as the
-#   AGENT_TRANSFER function_call, and the ``adk_request_credential``,
+#   AGENT_TRANSFER function_call and paired function_response, and the
+#   ``adk_request_credential``,
 #   ``adk_request_confirmation`` and ``adk_request_input`` tools, which the
 #   framework calls to pause for a credential, a confirmation or the user's
 #   input.  A TOOL_STARTING row that names no tool is not a tool call, though
@@ -6512,6 +6524,17 @@ class BigQueryAgentAnalyticsPlugin(BasePlugin):
     # client and the executor it is not invalidated by shutdown, fork, or
     # pickling, and the check is not repeated once it has passed.
     self._schema_ready = False
+    # Whether the table inspected by the current _ensure_schema_exists pass
+    # carried the adk_schema_version label: None when the pass inspected no
+    # existing table (it created the table, get_table failed, or
+    # auto_schema_upgrade is off), True when the label was present with any
+    # value, and False when it was absent. Each pass resets it, as do fork
+    # and pickling, so it is valid only during that pass and its
+    # on_schema_error callback. Downstream subclass `on_schema_error` callbacks
+    # read this private probe to distinguish ADK-managed tables from
+    # pre-existing foreign tables, so keep its name and semantics stable
+    # alongside unit tests.
+    self._last_upgrade_table_had_schema_version: bool | None = None
     self._offload_disabled_warned = False
     # Workflow observation segments of the runner calls in flight, keyed by
     # invocation ID: before_run_callback opens a call's segment, and
@@ -7404,6 +7427,7 @@ class BigQueryAgentAnalyticsPlugin(BasePlugin):
       google.cloud.exceptions.GoogleCloudError: The table could not be read
         or created, or a required schema upgrade failed.
     """
+    self._last_upgrade_table_had_schema_version = None
     client = self._require_client()
     self._require_schema()
     try:
@@ -7495,12 +7519,12 @@ class BigQueryAgentAnalyticsPlugin(BasePlugin):
         copy of the existing field with the missing sub-fields
         appended.
     """
-    existing_by_name = {f.name: f for f in existing}
+    existing_by_name = {f.name.lower(): f for f in existing}
     new_fields: list[bq_schema.SchemaField] = []
     updated_records: list[bq_schema.SchemaField] = []
 
     for desired_field in desired:
-      existing_field = existing_by_name.get(desired_field.name)
+      existing_field = existing_by_name.get(desired_field.name.lower())
       if existing_field is None:
         new_fields.append(desired_field)
         continue
@@ -7530,18 +7554,15 @@ class BigQueryAgentAnalyticsPlugin(BasePlugin):
           # Build a merged sub-field list.
           merged_sub = list(existing_field.fields)
           # Replace updated nested records in-place.
-          updated_names = {f.name for f in sub_updated}
+          updated_by_name = {f.name.lower(): f for f in sub_updated}
           merged_sub = [
-              next(u for u in sub_updated if u.name == f.name)
-              if f.name in updated_names
-              else f
-              for f in merged_sub
+              updated_by_name.get(f.name.lower(), f) for f in merged_sub
           ]
           # Append entirely new sub-fields.
           merged_sub.extend(sub_new)
           # Rebuild via API representation to preserve all
           # existing field attributes (policy_tags, etc.).
-          api_repr = existing_field.to_api_repr()
+          api_repr = dict(existing_field.to_api_repr())
           api_repr["fields"] = [sf.to_api_repr() for sf in merged_sub]
           updated_records.append(bq_schema.SchemaField.from_api_repr(api_repr))
 
@@ -7558,13 +7579,14 @@ class BigQueryAgentAnalyticsPlugin(BasePlugin):
         existing_table: The current BigQuery table object.
     """
     schema = self._require_schema()
+    stored_version = (existing_table.labels or {}).get(
+        _SCHEMA_VERSION_LABEL_KEY
+    )
+    self._last_upgrade_table_had_schema_version = stored_version is not None
     new_fields, updated_records = self._schema_fields_match(
         list(existing_table.schema or []), schema
     )
 
-    stored_version = (existing_table.labels or {}).get(
-        _SCHEMA_VERSION_LABEL_KEY
-    )
     # No-op only when there is genuinely nothing to add AND the version label
     # is current. We must NOT early-return on the label alone: ``self._schema``
     # is projection-dependent, so relaxing ``payload_column_denylist``
@@ -7580,12 +7602,10 @@ class BigQueryAgentAnalyticsPlugin(BasePlugin):
 
     if new_fields or updated_records:
       # Build merged top-level schema.
-      updated_names = {f.name for f in updated_records}
+      updated_by_name = {f.name.lower(): f for f in updated_records}
       merged = [
-          next(u for u in updated_records if u.name == f.name)
-          if f.name in updated_names
-          else f
-          for f in existing_table.schema
+          updated_by_name.get(f.name.lower(), f)
+          for f in existing_table.schema or []
       ]
       merged.extend(new_fields)
       existing_table.schema = merged
@@ -8271,6 +8291,7 @@ class BigQueryAgentAnalyticsPlugin(BasePlugin):
     state["_setup_failures"] = 0
     state["_setup_retry_at"] = 0.0
     state["_is_shutting_down"] = False
+    state["_last_upgrade_table_had_schema_version"] = None
     state["_init_pid"] = 0
     return state
 
@@ -8310,6 +8331,7 @@ class BigQueryAgentAnalyticsPlugin(BasePlugin):
     # Runner calls in flight are not pickled, and pickles from older code have
     # no segment map.
     self._workflow_segments = {}
+    self._last_upgrade_table_had_schema_version = None
     if getattr(self, "config", None) is not None and isinstance(
         getattr(self.config, "__dict__", None), dict
     ):
@@ -8384,6 +8406,7 @@ class BigQueryAgentAnalyticsPlugin(BasePlugin):
     self._setup_failures = 0
     self._setup_retry_at = 0.0
     self._is_shutting_down = False
+    self._last_upgrade_table_had_schema_version = None
     self._init_pid = os.getpid()
 
   def _count_local_drop(self, reason: str, count: int = 1) -> None:

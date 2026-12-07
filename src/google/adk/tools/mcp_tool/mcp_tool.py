@@ -52,8 +52,8 @@ from ...utils._callable_utils import unwrap_callable
 from ...utils._function_call_names import REQUEST_CONFIRMATION_FUNCTION_CALL_NAME
 from ...utils._function_call_names import REQUEST_EUC_FUNCTION_CALL_NAME
 from ...utils._function_call_names import REQUEST_INPUT_FUNCTION_CALL_NAME
-from ...utils._sync_runner import _invoke_callable
-from ...utils._sync_runner import _is_async_callable
+from ...utils._sync_runner import invoke_callable as _invoke_callable
+from ...utils._sync_runner import is_async_callable as _is_async_callable
 from ...utils.context_utils import find_context_parameter
 # `is_feature_enabled(FeatureName._MCP_GRACEFUL_ERROR_HANDLING)` gates the
 # error-boundary and transport-crash-detection behavior added in this module.
