@@ -33,6 +33,7 @@ from ..features import experimental
 from ..features import FeatureName
 from ..models._reasoning_details_envelope import drop_reasoning_details_carrier_turns
 from ..models._reasoning_details_envelope import is_reasoning_details_envelope
+from ..models._reasoning_details_envelope import strip_reasoning_details_envelopes
 from ..models.base_llm_connection import BaseLlmConnection
 from ..models.base_llm_connection import RealtimeInput
 from ..models.llm_request import LlmRequest
@@ -687,6 +688,13 @@ class CascadeLiveConnection(BaseLlmConnection):
     ) as responses:
       async for response in responses:
         if response.error_code:
+          if response.content is not None:
+            original = [response.content]
+            stripped = strip_reasoning_details_envelopes(original)
+            if stripped is not original:
+              response = response.model_copy(
+                  update={'content': stripped[0] if stripped else None}
+              )
           self._emit(response)
           return
         if not response.content or not response.content.parts:

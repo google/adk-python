@@ -785,6 +785,41 @@ async def test_reasoning_details_carrier_reaches_private_tool_history_only(
 
 
 @pytest.mark.asyncio
+async def test_reasoning_details_envelope_is_not_emitted_on_turn_error():
+  envelope = (
+      b'{"adk_reasoning_details":'
+      b'[{"type":"reasoning.encrypted","data":"YWJj"}]}'
+  )
+  reasoner = ScriptedReasoner(
+      turns=[[
+          LlmResponse(
+              error_code=types.FinishReason.MAX_TOKENS,
+              content=types.Content(
+                  role='model',
+                  parts=[
+                      types.Part(thought=True, thought_signature=envelope),
+                      types.Part(text='Partial answer'),
+                  ],
+              ),
+          )
+      ]]
+  )
+  connection = CascadeLiveConnection(
+      LlmRequest(), reasoner, FakeStt(), FakeTts()
+  )
+  try:
+    await connection.send_content(_user(_UTTERANCE))
+    error, completion = await _drain_turn(connection)
+  finally:
+    await connection.close()
+
+  assert error.error_code == types.FinishReason.MAX_TOKENS
+  assert error.content is not None
+  assert error.content.parts == [types.Part(text='Partial answer')]
+  assert completion.turn_complete
+
+
+@pytest.mark.asyncio
 async def test_thoughts_do_not_reach_history_via_the_aggregate():
   """Thought filtering has to hold for the aggregate, not just the egress.
 

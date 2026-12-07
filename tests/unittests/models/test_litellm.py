@@ -15633,12 +15633,10 @@ async def test_content_to_message_param_no_replay_when_no_entry_matches():
 
 @pytest.mark.asyncio
 async def test_generate_content_async_stream_keeps_repeated_reasoning_details_once():
-  # A client that repeats the array on several deltas must not get it back
-  # twice: duplicate entries are not what the model produced.
-  details_delta = Delta(
-      role="assistant",
-      reasoning_details=_OPENROUTER_REASONING_DETAILS,
-  )
+  # The signature and encrypted data identify these as complete entries.
+  # An unsigned summary cannot be distinguished from an identical fragment.
+  details = _OPENROUTER_REASONING_DETAILS[:2]
+  details_delta = Delta(role="assistant", reasoning_details=details)
   mock_completion = Mock(
       side_effect=[
           iter([
@@ -15681,14 +15679,45 @@ async def test_generate_content_async_stream_keeps_repeated_reasoning_details_on
   assert len(carriers) == 1
   assert (
       _decode_reasoning_details_envelope(carriers[0].thought_signature)
-      == _OPENROUTER_REASONING_DETAILS
+      == details
   )
 
 
 @pytest.mark.asyncio
+async def test_streamed_envelope_without_finish_is_not_a_clean_stop():
+  chunk = ModelResponseStream(
+      model="openai/gpt-5",
+      choices=[
+          StreamingChoices(
+              delta=Delta(reasoning_details=[_OPENROUTER_REASONING_DETAILS[1]])
+          )
+      ],
+  )
+  model = LiteLlm(
+      model="openrouter/openai/gpt-5",
+      llm_client=MockLLMClient(Mock(), Mock(return_value=iter([chunk]))),
+  )
+  (final,) = [
+      response
+      async for response in model.generate_content_async(
+          LlmRequest(contents=[types.UserContent("Hello")]), stream=True
+      )
+  ]
+
+  assert not final.partial
+  assert final.error_code is not None
+  assert final.finish_reason != types.FinishReason.STOP
+  assert final.content is not None and final.content.parts
+  assert _decode_reasoning_details_envelope(
+      final.content.parts[0].thought_signature
+  ) == [_OPENROUTER_REASONING_DETAILS[1]]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("repeat_fragment", [False, True])
+@pytest.mark.parametrize("signature_after_finish", [False, True])
 async def test_generate_content_async_stream_rejoins_a_split_reasoning_entry(
-    repeat_fragment,
+    repeat_fragment, signature_after_finish
 ):
   # A client can deliver one signed entry across several deltas that share
   # the entry's index, the signature coming only with a later delta. The
@@ -15771,6 +15800,25 @@ async def test_generate_content_async_stream_rejoins_a_split_reasoning_entry(
           ],
       ),
   ]
+  if signature_after_finish:
+    # Some clients deliver trailing metadata after the finish marker. The
+    # signature has already made it to ADK, unlike the LiteLLM wrapper drop.
+    stream_chunks[-1] = ModelResponseStream(
+        model=reported,
+        choices=[
+            StreamingChoices(
+                finish_reason="tool_calls", delta=Delta(tool_calls=[tool_call])
+            )
+        ],
+    )
+    stream_chunks.append(
+        ModelResponseStream(
+            model=reported,
+            choices=[
+                StreamingChoices(delta=Delta(reasoning_details=[signed_delta]))
+            ],
+        )
+    )
   expected_text = _OPENROUTER_REASONING_DETAILS[0]["text"]
   if repeat_fragment:
     # An identical text delta may be a real second token, not a whole
@@ -15929,12 +15977,27 @@ def test_streamed_summary_and_encrypted_entries_with_shared_index():
       {**summary_start, "summary": "Weighed Weighed "}
   ]
 
+  grouped = _StreamedReasoningDetails()
+  for _ in range(2):
+    grouped.fold([summary_start, encrypted], "openai/gpt-5")
+  assert grouped.entries() == [
+      {**summary_start, "summary": "Weighed Weighed "},
+      encrypted,
+  ]
 
-@pytest.mark.parametrize("entry_type", ["reasoning.text", "reasoning.summary"])
-def test_streamed_distinct_entries_do_not_share_a_slot(entry_type):
+
+@pytest.mark.parametrize(
+    "entry_type, second_id",
+    [
+        ("reasoning.text", "second"),
+        ("reasoning.text", "first"),
+        ("reasoning.summary", "second"),
+    ],
+)
+def test_streamed_distinct_entries_do_not_share_a_slot(entry_type, second_id):
   field = "text" if entry_type == "reasoning.text" else "summary"
   first = {"type": entry_type, "index": 0, "id": "first", field: "One"}
-  second = {**first, "id": "second", field: "Two"}
+  second = {**first, "id": second_id, field: "Two"}
   if field == "text":
     first["signature"] = "sig-one"
     second["signature"] = "sig-two"

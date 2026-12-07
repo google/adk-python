@@ -1258,11 +1258,10 @@ class _StreamedReasoningDetails:
   summary fragments sharing an `index` are joined when their known identities
   agree (in arrival order, with metadata from the delta that carries it).
   OpenAI `openai-responses-v1` can reuse `index: 0` across types, so different
-  types never share one entry. Encrypted entries are opaque, discrete blobs and are never
-  merged. An array delivered a second time unchanged can be collapsed for
-  complete entries, but identical unsigned text or summary fragments are
-  still appended in order. Only the received deltas are inspected; a stream
-  of plain reasoning text costs one check per part.
+  types never share one entry. Encrypted entries are opaque, discrete blobs
+  and are never merged. Exact repeats of complete entries are kept once;
+  indexed unsigned text or summary fragments always append in order. Only
+  the received deltas are inspected.
   """
 
   def __init__(self) -> None:
@@ -1271,28 +1270,12 @@ class _StreamedReasoningDetails:
     self._slot_of_id: dict[tuple[str, int, str], int] = {}
     self._text_fragments: dict[int, dict[str, list[str]]] = {}
     self._seen_complete: set[str] = set()
-    self._seen_complete_arrays: set[str] = set()
     self.model: str | None = None
 
   def fold(self, details: list[dict[str, Any]], model: str | None) -> None:
     """Adds one delivered array to the folded entries."""
     if model and not self.model:
       self.model = model
-
-    # A repeated multi-entry complete array is a retransmission, not more
-    # reasoning. An incomplete delta is not collapsed this way: an identical
-    # text or summary fragment may be a real second token. Summary entries
-    # carry no signature, so their provider id marks them complete here.
-    if len(details) > 1 and all(
-        entry.get("type") == "reasoning.encrypted"
-        or entry.get("signature")
-        or (entry.get("type") == "reasoning.summary" and entry.get("id"))
-        for entry in details
-    ):
-      array_key = json.dumps(details, sort_keys=True, default=str)
-      if array_key in self._seen_complete_arrays:
-        return
-      self._seen_complete_arrays.add(array_key)
 
     def append_once(entry: dict[str, Any]) -> None:
       key = json.dumps(entry, sort_keys=True, default=str)
@@ -1326,20 +1309,26 @@ class _StreamedReasoningDetails:
           if isinstance(entry_id, str) and entry_id
           else None
       )
+      # IDs can appear on unsigned fragments and do not prove completion.
+      # Deduplicate only independently of the containing delta's other entries.
+      signature = entry.get("signature")
+      if signature:
+        key = json.dumps(entry, sort_keys=True, default=str)
+        if key in self._seen_complete:
+          continue
+        self._seen_complete.add(key)
+
       slot_index = self._slot_of_id.get(id_key) if id_key else None
       if slot_index is None:
         slot_index = self._slot_of_type_index.get(index_key)
-        if slot_index is not None:
-          previous = self._slots[slot_index]
-          # Distinct provider IDs are separate entries even when an index is
-          # reused. A new signature likewise cannot complete an already signed
-          # entry. Do not silently discard either block on the next request.
-          if (id_key and previous.get("id") and previous["id"] != entry_id) or (
-              previous.get("signature")
-              and entry.get("signature")
-              and previous["signature"] != entry["signature"]
-          ):
-            slot_index = None
+      if slot_index is not None:
+        previous = self._slots[slot_index]
+        if (id_key and previous.get("id") and previous["id"] != entry_id) or (
+            previous.get("signature")
+            and signature
+            and previous["signature"] != signature
+        ):
+          slot_index = None
       if slot_index is not None:
         if id_key:
           self._slot_of_id[id_key] = slot_index
@@ -1359,14 +1348,11 @@ class _StreamedReasoningDetails:
           if key != field and slot.get(key) is None and value is not None:
             slot[key] = value
         continue
-      key = json.dumps(entry, sort_keys=True, default=str)
-      if key not in self._seen_complete:
-        self._seen_complete.add(key)
-        self._slots.append(dict(entry))
-        slot_index = len(self._slots) - 1
-        self._slot_of_type_index[index_key] = slot_index
-        if id_key:
-          self._slot_of_id[id_key] = slot_index
+      self._slots.append(dict(entry))
+      slot_index = len(self._slots) - 1
+      self._slot_of_type_index[index_key] = slot_index
+      if id_key:
+        self._slot_of_id[id_key] = slot_index
 
   def entries(self) -> list[dict[str, Any]] | None:
     """Returns the folded entries, or None when none was delivered."""
@@ -5549,17 +5535,6 @@ class LiteLlm(BaseLlm):
           *, has_tool_calls: bool
       ) -> list[types.Part] | None:
         thought_parts = _aggregate_streaming_thought_parts(reasoning_parts)
-        # The envelopes delivered across the deltas were folded away as they
-        # arrived; the final response carries the folded array once, on the
-        # same carrier a non-streamed response uses.
-        folded_details = folded_details_state.entries()
-        if folded_details:
-          thought_parts = [
-              *thought_parts,
-              *_attach_reasoning_details_envelope(
-                  [], folded_details, model=folded_details_state.model
-              ),
-          ]
         if not thought_parts:
           return None
         if include_thoughts is False:
@@ -5694,14 +5669,12 @@ class LiteLlm(BaseLlm):
         return llm_response
 
       def _reset_stream_buffers() -> None:
-        nonlocal reasoning_parts, folded_details_state, last_finish_reason
-        nonlocal saw_structured_tool_calls
+        nonlocal reasoning_parts, last_finish_reason, saw_structured_tool_calls
         text_parts.clear()
         raw_text_parts.clear()
         text_tracker.reset()
         saw_structured_tool_calls = False
         reasoning_parts = []
-        folded_details_state = _StreamedReasoningDetails()
         function_calls.clear()
         pending_signatures.clear()
         tool_call_trackers.clear()
@@ -5966,6 +5939,8 @@ class LiteLlm(BaseLlm):
           )
           _reset_stream_buffers()
 
+      folded_details = folded_details_state.entries()
+
       # The in-loop finalizers only fire on the reasons known to end a stream,
       # so any other terminal reason ("content_filter" above all) reaches the
       # end of the stream with the buffers still full. Finalize with the reason
@@ -5996,7 +5971,15 @@ class LiteLlm(BaseLlm):
           )
         _reset_stream_buffers()
 
-      if (text_parts or reasoning_parts) and not aggregated_llm_response:
+      if (
+          text_parts
+          or reasoning_parts
+          or (
+              folded_details
+              and include_thoughts is not False
+              and not aggregated_llm_response_with_tool_call
+          )
+      ) and not aggregated_llm_response:
         aggregated_llm_response = _finalize_text_response(
             model_version=resolved_model_version,
             finish_reason=(
@@ -6018,6 +6001,25 @@ class LiteLlm(BaseLlm):
             model_version=resolved_model_version,
             finish_reason=last_finish_reason or "stop",
         )
+
+      # Reasoning details belong to the whole provider response. In particular,
+      # a transport can still deliver a signature after we have finalized the
+      # tool-call arguments. Attach the array once, just before emission.
+      if folded_details:
+        tool_response = aggregated_llm_response_with_tool_call
+        if tool_response and tool_response.get_function_calls():
+          target = tool_response
+        elif include_thoughts is not False:
+          target = aggregated_llm_response
+        else:
+          target = None
+        if target is not None and target.content is not None:
+          target.content.parts = [
+              *_attach_reasoning_details_envelope(
+                  [], folded_details, model=folded_details_state.model
+              ),
+              *(target.content.parts or []),
+          ]
 
       # waiting until streaming ends to yield the llm_response as litellm tends
       # to send chunk that contains usage_metadata after the chunk with
