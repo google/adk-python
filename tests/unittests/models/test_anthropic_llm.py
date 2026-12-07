@@ -3304,6 +3304,40 @@ def test_content_to_message_param_keeps_tool_call_with_signature(envelope):
   )
 
 
+@pytest.mark.parametrize("thought", [False, True])
+def test_content_to_message_param_keeps_tool_call_beside_envelope_text(thought):
+  """Reasoning text and a tool call on one part are both converted."""
+  from google.adk.models.anthropic_llm import content_to_message_param
+
+  envelope = _reasoning_details_envelope()
+  part = types.Part(
+      text="Let me think.",
+      thought=thought,
+      thought_signature=envelope,
+      function_call=types.FunctionCall(
+          id="call-1", name="get_weather", args={}
+      ),
+  )
+
+  message = content_to_message_param(types.Content(role="model", parts=[part]))
+
+  text_block = (
+      {"type": "thinking", "thinking": "Let me think.", "signature": ""}
+      if thought
+      else {"type": "text", "text": "Let me think."}
+  )
+  assert message["content"] == [
+      text_block,
+      {
+          "type": "tool_use",
+          "id": "call-1",
+          "name": "get_weather",
+          "input": {},
+      },
+  ]
+  assert part.thought_signature == envelope
+
+
 def test_message_to_generate_content_response_with_thinking():
   """Message with ThinkingBlock + TextBlock yields both parts."""
   from google.adk.models.anthropic_llm import message_to_generate_content_response

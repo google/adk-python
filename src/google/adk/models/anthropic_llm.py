@@ -927,6 +927,27 @@ def _content_to_message_param(
       logger.warning("Dropping a thought signature from another model.")
       continue
 
+    # One Part can carry reasoning text and a function call together. Convert
+    # both when its signature is an envelope: the text/thinking conversion
+    # alone would otherwise silently drop the call.
+    if (
+        part.text
+        and part.function_call
+        and is_reasoning_details_envelope(part.thought_signature)
+    ):
+      message_block.append(
+          _part_to_message_block(
+              part.model_copy(
+                  update={"function_call": None, "thought_signature": None}
+              ),
+              sanitizer,
+              downloads,
+          )
+      )
+      part = part.model_copy(
+          update={"thought_signature": None, "thought": None, "text": None}
+      )
+
     # The reasoning_details of an OpenRouter turn ride on a textless thought
     # part (see lite_llm). It is not Claude state, so nothing is sent for it.
     if not part.text and is_reasoning_details_envelope(part.thought_signature):
