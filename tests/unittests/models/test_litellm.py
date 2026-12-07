@@ -16036,6 +16036,43 @@ def test_streamed_plain_reasoning_parts_are_decoded_once_each():
   assert folded.entries() is None
 
 
+@pytest.mark.parametrize("field", ["text", "summary"])
+def test_streamed_unindexed_unsigned_fragments_are_not_deduplicated(field):
+  # The index is optional on the wire. Without it, two identical unsigned
+  # fragments can be two real tokens; treating them as retransmissions drops
+  # reasoning text that the follow-up request must carry.
+  entry_type = f"reasoning.{field}"
+  fragment = {"type": entry_type, field: "same"}
+  folded = _StreamedReasoningDetails()
+
+  folded.fold([fragment, dict(fragment)], "openai/gpt-5")
+
+  assert folded.entries() == [fragment, fragment]
+
+
+@pytest.mark.parametrize("entry_id", [None, "shared"])
+def test_streamed_unsigned_text_after_a_signed_entry_stays_separate(entry_id):
+  # A signature marks the preceding text entry complete. A later unsigned
+  # fragment is another entry, even when it reuses the index or ID; merging it
+  # into the signed slot would drop its text from the replayed array.
+  signed = {
+      "type": "reasoning.text",
+      "text": "first",
+      "signature": "sig-one",
+      "index": 0,
+  }
+  unsigned = {"type": "reasoning.text", "text": "second", "index": 0}
+  if entry_id:
+    signed["id"] = entry_id
+    unsigned["id"] = entry_id
+  folded = _StreamedReasoningDetails()
+
+  folded.fold([signed], "openai/gpt-5")
+  folded.fold([unsigned], "openai/gpt-5")
+
+  assert folded.entries() == [signed, unsigned]
+
+
 def test_append_fallback_user_content_skips_transient_content():
   transient = types.Content(
       role="user", parts=[types.Part.from_text(text="dynamic instruction")]

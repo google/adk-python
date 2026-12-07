@@ -1260,7 +1260,8 @@ class _StreamedReasoningDetails:
   OpenAI `openai-responses-v1` can reuse `index: 0` across types, so different
   types never share one entry. Encrypted entries are opaque, discrete blobs
   and are never merged. Exact repeats of complete entries are kept once;
-  indexed unsigned text or summary fragments always append in order. Only
+  unsigned text or summary fragments always append in order, with or without
+  an index, and a signed entry never absorbs a later unsigned fragment. Only
   the received deltas are inspected.
   """
 
@@ -1287,7 +1288,15 @@ class _StreamedReasoningDetails:
       index = entry.get("index")
       entry_type = entry.get("type")
       if not isinstance(index, int) or isinstance(index, bool):
-        append_once(entry)
+        # The index is optional on the wire. Without it an unsigned text or
+        # summary entry is not known to be complete, so an exact repeat can be
+        # another real token rather than a retransmission. Keep both.
+        if entry_type in ("reasoning.text", "reasoning.summary") and not (
+            entry.get("signature")
+        ):
+          self._slots.append(dict(entry))
+        else:
+          append_once(entry)
         continue
 
       # Encrypted entries are opaque, discrete blobs: the same index may be
@@ -1328,6 +1337,14 @@ class _StreamedReasoningDetails:
             and signature
             and previous["signature"] != signature
         ):
+          slot_index = None
+        elif (
+            previous.get("signature")
+            and not signature
+            and isinstance(entry.get(field), str)
+        ):
+          # The previous entry is complete. Later unsigned text is another
+          # entry, not more content for the signed one; merging would drop it.
           slot_index = None
       if slot_index is not None:
         if id_key:
