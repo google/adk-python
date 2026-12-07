@@ -700,7 +700,7 @@ class GeminiLlmConnection(BaseLlmConnection):
                 role='system',
                 parts=[types.Part.from_text(text=system_instruction)],
             )
-            if system_instruction
+            if system_instruction is not None
             else None
         ),
         tools=tools,
