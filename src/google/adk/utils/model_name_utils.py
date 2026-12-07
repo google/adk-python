@@ -254,22 +254,50 @@ def _supports_builtin_tools_with_function_calling(
 
 
 def _is_gemini_3_x_live(model_string: str | None) -> bool:
-  """Check if the model is a Gemini 3.x Live model.
+  """Check if the model is a Gemini 3.0 or later Live model.
 
   Args:
     model_string: The model name
 
   Returns:
-    True if it's a Gemini 3.x Live model, False otherwise
+    True if it's a Gemini 3.0 or later Live model, False otherwise
   """
   if not model_string:
     return False
   model_name = extract_model_name(model_string)
   return (
-      model_name.startswith('gemini-3.')
+      _is_gemini_3_or_newer(model_string)
       and '-live' in model_name
-      and not is_gemini_3_5_live_translate(model_string)
+      and not _is_gemini_live_translate(model_string)
   )
+
+
+def _is_gemini_4_or_newer_live(model_string: str | None) -> bool:
+  """Check if the model is a Gemini 4.0 or later Live model.
+
+  Args:
+    model_string: The model name
+
+  Returns:
+    True if it's a Gemini 4.0 or later Live model, False otherwise
+  """
+  major = _gemini_major_version(model_string)
+  return major is not None and major >= 4 and _is_gemini_3_x_live(model_string)
+
+
+def _is_gemini_live_translate(model_string: str | None) -> bool:
+  """Check if the model is a Gemini Live Translate model of any version.
+
+  Args:
+    model_string: The model name
+
+  Returns:
+    True if it's a Gemini Live Translate model, False otherwise
+  """
+  if not model_string:
+    return False
+  model_name = extract_model_name(model_string)
+  return model_name.startswith('gemini-') and '-live-translate' in model_name
 
 
 def is_gemini_3_5_live_translate(model_string: str | None) -> bool:

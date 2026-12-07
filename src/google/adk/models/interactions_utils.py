@@ -976,6 +976,9 @@ class _StreamState:
   fc_parts_by_index: dict[int, types.Part] = dataclasses.field(
       default_factory=dict
   )
+  function_result_steps_by_index: dict[int, FunctionResultStep] = (
+      dataclasses.field(default_factory=dict)
+  )
   web_search_queries: list[str] = dataclasses.field(default_factory=list)
   grounding_chunks: list[types.GroundingChunk] = dataclasses.field(
       default_factory=list
@@ -1257,12 +1260,22 @@ def _handle_text_annotation(
 
 
 def _handle_function_result(
-    delta: FunctionResultDelta, state: _StreamState, interaction_id: str | None
+    delta: FunctionResultDelta,
+    state: _StreamState,
+    interaction_id: str | None,
+    index: int,
 ) -> LlmResponse | None:
+  step = state.function_result_steps_by_index.get(index)
+  call_id = step.call_id if step is not None else None
+  if call_id is None:
+    # The delta type declares no call_id, but older servers send one anyway.
+    extra_call_id = (delta.model_extra or {}).get('call_id')
+    if isinstance(extra_call_id, str):
+      call_id = extra_call_id
   part = types.Part(
       function_response=types.FunctionResponse(
-          id=delta.call_id or '',
-          name=delta.name,
+          id=call_id or '',
+          name=delta.name or (step.name if step is not None else None),
           response=_function_result_to_response(delta.result),
       )
   )
@@ -1330,6 +1343,8 @@ def convert_interaction_event_to_llm_response(
           turn_complete=False,
           interaction_id=interaction_id,
       )
+    if isinstance(event.step, FunctionResultStep):
+      state.function_result_steps_by_index[event.index] = event.step
 
   elif isinstance(event, StepDelta):
     if event.metadata and event.metadata.total_usage is not None:
@@ -1360,7 +1375,7 @@ def convert_interaction_event_to_llm_response(
     elif isinstance(delta, TextAnnotationDelta):
       return _handle_text_annotation(delta, state, interaction_id)
     elif isinstance(delta, FunctionResultDelta):
-      return _handle_function_result(delta, state, interaction_id)
+      return _handle_function_result(delta, state, interaction_id, event.index)
     else:
       return _handle_unknown_delta(delta, state, interaction_id)
 
