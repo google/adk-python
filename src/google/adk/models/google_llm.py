@@ -49,6 +49,7 @@ from ..utils.streaming_utils import StreamingResponseAggregator
 from ..utils.variant_utils import GoogleLLMVariant
 from ._capabilities import gemini_output_schema_and_tools
 from ._capabilities import LlmCapabilities
+from ._reasoning_details_envelope import drop_reasoning_details_carrier_turns
 from ._reasoning_details_envelope import strip_reasoning_details_envelopes
 from .base_llm import BaseLlm
 from .base_llm_connection import BaseLlmConnection
@@ -257,6 +258,12 @@ class Gemini(BaseLlm):
     Yields:
       LlmResponse: The model response.
     """
+    # An envelope-only turn is not a previous Gemini reply. Filter it before
+    # deciding whether a continuation prompt is needed or choosing the cache
+    # prefix, with a request-local list so the session can still replay it.
+    contents = drop_reasoning_details_carrier_turns(llm_request.contents)
+    if contents is not llm_request.contents:
+      llm_request = llm_request.model_copy(update={'contents': contents})
     await self._preprocess_request(llm_request)
     self._maybe_append_user_content(llm_request)
     model = llm_request.model

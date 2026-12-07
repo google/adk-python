@@ -189,7 +189,14 @@ async def test_send_history_leaves_out_a_carrier_only_turn(
   )
   carrier_turn = types.Content(
       role='model',
-      parts=[types.Part(text='', thought=True, thought_signature=envelope)],
+      parts=[
+          types.Part(
+              text='',
+              thought=True,
+              thought_signature=envelope,
+              part_metadata={'source': 'history'},
+          )
+      ],
   )
   history = [
       types.Content(role='user', parts=[types.Part.from_text(text='Hello')]),

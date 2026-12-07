@@ -1314,6 +1314,32 @@ def test_construct_payload_leaves_out_a_carrier_only_turn() -> None:
   ]
 
 
+async def test_carrier_after_user_does_not_add_a_chat_completion_prompt():
+  envelope = b'{"adk_reasoning_details":[{"type":"reasoning.encrypted"}]}'
+  user = Content(role='user', parts=[Part(text='Hello')])
+  carrier = Content(
+      role='model', parts=[Part(thought=True, thought_signature=envelope)]
+  )
+  model = 'apigee/openai/gpt-4o'
+  request = LlmRequest(model=model, contents=[user, carrier])
+  llm = ApigeeLlm(model=model, proxy_url=PROXY_URL)
+  with mock.patch.object(
+      CompletionsHTTPClient, '_httpx_post_with_retry', new_callable=AsyncMock
+  ) as post:
+    post.return_value.json = mock.Mock(
+        return_value={
+            'choices': [{'message': {'content': 'Hi'}, 'finish_reason': 'stop'}]
+        }
+    )
+    _ = [response async for response in llm.generate_content_async(request)]
+
+  assert post.await_args is not None
+  assert post.await_args.args[1]['messages'] == [
+      {'role': 'user', 'content': 'Hello'}
+  ]
+  assert request.contents == [user, carrier]
+
+
 def test_construct_payload_keeps_a_tool_call_beside_an_envelope() -> None:
   """The tool call is kept, but the foreign envelope is not sent as a signature."""
   envelope = (

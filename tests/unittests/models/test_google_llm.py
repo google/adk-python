@@ -1157,10 +1157,13 @@ async def test_generate_content_async_leaves_out_a_carrier_only_turn(
           ],
       ),
   ]
-  if not carrier_last:
-    contents.append(
-        Content(role="user", parts=[Part.from_text(text="Next question")])
-    )
+  next_question = Content(
+      role="user", parts=[Part.from_text(text="Next question")]
+  )
+  contents.append(next_question)
+  if carrier_last:
+    contents.pop(1)
+    contents.append(carrier_turn)
   request = LlmRequest(model="gemini-2.5-flash", contents=contents)
 
   with mock.patch.object(gemini_llm, "api_client") as mock_client:
@@ -1190,8 +1193,9 @@ async def test_generate_content_async_leaves_out_a_carrier_only_turn(
   assert all(content.parts for content in sent)
   assert carrier_turn.parts[0].thought_signature == envelope
   assert sent[1].parts[0].thought_signature == b"gemini-signature"
-  # The request still ends on a user turn, as it does after any model turn.
   assert [content.role for content in sent] == ["user", "model", "user"]
+  assert sent[-1] == next_question
+  assert request.contents == contents
 
 
 @pytest.mark.asyncio

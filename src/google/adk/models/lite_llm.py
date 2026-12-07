@@ -64,6 +64,7 @@ from ..utils.model_name_utils import _is_gemini_3_or_newer
 from ..utils.model_name_utils import is_gemini_model
 from ._capabilities import LlmCapabilities
 from ._reasoning_details_envelope import decode_reasoning_details_envelope
+from ._reasoning_details_envelope import drop_reasoning_details_carrier_turns
 from ._reasoning_details_envelope import REASONING_DETAILS_ENVELOPE_KEY
 from ._reasoning_details_envelope import REASONING_MODEL_ENVELOPE_KEY
 from .base_llm import BaseLlm
@@ -1253,60 +1254,131 @@ class _StreamedReasoningDetails:
   A client can deliver the array inside the stream deltas. The array then
   arrives split: one entry's text comes in several deltas that share the
   entry's `index`, and only a later delta carries the entry's signature. The
-  next request needs the entry as the model produced it, so entries sharing
-  an `index` are joined into one slot (text in arrival order, the other
-  fields from the delta that carries them). An array delivered a second time
-  unchanged, can be collapsed for complete entries, but identical unsigned text
-  fragments are still appended in order. Only the received deltas are
-  inspected; a stream of plain reasoning text costs one check per part.
+  next request needs the entry as the model produced it, so same-type text or
+  summary fragments sharing an `index` are joined when their known identities
+  agree (in arrival order, with metadata from the delta that carries it).
+  OpenAI `openai-responses-v1` can reuse `index: 0` across types, so different
+  types never share one entry. Encrypted entries are opaque, discrete blobs and are never
+  merged. An array delivered a second time unchanged can be collapsed for
+  complete entries, but identical unsigned text or summary fragments are
+  still appended in order. Only the received deltas are inspected; a stream
+  of plain reasoning text costs one check per part.
   """
 
   def __init__(self) -> None:
     self._slots: list[dict[str, Any]] = []
-    self._slot_of_index: dict[int, int] = {}
-    self._text_fragments: dict[int, list[str]] = {}
+    self._slot_of_type_index: dict[tuple[str, int], int] = {}
+    self._slot_of_id: dict[tuple[str, int, str], int] = {}
+    self._text_fragments: dict[int, dict[str, list[str]]] = {}
     self._seen_complete: set[str] = set()
+    self._seen_complete_arrays: set[str] = set()
     self.model: str | None = None
 
   def fold(self, details: list[dict[str, Any]], model: str | None) -> None:
     """Adds one delivered array to the folded entries."""
     if model and not self.model:
       self.model = model
+
+    # A repeated multi-entry complete array is a retransmission, not more
+    # reasoning. An incomplete delta is not collapsed this way: an identical
+    # text or summary fragment may be a real second token. Summary entries
+    # carry no signature, so their provider id marks them complete here.
+    if len(details) > 1 and all(
+        entry.get("type") == "reasoning.encrypted"
+        or entry.get("signature")
+        or (entry.get("type") == "reasoning.summary" and entry.get("id"))
+        for entry in details
+    ):
+      array_key = json.dumps(details, sort_keys=True, default=str)
+      if array_key in self._seen_complete_arrays:
+        return
+      self._seen_complete_arrays.add(array_key)
+
+    def append_once(entry: dict[str, Any]) -> None:
+      key = json.dumps(entry, sort_keys=True, default=str)
+      if key not in self._seen_complete:
+        self._seen_complete.add(key)
+        self._slots.append(dict(entry))
+
     for entry in details:
       index = entry.get("index")
-      if isinstance(index, int) and not isinstance(index, bool):
-        slot_index = self._slot_of_index.get(index)
-        if slot_index is None:
-          self._slot_of_index[index] = len(self._slots)
-          self._slots.append(dict(entry))
-          continue
+      entry_type = entry.get("type")
+      if not isinstance(index, int) or isinstance(index, bool):
+        append_once(entry)
+        continue
+
+      # Encrypted entries are opaque, discrete blobs: the same index may be
+      # reused for summary, text and encrypted entries, so they must not be
+      # merged by index (nor deduplicated by index alone).
+      if entry_type == "reasoning.encrypted":
+        append_once(entry)
+        continue
+
+      if entry_type not in ("reasoning.text", "reasoning.summary"):
+        append_once(entry)
+        continue
+
+      field = "text" if entry_type == "reasoning.text" else "summary"
+      index_key = (entry_type, index)
+      entry_id = entry.get("id")
+      id_key = (
+          (*index_key, entry_id)
+          if isinstance(entry_id, str) and entry_id
+          else None
+      )
+      slot_index = self._slot_of_id.get(id_key) if id_key else None
+      if slot_index is None:
+        slot_index = self._slot_of_type_index.get(index_key)
+        if slot_index is not None:
+          previous = self._slots[slot_index]
+          # Distinct provider IDs are separate entries even when an index is
+          # reused. A new signature likewise cannot complete an already signed
+          # entry. Do not silently discard either block on the next request.
+          if (id_key and previous.get("id") and previous["id"] != entry_id) or (
+              previous.get("signature")
+              and entry.get("signature")
+              and previous["signature"] != entry["signature"]
+          ):
+            slot_index = None
+      if slot_index is not None:
+        if id_key:
+          self._slot_of_id[id_key] = slot_index
         slot = self._slots[slot_index]
-        # Signed text is complete. An unsigned text delta, however, can
+        # Signed text is complete. An unsigned fragment, however, can
         # legitimately repeat a preceding token; equality is not evidence of
         # retransmission. Buffer the fragments rather than copying the prefix.
-        text = entry.get("text")
-        if not slot.get("signature") and isinstance(text, str):
-          fragments = self._text_fragments.setdefault(index, [])
-          if not fragments and isinstance(slot.get("text"), str):
-            fragments.append(slot["text"])
-          fragments.append(text)
+        fragment = entry.get(field)
+        if not slot.get("signature") and isinstance(fragment, str):
+          fragments = self._text_fragments.setdefault(
+              slot_index, {}
+          ).setdefault(field, [])
+          if not fragments and isinstance(slot.get(field), str):
+            fragments.append(slot[field])
+          fragments.append(fragment)
         for key, value in entry.items():
-          if key != "text" and slot.get(key) is None and value is not None:
+          if key != field and slot.get(key) is None and value is not None:
             slot[key] = value
         continue
       key = json.dumps(entry, sort_keys=True, default=str)
       if key not in self._seen_complete:
         self._seen_complete.add(key)
         self._slots.append(dict(entry))
+        slot_index = len(self._slots) - 1
+        self._slot_of_type_index[index_key] = slot_index
+        if id_key:
+          self._slot_of_id[id_key] = slot_index
 
   def entries(self) -> list[dict[str, Any]] | None:
     """Returns the folded entries, or None when none was delivered."""
     if not self._slots:
       return None
     entries = list(self._slots)
-    for index, fragments in self._text_fragments.items():
-      slot_index = self._slot_of_index[index]
-      entries[slot_index] = {**entries[slot_index], "text": "".join(fragments)}
+    for slot_index, fields in self._text_fragments.items():
+      for field, fragments in fields.items():
+        entries[slot_index] = {
+            **entries[slot_index],
+            field: "".join(fragments),
+        }
     return entries
 
 
@@ -5305,13 +5377,23 @@ class LiteLlm(BaseLlm):
     """
     _ensure_litellm_imported()
 
+    effective_model = llm_request.model or self.model
+    custom_llm_provider = self._additional_args.get("custom_llm_provider")
+    contents = drop_reasoning_details_carrier_turns(
+        llm_request.contents,
+        keep_for_replay=lambda turn: bool(
+            _extract_replayable_reasoning_details(
+                turn.parts or [], effective_model, custom_llm_provider
+            )
+        ),
+    )
+    if contents is not llm_request.contents:
+      llm_request = llm_request.model_copy(update={"contents": contents})
     self._maybe_append_user_content(llm_request)
     _append_fallback_user_content_if_missing(llm_request)
     if logger.isEnabledFor(logging.DEBUG):
       logger.debug(_build_request_log(llm_request))
 
-    effective_model = llm_request.model or self.model
-    custom_llm_provider = self._additional_args.get("custom_llm_provider")
     constructor_max_tokens = self._additional_args.get("max_completion_tokens")
     if constructor_max_tokens is None:
       constructor_max_tokens = self._additional_args.get("max_tokens")

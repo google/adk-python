@@ -737,7 +737,10 @@ async def test_call_only_turn_still_records_the_call():
 
 
 @pytest.mark.asyncio
-async def test_reasoning_details_carrier_reaches_private_tool_history_only():
+@pytest.mark.parametrize('on_call_part', [False, True])
+async def test_reasoning_details_carrier_reaches_private_tool_history_only(
+    on_call_part,
+):
   stt, tts = FakeStt(), FakeTts()
   envelope = (
       b'{"adk_reasoning_details":'
@@ -745,12 +748,17 @@ async def test_reasoning_details_carrier_reaches_private_tool_history_only():
   )
   call = _call('get_weather', {'city': 'Tokyo'})
   assert call.content and call.content.parts
-  call.content.parts.extend([
-      types.Part(
-          text='Private thinking.', thought=True, thought_signature=envelope
-      ),
-      types.Part(thought=True, thought_signature=b'native-signature'),
-  ])
+  if on_call_part:
+    call.content.parts[0].thought_signature = envelope
+  else:
+    call.content.parts.append(
+        types.Part(
+            text='Private thinking.', thought=True, thought_signature=envelope
+        )
+    )
+  call.content.parts.append(
+      types.Part(thought=True, thought_signature=b'native-signature')
+  )
   reasoner = ScriptedReasoner(turns=[[call], [_model_text(_ANSWER)]])
 
   run = await _run_live(reasoner, stt, tts, tools=[_weather_tool()])
@@ -763,6 +771,12 @@ async def test_reasoning_details_carrier_reaches_private_tool_history_only():
       if part.thought
   ] == [types.Part(thought=True, thought_signature=envelope)]
   assert tts.synthesized == [_ANSWER]
+  assert [
+      part.function_call.id
+      for turn in follow_up.contents
+      for part in turn.parts or []
+      if part.function_call
+  ] == ['fc-1']
   for event in run.events + run.session.events:
     assert not any(
         p.thought_signature == envelope

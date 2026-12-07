@@ -30,6 +30,7 @@ that object.
 
 from __future__ import annotations
 
+from collections.abc import Callable
 import json
 from typing import Any
 from typing import TypeGuard
@@ -84,10 +85,21 @@ def without_reasoning_details_envelope(part: types.Part) -> types.Part | None:
   """Clears a recognized envelope, dropping a part with no payload left."""
   if part.text:
     return part.model_copy(update={"thought_signature": None})
-  if set(part.model_dump(exclude_none=True, exclude={"thought_signature"})) <= {
-      "thought",
-      "text",
-  }:
+  # Metadata can be attached by history converters even to a textless part.
+  # It cannot be sent as a model part by itself.
+  if not part.model_dump(
+      exclude_none=True,
+      exclude={
+          "thought_signature",
+          "thought",
+          "text",
+          "media_resolution",
+          "video_metadata",
+          "part_metadata",
+          "media_processing",
+          "speech_metadata",
+      },
+  ):
     return None
   # The thought flag and empty text belonged to the carrier, not to the
   # remaining payload. Some adapters check for text or thoughts before tools.
@@ -154,6 +166,8 @@ def strip_reasoning_details_envelopes(
 
 def drop_reasoning_details_carrier_turns(
     contents: list[types.Content],
+    *,
+    keep_for_replay: Callable[[types.Content], bool] | None = None,
 ) -> list[types.Content]:
   """Leaves out the turns that hold nothing but reasoning_details carriers.
 
@@ -164,6 +178,7 @@ def drop_reasoning_details_carrier_turns(
 
   Args:
     contents: The stored contents about to be sent or replayed.
+    keep_for_replay: Whether an otherwise empty carrier turn can be replayed.
 
   Returns:
     The same list object when no turn is carrier-only; otherwise a new list
@@ -172,7 +187,9 @@ def drop_reasoning_details_carrier_turns(
   kept = [
       content
       for content in contents
-      if content.role != "model" or not _is_carrier_only(content)
+      if content.role not in ("model", "assistant")
+      or not _is_carrier_only(content)
+      or (keep_for_replay is not None and keep_for_replay(content))
   ]
   return contents if len(kept) == len(contents) else kept
 

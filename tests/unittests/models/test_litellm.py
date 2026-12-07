@@ -15171,6 +15171,48 @@ async def test_content_to_message_param_carrier_only_turn(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("model", ["openai/gpt-5", "openrouter/openai/gpt-5"])
+async def test_generate_content_async_carrier_controls_fallback_prompt(model):
+  details = [_OPENROUTER_REASONING_DETAILS[1]]
+  carrier = types.Content(
+      role="model",
+      parts=[
+          types.Part(
+              thought=True,
+              thought_signature=_details_envelope(details, "openai/gpt-5"),
+          )
+      ],
+  )
+  user = types.Content(role="user", parts=[types.Part(text="Hello")])
+  request = LlmRequest(contents=[user, carrier])
+  complete = AsyncMock(
+      return_value=ModelResponse(
+          choices=[
+              Choices(
+                  finish_reason="stop",
+                  message={"role": "assistant", "content": "Hi"},
+              )
+          ]
+      )
+  )
+  llm = LiteLlm(model=model, llm_client=MockLLMClient(complete, Mock()))
+  _ = [response async for response in llm.generate_content_async(request)]
+
+  assert complete.await_args is not None
+  messages = complete.await_args.kwargs["messages"]
+  if model.startswith("openrouter/"):
+    assert [message["role"] for message in messages] == [
+        "user",
+        "assistant",
+        "user",
+    ]
+    assert messages[1]["reasoning_details"] == details
+  else:
+    assert messages == [{"role": "user", "content": "Hello"}]
+    assert request.contents == [user, carrier]
+
+
+@pytest.mark.asyncio
 async def test_content_to_message_param_carrier_only_turn_next_to_tool_result():
   # A tool result that shares its content with a carrier that is dropped must
   # not leave a skipped (None) turn inside the returned tool messages.
@@ -15834,6 +15876,73 @@ async def test_content_to_message_param_keeps_tool_call_with_envelope(model):
     assert message["reasoning_details"] == details
   else:
     assert "reasoning_details" not in message
+
+
+def test_streamed_summary_and_encrypted_entries_with_shared_index():
+  # OpenAI `openai-responses-v1` can reuse one index for summary, text and
+  # encrypted entries. Only same-type fragments join; an encrypted entry is a
+  # separate opaque entry, never a field on the summary.
+  folded = _StreamedReasoningDetails()
+  signed_text = {
+      "type": "reasoning.text",
+      "text": "Let me think about this step by step.",
+      "signature": "sig-abc123",
+      "id": "reasoning-text-1",
+      "format": "openai-responses-v1",
+      "index": 0,
+  }
+  summary_start = {
+      "type": "reasoning.summary",
+      "summary": "Weighed ",
+      "id": "reasoning-summary-1",
+      "format": "openai-responses-v1",
+      "index": 0,
+  }
+  summary_end = {
+      "type": "reasoning.summary",
+      "summary": "the two options.",
+      "index": 0,
+  }
+  encrypted = {
+      "type": "reasoning.encrypted",
+      "data": "RW5jcnlwdGVkUmVhc29uaW5nPT0=",
+      "id": "reasoning-encrypted-1",
+      "format": "openai-responses-v1",
+      "index": 0,
+  }
+
+  for entry in (signed_text, summary_start, summary_end, encrypted):
+    folded.fold([entry], "openai/gpt-5")
+
+  assert folded.entries() == [
+      signed_text,
+      {**summary_start, "summary": "Weighed the two options."},
+      encrypted,
+  ]
+
+  # An identical summary fragment can be a real second token, even when the
+  # provider includes its id on the fragment. It is not a whole-array repeat.
+  repeated = _StreamedReasoningDetails()
+  for _ in range(2):
+    repeated.fold([summary_start], "openai/gpt-5")
+  assert repeated.entries() == [
+      {**summary_start, "summary": "Weighed Weighed "}
+  ]
+
+
+@pytest.mark.parametrize("entry_type", ["reasoning.text", "reasoning.summary"])
+def test_streamed_distinct_entries_do_not_share_a_slot(entry_type):
+  field = "text" if entry_type == "reasoning.text" else "summary"
+  first = {"type": entry_type, "index": 0, "id": "first", field: "One"}
+  second = {**first, "id": "second", field: "Two"}
+  if field == "text":
+    first["signature"] = "sig-one"
+    second["signature"] = "sig-two"
+  folded = _StreamedReasoningDetails()
+
+  folded.fold([first, second], "openai/gpt-5")
+
+  assert folded.entries() == [first, second]
 
 
 def test_streamed_plain_reasoning_parts_are_decoded_once_each():

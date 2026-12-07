@@ -525,23 +525,28 @@ class CascadeLiveConnection(BaseLlmConnection):
             self._pending_function_call,
             None,
         )
-        # Keep only function call parts: text reaches history and the client
-        # only as spoken output, and thoughts never do.
-        function_calls = types.Content(
-            role='model',
-            parts=[
-                part for part in response.content.parts if part.function_call
-            ],
-        )
-        # Keep opaque replay state with the call in private history only.
-        # It is neither spoken text nor part of the outward tool-call event.
-        replay_parts = [
-            types.Part(thought=True, thought_signature=part.thought_signature)
-            for part in response.content.parts
-            if part.thought
-            and not part.function_call
-            and is_reasoning_details_envelope(part.thought_signature)
-        ]
+        # Keep opaque replay state with the call in private history only,
+        # whether it arrived on its own thought part or on the call itself.
+        assert response.content is not None and response.content.parts
+        call_parts: list[types.Part] = []
+        replay_parts: list[types.Part] = []
+        for part in response.content.parts:
+          envelope = bool(part.thought or part.function_call) and (
+              is_reasoning_details_envelope(part.thought_signature)
+          )
+          if envelope:
+            replay_parts.append(
+                types.Part(
+                    thought=True, thought_signature=part.thought_signature
+                )
+            )
+          if part.function_call:
+            call_parts.append(
+                part.model_copy(update={'thought_signature': None})
+                if envelope
+                else part
+            )
+        function_calls = types.Content(role='model', parts=call_parts)
         self._contents.append(
             types.Content(
                 role='model', parts=[*function_calls.parts, *replay_parts]
