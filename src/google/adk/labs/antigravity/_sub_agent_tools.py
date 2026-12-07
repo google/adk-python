@@ -24,13 +24,18 @@ returned.
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from typing import Protocol
+from typing import TYPE_CHECKING
 
 from google.genai import types as genai_types
 
 from ...agents.base_agent import BaseAgent
 from ...utils.context_utils import Aclosing
 from ._event_converter import final_model_text
+
+if TYPE_CHECKING:
+  from ...plugins.base_plugin import BasePlugin
 
 _SUB_AGENT_USER_ID = 'antigravity_sub_agent'
 
@@ -47,11 +52,19 @@ class SubAgentTool(Protocol):
     ...
 
 
-def make_sub_agent_tool(child: BaseAgent) -> SubAgentTool:
+def make_sub_agent_tool(
+    child: BaseAgent,
+    *,
+    plugins: Sequence[BasePlugin] | None = None,
+) -> SubAgentTool:
   """Wraps ``child`` as a client tool answering with its final text.
 
   Args:
     child: The ADK agent to run. Each call runs it once, in a fresh session.
+    plugins: Optional caller plugins forwarded to the nested runner so
+      app-level plugins observe the child's tool calls and execution. The
+      nested runner skips closing forwarded plugins because the caller owns
+      their lifecycle.
 
   Returns:
     An async callable carrying ``child``'s name as ``__name__`` and its
@@ -63,6 +76,7 @@ def make_sub_agent_tool(child: BaseAgent) -> SubAgentTool:
     Exception: Whatever the child raises propagates to the caller, unlike
       ``AgentTool``, which reports failures as an error string.
   """
+  forwarded_plugins = list(plugins) if plugins else []
 
   async def call(request: str) -> str:
     # Imported here, not at module scope: ``runners`` pulls in most of ADK,
@@ -71,11 +85,27 @@ def make_sub_agent_tool(child: BaseAgent) -> SubAgentTool:
     from ...runners import Runner  # pylint: disable=g-import-not-at-top
     from ...sessions.in_memory_session_service import InMemorySessionService  # pylint: disable=g-import-not-at-top
 
-    runner = Runner(
-        app_name=child.name,
-        agent=child,
-        session_service=InMemorySessionService(),
-    )
+    if forwarded_plugins:
+      from ...apps.app import App  # pylint: disable=g-import-not-at-top
+
+      # Construct via App.model_construct (like Runner._resolve_app) to forward
+      # plugins without emitting the legacy plugins= deprecation warning or
+      # enforcing App's identifier regex on child.name.
+      runner = Runner(
+          app=App.model_construct(
+              name=child.name,
+              root_agent=child,
+              plugins=list(forwarded_plugins),
+          ),
+          session_service=InMemorySessionService(),
+      )
+      runner.plugin_manager.set_skip_closing_plugins(True)
+    else:
+      runner = Runner(
+          app_name=child.name,
+          agent=child,
+          session_service=InMemorySessionService(),
+      )
     try:
       session = await runner.session_service.create_session(
           app_name=child.name, user_id=_SUB_AGENT_USER_ID
@@ -107,12 +137,13 @@ def make_sub_agent_tool(child: BaseAgent) -> SubAgentTool:
       # which the Antigravity model must tell apart from a silent ADK child.
       return last_text or last_error or ''
     finally:
-      # Closes the caller's own child: its toolsets, plugins and session
-      # service are in scope here, so a later call reconnects them. Deliberate,
-      # and what ``AgentTool`` does, because an MCP session left open
-      # resurfaces later as "Attempted to exit cancel scope in a different
-      # task". ``finally`` rather than AgentTool's straight-line close, so a
-      # child that raises still closes; it does not swallow the exception.
+      # Closes the caller's own child: its toolsets and session service are in
+      # scope here, so a later call reconnects them (forwarded caller plugins
+      # are excluded above via set_skip_closing_plugins). Deliberate, and what
+      # ``AgentTool`` does, because an MCP session left open resurfaces later as
+      # "Attempted to exit cancel scope in a different task". ``finally``
+      # rather than AgentTool's straight-line close, so a child that raises
+      # still closes; it does not swallow the exception.
       await runner.close()
 
   # What the Antigravity model reads: the ADK child's name becomes the tool
