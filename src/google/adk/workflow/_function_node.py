@@ -843,7 +843,11 @@ class FunctionNode(BaseNode):
       auth_response = ctx.resume_inputs.get(interrupt_id)
       if auth_response is not None:
         await process_auth_resume(
-            auth_response, self.auth_config, ctx.state, interrupt_id
+            auth_response,
+            self.auth_config,
+            ctx.state,
+            interrupt_id,
+            events=ctx.session.events,
         )
       elif not has_auth_credential(self.auth_config, ctx.state):
         yield create_auth_request_event(

@@ -41,6 +41,7 @@ from ...dependencies._mcp import ElicitationFnT
 from ...dependencies._mcp import ListResourcesResult
 from ...dependencies._mcp import ListToolsResult
 from ...dependencies._mcp import MessageHandlerFnT
+from ...dependencies._mcp import PaginatedRequestParams
 from ...dependencies._mcp import SamplingCapability
 from ...dependencies._mcp import SamplingFnT
 from ...dependencies._mcp import StdioServerParameters
@@ -105,6 +106,10 @@ T = TypeVar("T")
 # still unexpired.
 _MAX_TOOL_LIST_CACHE_ENTRIES = 64
 
+# Hard ceiling on `tools/list` pages, so a server handing out a fresh cursor
+# every page cannot walk forever when no request timeout is configured.
+_MAX_TOOL_LIST_PAGES = 100
+
 
 @dataclasses.dataclass
 class _CachedToolList:
@@ -112,6 +117,56 @@ class _CachedToolList:
 
   tools: list[McpBaseTool]
   expires_at: float
+
+
+async def _list_all_tools(session: _ClientSession) -> ListToolsResult:
+  """Reads every page of a server's tool list, following its next-page cursor.
+
+  Args:
+    session: The MCP session to list tools on.
+
+  Returns:
+    Every tool the server listed. If the server repeats a cursor or sends more
+    than ``_MAX_TOOL_LIST_PAGES`` pages, the tools read so far, with a logged
+    warning.
+  """
+  tools: list[McpBaseTool] = []
+  seen_cursors: set[str] = set()
+  cursor: str | None = None
+  for _ in range(_MAX_TOOL_LIST_PAGES):
+    if cursor is None:
+      page: ListToolsResult = await session.list_tools()
+    else:
+      page = await session.list_tools(
+          params=PaginatedRequestParams(cursor=cursor)
+      )
+    next_cursor = getattr(page, "nextCursor", None) or getattr(
+        page, "next_cursor", None
+    )
+    cursor = (
+        next_cursor if isinstance(next_cursor, str) and next_cursor else None
+    )
+    # A cursor the server already issued means it did not advance, so this page
+    # repeats one we have; dropping it keeps each tool in the list once.
+    if cursor in seen_cursors:
+      logger.warning(
+          "MCP server repeated pagination cursor %r; stopping after %d tools.",
+          cursor,
+          len(tools),
+      )
+      break
+    tools.extend(page.tools)
+    if cursor is None:
+      break
+    seen_cursors.add(cursor)
+  else:
+    logger.warning(
+        "MCP server exceeded %d tool list pages; stopping after %d tools.",
+        _MAX_TOOL_LIST_PAGES,
+        len(tools),
+    )
+  # Every page was already validated by the SDK.
+  return ListToolsResult.model_construct(tools=tools)
 
 
 class McpToolset(BaseToolset):
@@ -520,7 +575,7 @@ class McpToolset(BaseToolset):
     if mcp_tools is None:
       # Fetch available tools from the MCP server
       tools_response: ListToolsResult = await self._execute_with_session(
-          lambda session: session.list_tools(),
+          _list_all_tools,
           "Failed to get tools from MCP server",
           readonly_context,
           headers=headers,
