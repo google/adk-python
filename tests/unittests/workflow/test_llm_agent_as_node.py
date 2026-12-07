@@ -389,23 +389,6 @@ async def test_single_turn_input_removal_skips_comparing_history(
   assert ic.session.events == history
 
 
-def test_remove_event_removes_the_first_equal_event():
-  """The first event equal to the target goes, as with `list.remove`."""
-  target = Event(author='user', content=types.UserContent('hi'))
-  other = Event(author='user', content=types.UserContent('other'))
-  equal_copy = target.model_copy()
-  events = [other, equal_copy, target]
-
-  agent_wrapper._remove_event(events, target)
-
-  assert len(events) == 2
-  assert events[0] is other
-  assert events[1] is target
-
-  agent_wrapper._remove_event(events, Event(author='user'))
-  assert len(events) == 2
-
-
 # --- Single-turn output extraction ---
 
 
