@@ -305,7 +305,8 @@ class GCPSkillRegistry(SkillRegistry):
             client, url, method="POST", json=payload
         )
       except RuntimeError as e:
-        # TODO(b/569994748): Remove GET fallback once Agent Registry POST rollout is complete in prod.
+        # Remove GET fallback once Agent Registry POST rollout is complete in
+        # prod.
         if isinstance(
             e.__cause__, httpx.HTTPStatusError
         ) and e.__cause__.response.status_code in (404, 405):

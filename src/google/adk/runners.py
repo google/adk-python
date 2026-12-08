@@ -1382,7 +1382,7 @@ class Runner:
     # The invocation scope is opened out here rather than inside the generator,
     # so that its span is not opened and closed by whoever happens to drive the
     # generator, and `stream_in_scope` attaches it only while the generator is
-    # actually running -- never across a yield (b/485899016).
+    # actually running -- never across a yield.
     with _instrumentation.record_invocation(
         entrypoint_node=root_agent,
         conversation_id=session_id,

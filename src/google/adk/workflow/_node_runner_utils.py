@@ -314,8 +314,7 @@ async def run_node_async(
             yield abort_event
 
   # Opened out here rather than inside `_run`: `stream_in_scope` attaches the
-  # invocation's context only while `_run` is running, never across a yield
-  # (b/485899016).
+  # invocation's context only while `_run` is running, never across a yield.
   with _instrumentation.record_invocation(
       entrypoint_node=node or runner.agent,
       conversation_id=session_id,
