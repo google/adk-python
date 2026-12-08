@@ -4292,6 +4292,106 @@ async def test_generate_content_via_interactions_drops_reasoning_details_envelop
   assert model_turn.parts[1].thought_signature == envelope
 
 
+@pytest.mark.parametrize('chained', [False, True])
+async def test_generate_content_via_interactions_keeps_the_call_beside_text(
+    chained,
+):
+  """A part can hold text and a function call; both must reach the request.
+
+  The text is converted first. The call is not dropped behind it, so the tool
+  result that follows still answers a call the model made.
+  """
+  call = types.FunctionCall(
+      id='call-1', name='get_weather', args={'city': 'Zurich'}
+  )
+  model_turn = types.Content(
+      role='model',
+      parts=[types.Part(text='Let me check the weather.', function_call=call)],
+  )
+  result_turn = types.Content(
+      role='user',
+      parts=[
+          types.Part(
+              function_response=types.FunctionResponse(
+                  id='call-1', name='get_weather', response={'result': 'sunny'}
+              )
+          )
+      ],
+  )
+  llm_request = LlmRequest(
+      model='gemini-2.5-flash',
+      contents=[model_turn, result_turn],
+      config=types.GenerateContentConfig(),
+  )
+  if chained:
+    llm_request.previous_interaction_id = 'interaction-1'
+  api_client = _FakeApiClient(interaction=_build_non_streaming_interaction())
+
+  await _drain(
+      interactions_utils.generate_content_via_interactions(
+          api_client, llm_request, stream=False
+      )
+  )
+
+  steps = typing.cast(
+      'list[dict[str, object]]', api_client.create_calls[0]['input']
+  )
+  function_call_steps = [s for s in steps if s['type'] == 'function_call']
+  assert function_call_steps == (
+      []
+      if chained
+      else [{
+          'type': 'function_call',
+          'id': 'call-1',
+          'name': 'get_weather',
+          'arguments': {'city': 'Zurich'},
+      }]
+  )
+  model_output_steps = [s for s in steps if s['type'] == 'model_output']
+  assert [s['type'] for s in steps].count('function_result') == 1
+  if chained:
+    # The turn window still starts at the latest user input, as for any
+    # model turn, call or no call.
+    assert steps[0]['type'] == 'function_result'
+  else:
+    assert [s['type'] for s in steps] == [
+        'model_output',
+        'function_call',
+        'function_result',
+    ]
+    assert steps[0] == {
+        'type': 'model_output',
+        'content': [{'type': 'text', 'text': 'Let me check the weather.'}],
+    }
+
+
+def test_convert_content_to_step_emits_text_then_call_for_a_combined_part():
+  content = types.Content(
+      role='model',
+      parts=[
+          types.Part(
+              text='Answer and act.',
+              function_call=types.FunctionCall(
+                  id='call-2', name='get_weather', args={'city': 'Zurich'}
+              ),
+          ),
+      ],
+  )
+
+  assert interactions_utils._convert_content_to_step(content) == [
+      {
+          'type': 'model_output',
+          'content': [{'type': 'text', 'text': 'Answer and act.'}],
+      },
+      {
+          'type': 'function_call',
+          'id': 'call-2',
+          'name': 'get_weather',
+          'arguments': {'city': 'Zurich'},
+      },
+  ]
+
+
 @pytest.mark.asyncio
 async def test_chained_turn_carries_the_signature_before_a_carrier_only_turn():
   """A carrier-only turn is not the model turn a chained turn reads.

@@ -627,6 +627,15 @@ def _convert_content_to_step(content: types.Content) -> list[StepParam]:
       interaction_content = _convert_part_to_interaction_content(part, role)
       if interaction_content:
         steps.append(interaction_content)
+      # A part can hold text and a function call. The conversion returns the
+      # text step; the call is added after it, so a tool result that follows
+      # still answers a call the request carries.
+      if part.text is not None and part.function_call is not None:
+        call_step = _convert_part_to_interaction_content(
+            part.model_copy(update={'text': None}), role
+        )
+        if call_step:
+          steps.append(call_step)
 
   return steps
 
