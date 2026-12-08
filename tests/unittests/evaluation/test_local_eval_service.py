@@ -28,6 +28,8 @@ from google.adk.agents.base_agent import BaseAgent
 from google.adk.agents.invocation_context import InvocationContext
 from google.adk.agents.llm_agent import LlmAgent
 from google.adk.apps.app import App
+from google.adk.artifacts import artifact_util
+from google.adk.errors.input_validation_error import InputValidationError
 from google.adk.errors.not_found_error import NotFoundError
 from google.adk.evaluation import local_eval_service
 from google.adk.evaluation import metric_evaluator_registry
@@ -394,7 +396,8 @@ async def test_perform_inference_warns_once_when_runs_drop_a_pinned_session(
       if record.name == local_eval_service.logger.name
   ] == [
       "Eval case case1 pins session pinned_session, but num_runs is 2, so"
-      " each run starts a fresh session and the pinned session is not used."
+      " each run starts a fresh session with a copy of the pinned session's"
+      " artifacts."
   ]
 
 
@@ -613,6 +616,7 @@ async def test_perform_inference_with_case_ids(
       use_live=False,
       live_timeout_seconds=300,
       repetition_index=0,
+      artifact_source_session_id=None,
   )
   eval_service._perform_inference_single_eval_item.assert_any_call(
       app_name="test_app",
@@ -622,6 +626,7 @@ async def test_perform_inference_with_case_ids(
       use_live=False,
       live_timeout_seconds=300,
       repetition_index=0,
+      artifact_source_session_id=None,
   )
 
 
@@ -666,6 +671,7 @@ async def test_perform_inference_with_use_live(
       use_live=True,
       live_timeout_seconds=600,
       repetition_index=0,
+      artifact_source_session_id=None,
   )
 
 
@@ -1532,6 +1538,210 @@ async def test_perform_inference_pinned_session_id_across_runs(
   )
   assert loaded is not None
   assert loaded.text == "hello"
+
+
+@pytest.mark.asyncio
+async def test_perform_inference_num_runs_copies_pinned_session_artifacts(
+    eval_service, mocker
+):
+  """Each run's fresh session gets the artifacts pre-loaded under the pin.
+
+  With `num_runs` above 1 every run starts a fresh session, so files saved
+  under the pinned session before the eval are copied into each one, with
+  all their versions and their custom metadata. `user:` artifacts are shared
+  and stay where they are.
+  """
+  eval_case = EvalCase(
+      eval_id="case1",
+      conversation=[],
+      session_input=SessionInput(
+          app_name="test_app", user_id="u", session_id="fixed"
+      ),
+  )
+  eval_service._eval_sets_manager.get_eval_set.return_value = EvalSet(
+      eval_set_id="es1", eval_cases=[eval_case]
+  )
+  artifact_service = eval_service._artifact_service
+  for text in ["v0", "v1"]:
+    await artifact_service.save_artifact(
+        app_name="test_app",
+        user_id="u",
+        session_id="fixed",
+        filename="doc.txt",
+        artifact=genai_types.Part(text=text),
+        custom_metadata={"origin": f"preloaded-{text}"},
+    )
+  await artifact_service.save_artifact(
+      app_name="test_app",
+      user_id="u",
+      session_id="fixed",
+      filename="user:profile.txt",
+      artifact=genai_types.Part(text="shared"),
+  )
+
+  mock_user_sim = mocker.MagicMock()
+  mock_user_sim.get_next_user_message = mocker.AsyncMock(
+      return_value=NextUserMessage(
+          status=UserSimulatorStatus.STOP_SIGNAL_DETECTED
+      )
+  )
+  eval_service._user_simulator_provider.provide = mocker.MagicMock(
+      return_value=mock_user_sim
+  )
+  mock_runner = mocker.patch(
+      "google.adk.evaluation.evaluation_generator.Runner"
+  ).return_value
+  mock_runner.__aenter__ = mocker.AsyncMock(return_value=mock_runner)
+  mock_runner.__aexit__ = mocker.AsyncMock(return_value=None)
+
+  results = [
+      result
+      async for result in eval_service.perform_inference(
+          inference_request=InferenceRequest(
+              app_name="test_app",
+              eval_set_id="es1",
+              inference_config=InferenceConfig(parallelism=1, num_runs=2),
+          )
+      )
+  ]
+
+  assert all(r.status == InferenceStatus.SUCCESS for r in results)
+  run_session_ids = {r.session_id for r in results}
+  assert len(run_session_ids) == 2
+  assert "fixed" not in run_session_ids
+  for session_id in run_session_ids:
+    assert await artifact_service.list_versions(
+        app_name="test_app",
+        user_id="u",
+        session_id=session_id,
+        filename="doc.txt",
+    ) == [0, 1]
+    for version, text in [(0, "v0"), (1, "v1")]:
+      loaded = await artifact_service.load_artifact(
+          app_name="test_app",
+          user_id="u",
+          session_id=session_id,
+          filename="doc.txt",
+          version=version,
+      )
+      assert loaded is not None
+      assert loaded.text == text
+      artifact_version = await artifact_service.get_artifact_version(
+          app_name="test_app",
+          user_id="u",
+          session_id=session_id,
+          filename="doc.txt",
+          version=version,
+      )
+      assert artifact_version is not None
+      assert artifact_version.custom_metadata == {"origin": f"preloaded-{text}"}
+    shared = await artifact_service.load_artifact(
+        app_name="test_app",
+        user_id="u",
+        session_id=session_id,
+        filename="user:profile.txt",
+    )
+    assert shared is not None
+    assert shared.text == "shared"
+  assert await artifact_service.list_versions(
+      app_name="test_app", user_id="u", filename="user:profile.txt"
+  ) == [0]
+
+
+@pytest.mark.asyncio
+async def test_perform_inference_num_runs_user_reference_into_pinned_session(
+    eval_service, mocker
+):
+  """A `user:` reference into the pinned session is not resolved in a fresh run.
+
+  Session-scoped references must stay within their session, so a shared
+  `user:` artifact pointing into the pinned session cannot be loaded from
+  each run's fresh session. The file it points to is copied and stays
+  loadable by name.
+  """
+  eval_case = EvalCase(
+      eval_id="case1",
+      conversation=[],
+      session_input=SessionInput(
+          app_name="test_app", user_id="u", session_id="fixed"
+      ),
+  )
+  eval_service._eval_sets_manager.get_eval_set.return_value = EvalSet(
+      eval_set_id="es1", eval_cases=[eval_case]
+  )
+  artifact_service = eval_service._artifact_service
+  await artifact_service.save_artifact(
+      app_name="test_app",
+      user_id="u",
+      session_id="fixed",
+      filename="doc.txt",
+      artifact=genai_types.Part(text="hello"),
+  )
+  await artifact_service.save_artifact(
+      app_name="test_app",
+      user_id="u",
+      session_id="fixed",
+      filename="user:doc_alias",
+      artifact=genai_types.Part(
+          file_data=genai_types.FileData(
+              file_uri=artifact_util.get_artifact_uri(
+                  app_name="test_app",
+                  user_id="u",
+                  filename="doc.txt",
+                  version=0,
+                  session_id="fixed",
+              )
+          )
+      ),
+  )
+
+  mock_user_sim = mocker.MagicMock()
+  mock_user_sim.get_next_user_message = mocker.AsyncMock(
+      return_value=NextUserMessage(
+          status=UserSimulatorStatus.STOP_SIGNAL_DETECTED
+      )
+  )
+  eval_service._user_simulator_provider.provide = mocker.MagicMock(
+      return_value=mock_user_sim
+  )
+  mock_runner = mocker.patch(
+      "google.adk.evaluation.evaluation_generator.Runner"
+  ).return_value
+  mock_runner.__aenter__ = mocker.AsyncMock(return_value=mock_runner)
+  mock_runner.__aexit__ = mocker.AsyncMock(return_value=None)
+
+  results = [
+      result
+      async for result in eval_service.perform_inference(
+          inference_request=InferenceRequest(
+              app_name="test_app",
+              eval_set_id="es1",
+              inference_config=InferenceConfig(parallelism=1, num_runs=2),
+          )
+      )
+  ]
+
+  assert len(results) == 2
+  assert all(r.status == InferenceStatus.SUCCESS for r in results)
+  run_session_ids = {r.session_id for r in results}
+  assert len(run_session_ids) == 2
+  assert "fixed" not in run_session_ids
+  for session_id in run_session_ids:
+    copied = await artifact_service.load_artifact(
+        app_name="test_app",
+        user_id="u",
+        session_id=session_id,
+        filename="doc.txt",
+    )
+    assert copied is not None
+    assert copied.text == "hello"
+    with pytest.raises(InputValidationError):
+      await artifact_service.load_artifact(
+          app_name="test_app",
+          user_id="u",
+          session_id=session_id,
+          filename="user:doc_alias",
+      )
 
 
 @pytest.mark.asyncio
