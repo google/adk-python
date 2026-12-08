@@ -129,11 +129,13 @@ class TestTheSeamHolds:
 def _foreign_timeout_class():
   """The other major's `Timeout`, stood in for by the installed one's own code.
 
-  Both majors ship the same constructor, and its first branch asks
+  Both majors ship a constructor whose first branch asks
   `isinstance(timeout, Timeout)` against a global of the module it was defined
   in. Rebinding that one global to a class of our own is the entire difference
   between a home `Timeout` and a foreign one, so this reaches the foreign
-  branches of real library code with only one library installed.
+  branches of real library code with only one library installed. The last
+  branch differs by version: `httpx2` from 2.17 raises a `TypeError` there and
+  the others store the value whole.
   """
   source = httpx_dependency.Timeout.__init__
   namespace = dict(source.__globals__)
@@ -187,8 +189,8 @@ class TestPortableTimeout:
     plain = self._timeout()
     try:
       misread = foreign_timeout(plain)
-    except TypeError:
-      pass
+    except TypeError as error:
+      assert 'Invalid timeout' in str(error)
     else:
       assert misread.connect is plain
 

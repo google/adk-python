@@ -2853,10 +2853,11 @@ class TestDebugHttpxClientFactory:
   async def test_timeout_reaches_a_factory_built_on_the_other_httpx(self):
     """A factory returning the other major's client must get a usable timeout.
 
-    Neither major recognizes the other's `Timeout`, and each stores an
-    unrecognized one whole as all four of its own fields. The mismatch is
-    therefore silent at construction and only surfaces as arithmetic on the
-    first request.
+    Neither major recognizes the other's `Timeout`. `httpx` and `httpx2`
+    before 2.17 store an unrecognized one whole as all four of its own fields,
+    so the mismatch is silent at construction and only surfaces as arithmetic
+    on the first request. `httpx2` from 2.17 raises a `TypeError` at
+    construction instead.
     """
     foreign = pytest.importorskip(
         "httpx" if IS_MCP_SDK_V2 else "httpx2",
