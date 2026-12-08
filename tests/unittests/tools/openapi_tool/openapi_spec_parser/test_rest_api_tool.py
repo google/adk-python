@@ -1580,6 +1580,90 @@ class TestRestApiTool:
   @patch(
       "google.adk.tools.openapi_tool.openapi_spec_parser.rest_api_tool._request"
   )
+  @pytest.mark.parametrize("bad_value", ["", "  ", "\t\n", None])
+  async def test_call_rejects_blank_or_none_path_param(
+      self,
+      mock_request,
+      mock_tool_context,
+      bad_value,
+  ):
+    """Blank or None path params return a structured error naming py_name."""
+    spec = {
+        "openapi": "3.0.0",
+        "info": {"title": "Pet Store", "version": "1.0.0"},
+        "servers": [{"url": "https://petstore.example.com"}],
+        "paths": {
+            "/pets/{petId}/toys": {
+                "get": {
+                    "operationId": "listToys",
+                    "parameters": [{
+                        "name": "petId",
+                        "in": "path",
+                        "required": True,
+                        "schema": {"type": "string"},
+                    }],
+                    "responses": {"200": {"description": "The pet's toys."}},
+                }
+            }
+        },
+    }
+    tool = OpenAPIToolset(spec_dict=spec).get_tool("list_toys")
+    assert tool is not None
+
+    result = await tool.call(
+        args={"pet_id": bad_value}, tool_context=mock_tool_context
+    )
+
+    assert not mock_request.called
+    assert "error" in result
+    assert "Missing required path parameter 'pet_id'." in result["error"]
+    assert "petId" not in result["error"]
+    assert tool._detect_error_in_response(result) == "HTTP_ERROR"
+
+  @patch(
+      "google.adk.tools.openapi_tool.openapi_spec_parser.rest_api_tool._request"
+  )
+  @pytest.mark.parametrize("bad_value", ["", "  ", None])
+  async def test_call_blank_path_param_does_not_fall_back_to_default(
+      self,
+      mock_request,
+      mock_tool_context,
+      bad_value,
+  ):
+    """Explicit blank or None path args fail instead of using schema default."""
+    spec = {
+        "openapi": "3.0.0",
+        "info": {"title": "Pet Store", "version": "1.0.0"},
+        "servers": [{"url": "https://petstore.example.com"}],
+        "paths": {
+            "/pets/{petId}/toys": {
+                "get": {
+                    "operationId": "listToys",
+                    "parameters": [{
+                        "name": "petId",
+                        "in": "path",
+                        "required": True,
+                        "schema": {"type": "string", "default": "default-pet"},
+                    }],
+                    "responses": {"200": {"description": "The pet's toys."}},
+                }
+            }
+        },
+    }
+    tool = OpenAPIToolset(spec_dict=spec).get_tool("list_toys")
+    assert tool is not None
+
+    result = await tool.call(
+        args={"pet_id": bad_value}, tool_context=mock_tool_context
+    )
+
+    assert not mock_request.called
+    assert "error" in result
+    assert "Missing required path parameter 'pet_id'." in result["error"]
+
+  @patch(
+      "google.adk.tools.openapi_tool.openapi_spec_parser.rest_api_tool._request"
+  )
   @pytest.mark.asyncio
   async def test_call_unmatched_path_placeholder_raises_key_error(
       self,
@@ -2390,6 +2474,122 @@ class TestRestApiTool:
 
     with pytest.raises(InputValidationError, match="parent-directory"):
       tool._prepare_request_params(params, {"user_id": value})
+
+  @pytest.mark.parametrize(
+      "bad_value",
+      ["", "  ", "\t\n", "\u00a0", None, [], [None], {}],
+  )
+  def test_prepare_request_params_rejects_blank_or_none_path_param(
+      self, bad_value
+  ):
+    """Blank, None, and empty-container path params raise InputValidationError."""
+    spec = {
+        "openapi": "3.0.0",
+        "info": {"title": "Pet Store", "version": "1.0.0"},
+        "servers": [{"url": "https://petstore.example.com"}],
+        "paths": {
+            "/pets/{petId}/toys": {
+                "get": {
+                    "operationId": "listToys",
+                    "parameters": [{
+                        "name": "petId",
+                        "in": "path",
+                        "required": True,
+                        "schema": {"type": "string"},
+                    }],
+                    "responses": {"200": {"description": "The pet's toys."}},
+                }
+            }
+        },
+    }
+    tool = OpenAPIToolset(spec_dict=spec).get_tool("list_toys")
+    assert tool is not None
+    params = tool._operation_parser.get_parameters()
+
+    with pytest.raises(
+        InputValidationError,
+        match=r"^Missing required path parameter 'pet_id'\.$",
+    ):
+      tool._prepare_request_params(params, {"pet_id": bad_value})
+
+  def test_prepare_request_params_rejects_blank_path_param_with_preserved_names(
+      self,
+  ):
+    """Blank path param errors report original name when names are preserved."""
+    spec = {
+        "openapi": "3.0.0",
+        "info": {"title": "Pet Store", "version": "1.0.0"},
+        "servers": [{"url": "https://petstore.example.com"}],
+        "paths": {
+            "/pets/{petId}/toys": {
+                "get": {
+                    "operationId": "listToys",
+                    "parameters": [{
+                        "name": "petId",
+                        "in": "path",
+                        "required": True,
+                        "schema": {"type": "string"},
+                    }],
+                    "responses": {"200": {"description": "The pet's toys."}},
+                }
+            }
+        },
+    }
+    tool = OpenAPIToolset(
+        spec_dict=spec, preserve_property_names=True
+    ).get_tool("list_toys")
+    assert tool is not None
+    params = tool._operation_parser.get_parameters()
+
+    with pytest.raises(
+        InputValidationError,
+        match=r"^Missing required path parameter 'petId'\.$",
+    ):
+      tool._prepare_request_params(params, {"petId": "  "})
+
+  @pytest.mark.parametrize(
+      "value,expected_segment",
+      [
+          (0, "0"),
+          (0.0, "0.0"),
+          (False, "false"),
+          ("pet 1", "pet%201"),
+          (" a ", "%20a%20"),
+      ],
+  )
+  def test_prepare_request_params_accepts_falsy_non_blank_and_padded_path_params(
+      self, value, expected_segment
+  ):
+    """Valid falsy values and non-blank strings with spaces are preserved."""
+    spec = {
+        "openapi": "3.0.0",
+        "info": {"title": "Pet Store", "version": "1.0.0"},
+        "servers": [{"url": "https://petstore.example.com"}],
+        "paths": {
+            "/pets/{petId}/toys": {
+                "get": {
+                    "operationId": "listToys",
+                    "parameters": [{
+                        "name": "petId",
+                        "in": "path",
+                        "required": True,
+                        "schema": {"type": "string"},
+                    }],
+                    "responses": {"200": {"description": "The pet's toys."}},
+                }
+            }
+        },
+    }
+    tool = OpenAPIToolset(spec_dict=spec).get_tool("list_toys")
+    assert tool is not None
+    params = tool._operation_parser.get_parameters()
+
+    request_params = tool._prepare_request_params(params, {"pet_id": value})
+
+    assert (
+        request_params["url"]
+        == f"https://petstore.example.com/pets/{expected_segment}/toys"
+    )
 
   @patch(
       "google.adk.tools.openapi_tool.openapi_spec_parser.rest_api_tool._request"

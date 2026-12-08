@@ -511,6 +511,14 @@ class RestApiTool(BaseTool):
       param_location = param_obj.param_location
 
       if param_location == "path":
+        # Omit None and blank serialized values so URL template formatting
+        # below rejects them with the same missing-parameter error naming
+        # py_name instead of emitting an empty or whitespace path segment.
+        if v is None:
+          continue
+        param_value = _to_param_string(v)
+        if not param_value.strip():
+          continue
         # Percent-encode path parameter values (including '/') before they
         # are substituted into the URL template below. Path parameter
         # values ultimately originate from the model's tool-call
@@ -521,7 +529,7 @@ class RestApiTool(BaseTool):
         # Reserved characters ('/', '?', '#') are still escaped so a
         # value cannot introduce a query string or fragment.
         path_params[original_k] = _encode_path_param(
-            name=original_k, value=_to_param_string(v)
+            name=original_k, value=param_value
         )
       elif param_location == "query":
         if v is not None:
