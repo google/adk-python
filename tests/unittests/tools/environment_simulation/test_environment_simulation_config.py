@@ -59,6 +59,19 @@ class TestInjectionConfig:
     assert config.injected_response == response
     assert config.injected_error is None
 
+  def test_on_calls_defaults_to_none(self):
+    assert InjectionConfig(injected_error=_injected_error()).on_calls is None
+
+  def test_on_calls_accepts_positive_distinct(self):
+    config = InjectionConfig(injected_error=_injected_error(), on_calls=[1, 3])
+
+    assert config.on_calls == [1, 3]
+
+  @pytest.mark.parametrize("on_calls", [[], [0], [-1], [2, 2]])
+  def test_on_calls_rejects_invalid(self, on_calls):
+    with pytest.raises(ValidationError, match="on_calls"):
+      InjectionConfig(injected_error=_injected_error(), on_calls=on_calls)
+
 
 class TestInjectionConfigArgsMatcher:
   """Tests for InjectionConfig.args_matcher."""
