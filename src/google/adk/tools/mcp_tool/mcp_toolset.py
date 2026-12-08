@@ -67,7 +67,6 @@ from .mcp_session_manager import StreamableHTTPConnectionParams
 # MCPTool stays imported so existing mcp_toolset.MCPTool callers still resolve.
 from .mcp_tool import _dump_mcp_model
 from .mcp_tool import _merge_auth_and_provider_headers
-from .mcp_tool import _read_field
 from .mcp_tool import MCPTool  # pylint: disable=unused-import  # noqa: F401
 from .mcp_tool import McpTool
 from .mcp_tool import ProgressCallbackFactory
@@ -173,50 +172,96 @@ async def _list_all_tools(session: _ClientSession) -> ListToolsResult:
   return ListToolsResult.model_construct(tools=tools)
 
 
-# Hard ceiling on resources/list pages, so a server that keeps returning new
-# cursors cannot keep a listing going forever.
+# Hard ceiling on `resources/list` pages, so a server handing out a fresh cursor
+# every page cannot walk forever when no request timeout is configured.
 _MAX_RESOURCE_LIST_PAGES = 100
 
 
 async def _iter_resources(
     session: _ClientSession,
 ) -> AsyncGenerator[mcp_types.Resource, None]:
-  """Yields the resources of each resources/list page, a page at a time.
+  """Yields the resources of each `resources/list` page, a page at a time.
 
-  The listing ends at the first page without `nextCursor`. Any cursor the
-  server sends, `""` or one it sent before included, is sent back as is: the
-  specification treats cursors as opaque.
+  Follows the server's next-page cursor, and treats an empty cursor as the end
+  of the listing. Reading stops with a logged warning when the server repeats a
+  cursor or sends more than ``_MAX_RESOURCE_LIST_PAGES`` pages. The caller keeps
+  the resources already yielded. The page that repeats a cursor is not yielded.
+
+  Args:
+    session: The MCP session to list resources on.
+
+  Yields:
+    Each resource the server listed, in page order.
   """
-  result: ListResourcesResult = await session.list_resources()
-  pages = 1
-  while True:
-    for resource in result.resources:
+  seen_cursors: set[str] = set()
+  cursor: str | None = None
+  count = 0
+  for _ in range(_MAX_RESOURCE_LIST_PAGES):
+    if cursor is None:
+      page: ListResourcesResult = await session.list_resources()
+    else:
+      page = await session.list_resources(
+          params=PaginatedRequestParams(cursor=cursor)
+      )
+    next_cursor = getattr(page, "nextCursor", None) or getattr(
+        page, "next_cursor", None
+    )
+    cursor = (
+        next_cursor if isinstance(next_cursor, str) and next_cursor else None
+    )
+    # A cursor the server already issued means it did not advance, so this page
+    # repeats one we have.
+    if cursor in seen_cursors:
+      logger.warning(
+          "MCP server repeated resources/list pagination cursor %r; stopping"
+          " after %d resources.",
+          cursor,
+          count,
+      )
+      return
+    for resource in page.resources:
       yield resource
-    cursor = _read_field(result, "nextCursor", "next_cursor")
+    count += len(page.resources)
     if cursor is None:
       return
-    if pages == _MAX_RESOURCE_LIST_PAGES:
-      raise ValueError(
-          "MCP server paginated resources/list past"
-          f" {_MAX_RESOURCE_LIST_PAGES} pages."
-      )
-    result = await session.list_resources(
-        params=mcp_types.PaginatedRequestParams(cursor=cursor)
-    )
-    pages += 1
+    seen_cursors.add(cursor)
+  logger.warning(
+      "MCP server exceeded %d resources/list pages; stopping after %d"
+      " resources.",
+      _MAX_RESOURCE_LIST_PAGES,
+      count,
+  )
 
 
 async def _list_all_resources(
     session: _ClientSession,
 ) -> list[mcp_types.Resource]:
-  """Returns the resources from every resources/list page."""
+  """Reads every page of a server's resource list.
+
+  Args:
+    session: The MCP session to list resources on.
+
+  Returns:
+    Every resource the server listed. If the server repeats a cursor or sends
+    more than ``_MAX_RESOURCE_LIST_PAGES`` pages, the resources read so far,
+    with a logged warning.
+  """
   return [resource async for resource in _iter_resources(session)]
 
 
 async def _find_resource(
     session: _ClientSession, name: str
 ) -> mcp_types.Resource | None:
-  """Returns the first resource named `name`, reading no page past it."""
+  """Finds a resource by name, reading no page past the one that lists it.
+
+  Args:
+    session: The MCP session to list resources on.
+    name: The name of the resource to find.
+
+  Returns:
+    The first resource named `name`, or None if the pages read, up to the stop
+    described in ``_iter_resources``, list no such resource.
+  """
   async with contextlib.aclosing(_iter_resources(session)) as resources:
     async for resource in resources:
       if resource.name == name:

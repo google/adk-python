@@ -17,6 +17,7 @@ import base64
 from contextlib import asynccontextmanager
 from io import StringIO
 import itertools
+import logging
 import pickle
 import sys
 import time
@@ -109,6 +110,16 @@ def _list_resources_page(
       ],
       nextCursor=next_cursor,
   )
+
+
+def _toolset_warnings(caplog: pytest.LogCaptureFixture) -> list[str]:
+  """Returns the warnings the toolset module logged."""
+  return [
+      record.getMessage()
+      for record in caplog.records
+      if record.name == mcp_toolset_module.logger.name
+      and record.levelno == logging.WARNING
+  ]
 
 
 class TestMcpToolset:
@@ -1021,15 +1032,12 @@ class TestMcpToolset:
     assert result == ["file1.txt", "data.json"]
     self.mock_session.list_resources.assert_called_once_with()
 
-  @pytest.mark.parametrize("next_cursor", ["page-2", ""])
   @pytest.mark.asyncio
-  async def test_list_resources_reads_every_page(
-      self, next_cursor: str
-  ) -> None:
+  async def test_list_resources_reads_every_page(self) -> None:
     """Resources on every resources/list page are listed, on one session."""
     self.mock_session.list_resources = AsyncMock(
         side_effect=[
-            _list_resources_page("file1.txt", next_cursor=next_cursor),
+            _list_resources_page("file1.txt", next_cursor="page-2"),
             _list_resources_page("file2.txt"),
         ]
     )
@@ -1041,18 +1049,44 @@ class TestMcpToolset:
 
     assert result == ["file1.txt", "file2.txt"]
     second_call = self.mock_session.list_resources.await_args_list[1]
-    assert second_call.kwargs["params"].cursor == next_cursor
+    assert second_call.kwargs["params"].cursor == "page-2"
     self.mock_session_manager.create_session.assert_awaited_once()
 
   @pytest.mark.asyncio
-  async def test_list_resources_follows_a_repeated_cursor(self) -> None:
-    """A server that sends the same cursor on each page has every page read."""
+  async def test_list_resources_stops_on_a_repeated_cursor(
+      self, caplog: pytest.LogCaptureFixture
+  ) -> None:
+    """A server that sends a cursor it sent before ends the listing."""
     self.mock_session.list_resources = AsyncMock(
         side_effect=[
-            _list_resources_page("file1.txt", next_cursor=""),
-            _list_resources_page("file2.txt", next_cursor=""),
-            _list_resources_page("file3.txt"),
+            _list_resources_page("file1.txt", next_cursor="page-2"),
+            _list_resources_page("file2.txt", next_cursor="page-3"),
+            _list_resources_page("file3.txt", next_cursor="page-2"),
         ]
+    )
+
+    toolset = McpToolset(connection_params=self.mock_stdio_params)
+    toolset._mcp_session_manager = self.mock_session_manager
+
+    with caplog.at_level(logging.WARNING):
+      result = await toolset.list_resources()
+
+    # The page that repeats a cursor is dropped, as in the tool list, so
+    # file3.txt, listed only on that page, is missing from the result.
+    assert result == ["file1.txt", "file2.txt"]
+    assert self.mock_session.list_resources.await_count == 3
+    assert _toolset_warnings(caplog) == [
+        "MCP server repeated resources/list pagination cursor 'page-2';"
+        " stopping after 2 resources."
+    ]
+
+  @pytest.mark.asyncio
+  async def test_list_resources_stops_when_the_server_echoes_the_cursor(
+      self,
+  ) -> None:
+    """A server that sends the cursor it was given is not asked again."""
+    self.mock_session.list_resources = AsyncMock(
+        return_value=_list_resources_page("file1.txt", next_cursor="stuck")
     )
 
     toolset = McpToolset(connection_params=self.mock_stdio_params)
@@ -1060,18 +1094,17 @@ class TestMcpToolset:
 
     result = await toolset.list_resources()
 
-    assert result == ["file1.txt", "file2.txt", "file3.txt"]
-    later_calls = self.mock_session.list_resources.await_args_list[1:]
-    assert [call.kwargs["params"].cursor for call in later_calls] == ["", ""]
+    assert result == ["file1.txt"]
+    assert self.mock_session.list_resources.await_count == 2
 
   @pytest.mark.asyncio
-  async def test_list_resources_on_a_server_whose_last_cursor_is_empty(
-      self,
+  async def test_list_resources_ends_at_an_empty_cursor(
+      self, caplog: pytest.LogCaptureFixture
   ) -> None:
-    """A server that sends `""` on its last page hits the page limit.
+    """An empty `nextCursor` ends the listing.
 
-    The server reads `int(cursor or 0)`, so the `""` cursor brings back the
-    first page. Lookups that end on an earlier page still succeed.
+    The server reads `int(cursor or 0)`, so sending `""` back would bring the
+    first page again.
     """
 
     async def list_resources(
@@ -1087,18 +1120,18 @@ class TestMcpToolset:
     toolset = McpToolset(connection_params=self.mock_stdio_params)
     toolset._mcp_session_manager = self.mock_session_manager
 
-    with pytest.raises(ConnectionError, match="past 100 pages"):
-      await toolset.list_resources()
-    assert self.mock_session.list_resources.await_count == 100
+    with caplog.at_level(logging.WARNING):
+      result = await toolset.list_resources()
 
-    self.mock_session.list_resources.reset_mock()
-    result = await toolset.get_resource_info("file2.txt")
-    assert result["name"] == "file2.txt"
+    assert result == ["file1.txt", "file2.txt"]
     assert self.mock_session.list_resources.await_count == 2
+    assert not _toolset_warnings(caplog)
 
   @pytest.mark.asyncio
-  async def test_list_resources_fails_past_the_page_limit(self) -> None:
-    """A server that keeps paginating gets an error after 100 pages."""
+  async def test_list_resources_stops_at_the_page_limit(
+      self, caplog: pytest.LogCaptureFixture
+  ) -> None:
+    """A server that keeps paginating is read for 100 pages, then cut off."""
 
     async def list_resources(
         params: PaginatedRequestParams | None = None,
@@ -1111,9 +1144,59 @@ class TestMcpToolset:
     toolset = McpToolset(connection_params=self.mock_stdio_params)
     toolset._mcp_session_manager = self.mock_session_manager
 
-    with pytest.raises(ConnectionError, match="past 100 pages"):
+    with caplog.at_level(logging.WARNING):
+      result = await toolset.list_resources()
+
+    assert result == [
+        f"file{page}.txt"
+        for page in range(1, mcp_toolset_module._MAX_RESOURCE_LIST_PAGES + 1)
+    ]
+    assert (
+        self.mock_session.list_resources.await_count
+        == mcp_toolset_module._MAX_RESOURCE_LIST_PAGES
+    )
+    assert _toolset_warnings(caplog) == [
+        "MCP server exceeded"
+        f" {mcp_toolset_module._MAX_RESOURCE_LIST_PAGES} resources/list pages;"
+        " stopping after"
+        f" {mcp_toolset_module._MAX_RESOURCE_LIST_PAGES} resources."
+    ]
+
+  @pytest.mark.asyncio
+  async def test_list_resources_shares_one_timeout_across_every_page(
+      self,
+  ) -> None:
+    """One connection timeout bounds the whole listing, every page included."""
+    page_delay = 0.05
+    counter = itertools.count()
+
+    async def slow_page(*args, **kwargs):
+      await asyncio.sleep(page_delay)
+      index = next(counter)
+      return _list_resources_page(
+          f"file{index}.txt", next_cursor=f"cursor{index}"
+      )
+
+    self.mock_session.list_resources = AsyncMock(side_effect=slow_page)
+
+    toolset = McpToolset(
+        connection_params=StdioConnectionParams(
+            server_params=self.mock_stdio_params, timeout=page_delay * 4
+        )
+    )
+    toolset._mcp_session_manager = self.mock_session_manager
+
+    # Each page is well inside the timeout, but together they are not, so the
+    # listing is cut off before the page ceiling.
+    with pytest.raises(
+        ConnectionError, match="Failed to list resources from MCP server"
+    ):
       await toolset.list_resources()
-    assert self.mock_session.list_resources.await_count == 100
+
+    assert (
+        self.mock_session.list_resources.await_count
+        < mcp_toolset_module._MAX_RESOURCE_LIST_PAGES
+    )
 
   @pytest.mark.asyncio
   async def test_get_resource_info_success(self):
@@ -1223,6 +1306,40 @@ class TestMcpToolset:
 
     assert result["name"] == name
     assert self.mock_session.list_resources.await_count == pages_read
+
+  @pytest.mark.asyncio
+  async def test_get_resource_info_not_found_after_the_page_limit(
+      self, caplog: pytest.LogCaptureFixture
+  ) -> None:
+    """A name absent from an endless listing is reported as not found."""
+
+    async def list_resources(
+        params: PaginatedRequestParams | None = None,
+    ) -> ListResourcesResult:
+      page = 1 if params is None else int(params.cursor)
+      return _list_resources_page(f"file{page}.txt", next_cursor=str(page + 1))
+
+    self.mock_session.list_resources = AsyncMock(side_effect=list_resources)
+
+    toolset = McpToolset(connection_params=self.mock_stdio_params)
+    toolset._mcp_session_manager = self.mock_session_manager
+
+    with caplog.at_level(logging.WARNING):
+      with pytest.raises(
+          ValueError, match="Resource with name 'absent.txt' not found."
+      ):
+        await toolset.get_resource_info("absent.txt")
+
+    assert (
+        self.mock_session.list_resources.await_count
+        == mcp_toolset_module._MAX_RESOURCE_LIST_PAGES
+    )
+    assert _toolset_warnings(caplog) == [
+        "MCP server exceeded"
+        f" {mcp_toolset_module._MAX_RESOURCE_LIST_PAGES} resources/list pages;"
+        " stopping after"
+        f" {mcp_toolset_module._MAX_RESOURCE_LIST_PAGES} resources."
+    ]
 
   @pytest.mark.asyncio
   async def test_get_resource_info_not_found(self):
