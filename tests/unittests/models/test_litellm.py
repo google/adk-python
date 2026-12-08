@@ -14694,6 +14694,37 @@ def _details_envelope(details, model=None):
   return json.dumps(payload, separators=(",", ":")).encode("utf-8")
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("include_thoughts", [False, True])
+async def test_non_streaming_envelope_respects_include_thoughts(include_thoughts):
+  details = [_OPENROUTER_REASONING_DETAILS[1]]
+  response = ModelResponse(
+      model="openai/gpt-5",
+      choices=[Choices(finish_reason="tool_calls", message={
+          "role": "assistant",
+          "reasoning_content": "Private reasoning",
+          "provider_specific_fields": {"reasoning_details": details},
+          "tool_calls": [{"type": "function", "id": "call_1", "function": {
+              "name": "get_weather", "arguments": "{}"
+          }}],
+      })],
+  )
+  client = MockLLMClient(AsyncMock(return_value=response), Mock())
+  model = LiteLlm(model="openrouter/openai/gpt-5", llm_client=client)
+  request = LlmRequest(
+      contents=[types.UserContent("hello")],
+      config=types.GenerateContentConfig(
+          thinking_config=types.ThinkingConfig(include_thoughts=include_thoughts)
+      ),
+  )
+  (result,) = [item async for item in model.generate_content_async(request)]
+  thoughts = [p for p in result.content.parts if p.thought]
+  assert len(thoughts) == 1
+  assert thoughts[0].text == ("Private reasoning" if include_thoughts else None)
+  assert _decode_reasoning_details_envelope(thoughts[0].thought_signature) == details
+  assert result.get_function_calls()[0].id == "call_1"
+
+
 def test_extract_reasoning_details_from_provider_specific_fields():
   message = {
       "role": "assistant",

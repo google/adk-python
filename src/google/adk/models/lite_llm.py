@@ -6078,7 +6078,13 @@ class LiteLlm(BaseLlm):
             p.function_call for p in llm_response.content.parts
         )
         llm_response.content.parts = [
-            p
+            (
+                p.model_copy(update={"text": None})
+                if p.thought
+                and has_tool_calls
+                and _decode_reasoning_details_envelope(p.thought_signature)
+                else p
+            )
             for p in llm_response.content.parts
             if not p.thought or (has_tool_calls and p.thought_signature)
         ]
