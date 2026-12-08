@@ -197,8 +197,32 @@ _ENTRY_POINT_PACKAGE_ALLOWLIST = frozenset({
             ('google.cloud.dataplex_v1',),
         ),
         (
+            # The facade only talks to Vertex at evaluation time, so importing
+            # it must not pull in the [eval] extra's heavy dependencies.
             'google.adk.evaluation.vertex_ai_eval_facade',
-            ('vertexai.preview.rag',),
+            (
+                'agentplatform',
+                'google.cloud.aiplatform',
+                'pandas',
+                'vertexai',
+                'vertexai.preview.rag',
+            ),
+        ),
+        (
+            # The registry fronts every evaluator, so it has to import on a
+            # core install without the [eval] extra's heavy dependencies.
+            'google.adk.evaluation.metric_evaluator_registry',
+            (
+                'agentplatform',
+                'google.cloud.aiplatform',
+                'pandas',
+                'rouge_score',
+                'vertexai',
+            ),
+        ),
+        (
+            'google.adk.evaluation.final_response_match_v1',
+            ('rouge_score',),
         ),
         # These integrations ship only in the `gcp` extra, so their packages
         # have to import without the google-cloud client libraries installed
@@ -236,6 +260,8 @@ _ENTRY_POINT_PACKAGE_ALLOWLIST = frozenset({
         'cli_commands',
         'bigquery_toolset',
         'vertex_ai_eval_facade',
+        'metric_evaluator_registry',
+        'final_response_match_v1',
         'gcs',
         'secret_manager',
         'parameter_manager',

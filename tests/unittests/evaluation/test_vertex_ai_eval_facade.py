@@ -18,6 +18,7 @@ from __future__ import annotations
 import math
 import os
 import random
+import sys
 
 from google.adk.dependencies.vertexai import vertexai
 from google.adk.evaluation.app_details import AgentDetails
@@ -371,6 +372,24 @@ class TestSingleTurnVertexAiEvalFacade:
 
     assert evaluation_result.per_invocation_results[0].rubric_scores is None
 
+  def test_evaluate_invocations_without_pandas_names_the_extra(
+      self, mocker, monkeypatch
+  ):
+    """Evaluating a Vertex metric without pandas names the [eval] extra."""
+    mocker.patch("google.adk.dependencies._agentplatform.agentplatform.Client")
+    mock_perform_eval = mocker.patch(
+        "google.adk.evaluation.vertex_ai_eval_facade._VertexAiEvalFacade._perform_eval"
+    )
+    evaluator = _SingleTurnVertexAiEvalFacade(
+        threshold=0.8, metric_name=vertexai_types.PrebuiltMetric.COHERENCE
+    )
+    monkeypatch.setitem(sys.modules, "pandas", None)
+
+    with pytest.raises(ModuleNotFoundError, match=r"google-adk\[eval\]"):
+      evaluator.evaluate_invocations([_make_invocation()])
+
+    mock_perform_eval.assert_not_called()
+
 
 def _make_invocation(invocation_id: str = "inv1") -> Invocation:
   return Invocation(
@@ -489,6 +508,23 @@ class TestVertexAiEvalFacade:
             " specified."
         ),
     ):
+      _SingleTurnVertexAiEvalFacade(
+          threshold=0.8, metric_name=vertexai_types.PrebuiltMetric.COHERENCE
+      )
+
+  def test_constructor_without_eval_extra_names_the_extra(
+      self, mocker, monkeypatch
+  ):
+    """Constructing a Vertex facade without the [eval] extra names it."""
+    mocker.patch.dict(
+        os.environ, {"GOOGLE_API_KEY": "test_api_key"}, clear=True
+    )
+    monkeypatch.setitem(sys.modules, "agentplatform", None)
+    monkeypatch.delitem(
+        sys.modules, "google.adk.dependencies._agentplatform", raising=False
+    )
+
+    with pytest.raises(ModuleNotFoundError, match=r"google-adk\[eval\]"):
       _SingleTurnVertexAiEvalFacade(
           threshold=0.8, metric_name=vertexai_types.PrebuiltMetric.COHERENCE
       )
@@ -876,3 +912,20 @@ class TestMultiTurnVertexAiEvalFacade:
     assert evaluation_result.overall_rubric_scores == [
         RubricScore(rubric_id="error", rationale="Quota exceeded.")
     ]
+
+  def test_evaluate_invocations_without_vertexai_names_the_extra(
+      self, mocker, monkeypatch
+  ):
+    """Evaluating a multi-turn Vertex metric without the SDK names the extra."""
+    mocker.patch("google.adk.dependencies._agentplatform.agentplatform.Client")
+    evaluator = _MultiTurnVertexiAiEvalFacade(
+        threshold=0.8,
+        metric_name=vertexai_types.RubricMetric.MULTI_TURN_TASK_SUCCESS,
+    )
+    monkeypatch.setitem(sys.modules, "vertexai", None)
+    monkeypatch.delitem(
+        sys.modules, "google.adk.dependencies.vertexai", raising=False
+    )
+
+    with pytest.raises(ModuleNotFoundError, match=r"google-adk\[eval\]"):
+      evaluator.evaluate_invocations([_make_invocation()])
