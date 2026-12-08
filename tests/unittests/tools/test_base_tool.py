@@ -383,3 +383,96 @@ def test_from_config_parses_bash_tool_policy(tmp_path):
 
   assert tool._policy.allowed_command_prefixes == ('ls', 'cat')
   assert tool._workspace == tmp_path
+
+
+def test_from_config_resolves_relative_path_against_config_dir(tmp_path):
+  """A relative path arg is resolved against the config file's directory."""
+  from google.adk.tools.tool_configs import ToolArgsConfig
+
+  class PathTool(BaseTool):
+
+    def __init__(self, workspace: Path):
+      super().__init__(name='path_tool', description='desc')
+      self.workspace = workspace
+
+    async def run_async(self, **kwargs):
+      pass
+
+  (tmp_path / 'workspace').mkdir()
+  config = ToolArgsConfig(workspace='workspace')
+  tool = PathTool.from_config(config, str(tmp_path / 'agent.yaml'))
+
+  assert tool.workspace == tmp_path / 'workspace'
+  assert tool.workspace.is_absolute()
+
+
+def test_from_config_rejects_unknown_dataclass_field():
+  """A misspelled dataclass field raises instead of being dropped."""
+  from google.adk.tools.tool_configs import ToolArgsConfig
+
+  class DataclassTool(BaseTool):
+
+    def __init__(self, policy: Optional[_DataclassPolicy] = None):
+      super().__init__(name='dataclass_tool', description='desc')
+      self.policy = policy
+
+    async def run_async(self, **kwargs):
+      pass
+
+  config = ToolArgsConfig(
+      policy={'allowed_prefixes': ['ls'], 'timeout_second': 5}
+  )
+
+  with pytest.raises(ValueError, match='timeout_second'):
+    DataclassTool.from_config(config, '')
+
+
+def test_from_config_loads_bash_tool_from_agent_yaml(tmp_path):
+  """A real agent YAML keeps the relative workspace and the bash policy."""
+  from google.adk.agents import config_agent_utils
+
+  (tmp_path / 'sandbox').mkdir()
+  config_file = tmp_path / 'agent.yaml'
+  config_file.write_text(
+      """\
+name: bash_agent
+model: gemini-2.5-flash
+instruction: test
+tools:
+  - name: google.adk.tools.bash_tool.ExecuteBashTool
+    args:
+      workspace: ./sandbox
+      policy:
+        allowed_command_prefixes: ["ls", "cat"]
+""",
+      encoding='utf-8',
+  )
+
+  agent = config_agent_utils.from_config(str(config_file))
+  tool = agent.tools[0]
+
+  assert tool._workspace == tmp_path / 'sandbox'
+  assert tool._policy.allowed_command_prefixes == ('ls', 'cat')
+
+
+def test_from_config_rejects_unknown_policy_key_from_agent_yaml(tmp_path):
+  """A typo in a policy key fails the load instead of allowing everything."""
+  from google.adk.agents import config_agent_utils
+
+  config_file = tmp_path / 'agent.yaml'
+  config_file.write_text(
+      """\
+name: bash_agent
+model: gemini-2.5-flash
+instruction: test
+tools:
+  - name: google.adk.tools.bash_tool.ExecuteBashTool
+    args:
+      policy:
+        allowed_command_prefix: ["ls", "cat"]
+""",
+      encoding='utf-8',
+  )
+
+  with pytest.raises(ValueError, match='allowed_command_prefix'):
+    config_agent_utils.from_config(str(config_file))

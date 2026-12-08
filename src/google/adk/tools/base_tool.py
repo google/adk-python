@@ -19,6 +19,8 @@ from collections.abc import Callable as CallableABC
 import dataclasses
 import inspect
 import logging
+import os
+from pathlib import Path
 from pathlib import PurePath
 from types import UnionType
 from typing import Any
@@ -65,7 +67,21 @@ def _unwrap_optional(annotation: object) -> object:
   return annotation
 
 
-def _coerce_config_value(annotation: object, value: Any) -> Any:
+def _build_path(path_type: type, value: Any, base_dir: str) -> Any:
+  """Builds a path argument, resolving relative values against the config dir.
+
+  A path written in a config file means "next to that file", the same way a
+  sibling agent reference does, so it must not depend on the process cwd.
+  """
+  path = path_type(os.path.expanduser(str(value)))
+  if base_dir and not path.is_absolute():
+    path = Path(base_dir) / path
+  return path
+
+
+def _coerce_config_value(
+    annotation: object, value: Any, base_dir: str = ""
+) -> Any:
   """Coerces a config value to the declared type of a dataclass field."""
   if value is None:
     return None
@@ -75,37 +91,56 @@ def _coerce_config_value(annotation: object, value: Any) -> Any:
   if origin is tuple:
     args = get_args(annotation)
     if len(args) == 2 and args[1] is Ellipsis:
-      return tuple(_coerce_config_value(args[0], item) for item in value)
+      return tuple(
+          _coerce_config_value(args[0], item, base_dir) for item in value
+      )
     return tuple(
-        _coerce_config_value(arg, item) for arg, item in zip(args, value)
+        _coerce_config_value(arg, item, base_dir)
+        for arg, item in zip(args, value)
     )
   if origin is list:
     args = get_args(annotation)
     item_type = args[0] if args else Any
-    return [_coerce_config_value(item_type, item) for item in value]
+    return [_coerce_config_value(item_type, item, base_dir) for item in value]
   if origin is dict:
     return dict(value)
 
   if inspect.isclass(annotation):
     if issubclass(annotation, PurePath):
-      return annotation(value)
+      return _build_path(annotation, value, base_dir)
     if issubclass(annotation, BaseModel):
       return annotation.model_validate(value)
     if dataclasses.is_dataclass(annotation) and isinstance(value, dict):
-      return _build_dataclass(annotation, value)
+      return _build_dataclass(annotation, value, base_dir)
     if annotation in (list, set, tuple, dict) and not isinstance(value, dict):
       return annotation(value)
   return value
 
 
-def _build_dataclass(dataclass_type: type, values: dict[str, Any]) -> Any:
-  """Builds a plain dataclass from a config dict, coercing declared fields."""
+def _build_dataclass(
+    dataclass_type: type, values: dict[str, Any], base_dir: str = ""
+) -> Any:
+  """Builds a plain dataclass from a config dict, coercing declared fields.
+
+  Unknown keys raise instead of being dropped: silently ignoring a misspelled
+  field would leave the dataclass on its default value, and for a policy that
+  means falling back to a wider permission set than the config asked for.
+  """
   field_types = get_type_hints(dataclass_type)
+  fields = dataclasses.fields(dataclass_type)
+  known = {field.name for field in fields}
+  unknown = sorted(set(values) - known)
+  if unknown:
+    raise ValueError(
+        f'Unknown field(s) {", ".join(unknown)} for'
+        f" {dataclass_type.__name__}. Known fields:"
+        f' {", ".join(sorted(known))}.'
+    )
   kwargs = {
       field.name: _coerce_config_value(
-          field_types.get(field.name), values[field.name]
+          field_types.get(field.name), values[field.name], base_dir
       )
-      for field in dataclasses.fields(dataclass_type)
+      for field in fields
       if field.name in values
   }
   return dataclass_type(**kwargs)
@@ -281,7 +316,8 @@ class BaseTool(ABC):
     Args:
       config: The config for the tool.
       config_abs_path: The absolute path to the config file that contains the
-        tool config.
+        tool config. Relative path arguments in the config are resolved
+        against its directory.
 
     Returns:
       The tool instance.
@@ -293,6 +329,8 @@ class BaseTool(ABC):
     type_hints = get_type_hints(cls.__init__)
     config_dict = config.model_dump()
     kwargs = {}
+    # Relative paths in the config are relative to the config file itself.
+    config_dir = os.path.dirname(config_abs_path) if config_abs_path else ""
 
     # Iterate through constructor parameters (skip "self")
     for param_name, _ in sig.parameters.items():
@@ -315,13 +353,13 @@ class BaseTool(ABC):
         ):
           kwargs[param_name] = param_type.model_validate(value)
         elif inspect.isclass(param_type) and issubclass(param_type, PurePath):
-          kwargs[param_name] = param_type(value)
+          kwargs[param_name] = _build_path(param_type, value, config_dir)
         elif (
             inspect.isclass(param_type)
             and dataclasses.is_dataclass(param_type)
             and isinstance(value, dict)
         ):
-          kwargs[param_name] = _build_dataclass(param_type, value)
+          kwargs[param_name] = _build_dataclass(param_type, value, config_dir)
         elif _is_callable_annotation(param_type):
           kwargs[param_name] = config_agent_utils.resolve_fully_qualified_name(
               value
