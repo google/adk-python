@@ -75,9 +75,6 @@ import dataclasses
 import json
 import os
 from typing import Callable
-from typing import Optional
-from typing import Type
-from typing import Union
 
 from google.adk.integrations.openai._openai_common import is_reasoning_model
 from google.adk.integrations.openai._openai_llm import OpenAILlm
@@ -155,13 +152,13 @@ class _Case:
   """One live (model, API surface) target plus its observable quirks."""
 
   id: str
-  llm_class: Type[BaseLlm]
+  llm_class: type[BaseLlm]
   model: str
-  base_url: Optional[str]
+  base_url: str | None
   # api_key value: a callable (grok, refreshing token) or a string (openai).
   # repr=False keeps the key out of the dataclass repr, which pytest would
   # otherwise print (with the raw key) in a parametrized-case failure traceback.
-  key: Union[str, Callable[[], str]] = dataclasses.field(repr=False)
+  key: str | Callable[[], str] = dataclasses.field(repr=False)
   # Whether the backend accepts function tools on this surface.
   supports_tools: bool
   # Whether the backend accepts the ``stop`` param (false for every default case
@@ -332,7 +329,7 @@ def _weather_tool() -> types.Tool:
 def _request_with_tool(
     model: str,
     text: str = "What is the weather in Chicago?",
-    tool_config: Optional[types.ToolConfig] = None,
+    tool_config: types.ToolConfig | None = None,
 ) -> LlmRequest:
   return LlmRequest(
       model=model,

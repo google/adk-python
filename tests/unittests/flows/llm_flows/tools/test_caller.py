@@ -30,7 +30,6 @@ from google.adk.events.event_actions import EventActions
 from google.adk.flows.llm_flows import functions
 from google.adk.flows.llm_flows.tools import _caller as _tool_caller
 from google.adk.plugins.base_plugin import BasePlugin
-from google.adk.plugins.multimodal_tool_results_plugin import MultimodalToolResultsPlugin
 from google.adk.telemetry import tracing
 from google.adk.tools.base_tool import BaseTool
 from google.adk.tools.function_tool import FunctionTool
@@ -536,6 +535,19 @@ class _ReplaceAfterToolPlugin(BasePlugin):
     return {'answer': 'from a plugin'}
 
 
+class _PassThroughAfterToolPlugin(BasePlugin):
+
+  async def after_tool_callback(
+      self,
+      *,
+      tool: BaseTool,
+      tool_args: dict[str, Any],
+      tool_context: ToolContext,
+      result: dict[str, Any],
+  ) -> dict[str, Any]:
+    return result
+
+
 @pytest.mark.asyncio
 async def test_execute_tool_span_names_a_plugin_after_tool_replacement(
     span_exporter: InMemorySpanExporter,
@@ -572,7 +584,8 @@ async def test_execute_tool_span_not_marked_when_after_tool_returns_its_input(
     return {'answer': 'from the tool'}
 
   invocation_context = await testing_utils.create_invocation_context(
-      LlmAgent(name='test_agent'), plugins=[MultimodalToolResultsPlugin()]
+      LlmAgent(name='test_agent'),
+      plugins=[_PassThroughAfterToolPlugin(name='pass_through_after_tool')],
   )
 
   await functions.handle_function_call_list_async(

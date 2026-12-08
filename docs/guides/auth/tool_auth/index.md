@@ -200,18 +200,28 @@ sequenceDiagram
 5.  You resume with a new run whose message is a user `Content` containing a
     `FunctionResponse` named `adk_request_credential`. Its response is the same
     config with the answer filled into `exchangedAuthCredential`: either
-    `authResponseUri`, the full redirect URL including the code, or a ready
-    `accessToken`.
+    `authResponseUri`, the full redirect URL including the code and matching
+    `state`; a bare `authCode` with `oauth2.state` forwarded from the OAuth
+    redirect alongside the code (never copied blindly from
+    `adk_request_credential`); or a ready `accessToken` (retaining
+    `oauth2.state` from the request whenever ADK generated one).
 6.  Before the next model call, the auth request processor matches the response
     to its request, stores the credential under `temp:<credential_key>` in
     session state — exchanging the authorization code for a token first, for
-    OAuth2 and OIDC — and re-executes the tool call that was waiting.
+    OAuth2 and OIDC — and re-executes the tool call that was waiting. If the
+    response is malformed or its `oauth2.state` does not match, the processor
+    logs the error and skips re-executing the tool.
 
-Two details decide whether the resume works. The `FunctionResponse` id must be
+Three details decide whether the resume works. The `FunctionResponse` id must be
 the id of the `adk_request_credential` call, not of the tool call waiting on it;
-that id travels separately, in `functionCallId`. And the resume must be the most
-recent event with content and be authored by `user`, because that is the only
-event the processor looks at.
+that id travels separately, in `functionCallId`. The `state` on an
+ADK-generated OAuth2 response must match the state from `adk_request_credential`:
+inside `authResponseUri` when sent (and on `oauth2.state` whenever set, including
+`""`), or on `oauth2.state` otherwise (taken from the OAuth redirect callback for
+bare `authCode`, or retained from `adk_request_credential` for `accessToken`). And
+the resume must be the most recent
+event with content and be authored by `user`, because that is the only event the
+processor looks at.
 
 ### Where the credential is stored
 

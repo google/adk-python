@@ -101,6 +101,10 @@ class DynamicNodeFailError(Exception):
       # Raw httpx-style errors keep the body on the response instead.
       response = getattr(error, "response", None)
       if response is not None:
-        details = getattr(response, "text", None)
+        try:
+          details = getattr(response, "text", None)
+        except RuntimeError:
+          # Unread streams raise here; some SDKs keep the payload on .body.
+          details = getattr(error, "body", None)
     self.details: Any | None = details
     super().__init__(message)

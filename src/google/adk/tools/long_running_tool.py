@@ -16,7 +16,6 @@ from __future__ import annotations
 
 from typing import Any
 from typing import Callable
-from typing import Optional
 
 from google.genai import types
 from typing_extensions import override
@@ -46,7 +45,7 @@ class LongRunningFunctionTool(FunctionTool):
     self.is_long_running = True
 
   @override
-  def _get_declaration(self) -> Optional[types.FunctionDeclaration]:
+  def _get_declaration(self) -> types.FunctionDeclaration | None:
     declaration = super()._get_declaration()
     if declaration:
       instruction = (

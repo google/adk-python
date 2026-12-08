@@ -17,14 +17,18 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+from collections.abc import Sequence
 from typing import Any
 from typing import TYPE_CHECKING
 
 from google.genai import types
 
+from ...auth._auth_resume import find_requested_auth_configs
+from ...auth._auth_resume import store_auth_response
 from ...auth.auth_credential import AuthCredential
 from ...auth.auth_credential import AuthCredentialTypes as _AuthCredentialTypes
 from ...auth.auth_credential import OAuth2Auth
+from ...events._rewind_events import get_active_events
 from ...events.event import Event
 from ...events.request_input import RequestInput
 from ...tools.tool_confirmation import ToolConfirmation
@@ -36,7 +40,10 @@ from .._errors import WorkflowDataError
 if TYPE_CHECKING:
   from ...agents.context import Context
   from ...auth.auth_tool import AuthConfig
+  from ...auth.auth_tool import AuthToolArguments
   from ...sessions.state import State
+
+_AUTH_INTERRUPT_PREFIX = 'wf_auth:'
 
 
 def confirmation_interrupt_id(node_path: str) -> str:
@@ -46,7 +53,7 @@ def confirmation_interrupt_id(node_path: str) -> str:
 
 def auth_interrupt_id(node_path: str) -> str:
   """Returns the interrupt id of a node run's auth request."""
-  return f'wf_auth:{node_path}'
+  return f'{_AUTH_INTERRUPT_PREFIX}{node_path}'
 
 
 def parse_tool_confirmation(response: Any) -> ToolConfirmation:
@@ -238,11 +245,49 @@ def create_auth_request_event(
   )
 
 
+def find_workflow_auth_request_config(
+    events: Sequence[Event],
+    interrupt_id: str,
+) -> AuthToolArguments | None:
+  """Returns the node-scoped auth request arguments for ``interrupt_id``.
+
+  For ``wf_auth:<node_path>`` interrupts, ignores events emitted by a different
+  node (including un-enriched events whose ``node_info.path`` is ``''``) or
+  events that did not mark ``interrupt_id`` as long-running (e.g., peer inbound
+  A2A messages sharing session events). Non-``wf_auth:`` IDs skip node scoping.
+
+  Args:
+    events: Session events to search for matching auth request calls.
+    interrupt_id: Interrupt ID of the workflow auth request.
+
+  Returns:
+    The matching ``AuthToolArguments``, or ``None`` if no matching request was
+    found.
+  """
+  if interrupt_id.startswith(_AUTH_INTERRUPT_PREFIX):
+    expected_node_path = interrupt_id.removeprefix(_AUTH_INTERRUPT_PREFIX)
+    candidate_events = [
+        event
+        for event in events
+        if (
+            event.node_info.path == expected_node_path
+            and interrupt_id in (event.long_running_tool_ids or ())
+        )
+    ]
+  else:
+    candidate_events = list(events)
+  return find_requested_auth_configs(candidate_events, [interrupt_id]).get(
+      interrupt_id
+  )
+
+
 async def process_auth_resume(
     response_data: Any,
     auth_config: AuthConfig,
     state: State,
     interrupt_id: str,
+    *,
+    events: Sequence[Event],
 ) -> None:
   """Stores credentials from an auth resume response into session state.
 
@@ -267,18 +312,32 @@ async def process_auth_resume(
     state: The session state to read the cached OAuth state and PKCE verifier
       from, and to store exchanged credentials in.
     interrupt_id: The interrupt ID of the auth request being resumed.
+    events: Session events used to look up the server-authored OAuth state for
+      ``interrupt_id``.
 
   Raises:
     WorkflowDataError: If the response is malformed or does not carry back the
       OAuth state that was generated for this auth request.
   """
-  from ...auth._auth_resume import store_auth_response
+  live_events = get_active_events(list(events))
+  requested_args = find_workflow_auth_request_config(live_events, interrupt_id)
+  expected_oauth_state: str | None = None
+  if (
+      requested_args is not None
+      and requested_args.auth_config.exchanged_auth_credential is not None
+      and requested_args.auth_config.exchanged_auth_credential.oauth2
+      is not None
+  ):
+    expected_oauth_state = (
+        requested_args.auth_config.exchanged_auth_credential.oauth2.state
+    )
 
   stored = await store_auth_response(
       requested=auth_config,
       response=response_data,
       state=state,
       interrupt_id=interrupt_id,
+      expected_oauth_state=expected_oauth_state,
   )
   if stored is None:
     raise WorkflowDataError(

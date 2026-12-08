@@ -22,7 +22,7 @@ from unittest.mock import MagicMock
 from google.adk.agents.context import Context
 from google.adk.agents.invocation_context import InvocationContext
 from google.adk.events._abort_events import _build_abort_events
-from google.adk.events._node_path_builder import _NodePathBuilder
+from google.adk.events._node_path_builder import NodePathBuilder
 from google.adk.events.event import Event
 from google.adk.events.event import NodeInfo
 from google.adk.events.event_actions import EventActions
@@ -173,7 +173,7 @@ def test_build_event_index_parses_no_paths_for_plain_events() -> None:
   mgr = ReplayManager()
 
   with mock.patch.object(
-      _NodePathBuilder, "from_string", wraps=_NodePathBuilder.from_string
+      NodePathBuilder, "from_string", wraps=NodePathBuilder.from_string
   ) as from_string:
     mgr._build_event_index(events)
 
@@ -1106,6 +1106,41 @@ def test_scan_workflow_events_sequence_orders_retried_child_by_its_success() -> 
       _child_event("flaky@1", error_code="ValueError"),
       _child_event("steady@1", output="steady_out"),
       _child_event("flaky@1", output="flaky_out"),
+  ]
+
+  _, sequence = ReplayManager().scan_workflow_events(_workflow_ctx(events))
+
+  assert sequence == ["steady@1", "flaky@1"]
+
+
+def test_scan_workflow_events_sequence_drops_failed_attempt_after_output() -> (
+    None
+):
+  """An error after output drops the failed attempt from the replay order."""
+  events = [
+      _child_event("flaky@1", output="stale"),
+      _child_event("flaky@1", error_code="ValueError"),
+      _child_event("steady@1", output="steady_out"),
+  ]
+
+  rm = ReplayManager()
+  _, sequence = rm.scan_workflow_events(_workflow_ctx(events))
+
+  assert sequence == ["steady@1"]
+  assert rm.sequence_barrier is not None
+  assert rm.sequence_barrier.sequence == ["steady@1"]
+  assert rm.sequence_barrier.pending == frozenset()
+
+
+def test_scan_workflow_events_sequence_reorders_retried_child_after_failed_output() -> (
+    None
+):
+  """A retry after failed output takes the order of its succeeding attempt."""
+  events = [
+      _child_event("flaky@1", output="stale"),
+      _child_event("flaky@1", error_code="ValueError"),
+      _child_event("steady@1", output="steady_out"),
+      _child_event("flaky@1", output="fresh"),
   ]
 
   _, sequence = ReplayManager().scan_workflow_events(_workflow_ctx(events))

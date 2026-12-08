@@ -31,6 +31,8 @@ from google.adk.models.llm_response import LlmResponse
 from google.genai import types as genai_types
 import pytest
 
+from .. import testing_utils
+
 
 @pytest.mark.parametrize(
     "response_text",
@@ -44,6 +46,21 @@ import pytest
         """```json
   {
     "is_the_agent_response_valid": "undefined label",
+  }
+  ```""",
+        """```json
+  {
+    "is_the_agent_response_valid": "not valid",
+  }
+  ```""",
+        """```json
+  {
+    "is_the_agent_response_valid": "va,lid",
+  }
+  ```""",
+        """```json
+  {
+    "is_the_agent_response_valid": ",True",
   }
   ```""",
     ],
@@ -74,6 +91,18 @@ def test_parse_critique_label_not_found(response_text):
     "reasoning": "The response is valid."
   }
   ```""",
+        """```json
+  {
+    "is_the_agent_response_valid": "Valid",
+    "reasoning": "The response is valid."
+  }
+  ```""",
+        """```json
+  {
+    "is_the_agent_response_valid": ["VALID"],
+    "reasoning": "The response is valid."
+  }
+  ```""",
     ],
 )
 def test_parse_critique(response_text):
@@ -100,6 +129,42 @@ def test_parse_critique(response_text):
   {
     "is_the_agent_response_invalid":\n    [ "invalid\n"],
     "reasoning": "The response is invalid."
+  }
+  ```""",
+        """```json
+  {
+    "is_the_agent_response_valid": "Invalid",
+    "reasoning": "The response is invalid."
+  }
+  ```""",
+        """```json
+  {
+    "is_the_agent_response_valid": "partially valid",
+    "reasoning": "The response is partially valid."
+  }
+  ```""",
+        """```json
+  {
+    "is_the_agent_response_invalid": "True",
+    "reasoning": "The response is invalid."
+  }
+  ```""",
+        """```json
+  {
+    "is_the_agent_response_invalid": "Invalid",
+    "reasoning": "The response is invalid."
+  }
+  ```""",
+        """```json
+  {
+    "is_the_agent_response_valid": "not valid",
+    "is_the_agent_response_invalid": true
+  }
+  ```""",
+        """```json
+  {
+    "is_the_agent_response_invalid": true,
+    "is_the_agent_response_valid": "not valid"
   }
   ```""",
     ],
@@ -415,6 +480,60 @@ def test_alternate_invalidity_label_maps_to_score(label, expected_score):
   result = evaluator.convert_auto_rater_response_to_score(response)
 
   assert result.score == expected_score
+
+
+@pytest.mark.parametrize(
+    "judge_responses",
+    [
+        [
+            '{"is_the_agent_response_valid": "valid"}',
+            '{"is_the_agent_response_valid": "Invalid"}',
+            '{"is_the_agent_response_valid": "INVALID"}',
+        ],
+        [
+            '{"is_the_agent_response_valid": "invalid"}',
+            '{"is_the_agent_response_valid": "va,lid"}',
+            '{"is_the_agent_response_valid": ",true"}',
+        ],
+        [
+            '{"is_the_agent_response_valid": "valid"}',
+            (
+                '{"is_the_agent_response_valid": "not valid",'
+                ' "is_the_agent_response_invalid": true}'
+            ),
+            (
+                '{"is_the_agent_response_invalid": true,'
+                ' "is_the_agent_response_valid": "not valid"}'
+            ),
+        ],
+    ],
+)
+async def test_evaluate_invocations_majority_vote_over_judge_labels(
+    judge_responses,
+):
+  """Capitalized verdicts vote; labels that are not verdicts still do not."""
+  evaluator = FinalResponseMatchV2Evaluator(
+      EvalMetric(
+          metric_name="final_response_match_v2",
+          criterion=BaseCriterion(
+              threshold=0.5,
+              judge_model_options=JudgeModelOptions(num_samples=3),
+          ),
+      ),
+  )
+  evaluator._judge_model = testing_utils.MockModel.create(
+      responses=judge_responses
+  )
+  actual_invocation, expected_invocation = _create_test_invocations(
+      "candidate text", "reference text"
+  )
+
+  result = await evaluator.evaluate_invocations(
+      [actual_invocation], [expected_invocation]
+  )
+
+  assert result.overall_score == 0.0
+  assert result.overall_eval_status == EvalStatus.FAILED
 
 
 def test_aggregate_per_invocation_samples_none_evaluated():

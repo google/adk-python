@@ -76,6 +76,7 @@ async def run_demo():
 
   events = []
   auth_function_call_id = None
+  requested_oauth_state = None
   max_events = 10
 
   try:
@@ -97,6 +98,13 @@ async def run_demo():
             print(f'  Function call: {part.function_call.name}')
             if part.function_call.name == 'adk_request_credential':
               auth_function_call_id = part.function_call.id
+              args = part.function_call.args or {}
+              requested_oauth_state = (
+                  args.get('authConfig', {})
+                  .get('exchangedAuthCredential', {})
+                  .get('oauth2', {})
+                  .get('state')
+              )
 
       if len(events) >= max_events:
         print(f'\n** SAFETY LIMIT ({max_events} events) **')
@@ -120,6 +128,7 @@ async def run_demo():
             auth_type=AuthCredentialTypes.OAUTH2,
             oauth2=OAuth2Auth(
                 access_token='test_access_token_12345',
+                state=requested_oauth_state,
             ),
         ),
     )

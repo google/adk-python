@@ -20,7 +20,6 @@ import asyncio
 import logging
 from typing import AsyncGenerator
 from typing import cast
-from typing import Optional
 from typing import TYPE_CHECKING
 
 from google.genai import types
@@ -43,6 +42,7 @@ from ..telemetry.tracing import tracer
 from ..utils._agent_mode import AgentMode
 from ..utils.context_utils import Aclosing
 from ..utils.variant_utils import GoogleLLMVariant
+from ._context_updater import ContextUpdater
 from ._flow_utils import _ReconnectMode as _ReconnectMode
 from ._flow_utils import _ReconnectSentinel as _ReconnectSentinel
 from ._flow_utils import DEFAULT_MAX_RECONNECT_ATTEMPTS
@@ -66,7 +66,7 @@ async def screen_live_user_content(
     invocation_context: InvocationContext,
     content: types.Content,
     llm_request: LlmRequest,
-) -> Optional[Event]:
+) -> Event | None:
   """Screens live user content with a before model callback."""
   config = copy_request_scoped_fields(llm_request.config)
   if config.tools:
@@ -112,6 +112,7 @@ async def send_to_model(
     llm_connection: BaseLlmConnection,
     invocation_context: InvocationContext,
     llm_request: LlmRequest,
+    context_updater: ContextUpdater,
 ) -> None:
   """Sends data to model."""
   run_config = _require_run_config(invocation_context)
@@ -138,8 +139,8 @@ async def send_to_model(
     # Yield to event loop for cooperative multitasking
     await asyncio.sleep(0)
 
-    # State changes ride on the user content event when one is created below;
-    # otherwise a standalone content-less event applies them.
+    # The state change goes on the user content event, unless there is none or
+    # realtime input is sent before it.
     is_function_response = bool(
         live_request.content
         and live_request.content.parts
@@ -151,7 +152,15 @@ async def send_to_model(
         and not live_request.partial
         and not is_function_response
     )
-    if live_request.state_delta and not content_event_created:
+    has_realtime_input = bool(
+        live_request.activity_start
+        or live_request.activity_end
+        or live_request.audio_stream_end
+        or live_request.blob
+    )
+    if live_request.state_delta and (
+        not content_event_created or has_realtime_input
+    ):
       await invocation_context.session_service.append_event(
           session=invocation_context.session,
           event=Event(
@@ -164,6 +173,9 @@ async def send_to_model(
     if live_request.close:
       await llm_connection.close()
       return
+
+    if not content_event_created or has_realtime_input:
+      await context_updater.update_context()
 
     if live_request.activity_start:
       await llm_connection.send_realtime(types.ActivityStart())  # type: ignore[arg-type]
@@ -201,13 +213,14 @@ async def send_to_model(
             author='user',
             content=content,
             actions=EventActions(state_delta=live_request.state_delta)
-            if live_request.state_delta
+            if live_request.state_delta and not has_realtime_input
             else EventActions(),
         )
         await invocation_context.session_service.append_event(
             session=invocation_context.session,
             event=user_content_event,
         )
+        await context_updater.update_context()
       # Live callback site 1 of 3: Live typed text is screened directly
       # before sending to the model. Unlike the other callback sites, a
       # block here does not reconnect because the model has not yet
@@ -232,6 +245,7 @@ async def receive_from_model(
     llm_connection: BaseLlmConnection,
     invocation_context: InvocationContext,
     llm_request: LlmRequest,
+    context_updater: ContextUpdater,
 ) -> AsyncGenerator[Event, None]:
   """Receive data from model and process events using BaseLlmConnection."""
   run_config = _require_run_config(invocation_context)
@@ -283,6 +297,8 @@ async def receive_from_model(
           return
         if llm_response.turn_complete or llm_response.interrupted:
           turn_output_transcription = ''
+          # Marked here because the session saves the turn's end later.
+          context_updater.mark_turn_ended()
 
         model_response_event = Event(
             id=Event.new_id(),
@@ -492,7 +508,7 @@ async def _merge_function_responses(
     function_response_queue: asyncio.Queue[Event],
 ) -> AsyncGenerator[Event, None]:
   """Merges model events and function responses into a single stream."""
-  merged: asyncio.Queue[Optional[tuple[Event, asyncio.Event]]] = asyncio.Queue()
+  merged: asyncio.Queue[tuple[Event, asyncio.Event] | None] = asyncio.Queue()
 
   async def pump_model_events() -> None:
     async with Aclosing(model_events) as agen:
@@ -550,6 +566,29 @@ async def _merge_function_responses(
     await asyncio.gather(
         model_pump, function_response_pump, return_exceptions=True
     )
+
+
+async def _cancel_and_drain_send_task(
+    send_task: asyncio.Task[None],
+) -> None:
+  """Cancels and drains `send_task` without swallowing caller cancellation.
+
+  Args:
+    send_task: The live-flow task pumping queued requests to the model.
+  """
+  if not send_task.done() and not send_task.cancelling():
+    send_task.cancel()
+  try:
+    await asyncio.wait([send_task])
+  except asyncio.CancelledError:
+    if not send_task.done() and not send_task.cancelling():
+      send_task.cancel()
+    send_task.add_done_callback(
+        lambda t: None if t.cancelled() else t.exception()
+    )
+    raise
+  if not send_task.cancelled():
+    send_task.result()
 
 
 async def run_live_flow(
@@ -705,9 +744,20 @@ async def run_live_flow(
                   invocation_context, event_id, llm_request.contents
               )
 
+          # Shared so the receive loop can report turn ends to the send loop.
+          context_updater = ContextUpdater(
+              flow=flow,
+              llm_connection=llm_connection,
+              invocation_context=invocation_context,
+              llm_request=llm_request,
+          )
           send_task = asyncio.create_task(
               send_to_model(
-                  flow, llm_connection, invocation_context, llm_request
+                  flow,
+                  llm_connection,
+                  invocation_context,
+                  llm_request,
+                  context_updater,
               )
           )
 
@@ -721,6 +771,7 @@ async def run_live_flow(
                         llm_connection,
                         invocation_context,
                         llm_request,
+                        context_updater,
                     ),
                     function_response_queue,
                 )
@@ -821,13 +872,7 @@ async def run_live_flow(
                   send_task.cancel()
                   return
           finally:
-            # Clean up
-            if not send_task.done():
-              send_task.cancel()
-            try:
-              await send_task
-            except asyncio.CancelledError:
-              pass
+            await _cancel_and_drain_send_task(send_task)
         if should_reconnect:
           if reconnect_mode == _ReconnectMode.RESUME:
             continue

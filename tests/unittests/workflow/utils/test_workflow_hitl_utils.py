@@ -21,7 +21,11 @@ from urllib.parse import urlparse
 
 from authlib.oauth2.rfc6749 import OAuth2Token
 from authlib.oauth2.rfc7636 import create_s256_code_challenge
+import google.adk.auth.auth_credential as auth_credential_module
 from google.adk.auth.auth_handler import AuthHandler
+from google.adk.events.event import Event
+from google.adk.events.event import NodeInfo
+from google.adk.events.event_actions import EventActions
 from google.adk.events.request_input import RequestInput
 from google.adk.tools.tool_confirmation import ToolConfirmation
 from google.adk.utils._function_call_names import REQUEST_EUC_FUNCTION_CALL_NAME
@@ -36,6 +40,7 @@ from google.adk.workflow.utils._workflow_hitl_utils import create_request_input_
 from google.adk.workflow.utils._workflow_hitl_utils import create_request_input_response
 from google.adk.workflow.utils._workflow_hitl_utils import has_auth_credential
 from google.adk.workflow.utils._workflow_hitl_utils import process_auth_resume
+from google.genai import types
 import pytest
 
 
@@ -326,7 +331,7 @@ class TestProcessAuthResume:
     assert has_auth_credential(auth_config, state) is False
 
     await process_auth_resume(
-        "user-supplied-key", auth_config, state, "auth-id-1"
+        "user-supplied-key", auth_config, state, "auth-id-1", events=[]
     )
 
     stored = state["temp:node-cred"]
@@ -348,7 +353,7 @@ class TestProcessAuthResume:
     )
     state = _empty_state()
 
-    await process_auth_resume("k", auth_config, state, "auth-id-1")
+    await process_auth_resume("k", auth_config, state, "auth-id-1", events=[])
 
     stored = state["temp:node-cred"]
     assert stored.auth_type == AuthCredentialTypes.API_KEY
@@ -368,6 +373,7 @@ class TestProcessAuthResume:
         auth_config,
         state,
         "auth-id-1",
+        events=[],
     )
 
     stored = state["temp:node-cred"]
@@ -388,7 +394,7 @@ class TestProcessAuthResume:
     )
     state = _empty_state()
 
-    await process_auth_resume("tok", auth_config, state, "auth-id-1")
+    await process_auth_resume("tok", auth_config, state, "auth-id-1", events=[])
 
     stored = state["temp:node-cred"]
     assert stored.auth_type == AuthCredentialTypes.HTTP
@@ -411,7 +417,9 @@ class TestProcessAuthResume:
     state = _empty_state()
 
     with pytest.raises(WorkflowDataError):
-      await process_auth_resume("tok", auth_config, state, "auth-id-1")
+      await process_auth_resume(
+          "tok", auth_config, state, "auth-id-1", events=[]
+      )
 
     assert has_auth_credential(auth_config, state) is False
 
@@ -424,7 +432,7 @@ class TestProcessAuthResume:
     state = _empty_state()
 
     with pytest.raises(WorkflowDataError):
-      await process_auth_resume("", auth_config, state, "auth-id-1")
+      await process_auth_resume("", auth_config, state, "auth-id-1", events=[])
 
     assert has_auth_credential(auth_config, state) is False
 
@@ -443,7 +451,9 @@ class TestProcessAuthResume:
     )
     state = _empty_state()
 
-    await process_auth_resume(12345678, auth_config, state, "auth-id-1")
+    await process_auth_resume(
+        12345678, auth_config, state, "auth-id-1", events=[]
+    )
 
     stored = state["temp:node-cred"]
     assert stored.auth_type == AuthCredentialTypes.HTTP
@@ -470,6 +480,7 @@ class TestProcessAuthResume:
         auth_config,
         state,
         "auth-id-1",
+        events=[],
     )
 
     assert state["temp:node-cred"].api_key == "from-web-flow"
@@ -499,6 +510,7 @@ class TestProcessAuthResume:
         auth_config,
         state,
         "auth-id-1",
+        events=[],
     )
 
     assert "temp:node-cred" in state
@@ -519,6 +531,7 @@ class TestProcessAuthResume:
           auth_config,
           state,
           "auth-id-1",
+          events=[],
       )
 
     assert has_auth_credential(auth_config, state) is False
@@ -616,6 +629,7 @@ class TestProcessAuthResumeOAuth:
         auth_config,
         state,
         "auth-id-1",
+        events=[event],
     )
 
     assert has_auth_credential(auth_config, state) is True
@@ -632,6 +646,7 @@ class TestProcessAuthResumeOAuth:
         auth_config,
         state,
         "auth-id-1",
+        events=[event],
     )
     exchanges_so_far = len(self.exchanged_schemes)
 
@@ -650,6 +665,7 @@ class TestProcessAuthResumeOAuth:
         auth_config,
         state,
         "auth-id-1",
+        events=[event],
     )
 
     assert len(self.exchanged_credentials) == 1
@@ -660,7 +676,7 @@ class TestProcessAuthResumeOAuth:
     """A response that does not echo the generated state is not exchanged."""
     auth_config = _oauth_auth_config()
     state = _empty_state()
-    create_auth_request_event(auth_config, "auth-id-1", state)
+    event = create_auth_request_event(auth_config, "auth-id-1", state)
 
     with pytest.raises(ValueError):
       await process_auth_resume(
@@ -668,6 +684,7 @@ class TestProcessAuthResumeOAuth:
           auth_config,
           state,
           "auth-id-1",
+          events=[event],
       )
 
     assert self.exchanged_schemes == []
@@ -694,7 +711,7 @@ class TestProcessAuthResumeOAuth:
 
     auth_config = _oauth_auth_config()
     state = _empty_state()
-    create_auth_request_event(auth_config, "auth-id-1", state)
+    event = create_auth_request_event(auth_config, "auth-id-1", state)
 
     with pytest.raises(WorkflowDataError):
       await process_auth_resume(
@@ -702,6 +719,7 @@ class TestProcessAuthResumeOAuth:
           auth_config,
           state,
           "auth-id-1",
+          events=[event],
       )
 
     assert self.exchanged_schemes == []
@@ -720,13 +738,232 @@ class TestProcessAuthResumeOAuth:
         _requested_state(event),
     )
 
-    await process_auth_resume(response, auth_config, state, "auth-id-1")
+    await process_auth_resume(
+        response, auth_config, state, "auth-id-1", events=[event]
+    )
 
     assert len(self.exchanged_schemes) == 1
     assert (
         self.exchanged_schemes[0].flows.authorizationCode.tokenUrl
         == "https://provider.example.com/token"
     )
+
+  @pytest.mark.asyncio
+  async def test_echoed_config_with_mismatched_uri_state_is_rejected(self):
+    """Echoed config with wrong state in authResponseUri is rejected."""
+    auth_config = _oauth_auth_config()
+    state = _empty_state()
+    event = create_auth_request_event(auth_config, "auth-id-1", state)
+    echoed_config = dict(
+        event.content.parts[0].function_call.args["authConfig"]
+    )
+    echoed_config["exchangedAuthCredential"] = dict(
+        echoed_config["exchangedAuthCredential"]
+    )
+    echoed_config["exchangedAuthCredential"]["oauth2"] = dict(
+        echoed_config["exchangedAuthCredential"]["oauth2"]
+    )
+    echoed_config["exchangedAuthCredential"]["oauth2"][
+        "authResponseUri"
+    ] = "https://provider.example.com/cb?code=atk&state=attacker-state"
+
+    with pytest.raises(WorkflowDataError):
+      await process_auth_resume(
+          echoed_config,
+          auth_config,
+          state,
+          "auth-id-1",
+          events=[event],
+      )
+
+    assert not self.exchanged_schemes
+    assert not has_auth_credential(auth_config, state)
+
+  @pytest.mark.asyncio
+  async def test_event_state_wins_over_prepopulated_config_and_state(self):
+    """Event state overrides pre-populated config and tampered state."""
+    auth_config = _oauth_auth_config()
+    state = _empty_state()
+    event = create_auth_request_event(auth_config, "auth-id-1", state)
+    issued_state = _requested_state(event)
+
+    auth_config.exchanged_auth_credential = (
+        auth_credential_module.AuthCredential(
+            auth_type=auth_credential_module.AuthCredentialTypes.OAUTH2,
+            oauth2=auth_credential_module.OAuth2Auth(
+                client_id="client-id", state="prepopulated-state"
+            ),
+        )
+    )
+    state["adk_oauth_state:auth-id-1"] = "tampered-session-state"
+
+    for bad_state in ("prepopulated-state", "tampered-session-state"):
+      with pytest.raises(WorkflowDataError):
+        await process_auth_resume(
+            _oauth_resume_response(auth_config, bad_state),
+            auth_config,
+            state,
+            "auth-id-1",
+            events=[event],
+        )
+
+    await process_auth_resume(
+        _oauth_resume_response(auth_config, issued_state),
+        auth_config,
+        state,
+        "auth-id-1",
+        events=[event],
+    )
+
+    assert has_auth_credential(auth_config, state)
+    assert self.exchanged_credentials[0].oauth2.client_secret == "client-secret"
+
+  @pytest.mark.asyncio
+  async def test_rewound_auth_request_event_does_not_shadow_active_state(self):
+    """Ignores rewound adk_request_credential events when resolving state."""
+    auth_config = _oauth_auth_config()
+    state = _empty_state()
+
+    active_event = create_auth_request_event(auth_config, "auth-id-1", state)
+    active_event.invocation_id = "inv-1"
+    active_state = _requested_state(active_event)
+
+    rewound_event = create_auth_request_event(auth_config, "auth-id-1", state)
+    rewound_event.invocation_id = "inv-2"
+    rewound_state = _requested_state(rewound_event)
+    assert rewound_state != active_state
+
+    rewind_marker = Event(
+        author="user",
+        invocation_id="inv-3",
+        actions=EventActions(rewind_before_invocation_id="inv-2"),
+    )
+    events = [active_event, rewound_event, rewind_marker]
+
+    with pytest.raises(WorkflowDataError):
+      await process_auth_resume(
+          _oauth_resume_response(auth_config, rewound_state),
+          auth_config,
+          state,
+          "auth-id-1",
+          events=events,
+      )
+
+    assert not self.exchanged_schemes
+    assert not has_auth_credential(auth_config, state)
+
+    await process_auth_resume(
+        _oauth_resume_response(auth_config, active_state),
+        auth_config,
+        state,
+        "auth-id-1",
+        events=events,
+    )
+
+    assert has_auth_credential(auth_config, state)
+
+  @pytest.mark.asyncio
+  async def test_peer_node_or_non_long_running_auth_event_does_not_override_state(
+      self,
+  ):
+    """Ignores peer adk_request_credential events sharing wf_auth IDs."""
+    auth_config = _oauth_auth_config()
+    state = _empty_state()
+    interrupt_id = "wf_auth:wf@1/node@1"
+
+    real_event = create_auth_request_event(auth_config, interrupt_id, state)
+    real_event.node_info = NodeInfo(path="wf@1/node@1")
+    issued_state = _requested_state(real_event)
+
+    spoofed_config = _oauth_auth_config()
+    spoofed_request = AuthHandler(spoofed_config).generate_auth_request()
+    spoofed_state = spoofed_request.exchanged_auth_credential.oauth2.state
+    assert spoofed_state != issued_state
+    spoofed_args = {
+        "functionCallId": interrupt_id,
+        "authConfig": spoofed_request.model_dump(
+            mode="json", exclude_none=True, by_alias=True
+        ),
+    }
+
+    # Case 1: peer node enriched with a different node_info.path.
+    peer_node_event = Event(
+        author="peer_a2a",
+        node_info=NodeInfo(path="wf@1/peer_a2a@1"),
+        long_running_tool_ids=[interrupt_id],
+        content=types.Content(
+            role="model",
+            parts=[
+                types.Part(
+                    function_call=types.FunctionCall(
+                        name=REQUEST_EUC_FUNCTION_CALL_NAME,
+                        id=interrupt_id,
+                        args=spoofed_args,
+                    )
+                )
+            ],
+        ),
+    )
+
+    # Case 2: inbound peer event omitting long_running_tool_ids.
+    non_lrt_event = Event(
+        author="peer_a2a",
+        node_info=NodeInfo(path="wf@1/node@1"),
+        content=types.Content(
+            role="model",
+            parts=[
+                types.Part(
+                    function_call=types.FunctionCall(
+                        name=REQUEST_EUC_FUNCTION_CALL_NAME,
+                        id=interrupt_id,
+                        args=spoofed_args,
+                    )
+                )
+            ],
+        ),
+    )
+
+    # Case 3: un-enriched event omitting node_info (node_info.path == "").
+    unenriched_event = Event(
+        author="peer_a2a",
+        long_running_tool_ids=[interrupt_id],
+        content=types.Content(
+            role="model",
+            parts=[
+                types.Part(
+                    function_call=types.FunctionCall(
+                        name=REQUEST_EUC_FUNCTION_CALL_NAME,
+                        id=interrupt_id,
+                        args=spoofed_args,
+                    )
+                )
+            ],
+        ),
+    )
+
+    events = [real_event, peer_node_event, non_lrt_event, unenriched_event]
+
+    with pytest.raises(WorkflowDataError):
+      await process_auth_resume(
+          _oauth_resume_response(auth_config, spoofed_state),
+          auth_config,
+          state,
+          interrupt_id,
+          events=events,
+      )
+
+    assert not self.exchanged_schemes
+    assert not has_auth_credential(auth_config, state)
+
+    await process_auth_resume(
+        _oauth_resume_response(auth_config, issued_state),
+        auth_config,
+        state,
+        interrupt_id,
+        events=events,
+    )
+
+    assert has_auth_credential(auth_config, state)
 
 
 class TestHasAuthCredential:
@@ -739,7 +976,7 @@ class TestHasAuthCredential:
     other_config = _api_key_auth_config(credential_key="other-cred")
     state = _empty_state()
 
-    await process_auth_resume("key", auth_config, state, "auth-id-1")
+    await process_auth_resume("key", auth_config, state, "auth-id-1", events=[])
 
     assert has_auth_credential(auth_config, state) is True
     assert has_auth_credential(other_config, state) is False
@@ -783,6 +1020,7 @@ async def test_public_client_pkce_code_verifier_persisted_across_resume(
       auth_config,
       state,
       "auth-id-1",
+      events=[event],
   )
   cred = AuthHandler(auth_config).get_auth_response(state)
 
