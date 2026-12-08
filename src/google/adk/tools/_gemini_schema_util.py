@@ -152,13 +152,34 @@ def _resolve_json_pointer(ref_path: str, root: dict[str, Any]) -> object | None:
   return current
 
 
-def _dereference_schema(schema: dict[str, Any]) -> dict[str, Any]:
+_MAX_SCHEMA_REF_DEPTH = 32
+_MAX_SCHEMA_EXPANSIONS = 2048
+
+
+def _dereference_schema(
+    schema: dict[str, Any],
+    *,
+    max_depth: int = _MAX_SCHEMA_REF_DEPTH,
+    max_expansions: int = _MAX_SCHEMA_EXPANSIONS,
+) -> dict[str, Any]:
   """Resolves $ref pointers in a JSON schema.
 
   Unresolvable or dangling $ref nodes, as well as references resolving to
   non-dict values, are left unchanged in the returned schema. Downstream
   consumers are responsible for validating that all required references were
   dereferenced.
+
+  Args:
+    schema: JSON schema object whose `$ref` pointers should be resolved.
+    max_depth: Maximum nested `$ref` resolution depth before raising
+      `ValueError` (default: 32).
+    max_expansions: Maximum total `$ref` expansions across the schema before
+      raising `ValueError` (default: 2048).
+
+  Raises:
+    ValueError: If reference depth exceeds `max_depth` or total $ref expansions
+      exceed `max_expansions`.
+    TypeError: If the dereferenced schema is not an object.
   """
 
   # Support both the draft 2019-09+/2020-12 keyword (`$defs`) and the
@@ -169,11 +190,20 @@ def _dereference_schema(schema: dict[str, Any]) -> dict[str, Any]:
   # `$defs` takes precedence. Note that JSON Pointer resolution takes
   # precedence over `defs` lookups.
   defs = {**schema.get("definitions", {}), **schema.get("$defs", {})}
+  root_schema = {
+      key: value
+      for key, value in schema.items()
+      if key not in ("$defs", "definitions")
+  }
+  expansions_count = 0
 
-  def _resolve_refs(sub_schema: object, path_refs: frozenset[str]) -> object:
+  def _resolve_refs(
+      sub_schema: object, path_refs: frozenset[str], depth: int = 0
+  ) -> object:
+    nonlocal expansions_count
     if isinstance(sub_schema, dict):
-      if "$ref" in sub_schema:
-        ref_uri = sub_schema["$ref"]
+      ref_uri = sub_schema.get("$ref")
+      if isinstance(ref_uri, str):
         ref_key = ref_uri.split("/")[-1]
 
         if ref_uri in path_refs:
@@ -182,45 +212,51 @@ def _dereference_schema(schema: dict[str, Any]) -> dict[str, Any]:
               "description": f"Circular ref to {ref_key}",
           }
 
-        new_path = path_refs | {ref_uri}
-
         # Try to resolve as a JSON Pointer reference (e.g. #/properties/foo).
         resolved = _resolve_json_pointer(ref_uri, schema)
-        if isinstance(resolved, dict):
-          resolved_copy = resolved.copy()
-          sub_schema_copy = sub_schema.copy()
-          del sub_schema_copy["$ref"]
-          resolved_copy.update(sub_schema_copy)
-          return _resolve_refs(resolved_copy, new_path)
+        if resolved is schema:
+          resolved = root_schema
+        elif not isinstance(resolved, dict):
+          # Fall back to defs lookup if the definition key exists.
+          if (
+              resolved is None
+              and ref_key in defs
+              and isinstance(defs[ref_key], dict)
+          ):
+            resolved = defs[ref_key]
+          else:
+            # Reference not found or resolves to a non-dict, return as is.
+            return sub_schema
 
-        # Fall back to defs lookup if the definition key exists.
-        if (
-            resolved is None
-            and ref_key in defs
-            and isinstance(defs[ref_key], dict)
-        ):
-          resolved = defs[ref_key].copy()
-          sub_schema_copy = sub_schema.copy()
-          del sub_schema_copy["$ref"]
-          resolved.update(sub_schema_copy)
-          return _resolve_refs(resolved, new_path)
+        if depth >= max_depth:
+          raise ValueError(
+              f"Schema $ref recursion depth limit of {max_depth} exceeded."
+          )
+        expansions_count += 1
+        if expansions_count > max_expansions:
+          raise ValueError(
+              f"Schema $ref expansion limit of {max_expansions} exceeded."
+          )
 
-        # Reference not found or resolves to a non-dict, return as is.
-        return sub_schema
+        resolved_copy = resolved.copy()
+        sub_schema_copy = sub_schema.copy()
+        del sub_schema_copy["$ref"]
+        resolved_copy.update(sub_schema_copy)
+        return _resolve_refs(resolved_copy, path_refs | {ref_uri}, depth + 1)
       else:
         # No $ref, so traverse deeper into the dictionary.
         return {
-            key: _resolve_refs(value, path_refs)
+            key: _resolve_refs(value, path_refs, depth)
             for key, value in sub_schema.items()
         }
     elif isinstance(sub_schema, list):
       # Traverse into lists.
-      return [_resolve_refs(item, path_refs) for item in sub_schema]
+      return [_resolve_refs(item, path_refs, depth) for item in sub_schema]
     else:
       # Not a dict or list, return as is.
       return sub_schema
 
-  dereferenced_schema = _resolve_refs(schema, frozenset())
+  dereferenced_schema = _resolve_refs(root_schema, frozenset(), depth=0)
   if not isinstance(dereferenced_schema, dict) or not all(
       isinstance(key, str) for key in dereferenced_schema
   ):
