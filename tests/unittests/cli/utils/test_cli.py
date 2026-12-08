@@ -1242,3 +1242,54 @@ async def test_prompt_for_request_input_keeps_text_for_string_schema(
   )
 
   assert content.parts[0].function_response.response == {"result": expected}
+
+
+@pytest.mark.parametrize(
+    "user_input, confirmed, hint, original_args",
+    [
+        (
+            "yes",
+            True,
+            "Review the update.",
+            {"record": "draft\nversion", "changes": {"tags": ["reviewed"]}},
+        ),
+        ("no", False, "", {"record": "draft"}),
+        ("yes", True, "", None),
+    ],
+)
+@pytest.mark.asyncio
+async def test_prompt_for_confirmation_displays_call_before_reading_input(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    user_input: str,
+    confirmed: bool,
+    hint: str,
+    original_args: dict[str, Any] | None,
+) -> None:
+  monkeypatch.undo()
+  original_call: dict[str, Any] = {"name": "update_record"}
+  if original_args is not None:
+    original_call["args"] = original_args
+
+  async def read_line(_: str) -> str:
+    lines = capsys.readouterr().out.splitlines()
+    assert lines[0] == f"[HITL confirm] {hint or 'Confirm update_record?'}"
+    assert lines[1].startswith("  Call: update_record(")
+    assert json.loads(lines[1].removeprefix("  Call: update_record(")[:-1]) == (
+        original_args or {}
+    )
+    return user_input
+
+  content = await cli._prompt_for_function_call(
+      "confirmation_1",
+      cli._REQUEST_CONFIRMATION,
+      {
+          "toolConfirmation": {"hint": hint},
+          "originalFunctionCall": original_call,
+      },
+      read_line,
+  )
+
+  response = content.parts[0].function_response
+  assert response.id == "confirmation_1"
+  assert response.response == {"confirmed": confirmed}

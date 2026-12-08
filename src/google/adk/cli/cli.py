@@ -214,7 +214,9 @@ async def _prompt_for_function_call(
     hint = tool_confirmation.get('hint', '')
     original_fc = args.get('originalFunctionCall', {})
     original_name = original_fc.get('name', 'unknown')
+    original_args = original_fc.get('args') or {}
     click.echo(f'[HITL confirm] {hint or f"Confirm {original_name}?"}')
+    click.echo(f'  Call: {original_name}({json.dumps(original_args)})')
     click.echo('  Type "yes" to confirm, anything else to reject.')
   else:
     click.echo(f'[HITL] Waiting for input for {fc_name}({args})')
