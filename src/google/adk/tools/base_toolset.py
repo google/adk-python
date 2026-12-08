@@ -17,6 +17,7 @@ from __future__ import annotations
 from abc import ABC
 from abc import abstractmethod
 import copy
+import logging
 from typing import Callable
 from typing import final
 from typing import Protocol
@@ -27,6 +28,7 @@ from typing import TypeVar
 from google.genai import types
 
 from ..agents.readonly_context import ReadonlyContext
+from ..utils._function_call_names import RESERVED_TOOL_NAMES as _RESERVED_TOOL_NAMES
 from .base_tool import BaseTool
 
 if TYPE_CHECKING:
@@ -34,6 +36,8 @@ if TYPE_CHECKING:
   from ..models.llm_request import LlmRequest
   from .tool_configs import ToolArgsConfig
   from .tool_context import ToolContext
+
+logger = logging.getLogger("google_adk." + __name__)
 
 
 @runtime_checkable
@@ -134,6 +138,8 @@ class BaseToolset(ABC):
     """Return all tools with optional prefix applied to tool names.
 
     This method calls get_tools() and applies prefixing if tool_name_prefix is provided.
+    A tool whose prefixed name would collide with a reserved ADK framework tool
+    name is left out, with a warning.
 
     Args:
       readonly_context (ReadonlyContext, optional): Context used to filter tools
@@ -163,11 +169,20 @@ class BaseToolset(ABC):
     # Create copies of tools to avoid modifying original instances
     prefixed_tools = []
     for tool in tools:
+      prefixed_name = f"{prefix}_{tool.name}"
+
+      if prefixed_name in _RESERVED_TOOL_NAMES:
+        logger.warning(
+            "Skipping tool '%s': prefix '%s' makes its name '%s' collide with a"
+            " reserved ADK framework tool name.",
+            tool.name,
+            prefix,
+            prefixed_name,
+        )
+        continue
+
       # Create a shallow copy of the tool
       tool_copy = copy.copy(tool)
-
-      # Apply prefix to the copied tool
-      prefixed_name = f"{prefix}_{tool.name}"
       tool_copy.name = prefixed_name
 
       # Also update the function declaration name if the tool has one
