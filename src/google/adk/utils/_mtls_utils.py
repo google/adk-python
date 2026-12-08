@@ -245,6 +245,12 @@ def has_default_client_cert_loader() -> bool:
   return getattr(mtls, "load_default_client_cert", None) is not None
 
 
+def clear_client_cert_cache() -> None:
+  """Drops cached client-certificate SSL contexts so the next call reloads."""
+  with _client_cert_cache_lock:
+    _client_cert_cache.clear()
+
+
 def _client_cert_ssl_context(
     verify: bool | str = True,
 ) -> ssl.SSLContext | None:
