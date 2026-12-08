@@ -20,8 +20,10 @@ from collections.abc import Collection
 from collections.abc import Mapping
 from collections.abc import Sequence
 import logging
+import secrets
 from typing import Any
 from typing import TYPE_CHECKING
+import urllib.parse
 
 from pydantic import ValidationError
 
@@ -143,21 +145,80 @@ def find_requested_auth_configs(
   return requested_by_id
 
 
+def _states_match(actual: str | None, expected: str) -> bool:
+  """Compares OAuth state strings in constant time over UTF-8 bytes."""
+  if not isinstance(actual, str):
+    return False
+  try:
+    actual_bytes = actual.encode("utf-8")
+    expected_bytes = expected.encode("utf-8")
+  except UnicodeEncodeError:
+    return False
+  return secrets.compare_digest(actual_bytes, expected_bytes)
+
+
+def _validate_and_pin_oauth_state(
+    exchanged_credential: AuthCredential,
+    expected_state: str,
+) -> bool:
+  """Validates OAuth2 callback state and pins `expected_state` on success."""
+  oauth2 = exchanged_credential.oauth2
+  if oauth2 is None:
+    return False
+
+  if oauth2.auth_response_uri is not None:
+    # Strip a trailing empty hash before choosing fragment vs. query parsing so
+    # callbacks ending in '#' match OAuth2CredentialExchanger normalization.
+    normalized_uri = (
+        oauth2.auth_response_uri[:-1]
+        if oauth2.auth_response_uri.endswith("#")
+        else oauth2.auth_response_uri
+    )
+    try:
+      parsed = urllib.parse.urlparse(normalized_uri)
+    except ValueError:
+      return False
+    if "#" in normalized_uri:
+      pairs = urllib.parse.parse_qsl(parsed.fragment, keep_blank_values=True)
+    else:
+      pairs = urllib.parse.parse_qsl(parsed.query, keep_blank_values=True)
+
+    states = [val for key, val in pairs if key == "state"]
+    if len(states) != 1 or not _states_match(states[0], expected_state):
+      return False
+
+    if oauth2.auth_code is not None:
+      codes = [val for key, val in pairs if key == "code"]
+      if len(codes) != 1 or codes[0] != oauth2.auth_code:
+        return False
+
+    if oauth2.state is not None and not _states_match(
+        oauth2.state, expected_state
+    ):
+      return False
+  elif not _states_match(oauth2.state, expected_state):
+    return False
+
+  oauth2.state = expected_state
+  return True
+
+
 async def store_auth_response(
     *,
     requested: AuthConfig,
     response: Any,
     state: State,
     interrupt_id: str,
+    expected_oauth_state: str | None = None,
 ) -> AuthConfig | None:
   """Pins the client's auth response to `requested` and stores the credential.
 
   Accepts an `AuthConfig` dict/model, an `AuthCredential` dict/model, or a bare
   string or integer key/token for API key and non-basic HTTP schemes. When an
-  OAuth state or PKCE verifier was recorded in `state` for `interrupt_id`,
-  verifies the state round-trip and restores the PKCE verifier onto the
-  credential before backfilling OAuth2 fields from `requested` and storing the
-  credential via `AuthHandler`.
+  OAuth state was issued for the request or recorded in `state` for
+  `interrupt_id`, verifies the state round-trip, pins the expected state onto
+  the credential, and restores any cached PKCE verifier before backfilling
+  OAuth2 fields from `requested` and storing the credential via `AuthHandler`.
 
   Args:
     requested: The server-issued `AuthConfig` from the credential request or
@@ -165,6 +226,8 @@ async def store_auth_response(
     response: The unwrapped auth response payload from the client.
     state: Session state where the credential is stored.
     interrupt_id: The interrupt / function call ID of the auth request.
+    expected_oauth_state: Optional server-issued OAuth state from session
+      events, taking precedence over `requested` and `state`.
 
   Returns:
     The pinned `AuthConfig` if valid and stored, or `None` if the response is
@@ -192,16 +255,55 @@ async def store_auth_response(
     )
     return None
 
-  generated_state = state.get(_oauth_state_key(interrupt_id))
-  if generated_state is not None:
-    oauth2 = exchanged_credential.oauth2
-    if not oauth2 or oauth2.state != generated_state:
+  state_key = _oauth_state_key(interrupt_id)
+  recorded_state = state.get(state_key)
+  requested_oauth2 = (
+      requested.exchanged_auth_credential.oauth2
+      if requested.exchanged_auth_credential
+      else None
+  )
+  if expected_oauth_state is not None:
+    if not expected_oauth_state:
+      logger.warning(
+          "Ignoring auth response with invalid expected OAuth state for"
+          " function call ID %r.",
+          interrupt_id,
+      )
+      return None
+    resolved_expected_state: str | None = expected_oauth_state
+  elif requested_oauth2 is not None and requested_oauth2.state is not None:
+    if not requested_oauth2.state:
+      logger.warning(
+          "Ignoring auth response with invalid requested OAuth state for"
+          " function call ID %r.",
+          interrupt_id,
+      )
+      return None
+    resolved_expected_state = requested_oauth2.state
+  elif isinstance(recorded_state, str) and recorded_state:
+    resolved_expected_state = recorded_state
+  elif recorded_state is not None:
+    logger.warning(
+        "Ignoring auth response with invalid recorded OAuth state for function"
+        " call ID %r.",
+        interrupt_id,
+    )
+    return None
+  else:
+    resolved_expected_state = None
+
+  if resolved_expected_state is not None:
+    if not _validate_and_pin_oauth_state(
+        exchanged_credential, resolved_expected_state
+    ):
       logger.warning(
           "Ignoring auth response with mismatched OAuth state for function"
           " call ID %r.",
           interrupt_id,
       )
       return None
+    if recorded_state is not None:
+      state[state_key] = None
 
   credential_key = _oauth_credential_key(interrupt_id)
   stored_credential = state.get(credential_key)

@@ -27,6 +27,7 @@ from .. import _compat
 from ...agents.run_config import RunConfig
 from .part_converter import A2APartToGenAIPartConverter
 from .part_converter import convert_a2a_part_to_genai_part
+from .part_converter import is_file_uri_placeholder
 
 logger = logging.getLogger('google_adk.' + __name__)
 
@@ -124,6 +125,10 @@ def convert_a2a_request_to_agent_run_request(
     if not isinstance(genai_parts, list):
       genai_parts = [genai_parts] if genai_parts else []
     output_parts.extend(genai_parts)
+
+  # The runner rejects a function response mixed with text parts.
+  if any(p.function_response is not None for p in output_parts):
+    output_parts = [p for p in output_parts if not is_file_uri_placeholder(p)]
 
   return AgentRunRequest(
       user_id=_get_user_id(request),

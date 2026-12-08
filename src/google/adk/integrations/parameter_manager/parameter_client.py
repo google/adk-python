@@ -14,8 +14,6 @@
 
 from __future__ import annotations
 
-from typing import Optional
-
 from google.auth import default as default_service_credential
 
 from ... import version
@@ -55,9 +53,9 @@ class ParameterManagerClient:
 
   def __init__(
       self,
-      service_account_json: Optional[str] = None,
-      auth_token: Optional[str] = None,
-      location: Optional[str] = None,
+      service_account_json: str | None = None,
+      auth_token: str | None = None,
+      location: str | None = None,
   ):
     """Initializes the ParameterManagerClient.
 

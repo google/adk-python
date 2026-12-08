@@ -36,12 +36,14 @@ from ...agents.invocation_context import InvocationContext
 from ...events._internal_metadata import without_internal_metadata
 from ...events.event import Event
 from ...events.event_actions import EventActions
+from ._file_uri_policy import DisallowedFileUriError
 from .part_converter import A2A_DATA_PART_END_TAG
 from .part_converter import A2A_DATA_PART_METADATA_IS_LONG_RUNNING_KEY
 from .part_converter import A2A_DATA_PART_START_TAG
 from .part_converter import A2A_DATA_PART_TEXT_MIME_TYPE
 from .part_converter import A2APartToGenAIPartConverter
 from .part_converter import convert_a2a_part_to_genai_part
+from .part_converter import is_file_uri_placeholder
 from .utils import _get_adk_metadata_key
 from .utils import _is_failed_status
 from .utils import A2A_TASK_FAILED_ERROR_CODE
@@ -167,7 +169,7 @@ def _convert_a2a_parts_to_adk_parts(
       if not isinstance(parts, list):
         parts = [parts] if parts else []
       if not parts:
-        logger.warning("Failed to convert A2A part, skipping: %s", a2a_part)
+        logger.warning("Skipping an A2A part with no GenAI equivalent")
         continue
 
       # Check for long-running functions
@@ -185,6 +187,8 @@ def _convert_a2a_parts_to_adk_parts(
 
       output_parts.extend(parts)
 
+    except DisallowedFileUriError:
+      continue
     except Exception as e:
       logger.error("Failed to convert A2A part: %s, error: %s", a2a_part, e)
       # Continue processing other parts instead of failing completely
@@ -436,6 +440,8 @@ def _merge_event_actions(
 def _extract_user_input_prompt(part: genai_types.Part) -> Any:
   """Extracts a prompt from a converted ADK part."""
   if part.text:
+    if is_file_uri_placeholder(part):
+      return None
     return part.text
 
   blob = part.inline_data

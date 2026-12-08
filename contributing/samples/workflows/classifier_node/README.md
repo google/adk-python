@@ -11,7 +11,7 @@ A `ClassifierNode` asks one typed question about its input and emits the answer 
 - A `Choice` question routes to the chosen label.
 - A `Binary` question routes to `True` when the probability is at or above `threshold`, otherwise to `False`.
 
-The node's output is its unchanged input, so the next node receives the ticket. This sample uses `LlmClassifier`, which answers with any `BaseLlm`. Any other `BaseClassifier` can be swapped in without changing the graph.
+The node's output is its unchanged input, so the next node receives the ticket. This sample uses `GeminiDecisionsClassifier`, which calls the Gemini Decisions API (`gemini-decision-1`) using a Gemini API key (`GOOGLE_API_KEY` or `GEMINI_API_KEY`). Any other `BaseClassifier`, such as `LlmClassifier`, can be swapped in without changing the graph.
 
 ## Sample Inputs
 
@@ -43,7 +43,7 @@ graph TD
    ```python
    triage = ClassifierNode(
        name="triage",
-       classifier=LlmClassifier(model="gemini-3.5-flash"),
+       classifier=GeminiDecisionsClassifier(),
        question=Choice(
            instructions="Which team should handle this support ticket?",
            criteria={"billing": "...", "technical": "...", "general": "..."},
@@ -58,6 +58,6 @@ graph TD
    (triage, {"billing": billing_agent, "technical": is_urgent, "general": faq_agent})
    ```
 
-   The workflow checks the routes when it is built. An edge for a label the question doesn't have, or a label with no edge, raises a `GraphValidationError`.
+   The workflow checks the routes when it is built. An edge for a label the question doesn't have, or a label with no edge, raises a `ValidationError`.
 
 1. To read the probabilities in a later node, set `answer_key`. The full answer is stored in state under that key. In this sample, `page_oncall` reads `ctx.state["urgency_answer"]["probability"]`.

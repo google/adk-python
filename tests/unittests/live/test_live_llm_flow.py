@@ -28,13 +28,17 @@ from google.adk.agents.llm_agent import LlmAgent
 from google.adk.agents.run_config import RunConfig
 from google.adk.artifacts.in_memory_artifact_service import InMemoryArtifactService
 from google.adk.events.event import Event
+from google.adk.events.event_actions import EventActions
 from google.adk.features import FeatureName
 from google.adk.features._feature_registry import temporary_feature_override
 from google.adk.flows.llm_flows.base_llm_flow import BaseLlmFlow
+from google.adk.flows.llm_flows.single_flow import SingleFlow
 from google.adk.live import _live_llm_flow
 from google.adk.live._active_background_tool import ActiveBackgroundTool
 from google.adk.live._active_streaming_tool import ActiveStreamingTool
+from google.adk.live._context_updater import ContextUpdater
 from google.adk.live._visual_frames import unpack_visual_frames
+from google.adk.live.live_request_queue import LiveRequest
 from google.adk.live.live_request_queue import LiveRequestQueue
 from google.adk.models.llm_request import LlmRequest
 from google.adk.models.llm_response import LlmResponse
@@ -375,10 +379,17 @@ async def test_receive_from_model_saves_audio_with_interrupted_in_one_clip():
       yield LlmResponse(interrupted=True)
 
   connection = mock.MagicMock(receive=_receive)
+  llm_request = LlmRequest()
+  context_updater = ContextUpdater(
+      flow=flow,
+      llm_connection=connection,
+      invocation_context=context,
+      llm_request=llm_request,
+  )
   events = [
       event
       async for event in _live_llm_flow.receive_from_model(
-          flow, connection, context, LlmRequest()
+          flow, connection, context, llm_request, context_updater
       )
   ]
 
@@ -623,9 +634,16 @@ async def test_send_to_model_uses_flow_realtime_cache_manager():
       flow._realtime_cache_manager, 'cache_blob'
   ) as mock_cache_blob:
     # Run send_to_model briefly and cancel it after processing the queued item
+    llm_request = LlmRequest()
+    context_updater = ContextUpdater(
+        flow=flow,
+        llm_connection=mock_connection,
+        invocation_context=context,
+        llm_request=llm_request,
+    )
     send_task = asyncio.create_task(
         _live_llm_flow.send_to_model(
-            flow, mock_connection, context, LlmRequest()
+            flow, mock_connection, context, llm_request, context_updater
         )
     )
     await asyncio.sleep(0.01)
@@ -653,8 +671,17 @@ async def test_send_to_model_keeps_non_audio_blobs_out_of_audio_cache():
   )
   mock_connection = mock.AsyncMock()
 
+  llm_request = LlmRequest()
+  context_updater = ContextUpdater(
+      flow=flow,
+      llm_connection=mock_connection,
+      invocation_context=context,
+      llm_request=llm_request,
+  )
   send_task = asyncio.create_task(
-      _live_llm_flow.send_to_model(flow, mock_connection, context, LlmRequest())
+      _live_llm_flow.send_to_model(
+          flow, mock_connection, context, llm_request, context_updater
+      )
   )
   await asyncio.sleep(0.01)
   send_task.cancel()
@@ -683,8 +710,15 @@ async def test_send_to_model_does_not_mutate_caller_content_role():
   )
   mock_connection = mock.AsyncMock()
 
+  llm_request = LlmRequest()
+  context_updater = ContextUpdater(
+      flow=flow,
+      llm_connection=mock_connection,
+      invocation_context=context,
+      llm_request=llm_request,
+  )
   await _live_llm_flow.send_to_model(
-      flow, mock_connection, context, LlmRequest()
+      flow, mock_connection, context, llm_request, context_updater
   )
 
   assert content.role is None
@@ -705,9 +739,17 @@ async def test_send_to_model_feeds_streams_set_through_deprecated_field():
         'stream_tool': ActiveStreamingTool(stream=tool_stream)
     }
 
+  connection = mock.AsyncMock()
+  llm_request = LlmRequest()
+  context_updater = ContextUpdater(
+      flow=flow,
+      llm_connection=connection,
+      invocation_context=context,
+      llm_request=llm_request,
+  )
   send_task = asyncio.create_task(
       _live_llm_flow.send_to_model(
-          flow, mock.AsyncMock(), context, LlmRequest()
+          flow, connection, context, llm_request, context_updater
       )
   )
   try:
@@ -720,6 +762,281 @@ async def test_send_to_model_feeds_streams_set_through_deprecated_field():
       pass
 
   assert forwarded.blob == blob
+
+
+async def _staged_context() -> InvocationContext:
+  context = await testing_utils.create_invocation_context(
+      LlmAgent(
+          name='bank', model='gemini-3.8-live', instruction='Stage: {stage?}'
+      )
+  )
+  context.live_request_queue = LiveRequestQueue()
+  return context
+
+
+async def _connected_request(context: InvocationContext) -> LlmRequest:
+  llm_request = LlmRequest(model='gemini-3.8-live')
+  async for _ in SingleFlow()._preprocess_async(
+      context, llm_request, live=True
+  ):
+    pass
+  return llm_request
+
+
+async def _save_state(context: InvocationContext, state_delta) -> None:
+  await context.session_service.append_event(
+      context.session,
+      Event(author='bank', actions=EventActions(state_delta=state_delta)),
+  )
+
+
+async def _send_queued(
+    context, llm_request, connection, context_updater=None
+) -> None:
+  """Sends the queued requests, then returns when send_to_model closes."""
+  context.live_request_queue.close()
+  if context_updater is None:
+    context_updater = ContextUpdater(
+        flow=SingleFlow(),
+        llm_connection=connection,
+        invocation_context=context,
+        llm_request=llm_request,
+    )
+  await asyncio.wait_for(
+      _live_llm_flow.send_to_model(
+          SingleFlow(), connection, context, llm_request, context_updater
+      ),
+      timeout=10,
+  )
+
+
+def _calls(connection) -> list[str]:
+  return [name for name, _, _ in connection.mock_calls]
+
+
+def _assert_sent_before(connection, first: str, then: str) -> None:
+  sent = [name for name in _calls(connection) if name in (first, then)]
+  assert sent[:2] == [
+      first,
+      then,
+  ], f'Expected {first} before {then}; calls were {_calls(connection)}'
+
+
+def _text(text: str) -> types.Content:
+  return types.Content(role='user', parts=[types.Part.from_text(text=text)])
+
+
+def _function_response() -> types.Content:
+  return types.Content(
+      role='user',
+      parts=[types.Part.from_function_response(name='verify', response={})],
+  )
+
+
+def _scripted_receive(*responses: LlmResponse):
+  """Returns a receive() that yields `responses` once, then nothing."""
+  pending = list(responses)
+
+  async def _receive():
+    while pending:
+      yield pending.pop(0)
+
+  return _receive
+
+
+async def test_send_to_model_updates_context_once_before_text_with_state_delta():
+  """Text with a state change after a turn end gets one update for both."""
+  outside = {'language': 'English'}
+  context = await _staged_context()
+  context.agent.instruction = lambda c: (
+      f'Stage: {c.state.get("stage")}. Language: {outside["language"]}.'
+  )
+  llm_request = await _connected_request(context)
+  connection = mock.AsyncMock()
+  updater = ContextUpdater(
+      flow=SingleFlow(),
+      llm_connection=connection,
+      invocation_context=context,
+      llm_request=llm_request,
+  )
+  await updater.update_context()
+  outside['language'] = 'French'
+  updater.mark_turn_ended()
+  context.live_request_queue.send(
+      LiveRequest(content=_text('hi'), state_delta={'stage': 'transfer'})
+  )
+
+  await _send_queued(context, llm_request, connection, updater)
+
+  connection.send_context_update.assert_awaited_once()
+  instruction = connection.send_context_update.await_args.kwargs[
+      'system_instruction'
+  ]
+  assert 'Stage: transfer. Language: French.' in instruction
+  _assert_sent_before(connection, 'send_context_update', '_send_content')
+
+
+async def test_send_to_model_updates_context_before_realtime_input_with_content_and_state_delta():
+  context = await _staged_context()
+  llm_request = await _connected_request(context)
+  connection = mock.AsyncMock()
+  context.live_request_queue.send(
+      LiveRequest(
+          blob=types.Blob(mime_type='audio/pcm', data=b'\x00'),
+          content=_text('hi'),
+          state_delta={'stage': 'transfer'},
+      )
+  )
+
+  await _send_queued(context, llm_request, connection)
+
+  _assert_sent_before(connection, 'send_context_update', 'send_realtime')
+  assert [
+      event.actions.state_delta
+      for event in context.session.events
+      if event.actions.state_delta
+  ] == [{'stage': 'transfer'}]
+
+
+async def test_send_to_model_updates_context_before_function_response_with_state_delta():
+  context = await _staged_context()
+  llm_request = await _connected_request(context)
+  connection = mock.AsyncMock()
+  context.live_request_queue.send(
+      LiveRequest(
+          content=_function_response(), state_delta={'stage': 'transfer'}
+      )
+  )
+
+  await _send_queued(context, llm_request, connection)
+
+  _assert_sent_before(connection, 'send_context_update', '_send_content')
+
+
+async def test_send_to_model_updates_context_before_tool_response_after_state_saved():
+  context = await _staged_context()
+  llm_request = await _connected_request(context)
+  connection = mock.AsyncMock()
+  await _save_state(context, {'stage': 'transfer'})
+  context.live_request_queue.send_content(_function_response())
+
+  await _send_queued(context, llm_request, connection)
+
+  _assert_sent_before(connection, 'send_context_update', '_send_content')
+
+
+async def test_send_to_model_updates_context_before_audio_after_state_saved():
+  context = await _staged_context()
+  llm_request = await _connected_request(context)
+  connection = mock.AsyncMock()
+  await _save_state(context, {'stage': 'transfer'})
+  context.live_request_queue.send_realtime(
+      types.Blob(mime_type='audio/pcm', data=b'\x00')
+  )
+
+  await _send_queued(context, llm_request, connection)
+
+  _assert_sent_before(connection, 'send_context_update', 'send_realtime')
+
+
+@pytest.mark.parametrize(
+    'response, ends_turn',
+    [
+        (LlmResponse(turn_complete=True), True),
+        (LlmResponse(interrupted=True), True),
+        (
+            LlmResponse(
+                content=types.Content(
+                    role='model', parts=[types.Part.from_text(text='Hi')]
+                ),
+                partial=True,
+            ),
+            False,
+        ),
+    ],
+    ids=['turn_complete', 'interrupted', 'partial_text'],
+)
+async def test_receive_from_model_marks_turn_end(response, ends_turn):
+  context = await _staged_context()
+  llm_request = await _connected_request(context)
+  connection = mock.AsyncMock()
+  connection.receive = _scripted_receive(response)
+  updater = mock.Mock()
+
+  async for _ in _live_llm_flow.receive_from_model(
+      SingleFlow(), connection, context, llm_request, updater
+  ):
+    pass
+
+  assert updater.mark_turn_ended.called == ends_turn
+
+
+async def test_run_live_updates_context_after_turn_end():
+  """The receive loop's turn end makes the send loop update the context."""
+
+  class _TurnPerMessageConnection(testing_utils.MockLlmConnection):
+    """Ends a turn after each message, recording what it receives."""
+
+    def __init__(self):
+      super().__init__(llm_responses=[])
+      self.calls = mock.AsyncMock()
+      self.send_context_update = self.calls.send_context_update
+      self._turns: asyncio.Queue[LlmResponse | None] = asyncio.Queue()
+
+    async def _send_content(self, content, *, partial=False):
+      await self.calls._send_content(content)
+      self._turns.put_nowait(LlmResponse(turn_complete=True))
+
+    async def receive(self) -> AsyncGenerator[LlmResponse, None]:
+      while not self._closed.is_set():
+        if response := await self._turns.get():
+          yield response
+
+    async def close(self):
+      await super().close()
+      self._turns.put_nowait(None)
+
+  source = {'stage': 'greeting'}
+  session_service = InMemorySessionService()
+  session = await session_service.create_session(app_name='app', user_id='u')
+  runner = Runner(
+      app_name='app',
+      agent=LlmAgent(
+          name='root_agent',
+          model=testing_utils.MockModel.create([]),
+          instruction=lambda c: f'Stage: {source["stage"]}',
+      ),
+      session_service=session_service,
+  )
+  queue = LiveRequestQueue()
+  queue.send_content(_text('hi'))
+  connection = _TurnPerMessageConnection()
+
+  async def _run() -> None:
+    async with contextlib.aclosing(
+        runner.run_live(
+            user_id='u', session_id=session.id, live_request_queue=queue
+        )
+    ) as events:
+      async for event in events:
+        if event.turn_complete and source['stage'] == 'greeting':
+          source['stage'] = 'verify'
+          queue.send_content(_text('next'))
+        elif event.turn_complete:
+          queue.close()
+
+  with mock.patch.object(
+      testing_utils, 'MockLlmConnection', return_value=connection
+  ):
+    await asyncio.wait_for(_run(), timeout=10)
+
+  assert _calls(connection.calls) == [
+      '_send_content',
+      'send_context_update',
+      '_send_content',
+  ]
+  update = connection.calls.send_context_update.await_args.kwargs
+  assert 'Stage: verify' in update['system_instruction']
 
 
 async def test_receive_from_model_keeps_non_audio_blobs_out_of_audio_cache():
@@ -751,10 +1068,17 @@ async def test_receive_from_model_keeps_non_audio_blobs_out_of_audio_cache():
       )
 
   connection = mock.MagicMock(receive=_receive)
+  llm_request = LlmRequest()
+  context_updater = ContextUpdater(
+      flow=flow,
+      llm_connection=connection,
+      invocation_context=context,
+      llm_request=llm_request,
+  )
   events = [
       event
       async for event in _live_llm_flow.receive_from_model(
-          flow, connection, context, LlmRequest()
+          flow, connection, context, llm_request, context_updater
       )
   ]
 
@@ -805,8 +1129,15 @@ async def test_receive_from_model_keeps_the_last_handle_the_server_offered(
 
   connection = mock.MagicMock(receive=_receive)
 
+  llm_request = LlmRequest()
+  context_updater = ContextUpdater(
+      flow=flow,
+      llm_connection=connection,
+      invocation_context=context,
+      llm_request=llm_request,
+  )
   async for _ in _live_llm_flow.receive_from_model(
-      flow, connection, context, LlmRequest()
+      flow, connection, context, llm_request, context_updater
   ):
     pass
 
@@ -947,8 +1278,16 @@ async def test_turn_complete_saves_image_frames_sent_to_the_model():
   )
   artifact_service = InMemoryArtifactService()
   context.artifact_service = artifact_service
+  connection = mock.AsyncMock()
+  llm_request = LlmRequest()
+  context_updater = ContextUpdater(
+      flow=flow,
+      llm_connection=connection,
+      invocation_context=context,
+      llm_request=llm_request,
+  )
   await _live_llm_flow.send_to_model(
-      flow, mock.AsyncMock(), context, LlmRequest()
+      flow, connection, context, llm_request, context_updater
   )
 
   events = await _live_llm_flow.handle_control_event_flush(
@@ -1396,3 +1735,147 @@ async def test_merge_requeues_waiting_responses_when_flow_closes_merged_stream(
       'response-b',
       'response-c',
   ]
+
+
+@pytest.mark.parametrize('absorb_cancel', [False, True])
+async def test_run_live_propagates_caller_cancel_during_send_task_teardown(
+    absorb_cancel: bool,
+):
+  """Caller cancellation while awaiting send_task teardown must not be eaten."""
+  cleanup_started = asyncio.Event()
+  release_cleanup = asyncio.Event()
+  model = testing_utils.MockModel(responses=[])
+
+  async def _slow_send_to_model(*args, **kwargs):
+    del args, kwargs
+    if len(model.requests) > 1:
+      return
+    try:
+      await asyncio.Event().wait()
+    except asyncio.CancelledError:
+      cleanup_started.set()
+      await release_cleanup.wait()
+      if not absorb_cancel:
+        raise
+
+  async def _receive_then_reconnect(*args, **kwargs):
+    del args, kwargs
+    if len(model.requests) == 1:
+      # pylint: disable=protected-access
+      sentinel = _live_llm_flow._ReconnectSentinel(
+          mode=_live_llm_flow._ReconnectMode.RESUME
+      )
+      # pylint: enable=protected-access
+      yield sentinel
+
+  flow = _TestBaseLlmFlow()
+  context = _create_test_context(live_request_queue=LiveRequestQueue())
+  context.agent = LlmAgent(name='test_agent', model=model)
+
+  async def _consume() -> None:
+    async with Aclosing(flow.run_live(context)) as agen:
+      async for _ in agen:
+        pass
+
+  with (
+      mock.patch.object(
+          _live_llm_flow, 'send_to_model', side_effect=_slow_send_to_model
+      ),
+      mock.patch.object(
+          _live_llm_flow,
+          'receive_from_model',
+          side_effect=_receive_then_reconnect,
+      ),
+  ):
+    consumer = asyncio.create_task(_consume())
+    try:
+      await asyncio.wait_for(cleanup_started.wait(), timeout=2.0)
+      consumer.cancel('caller-stop')
+      with pytest.raises(asyncio.CancelledError, match='caller-stop'):
+        await asyncio.wait_for(consumer, timeout=2.0)
+    finally:
+      release_cleanup.set()
+      await asyncio.sleep(0)
+
+  assert len(model.requests) == 1
+
+
+async def test_run_live_preserves_outer_cancel_during_send_task_teardown():
+  """Outer cancel preserves its message across send_task teardown."""
+  receive_started = asyncio.Event()
+  send_cleaned_up = asyncio.Event()
+  model = testing_utils.MockModel(responses=[])
+
+  async def _send_with_cleanup(*args, **kwargs):
+    del args, kwargs
+    try:
+      await asyncio.Event().wait()
+    except asyncio.CancelledError:
+      await asyncio.sleep(0)
+      send_cleaned_up.set()
+      raise
+
+  async def _blocking_receive(*args, **kwargs):
+    del args, kwargs
+    receive_started.set()
+    await asyncio.Event().wait()
+    yield  # pragma: no cover
+
+  flow = _TestBaseLlmFlow()
+  context = _create_test_context(live_request_queue=LiveRequestQueue())
+  context.agent = LlmAgent(name='test_agent', model=model)
+
+  async def _consume() -> None:
+    async with Aclosing(flow.run_live(context)) as agen:
+      async for _ in agen:
+        pass
+
+  with (
+      mock.patch.object(
+          _live_llm_flow, 'send_to_model', side_effect=_send_with_cleanup
+      ),
+      mock.patch.object(
+          _live_llm_flow, 'receive_from_model', side_effect=_blocking_receive
+      ),
+  ):
+    consumer = asyncio.create_task(_consume())
+    await asyncio.wait_for(receive_started.wait(), timeout=2.0)
+    consumer.cancel('outer-stop')
+    with pytest.raises(asyncio.CancelledError, match='outer-stop'):
+      await asyncio.wait_for(consumer, timeout=2.0)
+
+  assert send_cleaned_up.is_set()
+  assert len(model.requests) == 1
+
+
+async def test_cancel_and_drain_send_task_propagates_sync_queued_cancel():
+  """A synchronously queued caller cancel before teardown must still raise."""
+  started = asyncio.Event()
+  release = asyncio.Event()
+
+  async def _slow_send() -> None:
+    started.set()
+    try:
+      await asyncio.Event().wait()
+    except asyncio.CancelledError:
+      await release.wait()
+      raise
+
+  send_task = asyncio.create_task(_slow_send())
+  await asyncio.wait_for(started.wait(), timeout=2.0)
+
+  async def _caller() -> None:
+    curr = asyncio.current_task()
+    assert curr is not None
+    curr.cancel('sync-stop')
+    # pylint: disable=protected-access
+    await _live_llm_flow._cancel_and_drain_send_task(send_task)
+    # pylint: enable=protected-access
+
+  try:
+    with pytest.raises(asyncio.CancelledError, match='sync-stop'):
+      await asyncio.wait_for(asyncio.create_task(_caller()), timeout=2.0)
+    assert send_task.cancelling() > 0
+  finally:
+    release.set()
+    await asyncio.gather(send_task, return_exceptions=True)

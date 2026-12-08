@@ -28,8 +28,8 @@ from pydantic import Field
 from typing_extensions import override
 
 from ..agents.context import Context
-from ..auth._auth_resume import find_requested_auth_configs
 from ..auth.auth_tool import AuthConfig
+from ..events._rewind_events import get_active_events
 from ..events.event import Event
 from ..events.request_input import RequestInput
 from ..flows.llm_flows.tools import _error_handler as _tool_error_handler
@@ -44,6 +44,7 @@ from .utils._workflow_hitl_utils import apply_confirmation_resume
 from .utils._workflow_hitl_utils import auth_interrupt_id
 from .utils._workflow_hitl_utils import create_auth_request_event
 from .utils._workflow_hitl_utils import create_confirmation_request_input
+from .utils._workflow_hitl_utils import find_workflow_auth_request_config
 from .utils._workflow_hitl_utils import process_auth_resume
 
 
@@ -277,11 +278,10 @@ class _ToolNode(BaseNode):
     auth_response = ctx.resume_inputs.get(interrupt_id)
     if auth_response is None:
       return
+    live_events = get_active_events(ctx.session.events)
     auth_config = _get_tool_auth_config(self.tool)
     if auth_config is None:
-      requested = find_requested_auth_configs(
-          ctx.session.events, [interrupt_id]
-      ).get(interrupt_id)
+      requested = find_workflow_auth_request_config(live_events, interrupt_id)
       if requested is not None:
         auth_config = requested.auth_config
     if auth_config is None:
@@ -290,5 +290,9 @@ class _ToolNode(BaseNode):
           f' found for interrupt {interrupt_id}.'
       )
     await process_auth_resume(
-        auth_response, auth_config, ctx.state, interrupt_id
+        auth_response,
+        auth_config,
+        ctx.state,
+        interrupt_id,
+        events=live_events,
     )

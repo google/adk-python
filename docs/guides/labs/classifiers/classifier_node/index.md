@@ -20,7 +20,9 @@ This example routes support tickets to one of two teams. The classifier picks a 
 
 ```python
 from google.adk import Agent, Workflow
-from google.adk.labs.classifiers import Choice, ClassifierNode
+from google.adk.labs.classifiers import Choice, ClassifierNode, GeminiDecisionsClassifier
+
+classifier = GeminiDecisionsClassifier()
 
 triage = ClassifierNode(
     name="triage",

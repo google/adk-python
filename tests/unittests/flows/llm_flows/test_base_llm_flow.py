@@ -42,6 +42,7 @@ from google.adk.flows.llm_flows.core._utils import copy_http_options
 from google.adk.flows.llm_flows.single_flow import SingleFlow
 from google.adk.live import _live_llm_flow
 from google.adk.live import LiveRequestQueue
+from google.adk.live._context_updater import ContextUpdater
 from google.adk.live._flow_utils import _ReconnectSentinel
 from google.adk.live._flow_utils import run_config_for_new_live_session
 from google.adk.models.base_llm import BaseLlm
@@ -1818,8 +1819,15 @@ async def test_receive_from_model_author_attribution():
 
   events = []
   try:
+    llm_request = LlmRequest()
+    context_updater = ContextUpdater(
+        flow=flow,
+        llm_connection=mock_connection,
+        invocation_context=invocation_context,
+        llm_request=llm_request,
+    )
     async for event in _live_llm_flow.receive_from_model(
-        flow, mock_connection, invocation_context, LlmRequest()
+        flow, mock_connection, invocation_context, llm_request, context_updater
     ):
       events.append(event)
   except StopTest:
@@ -2863,8 +2871,19 @@ async def test_send_to_model_rejects_function_call():
   with pytest.raises(
       ValueError, match='User message cannot contain function calls'
   ):
+    llm_request = LlmRequest()
+    context_updater = ContextUpdater(
+        flow=flow,
+        llm_connection=mock_connection,
+        invocation_context=invocation_context,
+        llm_request=llm_request,
+    )
     await _live_llm_flow.send_to_model(
-        flow, mock_connection, invocation_context, LlmRequest()
+        flow,
+        mock_connection,
+        invocation_context,
+        llm_request,
+        context_updater,
     )
 
 

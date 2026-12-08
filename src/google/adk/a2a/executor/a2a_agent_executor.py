@@ -36,6 +36,7 @@ from .. import _compat
 from ...events.event import Event
 from ...utils._error_reporting import report_error
 from ..agent.interceptors.new_integration_extension import _NEW_A2A_ADK_INTEGRATION_EXTENSION
+from ..converters._file_uri_policy import DisallowedFileUriError
 from ..converters.request_converter import AgentRunRequest
 from ..converters.utils import _get_adk_metadata_key
 from .a2a_agent_executor_impl import _A2aAgentExecutor as ExecutorImpl
@@ -84,6 +85,7 @@ class A2aAgentExecutor(AgentExecutor):
     self._force_new_version = force_new_version
     self._executor_impl: ExecutorImpl | None = None
     self._active_tasks = _ActiveTaskRegistry()
+    self._preconverted_requests: dict[int, AgentRunRequest] = {}
 
   async def _resolve_runner(self) -> Runner:
     """Resolve the runner, handling cases where it's a callable that returns a Runner."""
@@ -115,6 +117,42 @@ class A2aAgentExecutor(AgentExecutor):
   ) -> None:
     """Cancel the execution."""
     await self._active_tasks.cancel(context, event_queue)
+
+  async def _publish_failure(
+      self,
+      context: RequestContext,
+      event_queue: EventQueue,
+      error: Exception,
+  ) -> None:
+    # The peer that sent this request is not trusted with the exception text:
+    # it names absolute paths, installed modules and echoed payloads. The
+    # traceback is logged here, the peer gets the correlation id for it.
+    failure_text = report_error(
+        logger,
+        error,
+        summary='Agent execution failed.',
+        log_message='Error handling A2A request',
+    )
+    try:
+      await event_queue.enqueue_event(
+          _compat.make_task_status_update_event(
+              task_id=context.task_id,
+              context_id=context.context_id,
+              status=_compat.make_task_status(
+                  _compat.TS_FAILED,
+                  message=Message(
+                      message_id=platform_uuid.new_uuid(),
+                      role=_compat.ROLE_AGENT,
+                      parts=[_compat.make_text_part(failure_text)],
+                  ),
+              ),
+              final=True,
+          )
+      )
+    except Exception as enqueue_error:
+      logger.error(
+          'Failed to publish failure event: %s', enqueue_error, exc_info=True
+      )
 
   @override
   async def execute(
@@ -152,46 +190,31 @@ class A2aAgentExecutor(AgentExecutor):
         context, self._config.execute_interceptors
     )
 
+    try:
+      run_request = self._config.request_converter(
+          context,
+          self._config._effective_a2a_part_converter(),
+      )
+    except DisallowedFileUriError as e:
+      raise _compat.make_invalid_params_error(str(e)) from e
+    except Exception as e:
+      await _compat.enqueue_submitted_signal(event_queue, context=context)
+      await self._publish_failure(context, event_queue, e)
+      return
+
     # For a new task, publish the initial "submitted" signal. The leading-Task
     # (1.x) vs submitted-event (0.3.x) divergence is handled by ``_compat``.
     await _compat.enqueue_submitted_signal(event_queue, context=context)
 
     active_run = self._active_tasks.start(context.task_id, event_queue)
+    self._preconverted_requests[id(context)] = run_request
     # Handle the request and publish updates to the event queue
     try:
       await self._handle_request(context, event_queue)
     except Exception as e:
-      # The peer that sent this request is not trusted with the exception text:
-      # it names absolute paths, installed modules and echoed payloads. The
-      # traceback is logged here, the peer gets the correlation id for it.
-      failure_text = report_error(
-          logger,
-          e,
-          summary='Agent execution failed.',
-          log_message='Error handling A2A request',
-      )
-      # Publish failure event
-      try:
-        await event_queue.enqueue_event(
-            _compat.make_task_status_update_event(
-                task_id=context.task_id,
-                context_id=context.context_id,
-                status=_compat.make_task_status(
-                    _compat.TS_FAILED,
-                    message=Message(
-                        message_id=platform_uuid.new_uuid(),
-                        role=_compat.ROLE_AGENT,
-                        parts=[_compat.make_text_part(failure_text)],
-                    ),
-                ),
-                final=True,
-            )
-        )
-      except Exception as enqueue_error:
-        logger.error(
-            'Failed to publish failure event: %s', enqueue_error, exc_info=True
-        )
+      await self._publish_failure(context, event_queue, e)
     finally:
+      self._preconverted_requests.pop(id(context), None)
       self._active_tasks.finish(active_run)
 
   async def _handle_request(
@@ -204,11 +227,13 @@ class A2aAgentExecutor(AgentExecutor):
     # Resolve the runner instance
     runner = await self._resolve_runner()
 
-    # Convert the a2a request to AgentRunRequest
-    run_request = self._config.request_converter(
-        context,
-        self._config.a2a_part_converter,
-    )
+    # Reuse the request converted before the submitted signal when available.
+    run_request = self._preconverted_requests.pop(id(context), None)
+    if run_request is None:
+      run_request = self._config.request_converter(
+          context,
+          self._config._effective_a2a_part_converter(),
+      )
 
     # ensure the session exists
     session = await self._prepare_session(context, run_request, runner)
