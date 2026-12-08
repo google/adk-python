@@ -1439,3 +1439,46 @@ class TestIsTerminalEvent:
         finish_reason=types.FinishReason.MAX_TOKENS,
     )
     assert is_terminal_event(event) is True
+
+
+def test_ambiguous_interrupt_id_raises_workflow_data_error():
+  """Two active nodes sharing one interrupt_id must raise on resume."""
+  from google.adk.utils._function_call_names import REQUEST_INPUT_FUNCTION_CALL_NAME
+  from google.adk.workflow._errors import WorkflowDataError
+
+  ev1 = create_request_input_event(
+      RequestInput(interrupt_id="shared_int", message="approve 1?")
+  )
+  ev1.invocation_id = "inv_1"
+  ev1.node_info = NodeInfo(path="wf@1/tool@call_1")
+
+  ev2 = create_request_input_event(
+      RequestInput(interrupt_id="shared_int", message="approve 2?")
+  )
+  ev2.invocation_id = "inv_1"
+  ev2.node_info = NodeInfo(path="wf@1/tool@call_2")
+
+  user_reply = Event(
+      author="user",
+      invocation_id="inv_1",
+      content=types.Content(
+          role="user",
+          parts=[
+              types.Part(
+                  function_response=types.FunctionResponse(
+                      id="shared_int",
+                      name=REQUEST_INPUT_FUNCTION_CALL_NAME,
+                      response={"approved": True},
+                  )
+              )
+          ],
+      ),
+  )
+
+  with pytest.raises(WorkflowDataError, match="Ambiguous interrupt id"):
+    _reconstruct_node_states(
+        [ev1, ev2, user_reply],
+        base_path="wf@1",
+        invocation_id="inv_1",
+        group_by_direct_child=True,
+    )
