@@ -716,6 +716,10 @@ class SessionWriteBuffer:
       self._last_write_by_scope[scope] = write
     return appended
 
+  def has_writes(self, key: SessionKey) -> bool:
+    """Returns whether the buffer holds writes or failures for `key`."""
+    return key in self._writers or key in self._failures
+
   async def await_writes_seen_by(self, key: SessionKey) -> None:
     """Waits for the session's writes and the writes to the scopes it sees."""
     writer = self._writers.get(key)
