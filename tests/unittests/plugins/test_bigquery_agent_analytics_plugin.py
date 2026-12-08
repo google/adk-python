@@ -16,6 +16,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Callable
 from collections.abc import Collection
+from collections.abc import Iterator
 import concurrent.futures
 import contextlib
 import contextvars
@@ -12889,6 +12890,1206 @@ class TestAnalyticsViews:
     kwargs["config"] = config
     with pytest.raises(ValueError, match=field_name):
       bigquery_agent_analytics_plugin.BigQueryAgentAnalyticsPlugin(**kwargs)
+
+
+class TestConditionalAndParallelViewSetup:
+  """Tests for conditional, bounded-parallel, shutdown-safe view setup."""
+
+  class _FakeViewBigQueryClient:
+    """In-memory BigQuery client stub for view discovery, DDL, and shutdown."""
+
+    def __init__(self) -> None:
+      self._lock = threading.Lock()
+      self.tables: dict[str, dict[str, Any]] = {TABLE_ID: {"type": "TABLE"}}
+      self.list_tables_calls: list[tuple[str, dict[str, Any]]] = []
+      self.get_table_calls: list[str] = []
+      self.ddl_names: list[str] = []
+      self.ddl_attempted: list[str] = []
+      self.ddl_threads: list[tuple[str, int]] = []
+      self.ddl_errors: dict[str, Exception] = {}
+      self.on_ddl_complete: Callable[[str], None] | None = None
+      self.started_after_close: list[tuple[str, str]] = []
+      self.fail_get_once: set[str] = set()
+      self.list_tables_error: Exception | None = None
+      self.closed = False
+      self._ddl_gate: (
+          tuple[int, threading.Event, threading.Event, threading.Event] | None
+      ) = None
+      self._ddl_entered = 0
+      self._get_gate: (
+          tuple[int, threading.Event, threading.Event, threading.Event] | None
+      ) = None
+      self._get_entered = 0
+
+    def reset_counters(self) -> None:
+      with self._lock:
+        self.list_tables_calls.clear()
+        self.get_table_calls.clear()
+        self.ddl_names.clear()
+        self.ddl_attempted.clear()
+        self.ddl_threads.clear()
+        self.started_after_close.clear()
+        self._ddl_entered = 0
+        self._get_entered = 0
+
+    def arm_ddl_gate(
+        self, wave_size: int
+    ) -> tuple[threading.Event, threading.Event, threading.Event]:
+      first_started = threading.Event()
+      wave_ready = threading.Event()
+      release = threading.Event()
+      with self._lock:
+        self._ddl_entered = 0
+        self._ddl_gate = (wave_size, first_started, wave_ready, release)
+      return first_started, wave_ready, release
+
+    def arm_get_gate(
+        self, wave_size: int
+    ) -> tuple[threading.Event, threading.Event, threading.Event]:
+      first_started = threading.Event()
+      wave_ready = threading.Event()
+      release = threading.Event()
+      with self._lock:
+        self._get_entered = 0
+        self._get_gate = (wave_size, first_started, wave_ready, release)
+      return first_started, wave_ready, release
+
+    def list_tables(self, dataset: str, **kwargs: Any) -> list[SimpleNamespace]:
+      with self._lock:
+        self.list_tables_calls.append((dataset, dict(kwargs)))
+        if self.closed:
+          self.started_after_close.append(("list_tables", dataset))
+        error = self.list_tables_error
+        items = [
+            SimpleNamespace(table_id=name, table_type=entry["type"])
+            for name, entry in self.tables.items()
+        ]
+      if error is not None:
+        raise error
+      return items
+
+    def get_table(self, ref: str, **kwargs: Any) -> SimpleNamespace:
+      table_id = str(ref).split(".")[-1]
+      gate_release: threading.Event | None = None
+      with self._lock:
+        self.get_table_calls.append(table_id)
+        if self.closed:
+          self.started_after_close.append(("get_table", table_id))
+        if table_id != TABLE_ID and self._get_gate is not None:
+          wave_size, first_started, wave_ready, release = self._get_gate
+          self._get_entered += 1
+          first_started.set()
+          if self._get_entered >= wave_size:
+            wave_ready.set()
+          gate_release = release
+      if gate_release is not None:
+        gate_release.wait(timeout=5.0)
+      with self._lock:
+        if table_id in self.fail_get_once:
+          self.fail_get_once.discard(table_id)
+          raise api_exceptions.ServiceUnavailable("503 backend error")
+        entry = self.tables.get(table_id)
+      if entry is None:
+        raise cloud_exceptions.NotFound(f"Not found: {ref}")
+      return SimpleNamespace(
+          table_id=table_id,
+          view_query=entry.get("query"),
+          view_use_legacy_sql=entry.get("legacy", False),
+          schema=bigquery_agent_analytics_plugin._get_events_schema(),
+          labels={
+              bigquery_agent_analytics_plugin._SCHEMA_VERSION_LABEL_KEY: (
+                  bigquery_agent_analytics_plugin._SCHEMA_VERSION
+              ),
+          },
+      )
+
+    def query(self, sql: str, **kwargs: Any) -> Any:
+      view_name = sql.split("`")[1].split(".")[-1]
+      fake = self
+
+      class _Job:
+
+        def result(self) -> None:
+          gate_release: threading.Event | None = None
+          with fake._lock:
+            fake.ddl_attempted.append(view_name)
+            fake.ddl_threads.append((view_name, threading.get_ident()))
+            if fake.closed:
+              fake.started_after_close.append(("query", view_name))
+            if fake._ddl_gate is not None:
+              wave_size, first_started, wave_ready, release = fake._ddl_gate
+              fake._ddl_entered += 1
+              first_started.set()
+              if fake._ddl_entered >= wave_size:
+                wave_ready.set()
+              gate_release = release
+            err = fake.ddl_errors.get(view_name)
+          if gate_release is not None:
+            gate_release.wait(timeout=5.0)
+          if err is not None:
+            raise err
+          with fake._lock:
+            fake.ddl_names.append(view_name)
+            fake.tables[view_name] = {
+                "type": "VIEW",
+                "query": (
+                    sql.replace("\r\n", "\n").partition(" AS\n")[2].strip()
+                ),
+                "legacy": False,
+            }
+            callback = fake.on_ddl_complete
+          if callback is not None:
+            callback(view_name)
+
+      return _Job()
+
+    def close(self) -> None:
+      with self._lock:
+        self.closed = True
+
+  def _make_plugin(
+      self,
+      fake_client: Any,
+      *,
+      create_views: bool = True,
+      create_eval_views: bool = True,
+      payload_column_denylist: list[str] | None = None,
+      on_schema_ready: Callable[[], None] | None = None,
+      on_schema_error: Callable[[Exception], None] | None = None,
+  ) -> bigquery_agent_analytics_plugin.BigQueryAgentAnalyticsPlugin:
+    config = bigquery_agent_analytics_plugin.BigQueryLoggerConfig(
+        create_views=create_views,
+        create_eval_views=create_eval_views,
+        auto_schema_upgrade=False,
+        payload_column_denylist=payload_column_denylist,
+        on_schema_ready=on_schema_ready,
+        on_schema_error=on_schema_error,
+    )
+    plugin = bigquery_agent_analytics_plugin.BigQueryAgentAnalyticsPlugin(
+        project_id=PROJECT_ID,
+        dataset_id=DATASET_ID,
+        table_id=TABLE_ID,
+        config=config,
+    )
+    plugin.client = fake_client
+    plugin.full_table_id = f"{PROJECT_ID}.{DATASET_ID}.{TABLE_ID}"
+    plugin._schema = bigquery_agent_analytics_plugin._get_events_schema()
+    return plugin
+
+  def _seed_matching_views(self, fake_client: _FakeViewBigQueryClient) -> None:
+    seed_plugin = self._make_plugin(fake_client)
+    assert seed_plugin._ensure_schema_exists() is True
+    fake_client.reset_counters()
+
+  def test_warm_startup_skips_ddl_when_analytics_and_eval_views_match(
+      self,
+  ) -> None:
+    """Warm startup skips all DDL when stored views already match."""
+    fake = self._FakeViewBigQueryClient()
+    self._seed_matching_views(fake)
+    fake.tables["unrelated_table"] = {"type": "TABLE"}
+    # BigQuery may return CRLF or surrounding whitespace in view_query.
+    fake.tables["v_llm_request"]["query"] = (
+        "\n" + fake.tables["v_llm_request"]["query"].replace("\n", "\r\n") + " "
+    )
+    fake.tables["v_eval_session"]["query"] = (
+        fake.tables["v_eval_session"]["query"].replace("\n", "\r\n") + "\r\n"
+    )
+    ready_hook = mock.MagicMock()
+    plugin = self._make_plugin(fake, on_schema_ready=ready_hook)
+
+    assert plugin._ensure_schema_exists() is True
+
+    assert fake.list_tables_calls == [
+        (f"{PROJECT_ID}.{DATASET_ID}", {"page_size": 1000})
+    ]
+    assert fake.ddl_names == []
+    assert "unrelated_table" not in fake.get_table_calls
+    ready_hook.assert_called_once_with()
+
+  def test_list_tables_falls_back_when_page_size_kwarg_unsupported(
+      self, caplog: pytest.LogCaptureFixture
+  ) -> None:
+    """Falls back to 1-arg list_tables when page_size raises TypeError."""
+    fake = self._FakeViewBigQueryClient()
+    self._seed_matching_views(fake)
+    fallback_datasets: list[str] = []
+
+    def legacy_list_tables(dataset: str) -> list[SimpleNamespace]:
+      fallback_datasets.append(dataset)
+      return [
+          SimpleNamespace(table_id=name, table_type=entry["type"])
+          for name, entry in fake.tables.items()
+      ]
+
+    fake.list_tables = legacy_list_tables  # type: ignore[method-assign]
+    plugin = self._make_plugin(fake)
+
+    with caplog.at_level(
+        logging.WARNING, logger=bigquery_agent_analytics_plugin.logger.name
+    ):
+      assert plugin._ensure_schema_exists() is True
+
+    assert fallback_datasets == [f"{PROJECT_ID}.{DATASET_ID}"]
+    assert fake.ddl_names == []
+    assert caplog.records == []
+
+  def _run_with_mid_pass_shutdown(
+      self,
+      plugin: bigquery_agent_analytics_plugin.BigQueryAgentAnalyticsPlugin,
+      fake: _FakeViewBigQueryClient,
+      first_event: threading.Event,
+      wave_event: threading.Event,
+      release_event: threading.Event,
+  ) -> dict[str, Any]:
+    outcome: dict[str, Any] = {}
+
+    def _run() -> None:
+      try:
+        outcome["ready"] = plugin._ensure_schema_exists()
+      except Exception as exc:  # pragma: no cover - captured for detail
+        outcome["error"] = exc
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+      future = pool.submit(_run)
+      assert first_event.wait(timeout=5.0)
+      assert wave_event.wait(timeout=5.0)
+      plugin._is_shutting_down = True
+      plugin.client = None
+      fake.close()
+      release_event.set()
+      future.result(timeout=5.0)
+    return outcome
+
+  def _patch_adjust_thread_count_exhaustion(self, fail_on_call: int = 2) -> Any:
+    """Patches real ThreadPoolExecutor._adjust_thread_count to fail on call N."""
+    real_adjust = concurrent.futures.ThreadPoolExecutor._adjust_thread_count
+    calls = 0
+
+    def failing_adjust(pool_self: Any) -> None:
+      nonlocal calls
+      calls += 1
+      if calls >= fail_on_call:
+        raise RuntimeError("can't start new thread")
+      real_adjust(pool_self)
+
+    return mock.patch.object(
+        concurrent.futures.ThreadPoolExecutor,
+        "_adjust_thread_count",
+        autospec=True,
+        side_effect=failing_adjust,
+    )
+
+  def test_stale_missing_legacy_and_unreadable_views_are_selectively_replaced(
+      self, caplog: pytest.LogCaptureFixture
+  ) -> None:
+    """Only missing, edited, legacy-SQL, and unreadable views are rebuilt."""
+    fake = self._FakeViewBigQueryClient()
+    self._seed_matching_views(fake)
+    del fake.tables["v_llm_request"]
+    fake.tables["v_tool_error"]["query"] = "SELECT 1 AS x"
+    fake.tables["v_agent_starting"]["legacy"] = True
+    fake.fail_get_once.add("v_llm_response")
+
+    plugin = self._make_plugin(fake)
+    with caplog.at_level(
+        logging.WARNING, logger=bigquery_agent_analytics_plugin.logger.name
+    ):
+      assert plugin._ensure_schema_exists() is True
+
+    assert set(fake.ddl_names) == {
+        "v_llm_request",
+        "v_tool_error",
+        "v_agent_starting",
+        "v_llm_response",
+    }
+    assert any("v_llm_response" in r.message for r in caplog.records)
+
+  def test_payload_column_denylist_replaces_only_affected_views(self) -> None:
+    """Changing payload_column_denylist replaces only views using that col."""
+    fake = self._FakeViewBigQueryClient()
+    self._seed_matching_views(fake)
+    denylist_plugin = self._make_plugin(
+        fake, payload_column_denylist=["latency_ms"]
+    )
+
+    assert denylist_plugin._ensure_schema_exists() is True
+
+    expected_affected = {
+        "v_" + event_type.lower()
+        for event_type, extra_cols in (
+            bigquery_agent_analytics_plugin._EVENT_VIEW_DEFS.items()
+        )
+        if any(re.search(r"\blatency_ms\b", expr) for expr in extra_cols)
+    }
+    full_table_id = f"{PROJECT_ID}.{DATASET_ID}.{TABLE_ID}"
+    for suffix, builder in (
+        (
+            "eval_session",
+            _bigquery_agent_analytics_eval_sql._build_eval_session_view_sql,
+        ),
+        (
+            "eval_turn",
+            _bigquery_agent_analytics_eval_sql._build_eval_turn_view_sql,
+        ),
+    ):
+      if builder(full_table_id) != builder(
+          full_table_id, denied_columns=frozenset({"latency_ms"})
+      ):
+        expected_affected.add("v_" + suffix)
+    total_views = len(bigquery_agent_analytics_plugin._EVENT_VIEW_DEFS) + 2
+    assert 0 < len(expected_affected) < total_views
+    assert set(fake.ddl_names) == expected_affected
+
+  def test_list_tables_failure_falls_back_to_replacing_every_view(
+      self, caplog: pytest.LogCaptureFixture
+  ) -> None:
+    """A list_tables failure logs a warning and replaces every configured view."""
+    fake = self._FakeViewBigQueryClient()
+    self._seed_matching_views(fake)
+    fake.list_tables_error = cloud_exceptions.Forbidden("list denied")
+    plugin = self._make_plugin(fake)
+
+    with caplog.at_level(
+        logging.WARNING, logger=bigquery_agent_analytics_plugin.logger.name
+    ):
+      assert plugin._ensure_schema_exists() is True
+
+    expected_total = len(bigquery_agent_analytics_plugin._EVENT_VIEW_DEFS) + 2
+    assert len(fake.ddl_names) == expected_total
+    assert fake.ddl_names.index("v_eval_session") < fake.ddl_names.index(
+        "v_eval_turn"
+    )
+    assert any("list" in r.message.lower() for r in caplog.records)
+
+  @pytest.mark.asyncio
+  async def test_public_create_views_helpers_force_unconditional_refresh(
+      self, mock_auth_default, mock_write_client
+  ) -> None:
+    """Explicit create_analytics_views and create_eval_views always run DDL."""
+    fake = self._FakeViewBigQueryClient()
+    self._seed_matching_views(fake)
+
+    with mock.patch.object(bigquery, "Client", return_value=fake):
+      plugin = bigquery_agent_analytics_plugin.BigQueryAgentAnalyticsPlugin(
+          project_id=PROJECT_ID,
+          dataset_id=DATASET_ID,
+          table_id=TABLE_ID,
+          config=bigquery_agent_analytics_plugin.BigQueryLoggerConfig(
+              create_views=True,
+              create_eval_views=True,
+              auto_schema_upgrade=False,
+          ),
+      )
+      try:
+        assert await plugin._ensure_started() == "ok"
+        assert fake.ddl_names == []
+
+        await plugin.create_analytics_views()
+        assert len(fake.ddl_names) == len(
+            bigquery_agent_analytics_plugin._EVENT_VIEW_DEFS
+        )
+
+        fake.reset_counters()
+        await plugin.create_eval_views()
+        assert fake.ddl_names == ["v_eval_session", "v_eval_turn"]
+      finally:
+        await plugin.shutdown()
+
+  def test_shutdown_stops_queued_ddl_without_post_close_rpcs(self) -> None:
+    """Shutdown during DDL wave 1 aborts queued DDLs with zero post-close RPCs."""
+    wave_size = bigquery_agent_analytics_plugin._VIEW_SETUP_MAX_WORKERS
+    fake = self._FakeViewBigQueryClient()
+    first_ddl, wave_ddl, release_ddl = fake.arm_ddl_gate(wave_size)
+    plugin = self._make_plugin(fake)
+
+    outcome = self._run_with_mid_pass_shutdown(
+        plugin, fake, first_ddl, wave_ddl, release_ddl
+    )
+
+    assert "error" not in outcome
+    assert outcome["ready"] is False
+    assert plugin._schema_ready is False
+    assert fake.started_after_close == []
+    assert (
+        len(fake.ddl_names)
+        < len(bigquery_agent_analytics_plugin._EVENT_VIEW_DEFS) + 2
+    )
+
+  def test_shutdown_stops_queued_view_lookups_without_post_close_rpcs(
+      self,
+  ) -> None:
+    """Shutdown during get_table wave 1 aborts lookups and skips all DDL."""
+    wave_size = bigquery_agent_analytics_plugin._VIEW_SETUP_MAX_WORKERS
+    fake = self._FakeViewBigQueryClient()
+    self._seed_matching_views(fake)
+    first_get, wave_get, release_get = fake.arm_get_gate(wave_size)
+    plugin = self._make_plugin(fake)
+
+    outcome = self._run_with_mid_pass_shutdown(
+        plugin, fake, first_get, wave_get, release_get
+    )
+
+    assert "error" not in outcome
+    assert outcome["ready"] is False
+    assert plugin._schema_ready is False
+    assert fake.started_after_close == []
+    assert fake.ddl_names == []
+
+  def test_subclass_override_of_create_analytics_views_is_preserved(
+      self,
+  ) -> None:
+    """Subclasses overriding 0-arg _create_analytics_views remain compatible."""
+    called = False
+
+    class _CustomViewsPlugin(
+        bigquery_agent_analytics_plugin.BigQueryAgentAnalyticsPlugin
+    ):
+
+      def _create_analytics_views(self) -> bool:
+        nonlocal called
+        called = True
+        return True
+
+    fake = self._FakeViewBigQueryClient()
+    plugin = _CustomViewsPlugin(
+        project_id=PROJECT_ID,
+        dataset_id=DATASET_ID,
+        table_id=TABLE_ID,
+        config=bigquery_agent_analytics_plugin.BigQueryLoggerConfig(
+            create_views=True,
+            create_eval_views=False,
+            auto_schema_upgrade=False,
+        ),
+    )
+    plugin.client = fake
+    plugin.full_table_id = f"{PROJECT_ID}.{DATASET_ID}.{TABLE_ID}"
+    plugin._schema = bigquery_agent_analytics_plugin._get_events_schema()
+
+    assert plugin._ensure_schema_exists() is True
+    assert called is True
+    assert fake.list_tables_calls == []
+
+  def test_parallel_ddl_partial_failure_runs_remaining_views_and_returns_false(
+      self,
+  ) -> None:
+    """One failing view DDL does not skip remaining views and returns False."""
+    fake = self._FakeViewBigQueryClient()
+    fake.ddl_errors["v_tool_error"] = RuntimeError("view DDL failed")
+    ready_hook = mock.MagicMock()
+    error_hook = mock.MagicMock()
+    plugin = self._make_plugin(
+        fake, on_schema_ready=ready_hook, on_schema_error=error_hook
+    )
+
+    assert plugin._ensure_schema_exists() is False
+
+    expected_total = len(bigquery_agent_analytics_plugin._EVENT_VIEW_DEFS) + 2
+    assert len(fake.ddl_attempted) == expected_total
+    assert "v_tool_error" not in fake.ddl_names
+    assert len(fake.ddl_names) == expected_total - 1
+    ready_hook.assert_not_called()
+    error_hook.assert_not_called()
+
+  def test_parallel_ddl_conflict_on_single_view_succeeds(self) -> None:
+    """A concurrent Conflict on one view DDL still succeeds overall."""
+    fake = self._FakeViewBigQueryClient()
+    fake.ddl_errors["v_tool_error"] = cloud_exceptions.Conflict(
+        "concurrent update"
+    )
+    plugin = self._make_plugin(fake)
+
+    assert plugin._ensure_schema_exists() is True
+
+    expected_total = len(bigquery_agent_analytics_plugin._EVENT_VIEW_DEFS) + 2
+    assert len(fake.ddl_attempted) == expected_total
+
+  def test_colliding_non_view_table_skips_get_table_and_is_replaced(
+      self,
+  ) -> None:
+    """A colliding TABLE skips get_table and is replaced by view DDL."""
+    fake = self._FakeViewBigQueryClient()
+    self._seed_matching_views(fake)
+    fake.tables["v_llm_request"] = {
+        "type": "TABLE",
+        "query": None,
+        "legacy": False,
+    }
+    plugin = self._make_plugin(fake)
+
+    assert plugin._ensure_schema_exists() is True
+    assert "v_llm_request" not in fake.get_table_calls
+    assert fake.ddl_names == ["v_llm_request"]
+
+  def test_view_with_none_query_is_replaced(self) -> None:
+    """A VIEW returning view_query=None is treated as stale and replaced."""
+    fake = self._FakeViewBigQueryClient()
+    self._seed_matching_views(fake)
+    fake.tables["v_llm_request"] = {
+        "type": "VIEW",
+        "query": None,
+        "legacy": False,
+    }
+    plugin = self._make_plugin(fake)
+
+    assert plugin._ensure_schema_exists() is True
+    assert "v_llm_request" in fake.get_table_calls
+    assert fake.ddl_names == ["v_llm_request"]
+
+  def test_unrelated_views_in_dataset_are_not_inspected_or_modified(
+      self,
+  ) -> None:
+    """Unrelated VIEW objects in the same dataset are neither read nor edited."""
+    fake = self._FakeViewBigQueryClient()
+    self._seed_matching_views(fake)
+    fake.tables["v_custom_report"] = {
+        "type": "VIEW",
+        "query": "SELECT 42 AS answer",
+        "legacy": False,
+    }
+    plugin = self._make_plugin(fake)
+
+    assert plugin._ensure_schema_exists() is True
+    assert "v_custom_report" not in fake.get_table_calls
+    assert "v_custom_report" not in fake.ddl_attempted
+    assert fake.tables["v_custom_report"]["query"] == "SELECT 42 AS answer"
+
+  def test_shutdown_mid_list_tables_stops_without_get_table_or_ddl(
+      self,
+  ) -> None:
+    """Shutdown during list_tables iteration aborts lookups and DDL."""
+    fake = self._FakeViewBigQueryClient()
+    self._seed_matching_views(fake)
+    plugin = self._make_plugin(fake)
+    yielded = 0
+
+    def stopping_list_tables(
+        dataset: str, **kwargs: Any
+    ) -> Iterator[SimpleNamespace]:
+      nonlocal yielded
+      for name, entry in list(fake.tables.items()):
+        yielded += 1
+        if yielded == 2:
+          plugin._is_shutting_down = True
+          plugin.client = None
+          fake.close()
+        yield SimpleNamespace(table_id=name, table_type=entry["type"])
+
+    fake.list_tables = stopping_list_tables  # type: ignore[method-assign]
+
+    assert plugin._ensure_schema_exists() is False
+    assert yielded < len(fake.tables)
+    assert fake.get_table_calls == [TABLE_ID]
+    assert fake.ddl_names == []
+    assert fake.started_after_close == []
+
+  def test_shutdown_after_analytics_views_skips_eval_views(self) -> None:
+    """Shutdown after analytics views skips eval views without post-close RPC."""
+    fake = self._FakeViewBigQueryClient()
+    plugin = self._make_plugin(fake, create_views=True, create_eval_views=True)
+    analytics_count = len(bigquery_agent_analytics_plugin._EVENT_VIEW_DEFS)
+
+    def stop_after_analytics(_view_name: str) -> None:
+      if len(fake.ddl_names) == analytics_count:
+        plugin._is_shutting_down = True
+        plugin.client = None
+        fake.close()
+
+    fake.on_ddl_complete = stop_after_analytics
+
+    assert plugin._ensure_schema_exists() is False
+    assert "v_eval_session" not in fake.ddl_attempted
+    assert "v_eval_turn" not in fake.ddl_attempted
+    assert fake.started_after_close == []
+
+  def test_shutdown_between_eval_session_and_eval_turn_skips_eval_turn(
+      self,
+  ) -> None:
+    """Shutdown after eval_session skips eval_turn without post-close RPCs."""
+    fake = self._FakeViewBigQueryClient()
+    plugin = self._make_plugin(fake, create_views=False, create_eval_views=True)
+
+    def stop_after_eval_session(view_name: str) -> None:
+      if view_name == "v_eval_session":
+        plugin._is_shutting_down = True
+        plugin.client = None
+        fake.close()
+
+    fake.on_ddl_complete = stop_after_eval_session
+
+    assert plugin._ensure_schema_exists() is False
+    assert fake.ddl_names == ["v_eval_session"]
+    assert "v_eval_turn" not in fake.ddl_attempted
+    assert fake.started_after_close == []
+
+  def test_shutdown_after_analytics_views_skips_overridden_eval_views(
+      self,
+  ) -> None:
+    """Overridden _create_eval_views is not invoked after mid-pass shutdown."""
+    fake = self._FakeViewBigQueryClient()
+    plugin = self._make_plugin(fake, create_views=True, create_eval_views=True)
+    analytics_count = len(bigquery_agent_analytics_plugin._EVENT_VIEW_DEFS)
+
+    def stop_after_analytics(_view_name: str) -> None:
+      if len(fake.ddl_names) == analytics_count:
+        plugin._is_shutting_down = True
+        plugin.client = None
+        fake.close()
+
+    fake.on_ddl_complete = stop_after_analytics
+    with mock.patch.object(
+        plugin, "_create_eval_views", side_effect=plugin._require_client
+    ) as mock_eval:
+      assert plugin._ensure_schema_exists() is False
+
+    mock_eval.assert_not_called()
+
+  def test_cancelled_shutdown_generation_bump_aborts_view_setup(self) -> None:
+    """Bumping _generation with _is_shutting_down=False aborts view setup."""
+    wave_size = bigquery_agent_analytics_plugin._VIEW_SETUP_MAX_WORKERS
+    fake = self._FakeViewBigQueryClient()
+    first_ddl, wave_ddl, release_ddl = fake.arm_ddl_gate(wave_size)
+    plugin = self._make_plugin(fake)
+    outcome: dict[str, Any] = {}
+
+    def _run() -> None:
+      outcome["ready"] = plugin._ensure_schema_exists()
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+      future = pool.submit(_run)
+      assert first_ddl.wait(timeout=5.0)
+      assert wave_ddl.wait(timeout=5.0)
+      # Cancelled shutdown bumps _generation and resets _is_shutting_down.
+      plugin._generation += 1
+      plugin._is_shutting_down = False
+      release_ddl.set()
+      future.result(timeout=5.0)
+
+    assert outcome["ready"] is False
+    assert len(fake.ddl_names) == wave_size
+    assert "v_eval_session" not in fake.ddl_attempted
+
+  @pytest.mark.asyncio
+  async def test_lazy_setup_passes_claimed_generation_to_ensure_schema_exists(
+      self, mock_auth_default, mock_write_client
+  ) -> None:
+    """A generation bump before schema check aborts setup with zero view RPCs."""
+    fake = self._FakeViewBigQueryClient()
+    plugin = bigquery_agent_analytics_plugin.BigQueryAgentAnalyticsPlugin(
+        project_id=PROJECT_ID,
+        dataset_id=DATASET_ID,
+        table_id=TABLE_ID,
+        config=bigquery_agent_analytics_plugin.BigQueryLoggerConfig(
+            create_views=True,
+            create_eval_views=True,
+            auto_schema_upgrade=False,
+        ),
+    )
+
+    def make_client(*args: Any, **kwargs: Any) -> Any:
+      # Simulate a cancelled shutdown completing between _ensure_started
+      # claiming generation and _ensure_schema_exists executing.
+      plugin._generation += 1
+      plugin._is_shutting_down = False
+      return fake
+
+    with mock.patch.object(bigquery, "Client", side_effect=make_client):
+      try:
+        assert await plugin._ensure_started() == "aborted"
+        assert plugin._schema_ready is False
+        assert fake.get_table_calls == []
+        assert fake.list_tables_calls == []
+        assert fake.ddl_names == []
+      finally:
+        await plugin.shutdown()
+
+  def test_class_level_patch_of_create_views_is_honored(self) -> None:
+    """Class-level patches on BigQueryAgentAnalyticsPlugin are invoked."""
+    fake = self._FakeViewBigQueryClient()
+    plugin = self._make_plugin(fake, create_views=True, create_eval_views=True)
+
+    with (
+        mock.patch.object(
+            bigquery_agent_analytics_plugin.BigQueryAgentAnalyticsPlugin,
+            "_create_analytics_views",
+            return_value=True,
+        ) as mock_analytics,
+        mock.patch.object(
+            bigquery_agent_analytics_plugin.BigQueryAgentAnalyticsPlugin,
+            "_create_eval_views",
+            return_value=True,
+        ) as mock_eval,
+    ):
+      assert plugin._ensure_schema_exists() is True
+
+    mock_analytics.assert_called_once_with()
+    mock_eval.assert_called_once_with()
+    assert fake.list_tables_calls == []
+    assert fake.ddl_names == []
+
+  def test_interpreter_shutdown_runtime_error_in_lookup_skips_analytics_and_eval_views(
+      self, caplog: pytest.LogCaptureFixture
+  ) -> None:
+    """Interpreter-shutdown RuntimeError in lookup skips all view DDL."""
+    fake = self._FakeViewBigQueryClient()
+    self._seed_matching_views(fake)
+    ready_hook = mock.MagicMock()
+    error_hook = mock.MagicMock()
+    plugin = self._make_plugin(
+        fake,
+        create_views=True,
+        create_eval_views=True,
+        on_schema_ready=ready_hook,
+        on_schema_error=error_hook,
+    )
+
+    with (
+        mock.patch.object(
+            bigquery_agent_analytics_plugin,
+            "ThreadPoolExecutor",
+            side_effect=RuntimeError(
+                "cannot schedule new futures after interpreter shutdown"
+            ),
+        ),
+        caplog.at_level(
+            logging.WARNING, logger=bigquery_agent_analytics_plugin.logger.name
+        ),
+    ):
+      assert plugin._ensure_schema_exists() is False
+
+    assert fake.ddl_attempted == []
+    ready_hook.assert_not_called()
+    error_hook.assert_not_called()
+    assert any("interpreter shutdown" in r.message for r in caplog.records)
+
+  def test_interpreter_shutdown_runtime_error_in_ddl_skips_eval_views(
+      self, caplog: pytest.LogCaptureFixture
+  ) -> None:
+    """Interpreter-shutdown RuntimeError in analytics DDL skips eval views."""
+    fake = self._FakeViewBigQueryClient()
+    ready_hook = mock.MagicMock()
+    error_hook = mock.MagicMock()
+    plugin = self._make_plugin(
+        fake,
+        create_views=True,
+        create_eval_views=True,
+        on_schema_ready=ready_hook,
+        on_schema_error=error_hook,
+    )
+
+    with (
+        mock.patch.object(
+            bigquery_agent_analytics_plugin,
+            "ThreadPoolExecutor",
+            side_effect=RuntimeError(
+                "cannot schedule new futures after interpreter shutdown"
+            ),
+        ),
+        caplog.at_level(
+            logging.WARNING, logger=bigquery_agent_analytics_plugin.logger.name
+        ),
+    ):
+      assert plugin._ensure_schema_exists() is False
+
+    assert "v_eval_session" not in fake.ddl_attempted
+    assert "v_eval_turn" not in fake.ddl_attempted
+    ready_hook.assert_not_called()
+    error_hook.assert_not_called()
+    assert any("interpreter shutdown" in r.message for r in caplog.records)
+
+  def test_thread_exhaustion_in_lookup_falls_back_sequentially(
+      self, caplog: pytest.LogCaptureFixture
+  ) -> None:
+    """Mid-batch thread exhaustion in lookup finishes with no duplicate RPCs."""
+    fake = self._FakeViewBigQueryClient()
+    self._seed_matching_views(fake)
+    plugin = self._make_plugin(fake)
+    expected_views = len(bigquery_agent_analytics_plugin._EVENT_VIEW_DEFS) + 2
+
+    with (
+        self._patch_adjust_thread_count_exhaustion(fail_on_call=2),
+        caplog.at_level(
+            logging.WARNING, logger=bigquery_agent_analytics_plugin.logger.name
+        ),
+    ):
+      assert plugin._ensure_schema_exists() is True
+
+    assert fake.ddl_names == []
+    assert len(fake.get_table_calls) == expected_views + 1
+    assert len(set(fake.get_table_calls)) == expected_views + 1
+    assert any("sequential" in r.message for r in caplog.records)
+
+  def test_thread_exhaustion_in_ddl_falls_back_sequentially(
+      self, caplog: pytest.LogCaptureFixture
+  ) -> None:
+    """Mid-batch thread exhaustion in DDL finishes with no duplicate RPCs."""
+    fake = self._FakeViewBigQueryClient()
+    plugin = self._make_plugin(fake)
+    expected_total = len(bigquery_agent_analytics_plugin._EVENT_VIEW_DEFS) + 2
+
+    with (
+        self._patch_adjust_thread_count_exhaustion(fail_on_call=2),
+        caplog.at_level(
+            logging.WARNING, logger=bigquery_agent_analytics_plugin.logger.name
+        ),
+    ):
+      assert plugin._ensure_schema_exists() is True
+
+    assert len(fake.ddl_attempted) == expected_total
+    assert len(set(fake.ddl_attempted)) == expected_total
+    assert len(fake.ddl_names) == expected_total
+    assert any("sequential" in r.message for r in caplog.records)
+
+  def test_thread_exhaustion_before_first_worker_starts_falls_back_sequentially(
+      self, caplog: pytest.LogCaptureFixture
+  ) -> None:
+    """Thread exhaustion on worker 0 runs every view sequentially once."""
+    fake = self._FakeViewBigQueryClient()
+    plugin = self._make_plugin(fake)
+    expected_total = len(bigquery_agent_analytics_plugin._EVENT_VIEW_DEFS) + 2
+
+    with (
+        self._patch_adjust_thread_count_exhaustion(fail_on_call=1),
+        caplog.at_level(
+            logging.WARNING, logger=bigquery_agent_analytics_plugin.logger.name
+        ),
+    ):
+      assert plugin._ensure_schema_exists() is True
+
+    assert len(fake.ddl_attempted) == expected_total
+    assert len(set(fake.ddl_attempted)) == expected_total
+    assert len(fake.ddl_names) == expected_total
+    assert any("sequential" in r.message for r in caplog.records)
+
+  def test_single_view_lookup_skips_thread_pool(self) -> None:
+    """A single existing managed view is read directly without a thread pool."""
+    fake = self._FakeViewBigQueryClient()
+    self._seed_matching_views(fake)
+    # Keep only one analytics view so len(present) == 1.
+    only_view = "v_llm_request"
+    fake.tables = {
+        TABLE_ID: fake.tables[TABLE_ID],
+        only_view: fake.tables[only_view],
+    }
+    plugin = self._make_plugin(fake, create_views=True, create_eval_views=False)
+
+    with mock.patch.object(
+        bigquery_agent_analytics_plugin, "ThreadPoolExecutor"
+    ) as mock_pool:
+      stored = plugin._stored_view_queries(fake, frozenset({only_view}))
+
+    assert stored is not None
+    assert only_view in stored
+    mock_pool.assert_not_called()
+
+  def test_single_stale_ddl_skips_thread_pool(self) -> None:
+    """A single stale analytics view runs directly without a thread pool."""
+    fake = self._FakeViewBigQueryClient()
+    self._seed_matching_views(fake)
+    del fake.tables["v_llm_request"]
+    plugin = self._make_plugin(fake, create_views=True, create_eval_views=False)
+    stored = plugin._stored_view_queries(
+        fake, frozenset(plugin._analytics_view_ddl())
+    )
+    assert stored is not None
+
+    with mock.patch.object(
+        bigquery_agent_analytics_plugin, "ThreadPoolExecutor"
+    ) as mock_pool:
+      assert plugin._create_analytics_views_impl(stored, fake) is True
+
+    assert fake.ddl_names == ["v_llm_request"]
+    mock_pool.assert_not_called()
+
+  def test_direct_create_analytics_views_primes_first_view_synchronously(
+      self,
+  ) -> None:
+    """stored=None runs stale[0] on the caller thread before the pool starts."""
+    fake = self._FakeViewBigQueryClient()
+    plugin = self._make_plugin(fake)
+    first_event_type = next(
+        iter(bigquery_agent_analytics_plugin._EVENT_VIEW_DEFS)
+    )
+    first_view = "v_" + first_event_type.lower()
+    caller_tid = threading.get_ident()
+    seen_before_pool: list[str] = []
+    real_executor = concurrent.futures.ThreadPoolExecutor
+
+    def spy_executor(*args: Any, **kwargs: Any) -> Any:
+      seen_before_pool.extend(fake.ddl_names)
+      return real_executor(*args, **kwargs)
+
+    with mock.patch.object(
+        bigquery_agent_analytics_plugin,
+        "ThreadPoolExecutor",
+        side_effect=spy_executor,
+    ):
+      assert plugin._create_analytics_views() is True
+
+    assert seen_before_pool == [first_view]
+    assert fake.ddl_threads[0] == (first_view, caller_tid)
+    assert len(fake.ddl_names) == len(
+        bigquery_agent_analytics_plugin._EVENT_VIEW_DEFS
+    )
+
+  def test_direct_create_analytics_views_first_view_failure_still_runs_remaining(
+      self,
+  ) -> None:
+    """A failure on primed stale[0] still runs stale[1:] and returns False."""
+    fake = self._FakeViewBigQueryClient()
+    first_event_type = next(
+        iter(bigquery_agent_analytics_plugin._EVENT_VIEW_DEFS)
+    )
+    first_view = "v_" + first_event_type.lower()
+    fake.ddl_errors[first_view] = RuntimeError("first view failed")
+    plugin = self._make_plugin(fake)
+
+    assert plugin._create_analytics_views() is False
+    assert len(fake.ddl_attempted) == len(
+        bigquery_agent_analytics_plugin._EVENT_VIEW_DEFS
+    )
+    assert len(fake.ddl_names) == (
+        len(bigquery_agent_analytics_plugin._EVENT_VIEW_DEFS) - 1
+    )
+
+  def test_eval_views_conflict_succeeds(self) -> None:
+    """A concurrent Conflict on an eval view still succeeds overall."""
+    fake = self._FakeViewBigQueryClient()
+    fake.ddl_errors["v_eval_session"] = cloud_exceptions.Conflict(
+        "concurrent update"
+    )
+    plugin = self._make_plugin(fake, create_views=False, create_eval_views=True)
+
+    assert plugin._ensure_schema_exists() is True
+    assert fake.ddl_attempted == ["v_eval_session", "v_eval_turn"]
+    assert fake.ddl_names == ["v_eval_turn"]
+
+  def test_eval_views_error_returns_false_and_runs_second_view(self) -> None:
+    """An error on eval_session still creates eval_turn and returns False."""
+    fake = self._FakeViewBigQueryClient()
+    fake.ddl_errors["v_eval_session"] = RuntimeError("eval_session failed")
+    plugin = self._make_plugin(fake, create_views=False, create_eval_views=True)
+
+    assert plugin._ensure_schema_exists() is False
+    assert fake.ddl_attempted == ["v_eval_session", "v_eval_turn"]
+    assert fake.ddl_names == ["v_eval_turn"]
+
+  def test_list_tables_stops_early_deduplicates_and_builds_ddl_once(
+      self,
+  ) -> None:
+    """list_tables breaks once all views are found, dedupes IDs, and reuses DDL."""
+    fake = self._FakeViewBigQueryClient()
+    self._seed_matching_views(fake)
+    managed_views = [name for name in fake.tables if name != TABLE_ID]
+    yielded = 0
+
+    def paginated_list_tables(
+        dataset: str, **kwargs: Any
+    ) -> Iterator[SimpleNamespace]:
+      nonlocal yielded
+      # Emit a duplicate before all target views are seen, then 100 trailing
+      # unrelated tables that must never be consumed once all views match.
+      stream = [managed_views[0], *managed_views] + [
+          f"trailing_{i}" for i in range(100)
+      ]
+      for name in stream:
+        yielded += 1
+        yield SimpleNamespace(table_id=name, table_type="VIEW")
+
+    fake.list_tables = paginated_list_tables  # type: ignore[method-assign]
+    plugin = self._make_plugin(fake)
+
+    with mock.patch.object(
+        plugin, "_analytics_view_ddl", wraps=plugin._analytics_view_ddl
+    ) as spy_ddl:
+      assert plugin._ensure_schema_exists() is True
+
+    assert spy_ddl.call_count == 1
+    assert yielded == len(managed_views) + 1
+    assert fake.get_table_calls.count(managed_views[0]) == 1
+    assert fake.ddl_names == []
+
+  @pytest.mark.asyncio
+  async def test_lazy_setup_preserves_zero_arg_ensure_schema_exists_override(
+      self, mock_auth_default, mock_write_client
+  ) -> None:
+    """Subclasses overriding 0-arg _ensure_schema_exists remain compatible."""
+    called = False
+
+    class _CustomSchemaPlugin(
+        bigquery_agent_analytics_plugin.BigQueryAgentAnalyticsPlugin
+    ):
+
+      def _ensure_schema_exists(self) -> bool:
+        nonlocal called
+        called = True
+        return True
+
+    fake = self._FakeViewBigQueryClient()
+    plugin = _CustomSchemaPlugin(
+        project_id=PROJECT_ID,
+        dataset_id=DATASET_ID,
+        table_id=TABLE_ID,
+        config=bigquery_agent_analytics_plugin.BigQueryLoggerConfig(
+            create_views=True,
+            create_eval_views=False,
+            auto_schema_upgrade=False,
+        ),
+    )
+    with mock.patch.object(bigquery, "Client", return_value=fake):
+      try:
+        assert await plugin._ensure_started() == "ok"
+        assert called is True
+        assert plugin._schema_ready is True
+      finally:
+        await plugin.shutdown()
+
+  def test_stale_generation_ensure_schema_exists_preserves_probe_flag(
+      self,
+  ) -> None:
+    """A stale-generation early return does not clear the probe flag."""
+    fake = self._FakeViewBigQueryClient()
+    plugin = self._make_plugin(fake)
+    plugin._generation = 2
+    plugin._last_upgrade_table_had_schema_version = True
+
+    assert plugin._ensure_schema_exists(generation=1) is False
+    assert plugin._last_upgrade_table_had_schema_version is True
+    assert fake.get_table_calls == []
+
+  def test_run_bounded_view_tasks_propagates_callback_runtime_error(
+      self,
+  ) -> None:
+    """A RuntimeError raised inside fn propagates instead of falling back."""
+    fake = self._FakeViewBigQueryClient()
+    plugin = self._make_plugin(fake)
+    calls: list[str] = []
+
+    def failing_fn(item: str) -> str:
+      calls.append(item)
+      if item == "a":
+        raise RuntimeError("boom from callback")
+      return item
+
+    with pytest.raises(RuntimeError, match="boom from callback"):
+      plugin._run_bounded_view_tasks(
+          ["a", "b"],
+          failing_fn,
+          client=fake,
+          generation=plugin._generation,
+          task_label="test task",
+      )
+
+    assert len(calls) == 2
+
+  def test_interpreter_shutdown_mid_submit_in_lookup_skips_fallback_and_views(
+      self, caplog: pytest.LogCaptureFixture
+  ) -> None:
+    """Mid-submit interpreter shutdown in lookup skips fallback and all DDL."""
+    fake = self._FakeViewBigQueryClient()
+    self._seed_matching_views(fake)
+    plugin = self._make_plugin(fake, create_views=True, create_eval_views=True)
+    real_executor = concurrent.futures.ThreadPoolExecutor
+
+    class _MidSubmitShutdownPool:
+
+      def __init__(self, *args: Any, **kwargs: Any) -> None:
+        self._pool = real_executor(*args, **kwargs)
+        self._submits = 0
+
+      def __enter__(self) -> _MidSubmitShutdownPool:
+        self._pool.__enter__()
+        return self
+
+      def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> bool | None:
+        return self._pool.__exit__(exc_type, exc, tb)
+
+      def submit(self, fn: Callable[..., Any], *args: Any, **kwargs: Any):
+        self._submits += 1
+        if self._submits == 2:
+          raise RuntimeError(
+              "cannot schedule new futures after interpreter shutdown"
+          )
+        return self._pool.submit(fn, *args, **kwargs)
+
+    with (
+        mock.patch.object(
+            bigquery_agent_analytics_plugin,
+            "ThreadPoolExecutor",
+            _MidSubmitShutdownPool,
+        ),
+        caplog.at_level(
+            logging.WARNING, logger=bigquery_agent_analytics_plugin.logger.name
+        ),
+    ):
+      assert plugin._ensure_schema_exists() is False
+
+    # Only the events table plus the 1 view submitted before shutdown ran.
+    assert len(fake.get_table_calls) == 2
+    assert fake.ddl_attempted == []
+    assert any("interpreter shutdown" in r.message for r in caplog.records)
+
+  def test_interpreter_shutdown_mid_submit_in_ddl_skips_fallback_and_eval_views(
+      self, caplog: pytest.LogCaptureFixture
+  ) -> None:
+    """Mid-submit interpreter shutdown in DDL skips fallback and eval views."""
+    fake = self._FakeViewBigQueryClient()
+    plugin = self._make_plugin(fake, create_views=True, create_eval_views=True)
+    real_executor = concurrent.futures.ThreadPoolExecutor
+
+    class _MidSubmitShutdownPool:
+
+      def __init__(self, *args: Any, **kwargs: Any) -> None:
+        self._pool = real_executor(*args, **kwargs)
+        self._submits = 0
+
+      def __enter__(self) -> _MidSubmitShutdownPool:
+        self._pool.__enter__()
+        return self
+
+      def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> bool | None:
+        return self._pool.__exit__(exc_type, exc, tb)
+
+      def submit(self, fn: Callable[..., Any], *args: Any, **kwargs: Any):
+        self._submits += 1
+        if self._submits == 2:
+          raise RuntimeError(
+              "cannot schedule new futures after interpreter shutdown"
+          )
+        return self._pool.submit(fn, *args, **kwargs)
+
+    with (
+        mock.patch.object(
+            bigquery_agent_analytics_plugin,
+            "ThreadPoolExecutor",
+            _MidSubmitShutdownPool,
+        ),
+        caplog.at_level(
+            logging.WARNING, logger=bigquery_agent_analytics_plugin.logger.name
+        ),
+    ):
+      assert plugin._ensure_schema_exists() is False
+
+    assert len(fake.ddl_attempted) == 1
+    assert "v_eval_session" not in fake.ddl_attempted
+    assert "v_eval_turn" not in fake.ddl_attempted
+    assert any("interpreter shutdown" in r.message for r in caplog.records)
+
+  def test_shutdown_during_final_eval_turn_returns_false(self) -> None:
+    """Shutdown landing during the final eval_turn DDL returns False."""
+    fake = self._FakeViewBigQueryClient()
+    plugin = self._make_plugin(fake, create_views=False, create_eval_views=True)
+
+    def stop_during_eval_turn(view_name: str) -> None:
+      if view_name == "v_eval_turn":
+        plugin._is_shutting_down = True
+        plugin.client = None
+        fake.close()
+
+    fake.on_ddl_complete = stop_during_eval_turn
+
+    assert plugin._ensure_schema_exists() is False
+    assert fake.ddl_names == ["v_eval_session", "v_eval_turn"]
 
 
 class TestSchemaReadinessMemo:
