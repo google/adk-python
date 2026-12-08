@@ -16,6 +16,8 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from collections.abc import Mapping
+from collections.abc import Sequence
 import contextlib
 import copy
 from functools import cached_property
@@ -66,6 +68,17 @@ logger = logging.getLogger('google_adk.' + __name__)
 _NEW_LINE = '\n'
 _EXCLUDED_PART_FIELD = {'inline_data': {'data'}}
 _API_VERSION_ENV_VARIABLE_NAME = 'GOOGLE_GENAI_API_VERSION'
+_INTERNAL_GROUNDING_TOOL_FIELDS = frozenset({
+    'retrieval',
+    'google_search',
+    'google_search_retrieval',
+    'enterprise_web_search',
+    'google_maps',
+    'url_context',
+    'file_search',
+    'parallel_ai_search',
+    'exa_ai_search',
+})
 
 
 _RESOURCE_EXHAUSTED_POSSIBLE_FIX_MESSAGE = """
@@ -797,6 +810,8 @@ class Gemini(BaseLlm):
 
     # Initialize config if needed
     if llm_request.config and llm_request.config.tools:
+      if not self.use_interactions_api:
+        _warn_if_any_mode_with_grounding_only_tools(llm_request.config)
       # Check if computer use is configured
       for tool in llm_request.config.tools:
         if isinstance(tool, types.Tool) and tool.computer_use:
@@ -980,3 +995,64 @@ def _remove_display_name_if_present(
   """
   if data_obj and data_obj.display_name:
     data_obj.display_name = None
+
+
+def _is_internal_grounding_only_tools(tools: Sequence[object]) -> bool:
+  """Returns whether every configured tool is a built-in grounding tool."""
+  has_grounding_tool = False
+  for tool in tools:
+    if not isinstance(tool, types.Tool):
+      return False
+    set_fields = {
+        name
+        for name in type(tool).model_fields
+        if (value := getattr(tool, name, None)) is not None and value != []
+    }
+    if not set_fields:
+      continue
+    if not set_fields.issubset(_INTERNAL_GROUNDING_TOOL_FIELDS):
+      return False
+    has_grounding_tool = True
+  return has_grounding_tool
+
+
+def _get_function_calling_mode(
+    config: types.GenerateContentConfig,
+) -> object:
+  """Extracts function_calling_config.mode from typed or dict tool_config."""
+  tool_config = config.tool_config
+  if isinstance(tool_config, Mapping):
+    fc_config = tool_config.get(
+        'function_calling_config', tool_config.get('functionCallingConfig')
+    )
+  else:
+    fc_config = getattr(tool_config, 'function_calling_config', None)
+  if isinstance(fc_config, Mapping):
+    return fc_config.get('mode')
+  return getattr(fc_config, 'mode', None)
+
+
+def _warn_if_any_mode_with_grounding_only_tools(
+    config: types.GenerateContentConfig,
+) -> None:
+  """Warns when ANY function-calling mode is paired only with grounding."""
+  mode = _get_function_calling_mode(config)
+  is_any_mode = mode == types.FunctionCallingConfigMode.ANY or (
+      isinstance(mode, str)
+      and mode.upper() == types.FunctionCallingConfigMode.ANY.value
+  )
+  if (
+      not is_any_mode
+      or not config.tools
+      or not _is_internal_grounding_only_tools(config.tools)
+  ):
+    return
+  logger.warning(
+      'FunctionCallingConfigMode.ANY is configured, but the request only'
+      ' contains built-in grounding tools and no function declarations. ANY'
+      ' mode forces function calls and can cause built-in grounding loops'
+      ' (e.g., TOO_MANY_TOOL_CALLS), empty responses, or missing grounding'
+      ' metadata. Use FunctionCallingConfigMode.AUTO (the default) or omit'
+      ' function_calling_config (and clear allowed_function_names if set),'
+      ' and guide grounding behavior via agent instructions.'
+  )
