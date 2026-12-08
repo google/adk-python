@@ -568,6 +568,29 @@ async def _merge_function_responses(
     )
 
 
+async def _cancel_and_drain_send_task(
+    send_task: asyncio.Task[None],
+) -> None:
+  """Cancels and drains `send_task` without swallowing caller cancellation.
+
+  Args:
+    send_task: The live-flow task pumping queued requests to the model.
+  """
+  if not send_task.done() and not send_task.cancelling():
+    send_task.cancel()
+  try:
+    await asyncio.wait([send_task])
+  except asyncio.CancelledError:
+    if not send_task.done() and not send_task.cancelling():
+      send_task.cancel()
+    send_task.add_done_callback(
+        lambda t: None if t.cancelled() else t.exception()
+    )
+    raise
+  if not send_task.cancelled():
+    send_task.result()
+
+
 async def run_live_flow(
     flow: BaseLlmFlow,
     invocation_context: InvocationContext,
@@ -849,13 +872,7 @@ async def run_live_flow(
                   send_task.cancel()
                   return
           finally:
-            # Clean up
-            if not send_task.done():
-              send_task.cancel()
-            try:
-              await send_task
-            except asyncio.CancelledError:
-              pass
+            await _cancel_and_drain_send_task(send_task)
         if should_reconnect:
           if reconnect_mode == _ReconnectMode.RESUME:
             continue

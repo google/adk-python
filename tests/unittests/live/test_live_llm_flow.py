@@ -1735,3 +1735,147 @@ async def test_merge_requeues_waiting_responses_when_flow_closes_merged_stream(
       'response-b',
       'response-c',
   ]
+
+
+@pytest.mark.parametrize('absorb_cancel', [False, True])
+async def test_run_live_propagates_caller_cancel_during_send_task_teardown(
+    absorb_cancel: bool,
+):
+  """Caller cancellation while awaiting send_task teardown must not be eaten."""
+  cleanup_started = asyncio.Event()
+  release_cleanup = asyncio.Event()
+  model = testing_utils.MockModel(responses=[])
+
+  async def _slow_send_to_model(*args, **kwargs):
+    del args, kwargs
+    if len(model.requests) > 1:
+      return
+    try:
+      await asyncio.Event().wait()
+    except asyncio.CancelledError:
+      cleanup_started.set()
+      await release_cleanup.wait()
+      if not absorb_cancel:
+        raise
+
+  async def _receive_then_reconnect(*args, **kwargs):
+    del args, kwargs
+    if len(model.requests) == 1:
+      # pylint: disable=protected-access
+      sentinel = _live_llm_flow._ReconnectSentinel(
+          mode=_live_llm_flow._ReconnectMode.RESUME
+      )
+      # pylint: enable=protected-access
+      yield sentinel
+
+  flow = _TestBaseLlmFlow()
+  context = _create_test_context(live_request_queue=LiveRequestQueue())
+  context.agent = LlmAgent(name='test_agent', model=model)
+
+  async def _consume() -> None:
+    async with Aclosing(flow.run_live(context)) as agen:
+      async for _ in agen:
+        pass
+
+  with (
+      mock.patch.object(
+          _live_llm_flow, 'send_to_model', side_effect=_slow_send_to_model
+      ),
+      mock.patch.object(
+          _live_llm_flow,
+          'receive_from_model',
+          side_effect=_receive_then_reconnect,
+      ),
+  ):
+    consumer = asyncio.create_task(_consume())
+    try:
+      await asyncio.wait_for(cleanup_started.wait(), timeout=2.0)
+      consumer.cancel('caller-stop')
+      with pytest.raises(asyncio.CancelledError, match='caller-stop'):
+        await asyncio.wait_for(consumer, timeout=2.0)
+    finally:
+      release_cleanup.set()
+      await asyncio.sleep(0)
+
+  assert len(model.requests) == 1
+
+
+async def test_run_live_preserves_outer_cancel_during_send_task_teardown():
+  """Outer cancel preserves its message across send_task teardown."""
+  receive_started = asyncio.Event()
+  send_cleaned_up = asyncio.Event()
+  model = testing_utils.MockModel(responses=[])
+
+  async def _send_with_cleanup(*args, **kwargs):
+    del args, kwargs
+    try:
+      await asyncio.Event().wait()
+    except asyncio.CancelledError:
+      await asyncio.sleep(0)
+      send_cleaned_up.set()
+      raise
+
+  async def _blocking_receive(*args, **kwargs):
+    del args, kwargs
+    receive_started.set()
+    await asyncio.Event().wait()
+    yield  # pragma: no cover
+
+  flow = _TestBaseLlmFlow()
+  context = _create_test_context(live_request_queue=LiveRequestQueue())
+  context.agent = LlmAgent(name='test_agent', model=model)
+
+  async def _consume() -> None:
+    async with Aclosing(flow.run_live(context)) as agen:
+      async for _ in agen:
+        pass
+
+  with (
+      mock.patch.object(
+          _live_llm_flow, 'send_to_model', side_effect=_send_with_cleanup
+      ),
+      mock.patch.object(
+          _live_llm_flow, 'receive_from_model', side_effect=_blocking_receive
+      ),
+  ):
+    consumer = asyncio.create_task(_consume())
+    await asyncio.wait_for(receive_started.wait(), timeout=2.0)
+    consumer.cancel('outer-stop')
+    with pytest.raises(asyncio.CancelledError, match='outer-stop'):
+      await asyncio.wait_for(consumer, timeout=2.0)
+
+  assert send_cleaned_up.is_set()
+  assert len(model.requests) == 1
+
+
+async def test_cancel_and_drain_send_task_propagates_sync_queued_cancel():
+  """A synchronously queued caller cancel before teardown must still raise."""
+  started = asyncio.Event()
+  release = asyncio.Event()
+
+  async def _slow_send() -> None:
+    started.set()
+    try:
+      await asyncio.Event().wait()
+    except asyncio.CancelledError:
+      await release.wait()
+      raise
+
+  send_task = asyncio.create_task(_slow_send())
+  await asyncio.wait_for(started.wait(), timeout=2.0)
+
+  async def _caller() -> None:
+    curr = asyncio.current_task()
+    assert curr is not None
+    curr.cancel('sync-stop')
+    # pylint: disable=protected-access
+    await _live_llm_flow._cancel_and_drain_send_task(send_task)
+    # pylint: enable=protected-access
+
+  try:
+    with pytest.raises(asyncio.CancelledError, match='sync-stop'):
+      await asyncio.wait_for(asyncio.create_task(_caller()), timeout=2.0)
+    assert send_task.cancelling() > 0
+  finally:
+    release.set()
+    await asyncio.gather(send_task, return_exceptions=True)
