@@ -737,6 +737,89 @@ async def test_call_only_turn_still_records_the_call():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('on_call_part', [False, True])
+async def test_reasoning_details_carrier_reaches_private_tool_history_only(
+    on_call_part,
+):
+  stt, tts = FakeStt(), FakeTts()
+  envelope = (
+      b'{"adk_reasoning_details":'
+      b'[{"type":"reasoning.encrypted","data":"YWJj"}]}'
+  )
+  call = _call('get_weather', {'city': 'Tokyo'})
+  assert call.content and call.content.parts
+  if on_call_part:
+    call.content.parts[0].thought_signature = envelope
+  else:
+    call.content.parts.append(
+        types.Part(
+            text='Private thinking.', thought=True, thought_signature=envelope
+        )
+    )
+  call.content.parts.append(
+      types.Part(thought=True, thought_signature=b'native-signature')
+  )
+  reasoner = ScriptedReasoner(turns=[[call], [_model_text(_ANSWER)]])
+
+  run = await _run_live(reasoner, stt, tts, tools=[_weather_tool()])
+
+  follow_up = reasoner.requests[-1]
+  assert [
+      part
+      for turn in follow_up.contents
+      for part in turn.parts or []
+      if part.thought
+  ] == [types.Part(thought=True, thought_signature=envelope)]
+  assert tts.synthesized == [_ANSWER]
+  assert [
+      part.function_call.id
+      for turn in follow_up.contents
+      for part in turn.parts or []
+      if part.function_call
+  ] == ['fc-1']
+  for event in run.events + run.session.events:
+    assert not any(
+        p.thought_signature == envelope
+        for p in (event.content.parts or [] if event.content else [])
+    )
+
+
+@pytest.mark.asyncio
+async def test_reasoning_details_envelope_is_not_emitted_on_turn_error():
+  envelope = (
+      b'{"adk_reasoning_details":'
+      b'[{"type":"reasoning.encrypted","data":"YWJj"}]}'
+  )
+  reasoner = ScriptedReasoner(
+      turns=[[
+          LlmResponse(
+              error_code=types.FinishReason.MAX_TOKENS,
+              content=types.Content(
+                  role='model',
+                  parts=[
+                      types.Part(thought=True, thought_signature=envelope),
+                      types.Part(text='Partial answer'),
+                  ],
+              ),
+          )
+      ]]
+  )
+  connection = CascadeLiveConnection(
+      LlmRequest(), reasoner, FakeStt(), FakeTts()
+  )
+  try:
+    await connection.send_content(_user(_UTTERANCE))
+    error, completion = await _drain_turn(connection)
+  finally:
+    await connection.close()
+
+  assert error.error_code == types.FinishReason.MAX_TOKENS
+  assert error.content is not None
+  assert error.content.parts == [types.Part(text='Partial answer')]
+  assert completion.turn_complete
+
+
+@pytest.mark.asyncio
 async def test_thoughts_do_not_reach_history_via_the_aggregate():
   """Thought filtering has to hold for the aggregate, not just the egress.
 
@@ -851,6 +934,35 @@ async def test_history_ending_with_a_model_turn_waits_for_input():
   await connection.close()
 
   assert not reasoner.requests
+
+
+@pytest.mark.asyncio
+async def test_carrier_only_history_turn_is_not_a_model_turn():
+  """A turn holding only an OpenRouter reasoning carrier does not end the turn.
+
+  `LiteLlm` adds the textless carrier when the reasoning had no text. Read as
+  the model's answer it would leave the user's question unanswered; it holds
+  no text and no call, so it is left out and the question is answered.
+  """
+  envelope = (
+      b'{"adk_reasoning_details":'
+      b'[{"type":"reasoning.encrypted","data":"YWJj"}]}'
+  )
+  carrier_turn = types.Content(
+      role='model',
+      parts=[types.Part(text='', thought=True, thought_signature=envelope)],
+  )
+  stt, tts = FakeStt(), FakeTts()
+  reasoner = ScriptedReasoner(turns=[[_model_text(_ANSWER)]])
+  connection = CascadeLiveConnection(LlmRequest(), reasoner, stt, tts)
+
+  await connection.send_history([_user(_UTTERANCE), carrier_turn])
+  responses = await _drain_turn(connection)
+  await connection.close()
+
+  assert _replayed(reasoner.requests[0]) == [f'user:{_UTTERANCE}']
+  assert tts.synthesized == [_ANSWER]
+  assert responses[-1].turn_complete
 
 
 def _has_media(contents: list[types.Content]) -> bool:

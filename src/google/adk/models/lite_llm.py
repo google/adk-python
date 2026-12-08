@@ -36,6 +36,7 @@ from typing import Sequence
 from typing import TYPE_CHECKING
 from typing import TypeAlias
 from typing import TypedDict
+from typing import TypeGuard
 from urllib.parse import urlparse
 import uuid
 import warnings
@@ -62,6 +63,11 @@ from ..utils._schema_utils import lowercase_schema_types
 from ..utils.model_name_utils import _is_gemini_3_or_newer
 from ..utils.model_name_utils import is_gemini_model
 from ._capabilities import LlmCapabilities
+from ._reasoning_details_envelope import decode_reasoning_details_envelope
+from ._reasoning_details_envelope import drop_reasoning_details_carrier_turns
+from ._reasoning_details_envelope import REASONING_DETAILS_ENVELOPE_KEY
+from ._reasoning_details_envelope import REASONING_MODEL_ENVELOPE_KEY
+from ._reasoning_details_envelope import REASONING_REQUEST_MODEL_ENVELOPE_KEY
 from .base_llm import BaseLlm
 from .interactions_utils import extract_system_instruction
 from .llm_request import _is_transient_user_content
@@ -1070,6 +1076,497 @@ def _extract_reasoning_value(message: Message | Delta | None) -> Any:
   return message.get("reasoning")
 
 
+# OpenRouter-style providers return the model's reasoning as an opaque
+# `reasoning_details` array (encrypted entries and signed texts included) that
+# clients must replay unchanged on the next turn. LiteLLM surfaces it on the
+# message under `provider_specific_fields["reasoning_details"]`. types.Part has
+# no dedicated field for it, so it is serialized into a thought part's
+# `thought_signature`, the same slot that keeps Anthropic thinking signatures.
+# The producing model is stored with the array, and it is replayed only while
+# the outgoing request still targets the same OpenRouter model; other providers
+# reject the field.
+_REASONING_DETAILS_ENVELOPE_KEY = REASONING_DETAILS_ENVELOPE_KEY
+_REASONING_MODEL_ENVELOPE_KEY = REASONING_MODEL_ENVELOPE_KEY
+_REASONING_REQUEST_MODEL_ENVELOPE_KEY = REASONING_REQUEST_MODEL_ENVELOPE_KEY
+
+
+def _is_reasoning_details(value: Any) -> TypeGuard[list[dict[str, Any]]]:
+  """Returns True if value is a non-empty reasoning_details entry list."""
+  return (
+      isinstance(value, list)
+      and bool(value)
+      and all(isinstance(entry, dict) for entry in value)
+  )
+
+
+def _extract_reasoning_details(
+    message: Message | Delta | None,
+) -> list[dict[str, Any]] | None:
+  """Reads the opaque reasoning_details array from a LiteLLM message.
+
+  OpenRouter-style providers return encrypted and signed reasoning entries
+  that must be sent back unchanged. LiteLLM keeps them on the message under
+  `provider_specific_fields["reasoning_details"]`; streamed deltas may carry
+  the key directly.
+
+  Args:
+    message: The LiteLLM message or streamed delta to read from.
+
+  Returns:
+    The reasoning_details entry list, or None when the message has none.
+  """
+  if message is None:
+    return None
+  provider_fields = message.get("provider_specific_fields")
+  if isinstance(provider_fields, dict):
+    details = provider_fields.get("reasoning_details")
+    if _is_reasoning_details(details):
+      return details
+  details = message.get("reasoning_details")
+  if _is_reasoning_details(details):
+    return details
+  return None
+
+
+def _encode_reasoning_details_envelope(
+    details: list[dict[str, Any]],
+    model: str | None = None,
+    request_model: str | None = None,
+) -> bytes:
+  """Serializes a reasoning_details array into a thought_signature payload.
+
+  Args:
+    details: The raw reasoning_details entry list from the provider.
+    model: The model that produced the details, stored so the replay can be
+      scoped to requests for the same model. Stored only when non-empty.
+    request_model: The model string the request was sent under. OpenRouter
+      aliases resolve to another name in the response, so the request string
+      is stored beside `model` when the two differ.
+
+  Returns:
+    The envelope bytes for a thought part's thought_signature.
+  """
+  envelope: dict[str, Any] = {_REASONING_DETAILS_ENVELOPE_KEY: details}
+  if model:
+    envelope[_REASONING_MODEL_ENVELOPE_KEY] = model
+  if request_model and _models_differ_after_routing_normalization(
+      request_model, model
+  ):
+    envelope[_REASONING_REQUEST_MODEL_ENVELOPE_KEY] = request_model
+  return json.dumps(envelope, separators=(",", ":")).encode("utf-8")
+
+
+def _decode_reasoning_details_envelope(
+    value: Any,
+) -> list[dict[str, Any]] | None:
+  """Decodes a reasoning_details envelope stored on a thought part.
+
+  Args:
+    value: The thought_signature bytes (or str) to decode.
+
+  Returns:
+    The stored reasoning_details entry list, or None when the value is some
+    other kind of signature (Anthropic or Gemini), which must stay untouched.
+  """
+  return decode_reasoning_details_envelope(value)
+
+
+def _decode_reasoning_envelope_model(value: Any) -> str | None:
+  """Decodes the producing model stored in a reasoning_details envelope.
+
+  Args:
+    value: The thought_signature bytes (or str) to decode.
+
+  Returns:
+    The stored model string, or None when the value carries no envelope or the
+    envelope records no model.
+  """
+  if not isinstance(value, (bytes, str)) or not value:
+    return None
+  try:
+    parsed = json.loads(value)
+  except (ValueError, TypeError):
+    return None
+  if not isinstance(parsed, dict):
+    return None
+  model = parsed.get(_REASONING_MODEL_ENVELOPE_KEY)
+  return model if isinstance(model, str) and model else None
+
+
+def _decode_reasoning_envelope_request_model(value: Any) -> str | None:
+  """Decodes the request model stored in a reasoning_details envelope.
+
+  Args:
+    value: The thought_signature bytes (or str) to decode.
+
+  Returns:
+    The model string the producing request was sent under, or None when the
+    value carries no envelope or the envelope records no request model.
+  """
+  if not isinstance(value, (bytes, str)) or not value:
+    return None
+  try:
+    parsed = json.loads(value)
+  except (ValueError, TypeError):
+    return None
+  if not isinstance(parsed, dict):
+    return None
+  request_model = parsed.get(_REASONING_REQUEST_MODEL_ENVELOPE_KEY)
+  return (
+      request_model
+      if isinstance(request_model, str) and request_model
+      else None
+  )
+
+
+def _attach_reasoning_details_envelope(
+    thought_parts: list[types.Part],
+    details: list[dict[str, Any]],
+    model: str | None = None,
+    request_model: str | None = None,
+) -> list[types.Part]:
+  """Attaches the raw reasoning_details array to the thought parts.
+
+  The array rides on one thought part's `thought_signature` so it survives the
+  session round trip, the way Anthropic thinking signatures are preserved.
+  When the reasoning had no displayable text (encrypted-only reasoning), a
+  textless carrier thought part is added.
+
+  Args:
+    thought_parts: The thought parts built from the reasoning text.
+    details: The raw reasoning_details entry list from the provider.
+    model: The model that produced the details, stored with the envelope so a
+      later turn only replays it to the same model.
+    request_model: The model string the request was sent under, stored beside
+      `model` when an alias resolved to another name.
+
+  Returns:
+    The thought parts carrying the envelope.
+  """
+  envelope = _encode_reasoning_details_envelope(
+      details, model=model, request_model=request_model
+  )
+  if thought_parts and not thought_parts[-1].thought_signature:
+    thought_parts[-1].thought_signature = envelope
+    return thought_parts
+  return [
+      *thought_parts,
+      types.Part(text="", thought=True, thought_signature=envelope),
+  ]
+
+
+def _extract_replayable_reasoning_details(
+    reasoning_parts: Iterable[types.Part],
+    model: str,
+    custom_llm_provider: str | None = None,
+) -> list[dict[str, Any]] | None:
+  """Collects the reasoning_details entries a request may replay.
+
+  Each envelope is checked on its own, against the model that produced it:
+  one assistant turn can hold reasoning from several models (an agent whose
+  model changed mid-session), and OpenRouter only accepts the entries the
+  destination model produced.
+
+  Args:
+    reasoning_parts: The thought parts of an assistant turn.
+    model: The LiteLLM model string of the outgoing request.
+    custom_llm_provider: The `custom_llm_provider` argument, when set.
+
+  Returns:
+    The entries eligible for this request, or None when no envelope is
+    eligible (plain-text reasoning keeps its current replay behavior).
+  """
+  details: list[dict[str, Any]] = []
+  for part in reasoning_parts:
+    decoded = _decode_reasoning_details_envelope(part.thought_signature)
+    if not decoded:
+      continue
+    envelope_model = _decode_reasoning_envelope_model(part.thought_signature)
+    if _should_replay_reasoning_details(
+        model,
+        envelope_model,
+        custom_llm_provider,
+        envelope_request_model=_decode_reasoning_envelope_request_model(
+            part.thought_signature
+        ),
+    ):
+      details.extend(decoded)
+  return details or None
+
+
+class _StreamedReasoningDetails:
+  """Folds the reasoning_details arrays delivered across one streamed response.
+
+  A client can deliver the array inside the stream deltas. The array then
+  arrives split: one entry's text comes in several deltas that share the
+  entry's `index`, and only a later delta carries the entry's signature. The
+  next request needs the entry as the model produced it, so same-type text or
+  summary fragments sharing an `index` are joined when their known identities
+  agree (in arrival order, with metadata from the delta that carries it).
+  OpenAI `openai-responses-v1` can reuse `index: 0` across types, so different
+  types never share one entry. Encrypted entries are opaque, discrete blobs
+  and are never merged. Exact repeats of complete entries are kept once;
+  unsigned text or summary fragments always append in order, with or without
+  an index, and a signed entry never absorbs a later unsigned fragment. Only
+  the received deltas are inspected.
+  """
+
+  def __init__(self) -> None:
+    self._slots: list[dict[str, Any]] = []
+    self._slot_of_type_index: dict[tuple[str, int], int] = {}
+    self._slot_of_id: dict[tuple[str, int, str], int] = {}
+    self._text_fragments: dict[int, dict[str, list[str]]] = {}
+    self._seen_complete: set[str] = set()
+    self.model: str | None = None
+    self.request_model: str | None = None
+
+  def fold(
+      self,
+      details: list[dict[str, Any]],
+      model: str | None,
+      request_model: str | None = None,
+  ) -> None:
+    """Adds one delivered array to the folded entries."""
+    if model and not self.model:
+      self.model = model
+    if request_model and not self.request_model:
+      self.request_model = request_model
+
+    def append_once(entry: dict[str, Any]) -> None:
+      key = json.dumps(entry, sort_keys=True, default=str)
+      if key not in self._seen_complete:
+        self._seen_complete.add(key)
+        self._slots.append(dict(entry))
+
+    for entry in details:
+      index = entry.get("index")
+      entry_type = entry.get("type")
+      if not isinstance(index, int) or isinstance(index, bool):
+        # The index is optional on the wire. Without it an unsigned text or
+        # summary entry is not known to be complete, so an exact repeat can be
+        # another real token rather than a retransmission. Keep both.
+        if entry_type in ("reasoning.text", "reasoning.summary") and not (
+            entry.get("signature")
+        ):
+          self._slots.append(dict(entry))
+        else:
+          append_once(entry)
+        continue
+
+      # Encrypted entries are opaque, discrete blobs: the same index may be
+      # reused for summary, text and encrypted entries, so they must not be
+      # merged by index (nor deduplicated by index alone).
+      if entry_type == "reasoning.encrypted":
+        append_once(entry)
+        continue
+
+      if entry_type not in ("reasoning.text", "reasoning.summary"):
+        append_once(entry)
+        continue
+
+      field = "text" if entry_type == "reasoning.text" else "summary"
+      index_key = (entry_type, index)
+      entry_id = entry.get("id")
+      id_key = (
+          (*index_key, entry_id)
+          if isinstance(entry_id, str) and entry_id
+          else None
+      )
+      # IDs can appear on unsigned fragments and do not prove completion.
+      # Deduplicate only independently of the containing delta's other entries.
+      signature = entry.get("signature")
+      if signature:
+        key = json.dumps(entry, sort_keys=True, default=str)
+        if key in self._seen_complete:
+          continue
+        self._seen_complete.add(key)
+
+      slot_index = self._slot_of_id.get(id_key) if id_key else None
+      if slot_index is None:
+        slot_index = self._slot_of_type_index.get(index_key)
+      if slot_index is not None:
+        previous = self._slots[slot_index]
+        if (id_key and previous.get("id") and previous["id"] != entry_id) or (
+            previous.get("signature")
+            and signature
+            and previous["signature"] != signature
+        ):
+          slot_index = None
+        elif (
+            previous.get("signature")
+            and not signature
+            and isinstance(entry.get(field), str)
+        ):
+          # The previous entry is complete. Later unsigned text is another
+          # entry, not more content for the signed one; merging would drop it.
+          slot_index = None
+      if slot_index is not None:
+        if id_key:
+          self._slot_of_id[id_key] = slot_index
+        slot = self._slots[slot_index]
+        # Signed text is complete. An unsigned fragment, however, can
+        # legitimately repeat a preceding token; equality is not evidence of
+        # retransmission. Buffer the fragments rather than copying the prefix.
+        fragment = entry.get(field)
+        if not slot.get("signature") and isinstance(fragment, str):
+          fragments = self._text_fragments.setdefault(
+              slot_index, {}
+          ).setdefault(field, [])
+          if not fragments and isinstance(slot.get(field), str):
+            fragments.append(slot[field])
+          fragments.append(fragment)
+        for key, value in entry.items():
+          if key != field and slot.get(key) is None and value is not None:
+            slot[key] = value
+        continue
+      self._slots.append(dict(entry))
+      slot_index = len(self._slots) - 1
+      self._slot_of_type_index[index_key] = slot_index
+      if id_key:
+        self._slot_of_id[id_key] = slot_index
+
+  def entries(self) -> list[dict[str, Any]] | None:
+    """Returns the folded entries, or None when none was delivered."""
+    if not self._slots:
+      return None
+    entries = list(self._slots)
+    for slot_index, fields in self._text_fragments.items():
+      for field, fragments in fields.items():
+        entries[slot_index] = {
+            **entries[slot_index],
+            field: "".join(fragments),
+        }
+    return entries
+
+
+def _take_streamed_reasoning_parts(
+    new_parts: list[types.Part], folded: _StreamedReasoningDetails
+) -> list[types.Part]:
+  """Keeps a delta's reasoning parts and files its envelopes away for folding.
+
+  Every envelope of the delta is folded into `folded`; the final response
+  carries the folded array once, so no envelope stays on a streamed part.
+
+  Args:
+      new_parts: The thought parts of the delta just received.
+      folded: The folding state of this response.
+
+  Returns:
+      The new parts without their envelopes. A part left without text is
+      left out.
+  """
+  kept: list[types.Part] = []
+  for part in new_parts:
+    decoded = _decode_reasoning_details_envelope(part.thought_signature)
+    if not decoded:
+      kept.append(part)
+      continue
+    folded.fold(
+        decoded,
+        _decode_reasoning_envelope_model(part.thought_signature),
+        _decode_reasoning_envelope_request_model(part.thought_signature),
+    )
+    if part.text:
+      kept.append(part.model_copy(update={"thought_signature": None}))
+  return kept
+
+
+def _is_openrouter_route(
+    model: str, custom_llm_provider: str | None = None
+) -> bool:
+  """Returns True when the request is routed to OpenRouter through LiteLLM.
+
+  Args:
+    model: The LiteLLM model string of the outgoing request.
+    custom_llm_provider: The `custom_llm_provider` argument, when set, which
+      routes a bare model string through a named provider.
+
+  Returns:
+    True when the effective provider is OpenRouter.
+  """
+  custom_provider = (custom_llm_provider or "").strip().lower()
+  # An explicit provider overrides the prefix; a proxy only selects transport.
+  if custom_provider and custom_provider != _PROXY_PROVIDER:
+    return custom_provider == "openrouter"
+  return _strip_proxy_prefix(model).lower().startswith("openrouter/")
+
+
+def _normalize_openrouter_model(model: str) -> str:
+  """Strips LiteLLM routing prefixes from a model string.
+
+  LiteLLM response messages report the model without the routing prefix while
+  requests carry it, and `litellm_proxy/` selects the transport rather than
+  the model, so replay comparisons must ignore both prefixes.
+
+  Args:
+    model: The model string, with or without routing prefixes.
+
+  Returns:
+    The model string without `litellm_proxy/` and `openrouter/` prefixes.
+  """
+  if not model:
+    return model
+  unprefixed = _strip_proxy_prefix(model)
+  prefix = "openrouter/"
+  if unprefixed.lower().startswith(prefix):
+    unprefixed = unprefixed[len(prefix) :]
+  return unprefixed
+
+
+def _models_differ_after_routing_normalization(
+    left: str | None,
+    right: str | None,
+) -> bool:
+  """Compares two model strings without LiteLLM routing prefixes or case."""
+  if not left or not right:
+    return False
+  return _normalize_openrouter_model(left).strip().lower() != (
+      _normalize_openrouter_model(right).strip().lower()
+  )
+
+
+def _should_replay_reasoning_details(
+    model: str,
+    envelope_model: str | None,
+    custom_llm_provider: str | None = None,
+    *,
+    envelope_request_model: str | None = None,
+) -> bool:
+  """Decides whether stored reasoning_details may be replayed to a request.
+
+  OpenRouter requires the blocks to match the model's own outputs, and other
+  providers reject the field outright, so the array is only replayed when the
+  outgoing request still targets an OpenRouter route and, when known, the same
+  model that produced the details. An OpenRouter alias reports the model it
+  resolved to, so a request sent under the same alias as the producing
+  request is the same configured model.
+
+  Args:
+    model: The LiteLLM model string of the outgoing request.
+    envelope_model: The model that produced the stored details, when recorded.
+    custom_llm_provider: The `custom_llm_provider` argument, when set.
+    envelope_request_model: The model string the producing request was sent
+      under, when it differed from `envelope_model`.
+
+  Returns:
+    True when the stored reasoning_details may be replayed.
+  """
+  if not _is_openrouter_route(model, custom_llm_provider):
+    return False
+  if not envelope_model:
+    return True
+  if not _models_differ_after_routing_normalization(model, envelope_model):
+    return True
+  # The alias is kept for the same route only. Should the alias later resolve
+  # to another model, the provider decides whether the replayed entries are
+  # accepted, exactly as it does for a model that keeps its name.
+  return bool(envelope_request_model) and (
+      not _models_differ_after_routing_normalization(
+          model, envelope_request_model
+      )
+  )
+
+
 _GEMMA4_MODEL_PATTERN = re.compile(r"gemma-?4")
 _STANDARD_TOOL_ROLE_PROVIDERS = frozenset(
     {"openai", "azure", "lm_studio", "vertex_ai"}
@@ -1200,6 +1697,7 @@ class _AssistantMessagePayload(TypedDict):
   tool_calls: NotRequired[list[_OutboundToolCall] | None]
   reasoning_content: NotRequired[str | None]
   thinking_blocks: NotRequired[list[_ThinkingBlock] | None]
+  reasoning_details: NotRequired[list[dict[str, Any]] | None]
 
 
 class _GemmaToolMessagePayload(TypedDict):
@@ -1214,6 +1712,7 @@ def _assistant_message(
     tool_calls: list[_OutboundToolCall] | None = None,
     reasoning_content: str | None = None,
     thinking_blocks: list[_ThinkingBlock] | None = None,
+    reasoning_details: list[dict[str, Any]] | None = None,
 ) -> Message:
   """Build an assistant payload including LiteLLM provider extensions."""
   payload = _AssistantMessagePayload(
@@ -1224,6 +1723,8 @@ def _assistant_message(
   )
   if thinking_blocks is not None:
     payload["thinking_blocks"] = thinking_blocks
+  if reasoning_details is not None:
+    payload["reasoning_details"] = reasoning_details
   # LiteLLM's Message union omits fields accepted by provider adapters.
   return cast(Message, payload)
 
@@ -1809,9 +2310,12 @@ async def _content_to_message_param(
         is_proxied=is_proxied,
         custom_llm_provider=custom_llm_provider,
     )
-    follow_up_messages = (
-        follow_up if isinstance(follow_up, list) else [follow_up]
-    )
+    if follow_up is None:
+      follow_up_messages = []
+    elif isinstance(follow_up, list):
+      follow_up_messages = follow_up
+    else:
+      follow_up_messages = [follow_up]
     return tool_messages + follow_up_messages
 
   # Handle user or assistant messages
@@ -1856,7 +2360,15 @@ async def _content_to_message_param(
         # while the OpenAI-compatible Gemini endpoint path expects the
         # extra_content.google.thought_signature payload to survive.
         # See https://ai.google.dev/gemini-api/docs/thought-signatures.
-        if part.thought_signature:
+        if _decode_reasoning_details_envelope(part.thought_signature):
+          reasoning_parts.append(
+              types.Part(
+                  text=part.text if part.thought else None,
+                  thought=True,
+                  thought_signature=part.thought_signature,
+              )
+          )
+        elif part.thought_signature:
           sig: str | bytes = part.thought_signature
           if isinstance(sig, bytes):
             sig = base64.b64encode(sig).decode("utf-8")
@@ -1900,11 +2412,30 @@ async def _content_to_message_param(
     # text-only chunks followed by a signature-only chunk at block_stop.
     # Aggregate them back into one thinking block for outbound.
     aggregated_parts: list[types.Part] | None = None
-    if model and _is_anthropic_model(model) and reasoning_parts:
+    # An OpenRouter route reaches the same Claude model under either name
+    # (`openrouter/anthropic/...`, or `anthropic/...` with
+    # `custom_llm_provider="openrouter"`), and it takes the reasoning as the
+    # reasoning_details array, never as thinking blocks. The route is checked
+    # before the model name in both Anthropic branches below.
+    openrouter_route = _is_openrouter_route(model, custom_llm_provider)
+    if (
+        not openrouter_route
+        and model
+        and _is_anthropic_model(model)
+        and reasoning_parts
+    ):
       aggregated_parts = _aggregate_streaming_thought_parts(reasoning_parts)
       thinking_blocks: list[_ThinkingBlock] = []
       for part in aggregated_parts:
-        if part.text is not None and part.thought_signature:
+        # A reasoning_details envelope riding on the thought_signature belongs
+        # to an OpenRouter turn; it must not leak into an Anthropic thinking
+        # signature when a session switches providers. Empty-text signed blocks
+        # are kept (main); only the envelope check is ours.
+        if (
+            part.text is not None
+            and part.thought_signature
+            and not _decode_reasoning_details_envelope(part.thought_signature)
+        ):
           signature: str | bytes = part.thought_signature
           if isinstance(signature, bytes):
             signature = base64.b64encode(signature).decode("utf-8")
@@ -1929,14 +2460,33 @@ async def _content_to_message_param(
     # turn. Signatures are required by the Anthropic API for thinking blocks in
     # multi-turn conversations. On multi-model platforms (bedrock, vertex_ai)
     # this must only apply to actual Claude models, not Gemini/Llama/etc.
-    if reasoning_parts and _is_anthropic_route(provider, model):
+    if (
+        not openrouter_route
+        and reasoning_parts
+        and _is_anthropic_route(provider, model)
+    ):
       if aggregated_parts is None:
         aggregated_parts = _aggregate_streaming_thought_parts(reasoning_parts)
       content_list: list[_AssistantContentObject] = []
       for part in aggregated_parts:
-        if part.text is not None and (part.text or part.thought_signature):
+        # A reasoning_details envelope riding on the thought_signature
+        # belongs to an OpenRouter turn: it must not leak into the Anthropic
+        # thinking-block signature when a session switches providers, and a
+        # textless carrier that held nothing but the envelope is not
+        # Anthropic thinking at all, so nothing is sent for it.
+        if part.text is not None and (
+            part.text
+            or (
+                part.thought_signature
+                and not _decode_reasoning_details_envelope(
+                    part.thought_signature
+                )
+            )
+        ):
           block = _ThinkingBlock(type="thinking", thinking=part.text)
-          if part.thought_signature:
+          if part.thought_signature and not _decode_reasoning_details_envelope(
+              part.thought_signature
+          ):
             block_sig: str | bytes = part.thought_signature
             if isinstance(block_sig, bytes):
               block_sig = base64.b64encode(block_sig).decode("utf-8")
@@ -1946,12 +2496,55 @@ async def _content_to_message_param(
         content_list.extend(final_content)
       elif final_content:
         content_list.append(_TextContentObject(type="text", text=final_content))
+      # Dropping another provider's envelope can leave a whole turn empty.
+      # Such a turn carried nothing before envelopes existed either, so keep
+      # it out of the request instead of sending an empty assistant message.
+      # Only the envelope check is ours; other empty turns are sent as before.
+      if (
+          not content_list
+          and not tool_calls
+          and any(
+              _decode_reasoning_details_envelope(part.thought_signature)
+              for part in aggregated_parts
+          )
+      ):
+        return None
       return _assistant_message(
           content=content_list or None,
           tool_calls=tool_calls or None,
       )
 
+    # OpenRouter-style providers require the opaque reasoning_details array to
+    # be replayed unchanged on the assistant message; the docs say the blocks
+    # must match the outputs the model produced during the original request, so
+    # the stored envelope replaces the plain reasoning_content string. LiteLLM's
+    # OpenRouter adapter forwards the field to the provider as-is. Other
+    # providers reject the field, so it is only sent while the request still
+    # targets the same OpenRouter model; otherwise the plain reasoning text is
+    # replayed instead.
+    reasoning_details = _extract_replayable_reasoning_details(
+        reasoning_parts, model, custom_llm_provider
+    )
+    if reasoning_details is not None:
+      return _assistant_message(
+          content=final_content,
+          tool_calls=tool_calls or None,
+          reasoning_details=reasoning_details,
+      )
+
     reasoning_content = _merge_reasoning_texts(reasoning_parts)
+    if (
+        not final_content
+        and not tool_calls
+        and not reasoning_content
+        and any(
+            _decode_reasoning_details_envelope(part.thought_signature)
+            for part in reasoning_parts
+        )
+    ):
+      # Only an ineligible envelope was carried on this turn. Without the
+      # envelope there is no assistant message to send.
+      return None
     return _assistant_message(
         content=final_content,
         tool_calls=tool_calls or None,
@@ -3514,6 +4107,7 @@ def _model_response_to_chunk(
     *,
     parse_inline_tool_calls: bool = True,
     allow_bare_json: bool = True,
+    request_model: str | None = None,
 ) -> Generator[
     tuple[
         TextChunk | FunctionChunk | UsageMetadataChunk | ReasoningChunk | None,
@@ -3529,6 +4123,8 @@ def _model_response_to_chunk(
 
   Args:
     response: The response from the model.
+  request_model: The model string the request was sent under, stored beside
+    the reported model when an alias resolved to another name.
 
   Yields:
     A tuple of text or function or usage metadata chunk and finish reason.
@@ -3545,6 +4141,7 @@ def _model_response_to_chunk(
         or message.get("reasoning_content")
         or message.get("reasoning")
         or message.get("thinking_blocks")
+        or _extract_reasoning_details(message)
     )
 
   if isinstance(response, ModelResponseStream):
@@ -3589,6 +4186,17 @@ def _model_response_to_chunk(
       reasoning_value = _extract_reasoning_value(message)
       if reasoning_value:
         reasoning_parts = _convert_reasoning_value_to_parts(reasoning_value)
+      # Some transports forward reasoning_details on stream deltas. Hold
+      # this delta's entries with its thought parts; the stream consumer
+      # folds the delivered entries before attaching the final envelope.
+      reasoning_details = _extract_reasoning_details(message)
+      if reasoning_details:
+        reasoning_parts = _attach_reasoning_details_envelope(
+            reasoning_parts,
+            reasoning_details,
+            model=getattr(response, "model", None),
+            request_model=request_model,
+        )
 
     if reasoning_parts:
       yield ReasoningChunk(parts=reasoning_parts), finish_reason
@@ -3682,11 +4290,15 @@ def _extract_grounding_metadata(
 
 def _model_response_to_generate_content_response(
     response: ModelResponse,
+    *,
+    request_model: str | None = None,
 ) -> LlmResponse:
   """Converts a litellm response to LlmResponse. Also adds usage metadata.
 
   Args:
     response: The model response.
+    request_model: The model string the request was sent under, stored beside
+      the reported model when an alias resolved to another name.
 
   Returns:
     The LlmResponse.
@@ -3715,6 +4327,7 @@ def _model_response_to_generate_content_response(
         message,
         model_version=response.model,
         thought_parts=thought_parts or None,
+        request_model=request_model,
     )
   else:
     # Create empty LlmResponse when message is None or empty
@@ -3756,6 +4369,7 @@ def _message_to_generate_content_response(
     is_partial: bool = False,
     model_version: str | None = None,
     thought_parts: list[types.Part] | None = None,
+    request_model: str | None = None,
 ) -> LlmResponse:
   """Converts a litellm message to LlmResponse.
 
@@ -3763,6 +4377,8 @@ def _message_to_generate_content_response(
     message: The message to convert.
     is_partial: Whether the message is partial.
     model_version: The model version used to generate the response.
+    request_model: The model string the request was sent under, stored beside
+      `model_version` when an alias resolved to another name.
 
   Returns:
     The LlmResponse. A tool call whose arguments are not a valid JSON object is
@@ -3774,6 +4390,14 @@ def _message_to_generate_content_response(
   if not thought_parts:
     thought_parts = _convert_reasoning_value_to_parts(
         _extract_reasoning_value(message)
+    )
+  reasoning_details = _extract_reasoning_details(message)
+  if reasoning_details:
+    thought_parts = _attach_reasoning_details_envelope(
+        thought_parts,
+        reasoning_details,
+        model=model_version,
+        request_model=request_model,
     )
   if thought_parts:
     parts.extend(thought_parts)
@@ -4852,13 +5476,23 @@ class LiteLlm(BaseLlm):
     """
     _ensure_litellm_imported()
 
+    effective_model = llm_request.model or self.model
+    custom_llm_provider = self._additional_args.get("custom_llm_provider")
+    contents = drop_reasoning_details_carrier_turns(
+        llm_request.contents,
+        keep_for_replay=lambda turn: bool(
+            _extract_replayable_reasoning_details(
+                turn.parts or [], effective_model, custom_llm_provider
+            )
+        ),
+    )
+    if contents is not llm_request.contents:
+      llm_request = llm_request.model_copy(update={"contents": contents})
     self._maybe_append_user_content(llm_request)
     _append_fallback_user_content_if_missing(llm_request)
     if logger.isEnabledFor(logging.DEBUG):
       logger.debug(_build_request_log(llm_request))
 
-    effective_model = llm_request.model or self.model
-    custom_llm_provider = self._additional_args.get("custom_llm_provider")
     constructor_max_tokens = self._additional_args.get("max_completion_tokens")
     if constructor_max_tokens is None:
       constructor_max_tokens = self._additional_args.get("max_tokens")
@@ -4988,6 +5622,9 @@ class LiteLlm(BaseLlm):
       text_tracker = _StreamTextTracker()
       saw_structured_tool_calls = False
       reasoning_parts: list[types.Part] = []
+      # reasoning_details arrays delivered inside the deltas, folded as they
+      # arrive so the final response carries each entry once.
+      folded_details_state = _StreamedReasoningDetails()
       # Track function calls by index
       function_calls: dict[int, dict[str, Any]] = (
           {}
@@ -5010,9 +5647,9 @@ class LiteLlm(BaseLlm):
       def _finalized_thought_parts(
           *, has_tool_calls: bool
       ) -> list[types.Part] | None:
-        if not reasoning_parts:
-          return None
         thought_parts = _aggregate_streaming_thought_parts(reasoning_parts)
+        if not thought_parts:
+          return None
         if include_thoughts is False:
           # Anthropic rejects a tool_use turn replayed without its signed
           # thinking, so only tool-call turns keep it.
@@ -5234,6 +5871,7 @@ class LiteLlm(BaseLlm):
             part,
             parse_inline_tool_calls=parse_inline_tool_calls,
             allow_bare_json=allow_bare_json,
+            request_model=effective_model,
         ):
           if finish_reason:
             last_finish_reason = finish_reason
@@ -5337,11 +5975,14 @@ class LiteLlm(BaseLlm):
             )
           elif isinstance(chunk, ReasoningChunk):
             if chunk.parts:
-              reasoning_parts.extend(chunk.parts)
-              if include_thoughts is not False:
+              new_reasoning_parts = _take_streamed_reasoning_parts(
+                  list(chunk.parts), folded_details_state
+              )
+              reasoning_parts.extend(new_reasoning_parts)
+              if include_thoughts is not False and new_reasoning_parts:
                 yield LlmResponse(
                     content=types.Content(
-                        role="model", parts=list(chunk.parts)
+                        role="model", parts=list(new_reasoning_parts)
                     ),
                     partial=True,
                     model_version=part.model,
@@ -5412,6 +6053,8 @@ class LiteLlm(BaseLlm):
           )
           _reset_stream_buffers()
 
+      folded_details = folded_details_state.entries()
+
       # The in-loop finalizers only fire on the reasons known to end a stream,
       # so any other terminal reason ("content_filter" above all) reaches the
       # end of the stream with the buffers still full. Finalize with the reason
@@ -5442,7 +6085,15 @@ class LiteLlm(BaseLlm):
           )
         _reset_stream_buffers()
 
-      if (text_parts or reasoning_parts) and not aggregated_llm_response:
+      if (
+          text_parts
+          or reasoning_parts
+          or (
+              folded_details
+              and include_thoughts is not False
+              and not aggregated_llm_response_with_tool_call
+          )
+      ) and not aggregated_llm_response:
         aggregated_llm_response = _finalize_text_response(
             model_version=resolved_model_version,
             finish_reason=(
@@ -5464,6 +6115,28 @@ class LiteLlm(BaseLlm):
             model_version=resolved_model_version,
             finish_reason=last_finish_reason or "stop",
         )
+
+      # Reasoning details belong to the whole provider response. In particular,
+      # a transport can still deliver a signature after we have finalized the
+      # tool-call arguments. Attach the array once, just before emission.
+      if folded_details:
+        tool_response = aggregated_llm_response_with_tool_call
+        if tool_response and tool_response.get_function_calls():
+          target = tool_response
+        elif include_thoughts is not False:
+          target = aggregated_llm_response
+        else:
+          target = None
+        if target is not None and target.content is not None:
+          target.content.parts = [
+              *_attach_reasoning_details_envelope(
+                  [],
+                  folded_details,
+                  model=folded_details_state.model,
+                  request_model=folded_details_state.request_model,
+              ),
+              *(target.content.parts or []),
+          ]
 
       # waiting until streaming ends to yield the llm_response as litellm tends
       # to send chunk that contains usage_metadata after the chunk with
@@ -5495,7 +6168,9 @@ class LiteLlm(BaseLlm):
 
     else:
       response = await self.llm_client.acompletion(**completion_args)
-      llm_response = _model_response_to_generate_content_response(response)
+      llm_response = _model_response_to_generate_content_response(
+          response, request_model=effective_model
+      )
       if (
           include_thoughts is False
           and llm_response.content
@@ -5505,7 +6180,13 @@ class LiteLlm(BaseLlm):
             p.function_call for p in llm_response.content.parts
         )
         llm_response.content.parts = [
-            p
+            (
+                p.model_copy(update={"text": None})
+                if p.thought
+                and has_tool_calls
+                and _decode_reasoning_details_envelope(p.thought_signature)
+                else p
+            )
             for p in llm_response.content.parts
             if not p.thought or (has_tool_calls and p.thought_signature)
         ]

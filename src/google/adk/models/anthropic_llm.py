@@ -59,6 +59,8 @@ from ..utils._dependency import missing_extra
 from ..utils._google_client_headers import get_tracking_headers
 from ..utils._schema_utils import lowercase_schema_types
 from ..utils._schema_utils import schema_to_json_schema
+from ._reasoning_details_envelope import is_reasoning_details_envelope
+from ._reasoning_details_envelope import without_reasoning_details_envelope
 from .base_llm import BaseLlm
 from .interactions_utils import extract_system_instruction
 from .llm_request import _is_transient_user_content
@@ -703,7 +705,11 @@ def _part_to_message_block(
 ) -> _MessageBlockParam:
   if part.thought and part.text is not None:
     signature = ""
-    if part.thought_signature:
+    # A reasoning_details envelope is another provider's state kept in the
+    # signature slot, not a Claude signature; send the thinking unsigned.
+    if part.thought_signature and not is_reasoning_details_envelope(
+        part.thought_signature
+    ):
       signature = part.thought_signature.decode("utf-8")
     return anthropic_types.ThinkingBlockParam(
         type="thinking",
@@ -920,6 +926,36 @@ def _content_to_message_param(
     if _is_content_free_signature(part):
       logger.warning("Dropping a thought signature from another model.")
       continue
+
+    # One Part can carry reasoning text and a function call together. Convert
+    # both when its signature is an envelope: the text/thinking conversion
+    # alone would otherwise silently drop the call.
+    if (
+        part.text
+        and part.function_call
+        and is_reasoning_details_envelope(part.thought_signature)
+    ):
+      message_block.append(
+          _part_to_message_block(
+              part.model_copy(
+                  update={"function_call": None, "thought_signature": None}
+              ),
+              sanitizer,
+              downloads,
+          )
+      )
+      part = part.model_copy(
+          update={"thought_signature": None, "thought": None, "text": None}
+      )
+
+    # The reasoning_details of an OpenRouter turn ride on a textless thought
+    # part (see lite_llm). It is not Claude state, so nothing is sent for it.
+    if not part.text and is_reasoning_details_envelope(part.thought_signature):
+      cleared = without_reasoning_details_envelope(part)
+      if cleared is None:
+        logger.warning("Dropping a thought signature from another model.")
+        continue
+      part = cleared
 
     # Anthropic rejects empty text blocks; skip them rather than failing the
     # whole request with NotImplementedError.

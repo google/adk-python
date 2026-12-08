@@ -1278,6 +1278,117 @@ def test_construct_payload_with_refusal(
   assert messages == [expected_message]
 
 
+def test_construct_payload_leaves_out_a_carrier_only_turn() -> None:
+  """A turn holding only an OpenRouter reasoning carrier sends no message.
+
+  `LiteLlm` adds the textless carrier when the reasoning had no text. Built
+  into a message it would be an assistant entry with neither content nor
+  tool calls, which the endpoint rejects. A carrier next to real content
+  stays in a message that carries that content.
+  """
+  envelope = (
+      b'{"adk_reasoning_details":'
+      b'[{"type":"reasoning.encrypted","data":"YWJj"}]}'
+  )
+  carrier = types.Part(text='', thought=True, thought_signature=envelope)
+  req = LlmRequest(
+      model='apigee/openai/gpt-4o',
+      contents=[
+          types.Content(
+              role='user', parts=[types.Part(text='What is the weather?')]
+          ),
+          types.Content(role='model', parts=[carrier]),
+          types.Content(
+              role='model', parts=[carrier, types.Part(text='Sunny.')]
+          ),
+          types.Content(role='model', parts=[carrier, carrier]),
+      ],
+  )
+  client = CompletionsHTTPClient(base_url='http://test')
+
+  payload = client._construct_payload(req, stream=False)
+
+  assert payload['messages'] == [
+      {'role': 'user', 'content': 'What is the weather?'},
+      {'role': 'assistant', 'content': 'Sunny.'},
+  ]
+
+
+async def test_carrier_after_user_does_not_add_a_chat_completion_prompt():
+  envelope = b'{"adk_reasoning_details":[{"type":"reasoning.encrypted"}]}'
+  user = Content(role='user', parts=[Part(text='Hello')])
+  carrier = Content(
+      role='model', parts=[Part(thought=True, thought_signature=envelope)]
+  )
+  model = 'apigee/openai/gpt-4o'
+  request = LlmRequest(model=model, contents=[user, carrier])
+  llm = ApigeeLlm(model=model, proxy_url=PROXY_URL)
+  with mock.patch.object(
+      CompletionsHTTPClient, '_httpx_post_with_retry', new_callable=AsyncMock
+  ) as post:
+    post.return_value.json = mock.Mock(
+        return_value={
+            'choices': [{'message': {'content': 'Hi'}, 'finish_reason': 'stop'}]
+        }
+    )
+    _ = [response async for response in llm.generate_content_async(request)]
+
+  assert post.await_args is not None
+  assert post.await_args.args[1]['messages'] == [
+      {'role': 'user', 'content': 'Hello'}
+  ]
+  assert request.contents == [user, carrier]
+
+
+def test_construct_payload_keeps_a_tool_call_beside_an_envelope() -> None:
+  """The tool call is kept, but the foreign envelope is not sent as a signature."""
+  envelope = (
+      b'{"adk_reasoning_details":'
+      b'[{"type":"reasoning.encrypted","data":"YWJj"}]}'
+  )
+  tool_call = types.Part(
+      text='',
+      thought=True,
+      thought_signature=envelope,
+      function_call=types.FunctionCall(
+          id='call-1', name='get_weather', args={'city': 'Tokyo'}
+      ),
+  )
+  signed_tool_call = types.Part(
+      text='',
+      thought=True,
+      thought_signature=b'gemini-signature',
+      function_call=types.FunctionCall(
+          id='call-2', name='get_time', args={'zone': 'UTC'}
+      ),
+  )
+  req = LlmRequest(
+      model='apigee/openai/gpt-4o',
+      contents=[
+          types.Content(
+              role='user', parts=[types.Part(text='What is the weather?')]
+          ),
+          types.Content(role='model', parts=[tool_call]),
+          types.Content(role='model', parts=[signed_tool_call]),
+      ],
+  )
+  client = CompletionsHTTPClient(base_url='http://test')
+
+  payload = client._construct_payload(req, stream=False)
+
+  calls = payload['messages'][1]['tool_calls']
+  assert len(calls) == 1
+  assert calls[0]['function'] == {
+      'name': 'get_weather',
+      'arguments': '{"city": "Tokyo"}',
+  }
+  assert 'extra_content' not in calls[0]
+  signed_calls = payload['messages'][2]['tool_calls']
+  assert signed_calls[0]['extra_content'] == {
+      'google': {'thought_signature': 'Z2VtaW5pLXNpZ25hdHVyZQ=='}
+  }
+
+
 def test_construct_payload_rejects_non_genai_tools() -> None:
   def unsupported_tool() -> None:
     pass

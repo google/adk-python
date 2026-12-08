@@ -14,6 +14,7 @@
 
 import base64
 import contextlib
+import copy
 import json
 import logging
 import os
@@ -36,8 +37,13 @@ from google.adk.models.lite_llm import _build_function_declaration_log
 from google.adk.models.lite_llm import _build_tool_call_from_json_dict
 from google.adk.models.lite_llm import _content_to_message_param
 from google.adk.models.lite_llm import _convert_reasoning_value_to_parts
+from google.adk.models.lite_llm import _decode_reasoning_details_envelope
+from google.adk.models.lite_llm import _decode_reasoning_envelope_model
+from google.adk.models.lite_llm import _decode_reasoning_envelope_request_model
+from google.adk.models.lite_llm import _encode_reasoning_details_envelope
 from google.adk.models.lite_llm import _extract_gemini_model_from_litellm
 from google.adk.models.lite_llm import _extract_json_from_deepseek_args
+from google.adk.models.lite_llm import _extract_reasoning_details
 from google.adk.models.lite_llm import _extract_reasoning_value
 from google.adk.models.lite_llm import _extract_thought_signature_from_tool_call
 from google.adk.models.lite_llm import _FILE_ID_REQUIRED_PROVIDERS
@@ -66,7 +72,10 @@ from google.adk.models.lite_llm import _redact_file_uri_for_log
 from google.adk.models.lite_llm import _redirect_litellm_loggers_to_stdout
 from google.adk.models.lite_llm import _safe_json_serialize
 from google.adk.models.lite_llm import _schema_to_dict
+from google.adk.models.lite_llm import _should_replay_reasoning_details
 from google.adk.models.lite_llm import _split_message_content_and_tool_calls
+from google.adk.models.lite_llm import _StreamedReasoningDetails
+from google.adk.models.lite_llm import _take_streamed_reasoning_parts
 from google.adk.models.lite_llm import _THOUGHT_SIGNATURE_SEPARATOR
 from google.adk.models.lite_llm import _to_litellm_response_format
 from google.adk.models.lite_llm import _to_litellm_role
@@ -14653,6 +14662,1788 @@ class TestParseToolCallArguments:
     with caplog.at_level(logging.WARNING, logger="google_adk"):
       _parse_tool_call_arguments('{"a": 1}', function_name="test_fn")
     assert "Repaired" not in caplog.text
+
+
+_OPENROUTER_REASONING_DETAILS = [
+    {
+        "type": "reasoning.text",
+        "text": "Let me think about this step by step.",
+        "signature": "sig-abc123",
+        "id": "reasoning-text-1",
+        "format": "anthropic-claude-v1",
+        "index": 0,
+    },
+    {
+        "type": "reasoning.encrypted",
+        "data": "RW5jcnlwdGVkUmVhc29uaW5nPT0=",
+        "id": "reasoning-encrypted-1",
+        "format": "openai-gpt-oss-v1",
+        "index": 1,
+    },
+    {
+        "type": "reasoning.summary",
+        "summary": "Weighed the two options.",
+        "id": "reasoning-summary-1",
+        "format": "openai-gpt-oss-v1",
+        "index": 2,
+    },
+]
+
+
+def _details_envelope(details, model=None):
+  payload = {"adk_reasoning_details": details}
+  if model:
+    payload["adk_reasoning_model"] = model
+  return json.dumps(payload, separators=(",", ":")).encode("utf-8")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("include_thoughts", [False, True])
+async def test_non_streaming_envelope_respects_include_thoughts(
+    include_thoughts,
+):
+  details = [_OPENROUTER_REASONING_DETAILS[1]]
+  response = ModelResponse(
+      model="openai/gpt-5",
+      choices=[
+          Choices(
+              finish_reason="tool_calls",
+              message={
+                  "role": "assistant",
+                  "reasoning_content": "Private reasoning",
+                  "provider_specific_fields": {"reasoning_details": details},
+                  "tool_calls": [{
+                      "type": "function",
+                      "id": "call_1",
+                      "function": {"name": "get_weather", "arguments": "{}"},
+                  }],
+              },
+          )
+      ],
+  )
+  client = MockLLMClient(AsyncMock(return_value=response), Mock())
+  model = LiteLlm(model="openrouter/openai/gpt-5", llm_client=client)
+  request = LlmRequest(
+      contents=[types.UserContent("hello")],
+      config=types.GenerateContentConfig(
+          thinking_config=types.ThinkingConfig(
+              include_thoughts=include_thoughts
+          )
+      ),
+  )
+  (result,) = [item async for item in model.generate_content_async(request)]
+  thoughts = [p for p in result.content.parts if p.thought]
+  assert len(thoughts) == 1
+  assert thoughts[0].text == ("Private reasoning" if include_thoughts else None)
+  assert (
+      _decode_reasoning_details_envelope(thoughts[0].thought_signature)
+      == details
+  )
+  assert result.get_function_calls()[0].id == "call_1"
+
+
+@pytest.mark.parametrize(
+    ("request_model", "envelope_request_model", "expected"),
+    [
+        # The alias resolves to another name on the wire: the recorded alias
+        # keeps the replay on the same configured route.
+        (
+            "openrouter/anthropic/claude-sonnet-4",
+            "openrouter/anthropic/claude-sonnet-4",
+            True,
+        ),
+        # Routing prefixes and case do not change the configured route.
+        (
+            "litellm_proxy/openrouter/Anthropic/Claude-Sonnet-4",
+            "openrouter/anthropic/claude-sonnet-4",
+            True,
+        ),
+        # The resolved name itself is the same model.
+        (
+            "openrouter/anthropic/claude-sonnet-4-20250514",
+            "openrouter/anthropic/claude-sonnet-4",
+            True,
+        ),
+        # A different alias is never replayed.
+        (
+            "openrouter/anthropic/claude-opus-4",
+            "openrouter/anthropic/claude-sonnet-4",
+            False,
+        ),
+        # Envelopes recorded before the alias was stored keep the exact
+        # comparison against the resolved model.
+        (
+            "openrouter/anthropic/claude-sonnet-4",
+            None,
+            False,
+        ),
+    ],
+)
+def test_should_replay_reasoning_details_for_recorded_alias(
+    request_model, envelope_request_model, expected
+):
+  assert (
+      _should_replay_reasoning_details(
+          request_model,
+          "anthropic/claude-sonnet-4-20250514",
+          envelope_request_model=envelope_request_model,
+      )
+      is expected
+  )
+
+
+def test_should_replay_reasoning_details_alias_stays_on_openrouter_route():
+  # A recorded alias does not open another provider's route.
+  assert not _should_replay_reasoning_details(
+      "anthropic/claude-sonnet-4",
+      "anthropic/claude-sonnet-4-20250514",
+      custom_llm_provider="anthropic",
+      envelope_request_model="anthropic/claude-sonnet-4",
+  )
+
+
+def test_encode_reasoning_details_envelope_stores_the_alias_only():
+  details = [{"type": "reasoning.text", "text": "Thinking", "index": 0}]
+  # An exact name needs no extra record.
+  exact = json.loads(
+      _encode_reasoning_details_envelope(
+          details, model="openai/gpt-5", request_model="openrouter/openai/gpt-5"
+      )
+  )
+  assert exact == {
+      "adk_reasoning_details": details,
+      "adk_reasoning_model": "openai/gpt-5",
+  }
+  # An alias records both names.
+  alias = json.loads(
+      _encode_reasoning_details_envelope(
+          details,
+          model="anthropic/claude-sonnet-4-20250514",
+          request_model="openrouter/anthropic/claude-sonnet-4",
+      )
+  )
+  assert alias == {
+      "adk_reasoning_details": details,
+      "adk_reasoning_model": "anthropic/claude-sonnet-4-20250514",
+      "adk_reasoning_request_model": "openrouter/anthropic/claude-sonnet-4",
+  }
+  assert (
+      _decode_reasoning_envelope_request_model(
+          json.dumps(alias).encode("utf-8")
+      )
+      == "openrouter/anthropic/claude-sonnet-4"
+  )
+  # A signature and an envelope without the record decode to None.
+  assert _decode_reasoning_envelope_request_model(b"gemini-signature") is None
+  assert (
+      _decode_reasoning_envelope_request_model(_details_envelope(details))
+      is None
+  )
+
+
+def _alias_tool_response():
+  return ModelResponse(
+      # OpenRouter reports the model the alias resolved to, not the alias.
+      model="anthropic/claude-sonnet-4-20250514",
+      id="resp-1",
+      choices=[
+          Choices(
+              finish_reason="tool_calls",
+              message={
+                  "role": "assistant",
+                  "content": None,
+                  "provider_specific_fields": {
+                      "reasoning_details": [_OPENROUTER_REASONING_DETAILS[0]]
+                  },
+                  "tool_calls": [{
+                      "type": "function",
+                      "id": "call_1",
+                      "function": {
+                          "name": "get_weather",
+                          "arguments": '{"city": "Zurich"}',
+                      },
+                  }],
+              },
+          )
+      ],
+  )
+
+
+def _follow_up_with(llm_response, model_name):
+  function_call_part = next(
+      p for p in llm_response.content.parts if p.function_call
+  )
+  return LlmRequest(
+      model=model_name,
+      contents=[
+          *LLM_REQUEST_WITH_FUNCTION_DECLARATION.contents,
+          llm_response.content,
+          types.Content(
+              role="user",
+              parts=[
+                  types.Part(
+                      function_response=types.FunctionResponse(
+                          id=function_call_part.function_call.id,
+                          name=function_call_part.function_call.name,
+                          response={"result": "sunny"},
+                      )
+                  )
+              ],
+          ),
+      ],
+      config=LLM_REQUEST_WITH_FUNCTION_DECLARATION.config,
+  )
+
+
+def _assistant_turns(acompletion):
+  return [
+      m
+      for m in acompletion.await_args_list[-1].kwargs["messages"]
+      if m.get("role") == "assistant"
+  ]
+
+
+_ALIAS = "openrouter/anthropic/claude-sonnet-4"
+
+
+@pytest.mark.asyncio
+async def test_generate_content_async_replays_reasoning_details_for_alias():
+  acompletion = AsyncMock(
+      side_effect=[
+          _alias_tool_response(),
+          ModelResponse(
+              id="resp-2",
+              model="anthropic/claude-sonnet-4-20250514",
+              choices=[
+                  Choices(
+                      finish_reason="stop",
+                      message={"role": "assistant", "content": "It is sunny."},
+                  )
+              ],
+          ),
+      ]
+  )
+  model = LiteLlm(model=_ALIAS, llm_client=MockLLMClient(acompletion, Mock()))
+
+  first_llm_response = None
+  async for response in model.generate_content_async(
+      LLM_REQUEST_WITH_FUNCTION_DECLARATION
+  ):
+    first_llm_response = response
+
+  carrier = next(
+      p
+      for p in first_llm_response.content.parts
+      if _decode_reasoning_details_envelope(p.thought_signature)
+  )
+  assert json.loads(carrier.thought_signature)["adk_reasoning_model"] == (
+      "anthropic/claude-sonnet-4-20250514"
+  )
+  assert (
+      json.loads(carrier.thought_signature)["adk_reasoning_request_model"]
+      == _ALIAS
+  )
+
+  async for _ in model.generate_content_async(
+      _follow_up_with(first_llm_response, _ALIAS)
+  ):
+    pass
+
+  assert acompletion.await_count == 2
+  (assistant_message,) = _assistant_turns(acompletion)
+  assert assistant_message["reasoning_details"] == [
+      _OPENROUTER_REASONING_DETAILS[0]
+  ]
+
+
+@pytest.mark.asyncio
+async def test_generate_content_async_streams_reasoning_details_for_alias():
+  detail = _OPENROUTER_REASONING_DETAILS[0]
+  chunks = [
+      ModelResponseStream(
+          model="anthropic/claude-sonnet-4-20250514",
+          choices=[
+              Choices(
+                  delta={
+                      "role": "assistant",
+                      "provider_specific_fields": {
+                          "reasoning_details": [detail]
+                      },
+                  }
+              )
+          ],
+      ),
+      ModelResponseStream(
+          model="anthropic/claude-sonnet-4-20250514",
+          choices=[
+              Choices(
+                  finish_reason="tool_calls",
+                  delta={
+                      "tool_calls": [{
+                          "index": 0,
+                          "id": "call_1",
+                          "type": "function",
+                          "function": {
+                              "name": "get_weather",
+                              "arguments": '{"city": "Zurich"}',
+                          },
+                      }]
+                  },
+              )
+          ],
+      ),
+  ]
+  acompletion = AsyncMock(
+      side_effect=[
+          ModelResponse(
+              id="resp-2",
+              model="anthropic/claude-sonnet-4-20250514",
+              choices=[
+                  Choices(
+                      finish_reason="stop",
+                      message={"role": "assistant", "content": "It is sunny."},
+                  )
+              ],
+          ),
+      ]
+  )
+  client = MockLLMClient(acompletion, Mock(return_value=iter(chunks)))
+  model = LiteLlm(model=_ALIAS, llm_client=client)
+
+  last = None
+  async for response in model.generate_content_async(
+      LLM_REQUEST_WITH_FUNCTION_DECLARATION, stream=True
+  ):
+    last = response
+    assert last.get_function_calls()
+
+  carrier = next(
+      p
+      for p in last.content.parts
+      if _decode_reasoning_details_envelope(p.thought_signature)
+  )
+  assert json.loads(carrier.thought_signature)[
+      "adk_reasoning_request_model"
+  ] == (_ALIAS)
+
+  async for _ in model.generate_content_async(_follow_up_with(last, _ALIAS)):
+    pass
+
+  (assistant_message,) = _assistant_turns(acompletion)
+  assert assistant_message["reasoning_details"] == [detail]
+
+
+@pytest.mark.asyncio
+async def test_generate_content_async_skips_replay_for_another_alias():
+  acompletion = AsyncMock(
+      side_effect=[
+          _alias_tool_response(),
+          ModelResponse(
+              id="resp-2",
+              model="anthropic/claude-opus-4",
+              choices=[
+                  Choices(
+                      finish_reason="stop",
+                      message={"role": "assistant", "content": "It is sunny."},
+                  )
+              ],
+          ),
+      ]
+  )
+  model = LiteLlm(model=_ALIAS, llm_client=MockLLMClient(acompletion, Mock()))
+
+  first_llm_response = None
+  async for response in model.generate_content_async(
+      LLM_REQUEST_WITH_FUNCTION_DECLARATION
+  ):
+    first_llm_response = response
+
+  async for _ in model.generate_content_async(
+      _follow_up_with(first_llm_response, "openrouter/anthropic/claude-opus-4")
+  ):
+    pass
+
+  for assistant_message in _assistant_turns(acompletion):
+    assert "reasoning_details" not in assistant_message
+
+
+def test_extract_reasoning_details_from_provider_specific_fields():
+  message = {
+      "role": "assistant",
+      "content": "",
+      "provider_specific_fields": {
+          "reasoning_details": _OPENROUTER_REASONING_DETAILS
+      },
+  }
+
+  assert _extract_reasoning_details(message) == _OPENROUTER_REASONING_DETAILS
+
+
+def test_extract_reasoning_details_ignores_empty_or_invalid_lists():
+  assert _extract_reasoning_details(None) is None
+  assert _extract_reasoning_details({"role": "assistant"}) is None
+  assert (
+      _extract_reasoning_details(
+          {"provider_specific_fields": {"reasoning_details": []}}
+      )
+      is None
+  )
+  assert (
+      _extract_reasoning_details(
+          {"provider_specific_fields": {"reasoning_details": ["opaque"]}}
+      )
+      is None
+  )
+
+
+def test_message_to_generate_content_response_captures_reasoning_details():
+  message = {
+      "role": "assistant",
+      "content": "",
+      "reasoning_content": "Let me think about this step by step.",
+      "provider_specific_fields": {
+          "reasoning_details": _OPENROUTER_REASONING_DETAILS
+      },
+  }
+
+  response = _message_to_generate_content_response(message)
+
+  thought_parts = [p for p in response.content.parts if p.thought]
+  assert thought_parts
+  assert (
+      "".join(p.text for p in thought_parts if p.text)
+      == "Let me think about this step by step."
+  )
+  assert (
+      _decode_reasoning_details_envelope(thought_parts[-1].thought_signature)
+      == _OPENROUTER_REASONING_DETAILS
+  )
+
+
+def test_message_to_generate_content_response_reasoning_details_encrypted_only():
+  encrypted_only = [_OPENROUTER_REASONING_DETAILS[1]]
+  message = {
+      "role": "assistant",
+      "content": "",
+      "provider_specific_fields": {"reasoning_details": encrypted_only},
+  }
+
+  response = _message_to_generate_content_response(message)
+
+  thought_parts = [p for p in response.content.parts if p.thought]
+  assert len(thought_parts) == 1
+  carrier = thought_parts[0]
+  assert not carrier.text
+  assert _decode_reasoning_details_envelope(carrier.thought_signature) == (
+      encrypted_only
+  )
+
+
+def test_message_to_generate_content_response_without_details_unchanged():
+  message = {
+      "role": "assistant",
+      "content": "answer",
+      "reasoning_content": "internal reasoning",
+  }
+
+  response = _message_to_generate_content_response(message)
+
+  thought_parts = [p for p in response.content.parts if p.thought]
+  assert len(thought_parts) == 1
+  assert thought_parts[0].thought_signature is None
+  assert thought_parts[0].text == "internal reasoning"
+
+
+@pytest.mark.asyncio
+async def test_content_to_message_param_replays_reasoning_details():
+  thought = types.Part(
+      text="Let me think about this step by step.",
+      thought=True,
+      thought_signature=_details_envelope(_OPENROUTER_REASONING_DETAILS),
+  )
+  call = types.Part(
+      function_call=types.FunctionCall(
+          id="call_1", name="get_weather", args={"city": "Zurich"}
+      )
+  )
+  content = types.Content(role="model", parts=[thought, call])
+
+  message = await _content_to_message_param(
+      content, model="openrouter/openai/gpt-5"
+  )
+
+  assert message["reasoning_details"] == _OPENROUTER_REASONING_DETAILS
+  assert message["reasoning_content"] is None
+  assert message["tool_calls"][0]["id"] == "call_1"
+
+
+@pytest.mark.asyncio
+async def test_content_to_message_param_openrouter_claude_replays_reasoning_details():
+  # OpenRouter-routed Claude models must take the reasoning_details replay
+  # path, not the Anthropic thinking_blocks branches: the OpenRouter response
+  # carries the thinking as reasoning_details, never as thinking_blocks.
+  thought = types.Part(
+      text="Let me think about this step by step.",
+      thought=True,
+      thought_signature=_details_envelope(_OPENROUTER_REASONING_DETAILS),
+  )
+  content = types.Content(role="model", parts=[thought])
+
+  message = await _content_to_message_param(
+      content, model="openrouter/anthropic/claude-sonnet-4"
+  )
+
+  assert message["reasoning_details"] == _OPENROUTER_REASONING_DETAILS
+  assert "thinking_blocks" not in message
+
+
+@pytest.mark.asyncio
+async def test_content_to_message_param_reasoning_text_without_details_unchanged():
+  part = types.Part.from_text(text="internal reasoning")
+  part.thought = True
+  content = types.Content(role="assistant", parts=[part])
+
+  message = await _content_to_message_param(
+      content, model="openrouter/openai/gpt-5"
+  )
+
+  assert message["reasoning_content"] == "internal reasoning"
+  assert "reasoning_details" not in message
+
+
+@pytest.mark.asyncio
+async def test_content_to_message_param_does_not_decode_opaque_signature_as_details():
+  part = types.Part.from_text(text="internal reasoning")
+  part.thought = True
+  part.thought_signature = b"\x89not-a-json-gemini-signature"
+  content = types.Content(role="assistant", parts=[part])
+
+  message = await _content_to_message_param(
+      content, model="openrouter/openai/gpt-5"
+  )
+
+  assert "reasoning_details" not in message
+  assert message["reasoning_content"] == "internal reasoning"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "next_provider", [None, "openrouter", "litellm_proxy", "openai"]
+)
+async def test_generate_content_async_scopes_reasoning_details_next_turn(
+    next_provider,
+):
+  first_response = ModelResponse(
+      model="openrouter/openai/gpt-5",
+      id="resp-1",
+      choices=[
+          Choices(
+              finish_reason="tool_calls",
+              message={
+                  "role": "assistant",
+                  "content": None,
+                  "reasoning_content": "Let me think about this step by step.",
+                  "provider_specific_fields": {
+                      "reasoning_details": _OPENROUTER_REASONING_DETAILS
+                  },
+                  "tool_calls": [{
+                      "type": "function",
+                      "id": "call_1",
+                      "function": {
+                          "name": "get_weather",
+                          "arguments": '{"city": "Zurich"}',
+                      },
+                  }],
+              },
+          )
+      ],
+  )
+  second_response = ModelResponse(
+      id="resp-2",
+      choices=[
+          Choices(
+              finish_reason="stop",
+              message={"role": "assistant", "content": "It is sunny."},
+          )
+      ],
+  )
+  acompletion = AsyncMock(side_effect=[first_response, second_response])
+  client = MockLLMClient(acompletion, Mock())
+  model = LiteLlm(model="openrouter/openai/gpt-5", llm_client=client)
+
+  first_llm_response = None
+  async for response in model.generate_content_async(
+      LLM_REQUEST_WITH_FUNCTION_DECLARATION
+  ):
+    first_llm_response = response
+
+  function_call_part = next(
+      p for p in first_llm_response.content.parts if p.function_call
+  )
+  follow_up_request = LlmRequest(
+      contents=[
+          *LLM_REQUEST_WITH_FUNCTION_DECLARATION.contents,
+          first_llm_response.content,
+          types.Content(
+              role="user",
+              parts=[
+                  types.Part(
+                      function_response=types.FunctionResponse(
+                          id=function_call_part.function_call.id,
+                          name=function_call_part.function_call.name,
+                          response={"result": "sunny"},
+                      )
+                  )
+              ],
+          ),
+      ],
+      config=LLM_REQUEST_WITH_FUNCTION_DECLARATION.config,
+  )
+  next_model = LiteLlm(
+      model=model.model,
+      llm_client=client,
+      **({"custom_llm_provider": next_provider} if next_provider else {}),
+  )
+  async for _ in next_model.generate_content_async(follow_up_request):
+    pass
+
+  assert acompletion.await_count == 2
+  second_messages = acompletion.await_args_list[1].kwargs["messages"]
+  assistant_messages = [
+      m for m in second_messages if m.get("role") == "assistant"
+  ]
+  assert len(assistant_messages) == 1
+  assistant = assistant_messages[0]
+  if next_provider == "openai":
+    assert "reasoning_details" not in assistant
+    assert assistant["reasoning_content"] == (
+        "Let me think about this step by step."
+    )
+  else:
+    assert assistant["reasoning_details"] == _OPENROUTER_REASONING_DETAILS
+  assert assistant["tool_calls"][0]["id"] == "call_1"
+
+
+def test_message_to_generate_content_response_stores_producing_model():
+  message = {
+      "role": "assistant",
+      "content": "",
+      "reasoning_content": "Let me think about this step by step.",
+      "provider_specific_fields": {
+          "reasoning_details": _OPENROUTER_REASONING_DETAILS
+      },
+  }
+
+  response = _message_to_generate_content_response(
+      message, model_version="openrouter/openai/gpt-5"
+  )
+
+  thought_parts = [p for p in response.content.parts if p.thought]
+  assert (
+      _decode_reasoning_envelope_model(thought_parts[-1].thought_signature)
+      == "openrouter/openai/gpt-5"
+  )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("model", "custom_llm_provider"),
+    [
+        ("openai/gpt-5", None),
+        ("openrouter/openai/gpt-5", "openai"),
+        ("litellm_proxy/openrouter/openai/gpt-5", "openai"),
+    ],
+)
+async def test_content_to_message_param_skips_replay_for_other_provider(
+    model, custom_llm_provider
+):
+  # The envelope was produced on an OpenRouter route; other providers reject
+  # the reasoning_details field, so the plain reasoning text is sent instead.
+  thought = types.Part(
+      text="Let me think about this step by step.",
+      thought=True,
+      thought_signature=_details_envelope(
+          _OPENROUTER_REASONING_DETAILS, model="openrouter/openai/gpt-5"
+      ),
+  )
+  content = types.Content(role="model", parts=[thought])
+
+  message = await _content_to_message_param(
+      content, model=model, custom_llm_provider=custom_llm_provider
+  )
+
+  assert "reasoning_details" not in message
+  assert message["reasoning_content"] == "Let me think about this step by step."
+
+
+@pytest.mark.asyncio
+async def test_content_to_message_param_skips_replay_for_different_model():
+  thought = types.Part(
+      text="Let me think about this step by step.",
+      thought=True,
+      thought_signature=_details_envelope(
+          _OPENROUTER_REASONING_DETAILS, model="openrouter/openai/gpt-5"
+      ),
+  )
+  content = types.Content(role="model", parts=[thought])
+
+  message = await _content_to_message_param(
+      content, model="openrouter/anthropic/claude-sonnet-4"
+  )
+
+  assert "reasoning_details" not in message
+  assert message["reasoning_content"] == "Let me think about this step by step."
+
+
+@pytest.mark.asyncio
+async def test_content_to_message_param_replays_same_model_envelope():
+  thought = types.Part(
+      text="Let me think about this step by step.",
+      thought=True,
+      thought_signature=_details_envelope(
+          _OPENROUTER_REASONING_DETAILS, model="openrouter/openai/gpt-5"
+      ),
+  )
+  content = types.Content(role="model", parts=[thought])
+
+  message = await _content_to_message_param(
+      content, model="openrouter/openai/gpt-5"
+  )
+
+  assert message["reasoning_details"] == _OPENROUTER_REASONING_DETAILS
+  assert message["reasoning_content"] is None
+
+
+@pytest.mark.asyncio
+async def test_content_to_message_param_replays_envelope_model_without_prefix():
+  # LiteLLM response messages report the model without the routing prefix, so
+  # the comparison ignores a leading `openrouter/`.
+  thought = types.Part(
+      text="Let me think about this step by step.",
+      thought=True,
+      thought_signature=_details_envelope(
+          _OPENROUTER_REASONING_DETAILS, model="openai/gpt-5"
+      ),
+  )
+  content = types.Content(role="model", parts=[thought])
+
+  message = await _content_to_message_param(
+      content, model="openrouter/openai/gpt-5"
+  )
+
+  assert message["reasoning_details"] == _OPENROUTER_REASONING_DETAILS
+
+
+@pytest.mark.asyncio
+async def test_content_to_message_param_replays_with_custom_llm_provider():
+  thought = types.Part(
+      text="Let me think about this step by step.",
+      thought=True,
+      thought_signature=_details_envelope(
+          _OPENROUTER_REASONING_DETAILS, model="openai/gpt-5"
+      ),
+  )
+  content = types.Content(role="model", parts=[thought])
+
+  message = await _content_to_message_param(
+      content, model="openai/gpt-5", custom_llm_provider="openrouter"
+  )
+
+  assert message["reasoning_details"] == _OPENROUTER_REASONING_DETAILS
+
+
+@pytest.mark.asyncio
+async def test_content_to_message_param_no_envelope_leak_into_anthropic_signature():
+  # A session that produced reasoning_details on an OpenRouter-routed Claude
+  # model must not leak the envelope into the Anthropic thinking signature
+  # when it switches to the direct Anthropic route.
+  thought = types.Part(
+      text="Let me think about this step by step.",
+      thought=True,
+      thought_signature=_details_envelope(
+          _OPENROUTER_REASONING_DETAILS,
+          model="openrouter/anthropic/claude-sonnet-4",
+      ),
+  )
+  content = types.Content(role="model", parts=[thought])
+
+  message = await _content_to_message_param(
+      content, provider="anthropic", model="anthropic/claude-sonnet-4"
+  )
+
+  thinking_blocks = [
+      b for b in message["content"] if b.get("type") == "thinking"
+  ]
+  assert len(thinking_blocks) == 1
+  assert (
+      thinking_blocks[0]["thinking"] == "Let me think about this step by step."
+  )
+  assert "signature" not in thinking_blocks[0]
+
+
+@pytest.mark.asyncio
+async def test_content_to_message_param_drops_textless_envelope_carrier_on_anthropic_route():
+  # An encrypted-only OpenRouter turn leaves a textless carrier part. On the
+  # direct Anthropic route it is not Claude thinking, so nothing is sent for
+  # it; the turn's answer text still is.
+  carrier = types.Part(
+      text="",
+      thought=True,
+      thought_signature=_details_envelope(
+          _OPENROUTER_REASONING_DETAILS,
+          model="openrouter/anthropic/claude-sonnet-4",
+      ),
+  )
+  content = types.Content(
+      role="model",
+      parts=[carrier, types.Part.from_text(text="It is sunny.")],
+  )
+
+  message = await _content_to_message_param(
+      content, provider="anthropic", model="anthropic/claude-sonnet-4"
+  )
+
+  assert message["content"] == [{"type": "text", "text": "It is sunny."}]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("model", "provider", "replays"),
+    [
+        ("anthropic/claude-sonnet-4", "anthropic", False),
+        ("openai/gpt-5", "openai", False),
+        ("openrouter/anthropic/claude-sonnet-4", None, True),
+    ],
+)
+async def test_content_to_message_param_carrier_only_turn(
+    model, provider, replays
+):
+  # Encrypted-only reasoning can leave a turn with no answer text or tool
+  # calls. On another provider its envelope is dropped and the now-empty turn
+  # must be skipped; on its own OpenRouter route the envelope is the content
+  # that has to be replayed.
+  carrier = types.Part(
+      text="",
+      thought=True,
+      thought_signature=_details_envelope(
+          _OPENROUTER_REASONING_DETAILS,
+          model="openrouter/anthropic/claude-sonnet-4",
+      ),
+  )
+  content = types.Content(role="model", parts=[carrier])
+
+  message = await _content_to_message_param(
+      content, provider=provider, model=model
+  )
+
+  if replays:
+    assert message["reasoning_details"] == _OPENROUTER_REASONING_DETAILS
+    assert message["content"] is None
+  else:
+    assert message is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("model", ["openai/gpt-5", "openrouter/openai/gpt-5"])
+async def test_generate_content_async_carrier_controls_fallback_prompt(model):
+  details = [_OPENROUTER_REASONING_DETAILS[1]]
+  carrier = types.Content(
+      role="model",
+      parts=[
+          types.Part(
+              thought=True,
+              thought_signature=_details_envelope(details, "openai/gpt-5"),
+          )
+      ],
+  )
+  user = types.Content(role="user", parts=[types.Part(text="Hello")])
+  request = LlmRequest(contents=[user, carrier])
+  complete = AsyncMock(
+      return_value=ModelResponse(
+          choices=[
+              Choices(
+                  finish_reason="stop",
+                  message={"role": "assistant", "content": "Hi"},
+              )
+          ]
+      )
+  )
+  llm = LiteLlm(model=model, llm_client=MockLLMClient(complete, Mock()))
+  _ = [response async for response in llm.generate_content_async(request)]
+
+  assert complete.await_args is not None
+  messages = complete.await_args.kwargs["messages"]
+  if model.startswith("openrouter/"):
+    assert [message["role"] for message in messages] == [
+        "user",
+        "assistant",
+        "user",
+    ]
+    assert messages[1]["reasoning_details"] == details
+  else:
+    assert messages == [{"role": "user", "content": "Hello"}]
+    assert request.contents == [user, carrier]
+
+
+@pytest.mark.asyncio
+async def test_content_to_message_param_carrier_only_turn_next_to_tool_result():
+  # A tool result that shares its content with a carrier that is dropped must
+  # not leave a skipped (None) turn inside the returned tool messages.
+  carrier = types.Part(
+      text="",
+      thought=True,
+      thought_signature=_details_envelope(
+          _OPENROUTER_REASONING_DETAILS,
+          model="openrouter/anthropic/claude-sonnet-4",
+      ),
+  )
+  tool_result = types.Part(
+      function_response=types.FunctionResponse(
+          name="get_weather", response={"result": "sunny"}, id="call-1"
+      )
+  )
+  # The follow-up message is the non-tool remainder of the same content; when
+  # the remainder is a carrier that is dropped, only the tool result is sent.
+  content = types.Content(role="model", parts=[tool_result, carrier])
+
+  messages = await _content_to_message_param(
+      content, provider="openai", model="openai/gpt-5"
+  )
+
+  assert isinstance(messages, list) and len(messages) == 1
+  assert messages[0]["role"] == "tool"
+  assert messages[0]["tool_call_id"] == "call-1"
+
+
+@pytest.mark.asyncio
+async def test_generate_content_async_skips_replay_after_model_switch():
+  first_response = ModelResponse(
+      model="openrouter/openai/gpt-5",
+      id="resp-1",
+      choices=[
+          Choices(
+              finish_reason="tool_calls",
+              message={
+                  "role": "assistant",
+                  "content": None,
+                  "reasoning_content": "Let me think about this step by step.",
+                  "provider_specific_fields": {
+                      "reasoning_details": _OPENROUTER_REASONING_DETAILS
+                  },
+                  "tool_calls": [{
+                      "type": "function",
+                      "id": "call_1",
+                      "function": {
+                          "name": "get_weather",
+                          "arguments": '{"city": "Zurich"}',
+                      },
+                  }],
+              },
+          )
+      ],
+  )
+  second_response = ModelResponse(
+      id="resp-2",
+      choices=[
+          Choices(
+              finish_reason="stop",
+              message={"role": "assistant", "content": "It is sunny."},
+          )
+      ],
+  )
+  acompletion = AsyncMock(side_effect=[first_response, second_response])
+  client = MockLLMClient(acompletion, Mock())
+  model = LiteLlm(model="openrouter/openai/gpt-5", llm_client=client)
+
+  first_llm_response = None
+  async for response in model.generate_content_async(
+      LLM_REQUEST_WITH_FUNCTION_DECLARATION
+  ):
+    first_llm_response = response
+
+  function_call_part = next(
+      p for p in first_llm_response.content.parts if p.function_call
+  )
+  follow_up_request = LlmRequest(
+      model="openrouter/anthropic/claude-sonnet-4",
+      contents=[
+          *LLM_REQUEST_WITH_FUNCTION_DECLARATION.contents,
+          first_llm_response.content,
+          types.Content(
+              role="user",
+              parts=[
+                  types.Part(
+                      function_response=types.FunctionResponse(
+                          id=function_call_part.function_call.id,
+                          name=function_call_part.function_call.name,
+                          response={"result": "sunny"},
+                      )
+                  )
+              ],
+          ),
+      ],
+      config=LLM_REQUEST_WITH_FUNCTION_DECLARATION.config,
+  )
+  async for _ in model.generate_content_async(follow_up_request):
+    pass
+
+  assert acompletion.await_count == 2
+  second_messages = acompletion.await_args_list[1].kwargs["messages"]
+  assistant_messages = [
+      m for m in second_messages if m.get("role") == "assistant"
+  ]
+  assert assistant_messages
+  for assistant_message in assistant_messages:
+    assert "reasoning_details" not in assistant_message
+
+
+@pytest.mark.asyncio
+async def test_content_to_message_param_replays_without_stored_model():
+  # Envelopes recorded before the producing model was stored carry no model;
+  # they stay replayable to any OpenRouter model.
+  thought = types.Part(
+      text="Let me think about this step by step.",
+      thought=True,
+      thought_signature=_details_envelope(_OPENROUTER_REASONING_DETAILS),
+  )
+  content = types.Content(role="model", parts=[thought])
+
+  message = await _content_to_message_param(
+      content, model="openrouter/anthropic/claude-sonnet-4"
+  )
+
+  assert message["reasoning_details"] == _OPENROUTER_REASONING_DETAILS
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("custom_llm_provider", [None, "litellm_proxy"])
+async def test_content_to_message_param_replays_on_proxy_routed_model(
+    custom_llm_provider,
+):
+  # `litellm_proxy/` selects the transport, not the model, so a proxy-routed
+  # OpenRouter request still replays the envelope.
+  thought = types.Part(
+      text="Let me think about this step by step.",
+      thought=True,
+      thought_signature=_details_envelope(
+          _OPENROUTER_REASONING_DETAILS, model="openrouter/openai/gpt-5"
+      ),
+  )
+  content = types.Content(role="model", parts=[thought])
+
+  message = await _content_to_message_param(
+      content,
+      model="litellm_proxy/openrouter/openai/gpt-5",
+      custom_llm_provider=custom_llm_provider,
+  )
+
+  assert message["reasoning_details"] == _OPENROUTER_REASONING_DETAILS
+
+
+async def _openrouter_tool_turn_assistant(
+    model_kwargs, include_thoughts, stream
+):
+  """Runs one OpenRouter tool turn and returns the assistant message of the
+  follow-up request, as built by the real `generate_content_async` call site."""
+  # LiteLLM reports the model without the `openrouter/` prefix.
+  reported = (
+      "anthropic/claude-sonnet-4"
+      if "claude" in model_kwargs["model"]
+      else "openai/gpt-5"
+  )
+  first_response = ModelResponse(
+      model=reported,
+      id="resp-1",
+      choices=[
+          Choices(
+              finish_reason="tool_calls",
+              message={
+                  "role": "assistant",
+                  "content": None,
+                  "reasoning_content": "Let me think about this step by step.",
+                  "provider_specific_fields": {
+                      "reasoning_details": _OPENROUTER_REASONING_DETAILS
+                  },
+                  "tool_calls": [{
+                      "type": "function",
+                      "id": "call_1",
+                      "function": {
+                          "name": "get_weather",
+                          "arguments": '{"city": "Zurich"}',
+                      },
+                  }],
+              },
+          )
+      ],
+  )
+  stream_chunks = [
+      ModelResponseStream(
+          model=reported,
+          choices=[
+              StreamingChoices(
+                  finish_reason=None,
+                  delta=Delta(
+                      role="assistant",
+                      reasoning_content="Let me think about this step by step.",
+                  ),
+              )
+          ],
+      ),
+      ModelResponseStream(
+          model=reported,
+          choices=[
+              StreamingChoices(
+                  finish_reason=None,
+                  delta=Delta(
+                      role="assistant",
+                      provider_specific_fields={
+                          "reasoning_details": _OPENROUTER_REASONING_DETAILS
+                      },
+                      tool_calls=[
+                          ChatCompletionDeltaToolCall(
+                              type="function",
+                              id="call_1",
+                              function=Function(
+                                  name="get_weather",
+                                  arguments='{"city": "Zurich"}',
+                              ),
+                              index=0,
+                          )
+                      ],
+                  ),
+              )
+          ],
+      ),
+      ModelResponseStream(
+          model=reported,
+          choices=[StreamingChoices(finish_reason="tool_calls", delta=Delta())],
+      ),
+  ]
+  second_response = ModelResponse(
+      id="resp-2",
+      choices=[
+          Choices(
+              finish_reason="stop",
+              message={"role": "assistant", "content": "It is sunny."},
+          )
+      ],
+  )
+  second_stream = [
+      ModelResponseStream(
+          model=reported,
+          choices=[
+              StreamingChoices(
+                  finish_reason=None,
+                  delta=Delta(role="assistant", content="It is sunny."),
+              )
+          ],
+      ),
+      ModelResponseStream(
+          model=reported,
+          choices=[
+              StreamingChoices(
+                  finish_reason="stop", delta=Delta(role="assistant")
+              )
+          ],
+      ),
+  ]
+  acompletion = AsyncMock(side_effect=[first_response, second_response])
+  completion = Mock(
+      side_effect=[
+          iter(stream_chunks),
+          iter(second_stream),
+          iter(stream_chunks),
+      ]
+  )
+  client = MockLLMClient(acompletion, completion)
+  model = LiteLlm(llm_client=client, **model_kwargs)
+
+  config = copy.deepcopy(LLM_REQUEST_WITH_FUNCTION_DECLARATION.config)
+  if include_thoughts is not None:
+    config.thinking_config = types.ThinkingConfig(
+        include_thoughts=include_thoughts
+    )
+  first_request = LlmRequest(
+      contents=LLM_REQUEST_WITH_FUNCTION_DECLARATION.contents, config=config
+  )
+  first_llm_response = None
+  async for response in model.generate_content_async(
+      first_request, stream=stream
+  ):
+    if not response.partial:
+      first_llm_response = response
+  follow_up_request = LlmRequest(
+      contents=[
+          *first_request.contents,
+          first_llm_response.content,
+          types.Content(
+              role="user",
+              parts=[
+                  types.Part(
+                      function_response=types.FunctionResponse(
+                          id="call_1",
+                          name="get_weather",
+                          response={"result": "sunny"},
+                      )
+                  )
+              ],
+          ),
+      ],
+      config=config,
+  )
+  async for _ in model.generate_content_async(follow_up_request, stream=stream):
+    pass
+
+  if stream:
+    messages = completion.call_args_list[1].kwargs["messages"]
+  else:
+    messages = acompletion.await_args_list[1].kwargs["messages"]
+  assistant_messages = [m for m in messages if m.get("role") == "assistant"]
+  assert len(assistant_messages) == 1
+  return assistant_messages[0]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("include_thoughts", [None, False])
+@pytest.mark.parametrize(
+    "model_kwargs",
+    [
+        {"model": "openrouter/anthropic/claude-sonnet-4"},
+        # The provider override resolves to the same OpenRouter route.
+        {
+            "model": "anthropic/claude-sonnet-4",
+            "custom_llm_provider": "openrouter",
+        },
+    ],
+)
+async def test_generate_content_async_openrouter_claude_replays_reasoning_details(
+    model_kwargs, include_thoughts, stream
+):
+  # OpenRouter reaches the same Claude model under either name, and LiteLLM
+  # reports both without the `openrouter/` prefix. The reasoning_details array
+  # must reach the second request on every naming, in streaming and not, and
+  # on a tool-call turn even when thoughts are not returned to the app.
+  # Streamed entries are delivered inside the deltas here, which is the
+  # client behavior the default transport does not produce.
+  assistant = await _openrouter_tool_turn_assistant(
+      model_kwargs, include_thoughts, stream
+  )
+
+  assert assistant["reasoning_details"] == _OPENROUTER_REASONING_DETAILS
+  assert "thinking_blocks" not in assistant
+  assert not any(
+      isinstance(block, dict) and block.get("type") == "thinking"
+      for block in assistant.get("content") or []
+      if not isinstance(assistant.get("content"), str)
+  )
+  assert assistant["tool_calls"][0]["id"] == "call_1"
+
+
+@pytest.mark.asyncio
+async def test_content_to_message_param_replays_only_the_destination_models_entries():
+  # One assistant turn can carry reasoning from two models. OpenRouter only
+  # accepts the entries the destination model produced, so the other model's
+  # entries are left out whichever order the envelopes come in.
+  other = [
+      {"type": "reasoning.encrypted", "data": "b3RoZXI=", "id": "reasoning-o1"}
+  ]
+  for envelopes in (
+      (
+          _details_envelope(_OPENROUTER_REASONING_DETAILS),
+          _details_envelope(other, model="openai/gpt-4o"),
+      ),
+      (
+          _details_envelope(other, model="openai/gpt-4o"),
+          _details_envelope(_OPENROUTER_REASONING_DETAILS),
+      ),
+  ):
+    content = types.Content(
+        role="model",
+        parts=[
+            types.Part(
+                text="Let me think about this step by step.",
+                thought=True,
+                thought_signature=envelopes[0],
+            ),
+            types.Part(text="More reasoning.", thought=True),
+            types.Part(text="", thought=True, thought_signature=envelopes[1]),
+        ],
+    )
+
+    message = await _content_to_message_param(
+        content, model="openrouter/openai/gpt-5"
+    )
+
+    assert message["reasoning_details"] == _OPENROUTER_REASONING_DETAILS
+    assert message["reasoning_content"] is None
+
+
+@pytest.mark.asyncio
+async def test_content_to_message_param_no_replay_when_no_entry_matches():
+  # None of the entries belongs to the destination model: nothing is sent.
+  other = [
+      {"type": "reasoning.encrypted", "data": "b3RoZXI=", "id": "reasoning-o1"}
+  ]
+  content = types.Content(
+      role="model",
+      parts=[
+          types.Part(
+              text="Let me think about this step by step.",
+              thought=True,
+              thought_signature=_details_envelope(other, model="openai/gpt-5"),
+          )
+      ],
+  )
+
+  message = await _content_to_message_param(
+      content, model="openrouter/anthropic/claude-sonnet-4"
+  )
+
+  assert "reasoning_details" not in message
+  assert message["reasoning_content"] == "Let me think about this step by step."
+
+
+@pytest.mark.asyncio
+async def test_generate_content_async_stream_keeps_repeated_reasoning_details_once():
+  # The signature and encrypted data identify these as complete entries.
+  # An unsigned summary cannot be distinguished from an identical fragment.
+  details = _OPENROUTER_REASONING_DETAILS[:2]
+  details_delta = Delta(role="assistant", reasoning_details=details)
+  mock_completion = Mock(
+      side_effect=[
+          iter([
+              ModelResponseStream(
+                  model="openai/gpt-5",
+                  choices=[
+                      StreamingChoices(
+                          finish_reason=None, delta=details_delta.model_copy()
+                      )
+                  ],
+              ),
+              ModelResponseStream(
+                  model="openai/gpt-5",
+                  choices=[
+                      StreamingChoices(
+                          finish_reason="stop", delta=details_delta.model_copy()
+                      )
+                  ],
+              ),
+          ]),
+          iter([]),
+      ]
+  )
+  model = LiteLlm(
+      model="openrouter/openai/gpt-5",
+      llm_client=MockLLMClient(Mock(), mock_completion),
+  )
+
+  responses = [
+      response
+      async for response in model.generate_content_async(
+          LLM_REQUEST_WITH_FUNCTION_DECLARATION, stream=True
+      )
+  ]
+
+  final = responses[-1]
+  carriers = [
+      p for p in final.content.parts if p.thought and p.thought_signature
+  ]
+  assert len(carriers) == 1
+  assert (
+      _decode_reasoning_details_envelope(carriers[0].thought_signature)
+      == details
+  )
+
+
+@pytest.mark.asyncio
+async def test_streamed_envelope_without_finish_is_not_a_clean_stop():
+  chunk = ModelResponseStream(
+      model="openai/gpt-5",
+      choices=[
+          StreamingChoices(
+              delta=Delta(reasoning_details=[_OPENROUTER_REASONING_DETAILS[1]])
+          )
+      ],
+  )
+  model = LiteLlm(
+      model="openrouter/openai/gpt-5",
+      llm_client=MockLLMClient(Mock(), Mock(return_value=iter([chunk]))),
+  )
+  (final,) = [
+      response
+      async for response in model.generate_content_async(
+          LlmRequest(contents=[types.UserContent("Hello")]), stream=True
+      )
+  ]
+
+  assert not final.partial
+  assert final.error_code is not None
+  assert final.finish_reason != types.FinishReason.STOP
+  assert final.content is not None and final.content.parts
+  assert _decode_reasoning_details_envelope(
+      final.content.parts[0].thought_signature
+  ) == [_OPENROUTER_REASONING_DETAILS[1]]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("repeat_fragment", [False, True])
+@pytest.mark.parametrize("signature_after_finish", [False, True])
+async def test_generate_content_async_stream_rejoins_a_split_reasoning_entry(
+    repeat_fragment, signature_after_finish
+):
+  # A client can deliver one signed entry across several deltas that share
+  # the entry's index, the signature coming only with a later delta. The
+  # follow-up request must carry the entry as the model produced it, next to
+  # a complete entry delivered whole, not the fragments.
+  reported = "openai/gpt-5"
+  encrypted = _OPENROUTER_REASONING_DETAILS[1]
+  first_delta = {
+      "type": "reasoning.text",
+      "text": "Let me",
+      "id": "reasoning-text-1",
+      "format": "anthropic-claude-v1",
+      "index": 0,
+  }
+  second_delta = {
+      "type": "reasoning.text",
+      "text": " think about this step by step.",
+      "index": 0,
+  }
+  signed_delta = {
+      "type": "reasoning.text",
+      "text": "",
+      "signature": "sig-abc123",
+      "index": 0,
+  }
+  tool_call = ChatCompletionDeltaToolCall(
+      type="function",
+      id="call_1",
+      function=Function(name="get_weather", arguments='{"city": "Zurich"}'),
+      index=0,
+  )
+  stream_chunks = [
+      ModelResponseStream(
+          model=reported,
+          choices=[
+              StreamingChoices(
+                  finish_reason=None,
+                  delta=Delta(
+                      role="assistant",
+                      reasoning_content="Let me",
+                      provider_specific_fields={
+                          "reasoning_details": [first_delta]
+                      },
+                  ),
+              )
+          ],
+      ),
+      ModelResponseStream(
+          model=reported,
+          choices=[
+              StreamingChoices(
+                  finish_reason=None,
+                  delta=Delta(
+                      role="assistant",
+                      reasoning_content=" think about this step by step.",
+                      provider_specific_fields={
+                          "reasoning_details": [
+                              second_delta,
+                              encrypted,
+                              encrypted,
+                          ]
+                      },
+                  ),
+              )
+          ],
+      ),
+      ModelResponseStream(
+          model=reported,
+          choices=[
+              StreamingChoices(
+                  finish_reason="tool_calls",
+                  delta=Delta(
+                      role="assistant",
+                      provider_specific_fields={
+                          "reasoning_details": [signed_delta]
+                      },
+                      tool_calls=[tool_call],
+                  ),
+              )
+          ],
+      ),
+  ]
+  if signature_after_finish:
+    # Some clients deliver trailing metadata after the finish marker. The
+    # signature has already made it to ADK, unlike the LiteLLM wrapper drop.
+    stream_chunks[-1] = ModelResponseStream(
+        model=reported,
+        choices=[
+            StreamingChoices(
+                finish_reason="tool_calls", delta=Delta(tool_calls=[tool_call])
+            )
+        ],
+    )
+    stream_chunks.append(
+        ModelResponseStream(
+            model=reported,
+            choices=[
+                StreamingChoices(delta=Delta(reasoning_details=[signed_delta]))
+            ],
+        )
+    )
+  expected_text = _OPENROUTER_REASONING_DETAILS[0]["text"]
+  if repeat_fragment:
+    # An identical text delta may be a real second token, not a whole
+    # reasoning array being retransmitted.
+    fragment = ModelResponseStream(
+        model=reported,
+        choices=[
+            StreamingChoices(
+                delta=Delta(
+                    reasoning_details=[second_delta],
+                )
+            )
+        ],
+    )
+    stream_chunks[2:2] = [fragment, fragment.model_copy(deep=True)]
+    expected_text += second_delta["text"] * 2
+  completion = Mock(
+      side_effect=[
+          iter(stream_chunks),
+          iter([
+              ModelResponseStream(
+                  model=reported,
+                  choices=[
+                      StreamingChoices(
+                          finish_reason="stop",
+                          delta=Delta(role="assistant", content="It is sunny."),
+                      )
+                  ],
+              )
+          ]),
+      ]
+  )
+  model = LiteLlm(
+      model="openrouter/openai/gpt-5",
+      llm_client=MockLLMClient(Mock(), completion),
+  )
+
+  first_request = LlmRequest(
+      contents=LLM_REQUEST_WITH_FUNCTION_DECLARATION.contents,
+      config=copy.deepcopy(LLM_REQUEST_WITH_FUNCTION_DECLARATION.config),
+  )
+  first_llm_response = None
+  async for response in model.generate_content_async(
+      first_request, stream=True
+  ):
+    if not response.partial:
+      first_llm_response = response
+  follow_up_request = LlmRequest(
+      contents=[
+          *first_request.contents,
+          first_llm_response.content,
+          types.Content(
+              role="user",
+              parts=[
+                  types.Part(
+                      function_response=types.FunctionResponse(
+                          id="call_1",
+                          name="get_weather",
+                          response={"result": "sunny"},
+                      )
+                  )
+              ],
+          ),
+      ],
+      config=first_request.config,
+  )
+  async for _ in model.generate_content_async(follow_up_request, stream=True):
+    pass
+
+  assistant = [
+      m
+      for m in completion.call_args_list[1].kwargs["messages"]
+      if m.get("role") == "assistant"
+  ][0]
+  assert assistant["reasoning_details"] == [
+      {**_OPENROUTER_REASONING_DETAILS[0], "text": expected_text},
+      encrypted,
+  ]
+  assert assistant["tool_calls"][0]["id"] == "call_1"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("model", ["openrouter/openai/gpt-5", "openai/gpt-5"])
+async def test_content_to_message_param_keeps_tool_call_with_envelope(model):
+  details = [_OPENROUTER_REASONING_DETAILS[1]]
+  part = types.Part(
+      text="",
+      thought=True,
+      thought_signature=_details_envelope(details, "openai/gpt-5"),
+      function_call=types.FunctionCall(
+          id="call-1", name="get_weather", args={}
+      ),
+  )
+  message = await _content_to_message_param(
+      types.Content(role="model", parts=[part]), model=model
+  )
+  assert isinstance(message, dict)
+  (call,) = message["tool_calls"]
+  assert call["id"] == "call-1"
+  assert "provider_specific_fields" not in call
+  assert "extra_content" not in call
+  if model.startswith("openrouter/"):
+    assert message["reasoning_details"] == details
+  else:
+    assert "reasoning_details" not in message
+
+
+def test_streamed_summary_and_encrypted_entries_with_shared_index():
+  # OpenAI `openai-responses-v1` can reuse one index for summary, text and
+  # encrypted entries. Only same-type fragments join; an encrypted entry is a
+  # separate opaque entry, never a field on the summary.
+  folded = _StreamedReasoningDetails()
+  signed_text = {
+      "type": "reasoning.text",
+      "text": "Let me think about this step by step.",
+      "signature": "sig-abc123",
+      "id": "reasoning-text-1",
+      "format": "openai-responses-v1",
+      "index": 0,
+  }
+  summary_start = {
+      "type": "reasoning.summary",
+      "summary": "Weighed ",
+      "id": "reasoning-summary-1",
+      "format": "openai-responses-v1",
+      "index": 0,
+  }
+  summary_end = {
+      "type": "reasoning.summary",
+      "summary": "the two options.",
+      "index": 0,
+  }
+  encrypted = {
+      "type": "reasoning.encrypted",
+      "data": "RW5jcnlwdGVkUmVhc29uaW5nPT0=",
+      "id": "reasoning-encrypted-1",
+      "format": "openai-responses-v1",
+      "index": 0,
+  }
+
+  for entry in (signed_text, summary_start, summary_end, encrypted):
+    folded.fold([entry], "openai/gpt-5")
+
+  assert folded.entries() == [
+      signed_text,
+      {**summary_start, "summary": "Weighed the two options."},
+      encrypted,
+  ]
+
+  # An identical summary fragment can be a real second token, even when the
+  # provider includes its id on the fragment. It is not a whole-array repeat.
+  repeated = _StreamedReasoningDetails()
+  for _ in range(2):
+    repeated.fold([summary_start], "openai/gpt-5")
+  assert repeated.entries() == [
+      {**summary_start, "summary": "Weighed Weighed "}
+  ]
+
+  grouped = _StreamedReasoningDetails()
+  for _ in range(2):
+    grouped.fold([summary_start, encrypted], "openai/gpt-5")
+  assert grouped.entries() == [
+      {**summary_start, "summary": "Weighed Weighed "},
+      encrypted,
+  ]
+
+
+@pytest.mark.parametrize(
+    "entry_type, second_id",
+    [
+        ("reasoning.text", "second"),
+        ("reasoning.text", "first"),
+        ("reasoning.summary", "second"),
+    ],
+)
+def test_streamed_distinct_entries_do_not_share_a_slot(entry_type, second_id):
+  field = "text" if entry_type == "reasoning.text" else "summary"
+  first = {"type": entry_type, "index": 0, "id": "first", field: "One"}
+  second = {**first, "id": second_id, field: "Two"}
+  if field == "text":
+    first["signature"] = "sig-one"
+    second["signature"] = "sig-two"
+  folded = _StreamedReasoningDetails()
+
+  folded.fold([first, second], "openai/gpt-5")
+
+  assert folded.entries() == [first, second]
+
+
+def test_streamed_plain_reasoning_parts_are_decoded_once_each():
+  # A stream of plain reasoning text has no array to fold. Each delta is
+  # looked at once; the earlier deltas are not decoded again on every new one.
+  import google.adk.models.lite_llm as lite_llm_module
+
+  folded = _StreamedReasoningDetails()
+  plain_parts = [
+      types.Part(text=f"step {i}", thought=True) for i in range(2000)
+  ]
+  decode_calls = []
+  real_decode = _decode_reasoning_details_envelope
+
+  def counting_decode(value):
+    decode_calls.append(value)
+    return real_decode(value)
+
+  with patch.object(
+      lite_llm_module, "_decode_reasoning_details_envelope", counting_decode
+  ):
+    kept = []
+    for part in plain_parts:
+      kept.extend(_take_streamed_reasoning_parts([part], folded))
+
+  assert len(decode_calls) == len(plain_parts)
+  assert kept == plain_parts
+  assert folded.entries() is None
+
+
+@pytest.mark.parametrize("field", ["text", "summary"])
+def test_streamed_unindexed_unsigned_fragments_are_not_deduplicated(field):
+  # The index is optional on the wire. Without it, two identical unsigned
+  # fragments can be two real tokens; treating them as retransmissions drops
+  # reasoning text that the follow-up request must carry.
+  entry_type = f"reasoning.{field}"
+  fragment = {"type": entry_type, field: "same"}
+  folded = _StreamedReasoningDetails()
+
+  folded.fold([fragment, dict(fragment)], "openai/gpt-5")
+
+  assert folded.entries() == [fragment, fragment]
+
+
+@pytest.mark.parametrize("entry_id", [None, "shared"])
+def test_streamed_unsigned_text_after_a_signed_entry_stays_separate(entry_id):
+  # A signature marks the preceding text entry complete. A later unsigned
+  # fragment is another entry, even when it reuses the index or ID; merging it
+  # into the signed slot would drop its text from the replayed array.
+  signed = {
+      "type": "reasoning.text",
+      "text": "first",
+      "signature": "sig-one",
+      "index": 0,
+  }
+  unsigned = {"type": "reasoning.text", "text": "second", "index": 0}
+  if entry_id:
+    signed["id"] = entry_id
+    unsigned["id"] = entry_id
+  folded = _StreamedReasoningDetails()
+
+  folded.fold([signed], "openai/gpt-5")
+  folded.fold([unsigned], "openai/gpt-5")
+
+  assert folded.entries() == [signed, unsigned]
 
 
 def test_append_fallback_user_content_skips_transient_content():

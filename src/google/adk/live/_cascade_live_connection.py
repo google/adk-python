@@ -31,6 +31,9 @@ from websockets.frames import Close
 
 from ..features import experimental
 from ..features import FeatureName
+from ..models._reasoning_details_envelope import drop_reasoning_details_carrier_turns
+from ..models._reasoning_details_envelope import is_reasoning_details_envelope
+from ..models._reasoning_details_envelope import strip_reasoning_details_envelopes
 from ..models.base_llm_connection import BaseLlmConnection
 from ..models.base_llm_connection import RealtimeInput
 from ..models.llm_request import LlmRequest
@@ -172,8 +175,8 @@ class CascadeLiveConnection(BaseLlmConnection):
     # reported it (`AgentSpokenOutput`), never as the LLM generated it. See
     # `_run_turn`. Seeded history drops audio and saved live blobs, as in
     # `send_history`.
-    self._contents: list[types.Content] = _filter_media_history(
-        llm_request.contents or []
+    self._contents: list[types.Content] = drop_reasoning_details_carrier_turns(
+        _filter_media_history(llm_request.contents or [])
     )
 
     # Client audio frames consumed by the STT transform; `None` ends the
@@ -235,7 +238,12 @@ class CascadeLiveConnection(BaseLlmConnection):
     Args:
       history: The conversation so far, replacing any seeded contents.
     """
-    self._contents = _filter_media_history(history)
+    # A turn that holds nothing but another provider's reasoning_details
+    # carrier carries no text and no tool call, and as the last turn it
+    # would also read as a pending model turn, so it is left out here.
+    self._contents = drop_reasoning_details_carrier_turns(
+        _filter_media_history(history)
+    )
     if self._contents and self._contents[-1].role == 'user':
       self._start_reasoning()
 
@@ -518,15 +526,35 @@ class CascadeLiveConnection(BaseLlmConnection):
             self._pending_function_call,
             None,
         )
-        # Keep only function call parts: text reaches history and the client
-        # only as spoken output, and thoughts never do.
-        function_calls = types.Content(
-            role='model',
-            parts=[
-                part for part in response.content.parts if part.function_call
-            ],
+        # Keep opaque replay state with the call in private history only,
+        # whether it arrived on its own thought part or on the call itself.
+        assert response.content is not None and response.content.parts
+        call_parts: list[types.Part] = []
+        replay_parts: list[types.Part] = []
+        for part in response.content.parts:
+          envelope = bool(part.thought or part.function_call) and (
+              is_reasoning_details_envelope(part.thought_signature)
+          )
+          if envelope:
+            replay_parts.append(
+                types.Part(
+                    thought=True, thought_signature=part.thought_signature
+                )
+            )
+          if part.function_call:
+            call_parts.append(
+                part.model_copy(update={'thought_signature': None})
+                if envelope
+                else part
+            )
+        function_calls = types.Content(role='model', parts=call_parts)
+        self._contents.append(
+            types.Content(
+                role='model', parts=[*function_calls.parts, *replay_parts]
+            )
+            if replay_parts
+            else function_calls
         )
-        self._contents.append(function_calls)
         # Do not complete the turn: it resumes when the tool response arrives
         # back through `_send_content`.
         self._state = _State.LISTENING
@@ -660,6 +688,13 @@ class CascadeLiveConnection(BaseLlmConnection):
     ) as responses:
       async for response in responses:
         if response.error_code:
+          if response.content is not None:
+            original = [response.content]
+            stripped = strip_reasoning_details_envelopes(original)
+            if stripped is not original:
+              response = response.model_copy(
+                  update={'content': stripped[0] if stripped else None}
+              )
           self._emit(response)
           return
         if not response.content or not response.content.parts:

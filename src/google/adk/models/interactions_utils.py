@@ -120,6 +120,7 @@ else:
   from google.genai.interactions import Interaction
 
 from ..utils._google_client_headers import merge_tracking_headers
+from ._reasoning_details_envelope import strip_reasoning_details_envelopes
 from ._service_tier import ServiceTier
 from .llm_request import LlmRequest
 from .llm_response import LlmResponse
@@ -626,6 +627,15 @@ def _convert_content_to_step(content: types.Content) -> list[StepParam]:
       interaction_content = _convert_part_to_interaction_content(part, role)
       if interaction_content:
         steps.append(interaction_content)
+      # A part can hold text and a function call. The conversion returns the
+      # text step; the call is added after it, so a tool result that follows
+      # still answers a call the request carries.
+      if part.text is not None and part.function_call is not None:
+        call_step = _convert_part_to_interaction_content(
+            part.model_copy(update={'text': None}), role
+        )
+        if call_step:
+          steps.append(call_step)
 
   return steps
 
@@ -2013,8 +2023,15 @@ async def generate_content_via_interactions(
     )
 
   # When previous_interaction_id is set, only send the latest continuous
-  # user messages (the current turn) instead of full conversation history
-  contents = llm_request.contents
+  # user messages (the current turn) instead of full conversation history.
+  # A reasoning_details envelope another provider kept in a thought part's
+  # signature slot is not a Gemini thought signature, so it is cleared
+  # before the turn window picks signed parts to carry across; the
+  # request's own contents are never modified.
+  contents = cast(
+      'list[types.Content]',
+      strip_reasoning_details_envelopes(llm_request.contents),
+  )
   if llm_request.previous_interaction_id and contents:
     contents = _get_latest_user_contents(contents)
 

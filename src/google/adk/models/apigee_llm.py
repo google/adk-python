@@ -48,6 +48,8 @@ from ..utils._google_client_headers import merge_tracking_headers
 from ..utils._schema_utils import lowercase_schema_types
 from ..utils._schema_utils import schema_to_json_schema
 from ..utils.env_utils import is_enterprise_mode_enabled
+from ._reasoning_details_envelope import drop_reasoning_details_carrier_turns
+from ._reasoning_details_envelope import strip_reasoning_details_envelopes
 from .google_llm import _GEMINI_API_VERSION
 from .google_llm import Gemini
 from .llm_response import LlmResponse
@@ -273,6 +275,9 @@ class ApigeeLlm(Gemini):
       self, llm_request: LlmRequest, stream: bool = False
   ) -> AsyncGenerator[LlmResponse, None]:
     if self._api_type == ApigeeLlm.ApiType.CHAT_COMPLETIONS:
+      contents = drop_reasoning_details_carrier_turns(llm_request.contents)
+      if contents is not llm_request.contents:
+        llm_request = llm_request.model_copy(update={'contents': contents})
       await self._preprocess_other_requests(llm_request)
       async for (
           response
@@ -779,7 +784,14 @@ class CompletionsHTTPClient:
             'content': system_content,
         })
 
-    for content in llm_request.contents:
+    # A turn that holds nothing but an OpenRouter reasoning_details carrier
+    # would become an assistant message with neither content nor tool calls,
+    # which the endpoint rejects. It carries nothing to send, so it is left
+    # out. On any other turn the envelope is cleared before conversion: it is
+    # not a Google thought_signature, and real signatures stay untouched.
+    for content in (
+        strip_reasoning_details_envelopes(llm_request.contents) or []
+    ):
       messages += self._content_to_messages(content)
 
     payload = {
