@@ -14,7 +14,6 @@
 
 from __future__ import annotations
 
-import hashlib
 from typing import Any
 from typing import AsyncGenerator
 
@@ -29,6 +28,7 @@ from pydantic import ConfigDict
 from typing_extensions import override
 
 from ..events.event import Event
+from ..sessions._session_util import derive_scoped_session_id
 from .base_agent import BaseAgent
 from .invocation_context import InvocationContext
 
@@ -53,11 +53,7 @@ def _get_thread_id(app_name: str, user_id: str, session_id: str) -> str:
   Returns:
     a deterministic thread id for the session
   """
-  key = '|'.join(
-      f'{len(component)}:{component}'
-      for component in (app_name, user_id, session_id)
-  )
-  return hashlib.sha256(key.encode('utf-8')).hexdigest()
+  return derive_scoped_session_id(app_name, user_id, session_id)
 
 
 def _get_last_human_messages(

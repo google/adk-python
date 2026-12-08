@@ -28,6 +28,8 @@ from typing import TYPE_CHECKING
 from google.genai import types
 
 from ..agents.context_cache_config import ContextCacheConfig
+from ..utils._genai_api_version import default_gemini_api_version as _default_gemini_api_version
+from ..utils._genai_api_version import with_default_api_version as _with_default_api_version
 from .cache_metadata import CacheMetadata
 from .llm_request import LlmRequest
 from .llm_response import LlmResponse
@@ -100,13 +102,26 @@ class GeminiContextCacheManager:
   cache compatibility and implements efficient caching strategies.
   """
 
-  def __init__(self, genai_client: Client):
+  def __init__(
+      self,
+      genai_client: Client,
+      *,
+      api_version: str | None = None,
+  ):
     """Initialize cache manager with shared client.
 
     Args:
         genai_client: The GenAI client to use for cache operations.
+        api_version: Optional per-request API version for cache operations.
+            When omitted, default Gemini Developer API clients fall back to
+            ``v1beta``.
     """
     self.genai_client = genai_client
+    self._api_version = (
+        api_version
+        if api_version is not None
+        else _default_gemini_api_version(genai_client)
+    )
 
   async def handle_context_caching(
       self, llm_request: LlmRequest
@@ -525,6 +540,8 @@ class GeminiContextCacheManager:
     base_url = getattr(http_options, "base_url", None)
     if base_url:
       scope["base_url"] = base_url
+    if self._api_version is not None:
+      scope["api_version"] = self._api_version
     return scope
 
   def _estimate_request_tokens(
@@ -656,8 +673,12 @@ class GeminiContextCacheManager:
         cache_config.tool_config = llm_request.config.tool_config
 
       # Pass through HTTP options (e.g. timeout) from cache config
-      if cache_request_config.create_http_options:
-        cache_config.http_options = cache_request_config.create_http_options
+      cache_http_options = _with_default_api_version(
+          cache_request_config.create_http_options,
+          self._api_version,
+      )
+      if cache_http_options is not None:
+        cache_config.http_options = cache_http_options
 
       span.set_attribute("cache_contents_count", cache_contents_count)
       span.set_attribute("model", model)
@@ -708,7 +729,15 @@ class GeminiContextCacheManager:
     """
     logger.debug("Attempting to delete cache: %s", cache_name)
     try:
-      await self.genai_client.aio.caches.delete(name=cache_name)
+      if self._api_version is not None:
+        await self.genai_client.aio.caches.delete(
+            name=cache_name,
+            config=types.DeleteCachedContentConfig(
+                http_options=types.HttpOptions(api_version=self._api_version)
+            ),
+        )
+      else:
+        await self.genai_client.aio.caches.delete(name=cache_name)
       logger.info("Cache cleaned up: %s", cache_name)
     except Exception as e:
       logger.warning("Failed to cleanup cache %s: %s", cache_name, e)

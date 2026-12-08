@@ -17,11 +17,13 @@ import concurrent.futures
 from functools import cached_property
 import logging
 import sys
+from types import SimpleNamespace
 from unittest import mock
 from unittest.mock import AsyncMock
 
 from google.adk import version as adk_version
 from google.adk.agents.context_cache_config import ContextCacheConfig
+from google.adk.models import google_llm as google_llm_module
 from google.adk.models.cache_metadata import CacheMetadata
 from google.adk.models.gemini_llm_connection import GeminiLlmConnection
 from google.adk.models.google_llm import _build_function_declaration_log
@@ -4234,3 +4236,436 @@ def test_gemini_live_api_client_with_projects_prefix_does_not_inject_metadata_pr
   _, kwargs = mock_client.call_args_list[1]
   assert kwargs.get("enterprise") is True
   assert "project" not in kwargs
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+async def test_generate_content_default_dev_caller_client_uses_v1beta(
+    llm_request,
+    stream: bool,
+):
+  """Default Developer API caller clients write and send v1beta on request config."""
+  client = mock.MagicMock(spec=Client)
+  client.vertexai = False
+  client.is_default_api_version = True
+  response = types.GenerateContentResponse(
+      candidates=[
+          types.Candidate(
+              content=types.Content(
+                  role="model", parts=[types.Part.from_text(text="hi")]
+              )
+          )
+      ]
+  )
+  if stream:
+
+    async def _fake_stream(**kwargs):
+      del kwargs
+
+      async def _gen():
+        yield response
+
+      return _gen()
+
+    mock_call = mock.AsyncMock(side_effect=_fake_stream)
+    client.aio = SimpleNamespace(
+        models=SimpleNamespace(generate_content_stream=mock_call)
+    )
+  else:
+    mock_call = mock.AsyncMock(return_value=response)
+    client.aio = SimpleNamespace(
+        models=SimpleNamespace(generate_content=mock_call)
+    )
+
+  gemini = Gemini(model="gemini-2.5-flash", client=client)
+  responses = [
+      r async for r in gemini.generate_content_async(llm_request, stream=stream)
+  ]
+  assert responses
+
+  sent_config = mock_call.call_args.kwargs["config"]
+  assert sent_config is llm_request.config
+  assert sent_config.http_options.api_version == "v1beta"
+  assert llm_request.config.http_options.api_version == "v1beta"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    (
+        "vertexai",
+        "is_default",
+        "model_api_version",
+        "request_api_version",
+        "expected",
+    ),
+    [
+        (False, False, None, None, None),
+        (False, False, "", None, None),
+        (False, False, "v1alpha", "", ""),
+        (True, True, None, None, None),
+        (False, True, "", None, "v1beta"),
+        (False, True, "v1", None, "v1"),
+        (False, True, None, "v1alpha", "v1alpha"),
+        (False, True, None, "", ""),
+        (False, True, "v1alpha", "", ""),
+    ],
+)
+async def test_generate_content_caller_client_respects_explicit_versions_and_vertex(
+    llm_request,
+    vertexai: bool,
+    is_default: bool,
+    model_api_version: str | None,
+    request_api_version: str | None,
+    expected: str | None,
+):
+  """Explicit model, request, and client versions and Vertex skip fallback."""
+  client = mock.MagicMock(spec=Client)
+  client.vertexai = vertexai
+  client.is_default_api_version = is_default
+  generate_content = mock.AsyncMock(
+      return_value=types.GenerateContentResponse(candidates=[])
+  )
+  client.aio = SimpleNamespace(
+      models=SimpleNamespace(generate_content=generate_content)
+  )
+  if request_api_version is not None:
+    llm_request.config.http_options = types.HttpOptions(
+        api_version=request_api_version
+    )
+
+  gemini = Gemini(
+      model="gemini-2.5-flash",
+      client=client,
+      api_version=model_api_version,
+  )
+  _ = [r async for r in gemini.generate_content_async(llm_request)]
+
+  sent_config = generate_content.call_args.kwargs["config"]
+  assert sent_config.http_options.api_version == expected
+
+
+@pytest.mark.asyncio
+async def test_connect_caller_default_dev_client_uses_v1beta_in_handshake(
+    llm_request,
+):
+  """Live handshake uses v1beta for a default Developer API caller client."""
+  from google.genai import live as genai_live  # pylint: disable=g-import-not-at-top
+
+  class _DefaultVersionClient(Client):
+
+    @property
+    def is_default_api_version(self) -> bool:
+      return True
+
+  client = _DefaultVersionClient(
+      api_key="test-api-key",
+      http_options=types.HttpOptions(api_version="v1"),
+  )
+  assert client._api_client._http_options.api_version == "v1"
+  gemini = Gemini(model="gemini-2.5-flash", client=client)
+  llm_request.live_connect_config = types.LiveConnectConfig()
+  captured: dict[str, object] = {}
+
+  def record_handshake(uri, additional_headers=None, **kwargs):
+    del kwargs
+    captured["uri"] = uri
+    captured["headers"] = dict(additional_headers or {})
+    raise ConnectionError("live handshake recorded")
+
+  with mock.patch.object(
+      genai_live, "ws_connect", side_effect=record_handshake, autospec=True
+  ):
+    with pytest.raises(ConnectionError):
+      async with gemini.connect(llm_request):
+        pass
+
+  assert ".v1beta." in str(captured["uri"])
+  assert llm_request.live_connect_config.http_options is None
+  assert client._api_client._http_options.api_version == "v1"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    (
+        "vertexai",
+        "is_default",
+        "model_api_version",
+        "request_api_version",
+        "expected",
+    ),
+    [
+        (False, True, None, None, "v1beta"),
+        (False, False, None, None, None),
+        (False, False, "v1alpha", None, None),
+        (True, True, None, None, None),
+        (True, True, "v1beta1", None, None),
+        (False, True, "v1alpha", None, "v1alpha"),
+        (False, True, "v1alpha", "v1", "v1"),
+        (False, True, None, "v1", "v1"),
+    ],
+)
+async def test_connect_caller_client_api_version_precedence(
+    llm_request,
+    vertexai: bool,
+    is_default: bool,
+    model_api_version: str | None,
+    request_api_version: str | None,
+    expected: str | None,
+):
+  """Live connect honors explicit versions and Vertex over v1beta fallback."""
+  client = mock.MagicMock(spec=Client)
+  client.vertexai = vertexai
+  client.is_default_api_version = is_default
+
+  class _LiveConnectContext:
+
+    async def __aenter__(self):
+      return mock.AsyncMock()
+
+    async def __aexit__(self, *args):
+      pass
+
+  connect = mock.Mock(return_value=_LiveConnectContext())
+  client.aio = SimpleNamespace(live=SimpleNamespace(connect=connect))
+  llm_request.live_connect_config = types.LiveConnectConfig(
+      http_options=(
+          types.HttpOptions(api_version=request_api_version)
+          if request_api_version is not None
+          else None
+      )
+  )
+  gemini = Gemini(
+      model="gemini-2.5-flash",
+      client=client,
+      api_version=model_api_version,
+  )
+  with mock.patch.object(
+      google_llm_module, "GeminiLlmConnection", autospec=True
+  ):
+    async with gemini.connect(llm_request):
+      pass
+
+  sent_config = connect.call_args.kwargs["config"]
+  actual = (
+      sent_config.http_options.api_version if sent_config.http_options else None
+  )
+  assert actual == expected
+
+
+@pytest.mark.asyncio
+async def test_generate_content_with_cache_and_explicit_model_api_version():
+  """Explicit Gemini.api_version reaches context cache creation for caller clients."""
+  client = mock.MagicMock(spec=Client)
+  client.vertexai = False
+  client.is_default_api_version = True
+  created_cache = SimpleNamespace(name="cachedContents/explicit-v1alpha")
+  create_cache = mock.AsyncMock(return_value=created_cache)
+  generate_content = mock.AsyncMock(
+      return_value=types.GenerateContentResponse(
+          candidates=[
+              types.Candidate(
+                  content=types.Content(
+                      role="model", parts=[types.Part.from_text(text="ok")]
+                  )
+              )
+          ]
+      )
+  )
+  client.aio = SimpleNamespace(
+      caches=SimpleNamespace(create=create_cache, delete=mock.AsyncMock()),
+      models=SimpleNamespace(generate_content=generate_content),
+  )
+  gemini = Gemini(
+      model="gemini-2.5-flash",
+      client=client,
+      api_version="v1alpha",
+  )
+  cache_config = ContextCacheConfig(min_tokens=100)
+  system_instruction = "System instruction. " * 300
+  base_contents = [
+      types.Content(role="user", parts=[types.Part.from_text(text="Turn 1")]),
+  ]
+  turn_1_request = LlmRequest(
+      model="gemini-2.5-flash",
+      contents=list(base_contents),
+      config=types.GenerateContentConfig(system_instruction=system_instruction),
+      cache_config=cache_config,
+  )
+  turn_1_responses = [
+      r async for r in gemini.generate_content_async(turn_1_request)
+  ]
+  turn_2_request = LlmRequest(
+      model="gemini-2.5-flash",
+      contents=[
+          *base_contents,
+          types.Content(role="model", parts=[types.Part.from_text(text="ok")]),
+          types.Content(
+              role="user", parts=[types.Part.from_text(text="Turn 2")]
+          ),
+      ],
+      config=types.GenerateContentConfig(system_instruction=system_instruction),
+      cache_config=cache_config,
+      cache_metadata=turn_1_responses[0].cache_metadata,
+      cacheable_contents_token_count=10_000,
+  )
+  _ = [r async for r in gemini.generate_content_async(turn_2_request)]
+
+  sent_cache_config = create_cache.call_args.kwargs["config"]
+  assert sent_cache_config.http_options.api_version == "v1alpha"
+  sent_config = generate_content.call_args.kwargs["config"]
+  assert sent_config.http_options.api_version == "v1alpha"
+
+
+@pytest.mark.asyncio
+async def test_adk_built_client_with_explicit_api_version_keeps_cache_scope_unchanged(
+    monkeypatch,
+):
+  """ADK-built clients with api_version keep existing cache config and scope."""
+  monkeypatch.setenv("GOOGLE_API_KEY", "test-api-key")
+  monkeypatch.delenv("GOOGLE_GENAI_USE_VERTEXAI", raising=False)
+  monkeypatch.delenv("GOOGLE_GENAI_USE_ENTERPRISE", raising=False)
+  gemini = Gemini(model="gemini-2.5-flash", api_version="v1alpha")
+  client = gemini.api_client
+  created_cache = SimpleNamespace(name="cachedContents/adk-built")
+  create_cache = mock.AsyncMock(return_value=created_cache)
+  generate_content = mock.AsyncMock(
+      return_value=types.GenerateContentResponse(
+          candidates=[
+              types.Candidate(
+                  content=types.Content(
+                      role="model", parts=[types.Part.from_text(text="ok")]
+                  )
+              )
+          ]
+      )
+  )
+  cache_config = ContextCacheConfig(min_tokens=100)
+  system_instruction = "System instruction. " * 300
+  base_contents = [
+      types.Content(role="user", parts=[types.Part.from_text(text="Turn 1")]),
+  ]
+  with (
+      mock.patch.object(client.aio.caches, "create", create_cache),
+      mock.patch.object(
+          client.aio.models, "generate_content", generate_content
+      ),
+  ):
+    turn_1_request = LlmRequest(
+        model="gemini-2.5-flash",
+        contents=list(base_contents),
+        config=types.GenerateContentConfig(
+            system_instruction=system_instruction
+        ),
+        cache_config=cache_config,
+    )
+    turn_1_responses = [
+        r async for r in gemini.generate_content_async(turn_1_request)
+    ]
+    turn_2_request = LlmRequest(
+        model="gemini-2.5-flash",
+        contents=[
+            *base_contents,
+            types.Content(
+                role="model", parts=[types.Part.from_text(text="ok")]
+            ),
+            types.Content(
+                role="user", parts=[types.Part.from_text(text="Turn 2")]
+            ),
+        ],
+        config=types.GenerateContentConfig(
+            system_instruction=system_instruction
+        ),
+        cache_config=cache_config,
+        cache_metadata=turn_1_responses[0].cache_metadata,
+        cacheable_contents_token_count=10_000,
+    )
+    _ = [r async for r in gemini.generate_content_async(turn_2_request)]
+
+  sent_cache_config = create_cache.call_args.kwargs["config"]
+  assert sent_cache_config.http_options is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("is_default", "request_api_version", "expected_cache_version"),
+    [
+        (True, None, "v1beta"),
+        (True, "v1alpha", "v1alpha"),
+        (False, "v1alpha", None),
+    ],
+)
+async def test_generate_content_with_cache_forwards_resolved_api_version(
+    is_default: bool,
+    request_api_version: str | None,
+    expected_cache_version: str | None,
+):
+  """Default dev clients forward resolved request api_version to cache manager."""
+  client = mock.MagicMock(spec=Client)
+  client.vertexai = False
+  client.is_default_api_version = is_default
+  created_cache = SimpleNamespace(name="cachedContents/resolved")
+  create_cache = mock.AsyncMock(return_value=created_cache)
+  generate_content = mock.AsyncMock(
+      return_value=types.GenerateContentResponse(
+          candidates=[
+              types.Candidate(
+                  content=types.Content(
+                      role="model", parts=[types.Part.from_text(text="ok")]
+                  )
+              )
+          ]
+      )
+  )
+  client.aio = SimpleNamespace(
+      caches=SimpleNamespace(create=create_cache, delete=mock.AsyncMock()),
+      models=SimpleNamespace(generate_content=generate_content),
+  )
+  gemini = Gemini(model="gemini-2.5-flash", client=client)
+  cache_config = ContextCacheConfig(min_tokens=100)
+  system_instruction = "System instruction. " * 300
+  base_contents = [
+      types.Content(role="user", parts=[types.Part.from_text(text="Turn 1")]),
+  ]
+
+  def _make_config() -> types.GenerateContentConfig:
+    return types.GenerateContentConfig(
+        system_instruction=system_instruction,
+        http_options=(
+            types.HttpOptions(api_version=request_api_version)
+            if request_api_version is not None
+            else None
+        ),
+    )
+
+  turn_1_request = LlmRequest(
+      model="gemini-2.5-flash",
+      contents=list(base_contents),
+      config=_make_config(),
+      cache_config=cache_config,
+  )
+  turn_1_responses = [
+      r async for r in gemini.generate_content_async(turn_1_request)
+  ]
+  turn_2_request = LlmRequest(
+      model="gemini-2.5-flash",
+      contents=[
+          *base_contents,
+          types.Content(role="model", parts=[types.Part.from_text(text="ok")]),
+          types.Content(
+              role="user", parts=[types.Part.from_text(text="Turn 2")]
+          ),
+      ],
+      config=_make_config(),
+      cache_config=cache_config,
+      cache_metadata=turn_1_responses[0].cache_metadata,
+      cacheable_contents_token_count=10_000,
+  )
+  _ = [r async for r in gemini.generate_content_async(turn_2_request)]
+
+  sent_cache_config = create_cache.call_args.kwargs["config"]
+  actual_cache_version = (
+      sent_cache_config.http_options.api_version
+      if sent_cache_config.http_options is not None
+      else None
+  )
+  assert actual_cache_version == expected_cache_version

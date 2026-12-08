@@ -1258,6 +1258,8 @@ class Runner:
 
     root_agent = self._require_root_agent()
 
+    from .telemetry import _instrumentation
+
     async def _run_with_trace(
         new_message: types.Content | None = None,
         invocation_id: str | None = None,
@@ -1278,6 +1280,7 @@ class Runner:
       is_resumable = (
           self.resumability_config and self.resumability_config.is_resumable
       )
+      is_resumed = False
       if not is_resumable:
         if new_message is None:
           raise ValueError(
@@ -1329,15 +1332,19 @@ class Runner:
               state_delta=state_delta,
               abort_signal=abort_signal,
           )
-          active_agent = invocation_context.agent
-          if not isinstance(active_agent, BaseAgent):
-            raise RuntimeError(
-                'Resumed agent execution has no active BaseAgent.'
-            )
-          if invocation_context.end_of_agents.get(active_agent.name):
-            # Directly return if the current agent in invocation context is
-            # already final.
-            return
+          is_resumed = True
+
+      _instrumentation.set_invocation_id(
+          invocation_otel_context, invocation_context.invocation_id
+      )
+      if is_resumed:
+        active_agent = invocation_context.agent
+        if not isinstance(active_agent, BaseAgent):
+          raise RuntimeError('Resumed agent execution has no active BaseAgent.')
+        if invocation_context.end_of_agents.get(active_agent.name):
+          # Directly return if the current agent in invocation context is
+          # already final.
+          return
 
       invocation_context._abort_state.loop = asyncio.get_running_loop()  # pylint: disable=protected-access
 
@@ -1367,8 +1374,6 @@ class Runner:
         async for event in agen:
           yield event
 
-    from .telemetry import _instrumentation
-
     # For BaseAgent root agents running via _run_with_trace, events flow
     # through _run_with_trace which breaks cleanly upon abort.
     # Note that BaseNode/Workflow root targets are routed earlier via
@@ -1377,7 +1382,7 @@ class Runner:
     # The invocation scope is opened out here rather than inside the generator,
     # so that its span is not opened and closed by whoever happens to drive the
     # generator, and `stream_in_scope` attaches it only while the generator is
-    # actually running -- never across a yield (b/485899016).
+    # actually running -- never across a yield.
     with _instrumentation.record_invocation(
         entrypoint_node=root_agent,
         conversation_id=session_id,
@@ -1491,7 +1496,6 @@ class Runner:
     if modified_event is None:
       return original_event
 
-    _apply_run_config_custom_metadata(modified_event, run_config)
     update = {}
     for field_name in modified_event.model_fields_set:
       if field_name in {'id', 'invocation_id', 'timestamp'}:
@@ -1505,6 +1509,7 @@ class Runner:
           **internal,
       }
     output_event = original_event.model_copy(update=update)
+    _apply_run_config_custom_metadata(output_event, run_config)
     if not output_event.author:
       output_event.author = original_event.author
     return output_event

@@ -129,7 +129,7 @@ async def stream_in_scope(
   created somewhere else. `context_api.detach` does not raise on that; it logs
   "Failed to detach context" and carries on, leaving the scope's span attached
   to the consumer's context for good, so everything traced there afterwards is
-  parented to a span that has already ended (b/485899016).
+  parented to a span that has already ended.
 
   Attaching around each drive keeps every attach/detach pair inside one
   uninterrupted stretch of this generator's body, where the context cannot
@@ -407,8 +407,7 @@ def record_invocation(
     entrypoint's scope for its root node to run in (see
     `node_tracing.TelemetryContext._entrypoint_scope`); None for any other
     entrypoint. The context is handed back by value rather than attached: pass
-    it to `stream_in_scope` to drive the invocation's events under it
-    (b/485899016).
+    it to `stream_in_scope` to drive the invocation's events under it.
   """
   from . import node_tracing
   from ..workflow._workflow import Workflow
@@ -433,6 +432,37 @@ def record_invocation(
     yield otel_context, (
         _workflow_scope(otel_context) if entrypoint_workflow else None
     )
+
+
+def set_invocation_id(
+    otel_context: context_api.Context,
+    invocation_id: str,
+) -> None:
+  """Stamps ``gcp.vertex.agent.invocation_id`` on an invocation workflow span.
+
+  ``record_invocation`` opens the entrypoint ``invoke_workflow`` span before
+  the runner creates or resolves ``InvocationContext``, so the runner stamps
+  the id here once it is known. Leaves schema v1's bare ``invocation`` span
+  untouched and never mutates an enclosing workflow's span.
+
+  Args:
+    otel_context: The invocation context returned by :func:`record_invocation`
+      (or a workflow scope's ``otel_context``).
+    invocation_id: The resolved ``InvocationContext.invocation_id``.
+  """
+  if not invocation_id:
+    return
+  scope = _workflow_scope(otel_context)
+  if scope is None:
+    return
+  span = trace.get_current_span(otel_context)
+  # Only stamp when ``otel_context`` owns this workflow span, not when it
+  # merely inherited an enclosing workflow's scope (for example, a schema v1
+  # BaseAgent started via AgentTool inside a workflow).
+  if span is not trace.get_current_span(scope.otel_context):
+    return
+  if span.is_recording():
+    span.set_attribute("gcp.vertex.agent.invocation_id", invocation_id)
 
 
 @dataclasses.dataclass
@@ -949,7 +979,7 @@ async def record_agent_invocation(
 
   The scope's context is published on ``scope.otel_context`` rather than
   attached, so a caller streaming events out of this block hands it to
-  `stream_in_scope` instead of holding a token across a yield (b/485899016).
+  `stream_in_scope` instead of holding a token across a yield.
   """
   start_time = time.monotonic()
   caught_error: Exception | None = None

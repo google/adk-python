@@ -19,7 +19,7 @@ from typing import Any
 
 from classifier_tool_gate.tool_gate import create_tool_gate_callback
 from google.adk import Agent
-from google.adk.labs.classifiers import LlmClassifier
+from google.adk.labs.classifiers import GeminiDecisionsClassifier
 
 _db = sqlite3.connect(":memory:", check_same_thread=False)
 _db.executescript("""
@@ -52,8 +52,8 @@ def send_email(to: str, subject: str, body: str) -> dict[str, str]:
   return {"result": f"Sent {subject!r} to {to}."}
 
 
-# Any BaseClassifier works here, such as a dedicated decision model.
-classifier = LlmClassifier(model="gemini-3.5-flash")
+# Any BaseClassifier works here, such as LlmClassifier.
+classifier = GeminiDecisionsClassifier()
 
 tool_gate = create_tool_gate_callback(
     classifier=classifier,

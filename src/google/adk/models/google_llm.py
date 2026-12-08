@@ -21,14 +21,11 @@ import copy
 from functools import cached_property
 import logging
 import os
-import re
 from typing import Any
 from typing import AsyncGenerator
 from typing import AsyncIterator
 from typing import cast
 from typing import TYPE_CHECKING
-from urllib.parse import urlparse
-from urllib.parse import urlunparse
 
 from google.genai import types
 from google.genai.errors import ClientError
@@ -41,6 +38,11 @@ from google import genai
 from ..utils._event_loop_cache import PerLoopCachedProperty
 from ..utils._gcp_metadata import _get_enterprise_setting
 from ..utils._gcp_metadata import get_gcp_client_defaults
+from ..utils._genai_api_version import default_gemini_api_version as _default_gemini_api_version
+from ..utils._genai_api_version import explicit_gemini_api_version as _explicit_gemini_api_version
+from ..utils._genai_api_version import GEMINI_API_VERSION as _GEMINI_API_VERSION
+from ..utils._genai_api_version import normalize_base_url_and_api_version as _normalize_base_url_and_api_version
+from ..utils._genai_api_version import with_default_api_version as _with_default_api_version
 from ..utils._google_client_headers import get_tracking_headers
 from ..utils._google_client_headers import merge_tracking_headers
 from ..utils._google_client_headers import merge_tracking_http_options
@@ -63,9 +65,7 @@ logger = logging.getLogger('google_adk.' + __name__)
 
 _NEW_LINE = '\n'
 _EXCLUDED_PART_FIELD = {'inline_data': {'data'}}
-_GOOGLE_API_VERSION_SUFFIX_PATTERN = re.compile(r'/?(v[0-9][a-z0-9.-]*)/?')
 _API_VERSION_ENV_VARIABLE_NAME = 'GOOGLE_GENAI_API_VERSION'
-_GEMINI_API_VERSION = 'v1beta'
 
 
 _RESOURCE_EXHAUSTED_POSSIBLE_FIX_MESSAGE = """
@@ -136,7 +136,10 @@ class Gemini(BaseLlm):
   """An optional pre-configured google-genai Client.
 
   When provided, this client will be used for all API calls instead of
-  constructing a new one from environment variables or other attributes.
+  constructing a new one from environment variables or other attributes. For a
+  Gemini Developer API client using the SDK default API version
+  (``is_default_api_version is True``), ADK sends ``v1beta`` (or this model's
+  configured ``api_version``) per request without mutating the client.
   """
 
   client_kwargs: dict[str, Any] | None = Field(
@@ -158,7 +161,10 @@ class Gemini(BaseLlm):
   own default.
 
   An API version embedded in the ``base_url`` path (e.g. a trailing ``/v1``)
-  takes precedence over this field.
+  takes precedence over this field. For a caller-supplied Gemini Developer API
+  client using the SDK default API version, this field also overrides the
+  per-request ``v1beta`` fallback across content generation, Live sessions,
+  context caching, TTS, STT, and Interactions.
 
   Sample:
   ```python
@@ -262,6 +268,20 @@ class Gemini(BaseLlm):
     if model is None:
       raise ValueError('Gemini requests require a model name.')
 
+    default_api_version = _default_gemini_api_version(self.api_client)
+    resolved_api_version = self._explicit_api_version() or default_api_version
+    if (
+        resolved_api_version
+        and llm_request.config
+        and (
+            llm_request.config.http_options is None
+            or llm_request.config.http_options.api_version is None
+        )
+    ):
+      if llm_request.config.http_options is None:
+        llm_request.config.http_options = types.HttpOptions()
+      llm_request.config.http_options.api_version = resolved_api_version
+
     # Handle context caching if configured
     cache_metadata = None
     cache_manager = None
@@ -270,7 +290,16 @@ class Gemini(BaseLlm):
       from .gemini_context_cache_manager import GeminiContextCacheManager
 
       with tracer.start_as_current_span('handle_context_caching') as span:
-        cache_manager = GeminiContextCacheManager(self.api_client)
+        cache_api_version = (
+            llm_request.config.http_options.api_version
+            if default_api_version is not None
+            and llm_request.config
+            and llm_request.config.http_options is not None
+            else None
+        )
+        cache_manager = GeminiContextCacheManager(
+            self.api_client, api_version=cache_api_version
+        )
         cache_metadata = await cache_manager.handle_context_caching(llm_request)
         if cache_metadata:
           if cache_metadata.cache_name:
@@ -296,11 +325,6 @@ class Gemini(BaseLlm):
           llm_request.config.http_options.headers or {},
           exclude_runtime_tag=self._exclude_runtime_tag(),
       )
-      _, api_version = self._base_url_and_api_version
-      if api_version is None:
-        api_version = self.api_version
-      if api_version and not llm_request.config.http_options.api_version:
-        llm_request.config.http_options.api_version = api_version
 
     try:
       # Use interactions API if enabled
@@ -537,6 +561,9 @@ class Gemini(BaseLlm):
   def _base_url_and_api_version(self) -> tuple[str | None, str | None]:
     return _normalize_base_url_and_api_version(self.base_url)
 
+  def _explicit_api_version(self) -> str | None:
+    return _explicit_gemini_api_version(self.base_url, self.api_version)
+
   @cached_property
   def _live_api_version(self) -> str:
     _, api_version = self._base_url_and_api_version
@@ -694,21 +721,29 @@ class Gemini(BaseLlm):
     if model is None:
       raise ValueError('Live Gemini requests require a model name.')
     live_connect_config = llm_request.live_connect_config
+    live_api_client = self._live_api_client
     # ADK adds its tracking headers only to clients it builds, so a
     # caller-supplied client lacks them. Caller http_options headers replace
     # the client's headers of the same name, which would drop ADK's tags, so
     # those need them merged in too.
     if self.client is not None or live_connect_config.http_options is not None:
-      http_options = live_connect_config.http_options
-      live_connect_config = live_connect_config.model_copy(
-          update={
-              'http_options': merge_tracking_http_options(
-                  http_options.model_copy() if http_options else None,
-                  exclude_runtime_tag=self._exclude_runtime_tag(),
-              )
-          }
+      request_api_version = _default_gemini_api_version(
+          live_api_client,
+          explicit_api_version=self._explicit_api_version(),
       )
-    async with self._live_api_client.aio.live.connect(
+      http_options = live_connect_config.http_options
+      merged_http_options = merge_tracking_http_options(
+          http_options.model_copy() if http_options else None,
+          exclude_runtime_tag=self._exclude_runtime_tag(),
+      )
+      if isinstance(merged_http_options, types.HttpOptions):
+        merged_http_options = _with_default_api_version(
+            merged_http_options, request_api_version
+        )
+      live_connect_config = live_connect_config.model_copy(
+          update={'http_options': merged_http_options}
+      )
+    async with live_api_client.aio.live.connect(
         model=model, config=live_connect_config
     ) as live_session:
       yield GeminiLlmConnection(
@@ -945,43 +980,3 @@ def _remove_display_name_if_present(
   """
   if data_obj and data_obj.display_name:
     data_obj.display_name = None
-
-
-def _normalize_base_url_and_api_version(
-    base_url: str | None,
-) -> tuple[str | None, str | None]:
-  """Extracts a Google API version suffix from a base URL when present.
-
-  Returns:
-    A tuple ``(normalized_base_url, api_version)``, where
-    ``normalized_base_url`` is the input URL with any version path suffix
-    stripped (only for ``*.googleapis.com`` URLs that end in a recognized
-    version path), and ``api_version`` is the extracted version string
-    (e.g. ``"v1alpha"``) or ``None`` when no version was extracted. Non-Google
-    URLs and URLs without a version suffix are returned unchanged with
-    ``api_version`` as ``None``. When ``base_url`` is ``None``, both elements
-    are ``None``.
-  """
-  if not base_url:
-    return None, None
-
-  parsed_base_url = urlparse(base_url)
-  if (
-      not parsed_base_url.netloc.endswith('.googleapis.com')
-      or parsed_base_url.query
-      or parsed_base_url.fragment
-  ):
-    return base_url, None
-
-  path = parsed_base_url.path or ''
-  if not path or path == '/':
-    return base_url, None
-
-  version_match = _GOOGLE_API_VERSION_SUFFIX_PATTERN.fullmatch(path)
-  if not version_match:
-    return base_url, None
-
-  normalized_base_url = urlunparse(
-      parsed_base_url._replace(path='/', params='', query='', fragment='')
-  )
-  return normalized_base_url, version_match.group(1)

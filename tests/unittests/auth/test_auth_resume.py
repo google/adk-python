@@ -506,3 +506,303 @@ class TestStoreAuthResponse:
     assert stored is None
     assert "temp:oauth_cred" not in state
     assert self.exchanged_schemes == []
+
+  @pytest.mark.asyncio
+  @pytest.mark.parametrize(
+      "oauth2_kwargs",
+      [
+          {"auth_code": "code-123", "state": "attacker-state"},
+          {
+              "auth_response_uri": "https://cb?code=atk&state=attacker-state",
+              "state": "attacker-state",
+          },
+          {
+              "auth_response_uri": "https://cb?code=atk&state=attacker-state",
+              "state": "expected-state",
+          },
+          {"auth_response_uri": "https://cb?code=atk"},
+          {
+              "auth_response_uri": (
+                  "https://cb?code=atk&state=attacker-state"
+                  "&state=expected-state"
+              ),
+          },
+          {
+              "auth_response_uri": "https://cb?state=expected-state",
+              "auth_code": "atk",
+          },
+          {
+              "auth_response_uri": "https://cb?code=legit&state=expected-state",
+              "auth_code": "atk",
+          },
+          {
+              "auth_response_uri": (
+                  "https://[::1/callback?code=atk&state=expected-state"
+              ),
+          },
+          {
+              "auth_response_uri": (
+                  "https://cb?code=a&code=b&state=expected-state"
+              ),
+              "auth_code": "a",
+          },
+          {
+              "auth_response_uri": "https://cb?code=legit&state=expected-state",
+              "state": "attacker-state",
+          },
+          {
+              "auth_response_uri": "https://cb#code=legit&state=attacker-state",
+          },
+          {
+              "auth_response_uri": (
+                  "https://cb?code=x&state=&state=expected-state"
+              ),
+          },
+          {"access_token": "attacker-tok"},
+          {"auth_code": "code-123", "state": "état-\u2603"},
+      ],
+  )
+  async def test_rejects_mismatched_state_against_requested_config(
+      self, oauth2_kwargs
+  ):
+    """Rejects OAuth2 responses whose state mismatches requested config."""
+    requested = _oauth_auth_config(
+        credential_key="oauth_cred",
+        state_token="expected-state",
+    )
+    state = _empty_state()
+    response = AuthCredential(
+        auth_type=AuthCredentialTypes.OAUTH2,
+        oauth2=OAuth2Auth(**oauth2_kwargs),
+    )
+
+    stored = await store_auth_response(
+        requested=requested,
+        response=response.model_dump(
+            mode="json", exclude_none=True, by_alias=True
+        ),
+        state=state,
+        interrupt_id="int-1",
+    )
+
+    assert stored is None
+    assert "temp:oauth_cred" not in state
+    assert not self.exchanged_schemes
+
+  @pytest.mark.asyncio
+  async def test_rejects_non_oauth2_credential_when_oauth_state_expected(self):
+    """Rejects non-OAuth2 credentials when an OAuth state was issued."""
+    requested = _oauth_auth_config(
+        credential_key="oauth_cred",
+        state_token="expected-state",
+    )
+    state = _empty_state()
+    response = AuthCredential(
+        auth_type=AuthCredentialTypes.API_KEY,
+        api_key="injected-api-key",
+    )
+
+    stored = await store_auth_response(
+        requested=requested,
+        response=response.model_dump(
+            mode="json", exclude_none=True, by_alias=True
+        ),
+        state=state,
+        interrupt_id="int-1",
+    )
+
+    assert stored is None
+    assert "temp:oauth_cred" not in state
+    assert not self.exchanged_schemes
+
+  @pytest.mark.asyncio
+  @pytest.mark.parametrize(
+      "auth_response_uri",
+      [
+          "https://app.example.com/callback?code=code-1&state=expected-state",
+          "https://app.example.com/callback?code=code-1&state=expected-state#",
+          (
+              "https://app.example.com/callback"
+              "#access_token=tok-1&token_type=bearer&state=expected-state"
+          ),
+      ],
+  )
+  async def test_accepts_and_pins_valid_auth_response_uri_variants(
+      self, auth_response_uri
+  ):
+    """Accepts valid callback URIs and pins expected state on credential."""
+    requested = _oauth_auth_config(
+        credential_key="oauth_cred",
+        state_token="expected-state",
+    )
+    state = _empty_state()
+    response = AuthCredential(
+        auth_type=AuthCredentialTypes.OAUTH2,
+        oauth2=OAuth2Auth(auth_response_uri=auth_response_uri),
+    )
+
+    stored = await store_auth_response(
+        requested=requested,
+        response=response.model_dump(
+            mode="json", exclude_none=True, by_alias=True
+        ),
+        state=state,
+        interrupt_id="int-1",
+    )
+
+    assert stored is not None
+    assert state["temp:oauth_cred"].oauth2.state == "expected-state"
+    assert len(self.exchanged_credentials) == 1
+    assert self.exchanged_credentials[0].oauth2.state == "expected-state"
+
+  @pytest.mark.asyncio
+  async def test_expected_oauth_state_takes_precedence_and_clears_key(self):
+    """Uses expected_oauth_state over other sources and clears state key."""
+    requested = _oauth_auth_config(
+        credential_key="oauth_cred",
+        state_token="static-config-state",
+    )
+    state = _empty_state()
+    state[_oauth_state_key("int-1")] = "stale-session-state"
+    response = AuthCredential(
+        auth_type=AuthCredentialTypes.OAUTH2,
+        oauth2=OAuth2Auth(auth_code="code-123", state="event-issued-state"),
+    )
+
+    stored = await store_auth_response(
+        requested=requested,
+        response=response.model_dump(
+            mode="json", exclude_none=True, by_alias=True
+        ),
+        state=state,
+        interrupt_id="int-1",
+        expected_oauth_state="event-issued-state",
+    )
+
+    assert stored is not None
+    assert state[_oauth_state_key("int-1")] is None
+    assert state["temp:oauth_cred"].oauth2.state == "event-issued-state"
+
+  @pytest.mark.asyncio
+  async def test_preserves_recorded_oauth_state_when_response_is_rejected(self):
+    """Keeps recorded OAuth state intact when a response fails check."""
+    requested = _oauth_auth_config(credential_key="oauth_cred")
+    state = _empty_state()
+    state[_oauth_state_key("int-1")] = "expected-session-state"
+    response = AuthCredential(
+        auth_type=AuthCredentialTypes.OAUTH2,
+        oauth2=OAuth2Auth(auth_code="code-123", state="wrong-state"),
+    )
+
+    stored = await store_auth_response(
+        requested=requested,
+        response=response.model_dump(
+            mode="json", exclude_none=True, by_alias=True
+        ),
+        state=state,
+        interrupt_id="int-1",
+    )
+
+    assert stored is None
+    assert state[_oauth_state_key("int-1")] == "expected-session-state"
+
+  @pytest.mark.asyncio
+  @pytest.mark.parametrize("invalid_state", ["", 123, ["bad"]])
+  async def test_rejects_response_when_recorded_oauth_state_is_invalid(
+      self, invalid_state
+  ):
+    """Returns None when recorded OAuth state in session state is invalid."""
+    requested = _oauth_auth_config(credential_key="oauth_cred")
+    state = _empty_state()
+    state[_oauth_state_key("int-1")] = invalid_state
+    response = AuthCredential(
+        auth_type=AuthCredentialTypes.OAUTH2,
+        oauth2=OAuth2Auth(auth_code="code-123", state="any-state"),
+    )
+
+    stored = await store_auth_response(
+        requested=requested,
+        response=response.model_dump(
+            mode="json", exclude_none=True, by_alias=True
+        ),
+        state=state,
+        interrupt_id="int-1",
+    )
+
+    assert stored is None
+    assert "temp:oauth_cred" not in state
+    assert not self.exchanged_schemes
+
+  @pytest.mark.asyncio
+  async def test_rejects_lone_surrogate_state_without_crashing(self):
+    """Returns None cleanly when actual or expected state has a surrogate."""
+    requested = _oauth_auth_config(
+        credential_key="oauth_cred",
+        state_token="expected-state",
+    )
+    state = _empty_state()
+    surrogate_payload = {
+        "auth_type": "oauth2",
+        "oauth2": {"auth_code": "code-123", "state": "bad-\ud800"},
+    }
+
+    stored = await store_auth_response(
+        requested=requested,
+        response=surrogate_payload,
+        state=state,
+        interrupt_id="int-1",
+    )
+
+    assert stored is None
+    assert "temp:oauth_cred" not in state
+    assert not self.exchanged_schemes
+
+    surrogate_expected_state = _empty_state()
+    surrogate_expected_state[_oauth_state_key("int-2")] = "bad-\ud800"
+    valid_payload = {
+        "auth_type": "oauth2",
+        "oauth2": {"auth_code": "code-123", "state": "expected-state"},
+    }
+
+    stored_expected = await store_auth_response(
+        requested=_oauth_auth_config(credential_key="oauth_cred"),
+        response=valid_payload,
+        state=surrogate_expected_state,
+        interrupt_id="int-2",
+    )
+
+    assert stored_expected is None
+    assert "temp:oauth_cred" not in surrogate_expected_state
+    assert not self.exchanged_schemes
+
+  @pytest.mark.asyncio
+  async def test_rejects_empty_expected_or_requested_oauth_state(self):
+    """Fails closed when expected_oauth_state or requested state is ''."""
+    state = _empty_state()
+    valid_payload = {
+        "auth_type": "oauth2",
+        "oauth2": {"auth_code": "code-123", "state": ""},
+    }
+
+    stored_expected = await store_auth_response(
+        requested=_oauth_auth_config(credential_key="oauth_cred"),
+        response=valid_payload,
+        state=state,
+        interrupt_id="int-1",
+        expected_oauth_state="",
+    )
+    assert stored_expected is None
+    assert "temp:oauth_cred" not in state
+    assert not self.exchanged_schemes
+
+    stored_requested = await store_auth_response(
+        requested=_oauth_auth_config(
+            credential_key="oauth_cred", state_token=""
+        ),
+        response=valid_payload,
+        state=state,
+        interrupt_id="int-2",
+    )
+    assert stored_requested is None
+    assert "temp:oauth_cred" not in state
+    assert not self.exchanged_schemes

@@ -677,6 +677,101 @@ class TestScanNodeEvents:
     )
 
     assert results["node_a@1"].error_code == "ValueError"
+    assert results["node_a@1"].output is None
+
+  def test_scan_error_clears_failed_attempt_result(self):
+    """A failure clears output, route, and transfer while keeping branch."""
+    attempt_event = Event(
+        author="node_a",
+        node_info=NodeInfo(path="/wf@1/node_a@1"),
+        branch="node_a@1",
+        output="stale",
+        actions=EventActions(
+            route="stale_route", transfer_to_agent="stale_agent"
+        ),
+        invocation_id="test_id",
+    )
+    error_event = Event(
+        author="node_a",
+        node_info=NodeInfo(path="/wf@1/node_a@1"),
+        branch="node_a@1",
+        error_code="ValueError",
+        error_message="boom",
+        invocation_id="test_id",
+    )
+
+    results = _reconstruct_node_states(
+        [attempt_event, error_event],
+        "/wf@1",
+        invocation_id="test_id",
+        group_by_direct_child=True,
+    )
+
+    state = results["node_a@1"]
+    assert state.error_code == "ValueError"
+    assert state.output is None
+    assert state.route is None
+    assert state.transfer_to_agent is None
+    assert state.branch == "node_a@1"
+
+  @pytest.mark.parametrize(
+      ("retry_event", "expected_route"),
+      [
+          (
+              Event(
+                  author="node_a",
+                  node_info=NodeInfo(path="/wf@1/node_a@1"),
+                  actions=EventActions(state_delta={"k": "v"}),
+                  invocation_id="test_id",
+              ),
+              None,
+          ),
+          (
+              Event(
+                  author="node_a",
+                  node_info=NodeInfo(path="/wf@1/node_a@1"),
+                  actions=EventActions(route="retry_route"),
+                  invocation_id="test_id",
+              ),
+              "retry_route",
+          ),
+      ],
+      ids=["state_delta_only", "route_only"],
+  )
+  def test_scan_retry_without_output_does_not_revive_failed_attempt_result(
+      self, retry_event: Event, expected_route: str | None
+  ):
+    """A retry with no output does not inherit a failed attempt's result."""
+    failed_attempt_event = Event(
+        author="node_a",
+        node_info=NodeInfo(path="/wf@1/node_a@1"),
+        output="stale",
+        actions=EventActions(
+            route="stale_route", transfer_to_agent="stale_agent"
+        ),
+        invocation_id="test_id",
+    )
+    error_event = Event(
+        author="node_a",
+        node_info=NodeInfo(path="/wf@1/node_a@1"),
+        error_code="ValueError",
+        error_message="boom",
+        invocation_id="test_id",
+    )
+
+    results = _reconstruct_node_states(
+        [failed_attempt_event, error_event, retry_event],
+        "/wf@1",
+        invocation_id="test_id",
+        group_by_direct_child=True,
+    )
+
+    state = results["node_a@1"]
+    assert state.error_code is None
+    assert state.output is None
+    assert state.route == expected_route
+    assert state.transfer_to_agent is None
+    assert state.finished_after_resume is True
 
   def test_scan_output_on_the_error_event_is_not_a_failure(self):
     """An LlmAgent node's output rides on the response event, which carries a

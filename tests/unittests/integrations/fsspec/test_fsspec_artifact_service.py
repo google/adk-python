@@ -35,7 +35,6 @@ import sys
 import threading
 from types import SimpleNamespace
 from typing import Any
-from typing import Optional
 from unittest import mock
 import uuid
 
@@ -355,7 +354,7 @@ async def test_session_scoped_methods_require_session_id(
 
 @pytest.mark.parametrize("session_id", ["", "../ignored", "user", None])
 async def test_user_scoped_methods_ignore_session_id(
-    svc: FsspecArtifactService, session_id: Optional[str]
+    svc: FsspecArtifactService, session_id: str | None
 ) -> None:
   """User-scoped operations ignore placeholder or invalid session_id values."""
   scope = {"app_name": "app", "user_id": "u", "session_id": session_id}
@@ -474,9 +473,9 @@ class _FakeRapidStream:
       store: FakeFsspecObjectStore,
       key: str,
       *,
-      generation: Optional[int],
-      error_on_write: Optional[Exception] = None,
-      error_after_create: Optional[Exception] = None,
+      generation: int | None,
+      error_on_write: Exception | None = None,
+      error_after_create: Exception | None = None,
   ) -> None:
     self._store = store
     self._key = key
@@ -484,7 +483,7 @@ class _FakeRapidStream:
     self._error_on_write = error_on_write
     self._error_after_create = error_after_create
     self._buf = bytearray()
-    self.aaow: Optional[object] = None
+    self.aaow: object | None = None
     self.closed = False
 
   def _ensure_created(self) -> None:
@@ -512,31 +511,40 @@ class _FakeRapidStream:
     self._store.put(self._key, bytes(self._buf))
 
 
-class _FakeRapidStore(FakeFsspecObjectStore):
-  """Rapid GCS fake implementing gRPC-style open(generation=0) + setxattrs."""
+# Default bucket layout of _FakeGcsStore: a Rapid (zonal) bucket.
+_ZONAL_LAYOUT = SimpleNamespace(is_zonal=True)
+
+
+class _FakeGcsStore(FakeFsspecObjectStore):
+  """GCS fake with gRPC-style open(generation=0), setxattrs and a bucket lookup.
+
+  ``lookup_attr`` names the lookup method to expose (None exposes none), and
+  ``lookup_result`` is what it returns (a zonal layout by default).
+  """
 
   def __init__(
       self,
       *,
-      error_on_write: Optional[Exception] = None,
-      error_after_create: Optional[Exception] = None,
-      error_on_setxattrs: Optional[Exception] = None,
+      error_on_write: Exception | None = None,
+      error_after_create: Exception | None = None,
+      error_on_setxattrs: Exception | None = None,
+      lookup_attr: str | None = "_sync_lookup_bucket_layout",
+      lookup_result: Any = _ZONAL_LAYOUT,
   ) -> None:
     super().__init__()
     self.open_calls: list[tuple[str, str, dict[str, Any]]] = []
     self.streams: list[_FakeRapidStream] = []
-    self.setxattrs_calls: list[tuple[str, Optional[str], dict[str, Any]]] = []
+    self.setxattrs_calls: list[tuple[str, str | None, dict[str, Any]]] = []
     self.removed_keys: list[str] = []
     self._error_on_write = error_on_write
     self._error_after_create = error_after_create
     self._error_on_setxattrs = error_on_setxattrs
+    if lookup_attr is not None:
+      setattr(self, lookup_attr, lambda bucket: lookup_result)
 
   def split_path(self, path: str) -> tuple[str, str, None]:
     bucket, _, key = self._strip_protocol(path).partition("/")
     return bucket, key, None
-
-  def _sync_lookup_bucket_type(self, bucket: str) -> str:
-    return "ZONAL_HIERARCHICAL"
 
   def open(
       self, path: str, mode: str = "rb", **kwargs: Any
@@ -556,7 +564,7 @@ class _FakeRapidStore(FakeFsspecObjectStore):
   def setxattrs(
       self,
       path: str,
-      content_type: Optional[str] = None,
+      content_type: str | None = None,
       **metadata_kwargs: Any,
   ) -> dict[str, Any]:
     self.setxattrs_calls.append((path, content_type, dict(metadata_kwargs)))
@@ -569,9 +577,19 @@ class _FakeRapidStore(FakeFsspecObjectStore):
     super().rm_file(path)
 
 
-async def test_save_artifact_rapid_gcs_applies_metadata_via_setxattrs() -> None:
+@pytest.mark.parametrize(
+    ("lookup_attr", "lookup_result"),
+    [
+        ("_sync_lookup_bucket_layout", SimpleNamespace(is_zonal=True)),
+        ("_sync_lookup_bucket_type", "ZONAL_HIERARCHICAL"),
+    ],
+)
+async def test_save_artifact_rapid_gcs_applies_metadata_via_setxattrs(
+    lookup_attr: str,
+    lookup_result: Any,
+) -> None:
   """Rapid GCS uses exclusive finalized open() and patches metadata/MIME."""
-  rapid = _FakeRapidStore()
+  rapid = _FakeGcsStore(lookup_attr=lookup_attr, lookup_result=lookup_result)
   service = FsspecArtifactService("gs://rapid-bucket", fs=rapid)
 
   await service.save_artifact(
@@ -622,7 +640,7 @@ async def test_save_artifact_rapid_gcs_retries_on_precondition_collision() -> (
     None
 ):
   """Rapid generation=0 collision maps to FileExistsError and retries."""
-  rapid = _FakeRapidStore()
+  rapid = _FakeGcsStore()
   rapid.put(
       "rapid-bucket/app/u/s/note.txt/0",
       b"existing",
@@ -652,7 +670,7 @@ async def test_save_artifact_rapid_gcs_reraises_error_before_create() -> None:
   Another writer may own the key, so nothing is removed when our create never
   succeeded.
   """
-  rapid = _FakeRapidStore(error_on_write=PermissionError("denied"))
+  rapid = _FakeGcsStore(error_on_write=PermissionError("denied"))
   service = FsspecArtifactService("gs://rapid-bucket", fs=rapid)
 
   with pytest.raises(PermissionError, match="denied"):
@@ -668,7 +686,7 @@ async def test_save_artifact_rapid_gcs_removes_partial_object_on_failure() -> (
     None
 ):
   """A write failing after the exclusive create removes the partial object."""
-  rapid = _FakeRapidStore(error_after_create=TimeoutError("stream reset"))
+  rapid = _FakeGcsStore(error_after_create=TimeoutError("stream reset"))
   service = FsspecArtifactService("gs://rapid-bucket", fs=rapid)
 
   with pytest.raises(TimeoutError, match="stream reset"):
@@ -689,7 +707,7 @@ async def test_save_artifact_rapid_gcs_removes_object_on_setxattrs_error() -> (
   Without this, the version would survive without ``adkIsText`` and later load
   as raw bytes instead of the text that was saved.
   """
-  rapid = _FakeRapidStore(error_on_setxattrs=ConnectionError("patch failed"))
+  rapid = _FakeGcsStore(error_on_setxattrs=ConnectionError("patch failed"))
   service = FsspecArtifactService("gs://rapid-bucket", fs=rapid)
 
   with pytest.raises(ConnectionError, match="patch failed"):
@@ -705,7 +723,7 @@ async def test_save_artifact_rapid_gcs_cleanup_failure_keeps_original_error(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
   """If removing the failed version also fails, the save error still wins."""
-  rapid = _FakeRapidStore(error_on_setxattrs=ConnectionError("patch failed"))
+  rapid = _FakeGcsStore(error_on_setxattrs=ConnectionError("patch failed"))
   service = FsspecArtifactService("gs://rapid-bucket", fs=rapid)
 
   with mock.patch.object(
@@ -738,7 +756,7 @@ async def test_save_artifact_rapid_gcs_rejects_reserved_setxattrs_keys(
     reserved_key: str,
 ) -> None:
   """Rapid GCS rejects custom_metadata keys that collide with setxattrs."""
-  rapid = _FakeRapidStore()
+  rapid = _FakeGcsStore()
   service = FsspecArtifactService("gs://rapid-bucket", fs=rapid)
 
   with pytest.raises(InputValidationError, match=reserved_key):
@@ -753,20 +771,24 @@ async def test_save_artifact_rapid_gcs_rejects_reserved_setxattrs_keys(
   assert rapid.setxattrs_calls == []
 
 
-async def test_save_artifact_standard_gcs_lookup_passes_upload_kwargs() -> None:
+@pytest.mark.parametrize(
+    ("lookup_attr", "lookup_result"),
+    [
+        ("_sync_lookup_bucket_layout", SimpleNamespace(is_zonal=False)),
+        ("_sync_lookup_bucket_layout", None),
+        ("_sync_lookup_bucket_type", "REGIONAL"),
+        (None, None),
+    ],
+)
+async def test_save_artifact_standard_gcs_lookup_passes_upload_kwargs(
+    lookup_attr: str | None,
+    lookup_result: Any,
+) -> None:
   """Non-Rapid gcsfs buckets pass content_type and metadata to pipe_file."""
-
-  class _FakeRegionalGcsStore(FakeFsspecObjectStore):
-
-    def split_path(self, path: str) -> tuple[str, str, None]:
-      bucket, _, key = self._strip_protocol(path).partition("/")
-      return bucket, key, None
-
-    def _sync_lookup_bucket_type(self, bucket: str) -> str:
-      return "REGIONAL"
-
-  regional = _FakeRegionalGcsStore()
-  service = FsspecArtifactService("gs://std-bucket", fs=regional)
+  gcs_store = _FakeGcsStore(
+      lookup_attr=lookup_attr, lookup_result=lookup_result
+  )
+  service = FsspecArtifactService("gs://std-bucket", fs=gcs_store)
 
   await service.save_artifact(
       **SCOPE,
@@ -778,6 +800,34 @@ async def test_save_artifact_standard_gcs_lookup_passes_upload_kwargs() -> None:
   assert loaded == types.Part.from_bytes(
       data=b"bytes", mime_type="application/octet-stream"
   )
+  assert not gcs_store.open_calls
+  assert not gcs_store.setxattrs_calls
+
+
+async def test_save_artifact_warns_once_without_bucket_lookup(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+  """A Rapid-capable gcsfs without a known bucket lookup warns once."""
+  gcs_store = _FakeGcsStore(lookup_attr=None)
+  # ExtendedGcsFileSystem's writer hook, which marks it as able to write Rapid.
+  setattr(gcs_store, "_init_aaow", lambda *args, **kwargs: None)
+  service = FsspecArtifactService("gs://std-bucket", fs=gcs_store)
+
+  with caplog.at_level(logging.WARNING):
+    for filename in ("first.bin", "second.bin"):
+      await service.save_artifact(
+          **SCOPE,
+          filename=filename,
+          artifact=types.Part(inline_data=types.Blob(data=b"bytes")),
+      )
+
+  warnings = [
+      record
+      for record in caplog.records
+      if "Can't tell whether GCS buckets are Rapid" in record.getMessage()
+  ]
+  assert len(warnings) == 1
+  assert not gcs_store.open_calls
 
 
 @pytest.mark.parametrize(
@@ -959,16 +1009,18 @@ async def test_untyped_file_data_preserves_none_mime_type(
                 "metadata": {
                     "adkFileUri": "gs://x/v.mp4",
                     "adkFileMimeType": "video/mp4",
-                    "adkDisplayName": "ignored",
+                    "adkDisplayName": "Reference video.mp4",
                 },
             },
             types.Part(
                 file_data=types.FileData(
-                    file_uri="gs://x/v.mp4", mime_type="video/mp4"
+                    file_uri="gs://x/v.mp4",
+                    mime_type="video/mp4",
+                    display_name="Reference video.mp4",
                 )
             ),
             "video/mp4",
-            id="file-reference-prefers-adk-mime",
+            id="file-reference-uses-adk-mime-and-display-name",
         ),
         pytest.param(
             "a.pdf",
@@ -1252,7 +1304,7 @@ async def test_s3_metadata_keys_follow_s3_key_rules() -> None:
 )
 async def test_s3_rejects_metadata_it_cannot_store(
     artifact: types.Part,
-    custom_metadata: Optional[dict[str, Any]],
+    custom_metadata: dict[str, Any] | None,
     match: str,
 ) -> None:
   s3 = FakeS3ObjectStore()
@@ -1962,7 +2014,9 @@ def _compatibility_artifacts() -> dict[str, types.Part]:
       "docs/versions/v2.md": types.Part(text="nested"),
       "external.pdf": types.Part(
           file_data=types.FileData(
-              file_uri="gs://other/x.pdf", mime_type="application/pdf"
+              file_uri="gs://other/x.pdf",
+              mime_type="application/pdf",
+              display_name="External report",
           )
       ),
       "untyped.bin": types.Part(

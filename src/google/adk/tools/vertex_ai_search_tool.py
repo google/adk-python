@@ -15,7 +15,6 @@
 from __future__ import annotations
 
 import logging
-from typing import Optional
 from typing import TYPE_CHECKING
 
 from google.genai import types
@@ -64,16 +63,14 @@ class VertexAiSearchTool(BaseTool):
   def __init__(
       self,
       *,
-      data_store_id: Optional[str] = None,
-      data_store_specs: Optional[
-          list[types.VertexAISearchDataStoreSpec]
-      ] = None,
-      search_engine_id: Optional[str] = None,
-      filter: Optional[str] = None,
-      max_results: Optional[int] = None,
+      data_store_id: str | None = None,
+      data_store_specs: list[types.VertexAISearchDataStoreSpec] | None = None,
+      search_engine_id: str | None = None,
+      filter: str | None = None,
+      max_results: int | None = None,
       bypass_multi_tools_limit: bool = False,
-      name: Optional[str] = None,
-      description: Optional[str] = None,
+      name: str | None = None,
+      description: str | None = None,
   ):
     """Initializes the Vertex AI Search tool.
 

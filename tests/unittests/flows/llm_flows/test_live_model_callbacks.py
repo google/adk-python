@@ -29,6 +29,7 @@ from google.adk.flows.llm_flows.base_llm_flow import BaseLlmFlow
 from google.adk.live import _live_llm_flow
 from google.adk.live import LiveRequest
 from google.adk.live import LiveRequestQueue
+from google.adk.live._context_updater import ContextUpdater
 from google.adk.live._flow_utils import _ReconnectMode
 from google.adk.live._flow_utils import _ReconnectSentinel
 from google.adk.models.llm_request import LlmRequest
@@ -144,9 +145,15 @@ async def _collect_receive(
   llm_request = llm_request if llm_request is not None else LlmRequest()
   events = []
   try:
+    context_updater = ContextUpdater(
+        flow=flow,
+        llm_connection=connection,
+        invocation_context=invocation_context,
+        llm_request=llm_request,
+    )
     async with testing_utils.Aclosing(
         _live_llm_flow.receive_from_model(
-            flow, connection, invocation_context, llm_request
+            flow, connection, invocation_context, llm_request, context_updater
         )
     ) as agen:
       async for event in agen:
@@ -187,11 +194,19 @@ async def _drive_send(flow, invocation_context, requests, llm_request=None):
   invocation_context.live_request_queue.close()
   connection = _fake_send_connection()
   try:
+    llm_request = llm_request if llm_request is not None else LlmRequest()
+    context_updater = ContextUpdater(
+        flow=flow,
+        llm_connection=connection,
+        invocation_context=invocation_context,
+        llm_request=llm_request,
+    )
     await _live_llm_flow.send_to_model(
         flow,
         connection,
         invocation_context,
-        llm_request if llm_request is not None else LlmRequest(),
+        llm_request,
+        context_updater,
     )
   finally:
     consumer.cancel()

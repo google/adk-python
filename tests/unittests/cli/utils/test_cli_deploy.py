@@ -27,6 +27,7 @@ import sys
 import types
 from typing import Any
 from typing import Callable
+from typing import Iterator
 from unittest import mock
 
 import click
@@ -78,6 +79,36 @@ def _allow_origins_args(dockerfile_content: str) -> List[str]:
 
 
 # Fixtures
+_AGENTPLATFORM_SHIM_PACKAGES = (
+    "src.google.adk.dependencies",
+    "google.adk.dependencies",
+)
+
+
+def _evict_agentplatform_shim(package_name: str) -> None:
+  sys.modules.pop(f"{package_name}._agentplatform", None)
+  deps_pkg = sys.modules.get(package_name)
+  if deps_pkg is not None:
+    deps_pkg.__dict__.pop("_agentplatform", None)
+
+
+@pytest.fixture(autouse=True)
+def _isolate_agentplatform_shim() -> Iterator[None]:
+  """Evict the agentplatform shim if this test caused its initial import."""
+  missing_before = [
+      pkg
+      for pkg in _AGENTPLATFORM_SHIM_PACKAGES
+      if f"{pkg}._agentplatform" not in sys.modules
+  ]
+  for pkg in missing_before:
+    _evict_agentplatform_shim(pkg)
+  try:
+    yield
+  finally:
+    for pkg in missing_before:
+      _evict_agentplatform_shim(pkg)
+
+
 @pytest.fixture(autouse=True)
 def _mute_click(monkeypatch: pytest.MonkeyPatch) -> None:
   """Suppress click.echo to keep test output clean."""
@@ -4336,11 +4367,11 @@ def test_to_agent_engine_dockerfile_includes_agent_import_check_when_enabled(
   monkeypatch.setattr(shutil, "rmtree", _Recorder())
   captured: List[Dict[str, Any]] = []
   recording_agentplatform = _make_recording_agentplatform(captured)
+  monkeypatch.setitem(sys.modules, "agentplatform", recording_agentplatform)
   monkeypatch.setattr(
       "src.google.adk.dependencies._agentplatform.agentplatform",
       recording_agentplatform,
   )
-  monkeypatch.setitem(sys.modules, "agentplatform", recording_agentplatform)
   src_dir = agent_dir(False, False)
   tmp_dir = src_dir.parent / "tmp"
 
@@ -4399,11 +4430,11 @@ def test_to_agent_engine_dockerfile_omits_agent_import_check_when_skipped(
   monkeypatch.setattr(shutil, "rmtree", _Recorder())
   captured: List[Dict[str, Any]] = []
   recording_agentplatform = _make_recording_agentplatform(captured)
+  monkeypatch.setitem(sys.modules, "agentplatform", recording_agentplatform)
   monkeypatch.setattr(
       "src.google.adk.dependencies._agentplatform.agentplatform",
       recording_agentplatform,
   )
-  monkeypatch.setitem(sys.modules, "agentplatform", recording_agentplatform)
   src_dir = agent_dir(False, False)
   tmp_dir = src_dir.parent / "tmp"
 
@@ -4456,11 +4487,11 @@ def test_to_agent_engine_gates_agent_import_check_by_adk_version(
   monkeypatch.setattr(shutil, "rmtree", _Recorder())
   captured: List[Dict[str, Any]] = []
   recording_agentplatform = _make_recording_agentplatform(captured)
+  monkeypatch.setitem(sys.modules, "agentplatform", recording_agentplatform)
   monkeypatch.setattr(
       "src.google.adk.dependencies._agentplatform.agentplatform",
       recording_agentplatform,
   )
-  monkeypatch.setitem(sys.modules, "agentplatform", recording_agentplatform)
   src_dir = agent_dir(False, False)
   tmp_dir = src_dir.parent / "tmp"
 
@@ -4622,11 +4653,11 @@ def _deploy_and_run_agent_import_check(
   monkeypatch.setattr(shutil, "rmtree", _Recorder())
   captured: List[Dict[str, Any]] = []
   recording_agentplatform = _make_recording_agentplatform(captured)
+  monkeypatch.setitem(sys.modules, "agentplatform", recording_agentplatform)
   monkeypatch.setattr(
       "src.google.adk.dependencies._agentplatform.agentplatform",
       recording_agentplatform,
   )
-  monkeypatch.setitem(sys.modules, "agentplatform", recording_agentplatform)
 
   cli_deploy.to_agent_engine(
       agent_folder=str(agent_src_dir),
@@ -4980,11 +5011,11 @@ def test_to_agent_engine_startup_import_check_supports_runtime_env_vars_without_
   monkeypatch.setattr(shutil, "rmtree", _Recorder())
   captured: List[Dict[str, Any]] = []
   recording_agentplatform = _make_recording_agentplatform(captured)
+  monkeypatch.setitem(sys.modules, "agentplatform", recording_agentplatform)
   monkeypatch.setattr(
       "src.google.adk.dependencies._agentplatform.agentplatform",
       recording_agentplatform,
   )
-  monkeypatch.setitem(sys.modules, "agentplatform", recording_agentplatform)
 
   counter_file = tmp_path / "env_load_count.txt"
   pkg_dir = tmp_path / "env_dependent_agent"

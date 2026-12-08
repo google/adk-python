@@ -24,10 +24,10 @@ from typing import Any
 from ....tools.base_tool import BaseTool
 from ....tools.function_tool import FunctionTool
 from ....tools.tool_context import ToolContext
-from ....utils._sync_runner import _get_tool_thread_pool as _get_tool_thread_pool
-from ....utils._sync_runner import _TOOL_THREAD_POOL_LOCK as _TOOL_THREAD_POOL_LOCK
-from ....utils._sync_runner import _TOOL_THREAD_POOLS as _TOOL_THREAD_POOLS
-from ....utils._sync_runner import _use_executor_for_sync_callables
+from ....utils._sync_runner import get_tool_thread_pool as get_tool_thread_pool
+from ....utils._sync_runner import TOOL_THREAD_POOL_LOCK as TOOL_THREAD_POOL_LOCK
+from ....utils._sync_runner import TOOL_THREAD_POOLS as TOOL_THREAD_POOLS
+from ....utils._sync_runner import use_executor_for_sync_callables
 
 
 def _is_sync_tool(tool: BaseTool) -> bool:
@@ -88,10 +88,10 @@ async def _call_tool_in_thread_pool(
   from ....tools._node_tool import NodeTool
 
   loop = asyncio.get_running_loop()
-  executor = _get_tool_thread_pool(max_workers)
+  executor = get_tool_thread_pool(max_workers)
 
   if _is_sync_tool(tool) and isinstance(tool, (FunctionTool, NodeTool)):
-    with _use_executor_for_sync_callables(executor):
+    with use_executor_for_sync_callables(executor):
       return await tool.run_async(args=args, tool_context=tool_context)
   if isinstance(tool, NodeTool):
     return await tool.run_async(args=args, tool_context=tool_context)
