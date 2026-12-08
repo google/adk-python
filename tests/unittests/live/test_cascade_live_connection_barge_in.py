@@ -25,7 +25,6 @@ import asyncio
 from contextlib import aclosing
 from typing import AsyncGenerator
 from typing import AsyncIterator
-from typing import Optional
 
 from google.adk.live import _cascade_live_connection
 from google.adk.live import AgentSpokenOutput
@@ -121,7 +120,7 @@ class BurstTts(LiveEgress):
       ms_per_sentence: float,
       *,
       hold: bool = True,
-      fail_on: Optional[str] = None,
+      fail_on: str | None = None,
       trailing_ms: float = 0,
   ) -> None:
     self.synthesized: list[str] = []

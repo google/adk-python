@@ -108,7 +108,7 @@ async def start_as_current_node_span(
   consumer that may close the stream from another task, and `context_api.detach`
   logs that failure instead of raising, so the span would stay attached to the
   consumer and everything traced there afterwards would be parented to a span
-  that has already ended (b/485899016). To stream events out of a scope, drive
+  that has already ended. To stream events out of a scope, drive
   them through `_instrumentation.stream_in_scope` instead.
 
   Args:
@@ -173,6 +173,7 @@ def _invoke_workflow_span(
           _use_invoke_workflow_span(
               workflow.name,
               context.session.id,
+              invocation_id=context.invocation_id,
               otel_context=context.telemetry_context.otel_context,
               telemetry_config=_telemetry_config_from_invocation_context(
                   context.get_invocation_context()
@@ -202,12 +203,15 @@ def _invoke_node_span(
   Holds the span attached across the yield, so the caller must only await
   inside the block. See `start_as_current_node_span`.
   """
+  attributes: dict[str, AttributeValue] = {
+      GEN_AI_OPERATION_NAME: "invoke_node",
+      GEN_AI_CONVERSATION_ID: context.session.id,
+  }
+  if context.invocation_id:
+    attributes["gcp.vertex.agent.invocation_id"] = context.invocation_id
   with _start_as_current_span(
       f"invoke_node {node.name}",
-      attributes={
-          GEN_AI_OPERATION_NAME: "invoke_node",
-          GEN_AI_CONVERSATION_ID: context.session.id,
-      },
+      attributes=attributes,
       context=context.telemetry_context.otel_context,
   ) as span:
     tel_ctx = TelemetryContext(otel_context=context_api.get_current())
@@ -231,6 +235,7 @@ def _use_invoke_workflow_span(
     workflow_name: str,
     conversation_id: str,
     *,
+    invocation_id: str | None = None,
     otel_context: context_api.Context | None = None,
     telemetry_config: TelemetryConfig | None = None,
     get_recorded_error: Callable[[], BaseException | None] | None = None,
@@ -244,6 +249,8 @@ def _use_invoke_workflow_span(
   Args:
     workflow_name: The workflow being invoked.
     conversation_id: Session/conversation id, stamped on the span.
+    invocation_id: Optional ADK invocation id, stamped on the span when known at
+      span start.
     otel_context: Context to open the span under; defaults to the one in force.
     telemetry_config: The run's config, carrying the experimental opt-in. Read
       only for a root scope; a nested one inherits the decision already made.
@@ -257,7 +264,7 @@ def _use_invoke_workflow_span(
     context is handed back by value rather than attached, so a caller that
     streams events out of the block can drive them with
     `_instrumentation.stream_in_scope` instead of holding an attach token
-    across a yield (b/485899016). A caller that only awaits inside the block
+    across a yield. A caller that only awaits inside the block
     attaches it itself with `_instrumentation._using`.
   """
   from . import _instrumentation  # pylint: disable=g-import-not-at-top
@@ -278,6 +285,8 @@ def _use_invoke_workflow_span(
     attributes[GEN_AI_WORKFLOW_NESTED] = True
   if workflow_name:
     attributes["gen_ai.workflow.name"] = workflow_name
+  if invocation_id:
+    attributes["gcp.vertex.agent.invocation_id"] = invocation_id
 
   span_name = (
       f"invoke_workflow {workflow_name}" if workflow_name else "invoke_workflow"

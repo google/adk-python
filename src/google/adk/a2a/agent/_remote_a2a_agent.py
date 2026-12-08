@@ -69,6 +69,8 @@ from ...utils._agent_mode import TaskAgentMode
 from ...utils._function_call_names import CLIENT_FUNCTION_CALL_NAMES
 from ...utils._function_call_names import REQUEST_EUC_FUNCTION_CALL_NAME
 from ...utils.context_utils import Aclosing
+from ..converters._file_uri_policy import DisallowedAction
+from ..converters._file_uri_policy import FileUriPolicy
 from ..converters.event_converter import convert_a2a_message_to_event
 from ..converters.event_converter import convert_a2a_task_to_event
 from ..converters.event_converter import convert_event_to_a2a_message
@@ -76,6 +78,7 @@ from ..converters.part_converter import A2APartToGenAIPartConverter
 from ..converters.part_converter import convert_a2a_part_to_genai_part
 from ..converters.part_converter import convert_genai_part_to_a2a_part
 from ..converters.part_converter import GenAIPartToA2APartConverter
+from ..converters.part_converter import make_a2a_part_converter
 from ..converters.to_adk_event import _artifact_event_id
 from ..converters.to_adk_event import _create_mock_function_call_for_required_user_input
 from ..converters.to_adk_event import _TASK_RESPONSE_BOUNDARY_STATES
@@ -843,6 +846,20 @@ class RemoteA2aAgent(BaseAgent):
     self._full_history_when_stateless_param = full_history_when_stateless
     self._context_builder = context_builder
     self._config = config or A2aRemoteAgentConfig()
+    policy = getattr(self._config, "file_uri_policy", None)
+    if (
+        isinstance(policy, FileUriPolicy)
+        and self._a2a_part_converter is not convert_a2a_part_to_genai_part
+    ):
+      raise ValueError(
+          "Set file_uri_policy or a2a_part_converter, not both; a custom"
+          " converter can delegate to make_a2a_part_converter(policy)."
+      )
+    self._policy_part_converter: A2APartToGenAIPartConverter | None = (
+        make_a2a_part_converter(policy)
+        if isinstance(policy, FileUriPolicy)
+        else None
+    )
 
     if not use_legacy:
       if self._config.request_interceptors is None:
@@ -1679,10 +1696,23 @@ class RemoteA2aAgent(BaseAgent):
           is not A2aRemoteAgentConfig.model_fields[name].default
       ):
         return False
+    policy = getattr(self._config, "file_uri_policy", None)
+    if (
+        isinstance(policy, FileUriPolicy)
+        and policy.on_disallowed is not DisallowedAction.PLACEHOLDER
+    ):
+      return False
     return not any(
         interceptor.after_request is not None
         for interceptor in self._config.request_interceptors or []
     )
+
+  def _resolve_a2a_part_converter(
+      self, fallback: A2APartToGenAIPartConverter
+  ) -> A2APartToGenAIPartConverter:
+    if self._policy_part_converter is not None:
+      return self._policy_part_converter
+    return fallback
 
   async def _handle_a2a_response(
       self,
@@ -1699,6 +1729,7 @@ class RemoteA2aAgent(BaseAgent):
       Event object representing the response, or None if no event should be
       emitted.
     """
+    part_converter = self._resolve_a2a_part_converter(self._a2a_part_converter)
     try:
       if isinstance(a2a_response, tuple):
         task, update = a2a_response
@@ -1714,7 +1745,7 @@ class RemoteA2aAgent(BaseAgent):
           # response for a non-streaming task, which is the full task state.
           # We process this to get the initial message.
           event = convert_a2a_task_to_event(
-              task, self.name, ctx, self._a2a_part_converter
+              task, self.name, ctx, part_converter
           )
           if not event:
             if _is_failed_status(getattr(task, "status", None)):
@@ -1766,7 +1797,7 @@ class RemoteA2aAgent(BaseAgent):
                     _status_message,
                     self.name,
                     ctx,
-                    self._a2a_part_converter,
+                    part_converter,
                 )
                 if _status_message
                 else None
@@ -1778,7 +1809,7 @@ class RemoteA2aAgent(BaseAgent):
           elif _status_message:
             # This is a streaming task status update with a message.
             event = convert_a2a_message_to_event(
-                _status_message, self.name, ctx, self._a2a_part_converter
+                _status_message, self.name, ctx, part_converter
             )
             if not event:
               return None
@@ -1820,7 +1851,7 @@ class RemoteA2aAgent(BaseAgent):
               ),
               self.name,
               ctx,
-              self._a2a_part_converter,
+              part_converter,
           )
           if not event:
             return None
@@ -1847,7 +1878,7 @@ class RemoteA2aAgent(BaseAgent):
       elif isinstance(a2a_response, A2AMessage):
         _warn_if_peer_metadata_has_state_delta(a2a_response)
         event = convert_a2a_message_to_event(
-            a2a_response, self.name, ctx, self._a2a_part_converter
+            a2a_response, self.name, ctx, part_converter
         )
         if not event:
           return None
@@ -1897,6 +1928,9 @@ class RemoteA2aAgent(BaseAgent):
       Event object representing the response, or None if no event should be
       emitted.
     """
+    part_converter = self._resolve_a2a_part_converter(
+        self._config.a2a_part_converter
+    )
     try:
       if isinstance(a2a_response, tuple):
         task, update = a2a_response
@@ -1905,7 +1939,7 @@ class RemoteA2aAgent(BaseAgent):
           # This is the initial response for a streaming task or the complete
           # response for a non-streaming task.
           event = self._config.a2a_task_converter(
-              task, self.name, ctx, self._config.a2a_part_converter
+              task, self.name, ctx, part_converter
           )
           if not event:
             if _is_failed_status(getattr(task, "status", None)):
@@ -1921,7 +1955,7 @@ class RemoteA2aAgent(BaseAgent):
         elif isinstance(update, A2ATaskStatusUpdateEvent):
           # This is a streaming task status update.
           event = self._config.a2a_status_update_converter(
-              update, self.name, ctx, self._config.a2a_part_converter
+              update, self.name, ctx, part_converter
           )
           if _is_failed_status(getattr(update, "status", None)) or (
               _is_failed_status(getattr(task, "status", None))
@@ -1932,7 +1966,7 @@ class RemoteA2aAgent(BaseAgent):
         elif isinstance(update, A2ATaskArtifactUpdateEvent):
           # This is a streaming task artifact update.
           event = self._config.a2a_artifact_update_converter(
-              update, self.name, ctx, self._config.a2a_part_converter
+              update, self.name, ctx, part_converter
           )
         if not event:
           return None
@@ -1946,7 +1980,7 @@ class RemoteA2aAgent(BaseAgent):
       # Otherwise, it's a regular A2AMessage.
       elif isinstance(a2a_response, A2AMessage):
         event = self._config.a2a_message_converter(
-            a2a_response, self.name, ctx, self._config.a2a_part_converter
+            a2a_response, self.name, ctx, part_converter
         )
         if not event:
           return None

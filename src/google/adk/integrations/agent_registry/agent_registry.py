@@ -26,8 +26,6 @@ import threading
 from typing import Any
 from typing import Callable
 from typing import cast
-from typing import Dict
-from typing import List
 from typing import Literal
 from typing import Mapping
 from typing import TypedDict
@@ -133,12 +131,12 @@ class AgentRegistrySingleMcpToolset(McpToolset):
     self._continue_uri = continue_uri
     self._rebind_lock = threading.Lock()
 
-  def __getstate__(self) -> Dict[str, Any]:
-    state: Dict[str, Any] = super().__getstate__()  # type: ignore[no-untyped-call]
+  def __getstate__(self) -> dict[str, Any]:
+    state: dict[str, Any] = super().__getstate__()  # type: ignore[no-untyped-call]
     state.pop("_rebind_lock", None)
     return state
 
-  def __setstate__(self, state: Dict[str, Any]) -> None:
+  def __setstate__(self, state: dict[str, Any]) -> None:
     super().__setstate__(state)  # type: ignore[no-untyped-call]
     self._rebind_lock = threading.Lock()
     if "_continue_uri" not in state:
@@ -232,8 +230,8 @@ class AgentRegistrySingleMcpToolset(McpToolset):
   @override
   async def get_tools(
       self, readonly_context: ReadonlyContext | None = None
-  ) -> List[BaseTool]:
-    tools: List[BaseTool] = await super().get_tools(readonly_context)
+  ) -> list[BaseTool]:
+    tools: list[BaseTool] = await super().get_tools(readonly_context)
 
     # Noop if there is no destination_resource_id
     if self.destination_resource_id is None:
@@ -279,13 +277,13 @@ class Endpoint(TypedDict, total=False):
   endpointId: str
   displayName: str
   description: str
-  interfaces: List[Interface]
+  interfaces: list[Interface]
   createTime: str
   updateTime: str
-  attributes: Dict[str, Any]
+  attributes: dict[str, Any]
 
 
-def _update_time_key(binding: Dict[str, Any]) -> tuple[str, str]:
+def _update_time_key(binding: dict[str, Any]) -> tuple[str, str]:
   """Returns a sort key for a binding's `updateTime`, which is always in UTC."""
   # The fraction has 0, 3, 6 or 9 digits, so pad it before comparing.
   seconds, _, fraction = (
@@ -295,8 +293,8 @@ def _update_time_key(binding: Dict[str, Any]) -> tuple[str, str]:
 
 
 def _select_auth_provider_binding(
-    bindings: List[Dict[str, Any]], resource_name: str
-) -> Dict[str, Any] | None:
+    bindings: list[dict[str, Any]], resource_name: str
+) -> dict[str, Any] | None:
   """Returns the `authProviderBinding` of the most recently updated binding.
 
   Args:
@@ -306,7 +304,7 @@ def _select_auth_provider_binding(
   if not bindings:
     return None
   newest = max(bindings, key=_update_time_key)
-  auth_provider_binding: Dict[str, Any] = newest["authProviderBinding"]
+  auth_provider_binding: dict[str, Any] = newest["authProviderBinding"]
   chosen = auth_provider_binding["authProvider"]
   auth_providers = sorted(
       {b["authProviderBinding"]["authProvider"] for b in bindings}
@@ -324,7 +322,7 @@ def _select_auth_provider_binding(
 
 
 def _scheme_from_binding(
-    auth_provider_binding: Dict[str, Any] | None, continue_uri: str | None
+    auth_provider_binding: dict[str, Any] | None, continue_uri: str | None
 ) -> GcpAuthProviderScheme | None:
   """Builds the auth scheme for a binding's auth provider.
 
@@ -362,7 +360,7 @@ class AgentRegistry:
       project_id: str | None = None,
       location: str | None = None,
       header_provider: (
-          Callable[[ReadonlyContext], Dict[str, str]] | None
+          Callable[[ReadonlyContext], dict[str, str]] | None
       ) = None,
   ):
     """Initializes the AgentRegistry client.
@@ -420,7 +418,7 @@ class AgentRegistry:
       if self._session is None:
         self._connect()
 
-  def __getstate__(self) -> Dict[str, Any]:
+  def __getstate__(self) -> dict[str, Any]:
     state = self.__dict__.copy()
     # Toolsets built here are pickled when an agent is deployed. Carrying the
     # credentials along would ship the deployer's default credentials, refresh
@@ -432,12 +430,12 @@ class AgentRegistry:
     del state["_auth_refresh_lock"]
     return state
 
-  def __setstate__(self, state: Dict[str, Any]) -> None:
+  def __setstate__(self, state: dict[str, Any]) -> None:
     self.__dict__.update(state)
     self._connect_lock = threading.Lock()
     self._auth_refresh_lock = threading.Lock()
 
-  def _get_auth_headers(self) -> Dict[str, str]:
+  def _get_auth_headers(self) -> dict[str, str]:
     """Refreshes credentials if needed and returns authorization headers."""
     self._ensure_connected()
     with self._auth_refresh_lock:
@@ -459,10 +457,10 @@ class AgentRegistry:
       self,
       path: str,
       method: str = "GET",
-      params: Dict[str, Any] | None = None,
-      json_data: Dict[str, Any] | None = None,
+      params: dict[str, Any] | None = None,
+      json_data: dict[str, Any] | None = None,
       timeout: float | None = None,
-  ) -> Dict[str, Any]:
+  ) -> dict[str, Any]:
     """Helper function to make requests to the Agent Registry API."""
     self._ensure_connected()
     if path.startswith("projects/"):
@@ -486,7 +484,7 @@ class AgentRegistry:
             url, headers=headers, params=params, **kwargs
         )
       response.raise_for_status()
-      data: Dict[str, Any] = response.json()
+      data: dict[str, Any] = response.json()
       return data
     except requests.exceptions.HTTPError as e:
       # Only raise_for_status raises HTTPError here, and it sets the response.
@@ -510,7 +508,7 @@ class AgentRegistry:
       order_by: str | None = None,
       page_size: int | None = None,
       page_token: str | None = None,
-  ) -> Dict[str, Any]:
+  ) -> dict[str, Any]:
     """Helper function to execute search requests."""
     json_data: dict[str, Any] = {}
     if search_string is not None:
@@ -670,9 +668,9 @@ class AgentRegistry:
       self,
       path: str,
       resource_id: str,
-      params: Dict[str, str] | None = None,
+      params: dict[str, str] | None = None,
       timeout: float | None = None,
-  ) -> List[Dict[str, Any]]:
+  ) -> list[dict[str, Any]]:
     """Returns every binding at `path` targeting `resource_id` with an auth provider.
 
     Args:
@@ -714,7 +712,7 @@ class AgentRegistry:
       filter_str: str | None = None,
       page_size: int | None = None,
       page_token: str | None = None,
-  ) -> Dict[str, Any]:
+  ) -> dict[str, Any]:
     """Fetches a list of MCP Servers."""
     params = {}
     if filter_str:
@@ -734,7 +732,7 @@ class AgentRegistry:
       order_by: str | None = None,
       page_size: int | None = None,
       page_token: str | None = None,
-  ) -> Dict[str, Any]:
+  ) -> dict[str, Any]:
     """Searches registered MCP Servers."""
     return self._search(
         "mcpServers",
@@ -746,7 +744,7 @@ class AgentRegistry:
         page_token=page_token,
     )
 
-  def get_mcp_server(self, name: str) -> Dict[str, Any]:
+  def get_mcp_server(self, name: str) -> dict[str, Any]:
     """Retrieves details of a specific MCP Server."""
     return self._make_request(name)
 
@@ -857,7 +855,7 @@ class AgentRegistry:
       filter_str: str | None = None,
       page_size: int | None = None,
       page_token: str | None = None,
-  ) -> Dict[str, Any]:
+  ) -> dict[str, Any]:
     """Fetches a list of Endpoints."""
     params = {}
     if filter_str:
@@ -907,7 +905,7 @@ class AgentRegistry:
       filter_str: str | None = None,
       page_size: int | None = None,
       page_token: str | None = None,
-  ) -> Dict[str, Any]:
+  ) -> dict[str, Any]:
     """Fetches a list of registered A2A Agents."""
     params = {}
     if filter_str:
@@ -927,7 +925,7 @@ class AgentRegistry:
       order_by: str | None = None,
       page_size: int | None = None,
       page_token: str | None = None,
-  ) -> Dict[str, Any]:
+  ) -> dict[str, Any]:
     """Searches registered A2A Agents."""
     return self._search(
         "agents",
@@ -939,7 +937,7 @@ class AgentRegistry:
         page_token=page_token,
     )
 
-  def get_agent_info(self, name: str) -> Dict[str, Any]:
+  def get_agent_info(self, name: str) -> dict[str, Any]:
     """Retrieves detailed metadata of a specific A2A Agent."""
     return self._make_request(name)
 

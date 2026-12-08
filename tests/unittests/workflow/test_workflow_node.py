@@ -18,6 +18,9 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import AsyncGenerator
+from collections.abc import Callable
+import copy
+import pickle
 from typing import Any
 from unittest import mock
 
@@ -28,6 +31,7 @@ from google.adk.agents.llm_agent import LlmAgent
 from google.adk.apps import App
 from google.adk.events._interrupts import extract_event_interrupt_ids
 from google.adk.events.event import Event
+from google.adk.events.request_input import RequestInput
 from google.adk.runners import Runner
 from google.adk.sessions.in_memory_session_service import InMemorySessionService
 from google.adk.sessions.session import Session
@@ -41,8 +45,10 @@ from google.adk.workflow._parallel_worker import _ParallelWorker as ParallelWork
 from google.adk.workflow._retry_config import RetryConfig
 from google.adk.workflow._tool_node import _ToolNode as ToolNode
 from google.adk.workflow._workflow import Workflow
+from google.adk.workflow.utils import _workflow_hitl_utils
 from google.genai import types
 from pydantic import BaseModel
+from pydantic import Field
 import pytest
 
 from .. import testing_utils
@@ -462,6 +468,71 @@ def test_parallel_worker_invalid_max_parallel_workers_less_than_one():
       match="max_parallel_workers must be greater than or equal to 1",
   ):
     ParallelWorker(node=dummy_func, max_parallel_workers=0)
+
+
+class _OptionalYieldNode(Node):
+  seen: list[str] = Field(default_factory=list)
+
+  async def run_node_impl(self, *, ctx: Any, node_input: Any) -> Any:
+    self.seen.append(str(node_input))
+    if node_input == "ask":
+      yield RequestInput(interrupt_id="ask", message="Approve?")
+    elif node_input != "skip":
+      yield f"ok:{node_input}"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "clone_fn",
+    [
+        lambda w: w.model_copy(update={"name": "copied"}),
+        copy.deepcopy,
+        lambda w: pickle.loads(pickle.dumps(w)),
+    ],
+)
+async def test_parallel_node_copy_and_roundtrip_preserve_unset_item_flags(
+    clone_fn: Callable[[_OptionalYieldNode], _OptionalYieldNode],
+) -> None:
+  """Cloned parallel Node instances preserve unset item rerun_on_resume."""
+  flags = {"rerun_on_resume"}
+  worker = _OptionalYieldNode(name="s", parallel_worker=True)
+  assert not flags & set(worker.model_dump(exclude_unset=True))
+  assert not flags & set(
+      worker.model_copy(update={"name": "copied"}).model_dump(
+          exclude_unset=True
+      )
+  )
+
+  copied = clone_fn(worker)
+
+  assert copied.rerun_on_resume is True
+  assert copied.wait_for_output is False
+  p = node(lambda: ["skip", "ask"], name="p")
+  wf = Workflow(name="ask_copy_wf", edges=[(START, p, copied)])
+  runner = testing_utils.InMemoryRunner(app=App(name="ask_app", root_agent=wf))
+  ev1 = await runner.run_async("start")
+  resp = _workflow_hitl_utils.create_request_input_response("ask", {"ok": True})
+  msg = testing_utils.UserContent(resp)
+  ev2 = await runner.run_async(msg, invocation_id=ev1[0].invocation_id)
+  assert copied.seen.count("ask") == 1
+  assert (copied.name, [None, {"ok": True}]) in _output_by_node(ev2)
+
+
+@pytest.mark.asyncio
+async def test_node_subclass_model_copy_unwraps_parallel_worker() -> None:
+  """Node.model_copy(update={'parallel_worker': False}) restores item flags."""
+  flags = {"rerun_on_resume"}
+  worker = _OptionalYieldNode(name="s", parallel_worker=True)
+
+  unwrapped = worker.model_copy(update={"parallel_worker": False})
+  skip = node(lambda: "skip", name="send_skip")
+  cap = node(lambda node_input: f"got:{node_input}", name="cap")
+  wf = Workflow(name="u_wf", edges=[(START, skip, unwrapped, cap)])
+  ev, _, _ = await _run_workflow(wf)
+
+  assert not unwrapped.rerun_on_resume
+  assert not flags & set(unwrapped.model_dump(exclude_unset=True))
+  assert ("cap", "got:None") in _output_by_node(ev)
 
 
 def test_node_require_confirmation_configuration():

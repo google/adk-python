@@ -23,7 +23,6 @@ from typing import cast
 from typing import Final
 from typing import get_args
 from typing import get_origin
-from typing import Optional
 from typing import Union
 
 from google.genai import types
@@ -142,7 +141,7 @@ class SetModelResponseTool(BaseTool):
       output_schema = output_schema.model_dump(exclude_none=True)
 
     self.output_schema = output_schema
-    self._model_type: Optional[type[BaseModel]] = (
+    self._model_type: type[BaseModel] | None = (
         cast('type[BaseModel]', output_schema)
         if is_basemodel_schema(output_schema)
         else None
@@ -266,7 +265,7 @@ class SetModelResponseTool(BaseTool):
           )
 
   @override
-  def _get_declaration(self) -> Optional[types.FunctionDeclaration]:
+  def _get_declaration(self) -> types.FunctionDeclaration | None:
     """Gets the OpenAPI specification of this tool."""
     function_decl = types.FunctionDeclaration.model_validate(
         build_function_declaration(

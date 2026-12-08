@@ -17,8 +17,6 @@ from __future__ import annotations
 from typing import Any
 from typing import Awaitable
 from typing import Callable
-from typing import Dict
-from typing import Optional
 
 from google.adk.tools.base_tool import BaseTool
 from google.adk.tools.environment_simulation.environment_simulation_config import EnvironmentSimulationConfig
@@ -33,7 +31,7 @@ class EnvironmentSimulationFactory:
   def create_callback(
       config: EnvironmentSimulationConfig,
   ) -> Callable[
-      [BaseTool, Dict[str, Any], Any], Awaitable[Optional[Dict[str, Any]]]
+      [BaseTool, dict[str, Any], Any], Awaitable[dict[str, Any] | None]
   ]:
     """Creates a callback function for EnvironmentSimulation.
 
@@ -47,8 +45,8 @@ class EnvironmentSimulationFactory:
     simulator_engine = EnvironmentSimulationEngine(config)
 
     async def _environment_simulation_callback(
-        tool: BaseTool, args: Dict[str, Any], tool_context: Any
-    ) -> Optional[Dict[str, Any]]:
+        tool: BaseTool, args: dict[str, Any], tool_context: Any
+    ) -> dict[str, Any] | None:
       return await simulator_engine.simulate(tool, args, tool_context)
 
     return _environment_simulation_callback

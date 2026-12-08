@@ -20,6 +20,8 @@ from unittest.mock import patch
 
 from google.adk.agents.invocation_context import InvocationContext
 from google.adk.artifacts.base_artifact_service import ArtifactVersion
+from google.adk.plugins.base_plugin import BasePlugin
+from google.adk.plugins.plugin_manager import PluginManager
 from google.adk.plugins.save_files_as_artifacts_plugin import SaveFilesAsArtifactsPlugin
 from google.genai import types
 import pytest
@@ -220,8 +222,39 @@ class TestSaveFilesAsArtifactsPlugin:
         invocation_context=self.mock_context, user_message=user_message
     )
 
-    assert result == user_message
-    assert result.parts[0].inline_data == inline_data
+    assert result is None
+    assert user_message.parts[0].inline_data == inline_data
+
+  @pytest.mark.asyncio
+  async def test_no_artifact_service_does_not_stop_the_callback_chain(self):
+    """A disabled plugin must not be read as having handled the message."""
+
+    class RecordingUserMessagePlugin(BasePlugin):
+      """Records whether its on_user_message_callback was reached."""
+
+      def __init__(self):
+        super().__init__("recording_user_message_plugin")
+        self.called = False
+
+      async def on_user_message_callback(self, **kwargs):
+        self.called = True
+        return None
+
+    self.mock_context.artifact_service = None
+    recorder = RecordingUserMessagePlugin()
+    plugin_manager = PluginManager(plugins=[self.plugin, recorder])
+
+    inline_data = types.Blob(
+        display_name="test.pdf", data=b"test data", mime_type="application/pdf"
+    )
+    user_message = types.Content(parts=[types.Part(inline_data=inline_data)])
+
+    result = await plugin_manager.run_on_user_message_callback(
+        invocation_context=self.mock_context, user_message=user_message
+    )
+
+    assert recorder.called
+    assert result is None
 
   @pytest.mark.asyncio
   async def test_no_parts_in_message(self):

@@ -23,7 +23,7 @@ from typing import cast
 
 from typing_extensions import override
 
-from ..utils._sync_runner import _is_async_callable
+from ..utils._sync_runner import is_async_callable as _is_async_callable
 from .eval_case import ConversationScenario
 from .eval_case import Invocation
 from .eval_metrics import EvalMetric

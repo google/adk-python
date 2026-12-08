@@ -193,6 +193,9 @@ class RunConfig(BaseModel):
   save_live_blob: bool = False
   """Saves live video and audio data to session and artifact service."""
 
+  enable_live_context_updates: bool = True
+  """Updates a live model's system instruction and tools when session state changes or a model turn ends."""
+
   tool_thread_pool_config: ToolThreadPoolConfig | None = None
   """Configuration for running tools in a thread pool.
 

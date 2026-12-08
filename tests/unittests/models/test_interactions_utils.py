@@ -2634,6 +2634,94 @@ class TestConvertInteractionEventToLlmResponse:
     assert part.function_response.response == {'temp': 72}
     assert len(state.parts) == 1
 
+  def test_function_result_delta_without_call_id_uses_step_start(self):
+    """Call id and name come from the step start when the delta omits them."""
+    state = interactions_utils._StreamState()
+    conv = interactions_utils.convert_interaction_event_to_llm_response
+    conv(
+        StepStart(
+            event_type='step.start',
+            index=2,
+            step=FunctionResultStep(
+                type='function_result',
+                call_id='call_7',
+                name='get_temperature',
+                result='',
+            ),
+        ),
+        state,
+        interaction_id='int_fr',
+    )
+    result = conv(
+        StepDelta(
+            event_type='step.delta',
+            index=2,
+            delta={
+                'type': 'function_result',
+                'result': {'temp': 72},
+            },
+        ),
+        state,
+        interaction_id='int_fr',
+    )
+    assert result is not None
+    part = result.content.parts[0]
+    assert part.function_response.id == 'call_7'
+    assert part.function_response.name == 'get_temperature'
+    assert part.function_response.response == {'temp': 72}
+
+  def test_function_result_delta_name_overrides_step_start_name(self):
+    """A name on the delta wins over the one from the step start."""
+    state = interactions_utils._StreamState()
+    conv = interactions_utils.convert_interaction_event_to_llm_response
+    conv(
+        StepStart(
+            event_type='step.start',
+            index=2,
+            step=FunctionResultStep(
+                type='function_result',
+                call_id='call_7',
+                name='stale_name',
+                result='',
+            ),
+        ),
+        state,
+        interaction_id='int_fr',
+    )
+    result = conv(
+        StepDelta(
+            event_type='step.delta',
+            index=2,
+            delta={
+                'type': 'function_result',
+                'name': 'get_temperature',
+                'result': {'temp': 72},
+            },
+        ),
+        state,
+        interaction_id='int_fr',
+    )
+    assert result is not None
+    assert result.content.parts[0].function_response.name == 'get_temperature'
+
+  def test_function_result_delta_without_any_call_id(self):
+    """A delta with no call id anywhere yields an empty id, not an error."""
+    event = StepDelta(
+        event_type='step.delta',
+        index=0,
+        delta={
+            'type': 'function_result',
+            'name': 'get_temperature',
+            'result': {'temp': 72},
+        },
+    )
+    state = interactions_utils._StreamState()
+    result = interactions_utils.convert_interaction_event_to_llm_response(
+        event, state, interaction_id='int_fr'
+    )
+    assert result is not None
+    assert result.content.parts[0].function_response.id == ''
+
   def test_grounding_accumulated_into_final_event(self):
     """Grounding from partial deltas is reattached to the final event."""
     state = interactions_utils._StreamState()
@@ -3091,6 +3179,348 @@ class TestConvertInteractionEventToLlmResponse:
 
     # The logging check can remain to ensure the raw exception is still logged.
     assert 'Failed to parse function call args' in caplog.text
+    assert not state.parts
+    assert not state.fc_parts_by_index
+
+    completed = interactions_utils.convert_interaction_event_to_llm_response(
+        InteractionCompletedEvent(
+            event_type='interaction.completed',
+            interaction=InteractionSseEventInteraction(
+                id='int_err', status='completed', steps=[]
+            ),
+        ),
+        state,
+        interaction_id='int_err',
+    )
+    assert completed is None
+
+  @pytest.mark.parametrize(
+      'raw_args',
+      ['[1, 2, 3]', '"text"', '42', 'true', 'null'],
+  )
+  def test_function_call_streaming_non_object_json_returns_parse_error(
+      self, raw_args: str, caplog
+  ):
+    """Non-object JSON function-call arguments fail and are discarded."""
+    state = interactions_utils._StreamState()
+    conv = interactions_utils.convert_interaction_event_to_llm_response
+    conv(
+        StepStart(
+            event_type='step.start',
+            index=0,
+            step=FunctionCallStep(
+                type='function_call',
+                id='call_err',
+                name='bad_json_tool',
+                arguments={},
+            ),
+        ),
+        state,
+        interaction_id='int_err',
+    )
+    conv(
+        StepDelta(
+            event_type='step.delta',
+            index=0,
+            delta={'type': 'arguments_delta', 'arguments': raw_args},
+        ),
+        state,
+        interaction_id='int_err',
+    )
+
+    result = conv(
+        StepStop(event_type='step.stop', index=0),
+        state,
+        interaction_id='int_err',
+    )
+    completed = conv(
+        InteractionCompletedEvent(
+            event_type='interaction.completed',
+            interaction=InteractionSseEventInteraction(
+                id='int_err', status='completed', steps=[]
+            ),
+        ),
+        state,
+        interaction_id='int_err',
+    )
+
+    assert result is not None
+    assert result.error_code == 'JSON_PARSE_ERROR'
+    assert result.error_message == 'Failed to parse function call arguments'
+    assert result.turn_complete is True
+    assert result.interaction_id == 'int_err'
+    assert 'Failed to parse function call args' in caplog.text
+    assert not state.parts
+    assert not state.fc_parts_by_index
+    assert completed is None
+
+  def test_function_call_parse_error_suppresses_completed_fallback_steps(self):
+    """Completion does not emit echoed steps after a function-call parse error."""
+    state = interactions_utils._StreamState()
+    conv = interactions_utils.convert_interaction_event_to_llm_response
+    conv(
+        StepStart(
+            event_type='step.start',
+            index=0,
+            step=FunctionCallStep(
+                type='function_call',
+                id='call_err',
+                name='bad_json_tool',
+                arguments={},
+            ),
+        ),
+        state,
+        interaction_id='int_err',
+    )
+    conv(
+        StepDelta(
+            event_type='step.delta',
+            index=0,
+            delta={'type': 'arguments_delta', 'arguments': '{"broken": '},
+        ),
+        state,
+        interaction_id='int_err',
+    )
+    error_resp = conv(
+        StepStop(event_type='step.stop', index=0),
+        state,
+        interaction_id='int_err',
+    )
+
+    completed = conv(
+        InteractionCompletedEvent(
+            event_type='interaction.completed',
+            interaction=InteractionSseEventInteraction(
+                id='int_err',
+                status='requires_action',
+                steps=[
+                    FunctionCallStep(
+                        type='function_call',
+                        id='call_err',
+                        name='bad_json_tool',
+                        arguments={},
+                    )
+                ],
+            ),
+        ),
+        state,
+        interaction_id='int_err',
+    )
+
+    assert error_resp is not None
+    assert error_resp.error_code == 'JSON_PARSE_ERROR'
+    assert completed is None
+
+  def test_function_call_parse_error_suppresses_completed_with_prior_parts(
+      self,
+  ):
+    """Completion returns None after a parse error even with prior valid parts."""
+    state = interactions_utils._StreamState()
+    conv = interactions_utils.convert_interaction_event_to_llm_response
+    conv(
+        StepDelta(
+            event_type='step.delta',
+            index=0,
+            delta={'type': 'text', 'text': 'Checking.'},
+        ),
+        state,
+        interaction_id='int_mix',
+    )
+    conv(
+        StepStart(
+            event_type='step.start',
+            index=1,
+            step=FunctionCallStep(
+                type='function_call',
+                id='call_ok',
+                name='get_weather',
+                arguments={},
+            ),
+        ),
+        state,
+        interaction_id='int_mix',
+    )
+    conv(
+        StepDelta(
+            event_type='step.delta',
+            index=1,
+            delta={'type': 'arguments_delta', 'arguments': '{"city": "Paris"}'},
+        ),
+        state,
+        interaction_id='int_mix',
+    )
+    conv(
+        StepStop(event_type='step.stop', index=1),
+        state,
+        interaction_id='int_mix',
+    )
+    conv(
+        StepStart(
+            event_type='step.start',
+            index=2,
+            step=FunctionCallStep(
+                type='function_call',
+                id='call_bad',
+                name='bad_json_tool',
+                arguments={},
+            ),
+        ),
+        state,
+        interaction_id='int_mix',
+    )
+    conv(
+        StepDelta(
+            event_type='step.delta',
+            index=2,
+            delta={'type': 'arguments_delta', 'arguments': '{"broken": '},
+        ),
+        state,
+        interaction_id='int_mix',
+    )
+
+    error_resp = conv(
+        StepStop(event_type='step.stop', index=2),
+        state,
+        interaction_id='int_mix',
+    )
+    completed = conv(
+        InteractionCompletedEvent(
+            event_type='interaction.completed',
+            interaction=InteractionSseEventInteraction(
+                id='int_mix', status='requires_action', steps=[]
+            ),
+        ),
+        state,
+        interaction_id='int_mix',
+    )
+
+    assert error_resp is not None
+    assert error_resp.error_code == 'JSON_PARSE_ERROR'
+    assert len(state.parts) == 2
+    assert state.parts[0].text == 'Checking.'
+    assert state.parts[1].function_call is not None
+    assert state.parts[1].function_call.name == 'get_weather'
+    assert completed is None
+
+  def test_function_call_parse_error_suppresses_subsequent_stream_events(self):
+    """Events arriving after JSON_PARSE_ERROR return None without mutating state."""
+    state = interactions_utils._StreamState()
+    conv = interactions_utils.convert_interaction_event_to_llm_response
+    conv(
+        StepStart(
+            event_type='step.start',
+            index=0,
+            step=FunctionCallStep(
+                type='function_call',
+                id='call_err',
+                name='bad_json_tool',
+                arguments={},
+            ),
+        ),
+        state,
+        interaction_id='int_multi_err',
+    )
+    conv(
+        StepDelta(
+            event_type='step.delta',
+            index=0,
+            delta={'type': 'arguments_delta', 'arguments': '{"broken": '},
+        ),
+        state,
+        interaction_id='int_multi_err',
+    )
+    error_resp = conv(
+        StepStop(event_type='step.stop', index=0),
+        state,
+        interaction_id='int_multi_err',
+    )
+
+    trailing_events = [
+        StepDelta(
+            event_type='step.delta',
+            index=0,
+            delta={'type': 'arguments_delta', 'arguments': '}'},
+        ),
+        StepDelta(
+            event_type='step.delta',
+            index=1,
+            delta={'type': 'text', 'text': 'trailing text'},
+        ),
+        StepStart(
+            event_type='step.start',
+            index=2,
+            step=FunctionCallStep(
+                type='function_call',
+                id='call_next',
+                name='follow_up_tool',
+                arguments={},
+            ),
+        ),
+        StepDelta(
+            event_type='step.delta',
+            index=2,
+            delta={'type': 'arguments_delta', 'arguments': '{"also_broken": '},
+        ),
+        StepStop(event_type='step.stop', index=2),
+        InteractionCompletedEvent(
+            event_type='interaction.completed',
+            interaction=InteractionSseEventInteraction(
+                id='int_multi_err', status='completed', steps=[]
+            ),
+        ),
+    ]
+    trailing_results = [
+        conv(event, state, interaction_id='int_multi_err')
+        for event in trailing_events
+    ]
+
+    assert error_resp is not None
+    assert error_resp.error_code == 'JSON_PARSE_ERROR'
+    assert all(result is None for result in trailing_results)
+    assert not state.parts
+    assert not state.fc_parts_by_index
+
+  async def test_generate_content_via_interactions_stream_drops_malformed_call(
+      self,
+  ):
+    """Streaming entry point emits only JSON_PARSE_ERROR as the terminal event."""
+    events = [
+        StepStart(
+            event_type='step.start',
+            index=0,
+            step=FunctionCallStep(
+                type='function_call',
+                id='call_err',
+                name='bad_json_tool',
+                arguments={},
+            ),
+        ),
+        StepDelta(
+            event_type='step.delta',
+            index=0,
+            delta={'type': 'arguments_delta', 'arguments': '{"broken": '},
+        ),
+        StepStop(event_type='step.stop', index=0),
+        InteractionCompletedEvent(
+            event_type='interaction.completed',
+            interaction=InteractionSseEventInteraction(
+                id='int_err', status='completed', steps=[]
+            ),
+        ),
+    ]
+
+    responses = await _drain(
+        interactions_utils.generate_content_via_interactions(
+            api_client=_FakeApiClient(events),
+            llm_request=_build_llm_request(),
+            stream=True,
+        )
+    )
+
+    non_partial = [r for r in responses if not r.partial]
+    assert len(non_partial) == 1
+    assert non_partial[0].error_code == 'JSON_PARSE_ERROR'
+    assert non_partial[0].content is None
 
   def test_interleaved_function_call_streaming_routes_by_index(self):
     """Interleaved function-call steps route deltas/stops by their index.

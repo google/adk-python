@@ -17,20 +17,27 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
+import json
 from unittest import mock
 
 from google.adk.agents.callback_context import CallbackContext
+from google.adk.agents.context import Context
 from google.adk.agents.llm_agent import LlmAgent
 from google.adk.apps.app import App
 from google.adk.integrations.discovery_engine import CheckGroundingClient
 from google.adk.integrations.discovery_engine import Fact
 from google.adk.integrations.discovery_engine import FactChunk
+from google.adk.integrations.discovery_engine import FactScope
 from google.adk.integrations.discovery_engine import GroundingLimits
 from google.adk.integrations.discovery_engine import GroundingPlugin
 from google.adk.integrations.discovery_engine import GroundingResult
 from google.adk.integrations.discovery_engine import GroundingStatus
 from google.adk.models.llm_response import LlmResponse
+from google.adk.sessions.state import State
+from google.adk.tools.agent_tool import AgentTool
+from google.adk.tools.tool_context import ToolContext
 from google.genai import types
+from pydantic import BaseModel
 import pytest
 
 from tests.unittests import testing_utils
@@ -71,6 +78,7 @@ async def _respond(
     partial: bool = False,
     parts: list[types.Part] | None = None,
     metadata: types.GroundingMetadata | None = None,
+    context: mock.MagicMock | None = None,
 ) -> tuple[LlmResponse, LlmResponse | None]:
   """Runs a response through the plugin; returns it and any replacement."""
   response = LlmResponse(
@@ -81,7 +89,7 @@ async def _respond(
       grounding_metadata=metadata,
   )
   replacement = await plugin.after_model_callback(
-      callback_context=mock.MagicMock(spec=CallbackContext),
+      callback_context=context or mock.MagicMock(spec=CallbackContext),
       llm_response=response,
   )
   return response, replacement
@@ -577,3 +585,449 @@ async def test_final_answer_carries_citations_in_a_runner():
   events = await runner.run_async('When does water boil?')
 
   assert events[-1].grounding_metadata == _METADATA
+
+
+async def test_agent_outside_agent_names_is_not_checked():
+  """With ``agent_names``, other agents' responses are left unchecked."""
+  client = _RecordingClient()
+  plugin = GroundingPlugin(
+      client=client,
+      facts=[Fact(text='Water boils at 100 C.')],
+      agent_names={'assistant'},
+  )
+  context = mock.MagicMock(spec=CallbackContext)
+  context.agent_name = 'helper'
+
+  _, replacement = await _respond(plugin, context=context)
+
+  assert replacement is None
+  assert not client.sent
+
+
+async def test_agent_tool_answer_is_skipped_when_not_in_agent_names():
+  """Only the listed agent is checked, not the agent an AgentTool wraps."""
+  client = _RecordingClient()
+  plugin = GroundingPlugin(
+      client=client,
+      facts=[Fact(text='Water boils at 100 C.')],
+      agent_names={'assistant'},
+  )
+  model = testing_utils.MockModel.create(
+      responses=[
+          types.Part.from_function_call(
+              name='helper', args={'request': 'boiling point'}
+          ),
+          'Helper says 100 C.',
+          'It boils at 100 C.',
+      ]
+  )
+  helper = LlmAgent(name='helper', model=model)
+  agent = LlmAgent(name='assistant', model=model, tools=[AgentTool(helper)])
+  runner = testing_utils.InMemoryRunner(
+      app=App(name='grounded_app', root_agent=agent, plugins=[plugin])
+  )
+
+  await runner.run_async('When does water boil?')
+
+  assert [answer for answer, _ in client.sent] == ['It boils at 100 C.']
+
+
+# Scopes
+
+
+def _context(
+    invocation_id: str = 'inv-1', state: dict | None = None
+) -> mock.MagicMock:
+  ctx = mock.MagicMock(spec=Context)
+  ctx.invocation_id = invocation_id
+  ctx.state = State(value={} if state is None else state, delta={})
+  return ctx
+
+
+async def _texts_sent(
+    plugin: GroundingPlugin, client: _RecordingClient, ctx: mock.MagicMock
+) -> list[str]:
+  """Checks one answer in ``ctx`` and returns the fact texts sent."""
+  before = len(client.sent)
+  await _respond(plugin, context=ctx)
+  return (
+      [c.text for c in client.sent[-1][1]] if len(client.sent) > before else []
+  )
+
+
+async def test_turn_then_session_then_constructor_facts_are_sent():
+  """Facts are sent narrowest scope first."""
+  client = _RecordingClient()
+  plugin = GroundingPlugin(client=client, facts=[Fact(text='Global.')])
+  ctx = _context()
+  plugin.register_fact(Fact(text='Session.'), context=ctx)
+  plugin.register_fact(Fact(text='Turn.'), scope=FactScope.TURN, context=ctx)
+
+  assert await _texts_sent(plugin, client, ctx) == [
+      'Turn.',
+      'Session.',
+      'Global.',
+  ]
+
+
+async def test_facts_beyond_max_facts_across_scopes_are_not_sent():
+  """The narrowest scopes fill the ``max_facts`` budget first."""
+  client = _RecordingClient(limits=GroundingLimits(max_facts=2))
+  plugin = GroundingPlugin(client=client, facts=[Fact(text='Global.')])
+  ctx = _context()
+  plugin.register_fact(Fact(text='Session.'), context=ctx)
+  plugin.register_fact(Fact(text='Turn.'), scope=FactScope.TURN, context=ctx)
+
+  assert await _texts_sent(plugin, client, ctx) == ['Turn.', 'Session.']
+
+
+async def test_fact_in_two_scopes_is_sent_once():
+  """A fact passed at construction and registered per session is sent once."""
+  client = _RecordingClient()
+  plugin = GroundingPlugin(client=client, facts=[Fact(text='Shared.')])
+  ctx = _context()
+  plugin.register_fact(Fact(text='Shared.'), context=ctx)
+
+  assert await _texts_sent(plugin, client, ctx) == ['Shared.']
+
+
+async def test_session_facts_last_into_the_next_invocation():
+  """A session fact is still sent in the session's next turn."""
+  client = _RecordingClient()
+  plugin = GroundingPlugin(client=client)
+  turn_1 = _context('inv-1')
+  plugin.register_fact(Fact(text='Session fact.'), context=turn_1)
+
+  turn_2 = _context('inv-2', state=turn_1.state.to_dict())
+
+  assert await _texts_sent(plugin, client, turn_2) == ['Session fact.']
+
+
+async def test_session_facts_survive_a_json_round_trip_stored_once():
+  """Session state is JSON-safe and stores each fact's text once."""
+  client = _RecordingClient(limits=GroundingLimits(max_fact_chars=21))
+  plugin = GroundingPlugin(client=client)
+  ctx = _context()
+  plugin.register_fact(
+      Fact(text='Alpha bravo charlie. Delta echo foxtrot.', title='Doc'),
+      context=ctx,
+  )
+
+  stored = json.dumps(ctx.state.to_dict())
+  reloaded = _context(state=json.loads(stored))
+
+  assert stored.count('Alpha bravo') == 1
+  assert await _texts_sent(plugin, client, reloaded) == [
+      'Alpha bravo charlie.',
+      'Delta echo foxtrot.',
+  ]
+
+
+async def test_session_facts_work_with_an_app_state_schema():
+  """Session facts do not trip an app's state_schema validation."""
+
+  class AppState(BaseModel):
+    user_name: str = ''
+
+  client = _RecordingClient()
+  plugin = GroundingPlugin(client=client)
+  ctx = _context()
+  ctx.state = State(value={}, delta={}, schema=AppState)
+
+  plugin.register_fact(Fact(text='A fact.'), context=ctx)
+
+  assert await _texts_sent(plugin, client, ctx) == ['A fact.']
+
+
+@pytest.mark.parametrize('scope', [FactScope.SESSION, FactScope.TURN])
+async def test_oldest_registered_facts_are_dropped_past_max_facts(
+    scope: FactScope,
+):
+  """Past ``max_facts`` chunks in a scope, its oldest facts are dropped."""
+  client = _RecordingClient(limits=GroundingLimits(max_facts=2))
+  plugin = GroundingPlugin(client=client)
+  ctx = _context()
+  for text in ('First.', 'Second.', 'Third.'):
+    plugin.register_fact(Fact(text=text), scope=scope, context=ctx)
+
+  assert await _texts_sent(plugin, client, ctx) == ['Third.', 'Second.']
+
+
+@pytest.mark.parametrize('entry', [{'not': 'a fact'}, 'text', None])
+async def test_malformed_session_state_entries_are_skipped(entry: object):
+  """Corrupt or deleted stored entries are ignored rather than raised."""
+  client = _RecordingClient()
+  plugin = GroundingPlugin(client=client)
+  ctx = _context(state={'grounding:session_fact:bad': entry})
+  plugin.register_fact(Fact(text='Valid.'), context=ctx)
+
+  assert await _texts_sent(plugin, client, ctx) == ['Valid.']
+
+
+@pytest.mark.parametrize('scope', [FactScope.SESSION, FactScope.TURN])
+async def test_delete_fact_with_context_removes_a_scoped_fact(
+    scope: FactScope,
+):
+  """With a context, delete reaches the session's and the turn's facts."""
+  client = _RecordingClient()
+  plugin = GroundingPlugin(client=client)
+  ctx = _context()
+  fact = Fact(text='Retracted.')
+  plugin.register_fact(fact, scope=scope, context=ctx)
+
+  assert plugin.delete_fact(fact.id, context=ctx) is True
+  assert await _texts_sent(plugin, client, ctx) == []
+
+
+async def test_re_registering_a_fact_id_replaces_it_as_the_newest():
+  """A fact registered again under its ID replaces the old copy and is kept."""
+  client = _RecordingClient(limits=GroundingLimits(max_facts=2))
+  plugin = GroundingPlugin(client=client)
+  ctx = _context()
+  plugin.register_fact(Fact(text='Old A.', id='a'), context=ctx)
+  plugin.register_fact(Fact(text='B.', id='b'), context=ctx)
+
+  plugin.register_fact(Fact(text='New A.', id='a'), context=ctx)
+  plugin.register_fact(Fact(text='C.', id='c'), context=ctx)
+
+  assert await _texts_sent(plugin, client, ctx) == ['C.', 'New A.']
+
+
+def test_delete_fact_returns_false_for_a_malformed_entry():
+  """A corrupt stored entry is not reported as a deleted fact."""
+  plugin = GroundingPlugin(client=_RecordingClient())
+  ctx = _context(state={'grounding:session_fact:bad': 'garbage'})
+
+  assert plugin.delete_fact('bad', context=ctx) is False
+
+
+def test_delete_fact_returns_false_for_an_unknown_id():
+  """Deleting a fact that was never registered reports nothing deleted."""
+  plugin = GroundingPlugin(client=_RecordingClient())
+
+  assert plugin.delete_fact('missing', context=_context()) is False
+
+
+def test_registering_a_fact_needing_more_than_max_facts_chunks_raises():
+  """A fact too large to send in one check is rejected, not dropped."""
+  plugin = GroundingPlugin(
+      client=_RecordingClient(
+          limits=GroundingLimits(max_facts=2, max_fact_chars=4)
+      )
+  )
+
+  with pytest.raises(ValueError, match='more than max_facts'):
+    plugin.register_fact(Fact(text='abcdefghij'), context=_context())
+
+
+@pytest.mark.parametrize('scope', [FactScope.SESSION, FactScope.TURN])
+async def test_clear_facts_empties_one_scope(scope: FactScope):
+  """Clearing a scope leaves the other scopes' facts in place."""
+  client = _RecordingClient()
+  plugin = GroundingPlugin(client=client, facts=[Fact(text='constructor')])
+  ctx = _context()
+  for each in FactScope:
+    plugin.register_fact(Fact(text=each.value), scope=each, context=ctx)
+
+  plugin.clear_facts(scope, context=ctx)
+
+  remaining = await _texts_sent(plugin, client, ctx)
+  assert scope.value not in remaining
+  assert len(remaining) == 2
+
+
+async def test_tool_registered_session_fact_grounds_later_turns_in_a_runner():
+  """End to end, a fact a tool registers grounds that session's next turn."""
+  client = _RecordingClient()
+  plugin = GroundingPlugin(client=client)
+
+  def lookup_policy(tool_context: ToolContext) -> str:
+    plugin.register_fact(Fact(text='Leave is 16 weeks.'), context=tool_context)
+    return 'found'
+
+  agent = LlmAgent(
+      name='assistant',
+      model=testing_utils.MockModel.create(
+          responses=[
+              types.Part.from_function_call(name='lookup_policy', args={}),
+              'Leave is 16 weeks.',
+              'Still 16 weeks.',
+          ]
+      ),
+      tools=[lookup_policy],
+  )
+  runner = testing_utils.InMemoryRunner(
+      app=App(name='grounded_app', root_agent=agent, plugins=[plugin])
+  )
+
+  await runner.run_async('What is the leave policy?')
+  await runner.run_async('Remind me?')
+
+  assert [[c.text for c in facts] for _, facts in client.sent] == [
+      ['Leave is 16 weeks.'],
+      ['Leave is 16 weeks.'],
+  ]
+
+
+async def test_turn_fact_from_a_tool_is_gone_in_the_next_run():
+  """End to end, a turn fact grounds its own run but not the next one."""
+  client = _RecordingClient()
+  plugin = GroundingPlugin(client=client)
+
+  def check_stock(tool_context: ToolContext) -> str:
+    plugin.register_fact(
+        Fact(text='Two units left.'), scope=FactScope.TURN, context=tool_context
+    )
+    return 'checked'
+
+  agent = LlmAgent(
+      name='assistant',
+      model=testing_utils.MockModel.create(
+          responses=[
+              types.Part.from_function_call(name='check_stock', args={}),
+              'Two units left.',
+              'Any left?',
+          ]
+      ),
+      tools=[check_stock],
+  )
+  runner = testing_utils.InMemoryRunner(
+      app=App(name='grounded_app', root_agent=agent, plugins=[plugin])
+  )
+
+  await runner.run_async('Is it in stock?')
+  await runner.run_async('And now?')
+
+  assert [[c.text for c in facts] for _, facts in client.sent] == [
+      ['Two units left.']
+  ]
+
+
+async def test_session_facts_from_parallel_agent_tools_are_all_kept():
+  """Sub-agents that register facts in parallel do not overwrite each other.
+
+  Each AgentTool run copies the caller's state and writes its changes back,
+  so facts stored together under one key would keep only the last writer's.
+  """
+  client = _RecordingClient()
+  plugin = GroundingPlugin(client=client)
+
+  def sub_agent(name: str, text: str) -> LlmAgent:
+    def lookup(tool_context: ToolContext) -> str:
+      plugin.register_fact(Fact(text=text), context=tool_context)
+      return text
+
+    return LlmAgent(
+        name=name,
+        description=f'Looks up {name}.',
+        model=testing_utils.MockModel.create(
+            responses=[
+                types.Part.from_function_call(name='lookup', args={}),
+                text,
+            ]
+        ),
+        tools=[lookup],
+    )
+
+  agent = LlmAgent(
+      name='assistant',
+      model=testing_utils.MockModel.create(
+          responses=[
+              [
+                  types.Part.from_function_call(
+                      name='leave', args={'request': 'leave'}
+                  ),
+                  types.Part.from_function_call(
+                      name='pto', args={'request': 'pto'}
+                  ),
+              ],
+              'Leave is 16 weeks and PTO is 20 days.',
+          ]
+      ),
+      tools=[
+          AgentTool(sub_agent('leave', 'Leave is 16 weeks.')),
+          AgentTool(sub_agent('pto', 'PTO is 20 days.')),
+      ],
+  )
+  runner = testing_utils.InMemoryRunner(
+      app=App(name='grounded_app', root_agent=agent, plugins=[plugin])
+  )
+
+  await runner.run_async('What is the leave policy?')
+
+  assert sorted(c.text for c in client.sent[-1][1]) == [
+      'Leave is 16 weeks.',
+      'PTO is 20 days.',
+  ]
+
+
+async def test_registering_a_session_fact_stores_only_that_fact_in_the_event():
+  """Each registration's state change carries one fact, not the whole set."""
+  plugin = GroundingPlugin(client=_RecordingClient())
+  texts = iter(['Leave is 16 weeks.', 'PTO is 20 days.'])
+
+  def lookup(tool_context: ToolContext) -> str:
+    plugin.register_fact(Fact(text=next(texts)), context=tool_context)
+    return 'found'
+
+  agent = LlmAgent(
+      name='assistant',
+      model=testing_utils.MockModel.create(
+          responses=[
+              types.Part.from_function_call(name='lookup', args={}),
+              types.Part.from_function_call(name='lookup', args={}),
+              'Done.',
+          ]
+      ),
+      tools=[lookup],
+  )
+  runner = testing_utils.InMemoryRunner(
+      app=App(name='grounded_app', root_agent=agent, plugins=[plugin])
+  )
+
+  events = await runner.run_async('Look it up twice.')
+
+  deltas = [e.actions.state_delta for e in events if e.actions.state_delta]
+  assert len(deltas) == 2
+  assert 'Leave is 16 weeks.' not in json.dumps(deltas[1])
+
+
+async def test_turn_fact_from_a_single_turn_sub_agent_grounds_the_caller():
+  """A single-turn sub-agent shares its caller's turn facts."""
+  client = _RecordingClient()
+  plugin = GroundingPlugin(client=client)
+
+  def check_stock(tool_context: ToolContext) -> str:
+    plugin.register_fact(
+        Fact(text='Two units left.'), scope=FactScope.TURN, context=tool_context
+    )
+    return 'Two units left.'
+
+  model = testing_utils.MockModel.create(
+      responses=[
+          types.Part.from_function_call(
+              name='stock_agent', args={'request': 'stock?'}
+          ),
+          types.Part.from_function_call(name='check_stock', args={}),
+          'Two units left.',
+          'There are two units left.',
+      ]
+  )
+  stock_agent = LlmAgent(
+      name='stock_agent',
+      description='Checks stock.',
+      mode='single_turn',
+      model=model,
+      tools=[check_stock],
+  )
+  agent = LlmAgent(name='assistant', model=model, sub_agents=[stock_agent])
+  runner = testing_utils.InMemoryRunner(
+      app=App(name='grounded_app', root_agent=agent, plugins=[plugin])
+  )
+
+  await runner.run_async('Is it in stock?')
+
+  assert client.sent[-1] == (
+      'There are two units left.',
+      [FactChunk(text='Two units left.')],
+  )
