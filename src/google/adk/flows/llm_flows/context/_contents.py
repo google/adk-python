@@ -563,6 +563,8 @@ def _get_contents(
             fc_author_by_id[function_call_id] = e.author
 
   filtered_events = []
+  # Presented messages are built for this request and need no second copy.
+  presented_events: dict[int, Event] = {}
   # aggregate transcription events
   for i in range(len(events_to_process)):
     event = events_to_process[i]
@@ -622,6 +624,8 @@ def _get_contents(
           event, include_thoughts=include_thoughts_from_other_agents
       ):
         filtered_events.append(converted_event)
+        if converted_event is not event:
+          presented_events[id(converted_event)] = converted_event
     else:
       filtered_events.append(event)
 
@@ -638,7 +642,11 @@ def _get_contents(
   # Convert events to contents
   contents = []
   for event in result_events:
-    if event.content:
+    if not event.content:
+      continue
+    if presented_events.get(id(event)) is event:
+      contents.append(event.content)
+    else:
       contents.append(
           _copy_content_for_request(
               event.content,
