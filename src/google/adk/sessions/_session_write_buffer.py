@@ -51,6 +51,17 @@ class SessionKey(NamedTuple):
   session_id: str
 
 
+def session_key(app_name: str, user_id: str, session_id: str) -> SessionKey:
+  """Returns the key of a session, spelled the way the stores spell it.
+
+  The stores trim a session id before using it, so a padded id and its trimmed
+  form name the same session. Keys have to agree with that: otherwise a read
+  with one spelling misses the writes queued under the other, and returns state
+  that is older than what the store already has.
+  """
+  return SessionKey(app_name, user_id, session_id.strip())
+
+
 class _Scope(NamedTuple):
   """State shared across sessions: `app:` state (user_id None) or `user:`."""
 
@@ -675,7 +686,7 @@ class SessionWriteBuffer:
       raise RuntimeError(
           'BufferedSessionService has stopped.'
       ) from self._stopped_by
-    key = SessionKey(session.app_name, session.user_id, session.id)
+    key = session_key(session.app_name, session.user_id, session.id)
     if not isinstance(self._failures.get(key), StaleSessionError):
       self._report_failure(key)
     self._check_live_session(session)
@@ -917,7 +928,7 @@ class SessionWriteBuffer:
   def _check_live_session(self, session: Session) -> None:
     entry = self._failed_live_sessions.get(id(session))
     if entry is not None and entry[0]() is session:
-      key = SessionKey(session.app_name, session.user_id, session.id)
+      key = session_key(session.app_name, session.user_id, session.id)
       if self._failures.get(key) is entry[1]:
         self._retire(key)
       raise SessionPersistenceError(

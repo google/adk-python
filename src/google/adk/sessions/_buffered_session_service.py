@@ -38,7 +38,7 @@ from ..features import experimental
 from ..features import FeatureName
 from ..platform import _random as platform_random
 from ..workflow._retry_config import RetryConfig
-from ._session_write_buffer import SessionKey
+from ._session_write_buffer import session_key
 from ._session_write_buffer import SessionWriteBuffer
 from .base_session_service import BaseSessionService
 from .base_session_service import GetSessionConfig
@@ -154,7 +154,7 @@ class BufferedSessionService(BaseSessionService):
     """Waits for buffered `app:` and `user:` changes, then creates it."""
     self._buffer.check_loop()
     await self._buffer.await_writes_seen_by(
-        SessionKey(app_name, user_id, session_id or '')
+        session_key(app_name, user_id, session_id or '')
     )
     return await self._delegate.create_session(
         app_name=app_name,
@@ -176,7 +176,7 @@ class BufferedSessionService(BaseSessionService):
     """Waits for the buffered writes the session would see, then reads it."""
     self._buffer.check_loop()
     await self._buffer.await_writes_seen_by(
-        SessionKey(app_name, user_id, session_id)
+        session_key(app_name, user_id, session_id)
     )
     return await self._delegate.get_session(
         app_name=app_name,
@@ -219,7 +219,7 @@ class BufferedSessionService(BaseSessionService):
     """
     self._buffer.check_loop()
     await self._buffer.flush(
-        SessionKey(app_name, user_id, session_id), _do_nothing
+        session_key(app_name, user_id, session_id), _do_nothing
     )
     await self._delegate.delete_session(
         app_name=app_name, user_id=user_id, session_id=session_id
@@ -266,7 +266,7 @@ class BufferedSessionService(BaseSessionService):
           'BufferedSessionService.flush_session requires a session id.'
       )
     await self._buffer.flush(
-        SessionKey(app_name, user_id, session_id),
+        session_key(app_name, user_id, session_id),
         lambda: self._delegate.flush_session(
             app_name=app_name, user_id=user_id, session_id=session_id
         ),
