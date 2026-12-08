@@ -38,16 +38,62 @@ if TYPE_CHECKING:
   from ..agents.invocation_context import InvocationContext
   from ..apps.app import ResumabilityConfig
   from ..sessions.session import Session
+  from ..workflow import Workflow
   from ..workflow._base_node import BaseNode
 
 logger = logging.getLogger("google_adk." + __name__)
+
+
+def _resolve_enclosing_workflow_sub_agent(
+    root_agent: BaseAgent,
+    call_event: Event,
+) -> BaseAgent | Workflow | None:
+  """Resolves the enclosing ``Workflow`` sub-agent when ``call_event`` ran inside one.
+
+  When an interrupt occurs inside a ``Workflow`` attached to ``sub_agents``
+  (whether from a ``FunctionNode`` ``RequestInput`` or an ``LlmAgent`` tool
+  inside the workflow graph), the workflow itself must be resumed so its graph
+  orchestrator rehydrates completed steps and continues downstream edges.
+  """
+  from ..workflow import Workflow
+
+  node_path = call_event.node_info.path if call_event.node_info else None
+  if not node_path or "/" not in node_path:
+    return None
+  segments = node_path.split("/")
+  first_name, _, first_run = segments[0].partition("@")
+  curr: BaseAgent | Workflow | None = (
+      root_agent
+      if first_name == root_agent.name
+      else root_agent.find_agent(first_name)
+  )
+  if curr is None:
+    return None
+  if isinstance(curr, Workflow):
+    return root_agent if first_run not in ("", "1") else curr
+
+  has_multi_run_ancestor = first_run not in ("", "1")
+  for seg in segments[1:]:
+    seg_name, _, seg_run = seg.partition("@")
+    sub_agents = getattr(curr, "sub_agents", None) or ()
+    child = next((s for s in sub_agents if s.name == seg_name), None)
+    if child is None:
+      return None
+    if isinstance(child, Workflow):
+      if has_multi_run_ancestor or seg_run not in ("", "1"):
+        return root_agent
+      return child
+    if seg_run not in ("", "1"):
+      has_multi_run_ancestor = True
+    curr = child
+  return None
 
 
 def _resolve_resumed_agent(
     root_agent: BaseAgent,
     call_event: Event,
     events: list[Event],
-) -> BaseAgent | None:
+) -> BaseAgent | Workflow | None:
   """Resolves the agent in `root_agent`'s hierarchy that owns `call_event`.
 
   Consults `index_open_interrupts(events[:-1])` first when the trailing
@@ -55,6 +101,12 @@ def _resolve_resumed_agent(
   tool sub-branch whose `ancestor_authors` identify the calling agent), falling
   back to `call_event.author` and sub-branch run IDs for regular tool calls.
   """
+  if (
+      enclosing_wf := _resolve_enclosing_workflow_sub_agent(
+          root_agent, call_event
+      )
+  ) is not None:
+    return enclosing_wf
   open_interrupts = index_open_interrupts(events[:-1])
   function_responses = events[-1].get_function_responses()
   if (
@@ -107,7 +159,11 @@ def can_transfer_between_agents(root: Any) -> bool:
   return False
 
 
-def is_transferable_across_agent_tree(agent_to_run: BaseAgent) -> bool:
+def is_transferable_across_agent_tree(
+    agent_to_run: BaseAgent | Workflow,
+    *,
+    root_agent: BaseAgent | None = None,
+) -> bool:
   """Whether the agent to run can transfer to any other agent in the agent tree.
 
   This typically means all agent_to_run's ancestor can transfer to their
@@ -115,27 +171,34 @@ def is_transferable_across_agent_tree(agent_to_run: BaseAgent) -> bool:
 
   Args:
       agent_to_run: The agent to check for transferability.
+      root_agent: Optional root of the agent tree. When provided, ``agent_to_run``
+        must also be connected to ``root_agent`` via ``parent_agent`` links (so
+        internal ``LlmAgent`` nodes inside a ``Workflow`` graph are excluded).
 
   Returns:
       True if the agent can transfer, False otherwise.
   """
-  agent: BaseAgent | None = agent_to_run
+  agent: BaseAgent | Workflow | None = agent_to_run
+  last_agent: BaseAgent | Workflow | None = None
   while agent:
     if not hasattr(agent, "disallow_transfer_to_parent"):
       # Only agents with transfer capability can transfer.
       return False
-    if agent.disallow_transfer_to_parent:
+    if getattr(agent, "disallow_transfer_to_parent", False):
       return False
+    last_agent = agent
     agent = agent.parent_agent
+  if root_agent is not None and last_agent is not root_agent:
+    return False
   return True
 
 
 def _resolve_task_delegator(
-    agent: BaseAgent, root_agent: BaseAgent
-) -> BaseAgent:
+    agent: BaseAgent | Workflow, root_agent: BaseAgent
+) -> BaseAgent | Workflow:
   """Maps an agent inside a task delegation to the agent that delegated it."""
-  delegator = agent
-  current = agent
+  delegator: BaseAgent | Workflow = agent
+  current: BaseAgent | Workflow = agent
   while current is not root_agent and current.parent_agent is not None:
     if getattr(current, "mode", None) in DELEGATED_TASK_MODES:
       delegator = current.parent_agent
@@ -147,7 +210,7 @@ def find_agent_to_run(
     session: Session,
     root_agent: BaseAgent,
     resumability_config: ResumabilityConfig | None = None,
-) -> BaseAgent:
+) -> BaseAgent | Workflow:
   """Finds the agent to run to continue the session.
 
   A qualified agent must be either of:
@@ -241,12 +304,19 @@ def find_agent_to_run(
     if (target_name := event.actions.transfer_to_agent) and (
         source := root_agent.find_agent(event.author)
     ):
-      target = next(
-          (a for a in _get_transfer_targets(source) if a.name == target_name),
-          None,
-      )
-      if target is not None and is_transferable_across_agent_tree(target):
-        return target
+      if hasattr(source, "disallow_transfer_to_parent"):
+        target = next(
+            (
+                a
+                for a in _get_transfer_targets(source)  # type: ignore[arg-type]
+                if a.name == target_name
+            ),
+            None,
+        )
+        if target is not None and is_transferable_across_agent_tree(
+            target, root_agent=root_agent
+        ):
+          return target
     if event.author == root_agent.name:
       # Found root agent.
       return root_agent
@@ -258,7 +328,9 @@ def find_agent_to_run(
           event.id,
       )
       continue
-    transferable = is_transferable_across_agent_tree(agent)
+    transferable = is_transferable_across_agent_tree(
+        agent, root_agent=root_agent
+    )
     if transferable:
       return _resolve_task_delegator(agent, root_agent)
   # Falls back to root agent if no suitable agents are found in the session.

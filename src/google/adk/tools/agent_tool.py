@@ -50,6 +50,7 @@ if TYPE_CHECKING:
   from ..agents.invocation_context import InvocationContext
   from ..apps._configs import EventsCompactionConfig
   from ..sessions.session import Session
+  from ..workflow import Workflow
 
 
 def _nested_compaction_config(
@@ -95,7 +96,7 @@ def _part_to_text(part: types.Part) -> str:
   return ''
 
 
-def _get_input_schema(agent: BaseAgent) -> type[BaseModel] | None:
+def _get_input_schema(agent: BaseAgent | Workflow) -> type[BaseModel] | None:
   """Extracts the input_schema from an agent.
 
   For LlmAgent, returns its input_schema directly.
@@ -109,9 +110,16 @@ def _get_input_schema(agent: BaseAgent) -> type[BaseModel] | None:
     The input_schema if found, None otherwise.
   """
   from ..agents.llm_agent import LlmAgent
+  from ..workflow import Workflow
 
   if isinstance(agent, LlmAgent):
     return agent.input_schema
+  if isinstance(agent, Workflow):
+    if isinstance(agent.input_schema, type) and issubclass(
+        agent.input_schema, BaseModel
+    ):
+      return agent.input_schema
+    return None
 
   # For composite agents, check the first sub-agent
   if agent.sub_agents:
@@ -120,7 +128,7 @@ def _get_input_schema(agent: BaseAgent) -> type[BaseModel] | None:
   return None
 
 
-def _get_output_schema(agent: BaseAgent) -> SchemaType | None:
+def _get_output_schema(agent: BaseAgent | Workflow) -> SchemaType | None:
   """Extracts the output_schema from an agent.
 
   For LlmAgent, returns its output_schema directly.
@@ -134,8 +142,9 @@ def _get_output_schema(agent: BaseAgent) -> SchemaType | None:
     The output_schema if found, None otherwise.
   """
   from ..agents.llm_agent import LlmAgent
+  from ..workflow import Workflow
 
-  if isinstance(agent, LlmAgent):
+  if isinstance(agent, (LlmAgent, Workflow)):
     return agent.output_schema
 
   # For composite agents, check the last sub-agent

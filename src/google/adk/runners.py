@@ -1202,7 +1202,7 @@ class Runner:
             session_id=session_id,
             get_session_config=run_config.get_session_config,
         )
-        agent_to_run: BaseAgent
+        agent_to_run: BaseNode
         if self._uses_legacy_sub_agent_picker():
           agent_to_run = self._find_agent_to_run(
               _session_for_routing(session, new_message), self.agent
@@ -1783,7 +1783,7 @@ class Runner:
 
   def _find_agent_to_run(
       self, session: Session, root_agent: BaseAgent
-  ) -> BaseAgent:
+  ) -> BaseNode:
     """Finds the agent to run to continue the session.
 
     A qualified agent must be either of:

@@ -54,6 +54,7 @@ from .context import Context
 __all__ = ['BaseAgentConfig']
 
 if TYPE_CHECKING:
+  from ..workflow import Workflow
   from .invocation_context import InvocationContext
 
 logger = logging.getLogger('google_adk.' + __name__)
@@ -177,7 +178,10 @@ class BaseAgent(BaseNode, abc.ABC):
   instances with identical config, but with different name and add them to the
   agent tree.
   """
-  sub_agents: list[BaseAgent] = Field(default_factory=list)
+  if TYPE_CHECKING:
+    sub_agents: list[BaseAgent | Workflow] = Field(default_factory=list)
+  else:
+    sub_agents: list[BaseNode] = Field(default_factory=list)
   """The sub-agents of this agent."""
 
   before_agent_callback: BeforeAgentCallback | None = None
@@ -518,7 +522,7 @@ class BaseAgent(BaseNode, abc.ABC):
       root_agent = root_agent.parent_agent
     return root_agent
 
-  def find_agent(self, name: str) -> BaseAgent | None:
+  def find_agent(self, name: str) -> BaseAgent | Workflow | None:
     """Finds the agent with the given name in this agent and its descendants.
 
     Args:
@@ -531,7 +535,7 @@ class BaseAgent(BaseNode, abc.ABC):
       return self
     return self.find_sub_agent(name)
 
-  def find_sub_agent(self, name: str) -> BaseAgent | None:
+  def find_sub_agent(self, name: str) -> BaseAgent | Workflow | None:
     """Finds the agent with the given name in this agent's descendants.
 
     Args:
@@ -748,9 +752,9 @@ class BaseAgent(BaseNode, abc.ABC):
   @field_validator('sub_agents', mode='after')
   @classmethod
   def validate_sub_agents_unique_names(
-      cls, value: list[BaseAgent]
-  ) -> list[BaseAgent]:
-    """Validates that all sub-agents have unique names.
+      cls, value: list[BaseAgent | Workflow]
+  ) -> list[BaseAgent | Workflow]:
+    """Validates that all sub-agents are BaseAgent or Workflow with unique names.
 
     Args:
       value: The list of sub-agents to validate.
@@ -759,9 +763,16 @@ class BaseAgent(BaseNode, abc.ABC):
       The validated list of sub-agents.
 
     """
+    from ..workflow import Workflow
+
     seen_names: set[str] = set()
     duplicates: set[str] = set()
     for sub_agent in value:
+      if not isinstance(sub_agent, (BaseAgent, Workflow)):
+        raise ValueError(
+            'sub_agents entries must be instances of BaseAgent or Workflow,'
+            f' got {type(sub_agent).__name__}.'
+        )
       branch_names = _subtree_names(sub_agent, set())
       duplicates |= seen_names & branch_names
       seen_names |= branch_names

@@ -74,6 +74,7 @@ if TYPE_CHECKING:
   from ..flows.llm_flows.auto_flow import AutoFlow as AutoFlow
   from ..flows.llm_flows.base_llm_flow import BaseLlmFlow as BaseLlmFlow
   from ..flows.llm_flows.single_flow import SingleFlow as SingleFlow
+  from ..workflow import Workflow
 
 
 with warnings.catch_warnings():
@@ -1002,7 +1003,9 @@ class LlmAgent(BaseAgent, abc.ABC):
     else:
       return _flow_class('AutoFlow')()
 
-  def _get_subagent_to_resume(self, ctx: InvocationContext) -> BaseAgent | None:
+  def _get_subagent_to_resume(
+      self, ctx: InvocationContext
+  ) -> BaseAgent | Workflow | None:
     """Returns the sub-agent in the llm tree to resume if it exists.
 
     There are 2 cases where we need to transfer to and resume a sub-agent:
@@ -1049,7 +1052,7 @@ class LlmAgent(BaseAgent, abc.ABC):
 
     return None
 
-  def __get_agent_to_run(self, agent_name: str) -> BaseAgent:
+  def __get_agent_to_run(self, agent_name: str) -> BaseAgent | Workflow:
     """Find the agent this agent transferred to, by name."""
     from ..flows.llm_flows.extensions._agent_transfer import _get_transfer_targets
 
@@ -1089,10 +1092,11 @@ class LlmAgent(BaseAgent, abc.ABC):
     """
     agents = []
 
-    def collect_agents(agent: BaseAgent) -> None:
+    def collect_agents(agent: BaseAgent | Workflow) -> None:
       agents.append(agent.name)
-      if hasattr(agent, 'sub_agents') and agent.sub_agents:
-        for sub_agent in agent.sub_agents:
+      sub_agents = getattr(agent, 'sub_agents', None)
+      if sub_agents:
+        for sub_agent in sub_agents:
           collect_agents(sub_agent)
 
     collect_agents(self.root_agent)
@@ -1100,7 +1104,7 @@ class LlmAgent(BaseAgent, abc.ABC):
 
   def __get_transfer_to_agent_or_none(
       self, event: Event, from_agent: str
-  ) -> BaseAgent | None:
+  ) -> BaseAgent | Workflow | None:
     """Returns the agent to run if the event is a transfer to agent response."""
     function_responses = event.get_function_responses()
     if not function_responses:
@@ -1443,6 +1447,8 @@ class LlmAgent(BaseAgent, abc.ABC):
 
     if self.sub_agents:
       for sub_agent in self.sub_agents:
+        if not isinstance(sub_agent, BaseAgent):
+          continue
         # `mode` is defined by whichever agent classes declare the field; any
         # agent that defines `mode` participates here. A sub-agent that does not
         # declare `mode` returns None and is never wrapped (it stays an
