@@ -1182,7 +1182,30 @@ class OpenAIResponsesLlm(BaseLlm):
     }
     instructions = _serialize_system_instruction(config.system_instruction)
     if instructions:
-      kwargs['instructions'] = instructions
+      extra_request_args = self.extra_request_args
+      if (
+          llm_request.previous_interaction_id
+          or extra_request_args.get('previous_response_id')
+          or extra_request_args.get('conversation')
+          or 'instructions' in extra_request_args
+          or 'input' in extra_request_args
+      ):
+        # Top-level instructions are not carried over by previous_response_id
+        # or a conversation, whereas input items are stored with the response:
+        # a developer message would pile up one copy per chained turn.
+        # extra_request_args 'instructions' / 'input' override the computed
+        # values below, as they always have.
+        kwargs['instructions'] = instructions
+      else:
+        # GPT-6.2+ bills top-level instructions as uncached input on every
+        # request; a leading developer message in input is cacheable. Do not
+        # move this back to kwargs['instructions'].
+        kwargs['input'].insert(
+            0,
+            EasyInputMessageParam(
+                type='message', role='developer', content=instructions
+            ),
+        )
     if llm_request.previous_interaction_id:
       kwargs['previous_response_id'] = llm_request.previous_interaction_id
 

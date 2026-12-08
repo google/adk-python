@@ -156,11 +156,13 @@ def _build_basic_request(
       getattr(getattr(agent, 'canonical_live_model', None), 'model', None)
       or llm_request.model
   )
-  is_gemini_3_x = model_name_utils._is_gemini_3_x_live(active_model_name)
-  llm_request.live_connect_config.enable_affective_dialog = (
-      None if is_gemini_3_x else run_config.enable_affective_dialog
+  is_gemini_3_or_newer_live = model_name_utils._is_gemini_3_or_newer_live(
+      active_model_name
   )
-  if not is_gemini_3_x:
+  llm_request.live_connect_config.enable_affective_dialog = (
+      None if is_gemini_3_or_newer_live else run_config.enable_affective_dialog
+  )
+  if not is_gemini_3_or_newer_live:
     proactivity = run_config.proactivity
   elif run_config.proactivity and model_name_utils._is_gemini_4_or_newer_live(
       active_model_name

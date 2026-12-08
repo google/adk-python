@@ -2740,7 +2740,7 @@ async def test_responses_after_the_finish_reason_still_count_for_metrics(
   assert len(tel_ctx.llm_responses) == 2
 
 
-# --- stream_in_scope (b/485899016) -----------------------------------------
+# --- stream_in_scope -------------------------------------------------------
 #
 # An async generator has no context of its own: it is resumed, and finalized,
 # in the context of whoever drives it. A telemetry scope that held an OTel
@@ -2774,14 +2774,14 @@ def _detach_failures() -> Iterator[list[logging.LogRecord]]:
 def _counting_scope() -> tuple[context_api.Context, list[str]]:
   """A context carrying a marker, plus the sink spans report themselves to."""
   seen: list[str] = []
-  return context_api.set_value("b485899016_scope", seen), seen
+  return context_api.set_value("stream_in_scope_marker", seen), seen
 
 
 async def _emitting_generator(seen: list[str]) -> AsyncGenerator[int, None]:
   """Reports the scope it sees while running, and once more on teardown."""
 
   def note(where: str) -> None:
-    value = context_api.get_value("b485899016_scope")
+    value = context_api.get_value("stream_in_scope_marker")
     seen.append(f"{where}:{'in-scope' if value is not None else 'detached'}")
 
   try:
@@ -2846,7 +2846,7 @@ async def test_stream_in_scope_leaves_the_consumers_context_alone():
       _instrumentation.stream_in_scope(scope_context, _emitting_generator(seen))
   ) as agen:
     async for i in agen:
-      assert context_api.get_value("b485899016_scope") is None
+      assert context_api.get_value("stream_in_scope_marker") is None
       if i == 2:
         break
 
@@ -2902,7 +2902,7 @@ async def test_record_agent_invocation_does_not_attach_its_context(
   Attaching here is what made the scope unsafe to wrap an async generator in:
   the token outlived every yield, so a close driven from another task detached
   it against the wrong context and left the span attached to the consumer for
-  good (b/485899016).
+  good.
   """
   del telemetry  # Wired up by the fixture; pins the tracer and the env.
   agent = _agent()

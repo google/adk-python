@@ -108,7 +108,7 @@ async def start_as_current_node_span(
   consumer that may close the stream from another task, and `context_api.detach`
   logs that failure instead of raising, so the span would stay attached to the
   consumer and everything traced there afterwards would be parented to a span
-  that has already ended (b/485899016). To stream events out of a scope, drive
+  that has already ended. To stream events out of a scope, drive
   them through `_instrumentation.stream_in_scope` instead.
 
   Args:
@@ -264,7 +264,7 @@ def _use_invoke_workflow_span(
     context is handed back by value rather than attached, so a caller that
     streams events out of the block can drive them with
     `_instrumentation.stream_in_scope` instead of holding an attach token
-    across a yield (b/485899016). A caller that only awaits inside the block
+    across a yield. A caller that only awaits inside the block
     attaches it itself with `_instrumentation._using`.
   """
   from . import _instrumentation  # pylint: disable=g-import-not-at-top

@@ -383,16 +383,33 @@ class _GcsBackendAdapter(_BackendAdapter):
     self._fs.pipe_file(key, data, **write_kwargs)
 
   def _is_rapid_bucket(self, key: str) -> bool:
-    """Returns True when ``key`` is in a Rapid bucket.
-
-    Rapid buckets report the ``ZONAL_HIERARCHICAL`` bucket type in gcsfs.
-    """
-    lookup = getattr(self._fs, "_sync_lookup_bucket_type", None)
+    """Returns True when ``key`` is in a Rapid GCS bucket."""
     split_path = getattr(self._fs, "split_path", None)
-    if not (callable(lookup) and callable(split_path)):
+    if not callable(split_path):
       return False
-    bucket, _, _ = split_path(key)
-    return str(lookup(bucket)).endswith("ZONAL_HIERARCHICAL")
+    bucket_name, _, _ = split_path(key)
+    # gcsfs checks the BucketLayout.is_zonal property via
+    # _sync_lookup_bucket_layout. Older releases (<= 2026.10.1) expose
+    # _sync_lookup_bucket_type instead.
+    lookup_layout = getattr(self._fs, "_sync_lookup_bucket_layout", None)
+    if callable(lookup_layout):
+      return bool(getattr(lookup_layout(bucket_name), "is_zonal", False))
+    lookup_type = getattr(self._fs, "_sync_lookup_bucket_type", None)
+    if callable(lookup_type):
+      return str(lookup_type(bucket_name)).endswith("ZONAL_HIERARCHICAL")
+    if hasattr(self._fs, "_init_aaow") and not getattr(
+        self, "_warned_no_bucket_lookup", False
+    ):
+      # The filesystem can write Rapid buckets but has no lookup this adapter
+      # knows, e.g. after a gcsfs rename. Saves to Rapid buckets would then
+      # lose their metadata, so say so once.
+      self._warned_no_bucket_lookup = True
+      logger.warning(
+          "Can't tell whether GCS buckets are Rapid: %s has no bucket layout"
+          " lookup. Saves to Rapid buckets may lose their metadata.",
+          type(self._fs).__name__,
+      )
+    return False
 
   def _write_rapid(
       self,

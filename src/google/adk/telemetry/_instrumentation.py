@@ -129,7 +129,7 @@ async def stream_in_scope(
   created somewhere else. `context_api.detach` does not raise on that; it logs
   "Failed to detach context" and carries on, leaving the scope's span attached
   to the consumer's context for good, so everything traced there afterwards is
-  parented to a span that has already ended (b/485899016).
+  parented to a span that has already ended.
 
   Attaching around each drive keeps every attach/detach pair inside one
   uninterrupted stretch of this generator's body, where the context cannot
@@ -407,8 +407,7 @@ def record_invocation(
     entrypoint's scope for its root node to run in (see
     `node_tracing.TelemetryContext._entrypoint_scope`); None for any other
     entrypoint. The context is handed back by value rather than attached: pass
-    it to `stream_in_scope` to drive the invocation's events under it
-    (b/485899016).
+    it to `stream_in_scope` to drive the invocation's events under it.
   """
   from . import node_tracing
   from ..workflow._workflow import Workflow
@@ -980,7 +979,7 @@ async def record_agent_invocation(
 
   The scope's context is published on ``scope.otel_context`` rather than
   attached, so a caller streaming events out of this block hands it to
-  `stream_in_scope` instead of holding a token across a yield (b/485899016).
+  `stream_in_scope` instead of holding a token across a yield.
   """
   start_time = time.monotonic()
   caught_error: Exception | None = None

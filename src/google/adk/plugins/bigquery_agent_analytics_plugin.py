@@ -50,6 +50,7 @@ os.environ.setdefault("GRPC_ENABLE_FORK_SUPPORT", "1")
 
 import random
 import re
+import sys
 import threading
 import time
 from types import CoroutineType
@@ -6111,6 +6112,26 @@ WHERE
   event_type = '{event_type}'
 """
 
+# Upper bound on concurrent view lookups and view DDL jobs during setup.
+_VIEW_SETUP_MAX_WORKERS = 8
+
+# Page size requested from BigQuery list_tables during view discovery.
+_VIEW_LIST_PAGE_SIZE = 1000
+
+_ViewTaskItemT = TypeVar("_ViewTaskItemT")
+_ViewTaskResultT = TypeVar("_ViewTaskResultT")
+
+
+def _view_query(ddl: str) -> str:
+  """Returns the query of a ``CREATE OR REPLACE VIEW ... AS`` statement."""
+  return ddl.replace("\r\n", "\n").partition(" AS\n")[2].strip()
+
+
+def _is_interpreter_shutdown_error(exc: RuntimeError) -> bool:
+  """Whether a ThreadPoolExecutor RuntimeError indicates interpreter shutdown."""
+  return sys.is_finalizing() or "interpreter shutdown" in str(exc).lower()
+
+
 # The eval views rebuild event rows into the
 # ``google.cloud.aiplatform.v1beta1.AgentData`` JSON in a ``trace`` column
 # for agent evaluation:
@@ -7307,11 +7328,21 @@ class BigQueryAgentAnalyticsPlugin(BasePlugin):
     # missing/unready table. A success is remembered in _schema_ready rather
     # than in _started, which every close() clears: a host that builds a
     # short-lived Runner per request over one shared plugin closes it on each
-    # request, and replaying the pass there costs one CREATE OR REPLACE VIEW
-    # per analytics view, on the request path, against a daily quota. A view
-    # that failed leaves the flag False, so the pass runs again.
+    # request, and replaying the pass there would re-run the table check,
+    # list_tables/get_table view lookups, and DDL for any changed views on the
+    # request path. A view that failed leaves the flag False, so the pass runs
+    # again.
     if not self._schema_ready:
-      if await loop.run_in_executor(executor, self._ensure_schema_exists):
+      ensure_schema: Callable[[], bool] = self._ensure_schema_exists
+      if (
+          claimed_generation is not None
+          and getattr(ensure_schema, "__func__", None)
+          is _BASE_ENSURE_SCHEMA_EXISTS
+      ):
+        ensure_schema = functools.partial(
+            self._ensure_schema_exists, generation=claimed_generation
+        )
+      if await loop.run_in_executor(executor, ensure_schema):
         self._schema_ready = True
 
     if not self.parser:
@@ -7408,7 +7439,7 @@ class BigQueryAgentAnalyticsPlugin(BasePlugin):
           exc_info=True,
       )
 
-  def _ensure_schema_exists(self) -> bool:
+  def _ensure_schema_exists(self, *, generation: int | None = None) -> bool:
     """Ensures the BigQuery table exists with the correct schema.
 
     When ``config.auto_schema_upgrade`` is True and the table already
@@ -7418,20 +7449,32 @@ class BigQueryAgentAnalyticsPlugin(BasePlugin):
     A missing or unready table raises. View creation does not, so its
     outcome is reported here instead.
 
+    Args:
+      generation: Lifecycle generation claimed by the caller before any
+        setup ``await``. Defaults to ``self._generation``.
+
     Returns:
       True if the table is ready and every requested view was created,
-      False if a view failed and the pass is worth repeating.
+      False if a view failed and the pass is worth repeating, or if the
+      plugin is shutting down or ``generation`` is stale (without issuing
+      RPCs).
 
     Raises:
       RuntimeError: The client or the schema is not initialized.
       google.cloud.exceptions.GoogleCloudError: The table could not be read
         or created, or a required schema upgrade failed.
     """
+    if self._is_shutting_down or (
+        generation is not None and self._generation != generation
+    ):
+      return False
     self._last_upgrade_table_had_schema_version = None
     client = self._require_client()
     self._require_schema()
+    if generation is None:
+      generation = self._generation
     try:
-      ready = self._ensure_schema_exists_impl(client)
+      ready = self._ensure_schema_exists_impl(client, generation=generation)
     except Exception as e:
       self._notify_schema_error(e)
       raise
@@ -7439,18 +7482,19 @@ class BigQueryAgentAnalyticsPlugin(BasePlugin):
       self._notify_schema_ready()
     return ready
 
-  def _ensure_schema_exists_impl(self, client: bigquery.Client) -> bool:
+  def _ensure_schema_exists_impl(
+      self, client: bigquery.Client, generation: int | None = None
+  ) -> bool:
     """Table readiness pass; see ``_ensure_schema_exists``."""
+    if generation is None:
+      generation = self._generation
+    if self._view_setup_stopped(client, generation):
+      return False
     try:
       existing_table = client.get_table(self.full_table_id)
       if self.config.auto_schema_upgrade:
         self._maybe_upgrade_schema(existing_table)
-      views_ok = True
-      if self.config.create_views:
-        views_ok = self._create_analytics_views() and views_ok
-      if self.config.create_eval_views:
-        views_ok = self._create_eval_views() and views_ok
-      return views_ok
+      return self._ensure_views(client, generation=generation)
     except cloud_exceptions.NotFound:
       logger.info("Table %s not found, creating table.", self.full_table_id)
       tbl = bigquery.Table(self.full_table_id, schema=self._schema)
@@ -7482,12 +7526,7 @@ class BigQueryAgentAnalyticsPlugin(BasePlugin):
             exc_info=True,
         )
         raise
-      views_ok = True
-      if self.config.create_views:
-        views_ok = self._create_analytics_views() and views_ok
-      if self.config.create_eval_views:
-        views_ok = self._create_eval_views() and views_ok
-      return views_ok
+      return self._ensure_views(client, generation=generation)
     except Exception as e:
       # Fail setup: swallowing control-plane errors here let
       # the plugin mark itself started against a missing/unready table.
@@ -7670,19 +7709,9 @@ class BigQueryAgentAnalyticsPlugin(BasePlugin):
       kept.append(expr)
     return kept
 
-  def _create_analytics_views(self) -> bool:
-    """Creates per-event-type BigQuery views (idempotent).
-
-    Each view filters the events table by ``event_type`` and
-    extracts JSON columns into typed, queryable columns.  Uses
-    ``CREATE OR REPLACE VIEW`` so it is safe to call repeatedly.
-    Errors are logged but never raised.
-
-    Returns:
-      True if every view was created, False if any of them failed.
-    """
-    client = self._require_client()
-    created_all = True
+  def _analytics_view_ddl(self) -> dict[str, str]:
+    """Maps each analytics view name to its ``CREATE OR REPLACE VIEW`` DDL."""
+    ddl_by_view: dict[str, str] = {}
     for event_type, extra_cols in _EVENT_VIEW_DEFS.items():
       view_name = self.config.view_prefix + "_" + event_type.lower()
       # Projection-aware views -- drop any derived column whose SQL
@@ -7690,7 +7719,7 @@ class BigQueryAgentAnalyticsPlugin(BasePlugin):
       # Common columns are all protected, so they always remain.
       projected_extra = self._project_view_columns(extra_cols)
       columns = ",\n  ".join(list(_VIEW_COMMON_COLUMNS) + projected_extra)
-      sql = _VIEW_SQL_TEMPLATE.format(
+      ddl_by_view[view_name] = _VIEW_SQL_TEMPLATE.format(
           project=self.project_id,
           dataset=self.dataset_id,
           view_name=view_name,
@@ -7698,22 +7727,344 @@ class BigQueryAgentAnalyticsPlugin(BasePlugin):
           table=self.table_id,
           event_type=event_type,
       )
-      try:
-        client.query(sql).result()
-      except cloud_exceptions.Conflict:
-        logger.debug(
-            "View %s was updated concurrently by another process.",
-            view_name,
-        )
-      except Exception as e:
-        created_all = False
-        logger.error(
-            "Failed to create view %s: %s",
-            view_name,
+    return ddl_by_view
+
+  def _view_setup_stopped(
+      self, client: bigquery.Client, generation: int | None = None
+  ) -> bool:
+    """Whether shutdown has retired the client or generation of a view pass."""
+    return (
+        self._is_shutting_down
+        or self.client is not client
+        or (generation is not None and self._generation != generation)
+    )
+
+  def _run_bounded_view_tasks(
+      self,
+      items: collections.abc.Sequence[_ViewTaskItemT],
+      fn: Callable[[_ViewTaskItemT], _ViewTaskResultT],
+      *,
+      client: bigquery.Client,
+      generation: int | None,
+      task_label: str,
+  ) -> tuple[list[_ViewTaskResultT], bool]:
+    """Runs view setup tasks with bounded parallelism and safe fallbacks.
+
+    Skips thread-pool overhead for a single item, stops submitting when
+    shutdown retires the client or generation, falls back sequentially on
+    thread-limit ``RuntimeError`` without duplicating already-submitted work,
+    and aborts cleanly on interpreter-shutdown ``RuntimeError``.
+
+    Returns:
+      ``(results, aborted_by_shutdown)``.
+    """
+    if not items:
+      return [], False
+    if self._view_setup_stopped(client, generation):
+      return [], True
+    if len(items) == 1:
+      return [fn(items[0])], self._view_setup_stopped(client, generation)
+
+    slots: list[tuple[_ViewTaskResultT] | None] = [None] * len(items)
+    submitted: list[ConcurrentFuture[None]] = []
+    needs_fallback = False
+    shutdown_error: RuntimeError | None = None
+
+    def _run_index(idx: int) -> None:
+      slots[idx] = (fn(items[idx]),)
+
+    try:
+      with ThreadPoolExecutor(
+          max_workers=min(_VIEW_SETUP_MAX_WORKERS, len(items)),
+          thread_name_prefix="bqaa-views",
+      ) as pool:
+        for idx in range(len(items)):
+          if self._view_setup_stopped(client, generation):
+            break
+          try:
+            submitted.append(pool.submit(_run_index, idx))
+          except RuntimeError as e:
+            if _is_interpreter_shutdown_error(e):
+              shutdown_error = e
+            else:
+              logger.warning(
+                  "Could not schedule parallel %s (%s); falling back to"
+                  " sequential execution.",
+                  task_label,
+                  e,
+              )
+              needs_fallback = True
+            break
+    except RuntimeError as e:
+      if _is_interpreter_shutdown_error(e):
+        shutdown_error = e
+      elif not needs_fallback:
+        logger.warning(
+            "Could not schedule parallel %s (%s); falling back to sequential"
+            " execution.",
+            task_label,
             e,
-            exc_info=True,
         )
-    return created_all
+        needs_fallback = True
+
+    for fut in submitted:
+      fut.result()
+
+    if shutdown_error is not None:
+      logger.warning(
+          "Could not schedule parallel %s during interpreter shutdown (%s).",
+          task_label,
+          shutdown_error,
+      )
+      return [slot[0] for slot in slots if slot is not None], True
+
+    if needs_fallback:
+      for idx in range(len(items)):
+        if slots[idx] is not None:
+          continue
+        if self._view_setup_stopped(client, generation):
+          return [slot[0] for slot in slots if slot is not None], True
+        slots[idx] = (fn(items[idx]),)
+
+    return (
+        [slot[0] for slot in slots if slot is not None],
+        self._view_setup_stopped(client, generation),
+    )
+
+  def _stored_view_queries(
+      self,
+      client: bigquery.Client,
+      view_names: collections.abc.Collection[str],
+      generation: int | None = None,
+  ) -> dict[str, str] | None:
+    """Reads the stored query of each named view that exists in the dataset.
+
+    A view that is missing, that cannot be read, or that uses legacy SQL is
+    left out, so that the caller replaces it. Returns None if view setup was
+    stopped by plugin or interpreter shutdown.
+    """
+    if self._view_setup_stopped(client, generation):
+      return None
+    remaining = set(view_names)
+    if not remaining:
+      return {}
+    dataset = f"{self.project_id}.{self.dataset_id}"
+    try:
+      try:
+        tables = client.list_tables(dataset, page_size=_VIEW_LIST_PAGE_SIZE)
+      except TypeError:
+        tables = client.list_tables(dataset)
+      present: list[str] = []
+      for table in tables:
+        if self._view_setup_stopped(client, generation):
+          return None
+        if table.table_id in remaining:
+          remaining.discard(table.table_id)
+          if getattr(table, "table_type", "VIEW") == "VIEW":
+            present.append(table.table_id)
+          if not remaining:
+            break
+    except Exception as e:
+      logger.warning(
+          "Could not list the tables of %s (%s); replacing every view.",
+          dataset,
+          e,
+      )
+      return {}
+
+    def read(view_name: str) -> str | None:
+      if self._view_setup_stopped(client, generation):
+        return None
+      try:
+        view = client.get_table(f"{dataset}.{view_name}")
+      except Exception as e:
+        logger.warning(
+            "Could not read view %s (%s); replacing it.", view_name, e
+        )
+        return None
+      view_query = getattr(view, "view_query", None)
+      if getattr(view, "view_use_legacy_sql", None) is True or not isinstance(
+          view_query, str
+      ):
+        return None
+      return view_query.replace("\r\n", "\n").strip()
+
+    if not present:
+      return {}
+    queries, aborted_by_shutdown = self._run_bounded_view_tasks(
+        present,
+        read,
+        client=client,
+        generation=generation,
+        task_label=f"view lookup for {dataset}",
+    )
+    if aborted_by_shutdown:
+      return None
+    return {
+        view_name: query
+        for view_name, query in zip(present, queries)
+        if query is not None
+    }
+
+  def _ensure_views(
+      self, client: bigquery.Client, generation: int | None = None
+  ) -> bool:
+    """Creates the configured views that are missing or out of date."""
+    if not self.config.create_views and not self.config.create_eval_views:
+      return True
+    if generation is None:
+      generation = self._generation
+    if self._view_setup_stopped(client, generation):
+      return False
+    # Compare __func__ against saved base references so zero-arg subclass
+    # overrides (e.g., monitoring wrappers) and class/instance patches still
+    # run.
+    analytics_overridden = (
+        getattr(self._create_analytics_views, "__func__", None)
+        is not _BASE_CREATE_ANALYTICS_VIEWS
+    )
+    eval_overridden = (
+        getattr(self._create_eval_views, "__func__", None)
+        is not _BASE_CREATE_EVAL_VIEWS
+    )
+    analytics_ddl: dict[str, str] | None = None
+    view_names: list[str] = []
+    if self.config.create_views and not analytics_overridden:
+      analytics_ddl = self._analytics_view_ddl()
+      view_names += analytics_ddl
+    if self.config.create_eval_views and not eval_overridden:
+      view_names += [
+          self.config.view_prefix + "_" + suffix
+          for suffix in ("eval_session", "eval_turn")
+      ]
+    stored: dict[str, str] | None
+    if view_names:
+      stored = self._stored_view_queries(
+          client, frozenset(view_names), generation=generation
+      )
+    else:
+      stored = {}
+    if stored is None or self._view_setup_stopped(client, generation):
+      return False
+    views_ok = True
+    if self.config.create_views:
+      if analytics_overridden:
+        views_ok = self._create_analytics_views() and views_ok
+      else:
+        analytics_ok = self._create_analytics_views_impl(
+            stored,
+            client,
+            generation=generation,
+            ddl_by_view=analytics_ddl,
+        )
+        if analytics_ok is None:
+          return False
+        views_ok = analytics_ok and views_ok
+    if self.config.create_eval_views:
+      if self._view_setup_stopped(client, generation):
+        return False
+      if eval_overridden:
+        views_ok = self._create_eval_views() and views_ok
+      else:
+        views_ok = (
+            self._create_eval_views_impl(stored, client, generation=generation)
+            and views_ok
+        )
+    return views_ok
+
+  def _replace_view(
+      self,
+      client: bigquery.Client,
+      view_name: str,
+      ddl: str,
+      *,
+      generation: int | None = None,
+  ) -> bool:
+    """Runs one ``CREATE OR REPLACE VIEW`` statement; logs instead of raising."""
+    if self._view_setup_stopped(client, generation):
+      return False
+    try:
+      client.query(ddl).result()
+    except cloud_exceptions.Conflict:
+      logger.debug(
+          "View %s was updated concurrently by another process.",
+          view_name,
+      )
+    except Exception as e:
+      logger.error(
+          "Failed to create view %s: %s",
+          view_name,
+          e,
+          exc_info=True,
+      )
+      return False
+    return True
+
+  def _create_analytics_views_impl(
+      self,
+      stored: collections.abc.Mapping[str, str] | None = None,
+      client: bigquery.Client | None = None,
+      generation: int | None = None,
+      ddl_by_view: collections.abc.Mapping[str, str] | None = None,
+  ) -> bool | None:
+    """Creates per-event-type views, skipping any whose stored query matches.
+
+    Returns:
+      True if every view is up to date or created, False if any failed, or
+      None if view setup was stopped by plugin or interpreter shutdown.
+    """
+    client = client or self._require_client()
+    if generation is None:
+      generation = self._generation
+    if self._view_setup_stopped(client, generation):
+      return None
+    if ddl_by_view is None:
+      ddl_by_view = self._analytics_view_ddl()
+    stale = [
+        (view_name, ddl)
+        for view_name, ddl in ddl_by_view.items()
+        if stored is None or stored.get(view_name) != _view_query(ddl)
+    ]
+    if not stale:
+      return True
+    first_ok = True
+    remaining = stale
+    # Run stale[0] synchronously on the calling thread to warm the unlocked
+    # lazy client._http AuthorizedSession before worker threads share client.
+    if stored is None and len(stale) > 1:
+      first_ok = self._replace_view(
+          client, stale[0][0], stale[0][1], generation=generation
+      )
+      if self._view_setup_stopped(client, generation):
+        return None
+      remaining = stale[1:]
+    results, aborted_by_shutdown = self._run_bounded_view_tasks(
+        remaining,
+        lambda view: self._replace_view(
+            client, view[0], view[1], generation=generation
+        ),
+        client=client,
+        generation=generation,
+        task_label="analytics view creation",
+    )
+    if aborted_by_shutdown or self._view_setup_stopped(client, generation):
+      return None
+    if len(results) != len(remaining):
+      return False
+    return first_ok and all(results)
+
+  def _create_analytics_views(self) -> bool:
+    """Creates per-event-type BigQuery views (idempotent).
+
+    Each view filters the events table by ``event_type`` and
+    extracts JSON columns into typed, queryable columns.  Uses
+    ``CREATE OR REPLACE VIEW`` so it is safe to call repeatedly.
+    The statements run concurrently.  Errors are logged but never raised.
+
+    Returns:
+      True if every view was created, False if any of them failed.
+    """
+    return bool(self._create_analytics_views_impl())
 
   async def create_analytics_views(self) -> None:
     """Public async helper to (re-)create all analytics views.
@@ -7777,6 +8128,50 @@ class BigQueryAgentAnalyticsPlugin(BasePlugin):
             f" missing: {sorted(missing_events)}.{hint}"
         )
 
+  def _create_eval_views_impl(
+      self,
+      stored: collections.abc.Mapping[str, str] | None = None,
+      client: bigquery.Client | None = None,
+      generation: int | None = None,
+  ) -> bool:
+    """Creates eval views sequentially, skipping any matching stored query."""
+    client = client or self._require_client()
+    if generation is None:
+      generation = self._generation
+    full_table_id = f"{self.project_id}.{self.dataset_id}.{self.table_id}"
+    created_all = True
+    for view_suffix, build_view_sql in (
+        ("eval_session", _build_eval_session_view_sql),
+        ("eval_turn", _build_eval_turn_view_sql),
+    ):
+      if self._view_setup_stopped(client, generation):
+        return False
+      view_name = self.config.view_prefix + "_" + view_suffix
+      try:
+        sql = build_view_sql(
+            full_table_id,
+            view_prefix=self.config.view_prefix,
+            denied_columns=self._denied_columns,
+        )
+      except Exception as e:
+        created_all = False
+        logger.error(
+            "Failed to create view %s: %s",
+            view_name,
+            e,
+            exc_info=True,
+        )
+        continue
+      if stored is not None and stored.get(view_name) == _view_query(sql):
+        continue
+      if not self._replace_view(client, view_name, sql, generation=generation):
+        if self._view_setup_stopped(client, generation):
+          return False
+        created_all = False
+    if self._view_setup_stopped(client, generation):
+      return False
+    return created_all
+
   def _create_eval_views(self) -> bool:
     """Creates the agent evaluation session and turn views (idempotent).
 
@@ -7787,35 +8182,7 @@ class BigQueryAgentAnalyticsPlugin(BasePlugin):
     Returns:
       True if both views were created, False if either of them failed.
     """
-    client = self._require_client()
-    full_table_id = f"{self.project_id}.{self.dataset_id}.{self.table_id}"
-    created_all = True
-    for view_suffix, build_view_sql in (
-        ("eval_session", _build_eval_session_view_sql),
-        ("eval_turn", _build_eval_turn_view_sql),
-    ):
-      view_name = self.config.view_prefix + "_" + view_suffix
-      try:
-        sql = build_view_sql(
-            full_table_id,
-            view_prefix=self.config.view_prefix,
-            denied_columns=self._denied_columns,
-        )
-        client.query(sql).result()
-      except cloud_exceptions.Conflict:
-        logger.debug(
-            "View %s was updated concurrently by another process.",
-            view_name,
-        )
-      except Exception as e:
-        created_all = False
-        logger.error(
-            "Failed to create view %s: %s",
-            view_name,
-            e,
-            exc_info=True,
-        )
-    return created_all
+    return self._create_eval_views_impl()
 
   async def create_eval_views(self) -> None:
     """Public async helper to (re-)create the agent evaluation views.
@@ -11088,6 +11455,13 @@ class BigQueryAgentAnalyticsPlugin(BasePlugin):
       )
       if self.config.flush_on_run_end:
         await self.flush()
+
+
+_BASE_ENSURE_SCHEMA_EXISTS = BigQueryAgentAnalyticsPlugin._ensure_schema_exists
+_BASE_CREATE_ANALYTICS_VIEWS = (
+    BigQueryAgentAnalyticsPlugin._create_analytics_views
+)
+_BASE_CREATE_EVAL_VIEWS = BigQueryAgentAnalyticsPlugin._create_eval_views
 
 
 async def close_shared_background_transports(timeout: float = 10.0) -> None:
