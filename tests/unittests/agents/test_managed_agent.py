@@ -1295,3 +1295,32 @@ def test_string_instruction_injects_session_state():
       client.aio.interactions.calls[0]['system_instruction']
       == 'Discuss volcanoes.'
   )
+
+
+@pytest.mark.parametrize(
+    ('vertexai', 'is_default', 'expected_api_version'),
+    [
+        (False, True, 'v1beta'),
+        (False, False, None),
+        (True, True, None),
+    ],
+)
+def test_caller_client_api_version_forwarding(
+    vertexai: bool,
+    is_default: bool,
+    expected_api_version: str | None,
+):
+  client = _RecordingClient([[]])
+  client.vertexai = vertexai
+  client.is_default_api_version = is_default
+  agent = ManagedAgent(
+      name='mgr',
+      agent_id='agents/a',
+      api_client=client,
+  )
+
+  asyncio.run(_drain(agent._run_async_impl(_user_ctx('hi'))))
+
+  assert client.aio.interactions.calls[0].get('api_version') == (
+      expected_api_version
+  )
