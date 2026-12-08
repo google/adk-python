@@ -186,6 +186,9 @@ class TestMtlsUtils:
           ("https://aiplatform.us-central1.rep.googleapis.com/v1", True),
           ("https://aiplatform.us.rep.googleapis.com/v1", False),
           ("https://aiplatform.eu.rep.googleapis.com/v1", False),
+          ("https://calendar.sandbox.googleapis.com/v3", True),
+          ("https://calendar.mtls.sandbox.googleapis.com/v3", False),
+          ("https://storage-ep.p.googleapis.com/v1", False),
           (None, False),
           ("", False),
       ],
@@ -241,6 +244,21 @@ class TestMtlsUtils:
           (
               "https://aiplatform.us.rep.googleapis.com/v1",
               "https://aiplatform.us.rep.googleapis.com/v1",
+          ),
+          # Sandbox hosts take the mtls label in front of "sandbox".
+          (
+              "https://calendar.sandbox.googleapis.com/v3",
+              "https://calendar.mtls.sandbox.googleapis.com/v3",
+          ),
+          # An mTLS sandbox host, as in a discovery mtlsRootUrl, is left alone.
+          (
+              "https://calendar.mtls.sandbox.googleapis.com/v3",
+              "https://calendar.mtls.sandbox.googleapis.com/v3",
+          ),
+          # Private Service Connect hosts have no mTLS variant.
+          (
+              "https://storage-ep.p.googleapis.com/v1",
+              "https://storage-ep.p.googleapis.com/v1",
           ),
       ],
   )
@@ -468,6 +486,18 @@ class TestClientCertSslContext:
 
     assert second is not first
     assert mock_load.call_count == 2
+
+  @patch.object(mtls, "load_default_client_cert", create=True)
+  def test_has_default_client_cert_loader_true(self, _mock_load):
+    assert _mtls_utils.has_default_client_cert_loader() is True
+
+  @patch.object(mtls, "load_default_client_cert", None, create=True)
+  def test_has_default_client_cert_loader_false_when_none(self):
+    assert _mtls_utils.has_default_client_cert_loader() is False
+
+  def test_has_default_client_cert_loader_false_when_missing(self, monkeypatch):
+    monkeypatch.delattr(mtls, "load_default_client_cert", raising=False)
+    assert _mtls_utils.has_default_client_cert_loader() is False
 
   @patch.object(mtls, "load_default_client_cert", None, create=True)
   @patch.object(mtls, "has_default_client_cert_source", autospec=True)
