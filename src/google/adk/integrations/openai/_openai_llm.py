@@ -360,7 +360,9 @@ class OpenAILlm(BaseLlm):
   (sync or async) that returns one, so a rotating credential can be plugged in.
   For anything the client supports beyond these (organization, timeout, retries,
   custom headers, ...), pass a pre-configured ``AsyncOpenAI`` instance as
-  ``client``.
+  ``client``. Request-specific extensions for compatible backends can be set
+  through ``GenerateContentConfig.http_options.extra_body``; these are forwarded
+  to the OpenAI client for both streaming and non-streaming completions.
 
   Attributes:
       model: The name of the OpenAI model.
@@ -472,6 +474,9 @@ class OpenAILlm(BaseLlm):
     }
 
     if llm_request.config:
+      http_options = llm_request.config.http_options
+      if http_options and http_options.extra_body is not None:
+        kwargs["extra_body"] = http_options.extra_body
       if getattr(llm_request.config, "temperature", None) is not None:
         kwargs["temperature"] = llm_request.config.temperature
       if getattr(llm_request.config, "top_p", None) is not None:
