@@ -67,6 +67,7 @@ from ._reasoning_details_envelope import decode_reasoning_details_envelope
 from ._reasoning_details_envelope import drop_reasoning_details_carrier_turns
 from ._reasoning_details_envelope import REASONING_DETAILS_ENVELOPE_KEY
 from ._reasoning_details_envelope import REASONING_MODEL_ENVELOPE_KEY
+from ._reasoning_details_envelope import REASONING_REQUEST_MODEL_ENVELOPE_KEY
 from .base_llm import BaseLlm
 from .interactions_utils import extract_system_instruction
 from .llm_request import _is_transient_user_content
@@ -1086,6 +1087,7 @@ def _extract_reasoning_value(message: Message | Delta | None) -> Any:
 # reject the field.
 _REASONING_DETAILS_ENVELOPE_KEY = REASONING_DETAILS_ENVELOPE_KEY
 _REASONING_MODEL_ENVELOPE_KEY = REASONING_MODEL_ENVELOPE_KEY
+_REASONING_REQUEST_MODEL_ENVELOPE_KEY = REASONING_REQUEST_MODEL_ENVELOPE_KEY
 
 
 def _is_reasoning_details(value: Any) -> TypeGuard[list[dict[str, Any]]]:
@@ -1129,6 +1131,7 @@ def _extract_reasoning_details(
 def _encode_reasoning_details_envelope(
     details: list[dict[str, Any]],
     model: str | None = None,
+    request_model: str | None = None,
 ) -> bytes:
   """Serializes a reasoning_details array into a thought_signature payload.
 
@@ -1136,6 +1139,9 @@ def _encode_reasoning_details_envelope(
     details: The raw reasoning_details entry list from the provider.
     model: The model that produced the details, stored so the replay can be
       scoped to requests for the same model. Stored only when non-empty.
+    request_model: The model string the request was sent under. OpenRouter
+      aliases resolve to another name in the response, so the request string
+      is stored beside `model` when the two differ.
 
   Returns:
     The envelope bytes for a thought part's thought_signature.
@@ -1143,6 +1149,10 @@ def _encode_reasoning_details_envelope(
   envelope: dict[str, Any] = {_REASONING_DETAILS_ENVELOPE_KEY: details}
   if model:
     envelope[_REASONING_MODEL_ENVELOPE_KEY] = model
+  if request_model and _models_differ_after_routing_normalization(
+      request_model, model
+  ):
+    envelope[_REASONING_REQUEST_MODEL_ENVELOPE_KEY] = request_model
   return json.dumps(envelope, separators=(",", ":")).encode("utf-8")
 
 
@@ -1183,10 +1193,37 @@ def _decode_reasoning_envelope_model(value: Any) -> str | None:
   return model if isinstance(model, str) and model else None
 
 
+def _decode_reasoning_envelope_request_model(value: Any) -> str | None:
+  """Decodes the request model stored in a reasoning_details envelope.
+
+  Args:
+    value: The thought_signature bytes (or str) to decode.
+
+  Returns:
+    The model string the producing request was sent under, or None when the
+    value carries no envelope or the envelope records no request model.
+  """
+  if not isinstance(value, (bytes, str)) or not value:
+    return None
+  try:
+    parsed = json.loads(value)
+  except (ValueError, TypeError):
+    return None
+  if not isinstance(parsed, dict):
+    return None
+  request_model = parsed.get(_REASONING_REQUEST_MODEL_ENVELOPE_KEY)
+  return (
+      request_model
+      if isinstance(request_model, str) and request_model
+      else None
+  )
+
+
 def _attach_reasoning_details_envelope(
     thought_parts: list[types.Part],
     details: list[dict[str, Any]],
     model: str | None = None,
+    request_model: str | None = None,
 ) -> list[types.Part]:
   """Attaches the raw reasoning_details array to the thought parts.
 
@@ -1200,11 +1237,15 @@ def _attach_reasoning_details_envelope(
     details: The raw reasoning_details entry list from the provider.
     model: The model that produced the details, stored with the envelope so a
       later turn only replays it to the same model.
+    request_model: The model string the request was sent under, stored beside
+      `model` when an alias resolved to another name.
 
   Returns:
     The thought parts carrying the envelope.
   """
-  envelope = _encode_reasoning_details_envelope(details, model=model)
+  envelope = _encode_reasoning_details_envelope(
+      details, model=model, request_model=request_model
+  )
   if thought_parts and not thought_parts[-1].thought_signature:
     thought_parts[-1].thought_signature = envelope
     return thought_parts
@@ -1242,7 +1283,12 @@ def _extract_replayable_reasoning_details(
       continue
     envelope_model = _decode_reasoning_envelope_model(part.thought_signature)
     if _should_replay_reasoning_details(
-        model, envelope_model, custom_llm_provider
+        model,
+        envelope_model,
+        custom_llm_provider,
+        envelope_request_model=_decode_reasoning_envelope_request_model(
+            part.thought_signature
+        ),
     ):
       details.extend(decoded)
   return details or None
@@ -1272,11 +1318,19 @@ class _StreamedReasoningDetails:
     self._text_fragments: dict[int, dict[str, list[str]]] = {}
     self._seen_complete: set[str] = set()
     self.model: str | None = None
+    self.request_model: str | None = None
 
-  def fold(self, details: list[dict[str, Any]], model: str | None) -> None:
+  def fold(
+      self,
+      details: list[dict[str, Any]],
+      model: str | None,
+      request_model: str | None = None,
+  ) -> None:
     """Adds one delivered array to the folded entries."""
     if model and not self.model:
       self.model = model
+    if request_model and not self.request_model:
+      self.request_model = request_model
 
     def append_once(entry: dict[str, Any]) -> None:
       key = json.dumps(entry, sort_keys=True, default=str)
@@ -1408,7 +1462,9 @@ def _take_streamed_reasoning_parts(
       kept.append(part)
       continue
     folded.fold(
-        decoded, _decode_reasoning_envelope_model(part.thought_signature)
+        decoded,
+        _decode_reasoning_envelope_model(part.thought_signature),
+        _decode_reasoning_envelope_request_model(part.thought_signature),
     )
     if part.text:
       kept.append(part.model_copy(update={"thought_signature": None}))
@@ -1457,22 +1513,40 @@ def _normalize_openrouter_model(model: str) -> str:
   return unprefixed
 
 
+def _models_differ_after_routing_normalization(
+    left: str | None,
+    right: str | None,
+) -> bool:
+  """Compares two model strings without LiteLLM routing prefixes or case."""
+  if not left or not right:
+    return False
+  return _normalize_openrouter_model(left).strip().lower() != (
+      _normalize_openrouter_model(right).strip().lower()
+  )
+
+
 def _should_replay_reasoning_details(
     model: str,
     envelope_model: str | None,
     custom_llm_provider: str | None = None,
+    *,
+    envelope_request_model: str | None = None,
 ) -> bool:
   """Decides whether stored reasoning_details may be replayed to a request.
 
   OpenRouter requires the blocks to match the model's own outputs, and other
   providers reject the field outright, so the array is only replayed when the
   outgoing request still targets an OpenRouter route and, when known, the same
-  model that produced the details.
+  model that produced the details. An OpenRouter alias reports the model it
+  resolved to, so a request sent under the same alias as the producing
+  request is the same configured model.
 
   Args:
     model: The LiteLLM model string of the outgoing request.
     envelope_model: The model that produced the stored details, when recorded.
     custom_llm_provider: The `custom_llm_provider` argument, when set.
+    envelope_request_model: The model string the producing request was sent
+      under, when it differed from `envelope_model`.
 
   Returns:
     True when the stored reasoning_details may be replayed.
@@ -1481,8 +1555,15 @@ def _should_replay_reasoning_details(
     return False
   if not envelope_model:
     return True
-  return _normalize_openrouter_model(model).strip().lower() == (
-      _normalize_openrouter_model(envelope_model).strip().lower()
+  if not _models_differ_after_routing_normalization(model, envelope_model):
+    return True
+  # The alias is kept for the same route only. Should the alias later resolve
+  # to another model, the provider decides whether the replayed entries are
+  # accepted, exactly as it does for a model that keeps its name.
+  return bool(envelope_request_model) and (
+      not _models_differ_after_routing_normalization(
+          model, envelope_request_model
+      )
   )
 
 
@@ -4026,6 +4107,7 @@ def _model_response_to_chunk(
     *,
     parse_inline_tool_calls: bool = True,
     allow_bare_json: bool = True,
+    request_model: str | None = None,
 ) -> Generator[
     tuple[
         TextChunk | FunctionChunk | UsageMetadataChunk | ReasoningChunk | None,
@@ -4041,6 +4123,8 @@ def _model_response_to_chunk(
 
   Args:
     response: The response from the model.
+  request_model: The model string the request was sent under, stored beside
+    the reported model when an alias resolved to another name.
 
   Yields:
     A tuple of text or function or usage metadata chunk and finish reason.
@@ -4111,6 +4195,7 @@ def _model_response_to_chunk(
             reasoning_parts,
             reasoning_details,
             model=getattr(response, "model", None),
+            request_model=request_model,
         )
 
     if reasoning_parts:
@@ -4205,11 +4290,15 @@ def _extract_grounding_metadata(
 
 def _model_response_to_generate_content_response(
     response: ModelResponse,
+    *,
+    request_model: str | None = None,
 ) -> LlmResponse:
   """Converts a litellm response to LlmResponse. Also adds usage metadata.
 
   Args:
     response: The model response.
+    request_model: The model string the request was sent under, stored beside
+      the reported model when an alias resolved to another name.
 
   Returns:
     The LlmResponse.
@@ -4238,6 +4327,7 @@ def _model_response_to_generate_content_response(
         message,
         model_version=response.model,
         thought_parts=thought_parts or None,
+        request_model=request_model,
     )
   else:
     # Create empty LlmResponse when message is None or empty
@@ -4279,6 +4369,7 @@ def _message_to_generate_content_response(
     is_partial: bool = False,
     model_version: str | None = None,
     thought_parts: list[types.Part] | None = None,
+    request_model: str | None = None,
 ) -> LlmResponse:
   """Converts a litellm message to LlmResponse.
 
@@ -4286,6 +4377,8 @@ def _message_to_generate_content_response(
     message: The message to convert.
     is_partial: Whether the message is partial.
     model_version: The model version used to generate the response.
+    request_model: The model string the request was sent under, stored beside
+      `model_version` when an alias resolved to another name.
 
   Returns:
     The LlmResponse. A tool call whose arguments are not a valid JSON object is
@@ -4301,7 +4394,10 @@ def _message_to_generate_content_response(
   reasoning_details = _extract_reasoning_details(message)
   if reasoning_details:
     thought_parts = _attach_reasoning_details_envelope(
-        thought_parts, reasoning_details, model=model_version
+        thought_parts,
+        reasoning_details,
+        model=model_version,
+        request_model=request_model,
     )
   if thought_parts:
     parts.extend(thought_parts)
@@ -5775,6 +5871,7 @@ class LiteLlm(BaseLlm):
             part,
             parse_inline_tool_calls=parse_inline_tool_calls,
             allow_bare_json=allow_bare_json,
+            request_model=effective_model,
         ):
           if finish_reason:
             last_finish_reason = finish_reason
@@ -6033,7 +6130,10 @@ class LiteLlm(BaseLlm):
         if target is not None and target.content is not None:
           target.content.parts = [
               *_attach_reasoning_details_envelope(
-                  [], folded_details, model=folded_details_state.model
+                  [],
+                  folded_details,
+                  model=folded_details_state.model,
+                  request_model=folded_details_state.request_model,
               ),
               *(target.content.parts or []),
           ]
@@ -6068,7 +6168,9 @@ class LiteLlm(BaseLlm):
 
     else:
       response = await self.llm_client.acompletion(**completion_args)
-      llm_response = _model_response_to_generate_content_response(response)
+      llm_response = _model_response_to_generate_content_response(
+          response, request_model=effective_model
+      )
       if (
           include_thoughts is False
           and llm_response.content

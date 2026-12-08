@@ -39,6 +39,7 @@ from google.genai import types
 
 REASONING_DETAILS_ENVELOPE_KEY = "adk_reasoning_details"
 REASONING_MODEL_ENVELOPE_KEY = "adk_reasoning_model"
+REASONING_REQUEST_MODEL_ENVELOPE_KEY = "adk_reasoning_request_model"
 
 
 def is_reasoning_details(value: Any) -> TypeGuard[list[dict[str, Any]]]:
