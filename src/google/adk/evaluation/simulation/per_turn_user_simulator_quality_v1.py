@@ -26,8 +26,6 @@ from ...models.base_llm import BaseLlm
 from ...models.llm_request import LlmRequest
 from ...models.llm_response import LlmResponse
 from ...models.registry import LLMRegistry
-from .._judge_model_utils import coerce_criterion as _coerce_criterion
-from .._judge_model_utils import get_judge_model_name as _get_judge_model_name
 from .._retry_options_utils import add_default_retry_options_if_not_present
 from .._retry_options_utils import generate_content_with_timeout_retry
 from ..eval_case import ConversationScenario
@@ -155,7 +153,9 @@ class PerTurnUserSimulatorQualityV1(Evaluator):
       if self._eval_metric.criterion is None:
         raise expected_criterion_type_error
 
-      return _coerce_criterion(self._eval_metric.criterion, self.criterion_type)
+      return self.criterion_type.model_validate(
+          self._eval_metric.criterion.model_dump()
+      )
     except ValidationError as e:
       raise expected_criterion_type_error from e
 
@@ -207,12 +207,10 @@ class PerTurnUserSimulatorQualityV1(Evaluator):
     return self._aggregate_conversation_results(results)
 
   def _setup_llm(self) -> BaseLlm:
-    judge_model = self._llm_options.judge_model
-    if isinstance(judge_model, BaseLlm):
-      return judge_model
+    model_id = self._llm_options.judge_model
     llm_registry = LLMRegistry()
-    llm_class = llm_registry.resolve(judge_model)
-    return llm_class(model=judge_model)
+    llm_class = llm_registry.resolve(model_id)
+    return llm_class(model=model_id)
 
   def _format_llm_prompt(
       self,
@@ -346,7 +344,7 @@ class PerTurnUserSimulatorQualityV1(Evaluator):
     )
 
     llm_request = LlmRequest(
-        model=_get_judge_model_name(self._llm_options.judge_model),
+        model=self._llm_options.judge_model,
         contents=[
             genai_types.Content(
                 parts=[genai_types.Part(text=auto_rater_prompt)],

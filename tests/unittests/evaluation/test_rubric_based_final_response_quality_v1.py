@@ -14,15 +14,12 @@
 
 from __future__ import annotations
 
-from collections.abc import AsyncGenerator
-
 from google.adk.evaluation.app_details import AgentDetails
 from google.adk.evaluation.app_details import AppDetails
 from google.adk.evaluation.eval_case import IntermediateData
 from google.adk.evaluation.eval_case import Invocation
 from google.adk.evaluation.eval_case import InvocationEvent
 from google.adk.evaluation.eval_case import InvocationEvents
-from google.adk.evaluation.eval_metrics import BaseCriterion
 from google.adk.evaluation.eval_metrics import EvalMetric
 from google.adk.evaluation.eval_metrics import JudgeModelOptions
 from google.adk.evaluation.eval_metrics import PrebuiltMetrics
@@ -34,11 +31,7 @@ from google.adk.evaluation.evaluator import EvalStatus
 from google.adk.evaluation.evaluator import PerInvocationResult
 from google.adk.evaluation.llm_as_judge_utils import get_average_rubric_score
 from google.adk.evaluation.rubric_based_final_response_quality_v1 import RubricBasedFinalResponseQualityV1Evaluator
-from google.adk.models.base_llm import BaseLlm
-from google.adk.models.llm_request import LlmRequest
-from google.adk.models.llm_response import LlmResponse
 from google.genai import types as genai_types
-import pydantic
 import pytest
 
 
@@ -326,94 +319,3 @@ def test_format_auto_rater_prompt_with_app_details_no_intermediate_data(
   prompt = evaluator.format_auto_rater_prompt(invocation, None)
 
   assert "Agent instructions here." in prompt
-
-
-class _RubricJudgeLlm(BaseLlm):
-  """Unregistered BaseLlm returning deterministic rubric evaluation output."""
-
-  recorded_requests: list[LlmRequest] = pydantic.Field(
-      default_factory=list, exclude=True
-  )
-
-  async def generate_content_async(
-      self, llm_request: LlmRequest, stream: bool = False
-  ) -> AsyncGenerator[LlmResponse, None]:
-    del stream
-    self.recorded_requests.append(llm_request)
-    yield LlmResponse(
-        content=genai_types.Content(
-            parts=[
-                genai_types.Part(
-                    text=(
-                        "ID: rubric-1\n"
-                        "Property: Is the response concise?\n"
-                        "Rationale: Directly answers in one sentence.\n"
-                        "Verdict: Yes\n"
-                    )
-                )
-            ]
-        )
-    )
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("use_base_criterion", [False, True])
-async def test_rubric_evaluator_uses_custom_base_llm_instance(
-    mocker,
-    use_base_criterion,
-):
-  """RubricBasedFinalResponseQualityV1Evaluator grades with a BaseLlm."""
-  mocker.patch(
-      "google.adk.evaluation.llm_as_judge.LLMRegistry",
-      side_effect=AssertionError("LLMRegistry should not be called"),
-  )
-  custom_llm = _RubricJudgeLlm(model="unregistered-gateway/rubric-judge-v1")
-  rubrics = [
-      Rubric(
-          rubric_id="rubric-1",
-          rubric_content=RubricContent(
-              text_property="Is the response concise?"
-          ),
-      )
-  ]
-  options = JudgeModelOptions(judge_model=custom_llm, num_samples=1)
-  if use_base_criterion:
-    criterion = BaseCriterion(
-        threshold=0.5,
-        rubrics=rubrics,
-        judge_model_options=options,
-    )
-  else:
-    criterion = RubricsBasedCriterion(
-        threshold=0.5,
-        rubrics=rubrics,
-        judge_model_options=options,
-    )
-  rubric_evaluator = RubricBasedFinalResponseQualityV1Evaluator(
-      EvalMetric(
-          metric_name=(
-              PrebuiltMetrics.RUBRIC_BASED_FINAL_RESPONSE_QUALITY_V1.value
-          ),
-          threshold=0.5,
-          criterion=criterion,
-      )
-  )
-  invocation = Invocation(
-      invocation_id="inv-1",
-      user_content=genai_types.Content(
-          parts=[genai_types.Part(text="What color is the sky?")]
-      ),
-      final_response=genai_types.Content(
-          parts=[genai_types.Part(text="Blue.")]
-      ),
-  )
-
-  result = await rubric_evaluator.evaluate_invocations([invocation])
-
-  assert result.overall_score == 1.0
-  assert result.overall_eval_status == EvalStatus.PASSED
-  assert len(custom_llm.recorded_requests) == 1
-  assert (
-      custom_llm.recorded_requests[0].model
-      == "unregistered-gateway/rubric-judge-v1"
-  )

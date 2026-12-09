@@ -209,7 +209,7 @@ of its own:
 
 | Key | Type | Default | Description |
 | :--- | :--- | :--- | :--- |
-| `judge_model` | `str \| BaseLlm` | `"gemini-2.5-flash"` | Model that grades the response. Accepts a registered model name (JSON or Python) or a pre-configured `BaseLlm` instance (Python API; omitted from the generated JSON schema and serialized to its `model` name string on dump/persistence). |
+| `judge_model` | `str` | `"gemini-2.5-flash"` | Model that grades the response. |
 | `num_samples` | `int` | `5` | How many times the judge is asked about each invocation before the answers are aggregated. |
 | `parallelism_limit` | `int` | `1` | Maximum concurrent judge calls. |
 | `judge_model_config` | object | `null` | A `GenerateContentConfig` for the judge. Accepted from JSON, but left out of the generated JSON schema, so no tooling will suggest it. |

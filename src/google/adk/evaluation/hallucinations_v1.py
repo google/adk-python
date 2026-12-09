@@ -30,8 +30,6 @@ from ..models.base_llm import BaseLlm
 from ..models.llm_request import LlmRequest
 from ..models.registry import LLMRegistry
 from ..utils.content_utils import extract_text_from_content
-from ._judge_model_utils import coerce_criterion as _coerce_criterion
-from ._judge_model_utils import get_judge_model_name as _get_judge_model_name
 from ._retry_options_utils import add_default_retry_options_if_not_present
 from ._retry_options_utils import generate_content_with_timeout_retry
 from .app_details import AppDetails
@@ -296,9 +294,8 @@ class HallucinationsV1Evaluator(Evaluator):
       if self._eval_metric.criterion is None:
         raise expected_criterion_type_error
 
-      self._criterion = _coerce_criterion(
-          self._eval_metric.criterion,
-          HallucinationsV1Evaluator.criterion_type,
+      self._criterion = HallucinationsV1Evaluator.criterion_type.model_validate(
+          self._eval_metric.criterion.model_dump()
       )
     except ValidationError as e:
       raise expected_criterion_type_error from e
@@ -307,7 +304,7 @@ class HallucinationsV1Evaluator(Evaluator):
     self._judge_model = self._setup_auto_rater()
     self.segmenter_prompt = _HALLUCINATIONS_V1_SEGMENTER_PROMPT
     self.sentence_validator_prompt = _HALLUCINATIONS_V1_VALIDATOR_PROMPT
-    self._model = _get_judge_model_name(self._judge_model_options.judge_model)
+    self._model = self._judge_model_options.judge_model
     # Force AFC off on judge requests so google-genai does not log a
     # per-request warning when the judge sends no tools; see
     # build_judge_request_config.
@@ -316,12 +313,10 @@ class HallucinationsV1Evaluator(Evaluator):
     )
 
   def _setup_auto_rater(self) -> BaseLlm:
-    judge_model = self._judge_model_options.judge_model
-    if isinstance(judge_model, BaseLlm):
-      return judge_model
+    model_id = self._judge_model_options.judge_model
     llm_registry = LLMRegistry()
-    llm_class = llm_registry.resolve(judge_model)
-    return llm_class(model=judge_model)
+    llm_class = llm_registry.resolve(model_id)
+    return llm_class(model=model_id)
 
   def _create_context_for_step(
       self,

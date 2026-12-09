@@ -15,29 +15,19 @@
 from __future__ import annotations
 
 import abc
-from collections.abc import Mapping
 from enum import Enum
-from typing import Annotated
-from typing import Any
 
 from google.genai import types as genai_types
 from pydantic import alias_generators
 from pydantic import BaseModel
 from pydantic import ConfigDict
 from pydantic import Field
-from pydantic import field_serializer
 from pydantic import field_validator
-from pydantic import GetCoreSchemaHandler
-from pydantic import model_validator
 from pydantic import PrivateAttr
 from pydantic import SerializeAsAny
 from pydantic.json_schema import SkipJsonSchema
-from pydantic_core import core_schema
-from typing_extensions import override
-from typing_extensions import Self
 from typing_extensions import TypeAlias
 
-from ..models.base_llm import BaseLlm
 from ..telemetry._token_usage import CACHE_READ_INPUT_TOKENS_MEANING
 from ..telemetry._token_usage import CANDIDATE_OUTPUT_TOKENS_MEANING
 from ..telemetry._token_usage import INPUT_TOKENS_MEANING
@@ -118,71 +108,15 @@ MetricName: TypeAlias = str | PrebuiltMetrics
 Threshold: TypeAlias = float
 
 
-class _BaseLlmInstance:
-  """Pydantic schema annotation that accepts only live `BaseLlm` instances.
-
-  Unlike `pydantic.InstanceOf[BaseLlm]`, which emits a JSON fallback schema
-  that attempts to instantiate `BaseLlm` during `model_validate_json()`, this
-  rejects all non-`BaseLlm` inputs (including JSON objects) with a
-  `ValidationError` in both Python and JSON validation modes.
-  """
-
-  @classmethod
-  def __get_pydantic_core_schema__(
-      cls, source_type: Any, handler: GetCoreSchemaHandler
-  ) -> core_schema.CoreSchema:
-    del source_type, handler
-    return core_schema.is_instance_schema(BaseLlm)
-
-
 class JudgeModelOptions(EvalBaseModel):
   """Options for an eval metric's judge model."""
 
-  judge_model: str | SkipJsonSchema[Annotated[BaseLlm, _BaseLlmInstance]] = (
-      Field(
-          default="gemini-2.5-flash",
-          description=(
-              "The judge model to use for evaluation. It can be a model name or"
-              " a pre-configured BaseLlm instance."
-          ),
-      )
+  judge_model: str = Field(
+      default="gemini-2.5-flash",
+      description=(
+          "The judge model to use for evaluation. It can be a model name."
+      ),
   )
-
-  @field_serializer("judge_model")
-  def _serialize_judge_model(self, value: str | BaseLlm) -> str:
-    if isinstance(value, BaseLlm):
-      return value.model
-    return value
-
-  @override
-  def __deepcopy__(self, memo: dict[int, Any] | None = None) -> Self:
-    """Deep-copies options while keeping a live `BaseLlm` instance shared."""
-    if isinstance(self.judge_model, BaseLlm):
-      if memo is None:
-        memo = {}
-      memo.setdefault(id(self.judge_model), self.judge_model)
-    return super().__deepcopy__(memo)
-
-  @override
-  def model_copy(
-      self, *, update: Mapping[str, Any] | None = None, deep: bool = False
-  ) -> Self:
-    """Returns a copy of options, keeping a live `BaseLlm` instance shared."""
-    # Pydantic >=2.12 skips __deepcopy__ when deep=True and update is
-    # non-empty, deep-copying non-updated fields directly.
-    preserve_unset_judge_model = False
-    if (
-        deep
-        and update
-        and "judge_model" not in update
-        and isinstance(self.judge_model, BaseLlm)
-    ):
-      preserve_unset_judge_model = "judge_model" not in self.model_fields_set
-      update = {**update, "judge_model": self.judge_model}
-    copied = super().model_copy(update=update, deep=deep)
-    if preserve_unset_judge_model:
-      copied.model_fields_set.discard("judge_model")
-    return copied
 
   judge_model_config: SkipJsonSchema[
       genai_types.GenerateContentConfig | None
@@ -238,27 +172,6 @@ class BaseCriterion(BaseModel):
           " text both before and after tool calls within a single invocation."
       ),
   )
-
-  @model_validator(mode="after")
-  def _coerce_base_llm_judge_model_options(self) -> Self:
-    """Upgrades raw `judge_model_options` dicts carrying a live `BaseLlm`.
-
-    Plain string/JSON dicts stay untouched so existing callers that index
-    `criterion.judge_model_options["judge_model"]` continue to work, while
-    dicts holding a live `BaseLlm` instance are upgraded to `JudgeModelOptions`
-    so serialization redacts custom client/auth state and deep copies keep the
-    `BaseLlm` shared.
-    """
-    if not self.model_extra:
-      return self
-    for key in ("judge_model_options", "judgeModelOptions"):
-      raw = self.model_extra.get(key)
-      if isinstance(raw, Mapping) and (
-          isinstance(raw.get("judge_model"), BaseLlm)
-          or isinstance(raw.get("judgeModel"), BaseLlm)
-      ):
-        self.model_extra[key] = JudgeModelOptions.model_validate(raw)
-    return self
 
 
 class LlmAsAJudgeCriterion(BaseCriterion):

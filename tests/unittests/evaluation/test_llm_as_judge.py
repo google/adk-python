@@ -15,10 +15,8 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncGenerator
 
 from google.adk.evaluation.eval_case import Invocation
-from google.adk.evaluation.eval_metrics import BaseCriterion
 from google.adk.evaluation.eval_metrics import EvalMetric
 from google.adk.evaluation.eval_metrics import JudgeModelOptions
 from google.adk.evaluation.eval_metrics import LlmAsAJudgeCriterion
@@ -31,8 +29,6 @@ from google.adk.evaluation.llm_as_judge import LlmAsJudge
 from google.adk.evaluation.llm_as_judge_utils import build_judge_request_config
 from google.adk.evaluation.llm_as_judge_utils import get_eval_status
 from google.adk.evaluation.llm_as_judge_utils import get_text_from_content
-from google.adk.models.base_llm import BaseLlm
-from google.adk.models.llm_request import LlmRequest
 from google.adk.models.llm_response import LlmResponse
 from google.auth import exceptions as auth_exceptions
 from google.genai import types as genai_types
@@ -553,66 +549,6 @@ async def test_evaluate_invocations_cancelled_sample(mock_llm_as_judge, mocker):
 def test_judge_model_options_invalid_parallelism_limit(invalid_limit):
   with pytest.raises(pydantic.ValidationError):
     JudgeModelOptions(parallelism_limit=invalid_limit)
-
-
-class _RecordingJudgeLlm(BaseLlm):
-  """Custom unregistered BaseLlm that records every LlmRequest it grades."""
-
-  gateway_url: str = "https://custom-gateway.example.test"
-  recorded_requests: list[LlmRequest] = pydantic.Field(
-      default_factory=list, exclude=True
-  )
-
-  async def generate_content_async(
-      self, llm_request: LlmRequest, stream: bool = False
-  ) -> AsyncGenerator[LlmResponse, None]:
-    del stream
-    self.recorded_requests.append(llm_request)
-    yield LlmResponse(
-        content=genai_types.Content(
-            parts=[genai_types.Part(text="auto rater response")]
-        )
-    )
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("use_base_criterion", [False, True])
-async def test_evaluate_invocations_uses_custom_base_llm_instance(
-    mocker,
-    use_base_criterion,
-):
-  """LlmAsJudge grades with a pre-configured BaseLlm without registry lookup."""
-  mocker.patch(
-      "google.adk.evaluation.llm_as_judge.LLMRegistry",
-      side_effect=AssertionError("LLMRegistry should not be called"),
-  )
-  custom_llm = _RecordingJudgeLlm(model="unregistered-gateway/judge-v1")
-  options = JudgeModelOptions(judge_model=custom_llm, num_samples=2)
-  criterion = (
-      BaseCriterion(threshold=0.5, judge_model_options=options)
-      if use_base_criterion
-      else LlmAsAJudgeCriterion(threshold=0.5, judge_model_options=options)
-  )
-  evaluator = MockLlmAsJudge(
-      eval_metric=EvalMetric(metric_name="test_metric", criterion=criterion),
-      criterion_type=LlmAsAJudgeCriterion,
-  )
-  invocation = Invocation(
-      invocation_id="inv-1",
-      user_content=genai_types.Content(parts=[genai_types.Part(text="hi")]),
-      final_response=genai_types.Content(
-          parts=[genai_types.Part(text="hello")]
-      ),
-  )
-
-  result = await evaluator.evaluate_invocations([invocation], [invocation])
-
-  assert result.overall_eval_status == EvalStatus.PASSED
-  assert len(custom_llm.recorded_requests) == 2
-  assert all(
-      req.model == "unregistered-gateway/judge-v1"
-      for req in custom_llm.recorded_requests
-  )
 
 
 def _make_retry_judge(
