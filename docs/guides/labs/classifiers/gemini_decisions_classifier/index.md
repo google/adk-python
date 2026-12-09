@@ -14,7 +14,7 @@ Agents make many small decisions with a fixed set of possible answers: which tea
 
 `GeminiDecisionsClassifier` implements `BaseClassifier` for the Decisions API, so it works anywhere that takes a classifier, such as a [`ClassifierNode`](../classifier_node/index.md) in a workflow or a `before_tool_callback` that gates tool calls. You can develop with one classifier and switch to another without changing that code.
 
-The classifier calls the API over `httpx`, which ADK already depends on, so it needs no extra package. The Decisions API is served by the Gemini Developer API, so the classifier needs a Gemini API key and does not use Vertex AI.
+The classifier calls the API over `httpx`, which ADK already depends on, so it needs no extra package. It calls the Gemini Developer API with an API key by default, and Vertex AI with Application Default Credentials when you turn Vertex AI on.
 
 `BaseClassifier` is part of `google.adk.labs.classifiers`, an experimental package. Its interface may change between releases, and ADK logs a warning that the `CLASSIFIER` feature is enabled when you use it.
 
@@ -70,13 +70,26 @@ triage = ClassifierNode(
 )
 ```
 
+### On Vertex AI
+
+On Vertex AI the classifier authenticates with Application Default Credentials instead of an API key, calls the `global` location of your project, and defaults `model` to `gemini-decision-exp`:
+
+```python
+classifier = GeminiDecisionsClassifier(
+    vertexai=True,
+    project="my-project",
+)
+```
+
+Without `vertexai`, `GOOGLE_GENAI_USE_ENTERPRISE=true` in the environment turns Vertex AI on only when no API key is configured, and `GOOGLE_CLOUD_PROJECT` supplies the project. The Decisions API on Vertex AI is available to allowlisted projects only; a project without access gets an HTTP 404.
+
 ## How it works
 
 Each call to `classify` does four things in order:
 
 1. **Converts the questions.** Each question becomes a Decisions question with its `instructions` and `criteria`. A `Choice` is sent as `choice` with its labels, a `Score` as `score` with one description per level, and a `Binary` as `noul`, with its `criteria` as the description of what counts as true. Instructions and criteria that are dictionaries or lists are sent as JSON text.
 2. **Converts the input.** Text is sent as is, and a dictionary or list is sent as JSON text. A `types.Content` is sent as a list of content blocks: text parts as text, and inline data or file parts as image, audio, video, or document blocks with their MIME type. Thought parts are skipped.
-3. **Sends one request.** All questions go to `POST /v1beta/decisions` in one request, with the API key in the `x-goog-api-key` header.
+3. **Sends one request.** All questions go to the Decisions endpoint in one request: `POST /v1beta/decisions` with the API key in the `x-goog-api-key` header on the Gemini Developer API, or `POST /v1beta1/projects/{project}/locations/{location}/decisions` with an OAuth access token on Vertex AI.
 4. **Checks the answers.** The classifier checks that every answer has the type its question asked for and that a chosen label is one of the question's labels, then builds one answer per question.
 
 The answers are built as follows:
@@ -91,7 +104,7 @@ Every answer carries the API's `confidence`, which is the probability of the win
 
 ### Blocked input
 
-When the input safety filters block a request, the Gemini Developer API responds with HTTP 400 and an error code such as `safety`, `prohibited_content`, or `jailbreak`. A response with a `prompt_feedback` block reason instead of answers means the same thing. The classifier turns that into a `RefusalAnswer` for every question, so your code handles a blocked input the same way it handles a question any classifier declines to answer. Check for it before reading an answer's fields:
+When the input safety filters block a request, the Gemini Developer API responds with HTTP 400 and an error code such as `safety`, `prohibited_content`, or `jailbreak`. A response with a `prompt_feedback` block reason instead of answers means the same thing, and is how Vertex AI reports a blocked input. The classifier turns that into a `RefusalAnswer` for every question, so your code handles a blocked input the same way it handles a question any classifier declines to answer. Check for it before reading an answer's fields:
 
 ```python
 from google.adk.labs.classifiers import RefusalAnswer
@@ -105,8 +118,9 @@ if isinstance(answer, RefusalAnswer):
 
 `classify` raises an error instead of returning an answer it cannot trust:
 
-- **`ValueError`** before any request is sent, if `questions` is empty, no API key is set, a question has no `instructions`, a `types.Content` input has a part that is not text, inline data, or a file, or a media part has no MIME type.
-- **`RuntimeError`** if the API responds with an error status other than a blocked input. The message includes the status code and the start of the response body, which names the limit a request exceeded, such as too many questions or an invalid question name.
+- **`ValueError`** before any request is sent, if `questions` is empty, no API key is set on the Gemini Developer API, no valid project is found on Vertex AI, Application Default Credentials would go to a host other than `https://*.googleapis.com`, an option of the other API is set, a question has no `instructions`, a `types.Content` input has a part that is not text, inline data, or a file, or a media part has no MIME type.
+- **`google.auth` errors** on Vertex AI, if Application Default Credentials are not set up or cannot be refreshed.
+- **`RuntimeError`** if the API responds with an error status other than a blocked input, or with a redirect, which the classifier does not follow so that it never forwards the API key elsewhere. The message includes the status code and the start of the response body, which names the limit a request exceeded, such as too many questions or an invalid question name.
 - **`ValueError`** if the response is not what the questions asked for: a missing answer, an answer of the wrong type, a label that is not in the question, probabilities for other options than the question's, or a probability or score out of range. Values within rounding error of the range are clamped to it.
 
 Apart from requiring at least one question, the classifier does not check the API's request limits itself, because the API reports them in its error and they can change. The limits at the time of writing are 1 to 1,000 questions per request, 2 to 255 options per `Choice` or levels per `Score`, and question names of 1 to 64 letters, digits, `_`, or `-`.
@@ -115,11 +129,35 @@ Apart from requiring at least one question, the classifier does not check the AP
 
 | Option | Type | Default | Description |
 | :--- | :--- | :--- | :--- |
-| `model` | `str` | `"gemini-decision-1"` | The Decisions model. |
-| `api_key` | `str` or `None` | `None` | The API key. Defaults to `GOOGLE_API_KEY`, then `GEMINI_API_KEY`. |
+| `model` | `str` or `None` | `None` | The Decisions model. Defaults to `"gemini-decision-1"` on the Gemini Developer API and `"gemini-decision-exp"` on Vertex AI. |
+| `vertexai` | `bool` or `None` | `None` | Whether to call Vertex AI instead of the Gemini Developer API. See below for the default. |
+| `api_key` | `str` or `None` | `None` | The API key. Defaults to `GOOGLE_API_KEY`, then `GEMINI_API_KEY`. Gemini Developer API only. |
+| `project` | `str` or `None` | `None` | The Google Cloud project. See below for the default. Vertex AI only. |
+| `location` | `str` or `None` | `None` | The Vertex AI location. Defaults to `"global"`. Vertex AI only. |
+| `credentials` | `google.auth.credentials.Credentials` or `None` | `None` | The credentials. Defaults to Application Default Credentials. Vertex AI only. |
+| `api_version` | `str` or `None` | `None` | The API version. Defaults to `"v1beta"` on the Gemini Developer API and `"v1beta1"` on Vertex AI. |
 | `base_url` | `str` or `None` | `None` | The API base URL. See below for the default. |
 | `timeout` | `float` or `None` | `None` | Seconds to wait for each request. See below for the default. |
 | `http_client` | `httpx.AsyncClient` or `None` | `None` | A client to send requests with. |
+
+### vertexai
+
+When `vertexai` is not set, the classifier uses Vertex AI only if no API key is configured, through `api_key`, `GOOGLE_API_KEY`, or `GEMINI_API_KEY`, and the `GOOGLE_GENAI_USE_ENTERPRISE` environment variable, or the deprecated `GOOGLE_GENAI_USE_VERTEXAI`, is true. A setup with an API key keeps calling the Gemini Developer API, even in an environment set up for Vertex AI models. `api_key` together with `vertexai=True`, or `project`, `location` or `credentials` without Vertex AI, raises a `ValueError`.
+
+### project, location, and credentials
+
+On Vertex AI the classifier picks the project in this order:
+
+1. `project`, if set.
+2. The `GOOGLE_CLOUD_PROJECT` environment variable.
+3. The project of the Application Default Credentials.
+4. The project of the Google Cloud environment the classifier runs in, from the metadata server.
+
+`location` defaults to `"global"`, the only location that serves the Decisions API today. The classifier does not read `GOOGLE_CLOUD_LOCATION`, because it usually names a region that other Vertex AI calls use and that does not serve the Decisions API. The multi-region locations `"us"` and `"eu"` go to `aiplatform.{location}.rep.googleapis.com`, and other locations to `{location}-aiplatform.googleapis.com`.
+
+Without `credentials`, the classifier loads Application Default Credentials with the `cloud-platform` scope on the first request in each event loop, and refreshes them off the event loop when they expire. It only sends them to `https://*.googleapis.com` hosts: with a `base_url` or `http_client` base URL that points elsewhere, such as a proxy, pass `credentials` explicitly. A quota project on the credentials goes in the `x-goog-user-project` header. `credentials` is excluded from `model_dump`.
+
+`project`, `location` and `api_version` become part of the request URL, so the classifier rejects values with characters that real ones do not use: `location` and `api_version` take letters, digits, `-` and `_`, and `project` also takes `.` and `:` for domain-scoped project IDs.
 
 ### api_key
 
@@ -133,7 +171,7 @@ The classifier picks the base URL in this order:
 
 1. `base_url`, if set.
 2. The base URL of `http_client`, if it has one.
-3. `https://generativelanguage.googleapis.com`.
+3. `https://generativelanguage.googleapis.com` on the Gemini Developer API, or the Vertex AI host of `location`.
 
 ### timeout
 
@@ -237,10 +275,10 @@ The model sees only the `input` of each call. To classify a message in the conte
 
 ## Limitations
 
-- **Gemini Developer API only.** The Decisions API is not served by Vertex AI, so the classifier always needs an API key.
+- **Early access on Vertex AI.** Vertex AI serves the Decisions API to allowlisted projects, from the `global` location, with the model `gemini-decision-exp`.
 - **Instructions required.** Every question needs `instructions`. Other classifiers treat them as optional.
 - **Text instructions only.** Media can appear in the input, not in a question's instructions or criteria.
-- **No `gs://` or YouTube URIs.** Pass media as a Files API URI, an HTTPS URL, or inline data.
+- **No `gs://` or YouTube URIs on the Gemini Developer API.** Pass media as a Files API URI, an HTTPS URL, or inline data.
 - **Thresholds need evaluation.** The probabilities are calibrated, but the right threshold depends on your questions and on what a wrong answer costs. Choose thresholds with an evaluation set.
 - **Experimental.** The `google.adk.labs.classifiers` interface may change between releases.
 
