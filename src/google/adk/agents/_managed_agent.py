@@ -45,6 +45,7 @@ from ..tools._remote_mcp_server import RemoteMcpServer
 from ..tools.base_tool import BaseTool
 from ..tools.tool_context import ToolContext
 from ..utils._agent_mode import SingleTurnAgentMode
+from ..utils._genai_api_version import GEMINI_API_VERSION
 from ..utils._google_client_headers import get_tracking_http_options
 from ..utils._google_client_headers import merge_tracking_headers
 from ..utils.content_utils import to_user_content
@@ -191,8 +192,9 @@ class ManagedAgent(BaseAgent):
     pinned to the ``global`` location (the Managed Agents API is only served
     from ``global``); the Developer API takes no ``location`` (it is
     meaningless there), and defaults to ``v1beta`` unless
-    ``GOOGLE_GENAI_API_VERSION`` is set. Caller-supplied clients keep their
-    own ``api_version``.
+    ``GOOGLE_GENAI_API_VERSION`` is set. Caller-supplied Developer API clients
+    using the SDK default send ``v1beta`` per request; clients with an explicit
+    ``api_version`` keep theirs.
     """
     if self._api_client is None:
       from google.genai import Client
@@ -206,7 +208,7 @@ class ManagedAgent(BaseAgent):
       else:
         http_options = get_tracking_http_options()
         if not os.environ.get('GOOGLE_GENAI_API_VERSION'):
-          http_options.api_version = 'v1beta'
+          http_options.api_version = GEMINI_API_VERSION
         self._api_client = Client(
             enterprise=False,
             http_options=http_options,

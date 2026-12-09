@@ -25,6 +25,7 @@ from typing import Literal
 from typing import NamedTuple
 
 from pydantic import BaseModel
+from pydantic import PrivateAttr
 
 from ....auth.auth_credential import AuthCredential
 from ....auth.auth_credential import AuthCredentialTypes
@@ -34,6 +35,7 @@ from ....auth.auth_tool import _stable_model_digest
 from ....auth.auth_tool import AuthConfig
 from ....auth.refresher.oauth2_credential_refresher import OAuth2CredentialRefresher
 from ...tool_context import ToolContext
+from ..auth.credential_exchangers import service_account_exchanger
 from ..auth.credential_exchangers.auto_auth_credential_exchanger import AutoAuthCredentialExchanger
 from ..auth.credential_exchangers.base_credential_exchanger import AuthCredentialMissingError
 from ..auth.credential_exchangers.base_credential_exchanger import BaseAuthCredentialExchanger
@@ -43,7 +45,9 @@ logger = logging.getLogger("google_adk." + __name__)
 AuthPreparationState = Literal["pending", "done"]
 
 # Outcome of ToolAuthHandler.handle_unauthorized_error():
-#   "refreshed": a new access token was obtained and stored; retry the call.
+#   "refreshed": a new OAuth2 access token was stored, or a service account
+#     token was evicted and re-exchanged (access or ID token, even if the token
+#     string is unchanged); retry the call.
 #   "reauth_requested": the stale credential was evicted and the user was asked
 #     to re-authorize; the caller should report a pending result.
 #   "reauth_limit_reached": the user has already been asked to re-authorize
@@ -77,6 +81,7 @@ class AuthPreparationResult(BaseModel):
   state: AuthPreparationState
   auth_scheme: AuthScheme | None = None
   auth_credential: AuthCredential | None = None
+  _source_auth_type: AuthCredentialTypes | None = PrivateAttr(default=None)
 
 
 def _scheme_type_name(auth_scheme: AuthScheme) -> str:
@@ -583,21 +588,25 @@ class ToolAuthHandler:
   async def handle_unauthorized_error(self) -> UnauthorizedRecoveryState:
     """Recovers from an HTTP 401 Unauthorized error returned by an API call.
 
-    Attempts a reactive background token refresh if a refresh token is present.
-    If that is not possible or fails, and the scheme is one the user can
-    interactively re-authorize (OAuth2 or OpenID Connect), the stale credential
-    is evicted from session state and re-authorization is requested. For every
-    other scheme a 401 is not recoverable here, so the caller is left to report
-    the API error.
+    Attempts a reactive background token refresh if an OAuth2 refresh token is
+    present. For service account credentials, evicts the cached token and
+    re-exchanges it, returning "failed" on error or exhausted refresh budget
+    without falling through to interactive re-authorization. Otherwise, if the
+    scheme is one the user can interactively re-authorize (OAuth2 or OpenID
+    Connect), the stale credential is evicted from session state and
+    re-authorization is requested. For every other scheme a 401 is not
+    recoverable here, so the caller is left to report the API error.
 
-    Asking the user to re-authorize is budgeted per credential, because an
-    endpoint that keeps returning 401 would otherwise ask on every call for the
-    rest of the session. A refresh is never budgeted: it is silent and costs
-    the user nothing.
+    Both reactive refreshes (``_MAX_RECOVERY_REFRESHES``) and interactive
+    re-authorization requests (``_MAX_REAUTH_REQUESTS``) are budgeted per
+    credential so an endpoint that keeps returning 401 cannot loop forever; a
+    later non-401 call refills both budgets.
 
     Returns:
-      "refreshed" if a new access token was obtained and stored, in which case
-      the caller should retry the API call once; "reauth_requested" if the
+      "refreshed" if a new OAuth2 access token was stored or a service account
+      token was evicted and re-exchanged (access or ID token, even if the token
+      string is unchanged, cached in ``service_account_exchanger``), in which
+      case the caller should retry the API call once; "reauth_requested" if the
       credential was evicted and a re-authorization request was issued to the
       user; "reauth_limit_reached" if re-authorization would have been
       requested but this credential has spent its budget; "failed" if no
@@ -617,6 +626,7 @@ class ToolAuthHandler:
         budget_context.state.get(refresh_key, 0) if budget_context else 0
     )
 
+    existing_credential: AuthCredential | None = None
     if self.credential_store:
       existing_credential = self.credential_store.get_credential(
           self.auth_scheme, self.auth_credential
@@ -655,10 +665,41 @@ class ToolAuthHandler:
           # a new access token or rotated the refresh token. One that failed
           # without moving either token leaves the budget alone, since asking
           # the user is still untried.
+          refreshes += 1
           if budget_context:
-            budget_context.state[refresh_key] = refreshes + 1
+            budget_context.state[refresh_key] = refreshes
         if outcome.new_access_token:
           return "refreshed"
+
+    active_credential = existing_credential or self.auth_credential
+    if (
+        active_credential
+        and active_credential.auth_type == AuthCredentialTypes.SERVICE_ACCOUNT
+        and active_credential.service_account is not None
+    ):
+      if not self.auth_scheme:
+        return "failed"
+      if refreshes >= _MAX_RECOVERY_REFRESHES:
+        logger.warning(
+            "Reactive refresh budget exhausted after a 401; reporting the API"
+            " error until a call with this credential succeeds."
+        )
+        return "failed"
+      service_account_exchanger._evict_cached_token(
+          active_credential.service_account
+      )
+      # Return "refreshed" whenever re-exchange succeeds, even if the token
+      # string is unchanged: under mTLS cert rotation the token may already be
+      # bound to the new cert while the caller still needs to reload its cached
+      # SSLContext before retrying.
+      refreshed_credential = await asyncio.to_thread(
+          self._exchange_credential, self.auth_scheme, active_credential
+      )
+      if refreshed_credential is None:
+        return "failed"
+      if budget_context:
+        budget_context.state[refresh_key] = refreshes + 1
+      return "refreshed"
 
     # Everything below asks the user to re-authorize, which only means
     # something for the interactive OAuth2 flows. A 401 under an apiKey or a
@@ -799,8 +840,10 @@ class ToolAuthHandler:
     exchanged_credential = await asyncio.to_thread(
         self._exchange_credential, auth_scheme, credential
     )
-    return AuthPreparationResult(
+    result = AuthPreparationResult(
         state="done",
         auth_scheme=self.auth_scheme,
         auth_credential=exchanged_credential,
     )
+    result._source_auth_type = credential.auth_type
+    return result

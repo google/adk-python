@@ -1496,7 +1496,6 @@ class Runner:
     if modified_event is None:
       return original_event
 
-    _apply_run_config_custom_metadata(modified_event, run_config)
     update = {}
     for field_name in modified_event.model_fields_set:
       if field_name in {'id', 'invocation_id', 'timestamp'}:
@@ -1510,6 +1509,7 @@ class Runner:
           **internal,
       }
     output_event = original_event.model_copy(update=update)
+    _apply_run_config_custom_metadata(output_event, run_config)
     if not output_event.author:
       output_event.author = original_event.author
     return output_event

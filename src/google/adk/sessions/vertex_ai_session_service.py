@@ -168,7 +168,9 @@ class VertexAiSessionService(BaseSessionService):
     Args:
       project: The project id of the project to use.
       location: The location of the project to use.
-      agent_engine_id: The resource ID of the agent engine to use.
+      agent_engine_id: The resource ID of the agent engine to use. When set,
+        ``app_name`` is only stored on returned ``Session`` objects and does not
+        isolate sessions or ``app:``/``user:`` state inside the engine.
       express_mode_api_key: The API key to use for Express Mode. If not
         provided, the API key from the GOOGLE_API_KEY environment variable will
         be used. It will only be used if GOOGLE_GENAI_USE_ENTERPRISE is true. Do
@@ -185,6 +187,8 @@ class VertexAiSessionService(BaseSessionService):
     self._project = project
     self._location = location
     self._agent_engine_id = agent_engine_id
+    self._seen_app_name: str | None = None
+    self._warned_multiple_app_names = False
     self._express_mode_api_key = get_express_mode_api_key(
         project, location, express_mode_api_key
     )
@@ -585,6 +589,21 @@ class VertexAiSessionService(BaseSessionService):
 
   def _get_reasoning_engine_id(self, app_name: str) -> str:
     if self._agent_engine_id:
+      if not self._warned_multiple_app_names:
+        first_app_name = self._seen_app_name
+        if first_app_name is None:
+          self._seen_app_name = app_name
+        elif first_app_name != app_name:
+          self._warned_multiple_app_names = True
+          logger.warning(
+              'VertexAiSessionService is configured with agent_engine_id=%s,'
+              ' so app_name does not isolate sessions or app:/user: state in'
+              ' Vertex AI Agent Engine (saw %r and %r). Use a separate agent'
+              ' engine per app for isolation.',
+              self._agent_engine_id,
+              first_app_name,
+              app_name,
+          )
       return self._agent_engine_id
 
     if app_name.isdigit():

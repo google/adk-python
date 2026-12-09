@@ -467,7 +467,6 @@ src/google/adk/tools/mcp_tool/mcp_tool.py: google.adk.tools.mcp_tool.mcp_session
 src/google/adk/tools/mcp_tool/mcp_tool.py: google.adk.tools.mcp_tool.mcp_session_manager._is_session_terminated_error
 src/google/adk/tools/mcp_tool/mcp_toolset.py: google.adk.tools.mcp_tool.mcp_session_manager._http_debug_var
 src/google/adk/tools/mcp_tool/mcp_toolset.py: google.adk.tools.mcp_tool.mcp_session_manager._is_session_terminated_error
-src/google/adk/tools/mcp_tool/mcp_toolset.py: google.adk.tools.mcp_tool.mcp_tool._RESERVED_TOOL_NAMES
 src/google/adk/tools/mcp_tool/mcp_toolset.py: google.adk.tools.mcp_tool.mcp_tool._dump_mcp_model
 src/google/adk/tools/mcp_tool/mcp_toolset.py: google.adk.tools.mcp_tool.mcp_tool._merge_auth_and_provider_headers
 src/google/adk/tools/model_consult/_context.py: google.adk.events._rewind_events._apply_rewinds

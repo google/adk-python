@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+from types import SimpleNamespace
 from typing import Any
 from typing import AsyncGenerator
 from typing import AsyncIterator
@@ -44,6 +45,7 @@ from google.adk.models.base_llm import BaseLlm
 from google.adk.models.google_llm import Gemini
 from google.adk.models.llm_request import LlmRequest
 from google.adk.models.llm_response import LlmResponse
+from google.genai import Client
 from google.genai import errors
 from google.genai import types
 import pytest
@@ -1050,3 +1052,46 @@ async def test_speech_over_the_agent_interrupts_it(live):
 
   assert responses[-1].interrupted
   assert not any(response.turn_complete for response in responses)
+
+
+@pytest.mark.parametrize(
+    ('vertexai', 'is_default', 'model_api_version', 'expected_api_version'),
+    [
+        (False, True, None, 'v1beta'),
+        (False, True, 'v1alpha', 'v1alpha'),
+        (False, False, None, None),
+        (False, False, 'v1alpha', None),
+        (True, True, None, None),
+    ],
+)
+async def test_caller_default_client_api_version(
+    vertexai: bool,
+    is_default: bool,
+    model_api_version: str | None,
+    expected_api_version: str | None,
+):
+  """Caller clients send model api_version or v1beta fallback on STT sessions."""
+  fake_live = _FakeLive()
+  fake_live.script = _answers_one_question
+  client = mock.MagicMock(spec=Client)
+  client.vertexai = vertexai
+  client.is_default_api_version = is_default
+  client.aio = SimpleNamespace(live=SimpleNamespace(connect=fake_live.connect))
+  stt = GeminiSTT(
+      model=Gemini(
+          model='gemini-stt',
+          client=client,
+          api_version=model_api_version,
+      )
+  )
+
+  with mock.patch.object(_gemini_stt, '_FLUSH_QUIET_S', 0.01):
+    await _transcribe(stt, _audio(3))
+
+  actual_version = (
+      fake_live.configs[0].http_options.api_version
+      if fake_live.configs[0].http_options
+      else None
+  )
+  assert actual_version == expected_api_version
+  assert stt._config.http_options is None

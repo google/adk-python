@@ -9490,3 +9490,202 @@ async def test_task_mode_sub_agent_returns_remote_task_output(
   ]
   assert len(tool_responses) == 1
   assert tool_responses[0].response == {"result": "42"}
+
+
+class TestIsUserInputScoping:
+  """`is_user_input` marks only parts the user wrote or answered."""
+
+  def test_construct_message_parts_flags_user_answer_to_foreign_confirmation(
+      self,
+  ):
+    """A user's answer to another agent's confirmation stays user input."""
+    agent = _make_agent()
+    ctx = _make_ctx([
+        Event(
+            invocation_id="inv-1",
+            author="coordinator",
+            content=genai_types.Content(
+                role="model",
+                parts=[
+                    genai_types.Part(
+                        function_call=genai_types.FunctionCall(
+                            id="coord-confirm-1",
+                            name="adk_request_confirmation",
+                            args={},
+                        )
+                    )
+                ],
+            ),
+        ),
+        Event(
+            invocation_id="inv-2",
+            author="user",
+            content=genai_types.Content(
+                role="user",
+                parts=[
+                    genai_types.Part(
+                        function_response=genai_types.FunctionResponse(
+                            id="coord-confirm-1",
+                            name="adk_request_confirmation",
+                            response={"confirmed": True},
+                        )
+                    )
+                ],
+            ),
+        ),
+    ])
+
+    parts, _ = agent._construct_message_parts_from_session(ctx)  # pylint: disable=protected-access
+
+    answer_parts = [
+        part
+        for part in parts
+        if _kind(part) == "text"
+        and "Tool adk_request_confirmation returned:" in (_text(part) or "")
+    ]
+    assert len(answer_parts) == 1
+    assert (_compat.part_metadata(answer_parts[0]) or {}).get(
+        "is_user_input"
+    ) is True
+
+  def test_construct_message_parts_flags_user_answer_to_remote_call(self):
+    """A user response to the peer's own call keeps is_user_input=True."""
+    agent = _make_agent()
+    ctx = _make_ctx([
+        Event(
+            invocation_id="inv-1",
+            author=agent.name,
+            content=genai_types.Content(
+                role="model",
+                parts=[
+                    genai_types.Part(
+                        function_call=genai_types.FunctionCall(
+                            id="remote-fc-1",
+                            name="confirm_booking",
+                            args={},
+                        )
+                    )
+                ],
+            ),
+        ),
+        Event(
+            invocation_id="inv-2",
+            author="user",
+            content=genai_types.Content(
+                role="user",
+                parts=[
+                    genai_types.Part(
+                        function_response=genai_types.FunctionResponse(
+                            id="remote-fc-1",
+                            name="confirm_booking",
+                            response={"confirmed": True},
+                        )
+                    )
+                ],
+            ),
+        ),
+    ])
+
+    parts, _ = agent._construct_message_parts_from_session(ctx)  # pylint: disable=protected-access
+
+    response_parts = [
+        part
+        for part in parts
+        if _kind(part) == "data"
+        and (_compat.part_metadata(part) or {}).get("adk_type")
+        == "function_response"
+    ]
+    assert len(response_parts) == 1
+    assert (_compat.part_metadata(response_parts[0]) or {}).get(
+        "is_user_input"
+    ) is True
+    assert _data(response_parts[0])["id"] == "remote-fc-1"
+    assert not any(
+        "Tool confirm_booking returned:" in (_text(part) or "")
+        for part in parts
+        if _kind(part) == "text"
+    )
+
+  def test_construct_message_parts_is_user_input_only_on_genuine_user_parts(
+      self,
+  ):
+    """Relayed agent text and agent tool calls/results are not user input."""
+    agent = _make_agent()
+    ctx = _make_ctx([
+        Event(
+            invocation_id="inv-1",
+            author="user",
+            content=genai_types.Content(
+                role="user", parts=[genai_types.Part(text="Book a flight")]
+            ),
+        ),
+        Event(
+            invocation_id="inv-1",
+            author="travel_agent",
+            content=genai_types.Content(
+                role="model",
+                parts=[
+                    genai_types.Part(
+                        function_call=genai_types.FunctionCall(
+                            id="travel-fc-1",
+                            name="calendar_lookup",
+                            args={"day": "monday"},
+                        )
+                    )
+                ],
+            ),
+        ),
+        Event(
+            invocation_id="inv-1",
+            author="travel_agent",
+            content=genai_types.Content(
+                role="user",
+                parts=[
+                    genai_types.Part(
+                        function_response=genai_types.FunctionResponse(
+                            id="travel-fc-1",
+                            name="calendar_lookup",
+                            response={"free": True},
+                        )
+                    )
+                ],
+            ),
+        ),
+        Event(
+            invocation_id="inv-1",
+            author="travel_agent",
+            content=genai_types.Content(
+                role="model",
+                parts=[genai_types.Part(text="Booked flight 101")],
+            ),
+        ),
+        Event(
+            invocation_id="inv-2",
+            author="user",
+            content=genai_types.Content(
+                role="user", parts=[genai_types.Part(text="Now book a hotel")]
+            ),
+        ),
+    ])
+
+    parts, _ = agent._construct_message_parts_from_session(ctx)  # pylint: disable=protected-access
+
+    for part in parts:
+      meta = _compat.part_metadata(part) or {}
+      if "is_user_input" in meta:
+        assert isinstance(meta["is_user_input"], bool)
+    user_flagged = [
+        _text(part)
+        for part in parts
+        if (_compat.part_metadata(part) or {}).get("is_user_input")
+    ]
+    unflagged_text = " ".join(
+        _text(part) or ""
+        for part in parts
+        if _kind(part) == "text"
+        and "is_user_input" not in (_compat.part_metadata(part) or {})
+    )
+    assert user_flagged == ["Book a flight", "Now book a hotel"]
+    assert "Booked flight 101" in unflagged_text
+    assert "calendar_lookup" in unflagged_text
+    assert "free" in unflagged_text

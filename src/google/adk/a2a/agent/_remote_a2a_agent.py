@@ -1609,7 +1609,9 @@ class RemoteA2aAgent(BaseAgent):
           else:
             converted_parts = []
 
-        if processed_event.author == "user":
+        # Relayed agent events are rewritten to `author="user"` above, so read
+        # the author as recorded.
+        if event.author == "user":
           for a2a_part in converted_parts:
             meta = _compat.part_metadata(a2a_part) or {}
             meta["is_user_input"] = True
