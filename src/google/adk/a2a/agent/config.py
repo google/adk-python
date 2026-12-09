@@ -159,6 +159,16 @@ class A2aRemoteAgentConfig(BaseModel):
   session ID so distinct local users or apps never share a remote context.
   """
 
+  emit_accumulated_artifact_on_last_chunk: bool = False
+  """Whether to emit the full accumulated artifact on a closing append chunk.
+
+  When ``True`` and a streaming peer closes an artifact with ``append=True``
+  and ``last_chunk=True``, ``RemoteA2aAgent`` replaces the final delta chunk
+  with the task's accumulated artifact so the full answer is persisted to the
+  session. Defaults to ``False`` to avoid duplicating text in integrations that
+  concatenate every streamed event.
+  """
+
   @model_validator(mode="after")
   def _validate_file_uri_policy(self) -> Self:
     if (

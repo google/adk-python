@@ -9945,3 +9945,182 @@ async def test_two_hop_nested_client_error_maps_to_task_failed(
   ]
   assert len(task_failures) == 1
   assert "inner agent unreachable" in (task_failures[0].error_message or "")
+
+
+class TestStreamedArtifactDeltaLastChunk:
+  """Regression tests for GitHub issue #8581."""
+
+  @staticmethod
+  def _build_stream_items(chunks: list[str]):
+    artifact_updates = [
+        TaskArtifactUpdateEvent(
+            task_id="task-1",
+            context_id="ctx-1",
+            append=i > 0,
+            last_chunk=(i == len(chunks) - 1),
+            artifact=_compat.make_artifact(
+                artifact_id="answer",
+                parts=[_compat.make_text_part(text)],
+            ),
+        )
+        for i, text in enumerate(chunks)
+    ]
+
+    if _compat.IS_A2A_V1:
+      from a2a.types import StreamResponse
+
+      status_working = _compat.TaskStatusUpdateEvent(
+          task_id="task-1",
+          context_id="ctx-1",
+          status=_compat.make_task_status(_compat.TS_WORKING),
+      )
+      status_completed = _compat.TaskStatusUpdateEvent(
+          task_id="task-1",
+          context_id="ctx-1",
+          status=_compat.make_task_status(_compat.TS_COMPLETED),
+      )
+      return [
+          StreamResponse(status_update=status_working),
+          *[StreamResponse(artifact_update=u) for u in artifact_updates],
+          StreamResponse(status_update=status_completed),
+      ]
+
+    status_working = _compat.TaskStatusUpdateEvent(
+        task_id="task-1",
+        context_id="ctx-1",
+        status=_compat.make_task_status(_compat.TS_WORKING),
+        final=False,
+    )
+    status_completed = _compat.TaskStatusUpdateEvent(
+        task_id="task-1",
+        context_id="ctx-1",
+        status=_compat.make_task_status(_compat.TS_COMPLETED),
+        final=True,
+    )
+    accumulated_parts = []
+    artifact_pairs = []
+    for update in artifact_updates:
+      accumulated_parts.extend(update.artifact.parts)
+      task_snapshot = _compat.make_task(
+          id="task-1",
+          context_id="ctx-1",
+          artifacts=[
+              _compat.make_artifact(
+                  artifact_id="answer",
+                  parts=list(accumulated_parts),
+              )
+          ],
+      )
+      artifact_pairs.append((task_snapshot, update))
+
+    empty_task = _compat.make_task(id="task-1", context_id="ctx-1")
+    final_task = artifact_pairs[-1][0] if artifact_pairs else empty_task
+    return [
+        (empty_task, status_working),
+        *artifact_pairs,
+        (final_task, status_completed),
+    ]
+
+  @pytest.mark.asyncio
+  @pytest.mark.parametrize(
+      "chunks",
+      [
+          ["The answer ", "is 4", "2."],
+          ["The answer ", "is 4", "2.", ""],
+      ],
+      ids=["delta_last_chunk", "empty_last_chunk"],
+  )
+  async def test_streaming_append_last_chunk_persists_full_answer(
+      self, chunks
+  ):
+    """When enabled, a streamed artifact closed with append=True, last_chunk=True persists the full answer."""
+    from google.adk.runners import InMemoryRunner
+
+    agent = RemoteA2aAgent(
+        name="peer",
+        agent_card=create_test_agent_card(name="peer"),
+        config=A2aRemoteAgentConfig(
+            emit_accumulated_artifact_on_last_chunk=True
+        ),
+    )
+    runner = InMemoryRunner(agent=agent, app_name="repro")
+    session = await runner.session_service.create_session(
+        app_name="repro", user_id="u"
+    )
+    stream_items = self._build_stream_items(chunks)
+
+    async def fake_send_message(client, **kwargs):
+      del client, kwargs
+      for item in stream_items:
+        yield item
+
+    with (
+        patch.object(agent, "_ensure_resolved", return_value=object()),
+        patch.object(_compat, "send_message", side_effect=fake_send_message),
+    ):
+      emitted = []
+      async for event in runner.run_async(
+          user_id="u",
+          session_id=session.id,
+          new_message=genai_types.Content(
+              role="user", parts=[genai_types.Part(text="question")]
+          ),
+      ):
+        emitted.append(event)
+
+    stored = await runner.session_service.get_session(
+        app_name="repro", user_id="u", session_id=session.id
+    )
+    persisted = [
+        "".join(p.text or "" for p in e.content.parts)
+        for e in stored.events
+        if e.author == "peer" and not e.partial and e.content and e.content.parts
+    ]
+    assert persisted == ["The answer is 42."]
+    artifact_events = [
+        e for e in emitted if e.author == "peer" and e.content and e.content.parts
+    ]
+    assert len({e.id for e in artifact_events}) == 1
+
+  @pytest.mark.asyncio
+  async def test_streaming_append_last_chunk_default_preserves_delta(self):
+    """By default, emit_accumulated_artifact_on_last_chunk is False and keeps delta behavior."""
+    from google.adk.runners import InMemoryRunner
+
+    agent = RemoteA2aAgent(
+        name="peer",
+        agent_card=create_test_agent_card(name="peer"),
+    )
+    runner = InMemoryRunner(agent=agent, app_name="repro")
+    session = await runner.session_service.create_session(
+        app_name="repro", user_id="u"
+    )
+    stream_items = self._build_stream_items(["The answer ", "is 4", "2."])
+
+    async def fake_send_message(client, **kwargs):
+      del client, kwargs
+      for item in stream_items:
+        yield item
+
+    with (
+        patch.object(agent, "_ensure_resolved", return_value=object()),
+        patch.object(_compat, "send_message", side_effect=fake_send_message),
+    ):
+      async for _ in runner.run_async(
+          user_id="u",
+          session_id=session.id,
+          new_message=genai_types.Content(
+              role="user", parts=[genai_types.Part(text="question")]
+          ),
+      ):
+        pass
+
+    stored = await runner.session_service.get_session(
+        app_name="repro", user_id="u", session_id=session.id
+    )
+    persisted = [
+        "".join(p.text or "" for p in e.content.parts)
+        for e in stored.events
+        if e.author == "peer" and not e.partial and e.content and e.content.parts
+    ]
+    assert persisted == ["2."]
