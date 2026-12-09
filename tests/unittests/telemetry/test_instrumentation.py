@@ -705,6 +705,38 @@ async def test_record_tool_execution_failure_labels_error_and_drops_response(
 
 
 @pytest.mark.asyncio
+async def test_record_tool_execution_marks_cancellation_as_error(
+    telemetry: _Telemetry,
+):
+  """Cancelling a tool marks its span and duration metric as errors."""
+  agent = _agent()
+  ctx = await _invocation_context(agent)
+  tool = _EchoTool(name="echo", description="echoes its input")
+  started = asyncio.Event()
+
+  async def run_cancelled_tool() -> None:
+    async with _instrumentation.record_tool_execution(tool, agent, {}, ctx):
+      started.set()
+      await asyncio.sleep(10)
+
+  task = asyncio.create_task(run_cancelled_tool())
+  await started.wait()
+  task.cancel()
+  with pytest.raises(asyncio.CancelledError):
+    await task
+
+  span = telemetry.only_span()
+  assert span.status.status_code == trace.StatusCode.ERROR
+  assert span.attributes["error.type"] == "CancelledError"
+  assert telemetry.point_attributes("gen_ai.execute_tool.duration") == [{
+      "gen_ai.agent.name": "root_agent",
+      "gen_ai.tool.name": "echo",
+      "gen_ai.tool.type": "_EchoTool",
+      "error.type": "CancelledError",
+  }]
+
+
+@pytest.mark.asyncio
 async def test_record_tool_execution_reported_error_labels_span_and_metric(
     telemetry: _Telemetry,
 ):

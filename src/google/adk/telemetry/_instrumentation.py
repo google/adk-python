@@ -1024,7 +1024,7 @@ async def record_tool_execution(
   start_time = time.monotonic()
   workflow_scope = _workflow_scope()
   busy_intervals = _busy_intervals()
-  caught_error: Exception | None = None
+  caught_error: BaseException | None = None
   detected_error_type: str | None = None
   span: trace.Span | None = None
   span_name = f"execute_tool {tool.name}"
@@ -1040,7 +1040,7 @@ async def record_tool_execution(
       )
       try:
         yield tel_ctx
-      except Exception as e:
+      except (Exception, asyncio.CancelledError) as e:
         caught_error = e
         raise
       finally:

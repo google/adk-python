@@ -685,7 +685,7 @@ def record_tool_execution_duration(
     tool_type: str,
     agent_name: str,
     elapsed_s: float,
-    error: Exception | None = None,
+    error: BaseException | None = None,
     error_type: str | None = None,
 ) -> None:
   """Records the duration of the tool execution.
