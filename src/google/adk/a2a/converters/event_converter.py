@@ -42,6 +42,7 @@ from .part_converter import convert_genai_part_to_a2a_part
 from .part_converter import GenAIPartToA2APartConverter
 from .utils import _get_adk_metadata_key
 from .utils import _is_failed_status
+from .utils import A2A_CLIENT_ERROR_CODE
 from .utils import A2A_TASK_FAILED_ERROR_CODE
 from .utils import A2A_TASK_FAILED_ERROR_MESSAGE
 
@@ -63,7 +64,10 @@ def _extract_text_from_event(event: Event) -> str:
 
 def _mark_a2a_task_failed(event: Event) -> Event:
   """Marks an event produced from a failed A2A task."""
-  if not event.error_code:
+  if not event.error_code or event.error_code == A2A_CLIENT_ERROR_CODE:
+    # A2A_CLIENT_ERROR describes a failure on the caller's own client hop, so a
+    # relayed one from a remote agent's nested hop is a remote task failure to
+    # this caller.
     event.error_code = A2A_TASK_FAILED_ERROR_CODE
   if not event.error_message:
     event.error_message = (
