@@ -21,6 +21,7 @@ import logging
 from typing import Any
 from typing import Callable
 from typing import cast
+from typing import Literal
 from typing import Protocol
 from typing import runtime_checkable
 from typing import TYPE_CHECKING
@@ -187,6 +188,57 @@ def _read_field(model: Any, *names: str) -> Any:
   )
 
 
+_UNLESS_READ_ONLY = "unless_read_only"
+
+
+def _check_require_confirmation_value(
+    require_confirmation: bool | Callable[..., bool] | str,
+) -> None:
+  """Rejects a string other than ``"unless_read_only"``.
+
+  A misspelled policy would otherwise be truthy and confirm every call without
+  saying why.
+
+  Args:
+    require_confirmation: The value passed as ``require_confirmation``.
+
+  Raises:
+    ValueError: The value is a string other than ``"unless_read_only"``.
+  """
+  if (
+      isinstance(require_confirmation, str)
+      and require_confirmation != _UNLESS_READ_ONLY
+  ):
+    raise ValueError(
+        "require_confirmation must be a bool, a callable or"
+        f" {_UNLESS_READ_ONLY!r}, got {require_confirmation!r}."
+    )
+
+
+def _declares_read_only(mcp_tool: McpBaseTool) -> bool:
+  """Whether the server annotates the tool with ``readOnlyHint: true``.
+
+  The MCP specification defaults ``readOnlyHint`` to false, so a tool with no
+  annotations, or with ``readOnlyHint`` unset, counts as one that may modify
+  its environment. Only an explicit ``True`` counts. Both SDK spellings are
+  read: ``readOnlyHint`` (``mcp`` 1.x) and ``read_only_hint`` (2.x).
+
+  Args:
+    mcp_tool: The raw MCP Tool model.
+
+  Returns:
+    True only if the server declared the tool read-only.
+  """
+  annotations = getattr(mcp_tool, "annotations", None)
+  if annotations is None:
+    return False
+  for name in ("read_only_hint", "readOnlyHint"):
+    value = getattr(annotations, name, None)
+    if value is not None:
+      return value is True
+  return False
+
+
 def _extract_mcp_tool_title(mcp_tool: McpBaseTool) -> str | None:
   """Extracts the human-readable display title from an MCP Tool.
 
@@ -316,7 +368,9 @@ class McpTool(BaseAuthenticatedTool):
       mcp_session_manager: MCPSessionManager,
       auth_scheme: AuthScheme | None = None,
       auth_credential: AuthCredential | None = None,
-      require_confirmation: bool | Callable[..., bool] = False,
+      require_confirmation: (
+          bool | Callable[..., bool] | Literal["unless_read_only"]
+      ) = False,
       header_provider: (
           Callable[
               [ReadonlyContext],
@@ -341,6 +395,9 @@ class McpTool(BaseAuthenticatedTool):
           or a callable that takes the function's arguments and returns a
           boolean. If the callable returns True, the tool will require
           confirmation from the user.
+          ``"unless_read_only"`` requires confirmation unless the server
+          annotates the tool with ``readOnlyHint: true``. Annotations are hints
+          the server sends about itself; use this only with servers you trust.
         header_provider: Optional function to provide dynamic headers.
         progress_callback: Optional callback to receive progress notifications
           from MCP server during long-running tool execution. Can be either:
@@ -359,8 +416,10 @@ class McpTool(BaseAuthenticatedTool):
 
     Raises:
         ValueError: If the MCP tool name collides with a reserved ADK tool
-          name.
+          name, or if ``require_confirmation`` is a string other than
+          ``"unless_read_only"``.
     """
+    _check_require_confirmation_value(require_confirmation)
     if mcp_tool.name in _RESERVED_TOOL_NAMES:
       raise ValueError(
           f"MCP tool name '{mcp_tool.name}' collides with a reserved ADK tool"
@@ -581,6 +640,8 @@ class McpTool(BaseAuthenticatedTool):
   async def check_require_confirmation(
       self, args: dict[str, Any], tool_context: ToolContext
   ) -> bool:
+    if self._require_confirmation == _UNLESS_READ_ONLY:
+      return not _declares_read_only(self._mcp_tool)
     if callable(self._require_confirmation):
       args_to_call = self._prepare_callable_args(
           self._require_confirmation, args, tool_context
