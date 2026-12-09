@@ -1752,8 +1752,8 @@ def test_azure_api_key_env_fallback(monkeypatch):
   assert client_cls.call_args.kwargs['api_key'] == 'env-key'
 
 
-def test_extra_request_args_override_and_merge_extra_body():
-  """extra_request_args overrides kwargs but merges (not clobbers) extra_body."""
+def test_extra_request_args_override_kwargs_and_pass_extra_body():
+  """extra_request_args overrides kwargs and passes extra_body through."""
   llm = OpenAIResponsesLlm(
       model='gpt-5',
       extra_request_args={'temperature': 0.9, 'extra_body': {'foo': 'bar'}},
@@ -1763,7 +1763,30 @@ def test_extra_request_args_override_and_merge_extra_body():
   )
 
   assert kwargs['temperature'] == 0.9
-  assert kwargs['extra_body'] == {'stop': ['STOP'], 'foo': 'bar'}
+  assert kwargs['extra_body'] == {'foo': 'bar'}
+
+
+@pytest.mark.parametrize(
+    'llm',
+    [
+        OpenAIResponsesLlm(model='gpt-4o-mini'),
+        AzureOpenAIResponsesLlm(
+            model='deployment',
+            azure_endpoint='https://example.openai.azure.com/',
+        ),
+    ],
+    ids=['openai', 'azure'],
+)
+def test_stop_sequences_are_dropped_with_warning(llm, caplog):
+  """The Responses API has no stop parameter, so stop_sequences is dropped."""
+  with caplog.at_level(logging.WARNING):
+    kwargs = llm._get_response_create_kwargs(
+        _user_request(stop_sequences=['STOP']), stream=False
+    )
+
+  assert 'stop' not in kwargs
+  assert 'stop' not in kwargs.get('extra_body', {})
+  assert 'Ignoring stop_sequences' in caplog.text
 
 
 def test_structured_output_schema_name_is_sanitized():

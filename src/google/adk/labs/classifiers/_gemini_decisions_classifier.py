@@ -23,21 +23,26 @@ from collections.abc import Collection
 from collections.abc import Mapping
 import json
 import os
+import re
 from typing import Annotated
 from typing import Any
 from typing import ClassVar
 from typing import Literal
 from typing import TypeVar
 
+from google.auth import credentials as auth_credentials
 from google.genai import types
 import httpx
 import pydantic
 from pydantic import Field
 from typing_extensions import override
 
+from ...utils import _gcp_metadata
 from ...utils._event_loop_cache import PerLoopCachedProperty
 from ...utils._google_client_headers import get_tracking_headers
 from ...utils._mtls_utils import client_cert_httpx_kwargs
+from ...utils._mtls_utils import is_googleapis_url
+from ...utils.env_utils import is_enterprise_mode_enabled
 from ._base_classifier import BaseClassifier
 from ._types import Answer
 from ._types import Binary
@@ -52,8 +57,24 @@ from ._types import RefusalAnswer
 from ._types import ScoreAnswer
 
 _DEFAULT_BASE_URL = 'https://generativelanguage.googleapis.com'
+_GEMINI_DEFAULT_MODEL = 'gemini-decision-1'
+_VERTEX_DEFAULT_MODEL = 'gemini-decision-exp'
 _API_KEY_ENVS = ('GOOGLE_API_KEY', 'GEMINI_API_KEY')
-_PATH = '/v1beta/decisions'
+_GEMINI_API_VERSION = 'v1beta'
+_VERTEX_API_VERSION = 'v1beta1'
+_PROJECT_ENV = 'GOOGLE_CLOUD_PROJECT'
+# Vertex AI serves the Decisions API from the global location only for now.
+# GOOGLE_CLOUD_LOCATION is not read: it usually names the region other Vertex AI
+# calls use, where the Decisions API is not served.
+_VERTEX_DEFAULT_LOCATION = 'global'
+# Multi-region locations have their own hosts rather than {location}-aiplatform.
+_VERTEX_MULTI_REGIONS = frozenset({'us', 'eu'})
+_VERTEX_SCOPES = ('https://www.googleapis.com/auth/cloud-platform',)
+# location and api_version become part of the request host or path, so they
+# are limited to the characters real values use.
+_URL_SEGMENT = re.compile(r'[A-Za-z0-9_-]+')
+# Project IDs, project numbers and domain-scoped IDs (example.com:my-project).
+_PROJECT_ID = re.compile(r'[A-Za-z0-9._:-]+')
 # A classifier usually runs in the path of a turn, so it gives up sooner than
 # httpx's default would suggest.
 _DEFAULT_TIMEOUT = 30.0
@@ -109,7 +130,16 @@ class _Response(pydantic.BaseModel):
           Field(discriminator='type'),
       ],
   ] = {}
-  prompt_feedback: dict[str, Any] | None = None
+  prompt_feedback: dict[str, Any] | None = Field(
+      default=None,
+      validation_alias=pydantic.AliasChoices(
+          'prompt_feedback', 'promptFeedback'
+      ),
+  )
+
+  def is_blocked(self) -> bool:
+    feedback = self.prompt_feedback or {}
+    return bool(feedback.get('block_reason') or feedback.get('blockReason'))
 
 
 def _render(content: JSONContent) -> str:
@@ -243,11 +273,50 @@ def _to_answer(name: str, question: Question, raw: Any) -> Answer:
   )
 
 
+def _vertex_base_url(location: str) -> str:
+  if location == 'global':
+    return 'https://aiplatform.googleapis.com'
+  if location in _VERTEX_MULTI_REGIONS:
+    return f'https://aiplatform.{location}.rep.googleapis.com'
+  return f'https://{location}-aiplatform.googleapis.com'
+
+
+def _check_project(project: str) -> str:
+  if not _PROJECT_ID.fullmatch(project) or project in ('.', '..'):
+    raise ValueError(f'{project!r} is not a Google Cloud project ID.')
+  return project
+
+
+def _load_default_credentials() -> (
+    tuple[auth_credentials.Credentials, str | None]
+):
+  # Imported here: loading Application Default Credentials is only needed on
+  # Vertex AI, and google.auth.default pulls in the requests transport.
+  import google.auth
+
+  credentials, project = google.auth.default(scopes=_VERTEX_SCOPES)
+  return credentials, project
+
+
+def _refresh(credentials: auth_credentials.Credentials) -> None:
+  from google.auth.transport import requests as auth_requests
+
+  credentials.refresh(auth_requests.Request())
+
+
 class _ClientSlot:
-  """One event loop's default client and the TLS context it was built with."""
+  """One event loop's default client and default credentials.
+
+  Application Default Credentials are loaded per loop like the client, so a
+  copy of the classifier never shares them and refreshing them never waits on
+  another loop.
+  """
 
   client: httpx.AsyncClient | None = None
   verify: Any = None
+  credentials: auth_credentials.Credentials | None = None
+  credentials_project: str | None = None
+  auth_lock: asyncio.Lock | None = None
 
 
 class GeminiDecisionsClassifier(BaseClassifier):
@@ -260,8 +329,11 @@ class GeminiDecisionsClassifier(BaseClassifier):
   image, audio, video or document parts. If Gemini blocks the input, every
   answer is a ``RefusalAnswer``.
 
-  The API is served by the Gemini Developer API only, so the classifier needs
-  an API key and does not use Vertex AI.
+  By default the classifier calls the Gemini Developer API with an API key. On
+  Vertex AI (``vertexai=True``, or ``GOOGLE_GENAI_USE_ENTERPRISE=true`` in an
+  environment without an API key) it authenticates with ``credentials`` or
+  Application Default Credentials instead, and calls the ``global`` location of
+  the project.
 
   Usage::
 
@@ -279,6 +351,12 @@ class GeminiDecisionsClassifier(BaseClassifier):
           },
       )
       response.answers['department'].choice  # 'billing'
+
+  On Vertex AI::
+
+      classifier = GeminiDecisionsClassifier(
+          vertexai=True, project='my-project'
+      )
   """
 
   # Pydantic exempts functools.cached_property by module name rather than by
@@ -288,15 +366,51 @@ class GeminiDecisionsClassifier(BaseClassifier):
   _CLIENT_LABEL_KIND: ClassVar[str] = 'gemini'
 
   model: str = 'gemini-decision-1'
-  """The Decisions model."""
+  """The Decisions model. Defaults to ``gemini-decision-1`` on the Gemini
+  Developer API and ``gemini-decision-exp`` on Vertex AI."""
+
+  vertexai: bool | None = None
+  """Whether to call the Decisions API on Vertex AI instead of the Gemini
+  Developer API.
+
+  When unset, the classifier uses Vertex AI only if no API key is configured,
+  through ``api_key`` or the ``GOOGLE_API_KEY`` or ``GEMINI_API_KEY``
+  environment variable, and the ``GOOGLE_GENAI_USE_ENTERPRISE`` environment
+  variable, or the deprecated ``GOOGLE_GENAI_USE_VERTEXAI``, is true. A setup
+  with an API key keeps calling the Gemini Developer API.
+  """
 
   api_key: str | None = Field(default=None, exclude=True, repr=False)
   """The API key. Defaults to the ``GOOGLE_API_KEY`` environment variable,
-  then ``GEMINI_API_KEY``."""
+  then ``GEMINI_API_KEY``. Gemini Developer API only."""
+
+  project: str | None = None
+  """The Google Cloud project to call Vertex AI in. Defaults to the
+  ``GOOGLE_CLOUD_PROJECT`` environment variable, then the project of the
+  Application Default Credentials, then the project of the Google Cloud
+  environment the classifier runs in. Vertex AI only."""
+
+  location: str | None = None
+  """The Vertex AI location, such as ``global``, ``us`` or ``eu``. Defaults to
+  ``global``. ``GOOGLE_CLOUD_LOCATION`` is not read, because it usually names a
+  region that does not serve the Decisions API. Vertex AI only."""
+
+  credentials: auth_credentials.Credentials | None = Field(
+      default=None, exclude=True, repr=False
+  )
+  """The credentials to call Vertex AI with. Defaults to Application Default
+  Credentials with the ``cloud-platform`` scope, loaded on the first request,
+  which the classifier only sends to ``https://*.googleapis.com`` hosts; pass
+  credentials to call another ``base_url``. Vertex AI only."""
+
+  api_version: str | None = None
+  """The API version. Defaults to ``v1beta`` on the Gemini Developer API and
+  ``v1beta1`` on Vertex AI."""
 
   base_url: str | None = None
   """The API base URL. Defaults to the base URL of ``http_client``, then
-  ``https://generativelanguage.googleapis.com``."""
+  ``https://generativelanguage.googleapis.com`` on the Gemini Developer API,
+  or the Vertex AI host of ``location``."""
 
   timeout: float | None = None
   """Seconds to wait for each request. Defaults to the timeout of
@@ -313,18 +427,82 @@ class GeminiDecisionsClassifier(BaseClassifier):
   reloaded.
   """
 
+  @pydantic.field_validator('location', 'api_version')
+  @classmethod
+  def _check_url_segment(
+      cls, value: str | None, info: pydantic.ValidationInfo
+  ) -> str | None:
+    if value is not None and not _URL_SEGMENT.fullmatch(value):
+      raise ValueError(
+          f'{info.field_name} can only contain letters, digits, - and _,'
+          f' not {value!r}.'
+      )
+    return value
+
+  @pydantic.field_validator('project')
+  @classmethod
+  def _check_project_field(cls, value: str | None) -> str | None:
+    return None if value is None else _check_project(value)
+
+  @pydantic.model_validator(mode='after')
+  def _check_explicit_backend(self) -> GeminiDecisionsClassifier:
+    if self.vertexai is not None:
+      self._check_backend_options(vertexai=self.vertexai)
+    return self
+
+  def _check_backend_options(self, *, vertexai: bool) -> None:
+    if vertexai and self.api_key:
+      raise ValueError(
+          'Pass api_key for the Gemini Developer API or vertexai=True for'
+          ' Vertex AI, not both. On Vertex AI, GeminiDecisionsClassifier'
+          ' authenticates with credentials or Application Default'
+          ' Credentials.'
+      )
+    if not vertexai and (
+        self.project or self.location or self.credentials is not None
+    ):
+      raise ValueError(
+          'project, location and credentials only apply to Vertex AI. Set'
+          ' vertexai=True to use Vertex AI, or remove them to use the Gemini'
+          ' Developer API.'
+      )
+
+  def _api_key(self) -> str | None:
+    return self.api_key or next(
+        (os.environ[name] for name in _API_KEY_ENVS if os.environ.get(name)),
+        None,
+    )
+
+  def _use_vertexai(self) -> bool:
+    if self.vertexai is not None:
+      return self.vertexai
+    # The classifier called only the Gemini Developer API before it supported
+    # Vertex AI, and that needs an API key. Reading the environment only when
+    # there is no key keeps every such setup on the Gemini Developer API, even
+    # where the environment also turns on Vertex AI for other models.
+    vertexai = self._api_key() is None and is_enterprise_mode_enabled()
+    self._check_backend_options(vertexai=vertexai)
+    return vertexai
+
   @PerLoopCachedProperty
   def _client_slot(self) -> _ClientSlot:
     return _ClientSlot()
 
-  async def _client(self) -> httpx.AsyncClient:
+  def _base_url(self, *, vertexai: bool) -> str:
+    if self.base_url is not None:
+      return self.base_url
+    if vertexai:
+      return _vertex_base_url(self.location or _VERTEX_DEFAULT_LOCATION)
+    return _DEFAULT_BASE_URL
+
+  async def _client(self, *, vertexai: bool) -> httpx.AsyncClient:
     if self.http_client is not None:
       return self.http_client
     # Loading the certificate can run a cert provider, so keep it off the
     # event loop. The loaded context is reused for a few minutes, and a new
     # one means the certificate rotated.
     kwargs = await asyncio.to_thread(
-        client_cert_httpx_kwargs, url=self.base_url or _DEFAULT_BASE_URL
+        client_cert_httpx_kwargs, url=self._base_url(vertexai=vertexai)
     )
     slot = self._client_slot
     if slot.client is None or slot.verify is not kwargs.get('verify'):
@@ -332,36 +510,124 @@ class GeminiDecisionsClassifier(BaseClassifier):
       slot.verify = kwargs.get('verify')
     return slot.client
 
-  def _url(self, client: httpx.AsyncClient) -> str:
-    if self.base_url is None and str(client.base_url):
-      return _PATH
-    return (self.base_url or _DEFAULT_BASE_URL).rstrip('/') + _PATH
+  def _resolved_model(self, *, vertexai: bool) -> str:
+    if 'model' in self.model_fields_set or self.model != _GEMINI_DEFAULT_MODEL:
+      return self.model
+    return _VERTEX_DEFAULT_MODEL if vertexai else self.model
 
-  def _headers(self) -> dict[str, str]:
-    api_key = self.api_key or next(
-        (os.environ[name] for name in _API_KEY_ENVS if os.environ.get(name)),
-        None,
+  def _url(self, *, base_url: str, project: str | None) -> str:
+    """Returns the request URL. ``project`` is set only on Vertex AI."""
+    if project is None:
+      path = f'/{self.api_version or _GEMINI_API_VERSION}/decisions'
+    else:
+      path = (
+          f'/{self.api_version or _VERTEX_API_VERSION}/projects/{project}'
+          f'/locations/{self.location or _VERTEX_DEFAULT_LOCATION}/decisions'
+      )
+    return base_url.rstrip('/') + path
+
+  def _effective_base_url(
+      self, client: httpx.AsyncClient, *, vertexai: bool
+  ) -> str:
+    """Returns the base URL requests go to, which _url resolves against."""
+    if self.base_url is None and str(client.base_url):
+      return str(client.base_url)
+    return self._base_url(vertexai=vertexai)
+
+  async def _vertex_credentials(
+      self,
+  ) -> tuple[auth_credentials.Credentials, str | None]:
+    """Returns valid credentials, and the project ADC was loaded with."""
+    slot = self._client_slot
+    credentials = self.credentials or slot.credentials
+    if credentials is not None and credentials.valid:
+      return credentials, slot.credentials_project
+    if slot.auth_lock is None:
+      slot.auth_lock = asyncio.Lock()
+    # Loading and refreshing block on I/O, so they run in a thread, and the
+    # lock makes concurrent requests in this loop wait for one of them rather
+    # than each start their own.
+    async with slot.auth_lock:
+      credentials = self.credentials or slot.credentials
+      if credentials is None:
+        credentials, slot.credentials_project = await asyncio.to_thread(
+            _load_default_credentials
+        )
+        slot.credentials = credentials
+      if not credentials.valid:
+        await asyncio.to_thread(_refresh, credentials)
+    return credentials, slot.credentials_project
+
+  async def _vertex_project(self, credentials_project: str | None) -> str:
+    project = (
+        self.project or os.environ.get(_PROJECT_ENV) or credentials_project
     )
+    if not project:
+      # The metadata server probe can block for a second off Google Cloud.
+      project = await asyncio.to_thread(
+          _gcp_metadata.get_project_id_from_metadata
+      )
+    if not project:
+      raise ValueError(
+          'GeminiDecisionsClassifier needs a Google Cloud project on Vertex'
+          ' AI. Set GOOGLE_CLOUD_PROJECT or pass project.'
+      )
+    return _check_project(project)
+
+  async def _vertex_headers(
+      self, *, base_url: str, to_google: bool
+  ) -> tuple[dict[str, str], str]:
+    """Returns the headers of a Vertex AI request and the project to call."""
+    if self.credentials is None and not to_google:
+      # Ambient credentials with the cloud-platform scope can do almost
+      # anything in the project, so only Google API hosts get them.
+      raise ValueError(
+          'GeminiDecisionsClassifier only sends Application Default'
+          f' Credentials to https://*.googleapis.com hosts, not to {base_url}.'
+          ' Pass credentials to call another host.'
+      )
+    credentials, credentials_project = await self._vertex_credentials()
+    if not credentials.token:
+      raise RuntimeError(
+          'The Vertex AI credentials of GeminiDecisionsClassifier have no'
+          ' access token after a refresh.'
+      )
+    project = await self._vertex_project(credentials_project)
+    headers = {
+        'authorization': f'Bearer {credentials.token}',
+        **get_tracking_headers(exclude_runtime_tag=not to_google),
+    }
+    quota_project = getattr(credentials, 'quota_project_id', None)
+    if quota_project:
+      headers['x-goog-user-project'] = quota_project
+    return headers, project
+
+  def _required_api_key(self) -> str:
+    api_key = self._api_key()
     if not api_key:
       raise ValueError(
           'GeminiDecisionsClassifier needs an API key. Set GOOGLE_API_KEY or'
           ' pass api_key.'
       )
-    return {'x-goog-api-key': api_key, **get_tracking_headers()}
+    return api_key
 
   async def _post(
       self,
       client: httpx.AsyncClient,
+      url: str,
       body: dict[str, Any],
       headers: dict[str, str],
   ) -> httpx.Response:
     return await client.post(
-        self._url(client),
+        url,
         json=body,
         headers=headers,
         timeout=(
             httpx.USE_CLIENT_DEFAULT if self.timeout is None else self.timeout
         ),
+        # A redirect would forward the API key or quota project header, which
+        # httpx strips only for Authorization, to wherever it points.
+        follow_redirects=False,
     )
 
   @override
@@ -385,37 +651,60 @@ class GeminiDecisionsClassifier(BaseClassifier):
       the input, every answer is a ``RefusalAnswer``.
 
     Raises:
-      ValueError: If `questions` is empty, no API key is set, a question has
-        no instructions, the input has an unsupported part or a media part
-        without a MIME type, or an answer does not match its question.
-      RuntimeError: If the request fails, including a request over the API's
-        limits.
+      ValueError: If `questions` is empty, no API key is set on the Gemini
+        Developer API, no valid project is found on Vertex AI, Application
+        Default Credentials would go to a host other than
+        ``https://*.googleapis.com``, an option of the other API is set, a
+        question has no instructions, the input has an unsupported part or a
+        media part without a MIME type, or an answer does not match its
+        question.
+      google.auth.exceptions.GoogleAuthError: On Vertex AI, if Application
+        Default Credentials are not set up or credentials cannot be refreshed.
+      RuntimeError: If the request fails or is redirected, including a request
+        over the API's limits, or the credentials give no access token.
     """
     if not questions:
       raise ValueError('classify() needs at least one question.')
+    vertexai = self._use_vertexai()
     body = {
-        'model': self.model,
+        'model': self._resolved_model(vertexai=vertexai),
         'input': _input_to_json(input),
         'questions': {
             name: _question_to_json(name, question)
             for name, question in questions.items()
         },
     }
-    headers = self._headers()
-    client = await self._client()
-    response = await self._post(client, body, headers)
+    # The API key is checked before the client is built, so a missing key
+    # fails without any network setup.
+    api_key = '' if vertexai else self._required_api_key()
+    client = await self._client(vertexai=vertexai)
+    base_url = self._effective_base_url(client, vertexai=vertexai)
+    to_google = is_googleapis_url(base_url)
+    project: str | None = None
+    if vertexai:
+      headers, project = await self._vertex_headers(
+          base_url=base_url, to_google=to_google
+      )
+    else:
+      headers = {
+          'x-goog-api-key': api_key,
+          **get_tracking_headers(exclude_runtime_tag=not to_google),
+      }
+    response = await self._post(
+        client, self._url(base_url=base_url, project=project), body, headers
+    )
 
     if _is_blocked(response):
       return ClassifierResponse(
           answers={name: RefusalAnswer() for name in questions}
       )
-    if response.is_error:
+    if not response.is_success:
       raise RuntimeError(
           f'Gemini Decisions request failed with {response.status_code}:'
           f' {response.text[:500]}'
       )
     data = _Response.model_validate(response.json())
-    if (data.prompt_feedback or {}).get('block_reason'):
+    if data.is_blocked():
       return ClassifierResponse(
           answers={name: RefusalAnswer() for name in questions}
       )

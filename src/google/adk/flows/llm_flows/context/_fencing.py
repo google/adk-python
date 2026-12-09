@@ -300,6 +300,15 @@ def _is_other_agent_reply(current_agent_name: str, event: Event) -> bool:
   )
 
 
+_EMPTY_PART = types.Part.model_construct()
+_EMPTY_CONTENT = types.Content.model_construct()
+
+
+def _text_part(text: str) -> types.Part:
+  """Returns what `types.Part(text=text)` returns, skipping its validation."""
+  return _EMPTY_PART.model_copy(update={'text': text})
+
+
 def _present_other_agent_message(
     event: Event, *, include_thoughts: bool = False
 ) -> Event | None:
@@ -320,28 +329,25 @@ def _present_other_agent_message(
 
   Returns:
     Event reformatted as user-role context with agent attribution, or None
-    if no meaningful content remains after filtering.
+    if no meaningful content remains after filtering. A reformatted event's
+    content and parts are new objects, so they can go into a request as is.
   """
   if not event.content or not event.content.parts:
     return event
 
-  content = types.Content()
-  content.role = 'user'
-  content.parts = [types.Part(text=OTHER_AGENT_CONTEXT_PREAMBLE)]
+  parts = [_text_part(OTHER_AGENT_CONTEXT_PREAMBLE)]
   for part in event.content.parts:
     if part.thought:
       if include_thoughts and part.text is not None and part.text.strip():
-        content.parts.append(
-            types.Part(
-                text=f'[{event.author}] thought:\n{quote_untrusted(part.text)}'
+        parts.append(
+            _text_part(
+                f'[{event.author}] thought:\n{quote_untrusted(part.text)}'
             )
         )
       continue
     elif part.text is not None and part.text.strip():
-      content.parts.append(
-          types.Part(
-              text=f'[{event.author}] said:\n{quote_untrusted(part.text)}'
-          )
+      parts.append(
+          _text_part(f'[{event.author}] said:\n{quote_untrusted(part.text)}')
       )
     elif part.function_call:
       # Sort args by key so the rendered dict is deterministic across runs.
@@ -353,26 +359,22 @@ def _present_other_agent_message(
       # The tool name is model-chosen too, so it is elided but left unfenced:
       # it reads as part of the sentence and a fence there would obscure which
       # tool ran.
-      content.parts.append(
-          types.Part(
-              text=(
-                  f'[{event.author}] called tool'
-                  f' `{elide_quote_markers(str(part.function_call.name))}`'
-                  ' with parameters:\n'
-                  + quote_untrusted(str(args))
-              )
+      parts.append(
+          _text_part(
+              f'[{event.author}] called tool'
+              f' `{elide_quote_markers(str(part.function_call.name))}`'
+              ' with parameters:\n'
+              + quote_untrusted(str(args))
           )
       )
     elif part.function_response:
       # Otherwise, create a new text part.
-      content.parts.append(
-          types.Part(
-              text=(
-                  f'[{event.author}]'
-                  f' `{elide_quote_markers(str(part.function_response.name))}`'
-                  ' tool returned result:\n'
-                  + quote_untrusted(str(part.function_response.response))
-              )
+      parts.append(
+          _text_part(
+              f'[{event.author}]'
+              f' `{elide_quote_markers(str(part.function_response.name))}`'
+              ' tool returned result:\n'
+              + quote_untrusted(str(part.function_response.response))
           )
       )
     elif (
@@ -387,17 +389,19 @@ def _present_other_agent_message(
       # doing it to code and its output would drop the pairing the model reads
       # them by. They stay attacker-reachable, and the preamble frames the whole
       # message rather than each of them.
-      content.parts.append(_elide_relayed_part_markers(part))
+      parts.append(_elide_relayed_part_markers(part).model_copy())
     else:
       continue
 
   # Return None when only the preamble remains.
-  if len(content.parts) == 1:
+  if len(parts) == 1:
     return None
 
   return Event(
       timestamp=event.timestamp,
       author='user',
-      content=content,
+      content=_EMPTY_CONTENT.model_copy(
+          update={'role': 'user', 'parts': parts}
+      ),
       branch=event.branch,
   )
