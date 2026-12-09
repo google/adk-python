@@ -39,6 +39,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import AsyncIterator
+import contextlib
 import json
 import logging
 import os
@@ -272,28 +273,38 @@ async def _signal_process_tree(
     command = ["taskkill", "/PID", str(process.pid), "/T"]
     if force:
       command.append("/F")
+    terminator: asyncio.subprocess.Process | None = None
+    kill_directly = force
     try:
       terminator = await asyncio.create_subprocess_exec(
           *command,
           stdout=asyncio.subprocess.DEVNULL,
           stderr=asyncio.subprocess.DEVNULL,
       )
-      try:
-        await asyncio.wait_for(
-            terminator.wait(), timeout=_PROCESS_TERMINATOR_TIMEOUT_SECONDS
-        )
-      except asyncio.TimeoutError:
-        terminator.kill()
+      exit_code = await asyncio.wait_for(
+          terminator.wait(), timeout=_PROCESS_TERMINATOR_TIMEOUT_SECONDS
+      )
+      kill_directly = force and exit_code != 0
+    except asyncio.TimeoutError:
+      pass
+    except OSError:
+      logger.warning("Unable to run taskkill for process %d", process.pid)
+    except asyncio.CancelledError:
+      kill_directly = True
+      raise
+    finally:
+      if kill_directly and process.returncode is None:
+        with contextlib.suppress(ProcessLookupError):
+          process.kill()
+      if terminator is not None and terminator.returncode is None:
+        with contextlib.suppress(ProcessLookupError):
+          terminator.kill()
         try:
           await asyncio.wait_for(
               terminator.wait(), timeout=_PROCESS_TERMINATION_GRACE_SECONDS
           )
         except asyncio.TimeoutError:
           logger.warning("taskkill did not exit for process %d", process.pid)
-    except OSError:
-      logger.warning("Unable to run taskkill for process %d", process.pid)
-      if force and process.returncode is None:
-        process.kill()
     return
 
   kill_process_group = getattr(os, "killpg", None)
