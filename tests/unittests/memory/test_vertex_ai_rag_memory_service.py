@@ -531,6 +531,55 @@ def test_each_event_loop_gets_its_own_client(mocker):
   assert [c.rag.retrieve_contexts.await_count for c in clients] == [2, 2]
 
 
+def test_cached_client_closes_on_its_own_loop(mocker):
+  memory_service = VertexAiRagMemoryService(rag_corpus="corpus")
+  opened_on = []
+  closed_on = []
+
+  async def record_close():
+    await asyncio.sleep(0)
+    closed_on.append(asyncio.get_running_loop())
+
+  def build_client():
+    opened_on.append(asyncio.get_running_loop())
+    fake_client = _unlistable_client(mocker)
+    fake_client.rag.retrieve_contexts.return_value = SimpleNamespace(
+        contexts=SimpleNamespace(contexts=[])
+    )
+    fake_client.aclose.side_effect = record_close
+    return fake_client
+
+  async def search_twice():
+    for _ in range(2):
+      await memory_service.search_memory(
+          app_name="demo", user_id="alice", query="q"
+      )
+    assert asyncio.get_running_loop() not in closed_on
+
+  mocker.patch.object(
+      memory_service, "_build_api_client", side_effect=build_client
+  )
+  for loop_count in (1, 2):
+    asyncio.run(search_twice())
+    assert len(opened_on) == loop_count
+    assert closed_on == opened_on
+
+
+def test_get_api_client_override_keeps_ownership_of_client(mocker):
+  memory_service = VertexAiRagMemoryService(rag_corpus="corpus")
+  fake_client = _unlistable_client(mocker)
+  fake_client.rag.retrieve_contexts.return_value = SimpleNamespace(
+      contexts=SimpleNamespace(contexts=[])
+  )
+  mocker.patch.object(
+      memory_service, "_get_api_client", return_value=fake_client
+  )
+  asyncio.run(
+      memory_service.search_memory(app_name="demo", user_id="alice", query="q")
+  )
+  fake_client.aclose.assert_not_awaited()
+
+
 @pytest.mark.asyncio
 async def test_add_session_leaves_no_temp_file_when_corpus_missing(temp_dir):
   memory_service = VertexAiRagMemoryService(rag_corpus=None)

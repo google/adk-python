@@ -37,6 +37,8 @@ from typing_extensions import override
 
 from google import genai
 
+from ..utils._event_loop_cache import aclose_client
+from ..utils._event_loop_cache import per_loop_cached_property
 from ..utils._event_loop_cache import PerLoopCachedProperty
 from ..utils._gcp_metadata import _get_enterprise_setting
 from ..utils._gcp_metadata import get_gcp_client_defaults
@@ -108,6 +110,13 @@ class _ResourceExhaustedError(ClientError):
     # we put in the required details for the developer.
     base_message = super().__str__()
     return f'{_RESOURCE_EXHAUSTED_POSSIBLE_FIX_MESSAGE}\n\n{base_message}'
+
+
+async def _close_owned_genai_client(model: Gemini, client: Client) -> None:
+  """Closes the async surface of a built client, leaving injected ones alone."""
+  if client is model.client:
+    return
+  await aclose_client(getattr(client, 'aio', None))
 
 
 class Gemini(BaseLlm):
@@ -493,7 +502,7 @@ class Gemini(BaseLlm):
         output_schema_and_tools=gemini_output_schema_and_tools(self.model),
     )
 
-  @PerLoopCachedProperty
+  @per_loop_cached_property(on_close=_close_owned_genai_client)
   def api_client(self) -> Client:
     """Provides the api client.
 
@@ -589,7 +598,7 @@ class Gemini(BaseLlm):
       # use v1alpha for using API KEY from Google AI Studio
       return 'v1alpha'
 
-  @PerLoopCachedProperty
+  @per_loop_cached_property(on_close=_close_owned_genai_client)
   def _live_api_client(self) -> Client:
     if self.client:
       return self.client

@@ -43,7 +43,8 @@ from . import _malformed_function_calls
 from ..integrations.openai import _openai_common
 from ..utils import _json_utils
 from ..utils import streaming_utils
-from ..utils._event_loop_cache import PerLoopCachedProperty
+from ..utils._event_loop_cache import aclose_client
+from ..utils._event_loop_cache import per_loop_cached_property
 from ..utils._google_client_headers import merge_tracking_headers
 from ..utils._schema_utils import lowercase_schema_types
 from ..utils._schema_utils import schema_to_json_schema
@@ -96,6 +97,13 @@ def _httpx_timeout(timeout_seconds: float | None = None) -> httpx.Timeout:
       _REQUEST_TIMEOUT_SECONDS if timeout_seconds is None else timeout_seconds,
       connect=_CONNECT_TIMEOUT_SECONDS,
   )
+
+
+async def _close_owned_genai_client(model: ApigeeLlm, client: Client) -> None:
+  """Closes the async surface of a built client, leaving injected ones alone."""
+  if client is model.client:
+    return
+  await aclose_client(getattr(client, 'aio', None))
 
 
 class ApigeeLlm(Gemini):
@@ -295,7 +303,7 @@ class ApigeeLlm(Gemini):
           await self._adapt_computer_use_tool(llm_request)
     self._maybe_append_user_content(llm_request)
 
-  @PerLoopCachedProperty
+  @per_loop_cached_property(on_close=_close_owned_genai_client)
   def api_client(self) -> Client:
     """Provides the api client.
 

@@ -530,6 +530,59 @@ def test_get_api_client_builds_a_separate_client_per_event_loop():
   assert mock_client_constructor.call_count == 2
 
 
+def test_cached_client_closes_on_its_own_loop():
+  memory_service = mock_vertex_ai_memory_bank_service()
+  opened_on = []
+  closed_on = []
+
+  async def record_close():
+    await asyncio.sleep(0)
+    closed_on.append(asyncio.get_running_loop())
+
+  def build_client():
+    opened_on.append(asyncio.get_running_loop())
+    client = mock.AsyncMock()
+    client.aclose.side_effect = record_close
+    return client
+
+  async def add_twice():
+    await memory_service.add_events_to_memory(
+        app_name=MOCK_APP_NAME,
+        user_id=MOCK_USER_ID,
+        events=[MOCK_SESSION.events[0]],
+    )
+    await memory_service.add_events_to_memory(
+        app_name=MOCK_APP_NAME,
+        user_id=MOCK_USER_ID,
+        events=[MOCK_SESSION.events[0]],
+    )
+    assert asyncio.get_running_loop() not in closed_on
+
+  with mock.patch.object(
+      memory_service, '_build_api_client', side_effect=build_client
+  ):
+    for loop_count in (1, 2):
+      asyncio.run(add_twice())
+      assert len(opened_on) == loop_count
+      assert closed_on == opened_on
+
+
+def test_get_api_client_override_keeps_ownership_of_client():
+  memory_service = mock_vertex_ai_memory_bank_service()
+  client = mock.AsyncMock()
+  with mock.patch.object(
+      memory_service, '_get_api_client', return_value=client
+  ):
+    asyncio.run(
+        memory_service.add_events_to_memory(
+            app_name=MOCK_APP_NAME,
+            user_id=MOCK_USER_ID,
+            events=[MOCK_SESSION.events[0]],
+        )
+    )
+  client.aclose.assert_not_awaited()
+
+
 @pytest.mark.asyncio
 async def test_add_session_to_memory(mock_agentplatform_client):
   memory_service = mock_vertex_ai_memory_bank_service()

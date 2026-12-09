@@ -15,6 +15,7 @@
 import asyncio
 import concurrent.futures
 from functools import cached_property
+import gc
 import logging
 import sys
 from types import SimpleNamespace
@@ -593,6 +594,109 @@ def test_api_client_can_be_overridden_by_a_subclass():
   model = SubclassGemini(model="gemini-2.5-flash")
   assert model.api_client is model.api_client
   assert _in_new_event_loop(lambda: model.api_client) is model.api_client
+
+
+@pytest.mark.parametrize("attribute", ["api_client", "_live_api_client"])
+def test_cached_client_closes_on_its_own_loop_and_later_del_is_noop(attribute):
+  model = Gemini(model="gemini-2.5-flash")
+  opened_on = []
+  closed_on = []
+  loop_errors = []
+
+  class _FakeAsyncClient:
+
+    def __init__(self, owning_loop):
+      self._owning_loop = owning_loop
+      self.closed = False
+
+    async def aclose(self):
+      if self.closed:
+        return
+      await asyncio.sleep(0)
+      if asyncio.get_running_loop() is not self._owning_loop:
+        raise RuntimeError("Event loop is closed")
+      self.closed = True
+      closed_on.append(asyncio.get_running_loop())
+
+    def __del__(self):
+      # Mirror google-genai AsyncClient.__del__ scheduling aclose() on the
+      # running loop when GC collects a client during a later request.
+      try:
+        asyncio.get_running_loop().create_task(self.aclose())
+      except Exception:
+        pass
+
+  class _FakeClient:
+
+    def __init__(self, owning_loop):
+      self.vertexai = False
+      self.aio = _FakeAsyncClient(owning_loop)
+
+  def build_client(**_kwargs):
+    loop = asyncio.get_running_loop()
+    opened_on.append(loop)
+    return _FakeClient(loop)
+
+  retained = []
+  finished_loops = []
+  seen_client_ids = set()
+
+  async def read_twice_and_collect_previous():
+    loop = asyncio.get_running_loop()
+    finished_loops.append(loop)
+    loop.set_exception_handler(
+        lambda _loop, context: loop_errors.append(context)
+    )
+    # Drop the previous loop's client while this new loop is running so
+    # __del__ executes on the new loop, as happens during cache eviction.
+    retained.clear()
+    gc.collect()
+    await asyncio.sleep(0)
+
+    first = getattr(model, attribute)
+    second = getattr(model, attribute)
+    assert first is second
+    assert not first.aio.closed
+    seen_client_ids.add(id(first))
+    retained.append(first)
+
+  with mock.patch("google.genai.Client", side_effect=build_client):
+    for loop_count in (1, 2, 3):
+      asyncio.run(read_twice_and_collect_previous())
+      assert len(seen_client_ids) == loop_count
+      assert closed_on == opened_on
+      assert retained[0].aio.closed
+
+  assert loop_errors == []
+
+
+@pytest.mark.parametrize("attribute", ["api_client", "_live_api_client"])
+def test_injected_client_is_not_closed_on_loop_shutdown(attribute):
+  provided_client = Client(api_key="test-key")
+  model = Gemini(model="gemini-2.5-flash", client=provided_client)
+
+  with mock.patch.object(
+      provided_client.aio, "aclose", new_callable=AsyncMock
+  ) as mock_aclose:
+    returned = _in_new_event_loop(lambda: getattr(model, attribute))
+
+  assert returned is provided_client
+  mock_aclose.assert_not_awaited()
+
+
+def test_subclass_supplied_api_client_is_not_closed_on_loop_shutdown():
+  subclass_client = mock.MagicMock()
+  subclass_client.aio.aclose = AsyncMock()
+
+  class SubclassGemini(Gemini):
+
+    @cached_property
+    def api_client(self):
+      return subclass_client
+
+  model = SubclassGemini(model="gemini-2.5-flash")
+  assert _in_new_event_loop(lambda: model.api_client) is subclass_client
+  subclass_client.aio.aclose.assert_not_awaited()
 
 
 def test_client_version_header():
