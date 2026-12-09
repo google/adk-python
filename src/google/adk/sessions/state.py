@@ -122,10 +122,20 @@ class State:
     """Returns the value of the state dict for the given key."""
     if key in self._delta:
       value = self._delta[key]
+      from_delta = True
     else:
       value = self._value[key]
-    if isinstance(value, (dict, list)) and key not in self._snapshots:
-      self._take_snapshot(key, value)
+      from_delta = False
+    if isinstance(value, (dict, list)):
+      snapshot = self._snapshots.get(key)
+      if snapshot is not None and not from_delta and value is not snapshot[0]:
+        # The stored value was replaced since the read, for example by
+        # another context assigning the key or by a session reload
+        # refreshing it. Rebase the snapshot onto the replacement (or keep
+        # the pending write) instead of handing out an untracked container.
+        value = self._rebase_snapshot(key, value)
+      elif snapshot is None:
+        self._take_snapshot(key, value)
     return value
 
   def __setitem__(self, key: str, value: Any) -> None:
@@ -155,6 +165,41 @@ class State:
       return
     self._snapshots[key] = (value, snapshot)
 
+  def _rebase_snapshot(self, key: str, current: Any) -> Any:
+    """Rebases the snapshot for `key` onto a replacement value.
+
+    The stored value is no longer the container a read handed out, because
+    another context assigned the key or a session reload refreshed it. A
+    handed-out container mutated since its read keeps its pending write,
+    recorded in the delta; otherwise the snapshot moves onto the
+    replacement, so later mutations of it are tracked against the
+    refreshed value. A pending write with no JSON form equal to it cannot
+    be persisted, so it is left alone like any other unrecordable nested
+    write and the replacement wins.
+
+    Args:
+      key: The state key whose snapshot is rebased.
+      current: The replacement value now stored for the key.
+
+    Returns:
+      The container later reads and mutations should use.
+    """
+    handed_out, snapshot = self._snapshots[key]
+    try:
+      pending = bool(handed_out != snapshot)
+    except Exception:  # pylint: disable=broad-exception-caught
+      pending = True
+    if pending and _equals_its_json_form(handed_out):
+      self._delta[key] = handed_out
+      self._recorded_nested_keys.add(key)
+      return handed_out
+    if pending:
+      del self._snapshots[key]
+      self._recorded_nested_keys.discard(key)
+      return current
+    self._take_snapshot(key, current)
+    return current
+
   def _record_nested_writes(self) -> None:
     """Records each dict or list handed out by a read that has since changed.
 
@@ -174,11 +219,19 @@ class State:
         del self._snapshots[key]
         self._recorded_nested_keys.discard(key)
         continue
-      # Another context may have assigned the key since the read, and its
-      # value wins; only the container this state handed out is tracked.
+      # The stored value is no longer the container this state handed out.
+      # A replacement in the delta is another writer's value: this state
+      # stops counting the key as its own. A replacement in the stored
+      # value (another context assigned the key, or a session reload
+      # refreshed it) rebases the snapshot: a mutated handed-out container
+      # keeps its pending write, otherwise later mutations of the
+      # replacement are tracked.
       if current is not handed_out:
-        del self._snapshots[key]
-        self._recorded_nested_keys.discard(key)
+        if key in self._delta:
+          del self._snapshots[key]
+          self._recorded_nested_keys.discard(key)
+          continue
+        self._rebase_snapshot(key, current)
         continue
       try:
         changed = bool(current != snapshot)
