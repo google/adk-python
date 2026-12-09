@@ -22,8 +22,6 @@ from google.genai import types
 from langchain_core.tools import BaseTool as LangchainBaseTool
 from langchain_core.tools import Tool
 from langchain_core.tools.structured import StructuredTool
-from pydantic import ValidationError
-from pydantic.v1 import ValidationError as ValidationErrorV1
 from typing_extensions import override
 
 from ...tools import _automatic_function_calling_util
@@ -32,33 +30,13 @@ from ...tools.tool_configs import BaseToolConfig
 from ...tools.tool_configs import ToolArgsConfig
 from ...tools.tool_context import ToolContext
 
-_MISSING_ARG_ERROR_TYPES = frozenset(('missing', 'value_error.missing'))
 
-
-def _missing_mandatory_arg_names(
-    error: ValidationError | ValidationErrorV1,
-) -> list[str]:
-  """Names of required arguments a LangChain schema rejected as missing."""
-  missing: list[str] = []
-  for detail in error.errors():
-    if detail.get('type') not in _MISSING_ARG_ERROR_TYPES:
-      continue
-    loc = detail.get('loc') or ()
-    if not loc:
-      continue
-    missing.append(str(loc[-1]))
-  return missing
-
-
-def _mandatory_args_error_dict(
-    tool_name: str, missing_args: list[str]
-) -> dict[str, str]:
-  """The retryable error dict FunctionTool returns for omitted arguments."""
-  missing = '\n'.join(missing_args)
-  error_str = f"""Invoking `{tool_name}()` failed as the following mandatory input parameters are not present:
-{missing}
-You could retry calling this tool, but it is IMPORTANT for you to provide all the mandatory parameters."""
-  return {'error': error_str}
+def _schema_field_is_required(field: Any) -> bool:
+  """True when a Pydantic v2 or v1 schema field has no default."""
+  is_required = getattr(field, 'is_required', None)
+  if callable(is_required):
+    return bool(is_required())
+  return bool(getattr(field, 'required', False))
 
 
 class LangchainTool(FunctionTool):
@@ -150,70 +128,63 @@ class LangchainTool(FunctionTool):
     # else: keep default from FunctionTool
 
   @override
+  def _get_mandatory_args(self) -> list[str]:
+    """Required names from the LangChain schema, when the tool has one.
+
+    FunctionTool reads the wrapped callable. A schema default is optional to
+    the model even when that callable has no Python default, so the mandatory
+    check has to follow the schema or it rejects a call LangChain would fill in.
+    """
+    if isinstance(self._langchain_tool, LangchainBaseTool):
+      schema = getattr(self._langchain_tool, 'args_schema', None)
+      fields = getattr(schema, 'model_fields', None) or getattr(
+          schema, '__fields__', None
+      )
+      if fields:
+        return [
+            name
+            for name, field in fields.items()
+            if _schema_field_is_required(field)
+            and name not in self._ignore_params
+        ]
+    return super()._get_mandatory_args()
+
+  @override
+  async def _invoke_callable(
+      self, target: Callable[..., Any], args_to_call: dict[str, Any]
+  ) -> Any:
+    """Run a BaseTool through ainvoke so LangChain's contract applies.
+
+    Calling func or _run skips response_format, handle_tool_error, and schema
+    defaults. run_async still does validation, the mandatory-argument check,
+    and confirmation before this runs. An async func stored with coroutine
+    left unset comes back as a coroutine and is awaited here.
+    """
+    if target is self.func and isinstance(
+        self._langchain_tool, LangchainBaseTool
+    ):
+      invoke_args = {
+          key: value
+          for key, value in args_to_call.items()
+          if key not in self._ignore_params
+      }
+      result = await self._langchain_tool.ainvoke(invoke_args)
+      if inspect.iscoroutine(result):
+        result = await result
+      return result
+    return await super()._invoke_callable(target, args_to_call)
+
+  @override
   async def run_async(
       self, *, args: dict[str, Any], tool_context: ToolContext
   ) -> Any:
-    tool = self._langchain_tool
-    if isinstance(tool, LangchainBaseTool):
-      # ainvoke is where LangChain applies response_format, handle_tool_error
-      # and args_schema defaults. Calling func or _run skips that contract.
-      result = await self._ainvoke_base_tool(tool, args, tool_context)
-    else:
-      result = await super().run_async(args=args, tool_context=tool_context)
+    result = await super().run_async(args=args, tool_context=tool_context)
     # An error result means the tool never ran (e.g. missing mandatory args);
     # it has to stay summarizable so the model sees it and can retry.
     if self._return_direct and not (
         isinstance(result, dict) and result.get('error')
     ):
       tool_context.actions.skip_summarization = True
-    return result
-
-  async def _ainvoke_base_tool(
-      self,
-      tool: LangchainBaseTool,
-      args: dict[str, Any],
-      tool_context: ToolContext,
-  ) -> Any:
-    """Run one BaseTool, keeping FunctionTool's pre-call guards.
-
-    ainvoke raises ValidationError when a required argument is missing.
-    That stays the retryable error dict, rather than failing the run. An
-    async function stored on ``func`` with ``coroutine`` left unset is
-    invoked synchronously and comes back as a coroutine object.
-    """
-    require_confirmation = await self.check_require_confirmation(
-        args, tool_context
-    )
-    if require_confirmation:
-      if not tool_context.tool_confirmation:
-        tool_context.request_confirmation(
-            hint=(
-                f'Please approve or reject the tool call {self.name}() by'
-                ' responding with a FunctionResponse with an expected'
-                ' ToolConfirmation payload.'
-            ),
-        )
-        tool_context.actions.skip_summarization = True
-        return {
-            'error': (
-                'This tool call requires confirmation, please approve or'
-                ' reject.'
-            )
-        }
-      if not tool_context.tool_confirmation.confirmed:
-        return {'error': 'This tool call is rejected.'}
-
-    try:
-      result = await tool.ainvoke(args)
-    except (ValidationError, ValidationErrorV1) as exc:
-      missing = _missing_mandatory_arg_names(exc)
-      if not missing:
-        raise
-      return _mandatory_args_error_dict(self.name, missing)
-    # StructuredTool.ainvoke calls func directly when coroutine is unset, so
-    # an async func is returned rather than awaited.
-    if inspect.iscoroutine(result):
-      result = await result
     return result
 
   @override

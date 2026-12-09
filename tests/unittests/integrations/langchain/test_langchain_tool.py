@@ -297,6 +297,9 @@ async def test_args_schema_default_is_applied_when_omitted():
       args_schema=SearchInput,
   )
   langchain_tool = LangchainTool(tool=search_tool)
+  declaration = langchain_tool._get_declaration()
+
+  assert declaration.parameters.required == ["query"]
 
   result = await langchain_tool.run_async(
       args={"query": "adk"}, tool_context=MagicMock()
