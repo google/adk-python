@@ -369,6 +369,47 @@ async def test_inject_session_state_jinja2_conditional():
 
 
 @pytest.mark.asyncio
+async def test_inject_session_state_jinja2_conditional_on_missing_variable():
+  """The documented `{% if %}` example renders nothing when the key is absent."""
+  instruction_template = "{% if user_name %}Hello {{ user_name }}!{% endif %}"
+  invocation_context = await _create_test_readonly_context()
+
+  populated_instruction = await instructions_utils.inject_session_state(
+      instruction_template, invocation_context, use_jinja2=True
+  )
+  assert populated_instruction == ""
+
+
+@pytest.mark.asyncio
+async def test_inject_session_state_jinja2_conditional_on_missing_state_key():
+  instruction_template = (
+      "{% if state['user:name'] %}Hi {{ state['user:name'] }}{% else %}Hi"
+      " there{% endif %}"
+  )
+  invocation_context = await _create_test_readonly_context()
+
+  populated_instruction = await instructions_utils.inject_session_state(
+      instruction_template, invocation_context, use_jinja2=True
+  )
+  assert populated_instruction == "Hi there"
+
+
+@pytest.mark.asyncio
+async def test_inject_session_state_jinja2_missing_variable_still_raises_when_rendered():
+  """Only truth tests are lenient; printing a missing variable still fails."""
+  from jinja2.exceptions import UndefinedError
+
+  invocation_context = await _create_test_readonly_context()
+
+  with pytest.raises(UndefinedError):
+    await instructions_utils.inject_session_state(
+        "{% if not user_name %}{{ user_name }}{% endif %}",
+        invocation_context,
+        use_jinja2=True,
+    )
+
+
+@pytest.mark.asyncio
 async def test_inject_session_state_jinja2_for_loop():
   instruction_template = "{% for item in items %}{{ item }} {% endfor %}"
   invocation_context = await _create_test_readonly_context(
