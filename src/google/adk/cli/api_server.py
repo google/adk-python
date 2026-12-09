@@ -131,6 +131,10 @@ logger = logging.getLogger("google_adk." + __name__)
 
 _REGEX_PREFIX = "regex:"
 
+# How long `/ready` waits for the session service before answering 503. Kept
+# at the default Kubernetes probe timeout, so a slow store cannot stall a probe.
+_READY_CHECK_TIMEOUT_SECONDS = 1.0
+
 # Pre-built avatar used for VIDEO live sessions when no avatar config is set.
 # The Live API rejects VIDEO output without an avatar config.
 _DEFAULT_AVATAR_NAME = "Kai"
@@ -1155,6 +1159,9 @@ class ApiServer:
     self._live_session_runs: dict[
         tuple[str, str, str], list[_LiveSessionRun]
     ] = {}
+    # True between the end of app startup and the start of shutdown; `/ready`
+    # answers 503 outside that window.
+    self._serving = False
 
   def _live_session_key(
       self, app_name: str, user_id: str, session_id: str
@@ -1500,10 +1507,13 @@ class ApiServer:
       try:
         if lifespan:
           async with lifespan(app) as lifespan_context:
+            self._serving = True
             yield lifespan_context
         else:
+          self._serving = True
           yield None
       finally:
+        self._serving = False
         if observer is not None and tear_down_observer is not None:
           tear_down_observer(observer, self)
         # Create tasks for all runner closures to run concurrently
@@ -1602,7 +1612,7 @@ class ApiServer:
         default_app_name=self.default_app_name,
     )
 
-    # Register production endpoints (23 total)
+    # Register production endpoints (24 total)
     self._register_production_endpoints(
         app,
         trace_dict,
@@ -1710,7 +1720,37 @@ class ApiServer:
 
     @app.get("/health")
     async def health() -> dict[str, str]:
+      """Liveness: answers while the process serves HTTP."""
       return {"status": "ok"}
+
+    @app.get("/ready")
+    async def ready() -> JSONResponse:
+      """Readiness: startup has finished and the session service answers.
+
+      Answers 503 before startup ends, once shutdown begins, and when the
+      session service fails or does not answer within
+      `_READY_CHECK_TIMEOUT_SECONDS`. Runs no model, agent or session.
+      """
+      if not self._serving:
+        return JSONResponse(
+            status_code=503,
+            content={"status": "unavailable", "reason": "not_serving"},
+        )
+      try:
+        await asyncio.wait_for(
+            self.session_service.check_ready(),
+            timeout=_READY_CHECK_TIMEOUT_SECONDS,
+        )
+      except Exception as e:  # pylint: disable=broad-exception-caught
+        logger.warning("Readiness check failed: session service: %r", e)
+        return JSONResponse(
+            status_code=503,
+            content={
+                "status": "unavailable",
+                "reason": "session_service_unavailable",
+            },
+        )
+      return JSONResponse(content={"status": "ok"})
 
     @app.get("/version")
     async def version() -> dict[str, str]:
