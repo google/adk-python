@@ -117,6 +117,17 @@ def _validate_client_location(api_client: Client) -> None:
     )
 
 
+def _environment_log_summary(
+    environment: CreateAgentInteractionEnvironmentParam | None,
+) -> str | None:
+  """Returns a safe-to-log identifier or type for an environment config."""
+  if environment is None or isinstance(environment, str):
+    return environment
+  return (
+      environment.get('environment_id') or environment.get('type') or '<config>'
+  )
+
+
 class ManagedAgent(BaseAgent):
   """An agent backed by the Managed Agents API (interactions.create).
 
@@ -451,7 +462,7 @@ class ManagedAgent(BaseAgent):
         self.agent_id,
         True,
         prev_interaction_id,
-        environment,
+        _environment_log_summary(environment),
     )
     logger.debug(
         build_interactions_request_log(

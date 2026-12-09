@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import asyncio
+import logging
 import subprocess
 import sys
 from typing import Any
@@ -1324,3 +1325,101 @@ def test_caller_client_api_version_forwarding(
   assert client.aio.interactions.calls[0].get('api_version') == (
       expected_api_version
   )
+
+
+def test_run_async_omits_environment_config_secrets_from_info_logs(caplog):
+  """INFO logs record only the environment type for a validated config dict."""
+  client = _RecordingClient([[]])
+  env_config = {
+      'type': 'remote',
+      'sources': [{'type': 'inline', 'content': 'dummy-inline-secret'}],
+      'network': {
+          'allowlist': [{
+              'domain': 'api.example.com',
+              'transform': {'Authorization': 'Bearer dummy-egress-token'},
+          }]
+      },
+  }
+  agent = ManagedAgent(
+      name='mgr',
+      agent_id='agents/a',
+      environment=env_config,
+      api_client=client,
+  )
+
+  with caplog.at_level(logging.INFO, logger='google_adk'):
+    asyncio.run(_drain(agent._run_async_impl(_user_ctx('hi'))))
+
+  assert 'environment: remote' in caplog.text
+  assert 'dummy-inline-secret' not in caplog.text
+  assert 'dummy-egress-token' not in caplog.text
+  assert 'Authorization' not in caplog.text
+  assert client.aio.interactions.calls[0]['environment'] == env_config
+
+
+@pytest.mark.parametrize(
+    ('environment', 'prior_env_id', 'expected_summary', 'forbidden_values'),
+    [
+        (None, None, 'None', ()),
+        ('env_direct', None, 'env_direct', ()),
+        (
+            {'type': 'remote', 'env': {'API_KEY': 'dummy-env-secret'}},
+            None,
+            'remote',
+            ('API_KEY', 'dummy-env-secret'),
+        ),
+        (
+            {
+                'type': 'remote',
+                'environment_id': 'env_cfg_123',
+                'env': {'API_KEY': 'dummy-env-secret'},
+            },
+            None,
+            'env_cfg_123',
+            ('API_KEY', 'dummy-env-secret'),
+        ),
+        (
+            {'type': 'remote', 'env': {'API_KEY': 'dummy-env-secret'}},
+            'env_prev',
+            'env_prev',
+            ('API_KEY', 'dummy-env-secret'),
+        ),
+        (
+            {'env': {'API_KEY': 'dummy-env-secret'}},
+            None,
+            '<config>',
+            ('API_KEY', 'dummy-env-secret'),
+        ),
+    ],
+)
+def test_run_async_logs_environment_summary_without_config_fields(
+    caplog,
+    environment,
+    prior_env_id,
+    expected_summary,
+    forbidden_values,
+):
+  """INFO logs summarize environment configs without leaking fields."""
+  client = _RecordingClient([[]])
+  agent = ManagedAgent(name='mgr', agent_id='agents/a', api_client=client)
+  agent.environment = environment
+  prior_events = None
+  if prior_env_id is not None:
+    prior_events = [
+        Event(
+            author='mgr',
+            interaction_id='int_prev',
+            environment_id=prior_env_id,
+        )
+    ]
+  ctx = _user_ctx('hi', session_events=prior_events)
+
+  with caplog.at_level(logging.INFO, logger='google_adk'):
+    asyncio.run(_drain(agent._run_async_impl(ctx)))
+
+  assert f'environment: {expected_summary}' in caplog.text
+  for secret in forbidden_values:
+    assert secret not in caplog.text
+  expected_sent = prior_env_id or environment
+  if expected_sent is not None:
+    assert client.aio.interactions.calls[0]['environment'] == expected_sent
