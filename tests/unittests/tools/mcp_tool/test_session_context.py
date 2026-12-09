@@ -851,7 +851,7 @@ class TestSessionContext:
       assert session_task.cancelled()
 
   @pytest.mark.asyncio
-  async def test_close_handles_exception_during_cleanup(self):
+  async def test_close_handles_exception_during_cleanup(self, caplog):
     """Test that close() handles exceptions during cleanup gracefully."""
     mock_client = MockClient()
     session_context = SessionContext(
@@ -873,11 +873,13 @@ class TestSessionContext:
 
       await session_context.start()
 
-      # Close should handle the exception gracefully
-      await session_context.close()
+      # Close should handle the exception gracefully and log a warning
+      with caplog.at_level(logging.WARNING):
+        await session_context.close()
 
       # Should not raise exception
       assert session_context._close_event.is_set()
+      assert 'Failed to close MCP session: Cleanup failed' in caplog.text
 
   @pytest.mark.asyncio
   async def test_passes_elicitation_callback_to_client_session(self):
