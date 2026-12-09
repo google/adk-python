@@ -40,6 +40,7 @@ try:
   from sqlalchemy import inspect
   from sqlalchemy import MetaData
   from sqlalchemy import select
+  from sqlalchemy import text
   from sqlalchemy.engine import Connection
   from sqlalchemy.engine import make_url
   from sqlalchemy.exc import ArgumentError
@@ -1101,6 +1102,12 @@ class DatabaseSessionService(BaseSessionService):
 
     # Also update the in-memory session
     return self._commit_event_to_session(session, event)
+
+  @override
+  async def check_ready(self) -> None:
+    """Runs `SELECT 1` on the database, raising if it cannot be reached."""
+    async with self.db_engine.connect() as conn:
+      await conn.execute(text("SELECT 1"))
 
   async def close(self) -> None:
     """Disposes the SQLAlchemy engine and closes pooled connections."""
