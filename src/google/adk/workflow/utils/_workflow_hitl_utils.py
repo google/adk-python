@@ -23,8 +23,6 @@ from typing import TYPE_CHECKING
 
 from google.genai import types
 
-from ...auth._auth_resume import find_requested_auth_configs
-from ...auth._auth_resume import store_auth_response
 from ...auth.auth_credential import AuthCredential
 from ...auth.auth_credential import AuthCredentialTypes as _AuthCredentialTypes
 from ...auth.auth_credential import OAuth2Auth
@@ -264,6 +262,8 @@ def find_workflow_auth_request_config(
     The matching ``AuthToolArguments``, or ``None`` if no matching request was
     found.
   """
+  from ...auth._auth_resume import find_requested_auth_configs
+
   if interrupt_id.startswith(_AUTH_INTERRUPT_PREFIX):
     expected_node_path = interrupt_id.removeprefix(_AUTH_INTERRUPT_PREFIX)
     candidate_events = [
@@ -319,6 +319,8 @@ async def process_auth_resume(
     WorkflowDataError: If the response is malformed or does not carry back the
       OAuth state that was generated for this auth request.
   """
+  from ...auth._auth_resume import store_auth_response
+
   live_events = get_active_events(list(events))
   requested_args = find_workflow_auth_request_config(live_events, interrupt_id)
   expected_oauth_state: str | None = None
