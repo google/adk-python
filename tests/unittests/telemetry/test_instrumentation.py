@@ -3228,7 +3228,8 @@ async def test_record_agent_invocation_marks_cancelled_span_as_error(
       await task
 
   spans = [
-      s for s in telemetry._span_exporter.get_finished_spans()
+      s
+      for s in telemetry._span_exporter.get_finished_spans()
       if s.name == f"invoke_agent {agent.name}"
   ]
   assert len(spans) == 1
@@ -3238,6 +3239,61 @@ async def test_record_agent_invocation_marks_cancelled_span_as_error(
 
   mock_record.assert_called_once()
   assert isinstance(mock_record.call_args[0][2], asyncio.CancelledError)
+
+
+@pytest.mark.asyncio
+async def test_invoke_workflow_marks_cancelled_span_as_error(
+    telemetry: _Telemetry,
+):
+  """Cancelling a workflow marks its span and duration metric as errors."""
+  started = asyncio.Event()
+
+  async def run_cancelled_workflow() -> None:
+    with node_tracing._use_invoke_workflow_span(
+        "my_workflow", "conversation-1"
+    ):
+      started.set()
+      await asyncio.sleep(10)
+
+  task = asyncio.create_task(run_cancelled_workflow())
+  await started.wait()
+  task.cancel()
+  with pytest.raises(asyncio.CancelledError):
+    await task
+
+  span = next(
+      s for s in telemetry.spans() if s.name == "invoke_workflow my_workflow"
+  )
+  assert span.status.status_code == trace.StatusCode.ERROR
+  assert span.attributes["error.type"] == "CancelledError"
+  attributes = telemetry.points("gen_ai.invoke_workflow.duration")[0][0]
+  assert attributes["error.type"] == "CancelledError"
+
+
+@pytest.mark.asyncio
+async def test_generate_content_marks_cancelled_span_as_error(
+    telemetry: _Telemetry,
+):
+  """Cancelling an inference marks generate_content as an error too."""
+  started = asyncio.Event()
+  request = LlmRequest(model="test-model")
+
+  async def run_cancelled_inference() -> None:
+    with tracing._start_inference_span(request):
+      started.set()
+      await asyncio.sleep(10)
+
+  task = asyncio.create_task(run_cancelled_inference())
+  await started.wait()
+  task.cancel()
+  with pytest.raises(asyncio.CancelledError):
+    await task
+
+  span = next(
+      s for s in telemetry.spans() if s.name == "generate_content test-model"
+  )
+  assert span.status.status_code == trace.StatusCode.ERROR
+  assert span.attributes["error.type"] == "CancelledError"
 
 
 @pytest.mark.asyncio
@@ -3256,7 +3312,8 @@ async def test_record_agent_invocation_does_not_mark_generator_exit_as_error(
         raise GeneratorExit()
 
   spans = [
-      s for s in telemetry._span_exporter.get_finished_spans()
+      s
+      for s in telemetry._span_exporter.get_finished_spans()
       if s.name == f"invoke_agent {agent.name}"
   ]
   assert len(spans) == 1

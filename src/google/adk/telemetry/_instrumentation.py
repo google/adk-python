@@ -93,11 +93,11 @@ def _recording_span(span: trace.Span) -> Iterator[trace.Span]:
   `start_as_current_span` would, but leaves the ambient context alone: the
   span travels by value instead, so it can cross a `yield` safely.
 
-  Catches `(Exception, asyncio.CancelledError)` rather than `BaseException`,
-  for the reason upstream `use_span` does: what directly subclasses
-  `BaseException` (aside from `asyncio.CancelledError`) is not an error the
-  operation made. `GeneratorExit` in particular only says the consumer stopped
-  reading, which is routine for the generators these spans wrap.
+  Records ordinary exceptions and `asyncio.CancelledError` as span errors.
+  Cancellation is a failed invocation worth recording even though it derives
+  from `BaseException`. Other `BaseException` subclasses are left alone:
+  `GeneratorExit`, for example, only says a consumer stopped reading, which is
+  routine for the generators these spans wrap.
   """
   try:
     yield span
