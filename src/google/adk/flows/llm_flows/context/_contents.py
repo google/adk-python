@@ -27,7 +27,7 @@ from typing_extensions import override
 from ....agents.invocation_context import InvocationContext
 from ....events._branch_path import _BranchPath
 from ....events._node_path_builder import NodePathBuilder
-from ....events._rewind_events import _apply_rewinds
+from ....events._rewind_events import get_active_events
 from ....events.event import Event
 from ....models.base_llm import BaseLlm
 from ....models.llm_request import LlmRequest
@@ -508,7 +508,7 @@ def _get_contents(
   # applies, keeping the two consistent (see google.adk.events._rewind_events).
   rewind_filtered_events = _filter_single_turn_node_events(
       current_branch,
-      _apply_rewinds(events),
+      get_active_events(events),
       is_single_turn=is_single_turn,
       node_path=node_path,
       allow_ancestor_node_paths=True,

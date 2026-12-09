@@ -28,6 +28,7 @@ import logging
 from typing import Any
 from typing import TYPE_CHECKING
 
+from ..events import _rewind_events
 from ..events._branch_path import _BranchPath
 from ..events._node_path_builder import NodePathBuilder
 from ..telemetry import node_tracing
@@ -346,8 +347,6 @@ class NodeRunner:
     )
 
     if ic.session and ic.session.events:
-      from ..events._rewind_events import _apply_rewinds
-
       node_path = ctx.node_path
       node_path_builder = NodePathBuilder.from_string(node_path)
 
@@ -368,7 +367,7 @@ class NodeRunner:
         # Nothing has indexed the session, so scan it here. Rewinds only drop
         # events, so no raw match means no live match either.
         live_events = (
-            _apply_rewinds(ic.session.events)
+            _rewind_events.get_active_events(ic.session.events)
             if self._prior_interrupt_ids or _has_node_event(ic.session.events)
             else []
         )

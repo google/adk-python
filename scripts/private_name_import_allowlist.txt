@@ -57,7 +57,6 @@ src/google/adk/a2a/experimental.py: google.adk.utils.feature_decorator._make_fea
 src/google/adk/a2a/utils/agent_to_a2a.py: google.adk.a2a.utils._bounded_task_store._BoundedTaskStore
 src/google/adk/agents/_agent_router.py: google.adk.events._abort_events._is_abort_event
 src/google/adk/agents/_agent_router.py: google.adk.events._branch_path._BranchPath
-src/google/adk/agents/_agent_router.py: google.adk.events._rewind_events._apply_rewinds
 src/google/adk/agents/_agent_router.py: google.adk.flows.llm_flows.extensions._agent_transfer._get_transfer_targets
 src/google/adk/agents/_agent_router.py: google.adk.flows.llm_flows.tools._functions._collect_function_call_ids
 src/google/adk/agents/_managed_agent.py: google.adk.flows.llm_flows.context._interactions._find_previous_interaction_state
@@ -78,7 +77,6 @@ src/google/adk/agents/llm_agent.py: google.adk.tools.agent_tool._SingleTurnAgent
 src/google/adk/agents/llm_agent.py: google.adk.tools.agent_tool._TaskAgentTool
 src/google/adk/agents/llm_agent.py: google.adk.utils._callback_pipeline._normalize_callbacks
 src/google/adk/agents/parallel_agent.py: google.adk.events._branch_path._BranchPath
-src/google/adk/apps/compaction.py: google.adk.events._rewind_events._apply_rewinds
 src/google/adk/apps/compaction.py: google.adk.flows.llm_flows.context._compaction._process_compaction_events
 src/google/adk/apps/compaction.py: google.adk.telemetry.tracing._build_compaction_attributes
 src/google/adk/apps/compaction.py: google.adk.telemetry.tracing._build_compaction_result_attributes
@@ -220,7 +218,6 @@ src/google/adk/flows/llm_flows/context/_compaction.py: google.adk.apps.compactio
 src/google/adk/flows/llm_flows/context/_compaction.py: google.adk.apps.compaction._has_token_threshold_config
 src/google/adk/flows/llm_flows/context/_compaction.py: google.adk.apps.compaction._run_compaction_for_token_threshold_config
 src/google/adk/flows/llm_flows/context/_contents.py: google.adk.events._branch_path._BranchPath
-src/google/adk/flows/llm_flows/context/_contents.py: google.adk.events._rewind_events._apply_rewinds
 src/google/adk/flows/llm_flows/context/_contents.py: google.adk.flows.llm_flows.context._compaction._process_compaction_events
 src/google/adk/flows/llm_flows/context/_contents.py: google.adk.flows.llm_flows.context._compaction._recover_compacted_function_calls
 src/google/adk/flows/llm_flows/context/_contents.py: google.adk.flows.llm_flows.context._fencing._is_other_agent_reply
@@ -321,7 +318,6 @@ src/google/adk/integrations/agent_identity/gcp_auth_provider.py: google.adk.inte
 src/google/adk/integrations/agent_identity/gcp_auth_provider.py: google.adk.integrations.agent_identity._iam_connector_credentials_provider._IamConnectorCredentialsProvider
 src/google/adk/integrations/bigquery/client.py: google.adk.utils._telemetry_context._surface_user_agent
 src/google/adk/integrations/eventarc/_client.py: google.adk.utils._event_loop_cache._PerLoopCache
-src/google/adk/integrations/firestore/firestore_memory_service.py: google.adk.events._rewind_events._apply_rewinds
 src/google/adk/integrations/fsspec/_fsspec_artifact_service.py: google.adk.integrations.fsspec._backends._ADK_DISPLAY_NAME_METADATA_KEY
 src/google/adk/integrations/fsspec/_fsspec_artifact_service.py: google.adk.integrations.fsspec._backends._ADK_FILE_MIME_TYPE_METADATA_KEY
 src/google/adk/integrations/fsspec/_fsspec_artifact_service.py: google.adk.integrations.fsspec._backends._ADK_FILE_URI_METADATA_KEY
@@ -338,11 +334,7 @@ src/google/adk/live/_cascade_live_connection.py: google.adk.utils.content_utils.
 src/google/adk/live/_live_llm_flow.py: google.adk.live._flow_utils._ReconnectMode
 src/google/adk/live/_live_llm_flow.py: google.adk.live._flow_utils._ReconnectSentinel
 src/google/adk/live/_runner_utils.py: google.adk.utils._runner_utils._notify_run_error
-src/google/adk/memory/_sqlite_memory_service.py: google.adk.events._rewind_events._apply_rewinds
-src/google/adk/memory/in_memory_memory_service.py: google.adk.events._rewind_events._apply_rewinds
-src/google/adk/memory/vertex_ai_memory_bank_service.py: google.adk.events._rewind_events._apply_rewinds
 src/google/adk/memory/vertex_ai_memory_bank_service.py: google.adk.flows.llm_flows.context._contents._is_auth_event
-src/google/adk/memory/vertex_ai_rag_memory_service.py: google.adk.events._rewind_events._apply_rewinds
 src/google/adk/models/anthropic_llm.py: google.adk.models.llm_request._is_transient_user_content
 src/google/adk/models/apigee_llm.py: google.adk.models.google_llm._GEMINI_API_VERSION
 src/google/adk/models/base_llm.py: google.adk.models.llm_request._last_non_transient_content
@@ -400,7 +392,6 @@ src/google/adk/runners.py: google.adk.apps.compaction._run_compaction_for_slidin
 src/google/adk/runners.py: google.adk.events._abort_events._build_abort_events
 src/google/adk/runners.py: google.adk.events._abort_events._is_abort_event
 src/google/adk/runners.py: google.adk.events._isolation_scope._find_finished_scope_runs
-src/google/adk/runners.py: google.adk.events._rewind_events._apply_rewinds
 src/google/adk/runners.py: google.adk.utils._runner_utils._CALLER_CLOSED_EARLY_MSG
 src/google/adk/runners.py: google.adk.utils._runner_utils._run_invocation_lifecycle
 src/google/adk/runners.py: google.adk.workflow._base_node._walk_static_nodes
@@ -469,7 +460,6 @@ src/google/adk/tools/mcp_tool/mcp_toolset.py: google.adk.tools.mcp_tool.mcp_sess
 src/google/adk/tools/mcp_tool/mcp_toolset.py: google.adk.tools.mcp_tool.mcp_session_manager._is_session_terminated_error
 src/google/adk/tools/mcp_tool/mcp_toolset.py: google.adk.tools.mcp_tool.mcp_tool._dump_mcp_model
 src/google/adk/tools/mcp_tool/mcp_toolset.py: google.adk.tools.mcp_tool.mcp_tool._merge_auth_and_provider_headers
-src/google/adk/tools/model_consult/_context.py: google.adk.events._rewind_events._apply_rewinds
 src/google/adk/tools/model_consult/_force_escalation_plugin.py: google.adk.tools.model_consult._model_consult_tool._SESSION_USES_STATE_KEY_TEMPLATE
 src/google/adk/tools/openapi_tool/common/common.py: google.adk.tools._gemini_schema_util._to_snake_case
 src/google/adk/tools/openapi_tool/openapi_spec_parser/openapi_spec_parser.py: google.adk.tools._gemini_schema_util._to_snake_case
@@ -514,10 +504,8 @@ src/google/adk/workflow/_dynamic_node_scheduler.py: google.adk.workflow.utils._r
 src/google/adk/workflow/_function_node.py: google.adk.tools._function_tool_declarations._build_parameters_json_schema
 src/google/adk/workflow/_function_node.py: google.adk.tools._function_tool_declarations._build_response_json_schema
 src/google/adk/workflow/_function_node.py: google.adk.utils._schema_utils._unwrap_content_payload
-src/google/adk/workflow/_llm_agent_wrapper.py: google.adk.events._rewind_events._apply_rewinds
 src/google/adk/workflow/_llm_agent_wrapper.py: google.adk.tools.agent_tool._TaskAgentTool
 src/google/adk/workflow/_node_runner.py: google.adk.events._branch_path._BranchPath
-src/google/adk/workflow/_node_runner.py: google.adk.events._rewind_events._apply_rewinds
 src/google/adk/workflow/_node_runner.py: google.adk.sessions.state._validate_state_entry
 src/google/adk/workflow/_node_runner.py: google.adk.workflow.utils._rehydration_utils._reconstruct_node_states
 src/google/adk/workflow/_node_runner.py: google.adk.workflow.utils._retry_utils._delegates_item_retry
@@ -538,7 +526,6 @@ src/google/adk/workflow/utils/_rehydration_utils.py: google.adk.workflow._functi
 src/google/adk/workflow/utils/_replay_interceptor.py: google.adk.workflow.utils._rehydration_utils._ChildScanState
 src/google/adk/workflow/utils/_replay_interceptor.py: google.adk.workflow.utils._rehydration_utils._process_rehydrated_output
 src/google/adk/workflow/utils/_replay_manager.py: google.adk.events._branch_path._BranchPath
-src/google/adk/workflow/utils/_replay_manager.py: google.adk.events._rewind_events._apply_rewinds
 src/google/adk/workflow/utils/_replay_manager.py: google.adk.workflow.utils._rehydration_utils._ChildScanState
 src/google/adk/workflow/utils/_replay_manager.py: google.adk.workflow.utils._rehydration_utils._event_has_result
 src/google/adk/workflow/utils/_replay_manager.py: google.adk.workflow.utils._rehydration_utils._reconstruct_node_states

@@ -48,7 +48,7 @@ from .events._abort_events import _is_abort_event
 from .events._internal_metadata import internal_metadata
 from .events._internal_metadata import without_internal_metadata
 from .events._isolation_scope import _find_finished_scope_runs
-from .events._rewind_events import _apply_rewinds
+from .events._rewind_events import get_active_events
 from .events.event import Event
 from .events.event_actions import EventActions
 from .live.live_request_queue import LiveRequestQueue
@@ -109,13 +109,13 @@ def _find_active_task_scope(session: Session) -> tuple[str, str] | None:
     or None if no active task scope is found.
   """
   # Fast path: this function can only return an event that has an
-  # isolation_scope, and _apply_rewinds never adds events, so a history with
+  # isolation_scope, and get_active_events never adds events, so a history with
   # no scoped event has no active task scope and both passes below can be
   # skipped.
   if not any(event.isolation_scope for event in session.events):
     return None
 
-  live_events = _apply_rewinds(session.events)
+  live_events = get_active_events(session.events)
   finished_runs = _find_finished_scope_runs(live_events)
 
   for event in reversed(live_events):
@@ -150,7 +150,7 @@ def _session_for_routing(
   """
   if not _get_function_responses_from_content(new_message):
     return session
-  filtered_events = _apply_rewinds(session.events)
+  filtered_events = get_active_events(session.events)
   if filtered_events and _is_abort_event(filtered_events[-1]):
     return session
   return session.model_copy(
@@ -652,7 +652,7 @@ class Runner:
 
     # Find invocation_id for each FR by matching its FC in session
     invocation_ids = set()
-    for event in reversed(_apply_rewinds(session.events)):
+    for event in reversed(get_active_events(session.events)):
       for fc in event.get_function_calls():
         if fc.id in fr_ids:
           invocation_ids.add(event.invocation_id)
@@ -755,7 +755,7 @@ class Runner:
     invocation used to fail outright, because the caller treats "not found" as
     an error.
     """
-    for event in _apply_rewinds(events):
+    for event in get_active_events(events):
       if (
           event.invocation_id == invocation_id
           and event.author == 'user'

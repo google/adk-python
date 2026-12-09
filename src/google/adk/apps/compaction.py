@@ -26,7 +26,7 @@ from opentelemetry.semconv.attributes.error_attributes import ERROR_TYPE
 from opentelemetry.trace import Status
 from opentelemetry.trace import StatusCode
 
-from ..events._rewind_events import _apply_rewinds
+from ..events._rewind_events import get_active_events
 from ..events.event import Event
 from ..events.event_actions import EventActions
 from ..events.event_actions import EventCompaction
@@ -765,10 +765,10 @@ async def _run_compaction_for_token_threshold_config(
 
   # Drop rewound invocations so the summary covers only live events, consistent
   # with prompt building and sliding-window compaction (all route through
-  # _apply_rewinds); otherwise rewound content would leak back into future
+  # get_active_events); otherwise rewound content would leak back into future
   # prompts via the compaction summary. Also filter by isolation_scope so
   # isolated task/sub-agent events never leak into or out of another scope.
-  rewound_events = _apply_rewinds(session.events)
+  rewound_events = get_active_events(session.events)
   events = [e for e in rewound_events if e.isolation_scope == isolation_scope]
 
   prompt_token_count = _latest_prompt_token_count(
@@ -886,7 +886,7 @@ async def _run_compaction_for_sliding_window_config(
   # prompts via the compaction summary. Also exclude isolated task/sub-agent
   # events so their private turns do not leak into the root session summary.
   events = [
-      e for e in _apply_rewinds(session.events) if e.isolation_scope is None
+      e for e in get_active_events(session.events) if e.isolation_scope is None
   ]
   if not events:
     return
