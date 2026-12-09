@@ -37,6 +37,7 @@ from ...runners import Runner
 from ...sessions.in_memory_session_service import InMemorySessionService
 from ...workflow import Workflow
 from ..executor.a2a_agent_executor import A2aAgentExecutor
+from ._bounded_task_store import _BoundedTaskStore
 from .agent_card_builder import AgentCardBuilder
 
 
@@ -112,7 +113,9 @@ def to_a2a(
         provided, an in-memory store will be created so push-notification config
         RPC methods are supported.
       task_store: Optional A2A task store for persisting task state. If not
-        provided, an in-memory store will be created.
+        provided, an in-memory store is created that returns a task only to
+        the user who created it, drops a finished task an hour after it
+        finishes, and holds at most 10,000 tasks.
       runner: Optional pre-built Runner object. If not provided, a default
         runner will be created using in-memory services.
       lifespan: Optional async context manager for Starlette lifespan events.
@@ -205,7 +208,9 @@ def to_a2a(
 
   # Create A2A components
   resolved_task_store = (
-      task_store if task_store is not None else InMemoryTaskStore()
+      task_store
+      if task_store is not None
+      else _BoundedTaskStore(InMemoryTaskStore())
   )
 
   if agent_executor_factory is not None:

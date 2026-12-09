@@ -18,6 +18,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
+from ...utils._agent_mode import DELEGATED_TASK_MODES
 from .._errors import WorkflowDataError
 
 if TYPE_CHECKING:
@@ -27,14 +28,20 @@ if TYPE_CHECKING:
 
 def _find_direct_sub_agent(
     agent: BaseAgent | None, name: str
-) -> BaseAgent | None:
-  """Returns the direct sub-agent of the given agent with the given name."""
+) -> tuple[BaseAgent | None, str | None]:
+  """Returns an eligible direct sub-agent matching name, or its delegated mode."""
   if agent is None:
-    return None
+    return None, None
+  delegated_mode: str | None = None
   for sub_agent in agent.sub_agents:
-    if sub_agent.name == name:
-      return sub_agent
-  return None
+    if sub_agent.name != name:
+      continue
+    sub_mode = getattr(sub_agent, "mode", None)
+    if sub_mode in DELEGATED_TASK_MODES:
+      delegated_mode = str(sub_mode)
+    else:
+      return sub_agent, None
+  return None, delegated_mode
 
 
 def resolve_and_derive_transfer_context(
@@ -61,7 +68,7 @@ def resolve_and_derive_transfer_context(
 
   Raises:
     WorkflowDataError: If target_agent is the same as current_agent, or if
-      current_agent forbids transferring to the target.
+      transferring from current_agent to the target is not allowed.
   """
   # Each routing case below picks the target out of the current agent's own
   # children, parent or siblings. Searching the whole tree first and then
@@ -73,7 +80,10 @@ def resolve_and_derive_transfer_context(
     raise WorkflowDataError(f"Agent '{target_name}' cannot transfer to itself.")
 
   # Case 2: Direct CHILD (nests deeper under the current context)
-  if child_agent := _find_direct_sub_agent(current_agent, target_name):
+  child_agent, delegated_child_mode = _find_direct_sub_agent(
+      current_agent, target_name
+  )
+  if child_agent is not None:
     return child_agent, curr_ctx
 
   parent_agent = current_agent.parent_agent
@@ -82,6 +92,11 @@ def resolve_and_derive_transfer_context(
   # Checked before the sibling case so that a parent holding a sub-agent named
   # after itself still resolves as a parent transfer.
   if parent_agent and parent_agent.name == target_name:
+    if not hasattr(parent_agent, "disallow_transfer_to_parent"):
+      raise WorkflowDataError(
+          f"Cannot transfer from '{current_agent.name}' to parent agent"
+          f" '{target_name}': parent agent does not support transfers."
+      )
     if getattr(current_agent, "disallow_transfer_to_parent", False):
       raise WorkflowDataError(
           f"Cannot transfer from '{current_agent.name}' to parent agent"
@@ -101,13 +116,34 @@ def resolve_and_derive_transfer_context(
     return parent_agent, root_ctx
 
   # Case 4: SIBLING (runs under the same parent context)
-  if sibling_agent := _find_direct_sub_agent(parent_agent, target_name):
+  sibling_agent, delegated_sibling_mode = _find_direct_sub_agent(
+      parent_agent, target_name
+  )
+  if sibling_agent is not None or delegated_sibling_mode is not None:
+    if not hasattr(parent_agent, "disallow_transfer_to_parent"):
+      raise WorkflowDataError(
+          f"Cannot transfer from '{current_agent.name}' to peer agent"
+          f" '{target_name}': parent agent does not support transfers."
+      )
     if getattr(current_agent, "disallow_transfer_to_peers", False):
       raise WorkflowDataError(
           f"Cannot transfer from '{current_agent.name}' to peer agent"
           f" '{target_name}': disallow_transfer_to_peers is set."
       )
-    return sibling_agent, curr_parent_ctx
+    if sibling_agent is not None:
+      return sibling_agent, curr_parent_ctx
+    raise WorkflowDataError(
+        f"Cannot transfer from '{current_agent.name}' to peer agent"
+        f" '{target_name}': mode '{delegated_sibling_mode}' does not allow"
+        " direct transfers."
+    )
+
+  if delegated_child_mode is not None:
+    raise WorkflowDataError(
+        f"Cannot transfer from '{current_agent.name}' to sub-agent"
+        f" '{target_name}': mode '{delegated_child_mode}' does not allow direct"
+        " transfers."
+    )
 
   # Fallback: the target has no routing relationship with the current agent.
   target_agent = root_agent.find_agent(target_name)

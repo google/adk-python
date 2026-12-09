@@ -65,6 +65,7 @@ async def _store_auth_and_collect_resume_targets(
   requested_by_id = find_requested_auth_configs(events, auth_fc_ids)
 
   authorized_keys: set[str] = set()
+  tools_to_resume: set[str] = set()
   for fc_id in auth_fc_ids:
     if fc_id not in auth_responses:
       continue
@@ -83,11 +84,10 @@ async def _store_auth_and_collect_resume_targets(
         state=state,
         interrupt_id=fc_id,
     )
-    if stored_config is not None and stored_config.credential_key:
+    if stored_config is None:
+      continue
+    if stored_config.credential_key:
       authorized_keys.add(stored_config.credential_key)
-
-  tools_to_resume: set[str] = set()
-  for requested_args in requested_by_id.values():
     if not requested_args.function_call_id.startswith(
         TOOLSET_AUTH_CREDENTIAL_ID_PREFIX
     ):

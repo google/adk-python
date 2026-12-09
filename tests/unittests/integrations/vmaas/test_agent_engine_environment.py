@@ -911,3 +911,33 @@ async def test_environment_given_a_client_cannot_be_copied(copier):
 
   with pytest.raises(TypeError, match="Pass project_id and location"):
     copier(environment)
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "../../etc/passwd",
+        "/workspace/../../etc/passwd",
+        "//workspace/../../etc/passwd",
+    ],
+)
+async def test_read_file_rejects_path_escape(path):
+  """Model-supplied '..' paths cannot resolve outside the sandbox workspace."""
+  client = _make_client()
+  environment = await _make_environment(client)
+  commands_before = len(client.sandboxes.commands)
+
+  with pytest.raises(ValueError, match="escapes working directory"):
+    await environment.read_file(path)
+
+  assert len(client.sandboxes.commands) == commands_before
+
+
+async def test_read_file_normalizes_relative_path():
+  client = _make_client()
+  environment = await _make_environment(client)
+
+  with pytest.raises(FileNotFoundError):
+    await environment.read_file("sub/../notes.txt")
+
+  assert "/workspace/notes.txt" in client.sandboxes.commands[-1]["command"]

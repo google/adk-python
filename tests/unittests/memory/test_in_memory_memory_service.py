@@ -597,6 +597,7 @@ def test_search_memory_is_thread_safe_against_concurrent_writes():
 
   errors = []
   stop = threading.Event()
+  writer_done = threading.Event()
   barrier = threading.Barrier(3)
 
   def writer():
@@ -613,14 +614,15 @@ def test_search_memory_is_thread_safe_against_concurrent_writes():
       errors.append(e)
       stop.set()
     finally:
+      writer_done.set()
       loop.close()
 
   def reader():
     loop = asyncio.new_event_loop()
     barrier.wait()
     try:
-      for _ in range(500):
-        if stop.is_set():
+      for i in range(500):
+        if stop.is_set() or (writer_done.is_set() and i > 0):
           return
         loop.run_until_complete(
             memory_service.search_memory(
@@ -976,6 +978,7 @@ def test_delete_memory_is_thread_safe_against_concurrent_searches():
 
   errors = []
   stop = threading.Event()
+  deleter_done = threading.Event()
   barrier = threading.Barrier(3)
 
   def deleter():
@@ -996,14 +999,15 @@ def test_delete_memory_is_thread_safe_against_concurrent_searches():
       errors.append(e)
       stop.set()
     finally:
+      deleter_done.set()
       loop.close()
 
   def reader():
     loop = asyncio.new_event_loop()
     barrier.wait()
     try:
-      for _ in range(500):
-        if stop.is_set():
+      for i in range(500):
+        if stop.is_set() or (deleter_done.is_set() and i > 0):
           return
         loop.run_until_complete(
             memory_service.search_memory(

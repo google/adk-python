@@ -79,11 +79,21 @@ def build_node(
 
   Raises:
     WorkflowConfigurationError: If node_like is not a valid type (BaseNode,
-      BaseAgent, BaseTool, callable, or 'START'), or if it is a task-mode
-      RemoteA2aAgent with no parent agent.
+      BaseAgent, BaseTool, callable, or 'START'), if it is a task-mode
+      RemoteA2aAgent with no parent agent, if auth_config or
+      require_confirmation is provided for a non-FunctionNode target or without
+      rerun_on_resume=True, or if rerun_on_resume is False for a tool node.
   """
 
   if node_like == 'START':
+    if require_confirmation:
+      raise WorkflowConfigurationError(
+          "require_confirmation is only supported on FunctionNode, got 'START'."
+      )
+    if auth_config is not None:
+      raise WorkflowConfigurationError(
+          "auth_config is only supported on FunctionNode, got 'START'."
+      )
     return START
 
   # Lazy import to avoid circular dependency:
@@ -115,21 +125,49 @@ def build_node(
           if require_confirmation is not None
           else node_like.require_confirmation
       )
-      if effective_confirmation and rerun_on_resume is False:
+      if require_confirmation is not None:
+        kwargs['require_confirmation'] = require_confirmation
+        if require_confirmation and rerun_on_resume is None:
+          kwargs['rerun_on_resume'] = True
+      effective_rerun = bool(
+          kwargs.get('rerun_on_resume', node_like.rerun_on_resume)
+      )
+      if effective_confirmation and not effective_rerun:
         raise WorkflowConfigurationError(
             'FunctionNode with require_confirmation requires'
             ' rerun_on_resume=True. The node must rerun after confirmation is'
             ' provided.'
         )
-      if require_confirmation is not None:
-        kwargs['require_confirmation'] = require_confirmation
-        if require_confirmation and rerun_on_resume is None:
-          kwargs['rerun_on_resume'] = True
-    elif require_confirmation:
-      raise WorkflowConfigurationError(
-          'require_confirmation is only supported on FunctionNode, got'
-          f' {type(node_like).__name__}.'
+      effective_auth = (
+          auth_config if auth_config is not None else node_like.auth_config
       )
+      if effective_auth is not None and not effective_rerun:
+        raise WorkflowConfigurationError(
+            'FunctionNode with auth_config requires rerun_on_resume=True.'
+            ' The node must rerun after credentials are provided.'
+        )
+      if auth_config is not None:
+        kwargs['auth_config'] = auth_config
+    else:
+      if require_confirmation:
+        raise WorkflowConfigurationError(
+            'require_confirmation is only supported on FunctionNode, got'
+            f' {type(node_like).__name__}.'
+        )
+      if auth_config is not None:
+        raise WorkflowConfigurationError(
+            'auth_config is only supported on FunctionNode, got'
+            f' {type(node_like).__name__}.'
+        )
+      if isinstance(node_like, _ToolNode):
+        effective_rerun = bool(
+            kwargs.get('rerun_on_resume', node_like.rerun_on_resume)
+        )
+        if not effective_rerun:
+          raise WorkflowConfigurationError(
+              'Tool nodes require rerun_on_resume=True. The node must rerun'
+              ' after confirmation or credentials are provided.'
+          )
 
     is_remote_a2a_task = False
     if _remote_a2a_agent_type is not None:
@@ -204,6 +242,7 @@ def build_node(
           rerun_on_resume=rerun_on_resume,
           retry_config=retry_config,
           timeout=timeout,
+          auth_config=auth_config,
           require_confirmation=require_confirmation,
       )
 
@@ -212,6 +251,16 @@ def build_node(
       raise WorkflowConfigurationError(
           'require_confirmation is only supported for FunctionNode or callable'
           f' functions, got {type(node_like).__name__}.'
+      )
+    if auth_config is not None:
+      raise WorkflowConfigurationError(
+          'auth_config is only supported for FunctionNode or callable'
+          f' functions, got {type(node_like).__name__}.'
+      )
+    if rerun_on_resume is not None and not rerun_on_resume:
+      raise WorkflowConfigurationError(
+          'Tool nodes require rerun_on_resume=True. The node must rerun after'
+          ' confirmation or credentials are provided.'
       )
     return _ToolNode(
         tool=node_like,

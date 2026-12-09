@@ -16,7 +16,6 @@ from __future__ import annotations
 
 import logging
 from typing import Any
-from typing import Optional
 from typing import TYPE_CHECKING
 
 from google.genai import types
@@ -80,7 +79,7 @@ class LoggingPlugin(BasePlugin):
       self,
       name: str = "logging_plugin",
       *,
-      tool_result_classifier: Optional[ToolResultClassifier] = None,
+      tool_result_classifier: ToolResultClassifier | None = None,
   ):
     """Initialize the logging plugin.
 
@@ -108,7 +107,7 @@ class LoggingPlugin(BasePlugin):
       *,
       invocation_context: InvocationContext,
       user_message: types.Content,
-  ) -> Optional[types.Content]:
+  ) -> types.Content | None:
     """Log user message and invocation start."""
     self._log(f"🚀 USER MESSAGE RECEIVED")
     self._log(f"   Invocation ID: {invocation_context.invocation_id}")
@@ -128,7 +127,7 @@ class LoggingPlugin(BasePlugin):
   @override
   async def before_run_callback(
       self, *, invocation_context: InvocationContext
-  ) -> Optional[types.Content]:
+  ) -> types.Content | None:
     """Log invocation start."""
     self._log(f"🏃 INVOCATION STARTING")
     self._log(f"   Invocation ID: {invocation_context.invocation_id}")
@@ -142,7 +141,7 @@ class LoggingPlugin(BasePlugin):
   @override
   async def on_event_callback(
       self, *, invocation_context: InvocationContext, event: Event
-  ) -> Optional[Event]:
+  ) -> Event | None:
     """Log events yielded from the runner."""
     self._log(f"📢 EVENT YIELDED")
     self._log(f"   Event ID: {event.id}")
@@ -182,7 +181,7 @@ class LoggingPlugin(BasePlugin):
   @override
   async def after_run_callback(
       self, *, invocation_context: InvocationContext
-  ) -> Optional[None]:
+  ) -> None:
     """Log invocation completion."""
     self._log(f"✅ INVOCATION COMPLETED")
     self._log(f"   Invocation ID: {invocation_context.invocation_id}")
@@ -196,7 +195,7 @@ class LoggingPlugin(BasePlugin):
   @override
   async def before_agent_callback(
       self, *, agent: BaseAgent, callback_context: CallbackContext
-  ) -> Optional[types.Content]:
+  ) -> types.Content | None:
     """Log agent execution start."""
     self._log(f"🤖 AGENT STARTING")
     self._log(f"   Agent Name: {callback_context.agent_name}")
@@ -208,7 +207,7 @@ class LoggingPlugin(BasePlugin):
   @override
   async def after_agent_callback(
       self, *, agent: BaseAgent, callback_context: CallbackContext
-  ) -> Optional[types.Content]:
+  ) -> types.Content | None:
     """Log agent execution completion."""
     self._log(f"🤖 AGENT COMPLETED")
     self._log(f"   Agent Name: {callback_context.agent_name}")
@@ -218,7 +217,7 @@ class LoggingPlugin(BasePlugin):
   @override
   async def before_model_callback(
       self, *, callback_context: CallbackContext, llm_request: LlmRequest
-  ) -> Optional[LlmResponse]:
+  ) -> LlmResponse | None:
     """Log LLM request before sending to model."""
     self._log(f"🧠 LLM REQUEST")
     self._log(f"   Model: {llm_request.model or 'default'}")
@@ -246,7 +245,7 @@ class LoggingPlugin(BasePlugin):
   @override
   async def after_model_callback(
       self, *, callback_context: CallbackContext, llm_response: LlmResponse
-  ) -> Optional[LlmResponse]:
+  ) -> LlmResponse | None:
     """Log LLM response after receiving from model.
 
     Only the final response of a model call logs why the model stopped, its
@@ -290,7 +289,7 @@ class LoggingPlugin(BasePlugin):
       tool: BaseTool,
       tool_args: dict[str, Any],
       tool_context: ToolContext,
-  ) -> Optional[dict[str, Any]]:
+  ) -> dict[str, Any] | None:
     """Log tool execution start."""
     self._log(f"🔧 TOOL STARTING")
     self._log(f"   Tool Name: {tool.name}")
@@ -307,7 +306,7 @@ class LoggingPlugin(BasePlugin):
       tool_args: dict[str, Any],
       tool_context: ToolContext,
       result: dict[str, Any],
-  ) -> Optional[dict[str, Any]]:
+  ) -> dict[str, Any] | None:
     """Log tool execution completion, or the failure its result reports.
 
     The answer a later plugin gave to an error this plugin's
@@ -347,7 +346,7 @@ class LoggingPlugin(BasePlugin):
       callback_context: CallbackContext,
       llm_request: LlmRequest,
       error: Exception,
-  ) -> Optional[LlmResponse]:
+  ) -> LlmResponse | None:
     """Log LLM error."""
     self._log(f"🧠 LLM ERROR")
     self._log(f"   Agent: {callback_context.agent_name}")
@@ -363,7 +362,7 @@ class LoggingPlugin(BasePlugin):
       tool_args: dict[str, Any],
       tool_context: ToolContext,
       error: Exception,
-  ) -> Optional[dict[str, Any]]:
+  ) -> dict[str, Any] | None:
     """Log tool error."""
     lines = [
         "🔧 TOOL ERROR",
@@ -407,7 +406,7 @@ class LoggingPlugin(BasePlugin):
     return str(system_instruction)
 
   def _format_content(
-      self, content: Optional[types.Content], max_length: int = 200
+      self, content: types.Content | None, max_length: int = 200
   ) -> str:
     """Format content for logging, truncating if too long."""
     if not content or not content.parts:

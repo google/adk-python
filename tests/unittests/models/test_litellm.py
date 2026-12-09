@@ -12213,6 +12213,23 @@ def test_aggregate_streaming_thought_parts():
   assert aggregated[2].thought_signature is None
 
 
+def test_aggregate_streaming_thought_parts_preserves_empty_vs_none_text():
+  """Standalone signed thought parts preserve text='' vs text=None."""
+  empty_text_parts = _aggregate_streaming_thought_parts([
+      types.Part(text="", thought=True, thought_signature=b"sig_empty"),
+  ])
+  assert len(empty_text_parts) == 1
+  assert empty_text_parts[0].text == ""
+  assert empty_text_parts[0].thought_signature == b"sig_empty"
+
+  none_text_parts = _aggregate_streaming_thought_parts([
+      types.Part(text=None, thought=True, thought_signature=b"sig_none"),
+  ])
+  assert len(none_text_parts) == 1
+  assert none_text_parts[0].text is None
+  assert none_text_parts[0].thought_signature == b"sig_none"
+
+
 def test_convert_reasoning_value_to_parts_flat_string_unchanged():
   """Flat string reasoning still produces thought parts without signature."""
   parts = _convert_reasoning_value_to_parts("simple reasoning text")
@@ -12309,6 +12326,161 @@ async def test_content_to_message_param_anthropic_split_thinking_and_signature()
   assert blocks[0]["thinking"] == "deep thought"
   assert blocks[0]["signature"] == "c2lnX3JvdW5kX3RyaXA="
   assert result["content"] == "Hello!"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "provider,model",
+    [
+        ("anthropic", ""),
+        ("vertex_ai", "claude-3-7-sonnet@20250219"),
+        ("bedrock", "us.anthropic.claude-3-5-sonnet-20241022-v2:0"),
+    ],
+)
+async def test_content_to_message_param_anthropic_route_preserves_empty_text_signed_thinking(
+    provider,
+    model,
+):
+  """Anthropic route fallback replays signed empty-text thinking blocks."""
+  content = types.Content(
+      role="model",
+      parts=[
+          types.Part(
+              text="",
+              thought=True,
+              thought_signature=b"sig_empty_text",
+          ),
+          types.Part(text="", thought=True),
+          types.Part(
+              text=None,
+              thought=True,
+              thought_signature=b"opaque_other_provider",
+          ),
+          types.Part(text="Answer"),
+      ],
+  )
+  result = await _content_to_message_param(
+      content,
+      provider=provider,
+      model=model,
+  )
+  assert "thinking_blocks" not in result
+  assert result["content"] == [
+      {
+          "type": "thinking",
+          "thinking": "",
+          "signature": "c2lnX2VtcHR5X3RleHQ=",
+      },
+      {"type": "text", "text": "Answer"},
+  ]
+  assert result.get("reasoning_content") is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "provider,model",
+    [
+        ("anthropic", ""),
+        ("vertex_ai", "claude-3-7-sonnet@20250219"),
+        ("bedrock", "us.anthropic.claude-3-5-sonnet-20241022-v2:0"),
+    ],
+)
+async def test_content_to_message_param_anthropic_route_aggregates_split_thinking(
+    provider,
+    model,
+):
+  """Anthropic route fallback aggregates fragmented streaming thought parts."""
+  content = types.Content(
+      role="model",
+      parts=[
+          types.Part(text="deep ", thought=True),
+          types.Part(text="thought", thought=True),
+          types.Part(text="", thought=True, thought_signature=b"sig_split"),
+          types.Part(text="Answer"),
+      ],
+  )
+  result = await _content_to_message_param(
+      content,
+      provider=provider,
+      model=model,
+  )
+  assert "thinking_blocks" not in result
+  assert result["content"] == [
+      {
+          "type": "thinking",
+          "thinking": "deep thought",
+          "signature": "c2lnX3NwbGl0",
+      },
+      {"type": "text", "text": "Answer"},
+  ]
+  assert result.get("reasoning_content") is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("thinking_text", ["", None])
+async def test_content_to_message_param_anthropic_preserves_empty_text_signed_thinking(
+    thinking_text,
+):
+  """Empty-text signed thinking blocks survive round-trip for Anthropic models."""
+  response_message = {
+      "role": "assistant",
+      "content": "Final answer",
+      "thinking_blocks": [{
+          "type": "thinking",
+          "thinking": thinking_text,
+          "signature": "c2lnX2VtcHR5X3RleHQ=",
+      }],
+  }
+  parts = _convert_reasoning_value_to_parts(
+      _extract_reasoning_value(response_message)
+  )
+  assert len(parts) == 1
+  assert parts[0].text == ""
+  assert parts[0].thought is True
+  assert parts[0].thought_signature == b"sig_empty_text"
+  content = types.Content(
+      role="model",
+      parts=parts + [types.Part(text="Final answer")],
+  )
+  result = await _content_to_message_param(
+      content,
+      provider="anthropic",
+      model="anthropic/claude-4-sonnet",
+  )
+  assert result["thinking_blocks"] == [{
+      "type": "thinking",
+      "thinking": "",
+      "signature": "c2lnX2VtcHR5X3RleHQ=",
+  }]
+  assert result.get("reasoning_content") is None
+  assert result["content"] == "Final answer"
+
+
+@pytest.mark.asyncio
+async def test_content_to_message_param_anthropic_skips_none_text_opaque_signature():
+  """Opaque signature-only thought parts with text=None are not sent to Claude."""
+  content = types.Content(
+      role="model",
+      parts=[
+          types.Part(
+              text=None,
+              thought=True,
+              thought_signature=b"opaque_other_provider",
+          ),
+          types.Part(text="Answer"),
+      ],
+  )
+  model_result = await _content_to_message_param(
+      content, model="anthropic/claude-4-sonnet"
+  )
+  assert "thinking_blocks" not in model_result
+  assert model_result["content"] == "Answer"
+
+  provider_result = await _content_to_message_param(
+      content, provider="anthropic", model="anthropic/claude-4-sonnet"
+  )
+  assert "thinking_blocks" not in provider_result
+  assert provider_result["content"] == [{"type": "text", "text": "Answer"}]
 
 
 @pytest.mark.asyncio

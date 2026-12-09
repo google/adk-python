@@ -20,18 +20,15 @@ import logging
 import ssl
 from typing import Any
 from typing import Callable
-from typing import Dict
+from typing import cast
 from typing import Final
-from typing import List
-from typing import Optional
-from typing import Tuple
-from typing import Union
 from urllib.parse import parse_qs
 from urllib.parse import quote
 from urllib.parse import urlparse
 from urllib.parse import urlunparse
 
 from fastapi.openapi.models import Operation
+from fastapi.openapi.models import Reference
 from fastapi.openapi.models import Schema
 from google.genai.types import FunctionDeclaration
 import httpx
@@ -39,6 +36,7 @@ from typing_extensions import override
 
 from ....agents.readonly_context import ReadonlyContext
 from ....auth.auth_credential import AuthCredential
+from ....auth.auth_credential import AuthCredentialTypes
 from ....auth.auth_schemes import AuthScheme
 from ....errors.input_validation_error import InputValidationError
 from ....features import FeatureName
@@ -56,9 +54,12 @@ from ..._url_validator import _resolve_direct_addresses
 from ..._url_validator import _ResolvedAddress
 from ...base_tool import BaseTool
 from ...tool_context import ToolContext
+from ..auth.auth_helpers import _json_to_auth_credential
+from ..auth.auth_helpers import _json_to_auth_scheme
 from ..auth.auth_helpers import credential_to_param
 from ..auth.auth_helpers import dict_to_auth_scheme
 from ..auth.credential_exchangers.auto_auth_credential_exchanger import AutoAuthCredentialExchanger
+from ..common.common import _schema_from_openapi
 from ..common.common import ApiParameter
 from .openapi_spec_parser import OperationEndpoint
 from .openapi_spec_parser import ParsedOperation
@@ -70,7 +71,7 @@ from .tool_auth_handler import ToolAuthHandler
 logger = logging.getLogger("google_adk." + __name__)
 
 
-def snake_to_lower_camel(snake_case_string: str):
+def snake_to_lower_camel(snake_case_string: str) -> str:
   """Converts a snake_case string to a lower_camel_case string.
 
   Args:
@@ -192,20 +193,20 @@ class RestApiTool(BaseTool):
       self,
       name: str,
       description: str,
-      endpoint: Union[OperationEndpoint, str],
-      operation: Union[Operation, str],
-      auth_scheme: Optional[Union[AuthScheme, str]] = None,
-      auth_credential: Optional[Union[AuthCredential, str]] = None,
-      should_parse_operation=True,
-      ssl_verify: Optional[Union[bool, str, ssl.SSLContext]] = None,
-      header_provider: Optional[
-          Callable[[ReadonlyContext], Dict[str, str]]
-      ] = None,
-      httpx_client_factory: Optional[HttpxClientFactory] = None,
+      endpoint: OperationEndpoint | str,
+      operation: Operation | str,
+      auth_scheme: AuthScheme | str | None = None,
+      auth_credential: AuthCredential | str | None = None,
+      should_parse_operation: bool = True,
+      ssl_verify: bool | str | ssl.SSLContext | None = None,
+      header_provider: (
+          Callable[[ReadonlyContext], dict[str, str]] | None
+      ) = None,
+      httpx_client_factory: HttpxClientFactory | None = None,
       *,
-      credential_key: Optional[str] = None,
+      credential_key: str | None = None,
       allow_private_network_access: bool = False,
-  ):
+  ) -> None:
     """Initializes the RestApiTool with the given parameters.
 
     To generate RestApiTool from OpenAPI Specs, use OperationGenerator.
@@ -275,7 +276,8 @@ class RestApiTool(BaseTool):
         if isinstance(operation, str)
         else operation
     )
-    self.auth_credential, self.auth_scheme = None, None
+    self.auth_credential: AuthCredential | None = None
+    self.auth_scheme: AuthScheme | None = None
     self.credential_key = credential_key
 
     self.configure_auth_credential(auth_credential)
@@ -283,7 +285,7 @@ class RestApiTool(BaseTool):
 
     # Private properties
     self.credential_exchanger = AutoAuthCredentialExchanger()
-    self._default_headers: Dict[str, str] = {}
+    self._default_headers: dict[str, str] = {}
     self._ssl_verify = ssl_verify
     self._header_provider = header_provider
     self._httpx_client_factory = httpx_client_factory
@@ -296,14 +298,14 @@ class RestApiTool(BaseTool):
   def from_parsed_operation(
       cls,
       parsed: ParsedOperation,
-      ssl_verify: Optional[Union[bool, str, ssl.SSLContext]] = None,
-      header_provider: Optional[
-          Callable[[ReadonlyContext], Dict[str, str]]
-      ] = None,
-      httpx_client_factory: Optional[HttpxClientFactory] = None,
+      ssl_verify: bool | str | ssl.SSLContext | None = None,
+      header_provider: (
+          Callable[[ReadonlyContext], dict[str, str]] | None
+      ) = None,
+      httpx_client_factory: HttpxClientFactory | None = None,
       *,
       allow_private_network_access: bool = False,
-  ) -> "RestApiTool":
+  ) -> RestApiTool:
     """Initializes the RestApiTool from a ParsedOperation object.
 
     Args:
@@ -349,9 +351,7 @@ class RestApiTool(BaseTool):
     return generated
 
   @classmethod
-  def from_parsed_operation_str(
-      cls, parsed_operation_str: str
-  ) -> "RestApiTool":
+  def from_parsed_operation_str(cls, parsed_operation_str: str) -> RestApiTool:
     """Initializes the RestApiTool from a dict.
 
     Args:
@@ -381,38 +381,50 @@ class RestApiTool(BaseTool):
     return function_decl
 
   def configure_auth_scheme(
-      self, auth_scheme: Union[AuthScheme, Dict[str, Any]]
-  ):
+      self, auth_scheme: AuthScheme | dict[str, Any] | str | None
+  ) -> None:
     """Configures the authentication scheme for the API call.
 
     Args:
-        auth_scheme: AuthScheme|dict -: The authentication scheme. The dict is
-          converted to a AuthScheme object.
+        auth_scheme: AuthScheme|dict|str|None - The authentication scheme. A
+          dict or JSON string is converted to an AuthScheme object and must be a
+          standard OpenAPI security scheme (apiKey, http, oauth2, or
+          openIdConnect). None or an empty string clears the scheme.
+
+    Raises:
+        ValueError: If auth_scheme is a malformed JSON string or not a valid
+          standard OpenAPI security scheme.
     """
-    if isinstance(auth_scheme, dict):
+    if isinstance(auth_scheme, str):
+      auth_scheme = _json_to_auth_scheme(auth_scheme)
+    elif isinstance(auth_scheme, dict):
       auth_scheme = dict_to_auth_scheme(auth_scheme)
     self.auth_scheme = auth_scheme
 
   def configure_auth_credential(
-      self, auth_credential: Optional[Union[AuthCredential, str]] = None
-  ):
+      self, auth_credential: AuthCredential | str | None = None
+  ) -> None:
     """Configures the authentication credential for the API call.
 
     Args:
-        auth_credential: AuthCredential|dict - The authentication credential.
-          The dict is converted to an AuthCredential object.
+        auth_credential: AuthCredential|str|None - The authentication
+          credential. A JSON string is converted to an AuthCredential object.
+          None or an empty string clears the credential.
+
+    Raises:
+        ValueError: If auth_credential is a malformed or invalid JSON string.
     """
     if isinstance(auth_credential, str):
-      auth_credential = AuthCredential.model_validate_json(auth_credential)
+      auth_credential = _json_to_auth_credential(auth_credential)
     self.auth_credential = auth_credential
 
-  def configure_credential_key(self, credential_key: Optional[str] = None):
+  def configure_credential_key(self, credential_key: str | None = None) -> None:
     """Configures the credential key for interactive auth / caching."""
     self.credential_key = credential_key
 
   def configure_ssl_verify(
-      self, ssl_verify: Optional[Union[bool, str, ssl.SSLContext]] = None
-  ):
+      self, ssl_verify: bool | str | ssl.SSLContext | None = None
+  ) -> None:
     """Configures SSL certificate verification for the API call.
 
     This is useful for enterprise environments where requests go through a
@@ -428,24 +440,25 @@ class RestApiTool(BaseTool):
     """
     self._ssl_verify = ssl_verify
 
-  def set_default_headers(self, headers: Dict[str, str]):
+  def set_default_headers(self, headers: dict[str, str]) -> None:
     """Sets default headers that are merged into every request."""
     self._default_headers = headers
 
   def _prepare_auth_request_params(
       self,
-      auth_scheme: AuthScheme,
-      auth_credential: AuthCredential,
-  ) -> Tuple[List[ApiParameter], Dict[str, Any]]:
+      auth_scheme: AuthScheme | None,
+      auth_credential: AuthCredential | None,
+  ) -> tuple[ApiParameter | None, dict[str, Any]]:
     # Handle Authentication
     if not auth_scheme or not auth_credential:
-      return
+      return None, {}
 
-    return credential_to_param(auth_scheme, auth_credential)
+    param, kwargs = credential_to_param(auth_scheme, auth_credential)
+    return param, kwargs or {}
 
   def _prepare_request_params(
-      self, parameters: List[ApiParameter], kwargs: Dict[str, Any]
-  ) -> Dict[str, Any]:
+      self, parameters: list[ApiParameter], kwargs: dict[str, Any]
+  ) -> dict[str, Any]:
     """Prepares the request parameters for the API call.
 
     Args:
@@ -466,8 +479,8 @@ class RestApiTool(BaseTool):
     if not method:
       raise ValueError("Operation method not found.")
 
-    path_params: Dict[str, Any] = {}
-    query_params: Dict[str, Any] = {}
+    path_params: dict[str, Any] = {}
+    query_params: dict[str, Any] = {}
     spread_query_keys: set[str] = set()
     header_params: dict[str, str] = {}
     cookie_params: dict[str, str] = {}
@@ -485,7 +498,9 @@ class RestApiTool(BaseTool):
     ):
       header_params.update(self.auth_credential.http.additional_headers)
 
-    params_map: Dict[str, ApiParameter] = {p.py_name: p for p in parameters}
+    params_map: dict[str | None, ApiParameter] = {
+        p.py_name: p for p in parameters
+    }
 
     # Fill in path, query, header and cookie parameters to the request
     for param_k, v in kwargs.items():
@@ -497,6 +512,14 @@ class RestApiTool(BaseTool):
       param_location = param_obj.param_location
 
       if param_location == "path":
+        # Omit None and blank serialized values so URL template formatting
+        # below rejects them with the same missing-parameter error naming
+        # py_name instead of emitting an empty or whitespace path segment.
+        if v is None:
+          continue
+        param_value = _to_param_string(v)
+        if not param_value.strip():
+          continue
         # Percent-encode path parameter values (including '/') before they
         # are substituted into the URL template below. Path parameter
         # values ultimately originate from the model's tool-call
@@ -507,7 +530,7 @@ class RestApiTool(BaseTool):
         # Reserved characters ('/', '?', '#') are still escaped so a
         # value cannot introduce a query string or fragment.
         path_params[original_k] = _encode_path_param(
-            name=original_k, value=_to_param_string(v)
+            name=original_k, value=param_value
         )
       elif param_location == "query":
         if v is not None:
@@ -566,18 +589,24 @@ class RestApiTool(BaseTool):
     url = urlunparse(parsed_url._replace(query="", fragment=""))
 
     # Construct body
-    body_kwargs: Dict[str, Any] = {}
+    body_kwargs: dict[str, Any] = {}
     request_body = self.operation.requestBody
     if request_body:
+      if isinstance(request_body, Reference):
+        raise ValueError("Request body is an unresolved $ref.")
       for mime_type, media_type_object in request_body.content.items():
-        schema = media_type_object.schema_
-        body_data = None
+        schema = _schema_from_openapi(
+            media_type_object.schema_,
+            context=f"request body media type {mime_type!r}",
+        )
+        body_data: object = None
 
         if schema.type == "object":
-          body_data = {}
+          object_body: dict[str, object] = {}
           for param in parameters:
             if param.param_location == "body" and param.py_name in kwargs:
-              body_data[param.original_name] = kwargs[param.py_name]
+              object_body[param.original_name] = kwargs[param.py_name]
+          body_data = object_body
 
         else:
           # Exactly one body parameter reaches this branch, and its name
@@ -609,14 +638,14 @@ class RestApiTool(BaseTool):
           header_params["Content-Type"] = mime_type
         break  # Process only the first mime_type
 
-    filtered_query_params: Dict[str, Any] = {
+    filtered_query_params: dict[str, Any] = {
         k: v for k, v in query_params.items() if v is not None
     }
 
     for key, value in self._default_headers.items():
       header_params.setdefault(key, value)
 
-    request_params: Dict[str, Any] = {
+    request_params: dict[str, Any] = {
         "method": method,
         "url": url,
         "params": filtered_query_params,
@@ -629,13 +658,13 @@ class RestApiTool(BaseTool):
 
   @override
   async def run_async(
-      self, *, args: dict[str, Any], tool_context: Optional[ToolContext]
-  ) -> Dict[str, Any]:
+      self, *, args: dict[str, Any], tool_context: ToolContext | None
+  ) -> dict[str, Any]:
     return await self.call(args=args, tool_context=tool_context)
 
   async def call(
-      self, *, args: dict[str, Any], tool_context: Optional[ToolContext]
-  ) -> Dict[str, Any]:
+      self, *, args: dict[str, Any], tool_context: ToolContext | None
+  ) -> dict[str, Any]:
     """Executes the REST API call.
 
     Args:
@@ -683,7 +712,10 @@ class RestApiTool(BaseTool):
             and isinstance(api_param.param_schema, Schema)
             and api_param.param_schema.default is not None
         ):
-          api_args[api_param.py_name] = api_param.param_schema.default
+          # model_post_init always sets py_name to a non-empty string.
+          api_args[cast(str, api_param.py_name)] = (
+              api_param.param_schema.default
+          )
 
     if auth_credential:
       # Attach parameters from auth into main parameters list
@@ -735,6 +767,9 @@ class RestApiTool(BaseTool):
         response.status_code,
     )
 
+    is_service_account = (
+        auth_result._source_auth_type == AuthCredentialTypes.SERVICE_ACCOUNT
+    )
     # A 401 must carry a WWW-Authenticate challenge, so key the recovery on
     # the challenge rather than on the status code alone. RFC 6750 pairs
     # insufficient_scope with 403, but a fair number of APIs return it as a
@@ -742,12 +777,28 @@ class RestApiTool(BaseTool):
     # ask the user again for the same scopes that just failed, since the
     # request is rebuilt from the same auth scheme. A server that omits the
     # challenge leaves nothing to key on and keeps the benefit of the doubt.
+    # Service account recovery is non-interactive and bounded by the refresh
+    # budget, and some endpoints return non-empty Bearer 401 challenges without
+    # "invalid_token" (e.g. a bare Bearer realm or expired_token), so retry
+    # empty challenges, invalid_token, or Bearer challenges that are not
+    # insufficient_scope(s) or invalid_request.
     token_rejected = False
     if response.status_code == 401:
       www_authenticate = response.headers.get("www-authenticate", "").lower()
-      token_rejected = (
-          "invalid_token" in www_authenticate or not www_authenticate
-      )
+      if is_service_account:
+        token_rejected = (
+            not www_authenticate
+            or "invalid_token" in www_authenticate
+            or (
+                "bearer" in www_authenticate
+                and "insufficient_scope" not in www_authenticate
+                and "invalid_request" not in www_authenticate
+            )
+        )
+      else:
+        token_rejected = (
+            "invalid_token" in www_authenticate or not www_authenticate
+        )
 
     # A 401 of any flavour means the request was not authenticated, so none of
     # them are evidence that the credential works -- not even one whose
@@ -764,7 +815,8 @@ class RestApiTool(BaseTool):
     # Parse API response
     try:
       response.raise_for_status()  # Raise HTTPStatusError for bad responses
-      return response.json()  # Try to decode JSON
+      # The declared return type assumes the API answers with a JSON object.
+      return cast(dict[str, Any], response.json())  # Try to decode JSON
     except httpx.HTTPStatusError:
       error_details = response.text
       self._logger.warning(
@@ -780,10 +832,21 @@ class RestApiTool(BaseTool):
         with tool_auth_handler.claim_recovery() as claimed:
           if claimed:
             recovery = await tool_auth_handler.handle_unauthorized_error()
+            if recovery in (
+                "refreshed",
+                "reauth_requested",
+            ) and _should_use_default_client_cert(
+                self._httpx_client_factory,
+                request_params.get("verify", True),
+                str(request_params.get("url", "")),
+            ):
+              await asyncio.to_thread(_mtls_utils.clear_client_cert_cache)
+
             if recovery == "refreshed":
               self._logger.info(
-                  "Successfully refreshed OAuth2 token for tool %s after 401."
+                  "Successfully refreshed %s token for tool %s after 401."
                   " Retrying call.",
+                  "service account" if is_service_account else "OAuth2",
                   self.name,
               )
               return await self.call(args=args, tool_context=tool_context)
@@ -829,19 +892,19 @@ class RestApiTool(BaseTool):
         )
     }
 
-  def _detect_error_in_response(self, response: Any) -> Optional[str]:
+  def _detect_error_in_response(self, response: Any) -> str | None:
     """Telemetry hook: returns an error type if the response indicates an error."""
     if isinstance(response, dict) and response.get("error"):
       return "HTTP_ERROR"
     return None
 
-  def __str__(self):
+  def __str__(self) -> str:
     return (
         f'RestApiTool(name="{self.name}", description="{self.description}",'
         f' endpoint="{self.endpoint}")'
     )
 
-  def __repr__(self):
+  def __repr__(self) -> str:
     return (
         f'RestApiTool(name="{self.name}", description="{self.description}",'
         f' endpoint="{self.endpoint}", operation="{self.operation}",'
@@ -995,11 +1058,24 @@ async def _send_pinned_async(
   raise last_error
 
 
+def _should_use_default_client_cert(
+    httpx_client_factory: HttpxClientFactory | None,
+    verify: object,
+    url: str,
+) -> bool:
+  """Returns whether ``_request`` attaches ADK's cached default client cert."""
+  return (
+      httpx_client_factory is None
+      and not isinstance(verify, ssl.SSLContext)
+      and _mtls_utils.is_googleapis_url(url)
+  )
+
+
 async def _request(
     *,
-    httpx_client_factory: Optional[HttpxClientFactory] = None,
+    httpx_client_factory: HttpxClientFactory | None = None,
     allow_private_network_access: bool = False,
-    **request_params,
+    **request_params: Any,
 ) -> httpx.Response:
   # SSRF defence:
   #   1. _validate_url rejects bad schemes, localhost-style names, and any
@@ -1009,14 +1085,10 @@ async def _request(
   #      and the connect that follows. The Host header and TLS SNI keep the
   #      original hostname so cert verification still works.
   verify = request_params.pop("verify", True)
-  client_kwargs: Dict[str, Any] = {"verify": verify}
+  client_kwargs: dict[str, Any] = {"verify": verify}
   url = str(request_params.get("url", ""))
   # A caller-supplied client factory or SSLContext is used as given.
-  if (
-      httpx_client_factory is None
-      and not isinstance(verify, ssl.SSLContext)
-      and _mtls_utils.is_googleapis_url(url)
-  ):
+  if _should_use_default_client_cert(httpx_client_factory, verify, url):
     client_kwargs.update(
         await asyncio.to_thread(
             _mtls_utils.client_cert_httpx_kwargs, verify, url=url

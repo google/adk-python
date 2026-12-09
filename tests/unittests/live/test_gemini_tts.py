@@ -22,10 +22,10 @@ delivered.
 from __future__ import annotations
 
 import asyncio
+from types import SimpleNamespace
 from typing import Any
 from typing import AsyncIterator
 from typing import Callable
-from typing import Optional
 from unittest import mock
 
 from google.adk.live import _gemini_tts
@@ -34,6 +34,7 @@ from google.adk.live import AudioChunk
 from google.adk.live import GeminiTTS
 from google.adk.live._gemini_tts import _split_segment
 from google.adk.models.google_llm import Gemini
+from google.genai import Client
 from google.genai import errors
 from google.genai import types
 import pytest
@@ -78,7 +79,7 @@ class _FakeSynthesizer:
     self.errors_after_audio: dict[str, Exception] = {}
     # Streamed before the audio of every text.
     self.preamble: list[types.GenerateContentResponse] = []
-    self.metadata_error: Optional[Exception] = None
+    self.metadata_error: Exception | None = None
     self.metadata_requests = 0
 
   async def generate_content_stream(
@@ -140,7 +141,7 @@ async def _text(*deltas: str) -> AsyncIterator[str]:
 
 
 async def _speak(
-    tts: GeminiTTS, *deltas: str, cancel: Optional[asyncio.Event] = None
+    tts: GeminiTTS, *deltas: str, cancel: asyncio.Event | None = None
 ) -> list[Any]:
   return [
       event
@@ -551,3 +552,67 @@ def test_comma_does_not_end_a_segment():
 def test_long_text_without_boundary_is_cut(buffer, max_chars, expected):
   """Text with no boundary is cut at a space, a CJK clause, or `max_chars`."""
   assert _split_segment(buffer, max_chars=max_chars) == expected
+
+
+@pytest.mark.parametrize(
+    ('vertexai', 'is_default', 'model_api_version', 'expected_api_version'),
+    [
+        (False, True, None, 'v1beta'),
+        (False, True, 'v1alpha', 'v1alpha'),
+        (False, False, None, None),
+        (False, False, 'v1alpha', None),
+        (True, True, None, None),
+    ],
+)
+async def test_caller_default_client_api_version(
+    vertexai: bool,
+    is_default: bool,
+    model_api_version: str | None,
+    expected_api_version: str | None,
+):
+  """Caller clients send model api_version or v1beta fallback on TTS calls."""
+  stream_configs: list[types.GenerateContentConfig] = []
+  get_configs: list[Any] = []
+
+  async def fake_stream(*, model: str, contents: str, config: Any):
+    del model
+    stream_configs.append(config)
+
+    async def _gen() -> AsyncIterator[types.GenerateContentResponse]:
+      yield _audio_response(contents.encode())
+
+    return _gen()
+
+  async def fake_get(*, model: str, config: Any = None) -> None:
+    del model
+    get_configs.append(config)
+
+  client = mock.MagicMock(spec=Client)
+  client.vertexai = vertexai
+  client.is_default_api_version = is_default
+  client.aio = SimpleNamespace(
+      models=SimpleNamespace(generate_content_stream=fake_stream, get=fake_get)
+  )
+  tts = GeminiTTS(
+      model=Gemini(
+          model='gemini-tts',
+          client=client,
+          api_version=model_api_version,
+      )
+  )
+
+  await _speak(tts, 'Hello.')
+
+  actual_stream_version = (
+      stream_configs[0].http_options.api_version
+      if stream_configs[0].http_options
+      else None
+  )
+  actual_get_version = (
+      get_configs[0].http_options.api_version
+      if get_configs[0] and get_configs[0].http_options
+      else None
+  )
+  assert actual_stream_version == expected_api_version
+  assert actual_get_version == expected_api_version
+  assert tts._config.http_options is None

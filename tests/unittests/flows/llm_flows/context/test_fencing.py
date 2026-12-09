@@ -12,6 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from unittest import mock
+
 from google.adk.events.event import Event
 from google.adk.flows.llm_flows.context import _fencing
 from google.genai import types
@@ -157,6 +159,68 @@ def test_elide_relayed_part_markers_keeps_undecodable_text_blob_bytes():
   part = types.Part(inline_data=types.Blob(data=raw, mime_type="text/csv"))
   elided = _fencing._elide_relayed_part_markers(part).inline_data.data
   assert elided == b"\xe9\xff," + _fencing.QUOTED_CONTENT_ELIDED.encode("utf-8")
+
+
+def _event_with_every_relayed_part() -> Event:
+  return Event(
+      author="agent_b",
+      content=types.Content(
+          role="model",
+          parts=[
+              types.Part(text="Hello"),
+              types.Part(
+                  function_call=types.FunctionCall(
+                      name="tool", args={"b": 2, "a": 1}
+                  )
+              ),
+              types.Part(
+                  function_response=types.FunctionResponse(
+                      name="tool", response={"ok": True}
+                  )
+              ),
+              types.Part(text="thinking", thought=True),
+          ],
+      ),
+  )
+
+
+def test_present_other_agent_message_equals_validated_content():
+  """The relayed content equals content built through validation."""
+  presented = _fencing._present_other_agent_message(
+      _event_with_every_relayed_part(), include_thoughts=True
+  )
+
+  expected = types.Content()
+  expected.role = "user"
+  expected.parts = [types.Part(text=p.text) for p in presented.content.parts]
+  assert len(presented.content.parts) == 5
+  assert presented.content == expected
+  assert presented.content.model_fields_set == expected.model_fields_set
+  for part, expected_part in zip(presented.content.parts, expected.parts):
+    assert part.model_fields_set == expected_part.model_fields_set
+
+
+def test_present_other_agent_message_skips_part_validation():
+  """Relayed parts are copied from a template rather than validated."""
+  event = _event_with_every_relayed_part()
+  with mock.patch.object(
+      types.Part, "__init__", side_effect=AssertionError("validated a Part")
+  ):
+    presented = _fencing._present_other_agent_message(event)
+
+  assert presented is not None
+
+
+def test_present_other_agent_message_shares_no_parts_between_calls():
+  """Each call returns its own parts, so editing one leaves the next intact."""
+  event = _event_with_every_relayed_part()
+  first = _fencing._present_other_agent_message(event)
+  first.content.parts[0].text = "changed"
+  first.content.parts[1].text = "changed"
+
+  second = _fencing._present_other_agent_message(event)
+  assert second.content.parts[0].text == _fencing.OTHER_AGENT_CONTEXT_PREAMBLE
+  assert "[agent_b] said:" in second.content.parts[1].text
 
 
 def test_fence_tool_description_wraps_in_markers():

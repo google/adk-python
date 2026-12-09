@@ -49,6 +49,8 @@ from google.adk.auth.credential_manager import _rehydrate_custom_scheme
 from google.adk.auth.credential_manager import CredentialManager
 from google.adk.auth.credential_manager import ServiceAccountCredentialExchanger
 from google.adk.auth.credential_service.in_memory_credential_service import InMemoryCredentialService
+from google.adk.auth.exchanger.base_credential_exchanger import BaseCredentialExchanger
+from google.adk.auth.exchanger.base_credential_exchanger import ExchangeResult
 from google.adk.auth.oauth2_discovery import AuthorizationServerMetadata
 from google.adk.auth.refresher import base_credential_refresher
 from google.adk.sessions.in_memory_session_service import InMemorySessionService
@@ -1964,6 +1966,41 @@ class TestCredentialManager:
       )
 
     assert loop_ran_during_exchange == [True]
+    assert result == exchanged_credential
+    assert was_exchanged
+
+  @pytest.mark.asyncio
+  async def test_exchange_credentials_service_account_registered_exchanger_wins(
+      self, service_account_credential, oauth2_auth_scheme
+  ):
+    """A registered service account exchanger overrides the fallback."""
+    auth_config = Mock(spec=AuthConfig)
+    auth_config.auth_scheme = oauth2_auth_scheme
+    exchanged_credential = Mock(spec=AuthCredential)
+    custom_exchanger = AsyncMock(spec=BaseCredentialExchanger)
+    custom_exchanger.exchange.return_value = ExchangeResult(
+        credential=exchanged_credential,
+        was_exchanged=True,
+    )
+
+    manager = CredentialManager(auth_config)
+    manager.register_credential_exchanger(
+        AuthCredentialTypes.SERVICE_ACCOUNT, custom_exchanger
+    )
+
+    with patch.object(
+        ServiceAccountCredentialExchanger,
+        "exchange_credential",
+        autospec=True,
+    ) as mock_fallback:
+      result, was_exchanged = await manager._exchange_credential(
+          service_account_credential
+      )
+
+    custom_exchanger.exchange.assert_awaited_once_with(
+        service_account_credential, oauth2_auth_scheme
+    )
+    mock_fallback.assert_not_called()
     assert result == exchanged_credential
     assert was_exchanged
 

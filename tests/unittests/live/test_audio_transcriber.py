@@ -15,7 +15,6 @@
 """Unit tests for AudioTranscriber in live package."""
 
 from typing import Any
-from typing import Optional
 
 from google.adk.agents.llm_agent import Agent
 from google.adk.live._audio_transcriber import AudioTranscriber
@@ -59,7 +58,7 @@ def _text_content(role: str, text: str) -> types.Content:
   return types.Content(role=role, parts=[types.Part(text=text)])
 
 
-def _audio_entry(role: str, data: Optional[bytes]) -> TranscriptionEntry:
+def _audio_entry(role: str, data: bytes | None) -> TranscriptionEntry:
   return TranscriptionEntry(
       role=role, data=types.Blob(mime_type='audio/pcm', data=data)
   )
