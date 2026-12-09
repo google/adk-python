@@ -84,9 +84,9 @@ Choose the constraints file matching your Python version:
 
 ```bash
 # For example, for Python 3.11
-curl -o constraints-3.11.txt https://raw.githubusercontent.com/google/adk-python/main/constraints-3.11.txt
-pip install google-adk -c constraints-3.11.txt
-rm constraints-3.11.txt
+curl -fL -o constraints-3.11.txt https://raw.githubusercontent.com/google/adk-python/main/constraints-3.11.txt &&
+  python3.11 -m pip install google-adk -c constraints-3.11.txt &&
+  rm constraints-3.11.txt
 ```
 
 To install optional integrations, you can use the following command:
