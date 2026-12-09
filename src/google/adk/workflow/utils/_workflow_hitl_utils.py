@@ -59,9 +59,8 @@ def auth_interrupt_id(node_path: str) -> str:
 def parse_tool_confirmation(response: Any) -> ToolConfirmation:
   """Parses the user's answer to a tool or node confirmation request.
 
-  Resume validation against the `ToolConfirmation` schema yields a dict in
-  which the fields the user left out are None, so those are dropped to fall
-  back to the model defaults.
+  Fields that are None, such as explicit nulls or legacy payloads, are
+  dropped to fall back to the model defaults.
   """
   if isinstance(response, ToolConfirmation):
     return response
