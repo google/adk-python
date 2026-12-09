@@ -17,6 +17,7 @@ from unittest.mock import MagicMock
 from google.adk.events.event_actions import EventActions
 from google.adk.integrations.langchain import LangchainTool
 from google.adk.tools.tool_configs import ToolArgsConfig
+from langchain_core.tools import ToolException
 from langchain_core.tools import tool
 from langchain_core.tools.structured import StructuredTool
 from pydantic import BaseModel
@@ -235,3 +236,72 @@ def test_from_config_overrides_only_the_description_it_sets():
 
   assert langchain_tool.name == "sync_add_with_annotation"
   assert langchain_tool.description == "Adds"
+
+
+@tool(response_format="content_and_artifact")
+def retrieve_with_artifact(query: str):
+  """Retrieve documents for a query."""
+  docs = [{"id": i, "text": f"chunk {i}"} for i in range(2)]
+  return f"Found {len(docs)} docs for {query}", docs
+
+
+def _raise_tool_exception(order_id: str) -> str:
+  raise ToolException(f"order {order_id} not found")
+
+
+error_handling_tool = StructuredTool.from_function(
+    _raise_tool_exception,
+    name="get_order",
+    description="Get an order",
+    handle_tool_error=True,
+)
+
+
+class SearchInput(BaseModel):
+  query: str
+  k: int = 5
+
+
+def _search(query: str, k: int) -> str:
+  return f"top {k} for {query}"
+
+
+tool_with_schema_default = StructuredTool.from_function(
+    _search,
+    name="search",
+    description="Search",
+    args_schema=SearchInput,
+)
+
+
+@pytest.mark.asyncio
+async def test_content_and_artifact_returns_only_content():
+  """LangChain's response_format contract must be honored, not bypassed."""
+  langchain_tool = LangchainTool(tool=retrieve_with_artifact)
+  result = await langchain_tool.run_async(
+      args={"query": "adk"}, tool_context=MagicMock()
+  )
+  assert result == "Found 2 docs for adk"
+
+
+@pytest.mark.asyncio
+async def test_handle_tool_error_returns_text_instead_of_raising():
+  """handle_tool_error must convert ToolException into a tool result."""
+  langchain_tool = LangchainTool(tool=error_handling_tool)
+  result = await langchain_tool.run_async(
+      args={"order_id": "A1"}, tool_context=MagicMock()
+  )
+  assert result == "order A1 not found"
+
+
+@pytest.mark.asyncio
+async def test_args_schema_default_is_applied():
+  """A field with a schema default is optional and gets its default value."""
+  langchain_tool = LangchainTool(tool=tool_with_schema_default)
+  declaration = langchain_tool._get_declaration()
+  assert declaration.parameters.required == ["query"]
+
+  result = await langchain_tool.run_async(
+      args={"query": "adk"}, tool_context=MagicMock()
+  )
+  assert result == "top 5 for adk"

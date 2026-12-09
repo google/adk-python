@@ -14,6 +14,7 @@
 
 from __future__ import annotations
 
+import inspect
 from collections.abc import Callable
 from typing import Any
 
@@ -117,6 +118,50 @@ class LangchainTool(FunctionTool):
     elif hasattr(tool, 'description') and tool.description:
       self.description = tool.description
     # else: keep default from FunctionTool
+
+  @override
+  def _get_mandatory_args(self) -> list[str]:
+    """Return required args from the LangChain tool's schema, when available.
+
+    `FunctionTool` normally derives mandatory parameters from the wrapped
+    callable's Python signature. For a LangChain ``BaseTool`` the model-facing
+    contract is defined by ``args_schema`` instead: a field with a schema
+    default is optional even though the underlying ``func`` has no Python
+    default. Using the raw signature there makes the model's otherwise valid
+    call fail the mandatory-argument check in ``FunctionTool.run_async``.
+    """
+    if isinstance(self._langchain_tool, LangchainBaseTool):
+      schema = getattr(self._langchain_tool, 'args_schema', None)
+      model_fields = getattr(schema, 'model_fields', None)
+      if model_fields:
+        return [
+            name
+            for name, field in model_fields.items()
+            if field.is_required() and name not in self._ignore_params
+        ]
+    return super()._get_mandatory_args()
+
+  @override
+  async def _invoke_callable(
+      self, target: Callable[..., Any], args_to_call: dict[str, Any]
+  ) -> Any:
+    """Invoke a LangChain ``BaseTool`` through its own execution path.
+
+    Calling the wrapped raw ``func``/``coroutine`` directly bypasses the
+    LangChain tool contract: ``response_format="content_and_artifact"`` leaks
+    the raw ``(content, artifact)`` tuple to the model, ``handle_tool_error``
+    lets ``ToolException`` escape and abort the run, and ``args_schema``
+    defaults are never applied. Routing through ``ainvoke`` makes LangChain
+    handle all three. Non-BaseTool duck-typed tools keep the old behavior.
+    """
+    if target is self.func and isinstance(self._langchain_tool, LangchainBaseTool):
+      result = await self._langchain_tool.ainvoke(args_to_call)
+      # Some LangChain versions store an async callable on `func` instead of
+      # `coroutine`, so `ainvoke` can hand back an un-awaited coroutine.
+      if inspect.isawaitable(result):
+        result = await result
+      return result
+    return await super()._invoke_callable(target, args_to_call)
 
   @override
   async def run_async(
