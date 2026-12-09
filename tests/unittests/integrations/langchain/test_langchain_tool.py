@@ -18,6 +18,7 @@ from google.adk.events.event_actions import EventActions
 from google.adk.integrations.langchain import LangchainTool
 from google.adk.tools.tool_configs import ToolArgsConfig
 from langchain_core.tools import tool
+from langchain_core.tools import ToolException
 from langchain_core.tools.structured import StructuredTool
 from pydantic import BaseModel
 import pytest
@@ -235,3 +236,101 @@ def test_from_config_overrides_only_the_description_it_sets():
 
   assert langchain_tool.name == "sync_add_with_annotation"
   assert langchain_tool.description == "Adds"
+
+
+@pytest.mark.asyncio
+async def test_content_and_artifact_returns_only_content():
+  """A content_and_artifact tool returns the content, not the artifact."""
+
+  @tool(response_format="content_and_artifact")
+  def retrieve(query: str):
+    """Retrieve documents."""
+    docs = [{"id": i, "text": f"chunk {i}"} for i in range(2)]
+    return f"Found {len(docs)} docs for {query}", docs
+
+  langchain_tool = LangchainTool(tool=retrieve)
+
+  result = await langchain_tool.run_async(
+      args={"query": "adk"}, tool_context=MagicMock()
+  )
+
+  assert result == "Found 2 docs for adk"
+
+
+@pytest.mark.asyncio
+async def test_handle_tool_error_returns_error_text():
+  """A handled ToolException comes back as text instead of raising."""
+
+  def get_order(order_id: str) -> str:
+    raise ToolException(f"order {order_id} not found")
+
+  order = StructuredTool.from_function(
+      get_order,
+      name="get_order",
+      description="Get an order",
+      handle_tool_error=True,
+  )
+  langchain_tool = LangchainTool(tool=order)
+
+  result = await langchain_tool.run_async(
+      args={"order_id": "A1"}, tool_context=MagicMock()
+  )
+
+  assert result == "order A1 not found"
+
+
+@pytest.mark.asyncio
+async def test_args_schema_default_is_applied_when_omitted():
+  """A schema default fills an argument the model leaves out."""
+
+  class SearchInput(BaseModel):
+    query: str
+    k: int = 5
+
+  def search(query: str, k: int) -> str:
+    return f"top {k} for {query}"
+
+  search_tool = StructuredTool.from_function(
+      search,
+      name="search",
+      description="Search",
+      args_schema=SearchInput,
+  )
+  langchain_tool = LangchainTool(tool=search_tool)
+
+  result = await langchain_tool.run_async(
+      args={"query": "adk"}, tool_context=MagicMock()
+  )
+
+  assert result == "top 5 for adk"
+
+
+@pytest.mark.asyncio
+async def test_missing_required_arg_stays_retryable_error():
+  """Omitting a required schema field returns an error dict, not an exception."""
+
+  class SearchInput(BaseModel):
+    query: str
+    k: int = 5
+
+  def search(query: str, k: int) -> str:
+    return f"top {k} for {query}"
+
+  search_tool = StructuredTool.from_function(
+      search,
+      name="search",
+      description="Search",
+      args_schema=SearchInput,
+  )
+  langchain_tool = LangchainTool(tool=search_tool)
+
+  result = await langchain_tool.run_async(args={}, tool_context=MagicMock())
+
+  assert result == {
+      "error": (
+          "Invoking `search()` failed as the following mandatory input"
+          " parameters are not present:\nquery\nYou could retry calling this"
+          " tool, but it is IMPORTANT for you to provide all the mandatory"
+          " parameters."
+      )
+  }
