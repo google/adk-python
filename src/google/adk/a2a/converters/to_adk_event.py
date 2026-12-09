@@ -46,6 +46,7 @@ from .part_converter import convert_a2a_part_to_genai_part
 from .part_converter import is_file_uri_placeholder
 from .utils import _get_adk_metadata_key
 from .utils import _is_failed_status
+from .utils import A2A_CLIENT_ERROR_CODE
 from .utils import A2A_TASK_FAILED_ERROR_CODE
 from .utils import A2A_TASK_FAILED_ERROR_MESSAGE
 
@@ -269,7 +270,10 @@ def _mark_a2a_task_failed(event: Event | None) -> Event | None:
   """Marks an event produced from a failed A2A task."""
   if event is None:
     return None
-  if not event.error_code:
+  if not event.error_code or event.error_code == A2A_CLIENT_ERROR_CODE:
+    # A2A_CLIENT_ERROR describes a failure on the caller's own client hop, so a
+    # relayed one from a remote agent's nested hop is a remote task failure to
+    # this caller.
     event.error_code = A2A_TASK_FAILED_ERROR_CODE
   if not event.error_message:
     event.error_message = (
@@ -522,6 +526,12 @@ def _extract_all_metadata_fields(metadata: Any) -> dict[str, Any]:
   metadata_dict = _compat.meta_to_dict(metadata)
   if not metadata_dict:
     return {}
+  error_code = _extract_genai_metadata(metadata_dict, "error_code", None)
+  if error_code == A2A_CLIENT_ERROR_CODE:
+    # A2A_CLIENT_ERROR describes a failure on the caller's own client hop, so a
+    # peer must not propagate it through metadata; failed task boundaries map
+    # it to A2A_TASK_FAILED_ERROR_CODE via _mark_a2a_task_failed.
+    error_code = None
   fields = {
       "grounding_metadata": _extract_genai_metadata(
           metadata_dict, "grounding_metadata", genai_types.GroundingMetadata
@@ -534,7 +544,7 @@ def _extract_all_metadata_fields(metadata: Any) -> dict[str, Any]:
           "usage_metadata",
           genai_types.GenerateContentResponseUsageMetadata,
       ),
-      "error_code": _extract_genai_metadata(metadata_dict, "error_code", None),
+      "error_code": error_code,
       "citation_metadata": _extract_genai_metadata(
           metadata_dict, "citation_metadata", genai_types.CitationMetadata
       ),
