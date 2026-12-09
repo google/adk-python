@@ -15,9 +15,11 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import AsyncGenerator
 
 from google.adk.evaluation.eval_case import ConversationScenario
 from google.adk.evaluation.eval_case import Invocation
+from google.adk.evaluation.eval_metrics import BaseCriterion
 from google.adk.evaluation.eval_metrics import EvalMetric
 from google.adk.evaluation.eval_metrics import EvalStatus
 from google.adk.evaluation.eval_metrics import JudgeModelOptions
@@ -30,9 +32,12 @@ from google.adk.evaluation.simulation.per_turn_user_simulator_quality_v1 import 
 from google.adk.evaluation.simulation.per_turn_user_simulator_quality_v1 import PerTurnUserSimulatorQualityV1
 from google.adk.evaluation.simulation.user_simulator_personas import UserBehavior
 from google.adk.evaluation.simulation.user_simulator_personas import UserPersona
+from google.adk.models.base_llm import BaseLlm
+from google.adk.models.llm_request import LlmRequest
 from google.adk.models.llm_response import LlmResponse
 from google.genai import types
 from google.genai import types as genai_types
+import pydantic
 import pytest
 
 
@@ -1066,3 +1071,74 @@ async def test_evaluate_invocations_cancels_in_flight_sibling_calls_on_error(
 
   assert in_flight == 0
   assert cancelled_calls >= 2
+
+
+class _SimQualityJudgeLlm(BaseLlm):
+  """Unregistered BaseLlm that records requests and returns a valid verdict."""
+
+  recorded_requests: list[LlmRequest] = pydantic.Field(
+      default_factory=list, exclude=True
+  )
+
+  async def generate_content_async(
+      self, llm_request: LlmRequest, stream: bool = False
+  ) -> AsyncGenerator[LlmResponse, None]:
+    del stream
+    self.recorded_requests.append(llm_request)
+    yield LlmResponse(
+        content=genai_types.Content(
+            parts=[genai_types.Part(text='```json\n{"is_valid": true}\n```')]
+        )
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("use_base_criterion", [False, True])
+async def test_per_turn_user_simulator_quality_uses_custom_base_llm_instance(
+    mocker,
+    use_base_criterion,
+):
+  """PerTurnUserSimulatorQualityV1 grades with a BaseLlm instance directly."""
+  mocker.patch(
+      "google.adk.evaluation.simulation.per_turn_user_simulator_quality_v1.LLMRegistry",
+      side_effect=AssertionError("LLMRegistry should not be called"),
+  )
+  custom_llm = _SimQualityJudgeLlm(model="unregistered-gateway/sim-judge-v1")
+  options = JudgeModelOptions(judge_model=custom_llm, num_samples=1)
+  if use_base_criterion:
+    criterion = BaseCriterion(
+        threshold=0.75,
+        stop_signal="</finished>",
+        judge_model_options=options,
+    )
+  else:
+    criterion = LlmBackedUserSimulatorCriterion(
+        threshold=0.75,
+        stop_signal="</finished>",
+        judge_model_options=options,
+    )
+  evaluator = PerTurnUserSimulatorQualityV1(
+      EvalMetric(
+          metric_name="per_turn_user_simulator_quality_v1",
+          criterion=criterion,
+      )
+  )
+  invocations = [
+      _create_test_invocation(
+          "turn_0", user_content="start", model_content="m0"
+      ),
+      _create_test_invocation("turn_1", user_content="u1", model_content="m1"),
+  ]
+  scenario = _create_test_conversation_scenario(starting_prompt="start")
+
+  result = await evaluator.evaluate_invocations(
+      actual_invocations=invocations,
+      conversation_scenario=scenario,
+  )
+
+  assert result.overall_eval_status == EvalStatus.PASSED
+  assert len(custom_llm.recorded_requests) == 2
+  assert all(
+      req.model == "unregistered-gateway/sim-judge-v1"
+      for req in custom_llm.recorded_requests
+  )

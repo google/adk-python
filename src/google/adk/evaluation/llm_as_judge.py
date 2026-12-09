@@ -32,6 +32,8 @@ from ..models.llm_request import LlmRequest
 from ..models.llm_response import LlmResponse
 from ..models.registry import LLMRegistry
 from ..utils.context_utils import Aclosing
+from ._judge_model_utils import coerce_criterion as _coerce_criterion
+from ._judge_model_utils import get_judge_model_name as _get_judge_model_name
 from ._retry_options_utils import add_default_retry_options_if_not_present
 from .common import EvalBaseModel
 from .eval_case import ConversationScenario
@@ -98,8 +100,8 @@ class LlmAsJudge(Evaluator, Generic[_CriterionT]):
       if self._eval_metric.criterion is None:
         raise expected_criterion_type_error
 
-      self._criterion: _CriterionT = criterion_type.model_validate(
-          self._eval_metric.criterion.model_dump()
+      self._criterion: _CriterionT = _coerce_criterion(
+          self._eval_metric.criterion, criterion_type
       )
     except ValidationError as e:
       raise expected_criterion_type_error from e
@@ -243,7 +245,7 @@ class LlmAsJudge(Evaluator, Generic[_CriterionT]):
     ):
       auto_rater_prompt = self.format_auto_rater_prompt(actual, expected)
       llm_request = LlmRequest(
-          model=self._judge_model_options.judge_model,
+          model=_get_judge_model_name(self._judge_model_options.judge_model),
           contents=[
               genai_types.Content(
                   parts=[genai_types.Part(text=auto_rater_prompt)],
@@ -306,7 +308,9 @@ class LlmAsJudge(Evaluator, Generic[_CriterionT]):
     return EvaluationResult()
 
   def _setup_auto_rater(self) -> BaseLlm:
-    model_id = self._judge_model_options.judge_model
+    judge_model = self._judge_model_options.judge_model
+    if isinstance(judge_model, BaseLlm):
+      return judge_model
     llm_registry = LLMRegistry()
-    llm_class = llm_registry.resolve(model_id)
-    return llm_class(model=model_id)
+    llm_class = llm_registry.resolve(judge_model)
+    return llm_class(model=judge_model)

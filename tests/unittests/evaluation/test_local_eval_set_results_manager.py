@@ -14,22 +14,44 @@
 
 from __future__ import annotations
 
+from collections.abc import AsyncGenerator
 import json
 import os
 import shutil
 import tempfile
+import threading
 import time
+from typing import Any
 
+from google.adk.agents.llm_agent import LlmAgent
 from google.adk.errors.not_found_error import NotFoundError
 from google.adk.evaluation._eval_set_results_manager_utils import _sanitize_eval_set_result_name
+from google.adk.evaluation.base_eval_service import EvaluateConfig
+from google.adk.evaluation.base_eval_service import EvaluateRequest
+from google.adk.evaluation.base_eval_service import InferenceResult
+from google.adk.evaluation.base_eval_service import InferenceStatus
+from google.adk.evaluation.eval_case import Invocation
+from google.adk.evaluation.eval_config import EvalConfig
+from google.adk.evaluation.eval_config import get_eval_metrics_from_config
+from google.adk.evaluation.eval_metrics import JudgeModelOptions
+from google.adk.evaluation.eval_metrics import LlmAsAJudgeCriterion
 from google.adk.evaluation.eval_result import EvalCaseResult
 from google.adk.evaluation.eval_result import EvalSetResult
 from google.adk.evaluation.eval_result import MethodResult
 from google.adk.evaluation.eval_result import MultiRunCaseSummary
+from google.adk.evaluation.eval_set import EvalCase
 from google.adk.evaluation.evaluator import EvalStatus
+from google.adk.evaluation.in_memory_eval_sets_manager import InMemoryEvalSetsManager
+from google.adk.evaluation.local_eval_service import LocalEvalService
 from google.adk.evaluation.local_eval_set_results_manager import _ADK_EVAL_HISTORY_DIR
 from google.adk.evaluation.local_eval_set_results_manager import _EVAL_SET_RESULT_FILE_EXTENSION
 from google.adk.evaluation.local_eval_set_results_manager import LocalEvalSetResultsManager
+from google.adk.models.base_llm import BaseLlm
+from google.adk.models.llm_request import LlmRequest
+from google.adk.models.llm_response import LlmResponse
+from google.genai import types as genai_types
+from pydantic import Field
+from pydantic import PrivateAttr
 import pytest
 
 
@@ -244,3 +266,138 @@ class TestLocalEvalSetResultsManager:
     )
 
     assert retrieved.multi_run_case_summaries == summaries
+
+
+class _CustomJudgeGatewayLlm(BaseLlm):
+  """Unregistered BaseLlm carrying secrets and unpicklable state."""
+
+  api_key: str = "do-not-serialize-me"
+  client: Any = Field(default_factory=object)
+  _lock: Any = PrivateAttr(default_factory=threading.Lock)
+
+  async def generate_content_async(
+      self, llm_request: LlmRequest, stream: bool = False
+  ) -> AsyncGenerator[LlmResponse, None]:
+    del llm_request, stream
+    yield LlmResponse(
+        content=genai_types.Content(
+            parts=[
+                genai_types.Part(
+                    text=(
+                        '{"reasoning": "ok",'
+                        ' "is_the_agent_response_valid": "valid"}'
+                    )
+                )
+            ]
+        )
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("use_raw_dict", [False, True])
+async def test_local_eval_service_persists_and_reloads_base_llm_judge(
+    tmp_path, mocker, use_raw_dict
+):
+  """LocalEvalService grades with a BaseLlm, persists cleanly, and reloads."""
+  mocker.patch(
+      "google.adk.evaluation.llm_as_judge.LLMRegistry",
+      side_effect=AssertionError("LLMRegistry should not be called"),
+  )
+  custom_llm = _CustomJudgeGatewayLlm(
+      model="unregistered-gateway/e2e-judge-v1",
+      api_key="do-not-serialize-me",
+  )
+  if use_raw_dict:
+    criterion = {
+        "threshold": 0.5,
+        "judge_model_options": {
+            "judge_model": custom_llm,
+            "num_samples": 1,
+        },
+    }
+  else:
+    criterion = LlmAsAJudgeCriterion(
+        threshold=0.5,
+        judge_model_options=JudgeModelOptions(
+            judge_model=custom_llm,
+            num_samples=1,
+        ),
+    )
+  eval_config = EvalConfig(criteria={"final_response_match_v2": criterion})
+  eval_metrics = [
+      m
+      for m in get_eval_metrics_from_config(eval_config)
+      if m.metric_name == "final_response_match_v2"
+  ]
+
+  app_name = "test_app"
+  eval_set_id = "eval_set_1"
+  eval_case_id = "case_1"
+  invocation = Invocation(
+      invocation_id="inv-1",
+      user_content=genai_types.Content(parts=[genai_types.Part(text="hi")]),
+      final_response=genai_types.Content(
+          parts=[genai_types.Part(text="hello")]
+      ),
+  )
+  eval_sets_manager = InMemoryEvalSetsManager()
+  eval_sets_manager.create_eval_set(app_name=app_name, eval_set_id=eval_set_id)
+  eval_sets_manager.add_eval_case(
+      app_name=app_name,
+      eval_set_id=eval_set_id,
+      eval_case=EvalCase(eval_id=eval_case_id, conversation=[invocation]),
+  )
+  results_manager = LocalEvalSetResultsManager(agents_dir=str(tmp_path))
+  service = LocalEvalService(
+      root_agent=LlmAgent(name="test_agent", model=custom_llm),
+      eval_sets_manager=eval_sets_manager,
+      eval_set_results_manager=results_manager,
+  )
+  request = EvaluateRequest(
+      inference_results=[
+          InferenceResult(
+              app_name=app_name,
+              eval_set_id=eval_set_id,
+              eval_case_id=eval_case_id,
+              session_id="session-1",
+              inferences=[invocation],
+              status=InferenceStatus.SUCCESS,
+          )
+      ],
+      evaluate_config=EvaluateConfig(eval_metrics=eval_metrics),
+  )
+
+  case_results = [res async for res in service.evaluate(request)]
+
+  assert len(case_results) == 1
+  assert case_results[0].final_eval_status == EvalStatus.PASSED
+
+  result_ids = results_manager.list_eval_set_results(app_name=app_name)
+  assert len(result_ids) == 1
+  saved_files = list(tmp_path.rglob("*.evalset_result.json"))
+  assert len(saved_files) == 1
+  raw_json = saved_files[0].read_text(encoding="utf-8")
+  assert "unregistered-gateway/e2e-judge-v1" in raw_json
+  assert "do-not-serialize-me" not in raw_json
+
+  reloaded_set_result = results_manager.get_eval_set_result(
+      app_name=app_name,
+      eval_set_result_id=result_ids[0],
+  )
+  reloaded_case = reloaded_set_result.eval_case_results[0]
+  overall_criterion = LlmAsAJudgeCriterion.model_validate(
+      reloaded_case.overall_eval_metric_results[0].criterion.model_dump()
+  )
+  per_inv_criterion = LlmAsAJudgeCriterion.model_validate(
+      reloaded_case.eval_metric_result_per_invocation[0]
+      .eval_metric_results[0]
+      .criterion.model_dump()
+  )
+  assert (
+      overall_criterion.judge_model_options.judge_model
+      == "unregistered-gateway/e2e-judge-v1"
+  )
+  assert (
+      per_inv_criterion.judge_model_options.judge_model
+      == "unregistered-gateway/e2e-judge-v1"
+  )

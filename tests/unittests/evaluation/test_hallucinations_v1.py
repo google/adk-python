@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import asyncio
+from collections.abc import AsyncGenerator
 import json
 
 from google.adk.evaluation.app_details import AgentDetails
@@ -20,6 +21,7 @@ from google.adk.evaluation.app_details import AppDetails
 from google.adk.evaluation.eval_case import Invocation
 from google.adk.evaluation.eval_case import InvocationEvent
 from google.adk.evaluation.eval_case import InvocationEvents
+from google.adk.evaluation.eval_metrics import BaseCriterion
 from google.adk.evaluation.eval_metrics import EvalMetric
 from google.adk.evaluation.eval_metrics import HallucinationsCriterion
 from google.adk.evaluation.eval_metrics import JudgeModelOptions
@@ -27,8 +29,11 @@ from google.adk.evaluation.evaluator import EvalStatus
 from google.adk.evaluation.hallucinations_v1 import _parse_sentences
 from google.adk.evaluation.hallucinations_v1 import _parse_validation_results
 from google.adk.evaluation.hallucinations_v1 import HallucinationsV1Evaluator
+from google.adk.models.base_llm import BaseLlm
+from google.adk.models.llm_request import LlmRequest
 from google.adk.models.llm_response import LlmResponse
 from google.genai import types as genai_types
+import pydantic
 import pytest
 
 
@@ -2328,3 +2333,75 @@ async def test_evaluate_invocations_cancels_in_flight_judge_calls_on_error(
     await metric.evaluate_invocations(invocations)
 
   assert cancelled
+
+
+class _HallucinationsJudgeLlm(BaseLlm):
+  """Unregistered BaseLlm returning deterministic segmenter/validator replies."""
+
+  recorded_requests: list[LlmRequest] = pydantic.Field(
+      default_factory=list, exclude=True
+  )
+
+  async def generate_content_async(
+      self, llm_request: LlmRequest, stream: bool = False
+  ) -> AsyncGenerator[LlmResponse, None]:
+    del stream
+    self.recorded_requests.append(llm_request)
+    if len(self.recorded_requests) == 1:
+      text = "<sentence>The sky is blue.</sentence>"
+    else:
+      text = (
+          "sentence: The sky is blue.\n"
+          "label: supported\n"
+          "rationale: Directly grounded in context.\n"
+          "supporting_excerpt: The sky is blue.\n"
+          "contradicting_excerpt: null\n"
+      )
+    yield LlmResponse(
+        content=genai_types.Content(parts=[genai_types.Part(text=text)])
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("use_base_criterion", [False, True])
+async def test_hallucinations_v1_uses_custom_base_llm_instance(
+    mocker,
+    use_base_criterion,
+):
+  """HallucinationsV1Evaluator grades with a BaseLlm instance directly."""
+  mocker.patch(
+      "google.adk.evaluation.hallucinations_v1.LLMRegistry",
+      side_effect=AssertionError("LLMRegistry should not be called"),
+  )
+  custom_llm = _HallucinationsJudgeLlm(model="unregistered-gateway/halluc-v1")
+  options = JudgeModelOptions(judge_model=custom_llm, num_samples=1)
+  criterion = (
+      BaseCriterion(threshold=0.5, judge_model_options=options)
+      if use_base_criterion
+      else HallucinationsCriterion(threshold=0.5, judge_model_options=options)
+  )
+  evaluator = HallucinationsV1Evaluator(
+      EvalMetric(
+          metric_name="hallucinations_v1",
+          criterion=criterion,
+      )
+  )
+  invocation = Invocation(
+      invocation_id="inv-1",
+      user_content=genai_types.Content(
+          parts=[genai_types.Part(text="What color is the sky?")]
+      ),
+      final_response=genai_types.Content(
+          parts=[genai_types.Part(text="The sky is blue.")]
+      ),
+  )
+
+  result = await evaluator.evaluate_invocations([invocation])
+
+  assert result.overall_score == 1.0
+  assert result.overall_eval_status == EvalStatus.PASSED
+  assert len(custom_llm.recorded_requests) == 2
+  assert all(
+      req.model == "unregistered-gateway/halluc-v1"
+      for req in custom_llm.recorded_requests
+  )
