@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import abc
 from enum import Enum
+from typing import Annotated
 
 from google.genai import types as genai_types
 from pydantic import alias_generators
@@ -25,9 +26,11 @@ from pydantic import Field
 from pydantic import field_validator
 from pydantic import PrivateAttr
 from pydantic import SerializeAsAny
+from pydantic import WithJsonSchema
 from pydantic.json_schema import SkipJsonSchema
 from typing_extensions import TypeAlias
 
+from ..models.base_llm import BaseLlm
 from ..telemetry._token_usage import CACHE_READ_INPUT_TOKENS_MEANING
 from ..telemetry._token_usage import CANDIDATE_OUTPUT_TOKENS_MEANING
 from ..telemetry._token_usage import INPUT_TOKENS_MEANING
@@ -111,10 +114,13 @@ Threshold: TypeAlias = float
 class JudgeModelOptions(EvalBaseModel):
   """Options for an eval metric's judge model."""
 
-  judge_model: str = Field(
+  judge_model: Annotated[
+      str | BaseLlm, WithJsonSchema({"type": "string"})
+  ] = Field(
       default="gemini-2.5-flash",
       description=(
-          "The judge model to use for evaluation. It can be a model name."
+          "The judge model to use for evaluation. It can be a model name or a"
+          " BaseLlm instance."
       ),
   )
 

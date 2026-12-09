@@ -19,7 +19,6 @@ import re
 from typing import ClassVar
 
 from google.genai import types as genai_types
-from pydantic import ValidationError
 from typing_extensions import override
 
 from ...models.base_llm import BaseLlm
@@ -41,7 +40,10 @@ from ..llm_as_judge_utils import build_judge_request_config
 from ..llm_as_judge_utils import gather_cancelling_on_error
 from ..llm_as_judge_utils import get_eval_status
 from ..llm_as_judge_utils import get_text_from_content
+from ..llm_as_judge_utils import get_judge_model_name
 from ..llm_as_judge_utils import Label
+from ..llm_as_judge_utils import resolve_judge_model
+from ..llm_as_judge_utils import validate_judge_criterion
 from .per_turn_user_simulator_quality_prompts import get_per_turn_user_simulator_quality_prompt
 
 
@@ -145,19 +147,11 @@ class PerTurnUserSimulatorQualityV1(Evaluator):
   def _deserialize_criterion(
       self, eval_metric: EvalMetric
   ) -> LlmBackedUserSimulatorCriterion:
-    expected_criterion_type_error = ValueError(
-        f"`{eval_metric.metric_name}` metric expects a criterion of type"
-        f" `{self.criterion_type}`."
+    return validate_judge_criterion(
+        self._eval_metric.criterion,
+        self.criterion_type,
+        eval_metric.metric_name,
     )
-    try:
-      if self._eval_metric.criterion is None:
-        raise expected_criterion_type_error
-
-      return self.criterion_type.model_validate(
-          self._eval_metric.criterion.model_dump()
-      )
-    except ValidationError as e:
-      raise expected_criterion_type_error from e
 
   @override
   async def evaluate_invocations(
@@ -207,10 +201,9 @@ class PerTurnUserSimulatorQualityV1(Evaluator):
     return self._aggregate_conversation_results(results)
 
   def _setup_llm(self) -> BaseLlm:
-    model_id = self._llm_options.judge_model
-    llm_registry = LLMRegistry()
-    llm_class = llm_registry.resolve(model_id)
-    return llm_class(model=model_id)
+    return resolve_judge_model(
+        self._llm_options.judge_model, registry_cls=LLMRegistry
+    )
 
   def _format_llm_prompt(
       self,
@@ -344,7 +337,7 @@ class PerTurnUserSimulatorQualityV1(Evaluator):
     )
 
     llm_request = LlmRequest(
-        model=self._llm_options.judge_model,
+        model=get_judge_model_name(self._llm_options.judge_model),
         contents=[
             genai_types.Content(
                 parts=[genai_types.Part(text=auto_rater_prompt)],

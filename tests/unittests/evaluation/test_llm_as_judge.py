@@ -548,3 +548,63 @@ async def test_evaluate_invocations_cancelled_sample(mock_llm_as_judge, mocker):
 def test_judge_model_options_invalid_parallelism_limit(invalid_limit):
   with pytest.raises(pydantic.ValidationError):
     JudgeModelOptions(parallelism_limit=invalid_limit)
+
+
+@pytest.mark.asyncio
+async def test_llm_as_judge_accepts_base_llm_instance(mocker):
+  """LlmAsJudge uses a pre-built BaseLlm instance without LLMRegistry."""
+  from google.adk.evaluation.eval_metrics import BaseCriterion
+  from google.adk.models.base_llm import BaseLlm
+
+  recorded_models: list[str | None] = []
+
+  class _CustomJudgeLlm(BaseLlm):
+    model: str = "custom-gateway-model"
+
+    async def generate_content_async(self, llm_request, stream=False):
+      del stream
+      recorded_models.append(llm_request.model)
+      yield LlmResponse(
+          content=genai_types.Content(
+              parts=[genai_types.Part(text="auto rater response")],
+              role="model",
+          )
+      )
+
+  custom_llm = _CustomJudgeLlm()
+  mocker.patch(
+      "google.adk.evaluation.llm_as_judge.LLMRegistry",
+      side_effect=AssertionError("LLMRegistry should not be called"),
+  )
+
+  # Also verify BaseCriterion -> LlmAsAJudgeCriterion validation preserves BaseLlm.
+  criterion = BaseCriterion(
+      threshold=0.5,
+      judge_model_options=JudgeModelOptions(
+          judge_model=custom_llm, num_samples=1
+      ),
+  )
+  eval_metric = EvalMetric(
+      metric_name="test_metric", threshold=0.5, criterion=criterion
+  )
+  evaluator = MockLlmAsJudge(
+      eval_metric=eval_metric, criterion_type=LlmAsAJudgeCriterion
+  )
+
+  assert evaluator._judge_model is custom_llm
+  result = await evaluator.evaluate_invocations([
+      Invocation(
+          invocation_id="id1",
+          user_content=genai_types.Content(parts=[genai_types.Part(text="u1")]),
+          final_response=genai_types.Content(
+              parts=[genai_types.Part(text="r1")]
+          ),
+      )
+  ])
+  assert recorded_models == ["custom-gateway-model"]
+  assert result.overall_score == 1.0
+
+
+def test_judge_model_options_json_schema_remains_string():
+  schema = JudgeModelOptions.model_json_schema()
+  assert schema["properties"]["judgeModel"]["type"] == "string"

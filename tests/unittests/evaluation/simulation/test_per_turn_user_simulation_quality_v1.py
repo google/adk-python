@@ -1066,3 +1066,58 @@ async def test_evaluate_invocations_cancels_in_flight_sibling_calls_on_error(
 
   assert in_flight == 0
   assert cancelled_calls >= 2
+
+
+@pytest.mark.asyncio
+async def test_per_turn_user_simulator_quality_accepts_base_llm_instance(mocker):
+  from google.adk.models.base_llm import BaseLlm
+
+  recorded_models: list[str | None] = []
+
+  class _CustomJudgeLlm(BaseLlm):
+    model: str = "custom-sim-judge"
+
+    async def generate_content_async(self, llm_request, stream=False):
+      del stream
+      recorded_models.append(llm_request.model)
+      yield LlmResponse(
+          content=genai_types.Content(
+              parts=[genai_types.Part(text='{"is_valid": "valid"}')],
+              role="model",
+          )
+      )
+
+  custom_llm = _CustomJudgeLlm()
+  mocker.patch(
+      "google.adk.evaluation.simulation.per_turn_user_simulator_quality_v1.LLMRegistry",
+      side_effect=AssertionError("LLMRegistry should not be called"),
+  )
+  evaluator = PerTurnUserSimulatorQualityV1(
+      EvalMetric(
+          metric_name="test_per_turn_user_simulator_quality_v1",
+          threshold=0.75,
+          criterion=LlmBackedUserSimulatorCriterion(
+              threshold=0.75,
+              stop_signal="test stop signal",
+              judge_model_options=JudgeModelOptions(
+                  judge_model=custom_llm, num_samples=1
+              ),
+          ),
+      )
+  )
+  assert evaluator._llm is custom_llm
+  result = await evaluator.evaluate_invocations(
+      actual_invocations=[
+          _create_test_invocation(
+              "turn_0", user_content="start", model_content="m0"
+          ),
+          _create_test_invocation(
+              "turn_1", user_content="u1", model_content="m1"
+          ),
+      ],
+      conversation_scenario=_create_test_conversation_scenario(
+          starting_prompt="start"
+      ),
+  )
+  assert recorded_models == ["custom-sim-judge", "custom-sim-judge"]
+  assert result.overall_score == 1.0
