@@ -485,18 +485,10 @@ class FsspecArtifactService(BaseArtifactService):
       max_depth: int = artifact_util._MAX_ARTIFACT_REFERENCE_DEPTH,
   ) -> types.Part | None:
     artifact_path = self._artifact_path(app_name, user_id, session_id, filename)
-    if version is None:
-      versions = self._versions_under(artifact_path)
-      if not versions:
-        return None
-      version = max(versions)
-    elif version < 0:
+    version_entry = self._read_version(artifact_path, version)
+    if version_entry is None:
       return None
-    key = f"{artifact_path}/{version}"
-
-    metadata = self._backend_adapter.read_metadata(key)
-    if metadata is None:
-      return None
+    _, key, metadata = version_entry
 
     file_uri = metadata.file_uri
     if file_uri:
@@ -653,6 +645,28 @@ class FsspecArtifactService(BaseArtifactService):
       versions.append(version)
     return sorted(versions)
 
+  def _read_version(
+      self, artifact_path: str, version: int | None
+  ) -> tuple[int, str, _ObjectMetadata] | None:
+    """Resolves ``version`` under ``artifact_path`` and reads its metadata.
+
+    ``None`` picks the latest version. Returns ``(version, key, metadata)``, or
+    None if there are no versions, ``version`` is negative, or the version
+    object does not exist.
+    """
+    if version is None:
+      versions = self._versions_under(artifact_path)
+      if not versions:
+        return None
+      version = max(versions)
+    elif version < 0:
+      return None
+    key = f"{artifact_path}/{version}"
+    metadata = self._backend_adapter.read_metadata(key)
+    if metadata is None:
+      return None
+    return version, key, metadata
+
   def _build_artifact_version(
       self,
       version: int,
@@ -738,18 +752,10 @@ class FsspecArtifactService(BaseArtifactService):
       version: int | None,
   ) -> ArtifactVersion | None:
     artifact_path = self._artifact_path(app_name, user_id, session_id, filename)
-    if version is None:
-      versions = self._versions_under(artifact_path)
-      if not versions:
-        return None
-      version = max(versions)
-    elif version < 0:
+    version_entry = self._read_version(artifact_path, version)
+    if version_entry is None:
       return None
-    key = f"{artifact_path}/{version}"
-
-    metadata = self._backend_adapter.read_metadata(key)
-    if metadata is None:
-      return None
+    version, key, metadata = version_entry
     return self._build_artifact_version(version, key, filename, metadata)
 
   async def get_authenticated_url(
@@ -893,18 +899,10 @@ class FsspecArtifactService(BaseArtifactService):
       artifact refers to an external ``file_data`` URI.
     """
     artifact_path = self._artifact_path(app_name, user_id, session_id, filename)
-    if version is None:
-      versions = self._versions_under(artifact_path)
-      if not versions:
-        return None
-      version = max(versions)
-    elif version < 0:
+    version_entry = self._read_version(artifact_path, version)
+    if version_entry is None:
       return None
-    key = f"{artifact_path}/{version}"
-
-    metadata = self._backend_adapter.read_metadata(key)
-    if metadata is None:
-      return None
+    _, key, metadata = version_entry
     file_uri = metadata.file_uri
     if not file_uri:
       return key
