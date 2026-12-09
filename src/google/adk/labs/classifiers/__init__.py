@@ -16,6 +16,8 @@
 
 from ._base_classifier import BaseClassifier
 from ._classifier_node import ClassifierNode
+from ._classifier_node import QuestionsProvider
+from ._classifier_node import RouteSelector
 from ._gemini_decisions_classifier import GeminiDecisionsClassifier
 from ._llm_classifier import LlmClassifier
 from ._types import Answer
@@ -45,7 +47,9 @@ __all__ = [
     'JSONContent',
     'LlmClassifier',
     'Question',
+    'QuestionsProvider',
     'RefusalAnswer',
+    'RouteSelector',
     'Score',
     'ScoreAnswer',
 ]
