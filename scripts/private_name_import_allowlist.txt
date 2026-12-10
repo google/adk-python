@@ -133,9 +133,6 @@ src/google/adk/evaluation/hallucinations_v1.py: google.adk.evaluation.evaluator.
 src/google/adk/evaluation/llm_as_judge.py: google.adk.evaluation.eval_metrics._get_metric_threshold
 src/google/adk/evaluation/llm_as_judge.py: google.adk.evaluation.evaluator._validate_invocation_lengths
 src/google/adk/evaluation/local_eval_service.py: google.adk.evaluation.evaluation_generator._get_eval_session_app_name_and_user_id
-src/google/adk/evaluation/metric_evaluator_registry.py: google.adk.evaluation._efficiency_evaluators._InferenceCallCountV1Evaluator
-src/google/adk/evaluation/metric_evaluator_registry.py: google.adk.evaluation._efficiency_evaluators._TokenUsageV1Evaluator
-src/google/adk/evaluation/metric_evaluator_registry.py: google.adk.evaluation._efficiency_evaluators._ToolCallCountV1Evaluator
 src/google/adk/evaluation/metric_evaluator_registry.py: google.adk.evaluation._tool_parameter_match_evaluator._ToolParameterMatchEvaluator
 src/google/adk/evaluation/metric_evaluator_registry.py: google.adk.evaluation.custom_metric_evaluator._CustomMetricEvaluator
 src/google/adk/evaluation/multi_turn_task_success_evaluator.py: google.adk.evaluation.eval_metrics._get_metric_threshold
