@@ -20,6 +20,7 @@ import warnings
 
 from google.adk.environment._base_environment import BaseEnvironment
 from google.adk.environment._base_environment import ExecutionResult
+from google.adk.environment._base_environment import resolve_sandbox_path
 from google.adk.environment._environment_scope import EnvironmentScope
 import pytest
 
@@ -251,3 +252,114 @@ def test_environment_scope_is_exported():
   from google.adk import environment
 
   assert environment.EnvironmentScope is EnvironmentScope
+
+
+@pytest.mark.parametrize(
+    ("path", "expected"),
+    [
+        ("notes.txt", "/workspace/notes.txt"),
+        ("sub/nested/file.txt", "/workspace/sub/nested/file.txt"),
+        ("./notes.txt", "/workspace/notes.txt"),
+        # '..' segments that stay inside the workspace are normalized away.
+        ("sub/../notes.txt", "/workspace/notes.txt"),
+        (".", "/workspace"),
+        # Absolute paths under the workspace root are validated and
+        # normalized, like relative ones.
+        ("/workspace/notes.txt", "/workspace/notes.txt"),
+        ("/workspace/sub/../notes.txt", "/workspace/notes.txt"),
+        ("//workspace/sub/../notes.txt", "/workspace/notes.txt"),
+    ],
+)
+def test_resolve_sandbox_path_anchors_and_normalizes_paths(path, expected):
+  assert resolve_sandbox_path(path, workspace_root="/workspace") == expected
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "..",
+        "../outside.txt",
+        "subdir/../../etc/passwd",
+        "a/../../b",
+        # A sibling directory that shares the root's name as a prefix.
+        "../workspace-other/notes.txt",
+    ],
+)
+def test_resolve_sandbox_path_rejects_relative_escape(path):
+  with pytest.raises(ValueError, match="escapes working directory"):
+    resolve_sandbox_path(path, workspace_root="/workspace")
+
+
+@pytest.mark.parametrize(
+    "path", ["/etc/passwd", "/tmp/notes.txt", "/workspacex/../../etc"]
+)
+def test_resolve_sandbox_path_passes_outer_absolute_paths_through(path):
+  """Absolute paths outside the workspace follow the documented contract."""
+  assert resolve_sandbox_path(path, workspace_root="/workspace") == path
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        # The same `..` escape as the relative rule refuses, spelled with the
+        # workspace prefix; the kernel collapses it outside the workspace.
+        "/workspace/../../etc/passwd",
+        "/workspace/sub/../../etc/passwd",
+        "/workspace/../outside.txt",
+        "/workspace/../workspace-other/notes.txt",
+        # PurePosixPath preserves exactly two leading slashes and the kernel
+        # collapses them, so the same traversal with a '//' prefix must be
+        # refused too.
+        "//workspace/../../etc/passwd",
+        "//workspace/sub/../../etc/passwd",
+    ],
+)
+def test_resolve_sandbox_path_rejects_absolute_traversal_under_root(path):
+  with pytest.raises(ValueError, match="escapes working directory"):
+    resolve_sandbox_path(path, workspace_root="/workspace")
+
+
+def test_resolve_sandbox_path_canonicalizes_leading_double_slash():
+  # Exactly two leading slashes survive PurePosixPath, so they are collapsed
+  # before the prefix check; outer absolute paths come back canonicalized.
+  assert (
+      resolve_sandbox_path("//etc/passwd", workspace_root="/workspace")
+      == "/etc/passwd"
+  )
+  assert (
+      resolve_sandbox_path(
+          "//workspaces/../../etc", workspace_root="/workspace"
+      )
+      == "/workspaces/../../etc"
+  )
+
+
+def test_resolve_sandbox_path_accepts_pathlike():
+  assert (
+      resolve_sandbox_path(Path("notes.txt"), workspace_root="/workspace")
+      == "/workspace/notes.txt"
+  )
+
+
+async def test_default_release_does_nothing():
+  """An environment without release support accepts a release call."""
+  from google.adk.agents.context import Context
+  from google.adk.agents.invocation_context import InvocationContext
+  from google.adk.sessions.in_memory_session_service import InMemorySessionService
+  from google.adk.sessions.session import Session
+
+  with warnings.catch_warnings():
+    warnings.simplefilter("ignore", DeprecationWarning)
+    environment = _define_current_environment()()
+  session = Session(id="s1", app_name="app", user_id="alice")
+  ctx = Context(
+      InvocationContext(
+          invocation_id="inv",
+          session=session,
+          session_service=InMemorySessionService(),
+      )
+  )
+
+  assert await environment.release(ctx) is None
+  assert session.state == {}
+  assert not ctx.actions.state_delta

@@ -18,6 +18,7 @@ Verifies that EditFileTool correctly handles line break differences.
 """
 
 from pathlib import Path
+from unittest import mock
 
 from google.adk.environment._local_environment import LocalEnvironment
 from google.adk.tools.environment._edit_file_tool import EditFileTool
@@ -231,3 +232,61 @@ class TestEditFileTool:
     assert result["status"] == "error"
     assert "cannot be encoded" in result["error"]
     assert await env.read_file("notes.py") == original
+
+  @pytest.mark.asyncio
+  async def test_edit_file_returns_error_on_path_escape(
+      self, env: LocalEnvironment
+  ):
+    """A path the environment rejects returns an error instead of raising."""
+    tool = EditFileTool(env)
+
+    args = {
+        "path": "../outside.txt",
+        "old_string": "line1",
+        "new_string": "replaced",
+    }
+
+    result = await tool.run_async(args=args, tool_context=None)
+
+    assert result["status"] == "error"
+    assert "escapes working directory" in result["error"]
+
+  @pytest.mark.asyncio
+  async def test_edit_file_returns_error_on_absolute_traversal(
+      self, env: LocalEnvironment
+  ):
+    """An absolute path under the workdir that normalizes outside errors."""
+    tool = EditFileTool(env)
+    working_dir = str(env.working_dir)
+
+    args = {
+        "path": f"{working_dir}/../outside.txt",
+        "old_string": "line1",
+        "new_string": "replaced",
+    }
+
+    result = await tool.run_async(args=args, tool_context=None)
+
+    assert result["status"] == "error"
+    assert "escapes working directory" in result["error"]
+
+  @pytest.mark.asyncio
+  async def test_edit_file_returns_error_when_write_is_rejected(
+      self, env: LocalEnvironment
+  ):
+    """A write the environment rejects returns an error instead of raising."""
+    tool = EditFileTool(env)
+    await env.write_file("test.txt", "line1\nline2")
+
+    args = {
+        "path": "test.txt",
+        "old_string": "line1",
+        "new_string": "replaced",
+    }
+
+    with mock.patch.object(
+        env, "write_file", side_effect=ValueError("Content too large")
+    ):
+      result = await tool.run_async(args=args, tool_context=None)
+
+    assert result == {"status": "error", "error": "Content too large"}

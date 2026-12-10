@@ -170,6 +170,7 @@ converters used along the way:
 | :--- | :--- | :--- | :--- |
 | `execute_interceptors` | `list[ExecuteInterceptor] \| None` | `None` | The hooks described above. |
 | `a2a_part_converter` | callable | `convert_a2a_part_to_genai_part` | Turns an inbound A2A part into a GenAI part. |
+| `file_uri_policy` | `FileUriPolicy \| None` | `None` | Controls which inbound file URIs reach the model. Defaults to denying all URIs; mutually exclusive with a custom `a2a_part_converter`. |
 | `gen_ai_part_converter` | callable | `convert_genai_part_to_a2a_part` | Turns an outbound GenAI part into an A2A part. |
 | `request_converter` | callable | `convert_a2a_request_to_agent_run_request` | Turns the A2A request into runner arguments. |
 | `event_converter` | callable | `convert_event_to_a2a_events` | Turns one ADK event into A2A events. Used by the legacy implementation. |

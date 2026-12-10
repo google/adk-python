@@ -18,7 +18,6 @@ from __future__ import annotations
 
 import logging
 from typing import Any
-from typing import Optional
 from typing import TYPE_CHECKING
 
 from typing_extensions import override
@@ -64,7 +63,7 @@ class EnvironmentToolset(BaseToolset):
       self,
       *,
       environment: BaseEnvironment,
-      max_output_chars: Optional[int] = None,
+      max_output_chars: int | None = None,
       **kwargs: Any,
   ):
     """Create an environment toolset.
@@ -106,7 +105,7 @@ class EnvironmentToolset(BaseToolset):
   @override
   async def get_tools(
       self,
-      readonly_context: Optional[ReadonlyContext] = None,
+      readonly_context: ReadonlyContext | None = None,
   ) -> list[BaseTool]:
     return [
         ExecuteTool(self._environment, max_output_chars=self._max_output_chars),

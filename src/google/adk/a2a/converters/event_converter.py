@@ -32,6 +32,7 @@ from ...agents.invocation_context import InvocationContext
 from ...events._internal_metadata import public_metadata
 from ...events.event import Event
 from ...utils._function_call_names import REQUEST_EUC_FUNCTION_CALL_NAME
+from ._file_uri_policy import DisallowedFileUriError
 from .part_converter import A2A_DATA_PART_METADATA_IS_LONG_RUNNING_KEY
 from .part_converter import A2A_DATA_PART_METADATA_TYPE_FUNCTION_CALL
 from .part_converter import A2A_DATA_PART_METADATA_TYPE_KEY
@@ -41,6 +42,7 @@ from .part_converter import convert_genai_part_to_a2a_part
 from .part_converter import GenAIPartToA2APartConverter
 from .utils import _get_adk_metadata_key
 from .utils import _is_failed_status
+from .utils import A2A_CLIENT_ERROR_CODE
 from .utils import A2A_TASK_FAILED_ERROR_CODE
 from .utils import A2A_TASK_FAILED_ERROR_MESSAGE
 
@@ -62,7 +64,10 @@ def _extract_text_from_event(event: Event) -> str:
 
 def _mark_a2a_task_failed(event: Event) -> Event:
   """Marks an event produced from a failed A2A task."""
-  if not event.error_code:
+  if not event.error_code or event.error_code == A2A_CLIENT_ERROR_CODE:
+    # A2A_CLIENT_ERROR describes a failure on the caller's own client hop, so a
+    # relayed one from a remote agent's nested hop is a remote task failure to
+    # this caller.
     event.error_code = A2A_TASK_FAILED_ERROR_CODE
   if not event.error_message:
     event.error_message = (
@@ -370,7 +375,7 @@ def convert_a2a_message_to_event(
         if not isinstance(parts, list):
           parts = [parts] if parts else []
         if not parts:
-          logger.warning("Failed to convert A2A part, skipping: %s", a2a_part)
+          logger.warning("Skipping an A2A part with no GenAI equivalent")
           continue
 
         # Check for long-running tools
@@ -390,15 +395,15 @@ def convert_a2a_message_to_event(
 
         output_parts.extend(parts)
 
+      except DisallowedFileUriError:
+        continue
       except Exception as e:
         logger.error("Failed to convert A2A part: %s, error: %s", a2a_part, e)
         # Continue processing other parts instead of failing completely
         continue
 
     if not output_parts:
-      logger.warning(
-          "No parts could be converted from A2A message %s", a2a_message
-      )
+      logger.warning("No parts could be converted from A2A message")
 
     return Event(
         invocation_id=(

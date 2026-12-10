@@ -28,8 +28,9 @@ import logging
 from typing import Any
 from typing import TYPE_CHECKING
 
+from ..events import _rewind_events
 from ..events._branch_path import _BranchPath
-from ..events._node_path_builder import _NodePathBuilder
+from ..events._node_path_builder import NodePathBuilder
 from ..telemetry import node_tracing
 from ._errors import DynamicNodeFailError
 from .utils._retry_utils import _delegates_item_retry
@@ -346,17 +347,15 @@ class NodeRunner:
     )
 
     if ic.session and ic.session.events:
-      from ..events._rewind_events import _apply_rewinds
-
       node_path = ctx.node_path
-      node_path_builder = _NodePathBuilder.from_string(node_path)
+      node_path_builder = NodePathBuilder.from_string(node_path)
 
       def _has_node_event(events: list[Event]) -> bool:
         for ev in events:
           if ic.invocation_id and ev.invocation_id != ic.invocation_id:
             continue
           if ev.node_info is not None and ev.node_info.path:
-            ev_path = _NodePathBuilder.from_string(ev.node_info.path)
+            ev_path = NodePathBuilder.from_string(ev.node_info.path)
             if ev_path == node_path_builder or ev_path.is_descendant_of(
                 node_path_builder
             ):
@@ -368,7 +367,7 @@ class NodeRunner:
         # Nothing has indexed the session, so scan it here. Rewinds only drop
         # events, so no raw match means no live match either.
         live_events = (
-            _apply_rewinds(ic.session.events)
+            _rewind_events.get_active_events(ic.session.events)
             if self._prior_interrupt_ids or _has_node_event(ic.session.events)
             else []
         )

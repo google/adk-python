@@ -34,6 +34,7 @@ from google.adk.a2a.converters.event_converter import convert_a2a_message_to_eve
 from google.adk.a2a.converters.event_converter import convert_a2a_task_to_event
 from google.adk.a2a.converters.event_converter import convert_event_to_a2a_events
 from google.adk.a2a.converters.part_converter import convert_genai_part_to_a2a_part
+from google.adk.a2a.converters.utils import A2A_CLIENT_ERROR_CODE
 from google.adk.a2a.converters.utils import A2A_TASK_FAILED_ERROR_CODE
 from google.adk.a2a.converters.utils import ADK_METADATA_KEY_PREFIX
 from google.adk.agents.invocation_context import InvocationContext
@@ -941,6 +942,25 @@ class TestA2AToEventConverters:
     result = _mark_a2a_task_failed(event)
     assert result.error_code == "SAFETY"
     assert result.error_message == "Blocked"
+
+  def test_convert_a2a_task_to_event_failed_status_maps_relayed_client_error(
+      self,
+  ):
+    """Test failed A2A task status remaps relayed A2A_CLIENT_ERROR."""
+    from google.adk.a2a.converters.event_converter import _mark_a2a_task_failed
+
+    event = Event(
+        author="test-author",
+        invocation_id="inv-1",
+        error_code=A2A_CLIENT_ERROR_CODE,
+        content=genai_types.Content(
+            role="model",
+            parts=[genai_types.Part.from_text(text="Nested hop failed")],
+        ),
+    )
+    result = _mark_a2a_task_failed(event)
+    assert result.error_code == A2A_TASK_FAILED_ERROR_CODE
+    assert result.error_message == "Nested hop failed"
 
   def test_convert_a2a_task_to_event_failed_status_without_message(self):
     """Test failed A2A task without a message still emits an error event."""

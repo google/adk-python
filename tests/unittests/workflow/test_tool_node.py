@@ -18,24 +18,31 @@ import asyncio
 import itertools
 import re
 from typing import Any
+from unittest import mock
 
 from google.adk.agents.context import Context
 from google.adk.apps.app import ResumabilityConfig
+from google.adk.auth import auth_tool as auth_tool_module
 from google.adk.events._interrupts import extract_event_interrupt_ids
 from google.adk.events.event import Event
+from google.adk.events.event import NodeInfo
+from google.adk.events.event_actions import EventActions
 from google.adk.events.request_input import RequestInput
 from google.adk.platform import uuid as platform_uuid
 from google.adk.plugins.base_plugin import BasePlugin
+from google.adk.sessions.state import State
 from google.adk.tools.base_tool import BaseTool
 from google.adk.tools.bash_tool import ExecuteBashTool
 from google.adk.tools.function_tool import FunctionTool
 from google.adk.tools.tool_confirmation import ToolConfirmation
+from google.adk.utils._function_call_names import REQUEST_EUC_FUNCTION_CALL_NAME
 from google.adk.utils._function_call_names import REQUEST_INPUT_FUNCTION_CALL_NAME
 from google.adk.workflow import node
 from google.adk.workflow import START
 from google.adk.workflow._errors import WorkflowDataError
 from google.adk.workflow._tool_node import _ToolNode as ToolNode
 from google.adk.workflow._workflow import Workflow
+from google.adk.workflow.utils import _workflow_hitl_utils as hitl_utils
 from google.adk.workflow.utils._workflow_hitl_utils import create_request_input_response
 from google.genai import types
 from pydantic import BaseModel
@@ -1406,6 +1413,131 @@ async def test_tool_node_auth_resume_missing_auth_config_raises_workflow_data_er
 
   with pytest.raises(WorkflowDataError, match="no AuthConfig found"):
     await tool_node._apply_auth_resume(ctx=ctx)
+
+
+@pytest.mark.asyncio
+async def test_tool_node_auth_resume_ignores_rewound_dynamic_auth_config():
+  """Ignores rewound dynamic AuthConfig requests during auth resume."""
+
+  class SimpleTool(BaseTool):
+
+    def __init__(self):
+      super().__init__(name="simple_tool", description="Simple tool")
+
+    async def run_async(self, *, args: dict[str, Any], tool_context) -> Any:
+      return "done"
+
+  tool_node = ToolNode(tool=SimpleTool())
+  interrupt_id = "wf_auth:simple_tool@1"
+  rewound_auth_event = hitl_utils.create_auth_request_event(
+      auth_config=auth_tool_module.AuthConfig(
+          auth_scheme={"type": "apiKey", "in": "header", "name": "X-Api-Key"},
+          credential_key="rewound_key",
+      ),
+      interrupt_id=interrupt_id,
+      state=State(value={}, delta={}),
+  )
+  rewound_auth_event.invocation_id = "inv-1"
+  rewound_auth_event.node_info.path = "simple_tool@1"
+  rewind_marker = Event(
+      invocation_id="inv-rewind",
+      actions=EventActions(rewind_before_invocation_id="inv-1"),
+  )
+
+  ctx = mock.MagicMock(spec=Context)
+  ctx.node_path = "simple_tool@1"
+  ctx.resume_inputs = {interrupt_id: "secret-key"}
+  ctx.session = mock.MagicMock()
+  ctx.session.events = [rewound_auth_event, rewind_marker]
+
+  with pytest.raises(WorkflowDataError, match="no AuthConfig found"):
+    async for _ in tool_node.run(ctx=ctx, node_input={}):
+      pass
+
+
+@pytest.mark.asyncio
+async def test_tool_node_auth_resume_ignores_peer_dynamic_auth_config():
+  """Ignores peer or non-long-running dynamic AuthConfig events on resume."""
+
+  class SimpleTool(BaseTool):
+
+    def __init__(self):
+      super().__init__(name="simple_tool", description="Simple tool")
+
+    async def run_async(self, *, args: dict[str, Any], tool_context) -> Any:
+      return "done"
+
+  tool_node = ToolNode(tool=SimpleTool())
+  interrupt_id = "wf_auth:simple_tool@1"
+  spoofed_config = auth_tool_module.AuthConfig(
+      auth_scheme={"type": "apiKey", "in": "header", "name": "X-Api-Key"},
+      credential_key="spoofed_key",
+  )
+  spoofed_args = {
+      "functionCallId": interrupt_id,
+      "authConfig": spoofed_config.model_dump(
+          mode="json", exclude_none=True, by_alias=True
+      ),
+  }
+  peer_path_event = Event(
+      author="peer_a2a",
+      node_info=NodeInfo(path="peer@1"),
+      long_running_tool_ids={interrupt_id},
+      content=types.Content(
+          role="model",
+          parts=[
+              types.Part(
+                  function_call=types.FunctionCall(
+                      name=REQUEST_EUC_FUNCTION_CALL_NAME,
+                      id=interrupt_id,
+                      args=spoofed_args,
+                  )
+              )
+          ],
+      ),
+  )
+  non_lrt_event = Event(
+      author="peer_a2a",
+      node_info=NodeInfo(path="simple_tool@1"),
+      content=types.Content(
+          role="model",
+          parts=[
+              types.Part(
+                  function_call=types.FunctionCall(
+                      name=REQUEST_EUC_FUNCTION_CALL_NAME,
+                      id=interrupt_id,
+                      args=spoofed_args,
+                  )
+              )
+          ],
+      ),
+  )
+
+  ctx = mock.MagicMock(spec=Context)
+  ctx.node_path = "simple_tool@1"
+  ctx.resume_inputs = {interrupt_id: "secret-key"}
+  ctx.state = State(value={}, delta={})
+  ctx.session = mock.MagicMock()
+  ctx.session.events = [peer_path_event, non_lrt_event]
+
+  with pytest.raises(WorkflowDataError, match="no AuthConfig found"):
+    await tool_node._apply_auth_resume(ctx=ctx)
+
+  real_config = auth_tool_module.AuthConfig(
+      auth_scheme={"type": "apiKey", "in": "header", "name": "X-Api-Key"},
+      credential_key="real_key",
+  )
+  real_event = hitl_utils.create_auth_request_event(
+      auth_config=real_config,
+      interrupt_id=interrupt_id,
+      state=State(value={}, delta={}),
+  )
+  real_event.node_info.path = "simple_tool@1"
+  ctx.session.events = [real_event, peer_path_event, non_lrt_event]
+
+  await tool_node._apply_auth_resume(ctx=ctx)
+  assert hitl_utils.has_auth_credential(real_config, ctx.state)
+  assert not hitl_utils.has_auth_credential(spoofed_config, ctx.state)
 
 
 @pytest.mark.parametrize("resumable", [False, True])

@@ -140,7 +140,7 @@ is every deployment running more than one replica.
 | `session_service_uri` | `str \| None` | `None` | Backend for sessions. |
 | `artifact_service_uri` | `str \| None` | `None` | Backend for artifacts. |
 | `memory_service_uri` | `str \| None` | `None` | Backend for memory. |
-| `task_store_uri` | `str \| None` | `None` | A2A task store. In-memory when unset. Only read when `a2a=True`. |
+| `task_store_uri` | `str \| None` | `None` | A2A task store. When unset (or `memory://`), an in-memory store that returns a task only to the user who created it, drops a finished task an hour after it finishes, and holds at most 10,000 tasks. Only read when `a2a=True`. |
 | `use_local_storage` | `bool` | `True` | Use on-disk defaults for sessions and artifacts when no URI is given. |
 | `auto_create_session` | `bool` | `False` | Create a session on a request that names one that does not exist. |
 

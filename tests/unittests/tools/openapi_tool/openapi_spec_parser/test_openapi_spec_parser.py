@@ -13,13 +13,12 @@
 # limitations under the License.
 
 from typing import Any
-from typing import Dict
 
 from google.adk.tools.openapi_tool.openapi_spec_parser.openapi_spec_parser import OpenApiSpecParser
 import pytest
 
 
-def create_minimal_openapi_spec() -> Dict[str, Any]:
+def create_minimal_openapi_spec() -> dict[str, Any]:
   """Creates a minimal valid OpenAPI spec."""
   return {
       "openapi": "3.1.0",
@@ -220,7 +219,7 @@ def test_parse_spec_with_circular_reference(openapi_spec_generator):
 
   op = parsed_operations[0]
   assert op.return_value.type_value.__origin__ is dict
-  assert op.return_value.type_hint == "Dict[str, Any]"
+  assert op.return_value.type_hint == "dict[str, Any]"
 
 
 def test_parse_no_paths(openapi_spec_generator):
