@@ -34,6 +34,7 @@ from google.genai.types import FunctionDeclaration
 import httpx
 from typing_extensions import override
 
+from ... import _url_validator
 from ....agents.readonly_context import ReadonlyContext
 from ....auth.auth_credential import AuthCredential
 from ....auth.auth_credential import AuthCredentialTypes
@@ -44,14 +45,6 @@ from ....features import is_feature_enabled
 from ....utils import _mtls_utils
 from ..._gemini_schema_util import _to_gemini_schema
 from ..._gemini_schema_util import _to_snake_case
-from ..._url_validator import _get_proxy_url
-from ..._url_validator import _is_blocked_address
-from ..._url_validator import _is_blocked_hostname
-from ..._url_validator import _parse_ip_literal
-from ..._url_validator import _parse_request_target
-from ..._url_validator import _reject_blocked_proxied_hostname
-from ..._url_validator import _resolve_direct_addresses
-from ..._url_validator import _ResolvedAddress
 from ...base_tool import BaseTool
 from ...tool_context import ToolContext
 from ..auth.auth_helpers import _json_to_auth_credential
@@ -968,27 +961,27 @@ class _ValidatedTarget:
   """A URL that passed SSRF validation, with its resolved addresses cached."""
 
   hostname: str
-  addresses: tuple[_ResolvedAddress, ...] | None
+  addresses: tuple[_url_validator.ResolvedAddress, ...] | None
 
 
 def _uses_proxy(client: httpx.AsyncClient | None, url: str) -> bool:
   """Returns whether ``client`` routes ``url`` through a proxy."""
   if client is None:
-    return bool(_get_proxy_url(url))
+    return bool(_url_validator.get_proxy_url(url))
   default_transport = getattr(client, "_transport", None)
   if (
       isinstance(default_transport, httpx.AsyncBaseTransport)
       and client._transport_for_url(httpx.URL(url)) is not default_transport
   ):
     return True
-  return bool(client.trust_env and _get_proxy_url(url))
+  return bool(client.trust_env and _url_validator.get_proxy_url(url))
 
 
 async def _validate_url(
     url: str, *, client: httpx.AsyncClient | None = None
 ) -> _ValidatedTarget:
   """Validates ``url`` against SSRF rules and resolves its addresses."""
-  _parse_request_target(url)
+  _url_validator.parse_request_target(url)
   try:
     hostname = httpx.URL(url).raw_host.decode("ascii")
   except httpx.InvalidURL as exc:
@@ -996,25 +989,31 @@ async def _validate_url(
   if not hostname:
     raise ValueError(f"URL is missing a hostname: {url}")
 
-  if _is_blocked_hostname(hostname):
+  if _url_validator.is_blocked_hostname(hostname):
     raise ValueError(f"Blocked host: {hostname}")
 
-  parsed_ip_literal = _parse_ip_literal(hostname)
-  if parsed_ip_literal is not None and _is_blocked_address(parsed_ip_literal):
+  parsed_ip_literal = _url_validator.parse_ip_literal(hostname)
+  if parsed_ip_literal is not None and _url_validator.is_blocked_address(
+      parsed_ip_literal
+  ):
     raise ValueError(f"Blocked host: {hostname}")
 
   if _uses_proxy(client, url):
     if parsed_ip_literal is None:
-      await asyncio.to_thread(_reject_blocked_proxied_hostname, hostname)
+      await asyncio.to_thread(
+          _url_validator.reject_blocked_proxied_hostname, hostname
+      )
     return _ValidatedTarget(
         hostname=hostname,
         addresses=None,
     )
 
   if parsed_ip_literal is not None:
-    addresses: tuple[_ResolvedAddress, ...] = (parsed_ip_literal,)
+    addresses: tuple[_url_validator.ResolvedAddress, ...] = (parsed_ip_literal,)
   else:
-    addresses = await asyncio.to_thread(_resolve_direct_addresses, hostname)
+    addresses = await asyncio.to_thread(
+        _url_validator.resolve_direct_addresses, hostname
+    )
 
   return _ValidatedTarget(
       hostname=hostname,
