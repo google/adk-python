@@ -24,12 +24,12 @@ from google.adk.features._feature_decorator import experimental
 from google.adk.features._feature_decorator import stable
 from google.adk.features._feature_decorator import working_in_progress
 from google.adk.features._feature_registry import _FEATURE_REGISTRY
-from google.adk.features._feature_registry import _get_feature_config
-from google.adk.features._feature_registry import _register_feature
 from google.adk.features._feature_registry import _WARNED_FEATURES
 from google.adk.features._feature_registry import FeatureConfig
 from google.adk.features._feature_registry import FeatureName
 from google.adk.features._feature_registry import FeatureStage
+from google.adk.features._feature_registry import get_feature_config
+from google.adk.features._feature_registry import register_feature
 from google.adk.features._feature_registry import temporary_feature_override
 import pydantic
 import pytest
@@ -84,12 +84,12 @@ def reset_env_and_registry(monkeypatch):
       monkeypatch.delenv(key, raising=False)
 
   # Add an existing feature to the registry
-  _register_feature(
+  register_feature(
       "ENABLED_EXPERIMENTAL_FEATURE",
       FeatureConfig(FeatureStage.EXPERIMENTAL, default_on=True),
   )
 
-  _register_feature(
+  register_feature(
       "EXPERIMENTAL_FUNCTION",
       FeatureConfig(FeatureStage.EXPERIMENTAL, default_on=True),
   )
@@ -268,7 +268,7 @@ def real_experimental_feature():
       (
           name
           for name in FeatureName
-          if _get_feature_config(name).stage == FeatureStage.EXPERIMENTAL
+          if get_feature_config(name).stage == FeatureStage.EXPERIMENTAL
       ),
       None,
   )

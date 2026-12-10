@@ -19,9 +19,9 @@ fail, so every result has an `EvalStatus` of `INFORMATIONAL`.
 """
 
 from google.adk.evaluation._efficiency_evaluators import _InferenceCallCountV1Evaluator
-from google.adk.evaluation._efficiency_evaluators import _InvocationDurationV1Evaluator
 from google.adk.evaluation._efficiency_evaluators import _TokenUsageV1Evaluator
 from google.adk.evaluation._efficiency_evaluators import _ToolCallCountV1Evaluator
+from google.adk.evaluation._efficiency_evaluators import InvocationDurationV1Evaluator
 from google.adk.evaluation.eval_case import IntermediateData
 from google.adk.evaluation.eval_case import Invocation
 from google.adk.evaluation.eval_case import InvocationEvent
@@ -152,7 +152,7 @@ def test_tool_call_count_never_fails_even_for_high_counts():
         ),
         (_TokenUsageV1Evaluator, PrebuiltMetrics.TOKEN_USAGE_V1.value),
         (
-            _InvocationDurationV1Evaluator,
+            InvocationDurationV1Evaluator,
             PrebuiltMetrics.INVOCATION_DURATION_V1.value,
         ),
     ],
@@ -592,7 +592,7 @@ def test_token_usage_counts_tool_use_tokens():
 
 
 # ---------------------------------------------------------------------------
-# _InvocationDurationV1Evaluator
+# InvocationDurationV1Evaluator
 # ---------------------------------------------------------------------------
 
 
@@ -603,7 +603,7 @@ def _invocation_lasting(duration: float | None) -> Invocation:
 
 def test_duration_reports_the_recorded_wall_clock_time():
   """The value is the duration measured while the invocation ran."""
-  evaluator = _InvocationDurationV1Evaluator(
+  evaluator = InvocationDurationV1Evaluator(
       eval_metric=EvalMetric(
           metric_name=PrebuiltMetrics.INVOCATION_DURATION_V1.value
       )
@@ -617,7 +617,7 @@ def test_duration_reports_the_recorded_wall_clock_time():
 
 def test_duration_averages_across_invocations():
   """The eval case value is the mean of the per-turn durations."""
-  evaluator = _InvocationDurationV1Evaluator(
+  evaluator = InvocationDurationV1Evaluator(
       eval_metric=EvalMetric(
           metric_name=PrebuiltMetrics.INVOCATION_DURATION_V1.value
       )
@@ -636,7 +636,7 @@ def test_duration_is_na_when_the_run_recorded_none():
   Invocations read back from a stored session carry no timing, and it cannot be
   recovered from event timestamps afterwards.
   """
-  evaluator = _InvocationDurationV1Evaluator(
+  evaluator = InvocationDurationV1Evaluator(
       eval_metric=EvalMetric(
           metric_name=PrebuiltMetrics.INVOCATION_DURATION_V1.value
       )
@@ -652,7 +652,7 @@ def test_duration_is_na_when_the_run_recorded_none():
 
 def test_duration_averages_only_the_timed_invocations():
   """An untimed turn is left out of the average rather than counted as zero."""
-  evaluator = _InvocationDurationV1Evaluator(
+  evaluator = InvocationDurationV1Evaluator(
       eval_metric=EvalMetric(
           metric_name=PrebuiltMetrics.INVOCATION_DURATION_V1.value
       )
@@ -681,8 +681,8 @@ def _invocation_spending(
   )
 
 
-def _duration_evaluator() -> _InvocationDurationV1Evaluator:
-  return _InvocationDurationV1Evaluator(
+def _duration_evaluator() -> InvocationDurationV1Evaluator:
+  return InvocationDurationV1Evaluator(
       eval_metric=EvalMetric(
           metric_name=PrebuiltMetrics.INVOCATION_DURATION_V1.value
       )

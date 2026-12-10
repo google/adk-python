@@ -222,7 +222,7 @@ class _InferenceCallCountV1Evaluator(Evaluator):
     return _evaluate_efficiency_metric(actual_invocations, self._compute_value)
 
 
-class _InvocationDurationV1Evaluator(Evaluator):
+class InvocationDurationV1Evaluator(Evaluator):
   """Reports how long an invocation took, in seconds, and where the time went.
 
   Unit: seconds per invocation.

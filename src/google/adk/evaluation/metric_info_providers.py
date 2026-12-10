@@ -325,7 +325,7 @@ class InferenceCallCountV1MetricInfoProvider(MetricInfoProvider):
 
 
 class InvocationDurationV1MetricInfoProvider(MetricInfoProvider):
-  """Metric info provider for _InvocationDurationV1Evaluator."""
+  """Metric info provider for InvocationDurationV1Evaluator."""
 
   def get_metric_info(self) -> MetricInfo:
     return MetricInfo(

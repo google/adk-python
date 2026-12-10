@@ -197,8 +197,8 @@ def create_auth_request_event(
   Returns:
     An Event containing an ``adk_request_credential`` function call.
   """
-  from ...auth._auth_resume import _oauth_credential_key
-  from ...auth._auth_resume import _oauth_state_key
+  from ...auth._auth_resume import oauth_credential_key
+  from ...auth._auth_resume import oauth_state_key
   from ...auth.auth_handler import AuthHandler
   from ...auth.auth_tool import AuthToolArguments
 
@@ -207,9 +207,9 @@ def create_auth_request_event(
   generated_credential = auth_request.exchanged_auth_credential
   if generated_credential and generated_credential.oauth2:
     if generated_credential.oauth2.state:
-      state[_oauth_state_key(interrupt_id)] = generated_credential.oauth2.state
+      state[oauth_state_key(interrupt_id)] = generated_credential.oauth2.state
     if generated_credential.oauth2.code_verifier:
-      state[_oauth_credential_key(interrupt_id)] = AuthCredential(
+      state[oauth_credential_key(interrupt_id)] = AuthCredential(
           auth_type=generated_credential.auth_type,
           oauth2=OAuth2Auth(
               code_verifier=generated_credential.oauth2.code_verifier,

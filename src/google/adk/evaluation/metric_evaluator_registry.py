@@ -21,9 +21,9 @@ from typing import Protocol
 
 from ..errors.not_found_error import NotFoundError
 from ._efficiency_evaluators import _InferenceCallCountV1Evaluator
-from ._efficiency_evaluators import _InvocationDurationV1Evaluator
 from ._efficiency_evaluators import _TokenUsageV1Evaluator
 from ._efficiency_evaluators import _ToolCallCountV1Evaluator
+from ._efficiency_evaluators import InvocationDurationV1Evaluator as _InvocationDurationV1Evaluator
 from ._tool_parameter_match_evaluator import _ToolParameterMatchEvaluator
 from .custom_metric_evaluator import _CustomMetricEvaluator
 from .eval_config import EvalConfig

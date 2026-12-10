@@ -44,7 +44,7 @@ from google.adk.flows.llm_flows.single_flow import SingleFlow
 from google.adk.live import _live_llm_flow
 from google.adk.live import LiveRequestQueue
 from google.adk.live._context_updater import ContextUpdater
-from google.adk.live._flow_utils import _ReconnectSentinel
+from google.adk.live._flow_utils import ReconnectSentinel
 from google.adk.live._flow_utils import run_config_for_new_live_session
 from google.adk.models.base_llm import BaseLlm
 from google.adk.models.base_llm_connection import BaseLlmConnection
@@ -1525,8 +1525,8 @@ async def test_live_session_resumption_go_away():
       # Verify that we attempted to connect twice (initial + reconnect after go_away).
       assert mock_connect.call_count == 2
 
-      # Verify that the internal _ReconnectSentinel is not leaked/yielded to the caller.
-      assert not any(isinstance(e, _ReconnectSentinel) for e in yielded_events)
+      # Verify that the internal ReconnectSentinel is not leaked/yielded to the caller.
+      assert not any(isinstance(e, ReconnectSentinel) for e in yielded_events)
 
       # Verify we yielded the expected response after reconnection.
       assert len(yielded_events) == 1
