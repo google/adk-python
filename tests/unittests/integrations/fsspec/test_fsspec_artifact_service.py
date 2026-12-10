@@ -45,6 +45,7 @@ from google.adk.features._feature_registry import temporary_feature_override
 from google.adk.integrations import fsspec as fsspec_pkg
 from google.adk.integrations.fsspec import _backends
 from google.adk.integrations.fsspec._fsspec_artifact_service import FsspecArtifactService
+from google.adk.platform import time as platform_time
 from google.genai import types
 import pytest
 
@@ -511,8 +512,16 @@ class _FakeRapidStream:
     self._store.put(self._key, bytes(self._buf))
 
 
-class _FakeRapidStore(FakeFsspecObjectStore):
-  """Rapid GCS fake implementing gRPC-style open(generation=0) + setxattrs."""
+# Default bucket layout of _FakeGcsStore: a Rapid (zonal) bucket.
+_ZONAL_LAYOUT = SimpleNamespace(is_zonal=True)
+
+
+class _FakeGcsStore(FakeFsspecObjectStore):
+  """GCS fake with gRPC-style open(generation=0), setxattrs and a bucket lookup.
+
+  ``lookup_attr`` names the lookup method to expose (None exposes none), and
+  ``lookup_result`` is what it returns (a zonal layout by default).
+  """
 
   def __init__(
       self,
@@ -520,6 +529,8 @@ class _FakeRapidStore(FakeFsspecObjectStore):
       error_on_write: Exception | None = None,
       error_after_create: Exception | None = None,
       error_on_setxattrs: Exception | None = None,
+      lookup_attr: str | None = "_sync_lookup_bucket_layout",
+      lookup_result: Any = _ZONAL_LAYOUT,
   ) -> None:
     super().__init__()
     self.open_calls: list[tuple[str, str, dict[str, Any]]] = []
@@ -529,13 +540,12 @@ class _FakeRapidStore(FakeFsspecObjectStore):
     self._error_on_write = error_on_write
     self._error_after_create = error_after_create
     self._error_on_setxattrs = error_on_setxattrs
+    if lookup_attr is not None:
+      setattr(self, lookup_attr, lambda bucket: lookup_result)
 
   def split_path(self, path: str) -> tuple[str, str, None]:
     bucket, _, key = self._strip_protocol(path).partition("/")
     return bucket, key, None
-
-  def _sync_lookup_bucket_type(self, bucket: str) -> str:
-    return "ZONAL_HIERARCHICAL"
 
   def open(
       self, path: str, mode: str = "rb", **kwargs: Any
@@ -568,9 +578,19 @@ class _FakeRapidStore(FakeFsspecObjectStore):
     super().rm_file(path)
 
 
-async def test_save_artifact_rapid_gcs_applies_metadata_via_setxattrs() -> None:
+@pytest.mark.parametrize(
+    ("lookup_attr", "lookup_result"),
+    [
+        ("_sync_lookup_bucket_layout", SimpleNamespace(is_zonal=True)),
+        ("_sync_lookup_bucket_type", "ZONAL_HIERARCHICAL"),
+    ],
+)
+async def test_save_artifact_rapid_gcs_applies_metadata_via_setxattrs(
+    lookup_attr: str,
+    lookup_result: Any,
+) -> None:
   """Rapid GCS uses exclusive finalized open() and patches metadata/MIME."""
-  rapid = _FakeRapidStore()
+  rapid = _FakeGcsStore(lookup_attr=lookup_attr, lookup_result=lookup_result)
   service = FsspecArtifactService("gs://rapid-bucket", fs=rapid)
 
   await service.save_artifact(
@@ -621,7 +641,7 @@ async def test_save_artifact_rapid_gcs_retries_on_precondition_collision() -> (
     None
 ):
   """Rapid generation=0 collision maps to FileExistsError and retries."""
-  rapid = _FakeRapidStore()
+  rapid = _FakeGcsStore()
   rapid.put(
       "rapid-bucket/app/u/s/note.txt/0",
       b"existing",
@@ -651,7 +671,7 @@ async def test_save_artifact_rapid_gcs_reraises_error_before_create() -> None:
   Another writer may own the key, so nothing is removed when our create never
   succeeded.
   """
-  rapid = _FakeRapidStore(error_on_write=PermissionError("denied"))
+  rapid = _FakeGcsStore(error_on_write=PermissionError("denied"))
   service = FsspecArtifactService("gs://rapid-bucket", fs=rapid)
 
   with pytest.raises(PermissionError, match="denied"):
@@ -667,7 +687,7 @@ async def test_save_artifact_rapid_gcs_removes_partial_object_on_failure() -> (
     None
 ):
   """A write failing after the exclusive create removes the partial object."""
-  rapid = _FakeRapidStore(error_after_create=TimeoutError("stream reset"))
+  rapid = _FakeGcsStore(error_after_create=TimeoutError("stream reset"))
   service = FsspecArtifactService("gs://rapid-bucket", fs=rapid)
 
   with pytest.raises(TimeoutError, match="stream reset"):
@@ -688,7 +708,7 @@ async def test_save_artifact_rapid_gcs_removes_object_on_setxattrs_error() -> (
   Without this, the version would survive without ``adkIsText`` and later load
   as raw bytes instead of the text that was saved.
   """
-  rapid = _FakeRapidStore(error_on_setxattrs=ConnectionError("patch failed"))
+  rapid = _FakeGcsStore(error_on_setxattrs=ConnectionError("patch failed"))
   service = FsspecArtifactService("gs://rapid-bucket", fs=rapid)
 
   with pytest.raises(ConnectionError, match="patch failed"):
@@ -704,7 +724,7 @@ async def test_save_artifact_rapid_gcs_cleanup_failure_keeps_original_error(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
   """If removing the failed version also fails, the save error still wins."""
-  rapid = _FakeRapidStore(error_on_setxattrs=ConnectionError("patch failed"))
+  rapid = _FakeGcsStore(error_on_setxattrs=ConnectionError("patch failed"))
   service = FsspecArtifactService("gs://rapid-bucket", fs=rapid)
 
   with mock.patch.object(
@@ -737,7 +757,7 @@ async def test_save_artifact_rapid_gcs_rejects_reserved_setxattrs_keys(
     reserved_key: str,
 ) -> None:
   """Rapid GCS rejects custom_metadata keys that collide with setxattrs."""
-  rapid = _FakeRapidStore()
+  rapid = _FakeGcsStore()
   service = FsspecArtifactService("gs://rapid-bucket", fs=rapid)
 
   with pytest.raises(InputValidationError, match=reserved_key):
@@ -752,20 +772,24 @@ async def test_save_artifact_rapid_gcs_rejects_reserved_setxattrs_keys(
   assert rapid.setxattrs_calls == []
 
 
-async def test_save_artifact_standard_gcs_lookup_passes_upload_kwargs() -> None:
+@pytest.mark.parametrize(
+    ("lookup_attr", "lookup_result"),
+    [
+        ("_sync_lookup_bucket_layout", SimpleNamespace(is_zonal=False)),
+        ("_sync_lookup_bucket_layout", None),
+        ("_sync_lookup_bucket_type", "REGIONAL"),
+        (None, None),
+    ],
+)
+async def test_save_artifact_standard_gcs_lookup_passes_upload_kwargs(
+    lookup_attr: str | None,
+    lookup_result: Any,
+) -> None:
   """Non-Rapid gcsfs buckets pass content_type and metadata to pipe_file."""
-
-  class _FakeRegionalGcsStore(FakeFsspecObjectStore):
-
-    def split_path(self, path: str) -> tuple[str, str, None]:
-      bucket, _, key = self._strip_protocol(path).partition("/")
-      return bucket, key, None
-
-    def _sync_lookup_bucket_type(self, bucket: str) -> str:
-      return "REGIONAL"
-
-  regional = _FakeRegionalGcsStore()
-  service = FsspecArtifactService("gs://std-bucket", fs=regional)
+  gcs_store = _FakeGcsStore(
+      lookup_attr=lookup_attr, lookup_result=lookup_result
+  )
+  service = FsspecArtifactService("gs://std-bucket", fs=gcs_store)
 
   await service.save_artifact(
       **SCOPE,
@@ -777,6 +801,34 @@ async def test_save_artifact_standard_gcs_lookup_passes_upload_kwargs() -> None:
   assert loaded == types.Part.from_bytes(
       data=b"bytes", mime_type="application/octet-stream"
   )
+  assert not gcs_store.open_calls
+  assert not gcs_store.setxattrs_calls
+
+
+async def test_save_artifact_warns_once_without_bucket_lookup(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+  """A Rapid-capable gcsfs without a known bucket lookup warns once."""
+  gcs_store = _FakeGcsStore(lookup_attr=None)
+  # ExtendedGcsFileSystem's writer hook, which marks it as able to write Rapid.
+  setattr(gcs_store, "_init_aaow", lambda *args, **kwargs: None)
+  service = FsspecArtifactService("gs://std-bucket", fs=gcs_store)
+
+  with caplog.at_level(logging.WARNING):
+    for filename in ("first.bin", "second.bin"):
+      await service.save_artifact(
+          **SCOPE,
+          filename=filename,
+          artifact=types.Part(inline_data=types.Blob(data=b"bytes")),
+      )
+
+  warnings = [
+      record
+      for record in caplog.records
+      if "Can't tell whether GCS buckets are Rapid" in record.getMessage()
+  ]
+  assert len(warnings) == 1
+  assert not gcs_store.open_calls
 
 
 @pytest.mark.parametrize(
@@ -1944,6 +1996,339 @@ async def test_local_backend_reserves_concurrent_versions_atomically(
   }
   assert sorted(saved_versions) == [0, 1]
   assert loaded_bytes == {b"first", b"second"}
+
+
+# ---------------------------------------------------------------------------
+# get_authenticated_url and get_signed_url
+# ---------------------------------------------------------------------------
+
+_NOW = 1_800_000_000.0
+_SIGNED = "https://signed.example/url"
+
+
+@contextlib.contextmanager
+def _fixed_time(now: float) -> Iterator[None]:
+  platform_time.set_time_provider(lambda: now)
+  try:
+    yield
+  finally:
+    platform_time.reset_time_provider()
+
+
+def _url_artifacts() -> dict[str, types.Part]:
+  return {
+      "notes.txt": types.Part(text="hello"),
+      "my file#1 [x]?.txt": types.Part(text="special"),
+      "user:shared doc.txt": types.Part(text="shared"),
+      "docs/versions/v2.md": types.Part(text="nested"),
+      "ref.txt": types.Part(
+          file_data=types.FileData(
+              file_uri=(
+                  "artifact://apps/app/users/u/sessions/s/artifacts/"
+                  "notes.txt/versions/0"
+              )
+          )
+      ),
+      "external.pdf": types.Part(
+          file_data=types.FileData(
+              file_uri="gs://other/x.pdf", mime_type="application/pdf"
+          )
+      ),
+  }
+
+
+async def test_authenticated_url_matches_gcs_artifact_service(
+    store: FakeFsspecObjectStore,
+) -> None:
+  """gs:// URLs match GcsArtifactService for every version and reference."""
+  gcs = mock_gcs_artifact_service()
+  artifacts = _url_artifacts()
+  for filename, part in artifacts.items():
+    for _ in range(2):
+      await gcs.save_artifact(**SCOPE, filename=filename, artifact=part)
+  for name, blob in gcs.bucket.blobs.items():
+    info: dict[str, Any] = {}
+    if blob.metadata:
+      info["metadata"] = dict(blob.metadata)
+    store.put(f"test_bucket/{name}", blob.content or b"", **info)
+  service = FsspecArtifactService("gs://test_bucket", fs=store)
+
+  for filename in [*artifacts, "missing.txt"]:
+    for version in (None, 0, 1, 2, -1):
+      url = await service.get_authenticated_url(
+          **SCOPE, filename=filename, version=version
+      )
+      assert url == await gcs.get_authenticated_url(
+          **SCOPE, filename=filename, version=version
+      ), (filename, version)
+  assert await service.get_authenticated_url(
+      **SCOPE, filename="my file#1 [x]?.txt"
+  ) == (
+      "https://storage.cloud.google.com/test_bucket/app/u/s/"
+      "my%20file%231%20%5Bx%5D%3F.txt/1"
+  )
+
+
+@pytest.mark.parametrize(
+    "store",
+    [FakeS3ObjectStore, FakeAzureObjectStore, _FakePosixStore],
+    indirect=True,
+)
+async def test_authenticated_url_is_gcs_only(
+    svc: FsspecArtifactService, store: FakeFsspecObjectStore
+) -> None:
+  """Other backends raise even for a missing artifact, without any reads."""
+  store.find = mock.Mock(side_effect=AssertionError("listed"))
+  scheme = _backends._fs_protocols(store)[0]
+
+  with pytest.raises(
+      NotImplementedError, match=f"only supported on gs://, not {scheme}://"
+  ):
+    await svc.get_authenticated_url(**SCOPE, filename="notes.txt")
+
+
+async def test_signed_url_on_gcs_passes_options_to_gcsfs(
+    store: FakeFsspecObjectStore, svc: FsspecArtifactService
+) -> None:
+  """gs:// forwards method, signing_version and extra options to sign()."""
+  for text in ("first", "second"):
+    await svc.save_artifact(
+        **SCOPE, filename="notes.txt", artifact=types.Part(text=text)
+    )
+  store.sign = mock.Mock(return_value=_SIGNED)
+
+  latest = await svc.get_signed_url(**SCOPE, filename="notes.txt")
+  first = await svc.get_signed_url(
+      **SCOPE,
+      filename="notes.txt",
+      version=0,
+      expiration=timedelta(minutes=5),
+      method="PUT",
+      signing_version="v4",
+      content_type="text/plain",
+  )
+
+  assert latest == first == _SIGNED
+  assert store.sign.call_args_list == [
+      mock.call("b/app/u/s/notes.txt/1", expiration=3600, method="GET"),
+      mock.call(
+          "b/app/u/s/notes.txt/0",
+          expiration=300,
+          method="PUT",
+          version="v4",
+          content_type="text/plain",
+      ),
+  ]
+
+
+@pytest.mark.parametrize(
+    ("expiration", "signing_version", "expected_seconds"),
+    [
+        (None, None, 3600),
+        (timedelta(seconds=90), None, 90),
+        (datetime.fromtimestamp(_NOW + 120, tz=timezone.utc), None, 120),
+        (datetime(2027, 1, 15, 8, 2, 30), None, 150),  # Naive, read as UTC.
+        (int(_NOW) + 600, None, 600),
+        (int(_NOW) + 700, "v2", 700),
+        (800, "v4", 800),
+    ],
+)
+async def test_signed_url_reads_expiration_like_generate_signed_url(
+    store: FakeFsspecObjectStore,
+    svc: FsspecArtifactService,
+    expiration: Any,
+    signing_version: str | None,
+    expected_seconds: int,
+) -> None:
+  """An int is a timestamp, or a duration with v4. Naive datetimes are UTC."""
+  await svc.save_artifact(
+      **SCOPE, filename="notes.txt", artifact=types.Part(text="x")
+  )
+  store.sign = mock.Mock(return_value=_SIGNED)
+
+  with _fixed_time(_NOW):
+    await svc.get_signed_url(
+        **SCOPE,
+        filename="notes.txt",
+        expiration=expiration,
+        signing_version=signing_version,
+    )
+
+  assert store.sign.call_args.kwargs["expiration"] == expected_seconds
+
+
+@pytest.mark.parametrize("expiration", ["60", 1.5])
+async def test_signed_url_rejects_other_expiration_types(
+    svc: FsspecArtifactService, expiration: Any
+) -> None:
+  """Unsupported expiration types raise TypeError."""
+  with pytest.raises(TypeError, match="datetime, timedelta or int"):
+    await svc.get_signed_url(
+        **SCOPE, filename="notes.txt", expiration=expiration
+    )
+
+
+@pytest.mark.parametrize(
+    "expiration",
+    [
+        3600,
+        datetime.fromtimestamp(_NOW - 60, tz=timezone.utc),
+        datetime(2027, 1, 15, 7, 59, 0),  # Naive, read as UTC.
+        timedelta(0),
+    ],
+)
+async def test_signed_url_rejects_non_positive_expiration(
+    store: FakeFsspecObjectStore,
+    svc: FsspecArtifactService,
+    expiration: Any,
+) -> None:
+  """Expirations not in the future raise ValueError before calling sign()."""
+  store.sign = mock.Mock(return_value=_SIGNED)
+
+  with _fixed_time(_NOW):
+    with pytest.raises(ValueError, match="not in the future"):
+      await svc.get_signed_url(
+          **SCOPE, filename="notes.txt", expiration=expiration
+      )
+
+  store.sign.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "store", [FakeS3ObjectStore, FakeAzureObjectStore], indirect=True
+)
+async def test_signed_url_on_s3_and_azure_signs_read_urls(
+    store: FakeFsspecObjectStore, svc: FsspecArtifactService
+) -> None:
+  """S3 and Azure sign GET URLs and forward extra options to sign()."""
+  await svc.save_artifact(
+      **SCOPE,
+      filename="photo.png",
+      artifact=types.Part(
+          inline_data=types.Blob(data=b"\x89PNG", mime_type="image/png")
+      ),
+  )
+  store.sign = mock.Mock(return_value=_SIGNED)
+
+  url = await svc.get_signed_url(
+      **SCOPE,
+      filename="photo.png",
+      expiration=timedelta(minutes=10),
+      method="get",
+      content_disposition="attachment",
+  )
+
+  assert url == _SIGNED
+  store.sign.assert_called_once_with(
+      "b/app/u/s/photo.png/0", expiration=600, content_disposition="attachment"
+  )
+
+
+@pytest.mark.parametrize(
+    "store", [FakeS3ObjectStore, FakeAzureObjectStore], indirect=True
+)
+@pytest.mark.parametrize(
+    ("options", "match"),
+    [
+        ({"method": "PUT"}, "only allow method 'GET', not 'PUT'"),
+        ({"signing_version": "v4"}, "do not take a signing_version"),
+    ],
+)
+async def test_signed_url_on_s3_and_azure_rejects_gcs_only_options(
+    store: FakeFsspecObjectStore,
+    svc: FsspecArtifactService,
+    options: dict[str, str],
+    match: str,
+) -> None:
+  """S3 and Azure reject non-GET methods and signing_version before sign()."""
+  store.sign = mock.Mock(return_value=_SIGNED)
+
+  with pytest.raises(ValueError, match=match):
+    await svc.get_signed_url(**SCOPE, filename="notes.txt", **options)
+
+  store.sign.assert_not_called()
+
+
+async def test_signed_url_is_not_supported_without_signing() -> None:
+  """Backends other than GCS, S3 and Azure raise before any reads."""
+  service = FsspecArtifactService("memory://url-root")
+
+  with pytest.raises(
+      NotImplementedError, match="gs://, s3:// and abfs://, not memory://"
+  ):
+    await service.get_signed_url(**SCOPE, filename="notes.txt")
+  with pytest.raises(NotImplementedError, match="not memory://"):
+    await service.get_authenticated_url(**SCOPE, filename="notes.txt")
+
+
+async def test_url_helpers_follow_references(
+    store: FakeFsspecObjectStore, svc: FsspecArtifactService
+) -> None:
+  """URL helpers resolve artifact references to their target object."""
+  for filename, part in _url_artifacts().items():
+    await svc.save_artifact(**SCOPE, filename=filename, artifact=part)
+  store.sign = mock.Mock(return_value=_SIGNED)
+
+  signed = await svc.get_signed_url(**SCOPE, filename="ref.txt")
+  authenticated = await svc.get_authenticated_url(**SCOPE, filename="ref.txt")
+
+  assert signed == _SIGNED
+  store.sign.assert_called_once_with(
+      "b/app/u/s/notes.txt/0", expiration=3600, method="GET"
+  )
+  assert (
+      authenticated == "https://storage.cloud.google.com/b/app/u/s/notes.txt/0"
+  )
+
+
+@pytest.mark.parametrize(
+    ("filename", "version"),
+    [
+        ("external.pdf", None),
+        ("missing.txt", None),
+        ("notes.txt", 1),
+        ("notes.txt", -1),
+    ],
+)
+async def test_url_helpers_return_none_for_missing_or_external_artifacts(
+    store: FakeFsspecObjectStore,
+    svc: FsspecArtifactService,
+    filename: str,
+    version: int | None,
+) -> None:
+  """Missing, out-of-range, or external artifacts return None."""
+  for artifact_name, part in _url_artifacts().items():
+    await svc.save_artifact(**SCOPE, filename=artifact_name, artifact=part)
+  store.sign = mock.Mock(return_value=_SIGNED)
+
+  signed = await svc.get_signed_url(**SCOPE, filename=filename, version=version)
+  authenticated = await svc.get_authenticated_url(
+      **SCOPE, filename=filename, version=version
+  )
+
+  assert signed is None
+  assert authenticated is None
+  store.sign.assert_not_called()
+
+
+async def test_url_helpers_raise_on_cyclic_references(
+    svc: FsspecArtifactService,
+) -> None:
+  """Cyclic artifact references raise InputValidationError."""
+  loop = types.Part(
+      file_data=types.FileData(
+          file_uri=(
+              "artifact://apps/app/users/u/sessions/s/artifacts/"
+              "loop.txt/versions/0"
+          )
+      )
+  )
+  await svc.save_artifact(**SCOPE, filename="loop.txt", artifact=loop)
+
+  with pytest.raises(InputValidationError, match="maximum recursion depth"):
+    await svc.get_authenticated_url(**SCOPE, filename="loop.txt")
+  with pytest.raises(InputValidationError, match="maximum recursion depth"):
+    await svc.get_signed_url(**SCOPE, filename="loop.txt")
 
 
 # ---------------------------------------------------------------------------

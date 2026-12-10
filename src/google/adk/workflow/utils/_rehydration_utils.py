@@ -276,18 +276,22 @@ def _validate_resume_response(response_data: object, schema: object) -> object:
       required = schema.get('required', [])
 
       fields: dict[str, Any] = {}
+      no_default: set[str] = set()
       for prop_name, prop_schema in properties.items():
         prop_type_str = prop_schema.get('type')
         prop_type = (
             type_mapping.get(prop_type_str, Any) if prop_type_str else Any
         )
 
+        if 'default' not in prop_schema:
+          no_default.add(prop_name)
+
         if prop_name in required:
           fields[prop_name] = (prop_type, ...)
         else:
           fields[prop_name] = (
               prop_type | None,
-              None,
+              prop_schema.get('default'),
           )
 
       try:
@@ -298,7 +302,11 @@ def _validate_resume_response(response_data: object, schema: object) -> object:
         model_instance = TypeAdapter(DynamicModel).validate_python(
             response_data
         )
-        return model_instance.model_dump()
+        # An omitted field with no schema default (e.g. a default_factory) is
+        # left out so the next node's model fills it in instead of seeing None.
+        return model_instance.model_dump(
+            exclude=no_default - model_instance.model_fields_set
+        )
       except ValidationError as e:
         raise WorkflowDataError(
             f'Validation failed for object schema: {e}'

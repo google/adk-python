@@ -37,6 +37,7 @@ from google.adk.auth.auth_credential import AuthCredentialTypes
 from google.adk.auth.auth_credential import HttpAuth
 from google.adk.auth.auth_credential import HttpCredentials
 from google.adk.auth.auth_credential import OAuth2Auth
+from google.adk.auth.auth_credential import ServiceAccount
 from google.adk.errors.input_validation_error import InputValidationError
 from google.adk.features import FeatureName
 from google.adk.features._feature_registry import temporary_feature_override
@@ -45,7 +46,9 @@ from google.adk.tools import application_integration_tool
 from google.adk.tools.apihub_tool.apihub_toolset import APIHubToolset
 from google.adk.tools.apihub_tool.clients.apihub_client import BaseAPIHubClient
 from google.adk.tools.openapi_tool import OpenAPIToolset
+from google.adk.tools.openapi_tool.auth.auth_helpers import service_account_scheme_credential
 from google.adk.tools.openapi_tool.auth.auth_helpers import token_to_scheme_credential
+from google.adk.tools.openapi_tool.auth.credential_exchangers import service_account_exchanger
 from google.adk.tools.openapi_tool.common.common import ApiParameter
 from google.adk.tools.openapi_tool.openapi_spec_parser.openapi_spec_parser import OperationEndpoint
 from google.adk.tools.openapi_tool.openapi_spec_parser.openapi_spec_parser import ParsedOperation
@@ -1154,6 +1157,648 @@ class TestRestApiTool:
     assert not result.get("pending", False)
     mock_handler.handle_unauthorized_error.assert_not_called()
 
+  @pytest.mark.parametrize(
+      "www_authenticate",
+      [
+          'Bearer error="invalid_token"',
+          'Bearer realm="invalid_token"',
+          'Bearer realm="https://accounts.google.com/"',
+          'Bearer realm="expired_token"',
+          'Bearer realm="Authentication failed"',
+          'Bearer error="invalid_token", Bearer error="insufficient_scope"',
+          "",
+      ],
+  )
+  @patch(
+      "google.adk.tools.openapi_tool.openapi_spec_parser.rest_api_tool._request"
+  )
+  @patch(
+      "google.adk.tools.openapi_tool.openapi_spec_parser.rest_api_tool.ToolAuthHandler.from_tool_context"
+  )
+  @pytest.mark.asyncio
+  async def test_call_401_service_account_recovers_and_clears_cert_cache(
+      self,
+      mock_from_tool_context,
+      mock_request,
+      www_authenticate,
+      mock_tool_context,
+      sample_operation,
+  ):
+    """SA 401 retries and clears the cert cache on recoverable challenges."""
+    sa_scheme, sa_cred = service_account_scheme_credential(
+        ServiceAccount(use_default_credential=True)
+    )
+    bearer_cred = AuthCredential(
+        auth_type=AuthCredentialTypes.HTTP,
+        http=HttpAuth(
+            scheme="bearer", credentials=HttpCredentials(token="tok")
+        ),
+    )
+    mock_401 = MagicMock()
+    mock_401.status_code = 401
+    mock_401.text = "Unauthorized"
+    headers = {"www-authenticate": www_authenticate} if www_authenticate else {}
+    mock_401.headers = httpx.Headers(headers)
+    mock_401.raise_for_status = MagicMock(
+        side_effect=httpx.HTTPStatusError(
+            "401 Unauthorized",
+            request=MagicMock(spec=httpx.Request),
+            response=mock_401,
+        )
+    )
+    mock_200 = MagicMock()
+    mock_200.status_code = 200
+    mock_200.json.return_value = {"ok": True}
+    mock_request.side_effect = [mock_401, mock_200]
+
+    mock_handler = mock.create_autospec(
+        ToolAuthHandler, spec_set=True, instance=True
+    )
+    prep_result = AuthPreparationResult(
+        state="done",
+        auth_scheme=sa_scheme,
+        auth_credential=bearer_cred,
+    )
+    prep_result._source_auth_type = AuthCredentialTypes.SERVICE_ACCOUNT
+    mock_handler.prepare_auth_credentials.return_value = prep_result
+    mock_handler.claim_recovery.return_value.__enter__.side_effect = [
+        True,
+        False,
+    ]
+    mock_handler.handle_unauthorized_error.return_value = "refreshed"
+    mock_from_tool_context.return_value = mock_handler
+
+    tool = RestApiTool(
+        name="test_tool",
+        description="Test Tool",
+        endpoint=OperationEndpoint(
+            base_url="https://calendar.mtls.googleapis.com",
+            path="/events",
+            method="GET",
+        ),
+        operation=sample_operation,
+        auth_scheme=sa_scheme,
+        auth_credential=sa_cred,
+    )
+
+    with patch.object(
+        _mtls_utils, "clear_client_cert_cache", autospec=True
+    ) as mock_clear:
+      result = await tool.call(args={}, tool_context=mock_tool_context)
+
+    assert result == {"ok": True}
+    mock_handler.handle_unauthorized_error.assert_awaited_once()
+    mock_clear.assert_called_once()
+    assert mock_request.call_count == 2
+
+  @pytest.mark.parametrize(
+      "www_authenticate",
+      [
+          'Bearer error="insufficient_scope"',
+          'Bearer realm="insufficient_scopes"',
+          'BEARER ERROR="INSUFFICIENT_SCOPE"',
+          'Bearer error="invalid_request"',
+          'Basic realm="x"',
+      ],
+  )
+  @patch(
+      "google.adk.tools.openapi_tool.openapi_spec_parser.rest_api_tool._request"
+  )
+  @patch(
+      "google.adk.tools.openapi_tool.openapi_spec_parser.rest_api_tool.ToolAuthHandler.from_tool_context"
+  )
+  @pytest.mark.asyncio
+  async def test_call_401_service_account_skips_non_recoverable_challenges(
+      self,
+      mock_from_tool_context,
+      mock_request,
+      www_authenticate,
+      mock_tool_context,
+      sample_operation,
+  ):
+    """SA 401 skips scope, invalid_request, and non-Bearer challenges."""
+    sa_scheme, sa_cred = service_account_scheme_credential(
+        ServiceAccount(use_default_credential=True)
+    )
+    bearer_cred = AuthCredential(
+        auth_type=AuthCredentialTypes.HTTP,
+        http=HttpAuth(
+            scheme="bearer", credentials=HttpCredentials(token="tok")
+        ),
+    )
+    mock_401 = MagicMock()
+    mock_401.status_code = 401
+    mock_401.text = "Unauthorized"
+    mock_401.headers = httpx.Headers({"www-authenticate": www_authenticate})
+    mock_401.raise_for_status = MagicMock(
+        side_effect=httpx.HTTPStatusError(
+            "401 Unauthorized",
+            request=MagicMock(spec=httpx.Request),
+            response=mock_401,
+        )
+    )
+    mock_request.return_value = mock_401
+
+    mock_handler = mock.create_autospec(
+        ToolAuthHandler, spec_set=True, instance=True
+    )
+    prep_result = AuthPreparationResult(
+        state="done",
+        auth_scheme=sa_scheme,
+        auth_credential=bearer_cred,
+    )
+    prep_result._source_auth_type = AuthCredentialTypes.SERVICE_ACCOUNT
+    mock_handler.prepare_auth_credentials.return_value = prep_result
+    mock_from_tool_context.return_value = mock_handler
+
+    tool = RestApiTool(
+        name="test_tool",
+        description="Test Tool",
+        endpoint=OperationEndpoint(
+            base_url="https://calendar.mtls.googleapis.com",
+            path="/events",
+            method="GET",
+        ),
+        operation=sample_operation,
+        auth_scheme=sa_scheme,
+        auth_credential=sa_cred,
+    )
+
+    with patch.object(
+        _mtls_utils, "clear_client_cert_cache", autospec=True
+    ) as mock_clear:
+      result = await tool.call(args={}, tool_context=mock_tool_context)
+
+    assert "Status Code: 401" in result["error"]
+    mock_handler.handle_unauthorized_error.assert_not_called()
+    mock_clear.assert_not_called()
+
+  @pytest.mark.parametrize(
+      "base_url, use_factory, use_ssl_context",
+      [
+          ("https://example.com", False, False),
+          ("https://calendar.mtls.googleapis.com", True, False),
+          ("https://calendar.mtls.googleapis.com", False, True),
+      ],
+  )
+  @patch(
+      "google.adk.tools.openapi_tool.openapi_spec_parser.rest_api_tool._request"
+  )
+  @patch(
+      "google.adk.tools.openapi_tool.openapi_spec_parser.rest_api_tool.ToolAuthHandler.from_tool_context"
+  )
+  @pytest.mark.asyncio
+  async def test_call_401_skips_cert_cache_clear_without_default_client_cert(
+      self,
+      mock_from_tool_context,
+      mock_request,
+      base_url,
+      use_factory,
+      use_ssl_context,
+      mock_tool_context,
+      sample_operation,
+  ):
+    """401 retry clears the cert cache only when _request uses it."""
+    sa_scheme, sa_cred = service_account_scheme_credential(
+        ServiceAccount(use_default_credential=True)
+    )
+    bearer_cred = AuthCredential(
+        auth_type=AuthCredentialTypes.HTTP,
+        http=HttpAuth(
+            scheme="bearer", credentials=HttpCredentials(token="tok")
+        ),
+    )
+    mock_401 = MagicMock()
+    mock_401.status_code = 401
+    mock_401.text = "Unauthorized"
+    mock_401.headers = httpx.Headers(
+        {"www-authenticate": 'Bearer error="invalid_token"'}
+    )
+    mock_401.raise_for_status = MagicMock(
+        side_effect=httpx.HTTPStatusError(
+            "401 Unauthorized",
+            request=MagicMock(spec=httpx.Request),
+            response=mock_401,
+        )
+    )
+    mock_200 = MagicMock()
+    mock_200.status_code = 200
+    mock_200.json.return_value = {"ok": True}
+    mock_request.side_effect = [mock_401, mock_200]
+
+    mock_handler = mock.create_autospec(
+        ToolAuthHandler, spec_set=True, instance=True
+    )
+    prep_result = AuthPreparationResult(
+        state="done",
+        auth_scheme=sa_scheme,
+        auth_credential=bearer_cred,
+    )
+    prep_result._source_auth_type = AuthCredentialTypes.SERVICE_ACCOUNT
+    mock_handler.prepare_auth_credentials.return_value = prep_result
+    mock_handler.claim_recovery.return_value.__enter__.side_effect = [
+        True,
+        False,
+    ]
+    mock_handler.handle_unauthorized_error.return_value = "refreshed"
+    mock_from_tool_context.return_value = mock_handler
+
+    tool = RestApiTool(
+        name="test_tool",
+        description="Test Tool",
+        endpoint=OperationEndpoint(
+            base_url=base_url, path="/events", method="GET"
+        ),
+        operation=sample_operation,
+        auth_scheme=sa_scheme,
+        auth_credential=sa_cred,
+        httpx_client_factory=(lambda: httpx.AsyncClient())
+        if use_factory
+        else None,
+        ssl_verify=ssl.create_default_context() if use_ssl_context else None,
+    )
+
+    with patch.object(
+        _mtls_utils, "clear_client_cert_cache", autospec=True
+    ) as mock_clear:
+      result = await tool.call(args={}, tool_context=mock_tool_context)
+
+    assert result == {"ok": True}
+    mock_clear.assert_not_called()
+
+  @pytest.mark.parametrize("recovery", ["refreshed", "reauth_requested"])
+  @patch(
+      "google.adk.tools.openapi_tool.openapi_spec_parser.rest_api_tool._request"
+  )
+  @patch(
+      "google.adk.tools.openapi_tool.openapi_spec_parser.rest_api_tool.ToolAuthHandler.from_tool_context"
+  )
+  @pytest.mark.asyncio
+  async def test_call_401_oauth2_clears_cert_cache_on_recovery(
+      self,
+      mock_from_tool_context,
+      mock_request,
+      recovery,
+      mock_tool_context,
+      sample_operation,
+      sample_auth_scheme,
+      sample_auth_credential,
+  ):
+    """OAuth2 401 clears the cert cache on both refreshed and reauth."""
+    mock_401 = MagicMock()
+    mock_401.status_code = 401
+    mock_401.text = "Unauthorized"
+    mock_401.headers = httpx.Headers(
+        {"www-authenticate": 'Bearer error="invalid_token"'}
+    )
+    mock_401.raise_for_status = MagicMock(
+        side_effect=httpx.HTTPStatusError(
+            "401 Unauthorized",
+            request=MagicMock(spec=httpx.Request),
+            response=mock_401,
+        )
+    )
+    mock_200 = MagicMock()
+    mock_200.status_code = 200
+    mock_200.json.return_value = {"ok": True}
+    mock_request.side_effect = [mock_401, mock_200]
+
+    mock_handler = mock.create_autospec(
+        ToolAuthHandler, spec_set=True, instance=True
+    )
+    prep_result = AuthPreparationResult(
+        state="done",
+        auth_scheme=sample_auth_scheme,
+        auth_credential=sample_auth_credential,
+    )
+    prep_result._source_auth_type = AuthCredentialTypes.OAUTH2
+    mock_handler.prepare_auth_credentials.return_value = prep_result
+    mock_handler.claim_recovery.return_value.__enter__.side_effect = [
+        True,
+        False,
+    ]
+    mock_handler.handle_unauthorized_error.return_value = recovery
+    mock_from_tool_context.return_value = mock_handler
+
+    tool = RestApiTool(
+        name="test_tool",
+        description="Test Tool",
+        endpoint=OperationEndpoint(
+            base_url="https://calendar.mtls.googleapis.com",
+            path="/events",
+            method="GET",
+        ),
+        operation=sample_operation,
+        auth_scheme=sample_auth_scheme,
+        auth_credential=sample_auth_credential,
+    )
+
+    with patch.object(
+        _mtls_utils, "clear_client_cert_cache", autospec=True
+    ) as mock_clear:
+      result = await tool.call(args={}, tool_context=mock_tool_context)
+
+    mock_clear.assert_called_once()
+    if recovery == "refreshed":
+      assert result == {"ok": True}
+    else:
+      assert result["pending"] is True
+
+  @pytest.mark.parametrize(
+      "raw_is_sa, source_auth_type, expect_recovery",
+      [
+          (False, AuthCredentialTypes.SERVICE_ACCOUNT, True),
+          (True, AuthCredentialTypes.OAUTH2, False),
+      ],
+  )
+  @patch(
+      "google.adk.tools.openapi_tool.openapi_spec_parser.rest_api_tool._request"
+  )
+  @patch(
+      "google.adk.tools.openapi_tool.openapi_spec_parser.rest_api_tool.ToolAuthHandler.from_tool_context"
+  )
+  @pytest.mark.asyncio
+  async def test_call_401_uses_source_auth_type_for_bare_bearer_realm(
+      self,
+      mock_from_tool_context,
+      mock_request,
+      raw_is_sa,
+      source_auth_type,
+      expect_recovery,
+      mock_tool_context,
+      sample_operation,
+      caplog,
+  ):
+    """Challenge gating follows prepared source_auth_type, not raw cred."""
+    sa_scheme, sa_cred = service_account_scheme_credential(
+        ServiceAccount(use_default_credential=True)
+    )
+    bearer_cred = AuthCredential(
+        auth_type=AuthCredentialTypes.HTTP,
+        http=HttpAuth(
+            scheme="bearer", credentials=HttpCredentials(token="tok")
+        ),
+    )
+    mock_401 = MagicMock()
+    mock_401.status_code = 401
+    mock_401.text = "Unauthorized"
+    mock_401.headers = httpx.Headers(
+        {"www-authenticate": 'Bearer realm="https://accounts.google.com/"'}
+    )
+    mock_401.raise_for_status = MagicMock(
+        side_effect=httpx.HTTPStatusError(
+            "401 Unauthorized",
+            request=MagicMock(spec=httpx.Request),
+            response=mock_401,
+        )
+    )
+    mock_200 = MagicMock()
+    mock_200.status_code = 200
+    mock_200.json.return_value = {"ok": True}
+    mock_request.side_effect = [mock_401, mock_200]
+
+    mock_handler = mock.create_autospec(
+        ToolAuthHandler, spec_set=True, instance=True
+    )
+    prep_result = AuthPreparationResult(
+        state="done",
+        auth_scheme=sa_scheme,
+        auth_credential=bearer_cred,
+    )
+    prep_result._source_auth_type = source_auth_type
+    mock_handler.prepare_auth_credentials.return_value = prep_result
+    mock_handler.claim_recovery.return_value.__enter__.side_effect = [
+        True,
+        False,
+    ]
+    mock_handler.handle_unauthorized_error.return_value = "refreshed"
+    mock_from_tool_context.return_value = mock_handler
+
+    tool = RestApiTool(
+        name="test_tool",
+        description="Test Tool",
+        endpoint=OperationEndpoint(
+            base_url="https://calendar.mtls.googleapis.com",
+            path="/events",
+            method="GET",
+        ),
+        operation=sample_operation,
+        auth_scheme=sa_scheme,
+        auth_credential=sa_cred if raw_is_sa else None,
+    )
+
+    with caplog.at_level("INFO"):
+      result = await tool.call(args={}, tool_context=mock_tool_context)
+
+    if expect_recovery:
+      assert result == {"ok": True}
+      mock_handler.handle_unauthorized_error.assert_awaited_once()
+      assert "service account token" in caplog.text
+    else:
+      assert "Status Code: 401" in result["error"]
+      mock_handler.handle_unauthorized_error.assert_not_called()
+
+  @patch(
+      "google.adk.tools.openapi_tool.openapi_spec_parser.rest_api_tool._request"
+  )
+  @pytest.mark.asyncio
+  async def test_call_401_service_account_failed_reexchange_skips_retry(
+      self, mock_request, sample_operation, monkeypatch
+  ):
+    """End-to-end: failed SA re-exchange does not send an unauth retry."""
+    monkeypatch.setattr(service_account_exchanger, "_access_token_cache", {})
+    sa_scheme, sa_cred = service_account_scheme_credential(
+        ServiceAccount(use_default_credential=True)
+    )
+    first_creds = MagicMock()
+    first_creds.token = "tok_1"
+    first_creds.expiry = None
+    first_creds.quota_project_id = None
+    mock_default = MagicMock(
+        side_effect=[
+            (first_creds, None),
+            service_account_exchanger.google_auth_exceptions.GoogleAuthError(
+                "mds down"
+            ),
+        ]
+    )
+    monkeypatch.setattr(
+        service_account_exchanger.google.auth, "default", mock_default
+    )
+
+    mock_401 = MagicMock()
+    mock_401.status_code = 401
+    mock_401.text = "Unauthorized"
+    mock_401.headers = httpx.Headers(
+        {"www-authenticate": 'Bearer error="invalid_token"'}
+    )
+    mock_401.raise_for_status = MagicMock(
+        side_effect=httpx.HTTPStatusError(
+            "401 Unauthorized",
+            request=MagicMock(spec=httpx.Request),
+            response=mock_401,
+        )
+    )
+    mock_request.return_value = mock_401
+
+    tool_context = MagicMock(spec=ToolContext)
+    tool_context.state = State(value={}, delta={})
+    tool = RestApiTool(
+        name="test_tool",
+        description="Test Tool",
+        endpoint=OperationEndpoint(
+            base_url="https://calendar.mtls.googleapis.com",
+            path="/events",
+            method="GET",
+        ),
+        operation=sample_operation,
+        auth_scheme=sa_scheme,
+        auth_credential=sa_cred,
+    )
+
+    with patch.object(
+        _mtls_utils, "clear_client_cert_cache", autospec=True
+    ) as mock_clear:
+      result = await tool.call(args={}, tool_context=tool_context)
+
+    assert "Status Code: 401" in result["error"]
+    assert mock_default.call_count == 2
+    assert mock_request.call_count == 1
+    mock_clear.assert_not_called()
+
+  @patch(
+      "google.adk.tools.openapi_tool.openapi_spec_parser.rest_api_tool._request"
+  )
+  @patch(
+      "google.adk.tools.openapi_tool.openapi_spec_parser.rest_api_tool.ToolAuthHandler.from_tool_context"
+  )
+  @pytest.mark.asyncio
+  async def test_call_401_oauth2_still_skips_bare_bearer_realm(
+      self,
+      mock_from_tool_context,
+      mock_request,
+      mock_tool_context,
+      sample_operation,
+      sample_auth_scheme,
+      sample_auth_credential,
+  ):
+    """Interactive OAuth2 keeps requiring invalid_token or an empty header."""
+    mock_401 = MagicMock()
+    mock_401.status_code = 401
+    mock_401.text = "Unauthorized"
+    mock_401.headers = httpx.Headers(
+        {"www-authenticate": 'Bearer realm="https://accounts.google.com/"'}
+    )
+    mock_401.raise_for_status = MagicMock(
+        side_effect=httpx.HTTPStatusError(
+            "401 Unauthorized",
+            request=MagicMock(spec=httpx.Request),
+            response=mock_401,
+        )
+    )
+    mock_request.return_value = mock_401
+
+    mock_handler = mock.create_autospec(
+        ToolAuthHandler, spec_set=True, instance=True
+    )
+    mock_handler.prepare_auth_credentials.return_value = AuthPreparationResult(
+        state="done",
+        auth_scheme=sample_auth_scheme,
+        auth_credential=sample_auth_credential,
+    )
+    mock_from_tool_context.return_value = mock_handler
+
+    tool = RestApiTool(
+        name="test_tool",
+        description="Test Tool",
+        endpoint=OperationEndpoint(
+            base_url="https://calendar.mtls.googleapis.com",
+            path="/events",
+            method="GET",
+        ),
+        operation=sample_operation,
+        auth_scheme=sample_auth_scheme,
+        auth_credential=sample_auth_credential,
+    )
+
+    result = await tool.call(args={}, tool_context=mock_tool_context)
+    assert "Status Code: 401" in result["error"]
+    mock_handler.handle_unauthorized_error.assert_not_called()
+
+  @patch(
+      "google.adk.tools.openapi_tool.openapi_spec_parser.rest_api_tool._request"
+  )
+  @pytest.mark.asyncio
+  async def test_call_401_service_account_persistent_401_retries_once(
+      self, mock_request, sample_operation, monkeypatch
+  ):
+    """End-to-end with real ToolAuthHandler: persistent 401 retries once."""
+    monkeypatch.setattr(service_account_exchanger, "_access_token_cache", {})
+    sa_scheme, sa_cred = service_account_scheme_credential(
+        ServiceAccount(use_default_credential=True)
+    )
+    tokens = iter(["tok_1", "tok_2", "tok_3"])
+
+    def fake_default(scopes=None):
+      del scopes
+      creds = MagicMock()
+      creds.token = next(tokens)
+      creds.expiry = None
+      creds.quota_project_id = None
+      return creds, None
+
+    mock_default = MagicMock(side_effect=fake_default)
+    monkeypatch.setattr(
+        service_account_exchanger.google.auth, "default", mock_default
+    )
+
+    mock_401 = MagicMock()
+    mock_401.status_code = 401
+    mock_401.text = "Unauthorized"
+    mock_401.headers = httpx.Headers(
+        {"www-authenticate": 'Bearer realm="https://accounts.google.com/"'}
+    )
+    mock_401.raise_for_status = MagicMock(
+        side_effect=httpx.HTTPStatusError(
+            "401 Unauthorized",
+            request=MagicMock(spec=httpx.Request),
+            response=mock_401,
+        )
+    )
+    mock_request.return_value = mock_401
+
+    tool_context = MagicMock(spec=ToolContext)
+    tool_context.state = State(value={}, delta={})
+    tool = RestApiTool(
+        name="test_tool",
+        description="Test Tool",
+        endpoint=OperationEndpoint(
+            base_url="https://calendar.mtls.googleapis.com",
+            path="/events",
+            method="GET",
+        ),
+        operation=sample_operation,
+        auth_scheme=sa_scheme,
+        auth_credential=sa_cred,
+    )
+
+    with patch.object(
+        _mtls_utils, "clear_client_cert_cache", autospec=True
+    ) as mock_clear:
+      first = await tool.call(args={}, tool_context=tool_context)
+      second = await tool.call(args={}, tool_context=tool_context)
+
+    assert "Status Code: 401" in first["error"]
+    assert "Status Code: 401" in second["error"]
+    # First call: tok_1 -> 401 -> evict + tok_2 -> 401 (no recursion).
+    # Second call: budget spent, sends cached tok_2 -> 401 (no retry).
+    assert mock_default.call_count == 2
+    assert mock_clear.call_count == 1
+    assert [
+        call.kwargs["headers"]["Authorization"]
+        for call in mock_request.call_args_list
+    ] == ["Bearer tok_1", "Bearer tok_2", "Bearer tok_2"]
+
   @patch(
       "google.adk.tools.openapi_tool.openapi_spec_parser.rest_api_tool._request"
   )
@@ -1576,6 +2221,90 @@ class TestRestApiTool:
     assert "error" in result
     assert "user_id" in result["error"]
     assert "userId" not in result["error"]
+
+  @patch(
+      "google.adk.tools.openapi_tool.openapi_spec_parser.rest_api_tool._request"
+  )
+  @pytest.mark.parametrize("bad_value", ["", "  ", "\t\n", None])
+  async def test_call_rejects_blank_or_none_path_param(
+      self,
+      mock_request,
+      mock_tool_context,
+      bad_value,
+  ):
+    """Blank or None path params return a structured error naming py_name."""
+    spec = {
+        "openapi": "3.0.0",
+        "info": {"title": "Pet Store", "version": "1.0.0"},
+        "servers": [{"url": "https://petstore.example.com"}],
+        "paths": {
+            "/pets/{petId}/toys": {
+                "get": {
+                    "operationId": "listToys",
+                    "parameters": [{
+                        "name": "petId",
+                        "in": "path",
+                        "required": True,
+                        "schema": {"type": "string"},
+                    }],
+                    "responses": {"200": {"description": "The pet's toys."}},
+                }
+            }
+        },
+    }
+    tool = OpenAPIToolset(spec_dict=spec).get_tool("list_toys")
+    assert tool is not None
+
+    result = await tool.call(
+        args={"pet_id": bad_value}, tool_context=mock_tool_context
+    )
+
+    assert not mock_request.called
+    assert "error" in result
+    assert "Missing required path parameter 'pet_id'." in result["error"]
+    assert "petId" not in result["error"]
+    assert tool._detect_error_in_response(result) == "HTTP_ERROR"
+
+  @patch(
+      "google.adk.tools.openapi_tool.openapi_spec_parser.rest_api_tool._request"
+  )
+  @pytest.mark.parametrize("bad_value", ["", "  ", None])
+  async def test_call_blank_path_param_does_not_fall_back_to_default(
+      self,
+      mock_request,
+      mock_tool_context,
+      bad_value,
+  ):
+    """Explicit blank or None path args fail instead of using schema default."""
+    spec = {
+        "openapi": "3.0.0",
+        "info": {"title": "Pet Store", "version": "1.0.0"},
+        "servers": [{"url": "https://petstore.example.com"}],
+        "paths": {
+            "/pets/{petId}/toys": {
+                "get": {
+                    "operationId": "listToys",
+                    "parameters": [{
+                        "name": "petId",
+                        "in": "path",
+                        "required": True,
+                        "schema": {"type": "string", "default": "default-pet"},
+                    }],
+                    "responses": {"200": {"description": "The pet's toys."}},
+                }
+            }
+        },
+    }
+    tool = OpenAPIToolset(spec_dict=spec).get_tool("list_toys")
+    assert tool is not None
+
+    result = await tool.call(
+        args={"pet_id": bad_value}, tool_context=mock_tool_context
+    )
+
+    assert not mock_request.called
+    assert "error" in result
+    assert "Missing required path parameter 'pet_id'." in result["error"]
 
   @patch(
       "google.adk.tools.openapi_tool.openapi_spec_parser.rest_api_tool._request"
@@ -2390,6 +3119,122 @@ class TestRestApiTool:
 
     with pytest.raises(InputValidationError, match="parent-directory"):
       tool._prepare_request_params(params, {"user_id": value})
+
+  @pytest.mark.parametrize(
+      "bad_value",
+      ["", "  ", "\t\n", "\u00a0", None, [], [None], {}],
+  )
+  def test_prepare_request_params_rejects_blank_or_none_path_param(
+      self, bad_value
+  ):
+    """Blank, None, and empty-container path params raise InputValidationError."""
+    spec = {
+        "openapi": "3.0.0",
+        "info": {"title": "Pet Store", "version": "1.0.0"},
+        "servers": [{"url": "https://petstore.example.com"}],
+        "paths": {
+            "/pets/{petId}/toys": {
+                "get": {
+                    "operationId": "listToys",
+                    "parameters": [{
+                        "name": "petId",
+                        "in": "path",
+                        "required": True,
+                        "schema": {"type": "string"},
+                    }],
+                    "responses": {"200": {"description": "The pet's toys."}},
+                }
+            }
+        },
+    }
+    tool = OpenAPIToolset(spec_dict=spec).get_tool("list_toys")
+    assert tool is not None
+    params = tool._operation_parser.get_parameters()
+
+    with pytest.raises(
+        InputValidationError,
+        match=r"^Missing required path parameter 'pet_id'\.$",
+    ):
+      tool._prepare_request_params(params, {"pet_id": bad_value})
+
+  def test_prepare_request_params_rejects_blank_path_param_with_preserved_names(
+      self,
+  ):
+    """Blank path param errors report original name when names are preserved."""
+    spec = {
+        "openapi": "3.0.0",
+        "info": {"title": "Pet Store", "version": "1.0.0"},
+        "servers": [{"url": "https://petstore.example.com"}],
+        "paths": {
+            "/pets/{petId}/toys": {
+                "get": {
+                    "operationId": "listToys",
+                    "parameters": [{
+                        "name": "petId",
+                        "in": "path",
+                        "required": True,
+                        "schema": {"type": "string"},
+                    }],
+                    "responses": {"200": {"description": "The pet's toys."}},
+                }
+            }
+        },
+    }
+    tool = OpenAPIToolset(
+        spec_dict=spec, preserve_property_names=True
+    ).get_tool("list_toys")
+    assert tool is not None
+    params = tool._operation_parser.get_parameters()
+
+    with pytest.raises(
+        InputValidationError,
+        match=r"^Missing required path parameter 'petId'\.$",
+    ):
+      tool._prepare_request_params(params, {"petId": "  "})
+
+  @pytest.mark.parametrize(
+      "value,expected_segment",
+      [
+          (0, "0"),
+          (0.0, "0.0"),
+          (False, "false"),
+          ("pet 1", "pet%201"),
+          (" a ", "%20a%20"),
+      ],
+  )
+  def test_prepare_request_params_accepts_falsy_non_blank_and_padded_path_params(
+      self, value, expected_segment
+  ):
+    """Valid falsy values and non-blank strings with spaces are preserved."""
+    spec = {
+        "openapi": "3.0.0",
+        "info": {"title": "Pet Store", "version": "1.0.0"},
+        "servers": [{"url": "https://petstore.example.com"}],
+        "paths": {
+            "/pets/{petId}/toys": {
+                "get": {
+                    "operationId": "listToys",
+                    "parameters": [{
+                        "name": "petId",
+                        "in": "path",
+                        "required": True,
+                        "schema": {"type": "string"},
+                    }],
+                    "responses": {"200": {"description": "The pet's toys."}},
+                }
+            }
+        },
+    }
+    tool = OpenAPIToolset(spec_dict=spec).get_tool("list_toys")
+    assert tool is not None
+    params = tool._operation_parser.get_parameters()
+
+    request_params = tool._prepare_request_params(params, {"pet_id": value})
+
+    assert (
+        request_params["url"]
+        == f"https://petstore.example.com/pets/{expected_segment}/toys"
+    )
 
   @patch(
       "google.adk.tools.openapi_tool.openapi_spec_parser.rest_api_tool._request"

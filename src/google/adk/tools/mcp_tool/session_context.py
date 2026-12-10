@@ -77,6 +77,10 @@ def _warn_probe_unavailable() -> None:
 
 
 _CANCEL_DRAIN_TIMEOUT: float = 5.0
+# Shorter drain bound after SessionContext.close() inner timeout so
+# self._timeout (default 5.0s) + drain stays well within
+# Runner._cleanup_toolsets' 10.0s wait_for budget.
+_CLOSE_CANCEL_DRAIN_TIMEOUT: float = 2.0
 
 
 async def _cancel_and_drain(
@@ -384,9 +388,19 @@ class SessionContext:
   async def close(self) -> None:
     """Signal the context task to close and wait for cleanup.
 
+    On caller cancellation (or if the session task does not finish unwinding
+    within `_CLOSE_CANCEL_DRAIN_TIMEOUT` after an inner `self._timeout`),
+    `self._task` is cancelled and may continue unwinding in the background after
+    `close()` exits; the done callback attached in `start()` retrieves any
+    background exception.
+
     Raises:
       asyncio.CancelledError: If the calling task is cancelled while waiting
         for cleanup. Cancellation of `self._task` itself is absorbed.
+      BaseException: Propagates any non-`Exception` `BaseException` raised by
+        `self._task` if `self._task` finishes before `close()` exits early
+        (otherwise the done callback attached in `start()` retrieves it
+        silently).
     """
     # Set the close event to signal the task to close.
     # Even if start has not been called, we need to set the close event
@@ -401,22 +415,31 @@ class SessionContext:
     if not self._ready_event.is_set():
       self._task.cancel()
 
-    curr = asyncio.current_task()
-    cancelling_before = curr.cancelling() if curr is not None else 0
     try:
-      await asyncio.wait_for(self._task, timeout=self._timeout)
-    except asyncio.TimeoutError:
-      logger.warning('Failed to close MCP session: task timed out')
+      done, _ = await asyncio.wait([self._task], timeout=self._timeout)
+      if not done:
+        logger.warning('Failed to close MCP session: task timed out')
+        self._task.cancel()
+        done, _ = await asyncio.wait(
+            [self._task], timeout=_CLOSE_CANCEL_DRAIN_TIMEOUT
+        )
+        if not done:
+          logger.warning(
+              'Timed out after %ss waiting for cancelled MCP session task to'
+              ' unwind',
+              _CLOSE_CANCEL_DRAIN_TIMEOUT,
+          )
+    except BaseException:
+      # Prioritize caller responsiveness over draining teardown; the done
+      # callback attached in start() retrieves any background exception.
       self._task.cancel()
-    except asyncio.CancelledError:
-      # Re-raise if this caller was cancelled while waiting; only absorb a
-      # CancelledError raised by `self._task` itself (e.g. unready cancel).
-      if curr is not None and curr.cancelling() > cancelling_before:
-        if not self._task.done():
-          self._task.cancel()
-        raise
-    except Exception as e:
-      logger.warning(f'Failed to close MCP session: {e}')
+      raise
+    if done and not self._task.cancelled():
+      exc = self._task.exception()
+      if isinstance(exc, Exception):
+        logger.warning('Failed to close MCP session: %s', exc)
+      elif exc is not None:
+        raise exc
 
   async def __aenter__(self) -> ClientSession:
     return await self.start()

@@ -33,12 +33,10 @@ import weakref
 from google.genai import types
 from typing_extensions import override
 
+from .. import _url_validator
 from ...agents.readonly_context import ReadonlyContext
 from ...models.llm_request import LlmRequest
 from ...utils.model_name_utils import _gemini_major_version
-from .._url_validator import _is_blocked_hostname
-from .._url_validator import _parse_request_target
-from .._url_validator import _resolve_direct_addresses
 from ..base_toolset import BaseToolset
 from ..tool_context import ToolContext
 from .base_computer import BaseComputer
@@ -503,12 +501,14 @@ class ComputerUseToolset(BaseToolset):
       try:
         if not isinstance(url, str):
           raise ValueError("url is not a string")
-        target = _parse_request_target(url)
+        target = _url_validator.parse_request_target(url)
         if not self._allow_private_network_access:
-          if _is_blocked_hostname(target.hostname):
+          if _url_validator.is_blocked_hostname(target.hostname):
             raise ValueError("hostname is blocked")
           # getaddrinfo blocks, so keep it off the event loop.
-          await asyncio.to_thread(_resolve_direct_addresses, target.hostname)
+          await asyncio.to_thread(
+              _url_validator.resolve_direct_addresses, target.hostname
+          )
       except ValueError:
         logger.warning("Refusing navigate(): url failed safety validation.")
         # The computer-use model rejects a function response with no url,

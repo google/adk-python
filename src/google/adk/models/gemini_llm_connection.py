@@ -56,11 +56,11 @@ class GeminiLlmConnection(BaseLlmConnection):
     self._output_transcription_text: str = ''
     self._api_backend = api_backend
     self._model_version = model_version
-    self._is_gemini_3_x_live = model_name_utils._is_gemini_3_x_live(
-        model_version
+    self._is_gemini_3_or_newer_live = (
+        model_name_utils._is_gemini_3_or_newer_live(model_version)
     )
-    self._is_gemini_3_5_live_translate = (
-        model_name_utils._is_gemini_live_translate(model_version)
+    self._is_gemini_live_translate = model_name_utils._is_gemini_live_translate(
+        model_version
     )
 
   async def send_history(self, history: list[types.Content]) -> None:
@@ -97,7 +97,7 @@ class GeminiLlmConnection(BaseLlmConnection):
           turns=turns,
           turn_complete=turn_complete,
       )
-      if turn_complete and self._is_gemini_3_x_live:
+      if turn_complete and self._is_gemini_3_or_newer_live:
         # When `initial_history_in_client_content` is set to True, after
         # receiving `turn_complete=True` from client, Gemini 3.x Live only
         # starts generating once it receives new user input, so the replayed
@@ -149,7 +149,7 @@ class GeminiLlmConnection(BaseLlmConnection):
       logger.debug('Sending LLM new content %s', content)
       if (
           not partial
-          and self._is_gemini_3_x_live
+          and self._is_gemini_3_or_newer_live
           and len(content.parts) == 1
           and content.parts[0].text
       ):
@@ -174,7 +174,7 @@ class GeminiLlmConnection(BaseLlmConnection):
     if isinstance(input, types.Blob):
       # The blob is binary and is very large. So let's not log it.
       logger.debug('Sending LLM Blob.')
-      if self._is_gemini_3_x_live or self._is_gemini_3_5_live_translate:
+      if self._is_gemini_3_or_newer_live or self._is_gemini_live_translate:
         if input.mime_type and input.mime_type.startswith('audio/'):
           await self._gemini_session.send_realtime_input(audio=input)
         elif input.mime_type and input.mime_type.startswith('image/'):
@@ -432,7 +432,7 @@ class GeminiLlmConnection(BaseLlmConnection):
           if message.server_content.input_transcription:
             # Gemini 3.x Live only sends a single final input
             # transcription
-            if self._is_gemini_3_x_live:
+            if self._is_gemini_3_or_newer_live:
               if message.server_content.input_transcription.text:
                 yield LlmResponse(
                     input_transcription=types.Transcription(
@@ -532,7 +532,7 @@ class GeminiLlmConnection(BaseLlmConnection):
                 or last_grounding_metadata
                 or (
                     types.GroundingMetadata()
-                    if self._is_gemini_3_x_live
+                    if self._is_gemini_3_or_newer_live
                     else None
                 )
             )
@@ -580,7 +580,7 @@ class GeminiLlmConnection(BaseLlmConnection):
                 or last_grounding_metadata
                 or (
                     types.GroundingMetadata()
-                    if self._is_gemini_3_x_live
+                    if self._is_gemini_3_or_newer_live
                     else None
                 ),
                 model_version=self._model_version,
@@ -630,7 +630,7 @@ class GeminiLlmConnection(BaseLlmConnection):
               types.Part(function_call=function_call)
               for function_call in message.tool_call.function_calls or []
           ])
-          if not self._is_gemini_3_x_live:
+          if not self._is_gemini_3_or_newer_live:
             if tool_call_metadata is None:
               tool_call_metadata = last_grounding_metadata
           # Gemini 3.x Live does not emit turn_complete until it receives the
@@ -638,7 +638,7 @@ class GeminiLlmConnection(BaseLlmConnection):
           # deadlocking the conversation. Other models (e.g. 2.5-pro,
           # native-audio) send turn_complete after tool calls, so buffer
           # and merge them into a single response at turn_complete.
-          if self._is_gemini_3_x_live and tool_call_parts:
+          if self._is_gemini_3_or_newer_live and tool_call_parts:
             logger.debug(
                 'Yielding tool_call_parts immediately for Gemini 3.x live tool'
                 ' call'
@@ -689,7 +689,7 @@ class GeminiLlmConnection(BaseLlmConnection):
       system_instruction: Optional[str] = None,
       tools: Optional[types.ToolListUnion] = None,
   ) -> None:
-    if not self._is_gemini_3_x_live:
+    if not self._is_gemini_3_or_newer_live:
       raise RuntimeError(
           'Context updates need a Gemini 3.x Live model, not'
           f' {self._model_version}.'
@@ -700,7 +700,7 @@ class GeminiLlmConnection(BaseLlmConnection):
                 role='system',
                 parts=[types.Part.from_text(text=system_instruction)],
             )
-            if system_instruction
+            if system_instruction is not None
             else None
         ),
         tools=tools,

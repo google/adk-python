@@ -14,6 +14,7 @@
 
 """Tests for the workflow error types."""
 
+from google.adk.workflow._errors import DynamicNodeFailError
 from google.adk.workflow._errors import GraphValidationError
 from google.adk.workflow._errors import NodeInterruptedError
 from google.adk.workflow._errors import WorkflowConfigurationError
@@ -78,3 +79,68 @@ def test_the_caller_facing_errors_are_distinguishable():
     } - {error_type}
     for other in others:
       assert not issubclass(error_type, other)
+
+
+@pytest.mark.parametrize('http_library', ['httpx', 'httpx2'])
+def test_dynamic_node_fail_error_keeps_an_api_error_whose_body_is_unread(
+    http_library,
+):
+  """A rejected streaming call must surface the API's error, not a read error.
+
+  When a server rejects a streaming request, the error carries a response
+  whose body was never read, and asking that response for its text raises.
+  """
+  http = pytest.importorskip(http_library)
+
+  class ApiStatusError(Exception):
+
+    def __init__(self, response):
+      super().__init__('404 Not Found')
+      self.status_code = response.status_code
+      self.response = response
+
+  api_error = ApiStatusError(
+      http.Response(404, stream=http.ByteStream(b'{"error": "not found"}'))
+  )
+
+  node_error = DynamicNodeFailError(
+      message='Dynamic node child failed',
+      error=api_error,
+      error_node_path='parent/child',
+  )
+
+  assert node_error.error is api_error
+  assert node_error.status_code == 404
+  assert node_error.details is None
+
+
+@pytest.mark.parametrize('http_library', ['httpx', 'httpx2'])
+def test_dynamic_node_fail_error_falls_back_to_error_body_when_unread(
+    http_library,
+):
+  """When an unread response raises, preserve details from ``error.body``."""
+  http = pytest.importorskip(http_library)
+
+  class ApiStatusError(Exception):
+
+    def __init__(self, response, body):
+      super().__init__('404 Not Found')
+      self.status_code = response.status_code
+      self.response = response
+      self.body = body
+
+  payload = {'error': {'code': 404, 'message': 'not found'}}
+  api_error = ApiStatusError(
+      http.Response(404, stream=http.ByteStream(b'{"error": "not found"}')),
+      body=payload,
+  )
+
+  node_error = DynamicNodeFailError(
+      message='Dynamic node child failed',
+      error=api_error,
+      error_node_path='parent/child',
+  )
+
+  assert node_error.error is api_error
+  assert node_error.status_code == 404
+  assert node_error.details == payload

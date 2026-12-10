@@ -44,6 +44,7 @@ from ....code_executors.code_executor_context import CodeExecutorContext
 from ....events.event import Event
 from ....events.event_actions import EventActions
 from ....models.llm_response import LlmResponse
+from ....sessions._session_util import derive_scoped_session_id
 from ....utils.context_utils import Aclosing
 from .._base_llm_processor import BaseLlmRequestProcessor
 from .._base_llm_processor import BaseLlmResponseProcessor
@@ -553,10 +554,14 @@ def _get_or_set_execution_id(
   if not code_executor.stateful:
     return None
 
-  execution_id: str | None = code_executor_context.get_execution_id()
-  if not execution_id:
-    execution_id = invocation_context.session.id
-    code_executor_context.set_execution_id(execution_id)
+  # Do not read the ID back from session state: state is caller-writable, so a
+  # stored value could point this session at another session's runtime. The
+  # derived ID is written back only to keep `get_execution_id()` accurate.
+  session = invocation_context.session
+  execution_id = derive_scoped_session_id(
+      session.app_name, session.user_id, session.id
+  )
+  code_executor_context.set_execution_id(execution_id)
   return execution_id
 
 

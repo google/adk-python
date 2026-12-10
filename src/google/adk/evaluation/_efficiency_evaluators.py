@@ -144,7 +144,7 @@ def _evaluate_efficiency_metric(
   )
 
 
-class _ToolCallCountV1Evaluator(Evaluator):
+class ToolCallCountV1Evaluator(Evaluator):
   """Counts the number of tool (function) calls made in an invocation.
 
   Unit: tool calls per invocation.
@@ -175,7 +175,7 @@ class _ToolCallCountV1Evaluator(Evaluator):
     return _evaluate_efficiency_metric(actual_invocations, self._compute_value)
 
 
-class _InferenceCallCountV1Evaluator(Evaluator):
+class InferenceCallCountV1Evaluator(Evaluator):
   """Counts the number of inference (model) calls made in an invocation.
 
   Unit: inference calls per invocation.
@@ -222,7 +222,7 @@ class _InferenceCallCountV1Evaluator(Evaluator):
     return _evaluate_efficiency_metric(actual_invocations, self._compute_value)
 
 
-class _InvocationDurationV1Evaluator(Evaluator):
+class InvocationDurationV1Evaluator(Evaluator):
   """Reports how long an invocation took, in seconds, and where the time went.
 
   Unit: seconds per invocation.
@@ -366,7 +366,7 @@ class _InvocationDurationV1Evaluator(Evaluator):
     )
 
 
-class _TokenUsageV1Evaluator(Evaluator):
+class TokenUsageV1Evaluator(Evaluator):
   """Sums the token usage reported across all model calls in an invocation.
 
   Unit: tokens per invocation.
@@ -509,3 +509,9 @@ class _TokenUsageV1Evaluator(Evaluator):
         per_invocation_results=per_invocation_results,
         overall_token_usage_details=overall_details,
     )
+
+
+# Temporary backward-compatibility aliases; remove once callers migrate.
+_ToolCallCountV1Evaluator = ToolCallCountV1Evaluator
+_InferenceCallCountV1Evaluator = InferenceCallCountV1Evaluator
+_TokenUsageV1Evaluator = TokenUsageV1Evaluator

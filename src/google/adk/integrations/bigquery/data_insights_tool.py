@@ -20,8 +20,6 @@ from google.auth.credentials import Credentials
 
 from .config import BigQueryToolConfig
 
-_GDA_CLIENT_ID = "GOOGLE_ADK"
-
 # Per-list limit enforced by the Conversational Analytics API:
 # https://cloud.google.com/gemini/docs/conversational-analytics-api/troubleshoot-ca-errors
 _MAX_SEARCH_SCOPE_ENTRIES = 100
@@ -174,10 +172,7 @@ def ask_data_insights(
     location = "global"
     session, endpoint = _gda_stream_util.get_gda_session(credentials)
     with session:
-      headers = {
-          "Content-Type": "application/json",
-          "X-Goog-API-Client": _GDA_CLIENT_ID,
-      }
+      headers = _gda_stream_util.gda_headers("ask_data_insights")
       ca_url = f"{endpoint}/v1/projects/{project_id}/locations/{location}:chat"
 
       instructions = """**INSTRUCTIONS - FOLLOW THESE RULES:**
@@ -193,7 +188,7 @@ def ask_data_insights(
               "datasourceReferences": {"bq": bq_datasource_references},
               "systemInstruction": instructions,
           },
-          "clientIdEnum": _GDA_CLIENT_ID,
+          "clientIdEnum": _gda_stream_util.GDA_CLIENT_ID,
       }
 
       resp = _gda_stream_util.get_stream(

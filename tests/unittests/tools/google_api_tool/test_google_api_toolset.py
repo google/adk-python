@@ -11,6 +11,8 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+import ssl
+import types
 from unittest import mock
 
 from google.adk.agents.readonly_context import ReadonlyContext
@@ -30,6 +32,9 @@ from google.adk.tools.google_api_tool.google_api_toolsets import YoutubeToolset
 from google.adk.tools.google_api_tool.googleapi_to_openapi_converter import GoogleApiToOpenApiConverter
 from google.adk.tools.openapi_tool.openapi_spec_parser.openapi_toolset import OpenAPIToolset
 from google.adk.tools.openapi_tool.openapi_spec_parser.rest_api_tool import RestApiTool
+from google.adk.utils import _mtls_utils
+from google.auth.transport import mtls
+import httpx
 import pytest
 
 TEST_API_NAME = "calendar"
@@ -529,6 +534,150 @@ class TestGoogleApiToolset:
 
     assert tool_set.tool_name_prefix == tool_name_prefix
 
+  @mock.patch.object(mtls, "load_default_client_cert", create=True)
+  @mock.patch(
+      "google.adk.tools.google_api_tool.google_api_toolset.OpenAPIToolset"
+  )
+  @mock.patch(
+      "google.adk.tools.google_api_tool.google_api_toolset.GoogleApiToOpenApiConverter"
+  )
+  @mock.patch(
+      "google.adk.tools.google_api_tool.google_api_toolset.MtlsClientCerts"
+  )
+  @mock.patch(
+      "google.adk.tools.google_api_tool.google_api_toolset.use_client_cert_effective"
+  )
+  async def test_mtls_defers_to_rest_api_tool_when_loader_available(
+      self,
+      mock_use_client_cert,
+      mock_mtls_certs_class,
+      mock_converter_class,
+      mock_openapi_toolset_class,
+      _mock_load,
+      mock_converter_instance,
+      mock_openapi_toolset_instance,
+  ):
+    """When google-auth provides load_default_client_cert, skip snapshotting."""
+    mock_converter_class.return_value = mock_converter_instance
+    mock_openapi_toolset_class.return_value = mock_openapi_toolset_instance
+    mock_use_client_cert.return_value = True
+
+    tool_set = GoogleApiToolset(
+        api_name=TEST_API_NAME, api_version=TEST_API_VERSION
+    )
+
+    mock_mtls_certs_class.assert_not_called()
+    assert tool_set._mtls_certs is None
+    assert tool_set._httpx_client_factory is None
+    assert (
+        mock_openapi_toolset_class.call_args.kwargs["httpx_client_factory"]
+        is None
+    )
+
+    await tool_set.close()
+    mock_openapi_toolset_instance.close.assert_called_once()
+
+  @mock.patch.object(mtls, "load_default_client_cert", create=True)
+  @mock.patch.object(mtls, "has_default_client_cert_source", autospec=True)
+  @mock.patch.object(_mtls_utils, "use_client_cert_effective", autospec=True)
+  @mock.patch(
+      "google.adk.tools.google_api_tool.google_api_toolset.use_client_cert_effective",
+      return_value=True,
+  )
+  @mock.patch(
+      "google.adk.tools.google_api_tool.google_api_toolset.GoogleApiToOpenApiConverter"
+  )
+  async def test_mtls_reloads_client_cert_after_cache_expires(
+      self,
+      mock_converter_class,
+      _mock_toolset_use_cert,
+      mock_utils_use_cert,
+      mock_has_cert_source,
+      mock_load,
+      monkeypatch,
+  ):
+    """Toolset requests pick up a refreshed SSLContext after the cache TTL."""
+    now = 1000.0
+    monkeypatch.delenv("GOOGLE_API_USE_MTLS_ENDPOINT", raising=False)
+    monkeypatch.setattr(_mtls_utils, "_client_cert_cache", {})
+    monkeypatch.setattr(
+        _mtls_utils, "time", types.SimpleNamespace(monotonic=lambda: now)
+    )
+    mock_utils_use_cert.return_value = True
+    mock_has_cert_source.return_value = True
+    mock_load.return_value = True
+    mock_converter = mock.MagicMock(spec=GoogleApiToOpenApiConverter)
+    mock_converter.convert.return_value = {
+        "openapi": "3.0.0",
+        "info": {"title": "calendar", "version": "v3"},
+        "servers": [{"url": "https://calendar.googleapis.com"}],
+        "paths": {
+            "/events": {
+                "get": {
+                    "operationId": "list_events",
+                    "responses": {"200": {"description": "ok"}},
+                }
+            }
+        },
+        "components": {
+            "securitySchemes": {
+                "oauth2": {
+                    "type": "oauth2",
+                    "flows": {
+                        "authorizationCode": {
+                            "authorizationUrl": (
+                                "https://accounts.google.com/o/oauth2/auth"
+                            ),
+                            "tokenUrl": "https://oauth2.googleapis.com/token",
+                            "scopes": {DEFAULT_SCOPE: "Calendar access"},
+                        }
+                    },
+                }
+            }
+        },
+    }
+    mock_converter_class.return_value = mock_converter
+
+    tool_set = GoogleApiToolset(
+        api_name=TEST_API_NAME, api_version=TEST_API_VERSION
+    )
+    tools = await tool_set.get_tools()
+    tool = tools[0]
+    tool._rest_api_tool.auth_scheme = None
+    tool._rest_api_tool._allow_private_network_access = True
+
+    mock_response = mock.MagicMock(spec=httpx.Response)
+    mock_response.status_code = 200
+    mock_response.json.return_value = {"items": []}
+    mock_client = mock.AsyncMock(spec=httpx.AsyncClient)
+    mock_client.__aenter__.return_value = mock_client
+    mock_client.request.return_value = mock_response
+
+    with mock.patch.object(
+        httpx, "AsyncClient", return_value=mock_client, autospec=True
+    ) as mock_async_client:
+      assert await tool.run_async(args={}, tool_context=None) == {"items": []}
+      now += _mtls_utils._CLIENT_CERT_CACHE_SECONDS
+      assert await tool.run_async(args={}, tool_context=None) == {"items": []}
+
+    assert mock_async_client.call_count == 2
+    first_ctx = mock_async_client.call_args_list[0].kwargs["verify"]
+    second_ctx = mock_async_client.call_args_list[1].kwargs["verify"]
+    assert isinstance(first_ctx, ssl.SSLContext)
+    assert isinstance(second_ctx, ssl.SSLContext)
+    assert second_ctx is not first_ctx
+    assert mock_load.call_args_list == [
+        mock.call(first_ctx),
+        mock.call(second_ctx),
+    ]
+    assert [
+        call.kwargs["url"] for call in mock_client.request.call_args_list
+    ] == [
+        "https://calendar.mtls.googleapis.com/events",
+        "https://calendar.mtls.googleapis.com/events",
+    ]
+
+  @mock.patch.object(mtls, "load_default_client_cert", None, create=True)
   @mock.patch(
       "google.adk.tools.google_api_tool.google_api_toolset.OpenAPIToolset"
   )
@@ -548,7 +697,7 @@ class TestGoogleApiToolset:
       mock_converter_class,
       mock_openapi_toolset_class,
   ):
-    """Test that mTLS temp files are cleaned up on close."""
+    """Test legacy mTLS temp files are cleaned up without cert loader."""
     mock_converter_class.return_value = mock.MagicMock()
     mock_openapi_toolset_instance = mock.MagicMock()
     mock_openapi_toolset_instance.close = mock.AsyncMock()
@@ -570,6 +719,7 @@ class TestGoogleApiToolset:
     mock_openapi_toolset_instance.close.assert_called_once()
     mock_mtls_certs_instance.close.assert_called_once()
 
+  @mock.patch.object(mtls, "load_default_client_cert", None, create=True)
   @mock.patch(
       "google.adk.tools.google_api_tool.google_api_toolset.httpx.AsyncClient"
   )
@@ -595,7 +745,7 @@ class TestGoogleApiToolset:
       mock_converter_instance,
       mock_openapi_toolset_instance,
   ):
-    """Test that mTLS is configured even if key passphrase is None."""
+    """Test legacy mTLS fallback when key passphrase is None."""
     mock_converter_class.return_value = mock_converter_instance
     mock_openapi_toolset_class.return_value = mock_openapi_toolset_instance
 

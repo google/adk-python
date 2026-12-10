@@ -29,6 +29,7 @@ from pydantic import ValidationError
 from typing_extensions import override
 
 from . import _automatic_function_calling_util
+from . import _node_tool
 from ..agents._streaming_mode import StreamingMode
 from ..agents.common_configs import AgentRefConfig
 from ..events._branch_path import _BranchPath
@@ -39,7 +40,6 @@ from ..utils._schema_utils import SchemaType
 from ..utils._schema_utils import validate_schema
 from ..utils.context_utils import Aclosing
 from ._forwarding_artifact_service import ForwardingArtifactService
-from ._node_tool import _arg_validation_error
 from .base_tool import BaseTool
 from .tool_configs import BaseToolConfig
 from .tool_configs import ToolArgsConfig
@@ -271,7 +271,7 @@ class AgentTool(BaseTool):
       try:
         input_value = input_schema.model_validate(args)
       except ValidationError as e:
-        return _arg_validation_error(self.name, e)
+        return _node_tool.arg_validation_error(self.name, e)
       # The text must stay a bare JSON document: the node runtime re-validates
       # it against this same schema, so any prose here fails that parse. It
       # validates by field name, so by_alias=False overrides a schema's
@@ -590,7 +590,7 @@ class _SingleTurnAgentTool(AgentTool):
       try:
         node_input = input_schema.model_validate(args)
       except ValidationError as e:
-        return _arg_validation_error(self.name, e)
+        return _node_tool.arg_validation_error(self.name, e)
       except Exception as e:
         return f'Error validating input: {e}'
     else:

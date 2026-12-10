@@ -253,7 +253,7 @@ def _supports_builtin_tools_with_function_calling(
   return _is_gemini_3_or_newer(model_string)
 
 
-def _is_gemini_3_x_live(model_string: str | None) -> bool:
+def _is_gemini_3_or_newer_live(model_string: str | None) -> bool:
   """Check if the model is a Gemini 3.0 or later Live model.
 
   Args:
@@ -282,7 +282,11 @@ def _is_gemini_4_or_newer_live(model_string: str | None) -> bool:
     True if it's a Gemini 4.0 or later Live model, False otherwise
   """
   major = _gemini_major_version(model_string)
-  return major is not None and major >= 4 and _is_gemini_3_x_live(model_string)
+  return (
+      major is not None
+      and major >= 4
+      and _is_gemini_3_or_newer_live(model_string)
+  )
 
 
 def _is_gemini_live_translate(model_string: str | None) -> bool:

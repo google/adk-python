@@ -119,6 +119,7 @@ if TYPE_CHECKING:
 else:
   from google.genai.interactions import Interaction
 
+from ..utils._genai_api_version import default_gemini_api_version as _default_gemini_api_version
 from ..utils._google_client_headers import merge_tracking_headers
 from ._service_tier import ServiceTier
 from .llm_request import LlmRequest
@@ -1833,6 +1834,7 @@ async def _wait_for_interaction(
     interaction: Interaction,
     *,
     extra_headers: dict[str, str] | None = None,
+    api_version: str | None = None,
 ) -> Interaction:
   """Re-read a pending interaction until the API reports a final status.
 
@@ -1852,6 +1854,7 @@ async def _wait_for_interaction(
     api_client: The Google GenAI client.
     interaction: The pending interaction returned by ``interactions.create``.
     extra_headers: Optional per-request HTTP headers forwarded to each poll.
+    api_version: Optional per-request API version forwarded to each poll.
 
   Returns:
     The interaction as of the first read that reported a final status.
@@ -1864,6 +1867,9 @@ async def _wait_for_interaction(
   interaction_id = interaction.id
   delay = _POLL_INITIAL_DELAY_SECONDS
   consecutive_errors = 0
+  request_kwargs: dict[str, Any] = {'extra_headers': extra_headers}
+  if api_version is not None:
+    request_kwargs['api_version'] = api_version
   while interaction.status in _PENDING_INTERACTION_STATUSES:
     if interaction_id is None:
       raise ValueError(
@@ -1873,7 +1879,7 @@ async def _wait_for_interaction(
     delay = min(delay * 2, _POLL_MAX_DELAY_SECONDS)
     try:
       interaction = await api_client.aio.interactions.get(
-          interaction_id, stream=False, extra_headers=extra_headers
+          interaction_id, stream=False, **request_kwargs
       )
     except Exception as e:  # pylint: disable=broad-except
       # Absorb a failed read rather than abandoning accepted work. Cancelling
@@ -1911,6 +1917,7 @@ async def _create_interactions(
     create_kwargs: dict[str, Any],
     stream: bool,
     extra_headers: dict[str, str] | None = None,
+    api_version: str | None = None,
 ) -> AsyncGenerator[LlmResponse, None]:
   """Issue ``interactions.create`` and convert the response(s) to LlmResponses.
 
@@ -1925,22 +1932,30 @@ async def _create_interactions(
   Args:
     api_client: The Google GenAI client.
     create_kwargs: Keyword arguments passed verbatim to
-      ``api_client.aio.interactions.create`` (excluding ``stream`` and
-      ``extra_headers``).
+      ``api_client.aio.interactions.create`` (excluding ``stream``,
+      ``extra_headers``, and ``api_version``).
     stream: Whether to stream the response.
     extra_headers: Optional per-request HTTP headers forwarded to
       ``interactions.create`` (e.g. ADK tracking headers merged with any
       user-supplied headers). ``None`` sends no extra headers.
+    api_version: Optional per-request API version, applied only for default
+      Gemini Developer API clients (falling back to ``v1beta`` when ``None``).
 
   Yields:
     LlmResponse objects converted from interaction responses.
   """
   current_interaction_id: str | None = None
   current_environment_id: str | None = None
+  resolved_api_version = _default_gemini_api_version(
+      api_client, explicit_api_version=api_version
+  )
+  request_kwargs: dict[str, Any] = {'extra_headers': extra_headers}
+  if resolved_api_version is not None:
+    request_kwargs['api_version'] = resolved_api_version
 
   if stream:
     responses = await api_client.aio.interactions.create(
-        **create_kwargs, stream=True, extra_headers=extra_headers
+        **create_kwargs, stream=True, **request_kwargs
     )
     state = _StreamState()
     async for event in responses:
@@ -1959,13 +1974,16 @@ async def _create_interactions(
         yield llm_response
   else:
     interaction = await api_client.aio.interactions.create(
-        **create_kwargs, stream=False, extra_headers=extra_headers
+        **create_kwargs, stream=False, **request_kwargs
     )
     logger.info('Interaction response received.')
     logger.debug(build_interactions_response_log(interaction))
     if interaction.status in _PENDING_INTERACTION_STATUSES:
       interaction = await _wait_for_interaction(
-          api_client, interaction, extra_headers=extra_headers
+          api_client,
+          interaction,
+          extra_headers=extra_headers,
+          api_version=resolved_api_version,
       )
     llm_response = convert_interaction_to_llm_response(interaction)
     llm_response.environment_id = interaction.environment_id
@@ -2072,8 +2090,10 @@ async def generate_content_via_interactions(
   # Re-merge tracking headers into any request-time headers (idempotent) so the
   # interactions path forwards user-supplied headers instead of dropping them.
   config_headers = None
+  request_api_version: str | None = None
   if llm_request.config and llm_request.config.http_options:
     config_headers = llm_request.config.http_options.headers
+    request_api_version = llm_request.config.http_options.api_version
   extra_headers = merge_tracking_headers(
       config_headers, exclude_runtime_tag=exclude_runtime_tag
   )
@@ -2083,5 +2103,6 @@ async def generate_content_via_interactions(
       create_kwargs=create_kwargs,
       stream=stream,
       extra_headers=extra_headers,
+      api_version=request_api_version,
   ):
     yield llm_response

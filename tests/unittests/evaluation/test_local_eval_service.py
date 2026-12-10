@@ -2479,3 +2479,128 @@ async def test_evaluate_persists_multi_run_case_summaries_when_case_has_multiple
       summaries[0].pass_rate,
       summaries[0].final_eval_status,
   ) == ("case1", 2, 1, 1, 0.5, EvalStatus.PASSED)
+
+
+class _RecordingResultsManager(EvalSetResultsManager):
+
+  def __init__(self):
+    self.saved = []
+
+  def get_eval_set_result(self, app_name, eval_set_result_id):
+    raise NotImplementedError()
+
+  def list_eval_set_results(self, app_name):
+    return []
+
+
+class _ThreeArgumentResultsManager(_RecordingResultsManager):
+
+  def save_eval_set_result(self, app_name, eval_set_id, eval_case_results):
+    self.saved.append((app_name, eval_set_id, eval_case_results, None))
+
+
+class _KwargsResultsManager(_RecordingResultsManager):
+
+  def save_eval_set_result(
+      self, app_name, eval_set_id, eval_case_results, **kwargs
+  ):
+    self.saved.append((
+        app_name,
+        eval_set_id,
+        eval_case_results,
+        kwargs.get("multi_run_case_summaries"),
+    ))
+
+
+class _VarPositionalResultsManager(_RecordingResultsManager):
+
+  def save_eval_set_result(
+      self, app_name, eval_set_id, eval_case_results, *multi_run_case_summaries
+  ):
+    self.saved.append((app_name, eval_set_id, eval_case_results, None))
+
+
+@pytest.mark.parametrize(
+    "multi_run_config",
+    [None, MultiRunConfig(num_runs=2)],
+    ids=["no_config", "config"],
+)
+@pytest.mark.parametrize(
+    "results_manager_class, receives_summaries",
+    [
+        (_ThreeArgumentResultsManager, False),
+        (_KwargsResultsManager, True),
+        (_VarPositionalResultsManager, False),
+    ],
+    ids=["three_arguments", "kwargs", "var_positional"],
+)
+@pytest.mark.asyncio
+async def test_evaluate_passes_multi_run_case_summaries_only_if_accepted(
+    dummy_agent,
+    mock_eval_sets_manager,
+    mocker,
+    multi_run_config,
+    results_manager_class,
+    receives_summaries,
+):
+  results_manager = results_manager_class()
+  eval_service = LocalEvalService(
+      root_agent=dummy_agent,
+      eval_sets_manager=mock_eval_sets_manager,
+      eval_set_results_manager=results_manager,
+  )
+  inference_results = [
+      InferenceResult(
+          app_name="test_app",
+          eval_set_id="set1",
+          eval_case_id="case1",
+          session_id=f"s{run}",
+          status=InferenceStatus.SUCCESS,
+          repetition_index=run,
+      )
+      for run in range(2)
+  ]
+  case_results = [
+      EvalCaseResult(
+          eval_set_id="set1",
+          eval_id="case1",
+          final_eval_status=EvalStatus.PASSED,
+          overall_eval_metric_results=[],
+          eval_metric_result_per_invocation=[],
+          session_id=inference_result.session_id,
+          repetition_index=inference_result.repetition_index,
+      )
+      for inference_result in inference_results
+  ]
+  mocker.patch.object(
+      eval_service,
+      "_evaluate_single_inference_result",
+      side_effect=list(zip(inference_results, case_results)),
+  )
+
+  request = EvaluateRequest(
+      inference_results=inference_results,
+      evaluate_config=EvaluateConfig(
+          eval_metrics=[], multi_run_config=multi_run_config
+      ),
+  )
+  _ = [res async for res in eval_service.evaluate(request)]
+
+  assert len(results_manager.saved) == 1
+  app_name, eval_set_id, saved_cases, summaries = results_manager.saved[0]
+  assert (app_name, eval_set_id) == ("test_app", "set1")
+  assert sorted(c.repetition_index for c in saved_cases) == [0, 1]
+  if receives_summaries:
+    assert [(s.eval_id, s.num_runs) for s in summaries] == [("case1", 2)]
+  else:
+    assert summaries is None
+
+
+def test_accepts_multi_run_case_summaries_if_signature_is_unreadable(mocker):
+  mocker.patch.object(
+      local_eval_service.inspect, "signature", side_effect=ValueError
+  )
+
+  assert local_eval_service._accepts_multi_run_case_summaries(
+      _ThreeArgumentResultsManager()
+  )

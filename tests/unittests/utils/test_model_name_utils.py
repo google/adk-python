@@ -17,7 +17,7 @@
 from google.adk.models.llm_request import LlmRequest
 from google.adk.utils.model_name_utils import _gemini_major_version
 from google.adk.utils.model_name_utils import _is_gemini_3_or_newer
-from google.adk.utils.model_name_utils import _is_gemini_3_x_live
+from google.adk.utils.model_name_utils import _is_gemini_3_or_newer_live
 from google.adk.utils.model_name_utils import _is_gemini_4_or_newer_live
 from google.adk.utils.model_name_utils import _is_gemini_live_translate
 from google.adk.utils.model_name_utils import _is_managed_agent
@@ -404,44 +404,46 @@ class TestGeminiModelIdCheckFlag:
     assert is_gemini_model_id_check_disabled() is True
 
 
-class TestIsGemini3XLive:
-  """Test the _is_gemini_3_x_live function."""
+class TestIsGemini3OrNewerLive:
+  """Test the _is_gemini_3_or_newer_live function."""
 
-  def test_is_gemini_3_x_live_simple_name(self):
+  def test_is_gemini_3_or_newer_live_simple_name(self):
     """Test with simple model name format."""
-    assert _is_gemini_3_x_live('gemini-3.1-flash-live') is True
-    assert _is_gemini_3_x_live('gemini-3.1-flash-live-preview') is True
-    assert _is_gemini_3_x_live('gemini-3.5-flash-lite-live-preview') is True
-    assert _is_gemini_3_x_live('gemini-3.5-live-translate') is False
-    assert _is_gemini_3_x_live('gemini-3.1-pro') is False
-    assert _is_gemini_3_x_live('gemini-2.5-flash-live') is False
+    assert _is_gemini_3_or_newer_live('gemini-3.1-flash-live') is True
+    assert _is_gemini_3_or_newer_live('gemini-3.1-flash-live-preview') is True
+    assert (
+        _is_gemini_3_or_newer_live('gemini-3.5-flash-lite-live-preview') is True
+    )
+    assert _is_gemini_3_or_newer_live('gemini-3.5-live-translate') is False
+    assert _is_gemini_3_or_newer_live('gemini-3.1-pro') is False
+    assert _is_gemini_3_or_newer_live('gemini-2.5-flash-live') is False
 
-  def test_is_gemini_3_x_live_path_based_name(self):
+  def test_is_gemini_3_or_newer_live_path_based_name(self):
     """Test with path-based format (Vertex AI etc.)."""
     vertex_path = 'projects/123/locations/us-central1/publishers/google/models/gemini-3.1-flash-live'
-    assert _is_gemini_3_x_live(vertex_path) is True
+    assert _is_gemini_3_or_newer_live(vertex_path) is True
 
     vertex_path_preview = 'projects/123/locations/us-central1/publishers/google/models/gemini-3.5-flash-lite-live-preview'
-    assert _is_gemini_3_x_live(vertex_path_preview) is True
+    assert _is_gemini_3_or_newer_live(vertex_path_preview) is True
 
     non_live_path = 'projects/123/locations/us-central1/publishers/google/models/gemini-3.1-flash'
-    assert _is_gemini_3_x_live(non_live_path) is False
+    assert _is_gemini_3_or_newer_live(non_live_path) is False
 
-  def test_is_gemini_3_x_live_edge_cases(self):
+  def test_is_gemini_3_or_newer_live_edge_cases(self):
     """Test edge cases."""
-    assert _is_gemini_3_x_live(None) is False
-    assert _is_gemini_3_x_live('') is False
+    assert _is_gemini_3_or_newer_live(None) is False
+    assert _is_gemini_3_or_newer_live('') is False
 
-  def test_is_gemini_3_x_live_other_major_versions(self):
+  def test_is_gemini_3_or_newer_live_other_major_versions(self):
     """Test Gemini 4 and later, and Gemini 3 with no minor version."""
     vertex_path = 'projects/123/locations/us-central1/publishers/google/models/gemini-4-live'
-    assert _is_gemini_3_x_live(vertex_path)
-    assert _is_gemini_3_x_live('gemini-4-live')
-    assert _is_gemini_3_x_live('gemini-4.1-flash-live')
-    assert _is_gemini_3_x_live('gemini-3-flash-live')
-    assert not _is_gemini_3_x_live('gemini-4.0-pro')
-    assert not _is_gemini_3_x_live('gemini-live-2.5-flash-native-audio')
-    assert not _is_gemini_3_x_live('gemini-4-live-translate')
+    assert _is_gemini_3_or_newer_live(vertex_path)
+    assert _is_gemini_3_or_newer_live('gemini-4-live')
+    assert _is_gemini_3_or_newer_live('gemini-4.1-flash-live')
+    assert _is_gemini_3_or_newer_live('gemini-3-flash-live')
+    assert not _is_gemini_3_or_newer_live('gemini-4.0-pro')
+    assert not _is_gemini_3_or_newer_live('gemini-live-2.5-flash-native-audio')
+    assert not _is_gemini_3_or_newer_live('gemini-4-live-translate')
 
 
 class TestIsGemini4OrNewerLive:
