@@ -95,25 +95,30 @@ def is_reasoning_model(model: str | None) -> bool:
   return bool(_REASONING_MODEL_RE.search(model))
 
 
-# The only ``temperature`` / ``top_p`` value a reasoning model accepts.
-_DEFAULT_SAMPLING_VALUE = 1
+# The only value a reasoning model accepts for each sampling parameter.
+_DEFAULT_SAMPLING_VALUES = {
+    "temperature": 1,
+    "top_p": 1,
+    "presence_penalty": 0,
+    "frequency_penalty": 0,
+}
 
 
 def strip_unsupported_sampling_params(
     kwargs: dict[str, Any], model: str | None
 ) -> None:
-  """Strips ``temperature`` / ``top_p`` that a reasoning model would reject.
+  """Strips sampling parameters that a reasoning model would reject.
 
-  Reasoning models accept only the default value (1) for ``temperature`` and
-  ``top_p`` on both the Chat Completions and Responses APIs. A non-default
-  value would make the backend 400, so drop it (with a warning) in place;
-  the default is left untouched. No-op for non-reasoning models.
+  Reasoning models accept only the default value for ``temperature`` and
+  ``top_p`` (1) and for ``presence_penalty`` and ``frequency_penalty`` (0).
+  A non-default value would make the backend 400, so drop it (with a warning)
+  in place; the default is left untouched. No-op for non-reasoning models.
   """
   if not is_reasoning_model(model):
     return
-  for name in ("temperature", "top_p"):
+  for name, default in _DEFAULT_SAMPLING_VALUES.items():
     value = kwargs.get(name)
-    if value is not None and value != _DEFAULT_SAMPLING_VALUE:
+    if value is not None and value != default:
       kwargs.pop(name, None)
       logger.warning(
           "Ignoring %s=%r: reasoning model %r accepts only the default"
@@ -122,7 +127,7 @@ def strip_unsupported_sampling_params(
           name,
           value,
           model,
-          _DEFAULT_SAMPLING_VALUE,
+          default,
       )
 
 
