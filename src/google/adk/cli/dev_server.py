@@ -285,7 +285,15 @@ async def _signal_process_tree(
           terminator.wait(), timeout=_PROCESS_TERMINATOR_TIMEOUT_SECONDS
       )
       kill_directly = force and exit_code != 0
+      if kill_directly:
+        logger.warning(
+            "taskkill exited with code %d for process %d",
+            exit_code,
+            process.pid,
+        )
     except asyncio.TimeoutError:
+      # Keep before `except OSError`: on Python 3.11+ asyncio.TimeoutError is
+      # the builtin TimeoutError, a subclass of OSError.
       pass
     except OSError:
       logger.warning("Unable to run taskkill for process %d", process.pid)

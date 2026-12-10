@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import asyncio
 import functools
+import logging
 import os
 from pathlib import Path
 import signal
@@ -630,7 +631,7 @@ async def test_signal_process_tree_kills_hanging_windows_taskkill(
 @pytest.mark.asyncio
 @_bounded
 async def test_signal_process_tree_forced_stop_kills_target_if_taskkill_fails(
-    force, exit_code, target_killed, monkeypatch
+    force, exit_code, target_killed, monkeypatch, caplog
 ):
   """Only a forced taskkill that exits with an error kills the target."""
   mock_process = MagicMock()
@@ -646,10 +647,14 @@ async def test_signal_process_tree_forced_stop_kills_target_if_taskkill_fails(
       AsyncMock(return_value=mock_terminator),
   )
 
-  await dev_server._signal_process_tree(mock_process, force=force)
+  with caplog.at_level(logging.WARNING, logger=dev_server.logger.name):
+    await dev_server._signal_process_tree(mock_process, force=force)
 
   mock_terminator.kill.assert_not_called()
   assert mock_process.kill.called is target_killed
+  assert (
+      f"taskkill exited with code {exit_code} for process 123" in caplog.text
+  ) is target_killed
 
 
 @pytest.mark.parametrize("force", [True, False])
