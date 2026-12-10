@@ -1951,7 +1951,14 @@ async def _content_to_message_param(
           tool_calls=tool_calls or None,
       )
 
-    reasoning_content = _merge_reasoning_texts(reasoning_parts)
+    # Groq rejects reasoning_content on assistant messages with a 400.
+    is_groq = provider == "groq" or (
+        custom_llm_provider is not None
+        and custom_llm_provider.strip().lower() == "groq"
+    )
+    reasoning_content = (
+        None if is_groq else _merge_reasoning_texts(reasoning_parts)
+    )
     return _assistant_message(
         content=final_content,
         tool_calls=tool_calls or None,
