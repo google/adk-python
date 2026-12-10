@@ -496,10 +496,11 @@ class HallucinationsV1Evaluator(Evaluator):
         context_parts.append(
             json.dumps(
                 [
-                    tool_call.model_dump(exclude_none=True)
+                    tool_call.model_dump(mode="json", exclude_none=True)
                     for tool_call in tool_calls
                 ],
                 indent=2,
+                ensure_ascii=False,
             )
             + "\n"
         )
@@ -508,10 +509,19 @@ class HallucinationsV1Evaluator(Evaluator):
         context_parts.append(
             json.dumps(
                 [
-                    tool_response.model_dump(exclude_none=True)
+                    # Inline media bytes would add their base64 to every
+                    # later step's prompt; keep only the metadata.
+                    tool_response.model_dump(
+                        mode="json",
+                        exclude_none=True,
+                        exclude={
+                            "parts": {"__all__": {"inline_data": {"data"}}}
+                        },
+                    )
                     for tool_response in tool_responses
                 ],
                 indent=2,
+                ensure_ascii=False,
             )
             + "\n"
         )
