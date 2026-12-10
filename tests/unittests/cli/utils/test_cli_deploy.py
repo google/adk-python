@@ -16,14 +16,19 @@
 
 from __future__ import annotations
 
+import contextlib
 import importlib
 import inspect
+import io
 import json
+import logging
+import os
 from pathlib import Path
 import re
 import shutil
 import subprocess
 import sys
+import traceback
 import types
 from typing import Any
 from typing import Callable
@@ -3942,69 +3947,6 @@ _VALID_APP_EXPORT = (
     "app = App(name='test_app', root_agent=BaseAgent(name='test_agent'))\n"
 )
 
-_STARTUP_HARNESS_BOOTSTRAP = """\
-import json
-import os
-from pathlib import Path
-import sys
-from unittest import mock
-import google.auth
-import uvicorn
-
-
-def install_stubs() -> None:
-  probe_path = Path(os.environ["_ADK_TEST_PROBE_PATH"])
-  requests_spec = json.loads(os.environ.get("_ADK_TEST_REQUESTS", "[]"))
-  google.auth.default = lambda *a, **k: (
-      mock.MagicMock(),
-      os.environ.get("GOOGLE_CLOUD_PROJECT", "my-gcp-project"),
-  )
-
-  def _fake_server_run(self: uvicorn.Server) -> None:
-    responses = []
-    if requests_spec:
-      from fastapi.testclient import TestClient
-
-      with TestClient(self.config.app) as client:
-        for req in requests_spec:
-          resp = client.request(
-              req["method"], req["path"], json=req.get("json")
-          )
-          responses.append(
-              {"status_code": resp.status_code, "body": resp.json()}
-          )
-    probe_path.write_text(
-        json.dumps({
-            "server_started": True,
-            "sys_argv": list(sys.argv),
-            "env": dict(os.environ),
-            "responses": responses,
-        })
-    )
-
-  uvicorn.Server.run = _fake_server_run
-"""
-
-_STARTUP_HARNESS_RUNNER = """\
-import sys
-import _startup_bootstrap
-
-_startup_bootstrap.install_stubs()
-code = sys.argv[1]
-sys.argv = ["-c", *sys.argv[2:]]
-exec(compile(code, "<cmd>", "exec"), {"__name__": "__main__"})
-"""
-
-_STARTUP_HARNESS_ADK = """\
-#!{python_executable}
-import sys
-import _startup_bootstrap
-from google.adk.cli.cli_tools_click import main
-
-_startup_bootstrap.install_stubs()
-sys.exit(main())
-"""
-
 
 def _expected_preload_code(app_name: str) -> str:
   return (
@@ -4543,21 +4485,53 @@ def test_to_agent_engine_gates_agent_import_check_by_adk_version(
     ]
 
 
+def _evict_staged_agent_modules(
+    app_name: str,
+    staged_agents_dir: Path,
+    prior_modules: set[str] | None = None,
+) -> None:
+  prefix = f"{app_name}."
+  if prior_modules is None:
+    for mod_name in list(sys.modules):
+      if mod_name == app_name or mod_name.startswith(prefix):
+        sys.modules.pop(mod_name, None)
+    importlib.invalidate_caches()
+    return
+  resolved_agents_dir = staged_agents_dir.resolve()
+  for mod_name in list(sys.modules):
+    if mod_name == app_name or mod_name.startswith(prefix):
+      sys.modules.pop(mod_name, None)
+      continue
+    if mod_name in prior_modules:
+      continue
+    mod = sys.modules.get(mod_name)
+    mod_file = getattr(mod, "__file__", None)
+    if not mod_file:
+      continue
+    try:
+      if Path(mod_file).resolve().is_relative_to(resolved_agents_dir):
+        sys.modules.pop(mod_name, None)
+    except OSError:
+      pass
+  importlib.invalidate_caches()
+
+
 def _run_rendered_startup_cmd(
     dockerfile_content: str,
     app_name: str,
     staged_agents_dir: Path,
     *,
-    env: Optional[Dict[str, str]] = None,
-    requests: Optional[List[Dict[str, Any]]] = None,
-) -> Tuple[
-    List[str],
+    env: dict[str, str] | None = None,
+    requests: list[dict[str, Any]] | None = None,
+) -> tuple[
+    list[str],
     subprocess.CompletedProcess[str],
-    Optional[Dict[str, Any]],
+    dict[str, Any] | None,
 ]:
-  """Parses the Dockerfile CMD and runs it end-to-end against stubbed uvicorn."""
-  import os
-  import uuid
+  """Parses the Dockerfile CMD and runs it in-process against stubbed uvicorn."""
+  from google.adk.cli import fast_api
+  import google.auth
+  import uvicorn
 
   run_lines_with_loader = [
       line
@@ -4581,7 +4555,7 @@ def _run_rendered_startup_cmd(
   )
   assert cmd_lines[0] == expected_cmd
 
-  rewritten_argv: List[str] = []
+  rewritten_argv: list[str] = []
   for arg in argv:
     updated = arg.replace("/app/agents", staged_agents_dir.as_posix())
     if updated.startswith("--session_service_uri=agentengine://"):
@@ -4590,48 +4564,108 @@ def _run_rendered_startup_cmd(
       updated = "--memory_service_uri=memory://"
     rewritten_argv.append(updated)
 
-  harness_dir = (
-      staged_agents_dir.parent / f"_cmd_harness_{uuid.uuid4().hex[:8]}"
-  )
-  harness_dir.mkdir(parents=True, exist_ok=True)
-  probe_path = harness_dir / "probe.json"
-  (harness_dir / "_startup_bootstrap.py").write_text(_STARTUP_HARNESS_BOOTSTRAP)
-  (harness_dir / "run_cmd.py").write_text(_STARTUP_HARNESS_RUNNER)
-  adk_shim = harness_dir / "adk"
-  adk_shim.write_text(
-      _STARTUP_HARNESS_ADK.format(python_executable=sys.executable)
-  )
-  adk_shim.chmod(0o755)
-
   proc_env = dict(env) if env is not None else dict(os.environ)
   for line in dockerfile_content.splitlines():
     if line.startswith("ENV GOOGLE_"):
       key, _, raw_val = line[len("ENV ") :].partition("=")
       proc_env.setdefault(key.strip(), raw_val.strip().strip('"'))
 
-  existing_pythonpath = proc_env.get("PYTHONPATH", "")
-  pythonpath_parts = [str(harness_dir)]
-  if existing_pythonpath:
-    pythonpath_parts.append(existing_pythonpath)
-  proc_env["PYTHONPATH"] = os.pathsep.join(pythonpath_parts)
-  existing_path = proc_env.get("PATH", "")
-  proc_env["PATH"] = (
-      f"{harness_dir}{os.pathsep}{existing_path}"
-      if existing_path
-      else str(harness_dir)
-  )
-  proc_env["_ADK_TEST_PROBE_PATH"] = str(probe_path)
-  proc_env["_ADK_TEST_REQUESTS"] = json.dumps(requests or [])
+  probe: dict[str, Any] | None = None
 
-  proc = subprocess.run(
-      [sys.executable, str(harness_dir / "run_cmd.py"), *rewritten_argv[2:]],
-      capture_output=True,
-      text=True,
-      check=False,
-      env=proc_env,
-      cwd=str(staged_agents_dir.parent),
+  def _fake_server_run(self: uvicorn.Server) -> None:
+    nonlocal probe
+    responses = []
+    if requests:
+      from fastapi.testclient import TestClient
+
+      with TestClient(self.config.app) as client:
+        for req in requests:
+          resp = client.request(
+              req["method"], req["path"], json=req.get("json")
+          )
+          responses.append(
+              {"status_code": resp.status_code, "body": resp.json()}
+          )
+    probe = {
+        "server_started": True,
+        "sys_argv": list(sys.argv),
+        "env": dict(os.environ),
+        "responses": responses,
+    }
+
+  saved_argv = list(sys.argv)
+  saved_env = dict(os.environ)
+  saved_cwd = os.getcwd()
+  saved_sys_path = list(sys.path)
+  orig_get_fast_api_app = fast_api.get_fast_api_app
+  orig_auth_default = google.auth.default
+  orig_configure_logging = uvicorn.Config.configure_logging
+  orig_server_run = uvicorn.Server.run
+  root_logger = logging.getLogger()
+  saved_root_level = root_logger.level
+  saved_root_handlers = list(root_logger.handlers)
+  adk_logger = logging.getLogger("google_adk")
+  saved_adk_level = adk_logger.level
+
+  stdout_buf = io.StringIO()
+  stderr_buf = io.StringIO()
+  returncode = 0
+
+  _evict_staged_agent_modules(app_name, staged_agents_dir)
+  prior_modules = set(sys.modules)
+  try:
+    os.environ.clear()
+    os.environ.update(proc_env)
+    os.chdir(staged_agents_dir.parent)
+    sys.argv = ["-c", *rewritten_argv[3:]]
+    google.auth.default = lambda *a, **k: (
+        object(),
+        os.environ.get("GOOGLE_CLOUD_PROJECT", "my-gcp-project"),
+    )
+    # Prevent uvicorn's dictConfig from closing pytest-captured streams.
+    uvicorn.Config.configure_logging = lambda self: None
+    uvicorn.Server.run = _fake_server_run
+    with (
+        contextlib.redirect_stdout(stdout_buf),
+        contextlib.redirect_stderr(stderr_buf),
+    ):
+      try:
+        exec(
+            compile(rewritten_argv[2], "<cmd>", "exec"),
+            {"__name__": "__main__"},
+        )
+      except SystemExit as exc:
+        if exc.code is None:
+          returncode = 0
+        elif isinstance(exc.code, int):
+          returncode = exc.code
+        else:
+          stderr_buf.write(f"{exc.code}\n")
+          returncode = 1
+      except Exception:
+        traceback.print_exc(file=stderr_buf)
+        returncode = 1
+  finally:
+    fast_api.get_fast_api_app = orig_get_fast_api_app
+    google.auth.default = orig_auth_default
+    uvicorn.Config.configure_logging = orig_configure_logging
+    uvicorn.Server.run = orig_server_run
+    sys.argv = saved_argv
+    sys.path[:] = saved_sys_path
+    os.chdir(saved_cwd)
+    os.environ.clear()
+    os.environ.update(saved_env)
+    root_logger.setLevel(saved_root_level)
+    root_logger.handlers = saved_root_handlers
+    adk_logger.setLevel(saved_adk_level)
+    _evict_staged_agent_modules(app_name, staged_agents_dir, prior_modules)
+
+  proc = subprocess.CompletedProcess(
+      args=rewritten_argv,
+      returncode=returncode,
+      stdout=stdout_buf.getvalue(),
+      stderr=stderr_buf.getvalue(),
   )
-  probe = json.loads(probe_path.read_text()) if probe_path.is_file() else None
   return argv, proc, probe
 
 
@@ -4641,32 +4675,33 @@ def _deploy_and_run_agent_import_check(
     tmp_dir: Path,
     *,
     adk_version: str = "2.14.0",
-    env: Optional[Dict[str, str]] = None,
-    requests: Optional[List[Dict[str, Any]]] = None,
-) -> Tuple[
+    env: dict[str, str] | None = None,
+    requests: list[dict[str, Any]] | None = None,
+) -> tuple[
     str,
-    List[str],
+    list[str],
     subprocess.CompletedProcess[str],
-    Optional[Dict[str, Any]],
+    dict[str, Any] | None,
 ]:
   """Deploys to fake Agent Engine and runs the rendered Dockerfile startup CMD."""
-  monkeypatch.setattr(shutil, "rmtree", _Recorder())
-  captured: List[Dict[str, Any]] = []
-  recording_agentplatform = _make_recording_agentplatform(captured)
-  monkeypatch.setitem(sys.modules, "agentplatform", recording_agentplatform)
-  monkeypatch.setattr(
-      "src.google.adk.dependencies._agentplatform.agentplatform",
-      recording_agentplatform,
-  )
+  with monkeypatch.context() as mp:
+    mp.setattr(shutil, "rmtree", _Recorder())
+    captured: list[dict[str, Any]] = []
+    recording_agentplatform = _make_recording_agentplatform(captured)
+    mp.setitem(sys.modules, "agentplatform", recording_agentplatform)
+    mp.setattr(
+        "src.google.adk.dependencies._agentplatform.agentplatform",
+        recording_agentplatform,
+    )
 
-  cli_deploy.to_agent_engine(
-      agent_folder=str(agent_src_dir),
-      temp_folder=tmp_dir.name,
-      project="my-gcp-project",
-      region="us-central1",
-      adk_version=adk_version,
-      skip_agent_import_validation=False,
-  )
+    cli_deploy.to_agent_engine(
+        agent_folder=str(agent_src_dir),
+        temp_folder=tmp_dir.name,
+        project="my-gcp-project",
+        region="us-central1",
+        adk_version=adk_version,
+        skip_agent_import_validation=False,
+    )
 
   dockerfile_content = (tmp_dir / "Dockerfile").read_text()
   argv, proc, probe = _run_rendered_startup_cmd(
@@ -5006,17 +5041,6 @@ def test_to_agent_engine_startup_import_check_supports_runtime_env_vars_without_
     tmp_path: Path,
 ) -> None:
   """Agents reading runtime env_vars at import time preload once and serve requests without leaking secrets to Dockerfile."""
-  import os
-
-  monkeypatch.setattr(shutil, "rmtree", _Recorder())
-  captured: List[Dict[str, Any]] = []
-  recording_agentplatform = _make_recording_agentplatform(captured)
-  monkeypatch.setitem(sys.modules, "agentplatform", recording_agentplatform)
-  monkeypatch.setattr(
-      "src.google.adk.dependencies._agentplatform.agentplatform",
-      recording_agentplatform,
-  )
-
   counter_file = tmp_path / "env_load_count.txt"
   pkg_dir = tmp_path / "env_dependent_agent"
   pkg_dir.mkdir()
@@ -5034,14 +5058,23 @@ def test_to_agent_engine_startup_import_check_supports_runtime_env_vars_without_
   (pkg_dir / ".gitignore").write_text(".env\n")
   tmp_dir = tmp_path / "tmp"
 
-  cli_deploy.to_agent_engine(
-      agent_folder=str(pkg_dir),
-      temp_folder="tmp",
-      project="my-gcp-project",
-      region="us-central1",
-      adk_version="2.14.0",
-      skip_agent_import_validation=False,
-  )
+  captured: list[dict[str, Any]] = []
+  with monkeypatch.context() as mp:
+    mp.setattr(shutil, "rmtree", _Recorder())
+    recording_agentplatform = _make_recording_agentplatform(captured)
+    mp.setitem(sys.modules, "agentplatform", recording_agentplatform)
+    mp.setattr(
+        "src.google.adk.dependencies._agentplatform.agentplatform",
+        recording_agentplatform,
+    )
+    cli_deploy.to_agent_engine(
+        agent_folder=str(pkg_dir),
+        temp_folder="tmp",
+        project="my-gcp-project",
+        region="us-central1",
+        adk_version="2.14.0",
+        skip_agent_import_validation=False,
+    )
 
   assert not (tmp_dir / "agents" / "env_dependent_agent" / ".env").exists()
   dockerfile_content = (tmp_dir / "Dockerfile").read_text()

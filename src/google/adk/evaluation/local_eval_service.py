@@ -118,6 +118,30 @@ def _without_pinned_session_id(
   )
 
 
+def _accepts_multi_run_case_summaries(
+    eval_set_results_manager: EvalSetResultsManager,
+) -> bool:
+  """Returns whether `save_eval_set_result` takes `multi_run_case_summaries`."""
+  try:
+    params = inspect.signature(
+        eval_set_results_manager.save_eval_set_result
+    ).parameters.values()
+  except (TypeError, ValueError):
+    return True
+  return any(
+      p.kind is inspect.Parameter.VAR_KEYWORD
+      or (
+          p.name == "multi_run_case_summaries"
+          and p.kind
+          in (
+              inspect.Parameter.POSITIONAL_OR_KEYWORD,
+              inspect.Parameter.KEYWORD_ONLY,
+          )
+      )
+      for p in params
+  )
+
+
 def _add_rubrics_to_invocation(
     invocation: Invocation, rubrics_to_add: list[Rubric]
 ) -> None:
@@ -318,7 +342,9 @@ class LocalEvalService(BaseEvalService):
         app_name = results[0][0]
         cases = [r[1] for r in results]
         has_multiple_runs = len(cases) > len({c.eval_id for c in cases})
-        if multi_run_config is not None or has_multiple_runs:
+        if (
+            multi_run_config is not None or has_multiple_runs
+        ) and _accepts_multi_run_case_summaries(self._eval_set_results_manager):
           multi_run_case_summaries = summarize_eval_case_results(
               cases, multi_run_config=multi_run_config
           )

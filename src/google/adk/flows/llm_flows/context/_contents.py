@@ -27,7 +27,7 @@ from typing_extensions import override
 from ....agents.invocation_context import InvocationContext
 from ....events._branch_path import _BranchPath
 from ....events._node_path_builder import NodePathBuilder
-from ....events._rewind_events import _apply_rewinds
+from ....events._rewind_events import get_active_events
 from ....events.event import Event
 from ....models.base_llm import BaseLlm
 from ....models.llm_request import LlmRequest
@@ -508,7 +508,7 @@ def _get_contents(
   # applies, keeping the two consistent (see google.adk.events._rewind_events).
   rewind_filtered_events = _filter_single_turn_node_events(
       current_branch,
-      _apply_rewinds(events),
+      get_active_events(events),
       is_single_turn=is_single_turn,
       node_path=node_path,
       allow_ancestor_node_paths=True,
@@ -563,6 +563,8 @@ def _get_contents(
             fc_author_by_id[function_call_id] = e.author
 
   filtered_events = []
+  # Presented messages are built for this request and need no second copy.
+  presented_events: dict[int, Event] = {}
   # aggregate transcription events
   for i in range(len(events_to_process)):
     event = events_to_process[i]
@@ -622,6 +624,8 @@ def _get_contents(
           event, include_thoughts=include_thoughts_from_other_agents
       ):
         filtered_events.append(converted_event)
+        if converted_event is not event:
+          presented_events[id(converted_event)] = converted_event
     else:
       filtered_events.append(event)
 
@@ -638,7 +642,11 @@ def _get_contents(
   # Convert events to contents
   contents = []
   for event in result_events:
-    if event.content:
+    if not event.content:
+      continue
+    if presented_events.get(id(event)) is event:
+      contents.append(event.content)
+    else:
       contents.append(
           _copy_content_for_request(
               event.content,

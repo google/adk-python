@@ -46,6 +46,7 @@ from ...dependencies._mcp import SamplingCapability
 from ...dependencies._mcp import SamplingFnT
 from ...dependencies._mcp import StdioServerParameters
 from ...dependencies._mcp import Tool as McpBaseTool
+from ...utils._function_call_names import RESERVED_TOOL_NAMES as _RESERVED_TOOL_NAMES
 from ...utils.env_utils import is_env_enabled
 from ..base_tool import BaseTool
 from ..base_toolset import BaseToolset
@@ -63,7 +64,6 @@ from .mcp_session_manager import StreamableHTTPConnectionParams
 # MCPTool stays imported so existing mcp_toolset.MCPTool callers still resolve.
 from .mcp_tool import _dump_mcp_model
 from .mcp_tool import _merge_auth_and_provider_headers
-from .mcp_tool import _RESERVED_TOOL_NAMES
 from .mcp_tool import MCPTool  # pylint: disable=unused-import  # noqa: F401
 from .mcp_tool import McpTool
 from .mcp_tool import ProgressCallbackFactory

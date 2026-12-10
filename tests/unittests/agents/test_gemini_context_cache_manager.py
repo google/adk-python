@@ -14,10 +14,12 @@
 
 """Tests for GeminiContextCacheManager."""
 
+import asyncio
 from datetime import datetime
 from datetime import timezone
 import logging
 import time
+from typing import Any
 from unittest import mock
 from unittest.mock import AsyncMock
 from unittest.mock import MagicMock
@@ -2085,3 +2087,178 @@ class TestGeminiContextCacheManager:
 
     vertex_client.aio.caches.create.assert_awaited_once()
     assert turn_2_metadata.cache_name == "cachedContents/vertex-cache"
+
+  @pytest.mark.parametrize(
+      ("create_http_options", "expected_version", "expected_timeout"),
+      [
+          (None, "v1beta", None),
+          (types.HttpOptions(timeout=5000), "v1beta", 5000),
+          (types.HttpOptions(api_version="v1alpha"), "v1alpha", None),
+      ],
+  )
+  async def test_default_dev_client_sets_v1beta_on_cache_create_and_delete(
+      self,
+      create_http_options: types.HttpOptions | None,
+      expected_version: str,
+      expected_timeout: int | None,
+  ) -> None:
+    """Default Developer API clients send v1beta on cache create and delete."""
+    client = AsyncMock(spec=Client)
+    client.vertexai = False
+    client.is_default_api_version = True
+    created_cache = AsyncMock()
+    created_cache.name = "cachedContents/default-dev-cache"
+    client.aio.caches.create = AsyncMock(return_value=created_cache)
+    client.aio.caches.delete = AsyncMock()
+    manager = GeminiContextCacheManager(client)
+
+    original_version = (
+        create_http_options.api_version
+        if create_http_options is not None
+        else None
+    )
+    request = self.create_llm_request()
+    request.cache_config = ContextCacheConfig(
+        min_tokens=100, create_http_options=create_http_options
+    )
+    await manager._create_gemini_cache(request, cache_contents_count=1)
+    await manager.cleanup_cache("cachedContents/default-dev-cache")
+
+    create_config = client.aio.caches.create.call_args.kwargs["config"]
+    assert create_config.http_options.api_version == expected_version
+    assert create_config.http_options.timeout == expected_timeout
+    if create_http_options is not None:
+      assert create_http_options.api_version == original_version
+    delete_config = client.aio.caches.delete.call_args.kwargs["config"]
+    assert delete_config.http_options.api_version == "v1beta"
+    assert manager._cache_scope()["api_version"] == "v1beta"
+
+  def test_cache_scope_unchanged_without_api_version_override(self) -> None:
+    """Clients without a per-request version override keep the existing scope keys."""
+    client = Client(
+        api_key="test-api-key",
+        http_options=types.HttpOptions(api_version="v1beta"),
+    )
+    manager = GeminiContextCacheManager(client)
+
+    assert "api_version" not in manager._cache_scope()
+
+  async def test_request_api_version_used_consistently_for_default_dev_client(
+      self,
+  ) -> None:
+    """Explicit manager api_version applies to create, delete, and scope."""
+    client = AsyncMock(spec=Client)
+    client.vertexai = False
+    client.is_default_api_version = True
+    created_cache = AsyncMock()
+    created_cache.name = "cachedContents/explicit-v1alpha"
+    client.aio.caches.create = AsyncMock(return_value=created_cache)
+    client.aio.caches.delete = AsyncMock()
+    manager = GeminiContextCacheManager(client, api_version="v1alpha")
+
+    assert manager._cache_scope()["api_version"] == "v1alpha"
+
+    turn_1 = self.create_llm_request(contents_count=1)
+    turn_1_metadata = await manager.handle_context_caching(turn_1)
+    assert turn_1_metadata is not None
+    assert manager._cache_scope()["api_version"] == "v1alpha"
+
+    turn_2 = self.create_llm_request(
+        cache_metadata=turn_1_metadata, contents_count=3
+    )
+    turn_2.cacheable_contents_token_count = 10_000
+    turn_2_metadata = await manager.handle_context_caching(turn_2)
+    assert turn_2_metadata is not None
+
+    expired_metadata = turn_2_metadata.model_copy(
+        update={"invocations_used": 999}
+    )
+    turn_3 = self.create_llm_request(
+        cache_metadata=expired_metadata, contents_count=3
+    )
+    turn_3.cacheable_contents_token_count = 10_000
+    await manager.handle_context_caching(turn_3)
+    await manager.cleanup_cache("cachedContents/outside-call")
+
+    create_config = client.aio.caches.create.call_args.kwargs["config"]
+    assert create_config.http_options.api_version == "v1alpha"
+    assert client.aio.caches.delete.await_count == 2
+    for call in client.aio.caches.delete.call_args_list:
+      assert call.kwargs["config"].http_options.api_version == "v1alpha"
+    assert manager._cache_scope()["api_version"] == "v1alpha"
+
+  async def test_concurrent_requests_isolate_request_api_version(self) -> None:
+    """Concurrent requests with distinct managers isolate their api_version."""
+    client = AsyncMock(spec=Client)
+    client.vertexai = False
+    client.is_default_api_version = True
+    barrier = asyncio.Barrier(2)
+
+    async def create_after_interleave(*, model: str, config: Any) -> Any:
+      del model
+      await barrier.wait()
+      created_cache = AsyncMock()
+      created_cache.name = f"cachedContents/{config.http_options.api_version}"
+      return created_cache
+
+    client.aio.caches.create = AsyncMock(side_effect=create_after_interleave)
+    alpha_manager = GeminiContextCacheManager(client, api_version="v1alpha")
+    default_manager = GeminiContextCacheManager(client)
+
+    turn_1_alpha = self.create_llm_request(contents_count=1)
+    alpha_seed = await alpha_manager.handle_context_caching(turn_1_alpha)
+
+    turn_1_default = self.create_llm_request(contents_count=1)
+    default_seed = await default_manager.handle_context_caching(turn_1_default)
+    assert alpha_seed is not None
+    assert default_seed is not None
+    assert alpha_seed.fingerprint != default_seed.fingerprint
+
+    turn_2_alpha = self.create_llm_request(
+        cache_metadata=alpha_seed, contents_count=1
+    )
+    turn_2_alpha.cacheable_contents_token_count = 10_000
+
+    turn_2_default = self.create_llm_request(
+        cache_metadata=default_seed, contents_count=1
+    )
+    turn_2_default.cacheable_contents_token_count = 10_000
+
+    alpha_result, default_result = await asyncio.gather(
+        alpha_manager.handle_context_caching(turn_2_alpha),
+        default_manager.handle_context_caching(turn_2_default),
+    )
+
+    assert alpha_result is not None
+    assert default_result is not None
+    assert alpha_result.cache_name == "cachedContents/v1alpha"
+    assert default_result.cache_name == "cachedContents/v1beta"
+    assert alpha_result.fingerprint == alpha_seed.fingerprint
+    assert default_result.fingerprint == default_seed.fingerprint
+
+  async def test_non_default_client_ignores_request_api_version_on_cache(
+      self,
+  ) -> None:
+    """Clients with explicit API versions keep existing cache http_options behavior."""
+    client = AsyncMock(spec=Client)
+    client.vertexai = False
+    client.is_default_api_version = False
+    created_cache = AsyncMock()
+    created_cache.name = "cachedContents/non-default"
+    client.aio.caches.create = AsyncMock(return_value=created_cache)
+    client.aio.caches.delete = AsyncMock()
+    manager = GeminiContextCacheManager(client)
+
+    turn_1 = self.create_llm_request(contents_count=1)
+    turn_1.config.http_options = types.HttpOptions(api_version="v1alpha")
+    turn_1_metadata = await manager.handle_context_caching(turn_1)
+    turn_2 = self.create_llm_request(
+        cache_metadata=turn_1_metadata, contents_count=3
+    )
+    turn_2.config.http_options = types.HttpOptions(api_version="v1alpha")
+    turn_2.cacheable_contents_token_count = 10_000
+    await manager.handle_context_caching(turn_2)
+
+    create_config = client.aio.caches.create.call_args.kwargs["config"]
+    assert create_config.http_options is None
+    assert "api_version" not in manager._cache_scope()

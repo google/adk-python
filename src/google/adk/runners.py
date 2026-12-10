@@ -43,12 +43,12 @@ from .artifacts.base_artifact_service import BaseArtifactService
 from .auth.credential_service.base_credential_service import BaseCredentialService
 from .errors._stale_session_error import StaleSessionError
 from .errors.session_not_found_error import SessionNotFoundError
-from .events._abort_events import _build_abort_events
-from .events._abort_events import _is_abort_event
+from .events._abort_events import build_abort_events
+from .events._abort_events import is_abort_event
 from .events._internal_metadata import internal_metadata
 from .events._internal_metadata import without_internal_metadata
-from .events._isolation_scope import _find_finished_scope_runs
-from .events._rewind_events import _apply_rewinds
+from .events._isolation_scope import find_finished_scope_runs
+from .events._rewind_events import get_active_events
 from .events.event import Event
 from .events.event_actions import EventActions
 from .live.live_request_queue import LiveRequestQueue
@@ -109,14 +109,14 @@ def _find_active_task_scope(session: Session) -> tuple[str, str] | None:
     or None if no active task scope is found.
   """
   # Fast path: this function can only return an event that has an
-  # isolation_scope, and _apply_rewinds never adds events, so a history with
+  # isolation_scope, and get_active_events never adds events, so a history with
   # no scoped event has no active task scope and both passes below can be
   # skipped.
   if not any(event.isolation_scope for event in session.events):
     return None
 
-  live_events = _apply_rewinds(session.events)
-  finished_runs = _find_finished_scope_runs(live_events)
+  live_events = get_active_events(session.events)
+  finished_runs = find_finished_scope_runs(live_events)
 
   for event in reversed(live_events):
     if event.actions and event.actions.compaction:
@@ -150,8 +150,8 @@ def _session_for_routing(
   """
   if not _get_function_responses_from_content(new_message):
     return session
-  filtered_events = _apply_rewinds(session.events)
-  if filtered_events and _is_abort_event(filtered_events[-1]):
+  filtered_events = get_active_events(session.events)
+  if filtered_events and is_abort_event(filtered_events[-1]):
     return session
   return session.model_copy(
       update={
@@ -652,7 +652,7 @@ class Runner:
 
     # Find invocation_id for each FR by matching its FC in session
     invocation_ids = set()
-    for event in reversed(_apply_rewinds(session.events)):
+    for event in reversed(get_active_events(session.events)):
       for fc in event.get_function_calls():
         if fc.id in fr_ids:
           invocation_ids.add(event.invocation_id)
@@ -755,7 +755,7 @@ class Runner:
     invocation used to fail outright, because the caller treats "not found" as
     an error.
     """
-    for event in _apply_rewinds(events):
+    for event in get_active_events(events):
       if (
           event.invocation_id == invocation_id
           and event.author == 'user'
@@ -899,7 +899,7 @@ class Runner:
     if ic._abort_state.event_synthesized or ic.session is None:  # pylint: disable=protected-access
       return []
     ic._abort_state.event_synthesized = True  # pylint: disable=protected-access
-    abort_events = _build_abort_events(
+    abort_events = build_abort_events(
         ic.session.events,
         invocation_id=ic.invocation_id,
         root_agent_name=self.agent.name,
@@ -1496,7 +1496,6 @@ class Runner:
     if modified_event is None:
       return original_event
 
-    _apply_run_config_custom_metadata(modified_event, run_config)
     update = {}
     for field_name in modified_event.model_fields_set:
       if field_name in {'id', 'invocation_id', 'timestamp'}:
@@ -1510,6 +1509,7 @@ class Runner:
           **internal,
       }
     output_event = original_event.model_copy(update=update)
+    _apply_run_config_custom_metadata(output_event, run_config)
     if not output_event.author:
       output_event.author = original_event.author
     return output_event

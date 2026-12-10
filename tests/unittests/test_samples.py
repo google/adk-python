@@ -157,6 +157,7 @@ SKIP_LOAD = {
     "integrations/oauth_calendar_agent": (
         "fetches the Calendar API (calendar v3) discovery doc at import"
     ),
+    "environment_and_skills/skills_agent_gcs": "calls GCS API at import",
 }
 
 # Samples whose own code is currently broken against the ADK API. Loading them

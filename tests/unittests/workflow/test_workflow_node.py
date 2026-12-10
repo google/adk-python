@@ -1147,6 +1147,110 @@ async def test_node_require_confirmation_runs_before_auth_gate(confirmed: bool):
   assert any(e.output == "authed_done" for e in events3)
 
 
+@pytest.mark.asyncio
+async def test_node_wrapping_existing_function_node_enforces_auth_config():
+  """Wrapping an existing FunctionNode with auth_config enforces auth and rejects rerun_on_resume=False."""
+  from fastapi.openapi.models import APIKey
+  from fastapi.openapi.models import APIKeyIn
+  from google.adk.agents.context import Context
+  from google.adk.auth.auth_credential import AuthCredential
+  from google.adk.auth.auth_credential import AuthCredentialTypes
+  from google.adk.auth.auth_tool import AuthConfig
+  from google.adk.utils._function_call_names import REQUEST_EUC_FUNCTION_CALL_NAME
+  from google.adk.workflow._errors import WorkflowConfigurationError
+
+  from . import workflow_testing_utils
+
+  auth_config = AuthConfig(
+      auth_scheme=APIKey(**{"in": APIKeyIn.header, "name": "X-Api-Key"}),
+      raw_auth_credential=AuthCredential(
+          auth_type=AuthCredentialTypes.API_KEY,
+          api_key="placeholder",
+      ),
+      credential_key="wrapped_api_key",
+  )
+
+  seen_keys: list[str] = []
+
+  @node
+  def secret_action(ctx: Context) -> str:
+    cred = ctx.get_auth_response(auth_config)
+    seen_keys.append(cred.api_key)
+    return "wrapped_authed_done"
+
+  wrapped = node(secret_action, auth_config=auth_config, rerun_on_resume=True)
+  assert isinstance(wrapped, FunctionNode)
+  assert wrapped.auth_config is auth_config
+  assert secret_action.auth_config is None
+
+  with pytest.raises(
+      WorkflowConfigurationError,
+      match="auth_config requires rerun_on_resume=True",
+  ):
+    node(wrapped, rerun_on_resume=False)
+
+  wf = Workflow(name="wrapped_auth_wf", edges=[(START, wrapped)])
+  runner = testing_utils.InMemoryRunner(
+      app=App(name="test_wrapped_auth_wf", root_agent=wf)
+  )
+
+  events1 = await runner.run_async("start")
+  auth_events = workflow_testing_utils.get_auth_request_events(events1)
+  assert len(auth_events) == 1
+  assert not seen_keys
+  [auth_id] = extract_event_interrupt_ids(auth_events[0])
+
+  auth_response = AuthConfig(
+      auth_scheme=auth_config.auth_scheme,
+      raw_auth_credential=auth_config.raw_auth_credential,
+      exchanged_auth_credential=AuthCredential(
+          auth_type=AuthCredentialTypes.API_KEY,
+          api_key="test_api_key_value",
+      ),
+      credential_key="wrapped_api_key",
+  )
+  events2 = await runner.run_async(
+      new_message=testing_utils.UserContent(
+          types.Part(
+              function_response=types.FunctionResponse(
+                  id=auth_id,
+                  name=REQUEST_EUC_FUNCTION_CALL_NAME,
+                  response=auth_response.model_dump(mode="json", by_alias=True),
+              )
+          )
+      ),
+      invocation_id=auth_events[0].invocation_id,
+  )
+  assert seen_keys == ["test_api_key_value"]
+  assert any(e.output == "wrapped_authed_done" for e in events2)
+
+
+def test_node_rejects_disabling_rerun_on_resume_for_tool_node():
+  """node() rejects rerun_on_resume=False on a _ToolNode or BaseTool."""
+  from google.adk.tools.function_tool import FunctionTool
+  from google.adk.workflow._errors import WorkflowConfigurationError
+
+  def sample_tool(x: int) -> int:
+    return x
+
+  func_tool = FunctionTool(func=sample_tool)
+  tool_node = node(func_tool)
+  assert isinstance(tool_node, ToolNode)
+  assert tool_node.rerun_on_resume is True
+
+  with pytest.raises(
+      WorkflowConfigurationError,
+      match="Tool nodes require rerun_on_resume=True",
+  ):
+    node(tool_node, rerun_on_resume=False)
+
+  with pytest.raises(
+      WorkflowConfigurationError,
+      match="Tool nodes require rerun_on_resume=True",
+  ):
+    node(func_tool, rerun_on_resume=False)
+
+
 def test_node_iter_static_children_parallel_worker():
   """Node._iter_static_children yields _inner_node when parallel_worker is True."""
   node_inst = _CustomNode(name="subclass", parallel_worker=True)

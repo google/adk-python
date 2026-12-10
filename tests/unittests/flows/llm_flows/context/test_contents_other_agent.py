@@ -14,9 +14,12 @@
 
 """Behavioral tests for other agent message processing in contents module."""
 
+from unittest import mock
+
 from google.adk.agents.llm_agent import Agent
 from google.adk.agents.run_config import RunConfig
 from google.adk.events.event import Event
+from google.adk.flows.llm_flows.context import _contents
 from google.adk.flows.llm_flows.context._contents import request_processor
 from google.adk.models.llm_request import LlmRequest
 from google.genai import types
@@ -683,3 +686,49 @@ async def test_relayed_tool_call_arguments_are_fenced():
   )
   assert relayed.count(_END_MARKER) == 1
   assert relayed.endswith(_END_MARKER)
+
+
+@pytest.mark.asyncio
+async def test_relayed_parts_are_not_shared_with_the_session():
+  """Editing a request part in place leaves the other agent's event alone."""
+  image = types.Part(inline_data=types.Blob(mime_type="image/png", data=b"png"))
+  other_agent_event = Event(
+      invocation_id="test_inv",
+      author="other_agent",
+      content=types.ModelContent([types.Part(text="Here it is"), image]),
+  )
+
+  parts = await _relay_from_other_agent(other_agent_event)
+  for part in parts:
+    part.text = "edited"
+    part.inline_data = None
+
+  assert other_agent_event.content.parts[0].text == "Here it is"
+  assert image.inline_data == types.Blob(mime_type="image/png", data=b"png")
+
+
+def test_relayed_content_is_not_copied_a_second_time():
+  """Only the session's own event goes through the request copy."""
+  user_event = Event(
+      invocation_id="test_inv",
+      author="user",
+      content=types.UserContent("Hello"),
+  )
+  other_agent_event = Event(
+      invocation_id="test_inv",
+      author="other_agent",
+      content=types.ModelContent("Here it is"),
+  )
+
+  with mock.patch.object(
+      _contents,
+      "_copy_content_for_request",
+      wraps=_contents._copy_content_for_request,  # pylint: disable=protected-access
+  ) as copy:
+    _contents._get_contents(  # pylint: disable=protected-access
+        None, [user_event, other_agent_event], agent_name="current_agent"
+    )
+
+  copy.assert_called_once_with(
+      user_event.content, strip_client_function_call_ids=True
+  )

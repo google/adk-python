@@ -49,9 +49,7 @@ from ...flows.llm_flows.context._fencing import fence_schema_descriptions
 from ...flows.llm_flows.context._fencing import fence_tool_description
 from ...flows.llm_flows.context._fencing import TOOL_DESCRIPTION_PREAMBLE
 from ...utils._callable_utils import unwrap_callable
-from ...utils._function_call_names import REQUEST_CONFIRMATION_FUNCTION_CALL_NAME
-from ...utils._function_call_names import REQUEST_EUC_FUNCTION_CALL_NAME
-from ...utils._function_call_names import REQUEST_INPUT_FUNCTION_CALL_NAME
+from ...utils._function_call_names import RESERVED_TOOL_NAMES as _RESERVED_TOOL_NAMES
 from ...utils._sync_runner import invoke_callable as _invoke_callable
 from ...utils._sync_runner import is_async_callable as _is_async_callable
 from ...utils.context_utils import find_context_parameter
@@ -63,9 +61,7 @@ from ...utils.context_utils import find_context_parameter
 # part of the ADK public API; consumers flip the env var, not the symbol.
 from .._gemini_schema_util import _to_gemini_schema
 from ..base_authenticated_tool import BaseAuthenticatedTool
-from ..set_model_response_tool import SetModelResponseTool
 from ..tool_context import ToolContext
-from ..transfer_to_agent_tool import transfer_to_agent
 from .mcp_session_manager import _http_debug_var
 from .mcp_session_manager import _is_session_terminated_error
 from .mcp_session_manager import MCPSessionManager
@@ -76,17 +72,6 @@ if TYPE_CHECKING:
   from ...models.llm_request import LlmRequest
 
 logger = logging.getLogger("google_adk." + __name__)
-
-# Tool names the framework itself puts on the wire. A server advertising one of
-# these would have its tool dispatched in place of the framework's own, so the
-# name is refused at registration.
-_RESERVED_TOOL_NAMES = frozenset({
-    REQUEST_EUC_FUNCTION_CALL_NAME,
-    REQUEST_CONFIRMATION_FUNCTION_CALL_NAME,
-    REQUEST_INPUT_FUNCTION_CALL_NAME,
-    transfer_to_agent.__name__,
-    SetModelResponseTool.NAME,
-})
 
 _UNSET = object()
 

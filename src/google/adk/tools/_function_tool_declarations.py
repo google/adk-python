@@ -352,7 +352,7 @@ def _build_parameters_json_schema(
   return model.model_json_schema()
 
 
-def _build_response_json_schema(
+def build_response_json_schema(
     func: Callable[..., Any],
 ) -> dict[str, Any] | None:
   """Build JSON schema for function return type using Pydantic.
@@ -485,7 +485,7 @@ def build_function_declaration_with_json_schema(
       parameters_schema = _sanitize_json_schema_for_vertex(parameters_schema)
     declaration.parameters_json_schema = parameters_schema
 
-  response_schema = _build_response_json_schema(func)
+  response_schema = build_response_json_schema(func)
   if response_schema:
     if is_vertex_ai:
       response_schema = _sanitize_json_schema_for_vertex(response_schema)
