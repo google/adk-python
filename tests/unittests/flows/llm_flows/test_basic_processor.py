@@ -20,6 +20,7 @@ from google.adk.agents.invocation_context import InvocationContext
 from google.adk.agents.llm_agent import LlmAgent
 from google.adk.agents.run_config import RunConfig
 from google.adk.flows.llm_flows.basic import _BasicLlmRequestProcessor
+from google.adk.live import LiveRequestQueue
 from google.adk.models.llm_request import LlmRequest
 from google.adk.sessions.in_memory_session_service import InMemorySessionService
 from google.adk.tools.function_tool import FunctionTool
@@ -206,6 +207,27 @@ class TestBasicLlmRequestProcessor:
     invocation_context.run_config = RunConfig(
         enable_affective_dialog=True,
         proactivity=types.ProactivityConfig(),
+    )
+    llm_request = LlmRequest()
+    processor = _BasicLlmRequestProcessor()
+
+    async for _ in processor.run_async(invocation_context, llm_request):
+      pass
+
+    assert llm_request.live_connect_config.enable_affective_dialog is None
+    assert llm_request.live_connect_config.proactivity is None
+
+  @pytest.mark.asyncio
+  async def test_modelless_live_agent_disables_gemini_3_unsupported_config(
+      self,
+  ):
+    """The model-less live default drops unsupported Gemini 3+ config."""
+    agent = LlmAgent(name='test_agent')
+    invocation_context = await _create_invocation_context(agent)
+    invocation_context.live_request_queue = LiveRequestQueue()
+    invocation_context.run_config = RunConfig(
+        enable_affective_dialog=True,
+        proactivity=types.ProactivityConfig(proactive_audio=True),
     )
     llm_request = LlmRequest()
     processor = _BasicLlmRequestProcessor()

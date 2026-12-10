@@ -36,7 +36,7 @@ class LiveKitToolset(BaseToolset):
   Add it to an agent once and let the transport decide what is offered::
 
       root_agent = Agent(
-          model="gemini-live-2.5-flash-native-audio",
+          model="gemini-3.8-live",
           instruction="...",
           tools=[check_line_status, LiveKitToolset()],
       )

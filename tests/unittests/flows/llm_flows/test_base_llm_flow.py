@@ -4129,8 +4129,8 @@ async def test_gemini_3_agent_with_search_tool_model_override_still_raises():
 
 
 @pytest.mark.asyncio
-async def test_modelless_agent_in_live_mode_with_sub_agents_and_search_raises():
-  """A model-less agent in live mode resolves to DEFAULT_LIVE_MODEL (2.5) and raises."""
+async def test_modelless_agent_in_live_mode_with_sub_agents_and_search_does_not_raise():
+  """The Gemini 3+ live default supports search with transfer tools."""
   sub_agent = Agent(name='sub_agent')
   root_agent = Agent(
       name='root_agent',
@@ -4144,15 +4144,14 @@ async def test_modelless_agent_in_live_mode_with_sub_agents_and_search_raises():
   llm_request = LlmRequest()
   flow = root_agent._llm_flow
 
-  with pytest.raises(
-      ValueError,
-      match=(
-          'has sub-agent transfer targets but is configured with'
-          ' GoogleSearchTool'
-      ),
-  ):
-    async for _ in flow._preprocess_async(ctx, llm_request):
-      pass
+  async for _ in flow._preprocess_async(ctx, llm_request):
+    pass
+
+  assert 'transfer_to_agent' in llm_request.tools_dict
+  assert any(
+      getattr(tool, 'google_search', None) is not None
+      for tool in llm_request.config.tools
+  )
 
 
 @pytest.mark.asyncio
