@@ -25,17 +25,21 @@ returned.
 from __future__ import annotations
 
 from collections.abc import Sequence
+from typing import Any
 from typing import Protocol
 from typing import TYPE_CHECKING
 
 from google.genai import types as genai_types
+from typing_extensions import override
 
 from ...agents.base_agent import BaseAgent
 from ...utils.context_utils import Aclosing
 from ._event_converter import final_model_text
 
 if TYPE_CHECKING:
+  from ...agents.invocation_context import InvocationContext
   from ...plugins.base_plugin import BasePlugin
+  from ...sessions.session import Session
 
 _SUB_AGENT_USER_ID = 'antigravity_sub_agent'
 
@@ -56,6 +60,7 @@ def make_sub_agent_tool(
     child: BaseAgent,
     *,
     plugins: Sequence[BasePlugin] | None = None,
+    parent_invocation_id: str | None = None,
 ) -> SubAgentTool:
   """Wraps ``child`` as a client tool answering with its final text.
 
@@ -65,6 +70,8 @@ def make_sub_agent_tool(
       app-level plugins observe the child's tool calls and execution. The
       nested runner skips closing forwarded plugins because the caller owns
       their lifecycle.
+    parent_invocation_id: Invocation that called this tool. It lets forwarded
+      plugins attribute the nested run to its parent.
 
   Returns:
     An async callable carrying ``child``'s name as ``__name__`` and its
@@ -85,13 +92,26 @@ def make_sub_agent_tool(
     from ...runners import Runner  # pylint: disable=g-import-not-at-top
     from ...sessions.in_memory_session_service import InMemorySessionService  # pylint: disable=g-import-not-at-top
 
+    class _NestedRunner(Runner):
+      """Attaches this tool call to the parent plugin invocation."""
+
+      @override
+      def _new_invocation_context(
+          self,
+          session: Session,
+          **kwargs: Any,
+      ) -> InvocationContext:
+        ctx = super()._new_invocation_context(session, **kwargs)
+        ctx._parent_invocation_id = parent_invocation_id  # pylint: disable=protected-access
+        return ctx
+
     if forwarded_plugins:
       from ...apps.app import App  # pylint: disable=g-import-not-at-top
 
       # Construct via App.model_construct (like Runner._resolve_app) to forward
       # plugins without emitting the legacy plugins= deprecation warning or
       # enforcing App's identifier regex on child.name.
-      runner = Runner(
+      runner = _NestedRunner(
           app=App.model_construct(
               name=child.name,
               root_agent=child,

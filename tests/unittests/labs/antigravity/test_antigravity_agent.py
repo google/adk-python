@@ -2089,6 +2089,7 @@ async def test_app_level_plugin_sees_and_blocks_adk_sub_agent_tool_calls(
     def __init__(self) -> None:
       super().__init__(name='approval_plugin')
       self.seen_calls: list[tuple[str, dict[str, Any]]] = []
+      self.parent_invocation_ids: list[str | None] = []
       self.close_calls: int = 0
 
     async def before_tool_callback(
@@ -2099,6 +2100,9 @@ async def test_app_level_plugin_sees_and_blocks_adk_sub_agent_tool_calls(
         tool_context: ToolContext,
     ) -> dict[str, Any] | None:
       self.seen_calls.append((tool.name, dict(tool_args)))
+      self.parent_invocation_ids.append(
+          tool_context._invocation_context._parent_invocation_id
+      )
       if tool.name == 'sensitive_op':
         return {'status': 'denied', 'reason': 'blocked by app plugin'}
       return None
@@ -2220,6 +2224,7 @@ async def test_app_level_plugin_sees_and_blocks_adk_sub_agent_tool_calls(
   ]
   assert executed == []
   assert plugin.seen_calls == [('sensitive_op', {'target': 'prod'})]
+  assert plugin.parent_invocation_ids == [events[0].invocation_id]
   assert any('denied by app approval plugin' in text for text in texts)
   assert plugin.close_calls == 0
 

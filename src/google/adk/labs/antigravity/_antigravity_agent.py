@@ -326,6 +326,7 @@ class AntigravityAgent(BaseAgent):
       tool_results: ToolResultBuffer | None = None,
       *,
       plugins: Sequence[BasePlugin] | None = None,
+      parent_invocation_id: str | None = None,
   ) -> AgentConfig:
     self._validate_sub_agents()
     # Copied because the Antigravity SDK `Agent`'s AsyncExitStack is
@@ -333,7 +334,11 @@ class AntigravityAgent(BaseAgent):
     config = self.config.model_copy(deep=True)
     if self.sub_agents:
       config.tools = list(config.tools) + [
-          make_sub_agent_tool(child, plugins=plugins)
+          make_sub_agent_tool(
+              child,
+              plugins=plugins,
+              parent_invocation_id=parent_invocation_id,
+          )
           for child in self.sub_agents
       ]
     if tool_results is not None:
@@ -392,6 +397,7 @@ class AntigravityAgent(BaseAgent):
       conversation_id: str | None = None,
       *,
       plugins: Sequence[BasePlugin] | None = None,
+      parent_invocation_id: str | None = None,
   ) -> _ActiveConversation:
     # Enable tool-result capture whenever ADK sub_agents, SDK client tools, or
     # SDK subagents are configured.
@@ -402,7 +408,11 @@ class AntigravityAgent(BaseAgent):
         or self.config.subagents
     )
     tool_results = self._tool_result_capture_cls() if has_client_tools else None
-    config = self._build_sdk_config(tool_results, plugins=plugins)
+    config = self._build_sdk_config(
+        tool_results,
+        plugins=plugins,
+        parent_invocation_id=parent_invocation_id,
+    )
     if conversation_id:
       config.conversation_id = conversation_id
       # CREATE_OR_RESUME is the only mode that survives a store that is no
@@ -426,8 +436,11 @@ class AntigravityAgent(BaseAgent):
       self, ctx: InvocationContext
   ) -> AsyncGenerator[Event, None]:
     plugins = self._caller_plugins(ctx)
+    parent_invocation_id = ctx.invocation_id if plugins else None
     if self.mode == AgentMode.SINGLE_TURN:
-      active = await self._enter_sdk_agent(plugins=plugins)
+      active = await self._enter_sdk_agent(
+          plugins=plugins, parent_invocation_id=parent_invocation_id
+      )
       async with active:
         async for event in self._run_turn(active, ctx):
           yield event
@@ -436,7 +449,9 @@ class AntigravityAgent(BaseAgent):
     stored_id: str | None = ctx.session.state.get(
         self._conversation_id_state_key()
     )
-    active = await self._enter_sdk_agent(stored_id, plugins=plugins)
+    active = await self._enter_sdk_agent(
+        stored_id, plugins=plugins, parent_invocation_id=parent_invocation_id
+    )
 
     async with active:
       if stored_id and self._resume_was_silently_dropped(active):
