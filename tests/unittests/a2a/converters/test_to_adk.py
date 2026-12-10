@@ -40,6 +40,7 @@ from google.adk.a2a.converters.to_adk_event import convert_a2a_task_to_event
 from google.adk.a2a.converters.to_adk_event import MOCK_FUNCTION_CALL_FOR_REQUIRED_USER_AUTH
 from google.adk.a2a.converters.to_adk_event import MOCK_FUNCTION_CALL_FOR_REQUIRED_USER_INPUT
 from google.adk.a2a.converters.utils import _get_adk_metadata_key
+from google.adk.a2a.converters.utils import A2A_CLIENT_ERROR_CODE
 from google.adk.a2a.converters.utils import A2A_TASK_FAILED_ERROR_CODE
 from google.adk.agents.invocation_context import InvocationContext
 from google.adk.events import _internal_metadata
@@ -291,6 +292,40 @@ class TestToAdk:
     assert event is not None
     assert event.error_code == "SAFETY"
     assert event.error_message == "Blocked by safety"
+
+  def test_convert_a2a_task_to_event_failed_status_maps_relayed_client_error(
+      self,
+  ):
+    """Test failed A2A task remaps relayed A2A_CLIENT_ERROR to A2A_TASK_FAILED."""
+    metadata = {_get_adk_metadata_key("error_code"): A2A_CLIENT_ERROR_CODE}
+    failed_message = Message(
+        message_id="msg-failed",
+        role=_compat.ROLE_AGENT,
+        parts=[_make_a2a_part_for_test({})],
+        metadata=metadata,
+    )
+    task = _compat.make_task(
+        id="task-failed",
+        status=_compat.make_task_status(
+            _compat.TS_FAILED, message=failed_message
+        ),
+    )
+    mock_part_converter = Mock(
+        return_value=[
+            genai_types.Part.from_text(text="Nested remote agent unreachable")
+        ]
+    )
+
+    event = convert_a2a_task_to_event(
+        task,
+        author="test-author",
+        invocation_context=self.mock_context,
+        part_converter=mock_part_converter,
+    )
+
+    assert event is not None
+    assert event.error_code == A2A_TASK_FAILED_ERROR_CODE
+    assert event.error_message == "Nested remote agent unreachable"
 
   def test_convert_a2a_task_to_event_returns_action_only_event(self):
     """Test A2A task conversion returns action-only events."""
@@ -966,6 +1001,113 @@ class TestToAdk:
     assert event.error_code == A2A_TASK_FAILED_ERROR_CODE
     assert event.error_message == "Remote agent task failed"
     assert event.content is None
+
+  def test_convert_a2a_status_update_to_event_failed_status_maps_relayed_client_error(
+      self,
+  ):
+    """Test failed status update remaps relayed A2A_CLIENT_ERROR."""
+    failed_message = Message(
+        message_id="msg-failed",
+        role=_compat.ROLE_AGENT,
+        parts=[_make_a2a_part_for_test({})],
+        metadata={_get_adk_metadata_key("error_code"): A2A_CLIENT_ERROR_CODE},
+    )
+    update = _compat.make_task_status_update_event(
+        task_id="task-failed",
+        status=_compat.make_task_status(
+            _compat.TS_FAILED, message=failed_message
+        ),
+        context_id="context-1",
+        final=True,
+    )
+    mock_part_converter = Mock(
+        return_value=[
+            genai_types.Part.from_text(text="Nested remote agent unreachable")
+        ]
+    )
+
+    event = convert_a2a_status_update_to_event(
+        update, "test-author", self.mock_context, mock_part_converter
+    )
+
+    assert event is not None
+    assert event.error_code == A2A_TASK_FAILED_ERROR_CODE
+    assert event.error_message == "Nested remote agent unreachable"
+
+  def test_convert_a2a_status_update_to_event_failed_status_preserves_error_code(
+      self,
+  ):
+    """Test failed status update preserves non-client error codes."""
+    failed_message = Message(
+        message_id="msg-failed",
+        role=_compat.ROLE_AGENT,
+        parts=[_make_a2a_part_for_test({})],
+        metadata={_get_adk_metadata_key("error_code"): "SAFETY"},
+    )
+    update = _compat.make_task_status_update_event(
+        task_id="task-failed",
+        status=_compat.make_task_status(
+            _compat.TS_FAILED, message=failed_message
+        ),
+        context_id="context-1",
+        final=True,
+    )
+    mock_part_converter = Mock(
+        return_value=[genai_types.Part.from_text(text="Blocked by safety")]
+    )
+
+    event = convert_a2a_status_update_to_event(
+        update, "test-author", self.mock_context, mock_part_converter
+    )
+
+    assert event is not None
+    assert event.error_code == "SAFETY"
+    assert event.error_message == "Blocked by safety"
+
+  def test_convert_a2a_status_update_to_event_working_drops_relayed_client_error(
+      self,
+  ):
+    """Intermediate working updates must not surface a peer's A2A_CLIENT_ERROR."""
+    working_message = _compat.make_message(
+        message_id="msg-working",
+        role=_compat.ROLE_AGENT,
+        parts=[],
+        metadata={_get_adk_metadata_key("error_code"): A2A_CLIENT_ERROR_CODE},
+    )
+    update = _compat.make_task_status_update_event(
+        task_id="task-working",
+        status=_compat.make_task_status(
+            _compat.TS_WORKING, message=working_message
+        ),
+        context_id="context-1",
+        final=False,
+    )
+
+    event = convert_a2a_status_update_to_event(
+        update, "test-author", self.mock_context, Mock()
+    )
+
+    assert event is None
+
+  def test_mark_a2a_task_failed_maps_relayed_client_error(self):
+    """_mark_a2a_task_failed remaps A2A_CLIENT_ERROR directly too."""
+    from google.adk.a2a.converters.to_adk_event import _mark_a2a_task_failed
+
+    event = Event(
+        author="test-author",
+        invocation_id="inv-1",
+        error_code=A2A_CLIENT_ERROR_CODE,
+        content=genai_types.Content(
+            role="model",
+            parts=[genai_types.Part.from_text(text="Nested hop unreachable")],
+        ),
+    )
+
+    marked = _mark_a2a_task_failed(event)
+
+    assert marked is not None
+    assert marked.error_code == A2A_TASK_FAILED_ERROR_CODE
+    assert marked.error_message == "Nested hop unreachable"
 
   def test_convert_a2a_status_update_to_event_none(self):
     """Test convert_a2a_status_update_to_event with None."""

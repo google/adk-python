@@ -254,7 +254,7 @@ class _ObjectMetadata:
 
   @property
   def display_name(self) -> Optional[str]:
-    """Returns the ``Blob.display_name`` recorded on the object, if any."""
+    """Returns the ``Blob`` or ``FileData`` ``display_name``, if recorded."""
     return self._get_reserved(_ADK_DISPLAY_NAME_METADATA_KEY) or None
 
   @property
@@ -281,6 +281,12 @@ class _BackendAdapter(abc.ABC):
   # Whether ``create_object`` stores content type and custom metadata. If not,
   # the service rejects saves that need them.
   stores_custom_metadata: ClassVar[bool] = False
+  # Start of a browser URL that opens an object for a viewer signed in with an
+  # account that can read it. The quoted object path follows. None when the
+  # backend has no such URL.
+  authenticated_url_base: ClassVar[Optional[str]] = None
+  # Whether ``sign_url`` can create signed URLs with ``fs.sign()``.
+  signs_urls: ClassVar[bool] = False
 
   def __init__(self, fs: fsspec.AbstractFileSystem) -> None:
     self._fs = fs
@@ -335,6 +341,45 @@ class _BackendAdapter(abc.ABC):
     """
     return {key: self.from_info(key, info) for key, info in entries.items()}
 
+  def check_signed_url_options(
+      self, method: str, signing_version: Optional[str]
+  ) -> None:
+    """Rejects signed URL options that ``fs.sign()`` cannot honor.
+
+    s3fs and adlfs sign read URLs only, and have no signing versions.
+
+    Raises:
+      ValueError: If ``method`` is not ``GET`` or ``signing_version`` is set.
+    """
+    store = _fs_protocols(self._fs)[0]
+    if method.upper() != "GET":
+      raise ValueError(
+          f"Signed URLs on {store}:// only allow method 'GET', not {method!r}."
+      )
+    if signing_version is not None:
+      raise ValueError(
+          f"Signed URLs on {store}:// do not take a signing_version."
+      )
+
+  def sign_url(
+      self,
+      key: str,
+      *,
+      expiration_seconds: int,
+      method: str,
+      signing_version: Optional[str],
+      options: Mapping[str, Any],
+  ) -> str:
+    """Returns a URL that grants access to ``key`` for ``expiration_seconds``.
+
+    Only called when ``signs_urls`` is True and ``check_signed_url_options``
+    accepted ``method`` and ``signing_version``. ``options`` are extra keyword
+    arguments for ``fs.sign()``.
+    """
+    del method, signing_version
+    url: str = self._fs.sign(key, expiration=expiration_seconds, **options)
+    return url
+
   @abc.abstractmethod
   def create_object(
       self,
@@ -359,9 +404,41 @@ class _GcsBackendAdapter(_BackendAdapter):
 
   ``gcsfs`` returns ``metadata`` and ``contentType`` in both ``info()`` and
   listings, so no per-object calls are needed.
+
+  ``gcsfs``'s ``sign()`` calls ``Blob.generate_signed_url``, like
+  ``GcsArtifactService.get_signed_url``, so ``method``, ``signing_version`` and
+  extra options are passed through as they are.
   """
 
   stores_custom_metadata = True
+  authenticated_url_base = "https://storage.cloud.google.com/"
+  signs_urls = True
+
+  @override
+  def check_signed_url_options(
+      self, method: str, signing_version: Optional[str]
+  ) -> None:
+    del method, signing_version
+
+  @override
+  def sign_url(
+      self,
+      key: str,
+      *,
+      expiration_seconds: int,
+      method: str,
+      signing_version: Optional[str],
+      options: Mapping[str, Any],
+  ) -> str:
+    sign_kwargs = dict(options)
+    if signing_version is not None:
+      # ``Blob.generate_signed_url`` names it ``version``.
+      sign_kwargs["version"] = signing_version
+    # gcsfs passes timedelta(seconds=expiration), a duration under V2 and V4.
+    url: str = self._fs.sign(
+        key, expiration=expiration_seconds, method=method, **sign_kwargs
+    )
+    return url
 
   @override
   def create_object(
@@ -383,16 +460,33 @@ class _GcsBackendAdapter(_BackendAdapter):
     self._fs.pipe_file(key, data, **write_kwargs)
 
   def _is_rapid_bucket(self, key: str) -> bool:
-    """Returns True when ``key`` is in a Rapid bucket.
-
-    Rapid buckets report the ``ZONAL_HIERARCHICAL`` bucket type in gcsfs.
-    """
-    lookup = getattr(self._fs, "_sync_lookup_bucket_type", None)
+    """Returns True when ``key`` is in a Rapid GCS bucket."""
     split_path = getattr(self._fs, "split_path", None)
-    if not (callable(lookup) and callable(split_path)):
+    if not callable(split_path):
       return False
-    bucket, _, _ = split_path(key)
-    return str(lookup(bucket)).endswith("ZONAL_HIERARCHICAL")
+    bucket_name, _, _ = split_path(key)
+    # gcsfs checks the BucketLayout.is_zonal property via
+    # _sync_lookup_bucket_layout. Older releases (<= 2026.10.1) expose
+    # _sync_lookup_bucket_type instead.
+    lookup_layout = getattr(self._fs, "_sync_lookup_bucket_layout", None)
+    if callable(lookup_layout):
+      return bool(getattr(lookup_layout(bucket_name), "is_zonal", False))
+    lookup_type = getattr(self._fs, "_sync_lookup_bucket_type", None)
+    if callable(lookup_type):
+      return str(lookup_type(bucket_name)).endswith("ZONAL_HIERARCHICAL")
+    if hasattr(self._fs, "_init_aaow") and not getattr(
+        self, "_warned_no_bucket_lookup", False
+    ):
+      # The filesystem can write Rapid buckets but has no lookup this adapter
+      # knows, e.g. after a gcsfs rename. Saves to Rapid buckets would then
+      # lose their metadata, so say so once.
+      self._warned_no_bucket_lookup = True
+      logger.warning(
+          "Can't tell whether GCS buckets are Rapid: %s has no bucket layout"
+          " lookup. Saves to Rapid buckets may lose their metadata.",
+          type(self._fs).__name__,
+      )
+    return False
 
   def _write_rapid(
       self,
@@ -479,9 +573,12 @@ class _S3BackendAdapter(_BackendAdapter):
   concurrent saves could replace the same version. A 409
   ``ConditionalRequestConflict`` from a concurrent conditional write is retried
   at the next version, like ``FileExistsError``.
+
+  ``s3fs``'s ``sign()`` creates presigned ``GetObject`` URLs.
   """
 
   stores_custom_metadata = True
+  signs_urls = True
 
   @override
   def from_info(self, key: str, info: Mapping[str, Any]) -> _ObjectMetadata:
@@ -566,9 +663,13 @@ class _AzureBackendAdapter(_BackendAdapter):
   if a key is not an identifier, a value is not printable ASCII or has spaces
   at either end, or a key matches ADK's or adlfs's own keys or another caller
   key, ignoring case.
+
+  ``adlfs``'s ``sign()`` creates read-only SAS URLs, which needs an account key
+  or a connection string with one.
   """
 
   stores_custom_metadata = True
+  signs_urls = True
 
   def __init__(self, fs: fsspec.AbstractFileSystem) -> None:
     super().__init__(fs)

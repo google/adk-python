@@ -17,9 +17,7 @@ from __future__ import annotations
 from enum import Enum
 from typing import Annotated
 from typing import Any
-from typing import Dict
 from typing import Iterator
-from typing import List
 from typing import Literal
 
 from pydantic import alias_generators
@@ -116,8 +114,8 @@ class HttpCredentials(BaseModelWithConfig):
   # context) -> Self to a dict-only form, which is not a compatible override.
   @classmethod
   def model_validate(  # type: ignore[override]
-      cls, data: Dict[str, Any]
-  ) -> "HttpCredentials":
+      cls, data: dict[str, Any]
+  ) -> HttpCredentials:
     return cls(
         username=data.get("username"),
         password=data.get("password"),
@@ -243,7 +241,7 @@ class ServiceAccount(BaseModelWithConfig):
   """
 
   service_account_credential: ServiceAccountCredential | None = None
-  scopes: List[str] | None = None
+  scopes: list[str] | None = None
   use_default_credential: bool | None = False
   use_id_token: bool | None = False
   audience: str | None = None

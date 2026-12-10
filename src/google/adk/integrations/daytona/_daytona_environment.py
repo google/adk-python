@@ -31,6 +31,7 @@ from typing_extensions import override
 
 from ...environment._base_environment import BaseEnvironment
 from ...environment._base_environment import ExecutionResult
+from ...environment._base_environment import resolve_sandbox_path
 
 if TYPE_CHECKING:
   from daytona import AsyncDaytona
@@ -161,8 +162,8 @@ class DaytonaEnvironment(BaseEnvironment):
       *,
       ctx: Context | None = None,
   ) -> bytes:
-    sandbox = await self._ensure_sandbox()
     resolved = self._resolve_path(path)
+    sandbox = await self._ensure_sandbox()
     try:
       content = await sandbox.fs.download_file(resolved)
       if content is None:
@@ -185,8 +186,8 @@ class DaytonaEnvironment(BaseEnvironment):
     from daytona import DaytonaError
     from daytona import DaytonaNotFoundError
 
-    sandbox = await self._ensure_sandbox()
     resolved = self._resolve_path(path)
+    sandbox = await self._ensure_sandbox()
     received = False
     try:
       # SDK stub types the stream as AsyncIterator, omitting aclose().
@@ -222,8 +223,8 @@ class DaytonaEnvironment(BaseEnvironment):
       *,
       ctx: Context | None = None,
   ) -> None:
-    sandbox = await self._ensure_sandbox()
     resolved = self._resolve_path(path)
+    sandbox = await self._ensure_sandbox()
 
     # Create parent directory recursively to prevent upload failures
     resolved_path = PurePosixPath(resolved)
@@ -307,7 +308,4 @@ class DaytonaEnvironment(BaseEnvironment):
 
   def _resolve_path(self, path: str | os.PathLike[str]) -> str:
     """Resolve a relative path against the sandbox working directory."""
-    pure = PurePosixPath(os.fspath(path))
-    if pure.is_absolute():
-      return str(pure)
-    return str(PurePosixPath(_SANDBOX_HOME) / pure)
+    return resolve_sandbox_path(path, workspace_root=_SANDBOX_HOME)

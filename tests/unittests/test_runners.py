@@ -57,6 +57,7 @@ from google.adk.events._internal_metadata import RESTORED_EVENT_KEY
 from google.adk.events.event import Event
 from google.adk.events.event import EventActions
 from google.adk.events.event import NodeInfo
+from google.adk.events.event import TOOL_DISPLAY_NAMES_METADATA_KEY
 from google.adk.models.google_llm import Gemini
 from google.adk.plugins.base_plugin import BasePlugin
 from google.adk.runners import Runner
@@ -1248,6 +1249,180 @@ async def test_plugin_replacement_event_keeps_internal_metadata(
   )
   agent_event = next(e for e in session.events if e.author == "metadata_agent")
   assert agent_event.custom_metadata == events[0].custom_metadata
+
+
+class _MockAgentWithToolDisplayMetadata(BaseAgent):
+  """Mock agent that emits tool display names, user keys, and internal keys."""
+
+  async def _run_async_impl(
+      self, invocation_context: InvocationContext
+  ) -> AsyncGenerator[Event, None]:
+    yield Event(
+        invocation_id=invocation_context.invocation_id,
+        author=self.name,
+        content=types.Content(
+            role="model", parts=[types.Part(text="Test response")]
+        ),
+        custom_metadata={
+            TOOL_DISPLAY_NAMES_METADATA_KEY: {"lookup": "Lookup"},
+            "event_key": "event_value",
+            "request_id": "event-override",
+            INTERNAL_METADATA_PREFIX + "agent": "kept",
+        },
+    )
+
+
+class _ContentOnlyReplacingPlugin(BasePlugin):
+  """Returns a partial replacement event that omits custom_metadata."""
+
+  returned_event: Event | None = None
+
+  async def on_event_callback(
+      self, *, invocation_context: InvocationContext, event: Event
+  ) -> Event | None:
+    del invocation_context, event
+    self.returned_event = Event(
+        content=types.Content(
+            role="model", parts=[types.Part(text="Rewritten response")]
+        )
+    )
+    return self.returned_event
+
+
+class _ClearingMetadataPlugin(BasePlugin):
+  """Returns a replacement event that explicitly clears custom_metadata."""
+
+  async def on_event_callback(
+      self, *, invocation_context: InvocationContext, event: Event
+  ) -> Event | None:
+    del invocation_context
+    return Event(content=event.content, custom_metadata=None)
+
+
+async def test_partial_plugin_event_preserves_custom_metadata_with_run_config() -> (
+    None
+):
+  """A partial plugin event keeps existing custom_metadata when RunConfig sets keys."""
+  session_service = InMemorySessionService()
+  plugin = _ContentOnlyReplacingPlugin(name="content_only")
+  runner = Runner(
+      app=App(
+          name=TEST_APP_ID,
+          root_agent=_MockAgentWithToolDisplayMetadata(name="metadata_agent"),
+          plugins=[plugin],
+      ),
+      session_service=session_service,
+      artifact_service=InMemoryArtifactService(),
+  )
+  await session_service.create_session(
+      app_name=TEST_APP_ID, user_id=TEST_USER_ID, session_id=TEST_SESSION_ID
+  )
+
+  events = [
+      event
+      async for event in runner.run_async(
+          user_id=TEST_USER_ID,
+          session_id=TEST_SESSION_ID,
+          new_message=types.Content(role="user", parts=[types.Part(text="hi")]),
+          run_config=RunConfig(
+              custom_metadata={"request_id": "req-1", "run_only": "r"}
+          ),
+      )
+  ]
+
+  expected_metadata = {
+      "request_id": "event-override",
+      "run_only": "r",
+      TOOL_DISPLAY_NAMES_METADATA_KEY: {"lookup": "Lookup"},
+      "event_key": "event_value",
+      INTERNAL_METADATA_PREFIX + "agent": "kept",
+  }
+  assert events[0].content is not None
+  assert events[0].content.parts is not None
+  assert events[0].content.parts[0].text == "Rewritten response"
+  assert events[0].custom_metadata == expected_metadata
+  assert plugin.returned_event is not None
+  assert plugin.returned_event.custom_metadata is None
+  assert "custom_metadata" not in plugin.returned_event.model_fields_set
+
+  session = await session_service.get_session(
+      app_name=TEST_APP_ID, user_id=TEST_USER_ID, session_id=TEST_SESSION_ID
+  )
+  assert session is not None
+  agent_event = next(e for e in session.events if e.author == "metadata_agent")
+  assert agent_event.custom_metadata == expected_metadata
+
+
+@pytest.mark.parametrize(
+    ("run_metadata", "expected_public"),
+    [
+        (None, {}),
+        ({"request_id": "req-1"}, {"request_id": "req-1"}),
+    ],
+    ids=["no_run_metadata", "run_metadata"],
+)
+async def test_plugin_event_clearing_custom_metadata_keeps_run_and_internal_keys(
+    run_metadata: dict[str, Any] | None,
+    expected_public: dict[str, Any],
+) -> None:
+  """Clearing custom_metadata drops event keys while keeping run and internal keys."""
+  session_service = InMemorySessionService()
+  runner = Runner(
+      app=App(
+          name=TEST_APP_ID,
+          root_agent=MockAgentWithInternalMetadata("metadata_agent"),
+          plugins=[_ClearingMetadataPlugin(name="clearing")],
+      ),
+      session_service=session_service,
+      artifact_service=InMemoryArtifactService(),
+  )
+  await session_service.create_session(
+      app_name=TEST_APP_ID, user_id=TEST_USER_ID, session_id=TEST_SESSION_ID
+  )
+
+  events = [
+      event
+      async for event in runner.run_async(
+          user_id=TEST_USER_ID,
+          session_id=TEST_SESSION_ID,
+          new_message=types.Content(role="user", parts=[types.Part(text="hi")]),
+          run_config=RunConfig(custom_metadata=run_metadata),
+      )
+  ]
+
+  assert events[0].custom_metadata == {
+      **expected_public,
+      INTERNAL_METADATA_PREFIX + "agent": "kept",
+  }
+
+
+def test_get_output_event_stamps_run_metadata_when_unset() -> None:
+  """Direct _get_output_event stamps run metadata even if custom_metadata is unset."""
+  runner = Runner(
+      app_name=TEST_APP_ID,
+      agent=MockAgent("test_agent"),
+      session_service=InMemorySessionService(),
+  )
+  event = Event(
+      author="test_agent",
+      content=types.Content(role="model", parts=[types.Part(text="hi")]),
+  )
+  run_config = RunConfig(
+      custom_metadata={
+          "request_id": "req-1",
+          INTERNAL_METADATA_PREFIX + "planted": "x",
+      }
+  )
+
+  output = runner._get_output_event(
+      original_event=event,
+      modified_event=event,
+      run_config=run_config,
+  )
+
+  assert output.custom_metadata == {"request_id": "req-1"}
+  assert event.custom_metadata is None
+  assert "custom_metadata" not in event.model_fields_set
 
 
 @pytest.mark.asyncio

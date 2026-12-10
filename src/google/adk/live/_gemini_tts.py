@@ -23,15 +23,16 @@ from typing import Any
 from typing import AsyncGenerator
 from typing import AsyncIterator
 from typing import cast
-from typing import Optional
 from typing import TYPE_CHECKING
-from typing import Union
 import weakref
 
 from google.genai import types
 
 from ..features import experimental
 from ..features import FeatureName
+from ..utils._genai_api_version import default_gemini_api_version
+from ..utils._genai_api_version import explicit_gemini_api_version
+from ..utils._genai_api_version import with_default_config_api_version
 from ..utils.context_utils import Aclosing
 from ._cascade_live_events import AgentSpokenOutput
 from ._cascade_live_events import AudioChunk
@@ -85,7 +86,7 @@ def _split_segment(
     *,
     max_chars: int,
     min_chars: int = 0,
-) -> tuple[Optional[str], str]:
+) -> tuple[str | None, str]:
   """Splits the leading segment off `buffer`.
 
   The segment keeps the whitespace that followed it, so joining every
@@ -164,7 +165,7 @@ class _Segment:
     self.audio: asyncio.Queue[Any] = asyncio.Queue()
     # Set once any audio is queued, after which a failure is not retried.
     self.has_audio = False
-    self.task: Optional[asyncio.Task[None]] = None
+    self.task: asyncio.Task[None] | None = None
 
 
 @experimental(FeatureName.CASCADE_LIVE)
@@ -196,7 +197,7 @@ class GeminiTTS(LiveEgress):
   def __init__(
       self,
       *,
-      model: Union[str, Gemini] = _DEFAULT_MODEL,
+      model: str | Gemini = _DEFAULT_MODEL,
       speech_config: types.SpeechConfigUnion = _DEFAULT_VOICE,
       min_segment_chars: int = 50,
       max_segment_chars: int = 240,
@@ -376,12 +377,23 @@ class GeminiTTS(LiveEgress):
     except Exception as e:  # pylint: disable=broad-except
       segment.audio.put_nowait(e)
 
+  def _request_api_version(self, client: Client) -> str | None:
+    return default_gemini_api_version(
+        client,
+        explicit_api_version=explicit_gemini_api_version(
+            self._llm.base_url, self._llm.api_version
+        ),
+    )
+
   async def _stream_audio(self, client: Client, segment: _Segment) -> None:
     """Sends one synthesis request and queues the audio it streams."""
+    config = with_default_config_api_version(
+        self._config, self._request_api_version(client)
+    )
     stream = await client.aio.models.generate_content_stream(
         model=self._llm.model,
         contents=segment.text.strip(),
-        config=self._config,
+        config=config,
     )
     # The SDK returns an async generator, typed as an AsyncIterator.
     async with Aclosing(
@@ -416,7 +428,16 @@ class GeminiTTS(LiveEgress):
 
   async def _fetch_model_metadata(self, client: Client) -> None:
     try:
-      await client.aio.models.get(model=self._llm.model)
+      api_version = self._request_api_version(client)
+      if api_version is not None:
+        await client.aio.models.get(
+            model=self._llm.model,
+            config=types.GetModelConfig(
+                http_options=types.HttpOptions(api_version=api_version)
+            ),
+        )
+      else:
+        await client.aio.models.get(model=self._llm.model)
     except Exception:  # pylint: disable=broad-except
       # Only a warm-up: synthesis reports any real problem.
       logger.debug('Gemini TTS warm-up request failed.', exc_info=True)

@@ -18,7 +18,7 @@ import array
 
 from google.adk.evaluation import _audio_utils as audio_utils
 from google.adk.evaluation import conversation_scenarios
-from google.adk.evaluation.simulation._llm_audio_user_simulator import _LlmAudioUserSimulator
+from google.adk.evaluation.simulation._llm_audio_user_simulator import LlmAudioUserSimulator
 from google.adk.evaluation.simulation._llm_audio_user_simulator import LlmAudioUserSimulatorConfig
 from google.adk.evaluation.simulation.llm_backed_user_simulator import LlmBackedUserSimulator
 from google.adk.evaluation.simulation.llm_backed_user_simulator import LlmBackedUserSimulatorConfig
@@ -129,7 +129,7 @@ def mock_llms(mocker):
       mock_text_llm
   )
 
-  # Audio-generation LLM resolved directly by _LlmAudioUserSimulator.
+  # Audio-generation LLM resolved directly by LlmAudioUserSimulator.
   mock_audio_registry_cls = mocker.patch(
       "google.adk.evaluation.simulation._llm_audio_user_simulator.LLMRegistry",
       autospec=True,
@@ -143,7 +143,7 @@ def mock_llms(mocker):
 
 @pytest.fixture
 def simulator(mock_llms, conversation_scenario):
-  """Provides an _LlmAudioUserSimulator wrapping a text simulator."""
+  """Provides an LlmAudioUserSimulator wrapping a text simulator."""
   config = LlmAudioUserSimulatorConfig(
       model="test-model", audio_model="test-audio-model"
   )
@@ -151,7 +151,7 @@ def simulator(mock_llms, conversation_scenario):
       config=LlmBackedUserSimulatorConfig(model="test-model"),
       conversation_scenario=conversation_scenario,
   )
-  return _LlmAudioUserSimulator(config=config, text_simulator=text_simulator)
+  return LlmAudioUserSimulator(config=config, text_simulator=text_simulator)
 
 
 # ---------------------------------------------------------------------------
@@ -173,7 +173,7 @@ def test_init_with_static_user_simulator(mock_llms):
   ]
   config = LlmAudioUserSimulatorConfig(audio_model="test-audio-model")
   text_simulator = StaticUserSimulator(static_conversation=static_conversation)
-  simulator = _LlmAudioUserSimulator(
+  simulator = LlmAudioUserSimulator(
       config=config, text_simulator=text_simulator
   )
   assert isinstance(simulator._text_simulator, StaticUserSimulator)
@@ -186,7 +186,7 @@ def test_init_with_static_user_simulator(mock_llms):
 
 
 class TestGetNextUserMessage:
-  """Test cases for _LlmAudioUserSimulator.get_next_user_message."""
+  """Test cases for LlmAudioUserSimulator.get_next_user_message."""
 
   @pytest.mark.asyncio
   async def test_success_with_text_and_audio(self, simulator, mocker):
@@ -224,7 +224,7 @@ class TestGetNextUserMessage:
         config=LlmBackedUserSimulatorConfig(model="test-model"),
         conversation_scenario=conversation_scenario,
     )
-    simulator = _LlmAudioUserSimulator(
+    simulator = LlmAudioUserSimulator(
         config=config, text_simulator=text_simulator
     )
     simulator._text_simulator.get_next_user_message = mocker.AsyncMock(
@@ -276,7 +276,7 @@ class TestGetNextUserMessage:
 
 
 class TestGenerateAudio:
-  """Test cases for _LlmAudioUserSimulator._generate_audio."""
+  """Test cases for LlmAudioUserSimulator._generate_audio."""
 
   @pytest.mark.asyncio
   async def test_returns_bytes_and_mime_type(self, simulator, mocker):
@@ -332,7 +332,7 @@ class TestGenerateAudio:
 
 
 class TestToAudioContent:
-  """Test cases for _LlmAudioUserSimulator.to_audio_content."""
+  """Test cases for LlmAudioUserSimulator.to_audio_content."""
 
   @pytest.mark.asyncio
   async def test_to_audio_content(self, simulator, mocker):

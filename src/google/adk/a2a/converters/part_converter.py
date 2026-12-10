@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import base64
 from collections.abc import Callable
+import functools
 import logging
 from typing import Any
 
@@ -30,6 +31,11 @@ from pydantic import BaseModel
 from .. import _compat
 from ...utils.variant_utils import get_google_llm_variant
 from ...utils.variant_utils import GoogleLLMVariant
+from ._file_uri_policy import DEFAULT_POLICY
+from ._file_uri_policy import DisallowedAction
+from ._file_uri_policy import DisallowedFileUriError
+from ._file_uri_policy import FileUriContext
+from ._file_uri_policy import FileUriPolicy
 from .utils import _get_adk_metadata_key
 
 logger = logging.getLogger('google_adk.' + __name__)
@@ -111,10 +117,122 @@ GenAIPartToA2APartConverter = Callable[
 ]
 
 
+_MAX_PLACEHOLDER_VALUE_LENGTH = 128
+_LOGGED_URI_SCHEMES = ('gs', 'https', 'http', 'file', 'data', 'ftp', 's3')
+_FILE_URI_PLACEHOLDER_PREFIX = '[A2A file reference not loaded:'
+
+
+def is_file_uri_placeholder(part: genai_types.Part) -> bool:
+  """Returns whether ``part`` is the text that replaced a blocked file URI."""
+  return bool(part.text and part.text.startswith(_FILE_URI_PLACEHOLDER_PREFIX))
+
+
+def _sanitize_for_placeholder(value: str | None) -> str:
+  """Keeps a caller-chosen string on one line and inside quotes."""
+  if not value:
+    return ''
+  chars = []
+  for ch in value:
+    code = ord(ch)
+    if code < 0x20 or 0x7F <= code <= 0x9F or ch in ('\u2028', '\u2029'):
+      chars.append(' ')
+    elif ch not in ('"', '\\'):
+      chars.append(ch)
+  return ''.join(chars).strip()[:_MAX_PLACEHOLDER_VALUE_LENGTH]
+
+
+def _uri_scheme(uri: str | None) -> str:
+  """Names a URI's scheme for logs without echoing caller-chosen text."""
+  if uri is None:
+    return 'none'
+  lower_uri = uri.lower()
+  for scheme in _LOGGED_URI_SCHEMES:
+    if lower_uri.startswith(f'{scheme}:'):
+      return scheme
+  return 'other'
+
+
+def _disallowed_file_part(
+    *,
+    uri: str,
+    name: str | None,
+    mime_type: str | None,
+    part_metadata: Any,
+    action: DisallowedAction,
+) -> genai_types.Part | None:
+  logger.warning(
+      'A2A file URI not allowed by the file URI policy (scheme: %s); action:'
+      ' %s',
+      _uri_scheme(uri),
+      action.value,
+  )
+  if action is DisallowedAction.PLACEHOLDER:
+    text = (
+        f'{_FILE_URI_PLACEHOLDER_PREFIX}'
+        f' name="{_sanitize_for_placeholder(name)}",'
+        f' mime="{_sanitize_for_placeholder(mime_type)}"]'
+    )
+    return genai_types.Part(text=text, part_metadata=part_metadata)
+  if action is DisallowedAction.DROP:
+    return None
+  raise DisallowedFileUriError()
+
+
+def _filter_function_response_parts(
+    function_response: genai_types.FunctionResponse,
+    policy: FileUriPolicy,
+) -> genai_types.FunctionResponse:
+  if not function_response.parts:
+    return function_response
+  kept = []
+  changed = False
+  for response_part in function_response.parts:
+    file_data = response_part.file_data
+    if file_data is not None and file_data.file_uri is not None:
+      ctx = FileUriContext(
+          uri=file_data.file_uri,
+          mime_type=file_data.mime_type,
+          name=file_data.display_name,
+      )
+      if not policy.is_allowed(ctx):
+        logger.warning(
+            'A2A file URI not allowed by the file URI policy (scheme: %s);'
+            ' action: %s',
+            _uri_scheme(file_data.file_uri),
+            policy.on_disallowed.value,
+        )
+        if policy.on_disallowed is DisallowedAction.REJECT:
+          raise DisallowedFileUriError()
+        changed = True
+        continue
+    kept.append(response_part)
+  if not changed:
+    return function_response
+  return function_response.model_copy(update={'parts': kept or None})
+
+
 def convert_a2a_part_to_genai_part(
     a2a_part: a2a_types.Part,
+    *,
+    file_uri_policy: FileUriPolicy | None = None,
 ) -> genai_types.Part | None:
-  """Convert an A2A Part to a Google GenAI Part."""
+  """Convert an A2A Part to a Google GenAI Part.
+
+  Args:
+    a2a_part: The A2A part to convert.
+    file_uri_policy: Decides which file URIs may reach the model. A URI it does
+      not admit is handled per ``file_uri_policy.on_disallowed``. When unset,
+      ``DEFAULT_POLICY`` applies, which replaces every file URI with a text
+      placeholder.
+
+  Returns:
+    The converted part, or None when the part has no GenAI equivalent or the
+    policy drops it.
+
+  Raises:
+    DisallowedFileUriError: A file URI is not admitted and the policy action is
+      ``DisallowedAction.REJECT``.
+  """
 
   # part_metadata is only accepted by the Gemini Developer API. In Vertex AI /
   # Enterprise mode it must be omitted to avoid a client-side ValueError.
@@ -122,6 +240,9 @@ def convert_a2a_part_to_genai_part(
     if get_google_llm_variant() == GoogleLLMVariant.VERTEX_AI:
       return None
     return meta or None
+
+  if file_uri_policy is None:
+    file_uri_policy = DEFAULT_POLICY
 
   meta = _compat.part_metadata(a2a_part)
 
@@ -140,11 +261,23 @@ def convert_a2a_part_to_genai_part(
     media_control, file_meta = _media_control_fields(meta)
     file_uri = _compat.file_part_uri(a2a_part)
     if file_uri is not None:
+      mime_type = _compat.file_part_mime_type(a2a_part)
+      name = _compat.file_part_name(a2a_part)
+      if not file_uri_policy.is_allowed(
+          FileUriContext(uri=file_uri, mime_type=mime_type, name=name)
+      ):
+        return _disallowed_file_part(
+            uri=file_uri,
+            name=name,
+            mime_type=mime_type,
+            part_metadata=genai_metadata(file_meta),
+            action=file_uri_policy.on_disallowed,
+        )
       return genai_types.Part(
           file_data=genai_types.FileData(
               file_uri=file_uri,
-              mime_type=_compat.file_part_mime_type(a2a_part),
-              display_name=_compat.file_part_name(a2a_part),
+              mime_type=mime_type,
+              display_name=name,
           ),
           part_metadata=genai_metadata(file_meta),
           **media_control,
@@ -193,10 +326,12 @@ def convert_a2a_part_to_genai_part(
       )
 
     if part_type == A2A_DATA_PART_METADATA_TYPE_FUNCTION_RESPONSE:
+      function_response = _filter_function_response_parts(
+          genai_types.FunctionResponse.model_validate(data_dict, by_alias=True),
+          file_uri_policy,
+      )
       return genai_types.Part(
-          function_response=genai_types.FunctionResponse.model_validate(
-              data_dict, by_alias=True
-          ),
+          function_response=function_response,
           thought_signature=thought_signature,
           part_metadata=genai_metadata(meta),
       )
@@ -254,6 +389,15 @@ def convert_a2a_part_to_genai_part(
       a2a_part,
   )
   return None
+
+
+def make_a2a_part_converter(
+    policy: FileUriPolicy,
+) -> A2APartToGenAIPartConverter:
+  """Returns an A2A-to-GenAI part converter that applies ``policy``."""
+  return functools.partial(
+      convert_a2a_part_to_genai_part, file_uri_policy=policy
+  )
 
 
 def convert_genai_part_to_a2a_part(

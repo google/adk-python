@@ -20,7 +20,6 @@ import json
 import logging
 import socket
 from typing import Any
-from typing import Dict
 
 # Google API client
 from googleapiclient.discovery import build
@@ -125,7 +124,7 @@ class GoogleApiToOpenApiConverter:
       logger.error("Error fetching API spec: %s", e)
       raise
 
-  def convert(self) -> Dict[str, Any]:
+  def convert(self) -> dict[str, Any]:
     """Convert the Google API spec to OpenAPI v3 format.
 
     Returns:

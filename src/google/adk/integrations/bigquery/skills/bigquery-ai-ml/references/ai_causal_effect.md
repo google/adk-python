@@ -12,7 +12,7 @@ SELECT
   *
 FROM
   AI.CAUSAL_EFFECT(
-    { TABLE TABLE | (QUERY_STATEMENT) },
+    { TABLE TABLE_NAME | (QUERY_STATEMENT) },
     data_col => 'DATA_COL',
     timestamp_col => 'TIMESTAMP_COL',
     intervention_timestamp => INTERVENTION_TIMESTAMP

@@ -24,7 +24,6 @@ from typing import Callable
 from typing import cast
 from typing import get_args
 from typing import get_origin
-from typing import Union
 
 from google.genai import types
 import pydantic
@@ -36,11 +35,11 @@ from . import _function_parameter_parse_util
 from . import _function_tool_declarations
 from ..features import FeatureName
 from ..features import is_feature_enabled
-from ..utils._callable_utils import _is_routine
 from ..utils._callable_utils import get_callable_doc
+from ..utils._callable_utils import is_routine
 from ..utils._callable_utils import unwrap_callable
 from ..utils.variant_utils import GoogleLLMVariant
-from ._gemini_schema_util import _sanitize_schema_formats_for_gemini
+from ._gemini_schema_util import sanitize_schema_formats_for_gemini
 
 logger = logging.getLogger('google_adk.' + __name__)
 
@@ -221,13 +220,13 @@ def _get_return_type(func: Callable[..., Any]) -> types.Type:
 
 def _get_legacy_callable_doc(func: Callable[..., Any]) -> str | None:
   """Preserves raw __doc__ for routines, falling back to get_callable_doc."""
-  if _is_routine(func):
+  if is_routine(func):
     return func.__doc__
   return get_callable_doc(func) or None
 
 
 def build_function_declaration(
-    func: Union[Callable[..., Any], BaseModel],
+    func: Callable[..., Any] | BaseModel,
     ignore_params: list[str] | None = None,
     variant: GoogleLLMVariant = GoogleLLMVariant.GEMINI_API,
 ) -> types.FunctionDeclaration:
@@ -361,7 +360,7 @@ def build_function_declaration_util(
 def from_function_with_options(
     func: Callable[..., Any],
     variant: GoogleLLMVariant = GoogleLLMVariant.GEMINI_API,
-) -> 'types.FunctionDeclaration':
+) -> types.FunctionDeclaration:
 
   # Same derivation the JSON-schema builder and FunctionTool use, so a callable
   # object is declared under the name it is registered under instead of raising.
@@ -418,7 +417,7 @@ def from_function_with_options(
 
           sanitized_schema = json_schema_dict
           if variant == GoogleLLMVariant.GEMINI_API:
-            sanitized_schema = _sanitize_schema_formats_for_gemini(
+            sanitized_schema = sanitize_schema_formats_for_gemini(
                 json_schema_dict
             )
           parameters_json_schema[name] = types.Schema.model_validate(
@@ -438,26 +437,31 @@ def from_function_with_options(
       name=func_name,
       description=_get_legacy_callable_doc(func),
   )
+  # Read from the signature, not the Schema: `nullable` means "may be null",
+  # not "may be omitted", so `x: str | None` with no default is required.
+  required_fields = [
+      name
+      for name, param in inspect.signature(func).parameters.items()
+      if param.default is inspect.Parameter.empty
+      and param.kind
+      in (
+          inspect.Parameter.POSITIONAL_OR_KEYWORD,
+          inspect.Parameter.KEYWORD_ONLY,
+          inspect.Parameter.POSITIONAL_ONLY,
+      )
+  ]
   if parameters_properties:
     declaration.parameters = types.Schema(
         type='OBJECT',
         properties=parameters_properties,
     )
-    declaration.parameters.required = (
-        _function_parameter_parse_util._get_required_fields(
-            declaration.parameters
-        )
-    )
+    declaration.parameters.required = required_fields
   elif parameters_json_schema:
     declaration.parameters = types.Schema(
         type='OBJECT',
         properties=parameters_json_schema,
     )
-    declaration.parameters.required = (
-        _function_parameter_parse_util._get_required_fields(
-            declaration.parameters
-        )
-    )
+    declaration.parameters.required = required_fields
 
   if variant == GoogleLLMVariant.GEMINI_API:
     return declaration

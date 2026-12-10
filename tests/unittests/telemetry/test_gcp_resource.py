@@ -17,11 +17,11 @@
 from unittest import mock
 
 from google.adk.telemetry import _gcp_resource
-from google.adk.telemetry._gcp_resource import _fetch_project
 from google.adk.telemetry._gcp_resource import _get_gcp_detected_resource
-from google.adk.telemetry._gcp_resource import _Project
 from google.adk.telemetry._gcp_resource import _PROJECT_CACHE_SIZE
+from google.adk.telemetry._gcp_resource import fetch_project
 from google.adk.telemetry._gcp_resource import get_gcp_resource
+from google.adk.telemetry._gcp_resource import Project
 import google.cloud
 from opentelemetry.sdk.resources import Resource
 import pytest
@@ -480,12 +480,12 @@ def test_get_gcp_resource_keeps_a_main_agent_id_the_platform_set(  # pylint: dis
             # Digits are not a number until the lookup says so: an all-digit
             # project ID would otherwise reach the URN as one.
             "123456789",
-            _Project(id="", number=""),
+            Project(id="", number=""),
             id="digits_are_not_taken_for_a_number_when_the_lookup_fails",
         ),
         pytest.param(
             "my-project",
-            _Project(id="my-project", number=""),
+            Project(id="my-project", number=""),
             id="id_kept_when_lookup_fails",
         ),
     ],
@@ -493,12 +493,12 @@ def test_get_gcp_resource_keeps_a_main_agent_id_the_platform_set(  # pylint: dis
 def test_fetch_project_returns_what_it_was_given_when_the_lookup_fails(  # pylint: disable=redefined-outer-name
     resource_manager: mock.Mock,
     project: str,
-    expected: _Project,
+    expected: Project,
 ):
   """Losing one identifier must not cost us an ID we were handed."""
   resource_manager.ProjectsClient.side_effect = RuntimeError("boom")
 
-  assert _fetch_project(project) == expected
+  assert fetch_project(project) == expected
 
 
 def test_fetch_project_does_not_memoize_a_failed_lookup(  # pylint: disable=redefined-outer-name
@@ -506,11 +506,11 @@ def test_fetch_project_does_not_memoize_a_failed_lookup(  # pylint: disable=rede
 ):
   """A blip at startup must not cost the identifier for the whole process."""
   resource_manager.ProjectsClient.side_effect = RuntimeError("boom")
-  assert not _fetch_project("my-project").number
+  assert not fetch_project("my-project").number
 
   resource_manager.ProjectsClient.side_effect = None
 
-  assert _fetch_project("my-project").number == "my-project-number"
+  assert fetch_project("my-project").number == "my-project-number"
 
 
 @pytest.mark.parametrize("project", [None, ""], ids=["none", "empty"])
@@ -519,7 +519,7 @@ def test_fetch_project_does_not_look_up_an_absent_project(  # pylint: disable=re
     project: str | None,
 ):
   """`projects/` is not a lookup worth making."""
-  assert _fetch_project(project) == _Project(id="", number="")
+  assert fetch_project(project) == Project(id="", number="")
 
   resource_manager.ProjectsClient.assert_not_called()
 
@@ -528,8 +528,8 @@ def test_fetch_project_looks_up_a_project_only_once(  # pylint: disable=redefine
     resource_manager: mock.Mock,
 ):
   """One lookup answers both callers: one wants the ID, the other the number."""
-  assert _fetch_project("my-project").id == "my-project"
-  assert _fetch_project("my-project").number == "my-project-number"
+  assert fetch_project("my-project").id == "my-project"
+  assert fetch_project("my-project").number == "my-project-number"
 
   resource_manager.ProjectsClient.return_value.get_project.assert_called_once_with(
       name="projects/my-project"
@@ -539,7 +539,7 @@ def test_fetch_project_looks_up_a_project_only_once(  # pylint: disable=redefine
 def test_fetch_project_bounds_what_it_memoizes():
   """The memo is a cache, not a record of every project ever looked up."""
   for index in range(_PROJECT_CACHE_SIZE + 1):
-    _ = _fetch_project(f"project-{index}")
+    _ = fetch_project(f"project-{index}")
 
   assert len(_gcp_resource._project_cache) == _PROJECT_CACHE_SIZE
   # The oldest went, the newest stayed.
@@ -570,12 +570,12 @@ def test_fetch_project_survives_a_concurrent_eviction(
       _gcp_resource,
       "_project_cache",
       _RacedCache({
-          f"project-{index}": _Project(id="", number="1")
+          f"project-{index}": Project(id="", number="1")
           for index in range(_PROJECT_CACHE_SIZE)
       }),
   )
 
-  assert _fetch_project("late-project").number == "late-project-number"
+  assert fetch_project("late-project").number == "late-project-number"
 
 
 def test_fetch_project_uses_the_credentials_it_was_given(  # pylint: disable=redefined-outer-name
@@ -584,7 +584,7 @@ def test_fetch_project_uses_the_credentials_it_was_given(  # pylint: disable=red
   """The lookup has to run as whoever the caller exports telemetry as."""
   credentials = mock.Mock(name="credentials")
 
-  _ = _fetch_project("my-project", credentials)
+  _ = fetch_project("my-project", credentials)
 
   resource_manager.ProjectsClient.assert_called_once_with(
       credentials=credentials
