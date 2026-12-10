@@ -831,6 +831,64 @@ async def test_save_artifact_warns_once_without_bucket_lookup(
   assert not gcs_store.open_calls
 
 
+class _FakeGCSFileSystem(FakeFsspecObjectStore):
+  """Stands in for gcsfs.core.GCSFileSystem in the gcsfs version check tests."""
+
+
+class _FakeExtendedGcsFileSystem(_FakeGCSFileSystem):
+  """Stands in for gcsfs's ExtendedGcsFileSystem, a core subclass."""
+
+
+def _fake_gcsfs(version: str) -> SimpleNamespace:
+  return SimpleNamespace(
+      __version__=version,
+      core=SimpleNamespace(GCSFileSystem=_FakeGCSFileSystem),
+  )
+
+
+@pytest.mark.parametrize(
+    ("gcsfs_version", "fs_type", "rejected"),
+    [
+        ("2026.10.1", _FakeGCSFileSystem, True),
+        ("2026.10.1", _FakeExtendedGcsFileSystem, True),
+        ("2026.12.0", _FakeGCSFileSystem, False),
+        ("UNKNOWN", _FakeGCSFileSystem, False),
+    ],
+)
+async def test_gcs_save_checks_gcsfs_version(
+    monkeypatch: pytest.MonkeyPatch,
+    gcsfs_version: str,
+    fs_type: type[FakeFsspecObjectStore],
+    rejected: bool,
+) -> None:
+  """gcsfs releases that drop metadata on Rapid writes are rejected on save."""
+  monkeypatch.setitem(sys.modules, "gcsfs", _fake_gcsfs(gcsfs_version))
+  service = FsspecArtifactService("gs://b", fs=fs_type())
+
+  save = service.save_artifact(
+      **SCOPE, filename="doc", artifact=types.Part(text="hi")
+  )
+  if rejected:
+    with pytest.raises(ImportError, match="gcsfs 2026.12.0"):
+      await save
+  else:
+    assert await save == 0
+
+
+async def test_gcs_save_skips_gcsfs_version_check_for_other_filesystems(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+  """An old gcsfs import doesn't block saves through another filesystem."""
+  monkeypatch.setitem(sys.modules, "gcsfs", _fake_gcsfs("2026.10.1"))
+  service = FsspecArtifactService("gs://b", fs=FakeFsspecObjectStore())
+
+  version = await service.save_artifact(
+      **SCOPE, filename="doc", artifact=types.Part(text="hi")
+  )
+
+  assert version == 0
+
+
 @pytest.mark.parametrize(
     "store",
     [FakeFsspecObjectStore, FakeS3ObjectStore, FakeAzureObjectStore],

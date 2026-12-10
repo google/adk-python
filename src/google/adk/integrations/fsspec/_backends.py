@@ -68,6 +68,9 @@ _RAPID_SETXATTRS_RESERVED_KEYS = frozenset({
     "fixed_key_metadata",
     "timeout",
 })
+# First gcsfs release whose Rapid (gRPC) writes store content type and
+# metadata and honor mode="create".
+_MIN_GCSFS_VERSION: str = "2026.12.0"
 # Concurrent HeadObject calls when listing S3 versions.
 _S3_MAX_HEAD_WORKERS = 8
 
@@ -405,6 +408,10 @@ class _GcsBackendAdapter(_BackendAdapter):
   ``gcsfs`` returns ``metadata`` and ``contentType`` in both ``info()`` and
   listings, so no per-object calls are needed.
 
+  Saving through a ``gcsfs.core.GCSFileSystem`` (or a subclass) needs gcsfs
+  ``_MIN_GCSFS_VERSION`` or newer. Older releases drop the content type and
+  metadata on Rapid writes.
+
   ``gcsfs``'s ``sign()`` calls ``Blob.generate_signed_url``, like
   ``GcsArtifactService.get_signed_url``, so ``method``, ``signing_version`` and
   extra options are passed through as they are.
@@ -413,6 +420,22 @@ class _GcsBackendAdapter(_BackendAdapter):
   stores_custom_metadata = True
   authenticated_url_base = "https://storage.cloud.google.com/"
   signs_urls = True
+
+  def __init__(self, fs: fsspec.AbstractFileSystem) -> None:
+    super().__init__(fs)
+    gcsfs = sys.modules.get("gcsfs")
+    # gcsfs can rebind gcsfs.GCSFileSystem to a subclass, so use the base class.
+    gcs_filesystem = getattr(
+        getattr(gcsfs, "core", None), "GCSFileSystem", None
+    )
+    try:
+      self._needs_newer_gcsfs = (
+          gcs_filesystem is not None
+          and isinstance(fs, gcs_filesystem)
+          and Version(gcsfs.__version__) < Version(_MIN_GCSFS_VERSION)
+      )
+    except InvalidVersion:  # A source build can report a non-PEP 440 version.
+      self._needs_newer_gcsfs = False
 
   @override
   def check_signed_url_options(
@@ -449,6 +472,11 @@ class _GcsBackendAdapter(_BackendAdapter):
       content_type: Optional[str],
       metadata: Mapping[str, str],
   ) -> None:
+    if self._needs_newer_gcsfs:
+      raise ImportError(
+          f"Saving artifacts on GCS needs gcsfs {_MIN_GCSFS_VERSION} or newer."
+          " Upgrade it with `pip install -U gcsfs`."
+      )
     if self._is_rapid_bucket(key):
       self._write_rapid(key, data, content_type, metadata)
       return
