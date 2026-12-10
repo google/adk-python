@@ -698,16 +698,9 @@ class TestSessionContext:
     """Test that close() propagates cancellation of the calling task."""
     exit_started = asyncio.Event()
     release_exit = asyncio.Event()
-
-    class SlowExitMockClient(MockClient):
-
-      async def __aexit__(self, exc_type, exc_val, exc_tb):
-        exit_started.set()
-        await release_exit.wait()
-        self._exited = True
-        return False
-
-    mock_client = SlowExitMockClient()
+    mock_client = _SlowExitMockClient(
+        exit_started=exit_started, release_exit=release_exit
+    )
     session_context = SessionContext(
         mock_client, timeout=5.0, sse_read_timeout=None
     )
@@ -783,16 +776,9 @@ class TestSessionContext:
     release_exit = asyncio.Event()
     entered = asyncio.Event()
     post_close_ran = False
-
-    class SlowExitMockClient(MockClient):
-
-      async def __aexit__(self, exc_type, exc_val, exc_tb):
-        exit_started.set()
-        await release_exit.wait()
-        self._exited = True
-        return False
-
-    mock_client = SlowExitMockClient()
+    mock_client = _SlowExitMockClient(
+        exit_started=exit_started, release_exit=release_exit
+    )
     session_context = SessionContext(
         mock_client, timeout=5.0, sse_read_timeout=None
     )
@@ -837,16 +823,9 @@ class TestSessionContext:
     """Test that outer asyncio.wait_for timeout is not swallowed by close()."""
     exit_started = asyncio.Event()
     release_exit = asyncio.Event()
-
-    class SlowExitMockClient(MockClient):
-
-      async def __aexit__(self, exc_type, exc_val, exc_tb):
-        exit_started.set()
-        await release_exit.wait()
-        self._exited = True
-        return False
-
-    mock_client = SlowExitMockClient()
+    mock_client = _SlowExitMockClient(
+        exit_started=exit_started, release_exit=release_exit
+    )
     session_context = SessionContext(
         mock_client, timeout=5.0, sse_read_timeout=None
     )
