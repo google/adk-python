@@ -42,7 +42,9 @@ Live-verified backend quirks that shape the cases (as of 2026-09):
   - The ``stop`` parameter is rejected by every model in this matrix: Grok on
     Vertex (400 'does not support parameter stop'), the reasoning models on Chat
     Completions (400 'stop is not supported'), and the Responses API (no ``stop``
-    parameter at all). So ``test_stop_sequences`` asserts a clean 400 everywhere.
+    parameter at all). So ``test_stop_sequences`` asserts a clean 400 on Chat
+    Completions; ``OpenAIResponsesLlm`` drops ``stop_sequences`` with a warning,
+    so there it asserts a successful, untruncated response.
   - Reasoning models keep the usage invariant total == prompt + completion
     (reasoning tokens are inside the completion/output count). Grok counts
     hidden reasoning tokens only in the total, so total >= there.
@@ -75,9 +77,6 @@ import dataclasses
 import json
 import os
 from typing import Callable
-from typing import Optional
-from typing import Type
-from typing import Union
 
 from google.adk.integrations.openai._openai_common import is_reasoning_model
 from google.adk.integrations.openai._openai_llm import OpenAILlm
@@ -155,13 +154,13 @@ class _Case:
   """One live (model, API surface) target plus its observable quirks."""
 
   id: str
-  llm_class: Type[BaseLlm]
+  llm_class: type[BaseLlm]
   model: str
-  base_url: Optional[str]
+  base_url: str | None
   # api_key value: a callable (grok, refreshing token) or a string (openai).
   # repr=False keeps the key out of the dataclass repr, which pytest would
   # otherwise print (with the raw key) in a parametrized-case failure traceback.
-  key: Union[str, Callable[[], str]] = dataclasses.field(repr=False)
+  key: str | Callable[[], str] = dataclasses.field(repr=False)
   # Whether the backend accepts function tools on this surface.
   supports_tools: bool
   # Whether the backend accepts the ``stop`` param (false for every default case
@@ -226,7 +225,8 @@ def _discover_cases() -> list[_Case]:
               base_url=os.environ.get("OPENAI_BASE_URL"),
               key=openai_key,
               supports_tools=True,
-              # The Responses API has no ``stop`` parameter for any model.
+              # The Responses API has no ``stop`` parameter for any model;
+              # OpenAIResponsesLlm drops stop_sequences with a warning.
               supports_stop=False,
               usage_exact=True,
           )
@@ -332,7 +332,7 @@ def _weather_tool() -> types.Tool:
 def _request_with_tool(
     model: str,
     text: str = "What is the weather in Chicago?",
-    tool_config: Optional[types.ToolConfig] = None,
+    tool_config: types.ToolConfig | None = None,
 ) -> LlmRequest:
   return LlmRequest(
       model=model,
@@ -688,14 +688,15 @@ async def test_tool_choice_none(llm, case):
 
 @pytest.mark.asyncio
 @_NEUTRAL_BACKEND
-async def test_stop_sequences(llm, case):
-  """stop_sequences map to the ``stop`` param.
+async def test_stop_sequences(llm, case, caplog):
+  """stop_sequences map to the ``stop`` param on Chat Completions.
 
-  Every model in the default matrix rejects ``stop`` (Grok-on-Vertex, the
-  reasoning models on Chat Completions, and the Responses API which has no
-  ``stop`` parameter), so a clean 400 is the expected result. A case with
-  ``supports_stop=True`` (a non-reasoning ``OPENAI_MODELS`` override on Chat
-  Completions) asserts the output is truncated instead.
+  Every Chat Completions model in the default matrix rejects ``stop``
+  (Grok-on-Vertex and the reasoning models), so a clean 400 is the expected
+  result. A case with ``supports_stop=True`` (a non-reasoning ``OPENAI_MODELS``
+  override on Chat Completions) asserts the output is truncated instead. The
+  Responses API has no ``stop`` parameter, so ``OpenAIResponsesLlm`` drops
+  ``stop_sequences`` with a warning and the response is not truncated.
   """
   request = LlmRequest(
       model=case.model,
@@ -707,6 +708,12 @@ async def test_stop_sequences(llm, case):
       ],
       config=types.GenerateContentConfig(stop_sequences=["BANANA"]),
   )
+  if case.llm_class is OpenAIResponsesLlm:
+    with caplog.at_level("WARNING"):
+      responses = [r async for r in llm.generate_content_async(request)]
+    assert "Ignoring stop_sequences" in caplog.text
+    assert "BANANA" in _answer_text(responses[-1])
+    return
   if not case.supports_stop:
     with pytest.raises(openai.BadRequestError):
       _ = [r async for r in llm.generate_content_async(request)]

@@ -37,7 +37,7 @@ from google.genai import types
 from typing_extensions import override
 
 from . import _utils
-from ..events._rewind_events import _apply_rewinds
+from ..events._rewind_events import get_active_events
 from .base_memory_service import BaseMemoryService
 from .base_memory_service import SearchMemoryResponse
 from .memory_entry import MemoryEntry
@@ -301,7 +301,7 @@ class SqliteMemoryService(BaseMemoryService):
   @override
   async def add_session_to_memory(self, session: Session) -> None:
     """Stores live events and deletes those a rewind took back."""
-    live_events = _apply_rewinds(session.events)
+    live_events = get_active_events(session.events)
     live_ids = {event.id for event in live_events}
     await self._write_events_to_memory(
         app_name=session.app_name,

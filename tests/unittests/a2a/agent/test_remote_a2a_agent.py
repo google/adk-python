@@ -61,6 +61,7 @@ from google.adk.a2a.converters import event_converter
 from google.adk.a2a.converters.from_adk_event import convert_event_to_a2a_events
 from google.adk.a2a.converters.part_converter import convert_genai_part_to_a2a_part
 from google.adk.a2a.converters.utils import _get_adk_metadata_key
+from google.adk.a2a.converters.utils import A2A_CLIENT_ERROR_CODE
 from google.adk.a2a.converters.utils import A2A_TASK_FAILED_ERROR_CODE
 from google.adk.agents.context import Context
 from google.adk.agents.invocation_context import InvocationContext
@@ -2233,6 +2234,53 @@ class TestRemoteA2aAgentMessageHandling:
       # Check that metadata was added
       assert result.custom_metadata is not None
       assert A2A_METADATA_PREFIX + "context_id" in result.custom_metadata
+
+  @pytest.mark.asyncio
+  async def test_handle_a2a_response_unknown_response_type(self):
+    """An unknown response type is reported as a client error event."""
+    result = await self.agent._handle_a2a_response(object(), self.mock_context)
+
+    assert result is not None
+    assert result.author == self.agent.name
+    assert result.error_message == "Unknown A2A response type"
+    assert result.error_code == A2A_CLIENT_ERROR_CODE
+    assert result.custom_metadata == {
+        A2A_METADATA_PREFIX + "error": "Unknown A2A response type"
+    }
+    assert result.content is None
+    assert result.invocation_id == self.mock_context.invocation_id
+    assert result.branch == self.mock_context.branch
+
+  @pytest.mark.asyncio
+  async def test_handle_a2a_response_handles_client_error(self):
+    """An A2AClientError while converting a response is a client error event."""
+    from google.adk.agents.remote_a2a_agent import A2AClientError
+
+    mock_a2a_message = Mock(spec=A2AMessage)
+    mock_a2a_message.metadata = {}
+
+    with patch(
+        "google.adk.a2a.agent._remote_a2a_agent.convert_a2a_message_to_event"
+    ) as mock_convert:
+      mock_convert.side_effect = A2AClientError("Test client error")
+
+      result = await self.agent._handle_a2a_response(
+          mock_a2a_message, self.mock_context
+      )
+
+    assert result is not None
+    assert result.author == self.agent.name
+    assert (
+        result.error_message
+        == "Failed to process A2A response: Test client error"
+    )
+    assert result.error_code == A2A_CLIENT_ERROR_CODE
+    assert result.custom_metadata == {
+        A2A_METADATA_PREFIX + "error": result.error_message
+    }
+    assert result.content is None
+    assert result.invocation_id == self.mock_context.invocation_id
+    assert result.branch == self.mock_context.branch
 
   @pytest.mark.asyncio
   async def test_handle_a2a_response_message_converter_returns_none(self):
@@ -4521,6 +4569,10 @@ class TestRemoteA2aAgentMessageHandlingV2:
     assert result is not None
     assert result.author == self.agent.name
     assert result.error_message == "Unknown A2A response type"
+    assert result.error_code == A2A_CLIENT_ERROR_CODE
+    assert result.custom_metadata == {
+        A2A_METADATA_PREFIX + "error": "Unknown A2A response type"
+    }
     assert result.invocation_id == self.mock_context.invocation_id
     assert result.branch == self.mock_context.branch
 
@@ -4547,6 +4599,10 @@ class TestRemoteA2aAgentMessageHandlingV2:
         "Failed to process A2A response: Test client error"
         in result.error_message
     )
+    assert result.error_code == A2A_CLIENT_ERROR_CODE
+    assert result.custom_metadata == {
+        A2A_METADATA_PREFIX + "error": result.error_message
+    }
     assert result.invocation_id == self.mock_context.invocation_id
     assert result.branch == self.mock_context.branch
 
@@ -4787,6 +4843,10 @@ class TestRemoteA2aAgentExecution:
 
       assert len(events) == 1
       assert "Failed to initialize remote A2A agent" in events[0].error_message
+      assert events[0].error_code == A2A_CLIENT_ERROR_CODE
+      assert events[0].custom_metadata == {
+          A2A_METADATA_PREFIX + "error": events[0].error_message
+      }
 
   @pytest.mark.asyncio
   async def test_run_async_impl_no_message_parts(self):
@@ -5236,7 +5296,12 @@ class TestRemoteA2aAgentExecution:
 
           # Mock A2A client that throws an exception
           mock_a2a_client = AsyncMock()
-          mock_a2a_client.send_message.side_effect = Exception("Send failed")
+
+          async def failing_send_message(*args, **kwargs):
+            raise Exception("Send failed")
+            yield  # An async generator, like the real client's stream.
+
+          mock_a2a_client.send_message = failing_send_message
           self.agent._a2a_client = mock_a2a_client
           # _ensure_resolved now returns the client to use for the run.
           self.agent._ensure_resolved.return_value = mock_a2a_client
@@ -5252,7 +5317,13 @@ class TestRemoteA2aAgentExecution:
               events.append(event)
 
             assert len(events) == 1
-            assert "A2A request failed" in events[0].error_message
+            assert events[0].error_message == "A2A request failed: Send failed"
+            assert events[0].error_code == A2A_CLIENT_ERROR_CODE
+            assert (
+                events[0].custom_metadata[A2A_METADATA_PREFIX + "error"]
+                == "A2A request failed: Send failed"
+            )
+            assert A2A_METADATA_PREFIX + "request" in events[0].custom_metadata
 
   @pytest.mark.asyncio
   async def test_run_async_impl_task_mode_rejects_missing_trigger_fc(self):
@@ -5303,6 +5374,7 @@ class TestRemoteA2aAgentExecution:
 
       assert len(events) == 3
       assert "Failed to initialize remote A2A agent" in events[0].error_message
+      assert events[0].error_code == A2A_CLIENT_ERROR_CODE
       assert (
           events[1].content.parts[0].function_response.name
           == FINISH_TASK_TOOL_NAME
@@ -5429,6 +5501,15 @@ class TestRemoteA2aAgentExecution:
             assert len(events) == 3
 
             assert "A2A request failed" in events[0].error_message
+            assert events[0].error_code == A2A_CLIENT_ERROR_CODE
+            assert (
+                events[0].custom_metadata[A2A_METADATA_PREFIX + "error"]
+                == events[0].error_message
+            )
+            assert A2A_METADATA_PREFIX + "request" in events[0].custom_metadata
+            assert (
+                A2A_METADATA_PREFIX + "status_code" in events[0].custom_metadata
+            )
 
             # The second event should be the finish_task error event
             assert events[1].content is not None
@@ -5575,6 +5656,10 @@ class TestRemoteA2aAgentExecutionFromFactory:
 
       assert len(events) == 1
       assert "Failed to initialize remote A2A agent" in events[0].error_message
+      assert events[0].error_code == A2A_CLIENT_ERROR_CODE
+      assert events[0].custom_metadata == {
+          A2A_METADATA_PREFIX + "error": events[0].error_message
+      }
 
   @pytest.mark.asyncio
   async def test_run_async_impl_no_message_parts(self):
@@ -5697,7 +5782,12 @@ class TestRemoteA2aAgentExecutionFromFactory:
 
           # Mock A2A client that throws an exception
           mock_a2a_client = AsyncMock()
-          mock_a2a_client.send_message.side_effect = Exception("Send failed")
+
+          async def failing_send_message(*args, **kwargs):
+            raise Exception("Send failed")
+            yield  # An async generator, like the real client's stream.
+
+          mock_a2a_client.send_message = failing_send_message
           self.agent._a2a_client = mock_a2a_client
           # _ensure_resolved now returns the client to use for the run.
           self.agent._ensure_resolved.return_value = mock_a2a_client
@@ -5713,7 +5803,13 @@ class TestRemoteA2aAgentExecutionFromFactory:
               events.append(event)
 
             assert len(events) == 1
-            assert "A2A request failed" in events[0].error_message
+            assert events[0].error_message == "A2A request failed: Send failed"
+            assert events[0].error_code == A2A_CLIENT_ERROR_CODE
+            assert (
+                events[0].custom_metadata[A2A_METADATA_PREFIX + "error"]
+                == "A2A request failed: Send failed"
+            )
+            assert A2A_METADATA_PREFIX + "request" in events[0].custom_metadata
 
   @pytest.mark.asyncio
   async def test_run_live_impl_not_implemented(self):
@@ -7070,6 +7166,12 @@ class TestRemoteA2aAgentStreamTruncation:
     assert events[1].error_message == (
         "A2A response stream ended before task task-1 reached a terminal state."
     )
+    assert events[1].error_code == A2A_CLIENT_ERROR_CODE
+    assert (
+        events[1].custom_metadata[A2A_METADATA_PREFIX + "error"]
+        == events[1].error_message
+    )
+    assert A2A_METADATA_PREFIX + "request" in events[1].custom_metadata
 
   @pytest.mark.asyncio
   async def test_reports_stream_that_ends_on_unknown_task_state(self):
@@ -7079,6 +7181,12 @@ class TestRemoteA2aAgentStreamTruncation:
     assert events[1].error_message == (
         "A2A response stream ended before task task-1 reached a terminal state."
     )
+    assert events[1].error_code == A2A_CLIENT_ERROR_CODE
+    assert (
+        events[1].custom_metadata[A2A_METADATA_PREFIX + "error"]
+        == events[1].error_message
+    )
+    assert A2A_METADATA_PREFIX + "request" in events[1].custom_metadata
 
   @pytest.mark.asyncio
   async def test_accepts_stream_that_ends_on_completed_task(self):
@@ -7101,6 +7209,7 @@ class TestRemoteA2aAgentStreamTruncation:
     )
 
     assert len(events) == 4
+    assert events[1].error_code == A2A_CLIENT_ERROR_CODE
     assert (
         events[2].content.parts[0].function_response.name
         == FINISH_TASK_TOOL_NAME
@@ -8584,6 +8693,10 @@ class TestRemoteA2aAgentAuth:
 
     assert len(events) == 1
     assert "Failed to authenticate remote A2A agent" in events[0].error_message
+    assert events[0].error_code == A2A_CLIENT_ERROR_CODE
+    assert events[0].custom_metadata == {
+        A2A_METADATA_PREFIX + "error": events[0].error_message
+    }
     ensure_resolved.assert_not_called()
 
   def _task_context(self):
@@ -8611,6 +8724,7 @@ class TestRemoteA2aAgentAuth:
     )
 
     assert "Failed to authenticate remote A2A agent" in events[0].error_message
+    assert events[0].error_code == A2A_CLIENT_ERROR_CODE
     assert (
         events[1].content.parts[0].function_response.name
         == FINISH_TASK_TOOL_NAME
@@ -9423,6 +9537,46 @@ async def test_failed_remote_task_in_workflow_is_not_promoted_to_output(
   assert recovered["currency@1"].output is None
 
 
+async def test_unreachable_remote_agent_in_workflow_is_a_failed_node():
+  """A card that cannot be resolved fails the node: error code, no output."""
+  from google.adk.apps.app import App
+  from google.adk.workflow._join_node import JoinNode
+  from google.adk.workflow._workflow import Workflow
+  from google.adk.workflow.utils import _rehydration_utils
+
+  from tests.unittests import testing_utils
+
+  agent = RemoteA2aAgent(
+      name="currency",
+      agent_card=create_test_agent_card(name="currency"),
+  )
+  workflow = Workflow(
+      name="wf",
+      edges=[("START", agent, JoinNode(name="join"))],
+  )
+  runner = testing_utils.InMemoryRunner(app=App(name="t", root_agent=workflow))
+  with patch.object(
+      agent, "_ensure_resolved", side_effect=RuntimeError("card unreachable")
+  ):
+    events = await runner.run_async(testing_utils.get_user_content("start"))
+
+  failures = [e for e in events if e.error_code == A2A_CLIENT_ERROR_CODE]
+  assert len(failures) == 1
+  assert "card unreachable" in failures[0].error_message
+  assert failures[0].output is None
+  join_outputs = [
+      e.output
+      for e in events
+      if e.output is not None and "join" in (e.node_info.path or "")
+  ]
+  assert join_outputs == [{"currency": None}]
+  recovered = _rehydration_utils._reconstruct_node_states(
+      events, base_path="wf@1", invocation_id="", group_by_direct_child=True
+  )
+  assert recovered["currency@1"].error_code == A2A_CLIENT_ERROR_CODE
+  assert recovered["currency@1"].output is None
+
+
 @pytest.mark.parametrize("streaming", [True, False], ids=["streaming", "unary"])
 async def test_task_mode_sub_agent_returns_remote_task_output(
     streaming: bool,
@@ -9515,3 +9669,304 @@ class TestNewIntegrationExtensionInterceptor:
     assert (
         headers[HTTP_EXTENSION_HEADER] == nie._NEW_A2A_ADK_INTEGRATION_EXTENSION
     )
+
+
+class TestIsUserInputScoping:
+  """`is_user_input` marks only parts the user wrote or answered."""
+
+  def test_construct_message_parts_flags_user_answer_to_foreign_confirmation(
+      self,
+  ):
+    """A user's answer to another agent's confirmation stays user input."""
+    agent = _make_agent()
+    ctx = _make_ctx([
+        Event(
+            invocation_id="inv-1",
+            author="coordinator",
+            content=genai_types.Content(
+                role="model",
+                parts=[
+                    genai_types.Part(
+                        function_call=genai_types.FunctionCall(
+                            id="coord-confirm-1",
+                            name="adk_request_confirmation",
+                            args={},
+                        )
+                    )
+                ],
+            ),
+        ),
+        Event(
+            invocation_id="inv-2",
+            author="user",
+            content=genai_types.Content(
+                role="user",
+                parts=[
+                    genai_types.Part(
+                        function_response=genai_types.FunctionResponse(
+                            id="coord-confirm-1",
+                            name="adk_request_confirmation",
+                            response={"confirmed": True},
+                        )
+                    )
+                ],
+            ),
+        ),
+    ])
+
+    parts, _ = agent._construct_message_parts_from_session(ctx)  # pylint: disable=protected-access
+
+    answer_parts = [
+        part
+        for part in parts
+        if _kind(part) == "text"
+        and "Tool adk_request_confirmation returned:" in (_text(part) or "")
+    ]
+    assert len(answer_parts) == 1
+    assert (_compat.part_metadata(answer_parts[0]) or {}).get(
+        "is_user_input"
+    ) is True
+
+  def test_construct_message_parts_flags_user_answer_to_remote_call(self):
+    """A user response to the peer's own call keeps is_user_input=True."""
+    agent = _make_agent()
+    ctx = _make_ctx([
+        Event(
+            invocation_id="inv-1",
+            author=agent.name,
+            content=genai_types.Content(
+                role="model",
+                parts=[
+                    genai_types.Part(
+                        function_call=genai_types.FunctionCall(
+                            id="remote-fc-1",
+                            name="confirm_booking",
+                            args={},
+                        )
+                    )
+                ],
+            ),
+        ),
+        Event(
+            invocation_id="inv-2",
+            author="user",
+            content=genai_types.Content(
+                role="user",
+                parts=[
+                    genai_types.Part(
+                        function_response=genai_types.FunctionResponse(
+                            id="remote-fc-1",
+                            name="confirm_booking",
+                            response={"confirmed": True},
+                        )
+                    )
+                ],
+            ),
+        ),
+    ])
+
+    parts, _ = agent._construct_message_parts_from_session(ctx)  # pylint: disable=protected-access
+
+    response_parts = [
+        part
+        for part in parts
+        if _kind(part) == "data"
+        and (_compat.part_metadata(part) or {}).get("adk_type")
+        == "function_response"
+    ]
+    assert len(response_parts) == 1
+    assert (_compat.part_metadata(response_parts[0]) or {}).get(
+        "is_user_input"
+    ) is True
+    assert _data(response_parts[0])["id"] == "remote-fc-1"
+    assert not any(
+        "Tool confirm_booking returned:" in (_text(part) or "")
+        for part in parts
+        if _kind(part) == "text"
+    )
+
+  def test_construct_message_parts_is_user_input_only_on_genuine_user_parts(
+      self,
+  ):
+    """Relayed agent text and agent tool calls/results are not user input."""
+    agent = _make_agent()
+    ctx = _make_ctx([
+        Event(
+            invocation_id="inv-1",
+            author="user",
+            content=genai_types.Content(
+                role="user", parts=[genai_types.Part(text="Book a flight")]
+            ),
+        ),
+        Event(
+            invocation_id="inv-1",
+            author="travel_agent",
+            content=genai_types.Content(
+                role="model",
+                parts=[
+                    genai_types.Part(
+                        function_call=genai_types.FunctionCall(
+                            id="travel-fc-1",
+                            name="calendar_lookup",
+                            args={"day": "monday"},
+                        )
+                    )
+                ],
+            ),
+        ),
+        Event(
+            invocation_id="inv-1",
+            author="travel_agent",
+            content=genai_types.Content(
+                role="user",
+                parts=[
+                    genai_types.Part(
+                        function_response=genai_types.FunctionResponse(
+                            id="travel-fc-1",
+                            name="calendar_lookup",
+                            response={"free": True},
+                        )
+                    )
+                ],
+            ),
+        ),
+        Event(
+            invocation_id="inv-1",
+            author="travel_agent",
+            content=genai_types.Content(
+                role="model",
+                parts=[genai_types.Part(text="Booked flight 101")],
+            ),
+        ),
+        Event(
+            invocation_id="inv-2",
+            author="user",
+            content=genai_types.Content(
+                role="user", parts=[genai_types.Part(text="Now book a hotel")]
+            ),
+        ),
+    ])
+
+    parts, _ = agent._construct_message_parts_from_session(ctx)  # pylint: disable=protected-access
+
+    for part in parts:
+      meta = _compat.part_metadata(part) or {}
+      if "is_user_input" in meta:
+        assert isinstance(meta["is_user_input"], bool)
+    user_flagged = [
+        _text(part)
+        for part in parts
+        if (_compat.part_metadata(part) or {}).get("is_user_input")
+    ]
+    unflagged_text = " ".join(
+        _text(part) or ""
+        for part in parts
+        if _kind(part) == "text"
+        and "is_user_input" not in (_compat.part_metadata(part) or {})
+    )
+    assert user_flagged == ["Book a flight", "Now book a hotel"]
+    assert "Booked flight 101" in unflagged_text
+    assert "calendar_lookup" in unflagged_text
+    assert "free" in unflagged_text
+
+
+def test_mark_a2a_task_failed_event_maps_relayed_client_error():
+  """Relayed A2A_CLIENT_ERROR maps to A2A_TASK_FAILED; other codes stay."""
+  ctx = Mock(spec=InvocationContext)
+  ctx.invocation_id = "inv-1"
+  ctx.branch = None
+
+  relayed_client_error = Event(
+      author="remote",
+      invocation_id="inv-1",
+      error_code=A2A_CLIENT_ERROR_CODE,
+      content=genai_types.Content(
+          role="model",
+          parts=[genai_types.Part.from_text(text="Nested hop unreachable")],
+      ),
+  )
+  marked = remote_a2a_agent._mark_a2a_task_failed_event(
+      relayed_client_error, author="remote", invocation_context=ctx
+  )
+  assert marked.error_code == A2A_TASK_FAILED_ERROR_CODE
+  assert marked.error_message == "Nested hop unreachable"
+
+  safety_error = Event(
+      author="remote",
+      invocation_id="inv-1",
+      error_code="SAFETY",
+      content=genai_types.Content(
+          role="model",
+          parts=[genai_types.Part.from_text(text="Blocked by safety")],
+      ),
+  )
+  preserved = remote_a2a_agent._mark_a2a_task_failed_event(
+      safety_error, author="remote", invocation_context=ctx
+  )
+  assert preserved.error_code == "SAFETY"
+  assert preserved.error_message == "Blocked by safety"
+
+
+@pytest.mark.parametrize(
+    "force_new_version",
+    [False, True],
+    ids=["default_executor", "new_integration"],
+)
+@pytest.mark.parametrize("streaming", [True, False], ids=["streaming", "unary"])
+async def test_two_hop_nested_client_error_maps_to_task_failed(
+    force_new_version: bool,
+    streaming: bool,
+):
+  """A served agent's nested A2A_CLIENT_ERROR surfaces as A2A_TASK_FAILED."""
+  from google.adk.a2a.executor.a2a_agent_executor import A2aAgentExecutor
+  from google.adk.a2a.utils.agent_to_a2a import to_a2a
+
+  from tests.unittests import testing_utils
+
+  def fail_inner_transport(request: httpx.Request) -> httpx.Response:
+    raise httpx.ConnectError("inner agent unreachable", request=request)
+
+  async with httpx.AsyncClient(
+      transport=httpx.MockTransport(fail_inner_transport)
+  ) as inner_http_client:
+    nested_remote = RemoteA2aAgent(
+        name="nested_remote",
+        agent_card="http://localhost:8001/.well-known/agent-card.json",
+        httpx_client=inner_http_client,
+    )
+    agent_card = _compat.build_agent_card(
+        name="middle_agent",
+        description="middle agent calling a nested remote agent",
+        version="0.0.1",
+        url="http://localhost:8000",
+        protocol_binding=_compat.TP_JSONRPC,
+        capabilities={"streaming": streaming, "push_notifications": False},
+    )
+    a2a_app = to_a2a(
+        nested_remote,
+        agent_card=agent_card,
+        agent_executor_factory=lambda runner: A2aAgentExecutor(
+            runner=runner, force_new_version=force_new_version
+        ),
+    )
+    async with a2a_app.router.lifespan_context(a2a_app):
+      async with httpx.AsyncClient(
+          transport=httpx.ASGITransport(app=a2a_app),
+          base_url="http://localhost:8000",
+      ) as outer_http_client:
+        outer_remote = RemoteA2aAgent(
+            name="outer_remote",
+            agent_card="http://localhost:8000/.well-known/agent-card.json",
+            httpx_client=outer_http_client,
+        )
+        runner = testing_utils.InMemoryRunner(outer_remote)
+        events = await runner.run_async("hello")
+
+  client_errors = [e for e in events if e.error_code == A2A_CLIENT_ERROR_CODE]
+  assert client_errors == []
+
+  task_failures = [
+      e for e in events if e.error_code == A2A_TASK_FAILED_ERROR_CODE
+  ]
+  assert len(task_failures) == 1
+  assert "inner agent unreachable" in (task_failures[0].error_message or "")

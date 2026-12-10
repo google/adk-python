@@ -21,13 +21,12 @@ from collections.abc import Sequence
 import hashlib
 import logging
 import re
-from typing import Optional
 from typing import TYPE_CHECKING
 
 from google.cloud.firestore_v1.base_query import FieldFilter
 from typing_extensions import override
 
-from ...events._rewind_events import _apply_rewinds
+from ...events._rewind_events import get_active_events
 from ...memory import _utils
 from ...memory.base_memory_service import BaseMemoryService
 from ...memory.base_memory_service import SearchMemoryResponse
@@ -61,15 +60,16 @@ def _memory_doc_id(
 class FirestoreMemoryService(BaseMemoryService):  # type: ignore[misc]
   """Memory service that uses Google Cloud Firestore as the backend.
 
-  It uses the existing session data to create memories in a top-level memory collection.
+  It uses the existing session data to create memories in a top-level memory
+  collection.
   """
 
   def __init__(
       self,
-      client: Optional[firestore.AsyncClient] = None,
-      events_collection: Optional[str] = None,
-      stop_words: Optional[set[str]] = None,
-      memories_collection: Optional[str] = None,
+      client: firestore.AsyncClient | None = None,
+      events_collection: str | None = None,
+      stop_words: set[str] | None = None,
+      memories_collection: str | None = None,
   ):
     """Initializes the Firestore memory service.
 
@@ -100,7 +100,7 @@ class FirestoreMemoryService(BaseMemoryService):  # type: ignore[misc]
   @override
   async def add_session_to_memory(self, session: Session) -> None:
     """Stores live events and deletes those a rewind took back."""
-    live_events = _apply_rewinds(session.events)
+    live_events = get_active_events(session.events)
     live_ids = {event.id for event in live_events}
     await self._write_memories(
         app_name=session.app_name,

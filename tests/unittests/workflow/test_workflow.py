@@ -38,15 +38,19 @@ from google.adk.plugins.base_plugin import BasePlugin
 from google.adk.runners import Runner
 from google.adk.sessions.in_memory_session_service import InMemorySessionService
 from google.adk.sessions.session import Session
+from google.adk.sessions.state import StateSchemaError
 from google.adk.tools.long_running_tool import LongRunningFunctionTool
 from google.adk.workflow._base_node import BaseNode
 from google.adk.workflow._base_node import START
+from google.adk.workflow._graph import Edge
+from google.adk.workflow._graph import Graph
 from google.adk.workflow._join_node import JoinNode
 from google.adk.workflow._node_status import NodeStatus
 from google.adk.workflow._workflow import get_common_branch_prefix
 from google.adk.workflow._workflow import Workflow
 from google.adk.workflow.utils._workflow_hitl_utils import create_request_input_response
 from google.genai import types
+from pydantic import BaseModel
 from pydantic import ConfigDict
 from pydantic import Field
 import pytest
@@ -1971,6 +1975,102 @@ async def test_terminal_node_output_dedup_nested():
       if e.node_info.path in ('outer@1', 'outer@1/inner@1')
   ]
   assert len(wf_output_events) == 0
+
+
+@pytest.mark.asyncio
+async def test_nested_workflow_given_a_graph_passes_its_output_on():
+  """A nested Workflow built with graph= hands its terminal output on."""
+
+  def inner_node(node_input: str) -> str:
+    return node_input.upper()
+
+  inner_wf = Workflow(
+      name='inner', graph=Graph.from_edge_items([(START, inner_node)])
+  )
+
+  def outer_node(node_input: str) -> str:
+    return f'wrapped: {node_input}'
+
+  outer_wf = Workflow(name='outer', edges=[(START, inner_wf, outer_node)])
+  events, _, _ = await _run_workflow(outer_wf, 'test')
+
+  by_node = _output_by_node(events)
+  assert by_node == [('inner_node', 'TEST'), ('outer_node', 'wrapped: TEST')]
+  inner_event = next(e for e in events if e.output == 'TEST')
+  assert inner_event.node_info.output_for == [
+      'outer@1/inner@1/inner_node@1',
+      'outer@1/inner@1',
+  ]
+
+
+@pytest.mark.asyncio
+async def test_nested_workflow_copied_with_a_graph_passes_its_output_on():
+  """A nested Workflow given a graph by model_copy hands its output on."""
+
+  def inner_node(node_input: str) -> str:
+    return node_input.upper()
+
+  inner_wf = Workflow(name='inner').model_copy(
+      update={'graph': Graph.from_edge_items([(START, inner_node)])}
+  )
+
+  def outer_node(node_input: str) -> str:
+    return f'wrapped: {node_input}'
+
+  outer_wf = Workflow(name='outer', edges=[(START, inner_wf, outer_node)])
+  events, _, _ = await _run_workflow(outer_wf, 'test')
+
+  by_node = _output_by_node(events)
+  assert by_node == [('inner_node', 'TEST'), ('outer_node', 'wrapped: TEST')]
+
+
+def test_workflow_validates_a_graph_passed_directly():
+  """A graph passed with graph= is validated like one built from edges."""
+  a = _OutputNode(name='a', value='A')
+  b = _OutputNode(name='b', value='B')
+  graph = Graph(
+      edges=[
+          Edge(from_node=START, to_node=a),
+          Edge(from_node=b, to_node=a),
+      ]
+  )
+
+  with pytest.raises(ValueError, match='unreachable from START'):
+    Workflow(name='wf', graph=graph)
+
+
+def test_workflow_copied_with_a_graph_rejects_an_unreachable_node():
+  """A graph passed by model_copy is validated like one built from edges."""
+  a = _OutputNode(name='a', value='A')
+  b = _OutputNode(name='b', value='B')
+  graph = Graph(
+      edges=[
+          Edge(from_node=START, to_node=a),
+          Edge(from_node=b, to_node=a),
+      ]
+  )
+
+  with pytest.raises(ValueError, match='unreachable from START'):
+    Workflow(name='wf').model_copy(update={'graph': graph})
+
+
+def test_workflow_copied_with_a_graph_validates_state_schema():
+  """A graph passed by model_copy is checked against state_schema."""
+
+  class _Schema(BaseModel):
+    counter: int
+
+  def node_with_unknown_param(unknown_param: str) -> str:
+    return unknown_param
+
+  wf = Workflow(name='wf', state_schema=_Schema)
+
+  with pytest.raises(StateSchemaError, match='unknown_param'):
+    wf.model_copy(
+        update={
+            'graph': Graph.from_edge_items([(START, node_with_unknown_param)])
+        }
+    )
 
 
 # --- wait_for_output + HITL resume ---

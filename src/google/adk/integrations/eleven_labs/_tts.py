@@ -25,8 +25,6 @@ import asyncio
 import re
 from typing import AsyncGenerator
 from typing import AsyncIterator
-from typing import Optional
-from typing import Tuple
 
 from google.genai import types
 
@@ -56,7 +54,7 @@ _SENTENCE_END = re.compile(
 )
 
 
-def _take_sentence(buffer: str, max_chars: int) -> Tuple[Optional[str], str]:
+def _take_sentence(buffer: str, max_chars: int) -> tuple[str | None, str]:
   """Splits a leading sentence from `buffer`.
 
   The sentence keeps its trailing whitespace, so the pieces concatenate back
@@ -89,7 +87,7 @@ class ElevenLabsTTS(LiveEgress):
       model_id: str = "eleven_flash_v2_5",
       sample_rate: int = 24000,
       max_sentence_chars: int = 240,
-      api_key: Optional[str] = None,
+      api_key: str | None = None,
   ) -> None:
     """Configures the synthesizer.
 
