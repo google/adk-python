@@ -18,6 +18,7 @@ import argparse
 from collections.abc import Mapping
 import json
 import logging
+import re
 import socket
 from typing import Any
 
@@ -394,16 +395,10 @@ class GoogleApiToOpenApiConverter:
     Returns:
         List of parameter names
     """
-    params = []
-    segments = path.split("/")
-
-    for segment in segments:
-      # Google APIs often use {param} format for path parameters
-      if segment.startswith("{") and segment.endswith("}"):
-        param_name = segment[1:-1]
-        params.append(param_name)
-
-    return params
+    # A custom method adds a verb after the parameter, as in
+    # `/v1beta/properties/{propertiesId}:runReport`, so a parameter does not
+    # always fill a whole path segment.
+    return re.findall(r"{([^{}]+)}", path)
 
   def _convert_operation(
       self, method_data: Mapping[str, Any], path_params: list[str]
@@ -433,17 +428,20 @@ class GoogleApiToOpenApiConverter:
     }
 
     # Add path parameters
+    method_params = method_data.get("parameters", {})
     for param_name in path_params:
+      param_data = method_params.get(param_name, {})
       param = {
           "name": param_name,
           "in": "path",
+          "description": param_data.get("description", ""),
           "required": True,
-          "schema": {"type": "string"},
+          "schema": self._convert_parameter_schema(param_data),
       }
       operation["parameters"].append(param)
 
     # Add query parameters
-    for param_name, param_data in method_data.get("parameters", {}).items():
+    for param_name, param_data in method_params.items():
       # Skip parameters already included in path
       if param_name in path_params:
         continue
