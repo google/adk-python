@@ -1794,18 +1794,6 @@ async def _execute(
     config: A2aAgentExecutorConfig | None = None,
 ) -> list[A2AEvent]:
   """Runs the agent or node through A2aAgentExecutor and returns events."""
-  context = Mock(spec=RequestContext)
-  context.task_id = "task-1"
-  context.context_id = "ctx-1"
-  context.current_task = None
-  context.call_context = None
-  context.metadata = None
-  context.requested_extensions = []
-  context.message = Message(
-      message_id="msg-1",
-      role=_compat.ROLE_USER,
-      parts=[_compat.make_text_part("Find me a flight")],
-  )
   runner = Runner(
       app_name="test-app",
       agent=agent,
@@ -1819,9 +1807,25 @@ async def _execute(
   event_queue = Mock(spec=EventQueue)
   event_queue.enqueue_event = AsyncMock(side_effect=enqueued.append)
 
-  await executor.execute(context, event_queue)
+  await executor.execute(_request_context(), event_queue)
 
   return enqueued
+
+
+def _request_context() -> RequestContext:
+  context = Mock(spec=RequestContext)
+  context.task_id = "task-1"
+  context.context_id = "ctx-1"
+  context.current_task = None
+  context.call_context = None
+  context.metadata = None
+  context.requested_extensions = []
+  context.message = Message(
+      message_id="msg-1",
+      role=_compat.ROLE_USER,
+      parts=[_compat.make_text_part("Find me a flight")],
+  )
+  return context
 
 
 def _status_text(event: TaskStatusUpdateEvent) -> str | None:
@@ -2116,3 +2120,142 @@ async def test_task_fails_on_interceptor_failure_for_non_error_event() -> None:
   events = await _execute(force_new_version=False, agent=root, config=config)
 
   assert events[-1].status.state == _compat.TS_FAILED
+
+
+async def test_legacy_converter_cancellation_overrides_failure() -> None:
+  """A custom converter's later cancellation supplies the final state and message."""
+
+  def convert_event(*args: Any) -> list[A2AEvent]:
+    return [
+        _compat.make_task_status_update_event(
+            task_id="task-1",
+            context_id="ctx-1",
+            status=_compat.make_task_status(
+                state,
+                message=Message(
+                    message_id="status",
+                    role=_compat.ROLE_AGENT,
+                    parts=[_compat.make_text_part(text)],
+                ),
+            ),
+        )
+        for state, text in [
+            (_compat.TS_FAILED, "Failed"),
+            (_compat.TS_CANCELED, "Canceled by converter"),
+        ]
+    ]
+
+  root = _agent("root", _text_response("All good."))
+  events = await _execute(
+      force_new_version=False,
+      agent=root,
+      config=A2aAgentExecutorConfig(event_converter=convert_event),
+  )
+
+  final_event = events[-1]
+  assert isinstance(final_event, TaskStatusUpdateEvent)
+  assert final_event.status.state == _compat.TS_CANCELED
+  assert _status_text(final_event) == "Canceled by converter"
+  assert getattr(final_event, "final", True) is True
+
+
+async def test_cancel_after_failure_ends_canceled_without_failure_message() -> (
+    None
+):
+  """cancel() during a run with an unresolved failure ends the task canceled.
+
+  Setup: a sub-agent returns no content, root then calls a slow tool, and the
+    task is canceled through executor.cancel(). The runner is stopped before it
+    yields its abort event, so no cancel message reaches the executor.
+  Assert: one final event, canceled, without the failure message.
+  """
+  tool_started = asyncio.Event()
+
+  async def slow_tool() -> str:
+    tool_started.set()
+    await asyncio.sleep(60)
+    return "done"
+
+  root = _agent(
+      "root",
+      _call_response("flight_agent", {"request": "Tokyo"}),
+      _call_response("slow_tool", {}),
+      tools=[slow_tool],
+      sub_agents=[
+          _agent("flight_agent", _empty_stop_response(), mode="single_turn")
+      ],
+  )
+  executor = A2aAgentExecutor(
+      runner=Runner(
+          app_name="test-app",
+          agent=root,
+          session_service=InMemorySessionService(),
+      ),
+      force_new_version=False,
+  )
+  context = _request_context()
+  enqueued: list[A2AEvent] = []
+  event_queue = Mock(spec=EventQueue)
+  event_queue.enqueue_event = AsyncMock(side_effect=enqueued.append)
+
+  exec_task = asyncio.create_task(executor.execute(context, event_queue))
+  await asyncio.wait_for(tool_started.wait(), timeout=5.0)
+  await executor.cancel(context, event_queue)
+  await asyncio.wait_for(exec_task, timeout=10.0)
+
+  finals = _final_events([((e,),) for e in enqueued])
+  assert [e.status.state for e in finals] == [_compat.TS_CANCELED]
+  assert _status_text(finals[0]) is None
+
+
+async def test_abort_event_after_failure_keeps_cancel_message() -> None:
+  """An abort event that follows a failure supplies the final message.
+
+  Setup: a sub-agent and then root return no content (unresolved failures),
+    and the run then yields the INVOCATION_ABORTED event that seals an aborted
+    invocation, from a run_async that does not take abort_signal.
+  Assert: the final event is canceled and keeps the abort message.
+  """
+  root = _agent(
+      "root",
+      _call_response("flight_agent", {"request": "Tokyo"}),
+      _empty_stop_response(),
+      sub_agents=[
+          _agent("flight_agent", _empty_stop_response(), mode="single_turn")
+      ],
+  )
+  run_async = Runner.run_async
+
+  async def run_then_abort(
+      self,
+      *,
+      user_id,
+      session_id,
+      new_message,
+      invocation_id=None,
+      state_delta=None,
+      run_config=None,
+  ):
+    async for event in run_async(
+        self,
+        user_id=user_id,
+        session_id=session_id,
+        new_message=new_message,
+        invocation_id=invocation_id,
+        state_delta=state_delta,
+        run_config=run_config,
+    ):
+      yield event
+    yield Event(
+        invocation_id=event.invocation_id,
+        author="root",
+        error_code="INVOCATION_ABORTED",
+        error_message="Invocation was aborted by client.",
+    )
+
+  with patch.object(Runner, "run_async", run_then_abort):
+    events = await _execute(force_new_version=False, agent=root)
+
+  final_event = events[-1]
+  assert final_event.status.state == _compat.TS_CANCELED
+  assert _status_text(final_event) == "Invocation was aborted by client."
