@@ -6661,6 +6661,10 @@ class _TestSingleFieldOutput(BaseModel):
   result: str
 
 
+class _TestAnswerOutput(BaseModel):
+  answer: str
+
+
 class TestRemoteA2aAgentTaskModeOutputUnwrapping:
   """Test that RemoteA2aAgent correctly unwraps task output based on schema."""
 
@@ -6767,6 +6771,176 @@ class TestRemoteA2aAgentTaskModeOutputUnwrapping:
             # The first yielded event should be the one modified with output
             success_event = events[0]
             assert success_event.output == expected_output
+
+  async def _run_with_response_only_finish_task(
+      self,
+      output_schema,
+      text_parts,
+      result=FINISH_TASK_SUCCESS_RESULT,
+      status_state=None,
+  ):
+    """Returns the event of a finish_task response sent without its call.
+
+    ``status_state=None`` sends a bare message, otherwise a status update.
+    """
+    agent = RemoteA2aAgent(
+        name="test_agent",
+        agent_card=create_test_agent_card(),
+        mode="task",
+        output_schema=output_schema,
+    )
+
+    mock_context = Mock(spec=InvocationContext)
+    mock_context.session = Mock(spec=Session)
+    mock_context.session.events = [_make_dummy_task_trigger_event()]
+    mock_context.session.state = {}
+    mock_context.agent_states = {}
+    mock_context.end_of_agents = {}
+    mock_context.isolation_scope = "task-1"
+    mock_context.invocation_id = "invocation-123"
+    mock_context.branch = "main"
+
+    fr_part = _compat.make_data_part(
+        data={
+            "name": FINISH_TASK_TOOL_NAME,
+            "response": {"result": result},
+            "id": "ft-1",
+        },
+        metadata={"adk_type": "function_response"},
+    )
+    message = A2AMessage(
+        message_id="m-fr",
+        role=_compat.ROLE_AGENT,
+        parts=text_parts + [fr_part],
+        context_id="context-123",
+    )
+    if status_state is None:
+      stream_item = _make_stream_message(message)
+    else:
+      status = _compat.make_task_status(status_state, message=message)
+      update = _compat.make_task_status_update_event(
+          task_id="task-123",
+          context_id="context-123",
+          status=status,
+          final=status_state == _compat.TS_COMPLETED,
+      )
+      if _compat.IS_A2A_V1:
+        from a2a.types import StreamResponse
+
+        stream_item = StreamResponse(status_update=update)
+      else:
+        task = _compat.make_task(
+            id="task-123", status=status, context_id="context-123"
+        )
+        stream_item = (task, update)
+    mock_a2a_client = Mock()
+    mock_send_message = AsyncMock()
+    mock_send_message.__aiter__.return_value = [stream_item]
+    mock_a2a_client.send_message.return_value = mock_send_message
+    agent._a2a_client = mock_a2a_client
+
+    with patch.object(
+        agent, "_ensure_resolved", AsyncMock(return_value=mock_a2a_client)
+    ):
+      with patch.object(
+          agent, "_construct_message_parts_from_session"
+      ) as mock_construct:
+        mock_construct.return_value = (
+            [_compat.make_text_part("dummy_input")],
+            "context-123",
+        )
+        events = [ev async for ev in agent._run_async_impl(mock_context)]
+
+    fr_events = [ev for ev in events if ev.get_function_responses()]
+    assert len(fr_events) == 1
+    return fr_events[0]
+
+  @pytest.mark.parametrize(
+      "output_schema, expected_output",
+      [
+          (str, "17 * 23 = 391"),
+          (str | None, "17 * 23 = 391"),
+          (None, {"result": "17 * 23 = 391"}),
+      ],
+      ids=["str_schema", "optional_str_schema", "default_schema"],
+  )
+  @pytest.mark.asyncio
+  async def test_finish_task_response_only_uses_final_text(
+      self, output_schema, expected_output
+  ):
+    """A finish_task response with no matching call outputs the event's text."""
+    fr_event = await self._run_with_response_only_finish_task(
+        output_schema, [_compat.make_text_part("17 * 23 = 391")]
+    )
+
+    assert fr_event.output == expected_output
+
+  @pytest.mark.parametrize(
+      "status_state, expected_output",
+      [
+          (_compat.TS_COMPLETED, "17 * 23 = 391"),
+          (_compat.TS_WORKING, {}),
+      ],
+      ids=["completed_status", "working_status"],
+  )
+  @pytest.mark.asyncio
+  async def test_finish_task_response_only_in_status_update(
+      self, status_state, expected_output
+  ):
+    """A status update's text is the output when completed, not when working."""
+    fr_event = await self._run_with_response_only_finish_task(
+        str,
+        [_compat.make_text_part("17 * 23 = 391")],
+        status_state=status_state,
+    )
+
+    assert fr_event.output == expected_output
+
+  @pytest.mark.parametrize(
+      "output_schema, text_parts, result",
+      [
+          (str, [], FINISH_TASK_SUCCESS_RESULT),
+          (
+              _TestAnswerOutput,
+              [_compat.make_text_part("17 * 23 = 391")],
+              FINISH_TASK_SUCCESS_RESULT,
+          ),
+          (
+              _TestAnswerOutput | None,
+              [_compat.make_text_part("17 * 23 = 391")],
+              FINISH_TASK_SUCCESS_RESULT,
+          ),
+          (
+              list[str],
+              [_compat.make_text_part("17 * 23 = 391")],
+              FINISH_TASK_SUCCESS_RESULT,
+          ),
+          (
+              str,
+              [_compat.make_text_part("could not compute")],
+              FINISH_TASK_ERROR_RESULT,
+          ),
+      ],
+      ids=[
+          "no_text",
+          "object_schema",
+          "optional_object_schema",
+          "list_schema",
+          "failed_task",
+      ],
+  )
+  @pytest.mark.asyncio
+  async def test_finish_task_response_only_outputs_empty(
+      self, output_schema, text_parts, result, caplog
+  ):
+    """A finish_task response with no call and no usable text outputs {}."""
+    with caplog.at_level("WARNING"):
+      fr_event = await self._run_with_response_only_finish_task(
+          output_schema, text_parts, result
+      )
+
+    assert fr_event.output == {}
+    assert "Could not find finish_task arguments" in caplog.text
 
   @pytest.mark.asyncio
   async def test_output_unwrapping_integration_with_history(self):
