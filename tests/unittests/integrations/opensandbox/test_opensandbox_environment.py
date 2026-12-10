@@ -691,23 +691,6 @@ async def test_execute_preserves_blank_lines_from_execd_line_chunks(
 
 
 @pytest.mark.asyncio
-async def test_execute_separates_stripped_stdout_lines_from_results(
-    create_patch, sandbox
-):
-  sandbox.commands.run.return_value = _execution(
-      exit_code=0,
-      stdout=("line 1", "line 2"),
-      results=("res 1", "res 2"),
-  )
-  env = OpenSandboxEnvironment()
-  await env.initialize()
-
-  result = await env.execute("multi-output")
-
-  assert result.stdout == "line 1\nline 2\nres 1\nres 2"
-
-
-@pytest.mark.asyncio
 async def test_execute_preserves_split_crlf_and_cr_progress_chunks(
     create_patch, sandbox
 ):

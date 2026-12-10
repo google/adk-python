@@ -66,8 +66,9 @@ def _join_log_chunks(chunks: Sequence[str | None]) -> str:
   if not parts:
     return ""
   # Newer execd (and raw streamed chunks) keep line-ending bytes on non-empty
-  # lines; older execd (such as v1.1.0) strips terminators from each line and
-  # emits a bare "\n" for blank lines.
+  # lines; execd v1.1.0 strips terminators from each line and emits a bare
+  # "\n" for blank lines. TODO: Remove the v1.1.0 compatibility branch once
+  # that version is no longer supported.
   if any(
       chunk not in _LINE_ENDINGS and ("\n" in chunk or "\r" in chunk)
       for chunk in parts
@@ -80,18 +81,6 @@ def _join_log_chunks(chunks: Sequence[str | None]) -> str:
       )
       + parts[-1]
   )
-
-
-def _join_result_chunks(chunks: Sequence[str | None]) -> str:
-  """Joins execution result payloads without collapsing adjacent entries."""
-  joined: list[str] = []
-  for chunk in chunks:
-    if not chunk:
-      continue
-    if joined and not joined[-1].endswith(_LINE_ENDINGS):
-      joined.append("\n")
-    joined.append(chunk)
-  return "".join(joined)
 
 
 @experimental(FeatureName.OPENSANDBOX_ENVIRONMENT)
@@ -445,16 +434,12 @@ class OpenSandboxEnvironment(BaseEnvironment):
     log_text = _join_log_chunks(
         [message.text for message in execution.logs.stdout]
     )
-    result_text = _join_result_chunks(
-        [result.text for result in execution.result]
+    # ``Execution.result`` was part of stdout before this fix. Preserve it for
+    # SDK responses that use it, while keeping newline reconstruction scoped to
+    # execd log chunks.
+    return log_text + "".join(
+        result.text for result in execution.result if result.text
     )
-    if not log_text:
-      return result_text
-    if not result_text:
-      return log_text
-    if log_text.endswith(_LINE_ENDINGS):
-      return f"{log_text}{result_text}"
-    return f"{log_text}\n{result_text}"
 
   @staticmethod
   def _stderr(execution: Execution) -> str:
