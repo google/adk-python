@@ -20,7 +20,7 @@ import logging
 from typing import Any
 from typing import TYPE_CHECKING
 
-from ..events._abort_events import _is_abort_event
+from ..events._abort_events import is_abort_event
 from ..events._branch_path import _BranchPath
 from ..events._interrupts import index_open_interrupts
 from ..events._node_path_builder import NodePathBuilder
@@ -191,10 +191,10 @@ def find_agent_to_run(
       find_matching_function_call(filtered_events)
       if (
           filtered_events
-          and not _is_abort_event(filtered_events[-1])
+          and not is_abort_event(filtered_events[-1])
           and not (
               last_non_user_event is not None
-              and _is_abort_event(last_non_user_event)
+              and is_abort_event(last_non_user_event)
           )
       )
       else None
@@ -223,7 +223,7 @@ def find_agent_to_run(
 
   def _event_filter(event: Event) -> bool:
     """Filters out user, abort-sealing and agent state change events."""
-    if event.author == "user" or _is_abort_event(event):
+    if event.author == "user" or is_abort_event(event):
       return False
     if event.actions.agent_state is not None or event.actions.end_of_agent:
       return False

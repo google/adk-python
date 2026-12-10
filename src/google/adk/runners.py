@@ -43,11 +43,11 @@ from .artifacts.base_artifact_service import BaseArtifactService
 from .auth.credential_service.base_credential_service import BaseCredentialService
 from .errors._stale_session_error import StaleSessionError
 from .errors.session_not_found_error import SessionNotFoundError
-from .events._abort_events import _build_abort_events
-from .events._abort_events import _is_abort_event
+from .events._abort_events import build_abort_events
+from .events._abort_events import is_abort_event
 from .events._internal_metadata import internal_metadata
 from .events._internal_metadata import without_internal_metadata
-from .events._isolation_scope import _find_finished_scope_runs
+from .events._isolation_scope import find_finished_scope_runs
 from .events._rewind_events import get_active_events
 from .events.event import Event
 from .events.event_actions import EventActions
@@ -116,7 +116,7 @@ def _find_active_task_scope(session: Session) -> tuple[str, str] | None:
     return None
 
   live_events = get_active_events(session.events)
-  finished_runs = _find_finished_scope_runs(live_events)
+  finished_runs = find_finished_scope_runs(live_events)
 
   for event in reversed(live_events):
     if event.actions and event.actions.compaction:
@@ -151,7 +151,7 @@ def _session_for_routing(
   if not _get_function_responses_from_content(new_message):
     return session
   filtered_events = get_active_events(session.events)
-  if filtered_events and _is_abort_event(filtered_events[-1]):
+  if filtered_events and is_abort_event(filtered_events[-1]):
     return session
   return session.model_copy(
       update={
@@ -899,7 +899,7 @@ class Runner:
     if ic._abort_state.event_synthesized or ic.session is None:  # pylint: disable=protected-access
       return []
     ic._abort_state.event_synthesized = True  # pylint: disable=protected-access
-    abort_events = _build_abort_events(
+    abort_events = build_abort_events(
         ic.session.events,
         invocation_id=ic.invocation_id,
         root_agent_name=self.agent.name,

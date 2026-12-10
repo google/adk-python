@@ -55,7 +55,6 @@ src/google/adk/a2a/executor/utils.py: google.adk.events._abort_events._INVOCATIO
 src/google/adk/a2a/executor/utils.py: google.adk.events._branch_path._BranchPath
 src/google/adk/a2a/experimental.py: google.adk.utils.feature_decorator._make_feature_decorator
 src/google/adk/a2a/utils/agent_to_a2a.py: google.adk.a2a.utils._bounded_task_store._BoundedTaskStore
-src/google/adk/agents/_agent_router.py: google.adk.events._abort_events._is_abort_event
 src/google/adk/agents/_agent_router.py: google.adk.events._branch_path._BranchPath
 src/google/adk/agents/_agent_router.py: google.adk.flows.llm_flows.extensions._agent_transfer._get_transfer_targets
 src/google/adk/agents/_agent_router.py: google.adk.flows.llm_flows.tools._functions._collect_function_call_ids
@@ -156,7 +155,6 @@ src/google/adk/evaluation/trajectory_evaluator.py: google.adk.evaluation.eval_me
 src/google/adk/evaluation/trajectory_evaluator.py: google.adk.evaluation.evaluator._validate_invocation_lengths
 src/google/adk/evaluation/vertex_ai_eval_facade.py: google.adk.evaluation.evaluator._validate_invocation_lengths
 src/google/adk/events/_interrupts.py: google.adk.events._branch_path._BranchPath
-src/google/adk/events/_isolation_scope.py: google.adk.events._abort_events._is_abort_event
 src/google/adk/features/_feature_registry.py: google.adk.utils.env_utils._is_experimental_warning_suppressed
 src/google/adk/flows/llm_flows/_code_execution.py: google.adk.flows.llm_flows.extensions._code_execution._CodeExecutionRequestProcessor
 src/google/adk/flows/llm_flows/_code_execution.py: google.adk.flows.llm_flows.extensions._code_execution._CodeExecutionResponseProcessor
@@ -382,9 +380,6 @@ src/google/adk/plugins/multimodal_tool_results_plugin.py: google.adk.flows.llm_f
 src/google/adk/plugins/multimodal_tool_results_plugin.py: google.adk.models.llm_request._last_non_transient_content
 src/google/adk/plugins/plugin_manager.py: google.adk.agents._callback_metadata._callback_scope
 src/google/adk/runners.py: google.adk.apps.compaction._run_compaction_for_sliding_window_config
-src/google/adk/runners.py: google.adk.events._abort_events._build_abort_events
-src/google/adk/runners.py: google.adk.events._abort_events._is_abort_event
-src/google/adk/runners.py: google.adk.events._isolation_scope._find_finished_scope_runs
 src/google/adk/runners.py: google.adk.utils._runner_utils._CALLER_CLOSED_EARLY_MSG
 src/google/adk/runners.py: google.adk.utils._runner_utils._run_invocation_lifecycle
 src/google/adk/runners.py: google.adk.workflow._base_node._walk_static_nodes
