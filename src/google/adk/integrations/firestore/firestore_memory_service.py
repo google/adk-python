@@ -26,6 +26,7 @@ from typing import TYPE_CHECKING
 from google.cloud.firestore_v1.base_query import FieldFilter
 from typing_extensions import override
 
+from . import _client
 from ...events._rewind_events import get_active_events
 from ...memory import _utils
 from ...memory.base_memory_service import BaseMemoryService
@@ -83,12 +84,10 @@ class FirestoreMemoryService(BaseMemoryService):  # type: ignore[misc]
       memories_collection: The name of the memories collection. Defaults to
         'memories'.
     """
-    if client is None:
-      from google.cloud import firestore
-
-      self.client = firestore.AsyncClient()
-    else:
-      self.client = client
+    self.client = _client.resolve_firestore_client(
+        client=client,
+        component=_client.MEMORY_SERVICE_COMPONENT,
+    )
     self.events_collection = events_collection or DEFAULT_EVENTS_COLLECTION
     self.memories_collection = (
         memories_collection or DEFAULT_MEMORIES_COLLECTION
