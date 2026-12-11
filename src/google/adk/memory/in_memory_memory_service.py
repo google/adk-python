@@ -15,8 +15,6 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from collections.abc import Sequence
-import itertools
-import re
 import threading
 from typing import TYPE_CHECKING
 import unicodedata
@@ -40,24 +38,18 @@ def _user_key(app_name: str, user_id: str) -> tuple[str, str]:
   return (app_name, user_id)
 
 
-def _is_latin(c: str) -> bool:
-  if c.isascii():
-    return c.isalnum() or c == '_'
-  return unicodedata.name(c, '').startswith('LATIN')
-
-
 def _extract_words_lower(text: str) -> set[str]:
   """Extracts Unicode-aware tokens from a string in lowercase."""
-  text = unicodedata.normalize('NFC', text)
-  return set(word.lower() for word in re.findall(r'\w+', text))
+  text = unicodedata.normalize("NFC", text)
+  return set(word.lower() for word in _utils.extract_word_tokens(text))
 
 
 def _extract_searchable_words(text: str) -> set[str]:
-  r"""Extracts the words a query or an event is matched on, in lowercase.
+  """Extracts the words a query or an event is matched on, in lowercase.
 
   The tokens of _extract_words_lower, plus, for a token that mixes Latin and
   non-Latin scripts, each of its single-script runs. Japanese and Chinese are
-  written without spaces, so 私はPythonを使う is a single \w+ token and a query
+  written without spaces, so 私はPythonを使う is a single token and a query
   for Python matches nothing. Splitting on the boundary between Latin and
   non-Latin scripts makes the embedded Latin word a token of its own, while
   still keeping a partial word such as thon from matching. Queries and events
@@ -68,15 +60,13 @@ def _extract_searchable_words(text: str) -> set[str]:
     text: The text of a query or an event.
   """
   words: set[str] = set()
-  for word in re.findall(r'\w+', unicodedata.normalize('NFC', text)):
+  for word in _utils.extract_word_tokens(unicodedata.normalize("NFC", text)):
     words.add(word.lower())
     if not word.isascii():
       # Split before lowercasing: "İ".lower() is "i" plus U+0307, which is
       # not Latin, so splitting afterwards yields a stray "i" word.
-      words.update(
-          ''.join(group).lower()
-          for _, group in itertools.groupby(word, _is_latin)
-      )
+      for run in _utils.split_script_runs(word):
+        words.add(run.lower())
   return words
 
 
@@ -177,14 +167,14 @@ class InMemoryMemoryService(BaseMemoryService):
         visible_parts = [
             part for part in event.content.parts if not part.thought
         ]
-        event_text = ' '.join(
+        event_text = " ".join(
             [part.text for part in visible_parts if part.text]
         )
         words_in_event = _extract_searchable_words(event_text)
         if not words_in_event:
           continue
 
-        event_text_lower = unicodedata.normalize('NFC', event_text).lower()
+        event_text_lower = unicodedata.normalize("NFC", event_text).lower()
         matched_words = sum(
             1
             for query_word in words_in_query
@@ -205,7 +195,7 @@ class InMemoryMemoryService(BaseMemoryService):
                   content=event.content.model_copy(
                       deep=True,
                       update={
-                          'parts': [
+                          "parts": [
                               part.model_copy(deep=True)
                               for part in visible_parts
                           ]
