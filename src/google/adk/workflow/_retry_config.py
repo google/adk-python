@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from typing import Any
 
 from pydantic import BaseModel
@@ -61,10 +62,17 @@ class RetryConfig(BaseModel):
 
   @field_validator('exceptions', mode='before')
   @classmethod
-  def _normalize_exceptions(cls, v: list[Any] | None) -> list[str] | None:
+  def _normalize_exceptions(cls, v: Any) -> list[str] | None:
     """Converts exception classes to their class names for uniform handling."""
     if v is None:
       return None
+    if isinstance(v, (str, bytes, bytearray)) or not isinstance(
+        v, (Sequence, set, frozenset)
+    ):
+      raise WorkflowConfigurationError(
+          'exceptions must be a sequence or set of exception class names (str)'
+          f' or exception classes, got {type(v).__name__}: {v!r}'
+      )
     normalized = []
     for item in v:
       if isinstance(item, str):
