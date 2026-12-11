@@ -610,3 +610,123 @@ def test_fence_schema_descriptions_elides_markers_in_title(
   assert begin not in prop["title"]
   assert end not in prop["title"]
   assert _fencing.QUOTED_CONTENT_ELIDED in prop["title"]
+
+
+@pytest.mark.parametrize(
+    "part,include_thoughts,expected",
+    [
+        (types.Part(text="", thought_signature=b"opaque"), False, False),
+        (types.Part(thought_signature=b"opaque"), False, False),
+        (
+            types.Part(text="", thought=True, thought_signature=b"opaque"),
+            True,
+            False,
+        ),
+        (types.Part(text="   "), False, False),
+        (
+            types.Part(
+                tool_call=types.ToolCall(
+                    id="tc1", tool_type=types.ToolType.URL_CONTEXT, args={}
+                )
+            ),
+            False,
+            False,
+        ),
+        (
+            types.Part(
+                tool_response=types.ToolResponse(
+                    id="tc1", tool_type=types.ToolType.URL_CONTEXT, response={}
+                )
+            ),
+            False,
+            False,
+        ),
+        (types.Part(text="private thought", thought=True), False, False),
+        (types.Part(text="private thought", thought=True), True, True),
+        (types.Part(text="hello"), False, True),
+        (
+            types.Part(
+                function_call=types.FunctionCall(name="tool", args={"a": 1})
+            ),
+            False,
+            True,
+        ),
+        (
+            types.Part(
+                function_response=types.FunctionResponse(
+                    name="tool", response={"ok": True}
+                )
+            ),
+            False,
+            True,
+        ),
+        (
+            types.Part(
+                inline_data=types.Blob(data=b"abc", mime_type="image/png")
+            ),
+            False,
+            True,
+        ),
+        (
+            types.Part(
+                file_data=types.FileData(
+                    file_uri="gs://bucket/f.pdf", mime_type="application/pdf"
+                )
+            ),
+            False,
+            True,
+        ),
+        (
+            types.Part(
+                executable_code=types.ExecutableCode(
+                    code="print(1)", language=types.Language.PYTHON
+                )
+            ),
+            False,
+            True,
+        ),
+        (
+            types.Part(
+                code_execution_result=types.CodeExecutionResult(
+                    outcome=types.Outcome.OUTCOME_OK, output="1"
+                )
+            ),
+            False,
+            True,
+        ),
+    ],
+    ids=[
+        "empty_text_sig",
+        "bare_sig",
+        "empty_thought_sig",
+        "whitespace_text",
+        "tool_call",
+        "tool_response",
+        "thought_excluded",
+        "thought_included",
+        "plain_text",
+        "function_call",
+        "function_response",
+        "inline_data",
+        "file_data",
+        "executable_code",
+        "code_execution_result",
+    ],
+)
+def test_has_relayable_other_agent_parts_matches_fencing(
+    part: types.Part, include_thoughts: bool, expected: bool
+):
+  """has_relayable_other_agent_parts stays in parity with _present_other_agent_message."""
+  event = Event(author="agent_a", content=types.ModelContent([part]))
+  assert (
+      _fencing.has_relayable_other_agent_parts(
+          [part], include_thoughts=include_thoughts
+      )
+      is expected
+  )
+  assert (
+      _fencing._present_other_agent_message(
+          event, include_thoughts=include_thoughts
+      )
+      is not None
+  ) is expected
