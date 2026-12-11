@@ -2328,6 +2328,60 @@ def test_convert_events_empty_invocation_events_when_no_agent_events():
   assert invocations[0].intermediate_data.invocation_events == []
 
 
+@pytest.mark.parametrize("state_invocation_id", ["p-state-update", ""])
+def test_convert_events_skips_state_only_events(state_invocation_id):
+  """A state-only event does not become an invocation with no user content."""
+  events = [
+      _build_event("user", [types.Part(text="Hello")], "inv1"),
+      _build_event("agent", [types.Part(text="Hi there!")], "inv1"),
+      Event(
+          invocation_id=state_invocation_id,
+          author="user",
+          actions=EventActions(state_delta={"status": "completed"}),
+      ),
+  ]
+
+  invocations = EvaluationGenerator.convert_events_to_eval_invocations(events)
+
+  assert len(invocations) == 1
+  assert invocations[0].invocation_id == "inv1"
+  assert invocations[0].user_content.parts[0].text == "Hello"
+  assert invocations[0].final_response.parts[0].text == "Hi there!"
+
+
+def test_convert_events_drops_rewound_invocations():
+  """A rewound turn and its rewind marker do not become invocations."""
+  events = [
+      _build_event("user", [types.Part(text="Hello")], "inv1"),
+      _build_event("agent", [types.Part(text="Hi there!")], "inv1"),
+      _build_event("user", [types.Part(text="Undo me")], "inv2"),
+      _build_event("agent", [types.Part(text="Undone")], "inv2"),
+      Event(
+          invocation_id="e-rewind",
+          author="user",
+          actions=EventActions(rewind_before_invocation_id="inv2"),
+      ),
+      _build_event("user", [types.Part(text="Again")], "inv3"),
+      _build_event("agent", [types.Part(text="Sure")], "inv3"),
+  ]
+
+  invocations = EvaluationGenerator.convert_events_to_eval_invocations(events)
+
+  assert [i.invocation_id for i in invocations] == ["inv1", "inv3"]
+
+
+def test_convert_events_keeps_agent_turn_without_user_message():
+  """An agent turn with no user message is still converted."""
+  events = [
+      _build_event("agent", [types.Part(text="Resumed.")], "inv1"),
+  ]
+
+  invocations = EvaluationGenerator.convert_events_to_eval_invocations(events)
+
+  assert len(invocations) == 1
+  assert invocations[0].final_response.parts[0].text == "Resumed."
+
+
 @pytest.mark.parametrize("chunks", [["Hello"], ["Hel", "lo"]])
 @pytest.mark.parametrize(
     "usage_position", ["before", "after", "combined", "absent"]
