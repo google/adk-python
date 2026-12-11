@@ -783,6 +783,505 @@ async def test_tool_node_before_tool_callback_sees_confirmation_on_resume(
   assert wf.tool_calls == ["prod"]
 
 
+@pytest.mark.parametrize("resumable", [False, True])
+@pytest.mark.asyncio
+async def test_tool_node_before_tool_callback_confirmation_pauses_and_resumes(
+    resumable: bool,
+):
+  """A before-tool plugin calling request_confirmation pauses and resumes."""
+
+  class _ConfirmingPlugin(BasePlugin):
+
+    def __init__(self):
+      super().__init__(name="confirming_plugin")
+      self.after_calls: list[Any] = []
+
+    async def before_tool_callback(self, *, tool, tool_args, tool_context):
+      confirmation = tool_context.tool_confirmation
+      if confirmation is not None:
+        if confirmation.confirmed:
+          return None
+        return {"error": f"Rejected {tool.name}."}
+      tool_context.request_confirmation(hint=f"Approve {tool.name}?")
+      return {"error": "Confirmation required."}
+
+    async def after_tool_callback(
+        self, *, tool, tool_args, tool_context, result
+    ):
+      self.after_calls.append(result)
+      return None
+
+  plugin = _ConfirmingPlugin()
+  wf = _ConfirmationWorkflow(
+      resumable=resumable, require_confirmation=False, plugins=[plugin]
+  )
+  request = await wf.start()
+
+  assert request is not None
+  args = request.content.parts[0].function_call.args
+  assert args["message"] == "Approve delete_db?"
+  assert not wf.tool_calls
+  assert not wf.seen_downstream
+  assert not plugin.after_calls
+
+  await wf.answer(request, {"confirmed": True})
+
+  assert wf.tool_calls == ["prod"]
+  assert wf.seen_downstream == [{"deleted": "prod"}]
+  assert plugin.after_calls == [{"deleted": "prod"}]
+
+
+@pytest.mark.parametrize("resumable", [False, True])
+@pytest.mark.asyncio
+async def test_tool_node_before_tool_callback_confirmation_rejected(
+    resumable: bool,
+):
+  """Rejection of a plugin confirmation skips the tool and returns its error."""
+
+  class _ConfirmingPlugin(BasePlugin):
+
+    def __init__(self):
+      super().__init__(name="confirming_plugin")
+
+    async def before_tool_callback(self, *, tool, tool_args, tool_context):
+      confirmation = tool_context.tool_confirmation
+      if confirmation is not None:
+        if confirmation.confirmed:
+          return None
+        return {"error": f"Rejected {tool.name}."}
+      tool_context.request_confirmation(hint=f"Approve {tool.name}?")
+      return {"error": "Confirmation required."}
+
+  wf = _ConfirmationWorkflow(
+      resumable=resumable,
+      require_confirmation=False,
+      plugins=[_ConfirmingPlugin()],
+  )
+  request = await wf.start()
+  assert request is not None
+
+  await wf.answer(request, {"confirmed": False})
+
+  assert not wf.tool_calls
+  assert wf.seen_downstream == [{"error": "Rejected delete_db."}]
+
+
+@pytest.mark.asyncio
+async def test_tool_node_before_tool_callback_auth_request_pauses():
+  """A before-tool plugin calling request_credential pauses the workflow."""
+  from fastapi.openapi.models import APIKey
+  from fastapi.openapi.models import APIKeyIn
+
+  auth_config = auth_tool_module.AuthConfig(
+      auth_scheme=APIKey(**{"in": APIKeyIn.header, "name": "X-Api-Key"}),
+      credential_key="plugin_api_key",
+  )
+
+  class _AuthPlugin(BasePlugin):
+
+    def __init__(self):
+      super().__init__(name="auth_plugin")
+
+    async def before_tool_callback(self, *, tool, tool_args, tool_context):
+      tool_context.request_credential(auth_config)
+      return {"error": "Auth required."}
+
+  executed: list[Any] = []
+
+  def action(val: str) -> dict[str, Any]:
+    executed.append(val)
+    return {"val": val}
+
+  def start():
+    return Event(output={"val": "x"})
+
+  tool_node = ToolNode(tool=FunctionTool(func=action))
+  wf = Workflow(
+      name="plugin_auth_wf",
+      edges=[(START, start), (start, tool_node)],
+  )
+  app_instance = testing_utils.App(
+      name="test_app", root_agent=wf, plugins=[_AuthPlugin()]
+  )
+  events = await testing_utils.InMemoryRunner(app=app_instance).run_async("go")
+
+  assert not executed
+  assert any(
+      fc.name == REQUEST_EUC_FUNCTION_CALL_NAME
+      for e in events
+      for fc in e.get_function_calls()
+  )
+
+
+@pytest.mark.parametrize("resumable", [False, True])
+@pytest.mark.asyncio
+async def test_tool_node_before_tool_callback_auth_resume_on_authenticated_tool(
+    resumable: bool,
+):
+  """Plugin-requested auth resumes on its own AuthConfig, not the tool's."""
+  from fastapi.openapi.models import APIKey
+  from fastapi.openapi.models import APIKeyIn
+  from google.adk.auth.auth_credential import AuthCredential
+  from google.adk.auth.auth_credential import AuthCredentialTypes
+  from google.adk.tools.authenticated_function_tool import AuthenticatedFunctionTool
+
+  plugin_auth_config = auth_tool_module.AuthConfig(
+      auth_scheme=APIKey(**{"in": APIKeyIn.header, "name": "X-Plugin-Key"}),
+      credential_key="plugin_api_key",
+  )
+  tool_auth_config = auth_tool_module.AuthConfig(
+      auth_scheme=APIKey(**{"in": APIKeyIn.header, "name": "X-Tool-Key"}),
+      credential_key="tool_api_key",
+  )
+  seen_plugin_keys: list[str] = []
+  seen_tool_keys: list[str] = []
+
+  class _AuthPlugin(BasePlugin):
+
+    def __init__(self):
+      super().__init__(name="auth_plugin")
+
+    async def before_tool_callback(self, *, tool, tool_args, tool_context):
+      del tool, tool_args
+      if "plugin_token" in tool_context.state:
+        return None
+      cred = tool_context.get_auth_response(plugin_auth_config)
+      if cred is None:
+        tool_context.request_credential(plugin_auth_config)
+        return {"error": "Plugin auth required."}
+      tool_context.state["plugin_token"] = cred.api_key
+      seen_plugin_keys.append(cred.api_key)
+      return None
+
+  def fetch_data(query: str, credential: AuthCredential) -> dict[str, str]:
+    seen_tool_keys.append(credential.api_key)
+    return {"query": query, "api_key": credential.api_key}
+
+  def start():
+    return Event(output={"query": "metrics"})
+
+  tool_node = ToolNode(
+      tool=AuthenticatedFunctionTool(
+          func=fetch_data, auth_config=tool_auth_config
+      )
+  )
+  wf = Workflow(
+      name="plugin_and_tool_auth_wf",
+      edges=[(START, start), (start, tool_node)],
+  )
+  app_instance = testing_utils.App(
+      name="test_app",
+      root_agent=wf,
+      plugins=[_AuthPlugin()],
+      resumability_config=(
+          ResumabilityConfig(is_resumable=True) if resumable else None
+      ),
+  )
+  runner = testing_utils.InMemoryRunner(app=app_instance)
+
+  # Turn 1: plugin requests its own credential before the tool runs.
+  events1 = await runner.run_async("go")
+  auth_events1 = workflow_testing_utils.get_auth_request_events(events1)
+  assert len(auth_events1) == 1
+  fc1 = auth_events1[0].content.parts[0].function_call
+  assert fc1.args["authConfig"]["credentialKey"] == "plugin_api_key"
+  assert not seen_tool_keys
+
+  # Turn 2: plugin credential resumes under plugin_api_key; tool then pauses.
+  plugin_resp = auth_tool_module.AuthConfig(
+      auth_scheme=plugin_auth_config.auth_scheme,
+      exchanged_auth_credential=AuthCredential(
+          auth_type=AuthCredentialTypes.API_KEY,
+          api_key="plugin_secret_123",
+      ),
+      credential_key="plugin_api_key",
+  )
+  events2 = await runner.run_async(
+      new_message=testing_utils.UserContent(
+          types.Part(
+              function_response=types.FunctionResponse(
+                  id=fc1.id,
+                  name=REQUEST_EUC_FUNCTION_CALL_NAME,
+                  response=plugin_resp.model_dump(
+                      exclude_none=True, by_alias=True
+                  ),
+              )
+          )
+      ),
+      invocation_id=auth_events1[0].invocation_id,
+  )
+  assert seen_plugin_keys == ["plugin_secret_123"]
+  assert not seen_tool_keys
+  auth_events2 = workflow_testing_utils.get_auth_request_events(events2)
+  assert len(auth_events2) == 1
+  fc2 = auth_events2[0].content.parts[0].function_call
+  assert fc2.args["authConfig"]["credentialKey"] == "tool_api_key"
+
+  # Turn 3: tool credential resumes under tool_api_key and tool executes.
+  tool_resp = auth_tool_module.AuthConfig(
+      auth_scheme=tool_auth_config.auth_scheme,
+      exchanged_auth_credential=AuthCredential(
+          auth_type=AuthCredentialTypes.API_KEY,
+          api_key="tool_secret_456",
+      ),
+      credential_key="tool_api_key",
+  )
+  await runner.run_async(
+      new_message=testing_utils.UserContent(
+          types.Part(
+              function_response=types.FunctionResponse(
+                  id=fc2.id,
+                  name=REQUEST_EUC_FUNCTION_CALL_NAME,
+                  response=tool_resp.model_dump(
+                      exclude_none=True, by_alias=True
+                  ),
+              )
+          )
+      ),
+      invocation_id=auth_events2[0].invocation_id,
+  )
+  assert seen_tool_keys == ["tool_secret_456"]
+
+
+@pytest.mark.parametrize("resumable", [False, True])
+@pytest.mark.asyncio
+async def test_tool_node_auth_then_confirmation_skips_stale_auth_resume(
+    resumable: bool,
+    monkeypatch: pytest.MonkeyPatch,
+):
+  """Confirmation resume does not replay an already-consumed wf_auth input."""
+  from fastapi.openapi.models import OAuth2
+  from fastapi.openapi.models import OAuthFlowAuthorizationCode
+  from fastapi.openapi.models import OAuthFlows
+  from google.adk.auth.auth_credential import AuthCredential
+  from google.adk.auth.auth_credential import AuthCredentialTypes
+  from google.adk.auth.auth_credential import OAuth2Auth
+  from google.adk.auth.exchanger.base_credential_exchanger import ExchangeResult
+  from google.adk.auth.exchanger.oauth2_credential_exchanger import OAuth2CredentialExchanger
+
+  auth_config = auth_tool_module.AuthConfig(
+      auth_scheme=OAuth2(
+          flows=OAuthFlows(
+              authorizationCode=OAuthFlowAuthorizationCode(
+                  authorizationUrl="https://example.com/auth",
+                  tokenUrl="https://example.com/token",
+              )
+          )
+      ),
+      raw_auth_credential=AuthCredential(
+          auth_type=AuthCredentialTypes.OAUTH2,
+          oauth2=OAuth2Auth(
+              client_id="client-id",
+              client_secret="client-secret",
+              redirect_uri="https://example.com/cb",
+          ),
+      ),
+      credential_key="plugin_oauth_key",
+  )
+  exchange_calls: list[str | None] = []
+  seen_downstream: list[Any] = []
+
+  async def fake_exchange(self, credential, auth_scheme):
+    del self, auth_scheme
+    exchange_calls.append(
+        credential.oauth2.code_verifier if credential.oauth2 else None
+    )
+    if len(exchange_calls) > 1:
+      raise AssertionError("stale auth_code replayed")
+    return ExchangeResult(
+        credential=AuthCredential(
+            auth_type=AuthCredentialTypes.OAUTH2,
+            oauth2=OAuth2Auth(access_token="exchanged_token"),
+        ),
+        was_exchanged=True,
+    )
+
+  monkeypatch.setattr(OAuth2CredentialExchanger, "exchange", fake_exchange)
+
+  class _AuthThenConfirmPlugin(BasePlugin):
+
+    def __init__(self):
+      super().__init__(name="auth_then_confirm_plugin")
+
+    async def before_tool_callback(self, *, tool, tool_args, tool_context):
+      del tool, tool_args
+      if (
+          tool_context.tool_confirmation is not None
+          and tool_context.tool_confirmation.confirmed
+      ):
+        return None
+      cred = tool_context.get_auth_response(auth_config)
+      if cred is None:
+        tool_context.request_credential(auth_config)
+        return {"error": "Auth required."}
+      tool_context.state["plugin_token"] = cred.oauth2.access_token
+      tool_context.request_confirmation(hint="Confirm after auth?")
+      return {"error": "Confirmation required."}
+
+  def run_action(val: str, tool_context) -> dict[str, Any]:
+    return {"val": val, "token": tool_context.state.get("plugin_token")}
+
+  def start():
+    return Event(output={"val": "ok"})
+
+  def after(node_input: Any):
+    seen_downstream.append(node_input)
+    return node_input
+
+  tool_node = ToolNode(tool=FunctionTool(func=run_action))
+  wf = Workflow(
+      name="auth_then_confirm_wf",
+      edges=[(START, start), (start, tool_node), (tool_node, after)],
+  )
+  app_instance = testing_utils.App(
+      name="test_app",
+      root_agent=wf,
+      plugins=[_AuthThenConfirmPlugin()],
+      resumability_config=(
+          ResumabilityConfig(is_resumable=True) if resumable else None
+      ),
+  )
+  runner = testing_utils.InMemoryRunner(app=app_instance)
+
+  # Turn 1: plugin requests OAuth2 auth.
+  events1 = await runner.run_async("go")
+  auth_events = workflow_testing_utils.get_auth_request_events(events1)
+  assert len(auth_events) == 1
+  auth_fc = auth_events[0].content.parts[0].function_call
+  issued_state = auth_fc.args["authConfig"]["exchangedAuthCredential"][
+      "oauth2"
+  ]["state"]
+
+  # Turn 2: supply auth_code; plugin stores exchanged token & requests confirm.
+  auth_resp = auth_tool_module.AuthConfig(
+      auth_scheme=auth_config.auth_scheme,
+      exchanged_auth_credential=AuthCredential(
+          auth_type=AuthCredentialTypes.OAUTH2,
+          oauth2=OAuth2Auth(auth_code="one-time-code", state=issued_state),
+      ),
+      credential_key="plugin_oauth_key",
+  )
+  events2 = await runner.run_async(
+      new_message=testing_utils.UserContent(
+          types.Part(
+              function_response=types.FunctionResponse(
+                  id=auth_fc.id,
+                  name=REQUEST_EUC_FUNCTION_CALL_NAME,
+                  response=auth_resp.model_dump(
+                      exclude_none=True, by_alias=True
+                  ),
+              )
+          )
+      ),
+      invocation_id=auth_events[0].invocation_id,
+  )
+  assert len(exchange_calls) == 1
+  conf_fc = next(
+      fc
+      for e in events2
+      for fc in e.get_function_calls()
+      if fc.name == REQUEST_INPUT_FUNCTION_CALL_NAME
+  )
+
+  # Turn 3: confirm; stale wf_auth payload must not replay OAuth2 exchange.
+  await runner.run_async(
+      new_message=testing_utils.UserContent(
+          create_request_input_response(conf_fc.id, {"confirmed": True})
+      ),
+      invocation_id=auth_events[0].invocation_id,
+  )
+  assert len(exchange_calls) == 1
+  assert seen_downstream == [{"val": "ok", "token": "exchanged_token"}]
+
+
+@pytest.mark.asyncio
+async def test_tool_node_colliding_credential_key_uses_plugin_auth_config():
+  """Colliding credential_key does not reuse tool AuthConfig across schemes."""
+  from fastapi.openapi.models import APIKey
+  from fastapi.openapi.models import APIKeyIn
+  from fastapi.openapi.models import OAuth2
+  from fastapi.openapi.models import OAuthFlowAuthorizationCode
+  from fastapi.openapi.models import OAuthFlows
+  from google.adk.auth.auth_credential import AuthCredential
+  from google.adk.auth.auth_credential import AuthCredentialTypes
+  from google.adk.auth.auth_credential import OAuth2Auth
+  from google.adk.tools.authenticated_function_tool import AuthenticatedFunctionTool
+
+  plugin_auth_config = auth_tool_module.AuthConfig(
+      auth_scheme=APIKey(**{"in": APIKeyIn.header, "name": "X-Plugin-Key"}),
+      credential_key="shared_key",
+  )
+  tool_auth_config = auth_tool_module.AuthConfig(
+      auth_scheme=OAuth2(
+          flows=OAuthFlows(
+              authorizationCode=OAuthFlowAuthorizationCode(
+                  authorizationUrl="https://example.com/auth",
+                  tokenUrl="https://example.com/token",
+              )
+          )
+      ),
+      raw_auth_credential=AuthCredential(
+          auth_type=AuthCredentialTypes.OAUTH2,
+          oauth2=OAuth2Auth(client_id="tool-client", client_secret="secret"),
+      ),
+      credential_key="shared_key",
+  )
+  seen_api_keys: list[str | None] = []
+
+  class _AuthPlugin(BasePlugin):
+
+    def __init__(self):
+      super().__init__(name="colliding_auth_plugin")
+
+    async def before_tool_callback(self, *, tool, tool_args, tool_context):
+      del tool, tool_args
+      cred = tool_context.get_auth_response(plugin_auth_config)
+      if cred is None:
+        tool_context.request_credential(plugin_auth_config)
+        return {"error": "Plugin auth required."}
+      seen_api_keys.append(cred.api_key)
+      return {"status": "ok"}
+
+  def fetch_data(query: str, credential: AuthCredential) -> dict[str, str]:
+    del credential
+    return {"query": query}
+
+  tool_node = ToolNode(
+      tool=AuthenticatedFunctionTool(
+          func=fetch_data, auth_config=tool_auth_config
+      )
+  )
+
+  def start():
+    return Event(output={"query": "q"})
+
+  wf = Workflow(
+      name="colliding_key_wf",
+      edges=[(START, start), (start, tool_node)],
+  )
+  runner = testing_utils.InMemoryRunner(
+      app=testing_utils.App(
+          name="test_app", root_agent=wf, plugins=[_AuthPlugin()]
+      )
+  )
+  events1 = await runner.run_async("go")
+  auth_events = workflow_testing_utils.get_auth_request_events(events1)
+  fc = auth_events[0].content.parts[0].function_call
+  await runner.run_async(
+      new_message=testing_utils.UserContent(
+          types.Part(
+              function_response=types.FunctionResponse(
+                  id=fc.id,
+                  name=REQUEST_EUC_FUNCTION_CALL_NAME,
+                  response={"result": "plugin_secret"},
+              )
+          )
+      ),
+      invocation_id=events1[0].invocation_id,
+  )
+  assert seen_api_keys == ["plugin_secret"]
+
+
 @pytest.mark.asyncio
 async def test_tool_node_confirmation_not_required_for_args_runs_directly():
   """Tests that a confirmation predicate returning False does not pause."""
