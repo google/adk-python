@@ -15,6 +15,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+import inspect
 from typing import Any
 
 from google.genai import types
@@ -28,6 +29,14 @@ from ...tools.function_tool import FunctionTool
 from ...tools.tool_configs import BaseToolConfig
 from ...tools.tool_configs import ToolArgsConfig
 from ...tools.tool_context import ToolContext
+
+
+def _schema_field_is_required(field: Any) -> bool:
+  """True when a Pydantic v2 or v1 schema field has no default."""
+  is_required = getattr(field, 'is_required', None)
+  if callable(is_required):
+    return bool(is_required())
+  return bool(getattr(field, 'required', False))
 
 
 class LangchainTool(FunctionTool):
@@ -117,6 +126,53 @@ class LangchainTool(FunctionTool):
     elif hasattr(tool, 'description') and tool.description:
       self.description = tool.description
     # else: keep default from FunctionTool
+
+  @override
+  def _get_mandatory_args(self) -> list[str]:
+    """Required names from the LangChain schema, when the tool has one.
+
+    FunctionTool reads the wrapped callable. A schema default is optional to
+    the model even when that callable has no Python default, so the mandatory
+    check has to follow the schema or it rejects a call LangChain would fill in.
+    """
+    if isinstance(self._langchain_tool, LangchainBaseTool):
+      schema = getattr(self._langchain_tool, 'args_schema', None)
+      fields = getattr(schema, 'model_fields', None) or getattr(
+          schema, '__fields__', None
+      )
+      if fields:
+        return [
+            name
+            for name, field in fields.items()
+            if _schema_field_is_required(field)
+            and name not in self._ignore_params
+        ]
+    return super()._get_mandatory_args()
+
+  @override
+  async def _invoke_callable(
+      self, target: Callable[..., Any], args_to_call: dict[str, Any]
+  ) -> Any:
+    """Run a BaseTool through ainvoke so LangChain's contract applies.
+
+    Calling func or _run skips response_format, handle_tool_error, and schema
+    defaults. run_async still does validation, the mandatory-argument check,
+    and confirmation before this runs. An async func stored with coroutine
+    left unset comes back as a coroutine and is awaited here.
+    """
+    if target is self.func and isinstance(
+        self._langchain_tool, LangchainBaseTool
+    ):
+      invoke_args = {
+          key: value
+          for key, value in args_to_call.items()
+          if key not in self._ignore_params
+      }
+      result = await self._langchain_tool.ainvoke(invoke_args)
+      if inspect.iscoroutine(result):
+        result = await result
+      return result
+    return await super()._invoke_callable(target, args_to_call)
 
   @override
   async def run_async(
