@@ -38,6 +38,8 @@ from ...events.event import Event
 from ...flows.llm_flows.tools._functions import _collect_function_call_ids
 from ...utils._function_call_names import REQUEST_INPUT_FUNCTION_CALL_NAME
 from ...utils._schema_utils import _strip_json_code_fence
+from ...utils._schema_utils import is_type_schema
+from ...utils._schema_utils import schema_to_json_schema
 from .._errors import WorkflowDataError
 
 if TYPE_CHECKING:
@@ -128,23 +130,37 @@ def _unwrap_response(data: Any, *, parse_json: bool = True) -> Any:
   return data
 
 
+def _schema_type_names(node: object) -> set[str] | None:
+  """Returns lowercased JSON Schema type names from ``node``, or None."""
+  if not isinstance(node, dict):
+    return None
+  raw = node.get('type')
+  if isinstance(raw, str):
+    return {raw.lower()}
+  if isinstance(raw, list) and raw and all(isinstance(t, str) for t in raw):
+    return {t.lower() for t in raw}
+  return None
+
+
 def _schema_expects_text(schema: Any) -> bool:
-  """Whether a resume response schema accepts only strings (or null).
+  """Whether a JSON schema accepts only strings (or null).
 
   Text answers for such a schema are kept as typed: JSON-parsing them would
   turn "94103" into an int and "true" into a bool, which the schema rejects.
   """
   if not isinstance(schema, dict):
     return False
-  type_value = schema.get('type')
-  if type_value == 'string':
-    return True
+  direct_types = _schema_type_names(schema)
+  if direct_types is not None:
+    return 'string' in direct_types and direct_types <= {'string', 'null'}
   options = schema.get('anyOf') or schema.get('oneOf')
   if isinstance(options, list) and options:
-    option_types = {
-        option.get('type') if isinstance(option, dict) else None
-        for option in options
-    }
+    option_types: set[str] = set()
+    for option in options:
+      names = _schema_type_names(option)
+      if not names:
+        return False
+      option_types.update(names)
     return 'string' in option_types and option_types <= {'string', 'null'}
   return False
 
@@ -214,13 +230,23 @@ def _process_rehydrated_output(node: BaseNode, output: object) -> object:
   if not text:
     return None
 
-  if node.output_schema:
-    if node.output_schema is str:
+  schema = node.output_schema
+  if schema:
+    if schema is str:
       return text
+    if not is_type_schema(schema):
+      if _schema_expects_text(schema_to_json_schema(schema)):
+        return text
+      # Match LlmAgent's validate_schema, which JSON-parses dict/Schema outputs.
+      text = _strip_json_code_fence(text)
+      try:
+        return json.loads(text)
+      except ValueError:
+        return text
     # The live path strips the fence in validate_schema; replay must match.
     text = _strip_json_code_fence(text)
     try:
-      validated: Any = TypeAdapter[Any](node.output_schema).validate_json(text)
+      validated = TypeAdapter(schema).validate_json(text)
       return node._to_serializable(validated)
     except ValidationError as e:
       # Fallback to unvalidated JSON parsing on validation failure
@@ -280,7 +306,9 @@ def _validate_resume_response(response_data: object, schema: object) -> object:
       for prop_name, prop_schema in properties.items():
         prop_type_str = prop_schema.get('type')
         prop_type = (
-            type_mapping.get(prop_type_str, Any) if prop_type_str else Any
+            type_mapping.get(prop_type_str, Any)
+            if isinstance(prop_type_str, str)
+            else Any
         )
 
         if 'default' not in prop_schema:
@@ -312,7 +340,9 @@ def _validate_resume_response(response_data: object, schema: object) -> object:
             f'Validation failed for object schema: {e}'
         ) from e
 
-    mapped_type = type_mapping.get(type_str) if type_str else None
+    mapped_type = (
+        type_mapping.get(type_str) if isinstance(type_str, str) else None
+    )
     if mapped_type:
       try:
         return TypeAdapter(mapped_type).validate_python(response_data)

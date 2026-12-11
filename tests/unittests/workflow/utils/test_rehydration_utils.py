@@ -195,6 +195,102 @@ class TestProcessRehydratedOutput:
     ):
       _process_rehydrated_output(node, content)
 
+  @pytest.mark.parametrize(
+      "output_schema",
+      [
+          {"type": "object"},
+          types.Schema(type=types.Type.OBJECT),
+      ],
+      ids=["dict", "genai_schema"],
+  )
+  def test_parses_json_text_with_json_schema_output_schema(self, output_schema):
+    node = BaseNode(name="dummy", output_schema=output_schema)
+    content = types.Content(parts=[types.Part(text='{"foo": "bar"}')])
+    assert _process_rehydrated_output(node, content) == {"foo": "bar"}
+
+  @pytest.mark.parametrize(
+      "output_schema",
+      [
+          {"type": "object"},
+          types.Schema(type=types.Type.OBJECT),
+      ],
+      ids=["dict", "genai_schema"],
+  )
+  def test_returns_text_when_not_json_with_json_schema_output_schema(
+      self, output_schema
+  ):
+    node = BaseNode(name="dummy", output_schema=output_schema)
+    content = types.Content(parts=[types.Part(text="hello")])
+    assert _process_rehydrated_output(node, content) == "hello"
+
+  @pytest.mark.parametrize(
+      "output_schema",
+      [
+          {"type": "string"},
+          {"type": "STRING"},
+          {"type": ["string", "null"]},
+          {"anyOf": [{"type": "string"}, {"type": "null"}]},
+          {"anyOf": [{"type": "STRING"}, {"type": "NULL"}]},
+          types.Schema(type=types.Type.STRING),
+          types.Schema(
+              any_of=[
+                  types.Schema(type=types.Type.STRING),
+                  types.Schema(type=types.Type.NULL),
+              ]
+          ),
+      ],
+      ids=[
+          "dict_string",
+          "dict_STRING",
+          "dict_type_list_nullable_string",
+          "dict_nullable_string",
+          "dict_nullable_STRING",
+          "genai_string",
+          "genai_nullable_string",
+      ],
+  )
+  @pytest.mark.parametrize("text", ["94103", "true", "null"])
+  def test_keeps_raw_text_for_string_json_output_schema(
+      self, output_schema, text
+  ):
+    node = BaseNode(name="dummy", output_schema=output_schema)
+    content = types.Content(parts=[types.Part(text=text)])
+    assert _process_rehydrated_output(node, content) == text
+
+  @pytest.mark.parametrize(
+      "output_schema, text, expected",
+      [
+          ({"type": "null"}, "null", None),
+          ({"type": ["string", "integer"]}, "94103", 94103),
+          ({"anyOf": [{"type": "null"}]}, "null", None),
+          ({"anyOf": [{"type": "string"}, {}]}, "94103", 94103),
+          (
+              {"anyOf": [{"type": "string"}, {"type": "integer"}]},
+              "94103",
+              94103,
+          ),
+          (
+              {"type": "object"},
+              '```json\n{"foo": "bar"}\n```',
+              {"foo": "bar"},
+          ),
+      ],
+      ids=[
+          "dict_null",
+          "dict_string_or_integer",
+          "any_of_null",
+          "any_of_string_and_untyped",
+          "any_of_string_or_integer",
+          "dict_fenced_json",
+      ],
+  )
+  def test_parses_json_for_non_string_json_output_schema(
+      self, output_schema, text, expected
+  ):
+    node = BaseNode(name="dummy", output_schema=output_schema)
+    content = types.Content(parts=[types.Part(text=text)])
+    assert _process_rehydrated_output(node, content) == expected
+
 
 # --- _validate_resume_response ---
 
@@ -353,6 +449,21 @@ class TestValidateResumeResponse:
 
     with pytest.raises(ValueError, match="Validation failed for object schema"):
       _validate_resume_response({"priority": 1}, schema)
+
+  def test_list_type_schema_is_skipped(self):
+    assert (
+        _validate_resume_response("94103", {"type": ["string", "null"]})
+        == "94103"
+    )
+
+  def test_object_schema_with_list_type_property(self):
+    schema = {
+        "type": "object",
+        "properties": {"note": {"type": ["string", "null"]}},
+    }
+    assert _validate_resume_response({"note": "94103"}, schema) == {
+        "note": "94103"
+    }
 
 
 # --- _reconstruct_node_states ---
@@ -635,6 +746,49 @@ class TestScanNodeEvents:
     assert results["node_a@1"].resolved_responses["interrupt-1"] == {
         "count": 42
     }
+
+  @pytest.mark.parametrize(
+      "response_schema",
+      [
+          {"type": "STRING"},
+          {"type": ["string", "null"]},
+      ],
+      ids=["dict_STRING", "dict_type_list_nullable_string"],
+  )
+  def test_scan_keeps_raw_text_for_string_resume_schema(self, response_schema):
+    """Uppercase and list-typed string schemas keep numeric text unparsed."""
+    ri = RequestInput(
+        interrupt_id="interrupt-1",
+        response_schema=response_schema,
+    )
+    event_int = create_request_input_event(ri)
+    event_int.node_info = NodeInfo(path="/wf@1/node_a@1")
+    event_int.invocation_id = "test_id"
+
+    event_fr = Event(
+        author="user",
+        content=types.Content(
+            parts=[
+                types.Part(
+                    function_response=types.FunctionResponse(
+                        id="interrupt-1",
+                        name="adk_request_input",
+                        response={"result": "94103"},
+                    )
+                )
+            ]
+        ),
+        invocation_id="test_id",
+    )
+
+    results = _reconstruct_node_states(
+        [event_int, event_fr],
+        "/wf@1",
+        invocation_id="test_id",
+        group_by_direct_child=True,
+    )
+
+    assert results["node_a@1"].resolved_responses["interrupt-1"] == "94103"
 
   def test_scan_does_not_evaluate_a_string_schema_from_an_event(self, tmp_path):
     """The model writes the request_input args, so a schema is never code."""
