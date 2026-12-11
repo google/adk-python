@@ -15,6 +15,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Mapping
 import hashlib
 import ipaddress
 import json
@@ -23,8 +24,6 @@ from pathlib import Path
 from typing import Any
 from typing import AsyncGenerator
 from typing import Callable
-from typing import Optional
-from typing import Union
 from urllib.parse import urlparse
 
 from a2a.client import Client as A2AClient
@@ -50,6 +49,7 @@ except ImportError:
 
 from ...agents.base_agent import BaseAgent
 from ...agents.invocation_context import InvocationContext
+from ...agents.llm.task._finish_task_tool import FINISH_TASK_DEFAULT_WRAPPER_KEY
 from ...agents.llm.task._finish_task_tool import FINISH_TASK_ERROR_RESULT
 from ...agents.llm.task._finish_task_tool import FINISH_TASK_SUCCESS_RESULT
 from ...agents.llm.task._finish_task_tool import FINISH_TASK_TOOL_NAME
@@ -70,7 +70,11 @@ from ...utils._agent_mode import AgentMode
 from ...utils._agent_mode import TaskAgentMode
 from ...utils._function_call_names import CLIENT_FUNCTION_CALL_NAMES
 from ...utils._function_call_names import REQUEST_EUC_FUNCTION_CALL_NAME
+from ...utils._schema_utils import annotation_expects_str
+from ...utils.content_utils import extract_text_from_content
 from ...utils.context_utils import Aclosing
+from ..converters._file_uri_policy import DisallowedAction
+from ..converters._file_uri_policy import FileUriPolicy
 from ..converters.event_converter import convert_a2a_message_to_event
 from ..converters.event_converter import convert_a2a_task_to_event
 from ..converters.event_converter import convert_event_to_a2a_message
@@ -78,6 +82,7 @@ from ..converters.part_converter import A2APartToGenAIPartConverter
 from ..converters.part_converter import convert_a2a_part_to_genai_part
 from ..converters.part_converter import convert_genai_part_to_a2a_part
 from ..converters.part_converter import GenAIPartToA2APartConverter
+from ..converters.part_converter import make_a2a_part_converter
 from ..converters.to_adk_event import _artifact_event_id
 from ..converters.to_adk_event import _create_mock_function_call_for_required_user_input
 from ..converters.to_adk_event import _TASK_RESPONSE_BOUNDARY_STATES
@@ -85,6 +90,7 @@ from ..converters.to_adk_event import _warn_if_peer_metadata_has_state_delta
 from ..converters.to_adk_event import MOCK_FUNCTION_CALL_FOR_REQUIRED_USER_AUTH
 from ..converters.to_adk_event import MOCK_FUNCTION_CALL_FOR_REQUIRED_USER_INPUT
 from ..converters.utils import _is_failed_status
+from ..converters.utils import A2A_CLIENT_ERROR_CODE
 from ..converters.utils import A2A_TASK_FAILED_ERROR_CODE
 from ..converters.utils import A2A_TASK_FAILED_ERROR_MESSAGE
 from ..logs.log_utils import build_a2a_request_log
@@ -179,7 +185,7 @@ _CARD_DESCRIPTION_TRUNCATION_SUFFIX = "... [truncated]"
 
 
 def _mark_a2a_task_failed_event(
-    event: Optional[Event],
+    event: Event | None,
     *,
     author: str,
     invocation_context: InvocationContext,
@@ -191,7 +197,10 @@ def _mark_a2a_task_failed_event(
         invocation_id=invocation_context.invocation_id,
         branch=invocation_context.branch,
     )
-  if not event.error_code:
+  if not event.error_code or event.error_code == A2A_CLIENT_ERROR_CODE:
+    # A2A_CLIENT_ERROR describes a failure on the caller's own client hop, so a
+    # relayed one from a remote agent's nested hop is a remote task failure to
+    # this caller.
     event.error_code = A2A_TASK_FAILED_ERROR_CODE
   if not event.error_message:
     text = "".join(
@@ -215,7 +224,7 @@ def _payload_is_auth_config(payload: Any) -> bool:
 
 def _is_credential_function_response(
     function_response: genai_types.FunctionResponse,
-    matched_call_names: Optional[set[str]] = None,
+    matched_call_names: set[str] | None = None,
 ) -> bool:
   """Whether a function_response carries credential material (fail closed)."""
   if matched_call_names and not matched_call_names.isdisjoint(
@@ -295,7 +304,7 @@ def _without_credential_parts(event: Event) -> Event:
 
 
 def _adopted_card_description(
-    description: str, agent_card_source: Optional[str]
+    description: str, agent_card_source: str | None
 ) -> str:
   """Returns the description to adopt from a resolved agent card.
 
@@ -316,8 +325,8 @@ def _adopted_card_description(
 
 
 def _render_user_function_response(
-    response: Optional[dict[str, Any]],
-) -> Optional[str]:
+    response: dict[str, Any] | None,
+) -> str | None:
   """Renders a human-input response payload as text, or None if empty."""
   # ADK's mock path wraps the answer as {"result": <text>}; workflow producers
   # send the resolved parameters directly (e.g. {"company_name": "Okta"}).
@@ -335,7 +344,7 @@ def _render_user_function_response(
 
 def _sanitize_user_function_response_event(
     event: Event,
-    trusted_call_names_by_id: dict[Optional[str], set[str]],
+    trusted_call_names_by_id: dict[str | None, set[str]],
     id_less_call_is_ambiguous: bool,
     human_input_call_names: frozenset[str],
 ) -> Event:
@@ -398,7 +407,7 @@ def _sanitize_user_function_response_event(
   return new_event
 
 
-def _is_loopback_host(hostname: Optional[str]) -> bool:
+def _is_loopback_host(hostname: str | None) -> bool:
   """Returns whether a hostname names the local machine.
 
   Covers ``localhost`` and the reserved ``*.localhost`` names as well as any
@@ -416,7 +425,7 @@ def _is_loopback_host(hostname: Optional[str]) -> bool:
     return False
 
 
-def _url_origin(url: str) -> tuple[str, str, Optional[int]]:
+def _url_origin(url: str) -> tuple[str, str, int | None]:
   """Returns the ``(scheme, host, port)`` origin triple for a URL.
 
   Raises:
@@ -431,7 +440,7 @@ def _url_origin(url: str) -> tuple[str, str, Optional[int]]:
   )
 
 
-def _card_target_origin(url: str) -> tuple[str, str, Optional[int]]:
+def _card_target_origin(url: str) -> tuple[str, str, int | None]:
   """Returns the origin of url, with a Google API's mTLS host as its plain host.
 
   Requests to a ``*.googleapis.com`` host may be routed to its mTLS host, so
@@ -458,7 +467,7 @@ class A2AClientError(Exception):
   pass
 
 
-def _text_from_content(content: Optional[genai_types.Content]) -> Optional[str]:
+def _text_from_content(content: genai_types.Content | None) -> str | None:
   """Joins the text parts of a content, or None when there is no text."""
   if content is None or not content.parts:
     return None
@@ -471,7 +480,7 @@ def _create_finish_task_event(
     agent_name: str,
     *,
     output: Any = None,
-    error_message: Optional[str] = None,
+    error_message: str | None = None,
     is_error: bool = False,
 ) -> Event:
   """Creates a finish_task Event."""
@@ -536,6 +545,45 @@ def _create_task_failure_events(
   return error_event, finish_event
 
 
+def _create_client_error_event(
+    *,
+    ctx: InvocationContext,
+    agent_name: str,
+    error_message: str,
+    a2a_request: A2AMessage | None = None,
+    extra_metadata: Mapping[str, Any] | None = None,
+) -> Event:
+  """Creates an error Event for a client-side A2A exchange failure.
+
+  Used when the failure occurs on the caller side (card or credential
+  resolution, transport/HTTP error, truncated stream, or response parsing).
+  Remote task failures use ``A2A_TASK_FAILED_ERROR_CODE`` instead.
+
+  Args:
+    ctx: Active invocation context supplying ``invocation_id`` and ``branch``.
+    agent_name: Author name for the emitted event.
+    error_message: Human-readable description of the failure.
+    a2a_request: Outbound A2A request, serialized into ``a2a:request`` if set.
+    extra_metadata: Additional metadata keys (for example ``a2a:status_code``).
+
+  Returns:
+    A content-less error ``Event`` carrying ``A2A_CLIENT_ERROR_CODE`` and
+    ``a2a:error`` metadata.
+  """
+  metadata: dict[str, Any] = dict(extra_metadata) if extra_metadata else {}
+  metadata[A2A_METADATA_PREFIX + "error"] = error_message
+  if a2a_request is not None:
+    metadata[A2A_METADATA_PREFIX + "request"] = _compat.a2a_to_dict(a2a_request)
+  return Event(
+      author=agent_name,
+      invocation_id=ctx.invocation_id,
+      branch=ctx.branch,
+      error_code=A2A_CLIENT_ERROR_CODE,
+      error_message=error_message,
+      custom_metadata=metadata,
+  )
+
+
 def _add_mock_function_call(event: Event, state: TaskState) -> None:
   """Generates a mock function call for input-required events if applicable."""
   if event.content is None:
@@ -554,9 +602,9 @@ def _add_mock_function_call(event: Event, state: TaskState) -> None:
 
 def _find_finish_task_args_from_history(
     session: Session,
-    isolation_scope: Optional[str] = None,
-    completed_fr_event: Optional[Event] = None,
-) -> Optional[dict[str, Any]]:
+    isolation_scope: str | None = None,
+    completed_fr_event: Event | None = None,
+) -> dict[str, Any] | None:
   """Search session events for the latest finish_task FC and return args."""
   matching_fc_id = None
   if completed_fr_event:
@@ -565,7 +613,7 @@ def _find_finish_task_args_from_history(
         matching_fc_id = fr.id
         break
 
-  def _args_from(event: Event) -> Optional[dict[str, Any]]:
+  def _args_from(event: Event) -> dict[str, Any] | None:
     for fc in reversed(event.get_function_calls()):
       if fc.name != FINISH_TASK_TOOL_NAME:
         continue
@@ -639,7 +687,7 @@ def _add_request_headers(
   client_call_context.state = state
 
 
-def _remote_identity(agent_card: Union[AgentCard, str]) -> str:
+def _remote_identity(agent_card: AgentCard | str) -> str:
   """Returns the remote a credential is meant for: a URL, a path or a name."""
   if isinstance(agent_card, str):
     return agent_card.strip()
@@ -648,7 +696,7 @@ def _remote_identity(agent_card: Union[AgentCard, str]) -> str:
   return _compat.agent_card_url(agent_card) or agent_card.name or ""
 
 
-def _namespaced_session_context_id(session: Optional[Session]) -> Optional[str]:
+def _namespaced_session_context_id(session: Session | None) -> str | None:
   """Derives a remote context ID that namespaces the session by app/user.
 
   ``session.id`` alone is not globally unique: two distinct local users (or
@@ -672,7 +720,7 @@ def _namespaced_session_context_id(session: Optional[Session]) -> Optional[str]:
 
 
 def _names_its_own_credential_key(
-    auth_scheme: AuthScheme, auth_credential: Optional[AuthCredential]
+    auth_scheme: AuthScheme, auth_credential: AuthCredential | None
 ) -> bool:
   """Whether the scheme or credential carries a caller-set credential key."""
   for obj in (auth_credential, auth_scheme):
@@ -705,7 +753,7 @@ def _build_auth_interceptors(
       ctx: InvocationContext,
       a2a_request: A2AMessage,
       parameters: ParametersConfig,
-  ) -> tuple[Union[A2AMessage, Event], ParametersConfig]:
+  ) -> tuple[A2AMessage | Event, ParametersConfig]:
     headers = _headers(ctx)
     if headers:
       _add_request_headers(parameters, headers)
@@ -747,40 +795,51 @@ class RemoteA2aAgent(BaseAgent):
   task-mode agents, or must be manually implemented on custom A2A servers
   by returning a FunctionResponse named ``finish_task`` with a response
   containing a ``result`` key matching ``"Task completed."`` for success, or
-  ``"Task failed."`` for failure). Additionally, the client's ``output_schema``
-  must be set to mirror the remote agent's output schema to ensure correct
-  output unwrapping. When the remote task fails, is canceled, or cannot be
-  reached, the parent's delegating call receives ``{"error": message}`` and
-  control returns to the parent. ``None`` (default) leaves the agent as a
-  plain ``transfer_to_agent`` target.
+  ``"Task failed."`` for failure). If the matching ``finish_task`` call is
+  never sent, a successful response's output is the non-thought text of the
+  same message: as is for a ``str`` ``output_schema``, as
+  ``{"result": text}`` when ``output_schema`` is unset. Any other
+  ``output_schema`` needs the ``finish_task`` call with its arguments. A
+  ``"Task failed."`` response without the call completes with ``{}``, which
+  fails output validation unless ``output_schema`` is unset or accepts
+  ``{}``. By default, text sent in a ``submitted`` or ``working`` status
+  update is marked as thought, so send it in a message or a ``completed``
+  status update.
+  Additionally, the client's ``output_schema`` must be set to mirror the
+  remote agent's output schema to ensure correct output unwrapping. When the
+  remote task fails, is canceled, or cannot be reached, the parent's
+  delegating call receives ``{"error": message}`` and control returns to the
+  parent. ``None`` (default) leaves the agent as a plain ``transfer_to_agent``
+  target.
   """
 
   def __init__(
       self,
       name: str,
-      agent_card: Union[AgentCard, str],
+      agent_card: AgentCard | str,
       *,
       description: str = "",
-      httpx_client: Optional[httpx.AsyncClient] = None,
+      httpx_client: httpx.AsyncClient | None = None,
       timeout: float = DEFAULT_TIMEOUT,
       genai_part_converter: GenAIPartToA2APartConverter = convert_genai_part_to_a2a_part,
       a2a_part_converter: A2APartToGenAIPartConverter = convert_a2a_part_to_genai_part,
-      a2a_client_factory: Optional[A2AClientFactory] = None,
-      a2a_request_meta_provider: Optional[
-          Callable[[InvocationContext, A2AMessage], dict[str, Any]]
-      ] = None,
+      a2a_client_factory: A2AClientFactory | None = None,
+      a2a_request_meta_provider: (
+          Callable[[InvocationContext, A2AMessage], dict[str, Any]] | None
+      ) = None,
       full_history_when_stateless: bool = False,
-      context_builder: Optional[
+      context_builder: (
           Callable[
               [InvocationContext, str, GenAIPartToA2APartConverter],
-              tuple[list[A2APart], Optional[str]],
+              tuple[list[A2APart], str | None],
           ]
-      ] = None,
-      config: Optional[A2aRemoteAgentConfig] = None,
+          | None
+      ) = None,
+      config: A2aRemoteAgentConfig | None = None,
       use_legacy: bool = True,
-      auth_scheme: Optional[AuthScheme] = None,
-      auth_credential: Optional[AuthCredential] = None,
-      credential_key: Optional[str] = None,
+      auth_scheme: AuthScheme | None = None,
+      auth_credential: AuthCredential | None = None,
+      credential_key: str | None = None,
       **kwargs: Any,
   ) -> None:
     """Initialize RemoteA2aAgent.
@@ -826,9 +885,9 @@ class RemoteA2aAgent(BaseAgent):
     if agent_card is None:
       raise ValueError("agent_card cannot be None")
 
-    self._agent_card: Optional[AgentCard] = None
-    self._agent_card_source: Optional[str] = None
-    self._a2a_client: Optional[A2AClient] = None
+    self._agent_card: AgentCard | None = None
+    self._agent_card_source: str | None = None
+    self._a2a_client: A2AClient | None = None
     # This is stored to support backward compatible usage of class.
     # In future, the client is expected to be present in the factory.
     self._httpx_client = httpx_client
@@ -839,11 +898,25 @@ class RemoteA2aAgent(BaseAgent):
     self._is_resolved = False
     self._genai_part_converter = genai_part_converter
     self._a2a_part_converter = a2a_part_converter
-    self._a2a_client_factory: Optional[A2AClientFactory] = a2a_client_factory
+    self._a2a_client_factory: A2AClientFactory | None = a2a_client_factory
     self._a2a_request_meta_provider = a2a_request_meta_provider
     self._full_history_when_stateless_param = full_history_when_stateless
     self._context_builder = context_builder
     self._config = config or A2aRemoteAgentConfig()
+    policy = getattr(self._config, "file_uri_policy", None)
+    if (
+        isinstance(policy, FileUriPolicy)
+        and self._a2a_part_converter is not convert_a2a_part_to_genai_part
+    ):
+      raise ValueError(
+          "Set file_uri_policy or a2a_part_converter, not both; a custom"
+          " converter can delegate to make_a2a_part_converter(policy)."
+      )
+    self._policy_part_converter: A2APartToGenAIPartConverter | None = (
+        make_a2a_part_converter(policy)
+        if isinstance(policy, FileUriPolicy)
+        else None
+    )
 
     if not use_legacy:
       if self._config.request_interceptors is None:
@@ -872,7 +945,7 @@ class RemoteA2aAgent(BaseAgent):
       )
 
     # Set up after the card is validated: the derived credential key reads it.
-    self._auth_config: Optional[AuthConfig] = None
+    self._auth_config: AuthConfig | None = None
     if auth_scheme:
       self._auth_config = AuthConfig(
           auth_scheme=auth_scheme,
@@ -923,7 +996,7 @@ class RemoteA2aAgent(BaseAgent):
 
   async def _resolve_auth_credential(
       self, ctx: InvocationContext
-  ) -> Optional[Event]:
+  ) -> Event | None:
     """Caches the credential for this invocation in ``ctx.credential_by_key``.
 
     Args:
@@ -1025,7 +1098,7 @@ class RemoteA2aAgent(BaseAgent):
     return self._httpx_client
 
   async def _resolve_agent_card_from_url(
-      self, url: str, ctx: Optional[InvocationContext] = None
+      self, url: str, ctx: InvocationContext | None = None
   ) -> AgentCard:
     """Resolve agent card from URL."""
     try:
@@ -1080,7 +1153,7 @@ class RemoteA2aAgent(BaseAgent):
       ) from e
 
   async def _resolve_agent_card(
-      self, ctx: Optional[InvocationContext] = None
+      self, ctx: InvocationContext | None = None
   ) -> AgentCard:
     """Resolve agent card from source."""
     if ctx is not None:
@@ -1252,7 +1325,7 @@ class RemoteA2aAgent(BaseAgent):
         )
 
   async def _ensure_resolved(
-      self, ctx: Optional[InvocationContext] = None
+      self, ctx: InvocationContext | None = None
   ) -> A2AClient:
     """Resolves the agent card and returns the A2A client for this invocation."""
     # Per the A2A spec, the authenticated (extended) agent card is scoped to a
@@ -1345,7 +1418,7 @@ class RemoteA2aAgent(BaseAgent):
 
   def _create_a2a_request_for_user_function_response(
       self, ctx: InvocationContext
-  ) -> Optional[A2AMessage]:
+  ) -> A2AMessage | None:
     """Create A2A request for user function response if applicable.
 
     Args:
@@ -1371,7 +1444,7 @@ class RemoteA2aAgent(BaseAgent):
 
     # Map every pending call to its id by the trusted function CALL name so
     # credential matching does not depend on the human-input set.
-    trusted_call_names_by_id: dict[Optional[str], set[str]] = {}
+    trusted_call_names_by_id: dict[str | None, set[str]] = {}
     id_less_call_is_ambiguous = False
     for fc in function_call_event.get_function_calls():
       if fc.name is None:
@@ -1429,7 +1502,7 @@ class RemoteA2aAgent(BaseAgent):
 
   def _construct_message_parts_from_session(
       self, ctx: InvocationContext
-  ) -> tuple[list[A2APart], Optional[str]]:
+  ) -> tuple[list[A2APart], str | None]:
     """Construct A2A message parts from session events.
 
     Args:
@@ -1546,7 +1619,7 @@ class RemoteA2aAgent(BaseAgent):
       # function_response as text with their payloads inlined, so scrubbing
       # after it would be too late.
       scrubbed_event = _without_credential_parts(event)
-      processed_event: Optional[Event] = scrubbed_event
+      processed_event: Event | None = scrubbed_event
       if _is_other_agent_reply(self.name, scrubbed_event):
         processed_event = _present_other_agent_message(scrubbed_event)
 
@@ -1593,7 +1666,9 @@ class RemoteA2aAgent(BaseAgent):
           else:
             converted_parts = []
 
-        if processed_event.author == "user":
+        # Relayed agent events are rewritten to `author="user"` above, so read
+        # the author as recorded.
+        if event.author == "user":
           for a2a_part in converted_parts:
             meta = _compat.part_metadata(a2a_part) or {}
             meta["is_user_input"] = True
@@ -1608,7 +1683,7 @@ class RemoteA2aAgent(BaseAgent):
 
   def _build_message_parts_for_request(
       self, ctx: InvocationContext
-  ) -> tuple[list[A2APart], Optional[str]]:
+  ) -> tuple[list[A2APart], str | None]:
     """Build A2A message parts for the outgoing remote request.
 
     Uses ``context_builder`` when provided; otherwise falls back to
@@ -1619,8 +1694,8 @@ class RemoteA2aAgent(BaseAgent):
     return self._construct_message_parts_from_session(ctx)
 
   def _get_resumable_task_id(
-      self, ctx: InvocationContext, context_id: Optional[str]
-  ) -> Optional[str]:
+      self, ctx: InvocationContext, context_id: str | None
+  ) -> str | None:
     """Returns the latest paused task in the outgoing message's context."""
     if not context_id or not self._has_default_response_persistence():
       return None
@@ -1680,16 +1755,29 @@ class RemoteA2aAgent(BaseAgent):
           is not A2aRemoteAgentConfig.model_fields[name].default
       ):
         return False
+    policy = getattr(self._config, "file_uri_policy", None)
+    if (
+        isinstance(policy, FileUriPolicy)
+        and policy.on_disallowed is not DisallowedAction.PLACEHOLDER
+    ):
+      return False
     return not any(
         interceptor.after_request is not None
         for interceptor in self._config.request_interceptors or []
     )
 
+  def _resolve_a2a_part_converter(
+      self, fallback: A2APartToGenAIPartConverter
+  ) -> A2APartToGenAIPartConverter:
+    if self._policy_part_converter is not None:
+      return self._policy_part_converter
+    return fallback
+
   async def _handle_a2a_response(
       self,
       a2a_response: _compat.A2AClientEvent | A2AMessage,
       ctx: InvocationContext,
-  ) -> Optional[Event]:
+  ) -> Event | None:
     """Handle A2A response and convert to Event.
 
     Args:
@@ -1700,6 +1788,7 @@ class RemoteA2aAgent(BaseAgent):
       Event object representing the response, or None if no event should be
       emitted.
     """
+    part_converter = self._resolve_a2a_part_converter(self._a2a_part_converter)
     try:
       if isinstance(a2a_response, tuple):
         task, update = a2a_response
@@ -1715,7 +1804,7 @@ class RemoteA2aAgent(BaseAgent):
           # response for a non-streaming task, which is the full task state.
           # We process this to get the initial message.
           event = convert_a2a_task_to_event(
-              task, self.name, ctx, self._a2a_part_converter
+              task, self.name, ctx, part_converter
           )
           if not event:
             if _is_failed_status(getattr(task, "status", None)):
@@ -1767,7 +1856,7 @@ class RemoteA2aAgent(BaseAgent):
                     _status_message,
                     self.name,
                     ctx,
-                    self._a2a_part_converter,
+                    part_converter,
                 )
                 if _status_message
                 else None
@@ -1779,7 +1868,7 @@ class RemoteA2aAgent(BaseAgent):
           elif _status_message:
             # This is a streaming task status update with a message.
             event = convert_a2a_message_to_event(
-                _status_message, self.name, ctx, self._a2a_part_converter
+                _status_message, self.name, ctx, part_converter
             )
             if not event:
               return None
@@ -1821,7 +1910,7 @@ class RemoteA2aAgent(BaseAgent):
               ),
               self.name,
               ctx,
-              self._a2a_part_converter,
+              part_converter,
           )
           if not event:
             return None
@@ -1848,7 +1937,7 @@ class RemoteA2aAgent(BaseAgent):
       elif isinstance(a2a_response, A2AMessage):
         _warn_if_peer_metadata_has_state_delta(a2a_response)
         event = convert_a2a_message_to_event(
-            a2a_response, self.name, ctx, self._a2a_part_converter
+            a2a_response, self.name, ctx, part_converter
         )
         if not event:
           return None
@@ -1859,11 +1948,10 @@ class RemoteA2aAgent(BaseAgent):
               a2a_response.context_id
           )
       else:
-        event = Event(
-            author=self.name,
+        event = _create_client_error_event(
+            ctx=ctx,
+            agent_name=self.name,
             error_message="Unknown A2A response type",
-            invocation_id=ctx.invocation_id,
-            branch=ctx.branch,
         )
       # Filter out thought parts from user-facing response content.
       # Intermediate (submitted/working) events have all parts marked as
@@ -1876,18 +1964,17 @@ class RemoteA2aAgent(BaseAgent):
       return event
     except A2AClientError as e:
       logger.error("Failed to handle A2A response: %s", e)
-      return Event(
-          author=self.name,
+      return _create_client_error_event(
+          ctx=ctx,
+          agent_name=self.name,
           error_message=f"Failed to process A2A response: {e}",
-          invocation_id=ctx.invocation_id,
-          branch=ctx.branch,
       )
 
   async def _handle_a2a_response_v2(
       self,
       a2a_response: _compat.A2AClientEvent | A2AMessage,
       ctx: InvocationContext,
-  ) -> Optional[Event]:
+  ) -> Event | None:
     """Handle A2A response and convert to Event.
 
     Args:
@@ -1898,6 +1985,9 @@ class RemoteA2aAgent(BaseAgent):
       Event object representing the response, or None if no event should be
       emitted.
     """
+    part_converter = self._resolve_a2a_part_converter(
+        self._config.a2a_part_converter
+    )
     try:
       if isinstance(a2a_response, tuple):
         task, update = a2a_response
@@ -1906,7 +1996,7 @@ class RemoteA2aAgent(BaseAgent):
           # This is the initial response for a streaming task or the complete
           # response for a non-streaming task.
           event = self._config.a2a_task_converter(
-              task, self.name, ctx, self._config.a2a_part_converter
+              task, self.name, ctx, part_converter
           )
           if not event:
             if _is_failed_status(getattr(task, "status", None)):
@@ -1922,7 +2012,7 @@ class RemoteA2aAgent(BaseAgent):
         elif isinstance(update, A2ATaskStatusUpdateEvent):
           # This is a streaming task status update.
           event = self._config.a2a_status_update_converter(
-              update, self.name, ctx, self._config.a2a_part_converter
+              update, self.name, ctx, part_converter
           )
           if _is_failed_status(getattr(update, "status", None)) or (
               _is_failed_status(getattr(task, "status", None))
@@ -1933,7 +2023,7 @@ class RemoteA2aAgent(BaseAgent):
         elif isinstance(update, A2ATaskArtifactUpdateEvent):
           # This is a streaming task artifact update.
           event = self._config.a2a_artifact_update_converter(
-              update, self.name, ctx, self._config.a2a_part_converter
+              update, self.name, ctx, part_converter
           )
         if not event:
           return None
@@ -1947,7 +2037,7 @@ class RemoteA2aAgent(BaseAgent):
       # Otherwise, it's a regular A2AMessage.
       elif isinstance(a2a_response, A2AMessage):
         event = self._config.a2a_message_converter(
-            a2a_response, self.name, ctx, self._config.a2a_part_converter
+            a2a_response, self.name, ctx, part_converter
         )
         if not event:
           return None
@@ -1958,20 +2048,18 @@ class RemoteA2aAgent(BaseAgent):
               a2a_response.context_id
           )
       else:
-        event = Event(
-            author=self.name,
+        event = _create_client_error_event(
+            ctx=ctx,
+            agent_name=self.name,
             error_message="Unknown A2A response type",
-            invocation_id=ctx.invocation_id,
-            branch=ctx.branch,
         )
       return event
     except A2AClientError as e:
       logger.error("Failed to handle A2A response: %s", e)
-      return Event(
-          author=self.name,
+      return _create_client_error_event(
+          ctx=ctx,
+          agent_name=self.name,
           error_message=f"Failed to process A2A response: {e}",
-          invocation_id=ctx.invocation_id,
-          branch=ctx.branch,
       )
 
   async def _run_async_impl(
@@ -1981,7 +2069,7 @@ class RemoteA2aAgent(BaseAgent):
     # Tracks whether task control should be released back to the parent
     # coordinator and any error output to emit on early termination.
     should_release_task_control = False
-    task_error_message: Optional[str] = None
+    task_error_message: str | None = None
     a2a_request = None
 
     try:
@@ -1991,11 +2079,8 @@ class RemoteA2aAgent(BaseAgent):
         except Exception as e:  # pylint: disable=broad-except
           task_error_message = f"Failed to authenticate remote A2A agent: {e}"
           should_release_task_control = True
-          yield Event(
-              author=self.name,
-              error_message=task_error_message,
-              invocation_id=ctx.invocation_id,
-              branch=ctx.branch,
+          yield _create_client_error_event(
+              ctx=ctx, agent_name=self.name, error_message=task_error_message
           )
           return
         if auth_request_event:
@@ -2009,11 +2094,8 @@ class RemoteA2aAgent(BaseAgent):
       except Exception as e:
         task_error_message = f"Failed to initialize remote A2A agent: {e}"
         should_release_task_control = True
-        yield Event(
-            author=self.name,
-            error_message=task_error_message,
-            invocation_id=ctx.invocation_id,
-            branch=ctx.branch,
+        yield _create_client_error_event(
+            ctx=ctx, agent_name=self.name, error_message=task_error_message
         )
         return
 
@@ -2146,17 +2228,28 @@ class RemoteA2aAgent(BaseAgent):
                 else:
                   event.output = args
               else:
-                # A custom A2A server may signal completion with the response
-                # alone and never send the matching call, so there is nothing
-                # to read an output from. The task still finished: leaving the
-                # output unset would read as "still running" and strand the
-                # delegation, so the parent never gets its turn back.
-                event.output = {}
-                logger.warning(
-                    "Could not find finish_task arguments for isolation scope"
-                    " '%s'. Completing the task with an empty output.",
-                    ctx.isolation_scope,
-                )
+                # Without the call, use the text unless the task failed.
+                text_out = ""
+                if any(
+                    fr.name == FINISH_TASK_TOOL_NAME
+                    and (fr.response or {}).get("result")
+                    == FINISH_TASK_SUCCESS_RESULT
+                    for fr in event.get_function_responses()
+                ):
+                  text_out = extract_text_from_content(event.content)
+                if text_out and self.output_schema is None:
+                  event.output = {FINISH_TASK_DEFAULT_WRAPPER_KEY: text_out}
+                elif text_out and annotation_expects_str(self.output_schema):
+                  event.output = text_out
+                else:
+                  # An unset output would strand the delegation.
+                  event.output = {}
+                  logger.warning(
+                      "Could not find finish_task arguments for isolation"
+                      " scope '%s'. Completing the task with an empty"
+                      " output.",
+                      ctx.isolation_scope,
+                  )
               # Yield the semantic output event so the parent runner can capture
               # the final task output and record the tool response in history.
               yield event
@@ -2210,19 +2303,11 @@ class RemoteA2aAgent(BaseAgent):
           )
           logger.error(task_error_message)
           should_release_task_control = True
-          yield Event(
-              author=self.name,
+          yield _create_client_error_event(
+              ctx=ctx,
+              agent_name=self.name,
               error_message=task_error_message,
-              invocation_id=ctx.invocation_id,
-              branch=ctx.branch,
-              custom_metadata=(
-                  {
-                      A2A_METADATA_PREFIX
-                      + "request": _compat.a2a_to_dict(a2a_request),
-                  }
-                  if a2a_request
-                  else None
-              ),
+              a2a_request=a2a_request,
           )
 
       except _compat.A2A_HTTP_ERRORS as e:
@@ -2231,20 +2316,14 @@ class RemoteA2aAgent(BaseAgent):
         should_release_task_control = True
         logger.error(error_message)
         status_code: object = getattr(e, "status_code", None)
-        custom_metadata: dict[str, Any] = {
-            A2A_METADATA_PREFIX + "error": error_message,
-            A2A_METADATA_PREFIX + "status_code": str(status_code),
-        }
-        if a2a_request:
-          custom_metadata[A2A_METADATA_PREFIX + "request"] = (
-              _compat.a2a_to_dict(a2a_request)
-          )
-        yield Event(
-            author=self.name,
+        yield _create_client_error_event(
+            ctx=ctx,
+            agent_name=self.name,
             error_message=error_message,
-            invocation_id=ctx.invocation_id,
-            branch=ctx.branch,
-            custom_metadata=custom_metadata,
+            a2a_request=a2a_request,
+            extra_metadata={
+                A2A_METADATA_PREFIX + "status_code": str(status_code)
+            },
         )
 
       except Exception as e:
@@ -2252,19 +2331,11 @@ class RemoteA2aAgent(BaseAgent):
         task_error_message = error_message
         should_release_task_control = True
         logger.error(error_message)
-        custom_metadata = {
-            A2A_METADATA_PREFIX + "error": error_message,
-        }
-        if a2a_request:
-          custom_metadata[A2A_METADATA_PREFIX + "request"] = (
-              _compat.a2a_to_dict(a2a_request)
-          )
-        yield Event(
-            author=self.name,
+        yield _create_client_error_event(
+            ctx=ctx,
+            agent_name=self.name,
             error_message=error_message,
-            invocation_id=ctx.invocation_id,
-            branch=ctx.branch,
-            custom_metadata=custom_metadata,
+            a2a_request=a2a_request,
         )
 
     finally:
@@ -2292,10 +2363,21 @@ class RemoteA2aAgent(BaseAgent):
   # Task states that represent in-progress or input-awaiting work.
   # Events stamped with one of these states carry intermediate or
   # waiting-for-input content, never the final answer, so they must
-  # not be promoted to the workflow node's output.
-  _NON_FINAL_TASK_STATES = frozenset(
-      {"submitted", "working", "input-required", "auth-required", "unknown"}
-  )
+  # not be promoted to the workflow node's output. A2A 0.3 serializes the
+  # state with hyphenated names, A2A 1.x with the proto enum names.
+  _NON_FINAL_TASK_STATES = frozenset({
+      "submitted",
+      "working",
+      "input-required",
+      "auth-required",
+      "unknown",
+      "TASK_STATE_SUBMITTED",
+      "TASK_STATE_WORKING",
+      "TASK_STATE_INPUT_REQUIRED",
+      "TASK_STATE_AUTH_REQUIRED",
+      "TASK_STATE_UNSPECIFIED",
+  })
+  _FAILED_TASK_STATES = frozenset({"failed", "TASK_STATE_FAILED"})
 
   async def _run_impl(
       self,
@@ -2347,6 +2429,8 @@ class RemoteA2aAgent(BaseAgent):
     Returns True iff this call assigned ``event.output``. Skips:
 
     * partial events and events whose ``event.output`` is already set;
+    * error events from a failed A2A task. An error code on a completed
+      task (e.g. a ``MAX_TOKENS`` finish reason) still yields the answer;
     * events that do not belong to this node. ``BaseAgent._run_impl``
       stamps ``event.node_info.path`` with this node's path only for the
       agent's own events, so matching on the path uniquely identifies the
@@ -2373,23 +2457,21 @@ class RemoteA2aAgent(BaseAgent):
     )
     if isinstance(response_meta, dict):
       status = response_meta.get("status")
-      if (
-          isinstance(status, dict)
-          and status.get("state") in self._NON_FINAL_TASK_STATES
-      ):
+      # A2A 1.x MessageToDict omits the default TASK_STATE_UNSPECIFIED.
+      state = (
+          status.get("state", "TASK_STATE_UNSPECIFIED")
+          if isinstance(status, dict)
+          else None
+      )
+      if state in self._NON_FINAL_TASK_STATES:
+        return False
+      if event.error_code is not None and state in self._FAILED_TASK_STATES:
         return False
 
-    text_chunks = [
-        part.text
-        for part in event.content.parts
-        if part.text
-        and not part.thought
-        and not part.function_call
-        and not part.function_response
-    ]
-    if not text_chunks:
+    text = extract_text_from_content(event.content)
+    if not text:
       return False
-    event.output = "".join(text_chunks)
+    event.output = text
     event.node_info.message_as_output = True
     return True
 

@@ -23,6 +23,7 @@ from unittest.mock import AsyncMock
 from unittest.mock import MagicMock
 from unittest.mock import patch
 
+from google.adk.agents.invocation_context import InvocationContext
 from google.adk.agents.llm_agent import Agent
 from google.adk.agents.run_config import RunConfig
 from google.adk.code_executors.base_code_executor import BaseCodeExecutor
@@ -35,6 +36,7 @@ from google.adk.code_executors.unsafe_local_code_executor import UnsafeLocalCode
 from google.adk.flows.llm_flows.extensions._code_execution import _DATA_FILE_HELPER_LIB
 from google.adk.flows.llm_flows.extensions._code_execution import _extract_and_replace_inline_files
 from google.adk.flows.llm_flows.extensions._code_execution import _get_data_file_preprocessing_code
+from google.adk.flows.llm_flows.extensions._code_execution import _get_or_set_execution_id
 from google.adk.flows.llm_flows.extensions._code_execution import _NON_BUILTIN_EXECUTOR_INSTRUCTION
 from google.adk.flows.llm_flows.extensions._code_execution import get_content_as_bytes
 from google.adk.flows.llm_flows.extensions._code_execution import request_processor
@@ -43,6 +45,8 @@ from google.adk.flows.llm_flows.extensions._planning import response_processor a
 from google.adk.models.llm_request import LlmRequest
 from google.adk.models.llm_response import LlmResponse
 from google.adk.planners.plan_re_act_planner import PlanReActPlanner
+from google.adk.sessions._session_util import derive_scoped_session_id
+from google.adk.sessions.session import Session
 from google.genai import types
 import pytest
 
@@ -160,6 +164,71 @@ async def test_builtin_code_executor_image_artifact_creation(mock_datetime):
       == f'Saved as artifact: {expected_filename2}. '
   )
   assert not llm_response.content.parts[2].inline_data
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    'display_name, saved_names',
+    [
+        (
+            None,
+            [
+                '20250101_120000.png',
+                '20250101_120000_1.png',
+                '20250101_120000_2.png',
+            ],
+        ),
+        ('chart.png', ['chart.png', 'chart_1.png', 'chart_2.png']),
+    ],
+)
+@patch('google.adk.flows.llm_flows.extensions._code_execution.datetime')
+async def test_builtin_code_executor_saves_each_image_of_a_response(
+    mock_datetime, display_name, saved_names
+):
+  """Images of one response that would share a name stay separate artifacts."""
+  mock_datetime.datetime.fromtimestamp.return_value.astimezone.return_value = (
+      datetime.datetime(2025, 1, 1, 12, 0, 0)
+  )
+  agent = Agent(name='test_agent', code_executor=BuiltInCodeExecutor())
+  invocation_context = await testing_utils.create_invocation_context(
+      agent=agent, user_content='plot three charts'
+  )
+  images = [b'chart one', b'chart two', b'chart three']
+  llm_response = LlmResponse(
+      content=types.Content(
+          parts=[
+              types.Part(
+                  inline_data=types.Blob(
+                      mime_type='image/png',
+                      data=data,
+                      display_name=display_name,
+                  )
+              )
+              for data in images
+          ]
+      )
+  )
+
+  events = [
+      event
+      async for event in response_processor.run_async(
+          invocation_context, llm_response
+      )
+  ]
+
+  assert len(events) == 1
+  assert events[0].actions.artifact_delta == {name: 0 for name in saved_names}
+  assert [part.text for part in llm_response.content.parts] == [
+      f'Saved as artifact: {name}. ' for name in saved_names
+  ]
+  for name, data in zip(saved_names, images):
+    artifact = await invocation_context.artifact_service.load_artifact(
+        app_name=invocation_context.app_name,
+        user_id=invocation_context.user_id,
+        session_id=invocation_context.session.id,
+        filename=name,
+    )
+    assert artifact.inline_data.data == data
 
 
 @pytest.mark.asyncio
@@ -551,6 +620,49 @@ async def test_signed_thought_is_not_executed_under_a_planner():
   assert emitted_parts[0].text == '```python\nprint("from the reasoning")\n```'
 
 
+async def _run_without_artifact_service(code_executor):
+  """Runs the code-execution response processor with no artifact service."""
+  agent = Agent(name='test_agent', code_executor=code_executor)
+  invocation_context = await testing_utils.create_invocation_context(
+      agent=agent, user_content='test message'
+  )
+  invocation_context.artifact_service = None
+  llm_response = LlmResponse(
+      content=types.Content(parts=[types.Part(text='```python\nprint(1)\n```')])
+  )
+  return [
+      event
+      async for event in response_processor.run_async(
+          invocation_context, llm_response
+      )
+  ]
+
+
+@pytest.mark.asyncio
+async def test_code_runs_without_artifact_service_when_no_files_are_written():
+  """The artifact service is only needed to save output files."""
+  code_executor = _stub_code_executor()
+
+  events = await _run_without_artifact_service(code_executor)
+
+  code_executor.execute_code.assert_called_once()
+  result = events[-1].content.parts[0].code_execution_result
+  assert result.output == 'Code execution result:\nok\n'
+  assert not events[-1].actions.artifact_delta
+
+
+@pytest.mark.asyncio
+async def test_output_files_still_require_an_artifact_service():
+  """Output files cannot be saved without an artifact service."""
+  code_executor = _stub_code_executor()
+  code_executor.execute_code.return_value = CodeExecutionResult(
+      output_files=[File(name='out.txt', content=b'hi')]
+  )
+
+  with pytest.raises(ValueError, match='Artifact service is not initialized'):
+    await _run_without_artifact_service(code_executor)
+
+
 def test_get_content_as_bytes_returns_bytes_unchanged():
   """Binary output files are already bytes and must not be decoded again."""
   # PNG magic: valid bytes, but not decodable as base64.
@@ -804,3 +916,159 @@ async def test_append_new_message_to_session_stamps_isolation_scope_and_honors_s
 
   assert len(target_session.events) == 2
   assert target_session.events[-1].isolation_scope == 'task_scope_1'
+
+
+async def _create_stateful_context(
+    *,
+    app_name: str = 'test_app',
+    user_id: str = 'alice',
+    session_id: str = 'shared-session',
+    state: dict[str, Any] | None = None,
+    stateful: bool = True,
+    optimize_data_file: bool = False,
+) -> tuple[InvocationContext, MagicMock]:
+  """Builds an invocation context with a stubbed code executor and session."""
+  code_executor = _stub_code_executor()
+  code_executor.stateful = stateful
+  code_executor.optimize_data_file = optimize_data_file
+  code_executor.execution_result_delimiters = ('```tool_output\n', '\n```')
+  agent = Agent(name='test_agent', code_executor=code_executor)
+  invocation_context = await testing_utils.create_invocation_context(
+      agent=agent, user_content='run code'
+  )
+  invocation_context.session = Session(
+      id=session_id,
+      app_name=app_name,
+      user_id=user_id,
+      state=state or {},
+  )
+  return invocation_context, code_executor
+
+
+@pytest.mark.asyncio
+async def test_get_or_set_execution_id_returns_none_when_stateless() -> None:
+  """Stateless executors receive no execution ID."""
+  ctx, _ = await _create_stateful_context(stateful=False)
+  code_ctx = CodeExecutorContext(ctx.session.state)
+
+  assert _get_or_set_execution_id(ctx, code_ctx) is None
+  assert code_ctx.get_execution_id() is None
+
+
+@pytest.mark.asyncio
+async def test_get_or_set_execution_id_ignores_session_state_value() -> None:
+  """Pre-populated execution_session_id in session state is ignored."""
+  ctx, _ = await _create_stateful_context(
+      app_name='app',
+      user_id='bob',
+      session_id='session-1',
+      state={'_code_execution_context': {'execution_session_id': 'other-id'}},
+  )
+  code_ctx = CodeExecutorContext(ctx.session.state)
+
+  execution_id = _get_or_set_execution_id(ctx, code_ctx)
+
+  assert execution_id == derive_scoped_session_id('app', 'bob', 'session-1')
+  assert execution_id != 'other-id'
+  assert execution_id != 'session-1'
+  assert code_ctx.get_execution_id() == execution_id
+
+
+@pytest.mark.asyncio
+async def test_stateful_processors_pass_derived_execution_id() -> None:
+  """Pre- and post-processors pass and record the derived execution ID."""
+
+  def make_csv_request() -> LlmRequest:
+    return LlmRequest(
+        contents=[
+            types.Content(
+                role='user',
+                parts=[
+                    types.Part(
+                        inline_data=types.Blob(
+                            mime_type='text/csv',
+                            data=b'a,b\n1,2\n',
+                        )
+                    )
+                ],
+            )
+        ]
+    )
+
+  def make_code_response() -> LlmResponse:
+    return LlmResponse(
+        content=types.Content(
+            parts=[types.Part(text='```python\nprint(1)\n```')]
+        )
+    )
+
+  alice_ctx, alice_exec = await _create_stateful_context(
+      app_name='app',
+      user_id='alice',
+      session_id='shared-session',
+      optimize_data_file=True,
+  )
+  alice_pre_events = [
+      event
+      async for event in request_processor.run_async(
+          alice_ctx, make_csv_request()
+      )
+  ]
+  alice_post_events = [
+      event
+      async for event in response_processor.run_async(
+          alice_ctx, make_code_response()
+      )
+  ]
+  alice_pre_id = alice_exec.execute_code.call_args_list[0].args[1].execution_id
+  alice_post_id = alice_exec.execute_code.call_args_list[1].args[1].execution_id
+
+  bob_ctx, bob_exec = await _create_stateful_context(
+      app_name='app',
+      user_id='bob',
+      session_id='shared-session',
+      state={'_code_execution_context': {'execution_session_id': alice_pre_id}},
+      optimize_data_file=True,
+  )
+  bob_pre_events = [
+      event
+      async for event in request_processor.run_async(
+          bob_ctx, make_csv_request()
+      )
+  ]
+  bob_post_events = [
+      event
+      async for event in response_processor.run_async(
+          bob_ctx, make_code_response()
+      )
+  ]
+  bob_pre_id = bob_exec.execute_code.call_args_list[0].args[1].execution_id
+  bob_post_id = bob_exec.execute_code.call_args_list[1].args[1].execution_id
+
+  assert alice_pre_id == alice_post_id
+  assert bob_pre_id == bob_post_id
+  assert alice_pre_id != bob_pre_id
+  assert (
+      bob_pre_events[-1].actions.state_delta['_code_execution_context'][
+          'execution_session_id'
+      ]
+      == bob_pre_id
+  )
+  assert (
+      bob_post_events[-1].actions.state_delta['_code_execution_context'][
+          'execution_session_id'
+      ]
+      == bob_post_id
+  )
+  assert (
+      alice_pre_events[-1].actions.state_delta['_code_execution_context'][
+          'execution_session_id'
+      ]
+      == alice_pre_id
+  )
+  assert (
+      alice_post_events[-1].actions.state_delta['_code_execution_context'][
+          'execution_session_id'
+      ]
+      == alice_post_id
+  )

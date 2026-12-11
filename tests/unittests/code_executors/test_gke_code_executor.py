@@ -12,12 +12,20 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from unittest.mock import create_autospec
 from unittest.mock import MagicMock
 from unittest.mock import patch
+import warnings
 
 from google.adk.agents.invocation_context import InvocationContext
 from google.adk.code_executors.code_execution_utils import CodeExecutionInput
 from google.adk.code_executors.gke_code_executor import GkeCodeExecutor
+from k8s_agent_sandbox.commands.command_executor import CommandExecutor
+from k8s_agent_sandbox.files.filesystem import Filesystem
+from k8s_agent_sandbox.models import ExecutionResult
+from k8s_agent_sandbox.models import SandboxDirectConnectionConfig
+from k8s_agent_sandbox.models import SandboxGatewayConnectionConfig
+from k8s_agent_sandbox.sandbox import Sandbox
 from kubernetes import client
 from kubernetes import config
 from kubernetes.client.rest import ApiException
@@ -91,6 +99,26 @@ def mock_pod(name: str = "test-pod-name", exit_code: int | None = None):
   return pod
 
 
+def _make_sandbox_mock(
+    *,
+    claim_name: str = "sandbox-claim-1234abcd",
+    stdout: str = "",
+    stderr: str = "",
+    exit_code: int = 0,
+) -> MagicMock:
+  """Builds an autospec'd mock Sandbox with ExecutionResult output."""
+  mock_sandbox = create_autospec(Sandbox, instance=True)
+  mock_sandbox.claim_name = claim_name
+  mock_sandbox.files = create_autospec(Filesystem, instance=True)
+  mock_sandbox.commands = create_autospec(CommandExecutor, instance=True)
+  mock_sandbox.commands.run.return_value = ExecutionResult(
+      stdout=stdout,
+      stderr=stderr,
+      exit_code=exit_code,
+  )
+  return mock_sandbox
+
+
 class TestGkeCodeExecutor:
   """Unit tests for the GkeCodeExecutor."""
 
@@ -104,7 +132,10 @@ class TestGkeCodeExecutor:
     assert executor.mem_limit == "512Mi"
     assert executor.executor_type == "job"
 
-  @patch("google.adk.code_executors.gke_code_executor.SandboxClient")
+  @patch(
+      "google.adk.code_executors.gke_code_executor.SandboxClient",
+      autospec=True,
+  )
   def test_init_with_overrides(self, mock_sandbox_client):
     """Tests that class attributes can be overridden at instantiation."""
     executor = GkeCodeExecutor(
@@ -120,6 +151,58 @@ class TestGkeCodeExecutor:
     assert executor.cpu_limit == "1000m"
     assert executor.executor_type == "sandbox"
     assert executor.sandbox_template == "python-sandbox-template"
+    assert executor.sandbox_warmpool is None
+
+  def test_init_sandbox_warmpool_does_not_warn(self):
+    """Tests that sandbox_warmpool initializes without a DeprecationWarning."""
+    with warnings.catch_warnings(record=True) as record:
+      warnings.simplefilter("always")
+      executor = GkeCodeExecutor(
+          executor_type="sandbox",
+          sandbox_warmpool="my-warmpool",
+      )
+    assert executor.sandbox_warmpool == "my-warmpool"
+    assert not [w for w in record if issubclass(w.category, DeprecationWarning)]
+
+  def test_init_sandbox_template_emits_deprecation_warning(self):
+    """Tests that explicit sandbox_template emits a caller-attributed warning."""
+    with pytest.warns(DeprecationWarning, match="sandbox_template") as record:
+      legacy_executor = GkeCodeExecutor(
+          executor_type="sandbox",
+          sandbox_template="legacy-pool",
+      )
+    assert legacy_executor.sandbox_template == "legacy-pool"
+    assert record[0].filename == __file__
+
+  @pytest.mark.parametrize("warmpool", ["", "   "])
+  def test_init_sandbox_rejects_empty_warmpool(self, warmpool):
+    """Tests that empty or whitespace warmpool raises ValueError."""
+    with pytest.raises(ValueError, match="sandbox_warmpool"):
+      GkeCodeExecutor(executor_type="sandbox", sandbox_warmpool=warmpool)
+
+  def test_init_sandbox_rejects_none_warmpool_and_template(self):
+    """Tests that setting both warmpool and template to None raises ValueError."""
+    with pytest.warns(DeprecationWarning, match="sandbox_template"):
+      with pytest.raises(ValueError, match="sandbox_warmpool"):
+        GkeCodeExecutor(
+            executor_type="sandbox",
+            sandbox_warmpool=None,
+            sandbox_template=None,
+        )
+
+  def test_init_sandbox_rejects_conflicting_connection_config(self):
+    """Tests that setting both gateway_name and connection_config fails."""
+    with pytest.raises(
+        ValueError,
+        match="Cannot set both `sandbox_connection_config` and",
+    ):
+      GkeCodeExecutor(
+          executor_type="sandbox",
+          sandbox_gateway_name="my-gateway",
+          sandbox_connection_config=SandboxDirectConnectionConfig(
+              api_url="http://router:8080"
+          ),
+      )
 
   def test_init_backward_compatibility(self):
     """Tests that the executor can be initialized with positional arguments."""
@@ -372,7 +455,10 @@ class TestGkeCodeExecutor:
     assert sec_context.read_only_root_filesystem is True
     assert sec_context.capabilities.drop == ["ALL"]
 
-  @patch("google.adk.code_executors.gke_code_executor.SandboxClient")
+  @patch(
+      "google.adk.code_executors.gke_code_executor.SandboxClient",
+      autospec=True,
+  )
   def test_execute_code_forks_to_sandbox(
       self,
       mock_sandbox_client,
@@ -384,60 +470,149 @@ class TestGkeCodeExecutor:
     Verifies that execute_code uses SandboxClient when executor_type is set to
     'sandbox'.
     """
-    # Setup Sandbox mock
-    mock_sandbox_instance = (
-        mock_sandbox_client.return_value.__enter__.return_value
-    )
-    mock_run_result = MagicMock()
-    mock_run_result.stdout = "sandbox stdout"
-    mock_run_result.stderr = None
-    mock_sandbox_instance.run.return_value = mock_run_result
+    mock_sandbox = _make_sandbox_mock(stdout="sandbox stdout")
+    mock_client_instance = mock_sandbox_client.return_value
+    mock_client_instance.create_sandbox.return_value = mock_sandbox
 
-    # Instantiate with sandbox type
     executor = GkeCodeExecutor(executor_type="sandbox")
     code_input = CodeExecutionInput(code='print("sandbox")')
 
-    # Execute
     result = executor.execute_code(mock_invocation_context, code_input)
 
-    # Assertions
     assert result.stdout == "sandbox stdout"
+    assert result.stderr == ""
+    assert result.exit_code == 0
 
-    # Verify SandboxClient was used
-    mock_sandbox_client.assert_called_once()
-    mock_sandbox_instance.run.assert_called_once()
-
-    # Verify Job path was NOT taken
+    mock_sandbox_client.assert_called_once_with(connection_config=None)
+    mock_client_instance.create_sandbox.assert_called_once_with(
+        warmpool="python-sandbox-template",
+        namespace="default",
+        sandbox_ready_timeout=300,
+    )
+    mock_sandbox.files.write.assert_called_once_with(
+        "script.py", code_input.code, timeout=300
+    )
+    mock_sandbox.commands.run.assert_called_once_with(
+        "python3 script.py", timeout=300
+    )
+    mock_client_instance.delete_sandbox.assert_called_once_with(
+        "sandbox-claim-1234abcd", namespace="default"
+    )
     mock_k8s_clients["batch_v1"].create_namespaced_job.assert_not_called()
 
-  @patch("google.adk.code_executors.gke_code_executor.SandboxClient")
+  @patch(
+      "google.adk.code_executors.gke_code_executor.SandboxClient",
+      autospec=True,
+  )
+  def test_execute_code_sandbox_with_warmpool_and_gateway(
+      self,
+      mock_sandbox_client,
+      mock_invocation_context,
+  ):
+    """Tests warmpool, gateway config, namespace, and timeout wiring."""
+    mock_sandbox = _make_sandbox_mock(
+        claim_name="sandbox-claim-gw", stdout="ok"
+    )
+    mock_client_instance = mock_sandbox_client.return_value
+    mock_client_instance.create_sandbox.return_value = mock_sandbox
+
+    executor = GkeCodeExecutor(
+        executor_type="sandbox",
+        namespace="agent-ns",
+        timeout_seconds=45,
+        sandbox_warmpool="python-warmpool",
+        sandbox_gateway_name="sandbox-gw",
+    )
+    result = executor.execute_code(
+        mock_invocation_context, CodeExecutionInput(code='print("ok")')
+    )
+
+    assert result.stdout == "ok"
+    mock_sandbox_client.assert_called_once_with(
+        connection_config=SandboxGatewayConnectionConfig(
+            gateway_name="sandbox-gw",
+            gateway_namespace="agent-ns",
+        )
+    )
+    mock_client_instance.create_sandbox.assert_called_once_with(
+        warmpool="python-warmpool",
+        namespace="agent-ns",
+        sandbox_ready_timeout=45,
+    )
+    mock_sandbox.files.write.assert_called_once_with(
+        "script.py", 'print("ok")', timeout=45
+    )
+    mock_sandbox.commands.run.assert_called_once_with(
+        "python3 script.py", timeout=45
+    )
+    mock_client_instance.delete_sandbox.assert_called_once_with(
+        "sandbox-claim-gw", namespace="agent-ns"
+    )
+
+  @patch(
+      "google.adk.code_executors.gke_code_executor.SandboxClient",
+      autospec=True,
+  )
+  def test_execute_code_sandbox_with_custom_connection_config(
+      self,
+      mock_sandbox_client,
+      mock_invocation_context,
+  ):
+    """Tests forwarding a custom sandbox_connection_config directly."""
+    mock_sandbox = _make_sandbox_mock(stdout="direct")
+    mock_client_instance = mock_sandbox_client.return_value
+    mock_client_instance.create_sandbox.return_value = mock_sandbox
+    direct_config = SandboxDirectConnectionConfig(
+        api_url="http://sandbox-router:8080"
+    )
+
+    executor = GkeCodeExecutor(
+        executor_type="sandbox",
+        sandbox_warmpool="python-warmpool",
+        sandbox_connection_config=direct_config,
+    )
+    result = executor.execute_code(
+        mock_invocation_context, CodeExecutionInput(code='print("direct")')
+    )
+
+    assert result.stdout == "direct"
+    mock_sandbox_client.assert_called_once_with(connection_config=direct_config)
+
+  @patch(
+      "google.adk.code_executors.gke_code_executor.SandboxClient",
+      autospec=True,
+  )
   def test_execute_code_sandbox_connection_error(
       self,
       mock_sandbox_client,
       mock_invocation_context,
   ):
-    """Tests handling of exceptions from SandboxClient."""
-    # Setup Sandbox mock to raise exception
-    mock_sandbox_client.return_value.__enter__.side_effect = Exception(
+    """Tests handling of exceptions from SandboxClient before creation."""
+    mock_client_instance = mock_sandbox_client.return_value
+    mock_client_instance.create_sandbox.side_effect = Exception(
         "Connection failed"
     )
 
-    # Instantiate with sandbox type
     executor = GkeCodeExecutor(executor_type="sandbox")
     code_input = CodeExecutionInput(code='print("sandbox")')
 
-    # Execute & Assert
     with pytest.raises(Exception, match="Connection failed"):
       executor.execute_code(mock_invocation_context, code_input)
 
-  @patch("google.adk.code_executors.gke_code_executor.SandboxClient")
+    mock_client_instance.delete_sandbox.assert_not_called()
+
+  @patch(
+      "google.adk.code_executors.gke_code_executor.SandboxClient",
+      autospec=True,
+  )
   def test_execute_code_sandbox_runtime_error(
       self,
       mock_sandbox_client,
       mock_invocation_context,
   ):
     """Tests handling of RuntimeError from SandboxClient."""
-    mock_sandbox_client.return_value.__enter__.side_effect = RuntimeError(
+    mock_client_instance = mock_sandbox_client.return_value
+    mock_client_instance.create_sandbox.side_effect = RuntimeError(
         "Gateway not found"
     )
 
@@ -449,16 +624,22 @@ class TestGkeCodeExecutor:
     ):
       executor.execute_code(mock_invocation_context, code_input)
 
-  @patch("google.adk.code_executors.gke_code_executor.SandboxClient")
+    mock_client_instance.delete_sandbox.assert_not_called()
+
+  @patch(
+      "google.adk.code_executors.gke_code_executor.SandboxClient",
+      autospec=True,
+  )
   def test_execute_code_sandbox_timeout_error(
       self,
       mock_sandbox_client,
       mock_invocation_context,
   ):
-    """Tests handling of TimeoutError from SandboxClient."""
-    mock_sandbox_client.return_value.__enter__.side_effect = TimeoutError(
-        "Execution timed out"
-    )
+    """Tests handling of TimeoutError and cleanup of claimed sandbox."""
+    mock_sandbox = _make_sandbox_mock()
+    mock_sandbox.commands.run.side_effect = TimeoutError("Execution timed out")
+    mock_client_instance = mock_sandbox_client.return_value
+    mock_client_instance.create_sandbox.return_value = mock_sandbox
 
     executor = GkeCodeExecutor(executor_type="sandbox")
     code_input = CodeExecutionInput(code='print("sandbox")')
@@ -467,8 +648,98 @@ class TestGkeCodeExecutor:
 
     assert result.stdout == ""
     assert "Sandbox timed out: Execution timed out" in result.stderr
+    mock_client_instance.delete_sandbox.assert_called_once_with(
+        "sandbox-claim-1234abcd", namespace="default"
+    )
 
-  @patch("google.adk.code_executors.gke_code_executor.SandboxClient")
+  @patch(
+      "google.adk.code_executors.gke_code_executor.SandboxClient",
+      autospec=True,
+  )
+  def test_execute_code_sandbox_cleans_up_on_run_error(
+      self,
+      mock_sandbox_client,
+      mock_invocation_context,
+  ):
+    """Tests that claimed sandbox is deleted if command execution fails."""
+    mock_sandbox = _make_sandbox_mock()
+    mock_sandbox.commands.run.side_effect = RuntimeError("Runtime crashed")
+    mock_client_instance = mock_sandbox_client.return_value
+    mock_client_instance.create_sandbox.return_value = mock_sandbox
+
+    executor = GkeCodeExecutor(executor_type="sandbox")
+    with pytest.raises(
+        RuntimeError, match="Sandbox infrastructure error: Runtime crashed"
+    ):
+      executor.execute_code(
+          mock_invocation_context, CodeExecutionInput(code="1/0")
+      )
+
+    mock_client_instance.delete_sandbox.assert_called_once_with(
+        "sandbox-claim-1234abcd", namespace="default"
+    )
+
+  @patch(
+      "google.adk.code_executors.gke_code_executor.SandboxClient",
+      autospec=True,
+  )
+  def test_execute_code_sandbox_inactive_connection_cleans_up(
+      self,
+      mock_sandbox_client,
+      mock_invocation_context,
+  ):
+    """Tests error handling and cleanup when sandbox engines are inactive."""
+    mock_sandbox = _make_sandbox_mock()
+    mock_sandbox.files = None
+    mock_client_instance = mock_sandbox_client.return_value
+    mock_client_instance.create_sandbox.return_value = mock_sandbox
+
+    executor = GkeCodeExecutor(executor_type="sandbox")
+    with pytest.raises(
+        RuntimeError,
+        match="Sandbox infrastructure error: Sandbox connection is not active.",
+    ):
+      executor.execute_code(
+          mock_invocation_context, CodeExecutionInput(code="print(1)")
+      )
+
+    mock_client_instance.delete_sandbox.assert_called_once_with(
+        "sandbox-claim-1234abcd", namespace="default"
+    )
+
+  @patch(
+      "google.adk.code_executors.gke_code_executor.SandboxClient",
+      autospec=True,
+  )
+  def test_execute_code_sandbox_preserves_result_when_delete_fails(
+      self,
+      mock_sandbox_client,
+      mock_invocation_context,
+  ):
+    """Tests that a delete_sandbox error does not mask the execution result."""
+    mock_sandbox = _make_sandbox_mock(stdout="computed ok", exit_code=0)
+    mock_client_instance = mock_sandbox_client.return_value
+    mock_client_instance.create_sandbox.return_value = mock_sandbox
+    mock_client_instance.delete_sandbox.side_effect = RuntimeError(
+        "cleanup failed"
+    )
+
+    executor = GkeCodeExecutor(executor_type="sandbox")
+    result = executor.execute_code(
+        mock_invocation_context, CodeExecutionInput(code='print("computed ok")')
+    )
+
+    assert result.stdout == "computed ok"
+    assert result.stderr == ""
+    assert result.exit_code == 0
+    mock_client_instance.delete_sandbox.assert_called_once_with(
+        "sandbox-claim-1234abcd", namespace="default"
+    )
+
+  @patch(
+      "google.adk.code_executors.gke_code_executor.SandboxClient",
+      autospec=True,
+  )
   @patch("google.adk.code_executors.gke_code_executor.Watch")
   def test_execute_code_forks_to_job(
       self,
@@ -508,33 +779,36 @@ class TestGkeCodeExecutor:
     # Verify SandboxClient was NOT used
     mock_sandbox_client.assert_not_called()
 
-  @patch("google.adk.code_executors.gke_code_executor.SandboxClient")
+  @patch(
+      "google.adk.code_executors.gke_code_executor.SandboxClient",
+      autospec=True,
+  )
   def test_execute_in_sandbox_returns_stderr(
       self,
       mock_sandbox_client,
       mock_invocation_context,
   ):
-    """Tests that stderr from the sandbox run is propagated to the result."""
-    # Setup Sandbox mock
-    mock_sandbox_instance = (
-        mock_sandbox_client.return_value.__enter__.return_value
-    )
-    mock_run_result = MagicMock()
-    mock_run_result.stdout = ""
-    mock_run_result.stderr = "oops\n"
-    mock_sandbox_instance.run.return_value = mock_run_result
+    """Tests that stderr and exit_code from sandbox run are propagated."""
+    mock_sandbox = _make_sandbox_mock(stdout="", stderr="oops\n", exit_code=1)
+    mock_client_instance = mock_sandbox_client.return_value
+    mock_client_instance.create_sandbox.return_value = mock_sandbox
 
-    # Instantiate with sandbox type
     executor = GkeCodeExecutor(executor_type="sandbox")
     code_input = CodeExecutionInput(
         code="import sys; print('oops', file=sys.stderr)"
     )
 
-    # Execute
     result = executor.execute_code(mock_invocation_context, code_input)
 
-    # Assertions
     assert result.stdout == ""
     assert result.stderr == "oops\n"
-    mock_sandbox_instance.write.assert_called_with("script.py", code_input.code)
-    mock_sandbox_instance.run.assert_called_with("python3 script.py")
+    assert result.exit_code == 1
+    mock_sandbox.files.write.assert_called_once_with(
+        "script.py", code_input.code, timeout=300
+    )
+    mock_sandbox.commands.run.assert_called_once_with(
+        "python3 script.py", timeout=300
+    )
+    mock_client_instance.delete_sandbox.assert_called_once_with(
+        "sandbox-claim-1234abcd", namespace="default"
+    )

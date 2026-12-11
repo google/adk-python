@@ -17,11 +17,13 @@ import concurrent.futures
 from functools import cached_property
 import logging
 import sys
+from types import SimpleNamespace
 from unittest import mock
 from unittest.mock import AsyncMock
 
 from google.adk import version as adk_version
 from google.adk.agents.context_cache_config import ContextCacheConfig
+from google.adk.models import google_llm as google_llm_module
 from google.adk.models.cache_metadata import CacheMetadata
 from google.adk.models.gemini_llm_connection import GeminiLlmConnection
 from google.adk.models.google_llm import _build_function_declaration_log
@@ -32,6 +34,7 @@ from google.adk.models.google_llm import Gemini
 from google.adk.models.llm_request import LlmRequest
 from google.adk.models.llm_response import LlmResponse
 from google.adk.tools import load_artifacts_tool
+from google.adk.tools.vertex_ai_search_tool import VertexAiSearchTool
 from google.adk.utils._client_labels_utils import _AGENT_ENGINE_TELEMETRY_ENV_VARIABLE_NAME
 from google.adk.utils._client_labels_utils import _AGENT_ENGINE_TELEMETRY_TAG
 from google.adk.utils._google_client_headers import get_tracking_headers
@@ -828,21 +831,64 @@ def test_api_client_preserves_custom_base_url_path():
   assert client._api_client._http_options.base_url == (
       "https://proxy.example.com/gemini/v1alpha"
   )
-  # Non-Google base URLs aren't normalized, so the SDK's default api_version
+  # Non-Google base URLs aren't normalized, so the Gemini API default
   # ("v1beta") applies even though the URL path looks like a version suffix.
   assert client._api_client._http_options.api_version == "v1beta"
 
 
-def test_api_client_default_api_version_unchanged(monkeypatch):
-  """Without configuration, ADK does not force an api_version (SDK default)."""
+def test_api_client_sets_gemini_api_default_version(monkeypatch):
+  """Without configuration, ADK asks for v1beta whatever the SDK defaults to."""
   monkeypatch.delenv("GOOGLE_GENAI_API_VERSION", raising=False)
   model = Gemini(model="gemini-2.5-flash")
 
-  # ADK leaves api_version unset so the google-genai SDK applies its own
-  # default (v1beta1 for Vertex AI), preserving existing behavior.
-  assert model._base_url_and_api_version == (None, None)
+  with mock.patch("google.genai.Client", autospec=True) as mock_client:
+    _ = model.api_client
+
+  assert mock_client.call_args.kwargs["http_options"].api_version == "v1beta"
+
+
+@pytest.mark.parametrize(
+    ("model_name", "client_kwargs", "enterprise_env"),
+    [
+        ("gemini-2.5-flash", None, "1"),
+        ("gemini-2.5-flash", {"enterprise": True}, "0"),
+        ("gemini-2.5-flash", {"vertexai": True}, "0"),
+        (
+            "projects/p/locations/l/publishers/google/models/gemini-2.5-flash",
+            None,
+            "0",
+        ),
+    ],
+)
+def test_api_client_leaves_vertex_ai_version_to_sdk(
+    monkeypatch, model_name, client_kwargs, enterprise_env
+):
+  """However Vertex AI is selected, ADK leaves its version to the SDK."""
+  monkeypatch.delenv("GOOGLE_GENAI_API_VERSION", raising=False)
+  monkeypatch.setenv("GOOGLE_GENAI_USE_ENTERPRISE", enterprise_env)
+  model = Gemini(model=model_name, client_kwargs=client_kwargs)
+
+  with mock.patch("google.genai.Client", autospec=True) as mock_client:
+    _ = model.api_client
+
+  assert mock_client.call_args.kwargs["http_options"].api_version is None
+
+
+@pytest.mark.parametrize(
+    ("enterprise_env", "expected_api_version"),
+    [("0", "v1beta"), ("1", "v1beta1")],
+)
+def test_api_client_beta_env_var_selects_the_backend_beta_version(
+    monkeypatch, enterprise_env, expected_api_version
+):
+  """GOOGLE_GENAI_API_VERSION=beta means v1beta or v1beta1, not a path."""
+  monkeypatch.setenv("GOOGLE_GENAI_USE_ENTERPRISE", enterprise_env)
+  monkeypatch.setenv("GOOGLE_GENAI_API_VERSION", "beta")
+  model = Gemini(model="gemini-2.5-flash")
+
   client = model.api_client
-  assert client._api_client._http_options.api_version == "v1beta"
+
+  assert client._api_client._http_options.api_version == expected_api_version
 
 
 def test_api_client_uses_api_version_field():
@@ -903,6 +949,75 @@ def test_maybe_append_user_content(gemini_llm, llm_request):
   assert len(llm_request.contents) == 3
   assert llm_request.contents[-1].role == "user"
   assert "Continue processing" in llm_request.contents[-1].parts[0].text
+
+
+@pytest.mark.parametrize(
+    "contents,transient_role,expected_len,expected_tail",
+    [
+        pytest.param(
+            [
+                Content(role="user", parts=[Part.from_text(text="Start")]),
+                Content(role="model", parts=[Part.from_text(text="Done")]),
+            ],
+            "user",
+            4,
+            "Continue processing",
+            id="after_model",
+        ),
+        pytest.param([], "user", 2, "Handle the requests", id="transient_only"),
+        pytest.param(
+            [
+                Content(role="user", parts=[Part.from_text(text="Start")]),
+                Content(
+                    role="model",
+                    parts=[Part.from_function_call(name="tool", args={})],
+                ),
+                Content(
+                    role="user",
+                    parts=[
+                        Part.from_function_response(name="tool", response={})
+                    ],
+                ),
+            ],
+            "user",
+            4,
+            None,
+            id="after_tool",
+        ),
+        pytest.param(
+            [
+                Content(role="user", parts=[Part.from_text(text="Start")]),
+                Content(
+                    role="model",
+                    parts=[Part.from_function_call(name="tool", args={})],
+                ),
+                Content(
+                    role="user",
+                    parts=[
+                        Part.from_function_response(name="tool", response={})
+                    ],
+                ),
+            ],
+            "model",
+            5,
+            "Continue processing",
+            id="after_tool_with_transient_model",
+        ),
+    ],
+)
+def test_maybe_append_user_content_ignores_trailing_transient_content(
+    gemini_llm, contents, transient_role, expected_len, expected_tail
+):
+  request = LlmRequest(contents=list(contents))
+  request._insert_transient_user_content(
+      [Content(role=transient_role, parts=[Part.from_text(text="dyn inst")])]
+  )
+
+  gemini_llm._maybe_append_user_content(request)
+
+  assert len(request.contents) == expected_len
+  if expected_tail is not None:
+    assert expected_tail in request.contents[-1].parts[0].text
 
 
 @pytest.mark.asyncio
@@ -1704,21 +1819,142 @@ def test_live_api_client_properties(gemini_llm):
       assert value in http_options.headers[key]
 
 
+class _NoRuntimeTagGemini(Gemini):
+  """A Gemini subclass that sends to a non-Google endpoint."""
+
+  def _exclude_runtime_tag(self) -> bool:
+    return True
+
+
+_UNTAGGED_TOKEN = f"google-adk/{adk_version.__version__}"
+
+
+def _assert_untagged(headers):
+  assert headers["user-agent"].split()[0] == _UNTAGGED_TOKEN
+  assert headers["x-goog-api-client"].split()[0] == _UNTAGGED_TOKEN
+
+
+def test_exclude_runtime_tag_hook_covers_client_headers(monkeypatch):
+  """_tracking_headers and _with_adk_http_options honor the hook."""
+  monkeypatch.setenv(_AGENT_ENGINE_TELEMETRY_ENV_VARIABLE_NAME, "engine-id")
+  gemini = _NoRuntimeTagGemini(model="gemini-2.5-flash")
+
+  _assert_untagged(gemini._tracking_headers())
+  merged = gemini._with_adk_http_options(
+      types.HttpOptions(headers={"x-custom": "v"}),
+      types.HttpOptions(headers=gemini._tracking_headers()),
+  )
+  _assert_untagged(merged.headers)
+
+
+class _MockLiveConnect:
+
+  async def __aenter__(self):
+    return mock.AsyncMock()
+
+  async def __aexit__(self, *args):
+    pass
+
+
 @pytest.mark.asyncio
-async def test_connect_rejects_live_connect_config_http_options(
+async def test_connect_caller_client_sends_tracking_headers(llm_request):
+  """A client ADK did not build gets ADK's tracking headers per session."""
+  mock_client = mock.MagicMock(spec=Client)
+  mock_client.aio.live.connect.return_value = _MockLiveConnect()
+  gemini = Gemini(model="gemini-2.5-flash", client=mock_client)
+  llm_request.live_connect_config = types.LiveConnectConfig()
+
+  async with gemini.connect(llm_request):
+    config = mock_client.aio.live.connect.call_args.kwargs["config"]
+  mock_client.aio.live.connect.return_value = _MockLiveConnect()
+  async with gemini.connect(llm_request):
+    reconnect_config = mock_client.aio.live.connect.call_args.kwargs["config"]
+
+  assert config.http_options.headers == get_tracking_headers()
+  assert reconnect_config.http_options.headers == get_tracking_headers()
+  assert llm_request.live_connect_config.http_options is None
+
+
+@pytest.mark.asyncio
+async def test_connect_merges_tracking_headers_into_live_http_options(
     gemini_llm, llm_request
 ):
-  """google-genai only takes Live API http_options on the client."""
+  """Caller http_options are sent with ADK's tracking tags put first."""
+  caller_http_options = types.HttpOptions(
+      api_version="v1alpha",
+      headers={"x-custom": "v", "X-Goog-Api-Client": "my-app/1.0"},
+  )
   llm_request.live_connect_config = types.LiveConnectConfig(
-      http_options=types.HttpOptions(headers={"custom-live-header": "v"})
+      http_options=caller_http_options
   )
 
   with mock.patch.object(gemini_llm, "_live_api_client") as mock_live_client:
-    with pytest.raises(ValueError, match="client_kwargs"):
+    mock_live_client.aio.live.connect.return_value = _MockLiveConnect()
+    async with gemini_llm.connect(llm_request):
+      config = mock_live_client.aio.live.connect.call_args.kwargs["config"]
+
+  adk_value = get_tracking_headers()["x-goog-api-client"]
+  assert config.http_options.api_version == "v1alpha"
+  assert config.http_options.headers == {
+      "x-custom": "v",
+      "x-goog-api-client": f"{adk_value} my-app/1.0",
+      "user-agent": adk_value,
+  }
+  assert caller_http_options.headers == {
+      "x-custom": "v",
+      "X-Goog-Api-Client": "my-app/1.0",
+  }
+
+
+@pytest.mark.asyncio
+async def test_connect_debug_log_omits_live_http_options(
+    gemini_llm, llm_request, caplog
+):
+  """Caller http_options headers can hold credentials, so they are not logged."""
+  llm_request.live_connect_config = types.LiveConnectConfig(
+      http_options=types.HttpOptions(
+          headers={"Authorization": "Bearer secret-token"}
+      )
+  )
+
+  with mock.patch.object(gemini_llm, "_live_api_client") as mock_live_client:
+    mock_live_client.aio.live.connect.return_value = _MockLiveConnect()
+    with caplog.at_level(logging.DEBUG, logger="google_adk"):
       async with gemini_llm.connect(llm_request):
         pass
 
-  mock_live_client.aio.live.connect.assert_not_called()
+  assert "Live connect config" in caplog.text
+  assert "secret-token" not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_connect_caller_client_handshake_carries_tracking_headers(
+    llm_request,
+):
+  """The live WebSocket handshake of a caller-built client is tagged once."""
+  client = Client(
+      api_key="test-api-key",
+      http_options=types.HttpOptions(headers={"user-agent": "my-app/1.0"}),
+  )
+  gemini = Gemini(model="gemini-2.5-flash", client=client)
+  llm_request.live_connect_config = types.LiveConnectConfig()
+  handshake_headers = {}
+
+  def record_handshake(uri, additional_headers=None, **kwargs):
+    del uri, kwargs  # Unused.
+    handshake_headers.update(additional_headers)
+    raise ConnectionError("live handshake recorded")
+
+  with mock.patch("google.genai.live.ws_connect", record_handshake):
+    with pytest.raises(ConnectionError):
+      async with gemini.connect(llm_request):
+        pass
+
+  adk_label = f"google-adk/{adk_version.__version__}"
+  for name in ("x-goog-api-client", "user-agent"):
+    tags = handshake_headers[name].split(" ")
+    assert tags.count(adk_label) == 1, handshake_headers[name]
+    assert tags[0].startswith("google-genai-sdk/"), handshake_headers[name]
 
 
 @pytest.mark.asyncio
@@ -3862,6 +4098,49 @@ async def test_interactions_api_forwards_request_service_tier(llm_request):
 
 
 @pytest.mark.asyncio
+async def test_exclude_runtime_tag_hook_covers_connect(
+    monkeypatch, llm_request
+):
+  """Live sessions on a caller-supplied client honor the hook."""
+  monkeypatch.setenv(_AGENT_ENGINE_TELEMETRY_ENV_VARIABLE_NAME, "engine-id")
+  mock_client = mock.MagicMock(spec=Client)
+  mock_client.aio.live.connect.return_value = _MockLiveConnect()
+  gemini = _NoRuntimeTagGemini(model="gemini-2.5-flash", client=mock_client)
+  llm_request.live_connect_config = types.LiveConnectConfig()
+
+  async with gemini.connect(llm_request):
+    config = mock_client.aio.live.connect.call_args.kwargs["config"]
+
+  _assert_untagged(config.http_options.headers)
+
+
+@pytest.mark.asyncio
+async def test_exclude_runtime_tag_hook_covers_interactions(llm_request):
+  """The interactions path is told to leave out the runtime tag."""
+  gemini = _NoRuntimeTagGemini(
+      model="gemini-2.5-flash", use_interactions_api=True
+  )
+  captured = {}
+
+  async def fake_generate(**kwargs):
+    captured.update(kwargs)
+    yield LlmResponse(
+        content=Content(role="model", parts=[Part.from_text(text="ok")])
+    )
+
+  with (
+      mock.patch.object(gemini, "_preprocess_request", new=AsyncMock()),
+      mock.patch(
+          "google.adk.models.interactions_utils.generate_content_via_interactions",
+          new=fake_generate,
+      ),
+  ):
+    _ = [r async for r in gemini.generate_content_async(llm_request)]
+
+  assert captured["exclude_runtime_tag"] is True
+
+
+@pytest.mark.asyncio
 async def test_interactions_api_forwards_no_tier_when_unset(llm_request):
   """An untiered run forwards None rather than inventing a tier."""
   gemini = Gemini(model="gemini-2.5-flash", use_interactions_api=True)
@@ -3958,3 +4237,929 @@ def test_gemini_live_api_client_with_projects_prefix_does_not_inject_metadata_pr
   _, kwargs = mock_client.call_args_list[1]
   assert kwargs.get("enterprise") is True
   assert "project" not in kwargs
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+async def test_generate_content_default_dev_caller_client_uses_v1beta(
+    llm_request,
+    stream: bool,
+):
+  """Default Developer API caller clients write and send v1beta on request config."""
+  client = mock.MagicMock(spec=Client)
+  client.vertexai = False
+  client.is_default_api_version = True
+  response = types.GenerateContentResponse(
+      candidates=[
+          types.Candidate(
+              content=types.Content(
+                  role="model", parts=[types.Part.from_text(text="hi")]
+              )
+          )
+      ]
+  )
+  if stream:
+
+    async def _fake_stream(**kwargs):
+      del kwargs
+
+      async def _gen():
+        yield response
+
+      return _gen()
+
+    mock_call = mock.AsyncMock(side_effect=_fake_stream)
+    client.aio = SimpleNamespace(
+        models=SimpleNamespace(generate_content_stream=mock_call)
+    )
+  else:
+    mock_call = mock.AsyncMock(return_value=response)
+    client.aio = SimpleNamespace(
+        models=SimpleNamespace(generate_content=mock_call)
+    )
+
+  gemini = Gemini(model="gemini-2.5-flash", client=client)
+  responses = [
+      r async for r in gemini.generate_content_async(llm_request, stream=stream)
+  ]
+  assert responses
+
+  sent_config = mock_call.call_args.kwargs["config"]
+  assert sent_config is llm_request.config
+  assert sent_config.http_options.api_version == "v1beta"
+  assert llm_request.config.http_options.api_version == "v1beta"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    (
+        "vertexai",
+        "is_default",
+        "model_api_version",
+        "request_api_version",
+        "expected",
+    ),
+    [
+        (False, False, None, None, None),
+        (False, False, "", None, None),
+        (False, False, "v1alpha", "", ""),
+        (True, True, None, None, None),
+        (False, True, "", None, "v1beta"),
+        (False, True, "v1", None, "v1"),
+        (False, True, None, "v1alpha", "v1alpha"),
+        (False, True, None, "", ""),
+        (False, True, "v1alpha", "", ""),
+    ],
+)
+async def test_generate_content_caller_client_respects_explicit_versions_and_vertex(
+    llm_request,
+    vertexai: bool,
+    is_default: bool,
+    model_api_version: str | None,
+    request_api_version: str | None,
+    expected: str | None,
+):
+  """Explicit model, request, and client versions and Vertex skip fallback."""
+  client = mock.MagicMock(spec=Client)
+  client.vertexai = vertexai
+  client.is_default_api_version = is_default
+  generate_content = mock.AsyncMock(
+      return_value=types.GenerateContentResponse(candidates=[])
+  )
+  client.aio = SimpleNamespace(
+      models=SimpleNamespace(generate_content=generate_content)
+  )
+  if request_api_version is not None:
+    llm_request.config.http_options = types.HttpOptions(
+        api_version=request_api_version
+    )
+
+  gemini = Gemini(
+      model="gemini-2.5-flash",
+      client=client,
+      api_version=model_api_version,
+  )
+  _ = [r async for r in gemini.generate_content_async(llm_request)]
+
+  sent_config = generate_content.call_args.kwargs["config"]
+  assert sent_config.http_options.api_version == expected
+
+
+@pytest.mark.asyncio
+async def test_connect_caller_default_dev_client_uses_v1beta_in_handshake(
+    llm_request,
+):
+  """Live handshake uses v1beta for a default Developer API caller client."""
+  from google.genai import live as genai_live  # pylint: disable=g-import-not-at-top
+
+  class _DefaultVersionClient(Client):
+
+    @property
+    def is_default_api_version(self) -> bool:
+      return True
+
+  client = _DefaultVersionClient(
+      api_key="test-api-key",
+      http_options=types.HttpOptions(api_version="v1"),
+  )
+  assert client._api_client._http_options.api_version == "v1"
+  gemini = Gemini(model="gemini-2.5-flash", client=client)
+  llm_request.live_connect_config = types.LiveConnectConfig()
+  captured: dict[str, object] = {}
+
+  def record_handshake(uri, additional_headers=None, **kwargs):
+    del kwargs
+    captured["uri"] = uri
+    captured["headers"] = dict(additional_headers or {})
+    raise ConnectionError("live handshake recorded")
+
+  with mock.patch.object(
+      genai_live, "ws_connect", side_effect=record_handshake, autospec=True
+  ):
+    with pytest.raises(ConnectionError):
+      async with gemini.connect(llm_request):
+        pass
+
+  assert ".v1beta." in str(captured["uri"])
+  assert llm_request.live_connect_config.http_options is None
+  assert client._api_client._http_options.api_version == "v1"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    (
+        "vertexai",
+        "is_default",
+        "model_api_version",
+        "request_api_version",
+        "expected",
+    ),
+    [
+        (False, True, None, None, "v1beta"),
+        (False, False, None, None, None),
+        (False, False, "v1alpha", None, None),
+        (True, True, None, None, None),
+        (True, True, "v1beta1", None, None),
+        (False, True, "v1alpha", None, "v1alpha"),
+        (False, True, "v1alpha", "v1", "v1"),
+        (False, True, None, "v1", "v1"),
+    ],
+)
+async def test_connect_caller_client_api_version_precedence(
+    llm_request,
+    vertexai: bool,
+    is_default: bool,
+    model_api_version: str | None,
+    request_api_version: str | None,
+    expected: str | None,
+):
+  """Live connect honors explicit versions and Vertex over v1beta fallback."""
+  client = mock.MagicMock(spec=Client)
+  client.vertexai = vertexai
+  client.is_default_api_version = is_default
+
+  class _LiveConnectContext:
+
+    async def __aenter__(self):
+      return mock.AsyncMock()
+
+    async def __aexit__(self, *args):
+      pass
+
+  connect = mock.Mock(return_value=_LiveConnectContext())
+  client.aio = SimpleNamespace(live=SimpleNamespace(connect=connect))
+  llm_request.live_connect_config = types.LiveConnectConfig(
+      http_options=(
+          types.HttpOptions(api_version=request_api_version)
+          if request_api_version is not None
+          else None
+      )
+  )
+  gemini = Gemini(
+      model="gemini-2.5-flash",
+      client=client,
+      api_version=model_api_version,
+  )
+  with mock.patch.object(
+      google_llm_module, "GeminiLlmConnection", autospec=True
+  ):
+    async with gemini.connect(llm_request):
+      pass
+
+  sent_config = connect.call_args.kwargs["config"]
+  actual = (
+      sent_config.http_options.api_version if sent_config.http_options else None
+  )
+  assert actual == expected
+
+
+@pytest.mark.asyncio
+async def test_generate_content_with_cache_and_explicit_model_api_version():
+  """Explicit Gemini.api_version reaches context cache creation for caller clients."""
+  client = mock.MagicMock(spec=Client)
+  client.vertexai = False
+  client.is_default_api_version = True
+  created_cache = SimpleNamespace(name="cachedContents/explicit-v1alpha")
+  create_cache = mock.AsyncMock(return_value=created_cache)
+  generate_content = mock.AsyncMock(
+      return_value=types.GenerateContentResponse(
+          candidates=[
+              types.Candidate(
+                  content=types.Content(
+                      role="model", parts=[types.Part.from_text(text="ok")]
+                  )
+              )
+          ]
+      )
+  )
+  client.aio = SimpleNamespace(
+      caches=SimpleNamespace(create=create_cache, delete=mock.AsyncMock()),
+      models=SimpleNamespace(generate_content=generate_content),
+  )
+  gemini = Gemini(
+      model="gemini-2.5-flash",
+      client=client,
+      api_version="v1alpha",
+  )
+  cache_config = ContextCacheConfig(min_tokens=100)
+  system_instruction = "System instruction. " * 300
+  base_contents = [
+      types.Content(role="user", parts=[types.Part.from_text(text="Turn 1")]),
+  ]
+  turn_1_request = LlmRequest(
+      model="gemini-2.5-flash",
+      contents=list(base_contents),
+      config=types.GenerateContentConfig(system_instruction=system_instruction),
+      cache_config=cache_config,
+  )
+  turn_1_responses = [
+      r async for r in gemini.generate_content_async(turn_1_request)
+  ]
+  turn_2_request = LlmRequest(
+      model="gemini-2.5-flash",
+      contents=[
+          *base_contents,
+          types.Content(role="model", parts=[types.Part.from_text(text="ok")]),
+          types.Content(
+              role="user", parts=[types.Part.from_text(text="Turn 2")]
+          ),
+      ],
+      config=types.GenerateContentConfig(system_instruction=system_instruction),
+      cache_config=cache_config,
+      cache_metadata=turn_1_responses[0].cache_metadata,
+      cacheable_contents_token_count=10_000,
+  )
+  _ = [r async for r in gemini.generate_content_async(turn_2_request)]
+
+  sent_cache_config = create_cache.call_args.kwargs["config"]
+  assert sent_cache_config.http_options.api_version == "v1alpha"
+  sent_config = generate_content.call_args.kwargs["config"]
+  assert sent_config.http_options.api_version == "v1alpha"
+
+
+@pytest.mark.asyncio
+async def test_adk_built_client_with_explicit_api_version_keeps_cache_scope_unchanged(
+    monkeypatch,
+):
+  """ADK-built clients with api_version keep existing cache config and scope."""
+  monkeypatch.setenv("GOOGLE_API_KEY", "test-api-key")
+  monkeypatch.delenv("GOOGLE_GENAI_USE_VERTEXAI", raising=False)
+  monkeypatch.delenv("GOOGLE_GENAI_USE_ENTERPRISE", raising=False)
+  gemini = Gemini(model="gemini-2.5-flash", api_version="v1alpha")
+  client = gemini.api_client
+  created_cache = SimpleNamespace(name="cachedContents/adk-built")
+  create_cache = mock.AsyncMock(return_value=created_cache)
+  generate_content = mock.AsyncMock(
+      return_value=types.GenerateContentResponse(
+          candidates=[
+              types.Candidate(
+                  content=types.Content(
+                      role="model", parts=[types.Part.from_text(text="ok")]
+                  )
+              )
+          ]
+      )
+  )
+  cache_config = ContextCacheConfig(min_tokens=100)
+  system_instruction = "System instruction. " * 300
+  base_contents = [
+      types.Content(role="user", parts=[types.Part.from_text(text="Turn 1")]),
+  ]
+  with (
+      mock.patch.object(client.aio.caches, "create", create_cache),
+      mock.patch.object(
+          client.aio.models, "generate_content", generate_content
+      ),
+  ):
+    turn_1_request = LlmRequest(
+        model="gemini-2.5-flash",
+        contents=list(base_contents),
+        config=types.GenerateContentConfig(
+            system_instruction=system_instruction
+        ),
+        cache_config=cache_config,
+    )
+    turn_1_responses = [
+        r async for r in gemini.generate_content_async(turn_1_request)
+    ]
+    turn_2_request = LlmRequest(
+        model="gemini-2.5-flash",
+        contents=[
+            *base_contents,
+            types.Content(
+                role="model", parts=[types.Part.from_text(text="ok")]
+            ),
+            types.Content(
+                role="user", parts=[types.Part.from_text(text="Turn 2")]
+            ),
+        ],
+        config=types.GenerateContentConfig(
+            system_instruction=system_instruction
+        ),
+        cache_config=cache_config,
+        cache_metadata=turn_1_responses[0].cache_metadata,
+        cacheable_contents_token_count=10_000,
+    )
+    _ = [r async for r in gemini.generate_content_async(turn_2_request)]
+
+  sent_cache_config = create_cache.call_args.kwargs["config"]
+  assert sent_cache_config.http_options is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("is_default", "request_api_version", "expected_cache_version"),
+    [
+        (True, None, "v1beta"),
+        (True, "v1alpha", "v1alpha"),
+        (False, "v1alpha", None),
+    ],
+)
+async def test_generate_content_with_cache_forwards_resolved_api_version(
+    is_default: bool,
+    request_api_version: str | None,
+    expected_cache_version: str | None,
+):
+  """Default dev clients forward resolved request api_version to cache manager."""
+  client = mock.MagicMock(spec=Client)
+  client.vertexai = False
+  client.is_default_api_version = is_default
+  created_cache = SimpleNamespace(name="cachedContents/resolved")
+  create_cache = mock.AsyncMock(return_value=created_cache)
+  generate_content = mock.AsyncMock(
+      return_value=types.GenerateContentResponse(
+          candidates=[
+              types.Candidate(
+                  content=types.Content(
+                      role="model", parts=[types.Part.from_text(text="ok")]
+                  )
+              )
+          ]
+      )
+  )
+  client.aio = SimpleNamespace(
+      caches=SimpleNamespace(create=create_cache, delete=mock.AsyncMock()),
+      models=SimpleNamespace(generate_content=generate_content),
+  )
+  gemini = Gemini(model="gemini-2.5-flash", client=client)
+  cache_config = ContextCacheConfig(min_tokens=100)
+  system_instruction = "System instruction. " * 300
+  base_contents = [
+      types.Content(role="user", parts=[types.Part.from_text(text="Turn 1")]),
+  ]
+
+  def _make_config() -> types.GenerateContentConfig:
+    return types.GenerateContentConfig(
+        system_instruction=system_instruction,
+        http_options=(
+            types.HttpOptions(api_version=request_api_version)
+            if request_api_version is not None
+            else None
+        ),
+    )
+
+  turn_1_request = LlmRequest(
+      model="gemini-2.5-flash",
+      contents=list(base_contents),
+      config=_make_config(),
+      cache_config=cache_config,
+  )
+  turn_1_responses = [
+      r async for r in gemini.generate_content_async(turn_1_request)
+  ]
+  turn_2_request = LlmRequest(
+      model="gemini-2.5-flash",
+      contents=[
+          *base_contents,
+          types.Content(role="model", parts=[types.Part.from_text(text="ok")]),
+          types.Content(
+              role="user", parts=[types.Part.from_text(text="Turn 2")]
+          ),
+      ],
+      config=_make_config(),
+      cache_config=cache_config,
+      cache_metadata=turn_1_responses[0].cache_metadata,
+      cacheable_contents_token_count=10_000,
+  )
+  _ = [r async for r in gemini.generate_content_async(turn_2_request)]
+
+  sent_cache_config = create_cache.call_args.kwargs["config"]
+  actual_cache_version = (
+      sent_cache_config.http_options.api_version
+      if sent_cache_config.http_options is not None
+      else None
+  )
+  assert actual_cache_version == expected_cache_version
+
+
+@pytest.mark.parametrize(
+    "tools",
+    [
+        pytest.param(
+            [
+                types.Tool(
+                    retrieval=types.Retrieval(
+                        vertex_ai_search=types.VertexAISearch(
+                            datastore=(
+                                "projects/p/locations/global/collections/"
+                                "default_collection/dataStores/ds"
+                            )
+                        )
+                    )
+                )
+            ],
+            id="vertex_ai_search",
+        ),
+        pytest.param(
+            [types.Tool(google_search=types.GoogleSearch())],
+            id="google_search",
+        ),
+        pytest.param(
+            [types.Tool(google_search_retrieval=types.GoogleSearchRetrieval())],
+            id="google_search_retrieval",
+        ),
+        pytest.param(
+            [types.Tool(enterprise_web_search=types.EnterpriseWebSearch())],
+            id="enterprise_web_search",
+        ),
+        pytest.param(
+            [types.Tool(google_maps=types.GoogleMaps())],
+            id="google_maps",
+        ),
+        pytest.param(
+            [types.Tool(url_context=types.UrlContext())],
+            id="url_context",
+        ),
+        pytest.param(
+            [types.Tool(file_search=types.FileSearch())],
+            id="file_search",
+        ),
+        pytest.param(
+            [types.Tool(parallel_ai_search=types.ToolParallelAiSearch())],
+            id="parallel_ai_search",
+        ),
+        pytest.param(
+            [types.Tool(exa_ai_search=types.ToolExaAiSearch())],
+            id="exa_ai_search",
+        ),
+        pytest.param(
+            [
+                types.Tool(google_search=types.GoogleSearch()),
+                types.Tool(url_context=types.UrlContext()),
+            ],
+            id="multiple_grounding_tools",
+        ),
+        pytest.param(
+            [
+                types.Tool(
+                    retrieval=types.Retrieval(
+                        vertex_ai_search=types.VertexAISearch(
+                            datastore=(
+                                "projects/p/locations/global/collections/"
+                                "default_collection/dataStores/ds"
+                            )
+                        )
+                    ),
+                    function_declarations=[],
+                )
+            ],
+            id="grounding_with_empty_function_declarations",
+        ),
+        pytest.param(
+            [
+                types.Tool(google_search=types.GoogleSearch()),
+                types.Tool(),
+            ],
+            id="grounding_with_empty_sibling_tool",
+        ),
+        pytest.param(
+            [
+                types.Tool(
+                    retrieval=types.Retrieval(
+                        vertex_ai_search=types.VertexAISearch(
+                            datastore=(
+                                "projects/p/locations/global/collections/"
+                                "default_collection/dataStores/ds"
+                            )
+                        )
+                    )
+                ),
+                types.Tool(function_declarations=[]),
+            ],
+            id="grounding_with_empty_sibling_function_declarations",
+        ),
+    ],
+)
+async def test_warns_on_any_mode_with_grounding_only_tools(
+    gemini_llm, llm_request, generate_content_response, caplog, tools
+):
+  """Logs a warning when ANY mode is used with only built-in grounding tools."""
+  llm_request.config = types.GenerateContentConfig(
+      tools=tools,
+      tool_config=types.ToolConfig(
+          function_calling_config=types.FunctionCallingConfig(
+              mode=types.FunctionCallingConfigMode.ANY
+          )
+      ),
+  )
+
+  with mock.patch.object(gemini_llm, "api_client") as mock_client:
+
+    async def mock_coro():
+      return generate_content_response
+
+    mock_client.aio.models.generate_content.return_value = mock_coro()
+
+    with caplog.at_level(logging.WARNING, logger="google_adk"):
+      async for _ in gemini_llm.generate_content_async(
+          llm_request, stream=False
+      ):
+        pass
+
+  warnings_logged = [
+      record
+      for record in caplog.records
+      if record.levelno == logging.WARNING
+      and "FunctionCallingConfigMode.ANY" in record.getMessage()
+  ]
+  assert len(warnings_logged) == 1
+  assert warnings_logged[0].name == "google_adk.google.adk.models.google_llm"
+  assert "FunctionCallingConfigMode.AUTO" in warnings_logged[0].getMessage()
+  assert "allowed_function_names" in warnings_logged[0].getMessage()
+  _, call_kwargs = mock_client.aio.models.generate_content.call_args
+  assert (
+      call_kwargs["config"].tool_config.function_calling_config.mode
+      == types.FunctionCallingConfigMode.ANY
+  )
+
+
+@pytest.mark.parametrize(
+    "mutator",
+    [
+        pytest.param(
+            lambda cfg: setattr(
+                cfg,
+                "tool_config",
+                types.ToolConfig(
+                    function_calling_config=types.FunctionCallingConfig(
+                        mode=types.FunctionCallingConfigMode.ANY,
+                        allowed_function_names=["vertex_ai_search"],
+                    )
+                ),
+            ),
+            id="with_allowed_function_names",
+        ),
+        pytest.param(
+            lambda cfg: setattr(
+                cfg,
+                "tool_config",
+                {"function_calling_config": {"mode": "ANY"}},
+            ),
+            id="dict_tool_config_snake_case",
+        ),
+        pytest.param(
+            lambda cfg: setattr(
+                cfg,
+                "tool_config",
+                {"functionCallingConfig": {"mode": "any"}},
+            ),
+            id="dict_tool_config_camel_case_lowercase",
+        ),
+        pytest.param(
+            lambda cfg: setattr(
+                cfg.tool_config.function_calling_config, "mode", "any"
+            ),
+            id="post_construction_lowercase_mode",
+        ),
+    ],
+)
+async def test_warns_on_any_mode_tool_config_variants(
+    gemini_llm, llm_request, generate_content_response, caplog, mutator
+):
+  """Logs a warning across typed, dict-mutated, and lowercase ANY configs."""
+  llm_request.config = types.GenerateContentConfig(
+      tools=[types.Tool(google_search=types.GoogleSearch())],
+      tool_config=types.ToolConfig(
+          function_calling_config=types.FunctionCallingConfig(
+              mode=types.FunctionCallingConfigMode.AUTO
+          )
+      ),
+  )
+  mutator(llm_request.config)
+
+  with mock.patch.object(gemini_llm, "api_client") as mock_client:
+
+    async def mock_coro():
+      return generate_content_response
+
+    mock_client.aio.models.generate_content.return_value = mock_coro()
+
+    with caplog.at_level(logging.WARNING, logger="google_adk"):
+      async for _ in gemini_llm.generate_content_async(
+          llm_request, stream=False
+      ):
+        pass
+
+  warnings_logged = [
+      record
+      for record in caplog.records
+      if record.levelno == logging.WARNING
+      and "FunctionCallingConfigMode.ANY" in record.getMessage()
+  ]
+  assert len(warnings_logged) == 1
+  assert warnings_logged[0].name == "google_adk.google.adk.models.google_llm"
+
+
+async def test_vertex_ai_search_tool_with_any_mode_logs_warning(
+    gemini_llm, llm_request, generate_content_response, caplog
+):
+  """Logs a warning when VertexAiSearchTool populates a request with ANY."""
+  llm_request.model = "gemini-2.5-flash"
+  llm_request.config = types.GenerateContentConfig(
+      tool_config=types.ToolConfig(
+          function_calling_config=types.FunctionCallingConfig(
+              mode=types.FunctionCallingConfigMode.ANY
+          )
+      )
+  )
+  tool = VertexAiSearchTool(
+      data_store_id=(
+          "projects/p/locations/global/collections/"
+          "default_collection/dataStores/ds"
+      )
+  )
+  await tool.process_llm_request(
+      tool_context=mock.MagicMock(),
+      llm_request=llm_request,
+  )
+
+  with mock.patch.object(gemini_llm, "api_client") as mock_client:
+
+    async def mock_coro():
+      return generate_content_response
+
+    mock_client.aio.models.generate_content.return_value = mock_coro()
+
+    with caplog.at_level(logging.WARNING, logger="google_adk"):
+      async for _ in gemini_llm.generate_content_async(
+          llm_request, stream=False
+      ):
+        pass
+
+  warnings_logged = [
+      record
+      for record in caplog.records
+      if record.levelno == logging.WARNING
+      and "FunctionCallingConfigMode.ANY" in record.getMessage()
+  ]
+  assert len(warnings_logged) == 1
+  assert warnings_logged[0].name == "google_adk.google.adk.models.google_llm"
+  _, call_kwargs = mock_client.aio.models.generate_content.call_args
+  assert (
+      call_kwargs["config"].tool_config.function_calling_config.mode
+      == types.FunctionCallingConfigMode.ANY
+  )
+
+
+async def test_stream_warns_on_any_mode_with_grounding_only_tools(
+    gemini_llm, llm_request, generate_content_response, caplog
+):
+  """Logs a warning on streaming calls when ANY mode has only grounding."""
+  llm_request.config = types.GenerateContentConfig(
+      tools=[types.Tool(google_search=types.GoogleSearch())],
+      tool_config=types.ToolConfig(
+          function_calling_config=types.FunctionCallingConfig(
+              mode=types.FunctionCallingConfigMode.ANY
+          )
+      ),
+  )
+
+  with mock.patch.object(gemini_llm, "api_client") as mock_client:
+
+    async def mock_coro():
+      return MockAsyncIterator([generate_content_response])
+
+    mock_client.aio.models.generate_content_stream.return_value = mock_coro()
+
+    with caplog.at_level(logging.WARNING, logger="google_adk"):
+      async for _ in gemini_llm.generate_content_async(
+          llm_request, stream=True
+      ):
+        pass
+
+  warnings_logged = [
+      record
+      for record in caplog.records
+      if record.levelno == logging.WARNING
+      and "FunctionCallingConfigMode.ANY" in record.getMessage()
+  ]
+  assert len(warnings_logged) == 1
+  assert warnings_logged[0].name == "google_adk.google.adk.models.google_llm"
+  assert "FunctionCallingConfigMode.AUTO" in warnings_logged[0].getMessage()
+  _, call_kwargs = mock_client.aio.models.generate_content_stream.call_args
+  assert (
+      call_kwargs["config"].tool_config.function_calling_config.mode
+      == types.FunctionCallingConfigMode.ANY
+  )
+
+
+def _sample_callable_tool() -> str:
+  return "ok"
+
+
+@pytest.mark.parametrize(
+    "tools,mode",
+    [
+        pytest.param(
+            [types.Tool(google_search=types.GoogleSearch())],
+            types.FunctionCallingConfigMode.AUTO,
+            id="auto_mode",
+        ),
+        pytest.param(
+            [types.Tool(google_search=types.GoogleSearch())],
+            types.FunctionCallingConfigMode.VALIDATED,
+            id="validated_mode",
+        ),
+        pytest.param(
+            [types.Tool(google_search=types.GoogleSearch())],
+            types.FunctionCallingConfigMode.NONE,
+            id="none_mode",
+        ),
+        pytest.param(
+            [types.Tool(google_search=types.GoogleSearch())],
+            None,
+            id="unset_tool_config",
+        ),
+        pytest.param(
+            [
+                types.Tool(google_search=types.GoogleSearch()),
+                types.Tool(
+                    function_declarations=[
+                        types.FunctionDeclaration(name="my_func")
+                    ]
+                ),
+            ],
+            types.FunctionCallingConfigMode.ANY,
+            id="grounding_plus_function_declaration",
+        ),
+        pytest.param(
+            [
+                types.Tool(
+                    google_search=types.GoogleSearch(),
+                    function_declarations=[
+                        types.FunctionDeclaration(name="my_func")
+                    ],
+                )
+            ],
+            types.FunctionCallingConfigMode.ANY,
+            id="single_tool_with_grounding_and_function_declaration",
+        ),
+        pytest.param(
+            [types.Tool(code_execution=types.ToolCodeExecution())],
+            types.FunctionCallingConfigMode.ANY,
+            id="code_execution_only",
+        ),
+        pytest.param(
+            [
+                types.Tool(google_search=types.GoogleSearch()),
+                types.Tool(code_execution=types.ToolCodeExecution()),
+            ],
+            types.FunctionCallingConfigMode.ANY,
+            id="grounding_plus_code_execution",
+        ),
+        pytest.param(
+            [
+                types.Tool(google_search=types.GoogleSearch()),
+                types.Tool(computer_use=types.ComputerUse()),
+            ],
+            types.FunctionCallingConfigMode.ANY,
+            id="grounding_plus_computer_use",
+        ),
+        pytest.param(
+            [
+                types.Tool(google_search=types.GoogleSearch()),
+                types.Tool(mcp_servers=[types.McpServer(name="my_server")]),
+            ],
+            types.FunctionCallingConfigMode.ANY,
+            id="grounding_plus_mcp_servers",
+        ),
+        pytest.param(
+            [
+                types.Tool(google_search=types.GoogleSearch()),
+                _sample_callable_tool,
+            ],
+            types.FunctionCallingConfigMode.ANY,
+            id="grounding_plus_callable_tool",
+        ),
+        pytest.param(
+            [],
+            types.FunctionCallingConfigMode.ANY,
+            id="empty_tools",
+        ),
+        pytest.param(
+            [types.Tool()],
+            types.FunctionCallingConfigMode.ANY,
+            id="empty_tool_object",
+        ),
+        pytest.param(
+            [types.Tool(function_declarations=[])],
+            types.FunctionCallingConfigMode.ANY,
+            id="empty_function_declarations_only",
+        ),
+    ],
+)
+async def test_no_warning_for_valid_mode_or_non_grounding_tools(
+    gemini_llm, llm_request, generate_content_response, caplog, tools, mode
+):
+  """Does not warn when mode is not ANY or non-grounding tools are present."""
+  tool_config = (
+      types.ToolConfig(
+          function_calling_config=types.FunctionCallingConfig(mode=mode)
+      )
+      if mode is not None
+      else None
+  )
+  llm_request.config = types.GenerateContentConfig(
+      tools=tools,
+      tool_config=tool_config,
+  )
+
+  with mock.patch.object(gemini_llm, "api_client") as mock_client:
+
+    async def mock_coro():
+      return generate_content_response
+
+    mock_client.aio.models.generate_content.return_value = mock_coro()
+
+    with caplog.at_level(logging.WARNING, logger="google_adk"):
+      async for _ in gemini_llm.generate_content_async(
+          llm_request, stream=False
+      ):
+        pass
+
+  warnings_logged = [
+      record
+      for record in caplog.records
+      if record.levelno == logging.WARNING
+      and "FunctionCallingConfigMode.ANY" in record.getMessage()
+  ]
+  assert not warnings_logged
+
+
+async def test_interactions_api_does_not_warn_on_any_mode_with_grounding_only(
+    llm_request, caplog
+):
+  """Does not warn on Interactions API where tool_config is not forwarded."""
+  gemini = Gemini(model="gemini-2.5-flash", use_interactions_api=True)
+  llm_request.config = types.GenerateContentConfig(
+      tools=[types.Tool(google_search=types.GoogleSearch())],
+      tool_config=types.ToolConfig(
+          function_calling_config=types.FunctionCallingConfig(
+              mode=types.FunctionCallingConfigMode.ANY
+          )
+      ),
+  )
+
+  async def generate_via_interactions(_llm_request, _stream):
+    yield LlmResponse(
+        content=Content(
+            role="model", parts=[Part.from_text(text="interaction response")]
+        )
+    )
+
+  with mock.patch.object(
+      gemini,
+      "_generate_content_via_interactions",
+      new=generate_via_interactions,
+  ):
+    with caplog.at_level(logging.WARNING, logger="google_adk"):
+      async for _ in gemini.generate_content_async(llm_request, stream=False):
+        pass
+
+  warnings_logged = [
+      record
+      for record in caplog.records
+      if record.levelno == logging.WARNING
+      and "FunctionCallingConfigMode.ANY" in record.getMessage()
+  ]
+  assert not warnings_logged

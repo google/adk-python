@@ -28,6 +28,8 @@ from typing import TYPE_CHECKING
 from google.genai import types
 
 from ..agents.context_cache_config import ContextCacheConfig
+from ..utils._genai_api_version import default_gemini_api_version as _default_gemini_api_version
+from ..utils._genai_api_version import with_default_api_version as _with_default_api_version
 from .cache_metadata import CacheMetadata
 from .llm_request import LlmRequest
 from .llm_response import LlmResponse
@@ -38,6 +40,12 @@ logger = logging.getLogger("google_adk." + __name__)
 # opaque tuned-model and endpoint IDs, the server remains authoritative.
 _GEMINI_2_5_MIN_CACHE_TOKENS = 2048
 _GEMINI_3_MIN_CACHE_TOKENS = 4096
+_EXPLICIT_CACHING_UNSUPPORTED_SUBSTRINGS = (
+    "does not support explicit context caching",
+    "explicit caching is not supported for ",
+    "is not supported for context caching",
+)
+_models_without_explicit_caching: set[tuple[str, str]] = set()
 
 if TYPE_CHECKING:
   from google.genai import Client
@@ -51,6 +59,14 @@ def _minimum_cache_tokens(model: str | None) -> int | None:
   if model_name.startswith("gemini-3"):
     return _GEMINI_3_MIN_CACHE_TOKENS
   return None
+
+
+def _is_explicit_caching_unsupported(error: Exception) -> bool:
+  """Return whether an API error reports no explicit caching for the model."""
+  message = str(error).lower()
+  return any(
+      phrase in message for phrase in _EXPLICIT_CACHING_UNSUPPORTED_SUBSTRINGS
+  )
 
 
 def _require_cache_config(llm_request: LlmRequest) -> ContextCacheConfig:
@@ -86,13 +102,26 @@ class GeminiContextCacheManager:
   cache compatibility and implements efficient caching strategies.
   """
 
-  def __init__(self, genai_client: Client):
+  def __init__(
+      self,
+      genai_client: Client,
+      *,
+      api_version: str | None = None,
+  ):
     """Initialize cache manager with shared client.
 
     Args:
         genai_client: The GenAI client to use for cache operations.
+        api_version: Optional per-request API version for cache operations.
+            When omitted, default Gemini Developer API clients fall back to
+            ``v1beta``.
     """
     self.genai_client = genai_client
+    self._api_version = (
+        api_version
+        if api_version is not None
+        else _default_gemini_api_version(genai_client)
+    )
 
   async def handle_context_caching(
       self, llm_request: LlmRequest
@@ -137,8 +166,11 @@ class GeminiContextCacheManager:
         # Invalid cache - clean it up and check if we should create new one
         old_cache_metadata = llm_request.cache_metadata
 
-        # Only cleanup if there's an active cache
-        if old_cache_metadata.cache_name is not None:
+        # Only cleanup an active cache that this manager created
+        if (
+            old_cache_metadata.cache_name is not None
+            and old_cache_metadata.created_at is not None
+        ):
           logger.debug(
               "Cache is invalid, cleaning up: %s",
               old_cache_metadata.cache_name,
@@ -185,6 +217,8 @@ class GeminiContextCacheManager:
               "(contents_count=%d)",
               cache_contents_count,
           )
+          if llm_request.config:
+            llm_request.config.cached_content = None
           return CacheMetadata(
               fingerprint=current_fingerprint,
               contents_count=cache_contents_count,
@@ -202,13 +236,35 @@ class GeminiContextCacheManager:
         fingerprint = self._generate_cache_fingerprint(
             llm_request, cache_contents_count
         )
+        if llm_request.config:
+          llm_request.config.cached_content = None
         return CacheMetadata(
             fingerprint=fingerprint,
             contents_count=cache_contents_count,
         )
 
-    # No existing cache metadata - return fingerprint-only metadata
-    # We don't create cache without previous fingerprint to match
+    # No existing cache metadata - check for a pre-created cached_content seed
+    if llm_request.config and llm_request.config.cached_content:
+      cache_name = llm_request.config.cached_content
+      logger.info(
+          "Attaching pre-created context cache on initial request: %s",
+          cache_name,
+      )
+      cache_config = _require_cache_config(llm_request)
+      # Seed cache covers static instructions/tools (0 dynamic contents)
+      fingerprint = self._generate_cache_fingerprint(llm_request, 0)
+      self._apply_cache_to_request(llm_request, cache_name, 0)
+      return CacheMetadata(
+          cache_name=cache_name,
+          expire_time=time.time() + cache_config.ttl_seconds,
+          fingerprint=fingerprint,
+          invocations_used=1,
+          contents_count=0,
+          # This manager did not create the cache, so it never deletes it.
+          created_at=None,
+      )
+
+    # We don't create a dynamic session cache without a previous fingerprint
     logger.debug(
         "No existing cache metadata, creating fingerprint-only metadata"
     )
@@ -278,6 +334,18 @@ class GeminiContextCacheManager:
     if cache_name is None or expire_time is None or invocations_used is None:
       return False
     cache_config = _require_cache_config(llm_request)
+
+    # Check if an externally created seed cache was changed or unset
+    current_seed = (
+        llm_request.config.cached_content if llm_request.config else None
+    )
+    if cache_metadata.created_at is None and current_seed != cache_name:
+      logger.debug(
+          "Seed cache changed or unset (was %s, now %s)",
+          cache_name,
+          current_seed,
+      )
+      return False
 
     # Check if cache has expired
     if time.time() >= expire_time:
@@ -393,6 +461,13 @@ class GeminiContextCacheManager:
         Cache metadata if successful, None otherwise
     """
     cache_config = _require_cache_config(llm_request)
+    model = _require_model(llm_request)
+    refusal_key = (
+        json.dumps(self._cache_scope(), sort_keys=True, default=str),
+        model,
+    )
+    if refusal_key in _models_without_explicit_caching:
+      return None
 
     # Check if we have token count from previous response for cache size validation
     if llm_request.cacheable_contents_token_count is None:
@@ -421,7 +496,7 @@ class GeminiContextCacheManager:
     cacheable_prefix_tokens = self._estimate_cacheable_prefix_tokens(
         llm_request, cache_contents_count
     )
-    minimum_cache_tokens = _minimum_cache_tokens(llm_request.model)
+    minimum_cache_tokens = _minimum_cache_tokens(model)
     if (
         minimum_cache_tokens is not None
         and cacheable_prefix_tokens < minimum_cache_tokens
@@ -437,6 +512,16 @@ class GeminiContextCacheManager:
       # Create cache using Gemini API directly
       return await self._create_gemini_cache(llm_request, cache_contents_count)
     except Exception as e:
+      if _is_explicit_caching_unsupported(e):
+        if refusal_key not in _models_without_explicit_caching:
+          _models_without_explicit_caching.add(refusal_key)
+          logger.warning(
+              "Model %s does not support explicit context caching; "
+              "ContextCacheConfig has no effect for this model and requests "
+              "will be sent without an explicit cache.",
+              model,
+          )
+        return None
       logger.warning("Failed to create cache: %s", e)
       return None
 
@@ -455,6 +540,8 @@ class GeminiContextCacheManager:
     base_url = getattr(http_options, "base_url", None)
     if base_url:
       scope["base_url"] = base_url
+    if self._api_version is not None:
+      scope["api_version"] = self._api_version
     return scope
 
   def _estimate_request_tokens(
@@ -586,8 +673,12 @@ class GeminiContextCacheManager:
         cache_config.tool_config = llm_request.config.tool_config
 
       # Pass through HTTP options (e.g. timeout) from cache config
-      if cache_request_config.create_http_options:
-        cache_config.http_options = cache_request_config.create_http_options
+      cache_http_options = _with_default_api_version(
+          cache_request_config.create_http_options,
+          self._api_version,
+      )
+      if cache_http_options is not None:
+        cache_config.http_options = cache_http_options
 
       span.set_attribute("cache_contents_count", cache_contents_count)
       span.set_attribute("model", model)
@@ -638,7 +729,15 @@ class GeminiContextCacheManager:
     """
     logger.debug("Attempting to delete cache: %s", cache_name)
     try:
-      await self.genai_client.aio.caches.delete(name=cache_name)
+      if self._api_version is not None:
+        await self.genai_client.aio.caches.delete(
+            name=cache_name,
+            config=types.DeleteCachedContentConfig(
+                http_options=types.HttpOptions(api_version=self._api_version)
+            ),
+        )
+      else:
+        await self.genai_client.aio.caches.delete(name=cache_name)
       logger.info("Cache cleaned up: %s", cache_name)
     except Exception as e:
       logger.warning("Failed to cleanup cache %s: %s", cache_name, e)

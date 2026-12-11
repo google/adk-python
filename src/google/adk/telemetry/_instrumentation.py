@@ -129,7 +129,7 @@ async def stream_in_scope(
   created somewhere else. `context_api.detach` does not raise on that; it logs
   "Failed to detach context" and carries on, leaving the scope's span attached
   to the consumer's context for good, so everything traced there afterwards is
-  parented to a span that has already ended (b/485899016).
+  parented to a span that has already ended.
 
   Attaching around each drive keeps every attach/detach pair inside one
   uninterrupted stretch of this generator's body, where the context cannot
@@ -229,7 +229,7 @@ class _AgentInvocationScope(_Accumulator):
 
 
 @dataclasses.dataclass(kw_only=True)
-class _WorkflowScope(_Accumulator):
+class WorkflowScope(_Accumulator):
   """State accumulated across one `invoke_workflow`, root or nested.
 
   Exactly one `invoke_workflow` per turn is unnested, so the root instance is
@@ -249,7 +249,7 @@ class _WorkflowScope(_Accumulator):
   workflow_name: str | None
   """The name the datapoint is filed under. Set by the reporting span."""
 
-  parent: _WorkflowScope | None
+  parent: WorkflowScope | None
   """The enclosing scope, None on the root. Its presence is what
   `gen_ai.workflow.nested` reports."""
 
@@ -266,13 +266,13 @@ class _WorkflowScope(_Accumulator):
   Published by `node_tracing._use_invoke_workflow_span` rather than attached, so
   the runner can hand the scope it opened to its root workflow."""
 
-  def self_and_enclosing(self) -> Iterator[_WorkflowScope]:
+  def self_and_enclosing(self) -> Iterator[WorkflowScope]:
     """Yields this scope, then each one enclosing it, outermost last.
 
     What a call spends belongs to every workflow it ran inside, so anything
     accumulated per call walks this chain rather than stopping here.
     """
-    scope: _WorkflowScope | None = self
+    scope: WorkflowScope | None = self
     while scope is not None:
       yield scope
       scope = scope.parent
@@ -385,7 +385,7 @@ def record_invocation(
     entrypoint_node: BaseNode | None,
     conversation_id: str,
     run_config: RunConfig | None = None,
-) -> Iterator[tuple[context_api.Context, _WorkflowScope | None]]:
+) -> Iterator[tuple[context_api.Context, WorkflowScope | None]]:
   """Top-level invocation span for a runner invocation.
 
   Schema v1 emits the legacy ``invocation`` span. Schema v2 replaces it with an
@@ -407,8 +407,7 @@ def record_invocation(
     entrypoint's scope for its root node to run in (see
     `node_tracing.TelemetryContext._entrypoint_scope`); None for any other
     entrypoint. The context is handed back by value rather than attached: pass
-    it to `stream_in_scope` to drive the invocation's events under it
-    (b/485899016).
+    it to `stream_in_scope` to drive the invocation's events under it.
   """
   from . import node_tracing
   from ..workflow._workflow import Workflow
@@ -433,6 +432,37 @@ def record_invocation(
     yield otel_context, (
         _workflow_scope(otel_context) if entrypoint_workflow else None
     )
+
+
+def set_invocation_id(
+    otel_context: context_api.Context,
+    invocation_id: str,
+) -> None:
+  """Stamps ``gcp.vertex.agent.invocation_id`` on an invocation workflow span.
+
+  ``record_invocation`` opens the entrypoint ``invoke_workflow`` span before
+  the runner creates or resolves ``InvocationContext``, so the runner stamps
+  the id here once it is known. Leaves schema v1's bare ``invocation`` span
+  untouched and never mutates an enclosing workflow's span.
+
+  Args:
+    otel_context: The invocation context returned by :func:`record_invocation`
+      (or a workflow scope's ``otel_context``).
+    invocation_id: The resolved ``InvocationContext.invocation_id``.
+  """
+  if not invocation_id:
+    return
+  scope = _workflow_scope(otel_context)
+  if scope is None:
+    return
+  span = trace.get_current_span(otel_context)
+  # Only stamp when ``otel_context`` owns this workflow span, not when it
+  # merely inherited an enclosing workflow's scope (for example, a schema v1
+  # BaseAgent started via AgentTool inside a workflow).
+  if span is not trace.get_current_span(scope.otel_context):
+    return
+  if span.is_recording():
+    span.set_attribute("gcp.vertex.agent.invocation_id", invocation_id)
 
 
 @dataclasses.dataclass
@@ -568,9 +598,12 @@ class InferenceScope:
   """When the inference span started, in `time.time_ns` nanoseconds. For a span
   that records no start time (sampled out, or no tracer provider), when it
   opened."""
+  ended_at: float | None = None
+  """When the inference span was ended, in `time.monotonic` seconds. A span
+  that records no end time (sampled out, or no tracer provider) is timed to
+  here."""
   _last_chunk_received_ns: int | None = None
   _llm_responses: list[LlmResponse] = dataclasses.field(default_factory=list)
-  _inference_span_ended: bool = False
 
   @property
   def llm_responses(self) -> list[LlmResponse]:
@@ -582,7 +615,7 @@ class InferenceScope:
     self._llm_responses.append(response)
     # Anything after the span ended (a second complete response) is neither
     # traced nor timed, but still counts for the metrics.
-    if self._inference_span_ended:
+    if self.ended_at is not None:
       return
 
     # A stream's aggregate (`partial=False`) is assembled by ADK rather than
@@ -609,7 +642,7 @@ class InferenceScope:
         and (exit_stack := self.span._exit_stack) is not None  # pylint: disable=protected-access
     ):
       exit_stack.close()
-      self._inference_span_ended = True
+      self.ended_at = time.monotonic()
 
   def _record_chunk_timing(self, response: LlmResponse) -> None:
     """Records the wait for ``response``, if it is a chunk being timed.
@@ -705,7 +738,7 @@ def _flush_invoke_agent_metrics(
   )
 
 
-def _flush_workflow_metrics(scope: _WorkflowScope) -> None:
+def _flush_workflow_metrics(scope: WorkflowScope) -> None:
   """Flushes one workflow's metrics; called once, by the scope's owner."""
   nested = scope.parent is not None
   # We always record call counts because a count of 0 is a valid, accurate
@@ -765,18 +798,18 @@ def inference_scope(
 
 def _workflow_scope(
     otel_context: context_api.Context | None = None,
-) -> _WorkflowScope | None:
+) -> WorkflowScope | None:
   """Returns the innermost workflow scope, whose totals these are.
 
   Args:
     otel_context: Context to read from; defaults to the one in force.
   """
   value = context_api.get_value(_WORKFLOW_SCOPE_KEY, otel_context)
-  return value if isinstance(value, _WorkflowScope) else None
+  return value if isinstance(value, WorkflowScope) else None
 
 
 def _accumulating_scopes(
-    workflow_scope: _WorkflowScope | None,
+    workflow_scope: WorkflowScope | None,
 ) -> tuple[_Accumulator, ...]:
   """Returns every accumulating scope this call belongs to, outermost last.
 
@@ -807,7 +840,7 @@ def _busy_intervals() -> _BusyIntervals | None:
   return value if isinstance(value, _BusyIntervals) else None
 
 
-def _accumulate_tool_call(workflow_scope: _WorkflowScope | None) -> None:
+def _accumulate_tool_call(workflow_scope: WorkflowScope | None) -> None:
   """Counts one tool call against every scope it belongs to.
 
   Args:
@@ -817,7 +850,7 @@ def _accumulate_tool_call(workflow_scope: _WorkflowScope | None) -> None:
     scope.tool_call_count += 1
 
 
-def _accumulate_inference_call(workflow_scope: _WorkflowScope | None) -> None:
+def _accumulate_inference_call(workflow_scope: WorkflowScope | None) -> None:
   """Counts one model call against every scope it belongs to.
 
   Args:
@@ -827,7 +860,7 @@ def _accumulate_inference_call(workflow_scope: _WorkflowScope | None) -> None:
     scope.inference_call_count += 1
 
 
-def _accumulate_skill_load(workflow_scope: _WorkflowScope | None) -> None:
+def _accumulate_skill_load(workflow_scope: WorkflowScope | None) -> None:
   """Counts one skill load against every scope it belongs to.
 
   Args:
@@ -920,7 +953,7 @@ def attach_skill_telemetry(
 
 def _accumulate_tokens(
     usage: _token_usage.TokenUsage,
-    workflow_scope: _WorkflowScope | None,
+    workflow_scope: WorkflowScope | None,
 ) -> None:
   """Adds one model call's token usage to every scope it belongs to.
 
@@ -946,7 +979,7 @@ async def record_agent_invocation(
 
   The scope's context is published on ``scope.otel_context`` rather than
   attached, so a caller streaming events out of this block hands it to
-  `stream_in_scope` instead of holding a token across a yield (b/485899016).
+  `stream_in_scope` instead of holding a token across a yield.
   """
   start_time = time.monotonic()
   caught_error: Exception | None = None
@@ -1150,13 +1183,21 @@ async def record_inference_telemetry(
     if usage is not None:
       _accumulate_tokens(usage, workflow_scope)
     agent = invocation_context.agent
-    elapsed_s = _metrics.get_elapsed_s(tel_ctx.span, start_time)
+    elapsed_s = _metrics.get_elapsed_s(
+        tel_ctx.span, start_time, fallback_end=tel_ctx.ended_at
+    )
     try:
       if agent is not None and isinstance(
           tel_ctx.span, tracing.GenerateContentSpan
       ):
         _metrics.record_client_operation_duration(
             agent_name=agent.name,
+            elapsed_s=elapsed_s,
+            llm_request=llm_request,
+            responses=tel_ctx.llm_responses,
+            error=error,
+        )
+        _metrics.record_client_inference_duration(
             elapsed_s=elapsed_s,
             llm_request=llm_request,
             responses=tel_ctx.llm_responses,
@@ -1206,7 +1247,7 @@ def _dispatch_skill_telemetry(
     span: trace.Span,
     skill_telemetry: SkillTelemetry,
     invocation_context: InvocationContext,
-    workflow_scope: _WorkflowScope | None,
+    workflow_scope: WorkflowScope | None,
     error: Exception | None = None,
     error_type: str | None = None,
 ) -> None:

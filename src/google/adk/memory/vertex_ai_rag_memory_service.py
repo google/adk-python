@@ -28,7 +28,7 @@ from google.genai import types
 from typing_extensions import override
 
 from . import _utils
-from ..events._rewind_events import _apply_rewinds
+from ..events._rewind_events import get_active_events
 from ..utils._event_loop_cache import per_loop_value
 from .base_memory_service import BaseMemoryService
 from .base_memory_service import SearchMemoryResponse
@@ -233,7 +233,7 @@ class VertexAiRagMemoryService(BaseMemoryService):
       raise ValueError("rag_corpus must be set on every RAG resource.")
 
     output_lines = []
-    for event in _apply_rewinds(session.events):
+    for event in get_active_events(session.events):
       if not event.content or not event.content.parts:
         continue
       text_parts = [

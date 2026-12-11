@@ -29,6 +29,7 @@ from google.adk.workflow.utils._rehydration_utils import is_terminal_event
 from google.adk.workflow.utils._workflow_hitl_utils import create_request_input_event
 from google.genai import types
 from pydantic import BaseModel
+from pydantic import Field
 import pytest
 
 # --- _wrap_response ---
@@ -237,14 +238,121 @@ class TestValidateResumeResponse:
     with pytest.raises(ValueError, match="Failed to coerce data to array"):
       _validate_resume_response("not a list", schema)
 
-  def test_pydantic_type_validation(self):
+  def test_pydantic_type_schema_is_skipped(self):
+    """A stored schema is JSON, so a Python type is not validated against."""
+
     class User(BaseModel):
       name: str
       age: int
 
-    assert _validate_resume_response(
-        {"name": "Alice", "age": 30}, User
-    ) == User(name="Alice", age=30)
+    assert _validate_resume_response({"name": "Alice", "age": 30}, User) == {
+        "name": "Alice",
+        "age": 30,
+    }
+
+  def test_string_schema_is_not_evaluated(self, tmp_path):
+    """A schema string is ignored, not resolved as a Python expression."""
+    marker = tmp_path / "evaluated"
+    schema = f"__import__('pathlib').Path({str(marker)!r}).touch() or str"
+
+    assert _validate_resume_response("data", schema) == "data"
+    assert not marker.exists()
+
+  def test_object_schema_uses_declared_defaults_for_missing_fields(self):
+    """A partial resume answer keeps the optional fields' schema defaults."""
+
+    class Decision(BaseModel):
+      approved: bool
+      priority: int = 3
+      tags: list[str] = []
+      reviewer: str = "manager"
+      note: str | None = None
+
+    answer = _validate_resume_response(
+        {"approved": True}, Decision.model_json_schema()
+    )
+
+    assert answer == {
+        "approved": True,
+        "priority": 3,
+        "tags": [],
+        "reviewer": "manager",
+        "note": None,
+    }
+    # The next node rebuilds the model from this answer; it must not fail.
+    assert Decision.model_validate(answer) == Decision(approved=True)
+
+  def test_object_schema_explicit_values_override_declared_defaults(self):
+    """A provided optional field wins over its schema default."""
+
+    class Decision(BaseModel):
+      approved: bool
+      priority: int = 3
+      tags: list[str] = []
+      reviewer: str = "manager"
+
+    answer = _validate_resume_response(
+        {
+            "approved": False,
+            "priority": 7,
+            "tags": ["urgent"],
+            "reviewer": "director",
+        },
+        Decision.model_json_schema(),
+    )
+
+    assert answer == {
+        "approved": False,
+        "priority": 7,
+        "tags": ["urgent"],
+        "reviewer": "director",
+    }
+
+  def test_object_schema_leaves_out_omitted_fields_without_default(self):
+    """A default_factory field carries no JSON-schema default to restore."""
+
+    class Decision(BaseModel):
+      approved: bool
+      tags: list[str] = Field(default_factory=list)
+
+    answer = _validate_resume_response(
+        {"approved": True}, Decision.model_json_schema()
+    )
+
+    assert answer == {"approved": True}
+    # The downstream node rebuilds the model: the factory fills tags in.
+    assert Decision.model_validate(answer) == Decision(approved=True)
+
+  def test_object_schema_keeps_given_fields_without_default(self):
+    """An answer's own value for a no-default field is kept, including None."""
+
+    class Decision(BaseModel):
+      approved: bool
+      tags: list[str] | None = Field(default_factory=list)
+
+    answer = _validate_resume_response(
+        {"approved": True, "tags": None}, Decision.model_json_schema()
+    )
+    assert answer == {"approved": True, "tags": None}
+
+    answer = _validate_resume_response(
+        {"approved": True, "tags": ["urgent"]}, Decision.model_json_schema()
+    )
+    assert answer == {"approved": True, "tags": ["urgent"]}
+
+  def test_object_schema_missing_required_field_still_raises(self):
+    """Declared defaults do not fill in a required field."""
+    schema = {
+        "type": "object",
+        "properties": {
+            "approved": {"type": "boolean", "default": True},
+            "priority": {"type": "integer", "default": 3},
+        },
+        "required": ["approved"],
+    }
+
+    with pytest.raises(ValueError, match="Validation failed for object schema"):
+      _validate_resume_response({"priority": 1}, schema)
 
 
 # --- _reconstruct_node_states ---
@@ -528,6 +636,58 @@ class TestScanNodeEvents:
         "count": 42
     }
 
+  def test_scan_does_not_evaluate_a_string_schema_from_an_event(self, tmp_path):
+    """The model writes the request_input args, so a schema is never code."""
+    marker = tmp_path / "evaluated"
+    event_int = Event(
+        node_info=NodeInfo(path="/wf@1/node_a@1"),
+        invocation_id="test_id",
+        content=types.Content(
+            role="model",
+            parts=[
+                types.Part(
+                    function_call=types.FunctionCall(
+                        name="adk_request_input",
+                        id="interrupt-1",
+                        args={
+                            "message": "how many?",
+                            "response_schema": (
+                                "__import__('pathlib')"
+                                f".Path({str(marker)!r}).touch() or str"
+                            ),
+                        },
+                    )
+                )
+            ],
+        ),
+        long_running_tool_ids=["interrupt-1"],
+    )
+    event_fr = Event(
+        author="user",
+        content=types.Content(
+            parts=[
+                types.Part(
+                    function_response=types.FunctionResponse(
+                        id="interrupt-1",
+                        name="adk_request_input",
+                        response={"result": "a dozen"},
+                    )
+                )
+            ]
+        ),
+        invocation_id="test_id",
+    )
+
+    results = _reconstruct_node_states(
+        [event_int, event_fr],
+        "/wf@1",
+        invocation_id="test_id",
+        group_by_direct_child=True,
+    )
+
+    assert not marker.exists()
+    assert results["node_a@1"].resolved_responses["interrupt-1"] == "a dozen"
+
   def test_scan_records_error_code(self):
     """A node that raised is recovered as failed, not as an empty success."""
     event = Event(
@@ -614,6 +774,101 @@ class TestScanNodeEvents:
     )
 
     assert results["node_a@1"].error_code == "ValueError"
+    assert results["node_a@1"].output is None
+
+  def test_scan_error_clears_failed_attempt_result(self):
+    """A failure clears output, route, and transfer while keeping branch."""
+    attempt_event = Event(
+        author="node_a",
+        node_info=NodeInfo(path="/wf@1/node_a@1"),
+        branch="node_a@1",
+        output="stale",
+        actions=EventActions(
+            route="stale_route", transfer_to_agent="stale_agent"
+        ),
+        invocation_id="test_id",
+    )
+    error_event = Event(
+        author="node_a",
+        node_info=NodeInfo(path="/wf@1/node_a@1"),
+        branch="node_a@1",
+        error_code="ValueError",
+        error_message="boom",
+        invocation_id="test_id",
+    )
+
+    results = _reconstruct_node_states(
+        [attempt_event, error_event],
+        "/wf@1",
+        invocation_id="test_id",
+        group_by_direct_child=True,
+    )
+
+    state = results["node_a@1"]
+    assert state.error_code == "ValueError"
+    assert state.output is None
+    assert state.route is None
+    assert state.transfer_to_agent is None
+    assert state.branch == "node_a@1"
+
+  @pytest.mark.parametrize(
+      ("retry_event", "expected_route"),
+      [
+          (
+              Event(
+                  author="node_a",
+                  node_info=NodeInfo(path="/wf@1/node_a@1"),
+                  actions=EventActions(state_delta={"k": "v"}),
+                  invocation_id="test_id",
+              ),
+              None,
+          ),
+          (
+              Event(
+                  author="node_a",
+                  node_info=NodeInfo(path="/wf@1/node_a@1"),
+                  actions=EventActions(route="retry_route"),
+                  invocation_id="test_id",
+              ),
+              "retry_route",
+          ),
+      ],
+      ids=["state_delta_only", "route_only"],
+  )
+  def test_scan_retry_without_output_does_not_revive_failed_attempt_result(
+      self, retry_event: Event, expected_route: str | None
+  ):
+    """A retry with no output does not inherit a failed attempt's result."""
+    failed_attempt_event = Event(
+        author="node_a",
+        node_info=NodeInfo(path="/wf@1/node_a@1"),
+        output="stale",
+        actions=EventActions(
+            route="stale_route", transfer_to_agent="stale_agent"
+        ),
+        invocation_id="test_id",
+    )
+    error_event = Event(
+        author="node_a",
+        node_info=NodeInfo(path="/wf@1/node_a@1"),
+        error_code="ValueError",
+        error_message="boom",
+        invocation_id="test_id",
+    )
+
+    results = _reconstruct_node_states(
+        [failed_attempt_event, error_event, retry_event],
+        "/wf@1",
+        invocation_id="test_id",
+        group_by_direct_child=True,
+    )
+
+    state = results["node_a@1"]
+    assert state.error_code is None
+    assert state.output is None
+    assert state.route == expected_route
+    assert state.transfer_to_agent is None
+    assert state.finished_after_resume is True
 
   def test_scan_output_on_the_error_event_is_not_a_failure(self):
     """An LlmAgent node's output rides on the response event, which carries a

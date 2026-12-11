@@ -14,7 +14,6 @@
 
 """Tests for the BaseAuthCredentialExchanger class."""
 
-from typing import Optional
 from unittest.mock import MagicMock
 
 from google.adk.auth.auth_credential import AuthCredential
@@ -30,7 +29,7 @@ class MockAuthCredentialExchanger(BaseAuthCredentialExchanger):
   def exchange_credential(
       self,
       auth_scheme: AuthScheme,
-      auth_credential: Optional[AuthCredential] = None,
+      auth_credential: AuthCredential | None = None,
   ) -> AuthCredential:
     return AuthCredential(token="some-token")
 

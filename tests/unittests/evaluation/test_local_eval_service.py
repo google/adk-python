@@ -22,7 +22,6 @@ import re
 import sys
 import textwrap
 import threading
-from typing import Optional
 
 from google.adk import runners
 from google.adk.agents.base_agent import BaseAgent
@@ -41,6 +40,7 @@ from google.adk.evaluation.base_eval_service import InferenceStatus
 from google.adk.evaluation.conversation_scenarios import ConversationScenario
 from google.adk.evaluation.eval_case import Invocation
 from google.adk.evaluation.eval_case import SessionInput
+from google.adk.evaluation.eval_config import MultiRunConfig
 from google.adk.evaluation.eval_metrics import BaseCriterion
 from google.adk.evaluation.eval_metrics import EvalMetric
 from google.adk.evaluation.eval_metrics import EvalMetricResult
@@ -139,8 +139,8 @@ class FakeEvaluator(Evaluator):
   def evaluate_invocations(
       self,
       actual_invocations: list[Invocation],
-      expected_invocations: Optional[list[Invocation]] = None,
-      conversation_scenario: Optional[ConversationScenario] = None,
+      expected_invocations: list[Invocation] | None = None,
+      conversation_scenario: ConversationScenario | None = None,
   ) -> EvaluationResult:
     if expected_invocations is None:
       raise ValueError("expected_invocations is required for this metric.")
@@ -180,8 +180,8 @@ class FakeSingleSidedEvaluator(Evaluator):
   def evaluate_invocations(
       self,
       actual_invocations: list[Invocation],
-      expected_invocations: Optional[list[Invocation]] = None,
-      conversation_scenario: Optional[ConversationScenario] = None,
+      expected_invocations: list[Invocation] | None = None,
+      conversation_scenario: ConversationScenario | None = None,
   ) -> EvaluationResult:
     per_invocation_results = []
     for actual in actual_invocations:
@@ -217,8 +217,8 @@ class FakeInformationalEvaluator(Evaluator):
   def evaluate_invocations(
       self,
       actual_invocations: list[Invocation],
-      expected_invocations: Optional[list[Invocation]] = None,
-      conversation_scenario: Optional[ConversationScenario] = None,
+      expected_invocations: list[Invocation] | None = None,
+      conversation_scenario: ConversationScenario | None = None,
   ) -> EvaluationResult:
     per_invocation_results = []
     for i, actual in enumerate(actual_invocations):
@@ -2396,4 +2396,211 @@ async def test_toolset_close_error_is_logged(
       and record.levelno == logging.ERROR
       and "unexpected cleanup failure" in record.getMessage()
       for record in caplog.records
+  )
+
+
+@pytest.mark.asyncio
+async def test_evaluate_persists_multi_run_case_summaries_when_case_has_multiple_runs(
+    eval_service, mock_eval_set_results_manager, mocker
+):
+  """`evaluate` saves aggregated `MultiRunCaseSummary` entries for repeated runs.
+
+  Setup: two inference results for the same eval case (`repetition_index` 0 and
+    1), one passing at 1.0 and one failing at 0.6 against a 0.8 threshold.
+  Assert: `save_eval_set_result` receives `multi_run_case_summaries` with a
+    single summary whose `num_runs=2`, `passed_runs=1`, `failed_runs=1`, and
+    `pass_rate=0.5`.
+  """
+  eval_metric = EvalMetric(metric_name="response_match_score", threshold=0.8)
+  inf_0 = InferenceResult(
+      app_name="test_app",
+      eval_set_id="set1",
+      eval_case_id="case1",
+      session_id="s0",
+      status=InferenceStatus.SUCCESS,
+      repetition_index=0,
+  )
+  inf_1 = InferenceResult(
+      app_name="test_app",
+      eval_set_id="set1",
+      eval_case_id="case1",
+      session_id="s1",
+      status=InferenceStatus.SUCCESS,
+      repetition_index=1,
+  )
+
+  def _make_case_result(inf: InferenceResult, score: float) -> EvalCaseResult:
+    status = EvalStatus.PASSED if score >= 0.8 else EvalStatus.FAILED
+    metric_res = EvalMetricResult(
+        metric_name="response_match_score",
+        threshold=0.8,
+        score=score,
+        eval_status=status,
+    )
+    return EvalCaseResult(
+        eval_set_id="set1",
+        eval_id="case1",
+        final_eval_status=status,
+        overall_eval_metric_results=[metric_res],
+        eval_metric_result_per_invocation=[],
+        session_id=inf.session_id or "",
+        repetition_index=inf.repetition_index,
+    )
+
+  mocker.patch.object(
+      eval_service,
+      "_evaluate_single_inference_result",
+      side_effect=[
+          (inf_0, _make_case_result(inf_0, 1.0)),
+          (inf_1, _make_case_result(inf_1, 0.6)),
+      ],
+  )
+
+  request = EvaluateRequest(
+      inference_results=[inf_0, inf_1],
+      evaluate_config=EvaluateConfig(
+          eval_metrics=[eval_metric],
+          multi_run_config=MultiRunConfig(num_runs=2),
+      ),
+  )
+  _ = [res async for res in eval_service.evaluate(request)]
+
+  mock_eval_set_results_manager.save_eval_set_result.assert_called_once()
+  call_kwargs = (
+      mock_eval_set_results_manager.save_eval_set_result.call_args.kwargs
+  )
+  summaries = call_kwargs["multi_run_case_summaries"]
+  assert len(summaries) == 1
+  assert (
+      summaries[0].eval_id,
+      summaries[0].num_runs,
+      summaries[0].passed_runs,
+      summaries[0].failed_runs,
+      summaries[0].pass_rate,
+      summaries[0].final_eval_status,
+  ) == ("case1", 2, 1, 1, 0.5, EvalStatus.PASSED)
+
+
+class _RecordingResultsManager(EvalSetResultsManager):
+
+  def __init__(self):
+    self.saved = []
+
+  def get_eval_set_result(self, app_name, eval_set_result_id):
+    raise NotImplementedError()
+
+  def list_eval_set_results(self, app_name):
+    return []
+
+
+class _ThreeArgumentResultsManager(_RecordingResultsManager):
+
+  def save_eval_set_result(self, app_name, eval_set_id, eval_case_results):
+    self.saved.append((app_name, eval_set_id, eval_case_results, None))
+
+
+class _KwargsResultsManager(_RecordingResultsManager):
+
+  def save_eval_set_result(
+      self, app_name, eval_set_id, eval_case_results, **kwargs
+  ):
+    self.saved.append((
+        app_name,
+        eval_set_id,
+        eval_case_results,
+        kwargs.get("multi_run_case_summaries"),
+    ))
+
+
+class _VarPositionalResultsManager(_RecordingResultsManager):
+
+  def save_eval_set_result(
+      self, app_name, eval_set_id, eval_case_results, *multi_run_case_summaries
+  ):
+    self.saved.append((app_name, eval_set_id, eval_case_results, None))
+
+
+@pytest.mark.parametrize(
+    "multi_run_config",
+    [None, MultiRunConfig(num_runs=2)],
+    ids=["no_config", "config"],
+)
+@pytest.mark.parametrize(
+    "results_manager_class, receives_summaries",
+    [
+        (_ThreeArgumentResultsManager, False),
+        (_KwargsResultsManager, True),
+        (_VarPositionalResultsManager, False),
+    ],
+    ids=["three_arguments", "kwargs", "var_positional"],
+)
+@pytest.mark.asyncio
+async def test_evaluate_passes_multi_run_case_summaries_only_if_accepted(
+    dummy_agent,
+    mock_eval_sets_manager,
+    mocker,
+    multi_run_config,
+    results_manager_class,
+    receives_summaries,
+):
+  results_manager = results_manager_class()
+  eval_service = LocalEvalService(
+      root_agent=dummy_agent,
+      eval_sets_manager=mock_eval_sets_manager,
+      eval_set_results_manager=results_manager,
+  )
+  inference_results = [
+      InferenceResult(
+          app_name="test_app",
+          eval_set_id="set1",
+          eval_case_id="case1",
+          session_id=f"s{run}",
+          status=InferenceStatus.SUCCESS,
+          repetition_index=run,
+      )
+      for run in range(2)
+  ]
+  case_results = [
+      EvalCaseResult(
+          eval_set_id="set1",
+          eval_id="case1",
+          final_eval_status=EvalStatus.PASSED,
+          overall_eval_metric_results=[],
+          eval_metric_result_per_invocation=[],
+          session_id=inference_result.session_id,
+          repetition_index=inference_result.repetition_index,
+      )
+      for inference_result in inference_results
+  ]
+  mocker.patch.object(
+      eval_service,
+      "_evaluate_single_inference_result",
+      side_effect=list(zip(inference_results, case_results)),
+  )
+
+  request = EvaluateRequest(
+      inference_results=inference_results,
+      evaluate_config=EvaluateConfig(
+          eval_metrics=[], multi_run_config=multi_run_config
+      ),
+  )
+  _ = [res async for res in eval_service.evaluate(request)]
+
+  assert len(results_manager.saved) == 1
+  app_name, eval_set_id, saved_cases, summaries = results_manager.saved[0]
+  assert (app_name, eval_set_id) == ("test_app", "set1")
+  assert sorted(c.repetition_index for c in saved_cases) == [0, 1]
+  if receives_summaries:
+    assert [(s.eval_id, s.num_runs) for s in summaries] == [("case1", 2)]
+  else:
+    assert summaries is None
+
+
+def test_accepts_multi_run_case_summaries_if_signature_is_unreadable(mocker):
+  mocker.patch.object(
+      local_eval_service.inspect, "signature", side_effect=ValueError
+  )
+
+  assert local_eval_service._accepts_multi_run_case_summaries(
+      _ThreeArgumentResultsManager()
   )
