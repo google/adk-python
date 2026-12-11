@@ -339,6 +339,7 @@ class _DataclassPolicy:
   allowed_prefixes: tuple[str, ...] = ('*',)
   timeout_seconds: Optional[int] = 30
   workspace: Optional[Path] = None
+  labels: list[str] = dataclasses.field(default_factory=list)
 
 
 def test_from_config_parses_dataclass_argument():
@@ -476,3 +477,148 @@ tools:
 
   with pytest.raises(ValueError, match='allowed_command_prefix'):
     config_agent_utils.from_config(str(config_file))
+
+
+def test_from_config_rejects_string_for_tuple_field():
+  """A bare string for a tuple field raises instead of per-character entries."""
+  from google.adk.tools.tool_configs import ToolArgsConfig
+
+  class DataclassTool(BaseTool):
+
+    def __init__(self, policy: Optional[_DataclassPolicy] = None):
+      super().__init__(name='dataclass_tool', description='desc')
+      self.policy = policy
+
+    async def run_async(self, **kwargs):
+      pass
+
+  config = ToolArgsConfig(policy={'allowed_prefixes': 'ls *'})
+
+  with pytest.raises(ValueError, match='allowed_prefixes'):
+    DataclassTool.from_config(config, '')
+
+
+def test_from_config_rejects_string_for_list_field():
+  """A bare string for a list field raises instead of per-character entries."""
+  from google.adk.tools.tool_configs import ToolArgsConfig
+
+  class DataclassTool(BaseTool):
+
+    def __init__(self, policy: Optional[_DataclassPolicy] = None):
+      super().__init__(name='dataclass_tool', description='desc')
+      self.policy = policy
+
+    async def run_async(self, **kwargs):
+      pass
+
+  config = ToolArgsConfig(policy={'labels': 'ls'})
+
+  with pytest.raises(ValueError, match='labels'):
+    DataclassTool.from_config(config, '')
+
+
+def test_from_config_rejects_non_mapping_dataclass_argument():
+  """A scalar for a dataclass arg raises instead of being dropped."""
+  from google.adk.tools.tool_configs import ToolArgsConfig
+
+  class DataclassTool(BaseTool):
+
+    def __init__(self, policy: Optional[_DataclassPolicy] = None):
+      super().__init__(name='dataclass_tool', description='desc')
+      self.policy = policy
+
+    async def run_async(self, **kwargs):
+      pass
+
+  config = ToolArgsConfig(policy='ls')
+
+  with pytest.raises(ValueError, match='policy'):
+    DataclassTool.from_config(config, '')
+
+
+def test_from_config_rejects_string_for_list_argument():
+  """A bare string for a list arg raises instead of becoming a string."""
+  from google.adk.tools.tool_configs import ToolArgsConfig
+
+  class ListTool(BaseTool):
+
+    def __init__(self, corpora: Optional[list[str]] = None):
+      super().__init__(name='list_tool', description='desc')
+      self.corpora = corpora
+
+    async def run_async(self, **kwargs):
+      pass
+
+  config = ToolArgsConfig(corpora='contracts')
+
+  with pytest.raises(ValueError, match='corpora'):
+    ListTool.from_config(config, '')
+
+
+def test_from_config_rejects_string_policy_field_from_agent_yaml(tmp_path):
+  """A bare string for a policy sequence fails the YAML load."""
+  from google.adk.agents import config_agent_utils
+
+  config_file = tmp_path / 'agent.yaml'
+  config_file.write_text(
+      """\
+name: bash_agent
+model: gemini-2.5-flash
+instruction: test
+tools:
+  - name: google.adk.tools.bash_tool.ExecuteBashTool
+    args:
+      policy:
+        allowed_command_prefixes: "ls *"
+""",
+      encoding='utf-8',
+  )
+
+  with pytest.raises(ValueError, match='allowed_command_prefixes'):
+    config_agent_utils.from_config(str(config_file))
+
+
+def test_from_config_rejects_non_mapping_policy_from_agent_yaml(tmp_path):
+  """A scalar policy fails the YAML load instead of allowing everything."""
+  from google.adk.agents import config_agent_utils
+
+  config_file = tmp_path / 'agent.yaml'
+  config_file.write_text(
+      """\
+name: bash_agent
+model: gemini-2.5-flash
+instruction: test
+tools:
+  - name: google.adk.tools.bash_tool.ExecuteBashTool
+    args:
+      policy: ls
+""",
+      encoding='utf-8',
+  )
+
+  with pytest.raises(ValueError, match='BashToolPolicy'):
+    config_agent_utils.from_config(str(config_file))
+
+
+def test_from_config_keeps_default_policy_for_null_from_agent_yaml(tmp_path):
+  """An explicit null policy keeps the default policy."""
+  from google.adk.agents import config_agent_utils
+  from google.adk.tools.bash_tool import BashToolPolicy
+
+  config_file = tmp_path / 'agent.yaml'
+  config_file.write_text(
+      """\
+name: bash_agent
+model: gemini-2.5-flash
+instruction: test
+tools:
+  - name: google.adk.tools.bash_tool.ExecuteBashTool
+    args:
+      policy: null
+""",
+      encoding='utf-8',
+  )
+
+  agent = config_agent_utils.from_config(str(config_file))
+
+  assert agent.tools[0]._policy == BashToolPolicy()

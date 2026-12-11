@@ -79,8 +79,41 @@ def _build_path(path_type: type, value: Any, base_dir: str) -> Any:
   return path
 
 
+def _field_suffix(field_name: str) -> str:
+  return f" for {field_name}" if field_name else ""
+
+
+def _require_sequence(value: Any, field_name: str = "") -> None:
+  """Rejects a scalar where a list or tuple is declared.
+
+  Iterating a string yields its characters, so ``tuple("ls *")`` is
+  ``("l", "s", " ", "*")``: one configured entry silently becomes per-character
+  entries, and for a command allowlist that adds ``"*"``, allowing everything.
+  """
+  if isinstance(value, (str, bytes, bytearray, dict)) or not isinstance(
+      value, (list, tuple, set, frozenset)
+  ):
+    raise ValueError(
+        f"Expected a list of values{_field_suffix(field_name)}, got"
+        f" {type(value).__name__}: {value!r}."
+    )
+
+
+def _require_mapping(value: Any, dataclass_type: type, field_name: str) -> None:
+  """Rejects a scalar where a dataclass is declared.
+
+  Dropping the value instead would leave the dataclass on its defaults, and for
+  a policy that means a wider permission set than the config asked for.
+  """
+  if not isinstance(value, dict):
+    raise ValueError(
+        f"Expected a mapping{_field_suffix(field_name)} to build"
+        f" {dataclass_type.__name__}, got {type(value).__name__}: {value!r}."
+    )
+
+
 def _coerce_config_value(
-    annotation: object, value: Any, base_dir: str = ""
+    annotation: object, value: Any, base_dir: str = "", field_name: str = ""
 ) -> Any:
   """Coerces a config value to the declared type of a dataclass field."""
   if value is None:
@@ -89,19 +122,25 @@ def _coerce_config_value(
   origin = get_origin(annotation)
 
   if origin is tuple:
+    _require_sequence(value, field_name)
     args = get_args(annotation)
     if len(args) == 2 and args[1] is Ellipsis:
       return tuple(
-          _coerce_config_value(args[0], item, base_dir) for item in value
+          _coerce_config_value(args[0], item, base_dir, field_name)
+          for item in value
       )
     return tuple(
-        _coerce_config_value(arg, item, base_dir)
+        _coerce_config_value(arg, item, base_dir, field_name)
         for arg, item in zip(args, value)
     )
   if origin is list:
+    _require_sequence(value, field_name)
     args = get_args(annotation)
     item_type = args[0] if args else Any
-    return [_coerce_config_value(item_type, item, base_dir) for item in value]
+    return [
+        _coerce_config_value(item_type, item, base_dir, field_name)
+        for item in value
+    ]
   if origin is dict:
     return dict(value)
 
@@ -110,22 +149,29 @@ def _coerce_config_value(
       return _build_path(annotation, value, base_dir)
     if issubclass(annotation, BaseModel):
       return annotation.model_validate(value)
-    if dataclasses.is_dataclass(annotation) and isinstance(value, dict):
-      return _build_dataclass(annotation, value, base_dir)
+    if dataclasses.is_dataclass(annotation):
+      return _build_dataclass(annotation, value, base_dir, field_name)
     if annotation in (list, set, tuple, dict) and not isinstance(value, dict):
+      if annotation in (list, set, tuple):
+        _require_sequence(value, field_name)
       return annotation(value)
   return value
 
 
 def _build_dataclass(
-    dataclass_type: type, values: dict[str, Any], base_dir: str = ""
+    dataclass_type: type,
+    values: dict[str, Any],
+    base_dir: str = "",
+    field_name: str = "",
 ) -> Any:
   """Builds a plain dataclass from a config dict, coercing declared fields.
 
-  Unknown keys raise instead of being dropped: silently ignoring a misspelled
-  field would leave the dataclass on its default value, and for a policy that
-  means falling back to a wider permission set than the config asked for.
+  Unknown keys and non-mapping values raise instead of being dropped: silently
+  ignoring a misspelled field would leave the dataclass on its default value,
+  and for a policy that means falling back to a wider permission set than the
+  config asked for.
   """
+  _require_mapping(values, dataclass_type, field_name)
   field_types = get_type_hints(dataclass_type)
   fields = dataclasses.fields(dataclass_type)
   known = {field.name for field in fields}
@@ -138,7 +184,10 @@ def _build_dataclass(
     )
   kwargs = {
       field.name: _coerce_config_value(
-          field_types.get(field.name), values[field.name], base_dir
+          field_types.get(field.name),
+          values[field.name],
+          base_dir,
+          field.name,
       )
       for field in fields
       if field.name in values
@@ -354,19 +403,23 @@ class BaseTool(ABC):
           kwargs[param_name] = param_type.model_validate(value)
         elif inspect.isclass(param_type) and issubclass(param_type, PurePath):
           kwargs[param_name] = _build_path(param_type, value, config_dir)
-        elif (
-            inspect.isclass(param_type)
-            and dataclasses.is_dataclass(param_type)
-            and isinstance(value, dict)
+        elif inspect.isclass(param_type) and dataclasses.is_dataclass(
+            param_type
         ):
-          kwargs[param_name] = _build_dataclass(param_type, value, config_dir)
+          if value is not None:
+            kwargs[param_name] = _build_dataclass(
+                param_type, value, config_dir, param_name
+            )
         elif _is_callable_annotation(param_type):
           kwargs[param_name] = config_agent_utils.resolve_fully_qualified_name(
               value
           )
         elif param_type in (list, set, dict):
+          if param_type in (list, set):
+            _require_sequence(value, param_name)
           kwargs[param_name] = param_type(value)
         elif get_origin(param_type) is list:
+          _require_sequence(value, param_name)
           list_args = get_args(param_type)
           if inspect.isclass(list_args[0]) and issubclass(
               list_args[0], BaseModel
