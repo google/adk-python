@@ -240,3 +240,150 @@ async def test_manager_collects_results_in_finish_order():
   assert (first.agent_name, first.output) == ('fast', 'fast-out')
   assert (second.agent_name, second.output) == ('slow', 'slow-out')
   assert manager.pending == 0
+
+
+def _contents_text(request) -> str:
+  return ' '.join(p.text or '' for c in request.contents for p in c.parts or [])
+
+
+async def _collect(runner, manager, session_id, text='start'):
+  events = []
+  async for event in run_with_background_tasks(
+      runner,
+      manager,
+      user_id='u',
+      session_id=session_id,
+      new_message=_user_message(text),
+  ):
+    events.append(event)
+  return events
+
+
+def _follow_up_setup():
+  child_model = testing_utils.MockModel.create(
+      responses=['the secret is 7319', 'it was 7319']
+  )
+  child = LlmAgent(
+      name='child', description='Knows a secret.', model=child_model
+  )
+  parent_model = testing_utils.MockModel.create(
+      responses=[
+          types.Part.from_function_call(name='child', args={'request': 'go'}),
+          'asked the child',
+          types.Part.from_function_call(
+              name='child',
+              args={'request': 'what was the secret?', 'task_id': 'child-1'},
+          ),
+          'asked again',
+          'the child remembered 7319',
+      ]
+  )
+  manager = BackgroundTaskManager()
+  parent = LlmAgent(
+      name='parent',
+      model=parent_model,
+      tools=[BackgroundAgentTool(child, manager=manager)],
+  )
+  return parent, parent_model, child_model, manager
+
+
+@pytest.mark.asyncio
+async def test_follow_up_replays_the_earlier_exchange_to_the_child():
+  parent, parent_model, child_model, manager = _follow_up_setup()
+  runner = InMemoryRunner(agent=parent)
+  session_id = await _start_session(runner)
+
+  events = await _collect(runner, manager, session_id)
+
+  assert _event_text(events[-1]) == 'the child remembered 7319'
+  second_prompt = _contents_text(child_model.requests[-1])
+  assert 'Request 1: go' in second_prompt
+  assert 'Your answer 1: the secret is 7319' in second_prompt
+  assert 'New request: what was the secret?' in second_prompt
+  # The result of the follow-up reached the parent under the same task id.
+  notification = _contents_text(parent_model.requests[-1])
+  assert 'task_id="child-1"' in notification
+  assert 'it was 7319' in notification
+  assert manager.pending == 0
+
+
+@pytest.mark.asyncio
+async def test_follow_up_to_a_running_task_is_refused():
+  gate = asyncio.Event()
+  parent, _, manager = _build(gate)
+  tool = parent.tools[0]
+  runner = InMemoryRunner(agent=parent)
+  session_id = await _start_session(runner)
+
+  agen = run_with_background_tasks(
+      runner,
+      manager,
+      user_id='u',
+      session_id=session_id,
+      new_message=_user_message('start'),
+  )
+  async for event in agen:
+    if _event_text(event) == 'launched, waiting':
+      assert manager.is_running('child-1')
+      result = await tool.run_async(
+          args={'request': 'again', 'task_id': 'child-1'},
+          tool_context=None,
+      )
+      break
+  await agen.aclose()
+
+  assert result['status'] == 'error'
+  assert 'still running' in result['error']
+
+
+@pytest.mark.asyncio
+async def test_follow_up_to_an_unknown_task_is_refused():
+  parent, _, _, manager = _follow_up_setup()
+  tool = parent.tools[0]
+
+  result = await tool.run_async(
+      args={'request': 'again', 'task_id': 'child-9'}, tool_context=None
+  )
+  other_agent = await tool.run_async(
+      args={'request': 'again', 'task_id': 'someone-else-1'},
+      tool_context=None,
+  )
+
+  assert result['status'] == 'error'
+  assert 'No finished task' in result['error']
+  assert other_agent['status'] == 'error'
+  assert manager.pending == 0
+
+
+def test_declaration_offers_an_optional_task_id():
+  _, _, _, manager = _follow_up_setup()
+  child = LlmAgent(
+      name='child',
+      description='d',
+      model=testing_utils.MockModel.create(['x']),
+  )
+  declaration = BackgroundAgentTool(child, manager=manager)._get_declaration()
+
+  schema = declaration.parameters_json_schema or declaration.parameters
+  properties = (
+      schema['properties'] if isinstance(schema, dict) else schema.properties
+  )
+  assert 'task_id' in properties
+  assert 'request' in properties
+  assert 'task_id' in declaration.description
+
+
+def test_manager_history_keeps_completed_runs_in_order():
+  async def run():
+    manager = BackgroundTaskManager()
+
+    async def work(value):
+      return value
+
+    tid = manager.launch('a', work('one'), request='first')
+    await manager.next_result()
+    manager.launch('a', work('two'), task_id=tid, request='second')
+    await manager.next_result()
+    return manager.history(tid)
+
+  assert asyncio.run(run()) == [('first', 'one'), ('second', 'two')]
