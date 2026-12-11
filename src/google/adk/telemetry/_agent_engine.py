@@ -45,8 +45,8 @@ if TYPE_CHECKING:
   from starlette.responses import Response
   from starlette.responses import StreamingResponse
 
-  from ._agent_engine_metric_exporter import _RequestDrivenMetricReader
   from ._agent_engine_metric_exporter import MetricsState
+  from ._agent_engine_metric_exporter import RequestDrivenMetricReader
 
 logger = logging.getLogger("google_adk." + __name__)
 
@@ -161,7 +161,7 @@ class TopSpanProcessor(trace.SpanProcessor):
 
 
 def _metrics_flushing_dispatch(
-    reader: _RequestDrivenMetricReader,
+    reader: RequestDrivenMetricReader,
 ) -> DispatchFunction:
   """Returns the dispatch that drives `reader` from the request lifecycle.
 
@@ -212,7 +212,7 @@ def _metrics_flushing_dispatch(
   return dispatch
 
 
-async def _drain_metrics(reader: _RequestDrivenMetricReader) -> None:
+async def _drain_metrics(reader: RequestDrivenMetricReader) -> None:
   """Drain collect on request end: awaited so the export completes before close."""
   try:
     if reader.note_request_end():
@@ -248,7 +248,7 @@ def telemetry_user_agent_headers() -> dict[str, str] | None:
 
 
 @functools.cache
-def _get_agent_engine_metrics_setup() -> MetricsState | None:
+def get_agent_engine_metrics_setup() -> MetricsState | None:
   """Builds the request-driven metric state on Agent Engine, memoized.
 
   Returns the reader plus the span processor that drives it (to wire into the
@@ -307,7 +307,7 @@ def maybe_install_request_metrics_middleware(
   if not otel_to_cloud:
     return
 
-  metrics_state = _get_agent_engine_metrics_setup()
+  metrics_state = get_agent_engine_metrics_setup()
   if metrics_state is None:
     return
   app.add_middleware(

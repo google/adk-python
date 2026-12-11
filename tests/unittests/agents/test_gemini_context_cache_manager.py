@@ -14,10 +14,12 @@
 
 """Tests for GeminiContextCacheManager."""
 
+import asyncio
 from datetime import datetime
 from datetime import timezone
 import logging
 import time
+from typing import Any
 from unittest import mock
 from unittest.mock import AsyncMock
 from unittest.mock import MagicMock
@@ -35,13 +37,34 @@ from google.adk.models.llm_response import LlmResponse
 from google.adk.workflow import Workflow
 from google.genai import Client
 from google.genai import types
+from google.genai.errors import ClientError
 import pytest
 
 from .. import testing_utils
 
 
+def _caching_error(message: str) -> ClientError:
+  return ClientError(
+      400,
+      {
+          "error": {
+              "code": 400,
+              "message": message,
+              "status": "INVALID_ARGUMENT",
+          }
+      },
+  )
+
+
 class TestGeminiContextCacheManager:
   """Test suite for GeminiContextCacheManager."""
+
+  @pytest.fixture(autouse=True)
+  def fresh_refusal_memory(self):
+    with patch.object(
+        gemini_context_cache_manager, "_models_without_explicit_caching", set()
+    ):
+      yield
 
   def setup_method(self):
     """Set up test fixtures."""
@@ -1789,3 +1812,453 @@ class TestGeminiContextCacheManager:
     assert seen_configs[0].system_instruction is None
     assert seen_configs[1].cached_content is None
     assert "Agent B instruction" in (seen_configs[1].system_instruction or "")
+
+  @pytest.mark.parametrize(
+      "refusal_message",
+      [
+          (
+              "Model `gemini-4-hydrogen` does not support explicit context"
+              " caching."
+          ),
+          "Explicit caching is not supported for models/gemini-4-hydrogen.",
+          (
+              "Model `gemma-4` is not supported for context caching. Please"
+              " use Gemini or OpenMaaS models that are enabled for context"
+              " caching."
+          ),
+      ],
+  )
+  async def test_explicit_caching_refusal_is_remembered_and_logged_once(
+      self,
+      refusal_message: str,
+      caplog: pytest.LogCaptureFixture,
+  ) -> None:
+    """Explicit caching refusal stops later create calls and warns once."""
+    refusal = _caching_error(refusal_message)
+    self.manager.genai_client.aio.caches.create = AsyncMock(side_effect=refusal)
+
+    turn_1 = self.create_llm_request(contents_count=1)
+    turn_1.model = "gemini-4-hydrogen"
+    turn_1_metadata = await self.manager.handle_context_caching(turn_1)
+
+    turn_2 = self.create_llm_request(
+        cache_metadata=turn_1_metadata, contents_count=3
+    )
+    turn_2.model = "gemini-4-hydrogen"
+    turn_2.cacheable_contents_token_count = 10_000
+
+    with caplog.at_level(
+        logging.WARNING, logger=gemini_context_cache_manager.logger.name
+    ):
+      turn_2_metadata = await self.manager.handle_context_caching(turn_2)
+
+      turn_3 = self.create_llm_request(
+          cache_metadata=turn_2_metadata, contents_count=5
+      )
+      turn_3.model = "gemini-4-hydrogen"
+      turn_3.cacheable_contents_token_count = 15_000
+      turn_3_metadata = await self.manager.handle_context_caching(turn_3)
+
+    self.manager.genai_client.aio.caches.create.assert_awaited_once()
+    for req, expected_len in ((turn_2, 3), (turn_3, 5)):
+      assert req.config.cached_content is None
+      assert req.config.system_instruction == "Test instruction"
+      assert len(req.contents) == expected_len
+    assert turn_2_metadata is not None and turn_2_metadata.cache_name is None
+    assert turn_3_metadata is not None and turn_3_metadata.cache_name is None
+
+    warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
+    assert len(warnings) == 1
+    assert "gemini-4-hydrogen" in warnings[0].getMessage()
+    assert "ContextCacheConfig has no effect" in warnings[0].getMessage()
+    assert "Failed to create cache" not in caplog.text
+
+  @pytest.mark.parametrize(
+      "sub_minimum_message",
+      [
+          (
+              "The cached content is of 507 tokens. The minimum token count to"
+              " start explicit caching is 4096."
+          ),
+          (
+              "Cached content is too small. total_token_count=509,"
+              " min_total_token_count=1024"
+          ),
+      ],
+  )
+  async def test_sub_minimum_cache_error_is_retried_on_next_turn(
+      self,
+      sub_minimum_message: str,
+  ) -> None:
+    """A sub-minimum 400 error is not remembered across later, larger turns."""
+    sub_min_error = _caching_error(sub_minimum_message)
+    created_cache = AsyncMock()
+    created_cache.name = "cachedContents/created-after-growth"
+    self.manager.genai_client.aio.caches.create = AsyncMock(
+        side_effect=[sub_min_error, created_cache]
+    )
+
+    endpoint_model = "projects/test/locations/us-central1/endpoints/tuned-model"
+    turn_1 = self.create_llm_request(contents_count=1)
+    turn_1.model = endpoint_model
+    turn_1_metadata = await self.manager.handle_context_caching(turn_1)
+
+    turn_2 = self.create_llm_request(
+        cache_metadata=turn_1_metadata, contents_count=1
+    )
+    turn_2.model = endpoint_model
+    turn_2.cacheable_contents_token_count = 600
+    turn_2_metadata = await self.manager.handle_context_caching(turn_2)
+
+    assert turn_2_metadata is not None
+    assert turn_2_metadata.cache_name is None
+
+    turn_3 = self.create_llm_request(
+        cache_metadata=turn_2_metadata, contents_count=3
+    )
+    turn_3.model = endpoint_model
+    turn_3.cacheable_contents_token_count = 8_000
+    turn_3_metadata = await self.manager.handle_context_caching(turn_3)
+
+    assert self.manager.genai_client.aio.caches.create.await_count == 2
+    assert turn_3_metadata is not None
+    assert turn_3_metadata.cache_name == "cachedContents/created-after-growth"
+
+  async def test_explicit_caching_refusal_does_not_affect_supported_models(
+      self,
+  ) -> None:
+    """Remembering a refusal for one model leaves supported models unchanged."""
+    refusal = _caching_error(
+        "Model `gemini-4-hydrogen` does not support explicit context caching."
+    )
+    supported_cache = AsyncMock()
+    supported_cache.name = "cachedContents/gemini-25"
+    self.manager.genai_client.aio.caches.create = AsyncMock(
+        side_effect=[refusal, supported_cache]
+    )
+
+    g4_turn_1 = self.create_llm_request(contents_count=1)
+    g4_turn_1.model = "gemini-4-hydrogen"
+    g4_meta_1 = await self.manager.handle_context_caching(g4_turn_1)
+
+    g4_turn_2 = self.create_llm_request(
+        cache_metadata=g4_meta_1, contents_count=2
+    )
+    g4_turn_2.model = "gemini-4-hydrogen"
+    g4_turn_2.cacheable_contents_token_count = 10_000
+    g4_meta_2 = await self.manager.handle_context_caching(g4_turn_2)
+
+    g4_turn_3 = self.create_llm_request(
+        cache_metadata=g4_meta_2, contents_count=3
+    )
+    g4_turn_3.model = "gemini-4-hydrogen"
+    g4_turn_3.cacheable_contents_token_count = 12_000
+    await self.manager.handle_context_caching(g4_turn_3)
+
+    supported_turn_1 = self.create_llm_request(contents_count=0)
+    supported_turn_1.model = "gemini-2.5-flash"
+    supported_turn_1.config.system_instruction = "x" * 12_000
+    supported_meta_1 = await self.manager.handle_context_caching(
+        supported_turn_1
+    )
+
+    supported_turn_2 = self.create_llm_request(
+        cache_metadata=supported_meta_1, contents_count=0
+    )
+    supported_turn_2.model = "gemini-2.5-flash"
+    supported_turn_2.config.system_instruction = "x" * 12_000
+    supported_turn_2.cacheable_contents_token_count = 4_000
+    supported_meta_2 = await self.manager.handle_context_caching(
+        supported_turn_2
+    )
+
+    assert self.manager.genai_client.aio.caches.create.await_count == 2
+    assert supported_meta_2 is not None
+    assert supported_meta_2.cache_name == "cachedContents/gemini-25"
+
+  async def test_switching_from_active_cache_to_refusing_model_cleans_up_once(
+      self,
+  ) -> None:
+    """Switching a cached session to a refusing model cleans up the old cache."""
+    refusal = _caching_error(
+        "Model `gemini-4-hydrogen` does not support explicit context caching."
+    )
+    self.manager.genai_client.aio.caches.create = AsyncMock(side_effect=refusal)
+    self.manager.genai_client.aio.caches.delete = AsyncMock()
+
+    flash_request = self.create_llm_request(contents_count=0)
+    flash_fp = await self.manager.handle_context_caching(flash_request)
+    assert flash_fp is not None
+    active_flash_cache = CacheMetadata(
+        cache_name="cachedContents/flash-cache",
+        expire_time=time.time() + 1_800,
+        fingerprint=flash_fp.fingerprint,
+        invocations_used=1,
+        contents_count=flash_fp.contents_count,
+        created_at=time.time(),
+    )
+
+    g4_turn_1 = self.create_llm_request(
+        cache_metadata=active_flash_cache, contents_count=1
+    )
+    g4_turn_1.model = "gemini-4-hydrogen"
+    g4_turn_1.cacheable_contents_token_count = 10_000
+    g4_meta_1 = await self.manager.handle_context_caching(g4_turn_1)
+
+    assert g4_meta_1 is not None and g4_meta_1.cache_name is None
+    assert g4_turn_1.config.cached_content is None
+    self.manager.genai_client.aio.caches.delete.assert_awaited_once_with(
+        name="cachedContents/flash-cache"
+    )
+    self.manager.genai_client.aio.caches.create.assert_not_awaited()
+
+    g4_turn_2 = self.create_llm_request(
+        cache_metadata=g4_meta_1, contents_count=2
+    )
+    g4_turn_2.model = "gemini-4-hydrogen"
+    g4_turn_2.cacheable_contents_token_count = 12_000
+    g4_meta_2 = await self.manager.handle_context_caching(g4_turn_2)
+
+    g4_turn_3 = self.create_llm_request(
+        cache_metadata=g4_meta_2, contents_count=3
+    )
+    g4_turn_3.model = "gemini-4-hydrogen"
+    g4_turn_3.cacheable_contents_token_count = 14_000
+    await self.manager.handle_context_caching(g4_turn_3)
+
+    self.manager.genai_client.aio.caches.delete.assert_awaited_once()
+    self.manager.genai_client.aio.caches.create.assert_awaited_once()
+
+  async def test_explicit_caching_refusal_is_shared_by_later_managers(
+      self,
+  ) -> None:
+    """A manager built after the refusal makes no create call for that model."""
+    self.manager.genai_client.aio.caches.create = AsyncMock(
+        side_effect=_caching_error(
+            "Model `gemini-4-hydrogen` does not support explicit context"
+            " caching."
+        )
+    )
+    turn_1 = self.create_llm_request(contents_count=1)
+    turn_1.model = "gemini-4-hydrogen"
+    turn_1_metadata = await self.manager.handle_context_caching(turn_1)
+    turn_2 = self.create_llm_request(
+        cache_metadata=turn_1_metadata, contents_count=3
+    )
+    turn_2.model = "gemini-4-hydrogen"
+    turn_2.cacheable_contents_token_count = 10_000
+    turn_2_metadata = await self.manager.handle_context_caching(turn_2)
+
+    later_manager = GeminiContextCacheManager(self.manager.genai_client)
+    turn_3 = self.create_llm_request(
+        cache_metadata=turn_2_metadata, contents_count=5
+    )
+    turn_3.model = "gemini-4-hydrogen"
+    turn_3.cacheable_contents_token_count = 15_000
+    await later_manager.handle_context_caching(turn_3)
+
+    self.manager.genai_client.aio.caches.create.assert_awaited_once()
+    assert turn_3.config.cached_content is None
+
+  async def test_explicit_caching_refusal_is_scoped_to_backend(self) -> None:
+    """A refusal on one backend still lets another backend create caches."""
+    self.manager.genai_client.aio.caches.create = AsyncMock(
+        side_effect=_caching_error(
+            "Explicit caching is not supported for models/gemini-4-hydrogen."
+        )
+    )
+    vertex_client = AsyncMock(spec=Client)
+    vertex_client.vertexai = True
+    vertex_cache = AsyncMock()
+    vertex_cache.name = "cachedContents/vertex-cache"
+    vertex_client.aio.caches.create = AsyncMock(return_value=vertex_cache)
+    vertex_manager = GeminiContextCacheManager(vertex_client)
+
+    for manager in (self.manager, vertex_manager):
+      turn_1 = self.create_llm_request(contents_count=1)
+      turn_1.model = "gemini-4-hydrogen"
+      turn_1_metadata = await manager.handle_context_caching(turn_1)
+      turn_2 = self.create_llm_request(
+          cache_metadata=turn_1_metadata, contents_count=3
+      )
+      turn_2.model = "gemini-4-hydrogen"
+      turn_2.cacheable_contents_token_count = 10_000
+      turn_2_metadata = await manager.handle_context_caching(turn_2)
+
+    vertex_client.aio.caches.create.assert_awaited_once()
+    assert turn_2_metadata.cache_name == "cachedContents/vertex-cache"
+
+  @pytest.mark.parametrize(
+      ("create_http_options", "expected_version", "expected_timeout"),
+      [
+          (None, "v1beta", None),
+          (types.HttpOptions(timeout=5000), "v1beta", 5000),
+          (types.HttpOptions(api_version="v1alpha"), "v1alpha", None),
+      ],
+  )
+  async def test_default_dev_client_sets_v1beta_on_cache_create_and_delete(
+      self,
+      create_http_options: types.HttpOptions | None,
+      expected_version: str,
+      expected_timeout: int | None,
+  ) -> None:
+    """Default Developer API clients send v1beta on cache create and delete."""
+    client = AsyncMock(spec=Client)
+    client.vertexai = False
+    client.is_default_api_version = True
+    created_cache = AsyncMock()
+    created_cache.name = "cachedContents/default-dev-cache"
+    client.aio.caches.create = AsyncMock(return_value=created_cache)
+    client.aio.caches.delete = AsyncMock()
+    manager = GeminiContextCacheManager(client)
+
+    original_version = (
+        create_http_options.api_version
+        if create_http_options is not None
+        else None
+    )
+    request = self.create_llm_request()
+    request.cache_config = ContextCacheConfig(
+        min_tokens=100, create_http_options=create_http_options
+    )
+    await manager._create_gemini_cache(request, cache_contents_count=1)
+    await manager.cleanup_cache("cachedContents/default-dev-cache")
+
+    create_config = client.aio.caches.create.call_args.kwargs["config"]
+    assert create_config.http_options.api_version == expected_version
+    assert create_config.http_options.timeout == expected_timeout
+    if create_http_options is not None:
+      assert create_http_options.api_version == original_version
+    delete_config = client.aio.caches.delete.call_args.kwargs["config"]
+    assert delete_config.http_options.api_version == "v1beta"
+    assert manager._cache_scope()["api_version"] == "v1beta"
+
+  def test_cache_scope_unchanged_without_api_version_override(self) -> None:
+    """Clients without a per-request version override keep the existing scope keys."""
+    client = Client(
+        api_key="test-api-key",
+        http_options=types.HttpOptions(api_version="v1beta"),
+    )
+    manager = GeminiContextCacheManager(client)
+
+    assert "api_version" not in manager._cache_scope()
+
+  async def test_request_api_version_used_consistently_for_default_dev_client(
+      self,
+  ) -> None:
+    """Explicit manager api_version applies to create, delete, and scope."""
+    client = AsyncMock(spec=Client)
+    client.vertexai = False
+    client.is_default_api_version = True
+    created_cache = AsyncMock()
+    created_cache.name = "cachedContents/explicit-v1alpha"
+    client.aio.caches.create = AsyncMock(return_value=created_cache)
+    client.aio.caches.delete = AsyncMock()
+    manager = GeminiContextCacheManager(client, api_version="v1alpha")
+
+    assert manager._cache_scope()["api_version"] == "v1alpha"
+
+    turn_1 = self.create_llm_request(contents_count=1)
+    turn_1_metadata = await manager.handle_context_caching(turn_1)
+    assert turn_1_metadata is not None
+    assert manager._cache_scope()["api_version"] == "v1alpha"
+
+    turn_2 = self.create_llm_request(
+        cache_metadata=turn_1_metadata, contents_count=3
+    )
+    turn_2.cacheable_contents_token_count = 10_000
+    turn_2_metadata = await manager.handle_context_caching(turn_2)
+    assert turn_2_metadata is not None
+
+    expired_metadata = turn_2_metadata.model_copy(
+        update={"invocations_used": 999}
+    )
+    turn_3 = self.create_llm_request(
+        cache_metadata=expired_metadata, contents_count=3
+    )
+    turn_3.cacheable_contents_token_count = 10_000
+    await manager.handle_context_caching(turn_3)
+    await manager.cleanup_cache("cachedContents/outside-call")
+
+    create_config = client.aio.caches.create.call_args.kwargs["config"]
+    assert create_config.http_options.api_version == "v1alpha"
+    assert client.aio.caches.delete.await_count == 2
+    for call in client.aio.caches.delete.call_args_list:
+      assert call.kwargs["config"].http_options.api_version == "v1alpha"
+    assert manager._cache_scope()["api_version"] == "v1alpha"
+
+  async def test_concurrent_requests_isolate_request_api_version(self) -> None:
+    """Concurrent requests with distinct managers isolate their api_version."""
+    client = AsyncMock(spec=Client)
+    client.vertexai = False
+    client.is_default_api_version = True
+    barrier = asyncio.Barrier(2)
+
+    async def create_after_interleave(*, model: str, config: Any) -> Any:
+      del model
+      await barrier.wait()
+      created_cache = AsyncMock()
+      created_cache.name = f"cachedContents/{config.http_options.api_version}"
+      return created_cache
+
+    client.aio.caches.create = AsyncMock(side_effect=create_after_interleave)
+    alpha_manager = GeminiContextCacheManager(client, api_version="v1alpha")
+    default_manager = GeminiContextCacheManager(client)
+
+    turn_1_alpha = self.create_llm_request(contents_count=1)
+    alpha_seed = await alpha_manager.handle_context_caching(turn_1_alpha)
+
+    turn_1_default = self.create_llm_request(contents_count=1)
+    default_seed = await default_manager.handle_context_caching(turn_1_default)
+    assert alpha_seed is not None
+    assert default_seed is not None
+    assert alpha_seed.fingerprint != default_seed.fingerprint
+
+    turn_2_alpha = self.create_llm_request(
+        cache_metadata=alpha_seed, contents_count=1
+    )
+    turn_2_alpha.cacheable_contents_token_count = 10_000
+
+    turn_2_default = self.create_llm_request(
+        cache_metadata=default_seed, contents_count=1
+    )
+    turn_2_default.cacheable_contents_token_count = 10_000
+
+    alpha_result, default_result = await asyncio.gather(
+        alpha_manager.handle_context_caching(turn_2_alpha),
+        default_manager.handle_context_caching(turn_2_default),
+    )
+
+    assert alpha_result is not None
+    assert default_result is not None
+    assert alpha_result.cache_name == "cachedContents/v1alpha"
+    assert default_result.cache_name == "cachedContents/v1beta"
+    assert alpha_result.fingerprint == alpha_seed.fingerprint
+    assert default_result.fingerprint == default_seed.fingerprint
+
+  async def test_non_default_client_ignores_request_api_version_on_cache(
+      self,
+  ) -> None:
+    """Clients with explicit API versions keep existing cache http_options behavior."""
+    client = AsyncMock(spec=Client)
+    client.vertexai = False
+    client.is_default_api_version = False
+    created_cache = AsyncMock()
+    created_cache.name = "cachedContents/non-default"
+    client.aio.caches.create = AsyncMock(return_value=created_cache)
+    client.aio.caches.delete = AsyncMock()
+    manager = GeminiContextCacheManager(client)
+
+    turn_1 = self.create_llm_request(contents_count=1)
+    turn_1.config.http_options = types.HttpOptions(api_version="v1alpha")
+    turn_1_metadata = await manager.handle_context_caching(turn_1)
+    turn_2 = self.create_llm_request(
+        cache_metadata=turn_1_metadata, contents_count=3
+    )
+    turn_2.config.http_options = types.HttpOptions(api_version="v1alpha")
+    turn_2.cacheable_contents_token_count = 10_000
+    await manager.handle_context_caching(turn_2)
+
+    create_config = client.aio.caches.create.call_args.kwargs["config"]
+    assert create_config.http_options is None
+    assert "api_version" not in manager._cache_scope()

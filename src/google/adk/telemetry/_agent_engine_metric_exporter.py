@@ -189,7 +189,7 @@ def _floor_seconds() -> float:
   )
 
 
-class _RequestDrivenMetricReader(metrics_export.MetricReader):
+class RequestDrivenMetricReader(metrics_export.MetricReader):
   """A `MetricReader` whose collects are driven by the request lifecycle."""
 
   def __init__(
@@ -417,7 +417,7 @@ class MetricsState:
   ``google.adk.telemetry._agent_engine``; build it from ``reader``.
   """
 
-  reader: _RequestDrivenMetricReader  # installed on the MeterProvider
+  reader: RequestDrivenMetricReader  # installed on the MeterProvider
   span_processor: SpanProcessor  # installed on the TracerProvider
 
 
@@ -443,7 +443,7 @@ def build_request_driven_metrics(
   Returns:
     The reader and the span processor that drive request-based metric export.
   """
-  reader = _RequestDrivenMetricReader(exporter)
+  reader = RequestDrivenMetricReader(exporter)
   return MetricsState(
       reader=reader,
       span_processor=_metrics_flushing_span_processor(reader),
@@ -451,7 +451,7 @@ def build_request_driven_metrics(
 
 
 def _metrics_flushing_span_processor(
-    reader: _RequestDrivenMetricReader,
+    reader: RequestDrivenMetricReader,
     *,
     operation: str = "generate_content",
 ) -> SpanProcessor:

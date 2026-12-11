@@ -45,7 +45,7 @@ class _ClientInfoFactory(Protocol):
 
 class _GapicClientInfoFactory(Protocol):
 
-  def __call__(self, *, user_agent: str) -> GapicClientInfo:
+  def __call__(self, *, user_agent: str, **kwargs: str) -> GapicClientInfo:
     ...
 
 
@@ -75,13 +75,32 @@ def create_client_info(*, user_agent: str) -> ClientInfo:
   return factory(user_agent=user_agent)
 
 
-def create_gapic_client_info(*, user_agent: str) -> GapicClientInfo:
+def create_gapic_client_info(
+    *,
+    user_agent: str,
+    client_library_version: str | None = None,
+    gapic_version: str | None = None,
+    protobuf_runtime_version: str | None = None,
+) -> GapicClientInfo:
   """Create GAPIC client metadata through its unannotated constructor."""
   # Deferred: importing gapic_v1 at module scope would require grpc.
   from google.api_core.gapic_v1 import client_info as gapic_client_info
 
+  kwargs: dict[str, str] = {}
+  if client_library_version is not None:
+    kwargs["client_library_version"] = client_library_version
+  if gapic_version is not None:
+    kwargs["gapic_version"] = gapic_version
+
   factory = cast(_GapicClientInfoFactory, gapic_client_info.ClientInfo)
-  return factory(user_agent=user_agent)
+  info = factory(user_agent=user_agent, **kwargs)
+  # Match generated GAPIC transports: older google-api-core releases do not
+  # accept protobuf_runtime_version in ClientInfo.__init__.
+  if protobuf_runtime_version is not None and hasattr(
+      info, "protobuf_runtime_version"
+  ):
+    info.protobuf_runtime_version = protobuf_runtime_version
+  return info
 
 
 def load_service_account_credentials(raw_json: str) -> Credentials:

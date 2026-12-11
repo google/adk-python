@@ -33,8 +33,6 @@ from typing import Any
 from typing import Callable
 from typing import get_args
 from typing import get_origin
-from typing import Optional
-from typing import Type
 from typing import Union
 
 from google.genai import types
@@ -139,7 +137,7 @@ def _collapse_redundant_outer_optional(tp: Any) -> Any:
 
 def _get_function_fields(
     func: Callable[..., Any],
-    ignore_params: Optional[list[str]] = None,
+    ignore_params: list[str] | None = None,
 ) -> dict[str, tuple[type[Any], Any]]:
   """Extract function parameters as Pydantic field definitions.
 
@@ -328,8 +326,8 @@ def _sanitize_json_schema_for_vertex(schema: Any) -> Any:
 
 def _build_parameters_json_schema(
     func: Callable[..., Any],
-    ignore_params: Optional[list[str]] = None,
-) -> Optional[dict[str, Any]]:
+    ignore_params: list[str] | None = None,
+) -> dict[str, Any] | None:
   """Build JSON schema for function parameters using Pydantic.
 
   Args:
@@ -354,9 +352,9 @@ def _build_parameters_json_schema(
   return model.model_json_schema()
 
 
-def _build_response_json_schema(
+def build_response_json_schema(
     func: Callable[..., Any],
-) -> Optional[dict[str, Any]]:
+) -> dict[str, Any] | None:
   """Build JSON schema for function return type using Pydantic.
 
   Args:
@@ -420,8 +418,8 @@ def _build_response_json_schema(
 
 
 def build_function_declaration_with_json_schema(
-    func: Callable[..., Any] | Type[pydantic.BaseModel],
-    ignore_params: Optional[list[str]] = None,
+    func: Callable[..., Any] | type[pydantic.BaseModel],
+    ignore_params: list[str] | None = None,
 ) -> types.FunctionDeclaration:
   """Build a FunctionDeclaration using Pydantic's JSON schema generation.
 
@@ -487,7 +485,7 @@ def build_function_declaration_with_json_schema(
       parameters_schema = _sanitize_json_schema_for_vertex(parameters_schema)
     declaration.parameters_json_schema = parameters_schema
 
-  response_schema = _build_response_json_schema(func)
+  response_schema = build_response_json_schema(func)
   if response_schema:
     if is_vertex_ai:
       response_schema = _sanitize_json_schema_for_vertex(response_schema)

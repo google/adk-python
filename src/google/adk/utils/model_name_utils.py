@@ -26,6 +26,8 @@ from typing_extensions import deprecated
 from .env_utils import is_env_enabled
 
 if TYPE_CHECKING:
+  from google.genai import types
+
   from ..models.llm_request import LlmRequest
 
 _DISABLE_GEMINI_MODEL_ID_CHECK_ENV_VAR = 'ADK_DISABLE_GEMINI_MODEL_ID_CHECK'
@@ -202,6 +204,36 @@ def _is_gemini_3_or_newer(model_string: str | None) -> bool:
   return major is not None and major >= 3
 
 
+def _with_gemini_4_thinking_level(
+    config: types.GenerateContentConfig,
+    *,
+    model: str | None,
+    default_thinking_config: types.ThinkingConfig,
+    thinking_level: types.ThinkingLevel,
+) -> types.GenerateContentConfig:
+  """Replaces the default thinking budget with `thinking_level` on Gemini 4+.
+
+  Returns `config` itself unless `model` is Gemini 4 or later and
+  `config.thinking_config` still equals `default_thinking_config`, in which
+  case it returns a copy that sets `thinking_level` instead of the budget.
+  """
+  major = _gemini_major_version(model)
+  if (
+      major is None
+      or major < 4
+      or config.thinking_config != default_thinking_config
+  ):
+    return config
+  from google.genai import types
+
+  request_config = config.model_copy(deep=True)
+  request_config.thinking_config = types.ThinkingConfig(
+      include_thoughts=default_thinking_config.include_thoughts,
+      thinking_level=thinking_level,
+  )
+  return request_config
+
+
 def _supports_builtin_tools_with_function_calling(
     model_string: str | None,
 ) -> bool:
@@ -221,23 +253,55 @@ def _supports_builtin_tools_with_function_calling(
   return _is_gemini_3_or_newer(model_string)
 
 
-def _is_gemini_3_x_live(model_string: str | None) -> bool:
-  """Check if the model is a Gemini 3.x Live model.
+def _is_gemini_3_or_newer_live(model_string: str | None) -> bool:
+  """Check if the model is a Gemini 3.0 or later Live model.
 
   Args:
     model_string: The model name
 
   Returns:
-    True if it's a Gemini 3.x Live model, False otherwise
+    True if it's a Gemini 3.0 or later Live model, False otherwise
   """
   if not model_string:
     return False
   model_name = extract_model_name(model_string)
   return (
-      model_name.startswith('gemini-3.')
+      _is_gemini_3_or_newer(model_string)
       and '-live' in model_name
-      and not is_gemini_3_5_live_translate(model_string)
+      and not _is_gemini_live_translate(model_string)
   )
+
+
+def _is_gemini_4_or_newer_live(model_string: str | None) -> bool:
+  """Check if the model is a Gemini 4.0 or later Live model.
+
+  Args:
+    model_string: The model name
+
+  Returns:
+    True if it's a Gemini 4.0 or later Live model, False otherwise
+  """
+  major = _gemini_major_version(model_string)
+  return (
+      major is not None
+      and major >= 4
+      and _is_gemini_3_or_newer_live(model_string)
+  )
+
+
+def _is_gemini_live_translate(model_string: str | None) -> bool:
+  """Check if the model is a Gemini Live Translate model of any version.
+
+  Args:
+    model_string: The model name
+
+  Returns:
+    True if it's a Gemini Live Translate model, False otherwise
+  """
+  if not model_string:
+    return False
+  model_name = extract_model_name(model_string)
+  return model_name.startswith('gemini-') and '-live-translate' in model_name
 
 
 def is_gemini_3_5_live_translate(model_string: str | None) -> bool:

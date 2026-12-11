@@ -28,7 +28,6 @@ from .. import _gda_stream_util
 from ..tool_context import ToolContext
 from .config import DataAgentToolConfig
 
-_GDA_CLIENT_ID = "GOOGLE_ADK"
 _GDA_REQUEST_TIMEOUT_SECONDS = 30
 _MIN_PAGE_SIZE = 1
 _MAX_AUTO_DATA_AGENTS = 1000
@@ -82,14 +81,6 @@ def _validate_path_segment(
         ),
     }
   return None
-
-
-def _gda_headers() -> dict[str, str]:
-  """Returns the standard headers used for all GDA API requests."""
-  return {
-      "Content-Type": "application/json",
-      "X-Goog-API-Client": _GDA_CLIENT_ID,
-  }
 
 
 def _modification_disabled_error(
@@ -276,6 +267,7 @@ async def _mutate_data_agent(
     build_url: Callable[[str], str],
     http_method: str,
     *,
+    tool_name: str,
     credentials: Credentials,
     settings: DataAgentToolConfig,
     location: str | None = None,
@@ -312,12 +304,13 @@ async def _mutate_data_agent(
   if json_body is not None:
     request_kwargs["json"] = json_body
 
+  headers = _gda_stream_util.gda_headers(tool_name)
   with session:
     resp = await asyncio.to_thread(
         getattr(session, http_method),
         url,
         **request_kwargs,
-        headers=_gda_headers(),
+        headers=headers,
         timeout=min(
             _GDA_REQUEST_TIMEOUT_SECONDS,
             max(0.0, deadline - time.monotonic()),
@@ -326,7 +319,7 @@ async def _mutate_data_agent(
     return await _await_lro(
         session=session,
         base_url=base_url,
-        headers=_gda_headers(),
+        headers=headers,
         resp=resp,
         deadline=deadline,
         poll_interval=poll_interval,
@@ -495,7 +488,7 @@ def _fetch_data_agents_page(
   resp = session.get(
       list_url,
       **request_kwargs,
-      headers=_gda_headers(),
+      headers=_gda_stream_util.gda_headers("list_accessible_data_agents"),
       timeout=timeout,
   )
   # raise_for_status() omits the response body, which is where the API puts the
@@ -843,6 +836,8 @@ def _get_data_agent_info(
     credentials: Credentials,
     session: requests.Session | None = None,
     settings: DataAgentToolConfig | None = None,
+    *,
+    tool_name: str = "get_data_agent_info",
 ) -> dict[str, Any]:
   try:
     real_session: requests.Session | None = session
@@ -869,10 +864,11 @@ def _get_data_agent_info(
     endpoint = _gda_stream_util.get_gda_endpoint(**kwargs)
     base_url = f"{endpoint}/v1"
     get_url = f"{base_url}/{data_agent_name}"
+    headers = _gda_stream_util.gda_headers(tool_name)
     if real_session:
       resp = real_session.get(
           get_url,
-          headers=_gda_headers(),
+          headers=headers,
           timeout=_GDA_REQUEST_TIMEOUT_SECONDS,
       )
     else:
@@ -880,7 +876,7 @@ def _get_data_agent_info(
       with local_session:
         resp = local_session.get(
             get_url,
-            headers=_gda_headers(),
+            headers=headers,
             timeout=_GDA_REQUEST_TIMEOUT_SECONDS,
         )
 
@@ -1057,7 +1053,11 @@ def ask_data_agent(
       base_url = f"{endpoint}/v1"
 
       agent_info = _get_data_agent_info(
-          data_agent_name, credentials, session=session, settings=settings
+          data_agent_name,
+          credentials,
+          session=session,
+          settings=settings,
+          tool_name="ask_data_agent",
       )
 
       if agent_info.get("status") == "ERROR":
@@ -1069,13 +1069,13 @@ def ask_data_agent(
           "dataAgentContext": {
               "dataAgent": data_agent_name,
           },
-          "clientIdEnum": _GDA_CLIENT_ID,
+          "clientIdEnum": _gda_stream_util.GDA_CLIENT_ID,
       }
       resp = _gda_stream_util.get_stream(
           session,
           chat_url,
           chat_payload,
-          _gda_headers(),
+          _gda_stream_util.gda_headers("ask_data_agent"),
           settings.max_query_result_rows,
       )
 
@@ -1211,6 +1211,7 @@ async def create_data_agent(
             f"{base_url}/projects/{project_id}/locations/{effective_location}/dataAgents"
         ),
         "post",
+        tool_name="create_data_agent",
         location=effective_location,
         credentials=credentials,
         settings=settings,
@@ -1320,6 +1321,7 @@ async def update_data_agent(
     return await _mutate_data_agent(
         lambda base_url: f"{base_url}/{data_agent_name}",
         "patch",
+        tool_name="update_data_agent",
         credentials=credentials,
         settings=settings,
         location=_extract_location_from_resource_name(data_agent_name),
@@ -1378,6 +1380,7 @@ async def delete_data_agent(
     return await _mutate_data_agent(
         lambda base_url: f"{base_url}/{data_agent_name}",
         "delete",
+        tool_name="delete_data_agent",
         credentials=credentials,
         settings=settings,
         location=_extract_location_from_resource_name(data_agent_name),

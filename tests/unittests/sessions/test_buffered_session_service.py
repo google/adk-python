@@ -32,6 +32,8 @@ import random
 import threading
 from typing import Any
 from unittest import mock
+import warnings
+import weakref
 
 from google.adk import platform as adk_platform
 from google.adk.errors import SessionPersistenceError
@@ -154,6 +156,15 @@ async def _flush(
   await service.flush_session(
       app_name=_APP, user_id=user_id, session_id=session_id
   )
+
+
+def _collect(ref: weakref.ref[Any]) -> None:
+  """Collects garbage until `ref` is cleared, for a few passes at most."""
+  # How many passes an object takes depends on the collector.
+  for _ in range(5):
+    gc.collect()
+    if ref() is None:
+      return
 
 
 async def _started(task: asyncio.Task[Any]) -> None:
@@ -1906,6 +1917,23 @@ def test_idle_service_moves_to_the_running_loop():
   assert store.stored_ids() == ['e1', 'e2']
 
 
+def test_idle_service_does_not_keep_its_closed_loop_alive():
+  """A service with no writes in flight lets its closed loop be collected."""
+  service = _service()
+  loops: list[weakref.ref[asyncio.AbstractEventLoop]] = []
+
+  async def append_and_flush() -> None:
+    loops.append(weakref.ref(asyncio.get_running_loop()))
+    session = await _create(service)
+    await service.append_event(session, _event('e1'))
+    await _flush(service)
+
+  asyncio.run(append_and_flush())
+  _collect(loops[0])
+
+  assert loops[0]() is None
+
+
 def test_writes_cut_off_by_the_loop_ending_are_reported_on_the_next_loop():
   """Writes canceled when their loop ends are reported on the next loop."""
   store = _Store()
@@ -2006,6 +2034,190 @@ def test_aclose_cut_off_without_writes_left_is_redone_on_the_next_loop():
   asyncio.run(asyncio.wait_for(service.aclose(), timeout=5))
 
   assert len(flushing) == 2
+
+
+def test_aclose_cut_off_and_collected_with_its_loop_is_redone_on_the_next_loop():
+  """A close whose loop was garbage collected while it flushed is redone."""
+  flushing = []
+
+  class _SlowFlush(_Store):
+
+    async def flush(self, **kwargs: Any) -> None:
+      flushing.append(True)
+      if len(flushing) == 1:
+        await asyncio.Event().wait()
+
+  service = _service(_SlowFlush())
+  loop = asyncio.new_event_loop()
+  loop_ref = weakref.ref(loop)
+
+  async def start_closing() -> None:
+    closing = asyncio.create_task(service.aclose())
+    while not flushing:
+      await asyncio.sleep(0)
+    assert not closing.done()
+
+  loop.run_until_complete(start_closing())
+  loop.close()
+  del loop
+  _collect(loop_ref)
+  assert loop_ref() is None
+
+  asyncio.run(asyncio.wait_for(service.aclose(), timeout=5))
+
+  assert len(flushing) == 2
+
+
+def test_aclose_collected_while_retired_writers_drop_writes_is_redone():
+  """A close collected while writer tasks are still pending is redone.
+
+  Writers that failed and were retired still drop their queued writes, each
+  after the shared-state write before it, when the loop stops. The close is
+  then collected while it flushes the store, with those tasks not done.
+  """
+  flushing = []
+
+  class _SlowFlush(_Store):
+
+    async def flush(self, **kwargs: Any) -> None:
+      flushing.append(True)
+      if len(flushing) == 1:
+        await asyncio.Event().wait()
+
+  store = _SlowFlush()
+  service = _service(store, max_attempts=1)
+  loop = asyncio.new_event_loop()
+
+  async def start_closing() -> None:
+    held = await _create(service, 'held')
+    # Enough writers that some still wait when the loop stops.
+    sessions = [await _create(service, f'f{i}') for i in range(10)]
+    gate = store.hold('held')
+    await service.append_event(held, _event('h', **{'user:k': -1}))
+    for i, session in enumerate(sessions):
+      store.failures.append(RuntimeError('unavailable'))
+      await service.append_event(session, _event(f'a{i}'))
+      # Waits for the write to `user:k` before it, of `held` or of `f{i-1}`.
+      await service.append_event(session, _event(f'b{i}', **{'user:k': i}))
+      while f'a{i}' not in store.attempts:
+        await asyncio.sleep(0)
+      # Reporting the failure retires the writer while its task still runs.
+      with pytest.raises(SessionPersistenceError):
+        await service.append_event(session, _event(f'c{i}'))
+    closing = asyncio.create_task(service.aclose())
+    await _started(closing)
+    gate.set()
+    while not flushing:
+      await asyncio.sleep(0)
+
+  loop.run_until_complete(start_closing())
+  loop.close()
+  del loop
+  gc.collect()
+
+  asyncio.run(asyncio.wait_for(service.aclose(), timeout=5))
+
+  assert len(flushing) == 2
+
+
+def test_aclose_collected_while_another_waits_does_not_keep_its_loop_alive():
+  """A collected close lets its loop go, even if another close waited on it."""
+  flushing = []
+
+  class _SlowFlush(_Store):
+
+    async def flush(self, **kwargs: Any) -> None:
+      flushing.append(True)
+      if len(flushing) == 1:
+        await asyncio.Event().wait()
+
+  service = _service(_SlowFlush())
+  loop = asyncio.new_event_loop()
+  loop_ref = weakref.ref(loop)
+
+  async def start_closing_twice() -> None:
+    first = asyncio.create_task(service.aclose())
+    while not flushing:
+      await asyncio.sleep(0)
+    second = asyncio.create_task(service.aclose())
+    await _started(second)
+    assert not first.done()
+
+  loop.run_until_complete(start_closing_twice())
+  loop.close()
+  del loop
+  _collect(loop_ref)
+  assert loop_ref() is None
+
+  asyncio.run(asyncio.wait_for(service.aclose(), timeout=5))
+
+  assert len(flushing) == 2
+
+
+def test_aclose_another_waits_on_does_not_keep_its_stopped_loop_alive():
+  """A loop stopped during a close that another close waits on is collected.
+
+  The loop is never closed, so its timer still references the first close,
+  which is therefore not collected on its own.
+  """
+  flushing = []
+
+  class _SlowFlush(_Store):
+
+    async def flush(self, **kwargs: Any) -> None:
+      flushing.append(True)
+      if len(flushing) == 1:
+        await asyncio.sleep(3600)
+
+  service = _service(_SlowFlush())
+  loop = asyncio.new_event_loop()
+  loop_ref = weakref.ref(loop)
+
+  async def start_closing_twice() -> None:
+    first = asyncio.create_task(service.aclose())
+    while not flushing:
+      await asyncio.sleep(0)
+    second = asyncio.create_task(service.aclose())
+    await _started(second)
+    assert not first.done()
+
+  loop.run_until_complete(start_closing_twice())
+  del loop
+  with warnings.catch_warnings():
+    # The loop is collected without having been closed.
+    warnings.simplefilter('ignore', ResourceWarning)
+    _collect(loop_ref)
+  assert loop_ref() is None
+
+  asyncio.run(asyncio.wait_for(service.aclose(), timeout=5))
+
+  assert len(flushing) == 2
+
+
+def test_closed_service_does_not_keep_its_closed_loop_alive():
+  """A service whose close another call waited for lets its loop go."""
+  store = _Store()
+  service = _service(store)
+  loops: list[weakref.ref[asyncio.AbstractEventLoop]] = []
+
+  async def close_twice() -> None:
+    loops.append(weakref.ref(asyncio.get_running_loop()))
+    session = await _create(service)
+    gate = store.hold()
+    await service.append_event(session, _event('e1'))
+    first = asyncio.create_task(service.aclose())
+    await _started(first)
+    second = asyncio.create_task(service.aclose())
+    await _started(second)
+    gate.set()
+    await asyncio.gather(first, second)
+
+  asyncio.run(close_twice())
+  store.gates.clear()
+  store.started.clear()
+  _collect(loops[0])
+
+  assert loops[0]() is None
 
 
 def test_closed_loop_collected_later_leaves_the_service_working():

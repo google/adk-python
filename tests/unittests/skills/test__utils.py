@@ -34,8 +34,10 @@ from google.adk.skills import load_skill_from_dir as _load_skill_from_dir
 from google.adk.skills import load_skill_from_dir_async as _load_skill_from_dir_async
 from google.adk.skills import load_skill_from_gcs_dir as _load_skill_from_gcs_dir
 from google.adk.skills import load_skill_from_gcs_dir_async as _load_skill_from_gcs_dir_async
+from google.adk.skills import load_skill_from_markdown
 from google.adk.skills import load_skills_from_dir as _load_skills_from_dir
 from google.adk.skills import load_skills_from_dir_async as _load_skills_from_dir_async
+from google.adk.skills import Resources
 from google.adk.skills._utils import _load_skill_from_zip_bytes
 from google.adk.skills._utils import _MAX_ZIP_ENTRIES
 from google.adk.skills._utils import _MAX_ZIP_UNCOMPRESSED_BYTES
@@ -306,6 +308,54 @@ Body
     _load_skill_from_dir(skill_dir)
 
 
+def test_load_skill_from_markdown():
+  """SKILL.md text becomes a skill carrying the given resources."""
+  resources = Resources(references={"policy.md": "Open 9 to 5."})
+
+  skill = load_skill_from_markdown(
+      "---\nname: support-hours\ndescription: Check support hours\n---\n"
+      "Read references/policy.md.\n",
+      resources=resources,
+  )
+
+  assert skill.name == "support-hours"
+  assert skill.description == "Check support hours"
+  assert skill.instructions == "Read references/policy.md."
+  assert skill.resources == resources
+
+
+def test_load_skill_from_markdown_without_resources_has_none():
+  """A skill built from text alone has no references, assets or scripts."""
+  skill = load_skill_from_markdown(
+      "---\nname: support-hours\ndescription: Check support hours\n---\nBody"
+  )
+
+  assert skill.resources == Resources()
+
+
+@pytest.mark.parametrize(
+    "markdown, match",
+    [
+        ("name: my-skill\ndescription: A skill\nBody", "must start with YAML"),
+        ("---\nname: my-skill\ndescription: A skill\nBody", "not properly"),
+        ("---\nname: [my-skill\n---\nBody", "Invalid YAML"),
+        ("---\n- my-skill\n---\nBody", "must be a YAML mapping"),
+        ("---\nname: My Skill\ndescription: A skill\n---\nBody", "name must"),
+    ],
+    ids=[
+        "no_frontmatter",
+        "unclosed",
+        "invalid_yaml",
+        "not_a_mapping",
+        "invalid_name",
+    ],
+)
+def test_load_skill_from_markdown_rejects_invalid_skill_md(markdown, match):
+  """Malformed frontmatter, or frontmatter that fails validation, raises."""
+  with pytest.raises(ValueError, match=match):
+    load_skill_from_markdown(markdown)
+
+
 def test_validate_skill_dir_valid(tmp_path):
   """Tests validate_skill_dir with a valid skill."""
   skill_dir = tmp_path / "my-skill"
@@ -417,6 +467,114 @@ def test__list_skills_in_gcs_dir(mock_client_class):
   skills = _list_skills_in_gcs_dir("my-bucket", "skills/")
   assert "my-skill" in skills
   assert skills["my-skill"].name == "my-skill"
+
+
+def _mock_gcs_bucket_with_manifests(mock_client_class, manifests):
+  """Wires a mocked GCS client to a skill with the given manifest files.
+
+  Args:
+    mock_client_class: The patched google.cloud.storage.Client.
+    manifests: Maps each manifest file name in the skill directory to the
+      instructions body it holds.
+  """
+  mock_client = mock.MagicMock()
+  mock_client_class.return_value = mock_client
+  mock_bucket = mock.MagicMock()
+  mock_client.bucket.return_value = mock_bucket
+
+  mock_iterator = mock.MagicMock()
+  mock_iterator.prefixes = ["skills/my-skill/"]
+
+  def list_blobs_side_effect(prefix=None, delimiter=None):
+    return mock_iterator if delimiter == "/" else []
+
+  mock_bucket.list_blobs.side_effect = list_blobs_side_effect
+
+  def mock_blob_side_effect(path):
+    name = path.rsplit("/", 1)[-1]
+    m = mock.MagicMock()
+    m.exists.return_value = name in manifests
+    m.download_as_text.return_value = (
+        f"---\nname: my-skill\ndescription: A skill\n---\n{manifests.get(name)}"
+    )
+    return m
+
+  mock_bucket.blob.side_effect = mock_blob_side_effect
+  return mock_bucket
+
+
+@mock.patch("google.cloud.storage.Client")
+def test__list_skills_in_gcs_dir_accepts_lowercase_manifest(mock_client_class):
+  """Like the local and zip loaders, GCS accepts skill.md as the manifest."""
+  _mock_gcs_bucket_with_manifests(mock_client_class, {"skill.md": "Body"})
+
+  skills = _list_skills_in_gcs_dir("my-bucket", "skills/")
+
+  assert list(skills) == ["my-skill"]
+
+
+@mock.patch("google.cloud.storage.Client")
+def test__list_skills_in_gcs_dir_skips_prefix_without_manifest(
+    mock_client_class,
+):
+  """A GCS prefix with neither SKILL.md nor skill.md is not listed."""
+  _mock_gcs_bucket_with_manifests(mock_client_class, {})
+
+  skills = _list_skills_in_gcs_dir("my-bucket", "skills/")
+
+  assert not skills
+
+
+@mock.patch("google.cloud.storage.Client")
+def test__load_skill_from_gcs_dir_accepts_lowercase_manifest(
+    mock_client_class,
+):
+  """Falls back to skill.md after checking for SKILL.md first."""
+  mock_bucket = _mock_gcs_bucket_with_manifests(
+      mock_client_class, {"skill.md": "Body"}
+  )
+
+  skill = _load_skill_from_gcs_dir(
+      "my-bucket", "my-skill", skills_base_path="skills/"
+  )
+
+  assert skill.name == "my-skill"
+  assert skill.instructions == "Body"
+  assert [c.args[0] for c in mock_bucket.blob.call_args_list] == [
+      "skills/my-skill/SKILL.md",
+      "skills/my-skill/skill.md",
+  ]
+
+
+@mock.patch("google.cloud.storage.Client")
+def test__load_skill_from_gcs_dir_prefers_uppercase_manifest(
+    mock_client_class,
+):
+  """With both manifests present, SKILL.md is used and skill.md is ignored."""
+  mock_bucket = _mock_gcs_bucket_with_manifests(
+      mock_client_class,
+      {"SKILL.md": "Upper body", "skill.md": "Lower body"},
+  )
+
+  skill = _load_skill_from_gcs_dir(
+      "my-bucket", "my-skill", skills_base_path="skills/"
+  )
+
+  assert skill.instructions == "Upper body"
+  assert [c.args[0] for c in mock_bucket.blob.call_args_list] == [
+      "skills/my-skill/SKILL.md",
+  ]
+
+
+@mock.patch("google.cloud.storage.Client")
+def test__load_skill_from_gcs_dir_without_manifest_raises(mock_client_class):
+  """A GCS skill with neither SKILL.md nor skill.md raises FileNotFoundError."""
+  _mock_gcs_bucket_with_manifests(mock_client_class, {})
+
+  with pytest.raises(FileNotFoundError, match="SKILL.md not found"):
+    _load_skill_from_gcs_dir(
+        "my-bucket", "my-skill", skills_base_path="skills/"
+    )
 
 
 def _mock_gcs_bucket_with_one_invalid_skill(mock_client_class):

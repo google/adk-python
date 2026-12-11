@@ -17,15 +17,19 @@
 from google.adk.models.llm_request import LlmRequest
 from google.adk.utils.model_name_utils import _gemini_major_version
 from google.adk.utils.model_name_utils import _is_gemini_3_or_newer
-from google.adk.utils.model_name_utils import _is_gemini_3_x_live
+from google.adk.utils.model_name_utils import _is_gemini_3_or_newer_live
+from google.adk.utils.model_name_utils import _is_gemini_4_or_newer_live
+from google.adk.utils.model_name_utils import _is_gemini_live_translate
 from google.adk.utils.model_name_utils import _is_managed_agent
 from google.adk.utils.model_name_utils import _supports_builtin_tools_with_function_calling
+from google.adk.utils.model_name_utils import _with_gemini_4_thinking_level
 from google.adk.utils.model_name_utils import extract_model_name
 from google.adk.utils.model_name_utils import is_gemini_1_model
 from google.adk.utils.model_name_utils import is_gemini_3_5_live_translate
 from google.adk.utils.model_name_utils import is_gemini_eap_or_2_or_above
 from google.adk.utils.model_name_utils import is_gemini_model
 from google.adk.utils.model_name_utils import is_gemini_model_id_check_disabled
+from google.genai import types
 import pytest
 
 
@@ -400,33 +404,80 @@ class TestGeminiModelIdCheckFlag:
     assert is_gemini_model_id_check_disabled() is True
 
 
-class TestIsGemini3XLive:
-  """Test the _is_gemini_3_x_live function."""
+class TestIsGemini3OrNewerLive:
+  """Test the _is_gemini_3_or_newer_live function."""
 
-  def test_is_gemini_3_x_live_simple_name(self):
+  def test_is_gemini_3_or_newer_live_simple_name(self):
     """Test with simple model name format."""
-    assert _is_gemini_3_x_live('gemini-3.1-flash-live') is True
-    assert _is_gemini_3_x_live('gemini-3.1-flash-live-preview') is True
-    assert _is_gemini_3_x_live('gemini-3.5-flash-lite-live-preview') is True
-    assert _is_gemini_3_x_live('gemini-3.5-live-translate') is False
-    assert _is_gemini_3_x_live('gemini-3.1-pro') is False
-    assert _is_gemini_3_x_live('gemini-2.5-flash-live') is False
+    assert _is_gemini_3_or_newer_live('gemini-3.1-flash-live') is True
+    assert _is_gemini_3_or_newer_live('gemini-3.1-flash-live-preview') is True
+    assert (
+        _is_gemini_3_or_newer_live('gemini-3.5-flash-lite-live-preview') is True
+    )
+    assert _is_gemini_3_or_newer_live('gemini-3.5-live-translate') is False
+    assert _is_gemini_3_or_newer_live('gemini-3.1-pro') is False
+    assert _is_gemini_3_or_newer_live('gemini-2.5-flash-live') is False
 
-  def test_is_gemini_3_x_live_path_based_name(self):
+  def test_is_gemini_3_or_newer_live_path_based_name(self):
     """Test with path-based format (Vertex AI etc.)."""
     vertex_path = 'projects/123/locations/us-central1/publishers/google/models/gemini-3.1-flash-live'
-    assert _is_gemini_3_x_live(vertex_path) is True
+    assert _is_gemini_3_or_newer_live(vertex_path) is True
 
     vertex_path_preview = 'projects/123/locations/us-central1/publishers/google/models/gemini-3.5-flash-lite-live-preview'
-    assert _is_gemini_3_x_live(vertex_path_preview) is True
+    assert _is_gemini_3_or_newer_live(vertex_path_preview) is True
 
     non_live_path = 'projects/123/locations/us-central1/publishers/google/models/gemini-3.1-flash'
-    assert _is_gemini_3_x_live(non_live_path) is False
+    assert _is_gemini_3_or_newer_live(non_live_path) is False
 
-  def test_is_gemini_3_x_live_edge_cases(self):
+  def test_is_gemini_3_or_newer_live_edge_cases(self):
     """Test edge cases."""
-    assert _is_gemini_3_x_live(None) is False
-    assert _is_gemini_3_x_live('') is False
+    assert _is_gemini_3_or_newer_live(None) is False
+    assert _is_gemini_3_or_newer_live('') is False
+
+  def test_is_gemini_3_or_newer_live_other_major_versions(self):
+    """Test Gemini 4 and later, and Gemini 3 with no minor version."""
+    vertex_path = 'projects/123/locations/us-central1/publishers/google/models/gemini-4-live'
+    assert _is_gemini_3_or_newer_live(vertex_path)
+    assert _is_gemini_3_or_newer_live('gemini-4-live')
+    assert _is_gemini_3_or_newer_live('gemini-4.1-flash-live')
+    assert _is_gemini_3_or_newer_live('gemini-3-flash-live')
+    assert not _is_gemini_3_or_newer_live('gemini-4.0-pro')
+    assert not _is_gemini_3_or_newer_live('gemini-live-2.5-flash-native-audio')
+    assert not _is_gemini_3_or_newer_live('gemini-4-live-translate')
+
+
+class TestIsGemini4OrNewerLive:
+  """Test the _is_gemini_4_or_newer_live function."""
+
+  def test_is_gemini_4_or_newer_live(self):
+    """Test Gemini 4 and later Live models vs 3.x and non-live models."""
+    vertex_path = 'projects/123/locations/us-central1/publishers/google/models/gemini-4-live'
+    assert _is_gemini_4_or_newer_live(vertex_path)
+    assert _is_gemini_4_or_newer_live('gemini-4-live')
+    assert _is_gemini_4_or_newer_live('gemini-4.1-flash-live')
+    assert _is_gemini_4_or_newer_live('gemini-5-live')
+    assert not _is_gemini_4_or_newer_live('gemini-3.8-live')
+    assert not _is_gemini_4_or_newer_live('gemini-3.5-flash-lite-live-preview')
+    assert not _is_gemini_4_or_newer_live('gemini-2.5-flash-live')
+    assert not _is_gemini_4_or_newer_live('gemini-4.0-pro')
+    assert not _is_gemini_4_or_newer_live('gemini-4-live-translate')
+    assert not _is_gemini_4_or_newer_live(None)
+    assert not _is_gemini_4_or_newer_live('')
+
+
+class TestIsGeminiLiveTranslate:
+  """Test the _is_gemini_live_translate function."""
+
+  def test_is_gemini_live_translate(self):
+    """Test Live Translate models of any Gemini version."""
+    vertex_path = 'projects/123/locations/us-central1/publishers/google/models/gemini-4-live-translate'
+    assert _is_gemini_live_translate(vertex_path)
+    assert _is_gemini_live_translate('gemini-3.5-live-translate')
+    assert _is_gemini_live_translate('gemini-4-live-translate')
+    assert not _is_gemini_live_translate('gemini-4-live')
+    assert not _is_gemini_live_translate('gemini-3.5-flash-live')
+    assert not _is_gemini_live_translate(None)
+    assert not _is_gemini_live_translate('')
 
 
 class TestIsGemini35LiveTranslate:
@@ -558,6 +609,94 @@ class TestIsGemini3OrNewer:
     """Rejects pre-3.0, unversioned, and non-Gemini model strings."""
     assert _gemini_major_version(model_string) == expected_major
     assert not _is_gemini_3_or_newer(model_string)
+
+
+_DEFAULT_THINKING = types.ThinkingConfig(
+    include_thoughts=True, thinking_budget=10240
+)
+
+
+class TestWithGemini4ThinkingLevel:
+  """Tests for the _with_gemini_4_thinking_level helper."""
+
+  @pytest.mark.parametrize(
+      'model',
+      [
+          'gemini-4-hydrogen',
+          'gemini-5-pro',
+          'vertex_ai/gemini-4-hydrogen',
+          'projects/p/locations/global/publishers/google/models/gemini-4-hydrogen',
+      ],
+  )
+  def test_default_budget_becomes_level_on_gemini_4_and_later(self, model):
+    """A default thinking budget becomes the given level on Gemini 4+."""
+    config = types.GenerateContentConfig(
+        temperature=0.3, thinking_config=_DEFAULT_THINKING.model_copy()
+    )
+
+    result = _with_gemini_4_thinking_level(
+        config,
+        model=model,
+        default_thinking_config=_DEFAULT_THINKING,
+        thinking_level=types.ThinkingLevel.HIGH,
+    )
+
+    assert result == types.GenerateContentConfig(
+        temperature=0.3,
+        thinking_config=types.ThinkingConfig(
+            include_thoughts=True, thinking_level=types.ThinkingLevel.HIGH
+        ),
+    )
+    assert config.thinking_config == _DEFAULT_THINKING
+
+  @pytest.mark.parametrize(
+      'model',
+      [
+          'gemini-2.5-pro',
+          'gemini-3.5-flash',
+          'gemini-flash-latest',
+          'claude-sonnet-4-5',
+          'openai/gpt-4o',
+          None,
+      ],
+  )
+  def test_default_budget_is_kept_before_gemini_4_and_off_gemini(self, model):
+    """Pre-4 Gemini, unversioned and non-Gemini models keep the budget."""
+    config = types.GenerateContentConfig(
+        thinking_config=_DEFAULT_THINKING.model_copy()
+    )
+
+    result = _with_gemini_4_thinking_level(
+        config,
+        model=model,
+        default_thinking_config=_DEFAULT_THINKING,
+        thinking_level=types.ThinkingLevel.HIGH,
+    )
+
+    assert result is config
+
+  @pytest.mark.parametrize(
+      'thinking_config',
+      [
+          None,
+          types.ThinkingConfig(include_thoughts=True),
+          types.ThinkingConfig(include_thoughts=True, thinking_budget=2048),
+          types.ThinkingConfig(thinking_level=types.ThinkingLevel.LOW),
+      ],
+  )
+  def test_caller_thinking_config_is_kept_on_gemini_4(self, thinking_config):
+    """A thinking config that differs from the default is sent as given."""
+    config = types.GenerateContentConfig(thinking_config=thinking_config)
+
+    result = _with_gemini_4_thinking_level(
+        config,
+        model='gemini-4-hydrogen',
+        default_thinking_config=_DEFAULT_THINKING,
+        thinking_level=types.ThinkingLevel.HIGH,
+    )
+
+    assert result is config
+    assert result.thinking_config == thinking_config
 
 
 class TestIsManagedAgent:
