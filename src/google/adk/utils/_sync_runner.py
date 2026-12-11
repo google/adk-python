@@ -28,11 +28,14 @@ from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 import contextvars
+import functools
 import inspect
 import threading
 from typing import Any
 from typing import TYPE_CHECKING
 import weakref
+
+from ._callable_utils import get_best_effort_type_hints
 
 if TYPE_CHECKING:
   from ..agents.context import Context
@@ -199,6 +202,39 @@ def resolve_sync_callable_runner() -> _SyncCallableRunner | None:
         get_tool_thread_pool(max_workers)
     )
   return None
+
+
+def is_sync_wrapped(func: Any) -> bool:
+  """Returns whether ``func`` is a ``wrap_async`` adapter over a sync callable."""
+  return bool(getattr(func, "_is_sync_wrapped", False))
+
+
+@functools.cache
+def wrap_async(func: Callable[..., Any]) -> Callable[..., Awaitable[Any]]:
+  """Wraps a sync tool function to run it on the tool thread pool.
+
+  A call that is already on a worker thread runs ``func`` inline instead, as
+  ``invoke_callable`` does, rather than allocating a pool for its nested loop.
+  """
+  if inspect.iscoroutinefunction(func):
+    return func
+
+  @functools.wraps(func)
+  async def async_adapter(*args: Any, **kwargs: Any) -> Any:
+    if _SYNC_CALLABLE_INLINE.get():
+      return func(*args, **kwargs)
+    runner = resolve_sync_callable_runner() or (
+        _make_executor_sync_callable_runner(get_tool_thread_pool())
+    )
+    return await runner(functools.partial(func, *args), kwargs)
+
+  # unwrap_callable does not follow __wrapped__ for a plain function, so the
+  # declaration builder would resolve these here, not in func's own globals.
+  async_adapter.__annotations__ = get_best_effort_type_hints(
+      func, include_extras=True
+  )
+  setattr(async_adapter, "_is_sync_wrapped", True)
+  return async_adapter
 
 
 def is_async_callable(target: Any) -> bool:

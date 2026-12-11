@@ -59,6 +59,11 @@ class ToolThreadPoolConfig(BaseModel):
   `require_confirmation` predicates) run on the pool in both `LlmAgent` tool
   calls and direct `Workflow` execution.
 
+  Without this config, the synchronous functions of the Google Cloud toolsets
+  (BigQuery, Bigtable, Data Agent, Pub/Sub, Spanner and Cloud Storage) still
+  run off the event loop, on a default pool of 4 workers shared by every
+  invocation on that event loop. Set `max_workers` here to give them more.
+
   Timeout and retry caveat: Python threads cannot be forcibly preempted, so if
   a node or caller times out (`NodeTimeoutError`) or cancels while a synchronous
   callable is in flight, awaiting resumes immediately on schedule while the
@@ -201,9 +206,11 @@ class RunConfig(BaseModel):
 
   When set, tool executions will run in a separate thread pool executor
   instead of the main event loop, for the tools described below. When None
-  (default), tools run in the main event loop. One pool serves every
-  invocation running on the same event loop and is shut down once that loop
-  is gone, so its worker threads do not outlive it.
+  (default), tools run in the main event loop, except the synchronous
+  functions of the Google Cloud toolsets, which run on a default pool of 4
+  workers per event loop; set `max_workers` to raise that limit. One pool
+  serves every invocation running on the same event loop and is shut down
+  once that loop is gone, so its worker threads do not outlive it.
 
   In live mode, this helps keep the event loop responsive for:
   - User interruptions to be processed immediately
