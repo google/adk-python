@@ -100,11 +100,11 @@ class InMemoryArtifactService(BaseArtifactService, BaseModel):
     scope = f"{_encode_segment(app_name)}/{_encode_segment(user_id)}"
     if self._file_has_user_namespace(filename):
       return f"{scope}/user/{filename}"
-
     if session_id is None:
-      raise InputValidationError(
-          "Session ID must be provided for session-scoped artifacts."
-      )
+      # No session means the user-scoped namespace, the one the "user:"
+      # prefix selects.
+      return f"{app_name}/{user_id}/user/user:{filename}"
+
     artifact_util.validate_path_segment(session_id, "session_id")
     return f"{scope}/{_encode_segment(session_id)}/{filename}"
 
@@ -119,11 +119,11 @@ class InMemoryArtifactService(BaseArtifactService, BaseModel):
       session_id: str | None = None,
       custom_metadata: dict[str, Any] | None = None,
   ) -> int:
-    if not self._file_has_user_namespace(filename):
-      if session_id is None:
-        raise InputValidationError(
-            "Session ID must be provided for session-scoped artifacts."
-        )
+    if session_id is None:
+      # No session means the user-scoped namespace.
+      if not self._file_has_user_namespace(filename):
+        filename = f"user:{filename}"
+    elif not self._file_has_user_namespace(filename):
       artifact_util._validate_session_id_for_flat_storage(session_id)
     artifact = ensure_part(artifact).model_copy(deep=True)
     path = self._artifact_path(app_name, user_id, filename, session_id)
