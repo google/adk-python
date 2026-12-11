@@ -2953,6 +2953,178 @@ class TestResultDictKeys:
     assert "result_type" not in result
 
 
+class TestStructuredContentMode:
+  """Which representation of a result with `structuredContent` is returned.
+
+  Servers that return `structuredContent` usually repeat it as text in
+  `content`, so passing both through sends the model the result twice.
+  """
+
+  def setup_method(self):
+    self.mock_mcp_tool = MockMCPTool(name="test_tool")
+    self.mock_session_manager = Mock(spec=MCPSessionManager)
+    self.mock_session = AsyncMock()
+    self.mock_session_manager.create_session = AsyncMock(
+        return_value=self.mock_session
+    )
+
+  async def _run(self, mcp_response, **tool_kwargs):
+    tool = McpTool(
+        mcp_tool=self.mock_mcp_tool,
+        mcp_session_manager=self.mock_session_manager,
+        **tool_kwargs,
+    )
+    self.mock_session.call_tool = AsyncMock(return_value=mcp_response)
+    tool_context = ToolContext(invocation_context=Mock())
+    tool_context.function_call_id = "test-call-id"
+    return await tool._run_async_impl(
+        args={}, tool_context=tool_context, credential=None
+    )
+
+  @pytest.mark.asyncio
+  async def test_auto_drops_structured_content_repeated_as_json_text(self):
+    """The spec's backwards-compatible text copy is the case to deduplicate."""
+    result = await self._run(
+        CallToolResult(
+            content=[
+                TextContent(
+                    type="text",
+                    text='{\n  "city": "Pune",\n  "temp_c": 27.5\n}',
+                )
+            ],
+            structuredContent={"city": "Pune", "temp_c": 27.5},
+        )
+    )
+
+    assert "structuredContent" not in result
+    assert result["content"] == [{
+        "type": "text",
+        "text": '{\n  "city": "Pune",\n  "temp_c": 27.5\n}',
+    }]
+
+  @pytest.mark.asyncio
+  async def test_auto_drops_a_wrapped_string_return_value(self):
+    """The MCP Python SDK wraps a `-> str` return as `{"result": value}`."""
+    result = await self._run(
+        CallToolResult(
+            content=[TextContent(type="text", text="Hello from Pune")],
+            structuredContent={"result": "Hello from Pune"},
+        )
+    )
+
+    assert "structuredContent" not in result
+    assert result["content"] == [{"type": "text", "text": "Hello from Pune"}]
+
+  @pytest.mark.asyncio
+  async def test_auto_drops_a_wrapped_number_return_value(self):
+    """A wrapped non-string value appears in the text as its JSON."""
+    result = await self._run(
+        CallToolResult(
+            content=[TextContent(type="text", text="42")],
+            structuredContent={"result": 42},
+        )
+    )
+
+    assert "structuredContent" not in result
+
+  @pytest.mark.asyncio
+  async def test_auto_keeps_both_when_the_text_is_not_a_copy(self):
+    """A summary next to the structured data is information, not a copy."""
+    result = await self._run(
+        CallToolResult(
+            content=[TextContent(type="text", text="2 rows found")],
+            structuredContent={"rows": [1, 2]},
+        )
+    )
+
+    assert result["structuredContent"] == {"rows": [1, 2]}
+    assert result["content"] == [{"type": "text", "text": "2 rows found"}]
+
+  @pytest.mark.asyncio
+  async def test_auto_keeps_both_when_content_has_more_than_one_block(self):
+    """Only a lone text block can be a copy; other blocks are left alone."""
+    result = await self._run(
+        CallToolResult(
+            content=[
+                TextContent(type="text", text='{"answer": 42}'),
+                ImageContent(type="image", data="AAAA", mimeType="image/png"),
+            ],
+            structuredContent={"answer": 42},
+        )
+    )
+
+    assert result["structuredContent"] == {"answer": 42}
+    assert len(result["content"]) == 2
+
+  @pytest.mark.asyncio
+  async def test_auto_leaves_a_result_without_structured_content_alone(self):
+    result = await self._run(
+        CallToolResult(content=[TextContent(type="text", text="hello")])
+    )
+
+    assert result["content"] == [{"type": "text", "text": "hello"}]
+    assert "structuredContent" not in result
+
+  @pytest.mark.asyncio
+  async def test_content_mode_always_drops_structured_content(self):
+    result = await self._run(
+        CallToolResult(
+            content=[TextContent(type="text", text="2 rows found")],
+            structuredContent={"rows": [1, 2]},
+        ),
+        structured_content_mode="content",
+    )
+
+    assert "structuredContent" not in result
+    assert result["content"] == [{"type": "text", "text": "2 rows found"}]
+
+  @pytest.mark.asyncio
+  async def test_structured_mode_drops_content_and_keeps_the_error_flag(self):
+    result = await self._run(
+        CallToolResult(
+            content=[TextContent(type="text", text='{"answer": 42}')],
+            structuredContent={"answer": 42},
+            isError=False,
+        ),
+        structured_content_mode="structured",
+    )
+
+    assert "content" not in result
+    assert result["structuredContent"] == {"answer": 42}
+    assert result["isError"] is False
+
+  @pytest.mark.asyncio
+  async def test_structured_mode_keeps_content_without_structured_content(self):
+    """With nothing structured to send, dropping `content` would lose it all."""
+    result = await self._run(
+        CallToolResult(content=[TextContent(type="text", text="hello")]),
+        structured_content_mode="structured",
+    )
+
+    assert result["content"] == [{"type": "text", "text": "hello"}]
+
+  @pytest.mark.asyncio
+  async def test_both_mode_keeps_a_duplicated_result_as_is(self):
+    result = await self._run(
+        CallToolResult(
+            content=[TextContent(type="text", text="Hello from Pune")],
+            structuredContent={"result": "Hello from Pune"},
+        ),
+        structured_content_mode="both",
+    )
+
+    assert result["structuredContent"] == {"result": "Hello from Pune"}
+    assert result["content"] == [{"type": "text", "text": "Hello from Pune"}]
+
+  def test_unknown_mode_is_rejected(self):
+    with pytest.raises(ValueError, match="structured_content_mode"):
+      McpTool(
+          mcp_tool=self.mock_mcp_tool,
+          mcp_session_manager=self.mock_session_manager,
+          structured_content_mode="text",
+      )
+
+
 class TestVendorExtensionFields:
   """Pins what happens to fields the SDK does not declare.
 

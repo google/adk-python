@@ -216,6 +216,23 @@ approval.
 [ToolConfirmation](../../tool_confirmation/index.md) describes how the client
 application answers the request.
 
+### Choose how structured results reach the model
+
+An MCP server that returns `structuredContent` usually also returns the same
+data as text in `content`, so sending both gives the model the result twice.
+`structured_content_mode` picks what each tool returns:
+
+- `"auto"` (default): when `content` is a single text block that only repeats
+  `structuredContent`, keep `content` and drop `structuredContent`. Any other
+  result is returned as is.
+- `"content"`: always drop `structuredContent`.
+- `"structured"`: drop `content` when `structuredContent` is present.
+- `"both"`: keep both.
+
+The mode changes the result that tool callbacks receive as well as what the
+model sees, so a callback that reads `structuredContent` needs `"structured"`
+or `"both"`.
+
 ## Advanced applications
 
 The basic setup connects to one server with no credentials. The cases below
