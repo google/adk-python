@@ -24,6 +24,7 @@ import time
 from typing import Any
 from typing import Awaitable
 from typing import Callable
+from typing import Literal
 from typing import TextIO
 from typing import TypeVar
 import warnings
@@ -214,7 +215,9 @@ class McpToolset(BaseToolset):
       errlog: TextIO = sys.stderr,
       auth_scheme: AuthScheme | None = None,
       auth_credential: AuthCredential | None = None,
-      require_confirmation: bool | Callable[..., bool] = False,
+      require_confirmation: (
+          bool | Callable[..., bool] | Literal["unless_read_only"]
+      ) = False,
       header_provider: (
           Callable[
               [ReadonlyContext],
@@ -259,7 +262,12 @@ class McpToolset(BaseToolset):
       auth_scheme: The auth scheme of the tool for tool calling
       auth_credential: The auth credential of the tool for tool calling
       require_confirmation: Whether tools in this toolset require confirmation.
-        Can be a single boolean or a callable to apply to all tools.
+        Can be a single boolean or a callable to apply to all tools, or
+        ``"unless_read_only"`` to require confirmation for every tool the
+        server does not annotate with ``readOnlyHint: true``. A tool without
+        annotations is confirmed, as is one the server adds later.
+        Annotations are hints the server sends about itself; use
+        ``"unless_read_only"`` only with servers you trust.
       header_provider: A callable that takes a ReadonlyContext and returns a
         dictionary of headers to be used for the MCP session.
       progress_callback: Optional callback to receive progress notifications
@@ -332,6 +340,16 @@ class McpToolset(BaseToolset):
     )
     self._auth_scheme = auth_scheme
     self._auth_credential = auth_credential
+    if (
+        isinstance(require_confirmation, str)
+        and require_confirmation != "unless_read_only"
+    ):
+      # Fail here rather than at the first tools/list: a misspelled policy
+      # would otherwise be truthy and confirm every call without saying why.
+      raise ValueError(
+          "require_confirmation must be a bool, a callable or"
+          f" 'unless_read_only', got {require_confirmation!r}."
+      )
     self._require_confirmation = require_confirmation
     self._propagate_grounding_metadata = propagate_grounding_metadata
     # Store auth config as instance variable so ADK can populate
@@ -391,7 +409,9 @@ class McpToolset(BaseToolset):
     return self._auth_credential
 
   @property
-  def require_confirmation(self) -> bool | Callable[..., bool]:
+  def require_confirmation(
+      self,
+  ) -> bool | Callable[..., bool] | Literal["unless_read_only"]:
     return self._require_confirmation
 
   @property
