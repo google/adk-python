@@ -422,9 +422,8 @@ class SqliteMemoryService(BaseMemoryService):
 
     async with self._get_db_connection() as db:
       # self._fts_available is initialized during _ensure_schema within _get_db_connection.
-      # FTS5's unicode61 tokenizer indexes a run of Chinese, Japanese, Korean
-      # or Thai text as one token, so a word inside the run never matches.
-      # LIKE matches it as a substring instead.
+      # FTS5's unicode61 tokenizer can group adjacent words into a single
+      # token in unspaced scripts. LIKE matches words inside the run.
       if self._fts_available and not any(
           _has_unspaced_script(token) for token in tokens
       ):
@@ -554,8 +553,8 @@ def _is_latin(c: str) -> bool:
   return unicodedata.name(c, "").startswith("LATIN")
 
 
-# Chinese, Japanese and Thai put no spaces between words, and Korean attaches
-# particles to nouns. Matched as substrings of the character name so that
+# These scripts can have words or particles without intervening spaces.
+# Match substrings of the character name so that
 # halfwidth forms such as "HALFWIDTH KATAKANA LETTER A" are included.
 _UNSPACED_SCRIPT_NAMES = (
     "CJK UNIFIED IDEOGRAPH",
@@ -564,6 +563,9 @@ _UNSPACED_SCRIPT_NAMES = (
     "KATAKANA",
     "HANGUL",
     "THAI",
+    "LAO",
+    "KHMER",
+    "MYANMAR",
 )
 
 

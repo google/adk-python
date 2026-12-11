@@ -948,12 +948,15 @@ async def test_search_cjk_mixed_latin_query(tmp_path, fts_mode):
         ("私はﾃｽﾄを書く", "ﾃｽﾄ"),
         ("저는 파이썬을 좋아해요", "파이썬"),
         ("ฉันชอบกินข้าว", "ชอบ"),
+        ("ຂ້ອຍມັກກາເຟ", "ກາເຟ"),
+        ("ខ្ញុំចូលចិត្តកាហ្វេ", "ចូលចិត្ត"),
+        ("မမကဆရာမပါ", "ဆရာမ"),
     ],
 )
-async def test_search_matches_cjk_word_inside_sentence(
+async def test_search_matches_word_inside_unspaced_text(
     tmp_path, fts_mode, text, query
 ):
-  """A CJK or Thai word inside a sentence is found in both modes."""
+  """A word inside unspaced text is found in both modes."""
   db_path = tmp_path / "memory.db"
   service = SqliteMemoryService(db_path=db_path, fts=fts_mode)
   session = _make_session([
