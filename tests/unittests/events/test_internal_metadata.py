@@ -19,16 +19,20 @@ from __future__ import annotations
 from unittest import mock
 
 from google.adk.events import _internal_metadata
+from google.adk.events._internal_metadata import add_unstored_event
 from google.adk.events._internal_metadata import internal_metadata
 from google.adk.events._internal_metadata import INTERNAL_METADATA_PREFIX
+from google.adk.events._internal_metadata import is_unstored_event
 from google.adk.events._internal_metadata import mark_restored
 from google.adk.events._internal_metadata import public_event
 from google.adk.events._internal_metadata import public_metadata
 from google.adk.events._internal_metadata import public_session
+from google.adk.events._internal_metadata import remove_unstored_event
 from google.adk.events._internal_metadata import RESTORED_EVENT_KEY
 from google.adk.events._internal_metadata import without_internal_metadata
 from google.adk.events.event import Event
 from google.adk.sessions.session import Session
+from google.genai import types
 import pytest
 
 _INTERNAL_KEY = INTERNAL_METADATA_PREFIX + "anything"
@@ -170,3 +174,38 @@ def test_helpers_pass_non_mapping_metadata_through():
   event = mock.Mock(spec=Event)
   event.custom_metadata = stub
   assert public_event(event) is event
+
+
+def test_add_unstored_event_marks_and_counts_the_event():
+  session = Session(id="s", app_name="a", user_id="u")
+  first = Event(author="user", custom_metadata={"k": "v"})
+  second = Event(author="user")
+
+  add_unstored_event(session, first)
+  add_unstored_event(session, second, 0)
+
+  assert session.events == [second, first]
+  assert is_unstored_event(first) and is_unstored_event(second)
+  assert first.custom_metadata["k"] == "v"
+  assert session._unstored_event_count == 2
+  assert public_event(first).custom_metadata == {"k": "v"}
+
+
+def test_remove_unstored_event_removes_the_first_equal_event():
+  """The first event equal to the target goes, as with `list.remove`."""
+  session = Session(id="s", app_name="a", user_id="u")
+  target = Event(author="user", content=types.UserContent("hi"))
+  other = Event(author="user", content=types.UserContent("other"))
+  add_unstored_event(session, target)
+  equal_copy = target.model_copy()
+  session.events[:] = [other, equal_copy, target]
+
+  remove_unstored_event(session, target)
+
+  assert session.events == [other, target]
+  assert session.events[1] is target
+  assert session._unstored_event_count == 0
+
+  remove_unstored_event(session, Event(author="user"))
+  assert len(session.events) == 2
+  assert session._unstored_event_count == 0
