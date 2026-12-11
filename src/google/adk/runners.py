@@ -74,6 +74,7 @@ if TYPE_CHECKING:
   from .apps.app import App
   from .apps.app import ResumabilityConfig
   from .telemetry.tracing import tracer as tracer
+  from .tools.background_agent_tool import BackgroundTaskManager
 
 logger = logging.getLogger('google_adk.' + __name__)
 
@@ -262,6 +263,7 @@ class Runner:
       credential_service: BaseCredentialService | None = None,
       plugin_close_timeout: float = 5.0,
       auto_create_session: bool = False,
+      background_task_manager: BackgroundTaskManager | None = None,
   ) -> None:
     """Initializes the Runner.
 
@@ -287,6 +289,10 @@ class Runner:
         auto_create_session: Whether to automatically create a session when not
           found. Defaults to False. If False, a missing session raises
           ValueError with a helpful message.
+        background_task_manager: Optional ``BackgroundTaskManager`` shared
+          with the ``BackgroundAgentTool`` instances of the agent. When set,
+          ``run_async`` waits for the background sub-agents of the session and
+          wakes the agent with each result.
 
     Raises:
         ValueError: If more than one of `app`, `agent`, or `node` is provided,
@@ -310,6 +316,7 @@ class Runner:
         plugins=app.plugins, close_timeout=plugin_close_timeout
     )
     self.auto_create_session = auto_create_session
+    self.background_task_manager = background_task_manager
     (
         self._agent_origin_app_name,
         self._agent_origin_dir,
@@ -1173,7 +1180,59 @@ class Runner:
     Raises:
       ValueError: If the session is not found; If both invocation_id and
         new_message are None.
+
+    Background tasks:
+      If the runner was created with ``background_task_manager=``, this method
+      does not finish while sub-agents started by a ``BackgroundAgentTool`` of
+      the same manager are still running for this session. When one finishes,
+      its result is delivered to the agent as a new user message and the agent
+      runs another turn, and the events of those turns are yielded too. The
+      first turn is not delayed by the tasks. Without a manager, this method
+      behaves as before.
     """
+    if self.background_task_manager is None:
+      once = self._run_async_once(
+          user_id=user_id,
+          session_id=session_id,
+          invocation_id=invocation_id,
+          new_message=new_message,
+          state_delta=state_delta,
+          run_config=run_config,
+          yield_user_message=yield_user_message,
+          abort_signal=abort_signal,
+      )
+    else:
+      from .tools.background_agent_tool import run_until_idle
+
+      once = run_until_idle(
+          self._run_async_once,
+          self.background_task_manager,
+          user_id=user_id,
+          session_id=session_id,
+          new_message=new_message,
+          abort_signal=abort_signal,
+          invocation_id=invocation_id,
+          state_delta=state_delta,
+          run_config=run_config,
+          yield_user_message=yield_user_message,
+      )
+    async with aclosing(once) as agen:
+      async for event in agen:
+        yield event
+
+  async def _run_async_once(
+      self,
+      *,
+      user_id: str,
+      session_id: str,
+      invocation_id: str | None = None,
+      new_message: types.Content | None = None,
+      state_delta: dict[str, Any] | None = None,
+      run_config: RunConfig | None = None,
+      yield_user_message: bool = False,
+      abort_signal: asyncio.Event | None = None,
+  ) -> AsyncGenerator[Event, None]:
+    """Runs one turn of ``run_async``, see there for the arguments."""
     run_config = run_config or RunConfig()
 
     # An inbound message is always a user turn, whatever role the caller set,
@@ -2355,6 +2414,7 @@ class InMemoryRunner(Runner):
       plugins: list[BasePlugin] | None = None,
       app: App | None = None,
       plugin_close_timeout: float = 5.0,
+      background_task_manager: BackgroundTaskManager | None = None,
   ) -> None:
     """Initializes the InMemoryRunner.
 
@@ -2366,6 +2426,8 @@ class InMemoryRunner(Runner):
         plugins: Optional list of plugins for the runner.
         app: Optional App instance.
         plugin_close_timeout: The timeout in seconds for plugin close methods.
+        background_task_manager: Optional manager of background sub-agents, see
+          ``Runner``.
     """
     from .artifacts.in_memory_artifact_service import InMemoryArtifactService
     from .memory.in_memory_memory_service import InMemoryMemoryService
@@ -2383,6 +2445,7 @@ class InMemoryRunner(Runner):
         session_service=InMemorySessionService(),
         memory_service=InMemoryMemoryService(),
         plugin_close_timeout=plugin_close_timeout,
+        background_task_manager=background_task_manager,
     )
 
 

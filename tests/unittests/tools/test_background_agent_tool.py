@@ -387,3 +387,143 @@ def test_manager_history_keeps_completed_runs_in_order():
     return manager.history(tid)
 
   assert asyncio.run(run()) == [('first', 'one'), ('second', 'two')]
+
+
+async def _drive(runner, session_id, gate=None, text='start'):
+  """Iterates ``runner.run_async`` and returns the texts of the events."""
+  texts = []
+  async for event in runner.run_async(
+      user_id='u', session_id=session_id, new_message=_user_message(text)
+  ):
+    texts.append(_event_text(event))
+    if gate is not None and _event_text(event) == 'launched, waiting':
+      gate.set()
+  return texts
+
+
+@pytest.mark.asyncio
+async def test_runner_wakes_the_parent_without_the_helper():
+  gate = asyncio.Event()
+  parent, parent_model, manager = _build(gate)
+  runner = InMemoryRunner(agent=parent, background_task_manager=manager)
+  session_id = await _start_session(runner)
+
+  texts = await _drive(runner, session_id, gate)
+
+  assert texts[-1] == 'the child said it is done'
+  assert 'child result: 42' in _contents_text(parent_model.requests[-1])
+  assert manager.pending == 0
+
+
+@pytest.mark.asyncio
+async def test_runner_first_turn_does_not_wait_for_the_child():
+  gate = asyncio.Event()
+  parent, _, manager = _build(gate)
+  runner = InMemoryRunner(agent=parent, background_task_manager=manager)
+  session_id = await _start_session(runner)
+
+  agen = runner.run_async(
+      user_id='u', session_id=session_id, new_message=_user_message('start')
+  )
+  async for event in agen:
+    if _event_text(event) == 'launched, waiting':
+      # The child is still blocked, yet the parent already spoke.
+      assert manager.is_running('child-1')
+      assert not gate.is_set()
+      break
+  await agen.aclose()
+
+  # Closing the iteration cancels the child of this session.
+  assert manager.pending == 0
+  assert not manager.is_running('child-1')
+
+
+@pytest.mark.asyncio
+async def test_runner_without_a_manager_behaves_as_before():
+  gate = asyncio.Event()
+  parent, _, manager = _build(gate)
+  runner = InMemoryRunner(agent=parent)  # no background_task_manager
+  session_id = await _start_session(runner)
+
+  texts = await _drive(runner, session_id)
+
+  assert texts[-1] == 'launched, waiting'
+  # Nothing woke the parent: the child is still running.
+  assert manager.pending == 1
+  await manager.cancel_all(('u', session_id))
+
+
+@pytest.mark.asyncio
+async def test_results_are_delivered_only_to_the_session_that_launched_them():
+  manager = BackgroundTaskManager()
+
+  async def work(value):
+    return value
+
+  a = ('u', 'session-a')
+  b = ('u', 'session-b')
+  manager.launch('x', work('for a'), session_key=a)
+  manager.launch('x', work('for b'), session_key=b)
+
+  assert manager.pending_in(a) == 1
+  assert manager.pending_in(b) == 1
+  assert (await manager.next_result(b)).output == 'for b'
+  assert manager.pending_in(a) == 1
+  assert (await manager.next_result(a)).output == 'for a'
+  with pytest.raises(RuntimeError):
+    await manager.next_result(a)
+
+
+@pytest.mark.asyncio
+async def test_cancel_all_only_touches_one_session():
+  manager = BackgroundTaskManager()
+  never = asyncio.Event()
+
+  async def wait():
+    await never.wait()
+
+  a = ('u', 'session-a')
+  b = ('u', 'session-b')
+  id_a = manager.launch('x', wait(), session_key=a)
+  id_b = manager.launch('x', wait(), session_key=b)
+
+  await manager.cancel_all(a)
+
+  assert not manager.is_running(id_a)
+  assert manager.is_running(id_b)
+  assert manager.pending_in(a) == 0
+  assert manager.pending_in(b) == 1
+  await manager.cancel_all(b)
+
+
+@pytest.mark.asyncio
+async def test_abort_signal_stops_the_wait_for_background_tasks():
+  from google.adk.tools.background_agent_tool import run_until_idle
+
+  manager = BackgroundTaskManager()
+  never = asyncio.Event()
+  abort = asyncio.Event()
+
+  async def wait():
+    await never.wait()
+
+  async def run_once(*, user_id, session_id, new_message, **kwargs):
+    manager.launch('x', wait(), session_key=(user_id, session_id))
+    abort.set()
+    return
+    yield  # pylint: disable=unreachable
+
+  events = [
+      e
+      async for e in run_until_idle(
+          run_once,
+          manager,
+          user_id='u',
+          session_id='s',
+          new_message=_user_message('go'),
+          abort_signal=abort,
+      )
+  ]
+
+  assert events == []
+  assert manager.pending == 0

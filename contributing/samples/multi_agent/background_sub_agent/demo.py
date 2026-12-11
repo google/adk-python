@@ -14,7 +14,7 @@
 
 """Compares a blocking AgentTool with a BackgroundAgentTool.
 
-Runs offline with a scripted model. The sub-agent's tool sleeps for 3 seconds.
+Runs offline with a scripted model. The Runner is given the task manager, so it wakes the parent by itself. The sub-agent's tool sleeps for 3 seconds.
 Each line printed shows the seconds since the run started.
 
   python contributing/samples/multi_agent/background_sub_agent/demo.py
@@ -30,7 +30,6 @@ from google.adk.runners import InMemoryRunner
 from google.adk.tools.agent_tool import AgentTool
 from google.adk.tools.background_agent_tool import BackgroundAgentTool
 from google.adk.tools.background_agent_tool import BackgroundTaskManager
-from google.adk.tools.background_agent_tool import run_with_background_tasks
 from google.genai import types
 
 
@@ -98,14 +97,14 @@ async def run(tool_kind: str) -> None:
       ),
       tools=[tool],
   )
-  runner = InMemoryRunner(agent=parent)
+  runner = InMemoryRunner(agent=parent, background_task_manager=manager)
   session = await runner.session_service.create_session(
       app_name=runner.app_name, user_id='u'
   )
   message = types.Content(role='user', parts=[types.Part(text='go')])
   log('user message sent')
-  async for event in run_with_background_tasks(
-      runner, manager, user_id='u', session_id=session.id, new_message=message
+  async for event in runner.run_async(
+      user_id='u', session_id=session.id, new_message=message
   ):
     for part in (event.content.parts if event.content else []) or []:
       if part.function_response:

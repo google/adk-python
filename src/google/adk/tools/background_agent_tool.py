@@ -47,7 +47,9 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import AsyncGenerator
+from collections.abc import Callable
 from collections.abc import Coroutine
+import contextlib
 import dataclasses
 import itertools
 import json
@@ -72,6 +74,7 @@ logger = logging.getLogger('google_adk.' + __name__)
 
 __all__ = [
     'BackgroundAgentTool',
+    'run_until_idle',
     'BackgroundTaskManager',
     'BackgroundTaskResult',
     'run_with_background_tasks',
@@ -105,25 +108,36 @@ class BackgroundTaskResult:
     return types.Content(role='user', parts=[types.Part.from_text(text=text)])
 
 
+SessionKey = tuple[str, str]
+"""``(user_id, session_id)`` of the session whose agent launched a task."""
+
+
 class BackgroundTaskManager:
   """Tracks sub-agent runs that were started in the background.
 
-  One manager is shared by the ``BackgroundAgentTool`` instances that belong to
-  an application and by ``run_with_background_tasks``, which drains it.
+  Tasks are grouped by the session that launched them: a result is only handed
+  to the run of that same session, so one manager can serve many sessions.
+  Pass the same manager to ``BackgroundAgentTool`` and to the ``Runner``
+  (``background_task_manager=``), or to ``run_with_background_tasks``.
   """
 
   def __init__(self) -> None:
     self._counter = itertools.count(1)
     self._tasks: dict[str, asyncio.Task[None]] = {}
-    self._finished: asyncio.Queue[BackgroundTaskResult] = asyncio.Queue()
-    self._unconsumed = 0
+    self._task_session: dict[str, Optional[SessionKey]] = {}
+    self._finished: dict[Optional[SessionKey], asyncio.Queue] = {}
+    self._unconsumed: dict[Optional[SessionKey], int] = {}
     # For each task id, the (request, output) pairs of its completed runs.
     self._history: dict[str, list[tuple[str, Any]]] = {}
 
   @property
   def pending(self) -> int:
-    """Number of launched tasks whose result has not been consumed yet."""
-    return self._unconsumed
+    """Number of launched tasks, in all sessions, not consumed yet."""
+    return sum(self._unconsumed.values())
+
+  def pending_in(self, session_key: Optional[SessionKey]) -> int:
+    """Number of tasks of one session whose result is not consumed yet."""
+    return self._unconsumed.get(session_key, 0)
 
   def is_running(self, task_id: str) -> bool:
     """Whether the task is still running."""
@@ -140,6 +154,7 @@ class BackgroundTaskManager:
       *,
       task_id: Optional[str] = None,
       request: str = '',
+      session_key: Optional[SessionKey] = None,
   ) -> str:
     """Starts ``coro`` in the background and returns its task id.
 
@@ -149,11 +164,14 @@ class BackgroundTaskManager:
       task_id: Reuse the id of an earlier task, to continue it. A new id is
         made when it is omitted.
       request: The request text, kept so a follow-up can replay it.
+      session_key: The ``(user_id, session_id)`` of the session that owns the
+        task. Its result is only delivered to that session.
     """
     task_id = task_id or f'{agent_name}-{next(self._counter)}'
-    self._unconsumed += 1
+    self._unconsumed[session_key] = self._unconsumed.get(session_key, 0) + 1
+    self._task_session[task_id] = session_key
     self._tasks[task_id] = asyncio.create_task(
-        self._run(task_id, agent_name, coro, request),
+        self._run(task_id, agent_name, coro, request, session_key),
         name=f'adk-background-{task_id}',
     )
     return task_id
@@ -164,39 +182,71 @@ class BackgroundTaskManager:
       agent_name: str,
       coro: Coroutine[Any, Any, Any],
       request: str,
+      session_key: Optional[SessionKey],
   ) -> None:
     try:
       output = await coro
       result = BackgroundTaskResult(task_id, agent_name, 'completed', output)
       self._history.setdefault(task_id, []).append((request, output))
     except asyncio.CancelledError:
-      self._unconsumed -= 1
+      self._unconsumed[session_key] = self._unconsumed.get(session_key, 1) - 1
       raise
     except Exception as e:  # pylint: disable=broad-exception-caught
       logger.warning('Background task %s failed: %s', task_id, e)
       result = BackgroundTaskResult(task_id, agent_name, 'failed', str(e))
     finally:
       self._tasks.pop(task_id, None)
-    self._finished.put_nowait(result)
+    self._queue(session_key).put_nowait(result)
 
-  async def next_result(self) -> BackgroundTaskResult:
-    """Waits for the next task to finish and returns its result."""
-    if self._unconsumed <= 0:
+  def _queue(self, session_key: Optional[SessionKey]) -> asyncio.Queue:
+    return self._finished.setdefault(session_key, asyncio.Queue())
+
+  async def next_result(
+      self, session_key: Optional[SessionKey] = None
+  ) -> BackgroundTaskResult:
+    """Waits for the next task of a session to finish and returns its result."""
+    if self.pending_in(session_key) <= 0:
       raise RuntimeError('No background task is pending.')
-    result = await self._finished.get()
-    self._unconsumed -= 1
+    result = await self._queue(session_key).get()
+    self._unconsumed[session_key] -= 1
     return result
 
-  async def cancel_all(self) -> None:
-    """Cancels every task that is still running and drops finished results."""
-    tasks = list(self._tasks.values())
-    for task in tasks:
+  async def cancel_all(self, session_key: Optional[SessionKey] = None) -> None:
+    """Cancels the running tasks of a session and drops its finished results.
+
+    Args:
+      session_key: The session to clear. When omitted, only the tasks launched
+        without a session are cleared.
+    """
+    owned = {
+        task_id: task
+        for task_id, task in self._tasks.items()
+        if self._task_session.get(task_id) == session_key
+    }
+    for task in owned.values():
       task.cancel()
-    await asyncio.gather(*tasks, return_exceptions=True)
-    while not self._finished.empty():
-      self._finished.get_nowait()
-    self._unconsumed = 0
-    self._history.clear()
+    await asyncio.gather(*owned.values(), return_exceptions=True)
+    for task_id in owned:
+      # A task cancelled before it started never reaches its own cleanup.
+      self._tasks.pop(task_id, None)
+    queue = self._queue(session_key)
+    while not queue.empty():
+      queue.get_nowait()
+    self._unconsumed[session_key] = 0
+    for task_id in [
+        t for t, k in self._task_session.items() if k == session_key
+    ]:
+      self._history.pop(task_id, None)
+      del self._task_session[task_id]
+
+
+def _session_key(tool_context: Optional[ToolContext]) -> Optional[SessionKey]:
+  """The ``(user_id, session_id)`` of the session a tool call belongs to."""
+  invocation_context = getattr(tool_context, '_invocation_context', None)
+  session = getattr(invocation_context, 'session', None)
+  if session is None:
+    return None
+  return (session.user_id, session.id)
 
 
 def _request_text(args: dict[str, Any]) -> str:
@@ -296,6 +346,7 @@ class BackgroundAgentTool(AgentTool):
         super().run_async(args=args, tool_context=tool_context),
         task_id=str(task_id) if task_id else None,
         request=request,
+        session_key=_session_key(tool_context),
     )
     return {'status': 'launched', 'task_id': task_id}
 
@@ -320,6 +371,63 @@ class BackgroundAgentTool(AgentTool):
     return None
 
 
+async def run_until_idle(
+    run_once: Callable[..., AsyncGenerator[Event, None]],
+    manager: BackgroundTaskManager,
+    *,
+    user_id: str,
+    session_id: str,
+    new_message: Optional[types.Content] = None,
+    abort_signal: Optional[asyncio.Event] = None,
+    **run_kwargs: Any,
+) -> AsyncGenerator[Event, None]:
+  """Runs a turn, then keeps going while background tasks are pending.
+
+  After each turn ends, this waits for the next background task of the session
+  to finish and runs another turn whose user message carries the result. It
+  stops once the session has no pending tasks left, or when ``abort_signal`` is
+  set. If the caller stops iterating early, the tasks of the session that are
+  still running are cancelled.
+
+  Args:
+    run_once: Runs one turn, with the signature of ``Runner.run_async``.
+    manager: The manager shared with the ``BackgroundAgentTool`` instances.
+    user_id: The user id of the session.
+    session_id: The session id.
+    new_message: The first user message.
+    abort_signal: Stops the wait for background tasks when set.
+    **run_kwargs: Extra arguments for the first turn. Only ``run_config`` is
+      kept for the turns that deliver a result.
+
+  Yields:
+    The events of every turn, in order.
+  """
+  session_key = (user_id, session_id)
+  first_kwargs = dict(run_kwargs)
+  later_kwargs = {k: v for k, v in run_kwargs.items() if k in ('run_config',)}
+  message = new_message
+  kwargs = first_kwargs
+  try:
+    while True:
+      async for event in run_once(
+          user_id=user_id,
+          session_id=session_id,
+          new_message=message,
+          abort_signal=abort_signal,
+          **kwargs,
+      ):
+        yield event
+      if manager.pending_in(session_key) == 0:
+        return
+      if abort_signal is not None and abort_signal.is_set():
+        return
+      message = (await manager.next_result(session_key)).to_message()
+      kwargs = later_kwargs
+  finally:
+    if manager.pending_in(session_key):
+      await manager.cancel_all(session_key)
+
+
 async def run_with_background_tasks(
     runner: Runner,
     manager: BackgroundTaskManager,
@@ -329,38 +437,21 @@ async def run_with_background_tasks(
     new_message: types.Content,
     **run_kwargs: Any,
 ) -> AsyncGenerator[Event, None]:
-  """Runs a turn, then keeps going while background tasks are pending.
+  """Runs a turn on ``runner``, then keeps going while tasks are pending.
 
-  After each turn ends, this waits for the next background task to finish and
-  runs another turn whose user message carries the result. It stops once the
-  parent has no pending tasks left. If the caller stops iterating early, the
-  tasks that are still running are cancelled.
-
-  Args:
-    runner: The runner of the parent agent.
-    manager: The manager shared with the ``BackgroundAgentTool`` instances.
-    user_id: The user id of the session.
-    session_id: The session id.
-    new_message: The first user message.
-    **run_kwargs: Extra arguments for ``runner.run_async``, such as
-      ``run_config``.
-
-  Yields:
-    The events of every turn, in order.
+  This is what ``Runner.run_async`` does by itself when the runner was given
+  ``background_task_manager=``. Use this function with a runner that was not.
+  See ``run_until_idle``.
   """
-  message = new_message
-  try:
-    while True:
-      async for event in runner.run_async(
+  async with contextlib.aclosing(
+      run_until_idle(
+          runner.run_async,
+          manager,
           user_id=user_id,
           session_id=session_id,
-          new_message=message,
+          new_message=new_message,
           **run_kwargs,
-      ):
-        yield event
-      if manager.pending == 0:
-        return
-      message = (await manager.next_result()).to_message()
-  finally:
-    if manager.pending:
-      await manager.cancel_all()
+      )
+  ) as agen:
+    async for event in agen:
+      yield event

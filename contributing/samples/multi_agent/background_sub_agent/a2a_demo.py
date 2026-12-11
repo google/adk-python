@@ -32,7 +32,6 @@ from google.adk.models.llm_response import LlmResponse
 from google.adk.runners import InMemoryRunner
 from google.adk.tools.background_agent_tool import BackgroundAgentTool
 from google.adk.tools.background_agent_tool import BackgroundTaskManager
-from google.adk.tools.background_agent_tool import run_with_background_tasks
 from google.genai import types
 
 
@@ -105,14 +104,12 @@ async def main():
       model=parent_model,
       tools=[BackgroundAgentTool(remote, manager=manager)],
   )
-  r = InMemoryRunner(agent=parent)
+  r = InMemoryRunner(agent=parent, background_task_manager=manager)
   sess = await r.session_service.create_session(
       app_name=r.app_name, user_id='u'
   )
   log('user message sent')
-  async for e in run_with_background_tasks(
-      r,
-      manager,
+  async for e in r.run_async(
       user_id='u',
       session_id=sess.id,
       new_message=types.Content(role='user', parts=[types.Part(text='go')]),
