@@ -28,7 +28,9 @@ import copy
 import datetime
 import gc
 import logging
+import pathlib
 import random
+import sqlite3
 import threading
 from typing import Any
 from unittest import mock
@@ -48,6 +50,7 @@ from google.adk.sessions import DatabaseSessionService
 from google.adk.sessions import InMemorySessionService
 from google.adk.sessions.base_session_service import GetSessionConfig
 from google.adk.sessions.session import Session
+from google.adk.sessions.sqlite_session_service import SqliteSessionService
 from google.adk.workflow import RetryConfig
 from google.genai import types
 import pytest
@@ -2610,6 +2613,70 @@ async def test_mock_store_without_append_events_defined_is_not_batched():
 
   assert store.append_event.await_count == 3
   store.append_events.assert_not_called()
+
+
+async def test_flush_sqlite_store_stores_a_queued_batch_all_or_none(
+    tmp_path: pathlib.Path,
+) -> None:
+  """SqliteSessionService stores a session's queued events in one transaction."""
+  store = SqliteSessionService(str(tmp_path / 'sessions.db'))
+  service = BufferedSessionService(
+      store,
+      config=BufferedSessionServiceConfig(
+          max_write_delay=datetime.timedelta(hours=1)
+      ),
+  )
+  session = await _create(service)
+  await service.append_event(session, _event('dup'))
+  await service.append_event(session, _event('dup'))
+
+  with pytest.raises(SessionPersistenceError) as raised:
+    await _flush(service)
+
+  assert isinstance(raised.value.__cause__, sqlite3.IntegrityError)
+  stored = await store.get_session(
+      app_name=_APP, user_id=_USER, session_id='s1'
+  )
+  assert not stored.events
+
+
+async def test_flush_sqlite_subclass_overriding_append_event_is_not_batched(
+    tmp_path: pathlib.Path,
+) -> None:
+  """A subclass overriding append_event gets single events, so retries work."""
+
+  class _FailsSecondAppendOnce(SqliteSessionService):
+
+    def __init__(self, db_path: str) -> None:
+      super().__init__(db_path)
+      self.attempts: list[str] = []
+
+    async def append_event(self, session: Session, event: Event) -> Event:
+      self.attempts.append(event.id)
+      if self.attempts == ['e1', 'e2']:
+        raise sqlite3.OperationalError('database is locked')
+      return await super().append_event(session, event)
+
+  store = _FailsSecondAppendOnce(str(tmp_path / 'sessions.db'))
+  service = BufferedSessionService(
+      store,
+      config=BufferedSessionServiceConfig(
+          retry_config=RetryConfig(max_attempts=3, initial_delay=0.0),
+          max_write_delay=datetime.timedelta(hours=1),
+      ),
+  )
+  session = await _create(service)
+  await service.append_event(session, _event('e1'))
+  await service.append_event(session, _event('e2'))
+  await service.append_event(session, _event('e3'))
+
+  await _flush(service)
+
+  stored = await store.get_session(
+      app_name=_APP, user_id=_USER, session_id='s1'
+  )
+  assert store.attempts == ['e1', 'e2', 'e2', 'e3']
+  assert [e.id for e in stored.events] == ['e1', 'e2', 'e3']
 
 
 async def test_flush_one_session_sends_the_earlier_change_it_follows():
