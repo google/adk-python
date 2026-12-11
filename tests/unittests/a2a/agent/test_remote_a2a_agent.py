@@ -9490,3 +9490,154 @@ async def test_task_mode_sub_agent_returns_remote_task_output(
   ]
   assert len(tool_responses) == 1
   assert tool_responses[0].response == {"result": "42"}
+
+
+class TestRemoteA2aAgentSingleTurn:
+  """Tests ``mode='single_turn'``: a stateless call exposed as a tool."""
+
+  _NODE_PATH = "parent@1/remote_agent@1"
+
+  def _make_agent(self, mode="single_turn") -> RemoteA2aAgent:
+    return RemoteA2aAgent(
+        name="remote_agent",
+        agent_card=create_test_agent_card(),
+        mode=mode,
+    )
+
+  def _event(self, text=None, *, state="TASK_STATE_WORKING", **kwargs):
+    content = (
+        genai_types.Content(role="model", parts=[genai_types.Part(text=text)])
+        if text is not None
+        else None
+    )
+    event = Event(
+        author="remote_agent",
+        content=content,
+        custom_metadata={
+            "a2a:response": {"status": {"state": state}},
+        },
+        **kwargs,
+    )
+    event.node_info.path = self._NODE_PATH
+    return event
+
+  async def _run(self, agent, events):
+    ctx = Mock()
+    ctx.node_path = self._NODE_PATH
+    ctx.output = None
+
+    async def fake_node_events(*, ctx, node_input):
+      for event in events:
+        yield event
+
+    with patch.object(agent, "_run_node_events", fake_node_events):
+      yielded = [e async for e in agent._run_impl(ctx=ctx, node_input="hi")]
+    return ctx, yielded
+
+  def test_message_is_only_the_call_input(self):
+    agent = self._make_agent()
+    ctx = Mock()
+    ctx.user_content = genai_types.Content(
+        role="user", parts=[genai_types.Part(text="look it up")]
+    )
+    ctx.session.events = [
+        Event(
+            author="user",
+            content=genai_types.Content(
+                role="user", parts=[genai_types.Part(text="earlier chat")]
+            ),
+        )
+    ]
+
+    parts, context_id = agent._build_message_parts_for_request(ctx)
+
+    assert [_compat.part_text(p) for p in parts] == ["look it up"]
+    assert context_id is None
+
+  def test_other_modes_still_read_the_session(self):
+    agent = self._make_agent(mode=None)
+    ctx = Mock()
+    ctx.user_content = genai_types.Content(
+        role="user", parts=[genai_types.Part(text="look it up")]
+    )
+    with patch.object(
+        agent, "_construct_message_parts_from_session", return_value=([], "c")
+    ) as from_session:
+      agent._build_message_parts_for_request(ctx)
+    from_session.assert_called_once_with(ctx)
+
+  @pytest.mark.asyncio
+  async def test_answer_in_working_update_becomes_the_output(self):
+    # The server sends the answer in a working update and completes the task
+    # with an event that has no content.
+    agent = self._make_agent()
+    events = [
+        self._event(None, state="TASK_STATE_SUBMITTED"),
+        self._event("remote answer: 42"),
+        self._event(None, state="TASK_STATE_COMPLETED"),
+    ]
+
+    ctx, yielded = await self._run(agent, events)
+
+    assert ctx.output == "remote answer: 42"
+    assert yielded == events
+
+  @pytest.mark.asyncio
+  async def test_promoted_output_is_not_set_twice(self):
+    agent = self._make_agent()
+    ctx, _ = await self._run(
+        agent, [self._event("done", state="TASK_STATE_COMPLETED")]
+    )
+
+    # The event carries the output, so ``ctx.output`` stays untouched.
+    assert ctx.output is None
+
+  @pytest.mark.asyncio
+  async def test_failed_call_returns_an_error_output(self):
+    agent = self._make_agent()
+    failed = Event(
+        author="remote_agent",
+        error_code="UNKNOWN_ERROR",
+        error_message="remote exploded",
+    )
+    failed.node_info.path = self._NODE_PATH
+
+    ctx, _ = await self._run(agent, [failed])
+
+    assert ctx.output == {"error": "remote exploded"}
+
+  @pytest.mark.asyncio
+  async def test_other_modes_do_not_fall_back(self):
+    agent = self._make_agent(mode=None)
+
+    ctx, _ = await self._run(agent, [self._event("remote answer: 42")])
+
+    assert ctx.output is None
+
+  def test_response_text_ignores_partial_thought_and_foreign_events(self):
+    agent = self._make_agent()
+    partial = self._event("chunk", partial=True)
+    foreign = self._event("other")
+    foreign.node_info.path = "elsewhere"
+    thought = Event(
+        author="remote_agent",
+        content=genai_types.Content(
+            role="model",
+            parts=[genai_types.Part(text="thinking", thought=True)],
+        ),
+    )
+    thought.node_info.path = self._NODE_PATH
+
+    assert agent._response_text(partial, self._NODE_PATH) is None
+    assert agent._response_text(foreign, self._NODE_PATH) is None
+    assert agent._response_text(thought, self._NODE_PATH) is None
+    assert agent._response_text(self._event("ok"), self._NODE_PATH) == "ok"
+
+  def test_parent_exposes_the_agent_as_a_tool(self):
+    from google.adk.agents.llm_agent import LlmAgent
+
+    parent = LlmAgent(
+        name="parent", model="gemini-2.0-flash", sub_agents=[self._make_agent()]
+    )
+
+    assert "remote_agent" in [getattr(t, "name", None) for t in parent.tools]

@@ -67,9 +67,11 @@ from ...flows.llm_flows.tools._functions import find_matching_function_call
 from ...sessions.session import Session
 from ...utils import _mtls_utils
 from ...utils._agent_mode import AgentMode
+from ...utils._agent_mode import SingleTurnAgentMode
 from ...utils._agent_mode import TaskAgentMode
 from ...utils._function_call_names import CLIENT_FUNCTION_CALL_NAMES
 from ...utils._function_call_names import REQUEST_EUC_FUNCTION_CALL_NAME
+from ...utils.content_utils import to_user_content
 from ...utils.context_utils import Aclosing
 from ..converters.event_converter import convert_a2a_message_to_event
 from ..converters.event_converter import convert_a2a_task_to_event
@@ -736,10 +738,16 @@ class RemoteA2aAgent(BaseAgent):
   - A2A message conversion and error handling
   """
 
-  mode: TaskAgentMode | None = None
+  mode: SingleTurnAgentMode | TaskAgentMode | None = None
   """Delegation mode.
 
-  Only ``task`` is supported: the agent runs as a task sub-agent of a parent
+  ``single_turn``: the agent runs as an inline single-turn sub-agent of a
+  parent ``LlmAgent``. The framework exposes it to the parent as a tool; the
+  tool-call argument is the only thing sent to the remote agent, as one
+  stateless A2A message, and the remote agent's reply is returned to the
+  parent as the tool result. The parent's session history is not forwarded.
+
+  ``task``: the agent runs as a task sub-agent of a parent
   ``LlmAgent`` that owns the conversation across multiple turns, then hands
   control back to the parent when the remote A2A task reaches a terminal
   completed state. Note: this requires the remote agent to invoke the
@@ -1616,7 +1624,28 @@ class RemoteA2aAgent(BaseAgent):
     """
     if self._context_builder is not None:
       return self._context_builder(ctx, self.name, self._genai_part_converter)
+    if self.mode == AgentMode.SINGLE_TURN and ctx.user_content:
+      return self._construct_message_parts_from_user_content(ctx), None
     return self._construct_message_parts_from_session(ctx)
+
+  def _construct_message_parts_from_user_content(
+      self, ctx: InvocationContext
+  ) -> list[A2APart]:
+    """Builds the message of a ``single_turn`` call from its input only.
+
+    A single-turn call is stateless, so the parent's session history is not
+    forwarded. Only the call's input (``ctx.user_content``) is.
+    """
+    message_parts: list[A2APart] = []
+    for part in ctx.user_content.parts or []:
+      converted = self._genai_part_converter(part)
+      if converted is None:
+        continue
+      if isinstance(converted, list):
+        message_parts.extend(converted)
+      else:
+        message_parts.append(converted)
+    return message_parts
 
   def _get_resumable_task_id(
       self, ctx: InvocationContext, context_id: Optional[str]
@@ -1973,6 +2002,29 @@ class RemoteA2aAgent(BaseAgent):
           invocation_id=ctx.invocation_id,
           branch=ctx.branch,
       )
+
+  async def _run_node_events(
+      self, *, ctx: Any, node_input: Any
+  ) -> AsyncGenerator[Event, None]:
+    """Runs the agent for ``_run_impl``, threading ``node_input`` into the request.
+
+    When the agent is a ``single_turn`` sub-agent, the parent's tool-call
+    argument arrives as ``node_input``; it becomes the ``user_content`` that
+    ``_run_async_impl`` sends to the remote agent. Otherwise this is identical
+    to ``BaseAgent._run_impl``.
+    """
+    parent_context = ctx.get_invocation_context()
+    if self.mode == AgentMode.SINGLE_TURN and node_input is not None:
+      parent_context = parent_context.model_copy(
+          update={"user_content": to_user_content(node_input)}
+      )
+    async with Aclosing(self.run_async(parent_context=parent_context)) as agen:
+      async for event in agen:
+        if event.author:
+          ctx.event_author = event.author
+        if not event.node_info.path and event.author == self.name:
+          event.node_info.path = ctx.node_path
+        yield event
 
   async def _run_async_impl(
       self, ctx: InvocationContext
@@ -2334,8 +2386,11 @@ class RemoteA2aAgent(BaseAgent):
     result and must not be validated against ``output_schema``.
     """
     promoted = False
+    single_turn = self.mode == AgentMode.SINGLE_TURN
+    last_text: Optional[str] = None
+    last_error: Optional[str] = None
     async with Aclosing(
-        super()._run_impl(ctx=ctx, node_input=node_input)
+        self._run_node_events(ctx=ctx, node_input=node_input)
     ) as agen:
       async for event in agen:
         if (
@@ -2344,6 +2399,12 @@ class RemoteA2aAgent(BaseAgent):
             and self._promote_response_to_output(event, ctx.node_path)
         ):
           promoted = True
+        if single_turn and not promoted:
+          text = self._response_text(event, ctx.node_path)
+          if text:
+            last_text = text
+          elif event.error_message and event.node_info.path == ctx.node_path:
+            last_error = event.error_message
         if (
             self.mode == "task"
             and event.error_message
@@ -2351,6 +2412,31 @@ class RemoteA2aAgent(BaseAgent):
         ):
           ctx.output = {"error": event.error_message}
         yield event
+    if single_turn and not promoted:
+      # A remote server may send its answer in a ``working`` status update and
+      # finish the task with an event that has no content, which
+      # ``_promote_response_to_output`` skips on purpose. A single-turn call
+      # must return something to its parent, so use the last answer seen.
+      if last_text is not None:
+        ctx.output = last_text
+      elif last_error is not None:
+        ctx.output = {"error": last_error}
+
+  def _response_text(self, event: Event, node_path: str) -> Optional[str]:
+    """Returns the answer text of one of this node's complete events."""
+    if event.partial or event.node_info.path != node_path:
+      return None
+    if event.error_message or not event.content or not event.content.parts:
+      return None
+    text_chunks = [
+        part.text
+        for part in event.content.parts
+        if part.text
+        and not part.thought
+        and not part.function_call
+        and not part.function_response
+    ]
+    return "".join(text_chunks) or None
 
   def _promote_response_to_output(self, event: Event, node_path: str) -> bool:
     """Sets ``event.output`` from non-thought text parts, if eligible.
