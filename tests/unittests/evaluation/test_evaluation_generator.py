@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import asyncio
 import builtins
+import contextlib
 from typing import AsyncGenerator
 
 from google.adk.agents.base_agent import BaseAgent
@@ -29,6 +30,7 @@ from google.adk.evaluation.app_details import AppDetails
 from google.adk.evaluation.conversation_scenarios import ConversationScenario
 from google.adk.evaluation.eval_case import EvalCase
 from google.adk.evaluation.eval_case import get_all_tool_calls
+from google.adk.evaluation.eval_case import Invocation
 from google.adk.evaluation.eval_case import SessionInput
 from google.adk.evaluation.eval_set import EvalSet
 from google.adk.evaluation.evaluation_generator import _LiveSession
@@ -37,6 +39,7 @@ from google.adk.evaluation.evaluation_generator import EvaluationGenerator
 from google.adk.evaluation.request_intercepter_plugin import _RequestIntercepterPlugin
 from google.adk.evaluation.simulation.llm_backed_user_simulator import LlmBackedUserSimulator
 from google.adk.evaluation.simulation.llm_backed_user_simulator import LlmBackedUserSimulatorConfig
+from google.adk.evaluation.simulation.static_user_simulator import StaticUserSimulator
 from google.adk.evaluation.simulation.user_simulator import BaseUserSimulatorConfig
 from google.adk.evaluation.simulation.user_simulator import NextUserMessage
 from google.adk.evaluation.simulation.user_simulator import Status as UserSimulatorStatus
@@ -44,6 +47,7 @@ from google.adk.evaluation.simulation.user_simulator import UserSimulator
 from google.adk.events.event import Event
 from google.adk.events.event_actions import EventActions
 from google.adk.models.base_llm import BaseLlm
+from google.adk.models.base_llm_connection import BaseLlmConnection
 from google.adk.models.gemini_llm_connection import GeminiLlmConnection
 from google.adk.models.llm_request import LlmRequest
 from google.adk.models.llm_response import LlmResponse
@@ -1282,6 +1286,175 @@ class TestGenerateInferencesFromRootAgent:
 
     # Verify that the _LiveSession constructor was called
     mock_live_session_cls.assert_called_once()
+
+  @pytest.mark.asyncio
+  async def test_records_a_duration_for_each_live_invocation(
+      self, mocker, mock_runner, mock_session_service
+  ):
+    """Live turns are timed too, so invocation_duration_v1 is not n/a."""
+    mock_user_sim = mocker.MagicMock(spec=UserSimulator)
+
+    async def get_next_user_message_side_effect(*args, **kwargs):
+      count = mock_user_sim.get_next_user_message.call_count
+      if count <= 2:
+        return NextUserMessage(
+            status=UserSimulatorStatus.SUCCESS,
+            user_message=types.Content(
+                parts=[types.Part(text=f"message {count}")]
+            ),
+        )
+      return NextUserMessage(status=UserSimulatorStatus.STOP_SIGNAL_DETECTED)
+
+    mock_user_sim.get_next_user_message = mocker.AsyncMock(
+        side_effect=get_next_user_message_side_effect
+    )
+    mock_generate_inferences_live = mocker.patch(
+        "google.adk.evaluation.evaluation_generator.EvaluationGenerator._generate_inferences_for_single_user_invocation_live"
+    )
+    mocker.patch(
+        "google.adk.evaluation.evaluation_generator.EvaluationGenerator._get_app_details_by_invocation_id"
+    )
+    mock_convert = mocker.patch(
+        "google.adk.evaluation.evaluation_generator.EvaluationGenerator.convert_events_to_eval_invocations"
+    )
+    mock_live_session = mocker.MagicMock()
+    mock_live_session.__aenter__ = mocker.AsyncMock(
+        return_value=mock_live_session
+    )
+    mock_live_session.__aexit__ = mocker.AsyncMock(return_value=None)
+    mock_live_session.live_finished = asyncio.Event()
+    mocker.patch(
+        "google.adk.evaluation.evaluation_generator._LiveSession",
+        return_value=mock_live_session,
+    )
+
+    invocation_ids = []
+
+    async def mock_generate_inferences_live_side_effect(*args, **kwargs):
+      invocation_id = kwargs["current_invocation_id"]
+      invocation_ids.append(invocation_id)
+      mock_live_session.turn_completed = True
+      yield _build_event("user", kwargs["user_message"].parts, invocation_id)
+      yield _build_event("agent", [types.Part(text="ok")], invocation_id)
+
+    mock_generate_inferences_live.side_effect = (
+        mock_generate_inferences_live_side_effect
+    )
+
+    await EvaluationGenerator._generate_inferences_from_root_agent_live(
+        root_agent=mocker.MagicMock(),
+        user_simulator=mock_user_sim,
+    )
+
+    durations = mock_convert.call_args.args[2]
+    # One entry per turn, keyed by that turn's invocation id.
+    assert len(invocation_ids) == 2
+    assert set(durations) == set(invocation_ids)
+    assert all(value >= 0 for value in durations.values())
+    assert all(value == round(value, 3) for value in durations.values())
+
+  @pytest.mark.asyncio
+  @pytest.mark.parametrize(
+      ("send_turn_complete", "expect_duration"),
+      [
+          # The turn completed and the stream then ended cleanly.
+          (True, True),
+          # The stream ended mid-turn, before any `turn_complete`.
+          (False, False),
+      ],
+  )
+  async def test_live_duration_when_stream_ends_after_the_turn(
+      self, mocker, send_turn_complete, expect_duration
+  ):
+    """A completed turn keeps its duration even if the stream then ends."""
+    run_turn = (
+        EvaluationGenerator._generate_inferences_for_single_user_invocation_live
+    )
+
+    async def run_turn_then_yield_to_event_loop(**kwargs):
+      async for event in run_turn(**kwargs):
+        yield event
+      # Let the stream end before the caller checks on the turn, as it does
+      # when the final `turn_complete` is followed right away by a clean EOF.
+      await asyncio.sleep(0.05)
+
+    mocker.patch.object(
+        EvaluationGenerator,
+        "_generate_inferences_for_single_user_invocation_live",
+        staticmethod(run_turn_then_yield_to_event_loop),
+    )
+
+    class _OneTurnConnection(BaseLlmConnection):
+
+      def __init__(self):
+        self._inbox = asyncio.Queue()
+        self._received_once = False
+
+      async def send_history(self, history):
+        pass
+
+      async def send_content(self, content):
+        if content.role != "tool":
+          await self._inbox.put(content)
+
+      async def send_realtime(self, blob):
+        pass
+
+      async def send_context_update(
+          self, *, system_instruction=None, tools=None
+      ):
+        pass
+
+      async def receive(self):
+        if self._received_once:
+          # A `receive()` that yields nothing means the connection is closed.
+          return
+        self._received_once = True
+        await self._inbox.get()
+        yield LlmResponse(
+            content=types.Content(role="model", parts=[types.Part(text="ok")])
+        )
+        if send_turn_complete:
+          yield LlmResponse(turn_complete=True)
+
+      async def close(self):
+        pass
+
+    class _OneTurnModel(BaseLlm):
+      model: str = "one-turn-model"
+
+      async def generate_content_async(self, llm_request, stream=False):
+        raise NotImplementedError("Only the live path is used.")
+        yield  # pylint: disable=unreachable
+
+      @contextlib.asynccontextmanager
+      async def connect(self, llm_request):
+        yield _OneTurnConnection()
+
+    user_simulator = StaticUserSimulator(
+        static_conversation=[
+            Invocation(
+                invocation_id="t0",
+                user_content=types.Content(
+                    role="user", parts=[types.Part(text="hi")]
+                ),
+            )
+        ]
+    )
+
+    invocations = (
+        await EvaluationGenerator._generate_inferences_from_root_agent_live(
+            root_agent=LlmAgent(
+                name="agent", model=_OneTurnModel(), instruction="Reply."
+            ),
+            user_simulator=user_simulator,
+            live_timeout_seconds=10,
+        )
+    )
+
+    assert len(invocations) == 1
+    assert invocations[0].final_response.parts[0].text == "ok"
+    assert (invocations[0].duration is not None) == expect_duration
 
 
 class TestGenerateResponses:
