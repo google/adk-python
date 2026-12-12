@@ -14,6 +14,7 @@
 
 """Tests for _schema_utils module."""
 
+import dataclasses
 import functools
 import inspect
 import signal
@@ -38,6 +39,7 @@ from pydantic import BaseModel
 from pydantic import ConfigDict
 from pydantic import Field
 from pydantic import ValidationError
+from pydantic.dataclasses import dataclass as pydantic_dataclass
 import pytest
 
 
@@ -567,6 +569,24 @@ class TestLowercaseSchemaTypes:
     assert schema["properties"]["name"]["type"] == "string"
 
 
+@dataclasses.dataclass
+class SampleDataclass:
+  name: str
+  value: int
+
+
+@dataclasses.dataclass
+class NestedDataclass:
+  label: str
+  inner: SampleDataclass
+
+
+@pydantic_dataclass
+class SamplePydanticDataclass:
+  name: str
+  value: int
+
+
 class TestPreprocessArgs:
   """Tests for preprocess_args function."""
 
@@ -677,6 +697,94 @@ class TestPreprocessArgs:
     assert isinstance(coerced["data"], SampleModel)
     assert coerced["data"].value == 32
     assert coerced["data"].name == "partial"
+
+  def test_preprocess_args_converts_dataclass(self):
+    def dataclass_fn(
+        data: SampleDataclass,
+        pydantic_data: SamplePydanticDataclass,
+        note: Optional[SampleDataclass] = None,
+        pipe_note: SampleDataclass | None = None,
+    ):
+      pass
+
+    sig = inspect.signature(dataclass_fn)
+    hints = get_type_hints_cached(dataclass_fn)
+    raw_args = {
+        "data": {"name": "custom", "value": 42},
+        "pydantic_data": {"name": "pyd", "value": 7},
+        "note": {"name": "note", "value": 10},
+        "pipe_note": {"name": "pipe", "value": 11},
+    }
+    coerced = preprocess_args(raw_args, sig, hints)
+
+    assert coerced["data"] == SampleDataclass(name="custom", value=42)
+    assert coerced["pydantic_data"] == SamplePydanticDataclass(
+        name="pyd", value=7
+    )
+    assert coerced["note"] == SampleDataclass(name="note", value=10)
+    assert coerced["pipe_note"] == SampleDataclass(name="pipe", value=11)
+
+  def test_preprocess_args_converts_nested_dataclass(self):
+    def nested_fn(data: NestedDataclass):
+      pass
+
+    sig = inspect.signature(nested_fn)
+    hints = get_type_hints_cached(nested_fn)
+    raw_args = {"data": {"label": "outer", "inner": {"name": "in", "value": 1}}}
+    coerced = preprocess_args(raw_args, sig, hints)
+
+    assert isinstance(coerced["data"], NestedDataclass)
+    assert isinstance(coerced["data"].inner, SampleDataclass)
+    assert coerced["data"].inner.value == 1
+
+  def test_preprocess_args_converts_list_of_dataclasses(self):
+    def list_fn(
+        items: list[SampleDataclass],
+        maybe_items: Optional[list[SampleDataclass]] = None,
+    ):
+      pass
+
+    sig = inspect.signature(list_fn)
+    hints = get_type_hints_cached(list_fn)
+    raw_args = {
+        "items": [{"name": "one", "value": 1}, {"name": "two", "value": 2}],
+        "maybe_items": [{"name": "three", "value": 3}],
+    }
+    coerced = preprocess_args(raw_args, sig, hints)
+
+    assert coerced["items"] == [
+        SampleDataclass(name="one", value=1),
+        SampleDataclass(name="two", value=2),
+    ]
+    assert coerced["maybe_items"] == [SampleDataclass(name="three", value=3)]
+
+  def test_preprocess_args_keeps_existing_dataclass_instance(self):
+    def dataclass_fn(data: SampleDataclass, items: list[SampleDataclass]):
+      pass
+
+    sig = inspect.signature(dataclass_fn)
+    hints = get_type_hints_cached(dataclass_fn)
+    existing = SampleDataclass(name="existing", value=99)
+    coerced = preprocess_args(
+        {"data": existing, "items": [existing]}, sig, hints
+    )
+
+    assert coerced["data"] is existing
+    assert coerced["items"][0] is existing
+
+  def test_preprocess_args_passes_through_invalid_dataclass_value(self, caplog):
+    def dataclass_fn(data: SampleDataclass, note: Optional[SampleDataclass]):
+      pass
+
+    sig = inspect.signature(dataclass_fn)
+    hints = get_type_hints_cached(dataclass_fn)
+    invalid_dict = {"name": "missing_value"}
+    coerced = preprocess_args({"data": invalid_dict, "note": None}, sig, hints)
+
+    # An argument that cannot be converted is passed through, like a model.
+    assert coerced["data"] is invalid_dict
+    assert coerced["note"] is None
+    assert "Failed to convert argument 'data'" in caplog.text
 
   def test_preprocess_args_signature_none_returns_copy(self):
     raw_args = {"a": 1, "b": "val"}
