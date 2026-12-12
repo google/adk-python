@@ -20,8 +20,8 @@ from collections.abc import Mapping
 from collections.abc import Sequence
 import hashlib
 import logging
-import re
 from typing import TYPE_CHECKING
+import unicodedata
 
 from google.cloud.firestore_v1.base_query import FieldFilter
 from typing_extensions import override
@@ -216,9 +216,19 @@ class FirestoreMemoryService(BaseMemoryService):  # type: ignore[misc]
       await batch.commit()
 
   def _extract_keywords(self, text: str) -> set[str]:
-    """Extracts keywords from text, ignoring stop words."""
-    words = re.findall(r"[A-Za-z]+", text.lower())
-    return {word for word in words if word not in self.stop_words}
+    """Extracts Unicode-aware keywords from text, ignoring stop words."""
+    normalized = unicodedata.normalize("NFC", text)
+    words: set[str] = set()
+    for word in _utils.extract_word_tokens(normalized):
+      lowered = word.lower()
+      if lowered not in self.stop_words:
+        words.add(lowered)
+      if not word.isascii():
+        for run in _utils.split_script_runs(word):
+          run_lower = run.lower()
+          if run_lower not in self.stop_words:
+            words.add(run_lower)
+    return words
 
   async def _search_by_keyword(
       self, app_name: str, user_id: str, keyword: str

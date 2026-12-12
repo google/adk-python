@@ -830,3 +830,40 @@ async def test_add_session_to_memory_keeps_turns_outside_a_truncated_session(
   await service.add_session_to_memory(session)
 
   batch.delete.assert_not_called()
+
+
+def test_extract_keywords_supports_unicode_digits_and_mixed_scripts(
+    mock_firestore_client,
+):
+  """Non-Latin scripts, accented words, digits, and mixed scripts work."""
+  service = FirestoreMemoryService(client=mock_firestore_client)
+
+  assert "москва" in service._extract_keywords("Москва")
+  assert "東京" in service._extract_keywords("東京")
+  assert "48213" in service._extract_keywords("Order 48213")
+  assert service._extract_keywords("Möbelhaus") == {"möbelhaus"}
+  assert "müller" in service._extract_keywords("Müller")
+  mixed = service._extract_keywords("私はPythonを使う")
+  assert "python" in mixed
+  assert "私はpythonを使う" in mixed
+
+
+@pytest.mark.asyncio
+async def test_add_events_to_memory_persists_non_latin_events(
+    mock_firestore_client,
+):
+  """Events with only non-Latin text produce keywords and are written."""
+  service = FirestoreMemoryService(client=mock_firestore_client)
+  batch = mock_firestore_client.batch.return_value
+  batch.commit = mock.AsyncMock()
+  event = _text_event("Привет мир", "e-ru")
+
+  await service.add_events_to_memory(
+      app_name="test_app", user_id="test_user", events=[event]
+  )
+
+  batch.set.assert_called_once()
+  written = batch.set.call_args.args[1]
+  assert "привет" in written["keywords"]
+  assert "мир" in written["keywords"]
+  batch.commit.assert_awaited_once()
