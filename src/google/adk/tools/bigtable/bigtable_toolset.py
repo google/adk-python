@@ -21,7 +21,6 @@ import inspect
 import logging
 from typing import Any
 from typing import Callable
-from typing import List
 
 from google.adk.agents.readonly_context import ReadonlyContext
 from google.auth.credentials import Credentials
@@ -34,6 +33,7 @@ from ...tools.base_tool import BaseTool
 from ...tools.base_toolset import BaseToolset
 from ...tools.base_toolset import ToolPredicate
 from ...tools.google_tool import GoogleTool
+from ...utils._sync_runner import wrap_async as _wrap_async
 from ..tool_context import ToolContext
 from .bigtable_credentials import BigtableCredentialsConfig
 from .settings import BigtableToolSettings
@@ -392,7 +392,7 @@ class BigtableToolset(BaseToolset):
   @override
   async def get_tools(
       self, readonly_context: ReadonlyContext | None = None
-  ) -> List[BaseTool]:
+  ) -> list[BaseTool]:
     """Get tools from the toolset."""
     tool_functions: tuple[Callable[..., Any], ...] = (
         metadata_tool.list_instances,
@@ -404,7 +404,7 @@ class BigtableToolset(BaseToolset):
     )
     all_tools = [
         GoogleTool(
-            func=func,
+            func=_wrap_async(func),
             credentials_config=self._credentials_config,
             tool_settings=self._tool_settings,
         )

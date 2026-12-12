@@ -843,3 +843,24 @@ def test_load_web_page_keeps_lines_of_scripts_written_without_spaces(
 )
 def test_count_words_counts_each_letter_of_an_unspaced_script(line, expected):
   assert load_web_page_module._count_words(line) == expected
+
+
+def test_load_web_page_preserves_legacy_url_validator_aliases():
+  """Verifies legacy private aliases point to the renamed helpers."""
+  # pylint: disable=protected-access
+  assert (
+      load_web_page_module._is_blocked_address
+      is url_validator_module.is_blocked_address
+  )
+  assert (
+      load_web_page_module._is_blocked_hostname
+      is url_validator_module.is_blocked_hostname
+  )
+  assert (
+      load_web_page_module._parse_ip_literal
+      is url_validator_module.parse_ip_literal
+  )
+  assert (
+      load_web_page_module._parse_request_target
+      is url_validator_module.parse_request_target
+  )

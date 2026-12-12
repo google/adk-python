@@ -467,6 +467,8 @@ class LlmAgent(BaseAgent, abc.ABC):
     - dict: Raw dict schemas
     - Schema: Google's Schema type
 
+  Task mode needs a Python type; a dict or ``Schema`` raises a ``TypeError``.
+
   NOTE:
     The ADK supports using `output_schema` and `tools` together. It works by
     exposing tools during the thought loop and enforcing structure only on the

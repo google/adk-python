@@ -27,7 +27,7 @@ The sealing events are persisted and visible to callers: they carry
 ``error_code='INVOCATION_ABORTED'``, and every one is authored by an agent,
 either the agent that issued the sealed call or, when nothing is dangling, the
 root agent. Readers of session history (task-scope resolution, agent routing)
-use ``_is_abort_event`` to recognize them rather than their author.
+use ``is_abort_event`` to recognize them rather than their author.
 """
 
 from __future__ import annotations
@@ -42,7 +42,7 @@ _INVOCATION_ABORTED = 'INVOCATION_ABORTED'
 _ABORT_MESSAGE = 'Invocation was aborted by client.'
 
 
-def _is_abort_event(event: Event) -> bool:
+def is_abort_event(event: Event) -> bool:
   """Returns whether ``event`` was synthesized to seal an aborted invocation."""
   return event.error_code == _INVOCATION_ABORTED
 
@@ -67,7 +67,7 @@ def _is_paused_task_reply(events: list[Event]) -> bool:
   )
 
 
-def _build_abort_events(
+def build_abort_events(
     events: list[Event],
     *,
     invocation_id: str,

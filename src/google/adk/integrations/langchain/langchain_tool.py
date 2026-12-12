@@ -16,8 +16,6 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from typing import Any
-from typing import Optional
-from typing import Union
 
 from google.genai import types
 from langchain_core.tools import BaseTool as LangchainBaseTool
@@ -55,7 +53,7 @@ class LangchainTool(FunctionTool):
       wrapped_tool = LangchainTool(search_tool)
   """
 
-  _langchain_tool: Union[LangchainBaseTool, object]
+  _langchain_tool: LangchainBaseTool | object
   """The wrapped langchain tool."""
 
   _return_direct: bool
@@ -63,9 +61,9 @@ class LangchainTool(FunctionTool):
 
   def __init__(
       self,
-      tool: Union[LangchainBaseTool, object],
-      name: Optional[str] = None,
-      description: Optional[str] = None,
+      tool: LangchainBaseTool | object,
+      name: str | None = None,
+      description: str | None = None,
   ):
     if not hasattr(tool, 'run') and not hasattr(tool, '_run'):
       raise ValueError(
@@ -73,7 +71,7 @@ class LangchainTool(FunctionTool):
       )
 
     # Determine which function to use
-    func: Optional[Callable[..., Any]] = None
+    func: Callable[..., Any] | None = None
     if isinstance(tool, StructuredTool):
       func = tool.func
       # For async tools, func might be None but coroutine exists
@@ -107,14 +105,14 @@ class LangchainTool(FunctionTool):
     self._return_direct = getattr(tool, 'return_direct', False)
 
     # Set name: priority is 1) explicitly provided name, 2) tool's name, 3) default
-    if name is not None:
+    if name:
       self.name = name
     elif hasattr(tool, 'name') and tool.name:
       self.name = tool.name
     # else: keep default from FunctionTool
 
     # Set description: similar priority
-    if description is not None:
+    if description:
       self.description = description
     elif hasattr(tool, 'description') and tool.description:
       self.description = tool.description

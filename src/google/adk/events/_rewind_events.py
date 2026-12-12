@@ -19,23 +19,17 @@ from __future__ import annotations
 from .event import Event
 
 
+# Single source of truth for "which events are live" after rewinds. Both LLM
+# prompt building (google.adk.flows.llm_flows.context._contents) and context
+# compaction (google.adk.apps.compaction) must agree on it, otherwise rewound
+# content can leak back into prompts through a compaction summary.
 def get_active_events(events: list[Event]) -> list[Event]:
-  """Returns the chronological subset of events that survive all rewinds."""
-  return _apply_rewinds(events)
-
-
-def _apply_rewinds(events: list[Event]) -> list[Event]:
   """Returns ``events`` with rewound invocations removed.
 
   Iterates backward. When an event carries
   ``actions.rewind_before_invocation_id == X``, drops that event together with
   every event between it and the earliest event of invocation ``X`` (inclusive),
   then resumes the backward walk from there.
-
-  This is the single source of truth for "which events are live" after rewinds.
-  Both LLM prompt building (``google.adk.flows.llm_flows.contents``) and context
-  compaction (``google.adk.apps.compaction``) must agree on it, otherwise
-  rewound content can leak back into prompts through a compaction summary.
 
   Args:
     events: The full event history, in chronological order.
@@ -71,3 +65,7 @@ def _apply_rewinds(events: list[Event]) -> list[Event]:
     i -= 1
   kept.reverse()
   return kept
+
+
+# Temporary backward-compatibility alias; remove once callers migrate.
+_apply_rewinds = get_active_events

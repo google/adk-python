@@ -12,27 +12,39 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""A2A specific experimental decorator with custom warning message."""
+"""Deprecated A2A-specific experimental decorator."""
 
 from __future__ import annotations
 
 from google.adk.utils.feature_decorator import _make_feature_decorator
+from typing_extensions import deprecated
 
-a2a_experimental = _make_feature_decorator(
-    label="EXPERIMENTAL",
-    default_message=(
-        "ADK Implementation for A2A support (A2aAgentExecutor, RemoteA2aAgent "
-        "and corresponding supporting components etc.) is in experimental mode "
-        "and is subject to breaking changes. A2A protocol and SDK are "
-        "themselves not experimental. Once it's stable enough the experimental "
-        "mode will be removed. Your feedback is welcome."
-    ),
-    bypass_env_var="ADK_SUPPRESS_A2A_EXPERIMENTAL_FEATURE_WARNINGS",
+a2a_experimental = deprecated(
+    "a2a_experimental is deprecated and will be removed in a future release."
+    " Remove it, or gate an ADK feature with experimental(FeatureName.X)"
+    " from google.adk.features."
+)(
+    _make_feature_decorator(
+        label="EXPERIMENTAL",
+        default_message=(
+            "This A2A feature is experimental and may change or be removed in"
+            " future versions without notice."
+        ),
+        bypass_env_var="ADK_SUPPRESS_A2A_EXPERIMENTAL_FEATURE_WARNINGS",
+    )
 )
-"""Mark a class or function as experimental A2A feature.
+"""Mark a class or function as an experimental A2A feature.
 
-This decorator shows a specific warning message for A2A functionality,
-indicating that the API is experimental and subject to breaking changes.
+.. deprecated::
+  `a2a_experimental` is deprecated and will be removed in a future release.
+  Applying it emits a `DeprecationWarning`. Remove it, or gate an ADK feature
+  with `experimental(FeatureName.X)` from `google.adk.features`.
+
+Instantiating a decorated class or calling a decorated function warns once
+with `[EXPERIMENTAL] <name>: <message>` (a `UserWarning`). Set
+`ADK_SUPPRESS_A2A_EXPERIMENTAL_FEATURE_WARNINGS=true` or
+`ADK_SUPPRESS_EXPERIMENTAL_FEATURE_WARNINGS=true` to silence that warning; the
+deprecation warning is not affected.
 
 Sample usage:
 

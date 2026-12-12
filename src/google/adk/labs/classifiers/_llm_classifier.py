@@ -228,7 +228,7 @@ class LlmClassifier(BaseClassifier):
       from google.adk.labs.classifiers import Choice
       from google.adk.labs.classifiers import LlmClassifier
 
-      classifier = LlmClassifier(model='gemini-3.5-flash')
+      classifier = LlmClassifier(model='gemini-4-hydrogen')
       response = await classifier.classify(
           input='My invoice was charged twice.',
           questions={
