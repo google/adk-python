@@ -122,6 +122,24 @@ class _MergingStore(InMemorySessionService):
     return await super().append_event(session, event)
 
 
+class _GatedDatabase(DatabaseSessionService):
+  """A database store whose writes a test can hold, fail and observe."""
+
+  def __init__(self) -> None:
+    super().__init__('sqlite+aiosqlite:///:memory:')
+    self.gate: asyncio.Event | None = None
+    self.attempts: list[str] = []
+    self.failures: list[BaseException] = []
+
+  async def append_event(self, session: Session, event: Event) -> Event:
+    self.attempts.append(event.id)
+    if self.gate is not None:
+      await self.gate.wait()
+    if self.failures:
+      raise self.failures.pop(0)
+    return await super().append_event(session, event)
+
+
 def _event(event_id: str, **state_delta: Any) -> Event:
   return Event(
       id=event_id,
@@ -457,6 +475,128 @@ async def test_stale_session_object_leaves_newer_session_objects_writes_intact()
   await database.close()
 
 
+async def test_flush_session_padded_session_id_waits_for_database_writes():
+  """A flush of a padded id waits for a database session's queued writes.
+
+  DatabaseSessionService keeps a padded id verbatim, so the write is
+  queued under the padded spelling and a flush must find it there.
+  """
+  database = _GatedDatabase()
+  service = BufferedSessionService(
+      database,
+      config=BufferedSessionServiceConfig(
+          retry_config=RetryConfig(max_attempts=1)
+      ),
+  )
+  session = await _create(service, ' s1 ')
+  assert session.id == ' s1 '
+  gate = asyncio.Event()
+  database.gate = gate
+  await service.append_event(session, _event('e1'))
+  flush = asyncio.create_task(_flush(service, ' s1 '))
+  await _started(flush)
+
+  gate.set()
+  await flush
+
+  stored = await database.get_session(
+      app_name=_APP, user_id=_USER, session_id=' s1 '
+  )
+  assert [e.id for e in stored.events] == ['e1']
+  await database.close()
+
+
+async def test_padded_and_unpadded_session_ids_stay_distinct_on_database():
+  """Padded and unpadded ids are distinct sessions on a preserving store."""
+  database = DatabaseSessionService('sqlite+aiosqlite:///:memory:')
+  service = BufferedSessionService(
+      database,
+      config=BufferedSessionServiceConfig(
+          retry_config=RetryConfig(max_attempts=1)
+      ),
+  )
+  padded = await _create(service, ' s1 ')
+  plain = await _create(service, 's1')
+  await service.append_event(padded, _event('e-padded'))
+  await service.append_event(plain, _event('e-plain'))
+  await _flush(service, ' s1 ')
+  await _flush(service, 's1')
+
+  stored_padded = await database.get_session(
+      app_name=_APP, user_id=_USER, session_id=' s1 '
+  )
+  stored_plain = await database.get_session(
+      app_name=_APP, user_id=_USER, session_id='s1'
+  )
+  assert [e.id for e in stored_padded.events] == ['e-padded']
+  assert [e.id for e in stored_plain.events] == ['e-plain']
+  await database.close()
+
+
+async def test_flush_session_padded_session_id_ignores_plain_session_writes():
+  """A flush of a padded id does not wait for the plain session's writes.
+
+  Both spellings are sessions on a preserving store, but only the plain
+  one has a queued write; flushing the padded one must not block on it.
+  """
+  database = _GatedDatabase()
+  service = BufferedSessionService(
+      database,
+      config=BufferedSessionServiceConfig(
+          retry_config=RetryConfig(max_attempts=1)
+      ),
+  )
+  await _create(service, ' s1 ')
+  plain = await _create(service, 's1')
+  gate = asyncio.Event()
+  database.gate = gate
+  await service.append_event(plain, _event('e1'))
+
+  await asyncio.wait_for(_flush(service, ' s1 '), timeout=5)
+
+  stored_plain = await database.get_session(
+      app_name=_APP, user_id=_USER, session_id='s1'
+  )
+  assert [e.id for e in stored_plain.events] == []
+  gate.set()
+  await _flush(service, 's1')
+
+  stored = await database.get_session(
+      app_name=_APP, user_id=_USER, session_id='s1'
+  )
+  assert [e.id for e in stored.events] == ['e1']
+  await database.close()
+
+
+async def test_flush_session_padded_session_id_ignores_plain_session_failure():
+  """A flush of a padded id does not report the plain session's failure.
+
+  Only the plain session's write failed; flushing the padded one must
+  succeed, and the failure must still be reported by the plain flush.
+  """
+  database = _GatedDatabase()
+  service = BufferedSessionService(
+      database,
+      config=BufferedSessionServiceConfig(
+          retry_config=RetryConfig(max_attempts=1)
+      ),
+  )
+  await _create(service, ' s1 ')
+  plain = await _create(service, 's1')
+  gate = asyncio.Event()
+  database.gate = gate
+  database.failures.append(RuntimeError('boom'))
+  await service.append_event(plain, _event('e1'))
+  gate.set()
+  await asyncio.sleep(0.1)
+
+  await _flush(service, ' s1 ')
+
+  with pytest.raises(SessionPersistenceError):
+    await _flush(service, 's1')
+  await database.close()
+
+
 async def test_flush_store_merged_another_writer_updates_the_session():
   """Events and state a store merges in on a conflict reach the session."""
   store = _MergingStore()
@@ -705,6 +845,22 @@ async def test_flush_caller_canceled_the_write_continues():
   assert store.stored_ids() == ['e1']
 
 
+async def test_flush_session_padded_session_id_waits_for_queued_writes():
+  """A flush of a padded id waits for the session's queued writes."""
+  store = _Store()
+  service = _service(store)
+  session = await _create(service)
+  gate = store.hold()
+  await service.append_event(session, _event('e1'))
+  flush = asyncio.create_task(_flush(service, ' s1 '))
+  await _started(flush)
+
+  gate.set()
+  await flush
+
+  assert store.stored_ids() == ['e1']
+
+
 async def test_flush_after_writes_persisted_leaves_no_task_running():
   """Once the writes are persisted, the service runs no background task."""
   service = _service()
@@ -750,6 +906,23 @@ async def test_get_session_writes_buffered_waits_for_them():
   await service.append_event(session, _event('e1'))
   read = asyncio.create_task(
       service.get_session(app_name=_APP, user_id=_USER, session_id='s1')
+  )
+  await _started(read)
+
+  gate.set()
+
+  assert [e.id for e in (await read).events] == ['e1']
+
+
+async def test_get_session_padded_session_id_waits_for_queued_writes():
+  """A read of a padded id waits for the session's buffered writes."""
+  store = _Store()
+  service = _service(store)
+  session = await _create(service)
+  gate = store.hold()
+  await service.append_event(session, _event('e1'))
+  read = asyncio.create_task(
+      service.get_session(app_name=_APP, user_id=_USER, session_id=' s1 ')
   )
   await _started(read)
 
