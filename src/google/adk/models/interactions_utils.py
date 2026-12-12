@@ -94,6 +94,7 @@ from google.genai.interactions import ToolParam
 from google.genai.interactions import UnknownStepDeltaData
 from google.genai.interactions import URLCitation
 from google.genai.interactions import Usage
+from google.genai.interactions import UserInputStep
 from google.genai.interactions import UserInputStepParam
 from google.genai.interactions import VideoContentParam
 from google.genai.interactions import VideoDelta
@@ -1911,6 +1912,41 @@ async def _wait_for_interaction(
   return interaction
 
 
+def _drop_echoed_input_steps(interaction: Interaction) -> Interaction:
+  """Strip the request's own input steps from a polled interaction.
+
+  ``interactions.get`` lists the steps the request sent (``user_input``,
+  ``function_result``) ahead of the model's output, while
+  ``interactions.create`` returns the output alone. Converting the echoed
+  ``function_result`` would put a ``function_response`` part on the model's
+  reply, so the turn never reads as final and the agent calls the model
+  again on every turn.
+
+  Keeps only the steps after the last input step. Locating the boundary by
+  step type rather than by counting the sent steps keeps this correct when
+  the API echoes only some of them (e.g. not the thought signature).
+
+  Args:
+    interaction: The interaction as read back by ``interactions.get``.
+
+  Returns:
+    The interaction holding only the model's output steps; the same object
+    when it carries no input steps.
+  """
+  steps = interaction.steps or []
+  last_input = max(
+      (
+          i
+          for i, step in enumerate(steps)
+          if isinstance(step, (UserInputStep, FunctionResultStep))
+      ),
+      default=None,
+  )
+  if last_input is None:
+    return interaction
+  return interaction.model_copy(update={'steps': steps[last_input + 1 :]})
+
+
 async def _create_interactions(
     api_client: Client,
     *,
@@ -1985,6 +2021,7 @@ async def _create_interactions(
           extra_headers=extra_headers,
           api_version=resolved_api_version,
       )
+      interaction = _drop_echoed_input_steps(interaction)
     llm_response = convert_interaction_to_llm_response(interaction)
     llm_response.environment_id = interaction.environment_id
     yield llm_response

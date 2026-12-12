@@ -56,6 +56,7 @@ from google.genai.interactions import TextContent
 from google.genai.interactions import ThoughtStep
 from google.genai.interactions import UnknownStepDeltaData
 from google.genai.interactions import Usage
+from google.genai.interactions import UserInputStep
 import pytest
 
 
@@ -5187,3 +5188,270 @@ class TestCreateInteractionsWaitsForPending:
     assert not api_client.get_calls
     assert len(responses) == 1
     assert responses[0].content.parts[0].text == 'Sunny in Tokyo.'
+
+
+_ECHO_SIGNATURE = base64.b64encode(b'sig-bytes').decode('utf-8')
+
+
+def _echoed_function_result() -> FunctionResultStep:
+  return FunctionResultStep(
+      type='function_result',
+      call_id='call_1',
+      name='get_weather',
+      result={'weather': 'sunny'},
+  )
+
+
+def _echoed_user_input(text: str) -> UserInputStep:
+  return UserInputStep(
+      type='user_input', content=[TextContent(type='text', text=text)]
+  )
+
+
+def _model_text(text: str) -> ModelOutputStep:
+  return ModelOutputStep(
+      type='model_output', content=[TextContent(type='text', text=text)]
+  )
+
+
+def _interaction_with_steps(
+    status: str, steps: list[object], *, interaction_id: str = 'int_polled'
+) -> Interaction:
+  now = datetime.now(timezone.utc).isoformat()
+  return Interaction(
+      id=interaction_id,
+      status=status,
+      created=now,
+      updated=now,
+      steps=steps,
+  )
+
+
+class TestPolledInteractionDropsEchoedInput:
+  """A polled interaction is converted without the request's input steps.
+
+  ``interactions.get`` lists the steps the request sent ahead of the model's
+  output. Converting the echoed ``function_result`` put a
+  ``function_response`` part on the model's reply, so the turn never read as
+  final and a deferred agent called the model until ``max_llm_calls``.
+  """
+
+  async def _convert_polled(self, polled: Interaction) -> LlmResponse:
+    api_client = _FakeApiClient(
+        interaction=_interaction_with_status('queued'),
+        poll_results=[polled],
+    )
+    responses = await _drain(
+        interactions_utils._create_interactions(
+            api_client,
+            create_kwargs={'model': 'gemini-2.5-flash'},
+            stream=False,
+        )
+    )
+    assert len(responses) == 1
+    return responses[0]
+
+  async def test_drops_echoed_function_result(self, recorded_sleeps):
+    """The tool result the request sent is not handed back as the reply."""
+    del recorded_sleeps
+    # Arrange: the shape a deferred follow-up after a tool call reads back.
+    polled = _interaction_with_steps(
+        'completed',
+        [
+            _echoed_function_result(),
+            ThoughtStep(type='thought', signature=_ECHO_SIGNATURE),
+            _model_text('It is sunny.'),
+        ],
+    )
+
+    # Act.
+    response = await self._convert_polled(polled)
+
+    # Assert: only the model's own output, its thought signature included.
+    parts = response.content.parts
+    assert not any(part.function_response for part in parts)
+    assert parts[0].thought_signature == b'sig-bytes'
+    assert parts[1].text == 'It is sunny.'
+    assert len(parts) == 2
+
+  async def test_drops_every_echoed_input_step(self, recorded_sleeps):
+    """Echoed user_input steps after the function_result are dropped too."""
+    del recorded_sleeps
+    # Arrange.
+    polled = _interaction_with_steps(
+        'completed',
+        [
+            _echoed_function_result(),
+            _echoed_user_input('It is'),
+            _echoed_user_input(' sunny.'),
+            _model_text('Sunny in Tokyo.'),
+        ],
+    )
+
+    # Act.
+    response = await self._convert_polled(polled)
+
+    # Assert.
+    assert [part.text for part in response.content.parts] == ['Sunny in Tokyo.']
+
+  async def test_keeps_function_call_after_echoed_user_input(
+      self, recorded_sleeps
+  ):
+    """The first turn's echoed question is dropped; the tool call is kept."""
+    del recorded_sleeps
+    # Arrange.
+    polled = _interaction_with_steps(
+        'requires_action',
+        [
+            _echoed_user_input('Weather in Tokyo?'),
+            FunctionCallStep(
+                type='function_call',
+                id='call_1',
+                name='get_weather',
+                arguments={'city': 'Tokyo'},
+            ),
+        ],
+    )
+
+    # Act.
+    response = await self._convert_polled(polled)
+
+    # Assert.
+    parts = response.content.parts
+    assert len(parts) == 1
+    assert parts[0].function_call.name == 'get_weather'
+
+  async def test_keeps_polled_output_without_input_steps(self, recorded_sleeps):
+    """A polled reply that carries no input steps is converted unchanged."""
+    del recorded_sleeps
+    # Arrange.
+    polled = _interaction_with_steps(
+        'completed',
+        [
+            ThoughtStep(type='thought', signature=_ECHO_SIGNATURE),
+            _model_text('Sunny in Tokyo.'),
+        ],
+    )
+
+    # Act.
+    response = await self._convert_polled(polled)
+
+    # Assert.
+    parts = response.content.parts
+    assert parts[0].thought_signature == b'sig-bytes'
+    assert parts[1].text == 'Sunny in Tokyo.'
+
+  async def test_does_not_filter_a_final_create(self):
+    """A create that is already final is converted as returned.
+
+    Only the polled read echoes the input, so the filter is scoped to it.
+    """
+    # Arrange.
+    api_client = _FakeApiClient(
+        interaction=_interaction_with_steps(
+            'completed',
+            [_echoed_function_result(), _model_text('Sunny in Tokyo.')],
+        )
+    )
+
+    # Act.
+    responses = await _drain(
+        interactions_utils._create_interactions(
+            api_client,
+            create_kwargs={'model': 'gemini-2.5-flash'},
+            stream=False,
+        )
+    )
+
+    # Assert.
+    assert not api_client.get_calls
+    parts = responses[0].content.parts
+    assert parts[0].function_response.name == 'get_weather'
+    assert parts[1].text == 'Sunny in Tokyo.'
+
+  async def test_deferred_agent_finishes_after_a_tool_call(
+      self, recorded_sleeps
+  ):
+    """A deferred agent that calls one tool reaches a final response."""
+    del recorded_sleeps
+    # Arrange: every create is queued; get returns input + output.
+    client = MagicMock(spec=Client)
+    client.vertexai = False
+    client.aio.interactions.create = AsyncMock(
+        side_effect=[
+            _interaction_with_status('queued', interaction_id='int_1'),
+            _interaction_with_status('queued', interaction_id='int_2'),
+        ]
+    )
+    client.aio.interactions.get = AsyncMock(
+        side_effect=[
+            _interaction_with_steps(
+                'requires_action',
+                [
+                    _echoed_user_input('Weather in Tokyo?'),
+                    ThoughtStep(type='thought', signature=_ECHO_SIGNATURE),
+                    FunctionCallStep(
+                        type='function_call',
+                        id='call_1',
+                        name='get_weather',
+                        arguments={'city': 'Tokyo'},
+                    ),
+                ],
+                interaction_id='int_1',
+            ),
+            _interaction_with_steps(
+                'completed',
+                [
+                    _echoed_function_result(),
+                    ThoughtStep(type='thought', signature=_ECHO_SIGNATURE),
+                    _model_text('It is sunny.'),
+                ],
+                interaction_id='int_2',
+            ),
+        ]
+    )
+
+    def get_weather(city: str) -> dict[str, str]:
+      """Returns the weather in a city."""
+      del city
+      return {'weather': 'sunny'}
+
+    runner = InMemoryRunner(
+        agent=LlmAgent(
+            name='weather_agent',
+            model=Gemini(
+                model='gemini-2.5-flash',
+                use_interactions_api=True,
+                client=client,
+            ),
+            tools=[get_weather],
+        ),
+        app_name='weather_app',
+    )
+    session = await runner.session_service.create_session(
+        app_name='weather_app', user_id='user'
+    )
+
+    # Act.
+    events = [
+        event
+        async for event in runner.run_async(
+            user_id='user',
+            session_id=session.id,
+            new_message=types.Content(
+                role='user', parts=[types.Part(text='Weather in Tokyo?')]
+            ),
+            run_config=RunConfig(
+                streaming_mode=StreamingMode.NONE,
+                service_tier='deferred',
+                max_llm_calls=4,
+            ),
+        )
+    ]
+
+    # Assert: two model calls, and the last event is the final text answer.
+    assert client.aio.interactions.create.await_count == 2
+    assert events[-1].is_final_response()
+    assert [part.text for part in events[-1].content.parts if part.text] == [
+        'It is sunny.'
+    ]
