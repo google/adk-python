@@ -16,12 +16,14 @@ from __future__ import annotations
 
 import asyncio
 import collections
+import contextlib
 import dataclasses
 import inspect
 import logging
 import sys
 import time
 from typing import Any
+from typing import AsyncGenerator
 from typing import Awaitable
 from typing import Callable
 from typing import TextIO
@@ -46,6 +48,7 @@ from ...dependencies._mcp import SamplingCapability
 from ...dependencies._mcp import SamplingFnT
 from ...dependencies._mcp import StdioServerParameters
 from ...dependencies._mcp import Tool as McpBaseTool
+from ...dependencies._mcp import types as mcp_types
 from ...utils._function_call_names import RESERVED_TOOL_NAMES as _RESERVED_TOOL_NAMES
 from ...utils.env_utils import is_env_enabled
 from ..base_tool import BaseTool
@@ -167,6 +170,103 @@ async def _list_all_tools(session: _ClientSession) -> ListToolsResult:
     )
   # Every page was already validated by the SDK.
   return ListToolsResult.model_construct(tools=tools)
+
+
+# Hard ceiling on `resources/list` pages, so a server handing out a fresh cursor
+# every page cannot walk forever when no request timeout is configured.
+_MAX_RESOURCE_LIST_PAGES = 100
+
+
+async def _iter_resources(
+    session: _ClientSession,
+) -> AsyncGenerator[mcp_types.Resource, None]:
+  """Yields the resources of each `resources/list` page, a page at a time.
+
+  Follows the server's next-page cursor, and treats an empty cursor as the end
+  of the listing. Reading stops with a logged warning when the server repeats a
+  cursor or sends more than ``_MAX_RESOURCE_LIST_PAGES`` pages. The caller keeps
+  the resources already yielded. The page that repeats a cursor is not yielded.
+
+  Args:
+    session: The MCP session to list resources on.
+
+  Yields:
+    Each resource the server listed, in page order.
+  """
+  seen_cursors: set[str] = set()
+  cursor: str | None = None
+  count = 0
+  for _ in range(_MAX_RESOURCE_LIST_PAGES):
+    if cursor is None:
+      page: ListResourcesResult = await session.list_resources()
+    else:
+      page = await session.list_resources(
+          params=PaginatedRequestParams(cursor=cursor)
+      )
+    next_cursor = getattr(page, "nextCursor", None) or getattr(
+        page, "next_cursor", None
+    )
+    cursor = (
+        next_cursor if isinstance(next_cursor, str) and next_cursor else None
+    )
+    # A cursor the server already issued means it did not advance, so this page
+    # repeats one we have.
+    if cursor in seen_cursors:
+      logger.warning(
+          "MCP server repeated resources/list pagination cursor %r; stopping"
+          " after %d resources.",
+          cursor,
+          count,
+      )
+      return
+    for resource in page.resources:
+      yield resource
+    count += len(page.resources)
+    if cursor is None:
+      return
+    seen_cursors.add(cursor)
+  logger.warning(
+      "MCP server exceeded %d resources/list pages; stopping after %d"
+      " resources.",
+      _MAX_RESOURCE_LIST_PAGES,
+      count,
+  )
+
+
+async def _list_all_resources(
+    session: _ClientSession,
+) -> list[mcp_types.Resource]:
+  """Reads every page of a server's resource list.
+
+  Args:
+    session: The MCP session to list resources on.
+
+  Returns:
+    Every resource the server listed. If the server repeats a cursor or sends
+    more than ``_MAX_RESOURCE_LIST_PAGES`` pages, the resources read so far,
+    with a logged warning.
+  """
+  return [resource async for resource in _iter_resources(session)]
+
+
+async def _find_resource(
+    session: _ClientSession, name: str
+) -> mcp_types.Resource | None:
+  """Finds a resource by name, reading no page past the one that lists it.
+
+  Args:
+    session: The MCP session to list resources on.
+    name: The name of the resource to find.
+
+  Returns:
+    The first resource named `name`, or None if the pages read, up to the stop
+    described in ``_iter_resources``, list no such resource.
+  """
+  async with contextlib.aclosing(_iter_resources(session)) as resources:
+    async for resource in resources:
+      if resource.name == name:
+        return resource
+  return None
 
 
 class McpToolset(BaseToolset):
@@ -668,29 +768,28 @@ class McpToolset(BaseToolset):
       self, readonly_context: ReadonlyContext | None = None
   ) -> list[str]:
     """Returns a list of resource names available on the MCP server."""
-    result: ListResourcesResult = await self._execute_with_session(
-        lambda session: session.list_resources(),
+    resources = await self._execute_with_session(
+        _list_all_resources,
         "Failed to list resources from MCP server",
         readonly_context,
     )
-    return [resource.name for resource in result.resources]
+    return [resource.name for resource in resources]
 
   async def get_resource_info(
       self, name: str, readonly_context: ReadonlyContext | None = None
   ) -> dict[str, Any]:
     """Returns metadata about a specific resource (name, MIME type, etc.)."""
-    result: ListResourcesResult = await self._execute_with_session(
-        lambda session: session.list_resources(),
+    resource = await self._execute_with_session(
+        lambda session: _find_resource(session, name),
         "Failed to list resources from MCP server",
         readonly_context,
     )
-    for resource in result.resources:
-      if resource.name == name:
-        # `Resource` carries `mimeType`, which 2.x renames. A plain dump would
-        # hand the caller a different key on each major, the way the tool
-        # result did.
-        return _dump_mcp_model(resource)
-    raise ValueError(f"Resource with name '{name}' not found.")
+    if resource is None:
+      raise ValueError(f"Resource with name '{name}' not found.")
+    # `Resource` carries `mimeType`, which 2.x renames. A plain dump would
+    # hand the caller a different key on each major, the way the tool result
+    # did.
+    return _dump_mcp_model(resource)
 
   async def close(self) -> None:
     """Performs cleanup and releases resources held by the toolset.
