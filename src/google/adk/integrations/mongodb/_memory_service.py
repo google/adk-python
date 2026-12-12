@@ -94,6 +94,8 @@ _DEFAULT_NUM_CANDIDATES = 100
 _MAX_NUM_CANDIDATES = 10_000
 # Texts per embed_content request; the embedding APIs cap inputs per request.
 _EMBED_BATCH_SIZE = 100
+# Concurrent single-text requests, for models that take one input per request.
+_EMBED_CONCURRENCY = 10
 # Server error code for creating a search index whose name is already taken.
 _INDEX_ALREADY_EXISTS_CODE = 68
 
@@ -157,6 +159,21 @@ DEFAULT_STOP_WORDS = frozenset({
     "you",
     "your",
 })
+
+
+def _embeds_one_content_per_request(client: Any, model: str) -> bool:
+  """Whether `embed_content` accepts only one input per request.
+
+  On Vertex AI, Gemini embedding models other than gemini-embedding-001, and
+  MaaS embedding models, are served by the embedContent API, and the SDK
+  rejects a request with more than one content. This mirrors the SDK's
+  private `google.genai._transformers.t_is_vertex_embed_content_model`.
+  """
+  if not getattr(client, "vertexai", False):
+    return False
+  return (
+      "gemini" in model and model != "gemini-embedding-001"
+  ) or "maas" in model
 
 
 def _is_latin(c: str) -> bool:
@@ -526,13 +543,16 @@ class MongoDbMemoryService(BaseMemoryService):
     if self._embedding_output_dimensionality:
       config.output_dimensionality = self._embedding_output_dimensionality
     client = self._genai_client or Client()
-    vectors: list[list[float]] = []
-    for start in range(0, len(texts), _EMBED_BATCH_SIZE):
-      batch = texts[start : start + _EMBED_BATCH_SIZE]
+    contents = [
+        genai_types.Content(parts=[genai_types.Part(text=text)])
+        for text in texts
+    ]
+
+    async def embed(batch: list[genai_types.Content]) -> list[list[float]]:
       try:
         response = await client.aio.models.embed_content(
             model=self._embedding_model_name,
-            contents=list(batch),
+            contents=batch,
             config=config,
         )
       except Exception as ex:
@@ -543,9 +563,26 @@ class MongoDbMemoryService(BaseMemoryService):
             f" {len(response.embeddings or [])} embeddings for"
             f" {len(batch)} texts."
         )
-      vectors.extend(
-          [float(v) for v in e.values or []] for e in response.embeddings
-      )
+      return [[float(v) for v in e.values or []] for e in response.embeddings]
+
+    # One Content per text. A plain list of strings is read by some models
+    # (gemini-embedding-2) as the parts of a single input, which yields one
+    # combined vector for the whole batch.
+    vectors: list[list[float]] = []
+    if _embeds_one_content_per_request(client, self._embedding_model_name):
+      for start in range(0, len(contents), _EMBED_CONCURRENCY):
+        chunk = contents[start : start + _EMBED_CONCURRENCY]
+        # TaskGroup, not gather: a failed request cancels its siblings
+        # instead of leaving them running.
+        try:
+          async with asyncio.TaskGroup() as group:
+            tasks = [group.create_task(embed([c])) for c in chunk]
+        except ExceptionGroup as group_error:
+          raise group_error.exceptions[0] from None
+        vectors.extend(vector for task in tasks for vector in task.result())
+    else:
+      for start in range(0, len(contents), _EMBED_BATCH_SIZE):
+        vectors.extend(await embed(contents[start : start + _EMBED_BATCH_SIZE]))
     return vectors
 
   @override
