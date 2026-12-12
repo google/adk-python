@@ -292,17 +292,11 @@ class NodeRunner:
 
   async def _attempt_retry(self, e: Exception, attempt_count: int) -> bool:
     """Checks if node should retry and sleeps if so."""
-    from ._node_state import NodeState
-    from .utils._retry_utils import _get_retry_delay
-    from .utils._retry_utils import _should_retry_node
-
-    node_state = NodeState(attempt_count=attempt_count)
-
-    if not _should_retry_node(e, self._node.retry_config, node_state):
+    retry_config = self._node.retry_config
+    if not retry_config or not retry_config.should_retry(e, attempt_count):
       return False
 
-    delay = _get_retry_delay(self._node.retry_config, node_state)
-
+    delay = retry_config.get_retry_delay(attempt_count)
     await asyncio.sleep(delay)
     return True
 
