@@ -4713,6 +4713,18 @@ class LiteLlm(BaseLlm):
   )
   ```
 
+  To point at a local or self-hosted OpenAI-compatible endpoint (for
+  example, an agent daemon that serves Chat Completions), pass `api_base`
+  as a constructor kwarg — it is forwarded to `litellm.completion` along
+  with the other `_additional_args`:
+
+  ```
+  agent = Agent(
+      model=LiteLlm(model="openai/smart-speed", api_base="http://127.0.0.1:8080/v1"),
+      ...
+  )
+  ```
+
   Attributes:
     model: The name of the LiteLlm model.
     llm_client: The LLM client to use for the model.
