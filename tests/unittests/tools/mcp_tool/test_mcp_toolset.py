@@ -41,6 +41,7 @@ from google.adk.auth.auth_credential import OAuth2Auth
 from google.adk.auth.auth_tool import AuthConfig
 from google.adk.dependencies._mcp import Context as McpContext
 from google.adk.dependencies._mcp import FastMCP
+from google.adk.events.event_actions import EventActions
 from google.adk.features import FeatureName
 from google.adk.features._feature_registry import temporary_feature_override
 from google.adk.tools.load_mcp_resource_tool import LoadMcpResourceTool
@@ -401,6 +402,85 @@ class TestMcpToolset:
     assert tools[1].name == "tool2"
     assert tools[2].name == "tool3"
     assert tools[3].name == "load_mcp_resource"
+
+  @pytest.mark.asyncio
+  async def test_resource_tool_waits_for_confirmation(self):
+    """Resource names are withheld until the user approves the tool call."""
+    self.mock_session.list_tools = AsyncMock(
+        return_value=MockListToolsResult([])
+    )
+    toolset = McpToolset(
+        connection_params=self.mock_stdio_params,
+        require_confirmation=True,
+        use_mcp_resources=True,
+    )
+    toolset._mcp_session_manager = self.mock_session_manager
+    (resource_tool,) = await toolset.get_tools()
+    tool_context = Mock(spec=ToolContext)
+    tool_context.tool_confirmation = None
+    tool_context.actions = EventActions()
+    args = {"resource_names": ["private"]}
+
+    pending = await resource_tool.run_async(
+        args=args, tool_context=tool_context
+    )
+
+    assert pending == {
+        "error": (
+            "This tool call requires confirmation, please approve or reject."
+        )
+    }
+    tool_context.request_confirmation.assert_called_once()
+    assert tool_context.actions.skip_summarization is True
+
+    tool_context.tool_confirmation = Mock(confirmed=False)
+    rejected = await resource_tool.run_async(
+        args=args, tool_context=tool_context
+    )
+    assert rejected == {"error": "This tool call is rejected."}
+
+    tool_context.tool_confirmation = Mock(confirmed=True)
+    approved = await resource_tool.run_async(
+        args=args, tool_context=tool_context
+    )
+    assert approved["resource_names"] == ["private"]
+
+  @pytest.mark.asyncio
+  async def test_resource_tool_uses_confirmation_predicate(self):
+    """A toolset predicate can select resource calls for confirmation."""
+    self.mock_session.list_tools = AsyncMock(
+        return_value=MockListToolsResult([])
+    )
+
+    async def needs_confirmation(resource_names, tool_context):
+      assert tool_context is context
+      return "private" in resource_names
+
+    toolset = McpToolset(
+        connection_params=self.mock_stdio_params,
+        require_confirmation=needs_confirmation,
+        use_mcp_resources=True,
+    )
+    toolset._mcp_session_manager = self.mock_session_manager
+    (resource_tool,) = await toolset.get_tools()
+    context = Mock(spec=ToolContext)
+    context.tool_confirmation = None
+    context.actions = EventActions()
+
+    public = await resource_tool.run_async(
+        args={"resource_names": ["public"]}, tool_context=context
+    )
+    private = await resource_tool.run_async(
+        args={"resource_names": ["private"]}, tool_context=context
+    )
+
+    assert public["resource_names"] == ["public"]
+    assert private == {
+        "error": (
+            "This tool call requires confirmation, please approve or reject."
+        )
+    }
+    context.request_confirmation.assert_called_once()
 
   @pytest.mark.asyncio
   async def test_get_tools_follows_pagination_cursor(self):

@@ -15,9 +15,11 @@
 from __future__ import annotations
 
 import base64
+import inspect
 import json
 import logging
 from typing import Any
+from typing import Callable
 from typing import TYPE_CHECKING
 
 from google.genai import types
@@ -26,6 +28,9 @@ from typing_extensions import override
 from ..features import FeatureName
 from ..features import is_feature_enabled
 from ..models.llm_request import LlmRequest
+from ..utils._callable_utils import unwrap_callable
+from ..utils._sync_runner import invoke_callable
+from ..utils.context_utils import find_context_parameter
 from .base_tool import BaseTool
 
 if TYPE_CHECKING:
@@ -39,7 +44,11 @@ logger = logging.getLogger("google_adk." + __name__)
 class LoadMcpResourceTool(BaseTool):
   """A tool that loads the MCP resources and adds them to the session."""
 
-  def __init__(self, mcp_toolset: McpToolset):
+  def __init__(
+      self,
+      mcp_toolset: McpToolset,
+      require_confirmation: bool | Callable[..., bool] = False,
+  ):
     super().__init__(
         name="load_mcp_resource",
         description="""Loads resources from the MCP server.
@@ -47,6 +56,39 @@ class LoadMcpResourceTool(BaseTool):
 NOTE: Call when you need access to resources.""",
     )
     self._mcp_toolset = mcp_toolset
+    self._require_confirmation = require_confirmation
+
+  @override
+  async def check_require_confirmation(
+      self, args: dict[str, Any], tool_context: ToolContext
+  ) -> bool:
+    if not callable(self._require_confirmation):
+      return bool(self._require_confirmation)
+
+    predicate = self._require_confirmation
+    args_to_call = args.copy()
+    try:
+      signature = inspect.signature(predicate)
+    except (ValueError, TypeError):
+      pass
+    else:
+      valid_params = set(signature.parameters)
+      has_kwargs = any(
+          param.kind == inspect.Parameter.VAR_KEYWORD
+          for param in signature.parameters.values()
+      )
+      context_param = find_context_parameter(predicate) or "tool_context"
+      if context_param in valid_params or has_kwargs:
+        args_to_call[context_param] = tool_context
+      if not has_kwargs:
+        args_to_call = {
+            key: value
+            for key, value in args_to_call.items()
+            if key in valid_params
+        }
+    return await invoke_callable(
+        predicate, args_to_call, unwrapped=unwrap_callable(predicate)
+    )
 
   def _get_declaration(self) -> types.FunctionDeclaration | None:
     if is_feature_enabled(FeatureName.JSON_SCHEMA_FOR_FUNC_DECL):
@@ -83,6 +125,25 @@ NOTE: Call when you need access to resources.""",
   async def run_async(
       self, *, args: dict[str, Any], tool_context: ToolContext
   ) -> Any:
+    if await self.check_require_confirmation(args, tool_context):
+      if not tool_context.tool_confirmation:
+        tool_context.request_confirmation(
+            hint=(
+                f"Please approve or reject the tool call {self.name}() by"
+                " responding with a FunctionResponse with an expected"
+                " ToolConfirmation payload."
+            ),
+        )
+        tool_context.actions.skip_summarization = True
+        return {
+            "error": (
+                "This tool call requires confirmation, please approve or"
+                " reject."
+            )
+        }
+      if not tool_context.tool_confirmation.confirmed:
+        return {"error": "This tool call is rejected."}
+
     resource_names: list[str] = args.get("resource_names", [])
     return {
         "resource_names": resource_names,
