@@ -24,7 +24,7 @@ from ...events._interrupts import extract_event_interrupt_ids
 from ...events._interrupts import is_interrupt_event
 from ...events._node_path_builder import NodePathBuilder
 from ...events._node_path_builder import parent_node_path
-from ...events._rewind_events import _apply_rewinds
+from ...events._rewind_events import get_active_events
 from ...events.event import Event
 from ._rehydration_utils import _ChildScanState
 from ._rehydration_utils import _event_has_result
@@ -95,7 +95,7 @@ class ReplayManager:
         return self._live_events
 
     self._indexed_invocation_id = ic.invocation_id
-    self._build_event_index(_apply_rewinds(raw_events))
+    self._build_event_index(get_active_events(raw_events))
     self._record_indexed_through(raw_events)
     return self._live_events
 
@@ -374,8 +374,10 @@ class ReplayManager:
         # it runs again rather than being replayed, so it holds no place in
         # the replay order. A later attempt that succeeds places it there.
         if event.error_code is not None and not has_result and not is_interrupt:
-          if segment in sequence and segment not in completed:
-            sequence.remove(segment)
+          if event_path_builder == child_path:
+            completed.discard(segment)
+            if segment in sequence:
+              sequence.remove(segment)
           continue
         # Ignore re-emitted echoes for already completed children.
         if segment in completed:

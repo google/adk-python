@@ -17,11 +17,15 @@
 from __future__ import annotations
 
 import asyncio
+import calendar
 from collections.abc import Mapping
+import datetime
 import logging
 import mimetypes
 from typing import Any
+from typing import Literal
 from typing import TYPE_CHECKING
+import urllib.parse
 
 from google.genai import types
 from typing_extensions import override
@@ -33,6 +37,7 @@ from ...artifacts.base_artifact_service import ensure_part
 from ...errors.input_validation_error import InputValidationError
 from ...features._feature_decorator import experimental
 from ...features._feature_registry import FeatureName
+from ...platform import time as platform_time
 from ._backends import _ADK_DISPLAY_NAME_METADATA_KEY
 from ._backends import _ADK_FILE_MIME_TYPE_METADATA_KEY
 from ._backends import _ADK_FILE_URI_METADATA_KEY
@@ -51,6 +56,8 @@ logger = logging.getLogger("google_adk." + __name__)
 _USER_NAMESPACE_PREFIX = "user:"
 _USER_NAMESPACE_SEGMENT = "user"
 _MAX_SAVE_VERSION_ATTEMPTS = 10
+# GcsArtifactService.get_signed_url's default.
+_DEFAULT_SIGNED_URL_EXPIRATION = datetime.timedelta(hours=1)
 
 
 def _file_has_user_namespace(filename: str) -> bool:
@@ -115,6 +122,50 @@ def _guess_mime(filename: str) -> str:
   return guessed or _DEFAULT_MIME_TYPE
 
 
+def _expiration_seconds(
+    expiration: datetime.datetime | datetime.timedelta | int | None,
+    signing_version: str | None,
+) -> int:
+  """Returns how many seconds from now a signed URL stays valid.
+
+  Reads ``expiration`` like ``Blob.generate_signed_url``, which
+  ``GcsArtifactService.get_signed_url`` calls. A ``timedelta`` is a duration
+  and a ``datetime`` is a point in time, in UTC when it has no time zone. An
+  ``int`` is a Unix timestamp, or a duration in seconds with V4 signing.
+  ``None`` means one hour.
+
+  Raises:
+    TypeError: If ``expiration`` has another type.
+    ValueError: If the URL would already be expired, such as when an ``int``
+      meant as seconds is read as a Unix timestamp.
+  """
+  if expiration is None:
+    expiration = _DEFAULT_SIGNED_URL_EXPIRATION
+  if isinstance(expiration, datetime.timedelta):
+    seconds = int(expiration.total_seconds())
+  elif isinstance(expiration, datetime.datetime):
+    # ``utctimetuple`` keeps a naive datetime as is, so it is read as UTC.
+    seconds = int(
+        calendar.timegm(expiration.utctimetuple()) - platform_time.get_time()
+    )
+  elif not isinstance(expiration, int):
+    raise TypeError(
+        "expiration must be a datetime, timedelta or int, not"
+        f" {type(expiration).__name__}."
+    )
+  elif signing_version == "v4":
+    seconds = expiration
+  else:
+    seconds = int(expiration - platform_time.get_time())
+  if seconds <= 0:
+    raise ValueError(
+        f"expiration {expiration!r} is not in the future. An int is a Unix"
+        " timestamp unless signing_version is 'v4'. Pass a timedelta for a"
+        " duration."
+    )
+  return seconds
+
+
 @experimental(FeatureName.FSSPEC_ARTIFACT_SERVICE)
 class FsspecArtifactService(BaseArtifactService):
   """Artifact service backed by any ``fsspec``-compatible filesystem.
@@ -145,6 +196,10 @@ class FsspecArtifactService(BaseArtifactService):
   ``custom_metadata`` keys must be C# identifiers that stay distinct and do not
   match ADK's or adlfs's own keys when case is ignored. On both stores, values
   must be printable ASCII without spaces at either end.
+
+  Like ``GcsArtifactService``, the service also offers ``get_authenticated_url``
+  on GCS and ``get_signed_url`` on GCS, S3 and Azure. These are not part of
+  ``BaseArtifactService``.
 
   Requires ``fsspec`` (``pip install "google-adk[fsspec]"``) and the backend
   implementation for the target storage protocol, such as ``gcsfs`` for
@@ -430,18 +485,10 @@ class FsspecArtifactService(BaseArtifactService):
       max_depth: int = artifact_util._MAX_ARTIFACT_REFERENCE_DEPTH,
   ) -> types.Part | None:
     artifact_path = self._artifact_path(app_name, user_id, session_id, filename)
-    if version is None:
-      versions = self._versions_under(artifact_path)
-      if not versions:
-        return None
-      version = max(versions)
-    elif version < 0:
+    version_entry = self._read_version(artifact_path, version)
+    if version_entry is None:
       return None
-    key = f"{artifact_path}/{version}"
-
-    metadata = self._backend_adapter.read_metadata(key)
-    if metadata is None:
-      return None
+    _, key, metadata = version_entry
 
     file_uri = metadata.file_uri
     if file_uri:
@@ -598,6 +645,28 @@ class FsspecArtifactService(BaseArtifactService):
       versions.append(version)
     return sorted(versions)
 
+  def _read_version(
+      self, artifact_path: str, version: int | None
+  ) -> tuple[int, str, _ObjectMetadata] | None:
+    """Resolves ``version`` under ``artifact_path`` and reads its metadata.
+
+    ``None`` picks the latest version. Returns ``(version, key, metadata)``, or
+    None if there are no versions, ``version`` is negative, or the version
+    object does not exist.
+    """
+    if version is None:
+      versions = self._versions_under(artifact_path)
+      if not versions:
+        return None
+      version = max(versions)
+    elif version < 0:
+      return None
+    key = f"{artifact_path}/{version}"
+    metadata = self._backend_adapter.read_metadata(key)
+    if metadata is None:
+      return None
+    return version, key, metadata
+
   def _build_artifact_version(
       self,
       version: int,
@@ -683,16 +752,174 @@ class FsspecArtifactService(BaseArtifactService):
       version: int | None,
   ) -> ArtifactVersion | None:
     artifact_path = self._artifact_path(app_name, user_id, session_id, filename)
-    if version is None:
-      versions = self._versions_under(artifact_path)
-      if not versions:
-        return None
-      version = max(versions)
-    elif version < 0:
+    version_entry = self._read_version(artifact_path, version)
+    if version_entry is None:
       return None
-    key = f"{artifact_path}/{version}"
-
-    metadata = self._backend_adapter.read_metadata(key)
-    if metadata is None:
-      return None
+    version, key, metadata = version_entry
     return self._build_artifact_version(version, key, filename, metadata)
+
+  async def get_authenticated_url(
+      self,
+      *,
+      app_name: str,
+      user_id: str,
+      filename: str,
+      session_id: str | None = None,
+      version: int | None = None,
+  ) -> str | None:
+    """Returns a browser URL for an artifact that needs the viewer's sign-in.
+
+    Matches ``GcsArtifactService.get_authenticated_url``. The URL opens the
+    object for a viewer signed in with a Google account that can read it.
+
+    Args:
+      app_name: The name of the application.
+      user_id: The ID of the user who owns the artifact.
+      filename: The name of the artifact file.
+      session_id: The ID of the session (ignored for user-namespaced files).
+      version: The version of the artifact. If None, the latest version is used.
+
+    Returns:
+      The URL (``https://storage.cloud.google.com/...``), or None if the
+      artifact or version does not exist or the artifact refers to an
+      external ``file_data`` URI.
+
+    Raises:
+      NotImplementedError: If the backend is not GCS. S3 and Azure have no
+        object URL that the viewer's own sign-in authorizes. Use
+        ``get_signed_url`` there.
+    """
+    url_base = self._backend_adapter.authenticated_url_base
+    if url_base is None:
+      raise NotImplementedError(
+          "get_authenticated_url is only supported on gs://, not"
+          f" {_fs_protocols(self._fs)[0]}://. Use get_signed_url instead."
+      )
+    key = await asyncio.to_thread(
+        self._resolve_url_key,
+        app_name,
+        user_id,
+        session_id,
+        filename,
+        version,
+    )
+    if key is None:
+      return None
+    return url_base + urllib.parse.quote(key, safe="/")
+
+  async def get_signed_url(
+      self,
+      *,
+      app_name: str,
+      user_id: str,
+      filename: str,
+      session_id: str | None = None,
+      version: int | None = None,
+      expiration: datetime.datetime | datetime.timedelta | int | None = None,
+      method: str = "GET",
+      signing_version: Literal["v2", "v4"] | None = None,
+      **kwargs: Any,
+  ) -> str | None:
+    """Returns a time-limited signed URL for an artifact.
+
+    Uses the filesystem's ``sign()``. On GCS, gcsfs calls
+    ``Blob.generate_signed_url`` like ``GcsArtifactService.get_signed_url``.
+    S3 gives a presigned ``GetObject`` URL. Azure gives a read-only SAS URL,
+    which needs an account key.
+
+    Args:
+      app_name: The name of the application.
+      user_id: The ID of the user who owns the artifact.
+      filename: The name of the artifact file.
+      session_id: The ID of the session (ignored for user-namespaced files).
+      version: The version of the artifact. If None, the latest version is used.
+      expiration: When the URL expires, read like ``Blob.generate_signed_url``.
+        A ``datetime`` is a point in time, a ``timedelta`` is a duration, and an
+        ``int`` is a Unix timestamp, or a duration in seconds with V4 signing.
+        Defaults to 1 hour.
+      method: The HTTP method the URL allows. S3 and Azure only allow ``"GET"``.
+      signing_version: ``"v2"`` or ``"v4"``, GCS only.
+      **kwargs: Extra keyword arguments for the filesystem's ``sign()``. gcsfs
+        passes them to ``Blob.generate_signed_url``.
+
+    Returns:
+      The signed URL, or None if the artifact or version does not exist or
+      the artifact refers to an external ``file_data`` URI.
+
+    Raises:
+      NotImplementedError: If the backend is not GCS, S3 or Azure.
+      ValueError: If S3 or Azure get a ``method`` other than ``"GET"`` or a
+        ``signing_version``, or if the URL would already be expired (such as
+        when an ``int`` meant as seconds is read as a Unix timestamp).
+      TypeError: If ``expiration`` is not a ``datetime``, ``timedelta``,
+        ``int`` or None.
+    """
+    if not self._backend_adapter.signs_urls:
+      raise NotImplementedError(
+          "get_signed_url is only supported on gs://, s3:// and abfs://, not"
+          f" {_fs_protocols(self._fs)[0]}://."
+      )
+    self._backend_adapter.check_signed_url_options(method, signing_version)
+    expiration_seconds = _expiration_seconds(expiration, signing_version)
+    key = await asyncio.to_thread(
+        self._resolve_url_key,
+        app_name,
+        user_id,
+        session_id,
+        filename,
+        version,
+    )
+    if key is None:
+      return None
+    return await asyncio.to_thread(
+        self._backend_adapter.sign_url,
+        key,
+        expiration_seconds=expiration_seconds,
+        method=method,
+        signing_version=signing_version,
+        options=kwargs,
+    )
+
+  def _resolve_url_key(
+      self,
+      app_name: str,
+      user_id: str,
+      session_id: str | None,
+      filename: str,
+      version: int | None,
+      *,
+      max_depth: int = artifact_util._MAX_ARTIFACT_REFERENCE_DEPTH,
+  ) -> str | None:
+    """Returns the object a URL for the artifact should point to.
+
+    Follows ``artifact://`` references like ``GcsArtifactService``.
+
+    Returns:
+      The object key, or None if the artifact or version does not exist or the
+      artifact refers to an external ``file_data`` URI.
+    """
+    artifact_path = self._artifact_path(app_name, user_id, session_id, filename)
+    version_entry = self._read_version(artifact_path, version)
+    if version_entry is None:
+      return None
+    _, key, metadata = version_entry
+    file_uri = metadata.file_uri
+    if not file_uri:
+      return key
+    if not file_uri.startswith("artifact://"):
+      return None
+    parsed_uri = artifact_util.resolve_artifact_reference(
+        file_uri=file_uri,
+        app_name=app_name,
+        user_id=user_id,
+        session_id=session_id,
+        remaining_depth=max_depth,
+    )
+    return self._resolve_url_key(
+        parsed_uri.app_name,
+        parsed_uri.user_id,
+        parsed_uri.session_id,
+        parsed_uri.filename,
+        parsed_uri.version,
+        max_depth=max_depth - 1,
+    )

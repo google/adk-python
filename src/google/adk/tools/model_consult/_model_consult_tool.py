@@ -61,7 +61,7 @@ DEFAULT_TOOL_NAME = 'model_consult'
 _TURN_USES_STATE_KEY_TEMPLATE = 'temp:model_consult:{name}:{invocation_id}:uses'
 # Non-`temp:` state persists across turns in the same session so a multi-turn
 # conversation cannot exceed `session_max_uses`.
-_SESSION_USES_STATE_KEY_TEMPLATE = 'model_consult:{name}:session_uses'
+SESSION_USES_STATE_KEY_TEMPLATE = 'model_consult:{name}:session_uses'
 
 _TOOL_DESCRIPTION_LIMIT = 300
 
@@ -351,7 +351,7 @@ class ModelConsultTool(BaseTool):
     )
 
   def _session_uses_state_key(self) -> str:
-    return _SESSION_USES_STATE_KEY_TEMPLATE.format(name=self.name)
+    return SESSION_USES_STATE_KEY_TEMPLATE.format(name=self.name)
 
   def _read_state_counter(
       self, tool_context: ToolContext | CallbackContext, key: str

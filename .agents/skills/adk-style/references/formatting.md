@@ -24,7 +24,7 @@ Run order matters less than knowing which tool rejected the commit.
 | `pyink` | All other formatting. |
 | `addlicense` | Adds the Apache 2.0 header to `.py`/`.sh`. Skipped with a warning if the Go binary is not installed; CI still catches it. |
 | `check-new-py-prefix` | New files under `src/google/adk/` need a `_` prefix — see the visibility reference. |
-| `compliance-checks` | Logger name, `from __future__ import annotations`, `cli/` import direction, mTLS endpoints. |
+| `compliance-checks` | Logger name, `from __future__ import annotations`, `cli/` import direction, cross-module `_` name imports, mTLS endpoints. |
 | `codespell` | Spelling in code and prose. Add a genuine false positive to `ignore-words-list` in `pyproject.toml`. |
 | `pyproject-fmt` | Normalizes `pyproject.toml` itself. |
 | `mdformat` | `README.md`, `CONTRIBUTING.md`, and `contributing/**.md` only. |

@@ -534,7 +534,7 @@ def get_fast_api_app(
         raise ValueError(
             "No GOOGLE_API_KEY found in environment variables for express mode."
         )
-      # TODO: b/570766726 - Drop these pops once AdkApp.set_up() lets callers
+      # Drop these pops once AdkApp.set_up() lets callers
       # select express mode without consulting os.environ.
       # Agent Platform v2 dropped the global initializer: AdkApp.set_up()
       # reads the project from the environment rather than from _tmpl_attrs,

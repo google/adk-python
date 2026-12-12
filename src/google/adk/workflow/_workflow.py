@@ -196,7 +196,8 @@ class Workflow(BaseNode):
       description="The compiled workflow graph.",
       default=None,
   )
-  """Compiled from ``edges`` in ``model_post_init``.
+  """Compiled from ``edges`` in ``model_post_init``, or validated there when
+  passed in directly.
 
   Optional only because a Workflow may be constructed with neither edges nor
   a graph, in which case ``_run_impl`` returns immediately. Helpers reached
@@ -229,7 +230,11 @@ class Workflow(BaseNode):
 
   def model_post_init(self, context: Any) -> None:
     super().model_post_init(context)
-    if self.edges and self.graph is None:
+    if self.graph is not None:
+      # A graph passed in directly gets the same checks, and validating it is
+      # also what computes the terminal nodes the output is read from.
+      self.graph.validate_graph()
+    elif self.edges:
       self.graph = self._build_graph()
     self._inherit_retry_config()
     self._validate_state_schema()
@@ -242,9 +247,10 @@ class Workflow(BaseNode):
 
     When ``update`` sets ``retry_config``, static graph children without
     their own ``retry_config`` inherit the new policy, or lose the inherited
-    one when it is ``None``. When ``update`` replaces ``graph``, its children
-    inherit the copy's ``retry_config``; a ``retry_config`` already set on one
-    of them counts as that child's own.
+    one when it is ``None``. When ``update`` replaces ``graph``, it is
+    validated as in ``model_post_init`` and its children inherit the copy's
+    ``retry_config``; a ``retry_config`` already set on one of them counts as
+    that child's own.
 
     Args:
       update: Values for fields of the copy, replacing the workflow's. If
@@ -258,10 +264,16 @@ class Workflow(BaseNode):
     if not update:
       return copied
     if "graph" in update:
+      # model_copy skips model_post_init, so this mirrors its order: validate
+      # the new graph, reset and inherit retry_config, then check state_schema.
+      if copied.graph is not None:
+        copied.graph.validate_graph()
       # A replaced graph holds only the policies its children declared.
       copied._graph_retry_config = None
     if "graph" in update or "retry_config" in update:
       copied._inherit_retry_config()
+    if "graph" in update:
+      copied._validate_state_schema()
     return copied
 
   def _inherit_retry_config(self) -> None:

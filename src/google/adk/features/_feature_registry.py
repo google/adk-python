@@ -307,7 +307,7 @@ _WARNED_FEATURES: set[FeatureName] = set()
 _FEATURE_OVERRIDES: dict[FeatureName, bool] = {}
 
 
-def _feature_display_name(feature_name: FeatureName | str) -> str:
+def feature_display_name(feature_name: FeatureName | str) -> str:
   """Returns the bare flag name, as spelled in `ADK_ENABLE_<NAME>`.
 
   On Python 3.11 and later, formatting a `str`-mixin enum member in an f-string
@@ -325,7 +325,7 @@ def _feature_display_name(feature_name: FeatureName | str) -> str:
   return feature_name
 
 
-def _get_feature_config(
+def get_feature_config(
     feature_name: FeatureName,
 ) -> FeatureConfig | None:
   """Get the stage of a feature from the registry.
@@ -339,7 +339,7 @@ def _get_feature_config(
   return _FEATURE_REGISTRY.get(feature_name, None)
 
 
-def _register_feature(
+def register_feature(
     feature_name: FeatureName,
     config: FeatureConfig,
 ) -> None:
@@ -374,10 +374,10 @@ def override_feature_enabled(
     override_feature_enabled(FeatureName.JSON_SCHEMA_FOR_FUNC_DECL, True)
     ```
   """
-  config = _get_feature_config(feature_name)
+  config = get_feature_config(feature_name)
   if config is None:
     raise ValueError(
-        f"Feature {_feature_display_name(feature_name)} is not registered."
+        f"Feature {feature_display_name(feature_name)} is not registered."
     )
   _FEATURE_OVERRIDES[feature_name] = enabled
 
@@ -410,10 +410,10 @@ def is_feature_enabled(feature_name: FeatureName) -> bool:
         return _declaration_with_schema()
     ```
   """
-  config = _get_feature_config(feature_name)
+  config = get_feature_config(feature_name)
   if config is None:
     raise ValueError(
-        f"Feature {_feature_display_name(feature_name)} is not registered."
+        f"Feature {feature_display_name(feature_name)} is not registered."
     )
 
   # Check programmatic overrides first (highest priority)
@@ -424,7 +424,7 @@ def is_feature_enabled(feature_name: FeatureName) -> bool:
     return enabled
 
   # Check environment variables second
-  feature_name_str = _feature_display_name(feature_name)
+  feature_name_str = feature_display_name(feature_name)
   enable_var = f"ADK_ENABLE_{feature_name_str}"
   disable_var = f"ADK_DISABLE_{feature_name_str}"
   if is_env_enabled(enable_var):
@@ -460,7 +460,7 @@ def _emit_non_stable_warning_once(
     _WARNED_FEATURES.add(feature_name)
     full_message = (
         f"[{feature_stage.name.upper()}] feature"
-        f" {_feature_display_name(feature_name)} is enabled."
+        f" {feature_display_name(feature_name)} is enabled."
     )
     warnings.warn(full_message, category=UserWarning, stacklevel=4)
 
@@ -494,10 +494,10 @@ def temporary_feature_override(
     # Feature is restored to original state here
     ```
   """
-  config = _get_feature_config(feature_name)
+  config = get_feature_config(feature_name)
   if config is None:
     raise ValueError(
-        f"Feature {_feature_display_name(feature_name)} is not registered."
+        f"Feature {feature_display_name(feature_name)} is not registered."
     )
 
   # Save the original override state

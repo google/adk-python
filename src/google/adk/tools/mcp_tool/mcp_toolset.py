@@ -41,10 +41,12 @@ from ...dependencies._mcp import ElicitationFnT
 from ...dependencies._mcp import ListResourcesResult
 from ...dependencies._mcp import ListToolsResult
 from ...dependencies._mcp import MessageHandlerFnT
+from ...dependencies._mcp import PaginatedRequestParams
 from ...dependencies._mcp import SamplingCapability
 from ...dependencies._mcp import SamplingFnT
 from ...dependencies._mcp import StdioServerParameters
 from ...dependencies._mcp import Tool as McpBaseTool
+from ...utils._function_call_names import RESERVED_TOOL_NAMES as _RESERVED_TOOL_NAMES
 from ...utils.env_utils import is_env_enabled
 from ..base_tool import BaseTool
 from ..base_toolset import BaseToolset
@@ -62,7 +64,6 @@ from .mcp_session_manager import StreamableHTTPConnectionParams
 # MCPTool stays imported so existing mcp_toolset.MCPTool callers still resolve.
 from .mcp_tool import _dump_mcp_model
 from .mcp_tool import _merge_auth_and_provider_headers
-from .mcp_tool import _RESERVED_TOOL_NAMES
 from .mcp_tool import MCPTool  # pylint: disable=unused-import  # noqa: F401
 from .mcp_tool import McpTool
 from .mcp_tool import ProgressCallbackFactory
@@ -105,6 +106,10 @@ T = TypeVar("T")
 # still unexpired.
 _MAX_TOOL_LIST_CACHE_ENTRIES = 64
 
+# Hard ceiling on `tools/list` pages, so a server handing out a fresh cursor
+# every page cannot walk forever when no request timeout is configured.
+_MAX_TOOL_LIST_PAGES = 100
+
 
 @dataclasses.dataclass
 class _CachedToolList:
@@ -112,6 +117,56 @@ class _CachedToolList:
 
   tools: list[McpBaseTool]
   expires_at: float
+
+
+async def _list_all_tools(session: _ClientSession) -> ListToolsResult:
+  """Reads every page of a server's tool list, following its next-page cursor.
+
+  Args:
+    session: The MCP session to list tools on.
+
+  Returns:
+    Every tool the server listed. If the server repeats a cursor or sends more
+    than ``_MAX_TOOL_LIST_PAGES`` pages, the tools read so far, with a logged
+    warning.
+  """
+  tools: list[McpBaseTool] = []
+  seen_cursors: set[str] = set()
+  cursor: str | None = None
+  for _ in range(_MAX_TOOL_LIST_PAGES):
+    if cursor is None:
+      page: ListToolsResult = await session.list_tools()
+    else:
+      page = await session.list_tools(
+          params=PaginatedRequestParams(cursor=cursor)
+      )
+    next_cursor = getattr(page, "nextCursor", None) or getattr(
+        page, "next_cursor", None
+    )
+    cursor = (
+        next_cursor if isinstance(next_cursor, str) and next_cursor else None
+    )
+    # A cursor the server already issued means it did not advance, so this page
+    # repeats one we have; dropping it keeps each tool in the list once.
+    if cursor in seen_cursors:
+      logger.warning(
+          "MCP server repeated pagination cursor %r; stopping after %d tools.",
+          cursor,
+          len(tools),
+      )
+      break
+    tools.extend(page.tools)
+    if cursor is None:
+      break
+    seen_cursors.add(cursor)
+  else:
+    logger.warning(
+        "MCP server exceeded %d tool list pages; stopping after %d tools.",
+        _MAX_TOOL_LIST_PAGES,
+        len(tools),
+    )
+  # Every page was already validated by the SDK.
+  return ListToolsResult.model_construct(tools=tools)
 
 
 class McpToolset(BaseToolset):
@@ -144,6 +199,9 @@ class McpToolset(BaseToolset):
     # await toolset.close()
   """
 
+  # The class default also covers toolsets pickled before this attribute.
+  _include_output_schema: bool | None = None
+
   def __init__(
       self,
       *,
@@ -175,6 +233,7 @@ class McpToolset(BaseToolset):
       credential_key: str | None = None,
       propagate_grounding_metadata: bool = False,
       message_handler: MessageHandlerFnT | None = None,
+      include_output_schema: bool | None = None,
   ) -> None:
     """Initializes the McpToolset.
 
@@ -236,6 +295,12 @@ class McpToolset(BaseToolset):
         On MCP SDK 1.x it runs inside the session's receive loop, so it must
         not await requests on this toolset (e.g. ``get_tools()``); offload
         follow-up work with ``asyncio.create_task(...)``.
+      include_output_schema: Whether each tool sends its MCP ``outputSchema``
+        to the model as ``response_json_schema`` when
+        ``JSON_SCHEMA_FOR_FUNC_DECL`` is enabled, subject to model-adapter
+        limits. True sends it whatever its size, False never does. None, the
+        default, drops it when it serializes to more than 16,384 characters,
+        logging a warning the first time per tool name and debug afterwards.
     """
 
     super().__init__(tool_filter=tool_filter, tool_name_prefix=tool_name_prefix)
@@ -279,6 +344,7 @@ class McpToolset(BaseToolset):
     self._auth_credential = auth_credential
     self._require_confirmation = require_confirmation
     self._propagate_grounding_metadata = propagate_grounding_metadata
+    self._include_output_schema = include_output_schema
     # Store auth config as instance variable so ADK can populate
     # exchanged_auth_credential in-place before calling get_tools()
     self._auth_config: AuthConfig | None = (
@@ -520,7 +586,7 @@ class McpToolset(BaseToolset):
     if mcp_tools is None:
       # Fetch available tools from the MCP server
       tools_response: ListToolsResult = await self._execute_with_session(
-          lambda session: session.list_tools(),
+          _list_all_tools,
           "Failed to get tools from MCP server",
           readonly_context,
           headers=headers,
@@ -547,12 +613,16 @@ class McpToolset(BaseToolset):
           mcp_session_manager=self._mcp_session_manager,
           auth_scheme=self._auth_scheme,
           auth_credential=self._auth_credential,
+          credential_key=(
+              self._auth_config.credential_key if self._auth_config else None
+          ),
           require_confirmation=self._require_confirmation,
           header_provider=self._header_provider,
           progress_callback=self._progress_callback
           if hasattr(self, "_progress_callback")
           else None,
           propagate_grounding_metadata=self._propagate_grounding_metadata,
+          include_output_schema=self._include_output_schema,
       )
 
       if self._is_tool_selected(mcp_tool, readonly_context):
@@ -697,6 +767,7 @@ class McpToolset(BaseToolset):
         auth_credential=mcp_toolset_config.auth_credential,
         credential_key=mcp_toolset_config.credential_key,
         use_mcp_resources=mcp_toolset_config.use_mcp_resources,
+        include_output_schema=mcp_toolset_config.include_output_schema,
     )
 
   def __getstate__(self) -> dict[str, Any]:
@@ -755,6 +826,14 @@ class McpToolsetConfig(BaseToolConfig):
   credential_key: str | None = None
 
   use_mcp_resources: bool = False
+
+  include_output_schema: bool | None = None
+  """Passed to McpToolset as ``include_output_schema``; see McpToolset.
+
+  Applies only when ``JSON_SCHEMA_FOR_FUNC_DECL`` is enabled. True sends the
+  ``outputSchema`` whatever its size, subject to model-adapter limits; False
+  never sends it; None drops it above 16,384 characters.
+  """
 
   @model_validator(mode="after")
   def _check_only_one_params_field(self) -> McpToolsetConfig:

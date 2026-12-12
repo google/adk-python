@@ -339,3 +339,27 @@ def test_resolve_sandbox_path_accepts_pathlike():
       resolve_sandbox_path(Path("notes.txt"), workspace_root="/workspace")
       == "/workspace/notes.txt"
   )
+
+
+async def test_default_release_does_nothing():
+  """An environment without release support accepts a release call."""
+  from google.adk.agents.context import Context
+  from google.adk.agents.invocation_context import InvocationContext
+  from google.adk.sessions.in_memory_session_service import InMemorySessionService
+  from google.adk.sessions.session import Session
+
+  with warnings.catch_warnings():
+    warnings.simplefilter("ignore", DeprecationWarning)
+    environment = _define_current_environment()()
+  session = Session(id="s1", app_name="app", user_id="alice")
+  ctx = Context(
+      InvocationContext(
+          invocation_id="inv",
+          session=session,
+          session_service=InMemorySessionService(),
+      )
+  )
+
+  assert await environment.release(ctx) is None
+  assert session.state == {}
+  assert not ctx.actions.state_delta

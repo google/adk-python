@@ -89,6 +89,7 @@ _PRIVATE_NAME_IMPORT_ALLOWLIST = (
     _REPO_ROOT / 'scripts' / 'private_name_import_allowlist.txt'
 )
 
+
 def check_logger(content: str) -> bool:
   # Forbidden: getLogger(__name__) without the 'google_adk.' prefix.
   pattern = re.compile(r'logger\s*=\s*logging\.getLogger\(__name__\)')
