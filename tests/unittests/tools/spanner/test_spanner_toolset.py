@@ -14,6 +14,8 @@
 
 from __future__ import annotations
 
+import inspect
+
 from google.adk.tools.google_tool import GoogleTool
 from google.adk.tools.spanner import SpannerCredentialsConfig
 from google.adk.tools.spanner import SpannerToolset
@@ -40,6 +42,7 @@ async def test_spanner_toolset_tools_default():
 
   assert len(tools) == 7
   assert all([isinstance(tool, GoogleTool) for tool in tools])
+  assert all(inspect.iscoroutinefunction(tool.func) for tool in tools)
 
   expected_tool_names = set([
       "list_table_names",

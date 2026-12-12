@@ -29,6 +29,9 @@ from google.genai import types
 
 from ..features import experimental
 from ..features import FeatureName
+from ..utils._genai_api_version import default_gemini_api_version
+from ..utils._genai_api_version import explicit_gemini_api_version
+from ..utils._genai_api_version import with_default_config_api_version
 from ._cascade_live_events import IngressEvent
 from ._cascade_live_events import PartialTranscript
 from ._cascade_live_events import UserSpeechStarted
@@ -502,8 +505,15 @@ class GeminiSTT(LiveIngress):
       True once the audio segment has ended and been transcribed, or False
       when the session should be replaced.
     """
+    api_version = default_gemini_api_version(
+        client,
+        explicit_api_version=explicit_gemini_api_version(
+            self._llm.base_url, self._llm.api_version
+        ),
+    )
+    config = with_default_config_api_version(self._config, api_version)
     async with client.aio.live.connect(
-        model=self._llm.model, config=self._config
+        model=self._llm.model, config=config
     ) as session:
       state.start_session()
       sender = asyncio.create_task(self._send(session, stream, state))

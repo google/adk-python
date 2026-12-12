@@ -23,17 +23,21 @@ from collections.abc import Sequence
 from dataclasses import asdict
 from dataclasses import dataclass
 from dataclasses import field
+import hashlib
 import itertools
 import logging
 import math
+import random
 import statistics
 from typing import Any
+from typing import Literal
 from typing import TypeAlias
 
 from pydantic import BaseModel
 from pydantic import ConfigDict
 from pydantic import Field
 from pydantic import field_validator
+from pydantic import model_validator
 
 from ..agents.base_agent import BaseAgent
 from ..features import experimental
@@ -75,12 +79,21 @@ _OPTIONAL_TOKEN_FIELDS: frozenset[str] = frozenset({
 })
 _MAX_LOGGED_PARAMS_CHARS = 120
 
+# Validated synchronous successive-halving defaults.
+_HALVING_FACTOR = 2
+_HALVING_START_CASES = 16
+_HALVING_MIN_FINALISTS = 9
+_HALVING_MIN_CANDIDATES = _HALVING_MIN_FINALISTS * _HALVING_FACTOR
+_HALVING_MIN_EXAMPLES = 64
+_HALVING_MAX_RECOMMENDED_CANDIDATES = 81
+
 _ParamGrid: TypeAlias = (
     Mapping[str, Sequence[Any]] | Sequence[Mapping[str, Sequence[Any]]]
 )
 _QualityMetric: TypeAlias = (
     str | Mapping[str, float] | Callable[[Mapping[str, float]], float] | None
 )
+_Scheduler: TypeAlias = Literal["exhaustive", "successive_halving"]
 
 
 @dataclass(frozen=True, slots=True)
@@ -212,6 +225,45 @@ class GridSearchAgentOptimizerConfig(BaseModel):
       ge=1,
       description="Maximum number of candidates evaluated concurrently.",
   )
+  scheduler: _Scheduler = Field(
+      default="exhaustive",
+      description=(
+          '"exhaustive" scores every candidate on every eval case.'
+          ' "successive_halving" scores in halving rounds and drops the weaker'
+          " half each round. Pairs with min_quality_score; raises if"
+          " max_total_tokens or max_latency_sec is set."
+      ),
+  )
+  seed: int = Field(
+      default=0,
+      description=(
+          "Seed for the shared eval-case shuffle before round 1 and"
+          " per-candidate cut tie-breaking. Ignored when scheduler is"
+          " exhaustive."
+      ),
+  )
+
+  @field_validator("seed", mode="before")
+  @classmethod
+  def _check_seed_not_bool(cls, value: Any) -> Any:
+    """Rejects boolean values so `seed=True` is not coerced to `1`."""
+    if isinstance(value, bool):
+      raise ValueError("seed must be an integer, not a bool.")
+    return value
+
+  @model_validator(mode="after")
+  def _reject_ceilings_under_halving(
+      self,
+  ) -> GridSearchAgentOptimizerConfig:
+    """Rejects token and latency ceilings under quality-only halving."""
+    if self.scheduler == "successive_halving" and (
+        self.max_total_tokens is not None or self.max_latency_sec is not None
+    ):
+      raise ValueError(
+          "Token and latency ceilings are only supported with"
+          " scheduler='exhaustive'."
+      )
+    return self
 
   @field_validator("param_grid")
   @classmethod
@@ -270,6 +322,17 @@ class GridSearchAgentOptimizerConfig(BaseModel):
 
 
 @dataclass
+class _CandidateEvalState:
+  """Accumulated per-example evaluation results across halving rounds."""
+
+  case_scores: dict[str, float] = field(default_factory=dict)
+  latencies: list[float] = field(default_factory=list)
+  example_tokens: list[_TokenCounts] = field(default_factory=list)
+  reported_metrics: set[str] = field(default_factory=set)
+  num_examples_seen: int = 0
+
+
+@dataclass
 class _TrialResult:
   """Aggregated metrics for one candidate configuration."""
 
@@ -281,6 +344,43 @@ class _TrialResult:
   tokens: _TokenCounts | None = None
   num_cases_evaluated: int = 0
   is_feasible: bool = False
+
+
+def _build_halving_schedule(
+    *, num_candidates: int, num_examples: int
+) -> tuple[tuple[int, ...], tuple[int, ...]]:
+  """Returns cumulative round case counts and per-round survivor counts."""
+  max_cand_cuts = 0
+  while (
+      _HALVING_MIN_FINALISTS * (_HALVING_FACTOR ** (max_cand_cuts + 1))
+      <= num_candidates
+  ):
+    max_cand_cuts += 1
+
+  max_case_cuts = 0
+  while (
+      _HALVING_START_CASES * (_HALVING_FACTOR ** (max_case_cuts + 1))
+      <= num_examples
+  ):
+    max_case_cuts += 1
+
+  num_cuts = min(max_cand_cuts, max_case_cuts)
+  round_sizes = tuple(
+      _HALVING_START_CASES * (_HALVING_FACTOR**idx) for idx in range(num_cuts)
+  ) + (num_examples,)
+
+  survivors: list[int] = []
+  active = num_candidates
+  for _ in range(num_cuts):
+    active //= _HALVING_FACTOR
+    survivors.append(active)
+  return round_sizes, tuple(survivors)
+
+
+def _tiebreak_key(*, seed: int, candidate_index: int) -> bytes:
+  """Returns a deterministic tie-break key independent of worker timing."""
+  payload = f"{seed}:tiebreak:{candidate_index}".encode()
+  return hashlib.sha256(payload).digest()
 
 
 def _expand_param_grid(param_grid: _ParamGrid) -> list[dict[str, Any]]:
@@ -456,10 +556,13 @@ def _dominates(a: _TrialResult, b: _TrialResult) -> bool:
 class GridSearchAgentOptimizer(
     AgentOptimizer[UnstructuredSamplingResult, GridSearchAgentWithScores]
 ):
-  """Evaluates every candidate in a parameter grid and returns the Pareto front.
+  """Evaluates a parameter grid and returns the full-example Pareto front.
 
-  Every candidate is scored on the same examples, so the front compares like
-  with like across quality, total tokens, and latency.
+  With `scheduler="exhaustive"` (default), every candidate is scored on every
+  example. With `scheduler="successive_halving"`, candidates are filtered in
+  synchronous halving rounds so only surviving finalists run the full example
+  set, keeping the returned Pareto front apples-to-apples across quality,
+  total tokens, and latency.
   """
 
   def __init__(self, config: GridSearchAgentOptimizerConfig) -> None:
@@ -524,28 +627,25 @@ class GridSearchAgentOptimizer(
           f" report. Reported metrics: {sorted(reported)}."
       )
 
-  def _score_candidate(
+  def _record_batch_results(
       self,
       *,
-      params: dict[str, Any],
-      agent: BaseAgent,
-      example_ids: Sequence[str],
+      state: _CandidateEvalState,
+      batch_ids: Sequence[str],
       sampling_result: UnstructuredSamplingResult,
-  ) -> _TrialResult:
-    """Aggregates one candidate's sampling result into a _TrialResult."""
+  ) -> int:
+    """Records one batch into `state` and returns ignored extra-ID count."""
     scores_map = sampling_result.scores or {}
     data_map = sampling_result.data or {}
-    case_scores: dict[str, float] = {}
-    latencies: list[float] = []
-    example_tokens: list[_TokenCounts] = []
-    reported_metrics: set[str] = set()
-    for example_id in example_ids:
+    requested = set(batch_ids)
+    extra_count = len((set(scores_map) | set(data_map)) - requested)
+    for example_id in batch_ids:
       telemetry = _extract_example_telemetry(data_map.get(example_id))
-      reported_metrics.update(telemetry.metric_names)
+      state.reported_metrics.update(telemetry.metric_names)
       if telemetry.latency_sec is not None:
-        latencies.append(telemetry.latency_sec)
+        state.latencies.append(telemetry.latency_sec)
       if telemetry.tokens is not None:
-        example_tokens.append(telemetry.tokens)
+        state.example_tokens.append(telemetry.tokens)
       overall_score = (
           _finite(scores_map.get(example_id))
           if telemetry.has_invocations
@@ -559,30 +659,61 @@ class GridSearchAgentOptimizer(
           )
       )
       if quality is not None:
-        case_scores[example_id] = quality
-    self._check_quality_metric_reported(reported_metrics)
+        state.case_scores[example_id] = quality
+    self._check_quality_metric_reported(state.reported_metrics)
+    state.num_examples_seen += len(batch_ids)
+    return extra_count
 
-    all_timed = len(latencies) == len(example_ids) and bool(latencies)
-    all_counted = len(example_tokens) == len(example_ids) and bool(
-        example_tokens
+  def _build_trial_result(
+      self,
+      *,
+      params: dict[str, Any],
+      agent: BaseAgent,
+      state: _CandidateEvalState,
+  ) -> _TrialResult:
+    """Aggregates accumulated per-example state into a `_TrialResult`."""
+    all_timed = len(state.latencies) == state.num_examples_seen and bool(
+        state.latencies
+    )
+    all_counted = len(state.example_tokens) == state.num_examples_seen and bool(
+        state.example_tokens
     )
     trial = _TrialResult(
         params=params,
         agent=agent,
         # Unscored examples count as 0 so every candidate is averaged over the
-        # full example set.
-        quality_score=math.fsum(case_scores.values()) / len(example_ids),
-        eval_case_scores=case_scores,
-        latency_sec=statistics.fmean(latencies) if all_timed else None,
+        # full example set seen so far.
+        quality_score=(
+            math.fsum(state.case_scores.values()) / state.num_examples_seen
+        ),
+        eval_case_scores=dict(state.case_scores),
+        latency_sec=statistics.fmean(state.latencies) if all_timed else None,
         tokens=(
-            _combine_token_counts(example_tokens, combine=statistics.fmean)
+            _combine_token_counts(
+                state.example_tokens, combine=statistics.fmean
+            )
             if all_counted
             else None
         ),
-        num_cases_evaluated=len(case_scores),
+        num_cases_evaluated=len(state.case_scores),
     )
     trial.is_feasible = self._is_trial_feasible(trial)
     return trial
+
+  def _score_candidate(
+      self,
+      *,
+      params: dict[str, Any],
+      agent: BaseAgent,
+      example_ids: Sequence[str],
+      sampling_result: UnstructuredSamplingResult,
+  ) -> _TrialResult:
+    """Aggregates one candidate's sampling result into a _TrialResult."""
+    state = _CandidateEvalState()
+    self._record_batch_results(
+        state=state, batch_ids=example_ids, sampling_result=sampling_result
+    )
+    return self._build_trial_result(params=params, agent=agent, state=state)
 
   def _is_trial_feasible(self, trial: _TrialResult) -> bool:
     """Checks the quality floor and the latency and token ceilings."""
@@ -635,41 +766,16 @@ class GridSearchAgentOptimizer(
         ]
     )
 
-  async def optimize(
+  async def _evaluate_exhaustive(
       self,
-      initial_agent: BaseAgent,
+      *,
+      candidates: Sequence[dict[str, Any]],
+      agents: Sequence[BaseAgent],
+      example_set: _ExampleSet,
+      example_ids: Sequence[str],
       sampler: Sampler[UnstructuredSamplingResult],
-  ) -> OptimizerResult[GridSearchAgentWithScores]:
-    """Evaluates every grid candidate on the same examples."""
-    requested_set = self._config.example_set
-    example_set = requested_set
-    if requested_set == Sampler.TRAIN_SET:
-      example_ids = list(sampler.get_train_example_ids())
-      if not example_ids:
-        example_set = Sampler.VALIDATION_SET
-        example_ids = list(sampler.get_validation_example_ids())
-    else:
-      example_ids = list(sampler.get_validation_example_ids())
-      if not example_ids:
-        example_set = Sampler.TRAIN_SET
-        example_ids = list(sampler.get_train_example_ids())
-    example_ids = list(dict.fromkeys(example_ids))
-    if not example_ids:
-      logger.warning("Grid search: the sampler has no examples to score.")
-      return OptimizerResult(optimized_agents=[])
-    if example_set != requested_set:
-      logger.warning(
-          "Grid search: sampler has no %s examples; falling back to %d %s"
-          " examples.",
-          requested_set,
-          len(example_ids),
-          example_set,
-      )
-
-    candidates = _expand_param_grid(self._config.param_grid)
-    agents = [
-        clone_agent_with_params(initial_agent, params) for params in candidates
-    ]
+  ) -> list[_TrialResult]:
+    """Evaluates every candidate on the full example set."""
     logger.info(
         "Grid search: evaluating %d candidates on %d %s examples each.",
         len(candidates),
@@ -700,33 +806,219 @@ class GridSearchAgentOptimizer(
         for params, agent in zip(candidates, agents, strict=True)
     ]
     try:
-      trials = await asyncio.gather(*tasks)
+      return list(await asyncio.gather(*tasks))
     finally:
       for task in tasks:
         task.cancel()
       await asyncio.gather(*tasks, return_exceptions=True)
-    self._warn_about_missing_data(trials, num_examples=len(example_ids))
+
+  async def _evaluate_successive_halving(
+      self,
+      *,
+      candidates: Sequence[dict[str, Any]],
+      agents: Sequence[BaseAgent],
+      example_set: _ExampleSet,
+      example_ids: Sequence[str],
+      sampler: Sampler[UnstructuredSamplingResult],
+  ) -> list[_TrialResult]:
+    """Evaluates candidates in synchronous halving rounds."""
+    ordered_ids = list(example_ids)
+    random.Random(self._config.seed).shuffle(ordered_ids)
+    round_sizes, keep_counts = _build_halving_schedule(
+        num_candidates=len(candidates), num_examples=len(ordered_ids)
+    )
+    logger.info(
+        "Grid search (successive_halving): %d candidates on %d %s examples;"
+        " round prefixes %s, survivors %s.",
+        len(candidates),
+        len(ordered_ids),
+        example_set,
+        list(round_sizes),
+        list(keep_counts),
+    )
+
+    tiebreaks = [
+        _tiebreak_key(seed=self._config.seed, candidate_index=idx)
+        for idx in range(len(candidates))
+    ]
+    states = [_CandidateEvalState() for _ in candidates]
+    active_indices = list(range(len(candidates)))
+    semaphore = asyncio.Semaphore(self._config.max_concurrent_candidates)
+    warned_extra_ids = False
+    prev_end = 0
+
+    async def _evaluate_round(
+        candidate_idx: int, batch_ids: Sequence[str]
+    ) -> int:
+      async with semaphore:
+        sampling_result = await sampler.sample_and_score(
+            agents[candidate_idx],  # type: ignore[arg-type]  # Sampler is typed Agent.
+            example_set=example_set,
+            batch=list(batch_ids),
+            capture_full_eval_data=True,
+        )
+      return self._record_batch_results(
+          state=states[candidate_idx],
+          batch_ids=batch_ids,
+          sampling_result=sampling_result,
+      )
+
+    for round_idx, round_end in enumerate(round_sizes):
+      batch_ids = ordered_ids[prev_end:round_end]
+      prev_end = round_end
+
+      tasks = [
+          asyncio.create_task(_evaluate_round(idx, batch_ids))
+          for idx in active_indices
+      ]
+      try:
+        extra_counts = await asyncio.gather(*tasks)
+      finally:
+        for task in tasks:
+          task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+      max_extra = max(extra_counts, default=0)
+      if max_extra > 0 and not warned_extra_ids:
+        warned_extra_ids = True
+        logger.warning(
+            "Grid search: sampler returned up to %d example ID(s) outside the"
+            " requested batch; ignoring unrequested IDs. Ensure custom"
+            " samplers honor the `batch` argument for successive_halving"
+            " savings.",
+            max_extra,
+        )
+
+      if round_idx < len(keep_counts):
+        active_indices.sort(
+            key=lambda idx: (
+                not states[idx].case_scores,
+                -(
+                    math.fsum(states[idx].case_scores.values())
+                    / states[idx].num_examples_seen
+                ),
+                tiebreaks[idx],
+            )
+        )
+        active_indices = active_indices[: keep_counts[round_idx]]
+
+    return [
+        self._build_trial_result(
+            params=candidates[idx],
+            agent=agents[idx],
+            state=states[idx],
+        )
+        for idx in active_indices
+    ]
+
+  async def optimize(
+      self,
+      initial_agent: BaseAgent,
+      sampler: Sampler[UnstructuredSamplingResult],
+  ) -> OptimizerResult[GridSearchAgentWithScores]:
+    """Evaluates grid candidates with the configured scheduler."""
+    requested_set = self._config.example_set
+    example_set = requested_set
+    if requested_set == Sampler.TRAIN_SET:
+      example_ids = list(sampler.get_train_example_ids())
+      if not example_ids:
+        example_set = Sampler.VALIDATION_SET
+        example_ids = list(sampler.get_validation_example_ids())
+    else:
+      example_ids = list(sampler.get_validation_example_ids())
+      if not example_ids:
+        example_set = Sampler.TRAIN_SET
+        example_ids = list(sampler.get_train_example_ids())
+    example_ids = list(dict.fromkeys(example_ids))
+    if not example_ids:
+      logger.warning("Grid search: the sampler has no examples to score.")
+      return OptimizerResult(optimized_agents=[])
+    if example_set != requested_set:
+      logger.warning(
+          "Grid search: sampler has no %s examples; falling back to %d %s"
+          " examples.",
+          requested_set,
+          len(example_ids),
+          example_set,
+      )
+
+    candidates = _expand_param_grid(self._config.param_grid)
+    agents = [
+        clone_agent_with_params(initial_agent, params) for params in candidates
+    ]
+
+    use_halving = self._config.scheduler == "successive_halving"
+    if use_halving and (
+        len(candidates) < _HALVING_MIN_CANDIDATES
+        or len(example_ids) < _HALVING_MIN_EXAMPLES
+    ):
+      logger.warning(
+          "Grid search: successive_halving requires at least %d candidates and"
+          " %d examples (got %d candidates and %d examples); falling back to"
+          " exhaustive search.",
+          _HALVING_MIN_CANDIDATES,
+          _HALVING_MIN_EXAMPLES,
+          len(candidates),
+          len(example_ids),
+      )
+      use_halving = False
+    elif use_halving and len(candidates) > _HALVING_MAX_RECOMMENDED_CANDIDATES:
+      logger.warning(
+          "Grid search: successive_halving with %d candidates exceeds the"
+          " validated %d-candidate range and may suffer higher Pareto loss as"
+          " halving narrows down to a smaller share of finalists.",
+          len(candidates),
+          _HALVING_MAX_RECOMMENDED_CANDIDATES,
+      )
+
+    if use_halving:
+      trials = await self._evaluate_successive_halving(
+          candidates=candidates,
+          agents=agents,
+          example_set=example_set,
+          example_ids=example_ids,
+          sampler=sampler,
+      )
+    else:
+      trials = await self._evaluate_exhaustive(
+          candidates=candidates,
+          agents=agents,
+          example_set=example_set,
+          example_ids=example_ids,
+          sampler=sampler,
+      )
+    self._warn_about_missing_data(
+        trials,
+        num_examples=len(example_ids),
+        candidate_label="finalist candidates" if use_halving else "candidates",
+    )
     return self._build_pareto_result(trials)
 
   def _warn_about_missing_data(
-      self, trials: Sequence[_TrialResult], *, num_examples: int
+      self,
+      trials: Sequence[_TrialResult],
+      *,
+      num_examples: int,
+      candidate_label: str = "candidates",
   ) -> None:
     """Logs warnings for unscored examples, failed gates, or missing data."""
     unscored = [trial for trial in trials if not trial.num_cases_evaluated]
     if unscored:
       logger.warning(
-          "Grid search: %d of %d candidates produced no scored examples and"
+          "Grid search: %d of %d %s produced no scored examples and"
           " are excluded: %s",
           len(unscored),
           len(trials),
+          candidate_label,
           _describe(unscored),
       )
     scored = [trial for trial in trials if trial.num_cases_evaluated]
     if scored and not any(trial.is_feasible for trial in scored):
       logger.warning(
-          "Grid search: all %d scored candidates failed feasibility thresholds"
+          "Grid search: all %d scored %s failed feasibility thresholds"
           " (best quality=%.4f); returning an empty result.",
           len(scored),
+          candidate_label,
           max(trial.quality_score for trial in scored),
       )
     partial = [
@@ -734,27 +1026,30 @@ class GridSearchAgentOptimizer(
     ]
     if partial:
       logger.warning(
-          "Grid search: %d of %d candidates could not be scored on every"
+          "Grid search: %d of %d %s could not be scored on every"
           " example (unscored examples count as 0 quality): %s",
           len(partial),
           len(trials),
+          candidate_label,
           _describe(partial),
       )
     missing_tokens = [trial for trial in scored if _total_tokens(trial) is None]
     if missing_tokens:
       logger.warning(
-          "Grid search: %d of %d scored candidates reported no token usage"
+          "Grid search: %d of %d scored %s reported no token usage"
           " (ranked worst on tokens; fails max_total_tokens if set): %s",
           len(missing_tokens),
           len(scored),
+          candidate_label,
           _describe(missing_tokens),
       )
     missing_latency = [trial for trial in scored if trial.latency_sec is None]
     if missing_latency:
       logger.warning(
-          "Grid search: %d of %d scored candidates reported no latency"
+          "Grid search: %d of %d scored %s reported no latency"
           " (ranked worst on latency; fails max_latency_sec if set): %s",
           len(missing_latency),
           len(scored),
+          candidate_label,
           _describe(missing_latency),
       )

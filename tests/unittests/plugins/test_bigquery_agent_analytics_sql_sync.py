@@ -667,6 +667,29 @@ def test_turn_rollup_uses_deterministic_tiebreakers(
   )
 
 
+def test_turn_rollup_pairs_agent_transfer_with_empty_function_response(
+    bodies: dict[str, str],
+) -> None:
+  """TurnRollup pairs AGENT_TRANSFER and reuses TraceEvents.event_time."""
+  ctes = _ctes_by_name(bodies[_CTE_FILE])
+  trace_events_sql = _squash(ctes["TraceEvents"])
+  turn_rollup_sql = _squash(ctes["TurnRollup"])
+
+  assert (
+      "FORMAT_TIMESTAMP('%Y-%m-%dT%H:%M:%E6SZ', timestamp) AS event_time"
+      in trace_events_sql
+  )
+  assert trace_events_sql.count("FORMAT_TIMESTAMP(") == 1
+  assert "'event_time', event_time" in turn_rollup_sql
+  assert "FORMAT_TIMESTAMP(" not in turn_rollup_sql
+  assert "ARRAY_CONCAT_AGG(" in turn_rollup_sql
+  assert (
+      "'function_response', JSON_OBJECT('name', 'transfer_to_agent',"
+      " 'response', JSON_OBJECT())"
+      in turn_rollup_sql
+  )
+
+
 def test_agent_latest_and_session_rollup_use_deterministic_tiebreakers(
     bodies: dict[str, str],
 ) -> None:

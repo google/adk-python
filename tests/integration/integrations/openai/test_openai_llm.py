@@ -42,7 +42,9 @@ Live-verified backend quirks that shape the cases (as of 2026-09):
   - The ``stop`` parameter is rejected by every model in this matrix: Grok on
     Vertex (400 'does not support parameter stop'), the reasoning models on Chat
     Completions (400 'stop is not supported'), and the Responses API (no ``stop``
-    parameter at all). So ``test_stop_sequences`` asserts a clean 400 everywhere.
+    parameter at all). So ``test_stop_sequences`` asserts a clean 400 on Chat
+    Completions; ``OpenAIResponsesLlm`` drops ``stop_sequences`` with a warning,
+    so there it asserts a successful, untruncated response.
   - Reasoning models keep the usage invariant total == prompt + completion
     (reasoning tokens are inside the completion/output count). Grok counts
     hidden reasoning tokens only in the total, so total >= there.
@@ -223,7 +225,8 @@ def _discover_cases() -> list[_Case]:
               base_url=os.environ.get("OPENAI_BASE_URL"),
               key=openai_key,
               supports_tools=True,
-              # The Responses API has no ``stop`` parameter for any model.
+              # The Responses API has no ``stop`` parameter for any model;
+              # OpenAIResponsesLlm drops stop_sequences with a warning.
               supports_stop=False,
               usage_exact=True,
           )
@@ -685,14 +688,15 @@ async def test_tool_choice_none(llm, case):
 
 @pytest.mark.asyncio
 @_NEUTRAL_BACKEND
-async def test_stop_sequences(llm, case):
-  """stop_sequences map to the ``stop`` param.
+async def test_stop_sequences(llm, case, caplog):
+  """stop_sequences map to the ``stop`` param on Chat Completions.
 
-  Every model in the default matrix rejects ``stop`` (Grok-on-Vertex, the
-  reasoning models on Chat Completions, and the Responses API which has no
-  ``stop`` parameter), so a clean 400 is the expected result. A case with
-  ``supports_stop=True`` (a non-reasoning ``OPENAI_MODELS`` override on Chat
-  Completions) asserts the output is truncated instead.
+  Every Chat Completions model in the default matrix rejects ``stop``
+  (Grok-on-Vertex and the reasoning models), so a clean 400 is the expected
+  result. A case with ``supports_stop=True`` (a non-reasoning ``OPENAI_MODELS``
+  override on Chat Completions) asserts the output is truncated instead. The
+  Responses API has no ``stop`` parameter, so ``OpenAIResponsesLlm`` drops
+  ``stop_sequences`` with a warning and the response is not truncated.
   """
   request = LlmRequest(
       model=case.model,
@@ -704,6 +708,12 @@ async def test_stop_sequences(llm, case):
       ],
       config=types.GenerateContentConfig(stop_sequences=["BANANA"]),
   )
+  if case.llm_class is OpenAIResponsesLlm:
+    with caplog.at_level("WARNING"):
+      responses = [r async for r in llm.generate_content_async(request)]
+    assert "Ignoring stop_sequences" in caplog.text
+    assert "BANANA" in _answer_text(responses[-1])
+    return
   if not case.supports_stop:
     with pytest.raises(openai.BadRequestError):
       _ = [r async for r in llm.generate_content_async(request)]

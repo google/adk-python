@@ -14,6 +14,8 @@
 
 from __future__ import annotations
 
+from contextlib import aclosing
+from dataclasses import dataclass
 from importlib import metadata
 from typing import Any
 from typing import AsyncGenerator
@@ -103,9 +105,6 @@ async def test_async_generators_wrapped_in_aclosing(
   Necessary because instrumentation utilizes contextvars, which run into
   "ContextVar was created in a different Context" errors when a given
   coroutine gets indeterminately suspended.
-
-  Kept as a single non-parametrized test because the underlying
-  ``gc.get_referrers`` walk is expensive (~5 seconds per scenario).
   """
   install_telemetry(
       monkeypatch,
@@ -116,6 +115,88 @@ async def test_async_generators_wrapped_in_aclosing(
 
   with aclosing_wrapping_assertions():
     await run_agent_scenario(build_test_runner(mock_test_model()))
+
+
+@pytest.mark.asyncio
+async def test_aclosing_assertion_rejects_unwrapped_generator() -> None:
+  """Iterating an async generator outside aclosing raises AssertionError."""
+
+  async def _gen() -> AsyncGenerator[int, None]:
+    yield 1
+
+  gen = _gen()
+  try:
+    with aclosing_wrapping_assertions():
+      with pytest.raises(AssertionError, match="not wrapped in aclosing"):
+        await anext(gen)
+  finally:
+    await gen.aclose()
+
+
+@pytest.mark.asyncio
+async def test_aclosing_assertion_rejects_unentered_aclosing() -> None:
+  """An aclosing created but never entered does not count as wrapping."""
+
+  async def _gen() -> AsyncGenerator[int, None]:
+    yield 1
+
+  gen = _gen()
+  _ = aclosing(gen)
+  try:
+    with aclosing_wrapping_assertions():
+      with pytest.raises(AssertionError, match="not wrapped in aclosing"):
+        await anext(gen)
+  finally:
+    await gen.aclose()
+
+
+@pytest.mark.asyncio
+async def test_aclosing_assertion_ignores_non_weakrefable_resource() -> None:
+  """Non-weakrefable non-generator resources work inside aclosing."""
+
+  class _SlottedCloser:
+    __slots__ = ("closed",)
+
+    def __init__(self) -> None:
+      self.closed = False
+
+    async def aclose(self) -> None:
+      self.closed = True
+
+  resource = _SlottedCloser()
+  with aclosing_wrapping_assertions():
+    async with aclosing(resource) as entered:
+      assert entered is resource
+  assert resource.closed
+
+
+@pytest.mark.asyncio
+async def test_aclosing_assertion_ignores_unhashable_resource() -> None:
+  """Unhashable non-generator resources work inside aclosing."""
+
+  @dataclass
+  class _UnhashableCloser:
+    closed: bool = False
+
+    async def aclose(self) -> None:
+      self.closed = True
+
+  resource = _UnhashableCloser()
+  with aclosing_wrapping_assertions():
+    async with aclosing(resource) as entered:
+      assert entered is resource
+  assert resource.closed
+
+
+@pytest.mark.asyncio
+async def test_aclosing_assertion_restores_hooks_after_exit() -> None:
+  """Exiting the assertion context restores the original aclosing methods."""
+  orig_aenter = aclosing.__aenter__
+  orig_aexit = aclosing.__aexit__
+  with aclosing_wrapping_assertions():
+    pass
+  assert aclosing.__aenter__ is orig_aenter
+  assert aclosing.__aexit__ is orig_aexit
 
 
 @pytest.mark.asyncio

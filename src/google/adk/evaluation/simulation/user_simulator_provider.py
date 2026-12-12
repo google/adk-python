@@ -19,7 +19,7 @@ from typing import Protocol
 
 from ..conversation_scenarios import ConversationScenario
 from ..eval_case import EvalCase
-from ._llm_audio_user_simulator import _LlmAudioUserSimulator
+from ._llm_audio_user_simulator import LlmAudioUserSimulator as _LlmAudioUserSimulator
 from ._llm_audio_user_simulator import LlmAudioUserSimulatorConfig
 from .llm_backed_user_simulator import LlmBackedUserSimulator
 from .llm_backed_user_simulator import LlmBackedUserSimulatorConfig

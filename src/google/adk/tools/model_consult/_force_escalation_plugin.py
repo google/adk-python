@@ -41,9 +41,9 @@ from google.genai import types
 from typing_extensions import override
 
 from ...plugins.base_plugin import BasePlugin
-from ._model_consult_tool import _SESSION_USES_STATE_KEY_TEMPLATE
 from ._model_consult_tool import DEFAULT_TOOL_NAME
 from ._model_consult_tool import ModelConsultTool
+from ._model_consult_tool import SESSION_USES_STATE_KEY_TEMPLATE
 
 if TYPE_CHECKING:
   from ...agents.callback_context import CallbackContext
@@ -252,7 +252,7 @@ class ForceEscalationPlugin(BasePlugin):
     return state
 
   def _session_uses(self, context: CallbackContext) -> int:
-    key = _SESSION_USES_STATE_KEY_TEMPLATE.format(name=self.tool_name)
+    key = SESSION_USES_STATE_KEY_TEMPLATE.format(name=self.tool_name)
     try:
       return max(int(context.state.get(key, 0) or 0), 0)
     except Exception:  # pylint: disable=broad-exception-caught

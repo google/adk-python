@@ -30,6 +30,7 @@ from a2a.types import TaskStatusUpdateEvent
 from google.adk.a2a import _compat
 from google.adk.a2a.agent.interceptors.new_integration_extension import _NEW_A2A_ADK_INTEGRATION_EXTENSION
 from google.adk.a2a.converters.request_converter import AgentRunRequest
+from google.adk.a2a.executor import interceptors
 from google.adk.a2a.executor.a2a_agent_executor import A2aAgentExecutor
 from google.adk.a2a.executor.a2a_agent_executor import A2aAgentExecutorConfig
 from google.adk.a2a.executor.config import ExecuteInterceptor
@@ -38,6 +39,7 @@ from google.adk.agents.context import Context
 from google.adk.agents.llm_agent import LlmAgent
 from google.adk.agents.parallel_agent import ParallelAgent
 from google.adk.agents.sequential_agent import SequentialAgent
+from google.adk.artifacts import InMemoryArtifactService
 from google.adk.events.event import Event
 from google.adk.models.base_llm import BaseLlm
 from google.adk.models.llm_response import LlmResponse
@@ -1792,6 +1794,7 @@ async def _execute(
     agent: BaseAgent | None = None,
     node: Workflow | None = None,
     config: A2aAgentExecutorConfig | None = None,
+    artifact_service: InMemoryArtifactService | None = None,
 ) -> list[A2AEvent]:
   """Runs the agent or node through A2aAgentExecutor and returns events."""
   runner = Runner(
@@ -1799,6 +1802,7 @@ async def _execute(
       agent=agent,
       node=node,
       session_service=InMemorySessionService(),
+      artifact_service=artifact_service,
   )
   executor = A2aAgentExecutor(
       runner=runner, config=config, force_new_version=force_new_version
@@ -2259,3 +2263,44 @@ async def test_abort_event_after_failure_keeps_cancel_message() -> None:
   final_event = events[-1]
   assert final_event.status.state == _compat.TS_CANCELED
   assert _status_text(final_event) == "Invocation was aborted by client."
+
+
+@_EXECUTOR_VERSIONS
+async def test_artifact_saved_by_agent_callback_is_published(
+    force_new_version: bool,
+) -> None:
+  """An artifact saved by an agent callback reaches the A2A task.
+
+  Setup: the agent answers, then its after_agent_callback saves an artifact
+    and returns no content, so the runner yields an event whose only payload
+    is the artifact_delta.
+  Assert: include_artifacts_in_a2a_event_interceptor publishes the artifact,
+    and the answer is still published as the task's result.
+  """
+
+  async def _save_report(callback_context: Context) -> None:
+    await callback_context.save_artifact(
+        "report.txt", Part(text="quarterly numbers")
+    )
+
+  root = _agent(
+      "root",
+      _text_response("Report is ready."),
+      after_agent_callback=_save_report,
+  )
+  config = A2aAgentExecutorConfig(
+      execute_interceptors=[
+          interceptors.include_artifacts_in_a2a_event_interceptor
+      ]
+  )
+
+  events = await _execute(
+      force_new_version=force_new_version,
+      agent=root,
+      config=config,
+      artifact_service=InMemoryArtifactService(),
+  )
+
+  assert events[-1].status.state == _compat.TS_COMPLETED
+  assert "quarterly numbers" in _artifact_texts(events)
+  assert "Report is ready." in _artifact_texts(events)

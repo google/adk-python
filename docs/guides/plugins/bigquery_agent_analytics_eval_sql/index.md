@@ -140,6 +140,19 @@ its instruction, description, sub-agents, and function declarations. Its
 that turn, numbered 0 as single-turn metrics expect, while the `turn_index`
 column keeps its place in the session.
 
+An agent transfer appears in `events` as a `transfer_to_agent` `function_call`
+from the agent that hands off, followed by a `transfer_to_agent`
+`function_response` whose `response` is empty, so that every
+`transfer_to_agent` call in the trace has a matching response. A resumed HITL
+call is unpaired only within its own turn and receives its `function_response`
+in the next turn of an `eval_session` row, whereas unresumed HITL calls and
+incomplete `TOOL_STARTING` calls remain unpaired even at session scope. Traces
+from earlier versions of these queries hold the `transfer_to_agent` call alone.
+A parser that skips transfers by ignoring `function_call` parts named
+`transfer_to_agent` must also ignore `function_response` parts with that name,
+or the empty response surfaces as an unmatched tool response or unexpected tool
+output.
+
 ### When a row is ready to judge
 
 A turn is ready when it has user text, has finished with an

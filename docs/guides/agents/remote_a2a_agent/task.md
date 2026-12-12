@@ -185,7 +185,7 @@ behavior:
 | **History Scope** | Full session conversation history | Scoped to triggering `FunctionCall.id` |
 | **Completion Mechanism** | Turn stream completion (`TS_COMPLETED`) | Explicit `finish_task` tool response |
 | **Control Flow** | Control remains with remote agent until next transfer | Automatically returns control to coordinator upon task completion |
-| **Output Delivery** | Streams raw text and event parts | Unwraps `finish_task` arguments into `event.output` |
+| **Output Delivery** | Streams raw text and event parts | Unwraps `finish_task` arguments into `event.output`. Without the `finish_task` call, a successful response's non-thought text from a message or `completed` status update: as is for a `str` `output_schema`, as `{"result": text}` when unset. A `"Task failed."` response without the call completes with `{}`, which fails output validation unless `output_schema` is unset or accepts `{}` |
 
 > **Note on Mode Resolution**: For `LlmAgent`, `mode=None` automatically
 > resolves to `"chat"` when used as a sub-agent (making it a transfer target) or

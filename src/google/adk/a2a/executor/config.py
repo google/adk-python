@@ -22,8 +22,12 @@ from a2a.server.agent_execution.context import RequestContext
 from a2a.server.events import Event as A2AEvent
 from a2a.types import TaskStatusUpdateEvent
 from pydantic import BaseModel
+from pydantic import ConfigDict
+from pydantic import model_validator
+from typing_extensions import Self
 
 from ...events.event import Event
+from ..converters._file_uri_policy import FileUriPolicy
 from ..converters.event_converter import AdkEventToA2AEventsConverter
 from ..converters.event_converter import convert_event_to_a2a_events as legacy_convert_event_to_a2a_events
 from ..converters.from_adk_event import AdkEventToA2AEventsConverter as AdkEventToA2AEventsConverterImpl
@@ -32,6 +36,7 @@ from ..converters.part_converter import A2APartToGenAIPartConverter
 from ..converters.part_converter import convert_a2a_part_to_genai_part
 from ..converters.part_converter import convert_genai_part_to_a2a_part
 from ..converters.part_converter import GenAIPartToA2APartConverter
+from ..converters.part_converter import make_a2a_part_converter
 from ..converters.request_converter import A2ARequestToAgentRunRequestConverter
 from ..converters.request_converter import convert_a2a_request_to_agent_run_request
 from .executor_context import ExecutorContext
@@ -82,9 +87,17 @@ class ExecuteInterceptor:
 class A2aAgentExecutorConfig(BaseModel):
   """Configuration for the A2aAgentExecutor."""
 
+  model_config = ConfigDict(arbitrary_types_allowed=True)
+
   a2a_part_converter: A2APartToGenAIPartConverter = (
       convert_a2a_part_to_genai_part
   )
+  file_uri_policy: FileUriPolicy | None = None
+  """Controls which inbound A2A file URIs may reach the model.
+
+  When unset, ``DEFAULT_POLICY`` applies and replaces file URIs with a text
+  placeholder. Mutually exclusive with a custom ``a2a_part_converter``.
+  """
   gen_ai_part_converter: GenAIPartToA2APartConverter = (
       convert_genai_part_to_a2a_part
   )
@@ -102,3 +115,20 @@ class A2aAgentExecutorConfig(BaseModel):
   """Set up the imlp event converter implementation to be used by the new agent executor implementation."""
 
   execute_interceptors: list[ExecuteInterceptor] | None = None
+
+  @model_validator(mode='after')
+  def _validate_file_uri_policy(self) -> Self:
+    if (
+        self.file_uri_policy is not None
+        and self.a2a_part_converter is not convert_a2a_part_to_genai_part
+    ):
+      raise ValueError(
+          'Set file_uri_policy or a2a_part_converter, not both; a custom'
+          ' converter can delegate to make_a2a_part_converter(policy).'
+      )
+    return self
+
+  def _effective_a2a_part_converter(self) -> A2APartToGenAIPartConverter:
+    if self.file_uri_policy is not None:
+      return make_a2a_part_converter(self.file_uri_policy)
+    return self.a2a_part_converter

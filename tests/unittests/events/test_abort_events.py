@@ -14,8 +14,8 @@
 
 from typing import Any
 
-from google.adk.events._abort_events import _build_abort_events
-from google.adk.events._abort_events import _is_abort_event
+from google.adk.events._abort_events import build_abort_events
+from google.adk.events._abort_events import is_abort_event
 from google.adk.events.event import Event
 from google.adk.events.event_actions import EventActions
 from google.genai import types
@@ -67,7 +67,7 @@ def _fr_event(call_id: str, invocation_id: str = _INVOCATION_ID) -> Event:
 
 
 def _build(events: list[Event], branch: str | None = None) -> list[Event]:
-  return _build_abort_events(
+  return build_abort_events(
       events,
       invocation_id=_INVOCATION_ID,
       root_agent_name="root_agent",
@@ -162,13 +162,13 @@ def test_built_events_are_recognized_as_abort_events():
   """Both kinds of built events carry the abort marker."""
   built = _build([]) + _build([_fc_event("agent", "call_1")])
 
-  assert all(_is_abort_event(e) for e in built)
+  assert all(is_abort_event(e) for e in built)
 
 
 def test_other_error_events_are_not_abort_events():
   """Events with a different error code, or none, are not abort events."""
-  assert not _is_abort_event(_fc_event("agent", "call_1"))
-  assert not _is_abort_event(
+  assert not is_abort_event(_fc_event("agent", "call_1"))
+  assert not is_abort_event(
       Event(author="agent", error_code="SAFETY", error_message="blocked")
   )
 

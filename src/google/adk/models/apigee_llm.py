@@ -1348,15 +1348,15 @@ class ChatCompletionsResponseHandler:
     return names
 
   def _has_malformed_arguments(self, index: int) -> bool:
-    """Whether the streamed arguments yield no object, merged per delta too."""
+    """Whether streamed arguments fail to parse or merge into a JSON object."""
     arguments = ''.join(self._tool_call_deltas.get(index, []))
     if not arguments:
       return False
     try:
       return not isinstance(_json_utils.safe_json_loads(arguments), dict)
     except ValueError:
-      merged_args, _ = self._merge_tool_call_deltas(index)
-      return not merged_args
+      merged_args, all_deltas_merged = self._merge_tool_call_deltas(index)
+      return not all_deltas_merged or not merged_args
 
   def _merge_tool_call_deltas(self, index: int) -> tuple[dict[str, Any], bool]:
     """Merges per-delta JSON objects; the flag is False if any delta is bad."""
@@ -1525,8 +1525,8 @@ class ChatCompletionsResponseHandler:
             )
           except ValueError:
             # Fallback: try parsing individual deltas and merging them
-            merged_args, _ = self._merge_tool_call_deltas(index)
-            if not merged_args:
+            merged_args, all_deltas_merged = self._merge_tool_call_deltas(index)
+            if not all_deltas_merged or not merged_args:
               raise
             part.function_call.args = merged_args
       parts.append(part)

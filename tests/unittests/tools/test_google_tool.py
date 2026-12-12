@@ -12,19 +12,26 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-
+import asyncio
+import threading
+import time
 from unittest.mock import Mock
 from unittest.mock import patch
 
+from google.adk.agents.run_config import RunConfig
+from google.adk.agents.run_config import ToolThreadPoolConfig
 from google.adk.integrations.bigquery.bigquery_credentials import BigQueryCredentialsConfig
 from google.adk.integrations.bigquery.config import BigQueryToolConfig
 from google.adk.tools._google_credentials import GoogleCredentialsManager
 from google.adk.tools.google_tool import GoogleTool
 from google.adk.tools.spanner.settings import SpannerToolSettings
 from google.adk.tools.tool_context import ToolContext
+from google.adk.utils._sync_runner import wrap_async
 # Mock the Google OAuth and API dependencies
 from google.oauth2.credentials import Credentials
 import pytest
+
+from .. import testing_utils
 
 
 class TestGoogleTool:
@@ -315,3 +322,71 @@ class TestGoogleTool:
     """Tests that self._tool_settings is correctly initialized with SpannerToolSettings by comparing its final state to an expected configuration object."""
     tool = GoogleTool(func=None, tool_settings=input_settings)
     assert tool._tool_settings.__dict__ == expected_settings.__dict__  # pylint: disable=protected-access
+
+
+async def _tool_context(run_config: RunConfig) -> ToolContext:
+  invocation_context = await testing_utils.create_invocation_context(
+      agent=testing_utils.create_test_agent(), run_config=run_config
+  )
+  return ToolContext(invocation_context=invocation_context)
+
+
+@pytest.mark.asyncio
+async def test_wrapped_sync_function_runs_on_tool_pool_by_default() -> None:
+  """A wrapped sync function runs on the default tool pool without a config."""
+  thread_names: list[str] = []
+
+  def sync_func(value: int) -> int:
+    thread_names.append(threading.current_thread().name)
+    return value
+
+  tool = GoogleTool(func=wrap_async(sync_func))
+  tool_context = await _tool_context(RunConfig())
+
+  assert await tool.run_async(args={"value": 7}, tool_context=tool_context) == 7
+  assert thread_names[0].startswith("adk_tool_executor")
+
+
+@pytest.mark.asyncio
+async def test_wrapped_sync_function_honors_tool_thread_pool_max_workers() -> (
+    None
+):
+  """A wrapped sync function runs on the configured pool within max_workers."""
+  lock = threading.Lock()
+  active = 0
+  max_active = 0
+  thread_names: list[str] = []
+
+  def slow_func(value: int) -> int:
+    nonlocal active, max_active
+    with lock:
+      active += 1
+      max_active = max(max_active, active)
+      thread_names.append(threading.current_thread().name)
+    time.sleep(0.05)
+    with lock:
+      active -= 1
+    return value
+
+  tool = GoogleTool(func=wrap_async(slow_func))
+  tool_context = await _tool_context(
+      RunConfig(tool_thread_pool_config=ToolThreadPoolConfig(max_workers=1))
+  )
+
+  results = await asyncio.gather(*(
+      tool.run_async(args={"value": i}, tool_context=tool_context)
+      for i in range(3)
+  ))
+
+  assert results == [0, 1, 2]
+  assert max_active == 1
+  assert all(name.startswith("adk_tool_executor") for name in thread_names)
+
+
+@pytest.mark.asyncio
+async def test_wrapped_mock_function_runs() -> None:
+  """A toolset function patched with mock.patch must still load and run."""
+  tool = GoogleTool(func=wrap_async(Mock(return_value=5)))
+  tool_context = await _tool_context(RunConfig())
+
+  assert await tool.run_async(args={}, tool_context=tool_context) == 5

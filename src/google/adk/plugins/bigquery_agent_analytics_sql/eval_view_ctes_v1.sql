@@ -496,7 +496,9 @@ WITH
       usage_completion,
       total_ms,
       -- Orders the events that share a timestamp: the user message, a call, a
-      -- transfer, a response, and then the rest.
+      -- response, a transfer, and then the rest.  A transfer adds its call
+      -- and its paired response together, so it must not sort between another
+      -- tool's call and its response.
       CASE
         WHEN event_type = 'USER_MESSAGE_RECEIVED' THEN 1
         WHEN
@@ -507,7 +509,6 @@ WITH
             'HITL_INPUT_REQUEST'
           )
           THEN 2
-        WHEN event_type = 'AGENT_TRANSFER' THEN 3
         WHEN
           event_type IN (
             'TOOL_COMPLETED',
@@ -516,7 +517,8 @@ WITH
             'HITL_CONFIRMATION_REQUEST_COMPLETED',
             'HITL_INPUT_REQUEST_COMPLETED'
           )
-          THEN 4
+          THEN 3
+        WHEN event_type = 'AGENT_TRANSFER' THEN 4
         ELSE 5
       END AS event_seq,
       CASE event_type
@@ -525,6 +527,7 @@ WITH
           THEN COALESCE(JSON_VALUE(content, '$.from_agent'), author)
         ELSE author
       END AS event_author,
+      FORMAT_TIMESTAMP('%Y-%m-%dT%H:%M:%E6SZ', timestamp) AS event_time,
       CASE
         WHEN event_type = 'USER_MESSAGE_RECEIVED' AND message_text IS NOT NULL
           THEN JSON_OBJECT(
@@ -715,18 +718,43 @@ WITH
       ) AS has_user_message,
       COALESCE(LOGICAL_OR(is_function_response), FALSE)
         AS has_function_response,
-      ARRAY_AGG(
-        IF(
-          event_content IS NULL,
-          NULL,
-          JSON_OBJECT(
-            'author', event_author,
-            'content', event_content,
-            'event_time',
-            FORMAT_TIMESTAMP('%Y-%m-%dT%H:%M:%E6SZ', timestamp)
-          )
-        )
-        IGNORE NULLS
+      -- Emits a paired empty transfer_to_agent function_response after each
+      -- AGENT_TRANSFER function_call so transfers stay matched even when the
+      -- framework tool rows are filtered out or absent.
+      ARRAY_CONCAT_AGG(
+        CASE
+          WHEN event_content IS NULL THEN NULL
+          WHEN event_type = 'AGENT_TRANSFER'
+            THEN ARRAY<JSON>[
+              JSON_OBJECT(
+                'author', event_author,
+                'content', event_content,
+                'event_time', event_time
+              ),
+              JSON_OBJECT(
+                'author', event_author,
+                'content', JSON_OBJECT(
+                  'role', 'user',
+                  'parts', JSON_ARRAY(
+                    JSON_OBJECT(
+                      'function_response', JSON_OBJECT(
+                        'name', 'transfer_to_agent',
+                        'response', JSON_OBJECT()
+                      )
+                    )
+                  )
+                ),
+                'event_time', event_time
+              )
+            ]
+          ELSE ARRAY<JSON>[
+            JSON_OBJECT(
+              'author', event_author,
+              'content', event_content,
+              'event_time', event_time
+            )
+          ]
+        END
         ORDER BY timestamp, event_seq, event_id
       ) AS events
     FROM

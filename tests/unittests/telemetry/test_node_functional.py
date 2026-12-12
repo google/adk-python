@@ -67,9 +67,6 @@ async def test_async_generators_wrapped_in_aclosing(
   Necessary because instrumentation utilizes contextvars, which run into
   "ContextVar was created in a different Context" errors when a given
   coroutine gets indeterminately suspended.
-
-  Kept as a single non-parametrized test because the underlying
-  ``gc.get_referrers`` walk is expensive (~5 seconds per scenario).
   """
   install_telemetry(
       monkeypatch,
