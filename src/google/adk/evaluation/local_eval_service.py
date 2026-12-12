@@ -233,6 +233,7 @@ class LocalEvalService(BaseEvalService):
       memory_service: BaseMemoryService | None = None,
       *,
       app: App | None = None,
+      reset_func: Callable[[], object] | None = None,
   ):
     """Initializes a LocalEvalService.
 
@@ -241,9 +242,14 @@ class LocalEvalService(BaseEvalService):
         executed through a Runner built from the App, so `app.plugins`,
         `app.context_cache_config`, and `app.resumability_config` are honored
         during inference. When None, the legacy bare-agent path is used.
+      reset_func: Optional function that resets the agent's in-memory state,
+        such as the `reset_data()` an agent module can define. It is called
+        before each run of each eval case. Eval cases share that state, so
+        when it is provided, inference runs one eval case at a time.
     """
     self._root_agent = root_agent
     self._app = app
+    self._reset_func = reset_func
     self._eval_sets_manager = eval_sets_manager
     metric_evaluator_registry = (
         metric_evaluator_registry or DEFAULT_METRIC_EVALUATOR_REGISTRY
@@ -292,9 +298,17 @@ class LocalEvalService(BaseEvalService):
           if eval_case.eval_id in inference_request.eval_case_ids
       ]
 
-    semaphore = _parallelism_semaphore(
-        inference_request.inference_config.parallelism
-    )
+    parallelism = inference_request.inference_config.parallelism
+    if self._reset_func is not None and parallelism > 1:
+      # The reset function resets state that all eval cases share, so an eval
+      # case that starts would reset the state of the ones still running.
+      logger.info(
+          "The agent has a reset function, so eval cases run one at a time"
+          " during inference instead of %d at a time.",
+          parallelism,
+      )
+      parallelism = 1
+    semaphore = _parallelism_semaphore(parallelism)
 
     async def run_inference(
         eval_case: EvalCase, repetition_index: int
@@ -749,6 +763,7 @@ class LocalEvalService(BaseEvalService):
           inferences = await EvaluationGenerator._generate_inferences_from_root_agent_live(
               root_agent=root_agent,
               user_simulator=self._user_simulator_provider.provide(eval_case),
+              reset_func=self._reset_func,
               initial_session=initial_session,
               session_id=generated_session_id,
               session_service=self._session_service,
@@ -764,6 +779,7 @@ class LocalEvalService(BaseEvalService):
                   user_simulator=self._user_simulator_provider.provide(
                       eval_case
                   ),
+                  reset_func=self._reset_func,
                   initial_session=initial_session,
                   session_id=generated_session_id,
                   session_service=self._session_service,
