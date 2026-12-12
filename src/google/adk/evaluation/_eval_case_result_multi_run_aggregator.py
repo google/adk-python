@@ -27,6 +27,7 @@ from collections.abc import Sequence
 import dataclasses
 import statistics
 
+from ._efficiency_evaluators import DEFAULT_EFFICIENCY_METRICS
 from ._multi_run_aggregation_methods import AggregationMethod
 from ._multi_run_aggregation_methods import DEFAULT_AGGREGATION_METHOD
 from ._multi_run_aggregation_methods import get_built_in_aggregation_methods
@@ -536,6 +537,10 @@ def _judge_metric(
       # evaluator did, so a metric where lower is better keeps that. More
       # passing runs are always better, so a rule that counts them does not.
       higher_is_better = _higher_is_better(runs, metric_name, threshold)
+    elif informational and metric_name in DEFAULT_EFFICIENCY_METRICS:
+      # Lower is better for the efficiency metrics, but they are informational
+      # and have no threshold to read that direction from.
+      higher_is_better = False
     value = _compute(method, run_results, higher_is_better=higher_is_better)
     status = (
         EvalStatus.INFORMATIONAL

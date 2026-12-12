@@ -16,13 +16,16 @@
 
 from __future__ import annotations
 
+import math
 from typing import Any
 
 from pydantic import BaseModel
 from pydantic import Field
 from pydantic import field_validator
 
+from ..platform import _random as platform_random
 from ._errors import WorkflowConfigurationError
+from ._errors import WorkflowInvariantError
 
 
 class RetryConfig(BaseModel):
@@ -77,3 +80,79 @@ class RetryConfig(BaseModel):
             f' exception classes, got {type(item).__name__}: {item!r}'
         )
     return normalized
+
+  def should_retry(self, exception: BaseException, attempt_count: int) -> bool:
+    """Checks if a failed attempt should be retried under this policy.
+
+    Non-``Exception`` ``BaseException`` instances (such as
+    ``asyncio.CancelledError``), ``WorkflowConfigurationError``, and
+    ``WorkflowInvariantError`` are never retried regardless of ``exceptions``.
+
+    Args:
+      exception: Exception raised by the attempt.
+      attempt_count: 1-based index of the attempt that just failed.
+
+    Returns:
+      True if another attempt should be scheduled, False otherwise.
+    """
+    # Non-Exception BaseExceptions (e.g. CancelledError) and deterministic
+    # errors are never retried.
+    if not isinstance(exception, Exception) or isinstance(
+        exception, (WorkflowConfigurationError, WorkflowInvariantError)
+    ):
+      return False
+
+    attempt_count = max(1, attempt_count)
+    max_attempts = self.max_attempts if self.max_attempts is not None else 5
+    if attempt_count >= max_attempts:
+      return False
+
+    if self.exceptions is not None:
+      # Match against every class the exception inherits from, so a configured
+      # exception also covers its subclasses. object is excluded so that naming
+      # it does not silently mean "retry everything".
+      ex_names = {
+          cls.__name__ for cls in type(exception).__mro__ if cls is not object
+      }
+      if ex_names.isdisjoint(self.exceptions):
+        return False
+
+    return True
+
+  def get_retry_delay(self, attempt_count: int) -> float:
+    """Calculates the delay in seconds before the next retry attempt.
+
+    Args:
+      attempt_count: 1-based index of the attempt that just failed.
+
+    Returns:
+      Non-negative delay in seconds, capped at ``max_delay``.
+    """
+    initial_delay = (
+        self.initial_delay if self.initial_delay is not None else 1.0
+    )
+    max_delay = self.max_delay if self.max_delay is not None else 60.0
+    backoff_factor = (
+        self.backoff_factor if self.backoff_factor is not None else 2.0
+    )
+    jitter = self.jitter if self.jitter is not None else 1.0
+
+    if initial_delay <= 0.0 or max_delay <= 0.0:
+      return 0.0
+
+    attempt_for_calc = max(1, attempt_count) - 1
+    try:
+      delay = initial_delay * (backoff_factor**attempt_for_calc)
+    except OverflowError:
+      delay = math.inf
+
+    if jitter > 0.0:
+      # Cap the delay before jittering, so that even the widest positive
+      # offset lands on max_delay rather than bunching retries at the cap.
+      delay = min(delay, max_delay / (1.0 + jitter))
+      random_offset = platform_random.get_random().uniform(
+          -jitter * delay, jitter * delay
+      )
+      delay = max(0.0, delay + random_offset)
+
+    return max(0.0, min(delay, max_delay))

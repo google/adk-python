@@ -41,6 +41,7 @@ from google.adk.tools.set_model_response_tool import SetModelResponseTool
 from google.adk.tools.tool_confirmation import ToolConfirmation
 from google.adk.tools.tool_context import ToolContext
 from google.adk.utils._sync_runner import _SYNC_CALLABLE_RUNNER
+from google.adk.utils._sync_runner import wrap_async
 from google.adk.workflow import node
 from google.adk.workflow import START
 from google.adk.workflow._function_node import FunctionNode
@@ -378,6 +379,76 @@ class TestCallToolInThreadPool:
     )
 
     assert result == 'nested result'
+
+  @pytest.mark.asyncio
+  async def test_wrap_async_tool_runs_on_caller_loop_pool(self):
+    """A wrap_async tool's sync body runs on the caller loop's own pool.
+
+    The slow path would run it on a throwaway loop, whose pool registry never
+    hits the cache, so every call would allocate its own executor.
+    """
+    tool_thread = None
+
+    def sync_func() -> str:
+      nonlocal tool_thread
+      tool_thread = threading.current_thread()
+      return 'wrapped result'
+
+    tool = FunctionTool(wrap_async(sync_func))
+    agent = Agent(
+        name='test_agent',
+        model=testing_utils.MockModel.create(responses=[]),
+        tools=[tool],
+    )
+    invocation_context = await testing_utils.create_invocation_context(
+        agent=agent, user_content=''
+    )
+    tool_context = ToolContext(
+        invocation_context=invocation_context,
+        function_call_id='test_id',
+    )
+    caller_pool = _get_tool_thread_pool()
+
+    result = await _call_tool_in_thread_pool(tool, {}, tool_context)
+
+    assert result == 'wrapped result'
+    assert tool_thread in caller_pool._threads
+
+  @pytest.mark.asyncio
+  async def test_nested_wrap_async_tool_runs_inline_on_worker_thread(self):
+    """A nested wrap_async call must run inline, not on a pool of its own loop."""
+    threads: dict[str, Any] = {}
+
+    def inner_func() -> str:
+      threads['inner'] = threading.current_thread()
+      return 'nested result'
+
+    inner_tool = FunctionTool(wrap_async(inner_func))
+    agent = Agent(
+        name='test_agent',
+        model=testing_utils.MockModel.create(responses=[]),
+        tools=[inner_tool],
+    )
+    invocation_context = await testing_utils.create_invocation_context(
+        agent=agent, user_content=''
+    )
+    tool_context = ToolContext(
+        invocation_context=invocation_context,
+        function_call_id='test_id',
+    )
+
+    def outer() -> str:
+      threads['outer'] = threading.current_thread()
+      return asyncio.run(
+          inner_tool.run_async(args={}, tool_context=tool_context)
+      )
+
+    result = await _call_tool_in_thread_pool(
+        FunctionTool(outer), {}, tool_context
+    )
+
+    assert result == 'nested result'
+    assert threads['inner'] is threads['outer']
 
   @pytest.mark.asyncio
   async def test_async_tool_runs_in_thread_pool(self):

@@ -10,6 +10,8 @@ We'd love to accept your patches and contributions to this project.
   - [Finding Issues to Work On](#finding-issues-to-work-on)
   - [Requirement for PRs](#requirement-for-prs)
   - [Large or Complex Changes](#large-or-complex-changes)
+  - [When We May Close a PR Early](#when-we-may-close-a-pr-early)
+  - [CLA and Inactive PR Follow-Up](#cla-and-inactive-pr-follow-up)
   - [Testing Requirements](#testing-requirements)
   - [Unit Tests](#unit-tests)
   - [Manual End-to-End (E2E) Tests](#manual-end-to-end-e2e-tests)
@@ -73,21 +75,83 @@ either, please ask on it.
   associated. If a relevant issue doesn't exist, please create one first or
   you may instead describe the bug or feature directly within the PR
   description, following the structure of our issue templates.
-- Small, focused PRs. Keep changes minimal—one concern per PR.
-- For bug fixes or features, please provide logs or screenshot after the fix
+- Keep PRs small and focused—one concern per PR. Most quickly reviewed PRs
+  keep production source changes under ~300 lines. If a PR changes more than
+  ~500 lines of non-generated production source code or touches 15+ non-test,
+  non-generated files, maintainers may ask you to split it into smaller,
+  self-contained PRs first. Unit tests and auto-generated fixtures or golden
+  files do not count against this size guideline—thorough tests are always
+  welcome.
+- Keep new internal helpers, modules, and wrapper classes private by default
+  (leading `_`, omitted from `__all__`).
+- For bug fixes or features, please provide logs or screenshots after the fix
   is applied to help reviewers better understand the fix.
-- Please include a `testing plan` section in your PR to describe how you
-  will test. This will save time for PR review. See `Testing Requirements`
-  section for more details.
+- Please include a `Testing Plan` section in your PR describing the exact
+  tests you ran and their passing results. See [Testing Requirements](#testing-requirements)
+  for more details.
 
 ### Large or Complex Changes
 
-For substantial features or architectural revisions:
+Before investing significant effort in any of the following higher-impact
+changes, please open a brief GitHub Issue to align on direction with
+maintainers (no formal RFC template is required):
 
-- Open an Issue First: Outline your proposal, including design considerations
-  and impact.
-- Gather Feedback: Discuss with maintainers and the community to ensure
-  alignment and avoid duplicate work
+- Adding new top-level public APIs (`__all__` exports), CLI commands, or
+  changing existing public base-class or persisted model signatures (`Runner`,
+  `BaseAgent`, `BaseNode`, `BaseSessionService`, `BaseArtifactService`,
+  `BaseMemoryService`, `Event`).
+- Adding new third-party dependencies (`pyproject.toml` / `constraints-*.txt`)
+  or introducing a new package under `src/google/adk/integrations/`.
+- Adding a new standalone sample directory under `contributing/samples/`.
+
+### When We May Close a PR Early
+
+To keep review turnaround fast for everyone, maintainers may politely close a
+PR early (with an explanation and an invitation to discuss or reopen) when it
+falls into one of these patterns:
+
+- **Architectural mismatch or breaking public contracts:**
+  - Building a parallel orchestration loop or side-channel state machine
+    instead of composing through ADK's `BaseNode` / `Workflow` or `BasePlugin`
+    extension points.
+  - Adding feature-specific flags or transient internal bookkeeping fields to
+    core runtime classes (`Runner`, `LlmAgent`) or persisted models (`Event`,
+    `Session`) when a `BasePlugin` or service decorator is the right boundary.
+  - Breaking existing public APIs or base-class method signatures without a
+    deprecation path, or relying on single-process global memory state for
+    multi-instance concerns.
+- **Unfocused, multi-concern PRs:** Bundling unrelated bug fixes, features, or
+  broad formatting churn into a single PR.
+- **Unverified submissions or weak tests (including unreviewed AI-generated
+  PRs):** We welcome AI-assisted development (see
+  [AI-Assisted Development](#ai-assisted-development)), provided the author
+  personally understands, runs, and takes ownership of every line in the diff.
+  PRs that contradict their diff, leave template placeholders or checklists
+  unfilled, lack reproducible test evidence, rely on heavily mocked synthetic
+  failures that do not reproduce against real ADK or dependency behavior, or
+  add unrelated tests or tests that permanently skip in CI (for example,
+  `pytest.importorskip` on packages not included in the `test` extra) under
+  `tests/unittests/` may be closed early.
+- **Low-value churn, promotional content, or duplicates:** Inserting
+  third-party commercial promotions or issue-discussion notes into
+  `docs/guides/` or `contributing/samples/`, adding translated copies of
+  `README.md` (this repository maintains English as the single source of
+  truth), or duplicating an open PR or behavior already fixed on `main`.
+
+### CLA and Inactive PR Follow-Up
+
+- **Unsigned CLA:** Google cannot review or import contributions until the
+  `cla/google` check passes. If a PR stays open for **30 days** without a
+  passing CLA, maintainers may post a reminder with troubleshooting steps; if
+  it remains unresolved after a **14-day grace period**, we may politely
+  close the PR to keep the queue tidy.
+- **Inactive Drafts, conflicts, or pending revisions:** PRs that remain in
+  Draft or have unresolved merge conflicts or requested changes with no
+  updates after a maintainer follow-up may also be closed after **14 days** of
+  inactivity.
+- Closing an inactive or CLA-pending PR is never a permanent rejection—once
+  your CLA passes or your branch is rebased and ready, please comment to
+  reopen it or open a new PR.
 
 ### Testing Requirements
 

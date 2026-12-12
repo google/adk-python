@@ -13,7 +13,10 @@
 # limitations under the License.
 
 import asyncio
+import datetime
+import decimal
 import json
+import uuid
 
 from google.adk.evaluation.app_details import AgentDetails
 from google.adk.evaluation.app_details import AppDetails
@@ -692,6 +695,151 @@ tool_outputs:
 ]
     """
     assert context.strip() == expected_context.strip()
+
+  def test_create_context_for_step_serializes_non_json_tool_values_as_json(
+      self, hallucinations_metric, create_context_data
+  ):
+    """Tests that non-JSON and non-ASCII tool values reach the judge as JSON."""
+    app_details, _, invocation = create_context_data
+    events = [
+        InvocationEvent(
+            author="root",
+            content=genai_types.Content(
+                parts=[
+                    genai_types.Part(
+                        function_call=genai_types.FunctionCall(
+                            id="1",
+                            name="tool1",
+                            args={
+                                "city": "東京",
+                                "date": datetime.date(2026, 10, 30),
+                            },
+                        )
+                    )
+                ]
+            ),
+        ),
+        InvocationEvent(
+            author="root",
+            content=genai_types.Content(
+                parts=[
+                    genai_types.Part(
+                        function_response=genai_types.FunctionResponse(
+                            id="1",
+                            name="tool1",
+                            response={
+                                "forecast": "晴れ",
+                                "updated_at": datetime.datetime(
+                                    2026, 10, 30, 9, 0
+                                ),
+                                "report_id": uuid.UUID(
+                                    "12345678-1234-5678-1234-567812345678"
+                                ),
+                                "rain_chance": decimal.Decimal("0.25"),
+                                "alerts": {"wind"},
+                            },
+                        )
+                    )
+                ]
+            ),
+        ),
+    ]
+    context = hallucinations_metric._create_context_for_step(
+        app_details, invocation, events
+    )
+    expected_context = R"""Developer instructions:
+root:
+Root agent instructions.
+
+User prompt:
+User query.
+
+Tool definitions:
+{
+  "tool_declarations": {
+    "root": [
+      {
+        "function_declarations": [
+          {
+            "name": "tool1"
+          }
+        ]
+      }
+    ]
+  }
+}
+
+Grounding metadata:
+No grounding metadata was provided.
+
+tool_calls:
+[
+  {
+    "id": "1",
+    "args": {
+      "city": "東京",
+      "date": "2026-10-30"
+    },
+    "name": "tool1"
+  }
+]
+
+tool_outputs:
+[
+  {
+    "id": "1",
+    "name": "tool1",
+    "response": {
+      "forecast": "晴れ",
+      "updated_at": "2026-10-30T09:00:00",
+      "report_id": "12345678-1234-5678-1234-567812345678",
+      "rain_chance": "0.25",
+      "alerts": [
+        "wind"
+      ]
+    }
+  }
+]
+    """
+    assert context.strip() == expected_context.strip()
+
+  def test_create_context_for_step_omits_inline_data_bytes_from_tool_outputs(
+      self, hallucinations_metric, create_context_data
+  ):
+    """Tests that inline media bytes in tool response parts are not dumped."""
+    app_details, _, invocation = create_context_data
+    screenshot = genai_types.FunctionResponsePart(
+        inline_data=genai_types.FunctionResponseBlob(
+            mime_type="image/png", data=b"\x89PNG-screenshot-bytes"
+        )
+    )
+    events = [
+        InvocationEvent(
+            author="root",
+            content=genai_types.Content(
+                parts=[
+                    genai_types.Part(
+                        function_response=genai_types.FunctionResponse(
+                            id="1",
+                            name="tool1",
+                            response={"status": "ok"},
+                            parts=[screenshot],
+                        )
+                    )
+                ]
+            ),
+        ),
+    ]
+    context = hallucinations_metric._create_context_for_step(
+        app_details, invocation, events
+    )
+    tool_outputs = json.loads(context.split("tool_outputs:\n", 1)[1])
+    assert tool_outputs == [{
+        "id": "1",
+        "name": "tool1",
+        "parts": [{"inline_data": {"mime_type": "image/png"}}],
+        "response": {"status": "ok"},
+    }]
 
   def test_create_context_for_step_includes_grounding_metadata(
       self,

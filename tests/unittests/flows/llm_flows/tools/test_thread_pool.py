@@ -24,6 +24,7 @@ import concurrent.futures
 from google.adk.flows.llm_flows.tools import _thread_pool as _tool_thread_pool
 from google.adk.tools.base_tool import BaseTool
 from google.adk.tools.function_tool import FunctionTool
+from google.adk.utils._sync_runner import wrap_async
 
 
 def _run_with_own_loop(
@@ -130,5 +131,28 @@ def test_is_sync_tool_distinguishes_sync_and_async_callables() -> None:
   assert _tool_thread_pool._is_sync_tool(FunctionTool(async_fn)) is False
   assert (
       _tool_thread_pool._is_sync_tool(BaseTool(name='base', description='desc'))
+      is False
+  )
+
+
+def test_is_sync_tool_sees_through_wrap_async() -> None:
+  """A wrap_async adapter over a sync callable still counts as synchronous.
+
+  Without this the caller takes the slow path, which runs the tool on a
+  throwaway event loop whose pool registry never hits the cache, so every call
+  allocates its own executor.
+  """
+
+  def sync_fn(x: int) -> int:
+    return x + 1
+
+  async def async_fn(x: int) -> int:
+    return x + 1
+
+  assert (
+      _tool_thread_pool._is_sync_tool(FunctionTool(wrap_async(sync_fn))) is True
+  )
+  assert (
+      _tool_thread_pool._is_sync_tool(FunctionTool(wrap_async(async_fn)))
       is False
   )

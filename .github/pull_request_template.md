@@ -1,5 +1,7 @@
 **Please ensure you have read the [contribution guide](https://github.com/google/adk-python/blob/main/CONTRIBUTING.md) before creating a pull request.**
 
+> For larger changes (~500+ lines of non-generated source code), new public APIs, new dependencies, or new `src/google/adk/integrations/` packages, please open a brief issue to align on direction with maintainers first.
+
 ### Link to Issue or Description of Change
 
 **1. Link to an existing issue (if applicable):**
@@ -19,17 +21,22 @@ _A clear and concise description of what the problem is._
 _A clear and concise description of what you want to happen and why you choose
 this solution._
 
+### Scope & API Impact
+
+- [ ] Adds a new public API (`__all__` export, public class/method, CLI option) or changes a core base-class / persisted model signature.
+- [ ] Adds or changes a dependency in `pyproject.toml` / `constraints-*.txt`, or adds a new `src/google/adk/integrations/` package.
+- [ ] None of the above (bug fix, private/internal helper, docs, or tests only).
+
 ### Testing Plan
 
-_Please describe the tests that you ran to verify your changes. This is required
-for all PRs that are not small documentation or typo fixes._
+_Please describe the tests you ran to verify your changes. Required for all PRs other than small documentation or typo fixes._
 
 **Unit Tests:**
 
-- [ ] I have added or updated unit tests for my change.
-- [ ] All unit tests pass locally.
+- [ ] I have added or updated unit tests covering observable behavior (not just mocks of the changed code).
+- [ ] New and existing unit tests pass locally.
 
-_Please include a summary of passed `pytest` results._
+_Please paste the exact `pytest` command and a summary of passing results._
 
 **Manual End-to-End (E2E) Tests:**
 

@@ -309,6 +309,47 @@ def _text_part(text: str) -> types.Part:
   return _EMPTY_PART.model_copy(update={'text': text})
 
 
+def _is_relayable_other_agent_part(
+    part: types.Part, *, include_thoughts: bool = False
+) -> bool:
+  """Whether a single part from another agent survives cross-agent fencing."""
+  if part.thought:
+    return bool(
+        include_thoughts and part.text is not None and part.text.strip()
+    )
+  return bool(
+      (part.text is not None and part.text.strip())
+      or part.function_call
+      or part.function_response
+      or part.inline_data
+      or part.file_data
+      or part.executable_code
+      or part.code_execution_result
+  )
+
+
+def has_relayable_other_agent_parts(
+    parts: list[types.Part], *, include_thoughts: bool = False
+) -> bool:
+  """Whether any part from another agent contributes content after fencing.
+
+  Mirrors `_present_other_agent_message` without allocating fenced text or
+  copying media blobs.
+
+  Args:
+    parts: The parts from another agent's event content to inspect.
+    include_thoughts: Whether thought parts with non-whitespace text count as
+      relayable.
+
+  Returns:
+    True if at least one part survives cross-agent fencing, False otherwise.
+  """
+  return any(
+      _is_relayable_other_agent_part(part, include_thoughts=include_thoughts)
+      for part in parts
+  )
+
+
 def _present_other_agent_message(
     event: Event, *, include_thoughts: bool = False
 ) -> Event | None:

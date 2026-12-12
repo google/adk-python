@@ -45,8 +45,11 @@ from google.adk.evaluation.eval_metrics import BaseCriterion
 from google.adk.evaluation.eval_metrics import EvalMetric
 from google.adk.evaluation.eval_metrics import EvalMetricResult
 from google.adk.evaluation.eval_metrics import Interval
+from google.adk.evaluation.eval_metrics import JudgeModelOptions
 from google.adk.evaluation.eval_metrics import MetricInfo
 from google.adk.evaluation.eval_metrics import MetricValueInfo
+from google.adk.evaluation.eval_metrics import PrebuiltMetrics
+from google.adk.evaluation.eval_metrics import RubricsBasedCriterion
 from google.adk.evaluation.eval_result import EvalCaseResult
 from google.adk.evaluation.eval_rubrics import Rubric
 from google.adk.evaluation.eval_rubrics import RubricContent
@@ -58,12 +61,11 @@ from google.adk.evaluation.evaluator import EvalStatus
 from google.adk.evaluation.evaluator import EvaluationResult
 from google.adk.evaluation.evaluator import Evaluator
 from google.adk.evaluation.evaluator import PerInvocationResult
-from google.adk.evaluation.local_eval_service import _add_rubrics_to_invocation
-from google.adk.evaluation.local_eval_service import _copy_eval_case_rubrics_to_actual_invocations
-from google.adk.evaluation.local_eval_service import _copy_invocation_rubrics_to_actual_invocations
+from google.adk.evaluation.in_memory_eval_sets_manager import InMemoryEvalSetsManager
 from google.adk.evaluation.local_eval_service import _get_session_id
 from google.adk.evaluation.local_eval_service import LocalEvalService
 from google.adk.evaluation.metric_evaluator_registry import DEFAULT_METRIC_EVALUATOR_REGISTRY
+from google.adk.evaluation.metric_evaluator_registry import MetricEvaluatorRegistry
 from google.adk.evaluation.simulation.user_simulator import NextUserMessage
 from google.adk.evaluation.simulation.user_simulator import Status as UserSimulatorStatus
 from google.adk.events.event import Event
@@ -1227,112 +1229,462 @@ def test_generate_final_eval_status_doesn_t_throw_on(eval_service):
     eval_service._generate_final_eval_status([eval_metric_result])
 
 
-def test_add_rubrics_to_invocation_initializes_rubrics_list():
-  invocation = Invocation(user_content=genai_types.Content())
-  rubric = Rubric(
-      rubric_id="r1", rubric_content=RubricContent(text_property="p1")
+def _rubric(
+    rubric_id: str,
+    text: str | None = None,
+    *,
+    description: str | None = None,
+    rubric_type: str | None = None,
+) -> Rubric:
+  return Rubric(
+      rubric_id=rubric_id,
+      rubric_content=RubricContent(text_property=text or rubric_id),
+      description=description,
+      type=rubric_type,
   )
-  _add_rubrics_to_invocation(invocation, [rubric])
-  assert invocation.rubrics == [rubric]
 
 
-def test_add_rubrics_to_invocation_adds_to_existing_list():
-  rubric1 = Rubric(
-      rubric_id="r1", rubric_content=RubricContent(text_property="p1")
-  )
-  rubric2 = Rubric(
-      rubric_id="r2", rubric_content=RubricContent(text_property="p2")
-  )
-  invocation = Invocation(user_content=genai_types.Content(), rubrics=[rubric1])
-  _add_rubrics_to_invocation(invocation, [rubric2])
-  assert invocation.rubrics == [rubric1, rubric2]
+def _inv(
+    text: str,
+    *,
+    response_text: str | None = None,
+    rubrics: list[Rubric] | None = None,
+) -> Invocation:
+  kwargs: dict[str, object] = {
+      "user_content": genai_types.Content(
+          role="user", parts=[genai_types.Part(text=text)]
+      )
+  }
+  if response_text is not None:
+    kwargs["final_response"] = genai_types.Content(
+        role="model", parts=[genai_types.Part(text=response_text)]
+    )
+  # Omit `rubrics` when None so `"rubrics"` stays absent from `model_fields_set`.
+  if rubrics is not None:
+    kwargs["rubrics"] = rubrics
+  return Invocation(**kwargs)
 
 
-def test_add_rubrics_to_invocation_errors_on_duplicate_id():
-  rubric1 = Rubric(
-      rubric_id="r1", rubric_content=RubricContent(text_property="p1")
+def _inf(inferences: list[Invocation]) -> InferenceResult:
+  return InferenceResult(
+      app_name="test_app",
+      eval_set_id="test_eval_set",
+      eval_case_id="case1",
+      inferences=inferences,
+      session_id="session1",
+      status=InferenceStatus.SUCCESS,
   )
-  rubric2 = Rubric(
-      rubric_id="r1", rubric_content=RubricContent(text_property="p2")
-  )
-  invocation = Invocation(user_content=genai_types.Content(), rubrics=[rubric1])
-  with pytest.raises(ValueError):
-    _add_rubrics_to_invocation(invocation, [rubric2])
 
 
-def test_copy_eval_case_rubrics_to_actual_invocations():
-  rubric1 = Rubric(
-      rubric_id="r1", rubric_content=RubricContent(text_property="p1")
+def _make_rubric_test_service(
+    dummy_agent: LlmAgent,
+    eval_case: EvalCase,
+    *,
+    recorded_rubrics: list[list[list[Rubric] | None]] | None = None,
+) -> LocalEvalService:
+  """Builds an isolated LocalEvalService with a local registry and eval set."""
+  eval_sets_manager = InMemoryEvalSetsManager()
+  eval_sets_manager.create_eval_set("test_app", "test_eval_set")
+  eval_sets_manager.add_eval_case("test_app", "test_eval_set", eval_case)
+  registry = MetricEvaluatorRegistry()
+
+  class _RecordingEvaluator(FakeSingleSidedEvaluator):
+
+    @override
+    def evaluate_invocations(
+        self,
+        actual_invocations,
+        expected_invocations=None,
+        conversation_scenario=None,
+    ):
+      if recorded_rubrics is not None:
+        recorded_rubrics.append([
+            [r.model_copy(deep=True) for r in inv.rubrics]
+            if inv.rubrics is not None
+            else None
+            for inv in actual_invocations
+        ])
+      return super().evaluate_invocations(
+          actual_invocations, expected_invocations, conversation_scenario
+      )
+
+  registry.register_evaluator(
+      FakeSingleSidedEvaluator.get_metric_info(), _RecordingEvaluator
   )
+  return LocalEvalService(
+      root_agent=dummy_agent,
+      eval_sets_manager=eval_sets_manager,
+      metric_evaluator_registry=registry,
+  )
+
+
+async def _run_evaluate(
+    service: LocalEvalService,
+    inference_results: list[InferenceResult],
+    *,
+    eval_metrics: list[EvalMetric] | None = None,
+    threshold: float = 0.5,
+    parallelism: int | None = None,
+) -> list[EvalCaseResult]:
+  metrics = (
+      [EvalMetric(metric_name="fake_single_sided_metric", threshold=threshold)]
+      if eval_metrics is None
+      else eval_metrics
+  )
+  config = EvaluateConfig(
+      eval_metrics=metrics,
+      **({"parallelism": parallelism} if parallelism is not None else {}),
+  )
+  req = EvaluateRequest(
+      inference_results=inference_results, evaluate_config=config
+  )
+  return [res async for res in service.evaluate(req)]
+
+
+async def test_evaluate_scores_same_inferences_twice_without_mutating_inputs(
+    dummy_agent,
+):
+  """Scoring the same InferenceResults twice succeeds and leaves caller inputs untouched."""
+  c, t1, t2 = _rubric("c"), _rubric("t1"), _rubric("t2")
   eval_case = EvalCase(
       eval_id="case1",
-      conversation=[
-          Invocation(
-              user_content=genai_types.Content(
-                  parts=[genai_types.Part(text="expected invocation 1.")]
-              )
+      conversation=[_inv("e1", rubrics=[t1]), _inv("e2", rubrics=[t2])],
+      rubrics=[c],
+  )
+  recorded: list[list[list[Rubric] | None]] = []
+  service = _make_rubric_test_service(
+      dummy_agent, eval_case, recorded_rubrics=recorded
+  )
+  infs = [_inf([_inv("a1"), _inv("a2")])]
+
+  first = await _run_evaluate(service, infs, threshold=0.5)
+  second = await _run_evaluate(service, infs, threshold=0.9)
+
+  expected = [[c, t1], [c, t2]]
+  assert [inv.rubrics for inv in infs[0].inferences or []] == [None, None]
+  assert recorded == [expected, expected]
+  for run in (first, second):
+    assert len(run) == 1 and run[0].final_eval_status == EvalStatus.PASSED
+    assert [
+        e.actual_invocation.rubrics
+        for e in run[0].eval_metric_result_per_invocation
+    ] == expected
+
+
+async def test_evaluate_isolates_returned_rubrics_from_eval_case_and_caller(
+    dummy_agent,
+):
+  """Mutating rubrics in EvalCaseResult does not mutate EvalCase or caller inputs."""
+  c = _rubric("c", description="c desc")
+  t = _rubric("t", description="t desc")
+  u = _rubric("u", description="u desc")
+  eval_case = EvalCase(
+      eval_id="case1", conversation=[_inv("e", rubrics=[t])], rubrics=[c]
+  )
+  service = _make_rubric_test_service(dummy_agent, eval_case)
+
+  results = await _run_evaluate(service, [_inf([_inv("a", rubrics=[u])])])
+  returned = (
+      results[0].eval_metric_result_per_invocation[0].actual_invocation.rubrics
+  )
+  assert returned is not None
+  for rubric in returned:
+    rubric.rubric_content.text_property = "MUTATED"
+    rubric.description = "MUTATED"
+
+  assert [
+      (r.rubric_content.text_property, r.description) for r in (c, t, u)
+  ] == [("c", "c desc"), ("t", "t desc"), ("u", "u desc")]
+
+
+@pytest.mark.parametrize("mode", ["concurrent", "duplicate_in_request"])
+async def test_evaluate_shared_inference_does_not_race(dummy_agent, mode):
+  """Concurrent calls and duplicate InferenceResult references evaluate without racing."""
+  c, t = _rubric("c"), _rubric("t")
+  eval_case = EvalCase(
+      eval_id="case1", conversation=[_inv("e", rubrics=[t])], rubrics=[c]
+  )
+  service = _make_rubric_test_service(dummy_agent, eval_case)
+  shared = _inf([_inv("a")])
+
+  if mode == "concurrent":
+    res_a, res_b = await asyncio.gather(
+        _run_evaluate(service, [shared], parallelism=2),
+        _run_evaluate(service, [shared], parallelism=2),
+    )
+    results = [*res_a, *res_b]
+  else:
+    results = await _run_evaluate(service, [shared, shared], parallelism=2)
+
+  assert shared.inferences and shared.inferences[0].rubrics is None
+  assert len(results) == 2
+  assert all(
+      r.final_eval_status == EvalStatus.PASSED
+      and r.eval_metric_result_per_invocation[0].actual_invocation.rubrics
+      == [c, t]
+      for r in results
+  )
+
+
+async def test_evaluate_shared_invocation_across_turns_isolates_turn_rubrics(
+    dummy_agent,
+):
+  """A shared Invocation instance across turns receives distinct per-turn rubrics."""
+  t1, t2 = _rubric("t1"), _rubric("t2")
+  eval_case = EvalCase(
+      eval_id="case1",
+      conversation=[_inv("e1", rubrics=[t1]), _inv("e2", rubrics=[t2])],
+  )
+  recorded: list[list[list[Rubric] | None]] = []
+  service = _make_rubric_test_service(
+      dummy_agent, eval_case, recorded_rubrics=recorded
+  )
+  shared_inv = _inv("shared")
+
+  results = await _run_evaluate(service, [_inf([shared_inv, shared_inv])])
+
+  assert shared_inv.rubrics is None
+  assert recorded == [[[t1], [t2]]]
+  assert [
+      e.actual_invocation.rubrics
+      for e in results[0].eval_metric_result_per_invocation
+  ] == [[t1], [t2]]
+
+
+@pytest.mark.parametrize(
+    "case_r, exp_turns, in_turns, use_scenario, expected",
+    [
+        (
+            [_rubric("c")],
+            [[_rubric("t1")], [_rubric("t2")]],
+            [[_rubric("c"), _rubric("t1")], [_rubric("c"), _rubric("t2")]],
+            False,
+            [[_rubric("c"), _rubric("t1")], [_rubric("c"), _rubric("t2")]],
+        ),
+        (
+            [_rubric("c")],
+            None,
+            [[_rubric("c")], [_rubric("c")]],
+            True,
+            [[_rubric("c")], [_rubric("c")]],
+        ),
+        (
+            [_rubric("r1"), _rubric("r2"), _rubric("new")],
+            [None],
+            [[_rubric("r2"), _rubric("r1"), _rubric("old")]],
+            False,
+            [[_rubric("r2"), _rubric("r1"), _rubric("old"), _rubric("new")]],
+        ),
+        (
+            [_rubric("c")],
+            [[_rubric("t1")], [_rubric("t2")]],
+            [[_rubric("u")], [_rubric("t1")]],
+            False,
+            [
+                [_rubric("u"), _rubric("c"), _rubric("t1")],
+                [_rubric("t1"), _rubric("c"), _rubric("t2")],
+            ],
+        ),
+        ([_rubric("c")], [], [], False, []),
+    ],
+    ids=[
+        "case_and_multi_turn",
+        "conversation_scenario",
+        "incremental_order_and_retained",
+        "caller_custom_and_cross_turn",
+        "empty_actuals",
+    ],
+)
+async def test_evaluate_rescores_preexisting_and_serialized_rubrics(
+    dummy_agent, case_r, exp_turns, in_turns, use_scenario, expected
+):
+  """Rescoring inferences with preexisting or serialized rubrics merges idempotently."""
+  eval_case = EvalCase(
+      eval_id="case1",
+      conversation=(
+          None
+          if use_scenario
+          else [_inv(f"e{i}", rubrics=r) for i, r in enumerate(exp_turns)]
+      ),
+      conversation_scenario=(
+          ConversationScenario(starting_prompt="hi", conversation_plan="plan")
+          if use_scenario
+          else None
+      ),
+      rubrics=case_r,
+  )
+  recorded: list[list[list[Rubric] | None]] = []
+  service = _make_rubric_test_service(
+      dummy_agent, eval_case, recorded_rubrics=recorded
+  )
+  raw = _inf([_inv(f"a{i}", rubrics=r) for i, r in enumerate(in_turns)])
+  deserialized = InferenceResult.model_validate_json(raw.model_dump_json())
+  snapshot = [
+      list(i.rubrics) if i.rubrics is not None else None
+      for i in deserialized.inferences or []
+  ]
+
+  results = await _run_evaluate(service, [deserialized])
+
+  assert [i.rubrics for i in deserialized.inferences or []] == snapshot
+  assert recorded == [expected]
+  assert [
+      e.actual_invocation.rubrics
+      for e in results[0].eval_metric_result_per_invocation
+  ] == expected
+
+
+@pytest.mark.parametrize(
+    "case_r, exp_turns, in_turns, colliding_id",
+    [
+        ([_rubric("r1", "New")], [None], [[_rubric("r1", "Old")]], "r1"),
+        (
+            [_rubric("r1", description="New")],
+            [None],
+            [[_rubric("r1", description="Old")]],
+            "r1",
+        ),
+        (
+            [_rubric("c")],
+            [None, [_rubric("r2", "New")]],
+            [None, [_rubric("r2", "Old")]],
+            "r2",
+        ),
+        ([_rubric("dup", "A"), _rubric("dup", "B")], [], [], "dup"),
+        (None, [[_rubric("dup"), _rubric("dup")]], [None], "dup"),
+        ([_rubric("s")], [[_rubric("s")]], [None], "s"),
+        (None, [None], [[_rubric("dup"), _rubric("dup")]], "dup"),
+    ],
+    ids=[
+        "text_mismatch",
+        "metadata_mismatch",
+        "turn_conflict_no_partial_mutation",
+        "duplicate_case_empty_actuals",
+        "duplicate_within_turn",
+        "case_and_turn_clash",
+        "duplicate_on_input",
+    ],
+)
+async def test_evaluate_rejects_rubric_conflicts(
+    dummy_agent, case_r, exp_turns, in_turns, colliding_id
+):
+  """Conflicting or duplicate rubric IDs raise ValueError without mutating inputs."""
+  eval_case = EvalCase(
+      eval_id="case1",
+      conversation=[_inv(f"e{i}", rubrics=r) for i, r in enumerate(exp_turns)],
+      rubrics=case_r,
+  )
+  service = _make_rubric_test_service(dummy_agent, eval_case)
+  infs = [
+      _inf([
+          _inv(f"a{i}", rubrics=list(r) if r is not None else None)
+          for i, r in enumerate(in_turns)
+      ])
+  ]
+  snapshot = [
+      list(i.rubrics) if i.rubrics is not None else None
+      for i in infs[0].inferences or []
+  ]
+
+  with pytest.raises(
+      ValueError, match=f"Rubric with rubric_id '{colliding_id}' already exists"
+  ):
+    await _run_evaluate(service, infs)
+
+  assert [i.rubrics for i in infs[0].inferences or []] == snapshot
+
+
+@pytest.mark.parametrize(
+    "case_r, turn_r", [(None, None), ([], [])], ids=["none", "empty"]
+)
+async def test_evaluate_preserves_unset_rubrics_field_when_no_rubrics(
+    dummy_agent, case_r, turn_r
+):
+  """When no rubrics exist anywhere, actual_invocation keeps rubrics unset."""
+  eval_case = EvalCase(
+      eval_id="case1", conversation=[_inv("e", rubrics=turn_r)], rubrics=case_r
+  )
+  actual = _inv("a")
+
+  results = await _run_evaluate(
+      _make_rubric_test_service(dummy_agent, eval_case), [_inf([actual])]
+  )
+
+  returned = results[0].eval_metric_result_per_invocation[0].actual_invocation
+  assert returned.rubrics is None
+  assert "rubrics" not in returned.model_fields_set
+  assert "rubrics" not in returned.model_dump(exclude_unset=True)
+  assert "rubrics" not in actual.model_fields_set
+
+
+@pytest.mark.parametrize(
+    "case_r, expected",
+    [([_rubric("r1")], [_rubric("r1")]), (None, [])],
+    ids=["with_case", "without_case"],
+)
+async def test_evaluate_keeps_empty_caller_rubrics_list_unmutated_and_distinct(
+    dummy_agent, case_r, expected
+):
+  """An empty caller rubrics list is never mutated and never aliased to results."""
+  eval_case = EvalCase(
+      eval_id="case1", conversation=[_inv("e")], rubrics=case_r
+  )
+  caller_empty: list[Rubric] = []
+
+  results = await _run_evaluate(
+      _make_rubric_test_service(dummy_agent, eval_case),
+      [_inf([_inv("a", rubrics=caller_empty)])],
+  )
+
+  returned = (
+      results[0].eval_metric_result_per_invocation[0].actual_invocation.rubrics
+  )
+  assert caller_empty == [] and returned == expected
+  assert returned is not caller_empty
+
+
+async def test_evaluate_rescores_real_rubric_evaluator_without_mutating_inputs(
+    dummy_agent, mocker
+):
+  """Real RubricBasedFinalResponseQualityV1Evaluator scores the same inferences twice."""
+  eval_case = EvalCase(
+      eval_id="case1",
+      conversation=[_inv("Turn off lamp", response_text="Done.")],
+      rubrics=[
+          _rubric(
+              "names_device",
+              "Names device.",
+              rubric_type="FINAL_RESPONSE_QUALITY",
           ),
-          Invocation(
-              user_content=genai_types.Content(
-                  parts=[genai_types.Part(text="expected invocation 2.")]
-              )
-          ),
+          _rubric("calls_tool", "Calls tool.", rubric_type="TOOL_USE_QUALITY"),
       ],
-      rubrics=[rubric1],
   )
-  invocations = [
-      Invocation(
-          user_content=genai_types.Content(
-              parts=[genai_types.Part(text="actual invocation 1.")]
-          )
+  service = _make_rubric_test_service(dummy_agent, eval_case)
+  judge_reply = (
+      "ID: names_device\nProperty: Names device.\n"
+      "Evidence: Names lamp.\nRationale: Names lamp.\nVerdict: yes\n"
+  )
+  mocker.patch.object(
+      LLMRegistry,
+      "resolve",
+      return_value=lambda model: MockModel.create(responses=[judge_reply]),
+  )
+  infs = [_inf([_inv("Turn off lamp", response_text="Turned off lamp.")])]
+  metric = EvalMetric(
+      metric_name=PrebuiltMetrics.RUBRIC_BASED_FINAL_RESPONSE_QUALITY_V1.value,
+      threshold=0.5,
+      criterion=RubricsBasedCriterion(
+          threshold=0.5, judge_model_options=JudgeModelOptions(num_samples=1)
       ),
-      Invocation(
-          user_content=genai_types.Content(
-              parts=[genai_types.Part(text="actual invocation 2.")]
-          )
-      ),
-  ]
-  _copy_eval_case_rubrics_to_actual_invocations(eval_case, invocations)
-  assert invocations[0].rubrics == [rubric1]
-  assert invocations[1].rubrics == [rubric1]
+  )
 
+  first = await _run_evaluate(service, infs, eval_metrics=[metric])
+  second = await _run_evaluate(service, infs, eval_metrics=[metric])
 
-def test_copy_invocation_rubrics_to_actual_invocations():
-  rubric1 = Rubric(
-      rubric_id="r1", rubric_content=RubricContent(text_property="p1")
-  )
-  rubric2 = Rubric(
-      rubric_id="r2", rubric_content=RubricContent(text_property="p2")
-  )
-  expected = [
-      Invocation(
-          user_content=genai_types.Content(
-              parts=[genai_types.Part(text="expected invocation 1.")]
-          ),
-          rubrics=[rubric1],
-      ),
-      Invocation(
-          user_content=genai_types.Content(
-              parts=[genai_types.Part(text="expected invocation 2.")]
-          ),
-          rubrics=[rubric2],
-      ),
-  ]
-  actual = [
-      Invocation(
-          user_content=genai_types.Content(
-              parts=[genai_types.Part(text="actual invocation 1.")]
-          )
-      ),
-      Invocation(
-          user_content=genai_types.Content(
-              parts=[genai_types.Part(text="actual invocation 2.")]
-          )
-      ),
-  ]
-  _copy_invocation_rubrics_to_actual_invocations(expected, actual)
-  assert actual[0].rubrics == [rubric1]
-  assert actual[1].rubrics == [rubric2]
+  assert infs[0].inferences and infs[0].inferences[0].rubrics is None
+  for run in (first, second):
+    assert len(run) == 1 and run[0].final_eval_status == EvalStatus.PASSED
+    assert run[0].overall_eval_metric_results[0].score == 1.0
 
 
 @pytest.mark.asyncio

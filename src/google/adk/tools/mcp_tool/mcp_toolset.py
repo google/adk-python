@@ -199,6 +199,9 @@ class McpToolset(BaseToolset):
     # await toolset.close()
   """
 
+  # The class default also covers toolsets pickled before this attribute.
+  _include_output_schema: bool | None = None
+
   def __init__(
       self,
       *,
@@ -230,6 +233,7 @@ class McpToolset(BaseToolset):
       credential_key: str | None = None,
       propagate_grounding_metadata: bool = False,
       message_handler: MessageHandlerFnT | None = None,
+      include_output_schema: bool | None = None,
   ) -> None:
     """Initializes the McpToolset.
 
@@ -291,6 +295,12 @@ class McpToolset(BaseToolset):
         On MCP SDK 1.x it runs inside the session's receive loop, so it must
         not await requests on this toolset (e.g. ``get_tools()``); offload
         follow-up work with ``asyncio.create_task(...)``.
+      include_output_schema: Whether each tool sends its MCP ``outputSchema``
+        to the model as ``response_json_schema`` when
+        ``JSON_SCHEMA_FOR_FUNC_DECL`` is enabled, subject to model-adapter
+        limits. True sends it whatever its size, False never does. None, the
+        default, drops it when it serializes to more than 16,384 characters,
+        logging a warning the first time per tool name and debug afterwards.
     """
 
     super().__init__(tool_filter=tool_filter, tool_name_prefix=tool_name_prefix)
@@ -334,6 +344,7 @@ class McpToolset(BaseToolset):
     self._auth_credential = auth_credential
     self._require_confirmation = require_confirmation
     self._propagate_grounding_metadata = propagate_grounding_metadata
+    self._include_output_schema = include_output_schema
     # Store auth config as instance variable so ADK can populate
     # exchanged_auth_credential in-place before calling get_tools()
     self._auth_config: AuthConfig | None = (
@@ -602,12 +613,16 @@ class McpToolset(BaseToolset):
           mcp_session_manager=self._mcp_session_manager,
           auth_scheme=self._auth_scheme,
           auth_credential=self._auth_credential,
+          credential_key=(
+              self._auth_config.credential_key if self._auth_config else None
+          ),
           require_confirmation=self._require_confirmation,
           header_provider=self._header_provider,
           progress_callback=self._progress_callback
           if hasattr(self, "_progress_callback")
           else None,
           propagate_grounding_metadata=self._propagate_grounding_metadata,
+          include_output_schema=self._include_output_schema,
       )
 
       if self._is_tool_selected(mcp_tool, readonly_context):
@@ -752,6 +767,7 @@ class McpToolset(BaseToolset):
         auth_credential=mcp_toolset_config.auth_credential,
         credential_key=mcp_toolset_config.credential_key,
         use_mcp_resources=mcp_toolset_config.use_mcp_resources,
+        include_output_schema=mcp_toolset_config.include_output_schema,
     )
 
   def __getstate__(self) -> dict[str, Any]:
@@ -810,6 +826,14 @@ class McpToolsetConfig(BaseToolConfig):
   credential_key: str | None = None
 
   use_mcp_resources: bool = False
+
+  include_output_schema: bool | None = None
+  """Passed to McpToolset as ``include_output_schema``; see McpToolset.
+
+  Applies only when ``JSON_SCHEMA_FOR_FUNC_DECL`` is enabled. True sends the
+  ``outputSchema`` whatever its size, subject to model-adapter limits; False
+  never sends it; None drops it above 16,384 characters.
+  """
 
   @model_validator(mode="after")
   def _check_only_one_params_field(self) -> McpToolsetConfig:

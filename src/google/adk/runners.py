@@ -71,6 +71,7 @@ from .workflow._base_node import _walk_static_nodes
 from .workflow._base_node import BaseNode
 
 if TYPE_CHECKING:
+  from .agents.llm_agent import LlmAgent
   from .apps.app import App
   from .apps.app import ResumabilityConfig
   from .telemetry.tracing import tracer as tracer
@@ -160,6 +161,27 @@ def _session_for_routing(
               Event(author='user', content=new_message),
           ]
       }
+  )
+
+
+def _has_alternate_llm_input_source(
+    agent: LlmAgent,
+    *,
+    state_delta: dict[str, Any] | None,
+    run_config: RunConfig,
+) -> bool:
+  """Returns whether a root LlmAgent can run without new_message or history."""
+  from .agents.llm_agent import LlmAgent as LlmAgentCls
+
+  return bool(
+      agent.include_contents == 'none'
+      or run_config.model_input_context
+      or state_delta
+      or (agent.static_instruction and agent.instruction)
+      or agent.before_agent_callback
+      or agent.before_model_callback
+      or type(agent)._run_async_impl is not LlmAgentCls._run_async_impl  # pylint: disable=protected-access
+      or type(agent).run_async is not LlmAgentCls.run_async
   )
 
 
@@ -1171,8 +1193,15 @@ class Runner:
       the server-side `A2aAgentExecutor` wrapper turns it into an A2A artifact.
 
     Raises:
-      ValueError: If the session is not found; If both invocation_id and
-        new_message are None.
+      SessionNotFoundError: If the session is not found and
+        ``auto_create_session`` is False.
+      ValueError: If a root ``LlmAgent`` has an unsupported ``mode``; if a
+        non-node ``BaseAgent`` root is run with both ``invocation_id`` and
+        ``new_message`` omitted; or if a plain root ``LlmAgent`` is run with
+        both ``invocation_id`` and ``new_message`` omitted and no other input
+        source (active session events, session state, ``state_delta``,
+        ``include_contents='none'``, ``run_config.model_input_context``,
+        ``static_instruction`` with ``instruction``, or agent/model callbacks).
     """
     run_config = run_config or RunConfig()
 
@@ -1186,6 +1215,12 @@ class Runner:
     from .agents.llm_agent import LlmAgent
     from .workflow._base_node import BaseNode
 
+    missing_input_error = (
+        'Running an agent requires either a new_message or an '
+        'invocation_id to resume a previous invocation. '
+        f'Session: {session_id}, User: {user_id}'
+    )
+
     if isinstance(self.agent, LlmAgent):
       # LlmAgent as root agent defaults to chat mode without mutating the
       # shared agent instance in place.
@@ -1196,27 +1231,56 @@ class Runner:
       # finish_task tool and its result is promoted onto the terminal event's
       # output field (an A2A server turns that into an artifact; a direct caller
       # reads it off the event stream).
-      if effective_mode in (_AgentMode.CHAT, _AgentMode.TASK):
+      if effective_mode not in (_AgentMode.CHAT, _AgentMode.TASK):
+        raise ValueError(
+            "LlmAgent as root agent must have mode='chat' or 'task', but got"
+            f" mode='{effective_mode}'."
+        )
+
+      requires_session_input = (
+          not invocation_id
+          and new_message is None
+          and not _has_alternate_llm_input_source(
+              self.agent, state_delta=state_delta, run_config=run_config
+          )
+      )
+      if requires_session_input and self.auto_create_session:
+        # Fetch without auto-creating: a newly created session has no events or
+        # state and would be rejected immediately below, so avoid persisting an
+        # empty session on an invalid call.
+        existing_session = await self.session_service.get_session(
+            app_name=self.app_name,
+            user_id=user_id,
+            session_id=session_id,
+            config=run_config.get_session_config,
+        )
+        if not existing_session:
+          raise ValueError(missing_input_error)
+        session = existing_session
+      else:
         session = await self._get_or_create_session(
             user_id=user_id,
             session_id=session_id,
             get_session_config=run_config.get_session_config,
         )
-        agent_to_run: BaseAgent
-        if self._uses_legacy_sub_agent_picker():
-          agent_to_run = self._find_agent_to_run(
-              _session_for_routing(session, new_message), self.agent
-          )
-        else:
-          agent_to_run = self.agent
 
-        # The agent_to_run will be built/cloned inside Context.run_node,
-        # so we don't call build_node here to avoid double cloning.
-      else:
-        raise ValueError(
-            "LlmAgent as root agent must have mode='chat' or 'task', but got"
-            f" mode='{effective_mode}'."
+      if (
+          requires_session_input
+          and not get_active_events(session.events)
+          and not session.state
+      ):
+        raise ValueError(missing_input_error)
+
+      agent_to_run: BaseAgent
+      if self._uses_legacy_sub_agent_picker():
+        agent_to_run = self._find_agent_to_run(
+            _session_for_routing(session, new_message), self.agent
         )
+      else:
+        agent_to_run = self.agent
+
+      # The agent_to_run will be built/cloned inside Context.run_node,
+      # so we don't call build_node here to avoid double cloning.
       async with aclosing(
           self._run_node_async(
               user_id=user_id,
@@ -1264,6 +1328,8 @@ class Runner:
         new_message: types.Content | None = None,
         invocation_id: str | None = None,
     ) -> AsyncGenerator[Event, None]:
+      if not invocation_id and new_message is None and self.auto_create_session:
+        raise ValueError(missing_input_error)
       session = await self._get_or_create_session(
           user_id=user_id,
           session_id=session_id,
@@ -1271,12 +1337,7 @@ class Runner:
       )
 
       if not invocation_id and new_message is None:
-        raise ValueError(
-            'Running an agent requires either a new_message or an '
-            'invocation_id to resume a previous invocation. '
-            f'Session: {session_id}, User: {user_id}'
-        )
-
+        raise ValueError(missing_input_error)
       is_resumable = (
           self.resumability_config and self.resumability_config.is_resumable
       )
@@ -1499,6 +1560,10 @@ class Runner:
     update = {}
     for field_name in modified_event.model_fields_set:
       if field_name in {'id', 'invocation_id', 'timestamp'}:
+        continue
+      if field_name == 'partial' and modified_event.partial is None:
+        # None means the callback did not choose a streaming state; keep the
+        # source event's value instead of turning a partial into a final one.
         continue
       update[field_name] = modified_event.__dict__[field_name]
     internal = internal_metadata(original_event.custom_metadata)

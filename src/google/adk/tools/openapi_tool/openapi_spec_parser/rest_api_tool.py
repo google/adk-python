@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import dataclass
+import email.message
 import logging
 import ssl
 from typing import Any
@@ -611,23 +612,40 @@ class RestApiTool(BaseTool):
               )
               break
 
-        if mime_type == "application/json" or mime_type.endswith("+json"):
+        base_mime_type = mime_type.split(";", 1)[0].strip().lower()
+        if base_mime_type == "application/json" or base_mime_type.endswith(
+            "+json"
+        ):
           if body_data is not None:
             body_kwargs["json"] = body_data
-        elif mime_type == "application/x-www-form-urlencoded":
+        elif base_mime_type == "application/x-www-form-urlencoded":
           body_kwargs["data"] = body_data
-        elif mime_type == "multipart/form-data":
+        elif base_mime_type == "multipart/form-data":
           body_kwargs["files"] = body_data
-        elif mime_type == "application/octet-stream":
-          body_kwargs["data"] = body_data
-        elif mime_type == "text/plain":
-          body_kwargs["data"] = body_data
+        elif base_mime_type in ("application/octet-stream", "text/plain"):
+          if isinstance(body_data, str):
+            content_type = email.message.Message()
+            content_type["Content-Type"] = mime_type
+            charset = content_type.get_content_charset()
+            if not charset:
+              body_kwargs["content"] = body_data
+            else:
+              try:
+                body_kwargs["content"] = body_data.encode(charset)
+              except (LookupError, UnicodeEncodeError) as e:
+                raise InputValidationError(
+                    f"Request body cannot be encoded as {charset!r}."
+                ) from e
+          elif isinstance(body_data, bytes):
+            body_kwargs["content"] = body_data
+          else:
+            body_kwargs["data"] = body_data
 
         # For multipart/form-data the Content-Type is left unset so httpx can
         # generate it from the `files` payload together with the required
         # boundary parameter. Forcing a boundary-less header here would make the
         # request body unparsable by the server.
-        if mime_type and mime_type != "multipart/form-data":
+        if base_mime_type and base_mime_type != "multipart/form-data":
           header_params["Content-Type"] = mime_type
         break  # Process only the first mime_type
 
@@ -669,7 +687,9 @@ class RestApiTool(BaseTool):
     Returns:
         The API response as a dictionary. HTTP, authorization, and URL
         validation failures are reported as an "error" entry rather than
-        raised.
+        raised. A 2xx response whose body is not JSON returns the raw body
+        as "text"; when that body is empty, a "message" also says so and
+        gives the status code.
     """
     # Prepare auth credentials for the API call
     tool_auth_handler = ToolAuthHandler.from_tool_context(
@@ -872,7 +892,16 @@ class RestApiTool(BaseTool):
       )
     except ValueError:
       self._logger.debug("API Response (non-JSON): %s", response.text)
-      return {"text": response.text}  # Return text if not JSON
+      if response.text.strip():
+        return {"text": response.text}  # Return text if not JSON
+      # The call succeeded, so the note goes under "message", never "error".
+      return {
+          "text": response.text,
+          "message": (
+              "The response body was empty. Status Code:"
+              f" {response.status_code}"
+          ),
+      }
 
   def _format_error_response(self, error_message: str) -> dict[str, str]:
     """Formats a tool execution error response dict."""

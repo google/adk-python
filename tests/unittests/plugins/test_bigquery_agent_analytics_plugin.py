@@ -42,23 +42,31 @@ from types import SimpleNamespace
 from typing import Any
 from unittest import mock
 import warnings
+import weakref
 
 from google.adk import tools as tools_lib
 from google.adk.agents import base_agent
 from google.adk.agents import llm_agent
 from google.adk.agents.callback_context import CallbackContext
 from google.adk.agents.invocation_context import InvocationContext
+from google.adk.agents.run_config import RunConfig
+from google.adk.apps.app import App
 from google.adk.events import event as event_lib
 from google.adk.events import event_actions as event_actions_lib
+from google.adk.models import base_llm
+from google.adk.models import cache_metadata as cache_metadata_lib
 from google.adk.models import google_llm
 from google.adk.models import llm_request as llm_request_lib
 from google.adk.models import llm_response as llm_response_lib
 from google.adk.platform import thread as platform_thread
 from google.adk.plugins import _bigquery_agent_analytics_eval_sql
 from google.adk.plugins import _callback_helpers
+from google.adk.plugins import base_plugin
 from google.adk.plugins import bigquery_agent_analytics_plugin
 from google.adk.plugins import plugin_manager as plugin_manager_lib
+from google.adk.runners import Runner
 from google.adk.sessions import base_session_service as base_session_service_lib
+from google.adk.sessions import in_memory_session_service
 from google.adk.sessions import session as session_lib
 from google.adk.tools import base_tool as base_tool_lib
 from google.adk.tools import function_tool
@@ -40191,6 +40199,5062 @@ class TestResponseTextKeyConfig:
       assert safe_row["is_truncated"] is False
     finally:
       bq_mod.TraceManager._finish_invocation(None)
+
+
+class _InMemoryRowSinkPlugin(
+    bigquery_agent_analytics_plugin.BigQueryAgentAnalyticsPlugin
+):
+  """BQAA subclass capturing prepared Arrow rows in memory without I/O."""
+
+  def __init__(
+      self,
+      name: str = "bigquery_agent_analytics",
+      table_id: str = TABLE_ID,
+      **config_kwargs: Any,
+  ):
+    config_params: dict[str, Any] = {
+        "create_views": False,
+        "auto_schema_upgrade": False,
+        "batch_size": 1,
+        "batch_flush_interval": 0.05,
+        "use_dedicated_background_loop": False,
+        "flush_on_run_end": True,
+    }
+    config_params.update(config_kwargs)
+    super().__init__(
+        project_id=PROJECT_ID,
+        dataset_id=DATASET_ID,
+        table_id=table_id,
+        config=bigquery_agent_analytics_plugin.BigQueryLoggerConfig(
+            **config_params
+        ),
+    )
+    self.name = name
+    self.captured_rows: list[dict[str, Any]] = []
+
+  async def _ensure_started(self) -> str:
+    if self._is_shutting_down:
+      return "aborted"
+    if not self._started:
+      bq_mod = bigquery_agent_analytics_plugin
+      self._schema = bq_mod._get_events_schema()
+      self.arrow_schema = bq_mod.to_arrow_schema(self._schema)
+      self.parser = bq_mod.HybridContentParser(
+          None, "", "", max_length=self.config.max_content_length
+      )
+      loop = asyncio.get_running_loop()
+      write_client = mock.MagicMock()
+      write_client.transport = mock.MagicMock(close=mock.MagicMock())
+
+      async def _fake_append(requests_iter, **kwargs):
+        del kwargs
+
+        async def _response_stream():
+          async for _ in requests_iter:
+            pass
+          resp = mock.MagicMock()
+          resp.row_errors = []
+          resp.error.code = 0
+          yield resp
+
+        return _response_stream()
+
+      write_client.append_rows.side_effect = _fake_append
+      bp = bq_mod.BatchProcessor(
+          write_client=write_client,
+          arrow_schema=self.arrow_schema,
+          write_stream=(
+              f"projects/{PROJECT_ID}/datasets/{DATASET_ID}/tables/"
+              f"{self.table_id}/streams/_default"
+          ),
+          batch_size=1,
+          flush_interval=0.05,
+          loop=loop,
+      )
+      orig_prepare = bp._prepare_arrow_batch
+
+      def _spy_prepare(rows: list[dict[str, Any]]):
+        for r in rows:
+          self.captured_rows.append(dict(r))
+        return orig_prepare(rows)
+
+      bp._prepare_arrow_batch = _spy_prepare  # type: ignore[method-assign]
+      await bp.start()
+      self._loop_state_by_loop[loop] = bq_mod._LoopState(
+          write_client=write_client, batch_processor=bp
+      )
+      self._started = True
+    return "ok"
+
+
+class _SimpleFakeLlm(base_llm.BaseLlm):
+  """Fake LLM returning fixed text with optional preprocess/error/wait hooks."""
+
+  model: str = "fake-gemini"
+
+  def __init__(
+      self,
+      response_text: str = "hello from model",
+      *,
+      model: str = "fake-gemini",
+      error: Exception | None = None,
+      preprocess_hook: (
+          Callable[[llm_request_lib.LlmRequest], Any] | None
+      ) = None,
+      entered: asyncio.Event | None = None,
+      block_until: asyncio.Event | None = None,
+  ):
+    super().__init__(model=model)
+    self._response_text = response_text
+    self._error = error
+    self._preprocess_hook = preprocess_hook
+    self._entered = entered
+    self._block_until = block_until
+
+  async def generate_content_async(
+      self, llm_request: llm_request_lib.LlmRequest, stream: bool = False
+  ):
+    del stream
+    if self._preprocess_hook is not None:
+      hook_result = self._preprocess_hook(llm_request)
+      if inspect.isawaitable(hook_result):
+        await hook_result
+    if self._entered is not None:
+      self._entered.set()
+    if self._block_until is not None:
+      await self._block_until.wait()
+    if self._error is not None:
+      raise self._error
+    yield llm_response_lib.LlmResponse(
+        content=types.Content(
+            role="model", parts=[types.Part(text=self._response_text)]
+        ),
+        finish_reason=types.FinishReason.STOP,
+    )
+
+
+class _LaterMutatingPlugin(base_plugin.BasePlugin):
+  """Later plugin mutating instructions, contents, and tools in before_model."""
+
+  def __init__(self, tag: str = "later"):
+    super().__init__(name=f"mutator_{tag}")
+    self._tag = tag
+
+  async def before_model_callback(
+      self,
+      *,
+      callback_context: CallbackContext,
+      llm_request: llm_request_lib.LlmRequest,
+  ) -> None:
+    del callback_context
+    llm_request.append_instructions([f"sys_{self._tag}"])
+    llm_request.contents.append(
+        types.Content(role="user", parts=[types.Part(text=f"msg_{self._tag}")])
+    )
+    fn_name = f"tool_{self._tag}"
+
+    def _dynamic_tool() -> str:
+      return "ok"
+
+    _dynamic_tool.__name__ = fn_name
+    llm_request.tools_dict[fn_name] = function_tool.FunctionTool(_dynamic_tool)
+    return None
+
+
+def _parse_json_field(val: Any) -> dict[str, Any]:
+  if isinstance(val, str):
+    return json.loads(val)
+  return val if isinstance(val, dict) else {}
+
+
+async def _make_direct_invocation_and_callback_ctx(
+    invocation_id: str,
+    agent_name: str = "direct_agent",
+    session_id: str = "s_direct",
+) -> tuple[InvocationContext, CallbackContext]:
+  session_service = in_memory_session_service.InMemorySessionService()
+  session = await session_service.create_session(
+      app_name="app", user_id="u", session_id=session_id
+  )
+  agent = llm_agent.LlmAgent(
+      name=agent_name,
+      model=_SimpleFakeLlm(),
+      instruction="Direct.",
+  )
+  inv = InvocationContext(
+      session_service=session_service,
+      invocation_id=invocation_id,
+      agent=agent,
+      session=session,
+      run_config=RunConfig(),
+  )
+  return inv, CallbackContext(
+      inv, event_actions=event_actions_lib.EventActions()
+  )
+
+
+async def _stage_held_request_in_child_task(
+    sink: _InMemoryRowSinkPlugin, cb_ctx: CallbackContext, text: str
+) -> None:
+  """Stages a held LLM_REQUEST inside an isolated child asyncio.Task."""
+
+  async def _stage() -> None:
+    bigquery_agent_analytics_plugin.TraceManager.push_span(cb_ctx, "agent")
+    await sink.before_model_callback(
+        callback_context=cb_ctx,
+        llm_request=llm_request_lib.LlmRequest(
+            model="fake-gemini",
+            contents=[
+                types.Content(role="user", parts=[types.Part(text=text)])
+            ],
+        ),
+    )
+
+  await asyncio.create_task(_stage())
+
+
+async def _run_single_turn_with_plugins(
+    agent: base_agent.BaseAgent,
+    plugins: list[base_plugin.BasePlugin],
+    *,
+    session_id: str,
+    user_text: str = "hi",
+    close_sinks: bool = True,
+) -> None:
+  """Runs one Runner turn with an InMemorySessionService and closes sinks."""
+  session_service = in_memory_session_service.InMemorySessionService()
+  await session_service.create_session(
+      app_name="app", user_id="u", session_id=session_id
+  )
+  runner = Runner(
+      app=App(name="app", root_agent=agent, plugins=plugins),
+      session_service=session_service,
+  )
+  try:
+    async for _ in runner.run_async(
+        user_id="u",
+        session_id=session_id,
+        new_message=types.Content(
+            role="user", parts=[types.Part(text=user_text)]
+        ),
+    ):
+      pass
+  finally:
+    if close_sinks:
+      for plugin in plugins:
+        if isinstance(plugin, _InMemoryRowSinkPlugin):
+          await plugin.close()
+
+
+class TestPostCallbackLlmRequestLogging:
+  """Tests deferred post-callback LLM_REQUEST capture and span cleanup."""
+
+  @pytest.mark.asyncio
+  async def test_llm_request_logs_mutations_from_later_plugins_agent_callbacks_and_labels(
+      self,
+  ):
+    """LLM_REQUEST captures later plugin, agent callback, and label mutations."""
+    sink = _InMemoryRowSinkPlugin()
+    mutator = _LaterMutatingPlugin("later")
+
+    def agent_bmc(
+        callback_context: CallbackContext,
+        llm_request: llm_request_lib.LlmRequest,
+    ) -> None:
+      del callback_context
+      llm_request.append_instructions(["sys_agent_cb"])
+      llm_request.contents.append(
+          types.Content(role="user", parts=[types.Part(text="msg_agent_cb")])
+      )
+
+    agent = llm_agent.LlmAgent(
+        name="root_agent",
+        model=_SimpleFakeLlm(),
+        instruction="Base instruction.",
+        before_model_callback=agent_bmc,
+    )
+    await _run_single_turn_with_plugins(
+        agent, [sink, mutator], session_id="s_post_cb"
+    )
+
+    event_types = [r["event_type"] for r in sink.captured_rows]
+    req_rows = [
+        r for r in sink.captured_rows if r["event_type"] == "LLM_REQUEST"
+    ]
+    resp_rows = [
+        r for r in sink.captured_rows if r["event_type"] == "LLM_RESPONSE"
+    ]
+    assert len(req_rows) == 1
+    assert len(resp_rows) == 1
+    assert event_types.index("LLM_REQUEST") < event_types.index("LLM_RESPONSE")
+    req_row = req_rows[0]
+    resp_row = resp_rows[0]
+    content = _parse_json_field(req_row["content"])
+    attrs = _parse_json_field(req_row["attributes"])
+    sys_prompt = content.get("system_prompt") or ""
+    prompt_dump = json.dumps(content.get("prompt"))
+    tool_names = [t["name"] for t in attrs.get("tools", [])]
+
+    assert "sys_later" in sys_prompt
+    assert "sys_agent_cb" in sys_prompt
+    assert "msg_later" in prompt_dump
+    assert "msg_agent_cb" in prompt_dump
+    assert "tool_later" in tool_names
+    assert (attrs.get("labels") or {}).get("adk_agent_name") == "root_agent"
+    assert req_row["span_id"] == resp_row["span_id"]
+
+  @pytest.mark.asyncio
+  async def test_computer_use_adapter_clearing_system_instruction_fails_closed_without_resurrecting_pii(
+      self,
+  ):
+    """computer_use adapter clearing system_instruction fails closed and never resurrects pre-callback PII."""
+    bq_mod = bigquery_agent_analytics_plugin
+    sink = _InMemoryRowSinkPlugin(name="bq_computer_use")
+    _, cb_ctx = await _make_direct_invocation_and_callback_ctx(
+        "inv_computer_use"
+    )
+    llm_request = llm_request_lib.LlmRequest(
+        model="fake-gemini",
+        contents=[types.Content(role="user", parts=[types.Part(text="click")])],
+        config=types.GenerateContentConfig(
+            system_instruction="PRE_CALLBACK_CU_PII_SECRET",
+            tools=[
+                types.Tool(
+                    computer_use=types.ComputerUse(
+                        environment=types.Environment.ENVIRONMENT_BROWSER
+                    )
+                )
+            ],
+        ),
+    )
+    bq_mod.TraceManager.push_span(cb_ctx, "agent")
+    try:
+      await sink.before_model_callback(
+          callback_context=cb_ctx, llm_request=llm_request
+      )
+      # Downstream callback redacts prompt, then adapter clears system_instruction.
+      llm_request.config.system_instruction = "REDACTED_CU_PROMPT"
+      llm_request.config.system_instruction = None
+      await sink.after_model_callback(
+          callback_context=cb_ctx,
+          llm_response=llm_response_lib.LlmResponse(
+              content=types.Content(
+                  role="model", parts=[types.Part(text="done")]
+              ),
+              finish_reason=types.FinishReason.STOP,
+          ),
+      )
+      await sink.flush()
+    finally:
+      await sink.close()
+      bq_mod.TraceManager.clear_stack()
+
+    assert llm_request.config.system_instruction is None
+    req_rows = [
+        r for r in sink.captured_rows if r["event_type"] == "LLM_REQUEST"
+    ]
+    assert len(req_rows) == 1
+    content = _parse_json_field(req_rows[0]["content"])
+    assert not content.get("system_prompt")
+    assert "PRE_CALLBACK_CU_PII_SECRET" not in json.dumps(content)
+
+  @pytest.mark.asyncio
+  async def test_non_computer_use_callback_clearing_system_instruction_is_respected(
+      self,
+  ):
+    """Intentional system_instruction=None without computer_use is not restored."""
+    bq_mod = bigquery_agent_analytics_plugin
+    sink = _InMemoryRowSinkPlugin(name="bq_clear_sys")
+    _, cb_ctx = await _make_direct_invocation_and_callback_ctx("inv_clear_sys")
+    llm_request = llm_request_lib.LlmRequest(
+        model="fake-gemini",
+        contents=[types.Content(role="user", parts=[types.Part(text="hi")])],
+        config=types.GenerateContentConfig(
+            system_instruction="Original system prompt"
+        ),
+    )
+    bq_mod.TraceManager.push_span(cb_ctx, "agent")
+    try:
+      await sink.before_model_callback(
+          callback_context=cb_ctx, llm_request=llm_request
+      )
+      # Later callback intentionally clears system_instruction.
+      llm_request.config.system_instruction = None
+      await sink.after_model_callback(
+          callback_context=cb_ctx,
+          llm_response=llm_response_lib.LlmResponse(
+              content=types.Content(
+                  role="model", parts=[types.Part(text="done")]
+              ),
+              finish_reason=types.FinishReason.STOP,
+          ),
+      )
+      await sink.flush()
+    finally:
+      await sink.close()
+      bq_mod.TraceManager.clear_stack()
+
+    req_rows = [
+        r for r in sink.captured_rows if r["event_type"] == "LLM_REQUEST"
+    ]
+    assert len(req_rows) == 1
+    assert not _parse_json_field(req_rows[0]["content"]).get("system_prompt")
+
+  @pytest.mark.asyncio
+  async def test_gemini_api_adapter_clearing_labels_fails_closed_while_vertex_preserves_labels(
+      self,
+  ):
+    """GEMINI_API clearing labels fails closed; Vertex AI logs finalized post-callback labels."""
+    bq_mod = bigquery_agent_analytics_plugin
+    sink_api = _InMemoryRowSinkPlugin(name="bq_gemini_api_labels")
+    _, cb_api = await _make_direct_invocation_and_callback_ctx("inv_labels_api")
+    req_api = llm_request_lib.LlmRequest(
+        model="gemini-2.5-flash",
+        contents=[types.Content(role="user", parts=[types.Part(text="hi")])],
+        config=types.GenerateContentConfig(
+            labels={"secret_tag": "PRE_CALLBACK_LABEL_PII"}
+        ),
+    )
+    real_gemini = google_llm.Gemini(model="gemini-2.5-flash")
+    bq_mod.TraceManager.push_span(cb_api, "agent")
+    try:
+      await sink_api.before_model_callback(
+          callback_context=cb_api, llm_request=req_api
+      )
+      with mock.patch.object(
+          google_llm.Gemini,
+          "_api_backend",
+          new_callable=mock.PropertyMock,
+          return_value=google_llm.GoogleLLMVariant.GEMINI_API,
+      ):
+        await real_gemini._preprocess_request(req_api)
+      assert req_api.config.labels is None
+      await sink_api.after_model_callback(
+          callback_context=cb_api,
+          llm_response=llm_response_lib.LlmResponse(
+              content=types.Content(
+                  role="model", parts=[types.Part(text="done")]
+              ),
+              finish_reason=types.FinishReason.STOP,
+          ),
+      )
+      await sink_api.flush()
+    finally:
+      await sink_api.close()
+      bq_mod.TraceManager.clear_stack()
+
+    api_reqs = [
+        r for r in sink_api.captured_rows if r["event_type"] == "LLM_REQUEST"
+    ]
+    assert len(api_reqs) == 1
+    api_attrs = _parse_json_field(api_reqs[0]["attributes"])
+    assert "labels" not in api_attrs
+    assert "PRE_CALLBACK_LABEL_PII" not in json.dumps(api_attrs)
+
+    sink_vertex = _InMemoryRowSinkPlugin(name="bq_vertex_labels")
+    _, cb_vertex = await _make_direct_invocation_and_callback_ctx(
+        "inv_labels_vertex"
+    )
+    req_vertex = llm_request_lib.LlmRequest(
+        model="gemini-2.5-flash",
+        contents=[types.Content(role="user", parts=[types.Part(text="hi")])],
+        config=types.GenerateContentConfig(labels={"env": "staging"}),
+    )
+    bq_mod.TraceManager.push_span(cb_vertex, "agent")
+    try:
+      await sink_vertex.before_model_callback(
+          callback_context=cb_vertex, llm_request=req_vertex
+      )
+      req_vertex.config.labels = {"env": "prod", "redacted": "true"}
+      with mock.patch.object(
+          google_llm.Gemini,
+          "_api_backend",
+          new_callable=mock.PropertyMock,
+          return_value=google_llm.GoogleLLMVariant.VERTEX_AI,
+      ):
+        await real_gemini._preprocess_request(req_vertex)
+      await sink_vertex.after_model_callback(
+          callback_context=cb_vertex,
+          llm_response=llm_response_lib.LlmResponse(
+              content=types.Content(
+                  role="model", parts=[types.Part(text="done")]
+              ),
+              finish_reason=types.FinishReason.STOP,
+          ),
+      )
+      await sink_vertex.flush()
+    finally:
+      await sink_vertex.close()
+      bq_mod.TraceManager.clear_stack()
+
+    vertex_reqs = [
+        r for r in sink_vertex.captured_rows if r["event_type"] == "LLM_REQUEST"
+    ]
+    assert len(vertex_reqs) == 1
+    assert _parse_json_field(vertex_reqs[0]["attributes"]).get("labels") == {
+        "env": "prod",
+        "redacted": "true",
+    }
+
+  @pytest.mark.asyncio
+  async def test_held_llm_request_preserves_staging_timestamp_on_deferred_drain(
+      self, monkeypatch
+  ):
+    """Deferred LLM_REQUEST preserves before_model staging time, not emit time."""
+    bq_mod = bigquery_agent_analytics_plugin
+    t_stage = datetime.datetime(
+        2026, 6, 1, 12, 0, 0, tzinfo=datetime.timezone.utc
+    )
+    t_emit = datetime.datetime(
+        2026, 6, 1, 12, 0, 42, tzinfo=datetime.timezone.utc
+    )
+    clock_now = [t_stage]
+
+    class _ControlledDatetime(datetime.datetime):
+
+      @classmethod
+      def now(cls, tz=None):
+        return clock_now[0]
+
+    monkeypatch.setattr(bq_mod, "datetime", _ControlledDatetime)
+
+    sink = _InMemoryRowSinkPlugin(name="bq_ts")
+    _, cb_ctx = await _make_direct_invocation_and_callback_ctx("inv_ts")
+    bq_mod.TraceManager.push_span(cb_ctx, "agent")
+    try:
+      await sink.before_model_callback(
+          callback_context=cb_ctx,
+          llm_request=llm_request_lib.LlmRequest(
+              model="fake-gemini",
+              contents=[
+                  types.Content(role="user", parts=[types.Part(text="p")])
+              ],
+          ),
+      )
+      clock_now[0] = t_emit
+      await sink.close()
+    finally:
+      bq_mod.TraceManager.clear_stack()
+
+    req_rows = [
+        r for r in sink.captured_rows if r["event_type"] == "LLM_REQUEST"
+    ]
+    assert len(req_rows) == 1
+    assert req_rows[0]["timestamp"] == t_stage
+    assert req_rows[0]["timestamp"] != t_emit
+
+  @pytest.mark.asyncio
+  async def test_two_bqaa_plugins_and_agent_tool_isolate_held_requests(self):
+    """Multiple BQAA plugins and nested AgentTool keep held requests isolated."""
+    sink1 = _InMemoryRowSinkPlugin(name="bq_one", table_id="t_one")
+    sink2 = _InMemoryRowSinkPlugin(name="bq_two", table_id="t_two")
+    mutator = _LaterMutatingPlugin("shared")
+
+    child_agent = llm_agent.LlmAgent(
+        name="child_agent",
+        model=_SimpleFakeLlm(response_text="child_ans"),
+        instruction="Child.",
+    )
+    child_tool = AgentTool(agent=child_agent)
+    parent_calls = 0
+
+    class _ParentLlm(base_llm.BaseLlm):
+      model: str = "parent-llm"
+
+      async def generate_content_async(self, llm_request, stream=False):
+        del llm_request, stream
+        nonlocal parent_calls
+        parent_calls += 1
+        if parent_calls == 1:
+          yield llm_response_lib.LlmResponse(
+              content=types.Content(
+                  role="model",
+                  parts=[
+                      types.Part(
+                          function_call=types.FunctionCall(
+                              name="child_agent", args={"request": "sub task"}
+                          )
+                      )
+                  ],
+              ),
+              finish_reason=types.FinishReason.STOP,
+          )
+        else:
+          yield llm_response_lib.LlmResponse(
+              content=types.Content(
+                  role="model", parts=[types.Part(text="ok")]
+              ),
+              finish_reason=types.FinishReason.STOP,
+          )
+
+    parent = llm_agent.LlmAgent(
+        name="parent_agent",
+        model=_ParentLlm(model="parent-llm"),
+        instruction="Parent.",
+        tools=[child_tool],
+    )
+    await _run_single_turn_with_plugins(
+        parent,
+        [sink1, sink2, mutator],
+        session_id="s_two_plugins",
+        user_text="go",
+    )
+
+    for sink in (sink1, sink2):
+      reqs = [r for r in sink.captured_rows if r["event_type"] == "LLM_REQUEST"]
+      assert len(reqs) == 3
+      for row in reqs:
+        sys_prompt = (
+            _parse_json_field(row["content"]).get("system_prompt") or ""
+        )
+        assert "sys_shared" in sys_prompt
+
+  @pytest.mark.asyncio
+  async def test_pickle_roundtrip_and_post_unpickle_before_model_flush(self):
+    """Unpickled plugin restores held-request locks and flushes normally."""
+    bq_mod = bigquery_agent_analytics_plugin
+    original = _InMemoryRowSinkPlugin(name="bq_pickle")
+    unpickled = pickle.loads(pickle.dumps(original))
+    assert unpickled.project_id == PROJECT_ID
+    assert unpickled.table_id == TABLE_ID
+    assert unpickled._held_llm_requests == []
+
+    _, cb_ctx = await _make_direct_invocation_and_callback_ctx("inv_unpickled")
+    bq_mod.TraceManager.push_span(cb_ctx, "agent")
+    try:
+      await unpickled.before_model_callback(
+          callback_context=cb_ctx,
+          llm_request=llm_request_lib.LlmRequest(
+              model="fake-gemini",
+              contents=[
+                  types.Content(role="user", parts=[types.Part(text="after")])
+              ],
+          ),
+      )
+      await unpickled.flush()
+    finally:
+      await unpickled.close()
+      bq_mod.TraceManager.clear_stack()
+
+    assert [r["event_type"] for r in unpickled.captured_rows] == ["LLM_REQUEST"]
+
+  @pytest.mark.asyncio
+  async def test_reset_runtime_state_allows_subsequent_before_model_flush(self):
+    """_reset_runtime_state reinitializes held-request state cleanly."""
+    bq_mod = bigquery_agent_analytics_plugin
+    sink = _InMemoryRowSinkPlugin(name="bq_fork_reset")
+    _, cb_ctx1 = await _make_direct_invocation_and_callback_ctx("inv_pre_reset")
+    _, cb_ctx2 = await _make_direct_invocation_and_callback_ctx(
+        "inv_post_reset"
+    )
+    bq_mod.TraceManager.push_span(cb_ctx1, "agent")
+    try:
+      await sink.before_model_callback(
+          callback_context=cb_ctx1,
+          llm_request=llm_request_lib.LlmRequest(model="fake-gemini"),
+      )
+      assert len(sink._held_llm_requests) == 1
+      sink._reset_runtime_state()
+      assert sink._held_llm_requests == []
+
+      await sink.before_model_callback(
+          callback_context=cb_ctx2,
+          llm_request=llm_request_lib.LlmRequest(
+              model="fake-gemini",
+              contents=[
+                  types.Content(
+                      role="user", parts=[types.Part(text="post_reset")]
+                  )
+              ],
+          ),
+      )
+      await sink.flush()
+    finally:
+      await sink.close()
+      bq_mod.TraceManager.clear_stack()
+
+    reqs = [r for r in sink.captured_rows if r["event_type"] == "LLM_REQUEST"]
+    assert len(reqs) == 1
+    assert "post_reset" in json.dumps(
+        _parse_json_field(reqs[0]["content"]).get("prompt")
+    )
+
+  @pytest.mark.asyncio
+  async def test_short_circuited_text_response_orders_llm_request_and_unwinds_agent_span(
+      self,
+  ):
+    """Short-circuit text response logs LLM_REQUEST before AGENT_RESPONSE."""
+
+    class _ShortCircuitTextPlugin(base_plugin.BasePlugin):
+
+      def __init__(self):
+        super().__init__(name="sc_text")
+
+      async def before_model_callback(self, *, callback_context, llm_request):
+        del callback_context
+        llm_request.append_instructions(["sc_seen"])
+        return llm_response_lib.LlmResponse(
+            content=types.Content(
+                role="model", parts=[types.Part(text="cached")]
+            )
+        )
+
+    sink_sc = _InMemoryRowSinkPlugin(name="bq_sc")
+    agent_sc = llm_agent.LlmAgent(
+        name="sc_agent", model=_SimpleFakeLlm(), instruction="SC."
+    )
+    await _run_single_turn_with_plugins(
+        agent_sc, [sink_sc, _ShortCircuitTextPlugin()], session_id="s_sc_text"
+    )
+
+    sc_types = [r["event_type"] for r in sink_sc.captured_rows]
+    assert "LLM_REQUEST" in sc_types
+    assert sc_types.index("LLM_REQUEST") < sc_types.index("AGENT_RESPONSE")
+    sc_req = next(
+        r for r in sink_sc.captured_rows if r["event_type"] == "LLM_REQUEST"
+    )
+    assert "sc_seen" in (
+        _parse_json_field(sc_req["content"]).get("system_prompt") or ""
+    )
+    sc_agent_start = next(
+        r for r in sink_sc.captured_rows if r["event_type"] == "AGENT_STARTING"
+    )
+    sc_agent_done = next(
+        r for r in sink_sc.captured_rows if r["event_type"] == "AGENT_COMPLETED"
+    )
+    assert sc_agent_done["span_id"] == sc_agent_start["span_id"]
+
+  @pytest.mark.asyncio
+  async def test_short_circuited_transfer_orders_llm_request_before_agent_transfer(
+      self,
+  ):
+    """Short-circuit transfer logs parent LLM_REQUEST before AGENT_TRANSFER."""
+
+    class _ShortCircuitTransferPlugin(base_plugin.BasePlugin):
+
+      def __init__(self):
+        super().__init__(name="sc_transfer")
+        self.called = False
+
+      async def before_model_callback(self, *, callback_context, llm_request):
+        del callback_context
+        llm_request.append_instructions(["transfer_seen"])
+        if not self.called:
+          self.called = True
+          return llm_response_lib.LlmResponse(
+              content=types.Content(
+                  role="model",
+                  parts=[
+                      types.Part(
+                          function_call=types.FunctionCall(
+                              name="transfer_to_agent",
+                              args={"agent_name": "sub_target"},
+                          )
+                      )
+                  ],
+              )
+          )
+        return None
+
+    sink_tr = _InMemoryRowSinkPlugin(name="bq_tr")
+    sub_target = llm_agent.LlmAgent(
+        name="sub_target", model=_SimpleFakeLlm(), instruction="Sub."
+    )
+    parent_tr = llm_agent.LlmAgent(
+        name="parent_tr",
+        model=_SimpleFakeLlm(),
+        instruction="Parent.",
+        sub_agents=[sub_target],
+    )
+    await _run_single_turn_with_plugins(
+        parent_tr,
+        [sink_tr, _ShortCircuitTransferPlugin()],
+        session_id="s_sc_transfer",
+        user_text="transfer",
+    )
+
+    tr_events = [(r["event_type"], r["agent"]) for r in sink_tr.captured_rows]
+    parent_reqs = [
+        r
+        for r in sink_tr.captured_rows
+        if r["event_type"] == "LLM_REQUEST" and r["agent"] == "parent_tr"
+    ]
+    assert len(parent_reqs) == 1
+    assert "transfer_seen" in (
+        _parse_json_field(parent_reqs[0]["content"]).get("system_prompt") or ""
+    )
+    assert tr_events.index(("LLM_REQUEST", "parent_tr")) < tr_events.index(
+        ("AGENT_TRANSFER", "parent_tr")
+    )
+
+  @pytest.mark.asyncio
+  async def test_raising_before_model_logs_mutated_llm_request_before_agent_error_and_unwinds_spans(
+      self,
+  ):
+    """Raising before_model logs mutated LLM_REQUEST before AGENT_ERROR."""
+    session_service = in_memory_session_service.InMemorySessionService()
+
+    class _RaisingBeforeModelPlugin(base_plugin.BasePlugin):
+
+      def __init__(self):
+        super().__init__(name="raiser")
+
+      async def before_model_callback(self, *, callback_context, llm_request):
+        del callback_context
+        llm_request.append_instructions(["before_boom"])
+        raise ValueError("boom in before_model")
+
+    sink_err = _InMemoryRowSinkPlugin(name="bq_err")
+    agent_err = llm_agent.LlmAgent(
+        name="err_agent", model=_SimpleFakeLlm(), instruction="Err."
+    )
+    await session_service.create_session(
+        app_name="app", user_id="u", session_id="s_sc_err"
+    )
+    runner_err = Runner(
+        app=App(
+            name="app",
+            root_agent=agent_err,
+            plugins=[sink_err, _RaisingBeforeModelPlugin()],
+        ),
+        session_service=session_service,
+    )
+    try:
+      with pytest.raises(RuntimeError, match="boom in before_model"):
+        async for _ in runner_err.run_async(
+            user_id="u",
+            session_id="s_sc_err",
+            new_message=types.Content(
+                role="user", parts=[types.Part(text="hi")]
+            ),
+        ):
+          pass
+    finally:
+      await sink_err.close()
+
+    event_types = [r["event_type"] for r in sink_err.captured_rows]
+    llm_reqs = [
+        r for r in sink_err.captured_rows if r["event_type"] == "LLM_REQUEST"
+    ]
+    assert len(llm_reqs) == 1
+    assert event_types.index("LLM_REQUEST") < event_types.index("AGENT_ERROR")
+    assert "before_boom" in (
+        _parse_json_field(llm_reqs[0]["content"]).get("system_prompt") or ""
+    )
+
+    err_agent_start = next(
+        r for r in sink_err.captured_rows if r["event_type"] == "AGENT_STARTING"
+    )
+    err_agent_error = next(
+        r for r in sink_err.captured_rows if r["event_type"] == "AGENT_ERROR"
+    )
+    err_inv_start = next(
+        r
+        for r in sink_err.captured_rows
+        if r["event_type"] == "INVOCATION_STARTING"
+    )
+    err_inv_error = next(
+        r
+        for r in sink_err.captured_rows
+        if r["event_type"] == "INVOCATION_ERROR"
+    )
+    assert err_agent_error["span_id"] == err_agent_start["span_id"]
+    assert err_inv_error["span_id"] == err_inv_start["span_id"]
+
+  @pytest.mark.asyncio
+  async def test_on_model_error_callback_logs_llm_request_before_llm_error_with_same_span(
+      self,
+  ):
+    """Model failure drains LLM_REQUEST before LLM_ERROR with matching span_id."""
+    sink = _InMemoryRowSinkPlugin(name="bq_model_err")
+    mutator = _LaterMutatingPlugin("err_mut")
+    agent = llm_agent.LlmAgent(
+        name="model_err_agent",
+        model=_SimpleFakeLlm(error=RuntimeError("model down")),
+        instruction="Base.",
+    )
+    session_service = in_memory_session_service.InMemorySessionService()
+    await session_service.create_session(
+        app_name="app", user_id="u", session_id="s_model_err"
+    )
+    runner = Runner(
+        app=App(name="app", root_agent=agent, plugins=[sink, mutator]),
+        session_service=session_service,
+    )
+    try:
+      with pytest.raises(RuntimeError, match="model down"):
+        async for _ in runner.run_async(
+            user_id="u",
+            session_id="s_model_err",
+            new_message=types.Content(
+                role="user", parts=[types.Part(text="hi")]
+            ),
+        ):
+          pass
+    finally:
+      await sink.close()
+
+    event_types = [r["event_type"] for r in sink.captured_rows]
+    req_rows = [
+        r for r in sink.captured_rows if r["event_type"] == "LLM_REQUEST"
+    ]
+    err_rows = [r for r in sink.captured_rows if r["event_type"] == "LLM_ERROR"]
+    assert len(req_rows) == 1
+    assert len(err_rows) == 1
+    assert event_types.index("LLM_REQUEST") < event_types.index("LLM_ERROR")
+    assert req_rows[0]["span_id"] == err_rows[0]["span_id"]
+    assert "sys_err_mut" in (
+        _parse_json_field(req_rows[0]["content"]).get("system_prompt") or ""
+    )
+
+  @pytest.mark.asyncio
+  async def test_after_agent_callback_drains_held_request_and_pops_llm_span(
+      self,
+  ):
+    """after_agent_callback drains held LLM_REQUEST and pops dangling llm span."""
+    bq_mod = bigquery_agent_analytics_plugin
+    sink = _InMemoryRowSinkPlugin(name="bq_after_agent")
+    inv_ctx, cb_ctx = await _make_direct_invocation_and_callback_ctx(
+        "inv_after_agent"
+    )
+    bq_mod.TraceManager.push_span(cb_ctx, "agent")
+    agent_span_id = bq_mod.TraceManager.get_current_span_id()
+    try:
+      await sink.before_model_callback(
+          callback_context=cb_ctx,
+          llm_request=llm_request_lib.LlmRequest(
+              model="fake-gemini",
+              contents=[
+                  types.Content(
+                      role="user", parts=[types.Part(text="after_agent_msg")]
+                  )
+              ],
+          ),
+      )
+      await sink.after_agent_callback(
+          agent=inv_ctx.agent, callback_context=cb_ctx
+      )
+      await sink.flush()
+    finally:
+      await sink.close()
+      bq_mod.TraceManager.clear_stack()
+
+    event_types = [r["event_type"] for r in sink.captured_rows]
+    assert event_types == ["LLM_REQUEST", "AGENT_COMPLETED"]
+    assert sink.captured_rows[1]["span_id"] == agent_span_id
+
+  @pytest.mark.asyncio
+  async def test_cross_task_after_run_callback_drains_held_request_by_invocation_id(
+      self,
+  ):
+    """after_run_callback drains held requests staged in a child task."""
+    bq_mod = bigquery_agent_analytics_plugin
+    sink = _InMemoryRowSinkPlugin(name="bq_cross_after_run")
+    inv_target, cb_target = await _make_direct_invocation_and_callback_ctx(
+        "inv_target_run"
+    )
+    _, cb_other = await _make_direct_invocation_and_callback_ctx(
+        "inv_other_run"
+    )
+    other_staged = asyncio.Event()
+    release_other = asyncio.Event()
+
+    async def _active_other_task() -> None:
+      bq_mod.TraceManager.push_span(cb_other, "agent")
+      await sink.before_model_callback(
+          callback_context=cb_other,
+          llm_request=llm_request_lib.LlmRequest(
+              model="fake-gemini",
+              contents=[
+                  types.Content(
+                      role="user", parts=[types.Part(text="other_prompt")]
+                  )
+              ],
+          ),
+      )
+      other_staged.set()
+      await release_other.wait()
+
+    other_task = asyncio.create_task(
+        _active_other_task(), context=contextvars.Context()
+    )
+    try:
+      await _stage_held_request_in_child_task(sink, cb_target, "target_prompt")
+      await other_staged.wait()
+      await sink.after_run_callback(invocation_context=inv_target)
+      await sink.flush()
+      # Other active invocation remains queued until its own drain or shutdown.
+      assert len(sink._held_llm_requests) == 1
+      assert sink._held_llm_requests[0].invocation_id == "inv_other_run"
+      rows_before_close = list(sink.captured_rows)
+    finally:
+      release_other.set()
+      await other_task
+      await sink.close()
+      bq_mod.TraceManager.clear_stack()
+
+    event_types = [r["event_type"] for r in rows_before_close]
+    assert "LLM_REQUEST" in event_types
+    assert event_types.index("LLM_REQUEST") < event_types.index(
+        "INVOCATION_COMPLETED"
+    )
+    reqs = [r for r in rows_before_close if r["event_type"] == "LLM_REQUEST"]
+    assert len(reqs) == 1
+    assert "target_prompt" in json.dumps(
+        _parse_json_field(reqs[0]["content"]).get("prompt")
+    )
+
+  @pytest.mark.asyncio
+  async def test_cross_task_on_run_error_callback_drains_held_request_by_invocation_id(
+      self,
+  ):
+    """on_run_error_callback drains held requests staged in a child task."""
+    bq_mod = bigquery_agent_analytics_plugin
+    sink = _InMemoryRowSinkPlugin(name="bq_cross_run_err")
+    inv_target, cb_target = await _make_direct_invocation_and_callback_ctx(
+        "inv_target_err"
+    )
+    _, cb_other = await _make_direct_invocation_and_callback_ctx(
+        "inv_other_err"
+    )
+    other_staged = asyncio.Event()
+    release_other = asyncio.Event()
+
+    async def _active_other_err_task() -> None:
+      bq_mod.TraceManager.push_span(cb_other, "agent")
+      await sink.before_model_callback(
+          callback_context=cb_other,
+          llm_request=llm_request_lib.LlmRequest(
+              model="fake-gemini",
+              contents=[
+                  types.Content(
+                      role="user", parts=[types.Part(text="other_err_prompt")]
+                  )
+              ],
+          ),
+      )
+      other_staged.set()
+      await release_other.wait()
+
+    other_task = asyncio.create_task(
+        _active_other_err_task(), context=contextvars.Context()
+    )
+    try:
+      await _stage_held_request_in_child_task(
+          sink, cb_target, "target_err_prompt"
+      )
+      await other_staged.wait()
+      await sink.on_run_error_callback(
+          invocation_context=inv_target, error=RuntimeError("run boom")
+      )
+      await sink.flush()
+      assert len(sink._held_llm_requests) == 1
+      assert sink._held_llm_requests[0].invocation_id == "inv_other_err"
+      rows_before_close = list(sink.captured_rows)
+    finally:
+      release_other.set()
+      await other_task
+      await sink.close()
+      bq_mod.TraceManager.clear_stack()
+
+    event_types = [r["event_type"] for r in rows_before_close]
+    assert "LLM_REQUEST" in event_types
+    assert event_types.index("LLM_REQUEST") < event_types.index(
+        "INVOCATION_ERROR"
+    )
+    reqs = [r for r in rows_before_close if r["event_type"] == "LLM_REQUEST"]
+    assert len(reqs) == 1
+    assert "target_err_prompt" in json.dumps(
+        _parse_json_field(reqs[0]["content"]).get("prompt")
+    )
+
+  @pytest.mark.asyncio
+  async def test_max_held_llm_requests_eviction_logs_warning_and_keeps_newest(
+      self, monkeypatch, caplog
+  ):
+    """Reaching _MAX_HELD_LLM_REQUESTS with live tasks logs a warning and keeps newest."""
+    bq_mod = bigquery_agent_analytics_plugin
+    monkeypatch.setattr(bq_mod, "_MAX_HELD_LLM_REQUESTS", 3)
+    sink = _InMemoryRowSinkPlugin(name="bq_evict")
+    release_tasks = asyncio.Event()
+    tasks: list[asyncio.Task[None]] = []
+
+    async def _stage_live_task(idx: int, staged: asyncio.Event) -> None:
+      _, cb_ctx = await _make_direct_invocation_and_callback_ctx(
+          f"inv_evict_{idx}"
+      )
+      bq_mod.TraceManager.push_span(cb_ctx, "agent")
+      await sink.before_model_callback(
+          callback_context=cb_ctx,
+          llm_request=llm_request_lib.LlmRequest(model="fake-gemini"),
+      )
+      staged.set()
+      await release_tasks.wait()
+
+    try:
+      with caplog.at_level(logging.WARNING):
+        for i in range(4):
+          staged = asyncio.Event()
+          tasks.append(
+              asyncio.create_task(
+                  _stage_live_task(i, staged), context=contextvars.Context()
+              )
+          )
+          await staged.wait()
+      kept_ids = [h.invocation_id for h in sink._held_llm_requests]
+    finally:
+      release_tasks.set()
+      if tasks:
+        await asyncio.gather(*tasks, return_exceptions=True)
+      await sink.close()
+      bq_mod.TraceManager.clear_stack()
+
+    assert kept_ids == ["inv_evict_1", "inv_evict_2", "inv_evict_3"]
+    assert any(
+        "Dropping cross-task and shutdown tracking for the oldest 1 held"
+        " LLM_REQUEST entry(s) after reaching cap 3; same-task boundaries may"
+        " still emit them."
+        in rec.message
+        for rec in caplog.records
+    )
+
+  @pytest.mark.asyncio
+  async def test_direct_before_model_with_close_only_flushes_held_request(self):
+    """Direct before_model_callback + close() drains held LLM_REQUEST once."""
+    bq_mod = bigquery_agent_analytics_plugin
+    sink_close = _InMemoryRowSinkPlugin(name="bq_close_only")
+    _, ctx_close = await _make_direct_invocation_and_callback_ctx(
+        "inv_close_only"
+    )
+    bq_mod.TraceManager.push_span(ctx_close, "agent")
+    try:
+      await sink_close.before_model_callback(
+          callback_context=ctx_close,
+          llm_request=llm_request_lib.LlmRequest(
+              model="fake-gemini",
+              contents=[
+                  types.Content(role="user", parts=[types.Part(text="p")])
+              ],
+          ),
+      )
+      await sink_close.close()
+    finally:
+      bq_mod.TraceManager.clear_stack()
+
+    assert [r["event_type"] for r in sink_close.captured_rows] == [
+        "LLM_REQUEST"
+    ]
+
+  @pytest.mark.asyncio
+  async def test_direct_before_model_flush_then_close_emits_once(self):
+    """Direct before_model_callback + flush() + close() does not double-log."""
+    bq_mod = bigquery_agent_analytics_plugin
+    sink_flush = _InMemoryRowSinkPlugin(name="bq_flush_then_close")
+    _, ctx_flush = await _make_direct_invocation_and_callback_ctx(
+        "inv_flush_then_close"
+    )
+    bq_mod.TraceManager.push_span(ctx_flush, "agent")
+    try:
+      await sink_flush.before_model_callback(
+          callback_context=ctx_flush,
+          llm_request=llm_request_lib.LlmRequest(
+              model="fake-gemini",
+              contents=[
+                  types.Content(role="user", parts=[types.Part(text="p")])
+              ],
+          ),
+      )
+      await sink_flush.flush()
+      await sink_flush.close()
+    finally:
+      bq_mod.TraceManager.clear_stack()
+
+    assert [r["event_type"] for r in sink_flush.captured_rows] == [
+        "LLM_REQUEST"
+    ]
+
+  @pytest.mark.asyncio
+  async def test_concurrent_shutdown_drains_held_request_without_shutdown_race(
+      self,
+  ):
+    """Two concurrent shutdown() calls serialize held-request drain cleanly."""
+    bq_mod = bigquery_agent_analytics_plugin
+    sink = _InMemoryRowSinkPlugin(name="bq_concurrent_shutdown")
+    _, cb_ctx = await _make_direct_invocation_and_callback_ctx(
+        "inv_concurrent_shutdown"
+    )
+    entered_log_event = asyncio.Event()
+    release_log_event = asyncio.Event()
+    orig_log_event = sink._log_event
+
+    async def _gated_log_event(*args, **kwargs):
+      entered_log_event.set()
+      await release_log_event.wait()
+      await orig_log_event(*args, **kwargs)
+
+    sink._log_event = _gated_log_event  # type: ignore[method-assign]
+    bq_mod.TraceManager.push_span(cb_ctx, "agent")
+    try:
+      await sink.before_model_callback(
+          callback_context=cb_ctx,
+          llm_request=llm_request_lib.LlmRequest(
+              model="fake-gemini",
+              contents=[
+                  types.Content(role="user", parts=[types.Part(text="race")])
+              ],
+          ),
+      )
+      shutdown_task_1 = asyncio.create_task(sink.shutdown())
+      await entered_log_event.wait()
+      # Second caller arrives while first owner is suspended inside _log_event.
+      shutdown_task_2 = asyncio.create_task(sink.shutdown())
+      await asyncio.sleep(0)
+      assert not shutdown_task_2.done()
+      assert sink._is_shutting_down is False
+      release_log_event.set()
+      await asyncio.gather(shutdown_task_1, shutdown_task_2)
+    finally:
+      bq_mod.TraceManager.clear_stack()
+
+    assert [r["event_type"] for r in sink.captured_rows] == ["LLM_REQUEST"]
+    assert sink.get_drop_stats().get("shutdown_race", 0) == 0
+
+  @pytest.mark.asyncio
+  async def test_shutdown_on_unstarted_plugin_without_held_requests_skips_startup(
+      self,
+  ):
+    """shutdown() on an unstarted plugin with no held requests skips startup."""
+    sink = _InMemoryRowSinkPlugin(name="bq_unstarted_shutdown")
+    ensure_started_mock = mock.AsyncMock(return_value="ok")
+    sink._ensure_started = ensure_started_mock  # type: ignore[method-assign]
+
+    await sink.shutdown()
+
+    ensure_started_mock.assert_not_awaited()
+    assert sink.captured_rows == []
+
+  @pytest.mark.asyncio
+  async def test_mock_tools_and_non_iterable_tools_never_resurrect_cleared_system_instruction(
+      self,
+  ):
+    """Generic mock tools or non-iterable config.tools never resurrect cleared prompt."""
+    bq_mod = bigquery_agent_analytics_plugin
+    for idx, bad_tools in enumerate(
+        ([mock.MagicMock()], 123),
+        start=1,
+    ):
+      sink = _InMemoryRowSinkPlugin(name=f"bq_mock_tools_{idx}")
+      _, cb_ctx = await _make_direct_invocation_and_callback_ctx(
+          f"inv_mock_tools_{idx}"
+      )
+      req = SimpleNamespace(
+          model="fake-gemini",
+          contents=[
+              types.Content(role="user", parts=[types.Part(text="hello")])
+          ],
+          config=SimpleNamespace(
+              system_instruction="Should not be restored",
+              tools=bad_tools,
+              labels=None,
+          ),
+          tools_dict={},
+      )
+      bq_mod.TraceManager.push_span(cb_ctx, "agent")
+      try:
+        await sink.before_model_callback(
+            callback_context=cb_ctx,
+            llm_request=req,  # type: ignore[arg-type]
+        )
+        req.config.system_instruction = None
+        await sink.after_model_callback(
+            callback_context=cb_ctx,
+            llm_response=llm_response_lib.LlmResponse(
+                content=types.Content(
+                    role="model", parts=[types.Part(text="done")]
+                ),
+                finish_reason=types.FinishReason.STOP,
+            ),
+        )
+        await sink.flush()
+      finally:
+        await sink.close()
+        bq_mod.TraceManager.clear_stack()
+
+      req_rows = [
+          r for r in sink.captured_rows if r["event_type"] == "LLM_REQUEST"
+      ]
+      assert len(req_rows) == 1
+      assert "Should not be restored" not in str(req_rows[0]["content"])
+
+  @pytest.mark.asyncio
+  @pytest.mark.parametrize("request_kind", ["mock_spec", "namespace"])
+  async def test_gemma_3_restore_preserves_fields_on_non_basemodel_requests(
+      self, request_kind: str
+  ):
+    """Restoring Gemma 3 wire prompt on mock/namespace preserves model and unwraps contents."""
+    bq_mod = bigquery_agent_analytics_plugin
+    sink = _InMemoryRowSinkPlugin(name=f"bq_gemma_nbm_{request_kind}")
+    _, cb_ctx = await _make_direct_invocation_and_callback_ctx(
+        f"inv_gemma_nbm_{request_kind}"
+    )
+    gemma_config = types.GenerateContentConfig(
+        system_instruction="Pre-callback Gemma prompt"
+    )
+    orig_user_turn = types.Content(
+        role="user", parts=[types.Part(text="keep_my_prompt")]
+    )
+    prepended_sys_turn = types.Content(
+        role="user", parts=[types.Part(text="Post-callback Gemma prompt")]
+    )
+    if request_kind == "mock_spec":
+      req: Any = mock.MagicMock(spec=llm_request_lib.LlmRequest)
+      req.model = "gemma-3-27b-it"
+      req.contents = [orig_user_turn]
+      req.config = gemma_config
+      req.tools_dict = {}
+    else:
+      req = SimpleNamespace(
+          model="gemma-3-27b-it",
+          contents=[orig_user_turn],
+          config=gemma_config,
+          tools_dict={},
+      )
+
+    bq_mod.TraceManager.push_span(cb_ctx, "agent")
+    try:
+      await sink.before_model_callback(callback_context=cb_ctx, llm_request=req)
+      req.config.system_instruction = None
+      req.contents = [prepended_sys_turn, orig_user_turn]
+      held_entry = sink._held_llm_requests[-1]
+      # Non-model boundaries must not restore cleared system_instruction.
+      assert (
+          bq_mod._restore_adapter_mutated_request(
+              req, held_entry, from_model_boundary=False
+          )
+          is req
+      )
+      restored = bq_mod._restore_adapter_mutated_request(
+          req, held_entry, from_model_boundary=True
+      )
+      assert restored.model == req.model
+      assert restored.contents == [orig_user_turn]
+      assert restored.config.system_instruction == "Post-callback Gemma prompt"
+      assert req.config.system_instruction is None
+      await sink.after_model_callback(
+          callback_context=cb_ctx,
+          llm_response=llm_response_lib.LlmResponse(
+              content=types.Content(
+                  role="model", parts=[types.Part(text="done")]
+              ),
+              finish_reason=types.FinishReason.STOP,
+          ),
+      )
+      await sink.flush()
+    finally:
+      await sink.close()
+      bq_mod.TraceManager.clear_stack()
+
+    assert req.config.system_instruction is None
+    req_rows = [
+        r for r in sink.captured_rows if r["event_type"] == "LLM_REQUEST"
+    ]
+    assert len(req_rows) == 1
+    raw_content = req_rows[0]["content"]
+    if request_kind == "mock_spec":
+      content = _parse_json_field(raw_content)
+      assert "Post-callback Gemma prompt" in (
+          content.get("system_prompt") or ""
+      )
+      assert "keep_my_prompt" in json.dumps(content.get("prompt"))
+    else:
+      assert "Post-callback Gemma prompt" in str(raw_content)
+      assert "keep_my_prompt" in str(raw_content)
+    attrs = _parse_json_field(req_rows[0]["attributes"])
+    assert attrs.get("model") == req.model
+
+  @pytest.mark.asyncio
+  async def test_explicit_empty_labels_dict_omits_labels_attribute(
+      self,
+  ):
+    """Explicit labels={} cleared by a callback omits the labels attribute (fail-closed)."""
+    bq_mod = bigquery_agent_analytics_plugin
+    sink = _InMemoryRowSinkPlugin(name="bq_empty_labels")
+    _, cb_ctx = await _make_direct_invocation_and_callback_ctx(
+        "inv_empty_labels"
+    )
+    llm_request = llm_request_lib.LlmRequest(
+        model="fake-gemini",
+        contents=[types.Content(role="user", parts=[types.Part(text="hi")])],
+        config=types.GenerateContentConfig(labels={"env": "prod"}),
+    )
+    bq_mod.TraceManager.push_span(cb_ctx, "agent")
+    try:
+      await sink.before_model_callback(
+          callback_context=cb_ctx, llm_request=llm_request
+      )
+      llm_request.config.labels = {}
+      await sink.flush()
+    finally:
+      await sink.close()
+      bq_mod.TraceManager.clear_stack()
+
+    req_rows = [
+        r for r in sink.captured_rows if r["event_type"] == "LLM_REQUEST"
+    ]
+    assert len(req_rows) == 1
+    attrs = _parse_json_field(req_rows[0]["attributes"])
+    assert "labels" not in attrs
+
+  @pytest.mark.asyncio
+  async def test_shutdown_with_zero_timeout_bounds_slow_held_request_drain(
+      self, caplog
+  ):
+    """shutdown(timeout=0) bounds a stalled held-request drain instead of hanging."""
+    bq_mod = bigquery_agent_analytics_plugin
+    sink = _InMemoryRowSinkPlugin(name="bq_zero_timeout")
+    _, cb_ctx = await _make_direct_invocation_and_callback_ctx(
+        "inv_zero_timeout"
+    )
+    never_set = asyncio.Event()
+
+    async def _stalled_log_event(*args, **kwargs):
+      del args, kwargs
+      await never_set.wait()
+
+    sink._log_event = _stalled_log_event  # type: ignore[method-assign]
+    bq_mod.TraceManager.push_span(cb_ctx, "agent")
+    try:
+      await sink.before_model_callback(
+          callback_context=cb_ctx,
+          llm_request=llm_request_lib.LlmRequest(model="fake-gemini"),
+      )
+      with caplog.at_level(logging.WARNING):
+        await asyncio.wait_for(sink.shutdown(timeout=0), timeout=2.0)
+    finally:
+      bq_mod.TraceManager.clear_stack()
+
+    assert any(
+        "Timed out draining held LLM_REQUEST entries after 0.0s during"
+        " shutdown."
+        in rec.message
+        for rec in caplog.records
+    )
+    assert sink.get_drop_stats().get("shutdown_timeout", 0) >= 1
+
+  @pytest.mark.asyncio
+  @pytest.mark.parametrize(
+      "filter_kwargs",
+      [
+          {"event_allowlist": ["LLM_RESPONSE"]},
+          {"event_denylist": ["LLM_REQUEST"]},
+      ],
+  )
+  async def test_filtered_llm_request_skips_holding_and_preserves_response_span(
+      self, filter_kwargs: dict[str, Any]
+  ):
+    """Filtering out LLM_REQUEST avoids holding entries while keeping spans."""
+    sink = _InMemoryRowSinkPlugin(name="bq_filtered", **filter_kwargs)
+    agent = llm_agent.LlmAgent(
+        name="filtered_agent",
+        model=_SimpleFakeLlm(),
+        instruction="Filtered.",
+    )
+    await _run_single_turn_with_plugins(
+        agent, [sink], session_id="s_filtered", close_sinks=False
+    )
+    assert sink._held_llm_requests == []
+    await sink.close()
+
+    event_types = [r["event_type"] for r in sink.captured_rows]
+    assert "LLM_REQUEST" not in event_types
+    resp_rows = [
+        r for r in sink.captured_rows if r["event_type"] == "LLM_RESPONSE"
+    ]
+    assert len(resp_rows) == 1
+    assert resp_rows[0]["span_id"] is not None
+    assert resp_rows[0]["latency_ms"] is not None
+
+    # Unstarted filtered plugin never triggers _ensure_started() on shutdown.
+    unstarted = _InMemoryRowSinkPlugin(
+        name="bq_filtered_unstarted", **filter_kwargs
+    )
+    ensure_mock = mock.AsyncMock(return_value="ok")
+    unstarted._ensure_started = ensure_mock  # type: ignore[method-assign]
+    _, cb_ctx = await _make_direct_invocation_and_callback_ctx(
+        "inv_filtered_unstarted"
+    )
+    bq_mod = bigquery_agent_analytics_plugin
+    bq_mod.TraceManager.push_span(cb_ctx, "agent")
+    try:
+      await unstarted.before_model_callback(
+          callback_context=cb_ctx,
+          llm_request=llm_request_lib.LlmRequest(model="fake-gemini"),
+      )
+      assert unstarted._held_llm_requests == []
+      await unstarted.shutdown()
+    finally:
+      bq_mod.TraceManager.clear_stack()
+    ensure_mock.assert_not_awaited()
+
+  @pytest.mark.asyncio
+  async def test_write_matching_held_llm_requests_isolates_per_entry_failure(
+      self,
+  ):
+    """A failure emitting one held entry does not drop sibling entries."""
+    bq_mod = bigquery_agent_analytics_plugin
+    sink = _InMemoryRowSinkPlugin(name="bq_isolate_err")
+    _, cb1 = await _make_direct_invocation_and_callback_ctx("inv_iso_1")
+    _, cb2 = await _make_direct_invocation_and_callback_ctx("inv_iso_2")
+    orig_log_event = sink._log_event
+
+    async def _fail_first_only(event_type, cb_ctx, raw_content=None, **kwargs):
+      if event_type == "LLM_REQUEST" and cb_ctx.invocation_id == "inv_iso_1":
+        raise RuntimeError("boom on first held entry")
+      await orig_log_event(
+          event_type, cb_ctx, raw_content=raw_content, **kwargs
+      )
+
+    sink._log_event = _fail_first_only  # type: ignore[method-assign]
+    try:
+      await _stage_held_request_in_child_task(sink, cb1, "first_bad")
+      await _stage_held_request_in_child_task(sink, cb2, "second_healthy")
+      await sink._write_matching_held_llm_requests(flush_all=True)
+      await sink.flush()
+    finally:
+      await sink.close()
+      bq_mod.TraceManager.clear_stack()
+
+    reqs = [r for r in sink.captured_rows if r["event_type"] == "LLM_REQUEST"]
+    assert len(reqs) == 1
+    assert "second_healthy" in json.dumps(
+        _parse_json_field(reqs[0]["content"]).get("prompt")
+    )
+    assert sink._local_drop_counts.get("held_request_emit_failed") == 1
+    assert sink.get_drop_stats().get("held_request_emit_failed") == 1
+    assert sink.get_drop_stats().get("shutdown_timeout", 0) == 0
+    assert sink.get_drop_stats().get("shutdown_cancelled", 0) == 0
+
+  @pytest.mark.asyncio
+  async def test_otel_correlation_snapshots_before_model_span_for_deferred_drain(
+      self,
+  ):
+    """enable_otel_correlation preserves before_model SpanContext after exit."""
+    from opentelemetry.sdk.trace import TracerProvider
+
+    bq_mod = bigquery_agent_analytics_plugin
+    sink = _InMemoryRowSinkPlugin(
+        name="bq_otel_snap", enable_otel_correlation=True
+    )
+    _, cb_ctx = await _make_direct_invocation_and_callback_ctx("inv_otel_snap")
+    tracer = TracerProvider().get_tracer("test_bqaa_otel")
+    bq_mod.TraceManager.push_span(cb_ctx, "agent")
+    try:
+      with tracer.start_as_current_span("call_llm") as span:
+        expected_ctx = span.get_span_context()
+        await sink.before_model_callback(
+            callback_context=cb_ctx,
+            llm_request=llm_request_lib.LlmRequest(
+                model="fake-gemini",
+                contents=[
+                    types.Content(role="user", parts=[types.Part(text="hi")])
+                ],
+            ),
+        )
+      # Drain AFTER call_llm OTel span has ended and detached.
+      await sink.close()
+    finally:
+      bq_mod.TraceManager.clear_stack()
+
+    reqs = [r for r in sink.captured_rows if r["event_type"] == "LLM_REQUEST"]
+    assert len(reqs) == 1
+    otel_attrs = _parse_json_field(reqs[0]["attributes"]).get("otel")
+    assert otel_attrs == {
+        "span_id": format(expected_ctx.span_id, "016x"),
+        "trace_id": format(expected_ctx.trace_id, "032x"),
+    }
+
+  @pytest.mark.asyncio
+  async def test_gemma_adapter_restores_finalized_system_prompt_and_strips_synthetic_turn(
+      self,
+  ):
+    """Real Gemma._preprocess_request moving system_instruction to contents[0] is undone."""
+    from google.adk.models import gemma_llm
+
+    captured_req: list[llm_request_lib.LlmRequest] = []
+    real_gemma = gemma_llm.Gemma(model="gemma-3-27b-it")
+
+    async def _gemma_preprocess(
+        llm_request: llm_request_lib.LlmRequest,
+    ) -> None:
+      captured_req.append(llm_request)
+      await real_gemma._preprocess_request(llm_request)
+
+    sink = _InMemoryRowSinkPlugin(name="bq_gemma")
+    mutator = _LaterMutatingPlugin("gemma_later")
+    agent = llm_agent.LlmAgent(
+        name="gemma_agent",
+        model=_SimpleFakeLlm(
+            model="gemma-3-27b-it", preprocess_hook=_gemma_preprocess
+        ),
+        instruction="Answer in French.",
+    )
+    await _run_single_turn_with_plugins(
+        agent,
+        [sink, mutator],
+        session_id="s_gemma",
+        user_text="Bonjour",
+    )
+
+    assert len(captured_req) == 1
+    assert captured_req[0].config.system_instruction is None
+    reqs = [r for r in sink.captured_rows if r["event_type"] == "LLM_REQUEST"]
+    assert len(reqs) == 1
+    content = _parse_json_field(reqs[0]["content"])
+    sys_prompt = content.get("system_prompt") or ""
+    assert "Answer in French." in sys_prompt
+    assert "sys_gemma_later" in sys_prompt
+    prompt_turns = content.get("prompt") or []
+    assert prompt_turns
+    assert "Answer in French." not in json.dumps(prompt_turns[0])
+    assert "Bonjour" in json.dumps(prompt_turns[0])
+
+  @pytest.mark.asyncio
+  async def test_context_cache_adapter_logs_wire_contents_and_cache_metadata(
+      self,
+  ):
+    """Context-cached requests log exact post-callback wire contents and cache_metadata."""
+    captured_req: list[llm_request_lib.LlmRequest] = []
+    cache_name = "projects/p/locations/l/cachedContents/c1"
+
+    def _cache_preprocess(llm_request: llm_request_lib.LlmRequest) -> None:
+      captured_req.append(llm_request)
+      assert llm_request.config is not None
+      llm_request.config.system_instruction = None
+      llm_request.config.cached_content = cache_name
+      llm_request.cache_metadata = cache_metadata_lib.CacheMetadata(
+          cache_name=cache_name,
+          expire_time=time.time() + 300.0,
+          fingerprint="fp_c1",
+          invocations_used=1,
+          contents_count=1,
+      )
+      # Slice cached prefix while leaving later uncached turns.
+      llm_request.contents = llm_request.contents[1:]
+
+    sink = _InMemoryRowSinkPlugin(name="bq_cache")
+    mutator = _LaterMutatingPlugin("cache_later")
+    agent = llm_agent.LlmAgent(
+        name="cache_agent",
+        model=_SimpleFakeLlm(preprocess_hook=_cache_preprocess),
+        instruction="Cached base instruction.",
+    )
+    await _run_single_turn_with_plugins(
+        agent,
+        [sink, mutator],
+        session_id="s_cache",
+        user_text="cached_user_turn",
+    )
+
+    assert len(captured_req) == 1
+    assert captured_req[0].config.system_instruction is None
+    reqs = [r for r in sink.captured_rows if r["event_type"] == "LLM_REQUEST"]
+    assert len(reqs) == 1
+    content = _parse_json_field(reqs[0]["content"])
+    attrs = _parse_json_field(reqs[0]["attributes"])
+    assert not content.get("system_prompt")
+    prompt_turns = content.get("prompt") or []
+    prompt_dump = json.dumps(prompt_turns)
+    assert len(prompt_turns) == 1
+    assert "msg_cache_later" in prompt_dump
+    assert "cached_user_turn" not in prompt_dump
+    assert attrs.get("cache_metadata", {}).get("cache_name") == cache_name
+    assert attrs.get("cache_metadata", {}).get("contents_count") == 1
+
+  @pytest.mark.asyncio
+  async def test_external_wait_for_cancellation_drains_llm_request_before_close(
+      self,
+  ):
+    """asyncio.wait_for timeout drains LLM_REQUEST before close() and unpins it."""
+    entered = asyncio.Event()
+    never_release = asyncio.Event()
+    sink = _InMemoryRowSinkPlugin(name="bq_cancel")
+    agent = llm_agent.LlmAgent(
+        name="slow_agent",
+        model=_SimpleFakeLlm(entered=entered, block_until=never_release),
+        instruction="Slow.",
+    )
+    session_service = in_memory_session_service.InMemorySessionService()
+    await session_service.create_session(
+        app_name="app", user_id="u", session_id="s_cancel"
+    )
+    runner = Runner(
+        app=App(name="app", root_agent=agent, plugins=[sink]),
+        session_service=session_service,
+    )
+
+    async def _drive_run() -> None:
+      async for _ in runner.run_async(
+          user_id="u",
+          session_id="s_cancel",
+          new_message=types.Content(
+              role="user", parts=[types.Part(text="timed_out_prompt")]
+          ),
+      ):
+        pass
+
+    run_task = asyncio.create_task(_drive_run())
+    try:
+      await entered.wait()
+      with pytest.raises(asyncio.TimeoutError):
+        await asyncio.wait_for(run_task, timeout=0.01)
+      # Drain cancellation task and flush BEFORE close() is called.
+      await sink.flush()
+      assert sink._held_llm_requests == []
+      reqs_before_close = [
+          r for r in sink.captured_rows if r["event_type"] == "LLM_REQUEST"
+      ]
+      assert len(reqs_before_close) == 1
+      assert "timed_out_prompt" in json.dumps(
+          _parse_json_field(reqs_before_close[0]["content"]).get("prompt")
+      )
+    finally:
+      await sink.close()
+
+    # close() must not double-emit the already-drained request.
+    reqs_after_close = [
+        r for r in sink.captured_rows if r["event_type"] == "LLM_REQUEST"
+    ]
+    assert len(reqs_after_close) == 1
+
+  @pytest.mark.asyncio
+  async def test_claimed_held_request_releases_references_on_long_lived_task(
+      self,
+  ):
+    """Claiming a held request releases strong references while the task stays alive."""
+    bq_mod = bigquery_agent_analytics_plugin
+    sink = _InMemoryRowSinkPlugin(name="bq_gc_detach")
+
+    async def _run_one_call() -> tuple[weakref.ref[Any], weakref.ref[Any]]:
+      _, cb_ctx = await _make_direct_invocation_and_callback_ctx(
+          "inv_gc_detach"
+      )
+      llm_request = llm_request_lib.LlmRequest(
+          model="fake-gemini",
+          contents=[
+              types.Content(role="user", parts=[types.Part(text="ephemeral")])
+          ],
+      )
+      req_ref = weakref.ref(llm_request)
+      ctx_ref = weakref.ref(cb_ctx)
+      bq_mod.TraceManager.push_span(cb_ctx, "agent")
+      await sink.before_model_callback(
+          callback_context=cb_ctx, llm_request=llm_request
+      )
+      await sink.after_model_callback(
+          callback_context=cb_ctx,
+          llm_response=llm_response_lib.LlmResponse(
+              content=types.Content(
+                  role="model", parts=[types.Part(text="done")]
+              ),
+              finish_reason=types.FinishReason.STOP,
+          ),
+      )
+      await sink.flush()
+      return req_ref, ctx_ref
+
+    try:
+      req_ref, ctx_ref = await _run_one_call()
+      bq_mod.TraceManager.clear_stack()
+      gc.collect()
+      # Request and callback_context are collectable while this task is still alive.
+      assert req_ref() is None
+      assert ctx_ref() is None
+    finally:
+      await sink.close()
+      bq_mod.TraceManager.clear_stack()
+
+  @pytest.mark.asyncio
+  async def test_context_cache_dropped_prefix_turns_are_never_resurrected(
+      self,
+  ):
+    """Dropping [U0_secret, M0] before caching [U1, M1] logs only [U2] + cache_metadata."""
+    bq_mod = bigquery_agent_analytics_plugin
+    sink = _InMemoryRowSinkPlugin(name="bq_cache_drop_prefix")
+    _, cb_ctx = await _make_direct_invocation_and_callback_ctx(
+        "inv_cache_drop_prefix"
+    )
+    u0_secret = types.Content(role="user", parts=[types.Part(text="U0_secret")])
+    m0 = types.Content(role="model", parts=[types.Part(text="M0_secret")])
+    u1 = types.Content(role="user", parts=[types.Part(text="U1_cached")])
+    m1 = types.Content(role="model", parts=[types.Part(text="M1_cached")])
+    u2 = types.Content(role="user", parts=[types.Part(text="U2_sent")])
+    cache_name = "projects/p/locations/l/cachedContents/c_drop_prefix"
+    req = llm_request_lib.LlmRequest(
+        model="fake-gemini",
+        contents=[u0_secret, m0, u1, m1, u2],
+        config=types.GenerateContentConfig(
+            system_instruction="Pre-callback sys prompt"
+        ),
+    )
+    bq_mod.TraceManager.push_span(cb_ctx, "agent")
+    try:
+      await sink.before_model_callback(callback_context=cb_ctx, llm_request=req)
+      # Later callback drops [U0_secret, M0]; cache holds [U1, M1] (contents_count=2);
+      # only [U2] is sent on the wire.
+      req.config.system_instruction = None
+      req.config.cached_content = cache_name
+      req.cache_metadata = cache_metadata_lib.CacheMetadata(
+          cache_name=cache_name,
+          expire_time=time.time() + 300.0,
+          fingerprint="fp_drop_prefix",
+          invocations_used=2,
+          contents_count=2,
+      )
+      req.contents = [u2]
+      await sink.flush()
+    finally:
+      await sink.close()
+      bq_mod.TraceManager.clear_stack()
+
+    reqs = [r for r in sink.captured_rows if r["event_type"] == "LLM_REQUEST"]
+    assert len(reqs) == 1
+    content = _parse_json_field(reqs[0]["content"])
+    attrs = _parse_json_field(reqs[0]["attributes"])
+    assert not content.get("system_prompt")
+    prompt_turns = content.get("prompt") or []
+    prompt_dump = json.dumps(prompt_turns)
+    assert len(prompt_turns) == 1
+    assert "U2_sent" in prompt_dump
+    assert "U0_secret" not in prompt_dump
+    assert "M0_secret" not in prompt_dump
+    assert attrs.get("cache_metadata", {}).get("cache_name") == cache_name
+    assert attrs.get("cache_metadata", {}).get("contents_count") == 2
+
+  @pytest.mark.asyncio
+  @pytest.mark.parametrize("redact_tail", [True, False])
+  async def test_context_cache_redacted_prefix_copies_never_leak_pre_callback_pii(
+      self, redact_tail: bool
+  ):
+    """Redacted cached prefix [U0', M0'] never leaks pre-callback [U0_pii, M0_pii]."""
+    bq_mod = bigquery_agent_analytics_plugin
+    sink = _InMemoryRowSinkPlugin(name=f"bq_cache_redact_pfx_{redact_tail}")
+    _, cb_ctx = await _make_direct_invocation_and_callback_ctx(
+        f"inv_cache_redact_pfx_{redact_tail}"
+    )
+    u0_pii = types.Content(role="user", parts=[types.Part(text="U0_pii")])
+    m0_pii = types.Content(role="model", parts=[types.Part(text="M0_pii")])
+    u1_orig = types.Content(role="user", parts=[types.Part(text="U1_orig")])
+    u1_redacted = types.Content(
+        role="user", parts=[types.Part(text="U1_redacted")]
+    )
+    cache_name = "projects/p/locations/l/cachedContents/c_redact_pfx"
+    req = llm_request_lib.LlmRequest(
+        model="fake-gemini",
+        contents=[u0_pii, m0_pii, u1_orig],
+        config=types.GenerateContentConfig(
+            system_instruction="Pre-callback PII sys prompt"
+        ),
+    )
+    bq_mod.TraceManager.push_span(cb_ctx, "agent")
+    try:
+      await sink.before_model_callback(callback_context=cb_ctx, llm_request=req)
+      # Later callback replaces [U0_pii, M0_pii] with redacted copies (cached);
+      # only U1_redacted or U1_orig is sent on the wire.
+      req.config.system_instruction = None
+      req.config.cached_content = cache_name
+      req.cache_metadata = cache_metadata_lib.CacheMetadata(
+          cache_name=cache_name,
+          expire_time=time.time() + 300.0,
+          fingerprint="fp_redact_pfx",
+          invocations_used=2,
+          contents_count=2,
+      )
+      req.contents = [u1_redacted if redact_tail else u1_orig]
+      await sink.flush()
+    finally:
+      await sink.close()
+      bq_mod.TraceManager.clear_stack()
+
+    reqs = [r for r in sink.captured_rows if r["event_type"] == "LLM_REQUEST"]
+    assert len(reqs) == 1
+    content = _parse_json_field(reqs[0]["content"])
+    attrs = _parse_json_field(reqs[0]["attributes"])
+    assert not content.get("system_prompt")
+    prompt_turns = content.get("prompt") or []
+    prompt_dump = json.dumps(prompt_turns)
+    assert len(prompt_turns) == 1
+    expected_tail = "U1_redacted" if redact_tail else "U1_orig"
+    assert expected_tail in prompt_dump
+    assert "U0_pii" not in prompt_dump
+    assert "M0_pii" not in prompt_dump
+    assert attrs.get("cache_metadata", {}).get("cache_name") == cache_name
+    assert attrs.get("cache_metadata", {}).get("contents_count") == 2
+
+  @pytest.mark.asyncio
+  async def test_context_cache_seed_zero_contents_count_logs_redacted_contents_and_metadata(
+      self,
+  ):
+    """Seed cache (contents_count=0) logs post-callback wire contents and metadata."""
+    bq_mod = bigquery_agent_analytics_plugin
+    sink = _InMemoryRowSinkPlugin(name="bq_cache_seed_zero")
+    _, cb_ctx = await _make_direct_invocation_and_callback_ctx(
+        "inv_cache_seed_zero"
+    )
+    u0_secret = types.Content(role="user", parts=[types.Part(text="U0_secret")])
+    u0_redacted = types.Content(
+        role="user", parts=[types.Part(text="U0_redacted")]
+    )
+    m0 = types.Content(role="model", parts=[types.Part(text="M0_turn")])
+    u1 = types.Content(role="user", parts=[types.Part(text="U1_turn")])
+    cache_name = "projects/p/locations/l/cachedContents/c_seed"
+    req = llm_request_lib.LlmRequest(
+        model="fake-gemini",
+        contents=[u0_secret, m0, u1],
+        config=types.GenerateContentConfig(
+            system_instruction="Seed cached sys prompt"
+        ),
+    )
+    bq_mod.TraceManager.push_span(cb_ctx, "agent")
+    try:
+      await sink.before_model_callback(callback_context=cb_ctx, llm_request=req)
+      req.contents[0] = u0_redacted
+      req.config.system_instruction = None
+      req.config.cached_content = cache_name
+      req.cache_metadata = cache_metadata_lib.CacheMetadata(
+          cache_name=cache_name,
+          expire_time=time.time() + 300.0,
+          fingerprint="fp_seed",
+          invocations_used=1,
+          contents_count=0,
+      )
+      await sink.flush()
+    finally:
+      await sink.close()
+      bq_mod.TraceManager.clear_stack()
+
+    reqs = [r for r in sink.captured_rows if r["event_type"] == "LLM_REQUEST"]
+    assert len(reqs) == 1
+    content = _parse_json_field(reqs[0]["content"])
+    attrs = _parse_json_field(reqs[0]["attributes"])
+    assert not content.get("system_prompt")
+    prompt_turns = content.get("prompt") or []
+    prompt_dump = json.dumps(prompt_turns)
+    assert len(prompt_turns) == 3
+    assert "U0_redacted" in prompt_dump
+    assert "U0_secret" not in prompt_dump
+    assert attrs.get("cache_metadata", {}).get("cache_name") == cache_name
+    assert attrs.get("cache_metadata", {}).get("contents_count") == 0
+
+  @pytest.mark.asyncio
+  async def test_context_cache_without_cache_metadata_logs_wire_contents_only(
+      self,
+  ):
+    """cached_content without cache_metadata logs exact post-callback contents only."""
+    bq_mod = bigquery_agent_analytics_plugin
+    sink = _InMemoryRowSinkPlugin(name="bq_cache_no_meta")
+    _, cb_ctx = await _make_direct_invocation_and_callback_ctx(
+        "inv_cache_no_meta"
+    )
+    u0_secret = types.Content(role="user", parts=[types.Part(text="U0_secret")])
+    u0_redacted = types.Content(
+        role="user", parts=[types.Part(text="U0_redacted")]
+    )
+    req = llm_request_lib.LlmRequest(
+        model="fake-gemini",
+        contents=[u0_secret],
+        config=types.GenerateContentConfig(
+            system_instruction="No-meta cached sys prompt"
+        ),
+    )
+    bq_mod.TraceManager.push_span(cb_ctx, "agent")
+    try:
+      await sink.before_model_callback(callback_context=cb_ctx, llm_request=req)
+      req.contents = [u0_redacted]
+      req.config.system_instruction = None
+      req.config.cached_content = "projects/p/locations/l/cachedContents/c_ext"
+      req.cache_metadata = None
+      await sink.flush()
+    finally:
+      await sink.close()
+      bq_mod.TraceManager.clear_stack()
+
+    reqs = [r for r in sink.captured_rows if r["event_type"] == "LLM_REQUEST"]
+    assert len(reqs) == 1
+    content = _parse_json_field(reqs[0]["content"])
+    attrs = _parse_json_field(reqs[0]["attributes"])
+    assert not content.get("system_prompt")
+    assert "cache_metadata" not in attrs
+    prompt_turns = content.get("prompt") or []
+    prompt_dump = json.dumps(prompt_turns)
+    assert len(prompt_turns) == 1
+    assert "U0_redacted" in prompt_dump
+    assert "U0_secret" not in prompt_dump
+
+  @pytest.mark.asyncio
+  async def test_context_cache_new_cache_creation_logs_wire_contents_and_response_cache_metadata(
+      self,
+  ):
+    """Turn-2 new cache creation logs sent contents plus response cache_metadata."""
+    bq_mod = bigquery_agent_analytics_plugin
+    sink = _InMemoryRowSinkPlugin(name="bq_cache_new_create")
+    _, cb_ctx = await _make_direct_invocation_and_callback_ctx(
+        "inv_cache_new_create"
+    )
+    u0 = types.Content(role="user", parts=[types.Part(text="U0_turn")])
+    m0 = types.Content(role="model", parts=[types.Part(text="M0_turn")])
+    u1 = types.Content(role="user", parts=[types.Part(text="U1_turn")])
+    req = llm_request_lib.LlmRequest(
+        model="fake-gemini",
+        contents=[u0, m0, u1],
+        config=types.GenerateContentConfig(
+            system_instruction="New cache sys prompt"
+        ),
+        cache_metadata=cache_metadata_lib.CacheMetadata(
+            fingerprint="fp-turn1",
+            contents_count=0,
+        ),
+    )
+    bq_mod.TraceManager.push_span(cb_ctx, "agent")
+    cache_name = "projects/p/locations/l/cachedContents/c-new"
+    try:
+      await sink.before_model_callback(callback_context=cb_ctx, llm_request=req)
+      req.config.system_instruction = None
+      req.config.cached_content = cache_name
+      req.contents = req.contents[2:]
+      resp = llm_response_lib.LlmResponse(
+          content=types.Content(role="model", parts=[types.Part(text="ok")]),
+          finish_reason=types.FinishReason.STOP,
+          cache_metadata=cache_metadata_lib.CacheMetadata(
+              cache_name=cache_name,
+              expire_time=time.time() + 300.0,
+              fingerprint="fp-turn2",
+              invocations_used=1,
+              contents_count=2,
+          ),
+      )
+      await sink.after_model_callback(
+          callback_context=cb_ctx, llm_response=resp
+      )
+      await sink.flush()
+    finally:
+      await sink.close()
+      bq_mod.TraceManager.clear_stack()
+
+    reqs = [r for r in sink.captured_rows if r["event_type"] == "LLM_REQUEST"]
+    assert len(reqs) == 1
+    content = _parse_json_field(reqs[0]["content"])
+    attrs = _parse_json_field(reqs[0]["attributes"])
+    assert not content.get("system_prompt")
+    prompt_turns = content.get("prompt") or []
+    prompt_dump = json.dumps(prompt_turns)
+    assert len(prompt_turns) == 1
+    assert "U1_turn" in prompt_dump
+    assert "U0_turn" not in prompt_dump
+    assert attrs.get("cache_metadata", {}).get("cache_name") == cache_name
+    assert attrs.get("cache_metadata", {}).get("contents_count") == 2
+
+  @pytest.mark.asyncio
+  @pytest.mark.parametrize("with_child_run_span", [True, False])
+  async def test_nested_agent_tool_held_request_preserves_parent_context_on_detached_drain(
+      self, with_child_run_span: bool
+  ):
+    """Nested held LLM_REQUEST keeps parent_session_id/invocation_id on shutdown."""
+    bq_mod = bigquery_agent_analytics_plugin
+    sink = _InMemoryRowSinkPlugin(name="bq_nested_parent_ctx")
+    _, parent_cb = await _make_direct_invocation_and_callback_ctx(
+        "inv_parent_nested",
+        agent_name="parent_agent",
+        session_id="session_parent_nested",
+    )
+    child_inv, child_cb = await _make_direct_invocation_and_callback_ctx(
+        "inv_child_nested",
+        agent_name="child_agent",
+        session_id="session_child_nested",
+    )
+    child_inv._parent_invocation_id = "inv_parent_nested"
+    try:
+      # Stage child held request while parent invocation span is enclosing.
+      bq_mod.TraceManager.ensure_invocation_span(parent_cb)
+      bq_mod.TraceManager.push_span(parent_cb, "tool")
+      if with_child_run_span:
+        bq_mod.TraceManager.ensure_invocation_span(child_cb)
+      await sink.before_model_callback(
+          callback_context=child_cb,
+          llm_request=llm_request_lib.LlmRequest(
+              model="fake-gemini",
+              contents=[
+                  types.Content(
+                      role="user", parts=[types.Part(text="nested_prompt")]
+                  )
+              ],
+          ),
+      )
+      # Clear ambient contextvars before draining via shutdown().
+      bq_mod.TraceManager.clear_stack()
+      await sink.shutdown()
+    finally:
+      bq_mod.TraceManager.clear_stack()
+
+    reqs = [r for r in sink.captured_rows if r["event_type"] == "LLM_REQUEST"]
+    assert len(reqs) == 1
+    adk_attrs = _parse_json_field(reqs[0]["attributes"]).get("adk") or {}
+    assert adk_attrs.get("parent_session_id") == "session_parent_nested"
+    assert adk_attrs.get("parent_invocation_id") == "inv_parent_nested"
+
+  @pytest.mark.asyncio
+  async def test_top_level_held_request_drained_in_nested_context_inherits_no_parent(
+      self,
+  ):
+    """Top-level held LLM_REQUEST drained inside another invocation omits parent."""
+    bq_mod = bigquery_agent_analytics_plugin
+    sink = _InMemoryRowSinkPlugin(name="bq_toplevel_no_foreign_parent")
+    _, top_cb = await _make_direct_invocation_and_callback_ctx(
+        "inv_top_level",
+        agent_name="top_agent",
+        session_id="session_top_level",
+    )
+    _, foreign_cb = await _make_direct_invocation_and_callback_ctx(
+        "inv_foreign_parent",
+        agent_name="foreign_agent",
+        session_id="session_foreign_parent",
+    )
+    try:
+      bq_mod.TraceManager.ensure_invocation_span(top_cb)
+      await sink.before_model_callback(
+          callback_context=top_cb,
+          llm_request=llm_request_lib.LlmRequest(
+              model="fake-gemini",
+              contents=[
+                  types.Content(
+                      role="user", parts=[types.Part(text="top_prompt")]
+                  )
+              ],
+          ),
+      )
+      # Switch ambient stack to a foreign enclosing invocation before draining.
+      bq_mod.TraceManager.clear_stack()
+      bq_mod.TraceManager.ensure_invocation_span(foreign_cb)
+      await sink._write_matching_held_llm_requests(
+          invocation_id="inv_top_level"
+      )
+      await sink.flush()
+    finally:
+      await sink.close()
+      bq_mod.TraceManager.clear_stack()
+
+    reqs = [r for r in sink.captured_rows if r["event_type"] == "LLM_REQUEST"]
+    assert len(reqs) == 1
+    adk_attrs = _parse_json_field(reqs[0]["attributes"]).get("adk") or {}
+    assert "parent_session_id" not in adk_attrs
+    assert "parent_invocation_id" not in adk_attrs
+
+  @pytest.mark.asyncio
+  async def test_gemma_4_intentional_system_instruction_clear_is_not_restored(
+      self,
+  ):
+    """gemma-4 routes to Gemini natively, so clearing system_instruction stays None."""
+    bq_mod = bigquery_agent_analytics_plugin
+    sink = _InMemoryRowSinkPlugin(name="bq_gemma4")
+    _, cb_ctx = await _make_direct_invocation_and_callback_ctx("inv_gemma4")
+    req = llm_request_lib.LlmRequest(
+        model="gemma-4-27b-it",
+        contents=[
+            types.Content(role="user", parts=[types.Part(text="original_u0")])
+        ],
+        config=types.GenerateContentConfig(
+            system_instruction="Should not be restored on gemma-4"
+        ),
+    )
+    bq_mod.TraceManager.push_span(cb_ctx, "agent")
+    try:
+      await sink.before_model_callback(callback_context=cb_ctx, llm_request=req)
+      req.config.system_instruction = None
+      req.contents = [
+          types.Content(role="user", parts=[types.Part(text="prepended_user")]),
+          req.contents[0],
+      ]
+      await sink.flush()
+    finally:
+      await sink.close()
+      bq_mod.TraceManager.clear_stack()
+
+    reqs = [r for r in sink.captured_rows if r["event_type"] == "LLM_REQUEST"]
+    assert len(reqs) == 1
+    content = _parse_json_field(reqs[0]["content"])
+    assert not content.get("system_prompt")
+    prompt_turns = content.get("prompt") or []
+    assert len(prompt_turns) == 2
+    assert "prepended_user" in json.dumps(prompt_turns[0])
+
+  @pytest.mark.asyncio
+  async def test_gemma_3_single_turn_rewritten_user_content_not_stripped(self):
+    """Gemma 3 intentional system_instruction clear with rewritten single turn stays cleared."""
+    bq_mod = bigquery_agent_analytics_plugin
+    sink = _InMemoryRowSinkPlugin(name="bq_gemma3_single")
+    _, cb_ctx = await _make_direct_invocation_and_callback_ctx(
+        "inv_gemma3_single"
+    )
+    req = llm_request_lib.LlmRequest(
+        model="gemma-3-27b-it",
+        contents=[
+            types.Content(role="user", parts=[types.Part(text="original")])
+        ],
+        config=types.GenerateContentConfig(
+            system_instruction="Gemma 3 redacted instruction"
+        ),
+    )
+    bq_mod.TraceManager.push_span(cb_ctx, "agent")
+    try:
+      await sink.before_model_callback(callback_context=cb_ctx, llm_request=req)
+      req.config.system_instruction = None
+      req.contents = [
+          types.Content(role="user", parts=[types.Part(text="rewritten")])
+      ]
+      await sink.flush()
+    finally:
+      await sink.close()
+      bq_mod.TraceManager.clear_stack()
+
+    reqs = [r for r in sink.captured_rows if r["event_type"] == "LLM_REQUEST"]
+    assert len(reqs) == 1
+    content = _parse_json_field(reqs[0]["content"])
+    assert not content.get("system_prompt")
+    prompt_turns = content.get("prompt") or []
+    assert len(prompt_turns) == 1
+    assert "rewritten" in json.dumps(prompt_turns[0])
+
+  @pytest.mark.asyncio
+  async def test_gemma_3_intentional_system_instruction_redaction_on_multi_turn_is_respected(
+      self,
+  ):
+    """Gemma 3 callback clearing system_instruction on multi-turn contents is not restored."""
+    bq_mod = bigquery_agent_analytics_plugin
+    sink = _InMemoryRowSinkPlugin(name="bq_gemma3_multi_clear")
+    _, cb_ctx = await _make_direct_invocation_and_callback_ctx(
+        "inv_gemma3_multi_clear"
+    )
+    u0 = types.Content(role="user", parts=[types.Part(text="hello")])
+    m0 = types.Content(role="model", parts=[types.Part(text="hi")])
+    req = llm_request_lib.LlmRequest(
+        model="gemma-3-27b-it",
+        contents=[u0, m0],
+        config=types.GenerateContentConfig(
+            system_instruction="Secret Gemma 3 sys prompt"
+        ),
+    )
+    bq_mod.TraceManager.push_span(cb_ctx, "agent")
+    try:
+      await sink.before_model_callback(callback_context=cb_ctx, llm_request=req)
+      # Later callback intentionally clears system_instruction without Gemma prepending.
+      req.config.system_instruction = None
+      await sink.flush()
+    finally:
+      await sink.close()
+      bq_mod.TraceManager.clear_stack()
+
+    reqs = [r for r in sink.captured_rows if r["event_type"] == "LLM_REQUEST"]
+    assert len(reqs) == 1
+    content = _parse_json_field(reqs[0]["content"])
+    assert not content.get("system_prompt")
+    prompt_turns = content.get("prompt") or []
+    assert len(prompt_turns) == 2
+    assert "hello" in json.dumps(prompt_turns[0])
+
+  @pytest.mark.asyncio
+  async def test_gemma_3_empty_contents_fails_closed_without_resurrecting_pre_callback_pii(
+      self,
+  ):
+    """Gemma 3 empty contents fails closed and never resurrects a pre-callback system_instruction."""
+    from google.adk.models import gemma_llm
+
+    bq_mod = bigquery_agent_analytics_plugin
+    sink = _InMemoryRowSinkPlugin(name="bq_gemma3_empty")
+    _, cb_ctx = await _make_direct_invocation_and_callback_ctx(
+        "inv_gemma3_empty"
+    )
+    req = llm_request_lib.LlmRequest(
+        model="gemma-3-27b-it",
+        contents=[],
+        config=types.GenerateContentConfig(
+            system_instruction="PRE_CALLBACK_GEMMA_EMPTY_PII"
+        ),
+    )
+    bq_mod.TraceManager.push_span(cb_ctx, "agent")
+    try:
+      await sink.before_model_callback(callback_context=cb_ctx, llm_request=req)
+      req.config.system_instruction = None
+      await gemma_llm.Gemma(model="gemma-3-27b-it")._preprocess_request(req)
+      await sink.after_model_callback(
+          callback_context=cb_ctx,
+          llm_response=llm_response_lib.LlmResponse(
+              content=types.Content(
+                  role="model", parts=[types.Part(text="ok")]
+              ),
+              finish_reason=types.FinishReason.STOP,
+          ),
+      )
+      await sink.flush()
+    finally:
+      await sink.close()
+      bq_mod.TraceManager.clear_stack()
+
+    reqs = [r for r in sink.captured_rows if r["event_type"] == "LLM_REQUEST"]
+    assert len(reqs) == 1
+    content = _parse_json_field(reqs[0]["content"])
+    assert not content.get("system_prompt")
+    assert "PRE_CALLBACK_GEMMA_EMPTY_PII" not in json.dumps(content)
+
+  @pytest.mark.asyncio
+  async def test_gemma_3_matching_first_content_fails_closed_without_resurrecting_system_prompt(
+      self,
+  ):
+    """Gemma 3 no-prepend when contents[0] matches instruction fails closed without stripping."""
+    from google.adk.models import gemma_llm
+
+    bq_mod = bigquery_agent_analytics_plugin
+    sink = _InMemoryRowSinkPlugin(name="bq_gemma3_match_first")
+    _, cb_ctx = await _make_direct_invocation_and_callback_ctx(
+        "inv_gemma3_match_first"
+    )
+    sys_text = "Gemma 3 matching first content instruction"
+    first_turn = types.Content(role="user", parts=[types.Part(text=sys_text)])
+    second_turn = types.Content(role="user", parts=[types.Part(text="follow")])
+    req = llm_request_lib.LlmRequest(
+        model="gemma-3-27b-it",
+        contents=[first_turn, second_turn],
+        config=types.GenerateContentConfig(system_instruction=sys_text),
+    )
+    bq_mod.TraceManager.push_span(cb_ctx, "agent")
+    try:
+      await sink.before_model_callback(callback_context=cb_ctx, llm_request=req)
+      await gemma_llm.Gemma(model="gemma-3-27b-it")._preprocess_request(req)
+      await sink.after_model_callback(
+          callback_context=cb_ctx,
+          llm_response=llm_response_lib.LlmResponse(
+              content=types.Content(
+                  role="model", parts=[types.Part(text="ok")]
+              ),
+              finish_reason=types.FinishReason.STOP,
+          ),
+      )
+      await sink.flush()
+    finally:
+      await sink.close()
+      bq_mod.TraceManager.clear_stack()
+
+    reqs = [r for r in sink.captured_rows if r["event_type"] == "LLM_REQUEST"]
+    assert len(reqs) == 1
+    content = _parse_json_field(reqs[0]["content"])
+    assert not content.get("system_prompt")
+    prompt_turns = content.get("prompt") or []
+    assert len(prompt_turns) == 2
+    assert sys_text in json.dumps(prompt_turns[0])
+    assert "follow" in json.dumps(prompt_turns[1])
+
+  @pytest.mark.asyncio
+  async def test_context_cache_without_metadata_does_not_resurrect_dropped_pii_prefix(
+      self,
+  ):
+    """cached_content with cache_metadata=None logs only the sent contents."""
+    bq_mod = bigquery_agent_analytics_plugin
+    sink = _InMemoryRowSinkPlugin(name="bq_cache_nometa_drop")
+    _, cb_ctx = await _make_direct_invocation_and_callback_ctx(
+        "inv_cache_nometa_drop"
+    )
+    u0_pii = types.Content(role="user", parts=[types.Part(text="U0_pii")])
+    u1_safe = types.Content(role="user", parts=[types.Part(text="U1_safe")])
+    req = llm_request_lib.LlmRequest(
+        model="fake-gemini",
+        contents=[u0_pii, u1_safe],
+        config=types.GenerateContentConfig(
+            system_instruction="External cache sys prompt"
+        ),
+    )
+    bq_mod.TraceManager.push_span(cb_ctx, "agent")
+    try:
+      await sink.before_model_callback(callback_context=cb_ctx, llm_request=req)
+      req.config.system_instruction = None
+      req.config.cached_content = "projects/p/locations/l/cachedContents/c-ext"
+      req.cache_metadata = None
+      # Callback drops leading PII turn; only u1_safe is sent on the wire.
+      req.contents = [u1_safe]
+      await sink.flush()
+    finally:
+      await sink.close()
+      bq_mod.TraceManager.clear_stack()
+
+    reqs = [r for r in sink.captured_rows if r["event_type"] == "LLM_REQUEST"]
+    assert len(reqs) == 1
+    content = _parse_json_field(reqs[0]["content"])
+    prompt_turns = content.get("prompt") or []
+    prompt_dump = json.dumps(prompt_turns)
+    assert len(prompt_turns) == 1
+    assert "U1_safe" in prompt_dump
+    assert "U0_pii" not in prompt_dump
+
+  @pytest.mark.asyncio
+  async def test_context_cache_reused_active_cache_logs_wire_contents_and_metadata(
+      self,
+  ):
+    """Reused active cache logs only post-callback wire contents plus cache_metadata."""
+    bq_mod = bigquery_agent_analytics_plugin
+    sink = _InMemoryRowSinkPlugin(name="bq_cache_reused_cap")
+    _, cb_ctx = await _make_direct_invocation_and_callback_ctx(
+        "inv_cache_reused_cap"
+    )
+    u0 = types.Content(role="user", parts=[types.Part(text="U0_cached")])
+    u1_secret = types.Content(role="user", parts=[types.Part(text="U1_secret")])
+    u2 = types.Content(role="user", parts=[types.Part(text="U2_kept")])
+    cache_name = "projects/p/locations/l/cachedContents/c-active"
+    req = llm_request_lib.LlmRequest(
+        model="fake-gemini",
+        contents=[u0, u1_secret, u2],
+        config=types.GenerateContentConfig(
+            system_instruction="Active cache sys prompt"
+        ),
+        cache_metadata=cache_metadata_lib.CacheMetadata(
+            cache_name=cache_name,
+            expire_time=time.time() + 300.0,
+            fingerprint="fp-active",
+            invocations_used=2,
+            contents_count=1,
+        ),
+    )
+    bq_mod.TraceManager.push_span(cb_ctx, "agent")
+    try:
+      await sink.before_model_callback(callback_context=cb_ctx, llm_request=req)
+      req.config.system_instruction = None
+      req.config.cached_content = cache_name
+      # Callback drops U1_secret, cache slices U0 -> only [U2] sent on wire.
+      req.contents = [u2]
+      await sink.flush()
+    finally:
+      await sink.close()
+      bq_mod.TraceManager.clear_stack()
+
+    reqs = [r for r in sink.captured_rows if r["event_type"] == "LLM_REQUEST"]
+    assert len(reqs) == 1
+    content = _parse_json_field(reqs[0]["content"])
+    attrs = _parse_json_field(reqs[0]["attributes"])
+    assert not content.get("system_prompt")
+    prompt_turns = content.get("prompt") or []
+    prompt_dump = json.dumps(prompt_turns)
+    assert len(prompt_turns) == 1
+    assert "U2_kept" in prompt_dump
+    assert "U0_cached" not in prompt_dump
+    assert "U1_secret" not in prompt_dump
+    assert attrs.get("cache_metadata", {}).get("cache_name") == cache_name
+    assert attrs.get("cache_metadata", {}).get("contents_count") == 1
+
+  @pytest.mark.asyncio
+  async def test_context_cache_reused_seed_cache_does_not_resurrect_dropped_turn(
+      self,
+  ):
+    """Reused seed cache (contents_count=0) logs only the sent contents."""
+    bq_mod = bigquery_agent_analytics_plugin
+    sink = _InMemoryRowSinkPlugin(name="bq_cache_reused_seed")
+    _, cb_ctx = await _make_direct_invocation_and_callback_ctx(
+        "inv_cache_reused_seed"
+    )
+    u0_secret = types.Content(role="user", parts=[types.Part(text="U0_secret")])
+    u1_safe = types.Content(role="user", parts=[types.Part(text="U1_safe")])
+    cache_name = "projects/p/locations/l/cachedContents/c-seed-reused"
+    req = llm_request_lib.LlmRequest(
+        model="fake-gemini",
+        contents=[u0_secret, u1_safe],
+        config=types.GenerateContentConfig(
+            system_instruction="Seed cache sys prompt"
+        ),
+        cache_metadata=cache_metadata_lib.CacheMetadata(
+            cache_name=cache_name,
+            expire_time=time.time() + 300.0,
+            fingerprint="fp-seed-reused",
+            invocations_used=2,
+            contents_count=0,
+        ),
+    )
+    bq_mod.TraceManager.push_span(cb_ctx, "agent")
+    try:
+      await sink.before_model_callback(callback_context=cb_ctx, llm_request=req)
+      req.config.system_instruction = None
+      req.config.cached_content = cache_name
+      # Callback drops leading U0_secret -> only [U1_safe] is sent on the wire.
+      req.contents = [u1_safe]
+      await sink.flush()
+    finally:
+      await sink.close()
+      bq_mod.TraceManager.clear_stack()
+
+    reqs = [r for r in sink.captured_rows if r["event_type"] == "LLM_REQUEST"]
+    assert len(reqs) == 1
+    content = _parse_json_field(reqs[0]["content"])
+    prompt_turns = content.get("prompt") or []
+    prompt_dump = json.dumps(prompt_turns)
+    assert len(prompt_turns) == 1
+    assert "U1_safe" in prompt_dump
+    assert "U0_secret" not in prompt_dump
+
+  @pytest.mark.asyncio
+  async def test_shutdown_cancelled_mid_held_drain_records_shutdown_cancelled_drops(
+      self,
+  ):
+    """Cancelling shutdown() mid-drain counts claimed unemitted requests as drops."""
+    bq_mod = bigquery_agent_analytics_plugin
+    sink = _InMemoryRowSinkPlugin(name="bq_shutdown_cancel_drop")
+    _, cb1 = await _make_direct_invocation_and_callback_ctx("inv_sc_drop_1")
+    _, cb2 = await _make_direct_invocation_and_callback_ctx("inv_sc_drop_2")
+    entered = asyncio.Event()
+    never_set = asyncio.Event()
+
+    async def _blocking_log_event(*args, **kwargs):
+      del args, kwargs
+      entered.set()
+      await never_set.wait()
+
+    sink._log_event = _blocking_log_event  # type: ignore[method-assign]
+    try:
+      await _stage_held_request_in_child_task(sink, cb1, "claimed_1")
+      await _stage_held_request_in_child_task(sink, cb2, "claimed_2")
+      shutdown_task = asyncio.create_task(sink.shutdown(timeout=10.0))
+      await entered.wait()
+      shutdown_task.cancel()
+      with pytest.raises(asyncio.CancelledError):
+        await shutdown_task
+    finally:
+      bq_mod.TraceManager.clear_stack()
+
+    assert sink.get_drop_stats().get("shutdown_cancelled", 0) == 2
+
+  @pytest.mark.asyncio
+  async def test_context_cache_turn2_response_metadata_zero_count_does_not_resurrect_redacted_turn(
+      self,
+  ):
+    """Turn-2 response cache_metadata with contents_count=0 never resurrects redacted U0."""
+    bq_mod = bigquery_agent_analytics_plugin
+    sink = _InMemoryRowSinkPlugin(name="bq_turn2_zero_resp")
+    _, cb_ctx = await _make_direct_invocation_and_callback_ctx(
+        "inv_turn2_zero_resp"
+    )
+    u0_pii = types.Content(role="user", parts=[types.Part(text="U0_pii")])
+    m0_pii = types.Content(role="model", parts=[types.Part(text="M0_pii")])
+    u1_safe = types.Content(role="user", parts=[types.Part(text="U1_safe")])
+    cache_name = "projects/p/locations/l/cachedContents/c-turn2-seed"
+    req = llm_request_lib.LlmRequest(
+        model="fake-gemini",
+        contents=[u0_pii, m0_pii, u1_safe],
+        config=types.GenerateContentConfig(
+            system_instruction="Turn-2 seed sys prompt"
+        ),
+        cache_metadata=cache_metadata_lib.CacheMetadata(
+            fingerprint="fp-turn1", contents_count=0
+        ),
+    )
+    bq_mod.TraceManager.push_span(cb_ctx, "agent")
+    try:
+      await sink.before_model_callback(callback_context=cb_ctx, llm_request=req)
+      # Later PII callback drops [U0_pii, M0_pii]; adapter creates seed cache (contents_count=0).
+      req.contents = [u1_safe]
+      req.config.system_instruction = None
+      req.config.cached_content = cache_name
+      resp = llm_response_lib.LlmResponse(
+          content=types.Content(role="model", parts=[types.Part(text="ok")]),
+          finish_reason=types.FinishReason.STOP,
+          cache_metadata=cache_metadata_lib.CacheMetadata(
+              cache_name=cache_name,
+              expire_time=time.time() + 300.0,
+              fingerprint="fp-turn2",
+              invocations_used=1,
+              contents_count=0,
+          ),
+      )
+      await sink.after_model_callback(
+          callback_context=cb_ctx, llm_response=resp
+      )
+      await sink.flush()
+    finally:
+      await sink.close()
+      bq_mod.TraceManager.clear_stack()
+
+    reqs = [r for r in sink.captured_rows if r["event_type"] == "LLM_REQUEST"]
+    assert len(reqs) == 1
+    content = _parse_json_field(reqs[0]["content"])
+    attrs = _parse_json_field(reqs[0]["attributes"])
+    prompt_turns = content.get("prompt") or []
+    prompt_dump = json.dumps(prompt_turns)
+    assert len(prompt_turns) == 1
+    assert "U1_safe" in prompt_dump
+    assert "U0_pii" not in prompt_dump
+    assert "M0_pii" not in prompt_dump
+    assert attrs.get("cache_metadata", {}).get("cache_name") == cache_name
+    assert attrs.get("cache_metadata", {}).get("contents_count") == 0
+
+  @pytest.mark.asyncio
+  async def test_context_cache_turn2_response_metadata_logs_wire_contents_and_metadata(
+      self,
+  ):
+    """Turn-2 response cache_metadata logs redacted wire tail plus cache_metadata."""
+    bq_mod = bigquery_agent_analytics_plugin
+    sink = _InMemoryRowSinkPlugin(name="bq_turn2_redact_tail")
+    _, cb_ctx = await _make_direct_invocation_and_callback_ctx(
+        "inv_turn2_redact_tail"
+    )
+    u0 = types.Content(role="user", parts=[types.Part(text="U0_cached")])
+    m0 = types.Content(role="model", parts=[types.Part(text="M0_cached")])
+    u1_secret = types.Content(role="user", parts=[types.Part(text="U1_secret")])
+    u1_redacted = types.Content(
+        role="user", parts=[types.Part(text="U1_redacted")]
+    )
+    cache_name = "projects/p/locations/l/cachedContents/c-turn2-active"
+    req = llm_request_lib.LlmRequest(
+        model="fake-gemini",
+        contents=[u0, m0, u1_secret],
+        config=types.GenerateContentConfig(
+            system_instruction="Turn-2 active sys prompt"
+        ),
+        cache_metadata=cache_metadata_lib.CacheMetadata(
+            fingerprint="fp-turn1", contents_count=0
+        ),
+    )
+    bq_mod.TraceManager.push_span(cb_ctx, "agent")
+    try:
+      await sink.before_model_callback(callback_context=cb_ctx, llm_request=req)
+      # Later callback redacts tail U1; adapter caches [U0, M0] and slices them.
+      req.contents = [u1_redacted]
+      req.config.system_instruction = None
+      req.config.cached_content = cache_name
+      resp = llm_response_lib.LlmResponse(
+          content=types.Content(role="model", parts=[types.Part(text="ok")]),
+          finish_reason=types.FinishReason.STOP,
+          cache_metadata=cache_metadata_lib.CacheMetadata(
+              cache_name=cache_name,
+              expire_time=time.time() + 300.0,
+              fingerprint="fp-turn2",
+              invocations_used=1,
+              contents_count=2,
+          ),
+      )
+      await sink.after_model_callback(
+          callback_context=cb_ctx, llm_response=resp
+      )
+      await sink.flush()
+    finally:
+      await sink.close()
+      bq_mod.TraceManager.clear_stack()
+
+    reqs = [r for r in sink.captured_rows if r["event_type"] == "LLM_REQUEST"]
+    assert len(reqs) == 1
+    content = _parse_json_field(reqs[0]["content"])
+    attrs = _parse_json_field(reqs[0]["attributes"])
+    assert not content.get("system_prompt")
+    prompt_turns = content.get("prompt") or []
+    prompt_dump = json.dumps(prompt_turns)
+    assert len(prompt_turns) == 1
+    assert "U1_redacted" in prompt_dump
+    assert "U1_secret" not in prompt_dump
+    assert "U0_cached" not in prompt_dump
+    assert attrs.get("cache_metadata", {}).get("cache_name") == cache_name
+    assert attrs.get("cache_metadata", {}).get("contents_count") == 2
+
+  @pytest.mark.asyncio
+  @pytest.mark.parametrize(
+      "drain_path", ["on_model_error", "flush", "shutdown"]
+  )
+  async def test_context_cache_unverified_metadata_fails_closed_without_resurrecting_dropped_pii(
+      self, drain_path: str
+  ):
+    """Unverified cache metadata fails closed across error/flush/shutdown drains."""
+    bq_mod = bigquery_agent_analytics_plugin
+    sink = _InMemoryRowSinkPlugin(name=f"bq_cache_fail_closed_{drain_path}")
+    _, cb_ctx = await _make_direct_invocation_and_callback_ctx(
+        f"inv_cache_fail_closed_{drain_path}"
+    )
+    u0_pii = types.Content(role="user", parts=[types.Part(text="U0_pii")])
+    m0_pii = types.Content(role="model", parts=[types.Part(text="M0_pii")])
+    u1_safe = types.Content(role="user", parts=[types.Part(text="U1_safe")])
+    req = llm_request_lib.LlmRequest(
+        model="fake-gemini",
+        contents=[u0_pii, m0_pii, u1_safe],
+        config=types.GenerateContentConfig(
+            system_instruction="Fail-closed sys prompt"
+        ),
+        cache_metadata=cache_metadata_lib.CacheMetadata(
+            fingerprint="fp-turn1", contents_count=0
+        ),
+    )
+    bq_mod.TraceManager.push_span(cb_ctx, "agent")
+    try:
+      await sink.before_model_callback(callback_context=cb_ctx, llm_request=req)
+      req.config.system_instruction = None
+      req.config.cached_content = "projects/p/locations/l/cachedContents/c-fc"
+      # Callback dropped [U0_pii, M0_pii], leaving only [U1_safe].
+      req.contents = [u1_safe]
+      if drain_path == "on_model_error":
+        await sink.on_model_error_callback(
+            callback_context=cb_ctx,
+            llm_request=req,
+            error=RuntimeError("model boom"),
+        )
+        await sink.flush()
+      elif drain_path == "flush":
+        await sink.flush()
+      else:
+        await sink.shutdown()
+    finally:
+      await sink.close()
+      bq_mod.TraceManager.clear_stack()
+
+    reqs = [r for r in sink.captured_rows if r["event_type"] == "LLM_REQUEST"]
+    assert len(reqs) == 1
+    content = _parse_json_field(reqs[0]["content"])
+    attrs = _parse_json_field(reqs[0]["attributes"])
+    assert not content.get("system_prompt")
+    assert "cache_metadata" not in attrs
+    prompt_turns = content.get("prompt") or []
+    prompt_dump = json.dumps(prompt_turns)
+    assert len(prompt_turns) == 1
+    assert "U1_safe" in prompt_dump
+    assert "U0_pii" not in prompt_dump
+    assert "M0_pii" not in prompt_dump
+
+  @pytest.mark.asyncio
+  async def test_held_ctx_prunes_written_and_gcd_plugin_entries_on_long_lived_task(
+      self,
+  ):
+    """_held_llm_requests_ctx prunes written/GC'd plugin entries on sibling updates."""
+    bq_mod = bigquery_agent_analytics_plugin
+    sink_b = _InMemoryRowSinkPlugin(name="bq_prune_b")
+
+    async def _stage_and_claim_plugin_a() -> (
+        tuple[weakref.ref[Any], weakref.ref[Any]]
+    ):
+      sink_a = _InMemoryRowSinkPlugin(name="bq_prune_a")
+      _, cb_a = await _make_direct_invocation_and_callback_ctx("inv_prune_a")
+      req_a = llm_request_lib.LlmRequest(
+          model="fake-gemini",
+          contents=[
+              types.Content(role="user", parts=[types.Part(text="from_a")])
+          ],
+      )
+      req_ref = weakref.ref(req_a)
+      ctx_ref = weakref.ref(cb_a)
+      bq_mod.TraceManager.push_span(cb_a, "agent")
+      await sink_a.before_model_callback(
+          callback_context=cb_a, llm_request=req_a
+      )
+      # Claim from a separate task with an empty Context so the child task does
+      # not copy this long-lived task's _held_llm_requests_ctx.
+      await asyncio.create_task(
+          sink_a.shutdown(), context=contextvars.Context()
+      )
+      bq_mod.TraceManager.clear_stack()
+      return req_ref, ctx_ref
+
+    try:
+      req_ref, ctx_ref = await _stage_and_claim_plugin_a()
+      gc.collect()
+      req_still_pinned = req_ref() is not None
+      assert req_still_pinned
+      # Trigger pruning via plugin B on the same long-lived task.
+      await sink_b._write_held_llm_request()
+      assert not bq_mod._held_llm_requests_ctx.get()
+      await asyncio.sleep(0)
+      gc.collect()
+      assert req_ref() is None
+      assert ctx_ref() is None
+    finally:
+      await sink_b.close()
+      bq_mod.TraceManager.clear_stack()
+
+  @pytest.mark.asyncio
+  async def test_context_cache_sse_turn2_drains_before_first_partial_without_pii_resurrection(
+      self,
+  ):
+    """SSE turn-2 drains LLM_REQUEST before partial chunk 1; final response logs cache_metadata."""
+    bq_mod = bigquery_agent_analytics_plugin
+    sink = _InMemoryRowSinkPlugin(name="bq_sse_turn2_imm")
+    _, cb_ctx = await _make_direct_invocation_and_callback_ctx(
+        "inv_sse_turn2_imm"
+    )
+    u0_pii = types.Content(role="user", parts=[types.Part(text="U0_pii")])
+    m0_pii = types.Content(role="model", parts=[types.Part(text="M0_pii")])
+    u1_secret = types.Content(role="user", parts=[types.Part(text="U1_secret")])
+    u1_redacted = types.Content(
+        role="user", parts=[types.Part(text="U1_redacted")]
+    )
+    cache_name = "projects/p/locations/l/cachedContents/c-sse-turn2"
+    req = llm_request_lib.LlmRequest(
+        model="fake-gemini",
+        contents=[u0_pii, m0_pii, u1_secret],
+        config=types.GenerateContentConfig(
+            system_instruction="SSE turn-2 sys prompt"
+        ),
+        cache_metadata=cache_metadata_lib.CacheMetadata(
+            fingerprint="fp-turn1", contents_count=0
+        ),
+    )
+    bq_mod.TraceManager.push_span(cb_ctx, "agent")
+    try:
+      await sink.before_model_callback(callback_context=cb_ctx, llm_request=req)
+      req.contents = [u1_redacted]
+      req.config.system_instruction = None
+      req.config.cached_content = cache_name
+      partial_resp = llm_response_lib.LlmResponse(
+          content=types.Content(
+              role="model", parts=[types.Part(text="partial_chunk")]
+          ),
+          partial=True,
+          cache_metadata=None,
+      )
+      await sink.after_model_callback(
+          callback_context=cb_ctx, llm_response=partial_resp
+      )
+      assert sink._held_llm_requests == []
+      final_resp = llm_response_lib.LlmResponse(
+          content=types.Content(
+              role="model", parts=[types.Part(text="final_answer")]
+          ),
+          partial=False,
+          finish_reason=types.FinishReason.STOP,
+          cache_metadata=cache_metadata_lib.CacheMetadata(
+              cache_name=cache_name,
+              expire_time=time.time() + 300.0,
+              fingerprint="fp-turn2",
+              invocations_used=1,
+              contents_count=2,
+          ),
+      )
+      await sink.after_model_callback(
+          callback_context=cb_ctx, llm_response=final_resp
+      )
+      await sink.flush()
+    finally:
+      await sink.close()
+      bq_mod.TraceManager.clear_stack()
+
+    event_types = [r["event_type"] for r in sink.captured_rows]
+    assert event_types == ["LLM_REQUEST", "LLM_RESPONSE", "LLM_RESPONSE"]
+    req_row = sink.captured_rows[0]
+    req_content = _parse_json_field(req_row["content"])
+    req_attrs = _parse_json_field(req_row["attributes"])
+    assert not req_content.get("system_prompt")
+    assert "cache_metadata" not in req_attrs
+    prompt_turns = req_content.get("prompt") or []
+    prompt_dump = json.dumps(prompt_turns)
+    assert len(prompt_turns) == 1
+    assert "U1_redacted" in prompt_dump
+    assert "U1_secret" not in prompt_dump
+    assert "U0_pii" not in prompt_dump
+    assert "M0_pii" not in prompt_dump
+    final_resp_attrs = _parse_json_field(sink.captured_rows[2]["attributes"])
+    assert (
+        final_resp_attrs.get("cache_metadata", {}).get("cache_name")
+        == cache_name
+    )
+    assert final_resp_attrs.get("cache_metadata", {}).get("contents_count") == 2
+
+  @pytest.mark.asyncio
+  @pytest.mark.parametrize("active_cache_reuse", [False, True])
+  async def test_sse_normal_and_active_cache_reuse_drain_immediately_on_first_partial_chunk(
+      self, active_cache_reuse: bool
+  ):
+    """Non-cached and reused-active-cache SSE calls drain on partial chunk 1."""
+    bq_mod = bigquery_agent_analytics_plugin
+    sink = _InMemoryRowSinkPlugin(name=f"bq_sse_imm_{active_cache_reuse}")
+    _, cb_ctx = await _make_direct_invocation_and_callback_ctx(
+        f"inv_sse_imm_{active_cache_reuse}"
+    )
+    u0 = types.Content(role="user", parts=[types.Part(text="U0_cached")])
+    u1 = types.Content(role="user", parts=[types.Part(text="U1_live")])
+    cache_name = "projects/p/locations/l/cachedContents/c-reuse-sse"
+    req = llm_request_lib.LlmRequest(
+        model="fake-gemini",
+        contents=[u0, u1],
+        config=types.GenerateContentConfig(
+            system_instruction="Immediate SSE sys prompt"
+        ),
+        cache_metadata=(
+            cache_metadata_lib.CacheMetadata(
+                cache_name=cache_name,
+                expire_time=time.time() + 300.0,
+                fingerprint="fp-reuse",
+                invocations_used=2,
+                contents_count=1,
+            )
+            if active_cache_reuse
+            else None
+        ),
+    )
+    bq_mod.TraceManager.push_span(cb_ctx, "agent")
+    try:
+      await sink.before_model_callback(callback_context=cb_ctx, llm_request=req)
+      if active_cache_reuse:
+        req.config.system_instruction = None
+        req.config.cached_content = cache_name
+        req.contents = [u1]
+      await sink.after_model_callback(
+          callback_context=cb_ctx,
+          llm_response=llm_response_lib.LlmResponse(
+              content=types.Content(
+                  role="model", parts=[types.Part(text="chunk1")]
+              ),
+              partial=True,
+              cache_metadata=None,
+          ),
+      )
+      # Drained immediately on chunk 1, before final response arrives.
+      assert sink._held_llm_requests == []
+      await sink.flush()
+    finally:
+      await sink.close()
+      bq_mod.TraceManager.clear_stack()
+
+    event_types = [r["event_type"] for r in sink.captured_rows]
+    assert event_types == ["LLM_REQUEST", "LLM_RESPONSE"]
+    content = _parse_json_field(sink.captured_rows[0]["content"])
+    attrs = _parse_json_field(sink.captured_rows[0]["attributes"])
+    prompt_dump = json.dumps(content.get("prompt") or [])
+    assert "U1_live" in prompt_dump
+    if active_cache_reuse:
+      assert "U0_cached" not in prompt_dump
+      assert not content.get("system_prompt")
+      assert attrs.get("cache_metadata", {}).get("cache_name") == cache_name
+      assert attrs.get("cache_metadata", {}).get("contents_count") == 1
+    else:
+      assert "U0_cached" in prompt_dump
+      assert "Immediate SSE sys prompt" in (content.get("system_prompt") or "")
+
+  @pytest.mark.asyncio
+  async def test_before_model_callback_refuses_enqueue_while_shutdown_drain_in_flight(
+      self,
+  ):
+    """before_model_callback skips holding on both fast path and locked recheck during shutdown."""
+    bq_mod = bigquery_agent_analytics_plugin
+    sink = _InMemoryRowSinkPlugin(name="bq_no_enqueue_during_shutdown")
+    _, cb1 = await _make_direct_invocation_and_callback_ctx(
+        "inv_pre_shutdown_req"
+    )
+    _, cb2 = await _make_direct_invocation_and_callback_ctx(
+        "inv_mid_shutdown_fast"
+    )
+    _, cb3 = await _make_direct_invocation_and_callback_ctx(
+        "inv_mid_shutdown_race"
+    )
+    orig_log_event = sink._log_event
+    drain_entered = asyncio.Event()
+    release_drain = asyncio.Event()
+
+    async def _gated_log_event(event_type, *args, **kwargs):
+      if event_type == "LLM_REQUEST":
+        drain_entered.set()
+        await release_drain.wait()
+      await orig_log_event(event_type, *args, **kwargs)
+
+    sink._log_event = _gated_log_event  # type: ignore[method-assign]
+    try:
+      bq_mod.TraceManager.push_span(cb1, "agent")
+      await sink.before_model_callback(
+          callback_context=cb1,
+          llm_request=llm_request_lib.LlmRequest(
+              model="fake-gemini",
+              contents=[
+                  types.Content(
+                      role="user",
+                      parts=[types.Part(text="pre_shutdown_prompt")],
+                  )
+              ],
+          ),
+      )
+
+      shutdown_task = asyncio.create_task(sink.shutdown(timeout=5.0))
+      await asyncio.wait_for(drain_entered.wait(), timeout=2.0)
+      assert sink._shutdown_future is not None
+      assert sink._held_shutdown_active is True
+      assert sink._is_shutting_down is False
+
+      # (a) Fast path (will_hold) refuses to enqueue while shutdown drain is active.
+      async def _concurrent_fast_path() -> None:
+        bq_mod.TraceManager.push_span(cb2, "agent")
+        await sink.before_model_callback(
+            callback_context=cb2,
+            llm_request=llm_request_lib.LlmRequest(
+                model="fake-gemini",
+                contents=[
+                    types.Content(
+                        role="user",
+                        parts=[types.Part(text="mid_shutdown_fast_dropped")],
+                    )
+                ],
+            ),
+        )
+        assert not bq_mod._held_llm_requests_ctx.get()
+
+      await asyncio.create_task(
+          _concurrent_fast_path(), context=contextvars.Context()
+      )
+      assert sink._held_llm_requests == []
+
+      release_drain.set()
+      await asyncio.wait_for(shutdown_task, timeout=3.0)
+      assert sink._held_shutdown_active is False
+      assert sum(sink.get_drop_stats().values()) == 0
+      reqs = [r for r in sink.captured_rows if r["event_type"] == "LLM_REQUEST"]
+      assert len(reqs) == 1
+      assert "pre_shutdown_prompt" in json.dumps(
+          _parse_json_field(reqs[0]["content"]).get("prompt")
+      )
+
+      # (b) Locked recheck race: shutdown activates after will_hold=True, before guard.
+      orig_resolve_ids = sink._resolve_ids
+
+      def _flip_shutdown_mid_callback(event_data, callback_context):
+        sink._held_shutdown_active = True
+        sink._shutdown_future = concurrent.futures.Future()
+        return orig_resolve_ids(event_data, callback_context)
+
+      async def _concurrent_locked_recheck() -> None:
+        bq_mod.TraceManager.push_span(cb3, "agent")
+        with mock.patch.object(
+            sink, "_resolve_ids", side_effect=_flip_shutdown_mid_callback
+        ):
+          await sink.before_model_callback(
+              callback_context=cb3,
+              llm_request=llm_request_lib.LlmRequest(
+                  model="fake-gemini",
+                  contents=[
+                      types.Content(
+                          role="user",
+                          parts=[types.Part(text="mid_shutdown_race_dropped")],
+                      )
+                  ],
+              ),
+          )
+        assert not bq_mod._held_llm_requests_ctx.get()
+
+      await asyncio.create_task(
+          _concurrent_locked_recheck(), context=contextvars.Context()
+      )
+      assert sink._held_llm_requests == []
+    finally:
+      release_drain.set()
+      sink._held_shutdown_active = False
+      sink._shutdown_future = None
+      await sink.close()
+      bq_mod.TraceManager.clear_stack()
+
+  def test_held_shutdown_active_resets_across_pickle_and_fork_reset(self):
+    """Pickle round-trip and _reset_runtime_state() reset _held_shutdown_active to False."""
+    bq_mod = bigquery_agent_analytics_plugin
+    plugin = bq_mod.BigQueryAgentAnalyticsPlugin(
+        project_id="proj",
+        dataset_id="ds",
+        table_id="tbl",
+    )
+    plugin._held_shutdown_active = True
+    restored = pickle.loads(pickle.dumps(plugin))
+    assert restored._held_shutdown_active is False
+
+    plugin._held_shutdown_active = True
+    plugin._reset_runtime_state()
+    assert plugin._held_shutdown_active is False
+
+  @pytest.mark.asyncio
+  async def test_claim_held_llm_request_handles_unequatable_fields(self):
+    """_HeldLlmRequest(eq=False) and identity removal tolerate un-equatable fields."""
+    eq_calls: list[str] = []
+
+    class _ExplodingEq:
+
+      def __eq__(self, other: object) -> bool:
+        del other
+        eq_calls.append("exploding")
+        raise RuntimeError("boom __eq__")
+
+    class _AmbiguousBool:
+
+      def __bool__(self) -> bool:
+        raise ValueError("ambiguous truth value")
+
+    class _AmbiguousEq:
+
+      def __eq__(self, other: object) -> _AmbiguousBool:
+        del other
+        eq_calls.append("ambiguous")
+        return _AmbiguousBool()
+
+    bq_mod = bigquery_agent_analytics_plugin
+    sink = _InMemoryRowSinkPlugin(name="bq_unequatable")
+    _, cb_shared = await _make_direct_invocation_and_callback_ctx(
+        "inv_uneq_shared"
+    )
+    cb_shared._event_actions = _ExplodingEq()
+    req1 = SimpleNamespace(
+        model="fake-gemini",
+        contents=[],
+        config=types.GenerateContentConfig(),
+        tools_dict={},
+        extra_obj=_ExplodingEq(),
+    )
+    req2 = SimpleNamespace(
+        model="fake-gemini",
+        contents=[],
+        config=types.GenerateContentConfig(),
+        tools_dict={},
+        extra_obj=_AmbiguousEq(),
+    )
+
+    async def _stage(req: Any) -> None:
+      bq_mod.TraceManager.push_span(cb_shared, "agent")
+      await sink.before_model_callback(
+          callback_context=cb_shared, llm_request=req
+      )
+
+    try:
+      await asyncio.create_task(_stage(req1), context=contextvars.Context())
+      await asyncio.create_task(_stage(req2), context=contextvars.Context())
+      assert len(sink._held_llm_requests) == 2
+      first_held, second_held = sink._held_llm_requests
+      assert first_held.callback_context is second_held.callback_context
+      assert sink._claim_held_llm_request(second_held) is True
+      assert sink._held_llm_requests == [first_held]
+      assert sink._claim_held_llm_request(first_held) is True
+      assert sink._held_llm_requests == []
+      assert eq_calls == []
+    finally:
+      await sink.close()
+      bq_mod.TraceManager.clear_stack()
+
+  @pytest.mark.asyncio
+  async def test_foreign_invocation_agent_callbacks_do_not_pop_other_llm_request_span(
+      self,
+  ):
+    """Foreign after_agent, on_agent_error, and before_model skip popping other spans."""
+    bq_mod = bigquery_agent_analytics_plugin
+    sink = _InMemoryRowSinkPlugin(name="bq_foreign_agent_cb")
+    _, cb_owner = await _make_direct_invocation_and_callback_ctx("inv_owner")
+    _, cb_foreign = await _make_direct_invocation_and_callback_ctx(
+        "inv_foreign"
+    )
+    dummy_agent = SimpleNamespace(name="foreign_agent")
+    try:
+      bq_mod.TraceManager.push_span(cb_owner, "agent")
+      bq_mod._active_invocation_id_ctx.set("inv_owner")
+      await sink.before_model_callback(
+          callback_context=cb_owner,
+          llm_request=llm_request_lib.LlmRequest(model="fake-gemini"),
+      )
+      records_before = list(bq_mod._span_records_ctx.get())
+      assert records_before[-1].kind == "llm_request"
+      owner_llm_span_id = records_before[-1].span_id
+
+      await sink.after_agent_callback(
+          agent=dummy_agent, callback_context=cb_foreign
+      )
+      records_after_agent = list(bq_mod._span_records_ctx.get())
+      assert records_after_agent[-1].kind == "llm_request"
+      assert records_after_agent[-1].span_id == owner_llm_span_id
+
+      await sink.on_agent_error_callback(
+          agent=dummy_agent,
+          callback_context=cb_foreign,
+          error=RuntimeError("foreign agent failed"),
+      )
+      records_after_error = list(bq_mod._span_records_ctx.get())
+      assert records_after_error[-1].kind == "llm_request"
+      assert records_after_error[-1].span_id == owner_llm_span_id
+
+      await sink.before_model_callback(
+          callback_context=cb_foreign,
+          llm_request=llm_request_lib.LlmRequest(model="fake-gemini"),
+      )
+      records_after_before_model = list(bq_mod._span_records_ctx.get())
+      assert records_after_before_model[-1].kind == "llm_request"
+      assert records_after_before_model[-1].invocation_id == "inv_foreign"
+      assert records_after_before_model[-2].kind == "llm_request"
+      assert records_after_before_model[-2].span_id == owner_llm_span_id
+    finally:
+      await sink.close()
+      bq_mod.TraceManager.clear_stack()
+
+  @pytest.mark.asyncio
+  async def test_held_request_foreign_pid_dropped_and_fork_reset_prunes_ctx(
+      self,
+  ):
+    """Cross-PID held entries are dropped, and _reset_runtime_state prunes ctx."""
+    bq_mod = bigquery_agent_analytics_plugin
+    sink = _InMemoryRowSinkPlugin(name="bq_fork_pid_iso")
+    _, cb1 = await _make_direct_invocation_and_callback_ctx("inv_pid_ctx_only")
+    _, cb2 = await _make_direct_invocation_and_callback_ctx("inv_pid_list")
+    _, cb3 = await _make_direct_invocation_and_callback_ctx(
+        "inv_fork_reset_ctx"
+    )
+    try:
+      # (a) Ctx-only entry (evicted from _held_llm_requests) with foreign PID.
+      bq_mod.TraceManager.push_span(cb1, "agent")
+      await sink.before_model_callback(
+          callback_context=cb1,
+          llm_request=llm_request_lib.LlmRequest(
+              model="fake-gemini",
+              contents=[
+                  types.Content(
+                      role="user", parts=[types.Part(text="foreign_pid_ctx")]
+                  )
+              ],
+          ),
+      )
+      assert len(sink._held_llm_requests) == 1
+      ctx_only_held = sink._held_llm_requests.pop()
+      ctx_only_held.pid = os.getpid() + 99999
+      await sink.flush()
+      assert bq_mod._held_llm_requests_ctx.get() == ()
+      assert [
+          r for r in sink.captured_rows if r["event_type"] == "LLM_REQUEST"
+      ] == []
+
+      # (b) List entry with foreign PID is dropped by _write_matching_held_llm_requests.
+      await sink.before_model_callback(
+          callback_context=cb2,
+          llm_request=llm_request_lib.LlmRequest(
+              model="fake-gemini",
+              contents=[
+                  types.Content(
+                      role="user", parts=[types.Part(text="foreign_pid_list")]
+                  )
+              ],
+          ),
+      )
+      sink._held_llm_requests[0].pid = os.getpid() + 99999
+      await sink._write_matching_held_llm_requests(flush_all=True)
+      assert sink._held_llm_requests == []
+      assert [
+          r for r in sink.captured_rows if r["event_type"] == "LLM_REQUEST"
+      ] == []
+
+      # (c) _reset_runtime_state prunes ctx even for entries evicted from the list.
+      await sink.before_model_callback(
+          callback_context=cb3,
+          llm_request=llm_request_lib.LlmRequest(
+              model="fake-gemini",
+              contents=[
+                  types.Content(
+                      role="user",
+                      parts=[types.Part(text="fork_reset_ctx_only")],
+                  )
+              ],
+          ),
+      )
+      sink._held_llm_requests.clear()
+      assert len(bq_mod._held_llm_requests_ctx.get()) == 1
+      sink._reset_runtime_state()
+      assert bq_mod._held_llm_requests_ctx.get() == ()
+      await sink.flush()
+      assert [
+          r for r in sink.captured_rows if r["event_type"] == "LLM_REQUEST"
+      ] == []
+    finally:
+      await sink.close()
+      bq_mod.TraceManager.clear_stack()
+
+  @pytest.mark.asyncio
+  async def test_root_level_held_request_preserves_none_parent_span_id_on_cross_task_drain(
+      self,
+  ):
+    """Root held request (parent_span_id=None) keeps None on cross-task drain."""
+    bq_mod = bigquery_agent_analytics_plugin
+    sink = _InMemoryRowSinkPlugin(name="bq_root_parent_none")
+    _, cb_root = await _make_direct_invocation_and_callback_ctx("inv_root_none")
+
+    async def _stage_root_held() -> None:
+      bq_mod.TraceManager.clear_stack()
+      await sink.before_model_callback(
+          callback_context=cb_root,
+          llm_request=llm_request_lib.LlmRequest(
+              model="fake-gemini",
+              contents=[
+                  types.Content(
+                      role="user", parts=[types.Part(text="root_level_prompt")]
+                  )
+              ],
+          ),
+      )
+
+    try:
+      await asyncio.create_task(
+          _stage_root_held(), context=contextvars.Context()
+      )
+      assert len(sink._held_llm_requests) == 1
+      assert sink._held_llm_requests[0].parent_span_id is None
+
+      # Push two same-invocation spans on the draining task so live parent
+      # resolution yields a non-None parent_span_id unless explicit None wins.
+      bq_mod.TraceManager.push_span(cb_root, "invocation")
+      bq_mod.TraceManager.push_span(cb_root, "agent")
+      assert bq_mod.TraceManager.get_current_span_and_parent()[1] is not None
+      await sink._write_matching_held_llm_requests(flush_all=True)
+      await sink.flush()
+    finally:
+      await sink.close()
+      bq_mod.TraceManager.clear_stack()
+
+    reqs = [r for r in sink.captured_rows if r["event_type"] == "LLM_REQUEST"]
+    assert len(reqs) == 1
+    assert reqs[0]["parent_span_id"] is None
+
+  @pytest.mark.asyncio
+  async def test_emit_held_llm_request_tool_extraction_error_records_drop_without_double_count(
+      self,
+  ):
+    """Tool extraction error records held_request_emit_failed and does not double-count on shutdown."""
+    bq_mod = bigquery_agent_analytics_plugin
+    sink = _InMemoryRowSinkPlugin(name="bq_tool_extract_err")
+    _, cb1 = await _make_direct_invocation_and_callback_ctx("inv_tool_bad")
+    _, cb2 = await _make_direct_invocation_and_callback_ctx("inv_tool_good")
+
+    class _ExplodingToolsDict(dict):
+
+      def items(self):
+        raise RuntimeError("broken tools_dict")
+
+    bad_req = llm_request_lib.LlmRequest(
+        model="fake-gemini",
+        contents=[
+            types.Content(role="user", parts=[types.Part(text="bad_tools_req")])
+        ],
+    )
+    bad_req.tools_dict = _ExplodingToolsDict({"bad": object()})
+
+    async def _stage(cb_ctx, req) -> None:
+      bq_mod.TraceManager.push_span(cb_ctx, "agent")
+      await sink.before_model_callback(callback_context=cb_ctx, llm_request=req)
+
+    try:
+      await asyncio.create_task(
+          _stage(cb1, bad_req), context=contextvars.Context()
+      )
+      await asyncio.create_task(
+          _stage(
+              cb2,
+              llm_request_lib.LlmRequest(
+                  model="fake-gemini",
+                  contents=[
+                      types.Content(
+                          role="user", parts=[types.Part(text="good_sibling")]
+                      )
+                  ],
+              ),
+          ),
+          context=contextvars.Context(),
+      )
+      await sink.shutdown(timeout=2.0)
+    finally:
+      bq_mod.TraceManager.clear_stack()
+
+    reqs = [r for r in sink.captured_rows if r["event_type"] == "LLM_REQUEST"]
+    assert len(reqs) == 1
+    assert "good_sibling" in json.dumps(
+        _parse_json_field(reqs[0]["content"]).get("prompt")
+    )
+    assert sink._local_drop_counts.get("held_request_emit_failed") == 1
+    assert sink.get_drop_stats().get("held_request_emit_failed") == 1
+    assert sink.get_drop_stats().get("shutdown_timeout", 0) == 0
+    assert sink.get_drop_stats().get("shutdown_cancelled", 0) == 0
+
+  @pytest.mark.asyncio
+  async def test_nested_same_task_runner_inside_before_model_callback_isolates_outer_held_request(
+      self,
+  ):
+    """Nested same-task Runner sharing plugin does not flush or overwrite outer held request."""
+    bq_mod = bigquery_agent_analytics_plugin
+    sink = _InMemoryRowSinkPlugin(
+        name="bq_nested_same_task",
+        flush_on_run_end=True,
+    )
+    inner_session_service = in_memory_session_service.InMemorySessionService()
+    await inner_session_service.create_session(
+        app_name="inner_app", user_id="u", session_id="s_inner"
+    )
+    inner_agent = llm_agent.LlmAgent(
+        name="inner_helper_agent",
+        model=_SimpleFakeLlm(response_text="inner ok"),
+        instruction="Inner helper instruction.",
+    )
+    inner_runner = Runner(
+        app=App(
+            name="inner_app",
+            root_agent=inner_agent,
+            plugins=[sink],
+        ),
+        session_service=inner_session_service,
+    )
+    outer_rows_immediately_after_inner: list[dict[str, Any]] = []
+
+    class _NestedRunnerRedactingPlugin(base_plugin.BasePlugin):
+
+      async def before_model_callback(
+          self,
+          *,
+          callback_context: CallbackContext,
+          llm_request: llm_request_lib.LlmRequest,
+      ) -> None:
+        if callback_context.agent_name != "outer_agent":
+          return
+        # Run a nested Runner sharing the SAME plugin on the SAME task.
+        async for _ in inner_runner.run_async(
+            user_id="u",
+            session_id="s_inner",
+            new_message=types.Content(
+                role="user", parts=[types.Part(text="inner_helper_prompt")]
+            ),
+        ):
+          pass
+        # Outer held request must NOT have been emitted yet!
+        outer_rows_immediately_after_inner.extend(
+            r
+            for r in sink.captured_rows
+            if r["event_type"] == "LLM_REQUEST" and r["agent"] == "outer_agent"
+        )
+        # Redact the outer request AFTER the nested Runner returns.
+        llm_request.contents = [
+            types.Content(
+                role="user", parts=[types.Part(text="OUTER_REDACTED_SAFE")]
+            )
+        ]
+
+    outer_agent = llm_agent.LlmAgent(
+        name="outer_agent",
+        model=_SimpleFakeLlm(response_text="outer ok"),
+        instruction="Outer base instruction.",
+    )
+    outer_session_service = in_memory_session_service.InMemorySessionService()
+    await outer_session_service.create_session(
+        app_name="outer_app", user_id="u", session_id="s_outer"
+    )
+    outer_runner = Runner(
+        app=App(
+            name="outer_app",
+            root_agent=outer_agent,
+            plugins=[sink, _NestedRunnerRedactingPlugin(name="nested_redact")],
+        ),
+        session_service=outer_session_service,
+    )
+    try:
+      async for _ in outer_runner.run_async(
+          user_id="u",
+          session_id="s_outer",
+          new_message=types.Content(
+              role="user", parts=[types.Part(text="OUTER_RAW_SECRET")]
+          ),
+      ):
+        pass
+    finally:
+      await sink.close()
+      bq_mod.TraceManager.clear_stack()
+
+    assert outer_rows_immediately_after_inner == []
+    inner_reqs = [
+        r
+        for r in sink.captured_rows
+        if r["event_type"] == "LLM_REQUEST"
+        and r["agent"] == "inner_helper_agent"
+    ]
+    outer_events = [
+        r for r in sink.captured_rows if r["agent"] == "outer_agent"
+    ]
+    outer_reqs = [r for r in outer_events if r["event_type"] == "LLM_REQUEST"]
+    outer_event_types = [r["event_type"] for r in outer_events]
+    assert len(inner_reqs) == 1
+    assert len(outer_reqs) == 1
+    assert outer_event_types.index("LLM_REQUEST") < outer_event_types.index(
+        "LLM_RESPONSE"
+    )
+    outer_prompt_dump = json.dumps(
+        _parse_json_field(outer_reqs[0]["content"]).get("prompt")
+    )
+    assert "OUTER_REDACTED_SAFE" in outer_prompt_dump
+    assert "OUTER_RAW_SECRET" not in outer_prompt_dump
+
+  @pytest.mark.asyncio
+  async def test_real_plugin_runner_e2e_captures_post_callback_mutation_via_write_client(
+      self,
+      mock_auth_default,
+      mock_bq_client,
+      mock_write_client,
+      mock_to_arrow_schema,
+      dummy_arrow_schema,
+      mock_asyncio_to_thread,
+  ):
+    """Real BigQueryAgentAnalyticsPlugin + Runner writes post-mutation LLM_REQUEST via Arrow client."""
+    del (
+        mock_auth_default,
+        mock_bq_client,
+        mock_to_arrow_schema,
+        mock_asyncio_to_thread,
+    )
+    bq_mod = bigquery_agent_analytics_plugin
+
+    class _RedactingMutatorPlugin(base_plugin.BasePlugin):
+
+      async def before_model_callback(
+          self,
+          *,
+          callback_context: CallbackContext,
+          llm_request: llm_request_lib.LlmRequest,
+      ) -> None:
+        del callback_context
+        llm_request.append_instructions(["real_e2e_post_cb_sys"])
+        llm_request.contents = [
+            types.Content(role="user", parts=[types.Part(text="redacted_safe")])
+        ]
+
+    agent = llm_agent.LlmAgent(
+        name="real_e2e_agent",
+        model=_SimpleFakeLlm(response_text="real e2e reply"),
+        instruction="Real E2E base instruction.",
+    )
+    session_service = in_memory_session_service.InMemorySessionService()
+    await session_service.create_session(
+        app_name="real_e2e_app", user_id="u", session_id="s_real_e2e"
+    )
+    async with managed_plugin(
+        PROJECT_ID,
+        DATASET_ID,
+        table_id=TABLE_ID,
+        config=bq_mod.BigQueryLoggerConfig(
+            use_dedicated_background_loop=False,
+            flush_on_run_end=True,
+        ),
+    ) as plugin:
+      runner = Runner(
+          app=App(
+              name="real_e2e_app",
+              root_agent=agent,
+              plugins=[
+                  plugin,
+                  _RedactingMutatorPlugin(name="real_e2e_mutator"),
+              ],
+          ),
+          session_service=session_service,
+      )
+      async for _ in runner.run_async(
+          user_id="u",
+          session_id="s_real_e2e",
+          new_message=types.Content(
+              role="user", parts=[types.Part(text="raw_secret")]
+          ),
+      ):
+        pass
+
+    rows = await _get_captured_rows_async(mock_write_client, dummy_arrow_schema)
+    event_types = [r["event_type"] for r in rows]
+    assert "LLM_REQUEST" in event_types
+    assert "LLM_RESPONSE" in event_types
+    assert event_types.index("LLM_REQUEST") < event_types.index("LLM_RESPONSE")
+    req_rows = [r for r in rows if r["event_type"] == "LLM_REQUEST"]
+    assert len(req_rows) == 1
+    req_content = _parse_json_field(req_rows[0]["content"])
+    assert "real_e2e_post_cb_sys" in (req_content.get("system_prompt") or "")
+    prompt_dump = json.dumps(req_content.get("prompt"))
+    assert "redacted_safe" in prompt_dump
+    assert "raw_secret" not in prompt_dump
+
+  @pytest.mark.asyncio
+  async def test_flush_reclaims_cancelled_errored_and_gcd_tasks_while_keeping_active_task(
+      self,
+  ):
+    """flush() reclaims cancelled, errored, and GC'd held tasks without touching active tasks."""
+    bq_mod = bigquery_agent_analytics_plugin
+    sink = _InMemoryRowSinkPlugin(name="bq_reclaim_finished")
+    _, cb_cancel = await _make_direct_invocation_and_callback_ctx(
+        "inv_reclaim_cancel"
+    )
+    _, cb_err = await _make_direct_invocation_and_callback_ctx(
+        "inv_reclaim_err"
+    )
+    _, cb_gcd = await _make_direct_invocation_and_callback_ctx(
+        "inv_reclaim_gcd"
+    )
+    _, cb_active = await _make_direct_invocation_and_callback_ctx(
+        "inv_reclaim_active"
+    )
+    cancel_staged = asyncio.Event()
+    active_staged = asyncio.Event()
+    release_active = asyncio.Event()
+    never_set = asyncio.Event()
+
+    async def _stage(cb_ctx: CallbackContext, text: str) -> None:
+      bq_mod.TraceManager.push_span(cb_ctx, "agent")
+      await sink.before_model_callback(
+          callback_context=cb_ctx,
+          llm_request=llm_request_lib.LlmRequest(
+              model="fake-gemini",
+              contents=[
+                  types.Content(role="user", parts=[types.Part(text=text)])
+              ],
+          ),
+      )
+
+    async def _cancelled_worker() -> None:
+      await _stage(cb_cancel, "from_cancelled_task")
+      cancel_staged.set()
+      await never_set.wait()
+
+    async def _errored_worker() -> None:
+      await _stage(cb_err, "from_errored_task")
+      raise RuntimeError("uncaught worker failure")
+
+    async def _active_worker() -> None:
+      await _stage(cb_active, "from_active_task")
+      active_staged.set()
+      await release_active.wait()
+
+    cancel_task = asyncio.create_task(
+        _cancelled_worker(), context=contextvars.Context()
+    )
+    err_task = asyncio.create_task(
+        _errored_worker(), context=contextvars.Context()
+    )
+    active_task = asyncio.create_task(
+        _active_worker(), context=contextvars.Context()
+    )
+    try:
+      await cancel_staged.wait()
+      cancel_task.cancel()
+      with pytest.raises(asyncio.CancelledError):
+        await cancel_task
+      with pytest.raises(RuntimeError, match="uncaught worker failure"):
+        await err_task
+      await asyncio.create_task(
+          _stage(cb_gcd, "from_gcd_task"), context=contextvars.Context()
+      )
+      await asyncio.sleep(0)
+      gc.collect()
+      await active_staged.wait()
+
+      assert len(sink._held_llm_requests) == 4
+      gcd_held = next(
+          h
+          for h in sink._held_llm_requests
+          if h.invocation_id == "inv_reclaim_gcd"
+      )
+      assert gcd_held.task_ref is not None
+      assert gcd_held.task_ref() is None
+      await sink.flush()
+
+      # Active task stays held; the three finished/GC'd tasks were reclaimed.
+      assert len(sink._held_llm_requests) == 1
+      assert sink._held_llm_requests[0].invocation_id == "inv_reclaim_active"
+      emitted_prompts = json.dumps([
+          _parse_json_field(r["content"]).get("prompt")
+          for r in sink.captured_rows
+          if r["event_type"] == "LLM_REQUEST"
+      ])
+      assert "from_cancelled_task" in emitted_prompts
+      assert "from_errored_task" in emitted_prompts
+      assert "from_gcd_task" in emitted_prompts
+      assert "from_active_task" not in emitted_prompts
+    finally:
+      release_active.set()
+      await active_task
+      await sink.close()
+      bq_mod.TraceManager.clear_stack()
+
+  @pytest.mark.asyncio
+  async def test_cancelled_runner_model_call_drains_promptly_via_on_model_error_callback(
+      self,
+  ):
+    """Cancelling a BaseLlmFlow model call drains LLM_REQUEST via on_model_error_callback."""
+    bq_mod = bigquery_agent_analytics_plugin
+    entered = asyncio.Event()
+    never_set = asyncio.Event()
+    sink = _InMemoryRowSinkPlugin(name="bq_cancel_runner")
+    on_model_error_spy = mock.AsyncMock(wraps=sink.on_model_error_callback)
+    sink.on_model_error_callback = on_model_error_spy  # type: ignore[method-assign]
+    agent = llm_agent.LlmAgent(
+        name="cancel_agent",
+        model=_SimpleFakeLlm(entered=entered, block_until=never_set),
+        instruction="Cancel base instruction.",
+    )
+    session_service = in_memory_session_service.InMemorySessionService()
+    await session_service.create_session(
+        app_name="app", user_id="u", session_id="s_cancel_runner"
+    )
+    runner = Runner(
+        app=App(name="app", root_agent=agent, plugins=[sink]),
+        session_service=session_service,
+    )
+
+    async def _run_turn() -> None:
+      async for _ in runner.run_async(
+          user_id="u",
+          session_id="s_cancel_runner",
+          new_message=types.Content(
+              role="user", parts=[types.Part(text="cancelled_in_model")]
+          ),
+      ):
+        pass
+
+    run_task = asyncio.create_task(_run_turn())
+    try:
+      await asyncio.wait_for(entered.wait(), timeout=2.0)
+      run_task.cancel()
+      with pytest.raises(asyncio.CancelledError):
+        await run_task
+      on_model_error_spy.assert_awaited_once()
+      await sink.flush()
+      reqs = [r for r in sink.captured_rows if r["event_type"] == "LLM_REQUEST"]
+      assert len(reqs) == 1
+      assert "cancelled_in_model" in json.dumps(
+          _parse_json_field(reqs[0]["content"]).get("prompt")
+      )
+    finally:
+      await sink.close()
+      bq_mod.TraceManager.clear_stack()
+
+  @pytest.mark.asyncio
+  async def test_shutdown_deferral_prevents_concurrent_single_and_batch_claims_until_shutdown_drains(
+      self,
+  ):
+    """During active shutdown drain, single/batch/flush helpers defer so shutdown drains all entries."""
+    bq_mod = bigquery_agent_analytics_plugin
+    sink = _InMemoryRowSinkPlugin(name="bq_shutdown_defer_all")
+    _, cb_same = await _make_direct_invocation_and_callback_ctx(
+        "inv_defer_same"
+    )
+    _, cb_other = await _make_direct_invocation_and_callback_ctx(
+        "inv_defer_other"
+    )
+    try:
+      bq_mod.TraceManager.push_span(cb_same, "agent")
+      await sink.before_model_callback(
+          callback_context=cb_same,
+          llm_request=llm_request_lib.LlmRequest(
+              model="fake-gemini",
+              contents=[
+                  types.Content(
+                      role="user", parts=[types.Part(text="same_task_held")]
+                  )
+              ],
+          ),
+      )
+      await _stage_held_request_in_child_task(sink, cb_other, "other_task_held")
+      assert len(sink._held_llm_requests) == 2
+      assert len(bq_mod._held_llm_requests_ctx.get()) == 1
+
+      # Simulate active shutdown drain before _mark_shutting_down_locked().
+      sink._held_shutdown_active = True
+      sink._shutdown_future = concurrent.futures.Future()
+      assert sink._is_shutting_down is False
+
+      # Same-task single-entry drain defers without pruning ctx or claiming.
+      await sink._write_held_llm_request(invocation_id="inv_defer_same")
+      assert len(bq_mod._held_llm_requests_ctx.get()) == 1
+      assert len(sink._held_llm_requests) == 2
+      # Direct claim TOCTOU guard also defers without removing or marking written.
+      assert sink._claim_held_llm_request(sink._held_llm_requests[0]) is False
+      assert len(sink._held_llm_requests) == 2
+      assert all(not h.written for h in sink._held_llm_requests)
+      # Non-flush_all matching drain and flush() reclaim both defer.
+      await sink._write_matching_held_llm_requests(
+          invocation_id="inv_defer_other"
+      )
+      await sink.flush()
+      assert len(sink._held_llm_requests) == 2
+      assert sink.captured_rows == []
+
+      # Clear synthetic admission state and run real shutdown(): drains both cleanly.
+      sink._held_shutdown_active = False
+      sink._shutdown_future = None
+      await sink.shutdown(timeout=2.0)
+    finally:
+      sink._held_shutdown_active = False
+      sink._shutdown_future = None
+      await sink.close()
+      bq_mod.TraceManager.clear_stack()
+
+    reqs = [r for r in sink.captured_rows if r["event_type"] == "LLM_REQUEST"]
+    assert len(reqs) == 2
+    dumped = json.dumps(
+        [_parse_json_field(r["content"]).get("prompt") for r in reqs]
+    )
+    assert "same_task_held" in dumped
+    assert "other_task_held" in dumped
+    assert sum(sink.get_drop_stats().values()) == 0
+
+  @pytest.mark.asyncio
+  async def test_gemma_3_callback_clearing_system_instruction_and_replacing_first_content_does_not_promote_user_turn(
+      self,
+  ):
+    """Clearing system_instruction while replacing contents[0] does not promote user turn to system_prompt."""
+    from google.adk.models import gemma_llm
+
+    bq_mod = bigquery_agent_analytics_plugin
+    sink = _InMemoryRowSinkPlugin(name="bq_gemma3_replace_first")
+    _, cb_ctx = await _make_direct_invocation_and_callback_ctx(
+        "inv_gemma3_replace_first"
+    )
+    req = llm_request_lib.LlmRequest(
+        model="gemma-3-27b-it",
+        contents=[
+            types.Content(role="user", parts=[types.Part(text="orig_u0")]),
+            types.Content(role="model", parts=[types.Part(text="orig_m0")]),
+        ],
+        config=types.GenerateContentConfig(
+            system_instruction="Cleared system prompt"
+        ),
+    )
+    bq_mod.TraceManager.push_span(cb_ctx, "agent")
+    try:
+      await sink.before_model_callback(callback_context=cb_ctx, llm_request=req)
+      req.config.system_instruction = None
+      req.contents = [
+          types.Content(role="user", parts=[types.Part(text="replaced_u0")]),
+          req.contents[1],
+      ]
+      await gemma_llm.Gemma(model="gemma-3-27b-it")._preprocess_request(req)
+      await sink.after_model_callback(
+          callback_context=cb_ctx,
+          llm_response=llm_response_lib.LlmResponse(
+              content=types.Content(
+                  role="model", parts=[types.Part(text="ok")]
+              ),
+              finish_reason=types.FinishReason.STOP,
+          ),
+      )
+      await sink.flush()
+    finally:
+      await sink.close()
+      bq_mod.TraceManager.clear_stack()
+
+    reqs = [r for r in sink.captured_rows if r["event_type"] == "LLM_REQUEST"]
+    assert len(reqs) == 1
+    content = _parse_json_field(reqs[0]["content"])
+    assert not content.get("system_prompt")
+    prompt_turns = content.get("prompt") or []
+    assert len(prompt_turns) == 2
+    assert "replaced_u0" in json.dumps(prompt_turns[0])
+
+  @pytest.mark.asyncio
+  async def test_gemma_3_empty_initial_instruction_appended_later_restores_system_prompt(
+      self,
+  ):
+    """Gemma 3 starting with system_instruction=None restores instructions appended later."""
+    from google.adk.models import gemma_llm
+
+    bq_mod = bigquery_agent_analytics_plugin
+    sink = _InMemoryRowSinkPlugin(name="bq_gemma3_empty_init")
+    _, cb_ctx = await _make_direct_invocation_and_callback_ctx(
+        "inv_gemma3_empty_init"
+    )
+    req = llm_request_lib.LlmRequest(
+        model="gemma-3-27b-it",
+        contents=[
+            types.Content(role="user", parts=[types.Part(text="user_turn")])
+        ],
+        config=types.GenerateContentConfig(system_instruction=None),
+    )
+    bq_mod.TraceManager.push_span(cb_ctx, "agent")
+    try:
+      await sink.before_model_callback(callback_context=cb_ctx, llm_request=req)
+      req.append_instructions(["appended_after_bqaa"])
+      await gemma_llm.Gemma(model="gemma-3-27b-it")._preprocess_request(req)
+      await sink.after_model_callback(
+          callback_context=cb_ctx,
+          llm_response=llm_response_lib.LlmResponse(
+              content=types.Content(
+                  role="model", parts=[types.Part(text="ok")]
+              ),
+              finish_reason=types.FinishReason.STOP,
+          ),
+      )
+      await sink.flush()
+    finally:
+      await sink.close()
+      bq_mod.TraceManager.clear_stack()
+
+    reqs = [r for r in sink.captured_rows if r["event_type"] == "LLM_REQUEST"]
+    assert len(reqs) == 1
+    content = _parse_json_field(reqs[0]["content"])
+    assert "appended_after_bqaa" in (content.get("system_prompt") or "")
+    prompt_turns = content.get("prompt") or []
+    assert len(prompt_turns) == 1
+    assert "user_turn" in json.dumps(prompt_turns[0])
+
+  @pytest.mark.asyncio
+  async def test_gemma_3_real_preprocess_with_function_response_does_not_misclassify_rebuilt_turn(
+      self,
+  ):
+    """Real Gemma._preprocess_request rebuilding function_response contents[0] does not promote it."""
+    from google.adk.models import gemma_llm
+
+    bq_mod = bigquery_agent_analytics_plugin
+    sink = _InMemoryRowSinkPlugin(name="bq_gemma3_fn_resp")
+    _, cb_ctx = await _make_direct_invocation_and_callback_ctx(
+        "inv_gemma3_fn_resp"
+    )
+    fn_resp_turn = types.Content(
+        role="user",
+        parts=[
+            types.Part(
+                function_response=types.FunctionResponse(
+                    name="lookup", response={"value": 42}
+                )
+            )
+        ],
+    )
+    follow_turn = types.Content(
+        role="user", parts=[types.Part(text="follow_up_question")]
+    )
+    req = llm_request_lib.LlmRequest(
+        model="gemma-3-27b-it",
+        contents=[fn_resp_turn, follow_turn],
+        config=types.GenerateContentConfig(
+            system_instruction="Cleared before Gemma"
+        ),
+    )
+    bq_mod.TraceManager.push_span(cb_ctx, "agent")
+    try:
+      await sink.before_model_callback(callback_context=cb_ctx, llm_request=req)
+      req.config.system_instruction = None
+      await gemma_llm.Gemma(model="gemma-3-27b-it")._preprocess_request(req)
+      await sink.after_model_callback(
+          callback_context=cb_ctx,
+          llm_response=llm_response_lib.LlmResponse(
+              content=types.Content(
+                  role="model", parts=[types.Part(text="ok")]
+              ),
+              finish_reason=types.FinishReason.STOP,
+          ),
+      )
+      await sink.flush()
+    finally:
+      await sink.close()
+      bq_mod.TraceManager.clear_stack()
+
+    reqs = [r for r in sink.captured_rows if r["event_type"] == "LLM_REQUEST"]
+    assert len(reqs) == 1
+    content = _parse_json_field(reqs[0]["content"])
+    assert not content.get("system_prompt")
+    assert "Cleared before Gemma" not in json.dumps(content)
+    prompt_turns = content.get("prompt") or []
+    assert len(prompt_turns) == 3
+    assert "Tool results are quoted between" in json.dumps(prompt_turns[0])
+    assert "lookup" in json.dumps(prompt_turns[1])
+    assert "follow_up_question" in json.dumps(prompt_turns[2])
+
+  @pytest.mark.asyncio
+  async def test_computer_use_and_gemini_api_labels_stay_cleared_on_short_circuit(
+      self,
+  ):
+    """Non-model boundary flush keeps cleared computer_use prompt and labels unset."""
+    bq_mod = bigquery_agent_analytics_plugin
+    cu_tool = types.Tool(
+        computer_use=types.ComputerUse(
+            environment=types.Environment.ENVIRONMENT_BROWSER
+        )
+    )
+    sink_sc = _InMemoryRowSinkPlugin(name="bq_cu_labels_sc")
+    _, cb_sc = await _make_direct_invocation_and_callback_ctx(
+        "inv_cu_labels_sc"
+    )
+    req_sc = llm_request_lib.LlmRequest(
+        model="gemini-2.5-flash",
+        contents=[types.Content(role="user", parts=[types.Part(text="click")])],
+        config=types.GenerateContentConfig(
+            system_instruction="Short-circuited CU prompt",
+            labels={"env": "short_circuit"},
+            tools=[cu_tool],
+        ),
+    )
+    bq_mod.TraceManager.push_span(cb_sc, "agent")
+    try:
+      await sink_sc.before_model_callback(
+          callback_context=cb_sc, llm_request=req_sc
+      )
+      req_sc.config.system_instruction = None
+      req_sc.config.labels = None
+      await sink_sc.flush()
+    finally:
+      await sink_sc.close()
+      bq_mod.TraceManager.clear_stack()
+
+    sc_reqs = [
+        r for r in sink_sc.captured_rows if r["event_type"] == "LLM_REQUEST"
+    ]
+    assert len(sc_reqs) == 1
+    assert not _parse_json_field(sc_reqs[0]["content"]).get("system_prompt")
+    assert "labels" not in _parse_json_field(sc_reqs[0]["attributes"])
+
+  @pytest.mark.asyncio
+  async def test_computer_use_and_gemini_api_labels_fail_closed_at_model_boundary_without_resurrecting_redacted_pii(
+      self,
+  ):
+    """Real Gemini._preprocess_request on GEMINI_API/computer_use fails closed and never resurrects redacted PII."""
+    bq_mod = bigquery_agent_analytics_plugin
+    cu_tool = types.Tool(
+        computer_use=types.ComputerUse(
+            environment=types.Environment.ENVIRONMENT_BROWSER
+        )
+    )
+    sink_err = _InMemoryRowSinkPlugin(name="bq_cu_labels_model_err")
+    _, cb_err = await _make_direct_invocation_and_callback_ctx(
+        "inv_cu_labels_model_err"
+    )
+    req_err = llm_request_lib.LlmRequest(
+        model="gemini-2.5-flash",
+        contents=[types.Content(role="user", parts=[types.Part(text="click")])],
+        config=types.GenerateContentConfig(
+            system_instruction="PRE_CALLBACK_SYS_PII",
+            labels={"token": "PRE_CALLBACK_LABEL_PII"},
+            tools=[cu_tool],
+        ),
+    )
+    real_gemini = google_llm.Gemini(model="gemini-2.5-flash")
+    bq_mod.TraceManager.push_span(cb_err, "agent")
+    try:
+      await sink_err.before_model_callback(
+          callback_context=cb_err, llm_request=req_err
+      )
+      # Downstream redaction callback scrubs both fields before adapter clears them.
+      req_err.config.system_instruction = "REDACTED_SYS"
+      req_err.config.labels = {"token": "REDACTED_LABEL"}
+      with mock.patch.object(
+          google_llm.Gemini,
+          "_api_backend",
+          new_callable=mock.PropertyMock,
+          return_value=google_llm.GoogleLLMVariant.GEMINI_API,
+      ):
+        await real_gemini._preprocess_request(req_err)
+      assert req_err.config.system_instruction is None
+      assert req_err.config.labels is None
+      await sink_err.on_model_error_callback(
+          callback_context=cb_err,
+          llm_request=req_err,
+          error=RuntimeError("upstream 500"),
+      )
+      await sink_err.flush()
+    finally:
+      await sink_err.close()
+      bq_mod.TraceManager.clear_stack()
+
+    err_reqs = [
+        r for r in sink_err.captured_rows if r["event_type"] == "LLM_REQUEST"
+    ]
+    assert len(err_reqs) == 1
+    content = _parse_json_field(err_reqs[0]["content"])
+    attrs = _parse_json_field(err_reqs[0]["attributes"])
+    assert not content.get("system_prompt")
+    assert "labels" not in attrs
+    row_dump = json.dumps({"content": content, "attributes": attrs})
+    assert "PRE_CALLBACK_SYS_PII" not in row_dump
+    assert "PRE_CALLBACK_LABEL_PII" not in row_dump
+
+  @pytest.mark.asyncio
+  @pytest.mark.parametrize("drain_mode", ["sse_partial", "model_error"])
+  async def test_context_cache_sse_partial_and_model_error_record_cached_content_attribute(
+      self, drain_mode: str
+  ):
+    """Real GeminiContextCacheManager._apply_cache_to_request records attributes['cached_content']."""
+    from google.adk.models import gemini_context_cache_manager
+
+    bq_mod = bigquery_agent_analytics_plugin
+    sink = _InMemoryRowSinkPlugin(name=f"bq_cached_attr_{drain_mode}")
+    _, cb_ctx = await _make_direct_invocation_and_callback_ctx(
+        f"inv_cached_attr_{drain_mode}"
+    )
+    cache_name = "projects/p/locations/l/cachedContents/c-wire-ref"
+    req = llm_request_lib.LlmRequest(
+        model="gemini-2.5-flash",
+        contents=[
+            types.Content(role="user", parts=[types.Part(text="U0_cached")]),
+            types.Content(role="model", parts=[types.Part(text="M0_cached")]),
+            types.Content(role="user", parts=[types.Part(text="U1_uncached")]),
+        ],
+        config=types.GenerateContentConfig(
+            system_instruction="Cached system prompt"
+        ),
+    )
+    cache_mgr = gemini_context_cache_manager.GeminiContextCacheManager(
+        genai_client=mock.MagicMock()
+    )
+    bq_mod.TraceManager.push_span(cb_ctx, "agent")
+    try:
+      await sink.before_model_callback(callback_context=cb_ctx, llm_request=req)
+      cache_mgr._apply_cache_to_request(req, cache_name, 2)
+      assert req.cache_metadata is None
+      if drain_mode == "sse_partial":
+        await sink.after_model_callback(
+            callback_context=cb_ctx,
+            llm_response=llm_response_lib.LlmResponse(
+                content=types.Content(
+                    role="model", parts=[types.Part(text="chunk1")]
+                ),
+                partial=True,
+                cache_metadata=None,
+            ),
+        )
+      else:
+        await sink.on_model_error_callback(
+            callback_context=cb_ctx,
+            llm_request=req,
+            error=RuntimeError("cache model error"),
+        )
+      await sink.flush()
+    finally:
+      await sink.close()
+      bq_mod.TraceManager.clear_stack()
+
+    reqs = [r for r in sink.captured_rows if r["event_type"] == "LLM_REQUEST"]
+    assert len(reqs) == 1
+    attrs = _parse_json_field(reqs[0]["attributes"])
+    assert attrs.get("cached_content") == cache_name
+    assert "cache_metadata" not in attrs
+    prompt_dump = json.dumps(
+        _parse_json_field(reqs[0]["content"]).get("prompt")
+    )
+    assert "U1_uncached" in prompt_dump
+    assert "U0_cached" not in prompt_dump
+
+  @pytest.mark.asyncio
+  async def test_shutdown_shares_deadline_budget_between_held_drain_and_batch_processor(
+      self,
+  ):
+    """shutdown() subtracts held-request drain time from downstream batch_processor budget."""
+    bq_mod = bigquery_agent_analytics_plugin
+    sink = _InMemoryRowSinkPlugin(name="bq_shared_budget")
+    _, cb_ctx = await _make_direct_invocation_and_callback_ctx(
+        "inv_shared_budget"
+    )
+    await sink._ensure_started()
+    loop = asyncio.get_running_loop()
+    bp = sink._loop_state_by_loop[loop].batch_processor
+    received_timeouts: list[float | None] = []
+    orig_bp_shutdown = bp.shutdown
+
+    async def _spy_bp_shutdown(timeout: float = 5.0) -> None:
+      received_timeouts.append(timeout)
+      await orig_bp_shutdown(timeout=timeout)
+
+    bp.shutdown = _spy_bp_shutdown  # type: ignore[method-assign]
+    orig_log_event = sink._log_event
+
+    async def _slow_log_event(event_type, *args, **kwargs):
+      if event_type == "LLM_REQUEST":
+        await asyncio.sleep(0.08)
+      await orig_log_event(event_type, *args, **kwargs)
+
+    sink._log_event = _slow_log_event  # type: ignore[method-assign]
+    bq_mod.TraceManager.push_span(cb_ctx, "agent")
+    try:
+      await sink.before_model_callback(
+          callback_context=cb_ctx,
+          llm_request=llm_request_lib.LlmRequest(model="fake-gemini"),
+      )
+      await sink.shutdown(timeout=0.25)
+    finally:
+      bq_mod.TraceManager.clear_stack()
+
+    assert len(received_timeouts) == 1
+    assert received_timeouts[0] is not None
+    assert 0.0 <= received_timeouts[0] <= 0.21
+
+  @pytest.mark.asyncio
+  async def test_flush_on_run_end_reclaims_cancelled_task_while_preserving_active_outer_task(
+      self,
+  ):
+    """Run-end flush reclaims cancelled task entries while keeping active outer task held."""
+    bq_mod = bigquery_agent_analytics_plugin
+    sink = _InMemoryRowSinkPlugin(
+        name="bq_run_end_reclaim", flush_on_run_end=True
+    )
+    _, cb_cancel = await _make_direct_invocation_and_callback_ctx(
+        "inv_cancelled_before_run_end"
+    )
+    cancel_staged = asyncio.Event()
+    never_set = asyncio.Event()
+
+    async def _cancelled_worker() -> None:
+      bq_mod.TraceManager.push_span(cb_cancel, "agent")
+      await sink.before_model_callback(
+          callback_context=cb_cancel,
+          llm_request=llm_request_lib.LlmRequest(
+              model="fake-gemini",
+              contents=[
+                  types.Content(
+                      role="user",
+                      parts=[types.Part(text="cancelled_reclaimed_at_run_end")],
+                  )
+              ],
+          ),
+      )
+      cancel_staged.set()
+      await never_set.wait()
+
+    inner_session_service = in_memory_session_service.InMemorySessionService()
+    await inner_session_service.create_session(
+        app_name="inner_app", user_id="u", session_id="s_inner_reclaim"
+    )
+    inner_runner = Runner(
+        app=App(
+            name="inner_app",
+            root_agent=llm_agent.LlmAgent(
+                name="inner_reclaim_agent",
+                model=_SimpleFakeLlm(response_text="inner ok"),
+                instruction="Inner.",
+            ),
+            plugins=[sink],
+        ),
+        session_service=inner_session_service,
+    )
+    prompts_right_after_inner: list[str] = []
+    outer_rows_right_after_inner: list[dict[str, Any]] = []
+
+    class _NestedRunEndPlugin(base_plugin.BasePlugin):
+
+      async def before_model_callback(
+          self,
+          *,
+          callback_context: CallbackContext,
+          llm_request: llm_request_lib.LlmRequest,
+      ) -> None:
+        if callback_context.agent_name != "outer_reclaim_agent":
+          return
+        async for _ in inner_runner.run_async(
+            user_id="u",
+            session_id="s_inner_reclaim",
+            new_message=types.Content(
+                role="user", parts=[types.Part(text="inner_prompt")]
+            ),
+        ):
+          pass
+        prompts_right_after_inner.append(
+            json.dumps([
+                _parse_json_field(r["content"]).get("prompt")
+                for r in sink.captured_rows
+                if r["event_type"] == "LLM_REQUEST"
+            ])
+        )
+        outer_rows_right_after_inner.extend(
+            r
+            for r in sink.captured_rows
+            if r["event_type"] == "LLM_REQUEST"
+            and r["agent"] == "outer_reclaim_agent"
+        )
+        llm_request.contents = [
+            types.Content(
+                role="user", parts=[types.Part(text="outer_redacted_after")]
+            )
+        ]
+
+    outer_session_service = in_memory_session_service.InMemorySessionService()
+    await outer_session_service.create_session(
+        app_name="outer_app", user_id="u", session_id="s_outer_reclaim"
+    )
+    outer_runner = Runner(
+        app=App(
+            name="outer_app",
+            root_agent=llm_agent.LlmAgent(
+                name="outer_reclaim_agent",
+                model=_SimpleFakeLlm(response_text="outer ok"),
+                instruction="Outer.",
+            ),
+            plugins=[sink, _NestedRunEndPlugin(name="nested_reclaim")],
+        ),
+        session_service=outer_session_service,
+    )
+
+    cancel_task = asyncio.create_task(
+        _cancelled_worker(), context=contextvars.Context()
+    )
+    try:
+      await cancel_staged.wait()
+      cancel_task.cancel()
+      with pytest.raises(asyncio.CancelledError):
+        await cancel_task
+
+      async for _ in outer_runner.run_async(
+          user_id="u",
+          session_id="s_outer_reclaim",
+          new_message=types.Content(
+              role="user", parts=[types.Part(text="outer_raw_before")]
+          ),
+      ):
+        pass
+    finally:
+      await sink.close()
+      bq_mod.TraceManager.clear_stack()
+
+    assert len(prompts_right_after_inner) == 1
+    assert "cancelled_reclaimed_at_run_end" in prompts_right_after_inner[0]
+    assert outer_rows_right_after_inner == []
+    outer_reqs = [
+        r
+        for r in sink.captured_rows
+        if r["event_type"] == "LLM_REQUEST"
+        and r["agent"] == "outer_reclaim_agent"
+    ]
+    assert len(outer_reqs) == 1
+    outer_prompt = json.dumps(
+        _parse_json_field(outer_reqs[0]["content"]).get("prompt")
+    )
+    assert "outer_redacted_after" in outer_prompt
+    assert "outer_raw_before" not in outer_prompt
+
+  @pytest.mark.asyncio
+  async def test_stale_generation_emit_increments_shutdown_race_drop_stat(self):
+    """Emitting a held request after shutdown bumped _generation records shutdown_race."""
+    bq_mod = bigquery_agent_analytics_plugin
+    sink = _InMemoryRowSinkPlugin(name="bq_stale_gen_race")
+    _, cb_ctx = await _make_direct_invocation_and_callback_ctx(
+        "inv_stale_gen_race"
+    )
+    bq_mod.TraceManager.push_span(cb_ctx, "agent")
+    try:
+      await sink.before_model_callback(
+          callback_context=cb_ctx,
+          llm_request=llm_request_lib.LlmRequest(
+              model="fake-gemini",
+              contents=[
+                  types.Content(
+                      role="user", parts=[types.Part(text="raced_prompt")]
+                  )
+              ],
+          ),
+      )
+      held = sink._held_llm_requests[0]
+      assert sink._claim_held_llm_request(held) is True
+      await sink.shutdown(timeout=2.0)
+      assert sink._generation != held.generation
+
+      await sink._emit_held_llm_request(held)
+    finally:
+      await sink.close()
+      bq_mod.TraceManager.clear_stack()
+
+    assert sink.get_drop_stats().get("shutdown_race") == 1
+    assert [
+        r for r in sink.captured_rows if r["event_type"] == "LLM_REQUEST"
+    ] == []
+
+  @pytest.mark.asyncio
+  async def test_reclaiming_cancelled_task_with_shared_invocation_id_does_not_flush_active_task(
+      self,
+  ):
+    """Reclaiming a cancelled task with the same invocation_id does not re-entrantly flush active C."""
+    bq_mod = bigquery_agent_analytics_plugin
+    sink = _InMemoryRowSinkPlugin(
+        name="bq_shared_inv_reclaim", flush_on_run_end=True
+    )
+    shared_inv_id = "inv_shared_parallel_seq"
+    _, cb_branch_b = await _make_direct_invocation_and_callback_ctx(
+        shared_inv_id
+    )
+    _, cb_step_c = await _make_direct_invocation_and_callback_ctx(shared_inv_id)
+    branch_b_staged = asyncio.Event()
+    never_set = asyncio.Event()
+
+    async def _cancelled_branch_b() -> None:
+      bq_mod.TraceManager.push_span(cb_branch_b, "agent")
+      await sink.before_model_callback(
+          callback_context=cb_branch_b,
+          llm_request=llm_request_lib.LlmRequest(
+              model="fake-gemini",
+              contents=[
+                  types.Content(
+                      role="user",
+                      parts=[types.Part(text="from_cancelled_branch_B")],
+                  )
+              ],
+          ),
+      )
+      branch_b_staged.set()
+      await never_set.wait()
+
+    inner_session_service = in_memory_session_service.InMemorySessionService()
+    await inner_session_service.create_session(
+        app_name="inner_app", user_id="u", session_id="s_inner_shared_inv"
+    )
+    inner_runner = Runner(
+        app=App(
+            name="inner_app",
+            root_agent=llm_agent.LlmAgent(
+                name="inner_helper",
+                model=_SimpleFakeLlm(response_text="inner ok"),
+                instruction="Inner helper.",
+            ),
+            plugins=[sink],
+        ),
+        session_service=inner_session_service,
+    )
+
+    c_first_turn = types.Content(
+        role="user", parts=[types.Part(text="C_RAW_SECRET")]
+    )
+    req_c = llm_request_lib.LlmRequest(
+        model="gemma-3-27b-it",
+        contents=[c_first_turn],
+        config=types.GenerateContentConfig(
+            system_instruction="C_SYS_RAW_SECRET"
+        ),
+    )
+
+    branch_b_task = asyncio.create_task(
+        _cancelled_branch_b(), context=contextvars.Context()
+    )
+    try:
+      await branch_b_staged.wait()
+      branch_b_task.cancel()
+      with pytest.raises(asyncio.CancelledError):
+        await branch_b_task
+
+      # Active task C starts in the SAME invocation_id as cancelled branch B.
+      bq_mod.TraceManager.push_span(cb_step_c, "agent")
+      await sink.before_model_callback(
+          callback_context=cb_step_c, llm_request=req_c
+      )
+
+      # Later before_model_callback runs a nested Runner with flush_on_run_end=True.
+      # Its run-end flush() reclaims cancelled branch B (sharing shared_inv_id)
+      # and must NOT re-entrantly flush active task C's unfinalized held request.
+      async for _ in inner_runner.run_async(
+          user_id="u",
+          session_id="s_inner_shared_inv",
+          new_message=types.Content(
+              role="user", parts=[types.Part(text="inner_lookup")]
+          ),
+      ):
+        pass
+
+      prompts_after_nested = json.dumps([
+          _parse_json_field(r["content"]).get("prompt")
+          for r in sink.captured_rows
+          if r["event_type"] == "LLM_REQUEST"
+      ])
+      assert "from_cancelled_branch_B" in prompts_after_nested
+      assert "C_RAW_SECRET" not in prompts_after_nested
+      assert len(sink._held_llm_requests) == 1
+      assert sink._held_llm_requests[0].llm_request is req_c
+
+      # Redact C's prompt and system instruction, then run real Gemma 3
+      # preprocessing so only a from_model_boundary=True drain restores
+      # C_SYS_REDACTED from wire contents[0].
+      from google.adk.models import gemma_llm
+
+      c_first_turn.parts = [types.Part(text="C_REDACTED_SAFE")]
+      assert req_c.config is not None
+      req_c.config.system_instruction = "C_SYS_REDACTED"
+      await gemma_llm.Gemma(model="gemma-3-27b-it")._preprocess_request(req_c)
+      await sink.after_model_callback(
+          callback_context=cb_step_c,
+          llm_response=llm_response_lib.LlmResponse(
+              content=types.Content(
+                  role="model", parts=[types.Part(text="c ok")]
+              ),
+              finish_reason=types.FinishReason.STOP,
+          ),
+      )
+      await sink.flush()
+    finally:
+      await sink.close()
+      bq_mod.TraceManager.clear_stack()
+
+    c_reqs = [
+        r
+        for r in sink.captured_rows
+        if r["event_type"] == "LLM_REQUEST"
+        and "C_REDACTED_SAFE"
+        in json.dumps(_parse_json_field(r["content"]).get("prompt"))
+    ]
+    assert len(c_reqs) == 1
+    c_content = _parse_json_field(c_reqs[0]["content"])
+    assert c_content.get("system_prompt") == "C_SYS_REDACTED"
+    all_contents = json.dumps([r["content"] for r in sink.captured_rows])
+    assert "C_RAW_SECRET" not in all_contents
+    assert "C_SYS_RAW_SECRET" not in all_contents
+
+  @pytest.mark.asyncio
+  @pytest.mark.parametrize("first_turn_kind", ["plain_user", "rebuilt_fn_resp"])
+  async def test_gemma_3_with_function_tools_logs_adapter_rewritten_wire_prompt(
+      self, first_turn_kind: str
+  ):
+    """Real Gemma._preprocess_request with function tools logs adapter-rewritten wire prompt."""
+    from google.adk.models import gemma_llm
+
+    bq_mod = bigquery_agent_analytics_plugin
+    sink = _InMemoryRowSinkPlugin(name=f"bq_gemma3_tools_{first_turn_kind}")
+    _, cb_ctx = await _make_direct_invocation_and_callback_ctx(
+        f"inv_gemma3_tools_{first_turn_kind}"
+    )
+    weather_decl = types.FunctionDeclaration(
+        name="get_weather",
+        description="Returns the weather for a city.",
+        parameters=types.Schema(
+            type=types.Type.OBJECT,
+            properties={"city": types.Schema(type=types.Type.STRING)},
+        ),
+    )
+    fn_call_turn = types.Content(
+        role="model",
+        parts=[
+            types.Part(
+                function_call=types.FunctionCall(
+                    name="get_weather", args={"city": "Zurich"}
+                )
+            )
+        ],
+    )
+    fn_resp_turn = types.Content(
+        role="user",
+        parts=[
+            types.Part(
+                function_response=types.FunctionResponse(
+                    name="get_weather", response={"temp": 72}
+                )
+            )
+        ],
+    )
+    if first_turn_kind == "plain_user":
+      contents = [
+          types.Content(
+              role="user", parts=[types.Part(text="Check Zurich weather")]
+          ),
+          fn_call_turn,
+          fn_resp_turn,
+      ]
+    else:
+      contents = [
+          fn_resp_turn,
+          types.Content(
+              role="user", parts=[types.Part(text="Summarize the result")]
+          ),
+      ]
+    req = llm_request_lib.LlmRequest(
+        model="gemma-3-27b-it",
+        contents=contents,
+        config=types.GenerateContentConfig(
+            system_instruction="Weather helper.",
+            tools=[types.Tool(function_declarations=[weather_decl])],
+        ),
+    )
+    bq_mod.TraceManager.push_span(cb_ctx, "agent")
+    try:
+      await sink.before_model_callback(callback_context=cb_ctx, llm_request=req)
+      await gemma_llm.Gemma(model="gemma-3-27b-it")._preprocess_request(req)
+      await sink.after_model_callback(
+          callback_context=cb_ctx,
+          llm_response=llm_response_lib.LlmResponse(
+              content=types.Content(
+                  role="model", parts=[types.Part(text="It is 72F.")]
+              ),
+              finish_reason=types.FinishReason.STOP,
+          ),
+      )
+      await sink.flush()
+    finally:
+      await sink.close()
+      bq_mod.TraceManager.clear_stack()
+
+    reqs = [r for r in sink.captured_rows if r["event_type"] == "LLM_REQUEST"]
+    assert len(reqs) == 1
+    content = _parse_json_field(reqs[0]["content"])
+    prompt_turns = content.get("prompt") or []
+    if first_turn_kind == "plain_user":
+      sys_prompt = content.get("system_prompt") or ""
+      assert "Weather helper." in sys_prompt
+      assert "get_weather" in sys_prompt
+      assert len(prompt_turns) == 3
+      assert "Check Zurich weather" in json.dumps(prompt_turns[0])
+      assert "Zurich" in json.dumps(prompt_turns[1])
+      assert "72" in json.dumps(prompt_turns[2])
+    else:
+      assert not content.get("system_prompt")
+      assert len(prompt_turns) == 3
+      first_turn_dump = json.dumps(prompt_turns[0])
+      assert "Weather helper." in first_turn_dump
+      assert "get_weather" in first_turn_dump
+      assert "72" in json.dumps(prompt_turns[1])
+      assert "Summarize the result" in json.dumps(prompt_turns[2])
+
+  @pytest.mark.asyncio
+  async def test_max_held_llm_requests_reclaims_finished_tasks_before_evicting_live_entries(
+      self, monkeypatch, caplog
+  ):
+    """Hitting _MAX_HELD_LLM_REQUESTS reclaims finished tasks before evicting live entries."""
+    bq_mod = bigquery_agent_analytics_plugin
+    monkeypatch.setattr(bq_mod, "_MAX_HELD_LLM_REQUESTS", 3)
+    sink = _InMemoryRowSinkPlugin(name="bq_cap_reclaim")
+
+    l0_staged = asyncio.Event()
+    l3_staged = asyncio.Event()
+    release_live = asyncio.Event()
+    never_set = asyncio.Event()
+
+    async def _live_worker(
+        inv_id: str, prompt_text: str, staged: asyncio.Event
+    ) -> None:
+      _, cb_ctx = await _make_direct_invocation_and_callback_ctx(inv_id)
+      bq_mod.TraceManager.push_span(cb_ctx, "agent")
+      await sink.before_model_callback(
+          callback_context=cb_ctx,
+          llm_request=llm_request_lib.LlmRequest(
+              model="fake-gemini",
+              contents=[
+                  types.Content(
+                      role="user", parts=[types.Part(text=prompt_text)]
+                  )
+              ],
+          ),
+      )
+      staged.set()
+      await release_live.wait()
+      await sink.after_model_callback(
+          callback_context=cb_ctx,
+          llm_response=llm_response_lib.LlmResponse(
+              content=types.Content(
+                  role="model", parts=[types.Part(text="done")]
+              ),
+              finish_reason=types.FinishReason.STOP,
+          ),
+      )
+
+    async def _cancelled_worker(
+        inv_id: str, prompt_text: str, staged: asyncio.Event
+    ) -> None:
+      _, cb_ctx = await _make_direct_invocation_and_callback_ctx(inv_id)
+      bq_mod.TraceManager.push_span(cb_ctx, "agent")
+      await sink.before_model_callback(
+          callback_context=cb_ctx,
+          llm_request=llm_request_lib.LlmRequest(
+              model="fake-gemini",
+              contents=[
+                  types.Content(
+                      role="user", parts=[types.Part(text=prompt_text)]
+                  )
+              ],
+          ),
+      )
+      staged.set()
+      await never_set.wait()
+
+    l0_task = asyncio.create_task(
+        _live_worker("inv_live_L0", "live_prompt_L0", l0_staged),
+        context=contextvars.Context(),
+    )
+    l3_task: asyncio.Task[None] | None = None
+    try:
+      await l0_staged.wait()
+
+      for fin_id, fin_text in (
+          ("inv_fin_F1", "finished_prompt_F1"),
+          ("inv_fin_F2", "finished_prompt_F2"),
+      ):
+        fin_staged = asyncio.Event()
+        fin_task = asyncio.create_task(
+            _cancelled_worker(fin_id, fin_text, fin_staged),
+            context=contextvars.Context(),
+        )
+        await fin_staged.wait()
+        fin_task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+          await fin_task
+
+      assert len(sink._held_llm_requests) == 3
+
+      # Staging live L3 hits cap=3: F1 and F2 are reclaimed and emitted, while
+      # older live L0 is preserved with zero cap-eviction warnings.
+      with caplog.at_level(logging.WARNING):
+        l3_task = asyncio.create_task(
+            _live_worker("inv_live_L3", "live_prompt_L3", l3_staged),
+            context=contextvars.Context(),
+        )
+        await l3_staged.wait()
+
+      assert [h.invocation_id for h in sink._held_llm_requests] == [
+          "inv_live_L0",
+          "inv_live_L3",
+      ]
+      assert not any(
+          "Dropping cross-task and shutdown tracking" in rec.message
+          for rec in caplog.records
+      )
+      # Flush batch processor so reclaimed F1/F2 rows are visible before live tasks finish.
+      await sink.flush()
+      reclaimed_prompts = json.dumps([
+          _parse_json_field(r["content"]).get("prompt")
+          for r in sink.captured_rows
+          if r["event_type"] == "LLM_REQUEST"
+      ])
+      assert "finished_prompt_F1" in reclaimed_prompts
+      assert "finished_prompt_F2" in reclaimed_prompts
+      assert "live_prompt_L0" not in reclaimed_prompts
+      assert "live_prompt_L3" not in reclaimed_prompts
+
+      # Release L0 and L3 so both complete cleanly via after_model_callback.
+      release_live.set()
+      await asyncio.gather(l0_task, l3_task)
+      await sink.flush()
+    finally:
+      release_live.set()
+      pending_tasks = [t for t in (l0_task, l3_task) if t is not None]
+      if pending_tasks:
+        await asyncio.gather(*pending_tasks, return_exceptions=True)
+      await sink.close()
+      bq_mod.TraceManager.clear_stack()
+
+    reqs = [r for r in sink.captured_rows if r["event_type"] == "LLM_REQUEST"]
+    assert sorted(r["invocation_id"] for r in reqs) == [
+        "inv_fin_F1",
+        "inv_fin_F2",
+        "inv_live_L0",
+        "inv_live_L3",
+    ]
+    assert sum(sink.get_drop_stats().values()) == 0
+
+  @pytest.mark.asyncio
+  async def test_concurrent_callbacks_blocked_while_shutdown_drains_held_requests(
+      self,
+  ):
+    """Concurrent callbacks are dropped during held-request shutdown drain while shutdown emits held LLM_REQUEST."""
+    bq_mod = bigquery_agent_analytics_plugin
+    sink = _InMemoryRowSinkPlugin(name="bq_block_during_held_shutdown")
+    _, cb1 = await _make_direct_invocation_and_callback_ctx(
+        "inv_held_drain_owner"
+    )
+    _, cb2 = await _make_direct_invocation_and_callback_ctx(
+        "inv_concurrent_new"
+    )
+    _, cb_raced = await _make_direct_invocation_and_callback_ctx(
+        "inv_raced_pre_shutdown"
+    )
+    orig_log_event = sink._log_event
+    drain_entered = asyncio.Event()
+    release_drain = asyncio.Event()
+    raced_parse_entered = asyncio.Event()
+    release_raced_parse = asyncio.Event()
+
+    async def _gated_log_event(event_type, cb_ctx, *args, **kwargs):
+      if (
+          event_type == "LLM_REQUEST"
+          and cb_ctx.invocation_id == "inv_held_drain_owner"
+      ):
+        drain_entered.set()
+        await release_drain.wait()
+      await orig_log_event(event_type, cb_ctx, *args, **kwargs)
+
+    sink._log_event = _gated_log_event  # type: ignore[method-assign]
+    raced_task: asyncio.Task[None] | None = None
+    try:
+      await sink._ensure_started()
+      assert sink.parser is not None
+      orig_parse = sink.parser.parse
+
+      async def _gated_parse(raw_content, *args, **kwargs):
+        if raw_content == "raced_inflight_payload":
+          raced_parse_entered.set()
+          await release_raced_parse.wait()
+        return await orig_parse(raw_content, *args, **kwargs)
+
+      sink.parser.parse = _gated_parse  # type: ignore[method-assign]
+
+      # Stage cb1's held LLM_REQUEST before shutdown starts.
+      bq_mod.TraceManager.push_span(cb1, "agent")
+      await sink.before_model_callback(
+          callback_context=cb1,
+          llm_request=llm_request_lib.LlmRequest(
+              model="fake-gemini",
+              contents=[
+                  types.Content(
+                      role="user",
+                      parts=[types.Part(text="cb1_held_before_shutdown")],
+                  )
+              ],
+          ),
+      )
+
+      # Start an in-flight non-shutdown _log_event that enters BEFORE shutdown
+      # and pauses inside parser.parse() until _held_shutdown_active is True.
+      raced_task = asyncio.create_task(
+          orig_log_event(
+              "AGENT_RESPONSE",
+              cb_raced,
+              raw_content="raced_inflight_payload",
+          ),
+          context=contextvars.Context(),
+      )
+      await asyncio.wait_for(raced_parse_entered.wait(), timeout=2.0)
+
+      # Begin shutdown and pause mid-held-drain (_held_shutdown_active=True,
+      # _is_shutting_down=False).
+      shutdown_task = asyncio.create_task(sink.shutdown(timeout=5.0))
+      await asyncio.wait_for(drain_entered.wait(), timeout=2.0)
+      assert sink._held_shutdown_active is True
+      assert sink._is_shutting_down is False
+      assert sink._workflow_observations_enabled() is False
+
+      # (a) Concurrent after_model_callback for in-flight cb1 is blocked.
+      await sink.after_model_callback(
+          callback_context=cb1,
+          llm_response=llm_response_lib.LlmResponse(
+              content=types.Content(
+                  role="model", parts=[types.Part(text="out_of_order_resp")]
+              ),
+              finish_reason=types.FinishReason.STOP,
+          ),
+      )
+      # (b) Concurrent new turn cb2 (blocked before_model + on_model_error).
+      await sink.before_model_callback(
+          callback_context=cb2,
+          llm_request=llm_request_lib.LlmRequest(model="fake-gemini"),
+      )
+      await sink.on_model_error_callback(
+          callback_context=cb2,
+          llm_request=llm_request_lib.LlmRequest(model="fake-gemini"),
+          error=RuntimeError("orphaned error during shutdown"),
+      )
+      # (c) Release the pre-shutdown in-flight _log_event while _held_shutdown_active
+      # is True: pre-append check drops it as shutdown_race instead of appending.
+      release_raced_parse.set()
+      await asyncio.wait_for(raced_task, timeout=2.0)
+
+      # Release shutdown's own held-request drain and finish shutdown.
+      release_drain.set()
+      await asyncio.wait_for(shutdown_task, timeout=3.0)
+    finally:
+      release_raced_parse.set()
+      release_drain.set()
+      if raced_task is not None and not raced_task.done():
+        raced_task.cancel()
+        await asyncio.gather(raced_task, return_exceptions=True)
+      await sink.close()
+      bq_mod.TraceManager.clear_stack()
+
+    event_types = [r["event_type"] for r in sink.captured_rows]
+    assert event_types == ["LLM_REQUEST"]
+    assert "cb1_held_before_shutdown" in json.dumps(
+        _parse_json_field(sink.captured_rows[0]["content"]).get("prompt")
+    )
+    assert sink.get_drop_stats().get("shutdown_race", 0) == 1
+
+  @pytest.mark.asyncio
+  async def test_before_model_cap_reclaim_cancellation_records_unemitted_drops(
+      self, monkeypatch
+  ):
+    """Cancelling before_model_callback mid cap-reclaim counts remaining entries as drops."""
+    bq_mod = bigquery_agent_analytics_plugin
+    monkeypatch.setattr(bq_mod, "_MAX_HELD_LLM_REQUESTS", 3)
+    sink = _InMemoryRowSinkPlugin(name="bq_cap_reclaim_cancel")
+    orig_log_event = sink._log_event
+    second_entered = asyncio.Event()
+    never_set = asyncio.Event()
+
+    async def _gated_log_event(event_type, cb_ctx, raw_content=None, **kwargs):
+      if event_type == "LLM_REQUEST" and cb_ctx.invocation_id == "inv_cap_c2":
+        second_entered.set()
+        await never_set.wait()
+      await orig_log_event(
+          event_type, cb_ctx, raw_content=raw_content, **kwargs
+      )
+
+    sink._log_event = _gated_log_event  # type: ignore[method-assign]
+    _, cb_new = await _make_direct_invocation_and_callback_ctx("inv_cap_new")
+    try:
+      for idx in range(1, 4):
+        _, cb_fin = await _make_direct_invocation_and_callback_ctx(
+            f"inv_cap_c{idx}"
+        )
+        await _stage_held_request_in_child_task(
+            sink, cb_fin, f"cap_reclaim_{idx}"
+        )
+      assert len(sink._held_llm_requests) == 3
+
+      async def _trigger_reclaim() -> None:
+        bq_mod.TraceManager.push_span(cb_new, "agent")
+        await sink.before_model_callback(
+            callback_context=cb_new,
+            llm_request=llm_request_lib.LlmRequest(
+                model="fake-gemini",
+                contents=[
+                    types.Content(
+                        role="user", parts=[types.Part(text="cap_new_live")]
+                    )
+                ],
+            ),
+        )
+
+      bmc_task = asyncio.create_task(
+          _trigger_reclaim(), context=contextvars.Context()
+      )
+      await asyncio.wait_for(second_entered.wait(), timeout=2.0)
+      bmc_task.cancel()
+      with pytest.raises(asyncio.CancelledError):
+        await bmc_task
+
+      assert sink.get_drop_stats().get("held_request_emit_failed") == 2
+      sink._log_event = orig_log_event  # type: ignore[method-assign]
+      await sink.flush()
+    finally:
+      await sink.close()
+      bq_mod.TraceManager.clear_stack()
+
+    prompts = json.dumps([
+        _parse_json_field(r["content"]).get("prompt")
+        for r in sink.captured_rows
+        if r["event_type"] == "LLM_REQUEST"
+    ])
+    assert "cap_reclaim_1" in prompts
+    assert "cap_reclaim_2" not in prompts
+    assert "cap_reclaim_3" not in prompts
+
+  @pytest.mark.asyncio
+  async def test_raced_non_shutdown_emit_hits_shutdown_active_guard_same_generation(
+      self,
+  ):
+    """Non-shutdown _emit_held_llm_request counts shutdown_race while _held_shutdown_active=True."""
+    bq_mod = bigquery_agent_analytics_plugin
+    sink = _InMemoryRowSinkPlugin(name="bq_raced_same_gen")
+    _, cb_raced_1 = await _make_direct_invocation_and_callback_ctx("inv_raced")
+    _, cb_raced_2 = await _make_direct_invocation_and_callback_ctx("inv_raced")
+    _, cb_owner = await _make_direct_invocation_and_callback_ctx(
+        "inv_shutdown_owner"
+    )
+    orig_log_event = sink._log_event
+    raced_first_emitted = asyncio.Event()
+    release_raced_first = asyncio.Event()
+    shutdown_drain_entered = asyncio.Event()
+    release_shutdown_drain = asyncio.Event()
+    raced_second_entered_log_event = False
+
+    async def _gated_log_event(event_type, cb_ctx, raw_content=None, **kwargs):
+      nonlocal raced_second_entered_log_event
+      if event_type == "LLM_REQUEST" and "raced_entry_2" in str(raw_content):
+        raced_second_entered_log_event = True
+      if event_type == "LLM_REQUEST" and "raced_entry_1" in str(raw_content):
+        await orig_log_event(
+            event_type, cb_ctx, raw_content=raw_content, **kwargs
+        )
+        raced_first_emitted.set()
+        await release_raced_first.wait()
+        return
+      if (
+          event_type == "LLM_REQUEST"
+          and cb_ctx.invocation_id == "inv_shutdown_owner"
+      ):
+        shutdown_drain_entered.set()
+        await release_shutdown_drain.wait()
+      await orig_log_event(
+          event_type, cb_ctx, raw_content=raw_content, **kwargs
+      )
+
+    sink._log_event = _gated_log_event  # type: ignore[method-assign]
+    raced_drain_task: asyncio.Task[None] | None = None
+    shutdown_task: asyncio.Task[None] | None = None
+    try:
+      await _stage_held_request_in_child_task(sink, cb_raced_1, "raced_entry_1")
+      await _stage_held_request_in_child_task(sink, cb_raced_2, "raced_entry_2")
+      await _stage_held_request_in_child_task(
+          sink, cb_owner, "shutdown_owner_entry"
+      )
+      assert len(sink._held_llm_requests) == 3
+      held_raced_2 = sink._held_llm_requests[1]
+
+      # Claim both inv_raced entries BEFORE shutdown starts, pause after 1st emits.
+      raced_drain_task = asyncio.create_task(
+          sink._write_matching_held_llm_requests(invocation_id="inv_raced"),
+          context=contextvars.Context(),
+      )
+      await asyncio.wait_for(raced_first_emitted.wait(), timeout=2.0)
+
+      # Start shutdown: enters held-request drain for inv_shutdown_owner while
+      # _is_shutting_down is still False and _generation is unchanged.
+      shutdown_task = asyncio.create_task(sink.shutdown(timeout=5.0))
+      await asyncio.wait_for(shutdown_drain_entered.wait(), timeout=2.0)
+      assert sink._held_shutdown_active is True
+      assert sink._is_shutting_down is False
+      assert held_raced_2.generation == sink._generation
+
+      # Advance raced_drain_task to held_raced_2 while shutdown drain is active.
+      release_raced_first.set()
+      await asyncio.wait_for(raced_drain_task, timeout=2.0)
+      assert raced_second_entered_log_event is False
+      assert sink.get_drop_stats().get("shutdown_race") == 1
+
+      # Finish shutdown cleanly.
+      release_shutdown_drain.set()
+      await asyncio.wait_for(shutdown_task, timeout=3.0)
+    finally:
+      release_raced_first.set()
+      release_shutdown_drain.set()
+      for t in (raced_drain_task, shutdown_task):
+        if t is not None and not t.done():
+          t.cancel()
+          await asyncio.gather(t, return_exceptions=True)
+      await sink.close()
+      bq_mod.TraceManager.clear_stack()
+
+    reqs = [r for r in sink.captured_rows if r["event_type"] == "LLM_REQUEST"]
+    prompts = json.dumps(
+        [_parse_json_field(r["content"]).get("prompt") for r in reqs]
+    )
+    assert len(reqs) == 2
+    assert "raced_entry_1" in prompts
+    assert "raced_entry_2" not in prompts
+    assert "shutdown_owner_entry" in prompts
+    assert sink.get_drop_stats().get("shutdown_race") == 1
+
+  @pytest.mark.asyncio
+  async def test_write_matching_held_llm_requests_cancellation_records_unemitted_drops(
+      self,
+  ):
+    """Cancelling _write_matching_held_llm_requests (_progress=None) counts unemitted drops."""
+    bq_mod = bigquery_agent_analytics_plugin
+    sink = _InMemoryRowSinkPlugin(name="bq_match_cancel_drops")
+    orig_log_event = sink._log_event
+    second_entered = asyncio.Event()
+    never_set = asyncio.Event()
+
+    async def _gated_log_event(event_type, cb_ctx, raw_content=None, **kwargs):
+      if event_type == "LLM_REQUEST" and "match_cancel_2" in str(raw_content):
+        second_entered.set()
+        await never_set.wait()
+      await orig_log_event(
+          event_type, cb_ctx, raw_content=raw_content, **kwargs
+      )
+
+    sink._log_event = _gated_log_event  # type: ignore[method-assign]
+    try:
+      for idx in range(1, 4):
+        _, cb_ctx = await _make_direct_invocation_and_callback_ctx(
+            "inv_cancel_match"
+        )
+        await _stage_held_request_in_child_task(
+            sink, cb_ctx, f"match_cancel_{idx}"
+        )
+      assert len(sink._held_llm_requests) == 3
+
+      drain_task = asyncio.create_task(
+          sink._write_matching_held_llm_requests(
+              invocation_id="inv_cancel_match"
+          ),
+          context=contextvars.Context(),
+      )
+      await asyncio.wait_for(second_entered.wait(), timeout=2.0)
+      drain_task.cancel()
+      with pytest.raises(asyncio.CancelledError):
+        await drain_task
+
+      assert sink.get_drop_stats().get("held_request_emit_failed") == 2
+      sink._log_event = orig_log_event  # type: ignore[method-assign]
+      await sink.flush()
+    finally:
+      await sink.close()
+      bq_mod.TraceManager.clear_stack()
+
+    prompts = json.dumps([
+        _parse_json_field(r["content"]).get("prompt")
+        for r in sink.captured_rows
+        if r["event_type"] == "LLM_REQUEST"
+    ])
+    assert "match_cancel_1" in prompts
+    assert "match_cancel_2" not in prompts
+    assert "match_cancel_3" not in prompts
 
 
 # pylint: enable=protected-access

@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import AsyncGenerator
+from collections.abc import Sequence
 import json
 from typing import Any
 
@@ -36,6 +37,7 @@ from ..flows.llm_flows.tools import _error_handler as _tool_error_handler
 from ..platform import uuid as platform_uuid
 from ..tools._confirmation_utils import apply_confirmation_gate
 from ..tools.base_tool import BaseTool
+from ..utils._function_call_names import REQUEST_EUC_FUNCTION_CALL_NAME
 from ..utils.content_utils import extract_text_from_content
 from ._base_node import BaseNode
 from ._errors import WorkflowDataError
@@ -58,6 +60,67 @@ def _get_tool_auth_config(tool: BaseTool) -> AuthConfig | None:
   if isinstance(cm_auth_config, AuthConfig):
     return cm_auth_config
   return None
+
+
+def _oauth2_client_id(auth_config: AuthConfig) -> str | None:
+  """Returns the configured OAuth2 client_id on an AuthConfig, if any."""
+  for cred in (
+      auth_config.exchanged_auth_credential,
+      auth_config.raw_auth_credential,
+  ):
+    if cred is not None and cred.oauth2 is not None:
+      return cred.oauth2.client_id
+  return None
+
+
+def _matches_tool_auth_config(
+    requested: AuthConfig, tool_auth_config: AuthConfig
+) -> bool:
+  """Returns whether an active interrupt matches the tool's own AuthConfig."""
+  if requested.credential_key != tool_auth_config.credential_key:
+    return False
+  if requested.auth_scheme != tool_auth_config.auth_scheme:
+    return False
+  return _oauth2_client_id(requested) == _oauth2_client_id(tool_auth_config)
+
+
+def _is_auth_resume_consumed(
+    events: Sequence[Event], node_path: str, interrupt_id: str
+) -> bool:
+  """Returns whether `interrupt_id` was already consumed before a later pause."""
+  last_auth_req_idx: int | None = None
+  for idx, event in enumerate(events):
+    event_path = event.node_info.path if event.node_info is not None else None
+    if event_path != node_path:
+      continue
+    if interrupt_id not in (event.long_running_tool_ids or ()):
+      continue
+    if any(
+        fc.id == interrupt_id and fc.name == REQUEST_EUC_FUNCTION_CALL_NAME
+        for fc in event.get_function_calls()
+    ):
+      last_auth_req_idx = idx
+
+  if last_auth_req_idx is None:
+    return False
+
+  saw_auth_response = False
+  for event in events[last_auth_req_idx + 1 :]:
+    if event.author == 'user':
+      if any(fr.id == interrupt_id for fr in event.get_function_responses()):
+        saw_auth_response = True
+      continue
+    if not saw_auth_response:
+      continue
+    event_path = event.node_info.path if event.node_info is not None else None
+    if event_path != node_path or not event.long_running_tool_ids:
+      continue
+    if any(
+        fc.id in event.long_running_tool_ids
+        for fc in event.get_function_calls()
+    ):
+      return True
+  return False
 
 
 class _AuthPending:
@@ -196,6 +259,12 @@ class _ToolNode(BaseNode):
     response = await plugin_manager.run_before_tool_callback(
         tool=self.tool, tool_args=args, tool_context=ctx
     )
+    request = self._take_requested_confirmation(ctx=ctx, args=args)
+    if request is not None:
+      return request
+    auth_pending = self._take_requested_auth(ctx=ctx)
+    if auth_pending is not None:
+      return auth_pending
     if response is None:
       try:
         response = await apply_confirmation_gate(self.tool, args, ctx)
@@ -204,14 +273,9 @@ class _ToolNode(BaseNode):
         request = self._take_requested_confirmation(ctx=ctx, args=args)
         if request is not None:
           return request
-        if (
-            ctx.function_call_id
-            and ctx.function_call_id in ctx.actions.requested_auth_configs
-        ):
-          auth_request = ctx.actions.requested_auth_configs.pop(
-              ctx.function_call_id
-          )
-          return _AuthPending(auth_request)
+        auth_pending = self._take_requested_auth(ctx=ctx)
+        if auth_pending is not None:
+          return auth_pending
       except asyncio.CancelledError as cancelled:
         if ctx.function_call_id is not None:
           ctx.actions.requested_tool_confirmations.pop(
@@ -253,9 +317,9 @@ class _ToolNode(BaseNode):
   ) -> RequestInput | None:
     """Turns a confirmation requested for this call into a `RequestInput`.
 
-    The request comes from the confirmation gate or from the tool calling
-    `tool_context.request_confirmation()`. Once the user answers, the node is
-    rerun with `ctx.tool_confirmation` set.
+    The request comes from a before-tool callback, the confirmation gate, or
+    the tool calling `tool_context.request_confirmation()`. Once the user
+    answers, the node is rerun with `ctx.tool_confirmation` set.
     """
     if not ctx.function_call_id:
       return None
@@ -272,6 +336,17 @@ class _ToolNode(BaseNode):
         confirmation_payload=requested.payload,
     )
 
+  def _take_requested_auth(self, *, ctx: Context) -> _AuthPending | None:
+    """Turns an auth request for this call into an `_AuthPending` marker."""
+    if not ctx.function_call_id:
+      return None
+    auth_request = ctx.actions.requested_auth_configs.pop(
+        ctx.function_call_id, None
+    )
+    if auth_request is None:
+      return None
+    return _AuthPending(auth_request)
+
   async def _apply_auth_resume(self, *, ctx: Context) -> None:
     """Processes a resumed auth credential response before running the tool."""
     interrupt_id = auth_interrupt_id(ctx.node_path)
@@ -279,11 +354,21 @@ class _ToolNode(BaseNode):
     if auth_response is None:
       return
     live_events = get_active_events(ctx.session.events)
-    auth_config = _get_tool_auth_config(self.tool)
-    if auth_config is None:
-      requested = find_workflow_auth_request_config(live_events, interrupt_id)
-      if requested is not None:
+    if _is_auth_resume_consumed(live_events, ctx.node_path, interrupt_id):
+      return
+    tool_auth_config = _get_tool_auth_config(self.tool)
+    requested = find_workflow_auth_request_config(live_events, interrupt_id)
+    if requested is not None:
+      # Only reuse the tool's AuthConfig when the active interrupt matches it;
+      # a plugin may have requested a different credential before the tool ran.
+      if tool_auth_config is not None and _matches_tool_auth_config(
+          requested.auth_config, tool_auth_config
+      ):
+        auth_config = tool_auth_config
+      else:
         auth_config = requested.auth_config
+    else:
+      auth_config = tool_auth_config
     if auth_config is None:
       raise WorkflowDataError(
           f'Cannot resume auth for tool node {ctx.node_path}: no AuthConfig'

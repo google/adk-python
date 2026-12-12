@@ -32,11 +32,11 @@ from pydantic import Tag
 
 from ..agents.common_configs import CodeConfig
 from ..evaluation.eval_metrics import EvalMetric
+from ._efficiency_evaluators import DEFAULT_EFFICIENCY_METRICS
 from ._multi_run_aggregation_methods import get_built_in_aggregation_methods
 from .constants import DEFAULT_LIVE_TIMEOUT_SECONDS
 from .eval_metrics import BaseCriterion
 from .eval_metrics import MetricInfo
-from .eval_metrics import PrebuiltMetrics
 from .eval_metrics import Threshold
 from .simulation._llm_audio_user_simulator import LlmAudioUserSimulatorConfig
 from .simulation.llm_backed_user_simulator import LlmBackedUserSimulatorConfig
@@ -637,17 +637,7 @@ _DEFAULT_EVAL_CONFIG = EvalConfig(
     criteria={"tool_trajectory_avg_score": 1.0, "response_match_score": 0.8}
 )
 
-# Informational efficiency metrics that are reported automatically for every
-# eval, without the user having to enable them in the config. They are
-# reference-free and never pass or fail (their status is always
-# INFORMATIONAL); they simply report a value for the user to track. Because
-# they require no configuration, they are always on and cannot be turned off.
-_DEFAULT_EFFICIENCY_METRICS: tuple[str, ...] = (
-    PrebuiltMetrics.TOOL_CALL_COUNT_V1.value,
-    PrebuiltMetrics.INFERENCE_CALL_COUNT_V1.value,
-    PrebuiltMetrics.TOKEN_USAGE_V1.value,
-    PrebuiltMetrics.INVOCATION_DURATION_V1.value,
-)
+_DEFAULT_EFFICIENCY_METRICS = DEFAULT_EFFICIENCY_METRICS
 
 
 def get_evaluation_criteria_or_default(
