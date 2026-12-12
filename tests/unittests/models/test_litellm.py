@@ -13061,8 +13061,36 @@ async def test_generate_content_async_passes_http_options_retry_options(
 
   mock_acompletion.assert_called_once()
   _, kwargs = mock_acompletion.call_args
-  assert "num_retries" in kwargs
-  assert kwargs["num_retries"] == 3
+  assert kwargs.get("num_retries") == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "attempts, expected_num_retries",
+    [(0, 0), (1, 0), (2, 1), (3, 2)],
+)
+async def test_generate_content_async_retry_attempts_maps_to_num_retries(
+    mock_acompletion, lite_llm_instance, attempts, expected_num_retries
+):
+  """HttpRetryOptions.attempts includes the initial request; num_retries does not."""
+  llm_request = LlmRequest(
+      contents=[
+          types.Content(
+              role="user", parts=[types.Part.from_text(text="Test prompt")]
+          )
+      ],
+      config=types.GenerateContentConfig(
+          http_options=types.HttpOptions(
+              retry_options=types.HttpRetryOptions(attempts=attempts)
+          )
+      ),
+  )
+
+  async for _ in lite_llm_instance.generate_content_async(llm_request):
+    pass
+
+  _, kwargs = mock_acompletion.call_args
+  assert kwargs["num_retries"] == expected_num_retries
 
 
 @pytest.mark.asyncio
