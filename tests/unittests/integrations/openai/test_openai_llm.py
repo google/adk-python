@@ -512,6 +512,88 @@ async def test_reasoning_model_keeps_default_temperature_without_warning(
 
 
 @pytest.mark.asyncio
+async def test_forwards_seed_and_penalties():
+  """seed, presence_penalty and frequency_penalty reach the request."""
+  with mock.patch.dict(os.environ, {"OPENAI_API_KEY": "test_key"}):
+    openai_llm = OpenAILlm(model="gpt-4o")
+    llm_request = LlmRequest(
+        model="gpt-4o",
+        contents=[Content(role="user", parts=[Part.from_text(text="Hi")])],
+        config=types.GenerateContentConfig(
+            seed=42, presence_penalty=0.5, frequency_penalty=-0.3
+        ),
+    )
+
+    create_kwargs = await _capture_create_kwargs(openai_llm, llm_request)
+
+  assert create_kwargs["seed"] == 42
+  assert create_kwargs["presence_penalty"] == 0.5
+  assert create_kwargs["frequency_penalty"] == -0.3
+
+
+@pytest.mark.asyncio
+async def test_omits_unset_seed_and_penalties():
+  """Unset seed and penalties are not sent, so backend defaults apply."""
+  with mock.patch.dict(os.environ, {"OPENAI_API_KEY": "test_key"}):
+    openai_llm = OpenAILlm(model="gpt-4o")
+    llm_request = LlmRequest(
+        model="gpt-4o",
+        contents=[Content(role="user", parts=[Part.from_text(text="Hi")])],
+        config=types.GenerateContentConfig(temperature=0.7),
+    )
+
+    create_kwargs = await _capture_create_kwargs(openai_llm, llm_request)
+
+  assert "seed" not in create_kwargs
+  assert "presence_penalty" not in create_kwargs
+  assert "frequency_penalty" not in create_kwargs
+
+
+@pytest.mark.asyncio
+async def test_reasoning_model_drops_penalties_with_warning(caplog):
+  """A reasoning model drops non-zero penalties but keeps seed."""
+  with mock.patch.dict(os.environ, {"OPENAI_API_KEY": "test_key"}):
+    openai_llm = OpenAILlm(model="o3-mini")
+    llm_request = LlmRequest(
+        model="o3-mini",
+        contents=[Content(role="user", parts=[Part.from_text(text="Hi")])],
+        config=types.GenerateContentConfig(
+            seed=7, presence_penalty=0.5, frequency_penalty=0.7
+        ),
+    )
+
+    with caplog.at_level(logging.WARNING):
+      create_kwargs = await _capture_create_kwargs(openai_llm, llm_request)
+
+  assert create_kwargs["seed"] == 7
+  assert "presence_penalty" not in create_kwargs
+  assert "frequency_penalty" not in create_kwargs
+  assert "Ignoring presence_penalty" in caplog.text
+  assert "Ignoring frequency_penalty" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_reasoning_model_keeps_zero_penalties_without_warning(caplog):
+  """A reasoning model accepts the default penalties (0); keep them."""
+  with mock.patch.dict(os.environ, {"OPENAI_API_KEY": "test_key"}):
+    openai_llm = OpenAILlm(model="o3-mini")
+    llm_request = LlmRequest(
+        model="o3-mini",
+        contents=[Content(role="user", parts=[Part.from_text(text="Hi")])],
+        config=types.GenerateContentConfig(
+            presence_penalty=0, frequency_penalty=0
+        ),
+    )
+
+    with caplog.at_level(logging.WARNING):
+      create_kwargs = await _capture_create_kwargs(openai_llm, llm_request)
+
+  assert create_kwargs["presence_penalty"] == 0
+  assert create_kwargs["frequency_penalty"] == 0
+  assert "Ignoring" not in caplog.text
+
+
+@pytest.mark.asyncio
 async def test_generate_content_async_with_config():
   with mock.patch.dict(os.environ, {"OPENAI_API_KEY": "test_key"}):
     openai_llm = OpenAILlm(model="gpt-4o")

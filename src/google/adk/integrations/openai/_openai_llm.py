@@ -478,6 +478,12 @@ class OpenAILlm(BaseLlm):
         kwargs["top_p"] = llm_request.config.top_p
       if getattr(llm_request.config, "stop_sequences", None):
         kwargs["stop"] = llm_request.config.stop_sequences
+      if getattr(llm_request.config, "seed", None) is not None:
+        kwargs["seed"] = llm_request.config.seed
+      if getattr(llm_request.config, "presence_penalty", None) is not None:
+        kwargs["presence_penalty"] = llm_request.config.presence_penalty
+      if getattr(llm_request.config, "frequency_penalty", None) is not None:
+        kwargs["frequency_penalty"] = llm_request.config.frequency_penalty
       if getattr(llm_request.config, "max_output_tokens", None) is not None:
         kwargs["max_tokens"] = llm_request.config.max_output_tokens
 
@@ -490,8 +496,8 @@ class OpenAILlm(BaseLlm):
       # ``max_tokens`` is always present (self.max_tokens is a non-optional int
       # and any config override is also non-None), so move it unconditionally.
       kwargs["max_completion_tokens"] = kwargs.pop("max_tokens")
-    # Reasoning models reject a non-default temperature/top_p; strip either from
-    # the request (with a warning) when it would 400.
+    # Reasoning models reject a non-default temperature/top_p/penalty; strip it
+    # from the request (with a warning) when it would 400.
     _openai_common.strip_unsupported_sampling_params(kwargs, self.model)
 
     # Reasoning effort (from OpenAIGenerateContentConfig.effort) maps to the
