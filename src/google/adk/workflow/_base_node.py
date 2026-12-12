@@ -70,7 +70,9 @@ class BaseNode(BaseModel, abc.ABC):
   """Controls behavior when resuming after an interrupt.
 
   If True, the node reruns from scratch. If False, it completes immediately
-  using the user's resuming input as the node's output.
+  using the user's resuming input as the node's output, except for a tool
+  confirmation or credential request: that answer belongs to a tool call an
+  agent made inside the node, so the node reruns to resume the agent.
 
   A rerun node that raised several interrupts reruns as soon as any one of them
   is answered, with the answers received so far in ``ctx.resume_inputs``. To

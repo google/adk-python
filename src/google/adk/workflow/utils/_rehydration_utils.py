@@ -36,6 +36,8 @@ from ...events._interrupts import is_interrupt_event
 from ...events._node_path_builder import NodePathBuilder
 from ...events.event import Event
 from ...flows.llm_flows.tools._functions import _collect_function_call_ids
+from ...utils._function_call_names import REQUEST_CONFIRMATION_FUNCTION_CALL_NAME
+from ...utils._function_call_names import REQUEST_EUC_FUNCTION_CALL_NAME
 from ...utils._function_call_names import REQUEST_INPUT_FUNCTION_CALL_NAME
 from ...utils._schema_utils import _strip_json_code_fence
 from ...utils._schema_utils import is_type_schema
@@ -49,6 +51,15 @@ if TYPE_CHECKING:
 logger = logging.getLogger('google_adk.' + __name__)
 
 _RESULT_KEY = 'result'
+
+
+# Interrupts a tool raises for its own call. Only the tool call can use the
+# answer, so a node that ran the call is run again instead of taking the answer
+# as its output.
+_TOOL_CALL_PAUSE_NAMES = frozenset({
+    REQUEST_CONFIRMATION_FUNCTION_CALL_NAME,
+    REQUEST_EUC_FUNCTION_CALL_NAME,
+})
 
 
 @dataclass
@@ -89,6 +100,14 @@ class _ChildScanState:
 
   resolved_ids: set[str] = field(default_factory=set)
   """The subset of ``interrupt_ids`` a user response has come back for."""
+
+  tool_call_interrupt_ids: set[str] = field(default_factory=set)
+  """The subset of ``interrupt_ids`` that pause a tool call.
+
+  These are tool confirmations and credential requests. Their answer belongs to
+  the tool call that asked, so it reaches the tool only when the node that ran
+  the call runs again.
+  """
 
   resolved_responses: dict[str, Any] = field(default_factory=dict)
   """Responses keyed by interrupt id, for the ids in ``resolved_ids``."""
@@ -581,10 +600,19 @@ def _reconstruct_node_states(
 
     # 6. Extract interrupts and their schemas
     interrupt_ids_to_process = extract_event_interrupt_ids(event)
+    tool_call_pause_ids = {
+        fc.id
+        for fc in event.get_function_calls()
+        if fc.id and fc.name in _TOOL_CALL_PAUSE_NAMES
+    }
 
     if interrupt_ids_to_process:
       for interrupt_id in interrupt_ids_to_process:
         child.interrupt_ids.add(interrupt_id)
+        if interrupt_id in tool_call_pause_ids:
+          child.tool_call_interrupt_ids.add(interrupt_id)
+        else:
+          child.tool_call_interrupt_ids.discard(interrupt_id)
         child.resolved_ids.discard(interrupt_id)
         child.resolved_responses.pop(interrupt_id, None)
         interrupt_owner[interrupt_id] = owner_key

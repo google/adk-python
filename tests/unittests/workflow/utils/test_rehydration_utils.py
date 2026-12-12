@@ -517,6 +517,55 @@ class TestScanNodeEvents:
 
     assert "node_a@1" in results
     assert "interrupt-1" in results["node_a@1"].interrupt_ids
+    assert not results["node_a@1"].tool_call_interrupt_ids
+
+  @pytest.mark.parametrize(
+      "name", ["adk_request_confirmation", "adk_request_credential"]
+  )
+  def test_scan_marks_tool_call_pause(self, name):
+    event = Event(
+        author="inner_agent",
+        node_info=NodeInfo(path="/wf@1/node_a@1"),
+        content=types.Content(
+            parts=[
+                types.Part(
+                    function_call=types.FunctionCall(
+                        name=name, args={}, id="interrupt-1"
+                    )
+                )
+            ]
+        ),
+        long_running_tool_ids={"interrupt-1"},
+        invocation_id="test_id",
+    )
+    results = _reconstruct_node_states(
+        [event], "/wf@1", invocation_id="test_id", group_by_direct_child=True
+    )
+
+    assert results["node_a@1"].tool_call_interrupt_ids == {"interrupt-1"}
+
+  def test_scan_does_not_mark_request_input_under_another_author(self):
+    event = Event(
+        author="presenter",
+        node_info=NodeInfo(path="/wf@1/node_a@1"),
+        content=types.Content(
+            parts=[
+                types.Part(
+                    function_call=types.FunctionCall(
+                        name="adk_request_input", args={}, id="interrupt-1"
+                    )
+                )
+            ]
+        ),
+        long_running_tool_ids={"interrupt-1"},
+        invocation_id="test_id",
+    )
+    results = _reconstruct_node_states(
+        [event], "/wf@1", invocation_id="test_id", group_by_direct_child=True
+    )
+
+    assert results["node_a@1"].interrupt_ids == {"interrupt-1"}
+    assert not results["node_a@1"].tool_call_interrupt_ids
 
   def test_scan_resolve_interrupts(self):
     event_int = Event(
