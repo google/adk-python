@@ -67,9 +67,11 @@ def _new_client_function_call_id() -> str:
 def populate_client_function_call_id(model_response_event: Event) -> None:
   if not model_response_event.get_function_calls():
     return
+  seen_ids: set[str] = set()
   for function_call in model_response_event.get_function_calls():
-    if not function_call.id:
+    if not function_call.id or function_call.id in seen_ids:
       function_call.id = _new_client_function_call_id()
+    seen_ids.add(function_call.id)
 
 
 def remove_client_function_call_id(content: types.Content | None) -> None:

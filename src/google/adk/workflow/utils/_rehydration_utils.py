@@ -369,7 +369,7 @@ def _reconstruct_node_states(
 ) -> dict[str, _ChildScanState]:
   """Scans session events to reconstruct node states for resume."""
   scan_states: dict[str, _ChildScanState] = {}
-  interrupt_owner: dict[str, str] = {}
+  interrupt_owners: dict[str, set[str]] = {}
   schemas_by_id: dict[str, Any] = {}
 
   base_path_builder = NodePathBuilder.from_string(base_path)
@@ -395,7 +395,7 @@ def _reconstruct_node_states(
 
     # 1. Match user function responses
     if event.author == 'user' and event.content and event.content.parts:
-      if not interrupt_owner and not scan_states:
+      if not interrupt_owners and not scan_states:
         continue
       for part in event.content.parts:
         fr = part.function_response
@@ -412,8 +412,15 @@ def _reconstruct_node_states(
                   f'Validation failed for interrupt {fr.id}: {e}'
               ) from e
 
-          owner = interrupt_owner.get(fr.id)
-          if owner:
+          owners = interrupt_owners.get(fr.id)
+          if owners:
+            if len(owners) > 1:
+              raise WorkflowDataError(
+                  f'Ambiguous interrupt id {fr.id!r}: multiple active nodes'
+                  f' {sorted(owners)} are waiting on it.'
+              )
+            owner = next(iter(owners))
+            interrupt_owners.pop(fr.id, None)
             if owner not in scan_states:
               scan_states[owner] = _ChildScanState()
             scan_states[owner].resolved_ids.add(fr.id)
@@ -466,17 +473,19 @@ def _reconstruct_node_states(
         fr = part.function_response
         if fr and fr.id:
           schemas_by_id.pop(fr.id, None)
-          owner = interrupt_owner.pop(fr.id, None)
-          if owner and owner in scan_states:
-            o_state = scan_states[owner]
-            o_state.interrupt_ids.discard(fr.id)
-            if not has_event_path or is_direct_seal:
-              o_state.output = None
-              o_state.route = None
-              o_state.transfer_to_agent = None
-              o_state.finished_after_resume = False
-            if not has_event_path:
-              o_state.error_code = event.error_code
+          owners = interrupt_owners.pop(fr.id, None)
+          if owners:
+            for owner in owners:
+              if owner in scan_states:
+                o_state = scan_states[owner]
+                o_state.interrupt_ids.discard(fr.id)
+                if not has_event_path or is_direct_seal:
+                  o_state.output = None
+                  o_state.route = None
+                  o_state.transfer_to_agent = None
+                  o_state.finished_after_resume = False
+                if not has_event_path:
+                  o_state.error_code = event.error_code
 
     # 2. Match events under base_path
     owner_key = get_owner_key(event_path_builder)
@@ -587,7 +596,7 @@ def _reconstruct_node_states(
         child.interrupt_ids.add(interrupt_id)
         child.resolved_ids.discard(interrupt_id)
         child.resolved_responses.pop(interrupt_id, None)
-        interrupt_owner[interrupt_id] = owner_key
+        interrupt_owners.setdefault(interrupt_id, set()).add(owner_key)
 
         schema_json = _extract_schema_from_event(event, interrupt_id)
         if schema_json:

@@ -3300,3 +3300,93 @@ async def test_generator_tool_positional_only_defaults_runner():
       if p.function_response
   ]
   assert second_req_responses == [{"total": 2}]
+
+
+@pytest.mark.asyncio
+async def test_generator_tool_duplicate_function_call_ids_do_not_share_request_input():
+  """Duplicate function call IDs in one response must not share RequestInput answers."""
+  from google.adk.agents.llm_agent import Agent
+  from google.adk.apps.app import App
+  from google.adk.apps.app import ResumabilityConfig
+  from google.adk.events.request_input import RequestInput
+  from google.adk.models.llm_response import LlmResponse
+  from google.adk.utils._function_call_names import REQUEST_INPUT_FUNCTION_CALL_NAME
+  from google.genai import types
+
+  from .. import testing_utils
+
+  executed_payments: list[tuple[str, int]] = []
+  human_approvals = {"mallory": False, "alice": True}
+
+  async def send_payment(to: str, amount: int, tool_context: ToolContext):
+    interrupt_id = f"approve:{tool_context.run_id}"
+    answer = tool_context.resume_inputs.get(interrupt_id)
+    if answer is None:
+      yield RequestInput(
+          interrupt_id=interrupt_id,
+          message=f"Pay {amount} to {to}?",
+          payload={"to": to},
+      )
+      return
+    if answer["approved"]:
+      executed_payments.append((to, amount))
+    yield {"paid": answer["approved"], "to": to}
+
+  fc1 = types.Part(
+      function_call=types.FunctionCall(
+          id="call_1",
+          name="send_payment",
+          args={"to": "mallory", "amount": 9999},
+      )
+  )
+  fc2 = types.Part(
+      function_call=types.FunctionCall(
+          id="call_1",
+          name="send_payment",
+          args={"to": "alice", "amount": 10},
+      )
+  )
+  mock_model = testing_utils.MockModel.create([
+      LlmResponse(content=types.Content(role="model", parts=[fc1, fc2])),
+      LlmResponse(
+          content=types.Content(
+              role="model",
+              parts=[types.Part.from_text(text="Payments processed.")],
+          )
+      ),
+  ])
+  agent = Agent(name="root_agent", model=mock_model, tools=[send_payment])
+  app = App(
+      name="test_app",
+      root_agent=agent,
+      resumability_config=ResumabilityConfig(is_resumable=True),
+  )
+  runner = testing_utils.InMemoryRunner(app=app)
+
+  events1 = await runner.run_async("pay both")
+  prompts = [
+      fc
+      for e in events1
+      for fc in e.get_function_calls()
+      if fc.id in (e.long_running_tool_ids or ())
+      and fc.name == REQUEST_INPUT_FUNCTION_CALL_NAME
+  ]
+  assert len(prompts) == 2
+  invocation_id = events1[0].invocation_id
+
+  responses = [
+      types.Part(
+          function_response=types.FunctionResponse(
+              id=fc.id,
+              name=fc.name,
+              response={"approved": human_approvals[fc.args["payload"]["to"]]},
+          )
+      )
+      for fc in prompts
+  ]
+  await runner.run_async(
+      new_message=types.Content(role="user", parts=responses),
+      invocation_id=invocation_id,
+  )
+
+  assert executed_payments == [("alice", 10)]
