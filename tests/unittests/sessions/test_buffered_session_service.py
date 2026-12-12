@@ -3106,3 +3106,36 @@ async def test_logs_name_only_the_error_type(caplog: pytest.LogCaptureFixture):
 
   assert 'RuntimeError' in caplog.text
   assert 'secret user data' not in caplog.text
+
+
+
+@pytest.mark.asyncio
+async def test_append_event_ignores_equal_retry_in_live_session():
+  delegate = InMemorySessionService()
+  service = BufferedSessionService(delegate)
+  try:
+    session = await service.create_session(
+        app_name='app', user_id='u1', session_id='s1'
+    )
+    first = Event(
+        id='e1',
+        author='user',
+        timestamp=1.0,
+        actions=EventActions(state_delta={'status': 'pending'}),
+    )
+    second = Event(
+        id='e2',
+        author='user',
+        timestamp=2.0,
+        actions=EventActions(state_delta={'status': 'complete'}),
+    )
+    await service.append_event(session, first)
+    await service.append_event(session, second)
+    await service.append_event(session, first.model_copy(deep=True))
+    await service.flush()
+
+    assert [e.id for e in session.events] == ['e1', 'e2']
+    assert session.state['status'] == 'complete'
+    assert session.last_update_time == 2.0
+  finally:
+    await service.aclose()
