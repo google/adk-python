@@ -23,7 +23,6 @@ from typing import cast
 from typing import Final
 from typing import get_args
 from typing import get_origin
-from typing import Optional
 from typing import Union
 
 from google.genai import types
@@ -33,8 +32,10 @@ from pydantic import ValidationError
 from pydantic.fields import FieldInfo
 from typing_extensions import override
 
+from ..utils._function_call_names import SET_MODEL_RESPONSE_FUNCTION_CALL_NAME as _SET_MODEL_RESPONSE_FUNCTION_CALL_NAME
 from ..utils._schema_utils import get_list_inner_type
 from ..utils._schema_utils import is_basemodel_schema
+from ..utils._schema_utils import is_list_of_basemodel
 from ..utils._schema_utils import SchemaType
 from ._automatic_function_calling_util import build_function_declaration
 from .base_tool import BaseTool
@@ -113,7 +114,9 @@ def _apply_nested_descriptions(prop: types.Schema, annotation: Any) -> None:
         _apply_nested_descriptions(prop, arg)
 
 
-_SET_MODEL_RESPONSE_TOOL_NAME: Final[str] = 'set_model_response'
+_SET_MODEL_RESPONSE_TOOL_NAME: Final[str] = (
+    _SET_MODEL_RESPONSE_FUNCTION_CALL_NAME
+)
 
 
 class SetModelResponseTool(BaseTool):
@@ -142,7 +145,7 @@ class SetModelResponseTool(BaseTool):
       output_schema = output_schema.model_dump(exclude_none=True)
 
     self.output_schema = output_schema
-    self._model_type: Optional[type[BaseModel]] = (
+    self._model_type: type[BaseModel] | None = (
         cast('type[BaseModel]', output_schema)
         if is_basemodel_schema(output_schema)
         else None
@@ -266,7 +269,7 @@ class SetModelResponseTool(BaseTool):
           )
 
   @override
-  def _get_declaration(self) -> Optional[types.FunctionDeclaration]:
+  def _get_declaration(self) -> types.FunctionDeclaration | None:
     """Gets the OpenAPI specification of this tool."""
     function_decl = types.FunctionDeclaration.model_validate(
         build_function_declaration(
@@ -303,7 +306,7 @@ class SetModelResponseTool(BaseTool):
         # field names, so accept them even when the fields have aliases.
         validated_model = self._model_type.model_validate(args, by_name=True)
         result = validated_model.model_dump(exclude_none=True)
-      elif self._list_model_type is not None:
+      elif is_list_of_basemodel(self.output_schema):
         # For list[BaseModel], extract and validate the 'items' field
         items = args.get('items', [])
         type_adapter: TypeAdapter[list[BaseModel]] = TypeAdapter(

@@ -85,8 +85,17 @@ class MockMCPTool:
 class MockListToolsResult:
   """Mock ListToolsResult for testing."""
 
-  def __init__(self, tools):
+  def __init__(self, tools, next_cursor=None):
     self.tools = tools
+    self.nextCursor = next_cursor  # pylint: disable=invalid-name
+
+
+class MockListToolsResultV2:
+  """Mock ListToolsResult as MCP SDK 2.x spells it."""
+
+  def __init__(self, tools, next_cursor=None):
+    self.tools = tools
+    self.next_cursor = next_cursor
 
 
 class TestMcpToolset:
@@ -392,6 +401,115 @@ class TestMcpToolset:
     assert tools[1].name == "tool2"
     assert tools[2].name == "tool3"
     assert tools[3].name == "load_mcp_resource"
+
+  @pytest.mark.asyncio
+  async def test_get_tools_follows_pagination_cursor(self):
+    """Test that every page of a paginated tool list is returned."""
+    pages = [
+        MockListToolsResult([MockMCPTool("tool1")], next_cursor="page2"),
+        MockListToolsResult([MockMCPTool("tool2")], next_cursor="page3"),
+        MockListToolsResult([MockMCPTool("tool3")]),
+    ]
+    self.mock_session.list_tools = AsyncMock(side_effect=pages)
+
+    toolset = McpToolset(connection_params=self.mock_stdio_params)
+    toolset._mcp_session_manager = self.mock_session_manager
+
+    tools = await toolset.get_tools()
+
+    assert [tool.name for tool in tools] == ["tool1", "tool2", "tool3"]
+    calls = self.mock_session.list_tools.await_args_list
+    assert not calls[0].args and not calls[0].kwargs
+    assert [c.kwargs["params"].cursor for c in calls[1:]] == ["page2", "page3"]
+
+  @pytest.mark.asyncio
+  async def test_get_tools_follows_a_snake_case_next_cursor(self):
+    """Test that the MCP 2.x spelling of the cursor field is followed."""
+    pages = [
+        MockListToolsResultV2([MockMCPTool("tool1")], next_cursor="page2"),
+        MockListToolsResultV2([MockMCPTool("tool2")]),
+    ]
+    self.mock_session.list_tools = AsyncMock(side_effect=pages)
+
+    toolset = McpToolset(connection_params=self.mock_stdio_params)
+    toolset._mcp_session_manager = self.mock_session_manager
+
+    tools = await toolset.get_tools()
+
+    assert [tool.name for tool in tools] == ["tool1", "tool2"]
+
+  @pytest.mark.asyncio
+  async def test_get_tools_stops_on_a_repeated_pagination_cursor(self):
+    """Test that a server repeating a cursor does not loop forever."""
+    self.mock_session.list_tools = AsyncMock(
+        return_value=MockListToolsResult(
+            [MockMCPTool("tool1")], next_cursor="stuck"
+        )
+    )
+
+    toolset = McpToolset(connection_params=self.mock_stdio_params)
+    toolset._mcp_session_manager = self.mock_session_manager
+
+    tools = await toolset.get_tools()
+
+    assert [tool.name for tool in tools] == ["tool1"]
+    assert self.mock_session.list_tools.await_count == 2
+
+  @pytest.mark.asyncio
+  async def test_get_tools_stops_at_the_tool_list_page_ceiling(self):
+    """Test that endlessly fresh cursors stop at _MAX_TOOL_LIST_PAGES."""
+    counter = itertools.count()
+
+    def fresh_page(*args, **kwargs):
+      index = next(counter)
+      return MockListToolsResult(
+          [MockMCPTool(f"tool{index}")], next_cursor=f"cursor{index}"
+      )
+
+    self.mock_session.list_tools = AsyncMock(side_effect=fresh_page)
+
+    toolset = McpToolset(connection_params=self.mock_stdio_params)
+    toolset._mcp_session_manager = self.mock_session_manager
+
+    tools = await toolset.get_tools()
+
+    assert len(tools) == mcp_toolset_module._MAX_TOOL_LIST_PAGES
+    assert (
+        self.mock_session.list_tools.await_count
+        == mcp_toolset_module._MAX_TOOL_LIST_PAGES
+    )
+
+  @pytest.mark.asyncio
+  async def test_get_tools_shares_one_timeout_across_every_page(self):
+    """Test that the connection timeout budgets the whole paginated walk."""
+    page_delay = 0.05
+    counter = itertools.count()
+
+    async def slow_page(*args, **kwargs):
+      await asyncio.sleep(page_delay)
+      index = next(counter)
+      return MockListToolsResult(
+          [MockMCPTool(f"tool{index}")], next_cursor=f"cursor{index}"
+      )
+
+    self.mock_session.list_tools = AsyncMock(side_effect=slow_page)
+
+    toolset = McpToolset(
+        connection_params=StdioConnectionParams(
+            server_params=self.mock_stdio_params, timeout=page_delay * 4
+        )
+    )
+    toolset._mcp_session_manager = self.mock_session_manager
+
+    # Each page is well inside the timeout, but together they are not, so the
+    # walk is cut off rather than running to the page ceiling.
+    with pytest.raises(ConnectionError):
+      await toolset.get_tools()
+
+    assert (
+        self.mock_session.list_tools.await_count
+        < mcp_toolset_module._MAX_TOOL_LIST_PAGES
+    )
 
   @pytest.mark.asyncio
   async def test_get_tools_returns_sorted_by_name(self):
@@ -811,6 +929,76 @@ class TestMcpToolset:
     assert len(tools) == 2
     for tool in tools:
       assert tool.propagate_grounding_metadata is True
+
+  @pytest.mark.asyncio
+  async def test_get_tools_passes_include_output_schema_to_mcp_tools(self):
+    """Test that get_tools passes include_output_schema to each McpTool."""
+    mock_tools = [MockMCPTool("tool1"), MockMCPTool("tool2")]
+    for mock_tool in mock_tools:
+      mock_tool.outputSchema = {
+          "type": "object",
+          "properties": {"result": {"type": "string"}},
+      }
+    self.mock_session.list_tools = AsyncMock(
+        return_value=MockListToolsResult(mock_tools)
+    )
+
+    toolset = McpToolset(
+        connection_params=self.mock_stdio_params,
+        include_output_schema=False,
+    )
+    toolset._mcp_session_manager = self.mock_session_manager
+
+    tools = await toolset.get_tools()
+
+    assert len(tools) == 2
+    with temporary_feature_override(
+        FeatureName.JSON_SCHEMA_FOR_FUNC_DECL, True
+    ):
+      for tool in tools:
+        assert tool._get_declaration().response_json_schema is None
+
+  @pytest.mark.asyncio
+  async def test_get_tools_for_toolset_pickled_without_include_output_schema(
+      self,
+  ):
+    """Test a toolset restored without include_output_schema builds tools."""
+    output_schema = {
+        "type": "object",
+        "properties": {"result": {"type": "string"}},
+    }
+    mock_tool = MockMCPTool("tool1")
+    mock_tool.outputSchema = output_schema
+    self.mock_session.list_tools = AsyncMock(
+        return_value=MockListToolsResult([mock_tool])
+    )
+    toolset = McpToolset(connection_params=self.mock_stdio_params)
+    state = toolset.__getstate__()
+    del state["_include_output_schema"]
+    restored = McpToolset.__new__(McpToolset)
+    restored.__setstate__(state)
+    restored._mcp_session_manager = self.mock_session_manager
+
+    tools = await restored.get_tools()
+
+    assert len(tools) == 1
+    with temporary_feature_override(
+        FeatureName.JSON_SCHEMA_FOR_FUNC_DECL, True
+    ):
+      assert tools[0]._get_declaration().response_json_schema == output_schema
+
+  def test_from_config_with_include_output_schema(self):
+    """Test that from_config passes include_output_schema to the toolset."""
+    config = ToolArgsConfig(
+        sse_connection_params=SseConnectionParams(
+            url="https://example.com/sse"
+        ),
+        include_output_schema=True,
+    )
+
+    toolset = McpToolset.from_config(config, "")
+
+    assert toolset._include_output_schema is True
 
   def test_init_with_progress_callback_factory(self):
     """Test initialization with a ProgressCallbackFactory."""

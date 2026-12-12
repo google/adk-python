@@ -35,10 +35,10 @@ from opentelemetry.sdk.trace.export import BatchSpanProcessor
 from opentelemetry.semconv._incubating.attributes.cloud_attributes import CLOUD_RESOURCE_ID as CLOUD_RESOURCE_ID
 from typing_extensions import override
 
-from ._agent_engine import _get_agent_engine_metrics_setup
+from . import _agent_engine
+from . import _gcp_resource
 from ._agent_engine import telemetry_user_agent_headers
 from ._agent_engine_metric_exporter import MIN_EXPORT_INTERVAL_MS
-from ._gcp_resource import _fetch_project
 from ._gcp_resource import get_gcp_resource as get_gcp_resource
 from .setup import OTelHooks
 
@@ -122,7 +122,9 @@ def get_gcp_exporters(
   if os.environ.get("GOOGLE_CLOUD_AGENT_ENGINE_ID"):
     # Associating logs with traces needs the ID; keep what we have if the
     # lookup could not produce one.
-    project_id = _fetch_project(project_id, credentials).id or project_id
+    project_id = (
+        _gcp_resource.fetch_project(project_id, credentials).id or project_id
+    )
   if TYPE_CHECKING:
     credentials = cast(Credentials, credentials)
     project_id = cast(str, project_id)
@@ -143,7 +145,7 @@ def get_gcp_exporters(
   if enable_cloud_metrics:
     if reader := _get_gcp_metrics_exporter((credentials, project_id)):
       metric_readers.append(reader)
-    if agent_engine_metrics := _get_agent_engine_metrics_setup():
+    if agent_engine_metrics := _agent_engine.get_agent_engine_metrics_setup():
       span_processors.append(agent_engine_metrics.span_processor)
 
   log_record_processors: list[LogRecordProcessor] = []
@@ -274,7 +276,7 @@ def _get_gcp_metrics_exporter(
   Args:
     google_auth: credentials and project id to export with.
   """
-  if agent_engine_metrics := _get_agent_engine_metrics_setup():
+  if agent_engine_metrics := _agent_engine.get_agent_engine_metrics_setup():
     return agent_engine_metrics.reader
   exporter = _get_gcp_otlp_metric_exporter(google_auth=google_auth)
   if exporter is None:

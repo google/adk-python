@@ -25,16 +25,13 @@ from urllib.parse import ParseResult
 import requests
 from requests.adapters import HTTPAdapter
 
-from ._url_validator import _format_host
-from ._url_validator import _get_proxy_url
-from ._url_validator import _is_blocked_address
-from ._url_validator import _is_blocked_hostname
-from ._url_validator import _parse_ip_literal
-from ._url_validator import _parse_request_target
-from ._url_validator import _reject_blocked_proxied_hostname
-from ._url_validator import _RequestTarget
-from ._url_validator import _resolve_direct_addresses
-from ._url_validator import _ResolvedAddress
+from . import _url_validator
+
+# Temporary backward-compatibility aliases; remove once callers migrate.
+_is_blocked_address = _url_validator.is_blocked_address
+_is_blocked_hostname = _url_validator.is_blocked_hostname
+_parse_ip_literal = _url_validator.parse_ip_literal
+_parse_request_target = _url_validator.parse_request_target
 
 # Default timeout in seconds for HTTP requests. This bounds the connect phase
 # and the gap between two received chunks, but not the total transfer time.
@@ -150,7 +147,7 @@ def _read_successful_response(response: requests.Response) -> bytes:
 
 def _rewrite_url_host(parsed_url: ParseResult, hostname: str) -> str:
   explicit_port = parsed_url.port
-  formatted_hostname = _format_host(hostname)
+  formatted_hostname = _url_validator.format_host(hostname)
   if explicit_port is None:
     rewritten_netloc = formatted_hostname
   else:
@@ -161,8 +158,8 @@ def _rewrite_url_host(parsed_url: ParseResult, hostname: str) -> str:
 def _fetch_direct_content(
     *,
     url: str,
-    target: _RequestTarget,
-    resolved_addresses: tuple[_ResolvedAddress, ...],
+    target: _url_validator.RequestTarget,
+    resolved_addresses: tuple[_url_validator.ResolvedAddress, ...],
 ) -> bytes:
   """Fetches a url over a connection pinned to an already vetted address."""
   last_error: requests.RequestException | None = None
@@ -208,22 +205,24 @@ def _fetch_proxied_content(url: str) -> bytes:
 
 def _fetch_content(url: str) -> bytes:
   """Fetches a vetted url and returns its capped response body."""
-  target = _parse_request_target(url)
+  target = _url_validator.parse_request_target(url)
 
-  if _is_blocked_hostname(target.hostname):
+  if _url_validator.is_blocked_hostname(target.hostname):
     raise ValueError(f'Blocked host: {target.hostname}')
 
-  parsed_ip_literal = _parse_ip_literal(target.hostname)
-  if parsed_ip_literal is not None and _is_blocked_address(parsed_ip_literal):
+  parsed_ip_literal = _url_validator.parse_ip_literal(target.hostname)
+  if parsed_ip_literal is not None and _url_validator.is_blocked_address(
+      parsed_ip_literal
+  ):
     raise ValueError(f'Blocked host: {target.hostname}')
 
-  if _get_proxy_url(url):
+  if _url_validator.get_proxy_url(url):
     # A proxy resolves the hostname remotely, so the connection cannot be
     # pinned to a vetted address. Screen the name against the local resolver
-    # anyway; see `_reject_blocked_proxied_hostname` for why an unresolvable
-    # name is still forwarded.
+    # anyway; see `_url_validator.reject_blocked_proxied_hostname` for why an
+    # unresolvable name is still forwarded.
     if parsed_ip_literal is None:
-      _reject_blocked_proxied_hostname(target.hostname)
+      _url_validator.reject_blocked_proxied_hostname(target.hostname)
     return _fetch_proxied_content(url)
 
   if parsed_ip_literal is not None:
@@ -233,7 +232,7 @@ def _fetch_content(url: str) -> bytes:
         resolved_addresses=(parsed_ip_literal,),
     )
 
-  resolved_addresses = _resolve_direct_addresses(target.hostname)
+  resolved_addresses = _url_validator.resolve_direct_addresses(target.hostname)
   return _fetch_direct_content(
       url=url,
       target=target,

@@ -17,10 +17,12 @@ from __future__ import annotations
 import logging
 from typing import cast
 import uuid
+import warnings
 
 import kubernetes as k8s
 from kubernetes.watch import Watch
 from pydantic import field_validator
+from pydantic import model_validator
 from typing_extensions import Literal
 from typing_extensions import override
 from typing_extensions import TYPE_CHECKING
@@ -30,13 +32,31 @@ from .base_code_executor import BaseCodeExecutor
 from .code_execution_utils import CodeExecutionInput
 from .code_execution_utils import CodeExecutionResult
 
-try:
-  from k8s_agent_sandbox import SandboxClient
-except ImportError:
-  SandboxClient = None
-
 if TYPE_CHECKING:
-  from k8s_agent_sandbox import SandboxClient
+  from k8s_agent_sandbox.models import SandboxConnectionConfig
+  from k8s_agent_sandbox.models import SandboxGatewayConnectionConfig as _SandboxGatewayConnectionConfig
+  from k8s_agent_sandbox.sandbox import Sandbox
+  from k8s_agent_sandbox.sandbox_client import SandboxClient as _SandboxClient
+
+SandboxClient: type[_SandboxClient[Sandbox]] | None = None
+_SANDBOX_GATEWAY_CONNECTION_CONFIG: (
+    type[_SandboxGatewayConnectionConfig] | None
+) = None
+try:
+  from k8s_agent_sandbox import models as _sandbox_models
+  from k8s_agent_sandbox import sandbox_client as _sandbox_client_mod
+
+  _imported_sandbox_client: type[_SandboxClient[Sandbox]] = (
+      _sandbox_client_mod.SandboxClient
+  )
+  _imported_gateway_config: type[_SandboxGatewayConnectionConfig] = (
+      _sandbox_models.SandboxGatewayConnectionConfig
+  )
+except (ImportError, AttributeError):
+  pass
+else:
+  SandboxClient = _imported_sandbox_client
+  _SANDBOX_GATEWAY_CONNECTION_CONFIG = _imported_gateway_config
 
 # Expose these for tests to monkeypatch.
 client = k8s.client
@@ -48,6 +68,12 @@ logger = logging.getLogger("google_adk." + __name__)
 # Name of the Job container that runs the user's code, and so the one whose
 # termination status is the status of the execution.
 _CODE_CONTAINER_NAME = "code-runner"
+
+_MISSING_SANDBOX_DEPENDENCY_MSG = (
+    "k8s-agent-sandbox not found. To use Agent Sandbox, please install"
+    " google-adk with the extensions extra: pip install"
+    " google-adk[extensions]"
+)
 
 
 class GkeCodeExecutor(BaseCodeExecutor):
@@ -64,14 +90,14 @@ class GkeCodeExecutor(BaseCodeExecutor):
   kernel.
 
   Sandbox Mode:
-  Executes code using the Agent Sandbox Client. The Pod is created from a
-  sandbox template already installed in the cluster, so its runtime class and
-  security context come from that template rather than from this executor.
-  This mode requires additional infrastructure to be deployed in the cluster,
-  specifically:
+  Executes code using the Agent Sandbox Client (k8s-agent-sandbox >= 0.5). The
+  Pod is claimed from a SandboxWarmPool already installed in the cluster, so its
+  runtime class and security context come from that warm pool's template rather
+  than from this executor. This mode requires additional infrastructure to be
+  deployed in the cluster, specifically:
   - Agent-sandbox controller
-  - Sandbox templates (e.g., python-sandbox-template)
-  - Sandbox router and gateway
+  - Sandbox warm pool (e.g., python-sandbox-warmpool)
+  - Sandbox router and gateway (or in-cluster connectivity)
 
   Key Features:
   - In job mode, sandboxed execution using the gVisor runtime and a
@@ -113,9 +139,33 @@ class GkeCodeExecutor(BaseCodeExecutor):
   kubeconfig_path: str | None = None
   kubeconfig_context: str | None = None
 
-  # Sandbox constants
+  # Sandbox configuration
   sandbox_gateway_name: str | None = None
+  """Name of the Kubernetes Gateway used to reach the sandbox router.
+
+  When set, a ``SandboxGatewayConnectionConfig`` is constructed for
+  ``SandboxClient``. Mutually exclusive with ``sandbox_connection_config``.
+  """
   sandbox_template: str | None = "python-sandbox-template"
+  """Deprecated alias for ``sandbox_warmpool``.
+
+  Retained for backwards compatibility with earlier ADK releases; pass
+  ``sandbox_warmpool`` instead.
+  """
+  sandbox_warmpool: str | None = None
+  """Name of the ``SandboxWarmPool`` to claim sandboxes from in sandbox mode.
+
+  Falls back to ``sandbox_template`` when unset.
+  """
+  sandbox_connection_config: object | None = None
+  """Optional ``k8s_agent_sandbox`` connection configuration passed directly to
+  ``SandboxClient``.
+
+  Supports any ``SandboxConnectionConfig`` (for example,
+  ``SandboxDirectConnectionConfig``, ``SandboxInClusterConnectionConfig``,
+  ``SandboxGatewayConnectionConfig``, or ``SandboxLocalTunnelConnectionConfig``).
+  Mutually exclusive with ``sandbox_gateway_name``.
+  """
 
   _batch_v1: k8s.client.BatchV1Api
   _core_v1: k8s.client.CoreV1Api
@@ -133,6 +183,13 @@ class GkeCodeExecutor(BaseCodeExecutor):
     2. Automatically via in-cluster service account (when running in GKE).
     3. Automatically via the default local kubeconfig file (~/.kube/config).
     """
+    if "sandbox_template" in data:
+      warnings.warn(
+          "The `sandbox_template` field is deprecated; use `sandbox_warmpool`"
+          " instead.",
+          DeprecationWarning,
+          stacklevel=2,
+      )
     super().__init__(**data)
     self.kubeconfig_path = kubeconfig_path
     self.kubeconfig_context = kubeconfig_context
@@ -178,33 +235,84 @@ class GkeCodeExecutor(BaseCodeExecutor):
   @classmethod
   def _check_sandbox_dependency(cls, v: str) -> str:
     if v == "sandbox" and SandboxClient is None:
-      raise ImportError(
-          "k8s-agent-sandbox not found. To use Agent Sandbox, please install"
-          " google-adk with the extensions extra: pip install"
-          " google-adk[extensions]"
-      )
+      raise ImportError(_MISSING_SANDBOX_DEPENDENCY_MSG)
     return v
+
+  @model_validator(mode="after")
+  def _validate_sandbox_config(self) -> GkeCodeExecutor:
+    if self.executor_type == "sandbox":
+      if (
+          self.sandbox_connection_config is not None
+          and self.sandbox_gateway_name
+      ):
+        raise ValueError(
+            "Cannot set both `sandbox_connection_config` and"
+            " `sandbox_gateway_name`."
+        )
+      self._resolve_sandbox_warmpool()
+    return self
+
+  def _resolve_sandbox_warmpool(self) -> str:
+    """Returns the warm pool name to claim sandboxes from."""
+    warmpool = (
+        self.sandbox_warmpool
+        if self.sandbox_warmpool is not None
+        else self.sandbox_template
+    )
+    if not warmpool or not warmpool.strip():
+      raise ValueError(
+          "A non-empty `sandbox_warmpool` (or deprecated `sandbox_template`) is"
+          " required when `executor_type='sandbox'`."
+      )
+    return warmpool
+
+  def _build_sandbox_connection_config(
+      self,
+  ) -> SandboxConnectionConfig | None:
+    """Builds the connection configuration for ``SandboxClient``."""
+    if self.sandbox_connection_config is not None:
+      return cast("SandboxConnectionConfig", self.sandbox_connection_config)
+    if self.sandbox_gateway_name:
+      if _SANDBOX_GATEWAY_CONNECTION_CONFIG is None:
+        raise ImportError(_MISSING_SANDBOX_DEPENDENCY_MSG)
+      return _SANDBOX_GATEWAY_CONNECTION_CONFIG(
+          gateway_name=self.sandbox_gateway_name,
+          gateway_namespace=self.namespace,
+      )
+    return None
 
   def _execute_in_sandbox(self, code: str) -> CodeExecutionResult:
     """Executes code using Agent Sandbox Client."""
+    if SandboxClient is None:
+      raise ImportError(_MISSING_SANDBOX_DEPENDENCY_MSG)
+    warmpool = self._resolve_sandbox_warmpool()
+    connection_config = self._build_sandbox_connection_config()
+    sandbox_client: _SandboxClient[Sandbox] | None = None
+    sandbox: Sandbox | None = None
     try:
-      with SandboxClient(
-          template_name=self.sandbox_template,
-          gateway_name=self.sandbox_gateway_name,
+      sandbox_client = SandboxClient(connection_config=connection_config)
+      sandbox = sandbox_client.create_sandbox(
+          warmpool=warmpool,
           namespace=self.namespace,
-      ) as sandbox:
-        # Execute the code as a python script
-        sandbox.write("script.py", code)
-        result = sandbox.run("python3 script.py")
+          sandbox_ready_timeout=self.timeout_seconds,
+      )
+      if sandbox.files is None or sandbox.commands is None:
+        raise RuntimeError("Sandbox connection is not active.")
+      # Execute the code as a python script
+      sandbox.files.write("script.py", code, timeout=self.timeout_seconds)
+      result = sandbox.commands.run(
+          "python3 script.py", timeout=self.timeout_seconds
+      )
 
-        return CodeExecutionResult(
-            stdout=result.stdout,
-            stderr=result.stderr,
-            exit_code=result.exit_code,
-        )
+      return CodeExecutionResult(
+          stdout=result.stdout,
+          stderr=result.stderr,
+          exit_code=result.exit_code,
+      )
     except RuntimeError as e:
       logger.error(
-          "SandboxClient failed to initialize or find gateway", exc_info=True
+          "SandboxClient failed to initialize or execute in sandbox",
+          exc_info=True,
       )
       raise RuntimeError(f"Sandbox infrastructure error: {e}") from e
     except TimeoutError as e:
@@ -215,6 +323,19 @@ class GkeCodeExecutor(BaseCodeExecutor):
     except Exception as e:
       logger.error("Sandbox execution failed: %s", e, exc_info=True)
       raise
+    finally:
+      if sandbox_client is not None and sandbox is not None:
+        try:
+          sandbox_client.delete_sandbox(
+              sandbox.claim_name, namespace=self.namespace
+          )
+        except Exception:
+          logger.warning(
+              "Failed to delete sandbox claim '%s' in namespace '%s'.",
+              sandbox.claim_name,
+              self.namespace,
+              exc_info=True,
+          )
 
   def _execute_as_job(
       self, code: str, invocation_context: InvocationContext

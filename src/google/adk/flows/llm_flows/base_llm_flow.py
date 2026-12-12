@@ -18,7 +18,6 @@ from abc import ABC
 from collections.abc import Iterator
 import logging
 from typing import AsyncGenerator
-from typing import cast
 from typing import TYPE_CHECKING
 
 from google.adk.platform import time as platform_time
@@ -376,12 +375,9 @@ class BaseLlmFlow(ABC):
         )
     ) as agen:
       async for llm_response in agen:
-        if run_config.support_cfc:
-          # When support_cfc is True, _call_llm_async delegates to run_live,
-          # which already performs full live postprocessing (including tool
-          # execution). Yield the event directly to prevent duplicate tool
-          # execution in _postprocess_async.
-          yield cast(Event, llm_response)
+        if run_config.support_cfc and isinstance(llm_response, Event):
+          # run_live already ran live postprocessing and tool execution.
+          yield llm_response
           continue
 
         # Postprocess after calling the LLM.

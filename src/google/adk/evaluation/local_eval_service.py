@@ -16,11 +16,12 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Awaitable
+from collections.abc import Iterable
+from collections.abc import Sequence
 import inspect
 import logging
 from typing import AsyncGenerator
 from typing import Callable
-from typing import Optional
 import uuid
 
 from typing_extensions import override
@@ -34,7 +35,7 @@ from ..sessions.base_session_service import BaseSessionService
 from ..sessions.in_memory_session_service import InMemorySessionService
 from ..utils._client_labels_utils import client_label_context
 from ..utils._client_labels_utils import EVAL_CLIENT_LABEL
-from ..utils._sync_runner import _is_async_callable
+from ..utils._sync_runner import is_async_callable as _is_async_callable
 from ..workflow._base_node import BaseNode
 from ._eval_case_result_multi_run_aggregator import summarize_eval_case_results
 from .base_eval_service import BaseEvalService
@@ -119,44 +120,101 @@ def _without_pinned_session_id(
   )
 
 
-def _add_rubrics_to_invocation(
-    invocation: Invocation, rubrics_to_add: list[Rubric]
-) -> None:
-  """Adds rubrics to invocation, throwing ValueError on duplicate rubric_id."""
-  if not invocation.rubrics:
-    invocation.rubrics = []
-  existing_ids = {r.rubric_id for r in invocation.rubrics}
-  for rubric in rubrics_to_add:
-    if rubric.rubric_id in existing_ids:
+def _accepts_multi_run_case_summaries(
+    eval_set_results_manager: EvalSetResultsManager,
+) -> bool:
+  """Returns whether `save_eval_set_result` takes `multi_run_case_summaries`."""
+  try:
+    params = inspect.signature(
+        eval_set_results_manager.save_eval_set_result
+    ).parameters.values()
+  except (TypeError, ValueError):
+    return True
+  return any(
+      p.kind is inspect.Parameter.VAR_KEYWORD
+      or (
+          p.name == "multi_run_case_summaries"
+          and p.kind
+          in (
+              inspect.Parameter.POSITIONAL_OR_KEYWORD,
+              inspect.Parameter.KEYWORD_ONLY,
+          )
+      )
+      for p in params
+  )
+
+
+def _prepare_actual_invocations_with_rubrics(
+    eval_case: EvalCase,
+    *,
+    expected_invocations: Sequence[Invocation] | None,
+    actual_invocations: Sequence[Invocation],
+) -> list[Invocation]:
+  """Returns shallow-copied actual invocations with eval rubrics merged."""
+  case_rubrics = (
+      eval_case.rubrics
+      if hasattr(eval_case, "rubrics") and eval_case.rubrics
+      else ()
+  )
+  case_rubric_ids: set[str] = set()
+  for rubric in case_rubrics:
+    if rubric.rubric_id in case_rubric_ids:
       raise ValueError(
           f"Rubric with rubric_id '{rubric.rubric_id}' already exists."
       )
-    invocation.rubrics.append(rubric)
-    existing_ids.add(rubric.rubric_id)
+    case_rubric_ids.add(rubric.rubric_id)
 
+  invocation_pairs: Iterable[tuple[Invocation, Invocation | None]] = (
+      zip(actual_invocations, expected_invocations, strict=True)
+      if expected_invocations
+      else ((actual, None) for actual in actual_invocations)
+  )
 
-def _copy_eval_case_rubrics_to_actual_invocations(
-    eval_case: EvalCase, actual_invocations: list[Invocation]
-) -> None:
-  """Copies EvalCase level rubrics to all actual invocations."""
-  if hasattr(eval_case, "rubrics") and eval_case.rubrics:
-    for invocation in actual_invocations:
-      _add_rubrics_to_invocation(invocation, eval_case.rubrics)
-
-
-def _copy_invocation_rubrics_to_actual_invocations(
-    expected_invocations: Optional[list[Invocation]],
-    actual_invocations: list[Invocation],
-) -> None:
-  """Copies invocation level rubrics to corresponding actual invocations."""
-  if expected_invocations:
-    for actual_invocation, expected_invocation in zip(
-        actual_invocations, expected_invocations
-    ):
-      if expected_invocation.rubrics:
-        _add_rubrics_to_invocation(
-            actual_invocation, expected_invocation.rubrics
+  prepared: list[Invocation] = []
+  for actual, expected in invocation_pairs:
+    turn_rubrics = expected.rubrics if expected and expected.rubrics else ()
+    eval_rubrics: list[Rubric] = list(case_rubrics)
+    seen_eval_ids = set(case_rubric_ids)
+    for rubric in turn_rubrics:
+      if rubric.rubric_id in seen_eval_ids:
+        raise ValueError(
+            f"Rubric with rubric_id '{rubric.rubric_id}' already exists."
         )
+      seen_eval_ids.add(rubric.rubric_id)
+      eval_rubrics.append(rubric)
+
+    # Check `is None` (not `not actual.rubrics`): `None` takes `model_copy()`
+    # to preserve Pydantic `model_fields_set`, whereas an explicit `[]` must
+    # still build a fresh list so it never aliases the caller's list.
+    if actual.rubrics is None and not eval_rubrics:
+      prepared.append(actual.model_copy())
+      continue
+
+    existing_by_id: dict[str, Rubric] = {}
+    merged_rubrics: list[Rubric] = []
+    for rubric in actual.rubrics or ():
+      if rubric.rubric_id in existing_by_id:
+        raise ValueError(
+            f"Rubric with rubric_id '{rubric.rubric_id}' already exists."
+        )
+      existing_by_id[rubric.rubric_id] = rubric
+      merged_rubrics.append(rubric.model_copy(deep=True))
+
+    # Skip exact-match rubrics already on `actual.rubrics` so legacy saved or
+    # rebuilt inferences can be rescored idempotently; duplicate IDs within
+    # `case_rubrics`, `turn_rubrics`, or `actual.rubrics` still raise above.
+    for rubric in eval_rubrics:
+      existing = existing_by_id.get(rubric.rubric_id)
+      if existing is None:
+        merged_rubrics.append(rubric.model_copy(deep=True))
+      elif existing != rubric:
+        raise ValueError(
+            f"Rubric with rubric_id '{rubric.rubric_id}' already exists."
+        )
+
+    prepared.append(actual.model_copy(update={"rubrics": merged_rubrics}))
+
+  return prepared
 
 
 class LocalEvalService(BaseEvalService):
@@ -166,15 +224,15 @@ class LocalEvalService(BaseEvalService):
       self,
       root_agent: BaseNode,
       eval_sets_manager: EvalSetsManager,
-      metric_evaluator_registry: Optional[MetricEvaluatorRegistry] = None,
-      session_service: Optional[BaseSessionService] = None,
-      artifact_service: Optional[BaseArtifactService] = None,
-      eval_set_results_manager: Optional[EvalSetResultsManager] = None,
+      metric_evaluator_registry: MetricEvaluatorRegistry | None = None,
+      session_service: BaseSessionService | None = None,
+      artifact_service: BaseArtifactService | None = None,
+      eval_set_results_manager: EvalSetResultsManager | None = None,
       session_id_supplier: Callable[[], str] = _get_session_id,
-      user_simulator_provider: Optional[UserSimulatorProvider] = None,
-      memory_service: Optional[BaseMemoryService] = None,
+      user_simulator_provider: UserSimulatorProvider | None = None,
+      memory_service: BaseMemoryService | None = None,
       *,
-      app: Optional[App] = None,
+      app: App | None = None,
   ):
     """Initializes a LocalEvalService.
 
@@ -319,7 +377,9 @@ class LocalEvalService(BaseEvalService):
         app_name = results[0][0]
         cases = [r[1] for r in results]
         has_multiple_runs = len(cases) > len({c.eval_id for c in cases})
-        if multi_run_config is not None or has_multiple_runs:
+        if (
+            multi_run_config is not None or has_multiple_runs
+        ) and _accepts_multi_run_case_summaries(self._eval_set_results_manager):
           multi_run_case_summaries = summarize_eval_case_results(
               cases, multi_run_config=multi_run_config
           )
@@ -418,8 +478,14 @@ class LocalEvalService(BaseEvalService):
             f" {len(expected_invocations)} conversations in eval case."
         )
 
+    scoring_invocations = _prepare_actual_invocations_with_rubrics(
+        eval_case,
+        expected_invocations=expected_invocations,
+        actual_invocations=actual_invocations,
+    )
+
     # Pre-creating the EvalMetricResults entries for each invocation.
-    for idx, actual in enumerate(actual_invocations):
+    for idx, actual in enumerate(scoring_invocations):
       eval_metric_result_per_invocation.append(
           EvalMetricResultPerInvocation(
               actual_invocation=actual,
@@ -431,21 +497,15 @@ class LocalEvalService(BaseEvalService):
           )
       )
 
-    # 1. Copy EvalCase level rubrics to all actual invocations.
-    _copy_eval_case_rubrics_to_actual_invocations(eval_case, actual_invocations)
-
-    # 2. If expected invocations are present, copy invocation level
-    # rubrics to corresponding actual invocations.
-    _copy_invocation_rubrics_to_actual_invocations(
-        expected_invocations, actual_invocations
+    scoring_inference_result = inference_result.model_copy(
+        update={"inferences": scoring_invocations}
     )
-
     for eval_metric in evaluate_config.eval_metrics:
       # Perform evaluation of the metric.
       await self._evaluate_metric_for_eval_case(
           eval_metric,
           eval_case,
-          inference_result,
+          scoring_inference_result,
           eval_metric_result_per_invocation,
           overall_eval_metric_results,
       )
@@ -600,8 +660,8 @@ class LocalEvalService(BaseEvalService):
       self,
       eval_metric: EvalMetric,
       actual_invocations: list[Invocation],
-      expected_invocations: Optional[list[Invocation]],
-      conversation_scenario: Optional[ConversationScenario],
+      expected_invocations: list[Invocation] | None,
+      conversation_scenario: ConversationScenario | None,
   ) -> EvaluationResult:
     """Returns EvaluationResult obtained from evaluating a metric using an Evaluator."""
 

@@ -16,7 +16,7 @@ A classifier answers questions with a fixed set of possible answers: which team 
 
 - **Answers limited to the question.** The model's output is constrained to a JSON schema built from the questions, so it can only answer with the labels and levels you defined.
 - **Many questions in one call.** All questions in a `classify` call go to the model in one request, so checking a ticket's team, urgency, and need for escalation costs one model call.
-- **Any model with structured output.** `model` takes a model name, such as `"gemini-3.5-flash"`, or a `BaseLlm` instance, so any model that ADK can call works if it supports a JSON response schema.
+- **Any model with structured output.** `model` takes a model name, such as `"gemini-4-hydrogen"`, or a `BaseLlm` instance, so any model that ADK can call works if it supports a JSON response schema.
 
 `LlmClassifier` is part of `google.adk.labs.classifiers`, an experimental package. Its interface may change between releases, and it logs a warning that the `CLASSIFIER` feature is enabled when you use it.
 
@@ -27,7 +27,7 @@ This example asks one `Choice` question about a support ticket:
 ```python
 from google.adk.labs.classifiers import Choice, LlmClassifier
 
-classifier = LlmClassifier(model="gemini-3.5-flash")
+classifier = LlmClassifier(model="gemini-4-hydrogen")
 
 response = await classifier.classify(
     input="I was charged twice for my subscription this month.",
@@ -157,12 +157,12 @@ Classifiers are stateless: each call sees only its `input`. To classify a messag
 ## Limitations
 
 - **Stated probabilities.** The probabilities are values that the model writes in its answer, not token log-probabilities or measured frequencies. They are often overconfident. Check a threshold against an evaluation set before you rely on it.
-- **One model turn per call.** Each call is a full model request, so it is as slow and as costly as any other model call of the same size. A dedicated decision model, such as [`TypesafeClassifier`](../../../integrations/typesafe/typesafe_classifier/index.md), answers without generating text.
+- **One model turn per call.** Each call is a full model request, so it is as slow and as costly as any other model call of the same size. A dedicated decision model, such as [`GeminiDecisionsClassifier`](../gemini_decisions_classifier/index.md), [`OpenAIDecisionsClassifier`](../../../integrations/openai/openai_decisions_classifier/index.md), or [`TypesafeClassifier`](../../../integrations/typesafe/typesafe_classifier/index.md), answers without generating text.
 - **Prompt injection.** The system instruction tells the model not to follow instructions in the input, but a model can still be misled by input written to change its answer. Do not rely on a classifier as the only safeguard for an action that can do harm.
 - **Structured output required.** A model without JSON schema support fails or returns output that the classifier rejects with a `ValueError`.
 - **Experimental.** The `google.adk.labs.classifiers` interface may change between releases.
 
 ## Related samples
 
-- [classifier_node](../../../../../contributing/samples/workflows/classifier_node/agent.py) - Routes support tickets through two chained `ClassifierNode`s backed by `LlmClassifier`.
-- [classifier_tool_gate](../../../../../contributing/samples/hitl/classifier_tool_gate/agent.py) - Blocks a tool call, or asks the user to confirm it, when `LlmClassifier` judges it risky.
+- [classifier_node](../../../../../contributing/samples/workflows/classifier_node/agent.py) - Routes support tickets through two chained `ClassifierNode`s. Any `BaseClassifier`, including `LlmClassifier`, can replace the sample's classifier.
+- [classifier_tool_gate](../../../../../contributing/samples/hitl/classifier_tool_gate/agent.py) - Blocks a tool call, or asks the user to confirm it, when a classifier judges it risky.

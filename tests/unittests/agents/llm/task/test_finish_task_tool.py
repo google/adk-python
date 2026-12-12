@@ -21,6 +21,8 @@ from unittest import mock
 
 from google.adk.agents.llm.task._finish_task_tool import FINISH_TASK_TOOL_NAME
 from google.adk.agents.llm.task._finish_task_tool import FinishTaskTool
+from google.adk.agents.llm.task._finish_task_tool import get_output_wrapper_key
+from google.genai import types
 from pydantic import BaseModel
 import pytest
 
@@ -71,6 +73,22 @@ class TestFinishTaskTool:
     assert tool.output_schema is SampleOutputSchema
     assert 'Signal that this agent has completed' in tool.description
     assert 'output data' in tool.description
+
+  @pytest.mark.parametrize(
+      'output_schema',
+      [
+          {'type': 'object'},
+          types.Schema(type=types.Type.OBJECT),
+      ],
+      ids=['dict', 'genai_schema'],
+  )
+  def test_init_with_non_type_output_schema_raises_type_error(
+      self, output_schema
+  ):
+    """Non-type output schemas are rejected with a clear TypeError."""
+    agent = _make_task_agent(output_schema=output_schema)
+    with pytest.raises(TypeError, match='output_schema to be a Python type'):
+      FinishTaskTool(task_agent=agent)
 
   def test_get_declaration_without_output_schema(self):
     """Test function declaration generation without output schema."""
@@ -361,3 +379,28 @@ class TestFinishTaskToolAllSchemaTypes:
     assert 'SampleOutputSchema' in schema['$defs']
     # The nested result schema should not contain $defs
     assert '$defs' not in schema['properties']['result']
+
+
+class TestGetOutputWrapperKey:
+  """Tests for get_output_wrapper_key with dict and genai Schema inputs."""
+
+  @pytest.mark.parametrize(
+      'output_schema, expected_wrapper_key',
+      [
+          ({'type': 'object'}, None),
+          ({'type': 'OBJECT'}, None),
+          ({'type': 'string'}, 'result'),
+          (types.Schema(type=types.Type.OBJECT), None),
+          (types.Schema(type=types.Type.STRING), 'result'),
+      ],
+      ids=[
+          'dict_object',
+          'dict_OBJECT',
+          'dict_string',
+          'genai_schema_object',
+          'genai_schema_string',
+      ],
+  )
+  def test_non_type_schemas(self, output_schema, expected_wrapper_key):
+    """Dict and genai Schema inputs wrap only non-object schemas."""
+    assert get_output_wrapper_key(output_schema) == expected_wrapper_key

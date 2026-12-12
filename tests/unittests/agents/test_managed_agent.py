@@ -13,9 +13,11 @@
 # limitations under the License.
 
 import asyncio
+import logging
 import subprocess
 import sys
 from typing import Any
+from unittest import mock
 from unittest.mock import MagicMock
 
 from google.adk.agents._managed_agent import ManagedAgent
@@ -122,6 +124,52 @@ def test_lazy_client_dev_api_omits_location(monkeypatch):
   assert captured['enterprise'] is False
   assert 'location' not in captured
   assert captured['http_options'].headers == get_tracking_headers()
+
+
+@pytest.mark.parametrize('env_api_version', [None, ''])
+def test_lazy_client_dev_api_defaults_to_v1beta(monkeypatch, env_api_version):
+  """Developer API clients default to v1beta unless another version is set."""
+  monkeypatch.setenv('GOOGLE_GENAI_USE_ENTERPRISE', '0')
+  if env_api_version is None:
+    monkeypatch.delenv('GOOGLE_GENAI_API_VERSION', raising=False)
+  else:
+    monkeypatch.setenv('GOOGLE_GENAI_API_VERSION', env_api_version)
+
+  with mock.patch(
+      'google.genai.Client', autospec=True, return_value=_FakeClient()
+  ) as mock_client:
+    agent = ManagedAgent(name='mgr', agent_id='agents/a')
+    _ = agent.api_client
+
+  assert mock_client.call_args.kwargs['http_options'].api_version == 'v1beta'
+
+
+def test_lazy_client_dev_api_honors_explicit_api_version_env(monkeypatch):
+  """Explicit GOOGLE_GENAI_API_VERSION leaves api_version to the SDK."""
+  monkeypatch.setenv('GOOGLE_GENAI_USE_ENTERPRISE', '0')
+  monkeypatch.setenv('GOOGLE_GENAI_API_VERSION', 'v1alpha')
+
+  with mock.patch(
+      'google.genai.Client', autospec=True, return_value=_FakeClient()
+  ) as mock_client:
+    agent = ManagedAgent(name='mgr', agent_id='agents/a')
+    _ = agent.api_client
+
+  assert mock_client.call_args.kwargs['http_options'].api_version is None
+
+
+def test_lazy_client_enterprise_leaves_api_version_unset(monkeypatch):
+  """Enterprise ManagedAgent clients leave api_version to the SDK."""
+  monkeypatch.setenv('GOOGLE_GENAI_USE_ENTERPRISE', '1')
+  monkeypatch.delenv('GOOGLE_GENAI_API_VERSION', raising=False)
+
+  with mock.patch(
+      'google.genai.Client', autospec=True, return_value=_FakeClient()
+  ) as mock_client:
+    agent = ManagedAgent(name='mgr', agent_id='agents/a')
+    _ = agent.api_client
+
+  assert mock_client.call_args.kwargs['http_options'].api_version is None
 
 
 def test_injected_non_global_enterprise_client_raises():
@@ -1248,3 +1296,130 @@ def test_string_instruction_injects_session_state():
       client.aio.interactions.calls[0]['system_instruction']
       == 'Discuss volcanoes.'
   )
+
+
+@pytest.mark.parametrize(
+    ('vertexai', 'is_default', 'expected_api_version'),
+    [
+        (False, True, 'v1beta'),
+        (False, False, None),
+        (True, True, None),
+    ],
+)
+def test_caller_client_api_version_forwarding(
+    vertexai: bool,
+    is_default: bool,
+    expected_api_version: str | None,
+):
+  client = _RecordingClient([[]])
+  client.vertexai = vertexai
+  client.is_default_api_version = is_default
+  agent = ManagedAgent(
+      name='mgr',
+      agent_id='agents/a',
+      api_client=client,
+  )
+
+  asyncio.run(_drain(agent._run_async_impl(_user_ctx('hi'))))
+
+  assert client.aio.interactions.calls[0].get('api_version') == (
+      expected_api_version
+  )
+
+
+def test_run_async_omits_environment_config_secrets_from_info_logs(caplog):
+  """INFO logs record only the environment type for a validated config dict."""
+  client = _RecordingClient([[]])
+  env_config = {
+      'type': 'remote',
+      'sources': [{'type': 'inline', 'content': 'dummy-inline-secret'}],
+      'network': {
+          'allowlist': [{
+              'domain': 'api.example.com',
+              'transform': {'Authorization': 'Bearer dummy-egress-token'},
+          }]
+      },
+  }
+  agent = ManagedAgent(
+      name='mgr',
+      agent_id='agents/a',
+      environment=env_config,
+      api_client=client,
+  )
+
+  with caplog.at_level(logging.INFO, logger='google_adk'):
+    asyncio.run(_drain(agent._run_async_impl(_user_ctx('hi'))))
+
+  assert 'environment: remote' in caplog.text
+  assert 'dummy-inline-secret' not in caplog.text
+  assert 'dummy-egress-token' not in caplog.text
+  assert 'Authorization' not in caplog.text
+  assert client.aio.interactions.calls[0]['environment'] == env_config
+
+
+@pytest.mark.parametrize(
+    ('environment', 'prior_env_id', 'expected_summary', 'forbidden_values'),
+    [
+        (None, None, 'None', ()),
+        ('env_direct', None, 'env_direct', ()),
+        (
+            {'type': 'remote', 'env': {'API_KEY': 'dummy-env-secret'}},
+            None,
+            'remote',
+            ('API_KEY', 'dummy-env-secret'),
+        ),
+        (
+            {
+                'type': 'remote',
+                'environment_id': 'env_cfg_123',
+                'env': {'API_KEY': 'dummy-env-secret'},
+            },
+            None,
+            'env_cfg_123',
+            ('API_KEY', 'dummy-env-secret'),
+        ),
+        (
+            {'type': 'remote', 'env': {'API_KEY': 'dummy-env-secret'}},
+            'env_prev',
+            'env_prev',
+            ('API_KEY', 'dummy-env-secret'),
+        ),
+        (
+            {'env': {'API_KEY': 'dummy-env-secret'}},
+            None,
+            '<config>',
+            ('API_KEY', 'dummy-env-secret'),
+        ),
+    ],
+)
+def test_run_async_logs_environment_summary_without_config_fields(
+    caplog,
+    environment,
+    prior_env_id,
+    expected_summary,
+    forbidden_values,
+):
+  """INFO logs summarize environment configs without leaking fields."""
+  client = _RecordingClient([[]])
+  agent = ManagedAgent(name='mgr', agent_id='agents/a', api_client=client)
+  agent.environment = environment
+  prior_events = None
+  if prior_env_id is not None:
+    prior_events = [
+        Event(
+            author='mgr',
+            interaction_id='int_prev',
+            environment_id=prior_env_id,
+        )
+    ]
+  ctx = _user_ctx('hi', session_events=prior_events)
+
+  with caplog.at_level(logging.INFO, logger='google_adk'):
+    asyncio.run(_drain(agent._run_async_impl(ctx)))
+
+  assert f'environment: {expected_summary}' in caplog.text
+  for secret in forbidden_values:
+    assert secret not in caplog.text
+  expected_sent = prior_env_id or environment
+  if expected_sent is not None:
+    assert client.aio.interactions.calls[0]['environment'] == expected_sent

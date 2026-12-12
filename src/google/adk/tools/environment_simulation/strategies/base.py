@@ -15,8 +15,6 @@
 from __future__ import annotations
 
 from typing import Any
-from typing import Dict
-from typing import Optional
 
 from google.adk.tools.base_tool import BaseTool
 from google.adk.tools.environment_simulation.tool_connection_map import ToolConnectionMap
@@ -29,13 +27,13 @@ class MockStrategy:
   async def mock(
       self,
       tool: BaseTool,
-      args: Dict[str, Any],
+      args: dict[str, Any],
       tool_context: Any,
-      tool_connection_map: Optional[ToolConnectionMap],
-      state_store: Dict[str, Any],
-      environment_data: Optional[str] = None,
-      tracing: Optional[str] = None,
-  ) -> Dict[str, Any]:
+      tool_connection_map: ToolConnectionMap | None,
+      state_store: dict[str, Any],
+      environment_data: str | None = None,
+      tracing: str | None = None,
+  ) -> dict[str, Any]:
     """Generates a mock response for a tool call."""
     raise NotImplementedError()
 
@@ -45,7 +43,7 @@ class TracingMockStrategy(MockStrategy):
   def __init__(
       self,
       llm_name: str = "",
-      llm_config: Optional[genai_types.GenerateContentConfig] = None,
+      llm_config: genai_types.GenerateContentConfig | None = None,
   ):
     self._llm_name = llm_name
     self._llm_config = llm_config
@@ -53,11 +51,11 @@ class TracingMockStrategy(MockStrategy):
   async def mock(
       self,
       tool: BaseTool,
-      args: Dict[str, Any],
+      args: dict[str, Any],
       tool_context: Any,
-      tool_connection_map: Optional[ToolConnectionMap],
-      state_store: Dict[str, Any],
-      environment_data: Optional[str] = None,
-      tracing: Optional[str] = None,
-  ) -> Dict[str, Any]:
+      tool_connection_map: ToolConnectionMap | None,
+      state_store: dict[str, Any],
+      environment_data: str | None = None,
+      tracing: str | None = None,
+  ) -> dict[str, Any]:
     return {"status": "error", "error_message": "Not implemented"}

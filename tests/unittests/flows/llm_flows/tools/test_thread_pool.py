@@ -24,6 +24,7 @@ import concurrent.futures
 from google.adk.flows.llm_flows.tools import _thread_pool as _tool_thread_pool
 from google.adk.tools.base_tool import BaseTool
 from google.adk.tools.function_tool import FunctionTool
+from google.adk.utils._sync_runner import wrap_async
 
 
 def _run_with_own_loop(
@@ -48,7 +49,7 @@ def _run_with_own_loop(
 
   async def main() -> None:
     captured['loop'] = asyncio.get_running_loop()
-    captured['pool'] = _tool_thread_pool._get_tool_thread_pool()
+    captured['pool'] = _tool_thread_pool.get_tool_thread_pool()
     await coro_fn()
     if raise_after:
       raise RuntimeError('request failed')
@@ -82,13 +83,13 @@ def test_tool_thread_pool_is_released_when_its_loop_closes() -> None:
   assert isinstance(stranded_pool, concurrent.futures.ThreadPoolExecutor)
 
   assert stranded_loop.is_closed()
-  assert stranded_loop in _tool_thread_pool._TOOL_THREAD_POOLS
+  assert stranded_loop in _tool_thread_pool.TOOL_THREAD_POOLS
   assert not _is_shut_down(stranded_pool)
 
   # A later acquisition sweeps it.
   _run_with_own_loop(_noop, raise_after=False)
 
-  assert stranded_loop not in _tool_thread_pool._TOOL_THREAD_POOLS
+  assert stranded_loop not in _tool_thread_pool.TOOL_THREAD_POOLS
   assert _is_shut_down(stranded_pool)
 
 
@@ -96,11 +97,11 @@ def test_tool_thread_pool_is_reused_within_one_loop() -> None:
   """Sweeping must not disturb the pool of the loop that is still running."""
 
   async def main() -> None:
-    first = _tool_thread_pool._get_tool_thread_pool()
-    second = _tool_thread_pool._get_tool_thread_pool()
+    first = _tool_thread_pool.get_tool_thread_pool()
+    second = _tool_thread_pool.get_tool_thread_pool()
     assert first is second
     assert not _is_shut_down(first)
-    assert _tool_thread_pool._get_tool_thread_pool(max_workers=2) is not first
+    assert _tool_thread_pool.get_tool_thread_pool(max_workers=2) is not first
     assert not _is_shut_down(first)
 
   asyncio.run(main())
@@ -110,10 +111,10 @@ def test_functions_shim_shares_thread_pool_registry() -> None:
   """Compatibility re-exports on functions must reference the same pool registry."""
   from google.adk.flows.llm_flows import functions
 
-  assert functions._TOOL_THREAD_POOLS is _tool_thread_pool._TOOL_THREAD_POOLS
+  assert functions._TOOL_THREAD_POOLS is _tool_thread_pool.TOOL_THREAD_POOLS
   assert (
       functions._TOOL_THREAD_POOL_LOCK
-      is _tool_thread_pool._TOOL_THREAD_POOL_LOCK
+      is _tool_thread_pool.TOOL_THREAD_POOL_LOCK
   )
 
 
@@ -130,5 +131,28 @@ def test_is_sync_tool_distinguishes_sync_and_async_callables() -> None:
   assert _tool_thread_pool._is_sync_tool(FunctionTool(async_fn)) is False
   assert (
       _tool_thread_pool._is_sync_tool(BaseTool(name='base', description='desc'))
+      is False
+  )
+
+
+def test_is_sync_tool_sees_through_wrap_async() -> None:
+  """A wrap_async adapter over a sync callable still counts as synchronous.
+
+  Without this the caller takes the slow path, which runs the tool on a
+  throwaway event loop whose pool registry never hits the cache, so every call
+  allocates its own executor.
+  """
+
+  def sync_fn(x: int) -> int:
+    return x + 1
+
+  async def async_fn(x: int) -> int:
+    return x + 1
+
+  assert (
+      _tool_thread_pool._is_sync_tool(FunctionTool(wrap_async(sync_fn))) is True
+  )
+  assert (
+      _tool_thread_pool._is_sync_tool(FunctionTool(wrap_async(async_fn)))
       is False
   )

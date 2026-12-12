@@ -16,11 +16,15 @@ from __future__ import annotations
 
 from unittest import mock
 
+from google.adk import version
 from google.adk.events.event import Event
 from google.adk.events.event_actions import EventActions
 from google.adk.integrations.firestore.firestore_memory_service import FirestoreMemoryService
 from google.adk.sessions.session import Session
+from google.api_core.gapic_v1 import client_info as gapic_client_info
+from google.cloud import firestore
 from google.genai import types
+import google.protobuf
 import pytest
 
 
@@ -247,8 +251,20 @@ async def test_search_memory_partial_failures(mock_firestore_client, caplog):
   assert "Memory keyword search partial failure" in caplog.text
 
 
-def test_init_default_client():
-  with mock.patch("google.cloud.firestore.AsyncClient") as mock_client_class:
+def test_init_default_client(monkeypatch: pytest.MonkeyPatch):
+  """Default client includes ADK framework and Firestore memory user-agent."""
+  for name in (
+      "GOOGLE_CLOUD_AGENT_ENGINE_ID",
+      "K_SERVICE",
+      "CLOUD_RUN_JOB",
+      "KUBERNETES_SERVICE_HOST",
+      "FIRESTORE_EMULATOR_HOST",
+  ):
+    monkeypatch.delenv(name, raising=False)
+
+  with mock.patch(
+      "google.cloud.firestore.AsyncClient", autospec=True
+  ) as mock_client_class:
     mock_instance = mock.MagicMock()
     mock_client_class.return_value = mock_instance
 
@@ -256,6 +272,18 @@ def test_init_default_client():
 
     mock_client_class.assert_called_once()
     assert service.client == mock_instance
+    kwargs = mock_client_class.call_args.kwargs
+    assert set(kwargs) == {"client_info"}
+    client_info = kwargs["client_info"]
+    assert isinstance(client_info, gapic_client_info.ClientInfo)
+    assert client_info.user_agent == (
+        f"google-adk/{version.__version__} "
+        f"google-adk-firestore-memory/{version.__version__}"
+    )
+    assert client_info.client_library_version == firestore.__version__
+    assert client_info.gapic_version == firestore.__version__
+    assert client_info.protobuf_runtime_version == google.protobuf.__version__
+    assert client_info.to_user_agent().count("gl-python/") == 1
 
 
 @pytest.mark.asyncio

@@ -16,18 +16,35 @@ from __future__ import annotations
 
 from unittest.mock import Mock
 
+from fastapi.openapi.models import APIKey
+from fastapi.openapi.models import APIKeyIn
 from google.adk.agents.llm_agent import LlmAgent
 from google.adk.agents.remote_a2a_agent import RemoteA2aAgent
+from google.adk.auth.auth_credential import AuthCredential
+from google.adk.auth.auth_credential import AuthCredentialTypes
+from google.adk.auth.auth_tool import AuthConfig
 from google.adk.tools._node_tool import NodeTool
 from google.adk.tools.base_tool import BaseTool
 from google.adk.tools.function_tool import FunctionTool
 from google.adk.workflow._base_node import BaseNode
 from google.adk.workflow._base_node import START
+from google.adk.workflow._errors import WorkflowConfigurationError
 from google.adk.workflow._function_node import FunctionNode
 from google.adk.workflow._tool_node import _ToolNode
 from google.adk.workflow.utils._workflow_graph_utils import build_node
 from google.adk.workflow.utils._workflow_graph_utils import is_node_like
 import pytest
+
+
+def _make_auth_config(credential_key: str = "test_key") -> AuthConfig:
+  return AuthConfig(
+      auth_scheme=APIKey(**{"in": APIKeyIn.header, "name": "X-Api-Key"}),
+      raw_auth_credential=AuthCredential(
+          auth_type=AuthCredentialTypes.API_KEY,
+          api_key="placeholder",
+      ),
+      credential_key=credential_key,
+  )
 
 
 class TestIsNodeLike:
@@ -263,3 +280,236 @@ class TestBuildNode:
     assert built is not agent
     assert built.mode == "task"
     assert built.wait_for_output is True
+
+  def test_auth_config_applied_to_existing_function_node(self):
+    """build_node applies and replaces auth_config on FunctionNode copies."""
+    auth1 = _make_auth_config("key_1")
+    auth2 = _make_auth_config("key_2")
+    base = FunctionNode(func=lambda: "ok", name="fn")
+    resumable = FunctionNode(
+        func=lambda: "ok", name="resumable_fn", rerun_on_resume=True
+    )
+
+    from_resumable = build_node(resumable, auth_config=auth1)
+    assert isinstance(from_resumable, FunctionNode)
+    assert from_resumable is not resumable
+    assert from_resumable.auth_config is auth1
+    assert from_resumable.rerun_on_resume is True
+    assert resumable.auth_config is None
+
+    from_base = build_node(base, auth_config=auth1, rerun_on_resume=True)
+    assert isinstance(from_base, FunctionNode)
+    assert from_base.auth_config is auth1
+    assert from_base.rerun_on_resume is True
+    assert base.auth_config is None
+
+    with_confirm = build_node(
+        base, require_confirmation=True, auth_config=auth1
+    )
+    assert isinstance(with_confirm, FunctionNode)
+    assert with_confirm.auth_config is auth1
+    assert with_confirm.require_confirmation is True
+    assert with_confirm.rerun_on_resume is True
+
+    replaced = build_node(from_base, auth_config=auth2)
+    assert isinstance(replaced, FunctionNode)
+    assert replaced.auth_config is auth2
+    assert from_base.auth_config is auth1
+
+    assert build_node(from_base) is from_base
+
+  def test_auth_config_requires_rerun_on_resume_for_function_node(self):
+    """build_node rejects FunctionNode auth_config without rerun_on_resume=True."""
+    auth = _make_auth_config()
+    base = FunctionNode(func=lambda: "ok", name="fn")
+    resumable = FunctionNode(
+        func=lambda: "ok", name="resumable_fn", rerun_on_resume=True
+    )
+    authed = FunctionNode(
+        func=lambda: "ok",
+        name="authed_fn",
+        auth_config=auth,
+        rerun_on_resume=True,
+    )
+    confirm_and_authed = FunctionNode(
+        func=lambda: "ok",
+        name="both_fn",
+        auth_config=auth,
+        require_confirmation=True,
+        rerun_on_resume=True,
+    )
+    bypassed = authed.model_copy(update={"rerun_on_resume": False})
+
+    for call in (
+        lambda: build_node(base, auth_config=auth),
+        lambda: build_node(resumable, auth_config=auth, rerun_on_resume=False),
+        lambda: build_node(authed, rerun_on_resume=False),
+        lambda: build_node(
+            confirm_and_authed,
+            require_confirmation=False,
+            rerun_on_resume=False,
+        ),
+        lambda: build_node(bypassed),
+    ):
+      with pytest.raises(
+          WorkflowConfigurationError,
+          match="auth_config requires rerun_on_resume=True",
+      ):
+        call()
+
+    confirmed = FunctionNode(
+        func=lambda: "ok",
+        name="confirmed_fn",
+        require_confirmation=True,
+        rerun_on_resume=True,
+    )
+    bypassed_confirm = confirmed.model_copy(update={"rerun_on_resume": False})
+    with pytest.raises(
+        WorkflowConfigurationError,
+        match="require_confirmation requires rerun_on_resume=True",
+    ):
+      build_node(bypassed_confirm)
+    restored_confirm = build_node(bypassed_confirm, rerun_on_resume=True)
+    assert isinstance(restored_confirm, FunctionNode)
+    assert restored_confirm.rerun_on_resume is True
+
+  def test_auth_config_forwarded_when_unwrapping_node_tool(self):
+    """build_node forwards and validates auth_config when unwrapping NodeTool."""
+    auth = _make_auth_config()
+    base = FunctionNode(func=lambda: "ok", name="fn")
+    resumable = FunctionNode(
+        func=lambda: "ok", name="resumable_fn", rerun_on_resume=True
+    )
+    authed = FunctionNode(
+        func=lambda: "ok",
+        name="authed_fn",
+        auth_config=auth,
+        rerun_on_resume=True,
+    )
+
+    built_resumable = build_node(NodeTool(node=resumable), auth_config=auth)
+    assert isinstance(built_resumable, FunctionNode)
+    assert built_resumable.auth_config is auth
+
+    built_base = build_node(
+        NodeTool(node=base), auth_config=auth, rerun_on_resume=True
+    )
+    assert isinstance(built_base, FunctionNode)
+    assert built_base.auth_config is auth
+    assert built_base.rerun_on_resume is True
+
+    with pytest.raises(
+        WorkflowConfigurationError,
+        match="auth_config requires rerun_on_resume=True",
+    ):
+      build_node(NodeTool(node=base), auth_config=auth)
+
+    with pytest.raises(
+        WorkflowConfigurationError,
+        match="auth_config requires rerun_on_resume=True",
+    ):
+      build_node(NodeTool(node=authed), rerun_on_resume=False)
+
+    class DummyNode(BaseNode):
+
+      async def _run_impl(self, *, ctx, node_input):
+        yield node_input
+
+    with pytest.raises(
+        WorkflowConfigurationError,
+        match="auth_config is only supported on FunctionNode",
+    ):
+      build_node(
+          NodeTool(node=DummyNode(name="inner", input_schema=str)),
+          auth_config=auth,
+      )
+
+  def test_auth_config_rejected_for_non_function_node_and_base_tool(self):
+    """build_node raises when auth_config is passed for unsupported targets."""
+    auth = _make_auth_config()
+
+    class DummyNode(BaseNode):
+
+      async def _run_impl(self, *, ctx, node_input):
+        yield node_input
+
+    class DummyTool(BaseTool):
+
+      def execute(self, **kwargs):
+        return "done"
+
+    for target in (
+        DummyNode(name="dummy"),
+        LlmAgent(name="agent"),
+        START,
+        "START",
+        _ToolNode(tool=DummyTool(name="dummy", description="dummy")),
+    ):
+      with pytest.raises(
+          WorkflowConfigurationError,
+          match="auth_config is only supported on FunctionNode",
+      ):
+        build_node(target, auth_config=auth)
+
+    for target in (LlmAgent(name="agent"), START, "START"):
+      with pytest.raises(
+          WorkflowConfigurationError,
+          match="auth_config is only supported on FunctionNode",
+      ):
+        build_node(target, require_confirmation=False, auth_config=auth)
+
+    for confirmation in (True, lambda: True):
+      with pytest.raises(
+          WorkflowConfigurationError,
+          match="require_confirmation is only supported on FunctionNode",
+      ):
+        build_node("START", require_confirmation=confirmation)
+    assert build_node("START", require_confirmation=False) == START
+
+    for tool in (
+        DummyTool(name="dummy", description="dummy"),
+        FunctionTool(func=lambda x: x),
+    ):
+      with pytest.raises(
+          WorkflowConfigurationError,
+          match="auth_config is only supported for FunctionNode or callable",
+      ):
+        build_node(tool, auth_config=auth)
+
+  def test_tool_node_requires_rerun_on_resume(self):
+    """build_node rejects rerun_on_resume=False on _ToolNode and BaseTool."""
+
+    def sample_tool(x: int) -> int:
+      return x
+
+    func_tool = FunctionTool(func=sample_tool)
+    tool_node = _ToolNode(tool=func_tool)
+    tool_node_with_schema = tool_node.model_copy(update={"input_schema": str})
+    bypassed = tool_node.model_copy(update={"rerun_on_resume": False})
+
+    for call in (
+        lambda: build_node(tool_node, rerun_on_resume=False),
+        lambda: build_node(bypassed),
+        lambda: build_node(
+            NodeTool(node=tool_node_with_schema), rerun_on_resume=False
+        ),
+        lambda: build_node(func_tool, rerun_on_resume=False),
+    ):
+      with pytest.raises(
+          WorkflowConfigurationError,
+          match="Tool nodes require rerun_on_resume=True",
+      ):
+        call()
+
+    renamed = build_node(tool_node, name="renamed_tool")
+    assert isinstance(renamed, _ToolNode)
+    assert renamed.name == "renamed_tool"
+    assert renamed.rerun_on_resume is True
+
+    restored = build_node(bypassed, rerun_on_resume=True)
+    assert isinstance(restored, _ToolNode)
+    assert restored.rerun_on_resume is True
+
+    wrapped = build_node(func_tool, rerun_on_resume=True)
+    assert isinstance(wrapped, _ToolNode)
+    assert wrapped.rerun_on_resume is True
