@@ -14,6 +14,7 @@
 
 """Tests for HITL flows with different agent structures."""
 
+import asyncio
 import copy
 from unittest import mock
 
@@ -1270,3 +1271,69 @@ class TestHITLConfirmationReplay:
         agent.name,
         "completed after auth",
     )
+
+  @pytest.mark.asyncio
+  async def test_abort_sealed_confirmation_is_ignored_on_late_approval(self):
+    """Late approval for an abort-sealed confirmation must not run the tool."""
+    from google.adk.runners import Runner
+    from google.adk.sessions import InMemorySessionService
+
+    tool_calls = []
+
+    def _transfer(amount: int) -> dict[str, int]:
+      tool_calls.append(amount)
+      return {"sent": amount}
+
+    tool = FunctionTool(func=_transfer, require_confirmation=True)
+    mock_model = testing_utils.MockModel(
+        responses=[
+            _create_llm_response_from_tools([tool]),
+            _create_llm_response_from_text("ok"),
+        ]
+    )
+    agent = LlmAgent(name="root_agent", model=mock_model, tools=[tool])
+    session_service = InMemorySessionService()
+    runner = Runner(
+        app_name="test_app",
+        agent=agent,
+        session_service=session_service,
+    )
+    await session_service.create_session(
+        app_name="test_app", user_id="test_user", session_id="test_session"
+    )
+
+    stop = asyncio.Event()
+    confirmation_fc_id = None
+    async for event in runner.run_async(
+        user_id="test_user",
+        session_id="test_session",
+        new_message=testing_utils.UserContent("pay"),
+        abort_signal=stop,
+    ):
+      for fc in event.get_function_calls():
+        if fc.name == REQUEST_CONFIRMATION_FUNCTION_CALL_NAME:
+          confirmation_fc_id = fc.id
+          stop.set()
+
+    assert confirmation_fc_id is not None
+
+    late_approval = testing_utils.UserContent(
+        Part(
+            function_response=FunctionResponse(
+                id=confirmation_fc_id,
+                name=REQUEST_CONFIRMATION_FUNCTION_CALL_NAME,
+                response={"confirmed": True},
+            )
+        )
+    )
+    resumed_events = [
+        event
+        async for event in runner.run_async(
+            user_id="test_user",
+            session_id="test_session",
+            new_message=late_approval,
+        )
+    ]
+
+    assert not tool_calls
+    assert not resumed_events
