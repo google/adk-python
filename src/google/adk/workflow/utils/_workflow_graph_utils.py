@@ -17,6 +17,8 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+import importlib.util
+import sys
 from typing import Any
 from typing import cast
 from typing import Literal
@@ -31,6 +33,36 @@ from .._function_node import FunctionNode
 from .._graph import NodeLike
 from .._retry_config import RetryConfig
 from .._tool_node import _ToolNode
+
+# Resolved relative to __package__ so _is_remote_a2a_agent can look up
+# RemoteA2aAgent in sys.modules without importing the optional a2a extra.
+_REMOTE_A2A_AGENT_MODULE_NAMES: tuple[str, ...] = tuple(
+    importlib.util.resolve_name(module_name, __package__)
+    for module_name in (
+        '...a2a.agent._remote_a2a_agent',
+        '...agents.remote_a2a_agent',
+    )
+)
+
+
+def _is_remote_a2a_agent(node: BaseNode) -> bool:
+  """Returns whether ``node`` is a ``RemoteA2aAgent`` without importing a2a.
+
+  A node can only be an instance of a class whose module is already imported,
+  so looking ``RemoteA2aAgent`` up in ``sys.modules`` avoids importing the
+  optional ``a2a`` extra (and repeatedly recompiling it when absent).
+
+  Args:
+    node: The workflow node to inspect.
+
+  Returns:
+    True if ``node`` is an instance of ``RemoteA2aAgent``.
+  """
+  for module_name in _REMOTE_A2A_AGENT_MODULE_NAMES:
+    agent_type = getattr(sys.modules.get(module_name), 'RemoteA2aAgent', None)
+    if isinstance(agent_type, type) and isinstance(node, agent_type):
+      return True
+  return False
 
 
 def is_node_like(item: Any) -> bool:
@@ -100,15 +132,6 @@ def build_node(
   # workflow_graph_utils -> agents.llm_agent -> ... -> workflow_graph_utils
   from ...agents.llm_agent import LlmAgent
 
-  # Optional dependency: RemoteA2aAgent is only available if a2a is installed.
-  _remote_a2a_agent_type: Any = None
-  try:
-    from ...agents.remote_a2a_agent import RemoteA2aAgent  # pylint: disable=g-import-not-at-top
-
-    _remote_a2a_agent_type = RemoteA2aAgent
-  except ImportError:
-    pass
-
   if isinstance(node_like, BaseNode):
     kwargs: dict[str, Any] = {}
     if name is not None:
@@ -169,12 +192,10 @@ def build_node(
               ' after confirmation or credentials are provided.'
           )
 
-    is_remote_a2a_task = False
-    if _remote_a2a_agent_type is not None:
-      is_remote_a2a_task = (
-          isinstance(node_like, _remote_a2a_agent_type)
-          and node_like.mode == AgentMode.TASK
-      )
+    is_remote_a2a_task = (
+        _is_remote_a2a_agent(node_like)
+        and getattr(node_like, 'mode', None) == AgentMode.TASK
+    )
     if is_remote_a2a_task and getattr(node_like, 'parent_agent', None) is None:
       raise WorkflowConfigurationError(
           'RemoteA2aAgent in task mode is not supported as a standalone '

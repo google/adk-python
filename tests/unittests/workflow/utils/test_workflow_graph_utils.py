@@ -14,6 +14,7 @@
 
 from __future__ import annotations
 
+import sys
 from unittest.mock import Mock
 
 from fastapi.openapi.models import APIKey
@@ -513,3 +514,156 @@ class TestBuildNode:
     wrapped = build_node(func_tool, rerun_on_resume=True)
     assert isinstance(wrapped, _ToolNode)
     assert wrapped.rerun_on_resume is True
+
+  @pytest.mark.parametrize(
+      "kind",
+      ["callable", "function_node", "llm_agent", "base_node"],
+  )
+  def test_build_node_does_not_import_a2a_when_absent(
+      self,
+      monkeypatch: pytest.MonkeyPatch,
+      kind: str,
+  ):
+    """build_node does not import a2a modules for non-A2A nodes."""
+
+    def sample_func() -> dict[str, bool]:
+      return {"ran": True}
+
+    class DummyNode(BaseNode):
+
+      async def _run_impl(self, *, ctx, node_input):
+        yield node_input
+
+    if kind == "callable":
+      node_like = sample_func
+    elif kind == "function_node":
+      node_like = FunctionNode(func=sample_func)
+    elif kind == "llm_agent":
+      node_like = LlmAgent(name="agent", instruction="test")
+    else:
+      node_like = DummyNode(name="dummy")
+
+    a2a_modules = (
+        "google.adk.agents.remote_a2a_agent",
+        "google.adk.a2a.agent._remote_a2a_agent",
+    )
+    probed: list[str] = []
+
+    class _RecordsA2aImports:
+
+      def find_spec(self, fullname, path=None, target=None):
+        del path, target
+        if (
+            fullname in a2a_modules
+            or fullname == "a2a"
+            or fullname.startswith("a2a.")
+        ):
+          probed.append(fullname)
+          raise ModuleNotFoundError(fullname)
+        return None
+
+    for module_name in a2a_modules:
+      monkeypatch.delitem(sys.modules, module_name, raising=False)
+    monkeypatch.setattr(
+        sys, "meta_path", [_RecordsA2aImports(), *sys.meta_path]
+    )
+
+    for _ in range(3):
+      built = build_node(node_like)
+
+    assert isinstance(built, BaseNode)
+    assert not probed
+
+  def test_build_node_detects_remote_a2a_agent_without_compat_module(
+      self,
+      monkeypatch: pytest.MonkeyPatch,
+  ):
+    """build_node detects task-mode RemoteA2aAgent via its defining module."""
+
+    class DummyRemoteAgent(RemoteA2aAgent):
+
+      def __init__(self, mode="task"):
+        super().__init__(name="dummy", agent_card="dummy_card", mode=mode)
+        self.parent_agent = None
+
+    compat_module = "google.adk.agents.remote_a2a_agent"
+    probed: list[str] = []
+
+    class _RecordsCompatImport:
+
+      def find_spec(self, fullname, path=None, target=None):
+        del path, target
+        if fullname == compat_module:
+          probed.append(fullname)
+          raise ModuleNotFoundError(fullname)
+        return None
+
+    monkeypatch.delitem(sys.modules, compat_module, raising=False)
+    monkeypatch.setattr(
+        sys, "meta_path", [_RecordsCompatImport(), *sys.meta_path]
+    )
+    agent = DummyRemoteAgent(mode="task")
+
+    with pytest.raises(
+        WorkflowConfigurationError,
+        match=(
+            "RemoteA2aAgent in task mode is not supported as a standalone"
+            " workflow node. It is only supported in tool-delegation mode."
+        ),
+    ):
+      build_node(agent)
+
+    assert not probed
+
+  def test_build_node_detects_remote_a2a_agent_loaded_after_earlier_calls(
+      self,
+      monkeypatch: pytest.MonkeyPatch,
+  ):
+    """build_node detects RemoteA2aAgent once its module is loaded later."""
+
+    class DummyRemoteAgent(RemoteA2aAgent):
+
+      def __init__(self, mode="task"):
+        super().__init__(name="dummy", agent_card="dummy_card", mode=mode)
+        self.parent_agent = None
+
+    def sample_func() -> dict[str, bool]:
+      return {"ran": True}
+
+    a2a_modules = (
+        "google.adk.agents.remote_a2a_agent",
+        "google.adk.a2a.agent._remote_a2a_agent",
+    )
+
+    class _BlockA2aImports:
+
+      def find_spec(self, fullname, path=None, target=None):
+        del path, target
+        if (
+            fullname in a2a_modules
+            or fullname == "a2a"
+            or fullname.startswith("a2a.")
+        ):
+          raise ModuleNotFoundError(fullname)
+        return None
+
+    # Earlier calls while a2a is absent must not cache a negative result.
+    with monkeypatch.context() as m:
+      for module_name in a2a_modules:
+        m.delitem(sys.modules, module_name, raising=False)
+      m.setattr(sys, "meta_path", [_BlockA2aImports(), *sys.meta_path])
+      built_fn = build_node(FunctionNode(func=sample_func))
+
+    assert isinstance(built_fn, FunctionNode)
+
+    # Once RemoteA2aAgent's module is present in sys.modules, task-mode
+    # validation applies immediately without clearing any cache.
+    agent = DummyRemoteAgent(mode="task")
+    with pytest.raises(
+        WorkflowConfigurationError,
+        match=(
+            "RemoteA2aAgent in task mode is not supported as a standalone"
+            " workflow node. It is only supported in tool-delegation mode."
+        ),
+    ):
+      build_node(agent)
