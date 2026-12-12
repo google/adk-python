@@ -1130,7 +1130,7 @@ class OpenAIResponsesLlm(BaseLlm):
   that accepts one, pass ``extra_request_args={'extra_body': {'stop': [...]}}``.
   """
 
-  model: str = 'gpt-5'
+  model: str = 'gpt-6.2-sol'
   api_key: str | Callable[[], str] | Callable[[], Awaitable[str]] | None = (
       Field(default=None, exclude=True, repr=False)
   )
