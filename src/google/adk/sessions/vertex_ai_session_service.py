@@ -714,7 +714,11 @@ def _from_api_event(api_event_obj: agentplatform.types.SessionEvent) -> Event:
     # id is only a fallback for stored payloads that lack one.
     if not event_dict.get('id'):
       event_dict['id'] = api_event_obj.name.split('/')[-1]
-    if timestamp_obj:
+    # Likewise keep the exact timestamp the event was created with. The API
+    # timestamp keeps whole microseconds only, and compaction compares event
+    # timestamps with exact range ends. The API timestamp is only a fallback
+    # for stored payloads that lack one.
+    if event_dict.get('timestamp') is None and timestamp_obj:
       event_dict['timestamp'] = timestamp_obj.timestamp()
     return Event.model_validate(event_dict)
 
