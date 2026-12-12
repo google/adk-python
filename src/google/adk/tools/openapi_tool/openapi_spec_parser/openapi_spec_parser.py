@@ -15,6 +15,8 @@
 from __future__ import annotations
 
 import copy
+import logging
+import re
 from typing import Any
 from typing import cast
 
@@ -42,6 +44,46 @@ _VALID_SCHEMA_TYPES: frozenset[str] = frozenset({
 })
 
 _SCHEMA_CONTAINER_KEYS: frozenset[str] = frozenset({"schema", "schemas"})
+
+logger = logging.getLogger("google_adk." + __name__)
+
+
+def _server_url(server: Dict[str, Any]) -> str:
+  """Returns a Server Object's URL with each variable set to its default.
+
+  A server URL such as ``https://{region}.example.com`` is a template, and
+  OpenAPI requires the default value to be used when no other is supplied.
+  A placeholder that has no variable, or whose variable is not an object with
+  a non-null ``default``, is left as is and a warning is logged, since requests to
+  that URL will fail.
+  """
+  url = server.get("url", "")
+  variables = server.get("variables")
+  if not isinstance(variables, dict):
+    variables = {}
+
+  def _default(match: re.Match[str]) -> str:
+    name = match.group(1)
+    variable = variables.get(name)
+    default = variable.get("default") if isinstance(variable, dict) else None
+    if default is not None:
+      return str(default)
+    if variable is None:
+      reason = "no server variable defines it"
+    elif not isinstance(variable, dict):
+      reason = "its server variable is not an object"
+    else:
+      reason = "its server variable has no default"
+    logger.warning(
+        "Cannot fill placeholder {%s} in server URL %r: %s. Requests will be"
+        " sent to the URL with the placeholder unfilled.",
+        name,
+        url,
+        reason,
+    )
+    return match.group(0)
+
+  return re.sub(r"\{([^{}]+)\}", _default, url)
 
 
 class OperationEndpoint(BaseModel):
@@ -175,10 +217,12 @@ class OpenApiSpecParser:
     """Collects operations from an OpenAPI spec."""
     operations = []
 
-    # Taking first server url, or default to empty string if not present
+    # Use the first server's URL, with its server variables replaced by their
+    # defaults, or an empty string if no server is defined. Path-level and
+    # operation-level `servers` overrides are not supported yet.
     base_url = ""
     if openapi_spec.get("servers"):
-      base_url = openapi_spec["servers"][0].get("url", "")
+      base_url = _server_url(openapi_spec["servers"][0])
 
     # Get global security scheme (if any).
     global_scheme_name = _required_scheme_name(openapi_spec.get("security"))
