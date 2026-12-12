@@ -140,7 +140,7 @@ class PlanReActPlanner(BasePlanner):
       if reasoning_text.endswith(FINAL_ANSWER_TAG):
         reasoning_text = reasoning_text[: -len(FINAL_ANSWER_TAG)]
       reasoning_text = self._strip_planning_tags(reasoning_text)
-      if reasoning_text:
+      if reasoning_text.strip():
         reasoning_part = types.Part(text=reasoning_text)
         self._mark_as_thought(reasoning_part)
         preserved_parts.append(reasoning_part)

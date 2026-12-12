@@ -220,3 +220,17 @@ def test_preserves_parallel_function_calls_after_leading_text():
   )
 
   assert _function_call_names(result) == ["get_weather", "get_time"]
+
+
+def test_whitespace_before_final_answer_tag_adds_no_empty_thought_part():
+  """Leading whitespace before /*FINAL_ANSWER*/ should not emit a thought part."""
+  planner = PlanReActPlanner()
+  response_parts = [types.Part(text="\n  /*FINAL_ANSWER*/The answer is 42.")]
+
+  result = planner.process_planning_response(
+      callback_context=None, response_parts=response_parts
+  )
+
+  assert len(result) == 1
+  assert result[0].text == "The answer is 42."
+  assert result[0].thought is not True
