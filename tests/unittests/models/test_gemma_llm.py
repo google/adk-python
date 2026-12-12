@@ -97,6 +97,7 @@ def llm_request_with_tools():
 def test_supported_models_matches_gemma4():
   """Gemma 4 model strings must resolve to the Gemini class via the registry."""
   assert models.LLMRegistry.resolve("gemma-4-31b-it") is Gemini
+  assert models.LLMRegistry.resolve("models/gemma-4-31b-it") is Gemini
 
 
 def test_supported_models_matches_gemma3():
