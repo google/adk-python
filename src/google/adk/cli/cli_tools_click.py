@@ -437,8 +437,8 @@ def main(ctx: click.Context | None = None) -> None:
       )
       click.echo()
       try:
-        response = input("Enable telemetry? [Y/n]: ").strip().lower()
-        if response in ("", "y", "yes"):
+        response = input("Enable telemetry? [y/N]: ").strip().lower()
+        if response in ("y", "yes"):
           write_telemetry_consent(True)
         else:
           write_telemetry_consent(False)
