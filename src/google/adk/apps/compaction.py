@@ -562,6 +562,48 @@ def _events_to_compact_for_token_threshold(
   return events_to_compact
 
 
+def _without_tool_sub_branch_events(
+    events_to_compact: list[Event],
+    *,
+    events: list[Event],
+    current_branch: str | None,
+    agent_name: str,
+) -> list[Event]:
+  """Drops the events that prompt building never shows the agent.
+
+  A tool that runs a node on its own branch (generator FunctionTool, NodeTool,
+  single-turn sub-agent) publishes its intermediate events on the sub-branch
+  `<tool>@<function_call_id>`, and the agent only gets the tool's
+  FunctionResponse. A summary of those events would carry them into every later
+  prompt, so they are left out of it, by the same check the contents processor
+  applies. The compacted range is chosen before this, so the open call checks
+  still see every event.
+
+  Args:
+    events_to_compact: The events chosen for the summary.
+    events: The live events of the scope, for their function call ids.
+    current_branch: The branch of the agent the summary is for; None for the
+      root.
+    agent_name: The agent the summary is for, empty when there is none.
+
+  Returns:
+    The events to summarize.
+  """
+  # Deferred: the context package imports this module via apps.compaction.
+  from ..flows.llm_flows.context._contents import is_tool_sub_branch_event
+
+  tool_call_ids: set[str] = set()
+  for event in events:
+    tool_call_ids |= _event_function_call_ids(event)
+  return [
+      event
+      for event in events_to_compact
+      if not is_tool_sub_branch_event(
+          current_branch, event, agent_name, tool_call_ids
+      )
+  ]
+
+
 def _event_function_call_ids(event: Event) -> set[str]:
   """Returns function call ids found in an event."""
   function_call_ids: set[str] = set()
@@ -784,6 +826,12 @@ async def _run_compaction_for_token_threshold_config(
       events=events,
       event_retention_size=config.event_retention_size,
   )
+  events_to_compact = _without_tool_sub_branch_events(
+      events_to_compact,
+      events=events,
+      current_branch=current_branch,
+      agent_name=agent_name,
+  )
   if not events_to_compact:
     return False
 
@@ -979,6 +1027,9 @@ async def _run_compaction_for_sliding_window_config(
       events_to_compact = _longest_self_contained_prefix(
           events_to_compact, all_events=events
       )
+  events_to_compact = _without_tool_sub_branch_events(
+      events_to_compact, events=events, current_branch=None, agent_name=''
+  )
 
   if not events_to_compact:
     return
