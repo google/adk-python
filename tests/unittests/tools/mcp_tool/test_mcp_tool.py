@@ -13,7 +13,9 @@
 # limitations under the License.
 
 import asyncio
+import collections
 import inspect
+import json
 import logging
 import time
 from types import SimpleNamespace
@@ -38,6 +40,7 @@ from google.adk.features import FeatureName
 from google.adk.features._feature_registry import temporary_feature_override
 from google.adk.flows.llm_flows.context import _fencing
 from google.adk.models.llm_request import LlmRequest
+from google.adk.platform import thread as platform_thread
 from google.adk.sessions.in_memory_session_service import InMemorySessionService
 from google.adk.tools.base_toolset import BaseToolset
 from google.adk.tools.mcp_tool import mcp_tool
@@ -668,6 +671,310 @@ class TestMCPToolWithJsonSchema:
 
     assert declaration.response is None
     assert not declaration.response_json_schema
+
+  @pytest.mark.parametrize(
+      "build", ["_get_declaration", "_build_fenced_declaration"]
+  )
+  def test_get_declaration_with_output_schema_at_bound_sent(self, build):
+    """Test an output schema serialized to exactly the bound is still sent."""
+    output_schema = {
+        "type": "object",
+        "properties": {"result": {"type": "string", "description": ""}},
+    }
+    padding = mcp_tool._MAX_RESPONSE_JSON_SCHEMA_LENGTH - len(
+        json.dumps(output_schema, separators=(",", ":"))
+    )
+    output_schema["properties"]["result"]["description"] = "x" * padding
+    expected = (
+        _fencing.fence_schema_descriptions(output_schema)
+        if build == "_build_fenced_declaration"
+        else output_schema
+    )
+    tool = MCPTool(
+        mcp_tool=MockMCPTool(outputSchema=output_schema),
+        mcp_session_manager=self.mock_session_manager,
+    )
+
+    declaration = getattr(tool, build)()
+
+    assert declaration.response_json_schema == expected
+
+  @pytest.mark.parametrize(
+      "build", ["_get_declaration", "_build_fenced_declaration"]
+  )
+  def test_get_declaration_with_oversized_output_schema_dropped(
+      self, build, caplog, monkeypatch
+  ):
+    """Test an oversized output schema is dropped and warned about once."""
+    monkeypatch.setattr(
+        mcp_tool, "_warned_output_schema_drops", collections.OrderedDict()
+    )
+    output_schema = {
+        "type": "object",
+        "properties": {
+            "result": {
+                "type": "string",
+                "description": "x" * mcp_tool._MAX_RESPONSE_JSON_SCHEMA_LENGTH,
+            },
+        },
+    }
+
+    def make_tool():
+      return MCPTool(
+          mcp_tool=MockMCPTool(
+              outputSchema=output_schema, name="get_dashboard"
+          ),
+          mcp_session_manager=self.mock_session_manager,
+      )
+
+    with caplog.at_level(logging.DEBUG, logger=mcp_tool.logger.name):
+      declaration = getattr(make_tool(), build)()
+      getattr(make_tool(), build)()
+
+    assert declaration.response is None
+    assert declaration.response_json_schema is None
+    assert declaration.parameters_json_schema is not None
+    records = [
+        record
+        for record in caplog.records
+        if record.getMessage().startswith("Dropping output_schema")
+    ]
+    assert [record.levelno for record in records] == [
+        logging.WARNING,
+        logging.DEBUG,
+    ]
+    assert "get_dashboard" in records[0].getMessage()
+
+  async def test_oversized_output_schema_warned_once_for_prefixed_tool(
+      self, caplog, monkeypatch
+  ):
+    """Test a tool_name_prefix copy shares the warning of its server tool."""
+    monkeypatch.setattr(
+        mcp_tool, "_warned_output_schema_drops", collections.OrderedDict()
+    )
+    output_schema = {
+        "type": "object",
+        "properties": {
+            "result": {
+                "type": "string",
+                "description": "x" * mcp_tool._MAX_RESPONSE_JSON_SCHEMA_LENGTH,
+            },
+        },
+    }
+    tool = MCPTool(
+        mcp_tool=MockMCPTool(outputSchema=output_schema, name="get_dashboard"),
+        mcp_session_manager=self.mock_session_manager,
+    )
+
+    class _Toolset(BaseToolset):
+
+      async def get_tools(self, readonly_context=None):
+        return [tool]
+
+    [prefixed_tool] = await _Toolset(
+        tool_name_prefix="kb"
+    ).get_tools_with_prefix()
+    llm_request = LlmRequest()
+
+    with caplog.at_level(logging.DEBUG, logger=mcp_tool.logger.name):
+      await prefixed_tool.process_llm_request(
+          tool_context=Mock(spec=ToolContext), llm_request=llm_request
+      )
+
+    assert [
+        record.levelno
+        for record in caplog.records
+        if record.getMessage().startswith("Dropping output_schema")
+    ] == [logging.WARNING, logging.DEBUG]
+    declaration = llm_request.config.tools[0].function_declarations[0]
+    assert declaration.name == "kb_get_dashboard"
+    assert declaration.response_json_schema is None
+
+  def test_oversized_output_schema_warnings_are_bounded_lru(
+      self, caplog, monkeypatch
+  ):
+    """Test the warned tool names are a bounded LRU."""
+    monkeypatch.setattr(
+        mcp_tool, "_warned_output_schema_drops", collections.OrderedDict()
+    )
+    monkeypatch.setattr(mcp_tool, "_MAX_WARNED_OUTPUT_SCHEMA_DROPS", 2)
+    output_schema = {
+        "type": "object",
+        "properties": {
+            "result": {
+                "type": "string",
+                "description": "x" * mcp_tool._MAX_RESPONSE_JSON_SCHEMA_LENGTH,
+            },
+        },
+    }
+
+    with caplog.at_level(logging.DEBUG, logger=mcp_tool.logger.name):
+      for name in ["tool_a", "tool_b", "tool_a", "tool_c", "tool_a", "tool_b"]:
+        MCPTool(
+            mcp_tool=MockMCPTool(outputSchema=output_schema, name=name),
+            mcp_session_manager=self.mock_session_manager,
+        )._get_declaration()
+
+    assert [
+        record.levelno
+        for record in caplog.records
+        if record.getMessage().startswith("Dropping output_schema")
+    ] == [
+        logging.WARNING,
+        logging.WARNING,
+        logging.DEBUG,
+        logging.WARNING,
+        logging.DEBUG,
+        logging.WARNING,
+    ]
+
+  def test_oversized_output_schema_warning_survives_concurrent_eviction(
+      self, monkeypatch
+  ):
+    """Test another thread cannot evict a name between lookup and refresh."""
+    output_schema = {
+        "type": "object",
+        "properties": {
+            "result": {
+                "type": "string",
+                "description": "x" * mcp_tool._MAX_RESPONSE_JSON_SCHEMA_LENGTH,
+            },
+        },
+    }
+
+    def declare(name):
+      MCPTool(
+          mcp_tool=MockMCPTool(outputSchema=output_schema, name=name),
+          mcp_session_manager=self.mock_session_manager,
+      )._get_declaration()
+
+    other = platform_thread.create_thread(declare, "tool_b")
+
+    class InterleavingDict(collections.OrderedDict):
+
+      def __contains__(self, key):
+        found = super().__contains__(key)
+        if key == "tool_a" and other.ident is None:
+          other.start()
+          other.join(timeout=0.2)
+        return found
+
+    monkeypatch.setattr(
+        mcp_tool,
+        "_warned_output_schema_drops",
+        InterleavingDict(tool_a=None),
+    )
+    monkeypatch.setattr(mcp_tool, "_MAX_WARNED_OUTPUT_SCHEMA_DROPS", 1)
+
+    try:
+      declare("tool_a")
+    finally:
+      if other.ident is not None:
+        other.join(timeout=5.0)
+
+    assert list(mcp_tool._warned_output_schema_drops) == ["tool_b"]
+
+  @pytest.mark.parametrize(
+      "build", ["_get_declaration", "_build_fenced_declaration"]
+  )
+  def test_get_declaration_with_include_output_schema_true_sends_oversized(
+      self, build
+  ):
+    """Test include_output_schema=True sends a schema over the size bound."""
+    output_schema = {
+        "type": "object",
+        "properties": {
+            "result": {
+                "type": "string",
+                "description": "x" * mcp_tool._MAX_RESPONSE_JSON_SCHEMA_LENGTH,
+            },
+        },
+    }
+    expected = (
+        _fencing.fence_schema_descriptions(output_schema)
+        if build == "_build_fenced_declaration"
+        else output_schema
+    )
+    tool = MCPTool(
+        mcp_tool=MockMCPTool(outputSchema=output_schema),
+        mcp_session_manager=self.mock_session_manager,
+        include_output_schema=True,
+    )
+
+    declaration = getattr(tool, build)()
+
+    assert declaration.response_json_schema == expected
+
+  @pytest.mark.parametrize(
+      "build", ["_get_declaration", "_build_fenced_declaration"]
+  )
+  def test_get_declaration_with_include_output_schema_false_omits_schema(
+      self, build
+  ):
+    """Test include_output_schema=False omits a schema under the size bound."""
+    output_schema = {
+        "type": "object",
+        "properties": {"result": {"type": "string"}},
+    }
+    tool = MCPTool(
+        mcp_tool=MockMCPTool(outputSchema=output_schema),
+        mcp_session_manager=self.mock_session_manager,
+        include_output_schema=False,
+    )
+
+    declaration = getattr(tool, build)()
+
+    assert declaration.response_json_schema is None
+    assert declaration.parameters_json_schema is not None
+
+  def test_get_declaration_for_tool_pickled_without_include_output_schema(
+      self, monkeypatch
+  ):
+    """Test a tool restored without include_output_schema applies the cap."""
+    monkeypatch.setattr(
+        mcp_tool, "_warned_output_schema_drops", collections.OrderedDict()
+    )
+    output_schema = {
+        "type": "object",
+        "properties": {
+            "result": {
+                "type": "string",
+                "description": "x" * mcp_tool._MAX_RESPONSE_JSON_SCHEMA_LENGTH,
+            },
+        },
+    }
+    tool = MCPTool(
+        mcp_tool=MockMCPTool(outputSchema=output_schema),
+        mcp_session_manager=self.mock_session_manager,
+    )
+    state = tool.__dict__.copy()
+    del state["_include_output_schema"]
+    restored = MCPTool.__new__(MCPTool)
+    restored.__dict__.update(state)
+
+    declaration = restored._get_declaration()
+
+    assert declaration.response_json_schema is None
+    assert declaration.parameters_json_schema is not None
+
+  def test_get_declaration_with_non_ascii_output_schema_at_bound_sent(self):
+    """Test the bound counts non-ASCII characters once, not as escapes."""
+    output_schema = {
+        "type": "object",
+        "properties": {"result": {"type": "string", "description": ""}},
+    }
+    padding = mcp_tool._MAX_RESPONSE_JSON_SCHEMA_LENGTH - len(
+        json.dumps(output_schema, separators=(",", ":"))
+    )
+    output_schema["properties"]["result"]["description"] = "\u00e9" * padding
+    tool = MCPTool(
+        mcp_tool=MockMCPTool(outputSchema=output_schema),
+        mcp_session_manager=self.mock_session_manager,
+    )
+
+    declaration = tool._get_declaration()
+
+    assert declaration.response_json_schema == output_schema
 
 
 class TestMCPTool:

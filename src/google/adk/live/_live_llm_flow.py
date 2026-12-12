@@ -43,12 +43,12 @@ from ..utils._agent_mode import AgentMode
 from ..utils.context_utils import Aclosing
 from ..utils.variant_utils import GoogleLLMVariant
 from ._context_updater import ContextUpdater
-from ._flow_utils import _ReconnectMode as _ReconnectMode
-from ._flow_utils import _ReconnectSentinel as _ReconnectSentinel
 from ._flow_utils import DEFAULT_MAX_RECONNECT_ATTEMPTS
 from ._flow_utils import DEFAULT_TASK_COMPLETION_DELAY
 from ._flow_utils import DEFAULT_TRANSFER_AGENT_DELAY
 from ._flow_utils import handle_control_event_flush as handle_control_event_flush
+from ._flow_utils import ReconnectMode
+from ._flow_utils import ReconnectSentinel
 from ._flow_utils import require_live_request_queue as require_live_request_queue
 from ._flow_utils import run_config_for_new_live_session
 from ._flow_utils import stop_background_tool_tasks as stop_background_tool_tasks
@@ -293,7 +293,7 @@ async def receive_from_model(
           logger.info(f'Received go away signal: {llm_response.go_away}')
           # The server signals that it will close the connection soon.
           # We yield a sentinel event to request reconnection internally.
-          yield _ReconnectSentinel()
+          yield ReconnectSentinel()
           return
         if llm_response.turn_complete or llm_response.interrupted:
           turn_output_transcription = ''
@@ -334,7 +334,7 @@ async def receive_from_model(
               )
               blocked_output_event.turn_complete = True
               yield blocked_output_event
-              yield _ReconnectSentinel(mode=_ReconnectMode.RESTART)
+              yield ReconnectSentinel(mode=ReconnectMode.RESTART)
               return
 
         async with Aclosing(
@@ -386,7 +386,7 @@ async def receive_from_model(
               llm_request,
           ):
             yield blocked_event
-            yield _ReconnectSentinel(mode=_ReconnectMode.RESTART)
+            yield ReconnectSentinel(mode=ReconnectMode.RESTART)
             return
 
     if not received_any:
@@ -777,7 +777,7 @@ async def run_live_flow(
                 )
             ) as agen:
               async for event in agen:
-                if isinstance(event, _ReconnectSentinel):
+                if isinstance(event, ReconnectSentinel):
                   should_reconnect = True
                   reconnect_mode = event.mode
                   break
@@ -874,10 +874,10 @@ async def run_live_flow(
           finally:
             await _cancel_and_drain_send_task(send_task)
         if should_reconnect:
-          if reconnect_mode == _ReconnectMode.RESUME:
+          if reconnect_mode == ReconnectMode.RESUME:
             continue
 
-          if reconnect_mode == _ReconnectMode.RESTART:
+          if reconnect_mode == ReconnectMode.RESTART:
             logger.info('Restarting live session.')
             await stop_background_tool_tasks(invocation_context)
             while not function_response_queue.empty():

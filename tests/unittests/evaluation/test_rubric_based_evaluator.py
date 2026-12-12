@@ -167,21 +167,6 @@ class TestDefaultAutoRaterResponseParser:
     parsed = DefaultAutoRaterResponseParser().parse(response)
     assert parsed == []
 
-  def test_parse_auto_rater_response_with_case_insensitive_verdict(self):
-    """Tests _parse_auto_rater_response is case-insensitive for verdicts."""
-    response = """
-      Property: Is the response good?
-      Rationale: It was good.
-      Verdict: Yes
-      Property: Is the response bad?
-      Rationale: It was bad.
-      Verdict: NO
-      """
-    parsed = DefaultAutoRaterResponseParser().parse(response)
-    assert len(parsed) == 2
-    assert parsed[0].score == 1.0
-    assert parsed[1].score == 0.0
-
   def test_parse_auto_rater_response_with_id(self):
     """Tests the parser captures a rubric id echoed by the auto-rater."""
     response = """
@@ -257,6 +242,58 @@ class TestDefaultAutoRaterResponseParser:
     assert len(parsed) == 1
     assert parsed[0].rubric_id is None
     assert parsed[0].property_text == "Is the response good?"
+
+  @pytest.mark.parametrize(
+      ("verdict", "expected_score"),
+      [
+          ("yes", 1.0),
+          ("no", 0.0),
+          ("Yes", 1.0),
+          ("NO", 0.0),
+          ("**no**", 0.0),
+          ("**Yes**", 1.0),
+          ("`yes`", 1.0),
+          ("_no_", 0.0),
+          ('"yes"', 1.0),
+          ("'no'", 0.0),
+          ("yes.", 1.0),
+          ("[yes]", 1.0),
+          ("[[no]]", 0.0),
+          ("(yes)", 1.0),
+          ("\u201cyes\u201d", 1.0),
+          ("\u2018no\u2019", 0.0),
+          ("- no", 0.0),
+          ("\u2013 yes", 1.0),
+          ("\u2022 yes", 1.0),
+          ("# No", 0.0),
+          ("> yes", 1.0),
+          ("no - the agent did not say yes", 0.0),
+          ("yes, but it did not say no", 1.0),
+          ("[yes|no]", None),
+          ("[[yes|no]]", None),
+          ("yes|no", None),
+          ("yes/no", None),
+          ("[yes/no]", None),
+          ("not applicable", None),
+          ("unknown", None),
+          ("none", None),
+          ("nobody", None),
+          ("yesterday", None),
+          ("maybe yes", None),
+      ],
+  )
+  def test_parse_auto_rater_response_verdict_uses_first_token(
+      self, verdict, expected_score
+  ):
+    """The verdict is decided by its first token, not by a substring match."""
+    response = f"""
+      Property: Is the response good?
+      Rationale: Some rationale.
+      Verdict: {verdict}
+      """
+    parsed = DefaultAutoRaterResponseParser().parse(response)
+    assert len(parsed) == 1
+    assert parsed[0].score == expected_score
 
 
 class TestMajorityVotePerInvocationResultsAggregator:

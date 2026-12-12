@@ -22,9 +22,9 @@ from fastapi.openapi.models import OAuth2
 from fastapi.openapi.models import OAuthFlowAuthorizationCode
 from fastapi.openapi.models import OAuthFlows
 from google.adk.auth import auth_handler as auth_handler_module
-from google.adk.auth._auth_resume import _oauth_credential_key
-from google.adk.auth._auth_resume import _oauth_state_key
 from google.adk.auth._auth_resume import find_requested_auth_configs
+from google.adk.auth._auth_resume import oauth_credential_key
+from google.adk.auth._auth_resume import oauth_state_key
 from google.adk.auth._auth_resume import store_auth_response
 from google.adk.auth.auth_credential import AuthCredential
 from google.adk.auth.auth_credential import AuthCredentialTypes
@@ -422,7 +422,7 @@ class TestStoreAuthResponse:
     requested.raw_auth_credential.oauth2.code_verifier = None
     requested.raw_auth_credential.oauth2.code_challenge_method = None
     state = _empty_state()
-    state[_oauth_credential_key("int-1")] = AuthCredential(
+    state[oauth_credential_key("int-1")] = AuthCredential(
         auth_type=AuthCredentialTypes.OAUTH2,
         oauth2=OAuth2Auth(
             code_verifier="cached-pkce-verifier",
@@ -445,7 +445,7 @@ class TestStoreAuthResponse:
     )
 
     assert stored is not None
-    assert state[_oauth_credential_key("int-1")] is None
+    assert state[oauth_credential_key("int-1")] is None
     assert len(self.exchanged_credentials) == 1
     exchanged_oauth2 = self.exchanged_credentials[0].oauth2
     assert exchanged_oauth2.code_verifier == "cached-pkce-verifier"
@@ -456,7 +456,7 @@ class TestStoreAuthResponse:
     """Rejects OAuth2 responses whose state does not match session state."""
     requested = _oauth_auth_config(credential_key="oauth_cred")
     state = _empty_state()
-    state[_oauth_state_key("int-1")] = "expected-session-state"
+    state[oauth_state_key("int-1")] = "expected-session-state"
 
     response = AuthCredential(
         auth_type=AuthCredentialTypes.OAUTH2,
@@ -484,7 +484,7 @@ class TestStoreAuthResponse:
     """Rejects OAuth2 responses missing state when session state expects one."""
     requested = _oauth_auth_config(credential_key="oauth_cred")
     state = _empty_state()
-    state[_oauth_state_key("int-1")] = "expected-session-state"
+    state[oauth_state_key("int-1")] = "expected-session-state"
 
     response = AuthCredential(
         auth_type=AuthCredentialTypes.OAUTH2,
@@ -663,7 +663,7 @@ class TestStoreAuthResponse:
         state_token="static-config-state",
     )
     state = _empty_state()
-    state[_oauth_state_key("int-1")] = "stale-session-state"
+    state[oauth_state_key("int-1")] = "stale-session-state"
     response = AuthCredential(
         auth_type=AuthCredentialTypes.OAUTH2,
         oauth2=OAuth2Auth(auth_code="code-123", state="event-issued-state"),
@@ -680,7 +680,7 @@ class TestStoreAuthResponse:
     )
 
     assert stored is not None
-    assert state[_oauth_state_key("int-1")] is None
+    assert state[oauth_state_key("int-1")] is None
     assert state["temp:oauth_cred"].oauth2.state == "event-issued-state"
 
   @pytest.mark.asyncio
@@ -688,7 +688,7 @@ class TestStoreAuthResponse:
     """Keeps recorded OAuth state intact when a response fails check."""
     requested = _oauth_auth_config(credential_key="oauth_cred")
     state = _empty_state()
-    state[_oauth_state_key("int-1")] = "expected-session-state"
+    state[oauth_state_key("int-1")] = "expected-session-state"
     response = AuthCredential(
         auth_type=AuthCredentialTypes.OAUTH2,
         oauth2=OAuth2Auth(auth_code="code-123", state="wrong-state"),
@@ -704,7 +704,7 @@ class TestStoreAuthResponse:
     )
 
     assert stored is None
-    assert state[_oauth_state_key("int-1")] == "expected-session-state"
+    assert state[oauth_state_key("int-1")] == "expected-session-state"
 
   @pytest.mark.asyncio
   @pytest.mark.parametrize("invalid_state", ["", 123, ["bad"]])
@@ -714,7 +714,7 @@ class TestStoreAuthResponse:
     """Returns None when recorded OAuth state in session state is invalid."""
     requested = _oauth_auth_config(credential_key="oauth_cred")
     state = _empty_state()
-    state[_oauth_state_key("int-1")] = invalid_state
+    state[oauth_state_key("int-1")] = invalid_state
     response = AuthCredential(
         auth_type=AuthCredentialTypes.OAUTH2,
         oauth2=OAuth2Auth(auth_code="code-123", state="any-state"),
@@ -758,7 +758,7 @@ class TestStoreAuthResponse:
     assert not self.exchanged_schemes
 
     surrogate_expected_state = _empty_state()
-    surrogate_expected_state[_oauth_state_key("int-2")] = "bad-\ud800"
+    surrogate_expected_state[oauth_state_key("int-2")] = "bad-\ud800"
     valid_payload = {
         "auth_type": "oauth2",
         "oauth2": {"auth_code": "code-123", "state": "expected-state"},

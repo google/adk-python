@@ -602,10 +602,16 @@ class SessionWriteBuffer:
     self.max_write_delay = max_write_delay
     self.max_batch_events = max_batch_events
     self._max_unreported_failures = max_unreported_failures
-    self._loop: asyncio.AbstractEventLoop | None = None
+    # Held weakly, so an idle buffer does not keep a closed loop alive. Writes
+    # in flight reference the loop through their futures and tasks.
+    self._loop: weakref.ref[asyncio.AbstractEventLoop] | None = None
     self._is_closed = False
-    # Set once the first `aclose` has ended.
-    self._closed: asyncio.Event | None = None
+    # The event of the `aclose` in flight, for later calls to wait on. Held
+    # weakly: the close keeps it alive, and once another call waited on it, it
+    # references its loop.
+    self._closed: weakref.ref[asyncio.Event] | None = None
+    # Whether the first `aclose` has ended.
+    self._close_done = False
     # The error, not an Exception, that stopped every writer.
     self._stopped_by: BaseException | None = None
     # Only sessions with writes in flight have a writer.
@@ -628,18 +634,22 @@ class SessionWriteBuffer:
   def check_loop(self) -> None:
     """Binds the buffer to the running loop; raises on any other loop."""
     loop = asyncio.get_running_loop()
-    if self._loop is loop:
+    bound = self._loop is not None
+    # None while `bound` means that the loop was garbage collected.
+    previous = self._loop() if self._loop is not None else None
+    if previous is loop:
       return
-    closing = self._closed is not None and not self._closed.is_set()
-    if self._loop is not None and (self._writers or self._tasks or closing):
-      if not self._loop.is_closed():
+    closing = self._close_in_flight() is not None
+    if bound and (self._writers or self._tasks or closing):
+      # A loop that was garbage collected can run nothing, like a closed one.
+      if previous is not None and not previous.is_closed():
         raise RuntimeError(
             'BufferedSessionService has writes in flight on another event'
             ' loop. Use one instance for each event loop, or flush before'
             ' switching.'
         )
       self._drop_writes_of_closed_loop()
-    self._loop = loop
+    self._loop = weakref.ref(loop)
 
   def _drop_writes_of_closed_loop(self) -> None:
     """Fails the writes left behind by a loop that closed."""
@@ -650,9 +660,8 @@ class SessionWriteBuffer:
     abandoned = {id(w): w for w in [*writers.values(), *self._tasks.values()]}
     self._writers.clear()
     self._tasks.clear()
-    if self._closed is not None and not self._closed.is_set():
-      # A close that the loop cut off is redone by the next one, on this loop.
-      self._closed = None
+    # A close that the loop cut off is redone by the next one, on this loop.
+    self._closed = None
     self._last_write_by_scope.clear()
     for writer in abandoned.values():
       writer.abandoned = True
@@ -786,19 +795,52 @@ class SessionWriteBuffer:
 
   async def aclose(self, before_report: Callable[[], Awaitable[None]]) -> None:
     """Rejects later appends, flushes, then stops the writers."""
-    if self._closed is not None:
-      await self._closed.wait()
+    if self._close_done:
+      await self._stop_writers()
+      return
+    closed = self._close_in_flight()
+    if closed is not None:
+      await closed.wait()
       await self._stop_writers()
       return
     self._is_closed = True
-    self._closed = asyncio.Event()
+    closed = asyncio.Event()
+    self._closed = weakref.ref(closed)
+    # Set when this close is garbage collected while it is pending. The close
+    # then stays unfinished, so that the next loop redoes it, and nothing more
+    # is awaited: no loop is left to stop the writers on. This relies on
+    # CPython closing the coroutine of a garbage-collected task, which raises
+    # GeneratorExit in it; a cancellation would raise CancelledError instead.
+    collected = False
     try:
       await self.flush_all(before_report)
+    except GeneratorExit:
+      collected = True
+      self._forget_cut_off_close(closed)
+      raise
     finally:
-      try:
-        await self._stop_writers()
-      finally:
-        self._closed.set()
+      if not collected:
+        try:
+          await self._stop_writers()
+        except GeneratorExit:
+          collected = True
+          self._forget_cut_off_close(closed)
+          raise
+        finally:
+          if not collected:
+            self._close_done = True
+            self._closed = None
+            closed.set()
+
+  def _close_in_flight(self) -> asyncio.Event | None:
+    """Returns the event of the `aclose` in flight, if there is one."""
+    return self._closed() if self._closed is not None else None
+
+  def _forget_cut_off_close(self, closed: asyncio.Event) -> None:
+    """Forgets a close that was garbage collected while pending."""
+    # A later `aclose` call that still waits on the event keeps it alive.
+    if self._close_in_flight() is closed:
+      self._closed = None
 
   def stop_on(self, error: BaseException) -> None:
     """Stops every writer after an error that is not an Exception."""

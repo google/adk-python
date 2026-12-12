@@ -22,13 +22,13 @@ from typing import TypeVar
 
 import pydantic
 
-from ._feature_registry import _feature_display_name
-from ._feature_registry import _get_feature_config
-from ._feature_registry import _register_feature
+from ._feature_registry import feature_display_name
 from ._feature_registry import FeatureConfig
 from ._feature_registry import FeatureName
 from ._feature_registry import FeatureStage
+from ._feature_registry import get_feature_config
 from ._feature_registry import is_feature_enabled
+from ._feature_registry import register_feature
 
 T = TypeVar("T", bound=Callable[..., object])
 
@@ -184,12 +184,12 @@ def _make_feature_decorator(
         f" {type(feature_name).__name__} {feature_name!r}. Did you apply it"
         " without arguments?"
     )
-  config = _get_feature_config(feature_name)
+  config = get_feature_config(feature_name)
   if config is None:
     config = FeatureConfig(feature_stage, default_on=default_on)
-    _register_feature(feature_name, config)
+    register_feature(feature_name, config)
 
-  display_name = _feature_display_name(feature_name)
+  display_name = feature_display_name(feature_name)
   if config.stage != feature_stage:
     raise ValueError(
         f"Feature '{display_name}' is being defined with stage"

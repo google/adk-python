@@ -240,8 +240,9 @@ async def stamp_trace(executor_context, final_event):
     order, reversed for `after_agent`, and one interceptor has no way to skip
     the rest except by emptying the event list in `after_event`.
 *   **`after_event` never sees an ADK event the converter discarded.** An ADK
-    event with no content, such as a workflow node emitting only
-    `Event(output=...)`, produces no A2A event, so no hook fires for it. When
+    event with no content and no state or artifact delta, such as a workflow
+    node emitting only `Event(output=...)`, produces no A2A event, so no hook
+    fires for it. When
     *every* event from a run is discarded that way, there is nothing left to
     publish: the task ends in `working` with no artifact, and the client waits
     for a completion that never comes. A served `Workflow` hits this by

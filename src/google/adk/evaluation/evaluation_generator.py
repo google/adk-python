@@ -42,6 +42,7 @@ from ..agents.run_config import RunConfig
 from ..apps.app import App
 from ..artifacts.base_artifact_service import BaseArtifactService
 from ..artifacts.in_memory_artifact_service import InMemoryArtifactService
+from ..events._rewind_events import get_active_events
 from ..events.event import Event
 from ..flows.llm_flows.tools._live_caller import handle_function_calls_live
 from ..live import _runner_utils as _live_runner_utils
@@ -1020,6 +1021,10 @@ class EvaluationGenerator:
   ) -> list[Invocation]:
     """Converts a list of events to eval invocations.
 
+    Events removed by a session rewind (and the rewind marker itself) are
+    dropped first. Event groups with no user message, final response, or
+    recorded events (e.g. state-only updates) produce no invocation.
+
     Args:
       events: The events to convert, across one or more invocations.
       app_details_per_invocation: App details keyed by invocation id.
@@ -1036,7 +1041,9 @@ class EvaluationGenerator:
         under the same conditions as `durations_per_invocation`.
     """
     events_by_invocation_id = (
-        EvaluationGenerator._collect_events_by_invocation_id(events)
+        EvaluationGenerator._collect_events_by_invocation_id(
+            get_active_events(events)
+        )
     )
 
     invocations = []
@@ -1162,6 +1169,15 @@ class EvaluationGenerator:
                 model_version=e.model_version,
             )
         )
+      # A bucket with no user message, response or recorded events (e.g. a
+      # state-only update) is not a turn, and replaying it would fail.
+      if (
+          not user_content.parts
+          and final_response is None
+          and not merged_events
+      ):
+        continue
+
       invocations.append(
           Invocation(
               invocation_id=invocation_id,
