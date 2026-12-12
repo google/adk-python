@@ -31,6 +31,7 @@ from google.adk.models.llm_response import LlmResponse
 from google.genai import types
 from google.genai.types import Content
 from google.genai.types import Part
+import httpx
 from openai import AsyncOpenAI
 import pytest
 
@@ -1701,3 +1702,103 @@ def test_usage_metadata_maps_reasoning_tokens(details, expected):
   metadata = _usage_metadata(usage)
   assert metadata.thoughts_token_count == expected
   assert metadata.candidates_token_count == 50
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize(
+    "extra_body",
+    [
+        None,
+        {},
+        {"top_k": 0, "chat_template_kwargs": {"enable_thinking": False}},
+    ],
+)
+async def test_http_options_extra_body_is_forwarded(stream, extra_body):
+  """Request-specific body extensions reach either completion path unchanged."""
+  request = LlmRequest(
+      contents=[Content(role="user", parts=[Part(text="Hello")])],
+      config=types.GenerateContentConfig(
+          http_options=types.HttpOptions(extra_body=extra_body),
+      ),
+  )
+  before = request.model_dump()
+  llm = OpenAILlm(model="gpt-4o", api_key="test")
+  with _stream_client(
+      [_text_stream_chunk(content="Hi", finish_reason="stop")]
+  ) as client:
+    if not stream:
+      client.chat.completions.create.return_value = _text_completion()
+    _ = [
+        response
+        async for response in llm.generate_content_async(request, stream=stream)
+    ]
+  kwargs = client.chat.completions.create.call_args.kwargs
+  if extra_body is None:
+    assert "extra_body" not in kwargs
+  else:
+    assert kwargs["extra_body"] == extra_body
+  assert request.model_dump() == before
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+async def test_extra_body_reaches_openai_compatible_http_request(stream):
+  """Exercise SDK serialization and response parsing without a remote service."""
+  captured = []
+
+  def handle(request):
+    captured.append(json.loads(request.content))
+    response = {
+        "id": "completion-1",
+        "object": "chat.completion",
+        "created": 0,
+        "model": "compatible-model",
+        "choices": [{
+            "index": 0,
+            "message": {"role": "assistant", "content": "Hello"},
+            "finish_reason": "stop",
+        }],
+    }
+    if stream:
+      response["object"] = "chat.completion.chunk"
+      response["choices"][0]["delta"] = response["choices"][0].pop("message")
+      return httpx.Response(
+          200,
+          headers={"content-type": "text/event-stream"},
+          text=f"data: {json.dumps(response)}\n\ndata: [DONE]\n\n",
+      )
+    return httpx.Response(200, json=response)
+
+  async with httpx.AsyncClient(
+      transport=httpx.MockTransport(handle)
+  ) as http_client:
+    async with AsyncOpenAI(
+        api_key="test",
+        base_url="https://compatible.example/v1",
+        http_client=http_client,
+    ) as client:
+      llm = OpenAILlm(model="compatible-model", client=client)
+      responses = [
+          response
+          async for response in llm.generate_content_async(
+              LlmRequest(
+                  contents=[Content(role="user", parts=[Part(text="Hello")])],
+                  config=types.GenerateContentConfig(
+                      http_options=types.HttpOptions(
+                          extra_body={
+                              "top_k": 0,
+                              "chat_template_kwargs": {
+                                  "enable_thinking": False
+                              },
+                          },
+                      )
+                  ),
+              ),
+              stream=stream,
+          )
+      ]
+  assert captured[0]["top_k"] == 0
+  assert captured[0]["chat_template_kwargs"] == {"enable_thinking": False}
+  assert "extra_body" not in captured[0]
+  assert responses[-1].content.parts[0].text == "Hello"
