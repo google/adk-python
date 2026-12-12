@@ -813,3 +813,51 @@ async def test_plain_mock_invocation_context_treats_live_queue_as_present() -> (
   task = asyncio.create_task(_returns_event())
   await task
   assert _batch_tool_executor._keep_completed_responses(mock_ic, [task]) is None
+
+
+def test_merge_parallel_function_response_events_merges_grounding_metadata() -> None:
+  gm1 = types.GroundingMetadata(
+      web_search_queries=['query one'],
+      grounding_chunks=[
+          types.GroundingChunk(
+              web=types.GroundingChunkWeb(uri='https://one.example.com')
+          )
+      ],
+      grounding_supports=[
+          types.GroundingSupport(grounding_chunk_indices=[0])
+      ],
+  )
+  gm2 = types.GroundingMetadata(
+      web_search_queries=['query two'],
+      grounding_chunks=[
+          types.GroundingChunk(
+              web=types.GroundingChunkWeb(uri='https://two.example.com')
+          )
+      ],
+      grounding_supports=[
+          types.GroundingSupport(grounding_chunk_indices=[0])
+      ],
+  )
+  ev1 = Event(
+      author='user',
+      actions=EventActions(state_delta={'temp:_adk_grounding_metadata': gm1}),
+  )
+  ev2 = Event(
+      author='user',
+      actions=EventActions(state_delta={'temp:_adk_grounding_metadata': gm2}),
+  )
+
+  merged = _batch_tool_executor.merge_parallel_function_response_events(
+      [ev1, ev2]
+  )
+  merged_gm = merged.actions.state_delta['temp:_adk_grounding_metadata']
+  assert isinstance(merged_gm, types.GroundingMetadata)
+  assert merged_gm.web_search_queries == ['query one', 'query two']
+  assert [c.web.uri for c in merged_gm.grounding_chunks] == [
+      'https://one.example.com',
+      'https://two.example.com',
+  ]
+  assert [s.grounding_chunk_indices for s in merged_gm.grounding_supports] == [
+      [0],
+      [1],
+  ]
