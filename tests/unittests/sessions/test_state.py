@@ -329,3 +329,20 @@ def test_assigning_a_key_is_still_validated_against_the_schema():
     state['user_id'] = 12345
   with pytest.raises(StateSchemaError):
     state['unknown_field'] = 'bad'
+
+
+def test_shared_delta_withdraws_nested_container_made_non_json_by_another_state():
+  import datetime
+
+  session_state: dict[str, Any] = {'bag': {'a': 1}}
+  shared_delta: dict[str, Any] = {}
+  first = State(value=session_state, delta=shared_delta)
+  second = State(value=session_state, delta=shared_delta)
+
+  first['bag']['b'] = 2
+  assert first.has_delta()
+  assert 'bag' in shared_delta
+
+  second['bag']['ts'] = datetime.datetime(2026, 1, 1)
+  assert not second.has_delta()
+  assert 'bag' not in shared_delta
