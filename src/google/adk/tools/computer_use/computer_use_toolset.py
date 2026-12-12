@@ -28,6 +28,8 @@ from typing import Any
 from typing import Callable
 from typing import cast
 from typing import Literal
+from urllib.parse import urlparse
+from urllib.parse import uses_netloc
 import weakref
 
 from google.genai import types
@@ -42,6 +44,10 @@ from ..tool_context import ToolContext
 from .base_computer import BaseComputer
 from .base_computer import ComputerState
 from .computer_use_tool import ComputerUseTool
+
+_NETWORK_URL_SCHEMES = (
+    frozenset(uses_netloc) | {"ftps", "smb", "ldap", "ldaps", "ssh"}
+) - {"", "file"}
 
 # Methods that should be excluded when creating tools from BaseComputer methods
 EXCLUDED_METHODS = {
@@ -271,13 +277,17 @@ class ComputerUseToolset(BaseToolset):
         (e.g. non-numeric aliases or custom endpoint resource paths) default to
         the Gemini 3.x action schema.
       allow_private_network_access: By default `navigate` refuses urls whose
-        host is not publicly routable. Set this to True when the agent is meant
-        to drive the browser against localhost or an internal host.
+        host is not publicly routable, and computer actions refuse states that
+        land on such urls. Set this to True when the agent is meant to drive
+        the browser against localhost or an internal host. State validation
+        cannot prevent browser requests; enforce network egress restrictions
+        in the computer backend to prevent private network access entirely.
     """
     super().__init__()
     self._computer = computer
     self._excluded_predefined_functions = excluded_predefined_functions
     self._allow_private_network_access = allow_private_network_access
+    self._unsafe_navigation_detected = False
     self._initialized = False
     self._closed = False
     self._tools: list[ComputerUseTool] | None = None
@@ -448,6 +458,8 @@ class ComputerUseToolset(BaseToolset):
       # each action's `prepare()` and execution complete before another action
       # rebinds computer state or takes a screenshot.
       async with _get_computer_execution_lock(computer):
+        if self._unsafe_navigation_detected:
+          return {"error": _URL_REFUSED_ERROR, "url": "about:blank"}
         # Prepare computer before each tool call
         # Computers that need session state (e.g., AgentEngineSandboxComputer)
         # override prepare() to bind state for sandbox/token sharing
@@ -455,10 +467,12 @@ class ComputerUseToolset(BaseToolset):
           await computer.prepare(tool_context)
 
         if forward_tool_context:
-          return await method(*args, tool_context=tool_context, **kwargs)
-        # Call the original method (without tool_context - computer doesn't
-        # need it)
-        return await method(*args, **kwargs)
+          result = await method(*args, tool_context=tool_context, **kwargs)
+        else:
+          result = await method(*args, **kwargs)
+        if isinstance(result, ComputerState):
+          return await self._validate_computer_state(result)
+        return result
 
     wrapper.__name__ = resolved_name
     wrapper.__qualname__ = resolved_name
@@ -491,6 +505,51 @@ class ComputerUseToolset(BaseToolset):
 
     return wrapper
 
+  async def _validate_computer_state(
+      self, state: ComputerState
+  ) -> ComputerState | dict[str, str]:
+    """Withholds unsafe pages; only confirmed private/local content latches."""
+    if not state.url:
+      return state
+    unsafe = False
+    try:
+      parsed = urlparse(state.url)
+      if parsed.scheme in ("data", "chrome-error") or (
+          parsed.scheme == "about"
+          and parsed.path in ("blank", "srcdoc")
+          and not parsed.query
+      ):
+        return state
+      if parsed.scheme == "file":
+        unsafe = True
+      elif (
+          parsed.scheme in _NETWORK_URL_SCHEMES
+          and parsed.netloc
+          and parsed.hostname
+      ):
+        if self._allow_private_network_access:
+          return state
+        if _url_validator.is_blocked_hostname(parsed.hostname):
+          unsafe = True
+        else:
+          try:
+            await asyncio.to_thread(
+                _url_validator.resolve_direct_addresses, parsed.hostname
+            )
+          except _url_validator.BlockedHostError:
+            unsafe = True
+        if not unsafe:
+          return state
+    except (ValueError, OSError):
+      pass
+    logger.warning("Refusing computer state: url failed safety validation.")
+    if unsafe:
+      # Latch before cleanup, which may fail or be a no-op.
+      self._unsafe_navigation_detected = True
+      await self._computer.close()
+      self._closed = True
+    return {"error": _URL_REFUSED_ERROR, "url": "about:blank"}
+
   def _wrap_navigate_with_url_validation(
       self, navigate_method: Callable[..., Any]
   ) -> Callable[..., Any]:
@@ -514,7 +573,10 @@ class ComputerUseToolset(BaseToolset):
         # The computer-use model rejects a function response with no url,
         # so report the page the browser is currently on.
         state: ComputerState = await self._computer.current_state()
-        return {"error": _URL_REFUSED_ERROR, "url": state.url}
+        checked_state = await self._validate_computer_state(state)
+        if isinstance(checked_state, dict):
+          return checked_state
+        return {"error": _URL_REFUSED_ERROR, "url": checked_state.url}
       return await navigate_method(url, *args, **kwargs)
 
     return wrapper
