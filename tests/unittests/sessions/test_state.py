@@ -329,3 +329,62 @@ def test_assigning_a_key_is_still_validated_against_the_schema():
     state['user_id'] = 12345
   with pytest.raises(StateSchemaError):
     state['unknown_field'] = 'bad'
+
+
+def test_superseded_write_by_another_state_is_visible_and_dropped_from_delta():
+  """A newer write to the shared session dict supersedes an older delta."""
+  session_state: dict[str, Any] = {}
+  parent_delta: dict[str, Any] = {}
+  parent = State(value=session_state, delta=parent_delta)
+  child = State(value=session_state, delta={})
+
+  parent['appointment_time'] = '10:00'
+  parent['other'] = 'keep'
+  child['appointment_time'] = '14:00'
+
+  assert parent['appointment_time'] == '14:00'
+  assert parent.get('appointment_time') == '14:00'
+  assert parent.to_dict() == {'appointment_time': '14:00', 'other': 'keep'}
+  assert parent.has_delta()
+  assert parent_delta == {'other': 'keep'}
+
+
+def test_parent_reassigning_after_child_update_takes_precedence():
+  """Writing a key again after a child update records the newer value."""
+  session_state: dict[str, Any] = {}
+  parent_delta: dict[str, Any] = {}
+  parent = State(value=session_state, delta=parent_delta)
+  child = State(value=session_state, delta={})
+
+  parent['appointment_time'] = '10:00'
+  child['appointment_time'] = '14:00'
+  parent['appointment_time'] = '16:00'
+
+  assert parent['appointment_time'] == '16:00'
+  assert parent_delta == {'appointment_time': '16:00'}
+  assert session_state == {'appointment_time': '16:00'}
+
+
+def test_superseded_nested_write_is_dropped_from_delta():
+  """Replacing a container key in session state drops a prior nested delta."""
+  session_state: dict[str, Any] = {'items': ['a']}
+  parent_delta: dict[str, Any] = {}
+  parent = State(value=session_state, delta=parent_delta)
+  child = State(value=session_state, delta={})
+
+  parent['items'].append('b')
+  assert parent.has_delta()
+
+  child['items'] = ['c']
+
+  assert parent['items'] == ['c']
+  assert not parent.has_delta()
+  assert not parent_delta
+
+
+def test_initial_pending_delta_not_written_by_state_is_preserved():
+  """A pre-populated delta passed to State() still overrides value."""
+  state = State(value={'k': 'old'}, delta={'k': 'pending'})
+
+  assert state['k'] == 'pending'
+  assert state.has_delta()

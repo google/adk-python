@@ -117,9 +117,29 @@ class State:
     # TODO: recorded keys are per State, so a container another context over
     # the same event re-records or makes non-JSON is not withdrawn.
     self._recorded_nested_keys: set[str] = set()
+    # Tracks values this State wrote to _value/_delta so another context
+    # updating the shared session dict supersedes our stale pending delta.
+    self._written_values: dict[str, Any] = {}
+
+  def _drop_superseded_deltas(self, key: str | None = None) -> None:
+    """Drops pending delta entries superseded by another writer on _value."""
+    keys = [key] if key is not None else list(self._written_values)
+    for k in keys:
+      if k not in self._written_values:
+        continue
+      written = self._written_values[k]
+      if k not in self._delta or self._delta[k] is not written:
+        self._written_values.pop(k, None)
+        continue
+      if k not in self._value or self._value[k] is not written:
+        self._delta.pop(k, None)
+        self._written_values.pop(k, None)
+        self._snapshots.pop(k, None)
+        self._recorded_nested_keys.discard(k)
 
   def __getitem__(self, key: str) -> Any:
     """Returns the value of the state dict for the given key."""
+    self._drop_superseded_deltas(key)
     if key in self._delta:
       value = self._delta[key]
     else:
@@ -136,6 +156,7 @@ class State:
     #   updated at the storage commit time.
     self._value[key] = value
     self._delta[key] = value
+    self._written_values[key] = value
     self._snapshots.pop(key, None)
     self._recorded_nested_keys.discard(key)
 
@@ -165,6 +186,7 @@ class State:
     that comparison each time. A changed container with no JSON form equal to
     it is not recorded, and one this state recorded earlier leaves the delta.
     """
+    self._drop_superseded_deltas()
     for key, (handed_out, snapshot) in list(self._snapshots.items()):
       if key in self._delta:
         current = self._delta[key]
@@ -190,6 +212,7 @@ class State:
           if key in self._recorded_nested_keys:
             self._recorded_nested_keys.remove(key)
             self._delta.pop(key, None)
+            self._written_values.pop(key, None)
             logger.debug(
                 "Nested write to state key %r withdrawn from the delta: its"
                 " container has no JSON form equal to it.",
@@ -206,10 +229,13 @@ class State:
           self._recorded_nested_keys.add(key)
         self._value[key] = current
         self._delta[key] = current
+        self._written_values[key] = current
         self._take_snapshot(key, current)
 
   def __contains__(self, key: object) -> bool:
     """Whether the state dict contains the given key."""
+    if isinstance(key, str):
+      self._drop_superseded_deltas(key)
     return key in self._value or key in self._delta
 
   def __iter__(self) -> Iterator[str]:
@@ -248,12 +274,14 @@ class State:
         _validate_state_entry(self._schema, key, value)
     self._value.update(delta)
     self._delta.update(delta)
-    for key in delta:
+    for key, value in delta.items():
+      self._written_values[key] = value
       self._snapshots.pop(key, None)
       self._recorded_nested_keys.discard(key)
 
   def to_dict(self) -> dict[str, Any]:
     """Returns the state dict."""
+    self._drop_superseded_deltas()
     result: dict[str, Any] = {}
     result.update(self._value)
     result.update(self._delta)
