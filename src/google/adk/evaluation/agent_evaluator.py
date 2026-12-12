@@ -36,6 +36,7 @@ from ..agents.base_agent import BaseAgent
 from ..apps.app import App
 from ..artifacts.base_artifact_service import BaseArtifactService
 from ..utils import _json_utils
+from ..utils.content_utils import extract_text_from_content
 from ..utils.context_utils import Aclosing
 from ..workflow import BaseNode
 from .constants import MISSING_EVAL_DEPENDENCIES_MESSAGE
@@ -652,10 +653,12 @@ class AgentEvaluator:
 
   @staticmethod
   def _convert_content_to_text(content: genai_types.Content | None) -> str:
-    if content and content.parts:
-      return "\n".join([p.text for p in content.parts if p.text])
+    """Returns the text of `content` as shown in failure tables.
 
-    return ""
+    Thought parts are skipped, as the metrics skip them, so a table never shows
+    the model's reasoning as part of the response it scored.
+    """
+    return extract_text_from_content(content, splitter="\n")
 
   @staticmethod
   def _convert_tool_calls_to_text(
