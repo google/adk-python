@@ -5187,3 +5187,29 @@ class TestCreateInteractionsWaitsForPending:
     assert not api_client.get_calls
     assert len(responses) == 1
     assert responses[0].content.parts[0].text == 'Sunny in Tokyo.'
+
+  def test_incomplete_interaction_sets_error_and_drops_interaction_id(self):
+    interaction = _build_non_streaming_interaction()
+    interaction.status = 'incomplete'
+    llm_response = interactions_utils.convert_interaction_to_llm_response(
+        interaction
+    )
+
+    assert llm_response.error_code == 'INCOMPLETE'
+    assert llm_response.finish_reason == types.FinishReason.MAX_TOKENS
+    assert llm_response.turn_complete is False
+    assert llm_response.interaction_id is None
+    assert llm_response.content.parts[0].text == 'Sunny in Tokyo.'
+
+  def test_find_previous_interaction_state_skips_error_events(self):
+    from google.adk.events.event import Event
+    from google.adk.flows.llm_flows.context._interactions import _find_previous_interaction_state
+
+    events = [
+        Event(author='agent', interaction_id='int_ok'),
+        Event(author='agent', interaction_id='int_err', error_code='INCOMPLETE'),
+    ]
+    prev_id, _ = _find_previous_interaction_state(
+        events, agent_name='agent', current_branch=None
+    )
+    assert prev_id == 'int_ok'

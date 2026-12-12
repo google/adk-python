@@ -941,11 +941,31 @@ def convert_interaction_to_llm_response(
   usage_metadata = _build_usage_metadata(interaction.usage)
 
   # Determine finish reason based on status.
-  # Interaction status can be: 'completed', 'requires_action', 'failed', or
-  # 'in_progress'. The 'failed' status is handled earlier in this function.
+  # Interaction status can be: 'completed', 'requires_action', 'failed',
+  # 'incomplete', 'cancelled', 'budget_exceeded', or 'in_progress'.
+  # The 'failed' status is handled earlier in this function.
   # For 'in_progress', finish_reason stays None as the interaction is ongoing.
   # Both 'completed' and 'requires_action' indicate the model has finished
   # its current turn (requires_action means it's waiting for tool results).
+  # Terminal non-success statuses ('incomplete', 'cancelled', 'budget_exceeded')
+  # must not be chained via previous_interaction_id on subsequent turns.
+  if interaction.status in ('incomplete', 'cancelled', 'budget_exceeded'):
+    finish_reason = (
+        types.FinishReason.MAX_TOKENS
+        if interaction.status == 'incomplete'
+        else None
+    )
+    return LlmResponse(
+        content=content,
+        usage_metadata=usage_metadata,
+        finish_reason=finish_reason,
+        error_code=interaction.status.upper(),
+        error_message=f'Interaction ended with status: {interaction.status}',
+        turn_complete=False,
+        interaction_id=None,
+        model_version=interaction.model,  # type: ignore[union-attr]
+    )
+
   finish_reason = None
   if interaction.status in ('completed', 'requires_action'):
     finish_reason = types.FinishReason.STOP
