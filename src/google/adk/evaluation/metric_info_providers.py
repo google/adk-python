@@ -284,7 +284,7 @@ class RubricBasedMultiTurnTrajectoryMetricInfoProvider(MetricInfoProvider):
 
 
 class ToolCallCountV1MetricInfoProvider(MetricInfoProvider):
-  """Metric info provider for _ToolCallCountV1Evaluator."""
+  """Metric info provider for ToolCallCountV1Evaluator."""
 
   def get_metric_info(self) -> MetricInfo:
     return MetricInfo(
@@ -303,7 +303,7 @@ class ToolCallCountV1MetricInfoProvider(MetricInfoProvider):
 
 
 class InferenceCallCountV1MetricInfoProvider(MetricInfoProvider):
-  """Metric info provider for _InferenceCallCountV1Evaluator."""
+  """Metric info provider for InferenceCallCountV1Evaluator."""
 
   def get_metric_info(self) -> MetricInfo:
     return MetricInfo(
@@ -325,7 +325,7 @@ class InferenceCallCountV1MetricInfoProvider(MetricInfoProvider):
 
 
 class InvocationDurationV1MetricInfoProvider(MetricInfoProvider):
-  """Metric info provider for _InvocationDurationV1Evaluator."""
+  """Metric info provider for InvocationDurationV1Evaluator."""
 
   def get_metric_info(self) -> MetricInfo:
     return MetricInfo(
@@ -353,7 +353,7 @@ class InvocationDurationV1MetricInfoProvider(MetricInfoProvider):
 
 
 class TokenUsageV1MetricInfoProvider(MetricInfoProvider):
-  """Metric info provider for _TokenUsageV1Evaluator."""
+  """Metric info provider for TokenUsageV1Evaluator."""
 
   def get_metric_info(self) -> MetricInfo:
     return MetricInfo(

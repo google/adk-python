@@ -16,7 +16,6 @@ import asyncio
 import contextlib
 import json
 from typing import Any
-from typing import Optional
 from unittest.mock import patch
 
 from google.adk.agents.base_agent import BaseAgent
@@ -96,8 +95,8 @@ async def test_agent_tool_inherits_parent_app_name(monkeypatch):
         *,
         app_name: str,
         user_id: str,
-        state: Optional[dict[str, Any]] = None,
-        session_id: Optional[str] = None,
+        state: dict[str, Any] | None = None,
+        session_id: str | None = None,
     ):
       captured['session_app_name'] = app_name
       return await super().create_session(
@@ -141,12 +140,12 @@ async def test_agent_tool_inherits_parent_app_name(monkeypatch):
         *,
         user_id: str,
         session_id: str,
-        invocation_id: Optional[str] = None,
-        new_message: Optional[types.Content] = None,
-        state_delta: Optional[dict[str, Any]] = None,
-        run_config: Optional[RunConfig] = None,
+        invocation_id: str | None = None,
+        new_message: types.Content | None = None,
+        state_delta: dict[str, Any] | None = None,
+        run_config: RunConfig | None = None,
         yield_user_message: bool = False,
-        abort_signal: Optional[asyncio.Event] = None,
+        abort_signal: asyncio.Event | None = None,
         **kwargs,
     ):
       del (
@@ -211,7 +210,7 @@ async def test_agent_tool_inherits_parent_app_name(monkeypatch):
 async def _capture_sub_runner_kwargs(
     monkeypatch,
     *,
-    parent_run_config: Optional[RunConfig] = None,
+    parent_run_config: RunConfig | None = None,
     memory_service=None,
 ) -> dict[str, Any]:
   """Returns the kwargs an AgentTool hands to the Runner it starts."""
@@ -247,12 +246,12 @@ async def _capture_sub_runner_kwargs(
         *,
         user_id: str,
         session_id: str,
-        invocation_id: Optional[str] = None,
-        new_message: Optional[types.Content] = None,
-        state_delta: Optional[dict[str, Any]] = None,
-        run_config: Optional[RunConfig] = None,
+        invocation_id: str | None = None,
+        new_message: types.Content | None = None,
+        state_delta: dict[str, Any] | None = None,
+        run_config: RunConfig | None = None,
         yield_user_message: bool = False,
-        abort_signal: Optional[asyncio.Event] = None,
+        abort_signal: asyncio.Event | None = None,
         **kwargs,
     ):
       del (
@@ -400,12 +399,12 @@ async def test_agent_tool_forwards_parent_abort_signal(monkeypatch):
         *,
         user_id: str,
         session_id: str,
-        invocation_id: Optional[str] = None,
-        new_message: Optional[types.Content] = None,
-        state_delta: Optional[dict[str, Any]] = None,
-        run_config: Optional[RunConfig] = None,
+        invocation_id: str | None = None,
+        new_message: types.Content | None = None,
+        state_delta: dict[str, Any] | None = None,
+        run_config: RunConfig | None = None,
         yield_user_message: bool = False,
-        abort_signal: Optional[asyncio.Event] = None,
+        abort_signal: asyncio.Event | None = None,
         **kwargs,
     ):
       del (
@@ -520,7 +519,7 @@ def test_use_plugins():
         *,
         callback_context: CallbackContext,
         llm_response: LlmResponse,
-    ) -> Optional[LlmResponse]:
+    ) -> LlmResponse | None:
       response_text = []
       for part in llm_response.content.parts:
         if not part.text:
@@ -2413,7 +2412,7 @@ async def test_no_schema_args_handling(monkeypatch, args, expected_text):
         state_delta=None,
         run_config=None,
         yield_user_message: bool = False,
-        abort_signal: Optional[asyncio.Event] = None,
+        abort_signal: asyncio.Event | None = None,
         **kwargs,
     ):
       del (
@@ -2620,7 +2619,7 @@ async def _run_agent_tool_and_capture_content(
         state_delta=None,
         run_config=None,
         yield_user_message: bool = False,
-        abort_signal: Optional[asyncio.Event] = None,
+        abort_signal: asyncio.Event | None = None,
         **kwargs,
     ):
       del (

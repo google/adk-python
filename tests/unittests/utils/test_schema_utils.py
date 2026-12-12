@@ -479,6 +479,32 @@ class TestSchemaToJsonSchema:
     ref = result["items"]["$ref"].rsplit("/", 1)[-1]
     assert result["$defs"][ref]["properties"]["name"]["type"] == "string"
 
+  def test_genai_schema_becomes_lowercase_json_schema(self):
+    schema = types.Schema(
+        type=types.Type.OBJECT,
+        properties={
+            "name": types.Schema(type=types.Type.STRING),
+            "note": types.Schema(
+                any_of=[
+                    types.Schema(type=types.Type.STRING),
+                    types.Schema(type=types.Type.NULL),
+                ]
+            ),
+        },
+    )
+    assert schema_to_json_schema(schema) == {
+        "type": "object",
+        "properties": {
+            "name": {"type": "string"},
+            "note": {
+                "anyOf": [
+                    {"type": "string"},
+                    {"type": "null"},
+                ]
+            },
+        },
+    }
+
 
 class TestLowercaseSchemaTypes:
   """Tests for lowercase_schema_types function."""

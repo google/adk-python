@@ -14,7 +14,7 @@
 
 """LLM-backed audio user simulator.
 
-This module provides ``_LlmAudioUserSimulator``, a ``UserSimulator`` that
+This module provides ``LlmAudioUserSimulator``, a ``UserSimulator`` that
 generates audio user messages.
 
 Text generation is delegated to an internal ``LlmBackedUserSimulator``
@@ -63,7 +63,7 @@ _DEFAULT_MODEL = "cloud_tts"
 
 
 class LlmAudioUserSimulatorConfig(BaseUserSimulatorConfig):
-  """Configuration for _LlmAudioUserSimulator."""
+  """Configuration for LlmAudioUserSimulator."""
 
   type: Literal["llm_audio"] = Field(
       default="llm_audio",
@@ -87,7 +87,11 @@ class LlmAudioUserSimulatorConfig(BaseUserSimulatorConfig):
               thinking_budget=10240,
           )
       ),
-      description="The configuration for the text-generation model.",
+      description=(
+          "The configuration for the text-generation model. Its default"
+          " thinking budget is sent as thinking level MEDIUM to Gemini 4 and"
+          " later models."
+      ),
   )
 
   max_allowed_invocations: int = Field(
@@ -185,7 +189,7 @@ conversation history prompt provided to the user simulator.""",
 # ---------------------------------------------------------------------------
 
 
-class _LlmAudioUserSimulator(UserSimulator):
+class LlmAudioUserSimulator(UserSimulator):
   """A UserSimulator that generates *audio* user messages.
 
   Acts as a **decorator** over a text-producing ``UserSimulator``

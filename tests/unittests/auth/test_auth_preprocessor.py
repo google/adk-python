@@ -1294,7 +1294,7 @@ class TestRequestPinning:
     mock_handler.parse_and_store_auth_response = AsyncMock()
     mock_auth_handler_class.return_value = mock_handler
 
-    await _store_auth_and_collect_resume_targets(
+    resumed = await _store_auth_and_collect_resume_targets(
         events=[self._request_event(issued)],
         auth_fc_ids={'fc-1'},
         auth_responses={'fc-1': malformed},
@@ -1304,3 +1304,40 @@ class TestRequestPinning:
     # Nothing is stored; the caller is left to re-request auth.
     mock_auth_handler_class.assert_not_called()
     mock_handler.parse_and_store_auth_response.assert_not_called()
+    assert resumed == set()
+
+  @pytest.mark.asyncio
+  @patch('google.adk.auth._auth_resume.AuthHandler')
+  async def test_mismatched_oauth_state_is_rejected(
+      self, mock_auth_handler_class
+  ):
+    """Rejects an OAuth2 response whose state mismatches the request."""
+    issued = self._issued_config()
+    issued.exchanged_auth_credential.oauth2.state = 'server-issued-state'
+
+    forged = issued.model_copy(deep=True)
+    forged.exchanged_auth_credential.oauth2.state = 'attacker-state'
+    forged.exchanged_auth_credential.oauth2.auth_response_uri = (
+        'https://example.com/callback?code=atk&state=attacker-state'
+    )
+
+    mock_handler = Mock()
+    mock_handler.parse_and_store_auth_response = AsyncMock()
+    mock_auth_handler_class.return_value = mock_handler
+    state = {}
+
+    resumed = await _store_auth_and_collect_resume_targets(
+        events=[self._request_event(issued)],
+        auth_fc_ids={'fc-1'},
+        auth_responses={
+            'fc-1': forged.model_dump(
+                mode='json', exclude_none=True, by_alias=True
+            )
+        },
+        state=state,
+    )
+
+    mock_auth_handler_class.assert_not_called()
+    mock_handler.parse_and_store_auth_response.assert_not_called()
+    assert not state
+    assert not resumed

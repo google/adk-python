@@ -186,6 +186,19 @@ the longest time you can accept a stale list. The toolset keeps a separate
 cached list for each set of request headers, so users with different credentials
 never share an entry, and the cache holds at most 64 entries.
 
+### Send output schemas
+
+When a server tool declares an `outputSchema` and `JSON_SCHEMA_FOR_FUNC_DECL`
+is enabled, which is the default, ADK sends it to the model as the
+declaration's `response_json_schema`. By default, ADK drops any output schema
+that serializes to more than 16,384 characters, because large server-generated
+schemas can push a request past the model's input token limit, and logs a
+warning the first time it drops one for each tool. Set
+`include_output_schema=True` to send every output schema whatever its size,
+subject to model-adapter limits such as LiteLLM's 1,024-character tool
+description ceiling and Anthropic omitting response schemas, or
+`include_output_schema=False` to never send one.
+
 ### Authenticate the connection
 
 Set `auth_scheme` and `auth_credential` when the server needs a credential

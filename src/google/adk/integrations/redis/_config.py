@@ -16,8 +16,6 @@
 
 from __future__ import annotations
 
-from typing import Optional
-
 from pydantic import BaseModel
 from pydantic import Field
 
@@ -25,21 +23,21 @@ from pydantic import Field
 class RedisSessionServiceConfig(BaseModel):
   """Configuration for RedisSessionService."""
 
-  uri: Optional[str] = Field(
+  uri: str | None = Field(
       default=None,
       description=(
           "Redis connection URI (e.g. redis://[:password@]host:port/db)."
       ),
   )
-  host: Optional[str] = Field(
+  host: str | None = Field(
       default="localhost",
       description="Redis server hostname.",
   )
-  port: Optional[int] = Field(
+  port: int | None = Field(
       default=6379,
       description="Redis server port.",
   )
-  password: Optional[str] = Field(
+  password: str | None = Field(
       default=None,
       description="Password for Redis authentication.",
   )

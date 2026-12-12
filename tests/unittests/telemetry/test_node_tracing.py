@@ -66,11 +66,11 @@ def _span_exporter(monkeypatch: pytest.MonkeyPatch) -> InMemorySpanExporter:
   return span_exporter
 
 
-def _context() -> Context:
+def _context(invocation_id: str = 'test_invocation_id') -> Context:
   session = Session(app_name='test_app', user_id='test_user', id=_SESSION_ID)
   return Context(
       InvocationContext(
-          invocation_id='test_invocation_id',
+          invocation_id=invocation_id,
           session=session,
           session_service=InMemorySessionService(),
       )
@@ -98,7 +98,22 @@ async def test_plain_node_gets_an_invoke_node_span(
   assert dict(span.attributes) == {
       'gen_ai.operation.name': 'invoke_node',
       'gen_ai.conversation.id': _SESSION_ID,
+      'gcp.vertex.agent.invocation_id': 'test_invocation_id',
   }
+
+
+@pytest.mark.asyncio
+async def test_plain_node_omits_invocation_id_when_empty(
+    span_exporter: InMemorySpanExporter,
+):
+  """An empty invocation id is omitted rather than stamped as an empty string."""
+  async with node_tracing.start_as_current_node_span(
+      _context(invocation_id=''), _PlainNode(name='some_node')
+  ):
+    pass
+
+  (span,) = span_exporter.get_finished_spans()
+  assert 'gcp.vertex.agent.invocation_id' not in span.attributes
 
 
 @pytest.mark.asyncio
@@ -121,6 +136,48 @@ async def test_workflow_node_gets_an_invoke_workflow_span(
       'gen_ai.operation.name': 'invoke_workflow',
       'gen_ai.conversation.id': _SESSION_ID,
       'gen_ai.workflow.name': 'some_workflow',
+      'gcp.vertex.agent.invocation_id': 'test_invocation_id',
+  }
+
+
+@pytest.mark.asyncio
+async def test_workflow_node_omits_invocation_id_when_empty(
+    span_exporter: InMemorySpanExporter,
+):
+  """A workflow with an empty invocation id omits the attribute."""
+  async with node_tracing.start_as_current_node_span(
+      _context(invocation_id=''), Workflow(name='some_workflow')
+  ):
+    pass
+
+  (span,) = span_exporter.get_finished_spans()
+  assert 'gcp.vertex.agent.invocation_id' not in span.attributes
+
+
+@pytest.mark.asyncio
+async def test_nested_workflow_records_invocation_id(
+    span_exporter: InMemorySpanExporter,
+):
+  """A nested workflow carries both the nested flag and its invocation id."""
+  outer_ctx = _context()
+  async with node_tracing.start_as_current_node_span(
+      outer_ctx, Workflow(name='outer_workflow')
+  ) as outer_tel_ctx:
+    inner_ctx = _context()
+    inner_ctx._telemetry_context = outer_tel_ctx  # pylint: disable=protected-access
+    async with node_tracing.start_as_current_node_span(
+        inner_ctx, Workflow(name='inner_workflow')
+    ):
+      pass
+
+  inner_span, _ = span_exporter.get_finished_spans()
+  assert inner_span.name == 'invoke_workflow inner_workflow'
+  assert dict(inner_span.attributes) == {
+      'gen_ai.operation.name': 'invoke_workflow',
+      'gen_ai.conversation.id': _SESSION_ID,
+      'gen_ai.workflow.nested': True,
+      'gen_ai.workflow.name': 'inner_workflow',
+      'gcp.vertex.agent.invocation_id': 'test_invocation_id',
   }
 
 

@@ -23,6 +23,7 @@ import concurrent.futures
 from concurrent.futures import Future as ConcurrentFuture
 from concurrent.futures import ThreadPoolExecutor
 import contextvars
+import copy
 import dataclasses
 from dataclasses import dataclass
 from dataclasses import field
@@ -50,6 +51,7 @@ os.environ.setdefault("GRPC_ENABLE_FORK_SUPPORT", "1")
 
 import random
 import re
+import sys
 import threading
 import time
 from types import CoroutineType
@@ -128,6 +130,8 @@ from .base_plugin import BasePlugin
 if TYPE_CHECKING:
   from ..agents.invocation_context import InvocationContext
   from ..events.event import Event
+  from ..events.event_actions import EventActions
+  from ..models.cache_metadata import CacheMetadata
 
 # Defined elsewhere and still importable from this module.  The names of
 # _bigquery_agent_analytics_eval_sql were defined here: that module builds the
@@ -623,6 +627,7 @@ _GRPC_DEADLINE_EXCEEDED = 4
 _GRPC_NOT_FOUND = 5
 _GRPC_ALREADY_EXISTS = 6
 _GRPC_PERMISSION_DENIED = 7
+_GRPC_ABORTED = 10
 _GRPC_OUT_OF_RANGE = 11
 _GRPC_INTERNAL = 13
 _GRPC_UNAVAILABLE = 14
@@ -2892,7 +2897,8 @@ class BigQueryLoggerConfig:
         Each agent's ``instruction`` in the trace is the one logged by
         ``AGENT_STARTING``; when none was logged (for example a callable
         ``InstructionProvider``), it falls back to the earliest non-empty
-        ``system_prompt`` logged for that agent in the session's
+        ``system_prompt`` logged for that agent in the turn or session scope,
+        and then to the earliest non-empty ``system_prompt`` in the session's
         ``LLM_REQUEST`` events. For ``AGENT_RESPONSE``, a non-blank string
         ``$.text_summary`` (such as from a custom ``content_formatter``) takes
         precedence over ``$.response``.
@@ -4501,10 +4507,13 @@ class BatchProcessor:
                 return
               if error_code in [
                   _GRPC_DEADLINE_EXCEEDED,
+                  _GRPC_ABORTED,
                   _GRPC_INTERNAL,
                   _GRPC_UNAVAILABLE,
               ]:
-                raise _RetryableWriteResponseError(error_message)
+                raise _RetryableWriteResponseError(
+                    f"{error_code}: {error_message}"
+                )
 
               if "schema mismatch" in error_message.lower():
                 logger.error(
@@ -4584,6 +4593,7 @@ class BatchProcessor:
           ServiceUnavailable,
           TooManyRequests,
           InternalServerError,
+          api_exceptions.Aborted,
           _RetryableWriteResponseError,
           asyncio.TimeoutError,
       ) as e:
@@ -4595,9 +4605,10 @@ class BatchProcessor:
           if self.exactly_once_delivery and had_ambiguous_send:
             self._desync_stream()
           logger.error(
-              "BigQuery Batch Dropped after %s attempts. Last error: %s."
+              "BigQuery Batch Dropped after %s attempts. Last error: %s: %s."
               " Total rows dropped (retry exhausted): %s",
               self.retry_config.max_retries + 1,
+              type(e).__name__,
               e,
               total,
           )
@@ -4608,9 +4619,10 @@ class BatchProcessor:
         )
         logger.warning(
             "BigQuery write failed (Attempt %s), retrying in %.2fs..."
-            " Error: %s",
+            " Error: %s: %s",
             attempt,
             sleep_time,
+            type(e).__name__,
             e,
         )
         await asyncio.sleep(sleep_time)
@@ -6103,11 +6115,32 @@ WHERE
   event_type = '{event_type}'
 """
 
+# Upper bound on concurrent view lookups and view DDL jobs during setup.
+_VIEW_SETUP_MAX_WORKERS = 8
+
+# Page size requested from BigQuery list_tables during view discovery.
+_VIEW_LIST_PAGE_SIZE = 1000
+
+_ViewTaskItemT = TypeVar("_ViewTaskItemT")
+_ViewTaskResultT = TypeVar("_ViewTaskResultT")
+
+
+def _view_query(ddl: str) -> str:
+  """Returns the query of a ``CREATE OR REPLACE VIEW ... AS`` statement."""
+  return ddl.replace("\r\n", "\n").partition(" AS\n")[2].strip()
+
+
+def _is_interpreter_shutdown_error(exc: RuntimeError) -> bool:
+  """Whether a ThreadPoolExecutor RuntimeError indicates interpreter shutdown."""
+  return sys.is_finalizing() or "interpreter shutdown" in str(exc).lower()
+
+
 # The eval views rebuild event rows into the
 # ``google.cloud.aiplatform.v1beta1.AgentData`` JSON in a ``trace`` column
 # for agent evaluation:
 # - USER_MESSAGE_RECEIVED becomes user text; TOOL_STARTING and HITL_*_REQUEST
-#   a function_call; AGENT_TRANSFER a ``transfer_to_agent`` function_call; and
+#   a function_call; AGENT_TRANSFER a ``transfer_to_agent`` function_call
+#   paired with an empty ``transfer_to_agent`` function_response; and
 #   TOOL_COMPLETED and HITL_*_REQUEST_COMPLETED a function_response whose
 #   non-object result is wrapped as ``{"result": ...}``.  TOOL_ERROR, which is
 #   logged instead of TOOL_COMPLETED when a tool raises, becomes a
@@ -6144,9 +6177,11 @@ WHERE
 #   with ``TO_JSON_STRING``).
 # - An agent's ``instruction`` comes from its latest AGENT_STARTING event.
 #   Where none logged one (a callable ``InstructionProvider`` is not logged as
-#   text), it falls back to ``logged_system_prompt`` from
-#   ``SessionAgentPrompts``, the earliest non-empty ``system_prompt`` logged
-#   for that agent in the session's LLM_REQUEST events.
+#   text), it falls back to ``scoped_system_prompt`` from ``AgentLatest`` (the
+#   earliest non-empty ``system_prompt`` logged for that agent in the turn or
+#   session scope) and then to ``logged_system_prompt`` from
+#   ``SessionAgentPrompts`` (the earliest non-empty ``system_prompt`` logged
+#   for that agent in the session's LLM_REQUEST events).
 # - ``trace`` holds only ``agents`` and ``turns``, and every nested object uses
 #   proto field names only, because unknown fields are rejected.
 # - No output column is named ``status``, avoiding collisions with
@@ -6154,7 +6189,8 @@ WHERE
 # - Tool metrics (``tool_call_count``, ``tool_error_count``,
 #   ``distinct_tools_used`` and the consecutive-call columns) skip the
 #   ``transfer_to_agent`` tool, whose handoff the trace carries as the
-#   AGENT_TRANSFER function_call, and the ``adk_request_credential``,
+#   AGENT_TRANSFER function_call and paired function_response, and the
+#   ``adk_request_credential``,
 #   ``adk_request_confirmation`` and ``adk_request_input`` tools, which the
 #   framework calls to pause for a credential, a confirmation or the user's
 #   input.  A TOOL_STARTING row that names no tool is not a tool call, though
@@ -6273,6 +6309,209 @@ class EventData:
   # on terminal LLM_RESPONSE rows). When set, takes precedence over
   # getattr(source_event, "custom_metadata", None).
   custom_metadata: Optional[collections.abc.Mapping[str, Any]] = None
+  # The row's event time when it is written later than the event happened.
+  _timestamp: datetime | None = field(default=None, repr=False)
+  # Snapshot of ambient OTel SpanContext when captured before deferred emit.
+  _otel_span_context: trace.SpanContext | None = field(default=None, repr=False)
+  # Snapshot of nested AgentTool parent context ``(parent_session_id,
+  # parent_invocation_id)`` when captured before deferred emit; ``None`` means
+  # resolve live from contextvars.
+  _parent_context: tuple[str | None, str | None] | None = field(
+      default=None, repr=False
+  )
+  # When True, ``parent_span_id_override`` is applied even when ``None``
+  # (distinguishing an explicit root-level parent from an unset override).
+  _has_parent_span_id_override: bool = field(default=False, repr=False)
+  # When True, ``_log_event`` skips draining task-local held requests to avoid
+  # re-entrant drains when entered from ``_emit_held_llm_request``.
+  _skip_held_flush: bool = field(default=False, repr=False)
+  # When True, ``_log_event`` admits the row while shutdown is draining held
+  # requests (``_held_shutdown_active``), before ``_is_shutting_down`` flips.
+  _from_shutdown_drain: bool = field(default=False, repr=False)
+
+
+_MAX_HELD_LLM_REQUESTS = 1024
+
+
+@dataclass
+class _DrainProgress:
+  """Tracks claimed vs emitted counts during a shutdown held-request drain."""
+
+  claimed: int = 0
+  emitted: int = 0
+
+  @property
+  def unwritten(self) -> int:
+    return max(0, self.claimed - self.emitted)
+
+
+def _resolve_parent_context(
+    callback_context: CallbackContext,
+) -> tuple[str | None, str | None]:
+  """Returns ``(parent_session_id, parent_invocation_id)`` for nested runs."""
+  records = _span_records_ctx.get()
+  if records and _is_nested_plugin_run(callback_context, records[-1]):
+    # Like the suspended frame, read the parent from its enclosing span: no
+    # invocation is active if the parent's ensure_invocation_span never ran.
+    return (
+        records[-1].session_id or None,
+        records[-1].invocation_id or None,
+    )
+  parent_frame = TraceManager._get_parent_invocation_frame(callback_context)
+  if parent_frame is not None:
+    return (
+        parent_frame.session_id or None,
+        parent_frame.invocation_id or None,
+    )
+  return None, _get_nested_parent_invocation_id(callback_context)
+
+
+@dataclass(eq=False)
+class _HeldLlmRequest:
+  """A model request whose LLM_REQUEST row waits for the request to be final.
+
+  ``written`` lives on the object and is claimed under
+  ``_held_llm_requests_guard`` so that neither a copied context variable nor an
+  event/shutdown drain can write the same request twice.
+  """
+
+  plugin_ref: weakref.ref["BigQueryAgentAnalyticsPlugin"]
+  callback_context: CallbackContext
+  llm_request: LlmRequest
+  timestamp: datetime
+  trace_id: str | None
+  span_id: str | None
+  parent_span_id: str | None
+  invocation_id: str | None
+  event_actions: EventActions | None
+  pre_first_content: Any = None
+  otel_span_context: trace.SpanContext | None = None
+  parent_context: tuple[str | None, str | None] = (None, None)
+  task_ref: weakref.ref[asyncio.Task[Any]] | None = None
+  written: bool = False
+  generation: int = 0
+  pid: int = field(default_factory=os.getpid)
+
+
+_UNSET_INVOCATION_ID: Any = object()
+
+
+def _prune_held_ctx_entries(
+    entries: tuple[tuple[int, _HeldLlmRequest], ...],
+    *,
+    exclude_plugin_key: int | None = None,
+    exclude_invocation_id: Any = _UNSET_INVOCATION_ID,
+) -> tuple[tuple[int, _HeldLlmRequest], ...]:
+  """Drops excluded, written, cross-PID, or GC'd plugin entries."""
+  current_pid = os.getpid()
+  kept: list[tuple[int, _HeldLlmRequest]] = []
+  for k, v in entries:
+    if v.written or v.pid != current_pid or v.plugin_ref() is None:
+      continue
+    if exclude_plugin_key is not None and k == exclude_plugin_key:
+      if (
+          exclude_invocation_id is _UNSET_INVOCATION_ID
+          or v.invocation_id == exclude_invocation_id
+      ):
+        continue
+    kept.append((k, v))
+  return tuple(kept)
+
+
+def _is_finished_held_task(held: _HeldLlmRequest) -> bool:
+  """Returns True when ``held``'s owning task finished or was GC'd."""
+  if held.task_ref is None:
+    return False
+  task = held.task_ref()
+  return task is None or task.done()
+
+
+def _restore_adapter_mutated_request(
+    llm_request: LlmRequest,
+    held: _HeldLlmRequest,
+    *,
+    from_model_boundary: bool = False,
+) -> LlmRequest:
+  """Returns a non-mutating view restoring Gemma 3's prepended prompt turn.
+
+  When draining from a model boundary (``after_model_callback`` /
+  ``on_model_error_callback``), restores Gemma 3's post-callback instruction
+  directly from wire ``contents[0]`` if ``contents[1]`` is identical to the
+  pre-call first content. Fails closed for all other cases (never restoring
+  pre-callback ``system_instruction`` or ``labels`` snapshots for
+  ``computer_use``, ``GEMINI_API``, Gemma 3 empty/rebuilt turns, or explicit
+  context caching) so downstream callback redactions or clears are never
+  undone. For Gemma 3 with function tools,
+  ``Gemma._move_function_calls_into_system_instruction`` appends the
+  function-calling preamble before prepending the instruction turn and rewrites
+  tool call/response history turns to text in place; ``LLM_REQUEST`` therefore
+  logs the adapter-rewritten wire prompt (including that preamble in
+  ``system_prompt``, and leaving the prepended instruction in ``contents[0]``
+  when the original ``contents[0]`` itself was rebuilt by the adapter).
+  """
+  if not from_model_boundary:
+    return llm_request
+
+  config: Any = getattr(llm_request, "config", None)
+  if config is None:
+    return llm_request
+
+  curr_sys_instr = getattr(config, "system_instruction", None)
+  curr_contents: Any = getattr(llm_request, "contents", None)
+  model_name = getattr(llm_request, "model", None)
+  is_gemma = (
+      isinstance(model_name, str)
+      and model_name.startswith("gemma-")
+      and not model_name.startswith("gemma-4")
+  )
+
+  if (
+      not is_gemma
+      or curr_sys_instr
+      or not isinstance(curr_contents, list)
+      or len(curr_contents) <= 1
+      or held.pre_first_content is None
+      or curr_contents[1] is not held.pre_first_content
+  ):
+    return llm_request
+
+  first = curr_contents[0]
+  parts = getattr(first, "parts", None)
+  if (
+      getattr(first, "role", None) != "user"
+      or not isinstance(parts, (list, tuple))
+      or len(parts) != 1
+      or not isinstance((first_text := getattr(parts[0], "text", None)), str)
+  ):
+    return llm_request
+
+  if _is_instance(config, BaseModel):
+    restored_config = config.model_copy(
+        update={"system_instruction": first_text}
+    )
+  else:
+    restored_config = copy.copy(config)
+    restored_config.system_instruction = first_text
+  updates: dict[str, Any] = {
+      "config": restored_config,
+      "contents": list(curr_contents[1:]),
+  }
+
+  if _is_instance(llm_request, BaseModel):
+    return llm_request.model_copy(update=updates)
+  restored_request = copy.copy(llm_request)
+  for field_name, value in updates.items():
+    setattr(restored_request, field_name, value)
+  return restored_request
+
+
+_held_llm_requests_ctx: contextvars.ContextVar[
+    tuple[tuple[int, _HeldLlmRequest], ...]
+] = contextvars.ContextVar("_bq_analytics_held_llm_requests", default=())
+
+_suppress_held_flush_ctx: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "_bq_analytics_suppress_held_flush", default=False
+)
 
 
 async def _close_write_transport_helper(
@@ -6512,6 +6751,17 @@ class BigQueryAgentAnalyticsPlugin(BasePlugin):
     # client and the executor it is not invalidated by shutdown, fork, or
     # pickling, and the check is not repeated once it has passed.
     self._schema_ready = False
+    # Whether the table inspected by the current _ensure_schema_exists pass
+    # carried the adk_schema_version label: None when the pass inspected no
+    # existing table (it created the table, get_table failed, or
+    # auto_schema_upgrade is off), True when the label was present with any
+    # value, and False when it was absent. Each pass resets it, as do fork
+    # and pickling, so it is valid only during that pass and its
+    # on_schema_error callback. Downstream subclass `on_schema_error` callbacks
+    # read this private probe to distinguish ADK-managed tables from
+    # pre-existing foreign tables, so keep its name and semantics stable
+    # alongside unit tests.
+    self._last_upgrade_table_had_schema_version: bool | None = None
     self._offload_disabled_warned = False
     # Workflow observation segments of the runner calls in flight, keyed by
     # invocation ID: before_run_callback opens a call's segment, and
@@ -6522,6 +6772,9 @@ class BigQueryAgentAnalyticsPlugin(BasePlugin):
     # _MAX_IN_FLIGHT_WORKFLOW_SEGMENTS segments, and shutdown() clears it.
     self._workflow_segments: dict[str, _WorkflowObservationSegment] = {}
     self._workflow_segments_guard = threading.Lock()
+    self._held_llm_requests: list[_HeldLlmRequest] = []
+    self._held_llm_requests_guard = threading.Lock()
+    self._held_shutdown_active = False
     self._init_pid = os.getpid()
     _LIVE_PLUGINS.add(self)
 
@@ -7157,6 +7410,14 @@ class BigQueryAgentAnalyticsPlugin(BasePlugin):
     Flushes the processor associated with the current event loop, or the
     background processor when decoupled flushing is enabled.
     """
+    if not _suppress_held_flush_ctx.get():
+      active_inv = _active_invocation_id_ctx.get()
+      await self._write_held_llm_request(
+          invocation_id=(
+              active_inv if active_inv is not None else _UNSET_INVOCATION_ID
+          )
+      )
+    await self._write_matching_held_llm_requests(reclaim_finished=True)
     try:
       self._cleanup_stale_loop_states()
       target_loop = (
@@ -7187,8 +7448,9 @@ class BigQueryAgentAnalyticsPlugin(BasePlugin):
     Reasons are LOSS INCIDENTS, not uniformly dropped rows:
     ``formatter_failed`` and ``content_parse_failed`` mean the row WAS
     written with its content replaced by a sentinel; ``setup_unavailable``,
-    ``shutdown_race``, ``shutdown_timeout``, ``shutdown_cancelled``, and
-    ``stale_loop`` mean the row was never written.
+    ``shutdown_race``, ``shutdown_timeout``, ``shutdown_cancelled``,
+    ``stale_loop``, and ``held_request_emit_failed`` mean the row was never
+    written.
     ``workflow_observation_capacity`` counts workflow observation summaries
     never written because a runner call observed more distinct node paths than
     ``BigQueryLoggerConfig.max_observation_summaries_per_segment`` (exact up to
@@ -7284,11 +7546,21 @@ class BigQueryAgentAnalyticsPlugin(BasePlugin):
     # missing/unready table. A success is remembered in _schema_ready rather
     # than in _started, which every close() clears: a host that builds a
     # short-lived Runner per request over one shared plugin closes it on each
-    # request, and replaying the pass there costs one CREATE OR REPLACE VIEW
-    # per analytics view, on the request path, against a daily quota. A view
-    # that failed leaves the flag False, so the pass runs again.
+    # request, and replaying the pass there would re-run the table check,
+    # list_tables/get_table view lookups, and DDL for any changed views on the
+    # request path. A view that failed leaves the flag False, so the pass runs
+    # again.
     if not self._schema_ready:
-      if await loop.run_in_executor(executor, self._ensure_schema_exists):
+      ensure_schema: Callable[[], bool] = self._ensure_schema_exists
+      if (
+          claimed_generation is not None
+          and getattr(ensure_schema, "__func__", None)
+          is _BASE_ENSURE_SCHEMA_EXISTS
+      ):
+        ensure_schema = functools.partial(
+            self._ensure_schema_exists, generation=claimed_generation
+        )
+      if await loop.run_in_executor(executor, ensure_schema):
         self._schema_ready = True
 
     if not self.parser:
@@ -7385,7 +7657,7 @@ class BigQueryAgentAnalyticsPlugin(BasePlugin):
           exc_info=True,
       )
 
-  def _ensure_schema_exists(self) -> bool:
+  def _ensure_schema_exists(self, *, generation: int | None = None) -> bool:
     """Ensures the BigQuery table exists with the correct schema.
 
     When ``config.auto_schema_upgrade`` is True and the table already
@@ -7395,19 +7667,32 @@ class BigQueryAgentAnalyticsPlugin(BasePlugin):
     A missing or unready table raises. View creation does not, so its
     outcome is reported here instead.
 
+    Args:
+      generation: Lifecycle generation claimed by the caller before any
+        setup ``await``. Defaults to ``self._generation``.
+
     Returns:
       True if the table is ready and every requested view was created,
-      False if a view failed and the pass is worth repeating.
+      False if a view failed and the pass is worth repeating, or if the
+      plugin is shutting down or ``generation`` is stale (without issuing
+      RPCs).
 
     Raises:
       RuntimeError: The client or the schema is not initialized.
       google.cloud.exceptions.GoogleCloudError: The table could not be read
         or created, or a required schema upgrade failed.
     """
+    if self._is_shutting_down or (
+        generation is not None and self._generation != generation
+    ):
+      return False
+    self._last_upgrade_table_had_schema_version = None
     client = self._require_client()
     self._require_schema()
+    if generation is None:
+      generation = self._generation
     try:
-      ready = self._ensure_schema_exists_impl(client)
+      ready = self._ensure_schema_exists_impl(client, generation=generation)
     except Exception as e:
       self._notify_schema_error(e)
       raise
@@ -7415,18 +7700,19 @@ class BigQueryAgentAnalyticsPlugin(BasePlugin):
       self._notify_schema_ready()
     return ready
 
-  def _ensure_schema_exists_impl(self, client: bigquery.Client) -> bool:
+  def _ensure_schema_exists_impl(
+      self, client: bigquery.Client, generation: int | None = None
+  ) -> bool:
     """Table readiness pass; see ``_ensure_schema_exists``."""
+    if generation is None:
+      generation = self._generation
+    if self._view_setup_stopped(client, generation):
+      return False
     try:
       existing_table = client.get_table(self.full_table_id)
       if self.config.auto_schema_upgrade:
         self._maybe_upgrade_schema(existing_table)
-      views_ok = True
-      if self.config.create_views:
-        views_ok = self._create_analytics_views() and views_ok
-      if self.config.create_eval_views:
-        views_ok = self._create_eval_views() and views_ok
-      return views_ok
+      return self._ensure_views(client, generation=generation)
     except cloud_exceptions.NotFound:
       logger.info("Table %s not found, creating table.", self.full_table_id)
       tbl = bigquery.Table(self.full_table_id, schema=self._schema)
@@ -7458,12 +7744,7 @@ class BigQueryAgentAnalyticsPlugin(BasePlugin):
             exc_info=True,
         )
         raise
-      views_ok = True
-      if self.config.create_views:
-        views_ok = self._create_analytics_views() and views_ok
-      if self.config.create_eval_views:
-        views_ok = self._create_eval_views() and views_ok
-      return views_ok
+      return self._ensure_views(client, generation=generation)
     except Exception as e:
       # Fail setup: swallowing control-plane errors here let
       # the plugin mark itself started against a missing/unready table.
@@ -7495,12 +7776,12 @@ class BigQueryAgentAnalyticsPlugin(BasePlugin):
         copy of the existing field with the missing sub-fields
         appended.
     """
-    existing_by_name = {f.name: f for f in existing}
+    existing_by_name = {f.name.lower(): f for f in existing}
     new_fields: list[bq_schema.SchemaField] = []
     updated_records: list[bq_schema.SchemaField] = []
 
     for desired_field in desired:
-      existing_field = existing_by_name.get(desired_field.name)
+      existing_field = existing_by_name.get(desired_field.name.lower())
       if existing_field is None:
         new_fields.append(desired_field)
         continue
@@ -7530,18 +7811,15 @@ class BigQueryAgentAnalyticsPlugin(BasePlugin):
           # Build a merged sub-field list.
           merged_sub = list(existing_field.fields)
           # Replace updated nested records in-place.
-          updated_names = {f.name for f in sub_updated}
+          updated_by_name = {f.name.lower(): f for f in sub_updated}
           merged_sub = [
-              next(u for u in sub_updated if u.name == f.name)
-              if f.name in updated_names
-              else f
-              for f in merged_sub
+              updated_by_name.get(f.name.lower(), f) for f in merged_sub
           ]
           # Append entirely new sub-fields.
           merged_sub.extend(sub_new)
           # Rebuild via API representation to preserve all
           # existing field attributes (policy_tags, etc.).
-          api_repr = existing_field.to_api_repr()
+          api_repr = dict(existing_field.to_api_repr())
           api_repr["fields"] = [sf.to_api_repr() for sf in merged_sub]
           updated_records.append(bq_schema.SchemaField.from_api_repr(api_repr))
 
@@ -7558,13 +7836,14 @@ class BigQueryAgentAnalyticsPlugin(BasePlugin):
         existing_table: The current BigQuery table object.
     """
     schema = self._require_schema()
+    stored_version = (existing_table.labels or {}).get(
+        _SCHEMA_VERSION_LABEL_KEY
+    )
+    self._last_upgrade_table_had_schema_version = stored_version is not None
     new_fields, updated_records = self._schema_fields_match(
         list(existing_table.schema or []), schema
     )
 
-    stored_version = (existing_table.labels or {}).get(
-        _SCHEMA_VERSION_LABEL_KEY
-    )
     # No-op only when there is genuinely nothing to add AND the version label
     # is current. We must NOT early-return on the label alone: ``self._schema``
     # is projection-dependent, so relaxing ``payload_column_denylist``
@@ -7580,12 +7859,10 @@ class BigQueryAgentAnalyticsPlugin(BasePlugin):
 
     if new_fields or updated_records:
       # Build merged top-level schema.
-      updated_names = {f.name for f in updated_records}
+      updated_by_name = {f.name.lower(): f for f in updated_records}
       merged = [
-          next(u for u in updated_records if u.name == f.name)
-          if f.name in updated_names
-          else f
-          for f in existing_table.schema
+          updated_by_name.get(f.name.lower(), f)
+          for f in existing_table.schema or []
       ]
       merged.extend(new_fields)
       existing_table.schema = merged
@@ -7650,19 +7927,9 @@ class BigQueryAgentAnalyticsPlugin(BasePlugin):
       kept.append(expr)
     return kept
 
-  def _create_analytics_views(self) -> bool:
-    """Creates per-event-type BigQuery views (idempotent).
-
-    Each view filters the events table by ``event_type`` and
-    extracts JSON columns into typed, queryable columns.  Uses
-    ``CREATE OR REPLACE VIEW`` so it is safe to call repeatedly.
-    Errors are logged but never raised.
-
-    Returns:
-      True if every view was created, False if any of them failed.
-    """
-    client = self._require_client()
-    created_all = True
+  def _analytics_view_ddl(self) -> dict[str, str]:
+    """Maps each analytics view name to its ``CREATE OR REPLACE VIEW`` DDL."""
+    ddl_by_view: dict[str, str] = {}
     for event_type, extra_cols in _EVENT_VIEW_DEFS.items():
       view_name = self.config.view_prefix + "_" + event_type.lower()
       # Projection-aware views -- drop any derived column whose SQL
@@ -7670,7 +7937,7 @@ class BigQueryAgentAnalyticsPlugin(BasePlugin):
       # Common columns are all protected, so they always remain.
       projected_extra = self._project_view_columns(extra_cols)
       columns = ",\n  ".join(list(_VIEW_COMMON_COLUMNS) + projected_extra)
-      sql = _VIEW_SQL_TEMPLATE.format(
+      ddl_by_view[view_name] = _VIEW_SQL_TEMPLATE.format(
           project=self.project_id,
           dataset=self.dataset_id,
           view_name=view_name,
@@ -7678,22 +7945,344 @@ class BigQueryAgentAnalyticsPlugin(BasePlugin):
           table=self.table_id,
           event_type=event_type,
       )
-      try:
-        client.query(sql).result()
-      except cloud_exceptions.Conflict:
-        logger.debug(
-            "View %s was updated concurrently by another process.",
-            view_name,
-        )
-      except Exception as e:
-        created_all = False
-        logger.error(
-            "Failed to create view %s: %s",
-            view_name,
+    return ddl_by_view
+
+  def _view_setup_stopped(
+      self, client: bigquery.Client, generation: int | None = None
+  ) -> bool:
+    """Whether shutdown has retired the client or generation of a view pass."""
+    return (
+        self._is_shutting_down
+        or self.client is not client
+        or (generation is not None and self._generation != generation)
+    )
+
+  def _run_bounded_view_tasks(
+      self,
+      items: collections.abc.Sequence[_ViewTaskItemT],
+      fn: Callable[[_ViewTaskItemT], _ViewTaskResultT],
+      *,
+      client: bigquery.Client,
+      generation: int | None,
+      task_label: str,
+  ) -> tuple[list[_ViewTaskResultT], bool]:
+    """Runs view setup tasks with bounded parallelism and safe fallbacks.
+
+    Skips thread-pool overhead for a single item, stops submitting when
+    shutdown retires the client or generation, falls back sequentially on
+    thread-limit ``RuntimeError`` without duplicating already-submitted work,
+    and aborts cleanly on interpreter-shutdown ``RuntimeError``.
+
+    Returns:
+      ``(results, aborted_by_shutdown)``.
+    """
+    if not items:
+      return [], False
+    if self._view_setup_stopped(client, generation):
+      return [], True
+    if len(items) == 1:
+      return [fn(items[0])], self._view_setup_stopped(client, generation)
+
+    slots: list[tuple[_ViewTaskResultT] | None] = [None] * len(items)
+    submitted: list[ConcurrentFuture[None]] = []
+    needs_fallback = False
+    shutdown_error: RuntimeError | None = None
+
+    def _run_index(idx: int) -> None:
+      slots[idx] = (fn(items[idx]),)
+
+    try:
+      with ThreadPoolExecutor(
+          max_workers=min(_VIEW_SETUP_MAX_WORKERS, len(items)),
+          thread_name_prefix="bqaa-views",
+      ) as pool:
+        for idx in range(len(items)):
+          if self._view_setup_stopped(client, generation):
+            break
+          try:
+            submitted.append(pool.submit(_run_index, idx))
+          except RuntimeError as e:
+            if _is_interpreter_shutdown_error(e):
+              shutdown_error = e
+            else:
+              logger.warning(
+                  "Could not schedule parallel %s (%s); falling back to"
+                  " sequential execution.",
+                  task_label,
+                  e,
+              )
+              needs_fallback = True
+            break
+    except RuntimeError as e:
+      if _is_interpreter_shutdown_error(e):
+        shutdown_error = e
+      elif not needs_fallback:
+        logger.warning(
+            "Could not schedule parallel %s (%s); falling back to sequential"
+            " execution.",
+            task_label,
             e,
-            exc_info=True,
         )
-    return created_all
+        needs_fallback = True
+
+    for fut in submitted:
+      fut.result()
+
+    if shutdown_error is not None:
+      logger.warning(
+          "Could not schedule parallel %s during interpreter shutdown (%s).",
+          task_label,
+          shutdown_error,
+      )
+      return [slot[0] for slot in slots if slot is not None], True
+
+    if needs_fallback:
+      for idx in range(len(items)):
+        if slots[idx] is not None:
+          continue
+        if self._view_setup_stopped(client, generation):
+          return [slot[0] for slot in slots if slot is not None], True
+        slots[idx] = (fn(items[idx]),)
+
+    return (
+        [slot[0] for slot in slots if slot is not None],
+        self._view_setup_stopped(client, generation),
+    )
+
+  def _stored_view_queries(
+      self,
+      client: bigquery.Client,
+      view_names: collections.abc.Collection[str],
+      generation: int | None = None,
+  ) -> dict[str, str] | None:
+    """Reads the stored query of each named view that exists in the dataset.
+
+    A view that is missing, that cannot be read, or that uses legacy SQL is
+    left out, so that the caller replaces it. Returns None if view setup was
+    stopped by plugin or interpreter shutdown.
+    """
+    if self._view_setup_stopped(client, generation):
+      return None
+    remaining = set(view_names)
+    if not remaining:
+      return {}
+    dataset = f"{self.project_id}.{self.dataset_id}"
+    try:
+      try:
+        tables = client.list_tables(dataset, page_size=_VIEW_LIST_PAGE_SIZE)
+      except TypeError:
+        tables = client.list_tables(dataset)
+      present: list[str] = []
+      for table in tables:
+        if self._view_setup_stopped(client, generation):
+          return None
+        if table.table_id in remaining:
+          remaining.discard(table.table_id)
+          if getattr(table, "table_type", "VIEW") == "VIEW":
+            present.append(table.table_id)
+          if not remaining:
+            break
+    except Exception as e:
+      logger.warning(
+          "Could not list the tables of %s (%s); replacing every view.",
+          dataset,
+          e,
+      )
+      return {}
+
+    def read(view_name: str) -> str | None:
+      if self._view_setup_stopped(client, generation):
+        return None
+      try:
+        view = client.get_table(f"{dataset}.{view_name}")
+      except Exception as e:
+        logger.warning(
+            "Could not read view %s (%s); replacing it.", view_name, e
+        )
+        return None
+      view_query = getattr(view, "view_query", None)
+      if getattr(view, "view_use_legacy_sql", None) is True or not isinstance(
+          view_query, str
+      ):
+        return None
+      return view_query.replace("\r\n", "\n").strip()
+
+    if not present:
+      return {}
+    queries, aborted_by_shutdown = self._run_bounded_view_tasks(
+        present,
+        read,
+        client=client,
+        generation=generation,
+        task_label=f"view lookup for {dataset}",
+    )
+    if aborted_by_shutdown:
+      return None
+    return {
+        view_name: query
+        for view_name, query in zip(present, queries)
+        if query is not None
+    }
+
+  def _ensure_views(
+      self, client: bigquery.Client, generation: int | None = None
+  ) -> bool:
+    """Creates the configured views that are missing or out of date."""
+    if not self.config.create_views and not self.config.create_eval_views:
+      return True
+    if generation is None:
+      generation = self._generation
+    if self._view_setup_stopped(client, generation):
+      return False
+    # Compare __func__ against saved base references so zero-arg subclass
+    # overrides (e.g., monitoring wrappers) and class/instance patches still
+    # run.
+    analytics_overridden = (
+        getattr(self._create_analytics_views, "__func__", None)
+        is not _BASE_CREATE_ANALYTICS_VIEWS
+    )
+    eval_overridden = (
+        getattr(self._create_eval_views, "__func__", None)
+        is not _BASE_CREATE_EVAL_VIEWS
+    )
+    analytics_ddl: dict[str, str] | None = None
+    view_names: list[str] = []
+    if self.config.create_views and not analytics_overridden:
+      analytics_ddl = self._analytics_view_ddl()
+      view_names += analytics_ddl
+    if self.config.create_eval_views and not eval_overridden:
+      view_names += [
+          self.config.view_prefix + "_" + suffix
+          for suffix in ("eval_session", "eval_turn")
+      ]
+    stored: dict[str, str] | None
+    if view_names:
+      stored = self._stored_view_queries(
+          client, frozenset(view_names), generation=generation
+      )
+    else:
+      stored = {}
+    if stored is None or self._view_setup_stopped(client, generation):
+      return False
+    views_ok = True
+    if self.config.create_views:
+      if analytics_overridden:
+        views_ok = self._create_analytics_views() and views_ok
+      else:
+        analytics_ok = self._create_analytics_views_impl(
+            stored,
+            client,
+            generation=generation,
+            ddl_by_view=analytics_ddl,
+        )
+        if analytics_ok is None:
+          return False
+        views_ok = analytics_ok and views_ok
+    if self.config.create_eval_views:
+      if self._view_setup_stopped(client, generation):
+        return False
+      if eval_overridden:
+        views_ok = self._create_eval_views() and views_ok
+      else:
+        views_ok = (
+            self._create_eval_views_impl(stored, client, generation=generation)
+            and views_ok
+        )
+    return views_ok
+
+  def _replace_view(
+      self,
+      client: bigquery.Client,
+      view_name: str,
+      ddl: str,
+      *,
+      generation: int | None = None,
+  ) -> bool:
+    """Runs one ``CREATE OR REPLACE VIEW`` statement; logs instead of raising."""
+    if self._view_setup_stopped(client, generation):
+      return False
+    try:
+      client.query(ddl).result()
+    except cloud_exceptions.Conflict:
+      logger.debug(
+          "View %s was updated concurrently by another process.",
+          view_name,
+      )
+    except Exception as e:
+      logger.error(
+          "Failed to create view %s: %s",
+          view_name,
+          e,
+          exc_info=True,
+      )
+      return False
+    return True
+
+  def _create_analytics_views_impl(
+      self,
+      stored: collections.abc.Mapping[str, str] | None = None,
+      client: bigquery.Client | None = None,
+      generation: int | None = None,
+      ddl_by_view: collections.abc.Mapping[str, str] | None = None,
+  ) -> bool | None:
+    """Creates per-event-type views, skipping any whose stored query matches.
+
+    Returns:
+      True if every view is up to date or created, False if any failed, or
+      None if view setup was stopped by plugin or interpreter shutdown.
+    """
+    client = client or self._require_client()
+    if generation is None:
+      generation = self._generation
+    if self._view_setup_stopped(client, generation):
+      return None
+    if ddl_by_view is None:
+      ddl_by_view = self._analytics_view_ddl()
+    stale = [
+        (view_name, ddl)
+        for view_name, ddl in ddl_by_view.items()
+        if stored is None or stored.get(view_name) != _view_query(ddl)
+    ]
+    if not stale:
+      return True
+    first_ok = True
+    remaining = stale
+    # Run stale[0] synchronously on the calling thread to warm the unlocked
+    # lazy client._http AuthorizedSession before worker threads share client.
+    if stored is None and len(stale) > 1:
+      first_ok = self._replace_view(
+          client, stale[0][0], stale[0][1], generation=generation
+      )
+      if self._view_setup_stopped(client, generation):
+        return None
+      remaining = stale[1:]
+    results, aborted_by_shutdown = self._run_bounded_view_tasks(
+        remaining,
+        lambda view: self._replace_view(
+            client, view[0], view[1], generation=generation
+        ),
+        client=client,
+        generation=generation,
+        task_label="analytics view creation",
+    )
+    if aborted_by_shutdown or self._view_setup_stopped(client, generation):
+      return None
+    if len(results) != len(remaining):
+      return False
+    return first_ok and all(results)
+
+  def _create_analytics_views(self) -> bool:
+    """Creates per-event-type BigQuery views (idempotent).
+
+    Each view filters the events table by ``event_type`` and
+    extracts JSON columns into typed, queryable columns.  Uses
+    ``CREATE OR REPLACE VIEW`` so it is safe to call repeatedly.
+    The statements run concurrently.  Errors are logged but never raised.
+
+    Returns:
+      True if every view was created, False if any of them failed.
+    """
+    return bool(self._create_analytics_views_impl())
 
   async def create_analytics_views(self) -> None:
     """Public async helper to (re-)create all analytics views.
@@ -7757,6 +8346,50 @@ class BigQueryAgentAnalyticsPlugin(BasePlugin):
             f" missing: {sorted(missing_events)}.{hint}"
         )
 
+  def _create_eval_views_impl(
+      self,
+      stored: collections.abc.Mapping[str, str] | None = None,
+      client: bigquery.Client | None = None,
+      generation: int | None = None,
+  ) -> bool:
+    """Creates eval views sequentially, skipping any matching stored query."""
+    client = client or self._require_client()
+    if generation is None:
+      generation = self._generation
+    full_table_id = f"{self.project_id}.{self.dataset_id}.{self.table_id}"
+    created_all = True
+    for view_suffix, build_view_sql in (
+        ("eval_session", _build_eval_session_view_sql),
+        ("eval_turn", _build_eval_turn_view_sql),
+    ):
+      if self._view_setup_stopped(client, generation):
+        return False
+      view_name = self.config.view_prefix + "_" + view_suffix
+      try:
+        sql = build_view_sql(
+            full_table_id,
+            view_prefix=self.config.view_prefix,
+            denied_columns=self._denied_columns,
+        )
+      except Exception as e:
+        created_all = False
+        logger.error(
+            "Failed to create view %s: %s",
+            view_name,
+            e,
+            exc_info=True,
+        )
+        continue
+      if stored is not None and stored.get(view_name) == _view_query(sql):
+        continue
+      if not self._replace_view(client, view_name, sql, generation=generation):
+        if self._view_setup_stopped(client, generation):
+          return False
+        created_all = False
+    if self._view_setup_stopped(client, generation):
+      return False
+    return created_all
+
   def _create_eval_views(self) -> bool:
     """Creates the agent evaluation session and turn views (idempotent).
 
@@ -7767,35 +8400,7 @@ class BigQueryAgentAnalyticsPlugin(BasePlugin):
     Returns:
       True if both views were created, False if either of them failed.
     """
-    client = self._require_client()
-    full_table_id = f"{self.project_id}.{self.dataset_id}.{self.table_id}"
-    created_all = True
-    for view_suffix, build_view_sql in (
-        ("eval_session", _build_eval_session_view_sql),
-        ("eval_turn", _build_eval_turn_view_sql),
-    ):
-      view_name = self.config.view_prefix + "_" + view_suffix
-      try:
-        sql = build_view_sql(
-            full_table_id,
-            view_prefix=self.config.view_prefix,
-            denied_columns=self._denied_columns,
-        )
-        client.query(sql).result()
-      except cloud_exceptions.Conflict:
-        logger.debug(
-            "View %s was updated concurrently by another process.",
-            view_name,
-        )
-      except Exception as e:
-        created_all = False
-        logger.error(
-            "Failed to create view %s: %s",
-            view_name,
-            e,
-            exc_info=True,
-        )
-    return created_all
+    return self._create_eval_views_impl()
 
   async def create_eval_views(self) -> None:
     """Public async helper to (re-)create the agent evaluation views.
@@ -7893,6 +8498,73 @@ class BigQueryAgentAnalyticsPlugin(BasePlugin):
     target_loop.call_soon_threadsafe(_callback)
     return cf
 
+  def _is_shutdown_active(self) -> bool:
+    """Returns True while shutdown is admitted or tearing down runtime state."""
+    return (
+        self._is_shutting_down
+        or self._held_shutdown_active
+        or self._shutdown_future is not None
+    )
+
+  def _is_held_shutdown_deferring_locked(self) -> bool:
+    """Returns True while shutdown owns held-request draining.
+
+    Caller must hold ``self._held_llm_requests_guard``.
+    """
+    return (
+        not self._is_shutting_down
+        and self.config.enabled
+        and (self._held_shutdown_active or self._shutdown_future is not None)
+    )
+
+  def _mark_shutting_down_locked(self) -> None:
+    """Marks the plugin shutting down under ``self._setup_guard``."""
+    self._is_shutting_down = True
+    # Invalidate any in-flight setup: its completion must not
+    # resurrect _started after this method returns.
+    self._generation += 1
+    self._started = False
+
+  async def _drain_held_requests_for_shutdown(
+      self, timeout: float | None
+  ) -> None:
+    """Drains held LLM_REQUEST entries before teardown."""
+    drain_progress = _DrainProgress()
+    drain_loss_counted = False
+    drain_coro = self._write_matching_held_llm_requests(
+        flush_all=True,
+        _progress=drain_progress,
+        from_shutdown_drain=True,
+    )
+    try:
+      if timeout is not None:
+        drain_timeout = max(timeout, 0.0)
+        try:
+          await asyncio.wait_for(drain_coro, timeout=drain_timeout)
+        except asyncio.TimeoutError:
+          with self._held_llm_requests_guard:
+            unclaimed = sum(1 for h in self._held_llm_requests if not h.written)
+            for h in self._held_llm_requests:
+              h.written = True
+            self._held_llm_requests.clear()
+          total_lost = drain_progress.unwritten + unclaimed
+          drain_loss_counted = True
+          if total_lost:
+            self._count_local_drop("shutdown_timeout", total_lost)
+          logger.warning(
+              "Timed out draining held LLM_REQUEST entries after %.1fs"
+              " during shutdown.",
+              drain_timeout,
+          )
+      else:
+        await drain_coro
+    except asyncio.CancelledError:
+      if not drain_loss_counted and drain_progress.unwritten:
+        self._count_local_drop("shutdown_cancelled", drain_progress.unwritten)
+      raise
+    with self._setup_guard:
+      self._mark_shutting_down_locked()
+
   async def shutdown(
       self,
       timeout: float | None = None,
@@ -7908,6 +8580,7 @@ class BigQueryAgentAnalyticsPlugin(BasePlugin):
           credentials. Defaults to False so background transports persist across
           ephemeral request turns.
     """
+    needs_held_drain = False
     while True:
       waiter: Optional["ConcurrentFuture[None]"] = None
       with self._setup_guard:
@@ -7915,16 +8588,21 @@ class BigQueryAgentAnalyticsPlugin(BasePlugin):
         # the lock, two threads could both observe False, both claim
         # shutdown, tear down the same snapshot twice, and double-fold
         # identical drop counters. Exactly one caller per generation gets
-        # past this point.
-        if self._is_shutting_down:
+        # past this point. Coalesce on _shutdown_future so a second caller
+        # cannot flip _is_shutting_down while the owner drains held requests.
+        if self._shutdown_future is not None:
           waiter = self._shutdown_future
+        elif self._is_shutting_down:
+          return
         else:
-          self._is_shutting_down = True
-          # Invalidate any in-flight setup: its completion must not
-          # resurrect _started after this method returns.
-          self._generation += 1
-          self._started = False
           self._shutdown_future = ConcurrentFuture()
+          with self._held_llm_requests_guard:
+            self._held_shutdown_active = True
+            needs_held_drain = self.config.enabled and any(
+                not h.written for h in self._held_llm_requests
+            )
+          if not needs_held_drain:
+            self._mark_shutting_down_locked()
       if waiter is None:
         break  # this caller owns the teardown below
       # Coalesce on the active owner: returning early made a concurrent
@@ -7943,15 +8621,23 @@ class BigQueryAgentAnalyticsPlugin(BasePlugin):
       return
     t = timeout if timeout is not None else self.config.shutdown_timeout
     loop = asyncio.get_running_loop()
-    # Stable snapshot: shutdown used to iterate the live dict, so a
-    # concurrent state publication raised "dictionary changed size during
-    # iteration" and aborted cleanup.
-    with self._loop_states_guard:
-      states_snapshot = dict(self._loop_state_by_loop)
     teardown_completed = False
     teardown_error: Optional[BaseException] = None
     retained_remote_drains = 0
     try:
+      if needs_held_drain:
+        shutdown_deadline = (
+            time.monotonic() + max(t, 0.0) if t is not None else None
+        )
+        await self._drain_held_requests_for_shutdown(t)
+        if shutdown_deadline is not None:
+          t = max(0.0, shutdown_deadline - time.monotonic())
+
+      # Stable snapshot: shutdown used to iterate the live dict, so a
+      # concurrent state publication raised "dictionary changed size during
+      # iteration" and aborted cleanup.
+      with self._loop_states_guard:
+        states_snapshot = dict(self._loop_state_by_loop)
       # Correct Multi-Loop Shutdown:
       # 1. Shutdown current loop's processor directly.
       drained: list[asyncio.AbstractEventLoop] = []
@@ -8227,6 +8913,12 @@ class BigQueryAgentAnalyticsPlugin(BasePlugin):
         # calls that were cancelled and never closed their segment.
         with self._workflow_segments_guard:
           self._workflow_segments.clear()
+        with self._held_llm_requests_guard:
+          self._held_shutdown_active = False
+          if teardown_completed:
+            for held in self._held_llm_requests:
+              held.written = True
+            self._held_llm_requests.clear()
         self._is_shutting_down = False
         self._started = False
         completion, self._shutdown_future = self._shutdown_future, None
@@ -8257,11 +8949,14 @@ class BigQueryAgentAnalyticsPlugin(BasePlugin):
     state["_loop_states_guard"] = None
     state["_drop_counts_guard"] = None
     state["_workflow_segments_guard"] = None
+    state["_held_llm_requests_guard"] = None
     state["client"] = None
     state["_loop_state_by_loop"] = {}
     state["_loop_state_futures"] = {}
     state["_builder_waiters"] = {}
     state["_workflow_segments"] = {}
+    state["_held_llm_requests"] = []
+    state["_held_shutdown_active"] = False
     state["_write_stream_name"] = None
     state["_executor"] = None
     state["offloader"] = None
@@ -8271,6 +8966,7 @@ class BigQueryAgentAnalyticsPlugin(BasePlugin):
     state["_setup_failures"] = 0
     state["_setup_retry_at"] = 0.0
     state["_is_shutting_down"] = False
+    state["_last_upgrade_table_had_schema_version"] = None
     state["_init_pid"] = 0
     return state
 
@@ -8305,11 +9001,15 @@ class BigQueryAgentAnalyticsPlugin(BasePlugin):
     self._loop_states_guard = threading.RLock()
     self._drop_counts_guard = threading.Lock()
     self._workflow_segments_guard = threading.Lock()
+    self._held_llm_requests_guard = threading.Lock()
     self._loop_state_futures = {}
     self._builder_waiters = {}
     # Runner calls in flight are not pickled, and pickles from older code have
     # no segment map.
     self._workflow_segments = {}
+    self._held_llm_requests = []
+    self._held_shutdown_active = False
+    self._last_upgrade_table_had_schema_version = None
     if getattr(self, "config", None) is not None and isinstance(
         getattr(self.config, "__dict__", None), dict
     ):
@@ -8369,12 +9069,24 @@ class BigQueryAgentAnalyticsPlugin(BasePlugin):
     self._generation = 0
     self._loop_states_guard = threading.RLock()
     self._drop_counts_guard = threading.Lock()
+    for held in self._held_llm_requests:
+      held.written = True
+    entries = _held_llm_requests_ctx.get()
+    if entries:
+      pruned_entries = _prune_held_ctx_entries(
+          entries, exclude_plugin_key=id(self)
+      )
+      if len(pruned_entries) != len(entries):
+        _held_llm_requests_ctx.set(pruned_entries)
     self._workflow_segments_guard = threading.Lock()
+    self._held_llm_requests_guard = threading.Lock()
     self.client = None
     self._loop_state_by_loop = {}
     self._loop_state_futures = {}
     self._builder_waiters = {}
     self._workflow_segments = {}
+    self._held_llm_requests = []
+    self._held_shutdown_active = False
     self._write_stream_name = None
     self._executor = None
     self.offloader = None
@@ -8384,6 +9096,7 @@ class BigQueryAgentAnalyticsPlugin(BasePlugin):
     self._setup_failures = 0
     self._setup_retry_at = 0.0
     self._is_shutting_down = False
+    self._last_upgrade_table_had_schema_version = None
     self._init_pid = os.getpid()
 
   def _count_local_drop(self, reason: str, count: int = 1) -> None:
@@ -8793,7 +9506,10 @@ class BigQueryAgentAnalyticsPlugin(BasePlugin):
       trace_id = event_data.trace_id_override
     if event_data.span_id_override is not None:
       span_id = event_data.span_id_override
-    if event_data.parent_span_id_override is not None:
+    if (
+        event_data._has_parent_span_id_override
+        or event_data.parent_span_id_override is not None
+    ):
       parent_span_id = event_data.parent_span_id_override
 
     return trace_id, span_id, parent_span_id
@@ -8910,6 +9626,8 @@ class BigQueryAgentAnalyticsPlugin(BasePlugin):
       self,
       callback_context: CallbackContext,
       source_event: Optional["Event"],
+      *,
+      event_data: EventData | None = None,
   ) -> dict[str, Any]:
     """Builds the ``attributes.adk`` envelope.
 
@@ -8935,24 +9653,16 @@ class BigQueryAgentAnalyticsPlugin(BasePlugin):
     except Exception:
       adk["app_name"] = None
 
-    records = _span_records_ctx.get()
-    if records and _is_nested_plugin_run(callback_context, records[-1]):
-      # Like the suspended frame, read the parent from its enclosing span: no
-      # invocation is active if the parent's ensure_invocation_span never ran.
-      if records[-1].session_id:
-        adk["parent_session_id"] = records[-1].session_id
-      adk["parent_invocation_id"] = records[-1].invocation_id
+    if event_data is not None and event_data._parent_context is not None:
+      parent_session_id, parent_invocation_id = event_data._parent_context
     else:
-      parent_frame = TraceManager._get_parent_invocation_frame(callback_context)
-      if parent_frame is not None:
-        if parent_frame.session_id:
-          adk["parent_session_id"] = parent_frame.session_id
-        if parent_frame.invocation_id:
-          adk["parent_invocation_id"] = parent_frame.invocation_id
-      else:
-        parent_inv_id = _get_nested_parent_invocation_id(callback_context)
-        if parent_inv_id is not None:
-          adk["parent_invocation_id"] = parent_inv_id
+      parent_session_id, parent_invocation_id = _resolve_parent_context(
+          callback_context
+      )
+    if parent_session_id is not None:
+      adk["parent_session_id"] = parent_session_id
+    if parent_invocation_id is not None:
+      adk["parent_invocation_id"] = parent_invocation_id
 
     if source_event is None:
       return adk
@@ -9049,7 +9759,7 @@ class BigQueryAgentAnalyticsPlugin(BasePlugin):
     """
     attrs: dict[str, Any] = dict(event_data.extra_attributes)
     adk_envelope = self._build_adk_envelope(
-        callback_context, event_data.source_event
+        callback_context, event_data.source_event, event_data=event_data
     )
     # Merge producer-supplied adk_extras (long-running pair keys etc.)
     # INTO the adk envelope so consumer SQL on
@@ -9143,7 +9853,11 @@ class BigQueryAgentAnalyticsPlugin(BasePlugin):
         self.config.enable_otel_correlation
         and "attributes" not in self._denied_columns
     ):
-      otel_ctx = trace.get_current_span().get_span_context()
+      otel_ctx = (
+          event_data._otel_span_context
+          if event_data._otel_span_context is not None
+          else trace.get_current_span().get_span_context()
+      )
       if otel_ctx.is_valid:
         attrs["otel"] = {
             "span_id": format(otel_ctx.span_id, "016x"),
@@ -9203,7 +9917,7 @@ class BigQueryAgentAnalyticsPlugin(BasePlugin):
 
   def _workflow_observations_enabled(self) -> bool:
     """Returns whether callbacks may create or mutate observation state."""
-    return self.config.enabled and not self._is_shutting_down
+    return self.config.enabled and not self._is_shutdown_active()
 
   def _record_workflow_node_observation(
       self,
@@ -9333,8 +10047,28 @@ class BigQueryAgentAnalyticsPlugin(BasePlugin):
         event_data: Typed container for structured fields and extra attributes.
           Defaults to ``EventData()`` when not provided.
     """
-    if not self.config.enabled or self._is_shutting_down:
+    allow_during_held_shutdown = (
+        event_data is not None and event_data._from_shutdown_drain
+    )
+    if (
+        not self.config.enabled
+        or self._is_shutting_down
+        or (not allow_during_held_shutdown and self._is_shutdown_active())
+    ):
+      if (
+          self.config.enabled
+          and event_data is not None
+          and event_data._skip_held_flush
+          and not allow_during_held_shutdown
+      ):
+        self._count_local_drop("shutdown_race")
       return
+    if event_data is None or not event_data._skip_held_flush:
+      await self._write_held_llm_request(
+          invocation_id=getattr(
+              callback_context, "invocation_id", _UNSET_INVOCATION_ID
+          )
+      )
     if self._event_type_filtered(event_type):
       return
 
@@ -9402,7 +10136,7 @@ class BigQueryAgentAnalyticsPlugin(BasePlugin):
         raw_content = {"error_traceback": "[REDACTED_SENSITIVE_TEXT]"}
         is_truncated = True
 
-    timestamp = datetime.now(timezone.utc)
+    timestamp = event_data._timestamp or datetime.now(timezone.utc)
     formatter_error: Optional[str] = None
     if self.config.content_formatter:
       formatted: Any = None
@@ -9585,7 +10319,9 @@ class BigQueryAgentAnalyticsPlugin(BasePlugin):
     except RuntimeError:
       self._count_local_drop("shutdown_race")
       return
-    if self._is_shutting_down:
+    if self._is_shutting_down or (
+        not allow_during_held_shutdown and self._is_shutdown_active()
+    ):
       self._count_local_drop("shutdown_race")
       return
     await state.batch_processor.append(row)
@@ -9722,6 +10458,10 @@ class BigQueryAgentAnalyticsPlugin(BasePlugin):
     # it. The synthesized response is a non-partial event; close only that
     # expected top span at this boundary. Streaming chunks stay attached to
     # their live llm_request span until the final response callback.
+    if getattr(event, "partial", None) is not True:
+      await self._write_matching_held_llm_requests(
+          event_actions=getattr(event, "actions", None)
+      )
     if getattr(
         event, "partial", None
     ) is not True and not _is_foreign_invocation_stack(
@@ -10220,6 +10960,9 @@ class BigQueryAgentAnalyticsPlugin(BasePlugin):
     """
     callback_ctx: Optional[CallbackContext] = None
     try:
+      await self._write_matching_held_llm_requests(
+          invocation_id=invocation_context.invocation_id
+      )
       TraceManager._unwind_to_invocation(invocation_context.invocation_id)
       # Capture trace_id BEFORE popping the invocation-root span so
       # that INVOCATION_COMPLETED shares the same trace_id as all
@@ -10257,7 +11000,11 @@ class BigQueryAgentAnalyticsPlugin(BasePlugin):
       # Flush before returning if configured; otherwise the background batch
       # writer drains the queue.
       if self.config.flush_on_run_end:
-        await self.flush()
+        suppress_token = _suppress_held_flush_ctx.set(True)
+        try:
+          await self.flush()
+        finally:
+          _suppress_held_flush_ctx.reset(suppress_token)
 
   @_safe_callback
   async def before_agent_callback(
@@ -10365,9 +11112,16 @@ class BigQueryAgentAnalyticsPlugin(BasePlugin):
         agent: The agent instance.
         callback_context: The callback context.
     """
+    await self._write_held_llm_request(
+        invocation_id=callback_context.invocation_id
+    )
     TraceManager._unwind_to_invocation(callback_context.invocation_id)
-    span_id, duration = TraceManager.pop_span()
-    parent_span_id, _ = TraceManager.get_current_span_and_parent()
+    if not _is_foreign_invocation_stack(callback_context.invocation_id):
+      TraceManager.pop_span(expected_kind="llm_request")
+      span_id, duration = TraceManager.pop_span()
+      parent_span_id, _ = TraceManager.get_current_span_and_parent()
+    else:
+      span_id, duration, parent_span_id = None, None, None
 
     await self._log_event(
         "AGENT_COMPLETED",
@@ -10388,72 +11142,356 @@ class BigQueryAgentAnalyticsPlugin(BasePlugin):
   ) -> None:
     """Callback before LLM call.
 
-    Logs the LLM request details including:
-    1. Prompt content
-    2. System instruction (if available)
-
-    The content is formatted as 'Prompt: {prompt} | System Prompt:
-    {system_prompt}'.
+    Opens the ``llm_request`` span and holds the request so ``LLM_REQUEST`` is
+    emitted at the first subsequent plugin boundary (such as
+    ``after_model_callback``, ``on_model_error_callback``,
+    ``on_event_callback``, ``after_agent_callback``,
+    ``on_agent_error_callback``, ``after_run_callback``,
+    ``on_run_error_callback``, ``flush``, or ``shutdown``). Deferring emission
+    lets ``LLM_REQUEST`` capture in-place mutations from later plugins and
+    agent ``before_model_callback`` hooks across all callers without changing
+    framework interfaces.
     """
+    await self._write_held_llm_request(
+        invocation_id=callback_context.invocation_id
+    )
 
     # Defensive cleanup for a short-circuited request whose synthesized
     # event was not observed (for example, an abnormal generator exit).
     # expected_kind prevents this from disturbing the parent agent or
     # invocation span.
     TraceManager._unwind_to_invocation(callback_context.invocation_id)
-    TraceManager.pop_span(expected_kind="llm_request")
+    if not _is_foreign_invocation_stack(callback_context.invocation_id):
+      TraceManager.pop_span(expected_kind="llm_request")
 
-    # 5. Attributes (Config & Tools)
-    attributes: dict[str, Any] = {}
-    tools_truncated = False
-    if llm_request.config:
-      config_dict = {}
-      for field_name in [
-          "temperature",
-          "top_p",
-          "top_k",
-          "candidate_count",
-          "max_output_tokens",
-          "stop_sequences",
-          "presence_penalty",
-          "frequency_penalty",
-          "response_mime_type",
-          "response_schema",
-          "seed",
-          "response_logprobs",
-          "logprobs",
-      ]:
-        val = getattr(llm_request.config, field_name, None)
-        if val is not None:
-          config_dict[field_name] = val
-
-      if config_dict:
-        attributes["llm_config"] = config_dict
-
-      if labels := getattr(llm_request.config, "labels", None):
-        attributes["labels"] = labels
-
-    if hasattr(llm_request, "tools_dict") and llm_request.tools_dict:
-      # Route tool declarations through the shared safety pipeline so unbounded
-      # descriptions / parameter schemas are size-capped and sensitive keys are
-      # redacted, consistent with every other captured attribute.
-      tools, tools_truncated = _recursive_smart_truncate(
-          _extract_tool_declarations(llm_request.tools_dict),
-          self.config.max_content_length,
-      )
-      attributes["tools"] = tools
+    will_hold = (
+        self.config.enabled
+        and not self._is_shutdown_active()
+        and not self._event_type_filtered("LLM_REQUEST")
+    )
+    parent_context = (
+        _resolve_parent_context(callback_context) if will_hold else (None, None)
+    )
 
     TraceManager.push_span(callback_context, "llm_request")
-    await self._log_event(
-        "LLM_REQUEST",
-        callback_context,
-        raw_content=llm_request,
-        is_truncated=tools_truncated,
-        event_data=EventData(
-            model=llm_request.model,
-            extra_attributes=attributes,
-        ),
+    if not will_hold:
+      return
+    trace_id, span_id, parent_span_id = self._resolve_ids(
+        EventData(), callback_context
     )
+    raw_contents = getattr(llm_request, "contents", None)
+    pre_first_content = (
+        raw_contents[0]
+        if isinstance(raw_contents, (list, tuple)) and raw_contents
+        else None
+    )
+    otel_span_context = (
+        trace.get_current_span().get_span_context()
+        if self.config.enable_otel_correlation
+        else None
+    )
+    held = _HeldLlmRequest(
+        plugin_ref=weakref.ref(self),
+        callback_context=callback_context,
+        llm_request=llm_request,
+        timestamp=datetime.now(timezone.utc),
+        trace_id=trace_id,
+        span_id=span_id,
+        parent_span_id=parent_span_id,
+        invocation_id=callback_context.invocation_id,
+        event_actions=getattr(callback_context, "_event_actions", None),
+        pre_first_content=pre_first_content,
+        otel_span_context=otel_span_context,
+        parent_context=parent_context,
+    )
+    task = asyncio.current_task()
+    current_pid = os.getpid()
+    reclaimed_finished: list[_HeldLlmRequest] = []
+    with self._held_llm_requests_guard:
+      if self._is_shutdown_active():
+        return
+      held.generation = self._generation
+      if task is not None:
+        held.task_ref = weakref.ref(task)
+      if len(self._held_llm_requests) >= _MAX_HELD_LLM_REQUESTS:
+        live_unwritten: list[_HeldLlmRequest] = []
+        for entry in self._held_llm_requests:
+          if entry.written or entry.pid != current_pid:
+            entry.written = True
+            continue
+          if _is_finished_held_task(entry):
+            entry.written = True
+            reclaimed_finished.append(entry)
+          else:
+            live_unwritten.append(entry)
+        if len(live_unwritten) >= _MAX_HELD_LLM_REQUESTS:
+          evicted_count = len(live_unwritten) - (_MAX_HELD_LLM_REQUESTS - 1)
+          logger.warning(
+              "Dropping cross-task and shutdown tracking for the oldest %d"
+              " held LLM_REQUEST entry(s) after reaching cap %d; same-task"
+              " boundaries may still emit them.",
+              evicted_count,
+              _MAX_HELD_LLM_REQUESTS,
+          )
+          live_unwritten = live_unwritten[evicted_count:]
+        self._held_llm_requests = live_unwritten
+      self._held_llm_requests.append(held)
+
+    plugin_key = id(self)
+    current = _prune_held_ctx_entries(
+        _held_llm_requests_ctx.get(),
+        exclude_plugin_key=plugin_key,
+        exclude_invocation_id=callback_context.invocation_id,
+    )
+    _held_llm_requests_ctx.set(current + ((plugin_key, held),))
+
+    if reclaimed_finished:
+      emitted_reclaimed = 0
+      try:
+        for finished_entry in reclaimed_finished:
+          await self._emit_held_llm_request(finished_entry)
+          emitted_reclaimed += 1
+      finally:
+        unemitted = len(reclaimed_finished) - emitted_reclaimed
+        if unemitted > 0 and self.config.enabled:
+          self._count_local_drop("held_request_emit_failed", unemitted)
+
+  def _claim_held_llm_request_locked(self, held: _HeldLlmRequest) -> bool:
+    """Marks ``held`` written once under ``_held_llm_requests_guard``."""
+    if self._is_held_shutdown_deferring_locked():
+      return False
+    self._held_llm_requests = [
+        h for h in self._held_llm_requests if h is not held
+    ]
+    if held.written or held.pid != os.getpid():
+      held.written = True
+      return False
+    held.written = True
+    return True
+
+  def _claim_held_llm_request(self, held: _HeldLlmRequest) -> bool:
+    """Marks ``held`` written once and removes it from the active list."""
+    with self._held_llm_requests_guard:
+      return self._claim_held_llm_request_locked(held)
+
+  @_safe_callback
+  async def _write_held_llm_request(
+      self,
+      *,
+      response_cache_metadata: CacheMetadata | None = None,
+      invocation_id: Any = _UNSET_INVOCATION_ID,
+      from_model_boundary: bool = False,
+  ) -> None:
+    """Writes held ``LLM_REQUEST`` row(s) on the current task."""
+    with self._held_llm_requests_guard:
+      if self._is_held_shutdown_deferring_locked():
+        return
+    plugin_key = id(self)
+    current_pid = os.getpid()
+    entries = _held_llm_requests_ctx.get()
+    matched: list[_HeldLlmRequest] = []
+    kept: list[tuple[int, _HeldLlmRequest]] = []
+    pruned = False
+    for k, v in entries:
+      if v.written or v.pid != current_pid or v.plugin_ref() is None:
+        pruned = True
+      elif (
+          k == plugin_key
+          and v.plugin_ref() is self
+          and (
+              invocation_id is _UNSET_INVOCATION_ID
+              or v.invocation_id == invocation_id
+          )
+      ):
+        matched.append(v)
+        pruned = True
+      else:
+        kept.append((k, v))
+    if pruned:
+      _held_llm_requests_ctx.set(tuple(kept))
+    for held in matched:
+      if self._claim_held_llm_request(held):
+        await self._emit_held_llm_request(
+            held,
+            response_cache_metadata=response_cache_metadata,
+            from_model_boundary=from_model_boundary,
+        )
+
+  @_safe_callback
+  async def _write_matching_held_llm_requests(
+      self,
+      *,
+      event_actions: EventActions | None = None,
+      invocation_id: str | None = None,
+      flush_all: bool = False,
+      reclaim_finished: bool = False,
+      _progress: _DrainProgress | None = None,
+      from_shutdown_drain: bool = False,
+  ) -> None:
+    """Claims and emits held requests matching a cross-task drain.
+
+    Matches entries by ``event_actions`` identity, ``invocation_id``, finished
+    or GC'd owning task (when ``reclaim_finished`` is True), or all remaining
+    entries (when ``flush_all`` is True during shutdown).
+    """
+    current_pid = os.getpid()
+    with self._held_llm_requests_guard:
+      if not flush_all and self._is_held_shutdown_deferring_locked():
+        return
+      matched: list[_HeldLlmRequest] = []
+      remaining: list[_HeldLlmRequest] = []
+      for held in self._held_llm_requests:
+        if held.written or held.pid != current_pid:
+          held.written = True
+          continue
+        is_match = (
+            flush_all
+            or (
+                event_actions is not None
+                and held.event_actions is event_actions
+            )
+            or (
+                invocation_id is not None
+                and held.invocation_id == invocation_id
+            )
+            or (reclaim_finished and _is_finished_held_task(held))
+        )
+        if is_match:
+          held.written = True
+          matched.append(held)
+        else:
+          remaining.append(held)
+      self._held_llm_requests = remaining
+      if _progress is not None:
+        _progress.claimed += len(matched)
+    entries = _held_llm_requests_ctx.get()
+    if entries:
+      pruned_entries = _prune_held_ctx_entries(entries)
+      if len(pruned_entries) != len(entries):
+        _held_llm_requests_ctx.set(pruned_entries)
+    emitted = 0
+    try:
+      for held in matched:
+        await self._emit_held_llm_request(
+            held, from_shutdown_drain=from_shutdown_drain
+        )
+        emitted += 1
+        if _progress is not None:
+          _progress.emitted += 1
+    finally:
+      if _progress is None and self.config.enabled:
+        unemitted = len(matched) - emitted
+        if unemitted > 0:
+          self._count_local_drop("held_request_emit_failed", unemitted)
+
+  async def _emit_held_llm_request(
+      self,
+      held: _HeldLlmRequest,
+      *,
+      response_cache_metadata: CacheMetadata | None = None,
+      from_model_boundary: bool = False,
+      from_shutdown_drain: bool = False,
+  ) -> None:
+    """Serializes and logs an already-claimed ``_HeldLlmRequest``."""
+    try:
+      if held.generation != self._generation or (
+          not from_shutdown_drain and self._is_shutdown_active()
+      ):
+        if self.config.enabled:
+          self._count_local_drop("shutdown_race", 1)
+        return
+      llm_request = held.llm_request
+
+      # 5. Attributes (Config & Tools)
+      attributes: dict[str, Any] = {}
+      tools_truncated = False
+      if llm_request.config:
+        config_dict = {}
+        for field_name in [
+            "temperature",
+            "top_p",
+            "top_k",
+            "candidate_count",
+            "max_output_tokens",
+            "stop_sequences",
+            "presence_penalty",
+            "frequency_penalty",
+            "response_mime_type",
+            "response_schema",
+            "seed",
+            "response_logprobs",
+            "logprobs",
+        ]:
+          val = getattr(llm_request.config, field_name, None)
+          if val is not None:
+            config_dict[field_name] = val
+
+        if config_dict:
+          attributes["llm_config"] = config_dict
+
+      labels = getattr(getattr(llm_request, "config", None), "labels", None)
+      if labels:
+        attributes["labels"] = labels
+
+      if hasattr(llm_request, "tools_dict") and llm_request.tools_dict:
+        # Route tool declarations through the shared safety pipeline so
+        # unbounded descriptions/schemas are size-capped and sensitive keys
+        # are redacted, consistent with every other captured attribute.
+        tools, tools_truncated = _recursive_smart_truncate(
+            _extract_tool_declarations(llm_request.tools_dict),
+            self.config.max_content_length,
+        )
+        attributes["tools"] = tools
+
+      cached_content = getattr(
+          getattr(llm_request, "config", None), "cached_content", None
+      )
+      active_cache_meta = None
+      if isinstance(cached_content, str) and cached_content:
+        attributes["cached_content"] = cached_content
+        request_cache_meta = getattr(llm_request, "cache_metadata", None)
+        if (
+            response_cache_metadata is not None
+            and getattr(response_cache_metadata, "cache_name", None)
+            == cached_content
+        ):
+          active_cache_meta = response_cache_metadata
+        elif (
+            request_cache_meta is not None
+            and getattr(request_cache_meta, "cache_name", None)
+            == cached_content
+        ):
+          active_cache_meta = request_cache_meta
+
+      raw_content = _restore_adapter_mutated_request(
+          llm_request, held, from_model_boundary=from_model_boundary
+      )
+
+      await self._log_event(
+          "LLM_REQUEST",
+          held.callback_context,
+          raw_content=raw_content,
+          is_truncated=tools_truncated,
+          event_data=EventData(
+              model=llm_request.model,
+              cache_metadata=active_cache_meta,
+              extra_attributes=attributes,
+              trace_id_override=held.trace_id,
+              span_id_override=held.span_id,
+              parent_span_id_override=held.parent_span_id,
+              _has_parent_span_id_override=True,
+              _skip_held_flush=True,
+              _from_shutdown_drain=from_shutdown_drain,
+              _timestamp=held.timestamp,
+              _otel_span_context=held.otel_span_context,
+              _parent_context=held.parent_context,
+          ),
+      )
+    except Exception:
+      self._count_local_drop("held_request_emit_failed", 1)
+      logger.exception(
+          "BigQuery analytics plugin error in _emit_held_llm_request; skipping."
+      )
 
   @_safe_callback
   async def after_model_callback(
@@ -10575,6 +11613,13 @@ class BigQueryAgentAnalyticsPlugin(BasePlugin):
         cache_type = "implicit"
       extra_attributes["cache_type"] = cache_type
 
+    if self.config.enabled and not self._is_shutdown_active():
+      await self._write_held_llm_request(
+          response_cache_metadata=cache_metadata,
+          invocation_id=callback_context.invocation_id,
+          from_model_boundary=True,
+      )
+
     await self._log_event(
         "LLM_RESPONSE",
         callback_context,
@@ -10633,6 +11678,11 @@ class BigQueryAgentAnalyticsPlugin(BasePlugin):
     parent_span_id = (
         TraceManager.get_current_span_id() if span_id is not None else None
     )
+    if self.config.enabled and not self._is_shutdown_active():
+      await self._write_held_llm_request(
+          invocation_id=callback_context.invocation_id,
+          from_model_boundary=True,
+      )
 
     await self._log_event(
         "LLM_ERROR",
@@ -10981,11 +12031,18 @@ class BigQueryAgentAnalyticsPlugin(BasePlugin):
         callback_context: The callback context.
         error: The exception that escaped agent execution.
     """
-    TraceManager._unwind_to_invocation(callback_context.invocation_id)
-    span_id, duration = TraceManager.pop_span(expected_kind="agent")
-    parent_span_id = (
-        TraceManager.get_current_span_id() if span_id is not None else None
+    await self._write_held_llm_request(
+        invocation_id=callback_context.invocation_id
     )
+    TraceManager._unwind_to_invocation(callback_context.invocation_id)
+    if not _is_foreign_invocation_stack(callback_context.invocation_id):
+      TraceManager.pop_span(expected_kind="llm_request")
+      span_id, duration = TraceManager.pop_span(expected_kind="agent")
+      parent_span_id = (
+          TraceManager.get_current_span_id() if span_id is not None else None
+      )
+    else:
+      span_id, duration, parent_span_id = None, None, None
 
     error_tb = "".join(
         traceback_module.format_exception(
@@ -11023,6 +12080,9 @@ class BigQueryAgentAnalyticsPlugin(BasePlugin):
     """
     callback_ctx: Optional[CallbackContext] = None
     try:
+      await self._write_matching_held_llm_requests(
+          invocation_id=invocation_context.invocation_id
+      )
       TraceManager._unwind_to_invocation(invocation_context.invocation_id)
       callback_ctx = CallbackContext(invocation_context)
       await self._drain_workflow_node_observations(
@@ -11064,7 +12124,18 @@ class BigQueryAgentAnalyticsPlugin(BasePlugin):
           invocation_context.invocation_id, callback_ctx
       )
       if self.config.flush_on_run_end:
-        await self.flush()
+        suppress_token = _suppress_held_flush_ctx.set(True)
+        try:
+          await self.flush()
+        finally:
+          _suppress_held_flush_ctx.reset(suppress_token)
+
+
+_BASE_ENSURE_SCHEMA_EXISTS = BigQueryAgentAnalyticsPlugin._ensure_schema_exists
+_BASE_CREATE_ANALYTICS_VIEWS = (
+    BigQueryAgentAnalyticsPlugin._create_analytics_views
+)
+_BASE_CREATE_EVAL_VIEWS = BigQueryAgentAnalyticsPlugin._create_eval_views
 
 
 async def close_shared_background_transports(timeout: float = 10.0) -> None:

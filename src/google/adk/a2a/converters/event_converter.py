@@ -18,8 +18,6 @@ from collections.abc import Callable
 import json
 import logging
 from typing import Any
-from typing import List
-from typing import Optional
 
 from a2a.server.events import Event as A2AEvent
 from a2a.types import Message
@@ -34,6 +32,7 @@ from ...agents.invocation_context import InvocationContext
 from ...events._internal_metadata import public_metadata
 from ...events.event import Event
 from ...utils._function_call_names import REQUEST_EUC_FUNCTION_CALL_NAME
+from ._file_uri_policy import DisallowedFileUriError
 from .part_converter import A2A_DATA_PART_METADATA_IS_LONG_RUNNING_KEY
 from .part_converter import A2A_DATA_PART_METADATA_TYPE_FUNCTION_CALL
 from .part_converter import A2A_DATA_PART_METADATA_TYPE_KEY
@@ -43,6 +42,7 @@ from .part_converter import convert_genai_part_to_a2a_part
 from .part_converter import GenAIPartToA2APartConverter
 from .utils import _get_adk_metadata_key
 from .utils import _is_failed_status
+from .utils import A2A_CLIENT_ERROR_CODE
 from .utils import A2A_TASK_FAILED_ERROR_CODE
 from .utils import A2A_TASK_FAILED_ERROR_MESSAGE
 
@@ -64,7 +64,10 @@ def _extract_text_from_event(event: Event) -> str:
 
 def _mark_a2a_task_failed(event: Event) -> Event:
   """Marks an event produced from a failed A2A task."""
-  if not event.error_code:
+  if not event.error_code or event.error_code == A2A_CLIENT_ERROR_CODE:
+    # A2A_CLIENT_ERROR describes a failure on the caller's own client hop, so a
+    # relayed one from a remote agent's nested hop is a remote task failure to
+    # this caller.
     event.error_code = A2A_TASK_FAILED_ERROR_CODE
   if not event.error_message:
     event.error_message = (
@@ -77,11 +80,11 @@ AdkEventToA2AEventsConverter = Callable[
     [
         Event,
         InvocationContext,
-        Optional[str],
-        Optional[str],
+        str | None,
+        str | None,
         GenAIPartToA2APartConverter,
     ],
-    List[A2AEvent],
+    list[A2AEvent],
 ]
 """A callable that converts an ADK Event into a list of A2A events.
 
@@ -227,8 +230,8 @@ def _process_long_running_tool(a2a_part: A2APart, event: Event) -> None:
 
 def convert_a2a_task_to_event(
     a2a_task: Task,
-    author: Optional[str] = None,
-    invocation_context: Optional[InvocationContext] = None,
+    author: str | None = None,
+    invocation_context: InvocationContext | None = None,
     part_converter: A2APartToGenAIPartConverter = convert_a2a_part_to_genai_part,
 ) -> Event:
   """Converts an A2A task to an ADK event.
@@ -322,8 +325,8 @@ def convert_a2a_task_to_event(
 
 def convert_a2a_message_to_event(
     a2a_message: Message,
-    author: Optional[str] = None,
-    invocation_context: Optional[InvocationContext] = None,
+    author: str | None = None,
+    invocation_context: InvocationContext | None = None,
     part_converter: A2APartToGenAIPartConverter = convert_a2a_part_to_genai_part,
 ) -> Event:
   """Converts an A2A message to an ADK event.
@@ -372,7 +375,7 @@ def convert_a2a_message_to_event(
         if not isinstance(parts, list):
           parts = [parts] if parts else []
         if not parts:
-          logger.warning("Failed to convert A2A part, skipping: %s", a2a_part)
+          logger.warning("Skipping an A2A part with no GenAI equivalent")
           continue
 
         # Check for long-running tools
@@ -392,15 +395,15 @@ def convert_a2a_message_to_event(
 
         output_parts.extend(parts)
 
+      except DisallowedFileUriError:
+        continue
       except Exception as e:
         logger.error("Failed to convert A2A part: %s, error: %s", a2a_part, e)
         # Continue processing other parts instead of failing completely
         continue
 
     if not output_parts:
-      logger.warning(
-          "No parts could be converted from A2A message %s", a2a_message
-      )
+      logger.warning("No parts could be converted from A2A message")
 
     return Event(
         invocation_id=(
@@ -429,7 +432,7 @@ def convert_event_to_a2a_message(
     invocation_context: InvocationContext | None = None,
     role: Any = _compat.ROLE_AGENT,
     part_converter: GenAIPartToA2APartConverter = convert_genai_part_to_a2a_part,
-) -> Optional[Message]:
+) -> Message | None:
   """Converts an ADK event to an A2A message.
 
   Args:
@@ -475,8 +478,8 @@ def convert_event_to_a2a_message(
 def _create_error_status_event(
     event: Event,
     invocation_context: InvocationContext,
-    task_id: Optional[str] = None,
-    context_id: Optional[str] = None,
+    task_id: str | None = None,
+    context_id: str | None = None,
 ) -> TaskStatusUpdateEvent:
   """Creates a TaskStatusUpdateEvent for error scenarios.
 
@@ -517,8 +520,8 @@ def _create_status_update_event(
     message: Message,
     invocation_context: InvocationContext,
     event: Event,
-    task_id: Optional[str] = None,
-    context_id: Optional[str] = None,
+    task_id: str | None = None,
+    context_id: str | None = None,
 ) -> TaskStatusUpdateEvent:
   """Creates a TaskStatusUpdateEvent for running scenarios.
 
@@ -576,13 +579,19 @@ def _create_status_update_event(
   )
 
 
+def _has_session_delta(event: Event) -> bool:
+  """Returns whether the event changes session state or artifacts."""
+  actions = event.actions
+  return bool(actions and (actions.state_delta or actions.artifact_delta))
+
+
 def convert_event_to_a2a_events(
     event: Event,
     invocation_context: InvocationContext,
-    task_id: Optional[str] = None,
-    context_id: Optional[str] = None,
+    task_id: str | None = None,
+    context_id: str | None = None,
     part_converter: GenAIPartToA2APartConverter = convert_genai_part_to_a2a_part,
-) -> List[A2AEvent]:
+) -> list[A2AEvent]:
   """Converts a GenAI event to a list of A2A events.
 
   Args:
@@ -603,7 +612,7 @@ def convert_event_to_a2a_events(
   if not invocation_context:
     raise ValueError("Invocation context cannot be None")
 
-  a2a_events: List[A2AEvent] = []
+  a2a_events: list[A2AEvent] = []
 
   try:
     # Handle error scenarios
@@ -627,6 +636,19 @@ def convert_event_to_a2a_events(
           message, invocation_context, event, task_id, context_id
       )
       a2a_events.append(running_event)
+    elif not a2a_events and _has_session_delta(event):
+      # An event with no content can still change state or save an artifact
+      # (e.g. an agent callback or the built-in code executor). Report it as a
+      # working update so after_event interceptors and the client see it.
+      a2a_events.append(
+          _compat.make_task_status_update_event(
+              task_id=task_id,
+              context_id=context_id,
+              status=_compat.make_task_status(_compat.TS_WORKING),
+              final=False,
+              metadata=_get_context_metadata(event, invocation_context),
+          )
+      )
 
   except Exception as e:
     logger.error("Failed to convert event to A2A events: %s", e)

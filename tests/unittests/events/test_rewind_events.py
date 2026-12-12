@@ -14,6 +14,7 @@
 
 from __future__ import annotations
 
+from google.adk.events import _rewind_events
 from google.adk.events import get_active_events
 from google.adk.events.event import Event
 from google.adk.events.event_actions import EventActions
@@ -128,3 +129,7 @@ def test_get_active_events_preserves_chronological_order():
   result = get_active_events(events)
 
   assert [e.invocation_id for e in result] == ["inv-1", "inv-2", "inv-5"]
+
+
+def test_legacy_apply_rewinds_alias():
+  assert _rewind_events._apply_rewinds is get_active_events

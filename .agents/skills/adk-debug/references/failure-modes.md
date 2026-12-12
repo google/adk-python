@@ -100,7 +100,7 @@ from google.adk.agents.run_config import RunConfig, ToolThreadPoolConfig
 run_config = RunConfig(tool_thread_pool_config=ToolThreadPoolConfig())  # 4 workers
 ```
 
-Source: `_resolve_sync_callable_runner` in
+Source: `resolve_sync_callable_runner` in
 `src/google/adk/utils/_sync_runner.py`, `FunctionTool._invoke_callable` in
 `src/google/adk/tools/function_tool.py`, and `_call_tool_in_thread_pool` in
 `src/google/adk/flows/llm_flows/tools/_thread_pool.py`.

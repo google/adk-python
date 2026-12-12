@@ -20,6 +20,7 @@ from google.adk.flows.llm_flows.base_llm_flow import BaseLlmFlow
 from google.adk.live import _live_llm_flow
 from google.adk.live import LiveRequest
 from google.adk.live import LiveRequestQueue
+from google.adk.live._context_updater import ContextUpdater
 from google.adk.models.llm_request import LlmRequest
 from google.genai import types
 import pytest
@@ -75,8 +76,19 @@ async def test_send_to_model_with_disabled_vad(test_blob, mock_llm_connection):
   invocation_context.live_request_queue.close()
 
   # Run send_to_model
+  llm_request = LlmRequest()
+  context_updater = ContextUpdater(
+      flow=flow,
+      llm_connection=mock_llm_connection,
+      invocation_context=invocation_context,
+      llm_request=llm_request,
+  )
   await _live_llm_flow.send_to_model(
-      flow, mock_llm_connection, invocation_context, LlmRequest()
+      flow,
+      mock_llm_connection,
+      invocation_context,
+      llm_request,
+      context_updater,
   )
 
   mock_llm_connection.send_realtime.assert_called_once_with(test_blob)
@@ -111,8 +123,19 @@ async def test_send_to_model_with_enabled_vad(test_blob, mock_llm_connection):
   invocation_context.live_request_queue.close()
 
   # Run send_to_model
+  llm_request = LlmRequest()
+  context_updater = ContextUpdater(
+      flow=flow,
+      llm_connection=mock_llm_connection,
+      invocation_context=invocation_context,
+      llm_request=llm_request,
+  )
   await _live_llm_flow.send_to_model(
-      flow, mock_llm_connection, invocation_context, LlmRequest()
+      flow,
+      mock_llm_connection,
+      invocation_context,
+      llm_request,
+      context_updater,
   )
 
   mock_llm_connection.send_realtime.assert_called_once_with(test_blob)
@@ -139,8 +162,19 @@ async def test_send_to_model_without_realtime_config(
   invocation_context.live_request_queue.close()
 
   # Run send_to_model
+  llm_request = LlmRequest()
+  context_updater = ContextUpdater(
+      flow=flow,
+      llm_connection=mock_llm_connection,
+      invocation_context=invocation_context,
+      llm_request=llm_request,
+  )
   await _live_llm_flow.send_to_model(
-      flow, mock_llm_connection, invocation_context, LlmRequest()
+      flow,
+      mock_llm_connection,
+      invocation_context,
+      llm_request,
+      context_updater,
   )
 
   mock_llm_connection.send_realtime.assert_called_once_with(test_blob)
@@ -174,8 +208,19 @@ async def test_send_to_model_with_none_automatic_activity_detection(
   invocation_context.live_request_queue.close()
 
   # Run send_to_model
+  llm_request = LlmRequest()
+  context_updater = ContextUpdater(
+      flow=flow,
+      llm_connection=mock_llm_connection,
+      invocation_context=invocation_context,
+      llm_request=llm_request,
+  )
   await _live_llm_flow.send_to_model(
-      flow, mock_llm_connection, invocation_context, LlmRequest()
+      flow,
+      mock_llm_connection,
+      invocation_context,
+      llm_request,
+      context_updater,
   )
 
   mock_llm_connection.send_realtime.assert_called_once_with(test_blob)
@@ -203,8 +248,19 @@ async def test_send_to_model_with_text_content(mock_llm_connection):
   invocation_context.live_request_queue.close()
 
   # Run send_to_model
+  llm_request = LlmRequest()
+  context_updater = ContextUpdater(
+      flow=flow,
+      llm_connection=mock_llm_connection,
+      invocation_context=invocation_context,
+      llm_request=llm_request,
+  )
   await _live_llm_flow.send_to_model(
-      flow, mock_llm_connection, invocation_context, LlmRequest()
+      flow,
+      mock_llm_connection,
+      invocation_context,
+      llm_request,
+      context_updater,
   )
 
   # Verify send_content was called instead of send_realtime
@@ -235,8 +291,19 @@ async def test_send_to_model_with_intermediate_text_content(
   )
   invocation_context.live_request_queue.close()
 
+  llm_request = LlmRequest()
+  context_updater = ContextUpdater(
+      flow=flow,
+      llm_connection=mock_llm_connection,
+      invocation_context=invocation_context,
+      llm_request=llm_request,
+  )
   await _live_llm_flow.send_to_model(
-      flow, mock_llm_connection, invocation_context, LlmRequest()
+      flow,
+      mock_llm_connection,
+      invocation_context,
+      llm_request,
+      context_updater,
   )
 
   mock_llm_connection._send_content.assert_called_once_with(
@@ -261,8 +328,19 @@ async def test_send_to_model_applies_state_delta(mock_llm_connection):
   )
   invocation_context.live_request_queue.close()
 
+  llm_request = LlmRequest()
+  context_updater = ContextUpdater(
+      flow=flow,
+      llm_connection=mock_llm_connection,
+      invocation_context=invocation_context,
+      llm_request=llm_request,
+  )
   await _live_llm_flow.send_to_model(
-      flow, mock_llm_connection, invocation_context, LlmRequest()
+      flow,
+      mock_llm_connection,
+      invocation_context,
+      llm_request,
+      context_updater,
   )
 
   assert invocation_context.session.state['k'] == 'v'
@@ -286,8 +364,19 @@ async def test_send_to_model_state_delta_with_content(mock_llm_connection):
   )
   invocation_context.live_request_queue.close()
 
+  llm_request = LlmRequest()
+  context_updater = ContextUpdater(
+      flow=flow,
+      llm_connection=mock_llm_connection,
+      invocation_context=invocation_context,
+      llm_request=llm_request,
+  )
   await _live_llm_flow.send_to_model(
-      flow, mock_llm_connection, invocation_context, LlmRequest()
+      flow,
+      mock_llm_connection,
+      invocation_context,
+      llm_request,
+      context_updater,
   )
 
   assert invocation_context.session.state['k'] == 'v'
@@ -322,8 +411,19 @@ async def test_send_to_model_state_delta_with_partial_content(
   )
   invocation_context.live_request_queue.close()
 
+  llm_request = LlmRequest()
+  context_updater = ContextUpdater(
+      flow=flow,
+      llm_connection=mock_llm_connection,
+      invocation_context=invocation_context,
+      llm_request=llm_request,
+  )
   await _live_llm_flow.send_to_model(
-      flow, mock_llm_connection, invocation_context, LlmRequest()
+      flow,
+      mock_llm_connection,
+      invocation_context,
+      llm_request,
+      context_updater,
   )
 
   assert invocation_context.session.state['k'] == 'v'
@@ -360,8 +460,19 @@ async def test_send_to_model_state_delta_with_function_response(
   )
   invocation_context.live_request_queue.close()
 
+  llm_request = LlmRequest()
+  context_updater = ContextUpdater(
+      flow=flow,
+      llm_connection=mock_llm_connection,
+      invocation_context=invocation_context,
+      llm_request=llm_request,
+  )
   await _live_llm_flow.send_to_model(
-      flow, mock_llm_connection, invocation_context, LlmRequest()
+      flow,
+      mock_llm_connection,
+      invocation_context,
+      llm_request,
+      context_updater,
   )
 
   assert invocation_context.session.state['k'] == 'v'
@@ -387,8 +498,19 @@ async def test_send_to_model_state_delta_with_close(mock_llm_connection):
       LiveRequest(state_delta={'k': 'v'}, close=True)
   )
 
+  llm_request = LlmRequest()
+  context_updater = ContextUpdater(
+      flow=flow,
+      llm_connection=mock_llm_connection,
+      invocation_context=invocation_context,
+      llm_request=llm_request,
+  )
   await _live_llm_flow.send_to_model(
-      flow, mock_llm_connection, invocation_context, LlmRequest()
+      flow,
+      mock_llm_connection,
+      invocation_context,
+      llm_request,
+      context_updater,
   )
 
   assert invocation_context.session.state['k'] == 'v'
@@ -411,8 +533,19 @@ async def test_send_to_model_does_not_cache_input_audio_by_default(
   invocation_context.live_request_queue.send(LiveRequest(blob=test_blob))
   invocation_context.live_request_queue.close()
 
+  llm_request = LlmRequest()
+  context_updater = ContextUpdater(
+      flow=flow,
+      llm_connection=mock_llm_connection,
+      invocation_context=invocation_context,
+      llm_request=llm_request,
+  )
   await _live_llm_flow.send_to_model(
-      flow, mock_llm_connection, invocation_context, LlmRequest()
+      flow,
+      mock_llm_connection,
+      invocation_context,
+      llm_request,
+      context_updater,
   )
 
   assert not invocation_context.input_realtime_cache
@@ -435,8 +568,19 @@ async def test_send_to_model_caches_input_audio_when_save_live_blob(
   invocation_context.live_request_queue.send(LiveRequest(blob=test_blob))
   invocation_context.live_request_queue.close()
 
+  llm_request = LlmRequest()
+  context_updater = ContextUpdater(
+      flow=flow,
+      llm_connection=mock_llm_connection,
+      invocation_context=invocation_context,
+      llm_request=llm_request,
+  )
   await _live_llm_flow.send_to_model(
-      flow, mock_llm_connection, invocation_context, LlmRequest()
+      flow,
+      mock_llm_connection,
+      invocation_context,
+      llm_request,
+      context_updater,
   )
 
   assert invocation_context.input_realtime_cache
