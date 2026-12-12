@@ -59,6 +59,73 @@ def deep_merge_dicts(d1: dict[str, Any], d2: dict[str, Any]) -> dict[str, Any]:
   return d1
 
 
+def _merge_grounding_metadata(
+    items: list[Any],
+) -> types.GroundingMetadata:
+  """Merges GroundingMetadata entries from parallel tool calls consistently."""
+  normalized = [
+      item
+      if isinstance(item, types.GroundingMetadata)
+      else types.GroundingMetadata.model_validate(item)
+      for item in items
+  ]
+  if len(normalized) == 1:
+    return normalized[0]
+
+  grounding_chunks: list[types.GroundingChunk] = []
+  grounding_supports: list[types.GroundingSupport] = []
+  web_search_queries: list[str] = []
+  image_search_queries: list[str] = []
+  retrieval_queries: list[str] = []
+  source_flagging_uris: list[Any] = []
+  search_entry_point = None
+  retrieval_metadata = None
+  google_maps_widget_context_token = None
+
+  for gm in normalized:
+    chunk_offset = len(grounding_chunks)
+    if gm.grounding_chunks:
+      grounding_chunks.extend(gm.grounding_chunks)
+    if gm.grounding_supports:
+      for support in gm.grounding_supports:
+        if support.grounding_chunk_indices is not None:
+          support = support.model_copy(
+              update={
+                  'grounding_chunk_indices': [
+                      idx + chunk_offset
+                      for idx in support.grounding_chunk_indices
+                  ]
+              }
+          )
+        grounding_supports.append(support)
+    if gm.web_search_queries:
+      web_search_queries.extend(gm.web_search_queries)
+    if gm.image_search_queries:
+      image_search_queries.extend(gm.image_search_queries)
+    if gm.retrieval_queries:
+      retrieval_queries.extend(gm.retrieval_queries)
+    if gm.source_flagging_uris:
+      source_flagging_uris.extend(gm.source_flagging_uris)
+    if gm.search_entry_point is not None:
+      search_entry_point = gm.search_entry_point
+    if gm.retrieval_metadata is not None:
+      retrieval_metadata = gm.retrieval_metadata
+    if gm.google_maps_widget_context_token is not None:
+      google_maps_widget_context_token = gm.google_maps_widget_context_token
+
+  return types.GroundingMetadata(
+      grounding_chunks=grounding_chunks or None,
+      grounding_supports=grounding_supports or None,
+      web_search_queries=web_search_queries or None,
+      image_search_queries=image_search_queries or None,
+      retrieval_queries=retrieval_queries or None,
+      source_flagging_uris=source_flagging_uris or None,
+      search_entry_point=search_entry_point,
+      retrieval_metadata=retrieval_metadata,
+      google_maps_widget_context_token=google_maps_widget_context_token,
+  )
+
+
 def merge_parallel_function_response_events(
     function_response_events: list[Event],
 ) -> Event:
@@ -80,6 +147,7 @@ def merge_parallel_function_response_events(
   # Merge actions from all events
   merged_actions_data: dict[str, Any] = {}
   aggregated_ui_widgets = []
+  aggregated_grounding_metadata = []
   for event in function_response_events:
     if event.actions:
       # Use `by_alias=True` because it converts the model to a dictionary
@@ -92,6 +160,17 @@ def merge_parallel_function_response_events(
       if ui_widgets:
         aggregated_ui_widgets.extend(ui_widgets)
 
+      state_delta = actions_dict.get('stateDelta') or actions_dict.get(
+          'state_delta'
+      )
+      if (
+          isinstance(state_delta, dict)
+          and 'temp:_adk_grounding_metadata' in state_delta
+      ):
+        gm = state_delta.pop('temp:_adk_grounding_metadata')
+        if gm is not None:
+          aggregated_grounding_metadata.append(gm)
+
       merged_actions_data = deep_merge_dicts(
           merged_actions_data,
           actions_dict,
@@ -99,6 +178,10 @@ def merge_parallel_function_response_events(
 
   if aggregated_ui_widgets:
     merged_actions_data['renderUiWidgets'] = aggregated_ui_widgets
+  if aggregated_grounding_metadata:
+    merged_actions_data.setdefault('stateDelta', {})[
+        'temp:_adk_grounding_metadata'
+    ] = _merge_grounding_metadata(aggregated_grounding_metadata)
 
   merged_actions = EventActions.model_validate(merged_actions_data)
 
