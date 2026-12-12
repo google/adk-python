@@ -16,8 +16,12 @@ from __future__ import annotations
 
 from abc import ABC
 from collections.abc import Callable as CallableABC
+import dataclasses
 import inspect
 import logging
+import os
+from pathlib import Path
+from pathlib import PurePath
 from types import UnionType
 from typing import Any
 from typing import Callable
@@ -51,6 +55,144 @@ SelfTool = TypeVar("SelfTool", bound="BaseTool")
 def _is_callable_annotation(annotation: object) -> bool:
   """Returns whether a resolved annotation describes a callable."""
   return annotation is Callable or get_origin(annotation) is CallableABC
+
+
+def _unwrap_optional(annotation: object) -> object:
+  """Returns T for Optional[T] / T | None, otherwise the annotation itself."""
+  # Before Python 3.14, `T | None` has origin UnionType rather than Union.
+  if get_origin(annotation) in (Union, UnionType):
+    args = get_args(annotation)
+    if len(args) == 2 and type(None) in args:
+      return args[0] if args[1] is type(None) else args[1]
+  return annotation
+
+
+def _build_path(path_type: type, value: Any, base_dir: str) -> Any:
+  """Builds a path argument, resolving relative values against the config dir.
+
+  A path written in a config file means "next to that file", the same way a
+  sibling agent reference does, so it must not depend on the process cwd.
+  """
+  path = path_type(os.path.expanduser(str(value)))
+  if base_dir and not path.is_absolute():
+    path = Path(base_dir) / path
+  return path
+
+
+def _field_suffix(field_name: str) -> str:
+  return f" for {field_name}" if field_name else ""
+
+
+def _require_sequence(value: Any, field_name: str = "") -> None:
+  """Rejects a scalar where a list or tuple is declared.
+
+  Iterating a string yields its characters, so ``tuple("ls *")`` is
+  ``("l", "s", " ", "*")``: one configured entry silently becomes per-character
+  entries, and for a command allowlist that adds ``"*"``, allowing everything.
+  """
+  if isinstance(value, (str, bytes, bytearray, dict)) or not isinstance(
+      value, (list, tuple, set, frozenset)
+  ):
+    raise ValueError(
+        f"Expected a list of values{_field_suffix(field_name)}, got"
+        f" {type(value).__name__}: {value!r}."
+    )
+
+
+def _require_mapping(value: Any, dataclass_type: type, field_name: str) -> None:
+  """Rejects a scalar where a dataclass is declared.
+
+  Dropping the value instead would leave the dataclass on its defaults, and for
+  a policy that means a wider permission set than the config asked for.
+  """
+  if not isinstance(value, dict):
+    raise ValueError(
+        f"Expected a mapping{_field_suffix(field_name)} to build"
+        f" {dataclass_type.__name__}, got {type(value).__name__}: {value!r}."
+    )
+
+
+def _coerce_config_value(
+    annotation: object, value: Any, base_dir: str = "", field_name: str = ""
+) -> Any:
+  """Coerces a config value to the declared type of a dataclass field."""
+  if value is None:
+    return None
+  annotation = _unwrap_optional(annotation)
+  origin = get_origin(annotation)
+
+  if origin is tuple:
+    _require_sequence(value, field_name)
+    args = get_args(annotation)
+    if len(args) == 2 and args[1] is Ellipsis:
+      return tuple(
+          _coerce_config_value(args[0], item, base_dir, field_name)
+          for item in value
+      )
+    return tuple(
+        _coerce_config_value(arg, item, base_dir, field_name)
+        for arg, item in zip(args, value)
+    )
+  if origin is list:
+    _require_sequence(value, field_name)
+    args = get_args(annotation)
+    item_type = args[0] if args else Any
+    return [
+        _coerce_config_value(item_type, item, base_dir, field_name)
+        for item in value
+    ]
+  if origin is dict:
+    return dict(value)
+
+  if inspect.isclass(annotation):
+    if issubclass(annotation, PurePath):
+      return _build_path(annotation, value, base_dir)
+    if issubclass(annotation, BaseModel):
+      return annotation.model_validate(value)
+    if dataclasses.is_dataclass(annotation):
+      return _build_dataclass(annotation, value, base_dir, field_name)
+    if annotation in (list, set, tuple, dict) and not isinstance(value, dict):
+      if annotation in (list, set, tuple):
+        _require_sequence(value, field_name)
+      return annotation(value)
+  return value
+
+
+def _build_dataclass(
+    dataclass_type: type,
+    values: dict[str, Any],
+    base_dir: str = "",
+    field_name: str = "",
+) -> Any:
+  """Builds a plain dataclass from a config dict, coercing declared fields.
+
+  Unknown keys and non-mapping values raise instead of being dropped: silently
+  ignoring a misspelled field would leave the dataclass on its default value,
+  and for a policy that means falling back to a wider permission set than the
+  config asked for.
+  """
+  _require_mapping(values, dataclass_type, field_name)
+  field_types = get_type_hints(dataclass_type)
+  fields = dataclasses.fields(dataclass_type)
+  known = {field.name for field in fields}
+  unknown = sorted(set(values) - known)
+  if unknown:
+    raise ValueError(
+        f'Unknown field(s) {", ".join(unknown)} for'
+        f" {dataclass_type.__name__}. Known fields:"
+        f' {", ".join(sorted(known))}.'
+    )
+  kwargs = {
+      field.name: _coerce_config_value(
+          field_types.get(field.name),
+          values[field.name],
+          base_dir,
+          field.name,
+      )
+      for field in fields
+      if field.name in values
+  }
+  return dataclass_type(**kwargs)
 
 
 class BaseTool(ABC):
@@ -223,7 +365,8 @@ class BaseTool(ABC):
     Args:
       config: The config for the tool.
       config_abs_path: The absolute path to the config file that contains the
-        tool config.
+        tool config. Relative path arguments in the config are resolved
+        against its directory.
 
     Returns:
       The tool instance.
@@ -235,6 +378,8 @@ class BaseTool(ABC):
     type_hints = get_type_hints(cls.__init__)
     config_dict = config.model_dump()
     kwargs = {}
+    # Relative paths in the config are relative to the config file itself.
+    config_dir = os.path.dirname(config_abs_path) if config_abs_path else ""
 
     # Iterate through constructor parameters (skip "self")
     for param_name, _ in sig.parameters.items():
@@ -245,15 +390,8 @@ class BaseTool(ABC):
       if param_name in config_dict:
         value = config_dict[param_name]
 
-        # Get the actual type T of the parameter if it's Optional[T]. Before
-        # Python 3.14, `T | None` has origin UnionType rather than Union.
-        if get_origin(param_type) in (Union, UnionType):
-          # This is Optional[T] which is Union[T, None]
-          args = get_args(param_type)
-          if len(args) == 2 and type(None) in args:
-            # Get the non-None type
-            actual_type = args[0] if args[1] is type(None) else args[1]
-            param_type = actual_type
+        # Get the actual type T of the parameter if it's Optional[T].
+        param_type = _unwrap_optional(param_type)
 
         if param_type in (int, str, bool, float):
           kwargs[param_name] = value
@@ -263,13 +401,25 @@ class BaseTool(ABC):
             and value is not None
         ):
           kwargs[param_name] = param_type.model_validate(value)
+        elif inspect.isclass(param_type) and issubclass(param_type, PurePath):
+          kwargs[param_name] = _build_path(param_type, value, config_dir)
+        elif inspect.isclass(param_type) and dataclasses.is_dataclass(
+            param_type
+        ):
+          if value is not None:
+            kwargs[param_name] = _build_dataclass(
+                param_type, value, config_dir, param_name
+            )
         elif _is_callable_annotation(param_type):
           kwargs[param_name] = config_agent_utils.resolve_fully_qualified_name(
               value
           )
         elif param_type in (list, set, dict):
+          if param_type in (list, set):
+            _require_sequence(value, param_name)
           kwargs[param_name] = param_type(value)
         elif get_origin(param_type) is list:
+          _require_sequence(value, param_name)
           list_args = get_args(param_type)
           if inspect.isclass(list_args[0]) and issubclass(
               list_args[0], BaseModel

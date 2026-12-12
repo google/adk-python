@@ -12,6 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import dataclasses
+from pathlib import Path
 from typing import Any
 from typing import Callable
 from typing import Optional
@@ -311,3 +313,312 @@ def test_behavior_defaults_to_none():
 
   t = SimpleTool(name='test', description='desc')
   assert t.behavior is None
+
+
+def test_from_config_parses_path_argument():
+  """A ``pathlib.Path`` arg is built from the config value, not skipped."""
+  from google.adk.tools.tool_configs import ToolArgsConfig
+
+  class PathTool(BaseTool):
+
+    def __init__(self, workspace: Path):
+      super().__init__(name='path_tool', description='desc')
+      self.workspace = workspace
+
+    async def run_async(self, **kwargs):
+      pass
+
+  config = ToolArgsConfig(workspace='/tmp/workspace')
+  tool = PathTool.from_config(config, '')
+
+  assert tool.workspace == Path('/tmp/workspace')
+
+
+@dataclasses.dataclass(frozen=True)
+class _DataclassPolicy:
+  allowed_prefixes: tuple[str, ...] = ('*',)
+  timeout_seconds: Optional[int] = 30
+  workspace: Optional[Path] = None
+  labels: list[str] = dataclasses.field(default_factory=list)
+
+
+def test_from_config_parses_dataclass_argument():
+  """A plain ``@dataclass`` arg is built and its fields are coerced."""
+  from google.adk.tools.tool_configs import ToolArgsConfig
+
+  class DataclassTool(BaseTool):
+
+    def __init__(self, policy: Optional[_DataclassPolicy] = None):
+      super().__init__(name='dataclass_tool', description='desc')
+      self.policy = policy
+
+    async def run_async(self, **kwargs):
+      pass
+
+  config = ToolArgsConfig(
+      policy={
+          'allowed_prefixes': ['ls', 'cat'],
+          'timeout_seconds': 5,
+          'workspace': '/tmp/workspace',
+      }
+  )
+  tool = DataclassTool.from_config(config, '')
+
+  assert tool.policy == _DataclassPolicy(
+      allowed_prefixes=('ls', 'cat'),
+      timeout_seconds=5,
+      workspace=Path('/tmp/workspace'),
+  )
+
+
+def test_from_config_parses_bash_tool_policy(tmp_path):
+  """ExecuteBashTool.from_config keeps the configured command allowlist."""
+  from google.adk.tools.bash_tool import ExecuteBashTool
+  from google.adk.tools.tool_configs import ToolArgsConfig
+
+  config = ToolArgsConfig(
+      workspace=str(tmp_path),
+      policy={'allowed_command_prefixes': ['ls', 'cat']},
+  )
+  tool = ExecuteBashTool.from_config(config, str(tmp_path / 'agent.yaml'))
+
+  assert tool._policy.allowed_command_prefixes == ('ls', 'cat')
+  assert tool._workspace == tmp_path
+
+
+def test_from_config_resolves_relative_path_against_config_dir(tmp_path):
+  """A relative path arg is resolved against the config file's directory."""
+  from google.adk.tools.tool_configs import ToolArgsConfig
+
+  class PathTool(BaseTool):
+
+    def __init__(self, workspace: Path):
+      super().__init__(name='path_tool', description='desc')
+      self.workspace = workspace
+
+    async def run_async(self, **kwargs):
+      pass
+
+  (tmp_path / 'workspace').mkdir()
+  config = ToolArgsConfig(workspace='workspace')
+  tool = PathTool.from_config(config, str(tmp_path / 'agent.yaml'))
+
+  assert tool.workspace == tmp_path / 'workspace'
+  assert tool.workspace.is_absolute()
+
+
+def test_from_config_rejects_unknown_dataclass_field():
+  """A misspelled dataclass field raises instead of being dropped."""
+  from google.adk.tools.tool_configs import ToolArgsConfig
+
+  class DataclassTool(BaseTool):
+
+    def __init__(self, policy: Optional[_DataclassPolicy] = None):
+      super().__init__(name='dataclass_tool', description='desc')
+      self.policy = policy
+
+    async def run_async(self, **kwargs):
+      pass
+
+  config = ToolArgsConfig(
+      policy={'allowed_prefixes': ['ls'], 'timeout_second': 5}
+  )
+
+  with pytest.raises(ValueError, match='timeout_second'):
+    DataclassTool.from_config(config, '')
+
+
+def test_from_config_loads_bash_tool_from_agent_yaml(tmp_path):
+  """A real agent YAML keeps the relative workspace and the bash policy."""
+  from google.adk.agents import config_agent_utils
+
+  (tmp_path / 'sandbox').mkdir()
+  config_file = tmp_path / 'agent.yaml'
+  config_file.write_text(
+      """\
+name: bash_agent
+model: gemini-2.5-flash
+instruction: test
+tools:
+  - name: google.adk.tools.bash_tool.ExecuteBashTool
+    args:
+      workspace: ./sandbox
+      policy:
+        allowed_command_prefixes: ["ls", "cat"]
+""",
+      encoding='utf-8',
+  )
+
+  agent = config_agent_utils.from_config(str(config_file))
+  tool = agent.tools[0]
+
+  assert tool._workspace == tmp_path / 'sandbox'
+  assert tool._policy.allowed_command_prefixes == ('ls', 'cat')
+
+
+def test_from_config_rejects_unknown_policy_key_from_agent_yaml(tmp_path):
+  """A typo in a policy key fails the load instead of allowing everything."""
+  from google.adk.agents import config_agent_utils
+
+  config_file = tmp_path / 'agent.yaml'
+  config_file.write_text(
+      """\
+name: bash_agent
+model: gemini-2.5-flash
+instruction: test
+tools:
+  - name: google.adk.tools.bash_tool.ExecuteBashTool
+    args:
+      policy:
+        allowed_command_prefix: ["ls", "cat"]
+""",
+      encoding='utf-8',
+  )
+
+  with pytest.raises(ValueError, match='allowed_command_prefix'):
+    config_agent_utils.from_config(str(config_file))
+
+
+def test_from_config_rejects_string_for_tuple_field():
+  """A bare string for a tuple field raises instead of per-character entries."""
+  from google.adk.tools.tool_configs import ToolArgsConfig
+
+  class DataclassTool(BaseTool):
+
+    def __init__(self, policy: Optional[_DataclassPolicy] = None):
+      super().__init__(name='dataclass_tool', description='desc')
+      self.policy = policy
+
+    async def run_async(self, **kwargs):
+      pass
+
+  config = ToolArgsConfig(policy={'allowed_prefixes': 'ls *'})
+
+  with pytest.raises(ValueError, match='allowed_prefixes'):
+    DataclassTool.from_config(config, '')
+
+
+def test_from_config_rejects_string_for_list_field():
+  """A bare string for a list field raises instead of per-character entries."""
+  from google.adk.tools.tool_configs import ToolArgsConfig
+
+  class DataclassTool(BaseTool):
+
+    def __init__(self, policy: Optional[_DataclassPolicy] = None):
+      super().__init__(name='dataclass_tool', description='desc')
+      self.policy = policy
+
+    async def run_async(self, **kwargs):
+      pass
+
+  config = ToolArgsConfig(policy={'labels': 'ls'})
+
+  with pytest.raises(ValueError, match='labels'):
+    DataclassTool.from_config(config, '')
+
+
+def test_from_config_rejects_non_mapping_dataclass_argument():
+  """A scalar for a dataclass arg raises instead of being dropped."""
+  from google.adk.tools.tool_configs import ToolArgsConfig
+
+  class DataclassTool(BaseTool):
+
+    def __init__(self, policy: Optional[_DataclassPolicy] = None):
+      super().__init__(name='dataclass_tool', description='desc')
+      self.policy = policy
+
+    async def run_async(self, **kwargs):
+      pass
+
+  config = ToolArgsConfig(policy='ls')
+
+  with pytest.raises(ValueError, match='policy'):
+    DataclassTool.from_config(config, '')
+
+
+def test_from_config_rejects_string_for_list_argument():
+  """A bare string for a list arg raises instead of becoming a string."""
+  from google.adk.tools.tool_configs import ToolArgsConfig
+
+  class ListTool(BaseTool):
+
+    def __init__(self, corpora: Optional[list[str]] = None):
+      super().__init__(name='list_tool', description='desc')
+      self.corpora = corpora
+
+    async def run_async(self, **kwargs):
+      pass
+
+  config = ToolArgsConfig(corpora='contracts')
+
+  with pytest.raises(ValueError, match='corpora'):
+    ListTool.from_config(config, '')
+
+
+def test_from_config_rejects_string_policy_field_from_agent_yaml(tmp_path):
+  """A bare string for a policy sequence fails the YAML load."""
+  from google.adk.agents import config_agent_utils
+
+  config_file = tmp_path / 'agent.yaml'
+  config_file.write_text(
+      """\
+name: bash_agent
+model: gemini-2.5-flash
+instruction: test
+tools:
+  - name: google.adk.tools.bash_tool.ExecuteBashTool
+    args:
+      policy:
+        allowed_command_prefixes: "ls *"
+""",
+      encoding='utf-8',
+  )
+
+  with pytest.raises(ValueError, match='allowed_command_prefixes'):
+    config_agent_utils.from_config(str(config_file))
+
+
+def test_from_config_rejects_non_mapping_policy_from_agent_yaml(tmp_path):
+  """A scalar policy fails the YAML load instead of allowing everything."""
+  from google.adk.agents import config_agent_utils
+
+  config_file = tmp_path / 'agent.yaml'
+  config_file.write_text(
+      """\
+name: bash_agent
+model: gemini-2.5-flash
+instruction: test
+tools:
+  - name: google.adk.tools.bash_tool.ExecuteBashTool
+    args:
+      policy: ls
+""",
+      encoding='utf-8',
+  )
+
+  with pytest.raises(ValueError, match='BashToolPolicy'):
+    config_agent_utils.from_config(str(config_file))
+
+
+def test_from_config_keeps_default_policy_for_null_from_agent_yaml(tmp_path):
+  """An explicit null policy keeps the default policy."""
+  from google.adk.agents import config_agent_utils
+  from google.adk.tools.bash_tool import BashToolPolicy
+
+  config_file = tmp_path / 'agent.yaml'
+  config_file.write_text(
+      """\
+name: bash_agent
+model: gemini-2.5-flash
+instruction: test
+tools:
+  - name: google.adk.tools.bash_tool.ExecuteBashTool
+    args:
+      policy: null
+""",
+      encoding='utf-8',
+  )
+
+  agent = config_agent_utils.from_config(str(config_file))
+
+  assert agent.tools[0]._policy == BashToolPolicy()
