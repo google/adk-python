@@ -23,12 +23,35 @@ import logging
 from threading import Lock
 from typing import Any
 from typing import TYPE_CHECKING
+import weakref
 
 if TYPE_CHECKING:
   from pydantic import BaseModel
   from pydantic import TypeAdapter
 
 logger = logging.getLogger("google_adk." + __name__)
+
+_DELTA_RECORDED_KEYS: dict[int, tuple[set[str], weakref.WeakSet[State]]] = {}
+
+
+def _release_delta_group(delta_id: int) -> None:
+  entry = _DELTA_RECORDED_KEYS.get(delta_id)
+  if entry is not None and not entry[1]:
+    _DELTA_RECORDED_KEYS.pop(delta_id, None)
+
+
+def _shared_recorded_keys(state: State, delta: dict[str, Any]) -> set[str]:
+  delta_id = id(delta)
+  entry = _DELTA_RECORDED_KEYS.get(delta_id)
+  if entry is None:
+    keys: set[str] = set()
+    states: weakref.WeakSet[State] = weakref.WeakSet()
+    _DELTA_RECORDED_KEYS[delta_id] = (keys, states)
+  else:
+    keys, states = entry
+  states.add(state)
+  weakref.finalize(state, _release_delta_group, delta_id)
+  return keys
 
 
 class StateSchemaError(TypeError):
@@ -127,9 +150,7 @@ class State:
     self._schema = schema
     self._snapshots: dict[str, tuple[Any, Any]] = {}
     self._accesses: _StateAccesses | None = None
-    # TODO: recorded keys are per State, so a container another context over
-    # the same event re-records or makes non-JSON is not withdrawn.
-    self._recorded_nested_keys: set[str] = set()
+    self._recorded_nested_keys = _shared_recorded_keys(self, delta)
     # Tracks values this State wrote to _value/_delta so another context
     # updating the shared session dict supersedes our stale pending delta.
     self._written_values: dict[str, Any] = {}
