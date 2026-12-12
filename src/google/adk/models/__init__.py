@@ -58,10 +58,10 @@ __all__ = [
 _LAZY_PROVIDERS: dict[str, tuple[list[str], str]] = {
     'Gemini': (
         [
-            r'gemini-.*',
+            r'(models\/)?gemini-.*',
             # Gemma 4+ uses Gemini natively; must precede Gemma's gemma-.* so
             # gemma-4-* resolves to Gemini, not the Gemma 3 workaround class.
-            r'gemma-4.*',
+            r'(models\/)?gemma-4.*',
             r'model-optimizer-.*',
             r'projects\/.+\/locations\/.+\/endpoints\/.+',
             r'projects\/.+\/locations\/.+\/publishers\/google\/models\/gemini.+',

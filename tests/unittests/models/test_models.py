@@ -32,6 +32,9 @@ import pytest
         'gemini-1.5-pro-001',
         'gemini-1.5-pro-002',
         'gemini-2.5-flash',
+        'models/gemini-2.5-flash',
+        'models/gemini-4-live',
+        'models/gemma-4-27b-it',
         'projects/123456/locations/us-central1/endpoints/123456',  # finetuned vertex gemini endpoint
         'projects/123456/locations/us-central1/publishers/google/models/gemini-2.5-flash',  # vertex gemini long name
     ],
