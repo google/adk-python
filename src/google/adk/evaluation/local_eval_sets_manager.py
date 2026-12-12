@@ -181,11 +181,12 @@ def load_eval_set_from_file(
     try:
       return EvalSet.model_validate_json(content)
     except ValidationError:
+      parsed = json.loads(content)
+      if not isinstance(parsed, list):
+        raise
       # We assume that the eval data was specified in the old format and try
       # to convert it to the new format.
-      return convert_eval_set_to_pydantic_schema(
-          eval_set_id, json.loads(content)
-      )
+      return convert_eval_set_to_pydantic_schema(eval_set_id, parsed)
 
 
 class LocalEvalSetsManager(EvalSetsManager):
