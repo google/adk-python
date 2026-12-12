@@ -14,6 +14,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from collections.abc import Sequence
 import importlib.util
 import logging
@@ -21,7 +22,6 @@ import os
 import sys
 import textwrap
 from types import ModuleType
-from typing import Any
 from typing import cast
 
 import click
@@ -99,6 +99,22 @@ def _get_agent_module(agent_module_file_path: str) -> ModuleType:
   return _import_from_path(module_name, file_path)
 
 
+def _get_imported_agent_module(
+    agent_module_file_path: str,
+) -> ModuleType | None:
+  """Returns the agent package, if it is already imported from this folder."""
+  agent_module = sys.modules.get("agent")
+  imported_from = getattr(agent_module, "__file__", None)
+  file_path = os.path.join(agent_module_file_path, "__init__.py")
+  if (
+      agent_module is not None
+      and isinstance(imported_from, str)
+      and os.path.realpath(imported_from) == os.path.realpath(file_path)
+  ):
+    return agent_module
+  return None
+
+
 async def get_app_or_root_agent(
     agent_module_file_path: str,
 ) -> tuple[App | None, BaseAgent]:
@@ -136,10 +152,26 @@ async def get_root_agent(agent_module_file_path: str) -> BaseAgent:
   return root_agent
 
 
-def try_get_reset_func(agent_module_file_path: str) -> Any:
-  """Returns reset function for the agent, if present, given the agent module."""
-  agent_module = _get_agent_module(agent_module_file_path)
-  reset_func = getattr(agent_module.agent, "reset_data", None)
+def try_get_reset_func(
+    agent_module_file_path: str,
+) -> Callable[[], object] | None:
+  """Returns the agent module's `reset_data` function, if it defines one.
+
+  It is looked up next to `root_agent`, as `get_app_or_root_agent` does. If
+  the package is already imported, that import is used: importing it again
+  would give `reset_data` its own copy of the package's module-level state,
+  not the one the root agent works on.
+
+  Raises:
+    TypeError: If the module defines a `reset_data` that is not callable.
+  """
+  agent_module = _get_imported_agent_module(agent_module_file_path)
+  if agent_module is None:
+    agent_module = _get_agent_module(agent_module_file_path)
+  agent_module_with_agent = getattr(agent_module, "agent", agent_module)
+  reset_func = getattr(agent_module_with_agent, "reset_data", None)
+  if reset_func is not None and not callable(reset_func):
+    raise TypeError("agent.reset_data must be callable when provided.")
   return reset_func
 
 
