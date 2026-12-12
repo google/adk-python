@@ -12618,6 +12618,63 @@ async def test_content_to_message_param_bedrock_non_claude_no_thinking_blocks():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "provider, model, custom_llm_provider",
+    [
+        ("groq", "groq/openai/gpt-oss-120b", None),
+        ("openai", "openai/gpt-oss-120b", "groq"),
+    ],
+)
+async def test_content_to_message_param_groq_omits_reasoning_content(
+    provider, model, custom_llm_provider
+):
+  """Groq rejects reasoning_content in outbound assistant messages."""
+  content = types.Content(
+      role="model",
+      parts=[
+          types.Part(text="thinking text", thought=True),
+          types.Part(text="Answer"),
+      ],
+  )
+  result = await _content_to_message_param(
+      content,
+      provider=provider,
+      model=model,
+      custom_llm_provider=custom_llm_provider,
+  )
+  assert result.get("reasoning_content") is None
+  assert result["content"] == "Answer"
+
+
+@pytest.mark.asyncio
+async def test_get_completion_inputs_groq_model_omits_reasoning_content():
+  """A groq/ model prefix alone omits reasoning_content from history."""
+  llm_request = LlmRequest(
+      model="groq/openai/gpt-oss-120b",
+      contents=[
+          types.Content(role="user", parts=[types.Part(text="Hi")]),
+          types.Content(
+              role="model",
+              parts=[
+                  types.Part(text="thinking text", thought=True),
+                  types.Part(text="Answer"),
+              ],
+          ),
+          types.Content(role="user", parts=[types.Part(text="Again")]),
+      ],
+      config=types.GenerateContentConfig(tools=[]),
+  )
+
+  messages, _, _, _, _ = await _get_completion_inputs(
+      llm_request, model="groq/openai/gpt-oss-120b"
+  )
+
+  assert messages[1]["role"] == "assistant"
+  assert messages[1]["content"] == "Answer"
+  assert messages[1].get("reasoning_content") is None
+
+
+@pytest.mark.asyncio
 async def test_content_to_message_param_bedrock_claude_embeds_thinking_blocks():
   """bedrock + Claude model embeds thinking blocks in the content list."""
   content = types.Content(

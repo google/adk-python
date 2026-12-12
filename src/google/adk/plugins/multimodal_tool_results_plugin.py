@@ -112,7 +112,7 @@ class MultimodalToolResultsPlugin(BasePlugin):
         and result
         and isinstance(result[0], types.Part)
     ):
-      return result
+      return None
 
     parts = [result] if isinstance(result, types.Part) else result[:]
 

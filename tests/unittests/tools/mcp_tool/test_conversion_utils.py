@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+from types import MappingProxyType
 from unittest import mock
 
 from google.adk.features._feature_registry import FeatureName
@@ -24,6 +25,7 @@ from google.adk.tools.base_tool import BaseTool
 from google.adk.tools.function_tool import FunctionTool
 from google.adk.tools.mcp_tool.conversion_utils import adk_to_mcp_tool_type
 from google.adk.tools.mcp_tool.conversion_utils import gemini_to_json_schema
+from google.adk.tools.tool_context import ToolContext
 from google.genai import types
 from jsonschema import Draft202012Validator
 import mcp.types as mcp_types
@@ -73,7 +75,7 @@ class TestAdkToMcpToolType:
     assert isinstance(result, mcp_types.Tool)
     assert result.name == "test_tool"
     assert result.description == "Test tool"
-    assert field(result, "inputSchema") == {}
+    assert field(result, "inputSchema") == {"type": "object", "properties": {}}
 
   def test_tool_with_parameters_schema(self):
     """Test conversion when tool has parameters Schema object."""
@@ -171,7 +173,7 @@ class TestAdkToMcpToolType:
     assert isinstance(result, mcp_types.Tool)
     assert result.name == "get_current_time"
     assert result.description == "Gets the current time"
-    assert not field(result, "inputSchema")
+    assert field(result, "inputSchema") == {"type": "object", "properties": {}}
 
   def test_tool_prefers_json_schema_over_parameters(self):
     """Test that parameters_json_schema is preferred over parameters."""
@@ -244,6 +246,216 @@ class TestAdkToMcpToolType:
 
     assert isinstance(result, mcp_types.Tool)
     assert field(result, "inputSchema") == json_schema
+
+  @pytest.mark.parametrize("json_schema_enabled", [False, True])
+  def test_zero_arg_function_tool_emits_empty_object_schema(
+      self, env_variables, json_schema_enabled
+  ):
+    """A zero-argument FunctionTool emits an MCP-compliant object schema."""
+
+    def get_current_time() -> str:
+      """Return the current time."""
+      return "12:00"
+
+    with temporary_feature_override(
+        FeatureName.JSON_SCHEMA_FOR_FUNC_DECL, json_schema_enabled
+    ):
+      result = adk_to_mcp_tool_type(FunctionTool(get_current_time))
+
+    schema = field(result, "inputSchema")
+    assert schema == {"type": "object", "properties": {}}
+    Draft202012Validator(schema).validate({})
+
+  @pytest.mark.parametrize("json_schema_enabled", [False, True])
+  def test_tool_context_only_function_tool_emits_empty_object_schema(
+      self, env_variables, json_schema_enabled
+  ):
+    """ToolContext-only FunctionTool emits an empty object schema."""
+
+    def get_user_name(tool_context: ToolContext) -> str:
+      """Return the current user name."""
+      del tool_context
+      return "alice"
+
+    with temporary_feature_override(
+        FeatureName.JSON_SCHEMA_FOR_FUNC_DECL, json_schema_enabled
+    ):
+      result = adk_to_mcp_tool_type(FunctionTool(get_user_name))
+
+    schema = field(result, "inputSchema")
+    assert schema == {"type": "object", "properties": {}}
+    Draft202012Validator(schema).validate({})
+
+  @pytest.mark.parametrize(
+      "parameters_schema",
+      [
+          types.Schema(),
+          types.Schema(type=types.Type.TYPE_UNSPECIFIED),
+          types.Schema(type=types.Type.OBJECT),
+      ],
+  )
+  def test_parameters_schema_without_type_or_properties_normalizes_to_object(
+      self, parameters_schema
+  ):
+    """Root Schema missing type or properties normalizes to an object schema."""
+    mock_tool = mock.Mock(spec=BaseTool)
+    mock_tool.name = "ping"
+    mock_tool.description = "Ping"
+    mock_tool._get_declaration.return_value = types.FunctionDeclaration(
+        name="ping",
+        description="Ping",
+        parameters=parameters_schema,
+    )
+
+    result = adk_to_mcp_tool_type(mock_tool)
+
+    assert field(result, "inputSchema") == {"type": "object", "properties": {}}
+
+  def test_parameters_json_schema_missing_type_defaults_to_object(self):
+    """Adds type='object' to a schema missing type without mutating it."""
+    mock_tool = mock.Mock(spec=BaseTool)
+    mock_tool.name = "search"
+    mock_tool.description = "Search"
+    original_schema = {"properties": {"query": {"type": "string"}}}
+    mock_tool._get_declaration.return_value = types.FunctionDeclaration(
+        name="search",
+        description="Search",
+        parameters_json_schema=original_schema,
+    )
+
+    result = adk_to_mcp_tool_type(mock_tool)
+
+    assert field(result, "inputSchema") == {
+        "type": "object",
+        "properties": {"query": {"type": "string"}},
+    }
+    assert "type" not in original_schema
+
+  def test_parameters_json_schema_object_without_properties_adds_empty_properties(
+      self,
+  ):
+    """Adds empty properties to an object schema without mutating it."""
+    mock_tool = mock.Mock(spec=BaseTool)
+    mock_tool.name = "noop"
+    mock_tool.description = "No-op"
+    original_schema = {"type": "object"}
+    mock_tool._get_declaration.return_value = types.FunctionDeclaration(
+        name="noop",
+        description="No-op",
+        parameters_json_schema=original_schema,
+    )
+
+    result = adk_to_mcp_tool_type(mock_tool)
+
+    assert field(result, "inputSchema") == {"type": "object", "properties": {}}
+    assert "properties" not in original_schema
+
+  def test_empty_object_schema_returns_fresh_dict_per_call(self):
+    """Mutating one tool's inputSchema does not affect subsequent calls."""
+    mock_tool = mock.Mock(spec=BaseTool)
+    mock_tool.name = "noop"
+    mock_tool.description = "No-op"
+    mock_tool._get_declaration.return_value = None
+
+    first = adk_to_mcp_tool_type(mock_tool)
+    field(first, "inputSchema")["additionalProperties"] = False
+    second = adk_to_mcp_tool_type(mock_tool)
+
+    assert field(second, "inputSchema") == {"type": "object", "properties": {}}
+
+  @pytest.mark.parametrize(
+      "original_schema",
+      [
+          {"type": None, "properties": None},
+          {"type": "object", "properties": None},
+      ],
+  )
+  def test_parameters_json_schema_with_none_values_normalizes_to_object(
+      self, original_schema
+  ):
+    """Explicit None type or properties normalize without mutating input."""
+    snapshot = dict(original_schema)
+    mock_tool = mock.Mock(spec=BaseTool)
+    mock_tool.name = "noop"
+    mock_tool.description = "No-op"
+    mock_tool._get_declaration.return_value = types.FunctionDeclaration(
+        name="noop",
+        description="No-op",
+        parameters_json_schema=original_schema,
+    )
+
+    result = adk_to_mcp_tool_type(mock_tool)
+
+    schema = field(result, "inputSchema")
+    assert schema == {"type": "object", "properties": {}}
+    Draft202012Validator(schema).validate({})
+    assert original_schema == snapshot
+
+  def test_parameters_json_schema_read_only_mapping_normalizes_to_object(self):
+    """Read-only Mapping schemas normalize to a mutable object schema dict."""
+    mock_tool = mock.Mock(spec=BaseTool)
+    mock_tool.name = "search"
+    mock_tool.description = "Search"
+    mock_tool._get_declaration.return_value = types.FunctionDeclaration(
+        name="search",
+        description="Search",
+        parameters_json_schema=MappingProxyType(
+            {"properties": {"query": {"type": "string"}}}
+        ),
+    )
+
+    result = adk_to_mcp_tool_type(mock_tool)
+
+    assert field(result, "inputSchema") == {
+        "type": "object",
+        "properties": {"query": {"type": "string"}},
+    }
+
+  def test_parameters_json_schema_non_object_root_type_omits_properties(self):
+    """Explicit non-object root type does not get properties added."""
+    mock_tool = mock.Mock(spec=BaseTool)
+    mock_tool.name = "raw"
+    mock_tool.description = "Raw"
+    mock_tool._get_declaration.return_value = types.FunctionDeclaration(
+        name="raw",
+        description="Raw",
+        parameters_json_schema={"type": "string"},
+    )
+
+    result = adk_to_mcp_tool_type(mock_tool)
+
+    assert field(result, "inputSchema") == {"type": "string"}
+
+  def test_parameters_json_schema_root_any_of_object_adds_empty_properties(
+      self,
+  ):
+    """Root anyOf object schema without properties gets properties={}."""
+    mock_tool = mock.Mock(spec=BaseTool)
+    mock_tool.name = "filter_items"
+    mock_tool.description = "Filter items"
+    original_schema = {
+        "type": "object",
+        "anyOf": [{"required": ["a"]}, {"required": ["b"]}],
+    }
+    mock_tool._get_declaration.return_value = types.FunctionDeclaration(
+        name="filter_items",
+        description="Filter items",
+        parameters_json_schema=original_schema,
+    )
+
+    result = adk_to_mcp_tool_type(mock_tool)
+
+    schema = field(result, "inputSchema")
+    assert schema == {
+        "type": "object",
+        "anyOf": [{"required": ["a"]}, {"required": ["b"]}],
+        "properties": {},
+    }
+    validator = Draft202012Validator(schema)
+    validator.validate({"a": 1})
+    validator.validate({"b": 2})
+    assert not validator.is_valid({})
+    assert "properties" not in original_schema
 
 
 class TestGeminiToJsonSchema:

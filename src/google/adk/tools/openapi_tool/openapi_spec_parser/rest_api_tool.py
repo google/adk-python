@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import dataclass
+import email.message
 import logging
 import ssl
 from typing import Any
@@ -34,8 +35,10 @@ from google.genai.types import FunctionDeclaration
 import httpx
 from typing_extensions import override
 
+from ... import _url_validator
 from ....agents.readonly_context import ReadonlyContext
 from ....auth.auth_credential import AuthCredential
+from ....auth.auth_credential import AuthCredentialTypes
 from ....auth.auth_schemes import AuthScheme
 from ....errors.input_validation_error import InputValidationError
 from ....features import FeatureName
@@ -43,14 +46,6 @@ from ....features import is_feature_enabled
 from ....utils import _mtls_utils
 from ..._gemini_schema_util import _to_gemini_schema
 from ..._gemini_schema_util import _to_snake_case
-from ..._url_validator import _get_proxy_url
-from ..._url_validator import _is_blocked_address
-from ..._url_validator import _is_blocked_hostname
-from ..._url_validator import _parse_ip_literal
-from ..._url_validator import _parse_request_target
-from ..._url_validator import _reject_blocked_proxied_hostname
-from ..._url_validator import _resolve_direct_addresses
-from ..._url_validator import _ResolvedAddress
 from ...base_tool import BaseTool
 from ...tool_context import ToolContext
 from ..auth.auth_helpers import _json_to_auth_credential
@@ -511,6 +506,14 @@ class RestApiTool(BaseTool):
       param_location = param_obj.param_location
 
       if param_location == "path":
+        # Omit None and blank serialized values so URL template formatting
+        # below rejects them with the same missing-parameter error naming
+        # py_name instead of emitting an empty or whitespace path segment.
+        if v is None:
+          continue
+        param_value = _to_param_string(v)
+        if not param_value.strip():
+          continue
         # Percent-encode path parameter values (including '/') before they
         # are substituted into the URL template below. Path parameter
         # values ultimately originate from the model's tool-call
@@ -521,7 +524,7 @@ class RestApiTool(BaseTool):
         # Reserved characters ('/', '?', '#') are still escaped so a
         # value cannot introduce a query string or fragment.
         path_params[original_k] = _encode_path_param(
-            name=original_k, value=_to_param_string(v)
+            name=original_k, value=param_value
         )
       elif param_location == "query":
         if v is not None:
@@ -609,23 +612,40 @@ class RestApiTool(BaseTool):
               )
               break
 
-        if mime_type == "application/json" or mime_type.endswith("+json"):
+        base_mime_type = mime_type.split(";", 1)[0].strip().lower()
+        if base_mime_type == "application/json" or base_mime_type.endswith(
+            "+json"
+        ):
           if body_data is not None:
             body_kwargs["json"] = body_data
-        elif mime_type == "application/x-www-form-urlencoded":
+        elif base_mime_type == "application/x-www-form-urlencoded":
           body_kwargs["data"] = body_data
-        elif mime_type == "multipart/form-data":
+        elif base_mime_type == "multipart/form-data":
           body_kwargs["files"] = body_data
-        elif mime_type == "application/octet-stream":
-          body_kwargs["data"] = body_data
-        elif mime_type == "text/plain":
-          body_kwargs["data"] = body_data
+        elif base_mime_type in ("application/octet-stream", "text/plain"):
+          if isinstance(body_data, str):
+            content_type = email.message.Message()
+            content_type["Content-Type"] = mime_type
+            charset = content_type.get_content_charset()
+            if not charset:
+              body_kwargs["content"] = body_data
+            else:
+              try:
+                body_kwargs["content"] = body_data.encode(charset)
+              except (LookupError, UnicodeEncodeError) as e:
+                raise InputValidationError(
+                    f"Request body cannot be encoded as {charset!r}."
+                ) from e
+          elif isinstance(body_data, bytes):
+            body_kwargs["content"] = body_data
+          else:
+            body_kwargs["data"] = body_data
 
         # For multipart/form-data the Content-Type is left unset so httpx can
         # generate it from the `files` payload together with the required
         # boundary parameter. Forcing a boundary-less header here would make the
         # request body unparsable by the server.
-        if mime_type and mime_type != "multipart/form-data":
+        if base_mime_type and base_mime_type != "multipart/form-data":
           header_params["Content-Type"] = mime_type
         break  # Process only the first mime_type
 
@@ -667,7 +687,9 @@ class RestApiTool(BaseTool):
     Returns:
         The API response as a dictionary. HTTP, authorization, and URL
         validation failures are reported as an "error" entry rather than
-        raised.
+        raised. A 2xx response whose body is not JSON returns the raw body
+        as "text"; when that body is empty, a "message" also says so and
+        gives the status code.
     """
     # Prepare auth credentials for the API call
     tool_auth_handler = ToolAuthHandler.from_tool_context(
@@ -758,6 +780,9 @@ class RestApiTool(BaseTool):
         response.status_code,
     )
 
+    is_service_account = (
+        auth_result._source_auth_type == AuthCredentialTypes.SERVICE_ACCOUNT
+    )
     # A 401 must carry a WWW-Authenticate challenge, so key the recovery on
     # the challenge rather than on the status code alone. RFC 6750 pairs
     # insufficient_scope with 403, but a fair number of APIs return it as a
@@ -765,12 +790,28 @@ class RestApiTool(BaseTool):
     # ask the user again for the same scopes that just failed, since the
     # request is rebuilt from the same auth scheme. A server that omits the
     # challenge leaves nothing to key on and keeps the benefit of the doubt.
+    # Service account recovery is non-interactive and bounded by the refresh
+    # budget, and some endpoints return non-empty Bearer 401 challenges without
+    # "invalid_token" (e.g. a bare Bearer realm or expired_token), so retry
+    # empty challenges, invalid_token, or Bearer challenges that are not
+    # insufficient_scope(s) or invalid_request.
     token_rejected = False
     if response.status_code == 401:
       www_authenticate = response.headers.get("www-authenticate", "").lower()
-      token_rejected = (
-          "invalid_token" in www_authenticate or not www_authenticate
-      )
+      if is_service_account:
+        token_rejected = (
+            not www_authenticate
+            or "invalid_token" in www_authenticate
+            or (
+                "bearer" in www_authenticate
+                and "insufficient_scope" not in www_authenticate
+                and "invalid_request" not in www_authenticate
+            )
+        )
+      else:
+        token_rejected = (
+            "invalid_token" in www_authenticate or not www_authenticate
+        )
 
     # A 401 of any flavour means the request was not authenticated, so none of
     # them are evidence that the credential works -- not even one whose
@@ -804,10 +845,21 @@ class RestApiTool(BaseTool):
         with tool_auth_handler.claim_recovery() as claimed:
           if claimed:
             recovery = await tool_auth_handler.handle_unauthorized_error()
+            if recovery in (
+                "refreshed",
+                "reauth_requested",
+            ) and _should_use_default_client_cert(
+                self._httpx_client_factory,
+                request_params.get("verify", True),
+                str(request_params.get("url", "")),
+            ):
+              await asyncio.to_thread(_mtls_utils.clear_client_cert_cache)
+
             if recovery == "refreshed":
               self._logger.info(
-                  "Successfully refreshed OAuth2 token for tool %s after 401."
+                  "Successfully refreshed %s token for tool %s after 401."
                   " Retrying call.",
+                  "service account" if is_service_account else "OAuth2",
                   self.name,
               )
               return await self.call(args=args, tool_context=tool_context)
@@ -840,7 +892,16 @@ class RestApiTool(BaseTool):
       )
     except ValueError:
       self._logger.debug("API Response (non-JSON): %s", response.text)
-      return {"text": response.text}  # Return text if not JSON
+      if response.text.strip():
+        return {"text": response.text}  # Return text if not JSON
+      # The call succeeded, so the note goes under "message", never "error".
+      return {
+          "text": response.text,
+          "message": (
+              "The response body was empty. Status Code:"
+              f" {response.status_code}"
+          ),
+      }
 
   def _format_error_response(self, error_message: str) -> dict[str, str]:
     """Formats a tool execution error response dict."""
@@ -929,27 +990,27 @@ class _ValidatedTarget:
   """A URL that passed SSRF validation, with its resolved addresses cached."""
 
   hostname: str
-  addresses: tuple[_ResolvedAddress, ...] | None
+  addresses: tuple[_url_validator.ResolvedAddress, ...] | None
 
 
 def _uses_proxy(client: httpx.AsyncClient | None, url: str) -> bool:
   """Returns whether ``client`` routes ``url`` through a proxy."""
   if client is None:
-    return bool(_get_proxy_url(url))
+    return bool(_url_validator.get_proxy_url(url))
   default_transport = getattr(client, "_transport", None)
   if (
       isinstance(default_transport, httpx.AsyncBaseTransport)
       and client._transport_for_url(httpx.URL(url)) is not default_transport
   ):
     return True
-  return bool(client.trust_env and _get_proxy_url(url))
+  return bool(client.trust_env and _url_validator.get_proxy_url(url))
 
 
 async def _validate_url(
     url: str, *, client: httpx.AsyncClient | None = None
 ) -> _ValidatedTarget:
   """Validates ``url`` against SSRF rules and resolves its addresses."""
-  _parse_request_target(url)
+  _url_validator.parse_request_target(url)
   try:
     hostname = httpx.URL(url).raw_host.decode("ascii")
   except httpx.InvalidURL as exc:
@@ -957,25 +1018,31 @@ async def _validate_url(
   if not hostname:
     raise ValueError(f"URL is missing a hostname: {url}")
 
-  if _is_blocked_hostname(hostname):
+  if _url_validator.is_blocked_hostname(hostname):
     raise ValueError(f"Blocked host: {hostname}")
 
-  parsed_ip_literal = _parse_ip_literal(hostname)
-  if parsed_ip_literal is not None and _is_blocked_address(parsed_ip_literal):
+  parsed_ip_literal = _url_validator.parse_ip_literal(hostname)
+  if parsed_ip_literal is not None and _url_validator.is_blocked_address(
+      parsed_ip_literal
+  ):
     raise ValueError(f"Blocked host: {hostname}")
 
   if _uses_proxy(client, url):
     if parsed_ip_literal is None:
-      await asyncio.to_thread(_reject_blocked_proxied_hostname, hostname)
+      await asyncio.to_thread(
+          _url_validator.reject_blocked_proxied_hostname, hostname
+      )
     return _ValidatedTarget(
         hostname=hostname,
         addresses=None,
     )
 
   if parsed_ip_literal is not None:
-    addresses: tuple[_ResolvedAddress, ...] = (parsed_ip_literal,)
+    addresses: tuple[_url_validator.ResolvedAddress, ...] = (parsed_ip_literal,)
   else:
-    addresses = await asyncio.to_thread(_resolve_direct_addresses, hostname)
+    addresses = await asyncio.to_thread(
+        _url_validator.resolve_direct_addresses, hostname
+    )
 
   return _ValidatedTarget(
       hostname=hostname,
@@ -1019,6 +1086,19 @@ async def _send_pinned_async(
   raise last_error
 
 
+def _should_use_default_client_cert(
+    httpx_client_factory: HttpxClientFactory | None,
+    verify: object,
+    url: str,
+) -> bool:
+  """Returns whether ``_request`` attaches ADK's cached default client cert."""
+  return (
+      httpx_client_factory is None
+      and not isinstance(verify, ssl.SSLContext)
+      and _mtls_utils.is_googleapis_url(url)
+  )
+
+
 async def _request(
     *,
     httpx_client_factory: HttpxClientFactory | None = None,
@@ -1036,11 +1116,7 @@ async def _request(
   client_kwargs: dict[str, Any] = {"verify": verify}
   url = str(request_params.get("url", ""))
   # A caller-supplied client factory or SSLContext is used as given.
-  if (
-      httpx_client_factory is None
-      and not isinstance(verify, ssl.SSLContext)
-      and _mtls_utils.is_googleapis_url(url)
-  ):
+  if _should_use_default_client_cert(httpx_client_factory, verify, url):
     client_kwargs.update(
         await asyncio.to_thread(
             _mtls_utils.client_cert_httpx_kwargs, verify, url=url

@@ -36,7 +36,7 @@ from google.adk.tools.function_tool import _build_declaration_cached
 from google.adk.tools.function_tool import FunctionTool
 from google.adk.tools.tool_confirmation import ToolConfirmation
 from google.adk.tools.tool_context import ToolContext
-from google.adk.utils._sync_runner import _use_sync_callable_runner
+from google.adk.utils._sync_runner import use_sync_callable_runner
 import pydantic
 import pytest
 
@@ -305,7 +305,7 @@ async def test_run_async_awaits_async_function_behind_sync_wrapper_with_runner(
     return await asyncio.to_thread(target, **args)
 
   tool = FunctionTool(async_function_behind_sync_wrapper)
-  with _use_sync_callable_runner(run_in_thread):
+  with use_sync_callable_runner(run_in_thread):
     result = await tool.run_async(
         args={"item": "apple"}, tool_context=mock_tool_context
     )
@@ -2720,7 +2720,7 @@ async def test_partial_async_callable_instance_with_sync_confirmation(
     runner_targets.append(target)
     return target(**kwargs)
 
-  with _use_sync_callable_runner(recording_runner):
+  with use_sync_callable_runner(recording_runner):
     result = await tool.run_async(
         args={"factor": 7},
         tool_context=mock_tool_context,
@@ -3057,12 +3057,19 @@ async def test_run_async_positional_only_with_thread_pool_runner(
     return target(**call_args)
 
   tool = FunctionTool(multiply)
-  with _use_sync_callable_runner(dummy_sync_runner):
+  with use_sync_callable_runner(dummy_sync_runner):
     result = await tool.run_async(
         args={"x": 5, "factor": 3},
         tool_context=mock_tool_context,
     )
   assert result == 15
+
+
+def test_function_tool_reexports_use_sync_callable_runner() -> None:
+  """Compatibility re-export on function_tool must be the shared helper."""
+  from google.adk.tools import function_tool
+
+  assert function_tool._use_sync_callable_runner is use_sync_callable_runner
 
 
 @pytest.mark.asyncio

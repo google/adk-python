@@ -26,8 +26,8 @@ from typing_extensions import override
 
 from ....agents.invocation_context import InvocationContext
 from ....events._branch_path import _BranchPath
-from ....events._node_path_builder import _NodePathBuilder
-from ....events._rewind_events import _apply_rewinds
+from ....events._node_path_builder import NodePathBuilder
+from ....events._rewind_events import get_active_events
 from ....events.event import Event
 from ....models.base_llm import BaseLlm
 from ....models.llm_request import LlmRequest
@@ -46,6 +46,7 @@ from ._compaction import _process_compaction_events
 from ._compaction import _recover_compacted_function_calls
 from ._fencing import _is_other_agent_reply
 from ._fencing import _present_other_agent_message
+from ._fencing import has_relayable_other_agent_parts
 
 logger = logging.getLogger('google_adk.' + __name__)
 
@@ -454,14 +455,14 @@ def _filter_single_turn_node_events(
   ]
   if not node_path:
     return filtered
-  self_path = _NodePathBuilder.from_string(node_path)
+  self_path = NodePathBuilder.from_string(node_path)
   if allow_ancestor_node_paths:
     return [
         e
         for e in filtered
         if self_path.includes_node_path(e.node_info.path)
         or self_path.is_descendant_of(
-            _NodePathBuilder.from_string(e.node_info.path)
+            NodePathBuilder.from_string(e.node_info.path)
         )
     ]
   return [e for e in filtered if self_path.includes_node_path(e.node_info.path)]
@@ -508,7 +509,7 @@ def _get_contents(
   # applies, keeping the two consistent (see google.adk.events._rewind_events).
   rewind_filtered_events = _filter_single_turn_node_events(
       current_branch,
-      _apply_rewinds(events),
+      get_active_events(events),
       is_single_turn=is_single_turn,
       node_path=node_path,
       allow_ancestor_node_paths=True,
@@ -563,6 +564,8 @@ def _get_contents(
             fc_author_by_id[function_call_id] = e.author
 
   filtered_events = []
+  # Presented messages are built for this request and need no second copy.
+  presented_events: dict[int, Event] = {}
   # aggregate transcription events
   for i in range(len(events_to_process)):
     event = events_to_process[i]
@@ -622,6 +625,8 @@ def _get_contents(
           event, include_thoughts=include_thoughts_from_other_agents
       ):
         filtered_events.append(converted_event)
+        if converted_event is not event:
+          presented_events[id(converted_event)] = converted_event
     else:
       filtered_events.append(event)
 
@@ -638,7 +643,11 @@ def _get_contents(
   # Convert events to contents
   contents = []
   for event in result_events:
-    if event.content:
+    if not event.content:
+      continue
+    if presented_events.get(id(event)) is event:
+      contents.append(event.content)
+    else:
       contents.append(
           _copy_content_for_request(
               event.content,
@@ -664,6 +673,30 @@ def _get_contents(
       contents.insert(0, leading)
 
   return contents
+
+
+def _has_relayable_other_agent_content(
+    event: Event, *, include_thoughts: bool = False
+) -> bool:
+  """Whether another agent's event contributes content after hydration and fencing."""
+  if event.actions and event.actions.compaction:
+    return True
+  if not event.content or not event.content.parts:
+    return bool(
+        (
+            event.output_transcription
+            and event.output_transcription.text
+            and event.output_transcription.text.strip()
+        )
+        or (
+            event.input_transcription
+            and event.input_transcription.text
+            and event.input_transcription.text.strip()
+        )
+    )
+  return has_relayable_other_agent_parts(
+      event.content.parts, include_thoughts=include_thoughts
+  )
 
 
 def _get_current_turn_contents(
@@ -712,6 +745,7 @@ def _get_current_turn_contents(
       node_path=node_path,
   )
 
+  turn_start: int | None = None
   unmatched_response_ids: set[str] = set()
   tool_call_ids = _collect_function_call_ids(scoped_events)
   for i in range(len(scoped_events) - 1, -1, -1):
@@ -728,6 +762,7 @@ def _get_current_turn_contents(
           for function_response in event.get_function_responses()
           if function_response.id and function_response.id in tool_call_ids
       )
+    is_other_reply = _is_other_agent_reply(agent_name, event)
     if (
         not unmatched_response_ids
         and _should_include_event_in_context(
@@ -736,30 +771,40 @@ def _get_current_turn_contents(
             isolation_scope=isolation_scope,
             node_path=node_path,
             include_thoughts=(
-                include_thoughts_from_other_agents
-                and _is_other_agent_reply(agent_name, event)
+                include_thoughts_from_other_agents and is_other_reply
             ),
         )
-        and (event.author == 'user' or _is_other_agent_reply(agent_name, event))
+        and (event.author == 'user' or is_other_reply)
         and not _is_direct_transfer(event)
         and not is_submitted_result
         and not _is_tool_sub_branch_event(
             current_branch, event, agent_name, tool_call_ids
         )
     ):
-      return _get_contents(
-          current_branch,
-          scoped_events[i:],
-          agent_name,
-          preserve_function_call_ids=preserve_function_call_ids,
-          isolation_scope=isolation_scope,
-          node_path=node_path,
-          is_single_turn=is_single_turn,
-          user_content=user_content,
-          include_thoughts_from_other_agents=include_thoughts_from_other_agents,
-      )
+      # Keep the newest qualifying event as a fallback of last resort so
+      # scoped agents still enter `_get_contents` and receive `user_content`
+      # when no earlier relayable start exists.
+      if turn_start is None:
+        turn_start = i
+      if not is_other_reply or _has_relayable_other_agent_content(
+          event, include_thoughts=include_thoughts_from_other_agents
+      ):
+        turn_start = i
+        break
 
-  return []
+  if turn_start is None:
+    return []
+  return _get_contents(
+      current_branch,
+      scoped_events[turn_start:],
+      agent_name,
+      preserve_function_call_ids=preserve_function_call_ids,
+      isolation_scope=isolation_scope,
+      node_path=node_path,
+      is_single_turn=is_single_turn,
+      user_content=user_content,
+      include_thoughts_from_other_agents=include_thoughts_from_other_agents,
+  )
 
 
 def _is_event_belongs_to_branch(

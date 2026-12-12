@@ -16,7 +16,10 @@ from __future__ import annotations
 
 """Utility functions for converting examples to a string that can be used in system instructions in the prompt."""
 
+import json
 import logging
+
+from google.genai import types
 
 from .base_example_provider import BaseExampleProvider
 from .example import Example
@@ -38,6 +41,18 @@ _FUNCTION_CALL_PREFIX = "```tool_code\n"
 _FUNCTION_CALL_SUFFIX = "\n```\n"
 _FUNCTION_RESPONSE_PREFIX = "```tool_outputs\n"
 _FUNCTION_RESPONSE_SUFFIX = "\n```\n"
+
+
+def _function_response_json(response: types.FunctionResponse) -> str:
+  """Renders a function response as JSON, omitting unset optional fields."""
+  data = response.model_dump(exclude_none=True)
+  try:
+    return json.dumps(data, default=str, ensure_ascii=False)
+  except (TypeError, ValueError):
+    # Values the JSON encoder cannot represent, such as non-string dict keys,
+    # fall back to their string form rather than failing the whole
+    # system-instruction build.
+    return str(data)
 
 
 def convert_examples_to_text(examples: list[Example], model: str | None) -> str:
@@ -78,7 +93,10 @@ def convert_examples_to_text(examples: list[Example], model: str | None) -> str:
         # Convert function response part to json string
         elif part.function_response:
           prefix = _FUNCTION_PREFIX if is_gemini else _FUNCTION_RESPONSE_PREFIX
-          output += f"{prefix}{part.function_response.__dict__}{_FUNCTION_RESPONSE_SUFFIX}"
+          output += (
+              f"{prefix}{_function_response_json(part.function_response)}"
+              f"{_FUNCTION_RESPONSE_SUFFIX}"
+          )
         elif part.text:
           output += f"{part.text}\n"
 

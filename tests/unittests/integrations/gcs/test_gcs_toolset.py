@@ -14,6 +14,8 @@
 
 from __future__ import annotations
 
+import inspect
+
 from google.adk.integrations.gcs import GCSAdminToolset
 from google.adk.integrations.gcs import GCSCredentialsConfig
 from google.adk.integrations.gcs import GCSToolset
@@ -63,6 +65,7 @@ async def test_gcs_toolset_tools_read_write():
   assert tools is not None
   assert len(tools) == 5
   assert all([isinstance(tool, GoogleTool) for tool in tools])
+  assert all(inspect.iscoroutinefunction(tool.func) for tool in tools)
 
   expected_tool_names = {
       "get_object_data",
@@ -114,6 +117,7 @@ async def test_gcs_admin_toolset_tools_read_write():
   assert tools is not None
   assert len(tools) == 5
   assert all([isinstance(tool, GoogleTool) for tool in tools])
+  assert all(inspect.iscoroutinefunction(tool.func) for tool in tools)
 
   expected_tool_names = {
       "get_bucket",

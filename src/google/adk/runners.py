@@ -43,12 +43,12 @@ from .artifacts.base_artifact_service import BaseArtifactService
 from .auth.credential_service.base_credential_service import BaseCredentialService
 from .errors._stale_session_error import StaleSessionError
 from .errors.session_not_found_error import SessionNotFoundError
-from .events._abort_events import _build_abort_events
-from .events._abort_events import _is_abort_event
+from .events._abort_events import build_abort_events
+from .events._abort_events import is_abort_event
 from .events._internal_metadata import internal_metadata
 from .events._internal_metadata import without_internal_metadata
-from .events._isolation_scope import _find_finished_scope_runs
-from .events._rewind_events import _apply_rewinds
+from .events._isolation_scope import find_finished_scope_runs
+from .events._rewind_events import get_active_events
 from .events.event import Event
 from .events.event_actions import EventActions
 from .live.live_request_queue import LiveRequestQueue
@@ -71,6 +71,7 @@ from .workflow._base_node import _walk_static_nodes
 from .workflow._base_node import BaseNode
 
 if TYPE_CHECKING:
+  from .agents.llm_agent import LlmAgent
   from .apps.app import App
   from .apps.app import ResumabilityConfig
   from .telemetry.tracing import tracer as tracer
@@ -109,14 +110,14 @@ def _find_active_task_scope(session: Session) -> tuple[str, str] | None:
     or None if no active task scope is found.
   """
   # Fast path: this function can only return an event that has an
-  # isolation_scope, and _apply_rewinds never adds events, so a history with
+  # isolation_scope, and get_active_events never adds events, so a history with
   # no scoped event has no active task scope and both passes below can be
   # skipped.
   if not any(event.isolation_scope for event in session.events):
     return None
 
-  live_events = _apply_rewinds(session.events)
-  finished_runs = _find_finished_scope_runs(live_events)
+  live_events = get_active_events(session.events)
+  finished_runs = find_finished_scope_runs(live_events)
 
   for event in reversed(live_events):
     if event.actions and event.actions.compaction:
@@ -150,8 +151,8 @@ def _session_for_routing(
   """
   if not _get_function_responses_from_content(new_message):
     return session
-  filtered_events = _apply_rewinds(session.events)
-  if filtered_events and _is_abort_event(filtered_events[-1]):
+  filtered_events = get_active_events(session.events)
+  if filtered_events and is_abort_event(filtered_events[-1]):
     return session
   return session.model_copy(
       update={
@@ -160,6 +161,27 @@ def _session_for_routing(
               Event(author='user', content=new_message),
           ]
       }
+  )
+
+
+def _has_alternate_llm_input_source(
+    agent: LlmAgent,
+    *,
+    state_delta: dict[str, Any] | None,
+    run_config: RunConfig,
+) -> bool:
+  """Returns whether a root LlmAgent can run without new_message or history."""
+  from .agents.llm_agent import LlmAgent as LlmAgentCls
+
+  return bool(
+      agent.include_contents == 'none'
+      or run_config.model_input_context
+      or state_delta
+      or (agent.static_instruction and agent.instruction)
+      or agent.before_agent_callback
+      or agent.before_model_callback
+      or type(agent)._run_async_impl is not LlmAgentCls._run_async_impl  # pylint: disable=protected-access
+      or type(agent).run_async is not LlmAgentCls.run_async
   )
 
 
@@ -652,7 +674,7 @@ class Runner:
 
     # Find invocation_id for each FR by matching its FC in session
     invocation_ids = set()
-    for event in reversed(_apply_rewinds(session.events)):
+    for event in reversed(get_active_events(session.events)):
       for fc in event.get_function_calls():
         if fc.id in fr_ids:
           invocation_ids.add(event.invocation_id)
@@ -755,7 +777,7 @@ class Runner:
     invocation used to fail outright, because the caller treats "not found" as
     an error.
     """
-    for event in _apply_rewinds(events):
+    for event in get_active_events(events):
       if (
           event.invocation_id == invocation_id
           and event.author == 'user'
@@ -899,7 +921,7 @@ class Runner:
     if ic._abort_state.event_synthesized or ic.session is None:  # pylint: disable=protected-access
       return []
     ic._abort_state.event_synthesized = True  # pylint: disable=protected-access
-    abort_events = _build_abort_events(
+    abort_events = build_abort_events(
         ic.session.events,
         invocation_id=ic.invocation_id,
         root_agent_name=self.agent.name,
@@ -1171,8 +1193,15 @@ class Runner:
       the server-side `A2aAgentExecutor` wrapper turns it into an A2A artifact.
 
     Raises:
-      ValueError: If the session is not found; If both invocation_id and
-        new_message are None.
+      SessionNotFoundError: If the session is not found and
+        ``auto_create_session`` is False.
+      ValueError: If a root ``LlmAgent`` has an unsupported ``mode``; if a
+        non-node ``BaseAgent`` root is run with both ``invocation_id`` and
+        ``new_message`` omitted; or if a plain root ``LlmAgent`` is run with
+        both ``invocation_id`` and ``new_message`` omitted and no other input
+        source (active session events, session state, ``state_delta``,
+        ``include_contents='none'``, ``run_config.model_input_context``,
+        ``static_instruction`` with ``instruction``, or agent/model callbacks).
     """
     run_config = run_config or RunConfig()
 
@@ -1186,6 +1215,12 @@ class Runner:
     from .agents.llm_agent import LlmAgent
     from .workflow._base_node import BaseNode
 
+    missing_input_error = (
+        'Running an agent requires either a new_message or an '
+        'invocation_id to resume a previous invocation. '
+        f'Session: {session_id}, User: {user_id}'
+    )
+
     if isinstance(self.agent, LlmAgent):
       # LlmAgent as root agent defaults to chat mode without mutating the
       # shared agent instance in place.
@@ -1196,27 +1231,56 @@ class Runner:
       # finish_task tool and its result is promoted onto the terminal event's
       # output field (an A2A server turns that into an artifact; a direct caller
       # reads it off the event stream).
-      if effective_mode in (_AgentMode.CHAT, _AgentMode.TASK):
+      if effective_mode not in (_AgentMode.CHAT, _AgentMode.TASK):
+        raise ValueError(
+            "LlmAgent as root agent must have mode='chat' or 'task', but got"
+            f" mode='{effective_mode}'."
+        )
+
+      requires_session_input = (
+          not invocation_id
+          and new_message is None
+          and not _has_alternate_llm_input_source(
+              self.agent, state_delta=state_delta, run_config=run_config
+          )
+      )
+      if requires_session_input and self.auto_create_session:
+        # Fetch without auto-creating: a newly created session has no events or
+        # state and would be rejected immediately below, so avoid persisting an
+        # empty session on an invalid call.
+        existing_session = await self.session_service.get_session(
+            app_name=self.app_name,
+            user_id=user_id,
+            session_id=session_id,
+            config=run_config.get_session_config,
+        )
+        if not existing_session:
+          raise ValueError(missing_input_error)
+        session = existing_session
+      else:
         session = await self._get_or_create_session(
             user_id=user_id,
             session_id=session_id,
             get_session_config=run_config.get_session_config,
         )
-        agent_to_run: BaseAgent
-        if self._uses_legacy_sub_agent_picker():
-          agent_to_run = self._find_agent_to_run(
-              _session_for_routing(session, new_message), self.agent
-          )
-        else:
-          agent_to_run = self.agent
 
-        # The agent_to_run will be built/cloned inside Context.run_node,
-        # so we don't call build_node here to avoid double cloning.
-      else:
-        raise ValueError(
-            "LlmAgent as root agent must have mode='chat' or 'task', but got"
-            f" mode='{effective_mode}'."
+      if (
+          requires_session_input
+          and not get_active_events(session.events)
+          and not session.state
+      ):
+        raise ValueError(missing_input_error)
+
+      agent_to_run: BaseAgent
+      if self._uses_legacy_sub_agent_picker():
+        agent_to_run = self._find_agent_to_run(
+            _session_for_routing(session, new_message), self.agent
         )
+      else:
+        agent_to_run = self.agent
+
+      # The agent_to_run will be built/cloned inside Context.run_node,
+      # so we don't call build_node here to avoid double cloning.
       async with aclosing(
           self._run_node_async(
               user_id=user_id,
@@ -1258,10 +1322,14 @@ class Runner:
 
     root_agent = self._require_root_agent()
 
+    from .telemetry import _instrumentation
+
     async def _run_with_trace(
         new_message: types.Content | None = None,
         invocation_id: str | None = None,
     ) -> AsyncGenerator[Event, None]:
+      if not invocation_id and new_message is None and self.auto_create_session:
+        raise ValueError(missing_input_error)
       session = await self._get_or_create_session(
           user_id=user_id,
           session_id=session_id,
@@ -1269,15 +1337,11 @@ class Runner:
       )
 
       if not invocation_id and new_message is None:
-        raise ValueError(
-            'Running an agent requires either a new_message or an '
-            'invocation_id to resume a previous invocation. '
-            f'Session: {session_id}, User: {user_id}'
-        )
-
+        raise ValueError(missing_input_error)
       is_resumable = (
           self.resumability_config and self.resumability_config.is_resumable
       )
+      is_resumed = False
       if not is_resumable:
         if new_message is None:
           raise ValueError(
@@ -1329,15 +1393,19 @@ class Runner:
               state_delta=state_delta,
               abort_signal=abort_signal,
           )
-          active_agent = invocation_context.agent
-          if not isinstance(active_agent, BaseAgent):
-            raise RuntimeError(
-                'Resumed agent execution has no active BaseAgent.'
-            )
-          if invocation_context.end_of_agents.get(active_agent.name):
-            # Directly return if the current agent in invocation context is
-            # already final.
-            return
+          is_resumed = True
+
+      _instrumentation.set_invocation_id(
+          invocation_otel_context, invocation_context.invocation_id
+      )
+      if is_resumed:
+        active_agent = invocation_context.agent
+        if not isinstance(active_agent, BaseAgent):
+          raise RuntimeError('Resumed agent execution has no active BaseAgent.')
+        if invocation_context.end_of_agents.get(active_agent.name):
+          # Directly return if the current agent in invocation context is
+          # already final.
+          return
 
       invocation_context._abort_state.loop = asyncio.get_running_loop()  # pylint: disable=protected-access
 
@@ -1367,8 +1435,6 @@ class Runner:
         async for event in agen:
           yield event
 
-    from .telemetry import _instrumentation
-
     # For BaseAgent root agents running via _run_with_trace, events flow
     # through _run_with_trace which breaks cleanly upon abort.
     # Note that BaseNode/Workflow root targets are routed earlier via
@@ -1377,7 +1443,7 @@ class Runner:
     # The invocation scope is opened out here rather than inside the generator,
     # so that its span is not opened and closed by whoever happens to drive the
     # generator, and `stream_in_scope` attaches it only while the generator is
-    # actually running -- never across a yield (b/485899016).
+    # actually running -- never across a yield.
     with _instrumentation.record_invocation(
         entrypoint_node=root_agent,
         conversation_id=session_id,
@@ -1491,10 +1557,13 @@ class Runner:
     if modified_event is None:
       return original_event
 
-    _apply_run_config_custom_metadata(modified_event, run_config)
     update = {}
     for field_name in modified_event.model_fields_set:
       if field_name in {'id', 'invocation_id', 'timestamp'}:
+        continue
+      if field_name == 'partial' and modified_event.partial is None:
+        # None means the callback did not choose a streaming state; keep the
+        # source event's value instead of turning a partial into a final one.
         continue
       update[field_name] = modified_event.__dict__[field_name]
     internal = internal_metadata(original_event.custom_metadata)
@@ -1505,6 +1574,7 @@ class Runner:
           **internal,
       }
     output_event = original_event.model_copy(update=update)
+    _apply_run_config_custom_metadata(output_event, run_config)
     if not output_event.author:
       output_event.author = original_event.author
     return output_event

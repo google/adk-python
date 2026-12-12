@@ -219,7 +219,7 @@ def test_parse_spec_with_circular_reference(openapi_spec_generator):
 
   op = parsed_operations[0]
   assert op.return_value.type_value.__origin__ is dict
-  assert op.return_value.type_hint == "Dict[str, Any]"
+  assert op.return_value.type_hint == "dict[str, Any]"
 
 
 def test_parse_no_paths(openapi_spec_generator):

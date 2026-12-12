@@ -175,7 +175,14 @@ otherwise.
 `VertexAiSessionService` differs in one respect worth knowing before you switch
 to it: `app_name` is not a free-form string there. It must be the reasoning
 engine id or the full `projects/.../locations/.../reasoningEngines/N` resource
-name, unless you pass `agent_engine_id` to the constructor.
+name, unless you pass `agent_engine_id` to the constructor. When
+`agent_engine_id` is set, `VertexAiSessionService` sends every request to that
+engine without `app_name`, because the Agent Engine Sessions API has no
+application scope field. The service attaches `app_name` only on the returned
+`Session` objects, so every `app_name` pointing at the same engine shares
+sessions, `app:` state, and per-user `user:` state. Passing a second distinct
+`app_name` to one `VertexAiSessionService` instance logs a warning once; use a
+separate agent engine per application when you need isolation.
 
 ## Advanced applications
 
