@@ -28,6 +28,7 @@ from google.genai import types
 # TODO: crewai requires python 3.10 as minimum
 # from crewai_tools import FileReadTool
 from pydantic import BaseModel
+from pydantic import create_model
 from pydantic import Field
 import pytest
 
@@ -1339,3 +1340,70 @@ class TestBuildFunctionDeclarationFromSchemaDict:
     schema = decl.parameters.properties['count']
     assert schema.type == 'INTEGER'
     assert schema.any_of is None
+
+
+@pytest.mark.parametrize('adapter', ['langchain', 'crewai'])
+@pytest.mark.parametrize(
+    ('annotation', 'nested', 'item_types'),
+    [
+        (tuple[float, float], False, ['NUMBER']),
+        (tuple[str, int], False, ['STRING', 'INTEGER']),
+        (tuple[float, float] | None, False, ['NUMBER']),
+        (list[tuple[float, float]], True, ['NUMBER']),
+        (tuple[()], False, []),
+        (list[tuple[()]], True, []),
+    ],
+    ids=[
+        'fixed',
+        'heterogeneous',
+        'nullable',
+        'nested',
+        'empty',
+        'nested-empty',
+    ],
+)
+def test_adapter_declares_tuple_parameters(
+    adapter: str,
+    annotation: Any,
+    nested: bool,
+    item_types: list[str],
+):
+  """Adapters declare tuple arguments using supported array schemas."""
+  args_schema = create_model('TupleArgs', coordinates=(annotation, ...))
+
+  def tool_func(coordinates):
+    return coordinates
+
+  util = _automatic_function_calling_util
+  schema = args_schema.model_json_schema()
+  if adapter == 'langchain':
+    declaration = util.build_function_declaration_for_langchain(
+        False,
+        'coordinates',
+        'Read coordinates.',
+        tool_func,
+        schema['properties'],
+    )
+  else:
+    declaration = util.build_function_declaration_for_params_for_crewai(
+        False,
+        'coordinates',
+        'Read coordinates.',
+        tool_func,
+        schema,
+    )
+
+  parameter = declaration.parameters.properties['coordinates']
+  assert parameter.type == 'ARRAY'
+  tuple_schema = parameter.items if nested else parameter
+  assert tuple_schema.type == 'ARRAY'
+  expected_length = 2 if item_types else 0
+  assert tuple_schema.min_items == expected_length
+  assert tuple_schema.max_items == expected_length
+  if not item_types:
+    assert tuple_schema.items is None
+    return
+  if len(item_types) == 1:
+    assert tuple_schema.items.type == item_types[0]
+  else:
+    assert [item.type for item in tuple_schema.items.any_of] == item_types
