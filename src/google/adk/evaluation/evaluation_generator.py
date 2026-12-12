@@ -114,6 +114,13 @@ _LIVE_RUN_CONFIG = RunConfig(
 )
 
 
+def _has_only_function_responses(content: Content) -> bool:
+  """Returns True if every part of `content` is a function response."""
+  return bool(content.parts) and all(
+      part.function_response for part in content.parts
+  )
+
+
 def _send_audio_to_live(
     live_request_queue: LiveRequestQueue, content: Content
 ) -> None:
@@ -1066,7 +1073,12 @@ class EvaluationGenerator:
         if current_author == _USER_AUTHOR:
           # If the author is the user, then we just identify it and move on
           # to the next event.
-          if event.content is not None:
+          # A user event that only answers function calls, such as the reply
+          # to `adk_request_confirmation`, belongs to the same invocation but
+          # is not the user's message, so it must not replace one.
+          if event.content is not None and not (
+              user_content.parts and _has_only_function_responses(event.content)
+          ):
             user_content = event.content
             invocation_timestamp = event.timestamp
           continue
