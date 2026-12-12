@@ -76,7 +76,7 @@ def _find_previous_interaction_state(
         event.interaction_id,
         event.branch,
     )
-    if event.author == agent_name and event.interaction_id:
+    if event.author == agent_name and event.interaction_id and not event.error_code:
       logger.debug(
           'Found interaction_id from agent %s: %s',
           agent_name,
