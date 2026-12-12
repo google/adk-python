@@ -1582,6 +1582,16 @@ class AnthropicLlm(BaseLlm):
     else:
       kwargs["max_tokens"] = self.max_tokens
 
+    if llm_request.config and llm_request.config.http_options:
+      http_opts = llm_request.config.http_options
+      if http_opts.headers:
+        kwargs["extra_headers"] = dict(http_opts.headers)
+      if http_opts.timeout is not None:
+        # HttpOptions.timeout is in milliseconds; Anthropic expects seconds.
+        kwargs["timeout"] = http_opts.timeout / 1000
+      if http_opts.extra_body is not None:
+        kwargs["extra_body"] = http_opts.extra_body
+
     return kwargs
 
   @override
