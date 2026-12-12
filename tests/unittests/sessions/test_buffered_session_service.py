@@ -758,6 +758,59 @@ async def test_get_session_writes_buffered_waits_for_them():
   assert [e.id for e in (await read).events] == ['e1']
 
 
+async def test_get_session_padded_id_waits_for_the_session_writes():
+  """A read with a padded id waits for the writes of the session it names."""
+  store = _Store()
+  service = _service(store)
+  session = await _create(service)
+  gate = store.hold()
+  await service.append_event(session, _event('e1'))
+  read = asyncio.create_task(
+      service.get_session(app_name=_APP, user_id=_USER, session_id=' s1 ')
+  )
+  await _started(read)
+
+  gate.set()
+
+  assert [e.id for e in (await read).events] == ['e1']
+
+
+async def test_flush_session_padded_id_stores_the_session_writes():
+  """Flushing a padded id waits for the writes of the session it names."""
+  store = _Store()
+  service = _service(store)
+  session = await _create(service)
+  gate = store.hold()
+  await service.append_event(session, _event('e1'))
+  flush = asyncio.create_task(
+      service.flush_session(app_name=_APP, user_id=_USER, session_id=' s1 ')
+  )
+  await _started(flush)
+
+  gate.set()
+  await flush
+
+  assert store.stored_ids() == ['e1']
+
+
+async def test_delete_session_padded_id_waits_for_the_session_writes():
+  """Deleting a padded id waits for the writes of the session it names."""
+  store = _Store()
+  service = _service(store)
+  session = await _create(service)
+  gate = store.hold()
+  await service.append_event(session, _event('e1'))
+  delete = asyncio.create_task(
+      service.delete_session(app_name=_APP, user_id=_USER, session_id=' s1 ')
+  )
+  await _started(delete)
+
+  gate.set()
+  await delete
+
+  assert _APP not in store.sessions
+
+
 async def test_get_session_with_config_passes_it_on_to_the_store():
   """A filtered read waits for the writes and passes the filter on."""
   service = _service()
