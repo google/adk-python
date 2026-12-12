@@ -3691,15 +3691,15 @@ def test_telemetry_first_run_prompt_opt_in(
   )
   assert result.exit_code == 0
   assert "Help improve the ADK" in result.output
-  assert "Enable telemetry? [Y/n]:" in result.output
+  assert "Enable telemetry? [y/N]:" in result.output
   assert consent_store["val"] is True
 
 
 @pytest.mark.unmute_click
-def test_telemetry_first_run_prompt_default_opt_in(
+def test_telemetry_first_run_prompt_default_opt_out(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-  """Test that hitting Enter prompts opts-in by default."""
+  """Test that hitting Enter opts-out by default."""
   agent_dir = tmp_path / "agent"
   agent_dir.mkdir()
   (agent_dir / "__init__.py").touch()
@@ -3726,7 +3726,7 @@ def test_telemetry_first_run_prompt_default_opt_in(
       cli_tools_click.main, ["run", str(agent_dir)], input="\n"
   )
   assert result.exit_code == 0
-  assert consent_store["val"] is True
+  assert consent_store["val"] is False
 
 
 @pytest.mark.unmute_click
