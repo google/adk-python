@@ -14,6 +14,7 @@
 
 from __future__ import annotations
 
+import sys
 import unicodedata
 
 from google.adk.evaluation.eval_case import Invocation
@@ -466,3 +467,29 @@ def test_rouge_evaluator_ignores_thought_parts():
   evaluation_result = rouge_evaluator.evaluate_invocations([actual], [expected])
 
   assert evaluation_result.overall_score == pytest.approx(1.0)
+
+
+def test_calculate_rouge_1_scores_without_eval_extra_names_the_extra(
+    monkeypatch,
+):
+  """Scoring ROUGE without rouge-score names the [eval] extra."""
+  monkeypatch.setitem(sys.modules, "rouge_score", None)
+  monkeypatch.delitem(
+      sys.modules, "google.adk.dependencies.rouge_scorer", raising=False
+  )
+
+  with pytest.raises(ModuleNotFoundError, match=r"google-adk\[eval\]"):
+    _calculate_rouge_1_scores("hello world", "hello world")
+
+
+def test_unicode_aware_tokenizer_without_eval_extra_names_the_extra(
+    monkeypatch,
+):
+  """Building the ROUGE tokenizer without rouge-score names the [eval] extra."""
+  monkeypatch.setitem(sys.modules, "rouge_score", None)
+  monkeypatch.delitem(
+      sys.modules, "google.adk.dependencies.rouge_scorer", raising=False
+  )
+
+  with pytest.raises(ModuleNotFoundError, match=r"google-adk\[eval\]"):
+    _UnicodeAwareTokenizer()

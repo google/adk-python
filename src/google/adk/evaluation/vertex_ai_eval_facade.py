@@ -19,15 +19,15 @@ from collections.abc import Sequence
 import logging
 import math
 import os
+from typing import Any
+from typing import TYPE_CHECKING
 
 from google.genai import types as genai_types
-import pandas as pd
 from typing_extensions import override
 
-from ..dependencies._agentplatform import agentplatform
-from ..dependencies.vertexai import vertexai
 from ..utils.content_utils import extract_text_from_content
 from .app_details import AgentDetails
+from .constants import MISSING_EVAL_DEPENDENCIES_MESSAGE
 from .eval_case import ConversationScenario
 from .eval_case import Invocation
 from .eval_case import InvocationEvent
@@ -38,6 +38,9 @@ from .evaluator import EvalStatus
 from .evaluator import EvaluationResult
 from .evaluator import Evaluator
 from .evaluator import PerInvocationResult
+
+if TYPE_CHECKING:
+  from ..dependencies.vertexai import vertexai  # pylint: disable=g-import-not-at-top
 
 logger = logging.getLogger("google_adk." + __name__)
 
@@ -59,6 +62,19 @@ the template below:
 os.environ['GOOGLE_CLOUD_LOCATION'] = <LOCATION>
 os.environ['GOOGLE_CLOUD_PROJECT'] = <PROJECT ID>
 """
+
+
+def _load_vertexai() -> Any:
+  """Imports the Vertex AI SDK on first use.
+
+  This module must import on a core install without the [eval] extra, so the
+  SDK is loaded by the methods that need it instead of at module scope.
+  """
+  try:
+    from ..dependencies.vertexai import vertexai
+  except ModuleNotFoundError as e:
+    raise ModuleNotFoundError(MISSING_EVAL_DEPENDENCIES_MESSAGE) from e
+  return vertexai
 
 
 class _VertexAiEvalFacade(Evaluator):
@@ -88,6 +104,10 @@ class _VertexAiEvalFacade(Evaluator):
     # The client comes from agentplatform: 2.x deprecates vertexai.Client
     # with a FutureWarning, and agentplatform's evals methods take every
     # argument the vertexai ones do and return the same types.
+    try:
+      from ..dependencies._agentplatform import agentplatform  # pylint: disable=g-import-not-at-top
+    except ModuleNotFoundError as e:
+      raise ModuleNotFoundError(MISSING_EVAL_DEPENDENCIES_MESSAGE) from e
     if api_key:
       self._client = agentplatform.Client(api_key=api_key)
     elif project_id or location:
@@ -276,6 +296,11 @@ class _SingleTurnVertexAiEvalFacade(_VertexAiEvalFacade):
           "response": response,
       }
 
+      try:
+        import pandas as pd  # pylint: disable=g-import-not-at-top
+      except ModuleNotFoundError as e:
+        raise ModuleNotFoundError(MISSING_EVAL_DEPENDENCIES_MESSAGE) from e
+      vertexai = _load_vertexai()
       dataset = vertexai.types.EvaluationDataset(
           eval_dataset_df=pd.DataFrame([eval_case])
       )
@@ -351,6 +376,7 @@ class _MultiTurnVertexiAiEvalFacade(_VertexAiEvalFacade):
       )
 
     # Only evaluate the last turn and take into account all the previous turns.
+    vertexai = _load_vertexai()
     eval_case = vertexai.types.EvalCase(
         agent_data=_MultiTurnVertexiAiEvalFacade._get_agent_data(
             actual_invocations
@@ -391,6 +417,7 @@ class _MultiTurnVertexiAiEvalFacade(_VertexAiEvalFacade):
   def _get_agent_data(
       actual_invocations: list[Invocation],
   ) -> vertexai.types.evals.AgentData:
+    vertexai = _load_vertexai()
     return vertexai.types.evals.AgentData(
         agents=_MultiTurnVertexiAiEvalFacade._get_agent_details(
             actual_invocations
@@ -415,6 +442,7 @@ class _MultiTurnVertexiAiEvalFacade(_VertexAiEvalFacade):
     # Thought parts stay: unlike the plain text in `_get_text`, they reach
     # Vertex with their `thought` flag, so the Vertex metric decides whether
     # its judge sees the model's reasoning.
+    vertexai = _load_vertexai()
     agent_events = []
     agent_events.append(
         vertexai.types.evals.AgentEvent(
@@ -448,6 +476,7 @@ class _MultiTurnVertexiAiEvalFacade(_VertexAiEvalFacade):
   def _map_inovcation_event_to_agent_event(
       invocation_event: InvocationEvent,
   ) -> vertexai.types.evals.AgentEvent:
+    vertexai = _load_vertexai()
     return vertexai.types.evals.AgentEvent(
         author=invocation_event.author, content=invocation_event.content
     )
@@ -476,6 +505,7 @@ class _MultiTurnVertexiAiEvalFacade(_VertexAiEvalFacade):
   def _map_agent_details_to_agent_config(
       agent_details: AgentDetails,
   ) -> vertexai.types.evals.AgentConfig:
+    vertexai = _load_vertexai()
     return vertexai.types.evals.AgentConfig(
         agent_id=agent_details.name,
         instruction=agent_details.instructions,

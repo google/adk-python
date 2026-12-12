@@ -14,6 +14,8 @@
 
 """Tests for the Multi Turn Trajectory Quality Evaluator."""
 
+import sys
+
 from google.adk.dependencies.vertexai import vertexai
 from google.adk.evaluation.app_details import AgentDetails
 from google.adk.evaluation.app_details import AppDetails
@@ -24,6 +26,7 @@ from google.adk.evaluation.eval_metrics import EvalMetric
 from google.adk.evaluation.evaluator import EvalStatus
 from google.adk.evaluation.multi_turn_trajectory_quality_evaluator import MultiTurnTrajectoryQualityV1Evaluator
 from google.genai import types as genai_types
+import pytest
 
 vertexai_types = vertexai.types
 
@@ -104,3 +107,40 @@ class TestMultiTurnTrajectoryQualityV1Evaluator:
     assert [m.name for m in mock_kwargs["metrics"]] == [
         vertexai_types.RubricMetric.MULTI_TURN_TRAJECTORY_QUALITY.name
     ]
+
+  def test_evaluate_invocations_without_eval_extra_names_the_extra(
+      self, monkeypatch
+  ):
+    """Evaluating without Vertex names the [eval] extra."""
+    evaluator = MultiTurnTrajectoryQualityV1Evaluator(
+        eval_metric=EvalMetric(
+            threshold=0.8, metric_name="multi_turn_trajectory_quality"
+        )
+    )
+    monkeypatch.setitem(sys.modules, "vertexai", None)
+    monkeypatch.delitem(
+        sys.modules, "google.adk.dependencies.vertexai", raising=False
+    )
+
+    with pytest.raises(ModuleNotFoundError, match=r"google-adk\[eval\]"):
+      evaluator.evaluate_invocations(
+          [
+              Invocation(
+                  invocation_id="inv1",
+                  user_content=genai_types.Content(
+                      parts=[genai_types.Part(text="query")]
+                  ),
+                  intermediate_data=InvocationEvents(invocation_events=[]),
+                  final_response=genai_types.Content(
+                      parts=[genai_types.Part(text="response")]
+                  ),
+                  app_details=AppDetails(
+                      agent_details={
+                          "agent1": AgentDetails(
+                              name="agent1", instructions="instructions1"
+                          )
+                      }
+                  ),
+              )
+          ],
+      )
