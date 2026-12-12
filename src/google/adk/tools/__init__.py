@@ -20,6 +20,7 @@ from typing import TYPE_CHECKING
 # The TYPE_CHECKING block is needed for autocomplete to work.
 if TYPE_CHECKING:
   from ..auth.auth_tool import AuthToolArguments
+  from ._code_mode_toolset import CodeModeToolset
   from ._remote_mcp_server import RemoteMcpServer
   from ._request_input_tool import request_input
   from .agent_tool import AgentTool
@@ -57,6 +58,7 @@ _LAZY_MAPPING = {
     'AgentTool': ('.agent_tool', 'AgentTool'),
     'APIHubToolset': ('.apihub_tool.apihub_toolset', 'APIHubToolset'),
     'BaseTool': ('.base_tool', 'BaseTool'),
+    'CodeModeToolset': ('._code_mode_toolset', 'CodeModeToolset'),
     'DiscoveryEngineSearchTool': (
         '.discovery_engine_search_tool',
         'DiscoveryEngineSearchTool',
