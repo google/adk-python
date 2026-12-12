@@ -976,6 +976,114 @@ async def test_include_contents_none_scoped_agent_prefers_earlier_relayable_star
   ]
 
 
+def _user_text(text: str) -> types.Content:
+  return types.Content(role="user", parts=[types.Part(text=text)])
+
+
+def _task_delegation_event() -> Event:
+  return Event(
+      invocation_id="inv1",
+      author="coordinator",
+      content=types.ModelContent([
+          types.Part(
+              function_call=types.FunctionCall(
+                  id="task_1",
+                  name="agent_b",
+                  args={"query": "Summarise the Q3 numbers."},
+              )
+          )
+      ]),
+  )
+
+
+async def test_include_contents_none_scoped_first_turn_uses_workflow_input():
+  """A scoped task with no in-scope events still receives its workflow input."""
+  result = await _run_current_turn(
+      [], isolation_scope="task_1", user_content="Summarise the Q3 numbers."
+  )
+
+  assert result == [_user_text("Summarise the Q3 numbers.")]
+
+
+async def test_include_contents_none_scoped_first_turn_uses_delegation_args():
+  """A delegated task with no in-scope events still receives the call args."""
+  result = await _run_current_turn(
+      [_task_delegation_event()], isolation_scope="task_1"
+  )
+
+  assert result == [_user_text('{"query": "Summarise the Q3 numbers."}')]
+
+
+async def test_include_contents_none_scoped_first_turn_keeps_own_tool_calls():
+  """A delegated task's own tool round trip follows its input on the first turn."""
+  fc = types.FunctionCall(id="call_1", name="fetch_q3", args={})
+  fr = types.FunctionResponse(
+      id="call_1", name="fetch_q3", response={"rev": 100}
+  )
+  events = [
+      _task_delegation_event(),
+      Event(
+          invocation_id="inv1",
+          author="agent_b",
+          isolation_scope="task_1",
+          content=types.ModelContent([types.Part(function_call=fc)]),
+      ),
+      Event(
+          invocation_id="inv1",
+          author="agent_b",
+          isolation_scope="task_1",
+          content=types.UserContent([types.Part(function_response=fr)]),
+      ),
+  ]
+
+  result = await _run_current_turn(events, isolation_scope="task_1")
+
+  assert [c.role for c in result] == ["user", "model", "user"]
+  assert result[0] == _user_text('{"query": "Summarise the Q3 numbers."}')
+  assert result[1].parts[0].function_call == fc
+  assert result[2].parts[0].function_response == fr
+
+
+async def test_include_contents_none_scoped_later_turn_starts_at_user_reply():
+  """A later in-scope user turn still anchors the task's current turn."""
+  events = [
+      Event(
+          invocation_id="inv1",
+          author="agent_b",
+          isolation_scope="task_1",
+          content=types.ModelContent("Which quarter's region?"),
+      ),
+      Event(
+          invocation_id="inv1",
+          author="user",
+          isolation_scope="task_1",
+          content=types.UserContent("EMEA."),
+      ),
+  ]
+
+  result = await _run_current_turn(
+      events, isolation_scope="task_1", user_content="Summarise the Q3 numbers."
+  )
+
+  assert result == [
+      _user_text("Summarise the Q3 numbers."),
+      types.UserContent("EMEA."),
+  ]
+
+
+async def test_include_contents_none_unscoped_without_turn_start_is_empty():
+  """Unscoped requests with no user or peer turn start still get no contents."""
+  events = [
+      Event(
+          invocation_id="inv1",
+          author="agent_b",
+          content=types.ModelContent("Earlier reply."),
+      ),
+  ]
+
+  assert await _run_current_turn(events, user_content="Hello") == []
+
+
 def test_has_relayable_other_agent_content_handles_transcriptions_and_compaction():
   """Non-content peer events are relayable for compaction and non-whitespace transcriptions."""
   from google.adk.events.event_actions import EventActions
