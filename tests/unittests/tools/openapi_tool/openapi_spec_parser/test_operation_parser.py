@@ -251,6 +251,46 @@ def test_process_request_body_one_of_schema_assigns_name():
   assert '' not in schema['properties']
 
 
+@pytest.mark.parametrize(
+    'body_schema, argument_name',
+    [
+        (Schema(type='array', items=Schema(type='string')), 'array'),
+        (Schema(type='string'), 'body'),
+        (
+            Schema(oneOf=[Schema(type='string'), Schema(type='integer')]),
+            'body',
+        ),
+    ],
+    ids=['array', 'scalar', 'one_of'],
+)
+@pytest.mark.parametrize(
+    'request_body_required, expected_required',
+    [(True, True), (False, False), (None, False)],
+    ids=['required', 'optional', 'unset'],
+)
+def test_non_object_request_body_follows_request_body_required(
+    body_schema, argument_name, request_body_required, expected_required
+):
+  """A body mapped to one argument is required only when the spec says so."""
+  operation = Operation(
+      operationId='send_body',
+      requestBody=RequestBody(
+          content={'application/json': MediaType(schema=body_schema)},
+          required=request_body_required,
+      ),
+      responses={'200': Response(description='ok')},
+  )
+
+  parser = OperationParser(operation)
+
+  params = parser.get_parameters()
+  assert len(params) == 1
+  assert params[0].py_name == argument_name
+  assert params[0].required is expected_required
+  expected_declared = [argument_name] if expected_required else []
+  assert parser.get_json_schema()['required'] == expected_declared
+
+
 def test_process_request_body_empty_object():
   """Test _process_request_body with a schema that is of type object but with no properties."""
   operation = Operation(
