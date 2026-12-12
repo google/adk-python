@@ -572,6 +572,104 @@ async def test_deletion_waits_for_resume_in_progress():
   assert calls == ["resume", "delete"]
 
 
+async def test_cancelled_resume_keeps_lock_held_until_worker_finishes():
+  """Cancelling resume_sandbox_if_paused cancels the caller but holds the lock."""
+  client = _make_client()
+  name = await _make_sandbox(client, state="STATE_PAUSED")
+  resume, delete = client.sandboxes.resume, client.sandboxes.delete
+  started, release = threading.Event(), threading.Event()
+  events = []
+
+  def blocking_resume(**kwargs):
+    events.append("resume:start")
+    started.set()
+    release.wait(timeout=10)
+    events.append("resume:end")
+    return resume(**kwargs)
+
+  def recording_delete(**kwargs):
+    events.append("delete:start")
+    res = delete(**kwargs)
+    events.append("delete:end")
+    return res
+
+  client.sandboxes.resume = blocking_resume
+  client.sandboxes.delete = recording_delete
+  manager = SandboxManager(client=client)
+
+  resuming = asyncio.create_task(manager.resume_sandbox_if_paused(name))
+  await asyncio.to_thread(started.wait, 5)
+
+  resuming.cancel()
+  with pytest.raises(asyncio.CancelledError):
+    await resuming
+
+  # Lock must still be held while the resume thread is running, so deletion waits.
+  deleting = asyncio.create_task(manager.delete_sandbox(name))
+  await asyncio.sleep(0.1)
+  assert events == ["resume:start"]
+
+  release.set()
+  await deleting
+  assert events == ["resume:start", "resume:end", "delete:start", "delete:end"]
+  assert name not in manager._sandbox_locks
+
+
+async def test_delete_does_not_evict_lock_while_waiters_are_queued():
+  """delete_sandbox keeps the lock entry while another caller is queued on it."""
+  client = _make_client()
+  name = await _make_sandbox(client, state="STATE_RUNNING")
+  d1_started, release_d1 = threading.Event(), threading.Event()
+  d2_started, release_d2 = threading.Event(), threading.Event()
+  events = []
+  call_num = 0
+
+  def fake_delete(**kwargs):
+    nonlocal call_num
+    call_num += 1
+    idx = call_num
+    events.append(f"delete{idx}:start")
+    if idx == 1:
+      d1_started.set()
+      release_d1.wait(timeout=10)
+    elif idx == 2:
+      d2_started.set()
+      release_d2.wait(timeout=10)
+    events.append(f"delete{idx}:end")
+
+  client.sandboxes.delete = fake_delete
+  manager = SandboxManager(client=client)
+
+  d1 = asyncio.create_task(manager.delete_sandbox(name))
+  await asyncio.to_thread(d1_started.wait, 5)
+
+  # Queue d2 behind d1; d1 must not pop the lock while d2 waits.
+  d2 = asyncio.create_task(manager.delete_sandbox(name))
+  await asyncio.sleep(0.05)
+  release_d1.set()
+  await d1
+
+  await asyncio.to_thread(d2_started.wait, 5)
+  assert name in manager._sandbox_locks
+
+  # A third caller arriving now must serialize behind d2 on the same lock.
+  d3 = asyncio.create_task(manager.delete_sandbox(name))
+  await asyncio.sleep(0.05)
+  assert events == ["delete1:start", "delete1:end", "delete2:start"]
+
+  release_d2.set()
+  await asyncio.gather(d2, d3)
+  assert events == [
+      "delete1:start",
+      "delete1:end",
+      "delete2:start",
+      "delete2:end",
+      "delete3:start",
+      "delete3:end",
+  ]
+  assert name not in manager._sandbox_locks
+
+
 async def test_sandbox_is_deleted():
   """Deleting a sandbox deletes it through the API."""
   client = _make_client()
