@@ -152,6 +152,27 @@ class _ContentLlmRequestProcessor(BaseLlmRequestProcessor):
     )
 
     is_single_turn = getattr(agent, 'mode', None) == AgentMode.SINGLE_TURN
+    events = invocation_context.session.events
+    restored_input = invocation_context._restored_node_input
+    if (
+        is_single_turn
+        and restored_input is not None
+        and restored_input.node_info.path == invocation_context.node_path
+    ):
+      # A later invocation can reuse this node path. Keep the restored input
+      # and its invocation's history, including tool results posted on resume.
+      live_events = get_active_events(events)
+      for index, event in enumerate(live_events):
+        if event is restored_input:
+          events = [restored_input] + [
+              previous
+              for previous in live_events[index + 1 :]
+              if previous.invocation_id == invocation_context.invocation_id
+              and (
+                  previous.author != 'user' or previous.get_function_responses()
+              )
+          ]
+          break
     if (
         agent.include_contents == 'default'
         and not llm_request.previous_interaction_id
@@ -159,7 +180,7 @@ class _ContentLlmRequestProcessor(BaseLlmRequestProcessor):
       # Include full conversation history
       llm_request.contents = _get_contents(
           invocation_context.branch,
-          invocation_context.session.events,
+          events,
           agent.name,
           preserve_function_call_ids=preserve_function_call_ids,
           isolation_scope=invocation_context.isolation_scope,
@@ -173,7 +194,7 @@ class _ContentLlmRequestProcessor(BaseLlmRequestProcessor):
       # Interactions requests already retain earlier turns server-side.
       llm_request.contents = _get_current_turn_contents(
           invocation_context.branch,
-          invocation_context.session.events,
+          events,
           agent.name,
           preserve_function_call_ids=preserve_function_call_ids,
           isolation_scope=invocation_context.isolation_scope,

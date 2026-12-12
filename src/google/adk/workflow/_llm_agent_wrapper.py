@@ -390,11 +390,10 @@ def prepare_llm_agent_input(
 ) -> Event | None:
   """Prepares the input for running LlmAgent as a node.
 
-  For ``single_turn`` mode, append a user-role event with the input
-  directly to session.events (legacy behavior). When resuming with
-  ``resume_inputs``, insert it before this node run's first active event so it
-  does not shadow trailing user function responses, and skip insertion if no
-  prior node event exists or an input event for the node is already present.
+  For ``single_turn`` mode, restore the input before this node run's first
+  active event so the model can see saved tool calls and responses. Without
+  an insertion point, append the input unless ``resume_inputs`` are present.
+  Skipping the append preserves trailing user function responses.
 
   For ``task`` mode, the input is the parent's task-delegation FC
   args.  Those are NOT appended here — the content-builder
@@ -417,9 +416,7 @@ def prepare_llm_agent_input(
   isolation_scope = ctx.isolation_scope or None
   branch = ctx._invocation_context.branch
   insert_index: int | None = None
-  if ctx.resume_inputs:
-    if node_path is None:
-      return None
+  if node_path is not None:
     insert_index = _find_resume_input_insert_index(
         ctx.session.events,
         node_path=node_path,
@@ -427,8 +424,8 @@ def prepare_llm_agent_input(
         isolation_scope=isolation_scope,
         branch=branch,
     )
-    if insert_index is None:
-      return None
+  if insert_index is None and ctx.resume_inputs:
+    return None
   agent_input = to_user_content(node_input)
   user_event = Event(author='user', message=agent_input)
   if user_event.content is not None:
@@ -443,6 +440,8 @@ def prepare_llm_agent_input(
     # Align with the node's first event so compaction sorting preserves order.
     user_event.timestamp = ctx.session.events[insert_index].timestamp
     ctx.session.events.insert(insert_index, user_event)
+    if not ctx.resume_inputs:
+      ctx._invocation_context._restored_node_input = user_event
   else:
     ctx.session.events.append(user_event)
   return user_event
