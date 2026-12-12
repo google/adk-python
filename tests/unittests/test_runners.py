@@ -14,6 +14,7 @@
 
 import asyncio
 from contextlib import aclosing
+import gc
 import importlib
 import logging
 import operator
@@ -50,6 +51,8 @@ from google.adk.auth.auth_credential import AuthCredential
 from google.adk.auth.auth_credential import AuthCredentialTypes
 from google.adk.auth.auth_tool import AuthConfig
 from google.adk.cli.utils.agent_loader import AgentLoader
+from google.adk.environment._base_environment import BaseEnvironment
+from google.adk.environment._base_environment import ExecutionResult
 from google.adk.errors import StaleSessionError
 from google.adk.errors.session_not_found_error import SessionNotFoundError
 from google.adk.events._internal_metadata import INTERNAL_METADATA_PREFIX
@@ -69,6 +72,7 @@ from google.adk.sessions.in_memory_session_service import InMemorySessionService
 from google.adk.sessions.session import Session
 from google.adk.tools.agent_tool import AgentTool
 from google.adk.tools.base_toolset import BaseToolset
+from google.adk.tools.environment._environment_toolset import EnvironmentToolset
 from google.adk.tools.function_tool import FunctionTool
 from google.adk.tools.long_running_tool import LongRunningFunctionTool
 from google.adk.tools.tool_context import ToolContext
@@ -2162,6 +2166,216 @@ class TestRunnerWithPlugins:
     assert not toolset.closed
     await runner.close()
     assert toolset.closed
+
+  def _counting_environment(self):
+    """An initialized environment that records how often it was closed."""
+
+    class CountingEnvironment(BaseEnvironment):
+
+      def __init__(self):
+        self.close_count = 0
+        self.is_initialized = True
+
+      @property
+      def working_dir(self):
+        return Path("/workspace")
+
+      async def initialize(self, *, ctx=None):
+        del ctx
+        self.is_initialized = True
+
+      async def close(self):
+        self.close_count += 1
+
+      async def execute(self, command, *, timeout=None, ctx=None):
+        del command, timeout, ctx
+        return ExecutionResult(exit_code=0)
+
+      async def read_file(self, path, *, ctx=None):
+        del path, ctx
+        return b""
+
+      async def write_file(self, path, content, *, ctx=None):
+        del path, content, ctx
+
+    return CountingEnvironment()
+
+  def _runner_for(self, agent):
+    return Runner(
+        app_name="test_app",
+        agent=agent,
+        session_service=self.session_service,
+        artifact_service=self.artifact_service,
+    )
+
+  @pytest.mark.asyncio
+  async def test_runner_close_keeps_shared_toolset_until_last_holder(self):
+    """Two Runners over one agent: the first close must not close its toolset (#4045)."""
+
+    class RecordingToolset(BaseToolset):
+
+      def __init__(self):
+        super().__init__()
+        self.close_count = 0
+
+      async def get_tools(self, readonly_context=None):
+        del readonly_context
+        return []
+
+      async def close(self) -> None:
+        self.close_count += 1
+
+    toolset = RecordingToolset()
+    agent = LlmAgent(
+        name="shared_agent",
+        model=testing_utils.MockModel.create(responses=["hello"]),
+        tools=[toolset],
+    )
+    first = self._runner_for(agent)
+    second = self._runner_for(agent)
+
+    await first.close()
+    assert toolset.close_count == 0
+
+    # Re-entering the first runner makes it a holder again.
+    async with first:
+      await second.close()
+      assert toolset.close_count == 0
+
+    await first.close()
+    assert toolset.close_count == 1
+
+  @pytest.mark.asyncio
+  async def test_runner_close_keeps_shared_environment_toolset(self):
+    """One EnvironmentToolset shared by two Runners closes with the last one (#8368)."""
+    environment = self._counting_environment()
+    agent = LlmAgent(
+        name="env_agent",
+        model=testing_utils.MockModel.create(responses=["hello"]),
+        tools=[EnvironmentToolset(environment=environment)],
+    )
+    first = self._runner_for(agent)
+    second = self._runner_for(agent)
+
+    await second.close()
+    assert environment.close_count == 0
+    assert environment.is_initialized
+
+    await first.close()
+    assert environment.close_count == 1
+    assert not environment.is_initialized
+
+  @pytest.mark.asyncio
+  async def test_runner_close_keeps_environment_shared_by_two_toolsets(self):
+    """Two EnvironmentToolsets over one environment: first close keeps it (#8368)."""
+    environment = self._counting_environment()
+    model = testing_utils.MockModel.create(responses=["hello"])
+    parent = LlmAgent(
+        name="parent_agent",
+        model=model,
+        tools=[EnvironmentToolset(environment=environment)],
+    )
+    helper = LlmAgent(
+        name="helper_agent",
+        model=model,
+        tools=[EnvironmentToolset(environment=environment)],
+    )
+    parent_runner = self._runner_for(parent)
+    helper_runner = self._runner_for(helper)
+
+    await helper_runner.close()
+    assert environment.close_count == 0
+    assert environment.is_initialized
+
+    await parent_runner.close()
+    assert environment.close_count == 1
+    assert not environment.is_initialized
+
+  @pytest.mark.asyncio
+  async def test_parallel_runner_closes_keep_environment_until_last(self):
+    """Parallel Runners (the adk eval shape) close the environment once, last."""
+    environment = self._counting_environment()
+    agent = LlmAgent(
+        name="eval_agent",
+        model=testing_utils.MockModel.create(responses=["hello"]),
+        tools=[EnvironmentToolset(environment=environment)],
+    )
+    runners = [self._runner_for(agent) for _ in range(4)]
+
+    await asyncio.gather(*(runner.close() for runner in runners[:3]))
+    assert environment.close_count == 0
+    assert environment.is_initialized
+
+    await runners[3].close()
+    assert environment.close_count == 1
+
+  @pytest.mark.asyncio
+  async def test_dropped_runner_stops_holding_environment(self):
+    """A runner dropped without close() must not block the last close."""
+    environment = self._counting_environment()
+    agent = LlmAgent(
+        name="env_agent",
+        model=testing_utils.MockModel.create(responses=["hello"]),
+        tools=[EnvironmentToolset(environment=environment)],
+    )
+    dropped = self._runner_for(agent)
+    survivor = self._runner_for(agent)
+
+    await survivor.close()
+    assert environment.close_count == 0
+
+    del dropped
+    gc.collect()
+
+    # The dropped runner no longer holds the environment, so the next
+    # runner to close is the last holder and closes it exactly once.
+    last = self._runner_for(agent)
+    await last.close()
+    assert environment.close_count == 1
+    await last.close()
+    assert environment.close_count == 1
+
+  @pytest.mark.asyncio
+  async def test_runner_holds_nested_agent_tool_environments(self):
+    """AgentTool descendants' toolsets are held by the outermost runner.
+
+    Covers recursion (grandchild) and a cycle back to the parent agent:
+    collecting toolsets must terminate, nested closes must not close the
+    environment, and the parent close must close it exactly once even
+    though the parent itself has no EnvironmentToolset.
+    """
+    environment = self._counting_environment()
+    model = testing_utils.MockModel.create(responses=["hello"])
+    grandchild = LlmAgent(
+        name="grandchild_agent",
+        model=model,
+        tools=[EnvironmentToolset(environment=environment)],
+    )
+    child = LlmAgent(
+        name="child_agent",
+        model=model,
+        tools=[AgentTool(agent=grandchild)],
+    )
+    parent = LlmAgent(
+        name="parent_agent",
+        model=model,
+        tools=[AgentTool(agent=child)],
+    )
+    # Cycle: the grandchild can also call back into the parent.
+    grandchild.tools.append(AgentTool(agent=parent))
+
+    parent_runner = self._runner_for(parent)
+    child_runner = self._runner_for(child)
+    grandchild_runner = self._runner_for(grandchild)
+
+    await grandchild_runner.close()
+    await child_runner.close()
+    assert environment.close_count == 0
+    assert environment.is_initialized
+
+    await parent_runner.close()
+    assert environment.close_count == 1
+    assert not environment.is_initialized
 
   @pytest.mark.asyncio
   async def test_runner_passes_plugin_close_timeout(self):

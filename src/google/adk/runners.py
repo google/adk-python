@@ -21,6 +21,7 @@ import inspect
 import logging
 from pathlib import Path
 import queue
+import threading
 from types import TracebackType
 from typing import Any
 from typing import AsyncGenerator
@@ -30,6 +31,7 @@ from typing import Generator
 from typing import Literal
 from typing import TYPE_CHECKING
 import warnings
+import weakref
 
 from google.genai import types
 from typing_extensions import Self
@@ -60,6 +62,7 @@ from .sessions.base_session_service import BaseSessionService
 from .sessions.base_session_service import GetSessionConfig
 from .sessions.session import Session
 from .tools.base_toolset import BaseToolset
+from .tools.environment import _utils as _env_utils
 from .utils import _lazy
 from .utils._agent_mode import AgentMode as _AgentMode
 from .utils._debug_output import print_event
@@ -74,6 +77,7 @@ if TYPE_CHECKING:
   from .agents.llm_agent import LlmAgent
   from .apps.app import App
   from .apps.app import ResumabilityConfig
+  from .environment._base_environment import BaseEnvironment
   from .telemetry.tracing import tracer as tracer
 
 logger = logging.getLogger('google_adk.' + __name__)
@@ -83,6 +87,17 @@ _EventQueueItem = tuple[object, asyncio.Event | None]
 
 # App names already told that agent transfer runs without a context cache.
 _UNCACHED_TRANSFER_APPS: set[str] = set()
+
+# Active Runners holding each toolset, so Runner.close() only closes a toolset
+# when its last holder releases it. A Runner dropped without close() remains a
+# holder until the object is reclaimed (immediately on refcount zero, or on a
+# later cyclic GC pass if part of a reference cycle). Environments are counted
+# the same way in tools.environment._utils, which also covers separate
+# toolsets over one shared environment.
+_TOOLSET_HOLDERS: weakref.WeakKeyDictionary[
+    BaseToolset, weakref.WeakSet[Runner]
+] = weakref.WeakKeyDictionary()
+_TOOLSET_HOLDERS_LOCK = threading.Lock()
 
 
 def _find_active_task_scope(session: Session) -> tuple[str, str] | None:
@@ -339,6 +354,9 @@ class Runner:
     self._app_name_alignment_hint: str | None = None
     self._enforce_app_name_alignment()
     self._warn_uncached_agent_transfer()
+    self._held_toolsets: set[BaseToolset] = set()
+    self._held_environments: set[BaseEnvironment] = set()
+    self._acquire_toolsets()
 
   def _require_root_agent(self) -> BaseAgent:
     """Returns the root as an agent for agent-only execution paths."""
@@ -1203,6 +1221,7 @@ class Runner:
         ``include_contents='none'``, ``run_config.model_input_context``,
         ``static_instruction`` with ``instruction``, or agent/model callbacks).
     """
+    self._acquire_toolsets()
     run_config = run_config or RunConfig()
 
     # An inbound message is always a user turn, whatever role the caller set,
@@ -1821,6 +1840,7 @@ class Runner:
     .. NOTE::
         Either `session` or both `user_id` and `session_id` must be provided.
     """
+    self._acquire_toolsets()
 
     from .live import _runner_utils as _live_runner_utils
 
@@ -2280,12 +2300,95 @@ class Runner:
     if not isinstance(root, BaseNode):
       return set()
     toolsets: set[BaseToolset] = set()
-    for node in _walk_static_nodes(root):
-      if hasattr(node, 'tools'):
+    # AgentTool children are not static children -- each call runs in its
+    # own nested Runner -- but their toolsets still belong to this runner's
+    # lifetime: if only the nested runner held them, closing it after one
+    # call would close e.g. an environment the next call still needs, and
+    # nothing would be left to close it when the parent finishes. Walk
+    # into wrapped agents (recursively) so this runner holds their
+    # toolsets too and, as the last holder, closes them exactly once.
+    # Visited nodes are tracked by identity, so cyclic AgentTool graphs
+    # (a child that can call back into an ancestor) terminate.
+    visited_nodes: set[int] = set()
+    stack: list[BaseNode] = [root]
+    while stack:
+      for node in _walk_static_nodes(stack.pop()):
+        if id(node) in visited_nodes:
+          continue
+        visited_nodes.add(id(node))
+        if not hasattr(node, 'tools'):
+          continue
         for tool_union in getattr(node, 'tools', ()) or ():
           if isinstance(tool_union, BaseToolset):
             toolsets.add(tool_union)
+            continue
+          # AgentTool (and subclasses) wrap their agent in `.agent`.
+          child = getattr(tool_union, 'agent', None)
+          if isinstance(child, BaseNode) and id(child) not in visited_nodes:
+            stack.append(child)
     return toolsets
+
+  def _acquire_toolsets(self) -> None:
+    """Registers this runner as a holder of its agent's toolsets.
+
+    Also registers it as a holder of those toolsets' environments, so
+    closing this runner cannot close an environment another runner still
+    needs through a different toolset over the same environment.
+    """
+    if self.agent is None:
+      return
+    try:
+      toolsets = self._collect_toolset(self.agent)
+    except TypeError:
+      # Downstream tests often pass Mock(spec=BaseAgent) or sealed autospecs to
+      # Runner.__init__, where mocked _iter_static_children() or tools
+      # attributes return non-iterable Mock objects.
+      return
+    if not toolsets:
+      return
+    with _TOOLSET_HOLDERS_LOCK:
+      for toolset in toolsets:
+        holders = _TOOLSET_HOLDERS.get(toolset)
+        if holders is None:
+          holders = weakref.WeakSet()
+          _TOOLSET_HOLDERS[toolset] = holders
+        holders.add(self)
+      self._held_toolsets.update(toolsets)
+    for toolset in toolsets:
+      # EnvironmentToolset keeps its environment in `_environment`;
+      # SkillToolset in `_env`. Either may be shared with other toolsets.
+      for attr in ('_environment', '_env'):
+        environment = getattr(toolset, attr, None)
+        if environment is not None and environment not in (
+            self._held_environments
+        ):
+          _env_utils.acquire_environment(environment, self)
+          self._held_environments.add(environment)
+
+  def _release_toolsets(self) -> set[BaseToolset]:
+    """Releases held toolsets and returns those with no remaining holders.
+
+    Also releases this runner's environment holds, before the returned
+    toolsets are closed, so the last holder's toolset close is the one
+    that closes the environment.
+    """
+    for environment in self._held_environments:
+      _env_utils.release_environment(environment, self)
+    self._held_environments = set()
+    if not self._held_toolsets:
+      return set()
+    held_toolsets = self._held_toolsets
+    self._held_toolsets = set()
+    toolsets_to_close: set[BaseToolset] = set()
+    with _TOOLSET_HOLDERS_LOCK:
+      for toolset in held_toolsets:
+        holders = _TOOLSET_HOLDERS.get(toolset)
+        if holders is not None:
+          holders.discard(self)
+          if not holders:
+            _TOOLSET_HOLDERS.pop(toolset, None)
+            toolsets_to_close.add(toolset)
+    return toolsets_to_close
 
   async def _cleanup_toolsets(
       self, toolsets_to_close: set[BaseToolset]
@@ -2365,7 +2468,7 @@ class Runner:
     try:
       # Close Toolsets
       if self.agent is not None:
-        await self._cleanup_toolsets(self._collect_toolset(self.agent))
+        await self._cleanup_toolsets(self._release_toolsets())
     except asyncio.CancelledError as e:
       cancelled_error = e
 
@@ -2390,6 +2493,7 @@ class Runner:
 
   async def __aenter__(self) -> Self:
     """Async context manager entry."""
+    self._acquire_toolsets()
     return self
 
   async def __aexit__(
