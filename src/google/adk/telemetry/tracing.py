@@ -113,6 +113,7 @@ from ._stable_semconv import USER_CONTENT_ELIDED
 from ._stable_semconv import user_message_body
 from ._token_usage import TokenUsage
 from .context import _TRUTHY_ENV_VALUES
+from .context import ContentCapturingMode
 from .context import TelemetryConfig
 
 # Use the import symbols once the minimum OpenTelemetry SDK version is updated to 1.40.0
@@ -178,6 +179,8 @@ GEN_AI_SKILL_RESOURCE_NAME = "gen_ai.skill.resource.name"
 
 # Silence unused warnings, but keep the public interface the same.
 _ = OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT
+
+_warned_missing_event_only_key = False
 
 # Needed to avoid circular imports
 if TYPE_CHECKING:
@@ -1095,6 +1098,48 @@ def _telemetry_config_from_invocation_context(
     return TelemetryConfig()
 
 
+def _build_inference_attributes(
+    agent: BaseAgent | BaseNode,
+    invocation_context: InvocationContext,
+    model_response_event: Event,
+    telemetry_config: TelemetryConfig,
+) -> tuple[
+    dict[str, AttributeValue],
+    dict[str, AttributeValue],
+    dict[str, AttributeValue],
+    dict[str, AttributeValue],
+]:
+  """Builds common, span, log-only, and delegated log-only inference attrs."""
+  common_attributes: dict[str, AttributeValue] = {
+      GEN_AI_AGENT_NAME: agent.name,
+      GEN_AI_CONVERSATION_ID: invocation_context.session.id,
+      "gcp.vertex.agent.event_id": model_response_event.id,
+      "gcp.vertex.agent.invocation_id": invocation_context.invocation_id,
+  }
+  user_id = invocation_context.session.user_id
+  span_attributes = dict(common_attributes)
+  log_only_common_attributes: dict[str, AttributeValue] = {}
+  if user_id is not None:
+    log_only_common_attributes[USER_ID] = user_id
+    if telemetry_config.should_add_user_id_to_spans:
+      span_attributes[USER_ID] = user_id
+
+  if (
+      telemetry_config.store_user_id_mode is ContentCapturingMode.NO_CONTENT
+      or telemetry_config.should_add_user_id_to_spans
+  ):
+    delegated_log_only_attributes: dict[str, AttributeValue] = {}
+  else:
+    delegated_log_only_attributes = dict(log_only_common_attributes)
+
+  return (
+      common_attributes,
+      span_attributes,
+      log_only_common_attributes,
+      delegated_log_only_attributes,
+  )
+
+
 @deprecated("Replaced by use_inference_span to support experimental semconv.")
 @contextmanager
 def use_generate_content_span(
@@ -1115,27 +1160,27 @@ def use_generate_content_span(
   agent = invocation_context.agent
   if agent is None:
     raise ValueError("The invocation context must have an agent.")
-  common_attributes = {
-      GEN_AI_AGENT_NAME: agent.name,
-      GEN_AI_CONVERSATION_ID: invocation_context.session.id,
-      "gcp.vertex.agent.event_id": model_response_event.id,
-      "gcp.vertex.agent.invocation_id": invocation_context.invocation_id,
-  }
-  log_only_common_attributes = {}
-  if invocation_context.session.user_id is not None:
-    log_only_common_attributes[USER_ID] = invocation_context.session.user_id
+  (
+      _,
+      span_attributes,
+      log_only_common_attributes,
+      delegated_log_only_attributes,
+  ) = _build_inference_attributes(
+      agent, invocation_context, model_response_event, telemetry_config
+  )
   if _should_emit_native_telemetry(agent, telemetry_config):
     with _use_native_generate_content_span_stable_semconv(
         llm_request=llm_request,
-        common_attributes=common_attributes,
+        common_attributes=span_attributes,
         log_only_common_attributes=log_only_common_attributes,
         telemetry_config=telemetry_config,
     ) as span:
       yield span.span
   else:
     with _use_extra_generate_content_attributes(
-        common_attributes,
-        log_only_extra_attributes=log_only_common_attributes,
+        span_attributes,
+        log_only_extra_attributes=delegated_log_only_attributes,
+        telemetry_config=telemetry_config,
     ):
       yield None
 
@@ -1159,15 +1204,14 @@ async def use_inference_span(
   agent = invocation_context.agent
   if agent is None:
     raise ValueError("The invocation context must have an agent.")
-  common_attributes = {
-      GEN_AI_AGENT_NAME: agent.name,
-      GEN_AI_CONVERSATION_ID: invocation_context.session.id,
-      "gcp.vertex.agent.event_id": model_response_event.id,
-      "gcp.vertex.agent.invocation_id": invocation_context.invocation_id,
-  }
-  log_only_common_attributes = {}
-  if invocation_context.session.user_id is not None:
-    log_only_common_attributes[USER_ID] = invocation_context.session.user_id
+  (
+      common_attributes,
+      span_attributes,
+      log_only_common_attributes,
+      delegated_log_only_attributes,
+  ) = _build_inference_attributes(
+      agent, invocation_context, model_response_event, telemetry_config
+  )
   if _should_emit_native_telemetry(agent, telemetry_config):
     if (
         telemetry_config.should_use_experimental_genai_semconv
@@ -1176,14 +1220,14 @@ async def use_inference_span(
       # Semconv >= 1.37 replaces `gen_ai.system`; both are kept for consumers.
       # Schema v1 keeps `gen_ai.system` only, as it did before the provider
       # name existed.
-      common_attributes[GEN_AI_PROVIDER_NAME] = _resolve_gen_ai_provider_name(
-          llm_request.model
-      )
+      provider_name = _resolve_gen_ai_provider_name(llm_request.model)
+      common_attributes[GEN_AI_PROVIDER_NAME] = provider_name
+      span_attributes[GEN_AI_PROVIDER_NAME] = provider_name
     with ExitStack() as stack:
       gc_span = stack.enter_context(
           _use_native_generate_content_span(
               llm_request=llm_request,
-              common_attributes=common_attributes,
+              common_attributes=span_attributes,
               log_only_common_attributes=log_only_common_attributes,
               telemetry_config=telemetry_config,
           )
@@ -1213,8 +1257,9 @@ async def use_inference_span(
       yield gc_span
   else:
     with _use_extra_generate_content_attributes(
-        common_attributes,
-        log_only_extra_attributes=log_only_common_attributes,
+        span_attributes,
+        log_only_extra_attributes=delegated_log_only_attributes,
+        telemetry_config=telemetry_config,
     ):
       yield None
 
@@ -1236,7 +1281,9 @@ def _should_emit_native_telemetry(
 def _use_extra_generate_content_attributes(
     extra_attributes: Mapping[str, AttributeValue],
     log_only_extra_attributes: Mapping[str, AttributeValue] | None = None,
+    telemetry_config: TelemetryConfig | None = None,
 ) -> Iterator[None]:
+  global _warned_missing_event_only_key
   try:
     from opentelemetry.instrumentation.google_genai import GENERATE_CONTENT_EXTRA_ATTRIBUTES_CONTEXT_KEY
   except (ImportError, AttributeError):
@@ -1250,10 +1297,22 @@ def _use_extra_generate_content_attributes(
 
     return
 
-  ctx = otel_context.set_value(
-      GENERATE_CONTENT_EXTRA_ATTRIBUTES_CONTEXT_KEY, extra_attributes
+  effective_config = telemetry_config or TelemetryConfig()
+  resolved_extra_attributes: dict[str, AttributeValue] = dict(extra_attributes)
+  remaining_log_only = (
+      dict(log_only_extra_attributes) if log_only_extra_attributes else {}
   )
-  if log_only_extra_attributes:
+  if remaining_log_only:
+    if effective_config.should_add_user_id_to_spans:
+      resolved_extra_attributes.update(remaining_log_only)
+      remaining_log_only = {}
+    elif effective_config.store_user_id_mode is ContentCapturingMode.NO_CONTENT:
+      remaining_log_only = {}
+
+  ctx = otel_context.set_value(
+      GENERATE_CONTENT_EXTRA_ATTRIBUTES_CONTEXT_KEY, resolved_extra_attributes
+  )
+  if remaining_log_only:
     try:
       from opentelemetry.instrumentation import google_genai
 
@@ -1264,11 +1323,20 @@ def _use_extra_generate_content_attributes(
       )
       ctx = otel_context.set_value(
           event_only_key,
-          log_only_extra_attributes,
+          remaining_log_only,
           context=ctx,
       )
     except (ImportError, AttributeError):
-      pass
+      if not _warned_missing_event_only_key:
+        _warned_missing_event_only_key = True
+        logger.warning(
+            "opentelemetry-instrumentation-google-genai does not export"
+            " GENERATE_CONTENT_EVENT_ONLY_EXTRA_ATTRIBUTES_CONTEXT_KEY; %s"
+            " will not be attached to instrumented telemetry. Set"
+            " ADK_STORE_USER_ID=SPAN_ONLY or SPAN_AND_EVENT to attach it"
+            " via GENERATE_CONTENT_EXTRA_ATTRIBUTES_CONTEXT_KEY.",
+            ", ".join(sorted(remaining_log_only)),
+        )
 
   tok = otel_context.attach(ctx)
   try:
@@ -1325,7 +1393,7 @@ def _use_native_generate_content_span_stable_semconv(
         GEN_AI_SYSTEM: system_name
     }
     if (
-        telemetry_config.should_add_content_to_logs
+        telemetry_config.should_add_user_id_to_logs
         and log_only_common_attributes
     ):
       user_id = log_only_common_attributes.get(USER_ID)
