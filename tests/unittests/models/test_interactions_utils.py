@@ -3064,6 +3064,104 @@ class TestConvertInteractionEventToLlmResponse:
     assert result.error_code == 'UNKNOWN_ERROR'
     assert result.interaction_id == 'int_failed'
 
+  def test_completed_event_failed_after_text_delta_is_error(self):
+    """A failed completion after streamed text is an error, not a STOP."""
+    state = interactions_utils._StreamState()
+    interactions_utils.convert_interaction_event_to_llm_response(
+        StepDelta(
+            event_type='step.delta',
+            index=0,
+            delta={'type': 'text', 'text': 'Partial answer'},
+        ),
+        state,
+        interaction_id='int_failed',
+    )
+    result = interactions_utils.convert_interaction_event_to_llm_response(
+        InteractionCompletedEvent(
+            event_type='interaction.completed',
+            interaction=InteractionSseEventInteraction(
+                id='int_failed',
+                status='failed',
+                steps=[],
+                usage=Usage(total_input_tokens=12, total_output_tokens=7),
+            ),
+        ),
+        state,
+        interaction_id='int_failed',
+    )
+    assert result is not None
+    assert result.error_code == 'UNKNOWN_ERROR'
+    assert result.content is None
+    assert result.finish_reason is None
+    assert result.interaction_id == 'int_failed'
+    assert result.usage_metadata.prompt_token_count == 12
+    assert result.usage_metadata.candidates_token_count == 7
+
+  def test_completed_event_failed_after_function_call_is_error(self):
+    """A function call streamed before a failure is not returned for execution."""
+    state = interactions_utils._StreamState()
+    for event in (
+        StepStart(
+            event_type='step.start',
+            index=0,
+            step=FunctionCallStep(
+                type='function_call',
+                id='call_1',
+                name='get_weather',
+                arguments={},
+            ),
+        ),
+        StepDelta(
+            event_type='step.delta',
+            index=0,
+            delta={'type': 'arguments_delta', 'arguments': '{"city": "Paris"}'},
+        ),
+        StepStop(event_type='step.stop', index=0),
+    ):
+      interactions_utils.convert_interaction_event_to_llm_response(
+          event, state, interaction_id='int_failed'
+      )
+    result = interactions_utils.convert_interaction_event_to_llm_response(
+        InteractionCompletedEvent(
+            event_type='interaction.completed',
+            interaction=InteractionSseEventInteraction(
+                id='int_failed', status='failed', steps=[]
+            ),
+        ),
+        state,
+        interaction_id='int_failed',
+    )
+    assert result is not None
+    assert result.error_code == 'UNKNOWN_ERROR'
+    assert result.content is None
+
+  def test_completed_event_after_text_delta_returns_buffered_parts(self):
+    """A successful completion still returns the buffered streamed parts."""
+    state = interactions_utils._StreamState()
+    interactions_utils.convert_interaction_event_to_llm_response(
+        StepDelta(
+            event_type='step.delta',
+            index=0,
+            delta={'type': 'text', 'text': 'Full answer'},
+        ),
+        state,
+        interaction_id='int_ok',
+    )
+    result = interactions_utils.convert_interaction_event_to_llm_response(
+        InteractionCompletedEvent(
+            event_type='interaction.completed',
+            interaction=InteractionSseEventInteraction(
+                id='int_ok', status='completed', steps=[]
+            ),
+        ),
+        state,
+        interaction_id='int_ok',
+    )
+    assert result is not None
+    assert result.error_code is None
+    assert result.finish_reason == types.FinishReason.STOP
+    assert result.content.parts[0].text == 'Full answer'
+
   def test_function_call_streaming_flow(self):
     """Test the complete streaming flow for function calls (Start, Delta, Stop)."""
     # 1. StepStart

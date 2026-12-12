@@ -1427,7 +1427,11 @@ def convert_interaction_event_to_llm_response(
 
   elif isinstance(event, InteractionCompletedEvent):
     grounding_metadata = _build_grounding_metadata(state)
-    if state.parts or grounding_metadata is not None:
+    # A failed interaction is an error even after partial output streamed;
+    # never persist its buffered parts as a successful final response.
+    if event.interaction.status != 'failed' and (
+        state.parts or grounding_metadata is not None
+    ):
       content = (
           types.Content(role='model', parts=state.parts)
           if state.parts
@@ -1445,10 +1449,13 @@ def convert_interaction_event_to_llm_response(
           interaction_id=interaction_id,
           model_version=event.interaction.model,
       )
-    # No streaming parts or grounding collected: convert the final interaction.
+    # Failed, or no streaming parts or grounding collected: convert the final
+    # interaction.
     response = convert_interaction_to_llm_response(event.interaction)
     if response.usage_metadata is None:
-      response.usage_metadata = _build_usage_metadata(state.total_usage)
+      response.usage_metadata = _build_usage_metadata(
+          event.interaction.usage or state.total_usage
+      )
     return response
 
   elif isinstance(event, Interaction):
