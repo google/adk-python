@@ -26,6 +26,7 @@ from typing_extensions import override
 from . import _toolset_auth
 from ....agents.invocation_context import InvocationContext
 from ....agents.readonly_context import ReadonlyContext
+from ....events._abort_events import is_abort_event
 from ....events.event import Event
 from ....models.llm_request import LlmRequest
 from ....tools.base_tool import BaseTool
@@ -338,8 +339,19 @@ class _RequestConfirmationLlmRequestProcessor(BaseLlmRequestProcessor):
     consumed_confirmation_fc_ids: set[str] = set()
     consumed_in_current_turn = False
     for i, event in enumerate(events):
+      aborted = is_abort_event(event)
       for function_response in event.get_function_responses():
         if not function_response.id:
+          continue
+        if aborted:
+          if function_response.id in confirmations_by_fc_id:
+            consumed_confirmation_fc_ids.add(function_response.id)
+          elif (
+              confirmation_fc_id := original_to_confirmation_fc_id.get(
+                  function_response.id
+              )
+          ):
+            consumed_confirmation_fc_ids.add(confirmation_fc_id)
           continue
         if event.author == "user":
           if function_response.id in confirmations_by_fc_id:
