@@ -55,20 +55,39 @@ answer.confidence      # the probability of the chosen label, here 0.98
 
 The keys of `questions` are names that you choose, and `response.answers` uses the same names. The keys of `criteria` are the labels the model can choose from. Every question needs `instructions`, because the model never sees the question names.
 
-To route a workflow on the answer, pass the classifier to a `ClassifierNode`:
+To route a workflow on the answer, pass the classifier to a [`ClassifierNode`](../classifier_node/index.md) and connect its route labels to downstream nodes in a `Workflow`:
 
 ```python
-from google.adk.labs.classifiers import ClassifierNode
+from google.adk import Agent, Workflow
+from google.adk.labs.classifiers import Choice, ClassifierNode, GeminiDecisionsClassifier
+
+classifier = GeminiDecisionsClassifier()
 
 triage = ClassifierNode(
     name="triage",
-    classifier=GeminiDecisionsClassifier(),
+    classifier=classifier,
     question=Choice(
         instructions="Which team should handle this support ticket?",
-        criteria={"billing": "Charges and refunds", "technical": "Bugs and outages"},
+        criteria={
+            "billing": "Invoices, refunds, or subscription charges",
+            "technical": "Bugs, errors, outages, or API problems",
+        },
     ),
 )
+
+billing_agent = Agent(name="billing_agent", instruction="You are a billing specialist.")
+technical_agent = Agent(name="technical_agent", instruction="You are a support engineer.")
+
+root_agent = Workflow(
+    name="root_agent",
+    edges=[
+        ("START", triage),
+        (triage, {"billing": billing_agent, "technical": technical_agent}),
+    ],
+)
 ```
+
+The keys of `criteria` are the route labels that `Workflow` matches in its edge dictionary, and `ClassifierNode` passes the original ticket through unchanged to the selected agent. See the [`ClassifierNode` guide](../classifier_node/index.md) for `Binary` thresholds, `DEFAULT_ROUTE` fallbacks, and multi-question routing.
 
 ### On Vertex AI
 

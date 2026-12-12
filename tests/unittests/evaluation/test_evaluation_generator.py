@@ -22,8 +22,8 @@ from google.adk.agents.base_agent import BaseAgent
 from google.adk.agents.llm_agent import LlmAgent
 from google.adk.apps.app import App
 from google.adk.evaluation import evaluation_generator as evaluation_generator_module
-from google.adk.evaluation._efficiency_evaluators import _InferenceCallCountV1Evaluator
-from google.adk.evaluation._efficiency_evaluators import _TokenUsageV1Evaluator
+from google.adk.evaluation._efficiency_evaluators import InferenceCallCountV1Evaluator
+from google.adk.evaluation._efficiency_evaluators import TokenUsageV1Evaluator
 from google.adk.evaluation.app_details import AgentDetails
 from google.adk.evaluation.app_details import AppDetails
 from google.adk.evaluation.conversation_scenarios import ConversationScenario
@@ -2328,6 +2328,60 @@ def test_convert_events_empty_invocation_events_when_no_agent_events():
   assert invocations[0].intermediate_data.invocation_events == []
 
 
+@pytest.mark.parametrize("state_invocation_id", ["p-state-update", ""])
+def test_convert_events_skips_state_only_events(state_invocation_id):
+  """A state-only event does not become an invocation with no user content."""
+  events = [
+      _build_event("user", [types.Part(text="Hello")], "inv1"),
+      _build_event("agent", [types.Part(text="Hi there!")], "inv1"),
+      Event(
+          invocation_id=state_invocation_id,
+          author="user",
+          actions=EventActions(state_delta={"status": "completed"}),
+      ),
+  ]
+
+  invocations = EvaluationGenerator.convert_events_to_eval_invocations(events)
+
+  assert len(invocations) == 1
+  assert invocations[0].invocation_id == "inv1"
+  assert invocations[0].user_content.parts[0].text == "Hello"
+  assert invocations[0].final_response.parts[0].text == "Hi there!"
+
+
+def test_convert_events_drops_rewound_invocations():
+  """A rewound turn and its rewind marker do not become invocations."""
+  events = [
+      _build_event("user", [types.Part(text="Hello")], "inv1"),
+      _build_event("agent", [types.Part(text="Hi there!")], "inv1"),
+      _build_event("user", [types.Part(text="Undo me")], "inv2"),
+      _build_event("agent", [types.Part(text="Undone")], "inv2"),
+      Event(
+          invocation_id="e-rewind",
+          author="user",
+          actions=EventActions(rewind_before_invocation_id="inv2"),
+      ),
+      _build_event("user", [types.Part(text="Again")], "inv3"),
+      _build_event("agent", [types.Part(text="Sure")], "inv3"),
+  ]
+
+  invocations = EvaluationGenerator.convert_events_to_eval_invocations(events)
+
+  assert [i.invocation_id for i in invocations] == ["inv1", "inv3"]
+
+
+def test_convert_events_keeps_agent_turn_without_user_message():
+  """An agent turn with no user message is still converted."""
+  events = [
+      _build_event("agent", [types.Part(text="Resumed.")], "inv1"),
+  ]
+
+  invocations = EvaluationGenerator.convert_events_to_eval_invocations(events)
+
+  assert len(invocations) == 1
+  assert invocations[0].final_response.parts[0].text == "Resumed."
+
+
 @pytest.mark.parametrize("chunks", [["Hello"], ["Hel", "lo"]])
 @pytest.mark.parametrize(
     "usage_position", ["before", "after", "combined", "absent"]
@@ -2386,12 +2440,12 @@ async def test_live_usage_preserved_without_extra_model_calls(
 
   expected_tokens = None if usage_position == "absent" else 15
   assert (
-      _TokenUsageV1Evaluator().evaluate_invocations(invocations).overall_score
+      TokenUsageV1Evaluator().evaluate_invocations(invocations).overall_score
       == expected_tokens
   )
   # The existing metric counts model-version-bearing chunks. A standalone
   # usage report must not add another call, including on the final text event.
-  assert _InferenceCallCountV1Evaluator().evaluate_invocations(
+  assert InferenceCallCountV1Evaluator().evaluate_invocations(
       invocations
   ).overall_score == len(chunks)
   assert invocations[0].final_response.parts[0].text == "Hello"
@@ -2416,11 +2470,11 @@ def test_standalone_usage_preserved_without_model_event(content):
   invocations = EvaluationGenerator.convert_events_to_eval_invocations(events)
 
   assert (
-      _TokenUsageV1Evaluator().evaluate_invocations(invocations).overall_score
+      TokenUsageV1Evaluator().evaluate_invocations(invocations).overall_score
       == 15
   )
   assert (
-      _InferenceCallCountV1Evaluator()
+      InferenceCallCountV1Evaluator()
       .evaluate_invocations(invocations)
       .overall_score
       == 1
@@ -2462,11 +2516,11 @@ def test_standalone_usage_keeps_separate_model_calls_and_invocations(
         for e in invocation.intermediate_data.invocation_events
     ] == [15, 28]
   assert (
-      _TokenUsageV1Evaluator().evaluate_invocations(invocations).overall_score
+      TokenUsageV1Evaluator().evaluate_invocations(invocations).overall_score
       == 43
   )
   assert (
-      _InferenceCallCountV1Evaluator()
+      InferenceCallCountV1Evaluator()
       .evaluate_invocations(invocations)
       .overall_score
       == 2
@@ -2497,11 +2551,11 @@ def test_standalone_usage_does_not_merge_into_different_model(different_field):
 
   assert len(invocations[0].intermediate_data.invocation_events) == 2
   assert (
-      _TokenUsageV1Evaluator().evaluate_invocations(invocations).overall_score
+      TokenUsageV1Evaluator().evaluate_invocations(invocations).overall_score
       == 15
   )
   assert (
-      _InferenceCallCountV1Evaluator()
+      InferenceCallCountV1Evaluator()
       .evaluate_invocations(invocations)
       .overall_score
       == 2
@@ -2542,11 +2596,11 @@ def test_usage_preserved_on_non_text_model_content(part):
 
   assert len(invocations[0].intermediate_data.invocation_events) == 1
   assert (
-      _TokenUsageV1Evaluator().evaluate_invocations(invocations).overall_score
+      TokenUsageV1Evaluator().evaluate_invocations(invocations).overall_score
       == 15
   )
   assert (
-      _InferenceCallCountV1Evaluator()
+      InferenceCallCountV1Evaluator()
       .evaluate_invocations(invocations)
       .overall_score
       == 1
@@ -2594,11 +2648,11 @@ def test_standalone_usage_does_not_merge_across_live_connections():
   assert invocation_events[0].usage_metadata is None
   assert invocation_events[1].usage_metadata.total_token_count == 15
   assert (
-      _TokenUsageV1Evaluator().evaluate_invocations(invocations).overall_score
+      TokenUsageV1Evaluator().evaluate_invocations(invocations).overall_score
       == 15
   )
   assert (
-      _InferenceCallCountV1Evaluator()
+      InferenceCallCountV1Evaluator()
       .evaluate_invocations(invocations)
       .overall_score
       == 2
@@ -2635,11 +2689,11 @@ def test_usage_batched_after_content_keeps_totals_without_extra_calls():
   invocations = EvaluationGenerator.convert_events_to_eval_invocations(events)
 
   assert (
-      _TokenUsageV1Evaluator().evaluate_invocations(invocations).overall_score
+      TokenUsageV1Evaluator().evaluate_invocations(invocations).overall_score
       == 43
   )
   assert (
-      _InferenceCallCountV1Evaluator()
+      InferenceCallCountV1Evaluator()
       .evaluate_invocations(invocations)
       .overall_score
       == 2

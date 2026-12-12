@@ -37,6 +37,8 @@ from google.adk.cli.agent_test_runner import test_agent_replay as _test_agent_re
 from google.adk.cli.utils.agent_loader import AgentLoader
 from google.adk.events import Event
 from google.adk.tools.computer_use.base_computer import ComputerState
+from google.adk.tools.function_tool import FunctionTool
+from google.adk.tools.tool_context import ToolContext
 from google.auth.exceptions import DefaultCredentialsError
 from google.genai import types
 import pytest
@@ -861,6 +863,51 @@ async def test_playwright_computer_sleeps_asynchronously(
     await highlighted.highlight_mouse(10, 20)
     assert len(page.evaluated) == 1
     assert slept == [0.5, 1]
+
+
+@pytest.mark.parametrize(
+    "sample_rel",
+    [
+        "a2a/a2a_human_in_loop",
+        "a2a/a2a_human_in_loop/remote_a2a/human_in_loop",
+    ],
+)
+async def test_a2a_human_in_loop_reimbursement_confirmation(
+    sample_rel: str,
+) -> None:
+  """Verify A2A HITL reimbursement tools require confirmation for >= $100."""
+  root_agent = _load_root_agent(SAMPLES_DIR / sample_rel)
+  reimburse_tool = next(
+      (t for t in root_agent.tools if getattr(t, "name", None) == "reimburse"),
+      None,
+  )
+  assert isinstance(reimburse_tool, FunctionTool)
+  mock_ctx = mock.MagicMock(spec=ToolContext)
+  assert (
+      await reimburse_tool.check_require_confirmation(
+          {"purpose": "lunch", "amount": 50}, mock_ctx
+      )
+      is False
+  )
+  assert (
+      await reimburse_tool.check_require_confirmation(
+          {"purpose": "conference", "amount": 100}, mock_ctx
+      )
+      is True
+  )
+  assert (
+      await reimburse_tool.check_require_confirmation(
+          {"purpose": "travel", "amount": 250}, mock_ctx
+      )
+      is True
+  )
+  for amount in [-50, float("nan"), float("inf"), "50", True, None]:
+    assert (
+        await reimburse_tool.check_require_confirmation(
+            {"purpose": "travel", "amount": amount}, mock_ctx
+        )
+        is True
+    ), amount
 
 
 def test_gemini_assistant_search_uses_adc(

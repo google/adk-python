@@ -45,12 +45,16 @@ _OAUTH_STATE_KEY_PREFIX = "adk_oauth_state:"
 _OAUTH_CREDENTIAL_KEY_PREFIX = "adk_oauth_credential:"
 
 
-def _oauth_state_key(interrupt_id: str) -> str:
+def oauth_state_key(interrupt_id: str) -> str:
   """Returns the session state key holding the generated OAuth state."""
   return f"{_OAUTH_STATE_KEY_PREFIX}{interrupt_id}"
 
 
-def _oauth_credential_key(interrupt_id: str) -> str:
+# Temporary backward-compatibility alias; remove once callers migrate.
+_oauth_state_key = oauth_state_key
+
+
+def oauth_credential_key(interrupt_id: str) -> str:
   """Returns the session state key holding the generated OAuth credential."""
   return f"{_OAUTH_CREDENTIAL_KEY_PREFIX}{interrupt_id}"
 
@@ -255,7 +259,7 @@ async def store_auth_response(
     )
     return None
 
-  state_key = _oauth_state_key(interrupt_id)
+  state_key = oauth_state_key(interrupt_id)
   recorded_state = state.get(state_key)
   requested_oauth2 = (
       requested.exchanged_auth_credential.oauth2
@@ -305,7 +309,7 @@ async def store_auth_response(
     if recorded_state is not None:
       state[state_key] = None
 
-  credential_key = _oauth_credential_key(interrupt_id)
+  credential_key = oauth_credential_key(interrupt_id)
   stored_credential = state.get(credential_key)
   if isinstance(stored_credential, Mapping):
     try:

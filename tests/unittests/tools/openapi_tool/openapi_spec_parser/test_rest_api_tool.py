@@ -17,6 +17,7 @@ import json
 import os
 import socket
 import ssl
+from typing import Any
 from unittest import mock
 from unittest.mock import AsyncMock
 from unittest.mock import MagicMock
@@ -524,6 +525,111 @@ class TestRestApiTool:
     assert result["error"].endswith(
         "Status Code: 404, Commande introuvable : échec"
     )
+
+  @pytest.mark.parametrize(
+      "status_code, content",
+      [(204, b""), (200, b"  \n\t ")],
+      ids=["empty_204", "whitespace_200"],
+  )
+  @patch(
+      "google.adk.tools.openapi_tool.openapi_spec_parser.rest_api_tool._request"
+  )
+  @pytest.mark.asyncio
+  async def test_call_empty_body_says_the_body_was_empty(
+      self,
+      mock_request,
+      status_code,
+      content,
+      mock_tool_context,
+      sample_endpoint,
+      sample_operation,
+  ):
+    """An empty 2xx body is labelled so the model does not read it as data."""
+    mock_request.return_value = httpx.Response(
+        status_code=status_code,
+        request=httpx.Request("GET", "https://example.com/test"),
+        content=content,
+    )
+    tool = RestApiTool(
+        name="test_tool",
+        description="Test Tool",
+        endpoint=sample_endpoint,
+        operation=sample_operation,
+    )
+
+    result = await tool.call(args={}, tool_context=mock_tool_context)
+
+    assert result == {
+        "text": content.decode(),
+        "message": f"The response body was empty. Status Code: {status_code}",
+    }
+
+  @pytest.mark.parametrize(
+      "content, content_type",
+      [
+          (b"<html><body>Saved</body></html>", "text/html"),
+          (b"Saved", "text/plain"),
+      ],
+      ids=["html", "plain_text"],
+  )
+  @patch(
+      "google.adk.tools.openapi_tool.openapi_spec_parser.rest_api_tool._request"
+  )
+  @pytest.mark.asyncio
+  async def test_call_non_json_body_is_returned_as_text(
+      self,
+      mock_request,
+      content,
+      content_type,
+      mock_tool_context,
+      sample_endpoint,
+      sample_operation,
+  ):
+    """A non-empty non-JSON 2xx body reaches the model as its text alone."""
+    mock_request.return_value = httpx.Response(
+        status_code=200,
+        request=httpx.Request("GET", "https://example.com/test"),
+        content=content,
+        headers={"content-type": content_type},
+    )
+    tool = RestApiTool(
+        name="test_tool",
+        description="Test Tool",
+        endpoint=sample_endpoint,
+        operation=sample_operation,
+    )
+
+    result = await tool.call(args={}, tool_context=mock_tool_context)
+
+    assert result == {"text": content.decode()}
+
+  @patch(
+      "google.adk.tools.openapi_tool.openapi_spec_parser.rest_api_tool._request"
+  )
+  @pytest.mark.asyncio
+  async def test_call_json_body_is_returned_unchanged(
+      self,
+      mock_request,
+      mock_tool_context,
+      sample_endpoint,
+      sample_operation,
+  ):
+    """A JSON 2xx body reaches the model as decoded, with nothing added."""
+    mock_request.return_value = httpx.Response(
+        status_code=200,
+        request=httpx.Request("GET", "https://example.com/test"),
+        json={"result": "ok"},
+    )
+    tool = RestApiTool(
+        name="test_tool",
+        description="Test Tool",
+        endpoint=sample_endpoint,
+        operation=sample_operation,
+    )
+
+    result = await tool.call(args={}, tool_context=mock_tool_context)
+
+    assert result == {"result": "ok"}
 
   @patch(
       "google.adk.tools.openapi_tool.openapi_spec_parser.rest_api_tool._request"
@@ -2766,7 +2872,7 @@ class TestRestApiTool:
 
     request_params = tool._prepare_request_params(params, kwargs)
 
-    assert request_params["data"] == "test_value"
+    assert request_params["content"] == "test_value"
     assert request_params["headers"]["Content-Type"] == "text/plain"
 
   def test_prepare_request_params_oneof_body(
@@ -2978,7 +3084,7 @@ class TestRestApiTool:
 
     request_params = tool._prepare_request_params(params, kwargs)
 
-    assert request_params["data"] == b"binary_data"
+    assert request_params["content"] == b"binary_data"
     assert (
         request_params["headers"]["Content-Type"] == "application/octet-stream"
     )
@@ -5706,7 +5812,7 @@ def test_prepare_request_params_body_without_schema(sample_endpoint):
 
   request_params = tool._prepare_request_params(params, {"body": b"payload"})
 
-  assert request_params["data"] == b"payload"
+  assert request_params["content"] == b"payload"
   assert request_params["headers"]["Content-Type"] == "application/octet-stream"
 
 
@@ -5746,3 +5852,137 @@ def test_prepare_request_params_unresolved_schema_ref_raises(sample_endpoint):
 
   with pytest.raises(ValueError, match="unresolved"):
     tool._prepare_request_params([], {})
+
+
+async def _call_capturing_request(
+    *, mime_type: str, schema: OpenAPISchema, args: dict[str, object]
+) -> tuple[dict[str, Any], list[httpx.Request]]:
+  captured_requests: list[httpx.Request] = []
+
+  def handle_request(request: httpx.Request) -> httpx.Response:
+    captured_requests.append(request)
+    return httpx.Response(200, json={"ok": True})
+
+  tool = RestApiTool(
+      name="media_type_tool",
+      description="Media type test tool",
+      endpoint=OperationEndpoint(
+          base_url="https://api.example.com", path="/items", method="POST"
+      ),
+      operation=Operation(
+          operationId="send",
+          requestBody=RequestBody(
+              content={mime_type: MediaType(schema=schema)}
+          ),
+      ),
+      httpx_client_factory=lambda: httpx.AsyncClient(
+          transport=httpx.MockTransport(handle_request)
+      ),
+  )
+  result = await tool.call(args=args, tool_context=None)
+  return result, captured_requests
+
+
+_OBJECT_SCHEMA = OpenAPISchema(
+    type="object", properties={"name": OpenAPISchema(type="string")}
+)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "mime_type, schema, args, expected_content",
+    [
+        (
+            "Application/JSON; charset=utf-8",
+            _OBJECT_SCHEMA,
+            {"name": "rex"},
+            b'{"name":"rex"}',
+        ),
+        (
+            "application/vnd.api+json; charset=utf-8",
+            _OBJECT_SCHEMA,
+            {"name": "rex"},
+            b'{"name":"rex"}',
+        ),
+        (
+            "application/x-www-form-urlencoded; charset=utf-8",
+            _OBJECT_SCHEMA,
+            {"name": "rex 1"},
+            b"name=rex+1",
+        ),
+        (
+            "Application/Octet-Stream; version=1",
+            OpenAPISchema(type="string"),
+            {"body": b"\x00\x01"},
+            b"\x00\x01",
+        ),
+        (
+            "application/octet-stream; charset=ISO-8859-1",
+            OpenAPISchema(type="string"),
+            {"body": "über"},
+            b"\xfcber",
+        ),
+        (
+            "text/plain; charset=ISO-8859-1",
+            OpenAPISchema(type="string"),
+            {"body": "über"},
+            b"\xfcber",
+        ),
+    ],
+)
+async def test_call_sends_body_for_parameterized_media_type(
+    mime_type: str,
+    schema: OpenAPISchema,
+    args: dict[str, object],
+    expected_content: bytes,
+) -> None:
+  _, captured_requests = await _call_capturing_request(
+      mime_type=mime_type, schema=schema, args=args
+  )
+
+  (request,) = captured_requests
+  if expected_content.startswith(b"{"):
+    assert json.loads(request.content) == json.loads(expected_content)
+  else:
+    assert request.content == expected_content
+  assert request.headers["Content-Type"] == mime_type
+
+
+@pytest.mark.asyncio
+async def test_call_parameterized_multipart_uses_generated_boundary() -> None:
+  _, captured_requests = await _call_capturing_request(
+      mime_type="Multipart/Form-Data; boundary=spec-example",
+      schema=OpenAPISchema(
+          type="object",
+          properties={"file1": OpenAPISchema(type="string", format="binary")},
+      ),
+      args={"file1": b"file_content"},
+  )
+
+  (request,) = captured_requests
+  content_type = request.headers["Content-Type"]
+  assert content_type.startswith("multipart/form-data; boundary=")
+  boundary = content_type.split("boundary=", 1)[1]
+  assert boundary != "spec-example"
+  assert request.content.startswith(f"--{boundary}".encode())
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "mime_type, body, expected_charset",
+    [
+        ("text/plain; charset=us-ascii", "über", "us-ascii"),
+        ("text/plain; charset=x-unknown", "hello", "x-unknown"),
+    ],
+)
+async def test_call_returns_error_for_body_unencodable_in_declared_charset(
+    mime_type: str, body: str, expected_charset: str
+) -> None:
+  result, captured_requests = await _call_capturing_request(
+      mime_type=mime_type,
+      schema=OpenAPISchema(type="string"),
+      args={"body": body},
+  )
+
+  assert not captured_requests
+  assert f"cannot be encoded as {expected_charset!r}" in result["error"]

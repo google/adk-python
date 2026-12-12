@@ -186,7 +186,6 @@ def _find_unresolved_task_delegations(
     pass it to keep one instance from adopting a sibling's unresolved FC.
     Only the FC side is scoped; a resolving FR counts wherever it lives.
   """
-  from ..events._rewind_events import _apply_rewinds
   from ..tools.agent_tool import _TaskAgentTool
 
   # Fast path: only calls to a _TaskAgentTool are collected below, so an agent
@@ -197,7 +196,7 @@ def _find_unresolved_task_delegations(
 
   fc_by_id: dict[str, types.FunctionCall] = {}
   fr_ids: set[str] = set()
-  for event in _apply_rewinds(session.events):
+  for event in get_active_events(session.events):
     if event.author != owner and event.author != 'user':
       continue
     if not event.content or not event.content.parts:

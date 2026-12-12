@@ -27,6 +27,7 @@ from typing import AsyncGenerator
 from typing import cast
 from typing import Iterator
 
+from . import _client
 from ...errors._stale_session_error import StaleSessionError
 from ...errors.already_exists_error import AlreadyExistsError
 from ...errors.session_not_found_error import SessionNotFoundError
@@ -155,9 +156,12 @@ class FirestoreSessionService(BaseSessionService):  # type: ignore[misc]
       client: An optional Firestore AsyncClient. If not provided, a new one
         will be created.
       root_collection: The root collection name. Defaults to 'adk-session' or
-        or the value of ADK_FIRESTORE_ROOT_COLLECTION env var.
+        the value of ADK_FIRESTORE_ROOT_COLLECTION env var.
     """
-    self.client = client or firestore.AsyncClient()
+    self.client = _client.resolve_firestore_client(
+        client=client,
+        component=_client.SESSION_SERVICE_COMPONENT,
+    )
     self.root_collection = (
         root_collection
         or os.environ.get("ADK_FIRESTORE_ROOT_COLLECTION")

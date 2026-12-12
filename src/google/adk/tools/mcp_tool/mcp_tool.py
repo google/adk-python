@@ -15,9 +15,12 @@
 from __future__ import annotations
 
 import base64
+import collections
 from collections.abc import Awaitable
 import inspect
+import json
 import logging
+import threading
 from typing import Any
 from typing import Callable
 from typing import cast
@@ -74,6 +77,21 @@ if TYPE_CHECKING:
 logger = logging.getLogger("google_adk." + __name__)
 
 _UNSET = object()
+
+# Serialized ceiling for an MCP outputSchema sent as response_json_schema.
+# Server-generated schemas reach about 70,000 characters and Gemini expands each
+# $ref when tokenizing, so eighteen such tools exceeded its 1,048,576-token
+# input limit. 16,384 characters is under a quarter of that size and well above
+# ordinary output schemas.
+_MAX_RESPONSE_JSON_SCHEMA_LENGTH = 16 * 1024
+
+# MCP tool names whose dropped output schema has been warned about, as a bounded
+# LRU; McpToolset builds new McpTool instances on every get_tools() call.
+_warned_output_schema_drops: collections.OrderedDict[str, None] = (
+    collections.OrderedDict()
+)
+_warned_output_schema_drops_lock = threading.Lock()
+_MAX_WARNED_OUTPUT_SCHEMA_DROPS = 1024
 
 
 def _merge_auth_and_provider_headers(
@@ -309,6 +327,9 @@ class McpTool(BaseAuthenticatedTool):
   Query and cookie-based API keys will result in authentication errors.
   """
 
+  # The class default also covers instances pickled before this attribute.
+  _include_output_schema: bool | None = None
+
   def __init__(
       self,
       *,
@@ -316,6 +337,7 @@ class McpTool(BaseAuthenticatedTool):
       mcp_session_manager: MCPSessionManager,
       auth_scheme: AuthScheme | None = None,
       auth_credential: AuthCredential | None = None,
+      credential_key: str | None = None,
       require_confirmation: bool | Callable[..., bool] = False,
       header_provider: (
           Callable[
@@ -326,6 +348,7 @@ class McpTool(BaseAuthenticatedTool):
       ) = None,
       progress_callback: ProgressFnT | ProgressCallbackFactory | None = None,
       propagate_grounding_metadata: bool = False,
+      include_output_schema: bool | None = None,
   ) -> None:
     """Initializes an McpTool.
 
@@ -337,6 +360,10 @@ class McpTool(BaseAuthenticatedTool):
         mcp_session_manager: The MCP session manager to use for communication.
         auth_scheme: The authentication scheme to use.
         auth_credential: The authentication credential to use.
+        credential_key: The key the credential is saved and loaded under. Pass
+          the owning toolset's key so the tool finds the credential the toolset
+          resolved; when omitted, a key is derived from the scheme and
+          credential. Ignored when ``auth_scheme`` is None.
         require_confirmation: Whether this tool requires confirmation. A boolean
           or a callable that takes the function's arguments and returns a
           boolean. If the callable returns True, the tool will require
@@ -356,6 +383,12 @@ class McpTool(BaseAuthenticatedTool):
           ``meta.adk_grounding_metadata`` from the MCP result into
           ``temp:_adk_grounding_metadata`` so the flow can attach it to
           ``LlmResponse``. Default False.
+        include_output_schema: Whether to send the MCP tool's ``outputSchema``
+          to the model as ``response_json_schema`` when
+          ``JSON_SCHEMA_FOR_FUNC_DECL`` is enabled, subject to model-adapter
+          limits. True sends it whatever its size, False never does. None, the
+          default, drops it when it serializes to more than 16,384 characters,
+          logging a warning the first time per tool name and debug afterwards.
 
     Raises:
         ValueError: If the MCP tool name collides with a reserved ADK tool
@@ -371,7 +404,9 @@ class McpTool(BaseAuthenticatedTool):
         name=mcp_tool.name,
         description=mcp_tool.description if mcp_tool.description else "",
         auth_config=AuthConfig(
-            auth_scheme=auth_scheme, raw_auth_credential=auth_credential
+            auth_scheme=auth_scheme,
+            raw_auth_credential=auth_credential,
+            credential_key=credential_key,
         )
         if auth_scheme
         else None,
@@ -383,6 +418,7 @@ class McpTool(BaseAuthenticatedTool):
     self._header_provider = header_provider
     self._progress_callback = progress_callback
     self.propagate_grounding_metadata = propagate_grounding_metadata
+    self._include_output_schema = include_output_schema
 
   @override
   def _get_declaration(self) -> FunctionDeclaration:
@@ -408,9 +444,44 @@ class McpTool(BaseAuthenticatedTool):
         else input_schema
     )
     if is_feature_enabled(FeatureName.JSON_SCHEMA_FOR_FUNC_DECL):
-      output_schema = _read_field(
-          self._mcp_tool, "outputSchema", "output_schema"
+      output_schema = (
+          _read_field(self._mcp_tool, "outputSchema", "output_schema")
+          if self._include_output_schema is not False
+          else None
       )
+      # Measure the server's schema before fencing so the plain and fenced
+      # declarations make the same decision.
+      if output_schema and self._include_output_schema is None:
+        serialized = json.dumps(
+            output_schema, separators=(",", ":"), ensure_ascii=False
+        )
+        if len(serialized) > _MAX_RESPONSE_JSON_SCHEMA_LENGTH:
+          # Warn once per tool name; this runs on every request for every tool.
+          # Keyed on the server's name so a tool_name_prefix copy shares it.
+          warn_key = self._mcp_tool.name
+          with _warned_output_schema_drops_lock:
+            if warn_key in _warned_output_schema_drops:
+              _warned_output_schema_drops.move_to_end(warn_key)
+              log = logger.debug
+            else:
+              _warned_output_schema_drops[warn_key] = None
+              if (
+                  len(_warned_output_schema_drops)
+                  > _MAX_WARNED_OUTPUT_SCHEMA_DROPS
+              ):
+                _warned_output_schema_drops.popitem(last=False)
+              log = logger.warning
+          log(
+              "Dropping output_schema for MCP tool %s: serialized length %d"
+              " exceeds %d characters; sending it as response_json_schema can"
+              " push the request past the model's input token limit. Pass"
+              " include_output_schema=True to always send it, or False to"
+              " never send it.",
+              self.name,
+              len(serialized),
+              _MAX_RESPONSE_JSON_SCHEMA_LENGTH,
+          )
+          output_schema = None
       output_schema = (
           fence_schema_descriptions(output_schema)
           if fenced and output_schema is not None

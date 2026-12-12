@@ -18,7 +18,7 @@ from google.adk.evaluation import conversation_scenarios
 from google.adk.evaluation import eval_case
 from google.adk.evaluation.simulation import user_simulator as user_simulator_module
 from google.adk.evaluation.simulation import user_simulator_provider
-from google.adk.evaluation.simulation._llm_audio_user_simulator import _LlmAudioUserSimulator
+from google.adk.evaluation.simulation._llm_audio_user_simulator import LlmAudioUserSimulator
 from google.adk.evaluation.simulation._llm_audio_user_simulator import LlmAudioUserSimulatorConfig
 from google.adk.evaluation.simulation.llm_backed_user_simulator import LlmBackedUserSimulator
 from google.adk.evaluation.simulation.llm_backed_user_simulator import LlmBackedUserSimulatorConfig
@@ -71,7 +71,7 @@ class TestUserSimulatorProvider:
         conversation=_TEST_CONVERSATION,
     )
     simulator = provider.provide(test_eval_case)
-    assert isinstance(simulator, _LlmAudioUserSimulator)
+    assert isinstance(simulator, LlmAudioUserSimulator)
     # The wrapped text simulator replays the pre-authored static turns.
     assert isinstance(simulator._text_simulator, StaticUserSimulator)
     assert simulator._text_simulator.static_conversation == _TEST_CONVERSATION
@@ -98,7 +98,7 @@ class TestUserSimulatorProvider:
         conversation_scenario=_TEST_CONVERSATION_SCENARIO,
     )
     simulator = provider.provide(test_eval_case)
-    assert isinstance(simulator, _LlmAudioUserSimulator)
+    assert isinstance(simulator, LlmAudioUserSimulator)
     assert isinstance(simulator._text_simulator, LlmBackedUserSimulator)
     assert simulator._text_simulator._config.model == "test-model"
     assert (
@@ -266,7 +266,7 @@ class TestUserSimulatorProvider:
   def test_llm_audio_user_simulator_registered_by_provider_module(self):
     """Importing `user_simulator_provider` must also wire the built-in
 
-    `_LlmAudioUserSimulator` into the shared registry, so `provide()` can
+    `LlmAudioUserSimulator` into the shared registry, so `provide()` can
     dispatch the audio config to it (and then inject the inner text
     simulator) without callers touching `register_user_simulator(...)`.
     """
@@ -274,7 +274,7 @@ class TestUserSimulatorProvider:
         user_simulator_module._SIMULATOR_BY_CONFIG_TYPE.get(
             LlmAudioUserSimulatorConfig
         )
-        is _LlmAudioUserSimulator
+        is LlmAudioUserSimulator
     )
 
   def test_provide_raises_for_unregistered_config_type(self, mocker):

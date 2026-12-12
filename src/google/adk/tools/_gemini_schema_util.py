@@ -269,13 +269,13 @@ def _dereference_schema(
   return dereferenced_schema
 
 
-def _sanitize_schema_formats_for_gemini(
+def sanitize_schema_formats_for_gemini(
     schema: Any, preserve_null_type: bool = False
 ) -> Any:
   """Filters schemas to only include fields supported by JSONSchema."""
   if isinstance(schema, list):
     return [
-        _sanitize_schema_formats_for_gemini(
+        sanitize_schema_formats_for_gemini(
             item, preserve_null_type=preserve_null_type
         )
         for item in schema
@@ -306,13 +306,13 @@ def _sanitize_schema_formats_for_gemini(
   for field_name, field_value in schema.items():
     field_name = _to_snake_case(field_name)
     if field_name in schema_field_names:
-      snake_case_schema[field_name] = _sanitize_schema_formats_for_gemini(
+      snake_case_schema[field_name] = sanitize_schema_formats_for_gemini(
           field_value
       )
     elif field_name in list_schema_field_names:
       should_preserve = field_name in ("any_of", "one_of")
       sanitized_branches = [
-          _sanitize_schema_formats_for_gemini(
+          sanitize_schema_formats_for_gemini(
               value, preserve_null_type=should_preserve
           )
           for value in field_value
@@ -332,7 +332,7 @@ def _sanitize_schema_formats_for_gemini(
       snake_case_schema[field_name] = sanitized_branches
     elif field_name in dict_schema_field_names and field_value is not None:
       snake_case_schema[field_name] = {
-          key: _sanitize_schema_formats_for_gemini(value)
+          key: sanitize_schema_formats_for_gemini(value)
           for key, value in field_value.items()
       }
     # special handle of format field
@@ -362,7 +362,7 @@ def _to_gemini_schema(openapi_schema: dict[str, Any]) -> Schema:
     raise TypeError("openapi_schema must be a dictionary")
 
   dereferenced_schema = _dereference_schema(openapi_schema)
-  sanitized_schema = _sanitize_schema_formats_for_gemini(dereferenced_schema)
+  sanitized_schema = sanitize_schema_formats_for_gemini(dereferenced_schema)
   variant = get_google_llm_variant()
   api_option: Literal["VERTEX_AI", "GEMINI_API"] = (
       "VERTEX_AI" if variant is GoogleLLMVariant.VERTEX_AI else "GEMINI_API"

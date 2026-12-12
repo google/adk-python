@@ -58,7 +58,9 @@ from google.adk.events.event import Event
 from google.adk.events.event import EventActions
 from google.adk.events.event import NodeInfo
 from google.adk.events.event import TOOL_DISPLAY_NAMES_METADATA_KEY
+from google.adk.models.base_llm import BaseLlm
 from google.adk.models.google_llm import Gemini
+from google.adk.models.llm_response import LlmResponse
 from google.adk.plugins.base_plugin import BasePlugin
 from google.adk.runners import Runner
 from google.adk.sessions.base_session_service import BaseSessionService
@@ -1577,14 +1579,13 @@ async def test_runner_root_task_mode_writes_output_key_to_session_state():
 
 @pytest.mark.asyncio
 async def test_runner_raises_on_root_llm_agent_with_single_turn_mode():
-  """Runner raises ValueError if root LlmAgent runs with mode='single_turn'."""
+  """Root LlmAgent with mode='single_turn' raises before fetching session."""
   session_service = InMemorySessionService()
+  spy = AsyncMock(wraps=session_service.get_session)
+  session_service.get_session = spy
   agent = LlmAgent(name="single_turn_agent", mode="single_turn")
   runner = Runner(
       app_name=TEST_APP_ID, agent=agent, session_service=session_service
-  )
-  await session_service.create_session(
-      app_name=TEST_APP_ID, user_id=TEST_USER_ID, session_id=TEST_SESSION_ID
   )
 
   with pytest.raises(
@@ -1602,6 +1603,8 @@ async def test_runner_raises_on_root_llm_agent_with_single_turn_mode():
         ),
     ):
       pass
+
+  spy.assert_not_called()
 
 
 @pytest.mark.asyncio
@@ -5648,6 +5651,225 @@ async def test_callback_upgraded_partial_event_is_not_persisted(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["async", "sse", "live"])
+@pytest.mark.parametrize("source_partial", [False, True])
+async def test_callback_replacement_with_none_partial_inherits_source(
+    mode, source_partial
+):
+  """A replacement that sets partial=None keeps the source event's partial."""
+  from google.adk.agents.run_config import StreamingMode
+  from google.adk.live import LiveRequestQueue
+
+  class PartialSourceAgent(BaseAgent):
+
+    async def _run_async_impl(self, ctx):
+      yield Event(
+          invocation_id=ctx.invocation_id,
+          author=self.name,
+          partial=source_partial,
+          content=types.Content(
+              role="model", parts=[types.Part(text="source")]
+          ),
+      )
+
+    _run_live_impl = _run_async_impl
+
+  class UnsetPartialPlugin(BasePlugin):
+
+    async def on_event_callback(self, *, invocation_context, event):
+      if not event.content or event.content.parts[0].text != "source":
+        return None
+      output = event.model_copy(deep=True)
+      output.partial = None
+      output.content = types.Content(
+          role="model", parts=[types.Part(text="transformed")]
+      )
+      output.actions = EventActions(state_delta={"transformed": True})
+      return output
+
+  service = InMemorySessionService()
+  runner = Runner(
+      app_name="app",
+      agent=PartialSourceAgent(name="agent"),
+      session_service=service,
+      plugins=[UnsetPartialPlugin(name="transform")],
+  )
+  session = await service.create_session(app_name="app", user_id="user")
+  try:
+    if mode == "live":
+      events = [
+          event
+          async for event in runner.run_live(
+              user_id="user",
+              session_id=session.id,
+              live_request_queue=LiveRequestQueue(),
+          )
+      ]
+    else:
+      events = [
+          event
+          async for event in runner.run_async(
+              user_id="user",
+              session_id=session.id,
+              new_message=types.Content(
+                  role="user", parts=[types.Part(text="hello")]
+              ),
+              run_config=RunConfig(
+                  streaming_mode=(
+                      StreamingMode.SSE if mode == "sse" else StreamingMode.NONE
+                  )
+              ),
+          )
+      ]
+    stored = await service.get_session(
+        app_name="app", user_id="user", session_id=session.id
+    )
+  finally:
+    await runner.close()
+
+  transformed = next(
+      event
+      for event in events
+      if event.content and event.content.parts[0].text == "transformed"
+  )
+  assert transformed.partial is source_partial
+  persisted = [event for event in stored.events if event.id == transformed.id]
+  assert bool(persisted) is not source_partial
+  assert stored.state.get("transformed", False) is not source_partial
+  if persisted:
+    assert persisted[0].content == transformed.content
+
+
+@pytest.mark.asyncio
+async def test_sse_callback_replacement_with_none_partial_keeps_partials():
+  """SSE partials stay partial after a None-partial replacement."""
+  from google.adk.agents.run_config import StreamingMode
+
+  class StreamingToolModel(BaseLlm):
+    """Streams one partial tool call, then a final aggregated call."""
+
+    model: str = "streaming-tool-mock"
+    call_count: int = 0
+
+    async def generate_content_async(
+        self, llm_request: Any, stream: bool = False
+    ) -> AsyncGenerator[LlmResponse, None]:
+      del llm_request, stream
+      self.call_count += 1
+      if self.call_count > 1:
+        yield LlmResponse(
+            content=types.Content(
+                role="model", parts=[types.Part(text="Task completed.")]
+            ),
+            partial=False,
+        )
+        return
+      yield LlmResponse(
+          content=types.Content(
+              role="model", parts=[types.Part(text="Checking.")]
+          ),
+          partial=True,
+      )
+      yield LlmResponse(
+          content=types.Content(
+              role="model",
+              parts=[
+                  types.Part.from_function_call(name="recorded_tool", args={})
+              ],
+          ),
+          partial=True,
+      )
+      yield LlmResponse(
+          content=types.Content(
+              role="model",
+              parts=[
+                  types.Part(text="Checking."),
+                  types.Part.from_function_call(name="recorded_tool", args={}),
+              ],
+          ),
+      )
+
+  class UppercaseUnsetPartialPlugin(BasePlugin):
+
+    async def on_event_callback(self, *, invocation_context, event):
+      output = event.model_copy(deep=True)
+      output.partial = None
+      if output.content and output.content.parts:
+        output.content = types.Content(
+            role=output.content.role,
+            parts=[
+                (
+                    types.Part(text=part.text.upper())
+                    if part.text is not None
+                    else part
+                )
+                for part in output.content.parts
+            ],
+        )
+      return output
+
+  tool_calls = []
+
+  def recorded_tool() -> dict[str, bool]:
+    """Records one execution."""
+    tool_calls.append(True)
+    return {"ok": True}
+
+  service = InMemorySessionService()
+  runner = Runner(
+      app_name="app",
+      agent=LlmAgent(
+          name="agent",
+          model=StreamingToolModel(),
+          tools=[recorded_tool],
+      ),
+      session_service=service,
+      plugins=[UppercaseUnsetPartialPlugin(name="transform")],
+  )
+  session = await service.create_session(app_name="app", user_id="user")
+  try:
+    events = [
+        event
+        async for event in runner.run_async(
+            user_id="user",
+            session_id=session.id,
+            new_message=types.Content(
+                role="user", parts=[types.Part(text="hello")]
+            ),
+            run_config=RunConfig(streaming_mode=StreamingMode.SSE),
+        )
+    ]
+    stored = await service.get_session(
+        app_name="app", user_id="user", session_id=session.id
+    )
+  finally:
+    await runner.close()
+
+  agent_events = [event for event in events if event.author == "agent"]
+  assert [event.partial for event in agent_events] == [
+      True,
+      True,
+      None,
+      None,
+      False,
+  ]
+  # The replacement ran on every event without flipping streaming semantics.
+  assert agent_events[0].content.parts[0].text == "CHECKING."
+  assert agent_events[2].content.parts[0].text == "CHECKING."
+  assert agent_events[4].content.parts[0].text == "TASK COMPLETED."
+  # Exactly one tool call: the final aggregated event, not the partial one.
+  assert tool_calls == [True]
+  persisted_agent_events = [
+      event for event in stored.events if event.author == "agent"
+  ]
+  assert [event.partial for event in persisted_agent_events] == [
+      None,
+      None,
+      False,
+  ]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("replace_event", [False, True])
 async def test_run_live_persists_queued_event_when_callback_clears_partial(
     replace_event,
@@ -7917,6 +8139,313 @@ async def test_run_async_post_invocation_compaction_aborts_inflight():
       app_name=TEST_APP_ID, user_id=TEST_USER_ID, session_id="s"
   )
   assert not [e for e in session.events if e.actions.compaction]
+
+
+_MISSING_INPUT_MATCH = (
+    r"Running an agent requires either a new_message or an invocation_id"
+)
+_SESSION_KWARGS = {
+    "app_name": TEST_APP_ID,
+    "user_id": TEST_USER_ID,
+    "session_id": TEST_SESSION_ID,
+}
+
+
+async def _create_session_with_history(ss: InMemorySessionService) -> Session:
+  session = await ss.create_session(**_SESSION_KWARGS)
+  msg = types.Content(role="user", parts=[types.Part(text="prev turn")])
+  ev = Event(timestamp=1.0, invocation_id="inv1", author="user", content=msg)
+  await ss.append_event(session=session, event=ev)
+  return session
+
+
+@pytest.mark.parametrize("root_kind", ["llm_chat", "llm_task", "base_agent"])
+@pytest.mark.parametrize("session_state", ["empty", "auto_create", "rewound"])
+@pytest.mark.parametrize("invocation_id", [None, ""])
+async def test_run_async_empty_or_rewound_session_without_input_raises(
+    root_kind: str, session_state: str, invocation_id: str | None
+):
+  """run_async raises ValueError without message or id when no live input."""
+  ss = InMemorySessionService()
+  if session_state == "empty":
+    await ss.create_session(**_SESSION_KWARGS)
+  elif session_state == "rewound":
+    session = await _create_session_with_history(ss)
+    rewind = Event(
+        timestamp=2.0,
+        invocation_id="inv2",
+        author="user",
+        actions=EventActions(rewind_before_invocation_id="inv1"),
+    )
+    await ss.append_event(session=session, event=rewind)
+
+  model = testing_utils.MockModel.create(responses=["unused"])
+  roots = {
+      "llm_chat": LlmAgent(name="agent", model=model),
+      "llm_task": LlmAgent(name="agent", model=model, mode="task"),
+      "base_agent": MockAgent("base_agent"),
+  }
+  runner = Runner(
+      app=App(name=TEST_APP_ID, root_agent=roots[root_kind]),
+      session_service=ss,
+      auto_create_session=session_state == "auto_create",
+  )
+
+  with pytest.raises(ValueError, match=_MISSING_INPUT_MATCH):
+    async for _ in runner.run_async(
+        user_id=TEST_USER_ID,
+        session_id=TEST_SESSION_ID,
+        new_message=None,
+        invocation_id=invocation_id,
+    ):
+      pass
+
+  assert not model.requests
+  if session_state == "auto_create":
+    assert await ss.get_session(**_SESSION_KWARGS) is None
+
+
+@pytest.mark.parametrize("root_kind", ["llm", "base_agent"])
+async def test_run_async_without_auto_create_delegates_to_get_or_create_session(
+    root_kind: str,
+):
+  """auto_create_session=False uses _get_or_create_session and its overrides."""
+  calls: list[str] = []
+
+  class _CustomSessionRunner(Runner):
+
+    async def _get_or_create_session(
+        self, *, user_id, session_id, get_session_config=None
+    ):
+      calls.append(session_id)
+      return await super()._get_or_create_session(
+          user_id=user_id,
+          session_id=session_id,
+          get_session_config=get_session_config,
+      )
+
+  root = (
+      LlmAgent(name="agent", model=testing_utils.MockModel.create(["ok"]))
+      if root_kind == "llm"
+      else MockAgent("base_agent")
+  )
+  runner = _CustomSessionRunner(
+      app_name=TEST_APP_ID,
+      agent=root,
+      session_service=InMemorySessionService(),
+  )
+  with pytest.raises(SessionNotFoundError):
+    async for _ in runner.run_async(
+        user_id=TEST_USER_ID, session_id="missing_session", new_message=None
+    ):
+      pass
+  assert calls == ["missing_session"]
+
+
+@pytest.mark.parametrize("root_kind", ["base_node", "workflow"])
+@pytest.mark.parametrize("auto_create", [False, True])
+async def test_run_async_node_roots_succeed_without_new_message(
+    root_kind: str, auto_create: bool
+):
+  """Non-BaseAgent BaseNode and Workflow roots run on empty sessions."""
+  ss = InMemorySessionService()
+  if not auto_create:
+    await ss.create_session(**_SESSION_KWARGS)
+
+  @node(name="start_node")
+  async def _start(ctx: Context) -> str:
+    return "done"
+
+  root = (
+      _start
+      if root_kind == "base_node"
+      else Workflow(name="wf", edges=[(START, _start)])
+  )
+  runner = Runner(
+      app=App(name=TEST_APP_ID, root_agent=root),
+      session_service=ss,
+      auto_create_session=auto_create,
+  )
+  events = [
+      e
+      async for e in runner.run_async(
+          user_id=TEST_USER_ID, session_id=TEST_SESSION_ID, new_message=None
+      )
+  ]
+  assert any(e.output == "done" for e in events)
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "include_contents_none",
+        "model_input_context",
+        "state_delta",
+        "session_state",
+        "static_instruction",
+        "before_agent_callback",
+        "before_model_callback",
+        "custom_llm_subclass",
+    ],
+)
+async def test_run_async_llm_agent_alternate_inputs_succeed_without_new_message(
+    case: str,
+):
+  """Root LlmAgent runs without new_message when another input source exists."""
+  ss = InMemorySessionService()
+  if case == "session_state":
+    await ss.create_session(**_SESSION_KWARGS, state={"topic": "cats"})
+  model = testing_utils.MockModel.create(responses=["ok"])
+
+  def _inject_content(callback_context, llm_request):
+    del callback_context
+    llm_request.contents.append(types.UserContent("injected"))
+    return None
+
+  def _greeting(callback_context):
+    del callback_context
+    return types.Content(role="model", parts=[types.Part(text="hi")])
+
+  class _CustomLlmAgent(LlmAgent):
+
+    async def _run_async_impl(self, ctx: InvocationContext):
+      yield Event(
+          invocation_id=ctx.invocation_id,
+          author=self.name,
+          content=types.Content(
+              role="model", parts=[types.Part(text="custom")]
+          ),
+      )
+
+  if case == "custom_llm_subclass":
+    agent: LlmAgent = _CustomLlmAgent(name="agent", model=model)
+  else:
+    include = "none" if case == "include_contents_none" else "default"
+    agent = LlmAgent(
+        name="agent",
+        model=model,
+        include_contents=include,
+        static_instruction="sys" if case == "static_instruction" else None,
+        instruction="dyn" if case == "static_instruction" else "",
+        before_agent_callback=(
+            _greeting if case == "before_agent_callback" else None
+        ),
+        before_model_callback=(
+            _inject_content if case == "before_model_callback" else None
+        ),
+    )
+
+  run_config = (
+      RunConfig(model_input_context=[types.UserContent("ctx")])
+      if case == "model_input_context"
+      else None
+  )
+  runner = Runner(
+      app_name=TEST_APP_ID,
+      agent=agent,
+      session_service=ss,
+      auto_create_session=case != "session_state",
+  )
+  events = [
+      e
+      async for e in runner.run_async(
+          user_id=TEST_USER_ID,
+          session_id=TEST_SESSION_ID,
+          new_message=None,
+          state_delta={"k": "v"} if case == "state_delta" else None,
+          run_config=run_config,
+      )
+  ]
+  assert events
+  if case not in ("before_agent_callback", "custom_llm_subclass"):
+    assert len(model.requests) == 1
+
+
+@pytest.mark.parametrize("partial_rewind", [False, True])
+async def test_run_async_with_history_and_no_new_message_succeeds(
+    partial_rewind: bool,
+):
+  """Root LlmAgent runs over active session history without new_message."""
+  ss = InMemorySessionService()
+  session = await _create_session_with_history(ss)
+  if partial_rewind:
+    await ss.append_event(
+        session=session,
+        event=Event(
+            timestamp=2.0,
+            invocation_id="inv2",
+            author="user",
+            content=types.UserContent("rewound turn"),
+        ),
+    )
+    await ss.append_event(
+        session=session,
+        event=Event(
+            timestamp=3.0,
+            invocation_id="inv3",
+            author="user",
+            actions=EventActions(rewind_before_invocation_id="inv2"),
+        ),
+    )
+
+  model = testing_utils.MockModel.create(responses=["ok"])
+  runner = Runner(
+      app=App(name=TEST_APP_ID, root_agent=LlmAgent(name="agent", model=model)),
+      session_service=ss,
+  )
+  spy = AsyncMock(wraps=ss.get_session)
+  ss.get_session = spy
+  session_cfg = GetSessionConfig(num_recent_events=10)
+  events = [
+      e
+      async for e in runner.run_async(
+          user_id=TEST_USER_ID,
+          session_id=TEST_SESSION_ID,
+          new_message=None,
+          run_config=RunConfig(get_session_config=session_cfg),
+      )
+  ]
+
+  assert events and len(model.requests) == 1
+  spy.assert_awaited_once_with(**_SESSION_KWARGS, config=session_cfg)
+  user_texts = [
+      p.text
+      for c in model.requests[0].contents
+      if c.role == "user"
+      for p in c.parts or []
+  ]
+  assert "prev turn" in user_texts
+  assert ("rewound turn" in user_texts) is False
+
+
+@pytest.mark.parametrize("is_resumable", [False, True])
+async def test_run_async_base_agent_with_history_requires_input_or_resume_id(
+    is_resumable: bool,
+):
+  """Non-node BaseAgent with history raises without id and resumes with id."""
+  ss = InMemorySessionService()
+  await _create_session_with_history(ss)
+  app = App(
+      name=TEST_APP_ID,
+      root_agent=MockAgent("base_agent"),
+      resumability_config=ResumabilityConfig(is_resumable=is_resumable),
+  )
+  runner = Runner(app=app, session_service=ss)
+  run_kwargs = dict(
+      user_id=TEST_USER_ID, session_id=TEST_SESSION_ID, new_message=None
+  )
+
+  with pytest.raises(ValueError, match=_MISSING_INPUT_MATCH):
+    async for _ in runner.run_async(**run_kwargs):
+      pass
+
+  if is_resumable:
+    spy = AsyncMock(wraps=ss.get_session)
+    ss.get_session = spy
+    events = [
+        e async for e in runner.run_async(**run_kwargs, invocation_id="inv1")
+    ]
+    assert events and spy.call_count == 1
 
 
 if __name__ == "__main__":
