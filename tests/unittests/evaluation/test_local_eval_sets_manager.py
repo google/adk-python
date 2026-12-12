@@ -772,3 +772,18 @@ class TestLocalEvalSetsManager:
       local_eval_sets_manager.delete_eval_case(
           app_name, eval_set_id, eval_case_id
       )
+
+
+
+def test_load_eval_set_from_file_reraises_validation_error_for_dict(tmp_path):
+  from pydantic import ValidationError
+  from google.adk.evaluation.local_eval_sets_manager import load_eval_set_from_file
+
+  bad_file = tmp_path / "bad.evalset.json"
+  bad_file.write_text(
+      '{"eval_set_id": "s1", "eval_cases": [{"eval_id": "c1", "conversation": [{"invocation_id": "i1"}]}]}',
+      encoding="utf-8",
+  )
+
+  with pytest.raises(ValidationError):
+    load_eval_set_from_file(str(bad_file), "s1")
