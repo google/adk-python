@@ -990,7 +990,9 @@ class CompletionsHTTPClient:
       # Handled in the loop to return immediately
       pass
     elif part.text:
-      if part.text.startswith(_REFUSAL_PREFIX):
+      if content.role not in ('model', 'assistant'):
+        content_parts.append({'type': 'text', 'text': part.text})
+      elif part.text.startswith(_REFUSAL_PREFIX):
         refusals.append(part.text.removeprefix(_REFUSAL_PREFIX))
       else:
         before, sep, after = part.text.partition('\n' + _REFUSAL_PREFIX)
