@@ -156,6 +156,7 @@ This directory contains specific developer guides for the ADK Python implementat
 * [AgentTool](tools/agent_tool/index.md) - Calling another agent as a tool in a separate session, and how that compares with a single-turn sub-agent.
 * [McpToolset](tools/mcp_tool/mcp_toolset/index.md) - Connecting an agent to a Model Context Protocol server and using the tools it publishes.
 * [SkillToolset](tools/skill_toolset/index.md) - Giving an agent skills that it loads only when a request calls for them.
+* [SubagentToolset and SubagentTaskSpec](tools/subagent_toolset/index.md) - Letting a coordinator agent fan out ad-hoc subagent tasks in parallel with bounded concurrency, timeouts, tool profiles, and recursion guards.
 * [ModelConsultTool and ModelConsultContextConfig](tools/model_consult/model_consult_tool/index.md) - Escalating hard decisions mid-generation to a stronger advisor model, with per-turn and session budgets.
 * [Node as tool](tools/node_tool/index.md) - Exposing workflows and deterministic nodes as agent tools with isolated runtime branching and resume support.
 * [to_mcp_server](tools/mcp_tool/agent_to_mcp/index.md) - Expose an ADK agent as an MCP server so any MCP host can drive it as a single tool (the MCP counterpart of to_a2a).
