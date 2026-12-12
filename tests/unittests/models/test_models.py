@@ -32,6 +32,10 @@ import pytest
         'gemini-1.5-pro-001',
         'gemini-1.5-pro-002',
         'gemini-2.5-flash',
+        'models/gemini-2.5-flash',
+        'models/gemini-4-live',
+        'gemma-4-31b-it',
+        'models/gemma-4-31b-it',
         'projects/123456/locations/us-central1/endpoints/123456',  # finetuned vertex gemini endpoint
         'projects/123456/locations/us-central1/publishers/google/models/gemini-2.5-flash',  # vertex gemini long name
     ],
@@ -39,6 +43,18 @@ import pytest
 def test_match_gemini_family(model_name):
   """Test that Gemini models are resolved correctly."""
   assert models.LLMRegistry.resolve(model_name) is Gemini
+
+
+def test_new_llm_with_models_prefix():
+  """Test that models/-prefixed Gemini IDs instantiate Gemini with the name."""
+  llm = models.LLMRegistry.new_llm('models/gemini-2.5-flash')
+  assert isinstance(llm, Gemini)
+  assert llm.model == 'models/gemini-2.5-flash'
+
+
+def test_gemini_supported_models_matches_lazy_patterns():
+  """Keep Gemini.supported_models() and _LAZY_PROVIDERS in sync."""
+  assert models.Gemini.supported_models() == models._LAZY_PROVIDERS['Gemini'][0]
 
 
 @pytest.mark.parametrize(
