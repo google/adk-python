@@ -600,6 +600,42 @@ def _add_mock_function_call(event: Event, state: TaskState) -> None:
   event.long_running_tool_ids = long_running_tool_ids
 
 
+def _with_accumulated_artifact_on_last_chunk(
+    a2a_response: _compat.A2AClientEvent | A2AMessage,
+) -> _compat.A2AClientEvent | A2AMessage:
+  """Use the task's accumulated artifact when append=True closes a stream."""
+  if not isinstance(a2a_response, tuple):
+    return a2a_response
+  task, update = a2a_response
+  if (
+      not isinstance(update, A2ATaskArtifactUpdateEvent)
+      or not update.append
+      or not update.last_chunk
+      or task is None
+      or not getattr(task, "artifacts", None)
+  ):
+    return a2a_response
+
+  artifact_id = getattr(update.artifact, "artifact_id", None)
+  accumulated = next(
+      (a for a in task.artifacts if a.artifact_id == artifact_id),
+      None,
+  )
+  if accumulated is None or not accumulated.parts:
+    return a2a_response
+
+  if _compat.IS_A2A_V1:
+    full_update = A2ATaskArtifactUpdateEvent()
+    full_update.CopyFrom(update)
+    full_update.append = False
+    full_update.artifact.CopyFrom(accumulated)
+  else:
+    full_update = update.model_copy(
+        update={"append": False, "artifact": accumulated}
+    )
+  return (task, full_update)
+
+
 def _find_finish_task_args_from_history(
     session: Session,
     isolation_scope: str | None = None,
@@ -2171,6 +2207,10 @@ class RemoteA2aAgent(BaseAgent):
         ) as agen:
           async for raw_a2a_response in agen:
             a2a_response = normalize_stream_item(raw_a2a_response)
+            if self._config.emit_accumulated_artifact_on_last_chunk:
+              a2a_response = _with_accumulated_artifact_on_last_chunk(
+                  a2a_response
+              )
             logger.debug(build_a2a_response_log(a2a_response))
 
             task = None
