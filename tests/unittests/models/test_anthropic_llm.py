@@ -6529,3 +6529,74 @@ async def test_transient_assistant_tail_still_appends_user_turn_and_fixed_sig_su
     with mock.patch.object(llm, "_anthropic_client", mock_client):
       _ = [r async for r in llm.generate_content_async(plain, stream=stream)]
     assert mock_client.messages.create.called
+
+
+
+@pytest.mark.asyncio
+async def test_anthropic_llm_forwards_http_options_headers_and_timeout(
+    generate_content_response,
+):
+  """AnthropicLlm forwards http_options headers and timeout (ms -> s)."""
+  mock_client = mock.MagicMock()
+  mock_client.messages.create = mock.AsyncMock(
+      return_value=generate_content_response
+  )
+  llm = AnthropicLlm(model="claude-sonnet-4-20250514")
+
+  llm_request = LlmRequest(
+      model="claude-sonnet-4-20250514",
+      contents=[
+          types.Content(
+              role="user", parts=[types.Part.from_text(text="Hello")]
+          )
+      ],
+      config=types.GenerateContentConfig(
+          http_options=types.HttpOptions(
+              headers={"x-request-id": "abc123"},
+              timeout=500,
+          )
+      ),
+  )
+
+  with mock.patch.object(llm, "_get_anthropic_client", return_value=mock_client):
+    async for _ in llm.generate_content_async(llm_request):
+      pass
+
+  _, kwargs = mock_client.messages.create.call_args
+  assert kwargs["extra_headers"] == {"x-request-id": "abc123"}
+  assert kwargs["timeout"] == 0.5
+
+
+@pytest.mark.asyncio
+async def test_claude_forwards_http_options_headers_and_timeout(
+    generate_content_response,
+):
+  """Claude (Vertex) forwards http_options headers and timeout (ms -> s)."""
+  mock_client = mock.MagicMock()
+  mock_client.messages.create = mock.AsyncMock(
+      return_value=generate_content_response
+  )
+  llm = Claude(model="claude-sonnet-4@20250514")
+
+  llm_request = LlmRequest(
+      model="claude-sonnet-4@20250514",
+      contents=[
+          types.Content(
+              role="user", parts=[types.Part.from_text(text="Hello")]
+          )
+      ],
+      config=types.GenerateContentConfig(
+          http_options=types.HttpOptions(
+              headers={"x-request-id": "vertex-456"},
+              timeout=1500,
+          )
+      ),
+  )
+
+  with mock.patch.object(llm, "_get_anthropic_client", return_value=mock_client):
+    async for _ in llm.generate_content_async(llm_request):
+      pass
+
+  _, kwargs = mock_client.messages.create.call_args
+  assert kwargs["extra_headers"] == {"x-request-id": "vertex-456"}
+  assert kwargs["timeout"] == 1.5
