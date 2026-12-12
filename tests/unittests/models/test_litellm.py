@@ -13094,6 +13094,47 @@ async def test_generate_content_async_passes_http_options_extra_body(
   assert kwargs["extra_body"]["priority"] == "high"
 
 
+@pytest.mark.asyncio
+async def test_generate_content_async_merges_http_options_extra_body_with_constructor(
+    mock_acompletion, mock_client
+):
+  """http_options.extra_body is merged into the constructor's extra_body."""
+  constructor_extra_body = {"metadata": {"team": "a"}, "priority": "low"}
+  lite_llm_instance = LiteLlm(
+      model="test_model",
+      llm_client=mock_client,
+      extra_body=constructor_extra_body,
+  )
+  llm_request = LlmRequest(
+      contents=[
+          types.Content(
+              role="user", parts=[types.Part.from_text(text="Test prompt")]
+          )
+      ],
+      config=types.GenerateContentConfig(
+          http_options=types.HttpOptions(
+              extra_body={"priority": "high", "custom_field": "custom_value"}
+          )
+      ),
+  )
+
+  async for _ in lite_llm_instance.generate_content_async(llm_request):
+    pass
+
+  mock_acompletion.assert_called_once()
+  _, kwargs = mock_acompletion.call_args
+  assert kwargs["extra_body"] == {
+      "metadata": {"team": "a"},
+      "priority": "high",
+      "custom_field": "custom_value",
+  }
+  # The constructor's dict is not mutated across requests.
+  assert constructor_extra_body == {
+      "metadata": {"team": "a"},
+      "priority": "low",
+  }
+
+
 def _split_into_chunks(text, sizes):
   pieces = []
   pos = 0
