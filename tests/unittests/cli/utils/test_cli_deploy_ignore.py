@@ -213,6 +213,7 @@ def test_to_agent_engine_respects_multiple_ignore_files(
       region="us-central1",
       adk_version="1.0.0",
   )
+  mock_client.runtimes.create.assert_called_once()
 
   # Find the temp folder created by to_agent_engine
   temp_folders = [

@@ -18,7 +18,6 @@ from __future__ import annotations
 
 import abc
 from typing import NamedTuple
-from typing import Optional
 
 from ..auth_credential import AuthCredential
 from ..auth_schemes import AuthScheme
@@ -44,7 +43,7 @@ class BaseCredentialExchanger(abc.ABC):
   async def exchange(
       self,
       auth_credential: AuthCredential,
-      auth_scheme: Optional[AuthScheme] = None,
+      auth_scheme: AuthScheme | None = None,
   ) -> ExchangeResult:
     """Exchange credential if needed.
 

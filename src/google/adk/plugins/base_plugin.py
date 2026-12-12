@@ -16,7 +16,6 @@ from __future__ import annotations
 
 from abc import ABC
 from typing import Any
-from typing import Optional
 from typing import TYPE_CHECKING
 from typing import TypeVar
 
@@ -116,7 +115,7 @@ class BasePlugin(ABC):
       *,
       invocation_context: InvocationContext,
       user_message: types.Content,
-  ) -> Optional[types.Content]:
+  ) -> types.Content | None:
     """Callback executed when a user message is received before an invocation starts.
 
     This callback helps logging and modifying the user message before the
@@ -135,7 +134,7 @@ class BasePlugin(ABC):
 
   async def before_run_callback(
       self, *, invocation_context: InvocationContext
-  ) -> Optional[types.Content]:
+  ) -> types.Content | None:
     """Callback executed before the ADK runner runs.
 
     This is the first callback to be called in the lifecycle, ideal for global
@@ -154,7 +153,7 @@ class BasePlugin(ABC):
 
   async def on_event_callback(
       self, *, invocation_context: InvocationContext, event: Event
-  ) -> Optional[Event]:
+  ) -> Event | None:
     """Callback executed when the runner produces an event.
 
     This is the ideal place to modify the event before it is persisted to the
@@ -197,7 +196,7 @@ class BasePlugin(ABC):
 
   async def before_agent_callback(
       self, *, agent: BaseAgent, callback_context: CallbackContext
-  ) -> Optional[types.Content]:
+  ) -> types.Content | None:
     """Callback executed before an agent's primary logic is invoked.
 
     This callback can be used for logging, setup, or to short-circuit the
@@ -216,7 +215,7 @@ class BasePlugin(ABC):
 
   async def after_agent_callback(
       self, *, agent: BaseAgent, callback_context: CallbackContext
-  ) -> Optional[types.Content]:
+  ) -> types.Content | None:
     """Callback executed after an agent's primary logic has completed.
 
     Args:
@@ -232,7 +231,7 @@ class BasePlugin(ABC):
 
   async def before_model_callback(
       self, *, callback_context: CallbackContext, llm_request: LlmRequest
-  ) -> Optional[LlmResponse]:
+  ) -> LlmResponse | None:
     """Callback executed before a request is sent to the model.
 
     This provides an opportunity to inspect, log, or modify the `LlmRequest`
@@ -252,7 +251,7 @@ class BasePlugin(ABC):
 
   async def after_model_callback(
       self, *, callback_context: CallbackContext, llm_response: LlmResponse
-  ) -> Optional[LlmResponse]:
+  ) -> LlmResponse | None:
     """Callback executed after a response is received from the model.
 
     This is the ideal place to log model responses, collect metrics on token
@@ -275,7 +274,7 @@ class BasePlugin(ABC):
       callback_context: CallbackContext,
       llm_request: LlmRequest,
       error: Exception,
-  ) -> Optional[LlmResponse]:
+  ) -> LlmResponse | None:
     """Callback executed when a model call encounters an error.
 
     This callback provides an opportunity to handle model errors gracefully,
@@ -309,7 +308,7 @@ class BasePlugin(ABC):
       tool: BaseTool,
       tool_args: dict[str, Any],
       tool_context: ToolContext,
-  ) -> Optional[dict[str, Any]]:
+  ) -> dict[str, Any] | None:
     """Callback executed before a tool is called.
 
     This callback is useful for logging tool usage, input validation, or
@@ -334,7 +333,7 @@ class BasePlugin(ABC):
       tool_args: dict[str, Any],
       tool_context: ToolContext,
       result: dict[str, Any],
-  ) -> Optional[dict[str, Any]]:
+  ) -> dict[str, Any] | None:
     """Callback executed after a tool has been called.
 
     This callback allows for inspecting, logging, or modifying the result
@@ -361,7 +360,7 @@ class BasePlugin(ABC):
       tool_args: dict[str, Any],
       tool_context: ToolContext,
       error: Exception,
-  ) -> Optional[dict[str, Any]]:
+  ) -> dict[str, Any] | None:
     """Callback executed when a tool call encounters an error.
 
     This callback provides an opportunity to handle tool errors gracefully,

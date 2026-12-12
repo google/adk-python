@@ -37,7 +37,7 @@ from ..auth.credential_service.base_credential_service import BaseCredentialServ
 from ..events._branch_path import _BranchPath
 from ..events._internal_metadata import without_internal_metadata
 from ..events._interrupts import extract_event_interrupt_ids
-from ..events._node_path_builder import _NodePathBuilder
+from ..events._node_path_builder import NodePathBuilder
 from ..events.event import Event
 from ..live import _active_background_tool
 from ..live._active_streaming_tool import ActiveStreamingTool
@@ -695,12 +695,12 @@ class InvocationContext(BaseModel):
           }
         return branch_fc_ids
 
-      self_node_path: _NodePathBuilder | None = None
+      self_node_path: NodePathBuilder | None = None
       if (
           getattr(self.agent, "mode", None) == AgentMode.SINGLE_TURN
           and self.node_path
       ):
-        self_node_path = _NodePathBuilder.from_string(self.node_path)
+        self_node_path = NodePathBuilder.from_string(self.node_path)
 
       def _is_branch_match(event: Event) -> bool:
         """Determines whether an event is part of this invocation's subtree.
@@ -788,8 +788,8 @@ class InvocationContext(BaseModel):
 
     Should meet all following conditions to pause an invocation:
       1. The current event has an interrupt function call (either in
-         `long_running_tool_ids` or a legacy HITL `adk_request_input` /
-         `adk_request_credential` call).
+         `long_running_tool_ids` or an `adk_request_input` /
+         `adk_request_credential` / `adk_request_confirmation` call).
 
     Args:
       event: The current event.

@@ -105,7 +105,7 @@ class DynamicPickleType(TypeDecorator[object]):  # type: ignore[misc]
   cache_ok = True
 
   def load_dialect_impl(self, dialect: Dialect) -> TypeEngine[Any]:
-    if dialect.name == "mysql":
+    if dialect.name in ("mysql", "mariadb"):
       return dialect.type_descriptor(mysql.LONGBLOB())
     if dialect.name == "spanner+spanner":
       from google.cloud.sqlalchemy_spanner.sqlalchemy_spanner import SpannerPickleType
@@ -118,7 +118,7 @@ class DynamicPickleType(TypeDecorator[object]):  # type: ignore[misc]
   ) -> object | None:
     """Ensures the pickled value is a bytes object before passing it to the database dialect."""
     if value is not None:
-      if dialect.name in ("spanner+spanner", "mysql"):
+      if dialect.name in ("spanner+spanner", "mysql", "mariadb"):
         return pickle.dumps(value)
     return value
 
@@ -127,7 +127,7 @@ class DynamicPickleType(TypeDecorator[object]):  # type: ignore[misc]
   ) -> object | None:
     """Ensures the raw bytes from the database are unpickled back into a Python object."""
     if value is not None:
-      if dialect.name in ("spanner+spanner", "mysql"):
+      if dialect.name in ("spanner+spanner", "mysql", "mariadb"):
         decoded: object = _restricted_pickle.loads(
             cast("bytes | bytearray", value)
         )
