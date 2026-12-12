@@ -3188,3 +3188,69 @@ def test_version_leaves_out_unstored_events():
 
   session.events.insert(0, _event('direct'))
   assert _session_write_buffer._version_of(session) != version
+
+
+@pytest.mark.asyncio
+async def test_append_event_ignores_equal_retry_in_live_session():
+  delegate = InMemorySessionService()
+  service = BufferedSessionService(delegate)
+  try:
+    session = await service.create_session(
+        app_name='app', user_id='u1', session_id='s1'
+    )
+    first = Event(
+        id='e1',
+        author='user',
+        timestamp=1.0,
+        actions=EventActions(state_delta={'status': 'pending'}),
+    )
+    second = Event(
+        id='e2',
+        author='user',
+        timestamp=2.0,
+        actions=EventActions(state_delta={'status': 'complete'}),
+    )
+    await service.append_event(session, first)
+    await service.append_event(session, second)
+    await service.append_event(session, first.model_copy(deep=True))
+    await service.flush()
+
+    assert [e.id for e in session.events] == ['e1', 'e2']
+    assert session.state['status'] == 'complete'
+    assert session.last_update_time == 2.0
+  finally:
+    await service.aclose()
+
+
+@pytest.mark.asyncio
+async def test_append_event_ignores_equal_retry_with_temp_state():
+  delegate = InMemorySessionService()
+  service = BufferedSessionService(delegate)
+  try:
+    session = await service.create_session(
+        app_name='app', user_id='u1', session_id='s1'
+    )
+    first = Event(
+        id='e1',
+        author='user',
+        timestamp=1.0,
+        actions=EventActions(
+            state_delta={'status': 'pending', 'temp:scratch': 'x'}
+        ),
+    )
+    retry = first.model_copy(deep=True)
+    second = Event(
+        id='e2',
+        author='user',
+        timestamp=2.0,
+        actions=EventActions(state_delta={'status': 'complete'}),
+    )
+    await service.append_event(session, first)
+    await service.append_event(session, second)
+    await service.append_event(session, retry)
+    await service.flush()
+
+    assert [e.id for e in session.events] == ['e1', 'e2']
+    assert session.state['status'] == 'complete'
+  finally:
+    await service.aclose()
