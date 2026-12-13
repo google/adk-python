@@ -606,14 +606,14 @@ def test_cached_client_closes_on_its_own_loop_and_later_del_is_noop(attribute):
   class _FakeAsyncClient:
 
     def __init__(self, owning_loop):
-      self._owning_loop = owning_loop
+      self.owning_loop = owning_loop
       self.closed = False
 
     async def aclose(self):
       if self.closed:
         return
       await asyncio.sleep(0)
-      if asyncio.get_running_loop() is not self._owning_loop:
+      if asyncio.get_running_loop() is not self.owning_loop:
         raise RuntimeError("Event loop is closed")
       self.closed = True
       closed_on.append(asyncio.get_running_loop())
@@ -638,12 +638,9 @@ def test_cached_client_closes_on_its_own_loop_and_later_del_is_noop(attribute):
     return _FakeClient(loop)
 
   retained = []
-  finished_loops = []
-  seen_client_ids = set()
 
   async def read_twice_and_collect_previous():
     loop = asyncio.get_running_loop()
-    finished_loops.append(loop)
     loop.set_exception_handler(
         lambda _loop, context: loop_errors.append(context)
     )
@@ -656,14 +653,13 @@ def test_cached_client_closes_on_its_own_loop_and_later_del_is_noop(attribute):
     first = getattr(model, attribute)
     second = getattr(model, attribute)
     assert first is second
+    assert first.aio.owning_loop is loop
     assert not first.aio.closed
-    seen_client_ids.add(id(first))
     retained.append(first)
 
   with mock.patch("google.genai.Client", side_effect=build_client):
-    for loop_count in (1, 2, 3):
+    for _ in range(3):
       asyncio.run(read_twice_and_collect_previous())
-      assert len(seen_client_ids) == loop_count
       assert closed_on == opened_on
       assert retained[0].aio.closed
 
