@@ -20,6 +20,7 @@ from contextlib import asynccontextmanager
 import copy
 import json
 import logging
+import math
 import os
 import sqlite3
 from typing import Any
@@ -514,7 +515,6 @@ class SqliteSessionService(BaseSessionService):
           _without_temp_delta_state(event).model_dump_json(exclude_none=True),
       ))
 
-    last_timestamp = stored[-1].timestamp
     async with self._get_db_connection() as db:
       try:
         # Holds the write lock from the stale check through the commit.
@@ -535,6 +535,14 @@ class SqliteSessionService(BaseSessionService):
                 " Please check if it is a stale session."
             )
 
+        # Event creation times may repeat or arrive out of order. Keep the
+        # persistence timestamp strictly increasing for stale-session checks,
+        # without rewriting any event's original timestamp.
+        update_time = max(
+            max(event.timestamp for event in stored),
+            math.nextafter(storage_update_time, math.inf),
+        )
+
         if app_state_delta:
           await self._upsert_app_state(
               db, session.app_name, app_state_delta, app_update_time
@@ -554,14 +562,14 @@ class SqliteSessionService(BaseSessionService):
               session.user_id,
               session.id,
               session_state_delta,
-              last_timestamp,
+              update_time,
           )
         else:
           await db.execute(
               "UPDATE sessions SET update_time=? WHERE app_name=? AND"
               " user_id=? AND id=?",
               (
-                  last_timestamp,
+                  update_time,
                   session.app_name,
                   session.user_id,
                   session.id,
@@ -579,7 +587,7 @@ class SqliteSessionService(BaseSessionService):
         await db.rollback()
         raise
 
-    session.last_update_time = last_timestamp
+    session.last_update_time = update_time
     processed: list[Event] = []
     for event in events:
       if not event.partial:
