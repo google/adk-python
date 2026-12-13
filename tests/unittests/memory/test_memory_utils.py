@@ -77,6 +77,12 @@ def test_is_mark(char, expected):
         # extra_chars preserves SQLite-specific characters like '%'
         ('50% off', '', ['50', 'off']),
         ('50% off', '%', ['50%', 'off']),
+        # Zero-width joiners inside a word keep it whole
+        ('র\u200d্যাব এসেছে', '', ['র\u200d্যাব', 'এসেছে']),
+        ('کتاب\u200cها', '', ['کتاب\u200cها']),
+        # Joiners at the start or end of a word, or alone, are dropped
+        ('\u200cরাজ\u200d', '', ['রাজ']),
+        ('👨\u200d👩\u200d👧', '', []),
     ],
 )
 def test_extract_word_tokens(text, extra_chars, expected):
@@ -123,6 +129,12 @@ def test_extract_word_tokens(text, extra_chars, expected):
         ('\u0301abc', ['abc']),
         ('\ufe0f\u0301Python', ['Python']),
         ('\u0e49ข้าว', ['ข้าว']),
+        # Zero-width joiners stay attached and do not start a run
+        ('র\u200d্যাব', ['র\u200d্যাব']),
+        ('क्\u200cषPython', ['क्\u200cष', 'Python']),
+        # Joiners at a run boundary are dropped, not kept as their own run
+        ('Python\u200dक्ष', ['Python', 'क्ष']),
+        ('\u200d\u200c', []),
     ],
 )
 def test_split_script_runs(word, expected):
