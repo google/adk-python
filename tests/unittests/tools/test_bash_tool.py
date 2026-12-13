@@ -14,11 +14,14 @@
 
 import asyncio
 import logging
+import pathlib
 import signal
 import sys
 from unittest import mock
 
+import pydantic
 import pytest
+import yaml
 
 if sys.platform == "win32":
   pytest.skip(
@@ -27,8 +30,11 @@ if sys.platform == "win32":
 
 import resource
 
+from google.adk.agents import config_agent_utils
 from google.adk.tools import bash_tool
 from google.adk.tools import tool_context
+from google.adk.tools.tool_configs import ToolArgsConfig
+from google.adk.tools.tool_configs import ToolConfig
 from google.adk.tools.tool_confirmation import ToolConfirmation
 
 
@@ -397,3 +403,115 @@ class TestExecuteBashTool:
 
     assert result["returncode"] != 0
     assert (workspace / "out.bin").stat().st_size == 0
+
+
+class TestExecuteBashToolFromConfig:
+
+  def test_from_config_preserves_policy(self, workspace):
+    config = ToolArgsConfig(
+        workspace=str(workspace),
+        policy={
+            "allowed_command_prefixes": ["ls", "cat"],
+            "blocked_operators": ["|", ";"],
+            "timeout_seconds": 10,
+            "max_memory_bytes": 1024,
+            "max_file_size_bytes": 2048,
+            "max_child_processes": 4,
+        },
+    )
+    tool = bash_tool.ExecuteBashTool.from_config(config, "")
+    assert tool._workspace == workspace
+    assert tool._policy == bash_tool.BashToolPolicy(
+        allowed_command_prefixes=("ls", "cat"),
+        blocked_operators=("|", ";"),
+        timeout_seconds=10,
+        max_memory_bytes=1024,
+        max_file_size_bytes=2048,
+        max_child_processes=4,
+    )
+    assert isinstance(tool._policy.allowed_command_prefixes, tuple)
+    assert isinstance(tool._policy.blocked_operators, tuple)
+
+  @pytest.mark.asyncio
+  async def test_from_config_enforces_restricted_policy(
+      self, workspace, tool_context_no_confirmation
+  ):
+    yaml_content = """\
+name: google.adk.tools.bash_tool.ExecuteBashTool
+args:
+  policy:
+    allowed_command_prefixes:
+      - ls
+      - cat
+    blocked_operators:
+      - "|"
+"""
+    tool_config = ToolConfig.model_validate(yaml.safe_load(yaml_content))
+    tool = bash_tool.ExecuteBashTool.from_config(tool_config.args, "")
+
+    blocked = await tool.run_async(
+        args={"command": "rm -rf ."},
+        tool_context=tool_context_no_confirmation,
+    )
+    assert "Permitted prefixes are: ls, cat" in blocked["error"]
+    op_blocked = await tool.run_async(
+        args={"command": "ls | grep pdf"},
+        tool_context=tool_context_no_confirmation,
+    )
+    assert op_blocked == {"error": "Command contains blocked operator: |"}
+
+  def test_from_config_resolves_relative_workspace(self, tmp_path):
+    subdir = tmp_path / "work"
+    subdir.mkdir()
+    config = ToolArgsConfig(workspace="./work")
+    tool = bash_tool.ExecuteBashTool.from_config(
+        config, str(tmp_path / "agent.yaml")
+    )
+    assert tool._workspace == subdir
+
+  def test_from_config_accepts_policy_dataclass_instance(self):
+    policy = bash_tool.BashToolPolicy(allowed_command_prefixes=("echo",))
+    config = ToolArgsConfig(policy=policy)
+    tool = bash_tool.ExecuteBashTool.from_config(config, "")
+    assert tool._policy == policy
+
+  def test_from_config_defaults_when_args_empty(self):
+    tool = bash_tool.ExecuteBashTool.from_config(ToolArgsConfig(), "")
+    assert tool._policy == bash_tool.BashToolPolicy()
+    assert tool._policy.allowed_command_prefixes == ("*",)
+
+  @pytest.mark.parametrize(
+      "args_kwargs",
+      [
+          {"policy": {"allowed_prefixes": ["ls"]}},
+          {"policy": {"allowed_command_prefixes": "ls "}},
+          {"policy": {"blocked_operators": "|"}},
+          {"policy": "ls"},
+          {"unknown_arg": True},
+      ],
+  )
+  def test_from_config_rejects_invalid_config(self, args_kwargs):
+    config = ToolArgsConfig(**args_kwargs)
+    with pytest.raises(pydantic.ValidationError):
+      bash_tool.ExecuteBashTool.from_config(config, "")
+
+  def test_agent_yaml_end_to_end_preserves_policy(self, tmp_path):
+    agent_yaml = tmp_path / "root_agent.yaml"
+    agent_yaml.write_text(
+        "name: test_agent\n"
+        "model: gemini-2.5-flash\n"
+        "instruction: Run allowed bash commands.\n"
+        "tools:\n"
+        "  - name: google.adk.tools.bash_tool.ExecuteBashTool\n"
+        "    args:\n"
+        "      workspace: .\n"
+        "      policy:\n"
+        "        allowed_command_prefixes:\n"
+        "          - ls\n"
+    )
+    agent = config_agent_utils.from_config(str(agent_yaml))
+    assert len(agent.tools) == 1
+    tool = agent.tools[0]
+    assert isinstance(tool, bash_tool.ExecuteBashTool)
+    assert tool._workspace == tmp_path
+    assert tool._policy.allowed_command_prefixes == ("ls",)

@@ -30,8 +30,12 @@ from typing import cast
 from typing import Protocol
 
 from google.genai import types
+from pydantic import field_validator
+from typing_extensions import override
 
 from .base_tool import BaseTool
+from .tool_configs import BaseToolConfig
+from .tool_configs import ToolArgsConfig
 from .tool_context import ToolContext
 
 logger = logging.getLogger("google_adk." + __name__)
@@ -95,6 +99,40 @@ class BashToolPolicy:
             prefix,
             e,
         )
+
+
+class _BashToolPolicyConfig(BaseToolConfig):
+  """Config schema for deserializing BashToolPolicy."""
+
+  allowed_command_prefixes: tuple[str, ...] = ("*",)
+  blocked_operators: tuple[str, ...] = ()
+  timeout_seconds: int | None = 30
+  max_memory_bytes: int | None = None
+  max_file_size_bytes: int | None = None
+  max_child_processes: int | None = None
+
+  @field_validator(
+      "allowed_command_prefixes", "blocked_operators", mode="before"
+  )
+  @classmethod
+  def _reject_string_sequence(cls, value: object) -> object:
+    if isinstance(value, (str, bytes)):
+      raise ValueError("Expected a sequence of strings, not a single string.")
+    return value
+
+
+class _ExecuteBashToolConfig(BaseToolConfig):
+  """Config schema for deserializing ExecuteBashTool."""
+
+  workspace: pathlib.Path | None = None
+  policy: _BashToolPolicyConfig | None = None
+
+  @field_validator("policy", mode="before")
+  @classmethod
+  def _coerce_policy_dataclass(cls, value: object) -> object:
+    if isinstance(value, BashToolPolicy):
+      return dataclasses.asdict(value)
+    return value
 
 
 def _validate_command(command: str, policy: BashToolPolicy) -> str | None:
@@ -320,6 +358,28 @@ class ExecuteBashTool(BaseTool):
           "stdout": stdout_res,
           "stderr": stderr_res,
       }
+
+  @override
+  @classmethod
+  def from_config(
+      cls, config: ToolArgsConfig, config_abs_path: str
+  ) -> ExecuteBashTool:
+    tool_config = _ExecuteBashToolConfig.model_validate(config.model_dump())
+
+    workspace = tool_config.workspace
+    if (
+        workspace is not None
+        and not workspace.is_absolute()
+        and config_abs_path
+    ):
+      workspace = pathlib.Path(config_abs_path).parent / workspace
+
+    policy = (
+        BashToolPolicy(**tool_config.policy.model_dump())
+        if tool_config.policy is not None
+        else None
+    )
+    return cls(workspace=workspace, policy=policy)
 
   def _detect_error_in_response(self, response: Any) -> str | None:
     """Telemetry hook: returns an error type if the response indicates an error."""
