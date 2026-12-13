@@ -8,6 +8,7 @@ This directory contains specific developer guides for the ADK Python implementat
 * [A2aAgentExecutor](a2a/executor/a2a_agent_executor/index.md) - Serving an ADK agent behind an A2A server, translating incoming requests into runs and ADK events into task updates.
 * [A2aRemoteAgentConfig](a2a/agent/config/index.md) - Controlling the outbound call a RemoteA2aAgent makes to another agent.
 * [AgentCardBuilder](a2a/utils/agent_card_builder/index.md) - Deriving the agent card a client reads before sending work, from an agent or workflow you already have.
+* [FileUriPolicy](a2a/converters/file_uri_policy/index.md) - Controlling which A2A file URIs may reach the model on servers and remote agents.
 * [to_a2a](a2a/utils/agent_to_a2a/index.md) - Putting an ADK agent on the network as a Starlette application that speaks the Agent2Agent protocol.
 
 ### Agents
@@ -90,12 +91,13 @@ This directory contains specific developer guides for the ADK Python implementat
 
 ### Labs
 * [AntigravityAgent](labs/antigravity/index.md) - Runs a Google Antigravity SDK agent as an ADK agent node.
-* [ClassifierNode](labs/classifiers/classifier_node/index.md) - Routing a workflow on a classifier's answer to one `Choice` or `Binary` question.
+* [ClassifierNode](labs/classifiers/classifier_node/index.md) - Routing a workflow on one classifier question, or asking several questions in one call.
 * [GeminiDecisionsClassifier](labs/classifiers/gemini_decisions_classifier/index.md) - Answering `Choice`, `Binary`, and `Score` questions with the Gemini Decisions API, in one request and with no output tokens.
 * [LlmClassifier](labs/classifiers/llm_classifier/index.md) - Answering `Choice`, `Binary`, and `Score` questions with any model, in one structured-output call.
 
 ### Live
 * [Live tools](live/tools/index.md) - Asynchronous background execution and response scheduling for Gemini Live agents.
+* [Live context updates](live/context_updates/index.md) - Updating the system instruction and tools of an open live connection when session state changes or a model turn ends.
 * [CascadeLive](live/cascade_live/index.md) - A live-composing model wrapping a text reasoner in speech-to-text and text-to-speech transforms.
 * [GeminiSTT](live/gemini_stt/index.md) - Recognizing a CascadeLive agent's user speech with Gemini streaming transcription, and when the user's turn ends.
 * [GeminiTTS](live/gemini_tts/index.md) - Speaking a CascadeLive agent's replies with Gemini text-to-speech, sentence by sentence and without gaps.

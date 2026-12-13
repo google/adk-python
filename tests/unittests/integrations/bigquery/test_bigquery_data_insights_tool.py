@@ -95,7 +95,7 @@ def test_ask_data_insights_pipeline_from_file(mock_get_session, case_file_path):
       },
       headers={
           "Content-Type": "application/json",
-          "X-Goog-API-Client": "GOOGLE_ADK",
+          "x-goog-api-client": "GOOGLE_ADK gda-tool/ask_data_insights",
       },
       stream=True,
   )
@@ -150,7 +150,7 @@ def test_ask_data_insights_success(mock_get_session, mock_get_stream):
       },
       {
           "Content-Type": "application/json",
-          "X-Goog-API-Client": "GOOGLE_ADK",
+          "x-goog-api-client": "GOOGLE_ADK gda-tool/ask_data_insights",
       },
       100,
   )
@@ -254,7 +254,10 @@ def test_ask_data_insights_with_search_scope_include_project_ids(gda_api):
           },
           "clientIdEnum": "GOOGLE_ADK",
       },
-      {"Content-Type": "application/json", "X-Goog-API-Client": "GOOGLE_ADK"},
+      {
+          "Content-Type": "application/json",
+          "x-goog-api-client": "GOOGLE_ADK gda-tool/ask_data_insights",
+      },
       BigQueryToolConfig().max_query_result_rows,
   )
 

@@ -18,9 +18,6 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
-from ...platform import _random as platform_random
-from .._errors import WorkflowConfigurationError
-from .._errors import WorkflowInvariantError
 from .._node_state import NodeState
 from .._retry_config import RetryConfig
 
@@ -33,38 +30,10 @@ def _should_retry_node(
     retry_config: RetryConfig | None,
     node_state: NodeState,
 ) -> bool:
-  """Checks if a failed node should be retried.
-
-  ``WorkflowConfigurationError`` and ``WorkflowInvariantError`` are never
-  retried regardless of ``retry_config``.
-  """
-  # Deterministic errors: retrying cannot fix them.
-  if not retry_config or isinstance(
-      exception, (WorkflowConfigurationError, WorkflowInvariantError)
-  ):
+  """Temporary wrapper for downstream callers; use RetryConfig.should_retry."""
+  if not retry_config:
     return False
-
-  attempt_count = node_state.attempt_count
-  max_attempts = (
-      retry_config.max_attempts if retry_config.max_attempts is not None else 5
-  )
-
-  # attempt_count starts at 1 for the original request.
-  # So if attempt_count >= max_attempts, we have reached the limit.
-  if attempt_count >= max_attempts:
-    return False
-
-  if retry_config.exceptions is not None:
-    # Match against every class the exception inherits from, so a configured
-    # exception also covers its subclasses. object is excluded so that naming
-    # it does not silently mean "retry everything".
-    ex_names = {
-        cls.__name__ for cls in type(exception).__mro__ if cls is not object
-    }
-    if ex_names.isdisjoint(retry_config.exceptions):
-      return False
-
-  return True
+  return retry_config.should_retry(exception, node_state.attempt_count)
 
 
 def _delegates_item_retry(node: BaseNode) -> bool:
@@ -162,42 +131,8 @@ def _get_retry_delay(
     retry_config: RetryConfig | None,
     node_state: NodeState,
 ) -> float:
-  """Calculates the delay before retrying a node."""
+  """Temporary wrapper for downstream callers; use RetryConfig.get_retry_delay."""
   # Default delay is 1.0 second.
   if not retry_config:
     return 1.0
-
-  initial_delay = (
-      retry_config.initial_delay
-      if retry_config.initial_delay is not None
-      else 1.0
-  )
-  max_delay = (
-      retry_config.max_delay if retry_config.max_delay is not None else 60.0
-  )
-  backoff_factor = (
-      retry_config.backoff_factor
-      if retry_config.backoff_factor is not None
-      else 2.0
-  )
-  jitter = retry_config.jitter if retry_config.jitter is not None else 1.0
-
-  attempt_count = node_state.attempt_count or 1
-  # attempt_count is the attempt number that just failed (1-based).
-  # For the first failure (attempt 1), the exponent should be 0.
-  attempt_for_calc = max(0, attempt_count - 1)
-
-  delay = initial_delay * (backoff_factor**attempt_for_calc)
-
-  if jitter > 0.0:
-    # Cap the delay before jittering, so that even the widest positive offset
-    # lands on max_delay. Capping the jittered result instead would hold the
-    # bound but collapse every overshooting draw onto exactly max_delay,
-    # firing the retries jitter exists to spread out at the same instant.
-    delay = min(delay, max_delay / (1.0 + jitter))
-    random_offset = platform_random.get_random().uniform(
-        -jitter * delay, jitter * delay
-    )
-    delay = max(0.0, delay + random_offset)
-
-  return min(delay, max_delay)
+  return retry_config.get_retry_delay(node_state.attempt_count)

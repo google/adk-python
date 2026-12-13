@@ -241,7 +241,7 @@ def _get_urn_enriched_resource(resource: Resource) -> Resource:
 
   project_id = _str_attr(attributes, CLOUD_ACCOUNT_ID)
   # One lookup covers both project segments, which are the same number twice.
-  if not (number := _fetch_project(project_id).number):
+  if not (number := fetch_project(project_id).number):
     logger.warning(
         "The number of project %r is unknown, so no agent URN is set.",
         project_id,
@@ -430,7 +430,7 @@ def _str_attr(attributes: Mapping[str, AttributeValue], key: str) -> str:
   return value if isinstance(value, str) else ""
 
 
-class _Project(NamedTuple):
+class Project(NamedTuple):
   """The two identifiers of a project, neither `projects/`-prefixed.
 
   A field that could not be determined is empty, so callers take whichever
@@ -444,13 +444,13 @@ class _Project(NamedTuple):
 # Memoization lives in a module dict rather than a `functools.cache`
 # decorator, which would key on the credentials as well as the project and
 # would memoize failures just as readily as answers.
-_project_cache: dict[str, _Project] = {}
+_project_cache: dict[str, Project] = {}
 
 
-def _fetch_project(
+def fetch_project(
     project: str | None,
     credentials: Credentials | None = None,
-) -> _Project:
+) -> Project:
   """Returns both identifiers of a project, given either one of them.
 
   Best effort. A project ID passed in is always returned; the number only ever
@@ -475,7 +475,7 @@ def _fetch_project(
     Both identifiers, each empty if it could not be determined.
   """
   if not project:
-    return _Project(id="", number="")
+    return Project(id="", number="")
   if cached := _project_cache.get(project):
     return cached
 
@@ -484,7 +484,7 @@ def _fetch_project(
   # rather than reading digits as one: the number is what the URN is built
   # from, and an ID there is the one value worse than no URN at all. The ID
   # carries no such trap, and every caller of it falls back to the input.
-  known = _Project(id="" if project.isdecimal() else project, number="")
+  known = Project(id="" if project.isdecimal() else project, number="")
 
   try:
     # pylint: disable-next=g-import-not-at-top
@@ -493,7 +493,7 @@ def _fetch_project(
     projects_client = resourcemanager.ProjectsClient(credentials=credentials)
     fetched = projects_client.get_project(name=f"projects/{project}")
     # `name` is `projects/{number}`; strip it so both fields read the same way.
-    resolved = _Project(
+    resolved = Project(
         id=fetched.project_id, number=fetched.name.split("/", 1)[1]
     )
   except Exception:  # pylint: disable=broad-exception-caught

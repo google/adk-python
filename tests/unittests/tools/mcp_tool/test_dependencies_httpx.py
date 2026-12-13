@@ -182,9 +182,15 @@ class TestPortableTimeout:
     """
     foreign_timeout = _foreign_timeout_class()
 
-    # The defect: unrecognized, a plain `Timeout` is stored whole as each field.
+    # The defect: unrecognized, a plain `Timeout` is stored whole as each field,
+    # or, in newer releases, rejected outright.
     plain = self._timeout()
-    assert foreign_timeout(plain).connect is plain
+    try:
+      misread = foreign_timeout(plain)
+    except TypeError:
+      pass
+    else:
+      assert misread.connect is plain
 
     portable = foreign_timeout(
         httpx_dependency.PortableTimeout(self._timeout())

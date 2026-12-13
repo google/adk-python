@@ -26,7 +26,8 @@ from typing import TYPE_CHECKING
 from google.cloud.firestore_v1.base_query import FieldFilter
 from typing_extensions import override
 
-from ...events._rewind_events import _apply_rewinds
+from . import _client
+from ...events._rewind_events import get_active_events
 from ...memory import _utils
 from ...memory.base_memory_service import BaseMemoryService
 from ...memory.base_memory_service import SearchMemoryResponse
@@ -83,12 +84,10 @@ class FirestoreMemoryService(BaseMemoryService):  # type: ignore[misc]
       memories_collection: The name of the memories collection. Defaults to
         'memories'.
     """
-    if client is None:
-      from google.cloud import firestore
-
-      self.client = firestore.AsyncClient()
-    else:
-      self.client = client
+    self.client = _client.resolve_firestore_client(
+        client=client,
+        component=_client.MEMORY_SERVICE_COMPONENT,
+    )
     self.events_collection = events_collection or DEFAULT_EVENTS_COLLECTION
     self.memories_collection = (
         memories_collection or DEFAULT_MEMORIES_COLLECTION
@@ -100,7 +99,7 @@ class FirestoreMemoryService(BaseMemoryService):  # type: ignore[misc]
   @override
   async def add_session_to_memory(self, session: Session) -> None:
     """Stores live events and deletes those a rewind took back."""
-    live_events = _apply_rewinds(session.events)
+    live_events = get_active_events(session.events)
     live_ids = {event.id for event in live_events}
     await self._write_memories(
         app_name=session.app_name,

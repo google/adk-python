@@ -14,6 +14,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from typing import Any
 
 from google.genai.types import Schema
@@ -21,6 +22,28 @@ from google.genai.types import Type
 
 from ...dependencies._mcp import types as mcp_types
 from ..base_tool import BaseTool
+
+
+def _normalize_mcp_input_schema(input_schema: object) -> Any:
+  """Ensures an MCP tool input schema is a valid JSON Schema object.
+
+  Per the MCP specification, ``Tool.inputSchema`` must be a JSON Schema object
+  with ``"type": "object"``. Returns a new dict when normalizing so cached or
+  caller-owned ``FunctionDeclaration`` schemas are never mutated in place.
+  """
+  if not input_schema:
+    return {"type": "object", "properties": {}}
+  if not isinstance(input_schema, Mapping):
+    return input_schema
+  normalized = dict(input_schema)
+  if not normalized.get("type"):
+    normalized["type"] = "object"
+  if (
+      normalized.get("type") == "object"
+      and normalized.get("properties") is None
+  ):
+    normalized["properties"] = {}
+  return normalized
 
 
 def adk_to_mcp_tool_type(tool: BaseTool) -> mcp_types.Tool:
@@ -43,9 +66,9 @@ def adk_to_mcp_tool_type(tool: BaseTool) -> mcp_types.Tool:
   """
   tool_declaration = tool._get_declaration()
   if not tool_declaration:
-    input_schema = {}
+    input_schema: object = None
   elif tool_declaration.parameters_json_schema:
-    # Use JSON schema directly if available
+    # Normalize nullable fields in the supplied JSON schema.
     input_schema = _convert_nullable_schema(
         tool_declaration.parameters_json_schema
     )
@@ -53,17 +76,17 @@ def adk_to_mcp_tool_type(tool: BaseTool) -> mcp_types.Tool:
     # Convert from Schema object
     input_schema = gemini_to_json_schema(tool_declaration.parameters)
   else:
-    input_schema = {}
+    input_schema = None
   return mcp_types.Tool(
       name=tool.name,
       description=tool.description,
-      inputSchema=input_schema,
+      inputSchema=_normalize_mcp_input_schema(input_schema),
   )
 
 
 def _convert_nullable_schema(schema: Any) -> Any:
   """Converts GenAI nullable fields without rewriting default/example data."""
-  if not isinstance(schema, dict):
+  if not isinstance(schema, Mapping):
     return schema
   result = dict(schema)
   for key in (
@@ -74,7 +97,7 @@ def _convert_nullable_schema(schema: Any) -> Any:
       "dependentSchemas",
   ):
     children = result.get(key)
-    if isinstance(children, dict):
+    if isinstance(children, Mapping):
       result[key] = {
           name: _convert_nullable_schema(child)
           for name, child in children.items()
@@ -99,7 +122,7 @@ def _convert_nullable_schema(schema: Any) -> Any:
     child = result.get(key)
     if isinstance(child, list):
       result[key] = [_convert_nullable_schema(item) for item in child]
-    elif isinstance(child, dict):
+    elif isinstance(child, Mapping):
       result[key] = _convert_nullable_schema(child)
   if result.pop("nullable", False) is True:
     return {"anyOf": [result, {"type": "null"}]}

@@ -28,6 +28,7 @@ import json
 import logging
 import os
 import re
+import secrets
 import sys
 import time
 import traceback
@@ -643,6 +644,110 @@ class _DefaultAppRewriteMiddleware:
           scope["raw_path"] = scope["path"].encode("latin-1")
 
     await self._app(scope, receive, send)
+
+
+class _BearerAuthMiddleware:
+  """ASGI middleware that enforces Bearer token auth when ADK_API_TOKEN is set.
+
+  Behavior:
+    * If ADK_API_TOKEN is unset (the default), the middleware passes every
+      request through unchanged. This preserves the existing behavior for
+      deployments that already gate access at a different layer (reverse
+      proxy, sidecar, network policy, IAP, etc).
+    * If ADK_API_TOKEN is set, every request other than to the public health
+      and version endpoints must carry an ``Authorization: Bearer <token>``
+      header whose token equals ADK_API_TOKEN, otherwise the request is
+      rejected with HTTP 401 (or WebSocket close code 1008). Trigger routes
+      pass through only when a trigger verifier is configured (to allow
+      trigger-specific authentication such as Google OIDC ID tokens); when
+      no trigger verifier is configured, they require ADK_API_TOKEN.
+
+  The middleware exists because the ApiServer registers a number of routes
+  that reach in-process code execution (``/run``, ``/run_sse``, ``/run_live``)
+  and per-user session state (``/apps/.../users/.../sessions/...``) without
+  per-route authentication. When an operator binds the server to a
+  network-reachable address without an upstream auth layer, setting
+  ADK_API_TOKEN is the smallest mitigation that turns those routes into
+  authenticated endpoints without breaking any existing deployment.
+  """
+
+  _PUBLIC_PATHS = frozenset({"/health", "/version"})
+  _TRIGGER_PATH_PATTERN = re.compile(r"^(?:/apps/[^/]+)?/trigger(?:/.*)?$")
+
+  def __init__(
+      self,
+      app: Any,
+      token: Optional[str] = None,
+      *,
+      exempt_trigger_routes: bool = False,
+  ) -> None:
+    self._app = app
+    self._token = token if token else None
+    self._exempt_trigger_routes = exempt_trigger_routes
+
+  async def __call__(
+      self,
+      scope: dict[str, Any],
+      receive: Any,
+      send: Any,
+  ) -> None:
+    if self._token is None:
+      await self._app(scope, receive, send)
+      return
+
+    if scope["type"] not in ("http", "websocket"):
+      await self._app(scope, receive, send)
+      return
+
+    if scope.get("method") == "OPTIONS":
+      await self._app(scope, receive, send)
+      return
+
+    path = scope.get("path", "")
+    if path in self._PUBLIC_PATHS or (
+        self._exempt_trigger_routes and self._TRIGGER_PATH_PATTERN.match(path)
+    ):
+      await self._app(scope, receive, send)
+      return
+
+    auth_header: Optional[str] = None
+    for candidate_name, candidate_value in scope.get("headers", []):
+      if candidate_name.lower() == b"authorization":
+        auth_header = candidate_value.decode("latin-1")
+        break
+
+    if auth_header is not None:
+      scheme, sep, token = auth_header.strip().partition(" ")
+      if sep and scheme.lower() == "bearer":
+        token = token.lstrip()
+        if secrets.compare_digest(
+            token.encode("utf-8"), self._token.encode("utf-8")
+        ):
+          await self._app(scope, receive, send)
+          return
+
+    if scope["type"] == "websocket":
+      await send({
+          "type": "websocket.close",
+          "code": 1008,
+          "reason": "authentication required",
+      })
+      return
+
+    response_body = b'{"error":"authentication required"}'
+    await send({
+        "type": "http.response.start",
+        "status": 401,
+        "headers": [
+            (b"content-type", b"application/json"),
+            (b"www-authenticate", b'Bearer realm="adk"'),
+            (b"content-length", str(len(response_body)).encode()),
+        ],
+    })
+    await send({
+        "type": "http.response.body",
+        "body": response_body,
+    })
 
 
 class ApiServerSpanExporter(export_lib.SpanExporter):
@@ -1600,6 +1705,17 @@ class ApiServer:
     app.add_middleware(
         _DefaultAppRewriteMiddleware,
         default_app_name=self.default_app_name,
+    )
+
+    has_trigger_verifier = bool(
+        self.trigger_sources
+        and (self.trigger_auth_verifier or self.trigger_oidc_audience)
+    )
+
+    app.add_middleware(
+        _BearerAuthMiddleware,
+        token=os.environ.get("ADK_API_TOKEN"),
+        exempt_trigger_routes=has_trigger_verifier,
     )
 
     # Register production endpoints (23 total)

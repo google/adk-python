@@ -14,9 +14,9 @@
 
 from google.adk.tools._gemini_schema_util import _dereference_schema
 from google.adk.tools._gemini_schema_util import _resolve_json_pointer
-from google.adk.tools._gemini_schema_util import _sanitize_schema_formats_for_gemini
 from google.adk.tools._gemini_schema_util import _to_gemini_schema
 from google.adk.tools._gemini_schema_util import _to_snake_case
+from google.adk.tools._gemini_schema_util import sanitize_schema_formats_for_gemini
 from google.genai.types import Schema
 from google.genai.types import Type
 import pytest
@@ -250,7 +250,7 @@ class TestToGeminiSchema:
             {"type": "null"},
         ],
     }
-    sanitized = _sanitize_schema_formats_for_gemini(schema)
+    sanitized = sanitize_schema_formats_for_gemini(schema)
     assert "one_of" not in sanitized
     assert sanitized["any_of"] == [{"type": "string"}, {"type": "null"}]
 
@@ -259,7 +259,7 @@ class TestToGeminiSchema:
         "anyOf": [{"type": "boolean"}],
         "oneOf": [{"type": "string"}],
     }
-    sanitized = _sanitize_schema_formats_for_gemini(schema)
+    sanitized = sanitize_schema_formats_for_gemini(schema)
     assert sanitized["any_of"] == [{"type": "boolean"}, {"type": "string"}]
 
   def test_sanitize_schema_formats_for_gemini_one_of_before_any_of(self):
@@ -267,7 +267,7 @@ class TestToGeminiSchema:
         "oneOf": [{"type": "string"}],
         "anyOf": [{"type": "boolean"}],
     }
-    sanitized = _sanitize_schema_formats_for_gemini(schema)
+    sanitized = sanitize_schema_formats_for_gemini(schema)
     assert sanitized["any_of"] == [{"type": "string"}, {"type": "boolean"}]
 
   def test_to_gemini_schema_enum(self):
@@ -675,7 +675,7 @@ class TestToGeminiSchema:
             "discard_me_too"
         ),  # Another unsupported top-level key
     }
-    sanitized = _sanitize_schema_formats_for_gemini(schema)
+    sanitized = sanitize_schema_formats_for_gemini(schema)
 
     # Check description is preserved
     assert sanitized["description"] == "Test schema"
@@ -729,7 +729,7 @@ class TestToGeminiSchema:
             "nullable_field": {"type": ["string", "null"], "format": "uuid"}
         },
     }
-    sanitized_list_type = _sanitize_schema_formats_for_gemini(
+    sanitized_list_type = sanitize_schema_formats_for_gemini(
         schema_with_list_type
     )
     # format should be removed because 'uuid' is not supported for string
@@ -749,7 +749,7 @@ class TestToGeminiSchema:
         },
     }
 
-    sanitized = _sanitize_schema_formats_for_gemini(schema)
+    sanitized = sanitize_schema_formats_for_gemini(schema)
 
     assert sanitized["properties"]["required"] == ["sql"]
     assert sanitized["properties"]["sql"]["type"] == "string"
@@ -777,7 +777,7 @@ class TestToGeminiSchema:
         "title": "list_alerts_by_caseArguments",
         "type": "object",
     }
-    openapi_schema = _sanitize_schema_formats_for_gemini(openapi_schema)
+    openapi_schema = sanitize_schema_formats_for_gemini(openapi_schema)
     assert openapi_schema == {
         "properties": {
             "case_id": {
@@ -1126,6 +1126,168 @@ class TestToGeminiSchema:
     }
     gemini_schema = _to_gemini_schema(schema)
     assert gemini_schema.properties["foo"].type == Type.STRING
+
+  def test_dereference_schema_recursion_depth_limit_exceeded(self):
+    """Deeply nested $ref chains exceeding the default depth limit raise."""
+    defs = {
+        f"node_{i}": {
+            "type": "object",
+            "properties": {"next": {"$ref": f"#/definitions/node_{i + 1}"}},
+        }
+        for i in range(40)
+    }
+    defs["node_40"] = {"type": "string"}
+    schema = {
+        "type": "object",
+        "definitions": defs,
+        "properties": {"root": {"$ref": "#/definitions/node_0"}},
+    }
+    with pytest.raises(ValueError, match=r"depth limit of 32 exceeded"):
+      _dereference_schema(schema)
+
+  def test_dereference_schema_expansion_limit_exceeded(self):
+    """Exponential $ref DAGs exceeding the default expansion limit raise."""
+    defs = {
+        f"node_{i}": {
+            "type": "object",
+            "properties": {
+                "branch_a": {"$ref": f"#/definitions/node_{i + 1}"},
+                "branch_b": {"$ref": f"#/definitions/node_{i + 1}"},
+            },
+        }
+        for i in range(14)
+    }
+    defs["node_14"] = {"type": "string"}
+    schema = {
+        "type": "object",
+        "definitions": defs,
+        "properties": {"root": {"$ref": "#/definitions/node_0"}},
+    }
+    with pytest.raises(ValueError, match=r"expansion limit of 2048 exceeded"):
+      _to_gemini_schema(schema)
+
+  def test_dereference_schema_custom_limits(self):
+    """Custom max_depth and max_expansions bounds apply across ref styles."""
+    pointer_schema = {
+        "type": "object",
+        "definitions": {
+            "a": {"$ref": "#/definitions/b"},
+            "b": {"type": "string"},
+        },
+        "properties": {"root": {"$ref": "#/definitions/a"}},
+    }
+    with pytest.raises(ValueError, match=r"depth limit of 1 exceeded"):
+      _dereference_schema(pointer_schema, max_depth=1)
+    assert (
+        _dereference_schema(pointer_schema, max_depth=2)["properties"]["root"][
+            "type"
+        ]
+        == "string"
+    )
+    with pytest.raises(ValueError, match=r"expansion limit of 1 exceeded"):
+      _dereference_schema(pointer_schema, max_expansions=1)
+    assert (
+        _dereference_schema(pointer_schema, max_expansions=2)["properties"][
+            "root"
+        ]["type"]
+        == "string"
+    )
+
+  def test_dereference_schema_circular_and_dangling_refs_at_max_depth(self):
+    """Circular back-edges and dangling refs do not trip depth or expansion."""
+    circular_schema = {
+        "type": "object",
+        "definitions": {
+            "A": {
+                "type": "object",
+                "properties": {"self": {"$ref": "#/definitions/A"}},
+            }
+        },
+        "properties": {"a": {"$ref": "#/definitions/A"}},
+    }
+    resolved_circular = _dereference_schema(
+        circular_schema, max_depth=1, max_expansions=1
+    )
+    assert resolved_circular["properties"]["a"]["properties"]["self"] == {
+        "type": "object",
+        "description": "Circular ref to A",
+    }
+
+    dangling_schema = {
+        "type": "object",
+        "definitions": {
+            "A": {
+                "type": "object",
+                "properties": {"x": {"$ref": "#/definitions/Missing"}},
+            }
+        },
+        "properties": {"a": {"$ref": "#/definitions/A"}},
+    }
+    resolved_dangling = _dereference_schema(
+        dangling_schema, max_depth=1, max_expansions=1
+    )
+    assert resolved_dangling["properties"]["a"]["properties"]["x"] == {
+        "$ref": "#/definitions/Missing"
+    }
+
+  def test_dereference_schema_skips_unreferenced_defs_against_limits(self):
+    """Unreferenced top-level definitions are not charged to depth/expansion."""
+    defs = {
+        f"unused_{i}": {"$ref": f"#/$defs/unused_{i + 1}"} for i in range(40)
+    }
+    defs["unused_40"] = {"type": "string"}
+    schema = {
+        "type": "object",
+        "$defs": defs,
+        "properties": {"name": {"type": "string"}},
+    }
+    assert _dereference_schema(schema) == {
+        "type": "object",
+        "properties": {"name": {"type": "string"}},
+    }
+
+    root_ref_schema = {
+        "type": "object",
+        "$defs": defs,
+        "definitions": {"legacy": {"$ref": "#/$defs/unused_0"}},
+        "properties": {"child": {"$ref": "#"}},
+    }
+    resolved_root_ref = _dereference_schema(root_ref_schema)
+    assert "$defs" not in resolved_root_ref["properties"]["child"]
+    assert "definitions" not in resolved_root_ref["properties"]["child"]
+    assert resolved_root_ref["properties"]["child"]["properties"]["child"] == {
+        "type": "object",
+        "description": "Circular ref to #",
+    }
+
+  def test_dereference_schema_depth_tracked_in_defs_fallback_and_lists(self):
+    """Depth carries across OpenAPI defs fallback and list combinators."""
+    schema = {
+        "type": "object",
+        "$defs": {
+            "a": {"anyOf": [{"$ref": "#/components/schemas/b"}]},
+            "b": {"type": "string"},
+        },
+        "properties": {"root": {"$ref": "#/components/schemas/a"}},
+    }
+    with pytest.raises(ValueError, match=r"depth limit of 1 exceeded"):
+      _dereference_schema(schema, max_depth=1)
+    resolved = _dereference_schema(schema, max_depth=2)
+    assert resolved["properties"]["root"]["anyOf"][0]["type"] == "string"
+
+  def test_dereference_schema_ignores_non_string_ref_property(self):
+    """Non-string $ref values traverse normally instead of crashing."""
+    schema = {
+        "type": "object",
+        "$defs": {"Bar": {"type": "integer"}},
+        "properties": {
+            "$ref": {"type": "string"},
+            "bar": {"$ref": "#/$defs/Bar"},
+        },
+    }
+    resolved = _dereference_schema(schema)
+    assert resolved["properties"]["$ref"] == {"type": "string"}
+    assert resolved["properties"]["bar"] == {"type": "integer"}
 
 
 class TestResolveJsonPointer:

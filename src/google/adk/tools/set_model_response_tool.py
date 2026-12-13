@@ -32,8 +32,10 @@ from pydantic import ValidationError
 from pydantic.fields import FieldInfo
 from typing_extensions import override
 
+from ..utils._function_call_names import SET_MODEL_RESPONSE_FUNCTION_CALL_NAME as _SET_MODEL_RESPONSE_FUNCTION_CALL_NAME
 from ..utils._schema_utils import get_list_inner_type
 from ..utils._schema_utils import is_basemodel_schema
+from ..utils._schema_utils import is_list_of_basemodel
 from ..utils._schema_utils import SchemaType
 from ._automatic_function_calling_util import build_function_declaration
 from .base_tool import BaseTool
@@ -112,7 +114,9 @@ def _apply_nested_descriptions(prop: types.Schema, annotation: Any) -> None:
         _apply_nested_descriptions(prop, arg)
 
 
-_SET_MODEL_RESPONSE_TOOL_NAME: Final[str] = 'set_model_response'
+_SET_MODEL_RESPONSE_TOOL_NAME: Final[str] = (
+    _SET_MODEL_RESPONSE_FUNCTION_CALL_NAME
+)
 
 
 class SetModelResponseTool(BaseTool):
@@ -302,7 +306,7 @@ class SetModelResponseTool(BaseTool):
         # field names, so accept them even when the fields have aliases.
         validated_model = self._model_type.model_validate(args, by_name=True)
         result = validated_model.model_dump(exclude_none=True)
-      elif self._list_model_type is not None:
+      elif is_list_of_basemodel(self.output_schema):
         # For list[BaseModel], extract and validate the 'items' field
         items = args.get('items', [])
         type_adapter: TypeAdapter[list[BaseModel]] = TypeAdapter(

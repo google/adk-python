@@ -22,11 +22,15 @@ content isolation, output extraction, and both old/new workflow paths.
 from __future__ import annotations
 
 import asyncio as _asyncio
+import datetime
+from decimal import Decimal
+import json
 from typing import Any
 from typing import Literal
 from unittest import mock
 from unittest.mock import MagicMock
 from unittest.mock import patch
+import uuid
 
 from google.adk.agents import run_config as _run_config
 from google.adk.agents.context import Context
@@ -3422,8 +3426,446 @@ async def test_scoped_single_turn_node_pause_and_resume_excludes_root_prompt(
   expected_fr = types.Part.from_function_response(
       name='_approval_gate', response={'ok': True}
   )
-  # Known limitation (#7650): ``finally`` removes the seeded ``node_input``
-  # event and ``resume_inputs`` skips re-seeding, so Turn 2 carries only the
-  # FC/FR pair (update if re-seeding lands; ``root msg`` must stay absent).
   actual = _testing_utils.simplify_contents(worker_model.requests[1].contents)
-  assert actual == [('model', gate_fc), ('user', expected_fr)]
+  assert actual == [
+      ('user', 'worker input'),
+      ('model', gate_fc),
+      ('user', expected_fr),
+  ]
+
+
+def _make_confirmation_response(
+    events: list[Event], *, confirmed: bool
+) -> types.Content:
+  """Builds a user confirmation response for every pending call in `events`."""
+  parts: list[types.Part] = []
+  for event in events:
+    pending_ids = event.long_running_tool_ids or ()
+    for fc in event.get_function_calls():
+      if fc.id and fc.id in pending_ids:
+        parts.append(
+            types.Part(
+                function_response=types.FunctionResponse(
+                    id=fc.id,
+                    name=fc.name,
+                    response={'confirmed': confirmed},
+                )
+            )
+        )
+  assert parts, 'Expected at least one pending confirmation request.'
+  return types.Content(role='user', parts=parts)
+
+
+def _add_numbers(a: int, b: int) -> int:
+  return a + b
+
+
+@pytest.mark.parametrize('confirmed', [True, False])
+@pytest.mark.asyncio
+async def test_single_turn_node_restores_input_after_tool_confirmation(
+    request: pytest.FixtureRequest,
+    confirmed: bool,
+) -> None:
+  """Resuming after confirmation approval or rejection keeps the node input."""
+  call_add = types.Part.from_function_call(
+      name='_add_numbers', args={'a': 2, 'b': 3}
+  )
+  model = _testing_utils.MockModel.create(responses=[call_add, 'done'])
+  agent = LlmAgent(
+      name='agent',
+      model=model,
+      tools=[FunctionTool(_add_numbers, require_confirmation=True)],
+  )
+
+  def prepare(node_input: Any) -> str:
+    del node_input
+    return 'node input: add 2 and 3'
+
+  wf = Workflow(name='root', edges=[(START, prepare), (prepare, agent)])
+  runner = _new_workflow_runner(wf, request.function.__name__)
+
+  turn1 = await runner.run_async(_user_text('workflow message'))
+  turn2 = await runner.run_async(
+      new_message=_make_confirmation_response(turn1, confirmed=confirmed),
+      invocation_id=turn1[0].invocation_id,
+  )
+
+  assert 'done' in _extract_session_texts(turn2)
+  assert len(model.requests) == 2
+  assert model.requests[0].contents == [_user_text('node input: add 2 and 3')]
+  assert model.requests[1].contents[0] == _user_text('node input: add 2 and 3')
+  assert 'workflow message' not in _extract_contents_text(
+      model.requests[1].contents
+  )
+  assert 'node input: add 2 and 3' not in _extract_session_texts(
+      runner.session.events
+  )
+
+
+@pytest.mark.asyncio
+async def test_single_turn_node_restores_input_across_repeated_confirmations(
+    request: pytest.FixtureRequest,
+) -> None:
+  """Repeated confirmation resumes keep one leading node input and full history."""
+  call_first = types.Part.from_function_call(
+      name='_add_numbers', args={'a': 1, 'b': 2}
+  )
+  call_second = types.Part.from_function_call(
+      name='_add_numbers', args={'a': 3, 'b': 4}
+  )
+  model = _testing_utils.MockModel.create(
+      responses=[call_first, call_second, 'all done']
+  )
+  agent = LlmAgent(
+      name='agent',
+      model=model,
+      tools=[FunctionTool(_add_numbers, require_confirmation=True)],
+  )
+
+  def prepare(node_input: Any) -> str:
+    del node_input
+    return 'node input: two sums'
+
+  wf = Workflow(name='root', edges=[(START, prepare), (prepare, agent)])
+  runner = _new_workflow_runner(wf, request.function.__name__)
+
+  turn1 = await runner.run_async(_user_text('workflow message'))
+  turn2 = await runner.run_async(
+      new_message=_make_confirmation_response(turn1, confirmed=True),
+      invocation_id=turn1[0].invocation_id,
+  )
+  turn3 = await runner.run_async(
+      new_message=_make_confirmation_response(turn2, confirmed=True),
+      invocation_id=turn1[0].invocation_id,
+  )
+
+  assert 'all done' in _extract_session_texts(turn3)
+  assert len(model.requests) == 3
+  for req in model.requests:
+    assert req.contents[0] == _user_text('node input: two sums')
+    assert (
+        sum(1 for c in req.contents if c == _user_text('node input: two sums'))
+        == 1
+    )
+    assert 'workflow message' not in _extract_contents_text(req.contents)
+  assert [
+      fr.response
+      for fr in _extract_function_responses(model.requests[2].contents)
+  ] == [{'result': 3}, {'result': 7}]
+  assert 'node input: two sums' not in _extract_session_texts(
+      runner.session.events
+  )
+
+
+@pytest.mark.parametrize('use_sub_branch', [False, True])
+@pytest.mark.asyncio
+async def test_parallel_single_turn_nodes_restore_own_input_after_confirmation(
+    request: pytest.FixtureRequest,
+    use_sub_branch: bool,
+) -> None:
+  """Parallel single_turn nodes resuming after confirmation do not mix inputs."""
+  call_a = types.Part.from_function_call(
+      name='_add_numbers', args={'a': 1, 'b': 1}
+  )
+  call_b = types.Part.from_function_call(
+      name='_add_numbers', args={'a': 2, 'b': 2}
+  )
+  model_a = _testing_utils.MockModel.create(responses=[call_a, 'done-a'])
+  model_b = _testing_utils.MockModel.create(responses=[call_b, 'done-b'])
+  worker_a = LlmAgent(
+      name='worker_a',
+      model=model_a,
+      mode=AgentMode.SINGLE_TURN,
+      tools=[FunctionTool(_add_numbers, require_confirmation=True)],
+  )
+  worker_b = LlmAgent(
+      name='worker_b',
+      model=model_b,
+      mode=AgentMode.SINGLE_TURN,
+      tools=[FunctionTool(_add_numbers, require_confirmation=True)],
+  )
+
+  @node(rerun_on_resume=True)
+  async def fanout(ctx: Context) -> dict[str, Any]:
+    res_a, res_b = await _asyncio.gather(
+        ctx.run_node(
+            worker_a,
+            node_input='INPUT_A',
+            run_id='a',
+            use_sub_branch=use_sub_branch,
+            raise_on_wait=True,
+        ),
+        ctx.run_node(
+            worker_b,
+            node_input='INPUT_B',
+            run_id='b',
+            use_sub_branch=use_sub_branch,
+            raise_on_wait=True,
+        ),
+    )
+    return {'a': res_a, 'b': res_b}
+
+  wf = Workflow(name='parallel_confirm_wf', edges=[(START, fanout)])
+  runner = _new_workflow_runner(wf, request.function.__name__)
+
+  turn1 = await runner.run_async(_user_text('workflow message'))
+  turn2 = await runner.run_async(
+      new_message=_make_confirmation_response(turn1, confirmed=True),
+      invocation_id=turn1[0].invocation_id,
+  )
+
+  assert any(e.output == {'a': 'done-a', 'b': 'done-b'} for e in turn2)
+  assert len(model_a.requests) == 2
+  assert len(model_b.requests) == 2
+  assert model_a.requests[1].contents[0] == _user_text('INPUT_A')
+  assert 'INPUT_B' not in _extract_contents_text(model_a.requests[1].contents)
+  assert 'workflow message' not in _extract_contents_text(
+      model_a.requests[1].contents
+  )
+  assert model_b.requests[1].contents[0] == _user_text('INPUT_B')
+  assert 'INPUT_A' not in _extract_contents_text(model_b.requests[1].contents)
+  assert 'workflow message' not in _extract_contents_text(
+      model_b.requests[1].contents
+  )
+  session_texts = _extract_session_texts(runner.session.events)
+  assert 'INPUT_A' not in session_texts
+  assert 'INPUT_B' not in session_texts
+
+
+@pytest.mark.asyncio
+async def test_single_turn_node_resume_scopes_input_to_current_invocation(
+    request: pytest.FixtureRequest,
+) -> None:
+  """Resuming in a second invocation inserts before that invocation's events."""
+  call_add = types.Part.from_function_call(
+      name='_add_numbers', args={'a': 4, 'b': 5}
+  )
+  model = _testing_utils.MockModel.create(
+      responses=['first reply', call_add, 'second reply']
+  )
+  agent = LlmAgent(
+      name='agent',
+      model=model,
+      tools=[FunctionTool(_add_numbers, require_confirmation=True)],
+  )
+  inputs = iter(['first node input', 'second node input'])
+
+  def prepare(node_input: Any) -> str:
+    del node_input
+    return next(inputs)
+
+  wf = Workflow(name='root', edges=[(START, prepare), (prepare, agent)])
+  runner = _new_workflow_runner(wf, request.function.__name__)
+
+  await runner.run_async(_user_text('first workflow message'))
+  turn2 = await runner.run_async(_user_text('second workflow message'))
+  turn3 = await runner.run_async(
+      new_message=_make_confirmation_response(turn2, confirmed=True),
+      invocation_id=turn2[0].invocation_id,
+  )
+
+  assert 'second reply' in _extract_session_texts(turn3)
+  assert len(model.requests) == 3
+  resumed_contents = model.requests[2].contents
+  assert resumed_contents[0] == _user_text('second node input')
+  resumed_text = _extract_contents_text(resumed_contents)
+  assert 'first reply' not in resumed_text
+  assert 'first node input' not in resumed_text
+  assert 'second workflow message' not in resumed_text
+
+
+@pytest.mark.asyncio
+async def test_scoped_single_turn_node_include_contents_none_restores_input(
+    request: pytest.FixtureRequest,
+) -> None:
+  """Scoped single_turn nodes with include_contents='none' restore input on resume."""
+  gate_fc = types.Part.from_function_call(name='_approval_gate', args={})
+  worker_model = _testing_utils.MockModel.create(
+      responses=[gate_fc, types.Part.from_text(text='resumed done')]
+  )
+  worker = LlmAgent(
+      name='worker',
+      model=worker_model,
+      instruction='Worker.',
+      mode=AgentMode.SINGLE_TURN,
+      include_contents='none',
+      tools=[LongRunningFunctionTool(func=_approval_gate)],
+  )
+  runner = _make_dispatched_runner(
+      worker, request.function.__name__, run_id='worker', raise_on_wait=True
+  )
+  turn1 = await runner.run_async(_user_text('root msg'))
+  resume_msg = _make_resume_fr_message(
+      _find_function_call_id(turn1, '_approval_gate'), '_approval_gate'
+  )
+  turn2 = await runner.run_async(
+      new_message=resume_msg, invocation_id=turn1[0].invocation_id
+  )
+
+  assert any(e.output == 'resumed done' for e in turn2)
+  expected_fr = types.Part.from_function_response(
+      name='_approval_gate', response={'ok': True}
+  )
+  assert _testing_utils.simplify_contents(
+      worker_model.requests[1].contents
+  ) == [
+      ('user', 'worker input'),
+      ('model', gate_fc),
+      ('user', expected_fr),
+  ]
+
+
+@pytest.mark.asyncio
+async def test_prepare_llm_agent_input_resume_skips_duplicate_and_rewound(
+    request: pytest.FixtureRequest,
+) -> None:
+  """Resume insertion skips duplicates, ignores rewound events, and aligns timestamp."""
+  agent = _make_agent(mode='single_turn')
+  ic = await create_parent_invocation_context(request.function.__name__, agent)
+  ic.invocation_id = 'inv-2'
+  rewound_ev = Event(
+      invocation_id='inv-2',
+      author='test_agent',
+      timestamp=10.0,
+      content=types.Content(role='model', parts=[types.Part(text='old')]),
+  )
+  rewound_ev.node_info.path = 'root@1/test_agent@1'
+  rewind_marker = Event(
+      invocation_id='inv-rewind',
+      author='user',
+      timestamp=15.0,
+      actions=EventActions(rewind_before_invocation_id='inv-2'),
+  )
+  active_ev = Event(
+      invocation_id='inv-2',
+      author='test_agent',
+      timestamp=25.0,
+      content=types.Content(role='model', parts=[types.Part(text='active')]),
+  )
+  active_ev.node_info.path = 'root@1/test_agent@1'
+  fr_ev = Event(
+      invocation_id='inv-2',
+      author='user',
+      timestamp=30.0,
+      content=_make_resume_fr_message('fc-1', '_approval_gate'),
+  )
+  ic.session.events.extend([rewound_ev, rewind_marker, active_ev, fr_ev])
+  ctx = Context(
+      invocation_context=ic,
+      node_path='root@1/test_agent@1',
+      resume_inputs={'fc-1': {'ok': True}},
+  )
+
+  inserted = agent_wrapper.prepare_llm_agent_input(agent, ctx, 'restored')
+
+  assert inserted is not None
+  assert ic.session.events.index(inserted) == 2
+  assert ic.session.events[3] is active_ev
+  assert ic.session.events[-1] is fr_ev
+  assert inserted.timestamp == 25.0
+  assert (
+      agent_wrapper.prepare_llm_agent_input(agent, ctx, 'restored again')
+      is None
+  )
+
+
+class _RichSchemaInput(BaseModel):
+  start: datetime.date
+  at: datetime.datetime
+  amount: Decimal
+  ref: uuid.UUID
+  by_day: dict[datetime.date, str]
+
+
+_RICH_SCHEMA_PAYLOAD: dict[str, Any] = {
+    'start': '2026-10-17',
+    'at': '2026-10-17T12:34:56',
+    'amount': '12.50',
+    'ref': '12345678-1234-5678-1234-567812345678',
+    'by_day': {'2026-10-17': 'launch'},
+}
+
+
+def _first_user_text(contents: list[types.Content]) -> str:
+  for content in contents:
+    if content.role != 'user':
+      continue
+    for part in content.parts or []:
+      if part.text:
+        return part.text
+  raise AssertionError('No user text part found')
+
+
+@pytest.mark.asyncio
+async def test_task_sub_agent_with_rich_input_schema_completes() -> None:
+  """Task delegation succeeds when input_schema validates to rich Python types."""
+  sub_model = _testing_utils.MockModel.create(
+      responses=[
+          types.Part.from_function_call(
+              name='finish_task', args={'result': 'ok'}
+          )
+      ]
+  )
+  root_model = _testing_utils.MockModel.create(
+      responses=[
+          types.Part.from_function_call(name='sub', args=_RICH_SCHEMA_PAYLOAD),
+          'done',
+      ]
+  )
+  sub = LlmAgent(
+      name='sub',
+      model=sub_model,
+      mode=AgentMode.TASK,
+      instruction='Sub.',
+      description='A helper.',
+      input_schema=_RichSchemaInput,
+  )
+  root = LlmAgent(
+      name='root',
+      model=root_model,
+      instruction='Root.',
+      sub_agents=[sub],
+  )
+  runner = _testing_utils.InMemoryRunner(root)
+
+  events = await runner.run_async('go')
+
+  assert any(
+      e.content and any(p.text == 'done' for p in e.content.parts or [])
+      for e in events
+  )
+  assert (
+      json.loads(_first_user_text(sub_model.requests[0].contents))
+      == _RICH_SCHEMA_PAYLOAD
+  )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('mode', [AgentMode.TASK, AgentMode.SINGLE_TURN])
+async def test_workflow_llm_node_with_rich_input_schema_receives_json(
+    request: pytest.FixtureRequest,
+    mode: AgentMode,
+) -> None:
+  """Workflow LlmAgent nodes serialize validated rich input types as JSON."""
+  response = (
+      types.Part.from_function_call(name='finish_task', args={'result': 'ok'})
+      if mode == AgentMode.TASK
+      else 'done'
+  )
+  worker_model = _testing_utils.MockModel.create(responses=[response])
+  worker = LlmAgent(
+      name='worker',
+      model=worker_model,
+      mode=mode,
+      instruction='Worker.',
+      input_schema=_RichSchemaInput,
+  )
+  wf = Workflow(name='wf', edges=[(START, worker)])
+  runner = _new_workflow_runner(wf, request.function.__name__)
+
+  await runner.run_async(json.dumps(_RICH_SCHEMA_PAYLOAD))
+
+  assert (
+      json.loads(_first_user_text(worker_model.requests[0].contents))
+      == _RICH_SCHEMA_PAYLOAD
+  )

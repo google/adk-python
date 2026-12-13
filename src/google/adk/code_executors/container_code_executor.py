@@ -449,28 +449,46 @@ class ContainerCodeExecutor(BaseCodeExecutor):
       return []
     tar_buffer = io.BytesIO(tar_bytes)
     output_files = []
+    total_output_bytes = 0
 
     with tarfile.open(fileobj=tar_buffer, mode='r') as tar:
+      # Hard links are resolved here rather than by extractfile, which rescans
+      # the members for each one. Docker also archives a hard link to a symlink
+      # as a link entry, so only links that resolve to a regular file are kept.
+      regular_file_contents: dict[str, bytes] = {}
       for member in tar.getmembers():
         if member.isfile():
           file_obj = tar.extractfile(member)
-          if file_obj:
-            content = file_obj.read()
-            # The archive's top-level entry is output_dir itself.
-            file_name = member.name.partition('/')[2]
-            if file_name.startswith('user:'):
-              raise RuntimeError(
-                  f'Output file name {file_name!r} is reserved for'
-                  ' user-scoped artifacts.'
+          if file_obj is None:
+            continue
+          content = file_obj.read()
+        elif member.islnk() and member.linkname in regular_file_contents:
+          content = regular_file_contents[member.linkname]
+        else:
+          continue
+        regular_file_contents[member.name] = content
+        # Hard links repeat file contents without growing the TAR archive.
+        total_output_bytes += len(content)
+        if total_output_bytes > _MAX_OUTPUT_ARCHIVE_BYTES:
+          raise RuntimeError(
+              f'Output files in {self.output_dir} exceed'
+              f' {_MAX_OUTPUT_ARCHIVE_BYTES} bytes after resolving links.'
+          )
+        # The archive's top-level entry is output_dir itself.
+        file_name = member.name.partition('/')[2]
+        if file_name.startswith('user:'):
+          raise RuntimeError(
+              f'Output file name {file_name!r} is reserved for'
+              ' user-scoped artifacts.'
+          )
+        if file_name:
+          output_files.append(
+              File(
+                  name=file_name,
+                  content=content,
+                  mime_type=self._guess_mime_type(file_name),
               )
-            if file_name:
-              output_files.append(
-                  File(
-                      name=file_name,
-                      content=content,
-                      mime_type=self._guess_mime_type(file_name),
-                  )
-              )
+          )
 
     logger.debug(
         'Retrieved %d output files from %s', len(output_files), self.output_dir
