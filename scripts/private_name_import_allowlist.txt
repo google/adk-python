@@ -324,7 +324,6 @@ src/google/adk/live/_cascade_live_connection.py: google.adk.utils.content_utils.
 src/google/adk/live/_runner_utils.py: google.adk.utils._runner_utils._notify_run_error
 src/google/adk/memory/vertex_ai_memory_bank_service.py: google.adk.flows.llm_flows.context._contents._is_auth_event
 src/google/adk/models/anthropic_llm.py: google.adk.models.llm_request._is_transient_user_content
-src/google/adk/models/apigee_llm.py: google.adk.models.google_llm._GEMINI_API_VERSION
 src/google/adk/models/base_llm.py: google.adk.models.llm_request._last_non_transient_content
 src/google/adk/models/gemini_llm_connection.py: google.adk.utils.content_utils._filter_media_history
 src/google/adk/models/google_llm.py: google.adk.utils._gcp_metadata._get_enterprise_setting
