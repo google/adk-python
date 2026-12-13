@@ -59,8 +59,10 @@ class AutoRaterResponseParser(abc.ABC):
 
 _ID_PATTERN = r"(?m)^\s*ID: (.*)$"
 _PROPERTY_PATTERN = r"(?m)^\s*Property: (.*)$"
-_RATIONALE_PATTERN = r"(?<=Rationale: )(.*)"
-_VERDICT_PATTERN = r"(?<=Verdict: )(.*)"
+# Require field labels on their own lines and keep accepting Markdown bullets
+# before rationale and verdict labels.
+_RATIONALE_PATTERN = r"(?m)^[ \t]*(?:[-*+][ \t]+)?Rationale: (.*)$"
+_VERDICT_PATTERN = r"(?m)^[ \t]*(?:[-*+][ \t]+)?Verdict: (.*)$"
 # Matched against the normalized verdict and decides from the first token only,
 # after any markdown, quote or bracket chars, so "no - ... yes" is not read as
 # yes. The token must not be followed by a letter or digit (so "not", "none"

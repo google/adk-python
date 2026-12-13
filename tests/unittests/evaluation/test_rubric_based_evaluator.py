@@ -167,6 +167,72 @@ class TestDefaultAutoRaterResponseParser:
     parsed = DefaultAutoRaterResponseParser().parse(response)
     assert parsed == []
 
+  def test_parse_auto_rater_response_with_only_quoted_verdict(self):
+    """A quoted verdict leaves the rubric without a verdict."""
+    response = """
+      Property: Did the answer cite a source?
+      Rationale: The answer only said "Verdict: yes".
+      """
+
+    parsed = DefaultAutoRaterResponseParser().parse(response)
+
+    assert parsed == []
+
+  def test_parse_auto_rater_response_with_quoted_and_actual_verdicts(self):
+    """The verdict line determines the score when the rationale quotes one."""
+    response = """
+      Property: Did the answer cite a source?
+      Rationale: The answer only said "Verdict: yes".
+      Verdict: no
+      """
+
+    parsed = DefaultAutoRaterResponseParser().parse(response)
+
+    assert len(parsed) == 1
+    assert parsed[0].score == 0.0
+
+  def test_parse_auto_rater_response_with_quoted_rationale_in_property(self):
+    """The rationale comes from its own line when the property quotes one."""
+    response = """
+      Property: Did the answer include "Rationale: text"?
+      Rationale: The answer included the required text.
+      Verdict: yes
+      """
+
+    parsed = DefaultAutoRaterResponseParser().parse(response)
+
+    assert len(parsed) == 1
+    assert parsed[0].rationale == "The answer included the required text."
+    assert parsed[0].score == 1.0
+
+  @pytest.mark.parametrize("bullet", ["-", "*", "+"])
+  def test_parse_auto_rater_response_with_bulleted_fields(self, bullet):
+    """Bullets before a rationale or verdict preserve the rubric result."""
+    response = (
+        "Property: Did the answer cite a source?\n"
+        f"{bullet} Rationale: The answer gave no source.\n"
+        f"{bullet} Verdict: no"
+    )
+
+    parsed = DefaultAutoRaterResponseParser().parse(response)
+
+    assert len(parsed) == 1
+    assert parsed[0].rationale == "The answer gave no source."
+    assert parsed[0].score == 0.0
+
+  def test_parse_auto_rater_response_with_ambiguous_verdict_lines(self):
+    """A bare and a bulleted verdict for one rubric leave it unscored."""
+    response = (
+        "Property: Did the answer cite a source?\n"
+        "Rationale: The answer only said:\n"
+        "    Verdict: yes\n"
+        "- Verdict: no"
+    )
+
+    parsed = DefaultAutoRaterResponseParser().parse(response)
+
+    assert parsed == []
+
   def test_parse_auto_rater_response_with_id(self):
     """Tests the parser captures a rubric id echoed by the auto-rater."""
     response = """
