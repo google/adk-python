@@ -470,8 +470,7 @@ class BaseAgent(BaseNode, abc.ABC):
 
     # The scope is entered out here rather than inside `_run`, so that its
     # span is not opened and closed by whoever happens to drive the generator,
-    # and `stream_in_scope` attaches it only while `_run` is actually running
-    # (b/485899016).
+    # and `stream_in_scope` attaches it only while `_run` is actually running.
     async with _instrumentation.record_agent_invocation(ctx, self) as scope:
       async with Aclosing(
           _instrumentation.stream_in_scope(scope.otel_context, _run())

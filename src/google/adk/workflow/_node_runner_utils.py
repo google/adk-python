@@ -108,6 +108,9 @@ async def run_node_async(
         run_config=run_config or RunConfig(),
         invocation_id=invocation_id,
     )
+    _instrumentation.set_invocation_id(
+        invocation_otel_context, ic.invocation_id
+    )
     if abort_signal is not None:
       # Attached here rather than passed to `_new_invocation_context`, whose
       # signature subclasses override. Safe at this point because nothing has
@@ -175,6 +178,9 @@ async def run_node_async(
             )
             if resolved_inv_id:
               ic.invocation_id = resolved_inv_id
+              _instrumentation.set_invocation_id(
+                  invocation_otel_context, ic.invocation_id
+              )
               continues_paused_task = False
           if resume_inputs and not continues_paused_task:
             recovered_content = runner._find_user_message_for_invocation(  # pylint: disable=protected-access
@@ -308,8 +314,7 @@ async def run_node_async(
             yield abort_event
 
   # Opened out here rather than inside `_run`: `stream_in_scope` attaches the
-  # invocation's context only while `_run` is running, never across a yield
-  # (b/485899016).
+  # invocation's context only while `_run` is running, never across a yield.
   with _instrumentation.record_invocation(
       entrypoint_node=node or runner.agent,
       conversation_id=session_id,

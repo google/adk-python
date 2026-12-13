@@ -41,6 +41,7 @@ from pydantic import BaseModel
 from pydantic import TypeAdapter
 from pydantic.fields import FieldInfo
 from typing_extensions import Annotated
+from typing_extensions import TypeGuard
 
 from . import _json_utils
 from .content_utils import extract_text_from_content
@@ -60,6 +61,24 @@ Supports all schema types that the underlying Google GenAI API supports:
 """
 
 
+def is_type_schema(schema: SchemaType) -> TypeGuard[type[object]]:
+  """Check if the schema is a Python type rather than a JSON schema.
+
+  Python types include classes and type expressions such as ``list[str]`` or
+  ``int | None``, which is what ``TypeAdapter`` accepts. Anything other than a
+  ``dict`` or ``types.Schema``, including a ``str``, returns ``True``, so this
+  is not a safety check for untrusted or event-supplied schemas before
+  ``TypeAdapter``.
+
+  Args:
+    schema: The schema to check.
+
+  Returns:
+    False if schema is a dict or ``types.Schema``, True otherwise.
+  """
+  return not isinstance(schema, (dict, types.Schema))
+
+
 def is_basemodel_schema(schema: SchemaType) -> bool:
   """Check if the schema is a BaseModel type (not a generic alias).
 
@@ -74,7 +93,9 @@ def is_basemodel_schema(schema: SchemaType) -> bool:
   return isinstance(schema, type) and issubclass(schema, BaseModel)
 
 
-def is_list_of_basemodel(schema: SchemaType) -> bool:
+def is_list_of_basemodel(
+    schema: SchemaType,
+) -> TypeGuard[type[list[BaseModel]]]:
   """Check if a schema represents a list of BaseModel objects.
 
   Args:
@@ -134,7 +155,14 @@ def schema_to_json_schema(schema: SchemaType) -> dict[str, Any]:
   """
   if isinstance(schema, dict):
     return schema
-  return TypeAdapter(schema).json_schema()
+  if is_type_schema(schema):
+    return TypeAdapter(schema).json_schema()
+  # dict returned above; is_type_schema is False only for dict or types.Schema.
+  json_schema = cast(types.Schema, schema).model_dump(
+      by_alias=True, exclude_none=True, mode="json"
+  )
+  lowercase_schema_types(json_schema)
+  return json_schema
 
 
 def lowercase_schema_types(value: object) -> None:
@@ -418,7 +446,7 @@ def validate_node_data(
   if data is None or schema is None:
     return data
 
-  if isinstance(schema, (dict, types.Schema)):
+  if not is_type_schema(schema):
     return data
 
   def _to_serializable(val: Any) -> Any:

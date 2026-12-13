@@ -23,6 +23,7 @@ import json
 import logging
 import re
 import struct
+from types import MappingProxyType
 from typing import Any
 from typing import Awaitable
 from typing import Callable
@@ -73,6 +74,16 @@ _SPREADSHEET_MIME_TYPES = frozenset({
     'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
     'application/vnd.ms-excel',
 })
+_XML_PREDEFINED_ENTITIES = MappingProxyType({
+    'amp': '&',
+    'lt': '<',
+    'gt': '>',
+    'quot': '"',
+    'apos': "'",
+})
+_XML_REFERENCE_PATTERN = re.compile(
+    r'&(#x[0-9a-fA-F]+|#[0-9]+|' + '|'.join(_XML_PREDEFINED_ENTITIES) + r');'
+)
 
 if TYPE_CHECKING:
   from ..models.llm_request import LlmRequest
@@ -111,6 +122,28 @@ def _maybe_base64_to_bytes(data: str) -> bytes | None:
       return None
 
 
+def _decode_xml_reference(match: re.Match[str]) -> str:
+  """Decodes one predefined XML entity or numeric character reference."""
+  # Not html.unescape: it applies HTML5 rules, e.g. '&#x80;' becomes U+20AC.
+  reference = match.group(1)
+  if not reference.startswith('#'):
+    return _XML_PREDEFINED_ENTITIES[reference]
+  is_hex = reference.startswith('#x')
+  digits = (reference[2:] if is_hex else reference[1:]).lstrip('0') or '0'
+  # Bounded so a huge decimal string never reaches int(), whatever its limit.
+  if len(digits) > 7:  # Longer than U+10FFFF in either base.
+    return match.group(0)
+  codepoint = int(digits, 16 if is_hex else 10)
+  # Preserve invalid XML character references instead of aborting extraction.
+  if codepoint in (9, 10, 13) or (
+      0x20 <= codepoint <= 0xD7FF
+      or 0xE000 <= codepoint <= 0xFFFD
+      or 0x10000 <= codepoint <= 0x10FFFF
+  ):
+    return chr(codepoint)
+  return match.group(0)
+
+
 def _try_extract_docx_text(data: bytes) -> str | None:
   """Extracts raw text from a DOCX binary."""
   # We use regex instead of standard XML parser to avoid XML bomb vulnerabilities,
@@ -139,7 +172,9 @@ def _try_extract_docx_text(data: bytes) -> str | None:
       for p in re.split(rf'<{p_tag}(?:[^>]*)>', xml_content):
         texts = re.findall(rf'<{t_tag}(?:[^>]*)>([^<]*)</{t_tag}>', p)
         if texts:
-          paragraphs.append(''.join(texts))
+          paragraphs.append(
+              _XML_REFERENCE_PATTERN.sub(_decode_xml_reference, ''.join(texts))
+          )
 
       return '\n'.join(paragraphs)
   except (zipfile.BadZipFile, KeyError, struct.error) as e:

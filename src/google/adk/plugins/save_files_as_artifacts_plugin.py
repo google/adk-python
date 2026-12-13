@@ -82,7 +82,7 @@ class SaveFilesAsArtifactsPlugin(BasePlugin):
           "Artifact service is not set. SaveFilesAsArtifactsPlugin"
           " will not be enabled."
       )
-      return user_message
+      return None
 
     if not user_message.parts:
       return None

@@ -47,7 +47,9 @@ def test_list_accessible_data_agents_success(mock_get_session):
       "https://geminidataanalytics.googleapis.com/v1/projects/test-project/locations/global/dataAgents:listAccessible",
       headers={
           "Content-Type": "application/json",
-          "X-Goog-API-Client": "GOOGLE_ADK",
+          "x-goog-api-client": (
+              "GOOGLE_ADK gda-tool/list_accessible_data_agents"
+          ),
       },
       timeout=mock.ANY,
   )
@@ -102,7 +104,7 @@ def test_get_data_agent_info_success(mock_get_session, mock_get_endpoint):
       "https://geminidataanalytics.googleapis.com/v1/agent_name",
       headers={
           "Content-Type": "application/json",
-          "X-Goog-API-Client": "GOOGLE_ADK",
+          "x-goog-api-client": "GOOGLE_ADK gda-tool/get_data_agent_info",
       },
       timeout=mock.ANY,
   )
@@ -176,6 +178,7 @@ def test_ask_data_agent_success(
       mock_creds,
       session=mock_session,
       settings=mock_settings,
+      tool_name="ask_data_agent",
   )
   mock_get_session.assert_called_once_with(mock_creds, location="l")
   mock_get_stream.assert_called_once_with(
@@ -190,7 +193,7 @@ def test_ask_data_agent_success(
       },
       {
           "Content-Type": "application/json",
-          "X-Goog-API-Client": "GOOGLE_ADK",
+          "x-goog-api-client": "GOOGLE_ADK gda-tool/ask_data_agent",
       },
       mock_settings.max_query_result_rows,
   )
@@ -304,7 +307,9 @@ def test_list_accessible_data_agents_regional(mock_get_session):
       "https://geminidataanalytics.eu.rep.googleapis.com/v1/projects/test-project/locations/eu/dataAgents:listAccessible",
       headers={
           "Content-Type": "application/json",
-          "X-Goog-API-Client": "GOOGLE_ADK",
+          "x-goog-api-client": (
+              "GOOGLE_ADK gda-tool/list_accessible_data_agents"
+          ),
       },
       timeout=mock.ANY,
   )
@@ -336,7 +341,9 @@ def test_list_accessible_data_agents_explicit_location(mock_get_session):
       "https://geminidataanalytics.us.rep.googleapis.com/v1/projects/test-project/locations/us/dataAgents:listAccessible",
       headers={
           "Content-Type": "application/json",
-          "X-Goog-API-Client": "GOOGLE_ADK",
+          "x-goog-api-client": (
+              "GOOGLE_ADK gda-tool/list_accessible_data_agents"
+          ),
       },
       timeout=mock.ANY,
   )
@@ -427,7 +434,7 @@ async def test_create_data_agent_success(mock_get_session):
       json={"displayName": "test"},
       headers={
           "Content-Type": "application/json",
-          "X-Goog-API-Client": "GOOGLE_ADK",
+          "x-goog-api-client": "GOOGLE_ADK gda-tool/create_data_agent",
       },
       timeout=mock.ANY,
   )
@@ -612,7 +619,7 @@ async def test_create_data_agent_lro_polls_until_done(
       "https://geminidataanalytics.googleapis.com/v1/projects/p/locations/g/operations/op-1",
       headers={
           "Content-Type": "application/json",
-          "X-Goog-API-Client": "GOOGLE_ADK",
+          "x-goog-api-client": "GOOGLE_ADK gda-tool/create_data_agent",
       },
       timeout=mock.ANY,
   )
@@ -1026,7 +1033,10 @@ async def test_delete_data_agent_success(mock_get_session):
   mock_get_session.assert_called_once_with(mock_creds, location="g")
   mock_session.delete.assert_called_once_with(
       "https://geminidataanalytics.googleapis.com/v1/projects/p/locations/g/dataAgents/agent-1",
-      headers=mock.ANY,
+      headers={
+          "Content-Type": "application/json",
+          "x-goog-api-client": "GOOGLE_ADK gda-tool/delete_data_agent",
+      },
       timeout=mock.ANY,
   )
 
@@ -1148,7 +1158,10 @@ async def test_update_data_agent_success(mock_get_session):
       "https://geminidataanalytics.googleapis.com/v1/projects/p/locations/g/dataAgents/agent-1",
       params={"updateMask": "displayName"},
       json={"displayName": "updated"},
-      headers=mock.ANY,
+      headers={
+          "Content-Type": "application/json",
+          "x-goog-api-client": "GOOGLE_ADK gda-tool/update_data_agent",
+      },
       timeout=mock.ANY,
   )
 
@@ -1415,6 +1428,12 @@ def test_list_accessible_data_agents_default_drains_all_pages(mock_get_session):
   assert mock_session.get.call_args_list[2].kwargs["params"] == {
       "pageToken": "page-3"
   }
+  expected_headers = {
+      "Content-Type": "application/json",
+      "x-goog-api-client": "GOOGLE_ADK gda-tool/list_accessible_data_agents",
+  }
+  for call in mock_session.get.call_args_list:
+    assert call.kwargs["headers"] == expected_headers
 
 
 @mock.patch.object(
@@ -2311,3 +2330,145 @@ def test_list_accessible_data_agents_retries_after_a_full_timeout_attempt(
   assert result["response"] == [{"name": "agent-1"}]
   assert mock_session.get.call_count == 2
   assert mock_sleep.call_count == 1
+
+
+@pytest.mark.parametrize("preflight_ok", [True, False])
+@mock.patch.object(
+    data_agent_tool._gda_stream_util, "get_stream", autospec=True
+)
+@mock.patch.object(
+    data_agent_tool._gda_stream_util, "get_gda_endpoint", autospec=True
+)
+@mock.patch.object(
+    data_agent_tool._gda_stream_util, "get_gda_session", autospec=True
+)
+def test_ask_data_agent_preflight_uses_ask_data_agent_tool_header(
+    mock_get_session, mock_get_endpoint, mock_get_stream, preflight_ok
+):
+  """Tests ask_data_agent stamps gda-tool/ask_data_agent on pre-flight and chat."""
+  mock_creds = mock.Mock()
+  mock_session = mock.MagicMock()
+  mock_resp = mock.Mock()
+  if preflight_ok:
+    mock_resp.raise_for_status.return_value = None
+    mock_resp.json.return_value = {
+        "name": "projects/p/locations/l/dataAgents/a"
+    }
+  else:
+    mock_resp.raise_for_status.side_effect = requests.HTTPError("404 Not Found")
+  mock_session.get.return_value = mock_resp
+  mock_get_endpoint.return_value = "https://geminidataanalytics.googleapis.com"
+  mock_get_session.return_value = (
+      mock_session,
+      "https://geminidataanalytics.googleapis.com",
+  )
+  mock_get_stream.return_value = [{"text": {"parts": ["ok"]}}]
+  mock_invocation_context = mock.Mock()
+  mock_invocation_context.session.state = {}
+  mock_context = ToolContext(mock_invocation_context)
+  mock_settings = DataAgentToolConfig()
+
+  result = data_agent_tool.ask_data_agent(
+      "projects/p/locations/l/dataAgents/a",
+      "query",
+      credentials=mock_creds,
+      tool_context=mock_context,
+      settings=mock_settings,
+  )
+
+  expected_headers = {
+      "Content-Type": "application/json",
+      "x-goog-api-client": "GOOGLE_ADK gda-tool/ask_data_agent",
+  }
+  mock_session.get.assert_called_once_with(
+      "https://geminidataanalytics.googleapis.com/v1/projects/p/locations/l/dataAgents/a",
+      headers=expected_headers,
+      timeout=mock.ANY,
+  )
+  if preflight_ok:
+    assert result["status"] == "SUCCESS"
+    mock_get_stream.assert_called_once_with(
+        mock_session,
+        "https://geminidataanalytics.googleapis.com/v1/projects/p/locations/l:chat",
+        mock.ANY,
+        expected_headers,
+        mock_settings.max_query_result_rows,
+    )
+  else:
+    assert result["status"] == "ERROR"
+    assert "404 Not Found" in result["error_details"]
+    mock_get_stream.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "tool_name,http_method",
+    [
+        ("update_data_agent", "patch"),
+        ("delete_data_agent", "delete"),
+    ],
+)
+@mock.patch.object(
+    data_agent_tool._gda_stream_util, "get_gda_session", autospec=True
+)
+async def test_mutation_lro_poll_stamps_tool_header(
+    mock_get_session, fake_clock, tool_name, http_method
+):
+  """Tests update/delete LRO mutation and polling stamp matching tool headers."""
+  del fake_clock
+  mock_creds = mock.Mock()
+  mock_session = mock.MagicMock()
+
+  init_resp = mock.Mock(ok=True)
+  init_resp.json.return_value = {
+      "name": "projects/p/locations/g/operations/op-1",
+      "done": False,
+  }
+  getattr(mock_session, http_method).return_value = init_resp
+
+  poll_resp = mock.Mock(ok=True)
+  poll_resp.json.return_value = {
+      "name": "projects/p/locations/g/operations/op-1",
+      "done": True,
+      "response": {"name": "projects/p/locations/g/dataAgents/agent-1"},
+  }
+  mock_session.get.return_value = poll_resp
+  mock_get_session.return_value = (
+      mock_session,
+      "https://geminidataanalytics.googleapis.com",
+  )
+  mock_settings = DataAgentToolConfig(
+      enable_data_agent_modification=True,
+      data_agent_modification_timeout_seconds=60,
+      data_agent_modification_poll_interval_seconds=2,
+  )
+
+  if tool_name == "update_data_agent":
+    result = await data_agent_tool.update_data_agent(
+        "projects/p/locations/g/dataAgents/agent-1",
+        '{"displayName": "updated"}',
+        "displayName",
+        credentials=mock_creds,
+        settings=mock_settings,
+    )
+  else:
+    result = await data_agent_tool.delete_data_agent(
+        "projects/p/locations/g/dataAgents/agent-1",
+        credentials=mock_creds,
+        settings=mock_settings,
+    )
+
+  expected_headers = {
+      "Content-Type": "application/json",
+      "x-goog-api-client": f"GOOGLE_ADK gda-tool/{tool_name}",
+  }
+  assert result["status"] == "SUCCESS"
+  assert (
+      getattr(mock_session, http_method).call_args.kwargs["headers"]
+      == expected_headers
+  )
+  mock_session.get.assert_called_once_with(
+      "https://geminidataanalytics.googleapis.com/v1/projects/p/locations/g/operations/op-1",
+      headers=expected_headers,
+      timeout=mock.ANY,
+  )
