@@ -1363,12 +1363,7 @@ def test_execute_sql_no_default_auth(
                     "end": datetime.date(2023, 1, 31),
                 }
             }],
-            [{
-                "x": (
-                    "{'start': datetime.date(2023, 1, 1), 'end':"
-                    " datetime.date(2023, 1, 31)}"
-                )
-            }],
+            [{"x": {"start": "2023-01-01", "end": "2023-01-31"}}],
             id="RANGE",
         ),
         pytest.param(
@@ -1379,6 +1374,48 @@ def test_execute_sql_no_default_auth(
             [{"x": {"name": "Alice", "age": 30}}],
             [{"x": {"name": "Alice", "age": 30}}],
             id="STRUCT",
+        ),
+        pytest.param(
+            (
+                "SELECT STRUCT(DATE '2025-07-21' AS placed, CAST(19.99 AS"
+                " NUMERIC) AS total) as x"
+            ),
+            [{
+                "x": {
+                    "placed": datetime.date(2025, 7, 21),
+                    "total": decimal.Decimal("19.99"),
+                }
+            }],
+            [{"x": {"placed": "2025-07-21", "total": "19.99"}}],
+            id="STRUCT_WITH_DATE_AND_NUMERIC",
+        ),
+        pytest.param(
+            (
+                "SELECT [TIMESTAMP '2025-07-21 10:30:45-07:00'] AS x,"
+                " [DATETIME '2025-07-21 14:30:45'] AS y"
+            ),
+            [{
+                "x": [
+                    datetime.datetime(
+                        2025, 7, 21, 17, 30, 45, tzinfo=datetime.timezone.utc
+                    )
+                ],
+                "y": [datetime.datetime(2025, 7, 21, 14, 30, 45)],
+            }],
+            [{
+                "x": ["2025-07-21 17:30:45+00:00"],
+                "y": ["2025-07-21 14:30:45"],
+            }],
+            id="ARRAY_OF_TIMESTAMP_AND_DATETIME",
+        ),
+        pytest.param(
+            (
+                "SELECT [STRUCT('Alice' AS name, DATE '2025-07-21' AS"
+                " joined)] AS x"
+            ),
+            [{"x": [{"name": "Alice", "joined": datetime.date(2025, 7, 21)}]}],
+            [{"x": [{"name": "Alice", "joined": "2025-07-21"}]}],
+            id="ARRAY_OF_STRUCT_WITH_DATE",
         ),
         pytest.param(
             "SELECT TIME '10:30:45' as x",
