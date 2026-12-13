@@ -327,67 +327,72 @@ class SqliteSessionService(BaseSessionService):
       config: GetSessionConfig | None = None,
   ) -> Session | None:
     async with self._get_db_connection() as db:
-      session_id = await self._resolve_session_id(
-          db, app_name, user_id, session_id
-      )
-      async with db.execute(
-          "SELECT state, update_time FROM sessions WHERE app_name=? AND"
-          " user_id=? AND id=?",
-          (app_name, user_id, session_id),
-      ) as cursor:
-        session_row = await cursor.fetchone()
-        if session_row is None:
-          return None
-        session_state = _decode_state(
-            session_row["state"], context="session state"
+      # Keep session metadata, events and scoped state on one read snapshot.
+      await db.execute("BEGIN")
+      try:
+        session_id = await self._resolve_session_id(
+            db, app_name, user_id, session_id
         )
-        last_update_time = session_row["update_time"]
+        async with db.execute(
+            "SELECT state, update_time FROM sessions WHERE app_name=? AND"
+            " user_id=? AND id=?",
+            (app_name, user_id, session_id),
+        ) as cursor:
+          session_row = await cursor.fetchone()
+          if session_row is None:
+            return None
+          session_state = _decode_state(
+              session_row["state"], context="session state"
+          )
+          last_update_time = session_row["update_time"]
 
-      # Build events query
-      query_parts = [
-          "SELECT event_data FROM events",
-          "WHERE app_name=? AND user_id=? AND session_id=?",
-      ]
-      params: list[Any] = [app_name, user_id, session_id]
+        # Build events query
+        query_parts = [
+            "SELECT event_data FROM events",
+            "WHERE app_name=? AND user_id=? AND session_id=?",
+        ]
+        params: list[Any] = [app_name, user_id, session_id]
 
-      if config and config.after_timestamp is not None:
-        query_parts.append("AND timestamp >= ?")
-        params.append(config.after_timestamp)
+        if config and config.after_timestamp is not None:
+          query_parts.append("AND timestamp >= ?")
+          params.append(config.after_timestamp)
 
-      # Break timestamp ties on rowid so tied events reload in append order.
-      query_parts.append("ORDER BY timestamp DESC, rowid DESC")
+        # Break timestamp ties on rowid so tied events reload in append order.
+        query_parts.append("ORDER BY timestamp DESC, rowid DESC")
 
-      if config and config.num_recent_events is not None:
-        query_parts.append("LIMIT ?")
-        params.append(config.num_recent_events)
+        if config and config.num_recent_events is not None:
+          query_parts.append("LIMIT ?")
+          params.append(config.num_recent_events)
 
-      if config and config.num_recent_events == 0:
-        event_rows: Iterable[sqlite3.Row] = []
-      else:
-        event_rows = await db.execute_fetchall(" ".join(query_parts), params)
-      storage_events_data = [row["event_data"] for row in event_rows]
+        if config and config.num_recent_events == 0:
+          event_rows: Iterable[sqlite3.Row] = []
+        else:
+          event_rows = await db.execute_fetchall(" ".join(query_parts), params)
+        storage_events_data = [row["event_data"] for row in event_rows]
 
-      # Fetch states from storage
-      app_state = await self._get_app_state(db, app_name)
-      user_state = await self._get_user_state(db, app_name, user_id)
+        # Fetch states from storage
+        app_state = await self._get_app_state(db, app_name)
+        user_state = await self._get_user_state(db, app_name, user_id)
 
-      # Merge states
-      merged_state = _merge_state(app_state, user_state, session_state)
+        # Merge states
+        merged_state = _merge_state(app_state, user_state, session_state)
 
-      # Deserialize events and reverse to chronological order
-      events = [
-          Event.model_validate_json(event_data)
-          for event_data in reversed(storage_events_data)
-      ]
+        # Deserialize events and reverse to chronological order
+        events = [
+            Event.model_validate_json(event_data)
+            for event_data in reversed(storage_events_data)
+        ]
 
-      return Session(
-          app_name=app_name,
-          user_id=user_id,
-          id=session_id,
-          state=merged_state,
-          events=events,
-          last_update_time=last_update_time,
-      )
+        return Session(
+            app_name=app_name,
+            user_id=user_id,
+            id=session_id,
+            state=merged_state,
+            events=events,
+            last_update_time=last_update_time,
+        )
+      finally:
+        await db.rollback()
 
   @override
   async def list_sessions(
