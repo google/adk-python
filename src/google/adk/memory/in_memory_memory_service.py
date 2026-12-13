@@ -90,6 +90,8 @@ class InMemoryMemoryService(BaseMemoryService):
     session event lists. Events added without a session ID are kept under the
     None key, which no caller-provided session ID can alias.
     """
+    self._session_update_times: dict[tuple[str, str, str], float] = {}
+    """Most recent known full snapshot revision for each scoped session."""
     self._deleted_memory_ids: dict[tuple[str, str], set[str]] = {}
     """Keys are (app_name, user_id). Values are sets of deleted memory_ids
     (event IDs) to prevent re-ingestion from subsequent session additions.
@@ -99,7 +101,17 @@ class InMemoryMemoryService(BaseMemoryService):
   async def add_session_to_memory(self, session: Session) -> None:
     user_key = _user_key(session.app_name, session.user_id)
 
+    revision_key = (session.app_name, session.user_id, session.id)
     with self._lock:
+      previous = self._session_update_times.get(revision_key)
+      # Zero is the default for sessions without a known storage timestamp.
+      # Preserve replacement semantics for such sessions and equal revisions.
+      if (
+          previous is not None
+          and session.last_update_time > 0
+          and session.last_update_time < previous
+      ):
+        return
       deleted_ids = self._deleted_memory_ids.get(user_key, set())
       self._session_events[user_key] = self._session_events.get(user_key, {})
       self._session_events[user_key][session.id] = [
@@ -109,6 +121,8 @@ class InMemoryMemoryService(BaseMemoryService):
           and event.content.parts
           and event.id not in deleted_ids
       ]
+      if session.last_update_time > 0:
+        self._session_update_times[revision_key] = session.last_update_time
 
   @override
   async def add_events_to_memory(
