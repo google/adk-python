@@ -1590,7 +1590,10 @@ class AnthropicLlm(BaseLlm):
         # HttpOptions.timeout is in milliseconds; Anthropic expects seconds.
         kwargs["timeout"] = http_opts.timeout / 1000
       if http_opts.extra_body is not None:
-        kwargs["extra_body"] = http_opts.extra_body
+        kwargs["extra_body"] = {
+            **kwargs.get("extra_body", {}),
+            **http_opts.extra_body,
+        }
 
     return kwargs
 

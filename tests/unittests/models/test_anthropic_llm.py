@@ -6558,7 +6558,14 @@ async def test_anthropic_llm_forwards_http_options_headers_and_timeout(
       ),
   )
 
-  with mock.patch.object(llm, "_get_anthropic_client", return_value=mock_client):
+  with (
+      mock.patch.object(
+          llm, "_get_anthropic_client", return_value=mock_client
+      ),
+      mock.patch.object(
+          anthropic_llm, "_client_rejects_sampling", return_value=False
+      ),
+  ):
     async for _ in llm.generate_content_async(llm_request):
       pass
 
@@ -6593,10 +6600,63 @@ async def test_claude_forwards_http_options_headers_and_timeout(
       ),
   )
 
-  with mock.patch.object(llm, "_get_anthropic_client", return_value=mock_client):
+  with (
+      mock.patch.object(
+          llm, "_get_anthropic_client", return_value=mock_client
+      ),
+      mock.patch.object(
+          anthropic_llm, "_client_rejects_sampling", return_value=False
+      ),
+  ):
     async for _ in llm.generate_content_async(llm_request):
       pass
 
   _, kwargs = mock_client.messages.create.call_args
   assert kwargs["extra_headers"] == {"x-request-id": "vertex-456"}
   assert kwargs["timeout"] == 1.5
+
+
+@pytest.mark.asyncio
+async def test_http_options_extra_body_merges_with_sampling_extra_body(
+    generate_content_response,
+):
+  """http_options.extra_body merges with sampling params rather than dropping them."""
+  mock_client = mock.MagicMock()
+  mock_client.messages.create = mock.AsyncMock(
+      return_value=generate_content_response
+  )
+  llm = AnthropicLlm(model="claude-3-5-sonnet-20241022")
+
+  llm_request = LlmRequest(
+      model="claude-3-5-sonnet-20241022",
+      contents=[
+          types.Content(
+              role="user", parts=[types.Part.from_text(text="Hello")]
+          )
+      ],
+      config=types.GenerateContentConfig(
+          temperature=0.3,
+          top_p=0.9,
+          http_options=types.HttpOptions(
+              extra_body={"custom_flag": True},
+          ),
+      ),
+  )
+
+  with (
+      mock.patch.object(
+          llm, "_get_anthropic_client", return_value=mock_client
+      ),
+      mock.patch.object(
+          anthropic_llm, "_client_rejects_sampling", return_value=False
+      ),
+  ):
+    async for _ in llm.generate_content_async(llm_request):
+      pass
+
+  _, kwargs = mock_client.messages.create.call_args
+  assert kwargs["extra_body"] == {
+      "temperature": 0.3,
+      "top_p": 0.9,
+      "custom_flag": True,
+  }
