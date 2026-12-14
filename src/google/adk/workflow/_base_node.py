@@ -144,8 +144,9 @@ class BaseNode(BaseModel, abc.ABC):
   """Schema to validate and coerce node output data.
 
   Validated with ``TypeAdapter``; a validated ``BaseModel`` is dumped to a
-  dict with ``None`` fields dropped. A raw ``dict`` JSON schema or a genai
-  ``Schema`` is accepted but never enforced.
+  dict, leaving out a ``None`` only where it is a model field's default (one
+  inside a dataclass or TypedDict value is still left out). A raw ``dict``
+  JSON schema or a genai ``Schema`` is accepted but never enforced.
 
   ``None`` means no output validation (the default). ``FunctionNode`` fills
   this in after construction from the wrapped function's return hint, so on
