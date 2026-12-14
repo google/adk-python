@@ -135,7 +135,7 @@ point, leaving it free to fall back.
 | Option | Type | Default | Description |
 | :--- | :--- | :--- | :--- |
 | `models` | `list[str \| BaseLlm]` | required | The models to try, in order. |
-| `retriable_status_codes` | `frozenset[int]` | `{429, 500, 502, 503, 504}` | Statuses that move on to the next model. |
+| `retriable_status_codes` | `frozenset[int]` | `{429, 500, 502, 503, 504, 529}` | Statuses that move on to the next model. |
 
 `models` must hold at least one entry; an empty list is rejected at
 construction. The first entry is the primary — it is what `capabilities`
@@ -144,15 +144,15 @@ models to try in `models` instead.
 
 `retriable_status_codes` defaults to the set ADK retries on, less 408 — see
 [How it works](#how-it-works) for why. Narrow it to fall back on rate limiting
-alone (`frozenset({429})`), or widen it for a provider that signals overload
-some other way:
+alone (`frozenset({429})`), or widen it to include `408` for a provider whose
+timeouts mean the request was dropped:
 
 ```python
 from google.adk.models import FallbackModel
 
 FallbackModel(
     models=['gemini-3.1-pro-preview', 'gemini-3.5-flash'],
-    retriable_status_codes=FallbackModel.DEFAULT_STATUS_CODES | {529},
+    retriable_status_codes=FallbackModel.DEFAULT_STATUS_CODES | {408},
 )
 ```
 
