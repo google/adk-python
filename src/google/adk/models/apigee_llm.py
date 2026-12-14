@@ -1186,6 +1186,31 @@ class CompletionsHTTPClient:
       yield response
 
 
+def _build_usage_metadata(
+    usage: dict[str, Any],
+) -> types.GenerateContentResponseUsageMetadata:
+  """Builds usage metadata from a Chat Completions usage payload."""
+  completion_details = usage.get('completion_tokens_details')
+  reasoning_tokens = (
+      completion_details.get('reasoning_tokens', 0)
+      if isinstance(completion_details, dict)
+      else 0
+  ) or 0
+  prompt_details = usage.get('prompt_tokens_details')
+  cached_tokens = (
+      prompt_details.get('cached_tokens', 0)
+      if isinstance(prompt_details, dict)
+      else 0
+  ) or 0
+  return types.GenerateContentResponseUsageMetadata(
+      prompt_token_count=usage.get('prompt_tokens', 0),
+      candidates_token_count=usage.get('completion_tokens', 0),
+      total_token_count=usage.get('total_tokens', 0),
+      thoughts_token_count=reasoning_tokens if reasoning_tokens else None,
+      cached_content_token_count=cached_tokens if cached_tokens else None,
+  )
+
+
 class ChatCompletionsResponseHandler:
   """Accumulates responses from the /chat/completions endpoint.
 
@@ -1253,16 +1278,8 @@ class ChatCompletionsResponseHandler:
     _, role = self._add_chat_completion_message(message)
     parts = self._get_content_parts()
 
-    usage = response.get('usage', {})
-    reasoning_tokens = (usage.get('completion_tokens_details', {}) or {}).get(
-        'reasoning_tokens', 0
-    ) or 0
-    usage_metadata = types.GenerateContentResponseUsageMetadata(
-        prompt_token_count=usage.get('prompt_tokens', 0),
-        candidates_token_count=usage.get('completion_tokens', 0),
-        total_token_count=usage.get('total_tokens', 0),
-        thoughts_token_count=reasoning_tokens if reasoning_tokens else None,
-    )
+    usage = response.get('usage') or {}
+    usage_metadata = _build_usage_metadata(usage)
     logprobs_result = _parse_logprobs(choice.get('logprobs'))
 
     custom_metadata = {}
@@ -1310,13 +1327,7 @@ class ChatCompletionsResponseHandler:
       if v is not None:
         self.custom_metadata[k] = v
 
-    usage_metadata = None
-    if self.usage:
-      usage_metadata = types.GenerateContentResponseUsageMetadata(
-          prompt_token_count=self.usage.get('prompt_tokens', 0),
-          candidates_token_count=self.usage.get('completion_tokens', 0),
-          total_token_count=self.usage.get('total_tokens', 0),
-      )
+    usage_metadata = _build_usage_metadata(self.usage) if self.usage else None
 
     choices = chunk.get('choices')
     if not choices:

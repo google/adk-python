@@ -1115,6 +1115,7 @@ def test_parse_response_usage_metadata() -> None:
           'completion_tokens': 5,
           'total_tokens': 15,
           'completion_tokens_details': {'reasoning_tokens': 4},
+          'prompt_tokens_details': {'cached_tokens': 3},
       },
   }
   llm_response = client._parse_response(response_dict)
@@ -1124,6 +1125,72 @@ def test_parse_response_usage_metadata() -> None:
   assert usage_metadata.candidates_token_count == 5
   assert usage_metadata.total_token_count == 15
   assert usage_metadata.thoughts_token_count == 4
+  assert usage_metadata.cached_content_token_count == 3
+
+
+def test_process_chunk_usage_metadata_matches_process_response() -> None:
+  """Tests that streaming chunks map reasoning and cached tokens like process_response."""
+  usage_payload = {
+      'prompt_tokens': 100,
+      'completion_tokens': 400,
+      'total_tokens': 500,
+      'completion_tokens_details': {'reasoning_tokens': 300},
+      'prompt_tokens_details': {'cached_tokens': 64},
+  }
+  non_streaming_handler = ChatCompletionsResponseHandler()
+  non_streaming_response = non_streaming_handler.process_response({
+      'choices': [{
+          'message': {'role': 'assistant', 'content': 'hello'},
+          'finish_reason': 'stop',
+      }],
+      'usage': usage_payload,
+  })
+
+  streaming_handler = ChatCompletionsResponseHandler()
+  chunks = [
+      {'choices': [{'delta': {'role': 'assistant', 'content': 'hello'}}]},
+      {
+          'choices': [{'delta': {}, 'finish_reason': 'stop'}],
+          'usage': usage_payload,
+      },
+  ]
+  streamed_responses = [r for chunk in chunks for r in streaming_handler.process_chunk(chunk)]
+  final_response = streamed_responses[-1]
+
+  assert final_response.usage_metadata == non_streaming_response.usage_metadata
+  assert final_response.usage_metadata is not None
+  assert final_response.usage_metadata.thoughts_token_count == 300
+  assert final_response.usage_metadata.cached_content_token_count == 64
+
+
+def test_process_chunk_trailing_usage_only_chunk() -> None:
+  """Tests that a trailing usage-only chunk preserves reasoning and cached tokens."""
+  handler = ChatCompletionsResponseHandler()
+  chunks = [
+      {
+          'choices': [
+              {'delta': {'role': 'assistant', 'content': 'hello'}, 'finish_reason': 'stop'}
+          ]
+      },
+      {
+          'choices': [],
+          'usage': {
+              'prompt_tokens': 20,
+              'completion_tokens': 10,
+              'total_tokens': 30,
+              'completion_tokens_details': {'reasoning_tokens': 6},
+              'prompt_tokens_details': {'cached_tokens': 12},
+          },
+      },
+  ]
+  responses = [r for chunk in chunks for r in handler.process_chunk(chunk)]
+  usage_metadata = responses[-1].usage_metadata
+  assert usage_metadata is not None
+  assert usage_metadata.prompt_token_count == 20
+  assert usage_metadata.candidates_token_count == 10
+  assert usage_metadata.total_token_count == 30
+  assert usage_metadata.thoughts_token_count == 6
+  assert usage_metadata.cached_content_token_count == 12
 
 
 @pytest.mark.asyncio
