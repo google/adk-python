@@ -40,6 +40,7 @@ from google.adk.workflow._retry_config import RetryConfig
 from google.adk.workflow._workflow import Workflow
 from google.adk.workflow.utils._replay_manager import ReplayManager
 from google.genai import types
+from pydantic import BaseModel
 import pytest
 
 from .workflow_testing_utils import create_runner
@@ -765,6 +766,138 @@ async def test_dynamic_node_use_as_output_with_interrupt():
       if e.node_info.path == 'wf/parent' and e.output is not None
   ]
   assert len(parent_outputs) == 0
+
+
+@pytest.mark.asyncio
+async def test_dynamic_node_use_as_output_propagates_to_downstream_node():
+  """A delegated child output reaches the next node without a return."""
+
+  @node(rerun_on_resume=True)
+  async def child(ctx, node_input):
+    return '10 folders'
+
+  @node(rerun_on_resume=True)
+  async def dispatch(ctx, node_input):
+    await ctx.run_node(child, node_input, use_as_output=True)
+
+  def receipt(node_input: str | None = None) -> str:
+    return 'Packed: ' + (node_input or 'MISSING_ORDER')
+
+  wf = Workflow(name='wf_delegated', edges=[(START, dispatch, receipt)])
+  ss = InMemorySessionService()
+  runner = create_runner(app_name='test', node=wf, session_service=ss)
+  session = await ss.create_session(app_name='test', user_id='u')
+  events = await _run(runner, ss, session, 'Please pack 10 folders.')
+  outputs = _outputs(events)
+  assert 'Packed: 10 folders' in outputs
+  assert 'Packed: MISSING_ORDER' not in outputs
+
+
+@pytest.mark.asyncio
+async def test_dynamic_node_use_as_output_validated_by_caller_schema():
+  """A delegated child output is coerced by the caller's output_schema."""
+
+  class Order(BaseModel):
+    count: int
+
+  @node(rerun_on_resume=True)
+  async def child(ctx, node_input):
+    return {'count': '10'}
+
+  @node(rerun_on_resume=True)
+  async def dispatch(ctx, node_input) -> Order:
+    await ctx.run_node(child, node_input, use_as_output=True)
+
+  def receipt(node_input: Any) -> dict[str, Any]:
+    return {'received': node_input}
+
+  wf = Workflow(name='wf_schema', edges=[(START, dispatch, receipt)])
+  ss = InMemorySessionService()
+  runner = create_runner(app_name='test', node=wf, session_service=ss)
+  session = await ss.create_session(app_name='test', user_id='u')
+  events = await _run(runner, ss, session, 'go')
+  outputs = _outputs(events)
+  assert {'received': {'count': 10}} in outputs
+  assert {'received': {'count': '10'}} not in outputs
+
+
+@pytest.mark.asyncio
+async def test_dynamic_node_use_as_output_failed_child_output_not_passed():
+  """A delegated child that fails after yielding does not pass its output."""
+
+  @node(rerun_on_resume=True)
+  async def child(ctx, node_input):
+    yield 'partial'
+    raise RuntimeError('child failed')
+
+  @node(rerun_on_resume=True)
+  async def dispatch(ctx, node_input):
+    with contextlib.suppress(DynamicNodeFailError):
+      await ctx.run_node(child, node_input, use_as_output=True)
+
+  def receipt(node_input: str | None = None) -> str:
+    return 'Packed: ' + (node_input or 'MISSING_ORDER')
+
+  wf = Workflow(name='wf_failed', edges=[(START, dispatch, receipt)])
+  ss = InMemorySessionService()
+  runner = create_runner(app_name='test', node=wf, session_service=ss)
+  session = await ss.create_session(app_name='test', user_id='u')
+  events = await _run(runner, ss, session, 'go')
+  outputs = _outputs(events)
+  assert 'Packed: MISSING_ORDER' in outputs
+  assert 'Packed: partial' not in outputs
+
+
+@pytest.mark.asyncio
+async def test_dynamic_node_use_as_output_explicit_return_wins():
+  """A value the caller returns after delegating is what its successor gets."""
+
+  @node(rerun_on_resume=True)
+  async def child(ctx, node_input):
+    return 'from child'
+
+  @node(rerun_on_resume=True)
+  async def dispatch(ctx, node_input):
+    await ctx.run_node(child, node_input, use_as_output=True)
+    return 'from dispatch'
+
+  def receipt(node_input: str | None = None) -> str:
+    return 'Packed: ' + (node_input or 'MISSING_ORDER')
+
+  wf = Workflow(name='wf_return', edges=[(START, dispatch, receipt)])
+  ss = InMemorySessionService()
+  runner = create_runner(app_name='test', node=wf, session_service=ss)
+  session = await ss.create_session(app_name='test', user_id='u')
+  events = await _run(runner, ss, session, 'go')
+  outputs = _outputs(events)
+  assert 'Packed: from dispatch' in outputs
+  assert 'Packed: from child' not in outputs
+
+
+@pytest.mark.asyncio
+async def test_dynamic_node_use_as_output_then_equal_ctx_output():
+  """Setting ctx.output to the delegated value after delegating works."""
+
+  @node(rerun_on_resume=True)
+  async def child(ctx, node_input):
+    return {'count': 10}
+
+  @node(rerun_on_resume=True)
+  async def dispatch(ctx, node_input):
+    await ctx.run_node(child, node_input, use_as_output=True)
+    ctx.output = {'count': 10}
+
+  def receipt(node_input: dict[str, int]) -> str:
+    return f'Packed: {node_input["count"]}'
+
+  wf = Workflow(name='wf_equal', edges=[(START, dispatch, receipt)])
+  ss = InMemorySessionService()
+  runner = create_runner(app_name='test', node=wf, session_service=ss)
+  session = await ss.create_session(app_name='test', user_id='u')
+  events = await _run(runner, ss, session, 'go')
+  outputs = _outputs(events)
+  assert outputs.count({'count': 10}) == 1
+  assert 'Packed: 10' in outputs
 
 
 # =========================================================================
