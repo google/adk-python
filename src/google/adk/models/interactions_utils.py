@@ -734,27 +734,36 @@ def _build_mcp_server_param(
 
 def _function_result_to_response(
     result: BaseModel | dict[str, Any] | list[Any] | str,
+    *,
+    is_error: bool | None = None,
 ) -> dict[str, Any]:
   """Convert a FunctionResultStep result into a FunctionResponse dict.
 
   The Interactions API types the result as a model, a list of content blocks,
   or a plain string, but types.FunctionResponse.response requires a dict. A
   dict is returned as-is; other non-dict shapes are wrapped under a 'result'
-  key.
+  key. When ``is_error`` is truthy, the response is ensured to carry an error
+  marker (``'error'``, truthy ``'isError'``, or truthy ``'is_error'``) so
+  downstream consumers and round-trips preserve the failure status.
   """
   if isinstance(result, dict):
-    return result
-  if isinstance(result, BaseModel):
-    return result.model_dump()
-  if isinstance(result, list):
-    items: list[Any] = []
-    for item in result:
-      if isinstance(item, BaseModel):
-        items.append(item.model_dump())
-      else:
-        items.append(item)
-    return {'result': items}
-  return {'result': result}
+    response: dict[str, Any] = result
+  elif isinstance(result, BaseModel):
+    response = result.model_dump()
+  elif isinstance(result, list):
+    items: list[Any] = [
+        item.model_dump() if isinstance(item, BaseModel) else item
+        for item in result
+    ]
+    return {'error': items} if is_error else {'result': items}
+  else:
+    return {'error': result} if is_error else {'result': result}
+
+  if is_error and not (
+      'error' in response or response.get('isError') or response.get('is_error')
+  ):
+    return {'error': response}
+  return response
 
 
 def _convert_interaction_contents_to_parts(
@@ -819,7 +828,9 @@ def _convert_interaction_step_to_parts(step: Step) -> list[types.Part]:
             function_response=types.FunctionResponse(
                 id=step.call_id or '',
                 name=step.name,
-                response=_function_result_to_response(step.result),
+                response=_function_result_to_response(
+                    step.result, is_error=step.is_error
+                ),
             )
         )
     ]
@@ -1273,11 +1284,18 @@ def _handle_function_result(
     extra_call_id = (delta.model_extra or {}).get('call_id')
     if isinstance(extra_call_id, str):
       call_id = extra_call_id
+  is_error = (
+      delta.is_error
+      if delta.is_error is not None
+      else (step.is_error if step is not None else None)
+  )
   part = types.Part(
       function_response=types.FunctionResponse(
           id=call_id or '',
           name=delta.name or (step.name if step is not None else None),
-          response=_function_result_to_response(delta.result),
+          response=_function_result_to_response(
+              delta.result, is_error=is_error
+          ),
       )
   )
   state.parts.append(part)

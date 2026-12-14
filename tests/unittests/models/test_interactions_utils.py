@@ -1329,6 +1329,67 @@ class TestConvertInteractionOutputToParts:
     assert wrapped[0]['type'] == 'text'
     assert wrapped[0]['text'] == 'hi'
 
+  @pytest.mark.parametrize(
+      'raw_result,expected_response',
+      [
+          ('permission denied', {'error': 'permission denied'}),
+          ('', {'error': ''}),
+          (
+              [{'type': 'text', 'text': 'failed'}],
+              {'error': [{'type': 'text', 'text': 'failed'}]},
+          ),
+          (
+              {'code': 403, 'message': 'denied'},
+              {'error': {'code': 403, 'message': 'denied'}},
+          ),
+          ({'error': 'already wrapped'}, {'error': 'already wrapped'}),
+          (
+              {'isError': True, 'content': [{'type': 'text', 'text': 'boom'}]},
+              {'isError': True, 'content': [{'type': 'text', 'text': 'boom'}]},
+          ),
+          (
+              {'is_error': True, 'detail': 'mcp v2 error'},
+              {'is_error': True, 'detail': 'mcp v2 error'},
+          ),
+      ],
+  )
+  def test_function_result_output_preserves_is_error_and_roundtrips(
+      self, raw_result, expected_response
+  ):
+    """is_error=True on FunctionResultStep preserves error status on round-trip."""
+    output = FunctionResultStep(
+        type='function_result',
+        call_id='call_err',
+        name='run_tool',
+        result=raw_result,
+        is_error=True,
+    )
+    result_list = interactions_utils._convert_interaction_step_to_parts(output)
+    part = result_list[0]
+    assert part.function_response.id == 'call_err'
+    assert part.function_response.name == 'run_tool'
+    assert part.function_response.response == expected_response
+
+    roundtripped = interactions_utils._convert_part_to_interaction_content(part)
+    assert roundtripped['is_error'] is True
+    assert roundtripped['call_id'] == 'call_err'
+
+  def test_function_result_output_error_worded_success_stays_non_error(self):
+    """Error-like text with is_error=False must not be reclassified as an error."""
+    output = FunctionResultStep(
+        type='function_result',
+        call_id='call_ok',
+        name='echo',
+        result='error failed permission denied',
+        is_error=False,
+    )
+    part = interactions_utils._convert_interaction_step_to_parts(output)[0]
+    assert part.function_response.response == {
+        'result': 'error failed permission denied'
+    }
+    roundtripped = interactions_utils._convert_part_to_interaction_content(part)
+    assert roundtripped['is_error'] is False
+
   def test_image_output_with_data(self):
     """Test converting image output with inline data."""
     output = ModelOutputStep(
@@ -2721,6 +2782,108 @@ class TestConvertInteractionEventToLlmResponse:
     )
     assert result is not None
     assert result.content.parts[0].function_response.id == ''
+
+  def test_function_result_delta_preserves_is_error(self):
+    """A function_result delta with is_error=True preserves error status."""
+    event = StepDelta(
+        event_type='step.delta',
+        index=0,
+        delta={
+            'type': 'function_result',
+            'call_id': 'call_err_delta',
+            'name': 'run_tool',
+            'result': 'permission denied',
+            'is_error': True,
+        },
+    )
+    state = interactions_utils._StreamState()
+    result = interactions_utils.convert_interaction_event_to_llm_response(
+        event, state, interaction_id='int_fr'
+    )
+    assert result is not None
+    part = result.content.parts[0]
+    assert part.function_response.id == 'call_err_delta'
+    assert part.function_response.response == {'error': 'permission denied'}
+    roundtripped = interactions_utils._convert_part_to_interaction_content(part)
+    assert roundtripped['is_error'] is True
+
+  def test_function_result_delta_inherits_is_error_from_step_start(self):
+    """When the delta omits is_error, it inherits is_error from step.start."""
+    state = interactions_utils._StreamState()
+    conv = interactions_utils.convert_interaction_event_to_llm_response
+    conv(
+        StepStart(
+            event_type='step.start',
+            index=2,
+            step=FunctionResultStep(
+                type='function_result',
+                call_id='call_step_err',
+                name='run_tool',
+                result='',
+                is_error=True,
+            ),
+        ),
+        state,
+        interaction_id='int_fr',
+    )
+    result = conv(
+        StepDelta(
+            event_type='step.delta',
+            index=2,
+            delta={
+                'type': 'function_result',
+                'result': {'code': 500},
+            },
+        ),
+        state,
+        interaction_id='int_fr',
+    )
+    assert result is not None
+    part = result.content.parts[0]
+    assert part.function_response.id == 'call_step_err'
+    assert part.function_response.response == {'error': {'code': 500}}
+    roundtripped = interactions_utils._convert_part_to_interaction_content(part)
+    assert roundtripped['is_error'] is True
+
+  def test_function_result_delta_explicit_false_overrides_step_start_is_error(
+      self,
+  ):
+    """An explicit is_error=False on the delta overrides step.start."""
+    state = interactions_utils._StreamState()
+    conv = interactions_utils.convert_interaction_event_to_llm_response
+    conv(
+        StepStart(
+            event_type='step.start',
+            index=2,
+            step=FunctionResultStep(
+                type='function_result',
+                call_id='call_override',
+                name='run_tool',
+                result='',
+                is_error=True,
+            ),
+        ),
+        state,
+        interaction_id='int_fr',
+    )
+    result = conv(
+        StepDelta(
+            event_type='step.delta',
+            index=2,
+            delta={
+                'type': 'function_result',
+                'result': {'ok': True},
+                'is_error': False,
+            },
+        ),
+        state,
+        interaction_id='int_fr',
+    )
+    assert result is not None
+    part = result.content.parts[0]
+    assert part.function_response.response == {'ok': True}
+    roundtripped = interactions_utils._convert_part_to_interaction_content(part)
+    assert roundtripped['is_error'] is False
 
   def test_grounding_accumulated_into_final_event(self):
     """Grounding from partial deltas is reattached to the final event."""
