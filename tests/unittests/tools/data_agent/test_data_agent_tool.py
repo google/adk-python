@@ -18,6 +18,7 @@ from unittest import mock
 from google.adk.tools.data_agent import data_agent_tool
 from google.adk.tools.data_agent.config import DataAgentToolConfig
 from google.adk.tools.tool_context import ToolContext
+from google.auth.credentials import Credentials
 import pytest
 import requests
 
@@ -95,13 +96,15 @@ def test_get_data_agent_info_success(mock_get_session, mock_get_endpoint):
       mock_session,
       "https://geminidataanalytics.googleapis.com",
   )
-  result = data_agent_tool.get_data_agent_info("agent_name", mock_creds)
+  result = data_agent_tool.get_data_agent_info(
+      "projects/p/locations/global/dataAgents/agent-1", mock_creds
+  )
   assert result["status"] == "SUCCESS"
   assert result["response"] == "agent_info"
-  mock_get_session.assert_called_once_with(mock_creds)
+  mock_get_session.assert_called_once_with(mock_creds, location="global")
   mock_get_endpoint.assert_called_once()
   mock_session.get.assert_called_once_with(
-      "https://geminidataanalytics.googleapis.com/v1/agent_name",
+      "https://geminidataanalytics.googleapis.com/v1/projects/p/locations/global/dataAgents/agent-1",
       headers={
           "Content-Type": "application/json",
           "x-goog-api-client": "GOOGLE_ADK gda-tool/get_data_agent_info",
@@ -126,12 +129,74 @@ def test_get_data_agent_info_exception(mock_get_session, mock_get_endpoint):
       mock_session,
       "https://geminidataanalytics.googleapis.com",
   )
-  result = data_agent_tool.get_data_agent_info("agent_name", mock_creds)
+  result = data_agent_tool.get_data_agent_info(
+      "projects/p/locations/global/dataAgents/agent-1", mock_creds
+  )
   assert result["status"] == "ERROR"
   assert "Get failed!" in result["error_details"]
-  mock_get_session.assert_called_once_with(mock_creds)
+  mock_get_session.assert_called_once_with(mock_creds, location="global")
   mock_get_endpoint.assert_called_once()
   mock_session.get.assert_called_once()
+
+
+# The first walks out of the dataAgents collection and reaches any other
+# method of the API. The rest put a dot or URL delimiter in the location
+# segment, which is substituted into the hostname, so each one sends the
+# request to a different host than the intended one.
+_ATTACKER_CONTROLLED_NAMES = [
+    "projects/../locations/../dataAgents/x",
+    "projects/p/locations/bucket.storage/dataAgents/a",
+    "projects/p/locations/x.attacker.example#/dataAgents/a",
+    "projects/p/locations/x.attacker.example?/dataAgents/a",
+    "projects/p/locations/x@attacker.example/dataAgents/a",
+]
+
+
+@pytest.mark.parametrize("attacker_name", _ATTACKER_CONTROLLED_NAMES)
+@mock.patch.object(
+    data_agent_tool._gda_stream_util, "get_gda_endpoint", autospec=True
+)
+@mock.patch.object(
+    data_agent_tool._gda_stream_util, "get_gda_session", autospec=True
+)
+def test_get_data_agent_info_refuses_attacker_controlled_name(
+    mock_get_session, mock_get_endpoint, attacker_name
+):
+  """No endpoint is resolved and no session is authorized for a bad name."""
+  result = data_agent_tool.get_data_agent_info(attacker_name, mock.Mock())
+
+  assert result["status"] == "ERROR"
+  assert "Invalid data_agent_name format" in result["error_details"]
+  mock_get_endpoint.assert_not_called()
+  mock_get_session.assert_not_called()
+
+
+@pytest.mark.parametrize("attacker_name", _ATTACKER_CONTROLLED_NAMES)
+@mock.patch.object(
+    data_agent_tool._gda_stream_util, "get_stream", autospec=True
+)
+@mock.patch.object(
+    data_agent_tool._gda_stream_util, "get_gda_session", autospec=True
+)
+def test_ask_data_agent_refuses_attacker_controlled_name(
+    mock_get_session, mock_get_stream, attacker_name
+):
+  """The credentials never reach a session built from an unvalidated name."""
+  mock_invocation_context = mock.Mock()
+  mock_invocation_context.session.state = {}
+
+  result = data_agent_tool.ask_data_agent(
+      attacker_name,
+      "query",
+      credentials=mock.Mock(),
+      tool_context=ToolContext(mock_invocation_context),
+      settings=DataAgentToolConfig(),
+  )
+
+  assert result["status"] == "ERROR"
+  assert "Invalid data_agent_name format" in result["error_details"]
+  mock_get_session.assert_not_called()
+  mock_get_stream.assert_not_called()
 
 
 @mock.patch.object(
@@ -913,6 +978,12 @@ async def test_await_lro_poll_invalid_json(fake_clock):
         "projects/p/locations/g/dataAgents/a\n",
         "projects/p/locations/g/dataAgents/..",
         "projects/../locations/../dataAgents/x",
+        "projects/proj:chat/locations/g/dataAgents/a",
+        "projects/p/locations/bucket.storage/dataAgents/a",
+        "projects/p/locations/us_central1/dataAgents/a",
+        "projects/p/locations/-us/dataAgents/a",
+        "projects/p/locations/us-/dataAgents/a",
+        f"projects/p/locations/{'a' * 64}/dataAgents/a",
     ],
 )
 def test_validate_data_agent_name_invalid(bad_name):
@@ -921,6 +992,18 @@ def test_validate_data_agent_name_invalid(bad_name):
   assert err is not None
   assert err["status"] == "ERROR"
   assert "Invalid data_agent_name format" in err["error_details"]
+
+
+@pytest.mark.parametrize(
+    "valid_name",
+    [
+        "projects/example.com:p/locations/global/dataAgents/a",
+        "projects/google.com:my-project/locations/us-central1/dataAgents/a",
+    ],
+)
+def test_validate_data_agent_name_accepts_domain_scoped_project(valid_name):
+  """Tests _validate_data_agent_name accepts domain-scoped project IDs."""
+  assert data_agent_tool._validate_data_agent_name(valid_name) is None
 
 
 @pytest.mark.asyncio
@@ -2472,3 +2555,167 @@ async def test_mutation_lro_poll_stamps_tool_header(
       headers=expected_headers,
       timeout=mock.ANY,
   )
+
+
+_NON_DNS_LABEL_LOCATIONS = [
+    "us_central1",
+    "bucket.storage",
+    "-us",
+    "us-",
+    "a" * 64,
+    "x.attacker.example#",
+    " ",
+    "us-central1\n",
+    123,
+]
+
+
+@mock.patch.object(
+    data_agent_tool._gda_stream_util, "get_gda_session", autospec=True
+)
+def test_list_accessible_data_agents_accepts_domain_scoped_project_id(
+    mock_get_session,
+):
+  """Tests list_accessible_data_agents accepts domain-scoped project IDs."""
+  mock_creds = mock.create_autospec(Credentials, instance=True)
+  mock_response = mock.create_autospec(requests.Response, instance=True)
+  mock_response.ok = True
+  mock_response.json.return_value = {"dataAgents": []}
+  mock_session = mock.create_autospec(requests.Session, instance=True)
+  mock_session.__enter__.return_value = mock_session
+  mock_session.get.return_value = mock_response
+  mock_get_session.return_value = (
+      mock_session,
+      "https://geminidataanalytics.googleapis.com",
+  )
+
+  result = data_agent_tool.list_accessible_data_agents(
+      "google.com:my-project", mock_creds
+  )
+
+  assert result["status"] == "SUCCESS"
+  assert (
+      mock_session.get.call_args.args[0]
+      == "https://geminidataanalytics.googleapis.com/v1/projects/"
+      "google.com:my-project/locations/global/dataAgents:listAccessible"
+  )
+
+
+@pytest.mark.parametrize("bad_location", _NON_DNS_LABEL_LOCATIONS)
+@mock.patch.object(
+    data_agent_tool._gda_stream_util, "get_gda_session", autospec=True
+)
+def test_list_accessible_data_agents_rejects_non_dns_label_location(
+    mock_get_session, bad_location
+):
+  """Tests list_accessible_data_agents rejects non-DNS-label locations."""
+  result = data_agent_tool.list_accessible_data_agents(
+      "test-project",
+      mock.create_autospec(Credentials, instance=True),
+      location=bad_location,
+  )
+
+  assert result["status"] == "ERROR"
+  assert "Invalid location format" in result["error_details"]
+  mock_get_session.assert_not_called()
+
+
+@pytest.mark.asyncio
+@mock.patch.object(
+    data_agent_tool._gda_stream_util, "get_gda_session", autospec=True
+)
+async def test_create_data_agent_accepts_domain_scoped_project_id(
+    mock_get_session,
+):
+  """Tests create_data_agent accepts domain-scoped project IDs."""
+  mock_creds = mock.create_autospec(Credentials, instance=True)
+  mock_response = mock.create_autospec(requests.Response, instance=True)
+  mock_response.ok = True
+  mock_response.json.return_value = {"done": True, "response": {"name": "a"}}
+  mock_session = mock.create_autospec(requests.Session, instance=True)
+  mock_session.__enter__.return_value = mock_session
+  mock_session.post.return_value = mock_response
+  mock_get_session.return_value = (
+      mock_session,
+      "https://geminidataanalytics.googleapis.com",
+  )
+
+  result = await data_agent_tool.create_data_agent(
+      "google.com:my-project",
+      "my-agent",
+      '{"displayName": "Test"}',
+      credentials=mock_creds,
+      settings=DataAgentToolConfig(enable_data_agent_modification=True),
+  )
+
+  assert result["status"] == "SUCCESS"
+  assert (
+      mock_session.post.call_args.args[0]
+      == "https://geminidataanalytics.googleapis.com/v1/projects/"
+      "google.com:my-project/locations/global/dataAgents"
+  )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bad_location", _NON_DNS_LABEL_LOCATIONS)
+@mock.patch.object(
+    data_agent_tool._gda_stream_util, "get_gda_session", autospec=True
+)
+async def test_create_data_agent_rejects_non_dns_label_location(
+    mock_get_session, bad_location
+):
+  """Tests create_data_agent rejects non-DNS-label locations."""
+  result = await data_agent_tool.create_data_agent(
+      "test-project",
+      "my-agent",
+      '{"displayName": "Test"}',
+      location=bad_location,
+      credentials=mock.create_autospec(Credentials, instance=True),
+      settings=DataAgentToolConfig(enable_data_agent_modification=True),
+  )
+
+  assert result["status"] == "ERROR"
+  assert "Invalid location format" in result["error_details"]
+  mock_get_session.assert_not_called()
+
+
+@mock.patch.object(
+    data_agent_tool._gda_stream_util, "get_gda_session", autospec=True
+)
+def test_list_accessible_data_agents_rejects_bad_location_in_settings(
+    mock_get_session,
+):
+  """Tests list_accessible_data_agents rejects a bad settings.location."""
+  result = data_agent_tool.list_accessible_data_agents(
+      "test-project",
+      mock.create_autospec(Credentials, instance=True),
+      settings=DataAgentToolConfig(location="x.attacker.example#"),
+  )
+
+  assert result["status"] == "ERROR"
+  assert "Invalid location format" in result["error_details"]
+  mock_get_session.assert_not_called()
+
+
+@pytest.mark.asyncio
+@mock.patch.object(
+    data_agent_tool._gda_stream_util, "get_gda_session", autospec=True
+)
+async def test_create_data_agent_rejects_bad_location_in_settings(
+    mock_get_session,
+):
+  """Tests create_data_agent rejects a bad settings.location."""
+  result = await data_agent_tool.create_data_agent(
+      "test-project",
+      "my-agent",
+      '{"displayName": "Test"}',
+      credentials=mock.create_autospec(Credentials, instance=True),
+      settings=DataAgentToolConfig(
+          enable_data_agent_modification=True,
+          location="x.attacker.example#",
+      ),
+  )
+
+  assert result["status"] == "ERROR"
+  assert "Invalid location format" in result["error_details"]
+  mock_get_session.assert_not_called()
