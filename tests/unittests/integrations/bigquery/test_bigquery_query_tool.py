@@ -1306,7 +1306,7 @@ def test_execute_sql_no_default_auth(
         pytest.param(
             "SELECT b'Hello World!' AS x",
             [{"x": b"Hello World!"}],
-            [{"x": "b'Hello World!'"}],
+            [{"x": "SGVsbG8gV29ybGQh"}],
             id="BYTES",
         ),
         pytest.param(
@@ -1330,7 +1330,7 @@ def test_execute_sql_no_default_auth(
         pytest.param(
             "SELECT INTERVAL 10 DAY as x",
             [{"x": dateutil.relativedelta.relativedelta(days=10)}],
-            [{"x": "relativedelta(days=+10)"}],
+            [{"x": "0-0 10 0:0:0"}],
             id="INTERVAL",
         ),
         pytest.param(
@@ -3100,3 +3100,66 @@ async def test_get_tools_binds_distinct_settings_per_toolset():
         declaration.parameters_json_schema
         == declarations[0].parameters_json_schema
     )
+
+
+def test_execute_sql_serializes_bytes_and_interval():
+  """Test execute_sql formats BYTES as base64 and INTERVAL as canonical Y-M D H:M:S."""
+  from dateutil.relativedelta import relativedelta
+
+  project = "my_project"
+  query = "SELECT x FROM t"
+  query_result = [
+      {
+          "raw_bytes": b"Hello World!",
+          "raw_bytearray": bytearray(b"\x00\xff"),
+          "pos_days": relativedelta(days=10),
+          "full_pos": relativedelta(
+              years=1,
+              months=2,
+              days=3,
+              hours=4,
+              minutes=5,
+              seconds=6,
+              microseconds=500000,
+          ),
+          "full_neg": relativedelta(
+              years=-1,
+              months=-2,
+              days=-3,
+              hours=-4,
+              minutes=-5,
+              seconds=-6,
+              microseconds=-250000,
+          ),
+      }
+  ]
+  credentials = mock.create_autospec(Credentials, instance=True)
+  tool_settings = BigQueryToolConfig()
+  tool_context = mock.create_autospec(ToolContext, instance=True)
+  tool_context.state.get.return_value = (
+      "test-bq-session-id",
+      "_anonymous_dataset",
+  )
+
+  with mock.patch.object(bigquery, "Client", autospec=True) as Client:
+    bq_client = Client.return_value
+    query_job = mock.create_autospec(bigquery.QueryJob)
+    query_job.statement_type = "SELECT"
+    bq_client.query.return_value = query_job
+    bq_client.query_and_wait.return_value = query_result
+
+    result = query_tool.execute_sql(
+        project, query, credentials, tool_settings, tool_context
+    )
+    assert result == {
+        "status": "SUCCESS",
+        "rows": [
+            {
+                "raw_bytes": "SGVsbG8gV29ybGQh",
+                "raw_bytearray": "AP8=",
+                "pos_days": "0-0 10 0:0:0",
+                "full_pos": "1-2 3 4:5:6.5",
+                "full_neg": "-1-2 -3 -4:5:6.25",
+            }
+        ],
+    }

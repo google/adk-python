@@ -14,6 +14,7 @@
 
 from __future__ import annotations
 
+import base64
 import collections
 import functools
 import json
@@ -27,6 +28,11 @@ import uuid
 from google.api_core import exceptions as api_exceptions
 from google.auth.credentials import Credentials
 from google.cloud import bigquery
+
+try:
+  from dateutil.relativedelta import relativedelta
+except ImportError:  # pragma: no cover
+  relativedelta = None  # type: ignore[assignment]
 
 from . import client
 from ...tools.tool_context import ToolContext
@@ -340,14 +346,7 @@ def _execute_sql(
     )
     rows = []
     for row in row_iterator:
-      row_values = {}
-      for key, val in row.items():
-        try:
-          # if the json serialization of the value succeeds, use it as is
-          json.dumps(val)
-        except (TypeError, ValueError, OverflowError):
-          val = str(val)
-        row_values[key] = val
+      row_values = {key: _serialize_bq_value(val) for key, val in row.items()}
       rows.append(row_values)
 
     result: dict[str, Any] = {"status": "SUCCESS", "rows": rows}
@@ -362,6 +361,39 @@ def _execute_sql(
         "status": "ERROR",
         "error_details": str(ex),
     }
+
+
+def _format_interval(val: Any) -> str:
+  """Formats a dateutil.relativedelta as BigQuery canonical '[sign]Y-M [sign]D [sign]H:M:S[.F]'."""
+  total_months = val.years * 12 + val.months
+  cal_sign = "-" if total_months < 0 else ""
+  abs_months = abs(total_months)
+  cal_str = f"{cal_sign}{abs_months // 12}-{abs_months % 12}"
+
+  total_us = (
+      (val.hours * 60 + val.minutes) * 60 + val.seconds
+  ) * 1_000_000 + val.microseconds
+  time_sign = "-" if total_us < 0 else ""
+  abs_us = abs(total_us)
+  total_s, us = divmod(abs_us, 1_000_000)
+  hours, rem_s = divmod(total_s, 3600)
+  minutes, seconds = divmod(rem_s, 60)
+  frac = f".{us:06d}".rstrip("0") if us else ""
+  return f"{cal_str} {val.days} {time_sign}{hours}:{minutes}:{seconds}{frac}"
+
+
+def _serialize_bq_value(val: Any) -> Any:
+  """Serializes BigQuery row values into JSON-safe representations."""
+  if isinstance(val, (bytes, bytearray)):
+    return base64.b64encode(val).decode("ascii")
+  if relativedelta is not None and isinstance(val, relativedelta):
+    return _format_interval(val)
+  try:
+    # if the json serialization of the value succeeds, use it as is
+    json.dumps(val)
+  except (TypeError, ValueError, OverflowError):
+    return str(val)
+  return val
 
 
 def execute_sql(
