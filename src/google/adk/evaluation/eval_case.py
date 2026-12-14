@@ -22,6 +22,7 @@ from pydantic import Field
 from pydantic import model_validator
 from typing_extensions import TypeAlias
 
+from ..events.event import Event
 from ..utils._function_call_names import REQUEST_CONFIRMATION_FUNCTION_CALL_NAME
 from ..utils._function_call_names import REQUEST_EUC_FUNCTION_CALL_NAME
 from .app_details import AppDetails
@@ -179,12 +180,22 @@ class SessionInput(EvalBaseModel):
   Artifacts are keyed by (app_name, user_id, session_id), so a fixed session id
   lets an eval case reach artifacts that were pre-loaded for that session. When
   unset, a random session id is generated per case. An existing session under
-  this id is reused as-is, so `state` only applies when the session has to be
-  created.
+  this id is reused as-is, so `state` and `events` only apply when the session
+  has to be created.
   """
 
   state: SessionState = Field(default_factory=dict)
   """The state of the session."""
+
+  events: list[Event] | None = Field(default=None)
+  """Optional pre-populated events to initialize the session with.
+
+  Events are marked as restored (stripping any ADK-internal metadata) and
+  appended through `session_service.append_event` after the session is
+  created, so `partial` events are dropped and each `state_delta` is applied.
+  The author of the last event can affect which agent handles the first turn.
+  Events are ignored when a pinned `session_id` names an existing session.
+  """
 
 
 StaticConversation: TypeAlias = list[Invocation]

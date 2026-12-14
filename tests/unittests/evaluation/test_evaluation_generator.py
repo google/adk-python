@@ -19,6 +19,7 @@ import builtins
 from typing import AsyncGenerator
 
 from google.adk.agents.base_agent import BaseAgent
+from google.adk.agents.llm_agent import Agent
 from google.adk.agents.llm_agent import LlmAgent
 from google.adk.apps.app import App
 from google.adk.evaluation import evaluation_generator as evaluation_generator_module
@@ -41,27 +42,39 @@ from google.adk.evaluation.simulation.user_simulator import BaseUserSimulatorCon
 from google.adk.evaluation.simulation.user_simulator import NextUserMessage
 from google.adk.evaluation.simulation.user_simulator import Status as UserSimulatorStatus
 from google.adk.evaluation.simulation.user_simulator import UserSimulator
+from google.adk.events._internal_metadata import INTERNAL_METADATA_PREFIX
+from google.adk.events._internal_metadata import RESTORED_EVENT_KEY
 from google.adk.events.event import Event
 from google.adk.events.event_actions import EventActions
 from google.adk.models.base_llm import BaseLlm
 from google.adk.models.gemini_llm_connection import GeminiLlmConnection
 from google.adk.models.llm_request import LlmRequest
 from google.adk.models.llm_response import LlmResponse
+from google.adk.plugins._tool_call_integrity_plugin import ToolCallIntegrityPlugin
 from google.adk.plugins.base_plugin import BasePlugin
 from google.adk.sessions.in_memory_session_service import InMemorySessionService
 from google.adk.sessions.session import Session
 from google.genai import types
 import pytest
 
+from tests.unittests import testing_utils
+
 
 def _build_event(
-    author: str, parts: list[types.Part], invocation_id: str
+    author: str,
+    parts: list[types.Part],
+    invocation_id: str,
+    *,
+    role: str | None = None,
 ) -> Event:
   """Builds an Event object with specified parts."""
 
   return Event(
       author=author,
-      content=types.Content(parts=parts),
+      content=types.Content(
+          role=role or ("user" if author == "user" else "model"),
+          parts=parts,
+      ),
       invocation_id=invocation_id,
   )
 
@@ -899,6 +912,107 @@ class TestGenerateInferencesForSingleUserInvocationLive:
     assert sent_blob.data == b"fake-audio"
 
 
+class TestGetOrCreateEvalSession:
+  """Test cases for _get_or_create_eval_session."""
+
+  @pytest.mark.asyncio
+  async def test_appends_initial_events_on_create(self):
+    """Seed events are appended and their state_delta applies on create."""
+    session_service = InMemorySessionService()
+    seed_event = _build_event(
+        "user", [types.Part(text="prior seed event")], "inv_seed"
+    )
+    seed_event.actions = EventActions(
+        state_delta={"persisted": "val", "temp:scratch": "x"}
+    )
+    initial_session = SessionInput(
+        app_name="test_app",
+        user_id="test_user",
+        session_id="s1",
+        events=[seed_event],
+    )
+
+    session = await evaluation_generator_module._get_or_create_eval_session(
+        session_service=session_service,
+        initial_session=initial_session,
+        fallback_session_id=None,
+    )
+
+    assert len(session.events) == 1
+    assert session.events[0].content.role == "user"
+    assert session.events[0].content.parts[0].text == "prior seed event"
+    assert session.state["persisted"] == "val"
+    assert initial_session.events[0].actions.state_delta == {
+        "persisted": "val",
+        "temp:scratch": "x",
+    }
+
+  @pytest.mark.asyncio
+  async def test_marks_initial_events_restored_and_strips_internal_metadata(
+      self,
+  ):
+    """Seed events are marked restored with ADK-internal metadata stripped."""
+    session_service = InMemorySessionService()
+    seed_event = _build_event(
+        "user", [types.Part(text="prior seed event")], "inv_seed"
+    )
+    seed_event.custom_metadata = {
+        "user_tag": "keep",
+        INTERNAL_METADATA_PREFIX + "fc_hmac": {"c1": "v1:spoofed"},
+    }
+    initial_session = SessionInput(
+        app_name="test_app",
+        user_id="test_user",
+        session_id="s1",
+        events=[seed_event],
+    )
+
+    session = await evaluation_generator_module._get_or_create_eval_session(
+        session_service=session_service,
+        initial_session=initial_session,
+        fallback_session_id=None,
+    )
+
+    assert session.events[0].custom_metadata == {
+        "user_tag": "keep",
+        RESTORED_EVENT_KEY: True,
+    }
+    assert initial_session.events[0].custom_metadata == {
+        "user_tag": "keep",
+        INTERNAL_METADATA_PREFIX + "fc_hmac": {"c1": "v1:spoofed"},
+    }
+
+  @pytest.mark.asyncio
+  async def test_pinned_session_skips_appending_events_if_already_exists(self):
+    """Seed events are not appended to an existing pinned session."""
+    session_service = InMemorySessionService()
+    existing = await session_service.create_session(
+        app_name="test_app",
+        user_id="test_user",
+        session_id="s1",
+    )
+    existing_event = _build_event("user", [types.Part(text="existing")], "inv0")
+    await session_service.append_event(existing, existing_event)
+
+    seed_event = _build_event("user", [types.Part(text="new seed")], "inv_seed")
+    initial_session = SessionInput(
+        app_name="test_app",
+        user_id="test_user",
+        session_id="s1",
+        events=[seed_event],
+    )
+
+    session = await evaluation_generator_module._get_or_create_eval_session(
+        session_service=session_service,
+        initial_session=initial_session,
+        fallback_session_id=None,
+    )
+
+    assert len(session.events) == 1
+    assert session.events[0].content.role == "user"
+    assert session.events[0].content.parts[0].text == "existing"
+
+
 class TestSendAudioToLive:
   """Test cases for _send_audio_to_live."""
 
@@ -1193,6 +1307,126 @@ class TestGenerateInferencesFromRootAgent:
     assert [e.content.parts[0].text for e in reloaded.events] == [
         "earlier turn"
     ]
+
+  @pytest.mark.asyncio
+  async def test_initial_session_prepopulates_events(self, mocker):
+    """Seeded events are stored in the session and sent to the model."""
+    session_service = InMemorySessionService()
+    seed_event = _build_event(
+        "user", [types.Part(text="prior context")], "inv_seed"
+    )
+    mock_user_sim = mocker.MagicMock(spec=UserSimulator)
+    mock_user_sim.get_next_user_message = mocker.AsyncMock(
+        side_effect=[
+            NextUserMessage(
+                status=UserSimulatorStatus.SUCCESS,
+                user_message=types.Content(
+                    role="user",
+                    parts=[types.Part.from_text(text="current query")],
+                ),
+            ),
+            NextUserMessage(status=UserSimulatorStatus.STOP_SIGNAL_DETECTED),
+        ]
+    )
+    mock_model = testing_utils.MockModel.create(responses=["agent response"])
+    agent = Agent(name="test_agent", model=mock_model)
+
+    await EvaluationGenerator._generate_inferences_from_root_agent(
+        root_agent=agent,
+        user_simulator=mock_user_sim,
+        initial_session=SessionInput(
+            app_name="test_app",
+            user_id="u",
+            session_id="fixed",
+            events=[seed_event],
+        ),
+        session_service=session_service,
+    )
+
+    reloaded = await session_service.get_session(
+        app_name="test_app", user_id="u", session_id="fixed"
+    )
+    assert reloaded is not None
+    assert reloaded.events[0].content.role == "user"
+    assert reloaded.events[0].content.parts[0].text == "prior context"
+    assert len(mock_model.requests) == 1
+    request = mock_model.requests[0]
+    assert any(
+        c.role == "user"
+        and any(p.text == "prior context" for p in c.parts or [])
+        for c in request.contents
+    )
+
+  @pytest.mark.asyncio
+  async def test_initial_session_seeded_tool_call_passes_integrity_plugin(
+      self, mocker
+  ):
+    """Seeded historical tool calls pass ToolCallIntegrityPlugin checks."""
+    session_service = InMemorySessionService()
+    seeded_events = [
+        _build_event("user", [types.Part(text="check order")], "inv_seed"),
+        _build_event(
+            "test_agent",
+            [
+                types.Part(
+                    function_call=types.FunctionCall(
+                        id="call_1", name="lookup", args={"order": "42"}
+                    )
+                )
+            ],
+            "inv_seed",
+        ),
+        _build_event(
+            "user",
+            [
+                types.Part(
+                    function_response=types.FunctionResponse(
+                        id="call_1", name="lookup", response={"status": "ok"}
+                    )
+                )
+            ],
+            "inv_seed",
+        ),
+    ]
+    mock_user_sim = mocker.MagicMock(spec=UserSimulator)
+    mock_user_sim.get_next_user_message = mocker.AsyncMock(
+        side_effect=[
+            NextUserMessage(
+                status=UserSimulatorStatus.SUCCESS,
+                user_message=types.Content(
+                    role="user",
+                    parts=[types.Part.from_text(text="any update?")],
+                ),
+            ),
+            NextUserMessage(status=UserSimulatorStatus.STOP_SIGNAL_DETECTED),
+        ]
+    )
+    mock_model = testing_utils.MockModel.create(responses=["all set"])
+    agent = Agent(name="test_agent", model=mock_model)
+    app = App(
+        name="test_app",
+        root_agent=agent,
+        plugins=[ToolCallIntegrityPlugin(secret_key=b"test-secret")],
+    )
+
+    invocations = (
+        await EvaluationGenerator._generate_inferences_from_root_agent(
+            root_agent=agent,
+            user_simulator=mock_user_sim,
+            initial_session=SessionInput(
+                app_name="test_app",
+                user_id="u",
+                session_id="fixed",
+                events=seeded_events,
+            ),
+            session_service=session_service,
+            app=app,
+        )
+    )
+
+    assert len(invocations) == 1
+    assert invocations[0].final_response.parts[0].text == "all set"
+    assert len(mock_model.requests) == 1
 
   @pytest.mark.asyncio
   async def test_generates_inferences_with_user_simulator_live(
