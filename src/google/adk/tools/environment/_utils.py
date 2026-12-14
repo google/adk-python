@@ -20,6 +20,7 @@ import asyncio
 from collections.abc import AsyncIterator
 import contextlib
 import threading
+from typing import Any
 from typing import TYPE_CHECKING
 import weakref
 
@@ -66,6 +67,15 @@ _env_locks: weakref.WeakKeyDictionary[
 _env_gates: weakref.WeakKeyDictionary[BaseEnvironment, _CloseGate] = (
     weakref.WeakKeyDictionary()
 )
+# Holders (Runners) that still need each environment. While any holder
+# remains, `close_if_initialized` leaves the environment open, so closing
+# one Runner cannot delete a workspace another Runner is still using --
+# whether they share one EnvironmentToolset or hold separate toolsets over
+# the same environment. Weak references, so a holder dropped without
+# releasing stops holding the environment once it is reclaimed.
+_env_holders: weakref.WeakKeyDictionary[
+    BaseEnvironment, weakref.WeakSet[Any]
+] = weakref.WeakKeyDictionary()
 # Guards both dictionaries and the counters of their values.
 _env_locks_lock = threading.Lock()
 _LOCK_POLL_INTERVAL_SECONDS = 0.01
@@ -223,16 +233,49 @@ async def ensure_initialized(
       environment.is_initialized = True
 
 
+def acquire_environment(environment: BaseEnvironment, holder: Any) -> None:
+  """Register *holder* as still needing *environment*.
+
+  While any holder is registered, ``close_if_initialized`` leaves the
+  environment open. Registering the same holder twice counts once.
+  """
+  with _env_locks_lock:
+    holders = _env_holders.get(environment)
+    if holders is None:
+      holders = weakref.WeakSet()
+      _env_holders[environment] = holders
+    holders.add(holder)
+
+
+def release_environment(environment: BaseEnvironment, holder: Any) -> None:
+  """Drop *holder*'s registration on *environment*, if it has one."""
+  with _env_locks_lock:
+    holders = _env_holders.get(environment)
+    if holders is not None:
+      holders.discard(holder)
+      if not holders:
+        _env_holders.pop(environment, None)
+
+
 async def close_if_initialized(environment: BaseEnvironment) -> None:
   """Close *environment* if it is initialized, and mark it uninitialized.
 
+  Does nothing while a holder registered with ``acquire_environment``
+  still needs the environment; the last holder's close closes it.
   Concurrent calls close the environment once. A close waits for the
   ``initialize`` calls that ``ensure_initialized`` has in flight, whatever
   user or session they are for, and calls that arrive meanwhile wait for the
   close. So a close neither runs during an initialization nor misses one
   that is about to mark the environment initialized.
   """
+  with _env_locks_lock:
+    if _env_holders.get(environment):
+      return
   async with _closing(environment), _env_lock(environment):
+    # A holder may have registered while this close waited for the lock.
+    with _env_locks_lock:
+      if _env_holders.get(environment):
+        return
     if environment.is_initialized:
       await environment.close()
       if environment.is_initialized:

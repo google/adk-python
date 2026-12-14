@@ -15,6 +15,7 @@
 import asyncio
 import contextlib
 import json
+from pathlib import Path
 from typing import Any
 from unittest.mock import patch
 
@@ -30,6 +31,8 @@ from google.adk.apps.app import App
 from google.adk.apps.app import EventsCompactionConfig
 from google.adk.apps.llm_event_summarizer import LlmEventSummarizer
 from google.adk.artifacts.in_memory_artifact_service import InMemoryArtifactService
+from google.adk.environment._base_environment import BaseEnvironment
+from google.adk.environment._base_environment import ExecutionResult
 from google.adk.events.event import Event
 from google.adk.features import FeatureName
 from google.adk.features._feature_registry import temporary_feature_override
@@ -44,6 +47,7 @@ import google.adk.runners as _runners_module
 from google.adk.sessions.in_memory_session_service import InMemorySessionService
 from google.adk.tools.agent_tool import AgentTool
 from google.adk.tools.base_toolset import BaseToolset
+from google.adk.tools.environment._environment_toolset import EnvironmentToolset
 from google.adk.tools.function_tool import FunctionTool
 from google.adk.tools.tool_configs import ToolArgsConfig
 from google.adk.tools.tool_context import ToolContext
@@ -503,6 +507,204 @@ def test_no_schema():
       ('root_agent', function_response_no_schema),
       ('root_agent', 'response2'),
   ]
+
+
+@mark.asyncio
+async def test_agent_tool_keeps_environment_shared_with_parent():
+  """The helper's runner closing must not close the parent's environment (#8368)."""
+
+  class CountingEnvironment(BaseEnvironment):
+
+    def __init__(self):
+      self.close_count = 0
+      self.is_initialized = True
+
+    @property
+    def working_dir(self):
+      return Path('/workspace')
+
+    async def initialize(self, *, ctx=None):
+      del ctx
+      self.is_initialized = True
+
+    async def close(self):
+      self.close_count += 1
+
+    async def execute(self, command, *, timeout=None, ctx=None):
+      del command, timeout, ctx
+      return ExecutionResult(exit_code=0)
+
+    async def read_file(self, path, *, ctx=None):
+      del path, ctx
+      return b''
+
+    async def write_file(self, path, content, *, ctx=None):
+      del path, content, ctx
+
+  environment = CountingEnvironment()
+  mock_model = testing_utils.MockModel.create(
+      responses=[
+          function_call_no_schema,
+          'response1',
+          'response2',
+      ]
+  )
+  tool_agent = Agent(
+      name='tool_agent',
+      model=mock_model,
+      tools=[EnvironmentToolset(environment=environment)],
+  )
+  root_agent = Agent(
+      name='root_agent',
+      model=mock_model,
+      tools=[
+          EnvironmentToolset(environment=environment),
+          AgentTool(agent=tool_agent),
+      ],
+  )
+  runner = testing_utils.InMemoryRunner(root_agent)
+
+  assert testing_utils.simplify_events(runner.run('test1')) == [
+      ('root_agent', function_call_no_schema),
+      ('root_agent', function_response_no_schema),
+      ('root_agent', 'response2'),
+  ]
+  # The AgentTool sub-runner has closed by now; the parent still holds the
+  # environment, so it must still be open.
+  assert environment.close_count == 0
+  assert environment.is_initialized
+
+  await runner.runner.close()
+  assert environment.close_count == 1
+
+
+def _counting_environment():
+  """An initialized environment that records how often it was closed."""
+
+  class CountingEnvironment(BaseEnvironment):
+
+    def __init__(self):
+      self.close_count = 0
+      self.is_initialized = True
+
+    @property
+    def working_dir(self):
+      return Path('/workspace')
+
+    async def initialize(self, *, ctx=None):
+      del ctx
+      self.is_initialized = True
+
+    async def close(self):
+      self.close_count += 1
+
+    async def execute(self, command, *, timeout=None, ctx=None):
+      del command, timeout, ctx
+      return ExecutionResult(exit_code=0)
+
+    async def read_file(self, path, *, ctx=None):
+      del path, ctx
+      return b''
+
+    async def write_file(self, path, content, *, ctx=None):
+      del path, content, ctx
+
+  return CountingEnvironment()
+
+
+@mark.asyncio
+async def test_agent_tool_only_child_environment_survives_between_calls():
+  """Only AgentTool children use the environment; the parent holds it (#8368).
+
+  The parent has no EnvironmentToolset of its own, so without the parent
+  runner holding the child's toolsets the environment closes when the first
+  nested runner closes -- a file written by one child call is gone by the
+  next. The parent close must then close it exactly once.
+  """
+  environment = _counting_environment()
+  mock_model = testing_utils.MockModel.create(
+      responses=[
+          function_call_no_schema,
+          'response1',
+          'response2',
+          function_call_no_schema,
+          'response1',
+          'response2',
+      ]
+  )
+  tool_agent = Agent(
+      name='tool_agent',
+      model=mock_model,
+      tools=[EnvironmentToolset(environment=environment)],
+  )
+  root_agent = Agent(
+      name='root_agent',
+      model=mock_model,
+      tools=[AgentTool(agent=tool_agent)],
+  )
+  runner = testing_utils.InMemoryRunner(root_agent)
+
+  runner.run('test1')
+  assert environment.close_count == 0
+  assert environment.is_initialized
+
+  runner.run('test2')
+  assert environment.close_count == 0
+  assert environment.is_initialized
+
+  await runner.runner.close()
+  assert environment.close_count == 1
+  assert not environment.is_initialized
+
+  # Closing the parent again must not close it a second time.
+  await runner.runner.close()
+  assert environment.close_count == 1
+
+
+@mark.asyncio
+async def test_agent_tool_child_raising_keeps_only_child_environment():
+  """A child that raises still leaves its environment for the next call."""
+  environment = _counting_environment()
+  should_fail = True
+
+  def fail_once(callback_context: CallbackContext):
+    del callback_context
+    nonlocal should_fail
+    if should_fail:
+      should_fail = False
+      raise RuntimeError('boom')
+
+  mock_model = testing_utils.MockModel.create(
+      responses=[
+          function_call_no_schema,
+          function_call_no_schema,
+          'response1',
+          'response2',
+      ]
+  )
+  tool_agent = Agent(
+      name='tool_agent',
+      model=mock_model,
+      tools=[EnvironmentToolset(environment=environment)],
+      before_agent_callback=fail_once,
+  )
+  root_agent = Agent(
+      name='root_agent',
+      model=mock_model,
+      tools=[AgentTool(agent=tool_agent)],
+  )
+  runner = testing_utils.InMemoryRunner(root_agent)
+
+  with pytest.raises(RuntimeError, match='boom'):
+    runner.run('test1')
+  assert environment.close_count == 0
+  assert environment.is_initialized
+
+  runner.run('test2')
+  assert environment.close_count == 0
+
+  await runner.runner.close()
+  assert environment.close_count == 1
 
 
 def test_use_plugins():
