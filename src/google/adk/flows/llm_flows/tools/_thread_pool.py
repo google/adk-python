@@ -25,6 +25,7 @@ from ....tools.base_tool import BaseTool
 from ....tools.function_tool import FunctionTool
 from ....tools.tool_context import ToolContext
 from ....utils._sync_runner import get_tool_thread_pool as get_tool_thread_pool
+from ....utils._sync_runner import is_sync_wrapped
 from ....utils._sync_runner import TOOL_THREAD_POOL_LOCK as TOOL_THREAD_POOL_LOCK
 from ....utils._sync_runner import TOOL_THREAD_POOLS as TOOL_THREAD_POOLS
 from ....utils._sync_runner import use_executor_for_sync_callables
@@ -46,6 +47,8 @@ def _is_sync_tool(tool: BaseTool) -> bool:
   if not hasattr(tool, 'func'):
     return False
   func = getattr(tool, 'func')
+  if is_sync_wrapped(func):
+    return True
   return not (
       inspect.iscoroutinefunction(func)
       or inspect.isasyncgenfunction(func)

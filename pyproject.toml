@@ -114,7 +114,7 @@ optional-dependencies.all = [
   "google-cloud-storage>=2.18,<4",
   "google-cloud-texttospeech>=2.37",
   "jinja2>=3.1.4,<4",
-  "k8s-agent-sandbox>=0.1.1.post3",
+  "k8s-agent-sandbox>=0.5,<2",
   "kubernetes>=29",
   "langgraph>=1.0.10,<2",
   "langgraph-checkpoint>=4.1.1,<5",
@@ -234,7 +234,7 @@ optional-dependencies.extensions = [
   "crewai[tools]; python_version>='3.11' and python_version<'3.12'", # For CrewaiTool; chromadb/pypika fail on 3.12+
   "docker>=7",                                                       # For ContainerCodeExecutor
   "google-cloud-firestore>=2.11,<3",                                 # For Firestore services
-  "k8s-agent-sandbox>=0.1.1.post3",
+  "k8s-agent-sandbox>=0.5,<2",
   "kubernetes>=29",
   "langgraph>=1.0.10,<2",
   "langgraph-checkpoint>=4.1.1,<5",                                  # LangGraph's own floor still admits unsafe checkpoint deserialization.
@@ -249,8 +249,8 @@ optional-dependencies.extensions = [
 ]
 optional-dependencies.fsspec = [
   # FsspecArtifactService; the storage backend (gcsfs, s3fs, adlfs, ...) is
-  # installed separately by the user. GCS Rapid bucket support is provided by
-  # gcsfs>=2026.3.0, which declares its own fsspec floor. Kept at >=2026.4 in
+  # installed separately by the user. GCS needs gcsfs>=2026.12.0, which
+  # declares its own fsspec floor. Kept at >=2026.4 in
   # the initial rollout to avoid transitive dependency churn; raise to >=2026.9
   # in a follow-up change to pick up fsspec's adaptive readahead prefetcher.
   "fsspec>=2026.4",
@@ -383,6 +383,7 @@ optional-dependencies.test = [
   "google-cloud-storage>=2.18,<4",
   "hypothesis>=6",
   "jinja2>=3.1.4,<4",
+  "k8s-agent-sandbox>=0.5,<2",
   "kubernetes>=29",
   "langchain-community>=0.3.17",
   "langgraph>=1.0.10,<2",

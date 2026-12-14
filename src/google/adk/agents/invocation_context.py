@@ -788,8 +788,8 @@ class InvocationContext(BaseModel):
 
     Should meet all following conditions to pause an invocation:
       1. The current event has an interrupt function call (either in
-         `long_running_tool_ids` or a legacy HITL `adk_request_input` /
-         `adk_request_credential` call).
+         `long_running_tool_ids` or an `adk_request_input` /
+         `adk_request_credential` / `adk_request_confirmation` call).
 
     Args:
       event: The current event.

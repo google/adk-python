@@ -1124,6 +1124,10 @@ class OpenAIResponsesLlm(BaseLlm):
     tier outside its range, or any tier for a model that takes no effort)
     raises ``ValueError`` while the request is assembled, before anything is
     sent to the backend.
+
+  ``GenerateContentConfig.stop_sequences`` is ignored with a logged warning:
+  the Responses API has no ``stop`` parameter. For an OpenAI-compatible backend
+  that accepts one, pass ``extra_request_args={'extra_body': {'stop': [...]}}``.
   """
 
   model: str = 'gpt-5'
@@ -1226,15 +1230,7 @@ class OpenAIResponsesLlm(BaseLlm):
     # the request (with a warning) when it would 400.
     _openai_common.strip_unsupported_sampling_params(kwargs, model)
     self._apply_model_options(kwargs)
-    # extra_request_args overrides computed top-level kwargs, but extra_body is
-    # merged so a user-supplied extra_body does not silently drop computed keys
-    # such as stop sequences.
-    extra_args = dict(self.extra_request_args)
-    extra_body: dict[str, Any] = {
-        **kwargs.get('extra_body', {}),
-        **extra_args.pop('extra_body', {}),
-    }
-    kwargs.update(extra_args)
+    kwargs.update(self.extra_request_args)
     # tool_choice is resolved here, after extra_request_args are merged, rather
     # than in _apply_config: tools may come from config.tools or from
     # extra_request_args, so resolving off the final kwargs['tools'] applies it
@@ -1245,8 +1241,6 @@ class OpenAIResponsesLlm(BaseLlm):
       tool_choice = _tool_choice(config)
       if tool_choice:
         kwargs['tool_choice'] = tool_choice
-    if extra_body:
-      kwargs['extra_body'] = extra_body
     return {key: value for key, value in kwargs.items() if value is not None}
 
   def _get_response_input(
@@ -1268,10 +1262,15 @@ class OpenAIResponsesLlm(BaseLlm):
     if config.max_output_tokens is not None:
       kwargs['max_output_tokens'] = config.max_output_tokens
     if config.stop_sequences:
-      kwargs['extra_body'] = {
-          **kwargs.get('extra_body', {}),
-          'stop': config.stop_sequences,
-      }
+      # The Responses API has no stop parameter and 400s on an unknown one, so
+      # drop it rather than fail every request.
+      logger.warning(
+          'Ignoring stop_sequences=%r: the OpenAI Responses API does not'
+          ' support stop sequences. For a compatible backend that accepts'
+          ' `stop`, pass it via extra_request_args={"extra_body": {"stop":'
+          ' [...]}}.',
+          config.stop_sequences,
+      )
     text = _response_text_config(config)
     if text:
       kwargs['text'] = text

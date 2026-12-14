@@ -121,7 +121,9 @@ class EnvironmentSimulationEngine:
         llm_name=config.simulation_model,
         llm_config=_simulation_model_configuration(config),
     )
-    self._state_store: dict[str, Any] = {}
+    # One store per (app_name, user_id, session_id), kept for the engine's
+    # lifetime because there is no session-end signal to release it on.
+    self._state_stores: dict[tuple[str, str, str], dict[str, Any]] = {}
     self._random_generator = random.Random()
     self._seeded_generators: dict[tuple[str, int], random.Random] = {}
     for c in config.tool_simulation_configs:
@@ -237,6 +239,12 @@ class EnvironmentSimulationEngine:
         task.cancel()
       await asyncio.gather(*pending_matches.values(), return_exceptions=True)
 
+  def _state_store_for(self, tool_context: Any) -> dict[str, Any]:
+    """Returns the simulated state store of the tool call's session."""
+    session = tool_context.session
+    key = (session.app_name, session.user_id, session.id)
+    return self._state_stores.setdefault(key, {})
+
   async def simulate(
       self, tool: BaseTool, args: dict[str, Any], tool_context: Any
   ) -> dict[str, Any] | None:
@@ -317,7 +325,7 @@ class EnvironmentSimulationEngine:
         args,
         tool_context,
         self._tool_connection_map,
-        self._state_store,
+        self._state_store_for(tool_context),
         self._environment_data,
         self._tracing,
     )

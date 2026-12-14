@@ -930,6 +930,76 @@ class TestMcpToolset:
     for tool in tools:
       assert tool.propagate_grounding_metadata is True
 
+  @pytest.mark.asyncio
+  async def test_get_tools_passes_include_output_schema_to_mcp_tools(self):
+    """Test that get_tools passes include_output_schema to each McpTool."""
+    mock_tools = [MockMCPTool("tool1"), MockMCPTool("tool2")]
+    for mock_tool in mock_tools:
+      mock_tool.outputSchema = {
+          "type": "object",
+          "properties": {"result": {"type": "string"}},
+      }
+    self.mock_session.list_tools = AsyncMock(
+        return_value=MockListToolsResult(mock_tools)
+    )
+
+    toolset = McpToolset(
+        connection_params=self.mock_stdio_params,
+        include_output_schema=False,
+    )
+    toolset._mcp_session_manager = self.mock_session_manager
+
+    tools = await toolset.get_tools()
+
+    assert len(tools) == 2
+    with temporary_feature_override(
+        FeatureName.JSON_SCHEMA_FOR_FUNC_DECL, True
+    ):
+      for tool in tools:
+        assert tool._get_declaration().response_json_schema is None
+
+  @pytest.mark.asyncio
+  async def test_get_tools_for_toolset_pickled_without_include_output_schema(
+      self,
+  ):
+    """Test a toolset restored without include_output_schema builds tools."""
+    output_schema = {
+        "type": "object",
+        "properties": {"result": {"type": "string"}},
+    }
+    mock_tool = MockMCPTool("tool1")
+    mock_tool.outputSchema = output_schema
+    self.mock_session.list_tools = AsyncMock(
+        return_value=MockListToolsResult([mock_tool])
+    )
+    toolset = McpToolset(connection_params=self.mock_stdio_params)
+    state = toolset.__getstate__()
+    del state["_include_output_schema"]
+    restored = McpToolset.__new__(McpToolset)
+    restored.__setstate__(state)
+    restored._mcp_session_manager = self.mock_session_manager
+
+    tools = await restored.get_tools()
+
+    assert len(tools) == 1
+    with temporary_feature_override(
+        FeatureName.JSON_SCHEMA_FOR_FUNC_DECL, True
+    ):
+      assert tools[0]._get_declaration().response_json_schema == output_schema
+
+  def test_from_config_with_include_output_schema(self):
+    """Test that from_config passes include_output_schema to the toolset."""
+    config = ToolArgsConfig(
+        sse_connection_params=SseConnectionParams(
+            url="https://example.com/sse"
+        ),
+        include_output_schema=True,
+    )
+
+    toolset = McpToolset.from_config(config, "")
+
+    assert toolset._include_output_schema is True
+
   def test_init_with_progress_callback_factory(self):
     """Test initialization with a ProgressCallbackFactory."""
 

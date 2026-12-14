@@ -1,5 +1,22 @@
 # Changelog
 
+## [2.16.1](https://github.com/google/adk-python/compare/v2.16.0...v2.16.1) (2026-12-09)
+
+
+### Highlights
+
+This release improves authentication resilience for API toolsets through automatic credential reloading and ensures forward compatibility for future Gemini Live models.
+
+* **Live**: Enjoy seamless support for Gemini 4 and later Live models out of the box. ([3e4a6a7](https://github.com/google/adk-python/commit/3e4a6a732bd91e97d6233f42e38642317e6d9d1a))
+* **Tools**: Avoid unexpected authentication failures with automatic reloads of mTLS certificates and service account tokens upon 401 errors. ([7296be4](https://github.com/google/adk-python/commit/7296be4605269e3bccce2af95ad07f65bc645d62))
+* **Tools**: Maintain uninterrupted service in GoogleApiToolset when mTLS client certificates are rotated. ([2cd8530](https://github.com/google/adk-python/commit/2cd85304c7a36734c4f547beeac4a792ad6d4c36))
+
+### Bug Fixes
+
+* **live:** use the Gemini 3 Live handling for Gemini 4 and later Live models ([3e4a6a7](https://github.com/google/adk-python/commit/3e4a6a732bd91e97d6233f42e38642317e6d9d1a))
+* **tools:** reload mTLS cert and service account token on 401 ([7296be4](https://github.com/google/adk-python/commit/7296be4605269e3bccce2af95ad07f65bc645d62))
+* **tools:** reload rotated mTLS client certs in GoogleApiToolset ([2cd8530](https://github.com/google/adk-python/commit/2cd85304c7a36734c4f547beeac4a792ad6d4c36))
+
 ## [2.16.0](https://github.com/google/adk-python/compare/v2.15.1...v2.16.0) (2026-12-03)
 
 ### Highlights

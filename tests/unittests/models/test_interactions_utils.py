@@ -4552,6 +4552,74 @@ async def test_generate_content_via_interactions_sends_tracking_headers_without_
   assert api_client.create_calls[0]['extra_headers'] == get_tracking_headers()
 
 
+@pytest.mark.parametrize('stream', [True, False])
+async def test_generate_content_via_interactions_default_dev_client_uses_v1beta(
+    stream: bool,
+    recorded_sleeps: list[float],
+):
+  """Default Developer API clients pass api_version='v1beta' on create and poll."""
+  del recorded_sleeps
+  if stream:
+    api_client = _FakeApiClient(_build_simple_text_stream())
+  else:
+    queued = _interaction_with_status('in_progress', interaction_id='int_q')
+    done = _interaction_with_status(
+        'completed', interaction_id='int_q', text='ready'
+    )
+    api_client = _FakeApiClient(interaction=queued, poll_results=[done])
+  api_client.vertexai = False
+  api_client.is_default_api_version = True
+
+  await _drain(
+      interactions_utils.generate_content_via_interactions(
+          api_client, _build_llm_request(), stream=stream
+      )
+  )
+
+  assert api_client.create_calls[0]['api_version'] == 'v1beta'
+  if not stream:
+    assert api_client.get_calls[0]['api_version'] == 'v1beta'
+
+
+@pytest.mark.parametrize(
+    ('vertexai', 'is_default', 'request_api_version', 'expected_api_version'),
+    [
+        (False, False, None, None),
+        (False, False, 'v1alpha', None),
+        (True, True, None, None),
+        (True, True, 'v1beta1', None),
+        (False, True, 'v1', 'v1'),
+        (False, True, 'v1alpha', 'v1alpha'),
+    ],
+)
+async def test_generate_content_via_interactions_api_version_precedence(
+    vertexai: bool,
+    is_default: bool,
+    request_api_version: str | None,
+    expected_api_version: str | None,
+):
+  """Developer API forwards explicit versions; Vertex and non-default clients omit api_version."""
+  api_client = _FakeApiClient(_build_simple_text_stream())
+  api_client.vertexai = vertexai
+  api_client.is_default_api_version = is_default
+  llm_request = _build_llm_request()
+  if request_api_version is not None:
+    llm_request.config.http_options = types.HttpOptions(
+        api_version=request_api_version
+    )
+
+  await _drain(
+      interactions_utils.generate_content_via_interactions(
+          api_client, llm_request, stream=True
+      )
+  )
+
+  if expected_api_version is None:
+    assert 'api_version' not in api_client.create_calls[0]
+  else:
+    assert api_client.create_calls[0]['api_version'] == expected_api_version
+
+
 class TestBuildInteractionsRequestLog:
   """Tests for build_interactions_request_log."""
 

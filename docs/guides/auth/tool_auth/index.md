@@ -172,7 +172,7 @@ sequenceDiagram
     App->>User: authorization URL
     User-->>App: redirect with the code
     App->>Flow: FunctionResponse with the filled config
-    Flow->>Tool: credential stored, the waiting call re-runs
+    Flow->>Tool: auth response stored, the waiting call re-runs
 ```
 
 1.  The tool asks `CredentialManager.get_auth_credential`. A raw credential that
@@ -185,11 +185,13 @@ sequenceDiagram
     stored, and an already-stored credential with an unredeemed code is ignored
     in memory until a new consent round overwrites it.
 2.  The tool calls `request_credential`. `AuthHandler.generate_auth_request`
-    builds the authorization URL for OAuth2 and OIDC schemes and writes it to
-    `exchanged_auth_credential.oauth2.auth_uri`, with the `state` and, when
-    `code_challenge_method` is `"S256"`, a PKCE `code_verifier`. The config is
-    parked in `event_actions.requested_auth_configs`, keyed by the id of the
-    tool call that is waiting.
+    builds the authorization URL for OAuth2 and OIDC schemes, writes it to
+    `exchanged_auth_credential.oauth2.auth_uri` with the `state` and, when
+    `code_challenge_method` is `"S256"`, a PKCE `code_verifier`, and strips
+    configured secrets, such as the OAuth2 `client_secret`, from a copy of the
+    config because the request is sent to the client and saved in the session.
+    The config is parked in `event_actions.requested_auth_configs`, keyed by the
+    id of the tool call that is waiting.
 3.  The flow emits a separate event holding one long-running function call named
     `adk_request_credential` per request. Its arguments are `functionCallId`,
     the waiting tool call, and `authConfig`, the config from step 2. Keys are
@@ -206,11 +208,19 @@ sequenceDiagram
     `adk_request_credential`); or a ready `accessToken` (retaining
     `oauth2.state` from the request whenever ADK generated one).
 6.  Before the next model call, the auth request processor matches the response
-    to its request, stores the credential under `temp:<credential_key>` in
-    session state — exchanging the authorization code for a token first, for
-    OAuth2 and OIDC — and re-executes the tool call that was waiting. If the
+    to its request, stores the auth response under `temp:<credential_key>` in
+    session state, and re-executes the tool call that was waiting. If the
     response is malformed or its `oauth2.state` does not match, the processor
-    logs the error and skips re-executing the tool.
+    logs the error and skips re-executing the tool. For OAuth2 and OIDC, an
+    authorization code is not exchanged here because the emitted request carries
+    no client secret. When the tool re-runs, `CredentialManager`, or
+    `tool_context.get_auth_response`, reads the stored response, re-attaches the
+    tool's configured client id and any client secret, exchanges the code for
+    tokens, and writes them back to `temp:<credential_key>` without the client
+    secret. `tool_context.get_auth_response` runs the token HTTP request
+    synchronously and blocks the calling thread, so `async def` tools should
+    prefer `AuthenticatedFunctionTool` or `BaseAuthenticatedTool`, which await
+    the exchange through `CredentialManager` off the event loop.
 
 Three details decide whether the resume works. The `FunctionResponse` id must be
 the id of the `adk_request_credential` call, not of the tool call waiting on it;

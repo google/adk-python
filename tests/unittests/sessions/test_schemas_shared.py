@@ -26,6 +26,7 @@ import pytest
 from sqlalchemy import Text
 from sqlalchemy.dialects import mysql
 from sqlalchemy.dialects import postgresql
+from sqlalchemy.dialects.mysql import mariadb
 
 
 def _dialect(name: str) -> mock.Mock:
@@ -50,6 +51,7 @@ def precise_timestamp():
     [
         ("postgresql", postgresql.JSON),
         ("mysql", mysql.LONGTEXT),
+        ("mariadb", mysql.LONGTEXT),
         ("sqlite", Text),
     ],
 )
@@ -210,3 +212,28 @@ def test_precise_timestamp_uses_datetime2_on_mssql():
   impl = ts.load_dialect_impl(mssql_dialect.dialect())
   assert isinstance(impl, mssql_dialect.DATETIME2)
   assert impl.precision == 6
+
+
+def test_dynamic_json_compiles_to_longtext_on_mariadb(
+    dynamic_json: DynamicJSON,
+) -> None:
+  """MariaDB compiles DynamicJSON to LONGTEXT."""
+  dialect = mariadb.MariaDBDialect()
+
+  impl = dynamic_json.load_dialect_impl(dialect)
+
+  assert isinstance(impl, mysql.LONGTEXT)
+  assert str(impl.compile(dialect=dialect)) == "LONGTEXT"
+
+
+def test_precise_timestamp_compiles_to_datetime6_on_mariadb(
+    precise_timestamp: PreciseTimestamp,
+) -> None:
+  """MariaDB compiles PreciseTimestamp to DATETIME(6)."""
+  dialect = mariadb.MariaDBDialect()
+
+  impl = precise_timestamp.load_dialect_impl(dialect)
+
+  assert isinstance(impl, mysql.DATETIME)
+  assert impl.fsp == 6
+  assert str(impl.compile(dialect=dialect)) == "DATETIME(6)"

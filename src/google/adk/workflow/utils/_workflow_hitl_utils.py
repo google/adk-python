@@ -59,9 +59,8 @@ def auth_interrupt_id(node_path: str) -> str:
 def parse_tool_confirmation(response: Any) -> ToolConfirmation:
   """Parses the user's answer to a tool or node confirmation request.
 
-  Resume validation against the `ToolConfirmation` schema yields a dict in
-  which the fields the user left out are None, so those are dropped to fall
-  back to the model defaults.
+  Fields that are None, such as explicit nulls or legacy payloads, are
+  dropped to fall back to the model defaults.
   """
   if isinstance(response, ToolConfirmation):
     return response
@@ -198,8 +197,8 @@ def create_auth_request_event(
   Returns:
     An Event containing an ``adk_request_credential`` function call.
   """
-  from ...auth._auth_resume import _oauth_credential_key
-  from ...auth._auth_resume import _oauth_state_key
+  from ...auth._auth_resume import oauth_credential_key
+  from ...auth._auth_resume import oauth_state_key
   from ...auth.auth_handler import AuthHandler
   from ...auth.auth_tool import AuthToolArguments
 
@@ -208,9 +207,9 @@ def create_auth_request_event(
   generated_credential = auth_request.exchanged_auth_credential
   if generated_credential and generated_credential.oauth2:
     if generated_credential.oauth2.state:
-      state[_oauth_state_key(interrupt_id)] = generated_credential.oauth2.state
+      state[oauth_state_key(interrupt_id)] = generated_credential.oauth2.state
     if generated_credential.oauth2.code_verifier:
-      state[_oauth_credential_key(interrupt_id)] = AuthCredential(
+      state[oauth_credential_key(interrupt_id)] = AuthCredential(
           auth_type=generated_credential.auth_type,
           oauth2=OAuth2Auth(
               code_verifier=generated_credential.oauth2.code_verifier,
