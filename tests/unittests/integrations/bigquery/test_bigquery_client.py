@@ -37,7 +37,9 @@ def test_bigquery_client_default():
   # Trigger the BigQuery client creation
   client = get_bigquery_client(
       project="test-gcp-project",
-      credentials=mock.create_autospec(Credentials, instance=True),
+      credentials=mock.create_autospec(
+          Credentials, instance=True, universe_domain="googleapis.com"
+      ),
   )
 
   # Verify that the client has the desired project set
@@ -61,7 +63,9 @@ def test_bigquery_client_project_set_explicit():
       # Trigger the BigQuery client creation
       client = get_bigquery_client(
           project="test-gcp-project",
-          credentials=mock.create_autospec(Credentials, instance=True),
+          credentials=mock.create_autospec(
+              Credentials, instance=True, universe_domain="googleapis.com"
+          ),
       )
 
       # If we are here that already means client creation did not call default
@@ -81,7 +85,9 @@ def test_bigquery_client_project_set_with_default_auth():
         google.auth, "default", autospec=True
     ) as mock_default_auth:
       # Simulate credentials
-      mock_creds = mock.create_autospec(Credentials, instance=True)
+      mock_creds = mock.create_autospec(
+          Credentials, instance=True, universe_domain="googleapis.com"
+      )
 
       # Simulate output of the default auth
       mock_default_auth.return_value = (mock_creds, "test-gcp-project")
@@ -114,7 +120,9 @@ def test_bigquery_client_project_set_with_env():
       # Trigger the BigQuery client creation
       client = get_bigquery_client(
           project=None,
-          credentials=mock.create_autospec(Credentials, instance=True),
+          credentials=mock.create_autospec(
+              Credentials, instance=True, universe_domain="googleapis.com"
+          ),
       )
 
       # If we are here that already means client creation did not call default
@@ -133,7 +141,9 @@ def test_bigquery_client_user_agent_default():
     # Trigger the BigQuery client creation
     get_bigquery_client(
         project="test-gcp-project",
-        credentials=mock.create_autospec(Credentials, instance=True),
+        credentials=mock.create_autospec(
+            Credentials, instance=True, universe_domain="googleapis.com"
+        ),
     )
 
     # Verify that the tracking user agent was set
@@ -150,7 +160,9 @@ def test_bigquery_client_user_agent_custom():
     # Trigger the BigQuery client creation
     get_bigquery_client(
         project="test-gcp-project",
-        credentials=mock.create_autospec(Credentials, instance=True),
+        credentials=mock.create_autospec(
+            Credentials, instance=True, universe_domain="googleapis.com"
+        ),
         user_agent="custom_user_agent",
     )
 
@@ -168,7 +180,9 @@ def test_bigquery_client_user_agent_custom_list():
     # Trigger the BigQuery client creation
     get_bigquery_client(
         project="test-gcp-project",
-        credentials=mock.create_autospec(Credentials, instance=True),
+        credentials=mock.create_autospec(
+            Credentials, instance=True, universe_domain="googleapis.com"
+        ),
         user_agent=["custom_user_agent1", "custom_user_agent2"],
     )
 
@@ -191,7 +205,9 @@ def test_bigquery_client_user_agent_visual_builder():
       # Trigger the BigQuery client creation
       get_bigquery_client(
           project="test-gcp-project",
-          credentials=mock.create_autospec(Credentials, instance=True),
+          credentials=mock.create_autospec(
+              Credentials, instance=True, universe_domain="googleapis.com"
+          ),
       )
 
       # Verify that the tracking user agent was set
@@ -215,7 +231,9 @@ def test_bigquery_client_user_agent_telemetry_surface():
     ) as mock_connection:
       get_bigquery_client(
           project="test-gcp-project",
-          credentials=mock.create_autospec(Credentials, instance=True),
+          credentials=mock.create_autospec(
+              Credentials, instance=True, universe_domain="googleapis.com"
+          ),
       )
 
       client_info_arg = mock_connection.call_args[1].get("client_info")
@@ -238,7 +256,9 @@ def test_bigquery_client_user_agent_telemetry_surface_takes_precedence():
     ) as mock_connection:
       get_bigquery_client(
           project="test-gcp-project",
-          credentials=mock.create_autospec(Credentials, instance=True),
+          credentials=mock.create_autospec(
+              Credentials, instance=True, universe_domain="googleapis.com"
+          ),
       )
 
       client_info_arg = mock_connection.call_args[1].get("client_info")
@@ -257,7 +277,9 @@ def test_bigquery_client_location_custom():
   # Trigger the BigQuery client creation
   client = get_bigquery_client(
       project="test-gcp-project",
-      credentials=mock.create_autospec(Credentials, instance=True),
+      credentials=mock.create_autospec(
+          Credentials, instance=True, universe_domain="googleapis.com"
+      ),
       location="us-central1",
   )
 
@@ -274,7 +296,9 @@ def test_bigquery_client_location_custom():
 @mock.patch.object(dataplex_v1, "CatalogServiceClient", autospec=True)
 def test_dataplex_client_default(mock_catalog_service_client):
   """Test get_dataplex_catalog_client with default user agent."""
-  mock_creds = mock.create_autospec(Credentials, instance=True)
+  mock_creds = mock.create_autospec(
+      Credentials, instance=True, universe_domain="googleapis.com"
+  )
 
   client = get_dataplex_catalog_client(credentials=mock_creds)
 
@@ -293,7 +317,9 @@ def test_dataplex_client_default(mock_catalog_service_client):
 @mock.patch.object(dataplex_v1, "CatalogServiceClient", autospec=True)
 def test_dataplex_client_custom_user_agent_str(mock_catalog_service_client):
   """Test get_dataplex_catalog_client with a custom user agent string."""
-  mock_creds = mock.create_autospec(Credentials, instance=True)
+  mock_creds = mock.create_autospec(
+      Credentials, instance=True, universe_domain="googleapis.com"
+  )
   custom_ua = "catalog_ua/1.0"
   expected_ua = f"{DP_USER_AGENT} {custom_ua}"
 
@@ -308,7 +334,9 @@ def test_dataplex_client_custom_user_agent_str(mock_catalog_service_client):
 @mock.patch.object(dataplex_v1, "CatalogServiceClient", autospec=True)
 def test_dataplex_client_custom_user_agent_list(mock_catalog_service_client):
   """Test get_dataplex_catalog_client with a custom user agent list."""
-  mock_creds = mock.create_autospec(Credentials, instance=True)
+  mock_creds = mock.create_autospec(
+      Credentials, instance=True, universe_domain="googleapis.com"
+  )
   custom_ua_list = ["catalog_ua", "catalog_ua_2.0"]
   expected_ua = f"{DP_USER_AGENT} {' '.join(custom_ua_list)}"
 
@@ -325,7 +353,9 @@ def test_dataplex_client_custom_user_agent_list_with_none(
     mock_catalog_service_client,
 ):
   """Test get_dataplex_catalog_client with a list containing None."""
-  mock_creds = mock.create_autospec(Credentials, instance=True)
+  mock_creds = mock.create_autospec(
+      Credentials, instance=True, universe_domain="googleapis.com"
+  )
   custom_ua_list = ["catalog_ua", None, "catalog_ua_2.0"]
   expected_ua = f"{DP_USER_AGENT} catalog_ua catalog_ua_2.0"
 
@@ -340,7 +370,9 @@ def test_dataplex_client_custom_user_agent_list_with_none(
 @mock.patch.object(dataplex_v1, "CatalogServiceClient", autospec=True)
 def test_dataplex_client_user_agent_visual_builder(mock_catalog_service_client):
   """Test Dataplex client user agent when visual builder flag is set."""
-  mock_creds = mock.create_autospec(Credentials, instance=True)
+  mock_creds = mock.create_autospec(
+      Credentials, instance=True, universe_domain="googleapis.com"
+  )
   token = _is_visual_builder.set(True)
   try:
     get_dataplex_catalog_client(credentials=mock_creds)
@@ -361,7 +393,9 @@ def test_dataplex_client_user_agent_telemetry_surface(
     mock_catalog_service_client,
 ):
   """Test Dataplex client user agent when telemetry surface is set."""
-  mock_creds = mock.create_autospec(Credentials, instance=True)
+  mock_creds = mock.create_autospec(
+      Credentials, instance=True, universe_domain="googleapis.com"
+  )
   token = _telemetry_surface.set("my-surface")
   try:
     get_dataplex_catalog_client(credentials=mock_creds)
@@ -382,7 +416,9 @@ def test_dataplex_client_user_agent_telemetry_surface_takes_precedence(
     mock_catalog_service_client,
 ):
   """Test _telemetry_surface takes precedence over _is_visual_builder."""
-  mock_creds = mock.create_autospec(Credentials, instance=True)
+  mock_creds = mock.create_autospec(
+      Credentials, instance=True, universe_domain="googleapis.com"
+  )
   vb_token = _is_visual_builder.set(True)
   surface_token = _telemetry_surface.set("my-surface")
   try:
