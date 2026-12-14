@@ -14,10 +14,7 @@
 
 from __future__ import annotations
 
-from typing import List
-from typing import Optional
 from typing import TYPE_CHECKING
-from typing import Union
 
 from google.api_core.gapic_v1 import client_info as gapic_client_info
 from google.auth.credentials import Credentials
@@ -46,10 +43,10 @@ _DATAPLEX_REQUIRED = (
 
 def get_bigquery_client(
     *,
-    project: Optional[str],
+    project: str | None,
     credentials: Credentials,
-    location: Optional[str] = None,
-    user_agent: Optional[Union[str, List[Optional[str]]]] = None,
+    location: str | None = None,
+    user_agent: str | list[str | None] | None = None,
 ) -> bigquery.Client:
   """Get a BigQuery client.
 
@@ -89,7 +86,7 @@ def get_bigquery_client(
 def get_dataplex_catalog_client(
     *,
     credentials: Credentials,
-    user_agent: Optional[Union[str, List[Optional[str]]]] = None,
+    user_agent: str | list[str | None] | None = None,
 ) -> dataplex_v1.CatalogServiceClient:
   """Get a Dataplex CatalogServiceClient with minimal necessary arguments.
 

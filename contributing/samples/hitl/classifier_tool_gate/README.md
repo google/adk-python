@@ -8,7 +8,7 @@ The agent manages a small customer database through two tools: `run_sql` and `se
 
 `FunctionTool(require_confirmation=...)` decides per tool, or with code you write for each tool. A classifier decides from the arguments, so one question covers every tool: a `SELECT` through `run_sql` runs, and a `DELETE` through the same tool asks first.
 
-This sample uses `LlmClassifier`, which answers with any `BaseLlm`. A dedicated decision model answers faster, which matters for a check that runs before every tool call, and can be swapped in without other changes.
+This sample uses `GeminiDecisionsClassifier`, which calls the Gemini Decisions API (`gemini-decision-1`) in a single forward pass, making it fast enough for a check that runs before every tool call. Set `GOOGLE_API_KEY` or `GEMINI_API_KEY` to run it, or swap in any other `BaseClassifier`, such as `LlmClassifier`, without other changes.
 
 ## Sample Inputs
 
@@ -28,7 +28,7 @@ This sample uses `LlmClassifier`, which answers with any `BaseLlm`. A dedicated 
 
    ```python
    tool_gate = create_tool_gate_callback(
-       classifier=LlmClassifier(model="gemini-3.5-flash"),
+       classifier=GeminiDecisionsClassifier(),
        instructions="Would this tool call delete or change data, or contact a customer?",
        on_threshold_exceeded="confirm",
    )
@@ -45,4 +45,4 @@ This sample uses `LlmClassifier`, which answers with any `BaseLlm`. A dedicated 
 
 If the classifier raises, the gate treats the call as risky and blocks it or asks the user, so an outage can't let a risky call through.
 
-`LlmClassifier` probabilities are the model's stated values, not measured frequencies, and the right threshold differs between classifiers. Pick `threshold` from an evaluation set of calls you expect to pass and to stop.
+Probabilities from `GeminiDecisionsClassifier` are calibrated, while `LlmClassifier` reports the model's stated values, and the right threshold differs by task and classifier. Pick `threshold` from an evaluation set of calls you expect to pass and to stop.

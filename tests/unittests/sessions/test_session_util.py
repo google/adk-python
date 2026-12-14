@@ -24,6 +24,7 @@ import logging
 
 from google.adk.events.event import Event
 from google.adk.sessions._session_util import decode_model
+from google.adk.sessions._session_util import derive_scoped_session_id
 from google.adk.sessions._session_util import event_fields_not_stored
 from google.adk.sessions._session_util import extract_state_delta
 from google.adk.sessions._session_util import make_json_safe_state
@@ -221,3 +222,41 @@ class TestEventFieldsNotStored:
       )
 
     assert not caplog.records
+
+
+class TestDeriveScopedSessionId:
+  """Tests for derive_scoped_session_id utility."""
+
+  def test_is_deterministic_and_stable(self) -> None:
+    """The same triple always yields the same SHA-256 hex digest."""
+    expected = (
+        "8c95b75b65efd3d1ddd363cfdcb7d1d4bdd9a747aa8f505a887b1dc217fca0e2"
+    )
+    assert derive_scoped_session_id("app", "alice", "session-id") == expected
+    assert derive_scoped_session_id("app", "alice", "session-id") == expected
+
+  def test_separates_users_and_apps(self) -> None:
+    """Identical session IDs under different users or apps differ."""
+    alice_id = derive_scoped_session_id("app_one", "alice", "shared-id")
+    bob_id = derive_scoped_session_id("app_one", "bob", "shared-id")
+    other_app_id = derive_scoped_session_id("app_two", "alice", "shared-id")
+
+    assert len({alice_id, bob_id, other_app_id}) == 3
+
+  @pytest.mark.parametrize(
+      ("first_triple", "second_triple"),
+      [
+          (("app", "alice", "bob|s1"), ("app", "alice|bob", "s1")),
+          (("app|alice", "bob", "s1"), ("app", "alice|bob", "s1")),
+          (("app", "alice", "1:x"), ("app", "alice|1:x", "")),
+      ],
+  )
+  def test_avoids_separator_collisions(
+      self,
+      first_triple: tuple[str, str, str],
+      second_triple: tuple[str, str, str],
+  ) -> None:
+    """Length-prefixing prevents delimiter collisions across components."""
+    assert derive_scoped_session_id(*first_triple) != derive_scoped_session_id(
+        *second_triple
+    )

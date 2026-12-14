@@ -15,9 +15,6 @@
 from __future__ import annotations
 
 import logging
-from typing import List
-from typing import Optional
-from typing import Union
 
 from ...auth.auth_credential import ServiceAccount
 from ..base_toolset import ToolPredicate
@@ -32,18 +29,19 @@ class BigQueryToolset(GoogleApiToolset):
   Args:
     client_id: OAuth2 client ID for authentication.
     client_secret: OAuth2 client secret for authentication.
-    tool_filter: Optional filter to include only specific tools or use a predicate function.
+    tool_filter: Optional filter to include only specific tools or use a
+      predicate function.
     service_account: Optional service account for authentication.
     tool_name_prefix: Optional prefix to add to all tool names in this toolset.
   """
 
   def __init__(
       self,
-      client_id: Optional[str] = None,
-      client_secret: Optional[str] = None,
-      tool_filter: Optional[Union[ToolPredicate, List[str]]] = None,
-      service_account: Optional[ServiceAccount] = None,
-      tool_name_prefix: Optional[str] = None,
+      client_id: str | None = None,
+      client_secret: str | None = None,
+      tool_filter: ToolPredicate | list[str] | None = None,
+      service_account: ServiceAccount | None = None,
+      tool_name_prefix: str | None = None,
   ):
     super().__init__(
         "bigquery",
@@ -62,18 +60,19 @@ class CalendarToolset(GoogleApiToolset):
   Args:
     client_id: OAuth2 client ID for authentication.
     client_secret: OAuth2 client secret for authentication.
-    tool_filter: Optional filter to include only specific tools or use a predicate function.
+    tool_filter: Optional filter to include only specific tools or use a
+      predicate function.
     service_account: Optional service account for authentication.
     tool_name_prefix: Optional prefix to add to all tool names in this toolset.
   """
 
   def __init__(
       self,
-      client_id: Optional[str] = None,
-      client_secret: Optional[str] = None,
-      tool_filter: Optional[Union[ToolPredicate, List[str]]] = None,
-      service_account: Optional[ServiceAccount] = None,
-      tool_name_prefix: Optional[str] = None,
+      client_id: str | None = None,
+      client_secret: str | None = None,
+      tool_filter: ToolPredicate | list[str] | None = None,
+      service_account: ServiceAccount | None = None,
+      tool_name_prefix: str | None = None,
   ):
     super().__init__(
         "calendar",
@@ -92,18 +91,19 @@ class GmailToolset(GoogleApiToolset):
   Args:
     client_id: OAuth2 client ID for authentication.
     client_secret: OAuth2 client secret for authentication.
-    tool_filter: Optional filter to include only specific tools or use a predicate function.
+    tool_filter: Optional filter to include only specific tools or use a
+      predicate function.
     service_account: Optional service account for authentication.
     tool_name_prefix: Optional prefix to add to all tool names in this toolset.
   """
 
   def __init__(
       self,
-      client_id: Optional[str] = None,
-      client_secret: Optional[str] = None,
-      tool_filter: Optional[Union[ToolPredicate, List[str]]] = None,
-      service_account: Optional[ServiceAccount] = None,
-      tool_name_prefix: Optional[str] = None,
+      client_id: str | None = None,
+      client_secret: str | None = None,
+      tool_filter: ToolPredicate | list[str] | None = None,
+      service_account: ServiceAccount | None = None,
+      tool_name_prefix: str | None = None,
   ):
     super().__init__(
         "gmail",
@@ -122,18 +122,19 @@ class YoutubeToolset(GoogleApiToolset):
   Args:
     client_id: OAuth2 client ID for authentication.
     client_secret: OAuth2 client secret for authentication.
-    tool_filter: Optional filter to include only specific tools or use a predicate function.
+    tool_filter: Optional filter to include only specific tools or use a
+      predicate function.
     service_account: Optional service account for authentication.
     tool_name_prefix: Optional prefix to add to all tool names in this toolset.
   """
 
   def __init__(
       self,
-      client_id: Optional[str] = None,
-      client_secret: Optional[str] = None,
-      tool_filter: Optional[Union[ToolPredicate, List[str]]] = None,
-      service_account: Optional[ServiceAccount] = None,
-      tool_name_prefix: Optional[str] = None,
+      client_id: str | None = None,
+      client_secret: str | None = None,
+      tool_filter: ToolPredicate | list[str] | None = None,
+      service_account: ServiceAccount | None = None,
+      tool_name_prefix: str | None = None,
   ):
     super().__init__(
         "youtube",
@@ -152,18 +153,19 @@ class SlidesToolset(GoogleApiToolset):
   Args:
     client_id: OAuth2 client ID for authentication.
     client_secret: OAuth2 client secret for authentication.
-    tool_filter: Optional filter to include only specific tools or use a predicate function.
+    tool_filter: Optional filter to include only specific tools or use a
+      predicate function.
     service_account: Optional service account for authentication.
     tool_name_prefix: Optional prefix to add to all tool names in this toolset.
   """
 
   def __init__(
       self,
-      client_id: Optional[str] = None,
-      client_secret: Optional[str] = None,
-      tool_filter: Optional[Union[ToolPredicate, List[str]]] = None,
-      service_account: Optional[ServiceAccount] = None,
-      tool_name_prefix: Optional[str] = None,
+      client_id: str | None = None,
+      client_secret: str | None = None,
+      tool_filter: ToolPredicate | list[str] | None = None,
+      service_account: ServiceAccount | None = None,
+      tool_name_prefix: str | None = None,
   ):
     super().__init__(
         "slides",
@@ -182,18 +184,19 @@ class SheetsToolset(GoogleApiToolset):
   Args:
     client_id: OAuth2 client ID for authentication.
     client_secret: OAuth2 client secret for authentication.
-    tool_filter: Optional filter to include only specific tools or use a predicate function.
+    tool_filter: Optional filter to include only specific tools or use a
+      predicate function.
     service_account: Optional service account for authentication.
     tool_name_prefix: Optional prefix to add to all tool names in this toolset.
   """
 
   def __init__(
       self,
-      client_id: Optional[str] = None,
-      client_secret: Optional[str] = None,
-      tool_filter: Optional[Union[ToolPredicate, List[str]]] = None,
-      service_account: Optional[ServiceAccount] = None,
-      tool_name_prefix: Optional[str] = None,
+      client_id: str | None = None,
+      client_secret: str | None = None,
+      tool_filter: ToolPredicate | list[str] | None = None,
+      service_account: ServiceAccount | None = None,
+      tool_name_prefix: str | None = None,
   ):
     super().__init__(
         "sheets",
@@ -212,18 +215,19 @@ class DocsToolset(GoogleApiToolset):
   Args:
     client_id: OAuth2 client ID for authentication.
     client_secret: OAuth2 client secret for authentication.
-    tool_filter: Optional filter to include only specific tools or use a predicate function.
+    tool_filter: Optional filter to include only specific tools or use a
+      predicate function.
     service_account: Optional service account for authentication.
     tool_name_prefix: Optional prefix to add to all tool names in this toolset.
   """
 
   def __init__(
       self,
-      client_id: Optional[str] = None,
-      client_secret: Optional[str] = None,
-      tool_filter: Optional[Union[ToolPredicate, List[str]]] = None,
-      service_account: Optional[ServiceAccount] = None,
-      tool_name_prefix: Optional[str] = None,
+      client_id: str | None = None,
+      client_secret: str | None = None,
+      tool_filter: ToolPredicate | list[str] | None = None,
+      service_account: ServiceAccount | None = None,
+      tool_name_prefix: str | None = None,
   ):
     super().__init__(
         "docs",

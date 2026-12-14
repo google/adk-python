@@ -1066,3 +1066,63 @@ async def test_evaluate_invocations_cancels_in_flight_sibling_calls_on_error(
 
   assert in_flight == 0
   assert cancelled_calls >= 2
+
+
+async def test_evaluate_invocations_retries_judge_timeout(mocker):
+  """A per-turn user simulation judge call retries transient client timeouts."""
+  mock_llm = _mock_judge_llm(mocker)
+  evaluator = PerTurnUserSimulatorQualityV1(
+      EvalMetric(
+          metric_name="test_per_turn_user_simulator_quality_v1",
+          threshold=1.0,
+          criterion=LlmBackedUserSimulatorCriterion(
+              threshold=1.0,
+              stop_signal="test stop signal",
+              judge_model_options=JudgeModelOptions(
+                  judge_model="gemini-2.5-flash",
+                  judge_model_config=genai_types.GenerateContentConfig(
+                      http_options=genai_types.HttpOptions(
+                          retry_options=genai_types.HttpRetryOptions(
+                              attempts=2,
+                              initial_delay=0.0,
+                              max_delay=0.0,
+                              jitter=0.0,
+                          )
+                      )
+                  ),
+                  num_samples=1,
+              ),
+          ),
+      ),
+  )
+  call_count = 0
+
+  async def mock_generate_content_async(llm_request):
+    del llm_request
+    nonlocal call_count
+    call_count += 1
+    if call_count == 1:
+      raise TimeoutError("Request timed out.")
+    yield LlmResponse(
+        content=genai_types.Content(
+            parts=[genai_types.Part(text='{"is_valid": "valid"}')],
+            role="model",
+        )
+    )
+
+  mock_llm.generate_content_async = mock_generate_content_async
+  invocations = [
+      _create_test_invocation(
+          "turn_0", user_content="start", model_content="m0"
+      )
+  ]
+  scenario = _create_test_conversation_scenario(starting_prompt="start")
+
+  result = await evaluator.evaluate_invocations(
+      actual_invocations=invocations,
+      conversation_scenario=scenario,
+  )
+
+  assert result.overall_eval_status == EvalStatus.PASSED
+  assert result.overall_score == 1.0
+  assert call_count == 2

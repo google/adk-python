@@ -15,8 +15,6 @@
 from __future__ import annotations
 
 from typing import Any
-from typing import Dict
-from typing import Optional
 
 from google.adk.plugins import BasePlugin
 from google.adk.tools.base_tool import BaseTool
@@ -34,6 +32,6 @@ class EnvironmentSimulationPlugin(BasePlugin):
 
   async def before_tool_callback(
       self, tool: BaseTool, tool_args: dict[str, Any], tool_context: ToolContext
-  ) -> Optional[Dict[str, Any]]:
+  ) -> dict[str, Any] | None:
     """Invokes the EnvironmentSimulationEngine before a tool call."""
     return await self._simulator_engine.simulate(tool, tool_args, tool_context)

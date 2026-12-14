@@ -33,11 +33,13 @@ from pydantic import ValidationError
 from ...events._branch_path import _BranchPath
 from ...events._interrupts import extract_event_interrupt_ids
 from ...events._interrupts import is_interrupt_event
-from ...events._node_path_builder import _NodePathBuilder
+from ...events._node_path_builder import NodePathBuilder
 from ...events.event import Event
 from ...flows.llm_flows.tools._functions import _collect_function_call_ids
 from ...utils._function_call_names import REQUEST_INPUT_FUNCTION_CALL_NAME
 from ...utils._schema_utils import _strip_json_code_fence
+from ...utils._schema_utils import is_type_schema
+from ...utils._schema_utils import schema_to_json_schema
 from .._errors import WorkflowDataError
 
 if TYPE_CHECKING:
@@ -128,23 +130,37 @@ def _unwrap_response(data: Any, *, parse_json: bool = True) -> Any:
   return data
 
 
+def _schema_type_names(node: object) -> set[str] | None:
+  """Returns lowercased JSON Schema type names from ``node``, or None."""
+  if not isinstance(node, dict):
+    return None
+  raw = node.get('type')
+  if isinstance(raw, str):
+    return {raw.lower()}
+  if isinstance(raw, list) and raw and all(isinstance(t, str) for t in raw):
+    return {t.lower() for t in raw}
+  return None
+
+
 def _schema_expects_text(schema: Any) -> bool:
-  """Whether a resume response schema accepts only strings (or null).
+  """Whether a JSON schema accepts only strings (or null).
 
   Text answers for such a schema are kept as typed: JSON-parsing them would
   turn "94103" into an int and "true" into a bool, which the schema rejects.
   """
   if not isinstance(schema, dict):
     return False
-  type_value = schema.get('type')
-  if type_value == 'string':
-    return True
+  direct_types = _schema_type_names(schema)
+  if direct_types is not None:
+    return 'string' in direct_types and direct_types <= {'string', 'null'}
   options = schema.get('anyOf') or schema.get('oneOf')
   if isinstance(options, list) and options:
-    option_types = {
-        option.get('type') if isinstance(option, dict) else None
-        for option in options
-    }
+    option_types: set[str] = set()
+    for option in options:
+      names = _schema_type_names(option)
+      if not names:
+        return False
+      option_types.update(names)
     return 'string' in option_types and option_types <= {'string', 'null'}
   return False
 
@@ -214,13 +230,23 @@ def _process_rehydrated_output(node: BaseNode, output: object) -> object:
   if not text:
     return None
 
-  if node.output_schema:
-    if node.output_schema is str:
+  schema = node.output_schema
+  if schema:
+    if schema is str:
       return text
+    if not is_type_schema(schema):
+      if _schema_expects_text(schema_to_json_schema(schema)):
+        return text
+      # Match LlmAgent's validate_schema, which JSON-parses dict/Schema outputs.
+      text = _strip_json_code_fence(text)
+      try:
+        return json.loads(text)
+      except ValueError:
+        return text
     # The live path strips the fence in validate_schema; replay must match.
     text = _strip_json_code_fence(text)
     try:
-      validated: Any = TypeAdapter[Any](node.output_schema).validate_json(text)
+      validated = TypeAdapter(schema).validate_json(text)
       return node._to_serializable(validated)
     except ValidationError as e:
       # Fallback to unvalidated JSON parsing on validation failure
@@ -276,18 +302,24 @@ def _validate_resume_response(response_data: object, schema: object) -> object:
       required = schema.get('required', [])
 
       fields: dict[str, Any] = {}
+      no_default: set[str] = set()
       for prop_name, prop_schema in properties.items():
         prop_type_str = prop_schema.get('type')
         prop_type = (
-            type_mapping.get(prop_type_str, Any) if prop_type_str else Any
+            type_mapping.get(prop_type_str, Any)
+            if isinstance(prop_type_str, str)
+            else Any
         )
+
+        if 'default' not in prop_schema:
+          no_default.add(prop_name)
 
         if prop_name in required:
           fields[prop_name] = (prop_type, ...)
         else:
           fields[prop_name] = (
               prop_type | None,
-              None,
+              prop_schema.get('default'),
           )
 
       try:
@@ -298,13 +330,19 @@ def _validate_resume_response(response_data: object, schema: object) -> object:
         model_instance = TypeAdapter(DynamicModel).validate_python(
             response_data
         )
-        return model_instance.model_dump()
+        # An omitted field with no schema default (e.g. a default_factory) is
+        # left out so the next node's model fills it in instead of seeing None.
+        return model_instance.model_dump(
+            exclude=no_default - model_instance.model_fields_set
+        )
       except ValidationError as e:
         raise WorkflowDataError(
             f'Validation failed for object schema: {e}'
         ) from e
 
-    mapped_type = type_mapping.get(type_str) if type_str else None
+    mapped_type = (
+        type_mapping.get(type_str) if isinstance(type_str, str) else None
+    )
     if mapped_type:
       try:
         return TypeAdapter(mapped_type).validate_python(response_data)
@@ -334,9 +372,9 @@ def _reconstruct_node_states(
   interrupt_owner: dict[str, str] = {}
   schemas_by_id: dict[str, Any] = {}
 
-  base_path_builder = _NodePathBuilder.from_string(base_path)
+  base_path_builder = NodePathBuilder.from_string(base_path)
 
-  def get_owner_key(event_path_builder: _NodePathBuilder) -> str | None:
+  def get_owner_key(event_path_builder: NodePathBuilder) -> str | None:
     if group_by_direct_child:
       if not event_path_builder.is_descendant_of(base_path_builder):
         return None
@@ -408,7 +446,7 @@ def _reconstruct_node_states(
       continue
 
     event_node_path = (event.node_info.path if event.node_info else None) or ''
-    event_path_builder = _NodePathBuilder.from_string(event_node_path)
+    event_path_builder = NodePathBuilder.from_string(event_node_path)
 
     if event.error_code is not None and event.content and event.content.parts:
       # A synthetic error FunctionResponse seals an unanswered interrupt
@@ -447,7 +485,7 @@ def _reconstruct_node_states(
       continue
 
     # 3. Initialize state for the owner if needed
-    owner_path_builder = _NodePathBuilder.from_string(owner_key)
+    owner_path_builder = NodePathBuilder.from_string(owner_key)
     if owner_key not in scan_states:
       scan_states[owner_key] = _ChildScanState(run_id=owner_path_builder.run_id)
 
@@ -526,16 +564,20 @@ def _reconstruct_node_states(
 
       # The node's outcome is whatever its latest attempt recorded, so a
       # later non-error event or result clears the error left by an earlier
-      # failed attempt. A result wins on the same event too: an LlmAgent
-      # node's output rides on the response event, which carries an error
-      # code for any finish reason other than STOP, and that node did
-      # produce a result.
+      # failed attempt. An error without a result clears prior output, route,
+      # and transfer so a retry cannot inherit them. A result wins on the
+      # same event too: an LlmAgent node's output rides on the response
+      # event, which carries an error code for any finish reason other than
+      # STOP, and that node did produce a result.
       if _event_has_result(event) or (
           event.error_code is None and not event.partial
       ):
         child.error_code = None
       elif event.error_code is not None:
         child.error_code = event.error_code
+        child.output = None
+        child.route = None
+        child.transfer_to_agent = None
 
     # 6. Extract interrupts and their schemas
     interrupt_ids_to_process = extract_event_interrupt_ids(event)

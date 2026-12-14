@@ -23,6 +23,7 @@ from typing import Any
 from typing import Literal
 from typing import Optional
 from typing import Union
+import warnings
 
 from google.adk.utils._callable_utils import get_type_hints_cached
 from google.adk.utils._schema_utils import _strip_json_code_fence
@@ -40,6 +41,9 @@ from google.genai import types
 from pydantic import BaseModel
 from pydantic import ConfigDict
 from pydantic import Field
+from pydantic import field_serializer
+from pydantic import model_serializer
+from pydantic import RootModel
 from pydantic import TypeAdapter
 from pydantic import ValidationError
 import pytest
@@ -56,6 +60,12 @@ class OtherModel(BaseModel):
   """Another model for testing."""
 
   tag: str
+
+
+class NoteModel(BaseModel):
+  """A model whose only field is nullable and has no default."""
+
+  note: str | None
 
 
 class TestIsBasemodelSchema:
@@ -184,6 +194,324 @@ class TestValidateSchema:
     json_text = '{"name": "test", "optional_field": null}'
     result = validate_schema(ModelWithOptional, json_text)
     assert result == {"name": "test"}
+
+  @pytest.mark.parametrize(
+      ("schema", "json_text", "expected"),
+      [
+          (NoteModel, '{"note": null}', {"note": None}),
+          (list[NoteModel], '[{"note": null}]', [{"note": None}]),
+          (RootModel[list[NoteModel]], '[{"note": null}]', [{"note": None}]),
+          (
+              RootModel[tuple[NoteModel, ...]],
+              '[{"note": null}]',
+              ({"note": None},),
+          ),
+          (
+              RootModel[dict[str, NoteModel]],
+              '{"a": {"note": null}}',
+              {"a": {"note": None}},
+          ),
+      ],
+      ids=["model", "list", "root_list", "root_tuple", "root_dict"],
+  )
+  def test_none_in_a_field_without_a_default_is_kept(
+      self, schema, json_text, expected
+  ):
+    """A None the schema requires stays, so the result validates again."""
+    assert validate_schema(schema, json_text) == expected
+
+  def test_none_that_replaces_another_default_is_kept(self):
+    """An explicit None stays where dropping it would restore the default."""
+
+    class Settings(BaseModel):
+      mode: str | None = "auto"
+
+    assert validate_schema(Settings, '{"mode": null}') == {"mode": None}
+
+  def test_none_in_nested_models_is_kept(self):
+    """A required None survives inside nested models, lists and dicts."""
+
+    class Order(BaseModel):
+      first: NoteModel
+      rest: list[NoteModel]
+      by_name: dict[str, NoteModel]
+
+    json_text = (
+        '{"first": {"note": null}, "rest": [{"note": null}],'
+        ' "by_name": {"a": {"note": null}}}'
+    )
+
+    assert validate_schema(Order, json_text) == {
+        "first": {"note": None},
+        "rest": [{"note": None}],
+        "by_name": {"a": {"note": None}},
+    }
+
+  def test_default_none_is_left_out_beside_a_none_that_is_kept(self):
+    """Keeping one None does not bring back another that is its default."""
+
+    class Entry(BaseModel):
+      note: str | None
+      tag: str | None = None
+
+    result = validate_schema(Entry, '{"note": null, "tag": null}')
+
+    assert result == {"note": None}
+
+  def test_kept_none_stays_where_its_field_is_declared(self):
+    """A None that is kept dumps in field order, not after the other keys."""
+
+    class Entry(BaseModel):
+      note: str | None
+      name: str
+
+    result = validate_schema(Entry, '{"note": null, "name": "a"}')
+
+    assert list(result) == ["note", "name"]
+
+  def test_default_none_is_left_out_without_calling_its_serializer(self):
+    """A serializer that cannot take None still never sees a default None."""
+
+    class Meeting(BaseModel):
+      title: str
+      room: str | None = None
+
+      @field_serializer("room")
+      def _upper_room(self, room: str) -> str:
+        return room.upper()
+
+    result = validate_schema(Meeting, '{"title": "sync", "room": null}')
+
+    assert result == {"title": "sync"}
+
+  def test_default_none_serializer_is_skipped_beside_a_kept_none(self):
+    """Restoring a kept None still skips serializers on default-None fields."""
+
+    class Entry(BaseModel):
+      note: str | None
+      room: str | None = None
+
+      @field_serializer("room")
+      def _upper_room(self, room: str) -> str:
+        return room.upper()
+
+    class Bundle(BaseModel):
+      own_note: str | None
+      own_room: str | None = None
+      nested: Entry
+      items: list[Entry]
+      pair: tuple[Entry, ...]
+      by_name: dict[str, Entry]
+      rooted: RootModel[Entry]
+
+      @field_serializer("own_room")
+      def _upper_own_room(self, room: str) -> str:
+        return room.upper()
+
+    entry_json = '{"note": null, "room": null}'
+    json_text = (
+        f'{{"own_note": null, "own_room": null, "nested": {entry_json},'
+        f' "items": [{entry_json}], "pair": [{entry_json}],'
+        f' "by_name": {{"a": {entry_json}}}, "rooted": {entry_json}}}'
+    )
+
+    result = validate_schema(Bundle, json_text)
+
+    assert result == {
+        "own_note": None,
+        "nested": {"note": None},
+        "items": [{"note": None}],
+        "pair": ({"note": None},),
+        "by_name": {"a": {"note": None}},
+        "rooted": {"note": None},
+    }
+
+  def test_dict_key_named_all_does_not_drop_sibling_required_none(self):
+    """A dict key named '__all__' does not act as a wildcard in exclude."""
+
+    class Holder(BaseModel):
+      child: NoteModel | None = None
+
+    class Outer(BaseModel):
+      entries: dict[str, Holder]
+
+    json_text = (
+        '{"entries": {"__all__": {"child": null},'
+        ' "other": {"child": {"note": null}}}}'
+    )
+
+    result = validate_schema(Outer, json_text)
+
+    assert result == {
+        "entries": {"__all__": {}, "other": {"child": {"note": None}}}
+    }
+    assert Outer.model_validate(result) == Outer(
+        entries={
+            "__all__": Holder(),
+            "other": Holder(child=NoteModel(note=None)),
+        }
+    )
+
+  def test_excluded_none_does_not_trigger_a_second_dump(self):
+    """An excluded non-default None stays on the single-dump fast path."""
+    dump_calls = 0
+
+    class Account(BaseModel):
+      name: str
+      token: str | None = Field(exclude=True)
+      room: str | None = None
+
+      @field_serializer("name")
+      def _track_dump(self, name: str) -> str:
+        nonlocal dump_calls
+        dump_calls += 1
+        return name
+
+      @field_serializer("room")
+      def _upper_room(self, room: str) -> str:
+        return room.upper()
+
+    result = validate_schema(
+        Account, '{"name": "a", "token": null, "room": null}'
+    )
+
+    assert result == {"name": "a"}
+    assert dump_calls == 1
+
+  def test_restore_none_handles_exclude_none_aware_serializers(self):
+    """Custom serializers inspecting info.exclude_none do not break restore."""
+
+    class Child(BaseModel):
+      keep: str
+      opt: str | None = None
+
+    class CollapsingItem(BaseModel):
+      keep: str
+
+      @model_serializer
+      def _serialize(self, info) -> dict[str, Any] | None:
+        return None if info.exclude_none else {"keep": self.keep}
+
+    class Parent(BaseModel):
+      note: str | None
+      child: Child
+      items: list[CollapsingItem]
+
+      @field_serializer("child")
+      def _serialize_child(self, child: Child, info) -> dict[str, Any] | None:
+        return None if info.exclude_none else child.model_dump()
+
+    assert validate_schema(
+        Parent,
+        '{"note": null, "child": {"keep": "a", "opt": null},'
+        ' "items": [{"keep": "b"}]}',
+    ) == {"note": None, "child": None, "items": [None]}
+
+    class OmittingParent(BaseModel):
+      note: str | None
+      child: Child
+
+      @model_serializer
+      def _serialize(self, info) -> dict[str, Any]:
+        if info.exclude_none:
+          return {}
+        return {"note": self.note, "child": self.child.model_dump()}
+
+    assert validate_schema(
+        OmittingParent,
+        '{"note": null, "child": {"keep": "a", "opt": null}}',
+    ) == {"note": None}
+
+  @pytest.mark.parametrize(
+      ("serialize_by_alias", "json_text", "expected"),
+      [
+          (
+              False,
+              '{"firstNote": null, "lastItem": {"note": "b"}}',
+              {"first_note": None, "last_item": {"note": "b"}},
+          ),
+          (
+              True,
+              '{"firstNote": null, "lastItem": {"note": "b"}}',
+              {"firstNote": None, "lastItem": {"note": "b"}},
+          ),
+          (
+              False,
+              '{"firstNote": "a", "lastItem": {"note": null}}',
+              {"first_note": "a", "last_item": {"note": None}},
+          ),
+          (
+              True,
+              '{"firstNote": "a", "lastItem": {"note": null}}',
+              {"firstNote": "a", "lastItem": {"note": None}},
+          ),
+      ],
+      ids=["own_by_name", "own_by_alias", "nested_by_name", "nested_by_alias"],
+  )
+  def test_none_is_kept_under_the_key_an_aliased_schema_dumps_by(
+      self, serialize_by_alias, json_text, expected
+  ):
+    """An aliased field gets its None back under the key the schema dumps."""
+
+    class Order(BaseModel):
+      model_config = ConfigDict(serialize_by_alias=serialize_by_alias)
+      first_note: str | None = Field(alias="firstNote")
+      last_item: NoteModel = Field(alias="lastItem")
+
+    assert validate_schema(Order, json_text) == expected
+
+  def test_none_in_a_field_excluded_from_dumps_stays_out(self):
+    """A field the schema leaves out of its dumps is not added back."""
+
+    class Account(BaseModel):
+      name: str
+      token: str | None = Field(exclude=True)
+
+    result = validate_schema(Account, '{"name": "a", "token": null}')
+
+    assert result == {"name": "a"}
+
+  def test_none_is_kept_beside_fields_their_serializers_flatten(self):
+    """A model, list or dict that a serializer flattens stays as it dumps."""
+
+    class Token(BaseModel):
+      value: str
+
+      @model_serializer
+      def _as_text(self) -> str:
+        return self.value
+
+    class Login(BaseModel):
+      token: Token
+      scopes: list[NoteModel]
+      limits: dict[str, NoteModel]
+      user: str | None
+
+      @field_serializer("scopes", "limits")
+      def _count(self, value: list[NoteModel] | dict[str, NoteModel]) -> int:
+        return len(value)
+
+    json_text = (
+        '{"token": {"value": "abc"}, "scopes": [{"note": "a"}],'
+        ' "limits": {"x": {"note": "b"}}, "user": null}'
+    )
+
+    result = validate_schema(Login, json_text)
+
+    assert result == {"token": "abc", "scopes": 1, "limits": 1, "user": None}
+
+  def test_deprecated_field_is_read_without_a_warning(self):
+    """Dumping a schema with a deprecated field emits no DeprecationWarning."""
+
+    class Legacy(BaseModel):
+      old_name: str | None = Field(default=None, deprecated=True)
+      name: str | None
+
+    with warnings.catch_warnings():
+      warnings.simplefilter("error")
+      result = validate_schema(Legacy, '{"old_name": "b", "name": null}')
+
+    assert result == {"old_name": "b", "name": None}
 
   def test_list_of_basemodel_schema(self):
     """Test validation with a list[BaseModel] schema."""
@@ -411,6 +739,49 @@ class TestValidateNodeData:
     result = validate_node_data(SampleModel, {"name": "test", "value": 42})
     assert result == {"name": "test", "value": 42}
 
+  def test_model_instance_keeps_none_in_a_field_without_a_default(self):
+    """A node output with a required None still validates downstream."""
+    result = validate_node_data(NoteModel, NoteModel(note=None))
+
+    assert result == {"note": None}
+
+  def test_none_in_a_field_the_declared_type_lacks_stays_out(self):
+    """A subclass-only field its parent-typed holder never dumps stays out."""
+
+    class Pet(BaseModel):
+      name: str
+
+    class Dog(Pet):
+      owner: str | None
+
+    class Home(BaseModel):
+      pet: Pet
+
+    result = validate_node_data(Home, Home(pet=Dog(name="rex", owner=None)))
+
+    assert result == {"pet": {"name": "rex"}}
+
+  def test_back_reference_in_a_field_left_out_of_dumps_is_not_followed(self):
+    """A cycle through a field the model never dumps does not recurse."""
+
+    class TreeNode(BaseModel):
+      label: str
+      first: "TreeNode | None" = None
+      children: list["TreeNode"] = []
+      parent: "TreeNode | None" = Field(default=None, exclude=True)
+
+    root = TreeNode(label="root")
+    root.first = TreeNode(label="first", parent=root)
+    root.children.append(TreeNode(label="child", parent=root))
+
+    result = validate_node_data(TreeNode, root)
+
+    assert result == {
+        "label": "root",
+        "first": {"label": "first", "children": []},
+        "children": [{"label": "child", "children": []}],
+    }
+
   @pytest.mark.parametrize(
       "data", [{"city_name": "Paris"}, {"cityName": "Paris"}]
   )
@@ -482,6 +853,32 @@ class TestSchemaToJsonSchema:
     # The item schema is emitted by reference into $defs rather than inline.
     ref = result["items"]["$ref"].rsplit("/", 1)[-1]
     assert result["$defs"][ref]["properties"]["name"]["type"] == "string"
+
+  def test_genai_schema_becomes_lowercase_json_schema(self):
+    schema = types.Schema(
+        type=types.Type.OBJECT,
+        properties={
+            "name": types.Schema(type=types.Type.STRING),
+            "note": types.Schema(
+                any_of=[
+                    types.Schema(type=types.Type.STRING),
+                    types.Schema(type=types.Type.NULL),
+                ]
+            ),
+        },
+    )
+    assert schema_to_json_schema(schema) == {
+        "type": "object",
+        "properties": {
+            "name": {"type": "string"},
+            "note": {
+                "anyOf": [
+                    {"type": "string"},
+                    {"type": "null"},
+                ]
+            },
+        },
+    }
 
 
 class TestLowercaseSchemaTypes:

@@ -33,8 +33,8 @@ from pydantic import ValidationError
 from ..agents.base_agent import BaseAgent
 from ..agents.context import _derive_node_path
 from ..events._branch_path import _BranchPath
-from ..events._node_path_builder import _NodePathBuilder
 from ..events._node_path_builder import join_node_path
+from ..events._node_path_builder import NodePathBuilder
 from ..events._node_path_builder import parent_node_path
 from ..utils._agent_mode import AgentMode
 from ..utils._agent_mode import DefaultLlmNodeMode
@@ -172,7 +172,7 @@ class DynamicNodeState:
     Args:
       node_path: The path the node runs under, e.g. ``root_agent@1/sub@1``.
     """
-    path: _NodePathBuilder | None = _NodePathBuilder.from_string(node_path)
+    path: NodePathBuilder | None = NodePathBuilder.from_string(node_path)
     while path is not None and str(path):
       run_id = path.run_id
       if run_id and run_id.isdigit():
@@ -555,7 +555,7 @@ class DynamicNodeScheduler:
     )
 
     parent_path = curr_parent_ctx.node_path if curr_parent_ctx else ''
-    key = _NodePathBuilder.segment(curr_name, run_id=curr_run_id)
+    key = NodePathBuilder.segment(curr_name, run_id=curr_run_id)
 
     if not result.should_run:
       if result.interrupts:

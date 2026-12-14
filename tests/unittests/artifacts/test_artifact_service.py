@@ -1660,6 +1660,91 @@ async def test_list_keys_preserves_user_prefix(
     [
         ArtifactServiceType.IN_MEMORY,
         ArtifactServiceType.GCS,
+        ArtifactServiceType.FILE,
+    ],
+)
+async def test_no_session_id_addresses_user_namespace(
+    service_type, artifact_service_factory
+):
+  """session_id=None reaches the user namespace, as the "user:" prefix does."""
+  artifact_service = artifact_service_factory(service_type)
+  app_name = "app0"
+  user_id = "user0"
+
+  version = await artifact_service.save_artifact(
+      app_name=app_name,
+      user_id=user_id,
+      session_id=None,
+      filename="profile.txt",
+      artifact=types.Part.from_bytes(data=b"v0", mime_type="text/plain"),
+  )
+  assert version == 0
+
+  # A session reads it back through the "user:" prefix...
+  loaded = await artifact_service.load_artifact(
+      app_name=app_name,
+      user_id=user_id,
+      session_id="123",
+      filename="user:profile.txt",
+  )
+  assert loaded.inline_data.data == b"v0"
+
+  # ...and saving through the prefix adds a version to the same artifact.
+  await artifact_service.save_artifact(
+      app_name=app_name,
+      user_id=user_id,
+      session_id="123",
+      filename="user:profile.txt",
+      artifact=types.Part.from_bytes(data=b"v1", mime_type="text/plain"),
+  )
+  assert await artifact_service.list_versions(
+      app_name=app_name,
+      user_id=user_id,
+      session_id=None,
+      filename="profile.txt",
+  ) == [0, 1]
+  # Both saves went to one artifact, so their URIs differ only in the version.
+  uri_v0, uri_v1 = [
+      artifact_version.canonical_uri
+      for artifact_version in await artifact_service.list_artifact_versions(
+          app_name=app_name,
+          user_id=user_id,
+          session_id=None,
+          filename="profile.txt",
+      )
+  ]
+  assert uri_v1 == uri_v0.replace("/0", "/1")
+  loaded = await artifact_service.load_artifact(
+      app_name=app_name,
+      user_id=user_id,
+      session_id=None,
+      filename="profile.txt",
+  )
+  assert loaded.inline_data.data == b"v1"
+
+  await artifact_service.delete_artifact(
+      app_name=app_name,
+      user_id=user_id,
+      session_id=None,
+      filename="profile.txt",
+  )
+  assert (
+      await artifact_service.load_artifact(
+          app_name=app_name,
+          user_id=user_id,
+          session_id="123",
+          filename="user:profile.txt",
+      )
+      is None
+  )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "service_type",
+    [
+        ArtifactServiceType.IN_MEMORY,
+        ArtifactServiceType.GCS,
         ArtifactServiceType.FSSPEC,
         ArtifactServiceType.FSSPEC_S3,
         ArtifactServiceType.FSSPEC_AZURE,
@@ -3786,6 +3871,32 @@ async def test_gcs_load_artifact_file_data_fallback_compatibility() -> None:
 
 
 @pytest.mark.asyncio  # type: ignore[untyped-decorator]
+async def test_gcs_load_artifact_file_data_empty_display_name_is_none() -> None:
+  """GcsArtifactService loads an empty stored display name as None."""
+  service = mock_gcs_artifact_service()  # type: ignore[no-untyped-call]
+  blob_name = service._get_blob_name("app", "user1", "report.pdf", 0, "sess1")
+  blob = service.bucket.blob(blob_name)
+  blob.metadata = {
+      "adkFileUri": "gs://my-bucket/report.pdf",
+      "adkDisplayName": "",
+  }
+  blob.upload_from_string(b"", content_type="application/pdf")
+
+  loaded = await service.load_artifact(
+      app_name="app",
+      user_id="user1",
+      session_id="sess1",
+      filename="report.pdf",
+  )
+
+  assert loaded == types.Part(
+      file_data=types.FileData(
+          file_uri="gs://my-bucket/report.pdf", mime_type="application/pdf"
+      )
+  )
+
+
+@pytest.mark.asyncio  # type: ignore[untyped-decorator]
 async def test_gcs_list_versions_is_sorted_numerically() -> None:
   """GcsArtifactService orders versions numerically, not lexicographically."""
   service = mock_gcs_artifact_service()  # type: ignore[no-untyped-call]
@@ -4304,6 +4415,60 @@ async def test_load_artifact_preserves_inline_data_display_name(
   assert loaded is not None
   assert loaded.inline_data is not None
   assert loaded.inline_data.display_name == display_name
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "service_type",
+    [
+        ArtifactServiceType.IN_MEMORY,
+        ArtifactServiceType.GCS,
+        ArtifactServiceType.FSSPEC,
+        ArtifactServiceType.FSSPEC_S3,
+        ArtifactServiceType.FSSPEC_AZURE,
+        FSSPEC_MEMORY_REQUIRES_METADATA,
+    ],
+)
+@pytest.mark.parametrize(
+    "display_name",
+    [
+        pytest.param(None, id="no-label"),
+        pytest.param("Quarterly report (final).pdf", id="ascii-label"),
+        pytest.param(" \u56fe 100%.pdf ", id="non-ascii-label"),
+    ],
+)
+async def test_load_artifact_preserves_file_data_display_name(
+    service_type: ArtifactServiceType,
+    display_name: str | None,
+    artifact_service_factory: Callable[
+        [ArtifactServiceType], BaseArtifactService
+    ],
+) -> None:
+  """URI artifact load restores file_data.display_name after save."""
+  service = artifact_service_factory(service_type)
+  artifact = types.Part(
+      file_data=types.FileData(
+          file_uri="gs://my-bucket/report.pdf",
+          mime_type="application/pdf",
+          display_name=display_name,
+      )
+  )
+
+  await service.save_artifact(
+      app_name="app0",
+      user_id="user0",
+      session_id="sess0",
+      filename="report.pdf",
+      artifact=artifact,
+  )
+  loaded = await service.load_artifact(
+      app_name="app0",
+      user_id="user0",
+      session_id="sess0",
+      filename="report.pdf",
+  )
+
+  assert loaded == artifact
 
 
 @pytest.mark.asyncio
@@ -5048,6 +5213,22 @@ async def test_load_artifact_survives_malformed_metadata_on_binary_payload(
             ("team%2Fproject", "alice", "s1", "notes.txt"),
             ("team/project", "alice", "s1", "notes.txt"),
         ),
+        (
+            ("team/project", "alice", None, "notes.txt"),
+            ("team%2Fproject", "alice", None, "notes.txt"),
+        ),
+        (
+            ("app", "team/alice", None, "notes.txt"),
+            ("app", "team%2Falice", None, "notes.txt"),
+        ),
+        (
+            ("team/project", "alice", None, "notes.txt"),
+            ("team", "project/alice", None, "notes.txt"),
+        ),
+        (
+            ("team", "project", "alice", "user/user:notes.txt"),
+            ("team/project", "alice", None, "notes.txt"),
+        ),
     ],
 )
 async def test_in_memory_slash_in_identifiers_keeps_scopes_separate(
@@ -5139,6 +5320,126 @@ async def test_in_memory_slash_in_identifiers_keeps_scopes_separate(
   )
   assert reloaded_first is not None
   assert reloaded_first.text == "first scope value"
+
+
+@pytest.mark.parametrize(
+    ("owner", "caller_app", "caller_user", "target_filename"),
+    [
+        (
+            ("team/project", "alice", None, "secret.txt"),
+            "team%2Fproject",
+            "alice",
+            "secret.txt",
+        ),
+        (
+            ("app", "team/alice", None, "secret.txt"),
+            "app",
+            "team%2Falice",
+            "secret.txt",
+        ),
+        (
+            ("team", "project", "alice", "user/user:secret.txt"),
+            "team/project",
+            "alice",
+            "secret.txt",
+        ),
+    ],
+)
+async def test_in_memory_user_scoped_artifact_ref_keeps_scopes_separate(
+    owner: tuple[str, str, str | None, str],
+    caller_app: str,
+    caller_user: str,
+    target_filename: str,
+) -> None:
+  """User-scoped artifact:// refs stay isolated for '/' and '%' identifiers."""
+  artifact_service = InMemoryArtifactService()
+  await artifact_service.save_artifact(
+      app_name=owner[0],
+      user_id=owner[1],
+      session_id=owner[2],
+      filename=owner[3],
+      artifact=types.Part.from_text(text="owner value"),
+  )
+  ref = types.Part(
+      file_data=types.FileData(
+          file_uri=artifact_util.get_artifact_uri(
+              app_name=caller_app,
+              user_id=caller_user,
+              filename=target_filename,
+              version=0,
+          ),
+          mime_type="text/plain",
+      )
+  )
+  await artifact_service.save_artifact(
+      app_name=caller_app,
+      user_id=caller_user,
+      session_id="s1",
+      filename="ref.txt",
+      artifact=ref,
+  )
+
+  assert (
+      await artifact_service.load_artifact(
+          app_name=caller_app,
+          user_id=caller_user,
+          session_id="s1",
+          filename="ref.txt",
+      )
+      is None
+  )
+
+
+@pytest.mark.parametrize(
+    ("app_name", "user_id"),
+    [
+        ("team/project", "alice"),
+        ("app", "team/alice"),
+        ("team%2Fproject", "alice"),
+    ],
+)
+async def test_in_memory_user_scoped_artifact_ref_resolves_encoded_scope(
+    app_name: str,
+    user_id: str,
+) -> None:
+  """User-scoped artifact:// refs with bare filenames resolve encoded scopes."""
+  artifact_service = InMemoryArtifactService()
+  saved = types.Part.from_text(text="owner value")
+  await artifact_service.save_artifact(
+      app_name=app_name,
+      user_id=user_id,
+      session_id=None,
+      filename="secret.txt",
+      artifact=saved,
+  )
+  ref = types.Part(
+      file_data=types.FileData(
+          file_uri=artifact_util.get_artifact_uri(
+              app_name=app_name,
+              user_id=user_id,
+              filename="secret.txt",
+              version=0,
+          ),
+          mime_type="text/plain",
+      )
+  )
+  await artifact_service.save_artifact(
+      app_name=app_name,
+      user_id=user_id,
+      session_id="s1",
+      filename="ref.txt",
+      artifact=ref,
+  )
+
+  assert (
+      await artifact_service.load_artifact(
+          app_name=app_name,
+          user_id=user_id,
+          session_id="s1",
+          filename="ref.txt",
+      )
+      == saved
+  )
 
 
 @pytest.mark.asyncio

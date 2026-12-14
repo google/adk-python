@@ -20,7 +20,9 @@ from collections.abc import AsyncGenerator
 from collections.abc import Callable
 from typing import Any
 
+from google.adk import workflow
 from google.adk.agents.base_agent import BaseAgent
+from google.adk.agents.context import Context
 from google.adk.agents.invocation_context import InvocationContext
 from google.adk.agents.llm_agent import Agent
 from google.adk.agents.loop_agent import LoopAgent
@@ -36,6 +38,7 @@ from google.adk.sessions.in_memory_session_service import InMemorySessionService
 from google.adk.tools.exit_loop_tool import exit_loop
 from google.adk.tools.tool_context import ToolContext
 from google.adk.workflow._dynamic_node_scheduler import DynamicNodeScheduler
+from google.adk.workflow._errors import WorkflowDataError
 from google.genai import errors
 from google.genai import types
 from google.genai.types import Part
@@ -1028,6 +1031,121 @@ def test_tool_driven_transfer_to_peer_runs_when_allowed():
       ('sub_agent_1', FORCED_TRANSFER_RESPONSE_PART),
       ('sub_agent_2', 'response1'),
   ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('mode', ['task', 'single_turn'])
+async def test_transfer_to_delegated_task_child_refused(mode: str) -> None:
+  """transfer_to_agent cannot bypass tool delegation to reach a task child."""
+  delegated_model = testing_utils.MockModel.create(responses=['should not run'])
+  chat_sub = Agent(
+      name='chat_sub',
+      model=testing_utils.MockModel.create(responses=['unused']),
+  )
+  delegated_sub = Agent(
+      name='delegated_sub',
+      model=delegated_model,
+      mode=mode,
+  )
+  root_agent = Agent(
+      name='root_agent',
+      model=testing_utils.MockModel.create(
+          responses=[transfer_call_part('delegated_sub')]
+      ),
+      sub_agents=[chat_sub, delegated_sub],
+  )
+  app = App(name='test_app', root_agent=root_agent)
+  runner = testing_utils.InMemoryRunner(app=app)
+
+  with pytest.raises(
+      WorkflowDataError,
+      match="Cannot transfer from 'root_agent' to sub-agent 'delegated_sub'",
+  ):
+    await runner.run_async('start')
+
+  assert not delegated_model.requests
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('mode', ['task', 'single_turn'])
+async def test_transfer_to_delegated_task_peer_refused(mode: str) -> None:
+  """transfer_to_agent cannot reach a delegated-task sibling."""
+  delegated_model = testing_utils.MockModel.create(responses=['should not run'])
+  chat_sub = Agent(
+      name='chat_sub',
+      model=testing_utils.MockModel.create(
+          responses=[transfer_call_part('delegated_peer')]
+      ),
+  )
+  delegated_peer = Agent(
+      name='delegated_peer',
+      model=delegated_model,
+      mode=mode,
+  )
+  root_agent = Agent(
+      name='root_agent',
+      model=testing_utils.MockModel.create(
+          responses=[transfer_call_part('chat_sub')]
+      ),
+      sub_agents=[chat_sub, delegated_peer],
+  )
+  app = App(name='test_app', root_agent=root_agent)
+  runner = testing_utils.InMemoryRunner(app=app)
+
+  with pytest.raises(
+      WorkflowDataError,
+      match="Cannot transfer from 'chat_sub' to peer agent 'delegated_peer'",
+  ):
+    await runner.run_async('start')
+
+  assert not delegated_model.requests
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ('target_name', 'expected_role'),
+    [
+        ('pipeline', 'parent agent'),
+        ('step_2', 'peer agent'),
+    ],
+)
+async def test_transfer_across_non_llm_parent_refused(
+    target_name: str, expected_role: str
+) -> None:
+  """transfer_to_agent cannot route to a non-LLM parent or sibling under it."""
+  own_child = Agent(
+      name='own_child',
+      model=testing_utils.MockModel.create(responses=['unused']),
+  )
+  step_2_model = testing_utils.MockModel.create(responses=['should not run'])
+  step_1 = Agent(
+      name='step_1',
+      model=testing_utils.MockModel.create(
+          responses=[transfer_call_part(target_name)]
+      ),
+      sub_agents=[own_child],
+  )
+  step_2 = Agent(name='step_2', model=step_2_model)
+  BaseAgent(name='pipeline', sub_agents=[step_1, step_2])
+
+  @workflow.node(rerun_on_resume=True)
+  async def run_step(
+      *, ctx: Context, node_input: Any
+  ) -> AsyncGenerator[Any, None]:
+    del node_input
+    yield await ctx.run_node(step_1, node_input='go')
+
+  wf = workflow.Workflow(name='wf', edges=[(workflow.START, run_step)])
+  app = App(name='test_app', root_agent=wf)
+  runner = testing_utils.InMemoryRunner(app=app)
+
+  with pytest.raises(
+      WorkflowDataError,
+      match=f"Cannot transfer from 'step_1' to {expected_role} '{target_name}'",
+  ):
+    await runner.run_async('start')
+
+  assert not step_2_model.requests
 
 
 @pytest.mark.parametrize('is_resumable', [True, False])

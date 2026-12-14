@@ -20,7 +20,7 @@ from collections.abc import Sequence
 
 from google.genai import types
 
-from ._abort_events import _is_abort_event
+from ._abort_events import is_abort_event
 from ._interrupts import is_interrupt_event
 from .event import Event
 
@@ -34,7 +34,7 @@ _LLM_RESPONSE_ERROR_CODES = frozenset(
 )
 
 
-def _find_finished_scope_runs(
+def find_finished_scope_runs(
     live_events: Sequence[Event],
 ) -> set[tuple[str, str]]:
   """Returns ``(isolation_scope, invocation_id)`` runs that have terminated.
@@ -58,7 +58,7 @@ def _find_finished_scope_runs(
   permanently_finished_runs: set[tuple[str, str]] = set()
   completed_or_errored_runs: set[tuple[str, str]] = set()
   aborted_invocations = {
-      event.invocation_id for event in live_events if _is_abort_event(event)
+      event.invocation_id for event in live_events if is_abort_event(event)
   }
   for event in live_events:
     if event.actions and event.actions.compaction:

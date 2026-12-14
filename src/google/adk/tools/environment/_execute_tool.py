@@ -18,7 +18,6 @@ from __future__ import annotations
 
 import logging
 from typing import Any
-from typing import Optional
 from typing import TYPE_CHECKING
 
 from google.genai import types
@@ -55,7 +54,7 @@ class ExecuteTool(BaseTool):
       self,
       environment: BaseEnvironment,
       *,
-      max_output_chars: Optional[int] = None,
+      max_output_chars: int | None = None,
   ):
     super().__init__(
         name='Execute',
@@ -67,7 +66,7 @@ class ExecuteTool(BaseTool):
     )
 
   @override
-  def _get_declaration(self) -> Optional[types.FunctionDeclaration]:
+  def _get_declaration(self) -> types.FunctionDeclaration | None:
     return types.FunctionDeclaration(
         name=self.name,
         description=self.description,
@@ -131,7 +130,7 @@ class ExecuteTool(BaseTool):
       result['error'] = f'Command timed out after {DEFAULT_TIMEOUT}s.'
     return result
 
-  def _detect_error_in_response(self, response: Any) -> Optional[str]:
+  def _detect_error_in_response(self, response: Any) -> str | None:
     """Telemetry hook: returns an error type if the response indicates an error."""
     if isinstance(response, dict) and response.get('status') == 'error':
       return 'TOOL_ERROR'
