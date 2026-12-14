@@ -463,3 +463,22 @@ class TestOAuth2Discovery:
       )
 
     assert result is None
+
+  @patch("httpx.AsyncClient.get")
+  @pytest.mark.asyncio
+  async def test_discover_resource_metadata_parses_scopes_supported(
+      self, mock_get
+  ):
+    """Test discover_resource_metadata() preserves RFC 9728 scopes_supported."""
+    metadata = ProtectedResourceMetadata(
+        resource="https://resource.example.com",
+        authorization_servers=["https://auth.example.com"],
+        scopes_supported=["read", "write"],
+    )
+    mock_get.return_value = self.mock_success_response(metadata)
+    discovery_manager = OAuth2DiscoveryManager()
+    result = await discovery_manager.discover_resource_metadata(
+        "https://resource.example.com"
+    )
+    assert result == metadata
+    assert result.scopes_supported == ["read", "write"]

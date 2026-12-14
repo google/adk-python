@@ -52,6 +52,7 @@ from google.adk.auth.credential_service.in_memory_credential_service import InMe
 from google.adk.auth.exchanger.base_credential_exchanger import BaseCredentialExchanger
 from google.adk.auth.exchanger.base_credential_exchanger import ExchangeResult
 from google.adk.auth.oauth2_discovery import AuthorizationServerMetadata
+from google.adk.auth.oauth2_discovery import ProtectedResourceMetadata
 from google.adk.auth.refresher import base_credential_refresher
 from google.adk.sessions.in_memory_session_service import InMemorySessionService
 from google.adk.tools.tool_context import ToolContext
@@ -2115,6 +2116,143 @@ class TestCredentialManager:
     assert not await manager._populate_auth_scheme()  # no-op
 
     assert manager._auth_config.auth_scheme == implicit_oauth2_scheme
+
+  @pytest.mark.asyncio
+  async def test_populate_auth_scheme_from_resource_metadata(
+      self, auth_server_metadata
+  ):
+    """RFC 9728 discovery populates scopes and chains to auth server URLs."""
+    scheme = ExtendedOAuth2(
+        resource_url="https://mcp.example.com",
+        flows=OAuthFlows(
+            authorizationCode=OAuthFlowAuthorizationCode(
+                authorizationUrl="",
+                tokenUrl="",
+            )
+        ),
+    )
+    resource_metadata = ProtectedResourceMetadata(
+        resource="https://mcp.example.com",
+        authorization_servers=["https://auth.example.com"],
+        scopes_supported=["mcp:read", "mcp:write"],
+    )
+    auth_config = Mock(spec=AuthConfig)
+    auth_config.auth_scheme = scheme
+
+    manager = CredentialManager(auth_config)
+    with (
+        patch.object(
+            manager._discovery_manager,
+            "discover_resource_metadata",
+            return_value=resource_metadata,
+        ) as mock_resource_discover,
+        patch.object(
+            manager._discovery_manager,
+            "discover_auth_server_metadata",
+            return_value=auth_server_metadata,
+        ) as mock_auth_discover,
+    ):
+      assert await manager._populate_auth_scheme()
+
+    mock_resource_discover.assert_awaited_once_with("https://mcp.example.com")
+    mock_auth_discover.assert_awaited_once_with("https://auth.example.com")
+    flow = manager._auth_config.auth_scheme.flows.authorizationCode
+    assert flow.authorizationUrl == "https://auth.example.com/authorize"
+    assert flow.tokenUrl == "https://auth.example.com/token"
+    assert flow.scopes == {"mcp:read": "", "mcp:write": ""}
+
+  @pytest.mark.asyncio
+  async def test_validate_credential_populates_scopes_when_urls_already_set(
+      self,
+  ):
+    """Resource metadata scopes are still populated when URLs are present."""
+    scheme = ExtendedOAuth2(
+        resource_url="https://mcp.example.com",
+        flows=OAuthFlows(
+            authorizationCode=OAuthFlowAuthorizationCode(
+                authorizationUrl="https://auth.example.com/authorize",
+                tokenUrl="https://auth.example.com/token",
+            )
+        ),
+    )
+    resource_metadata = ProtectedResourceMetadata(
+        resource="https://mcp.example.com",
+        authorization_servers=["https://auth.example.com"],
+        scopes_supported=["mcp:tools"],
+    )
+    mock_raw_credential = Mock(spec=AuthCredential)
+    mock_raw_credential.auth_type = AuthCredentialTypes.OAUTH2
+    mock_raw_credential.oauth2 = Mock(spec=OAuth2Auth)
+
+    auth_config = Mock(spec=AuthConfig)
+    auth_config.raw_auth_credential = mock_raw_credential
+    auth_config.auth_scheme = scheme
+
+    manager = CredentialManager(auth_config)
+    with (
+        patch.object(
+            manager._discovery_manager,
+            "discover_resource_metadata",
+            return_value=resource_metadata,
+        ) as mock_resource_discover,
+        patch.object(
+            manager._discovery_manager,
+            "discover_auth_server_metadata",
+        ) as mock_auth_discover,
+    ):
+      await manager._validate_credential()
+
+    mock_resource_discover.assert_awaited_once_with("https://mcp.example.com")
+    mock_auth_discover.assert_not_awaited()
+    assert scheme.flows.authorizationCode.scopes == {"mcp:tools": ""}
+
+  @pytest.mark.asyncio
+  async def test_populate_auth_scheme_preserves_existing_scopes(self):
+    """Explicit flow scopes are preserved during resource discovery."""
+    scheme = ExtendedOAuth2(
+        resource_url="https://mcp.example.com",
+        flows=OAuthFlows(
+            authorizationCode=OAuthFlowAuthorizationCode(
+                authorizationUrl="https://auth.example.com/authorize",
+                tokenUrl="https://auth.example.com/token",
+                scopes={"custom": "Custom scope"},
+            )
+        ),
+    )
+    resource_metadata = ProtectedResourceMetadata(
+        resource="https://mcp.example.com",
+        scopes_supported=["mcp:read"],
+    )
+    auth_config = Mock(spec=AuthConfig)
+    auth_config.auth_scheme = scheme
+
+    manager = CredentialManager(auth_config)
+    with patch.object(
+        manager._discovery_manager,
+        "discover_resource_metadata",
+        return_value=resource_metadata,
+    ):
+      assert await manager._populate_auth_scheme()
+
+    assert scheme.flows.authorizationCode.scopes == {"custom": "Custom scope"}
+
+  @pytest.mark.asyncio
+  async def test_populate_auth_scheme_issuer_only_does_not_copy_as_scopes(
+      self, auth_server_metadata, extended_oauth2_scheme
+  ):
+    """RFC 8414 issuer-only discovery does not copy scopes_supported."""
+    auth_config = Mock(spec=AuthConfig)
+    auth_config.auth_scheme = extended_oauth2_scheme
+
+    manager = CredentialManager(auth_config)
+    with patch.object(
+        manager._discovery_manager,
+        "discover_auth_server_metadata",
+        return_value=auth_server_metadata,
+    ):
+      assert await manager._populate_auth_scheme()
+
+    assert manager._auth_config.auth_scheme.flows.authorizationCode.scopes == {}
 
   def test_is_client_credentials_flow_oauth2_with_client_credentials(self):
     """Test _is_client_credentials_flow returns True for OAuth2 with client credentials."""

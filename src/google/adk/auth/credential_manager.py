@@ -549,11 +549,14 @@ class CredentialManager:
             f"{raw_credential.auth_type}"
         )
 
-    if self._missing_oauth_info() and not await self._populate_auth_scheme():
-      raise ValueError(
-          "OAuth scheme info is missing, and auto-discovery has failed to fill"
-          " them in."
-      )
+    if self._missing_oauth_info():
+      if not await self._populate_auth_scheme():
+        raise ValueError(
+            "OAuth scheme info is missing, and auto-discovery has failed to"
+            " fill them in."
+        )
+    elif self._missing_oauth_scopes():
+      await self._populate_auth_scheme()
 
     # Additional validation can be added here
 
@@ -574,21 +577,61 @@ class CredentialManager:
       True if auto-discovery was successful, False otherwise.
     """
     auth_scheme = self._auth_config.auth_scheme
-    if (
-        not isinstance(auth_scheme, ExtendedOAuth2)
-        or not auth_scheme.issuer_url
+    if not isinstance(auth_scheme, ExtendedOAuth2) or (
+        not auth_scheme.issuer_url and not auth_scheme.resource_url
     ):
+      logger.warning(
+          "Neither issuer_url nor resource_url was provided for auto-discovery."
+      )
+      return False
+
+    flows = auth_scheme.flows
+    resource_metadata = None
+    if auth_scheme.resource_url:
+      resource_metadata = (
+          await self._discovery_manager.discover_resource_metadata(
+              auth_scheme.resource_url
+          )
+      )
+      if resource_metadata and resource_metadata.scopes_supported:
+        discovered_scopes = dict.fromkeys(
+            resource_metadata.scopes_supported, ""
+        )
+        for flow in (
+            flows.implicit,
+            flows.password,
+            flows.clientCredentials,
+            flows.authorizationCode,
+        ):
+          if flow is not None and not flow.scopes:
+            flow.scopes = dict(discovered_scopes)
+
+    if not self._missing_oauth_info():
+      if not auth_scheme.resource_url:
+        return False
+      if resource_metadata is None:
+        logger.warning(
+            "Auto-discovery has failed to populate OAuth protected resource"
+            " info."
+        )
+        return False
+      return True
+
+    issuer_url = auth_scheme.issuer_url or (
+        resource_metadata.authorization_servers[0]
+        if resource_metadata and resource_metadata.authorization_servers
+        else None
+    )
+    if not issuer_url:
       logger.warning("No issuer_url was provided for auto-discovery.")
       return False
 
     metadata = await self._discovery_manager.discover_auth_server_metadata(
-        auth_scheme.issuer_url
+        issuer_url
     )
     if not metadata:
       logger.warning("Auto-discovery has failed to populate OAuth scheme info.")
       return False
-
-    flows = auth_scheme.flows
 
     if flows.implicit and not flows.implicit.authorizationUrl:
       flows.implicit.authorizationUrl = metadata.authorization_endpoint
@@ -601,6 +644,25 @@ class CredentialManager:
     if flows.authorizationCode and not flows.authorizationCode.tokenUrl:
       flows.authorizationCode.tokenUrl = metadata.token_endpoint
     return True
+
+  def _missing_oauth_scopes(self) -> bool:
+    """Checks if RFC 9728 resource discovery can populate empty flow scopes."""
+    auth_scheme = self._auth_config.auth_scheme
+    if (
+        not isinstance(auth_scheme, ExtendedOAuth2)
+        or not auth_scheme.resource_url
+    ):
+      return False
+    flows = auth_scheme.flows
+    return any(
+        flow is not None and not flow.scopes
+        for flow in (
+            flows.implicit,
+            flows.password,
+            flows.clientCredentials,
+            flows.authorizationCode,
+        )
+    )
 
   def _missing_oauth_info(self) -> bool:
     """Checks if we are missing auth/token URLs needed for OAuth."""
