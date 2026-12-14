@@ -958,6 +958,16 @@ def test_run_eval_without_eval_set_results_manager_succeeds(
             "Failed to load agent",
             id="load_error_text_is_not_returned",
         ),
+        pytest.param(
+            ImportError(
+                "Fail to load 'test_app' module. cannot import name"
+                " 'OldClient' from 'some_llm_sdk'"
+                " (/secret/site-packages/some_llm_sdk/__init__.py)",
+                name="some_llm_sdk",
+            ),
+            "Failed to load agent",
+            id="import_error_text_is_not_returned",
+        ),
     ],
 )
 def test_run_eval_agent_load_error_is_not_reported_as_missing_eval_deps(

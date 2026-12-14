@@ -1113,7 +1113,7 @@ class DevServer(ApiServer):
         agent_or_app = self.agent_loader.load_agent(app_name)
       except ValueError as e:
         raise HTTPException(status_code=404, detail=str(e)) from e
-      except (_AgentLoadError, ModuleNotFoundError) as e:
+      except (_AgentLoadError, ImportError) as e:
         logger.exception("Failed to load agent %s", app_name)
         detail = "Failed to load agent"
         if isinstance(e, ModuleNotFoundError) and e.name:
