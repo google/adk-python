@@ -5213,6 +5213,22 @@ async def test_load_artifact_survives_malformed_metadata_on_binary_payload(
             ("team%2Fproject", "alice", "s1", "notes.txt"),
             ("team/project", "alice", "s1", "notes.txt"),
         ),
+        (
+            ("team/project", "alice", None, "notes.txt"),
+            ("team%2Fproject", "alice", None, "notes.txt"),
+        ),
+        (
+            ("app", "team/alice", None, "notes.txt"),
+            ("app", "team%2Falice", None, "notes.txt"),
+        ),
+        (
+            ("team/project", "alice", None, "notes.txt"),
+            ("team", "project/alice", None, "notes.txt"),
+        ),
+        (
+            ("team", "project", "alice", "user/user:notes.txt"),
+            ("team/project", "alice", None, "notes.txt"),
+        ),
     ],
 )
 async def test_in_memory_slash_in_identifiers_keeps_scopes_separate(
@@ -5304,6 +5320,126 @@ async def test_in_memory_slash_in_identifiers_keeps_scopes_separate(
   )
   assert reloaded_first is not None
   assert reloaded_first.text == "first scope value"
+
+
+@pytest.mark.parametrize(
+    ("owner", "caller_app", "caller_user", "target_filename"),
+    [
+        (
+            ("team/project", "alice", None, "secret.txt"),
+            "team%2Fproject",
+            "alice",
+            "secret.txt",
+        ),
+        (
+            ("app", "team/alice", None, "secret.txt"),
+            "app",
+            "team%2Falice",
+            "secret.txt",
+        ),
+        (
+            ("team", "project", "alice", "user/user:secret.txt"),
+            "team/project",
+            "alice",
+            "secret.txt",
+        ),
+    ],
+)
+async def test_in_memory_user_scoped_artifact_ref_keeps_scopes_separate(
+    owner: tuple[str, str, str | None, str],
+    caller_app: str,
+    caller_user: str,
+    target_filename: str,
+) -> None:
+  """User-scoped artifact:// refs stay isolated for '/' and '%' identifiers."""
+  artifact_service = InMemoryArtifactService()
+  await artifact_service.save_artifact(
+      app_name=owner[0],
+      user_id=owner[1],
+      session_id=owner[2],
+      filename=owner[3],
+      artifact=types.Part.from_text(text="owner value"),
+  )
+  ref = types.Part(
+      file_data=types.FileData(
+          file_uri=artifact_util.get_artifact_uri(
+              app_name=caller_app,
+              user_id=caller_user,
+              filename=target_filename,
+              version=0,
+          ),
+          mime_type="text/plain",
+      )
+  )
+  await artifact_service.save_artifact(
+      app_name=caller_app,
+      user_id=caller_user,
+      session_id="s1",
+      filename="ref.txt",
+      artifact=ref,
+  )
+
+  assert (
+      await artifact_service.load_artifact(
+          app_name=caller_app,
+          user_id=caller_user,
+          session_id="s1",
+          filename="ref.txt",
+      )
+      is None
+  )
+
+
+@pytest.mark.parametrize(
+    ("app_name", "user_id"),
+    [
+        ("team/project", "alice"),
+        ("app", "team/alice"),
+        ("team%2Fproject", "alice"),
+    ],
+)
+async def test_in_memory_user_scoped_artifact_ref_resolves_encoded_scope(
+    app_name: str,
+    user_id: str,
+) -> None:
+  """User-scoped artifact:// refs with bare filenames resolve encoded scopes."""
+  artifact_service = InMemoryArtifactService()
+  saved = types.Part.from_text(text="owner value")
+  await artifact_service.save_artifact(
+      app_name=app_name,
+      user_id=user_id,
+      session_id=None,
+      filename="secret.txt",
+      artifact=saved,
+  )
+  ref = types.Part(
+      file_data=types.FileData(
+          file_uri=artifact_util.get_artifact_uri(
+              app_name=app_name,
+              user_id=user_id,
+              filename="secret.txt",
+              version=0,
+          ),
+          mime_type="text/plain",
+      )
+  )
+  await artifact_service.save_artifact(
+      app_name=app_name,
+      user_id=user_id,
+      session_id="s1",
+      filename="ref.txt",
+      artifact=ref,
+  )
+
+  assert (
+      await artifact_service.load_artifact(
+          app_name=app_name,
+          user_id=user_id,
+          session_id="s1",
+          filename="ref.txt",
+      )
+      == saved
+  )
 
 
 @pytest.mark.asyncio
