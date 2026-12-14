@@ -5213,6 +5213,14 @@ async def test_load_artifact_survives_malformed_metadata_on_binary_payload(
             ("team%2Fproject", "alice", "s1", "notes.txt"),
             ("team/project", "alice", "s1", "notes.txt"),
         ),
+        (
+            ("team/project", "alice", None, "notes.txt"),
+            ("team%2Fproject", "alice", None, "notes.txt"),
+        ),
+        (
+            ("app", "team/alice", None, "notes.txt"),
+            ("app", "team%2Falice", None, "notes.txt"),
+        ),
     ],
 )
 async def test_in_memory_slash_in_identifiers_keeps_scopes_separate(
@@ -5304,6 +5312,41 @@ async def test_in_memory_slash_in_identifiers_keeps_scopes_separate(
   )
   assert reloaded_first is not None
   assert reloaded_first.text == "first scope value"
+
+
+@pytest.mark.asyncio
+async def test_in_memory_no_session_id_with_slash_in_user_id():
+  """A bare filename with session_id=None reaches the escaped user namespace.
+
+  save_artifact stores it under the escaped key, so every other call made
+  with the same arguments has to build that same key to find it.
+  """
+  artifact_service = InMemoryArtifactService()
+  scope = {"app_name": "app", "user_id": "team/alice", "session_id": None}
+
+  assert (
+      await artifact_service.save_artifact(
+          **scope,
+          filename="notes.txt",
+          artifact=types.Part.from_text(text="value"),
+      )
+      == 0
+  )
+
+  loaded = await artifact_service.load_artifact(**scope, filename="notes.txt")
+  assert loaded is not None
+  assert loaded.text == "value"
+  assert await artifact_service.list_versions(
+      **scope, filename="notes.txt"
+  ) == [0]
+  artifact_version = await artifact_service.get_artifact_version(
+      **scope, filename="notes.txt"
+  )
+  assert artifact_version is not None
+  assert artifact_version.version == 0
+
+  await artifact_service.delete_artifact(**scope, filename="notes.txt")
+  assert not artifact_service.artifacts
 
 
 @pytest.mark.asyncio

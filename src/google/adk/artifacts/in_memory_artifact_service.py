@@ -103,7 +103,7 @@ class InMemoryArtifactService(BaseArtifactService, BaseModel):
     if session_id is None:
       # No session means the user-scoped namespace, the one the "user:"
       # prefix selects.
-      return f"{app_name}/{user_id}/user/user:{filename}"
+      return f"{scope}/user/user:{filename}"
 
     artifact_util.validate_path_segment(session_id, "session_id")
     return f"{scope}/{_encode_segment(session_id)}/{filename}"
