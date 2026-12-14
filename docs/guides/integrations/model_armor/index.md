@@ -71,7 +71,10 @@ Credentials come from Application Default Credentials.
 
 1. If `response_template_name` is unset, it returns immediately and nothing is screened.
 2. Otherwise it reads whichever form the text arrived in:
-   - **Unary**: text parts on `llm_response.content`.
+   - **Unary and SSE**: text parts on `llm_response.content`. Partial SSE
+     responses have their visible text parts and grounding metadata removed
+     without calling Model Armor; the final aggregated response is screened
+     once.
    - **Live**: `llm_response.output_transcription`, this is checked first.
 3. The text is sent to Model Armor's `SanitizeModelResponse` method.
 4. It acts on the result (below).
@@ -230,6 +233,12 @@ async for event in runner.run_async(...):
 - **Media in tool results is not screened.** Raw `bytes` values and non-text `Part` objects (such as `inline_data` or `file_data` media) in tool results are skipped during text extraction and are not sent to Model Armor.
 
 - **Plugin registration order matters.** `PluginManager` stops at the first plugin that returns a non-`None` value from a callback. Register `ModelArmorPlugin` ahead of plugins that return a value from `after_tool_callback` (such as `MultimodalToolResultsPlugin`) so tool output screening is not bypassed.
+
+- **SSE output is not streamed while output screening is on.** With
+  `response_template_name` set, partial SSE responses lose their visible text
+  and grounding metadata, so callers, later plugins, and agent
+  `after_model_callback` hooks receive them only in the final aggregated
+  response, after it passes screening.
 
 - **Enforcement is block or de-identify.** The plugin blocks matched content, or, with `deidentify_sensitive_data`, continues with Model Armor's de-identified text when SDP is the only match. It does not apply other transformations.
 

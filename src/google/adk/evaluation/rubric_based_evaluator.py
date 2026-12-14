@@ -17,7 +17,6 @@ from __future__ import annotations
 import abc
 import logging
 import re
-from typing import Optional
 import unicodedata
 
 from typing_extensions import override
@@ -43,10 +42,10 @@ logger = logging.getLogger("google_adk." + __name__)
 class RubricResponse(EvalBaseModel):
   """Internal data model to represent a rubric's response from the auto-rater."""
 
-  rubric_id: Optional[str] = None
-  property_text: Optional[str] = None
-  rationale: Optional[str] = None
-  score: Optional[float] = None
+  rubric_id: str | None = None
+  property_text: str | None = None
+  rationale: str | None = None
+  score: float | None = None
 
 
 class AutoRaterResponseParser(abc.ABC):
@@ -62,6 +61,14 @@ _ID_PATTERN = r"(?m)^\s*ID: (.*)$"
 _PROPERTY_PATTERN = r"(?m)^\s*Property: (.*)$"
 _RATIONALE_PATTERN = r"(?<=Rationale: )(.*)"
 _VERDICT_PATTERN = r"(?<=Verdict: )(.*)"
+# Matched against the normalized verdict and decides from the first token only,
+# after any markdown, quote or bracket chars, so "no - ... yes" is not read as
+# yes. The token must not be followed by a letter or digit (so "not", "none"
+# and "yesterday" are rejected; "_" is allowed for "_no_"), and an echoed
+# "[yes|no]" or "yes/no" placeholder is rejected.
+_VERDICT_TOKEN_PATTERN = re.compile(
+    r"^[\s*_`'\"\[(]*(yes|no)(?![^\W_])(?!\s*[|/])"
+)
 
 
 class DefaultAutoRaterResponseParser(AutoRaterResponseParser):
@@ -75,12 +82,13 @@ class DefaultAutoRaterResponseParser(AutoRaterResponseParser):
     scores = []
 
     for verdict in re.findall(_VERDICT_PATTERN, auto_rater_response):
-      if "yes" in verdict.lower():
-        score = 1.0
-      elif "no" in verdict.lower():
-        score = 0.0
-      else:
+      token_match = _VERDICT_TOKEN_PATTERN.match(_normalize_text(verdict))
+      if token_match is None:
         score = None
+      elif token_match.group(1) == "yes":
+        score = 1.0
+      else:
+        score = 0.0
 
       scores.append(score)
 
@@ -341,7 +349,7 @@ class RubricBasedEvaluator(LlmAsJudge[RubricsBasedCriterion]):
       invocation_results_summarizer: InvocationResultsSummarizer = (
           MeanInvocationResultsSummarizer()
       ),
-      rubric_type: Optional[str] = None,
+      rubric_type: str | None = None,
   ):
     """Initializes the RubricBasedEvaluator.
 
@@ -370,7 +378,7 @@ class RubricBasedEvaluator(LlmAsJudge[RubricsBasedCriterion]):
     self._invocation_results_summarizer = invocation_results_summarizer
 
     self._rubrics: list[Rubric] = self._criterion.rubrics or []
-    self._effective_rubrics_list: Optional[list[Rubric]] = None
+    self._effective_rubrics_list: list[Rubric] | None = None
 
     self._normalized_rubric_to_id_map = {
         _normalize_text(r.rubric_content.text_property): r.rubric_id
@@ -379,7 +387,7 @@ class RubricBasedEvaluator(LlmAsJudge[RubricsBasedCriterion]):
 
   def create_effective_rubrics_list(
       self,
-      invocation_rubrics: Optional[list[Rubric]],
+      invocation_rubrics: list[Rubric] | None,
   ) -> None:
     rubrics_by_id = {}
 

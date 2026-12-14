@@ -112,10 +112,12 @@ def test_no_shipped_source_file_has_an_internal_link() -> None:
   )
 
 
-# Unlisted files in two packages, so relative imports resolve the way they do
+# Unlisted files in a few packages, so relative imports resolve the way they do
 # for real source files.
 _UNLISTED_IN_UTILS = 'src/google/adk/utils/_unlisted.py'
 _UNLISTED_IN_AUTH = 'src/google/adk/auth/_unlisted.py'
+_UNLISTED_IN_A2A = 'src/google/adk/a2a/_unlisted.py'
+_UNLISTED_IN_A2A_UTILS = 'src/google/adk/a2a/utils/_unlisted.py'
 
 
 @pytest.mark.parametrize(
@@ -151,6 +153,26 @@ _UNLISTED_IN_AUTH = 'src/google/adk/auth/_unlisted.py'
             'import google.adk.utils.feature_decorator as fd\n',
             _UNLISTED_IN_AUTH,
         ),
+        (
+            'from google.adk.a2a.experimental import a2a_experimental\n',
+            _UNLISTED_IN_AUTH,
+        ),
+        (
+            'from ..experimental import a2a_experimental\n',
+            _UNLISTED_IN_A2A_UTILS,
+        ),
+        ('from . import experimental\n', _UNLISTED_IN_A2A),
+        ('from google.adk.a2a import experimental\n', _UNLISTED_IN_AUTH),
+        ('import google.adk.a2a.experimental\n', _UNLISTED_IN_AUTH),
+        (
+            # Outside src/ a relative import resolves to nothing, and the
+            # check must still look at the imports after it.
+            (
+                'from .. import testing_utils\n'
+                'from google.adk.a2a.experimental import a2a_experimental\n'
+            ),
+            'tests/unittests/a2a/test_unlisted.py',
+        ),
     ],
 )
 def test_legacy_feature_decorator_import_detects_every_spelling(
@@ -161,14 +183,13 @@ def test_legacy_feature_decorator_import_detects_every_spelling(
   )
 
 
-def test_legacy_feature_decorator_import_allows_the_registry_decorators() -> (
-    None
-):
+def test_legacy_feature_decorator_import_allows_look_alike_imports() -> None:
   content = (
       'from ..features import FeatureName\n'
       'from ..features import experimental\n'
       'from google.adk.features._feature_decorator import stable\n'
       'from ..utils import env_utils  # was feature_decorator\n'
+      'from ..a2a.utils.agent_to_a2a import to_a2a\n'
       'MODULE = "google.adk.utils.feature_decorator"\n'
   )
   assert compliance_checks.check_legacy_feature_decorator_import(
@@ -176,11 +197,24 @@ def test_legacy_feature_decorator_import_allows_the_registry_decorators() -> (
   )
 
 
-def test_legacy_feature_decorator_import_skips_listed_files() -> None:
-  content = 'from ..utils.feature_decorator import experimental\n'
+@pytest.mark.parametrize(
+    ('content', 'filename'),
+    [
+        (
+            'from ..utils.feature_decorator import experimental\n',
+            'src/google/adk/optimization/gepa_root_agent_prompt_optimizer.py',
+        ),
+        (
+            'from google.adk.a2a.experimental import a2a_experimental\n',
+            'tests/unittests/a2a/test_experimental.py',
+        ),
+    ],
+)
+def test_legacy_feature_decorator_import_skips_listed_files(
+    content: str, filename: str
+) -> None:
   assert compliance_checks.check_legacy_feature_decorator_import(
-      content,
-      'src/google/adk/optimization/gepa_root_agent_prompt_optimizer.py',
+      content, filename
   )
 
 
@@ -201,6 +235,18 @@ def test_legacy_feature_decorator_users_are_all_still_needed() -> None:
   )
 
 
+def test_legacy_feature_decorator_home_files_all_exist() -> None:
+  missing = sorted(
+      path
+      for path in compliance_checks._LEGACY_FEATURE_DECORATOR_HOME
+      if not (_REPO_ROOT / path).is_file()
+  )
+  assert not missing, (
+      'These files no longer exist; drop them from'
+      f' _LEGACY_FEATURE_DECORATOR_HOME: {missing}'
+  )
+
+
 def test_no_unlisted_source_file_imports_the_legacy_feature_decorators() -> (
     None
 ):
@@ -213,9 +259,9 @@ def test_no_unlisted_source_file_imports_the_legacy_feature_decorators() -> (
     ):
       offenders.append(relative_path)
   assert not offenders, (
-      'These files import the legacy label-only decorators from'
-      ' google.adk.utils.feature_decorator; use google.adk.features instead:'
-      f' {offenders}'
+      'These files import a legacy label-only decorator module'
+      ' (google.adk.utils.feature_decorator or google.adk.a2a.experimental);'
+      f' use google.adk.features instead: {offenders}'
   )
 
 
@@ -280,3 +326,127 @@ def test_route_decorator_order_ignores_non_routing_methods() -> None:
 
 def test_route_decorator_order_ignores_unparsable_content() -> None:
   assert compliance_checks.check_route_decorator_order('def (:\n') == []
+
+
+# An unlisted file two packages down, so relative imports resolve against real
+# package directories.
+_UNLISTED_IN_MCP_TOOL = 'src/google/adk/tools/mcp_tool/_unlisted.py'
+_HELPER = 'google.adk.tools._some_module._helper'
+
+
+@pytest.mark.parametrize(
+    ('content', 'expected'),
+    [
+        ('from .._some_module import _helper\n', _HELPER),
+        ('from google.adk.tools._some_module import _helper\n', _HELPER),
+        ('from .._some_module import _helper as helper\n', _HELPER),
+        ('from .._some_module import helper, _helper\n', _HELPER),
+        (
+            'if TYPE_CHECKING:\n  from .._some_module import _helper\n',
+            _HELPER,
+        ),
+        ('def load():\n  from .._some_module import _helper\n', _HELPER),
+        # A public module's private names are just as private.
+        (
+            'from ..some_module import _helper\n',
+            'google.adk.tools.some_module._helper',
+        ),
+    ],
+)
+def test_private_name_import_detects_every_spelling(
+    content: str, expected: str
+) -> None:
+  found = compliance_checks.find_private_name_imports(
+      content, _UNLISTED_IN_MCP_TOOL
+  )
+  assert [name for _, name in found] == [expected]
+
+
+@pytest.mark.parametrize(
+    ('content', 'filename'),
+    [
+        # Any ADK module may import a private module.
+        ('from ...utils import _lazy\n', _UNLISTED_IN_MCP_TOOL),
+        ('from google.adk.utils import _lazy\n', _UNLISTED_IN_MCP_TOOL),
+        ('from .._some_module import helper\n', _UNLISTED_IN_MCP_TOOL),
+        ('from google.adk import __version__\n', _UNLISTED_IN_MCP_TOOL),
+        # Another package's private names are not ADK's to police.
+        ('from typing import _SpecialForm\n', _UNLISTED_IN_MCP_TOOL),
+        # Tests may import the private names of the module under test.
+        (
+            'from google.adk.tools._some_module import _helper\n',
+            'tests/unittests/tools/test_some_module.py',
+        ),
+        ('from .. import (\n', _UNLISTED_IN_MCP_TOOL),
+    ],
+)
+def test_private_name_import_allows_everything_else(
+    content: str, filename: str
+) -> None:
+  assert not compliance_checks.find_private_name_imports(content, filename)
+
+
+def test_private_name_import_skips_listed_imports() -> None:
+  content = 'from .._some_module import _helper, _other\n'
+  allowlist = {_UNLISTED_IN_MCP_TOOL: {_HELPER}}
+  assert compliance_checks.check_private_name_imports(
+      content, _UNLISTED_IN_MCP_TOOL, allowlist
+  ) == ([(1, 'google.adk.tools._some_module._other')], [])
+
+
+def test_private_name_import_reports_entries_that_no_longer_match() -> None:
+  allowlist = {_UNLISTED_IN_MCP_TOOL: {_HELPER}}
+  assert compliance_checks.check_private_name_imports(
+      'from .._some_module import helper\n', _UNLISTED_IN_MCP_TOOL, allowlist
+  ) == ([], [_HELPER])
+
+
+def _private_name_import_allowlist_lines() -> list[str]:
+  """The allowlist's entries in file order, without comments."""
+  text = compliance_checks._PRIVATE_NAME_IMPORT_ALLOWLIST.read_text(
+      encoding='utf-8'
+  )
+  lines = (line.split('#', 1)[0].strip() for line in text.splitlines())
+  return [line for line in lines if line]
+
+
+def test_private_name_import_allowlist_is_sorted_without_duplicates() -> None:
+  lines = _private_name_import_allowlist_lines()
+  assert lines == sorted(set(lines))
+
+
+def test_private_name_import_allowlist_entries_are_all_still_needed() -> None:
+  stale: list[str] = []
+  allowlist = compliance_checks._load_private_name_import_allowlist()
+  for path, names in sorted(allowlist.items()):
+    source = _REPO_ROOT / path
+    imported: set[str] = set()
+    # A deleted or renamed file is just as stale as one that dropped the
+    # import.
+    if source.is_file():
+      found = compliance_checks.find_private_name_imports(
+          source.read_text(encoding='utf-8'), path
+      )
+      imported = {name for _, name in found}
+    stale.extend(f'{path}: {name}' for name in sorted(names - imported))
+  assert not stale, (
+      'These imports are gone; delete their lines from'
+      f' scripts/private_name_import_allowlist.txt: {stale}'
+  )
+
+
+def test_no_source_file_imports_an_unlisted_private_name() -> None:
+  offenders: list[str] = []
+  allowlist = compliance_checks._load_private_name_import_allowlist()
+  for path in _shipped_source_files():
+    relative_path = str(path.relative_to(_REPO_ROOT))
+    unlisted, _ = compliance_checks.check_private_name_imports(
+        path.read_text(encoding='utf-8'), relative_path, allowlist
+    )
+    offenders.extend(
+        f'{relative_path}:{lineno}: {name}' for lineno, name in unlisted
+    )
+  assert not offenders, (
+      'These files import a name that is private to another module. Drop the'
+      f' leading underscore where it is defined instead: {offenders}'
+  )

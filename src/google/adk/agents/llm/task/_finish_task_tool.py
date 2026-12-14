@@ -26,6 +26,7 @@ from typing_extensions import override
 
 from ....events.event import Event
 from ....tools.base_tool import BaseTool
+from ....utils._schema_utils import is_type_schema
 from ....utils._schema_utils import schema_to_json_schema
 from ....utils._schema_utils import SchemaType
 from ._task_models import _DefaultTaskOutput
@@ -53,12 +54,7 @@ def get_output_wrapper_key(
 ) -> str | None:
   """Determine the wrapper key for the output schema."""
   schema = output_schema if output_schema is not None else _DefaultTaskOutput
-  if isinstance(schema, dict):
-    raw_schema = schema
-  elif isinstance(schema, types.Schema):
-    raw_schema = schema.model_dump(mode='json')
-  else:
-    raw_schema = schema_to_json_schema(schema)
+  raw_schema = schema_to_json_schema(schema)
   return (
       None
       if raw_schema.get('type') in ('object', 'OBJECT')
@@ -84,6 +80,10 @@ class FinishTaskTool(BaseTool):
       task_agent: The task agent this tool belongs to. The agent's
         ``output_schema`` is used for validation. If None, the default
         schema (a single ``result`` string) is used.
+
+    Raises:
+      TypeError: If the agent's ``output_schema`` is a dict or a genai
+        ``Schema`` rather than a Python type.
     """
     self._task_agent_name = task_agent.name
 
@@ -91,6 +91,11 @@ class FinishTaskTool(BaseTool):
     self.output_schema: SchemaType = (
         output_schema if output_schema is not None else _DefaultTaskOutput
     )
+    if not is_type_schema(self.output_schema):
+      raise TypeError(
+          'Task mode needs output_schema to be a Python type, got'
+          f' {type(self.output_schema).__name__}.'
+      )
     self._adapter: TypeAdapter[Any] = TypeAdapter(self.output_schema)
     raw_schema = self._adapter.json_schema()
     # FunctionDeclaration parameters must be a JSON object schema.

@@ -28,10 +28,10 @@ from google.adk.agents.run_config import ToolThreadPoolConfig
 from google.adk.tools.function_tool import FunctionTool
 from google.adk.tools.tool_confirmation import ToolConfirmation
 from google.adk.tools.tool_context import ToolContext
-from google.adk.utils._sync_runner import _invoke_callable
 from google.adk.utils._sync_runner import _SYNC_CALLABLE_RUNNER
 from google.adk.utils._sync_runner import _use_sync_callable_context
-from google.adk.utils._sync_runner import _use_sync_callable_runner
+from google.adk.utils._sync_runner import invoke_callable
+from google.adk.utils._sync_runner import use_sync_callable_runner
 import pytest
 
 from .. import testing_utils
@@ -39,19 +39,19 @@ from .. import testing_utils
 
 @pytest.mark.asyncio
 async def test_invoke_callable_sync_without_runner() -> None:
-  """_invoke_callable runs sync functions inline when no runner is bound."""
+  """invoke_callable runs sync functions inline when no runner is bound."""
 
   def add(a: int, b: int) -> int:
     return a + b
 
   assert _SYNC_CALLABLE_RUNNER.get() is None
-  result = await _invoke_callable(add, {'a': 2, 'b': 3})
+  result = await invoke_callable(add, {'a': 2, 'b': 3})
   assert result == 5
 
 
 @pytest.mark.asyncio
 async def test_invoke_callable_sync_uses_bound_runner_and_resets() -> None:
-  """_invoke_callable uses the active runner and resets on exit."""
+  """invoke_callable uses the active runner and resets on exit."""
   calls: list[tuple[Any, dict[str, Any]]] = []
 
   async def recording_runner(
@@ -63,11 +63,11 @@ async def test_invoke_callable_sync_uses_bound_runner_and_resets() -> None:
   def multiply(x: int, y: int) -> int:
     return x * y
 
-  with _use_sync_callable_runner(recording_runner):
-    outer_result = await _invoke_callable(multiply, {'x': 4, 'y': 5})
-    with _use_sync_callable_runner(None):
-      cleared_result = await _invoke_callable(multiply, {'x': 2, 'y': 3})
-    resumed_result = await _invoke_callable(multiply, {'x': 6, 'y': 7})
+  with use_sync_callable_runner(recording_runner):
+    outer_result = await invoke_callable(multiply, {'x': 4, 'y': 5})
+    with use_sync_callable_runner(None):
+      cleared_result = await invoke_callable(multiply, {'x': 2, 'y': 3})
+    resumed_result = await invoke_callable(multiply, {'x': 6, 'y': 7})
 
   assert outer_result == {'ran_via_runner': 20}
   assert cleared_result == 6
@@ -78,7 +78,7 @@ async def test_invoke_callable_sync_uses_bound_runner_and_resets() -> None:
 
 @pytest.mark.asyncio
 async def test_invoke_callable_async_targets_bypass_sync_runner() -> None:
-  """_invoke_callable awaits async callables without using the sync runner."""
+  """invoke_callable awaits async callables without using the sync runner."""
   runner_called = False
 
   async def forbidden_runner(target: Any, kwargs: dict[str, Any]) -> Any:
@@ -96,24 +96,24 @@ async def test_invoke_callable_async_targets_bypass_sync_runner() -> None:
 
   partial_async_callable = functools.partial(AsyncCallable(), 10)
 
-  with _use_sync_callable_runner(forbidden_runner):
-    assert await _invoke_callable(async_add, {'a': 1, 'b': 2}) == 3
+  with use_sync_callable_runner(forbidden_runner):
+    assert await invoke_callable(async_add, {'a': 1, 'b': 2}) == 3
     assert (
-        await _invoke_callable(
+        await invoke_callable(
             partial_async_callable,
             {'value': 5},
             unwrapped=AsyncCallable.__call__,
         )
         == 150
     )
-    assert await _invoke_callable(AsyncCallable(), {'base': 3}) == 30
+    assert await invoke_callable(AsyncCallable(), {'base': 3}) == 30
 
   assert not runner_called
 
 
 @pytest.mark.asyncio
 async def test_invoke_callable_awaits_awaitable_from_sync_wrapper() -> None:
-  """_invoke_callable awaits coroutines returned by sync wrapper functions."""
+  """invoke_callable awaits coroutines returned by sync wrapper functions."""
 
   async def inner_async(x: int) -> int:
     return x * 3
@@ -121,13 +121,13 @@ async def test_invoke_callable_awaits_awaitable_from_sync_wrapper() -> None:
   def sync_wrapper(x: int):
     return inner_async(x)
 
-  assert await _invoke_callable(sync_wrapper, {'x': 4}) == 12
+  assert await invoke_callable(sync_wrapper, {'x': 4}) == 12
 
   async def passthrough_runner(target: Any, kwargs: dict[str, Any]) -> Any:
     return target(**kwargs)
 
-  with _use_sync_callable_runner(passthrough_runner):
-    assert await _invoke_callable(sync_wrapper, {'x': 5}) == 15
+  with use_sync_callable_runner(passthrough_runner):
+    assert await invoke_callable(sync_wrapper, {'x': 5}) == 15
 
 
 @pytest.mark.asyncio
@@ -157,11 +157,11 @@ async def test_invoke_callable_uses_context_pool_and_runs_nested_inline() -> (
 
   def outer(value: int) -> Any:
     seen_threads.append(threading.current_thread().name)
-    return asyncio.run(_invoke_callable(inner, {'value': value}))
+    return asyncio.run(invoke_callable(inner, {'value': value}))
 
   with _use_sync_callable_context(ctx):
     result = await asyncio.wait_for(
-        _invoke_callable(outer, {'value': 41}), timeout=5
+        invoke_callable(outer, {'value': 41}), timeout=5
     )
 
   assert result == 42
@@ -169,10 +169,10 @@ async def test_invoke_callable_uses_context_pool_and_runs_nested_inline() -> (
   assert seen_threads[0].startswith('adk_tool_executor')
   assert seen_threads[1] == seen_threads[0]
   with _use_sync_callable_context(default_ctx):
-    assert await _invoke_callable(inner, {'value': 1}) == 2
+    assert await invoke_callable(inner, {'value': 1}) == 2
   assert seen_threads[2] != seen_threads[0]
   with _use_sync_callable_context(MagicMock()):
-    assert await _invoke_callable(inner, {'value': 1}) == 2
+    assert await invoke_callable(inner, {'value': 1}) == 2
 
 
 @pytest.mark.asyncio

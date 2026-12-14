@@ -17,7 +17,6 @@ from __future__ import annotations
 import logging
 import re
 from typing import ClassVar
-from typing import Optional
 
 from typing_extensions import override
 
@@ -78,6 +77,40 @@ Answer with assertiveness:
 """
 
 
+_VALID_KEY_INVALID_LABELS = frozenset({
+    Label.INVALID.value,
+    Label.ALMOST.value,
+    Label.FALSE.value,
+    *Label.PARTIALLY_VALID.value,
+})
+_VALID_KEY_VALID_LABELS = frozenset({
+    Label.VALID.value,
+    Label.TRUE.value,
+})
+_INVALID_KEY_INVALID_LABELS = frozenset({
+    Label.INVALID.value,
+    Label.ALMOST.value,
+    Label.TRUE.value,
+    *Label.PARTIALLY_VALID.value,
+})
+_INVALID_KEY_VALID_LABELS = frozenset({
+    Label.VALID.value,
+    Label.FALSE.value,
+})
+
+
+def _extract_label_value(response: str, key: str) -> str | None:
+  """Extracts the raw, lowercased label value for `key` from a judge critique."""
+  match = re.search(
+      rf'"{re.escape(key)}":\s*\[?\s*(?:"([^"]*)"|([^"\]\s,}}]+))\s*\]?\s*[,\n\}}]',
+      response,
+  )
+  if not match:
+    return None
+  raw = match.group(1) if match.group(1) is not None else match.group(2)
+  return raw.strip().lower()
+
+
 def _parse_critique(response: str) -> Label:
   """Parses the judge model critique and extracts the final label.
 
@@ -87,48 +120,23 @@ def _parse_critique(response: str) -> Label:
   Returns:
     The extracted label, either VALID, INVALID, or NOT_FOUND.
   """
-  # Regex matching the label field in the response. The end of the field is
-  # identified by either a comma, new line, or an end-bracket.
-  label_match_is_response_valid = re.search(
-      r'"is_the_agent_response_valid":\s*\[*[\n\s]*"*([^"^\]^\s]*)"*[\n\s]*\]*\s*[,\n\}]',
-      response,
+  valid_value = _extract_label_value(response, "is_the_agent_response_valid")
+  if valid_value in _VALID_KEY_INVALID_LABELS:
+    return Label.INVALID
+  if valid_value in _VALID_KEY_VALID_LABELS:
+    return Label.VALID
+
+  # Fall back to the alternate key when the primary key is absent or holds an
+  # unrecognized value.
+  invalid_value = _extract_label_value(
+      response, "is_the_agent_response_invalid"
   )
-  # In case the model names the label field as "is_the_agent_response_*invalid*"
-  # instead of "..._*valid*"
-  label_match_is_response_invalid = re.search(
-      r'"is_the_agent_response_invalid":\s*\[*[\n\s]*"*([^"^\]^\s]*)"*[\n\s]*\]*\s*[,\n\}]',
-      response,
-  )
-  # Remove any trailing whitespace, commas, or end-brackets from the label.
-  if label_match_is_response_valid:
-    label = label_match_is_response_valid.group(1).strip().rstrip(",}")
-    if label in [
-        Label.INVALID.value,
-        Label.ALMOST.value,
-        Label.FALSE.value,
-        *Label.PARTIALLY_VALID.value,
-    ]:
-      label = Label.INVALID
-    elif label in [Label.VALID.value, Label.TRUE.value]:
-      label = Label.VALID
-    else:
-      label = Label.NOT_FOUND
-  elif label_match_is_response_invalid:
-    label = label_match_is_response_invalid.group(1).strip().rstrip(",}")
-    if label in [
-        Label.INVALID.value,
-        Label.ALMOST.value,
-        Label.TRUE.value,
-        *Label.PARTIALLY_VALID.value,
-    ]:
-      label = Label.INVALID
-    elif label in [Label.VALID.value, Label.FALSE.value]:
-      label = Label.VALID
-    else:
-      label = Label.NOT_FOUND
-  else:
-    label = Label.NOT_FOUND
-  return label
+  if invalid_value in _INVALID_KEY_INVALID_LABELS:
+    return Label.INVALID
+  if invalid_value in _INVALID_KEY_VALID_LABELS:
+    return Label.VALID
+
+  return Label.NOT_FOUND
 
 
 class FinalResponseMatchV2Evaluator(LlmAsJudge[LlmAsAJudgeCriterion]):
@@ -158,7 +166,7 @@ class FinalResponseMatchV2Evaluator(LlmAsJudge[LlmAsAJudgeCriterion]):
   def format_auto_rater_prompt(
       self,
       actual_invocation: Invocation,
-      expected_invocation: Optional[Invocation],
+      expected_invocation: Invocation | None,
   ) -> str:
     if expected_invocation is None:
       raise ValueError("expected_invocation is required for this metric.")

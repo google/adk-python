@@ -49,6 +49,7 @@ def _make_oci_response(
     tool_calls: list = None,
     prompt_tokens: int = 10,
     completion_tokens: int = 5,
+    finish_reason: str | None = "stop",
 ) -> MagicMock:
   """Build a minimal MagicMock that mirrors the OCI GenAI chat response."""
   usage = MagicMock()
@@ -64,6 +65,7 @@ def _make_oci_response(
 
   choice = MagicMock()
   choice.message = message
+  choice.finish_reason = finish_reason
 
   chat_response = MagicMock()
   chat_response.choices = [choice]
@@ -95,6 +97,7 @@ def _make_tool_call_response(name: str, args: dict) -> MagicMock:
 
   choice = MagicMock()
   choice.message = message
+  choice.finish_reason = "tool_calls"
 
   chat_response = MagicMock()
   chat_response.choices = [choice]
@@ -400,13 +403,77 @@ def test_oci_response_to_llm_response_tool_call():
   assert fc.name == "get_weather"
   assert fc.args == {"city": "Chicago"}
   assert fc.id == "call_abc123"
+  assert llm_resp.finish_reason == types.FinishReason.STOP
+  assert llm_resp.error_code is None
 
 
-def test_oci_response_to_llm_response_empty_text():
-  response = _make_oci_response(text="")
+@pytest.mark.parametrize(
+    ("oci_finish_reason", "expected"),
+    [
+        ("stop", types.FinishReason.STOP),
+        ("tool_calls", types.FinishReason.STOP),
+        ("", None),
+        (None, None),
+    ],
+)
+def test_oci_response_to_llm_response_empty_text(oci_finish_reason, expected):
+  response = _make_oci_response(text="", finish_reason=oci_finish_reason)
   response.data.chat_response.choices[0].message.content = []
   llm_resp = _oci_response_to_llm_response(response)
   assert llm_resp.content.parts == []
+  assert llm_resp.finish_reason == expected
+  assert llm_resp.error_code is None
+
+
+@pytest.mark.parametrize(
+    ("oci_finish_reason", "expected"),
+    [
+        ("stop", types.FinishReason.STOP),
+        ("length", types.FinishReason.MAX_TOKENS),
+        ("tool_calls", types.FinishReason.STOP),
+        ("content_filter", types.FinishReason.SAFETY),
+        ("some_new_reason", types.FinishReason.FINISH_REASON_UNSPECIFIED),
+        ("", None),
+        (None, None),
+    ],
+)
+def test_oci_response_to_llm_response_finish_reason(
+    oci_finish_reason, expected
+):
+  response = _make_oci_response(finish_reason=oci_finish_reason)
+  llm_resp = _oci_response_to_llm_response(response)
+  assert llm_resp.finish_reason == expected
+  assert llm_resp.error_code is None
+
+
+def test_oci_response_to_llm_response_finish_reason_without_message():
+  response = _make_oci_response(finish_reason="stop")
+  response.data.chat_response.choices[0].message = None
+  llm_resp = _oci_response_to_llm_response(response)
+  assert llm_resp.finish_reason == types.FinishReason.STOP
+  assert llm_resp.content.parts == []
+  assert llm_resp.error_code is None
+
+
+@pytest.mark.parametrize(
+    ("oci_finish_reason", "expected"),
+    [
+        ("length", types.FinishReason.MAX_TOKENS),
+        ("content_filter", types.FinishReason.SAFETY),
+        ("some_new_reason", types.FinishReason.FINISH_REASON_UNSPECIFIED),
+    ],
+)
+def test_oci_response_to_llm_response_empty_abnormal_stop_is_error(
+    oci_finish_reason, expected
+):
+  response = _make_oci_response(finish_reason=oci_finish_reason)
+  response.data.chat_response.choices[0].message.content = []
+  llm_resp = _oci_response_to_llm_response(response)
+  assert llm_resp.error_code == expected
+  assert oci_finish_reason in llm_resp.error_message
+  assert llm_resp.finish_reason == expected
+  assert llm_resp.content is None
+  assert llm_resp.usage_metadata.prompt_token_count == 10
 
 
 # ---------------------------------------------------------------------------
@@ -543,6 +610,7 @@ def _make_sse_chunks(
     tool_calls: list[dict] | None = None,
     prompt_tokens: int = 10,
     completion_tokens: int = 5,
+    finish_reason: str | None = "stop",
 ) -> list[dict[str, Any]]:
   """Build SSE chunks matching the real OCI GenAI /20231130/ streaming schema.
 
@@ -581,7 +649,8 @@ def _make_sse_chunks(
         },
     })
 
-  chunks.append({"finishReason": "stop"})
+  if finish_reason is not None:
+    chunks.append({"finishReason": finish_reason})
   chunks.append({
       "usage": {
           "promptTokens": prompt_tokens,
@@ -631,6 +700,142 @@ async def test_streaming_final_has_usage_metadata(oci_llm, llm_request):
   assert final.usage_metadata.prompt_token_count == 8
   assert final.usage_metadata.candidates_token_count == 3
   assert final.usage_metadata.total_token_count == 11
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("oci_finish_reason", "expected"),
+    [
+        ("stop", types.FinishReason.STOP),
+        ("length", types.FinishReason.MAX_TOKENS),
+        (None, None),
+    ],
+)
+async def test_streaming_final_has_finish_reason(
+    oci_llm, llm_request, oci_finish_reason, expected
+):
+  """The finish reason chunk sets finish_reason on the final response."""
+  chunks = _make_sse_chunks(["Hi", "!"], finish_reason=oci_finish_reason)
+
+  with patch.object(oci_llm, "_call_oci_stream", return_value=chunks):
+    responses = [
+        r
+        async for r in oci_llm.generate_content_async(llm_request, stream=True)
+    ]
+
+  assert [r.finish_reason for r in responses if r.partial] == [None, None]
+  final = responses[-1]
+  assert not final.partial
+  assert final.finish_reason == expected
+  assert final.error_code is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("finish_chunk", "prompt_tokens", "completion_tokens", "text"),
+    [
+        (
+            {
+                "finishReason": "length",
+                "usage": {"promptTokens": 4, "completionTokens": 2},
+            },
+            4,
+            2,
+            "Hi",
+        ),
+        (
+            {
+                "finishReason": "length",
+                "message": {
+                    "role": "ASSISTANT",
+                    "content": [{"type": "TEXT", "text": "!"}],
+                },
+            },
+            10,
+            5,
+            "Hi!",
+        ),
+    ],
+)
+async def test_streaming_finish_reason_in_usage_or_message_chunk(
+    oci_llm, llm_request, finish_chunk, prompt_tokens, completion_tokens, text
+):
+  """A finish reason sent with usage or a message is still captured."""
+  chunks = _make_sse_chunks(["Hi"], finish_reason=None) + [finish_chunk]
+
+  with patch.object(oci_llm, "_call_oci_stream", return_value=chunks):
+    responses = [
+        r
+        async for r in oci_llm.generate_content_async(llm_request, stream=True)
+    ]
+
+  final = responses[-1]
+  assert not final.partial
+  assert final.finish_reason == types.FinishReason.MAX_TOKENS
+  assert final.usage_metadata.prompt_token_count == prompt_tokens
+  assert final.usage_metadata.candidates_token_count == completion_tokens
+  assert final.content.parts[0].text == text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("oci_finish_reason", "expected"),
+    [
+        ("length", types.FinishReason.MAX_TOKENS),
+        ("content_filter", types.FinishReason.SAFETY),
+        ("some_new_reason", types.FinishReason.FINISH_REASON_UNSPECIFIED),
+    ],
+)
+async def test_streaming_empty_abnormal_stop_is_error(
+    oci_llm, llm_request, oci_finish_reason, expected
+):
+  """An empty stream that stops abnormally ends with an error response."""
+  chunks = _make_sse_chunks([], finish_reason=oci_finish_reason)
+
+  with patch.object(oci_llm, "_call_oci_stream", return_value=chunks):
+    responses = [
+        r
+        async for r in oci_llm.generate_content_async(llm_request, stream=True)
+    ]
+
+  assert len(responses) == 1
+  final = responses[0]
+  assert not final.partial
+  assert final.error_code == expected
+  assert oci_finish_reason in final.error_message
+  assert final.finish_reason == expected
+  assert final.content is None
+  assert final.usage_metadata.prompt_token_count == 10
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("oci_finish_reason", "expected"),
+    [
+        ("stop", types.FinishReason.STOP),
+        ("tool_calls", types.FinishReason.STOP),
+        ("", None),
+        (None, None),
+    ],
+)
+async def test_streaming_empty_normal_stop_is_not_error(
+    oci_llm, llm_request, oci_finish_reason, expected
+):
+  """An empty stream that stops normally stays a non-error response."""
+  chunks = _make_sse_chunks([], finish_reason=oci_finish_reason)
+
+  with patch.object(oci_llm, "_call_oci_stream", return_value=chunks):
+    responses = [
+        r
+        async for r in oci_llm.generate_content_async(llm_request, stream=True)
+    ]
+
+  assert len(responses) == 1
+  final = responses[0]
+  assert not final.partial
+  assert final.error_code is None
+  assert final.finish_reason == expected
+  assert final.content.parts == []
 
 
 @pytest.mark.asyncio

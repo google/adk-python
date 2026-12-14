@@ -19,11 +19,12 @@ import builtins
 from typing import AsyncGenerator
 
 from google.adk.agents.base_agent import BaseAgent
+from google.adk.agents.llm_agent import Agent
 from google.adk.agents.llm_agent import LlmAgent
 from google.adk.apps.app import App
 from google.adk.evaluation import evaluation_generator as evaluation_generator_module
-from google.adk.evaluation._efficiency_evaluators import _InferenceCallCountV1Evaluator
-from google.adk.evaluation._efficiency_evaluators import _TokenUsageV1Evaluator
+from google.adk.evaluation._efficiency_evaluators import InferenceCallCountV1Evaluator
+from google.adk.evaluation._efficiency_evaluators import TokenUsageV1Evaluator
 from google.adk.evaluation.app_details import AgentDetails
 from google.adk.evaluation.app_details import AppDetails
 from google.adk.evaluation.conversation_scenarios import ConversationScenario
@@ -41,27 +42,39 @@ from google.adk.evaluation.simulation.user_simulator import BaseUserSimulatorCon
 from google.adk.evaluation.simulation.user_simulator import NextUserMessage
 from google.adk.evaluation.simulation.user_simulator import Status as UserSimulatorStatus
 from google.adk.evaluation.simulation.user_simulator import UserSimulator
+from google.adk.events._internal_metadata import INTERNAL_METADATA_PREFIX
+from google.adk.events._internal_metadata import RESTORED_EVENT_KEY
 from google.adk.events.event import Event
 from google.adk.events.event_actions import EventActions
 from google.adk.models.base_llm import BaseLlm
 from google.adk.models.gemini_llm_connection import GeminiLlmConnection
 from google.adk.models.llm_request import LlmRequest
 from google.adk.models.llm_response import LlmResponse
+from google.adk.plugins._tool_call_integrity_plugin import ToolCallIntegrityPlugin
 from google.adk.plugins.base_plugin import BasePlugin
 from google.adk.sessions.in_memory_session_service import InMemorySessionService
 from google.adk.sessions.session import Session
 from google.genai import types
 import pytest
 
+from tests.unittests import testing_utils
+
 
 def _build_event(
-    author: str, parts: list[types.Part], invocation_id: str
+    author: str,
+    parts: list[types.Part],
+    invocation_id: str,
+    *,
+    role: str | None = None,
 ) -> Event:
   """Builds an Event object with specified parts."""
 
   return Event(
       author=author,
-      content=types.Content(parts=parts),
+      content=types.Content(
+          role=role or ("user" if author == "user" else "model"),
+          parts=parts,
+      ),
       invocation_id=invocation_id,
   )
 
@@ -899,6 +912,107 @@ class TestGenerateInferencesForSingleUserInvocationLive:
     assert sent_blob.data == b"fake-audio"
 
 
+class TestGetOrCreateEvalSession:
+  """Test cases for _get_or_create_eval_session."""
+
+  @pytest.mark.asyncio
+  async def test_appends_initial_events_on_create(self):
+    """Seed events are appended and their state_delta applies on create."""
+    session_service = InMemorySessionService()
+    seed_event = _build_event(
+        "user", [types.Part(text="prior seed event")], "inv_seed"
+    )
+    seed_event.actions = EventActions(
+        state_delta={"persisted": "val", "temp:scratch": "x"}
+    )
+    initial_session = SessionInput(
+        app_name="test_app",
+        user_id="test_user",
+        session_id="s1",
+        events=[seed_event],
+    )
+
+    session = await evaluation_generator_module._get_or_create_eval_session(
+        session_service=session_service,
+        initial_session=initial_session,
+        fallback_session_id=None,
+    )
+
+    assert len(session.events) == 1
+    assert session.events[0].content.role == "user"
+    assert session.events[0].content.parts[0].text == "prior seed event"
+    assert session.state["persisted"] == "val"
+    assert initial_session.events[0].actions.state_delta == {
+        "persisted": "val",
+        "temp:scratch": "x",
+    }
+
+  @pytest.mark.asyncio
+  async def test_marks_initial_events_restored_and_strips_internal_metadata(
+      self,
+  ):
+    """Seed events are marked restored with ADK-internal metadata stripped."""
+    session_service = InMemorySessionService()
+    seed_event = _build_event(
+        "user", [types.Part(text="prior seed event")], "inv_seed"
+    )
+    seed_event.custom_metadata = {
+        "user_tag": "keep",
+        INTERNAL_METADATA_PREFIX + "fc_hmac": {"c1": "v1:spoofed"},
+    }
+    initial_session = SessionInput(
+        app_name="test_app",
+        user_id="test_user",
+        session_id="s1",
+        events=[seed_event],
+    )
+
+    session = await evaluation_generator_module._get_or_create_eval_session(
+        session_service=session_service,
+        initial_session=initial_session,
+        fallback_session_id=None,
+    )
+
+    assert session.events[0].custom_metadata == {
+        "user_tag": "keep",
+        RESTORED_EVENT_KEY: True,
+    }
+    assert initial_session.events[0].custom_metadata == {
+        "user_tag": "keep",
+        INTERNAL_METADATA_PREFIX + "fc_hmac": {"c1": "v1:spoofed"},
+    }
+
+  @pytest.mark.asyncio
+  async def test_pinned_session_skips_appending_events_if_already_exists(self):
+    """Seed events are not appended to an existing pinned session."""
+    session_service = InMemorySessionService()
+    existing = await session_service.create_session(
+        app_name="test_app",
+        user_id="test_user",
+        session_id="s1",
+    )
+    existing_event = _build_event("user", [types.Part(text="existing")], "inv0")
+    await session_service.append_event(existing, existing_event)
+
+    seed_event = _build_event("user", [types.Part(text="new seed")], "inv_seed")
+    initial_session = SessionInput(
+        app_name="test_app",
+        user_id="test_user",
+        session_id="s1",
+        events=[seed_event],
+    )
+
+    session = await evaluation_generator_module._get_or_create_eval_session(
+        session_service=session_service,
+        initial_session=initial_session,
+        fallback_session_id=None,
+    )
+
+    assert len(session.events) == 1
+    assert session.events[0].content.role == "user"
+    assert session.events[0].content.parts[0].text == "existing"
+
+
 class TestSendAudioToLive:
   """Test cases for _send_audio_to_live."""
 
@@ -1193,6 +1307,126 @@ class TestGenerateInferencesFromRootAgent:
     assert [e.content.parts[0].text for e in reloaded.events] == [
         "earlier turn"
     ]
+
+  @pytest.mark.asyncio
+  async def test_initial_session_prepopulates_events(self, mocker):
+    """Seeded events are stored in the session and sent to the model."""
+    session_service = InMemorySessionService()
+    seed_event = _build_event(
+        "user", [types.Part(text="prior context")], "inv_seed"
+    )
+    mock_user_sim = mocker.MagicMock(spec=UserSimulator)
+    mock_user_sim.get_next_user_message = mocker.AsyncMock(
+        side_effect=[
+            NextUserMessage(
+                status=UserSimulatorStatus.SUCCESS,
+                user_message=types.Content(
+                    role="user",
+                    parts=[types.Part.from_text(text="current query")],
+                ),
+            ),
+            NextUserMessage(status=UserSimulatorStatus.STOP_SIGNAL_DETECTED),
+        ]
+    )
+    mock_model = testing_utils.MockModel.create(responses=["agent response"])
+    agent = Agent(name="test_agent", model=mock_model)
+
+    await EvaluationGenerator._generate_inferences_from_root_agent(
+        root_agent=agent,
+        user_simulator=mock_user_sim,
+        initial_session=SessionInput(
+            app_name="test_app",
+            user_id="u",
+            session_id="fixed",
+            events=[seed_event],
+        ),
+        session_service=session_service,
+    )
+
+    reloaded = await session_service.get_session(
+        app_name="test_app", user_id="u", session_id="fixed"
+    )
+    assert reloaded is not None
+    assert reloaded.events[0].content.role == "user"
+    assert reloaded.events[0].content.parts[0].text == "prior context"
+    assert len(mock_model.requests) == 1
+    request = mock_model.requests[0]
+    assert any(
+        c.role == "user"
+        and any(p.text == "prior context" for p in c.parts or [])
+        for c in request.contents
+    )
+
+  @pytest.mark.asyncio
+  async def test_initial_session_seeded_tool_call_passes_integrity_plugin(
+      self, mocker
+  ):
+    """Seeded historical tool calls pass ToolCallIntegrityPlugin checks."""
+    session_service = InMemorySessionService()
+    seeded_events = [
+        _build_event("user", [types.Part(text="check order")], "inv_seed"),
+        _build_event(
+            "test_agent",
+            [
+                types.Part(
+                    function_call=types.FunctionCall(
+                        id="call_1", name="lookup", args={"order": "42"}
+                    )
+                )
+            ],
+            "inv_seed",
+        ),
+        _build_event(
+            "user",
+            [
+                types.Part(
+                    function_response=types.FunctionResponse(
+                        id="call_1", name="lookup", response={"status": "ok"}
+                    )
+                )
+            ],
+            "inv_seed",
+        ),
+    ]
+    mock_user_sim = mocker.MagicMock(spec=UserSimulator)
+    mock_user_sim.get_next_user_message = mocker.AsyncMock(
+        side_effect=[
+            NextUserMessage(
+                status=UserSimulatorStatus.SUCCESS,
+                user_message=types.Content(
+                    role="user",
+                    parts=[types.Part.from_text(text="any update?")],
+                ),
+            ),
+            NextUserMessage(status=UserSimulatorStatus.STOP_SIGNAL_DETECTED),
+        ]
+    )
+    mock_model = testing_utils.MockModel.create(responses=["all set"])
+    agent = Agent(name="test_agent", model=mock_model)
+    app = App(
+        name="test_app",
+        root_agent=agent,
+        plugins=[ToolCallIntegrityPlugin(secret_key=b"test-secret")],
+    )
+
+    invocations = (
+        await EvaluationGenerator._generate_inferences_from_root_agent(
+            root_agent=agent,
+            user_simulator=mock_user_sim,
+            initial_session=SessionInput(
+                app_name="test_app",
+                user_id="u",
+                session_id="fixed",
+                events=seeded_events,
+            ),
+            session_service=session_service,
+            app=app,
+        )
+    )
+
+    assert len(invocations) == 1
+    assert invocations[0].final_response.parts[0].text == "all set"
+    assert len(mock_model.requests) == 1
 
   @pytest.mark.asyncio
   async def test_generates_inferences_with_user_simulator_live(
@@ -2328,6 +2562,60 @@ def test_convert_events_empty_invocation_events_when_no_agent_events():
   assert invocations[0].intermediate_data.invocation_events == []
 
 
+@pytest.mark.parametrize("state_invocation_id", ["p-state-update", ""])
+def test_convert_events_skips_state_only_events(state_invocation_id):
+  """A state-only event does not become an invocation with no user content."""
+  events = [
+      _build_event("user", [types.Part(text="Hello")], "inv1"),
+      _build_event("agent", [types.Part(text="Hi there!")], "inv1"),
+      Event(
+          invocation_id=state_invocation_id,
+          author="user",
+          actions=EventActions(state_delta={"status": "completed"}),
+      ),
+  ]
+
+  invocations = EvaluationGenerator.convert_events_to_eval_invocations(events)
+
+  assert len(invocations) == 1
+  assert invocations[0].invocation_id == "inv1"
+  assert invocations[0].user_content.parts[0].text == "Hello"
+  assert invocations[0].final_response.parts[0].text == "Hi there!"
+
+
+def test_convert_events_drops_rewound_invocations():
+  """A rewound turn and its rewind marker do not become invocations."""
+  events = [
+      _build_event("user", [types.Part(text="Hello")], "inv1"),
+      _build_event("agent", [types.Part(text="Hi there!")], "inv1"),
+      _build_event("user", [types.Part(text="Undo me")], "inv2"),
+      _build_event("agent", [types.Part(text="Undone")], "inv2"),
+      Event(
+          invocation_id="e-rewind",
+          author="user",
+          actions=EventActions(rewind_before_invocation_id="inv2"),
+      ),
+      _build_event("user", [types.Part(text="Again")], "inv3"),
+      _build_event("agent", [types.Part(text="Sure")], "inv3"),
+  ]
+
+  invocations = EvaluationGenerator.convert_events_to_eval_invocations(events)
+
+  assert [i.invocation_id for i in invocations] == ["inv1", "inv3"]
+
+
+def test_convert_events_keeps_agent_turn_without_user_message():
+  """An agent turn with no user message is still converted."""
+  events = [
+      _build_event("agent", [types.Part(text="Resumed.")], "inv1"),
+  ]
+
+  invocations = EvaluationGenerator.convert_events_to_eval_invocations(events)
+
+  assert len(invocations) == 1
+  assert invocations[0].final_response.parts[0].text == "Resumed."
+
+
 @pytest.mark.parametrize("chunks", [["Hello"], ["Hel", "lo"]])
 @pytest.mark.parametrize(
     "usage_position", ["before", "after", "combined", "absent"]
@@ -2386,12 +2674,12 @@ async def test_live_usage_preserved_without_extra_model_calls(
 
   expected_tokens = None if usage_position == "absent" else 15
   assert (
-      _TokenUsageV1Evaluator().evaluate_invocations(invocations).overall_score
+      TokenUsageV1Evaluator().evaluate_invocations(invocations).overall_score
       == expected_tokens
   )
   # The existing metric counts model-version-bearing chunks. A standalone
   # usage report must not add another call, including on the final text event.
-  assert _InferenceCallCountV1Evaluator().evaluate_invocations(
+  assert InferenceCallCountV1Evaluator().evaluate_invocations(
       invocations
   ).overall_score == len(chunks)
   assert invocations[0].final_response.parts[0].text == "Hello"
@@ -2416,11 +2704,11 @@ def test_standalone_usage_preserved_without_model_event(content):
   invocations = EvaluationGenerator.convert_events_to_eval_invocations(events)
 
   assert (
-      _TokenUsageV1Evaluator().evaluate_invocations(invocations).overall_score
+      TokenUsageV1Evaluator().evaluate_invocations(invocations).overall_score
       == 15
   )
   assert (
-      _InferenceCallCountV1Evaluator()
+      InferenceCallCountV1Evaluator()
       .evaluate_invocations(invocations)
       .overall_score
       == 1
@@ -2462,11 +2750,11 @@ def test_standalone_usage_keeps_separate_model_calls_and_invocations(
         for e in invocation.intermediate_data.invocation_events
     ] == [15, 28]
   assert (
-      _TokenUsageV1Evaluator().evaluate_invocations(invocations).overall_score
+      TokenUsageV1Evaluator().evaluate_invocations(invocations).overall_score
       == 43
   )
   assert (
-      _InferenceCallCountV1Evaluator()
+      InferenceCallCountV1Evaluator()
       .evaluate_invocations(invocations)
       .overall_score
       == 2
@@ -2497,11 +2785,11 @@ def test_standalone_usage_does_not_merge_into_different_model(different_field):
 
   assert len(invocations[0].intermediate_data.invocation_events) == 2
   assert (
-      _TokenUsageV1Evaluator().evaluate_invocations(invocations).overall_score
+      TokenUsageV1Evaluator().evaluate_invocations(invocations).overall_score
       == 15
   )
   assert (
-      _InferenceCallCountV1Evaluator()
+      InferenceCallCountV1Evaluator()
       .evaluate_invocations(invocations)
       .overall_score
       == 2
@@ -2542,11 +2830,11 @@ def test_usage_preserved_on_non_text_model_content(part):
 
   assert len(invocations[0].intermediate_data.invocation_events) == 1
   assert (
-      _TokenUsageV1Evaluator().evaluate_invocations(invocations).overall_score
+      TokenUsageV1Evaluator().evaluate_invocations(invocations).overall_score
       == 15
   )
   assert (
-      _InferenceCallCountV1Evaluator()
+      InferenceCallCountV1Evaluator()
       .evaluate_invocations(invocations)
       .overall_score
       == 1
@@ -2594,11 +2882,11 @@ def test_standalone_usage_does_not_merge_across_live_connections():
   assert invocation_events[0].usage_metadata is None
   assert invocation_events[1].usage_metadata.total_token_count == 15
   assert (
-      _TokenUsageV1Evaluator().evaluate_invocations(invocations).overall_score
+      TokenUsageV1Evaluator().evaluate_invocations(invocations).overall_score
       == 15
   )
   assert (
-      _InferenceCallCountV1Evaluator()
+      InferenceCallCountV1Evaluator()
       .evaluate_invocations(invocations)
       .overall_score
       == 2
@@ -2635,11 +2923,11 @@ def test_usage_batched_after_content_keeps_totals_without_extra_calls():
   invocations = EvaluationGenerator.convert_events_to_eval_invocations(events)
 
   assert (
-      _TokenUsageV1Evaluator().evaluate_invocations(invocations).overall_score
+      TokenUsageV1Evaluator().evaluate_invocations(invocations).overall_score
       == 43
   )
   assert (
-      _InferenceCallCountV1Evaluator()
+      InferenceCallCountV1Evaluator()
       .evaluate_invocations(invocations)
       .overall_score
       == 2

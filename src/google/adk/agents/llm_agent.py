@@ -401,6 +401,13 @@ class LlmAgent(BaseAgent, abc.ABC):
   NOTE: not all fields are usable, e.g. tools must be configured via `tools`,
   thinking_config can be configured here or via the `planner`. If both are set, the planner's configuration takes precedence.
 
+  When the app configures ``context_cache_config``, ADK uses
+  ``cached_content`` as the first-turn cache seed (stripping
+  ``system_instruction``, ``tools``, and ``tool_config`` from requests that
+  attach it, so the pre-created cache must already hold them) and rolls over to
+  its own session cache after ``cache_intervals``, ``ttl_seconds``, or a
+  fingerprint change.
+
   For example: use this config to adjust model temperature, configure safety
   settings, etc.
   """
@@ -459,6 +466,8 @@ class LlmAgent(BaseAgent, abc.ABC):
     - list[primitive]: e.g., list[str], list[int]
     - dict: Raw dict schemas
     - Schema: Google's Schema type
+
+  Task mode needs a Python type; a dict or ``Schema`` raises a ``TypeError``.
 
   NOTE:
     The ADK supports using `output_schema` and `tools` together. It works by

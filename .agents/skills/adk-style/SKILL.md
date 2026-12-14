@@ -26,7 +26,7 @@ surfacing in review. Read the one reference for the topic you are touching.
 | --- | --- |
 | Adding a `.py` file; deciding public vs private; `__init__.py` and `__all__` | [visibility.md](references/visibility.md) |
 | Writing `import` lines; relative vs absolute; circular imports; `TYPE_CHECKING`; lazy imports | [imports.md](references/imports.md) |
-| Annotating args and returns; `AgentMode` vs raw mode strings; `_NodePathBuilder`, `_BranchPath`, and `build_node`; `X \| None` and `X \| Y` instead of `Optional` and `Union`; keyword-only args; `isinstance`; asserts; mypy; `# type: ignore` and `cast` | [typing.md](references/typing.md) |
+| Annotating args and returns; `AgentMode` vs raw mode strings; `NodePathBuilder`, `_BranchPath`, and `build_node`; `X \| None` and `X \| Y` instead of `Optional` and `Union`; keyword-only args; `isinstance`; asserts; mypy; `# type: ignore` and `cast` | [typing.md](references/typing.md) |
 | Defining a Pydantic model, validator, private attribute, or on-wire payload | [pydantic.md](references/pydantic.md) |
 | Indentation, line length, quotes; running the formatter; what each hook checks | [formatting.md](references/formatting.md) |
 | Writing a docstring or an explanatory comment | [documentation.md](references/documentation.md) |
@@ -40,7 +40,7 @@ surfacing in review. Read the one reference for the topic you are touching.
 | Failing check | Reference |
 | --- | --- |
 | `check-new-py-prefix` | [visibility.md](references/visibility.md) |
-| `compliance-checks` | [logging.md](references/logging.md) (logger name), [typing.md](references/typing.md) (`from __future__ import annotations`), [imports.md](references/imports.md) (`cli/` import direction) |
+| `compliance-checks` | [logging.md](references/logging.md) (logger name), [typing.md](references/typing.md) (`from __future__ import annotations`), [imports.md](references/imports.md) (`cli/` import direction), [visibility.md](references/visibility.md) (importing another module's `_` name) |
 | `pyink`, `isort`, `ruff`, `addlicense`, `codespell` | [formatting.md](references/formatting.md) |
 | Mypy Check CI job | [typing.md](references/typing.md) |
 | `tests/unittests/test_import_loading.py` | [imports.md](references/imports.md) |

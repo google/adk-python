@@ -17,8 +17,8 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
+import dataclasses
 import statistics
-from typing import Optional
 
 from google.adk.agents.common_configs import CodeConfig
 from google.adk.evaluation._eval_case_result_multi_run_aggregator import aggregate_eval_case_results
@@ -27,8 +27,9 @@ from google.adk.evaluation._eval_case_result_multi_run_aggregator import count_r
 from google.adk.evaluation._eval_case_result_multi_run_aggregator import get_run_status
 from google.adk.evaluation._eval_case_result_multi_run_aggregator import has_pass_count_rules
 from google.adk.evaluation._eval_case_result_multi_run_aggregator import load_aggregation_methods
-from google.adk.evaluation._eval_case_result_multi_run_aggregator import MethodResult
 from google.adk.evaluation._eval_case_result_multi_run_aggregator import MultiRunCaseResult
+from google.adk.evaluation._eval_case_result_multi_run_aggregator import summarize_cross_run_criteria
+from google.adk.evaluation._eval_case_result_multi_run_aggregator import summarize_eval_case_results
 from google.adk.evaluation._multi_run_aggregation_methods import get_built_in_aggregation_methods
 from google.adk.evaluation._multi_run_aggregation_methods import RunResult
 from google.adk.evaluation.eval_case import Invocation
@@ -41,6 +42,7 @@ from google.adk.evaluation.eval_metrics import EvalMetricResultDetails
 from google.adk.evaluation.eval_metrics import EvalMetricResultPerInvocation
 from google.adk.evaluation.eval_metrics import EvalStatus
 from google.adk.evaluation.eval_result import EvalCaseResult
+from google.adk.evaluation.eval_result import MethodResult
 from google.adk.evaluation.eval_rubrics import RubricScore
 from google.genai import types as genai_types
 import pytest
@@ -73,7 +75,7 @@ def _run(
     invocation_scores: list[float],
     session_id: str,
     final_eval_status: EvalStatus = EvalStatus.PASSED,
-    repetition_index: Optional[int] = None,
+    repetition_index: int | None = None,
 ) -> EvalCaseResult:
   per_invocation = [_invocation(score) for score in invocation_scores]
   # `overall_eval_metric_results` is deliberately left empty: the aggregator
@@ -112,7 +114,7 @@ def _with_metric(
 
 
 def _judged_run(
-    repetition_index: int, **scores: Optional[float]
+    repetition_index: int, **scores: float | None
 ) -> EvalCaseResult:
   """Returns a run of case1 with one invocation, scored as given per metric.
 
@@ -1352,6 +1354,115 @@ def test_min_over_runs_takes_the_highest_score_where_lower_is_better(
   )
 
 
+def _runs_with_informational_metric(
+    metric_name: str, values: Sequence[float]
+) -> list[EvalCaseResult]:
+  """Returns one run of case1 per value, each scoring `metric_name` with it.
+
+  The metric has no threshold and is INFORMATIONAL, like the efficiency
+  metrics, and is scored for the whole run and for its one invocation.
+  """
+  runs = []
+  for index, value in enumerate(values):
+    metric_result = EvalMetricResult(
+        metric_name=metric_name,
+        score=value,
+        eval_status=EvalStatus.INFORMATIONAL,
+    )
+    runs.append(
+        EvalCaseResult(
+            eval_set_id="set1",
+            eval_id="case1",
+            final_eval_status=EvalStatus.PASSED,
+            overall_eval_metric_results=[metric_result],
+            eval_metric_result_per_invocation=[
+                EvalMetricResultPerInvocation(
+                    actual_invocation=Invocation(
+                        user_content=genai_types.Content(
+                            parts=[genai_types.Part(text="hi")]
+                        )
+                    ),
+                    eval_metric_results=[metric_result.model_copy()],
+                )
+            ],
+            session_id=f"s{index}",
+            repetition_index=index,
+        )
+    )
+  return runs
+
+
+@pytest.mark.parametrize(
+    "metric_name",
+    [
+        "tool_call_count_v1",
+        "inference_call_count_v1",
+        "token_usage_v1",
+        "invocation_duration_v1",
+    ],
+)
+def test_min_over_runs_takes_the_highest_score_of_an_efficiency_metric(
+    metric_name,
+):
+  """`min_over_runs` keeps the worst run of a metric where lower is better.
+
+  Setup: an efficiency metric, which is informational and has no threshold,
+    scored 100.0 in one run and 5000.0 in the other.
+  Assert: the value is the higher score, the worst run, and the metric stays
+    INFORMATIONAL.
+  """
+  runs = _runs_with_informational_metric(metric_name, [100.0, 5000.0])
+  multi_run_config = MultiRunConfig(cross_run_scoring="min_over_runs")
+
+  aggregated = aggregate_eval_case_results(
+      runs, multi_run_config=multi_run_config
+  )
+
+  assert aggregated[0].metric_methods[metric_name] == MethodResult(
+      name="min_over_runs",
+      value=5000.0,
+      threshold=None,
+      status=EvalStatus.INFORMATIONAL,
+      note="lower is better",
+  )
+  overall = {
+      result.metric_name: result
+      for result in aggregated[0].overall_eval_metric_results
+  }
+  assert overall[metric_name].score == 5000.0
+
+
+def test_min_over_runs_by_metric_takes_the_highest_score_of_an_efficiency_metric():
+  """Naming the method for the metric alone judges it the same way."""
+  runs = _runs_with_informational_metric("token_usage_v1", [100.0, 5000.0])
+  multi_run_config = MultiRunConfig(
+      cross_run_scoring_by_metric={"token_usage_v1": "min_over_runs"}
+  )
+
+  aggregated = aggregate_eval_case_results(
+      runs, multi_run_config=multi_run_config
+  )
+
+  assert aggregated[0].metric_methods["token_usage_v1"].value == 5000.0
+
+
+def test_min_over_runs_takes_the_lowest_score_of_other_informational_metrics():
+  """An informational metric with no known direction keeps the lowest score."""
+  runs = _runs_with_informational_metric("llm_call_count", [2.0, 4.0])
+  multi_run_config = MultiRunConfig(cross_run_scoring="min_over_runs")
+
+  aggregated = aggregate_eval_case_results(
+      runs, multi_run_config=multi_run_config
+  )
+
+  assert aggregated[0].metric_methods["llm_call_count"] == MethodResult(
+      name="min_over_runs",
+      value=2.0,
+      threshold=None,
+      status=EvalStatus.INFORMATIONAL,
+  )
+
+
 def test_cross_run_criterion_passes_when_enough_runs_pass_as_a_whole():
   """Every run passed, so the share of passing runs meets the criterion."""
   runs = [_judged_run(index, response_match_score=1.0) for index in range(2)]
@@ -1955,3 +2066,120 @@ def test_check_pass_k_criteria_rejects_k_above_num_runs():
 def test_check_pass_k_criteria_without_config_passes():
   """Without a multi-run config there is nothing to check."""
   check_pass_k_criteria_against_num_runs(None, 1)
+
+
+def test_summarize_eval_case_results_records_run_counts_and_pass_rate():
+  """Summary captures passed, failed, crashed, not-evaluated runs and pass rate.
+
+  Setup: four runs of one case: two pass, one fails, and one crashes.
+  Assert: `summarize_eval_case_results` records `num_runs=4`, `passed_runs=2`,
+    `failed_runs=1`, `crashed_runs=1`, `not_evaluated_runs=0`, and
+    `pass_rate=2/3`.
+  """
+  runs = [
+      _judged_run(0, response_match_score=1.0),
+      _judged_run(1, response_match_score=0.5),
+      _judged_run(2, response_match_score=0.9),
+      _crashed_run(session_id="s3"),
+  ]
+
+  summaries = summarize_eval_case_results(
+      runs, multi_run_config=MultiRunConfig(max_crashed_runs=1)
+  )
+
+  assert len(summaries) == 1
+  summary = summaries[0]
+  assert (
+      summary.num_runs,
+      summary.passed_runs,
+      summary.failed_runs,
+      summary.crashed_runs,
+      summary.not_evaluated_runs,
+      summary.pass_rate,
+      summary.final_eval_status,
+  ) == (4, 2, 1, 1, 0, 2 / 3, EvalStatus.PASSED)
+
+
+def _case_with_criteria(
+    eval_id: str, **values: Optional[float]
+) -> MultiRunCaseResult:
+  """Returns a judged case whose cross-run criteria have the given values."""
+  return MultiRunCaseResult(
+      eval_set_id="set1",
+      eval_id=eval_id,
+      final_eval_status=EvalStatus.PASSED,
+      overall_eval_metric_results=[],
+      runs=[],
+      cross_run_results=[
+          MethodResult(
+              name=name,
+              value=value,
+              threshold=None,
+              status=EvalStatus.INFORMATIONAL,
+          )
+          for name, value in values.items()
+      ],
+  )
+
+
+def test_summarize_cross_run_criteria_averages_each_criterion_over_cases():
+  """Each criterion's per-case values are averaged, in config order."""
+  summaries = summarize_cross_run_criteria([
+      _case_with_criteria("case1", pass_at_2=1.0, pass_hat_2=1.0),
+      _case_with_criteria("case2", pass_at_2=1.0, pass_hat_2=0.0),
+  ])
+
+  assert [
+      (s.name, s.mean, s.num_cases_with_value, s.num_cases) for s in summaries
+  ] == [("pass_at_2", 1.0, 2, 2), ("pass_hat_2", 0.5, 2, 2)]
+
+
+def test_summarize_cross_run_criteria_leaves_out_a_case_without_a_value():
+  """A case with no value is left out of the mean, and the count says so."""
+  (summary,) = summarize_cross_run_criteria([
+      _case_with_criteria("case1", pass_hat_3=1.0),
+      _case_with_criteria("case2", pass_hat_3=None),
+  ])
+
+  assert (summary.mean, summary.num_cases_with_value, summary.num_cases) == (
+      1.0,
+      1,
+      2,
+  )
+
+
+def test_summarize_cross_run_criteria_counts_a_case_judged_on_its_own():
+  """A case kept as its single run has no cross-run results, but still counts."""
+  single_run_case = dataclasses.replace(
+      _case_with_criteria("case2"), cross_run_results=[]
+  )
+
+  (summary,) = summarize_cross_run_criteria(
+      [_case_with_criteria("case1", pass_hat_2=0.5), single_run_case]
+  )
+
+  assert (summary.mean, summary.num_cases_with_value, summary.num_cases) == (
+      0.5,
+      1,
+      2,
+  )
+
+
+def test_summarize_cross_run_criteria_has_no_mean_without_any_value():
+  """When no case has a value there is nothing to average."""
+  (summary,) = summarize_cross_run_criteria([
+      _case_with_criteria("case1", pass_hat_3=None),
+      _case_with_criteria("case2", pass_hat_3=None),
+  ])
+
+  assert (summary.mean, summary.num_cases_with_value, summary.num_cases) == (
+      None,
+      0,
+      2,
+  )
+
+
+def test_summarize_cross_run_criteria_is_empty_without_criteria():
+  """Without cross-run criteria there is nothing to summarize."""
+  assert not summarize_cross_run_criteria([_case_with_criteria("case1")])
+  assert not summarize_cross_run_criteria([])

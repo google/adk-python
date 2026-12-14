@@ -19,7 +19,6 @@ import copy
 import json
 import logging
 from typing import Any
-from typing import Optional
 from typing import TYPE_CHECKING
 
 from google.genai import types
@@ -30,6 +29,7 @@ from pydantic import ValidationError
 from typing_extensions import override
 
 from . import _automatic_function_calling_util
+from . import _node_tool
 from ..agents._streaming_mode import StreamingMode
 from ..agents.common_configs import AgentRefConfig
 from ..events._branch_path import _BranchPath
@@ -40,7 +40,6 @@ from ..utils._schema_utils import SchemaType
 from ..utils._schema_utils import validate_schema
 from ..utils.context_utils import Aclosing
 from ._forwarding_artifact_service import ForwardingArtifactService
-from ._node_tool import _arg_validation_error
 from .base_tool import BaseTool
 from .tool_configs import BaseToolConfig
 from .tool_configs import ToolArgsConfig
@@ -54,8 +53,8 @@ if TYPE_CHECKING:
 
 
 def _nested_compaction_config(
-    invocation_context: Optional[InvocationContext],
-) -> Optional[EventsCompactionConfig]:
+    invocation_context: InvocationContext | None,
+) -> EventsCompactionConfig | None:
   """Returns the caller's token-threshold compaction settings for a nested run.
 
   Only the in-flow token-threshold trigger applies: it compacts the nested
@@ -96,7 +95,7 @@ def _part_to_text(part: types.Part) -> str:
   return ''
 
 
-def _get_input_schema(agent: BaseAgent) -> Optional[type[BaseModel]]:
+def _get_input_schema(agent: BaseAgent) -> type[BaseModel] | None:
   """Extracts the input_schema from an agent.
 
   For LlmAgent, returns its input_schema directly.
@@ -121,7 +120,7 @@ def _get_input_schema(agent: BaseAgent) -> Optional[type[BaseModel]]:
   return None
 
 
-def _get_output_schema(agent: BaseAgent) -> Optional[SchemaType]:
+def _get_output_schema(agent: BaseAgent) -> SchemaType | None:
   """Extracts the output_schema from an agent.
 
   For LlmAgent, returns its output_schema directly.
@@ -272,7 +271,7 @@ class AgentTool(BaseTool):
       try:
         input_value = input_schema.model_validate(args)
       except ValidationError as e:
-        return _arg_validation_error(self.name, e)
+        return _node_tool.arg_validation_error(self.name, e)
       # The text must stay a bare JSON document: the node runtime re-validates
       # it against this same schema, so any prose here fails that parse. It
       # validates by field name, so by_alias=False overrides a schema's
@@ -304,12 +303,20 @@ class AgentTool(BaseTool):
         else None
     )
     nested_compaction_config = _nested_compaction_config(invocation_context)
+    # A nested run that shares the caller's plugins records the caller's
+    # invocation, so those plugins can attribute its events to this call.
+    parent_invocation_id = (
+        invocation_context.invocation_id
+        if self.include_plugins and invocation_context is not None
+        else None
+    )
 
     class _NestedRunner(Runner):
       """Runs only the in-flow compaction trigger on the nested session.
 
       Post-invocation compaction is skipped because it would summarize a
-      session the tool is about to discard.
+      session the tool is about to discard. Each invocation context it creates
+      also records ``parent_invocation_id``.
       """
 
       @override
@@ -320,6 +327,9 @@ class AgentTool(BaseTool):
       ) -> InvocationContext:
         ctx = super()._new_invocation_context(session, **kwargs)
         ctx.events_compaction_config = nested_compaction_config
+        ctx._parent_invocation_id = (  # pylint: disable=protected-access
+            parent_invocation_id
+        )
         return ctx
 
       @override
@@ -431,7 +441,7 @@ class AgentTool(BaseTool):
     caller_loop = getattr(
         getattr(invocation_context, '_abort_state', None), 'loop', None
     )
-    abort_signal: Optional[asyncio.Event] = (
+    abort_signal: asyncio.Event | None = (
         invocation_context._abort_signal  # pylint: disable=protected-access
     )
     if not isinstance(abort_signal, asyncio.Event):
@@ -580,7 +590,7 @@ class _SingleTurnAgentTool(AgentTool):
       try:
         node_input = input_schema.model_validate(args)
       except ValidationError as e:
-        return _arg_validation_error(self.name, e)
+        return _node_tool.arg_validation_error(self.name, e)
       except Exception as e:
         return f'Error validating input: {e}'
     else:

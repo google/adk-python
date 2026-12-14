@@ -21,8 +21,6 @@ speech start and completed user turns. TTS transforms (`LiveEgress`) emit
 
 from __future__ import annotations
 
-from typing import Union
-
 from google.genai import types
 from pydantic import BaseModel
 
@@ -58,7 +56,7 @@ class UserSpeechStarted(BaseModel):
   """Emitted when the start of user speech is detected."""
 
 
-IngressEvent = Union[PartialTranscript, UserTurnFinished, UserSpeechStarted]
+IngressEvent = PartialTranscript | UserTurnFinished | UserSpeechStarted
 
 # --------------------------------------------------------------------------
 # Egress events: events emitted during speech synthesis.
@@ -86,4 +84,4 @@ class AgentSpokenOutput(BaseModel):
   """
 
 
-EgressEvent = Union[AudioChunk, AgentSpokenOutput]
+EgressEvent = AudioChunk | AgentSpokenOutput

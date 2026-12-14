@@ -15,8 +15,6 @@
 """Tests for ToolSpecMockStrategy."""
 
 from typing import Any
-from typing import Dict
-from typing import List
 from unittest.mock import MagicMock
 from unittest.mock import patch
 
@@ -29,7 +27,7 @@ from google.genai import types
 import pytest
 
 
-def _make_strategy(response_chunks: List[str]) -> ToolSpecMockStrategy:
+def _make_strategy(response_chunks: list[str]) -> ToolSpecMockStrategy:
   """Builds a strategy whose LLM streams back ``response_chunks``."""
 
   async def fake_generate_content_async(request):
@@ -64,7 +62,7 @@ def _make_tool(name: str, declared: bool = True) -> MagicMock:
 
 
 def _connection_map(
-    parameter_name: str, creating: List[str], consuming: List[str]
+    parameter_name: str, creating: list[str], consuming: list[str]
 ) -> ToolConnectionMap:
   return ToolConnectionMap(
       stateful_parameters=[
@@ -80,10 +78,10 @@ def _connection_map(
 async def _mock(
     strategy: ToolSpecMockStrategy,
     tool: MagicMock,
-    state_store: Dict[str, Any],
-    connection_map: ToolConnectionMap = None,
-    args: Dict[str, Any] = None,
-) -> Dict[str, Any]:
+    state_store: dict[str, Any],
+    connection_map: ToolConnectionMap | None = None,
+    args: dict[str, Any] | None = None,
+) -> dict[str, Any]:
   return await strategy.mock(
       tool=tool,
       args=args if args is not None else {},

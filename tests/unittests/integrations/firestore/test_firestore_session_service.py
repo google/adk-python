@@ -24,6 +24,7 @@ import os
 import time
 from unittest import mock
 
+from google.adk import version
 from google.adk.errors import StaleSessionError
 from google.adk.errors.already_exists_error import AlreadyExistsError
 from google.adk.errors.session_not_found_error import SessionNotFoundError
@@ -32,8 +33,11 @@ from google.adk.events.event import EventActions
 from google.adk.integrations.firestore.firestore_session_service import FirestoreSessionService
 from google.adk.sessions.base_session_service import GetSessionConfig
 from google.adk.sessions.session import Session
+from google.adk.utils import _client_labels_utils
+from google.api_core.gapic_v1 import client_info as gapic_client_info
 from google.cloud import firestore
 from google.genai import types
+import google.protobuf
 import pytest
 
 
@@ -1701,4 +1705,114 @@ async def test_get_user_state_reads_documents_written_before_list_wrapping(
   assert (
       await service.get_user_state(app_name="test_app", user_id="alice")
       == legacy
+  )
+
+
+_TRACKING_ENV_VARS = (
+    "GOOGLE_CLOUD_AGENT_ENGINE_ID",
+    "K_SERVICE",
+    "CLOUD_RUN_JOB",
+    "KUBERNETES_SERVICE_HOST",
+    "FIRESTORE_EMULATOR_HOST",
+)
+
+
+def _clear_tracking_env(monkeypatch: pytest.MonkeyPatch) -> None:
+  for name in _TRACKING_ENV_VARS:
+    monkeypatch.delenv(name, raising=False)
+
+
+def test_init_default_client_sets_adk_client_info(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+  """Default client includes ADK framework and Firestore session user-agent."""
+  _clear_tracking_env(monkeypatch)
+  with mock.patch(
+      "google.cloud.firestore.AsyncClient", autospec=True
+  ) as mock_client_class:
+    service = FirestoreSessionService()
+
+  assert service.client is mock_client_class.return_value
+  mock_client_class.assert_called_once()
+  kwargs = mock_client_class.call_args.kwargs
+  assert set(kwargs) == {"client_info"}
+  client_info = kwargs["client_info"]
+  assert isinstance(client_info, gapic_client_info.ClientInfo)
+  assert client_info.user_agent == (
+      f"google-adk/{version.__version__} "
+      f"google-adk-firestore-session/{version.__version__}"
+  )
+  assert client_info.client_library_version == firestore.__version__
+  assert client_info.gapic_version == firestore.__version__
+  assert client_info.protobuf_runtime_version == google.protobuf.__version__
+  assert client_info.to_user_agent().count("gl-python/") == 1
+
+
+@pytest.mark.parametrize(
+    ("env_var", "expected_tag"),
+    [
+        ("GOOGLE_CLOUD_AGENT_ENGINE_ID", "remote_reasoning_engine"),
+        ("K_SERVICE", "cloud_run"),
+        ("CLOUD_RUN_JOB", "cloud_run"),
+        ("KUBERNETES_SERVICE_HOST", "k8s"),
+    ],
+)
+def test_init_default_client_includes_runtime_tag(
+    monkeypatch: pytest.MonkeyPatch,
+    env_var: str,
+    expected_tag: str,
+) -> None:
+  """Default client attaches the hosting runtime tag to google-adk."""
+  _clear_tracking_env(monkeypatch)
+  monkeypatch.setenv(env_var, "runtime-value")
+  with mock.patch(
+      "google.cloud.firestore.AsyncClient", autospec=True
+  ) as mock_client_class:
+    FirestoreSessionService()
+
+  client_info = mock_client_class.call_args.kwargs["client_info"]
+  assert client_info.user_agent == (
+      f"google-adk/{version.__version__}+{expected_tag} "
+      f"google-adk-firestore-session/{version.__version__}"
+  )
+
+
+def test_init_default_client_omits_runtime_tag_for_emulator(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+  """Default client drops the runtime tag when targeting the local emulator."""
+  _clear_tracking_env(monkeypatch)
+  monkeypatch.setenv("K_SERVICE", "my-service")
+  monkeypatch.setenv("FIRESTORE_EMULATOR_HOST", "localhost:8080")
+  with mock.patch(
+      "google.cloud.firestore.AsyncClient", autospec=True
+  ) as mock_client_class:
+    FirestoreSessionService()
+
+  client_info = mock_client_class.call_args.kwargs["client_info"]
+  assert client_info.user_agent == (
+      f"google-adk/{version.__version__} "
+      f"google-adk-firestore-session/{version.__version__}"
+  )
+
+
+def test_init_default_client_ignores_scoped_client_label_context(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+  """Scoped client labels are not persisted onto the long-lived client."""
+  _clear_tracking_env(monkeypatch)
+  with (
+      _client_labels_utils.client_label_context(
+          _client_labels_utils.EVAL_CLIENT_LABEL
+      ),
+      mock.patch(
+          "google.cloud.firestore.AsyncClient", autospec=True
+      ) as mock_client_class,
+  ):
+    FirestoreSessionService()
+
+  client_info = mock_client_class.call_args.kwargs["client_info"]
+  assert client_info.user_agent == (
+      f"google-adk/{version.__version__} "
+      f"google-adk-firestore-session/{version.__version__}"
   )

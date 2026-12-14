@@ -23,14 +23,15 @@ from typing import Any
 from typing import AsyncGenerator
 from typing import AsyncIterator
 from typing import Callable
-from typing import Optional
 from typing import TYPE_CHECKING
-from typing import Union
 
 from google.genai import types
 
 from ..features import experimental
 from ..features import FeatureName
+from ..utils._genai_api_version import default_gemini_api_version
+from ..utils._genai_api_version import explicit_gemini_api_version
+from ..utils._genai_api_version import with_default_config_api_version
 from ._cascade_live_events import IngressEvent
 from ._cascade_live_events import PartialTranscript
 from ._cascade_live_events import UserSpeechStarted
@@ -169,7 +170,7 @@ class _AudioStream:
     self._max_ms = max_ms
     self._ended = False
     # The read of the next frame, kept when the session waiting for it stops.
-    self._read: Optional[asyncio.Future[types.Blob]] = None
+    self._read: asyncio.Future[types.Blob] | None = None
     self.mime_type = f'audio/pcm;rate={_DEFAULT_SAMPLE_RATE}'
     self.sample_rate = _DEFAULT_SAMPLE_RATE
     # The audio since the last final transcript, at most `max_ms` of it, and
@@ -177,7 +178,7 @@ class _AudioStream:
     self._unfinalized: collections.deque[types.Blob] = collections.deque()
     self._unfinalized_bytes = 0
 
-  async def next(self) -> Optional[types.Blob]:
+  async def next(self) -> types.Blob | None:
     """Returns the next audio blob, or `None` once the segment has ended."""
     while not self._ended:
       if self._read is None:
@@ -356,11 +357,9 @@ class GeminiSTT(LiveIngress):
   def __init__(
       self,
       *,
-      model: Union[str, Gemini] = _DEFAULT_MODEL,
-      audio_transcription_config: Optional[
-          types.AudioTranscriptionConfig
-      ] = None,
-      activity_detection: Optional[types.AutomaticActivityDetection] = None,
+      model: str | Gemini = _DEFAULT_MODEL,
+      audio_transcription_config: types.AudioTranscriptionConfig | None = None,
+      activity_detection: types.AutomaticActivityDetection | None = None,
       max_replay_ms: int = _DEFAULT_MAX_REPLAY_MS,
   ) -> None:
     """Configures the recognizer.
@@ -506,8 +505,15 @@ class GeminiSTT(LiveIngress):
       True once the audio segment has ended and been transcribed, or False
       when the session should be replaced.
     """
+    api_version = default_gemini_api_version(
+        client,
+        explicit_api_version=explicit_gemini_api_version(
+            self._llm.base_url, self._llm.api_version
+        ),
+    )
+    config = with_default_config_api_version(self._config, api_version)
     async with client.aio.live.connect(
-        model=self._llm.model, config=self._config
+        model=self._llm.model, config=config
     ) as session:
       state.start_session()
       sender = asyncio.create_task(self._send(session, stream, state))

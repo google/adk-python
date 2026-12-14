@@ -20,7 +20,6 @@ import gc
 from types import SimpleNamespace
 from typing import Any
 from typing import AsyncGenerator
-from typing import Optional
 import weakref
 
 from google.adk.agents.base_agent import BaseAgent
@@ -86,8 +85,8 @@ class _FakeSessionService(InMemorySessionService):
       *,
       app_name: str,
       user_id: str,
-      state: Optional[dict[str, Any]] = None,
-      session_id: Optional[str] = None,
+      state: dict[str, Any] | None = None,
+      session_id: str | None = None,
   ) -> Any:
     del state, session_id
     return await self._runner._create_session(

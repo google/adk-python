@@ -16,7 +16,6 @@ from __future__ import annotations
 
 import logging
 from typing import Any
-from typing import Optional
 from typing import TYPE_CHECKING
 
 from google.genai import types
@@ -80,12 +79,18 @@ class LoggingPlugin(BasePlugin):
       self,
       name: str = "logging_plugin",
       *,
-      tool_result_classifier: Optional[ToolResultClassifier] = None,
+      max_content_length: int | None = 200,
+      max_args_length: int | None = 300,
+      tool_result_classifier: ToolResultClassifier | None = None,
   ):
     """Initialize the logging plugin.
 
     Args:
       name: The name of the plugin instance.
+      max_content_length: Maximum characters per text part and rendered system
+        instruction. Set to None to disable truncation.
+      max_args_length: Maximum characters for tool arguments, tool results and
+        workflow node outputs. Set to None to disable truncation.
       tool_result_classifier: Classifies the results of the application's own
         tools as a tool error or a completed call; see
         ``ToolResultClassifier``. One that raises or returns an unusable
@@ -93,12 +98,23 @@ class LoggingPlugin(BasePlugin):
         tool, and the built-in rule applies.
 
     Raises:
-      ValueError: If ``tool_result_classifier`` is not callable, is
+      ValueError: If ``max_content_length`` or ``max_args_length`` is negative,
+        or if ``tool_result_classifier`` is not callable, is
         asynchronous, has no signature that ``inspect`` can read, or cannot
         take the keyword arguments ``tool``, ``tool_args``, ``tool_context``
         and ``result``.
     """
     super().__init__(name)
+    for arg_name, limit in (
+        ("max_content_length", max_content_length),
+        ("max_args_length", max_args_length),
+    ):
+      if limit is not None and limit < 0:
+        raise ValueError(
+            f"{arg_name} must be non-negative or None, got {limit}."
+        )
+    self._max_content_length = max_content_length
+    self._max_args_length = max_args_length
     _validate_tool_result_classifier(tool_result_classifier)
     self._tool_result_classifier = tool_result_classifier
 
@@ -108,7 +124,7 @@ class LoggingPlugin(BasePlugin):
       *,
       invocation_context: InvocationContext,
       user_message: types.Content,
-  ) -> Optional[types.Content]:
+  ) -> types.Content | None:
     """Log user message and invocation start."""
     self._log(f"🚀 USER MESSAGE RECEIVED")
     self._log(f"   Invocation ID: {invocation_context.invocation_id}")
@@ -128,7 +144,7 @@ class LoggingPlugin(BasePlugin):
   @override
   async def before_run_callback(
       self, *, invocation_context: InvocationContext
-  ) -> Optional[types.Content]:
+  ) -> types.Content | None:
     """Log invocation start."""
     self._log(f"🏃 INVOCATION STARTING")
     self._log(f"   Invocation ID: {invocation_context.invocation_id}")
@@ -142,7 +158,7 @@ class LoggingPlugin(BasePlugin):
   @override
   async def on_event_callback(
       self, *, invocation_context: InvocationContext, event: Event
-  ) -> Optional[Event]:
+  ) -> Event | None:
     """Log events yielded from the runner."""
     self._log(f"📢 EVENT YIELDED")
     self._log(f"   Event ID: {event.id}")
@@ -182,7 +198,7 @@ class LoggingPlugin(BasePlugin):
   @override
   async def after_run_callback(
       self, *, invocation_context: InvocationContext
-  ) -> Optional[None]:
+  ) -> None:
     """Log invocation completion."""
     self._log(f"✅ INVOCATION COMPLETED")
     self._log(f"   Invocation ID: {invocation_context.invocation_id}")
@@ -196,7 +212,7 @@ class LoggingPlugin(BasePlugin):
   @override
   async def before_agent_callback(
       self, *, agent: BaseAgent, callback_context: CallbackContext
-  ) -> Optional[types.Content]:
+  ) -> types.Content | None:
     """Log agent execution start."""
     self._log(f"🤖 AGENT STARTING")
     self._log(f"   Agent Name: {callback_context.agent_name}")
@@ -208,7 +224,7 @@ class LoggingPlugin(BasePlugin):
   @override
   async def after_agent_callback(
       self, *, agent: BaseAgent, callback_context: CallbackContext
-  ) -> Optional[types.Content]:
+  ) -> types.Content | None:
     """Log agent execution completion."""
     self._log(f"🤖 AGENT COMPLETED")
     self._log(f"   Agent Name: {callback_context.agent_name}")
@@ -218,7 +234,7 @@ class LoggingPlugin(BasePlugin):
   @override
   async def before_model_callback(
       self, *, callback_context: CallbackContext, llm_request: LlmRequest
-  ) -> Optional[LlmResponse]:
+  ) -> LlmResponse | None:
     """Log LLM request before sending to model."""
     self._log(f"🧠 LLM REQUEST")
     self._log(f"   Model: {llm_request.model or 'default'}")
@@ -228,9 +244,11 @@ class LoggingPlugin(BasePlugin):
     system_instruction = llm_request.config.system_instruction
     if system_instruction:
       rendered_instruction = self._render_system_instruction(system_instruction)
-      sys_instruction = rendered_instruction[:200]
-      if len(rendered_instruction) > 200:
-        sys_instruction += "..."
+      max_length = self._max_content_length
+      if max_length is not None and len(rendered_instruction) > max_length:
+        sys_instruction = rendered_instruction[:max_length] + "..."
+      else:
+        sys_instruction = rendered_instruction
       self._log(f"   System Instruction: '{sys_instruction}'")
 
     # Note: Content logging removed due to type compatibility issues
@@ -246,7 +264,7 @@ class LoggingPlugin(BasePlugin):
   @override
   async def after_model_callback(
       self, *, callback_context: CallbackContext, llm_response: LlmResponse
-  ) -> Optional[LlmResponse]:
+  ) -> LlmResponse | None:
     """Log LLM response after receiving from model.
 
     Only the final response of a model call logs why the model stopped, its
@@ -290,7 +308,7 @@ class LoggingPlugin(BasePlugin):
       tool: BaseTool,
       tool_args: dict[str, Any],
       tool_context: ToolContext,
-  ) -> Optional[dict[str, Any]]:
+  ) -> dict[str, Any] | None:
     """Log tool execution start."""
     self._log(f"🔧 TOOL STARTING")
     self._log(f"   Tool Name: {tool.name}")
@@ -307,7 +325,7 @@ class LoggingPlugin(BasePlugin):
       tool_args: dict[str, Any],
       tool_context: ToolContext,
       result: dict[str, Any],
-  ) -> Optional[dict[str, Any]]:
+  ) -> dict[str, Any] | None:
     """Log tool execution completion, or the failure its result reports.
 
     The answer a later plugin gave to an error this plugin's
@@ -347,7 +365,7 @@ class LoggingPlugin(BasePlugin):
       callback_context: CallbackContext,
       llm_request: LlmRequest,
       error: Exception,
-  ) -> Optional[LlmResponse]:
+  ) -> LlmResponse | None:
     """Log LLM error."""
     self._log(f"🧠 LLM ERROR")
     self._log(f"   Agent: {callback_context.agent_name}")
@@ -363,7 +381,7 @@ class LoggingPlugin(BasePlugin):
       tool_args: dict[str, Any],
       tool_context: ToolContext,
       error: Exception,
-  ) -> Optional[dict[str, Any]]:
+  ) -> dict[str, Any] | None:
     """Log tool error."""
     lines = [
         "🔧 TOOL ERROR",
@@ -407,18 +425,19 @@ class LoggingPlugin(BasePlugin):
     return str(system_instruction)
 
   def _format_content(
-      self, content: Optional[types.Content], max_length: int = 200
+      self, content: types.Content | None, max_length: int = -1
   ) -> str:
     """Format content for logging, truncating if too long."""
     if not content or not content.parts:
       return "None"
 
     parts = []
+    limit = self._max_content_length if max_length < 0 else max_length
     for part in content.parts:
       if part.text:
         text = part.text.strip()
-        if len(text) > max_length:
-          text = text[:max_length] + "..."
+        if limit is not None and len(text) > limit:
+          text = text[:limit] + "..."
         parts.append(f"text: '{text}'")
       elif part.function_call:
         parts.append(f"function_call: {part.function_call.name}")
@@ -431,19 +450,21 @@ class LoggingPlugin(BasePlugin):
 
     return " | ".join(parts)
 
-  def _format_args(self, args: dict[str, Any], max_length: int = 300) -> str:
+  def _format_args(self, args: dict[str, Any], max_length: int = -1) -> str:
     """Format arguments dictionary for logging."""
     if not args:
       return "{}"
 
     formatted = str(args)
-    if len(formatted) > max_length:
-      formatted = formatted[:max_length] + "...}"
+    limit = self._max_args_length if max_length < 0 else max_length
+    if limit is not None and len(formatted) > limit:
+      formatted = formatted[:limit] + "...}"
     return formatted
 
-  def _format_value(self, value: Any, max_length: int = 300) -> str:
+  def _format_value(self, value: Any, max_length: int = -1) -> str:
     """Format any value, such as a node output, for logging."""
     formatted = repr(value) if isinstance(value, str) else str(value)
-    if len(formatted) > max_length:
-      formatted = formatted[:max_length] + "..."
+    limit = self._max_args_length if max_length < 0 else max_length
+    if limit is not None and len(formatted) > limit:
+      formatted = formatted[:limit] + "..."
     return formatted
