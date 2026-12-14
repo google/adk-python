@@ -19,9 +19,11 @@ from pydantic import alias_generators
 from pydantic import BaseModel
 from pydantic import ConfigDict
 from pydantic import Field
+from pydantic import field_validator
 
 from ..platform import uuid as platform_uuid
 from ..utils._schema_utils import SchemaType
+from ..utils._schema_utils import validate_schema_field as _validate_schema_field
 
 
 class RequestInput(BaseModel):
@@ -67,3 +69,8 @@ class RequestInput(BaseModel):
       ),
   )
   """The expected schema of the response."""
+
+  # Keep direct binding; _has_inner_field_validator matches func by identity.
+  _validate_response_schema = field_validator("response_schema", mode="wrap")(
+      classmethod(_validate_schema_field)
+  )
