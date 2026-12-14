@@ -19,6 +19,7 @@ import json
 import logging
 import time
 from types import SimpleNamespace
+from unittest import mock
 from unittest.mock import AsyncMock
 from unittest.mock import create_autospec
 from unittest.mock import Mock
@@ -47,8 +48,8 @@ from google.adk.tools.mcp_tool import mcp_tool
 from google.adk.tools.mcp_tool.mcp_session_manager import _SESSION_IDLE_TTL_SECONDS
 from google.adk.tools.mcp_tool.mcp_session_manager import MCPSessionManager
 from google.adk.tools.mcp_tool.mcp_session_manager import StreamableHTTPConnectionParams
-from google.adk.tools.mcp_tool.mcp_tool import McpTool
 from google.adk.tools.mcp_tool.mcp_tool import MCPTool
+from google.adk.tools.mcp_tool.mcp_tool import McpTool
 from google.adk.tools.mcp_tool.mcp_tool import ProgressCallbackFactory
 from google.adk.tools.mcp_tool.mcp_tool import ProgressFnT
 from google.adk.tools.set_model_response_tool import SetModelResponseTool
@@ -1175,7 +1176,7 @@ class TestMCPTool:
     manager = MCPSessionManager(
         StreamableHTTPConnectionParams(url="http://example.com/mcp")
     )
-    session_key = manager._generate_session_key(manager._merge_headers(None))
+    session_key = manager._session_key_for()
 
     call_started = asyncio.Event()
     finish_call = asyncio.Event()
@@ -2856,6 +2857,11 @@ class TestMCPToolGracefulErrorHandling:
     assert len(stub._run_guarded_called_with) == 1
     # Verify the coro passed in was actually a coroutine (not a Mock).
     assert asyncio.iscoroutine(stub._run_guarded_called_with[0])
+    # The context is looked up by the key the call already holds.
+    self.mock_session_manager._get_session_context.assert_called_once_with(
+        headers=None,
+        session_key=self.mock_session_manager._begin_session_use.return_value,
+    )
 
   @pytest.mark.asyncio
   async def test_run_async_impl_falls_back_when_get_session_context_returns_none(
@@ -2976,9 +2982,15 @@ class TestMCPToolGracefulErrorHandling:
     # The first failure is retried once on a freshly created session; the
     # pool hands back the same dead mock, so that attempt fails and is
     # discarded too. A third attempt would be a loop.
+    expected_key = self.mock_session_manager._begin_session_use.return_value
     self.mock_session_manager._discard_session.assert_called_with(
-        None, session=self.mock_session
+        None, session=self.mock_session, session_key=expected_key
     )
+    self.mock_session_manager._end_session_use.assert_called_with(
+        None, session_key=expected_key
+    )
+    assert self.mock_session_manager._begin_session_use.call_count == 2
+    assert self.mock_session_manager._end_session_use.call_count == 2
     assert self.mock_session_manager._discard_session.call_count == 2
     assert self.mock_session_manager.create_session.await_count == 2
     assert self.mock_session.call_tool.await_count == 2
@@ -3006,6 +3018,10 @@ class TestMCPToolGracefulErrorHandling:
     self.mock_session_manager.create_session = AsyncMock(
         side_effect=[self.mock_session, fresh_session]
     )
+    self.mock_session_manager._begin_session_use.side_effect = [
+        "key-attempt-1",
+        "key-attempt-2",
+    ]
     self.mock_session_manager._get_session_context = Mock(return_value=None)
     tool_context = ToolContext(invocation_context=Mock())
     tool_context.function_call_id = "test-call-id"
@@ -3016,8 +3032,12 @@ class TestMCPToolGracefulErrorHandling:
 
     assert result == expected_tool_result(mcp_response)
     self.mock_session_manager._discard_session.assert_called_once_with(
-        None, session=self.mock_session
+        None, session=self.mock_session, session_key="key-attempt-1"
     )
+    self.mock_session_manager._end_session_use.assert_has_calls([
+        mock.call(None, session_key="key-attempt-1"),
+        mock.call(None, session_key="key-attempt-2"),
+    ])
     assert self.mock_session_manager.create_session.await_count == 2
     fresh_session.call_tool.assert_awaited_once()
 
@@ -3068,6 +3088,65 @@ class TestMCPToolGracefulErrorHandling:
       )
 
     self.mock_session_manager._discard_session.assert_not_called()
+
+  @pytest.mark.asyncio
+  async def test_run_async_impl_releases_the_key_begin_session_use_returned(
+      self,
+  ):
+    """_end_session_use receives the key returned by _begin_session_use."""
+    tool = MCPTool(
+        mcp_tool=self.mock_mcp_tool,
+        mcp_session_manager=self.mock_session_manager,
+    )
+    mcp_response = CallToolResult(content=[TextContent(type="text", text="ok")])
+    self.mock_session.call_tool = AsyncMock(return_value=mcp_response)
+    self.mock_session_manager._get_session_context = Mock(return_value=None)
+    tool_context = ToolContext(invocation_context=Mock())
+    tool_context.function_call_id = "test-call-id"
+
+    result = await tool._run_async_impl(
+        args={"param1": "x"}, tool_context=tool_context, credential=None
+    )
+
+    assert result == expected_tool_result(mcp_response)
+    self.mock_session_manager._begin_session_use.assert_called_once_with(None)
+    expected_key = self.mock_session_manager._begin_session_use.return_value
+    self.mock_session_manager._end_session_use.assert_called_once_with(
+        None, session_key=expected_key
+    )
+
+  @pytest.mark.asyncio
+  async def test_run_async_impl_supports_legacy_session_manager_signatures(
+      self,
+  ):
+    """Fakes without session_key params work on success and session-dropped."""
+    mcp_response = CallToolResult(content=[TextContent(type="text", text="ok")])
+    self.mock_session.call_tool = AsyncMock(
+        side_effect=[
+            make_mcp_error(32600, "Session terminated"),
+            mcp_response,
+        ]
+    )
+    legacy_manager = _LegacyMcpSessionManager(self.mock_session)
+    tool = MCPTool(
+        mcp_tool=self.mock_mcp_tool,
+        mcp_session_manager=legacy_manager,
+    )
+    tool_context = ToolContext(invocation_context=Mock())
+    tool_context.function_call_id = "test-call-id"
+
+    with temporary_feature_override(
+        FeatureName._MCP_GRACEFUL_ERROR_HANDLING, True
+    ):
+      result = await tool._run_async_impl(
+          args={"param1": "x"}, tool_context=tool_context, credential=None
+      )
+
+    assert result == expected_tool_result(mcp_response)
+    assert legacy_manager.begins == [None, None]
+    assert legacy_manager.contexts == [None, None]
+    assert legacy_manager.discards == [(None, self.mock_session)]
+    assert legacy_manager.ends == [None, None]
 
 
 class TestResultDictKeys:
@@ -3532,3 +3611,34 @@ class TestMcpToolTitle:
     )
 
     assert tool.title is None
+
+
+class _LegacyMcpSessionManager:
+  """Session manager fake using pre-session_key private hook signatures."""
+
+  def __init__(self, session):
+    self._session = session
+    self.begins = []
+    self.contexts = []
+    self.discards = []
+    self.ends = []
+
+  async def create_session(self, headers=None):
+    del headers
+    return self._session
+
+  def _begin_session_use(self, headers=None):
+    self.begins.append(headers)
+    # Return a non-None value to prove signature detection skips session_key
+    # even when a subclass inherits _begin_session_use -> str.
+    return "legacy-key"
+
+  def _get_session_context(self, headers=None):
+    self.contexts.append(headers)
+    return None
+
+  def _discard_session(self, headers=None, *, session=None):
+    self.discards.append((headers, session))
+
+  def _end_session_use(self, headers=None):
+    self.ends.append(headers)
