@@ -213,6 +213,9 @@ class InferenceCallCountV1Evaluator(Evaluator):
     self._eval_metric = eval_metric
 
   def _compute_value(self, invocation: Invocation) -> float | None:
+    inference_call_count = invocation._inference_call_count  # pylint: disable=protected-access
+    if inference_call_count is not None:
+      return float(inference_call_count)
     if not isinstance(invocation.intermediate_data, InvocationEvents):
       return None
     model_events = [

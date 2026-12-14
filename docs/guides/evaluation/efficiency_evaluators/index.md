@@ -190,11 +190,24 @@ thresholds. Setting a threshold on an efficiency metric raises an error
   providing usage metadata. Backends that do not return usage metadata yield
   `n/a`. Similarly, models without reasoning capabilities will not report
   `reasoning_tokens`.
-* **Streaming live runs over-count:** In bidirectional live streaming mode,
-  backends report usage across multiple event chunks per call, which currently
-  leads to inflated `inference_call_count_v1` and token counts. Standard
-  request-response evaluations (`adk eval`) report one event per call and are
-  unaffected.
+* **Live runs count logical generations:** In bidirectional live streaming
+  mode, one model generation streams in as many text and audio chunks.
+  `inference_call_count_v1` counts each generation once, however it was
+  chunked; a tool round-trip or an interruption followed by a new answer
+  counts as separate generations. The Live API typically reports usage once
+  per turn, which can span several generations, so `token_usage_v1` is exact
+  per turn but cannot be split per generation.
+* **Non-blocking Live tools can over-count:** A tool response ends the
+  current generation, because Gemini 3.x Live sends no turn completion
+  between a tool call and the answer that follows it. A non-blocking tool's
+  response is recorded the same way as a blocking one's, so if it arrives
+  while the model is still generating, `inference_call_count_v1` counts that
+  generation twice.
+* **Rescoring a saved streamed run counts events:** The generation count is
+  kept in memory and not written to eval files, so older ADK versions can
+  still read them. Scoring a saved `InferenceResult` again, or an invocation
+  read back from a results file, counts one call per model event instead,
+  which over-counts streamed runs.
 * **Duration is a single sample:** `invocation_duration_v1` reports one measurement per
   turn, with no repetition to average out backend variance. Compare
   distributions across several runs rather than two individual numbers.

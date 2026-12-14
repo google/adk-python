@@ -1166,9 +1166,11 @@ class EvaluationGenerator:
           merged_report_indices.add(index)
 
       merged_events = []
+      merged_event_sources: list[Event] = []
       for index, e in enumerate(events_to_add):
         if index in merged_report_indices:
           continue
+        merged_event_sources.append(e)
         merged_events.append(
             InvocationEvent(
                 author=e.author,
@@ -1195,27 +1197,116 @@ class EvaluationGenerator:
       ):
         continue
 
-      invocations.append(
-          Invocation(
-              invocation_id=invocation_id,
-              user_content=user_content,
-              final_response=final_response,
-              intermediate_data=InvocationEvents(
-                  invocation_events=merged_events
-              ),
-              creation_timestamp=invocation_timestamp,
-              duration=(durations_per_invocation or {}).get(invocation_id),
-              model_duration=(model_durations_per_invocation or {}).get(
-                  invocation_id
-              ),
-              tool_duration=(tool_durations_per_invocation or {}).get(
-                  invocation_id
-              ),
-              app_details=app_details,
+      invocation = Invocation(
+          invocation_id=invocation_id,
+          user_content=user_content,
+          final_response=final_response,
+          intermediate_data=InvocationEvents(invocation_events=merged_events),
+          creation_timestamp=invocation_timestamp,
+          duration=(durations_per_invocation or {}).get(invocation_id),
+          model_duration=(model_durations_per_invocation or {}).get(
+              invocation_id
+          ),
+          tool_duration=(tool_durations_per_invocation or {}).get(
+              invocation_id
+          ),
+          app_details=app_details,
+      )
+      invocation._inference_call_count = (  # pylint: disable=protected-access
+          EvaluationGenerator._count_streamed_inference_calls(
+              events, merged_event_sources
           )
       )
+      invocations.append(invocation)
 
     return invocations
+
+  @staticmethod
+  def _count_streamed_inference_calls(
+      events: list[Event], merged_event_sources: list[Event]
+  ) -> int | None:
+    """Counts model generations before stream completion markers are dropped."""
+    turn_bounded_keys = {
+        (event.author, event.live_session_id)
+        for event in events
+        if event.author.lower() != _USER_AUTHOR
+        and (
+            event.live_session_id is not None
+            or event.turn_complete
+            or event.interrupted
+        )
+    }
+    stream_keys = turn_bounded_keys | {
+        (event.author, event.live_session_id)
+        for event in events
+        if event.author.lower() != _USER_AUTHOR and event.partial
+    }
+    if not stream_keys:
+      # Old eval files and ordinary unary responses retain event-based counting.
+      return None
+
+    # Standalone usage merged into a model event must not start another call.
+    # Keep the raw sequence for boundaries, including markers absent from evals.
+    model_event_ids = {id(event) for event in merged_event_sources}
+    count = 0
+    active_sessions: set[tuple[str, str | None]] = set()
+    for event in events:
+      if event.author.lower() == _USER_AUTHOR:
+        # Live input transcriptions can interleave with the model response.
+        # `_normalize_live_transcriptions` keeps `input_transcription` so they
+        # stay distinguishable from a typed user message even when the Live
+        # backend omits `live_session_id`.
+        if event.input_transcription is None and event.live_session_id is None:
+          active_sessions.clear()
+        continue
+
+      has_model_data = (
+          event.model_version is not None or event.usage_metadata is not None
+      )
+      # Completion/interrupt metadata does not start a new call. Text flushes
+      # carry model_version so sessions that omit partial chunks still count.
+      has_payload = (
+          bool(event.content and event.content.parts)
+          or event.usage_metadata is not None
+          or (
+              event.grounding_metadata is not None
+              and not event.turn_complete
+              and not event.interrupted
+          )
+      )
+      key = (event.author, event.live_session_id)
+      if id(event) in model_event_ids and has_model_data and has_payload:
+        if key not in stream_keys:
+          # Unary responses still count individually in mixed invocations,
+          # including usage-only responses with no content.
+          count += 1
+        elif key not in active_sessions:
+          count += 1
+          active_sessions.add(key)
+
+      if event.get_function_responses() and event.live_session_id is None:
+        # Tool responses without connection identity (legacy records and Gemini
+        # Developer API Live) close only their own author's generation.
+        active_sessions = {
+            active_key
+            for active_key in active_sessions
+            if active_key[0] != event.author
+        }
+      elif (
+          event.turn_complete
+          or event.interrupted
+          or event.get_function_responses()
+          or (key not in turn_bounded_keys and not event.partial)
+      ):
+        # SSE ends on its final non-partial response (possibly only
+        # usage/error metadata). Turn-bounded streams (Live, Interactions) can
+        # flush text before tools or emit non-partial audio chunks, so they
+        # wait for an explicit turn, interruption, or tool boundary. A
+        # non-blocking Live tool's response looks the same as a blocking one,
+        # so one that lands mid-generation still splits it.
+        active_sessions.discard(key)
+
+    return count
 
   @staticmethod
   def _get_app_details_by_invocation_id(
@@ -1272,7 +1363,9 @@ class EvaluationGenerator:
         continue
 
       rewritten = event.model_copy(deep=True)
-      rewritten.input_transcription = None
+      # Keep `input_transcription` so generation counting can still tell
+      # recognized speech from a newly typed user message when the Live backend
+      # omits `live_session_id` (Gemini Developer API).
       rewritten.output_transcription = None
       rewritten.content = Content(
           role=role, parts=[types.Part(text=transcription.text)]

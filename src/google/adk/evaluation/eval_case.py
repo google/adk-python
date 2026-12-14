@@ -20,6 +20,7 @@ from google.genai import types as genai_types
 import pydantic
 from pydantic import Field
 from pydantic import model_validator
+from pydantic import PrivateAttr
 from typing_extensions import TypeAlias
 
 from ..events.event import Event
@@ -157,6 +158,16 @@ class Invocation(EvalBaseModel):
 
   app_details: AppDetails | None = Field(default=None)
   """Details about the App that was used for this invocation."""
+
+  _inference_call_count: int | None = PrivateAttr(default=None)
+  """Number of model generations in this invocation, however they streamed.
+
+  Counted while session events are converted, from turn completion markers
+  that the invocation's events no longer carry. Kept in memory and never
+  written out, so eval files stay readable by ADK versions that reject unknown
+  fields. None for unary invocations and for an invocation read back from a
+  file; `inference_call_count_v1` then counts one call per model event.
+  """
 
 
 SessionState: TypeAlias = dict[str, Any]

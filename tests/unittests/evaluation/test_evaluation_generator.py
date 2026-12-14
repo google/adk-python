@@ -20,8 +20,10 @@ from typing import AsyncGenerator
 import warnings
 
 from google.adk.agents.base_agent import BaseAgent
+from google.adk.agents.invocation_context import InvocationContext
 from google.adk.agents.llm_agent import Agent
 from google.adk.agents.llm_agent import LlmAgent
+from google.adk.agents.run_config import RunConfig
 from google.adk.apps.app import App
 from google.adk.evaluation import evaluation_generator as evaluation_generator_module
 from google.adk.evaluation._efficiency_evaluators import InferenceCallCountV1Evaluator
@@ -31,6 +33,7 @@ from google.adk.evaluation.app_details import AppDetails
 from google.adk.evaluation.conversation_scenarios import ConversationScenario
 from google.adk.evaluation.eval_case import EvalCase
 from google.adk.evaluation.eval_case import get_all_tool_calls
+from google.adk.evaluation.eval_case import Invocation
 from google.adk.evaluation.eval_case import SessionInput
 from google.adk.evaluation.eval_set import EvalSet
 from google.adk.evaluation.evaluation_generator import _LiveSession
@@ -47,6 +50,10 @@ from google.adk.events._internal_metadata import INTERNAL_METADATA_PREFIX
 from google.adk.events._internal_metadata import RESTORED_EVENT_KEY
 from google.adk.events.event import Event
 from google.adk.events.event_actions import EventActions
+from google.adk.flows.llm_flows.base_llm_flow import BaseLlmFlow
+from google.adk.live import _live_llm_flow
+from google.adk.live._context_updater import ContextUpdater
+from google.adk.live.live_request_queue import LiveRequestQueue
 from google.adk.models.base_llm import BaseLlm
 from google.adk.models.gemini_llm_connection import GeminiLlmConnection
 from google.adk.models.llm_request import LlmRequest
@@ -376,7 +383,7 @@ class TestNormalizeLiveTranscriptions:
     assert normalized[0].output_transcription is None
 
   def test_input_transcription_becomes_user_content(self):
-    """A consolidated input transcription is folded into user content."""
+    """A consolidated input transcription becomes user content and keeps its marker."""
     events = [
         _build_transcription_event(
             "user", "Kick off a task.", "inv1", partial=False, is_input=True
@@ -388,7 +395,7 @@ class TestNormalizeLiveTranscriptions:
     assert len(normalized) == 1
     assert normalized[0].content.role == "user"
     assert normalized[0].content.parts[0].text == "Kick off a task."
-    assert normalized[0].input_transcription is None
+    assert normalized[0].input_transcription == events[0].input_transcription
 
   def test_partial_transcriptions_are_passed_through(self):
     """Partial fragments are left as-is to avoid duplicating the turn text."""
@@ -2665,7 +2672,9 @@ def test_convert_events_keeps_agent_turn_without_user_message():
   assert invocations[0].final_response.parts[0].text == "Resumed."
 
 
-@pytest.mark.parametrize("chunks", [["Hello"], ["Hel", "lo"]])
+@pytest.mark.parametrize(
+    "chunks", [["Hello"], ["Hel", "lo"], ["H", "el", "lo"]]
+)
 @pytest.mark.parametrize(
     "usage_position", ["before", "after", "combined", "absent"]
 )
@@ -2726,11 +2735,13 @@ async def test_live_usage_preserved_without_extra_model_calls(
       TokenUsageV1Evaluator().evaluate_invocations(invocations).overall_score
       == expected_tokens
   )
-  # The existing metric counts model-version-bearing chunks. A standalone
-  # usage report must not add another call, including on the final text event.
-  assert InferenceCallCountV1Evaluator().evaluate_invocations(
-      invocations
-  ).overall_score == len(chunks)
+  # Transport chunks and standalone usage reports belong to one generation.
+  assert (
+      InferenceCallCountV1Evaluator()
+      .evaluate_invocations(invocations)
+      .overall_score
+      == 1
+  )
   assert invocations[0].final_response.parts[0].text == "Hello"
   assert events == original_events
 
@@ -2842,6 +2853,790 @@ def test_standalone_usage_does_not_merge_into_different_model(different_field):
       .evaluate_invocations(invocations)
       .overall_score
       == 2
+  )
+
+
+async def _live_count_events(
+    messages,
+    *,
+    author="agent",
+    invocation_id="inv1",
+    model_version="gemini-live-test",
+    session_id="count-test",
+):
+  """Convert deterministic transport messages through the real Live adapter."""
+
+  class LocalTransport:
+
+    def __init__(self):
+      self.session_id = session_id
+
+    async def receive(self):
+      for message in messages:
+        yield message
+
+  connection = GeminiLlmConnection(
+      LocalTransport(), model_version=model_version
+  )
+  return [
+      Event(
+          author=author,
+          invocation_id=invocation_id,
+          **response.model_dump(exclude_none=True),
+      )
+      async for response in connection.receive()
+  ]
+
+
+def _live_text(text, *, thought=False):
+  return types.LiveServerMessage(
+      server_content=types.LiveServerContent(
+          model_turn=types.Content(
+              role="model", parts=[types.Part(text=text, thought=thought)]
+          )
+      )
+  )
+
+
+def _live_complete():
+  return types.LiveServerMessage(
+      server_content=types.LiveServerContent(turn_complete=True)
+  )
+
+
+@pytest.mark.parametrize("session_id", ["count-test", None])
+@pytest.mark.parametrize(
+    "shape, expected_tools, expected_text",
+    [
+        ("thought_split", 0, "Answer"),
+        ("thought_combined", 0, "Answer"),
+        ("text_tool", 1, "Checking"),
+        ("tool_only", 1, None),
+        ("parallel_tools", 2, None),
+        ("interrupted", 0, "Hello world"),
+    ],
+)
+async def test_live_response_segments_count_as_one_inference(
+    session_id, shape, expected_tools, expected_text
+):
+  """Thought, text, and tools within a Live response are one inference."""
+  calls = [types.FunctionCall(id="call1", name="lookup", args={})]
+  if shape == "parallel_tools":
+    calls.append(types.FunctionCall(id="call2", name="other", args={}))
+  tool_message = types.LiveServerMessage(
+      tool_call=types.LiveServerToolCall(function_calls=calls)
+  )
+  if shape == "thought_split":
+    messages = [_live_text("Reasoning", thought=True), _live_text("Answer")]
+  elif shape == "thought_combined":
+    messages = [
+        types.LiveServerMessage(
+            server_content=types.LiveServerContent(
+                model_turn=types.Content(
+                    role="model",
+                    parts=[
+                        types.Part(text="Reasoning", thought=True),
+                        types.Part(text="Answer", thought=False),
+                    ],
+                )
+            )
+        )
+    ]
+  elif shape == "text_tool":
+    messages = [_live_text("Checking"), tool_message]
+  elif shape in ("tool_only", "parallel_tools"):
+    messages = [tool_message]
+  else:
+    messages = [_live_text("Hello "), _live_text("world")]
+  if shape == "interrupted":
+    messages.append(
+        types.LiveServerMessage(
+            server_content=types.LiveServerContent(interrupted=True)
+        )
+    )
+  else:
+    messages.append(_live_complete())
+  events = await _live_count_events(messages, session_id=session_id)
+  original = [event.model_copy(deep=True) for event in events]
+
+  invocations = EvaluationGenerator.convert_events_to_eval_invocations(events)
+
+  assert (
+      InferenceCallCountV1Evaluator()
+      .evaluate_invocations(invocations)
+      .overall_score
+      == 1
+  )
+  assert (
+      len(get_all_tool_calls(invocations[0].intermediate_data))
+      == expected_tools
+  )
+  if expected_text is not None:
+    assert invocations[0].final_response.parts[0].text == expected_text
+  assert events == original
+
+
+@pytest.mark.parametrize("session_id", ["count-test", None])
+async def test_live_count_keeps_turns_and_interleaved_authors_separate(
+    session_id,
+):
+  """An author's completion does not close another author's in-flight call."""
+  first = await _live_count_events(
+      [_live_text("First"), _live_complete()],
+      author="child1",
+      session_id=session_id,
+  )
+  second = await _live_count_events(
+      [_live_text("Second "), _live_text("answer"), _live_complete()],
+      author="child2",
+      session_id=session_id,
+  )
+  third = await _live_count_events(
+      [_live_text("Third"), _live_complete()],
+      author="child1",
+      session_id=session_id,
+  )
+  events = first[:-1] + second[:1] + first[-1:] + second[1:] + third
+
+  invocations = EvaluationGenerator.convert_events_to_eval_invocations(events)
+
+  assert (
+      InferenceCallCountV1Evaluator()
+      .evaluate_invocations(invocations)
+      .overall_score
+      == 3
+  )
+
+
+@pytest.mark.parametrize("session_id", ["count-test", None])
+async def test_typed_user_message_separates_live_generations_mid_turn(
+    session_id,
+):
+  """A new client message closes the generation that has not completed."""
+  events = await _live_count_events(
+      [_live_text("First")], session_id=session_id
+  )
+  events.append(
+      Event(
+          author="user",
+          invocation_id="inv1",
+          content=types.Content(
+              role="user", parts=[types.Part(text="New question")]
+          ),
+      )
+  )
+  events.extend(
+      await _live_count_events(
+          [_live_text("Second"), _live_complete()], session_id=session_id
+      )
+  )
+
+  invocations = EvaluationGenerator.convert_events_to_eval_invocations(events)
+
+  assert (
+      InferenceCallCountV1Evaluator()
+      .evaluate_invocations(invocations)
+      .overall_score
+      == 2
+  )
+  assert invocations[0].user_content.parts[0].text == "New question"
+  assert invocations[0].final_response.parts[0].text == "Second"
+
+
+@pytest.mark.parametrize("session_id", ["count-test", None])
+@pytest.mark.parametrize(
+    "chunks", [[b"abcdef"], [b"ab", b"cdef"], [b"ab", b"cd", b"ef"]]
+)
+@pytest.mark.parametrize("with_usage", [False, True])
+async def test_live_audio_chunks_count_as_one_inference(
+    session_id, chunks, with_usage
+):
+  """Audio chunk boundaries do not change the count for one generation."""
+  messages = [
+      types.LiveServerMessage(
+          server_content=types.LiveServerContent(
+              model_turn=types.Content(
+                  role="model",
+                  parts=[
+                      types.Part(
+                          inline_data=types.Blob(
+                              mime_type="audio/pcm;rate=24000", data=chunk
+                          )
+                      )
+                  ],
+              )
+          )
+      )
+      for chunk in chunks
+  ]
+  if with_usage:
+    messages.append(
+        types.LiveServerMessage(
+            usage_metadata=types.UsageMetadata(
+                prompt_token_count=10,
+                response_token_count=5,
+                total_token_count=15,
+            )
+        )
+    )
+  messages.append(_live_complete())
+  events = await _live_count_events(messages, session_id=session_id)
+
+  invocations = EvaluationGenerator.convert_events_to_eval_invocations(events)
+
+  assert (
+      InferenceCallCountV1Evaluator()
+      .evaluate_invocations(invocations)
+      .overall_score
+      == 1
+  )
+  assert TokenUsageV1Evaluator().evaluate_invocations(
+      invocations
+  ).overall_score == (15 if with_usage else None)
+  contents = [
+      event.content
+      for event in invocations[0].intermediate_data.invocation_events
+      if event.content is not None
+  ] + [invocations[0].final_response]
+  assert (
+      b"".join(
+          part.inline_data.data
+          for content in contents
+          for part in content.parts
+          if part.inline_data is not None
+      )
+      == b"abcdef"
+  )
+
+
+@pytest.mark.parametrize("session_id", ["live", None])
+def test_live_tool_response_closes_call_without_turn_complete(session_id):
+  """Gemini 3.x tools separate two generations before turn_complete arrives."""
+  events = [
+      Event(
+          author="agent",
+          invocation_id="inv1",
+          live_session_id=session_id,
+          model_version="model",
+          content=types.Content(
+              role="model",
+              parts=[
+                  types.Part(text="Checking"),
+                  types.Part(
+                      function_call=types.FunctionCall(
+                          id="call1", name="lookup", args={}
+                      )
+                  ),
+              ],
+          ),
+      ),
+      Event(
+          author="agent",
+          invocation_id="inv1",
+          content=types.Content(
+              role="user",
+              parts=[
+                  types.Part(
+                      function_response=types.FunctionResponse(
+                          id="call1", name="lookup", response={"ok": True}
+                      )
+                  ),
+              ],
+          ),
+      ),
+      Event(
+          author="agent",
+          invocation_id="inv1",
+          live_session_id=session_id,
+          partial=True,
+          model_version="model",
+          content=types.Content(
+              role="model", parts=[types.Part(text="Answer")]
+          ),
+      ),
+      Event(
+          author="agent",
+          invocation_id="inv1",
+          live_session_id=session_id,
+          partial=False,
+          model_version="model",
+          content=types.Content(
+              role="model", parts=[types.Part(text="Answer")]
+          ),
+      ),
+      Event(
+          author="agent",
+          invocation_id="inv1",
+          live_session_id=session_id,
+          turn_complete=True,
+          model_version="model",
+      ),
+  ]
+
+  invocations = EvaluationGenerator.convert_events_to_eval_invocations(events)
+
+  assert (
+      InferenceCallCountV1Evaluator()
+      .evaluate_invocations(invocations)
+      .overall_score
+      == 2
+  )
+  assert len(get_all_tool_calls(invocations[0].intermediate_data)) == 1
+  assert invocations[0].final_response.parts[0].text == "Answer"
+
+
+def test_partial_usage_is_preserved_through_serialization():
+  """Usage reported on a partial chunk survives saving the invocation."""
+  usage = types.GenerateContentResponseUsageMetadata(
+      prompt_token_count=10, candidates_token_count=5, total_token_count=15
+  )
+  events = [
+      Event(
+          author="agent",
+          invocation_id="inv1",
+          partial=True,
+          model_version="model",
+          usage_metadata=usage,
+          content=types.Content(parts=[types.Part(text="Hel")]),
+      ),
+      Event(
+          author="agent",
+          invocation_id="inv1",
+          partial=False,
+          model_version="model",
+          content=types.Content(parts=[types.Part(text="Hello")]),
+      ),
+  ]
+  original = [event.model_copy(deep=True) for event in events]
+
+  invocations = EvaluationGenerator.convert_events_to_eval_invocations(events)
+  restored = [Invocation.model_validate_json(invocations[0].model_dump_json())]
+
+  assert (
+      TokenUsageV1Evaluator().evaluate_invocations(restored).overall_score == 15
+  )
+  assert events == original
+
+
+def test_generation_count_is_not_saved_with_the_invocation():
+  """A reloaded invocation counts one call per model event.
+
+  The generation count stays in memory so that ADK versions rejecting unknown
+  fields can still read saved eval files. Rescoring a reloaded streamed run
+  therefore falls back to counting its model events.
+  """
+  events = [
+      Event(
+          author="agent",
+          invocation_id="inv1",
+          partial=True,
+          model_version="model",
+          usage_metadata=types.GenerateContentResponseUsageMetadata(
+              total_token_count=15
+          ),
+          content=types.Content(parts=[types.Part(text="Hel")]),
+      ),
+      Event(
+          author="agent",
+          invocation_id="inv1",
+          partial=False,
+          model_version="model",
+          content=types.Content(parts=[types.Part(text="Hello")]),
+      ),
+  ]
+  invocations = EvaluationGenerator.convert_events_to_eval_invocations(events)
+
+  restored = [Invocation.model_validate_json(invocations[0].model_dump_json())]
+
+  evaluator = InferenceCallCountV1Evaluator()
+  assert evaluator.evaluate_invocations(invocations).overall_score == 1
+  assert evaluator.evaluate_invocations(restored).overall_score == 2
+
+
+def test_non_live_streamed_calls_close_on_their_final_response():
+  """Two SSE requests keep separate counts without Live completion markers."""
+  events = []
+  for answer in ["First", "Second"]:
+    events.extend([
+        Event(
+            author="agent",
+            invocation_id="inv1",
+            model_version="model",
+            partial=True,
+            content=types.Content(parts=[types.Part(text=answer[:2])]),
+        ),
+        Event(
+            author="agent",
+            invocation_id="inv1",
+            model_version="model",
+            partial=False,
+            content=types.Content(parts=[types.Part(text=answer)]),
+        ),
+    ])
+
+  invocations = EvaluationGenerator.convert_events_to_eval_invocations(events)
+
+  assert (
+      InferenceCallCountV1Evaluator()
+      .evaluate_invocations(invocations)
+      .overall_score
+      == 2
+  )
+
+
+@pytest.mark.parametrize("session_id", ["count-test", None])
+async def test_live_persisted_text_without_usage_counts_a_call(session_id):
+  """Persisted sessions omit partial chunks but retain one completed call."""
+  events = await _live_count_events(
+      [_live_text("Hel"), _live_text("lo"), _live_complete()],
+      session_id=session_id,
+  )
+  persisted = [event for event in events if not event.partial]
+
+  invocations = EvaluationGenerator.convert_events_to_eval_invocations(
+      persisted
+  )
+
+  assert (
+      InferenceCallCountV1Evaluator()
+      .evaluate_invocations(invocations)
+      .overall_score
+      == 1
+  )
+  assert invocations[0].final_response.parts[0].text == "Hello"
+
+
+async def test_non_live_calls_remain_separate_from_a_live_author():
+  """Grouping one author's Live stream must not deduplicate unary sub-agents."""
+  events = await _live_count_events(
+      [_live_text("Hel"), _live_text("lo"), _live_complete()]
+  )
+  events.extend([
+      Event(
+          author="unary_agent",
+          invocation_id="inv1",
+          model_version="model",
+          content=types.Content(parts=[types.Part(text="First")]),
+      ),
+      Event(
+          author="unary_agent",
+          invocation_id="inv1",
+          model_version="model",
+          content=types.Content(parts=[types.Part(text="Second")]),
+      ),
+  ])
+
+  invocations = EvaluationGenerator.convert_events_to_eval_invocations(events)
+
+  assert (
+      InferenceCallCountV1Evaluator()
+      .evaluate_invocations(invocations)
+      .overall_score
+      == 3
+  )
+
+
+@pytest.mark.parametrize("streamed", [False, True])
+async def test_same_author_can_switch_from_live_to_other_requests(streamed):
+  """Live grouping must not collapse later unary or SSE model requests."""
+  events = await _live_count_events([_live_text("Live"), _live_complete()])
+  for answer in ["First", "Second"]:
+    if streamed:
+      events.append(
+          Event(
+              author="agent",
+              invocation_id="inv1",
+              model_version="model",
+              partial=True,
+              content=types.Content(parts=[types.Part(text=answer)]),
+          )
+      )
+    events.append(
+        Event(
+            author="agent",
+            invocation_id="inv1",
+            model_version="model",
+            content=types.Content(parts=[types.Part(text=answer)]),
+        )
+    )
+
+  invocations = EvaluationGenerator.convert_events_to_eval_invocations(events)
+
+  assert (
+      InferenceCallCountV1Evaluator()
+      .evaluate_invocations(invocations)
+      .overall_score
+      == 3
+  )
+
+
+@pytest.mark.parametrize("session_id", ["count-test", None])
+async def test_interrupted_completion_grounding_does_not_start_another_call(
+    session_id,
+):
+  """An interrupted text flush and its grounding completion share one call."""
+  events = await _live_count_events(
+      [
+          _live_text("Answer"),
+          types.LiveServerMessage(
+              server_content=types.LiveServerContent(
+                  turn_complete=True,
+                  interrupted=True,
+                  grounding_metadata=types.GroundingMetadata(
+                      web_search_queries=["query"]
+                  ),
+              )
+          ),
+      ],
+      session_id=session_id,
+  )
+
+  invocations = EvaluationGenerator.convert_events_to_eval_invocations(events)
+
+  assert (
+      InferenceCallCountV1Evaluator()
+      .evaluate_invocations(invocations)
+      .overall_score
+      == 1
+  )
+  assert invocations[0].final_response.parts[0].text == "Answer"
+
+
+def test_new_live_session_separates_unfinished_requests():
+  """Reconnects cannot merge requests that share an author but not a session."""
+  events = [
+      Event(
+          author="agent",
+          invocation_id="inv1",
+          live_session_id=session_id,
+          partial=True,
+          model_version="model",
+          content=types.Content(parts=[types.Part(text="Answer")]),
+      )
+      for session_id in ["first", "second"]
+  ]
+
+  invocations = EvaluationGenerator.convert_events_to_eval_invocations(events)
+
+  assert (
+      InferenceCallCountV1Evaluator()
+      .evaluate_invocations(invocations)
+      .overall_score
+      == 2
+  )
+
+
+@pytest.mark.parametrize("usage_first", [False, True])
+async def test_live_grouping_keeps_unary_usage_merging(usage_first):
+  """Reconstructing streamed boundaries must respect unary usage merging."""
+  events = await _live_count_events([_live_text("Live"), _live_complete()])
+  content = Event(
+      author="agent",
+      invocation_id="inv1",
+      model_version="model",
+      content=types.Content(parts=[types.Part(text="Unary")]),
+  )
+  usage = Event(
+      author="agent",
+      invocation_id="inv1",
+      model_version="model",
+      usage_metadata=types.GenerateContentResponseUsageMetadata(
+          prompt_token_count=10, candidates_token_count=5, total_token_count=15
+      ),
+  )
+  events.extend([usage, content] if usage_first else [content, usage])
+
+  invocations = EvaluationGenerator.convert_events_to_eval_invocations(events)
+
+  assert (
+      InferenceCallCountV1Evaluator()
+      .evaluate_invocations(invocations)
+      .overall_score
+      == 2
+  )
+  assert (
+      TokenUsageV1Evaluator().evaluate_invocations(invocations).overall_score
+      == 15
+  )
+
+
+async def _live_receiver_count_events(messages, *, session_id="receiver-test"):
+  """Run the real LLM Live receiver across successive adapter receives."""
+
+  class LocalTransport:
+
+    def __init__(self):
+      self.session_id = session_id
+      self.messages = iter(messages)
+
+    async def receive(self):
+      for message in self.messages:
+        yield message
+
+  context = InvocationContext(
+      invocation_id="inv1",
+      agent=LlmAgent(name="agent", model="gemini-2.0-flash"),
+      session=Session(id="session", app_name="test", user_id="user"),
+      session_service=InMemorySessionService(),
+      live_request_queue=LiveRequestQueue(),
+      run_config=RunConfig(),
+  )
+  flow = BaseLlmFlow()
+  llm_request = LlmRequest()
+  connection = GeminiLlmConnection(
+      LocalTransport(), model_version="gemini-live-test"
+  )
+  context_updater = ContextUpdater(
+      flow=flow,
+      llm_connection=connection,
+      invocation_context=context,
+      llm_request=llm_request,
+  )
+  return [
+      event
+      async for event in _live_llm_flow.receive_from_model(
+          flow, connection, context, llm_request, context_updater
+      )
+  ]
+
+
+@pytest.mark.parametrize("session_id", ["receiver-test", None])
+@pytest.mark.parametrize("finished", [False, True])
+@pytest.mark.parametrize("normalized", [False, True])
+async def test_input_transcription_does_not_split_a_live_request(
+    session_id, finished, normalized
+):
+  """Recognized user audio arriving mid-turn does not split a generation."""
+  events = await _live_receiver_count_events(
+      [
+          _live_text("Hello "),
+          types.LiveServerMessage(
+              server_content=types.LiveServerContent(
+                  input_transcription=types.Transcription(
+                      text="Question", finished=finished
+                  )
+              )
+          ),
+          _live_text("world"),
+          _live_complete(),
+      ],
+      session_id=session_id,
+  )
+  if normalized:
+    events = EvaluationGenerator._normalize_live_transcriptions(events)
+
+  invocations = EvaluationGenerator.convert_events_to_eval_invocations(events)
+
+  assert (
+      InferenceCallCountV1Evaluator()
+      .evaluate_invocations(invocations)
+      .overall_score
+      == 1
+  )
+  assert invocations[0].final_response.parts[0].text == "Hello world"
+  if normalized:
+    assert invocations[0].user_content.parts[0].text == "Question"
+
+
+@pytest.mark.parametrize("session_id", ["receiver-test", None])
+@pytest.mark.parametrize("normalized", [False, True])
+async def test_live_barge_in_counts_interrupted_and_new_generations(
+    session_id, normalized
+):
+  """A transcribed interruption followed by a new answer counts twice."""
+  events = await _live_receiver_count_events(
+      [
+          _live_text("First answer"),
+          types.LiveServerMessage(
+              server_content=types.LiveServerContent(interrupted=True)
+          ),
+          types.LiveServerMessage(
+              server_content=types.LiveServerContent(
+                  input_transcription=types.Transcription(
+                      text="stop", finished=True
+                  )
+              )
+          ),
+          _live_text("Stopped"),
+          _live_complete(),
+      ],
+      session_id=session_id,
+  )
+  if normalized:
+    events = EvaluationGenerator._normalize_live_transcriptions(events)
+
+  invocations = EvaluationGenerator.convert_events_to_eval_invocations(events)
+
+  assert len(invocations) == 1
+  assert (
+      InferenceCallCountV1Evaluator()
+      .evaluate_invocations(invocations)
+      .overall_score
+      == 2
+  )
+  assert invocations[0].final_response.parts[0].text == "Stopped"
+  if normalized:
+    assert invocations[0].user_content.parts[0].text == "stop"
+
+
+@pytest.mark.parametrize("session_id", ["receiver-test", None])
+async def test_late_live_usage_is_preserved_without_starting_another_call(
+    session_id,
+):
+  """The receiver can surface usage on its next receive after completion."""
+  events = await _live_receiver_count_events(
+      [
+          _live_text("Answer"),
+          _live_complete(),
+          types.LiveServerMessage(
+              usage_metadata=types.UsageMetadata(
+                  prompt_token_count=10,
+                  response_token_count=5,
+                  total_token_count=15,
+              )
+          ),
+      ],
+      session_id=session_id,
+  )
+
+  invocations = EvaluationGenerator.convert_events_to_eval_invocations(events)
+
+  assert (
+      InferenceCallCountV1Evaluator()
+      .evaluate_invocations(invocations)
+      .overall_score
+      == 1
+  )
+  assert (
+      TokenUsageV1Evaluator().evaluate_invocations(invocations).overall_score
+      == 15
+  )
+
+
+@pytest.mark.parametrize("session_id", ["count-test", None])
+async def test_gemini_3_interruption_then_completion_counts_one_call(
+    session_id,
+):
+  """Gemini 3.x attaches empty grounding metadata to a completion marker."""
+  events = await _live_count_events(
+      [
+          _live_text("Answer"),
+          types.LiveServerMessage(
+              server_content=types.LiveServerContent(interrupted=True)
+          ),
+          _live_complete(),
+      ],
+      model_version="gemini-3.1-flash-live-preview",
+      session_id=session_id,
+  )
+
+  invocations = EvaluationGenerator.convert_events_to_eval_invocations(events)
+
+  assert (
+      InferenceCallCountV1Evaluator()
+      .evaluate_invocations(invocations)
+      .overall_score
+      == 1
   )
 
 
@@ -2975,6 +3770,279 @@ def test_usage_batched_after_content_keeps_totals_without_extra_calls():
       TokenUsageV1Evaluator().evaluate_invocations(invocations).overall_score
       == 43
   )
+  assert (
+      InferenceCallCountV1Evaluator()
+      .evaluate_invocations(invocations)
+      .overall_score
+      == 2
+  )
+
+
+@pytest.mark.parametrize("complete_first", [False, True])
+def test_interleaved_live_connections_keep_independent_call_state(
+    complete_first,
+):
+  """Interleaved Live connections for one author count independently."""
+
+  def chunk(session_id):
+    return Event(
+        author="agent",
+        invocation_id="inv1",
+        live_session_id=session_id,
+        model_version="model",
+        partial=True,
+        content=types.Content(parts=[types.Part(text="chunk")]),
+    )
+
+  events = [chunk("first"), chunk("second")]
+  if complete_first:
+    events.extend([
+        Event(
+            author="agent",
+            invocation_id="inv1",
+            live_session_id="first",
+            turn_complete=True,
+        ),
+        chunk("second"),
+    ])
+  else:
+    events.extend([chunk("first"), chunk("second")])
+
+  invocations = EvaluationGenerator.convert_events_to_eval_invocations(events)
+
+  assert (
+      InferenceCallCountV1Evaluator()
+      .evaluate_invocations(invocations)
+      .overall_score
+      == 2
+  )
+
+
+@pytest.mark.parametrize("boundary", ["complete", "interrupted", "tool"])
+def test_live_boundary_only_closes_its_own_connection(boundary):
+  """A completion, interruption, or tool boundary only closes its session."""
+
+  def chunk():
+    return Event(
+        author="agent",
+        invocation_id="inv1",
+        live_session_id="active",
+        model_version="model",
+        partial=True,
+        content=types.Content(parts=[types.Part(text="chunk")]),
+    )
+
+  boundary_event = Event(
+      author="agent", invocation_id="inv1", live_session_id="other"
+  )
+  if boundary == "complete":
+    boundary_event.turn_complete = True
+  elif boundary == "interrupted":
+    boundary_event.interrupted = True
+  else:
+    boundary_event.content = types.Content(
+        parts=[
+            types.Part(
+                function_response=types.FunctionResponse(
+                    name="lookup", response={"ok": True}
+                )
+            )
+        ]
+    )
+
+  invocations = EvaluationGenerator.convert_events_to_eval_invocations(
+      [chunk(), boundary_event, chunk()]
+  )
+
+  assert (
+      InferenceCallCountV1Evaluator()
+      .evaluate_invocations(invocations)
+      .overall_score
+      == 1
+  )
+
+
+@pytest.mark.parametrize("author", ["agent", "unary_agent"])
+async def test_contentless_unary_calls_remain_separate_in_live_invocation(
+    author,
+):
+  """Usage-only unary calls count individually alongside a Live turn."""
+  events = await _live_count_events([_live_text("Live"), _live_complete()])
+  events.extend([
+      Event(
+          author=author,
+          invocation_id="inv1",
+          model_version="model",
+          usage_metadata=types.GenerateContentResponseUsageMetadata(
+              prompt_token_count=10,
+              candidates_token_count=5,
+              total_token_count=15,
+          ),
+      )
+      for _ in range(2)
+  ])
+
+  invocations = EvaluationGenerator.convert_events_to_eval_invocations(events)
+
+  assert (
+      InferenceCallCountV1Evaluator()
+      .evaluate_invocations(invocations)
+      .overall_score
+      == 3
+  )
+  assert (
+      TokenUsageV1Evaluator().evaluate_invocations(invocations).overall_score
+      == 30
+  )
+
+
+def test_non_live_streamed_calls_close_on_contentless_final_usage():
+  """A non-partial final usage chunk closes an SSE generation."""
+  events = []
+  for answer in ["First", "Second"]:
+    usage = types.GenerateContentResponseUsageMetadata(total_token_count=15)
+    events.extend([
+        Event(
+            author="agent",
+            invocation_id="inv1",
+            model_version="model",
+            partial=True,
+            content=types.Content(parts=[types.Part(text=answer)]),
+            usage_metadata=usage,
+        ),
+        Event(
+            author="agent",
+            invocation_id="inv1",
+            model_version="model",
+            partial=False,
+            usage_metadata=usage,
+        ),
+    ])
+
+  invocations = EvaluationGenerator.convert_events_to_eval_invocations(events)
+
+  assert (
+      InferenceCallCountV1Evaluator()
+      .evaluate_invocations(invocations)
+      .overall_score
+      == 2
+  )
+
+
+@pytest.mark.parametrize("session_id", ["receiver-test", None])
+@pytest.mark.parametrize("normalized", [False, True])
+async def test_live_audio_with_output_transcription_counts_as_one_inference(
+    session_id, normalized
+):
+  """Interleaved audio chunks and output transcription count as one call."""
+
+  def audio_chunk(data):
+    return types.LiveServerMessage(
+        server_content=types.LiveServerContent(
+            model_turn=types.Content(
+                role="model",
+                parts=[
+                    types.Part(
+                        inline_data=types.Blob(
+                            mime_type="audio/pcm;rate=24000", data=data
+                        )
+                    )
+                ],
+            )
+        )
+    )
+
+  events = await _live_receiver_count_events(
+      [
+          audio_chunk(b"ab"),
+          types.LiveServerMessage(
+              server_content=types.LiveServerContent(
+                  output_transcription=types.Transcription(text="Hel")
+              )
+          ),
+          audio_chunk(b"cd"),
+          types.LiveServerMessage(
+              server_content=types.LiveServerContent(
+                  output_transcription=types.Transcription(
+                      text="lo", finished=True
+                  )
+              )
+          ),
+          audio_chunk(b"ef"),
+          _live_complete(),
+      ],
+      session_id=session_id,
+  )
+  if normalized:
+    events = EvaluationGenerator._normalize_live_transcriptions(events)
+
+  invocations = EvaluationGenerator.convert_events_to_eval_invocations(events)
+
+  assert (
+      InferenceCallCountV1Evaluator()
+      .evaluate_invocations(invocations)
+      .overall_score
+      == 1
+  )
+
+
+async def test_interrupted_live_audio_without_session_id_counts_one_inference():
+  """Audio chunks ended only by interruption count once without a session id."""
+
+  def audio_chunk(data):
+    return types.LiveServerMessage(
+        server_content=types.LiveServerContent(
+            model_turn=types.Content(
+                role="model",
+                parts=[
+                    types.Part(
+                        inline_data=types.Blob(
+                            mime_type="audio/pcm;rate=24000", data=data
+                        )
+                    )
+                ],
+            )
+        )
+    )
+
+  events = await _live_count_events(
+      [
+          audio_chunk(b"ab"),
+          audio_chunk(b"cd"),
+          types.LiveServerMessage(
+              server_content=types.LiveServerContent(interrupted=True)
+          ),
+      ],
+      session_id=None,
+  )
+
+  invocations = EvaluationGenerator.convert_events_to_eval_invocations(events)
+
+  assert (
+      InferenceCallCountV1Evaluator()
+      .evaluate_invocations(invocations)
+      .overall_score
+      == 1
+  )
+
+
+def test_unary_events_with_false_stream_flags_count_individually():
+  """Unary events carrying explicit False stream flags still count separately."""
+  events = [
+      Event(
+          author="agent",
+          invocation_id="inv1",
+          model_version="model",
+          partial=False,
+          turn_complete=False,
+          interrupted=False,
+          content=types.Content(parts=[types.Part(text=answer)]),
+      )
+      for answer in ["First", "Second"]
+  ]
+
+  invocations = EvaluationGenerator.convert_events_to_eval_invocations(events)
+
   assert (
       InferenceCallCountV1Evaluator()
       .evaluate_invocations(invocations)
