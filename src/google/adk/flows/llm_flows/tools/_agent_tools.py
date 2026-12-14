@@ -118,12 +118,130 @@ async def process_agent_tools(
 
   if invocation_context.live_request_queue is not None:
     _mark_live_function_declaration_behavior(llm_request)
+  else:
+    _check_builtin_search_with_function_calling(agent, llm_request)
 
   # Reuse this exact, current-step resolution in after-model processing. Tool
   # sets can change between model steps, so the cache is refreshed each time.
   invocation_context.canonical_tools_cache = [
       tool for tools in resolved_tools_per_union for tool in tools
   ]
+
+
+# Built-in search fields on ``types.Tool`` that Gemini models before 3.0
+# reject when combined with function declarations, mapped to a readable label.
+_BUILTIN_SEARCH_LABELS = {
+    'google_search': 'GoogleSearchTool',
+    'google_search_retrieval': 'GoogleSearchTool',
+    'enterprise_web_search': 'EnterpriseWebSearchTool',
+}
+
+
+def _get_builtin_search_labels(tool: types.Tool) -> list[str]:
+  """Returns labels for the built-in search tools configured on ``tool``."""
+  labels = [
+      label
+      for field, label in _BUILTIN_SEARCH_LABELS.items()
+      if getattr(tool, field, None) is not None
+  ]
+  if tool.retrieval is not None and tool.retrieval.vertex_ai_search:
+    labels.append('VertexAiSearchTool')
+  return labels
+
+
+_MAX_REPORTED_FUNCTION_NAMES = 5
+
+
+def _is_gemini_before_3(model_string: str | None) -> bool:
+  """Returns whether ``model_string`` names a Gemini model older than 3.0."""
+  from packaging.version import InvalidVersion
+  from packaging.version import Version
+
+  from ....utils.model_name_utils import extract_model_name
+  from ....utils.model_name_utils import is_gemini_model
+
+  if not model_string or not is_gemini_model(model_string):
+    return False
+  model_name = extract_model_name(model_string)
+  version_string = model_name[len('gemini-') :].split('-', 1)[0]
+  try:
+    return Version(version_string).major < 3
+  except InvalidVersion:
+    return False
+
+
+def _check_builtin_search_with_function_calling(
+    agent: LlmAgent, llm_request: LlmRequest
+) -> None:
+  """Raises if built-in search and function tools are mixed on Gemini < 3.0.
+
+  Gemini models before 3.0 reject a request that contains both a built-in
+  search tool and function declarations with a backend ``400
+  INVALID_ARGUMENT`` that does not explain how to fix the agent. This check
+  surfaces the same incompatibility locally, with actionable guidance.
+
+  Args:
+    agent: The agent whose tools were resolved into ``llm_request``.
+    llm_request: The request after all agent tools have been processed.
+
+  Raises:
+    ValueError: If the request mixes built-in search tools with function
+      declarations and targets a Gemini model older than 3.0.
+  """
+  model = llm_request.model
+  if not _is_gemini_before_3(model):
+    return
+  config_tools = llm_request.config.tools if llm_request.config else None
+  if not config_tools:
+    return
+
+  builtin_labels: list[str] = []
+  function_names: list[str] = []
+  for tool in config_tools:
+    if not isinstance(tool, types.Tool):
+      continue
+    for label in _get_builtin_search_labels(tool):
+      if label not in builtin_labels:
+        builtin_labels.append(label)
+    function_names.extend(
+        declaration.name
+        for declaration in tool.function_declarations or []
+        if declaration.name
+    )
+  if not builtin_labels or not function_names:
+    return
+
+  if len(function_names) > _MAX_REPORTED_FUNCTION_NAMES:
+    shown = ', '.join(function_names[:_MAX_REPORTED_FUNCTION_NAMES])
+    remaining = len(function_names) - _MAX_REPORTED_FUNCTION_NAMES
+    formatted_functions = f'{shown}, ... (+{remaining} more)'
+  else:
+    formatted_functions = ', '.join(function_names)
+
+  remedies = ['use a Gemini 3+ model']
+  bypassable = [
+      label
+      for label in builtin_labels
+      if label in ('GoogleSearchTool', 'VertexAiSearchTool')
+  ]
+  if bypassable:
+    remedies.append(
+        f'set bypass_multi_tools_limit=True on {" and ".join(bypassable)}'
+    )
+  remedies.append(
+      'move the built-in search tool into a dedicated sub-agent or AgentTool'
+  )
+  if len(remedies) == 2:
+    remedies_text = f'{remedies[0]} or {remedies[1]}'
+  else:
+    remedies_text = f'{", ".join(remedies[:-1])}, or {remedies[-1]}'
+  raise ValueError(
+      f"Agent '{agent.name}' is configured with {', '.join(builtin_labels)}"
+      f' together with function tools ({formatted_functions}) on'
+      f" model '{model}'. Gemini models before 3.0 do not allow built-in"
+      ' search tools to be combined with function calling in the same'
+      f' request. To use them together, {remedies_text}.'
+  )
 
 
 def _mark_live_function_declaration_behavior(llm_request: LlmRequest) -> None:

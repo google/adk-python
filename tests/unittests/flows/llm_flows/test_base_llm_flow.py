@@ -4156,8 +4156,13 @@ async def test_modelless_agent_in_live_mode_with_sub_agents_and_search_raises():
 
 
 @pytest.mark.asyncio
-async def test_search_agent_with_task_mode_sub_agents_and_builtin_search_does_not_raise():
-  """An agent with task-mode sub_agents (not transfer targets) and built-in search does not raise."""
+async def test_search_agent_with_task_mode_sub_agents_and_builtin_search_raises_function_calling_error():
+  """Task-mode sub_agents are not transfer targets, but are function tools.
+
+  The transfer check must not fire. The request still mixes built-in search
+  with a function declaration for the task agent, which Gemini < 3.0 rejects,
+  so the function-calling check fires instead.
+  """
   task_agent = Agent(
       name='task_agent',
       model='gemini-2.0-flash',
@@ -4175,9 +4180,13 @@ async def test_search_agent_with_task_mode_sub_agents_and_builtin_search_does_no
   llm_request = LlmRequest(model='gemini-2.0-flash')
   flow = root_agent._llm_flow
 
-  # Preprocessing should succeed without raising ValueError since task_agent is not a transfer target.
-  async for _ in flow._preprocess_async(ctx, llm_request):
-    pass
+  with pytest.raises(ValueError) as exc_info:
+    async for _ in flow._preprocess_async(ctx, llm_request):
+      pass
+
+  message = str(exc_info.value)
+  assert 'sub-agent transfer targets' not in message
+  assert 'together with function tools (task_agent)' in message
 
   assert 'transfer_to_agent' not in llm_request.tools_dict
   assert 'task_agent' in llm_request.tools_dict
