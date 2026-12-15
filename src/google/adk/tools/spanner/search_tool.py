@@ -306,6 +306,14 @@ def _get_googlesql_distance_function(distance_type: str, ann: bool) -> str:
   }[distance_type]
 
 
+def _get_order_by_clause(distance_type: str) -> str:
+  # DOT_PRODUCT is a similarity, not a distance: a larger value means a nearer
+  # vector, so the nearest rows come first only in descending order.
+  if distance_type == "DOT_PRODUCT":
+    return f"ORDER BY {_DISTANCE_ALIAS} DESC"
+  return f"ORDER BY {_DISTANCE_ALIAS}"
+
+
 def _generate_sql_for_knn(
     dialect: DatabaseDialect,
     table_name: str,
@@ -343,7 +351,7 @@ def _generate_sql_for_knn(
     SELECT {columns_sql}
     FROM {table_name}
     WHERE {additional_filter}
-    ORDER BY {_DISTANCE_ALIAS}
+    {_get_order_by_clause(distance_type)}
     {optional_limit_clause}
   """
 
@@ -385,7 +393,7 @@ def _generate_sql_for_ann(
     SELECT {columns_sql}
     FROM {table_name}
     WHERE {query_filter}
-    ORDER BY {_DISTANCE_ALIAS}
+    {_get_order_by_clause(distance_type)}
     LIMIT {top_k}
   """
 
@@ -485,7 +493,8 @@ async def similarity_search(
       Dict[str, Any]: A dictionary representing the result of the search.
         On success, it contains {"status": "SUCCESS", "rows": [...]}. The last
         column of each row is the distance between the query and the column
-        embedding (i.e. the embedding_column_to_search).
+        embedding (i.e. the embedding_column_to_search). For "DOT_PRODUCT" it
+        is the dot product, so a larger value means a more similar row.
         On error, it contains {"status": "ERROR", "error_details": "..."}.
 
   Examples:
@@ -800,6 +809,8 @@ async def vector_store_similarity_search(
       Dict[str, Any]: A dictionary representing the result of the search.
         On success, it contains {"status": "SUCCESS", "rows": [...]}. The last
         column of each row is the distance between the query and the row result.
+        For "DOT_PRODUCT" it is the dot product, so a larger value means a more
+        similar row.
         On error, it contains {"status": "ERROR", "error_details": "..."}.
 
   Examples:
