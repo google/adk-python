@@ -829,6 +829,46 @@ class TestScanNodeEvents:
         "result": {"k": 1}
     }
 
+  @pytest.mark.parametrize("text", ['{"a": 1}', "plain"])
+  def test_scan_keeps_text_for_a_string_result_field(self, text):
+    """Text for a string "result" field is kept, even when it is JSON."""
+    ri = RequestInput(
+        interrupt_id="interrupt-1",
+        response_schema={
+            "type": "object",
+            "properties": {"result": {"type": "string"}},
+        },
+    )
+    event_int = create_request_input_event(ri)
+    event_int.node_info = NodeInfo(path="/wf@1/node_a@1")
+    event_int.invocation_id = "test_id"
+    event_fr = Event(
+        author="user",
+        content=types.Content(
+            parts=[
+                types.Part(
+                    function_response=types.FunctionResponse(
+                        id="interrupt-1",
+                        name="adk_request_input",
+                        response={"result": text},
+                    )
+                )
+            ]
+        ),
+        invocation_id="test_id",
+    )
+
+    results = _reconstruct_node_states(
+        [event_int, event_fr],
+        "/wf@1",
+        invocation_id="test_id",
+        group_by_direct_child=True,
+    )
+
+    assert results["node_a@1"].resolved_responses["interrupt-1"] == {
+        "result": text
+    }
+
   def test_scan_rejects_text_answer_for_object_schema_without_result_field(
       self,
   ):

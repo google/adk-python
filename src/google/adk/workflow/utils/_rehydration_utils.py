@@ -165,6 +165,15 @@ def _schema_expects_text(schema: Any) -> bool:
   return False
 
 
+def _is_object_answer(value: Any, schema: dict[str, Any]) -> bool:
+  """Whether ``value`` is a non-empty object made only of ``schema`` fields."""
+  return (
+      isinstance(value, dict)
+      and bool(value)
+      and value.keys() <= schema['properties'].keys()
+  )
+
+
 def _extract_schema_from_event(event: Event, interrupt_id: str) -> Any | None:
   """Extracts the response schema from an event if it's a RequestInput call."""
   if not event.content or not event.content.parts:
@@ -412,12 +421,14 @@ def _reconstruct_node_states(
               and isinstance(fr.response, dict)
               and not (
                   isinstance(fr.response.get(_RESULT_KEY), str)
-                  and isinstance(response_data, dict)
+                  and _is_object_answer(response_data, schema)
               )
           ):
             # The schema has its own "result" field, so {"result": value} is
             # the answer itself. A text reply wrapped as {"result": "<json>"}
-            # that parses to an object is still unwrapped.
+            # is still unwrapped when it parses to an object made only of
+            # schema fields. Any other text, including JSON such as
+            # '{"a": 1}', stays the literal value of "result".
             response_data = fr.response
           if schema:
             try:
