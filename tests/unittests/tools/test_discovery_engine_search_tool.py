@@ -738,6 +738,86 @@ class TestDiscoveryEngineSearchTool:
       discoveryengine,
       "SearchServiceClient",
   )
+  def test_discovery_engine_search_documents_structured_nested_values(
+      self, mock_search_client
+  ):
+    """Test DOCUMENTS mode with lists and objects in struct_data."""
+    mock_doc = discoveryengine.Document(
+        name="projects/p/locations/l/doc1",
+        id="doc1",
+        struct_data={
+            "title": "Jira Issue",
+            "uri": "https://jira.example.com/123",
+            "summary": "Bug fix for login",
+            "labels": ["auth", "p1"],
+            "assignee": {"name": "Ann", "teams": ["web"]},
+        },
+    )
+    mock_response = discoveryengine.SearchResponse()
+    mock_response.results = [
+        discoveryengine.SearchResponse.SearchResult(document=mock_doc)
+    ]
+    mock_search_client.return_value.search.return_value = mock_response
+
+    tool = DiscoveryEngineSearchTool(
+        data_store_id="test_data_store",
+        search_result_mode=SearchResultMode.DOCUMENTS,
+    )
+    result = tool.discovery_engine_search("test query")
+
+    assert result["status"] == "success"
+    assert result["results"][0]["title"] == "Jira Issue"
+    assert result["results"][0]["url"] == "https://jira.example.com/123"
+    assert json.loads(result["results"][0]["content"]) == {
+        "summary": "Bug fix for login",
+        "labels": ["auth", "p1"],
+        "assignee": {"name": "Ann", "teams": ["web"]},
+    }
+
+  @mock.patch.object(
+      discoveryengine,
+      "SearchServiceClient",
+  )
+  def test_discovery_engine_search_documents_extractive_answers(
+      self, mock_search_client
+  ):
+    """Test DOCUMENTS mode with text only in extractive_answers."""
+    mock_doc = discoveryengine.Document(
+        name="projects/p/locations/l/doc2",
+        id="doc2",
+        derived_struct_data={
+            "title": "Guide",
+            "link": "gs://bucket/guide.pdf",
+            "extractive_answers": [
+                {"content": "Reset the password first.", "pageNumber": "3"},
+                {"content": "Then sign in again.", "pageNumber": "4"},
+            ],
+        },
+    )
+    mock_response = discoveryengine.SearchResponse()
+    mock_response.results = [
+        discoveryengine.SearchResponse.SearchResult(document=mock_doc)
+    ]
+    mock_search_client.return_value.search.return_value = mock_response
+
+    tool = DiscoveryEngineSearchTool(
+        data_store_id="test_data_store",
+        search_result_mode=SearchResultMode.DOCUMENTS,
+    )
+    result = tool.discovery_engine_search("test query")
+
+    assert result["status"] == "success"
+    assert result["results"][0]["title"] == "Guide"
+    assert result["results"][0]["url"] == "gs://bucket/guide.pdf"
+    assert (
+        result["results"][0]["content"]
+        == "Reset the password first.\nThen sign in again."
+    )
+
+  @mock.patch.object(
+      discoveryengine,
+      "SearchServiceClient",
+  )
   def test_discovery_engine_search_documents_no_results(
       self, mock_search_client
   ):

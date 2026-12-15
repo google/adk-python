@@ -420,7 +420,11 @@ class DiscoveryEngineSearchTool(FunctionTool):
           and isinstance(extractive_answers, Sequence)
           and not isinstance(extractive_answers, (str, bytes))
       ):
-        content = '\n'.join(str(a) for a in extractive_answers)
+        answer_texts = []
+        for a in extractive_answers:
+          a_content = a.get('content') if isinstance(a, Mapping) else None
+          answer_texts.append(str(a_content) if a_content else str(a))
+        content = '\n'.join(answer_texts)
 
     return {
         'title': title,
