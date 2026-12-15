@@ -201,8 +201,11 @@ def test_legacy_feature_decorator_import_allows_look_alike_imports() -> None:
     ('content', 'filename'),
     [
         (
-            'from ..utils.feature_decorator import experimental\n',
-            'src/google/adk/optimization/gepa_root_agent_prompt_optimizer.py',
+            (
+                'from google.adk.utils.feature_decorator import'
+                ' _make_feature_decorator\n'
+            ),
+            'src/google/adk/a2a/experimental.py',
         ),
         (
             'from google.adk.a2a.experimental import a2a_experimental\n',
