@@ -328,8 +328,7 @@ class SqliteSessionService(BaseSessionService):
   ) -> Session | None:
     async with self._get_db_connection() as db:
       # Keep session metadata, events and scoped state on one read snapshot.
-      await db.execute("BEGIN")
-      try:
+      async with _read_snapshot(db):
         session_id = await self._resolve_session_id(
             db, app_name, user_id, session_id
         )
@@ -391,8 +390,6 @@ class SqliteSessionService(BaseSessionService):
             events=events,
             last_update_time=last_update_time,
         )
-      finally:
-        await db.rollback()
 
   @override
   async def list_sessions(
@@ -400,55 +397,57 @@ class SqliteSessionService(BaseSessionService):
   ) -> ListSessionsResponse:
     sessions_list = []
     async with self._get_db_connection() as db:
-      # Fetch sessions
-      if user_id is not None:
-        session_rows = await db.execute_fetchall(
-            "SELECT id, user_id, state, update_time FROM sessions WHERE"
-            " app_name=? AND user_id=? ORDER BY update_time, user_id, id",
-            (app_name, user_id),
-        )
-      else:
-        session_rows = await db.execute_fetchall(
-            "SELECT id, user_id, state, update_time FROM sessions WHERE"
-            " app_name=? ORDER BY update_time, user_id, id",
-            (app_name,),
-        )
+      # Keep sessions and scoped state on one read snapshot.
+      async with _read_snapshot(db):
+        # Fetch sessions
+        if user_id is not None:
+          session_rows = await db.execute_fetchall(
+              "SELECT id, user_id, state, update_time FROM sessions WHERE"
+              " app_name=? AND user_id=? ORDER BY update_time, user_id, id",
+              (app_name, user_id),
+          )
+        else:
+          session_rows = await db.execute_fetchall(
+              "SELECT id, user_id, state, update_time FROM sessions WHERE"
+              " app_name=? ORDER BY update_time, user_id, id",
+              (app_name,),
+          )
 
-      # Fetch app state
-      app_state = await self._get_app_state(db, app_name)
+        # Fetch app state
+        app_state = await self._get_app_state(db, app_name)
 
-      # Fetch user states
-      user_states_map: dict[str, dict[str, Any]] = {}
-      if user_id is not None:
-        user_state = await self._get_user_state(db, app_name, user_id)
-        if user_state:
-          user_states_map[user_id] = user_state
-      else:
-        async with db.execute(
-            "SELECT user_id, state FROM user_states WHERE app_name=?",
-            (app_name,),
-        ) as cursor:
-          async for row in cursor:
-            user_states_map[row["user_id"]] = _decode_state(
-                row["state"], context="user state"
-            )
+        # Fetch user states
+        user_states_map: dict[str, dict[str, Any]] = {}
+        if user_id is not None:
+          user_state = await self._get_user_state(db, app_name, user_id)
+          if user_state:
+            user_states_map[user_id] = user_state
+        else:
+          async with db.execute(
+              "SELECT user_id, state FROM user_states WHERE app_name=?",
+              (app_name,),
+          ) as cursor:
+            async for row in cursor:
+              user_states_map[row["user_id"]] = _decode_state(
+                  row["state"], context="user state"
+              )
 
-      # Build session list
-      for row in session_rows:
-        session_user_id = row["user_id"]
-        session_state = _decode_state(row["state"], context="session state")
-        user_state = user_states_map.get(session_user_id, {})
-        merged_state = _merge_state(app_state, user_state, session_state)
-        sessions_list.append(
-            Session(
-                app_name=app_name,
-                user_id=session_user_id,
-                id=row["id"],
-                state=merged_state,
-                events=[],
-                last_update_time=row["update_time"],
-            )
-        )
+        # Build session list
+        for row in session_rows:
+          session_user_id = row["user_id"]
+          session_state = _decode_state(row["state"], context="session state")
+          user_state = user_states_map.get(session_user_id, {})
+          merged_state = _merge_state(app_state, user_state, session_state)
+          sessions_list.append(
+              Session(
+                  app_name=app_name,
+                  user_id=session_user_id,
+                  id=row["id"],
+                  state=merged_state,
+                  events=[],
+                  last_update_time=row["update_time"],
+              )
+          )
     return ListSessionsResponse(sessions=sessions_list)
 
   @override
@@ -775,6 +774,16 @@ class SqliteSessionService(BaseSessionService):
       raise RuntimeError(
           f"Error accessing database {self._db_path}: {e}"
       ) from e
+
+
+@asynccontextmanager
+async def _read_snapshot(db: aiosqlite.Connection) -> AsyncIterator[None]:
+  """Runs the enclosed reads in one transaction and always releases it."""
+  await db.execute("BEGIN")
+  try:
+    yield
+  finally:
+    await db.rollback()
 
 
 def _without_temp_delta_state(event: Event) -> Event:
