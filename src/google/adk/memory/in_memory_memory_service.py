@@ -141,8 +141,9 @@ class InMemoryMemoryService(BaseMemoryService):
     with self._lock:
       deleted_ids = self._deleted_memory_ids.get(user_key, set())
       self._session_events[user_key] = self._session_events.get(user_key, {})
+      existing_events = self._session_events[user_key].get(session.id, [])
       self._session_events[user_key][session.id] = _merge_events(
-          [], session.events, deleted_ids
+          existing_events, session.events, deleted_ids
       )
 
   @override

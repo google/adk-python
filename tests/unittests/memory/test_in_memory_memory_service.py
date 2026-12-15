@@ -1349,3 +1349,34 @@ async def test_delete_memory_drops_payload_inside_invocation_without_anchor():
 
   bucket = memory_service._session_events[(MOCK_APP_NAME, MOCK_USER_ID)][None]
   assert [event.id for event in bucket] == [_BAKER.id]
+
+
+@pytest.mark.asyncio
+async def test_add_session_to_memory_preserves_newer_events_on_stale_snapshot():
+  service = InMemoryMemoryService()
+  ev1 = Event(
+      id='ev-1',
+      invocation_id='inv-1',
+      author='user',
+      content=types.Content(parts=[types.Part(text='alpha memory')]),
+  )
+  ev2 = Event(
+      id='ev-2',
+      invocation_id='inv-2',
+      author='user',
+      content=types.Content(parts=[types.Part(text='beta memory')]),
+  )
+  full_session = Session(
+      id='sess-1', app_name='app', user_id='user', events=[ev1, ev2]
+  )
+  stale_session = Session(
+      id='sess-1', app_name='app', user_id='user', events=[ev1]
+  )
+
+  await service.add_session_to_memory(full_session)
+  await service.add_session_to_memory(stale_session)
+
+  result = await service.search_memory(
+      app_name='app', user_id='user', query='beta'
+  )
+  assert len(result.memories) == 1
