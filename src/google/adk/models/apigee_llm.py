@@ -630,7 +630,7 @@ class CompletionsHTTPClient:
     default_max_delay = 60.0
     default_exp_base = 2
     default_jitter = 1
-    default_status_codes = (408, 429, 500, 502, 503, 504)
+    default_status_codes = (408, 429, 500, 502, 503, 504, 529)
 
     opts = self.retry_options
     stop = tenacity.stop_after_attempt(

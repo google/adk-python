@@ -65,6 +65,7 @@ from .utils._agent_mode import AgentMode as _AgentMode
 from .utils._debug_output import print_event
 from .utils._runner_utils import _CALLER_CLOSED_EARLY_MSG
 from .utils._runner_utils import _run_invocation_lifecycle
+from .utils._runner_utils import flush_session_for_abort_seal
 from .utils.model_name_utils import is_gemini_model
 from .utils.model_name_utils import is_gemini_model_id_check_disabled
 from .workflow._base_node import _walk_static_nodes
@@ -907,26 +908,44 @@ class Runner:
       raise
 
   async def _synthesize_abort_events_if_needed(
-      self, ic: InvocationContext, keep_open: frozenset[str] = frozenset()
+      self,
+      ic: InvocationContext,
+      keep_open: frozenset[str] = frozenset(),
+      *,
+      flush_session: bool = True,
   ) -> list[Event]:
     """Seals an aborted invocation in session history, at most once.
+
+    Any stashed plain tool response events from parallel calls that finished
+    before the abort are recorded ahead of the synthetic abort events.
 
     Args:
       ic: The aborted invocation.
       keep_open: Ids of calls to leave unanswered.
+      flush_session: Whether to flush pending session writes before inspecting
+        `ic.session.events`. Callers that already flushed pass `False` to avoid
+        flushing twice.
 
     Returns:
-      The synthetic events after plugin processing and persistence.
+      The kept and synthetic events after plugin processing and persistence.
     """
     if ic._abort_state.event_synthesized or ic.session is None:  # pylint: disable=protected-access
       return []
     ic._abort_state.event_synthesized = True  # pylint: disable=protected-access
+    if flush_session:
+      try:
+        await flush_session_for_abort_seal(ic)
+      except (asyncio.CancelledError, GeneratorExit):
+        ic._abort_state.event_synthesized = False  # pylint: disable=protected-access
+        raise
+    kept_events = ic._abort_state.drain_kept_events()  # pylint: disable=protected-access
     abort_events = build_abort_events(
         ic.session.events,
         invocation_id=ic.invocation_id,
         root_agent_name=self.agent.name,
         branch=ic.branch,
         keep_open=keep_open,
+        kept_events=kept_events,
     )
     return [
         await self._process_and_append_event(event=e, invocation_context=ic)
@@ -1662,7 +1681,11 @@ class Runner:
     async with _run_invocation_lifecycle(
         invocation_context=invocation_context,
         plugin_manager=plugin_manager,
-        synthesize_abort_events=self._synthesize_abort_events_if_needed,
+        synthesize_abort_events=lambda ctx, keep_open: (
+            self._synthesize_abort_events_if_needed(
+                ctx, keep_open, flush_session=False
+            )
+        ),
         is_live_call=is_live_call,
         post_run_compaction=post_run_compaction,
     ):

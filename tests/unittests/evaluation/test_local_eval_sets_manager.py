@@ -165,6 +165,57 @@ class TestConvertEvalSetToPydanticSchema:
     assert eval_set.eval_set_id == eval_set_id
     assert eval_set.eval_cases[0].session_input is None
 
+  @pytest.mark.parametrize(
+      ("raw_events", "expected_events"),
+      [
+          (
+              [{
+                  "author": "user",
+                  "content": {
+                      "role": "user",
+                      "parts": [{"text": "Hello context"}],
+                  },
+                  "invocation_id": "inv0",
+              }],
+              [("user", "Hello context")],
+          ),
+          ([], []),
+      ],
+      ids=["non_empty_events", "empty_events"],
+  )
+  def test_convert_eval_set_to_pydantic_schema_with_initial_session_events(
+      self, raw_events, expected_events
+  ):
+    """Legacy initial_session forwards events without pinning session_id."""
+    eval_set_id = "test_eval_set"
+    eval_set_in_json_format = [{
+        "name": "session_with_events",
+        "data": [{"query": "Test", "reference": "Test Ref"}],
+        "initial_session": {
+            "app_name": "my_app",
+            "user_id": "u1",
+            "session_id": "s1",
+            "state": {"k": "v"},
+            "events": raw_events,
+        },
+    }]
+
+    eval_set = convert_eval_set_to_pydantic_schema(
+        eval_set_id, eval_set_in_json_format
+    )
+
+    assert eval_set.eval_set_id == eval_set_id
+    session_input = eval_set.eval_cases[0].session_input
+    assert session_input is not None
+    assert session_input.app_name == "my_app"
+    assert session_input.user_id == "u1"
+    assert session_input.session_id is None
+    assert session_input.state == {"k": "v"}
+    assert session_input.events is not None
+    assert [
+        (e.content.role, e.content.parts[0].text) for e in session_input.events
+    ] == expected_events
+
   def test_convert_eval_set_to_pydantic_schema_invalid_data(self):
     # This test implicitly checks for potential validation errors during Pydantic
     # object creation

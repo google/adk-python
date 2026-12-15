@@ -33,6 +33,7 @@ from pydantic.fields import FieldInfo
 from typing_extensions import override
 
 from ..utils._function_call_names import SET_MODEL_RESPONSE_FUNCTION_CALL_NAME as _SET_MODEL_RESPONSE_FUNCTION_CALL_NAME
+from ..utils._schema_utils import dump_model as _dump_model
 from ..utils._schema_utils import get_list_inner_type
 from ..utils._schema_utils import is_basemodel_schema
 from ..utils._schema_utils import is_list_of_basemodel
@@ -305,7 +306,7 @@ class SetModelResponseTool(BaseTool):
         # For regular BaseModel, validate directly. The declaration lists
         # field names, so accept them even when the fields have aliases.
         validated_model = self._model_type.model_validate(args, by_name=True)
-        result = validated_model.model_dump(exclude_none=True)
+        result = _dump_model(validated_model)
       elif is_list_of_basemodel(self.output_schema):
         # For list[BaseModel], extract and validate the 'items' field
         items = args.get('items', [])
@@ -313,9 +314,7 @@ class SetModelResponseTool(BaseTool):
             self.output_schema
         )
         validated_items = type_adapter.validate_python(items)
-        result = [
-            item.model_dump(exclude_none=True) for item in validated_items
-        ]
+        result = [_dump_model(item) for item in validated_items]
       else:
         # For other schema types (list[str], dict, etc.),
         # return the value directly without pydantic validation

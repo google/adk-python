@@ -108,37 +108,18 @@ async def test_search_memory_with_results(mock_firestore_client):
   mock_firestore_client.collection.assert_called_with("memories")
   collection_ref = mock_firestore_client.collection.return_value
 
-  assert collection_ref.where.call_count == 6
-  calls = collection_ref.where.call_args_list
-
-  app_name_calls = 0
-  user_id_calls = 0
-  keyword_calls = 0
-
-  for call in calls:
-    kwargs = call.kwargs
-    filt = kwargs.get("filter")
-    if filt:
-      if (
-          filt.field_path == "appName"
-          and filt.op_string == "=="
-          and filt.value == app_name
-      ):
-        app_name_calls += 1
-      elif (
-          filt.field_path == "userId"
-          and filt.op_string == "=="
-          and filt.value == user_id
-      ):
-        user_id_calls += 1
-      elif filt.field_path == "keywords" and filt.op_string == "array_contains":
-
-        if filt.value in ["quick", "fox"]:
-          keyword_calls += 1
-
-  assert app_name_calls == 2
-  assert user_id_calls == 2
-  assert keyword_calls == 2
+  assert collection_ref.get.await_count == 1
+  assert collection_ref.where.call_count == 3
+  filters = [
+      (filt.field_path, filt.op_string, filt.value)
+      for call in collection_ref.where.call_args_list
+      if (filt := call.kwargs.get("filter")) is not None
+  ]
+  assert filters == [
+      ("appName", "==", app_name),
+      ("userId", "==", user_id),
+      ("keywords", "array_contains_any", ["quick", "fox"]),
+  ]
 
 
 @pytest.mark.asyncio
@@ -168,7 +149,7 @@ async def test_search_memory_deduplication(mock_firestore_client):
       "timestamp": 1234567890.0,
   }
 
-  get_mock = mock.AsyncMock(side_effect=[[doc_snapshot1], [doc_snapshot2]])
+  get_mock = mock.AsyncMock(return_value=[doc_snapshot1, doc_snapshot2])
 
   mock_firestore_client.collection.return_value.where.return_value.where.return_value.where.return_value.get = (
       get_mock
@@ -214,41 +195,132 @@ async def test_search_memory_only_stop_words(mock_firestore_client):
 
 
 @pytest.mark.asyncio
-async def test_search_memory_partial_failures(mock_firestore_client, caplog):
+async def test_search_memory_propagates_query_error(mock_firestore_client):
   service = FirestoreMemoryService(client=mock_firestore_client)
-  app_name = "test_app"
-  user_id = "test_user"
-  query = "fox quick"
+  coll_ref = mock_firestore_client.collection.return_value
+  coll_ref.get = mock.AsyncMock(side_effect=RuntimeError("Firestore failure"))
 
-  coll_ref = (
-      mock_firestore_client.collection.return_value.where.return_value.where.return_value.where.return_value
+  with pytest.raises(RuntimeError, match="Firestore failure"):
+    await service.search_memory(
+        app_name="test_app", user_id="test_user", query="fox quick"
+    )
+
+
+def _unique_keywords(count: int) -> list[str]:
+  return [
+      f"kw{chr(ord('a') + i // 26)}{chr(ord('a') + i % 26)}"
+      for i in range(count)
+  ]
+
+
+@pytest.mark.asyncio
+async def test_search_memory_deduplicates_and_preserves_keyword_order(
+    mock_firestore_client,
+):
+  service = FirestoreMemoryService(client=mock_firestore_client)
+  await service.search_memory(
+      app_name="test_app",
+      user_id="test_user",
+      query="the Fox quick fox AND Brown QUICK",
   )
 
-  doc_snapshot = mock.MagicMock()
-  doc_snapshot.to_dict.return_value = {
-      "content": {"parts": [{"text": "quick response"}]},
-      "author": "user",
-      "timestamp": 1234567890.0,
-  }
+  coll_ref = mock_firestore_client.collection.return_value
+  assert coll_ref.get.await_count == 1
+  keyword_filter = coll_ref.where.call_args_list[2].kwargs["filter"]
+  assert keyword_filter.op_string == "array_contains_any"
+  assert keyword_filter.value == ["fox", "quick", "brown"]
 
-  call_count = 0
 
-  async def mock_get():
-    nonlocal call_count
-    call_count += 1
-    if call_count == 1:
-      raise ValueError("Mock generic network failure standalone")
-    return [doc_snapshot]
+@pytest.mark.asyncio
+@pytest.mark.parametrize("keyword_count", [30, 31, 200])
+async def test_search_memory_caps_keywords_in_single_query(
+    mock_firestore_client, keyword_count
+):
+  service = FirestoreMemoryService(client=mock_firestore_client)
+  words = _unique_keywords(keyword_count)
+  # Interleave stop words and duplicates so they do not consume the 30-word cap.
+  query_tokens = []
+  for word in words:
+    query_tokens.extend(["the", word, word.upper(), "and"])
 
-  coll_ref.get = mock.AsyncMock(side_effect=mock_get)
+  await service.search_memory(
+      app_name="test_app", user_id="test_user", query=" ".join(query_tokens)
+  )
+
+  coll_ref = mock_firestore_client.collection.return_value
+  assert coll_ref.get.await_count == 1
+  assert coll_ref.where.call_count == 3
+  keyword_filter = coll_ref.where.call_args_list[2].kwargs["filter"]
+  assert keyword_filter.field_path == "keywords"
+  assert keyword_filter.op_string == "array_contains_any"
+  assert keyword_filter.value == words[:30]
+
+
+@pytest.mark.asyncio
+async def test_search_memory_no_matching_docs(mock_firestore_client):
+  service = FirestoreMemoryService(client=mock_firestore_client)
+  coll_ref = mock_firestore_client.collection.return_value
+  coll_ref.get.return_value = []
 
   response = await service.search_memory(
-      app_name=app_name, user_id=user_id, query=query
+      app_name="test_app", user_id="test_user", query="quick"
   )
 
-  assert len(response.memories) == 1
-  assert response.memories[0].author == "user"
-  assert "Memory keyword search partial failure" in caplog.text
+  assert not response.memories
+  assert coll_ref.get.await_count == 1
+
+
+@pytest.mark.asyncio
+async def test_search_memory_skips_oversized_keywords(mock_firestore_client):
+  service = FirestoreMemoryService(client=mock_firestore_client)
+  exact = "a" * 1499
+  too_long = "b" * 1500
+  huge = "c" * 5000
+  expected = [exact, *_unique_keywords(29)]
+  query = " ".join([too_long, *expected, huge, "extra"])
+
+  await service.search_memory(
+      app_name="test_app", user_id="test_user", query=query
+  )
+
+  coll_ref = mock_firestore_client.collection.return_value
+  assert coll_ref.get.await_count == 1
+  keyword_filter = coll_ref.where.call_args_list[2].kwargs["filter"]
+  assert keyword_filter.op_string == "array_contains_any"
+  assert keyword_filter.value == expected
+
+
+@pytest.mark.asyncio
+async def test_search_memory_only_oversized_keywords(mock_firestore_client):
+  service = FirestoreMemoryService(client=mock_firestore_client)
+  response = await service.search_memory(
+      app_name="test_app",
+      user_id="test_user",
+      query=f"{'a' * 1500} {'b' * 3000}",
+  )
+
+  assert not response.memories
+  mock_firestore_client.collection.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_add_session_to_memory_keeps_more_than_query_keyword_cap(
+    mock_firestore_client,
+):
+  service = FirestoreMemoryService(client=mock_firestore_client)
+  batch = _mock_batch(mock_firestore_client)
+  words = _unique_keywords(45)
+  session = Session(
+      id="s1",
+      app_name="test_app",
+      user_id="test_user",
+      events=[_text_event(" ".join(words), "e1")],
+  )
+
+  await service.add_session_to_memory(session)
+
+  stored_keywords = set(batch.set.call_args.args[1]["keywords"])
+  assert stored_keywords == set(words)
 
 
 def test_init_default_client(monkeypatch: pytest.MonkeyPatch):

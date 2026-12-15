@@ -98,12 +98,10 @@ class InMemoryArtifactService(BaseArtifactService, BaseModel):
     artifact_util.validate_path_segment(app_name, "app_name")
     artifact_util.validate_path_segment(user_id, "user_id")
     scope = f"{_encode_segment(app_name)}/{_encode_segment(user_id)}"
-    if self._file_has_user_namespace(filename):
+    if self._file_has_user_namespace(filename) or session_id is None:
+      if not self._file_has_user_namespace(filename):
+        filename = f"user:{filename}"
       return f"{scope}/user/{filename}"
-    if session_id is None:
-      # No session means the user-scoped namespace, the one the "user:"
-      # prefix selects.
-      return f"{app_name}/{user_id}/user/user:{filename}"
 
     artifact_util.validate_path_segment(session_id, "session_id")
     return f"{scope}/{_encode_segment(session_id)}/{filename}"

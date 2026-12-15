@@ -1,59 +1,49 @@
 **Please ensure you have read the [contribution guide](https://github.com/google/adk-python/blob/main/CONTRIBUTING.md) before creating a pull request.**
 
-> For larger changes (~500+ lines of non-generated source code), new public APIs, new dependencies, or new `src/google/adk/integrations/` packages, please open a brief issue to align on direction with maintainers first.
+> For larger changes (~500+ added lines of non-generated production source
+> code), new public APIs, new dependencies, new `src/google/adk/integrations/`
+> packages, or new `contributing/samples/` directories, please open a brief
+> issue to align on direction with maintainers first.
 
 ### Link to Issue or Description of Change
 
-**1. Link to an existing issue (if applicable):**
-
-- Closes: #_issue_number_
-- Related: #_issue_number_
-
-**2. Or, if no issue exists, describe the change:**
-
-_If applicable, please follow the issue templates to provide as much detail as
-possible._
+<!-- Link an existing issue if applicable (delete unused lines): -->
+- Closes: #
+- Related: #
 
 **Problem:**
-_A clear and concise description of what the problem is._
+<!-- A clear and concise description of what the problem is. -->
 
 **Solution:**
-_A clear and concise description of what you want to happen and why you choose
-this solution._
+<!-- A clear and concise description of what you changed and why. -->
 
 ### Scope & API Impact
 
-- [ ] Adds a new public API (`__all__` export, public class/method, CLI option) or changes a core base-class / persisted model signature.
+<!-- Check all that apply; leave unchecked for bug fixes, internal helpers, docs, or tests only. -->
+- [ ] Adds a new public API (`__all__` export, public class/method, CLI command/option, FastAPI endpoint) or changes a core base-class or persisted model signature.
 - [ ] Adds or changes a dependency in `pyproject.toml` / `constraints-*.txt`, or adds a new `src/google/adk/integrations/` package.
-- [ ] None of the above (bug fix, private/internal helper, docs, or tests only).
+- [ ] Adds a new standalone sample directory under `contributing/samples/`.
 
 ### Testing Plan
 
-_Please describe the tests you ran to verify your changes. Required for all PRs other than small documentation or typo fixes._
+<!-- Required for all PRs other than small documentation or typo fixes. -->
 
 **Unit Tests:**
 
-- [ ] I have added or updated unit tests covering observable behavior (not just mocks of the changed code).
+- [ ] Added or updated unit tests under `tests/unittests/` covering observable behavior (mocking only external boundaries, not the changed code itself).
 - [ ] New and existing unit tests pass locally.
 
-_Please paste the exact `pytest` command and a summary of passing results._
+<!-- Paste the exact `pytest` command and a summary of passing results: -->
 
-**Manual End-to-End (E2E) Tests:**
+**Manual End-to-End (E2E) Tests (if applicable):**
 
-_Please provide instructions on how to manually test your changes, including any
-necessary setup or configuration. Please provide logs or screenshots to help
-reviewers better understand the fix._
+<!-- Provide manual test steps, logs, or screenshots if relevant to the change. -->
 
 ### Checklist
 
-- [ ] I have read the [CONTRIBUTING.md](https://github.com/google/adk-python/blob/main/CONTRIBUTING.md) document.
-- [ ] I have performed a self-review of my own code.
-- [ ] I have commented my code, particularly in hard-to-understand areas.
-- [ ] I have added tests that prove my fix is effective or that my feature works.
-- [ ] New and existing unit tests pass locally with my changes.
-- [ ] I have manually tested my changes end-to-end.
-- [ ] Any dependent changes have been merged and published in downstream modules.
+- [ ] I have read [CONTRIBUTING.md](https://github.com/google/adk-python/blob/main/CONTRIBUTING.md) and performed a self-review of my diff.
+- [ ] Pre-commit checks pass on my changed files (`pre-commit run --files <paths>`).
 
 ### Additional context
 
-_Add any other context or screenshots about the feature request here._
+<!-- Add any other context or screenshots about this change here. -->

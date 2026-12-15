@@ -21,6 +21,7 @@ Please do not rely on the implementation details.
 from __future__ import annotations
 
 from collections.abc import Mapping
+from collections.abc import Sequence
 import copy
 from enum import Enum
 import inspect
@@ -38,7 +39,10 @@ from google.genai import types
 from pydantic import AliasChoices
 from pydantic import AliasPath
 from pydantic import BaseModel
+from pydantic import RootModel
 from pydantic import TypeAdapter
+from pydantic import ValidationInfo
+from pydantic import ValidatorFunctionWrapHandler
 from pydantic.fields import FieldInfo
 from typing_extensions import Annotated
 from typing_extensions import TypeGuard
@@ -59,6 +63,96 @@ Supports all schema types that the underlying Google GenAI API supports:
   - dict: Raw dict schemas
   - Schema: Google's Schema type
 """
+
+
+def _has_dict_and_genai_schema(annotation: object) -> bool:
+  """Returns whether annotation unions an untyped dict with types.Schema."""
+  stack = [annotation]
+  has_dict = False
+  has_schema = False
+  while stack:
+    item = stack.pop()
+    origin = get_origin(item)
+    if origin in (Union, UnionType):
+      stack.extend(get_args(item))
+    elif origin is Annotated and item == SchemaType:
+      stack.append(get_args(item)[0])
+    elif item is dict or (
+        origin is dict and get_args(item) in ((), (Any, Any))
+    ):
+      has_dict = True
+    elif item is types.Schema:
+      has_schema = True
+  return has_dict and has_schema
+
+
+def _has_only_schema_type_metadata(metadata: Sequence[object]) -> bool:
+  """Returns whether field metadata adds no constraints beyond SchemaType."""
+  if not metadata:
+    return True
+  return (
+      get_origin(SchemaType) is Annotated
+      and tuple(metadata) == get_args(SchemaType)[1:]
+  )
+
+
+def _has_inner_field_validator(cls: type[BaseModel], field_name: str) -> bool:
+  """Returns whether cls runs another field_validator inside this wrap."""
+  for decorator in cls.__pydantic_decorators__.field_validators.values():
+    if (
+        field_name not in decorator.info.fields
+        and "*" not in decorator.info.fields
+    ):
+      continue
+    if (
+        getattr(decorator.func, "__func__", decorator.func)
+        is validate_schema_field
+    ):
+      return False
+    return True
+  return False
+
+
+def validate_schema_field(
+    cls: type[BaseModel],
+    value: object,
+    handler: ValidatorFunctionWrapHandler,
+    info: ValidationInfo,
+) -> object:
+  """Workaround for genai's CaseInSensitiveEnum raising AttributeError on lists.
+
+  Runs Pydantic's normal validator first and falls back to a dict copy only
+  when a Mapping triggers AttributeError on an unconstrained SchemaType field.
+  Remove once google-genai guards CaseInSensitiveEnum._missing_ against
+  non-string values across supported releases.
+
+  Args:
+    cls: The Pydantic model class being validated.
+    value: Raw input value for the schema field.
+    handler: Pydantic's inner field validator.
+    info: Pydantic validation info identifying the field being validated.
+
+  Returns:
+    The validated schema value or a dict copy on the enum AttributeError.
+  """
+  try:
+    return handler(value)
+  except AttributeError as exc:
+    if exc.name not in ("upper", "lower") or isinstance(exc.obj, str):
+      raise
+    is_strict = bool(info.config and info.config.get("strict"))
+    if (
+        isinstance(value, Mapping)
+        and (isinstance(value, dict) or not is_strict)
+        and info.field_name is not None
+        and not _has_inner_field_validator(cls, info.field_name)
+    ):
+      field = cls.model_fields[info.field_name]
+      if _has_only_schema_type_metadata(
+          field.metadata
+      ) and _has_dict_and_genai_schema(field.annotation):
+        return dict(value)
+    raise
 
 
 def is_type_schema(schema: SchemaType) -> TypeGuard[type[object]]:
@@ -335,6 +429,120 @@ def _strip_json_code_fence(json_text: str) -> str:
   return json_text
 
 
+def dump_model(model: BaseModel) -> Any:
+  """Dumps a model, omitting ``None`` only if it is a model field's default."""
+  dumped = model.model_dump(exclude_none=True)
+  if _dropped_non_default_none(model, dumped):
+    excluded = _default_none_exclude(model, dumped)
+    full = (
+        model.model_dump(exclude=excluded) if excluded else model.model_dump()
+    )
+    _restore_none(model, dumped, full)
+  return dumped
+
+
+def _dropped_non_default_none(value: Any, dumped: Any) -> bool:
+  """Whether ``dumped`` lacks a ``None`` in ``value`` that is not a default."""
+  if isinstance(value, RootModel):
+    return _dropped_non_default_none(value.root, dumped)
+  if isinstance(value, BaseModel) and isinstance(dumped, dict):
+    values = vars(value)
+    for name, field in type(value).model_fields.items():
+      if field.exclude:
+        continue
+      item = values.get(name)
+      if item is None:
+        if field.default is not None:
+          return True
+      elif _dropped_non_default_none(
+          item, dumped.get(name, dumped.get(field.serialization_alias))
+      ):
+        return True
+    return False
+  if isinstance(value, (list, tuple)) and isinstance(dumped, (list, tuple)):
+    return any(map(_dropped_non_default_none, value, dumped))
+  if isinstance(value, dict) and isinstance(dumped, dict):
+    return any(
+        _dropped_non_default_none(item, dumped.get(key))
+        for key, item in value.items()
+    )
+  return False
+
+
+def _default_none_exclude(value: Any, dumped: Any) -> dict[Any, Any] | None:
+  """Builds a ``model_dump(exclude=...)`` map for default-``None`` fields."""
+  if isinstance(value, RootModel):
+    return _default_none_exclude(value.root, dumped)
+  if isinstance(value, BaseModel) and isinstance(dumped, dict):
+    values = vars(value)
+    excluded: dict[Any, Any] = {}
+    for name, field in type(value).model_fields.items():
+      if field.exclude:
+        continue
+      item = values.get(name)
+      if item is None:
+        if field.default is None:
+          excluded[name] = True
+      elif sub := _default_none_exclude(
+          item, dumped.get(name, dumped.get(field.serialization_alias))
+      ):
+        excluded[name] = sub
+    return excluded or None
+  if isinstance(value, (list, tuple)) and isinstance(dumped, (list, tuple)):
+    return {
+        i: sub
+        for i, (item, d_item) in enumerate(zip(value, dumped))
+        if (sub := _default_none_exclude(item, d_item))
+    } or None
+  if isinstance(value, dict) and isinstance(dumped, dict):
+    # Pydantic treats "__all__" in exclude maps as a wildcard over all entries.
+    return {
+        k: sub
+        for k, item in value.items()
+        if k != "__all__"
+        and k in dumped
+        and (sub := _default_none_exclude(item, dumped[k]))
+    } or None
+  return None
+
+
+def _restore_none(value: Any, dumped: Any, full: Any) -> None:
+  """Adds to ``dumped`` each ``None`` in ``full`` that is not a default."""
+  if isinstance(value, RootModel):
+    _restore_none(value.root, dumped, full)
+  elif (
+      isinstance(value, BaseModel)
+      and isinstance(dumped, dict)
+      and isinstance(full, dict)
+  ):
+    values = vars(value)
+    for name, field in type(value).model_fields.items():
+      key = name if name in full else field.serialization_alias
+      if key in dumped and key in full:
+        _restore_none(values.get(name), dumped[key], full[key])
+      elif (
+          key in full and field.default is not None and values.get(name) is None
+      ):
+        dumped[key] = full[key]
+    in_dump_order = {key: dumped.pop(key) for key in full if key in dumped}
+    dumped.update(in_dump_order)
+  elif (
+      isinstance(value, (list, tuple))
+      and isinstance(dumped, (list, tuple))
+      and isinstance(full, (list, tuple))
+  ):
+    for item, dumped_item, full_item in zip(value, dumped, full):
+      _restore_none(item, dumped_item, full_item)
+  elif (
+      isinstance(value, dict)
+      and isinstance(dumped, dict)
+      and isinstance(full, dict)
+  ):
+    for key, item in value.items():
+      if key in dumped and key in full:
+        _restore_none(item, dumped[key], full[key])
+
+
 def validate_schema(schema: SchemaType, json_text: str) -> Any:
   """Validate JSON text against a schema and return the result.
 
@@ -356,12 +564,12 @@ def validate_schema(schema: SchemaType, json_text: str) -> Any:
       schema = get_args(schema)[0]
     # is_basemodel_schema verified schema is now a BaseModel subclass.
     model = cast(type[BaseModel], schema)
-    return model.model_validate_json(json_text).model_dump(exclude_none=True)
+    return dump_model(model.model_validate_json(json_text))
   elif is_list_of_basemodel(schema):
     # For list[BaseModel], use TypeAdapter to validate
     type_adapter: TypeAdapter[list[BaseModel]] = TypeAdapter(schema)
     validated = type_adapter.validate_json(json_text)
-    return [item.model_dump(exclude_none=True) for item in validated]
+    return [dump_model(item) for item in validated]
   else:
     # For other schema types (list[str], dict, Schema, etc.),
     return _json_utils.safe_json_loads(json_text, context="schema value")
@@ -451,7 +659,7 @@ def validate_node_data(
 
   def _to_serializable(val: Any) -> Any:
     if isinstance(val, BaseModel):
-      return val.model_dump(exclude_none=True)
+      return dump_model(val)
     if isinstance(val, list):
       return [_to_serializable(item) for item in val]
     if isinstance(val, dict):
