@@ -54,7 +54,8 @@
           "section": "Miscellaneous Chores",
           "hidden": true
         }
-      ]
+      ],
+      "release-as": "2.17.0"
     }
   },
   "last-release-sha": "5697bbd80a05868f60754307b728345552ec5835"
