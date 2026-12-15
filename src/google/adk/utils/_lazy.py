@@ -19,6 +19,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from collections.abc import Mapping
 import importlib
+import importlib.util
 import sys
 from typing import Any
 
@@ -71,7 +72,10 @@ def accessors(
   return module_getattr, module_dir
 
 
-def exported_dir(module_globals: dict[str, Any]) -> list[str]:
+def exported_dir(
+    module_globals: dict[str, Any],
+    requires: Mapping[str, str] | None = None,
+) -> list[str]:
   """Builds a hand-written package ``__dir__``, hiding lazy exports from freezegun.
 
   ``freezegun`` calls ``getattr()`` on every name in ``dir(module)`` while
@@ -79,13 +83,25 @@ def exported_dir(module_globals: dict[str, Any]) -> list[str]:
   ``FakeDatetime``, and ``anthropic``'s pydantic models then fail to build,
   so ``freeze_time()`` raises. ``google.adk.plugins`` keeps the same guard.
 
+  ``help()`` and ``inspect.getmembers()`` also ``getattr()`` every listed
+  name and skip only ``AttributeError``, so a lazy export whose optional
+  dependency is not installed is left out: listing it would turn their
+  ``ImportError`` into a failure of the whole call. ``find_spec`` checks for
+  the dependency without importing it.
+
   Call it directly from the package's ``__dir__``: it reads the frame that
   called ``dir()``.
 
   Args:
     module_globals: The calling package's ``globals()``.
+    requires: Lazy export to the top-level module it cannot be imported
+      without, for exports that need an optional dependency.
   """
   caller = sys._getframe(2).f_globals.get('__name__', '')
   if caller == 'freezegun' or caller.startswith('freezegun.'):
     return sorted(module_globals)
-  return sorted(set(module_globals) | set(module_globals.get('__all__', ())))
+  names = set(module_globals) | set(module_globals.get('__all__', ()))
+  for name, module in (requires or {}).items():
+    if name not in module_globals and importlib.util.find_spec(module) is None:
+      names.discard(name)
+  return sorted(names)

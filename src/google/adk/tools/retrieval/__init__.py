@@ -29,6 +29,12 @@ __all__ = [
 ]
 
 
+# Lazy exports that need an optional dependency, by the module they import.
+_OPTIONAL_DEPENDENCIES: dict[str, str] = {
+    "FilesRetrieval": "llama_index",
+}
+
+
 def __getattr__(name: str) -> object:
   if name == "FilesRetrieval":
     try:
@@ -66,4 +72,4 @@ def __getattr__(name: str) -> object:
 def __dir__() -> list[str]:
   from ...utils._lazy import exported_dir
 
-  return exported_dir(globals())
+  return exported_dir(globals(), _OPTIONAL_DEPENDENCIES)

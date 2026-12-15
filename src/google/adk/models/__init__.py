@@ -129,6 +129,14 @@ _OTHER_LAZY_IMPORTS: dict[str, str] = {
 }
 
 
+# Lazy exports that need an optional dependency, by the module they import.
+_OPTIONAL_DEPENDENCIES: dict[str, str] = {
+    'AnthropicGenerateContentConfig': 'anthropic',
+    'Claude': 'anthropic',
+    'LiteLlm': 'litellm',
+}
+
+
 def __getattr__(name: str) -> Any:
   if name in _LAZY_PROVIDERS:
     module_name = _LAZY_PROVIDERS[name][1]
@@ -153,4 +161,4 @@ def __getattr__(name: str) -> Any:
 def __dir__() -> list[str]:
   from ..utils._lazy import exported_dir
 
-  return exported_dir(globals())
+  return exported_dir(globals(), _OPTIONAL_DEPENDENCIES)

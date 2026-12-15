@@ -387,6 +387,41 @@ assert not listed, listed
   assert result.returncode == 0, result.stderr
 
 
+# Optional dependencies behind the hand-written packages' lazy exports.
+_OPTIONAL_EXPORT_DEPENDENCIES = (
+    'a2a',
+    'anthropic',
+    'docker',
+    'kubernetes',
+    'litellm',
+    'llama_index',
+)
+
+
+@pytest.mark.parametrize('module_name', _HAND_WRITTEN_LAZY_PACKAGES)
+def test_hand_written_lazy_packages_introspect_without_optional_dependencies(
+    module_name,
+):
+  """help() and getmembers() skip only AttributeError, never ImportError."""
+  result = run_isolated(f"""
+import importlib
+import inspect
+import pydoc
+import sys
+
+# A None entry makes both import and importlib.util.find_spec report the
+# module as missing, as on an install without the extras.
+for dependency in {_OPTIONAL_EXPORT_DEPENDENCIES!r}:
+  sys.modules[dependency] = None
+
+package = importlib.import_module({module_name!r})
+inspect.getmembers(package)
+pydoc.render_doc(package)
+""")
+
+  assert result.returncode == 0, result.stderr
+
+
 def test_lazy_packages_resolve_subpackages_as_attributes():
   """A subpackage stays reachable on its parent, as eager imports left it."""
   result = run_isolated("""
