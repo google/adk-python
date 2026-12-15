@@ -274,12 +274,22 @@ async def _execute_prepared_function_calls(
     maybe_function_response_events = await _gather_or_cancel(tasks)
   except (Exception, NodeInterruptedError) as e:
     # A call raised and its unfinished siblings were cancelled. Calls that had
-    # already finished may have had side effects, so keep their real results
-    # for the postprocessor to yield before the error unwinds the agent.
-    if (
+    # already finished may have had side effects, so keep their real results:
+    # on a normal error yield them in-flow via the postprocessor; when an abort
+    # has already landed, stash them for abort sealing to record instead.
+    if is_aborting(invocation_context):
+      _record_completed_plain_responses_for_abort(invocation_context, tasks)
+    elif (
         kept_event := _keep_completed_responses(invocation_context, tasks)
     ) is not None:
       setattr(e, _KEPT_FUNCTION_RESPONSE_EVENT_ATTR, kept_event)
+    raise
+  except asyncio.CancelledError:
+    # Only stash completed results when the invocation itself is aborting or
+    # cancelling, never on internal cancellations (e.g. timeouts or sibling
+    # escalation).
+    if is_aborting(invocation_context):
+      _record_completed_plain_responses_for_abort(invocation_context, tasks)
     raise
 
   # Filter out None results
@@ -294,9 +304,79 @@ async def _execute_prepared_function_calls(
   if not function_response_events:
     return None
 
-  return _merge_and_trace_function_response_events(
+  merged_event = _merge_and_trace_function_response_events(
       invocation_context, function_response_events
   )
+  if invocation_context.live_request_queue is None:
+    plain_events = [
+        event for event in function_response_events if _is_plain_result(event)
+    ]
+    if plain_events:
+      plain_event = (
+          merged_event
+          if len(plain_events) == len(function_response_events)
+          else _merge_plain_responses(invocation_context, plain_events)
+      )
+      abort_state = getattr(invocation_context, '_abort_state', None)
+      if abort_state is not None:
+        if is_aborting(invocation_context):
+          abort_state.record_kept_event(plain_event)
+        elif plain_event is not merged_event:
+          abort_state.register_pending_plain_response(
+              merged_event.id, plain_event
+          )
+  return merged_event
+
+
+def is_aborting(invocation_context: InvocationContext) -> bool:
+  """True when the invocation is aborted or its root task is cancelling."""
+  # is True rather than truthiness: mocked contexts return a truthy Mock.
+  if invocation_context.is_aborted is True:  # pylint: disable=g-bool-id-comparison
+    return True
+  abort_state = getattr(invocation_context, '_abort_state', None)
+  return getattr(abort_state, 'is_aborting', False) is True
+
+
+def _merge_plain_responses(
+    invocation_context: InvocationContext,
+    plain_events: list[Event],
+) -> Event:
+  """Merges plain response events without emitting an extra merged trace span."""
+  merged_event = merge_parallel_function_response_events(plain_events)
+  _apply_latest_state_writes(
+      merged_event, plain_events, invocation_context.session.state
+  )
+  return merged_event
+
+
+def pop_plain_response_event(
+    invocation_context: InvocationContext,
+    function_response_event: Event,
+) -> Event | None:
+  """Returns the plain-only response subset for `function_response_event`."""
+  if invocation_context.live_request_queue is not None:
+    return None
+  abort_state = getattr(invocation_context, '_abort_state', None)
+  if abort_state is not None:
+    popped = abort_state.pop_pending_plain_response(function_response_event.id)
+    if isinstance(popped, Event):
+      return popped
+  if _is_plain_result(function_response_event):
+    return function_response_event
+  return None
+
+
+def _record_completed_plain_responses_for_abort(
+    invocation_context: InvocationContext,
+    tasks: list[asyncio.Task[Event | None]],
+) -> None:
+  """Stashes completed plain tool responses onto _abort_state for sealing."""
+  kept_event = _keep_completed_responses(invocation_context, tasks)
+  if kept_event is None:
+    return
+  abort_state = getattr(invocation_context, '_abort_state', None)
+  if abort_state is not None:
+    abort_state.record_kept_event(kept_event)
 
 
 def _keep_completed_responses(
@@ -307,13 +387,10 @@ def _keep_completed_responses(
 
   Only plain tool results are kept: a call that was cancelled, raised or
   returned no event gets nothing. They are merged as a complete batch would
-  be and returned for the flow postprocessor to yield before re-raising. Live
-  mode and aborted invocations are skipped.
+  be and returned for the flow postprocessor to yield or for abort sealing to
+  record. Live mode is skipped.
   """
-  if (
-      invocation_context.live_request_queue is not None
-      or invocation_context.is_aborted
-  ):
+  if invocation_context.live_request_queue is not None:
     return None
   finished = [
       t.result()

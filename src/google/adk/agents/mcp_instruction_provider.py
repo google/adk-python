@@ -23,6 +23,7 @@ from typing import Mapping
 from typing import TextIO
 
 from ..dependencies._mcp import types
+from ..tools.mcp_tool._session_key_utils import call_with_session_key as _call_with_session_key
 from ..tools.mcp_tool.mcp_session_manager import MCPSessionManager
 from .llm_agent import InstructionProvider
 from .readonly_context import ReadonlyContext
@@ -83,13 +84,17 @@ class McpInstructionProvider(InstructionProvider):  # type: ignore[misc]
     session = await self._mcp_session_manager.create_session()
     # Hold the session out of the pool's idle sweep while it is in use, so
     # another caller's sweep cannot close the transport mid-call.
-    self._mcp_session_manager._begin_session_use()  # pylint: disable=protected-access
+    # pylint: disable-next=protected-access
+    session_key = self._mcp_session_manager._begin_session_use()
     try:
       prompt_result: types.GetPromptResult = await session.get_prompt(
           self.prompt_name, arguments=arguments
       )
     finally:
-      self._mcp_session_manager._end_session_use()  # pylint: disable=protected-access
+      _call_with_session_key(
+          self._mcp_session_manager._end_session_use,  # pylint: disable=protected-access
+          session_key=session_key,
+      )
 
     if prompt_result and prompt_result.messages:
       # Concatenate content of all messages to form the instruction.

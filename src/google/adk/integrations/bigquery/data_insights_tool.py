@@ -160,6 +160,7 @@ def ask_data_insights(
       ... )
   """
   try:
+    _gda_stream_util.validate_project_id(project_id)
     bq_datasource_references = _build_bq_datasource_references(
         table_references, search_scope
     )

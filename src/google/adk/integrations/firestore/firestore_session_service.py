@@ -81,10 +81,55 @@ _NESTED_LIST_KEY = "_adk_list"
 _ESCAPED_DICT_KEY = "_adk_dict"
 
 
+# Values the Firestore client stores as they are. The timestamps it returns,
+# DatetimeWithNanoseconds, are datetime subclasses.
+_FIRESTORE_NATIVE_TYPES: tuple[type, ...] = (
+    bool,
+    int,
+    float,
+    str,
+    bytes,
+    datetime,
+    firestore.GeoPoint,
+)
+try:
+  from google.cloud.firestore_v1.vector import Vector
+except ImportError:  # Older google-cloud-firestore releases have no Vector.
+  pass
+else:
+  _FIRESTORE_NATIVE_TYPES += (Vector,)
+
+
+def _is_firestore_native(value: Any) -> bool:
+  """Reports whether the Firestore client can store `value` as it is."""
+  return (
+      value is None
+      or isinstance(value, _FIRESTORE_NATIVE_TYPES)
+      # The client recognizes a document reference by this attribute too.
+      or getattr(value, "_document_path", None) is not None
+  )
+
+
+def _encode_firestore_key(key: Any) -> str:
+  """Returns a map key as the string Firestore requires, as JSON would."""
+  if isinstance(key, str):
+    return key
+  return next(iter(_session_util.make_json_safe_state({key: None})))
+
+
 def _encode_firestore_value(value: Any, *, in_list: bool = False) -> Any:
-  """Wraps arrays nested in arrays, which Firestore rejects, in one-key maps."""
+  """Converts a state value into one the Firestore client can store.
+
+  Arrays nested in arrays, which Firestore rejects, are wrapped in one-key
+  maps. A value Firestore cannot store, such as a date, UUID, Decimal or
+  Pydantic model, would abort the whole transaction, so it is coerced to the
+  JSON-safe form that the session bucket and the other session services store.
+  """
   if isinstance(value, dict):
-    encoded = {k: _encode_firestore_value(v) for k, v in value.items()}
+    encoded = {
+        _encode_firestore_key(k): _encode_firestore_value(v)
+        for k, v in value.items()
+    }
     if (
         in_list
         and len(encoded) == 1
@@ -95,7 +140,12 @@ def _encode_firestore_value(value: Any, *, in_list: bool = False) -> Any:
   if isinstance(value, (list, tuple, set, frozenset)):
     items = [_encode_firestore_value(x, in_list=True) for x in value]
     return {_NESTED_LIST_KEY: items} if in_list else items
-  return value
+  if _is_firestore_native(value):
+    return value
+  # The JSON-safe form is built only from dicts, lists and native scalars, so
+  # encoding it again terminates, and wraps any nested arrays it holds.
+  json_safe = _session_util.make_json_safe_state({"value": value})["value"]
+  return _encode_firestore_value(json_safe, in_list=in_list)
 
 
 def _encode_firestore_map(data: dict[str, Any]) -> dict[str, Any]:
@@ -278,8 +328,9 @@ class FirestoreSessionService(BaseSessionService):  # type: ignore[misc]
     session_ref = self._get_session_doc_ref(app_name, user_id, session_id)
 
     # Extract state deltas. App and user state are written to Firestore
-    # natively, which keeps datetime and other rich types, so only the session
-    # bucket, which is json.dumps'd below, is coerced.
+    # natively, which keeps datetime and other rich types; values Firestore
+    # cannot store, and non-str nested map keys, are coerced to their JSON-safe
+    # form. The session bucket, which is json.dumps'd below, is coerced whole.
     state_deltas = _session_util.extract_state_delta(initial_state)
     app_state_delta = state_deltas["app"]
     user_state_delta = state_deltas["user"]
@@ -325,14 +376,19 @@ class FirestoreSessionService(BaseSessionService):  # type: ignore[misc]
       )
 
       # 2. Writes. Documents are written whole: a merge write deep-merges
-      # nested maps and would keep keys that the new value dropped.
+      # nested maps and would keep keys that the new value dropped. The
+      # returned state is what a later read of the written document returns.
       if app_state_delta:
         current_app.update(app_state_delta)
-        transaction.set(app_ref, _encode_firestore_map(current_app))
+        encoded_app = _encode_firestore_map(current_app)
+        transaction.set(app_ref, encoded_app)
+        current_app = _decode_firestore_map(encoded_app)
 
       if user_state_delta:
         current_user.update(user_state_delta)
-        transaction.set(user_ref, _encode_firestore_map(current_user))
+        encoded_user = _encode_firestore_map(current_user)
+        transaction.set(user_ref, encoded_user)
+        current_user = _decode_firestore_map(encoded_user)
 
       transaction.set(session_ref, session_data)
       return current_app, current_user
@@ -605,8 +661,9 @@ class FirestoreSessionService(BaseSessionService):  # type: ignore[misc]
         else {}
     )
     # App and user state are written to Firestore natively, so they keep their
-    # rich types; only the session bucket is json.dumps'd, and it is coerced
-    # once below over the whole merged dict.
+    # rich types; values Firestore cannot store, and non-str nested map keys,
+    # are coerced to their JSON-safe form. The session bucket is json.dumps'd,
+    # and it is coerced once below over the whole merged dict.
     state_deltas = _session_util.extract_state_delta(state_delta)
     app_updates = state_deltas["app"]
     user_updates = state_deltas["user"]

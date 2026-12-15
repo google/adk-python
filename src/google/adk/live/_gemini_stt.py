@@ -95,7 +95,7 @@ _STABLE_SESSION_S = 30.0
 _TRANSIENT_CLOSE_CODES = frozenset({1000, 1001, 1006, 1011, 1012, 1013, 1014})
 
 # HTTP status codes after which a new session may succeed.
-_TRANSIENT_STATUS_CODES = frozenset({408, 429, 500, 502, 503, 504})
+_TRANSIENT_STATUS_CODES = frozenset({408, 429, 500, 502, 503, 504, 529})
 
 # Pushed onto the event queue when the ingress has nothing further to report.
 _DONE = object()

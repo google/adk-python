@@ -90,3 +90,6 @@ input, model response, function call/response).""",
 
   _storage_update_marker: str | None = PrivateAttr(default=None)
   """Internal storage revision marker used for stale-session detection."""
+
+  _unstored_event_count: int = PrivateAttr(default=0)
+  """Number of events in `events` that ADK added without storing them."""

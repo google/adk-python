@@ -28,6 +28,8 @@ from google.genai import types
 from ..agents.context import Context
 from ..agents.llm.task._finish_task_tool import FINISH_TASK_TOOL_NAME as _FINISH_TASK_FC_NAME
 from ..agents.llm.task._finish_task_tool import is_finish_task_terminal_fr
+from ..events._internal_metadata import add_unstored_event
+from ..events._internal_metadata import remove_unstored_event
 from ..events._node_path_builder import NodePathBuilder
 from ..events._rewind_events import get_active_events
 from ..events.event import Event
@@ -442,9 +444,10 @@ def prepare_llm_agent_input(
   if insert_index is not None:
     # Align with the node's first event so compaction sorting preserves order.
     user_event.timestamp = ctx.session.events[insert_index].timestamp
-    ctx.session.events.insert(insert_index, user_event)
-  else:
-    ctx.session.events.append(user_event)
+  # The input is only for this node's LLM request. It is never appended
+  # through the session service, so it must not change the session's storage
+  # version either.
+  add_unstored_event(ctx.session, user_event, insert_index)
   return user_event
 
 
@@ -480,23 +483,6 @@ def process_llm_agent_output(
   event.output = output
   if not agent.output_schema:
     event.node_info.message_as_output = True
-
-
-def _remove_event(events: list[Event], event: Event) -> None:
-  """Removes the first entry equal to `event`, as `list.remove` would.
-
-  A drop-in for list.remove that compares ids before falling back to
-  pydantic's field-by-field ==, which is the expensive part; equal events
-  always share an id, so the result is identical.
-
-  Args:
-    events: The events to remove from.
-    event: The event to remove. Nothing is removed if no entry equals it.
-  """
-  for i, candidate in enumerate(events):
-    if candidate is event or (candidate.id == event.id and candidate == event):
-      del events[i]
-      return
 
 
 async def run_llm_agent_as_node(
@@ -560,7 +546,7 @@ async def run_llm_agent_as_node(
       ctx.actions.transfer_to_agent = None
     finally:
       if injected_input_event is not None:
-        _remove_event(agent_ctx.session.events, injected_input_event)
+        remove_unstored_event(agent_ctx.session, injected_input_event)
     return
 
   # Chat and Task modes share the outer task-delegation dispatch loop.

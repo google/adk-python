@@ -416,6 +416,14 @@ class NodeRunner:
       # A dynamic child interrupted via ctx.run_node().
       # Tool calls have their own Context, so copy their interrupt IDs too.
       ctx._interrupt_ids.update(exc.interrupt_ids)
+      return
+    # A use_as_output child's output stands in when the node set none.
+    if (
+        ctx.output is None
+        and ctx._delegated_output is not None
+        and not ctx._interrupt_ids
+    ):
+      ctx.output = self._node._validate_output_data(ctx._delegated_output)
 
   async def _run_node_loop(self, ctx: Context, node_input: Any) -> None:
     """Iterate node.run(), track events in context, and enqueue them."""
