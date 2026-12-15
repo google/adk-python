@@ -466,3 +466,11 @@ def test_rouge_evaluator_ignores_thought_parts():
   evaluation_result = rouge_evaluator.evaluate_invocations([actual], [expected])
 
   assert evaluation_result.overall_score == pytest.approx(1.0)
+
+
+def test_unicode_tokenizer_ignores_variation_selectors_and_orphan_marks():
+  from google.adk.evaluation.final_response_match_v1 import _calculate_rouge_1_scores
+
+  # Cross mark vs check mark with U+FE0F emoji presentation selector must not match.
+  score = _calculate_rouge_1_scores("✖️", "✔️")
+  assert score.fmeasure == 0.0
