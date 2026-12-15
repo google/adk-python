@@ -902,3 +902,17 @@ async def test_add_session_to_memory_keeps_turns_outside_a_truncated_session(
   await service.add_session_to_memory(session)
 
   batch.delete.assert_not_called()
+
+
+def test_extract_keywords_supports_non_latin_and_utf8_byte_limit():
+  service = FirestoreMemoryService.__new__(FirestoreMemoryService)
+  service.stop_words = set()
+  assert service._extract_keywords("Café 東京 नमस्ते привет") == {
+      "café",
+      "東京",
+      "नमस्ते",
+      "привет",
+  }
+  # 500 3-byte UTF-8 chars = 1500 bytes (> 1499 byte Firestore index limit)
+  too_long_utf8 = "漢" * 500
+  assert service._extract_query_keywords(f"{too_long_utf8} 東京") == ["東京"]
