@@ -17,6 +17,8 @@ from __future__ import annotations
 import copy
 from typing import Any
 from typing import cast
+from urllib.parse import urljoin
+from urllib.parse import urlparse
 
 from fastapi.openapi.models import Operation
 from pydantic import BaseModel
@@ -42,6 +44,34 @@ _VALID_SCHEMA_TYPES: frozenset[str] = frozenset({
 })
 
 _SCHEMA_CONTAINER_KEYS: frozenset[str] = frozenset({"schema", "schemas"})
+
+
+def _first_server_url(servers: object) -> str | None:
+  """Returns the URL of the first server, or None if it declares none."""
+  if not isinstance(servers, list) or not servers:
+    return None
+  if not isinstance(servers[0], dict):
+    return None
+  url: object = servers[0].get("url")
+  if not isinstance(url, str) or not url:
+    return None
+  return url
+
+
+def _resolve_server_url(servers: object, enclosing_url: str) -> str:
+  """Returns the first server URL, resolved against the enclosing URL."""
+  url = _first_server_url(servers)
+  if url is None:
+    return enclosing_url
+  try:
+    resolved_url = urljoin(enclosing_url, url)
+    enclosing_scheme = urlparse(enclosing_url).scheme
+    resolved_scheme = urlparse(resolved_url).scheme
+  except ValueError:
+    return enclosing_url
+  if enclosing_scheme == "https" and resolved_scheme != "https":
+    return enclosing_url
+  return resolved_url
 
 
 class OperationEndpoint(BaseModel):
@@ -176,9 +206,7 @@ class OpenApiSpecParser:
     operations = []
 
     # Taking first server url, or default to empty string if not present
-    base_url = ""
-    if openapi_spec.get("servers"):
-      base_url = openapi_spec["servers"][0].get("url", "")
+    root_base_url = _first_server_url(openapi_spec.get("servers")) or ""
 
     # Get global security scheme (if any).
     global_scheme_name = _required_scheme_name(openapi_spec.get("security"))
@@ -188,6 +216,11 @@ class OpenApiSpecParser:
     for path, path_item in openapi_spec.get("paths", {}).items():
       if path_item is None:
         continue
+
+      # Path-level servers override the root servers for this path.
+      path_base_url = _resolve_server_url(
+          path_item.get("servers"), root_base_url
+      )
 
       for method in (
           "get",
@@ -224,6 +257,11 @@ class OpenApiSpecParser:
         if "operationId" not in operation_dict:
           temp_id = _to_snake_case(f"{path}_{method}")
           operation_dict["operationId"] = temp_id
+
+        # Operation-level servers override the path and root servers.
+        base_url = _resolve_server_url(
+            operation_dict.get("servers"), path_base_url
+        )
 
         url = OperationEndpoint(base_url=base_url, path=path, method=method)
         operation = Operation.model_validate(operation_dict)
