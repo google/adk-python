@@ -29,8 +29,10 @@ from ..models.llm_response import LlmResponse
 from ..tools.base_tool import BaseTool
 
 if TYPE_CHECKING:
+  from ..agents.context import Context
   from ..agents.invocation_context import InvocationContext
   from ..tools.tool_context import ToolContext
+  from ..workflow._base_node import BaseNode
 
 
 # Type alias: The value may or may not be awaitable, and value is optional.
@@ -193,6 +195,20 @@ class BasePlugin(ABC):
     or releasing resources.
     """
     pass
+
+  async def before_node_callback(self, *, node: BaseNode, ctx: Context) -> None:
+    """Runs in the node's task before each attempt, including retries.
+
+    Use this hook to set task-local configuration for the node. It receives
+    the node being executed and its per-attempt context.
+    """
+
+  async def after_node_callback(self, *, node: BaseNode, ctx: Context) -> None:
+    """Runs in the same task when the attempt ends, including cancellation.
+
+    Use this hook to clean up task-local configuration. Errors are logged
+    so cleanup cannot replace the node's result or original exception.
+    """
 
   async def before_agent_callback(
       self, *, agent: BaseAgent, callback_context: CallbackContext

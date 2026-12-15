@@ -20,6 +20,8 @@ workflow behavior through Runner(node=...) instead of agent.run_async().
 
 import asyncio
 from collections import Counter
+from contextvars import ContextVar
+from contextvars import Token
 import gc
 from typing import Any
 from typing import AsyncGenerator
@@ -40,8 +42,11 @@ from google.adk.sessions.in_memory_session_service import InMemorySessionService
 from google.adk.sessions.session import Session
 from google.adk.sessions.state import StateSchemaError
 from google.adk.tools.long_running_tool import LongRunningFunctionTool
+from google.adk.workflow import node
+from google.adk.workflow import RetryConfig
 from google.adk.workflow._base_node import BaseNode
 from google.adk.workflow._base_node import START
+from google.adk.workflow._errors import NodeTimeoutError
 from google.adk.workflow._graph import Edge
 from google.adk.workflow._graph import Graph
 from google.adk.workflow._join_node import JoinNode
@@ -1098,6 +1103,113 @@ async def test_fan_out_fan_in():
 
   # Both A and B receive S's output, C receives from both
   assert Counter(c.received_inputs) == Counter(['S', 'S'])
+
+
+@pytest.mark.asyncio
+async def test_node_hooks_scope_parallel_function_nodes_and_retries() -> None:
+  """Two uses of the same function get isolated, per-attempt configuration."""
+  target = ContextVar('target', default='unset')
+  tokens: dict[int, Token[str]] = {}
+  calls: list[tuple[str, str, int]] = []
+  ready = asyncio.Event()
+
+  class RoutingPlugin(BasePlugin):
+
+    async def before_node_callback(
+        self, *, node: BaseNode, ctx: Context
+    ) -> None:
+      if node.name in ('alert', 'info'):
+        tokens[id(ctx)] = target.set(node.name)
+        calls.append(('before', node.name, ctx.attempt_count))
+        if len(tokens) == 2:
+          ready.set()
+
+    async def after_node_callback(
+        self, *, node: BaseNode, ctx: Context
+    ) -> None:
+      if node.name in ('alert', 'info'):
+        target.reset(tokens.pop(id(ctx)))
+        calls.append(('after', node.name, ctx.attempt_count))
+
+  async def notify(ctx: Context) -> str:
+    await ready.wait()
+    name = target.get()
+    calls.append(('body', name, ctx.attempt_count))
+    if name == 'alert' and ctx.attempt_count == 1:
+      raise ValueError('retry')
+    return name
+
+  retry = RetryConfig(max_attempts=2, initial_delay=0, jitter=0)
+  alert = node(name='alert', timeout=5, retry_config=retry)(notify)
+  info = node(name='info', timeout=5)(notify)
+  end = _InputCapturingNode(name='end')
+  wf = Workflow(
+      name='wf',
+      edges=[(START, alert), (START, info), (alert, end), (info, end)],
+  )
+  ss = InMemorySessionService()
+  runner = Runner(
+      app=App(
+          name='test', root_agent=wf, plugins=[RoutingPlugin(name='route')]
+      ),
+      session_service=ss,
+  )
+  session = await ss.create_session(app_name='test', user_id='u')
+  async for _ in runner.run_async(
+      user_id='u',
+      session_id=session.id,
+      new_message=types.Content(role='user', parts=[types.Part(text='start')]),
+  ):
+    pass
+
+  assert Counter(end.received_inputs) == Counter(['alert', 'info'])
+  for name, attempts in [('alert', 2), ('info', 1)]:
+    assert [call for call in calls if call[1] == name] == [
+        (phase, name, attempt)
+        for attempt in range(1, attempts + 1)
+        for phase in ('before', 'body', 'after')
+    ]
+  assert not tokens
+  assert target.get() == 'unset'
+
+
+@pytest.mark.asyncio
+async def test_after_node_runs_on_timeout_without_masking_it() -> None:
+  phases: list[str] = []
+
+  class CleanupPlugin(BasePlugin):
+
+    async def after_node_callback(
+        self, *, node: BaseNode, ctx: Context
+    ) -> None:
+      if node.name == 'slow':
+        phases.append('cleanup')
+        raise RuntimeError('cleanup failed')
+
+  @node(timeout=0.1)
+  async def slow(ctx: Context) -> None:
+    phases.append('body')
+    await asyncio.Event().wait()
+
+  wf = Workflow(name='wf', edges=[(START, slow)])
+  ss = InMemorySessionService()
+  runner = Runner(
+      app=App(
+          name='test', root_agent=wf, plugins=[CleanupPlugin(name='cleanup')]
+      ),
+      session_service=ss,
+  )
+  session = await ss.create_session(app_name='test', user_id='u')
+  with pytest.raises(NodeTimeoutError):
+    async for _ in runner.run_async(
+        user_id='u',
+        session_id=session.id,
+        new_message=types.Content(
+            role='user', parts=[types.Part(text='start')]
+        ),
+    ):
+      pass
+  assert phases == ['body', 'cleanup']
 
 
 # 29. test_run_async_parallel_nodes_interleaved_events
