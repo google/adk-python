@@ -3,6 +3,23 @@
 ## [2.17.0](https://github.com/google/adk-python/compare/v2.16.1...v2.17.0) (2026-12-15)
 
 
+### Highlights
+
+This release expands Model Context Protocol integration, adds dynamic context updating for live sessions, improves classifier efficiency, and speeds up multi-agent workflows.
+
+* **MCP**: Serve full ADK applications directly as Model Context Protocol servers. ([2255add](https://github.com/google/adk-python/commit/2255add20b7625e53e80cff4e4f9806ce2e37c30))
+* **Classifiers**: Evaluate multiple classification questions within a single classifier node call. ([2b46f66](https://github.com/google/adk-python/commit/2b46f6625aefdc51e57531f1770572ea1f8e9c5b))
+* **Live Sessions**: Automatically update system instructions and toolsets during live runs as application state changes. ([11def2b](https://github.com/google/adk-python/commit/11def2b3aa905ca97fb96d6a95f2c9324ee95a4f))
+* **Artifacts**: Easily generate authenticated and signed access URLs for stored artifacts. ([444893e](https://github.com/google/adk-python/commit/444893ebc738dd652704060fb66a058c336b5611))
+* **Performance**: Speed up later turns of multi-agent sessions by up to 16%. ([2d7f265](https://github.com/google/adk-python/commit/2d7f2651459cb34d82e454fe151144ff7e96defb))
+
+#### Breaking changes
+
+* **auth**: Update custom `LlmAgent` OAuth2 handlers to echo or forward `oauth2.state` alongside tokens or auth codes when fulfilling credential requests.
+
+<details>
+<summary>All changes</summary>
+
 ### ⚠ BREAKING CHANGES
 
 * **auth:** `LlmAgent` callers returning a direct `access_token` for an ADK-generated OAuth2 request must echo `oauth2.state` from `adk_request_credential`, while callers returning a bare `auth_code` without `auth_response_uri` must forward `oauth2.state` from the OAuth redirect callback alongside the code, matching `Workflow` nodes.
@@ -84,7 +101,7 @@
 * map OCI finish reasons to LlmResponse.finish_reason ([cb046c5](https://github.com/google/adk-python/commit/cb046c5f74ceb63fe269b44ea2755572214a9295))
 * mark Optional tool parameters without a default as required ([e280c0f](https://github.com/google/adk-python/commit/e280c0fc3b38c4935fbf5490e8baec7b7ba1decd))
 * **mcp:** emit object inputSchema for parameterless tools in adk_to_mcp_tool_type ([f8ae18e](https://github.com/google/adk-python/commit/f8ae18ed048a2e4166ff2c58c29620f94daaca36))
-* **mcp:** Pool one MCP session per event loop in MCPSessionManager ([8f100db](https://github.com/google/adk-python/commit/8f100db88e2fb51821ec7542fc34364c8242dc9b))
+* **mcp:** pool one MCP session per event loop in MCPSessionManager ([8f100db](https://github.com/google/adk-python/commit/8f100db88e2fb51821ec7542fc34364c8242dc9b))
 * **mcp:** propagate caller cancellation during SessionContext.close ([60cef52](https://github.com/google/adk-python/commit/60cef52f992ca507f4ce3dbbae6e591627c1c0e0))
 * **mcp:** skip mTLS transport for non-HTTPS URLs ([62dc17e](https://github.com/google/adk-python/commit/62dc17e1d5c68179d5cc0a9a259c743899f585cd))
 * **mcp:** use asyncio.wait in SessionContext.close for clean cancellation ([85690f8](https://github.com/google/adk-python/commit/85690f8b052989204fce7b1791a8b1c8e5342b4e))
@@ -96,7 +113,7 @@
 * normalize OpenAPI request body media types before encoding ([44eda10](https://github.com/google/adk-python/commit/44eda109c267e6b44e4189c0e29d7a7f79479da7))
 * omit reasoning_content in LiteLlm assistant messages for Groq ([3e70802](https://github.com/google/adk-python/commit/3e708023f5999d1f0798869511a9b2c1233fb497))
 * **openai:** drop unsupported stop_sequences in the Responses adapter ([4aed406](https://github.com/google/adk-python/commit/4aed406bbbf4838ad08e667bcc9598dc5aa118d6))
-* **openai:** Send the OpenAI Responses system prompt as the first developer message ([9438237](https://github.com/google/adk-python/commit/9438237f787435fec33b11de74883776c4019a30))
+* **openai:** send the OpenAI Responses system prompt as the first developer message ([9438237](https://github.com/google/adk-python/commit/9438237f787435fec33b11de74883776c4019a30))
 * **optimization:** fix shared agents, planner merge, and duplicate names ([116767a](https://github.com/google/adk-python/commit/116767aefce18299777fb69bf308524e7c35ae01))
 * parse rubric verdict by its first token ([a007a1f](https://github.com/google/adk-python/commit/a007a1ff595050ca921ee1da51041635b59322e8)), closes [#7962](https://github.com/google/adk-python/issues/7962)
 * pass a use_as_output child's output to the caller's successors ([f313997](https://github.com/google/adk-python/commit/f313997416092f4a30054e979f049a80f3694e35))
@@ -137,7 +154,7 @@
 * **tools:** reload mTLS cert and service account token on 401 ([ff1c121](https://github.com/google/adk-python/commit/ff1c1210f1f05dca0b15ccca6ad35f639dc826d6))
 * **tools:** reload rotated mTLS client certs in GoogleApiToolset ([fbe79d8](https://github.com/google/adk-python/commit/fbe79d83c091fa573d58644022edb94c963ce6dd))
 * treat session_id=None as the user namespace in artifact services ([8834257](https://github.com/google/adk-python/commit/8834257be8d2098036e8e7acecfbd1b380e04e4d))
-* update GkeCodeExecutor sandbox mode for k8s-agent-sandbox &gt;= 0.5 ([da232f8](https://github.com/google/adk-python/commit/da232f88be93d5f3351562daac5fbbaffe1febfc)), closes [#7716](https://github.com/google/adk-python/issues/7716)
+* update GkeCodeExecutor sandbox mode for k8s-agent-sandbox >= 0.5 ([da232f8](https://github.com/google/adk-python/commit/da232f88be93d5f3351562daac5fbbaffe1febfc)), closes [#7716](https://github.com/google/adk-python/issues/7716)
 * use final text when a finish_task response has no matching call ([c1326e0](https://github.com/google/adk-python/commit/c1326e0f1a76bf79a45793c5f090613b4ac198b3))
 * validate a graph passed to Workflow directly ([2fbd38d](https://github.com/google/adk-python/commit/2fbd38dfb5bba53e8433bfbbe8724c317a086842)), closes [#8090](https://github.com/google/adk-python/issues/8090)
 * validate resource names and locations used in request URLs ([7c28c38](https://github.com/google/adk-python/commit/7c28c38a31e93ff4d145a6b3e41bd07674de5d6c))
@@ -162,6 +179,8 @@
 * **classifiers:** show full Workflow routing example in GeminiDecisionsClassifier guide ([e54d6a9](https://github.com/google/adk-python/commit/e54d6a9d90195aa2d1fd251f4a65b1787e2c821d))
 * fix OAuth exchange timing in tool auth guide ([8be84c4](https://github.com/google/adk-python/commit/8be84c4d0287af9fee5e8bdaa15187cc2906ef91))
 * **skills:** state one meaning for a leading underscore ([18f4431](https://github.com/google/adk-python/commit/18f4431306060f569e5e034ed0f5714fddc4836a))
+
+</details>
 
 ## [2.16.1](https://github.com/google/adk-python/compare/v2.16.0...v2.16.1) (2026-12-09)
 
