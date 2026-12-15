@@ -18,11 +18,13 @@ from collections.abc import Sequence
 import importlib.util
 import logging
 import os
+import re
 import sys
 import textwrap
 from types import ModuleType
 from typing import Any
 from typing import cast
+import unicodedata
 
 import click
 from google.genai import types as genai_types
@@ -735,21 +737,93 @@ _FIELD_VALUE_COLUMN = 30
 _FIELD_VALUE_WIDTH = 80
 
 
+# Runs of whitespace and of everything else. `textwrap` breaks only at ASCII
+# whitespace, so an ideographic space (U+3000) stays inside a word.
+_WRAP_CHUNK = re.compile(r"[\t\n\x0b\x0c\r ]+|[^\t\n\x0b\x0c\r ]+")
+
+
+def _char_width(char: str) -> int:
+  """Returns the terminal columns one character takes.
+
+  East Asian wide and fullwidth characters (Hangul, CJK ideographs, kana) take
+  two columns and combining marks take none.
+  """
+  if unicodedata.combining(char):
+    return 0
+  return 2 if unicodedata.east_asian_width(char) in ("W", "F") else 1
+
+
+def _display_width(text: str) -> int:
+  """Returns the terminal columns `text` takes."""
+  return sum(_char_width(char) for char in text)
+
+
+def _wrap_to_width(line: str, width: int) -> list[str]:
+  """Wraps `line` like `textwrap.wrap`, but measures in terminal columns.
+
+  `textwrap` counts characters, so a line of Korean, Chinese or Japanese text
+  wrapped at 80 characters is up to 160 columns wide. A line in which every
+  character takes one column is wrapped by `textwrap` itself, unchanged.
+  """
+  if all(_char_width(char) == 1 for char in line):
+    return textwrap.wrap(line, width)
+  lines = []
+  current = ""
+  for chunk in _WRAP_CHUNK.findall(line.expandtabs()):
+    if chunk.isascii() and chunk.isspace():
+      # Like `textwrap`, keep whitespace inside a line and at the start of the
+      # value, and drop it where a line breaks.
+      if current or not lines:
+        current += " " * len(chunk)
+      continue
+    if current.strip(" ") and (
+        _display_width(current) + _display_width(chunk) > width
+    ):
+      lines.append(current.rstrip(" "))
+      current = ""
+    # A word wider than what is left of the line, e.g. Chinese or Japanese text,
+    # which has no spaces, is broken where the line is full.
+    while _display_width(current) + _display_width(chunk) > width:
+      head = ""
+      space_left = width - _display_width(current)
+      for char in chunk:
+        if _display_width(head) + _char_width(char) > space_left:
+          break
+        head += char
+      if not head and current:
+        # Only indentation is left on this line and the next character does
+        # not fit after it: drop the indentation.
+        current = ""
+        continue
+      # A character wider than the whole line still goes on a line of its own.
+      head = head or chunk[0]
+      lines.append(current + head)
+      chunk = chunk[len(head) :]
+      current = ""
+    current += chunk
+  if current.strip(" "):
+    lines.append(current.rstrip(" "))
+  return lines
+
+
 def _echo_field(label: str, value: str) -> None:
   """Prints one `label: value` line, indenting continuation lines under it.
 
   Each line already in the value (e.g. one tool-call argument per line) is
-  wrapped on its own, so an existing layout survives.
+  wrapped on its own, so an existing layout survives. Widths are measured in
+  terminal columns, so wide characters (e.g. Korean) do not overflow the
+  value column.
   """
   lines = [
       wrapped
       for line in value.splitlines() or ["(none)"]
-      for wrapped in textwrap.wrap(line, _FIELD_VALUE_WIDTH) or [""]
+      for wrapped in _wrap_to_width(line, _FIELD_VALUE_WIDTH) or [""]
   ]
-  prefix = f"  {label}: ".ljust(_FIELD_VALUE_COLUMN)
+  prefix = f"  {label}: "
+  prefix += " " * (_FIELD_VALUE_COLUMN - _display_width(prefix))
   click.echo(f"{prefix}{lines[0]}")
   for line in lines[1:]:
-    click.echo(f"{' ' * len(prefix)}{line}")
+    click.echo(f"{' ' * _display_width(prefix)}{line}")
 
 
 def get_eval_sets_manager(

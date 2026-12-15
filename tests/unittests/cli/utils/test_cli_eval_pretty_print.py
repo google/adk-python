@@ -14,6 +14,8 @@
 
 from __future__ import annotations
 
+import unicodedata
+
 from google.adk.cli.cli_eval import _format_eval_set_criterion_summary
 from google.adk.cli.cli_eval import _format_metric_cell
 from google.adk.cli.cli_eval import _format_tool_call
@@ -405,6 +407,68 @@ def test_invocation_details_wrap_long_values(capsys):
       i for i, line in enumerate(lines) if line.startswith("  prompt:")
   )
   assert lines[prompt_index + 1].startswith(" " * 30 + "word")
+
+
+def _columns(text: str) -> int:
+  """Returns the terminal columns `text` takes: wide characters take two."""
+  return sum(
+      2 if unicodedata.east_asian_width(char) in ("W", "F") else 1
+      for char in text
+  )
+
+
+def _printed_prompt(capsys, text: str) -> list[str]:
+  """Returns the lines printed for an invocation whose prompt is `text`."""
+  invocation = Invocation(
+      user_content=genai_types.Content(parts=[genai_types.Part(text=text)]),
+  )
+  eval_result = EvalCaseResult(
+      eval_set_id="eval-set",
+      eval_id="eval-id",
+      final_eval_status=EvalStatus.PASSED,
+      overall_eval_metric_results=[],
+      eval_metric_result_per_invocation=[
+          EvalMetricResultPerInvocation(
+              actual_invocation=invocation, eval_metric_results=[]
+          )
+      ],
+      session_id="session-id",
+  )
+
+  pretty_print_eval_result(eval_result)
+
+  lines = capsys.readouterr().out.splitlines()
+  start = next(
+      i for i, line in enumerate(lines) if line.startswith("  prompt:")
+  )
+  end = next(
+      i
+      for i, line in enumerate(lines[start + 1 :], start + 1)
+      if not line.startswith(" " * 30)
+  )
+  return lines[start:end]
+
+
+def test_invocation_details_wrap_wide_characters_by_columns(capsys):
+  """Korean text wraps within the value width, measured in columns."""
+  text = "에이전트가 날씨 도구를 호출하고 결과를 한국어로 요약합니다 " * 6
+
+  lines = _printed_prompt(capsys, text)
+
+  assert len(lines) > 1
+  assert all(_columns(line) <= 30 + 80 for line in lines)
+  assert all(line.startswith(" " * 30) for line in lines[1:])
+  assert " ".join(line[30:] for line in lines) == text.strip()
+
+
+def test_invocation_details_break_text_without_spaces_by_columns(capsys):
+  """Chinese text, which has no spaces, is broken where a line is full."""
+  text = "中文没有空格" * 30
+
+  lines = _printed_prompt(capsys, text)
+
+  assert [_columns(line) for line in lines] == [110, 110, 110, 110, 70]
+  assert "".join(line[30:] for line in lines) == text
 
 
 def _run_result(
