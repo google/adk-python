@@ -1166,6 +1166,20 @@ class TestExchangeAuthToken:
     assert result == auth_config_with_auth_code.exchanged_auth_credential
 
   @pytest.mark.asyncio
+  async def test_missing_exchanged_credential_raises(
+      self, oauth2_auth_scheme, oauth2_credentials
+  ):
+    handler = AuthHandler(
+        AuthConfig(
+            auth_scheme=oauth2_auth_scheme,
+            raw_auth_credential=oauth2_credentials,
+        )
+    )
+
+    with pytest.raises(ValueError, match="exchanged_auth_credential"):
+      await handler.exchange_auth_token()
+
+  @pytest.mark.asyncio
   async def test_openid_missing_token_endpoint(
       self, openid_auth_scheme, oauth2_credentials_with_auth_code
   ):

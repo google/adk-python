@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import logging
 from typing import TYPE_CHECKING
+from typing import TypeGuard
 
 from fastapi.openapi.models import OAuthFlows
 from fastapi.openapi.models import SecurityBase
@@ -144,9 +145,12 @@ class AuthHandler:
   async def exchange_auth_token(
       self,
   ) -> AuthCredential:
+    credential = self.auth_config.exchanged_auth_credential
+    if credential is None:
+      raise ValueError("exchanged_auth_credential is empty.")
     exchanger = OAuth2CredentialExchanger()
     exchange_result = await exchanger.exchange(
-        self.auth_config.exchanged_auth_credential, self.auth_config.auth_scheme
+        credential, self.auth_config.auth_scheme
     )
     return exchange_result.credential
 
@@ -177,7 +181,7 @@ class AuthHandler:
       credential: AuthCredential | None,
       *,
       allow_public: bool = False,
-  ) -> bool:
+  ) -> TypeGuard[AuthCredential]:
     """Returns whether credential still needs, and can do, a token exchange."""
     if not isinstance(
         self.auth_config.auth_scheme, SecurityBase
@@ -237,9 +241,9 @@ class AuthHandler:
     if stored is None:
       return None
 
-    key, credential = stored
+    key, stored_credential = stored
     credential = _with_configured_client(
-        credential=credential,
+        credential=stored_credential,
         raw_credential=self.auth_config.raw_auth_credential,
     )
     if not self._is_exchangeable(credential, allow_public=True):
@@ -259,9 +263,9 @@ class AuthHandler:
     if stored is None:
       return None
 
-    key, credential = stored
+    key, stored_credential = stored
     credential = _with_configured_client(
-        credential=credential,
+        credential=stored_credential,
         raw_credential=self.auth_config.raw_auth_credential,
     )
     if not self._is_exchangeable(credential, allow_public=True):

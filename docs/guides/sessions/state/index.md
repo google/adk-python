@@ -197,9 +197,14 @@ verbatim so the model provider can cache it, and no substitution happens there.
 
 *   **Backends differ.** `InMemorySessionService`, `DatabaseSessionService`,
     and the SQLite service split prefixed keys into separate app and user
-    stores. `VertexAiSessionService` forwards the delta to the Agent Engine
-    API without splitting it, and its `get_user_state` raises
-    `NotImplementedError`, so do not assume cross-session sharing there.
+    stores scoped to `app_name`. `VertexAiSessionService` strips `temp:` keys
+    and forwards the remaining state to the Vertex AI Agent Engine API, which
+    splits `app:` and `user:` keys server-side and merges them back on session
+    reads. Those server-side stores are scoped to the reasoning engine for
+    `app:` keys and to the reasoning engine and `user_id` for `user:` keys, not
+    to `app_name` when `agent_engine_id` is set. Calling `get_user_state`
+    raises `NotImplementedError`, because the API returns user state only as
+    part of a session.
 *   **A declared `state_schema` validates top-level unprefixed assignments only.**
     Assigning an undeclared unprefixed key or a value of the wrong type via
     `state[k] = v` or `state.update(...)` raises `StateSchemaError`, a

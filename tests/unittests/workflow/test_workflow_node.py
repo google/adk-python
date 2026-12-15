@@ -18,6 +18,9 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import AsyncGenerator
+from collections.abc import Callable
+import copy
+import pickle
 from typing import Any
 from unittest import mock
 
@@ -28,6 +31,7 @@ from google.adk.agents.llm_agent import LlmAgent
 from google.adk.apps import App
 from google.adk.events._interrupts import extract_event_interrupt_ids
 from google.adk.events.event import Event
+from google.adk.events.request_input import RequestInput
 from google.adk.runners import Runner
 from google.adk.sessions.in_memory_session_service import InMemorySessionService
 from google.adk.sessions.session import Session
@@ -41,8 +45,10 @@ from google.adk.workflow._parallel_worker import _ParallelWorker as ParallelWork
 from google.adk.workflow._retry_config import RetryConfig
 from google.adk.workflow._tool_node import _ToolNode as ToolNode
 from google.adk.workflow._workflow import Workflow
+from google.adk.workflow.utils import _workflow_hitl_utils
 from google.genai import types
 from pydantic import BaseModel
+from pydantic import Field
 import pytest
 
 from .. import testing_utils
@@ -462,6 +468,71 @@ def test_parallel_worker_invalid_max_parallel_workers_less_than_one():
       match="max_parallel_workers must be greater than or equal to 1",
   ):
     ParallelWorker(node=dummy_func, max_parallel_workers=0)
+
+
+class _OptionalYieldNode(Node):
+  seen: list[str] = Field(default_factory=list)
+
+  async def run_node_impl(self, *, ctx: Any, node_input: Any) -> Any:
+    self.seen.append(str(node_input))
+    if node_input == "ask":
+      yield RequestInput(interrupt_id="ask", message="Approve?")
+    elif node_input != "skip":
+      yield f"ok:{node_input}"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "clone_fn",
+    [
+        lambda w: w.model_copy(update={"name": "copied"}),
+        copy.deepcopy,
+        lambda w: pickle.loads(pickle.dumps(w)),
+    ],
+)
+async def test_parallel_node_copy_and_roundtrip_preserve_unset_item_flags(
+    clone_fn: Callable[[_OptionalYieldNode], _OptionalYieldNode],
+) -> None:
+  """Cloned parallel Node instances preserve unset item rerun_on_resume."""
+  flags = {"rerun_on_resume"}
+  worker = _OptionalYieldNode(name="s", parallel_worker=True)
+  assert not flags & set(worker.model_dump(exclude_unset=True))
+  assert not flags & set(
+      worker.model_copy(update={"name": "copied"}).model_dump(
+          exclude_unset=True
+      )
+  )
+
+  copied = clone_fn(worker)
+
+  assert copied.rerun_on_resume is True
+  assert copied.wait_for_output is False
+  p = node(lambda: ["skip", "ask"], name="p")
+  wf = Workflow(name="ask_copy_wf", edges=[(START, p, copied)])
+  runner = testing_utils.InMemoryRunner(app=App(name="ask_app", root_agent=wf))
+  ev1 = await runner.run_async("start")
+  resp = _workflow_hitl_utils.create_request_input_response("ask", {"ok": True})
+  msg = testing_utils.UserContent(resp)
+  ev2 = await runner.run_async(msg, invocation_id=ev1[0].invocation_id)
+  assert copied.seen.count("ask") == 1
+  assert (copied.name, [None, {"ok": True}]) in _output_by_node(ev2)
+
+
+@pytest.mark.asyncio
+async def test_node_subclass_model_copy_unwraps_parallel_worker() -> None:
+  """Node.model_copy(update={'parallel_worker': False}) restores item flags."""
+  flags = {"rerun_on_resume"}
+  worker = _OptionalYieldNode(name="s", parallel_worker=True)
+
+  unwrapped = worker.model_copy(update={"parallel_worker": False})
+  skip = node(lambda: "skip", name="send_skip")
+  cap = node(lambda node_input: f"got:{node_input}", name="cap")
+  wf = Workflow(name="u_wf", edges=[(START, skip, unwrapped, cap)])
+  ev, _, _ = await _run_workflow(wf)
+
+  assert not unwrapped.rerun_on_resume
+  assert not flags & set(unwrapped.model_dump(exclude_unset=True))
+  assert ("cap", "got:None") in _output_by_node(ev)
 
 
 def test_node_require_confirmation_configuration():
@@ -1074,6 +1145,110 @@ async def test_node_require_confirmation_runs_before_auth_gate(confirmed: bool):
   )
   assert calls == ["secret_key_123"]
   assert any(e.output == "authed_done" for e in events3)
+
+
+@pytest.mark.asyncio
+async def test_node_wrapping_existing_function_node_enforces_auth_config():
+  """Wrapping an existing FunctionNode with auth_config enforces auth and rejects rerun_on_resume=False."""
+  from fastapi.openapi.models import APIKey
+  from fastapi.openapi.models import APIKeyIn
+  from google.adk.agents.context import Context
+  from google.adk.auth.auth_credential import AuthCredential
+  from google.adk.auth.auth_credential import AuthCredentialTypes
+  from google.adk.auth.auth_tool import AuthConfig
+  from google.adk.utils._function_call_names import REQUEST_EUC_FUNCTION_CALL_NAME
+  from google.adk.workflow._errors import WorkflowConfigurationError
+
+  from . import workflow_testing_utils
+
+  auth_config = AuthConfig(
+      auth_scheme=APIKey(**{"in": APIKeyIn.header, "name": "X-Api-Key"}),
+      raw_auth_credential=AuthCredential(
+          auth_type=AuthCredentialTypes.API_KEY,
+          api_key="placeholder",
+      ),
+      credential_key="wrapped_api_key",
+  )
+
+  seen_keys: list[str] = []
+
+  @node
+  def secret_action(ctx: Context) -> str:
+    cred = ctx.get_auth_response(auth_config)
+    seen_keys.append(cred.api_key)
+    return "wrapped_authed_done"
+
+  wrapped = node(secret_action, auth_config=auth_config, rerun_on_resume=True)
+  assert isinstance(wrapped, FunctionNode)
+  assert wrapped.auth_config is auth_config
+  assert secret_action.auth_config is None
+
+  with pytest.raises(
+      WorkflowConfigurationError,
+      match="auth_config requires rerun_on_resume=True",
+  ):
+    node(wrapped, rerun_on_resume=False)
+
+  wf = Workflow(name="wrapped_auth_wf", edges=[(START, wrapped)])
+  runner = testing_utils.InMemoryRunner(
+      app=App(name="test_wrapped_auth_wf", root_agent=wf)
+  )
+
+  events1 = await runner.run_async("start")
+  auth_events = workflow_testing_utils.get_auth_request_events(events1)
+  assert len(auth_events) == 1
+  assert not seen_keys
+  [auth_id] = extract_event_interrupt_ids(auth_events[0])
+
+  auth_response = AuthConfig(
+      auth_scheme=auth_config.auth_scheme,
+      raw_auth_credential=auth_config.raw_auth_credential,
+      exchanged_auth_credential=AuthCredential(
+          auth_type=AuthCredentialTypes.API_KEY,
+          api_key="test_api_key_value",
+      ),
+      credential_key="wrapped_api_key",
+  )
+  events2 = await runner.run_async(
+      new_message=testing_utils.UserContent(
+          types.Part(
+              function_response=types.FunctionResponse(
+                  id=auth_id,
+                  name=REQUEST_EUC_FUNCTION_CALL_NAME,
+                  response=auth_response.model_dump(mode="json", by_alias=True),
+              )
+          )
+      ),
+      invocation_id=auth_events[0].invocation_id,
+  )
+  assert seen_keys == ["test_api_key_value"]
+  assert any(e.output == "wrapped_authed_done" for e in events2)
+
+
+def test_node_rejects_disabling_rerun_on_resume_for_tool_node():
+  """node() rejects rerun_on_resume=False on a _ToolNode or BaseTool."""
+  from google.adk.tools.function_tool import FunctionTool
+  from google.adk.workflow._errors import WorkflowConfigurationError
+
+  def sample_tool(x: int) -> int:
+    return x
+
+  func_tool = FunctionTool(func=sample_tool)
+  tool_node = node(func_tool)
+  assert isinstance(tool_node, ToolNode)
+  assert tool_node.rerun_on_resume is True
+
+  with pytest.raises(
+      WorkflowConfigurationError,
+      match="Tool nodes require rerun_on_resume=True",
+  ):
+    node(tool_node, rerun_on_resume=False)
+
+  with pytest.raises(
+      WorkflowConfigurationError,
+      match="Tool nodes require rerun_on_resume=True",
+  ):
+    node(func_tool, rerun_on_resume=False)
 
 
 def test_node_iter_static_children_parallel_worker():

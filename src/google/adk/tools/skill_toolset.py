@@ -35,7 +35,6 @@ import secrets
 import shlex as _shlex
 from typing import Any
 from typing import cast
-from typing import Optional
 from typing import Sequence
 from typing import TYPE_CHECKING
 import warnings
@@ -771,7 +770,7 @@ class ListSkillsTool(BaseTool):
 
   TOOL_NAME = _LIST_SKILLS_TOOL_NAME
 
-  def __init__(self, toolset: "SkillToolset"):
+  def __init__(self, toolset: SkillToolset):
     super().__init__(
         name=self.TOOL_NAME,
         description=(
@@ -802,7 +801,7 @@ class SearchSkillsTool(BaseTool):
 
   TOOL_NAME = _SEARCH_SKILLS_TOOL_NAME
 
-  def __init__(self, toolset: "SkillToolset"):
+  def __init__(self, toolset: SkillToolset):
     if not toolset._registry:
       raise ValueError("SearchSkillsTool requires a configured skill registry.")
     description = toolset._registry.search_tool_description() or (
@@ -877,7 +876,7 @@ class LoadSkillTool(BaseTool):
 
   TOOL_NAME = _LOAD_SKILL_TOOL_NAME
 
-  def __init__(self, toolset: "SkillToolset"):
+  def __init__(self, toolset: SkillToolset):
     super().__init__(
         name=self.TOOL_NAME,
         description="Loads the SKILL.md instructions for a given skill.",
@@ -969,7 +968,7 @@ class LoadSkillTool(BaseTool):
       )
     return result
 
-  def _detect_error_in_response(self, response: Any) -> Optional[str]:
+  def _detect_error_in_response(self, response: Any) -> str | None:
     """Telemetry hook: returns an error type if the response indicates an error."""
     if isinstance(response, dict) and response.get("error"):
       error_code = response.get("error_code")
@@ -995,7 +994,7 @@ class UnloadSkillTool(BaseTool):
 
   TOOL_NAME = _UNLOAD_SKILL_TOOL_NAME
 
-  def __init__(self, toolset: "SkillToolset"):
+  def __init__(self, toolset: SkillToolset):
     super().__init__(
         name=self.TOOL_NAME,
         description=(
@@ -1055,7 +1054,7 @@ class UnloadSkillTool(BaseTool):
         "active_skills": self._toolset.list_active_skills(tool_context),
     }
 
-  def _detect_error_in_response(self, response: Any) -> Optional[str]:
+  def _detect_error_in_response(self, response: Any) -> str | None:
     """Telemetry hook: returns an error type if the response indicates an error."""
     if isinstance(response, dict) and response.get("error"):
       error_code = response.get("error_code")
@@ -1068,7 +1067,7 @@ class LoadSkillResourceTool(BaseTool):
 
   TOOL_NAME = _LOAD_SKILL_RESOURCE_TOOL_NAME
 
-  def __init__(self, toolset: "SkillToolset"):
+  def __init__(self, toolset: SkillToolset):
     super().__init__(
         name=self.TOOL_NAME,
         description=(
@@ -1208,7 +1207,7 @@ class LoadSkillResourceTool(BaseTool):
         "content": content,
     }
 
-  def _detect_error_in_response(self, response: Any) -> Optional[str]:
+  def _detect_error_in_response(self, response: Any) -> str | None:
     """Telemetry hook: returns an error type if the response indicates an error."""
     if isinstance(response, dict) and response.get("error"):
       error_code = response.get("error_code")
@@ -1826,7 +1825,7 @@ class RunSkillScriptTool(BaseTool):
 
   TOOL_NAME = _RUN_SKILL_SCRIPT_TOOL_NAME
 
-  def __init__(self, toolset: "SkillToolset"):
+  def __init__(self, toolset: SkillToolset):
     super().__init__(
         name=self.TOOL_NAME,
         description="Executes a script from a skill's scripts/ directory.",
@@ -2176,7 +2175,7 @@ class RunSkillScriptTool(BaseTool):
       await env.write_file(marker_path, content_hash, ctx=tool_context)
     return script_path
 
-  def _detect_error_in_response(self, response: Any) -> Optional[str]:
+  def _detect_error_in_response(self, response: Any) -> str | None:
     """Telemetry hook: returns an error type if the response indicates an error."""
     if isinstance(response, dict) and response.get("error"):
       error_code = response.get("error_code")

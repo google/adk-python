@@ -28,6 +28,7 @@ from pydantic import field_validator
 
 from ..utils._schema_utils import SchemaType
 from ..utils._schema_utils import validate_node_data
+from ..utils._schema_utils import validate_schema_field as _validate_schema_field
 from ..utils._sync_runner import _use_sync_callable_context
 from ._errors import WorkflowConfigurationError
 from ._retry_config import RetryConfig
@@ -144,13 +145,19 @@ class BaseNode(BaseModel, abc.ABC):
   """Schema to validate and coerce node output data.
 
   Validated with ``TypeAdapter``; a validated ``BaseModel`` is dumped to a
-  dict with ``None`` fields dropped. A raw ``dict`` JSON schema or a genai
-  ``Schema`` is accepted but never enforced.
+  dict, leaving out a ``None`` only where it is a model field's default (one
+  inside a dataclass or TypedDict value is still left out). A raw ``dict``
+  JSON schema or a genai ``Schema`` is accepted but never enforced.
 
   ``None`` means no output validation (the default). ``FunctionNode`` fills
   this in after construction from the wrapped function's return hint, so on
   that subclass ``None`` also means inference found nothing usable.
   """
+
+  # Keep direct binding; _has_inner_field_validator matches func by identity.
+  _validate_schema_fields = field_validator(
+      'input_schema', 'output_schema', mode='wrap'
+  )(classmethod(_validate_schema_field))
 
   state_schema: type[BaseModel] | None = None
   """Optional Pydantic model declaring the expected state keys and types.

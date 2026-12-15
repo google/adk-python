@@ -781,8 +781,8 @@ async def test_restart_stops_tools_before_the_restarted_session_connects():
         if event.get_function_calls():
           # Restart only once the tool is running, so it is in flight.
           await started.wait()
-          yield _flow_utils._ReconnectSentinel(
-              mode=_flow_utils._ReconnectMode.RESTART
+          yield _flow_utils.ReconnectSentinel(
+              mode=_flow_utils.ReconnectMode.RESTART
           )
           return
 

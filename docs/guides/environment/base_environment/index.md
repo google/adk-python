@@ -89,7 +89,9 @@ An environment moves through four steps, always in this order.
     phase.
 4.  **`close()`.** Releases whatever `initialize` acquired. For
     `LocalEnvironment` this deletes an auto-created temporary directory and
-    leaves a directory you supplied alone.
+    leaves a directory you supplied alone. An environment that keeps a
+    resource per session or user must not destroy it here; see
+    [Release a session's or user's resource](#release-a-sessions-or-users-resource).
 
 `initialize` and `close` have no-op default implementations on the base class,
 `read_file_stream` defaults to yielding the `read_file` result as one chunk, and
@@ -184,9 +186,9 @@ environment.
 ## Advanced applications
 
 The first section below is for backing the interface with something other than a
-subprocess, the second is for an environment that keeps a resource per session
-or user, and the third is for the case where two toolsets have to agree on one
-working directory.
+subprocess, the second and third are for an environment that keeps a resource
+per session or user and for releasing that resource, and the fourth is for the
+case where two toolsets have to agree on one working directory.
 
 ### Write your own environment
 
@@ -342,6 +344,69 @@ is not an `EnvironmentScope` value.
 The scope does not change `working_dir`, which takes no context: such an
 environment uses the same path inside each of its resources.
 
+### Release a session's or user's resource
+
+`close()` takes no context, and a runner calls it when it shuts down, while
+other instances of the agent may still be serving the same sessions. So with a
+`USER` or `SESSION` scope, `close()` must not destroy a resource that a later
+run can reconnect to through state. `release(ctx)` destroys one. Which
+resource it destroys depends on the scope:
+
+*   With `SESSION`, the resource of the session of `ctx`.
+*   With `USER`, the resource that all sessions of the user of `ctx` share.
+    The user's other sessions lose it too.
+*   With `SHARED`, nothing. `close()` releases that resource.
+
+`release` takes a context because the environment keeps the resource's ID in
+session state. It also clears the ID from `ctx.state`, so the next tool call
+creates a new resource. The base class implements `release` as a no-op, and
+calling it again is harmless, so an application can call it on any
+environment.
+
+ADK does not call it for you. With the `SESSION` scope, release a session's
+resource when you delete the session, before the session and the ID in its
+state are gone. That code runs outside an agent run and has no context, so it
+makes one from the session:
+
+```python
+from google.adk.agents import Context
+from google.adk.agents import InvocationContext
+
+session = await session_service.get_session(
+    app_name=app_name, user_id=user_id, session_id=session_id
+)
+if session is not None:
+  if environment.scope is EnvironmentScope.SESSION:
+    ctx = Context(
+        InvocationContext(
+            invocation_id="release",
+            session=session,
+            session_service=session_service,
+        )
+    )
+    await environment.release(ctx)
+  await session_service.delete_session(
+      app_name=app_name, user_id=user_id, session_id=session_id
+  )
+```
+
+State changes on a context made this way are not saved, so the ID stays in the
+stored state. That does not matter for a session you delete. If you keep the
+session, its next tool call finds that the resource is gone and creates a new
+one.
+
+The scope check matters with the `USER` scope: the user's other sessions still
+use the resource, so deleting one session must not release it. To delete a
+user, release and delete each of the user's sessions without that check. With
+the `USER` scope, the first call destroys the user's resource and the later
+calls do nothing.
+
+To let a user start over in an empty workspace during a conversation, call
+`await environment.release(tool_context)` from a tool of your own. There the
+cleared ID is saved with the tool call. Be careful about giving such a tool to
+the model: it deletes all files of the session, or with the `USER` scope, of
+all sessions of the user.
+
 ### Share one environment across a conversation
 
 Construct the environment once and pass the same instance everywhere it is
@@ -356,7 +421,8 @@ directory is deleted out from under the other. The surviving toolset's next tool
 call initializes the environment again, and a `LocalEnvironment` that created
 its own directory starts over in a new, empty one, so the files written earlier
 are gone. Either give each toolset an environment of its own, or close both at
-the same time.
+the same time. This does not apply to an environment with a `USER` or `SESSION`
+scope, which does not destroy its resources in `close()`.
 
 An environment's lifetime is therefore the lifetime of the object you built, and
 it has nothing to do with a session. An environment held in a module-level

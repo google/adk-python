@@ -61,8 +61,8 @@ class DynamicJSON(TypeDecorator[dict[str, Any]]):  # type: ignore[misc]
       # Not JSONB: it reorders keys, rewrites floats such as -0.0 and 1e23,
       # and rejects NUL, so values would not round-trip as on other dialects.
       return dialect.type_descriptor(postgresql.JSON())
-    if dialect.name == "mysql":
-      # Use LONGTEXT for MySQL to address the data too long issue
+    if dialect.name in ("mysql", "mariadb"):
+      # Use LONGTEXT for MySQL and MariaDB to address the data too long issue
       return dialect.type_descriptor(mysql.LONGTEXT())
     return dialect.type_descriptor(Text())  # Default to Text for other dialects
 
@@ -105,7 +105,7 @@ class PreciseTimestamp(TypeDecorator[datetime.datetime]):  # type: ignore[misc]
   cache_ok = True
 
   def load_dialect_impl(self, dialect: Dialect) -> TypeEngine[Any]:
-    if dialect.name == "mysql":
+    if dialect.name in ("mysql", "mariadb"):
       return dialect.type_descriptor(mysql.DATETIME(fsp=6))
     if dialect.name == "mssql":
       # SQL Server's legacy DATETIME has ~3.33ms precision, which destroys

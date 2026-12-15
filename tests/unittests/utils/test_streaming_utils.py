@@ -1849,6 +1849,123 @@ class TestStreamingFunctionCallArgs:
     assert fc.id == "fc_empty_finish"
     assert fc.args == {"msg": "hello"}
 
+  @pytest.mark.asyncio
+  async def test_streaming_empty_and_non_empty_container_markers(self):
+    """Empty [] / {} markers fill missing containers and keep filled ones."""
+    with temporary_feature_override(
+        FeatureName.PROGRESSIVE_SSE_STREAMING, True
+    ):
+      aggregator = streaming_utils.StreamingResponseAggregator()
+      chunks = [
+          types.GenerateContentResponse(
+              candidates=[
+                  types.Candidate(
+                      content=types.Content(
+                          parts=[
+                              types.Part(
+                                  function_call=types.FunctionCall(
+                                      name="record_order",
+                                      id="fc_containers",
+                                      partial_args=[
+                                          types.PartialArg(
+                                              json_path="$.items[]"
+                                          ),
+                                          types.PartialArg(
+                                              json_path="$.meta{}"
+                                          ),
+                                          types.PartialArg(
+                                              json_path="$.filled_list[0]",
+                                              number_value=1.0,
+                                          ),
+                                          types.PartialArg(
+                                              json_path="$.filled_list[1]",
+                                              number_value=2.0,
+                                          ),
+                                          types.PartialArg(
+                                              json_path="$.filled_dict.flag",
+                                              bool_value=True,
+                                          ),
+                                          types.PartialArg(
+                                              json_path="$.line_items[0].sku",
+                                              string_value="A1",
+                                          ),
+                                          types.PartialArg(
+                                              json_path="$.line_items[0].tags[]"
+                                          ),
+                                          types.PartialArg(
+                                              json_path=(
+                                                  "$.line_items[0].metadata{}"
+                                              )
+                                          ),
+                                          types.PartialArg(
+                                              json_path="$.matrix[1][0]",
+                                              number_value=9.0,
+                                          ),
+                                          types.PartialArg(
+                                              json_path="$.matrix[0][]"
+                                          ),
+                                          types.PartialArg(
+                                              json_path="$.null_field",
+                                              null_value="NULL_VALUE",
+                                          ),
+                                      ],
+                                      will_continue=True,
+                                  )
+                              )
+                          ]
+                      )
+                  )
+              ]
+          ),
+          types.GenerateContentResponse(
+              candidates=[
+                  types.Candidate(
+                      content=types.Content(
+                          parts=[
+                              types.Part(
+                                  function_call=types.FunctionCall(
+                                      partial_args=[
+                                          types.PartialArg(
+                                              json_path="$.filled_list[]"
+                                          ),
+                                          types.PartialArg(
+                                              json_path="$.filled_dict{}"
+                                          ),
+                                          types.PartialArg(
+                                              json_path="$.null_field{}"
+                                          ),
+                                          types.PartialArg(json_path="$[]"),
+                                          types.PartialArg(json_path="${}"),
+                                      ],
+                                      will_continue=False,
+                                  )
+                              )
+                          ]
+                      ),
+                      finish_reason=types.FinishReason.STOP,
+                  )
+              ]
+          ),
+      ]
+      for chunk in chunks:
+        async for _ in aggregator.process_response(chunk):
+          pass
+      closed = aggregator.close()
+
+    assert closed is not None
+    assert closed.content is not None
+    fc = closed.content.parts[0].function_call
+    assert fc is not None
+    assert fc.args == {
+        "items": [],
+        "meta": {},
+        "filled_list": [1.0, 2.0],
+        "filled_dict": {"flag": True},
+        "line_items": [{"sku": "A1", "tags": [], "metadata": {}}],
+        "matrix": [[], [9.0]],
+        "null_field": None,
+    }
+
 
 class TestJsonPathHelpers:
 
@@ -2437,10 +2554,10 @@ class TestJsonPathTracker:
 
   @pytest.mark.asyncio
   async def test_empty_containers_dropped_in_streaming_aggregator(self):
-    """Verifies that empty containers are dropped during streaming aggregation.
+    """Unmarked empty-container entries from _JsonPathTracker are omitted.
 
-    Because PartialArg only supports scalar values, empty containers ({}, [])
-    cannot be represented with a value field and are omitted by the aggregator.
+    _JsonPathTracker emits bare json_path entries without [] or {} suffixes,
+    which have no value field and are ignored by the aggregator.
     """
     with temporary_feature_override(
         FeatureName.PROGRESSIVE_SSE_STREAMING, True

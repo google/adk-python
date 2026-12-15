@@ -19,8 +19,6 @@ from __future__ import annotations
 import contextlib
 from typing import Any
 from typing import AsyncGenerator
-from typing import Optional
-from typing import Union
 
 from pydantic import PrivateAttr
 from typing_extensions import override
@@ -70,9 +68,9 @@ class CascadeLive(BaseLlm):
 
   # Holds the LLM once it exists: the instance passed to `__init__`, or
   # the one `_resolve_llm` builds from a name.
-  _llm: Optional[BaseLlm] = PrivateAttr(default=None)
+  _llm: BaseLlm | None = PrivateAttr(default=None)
 
-  def __init__(self, model: Union[str, BaseLlm], **data: Any) -> None:
+  def __init__(self, model: str | BaseLlm, **data: Any) -> None:
     """Initializes CascadeLive with a text model name or instance, STT, and TTS."""
     if not model:
       raise ValueError('CascadeLive requires an LLM `model`.')

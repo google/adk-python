@@ -212,7 +212,12 @@ class RubricBasedMultiTurnTrajectoryEvaluator(RubricBasedEvaluator):
             for p in event.content.parts:
               if p.function_call:
                 args = (
-                    json.dumps(dict(p.function_call.args))
+                    json.dumps(
+                        p.function_call.model_dump(
+                            mode="json", include={"args"}, exclude_none=True
+                        )["args"],
+                        ensure_ascii=False,
+                    )
                     if p.function_call.args
                     else "{}"
                 )
@@ -222,7 +227,12 @@ class RubricBasedMultiTurnTrajectoryEvaluator(RubricBasedEvaluator):
                 )
               if p.function_response:
                 resp = (
-                    json.dumps(dict(p.function_response.response))
+                    json.dumps(
+                        p.function_response.model_dump(
+                            mode="json", include={"response"}, exclude_none=True
+                        )["response"],
+                        ensure_ascii=False,
+                    )
                     if p.function_response.response
                     else "{}"
                 )
@@ -375,7 +385,7 @@ class RubricBasedMultiTurnTrajectoryEvaluator(RubricBasedEvaluator):
       if r.type:
         rubrics_dict["type"] = r.type
       rubrics_list.append(rubrics_dict)
-    formatted_rubrics = json.dumps(rubrics_list, indent=2)
+    formatted_rubrics = json.dumps(rubrics_list, indent=2, ensure_ascii=False)
 
     prompt = self._auto_rater_prompt_template.format(
         user_agent_dialogue=self._formatted_dialogue,
