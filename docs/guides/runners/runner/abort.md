@@ -183,6 +183,11 @@ resumable. If a newer turn updates the session in storage before abort
 cleanup finishes (`StaleSessionError`), the runner skips appending the late
 abort seal event so the newer turn's history is preserved.
 
+When the session service overrides `flush_session()`, the runner flushes the
+session before checking open interrupts or synthesizing abort events so
+in-flight writes commit to session history first. Services that only override
+`flush()` are not flushed during abort cleanup.
+
 ## Limitations
 
 The cancellation mechanism has the following boundaries:

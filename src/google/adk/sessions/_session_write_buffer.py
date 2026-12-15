@@ -769,6 +769,29 @@ class SessionWriteBuffer:
     await before_report()
     self._report_failure(key, waited_failure)
 
+  async def flush_for_session(
+      self,
+      session: Session,
+      before_report: Callable[[], Awaitable[None]],
+  ) -> None:
+    """Waits for `session` writes, ignoring other handles' stale errors."""
+    key = SessionKey(session.app_name, session.user_id, session.id)
+    writer = self._writers.get(key)
+    waited = writer.last_write if writer else None
+    waited_failure = None
+    if waited is not None:
+      await self._await([waited])
+      waited_failure = waited.failure
+    await before_report()
+    if not isinstance(self._failures.get(key), StaleSessionError):
+      self._report_failure(
+          key,
+          None
+          if isinstance(waited_failure, StaleSessionError)
+          else waited_failure,
+      )
+    self._check_live_session(session)
+
   async def flush_all(
       self, before_report: Callable[[], Awaitable[None]]
   ) -> None:

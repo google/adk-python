@@ -50,6 +50,7 @@ from google.adk.auth.auth_credential import AuthCredential
 from google.adk.auth.auth_credential import AuthCredentialTypes
 from google.adk.auth.auth_tool import AuthConfig
 from google.adk.cli.utils.agent_loader import AgentLoader
+from google.adk.errors import SessionPersistenceError
 from google.adk.errors import StaleSessionError
 from google.adk.errors.session_not_found_error import SessionNotFoundError
 from google.adk.events._internal_metadata import INTERNAL_METADATA_PREFIX
@@ -6829,6 +6830,307 @@ async def test_run_async_task_cancel_leaves_call_to_paused_sub_agent_unsealed():
   assert calls == ["helper", "approve"]
   assert not _abort_events(sess.events)
   assert not [e for e in sess.events if e.get_function_responses()]
+
+
+class _DeferredCommitSessionService(InMemorySessionService):
+  """Session service that defers matching writes until `flush_session` runs."""
+
+  def __init__(
+      self,
+      *,
+      defer_predicate,
+      block_on_defer: bool = True,
+      flush_error: Exception | None = None,
+  ):
+    super().__init__()
+    self._defer_predicate = defer_predicate
+    self._block_on_defer = block_on_defer
+    self._flush_error = flush_error
+    self._pending: list[tuple[Session, Event]] = []
+    self.write_started = asyncio.Event()
+    self.flush_session_calls: list[tuple[str, str, str]] = []
+
+  async def append_event(self, session: Session, event: Event) -> Event:
+    if self._defer_predicate(event):
+      self._pending.append((session, event))
+      self.write_started.set()
+      if self._block_on_defer:
+        await asyncio.Event().wait()
+      return event
+    return await super().append_event(session=session, event=event)
+
+  async def flush_session(
+      self, *, app_name: str, user_id: str, session_id: str
+  ) -> None:
+    self.flush_session_calls.append((app_name, user_id, session_id))
+    if self._flush_error is not None:
+      raise self._flush_error
+    pending = list(self._pending)
+    self._pending.clear()
+    for session, event in pending:
+      await super().append_event(session=session, event=event)
+
+
+class _FlushOnlySessionService(InMemorySessionService):
+  """Session service overriding only `flush`, not `flush_session`."""
+
+  def __init__(self):
+    super().__init__()
+    self.flush_calls = 0
+
+  async def flush(self) -> None:
+    self.flush_calls += 1
+
+
+async def _cancel_on_deferred_write(
+    runner: Runner, service: _DeferredCommitSessionService
+) -> None:
+  """Starts a turn and cancels the task while the deferred write is pending."""
+
+  async def _consume():
+    async with aclosing(
+        runner.run_async(
+            user_id=TEST_USER_ID,
+            session_id="s",
+            new_message=types.Content(
+                role="user", parts=[types.Part(text="Go")]
+            ),
+        )
+    ) as agen:
+      async for _ in agen:
+        pass
+
+  task = asyncio.create_task(_consume())
+  await service.write_started.wait()
+  task.cancel()
+  with pytest.raises(asyncio.CancelledError):
+    await task
+
+
+def _stale_persistence_error() -> SessionPersistenceError:
+  err = SessionPersistenceError("Buffered write failed.")
+  err.__cause__ = StaleSessionError("Session updated by newer turn")
+  return err
+
+
+def _non_stale_persistence_error() -> SessionPersistenceError:
+  err = SessionPersistenceError("Buffered write failed.")
+  err.__cause__ = RuntimeError("Backend outage")
+  return err
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "make_agent", [_legacy_tool_agent, _llm_tool_agent], ids=["legacy", "llm"]
+)
+async def test_run_async_cancel_flushes_pending_function_call_before_sealing(
+    make_agent,
+):
+  """Task cancel flushes a pending FunctionCall so abort sealing closes it."""
+  service = _DeferredCommitSessionService(defer_predicate=_has_fc)
+  runner = _abort_runner(make_agent(), session_service=service)
+
+  await _cancel_on_deferred_write(runner, service)
+
+  assert service.flush_session_calls == [(TEST_APP_ID, TEST_USER_ID, "s")]
+  sess = await service.get_session(
+      app_name=TEST_APP_ID, user_id=TEST_USER_ID, session_id="s"
+  )
+  sealed = _abort_events(sess.events)
+  assert len(sealed) == 1
+  assert [fr.name for fr in sealed[0].get_function_responses()] == [
+      "_slow_tool"
+  ]
+
+
+@pytest.mark.asyncio
+async def test_run_async_cancel_flushes_pending_confirm_before_guard_check():
+  """Task cancel flushes pending confirmation before guarded-call checks."""
+
+  def pay(amount: int) -> dict[str, int]:
+    """Pays an amount."""
+    return {"paid": amount}
+
+  service = _DeferredCommitSessionService(
+      defer_predicate=lambda e: any(
+          fc.name == "adk_request_confirmation" for fc in e.get_function_calls()
+      )
+  )
+  runner = _abort_runner(
+      LlmAgent(
+          name="payer",
+          model=testing_utils.MockModel.create(
+              responses=[
+                  types.Part.from_function_call(name="pay", args={"amount": 5})
+              ]
+          ),
+          tools=[FunctionTool(pay, require_confirmation=True)],
+      ),
+      session_service=service,
+  )
+
+  await _cancel_on_deferred_write(runner, service)
+
+  assert service.flush_session_calls == [(TEST_APP_ID, TEST_USER_ID, "s")]
+  sess = await service.get_session(
+      app_name=TEST_APP_ID, user_id=TEST_USER_ID, session_id="s"
+  )
+  assert not _abort_events(sess.events)
+  calls = []
+  for e in sess.events:
+    calls.extend(fc.name for fc in e.get_function_calls())
+  assert calls == ["pay", "adk_request_confirmation"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "make_agent", [_legacy_tool_agent, _llm_tool_agent], ids=["legacy", "llm"]
+)
+async def test_run_async_task_cancel_skips_flush_when_only_flush_overridden(
+    make_agent,
+):
+  """Services overriding only `flush()` are not flushed during abort cleanup."""
+  service = _FlushOnlySessionService()
+  runner = _abort_runner(make_agent(), session_service=service)
+
+  await _cancel_run_on_fc(runner, "_slow_tool")
+
+  assert service.flush_calls == 0
+  sess = await service.get_session(
+      app_name=TEST_APP_ID, user_id=TEST_USER_ID, session_id="s"
+  )
+  sealed = _abort_events(sess.events)
+  assert len(sealed) == 1
+  assert [fr.name for fr in sealed[0].get_function_responses()] == [
+      "_slow_tool"
+  ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("error", "expected_level", "expected_msg", "unexpected_msg"),
+    [
+        (
+            StaleSessionError("Session updated by newer turn"),
+            logging.INFO,
+            "Skipping abort seal for invocation",
+            "Failed to seal aborted invocation",
+        ),
+        (
+            _stale_persistence_error(),
+            logging.INFO,
+            "Skipping abort seal for invocation",
+            "Failed to seal aborted invocation",
+        ),
+        (
+            _non_stale_persistence_error(),
+            logging.ERROR,
+            "Failed to seal aborted invocation",
+            "Skipping abort seal for invocation",
+        ),
+        (
+            RuntimeError("Storage outage"),
+            logging.ERROR,
+            "Failed to seal aborted invocation",
+            "Skipping abort seal for invocation",
+        ),
+    ],
+    ids=[
+        "stale_session",
+        "stale_persistence_error",
+        "non_stale_persistence_error",
+        "runtime_error",
+    ],
+)
+async def test_run_async_task_cancel_flush_error_skips_or_logs_without_masking(
+    error: Exception,
+    expected_level: int,
+    expected_msg: str,
+    unexpected_msg: str,
+    caplog: pytest.LogCaptureFixture,
+):
+  """A failing abort-cleanup flush skips stale sessions or logs errors."""
+  service = _DeferredCommitSessionService(
+      defer_predicate=_has_fc, flush_error=error
+  )
+  runner = _abort_runner(_llm_tool_agent(), session_service=service)
+
+  with caplog.at_level(logging.INFO):
+    await _cancel_on_deferred_write(runner, service)
+
+  assert service.flush_session_calls == [(TEST_APP_ID, TEST_USER_ID, "s")]
+  assert unexpected_msg not in caplog.text
+  assert any(
+      r.levelno == expected_level and expected_msg in r.getMessage()
+      for r in caplog.records
+  )
+  sess = await service.get_session(
+      app_name=TEST_APP_ID, user_id=TEST_USER_ID, session_id="s"
+  )
+  assert not _abort_events(sess.events)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "make_agent", [_legacy_tool_agent, _llm_tool_agent], ids=["legacy", "llm"]
+)
+async def test_run_async_cooperative_abort_flushes_once_before_sealing(
+    make_agent,
+):
+  """Cooperative abort flushes pending writes once before synthesizing seal."""
+  service = _DeferredCommitSessionService(
+      defer_predicate=_has_fc, block_on_defer=False
+  )
+  runner = _abort_runner(make_agent(), session_service=service)
+
+  events, session = await _run_turn(runner, "s", "Run", abort_when=_has_fc)
+
+  assert service.flush_session_calls == [(TEST_APP_ID, TEST_USER_ID, "s")]
+  sealed = _abort_events(events)
+  assert len(sealed) == 1
+  assert [fr.name for fr in sealed[0].get_function_responses()] == [
+      "_slow_tool"
+  ]
+  session_sealed = _abort_events(session.events)
+  assert len(session_sealed) == 1
+  assert [fr.name for fr in session_sealed[0].get_function_responses()] == [
+      "_slow_tool"
+  ]
+
+
+@pytest.mark.asyncio
+async def test_run_async_coop_abort_flush_cancel_still_seals_in_finally():
+  """Cancelling coop-abort flush resets event_synthesized so finally seals."""
+
+  class _CancelFirstFlushService(_DeferredCommitSessionService):
+
+    async def flush_session(
+        self, *, app_name: str, user_id: str, session_id: str
+    ) -> None:
+      if not self.flush_session_calls:
+        self.flush_session_calls.append((app_name, user_id, session_id))
+        raise asyncio.CancelledError()
+      await super().flush_session(
+          app_name=app_name, user_id=user_id, session_id=session_id
+      )
+
+  service = _CancelFirstFlushService(
+      defer_predicate=_has_fc, block_on_defer=False
+  )
+  runner = _abort_runner(_llm_tool_agent(), session_service=service)
+
+  with pytest.raises(asyncio.CancelledError):
+    await _run_turn(runner, "s", "Run", abort_when=_has_fc)
+
+  assert len(service.flush_session_calls) == 2
+  sess = await service.get_session(
+      app_name=TEST_APP_ID, user_id=TEST_USER_ID, session_id="s"
+  )
+  sealed = _abort_events(sess.events)
+  assert len(sealed) == 1
+  assert [fr.name for fr in sealed[0].get_function_responses()] == [
+      "_slow_tool"
+  ]
 
 
 @pytest.mark.asyncio
