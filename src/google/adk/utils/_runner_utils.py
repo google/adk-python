@@ -342,6 +342,10 @@ async def _run_invocation_lifecycle(
   run_error: BaseException | None = None
   closing_early = False
   preserve_guarded_calls = False
+  abort_state = getattr(invocation_context, "_abort_state", None)
+  bind_root_task = isinstance(getattr(abort_state, "aborted", None), bool)
+  if bind_root_task and abort_state is not None:
+    abort_state.root_task = asyncio.current_task()
   try:
     yield
   except GeneratorExit:
@@ -374,6 +378,8 @@ async def _run_invocation_lifecycle(
     run_error = e
     raise
   finally:
+    if bind_root_task and abort_state is not None:
+      abort_state.root_task = None
     if not is_live_call and invocation_context.is_aborted:
       await _seal_aborted_invocation(
           invocation_context,

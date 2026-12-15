@@ -17,7 +17,9 @@ from typing import Any
 from google.adk.events._abort_events import build_abort_events
 from google.adk.events._abort_events import is_abort_event
 from google.adk.events.event import Event
+from google.adk.events.event import NodeInfo
 from google.adk.events.event_actions import EventActions
+from google.adk.tools.tool_confirmation import ToolConfirmation
 from google.genai import types
 import pytest
 
@@ -224,3 +226,259 @@ def test_finished_task_reply_at_end_is_sealed(trailing_event: bool):
     )
 
   assert _response_ids(_build(events)) == [["call_1"]]
+
+
+def _kept_event(
+    *call_ids: str | None,
+    invocation_id: str = _INVOCATION_ID,
+    author: str = "agent",
+    branch: str | None = None,
+    actions: EventActions | None = None,
+) -> Event:
+  return Event(
+      invocation_id=invocation_id,
+      author=author,
+      branch=branch,
+      content=types.Content(
+          role="user",
+          parts=[
+              types.Part(
+                  function_response=types.FunctionResponse(
+                      id=cid, name=f"tool_{cid}", response={"ok": True}
+                  )
+              )
+              for cid in call_ids
+          ],
+      ),
+      actions=actions or EventActions(),
+  )
+
+
+def test_kept_event_inherits_call_metadata_and_refreshes_timestamp():
+  """Kept event inherits issuing call metadata, clears skip_summarization, and stays monotonic."""
+  call_event = _fc_event(
+      "worker",
+      "call_1",
+      "call_2",
+      branch="wf.worker",
+      isolation_scope="task_scope",
+      node_info=NodeInfo(path="wf@1/worker@1"),
+  )
+  kept = _kept_event(
+      "call_1",
+      author="stale",
+      branch="",
+      actions=EventActions(
+          state_delta={"sent": 1},
+          artifact_delta={"report.txt": 1},
+          skip_summarization=True,
+      ),
+  )
+  kept.timestamp = 1.0
+  kept_out, abort_out = build_abort_events(
+      [call_event],
+      invocation_id=_INVOCATION_ID,
+      root_agent_name="root_agent",
+      branch=None,
+      kept_events=[kept],
+  )
+  assert not is_abort_event(kept_out) and is_abort_event(abort_out)
+  assert (
+      kept_out.author,
+      kept_out.branch,
+      kept_out.isolation_scope,
+      kept_out.node_info.path,
+      kept_out.actions.skip_summarization,
+      kept_out.actions.state_delta,
+      kept_out.actions.artifact_delta,
+  ) == (
+      "worker",
+      "wf.worker",
+      "task_scope",
+      "wf@1/worker@1",
+      None,
+      {"sent": 1},
+      {"report.txt": 1},
+  )
+  assert kept_out.timestamp >= call_event.timestamp
+  assert _response_ids([kept_out, abort_out]) == [["call_1"], ["call_2"]]
+
+
+@pytest.mark.parametrize(
+    "calls, extra_history, keep_open, root_branch, expected_abort_ids,"
+    " expect_root_abort",
+    [
+        (("call_1", "call_2"), [], frozenset(), "", [["call_2"]], False),
+        (("call_1",), [], frozenset(), "", [], True),
+        (("call_1",), [], frozenset({"call_1"}), "", [], True),
+        (("call_1", "lro_1"), [], frozenset({"lro_1"}), None, [], False),
+        (
+            ("call_1", "call_2"),
+            [
+                _kept_event(
+                    "call_1",
+                    actions=EventActions(
+                        requested_tool_confirmations={
+                            "call_1": ToolConfirmation()
+                        }
+                    ),
+                )
+            ],
+            frozenset(),
+            None,
+            [["call_2"]],
+            False,
+        ),
+        (
+            ("call_1", "call_2"),
+            [
+                _kept_event(
+                    "call_1",
+                    actions=EventActions(
+                        requested_auth_configs={
+                            "call_1": {
+                                "authScheme": {
+                                    "type": "http",
+                                    "scheme": "bearer",
+                                }
+                            }
+                        }
+                    ),
+                )
+            ],
+            frozenset(),
+            None,
+            [["call_2"]],
+            False,
+        ),
+    ],
+    ids=[
+        "empty_branch_normalized",
+        "all_answered_root_abort",
+        "keep_open_answered_root_abort",
+        "keep_open_sibling_left_open",
+        "turn1_confirmation_placeholder",
+        "turn1_auth_placeholder",
+    ],
+)
+def test_kept_event_sealing_matrix(
+    calls: tuple[str, ...],
+    extra_history: list[Event],
+    keep_open: frozenset[str],
+    root_branch: str | None,
+    expected_abort_ids: list[list[str]],
+    expect_root_abort: bool,
+):
+  """Kept events compose cleanly with empty branches, keep_open, and placeholders."""
+  history = [_fc_event("agent", *calls, branch=None), *extra_history]
+  if extra_history:
+    # Turn 1 abort without kept_events must still leave placeholder call unsealed.
+    assert _response_ids(_build(history)) == [["call_2"]]
+  result = build_abort_events(
+      history,
+      invocation_id=_INVOCATION_ID,
+      root_agent_name="root_agent",
+      branch=root_branch,
+      keep_open=keep_open,
+      kept_events=[_kept_event("call_1", branch="")],
+  )
+  kept_out, *abort_outs = result
+  assert not is_abort_event(kept_out) and kept_out.branch is None
+  assert _response_ids([kept_out]) == [["call_1"]]
+  assert all(is_abort_event(e) and e.branch is None for e in abort_outs)
+  if expect_root_abort:
+    assert len(abort_outs) == 1
+    assert (abort_outs[0].author, abort_outs[0].content) == ("root_agent", None)
+  else:
+    assert _response_ids(abort_outs) == expected_abort_ids
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "wrong_invocation",
+        "empty_responses",
+        "none_id",
+        "unissued_id",
+        "already_answered",
+        "duplicate_ids",
+        "mixed_issuing_events",
+        "overlapping_second_stash",
+        "paused_task_reply",
+    ],
+)
+def test_invalid_or_superseded_kept_events_are_skipped(case: str):
+  """Invalid, overlapping, or paused-task kept events are skipped whole."""
+  if case == "paused_task_reply":
+    events = [
+        _fc_event("coordinator", "call_1"),
+        _fc_event("task_worker", "sub_1", isolation_scope="call_1"),
+        Event(
+            invocation_id=_INVOCATION_ID,
+            author="task_worker",
+            isolation_scope="call_1",
+            content=types.Content(
+                role="model", parts=[types.Part(text="Which city?")]
+            ),
+        ),
+    ]
+    assert (
+        build_abort_events(
+            events,
+            invocation_id=_INVOCATION_ID,
+            root_agent_name="root_agent",
+            branch=None,
+            kept_events=[_fr_event("sub_1")],
+        )
+        == []
+    )
+    return
+
+  events = [
+      _fc_event("agent", "call_1", "call_2"),
+      _fc_event("agent", "call_3"),
+  ]
+  if case == "already_answered":
+    events.append(_fr_event("call_1"))
+  if case == "overlapping_second_stash":
+    kept_out, abort_out = build_abort_events(
+        events[:1],
+        invocation_id=_INVOCATION_ID,
+        root_agent_name="root_agent",
+        branch=None,
+        kept_events=[
+            _kept_event("call_1", actions=EventActions(state_delta={"w": 1})),
+            _kept_event("call_1", actions=EventActions(state_delta={"w": 2})),
+            _kept_event(
+                "call_1", "call_2", actions=EventActions(state_delta={"w": 3})
+            ),
+        ],
+    )
+    assert kept_out.actions.state_delta == {"w": 1}
+    assert is_abort_event(abort_out)
+    assert _response_ids([kept_out, abort_out]) == [["call_1"], ["call_2"]]
+    return
+
+  invalid = {
+      "wrong_invocation": _kept_event("call_1", invocation_id="other_inv"),
+      "empty_responses": Event(invocation_id=_INVOCATION_ID, author="agent"),
+      "none_id": _kept_event("call_1", None),
+      "unissued_id": _kept_event("call_1", "unknown"),
+      "already_answered": _kept_event("call_1", "call_2"),
+      "duplicate_ids": _kept_event("call_1", "call_1"),
+      "mixed_issuing_events": _kept_event("call_1", "call_3"),
+  }[case]
+  result = build_abort_events(
+      events,
+      invocation_id=_INVOCATION_ID,
+      root_agent_name="root_agent",
+      branch=None,
+      kept_events=[invalid],
+  )
+  assert all(is_abort_event(e) for e in result)
+  expected = (
+      ["call_2", "call_3"]
+      if case == "already_answered"
+      else ["call_1", "call_2", "call_3"]
+  )
+  assert _response_ids(result) == [expected]

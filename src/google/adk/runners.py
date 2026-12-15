@@ -916,6 +916,9 @@ class Runner:
   ) -> list[Event]:
     """Seals an aborted invocation in session history, at most once.
 
+    Any stashed plain tool response events from parallel calls that finished
+    before the abort are recorded ahead of the synthetic abort events.
+
     Args:
       ic: The aborted invocation.
       keep_open: Ids of calls to leave unanswered.
@@ -924,7 +927,7 @@ class Runner:
         flushing twice.
 
     Returns:
-      The synthetic events after plugin processing and persistence.
+      The kept and synthetic events after plugin processing and persistence.
     """
     if ic._abort_state.event_synthesized or ic.session is None:  # pylint: disable=protected-access
       return []
@@ -935,12 +938,14 @@ class Runner:
       except (asyncio.CancelledError, GeneratorExit):
         ic._abort_state.event_synthesized = False  # pylint: disable=protected-access
         raise
+    kept_events = ic._abort_state.drain_kept_events()  # pylint: disable=protected-access
     abort_events = build_abort_events(
         ic.session.events,
         invocation_id=ic.invocation_id,
         root_agent_name=self.agent.name,
         branch=ic.branch,
         keep_open=keep_open,
+        kept_events=kept_events,
     )
     return [
         await self._process_and_append_event(event=e, invocation_context=ic)

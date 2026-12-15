@@ -33,9 +33,11 @@ use ``is_abort_event`` to recognize them rather than their author.
 from __future__ import annotations
 
 import collections
+from collections.abc import Sequence
 
 from google.genai import types
 
+from ..platform import time as platform_time
 from .event import Event
 
 _INVOCATION_ABORTED = 'INVOCATION_ABORTED'
@@ -74,15 +76,18 @@ def build_abort_events(
     root_agent_name: str,
     branch: str | None,
     keep_open: frozenset[str] = frozenset(),
+    kept_events: Sequence[Event] = (),
 ) -> list[Event]:
   """Returns the events that seal an aborted invocation.
 
-  Each dangling function call gets a synthetic error response carrying the
-  author, branch and isolation scope of the event that issued it, so the
-  response pairs with its call in the issuing agent's own view. Calls sharing
-  those three values are grouped into one event. If nothing is dangling, a
-  single content-less abort event authored by the root agent is returned
-  instead.
+  Any valid kept plain tool response events from calls that finished before
+  the abort are normalized against their persisted issuing function-call event
+  and returned first. Each remaining dangling function call gets a synthetic
+  error response carrying the author, branch and isolation scope of the event
+  that issued it, so the response pairs with its call in the issuing agent's
+  own view. Calls sharing those three values are grouped into one event. If
+  nothing is dangling, a single content-less abort event authored by the root
+  agent is returned after any kept events instead.
 
   Long-running calls (including confirmation and credential requests) are
   sealed too: the invocation that issued them is gone, so they are not left
@@ -98,20 +103,77 @@ def build_abort_events(
     branch: Branch for calls whose event has no branch, and for the abort
       event returned when nothing is dangling.
     keep_open: Ids of dangling calls to leave unsealed. If every dangling
-      call is one of these, no abort event is returned at all.
+      call is one of these, no abort event is returned at all (any valid
+      `kept_events` are still returned).
+    kept_events: Merged plain tool response events stashed when a parallel
+      tool batch ended due to abort or cancellation.
 
   Returns:
-    The synthetic events, in the order they should be appended.
+    The valid kept events followed by synthetic abort events, in the order
+    they should be appended.
   """
   invocation_events = [e for e in events if e.invocation_id == invocation_id]
   if invocation_events and _is_paused_task_reply(invocation_events):
     return []
-  answered_call_ids = {
-      fr.id
-      for e in invocation_events
-      for fr in e.get_function_responses()
-      if fr.id
-  }
+
+  normalized_root_branch = branch or None
+  call_event_by_id: dict[str, Event] = {}
+  answered_call_ids: set[str] = set()
+  settled_answered_call_ids: set[str] = set()
+  for event in invocation_events:
+    for fc in event.get_function_calls():
+      if fc.id:
+        call_event_by_id[fc.id] = event
+    for fr in event.get_function_responses():
+      if not fr.id:
+        continue
+      answered_call_ids.add(fr.id)
+      if (
+          fr.id not in event.actions.requested_tool_confirmations
+          and fr.id not in event.actions.requested_auth_configs
+      ):
+        settled_answered_call_ids.add(fr.id)
+
+  valid_kept_events: list[Event] = []
+  for kept_event in kept_events:
+    if kept_event.invocation_id != invocation_id:
+      continue
+    responses = kept_event.get_function_responses()
+    if not responses:
+      continue
+    response_ids = [fr.id for fr in responses if fr.id]
+    if len(response_ids) != len(responses) or len(set(response_ids)) != len(
+        response_ids
+    ):
+      continue
+    if any(
+        rid not in call_event_by_id or rid in settled_answered_call_ids
+        for rid in response_ids
+    ):
+      continue
+    issuing_event = call_event_by_id[response_ids[0]]
+    if any(
+        call_event_by_id[rid] is not issuing_event for rid in response_ids[1:]
+    ):
+      continue
+    valid_kept_events.append(
+        kept_event.model_copy(
+            update={
+                'author': issuing_event.author,
+                'branch': issuing_event.branch or normalized_root_branch,
+                'isolation_scope': issuing_event.isolation_scope,
+                'node_info': kept_event.node_info.model_copy(
+                    update={'path': issuing_event.node_info.path}
+                ),
+                'actions': kept_event.actions.model_copy(
+                    update={'skip_summarization': None}
+                ),
+                'timestamp': platform_time.get_time(),
+            }
+        )
+    )
+    answered_call_ids.update(response_ids)
+    settled_answered_call_ids.update(response_ids)
 
   grouped_calls: dict[
       tuple[str, str | None, str | None], list[types.FunctionCall]
@@ -124,23 +186,27 @@ def build_abort_events(
       if fc.id in keep_open:
         kept_open = True
         continue
-      key = (event.author, event.branch or branch, event.isolation_scope)
+      key = (
+          event.author,
+          event.branch or normalized_root_branch,
+          event.isolation_scope,
+      )
       grouped_calls[key].append(fc)
 
   if not grouped_calls:
     if kept_open:
-      return []
-    return [
+      return valid_kept_events
+    return valid_kept_events + [
         Event(
             invocation_id=invocation_id,
             author=root_agent_name,
-            branch=branch,
+            branch=normalized_root_branch,
             error_code=_INVOCATION_ABORTED,
             error_message=_ABORT_MESSAGE,
         )
     ]
 
-  return [
+  return valid_kept_events + [
       Event(
           invocation_id=invocation_id,
           author=author,
