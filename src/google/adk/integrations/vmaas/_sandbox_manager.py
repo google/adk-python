@@ -318,12 +318,20 @@ class SandboxManager:
     that is still resuming, so a deletion waits for this manager's own pause or
     resume of the sandbox to finish first.
     """
-    async with self._sandbox_locks[sandbox_name]:
-      logger.info("Deleting sandbox: %s", sandbox_name)
-      await asyncio.to_thread(
-          self._get_client().sandboxes.delete, name=sandbox_name
-      )
-    self._sandbox_locks.pop(sandbox_name, None)
+    lock = self._sandbox_locks[sandbox_name]
+    try:
+      async with lock:
+        logger.info("Deleting sandbox: %s", sandbox_name)
+        await asyncio.to_thread(
+            self._get_client().sandboxes.delete, name=sandbox_name
+        )
+    finally:
+      if (
+          self._sandbox_locks.get(sandbox_name) is lock
+          and not lock.locked()
+          and not getattr(lock, "_waiters", None)
+      ):
+        self._sandbox_locks.pop(sandbox_name, None)
 
   async def sandbox_exists(self, sandbox_name: str) -> bool:
     """Returns whether a sandbox exists and has not terminated."""

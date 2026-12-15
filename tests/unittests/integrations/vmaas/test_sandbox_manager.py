@@ -797,3 +797,46 @@ def test_manager_given_a_client_cannot_be_copied(copier):
 
   with pytest.raises(TypeError, match="Pass project_id and location"):
     copier(manager)
+
+
+@pytest.mark.asyncio
+async def test_delete_sandbox_keeps_lock_while_waiter_queued():
+  from collections import defaultdict
+  manager = object.__new__(SandboxManager)
+  manager._sandbox_locks = defaultdict(asyncio.Lock)
+
+  entered_delete = asyncio.Event()
+  release_delete = asyncio.Event()
+
+  class FakeSandboxes:
+    def delete(self, name):
+      entered_delete.set()
+
+  class FakeClient:
+    sandboxes = FakeSandboxes()
+
+  manager._get_client = lambda: FakeClient()
+  lock = manager._sandbox_locks["sb-1"]
+
+  async def waiter():
+    await entered_delete.wait()
+    async with manager._sandbox_locks["sb-1"]:
+      return manager._sandbox_locks["sb-1"] is lock
+
+  # Hold lock briefly via delete_sandbox while waiter queues on the same lock
+  orig_to_thread = asyncio.to_thread
+  async def fake_to_thread(fn, *args, **kwargs):
+    fn(*args, **kwargs)
+    await release_delete.wait()
+
+  asyncio.to_thread = fake_to_thread
+  try:
+    del_task = asyncio.create_task(manager.delete_sandbox("sb-1"))
+    wait_task = asyncio.create_task(waiter())
+    await entered_delete.wait()
+    await asyncio.sleep(0)
+    release_delete.set()
+    await del_task
+    assert await wait_task is True
+  finally:
+    asyncio.to_thread = orig_to_thread
