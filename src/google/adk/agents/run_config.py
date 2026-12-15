@@ -187,7 +187,7 @@ class RunConfig(BaseModel):
   """Configures the proactivity of the model. This allows the model to respond proactively to the input and to ignore irrelevant input."""
 
   session_resumption: types.SessionResumptionConfig | None = None
-  """Configures session resumption mechanism. Only support transparent session resumption mode now."""
+  """Configures session resumption mechanism."""
 
   history_config: types.HistoryConfig | None = None
   """Configures the exchange of history between the client and the server."""

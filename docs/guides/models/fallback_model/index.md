@@ -231,10 +231,6 @@ that session the handle goes to a model that never issued it. Two entries
 reporting the same model name are indistinguishable in that case, and
 reconnecting raises rather than guessing.
 
-Wrapping a model hides its concrete type from code that checks for it. The live
-flow sets `session_resumption.transparent` only for a `Gemini` on Vertex AI, and
-a `FallbackModel` is not a `Gemini`, so that default is not applied.
-
 `capabilities` reports the primary model's capabilities even when a backup
 serves the request. The request is built before any call is made, so it is
 built for the primary; keep the entries close enough in capability that one
