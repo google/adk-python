@@ -218,8 +218,8 @@ class RestApiTool(BaseTool):
         name: The name of the tool.
         description: The description of the tool.
         endpoint: Include the base_url, path, and method of the tool.
-        operation: Pydantic object or a dict. Representing the OpenAPI Operation
-          object
+        operation: Pydantic object or a JSON string. Representing the OpenAPI
+          Operation object
           (https://github.com/OAI/OpenAPI-Specification/blob/main/versions/3.1.0.md#operation-object)
         auth_scheme: The auth scheme of the tool. Representing the OpenAPI
           SecurityScheme object
@@ -346,10 +346,11 @@ class RestApiTool(BaseTool):
 
   @classmethod
   def from_parsed_operation_str(cls, parsed_operation_str: str) -> RestApiTool:
-    """Initializes the RestApiTool from a dict.
+    """Initializes the RestApiTool from a JSON string.
 
     Args:
-        parsed: A dict representation of a ParsedOperation object.
+        parsed_operation_str: A JSON string representation of a ParsedOperation
+          object.
 
     Returns:
         A RestApiTool object.

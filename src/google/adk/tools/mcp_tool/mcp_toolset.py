@@ -24,6 +24,7 @@ import time
 from typing import Any
 from typing import Awaitable
 from typing import Callable
+from typing import cast
 from typing import TextIO
 from typing import TypeVar
 import warnings
@@ -54,6 +55,8 @@ from ..base_toolset import ToolPredicate
 from ..load_mcp_resource_tool import LoadMcpResourceTool
 from ..tool_configs import BaseToolConfig
 from ..tool_configs import ToolArgsConfig
+from ._session_key_utils import call_with_session_key as _call_with_session_key
+from ._session_key_utils import strip_loop_scope as _strip_loop_scope
 from .mcp_session_manager import _http_debug_var
 from .mcp_session_manager import _is_session_terminated_error
 from .mcp_session_manager import MCPSessionManager
@@ -487,7 +490,10 @@ class McpToolset(BaseToolset):
       )
       # Hold the session out of the pool's idle sweep while it is in use, so
       # another caller's sweep cannot close the transport mid-call.
-      self._mcp_session_manager._begin_session_use(session_headers)  # pylint: disable=protected-access
+      # pylint: disable-next=protected-access
+      session_key = self._mcp_session_manager._begin_session_use(
+          session_headers
+      )
       try:
         return await asyncio.wait_for(
             coroutine_func(session), timeout=timeout_in_seconds
@@ -500,12 +506,19 @@ class McpToolset(BaseToolset):
         # @retry_on_errors builds a fresh one instead of being handed the
         # same dead session back.
         if _is_session_terminated_error(e):
-          self._mcp_session_manager._discard_session(  # pylint: disable=protected-access
-              session_headers, session=session
+          _call_with_session_key(
+              self._mcp_session_manager._discard_session,  # pylint: disable=protected-access
+              session_headers,
+              session=session,
+              session_key=session_key,
           )
         raise ConnectionError(f"{error_message}: {e}") from e
       finally:
-        self._mcp_session_manager._end_session_use(session_headers)  # pylint: disable=protected-access
+        _call_with_session_key(
+            self._mcp_session_manager._end_session_use,  # pylint: disable=protected-access
+            session_headers,
+            session_key=session_key,
+        )
     finally:
       if debug_token is not None:
         _http_debug_var.reset(debug_token)
@@ -521,10 +534,21 @@ class McpToolset(BaseToolset):
     """Returns the cache key for these headers, or None if caching is off."""
     if self._tool_list_cache_ttl_seconds is None:
       return None
-    # Key on the session pool key, so an entry never outlives the identity it
-    # was fetched with: a different tenant reaches a different session.
-    # pylint: disable-next=protected-access
-    return self._mcp_session_manager._session_key_for(headers or None)
+    # Key on the session identity, so an entry never outlives the identity it
+    # was fetched with: a different tenant reaches a different session. The
+    # pool key is not used: it is scoped to the event loop, and a tool list
+    # does not depend on which loop fetched it.
+    # Fall back to `_session_key_for` for older fakes that do not define
+    # `_session_identity_key`, stripping the running loop's scope suffix if
+    # `_session_key_for` delegated to `MCPSessionManager._session_key_for`.
+    key_fn = getattr(self._mcp_session_manager, "_session_identity_key", None)
+    if key_fn is not None:
+      # `MCPSessionManager._session_identity_key` returns `str` (fakes may
+      # return `None`); `getattr` widens the callable's return type to `Any`.
+      return cast(str | None, key_fn(headers or None))
+    return _strip_loop_scope(
+        self._mcp_session_manager._session_key_for(headers or None)  # pylint: disable=protected-access
+    )
 
   def _read_tool_list_cache(
       self, cache_key: str | None

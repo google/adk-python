@@ -769,8 +769,12 @@ class TestMcpToolset:
     with pytest.raises(ConnectionError, match="Failed to get tools"):
       await toolset.get_tools()
 
+    expected_key = self.mock_session_manager._begin_session_use.return_value
     self.mock_session_manager._discard_session.assert_called_with(
-        None, session=self.mock_session
+        None, session=self.mock_session, session_key=expected_key
+    )
+    self.mock_session_manager._end_session_use.assert_called_with(
+        None, session_key=expected_key
     )
 
   @pytest.mark.asyncio
@@ -804,6 +808,55 @@ class TestMcpToolset:
       await toolset.get_tools()
 
     self.mock_session_manager._discard_session.assert_not_called()
+
+  @pytest.mark.asyncio
+  async def test_get_tools_releases_the_key_begin_session_use_returned(self):
+    """_end_session_use receives the key returned by _begin_session_use."""
+    expected_headers = {"X-Tenant-ID": "test-tenant"}
+    toolset = McpToolset(
+        connection_params=self.mock_stdio_params,
+        header_provider=lambda _ctx: expected_headers,
+    )
+    toolset._mcp_session_manager = self.mock_session_manager
+    self.mock_session.list_tools = AsyncMock(
+        return_value=MockListToolsResult([MockMCPTool("tool1")])
+    )
+    mock_readonly_context = Mock(spec=ReadonlyContext)
+
+    tools = await toolset.get_tools(readonly_context=mock_readonly_context)
+
+    assert len(tools) == 1
+    self.mock_session_manager._begin_session_use.assert_called_once_with(
+        expected_headers
+    )
+    expected_key = self.mock_session_manager._begin_session_use.return_value
+    self.mock_session_manager._end_session_use.assert_called_once_with(
+        expected_headers, session_key=expected_key
+    )
+
+  @pytest.mark.asyncio
+  async def test_get_tools_supports_legacy_session_manager_signatures(self):
+    """Fakes lacking session_key params and _session_identity_key still work."""
+    legacy_manager = _LegacyToolsetSessionManager(self.mock_session)
+    self.mock_session.list_tools = AsyncMock(
+        side_effect=[
+            make_mcp_error(32600, "Session terminated"),
+            MockListToolsResult([MockMCPTool("tool1")]),
+        ]
+    )
+    toolset = McpToolset(
+        connection_params=self.mock_stdio_params,
+        tool_list_cache_ttl_seconds=60.0,
+    )
+    toolset._mcp_session_manager = legacy_manager
+
+    tools = await toolset.get_tools()
+
+    assert len(tools) == 1
+    assert legacy_manager.key_calls == [None, None]
+    assert legacy_manager.begins == [None, None]
+    assert legacy_manager.discards == [(None, self.mock_session)]
+    assert legacy_manager.ends == [None, None]
 
   @pytest.mark.asyncio
   async def test_get_tools_retry_decorator(self):
@@ -1582,7 +1635,7 @@ class TestMcpToolsetToolListCache:
     self.mock_session_manager.create_session = AsyncMock(
         return_value=self.mock_session
     )
-    self.mock_session_manager._session_key_for = Mock(
+    self.mock_session_manager._session_identity_key = Mock(
         side_effect=lambda headers=None: repr(sorted((headers or {}).items()))
     )
 
@@ -1600,7 +1653,7 @@ class TestMcpToolsetToolListCache:
     await toolset.get_tools()
 
     assert self.mock_session.list_tools.await_count == 2
-    self.mock_session_manager._session_key_for.assert_not_called()
+    self.mock_session_manager._session_identity_key.assert_not_called()
 
   @pytest.mark.asyncio
   async def test_second_call_reuses_the_cached_tool_list(self):
@@ -1644,6 +1697,64 @@ class TestMcpToolsetToolListCache:
 
     # Two listings for two tenants; the third call reuses tenant-a's entry.
     assert self.mock_session.list_tools.await_count == 2
+
+  @pytest.mark.asyncio
+  async def test_event_loops_share_a_cache_entry(self):
+    """A tool list fetched on one event loop is reused on another."""
+    toolset = McpToolset(
+        connection_params=StreamableHTTPConnectionParams(
+            url="http://example.com/mcp"
+        ),
+        tool_list_cache_ttl_seconds=60,
+    )
+
+    with patch.object(
+        toolset._mcp_session_manager,
+        "create_session",
+        autospec=True,
+        return_value=self.mock_session,
+    ):
+      await toolset.get_tools()
+      other_loop_tools = await asyncio.to_thread(
+          asyncio.run, toolset.get_tools()
+      )
+
+    assert self.mock_session.list_tools.await_count == 1
+    assert [tool.name for tool in other_loop_tools] == ["tool1", "tool2"]
+
+  @pytest.mark.asyncio
+  async def test_tool_list_cache_key_strips_loop_scope_for_legacy_double(self):
+    """Legacy doubles without _session_identity_key still share cache keys."""
+    real_manager = MCPSessionManager(
+        StreamableHTTPConnectionParams(url="http://example.com/mcp")
+    )
+
+    class _LegacyDelegatingManager:
+      """Double lacking _session_identity_key, delegating _session_key_for."""
+
+      def _session_key_for(self, headers=None):
+        return real_manager._session_key_for(headers)
+
+    toolset = McpToolset(
+        connection_params=StreamableHTTPConnectionParams(
+            url="http://example.com/mcp"
+        ),
+        tool_list_cache_ttl_seconds=60,
+    )
+    toolset._mcp_session_manager = _LegacyDelegatingManager()
+
+    async def key_on_running_loop() -> tuple[int, str | None]:
+      return id(asyncio.get_running_loop()), toolset._tool_list_cache_key({})
+
+    loop_a, key_a = await key_on_running_loop()
+    loop_b, key_b = await asyncio.to_thread(asyncio.run, key_on_running_loop())
+
+    assert loop_a != loop_b
+    assert f"@loop{loop_a}" in real_manager._session_key_for(None)
+    assert key_a == key_b
+    assert isinstance(key_a, str)
+    assert "@loop" not in key_a
+    assert key_a == real_manager._session_identity_key(None)
 
   @pytest.mark.asyncio
   async def test_tool_filter_still_runs_on_a_cache_hit(self):
@@ -1773,7 +1884,7 @@ class TestMcpToolsetSessionInUse:
         )
     )
     manager = toolset._mcp_session_manager
-    session_key = manager._generate_session_key(manager._merge_headers(None))
+    session_key = manager._session_key_for()
 
     pooled_session = Mock()
     pooled_session._read_stream = Mock(_closed=False)
@@ -1813,3 +1924,32 @@ class TestMcpToolsetSessionInUse:
         time.monotonic() - manager._session_last_used[session_key]
         < _SESSION_IDLE_TTL_SECONDS
     )
+
+
+class _LegacyToolsetSessionManager:
+  """Session manager double with pre-session_key hooks and no identity key."""
+
+  def __init__(self, session):
+    self._session = session
+    self.key_calls = []
+    self.begins = []
+    self.discards = []
+    self.ends = []
+
+  async def create_session(self, headers=None):
+    del headers
+    return self._session
+
+  def _session_key_for(self, headers=None):
+    self.key_calls.append(headers)
+    return "legacy-pool-key"
+
+  def _begin_session_use(self, headers=None):
+    self.begins.append(headers)
+    return "legacy-pool-key"
+
+  def _discard_session(self, headers=None, *, session=None):
+    self.discards.append((headers, session))
+
+  def _end_session_use(self, headers=None):
+    self.ends.append(headers)

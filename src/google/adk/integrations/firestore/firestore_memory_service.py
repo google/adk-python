@@ -14,7 +14,6 @@
 
 from __future__ import annotations
 
-import asyncio
 from collections.abc import Collection
 from collections.abc import Mapping
 from collections.abc import Sequence
@@ -24,6 +23,7 @@ import re
 from typing import TYPE_CHECKING
 
 from google.cloud.firestore_v1.base_query import FieldFilter
+from google.genai import types
 from typing_extensions import override
 
 from . import _client
@@ -44,6 +44,11 @@ logger = logging.getLogger("google_adk." + __name__)
 
 DEFAULT_EVENTS_COLLECTION = "events"
 DEFAULT_MEMORIES_COLLECTION = "memories"
+# Firestore allows at most 30 comparison values in an array_contains_any filter.
+_MAX_QUERY_KEYWORDS = 30
+# Firestore Standard Edition rejects query filter strings over 1500 bytes
+# (UTF-8 length plus 1 byte), so cap ASCII [A-Za-z]+ tokens at 1499 chars.
+_MAX_QUERY_KEYWORD_LENGTH = 1499
 
 
 def _memory_doc_id(
@@ -220,74 +225,72 @@ class FirestoreMemoryService(BaseMemoryService):  # type: ignore[misc]
     words = re.findall(r"[A-Za-z]+", text.lower())
     return {word for word in words if word not in self.stop_words}
 
-  async def _search_by_keyword(
-      self, app_name: str, user_id: str, keyword: str
-  ) -> list[MemoryEntry]:
-    """Searches for events matching a single keyword."""
-    query = (
-        self.client.collection(self.memories_collection)
-        .where(filter=FieldFilter("appName", "==", app_name))
-        .where(filter=FieldFilter("userId", "==", user_id))
-        .where(filter=FieldFilter("keywords", "array_contains", keyword))
-    )
-
-    docs = await query.get()
-    entries = []
-    for doc in docs:
-      data = doc.to_dict()
-      if data and "content" in data:
-        try:
-          from google.genai import types
-
-          content = types.Content.model_validate(data["content"])
-          # Memories written before thoughts were filtered at ingest may
-          # still hold them.
-          if content.parts:
-            content.parts = [part for part in content.parts if not part.thought]
-            if not content.parts:
-              continue
-          entries.append(
-              MemoryEntry(
-                  content=content,
-                  author=data.get("author", ""),
-                  timestamp=_utils.format_timestamp(data.get("timestamp", 0.0)),
-              )
-          )
-        except Exception as e:
-          logger.warning(f"Failed to parse memory entry: {e}")
-
-    return entries
+  def _extract_query_keywords(self, text: str) -> list[str]:
+    """Extracts up to `_MAX_QUERY_KEYWORDS` indexable keywords in order."""
+    keywords: list[str] = []
+    seen: set[str] = set()
+    for match in re.finditer(r"[A-Za-z]+", text):
+      if match.end() - match.start() > _MAX_QUERY_KEYWORD_LENGTH:
+        continue
+      word = match.group(0).lower()
+      if word in self.stop_words or word in seen:
+        continue
+      seen.add(word)
+      keywords.append(word)
+      if len(keywords) == _MAX_QUERY_KEYWORDS:
+        break
+    return keywords
 
   @override
   async def search_memory(
       self, *, app_name: str, user_id: str, query: str
   ) -> SearchMemoryResponse:
-    """Searches memory for events matching the query."""
-    keywords = self._extract_keywords(query)
+    """Searches memory for events matching up to 30 leading query keywords."""
+    keywords = self._extract_query_keywords(query)
     if not keywords:
       return SearchMemoryResponse()
 
-    tasks = [
-        self._search_by_keyword(app_name, user_id, keyword)
-        for keyword in keywords
-    ]
-    results = await asyncio.gather(*tasks, return_exceptions=True)
+    firestore_query = (
+        self.client.collection(self.memories_collection)
+        .where(filter=FieldFilter("appName", "==", app_name))
+        .where(filter=FieldFilter("userId", "==", user_id))
+        .where(filter=FieldFilter("keywords", "array_contains_any", keywords))
+    )
+    docs = await firestore_query.get()
+    if not docs:
+      return SearchMemoryResponse()
 
-    seen = set()
-    memories = []
-    for result_list in results:
-      if isinstance(result_list, BaseException):
-        logger.warning(f"Memory keyword search partial failure: {result_list}")
+    seen: set[tuple[str | None, str, str | None]] = set()
+    memories: list[MemoryEntry] = []
+    for doc in docs:
+      data = doc.to_dict()
+      if not data or "content" not in data:
         continue
-      for entry in result_list:
-        content_text = ""
-        if entry.content and entry.content.parts:
-          content_text = " ".join(
-              [part.text for part in entry.content.parts if part.text]
-          )
-        key = (entry.author, content_text, entry.timestamp)
-        if key not in seen:
-          seen.add(key)
-          memories.append(entry)
+      try:
+        content = types.Content.model_validate(data["content"])
+        # Memories written before thoughts were filtered at ingest may
+        # still hold them.
+        if content.parts:
+          content.parts = [part for part in content.parts if not part.thought]
+          if not content.parts:
+            continue
+        entry = MemoryEntry(
+            content=content,
+            author=data.get("author", ""),
+            timestamp=_utils.format_timestamp(data.get("timestamp", 0.0)),
+        )
+      except Exception as e:
+        logger.warning("Failed to parse memory entry: %s", e)
+        continue
+
+      content_text = ""
+      if entry.content and entry.content.parts:
+        content_text = " ".join(
+            [part.text for part in entry.content.parts if part.text]
+        )
+      key = (entry.author, content_text, entry.timestamp)
+      if key not in seen:
+        seen.add(key)
+        memories.append(entry)
 
     return SearchMemoryResponse(memories=memories)

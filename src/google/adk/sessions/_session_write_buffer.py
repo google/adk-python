@@ -33,6 +33,7 @@ import weakref
 
 from ..errors._session_persistence_error import SessionPersistenceError
 from ..errors._stale_session_error import StaleSessionError
+from ..events._internal_metadata import is_unstored_event
 from ..events.event import Event
 from .session import Session
 from .state import State
@@ -542,12 +543,21 @@ class _SessionWriter:
 def _version_of(session: Session) -> _Version:
   """Returns the session's history and storage version.
 
-  Two session objects with the same version hold the same events, so their
-  appends can share a chain.
+  Two session objects with the same version hold the same stored events, so
+  their appends can share a chain. Events that ADK added to the live session
+  without storing them, such as a workflow node's LLM input, are left out.
+  Every other change to `events` still changes the version.
   """
-  last_event_id = session.events[-1].id if session.events else None
+  events = session.events
+  unstored = getattr(session, '_unstored_event_count', 0)
+  if unstored:
+    last_event_id = next(
+        (e.id for e in reversed(events) if not is_unstored_event(e)), None
+    )
+  else:
+    last_event_id = events[-1].id if events else None
   return (
-      len(session.events),
+      len(events) - unstored,
       last_event_id,
       session.last_update_time,
       _marker(session),
@@ -768,6 +778,29 @@ class SessionWriteBuffer:
       waited_failure = waited.failure
     await before_report()
     self._report_failure(key, waited_failure)
+
+  async def flush_for_session(
+      self,
+      session: Session,
+      before_report: Callable[[], Awaitable[None]],
+  ) -> None:
+    """Waits for `session` writes, ignoring other handles' stale errors."""
+    key = SessionKey(session.app_name, session.user_id, session.id)
+    writer = self._writers.get(key)
+    waited = writer.last_write if writer else None
+    waited_failure = None
+    if waited is not None:
+      await self._await([waited])
+      waited_failure = waited.failure
+    await before_report()
+    if not isinstance(self._failures.get(key), StaleSessionError):
+      self._report_failure(
+          key,
+          None
+          if isinstance(waited_failure, StaleSessionError)
+          else waited_failure,
+      )
+    self._check_live_session(session)
 
   async def flush_all(
       self, before_report: Callable[[], Awaitable[None]]

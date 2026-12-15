@@ -152,7 +152,11 @@ async def run_node_async(
     async with _run_invocation_lifecycle(
         invocation_context=ic,
         plugin_manager=ic.plugin_manager,
-        synthesize_abort_events=runner._synthesize_abort_events_if_needed,  # pylint: disable=protected-access
+        synthesize_abort_events=lambda ctx, keep_open: (
+            runner._synthesize_abort_events_if_needed(  # pylint: disable=protected-access
+                ctx, keep_open, flush_session=False
+            )
+        ),
         is_live_call=False,
         post_run_compaction=(
             lambda ctx: runner._run_post_invocation_compaction(  # pylint: disable=protected-access

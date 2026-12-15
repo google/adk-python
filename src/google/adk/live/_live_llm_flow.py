@@ -34,14 +34,12 @@ from ..flows.llm_flows.core._utils import copy_request_scoped_fields
 from ..flows.llm_flows.core._utils import require_run_config as _require_run_config
 from ..flows.llm_flows.tools import _live_caller
 from ..models.base_llm_connection import BaseLlmConnection
-from ..models.google_llm import Gemini
 from ..models.llm_request import LlmRequest
 from ..models.llm_response import LlmResponse
 from ..telemetry.tracing import trace_send_data
 from ..telemetry.tracing import tracer
 from ..utils._agent_mode import AgentMode
 from ..utils.context_utils import Aclosing
-from ..utils.variant_utils import GoogleLLMVariant
 from ._context_updater import ContextUpdater
 from ._flow_utils import DEFAULT_MAX_RECONNECT_ATTEMPTS
 from ._flow_utils import DEFAULT_TASK_COMPLETION_DELAY
@@ -686,18 +684,6 @@ async def run_live_flow(
           llm_request.live_connect_config.session_resumption.handle = (
               invocation_context.live_session_resumption_handle
           )
-
-          # Only set transparent=True for Vertex AI backend, as the Gemini API
-          # backend explicitly rejects it.
-          if (
-              isinstance(llm, Gemini)
-              and llm._api_backend == GoogleLLMVariant.VERTEX_AI  # pylint: disable=protected-access
-          ):
-            session_resumption = (
-                llm_request.live_connect_config.session_resumption
-            )
-            if session_resumption.transparent is None:
-              session_resumption.transparent = True
 
         # When seeding a fresh connection with prior conversation history, set
         # initial_history_in_client_content to True. This tells the Live server

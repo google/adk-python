@@ -103,6 +103,7 @@ from ...features import is_feature_enabled
 from ...telemetry import tracing
 from ...utils import _mtls_utils
 from ...utils._google_client_headers import merge_tracking_headers
+from ._session_key_utils import loop_scoped_key as _loop_scoped_key
 from .session_context import SessionContext
 
 logger = logging.getLogger('google_adk.' + __name__)
@@ -854,7 +855,10 @@ class MCPSessionManager:
     # driven from more than one event loop, so `_session_lock` (which is
     # per-loop) does not serialize those updates; a lost increment would let
     # one loop's sweep close a transport with a call in flight on another.
-    self._use_count_lock = threading.Lock()
+    # Reentrant, because a call stranded on a closed loop releases its count
+    # when it is garbage collected, which can happen on a thread that already
+    # holds this lock.
+    self._use_count_lock = threading.RLock()
 
     # Teardown tasks for sessions that have been evicted from the pool. The
     # tasks are kept referenced here so they are not garbage collected while
@@ -998,9 +1002,9 @@ class MCPSessionManager:
   def _session_key_for(self, headers: dict[str, str] | None = None) -> str:
     """Returns the pool key that ``create_session`` would use for these headers.
 
-    Two calls that produce the same key talk to the same MCP server with the
-    same effective credentials, so callers can use it to key per-connection
-    caches without duplicating the header-merging rules.
+    The key is scoped to the running event loop, since a session cannot be
+    shared across loops. Outside a running loop it is the loop-independent
+    identity key.
 
     Args:
         headers: Optional headers to merge with the connection headers, exactly
@@ -1009,7 +1013,7 @@ class MCPSessionManager:
     Returns:
         The session pool key.
     """
-    return self._generate_session_key(self._merge_headers(headers))
+    return _loop_scoped_key(self._session_identity_key(headers))
 
   def _merge_headers(
       self, additional_headers: dict[str, str] | None = None
@@ -1110,7 +1114,10 @@ class MCPSessionManager:
     )
 
   def _get_session_context(
-      self, headers: dict[str, str] | None = None
+      self,
+      headers: dict[str, str] | None = None,
+      *,
+      session_key: str | None = None,
   ) -> SessionContext | None:
     """Returns the SessionContext for the session matching the given headers.
 
@@ -1121,13 +1128,17 @@ class MCPSessionManager:
 
     Args:
         headers: Optional headers used to identify the session.
+        session_key: The pool key, if the caller already holds it. Derived from
+          the headers when omitted.
 
     Returns:
         The SessionContext if a matching session exists, None otherwise.
     """
-    return self._session_contexts.get(self._session_key_for(headers))
+    if session_key is None:
+      session_key = self._session_key_for(headers)
+    return self._session_contexts.get(session_key)
 
-  def _begin_session_use(self, headers: dict[str, str] | None = None) -> None:
+  def _begin_session_use(self, headers: dict[str, str] | None = None) -> str:
     """Records that a call against this session is starting.
 
     Idleness is measured from the end of the last call, not from when the
@@ -1137,20 +1148,34 @@ class MCPSessionManager:
 
     Args:
         headers: The headers the caller passed to ``create_session``.
+
+    Returns:
+        The pool key the call holds, to pass to ``_end_session_use``.
     """
-    session_key = self._generate_session_key(self._merge_headers(headers))
+    session_key = self._session_key_for(headers)
     with self._use_count_lock:
       self._session_use_counts[session_key] = (
           self._session_use_counts.get(session_key, 0) + 1
       )
+    return session_key
 
-  def _end_session_use(self, headers: dict[str, str] | None = None) -> None:
+  def _end_session_use(
+      self,
+      headers: dict[str, str] | None = None,
+      *,
+      session_key: str | None = None,
+  ) -> None:
     """Records that a call against this session has finished.
 
     Args:
         headers: The headers the caller passed to ``create_session``.
+        session_key: The key ``_begin_session_use`` returned. A call stranded on
+          a closed loop runs its ``finally`` when it is garbage collected, under
+          whichever loop is running then, so a key derived from the headers
+          there would release that loop's count instead.
     """
-    session_key = self._generate_session_key(self._merge_headers(headers))
+    if session_key is None:
+      session_key = self._session_key_for(headers)
     with self._use_count_lock:
       remaining = self._session_use_counts.get(session_key, 0) - 1
       if remaining > 0:
@@ -1166,6 +1191,7 @@ class MCPSessionManager:
       headers: dict[str, str] | None = None,
       *,
       session: ClientSession | None = None,
+      session_key: str | None = None,
   ) -> None:
     """Drops the pooled session for these headers and closes its transport.
 
@@ -1180,17 +1206,37 @@ class MCPSessionManager:
     failed is addressed to one the server has already forgotten and cannot be
     completed by leaving the transport open.
 
+    A dropped entry's teardown is skipped when the session's loop has
+    closed, or when no loop is running here and the session's own loop is
+    not running in another thread.
+
     Args:
         headers: The headers the caller passed to ``create_session``.
         session: The session the call actually failed on. The key alone is not
           enough to identify it: another caller failing on the same session
           discards it first and the retry pools a replacement under that same
-          key, and the replacement is live and in use by someone else. Omitted
-          means discard whatever is pooled.
+          key, and the replacement is live and in use by someone else. When the
+          key does not hold this session, such as under a subclass that pools
+          under keys of its own, the entry holding it is discarded instead, and
+          nothing is discarded when no entry holds it. Omitted means discard
+          whatever is pooled under the key.
+        session_key: The pool key to discard, if the caller already holds it.
+          Derived from the headers when omitted.
     """
-    session_key = self._generate_session_key(self._merge_headers(headers))
+    if session_key is None:
+      session_key = self._session_key_for(headers)
     entry = self._sessions.get(session_key)
-    if entry is None or (session is not None and entry[0] is not session):
+    if session is not None and (entry is None or entry[0] is not session):
+      # Only reached on the error path, so the scan does not cost a call.
+      session_key, entry = next(
+          (
+              (key, pooled)
+              for key, pooled in list(self._sessions.items())
+              if pooled[0] is session
+          ),
+          (session_key, None),
+      )
+    if entry is None:
       return
     # One atomic pop, so that two callers racing on the same dead session
     # cannot both take the entry and close the same exit stack twice.
@@ -1201,7 +1247,36 @@ class MCPSessionManager:
     )
     _, exit_stack, stored_loop = entry
     self._forget_session(session_key)
-    task = asyncio.ensure_future(
+    if stored_loop.is_closed():
+      logger.warning(
+          'Cannot schedule teardown for discarded MCP session %s: original'
+          ' event loop is closed, resources may be leaked.',
+          session_key,
+      )
+      return
+    try:
+      running_loop = asyncio.get_running_loop()
+    except RuntimeError:
+      if stored_loop.is_running():
+        # The session's loop runs in another thread; tear down there.
+        coro = self._close_exit_stack(session_key, exit_stack, stored_loop)
+        try:
+          asyncio.run_coroutine_threadsafe(coro, stored_loop)
+        except RuntimeError:
+          coro.close()
+          logger.warning(
+              'Cannot schedule teardown for discarded MCP session %s: original'
+              ' event loop closed before teardown could be scheduled.',
+              session_key,
+          )
+        return
+      logger.warning(
+          'Cannot schedule teardown for discarded MCP session %s: no running'
+          ' event loop.',
+          session_key,
+      )
+      return
+    task = running_loop.create_task(
         self._close_exit_stack(session_key, exit_stack, stored_loop)
     )
     self._eviction_tasks.add(task)
@@ -1302,8 +1377,9 @@ class MCPSessionManager:
     """Closes pooled sessions that have been idle past the TTL.
 
     Must be called from inside the ``_session_lock`` critical section. Stdio
-    pools are skipped: they use a single constant key backed by a local
-    subprocess whose lifetime should not be driven by pool pressure.
+    pools are skipped: they hold one local subprocess per live event loop,
+    each under its loop-scoped key, and a subprocess's lifetime should not be
+    driven by pool pressure. Their entries are dropped once their loop closes.
 
     Sessions with a call in flight are skipped, however long that call has
     been running.
@@ -1456,8 +1532,7 @@ class MCPSessionManager:
     # Merge headers once at the beginning
     merged_headers = self._merge_headers(headers)
 
-    # Generate session key using merged headers
-    session_key = self._generate_session_key(merged_headers)
+    session_key = _loop_scoped_key(self._generate_session_key(merged_headers))
 
     # Use async lock to prevent race conditions
     async with self._session_lock:
@@ -1466,6 +1541,9 @@ class MCPSessionManager:
       if debug_list is not None:
         self._set_active_debug_list(session_key, debug_list)
 
+      # Forget closed loops first, so the sweep never schedules a teardown
+      # that their loop can no longer run.
+      self._forget_closed_loop_sessions()
       self._evict_idle_sessions(keep_key=session_key)
 
       # Check if we have an existing session
@@ -1496,9 +1574,9 @@ class MCPSessionManager:
           self._session_last_used[session_key] = time.monotonic()
           return session
         else:
-          # Session is disconnected, dead, or from a different loop; clean up.
+          # Session is disconnected or dead; clean up.
           logger.info(
-              'Cleaning up session (disconnected or different loop): %s',
+              'Cleaning up disconnected or dead session: %s',
               session_key,
           )
           await self._cleanup_session(session_key, exit_stack, stored_loop)
@@ -1511,6 +1589,7 @@ class MCPSessionManager:
           self._connection_params, 'sse_read_timeout', None
       )
 
+      pooled = False
       try:
         mtls_transport = await self._get_mtls_transport()
         client = self._create_client(
@@ -1547,6 +1626,7 @@ class MCPSessionManager:
             exit_stack,
             asyncio.get_running_loop(),
         )
+        pooled = True
         # Track the SessionContext in a sibling dict so McpTool can call
         # `_run_guarded` on it. Stored separately to avoid changing the
         # shape of `_sessions` (which is a public-ish internal surface).
@@ -1565,6 +1645,11 @@ class MCPSessionManager:
                 'Error during session creation cleanup: %s', exit_stack_error
             )
         raise ConnectionError(f'Failed to create MCP session: {e}') from e
+      finally:
+        if not pooled:
+          # Nothing was pooled under this key, so drop what the attempt left,
+          # even when it was cancelled.
+          self._forget_session(session_key)
 
   def __getstate__(self) -> dict[str, Any]:
     """Custom pickling to exclude non-picklable runtime objects."""
@@ -1603,7 +1688,7 @@ class MCPSessionManager:
     self._session_id_to_key = {}
     self._active_debug_lists = {}
     self._lock_map_lock = threading.Lock()
-    self._use_count_lock = threading.Lock()
+    self._use_count_lock = threading.RLock()
     # If _errlog was removed during pickling, default to sys.stderr
     if not hasattr(self, '_errlog') or self._errlog is None:
       self._errlog = sys.stderr
@@ -1613,7 +1698,10 @@ class MCPSessionManager:
     current_loop = asyncio.get_running_loop()
     async with self._session_lock:
       for session_key in list(self._sessions.keys()):
-        _, exit_stack, stored_loop = self._sessions[session_key]
+        entry = self._sessions.pop(session_key, None)
+        if entry is None:
+          continue
+        _, exit_stack, stored_loop = entry
         await self._cleanup_session(session_key, exit_stack, stored_loop)
 
       # Detached eviction teardowns are still in flight. Only the ones on this
@@ -1629,7 +1717,7 @@ class MCPSessionManager:
           if task.get_loop() is current_loop
       ]
 
-      for transport in self._mtls_transports.values():
+      for transport in list(self._mtls_transports.values()):
         await transport.aclose()
       self._mtls_transports.clear()
       self._mtls_probe_failed_at.clear()
@@ -1639,6 +1727,78 @@ class MCPSessionManager:
     # first place.
     if pending:
       await asyncio.gather(*pending, return_exceptions=True)
+
+  def _session_identity_key(self, headers: dict[str, str] | None = None) -> str:
+    """Returns the loop-independent identity key for these headers.
+
+    Two calls that produce the same key talk to the same MCP server with the
+    same effective credentials, so callers can use it to key per-connection
+    caches without duplicating the header-merging rules.
+
+    Args:
+        headers: Optional headers to merge with the connection headers, exactly
+          as they would be passed to ``create_session``.
+
+    Returns:
+        The loop-independent session key.
+    """
+    return self._generate_session_key(self._merge_headers(headers))
+
+  def _forget_closed_loop_sessions(self) -> None:
+    """Drops pooled sessions and per-loop state whose event loop has closed.
+
+    Pool keys are per loop, so nothing reuses or replaces these entries, and
+    the idle sweep skips stdio pools. A closed loop cannot run the teardown.
+
+    A loop takes its lock from `_session_lock` before it pools anything, so
+    every closed loop is among the keys of `_session_lock_map`. While none has
+    closed, this costs one `is_closed()` per loop and per pending eviction
+    task rather than a pass over the pool.
+    """
+    if self._eviction_tasks:
+      for task in list(self._eviction_tasks):
+        if task.get_loop().is_closed():
+          self._eviction_tasks.discard(task)
+    with self._lock_map_lock:
+      closed_loops = [
+          loop for loop in self._session_lock_map if loop.is_closed()
+      ]
+    if not closed_loops:
+      return
+
+    # `closed_loops` keeps each loop alive until this returns, so no new loop
+    # can take one of these ids while entries are matched against it.
+    closed_ids = {id(loop) for loop in closed_loops}
+    for loop in closed_loops:
+      self._mtls_transports.pop(loop, None)
+      self._mtls_probe_failed_at.pop(loop, None)
+    for session_key, (_, _, stored_loop) in list(self._sessions.items()):
+      if id(stored_loop) in closed_ids:
+        if self._sessions.pop(session_key, None) is not None:
+          logger.info(
+              'Dropping MCP session whose event loop is closed: %s', session_key
+          )
+        self._forget_session(session_key)
+
+    # State that never reached the pool, such as the use count of a call that
+    # never finished, names its loop only in its key.
+    suffixes = tuple(f'@loop{loop_id}' for loop_id in closed_ids)
+    with self._use_count_lock:
+      for key in list(self._session_use_counts):
+        if key.endswith(suffixes):
+          self._session_use_counts.pop(key, None)
+    for key in list(self._active_debug_lists):
+      if key.endswith(suffixes):
+        self._active_debug_lists.pop(key, None)
+    for session_id, key in list(self._session_id_to_key.items()):
+      if key.endswith(suffixes):
+        self._session_id_to_key.pop(session_id, None)
+    # Remove closed loops from `_session_lock_map` only after their entries are
+    # cleared so a concurrent sweep on another live loop does not return early
+    # while closed-loop sessions are still in `_sessions`.
+    with self._lock_map_lock:
+      for loop in closed_loops:
+        self._session_lock_map.pop(loop, None)
 
 
 SseServerParams = SseConnectionParams
