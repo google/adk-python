@@ -28,27 +28,42 @@ import copy
 import datetime
 import gc
 import logging
+import pathlib
 import random
+import sqlite3
 import threading
 from typing import Any
 from unittest import mock
+import warnings
+import weakref
 
 from google.adk import platform as adk_platform
+from google.adk.agents.llm_agent import LlmAgent
 from google.adk.errors import SessionPersistenceError
 from google.adk.errors import StaleSessionError
 from google.adk.errors.session_not_found_error import SessionNotFoundError
+from google.adk.events._internal_metadata import add_unstored_event
+from google.adk.events._internal_metadata import remove_unstored_event
 from google.adk.events.event import Event
 from google.adk.events.event_actions import EventActions
 from google.adk.platform.thread import create_thread
+from google.adk.runners import Runner
+from google.adk.sessions import _session_write_buffer
 from google.adk.sessions import BufferedSessionService
 from google.adk.sessions import BufferedSessionServiceConfig
 from google.adk.sessions import DatabaseSessionService
 from google.adk.sessions import InMemorySessionService
 from google.adk.sessions.base_session_service import GetSessionConfig
 from google.adk.sessions.session import Session
+from google.adk.sessions.sqlite_session_service import SqliteSessionService
+from google.adk.workflow import node
 from google.adk.workflow import RetryConfig
+from google.adk.workflow import START
+from google.adk.workflow import Workflow
 from google.genai import types
 import pytest
+
+from .. import testing_utils
 
 _APP = 'app'
 _USER = 'user'
@@ -154,6 +169,15 @@ async def _flush(
   await service.flush_session(
       app_name=_APP, user_id=user_id, session_id=session_id
   )
+
+
+def _collect(ref: weakref.ref[Any]) -> None:
+  """Collects garbage until `ref` is cleared, for a few passes at most."""
+  # How many passes an object takes depends on the collector.
+  for _ in range(5):
+    gc.collect()
+    if ref() is None:
+      return
 
 
 async def _started(task: asyncio.Task[Any]) -> None:
@@ -1906,6 +1930,23 @@ def test_idle_service_moves_to_the_running_loop():
   assert store.stored_ids() == ['e1', 'e2']
 
 
+def test_idle_service_does_not_keep_its_closed_loop_alive():
+  """A service with no writes in flight lets its closed loop be collected."""
+  service = _service()
+  loops: list[weakref.ref[asyncio.AbstractEventLoop]] = []
+
+  async def append_and_flush() -> None:
+    loops.append(weakref.ref(asyncio.get_running_loop()))
+    session = await _create(service)
+    await service.append_event(session, _event('e1'))
+    await _flush(service)
+
+  asyncio.run(append_and_flush())
+  _collect(loops[0])
+
+  assert loops[0]() is None
+
+
 def test_writes_cut_off_by_the_loop_ending_are_reported_on_the_next_loop():
   """Writes canceled when their loop ends are reported on the next loop."""
   store = _Store()
@@ -2006,6 +2047,190 @@ def test_aclose_cut_off_without_writes_left_is_redone_on_the_next_loop():
   asyncio.run(asyncio.wait_for(service.aclose(), timeout=5))
 
   assert len(flushing) == 2
+
+
+def test_aclose_cut_off_and_collected_with_its_loop_is_redone_on_the_next_loop():
+  """A close whose loop was garbage collected while it flushed is redone."""
+  flushing = []
+
+  class _SlowFlush(_Store):
+
+    async def flush(self, **kwargs: Any) -> None:
+      flushing.append(True)
+      if len(flushing) == 1:
+        await asyncio.Event().wait()
+
+  service = _service(_SlowFlush())
+  loop = asyncio.new_event_loop()
+  loop_ref = weakref.ref(loop)
+
+  async def start_closing() -> None:
+    closing = asyncio.create_task(service.aclose())
+    while not flushing:
+      await asyncio.sleep(0)
+    assert not closing.done()
+
+  loop.run_until_complete(start_closing())
+  loop.close()
+  del loop
+  _collect(loop_ref)
+  assert loop_ref() is None
+
+  asyncio.run(asyncio.wait_for(service.aclose(), timeout=5))
+
+  assert len(flushing) == 2
+
+
+def test_aclose_collected_while_retired_writers_drop_writes_is_redone():
+  """A close collected while writer tasks are still pending is redone.
+
+  Writers that failed and were retired still drop their queued writes, each
+  after the shared-state write before it, when the loop stops. The close is
+  then collected while it flushes the store, with those tasks not done.
+  """
+  flushing = []
+
+  class _SlowFlush(_Store):
+
+    async def flush(self, **kwargs: Any) -> None:
+      flushing.append(True)
+      if len(flushing) == 1:
+        await asyncio.Event().wait()
+
+  store = _SlowFlush()
+  service = _service(store, max_attempts=1)
+  loop = asyncio.new_event_loop()
+
+  async def start_closing() -> None:
+    held = await _create(service, 'held')
+    # Enough writers that some still wait when the loop stops.
+    sessions = [await _create(service, f'f{i}') for i in range(10)]
+    gate = store.hold('held')
+    await service.append_event(held, _event('h', **{'user:k': -1}))
+    for i, session in enumerate(sessions):
+      store.failures.append(RuntimeError('unavailable'))
+      await service.append_event(session, _event(f'a{i}'))
+      # Waits for the write to `user:k` before it, of `held` or of `f{i-1}`.
+      await service.append_event(session, _event(f'b{i}', **{'user:k': i}))
+      while f'a{i}' not in store.attempts:
+        await asyncio.sleep(0)
+      # Reporting the failure retires the writer while its task still runs.
+      with pytest.raises(SessionPersistenceError):
+        await service.append_event(session, _event(f'c{i}'))
+    closing = asyncio.create_task(service.aclose())
+    await _started(closing)
+    gate.set()
+    while not flushing:
+      await asyncio.sleep(0)
+
+  loop.run_until_complete(start_closing())
+  loop.close()
+  del loop
+  gc.collect()
+
+  asyncio.run(asyncio.wait_for(service.aclose(), timeout=5))
+
+  assert len(flushing) == 2
+
+
+def test_aclose_collected_while_another_waits_does_not_keep_its_loop_alive():
+  """A collected close lets its loop go, even if another close waited on it."""
+  flushing = []
+
+  class _SlowFlush(_Store):
+
+    async def flush(self, **kwargs: Any) -> None:
+      flushing.append(True)
+      if len(flushing) == 1:
+        await asyncio.Event().wait()
+
+  service = _service(_SlowFlush())
+  loop = asyncio.new_event_loop()
+  loop_ref = weakref.ref(loop)
+
+  async def start_closing_twice() -> None:
+    first = asyncio.create_task(service.aclose())
+    while not flushing:
+      await asyncio.sleep(0)
+    second = asyncio.create_task(service.aclose())
+    await _started(second)
+    assert not first.done()
+
+  loop.run_until_complete(start_closing_twice())
+  loop.close()
+  del loop
+  _collect(loop_ref)
+  assert loop_ref() is None
+
+  asyncio.run(asyncio.wait_for(service.aclose(), timeout=5))
+
+  assert len(flushing) == 2
+
+
+def test_aclose_another_waits_on_does_not_keep_its_stopped_loop_alive():
+  """A loop stopped during a close that another close waits on is collected.
+
+  The loop is never closed, so its timer still references the first close,
+  which is therefore not collected on its own.
+  """
+  flushing = []
+
+  class _SlowFlush(_Store):
+
+    async def flush(self, **kwargs: Any) -> None:
+      flushing.append(True)
+      if len(flushing) == 1:
+        await asyncio.sleep(3600)
+
+  service = _service(_SlowFlush())
+  loop = asyncio.new_event_loop()
+  loop_ref = weakref.ref(loop)
+
+  async def start_closing_twice() -> None:
+    first = asyncio.create_task(service.aclose())
+    while not flushing:
+      await asyncio.sleep(0)
+    second = asyncio.create_task(service.aclose())
+    await _started(second)
+    assert not first.done()
+
+  loop.run_until_complete(start_closing_twice())
+  del loop
+  with warnings.catch_warnings():
+    # The loop is collected without having been closed.
+    warnings.simplefilter('ignore', ResourceWarning)
+    _collect(loop_ref)
+  assert loop_ref() is None
+
+  asyncio.run(asyncio.wait_for(service.aclose(), timeout=5))
+
+  assert len(flushing) == 2
+
+
+def test_closed_service_does_not_keep_its_closed_loop_alive():
+  """A service whose close another call waited for lets its loop go."""
+  store = _Store()
+  service = _service(store)
+  loops: list[weakref.ref[asyncio.AbstractEventLoop]] = []
+
+  async def close_twice() -> None:
+    loops.append(weakref.ref(asyncio.get_running_loop()))
+    session = await _create(service)
+    gate = store.hold()
+    await service.append_event(session, _event('e1'))
+    first = asyncio.create_task(service.aclose())
+    await _started(first)
+    second = asyncio.create_task(service.aclose())
+    await _started(second)
+    gate.set()
+    await asyncio.gather(first, second)
+
+  asyncio.run(close_twice())
+  store.gates.clear()
+  store.started.clear()
+  _collect(loops[0])
+
+  assert loops[0]() is None
 
 
 def test_closed_loop_collected_later_leaves_the_service_working():
@@ -2398,6 +2623,70 @@ async def test_mock_store_without_append_events_defined_is_not_batched():
 
   assert store.append_event.await_count == 3
   store.append_events.assert_not_called()
+
+
+async def test_flush_sqlite_store_stores_a_queued_batch_all_or_none(
+    tmp_path: pathlib.Path,
+) -> None:
+  """SqliteSessionService stores a session's queued events in one transaction."""
+  store = SqliteSessionService(str(tmp_path / 'sessions.db'))
+  service = BufferedSessionService(
+      store,
+      config=BufferedSessionServiceConfig(
+          max_write_delay=datetime.timedelta(hours=1)
+      ),
+  )
+  session = await _create(service)
+  await service.append_event(session, _event('dup'))
+  await service.append_event(session, _event('dup'))
+
+  with pytest.raises(SessionPersistenceError) as raised:
+    await _flush(service)
+
+  assert isinstance(raised.value.__cause__, sqlite3.IntegrityError)
+  stored = await store.get_session(
+      app_name=_APP, user_id=_USER, session_id='s1'
+  )
+  assert not stored.events
+
+
+async def test_flush_sqlite_subclass_overriding_append_event_is_not_batched(
+    tmp_path: pathlib.Path,
+) -> None:
+  """A subclass overriding append_event gets single events, so retries work."""
+
+  class _FailsSecondAppendOnce(SqliteSessionService):
+
+    def __init__(self, db_path: str) -> None:
+      super().__init__(db_path)
+      self.attempts: list[str] = []
+
+    async def append_event(self, session: Session, event: Event) -> Event:
+      self.attempts.append(event.id)
+      if self.attempts == ['e1', 'e2']:
+        raise sqlite3.OperationalError('database is locked')
+      return await super().append_event(session, event)
+
+  store = _FailsSecondAppendOnce(str(tmp_path / 'sessions.db'))
+  service = BufferedSessionService(
+      store,
+      config=BufferedSessionServiceConfig(
+          retry_config=RetryConfig(max_attempts=3, initial_delay=0.0),
+          max_write_delay=datetime.timedelta(hours=1),
+      ),
+  )
+  session = await _create(service)
+  await service.append_event(session, _event('e1'))
+  await service.append_event(session, _event('e2'))
+  await service.append_event(session, _event('e3'))
+
+  await _flush(service)
+
+  stored = await store.get_session(
+      app_name=_APP, user_id=_USER, session_id='s1'
+  )
+  assert store.attempts == ['e1', 'e2', 'e2', 'e3']
+  assert [e.id for e in stored.events] == ['e1', 'e2', 'e3']
 
 
 async def test_flush_one_session_sends_the_earlier_change_it_follows():
@@ -2827,3 +3116,75 @@ async def test_logs_name_only_the_error_type(caplog: pytest.LogCaptureFixture):
 
   assert 'RuntimeError' in caplog.text
   assert 'secret user data' not in caplog.text
+
+
+@pytest.mark.parametrize('first_node_delay', [0.0, 0.05])
+async def test_workflow_llm_agent_node_events_are_stored(
+    first_node_delay: float,
+):
+  """A single_turn LlmAgent node's input does not make later writes stale.
+
+  The wrapper puts the node input into the live session's events for the
+  model request, but never stores it. That must not change the session's
+  storage version, or the next append starts a new chain from an old
+  storage marker and the store rejects it as stale.
+  """
+  database = DatabaseSessionService('sqlite+aiosqlite:///:memory:')
+  service = BufferedSessionService(
+      database,
+      config=BufferedSessionServiceConfig(
+          retry_config=RetryConfig(max_attempts=1)
+      ),
+  )
+
+  @node(name='first')
+  async def first(node_input):
+    await asyncio.sleep(first_node_delay)
+    return 'A'
+
+  @node(name='last')
+  def last(node_input):
+    return 'C'
+
+  llm = LlmAgent(
+      name='llm', model=testing_utils.MockModel.create(['model says hi'])
+  )
+  workflow = Workflow(name='wf', edges=[(START, first, llm, last)])
+  runner = Runner(app_name=_APP, agent=workflow, session_service=service)
+  await _create(service)
+
+  async for _ in runner.run_async(
+      user_id=_USER, session_id='s1', new_message=types.UserContent('go')
+  ):
+    pass
+  await _flush(service)
+
+  stored = await database.get_session(
+      app_name=_APP, user_id=_USER, session_id='s1'
+  )
+  # Events with tied timestamps can come back in any order.
+  assert sorted(e.author for e in stored.events) == sorted(
+      ['user', 'wf', 'llm', 'wf']
+  )
+  assert not any(e.author == 'user' and e.node_info.path for e in stored.events)
+  await database.close()
+
+
+def test_version_leaves_out_unstored_events():
+  """Unstored events do not change the version; other edits still do."""
+  session = Session(id='s1', app_name=_APP, user_id=_USER)
+  session.events.extend([_event('e1'), _event('e2')])
+  version = _session_write_buffer._version_of(session)
+
+  appended = Event(author='user')
+  add_unstored_event(session, appended)
+  inserted = Event(author='user')
+  add_unstored_event(session, inserted, 0)
+  assert _session_write_buffer._version_of(session) == version
+
+  remove_unstored_event(session, appended)
+  remove_unstored_event(session, inserted)
+  assert _session_write_buffer._version_of(session) == version
+
+  session.events.insert(0, _event('direct'))
+  assert _session_write_buffer._version_of(session) != version

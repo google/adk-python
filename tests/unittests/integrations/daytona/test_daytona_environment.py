@@ -360,3 +360,33 @@ async def test_read_file_raises_file_not_found_on_daytona_not_found(
 
   with pytest.raises(FileNotFoundError):
     await env.read_file("missing.txt")
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "../../etc/passwd",
+        "/workspaces/../../etc/passwd",
+        "//workspaces/../../etc/passwd",
+    ],
+)
+async def test_read_file_rejects_path_escape(daytona_patch, sandbox, path):
+  """Model-supplied '..' paths cannot resolve outside the sandbox workspace."""
+  env = DaytonaEnvironment()
+  await env.initialize()
+
+  with pytest.raises(ValueError, match="escapes working directory"):
+    await env.read_file(path)
+
+  sandbox.refresh_activity.assert_not_awaited()
+  sandbox.fs.download_file.assert_not_awaited()
+
+
+async def test_read_file_normalizes_relative_path(daytona_patch, sandbox):
+  sandbox.fs.download_file.return_value = b"x"
+  env = DaytonaEnvironment()
+  await env.initialize()
+
+  await env.read_file("sub/../notes.txt")
+
+  sandbox.fs.download_file.assert_awaited_once_with("/workspaces/notes.txt")

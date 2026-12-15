@@ -174,6 +174,7 @@ def test_request_kwargs_use_responses_api_shape():
   kwargs = llm._get_response_create_kwargs(llm_request, stream=False)
 
   assert kwargs['model'] == 'gpt-4o'
+  # Chained request: the prompt stays top-level (see the tests below).
   assert kwargs['instructions'] == 'You are concise.'
   assert kwargs['previous_response_id'] == 'resp_previous'
   assert kwargs['stream'] is False
@@ -204,6 +205,153 @@ def test_request_kwargs_use_responses_api_shape():
       },
       'strict': False,
   }]
+
+
+_USER_HI = {
+    'type': 'message',
+    'role': 'user',
+    'content': [{'type': 'input_text', 'text': 'Hi'}],
+}
+_DEVELOPER_PROMPT = {
+    'type': 'message',
+    'role': 'developer',
+    'content': 'You are concise.',
+}
+
+
+def _system_prompt_request(
+    system_instruction: str | None = 'You are concise.',
+    previous_interaction_id: str | None = None,
+) -> LlmRequest:
+  return LlmRequest(
+      model='gpt-4o',
+      previous_interaction_id=previous_interaction_id,
+      contents=[
+          types.Content(role='user', parts=[types.Part.from_text(text='Hi')])
+      ],
+      config=types.GenerateContentConfig(system_instruction=system_instruction),
+  )
+
+
+def test_system_instruction_sent_as_leading_developer_message():
+  """Without chaining, the prompt is input[0] (cacheable on GPT-6.2+)."""
+  llm = OpenAIResponsesLlm(model='gpt-4o')
+
+  kwargs = llm._get_response_create_kwargs(
+      _system_prompt_request(), stream=False
+  )
+
+  assert 'instructions' not in kwargs
+  assert 'previous_response_id' not in kwargs
+  assert kwargs['input'] == [_DEVELOPER_PROMPT, _USER_HI]
+
+
+def test_system_instruction_top_level_when_chained_by_previous_interaction():
+  """Chained turns keep top-level instructions so input copies don't pile up."""
+  llm = OpenAIResponsesLlm(model='gpt-4o')
+
+  kwargs = llm._get_response_create_kwargs(
+      _system_prompt_request(previous_interaction_id='resp_previous'),
+      stream=False,
+  )
+
+  assert kwargs['instructions'] == 'You are concise.'
+  assert kwargs['previous_response_id'] == 'resp_previous'
+  assert kwargs['input'] == [_USER_HI]
+
+
+def test_system_instruction_top_level_when_chained_by_extra_request_args():
+  """previous_response_id from extra_request_args also counts as chaining."""
+  llm = OpenAIResponsesLlm(
+      model='gpt-4o',
+      extra_request_args={'previous_response_id': 'resp_extra'},
+  )
+
+  kwargs = llm._get_response_create_kwargs(
+      _system_prompt_request(), stream=False
+  )
+
+  assert kwargs['instructions'] == 'You are concise.'
+  assert kwargs['previous_response_id'] == 'resp_extra'
+  assert kwargs['input'] == [_USER_HI]
+
+
+def test_system_instruction_top_level_when_chained_by_conversation():
+  """A conversation stores input items too, so it counts as chaining."""
+  llm = OpenAIResponsesLlm(
+      model='gpt-4o', extra_request_args={'conversation': 'conv_123'}
+  )
+
+  kwargs = llm._get_response_create_kwargs(
+      _system_prompt_request(), stream=False
+  )
+
+  assert kwargs['instructions'] == 'You are concise.'
+  assert kwargs['conversation'] == 'conv_123'
+  assert kwargs['input'] == [_USER_HI]
+
+
+@pytest.mark.parametrize('system_instruction', [None, ''])
+@pytest.mark.parametrize('previous_interaction_id', [None, 'resp_previous'])
+def test_no_system_instruction_adds_no_developer_message(
+    system_instruction, previous_interaction_id
+):
+  """An unset or empty prompt sends neither instructions nor a developer item."""
+  llm = OpenAIResponsesLlm(model='gpt-4o')
+
+  kwargs = llm._get_response_create_kwargs(
+      _system_prompt_request(
+          system_instruction=system_instruction,
+          previous_interaction_id=previous_interaction_id,
+      ),
+      stream=False,
+  )
+
+  assert 'instructions' not in kwargs
+  assert kwargs['input'] == [_USER_HI]
+
+
+def test_extra_request_args_instructions_replaces_system_instruction():
+  """extra_request_args['instructions'] overrides the prompt, not doubles it."""
+  llm = OpenAIResponsesLlm(
+      model='gpt-4o', extra_request_args={'instructions': 'Override.'}
+  )
+
+  kwargs = llm._get_response_create_kwargs(
+      _system_prompt_request(), stream=False
+  )
+
+  assert kwargs['instructions'] == 'Override.'
+  assert kwargs['input'] == [_USER_HI]
+
+
+def test_extra_request_args_instructions_none_suppresses_system_instruction():
+  """extra_request_args={'instructions': None} still drops the prompt."""
+  llm = OpenAIResponsesLlm(
+      model='gpt-4o', extra_request_args={'instructions': None}
+  )
+
+  kwargs = llm._get_response_create_kwargs(
+      _system_prompt_request(), stream=False
+  )
+
+  assert 'instructions' not in kwargs
+  assert kwargs['input'] == [_USER_HI]
+
+
+def test_extra_request_args_input_keeps_system_instruction_top_level():
+  """A caller-supplied input replaces ours, so the prompt stays top-level."""
+  custom_input = [{'type': 'message', 'role': 'user', 'content': 'Custom'}]
+  llm = OpenAIResponsesLlm(
+      model='gpt-4o', extra_request_args={'input': custom_input}
+  )
+
+  kwargs = llm._get_response_create_kwargs(
+      _system_prompt_request(), stream=False
+  )
+
+  assert kwargs['instructions'] == 'You are concise.'
+  assert kwargs['input'] == custom_input
 
 
 def test_reasoning_request_kwargs_pass_reasoning_options_and_drop_sampling():
@@ -1604,8 +1752,8 @@ def test_azure_api_key_env_fallback(monkeypatch):
   assert client_cls.call_args.kwargs['api_key'] == 'env-key'
 
 
-def test_extra_request_args_override_and_merge_extra_body():
-  """extra_request_args overrides kwargs but merges (not clobbers) extra_body."""
+def test_extra_request_args_override_kwargs_and_pass_extra_body():
+  """extra_request_args overrides kwargs and passes extra_body through."""
   llm = OpenAIResponsesLlm(
       model='gpt-5',
       extra_request_args={'temperature': 0.9, 'extra_body': {'foo': 'bar'}},
@@ -1615,7 +1763,30 @@ def test_extra_request_args_override_and_merge_extra_body():
   )
 
   assert kwargs['temperature'] == 0.9
-  assert kwargs['extra_body'] == {'stop': ['STOP'], 'foo': 'bar'}
+  assert kwargs['extra_body'] == {'foo': 'bar'}
+
+
+@pytest.mark.parametrize(
+    'llm',
+    [
+        OpenAIResponsesLlm(model='gpt-4o-mini'),
+        AzureOpenAIResponsesLlm(
+            model='deployment',
+            azure_endpoint='https://example.openai.azure.com/',
+        ),
+    ],
+    ids=['openai', 'azure'],
+)
+def test_stop_sequences_are_dropped_with_warning(llm, caplog):
+  """The Responses API has no stop parameter, so stop_sequences is dropped."""
+  with caplog.at_level(logging.WARNING):
+    kwargs = llm._get_response_create_kwargs(
+        _user_request(stop_sequences=['STOP']), stream=False
+    )
+
+  assert 'stop' not in kwargs
+  assert 'stop' not in kwargs.get('extra_body', {})
+  assert 'Ignoring stop_sequences' in caplog.text
 
 
 def test_structured_output_schema_name_is_sanitized():

@@ -214,7 +214,7 @@ class TypeHintHelper:
       items_type = TypeHintHelper._get_schema_type(schema.items)
 
       if items_type == 'object':
-        return 'List[Dict[str, Any]]'
+        return 'list[dict[str, Any]]'
       else:
         type_map = {
             'integer': 'int',
@@ -222,9 +222,9 @@ class TypeHintHelper:
             'boolean': 'bool',
             'string': 'str',
         }
-        return f"List[{type_map.get(items_type or '', 'Any')}]"
+        return f"list[{type_map.get(items_type or '', 'Any')}]"
     elif param_type == 'object':
-      return 'Dict[str, Any]'
+      return 'dict[str, Any]'
     else:
       return 'Any'
 

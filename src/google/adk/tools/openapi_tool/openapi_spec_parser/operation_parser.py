@@ -295,7 +295,7 @@ class OperationParser:
 
   # Public API, so the return stays `Any` rather than the true `object`.
   def get_return_type_value(self) -> Any:
-    """Returns the return type value (like str, int, List[str], etc.)."""
+    """Returns the return type value (like str, int, list[str], etc.)."""
     return self._require_return_value().type_value
 
   def get_parameters(self) -> list[ApiParameter]:

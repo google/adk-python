@@ -29,8 +29,9 @@ from google.adk.flows.llm_flows.base_llm_flow import BaseLlmFlow
 from google.adk.live import _live_llm_flow
 from google.adk.live import LiveRequest
 from google.adk.live import LiveRequestQueue
-from google.adk.live._flow_utils import _ReconnectMode
-from google.adk.live._flow_utils import _ReconnectSentinel
+from google.adk.live._context_updater import ContextUpdater
+from google.adk.live._flow_utils import ReconnectMode
+from google.adk.live._flow_utils import ReconnectSentinel
 from google.adk.models.llm_request import LlmRequest
 from google.adk.models.llm_response import LlmResponse
 from google.adk.tools.function_tool import FunctionTool
@@ -144,9 +145,15 @@ async def _collect_receive(
   llm_request = llm_request if llm_request is not None else LlmRequest()
   events = []
   try:
+    context_updater = ContextUpdater(
+        flow=flow,
+        llm_connection=connection,
+        invocation_context=invocation_context,
+        llm_request=llm_request,
+    )
     async with testing_utils.Aclosing(
         _live_llm_flow.receive_from_model(
-            flow, connection, invocation_context, llm_request
+            flow, connection, invocation_context, llm_request, context_updater
         )
     ) as agen:
       async for event in agen:
@@ -187,11 +194,19 @@ async def _drive_send(flow, invocation_context, requests, llm_request=None):
   invocation_context.live_request_queue.close()
   connection = _fake_send_connection()
   try:
+    llm_request = llm_request if llm_request is not None else LlmRequest()
+    context_updater = ContextUpdater(
+        flow=flow,
+        llm_connection=connection,
+        invocation_context=invocation_context,
+        llm_request=llm_request,
+    )
     await _live_llm_flow.send_to_model(
         flow,
         connection,
         invocation_context,
-        llm_request if llm_request is not None else LlmRequest(),
+        llm_request,
+        context_updater,
     )
   finally:
     consumer.cancel()
@@ -530,8 +545,8 @@ async def test_blocked_spoken_input_restarts_the_session():
 
   events, _ = await _collect_receive(_Flow(), invocation_context, connection)
 
-  assert isinstance(events[-1], _ReconnectSentinel)
-  assert events[-1].mode is _ReconnectMode.RESTART
+  assert isinstance(events[-1], ReconnectSentinel)
+  assert events[-1].mode is ReconnectMode.RESTART
 
 
 # --- After model callback: model output -------------------------------------
@@ -674,8 +689,8 @@ async def test_blocked_model_output_restarts_the_session():
 
   events, _ = await _collect_receive(_Flow(), invocation_context, connection)
 
-  assert isinstance(events[-1], _ReconnectSentinel)
-  assert events[-1].mode is _ReconnectMode.RESTART
+  assert isinstance(events[-1], ReconnectSentinel)
+  assert events[-1].mode is ReconnectMode.RESTART
 
 
 @pytest.mark.asyncio
@@ -690,8 +705,8 @@ async def test_blocked_model_output_suppresses_remaining_turn():
 
   events, _ = await _collect_receive(_Flow(), invocation_context, connection)
 
-  assert isinstance(events[-1], _ReconnectSentinel)
-  assert events[-1].mode is _ReconnectMode.RESTART
+  assert isinstance(events[-1], ReconnectSentinel)
+  assert events[-1].mode is ReconnectMode.RESTART
   assert not [event for event in events if event.output_transcription]
   assert _event_texts([event for event in events if event.turn_complete]) == [
       'blocked'
@@ -752,7 +767,7 @@ async def test_clean_turn_passes_through_unchanged():
 
   assert len(after_seen) == 2
   assert before_seen == []
-  assert not any(isinstance(event, _ReconnectSentinel) for event in events)
+  assert not any(isinstance(event, ReconnectSentinel) for event in events)
   assert [
       event.output_transcription.text
       for event in events
@@ -771,7 +786,7 @@ async def test_turn_without_callbacks_passes_through_unchanged():
 
   events, _ = await _collect_receive(_Flow(), invocation_context, connection)
 
-  assert not any(isinstance(event, _ReconnectSentinel) for event in events)
+  assert not any(isinstance(event, ReconnectSentinel) for event in events)
   assert [
       event.output_transcription.text
       for event in events
