@@ -3224,6 +3224,7 @@ class _SpanRecord:
   parent_span_id: Optional[str] = None
   invocation_id: Optional[str] = None
   session_id: Optional[str] = None
+  agent_name: Optional[str] = None
 
 
 _span_records_ctx: contextvars.ContextVar[Optional[list[_SpanRecord]]] = (
@@ -3257,6 +3258,15 @@ def _safe_session_id(callback_context: CallbackContext) -> Optional[str]:
   except Exception:  # pylint: disable=broad-except
     return None
   return session_id if isinstance(session_id, str) and session_id else None
+
+
+def _safe_agent_name(agent: object) -> str | None:
+  """Best-effort read of agent.name from an agent instance."""
+  try:
+    agent_name = getattr(agent, "name", None)
+  except Exception:  # pylint: disable=broad-except
+    return None
+  return agent_name if isinstance(agent_name, str) and agent_name else None
 
 
 def _get_nested_parent_invocation_id(
@@ -3389,6 +3399,7 @@ class TraceManager:
       *,
       parent_span_id: Optional[str] = None,
       trace_id_override: Optional[str] = None,
+      agent_name: Optional[str] = None,
   ) -> str:
     """Pushes a BQAA-internal span record onto the stack.
 
@@ -3423,6 +3434,8 @@ class TraceManager:
         such as the enclosing parent's trace ID for a nested invocation's
         root. Later pushes inherit it, so the nested run's rows share the
         caller's trace ID.
+      agent_name: The owning agent's name when ``span_name == "agent"``, used to
+        match agent spans when unwinding orphaned child spans on pop.
 
     Returns:
       The new span's ``span_id``.
@@ -3452,6 +3465,7 @@ class TraceManager:
         parent_span_id=parent_span_id,
         invocation_id=callback_context.invocation_id,
         session_id=_safe_session_id(callback_context),
+        agent_name=agent_name,
     )
     _span_records_ctx.set(list(records) + [record])
 
@@ -3661,6 +3675,68 @@ class TraceManager:
 
     duration_ms = int((time.time_ns() - record.start_time_ns) / 1_000_000)
     return record.span_id, duration_ms
+
+  @staticmethod
+  def _pop_agent_span(
+      expected_invocation_id: str | None,
+      *,
+      expected_agent_name: str | None = None,
+  ) -> tuple[str | None, int | None]:
+    """Pops the matching active agent span, unwinding orphaned child spans.
+
+    Scans from the top of the span stack across any unclosed child
+    ``"llm_request"``, ``"tool"``, or non-matching ``"agent"`` spans belonging
+    to ``expected_invocation_id`` (stopping at ``"invocation"``, any foreign
+    invocation's span, or any other span kind). When a matching ``"agent"``
+    span is found (matching ``expected_invocation_id`` with ``None`` on either
+    side acting as a wildcard, and matching ``record.agent_name`` against
+    ``expected_agent_name`` or ``None`` on the pushed record so manual
+    ``push_span(..., "agent")`` calls still pop while
+    ``expected_agent_name=None`` cannot fail open onto a named outer agent),
+    removes that agent span and every orphaned span above it, returning
+    ``(span_id, duration_ms)``.
+
+    If no matching ``"agent"`` span exists above the invocation root (for
+    example when another plugin failed before BQAA pushed this agent's span,
+    even if an outer agent's live ``"tool"`` span is on the stack), leaves the
+    stack untouched and returns ``(None, None)``.
+
+    Note: Matching is keyed on ``(invocation_id, agent_name)`` without a
+    per-activation token. If two active agents share a name within the same
+    invocation (via recursive re-entry or duplicate sub-agent names), this can
+    still pop the enclosing same-name agent span when either an earlier
+    plugin's ``before_agent_callback`` raises before BQAA pushes an inner span,
+    or a later ``after_agent_callback`` (the agent's own or a plugin
+    registered after BQAA) raises after BQAA already popped the inner span
+    (causing ``on_agent_error_callback`` to run).
+    """
+    records = _span_records_ctx.get()
+    if not records:
+      return None, None
+
+    def _matches_invocation(record: _SpanRecord) -> bool:
+      return expected_invocation_id is None or record.invocation_id in (
+          None,
+          expected_invocation_id,
+      )
+
+    def _matches_agent_name(record: _SpanRecord) -> bool:
+      return (
+          record.agent_name is None or record.agent_name == expected_agent_name
+      )
+
+    for idx in range(len(records) - 1, -1, -1):
+      record = records[idx]
+      if not _matches_invocation(record):
+        return None, None
+      if record.kind == "agent" and _matches_agent_name(record):
+        _span_records_ctx.set(list(records[:idx]))
+        duration_ms = int((time.time_ns() - record.start_time_ns) / 1_000_000)
+        return record.span_id, duration_ms
+      if record.kind not in ("llm_request", "tool", "agent"):
+        return None, None
+
+    return None, None
 
   @staticmethod
   def _pop_invocation_span(
@@ -11018,7 +11094,11 @@ class BigQueryAgentAnalyticsPlugin(BasePlugin):
     """
     TraceManager._unwind_to_invocation(callback_context.invocation_id)
     TraceManager.init_trace(callback_context)
-    TraceManager.push_span(callback_context, "agent")
+    TraceManager.push_span(
+        callback_context,
+        "agent",
+        agent_name=_safe_agent_name(agent),
+    )
     # A callable InstructionProvider is resolved per invocation; log None
     # rather than its function repr and record instruction_source="provider".
     raw_instruction = getattr(agent, "instruction", None)
@@ -11108,6 +11188,14 @@ class BigQueryAgentAnalyticsPlugin(BasePlugin):
   ) -> None:
     """Callback after an agent completes processing.
 
+    Unwinds any orphaned child ``"llm_request"``, ``"tool"``, or inner
+    ``"agent"`` spans above this agent's span (for example when an LLM stream
+    ends cleanly after zero or only ``partial=True`` chunks, an error is
+    raised between ``before_model_callback`` and the model call, or an earlier
+    plugin short-circuits ``after_model_callback``) before popping this
+    agent's span, and leaves the stack untouched when no matching agent span
+    was pushed.
+
     Args:
         agent: The agent instance.
         callback_context: The callback context.
@@ -11117,9 +11205,13 @@ class BigQueryAgentAnalyticsPlugin(BasePlugin):
     )
     TraceManager._unwind_to_invocation(callback_context.invocation_id)
     if not _is_foreign_invocation_stack(callback_context.invocation_id):
-      TraceManager.pop_span(expected_kind="llm_request")
-      span_id, duration = TraceManager.pop_span()
-      parent_span_id, _ = TraceManager.get_current_span_and_parent()
+      span_id, duration = TraceManager._pop_agent_span(
+          callback_context.invocation_id,
+          expected_agent_name=_safe_agent_name(agent),
+      )
+      parent_span_id = (
+          TraceManager.get_current_span_id() if span_id is not None else None
+      )
     else:
       span_id, duration, parent_span_id = None, None, None
 
@@ -12020,11 +12112,13 @@ class BigQueryAgentAnalyticsPlugin(BasePlugin):
     Emits an AGENT_ERROR event and pops the agent span from
     TraceManager.
 
-    The pop is guarded by span kind: the agent-error contract includes
-    failures raised by *other* plugins' before_agent_callbacks, in which
-    case BQAA's own before_agent_callback never pushed an agent span and
-    there is nothing to pop (popping unconditionally would consume the
-    invocation span and corrupt the subsequent INVOCATION_ERROR row).
+    The pop unwinds any orphaned child ``"llm_request"``, ``"tool"``, or inner
+    ``"agent"`` spans sitting above this agent's span while still guarding by
+    span kind and agent name: the agent-error contract includes failures raised
+    by *other* plugins' before_agent_callbacks, in which case BQAA's own
+    before_agent_callback never pushed an agent span for this agent and there
+    is nothing to pop (popping unconditionally would consume an enclosing
+    agent's or invocation's span and corrupt subsequent error rows).
 
     Args:
         agent: The agent instance that failed.
@@ -12036,8 +12130,10 @@ class BigQueryAgentAnalyticsPlugin(BasePlugin):
     )
     TraceManager._unwind_to_invocation(callback_context.invocation_id)
     if not _is_foreign_invocation_stack(callback_context.invocation_id):
-      TraceManager.pop_span(expected_kind="llm_request")
-      span_id, duration = TraceManager.pop_span(expected_kind="agent")
+      span_id, duration = TraceManager._pop_agent_span(
+          callback_context.invocation_id,
+          expected_agent_name=_safe_agent_name(agent),
+      )
       parent_span_id = (
           TraceManager.get_current_span_id() if span_id is not None else None
       )

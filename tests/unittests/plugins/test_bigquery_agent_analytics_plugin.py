@@ -1843,7 +1843,9 @@ class TestBigQueryAgentAnalyticsPlugin:
       callback_context,
       dummy_arrow_schema,
   ):
-    bigquery_agent_analytics_plugin.TraceManager.push_span(callback_context)
+    bigquery_agent_analytics_plugin.TraceManager.push_span(
+        callback_context, "agent"
+    )
     await bq_plugin_inst.after_agent_callback(
         agent=mock_agent, callback_context=callback_context
     )
@@ -45255,6 +45257,728 @@ class TestPostCallbackLlmRequestLogging:
     assert "match_cancel_1" in prompts
     assert "match_cancel_2" not in prompts
     assert "match_cancel_3" not in prompts
+
+
+class TestAfterAgentSpanUnwinding:
+  """Verifies after_agent and on_agent_error unwind orphaned child spans."""
+
+  @pytest.mark.asyncio
+  async def test_after_agent_unwinds_orphaned_llm_request_on_pre_chunk_abort(
+      self,
+      bq_plugin_inst,
+      mock_write_client,
+      invocation_context,
+      callback_context,
+      mock_agent,
+      dummy_arrow_schema,
+  ):
+    """Mid-LLM abort without SSE chunks logs true agent span and latency."""
+    bq_mod = bigquery_agent_analytics_plugin
+    bq_mod.TraceManager._finish_invocation(None)
+    llm_request = llm_request_lib.LlmRequest(
+        model="gemini-2.5-flash",
+        contents=[types.Content(role="user", parts=[types.Part(text="hi")])],
+    )
+    try:
+      await bq_plugin_inst.before_run_callback(
+          invocation_context=invocation_context
+      )
+      await bq_plugin_inst.before_agent_callback(
+          agent=mock_agent, callback_context=callback_context
+      )
+      await bq_plugin_inst.before_model_callback(
+          callback_context=callback_context, llm_request=llm_request
+      )
+
+      # Backdate agent start by 25s and llm_request start by 2s so latency
+      # distinguishes the agent span from the orphaned llm_request span.
+      now_ns = time.time_ns()
+      records = bq_mod._span_records_ctx.get()
+      assert records is not None and len(records) == 3
+      assert [r.kind for r in records] == ["invocation", "agent", "llm_request"]
+      records[1].start_time_ns = now_ns - 25_000 * 1_000_000
+      records[2].start_time_ns = now_ns - 2_000 * 1_000_000
+
+      # Empty stream / pre-call error / short-circuit: neither after_model nor
+      # on_model_error pops llm_request.
+      await bq_plugin_inst.after_agent_callback(
+          agent=mock_agent, callback_context=callback_context
+      )
+      await bq_plugin_inst.after_run_callback(
+          invocation_context=invocation_context
+      )
+      await bq_plugin_inst.flush()
+
+      assert not bq_mod._span_records_ctx.get()
+      rows = await _get_captured_rows_async(
+          mock_write_client, dummy_arrow_schema
+      )
+      by_type = {r["event_type"]: r for r in rows}
+      inv_start = by_type["INVOCATION_STARTING"]
+      agent_start = by_type["AGENT_STARTING"]
+      llm_req = by_type["LLM_REQUEST"]
+      agent_done = by_type["AGENT_COMPLETED"]
+      inv_done = by_type["INVOCATION_COMPLETED"]
+
+      assert agent_done["span_id"] == agent_start["span_id"]
+      assert agent_done["span_id"] != llm_req["span_id"]
+      assert agent_done["parent_span_id"] == inv_start["span_id"]
+      agent_latency = json.loads(agent_done["latency_ms"])["total_ms"]
+      assert agent_latency >= 20_000
+      assert inv_done["span_id"] == inv_start["span_id"]
+    finally:
+      bq_mod.TraceManager._finish_invocation(None)
+
+  @pytest.mark.asyncio
+  async def test_after_agent_unwinds_llm_request_after_partial_chunk_abort(
+      self,
+      bq_plugin_inst,
+      mock_write_client,
+      invocation_context,
+      callback_context,
+      mock_agent,
+      dummy_arrow_schema,
+  ):
+    """Abort after a partial=True chunk still logs true agent span."""
+    bq_mod = bigquery_agent_analytics_plugin
+    bq_mod.TraceManager._finish_invocation(None)
+    llm_request = llm_request_lib.LlmRequest(
+        model="gemini-2.5-flash",
+        contents=[types.Content(role="user", parts=[types.Part(text="hi")])],
+    )
+    partial_resp = llm_response_lib.LlmResponse(
+        content=types.Content(
+            role="model", parts=[types.Part(text="thinking...", thought=True)]
+        ),
+        partial=True,
+    )
+    try:
+      await bq_plugin_inst.before_run_callback(
+          invocation_context=invocation_context
+      )
+      await bq_plugin_inst.before_agent_callback(
+          agent=mock_agent, callback_context=callback_context
+      )
+      await bq_plugin_inst.before_model_callback(
+          callback_context=callback_context, llm_request=llm_request
+      )
+      await bq_plugin_inst.after_model_callback(
+          callback_context=callback_context, llm_response=partial_resp
+      )
+
+      # Stream ends after partial chunk without a terminal non-partial chunk.
+      await bq_plugin_inst.after_agent_callback(
+          agent=mock_agent, callback_context=callback_context
+      )
+      await bq_plugin_inst.after_run_callback(
+          invocation_context=invocation_context
+      )
+      await bq_plugin_inst.flush()
+
+      assert not bq_mod._span_records_ctx.get()
+      rows = await _get_captured_rows_async(
+          mock_write_client, dummy_arrow_schema
+      )
+      by_type = {r["event_type"]: r for r in rows}
+      assert by_type["AGENT_COMPLETED"]["span_id"] == (
+          by_type["AGENT_STARTING"]["span_id"]
+      )
+      assert by_type["AGENT_COMPLETED"]["span_id"] != (
+          by_type["LLM_REQUEST"]["span_id"]
+      )
+      assert by_type["AGENT_COMPLETED"]["parent_span_id"] == (
+          by_type["INVOCATION_STARTING"]["span_id"]
+      )
+      assert by_type["INVOCATION_COMPLETED"]["span_id"] == (
+          by_type["INVOCATION_STARTING"]["span_id"]
+      )
+    finally:
+      bq_mod.TraceManager._finish_invocation(None)
+
+  @pytest.mark.asyncio
+  async def test_after_agent_unwinds_orphaned_tool_span(
+      self,
+      bq_plugin_inst,
+      mock_write_client,
+      invocation_context,
+      callback_context,
+      tool_context,
+      mock_agent,
+      dummy_arrow_schema,
+  ):
+    """Mid-tool abort unwinds orphaned tool span and pops the agent span."""
+    bq_mod = bigquery_agent_analytics_plugin
+    bq_mod.TraceManager._finish_invocation(None)
+    dummy_tool = mock.create_autospec(
+        base_tool_lib.BaseTool, instance=True, spec_set=True
+    )
+    type(dummy_tool).name = mock.PropertyMock(return_value="my_tool")
+    try:
+      await bq_plugin_inst.before_run_callback(
+          invocation_context=invocation_context
+      )
+      await bq_plugin_inst.before_agent_callback(
+          agent=mock_agent, callback_context=callback_context
+      )
+      await bq_plugin_inst.before_tool_callback(
+          tool=dummy_tool, tool_args={"q": "x"}, tool_context=tool_context
+      )
+      await bq_plugin_inst.after_agent_callback(
+          agent=mock_agent, callback_context=callback_context
+      )
+      await bq_plugin_inst.after_run_callback(
+          invocation_context=invocation_context
+      )
+      await bq_plugin_inst.flush()
+
+      assert not bq_mod._span_records_ctx.get()
+      rows = await _get_captured_rows_async(
+          mock_write_client, dummy_arrow_schema
+      )
+      by_type = {r["event_type"]: r for r in rows}
+      assert by_type["AGENT_COMPLETED"]["span_id"] == (
+          by_type["AGENT_STARTING"]["span_id"]
+      )
+      assert by_type["AGENT_COMPLETED"]["span_id"] != (
+          by_type["TOOL_STARTING"]["span_id"]
+      )
+      assert by_type["AGENT_COMPLETED"]["parent_span_id"] == (
+          by_type["INVOCATION_STARTING"]["span_id"]
+      )
+    finally:
+      bq_mod.TraceManager._finish_invocation(None)
+
+  @pytest.mark.asyncio
+  async def test_after_agent_unwinds_only_inner_sub_agent_on_mid_llm_abort(
+      self,
+      bq_plugin_inst,
+      mock_write_client,
+      invocation_context,
+      callback_context,
+      mock_agent,
+      dummy_arrow_schema,
+  ):
+    """Nested sub-agent abort unwinds only down to the inner agent span."""
+    bq_mod = bigquery_agent_analytics_plugin
+    bq_mod.TraceManager._finish_invocation(None)
+    sub_agent = mock.create_autospec(
+        base_agent.BaseAgent, instance=True, spec_set=True
+    )
+    type(sub_agent).name = mock.PropertyMock(return_value="sub_agent")
+    type(sub_agent).instruction = mock.PropertyMock(return_value="sub")
+    llm_request = llm_request_lib.LlmRequest(
+        model="gemini-2.5-flash",
+        contents=[types.Content(role="user", parts=[types.Part(text="hi")])],
+    )
+    try:
+      await bq_plugin_inst.before_run_callback(
+          invocation_context=invocation_context
+      )
+      await bq_plugin_inst.before_agent_callback(
+          agent=mock_agent, callback_context=callback_context
+      )
+      await bq_plugin_inst.before_agent_callback(
+          agent=sub_agent, callback_context=callback_context
+      )
+      await bq_plugin_inst.before_model_callback(
+          callback_context=callback_context, llm_request=llm_request
+      )
+
+      # Inner agent aborts mid-LLM; outer agent then completes normally.
+      await bq_plugin_inst.after_agent_callback(
+          agent=sub_agent, callback_context=callback_context
+      )
+      await bq_plugin_inst.after_agent_callback(
+          agent=mock_agent, callback_context=callback_context
+      )
+      await bq_plugin_inst.after_run_callback(
+          invocation_context=invocation_context
+      )
+      await bq_plugin_inst.flush()
+
+      assert not bq_mod._span_records_ctx.get()
+      rows = await _get_captured_rows_async(
+          mock_write_client, dummy_arrow_schema
+      )
+      inv_start = next(
+          r for r in rows if r["event_type"] == "INVOCATION_STARTING"
+      )
+      agent_starts = [r for r in rows if r["event_type"] == "AGENT_STARTING"]
+      agent_dones = [r for r in rows if r["event_type"] == "AGENT_COMPLETED"]
+      assert len(agent_starts) == 2
+      assert len(agent_dones) == 2
+
+      outer_start, inner_start = agent_starts
+      inner_done, outer_done = agent_dones
+      assert inner_done["span_id"] == inner_start["span_id"]
+      assert inner_done["parent_span_id"] == outer_start["span_id"]
+      assert outer_done["span_id"] == outer_start["span_id"]
+      assert outer_done["parent_span_id"] == inv_start["span_id"]
+    finally:
+      bq_mod.TraceManager._finish_invocation(None)
+
+  @pytest.mark.asyncio
+  async def test_after_agent_preserves_invocation_span_when_no_agent_span(
+      self,
+      bq_plugin_inst,
+      mock_write_client,
+      invocation_context,
+      callback_context,
+      mock_agent,
+      dummy_arrow_schema,
+  ):
+    """after_agent without a pushed agent span leaves invocation intact."""
+    bq_mod = bigquery_agent_analytics_plugin
+    bq_mod.TraceManager._finish_invocation(None)
+    try:
+      await bq_plugin_inst.before_run_callback(
+          invocation_context=invocation_context
+      )
+      inv_span_id = bq_mod.TraceManager.get_current_span_id()
+
+      await bq_plugin_inst.after_agent_callback(
+          agent=mock_agent, callback_context=callback_context
+      )
+      assert bq_mod.TraceManager.get_current_span_id() == inv_span_id
+
+      await bq_plugin_inst.after_run_callback(
+          invocation_context=invocation_context
+      )
+      await bq_plugin_inst.flush()
+
+      rows = await _get_captured_rows_async(
+          mock_write_client, dummy_arrow_schema
+      )
+      by_type = {r["event_type"]: r for r in rows}
+      agent_done = by_type["AGENT_COMPLETED"]
+      assert agent_done["latency_ms"] is None
+      assert agent_done["span_id"] != agent_done["parent_span_id"]
+      assert by_type["INVOCATION_COMPLETED"]["span_id"] == inv_span_id
+    finally:
+      bq_mod.TraceManager._finish_invocation(None)
+
+  @pytest.mark.asyncio
+  @pytest.mark.parametrize("orphan_kind", ["llm_request", "tool"])
+  async def test_on_agent_error_unwinds_orphaned_child_span(
+      self,
+      orphan_kind,
+      bq_plugin_inst,
+      mock_write_client,
+      invocation_context,
+      callback_context,
+      mock_agent,
+      dummy_arrow_schema,
+  ):
+    """on_agent_error unwinds orphaned child spans and pops the agent span."""
+    bq_mod = bigquery_agent_analytics_plugin
+    bq_mod.TraceManager._finish_invocation(None)
+    try:
+      await bq_plugin_inst.before_run_callback(
+          invocation_context=invocation_context
+      )
+      await bq_plugin_inst.before_agent_callback(
+          agent=mock_agent, callback_context=callback_context
+      )
+      orphan_span_id = bq_mod.TraceManager.push_span(
+          callback_context, orphan_kind
+      )
+
+      error = RuntimeError("unhandled mid-call failure")
+      try:
+        raise error
+      except RuntimeError:
+        pass  # populate __traceback__
+
+      await bq_plugin_inst.on_agent_error_callback(
+          agent=mock_agent, callback_context=callback_context, error=error
+      )
+      await bq_plugin_inst.on_run_error_callback(
+          invocation_context=invocation_context, error=error
+      )
+      await bq_plugin_inst.flush()
+
+      assert not bq_mod._span_records_ctx.get()
+      rows = await _get_captured_rows_async(
+          mock_write_client, dummy_arrow_schema
+      )
+      by_type = {r["event_type"]: r for r in rows}
+      inv_start = by_type["INVOCATION_STARTING"]
+      agent_start = by_type["AGENT_STARTING"]
+      agent_err = by_type["AGENT_ERROR"]
+      inv_err = by_type["INVOCATION_ERROR"]
+
+      assert agent_err["span_id"] == agent_start["span_id"]
+      assert agent_err["span_id"] != orphan_span_id
+      assert agent_err["parent_span_id"] == inv_start["span_id"]
+      assert agent_err["latency_ms"] is not None
+      assert inv_err["span_id"] == inv_start["span_id"]
+      assert inv_err["latency_ms"] is not None
+    finally:
+      bq_mod.TraceManager._finish_invocation(None)
+
+  @pytest.mark.asyncio
+  async def test_on_agent_error_for_spanless_inner_agent_preserves_outer_spans(
+      self,
+      bq_plugin_inst,
+      mock_write_client,
+      invocation_context,
+      callback_context,
+      tool_context,
+      mock_agent,
+      dummy_arrow_schema,
+  ):
+    """Inner agent error without its own span leaves outer tool/agent intact."""
+    bq_mod = bigquery_agent_analytics_plugin
+    bq_mod.TraceManager._finish_invocation(None)
+    dummy_tool = mock.create_autospec(
+        base_tool_lib.BaseTool, instance=True, spec_set=True
+    )
+    type(dummy_tool).name = mock.PropertyMock(return_value="outer_tool")
+    inner_agent = mock.create_autospec(
+        base_agent.BaseAgent, instance=True, spec_set=True
+    )
+    type(inner_agent).name = mock.PropertyMock(return_value="InnerAgent")
+    try:
+      await bq_plugin_inst.before_run_callback(
+          invocation_context=invocation_context
+      )
+      await bq_plugin_inst.before_agent_callback(
+          agent=mock_agent, callback_context=callback_context
+      )
+      await bq_plugin_inst.before_tool_callback(
+          tool=dummy_tool, tool_args={"q": "x"}, tool_context=tool_context
+      )
+
+      stack_before = list(bq_mod._span_records_ctx.get() or [])
+      assert [r.kind for r in stack_before] == ["invocation", "agent", "tool"]
+
+      # Earlier plugin's before_agent failed for InnerAgent before BQAA pushed
+      # InnerAgent's span; on_agent_error must not pop OuterAgent or tool.
+      inner_err = RuntimeError("inner before_agent failed")
+      try:
+        raise inner_err
+      except RuntimeError:
+        pass  # populate __traceback__
+      await bq_plugin_inst.on_agent_error_callback(
+          agent=inner_agent, callback_context=callback_context, error=inner_err
+      )
+
+      stack_after_inner = list(bq_mod._span_records_ctx.get() or [])
+      assert [r.span_id for r in stack_after_inner] == [
+          r.span_id for r in stack_before
+      ]
+
+      # Outer tool, outer agent, and invocation then unwind cleanly.
+      await bq_plugin_inst.on_tool_error_callback(
+          tool=dummy_tool,
+          tool_args={"q": "x"},
+          tool_context=tool_context,
+          error=inner_err,
+      )
+      await bq_plugin_inst.on_agent_error_callback(
+          agent=mock_agent, callback_context=callback_context, error=inner_err
+      )
+      await bq_plugin_inst.on_run_error_callback(
+          invocation_context=invocation_context, error=inner_err
+      )
+      await bq_plugin_inst.flush()
+
+      assert not bq_mod._span_records_ctx.get()
+      rows = await _get_captured_rows_async(
+          mock_write_client, dummy_arrow_schema
+      )
+      inv_start = next(
+          r for r in rows if r["event_type"] == "INVOCATION_STARTING"
+      )
+      agent_start = next(r for r in rows if r["event_type"] == "AGENT_STARTING")
+      tool_start = next(r for r in rows if r["event_type"] == "TOOL_STARTING")
+      tool_err = next(r for r in rows if r["event_type"] == "TOOL_ERROR")
+      agent_errs = [r for r in rows if r["event_type"] == "AGENT_ERROR"]
+      inv_err = next(r for r in rows if r["event_type"] == "INVOCATION_ERROR")
+
+      assert len(agent_errs) == 2
+      inner_agent_err, outer_agent_err = agent_errs
+      assert inner_agent_err["span_id"] != agent_start["span_id"]
+      assert inner_agent_err["span_id"] != inner_agent_err["parent_span_id"]
+      assert inner_agent_err["latency_ms"] is None
+      assert tool_err["span_id"] == tool_start["span_id"]
+      assert tool_err["parent_span_id"] == agent_start["span_id"]
+      assert outer_agent_err["span_id"] == agent_start["span_id"]
+      assert outer_agent_err["parent_span_id"] == inv_start["span_id"]
+      assert outer_agent_err["latency_ms"] is not None
+      assert inv_err["span_id"] == inv_start["span_id"]
+    finally:
+      bq_mod.TraceManager._finish_invocation(None)
+
+  @pytest.mark.asyncio
+  async def test_after_agent_unwinds_orphaned_inner_agent_and_llm_spans(
+      self,
+      bq_plugin_inst,
+      mock_write_client,
+      invocation_context,
+      callback_context,
+      mock_agent,
+      dummy_arrow_schema,
+  ):
+    """Outer after_agent unwinds orphaned inner agent and llm_request spans."""
+    bq_mod = bigquery_agent_analytics_plugin
+    bq_mod.TraceManager._finish_invocation(None)
+    inner_agent = mock.create_autospec(
+        base_agent.BaseAgent, instance=True, spec_set=True
+    )
+    type(inner_agent).name = mock.PropertyMock(return_value="OrphanInnerAgent")
+    type(inner_agent).instruction = mock.PropertyMock(return_value="inner")
+    llm_request = llm_request_lib.LlmRequest(
+        model="gemini-2.5-flash",
+        contents=[types.Content(role="user", parts=[types.Part(text="hi")])],
+    )
+    try:
+      await bq_plugin_inst.before_run_callback(
+          invocation_context=invocation_context
+      )
+      await bq_plugin_inst.before_agent_callback(
+          agent=mock_agent, callback_context=callback_context
+      )
+      await bq_plugin_inst.before_agent_callback(
+          agent=inner_agent, callback_context=callback_context
+      )
+      await bq_plugin_inst.before_model_callback(
+          callback_context=callback_context, llm_request=llm_request
+      )
+
+      now_ns = time.time_ns()
+      records = bq_mod._span_records_ctx.get()
+      assert records is not None and len(records) == 4
+      assert [r.kind for r in records] == [
+          "invocation",
+          "agent",
+          "agent",
+          "llm_request",
+      ]
+      records[1].start_time_ns = now_ns - 25_000 * 1_000_000
+      records[2].start_time_ns = now_ns - 5_000 * 1_000_000
+      records[3].start_time_ns = now_ns - 2_000 * 1_000_000
+
+      # Inner agent aborted without running after_agent; outer completes.
+      await bq_plugin_inst.after_agent_callback(
+          agent=mock_agent, callback_context=callback_context
+      )
+      await bq_plugin_inst.after_run_callback(
+          invocation_context=invocation_context
+      )
+      await bq_plugin_inst.flush()
+
+      assert not bq_mod._span_records_ctx.get()
+      rows = await _get_captured_rows_async(
+          mock_write_client, dummy_arrow_schema
+      )
+      inv_start = next(
+          r for r in rows if r["event_type"] == "INVOCATION_STARTING"
+      )
+      outer_start, inner_start = [
+          r for r in rows if r["event_type"] == "AGENT_STARTING"
+      ]
+      llm_req = next(r for r in rows if r["event_type"] == "LLM_REQUEST")
+      agent_done = next(r for r in rows if r["event_type"] == "AGENT_COMPLETED")
+      inv_done = next(
+          r for r in rows if r["event_type"] == "INVOCATION_COMPLETED"
+      )
+
+      assert agent_done["span_id"] == outer_start["span_id"]
+      assert agent_done["span_id"] not in (
+          inner_start["span_id"],
+          llm_req["span_id"],
+      )
+      assert agent_done["parent_span_id"] == inv_start["span_id"]
+      assert json.loads(agent_done["latency_ms"])["total_ms"] >= 20_000
+      assert inv_done["span_id"] == inv_start["span_id"]
+    finally:
+      bq_mod.TraceManager._finish_invocation(None)
+
+  def test_pop_agent_span_returns_none_on_empty_stack(self):
+    """_pop_agent_span returns (None, None) when the span stack is empty."""
+    bq_mod = bigquery_agent_analytics_plugin
+    bq_mod.TraceManager._finish_invocation(None)
+    assert bq_mod.TraceManager._pop_agent_span("inv-1") == (None, None)
+
+  def test_pop_agent_span_preserves_stack_without_agent_span(
+      self, callback_context
+  ):
+    """_pop_agent_span leaves [invocation, tool] untouched without an agent."""
+    bq_mod = bigquery_agent_analytics_plugin
+    bq_mod.TraceManager._finish_invocation(None)
+    try:
+      inv_span = bq_mod.TraceManager.push_span(callback_context, "invocation")
+      tool_span = bq_mod.TraceManager.push_span(callback_context, "tool")
+      assert bq_mod.TraceManager._pop_agent_span(
+          callback_context.invocation_id,
+          expected_agent_name="MyTestAgent",
+      ) == (None, None)
+      records = bq_mod._span_records_ctx.get()
+      assert [r.span_id for r in records] == [inv_span, tool_span]
+    finally:
+      bq_mod.TraceManager._finish_invocation(None)
+
+  def test_pop_agent_span_preserves_foreign_invocation_stack(
+      self, callback_context
+  ):
+    """_pop_agent_span leaves another invocation's stack untouched."""
+    bq_mod = bigquery_agent_analytics_plugin
+    bq_mod.TraceManager._finish_invocation(None)
+    try:
+      inv_span = bq_mod.TraceManager.push_span(callback_context, "invocation")
+      agent_span = bq_mod.TraceManager.push_span(
+          callback_context, "agent", agent_name="MyTestAgent"
+      )
+      llm_span = bq_mod.TraceManager.push_span(callback_context, "llm_request")
+      assert bq_mod.TraceManager._pop_agent_span(
+          "foreign-inv-id",
+          expected_agent_name="MyTestAgent",
+      ) == (None, None)
+      records = bq_mod._span_records_ctx.get()
+      assert [r.span_id for r in records] == [inv_span, agent_span, llm_span]
+    finally:
+      bq_mod.TraceManager._finish_invocation(None)
+
+  def test_pop_agent_span_wildcards_and_nameless_safety(self, callback_context):
+    """_pop_agent_span matches nameless spans safely without failing open."""
+    bq_mod = bigquery_agent_analytics_plugin
+    bq_mod.TraceManager._finish_invocation(None)
+    try:
+      # Record without agent_name matches a named caller; None invocation_id
+      # matches any invocation.
+      inv_span = bq_mod.TraceManager.push_span(callback_context, "invocation")
+      agent_span = bq_mod.TraceManager.push_span(callback_context, "agent")
+      bq_mod.TraceManager.push_span(callback_context, "llm_request")
+
+      popped_id, duration = bq_mod.TraceManager._pop_agent_span(
+          None,
+          expected_agent_name="MyTestAgent",
+      )
+      assert popped_id == agent_span
+      assert duration is not None and duration >= 0
+      assert [r.span_id for r in bq_mod._span_records_ctx.get() or []] == [
+          inv_span
+      ]
+
+      # Named record must not match a caller with expected_agent_name=None
+      # (prevents nameless inner agents from unwinding an outer named agent).
+      named_agent_span = bq_mod.TraceManager.push_span(
+          callback_context, "agent", agent_name="NamedAgent"
+      )
+      assert bq_mod.TraceManager._pop_agent_span(
+          callback_context.invocation_id,
+          expected_agent_name=None,
+      ) == (None, None)
+      assert [r.span_id for r in bq_mod._span_records_ctx.get() or []] == [
+          inv_span,
+          named_agent_span,
+      ]
+
+      # A nameless record pushed above the named record matches
+      # expected_agent_name=None without disturbing the outer named agent span.
+      nameless_inner_span = bq_mod.TraceManager.push_span(
+          callback_context, "agent"
+      )
+      popped_id, duration = bq_mod.TraceManager._pop_agent_span(
+          callback_context.invocation_id,
+          expected_agent_name=None,
+      )
+      assert popped_id == nameless_inner_span
+      assert duration is not None and duration >= 0
+      assert [r.span_id for r in bq_mod._span_records_ctx.get() or []] == [
+          inv_span,
+          named_agent_span,
+      ]
+    finally:
+      bq_mod.TraceManager._finish_invocation(None)
+
+  def test_pop_agent_span_stops_at_unknown_span_kind(self, callback_context):
+    """_pop_agent_span stops scanning at an unknown non-invocation span kind."""
+    bq_mod = bigquery_agent_analytics_plugin
+    bq_mod.TraceManager._finish_invocation(None)
+    try:
+      inv_span = bq_mod.TraceManager.push_span(callback_context, "invocation")
+      agent_span = bq_mod.TraceManager.push_span(
+          callback_context, "agent", agent_name="MyTestAgent"
+      )
+      unknown_span = bq_mod.TraceManager.push_span(callback_context)
+      assert bq_mod.TraceManager._pop_agent_span(
+          callback_context.invocation_id,
+          expected_agent_name="MyTestAgent",
+      ) == (None, None)
+      records = bq_mod._span_records_ctx.get()
+      assert [r.span_id for r in records] == [
+          inv_span,
+          agent_span,
+          unknown_span,
+      ]
+    finally:
+      bq_mod.TraceManager._finish_invocation(None)
+
+  def test_safe_agent_name_handles_invalid_and_raising_names(self):
+    """_safe_agent_name returns None for empty, non-string, or raising name."""
+    bq_mod = bigquery_agent_analytics_plugin
+
+    class _RaisingNameAgent:
+
+      @property
+      def name(self) -> str:
+        raise RuntimeError("boom")
+
+    assert bq_mod._safe_agent_name(object()) is None
+    assert bq_mod._safe_agent_name(SimpleNamespace(name="")) is None
+    assert bq_mod._safe_agent_name(SimpleNamespace(name=123)) is None
+    assert bq_mod._safe_agent_name(_RaisingNameAgent()) is None
+    assert bq_mod._safe_agent_name(SimpleNamespace(name="ok")) == "ok"
+
+  @pytest.mark.asyncio
+  async def test_runner_partial_only_stream_unwinds_llm_request_span(
+      self,
+      bq_plugin_inst,
+      mock_write_client,
+      dummy_arrow_schema,
+  ):
+    """InMemoryRunner turn ending after partial=True logs true agent span."""
+    bq_mod = bigquery_agent_analytics_plugin
+    bq_mod.TraceManager._finish_invocation(None)
+    partial_resp = llm_response_lib.LlmResponse(
+        content=types.Content(
+            role="model",
+            parts=[types.Part(text="thinking...", thought=True)],
+        ),
+        partial=True,
+    )
+    mock_model = testing_utils.MockModel.create(responses=[partial_resp])
+    agent = llm_agent.LlmAgent(name="partial_stream_agent", model=mock_model)
+    runner = testing_utils.InMemoryRunner(
+        root_agent=agent,
+        plugins=[bq_plugin_inst],
+        check_invariants=False,
+    )
+    try:
+      await runner.run_async(testing_utils.UserContent("hi"))
+      await bq_plugin_inst.flush()
+
+      assert not bq_mod._span_records_ctx.get()
+      rows = await _get_captured_rows_async(
+          mock_write_client, dummy_arrow_schema
+      )
+      by_type = {r["event_type"]: r for r in rows}
+      assert by_type["AGENT_COMPLETED"]["span_id"] == (
+          by_type["AGENT_STARTING"]["span_id"]
+      )
+      assert by_type["AGENT_COMPLETED"]["span_id"] != (
+          by_type["LLM_REQUEST"]["span_id"]
+      )
+      assert by_type["AGENT_COMPLETED"]["parent_span_id"] == (
+          by_type["INVOCATION_STARTING"]["span_id"]
+      )
+      assert by_type["INVOCATION_COMPLETED"]["span_id"] == (
+          by_type["INVOCATION_STARTING"]["span_id"]
+      )
+    finally:
+      bq_mod.TraceManager._finish_invocation(None)
 
 
 # pylint: enable=protected-access
