@@ -1592,3 +1592,29 @@ def test_validate_schema_field_preserves_typing_alias(schema):
 
   assert model.schema_field is schema
   assert model.model_dump()["schema_field"] is schema
+
+
+def test_constrained_subclass_field_validates_typing_alias():
+  """Subclass field constraints still run on typing aliases."""
+
+  def deny(value):
+    raise ValueError("denied")
+
+  class ConstrainedRequestInput(RequestInput):
+    response_schema: Annotated[
+        types.SchemaUnion | None, AfterValidator(deny)
+    ] = None
+
+  with pytest.raises(ValidationError, match="denied"):
+    ConstrainedRequestInput(response_schema=Literal["a", "b"])
+
+
+def test_narrowed_subclass_field_does_not_pass_typing_alias_through():
+  """A field narrowed to types.Schema validates aliases as a Schema."""
+
+  class SchemaOnlyAgent(LlmAgent):
+    output_schema: types.Schema | None = None
+
+  agent = SchemaOnlyAgent(name="agent", output_schema=Literal["a", "b"])
+
+  assert isinstance(agent.output_schema, types.Schema)

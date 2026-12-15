@@ -87,6 +87,22 @@ def _has_dict_and_genai_schema(annotation: object) -> bool:
   return has_dict and has_schema
 
 
+def _union_members(annotation: object) -> set[object]:
+  """Returns the flattened union members of annotation."""
+  stack = [annotation]
+  members: set[object] = set()
+  while stack:
+    item = stack.pop()
+    origin = get_origin(item)
+    if origin in (Union, UnionType):
+      stack.extend(get_args(item))
+    elif origin is Annotated and item == SchemaType:
+      stack.append(get_args(item)[0])
+    else:
+      members.add(item)
+  return members
+
+
 def _has_only_schema_type_metadata(metadata: Sequence[object]) -> bool:
   """Returns whether field metadata adds no constraints beyond SchemaType."""
   if not metadata:
@@ -114,6 +130,20 @@ def _has_inner_field_validator(cls: type[BaseModel], field_name: str) -> bool:
   return False
 
 
+def _is_unconstrained_schema_field(
+    cls: type[BaseModel], field_name: str | None
+) -> bool:
+  """Returns whether field_name takes all of SchemaType with no constraints."""
+  if field_name is None or _has_inner_field_validator(cls, field_name):
+    return False
+  field = cls.model_fields.get(field_name)
+  return (
+      field is not None
+      and _has_only_schema_type_metadata(field.metadata)
+      and _union_members(SchemaType) <= _union_members(field.annotation)
+  )
+
+
 def validate_schema_field(
     cls: type[BaseModel],
     value: object,
@@ -122,12 +152,12 @@ def validate_schema_field(
 ) -> object:
   """Validates a SchemaType field without losing typing aliases.
 
-  Returns Literal and Annotated aliases unchanged, since Schema would coerce
-  them from attributes. Otherwise runs Pydantic's normal validator first and
-  falls back to a dict copy only when a Mapping triggers AttributeError on an
-  unconstrained SchemaType field. Remove that fallback once google-genai guards
-  CaseInSensitiveEnum._missing_ against non-string values across supported
-  releases.
+  Returns Literal and Annotated aliases unchanged on unconstrained SchemaType
+  fields, since Schema would coerce them from attributes. Otherwise runs
+  Pydantic's normal validator first and falls back to a dict copy only when a
+  Mapping triggers AttributeError on an unconstrained SchemaType field. Remove
+  that fallback once google-genai guards CaseInSensitiveEnum._missing_ against
+  non-string values across supported releases.
 
   Args:
     cls: The Pydantic model class being validated.
@@ -138,7 +168,10 @@ def validate_schema_field(
   Returns:
     The validated schema value or a dict copy on the enum AttributeError.
   """
-  if get_origin(value) in (Literal, Annotated):
+  if get_origin(value) in (
+      Literal,
+      Annotated,
+  ) and _is_unconstrained_schema_field(cls, info.field_name):
     return value
   try:
     return handler(value)
