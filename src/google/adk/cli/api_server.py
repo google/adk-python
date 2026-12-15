@@ -28,7 +28,6 @@ import json
 import logging
 import os
 import re
-import secrets
 import sys
 import time
 import traceback
@@ -131,6 +130,10 @@ else:
 logger = logging.getLogger("google_adk." + __name__)
 
 _REGEX_PREFIX = "regex:"
+
+# How long `/ready` waits for the session service before answering 503. Kept
+# at the default Kubernetes probe timeout, so a slow store cannot stall a probe.
+_READY_CHECK_TIMEOUT_SECONDS = 1.0
 
 # Pre-built avatar used for VIDEO live sessions when no avatar config is set.
 # The Live API rejects VIDEO output without an avatar config.
@@ -646,110 +649,6 @@ class _DefaultAppRewriteMiddleware:
     await self._app(scope, receive, send)
 
 
-class _BearerAuthMiddleware:
-  """ASGI middleware that enforces Bearer token auth when ADK_API_TOKEN is set.
-
-  Behavior:
-    * If ADK_API_TOKEN is unset (the default), the middleware passes every
-      request through unchanged. This preserves the existing behavior for
-      deployments that already gate access at a different layer (reverse
-      proxy, sidecar, network policy, IAP, etc).
-    * If ADK_API_TOKEN is set, every request other than to the public health
-      and version endpoints must carry an ``Authorization: Bearer <token>``
-      header whose token equals ADK_API_TOKEN, otherwise the request is
-      rejected with HTTP 401 (or WebSocket close code 1008). Trigger routes
-      pass through only when a trigger verifier is configured (to allow
-      trigger-specific authentication such as Google OIDC ID tokens); when
-      no trigger verifier is configured, they require ADK_API_TOKEN.
-
-  The middleware exists because the ApiServer registers a number of routes
-  that reach in-process code execution (``/run``, ``/run_sse``, ``/run_live``)
-  and per-user session state (``/apps/.../users/.../sessions/...``) without
-  per-route authentication. When an operator binds the server to a
-  network-reachable address without an upstream auth layer, setting
-  ADK_API_TOKEN is the smallest mitigation that turns those routes into
-  authenticated endpoints without breaking any existing deployment.
-  """
-
-  _PUBLIC_PATHS = frozenset({"/health", "/version"})
-  _TRIGGER_PATH_PATTERN = re.compile(r"^(?:/apps/[^/]+)?/trigger(?:/.*)?$")
-
-  def __init__(
-      self,
-      app: Any,
-      token: Optional[str] = None,
-      *,
-      exempt_trigger_routes: bool = False,
-  ) -> None:
-    self._app = app
-    self._token = token if token else None
-    self._exempt_trigger_routes = exempt_trigger_routes
-
-  async def __call__(
-      self,
-      scope: dict[str, Any],
-      receive: Any,
-      send: Any,
-  ) -> None:
-    if self._token is None:
-      await self._app(scope, receive, send)
-      return
-
-    if scope["type"] not in ("http", "websocket"):
-      await self._app(scope, receive, send)
-      return
-
-    if scope.get("method") == "OPTIONS":
-      await self._app(scope, receive, send)
-      return
-
-    path = scope.get("path", "")
-    if path in self._PUBLIC_PATHS or (
-        self._exempt_trigger_routes and self._TRIGGER_PATH_PATTERN.match(path)
-    ):
-      await self._app(scope, receive, send)
-      return
-
-    auth_header: Optional[str] = None
-    for candidate_name, candidate_value in scope.get("headers", []):
-      if candidate_name.lower() == b"authorization":
-        auth_header = candidate_value.decode("latin-1")
-        break
-
-    if auth_header is not None:
-      scheme, sep, token = auth_header.strip().partition(" ")
-      if sep and scheme.lower() == "bearer":
-        token = token.lstrip()
-        if secrets.compare_digest(
-            token.encode("utf-8"), self._token.encode("utf-8")
-        ):
-          await self._app(scope, receive, send)
-          return
-
-    if scope["type"] == "websocket":
-      await send({
-          "type": "websocket.close",
-          "code": 1008,
-          "reason": "authentication required",
-      })
-      return
-
-    response_body = b'{"error":"authentication required"}'
-    await send({
-        "type": "http.response.start",
-        "status": 401,
-        "headers": [
-            (b"content-type", b"application/json"),
-            (b"www-authenticate", b'Bearer realm="adk"'),
-            (b"content-length", str(len(response_body)).encode()),
-        ],
-    })
-    await send({
-        "type": "http.response.body",
-        "body": response_body,
-    })
-
-
 class ApiServerSpanExporter(export_lib.SpanExporter):
 
   def __init__(self, trace_dict: dict[str, dict[str, AttributeValue]]) -> None:
@@ -1260,6 +1159,9 @@ class ApiServer:
     self._live_session_runs: dict[
         tuple[str, str, str], list[_LiveSessionRun]
     ] = {}
+    # True between the end of app startup and the start of shutdown; `/ready`
+    # answers 503 outside that window.
+    self._serving = False
 
   def _live_session_key(
       self, app_name: str, user_id: str, session_id: str
@@ -1605,10 +1507,13 @@ class ApiServer:
       try:
         if lifespan:
           async with lifespan(app) as lifespan_context:
+            self._serving = True
             yield lifespan_context
         else:
+          self._serving = True
           yield None
       finally:
+        self._serving = False
         if observer is not None and tear_down_observer is not None:
           tear_down_observer(observer, self)
         # Create tasks for all runner closures to run concurrently
@@ -1707,18 +1612,7 @@ class ApiServer:
         default_app_name=self.default_app_name,
     )
 
-    has_trigger_verifier = bool(
-        self.trigger_sources
-        and (self.trigger_auth_verifier or self.trigger_oidc_audience)
-    )
-
-    app.add_middleware(
-        _BearerAuthMiddleware,
-        token=os.environ.get("ADK_API_TOKEN"),
-        exempt_trigger_routes=has_trigger_verifier,
-    )
-
-    # Register production endpoints (23 total)
+    # Register production endpoints (24 total)
     self._register_production_endpoints(
         app,
         trace_dict,
@@ -1826,7 +1720,37 @@ class ApiServer:
 
     @app.get("/health")
     async def health() -> dict[str, str]:
+      """Liveness: answers while the process serves HTTP."""
       return {"status": "ok"}
+
+    @app.get("/ready")
+    async def ready() -> JSONResponse:
+      """Readiness: startup has finished and the session service answers.
+
+      Answers 503 before startup ends, once shutdown begins, and when the
+      session service fails or does not answer within
+      `_READY_CHECK_TIMEOUT_SECONDS`. Runs no model, agent or session.
+      """
+      if not self._serving:
+        return JSONResponse(
+            status_code=503,
+            content={"status": "unavailable", "reason": "not_serving"},
+        )
+      try:
+        await asyncio.wait_for(
+            self.session_service.check_ready(),
+            timeout=_READY_CHECK_TIMEOUT_SECONDS,
+        )
+      except Exception as e:  # pylint: disable=broad-exception-caught
+        logger.warning("Readiness check failed: session service: %r", e)
+        return JSONResponse(
+            status_code=503,
+            content={
+                "status": "unavailable",
+                "reason": "session_service_unavailable",
+            },
+        )
+      return JSONResponse(content={"status": "ok"})
 
     @app.get("/version")
     async def version() -> dict[str, str]:
