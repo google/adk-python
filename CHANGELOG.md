@@ -2,20 +2,32 @@
 
 ## [2.17.0](https://github.com/google/adk-python/compare/v2.16.1...v2.17.0) (2026-12-15)
 
-
 ### Highlights
 
-This release expands Model Context Protocol integration, adds dynamic context updating for live sessions, improves classifier efficiency, and speeds up multi-agent workflows.
+This release expands classifier capabilities with multi-question routing and Vertex AI Decisions API support, adds full `App` export to `to_mcp_server`, enables live session context updates without reconnecting, introduces `FsspecArtifactService` signed URLs and `BaseEnvironment.release()`, hardens A2A file URI handling and OAuth2 resume validation, and cuts multi-agent late-turn overhead.
 
-* **MCP**: Serve full ADK applications directly as Model Context Protocol servers. ([2255add](https://github.com/google/adk-python/commit/2255add20b7625e53e80cff4e4f9806ce2e37c30))
-* **Classifiers**: Evaluate multiple classification questions within a single classifier node call. ([2b46f66](https://github.com/google/adk-python/commit/2b46f6625aefdc51e57531f1770572ea1f8e9c5b))
-* **Live Sessions**: Automatically update system instructions and toolsets during live runs as application state changes. ([11def2b](https://github.com/google/adk-python/commit/11def2b3aa905ca97fb96d6a95f2c9324ee95a4f))
-* **Artifacts**: Easily generate authenticated and signed access URLs for stored artifacts. ([444893e](https://github.com/google/adk-python/commit/444893ebc738dd652704060fb66a058c336b5611))
-* **Performance**: Speed up later turns of multi-agent sessions by up to 16%. ([2d7f265](https://github.com/google/adk-python/commit/2d7f2651459cb34d82e454fe151144ff7e96defb))
+* **`ClassifierNode` and `GeminiDecisionsClassifier`**: Batch multiple classification questions (including dynamic questions and custom routing) into a single `ClassifierNode` call, and authenticate `GeminiDecisionsClassifier` against the Vertex AI Decisions API with IAM/ADC (`vertexai=True`). See the [ClassifierNode unit guide](https://github.com/google/adk-python/blob/main/docs/guides/labs/classifiers/classifier_node/index.md) and [GeminiDecisionsClassifier unit guide](https://github.com/google/adk-python/blob/main/docs/guides/labs/classifiers/gemini_decisions_classifier/index.md) for more details. ([2b46f66](https://github.com/google/adk-python/commit/2b46f6625aefdc51e57531f1770572ea1f8e9c5b), [72988bf](https://github.com/google/adk-python/commit/72988bf4bbe697fc39cc78874169ae08ce1385bc))
+* **`to_mcp_server`**: Export full ADK `App` instances directly as Model Context Protocol (MCP) servers, and control oversized MCP output schemas with `include_output_schema`. See the [unit guide](https://github.com/google/adk-python/blob/main/docs/guides/tools/mcp_tool/agent_to_mcp/index.md) for more details. ([2255add](https://github.com/google/adk-python/commit/2255add20b7625e53e80cff4e4f9806ce2e37c30), [cecb9de](https://github.com/google/adk-python/commit/cecb9de858177ab4ad3028dc781bb35993b7ea5a))
+* **Live context updates (`RunConfig.enable_live_context_updates`)**: Automatically rebuild and push updated system instructions and tools to active Gemini Live sessions when session state changes or a turn ends, without reconnecting. See the [unit guide](https://github.com/google/adk-python/blob/main/docs/guides/live/context_updates/index.md) for more details. ([11def2b](https://github.com/google/adk-python/commit/11def2b3aa905ca97fb96d6a95f2c9324ee95a4f))
+* **`FsspecArtifactService` URLs and `BaseEnvironment.release()`**: Generate authenticated and signed URLs (`get_authenticated_url`, `get_signed_url`) in `FsspecArtifactService`, and explicitly destroy session- or user-scoped environment resources with `BaseEnvironment.release()`. See the [BaseEnvironment unit guide](https://github.com/google/adk-python/blob/main/docs/guides/environment/base_environment/index.md) for more details. ([444893e](https://github.com/google/adk-python/commit/444893ebc738dd652704060fb66a058c336b5611), [d7a9a0a](https://github.com/google/adk-python/commit/d7a9a0a39b15ec56718ea96c9c3fdf950c926c95))
+* **A2A `FileUriPolicy`, optimization, and performance**: Control which A2A file URIs reach the model with `FileUriPolicy` (see the [unit guide](https://github.com/google/adk-python/blob/main/docs/guides/a2a/converters/file_uri_policy/index.md) for more details), opt into successive-halving sweeps in `GridSearchAgentOptimizer`, allow OpenAI SDK 3.x, and cut late-turn multi-agent overhead by 9-16%. ([cd370b4](https://github.com/google/adk-python/commit/cd370b4d6071ca27b52a2a292bef02e02a843701), [c6e23e1](https://github.com/google/adk-python/commit/c6e23e1e79444b4d6958646dc655c6af5ad2104c), [a6ece03](https://github.com/google/adk-python/commit/a6ece03cbe93eb4a41f3cb080ed64283096660be), [95661be](https://github.com/google/adk-python/commit/95661be7fb556d34f2ced86f0dd93928b1c6dac9), [2d7f265](https://github.com/google/adk-python/commit/2d7f2651459cb34d82e454fe151144ff7e96defb))
 
 #### Breaking changes
 
-* **auth**: Update custom `LlmAgent` OAuth2 handlers to echo or forward `oauth2.state` alongside tokens or auth codes when fulfilling credential requests.
+* **OAuth2 state validation on `LlmAgent` resume**: Custom `LlmAgent` callers returning a direct `access_token` for an ADK-generated OAuth2 request must echo `oauth2.state` from `adk_request_credential`, and callers returning a bare `auth_code` without `auth_response_uri` must forward `oauth2.state` from the OAuth redirect callback alongside the code. ([70ea649](https://github.com/google/adk-python/commit/70ea6496bd5b061181668b1b015bb973410c6f89))
+* **A2A `FileUriPolicy` denies file URIs by default**: A2A file URIs now become a text placeholder by default (and file URIs nested in `FunctionResponse.parts` are stripped); set `file_uri_policy` on `A2aAgentExecutorConfig` or `A2aRemoteAgentConfig` with `FileUriPolicy.allow_prefixes(...)` or `FileUriPolicy.allow_all()` to opt in. ([c6e23e1](https://github.com/google/adk-python/commit/c6e23e1e79444b4d6958646dc655c6af5ad2104c), [cd370b4](https://github.com/google/adk-python/commit/cd370b4d6071ca27b52a2a292bef02e02a843701))
+* **`FsspecArtifactService` requires `gcsfs >= 2026.12.0` for GCS saves**: Saving to `gs://` with an older `gcsfs` now raises `ImportError`; upgrade `gcsfs` to `2026.12.0` or newer. ([e3231dc](https://github.com/google/adk-python/commit/e3231dc5e5850d992377f55bce67b79481c67f07))
+* **`GkeCodeExecutor` sandbox mode requires `k8s-agent-sandbox >= 0.5`**: `GkeCodeExecutor(executor_type="sandbox")` now targets `k8s-agent-sandbox >= 0.5,<2` (`SandboxWarmPool`) and raises `ValueError` if no warmpool or template is configured; upgrade `k8s-agent-sandbox` and migrate from deprecated `sandbox_template` to `sandbox_warmpool`. ([da232f8](https://github.com/google/adk-python/commit/da232f88be93d5f3351562daac5fbbaffe1febfc))
+* **Stricter `Workflow(graph=...)` and `build_node()` validation**: `Workflow(graph=...)` now runs the same graph validation as `Workflow(edges=...)` (merge multiple output-producing terminal branches with a `JoinNode` to avoid `WorkflowConfigurationError`), and `node()` / `build_node()` now raises `WorkflowConfigurationError` for `auth_config` or `require_confirmation` on non-`FunctionNode` targets or `rerun_on_resume=False` on authenticated, confirmed, or tool nodes. ([2fbd38d](https://github.com/google/adk-python/commit/2fbd38dfb5bba53e8433bfbbe8724c317a086842), [137176d](https://github.com/google/adk-python/commit/137176d226f8dc1a3d63dc81c43c3a2983bfbed6))
+* **Legacy tool declarations mark un-defaulted `Optional[T]` parameters as required**: When `JSON_SCHEMA_FOR_FUNC_DECL` is disabled, tool parameters typed `Optional[T]` or `T | None` without a default are now marked required; declare `= None` if the model should be able to omit them. ([e280c0f](https://github.com/google/adk-python/commit/e280c0fc3b38c4935fbf5490e8baec7b7ba1decd))
+
+#### Behavior changes
+
+* **MCP output schema 16,384-character cap**: By default (`include_output_schema=None`), MCP tools whose `outputSchema` exceeds 16,384 characters are declared without `response_json_schema` (logging a warning once per tool); pass `include_output_schema=True` on `McpTool`, `McpToolset`, or `McpToolsetConfig` to always send it. ([cecb9de](https://github.com/google/adk-python/commit/cecb9de858177ab4ad3028dc781bb35993b7ea5a))
+* **`ModelArmorPlugin` buffers SSE chunks until output screening**: When output screening is configured, partial SSE chunks no longer stream visible text or grounding metadata before screening; only the aggregated final response is screened and emitted. ([89a764e](https://github.com/google/adk-python/commit/89a764e1b2e842299580245cec494dae79abf1e0))
+* **`RemoteA2aAgent` client-side error reporting**: Client-side failures now emit `error_code="A2A_CLIENT_ERROR"`, so nested `RemoteA2aAgent` failures end default A2A executor tasks in `FAILED` state (previously `COMPLETED`) and mark backing workflow nodes as failed. ([62b135e](https://github.com/google/adk-python/commit/62b135e8c61425aefcb0e762e05fc1492033fab1))
+* **OpenAI Responses system prompt formatting**: `OpenAIResponsesLlm` and `AzureOpenAIResponsesLlm` now send the system prompt as the first `developer` message in `input` for prompt caching instead of top-level `instructions` (chained requests and `extra_request_args` overrides keep `instructions`). ([9438237](https://github.com/google/adk-python/commit/9438237f787435fec33b11de74883776c4019a30))
+* **HTTP 529 added to transient retry and fallback status codes**: `FallbackModel`, eval retries, `ApigeeLlm`, `GeminiSTT`, and `GeminiTTS` now treat HTTP 529 (overloaded) as transient and retry or fall back by default. ([bd2b78b](https://github.com/google/adk-python/commit/bd2b78bc748756531be1c16e70079af476e1c24f))
 
 <details>
 <summary>All changes</summary>
@@ -34,7 +46,6 @@ This release expands Model Context Protocol integration, adds dynamic context up
 * **classifiers:** ask several questions in one ClassifierNode call ([2b46f66](https://github.com/google/adk-python/commit/2b46f6625aefdc51e57531f1770572ea1f8e9c5b)), closes [#8531](https://github.com/google/adk-python/issues/8531)
 * **classifiers:** call the Decisions API on Vertex AI from GeminiDecisionsClassifier ([72988bf](https://github.com/google/adk-python/commit/72988bf4bbe697fc39cc78874169ae08ce1385bc)), closes [#8533](https://github.com/google/adk-python/issues/8533)
 * **environment:** add BaseEnvironment.release() ([d7a9a0a](https://github.com/google/adk-python/commit/d7a9a0a39b15ec56718ea96c9c3fdf950c926c95))
-* **evaluation:** accept BaseLlm instances in JudgeModelOptions.judge_model ([896be7a](https://github.com/google/adk-python/commit/896be7a76faa9d7c1f8d1f947393fd317a64f7f4))
 * **firestore:** add ADK client info to default Firestore clients ([6d44e79](https://github.com/google/adk-python/commit/6d44e796578b88b12d380b259132f125145470d0))
 * **models:** warn when ANY mode is used with grounding-only tools ([5eabd69](https://github.com/google/adk-python/commit/5eabd69f27f6500765560abf27b49c297642c0b1))
 * store a SqliteSessionService.append_events batch in one transaction ([978e460](https://github.com/google/adk-python/commit/978e460fcddc67726c8bacd904dcb32f951b90cd))
@@ -63,7 +74,6 @@ This release expands Model Context Protocol integration, adds dynamic context up
 * **auth:** validate and pin server-issued OAuth2 state on resume ([70ea649](https://github.com/google/adk-python/commit/70ea6496bd5b061181668b1b015bb973410c6f89))
 * bound JSON schema reference depth and expansions ([5722135](https://github.com/google/adk-python/commit/57221356bfc8fd4f9e42107b856c438fc9881ee7))
 * **cache:** prevent inflated cache sizing on multi-hop continuations ([4f97807](https://github.com/google/adk-python/commit/4f9780792182156887ad2b3e6dbd4cac73d17073))
-* **cli:** annotate test_agent_replay in the agent test runner ([640f628](https://github.com/google/adk-python/commit/640f6288395006f4b04709b9d0c718fda64298d9))
 * compare session keys exactly on MySQL and MariaDB ([2d24fd9](https://github.com/google/adk-python/commit/2d24fd90efb0f156d877e921f4bc2503f9e31e02))
 * count tool calls and results when sizing a context cache ([2e10afc](https://github.com/google/adk-python/commit/2e10afcbd06b6cd9d35847dc7f0a501438639d43))
 * decode XML references in DOCX artifacts ([5d64b2a](https://github.com/google/adk-python/commit/5d64b2aded2260f7d219677b591c29b349c70614))
@@ -75,14 +85,12 @@ This release expands Model Context Protocol integration, adds dynamic context up
 * **eval:** retry client-side timeouts in LLM judge evaluators ([51d74ba](https://github.com/google/adk-python/commit/51d74bac09986fdf8dbaeaddd757cb0217202ada))
 * **eval:** treat efficiency metrics as lower is better in min_over_runs ([5d9f3df](https://github.com/google/adk-python/commit/5d9f3dfc208b4f24147b8696ddc35cca9c131287)), closes [#8165](https://github.com/google/adk-python/issues/8165)
 * **evaluation:** avoid mutating caller inference results in LocalEvalService.evaluate ([00c2a6f](https://github.com/google/adk-python/commit/00c2a6f55ea7f65b9bf802014bb0015dc65aeb6b)), closes [#7874](https://github.com/google/adk-python/issues/7874)
-* **evaluation:** revert BaseLlm support in JudgeModelOptions ([1719d0e](https://github.com/google/adk-python/commit/1719d0ed42e28a0245806ecab9ff533fa65ec69a)), closes [#8411](https://github.com/google/adk-python/issues/8411)
 * **events:** treat adk_request_confirmation calls as interrupts when long_running_tool_ids is missing ([17717fe](https://github.com/google/adk-python/commit/17717fe36a298739f35f2d716a2566357d73fca8))
 * **features:** gate Pydantic models on model_validate too ([07c3350](https://github.com/google/adk-python/commit/07c3350ee3c98910d0b09fd77de9fa21a0a00430))
 * finalize callback responses in support_cfc ([dfb8b68](https://github.com/google/adk-python/commit/dfb8b686808c405bf90bcf97bf3478db2154a9e4))
 * **firestore:** bound FirestoreMemoryService.search_memory to one query ([a293753](https://github.com/google/adk-python/commit/a293753e45e7a5b0bae2822e3701f737179cd15a))
 * **flows:** derive stateful execution ID from app, user, and session ([91ee804](https://github.com/google/adk-python/commit/91ee804d2afa5d6177af7feade4d62e1f7974f11))
 * **flows:** skip non-relayable peer events for include_contents='none' ([0559918](https://github.com/google/adk-python/commit/05599183544887c94ff609112bb429237c3df61d)), closes [#7813](https://github.com/google/adk-python/issues/7813) [#7814](https://github.com/google/adk-python/issues/7814)
-* gate issue auto-close on maintainer PR bodies and read CL tags from the tag block ([ba2bb90](https://github.com/google/adk-python/commit/ba2bb906341d225b4938a5a56df33488fcd51e5d))
 * hold back SSE deltas in ModelArmorPlugin until output screening ([89a764e](https://github.com/google/adk-python/commit/89a764e1b2e842299580245cec494dae79abf1e0))
 * include HTTP 529 in transient retry and fallback status codes ([bd2b78b](https://github.com/google/adk-python/commit/bd2b78bc748756531be1c16e70079af476e1c24f))
 * keep a required None when dumping validated schema output ([6de0de6](https://github.com/google/adk-python/commit/6de0de67ce13cf1120fd4d713ae495df8b382b5c)), closes [#8047](https://github.com/google/adk-python/issues/8047)
@@ -96,7 +104,6 @@ This release expands Model Context Protocol integration, adds dynamic context up
 * keep structured output JSON serializable ([f530127](https://github.com/google/adk-python/commit/f530127f5478e36083fe5668a07c9075b0beab2e))
 * keep the API error when a streaming request is rejected ([d95678c](https://github.com/google/adk-python/commit/d95678cb33081adfe11f0fe8389d164ff3ea1b70))
 * **live:** propagate caller cancellation during send_task teardown ([0172246](https://github.com/google/adk-python/commit/0172246c88ac351861c94c95e1b61306080b038a))
-* **live:** use the Gemini 3 Live handling for Gemini 4 and later Live models ([416c5e0](https://github.com/google/adk-python/commit/416c5e03fcc64bae21648d0583c5e310ccfe9022))
 * log finalized LLM_REQUEST after before_model_callbacks in BQAA plugin ([4fcf00d](https://github.com/google/adk-python/commit/4fcf00dab6b8b7ae099399bdb245818ff72277ae)), closes [#8484](https://github.com/google/adk-python/issues/8484)
 * map OCI finish reasons to LlmResponse.finish_reason ([cb046c5](https://github.com/google/adk-python/commit/cb046c5f74ceb63fe269b44ea2755572214a9295))
 * mark Optional tool parameters without a default as required ([e280c0f](https://github.com/google/adk-python/commit/e280c0fc3b38c4935fbf5490e8baec7b7ba1decd))
@@ -126,7 +133,6 @@ This release expands Model Context Protocol integration, adds dynamic context up
 * reject Apigee tool calls with bad argument deltas ([354f60c](https://github.com/google/adk-python/commit/354f60cc40960c07b53d0cc76c1b77a2ed83a10d))
 * reject empty, whitespace-only, and None path parameters in RestApiTool ([5745c06](https://github.com/google/adk-python/commit/5745c06fa9212af3f3ee374c3eb9a2638713e93a))
 * render function responses in few-shot examples as JSON ([8a33b06](https://github.com/google/adk-python/commit/8a33b062951d3b35906242d723ae13f7a35e6062))
-* replace leftover Optional annotations in live modules ([a863b00](https://github.com/google/adk-python/commit/a863b006f1929234b39b1675c4824b0184c50473))
 * report nonzero container exit codes as errors ([67d5432](https://github.com/google/adk-python/commit/67d543240df9641e1624bd2478651ae1eae4448c)), closes [#8210](https://github.com/google/adk-python/issues/8210)
 * require confirmation before reimbursement in a2a_human_in_loop ([02b43e8](https://github.com/google/adk-python/commit/02b43e8c3f26724a5f4f49167be4e368e8e3bd54))
 * resolve toolset credentials before resuming a paused tool call ([5b3096e](https://github.com/google/adk-python/commit/5b3096eb30ee3da950feb78e9a296bcdfa892a25))
@@ -134,7 +140,6 @@ This release expands Model Context Protocol integration, adds dynamic context up
 * return None from plugin callbacks that did not handle the event ([372c89a](https://github.com/google/adk-python/commit/372c89a1aabff5dfd03a3a25c00e74877b443e9a)), closes [#7390](https://github.com/google/adk-python/issues/7390)
 * run synchronous Google Cloud toolset functions in a worker thread ([d78434e](https://github.com/google/adk-python/commit/d78434ee4e90f38a5858b0cf129aaa2f096dc6a4))
 * **runner:** raise ValueError on empty LlmAgent session without input ([af59868](https://github.com/google/adk-python/commit/af5986850f55ae7283dfe3261a4ff1562a5f8703)), closes [#7934](https://github.com/google/adk-python/issues/7934)
-* scope pool keys to the running loop, drop the state of loops that have closed, and have each call release the pool key it took when it began. ([8f100db](https://github.com/google/adk-python/commit/8f100db88e2fb51821ec7542fc34364c8242dc9b))
 * send v1beta per request for default Gemini API clients ([19e61f7](https://github.com/google/adk-python/commit/19e61f794efa8751f775ca1655c5840fd672a861))
 * serialize event actions in JSON mode for A2A metadata ([2139500](https://github.com/google/adk-python/commit/2139500aaecda9eb7a3bde3231ff476ab462c444))
 * serialize non-JSON tool values in eval judge prompts ([083cbfa](https://github.com/google/adk-python/commit/083cbfaf693d372eab11b96e72f672b0d5a2a1cf))
@@ -151,8 +156,6 @@ This release expands Model Context Protocol integration, adds dynamic context up
 * tell the model when a RestApiTool response body is empty ([aebfa18](https://github.com/google/adk-python/commit/aebfa18aa3e6a841f0b27eb0f1052b05220f3a82))
 * tolerate files removed by concurrent artifact deletion ([ea228e2](https://github.com/google/adk-python/commit/ea228e2de15c88ac077fd93b9cba1cd8c3543ef7))
 * **tools:** keep docx paragraphs whole at p-prefixed XML tags ([e86cf9a](https://github.com/google/adk-python/commit/e86cf9adc13aaebd621443e2ad8e1f4b8591df05)), closes [#8177](https://github.com/google/adk-python/issues/8177)
-* **tools:** reload mTLS cert and service account token on 401 ([ff1c121](https://github.com/google/adk-python/commit/ff1c1210f1f05dca0b15ccca6ad35f639dc826d6))
-* **tools:** reload rotated mTLS client certs in GoogleApiToolset ([fbe79d8](https://github.com/google/adk-python/commit/fbe79d83c091fa573d58644022edb94c963ce6dd))
 * treat session_id=None as the user namespace in artifact services ([8834257](https://github.com/google/adk-python/commit/8834257be8d2098036e8e7acecfbd1b380e04e4d))
 * update GkeCodeExecutor sandbox mode for k8s-agent-sandbox >= 0.5 ([da232f8](https://github.com/google/adk-python/commit/da232f88be93d5f3351562daac5fbbaffe1febfc)), closes [#7716](https://github.com/google/adk-python/issues/7716)
 * use final text when a finish_task response has no matching call ([c1326e0](https://github.com/google/adk-python/commit/c1326e0f1a76bf79a45793c5f090613b4ac198b3))
@@ -174,11 +177,8 @@ This release expands Model Context Protocol integration, adds dynamic context up
 ### Documentation
 
 * add a sample for live context updates ([0c7129e](https://github.com/google/adk-python/commit/0c7129e54994e3205b89c94838d795c6c701a577))
-* align CONTRIBUTING.md, PR template, and adk-review skill ([448bbf9](https://github.com/google/adk-python/commit/448bbf9ecd82eb2623c262958d30d786cffe4ed3))
-* clarify PR review guidelines, anti-patterns, and CLA follow-up ([a045516](https://github.com/google/adk-python/commit/a045516da6e50391609684505aab2b9a8595b1ad))
 * **classifiers:** show full Workflow routing example in GeminiDecisionsClassifier guide ([e54d6a9](https://github.com/google/adk-python/commit/e54d6a9d90195aa2d1fd251f4a65b1787e2c821d))
 * fix OAuth exchange timing in tool auth guide ([8be84c4](https://github.com/google/adk-python/commit/8be84c4d0287af9fee5e8bdaa15187cc2906ef91))
-* **skills:** state one meaning for a leading underscore ([18f4431](https://github.com/google/adk-python/commit/18f4431306060f569e5e034ed0f5714fddc4836a))
 
 </details>
 
