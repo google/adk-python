@@ -231,7 +231,7 @@ class Gemma(GemmaFunctionCallingMixin, Gemini):
     """
 
     return [
-        r'gemma-.*',
+        r'(?:models/)?gemma-.*',
     ]
 
   @cached_property

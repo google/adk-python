@@ -1,3 +1,4 @@
+import re
 # Copyright 2026 Google LLC
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -5163,3 +5164,18 @@ async def test_interactions_api_does_not_warn_on_any_mode_with_grounding_only(
       and "FunctionCallingConfigMode.ANY" in record.getMessage()
   ]
   assert not warnings_logged
+
+
+@pytest.mark.parametrize(
+    "model_name",
+    [
+        "gemini-2.5-flash",
+        "models/gemini-2.5-flash",
+        "gemma-4-31b-it",
+        "models/gemma-4-31b-it",
+    ],
+)
+def test_gemini_supported_models_matches_models_prefix(model_name):
+  assert any(
+      re.fullmatch(pattern, model_name) for pattern in Gemini.supported_models()
+  )

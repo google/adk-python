@@ -1,3 +1,4 @@
+import re
 # Copyright 2026 Google LLC
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -844,3 +845,16 @@ try:
 except ImportError:
   # LiteLLM not installed, skip Gemma3Ollama tests
   pass
+
+
+@pytest.mark.parametrize(
+    "model_name",
+    [
+        "gemma-3-27b-it",
+        "models/gemma-3-27b-it",
+    ],
+)
+def test_gemma_supported_models_matches_models_prefix(model_name):
+  assert any(
+      re.fullmatch(pattern, model_name) for pattern in Gemma.supported_models()
+  )
