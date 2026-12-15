@@ -21,6 +21,7 @@ import time
 import types as py_types
 from typing import Annotated
 from typing import Any
+from typing import get_origin
 from typing import Literal
 from typing import Optional
 from typing import Union
@@ -52,7 +53,6 @@ from pydantic import field_serializer
 from pydantic import field_validator
 from pydantic import model_serializer
 from pydantic import RootModel
-from pydantic import TypeAdapter
 from pydantic import ValidationError
 from pydantic import WrapValidator
 import pytest
@@ -1546,42 +1546,13 @@ class TestPreprocessArgs:
     assert result is not raw_args
 
 
-@pytest.mark.parametrize(
-    "schema",
-    [
-        SampleModel,
-        list[SampleModel],
-        list[str],
-        dict[str, int],
-        int,
-        SampleModel | OtherModel,
-        Union[SampleModel, OtherModel],
-        {"type": "string"},
-        types.Schema(type=types.Type.STRING),
-        types.SchemaDict(type=types.Type.OBJECT),
-    ],
-)
-def test_schema_type_keeps_existing_union_validation(schema):
-  """Other inputs retain GenAI union validation and serialization behavior."""
-  config = ConfigDict(arbitrary_types_allowed=True)
-  original = TypeAdapter(types.SchemaUnion, config=config)
-  current = TypeAdapter(SchemaType, config=config)
-
-  expected = original.validate_python(schema)
-  actual = current.validate_python(schema)
-
-  assert actual == expected
-  assert type(actual) is type(expected)
-  assert current.dump_python(actual) == original.dump_python(expected)
-
-
-def test_schema_type_keeps_existing_json_schema():
-  """The wrap validator leaves generated field JSON schemas unchanged."""
-  config = ConfigDict(arbitrary_types_allowed=True)
-  original = TypeAdapter(types.SchemaUnion, config=config)
-  current = TypeAdapter(SchemaType, config=config)
-
-  assert current.json_schema() == original.json_schema()
+def test_schema_type_is_unwrapped_schema_union():
+  """Field annotations stay inspectable as the plain GenAI union."""
+  assert SchemaType is types.SchemaUnion
+  assert get_origin(LlmAgent.model_fields["output_schema"].annotation) in (
+      Union,
+      py_types.UnionType,
+  )
 
 
 @pytest.mark.parametrize(
@@ -1607,13 +1578,17 @@ def test_schema_to_json_schema_keeps_alias_constraints(schema, expected):
         Annotated[int, Field(gt=0)],
     ],
 )
-def test_schema_type_preserves_typing_alias(schema):
-  """SchemaType accepts typing aliases without coercing from attributes."""
-  adapter = TypeAdapter(
-      SchemaType, config=ConfigDict(arbitrary_types_allowed=True)
-  )
+def test_validate_schema_field_preserves_typing_alias(schema):
+  """The field validator keeps typing aliases instead of coercing them."""
 
-  validated = adapter.validate_python(schema)
+  class Model(BaseModel):
+    model_config = ConfigDict(arbitrary_types_allowed=True)
+    schema_field: SchemaType | None = None
+    _validate = field_validator("schema_field", mode="wrap")(
+        classmethod(validate_schema_field)
+    )
 
-  assert validated is schema
-  assert adapter.dump_python(validated) is schema
+  model = Model(schema_field=schema)
+
+  assert model.schema_field is schema
+  assert model.model_dump()["schema_field"] is schema

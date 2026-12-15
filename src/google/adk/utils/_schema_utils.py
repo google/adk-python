@@ -44,7 +44,6 @@ from pydantic import RootModel
 from pydantic import TypeAdapter
 from pydantic import ValidationInfo
 from pydantic import ValidatorFunctionWrapHandler
-from pydantic import WrapValidator
 from pydantic.fields import FieldInfo
 from typing_extensions import Annotated
 from typing_extensions import TypeGuard
@@ -54,19 +53,9 @@ from .content_utils import extract_text_from_content
 
 logger = logging.getLogger("google_adk." + __name__)
 
-
-def _preserve_schema_alias(
-    value: Any, handler: ValidatorFunctionWrapHandler
-) -> Any:
-  """Keeps typing aliases that Schema would otherwise coerce from attributes."""
-  if get_origin(value) in (Literal, Annotated):
-    return value
-  return handler(value)
-
-
 # Use SchemaUnion from google.genai.types to support all schema types
 # that the underlying API supports.
-SchemaType = Annotated[types.SchemaUnion, WrapValidator(_preserve_schema_alias)]
+SchemaType = types.SchemaUnion
 """Type for schema fields (e.g., output_schema, input_schema).
 
 Supports all schema types that the underlying Google GenAI API supports:
@@ -131,12 +120,14 @@ def validate_schema_field(
     handler: ValidatorFunctionWrapHandler,
     info: ValidationInfo,
 ) -> object:
-  """Workaround for genai's CaseInSensitiveEnum raising AttributeError on lists.
+  """Validates a SchemaType field without losing typing aliases.
 
-  Runs Pydantic's normal validator first and falls back to a dict copy only
-  when a Mapping triggers AttributeError on an unconstrained SchemaType field.
-  Remove once google-genai guards CaseInSensitiveEnum._missing_ against
-  non-string values across supported releases.
+  Returns Literal and Annotated aliases unchanged, since Schema would coerce
+  them from attributes. Otherwise runs Pydantic's normal validator first and
+  falls back to a dict copy only when a Mapping triggers AttributeError on an
+  unconstrained SchemaType field. Remove that fallback once google-genai guards
+  CaseInSensitiveEnum._missing_ against non-string values across supported
+  releases.
 
   Args:
     cls: The Pydantic model class being validated.
@@ -147,6 +138,8 @@ def validate_schema_field(
   Returns:
     The validated schema value or a dict copy on the enum AttributeError.
   """
+  if get_origin(value) in (Literal, Annotated):
+    return value
   try:
     return handler(value)
   except AttributeError as exc:
