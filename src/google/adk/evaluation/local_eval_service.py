@@ -643,9 +643,11 @@ class LocalEvalService(BaseEvalService):
           )
       )
       eval_metric_result_details = EvalMetricResultDetails(
+          rationale=invocation_result.rationale,
           rubric_scores=invocation_result.rubric_scores,
           token_usage_details=invocation_result.token_usage_details,
           duration_details=invocation_result.duration_details,
+          metadata=invocation_result.metadata,
       )
       invocation.eval_metric_results.append(
           EvalMetricResult(

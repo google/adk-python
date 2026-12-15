@@ -261,6 +261,7 @@ class FallbackModel(BaseLlm):
       502,  # Bad gateway.
       503,  # Service unavailable.
       504,  # Gateway timeout.
+      529,  # Overloaded.
   })
   """HTTP status codes that move the request on to the next model by default.
 

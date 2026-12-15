@@ -206,6 +206,33 @@ class BaseTool(ABC):
     """Returns whether the tool requires confirmation for the given args."""
     return False
 
+  def _get_confirmation_hint(
+      self, args: dict[str, Any], tool_context: ToolContext
+  ) -> str:
+    """Returns the hint shown to the user when confirmation is requested.
+
+    Subclasses can override this to describe what the user is approving (for
+    example, the shell command being executed).
+
+    Args:
+      args: The raw arguments of the tool call. When invoked by the
+        confirmation gate prior to `run_async`, these arguments have not been
+        validated yet and may be missing keys or have unexpected types.
+        Implementations must not mutate `args`.
+      tool_context: The context of the tool call.
+
+    Returns:
+      A non-empty hint string for the confirmation prompt. Subclasses should
+      fall back to `super()._get_confirmation_hint(args, tool_context)` rather
+      than returning an empty string.
+    """
+    del args, tool_context
+    return (
+        f"Please approve or reject the tool call {self.name}() by"
+        " responding with a FunctionResponse with an expected"
+        " ToolConfirmation payload."
+    )
+
   @property
   def _api_variant(self) -> GoogleLLMVariant:
     return get_google_llm_variant()

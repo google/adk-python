@@ -18,6 +18,7 @@ import functools
 import inspect
 import signal
 import time
+import types as py_types
 from typing import Annotated
 from typing import Any
 from typing import Literal
@@ -25,6 +26,9 @@ from typing import Optional
 from typing import Union
 import warnings
 
+from google.adk.agents.llm_agent import LlmAgent
+from google.adk.events.request_input import RequestInput
+from google.adk.utils import _schema_utils
 from google.adk.utils._callable_utils import get_type_hints_cached
 from google.adk.utils._schema_utils import _strip_json_code_fence
 from google.adk.utils._schema_utils import _unwrap_content_payload
@@ -37,15 +41,20 @@ from google.adk.utils._schema_utils import schema_to_json_schema
 from google.adk.utils._schema_utils import SchemaType
 from google.adk.utils._schema_utils import validate_node_data
 from google.adk.utils._schema_utils import validate_schema
+from google.adk.utils._schema_utils import validate_schema_field
+from google.adk.workflow._base_node import BaseNode
 from google.genai import types
+from pydantic import AfterValidator
 from pydantic import BaseModel
 from pydantic import ConfigDict
 from pydantic import Field
 from pydantic import field_serializer
+from pydantic import field_validator
 from pydantic import model_serializer
 from pydantic import RootModel
 from pydantic import TypeAdapter
 from pydantic import ValidationError
+from pydantic import WrapValidator
 import pytest
 
 
@@ -66,6 +75,483 @@ class NoteModel(BaseModel):
   """A model whose only field is nullable and has no default."""
 
   note: str | None
+
+
+def _enum_attr_error(name: str = "upper") -> AttributeError:
+  return AttributeError(
+      f"'list' object has no attribute '{name}'",
+      name=name,
+      obj=["string", "null"],
+  )
+
+
+def _make_info(
+    field_name: str | None = "output_schema", *, strict: bool = False
+) -> py_types.SimpleNamespace:
+  return py_types.SimpleNamespace(
+      field_name=field_name,
+      config={"strict": True} if strict else None,
+  )
+
+
+def _raise_enum_error(value: object, *, name: str = "upper") -> object:
+  del value
+  raise _enum_attr_error(name)
+
+
+class TestValidateSchemaField:
+  """Tests for SchemaType validation on BaseNode, LlmAgent, and RequestInput."""
+
+  @pytest.mark.parametrize(
+      "raw_schema",
+      [
+          {"type": ["string", "null"]},
+          {
+              "type": "object",
+              "properties": {"note": {"type": ["string", "null"]}},
+          },
+          py_types.MappingProxyType({"type": ["string", "null"]}),
+      ],
+      ids=["top_level_type_list", "nested_type_list", "mapping_proxy"],
+  )
+  def test_accepts_list_typed_mapping_schemas(self, raw_schema):
+    """Accepts dict and Mapping JSON schemas with list-valued type fields."""
+    expected = dict(raw_schema)
+    node = BaseNode(
+        name="dummy", input_schema=raw_schema, output_schema=raw_schema
+    )
+    agent = LlmAgent(name="dummy", output_schema=raw_schema)
+    req = RequestInput(interrupt_id="i1", response_schema=raw_schema)
+
+    assert node.input_schema == expected
+    assert node.output_schema == expected
+    assert agent.output_schema == expected
+    assert req.response_schema == expected
+    assert isinstance(node.output_schema, dict)
+    assert node.output_schema is not raw_schema
+
+  def test_accepts_list_typed_json_schema_from_json_and_camel_alias(self):
+    """Accepts list-typed JSON Schema dicts in JSON mode and camelCase."""
+    node = BaseNode.model_validate_json(
+        '{"name": "dummy", "output_schema": {"type": ["string", "null"]}}'
+    )
+    req = RequestInput.model_validate_json(
+        '{"interruptId": "i1", "responseSchema": {"type": ["string", "null"]}}'
+    )
+    assert node.output_schema == {"type": ["string", "null"]}
+    assert req.response_schema == {"type": ["string", "null"]}
+
+  def test_narrowed_schema_only_subclass_rejects_list_typed_dict(self):
+    """Fallback never widens a subclass narrowed to types.Schema."""
+
+    class _SchemaOnlyNode(BaseNode):
+      output_schema: types.Schema | None = None
+
+    with pytest.raises((AttributeError, ValidationError)):
+      _SchemaOnlyNode(name="dummy", output_schema={"type": ["string", "null"]})
+
+  def test_annotated_constrained_subclass_enforces_validators(self):
+    """Fallback never bypasses Annotated field validators on subclasses."""
+
+    def _reject_all_dicts(value: object) -> object:
+      if isinstance(value, dict):
+        raise ValueError("dicts disallowed")
+      return value
+
+    class _ConstrainedNode(BaseNode):
+      output_schema: Annotated[
+          types.SchemaUnion | None, AfterValidator(_reject_all_dicts)
+      ] = None
+
+    with pytest.raises((AttributeError, ValidationError)):
+      _ConstrainedNode(name="dummy", output_schema={"type": ["string", "null"]})
+    with pytest.raises(ValidationError, match="dicts disallowed"):
+      _ConstrainedNode(name="dummy", output_schema={})
+
+  def test_strict_subclass_accepts_dict_and_rejects_mapping_proxy(self):
+    """Strict subclasses accept dict schemas and reject non-dict mappings."""
+
+    class _StrictNode(BaseNode):
+      model_config = ConfigDict(arbitrary_types_allowed=True, strict=True)
+
+    strict_node = _StrictNode(
+        name="dummy", output_schema={"type": ["string", "null"]}
+    )
+    assert strict_node.output_schema == {"type": ["string", "null"]}
+    with pytest.raises((AttributeError, ValidationError)):
+      _StrictNode(
+          name="dummy",
+          output_schema=py_types.MappingProxyType({"type": ["string", "null"]}),
+      )
+
+  @pytest.mark.parametrize(
+      "schema",
+      [
+          None,
+          SampleModel,
+          list[str],
+          int | None,
+          types.Schema(type=types.Type.STRING),
+      ],
+  )
+  def test_preserves_non_dict_schemas(self, schema):
+    """Non-dict SchemaUnion values pass through unchanged."""
+    assert BaseNode(name="dummy", output_schema=schema).output_schema == schema
+    assert (
+        RequestInput(interrupt_id="i1", response_schema=schema).response_schema
+        == schema
+    )
+
+  @pytest.mark.parametrize("invalid_schema", [123, "not_a_schema"])
+  def test_rejects_invalid_schemas(self, invalid_schema):
+    """Values outside SchemaUnion still raise ValidationError."""
+    with pytest.raises(ValidationError):
+      BaseNode(name="dummy", output_schema=invalid_schema)
+    with pytest.raises(ValidationError):
+      RequestInput(interrupt_id="i1", response_schema=invalid_schema)
+
+  def test_mixin_validator_attribute_error_propagates(self):
+    """Unrelated AttributeError from a mixin validator is not swallowed."""
+
+    class _BrokenMixin:
+
+      @field_validator("output_schema", check_fields=False)
+      @classmethod
+      def _fail(cls, value: object) -> object:
+        del value
+        return getattr(object(), "missing_attr")
+
+    class _SubNode(BaseNode, _BrokenMixin):
+      pass
+
+    with pytest.raises(AttributeError, match="missing_attr"):
+      _SubNode(name="dummy", output_schema={"type": "string"})
+
+  @pytest.mark.parametrize(
+      ("base_cls", "validator_field", "target_field"),
+      [
+          (BaseNode, "output_schema", "output_schema"),
+          (BaseNode, "*", "output_schema"),
+          (RequestInput, "response_schema", "response_schema"),
+          (RequestInput, "*", "response_schema"),
+      ],
+      ids=[
+          "base_node_named",
+          "base_node_wildcard",
+          "request_input_named",
+          "request_input_wildcard",
+      ],
+  )
+  def test_fallback_reraises_for_inner_mixin_field_validator(
+      self, base_cls, validator_field, target_field
+  ):
+    """Re-raises when a mixin after the base class adds an inner validator."""
+
+    class _RejectingMixin:
+
+      @field_validator(validator_field, check_fields=False)
+      @classmethod
+      def _reject(cls, value: object) -> object:
+        return value
+
+    class _SubModel(base_cls, _RejectingMixin):
+      pass
+
+    with pytest.raises(AttributeError):
+      validate_schema_field(
+          _SubModel,
+          {"type": ["string", "null"]},
+          _raise_enum_error,
+          _make_info(target_field),
+      )
+
+  @pytest.mark.parametrize(
+      ("base_cls", "target_field", "other_field", "init_kwargs"),
+      [
+          (BaseNode, "output_schema", "input_schema", {"name": "dummy"}),
+          (BaseNode, "input_schema", "output_schema", {"name": "dummy"}),
+          (
+              RequestInput,
+              "response_schema",
+              "message",
+              {"interrupt_id": "i1"},
+          ),
+      ],
+      ids=[
+          "base_node_output_schema",
+          "base_node_input_schema",
+          "request_input_response_schema",
+      ],
+  )
+  def test_fallback_allows_outer_and_unrelated_field_validators(
+      self, base_cls, target_field, other_field, init_kwargs
+  ):
+    """Outer subclass/mixin validators and other-field mixins still run."""
+
+    class _OuterMixin:
+
+      @field_validator(target_field, check_fields=False)
+      @classmethod
+      def _reject_forbidden(cls, value: object) -> object:
+        if isinstance(value, dict) and value.get("forbidden"):
+          raise ValueError("forbidden schema")
+        return value
+
+    class _OtherFieldMixin:
+
+      @field_validator(other_field, check_fields=False)
+      @classmethod
+      def _check_other(cls, value: object) -> object:
+        return value
+
+    class _SubModel(_OuterMixin, base_cls, _OtherFieldMixin):
+
+      @field_validator(target_field)
+      @classmethod
+      def _check_subclass(cls, value: object) -> object:
+        if isinstance(value, dict) and value.get("subclass_forbidden"):
+          raise ValueError("subclass forbidden")
+        return value
+
+    raw = {"type": ["string", "null"]}
+    result = validate_schema_field(
+        _SubModel, raw, _raise_enum_error, _make_info(target_field)
+    )
+    assert result == raw
+    assert result is not raw
+
+    with pytest.raises(AttributeError):
+      validate_schema_field(
+          _SubModel, raw, _raise_enum_error, _make_info(other_field)
+      )
+
+    allowed = _SubModel(**init_kwargs, **{target_field: raw})
+    assert getattr(allowed, target_field) == raw
+    with pytest.raises(ValidationError, match="forbidden schema"):
+      _SubModel(
+          **init_kwargs,
+          **{target_field: {"type": ["string", "null"], "forbidden": True}},
+      )
+    with pytest.raises(ValidationError, match="subclass forbidden"):
+      _SubModel(
+          **init_kwargs,
+          **{
+              target_field: {
+                  "type": ["string", "null"],
+                  "subclass_forbidden": True,
+              }
+          },
+      )
+
+  @pytest.mark.parametrize(
+      "raw_schema",
+      [
+          {"type": ["string", "null"]},
+          py_types.MappingProxyType({"type": ["string", "null"]}),
+      ],
+      ids=["dict", "mapping_proxy"],
+  )
+  @pytest.mark.parametrize("attr_name", ["upper", "lower"])
+  @pytest.mark.parametrize(
+      ("model_cls", "field_name"),
+      [
+          (BaseNode, "output_schema"),
+          (BaseNode, "input_schema"),
+          (LlmAgent, "output_schema"),
+          (RequestInput, "response_schema"),
+      ],
+  )
+  def test_fallback_copies_mapping_on_enum_attribute_error(
+      self, raw_schema, attr_name, model_cls, field_name
+  ):
+    """Returns a dict copy when inner handler hits enum AttributeError."""
+    result = validate_schema_field(
+        model_cls,
+        raw_schema,
+        functools.partial(_raise_enum_error, name=attr_name),
+        _make_info(field_name),
+    )
+
+    assert result == dict(raw_schema)
+    assert isinstance(result, dict)
+    assert result is not raw_schema
+
+  def test_fallback_reraises_for_narrowed_schema_only_subclass(self):
+    """Re-raises enum AttributeError when subclass narrows field to Schema."""
+
+    class _SchemaOnlyNode(BaseNode):
+      output_schema: types.Schema | None = None
+
+    with pytest.raises(AttributeError):
+      validate_schema_field(
+          _SchemaOnlyNode,
+          {"type": ["string", "null"]},
+          _raise_enum_error,
+          _make_info(),
+      )
+
+  @pytest.mark.parametrize(
+      "annotation",
+      [
+          Annotated[types.SchemaUnion | None, AfterValidator(lambda v: v)],
+          Annotated[types.SchemaUnion, AfterValidator(lambda v: v)] | None,
+      ],
+      ids=["top_level_annotated", "union_nested_annotated"],
+  )
+  def test_fallback_reraises_for_constrained_subclass(self, annotation):
+    """Re-raises enum AttributeError when field carries Annotated metadata."""
+
+    class _ConstrainedNode(BaseNode):
+      output_schema: annotation = None
+
+    with pytest.raises(AttributeError):
+      validate_schema_field(
+          _ConstrainedNode,
+          {"type": ["string", "null"]},
+          _raise_enum_error,
+          _make_info(),
+      )
+
+  def test_fallback_respects_strict_mode(self):
+    """Under strict config, copies dict and re-raises on MappingProxyType."""
+
+    class _StrictNode(BaseNode):
+      model_config = ConfigDict(arbitrary_types_allowed=True, strict=True)
+
+    raw_dict = {"type": ["string", "null"]}
+    result = validate_schema_field(
+        _StrictNode,
+        raw_dict,
+        _raise_enum_error,
+        _make_info(strict=True),
+    )
+    assert result == raw_dict
+    assert result is not raw_dict
+
+    with pytest.raises(AttributeError):
+      validate_schema_field(
+          _StrictNode,
+          py_types.MappingProxyType(raw_dict),
+          _raise_enum_error,
+          _make_info(strict=True),
+      )
+
+  @pytest.mark.parametrize(
+      ("value", "field_name"),
+      [
+          (123, "output_schema"),
+          (["string", "null"], "output_schema"),
+          ("not_a_schema", "output_schema"),
+          (None, "output_schema"),
+          ({"type": ["string", "null"]}, None),
+      ],
+      ids=["int", "list", "str", "none", "unnamed_field"],
+  )
+  def test_fallback_reraises_for_non_mapping_or_unnamed_field(
+      self, value, field_name
+  ):
+    """Re-raises enum AttributeError for non-Mappings or missing field name."""
+    with pytest.raises(AttributeError):
+      validate_schema_field(
+          BaseNode,
+          value,
+          _raise_enum_error,
+          _make_info(field_name),
+      )
+
+  @pytest.mark.parametrize(
+      "exc",
+      [
+          AttributeError("plain error"),
+          AttributeError(
+              "'list' object has no attribute 'foo'", name="foo", obj=["a"]
+          ),
+          AttributeError(
+              "'str' object has no attribute 'upper'", name="upper", obj="a"
+          ),
+      ],
+      ids=["no_name", "other_attr", "str_obj"],
+  )
+  def test_fallback_reraises_unrelated_attribute_errors(self, exc):
+    """Re-raises AttributeErrors that are not CaseInSensitiveEnum failures."""
+
+    def _raise_exc(_value: object) -> object:
+      raise exc
+
+    with pytest.raises(AttributeError) as exc_info:
+      validate_schema_field(
+          BaseNode,
+          {"type": ["string", "null"]},
+          _raise_exc,
+          _make_info(),
+      )
+    assert exc_info.value is exc
+
+  @pytest.mark.parametrize(
+      "optional", [True, False], ids=["optional", "required"]
+  )
+  def test_fallback_accepts_annotated_schema_type(self, monkeypatch, optional):
+    """Unwraps SchemaType when SchemaType itself is an Annotated wrapper."""
+    annotated_schema_type = Annotated[
+        types.SchemaUnion, WrapValidator(lambda v, h: h(v))
+    ]
+    monkeypatch.setattr(_schema_utils, "SchemaType", annotated_schema_type)
+
+    if optional:
+
+      class _AnnotatedNode(BaseNode):
+        output_schema: annotated_schema_type | None = None
+
+    else:
+
+      class _AnnotatedNode(BaseNode):
+        output_schema: annotated_schema_type
+
+    raw = {"type": ["string", "null"]}
+    result = validate_schema_field(
+        _AnnotatedNode, raw, _raise_enum_error, _make_info()
+    )
+    assert result == raw
+    assert result is not raw
+
+  @pytest.mark.parametrize("variant", ["union_nested", "required", "optional"])
+  def test_fallback_rejects_extra_metadata_on_annotated_schema_type(
+      self, monkeypatch, variant
+  ):
+    """Still rejects user Annotated constraints when SchemaType is Annotated."""
+    annotated_schema_type = Annotated[
+        types.SchemaUnion, WrapValidator(lambda v, h: h(v))
+    ]
+    monkeypatch.setattr(_schema_utils, "SchemaType", annotated_schema_type)
+
+    if variant == "union_nested":
+
+      class _ConstrainedNode(BaseNode):
+        output_schema: (
+            Annotated[annotated_schema_type, AfterValidator(lambda v: v)] | None
+        ) = None
+
+    elif variant == "required":
+
+      class _ConstrainedNode(BaseNode):
+        output_schema: Annotated[
+            annotated_schema_type, AfterValidator(lambda v: v)
+        ]
+
+    else:
+
+      class _ConstrainedNode(BaseNode):
+        output_schema: Annotated[
+            annotated_schema_type | None, AfterValidator(lambda v: v)
+        ] = None
+
+    with pytest.raises(AttributeError):
+      validate_schema_field(
+          _ConstrainedNode,
+          {"type": ["string", "null"]},
+          _raise_enum_error,
+          _make_info(),
+      )
 
 
 class TestIsBasemodelSchema:

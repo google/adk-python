@@ -21,6 +21,7 @@ Please do not rely on the implementation details.
 from __future__ import annotations
 
 from collections.abc import Mapping
+from collections.abc import Sequence
 import copy
 from enum import Enum
 import inspect
@@ -41,6 +42,7 @@ from pydantic import AliasPath
 from pydantic import BaseModel
 from pydantic import RootModel
 from pydantic import TypeAdapter
+from pydantic import ValidationInfo
 from pydantic import ValidatorFunctionWrapHandler
 from pydantic import WrapValidator
 from pydantic.fields import FieldInfo
@@ -73,6 +75,96 @@ Supports all schema types that the underlying Google GenAI API supports:
   - dict: Raw dict schemas
   - Schema: Google's Schema type
 """
+
+
+def _has_dict_and_genai_schema(annotation: object) -> bool:
+  """Returns whether annotation unions an untyped dict with types.Schema."""
+  stack = [annotation]
+  has_dict = False
+  has_schema = False
+  while stack:
+    item = stack.pop()
+    origin = get_origin(item)
+    if origin in (Union, UnionType):
+      stack.extend(get_args(item))
+    elif origin is Annotated and item == SchemaType:
+      stack.append(get_args(item)[0])
+    elif item is dict or (
+        origin is dict and get_args(item) in ((), (Any, Any))
+    ):
+      has_dict = True
+    elif item is types.Schema:
+      has_schema = True
+  return has_dict and has_schema
+
+
+def _has_only_schema_type_metadata(metadata: Sequence[object]) -> bool:
+  """Returns whether field metadata adds no constraints beyond SchemaType."""
+  if not metadata:
+    return True
+  return (
+      get_origin(SchemaType) is Annotated
+      and tuple(metadata) == get_args(SchemaType)[1:]
+  )
+
+
+def _has_inner_field_validator(cls: type[BaseModel], field_name: str) -> bool:
+  """Returns whether cls runs another field_validator inside this wrap."""
+  for decorator in cls.__pydantic_decorators__.field_validators.values():
+    if (
+        field_name not in decorator.info.fields
+        and "*" not in decorator.info.fields
+    ):
+      continue
+    if (
+        getattr(decorator.func, "__func__", decorator.func)
+        is validate_schema_field
+    ):
+      return False
+    return True
+  return False
+
+
+def validate_schema_field(
+    cls: type[BaseModel],
+    value: object,
+    handler: ValidatorFunctionWrapHandler,
+    info: ValidationInfo,
+) -> object:
+  """Workaround for genai's CaseInSensitiveEnum raising AttributeError on lists.
+
+  Runs Pydantic's normal validator first and falls back to a dict copy only
+  when a Mapping triggers AttributeError on an unconstrained SchemaType field.
+  Remove once google-genai guards CaseInSensitiveEnum._missing_ against
+  non-string values across supported releases.
+
+  Args:
+    cls: The Pydantic model class being validated.
+    value: Raw input value for the schema field.
+    handler: Pydantic's inner field validator.
+    info: Pydantic validation info identifying the field being validated.
+
+  Returns:
+    The validated schema value or a dict copy on the enum AttributeError.
+  """
+  try:
+    return handler(value)
+  except AttributeError as exc:
+    if exc.name not in ("upper", "lower") or isinstance(exc.obj, str):
+      raise
+    is_strict = bool(info.config and info.config.get("strict"))
+    if (
+        isinstance(value, Mapping)
+        and (isinstance(value, dict) or not is_strict)
+        and info.field_name is not None
+        and not _has_inner_field_validator(cls, info.field_name)
+    ):
+      field = cls.model_fields[info.field_name]
+      if _has_only_schema_type_metadata(
+          field.metadata
+      ) and _has_dict_and_genai_schema(field.annotation):
+        return dict(value)
+    raise
 
 
 def is_type_schema(schema: SchemaType) -> TypeGuard[type[object]]:

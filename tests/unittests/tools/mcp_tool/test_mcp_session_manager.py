@@ -13,12 +13,16 @@
 # limitations under the License.
 
 import asyncio
+import contextlib
+import gc
 import hashlib
 import inspect
 import json
 import logging
 import sys
+import threading
 import time
+from unittest import mock
 from unittest.mock import ANY
 from unittest.mock import AsyncMock
 from unittest.mock import Mock
@@ -734,29 +738,31 @@ class TestMCPSessionManager:
   async def test_discard_session_drops_a_session_that_still_looks_healthy(self):
     """The pooled session goes even though its streams report open."""
     manager = MCPSessionManager(self.mock_stdio_connection_params)
+    session_key = manager._session_key_for()
     session = MockClientSession()
     exit_stack = MockAsyncExitStack()
-    manager._sessions["stdio_session"] = (
+    manager._sessions[session_key] = (
         session,
         exit_stack,
         asyncio.get_running_loop(),
     )
-    manager._session_last_used["stdio_session"] = time.monotonic()
+    manager._session_last_used[session_key] = time.monotonic()
     assert not manager._is_session_disconnected(session)
 
     manager._discard_session()
     await asyncio.sleep(0)
 
-    assert "stdio_session" not in manager._sessions
-    assert "stdio_session" not in manager._session_last_used
+    assert session_key not in manager._sessions
+    assert session_key not in manager._session_last_used
     exit_stack.aclose.assert_called_once()
 
   @pytest.mark.asyncio
   async def test_discard_session_closes_the_transport_once_under_a_race(self):
     """Two callers racing on one dead session close its stack a single time."""
     manager = MCPSessionManager(self.mock_stdio_connection_params)
+    session_key = manager._session_key_for()
     exit_stack = MockAsyncExitStack()
-    manager._sessions["stdio_session"] = (
+    manager._sessions[session_key] = (
         MockClientSession(),
         exit_stack,
         asyncio.get_running_loop(),
@@ -772,9 +778,10 @@ class TestMCPSessionManager:
   async def test_discard_session_drops_the_session_the_call_failed_on(self):
     """Naming the failed session still discards it."""
     manager = MCPSessionManager(self.mock_stdio_connection_params)
+    session_key = manager._session_key_for()
     session = MockClientSession()
     exit_stack = MockAsyncExitStack()
-    manager._sessions["stdio_session"] = (
+    manager._sessions[session_key] = (
         session,
         exit_stack,
         asyncio.get_running_loop(),
@@ -783,7 +790,7 @@ class TestMCPSessionManager:
     manager._discard_session(session=session)
     await asyncio.sleep(0)
 
-    assert "stdio_session" not in manager._sessions
+    assert session_key not in manager._sessions
     exit_stack.aclose.assert_called_once()
 
   @pytest.mark.asyncio
@@ -793,10 +800,11 @@ class TestMCPSessionManager:
     """Two callers fail on one session; the first caller's retry pools a
     replacement under that key, and the second must not tear it down."""
     manager = MCPSessionManager(self.mock_stdio_connection_params)
+    session_key = manager._session_key_for()
     failed_session = MockClientSession()
     replacement = MockClientSession()
     exit_stack = MockAsyncExitStack()
-    manager._sessions["stdio_session"] = (
+    manager._sessions[session_key] = (
         replacement,
         exit_stack,
         asyncio.get_running_loop(),
@@ -805,7 +813,7 @@ class TestMCPSessionManager:
     manager._discard_session(session=failed_session)
     await asyncio.sleep(0)
 
-    assert manager._sessions["stdio_session"][0] is replacement
+    assert manager._sessions[session_key][0] is replacement
     exit_stack.aclose.assert_not_called()
 
   def test_discard_session_is_a_no_op_when_nothing_is_pooled(self):
@@ -817,9 +825,248 @@ class TestMCPSessionManager:
     assert not manager._sessions
 
   @pytest.mark.asyncio
+  async def test_discard_session_drops_the_session_under_the_given_key(self):
+    """A caller holding the key discards that session, not the running one."""
+    manager = MCPSessionManager(self.mock_stdio_connection_params)
+    live_key = manager._session_key_for()
+    held_key = "stdio_session@loop0"
+    for key in (live_key, held_key):
+      manager._sessions[key] = (
+          MockClientSession(),
+          MockAsyncExitStack(),
+          asyncio.get_running_loop(),
+      )
+
+    manager._discard_session(session_key=held_key)
+    await asyncio.sleep(0)
+
+    assert list(manager._sessions) == [live_key]
+
+  def test_discard_session_skips_teardown_when_stored_loop_is_closed(
+      self, recwarn, caplog
+  ):
+    """Discarding a closed-loop session without a running loop warns cleanly."""
+    manager = MCPSessionManager(self.mock_stdio_connection_params)
+    closed_loop = asyncio.new_event_loop()
+    closed_loop.close()
+    held_key = f"stdio_session@loop{id(closed_loop)}"
+    exit_stack = MockAsyncExitStack()
+    manager._sessions[held_key] = (
+        MockClientSession(),
+        exit_stack,
+        closed_loop,
+    )
+
+    with caplog.at_level(logging.WARNING):
+      manager._discard_session(session_key=held_key)
+
+    assert held_key not in manager._sessions
+    assert not manager._eviction_tasks
+    exit_stack.aclose.assert_not_called()
+    assert any(
+        record.levelno == logging.WARNING
+        and "original event loop is closed" in record.getMessage()
+        for record in caplog.records
+    )
+    assert not [w for w in recwarn if issubclass(w.category, RuntimeWarning)]
+
+  @pytest.mark.asyncio
+  async def test_discard_session_on_running_loop_skips_closed_loop_teardown(
+      self, caplog
+  ):
+    """Closed-loop sessions warn and skip teardown even on a running loop."""
+    manager = MCPSessionManager(self.mock_stdio_connection_params)
+    closed_loop = asyncio.new_event_loop()
+    closed_loop.close()
+    held_key = f"stdio_session@loop{id(closed_loop)}"
+    exit_stack = MockAsyncExitStack()
+    manager._sessions[held_key] = (
+        MockClientSession(),
+        exit_stack,
+        closed_loop,
+    )
+
+    with caplog.at_level(logging.WARNING):
+      manager._discard_session(session_key=held_key)
+      assert not manager._eviction_tasks
+      await asyncio.sleep(0)
+
+    assert held_key not in manager._sessions
+    exit_stack.aclose.assert_not_called()
+    assert any(
+        record.levelno == logging.WARNING
+        and "original event loop is closed" in record.getMessage()
+        for record in caplog.records
+    )
+
+  def test_discard_session_without_running_loop_forgets_entry_without_raising(
+      self, recwarn, caplog
+  ):
+    """Drops the entry without a RuntimeWarning when no loop is running."""
+    manager = MCPSessionManager(self.mock_stdio_connection_params)
+    open_loop = asyncio.new_event_loop()
+    held_key = f"stdio_session@loop{id(open_loop)}"
+    exit_stack = MockAsyncExitStack()
+    try:
+      manager._sessions[held_key] = (
+          MockClientSession(),
+          exit_stack,
+          open_loop,
+      )
+
+      with caplog.at_level(logging.WARNING):
+        manager._discard_session(session_key=held_key)
+
+      assert held_key not in manager._sessions
+      assert not manager._eviction_tasks
+      exit_stack.aclose.assert_not_called()
+      assert any(
+          record.levelno == logging.WARNING
+          and "no running event loop" in record.getMessage()
+          for record in caplog.records
+      )
+      assert not [w for w in recwarn if issubclass(w.category, RuntimeWarning)]
+    finally:
+      open_loop.close()
+
+  def test_discard_session_without_running_loop_tears_down_on_live_loop(self):
+    """With no loop running here, the session's own running loop tears down."""
+    manager = MCPSessionManager(self.mock_stdio_connection_params)
+    session_loop = asyncio.new_event_loop()
+    started = threading.Event()
+    session_loop.call_soon(started.set)
+    loop_thread = platform_thread.create_thread(target=session_loop.run_forever)
+    loop_thread.start()
+    try:
+      assert started.wait(timeout=5.0)
+      closed_on = []
+      closed = threading.Event()
+
+      def record_close():
+        closed_on.append(asyncio.get_running_loop())
+        closed.set()
+
+      exit_stack = MockAsyncExitStack()
+      exit_stack.aclose.side_effect = record_close
+      held_key = f"stdio_session@loop{id(session_loop)}"
+      manager._sessions[held_key] = (
+          MockClientSession(),
+          exit_stack,
+          session_loop,
+      )
+
+      manager._discard_session(session_key=held_key)
+
+      assert closed.wait(timeout=5.0)
+      # Let the teardown finish before the loop stops.
+      asyncio.run_coroutine_threadsafe(asyncio.sleep(0), session_loop).result(
+          timeout=5.0
+      )
+      assert held_key not in manager._sessions
+      assert closed_on == [session_loop]
+    finally:
+      session_loop.call_soon_threadsafe(session_loop.stop)
+      loop_thread.join(timeout=5.0)
+      session_loop.close()
+
+  def test_discard_session_handles_loop_closing_during_threadsafe_schedule(
+      self, recwarn, caplog
+  ):
+    """Warns cleanly if stored_loop closes before threadsafe scheduling."""
+    manager = MCPSessionManager(self.mock_stdio_connection_params)
+    raced_loop = asyncio.new_event_loop()
+    held_key = f"stdio_session@loop{id(raced_loop)}"
+    exit_stack = MockAsyncExitStack()
+    orig_call_soon_threadsafe = raced_loop.call_soon_threadsafe
+
+    try:
+      manager._sessions[held_key] = (
+          MockClientSession(),
+          exit_stack,
+          raced_loop,
+      )
+      with patch.object(
+          raced_loop, "is_running", return_value=True
+      ) as mock_is_running:
+
+        def close_before_schedule(*args, **kwargs):
+          mock_is_running.return_value = False
+          raced_loop.close()
+          return orig_call_soon_threadsafe(*args, **kwargs)
+
+        with (
+            patch.object(
+                raced_loop,
+                "call_soon_threadsafe",
+                new=close_before_schedule,
+            ),
+            caplog.at_level(logging.WARNING),
+        ):
+          gc.collect()
+          recwarn.clear()
+          manager._discard_session(session_key=held_key)
+
+      assert raced_loop.is_closed()
+      assert held_key not in manager._sessions
+      assert not manager._eviction_tasks
+      exit_stack.aclose.assert_not_called()
+      assert any(
+          record.levelno == logging.WARNING
+          and "closed before teardown" in record.getMessage()
+          for record in caplog.records
+      )
+      gc.collect()
+      assert not [w for w in recwarn if issubclass(w.category, RuntimeWarning)]
+    finally:
+      if not raced_loop.is_closed():
+        raced_loop.close()
+
+  @pytest.mark.asyncio
+  async def test_discard_session_finds_the_failed_session_under_its_own_key(
+      self,
+  ):
+    """A session pooled under a key of a subclass's own is still discarded."""
+    manager = MCPSessionManager(self.mock_stdio_connection_params)
+    unscoped_key = manager._generate_session_key(manager._merge_headers(None))
+    assert unscoped_key != manager._session_key_for()
+    session = MockClientSession()
+    exit_stack = MockAsyncExitStack()
+    manager._sessions[unscoped_key] = (
+        session,
+        exit_stack,
+        asyncio.get_running_loop(),
+    )
+
+    manager._discard_session(session=session)
+    await asyncio.gather(*manager._eviction_tasks)
+
+    assert unscoped_key not in manager._sessions
+    exit_stack.aclose.assert_called_once()
+
+  @pytest.mark.asyncio
+  async def test_discard_session_spares_sessions_it_did_not_fail_on(self):
+    """Looking a failed session up by identity leaves other sessions alone."""
+    manager = MCPSessionManager(self.mock_stdio_connection_params)
+    unscoped_key = manager._generate_session_key(manager._merge_headers(None))
+    other_session = MockClientSession()
+    exit_stack = MockAsyncExitStack()
+    manager._sessions[unscoped_key] = (
+        other_session,
+        exit_stack,
+        asyncio.get_running_loop(),
+    )
+
+    manager._discard_session(session=MockClientSession())
+
+    assert not manager._eviction_tasks
+    assert manager._sessions[unscoped_key][0] is other_session
+    exit_stack.aclose.assert_not_called()
+
+  @pytest.mark.asyncio
   async def test_create_session_stdio_new(self):
     """Test creating a new stdio session."""
     manager = MCPSessionManager(self.mock_stdio_connection_params)
+    session_key = manager._session_key_for()
 
     mock_exit_stack = MockAsyncExitStack()
 
@@ -850,8 +1097,8 @@ class TestMCPSessionManager:
           # Verify session creation
           assert session == mock_session
           assert len(manager._sessions) == 1
-          assert "stdio_session" in manager._sessions
-          session_data = manager._sessions["stdio_session"]
+          assert session_key in manager._sessions
+          session_data = manager._sessions[session_key]
           assert len(session_data) == 3
           assert session_data[0] == mock_session
           assert session_data[2] == asyncio.get_running_loop()
@@ -898,11 +1145,12 @@ class TestMCPSessionManager:
   async def test_create_session_reuse_existing(self):
     """Test reusing an existing connected session."""
     manager = MCPSessionManager(self.mock_stdio_connection_params)
+    session_key = manager._session_key_for()
 
     # Create mock existing session
     existing_session = MockClientSession()
     existing_exit_stack = MockAsyncExitStack()
-    manager._sessions["stdio_session"] = (
+    manager._sessions[session_key] = (
         existing_session,
         existing_exit_stack,
         asyncio.get_running_loop(),
@@ -923,7 +1171,7 @@ class TestMCPSessionManager:
 
     # Reuse must refresh the idle timestamp, otherwise a busy session would
     # eventually be evicted while it is still in use.
-    assert "stdio_session" in manager._session_last_used
+    assert session_key in manager._session_last_used
 
   @pytest.mark.asyncio
   async def test_create_session_evicts_idle_sessions(self):
@@ -980,7 +1228,7 @@ class TestMCPSessionManager:
         StreamableHTTPConnectionParams(url="http://example.com/mcp")
     )
     headers = {"Authorization": "Bearer idle"}
-    session_key = manager._generate_session_key(manager._merge_headers(headers))
+    session_key = manager._session_key_for(headers)
     exit_stack = MockAsyncExitStack()
     existing_session = MockClientSession()
     manager._sessions[session_key] = (
@@ -1069,9 +1317,7 @@ class TestMCPSessionManager:
     )
 
     recycled_headers = {"Authorization": "Bearer recycled"}
-    recycled_key = manager._generate_session_key(
-        manager._merge_headers(recycled_headers)
-    )
+    recycled_key = manager._session_key_for(recycled_headers)
     wedged_stack = HangingAsyncExitStack()
     manager._sessions[recycled_key] = (
         MockClientSession(),
@@ -1133,9 +1379,7 @@ class TestMCPSessionManager:
     loop = asyncio.get_running_loop()
 
     busy_headers = {"Authorization": "Bearer busy"}
-    busy_key = manager._generate_session_key(
-        manager._merge_headers(busy_headers)
-    )
+    busy_key = manager._session_key_for(busy_headers)
     busy_stack = MockAsyncExitStack()
     manager._sessions[busy_key] = (MockClientSession(), busy_stack, loop)
     # A long-running call started well over a TTL ago. The stamp records when
@@ -1650,53 +1894,365 @@ class TestMCPSessionManager:
       loop2.close()
 
   @pytest.mark.asyncio
-  async def test_create_session_cleans_up_without_aclose_if_loop_is_different(
-      self,
-  ):
-    """Verify that sessions from different loops are cleaned up without calling aclose()."""
-    from google.adk.features import FeatureName
-    from google.adk.features._feature_registry import temporary_feature_override
-
+  async def test_create_session_keeps_session_of_other_loop(self):
+    """A session pooled by another live loop survives create_session here."""
     manager = MCPSessionManager(self.mock_stdio_connection_params)
+    other_loop = asyncio.new_event_loop()
+    try:
+      other_key = await asyncio.to_thread(
+          other_loop.run_until_complete, _call_in_loop(manager._session_key_for)
+      )
+      other_session = MockClientSession()
+      other_exit_stack = MockAsyncExitStack()
+      manager._sessions[other_key] = (
+          other_session,
+          other_exit_stack,
+          other_loop,
+      )
+      manager._session_use_counts[other_key] = 1
 
-    # 1. Simulate a session created in a "different" loop
-    mock_session = MockClientSession()
-    mock_exit_stack = MockAsyncExitStack()
-    # Use a dummy object as a different loop
-    different_loop = Mock(spec=asyncio.AbstractEventLoop)
+      session = await self._create_session_with_new_client(manager)
 
-    manager._sessions["stdio_session"] = (
-        mock_session,
-        mock_exit_stack,
-        different_loop,
+      assert session is not other_session
+      assert manager._sessions[other_key][0] is other_session
+      assert manager._sessions[manager._session_key_for()][0] is session
+      assert manager._session_use_counts[other_key] == 1
+      other_exit_stack.aclose.assert_not_called()
+    finally:
+      other_loop.close()
+
+  @pytest.mark.asyncio
+  async def test_session_key_for_is_scoped_to_running_loop(self):
+    manager = MCPSessionManager(self.mock_stdio_connection_params)
+    other_key = await asyncio.to_thread(
+        asyncio.run, _call_in_loop(manager._session_key_for)
     )
 
-    # 2. Mock creation of a new session
-    # We need to mock create_client, wait_for, and SessionContext
-    with patch.object(manager, "_create_client") as mock_create_client:
-      with patch(
-          "google.adk.tools.mcp_tool.mcp_session_manager.asyncio.wait_for"
-      ) as mock_wait_for:
-        with patch(
-            "google.adk.tools.mcp_tool.mcp_session_manager.SessionContext"
-        ) as mock_session_context_class:
-          # Setup mocks for new session creation
-          mock_create_client.return_value = AsyncMock()
-          new_session = MockClientSession()
-          mock_wait_for.return_value = new_session
-          mock_session_context_class.return_value = AsyncMock()
+    assert manager._session_key_for() == manager._session_key_for()
+    assert manager._session_key_for() != other_key
 
-          # 3. Call create_session with flag off to hit wait_for branch
-          with temporary_feature_override(
-              FeatureName._MCP_GRACEFUL_ERROR_HANDLING, False
-          ):
-            session = await manager.create_session()
+  def test_session_key_for_outside_loop_is_generated_key(self):
+    manager = MCPSessionManager(self.mock_stdio_connection_params)
 
-          # 4. Verify results
-          assert session == new_session
-          assert len(manager._sessions) == 1
-          # Verify that old exit_stack.aclose was NOT called since loop was different
-          mock_exit_stack.aclose.assert_not_called()
+    assert manager._session_key_for() == manager._session_identity_key()
+
+  @pytest.mark.asyncio
+  async def test_session_identity_key_is_shared_across_loops(self):
+    manager = MCPSessionManager(self.mock_stdio_connection_params)
+    other_identity = await asyncio.to_thread(
+        asyncio.run, _call_in_loop(manager._session_identity_key)
+    )
+
+    assert manager._session_identity_key() == other_identity
+
+  @pytest.mark.asyncio
+  async def test_create_session_drops_state_of_closed_loops(self):
+    """A closed loop's state is dropped without a teardown; the rest stays."""
+    manager = MCPSessionManager(self.mock_stdio_connection_params)
+    closed_loop = asyncio.new_event_loop()
+    closed_loop.close()
+    # A loop takes its lock before it pools anything.
+    manager._session_lock_map[closed_loop] = asyncio.Lock()
+    closed_key = f"stdio_session@loop{id(closed_loop)}"
+    closed_exit_stack = MockAsyncExitStack()
+    manager._sessions[closed_key] = (
+        MockClientSession(),
+        closed_exit_stack,
+        closed_loop,
+    )
+    manager._session_last_used[closed_key] = time.monotonic()
+    manager._mtls_transports[closed_loop] = mock.create_autospec(
+        mcp_session_manager_module._GoogleAuthAsyncTransport,
+        instance=True,
+        spec_set=True,
+    )
+    manager._mtls_probe_failed_at[closed_loop] = time.monotonic()
+    # A call that never finished, and a session that never reached the pool.
+    unpooled_key = f"session_unpooled@loop{id(closed_loop)}"
+    manager._session_use_counts[unpooled_key] = 2
+    manager._active_debug_lists[unpooled_key] = []
+    manager._session_id_to_key["closed-session-id"] = unpooled_key
+    # Live state, and placeholder loops as downstream tests pool them.
+    live_key = manager._session_key_for()
+    live_debug_list = []
+    manager._session_use_counts[live_key] = 1
+    manager._active_debug_lists[live_key] = live_debug_list
+    manager._session_id_to_key["live-session-id"] = live_key
+    placeholders = {
+        "mock_loop": Mock(spec=asyncio.AbstractEventLoop),
+        "object_loop": object(),
+    }
+    for key, loop in placeholders.items():
+      manager._sessions[key] = (MockClientSession(), MockAsyncExitStack(), loop)
+
+    session = await self._create_session_with_new_client(manager)
+
+    assert manager._sessions[live_key][0] is session
+    assert set(manager._sessions) == {live_key, *placeholders}
+    # The sweep finds closed loops in the lock map, not by polling the pool.
+    placeholders["mock_loop"].is_closed.assert_not_called()
+    assert closed_key not in manager._session_last_used
+    closed_exit_stack.aclose.assert_not_called()
+    assert list(manager._session_lock_map) == [asyncio.get_running_loop()]
+    assert not manager._mtls_transports
+    assert not manager._mtls_probe_failed_at
+    assert manager._session_use_counts == {live_key: 1}
+    assert manager._active_debug_lists == {live_key: live_debug_list}
+    assert manager._session_id_to_key == {"live-session-id": live_key}
+
+  @pytest.mark.asyncio
+  async def test_create_session_forgets_closed_loops_before_idle_sweep(self):
+    """A closed loop's entry goes before the idle sweep can tear it down."""
+    manager = MCPSessionManager(
+        StreamableHTTPConnectionParams(url="http://example.com/mcp")
+    )
+    closed_loop = asyncio.new_event_loop()
+    closed_loop.close()
+    manager._session_lock_map[closed_loop] = asyncio.Lock()
+    manager._sessions["closed"] = (
+        MockClientSession(),
+        MockAsyncExitStack(),
+        closed_loop,
+    )
+    manager._session_last_used["closed"] = (
+        time.monotonic() - 10 * _SESSION_IDLE_TTL_SECONDS
+    )
+    live_key = manager._session_key_for()
+    live_session = MockClientSession()
+    live_exit_stack = MockAsyncExitStack()
+    manager._sessions[live_key] = (
+        live_session,
+        live_exit_stack,
+        asyncio.get_running_loop(),
+    )
+    manager._session_last_used[live_key] = time.monotonic()
+
+    with patch.object(manager, "_close_exit_stack", autospec=True) as close:
+      with temporary_feature_override(
+          FeatureName._MCP_GRACEFUL_ERROR_HANDLING, False
+      ):
+        session = await manager.create_session()
+
+    assert session is live_session
+    assert list(manager._sessions) == [live_key]
+    close.assert_not_called()
+    live_exit_stack.aclose.assert_not_called()
+
+  @pytest.mark.asyncio
+  async def test_create_session_forgets_a_loop_closed_mid_call(self):
+    """A loop that closed with a call in flight leaves nothing pooled."""
+    manager = MCPSessionManager(self.mock_stdio_connection_params)
+
+    async def pool_a_session_and_strand_a_call():
+      await self._create_session_with_new_client(manager)
+      return manager._begin_session_use()
+
+    stranded_key = await asyncio.to_thread(
+        asyncio.run, pool_a_session_and_strand_a_call()
+    )
+
+    session = await self._create_session_with_new_client(manager)
+
+    live_key = manager._session_key_for()
+    assert stranded_key != live_key
+    assert list(manager._sessions) == [live_key]
+    assert manager._sessions[live_key][0] is session
+    assert list(manager._session_lock_map) == [asyncio.get_running_loop()]
+    assert stranded_key not in manager._session_use_counts
+
+  @pytest.mark.asyncio
+  async def test_forget_closed_loop_sessions_drops_their_eviction_tasks(self):
+    """Pending teardowns owned by loops closed without draining are dropped."""
+    manager = MCPSessionManager(
+        StreamableHTTPConnectionParams(url="http://example.com/mcp")
+    )
+    live_loop = asyncio.get_running_loop()
+    live_task = live_loop.create_task(asyncio.sleep(3600))
+    loop_in_map = asyncio.new_event_loop()
+    sleeper_in_map = asyncio.sleep(3600)
+    task_in_map = loop_in_map.create_task(sleeper_in_map)
+    loop_only_in_tasks = asyncio.new_event_loop()
+    sleeper_only_in_tasks = asyncio.sleep(3600)
+    task_only_in_tasks = loop_only_in_tasks.create_task(sleeper_only_in_tasks)
+    try:
+      manager._session_lock_map[loop_in_map] = asyncio.Lock()
+      manager._eviction_tasks.add(live_task)
+      manager._eviction_tasks.add(task_in_map)
+      task_in_map.cancel()
+      loop_in_map.close()
+      sleeper_in_map.close()
+
+      manager._forget_closed_loop_sessions()
+
+      assert manager._eviction_tasks == {live_task}
+      assert loop_in_map not in manager._session_lock_map
+
+      # Also dropped when no closed loops remain in _session_lock_map.
+      manager._eviction_tasks.add(task_only_in_tasks)
+      task_only_in_tasks.cancel()
+      loop_only_in_tasks.close()
+      sleeper_only_in_tasks.close()
+
+      manager._forget_closed_loop_sessions()
+
+      assert manager._eviction_tasks == {live_task}
+    finally:
+      task_in_map._log_destroy_pending = False
+      task_only_in_tasks._log_destroy_pending = False
+      for loop, task, sleeper in (
+          (loop_in_map, task_in_map, sleeper_in_map),
+          (loop_only_in_tasks, task_only_in_tasks, sleeper_only_in_tasks),
+      ):
+        if not loop.is_closed():
+          task.cancel()
+          loop.close()
+          sleeper.close()
+      live_task.cancel()
+      with contextlib.suppress(asyncio.CancelledError):
+        await live_task
+
+  @pytest.mark.asyncio
+  async def test_close_skips_session_removed_during_cleanup(self):
+    """close() tolerates another loop popping a session during an await."""
+    manager = MCPSessionManager(
+        StreamableHTTPConnectionParams(url="http://example.com/mcp")
+    )
+    live_loop = asyncio.get_running_loop()
+    first_stack = MockAsyncExitStack()
+    second_stack = MockAsyncExitStack()
+    manager._sessions["k1"] = (MockClientSession(), first_stack, live_loop)
+    manager._sessions["k2"] = (MockClientSession(), second_stack, live_loop)
+
+    orig_aclose = first_stack.aclose
+
+    async def pop_second_during_first():
+      manager._sessions.pop("k2", None)
+      await orig_aclose()
+
+    first_stack.aclose = pop_second_during_first
+
+    await manager.close()
+
+    assert manager._sessions == {}
+    orig_aclose.assert_awaited_once()
+    second_stack.aclose.assert_not_awaited()
+
+  def test_forget_closed_loop_sessions_clears_lock_map_after_sessions_and_logs_once(
+      self, caplog
+  ):
+    """Keeps closed loops in _session_lock_map until cleared and logs once."""
+    manager = MCPSessionManager(
+        StreamableHTTPConnectionParams(url="http://example.com/mcp")
+    )
+    closed_loop = asyncio.new_event_loop()
+    closed_key_a = f"session_a@loop{id(closed_loop)}"
+    closed_key_b = f"session_b@loop{id(closed_loop)}"
+    manager._session_lock_map[closed_loop] = asyncio.Lock()
+    manager._sessions[closed_key_a] = (
+        MockClientSession(),
+        MockAsyncExitStack(),
+        closed_loop,
+    )
+    manager._sessions[closed_key_b] = (
+        MockClientSession(),
+        MockAsyncExitStack(),
+        closed_loop,
+    )
+    closed_loop.close()
+
+    saw_loop_in_lock_map = []
+    raced = False
+    orig_forget = manager._forget_session
+
+    def spy_forget(session_key):
+      nonlocal raced
+      if not raced:
+        raced = True
+        saw_loop_in_lock_map.append(closed_loop in manager._session_lock_map)
+        # Simulate a concurrent sweep draining closed_key_b mid-loop.
+        manager._forget_closed_loop_sessions()
+      orig_forget(session_key)
+
+    with (
+        caplog.at_level(logging.INFO),
+        patch.object(manager, "_forget_session", side_effect=spy_forget),
+    ):
+      manager._forget_closed_loop_sessions()
+
+    assert saw_loop_in_lock_map == [True]
+    assert closed_loop not in manager._session_lock_map
+    assert closed_key_a not in manager._sessions
+    assert closed_key_b not in manager._sessions
+    drop_logs = [
+        r.getMessage()
+        for r in caplog.records
+        if "Dropping MCP session whose event loop is closed" in r.getMessage()
+    ]
+    assert len(drop_logs) == 2
+
+  @pytest.mark.asyncio
+  async def test_end_session_use_releases_the_key_begin_returned(self):
+    """A stranded call's `finally`, run under another loop, frees its count."""
+    manager = MCPSessionManager(self.mock_stdio_connection_params)
+    live_key = manager._begin_session_use()
+    stranded_key = await asyncio.to_thread(
+        asyncio.run, _call_in_loop(manager._begin_session_use)
+    )
+
+    manager._end_session_use(session_key=stranded_key)
+
+    assert manager._session_use_counts == {live_key: 1}
+
+  def test_use_count_lock_is_reentrant(self):
+    """A stranded call's `finally` can run on a thread that holds the lock.
+
+    The garbage collector finalizes an abandoned call wherever it happens to
+    run, which can be inside `_use_count_lock` on this very thread.
+    """
+    manager = MCPSessionManager(self.mock_stdio_connection_params)
+    session_key = manager._begin_session_use()
+
+    async def stranded_call():
+      try:
+        await asyncio.sleep(0)
+      finally:
+        manager._end_session_use(session_key=session_key)
+
+    call = stranded_call()
+    call.send(None)  # Suspends the call at its await.
+
+    with manager._use_count_lock:
+      # Fails fast, rather than deadlocking, if the lock is not reentrant.
+      assert manager._use_count_lock.acquire(blocking=False)
+      manager._use_count_lock.release()
+      call.close()
+
+    assert session_key not in manager._session_use_counts
+
+  @pytest.mark.asyncio
+  @pytest.mark.parametrize(
+      ("error", "raised"),
+      [
+          (ValueError("boom"), ConnectionError),
+          (asyncio.CancelledError(), asyncio.CancelledError),
+      ],
+  )
+  async def test_create_session_forgets_a_session_that_failed_to_open(
+      self, error, raised
+  ):
+    """What a failed or cancelled attempt left under its key goes with it."""
+    manager = MCPSessionManager(self.mock_stdio_connection_params)
+    manager._session_id_to_key["half-open-session-id"] = (
+        manager._session_key_for()
+    )
+
+    with patch.object(
+        manager, "_create_client", autospec=True, side_effect=error
+    ):
+      with pytest.raises(raised):
+        await manager.create_session()
+
+    assert not manager._session_id_to_key
 
   @pytest.mark.asyncio
   async def test_close_skips_aclose_for_different_loop_sessions(self):
@@ -2090,6 +2646,22 @@ class TestMCPSessionManager:
         proxy_auth=None,
     )
 
+  async def _create_session_with_new_client(self, manager):
+    """Runs create_session with a fresh client in place of a real server."""
+    new_session = MockClientSession()
+
+    with patch.object(manager, "_create_client", autospec=True):
+      with patch.object(
+          mcp_session_manager_module,
+          "SessionContext",
+          autospec=True,
+          return_value=MockSessionContext(session=new_session),
+      ):
+        with temporary_feature_override(
+            FeatureName._MCP_GRACEFUL_ERROR_HANDLING, False
+        ):
+          return await manager.create_session()
+
 
 @pytest.mark.asyncio
 async def test_retry_on_errors_decorator():
@@ -2225,6 +2797,15 @@ class TestMCPSessionManagerGetSessionContext:
     # Unknown header set returns None.
     assert manager._get_session_context(headers={"x-token": "c"}) is None
 
+  def test_returns_session_context_under_the_given_key(self):
+    """A key the caller already holds is used instead of the headers."""
+    held_ctx = MockSessionContext()
+    self.manager._session_contexts["stdio_session"] = MockSessionContext()
+    self.manager._session_contexts["held_key"] = held_ctx
+
+    assert self.manager._get_session_context(session_key="held_key") is held_ctx
+    assert self.manager._get_session_context(session_key="unknown") is None
+
   def test_session_contexts_dict_is_independent_of_sessions_tuple(self):
     """Backward-compat guard: _sessions remains the tuple shape.
 
@@ -2294,12 +2875,13 @@ class TestMCPSessionManagerCreateSessionFlagOff:
     healthy_session = MockClientSession()
     dead_ctx = MockSessionContext()
     dead_ctx._is_task_alive = False  # pretend the task died
-    self.manager._sessions["stdio_session"] = (
+    session_key = self.manager._session_key_for()
+    self.manager._sessions[session_key] = (
         healthy_session,
         MockAsyncExitStack(),
         asyncio.get_running_loop(),
     )
-    self.manager._session_contexts["stdio_session"] = dead_ctx
+    self.manager._session_contexts[session_key] = dead_ctx
 
     # With flag OFF, the create_session must reuse the existing session
     # rather than tearing it down because of the dead _task.
@@ -2323,12 +2905,13 @@ class TestMCPSessionManagerCreateSessionFlagOff:
     dead_ctx._is_task_alive = False
     # Mark the existing exit_stack so we can confirm the new one is different.
     old_exit_stack = MockAsyncExitStack()
-    self.manager._sessions["stdio_session"] = (
+    session_key = self.manager._session_key_for()
+    self.manager._sessions[session_key] = (
         healthy_session,
         old_exit_stack,
         asyncio.get_running_loop(),
     )
-    self.manager._session_contexts["stdio_session"] = dead_ctx
+    self.manager._session_contexts[session_key] = dead_ctx
 
     # Patch the SessionContext used inside create_session so we don't
     # actually try to launch a real subprocess. Mirrors the patching
@@ -3265,3 +3848,8 @@ class TestIsSessionTerminatedError:
     first.__cause__ = second
     second.__cause__ = first
     assert not _is_session_terminated_error(first)
+
+
+async def _call_in_loop(fn):
+  """Returns `fn()`, called while an event loop is running."""
+  return fn()
