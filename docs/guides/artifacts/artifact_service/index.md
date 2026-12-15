@@ -185,6 +185,12 @@ not something the interface can express.
 | `GcsArtifactService` | `GcsArtifactService(bucket_name)` | Serving from more than one process or machine. Supports generating authenticated browser and time-limited signed URLs directly. Extra keyword arguments are forwarded to the Cloud Storage client. |
 | `FsspecArtifactService` | `FsspecArtifactService(base_url)` | Experimental. Any [fsspec](https://filesystem-spec.readthedocs.io/) filesystem chosen by URL, such as Amazon S3. See [Storing artifacts with `FsspecArtifactService`](#storing-artifacts-with-fsspecartifactservice). |
 
+A fourth, `FsspecArtifactService`, is an optional integration that stores
+artifacts in Cloud Storage or Amazon S3 through one class, chosen by a `gs://`
+or `s3://` URL. It is experimental and needs the `fsspec` extra; the
+[FsspecArtifactService guide](../../integrations/fsspec/fsspec_artifact_service/index.md)
+covers it.
+
 `InMemoryRunner` picks `InMemoryArtifactService` for you, which is why artifact
 code works in tests without any wiring.
 
