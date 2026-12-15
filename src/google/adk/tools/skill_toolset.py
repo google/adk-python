@@ -29,6 +29,7 @@ import logging
 import mimetypes
 import os
 from pathlib import Path
+from pathlib import PurePath
 from pathlib import PurePosixPath
 from pathlib import PureWindowsPath
 import secrets
@@ -2282,15 +2283,23 @@ class SkillToolset(BaseToolset):
     if skills_folder is not None:
       if environment is None:
         raise ValueError("Cannot specify skills_folder without an environment")
+      # On Windows, `Path('/home/user/skills')` is `\home\user\skills`, which
+      # neither flavor counts as absolute. `as_posix` restores the sandbox
+      # path the caller wrote.
+      folder = (
+          skills_folder.as_posix()
+          if isinstance(skills_folder, PurePath)
+          else skills_folder
+      )
       is_absolute = (
-          PurePosixPath(skills_folder).is_absolute()
-          or PureWindowsPath(skills_folder).is_absolute()
+          PurePosixPath(folder).is_absolute()
+          or PureWindowsPath(folder).is_absolute()
       )
       if not is_absolute:
         raise ValueError(
             f"`skills_folder` must be an absolute path: '{skills_folder}'"
         )
-      self._skills_folder = Path(skills_folder)
+      self._skills_folder = Path(folder)
     self._script_timeout = script_timeout
     self._save_output_artifacts = save_output_artifacts
     # Cache fetched remote skill definitions per turn to reduce requests to registry
