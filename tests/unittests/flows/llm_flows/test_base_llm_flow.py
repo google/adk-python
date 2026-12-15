@@ -1206,8 +1206,11 @@ async def test_run_live_reconnects_with_run_config_handle_before_first_update(
 
 
 @pytest.mark.asyncio
-async def test_run_live_run_config_handle_sets_transparent_on_vertex():
-  """A caller-supplied handle gets transparent defaulted on the Vertex backend."""
+@pytest.mark.parametrize('transparent', [None, False, True])
+async def test_run_live_run_config_handle_preserves_transparent_on_vertex(
+    transparent,
+):
+  """A caller-supplied handle preserves transparent as configured on Vertex."""
 
   real_model = Gemini()
   mock_connection = mock.AsyncMock()
@@ -1217,7 +1220,8 @@ async def test_run_live_run_config_handle_sets_transparent_on_vertex():
       agent=agent,
       run_config=RunConfig(
           session_resumption=types.SessionResumptionConfig(
-              handle='caller_handle'
+              handle='caller_handle',
+              transparent=transparent,
           )
       ),
   )
@@ -1261,7 +1265,10 @@ async def test_run_live_run_config_handle_sets_transparent_on_vertex():
             pass
 
   connect_request = mock_connect.call_args[0][0]
-  assert connect_request.live_connect_config.session_resumption.transparent
+  assert (
+      connect_request.live_connect_config.session_resumption.transparent
+      is transparent
+  )
 
 
 @pytest.mark.asyncio
@@ -2196,10 +2203,21 @@ async def test_postprocess_async_yields_grounding_metadata_only():
 
 
 @pytest.mark.asyncio
-async def test_run_live_reconnect_does_not_set_transparent():
-  """Test that run_live reconnect does not set transparent=True."""
+@pytest.mark.parametrize(
+    'model_name',
+    [
+        None,
+        'projects/test-project/locations/us-central1/publishers/google/models/gemini-2.0-flash-exp',
+    ],
+    ids=['gemini_api', 'vertex_ai'],
+)
+@pytest.mark.parametrize('transparent', [None, False, True])
+async def test_run_live_reconnect_preserves_transparent(
+    model_name, transparent
+):
+  """Test that run_live reconnect preserves transparent across backends."""
 
-  real_model = Gemini()
+  real_model = Gemini(model=model_name) if model_name else Gemini()
   mock_connection = mock.AsyncMock()
 
   async def mock_receive():
@@ -2217,7 +2235,13 @@ async def test_run_live_reconnect_does_not_set_transparent():
       agent=agent
   )
   invocation_context.live_request_queue = LiveRequestQueue()
-  invocation_context.run_config = RunConfig()
+  invocation_context.run_config = RunConfig(
+      session_resumption=(
+          None
+          if transparent is None
+          else types.SessionResumptionConfig(transparent=transparent)
+      )
+  )
 
   flow = BaseLlmFlowForTesting()
 
@@ -2264,81 +2288,7 @@ async def test_run_live_reconnect_does_not_set_transparent():
         assert mock_connect.call_count == 2
         second_call_req = mock_connect.call_args_list[1][0][0]
         session_resump = second_call_req.live_connect_config.session_resumption
-        assert session_resump.transparent is None
-
-
-@pytest.mark.asyncio
-async def test_run_live_reconnect_sets_transparent_for_vertex():
-  """Test that run_live reconnect sets transparent=True for vertex backend."""
-
-  real_model = Gemini(
-      model='projects/test-project/locations/us-central1/publishers/google/models/gemini-2.0-flash-exp'
-  )
-  mock_connection = mock.AsyncMock()
-
-  async def mock_receive():
-    yield LlmResponse(
-        live_session_resumption_update=types.LiveServerSessionResumptionUpdate(
-            new_handle='test_handle'
-        )
-    )
-    raise ConnectionClosed(None, None)
-
-  mock_connection.receive = mock.Mock(side_effect=mock_receive)
-
-  agent = Agent(name='test_agent', model=real_model)
-  invocation_context = await testing_utils.create_invocation_context(
-      agent=agent
-  )
-  invocation_context.live_request_queue = LiveRequestQueue()
-  invocation_context.run_config = RunConfig()
-
-  flow = BaseLlmFlowForTesting()
-
-  with mock.patch.object(
-      _live_llm_flow, 'send_to_model', new_callable=AsyncMock
-  ):
-
-    async def mock_preprocess(ctx, req, **_):
-      req.live_connect_config.session_resumption = (
-          ctx.run_config.session_resumption
-      )
-      yield Event(id=Event.new_id(), author='test')
-
-    with mock.patch.object(
-        flow, '_preprocess_async', side_effect=mock_preprocess
-    ):
-      mock_connection_2 = mock.AsyncMock()
-
-      class StopTestError(Exception):
-        pass
-
-      async def mock_receive_2():
-        yield LlmResponse(
-            content=types.Content(parts=[types.Part.from_text(text='hi')])
-        )
-        raise StopTestError('stop')
-
-      mock_connection_2.receive = mock.Mock(side_effect=mock_receive_2)
-
-      mock_aenter = mock.AsyncMock()
-      mock_aenter.side_effect = [mock_connection, mock_connection_2]
-
-      with mock.patch(
-          'google.adk.models.google_llm.Gemini.connect'
-      ) as mock_connect:
-        mock_connect.return_value.__aenter__ = mock_aenter
-
-        try:
-          async for _ in flow.run_live(invocation_context):
-            pass
-        except StopTestError:
-          pass
-
-        assert mock_connect.call_count == 2
-        second_call_req = mock_connect.call_args_list[1][0][0]
-        session_resump = second_call_req.live_connect_config.session_resumption
-        assert session_resump.transparent
+        assert session_resump.transparent is transparent
 
 
 @pytest.mark.asyncio

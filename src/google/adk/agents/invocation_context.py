@@ -119,6 +119,39 @@ class _AbortState:
     self.loop = loop
     self.aborted = False
     self.event_synthesized = False
+    self.root_task: asyncio.Task[Any] | None = None
+    self._kept_function_response_events: list[Event] = []
+    self._pending_plain_responses: dict[str, Event] = {}
+
+  @property
+  def is_aborting(self) -> bool:
+    """True once aborted or the invocation's root task is cancelling."""
+    return (
+        self.aborted
+        or self.signal.is_set()
+        or (self.root_task is not None and self.root_task.cancelling() > 0)
+    )
+
+  def record_kept_event(self, event: Event) -> None:
+    """Stashes a merged plain response event for abort sealing."""
+    self._kept_function_response_events.append(event)
+
+  def drain_kept_events(self) -> list[Event]:
+    """Returns and clears all stashed response events in stash order."""
+    events = list(self._kept_function_response_events)
+    self._kept_function_response_events.clear()
+    self._pending_plain_responses.clear()
+    return events
+
+  def register_pending_plain_response(
+      self, merged_event_id: str, plain_event: Event
+  ) -> None:
+    """Holds the plain-only subset of a mixed merged response until popped."""
+    self._pending_plain_responses[merged_event_id] = plain_event
+
+  def pop_pending_plain_response(self, merged_event_id: str) -> Event | None:
+    """Pops the plain-only subset registered for `merged_event_id`, if any."""
+    return self._pending_plain_responses.pop(merged_event_id, None)
 
   def __deepcopy__(self, memo: dict[int, Any] | None) -> _AbortState:
     # Preserve single-instance sharing across deepcopies and avoid traversing

@@ -4825,18 +4825,15 @@ class LiteLlm(BaseLlm):
           e,
       )
 
-    if is_native_provider:
-      # Custom Azure/OpenAI deployments (e.g. azure/my-deployment) are absent
-      # from litellm's static model pricing map and raise exceptions from
-      # get_model_info, but should still be treated as supporting schema and
-      # tools under native providers.
+    if is_native_provider or is_gemini_model(self.model):
+      # Unmapped native-provider and Vertex AI Gemini ids support schema+tools.
       try:
         litellm.get_model_info(
             model=stripped_model, custom_llm_provider=provider
         )
       except Exception as e:
         logger.debug(
-            "get_model_info failed for native provider %s, model %s: %s",
+            "get_model_info failed for provider %s, model %s: %s",
             provider,
             stripped_model,
             e,

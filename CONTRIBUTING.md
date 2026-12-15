@@ -6,6 +6,8 @@ We'd love to accept your patches and contributions to this project.
 - [Before you begin](#before-you-begin)
   - [Sign our Contributor License Agreement](#sign-our-contributor-license-agreement)
   - [Review our community guidelines](#review-our-community-guidelines)
+  - [Code reviews](#code-reviews)
+  - [How an accepted pull request lands](#how-an-accepted-pull-request-lands)
 - [Contribution workflow](#contribution-workflow)
   - [Finding Issues to Work On](#finding-issues-to-work-on)
   - [Requirement for PRs](#requirement-for-prs)
@@ -13,11 +15,12 @@ We'd love to accept your patches and contributions to this project.
   - [When We May Close a PR Early](#when-we-may-close-a-pr-early)
   - [CLA and Inactive PR Follow-Up](#cla-and-inactive-pr-follow-up)
   - [Testing Requirements](#testing-requirements)
-  - [Unit Tests](#unit-tests)
-  - [Manual End-to-End (E2E) Tests](#manual-end-to-end-e2e-tests)
+    - [Unit Tests](#unit-tests)
+    - [Manual End-to-End (E2E) Tests](#manual-end-to-end-e2e-tests)
   - [Documentation](#documentation)
-  - [Development Setup](#development-setup)
-  - [Code reviews](#code-reviews)
+- [Development Setup](#development-setup)
+- [Contributing Resources](#contributing-resources)
+- [AI-Assisted Development](#ai-assisted-development)
 
 ## Before you begin
 
@@ -34,6 +37,14 @@ was for a different project), you probably don't need to do it again.
 
 Visit <https://cla.developers.google.com/> to see your current agreements or to
 sign a new one.
+
+If the `cla/google` check fails after you have signed, check that:
+
+1. Every commit's author email (`git log --format='%ae'`) matches an email on
+   both your Google CLA and your [GitHub account](https://github.com/settings/emails)
+   (not a GitHub `noreply` address unless registered on the CLA).
+1. No commit message includes a `Co-Authored-By:` trailer for an AI assistant
+   or another email without a signed CLA.
 
 ### Review our community guidelines
 
@@ -73,17 +84,22 @@ either, please ask on it.
 
 - All PRs, other than small documentation or typo fixes, should have an Issue
   associated. If a relevant issue doesn't exist, please create one first or
-  you may instead describe the bug or feature directly within the PR
-  description, following the structure of our issue templates.
+  (except for [Large or Complex Changes](#large-or-complex-changes)) describe
+  the bug or feature directly within the PR description, following the
+  structure of our issue templates.
 - Keep PRs small and focused—one concern per PR. Most quickly reviewed PRs
-  keep production source changes under ~300 lines. If a PR changes more than
+  keep production source additions under ~300 lines. If a PR adds more than
   ~500 lines of non-generated production source code or touches 15+ non-test,
-  non-generated files, maintainers may ask you to split it into smaller,
-  self-contained PRs first. Unit tests and auto-generated fixtures or golden
-  files do not count against this size guideline—thorough tests are always
-  welcome.
-- Keep new internal helpers, modules, and wrapper classes private by default
-  (leading `_`, omitted from `__all__`).
+  non-generated files for a non-mechanical change, maintainers may ask you to
+  split it into smaller, self-contained PRs first. Unit tests, auto-generated
+  fixtures or golden files, dead-code deletions, and constraint file updates
+  (`constraints-*.txt`) do not count against this size guideline—thorough tests
+  are always welcome.
+- Keep new source files private by default: every new `.py` file under
+  `src/google/adk/` must start with a leading `_` (re-export intentional public
+  symbols through `__init__.py` and `__all__`), and name helpers shared across
+  modules without a leading `_` inside a `_`-prefixed file (see
+  `.agents/skills/adk-style/references/visibility.md`).
 - For bug fixes or features, please provide logs or screenshots after the fix
   is applied to help reviewers better understand the fix.
 - Please include a `Testing Plan` section in your PR describing the exact
@@ -96,13 +112,19 @@ Before investing significant effort in any of the following higher-impact
 changes, please open a brief GitHub Issue to align on direction with
 maintainers (no formal RFC template is required):
 
-- Adding new top-level public APIs (`__all__` exports), CLI commands, or
-  changing existing public base-class or persisted model signatures (`Runner`,
-  `BaseAgent`, `BaseNode`, `BaseSessionService`, `BaseArtifactService`,
-  `BaseMemoryService`, `Event`).
+- Adding new top-level public APIs (`__all__` exports), CLI commands, FastAPI
+  endpoints, or changing existing public base-class or persisted model
+  signatures (`Runner`, `BaseAgent`, `LlmAgent`, `BaseNode`, `Workflow`,
+  `BasePlugin`, `BaseSessionService`, `BaseArtifactService`,
+  `BaseMemoryService`, `Event`, `EventActions`, `LlmResponse`, `Session`,
+  `ArtifactVersion`, `MemoryEntry`, or SQLAlchemy `sessions/schemas/` tables).
 - Adding new third-party dependencies (`pyproject.toml` / `constraints-*.txt`)
-  or introducing a new package under `src/google/adk/integrations/`.
-- Adding a new standalone sample directory under `contributing/samples/`.
+  or introducing a new package under `src/google/adk/integrations/` (for
+  community-maintained third-party integrations, see
+  [adk-python-community](https://github.com/google/adk-python-community)).
+- Adding a new standalone sample directory under `contributing/samples/` (for
+  standalone end-to-end sample apps, see
+  [adk-recipes](https://github.com/google/adk-recipes)).
 
 ### When We May Close a PR Early
 
@@ -116,27 +138,31 @@ falls into one of these patterns:
     extension points.
   - Adding feature-specific flags or transient internal bookkeeping fields to
     core runtime classes (`Runner`, `LlmAgent`) or persisted models (`Event`,
-    `Session`) when a `BasePlugin` or service decorator is the right boundary.
+    `EventActions`, `LlmResponse`, `Session`, `ArtifactVersion`, `MemoryEntry`)
+    when a `BasePlugin`, `RunConfig`, `custom_metadata`, or service decorator
+    is the right boundary.
   - Breaking existing public APIs or base-class method signatures without a
     deprecation path, or relying on single-process global memory state for
-    multi-instance concerns.
+    durable or multi-instance concerns.
 - **Unfocused, multi-concern PRs:** Bundling unrelated bug fixes, features, or
   broad formatting churn into a single PR.
 - **Unverified submissions or weak tests (including unreviewed AI-generated
   PRs):** We welcome AI-assisted development (see
   [AI-Assisted Development](#ai-assisted-development)), provided the author
   personally understands, runs, and takes ownership of every line in the diff.
-  PRs that contradict their diff, leave template placeholders or checklists
-  unfilled, lack reproducible test evidence, rely on heavily mocked synthetic
-  failures that do not reproduce against real ADK or dependency behavior, or
-  add unrelated tests or tests that permanently skip in CI (for example,
+  PRs that contradict their diff, leave only unmodified template boilerplate
+  without problem/solution/verification details, lack reproducible test
+  evidence, rely on synthetic bugs that only reproduce by mocking out the
+  changed unit itself or contradicting real ADK or SDK behavior (standard
+  offline mocks of external network or LLM boundaries are expected), or add
+  unrelated tests or tests that permanently skip in CI (for example,
   `pytest.importorskip` on packages not included in the `test` extra) under
   `tests/unittests/` may be closed early.
 - **Low-value churn, promotional content, or duplicates:** Inserting
-  third-party commercial promotions or issue-discussion notes into
-  `docs/guides/` or `contributing/samples/`, adding translated copies of
-  `README.md` (this repository maintains English as the single source of
-  truth), or duplicating an open PR or behavior already fixed on `main`.
+  third-party commercial promotions or issue-discussion notes into `docs/` or
+  `contributing/samples/`, adding translated copies of `README.md` (this
+  repository maintains English as the single source of truth), or duplicating
+  an open PR or behavior already fixed on `main`.
 
 ### CLA and Inactive PR Follow-Up
 
@@ -145,10 +171,10 @@ falls into one of these patterns:
   passing CLA, maintainers may post a reminder with troubleshooting steps; if
   it remains unresolved after a **14-day grace period**, we may politely
   close the PR to keep the queue tidy.
-- **Inactive Drafts, conflicts, or pending revisions:** PRs that remain in
-  Draft or have unresolved merge conflicts or requested changes with no
-  updates after a maintainer follow-up may also be closed after **14 days** of
-  inactivity.
+- **Inactive Drafts, conflicts, or pending revisions:** When a PR is waiting on
+  contributor updates (Draft status, unresolved merge conflicts, or requested
+  changes) and receives no response for **14 days** after a maintainer
+  follow-up comment, maintainers may close it to keep the queue tidy.
 - Closing an inactive or CLA-pending PR is never a permanent rejection—once
   your CLA passes or your branch is rebased and ready, please comment to
   reopen it or open a new PR.
@@ -156,7 +182,7 @@ falls into one of these patterns:
 ### Testing Requirements
 
 To maintain code quality and prevent regressions, all code changes must include
-comprehensive tests and verifiable end-to-end (E2E) evidence.
+comprehensive tests and, when applicable, verifiable end-to-end (E2E) evidence.
 
 #### Unit Tests
 

@@ -24,18 +24,23 @@ from __future__ import annotations
 from datetime import datetime
 from datetime import timezone
 from typing import Any
+from typing import cast
 
 from google.adk.platform import uuid as platform_uuid
 from sqlalchemy import desc
+from sqlalchemy import Dialect
 from sqlalchemy import ForeignKeyConstraint
 from sqlalchemy import func
 from sqlalchemy import Index
+from sqlalchemy.dialects import mysql
 from sqlalchemy.ext.mutable import MutableDict
 from sqlalchemy.orm import DeclarativeBase
 from sqlalchemy.orm import Mapped
 from sqlalchemy.orm import mapped_column
 from sqlalchemy.orm import relationship
 from sqlalchemy.types import String
+from sqlalchemy.types import TypeDecorator
+from sqlalchemy.types import TypeEngine
 
 from ...events.event import Event
 from ..session import Session
@@ -45,6 +50,51 @@ from .shared import DynamicJSON
 from .shared import PreciseTimestamp
 from .shared import timestamp_to_utc_datetime
 from .shared import utc_datetime_to_timestamp
+
+
+def _mysql_exact_collation(dialect: Dialect) -> str:
+  """Returns a MySQL/MariaDB collation that compares strings byte for byte.
+
+  The ``NO PAD`` collations also keep ``"bob"`` and ``"bob "`` apart, which the
+  older ``utf8mb4_bin`` (``PAD SPACE``) does not.
+  """
+  if getattr(dialect, "is_mariadb", False):
+    # Available since MariaDB 10.2.
+    return "utf8mb4_nopad_bin"
+  version = dialect.server_version_info
+  if version is not None and tuple(version[:3]) >= (8, 0, 17):
+    return "utf8mb4_0900_bin"
+  return "utf8mb4_bin"
+
+
+class _KeyString(TypeDecorator[str]):  # type: ignore[misc]
+  """A string key column that compares exactly on MySQL and MariaDB.
+
+  MySQL and MariaDB give a column the database's default collation, which is
+  usually case- and accent-insensitive, so ``"alice"``, ``"Alice"`` and
+  ``"ALICE"`` would be one key there. Key columns such as ``user_id`` separate
+  users' sessions and state, so on those backends they use a binary collation.
+  Other backends keep a plain ``VARCHAR``.
+
+  Tables created before this type was used keep their old collation until
+  they are altered.
+  """
+
+  impl = String
+  # The collation depends only on the dialect (and its server version), which
+  # the compiled cache already keys on.
+  cache_ok = True
+
+  def load_dialect_impl(self, dialect: Dialect) -> TypeEngine[Any]:
+    if dialect.name in ("mysql", "mariadb"):
+      return dialect.type_descriptor(
+          mysql.VARCHAR(
+              cast(String, self.impl_instance).length,
+              charset="utf8mb4",
+              collation=_mysql_exact_collation(dialect),
+          )
+      )
+    return dialect.type_descriptor(self.impl_instance)
 
 
 class Base(DeclarativeBase):
@@ -74,13 +124,13 @@ class StorageSession(Base):
   __tablename__ = "sessions"
 
   app_name: Mapped[str] = mapped_column(
-      String(DEFAULT_MAX_KEY_LENGTH), primary_key=True
+      _KeyString(DEFAULT_MAX_KEY_LENGTH), primary_key=True
   )
   user_id: Mapped[str] = mapped_column(
-      String(DEFAULT_MAX_KEY_LENGTH), primary_key=True
+      _KeyString(DEFAULT_MAX_KEY_LENGTH), primary_key=True
   )
   id: Mapped[str] = mapped_column(
-      String(DEFAULT_MAX_KEY_LENGTH),
+      _KeyString(DEFAULT_MAX_KEY_LENGTH),
       primary_key=True,
       default=platform_uuid.new_uuid,
   )
@@ -166,16 +216,16 @@ class StorageEvent(Base):
   __tablename__ = "events"
 
   id: Mapped[str] = mapped_column(
-      String(DEFAULT_MAX_KEY_LENGTH), primary_key=True
+      _KeyString(DEFAULT_MAX_KEY_LENGTH), primary_key=True
   )
   app_name: Mapped[str] = mapped_column(
-      String(DEFAULT_MAX_KEY_LENGTH), primary_key=True
+      _KeyString(DEFAULT_MAX_KEY_LENGTH), primary_key=True
   )
   user_id: Mapped[str] = mapped_column(
-      String(DEFAULT_MAX_KEY_LENGTH), primary_key=True
+      _KeyString(DEFAULT_MAX_KEY_LENGTH), primary_key=True
   )
   session_id: Mapped[str] = mapped_column(
-      String(DEFAULT_MAX_KEY_LENGTH), primary_key=True
+      _KeyString(DEFAULT_MAX_KEY_LENGTH), primary_key=True
   )
 
   invocation_id: Mapped[str] = mapped_column(String(DEFAULT_MAX_VARCHAR_LENGTH))
@@ -247,7 +297,7 @@ class StorageAppState(Base):
   __tablename__ = "app_states"
 
   app_name: Mapped[str] = mapped_column(
-      String(DEFAULT_MAX_KEY_LENGTH), primary_key=True
+      _KeyString(DEFAULT_MAX_KEY_LENGTH), primary_key=True
   )
   state: Mapped[MutableDict[str, Any]] = mapped_column(
       MutableDict.as_mutable(DynamicJSON), default=dict
@@ -263,10 +313,10 @@ class StorageUserState(Base):
   __tablename__ = "user_states"
 
   app_name: Mapped[str] = mapped_column(
-      String(DEFAULT_MAX_KEY_LENGTH), primary_key=True
+      _KeyString(DEFAULT_MAX_KEY_LENGTH), primary_key=True
   )
   user_id: Mapped[str] = mapped_column(
-      String(DEFAULT_MAX_KEY_LENGTH), primary_key=True
+      _KeyString(DEFAULT_MAX_KEY_LENGTH), primary_key=True
   )
   state: Mapped[MutableDict[str, Any]] = mapped_column(
       MutableDict.as_mutable(DynamicJSON), default=dict

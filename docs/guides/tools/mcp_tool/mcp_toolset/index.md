@@ -108,9 +108,10 @@ which are `adk_request_credential`, `adk_request_confirmation`,
 
 When the model calls an MCP tool, the toolset sends the call to the server and
 returns the server's result to the model. The toolset pools its sessions with
-the server by the headers they send. Calls with the same headers share a
-session, and calls with different headers, such as calls made on behalf of two
-users with different tokens, get separate sessions.
+the server by the headers they send and the running event loop. Calls with the
+same headers on the same event loop share a session, and calls with different
+headers, such as calls made on behalf of two users with different tokens, get
+separate sessions.
 
 If the server reports an error, or the call fails for another reason, the model
 receives an error message as the tool result and the agent keeps running. ADK

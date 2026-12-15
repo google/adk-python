@@ -22,6 +22,7 @@ from datetime import timedelta
 from datetime import timezone
 import enum
 import json
+import os
 from pathlib import Path
 import stat
 import threading
@@ -1284,6 +1285,110 @@ async def test_list_keys(service_type, artifact_service_factory):
       )
       == filenames
   )
+
+
+@pytest.mark.skipif(
+    os.name == "nt" or os.geteuid() == 0,
+    reason="Requires POSIX permissions enforced for an unprivileged process",
+)
+async def test_file_delete_reports_permission_failure(tmp_path: Path) -> None:
+  """A permission error during deletion propagates and keeps the artifact."""
+  service = FileArtifactService(tmp_path)
+  scope = dict(app_name="app", user_id="user", session_id="session")
+  content = types.Part(text="saved")
+  await service.save_artifact(**scope, filename="doc", artifact=content)
+  versions = (
+      tmp_path / "apps/app/users/user/sessions/session/artifacts/doc/versions"
+  )
+  version_dir = versions / "0"
+  mode = version_dir.stat().st_mode
+  version_dir.chmod(0o500)
+
+  try:
+    with pytest.raises(PermissionError):
+      await service.delete_artifact(**scope, filename="doc")
+  finally:
+    version_dir.chmod(mode)
+
+  assert await service.load_artifact(**scope, filename="doc") == content
+
+
+async def test_file_delete_continues_after_payload_disappears(
+    tmp_path: Path,
+) -> None:
+  """A payload removed mid-deletion does not leave other version files."""
+  service = FileArtifactService(tmp_path)
+  scope = dict(app_name="app", user_id="user", session_id="session")
+  await service.save_artifact(
+      **scope, filename="doc", artifact=types.Part(text="parent")
+  )
+  unlink = os.unlink
+  removed_payload = False
+
+  def unlink_after_other_deleter(path, *args, **kwargs):
+    nonlocal removed_payload
+    if Path(path).name == "doc" and not removed_payload:
+      unlink(path, *args, **kwargs)
+      removed_payload = True
+    return unlink(path, *args, **kwargs)
+
+  with mock.patch.object(os, "unlink", side_effect=unlink_after_other_deleter):
+    await service.delete_artifact(**scope, filename="doc")
+
+  assert removed_payload
+  assert await service.list_versions(**scope, filename="doc") == []
+
+
+@pytest.mark.parametrize("session_id", [None, "session"])
+async def test_file_concurrent_deletes_preserve_nested_artifact(
+    tmp_path: Path, session_id: str | None
+) -> None:
+  """Two deletions both succeed without removing a nested artifact.
+
+  Setup: two services share a root containing a parent and nested artifact.
+  Act: both deletions pass the existence check before either removes versions.
+  Assert: both calls succeed, and the nested artifact remains readable.
+  """
+  first = FileArtifactService(tmp_path)
+  second = FileArtifactService(tmp_path)
+  scope = dict(app_name="app", user_id="user", session_id=session_id)
+  nested = types.Part(text="nested")
+  await first.save_artifact(
+      **scope, filename="doc", artifact=types.Part(text="parent")
+  )
+  await first.save_artifact(**scope, filename="doc/nested", artifact=nested)
+  both_entered = threading.Barrier(2)
+  first_finished = threading.Event()
+  remove_tree = file_artifact_service.shutil.rmtree
+
+  def remove_after_both_enter(path: Path, **kwargs: Any) -> None:
+    turn = both_entered.wait(timeout=5)
+    if turn == 0:
+      try:
+        remove_tree(path, **kwargs)
+      finally:
+        first_finished.set()
+    else:
+      assert first_finished.wait(timeout=5)
+      remove_tree(path, **kwargs)
+
+  with mock.patch.object(
+      file_artifact_service.shutil,
+      "rmtree",
+      side_effect=remove_after_both_enter,
+  ):
+    outcomes = await asyncio.wait_for(
+        asyncio.gather(
+            first.delete_artifact(**scope, filename="doc"),
+            second.delete_artifact(**scope, filename="doc"),
+            return_exceptions=True,
+        ),
+        timeout=10,
+    )
+
+  assert outcomes == [None, None]
+  assert await first.list_versions(**scope, filename="doc") == []
+  assert await first.load_artifact(**scope, filename="doc/nested") == nested
 
 
 @pytest.mark.asyncio
@@ -5213,6 +5318,22 @@ async def test_load_artifact_survives_malformed_metadata_on_binary_payload(
             ("team%2Fproject", "alice", "s1", "notes.txt"),
             ("team/project", "alice", "s1", "notes.txt"),
         ),
+        (
+            ("team/project", "alice", None, "notes.txt"),
+            ("team%2Fproject", "alice", None, "notes.txt"),
+        ),
+        (
+            ("app", "team/alice", None, "notes.txt"),
+            ("app", "team%2Falice", None, "notes.txt"),
+        ),
+        (
+            ("team/project", "alice", None, "notes.txt"),
+            ("team", "project/alice", None, "notes.txt"),
+        ),
+        (
+            ("team", "project", "alice", "user/user:notes.txt"),
+            ("team/project", "alice", None, "notes.txt"),
+        ),
     ],
 )
 async def test_in_memory_slash_in_identifiers_keeps_scopes_separate(
@@ -5304,6 +5425,126 @@ async def test_in_memory_slash_in_identifiers_keeps_scopes_separate(
   )
   assert reloaded_first is not None
   assert reloaded_first.text == "first scope value"
+
+
+@pytest.mark.parametrize(
+    ("owner", "caller_app", "caller_user", "target_filename"),
+    [
+        (
+            ("team/project", "alice", None, "secret.txt"),
+            "team%2Fproject",
+            "alice",
+            "secret.txt",
+        ),
+        (
+            ("app", "team/alice", None, "secret.txt"),
+            "app",
+            "team%2Falice",
+            "secret.txt",
+        ),
+        (
+            ("team", "project", "alice", "user/user:secret.txt"),
+            "team/project",
+            "alice",
+            "secret.txt",
+        ),
+    ],
+)
+async def test_in_memory_user_scoped_artifact_ref_keeps_scopes_separate(
+    owner: tuple[str, str, str | None, str],
+    caller_app: str,
+    caller_user: str,
+    target_filename: str,
+) -> None:
+  """User-scoped artifact:// refs stay isolated for '/' and '%' identifiers."""
+  artifact_service = InMemoryArtifactService()
+  await artifact_service.save_artifact(
+      app_name=owner[0],
+      user_id=owner[1],
+      session_id=owner[2],
+      filename=owner[3],
+      artifact=types.Part.from_text(text="owner value"),
+  )
+  ref = types.Part(
+      file_data=types.FileData(
+          file_uri=artifact_util.get_artifact_uri(
+              app_name=caller_app,
+              user_id=caller_user,
+              filename=target_filename,
+              version=0,
+          ),
+          mime_type="text/plain",
+      )
+  )
+  await artifact_service.save_artifact(
+      app_name=caller_app,
+      user_id=caller_user,
+      session_id="s1",
+      filename="ref.txt",
+      artifact=ref,
+  )
+
+  assert (
+      await artifact_service.load_artifact(
+          app_name=caller_app,
+          user_id=caller_user,
+          session_id="s1",
+          filename="ref.txt",
+      )
+      is None
+  )
+
+
+@pytest.mark.parametrize(
+    ("app_name", "user_id"),
+    [
+        ("team/project", "alice"),
+        ("app", "team/alice"),
+        ("team%2Fproject", "alice"),
+    ],
+)
+async def test_in_memory_user_scoped_artifact_ref_resolves_encoded_scope(
+    app_name: str,
+    user_id: str,
+) -> None:
+  """User-scoped artifact:// refs with bare filenames resolve encoded scopes."""
+  artifact_service = InMemoryArtifactService()
+  saved = types.Part.from_text(text="owner value")
+  await artifact_service.save_artifact(
+      app_name=app_name,
+      user_id=user_id,
+      session_id=None,
+      filename="secret.txt",
+      artifact=saved,
+  )
+  ref = types.Part(
+      file_data=types.FileData(
+          file_uri=artifact_util.get_artifact_uri(
+              app_name=app_name,
+              user_id=user_id,
+              filename="secret.txt",
+              version=0,
+          ),
+          mime_type="text/plain",
+      )
+  )
+  await artifact_service.save_artifact(
+      app_name=app_name,
+      user_id=user_id,
+      session_id="s1",
+      filename="ref.txt",
+      artifact=ref,
+  )
+
+  assert (
+      await artifact_service.load_artifact(
+          app_name=app_name,
+          user_id=user_id,
+          session_id="s1",
+          filename="ref.txt",
+      )
+      == saved
+  )
 
 
 @pytest.mark.asyncio
