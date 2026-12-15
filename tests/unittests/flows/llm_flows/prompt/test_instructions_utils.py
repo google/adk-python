@@ -620,3 +620,14 @@ async def test_inject_session_state_artifact_part_renders_as_text(
   )
 
   assert populated_instruction == expected
+
+
+@pytest.mark.asyncio
+async def test_inject_session_state_jinja2_conditional_missing_variable():
+  instruction_template = "{% if user_name %}Hello {{ user_name }}!{% endif %}"
+  invocation_context = await _create_test_readonly_context()
+
+  populated_instruction = await instructions_utils.inject_session_state(
+      instruction_template, invocation_context, use_jinja2=True
+  )
+  assert populated_instruction == ""
