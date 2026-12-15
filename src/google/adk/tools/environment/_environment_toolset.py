@@ -130,8 +130,13 @@ class EnvironmentToolset(BaseToolset):
     # a session-scoped environment can answer from `ctx.state`.
     working_dir = working_dir_or_none(self._environment)
     if working_dir is not None:
+      # `as_posix` keeps a sandbox path such as `/workspace` intact when ADK
+      # itself runs on Windows, where `str(Path('/workspace'))` is
+      # `\workspace`.
       instruction = (
-          ENVIRONMENT_WORKING_DIR_INSTRUCTION.format(working_dir=working_dir)
+          ENVIRONMENT_WORKING_DIR_INSTRUCTION.format(
+              working_dir=working_dir.as_posix()
+          )
           + '\n'
           + instruction
       )
