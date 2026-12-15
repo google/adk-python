@@ -14,6 +14,8 @@
 
 from __future__ import annotations
 
+import inspect
+
 from google.adk.tools.google_tool import GoogleTool
 from google.adk.tools.pubsub import PubSubCredentialsConfig
 from google.adk.tools.pubsub import PubSubToolset
@@ -43,6 +45,7 @@ async def test_pubsub_toolset_tools_default():
 
   assert len(tools) == 3
   assert all(isinstance(tool, GoogleTool) for tool in tools)
+  assert all(inspect.iscoroutinefunction(tool.func) for tool in tools)
 
   expected_tool_names = set([
       "publish_message",

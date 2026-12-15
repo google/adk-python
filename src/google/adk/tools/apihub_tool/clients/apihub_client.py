@@ -22,8 +22,6 @@ from collections.abc import Sequence
 import json
 from typing import Any
 from typing import cast
-from typing import Dict
-from typing import List
 from typing import Protocol
 from urllib.parse import parse_qs
 from urllib.parse import urlparse
@@ -173,10 +171,10 @@ class APIHubClient(BaseAPIHubClient):
 
     raise ValueError(f"No API Hub resource found in path: {path}")
 
-  # The three accessors below keep their released Dict[str, Any] returns. The
+  # The three accessors below keep their released dict[str, Any] returns. The
   # bodies now validate the payload, but narrowing Any to object here would
   # stop callers indexing into the result.
-  def list_apis(self, project: str, location: str) -> List[Dict[str, Any]]:
+  def list_apis(self, project: str, location: str) -> list[dict[str, Any]]:
     """Lists all APIs in the specified project and location.
 
     Args:
@@ -191,7 +189,7 @@ class APIHubClient(BaseAPIHubClient):
     payload = _response_object(response)
     return _object_list(payload.get("apis", []), field="apis")
 
-  def get_api(self, api_resource_name: str) -> Dict[str, Any]:
+  def get_api(self, api_resource_name: str) -> dict[str, Any]:
     """Get API detail by API name.
 
     Args:
@@ -205,7 +203,7 @@ class APIHubClient(BaseAPIHubClient):
     response = self._get(url)
     return _response_object(response)
 
-  def get_api_version(self, api_version_name: str) -> Dict[str, Any]:
+  def get_api_version(self, api_version_name: str) -> dict[str, Any]:
     """Gets details of a specific API version.
 
     Args:

@@ -33,6 +33,7 @@ from google.auth.credentials import Credentials
 from google.genai import types
 from google.genai.types import Content
 from google.genai.types import Part
+import httpx
 import pytest
 
 BASE_MODEL_ID = 'gemini-2.5-flash'
@@ -1485,3 +1486,46 @@ def test_streaming_named_fragments_without_id_stay_apart() -> None:
       ('f1', {'a': 1}),
       ('f2', {'b': 2}),
   ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('status_code', [429, 503, 529])
+async def test_completions_http_client_retries_transient_status_by_default(
+    status_code: int,
+) -> None:
+  """Default retry codes include 529 alongside 408, 429, 500, 502, 503, 504."""
+  request = LlmRequest(model='apigee/openai/gpt-4o', contents=[])
+  httpx_request = httpx.Request('POST', f'{PROXY_URL}/chat/completions')
+  transient_response = httpx.Response(status_code, request=httpx_request)
+  ok_response = httpx.Response(
+      200,
+      json={
+          'choices': [{
+              'message': {'role': 'assistant', 'content': 'recovered'},
+              'finish_reason': 'stop',
+          }]
+      },
+      request=httpx_request,
+  )
+  http_client = mock.MagicMock()
+  http_client.post = AsyncMock(side_effect=[transient_response, ok_response])
+
+  with mock.patch(
+      'google.adk.models.apigee_llm.httpx.AsyncClient',
+      return_value=http_client,
+  ):
+    client = CompletionsHTTPClient(
+        base_url=PROXY_URL,
+        retry_options=types.HttpRetryOptions(
+            attempts=2, initial_delay=0, max_delay=0, jitter=0
+        ),
+    )
+    try:
+      responses = [
+          item async for item in client.generate_content_async(request, False)
+      ]
+    finally:
+      client.close()
+
+  assert http_client.post.await_count == 2
+  assert _response_parts(responses[0])[0].text == 'recovered'

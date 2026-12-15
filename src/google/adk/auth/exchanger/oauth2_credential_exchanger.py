@@ -19,7 +19,6 @@ from __future__ import annotations
 import asyncio
 import concurrent.futures
 import logging
-from typing import Optional
 
 from fastapi.openapi.models import OAuth2
 from google.adk.auth.auth_credential import AuthCredential
@@ -51,7 +50,7 @@ class OAuth2CredentialExchanger(BaseCredentialExchanger):
   async def exchange(
       self,
       auth_credential: AuthCredential,
-      auth_scheme: Optional[AuthScheme] = None,
+      auth_scheme: AuthScheme | None = None,
   ) -> ExchangeResult:
     """Exchange OAuth2 credential from authorization response.
 
@@ -104,7 +103,7 @@ class OAuth2CredentialExchanger(BaseCredentialExchanger):
   def _exchange_sync(
       self,
       auth_credential: AuthCredential,
-      auth_scheme: Optional[AuthScheme] = None,
+      auth_scheme: AuthScheme | None = None,
   ) -> ExchangeResult:
     """Same as `exchange`, for framework callers that cannot await.
 
@@ -118,7 +117,7 @@ class OAuth2CredentialExchanger(BaseCredentialExchanger):
 
   def _determine_grant_type(
       self, auth_scheme: AuthScheme
-  ) -> Optional[OAuthGrantType]:
+  ) -> OAuthGrantType | None:
     """Determine the OAuth2 grant type from the auth scheme.
 
     Args:

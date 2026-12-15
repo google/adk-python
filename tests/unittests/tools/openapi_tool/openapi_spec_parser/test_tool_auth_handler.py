@@ -16,7 +16,6 @@ import asyncio
 from contextlib import asynccontextmanager
 import threading
 import time
-from typing import Optional
 from unittest.mock import AsyncMock
 from unittest.mock import create_autospec
 from unittest.mock import MagicMock
@@ -30,7 +29,9 @@ from google.adk.auth.auth_credential import AuthCredentialTypes
 from google.adk.auth.auth_credential import HttpAuth
 from google.adk.auth.auth_credential import HttpCredentials
 from google.adk.auth.auth_credential import OAuth2Auth
+from google.adk.auth.auth_credential import ServiceAccount
 from google.adk.auth.auth_schemes import AuthScheme
+from google.adk.auth.auth_schemes import CustomAuthScheme
 from google.adk.auth.refresher.oauth2_credential_refresher import OAuth2CredentialRefresher
 from google.adk.events.event import Event
 from google.adk.sessions.in_memory_session_service import InMemorySessionService
@@ -38,8 +39,10 @@ from google.adk.sessions.session import Session
 from google.adk.sessions.sqlite_session_service import SqliteSessionService
 from google.adk.sessions.state import StateSchemaError
 from google.adk.tools.openapi_tool.auth.auth_helpers import openid_dict_to_scheme_credential
+from google.adk.tools.openapi_tool.auth.auth_helpers import service_account_scheme_credential
 from google.adk.tools.openapi_tool.auth.auth_helpers import token_to_scheme_credential
 from google.adk.tools.openapi_tool.auth.credential_exchangers.auto_auth_credential_exchanger import OAuth2CredentialExchanger
+from google.adk.tools.openapi_tool.auth.credential_exchangers.base_credential_exchanger import AuthCredentialMissingError
 from google.adk.tools.openapi_tool.auth.credential_exchangers.base_credential_exchanger import BaseAuthCredentialExchanger
 from google.adk.tools.openapi_tool.openapi_spec_parser import tool_auth_handler
 from google.adk.tools.openapi_tool.openapi_spec_parser.tool_auth_handler import ToolAuthHandler
@@ -75,7 +78,7 @@ class MockOpenIdConnectCredentialExchanger(OAuth2CredentialExchanger):
   def exchange_credential(
       self,
       auth_scheme: AuthScheme,
-      auth_credential: Optional[AuthCredential] = None,
+      auth_credential: AuthCredential | None = None,
   ) -> AuthCredential:
     if auth_credential.oauth2 and (
         auth_credential.oauth2.auth_response_uri
@@ -2056,3 +2059,313 @@ async def test_a_working_call_lets_a_later_turn_ask_again(
       openid_connect_credential,
       3,
   ) == ('reauth_requested', True)
+
+
+def test_store_credential_none_raises():
+  store = ToolContextCredentialStore(tool_context=create_mock_tool_context())
+
+  with pytest.raises(ValueError, match='auth_credential is required'):
+    store.store_credential('key', None)
+
+
+def test_request_credential_without_auth_scheme_raises():
+  handler = ToolAuthHandler(create_mock_tool_context(), None, None)
+
+  with pytest.raises(ValueError, match='auth_scheme is required'):
+    handler._request_credential()
+
+
+def test_request_credential_without_tool_context_raises(
+    openid_connect_scheme, openid_connect_credential
+):
+  handler = ToolAuthHandler(
+      None, openid_connect_scheme, openid_connect_credential
+  )
+
+  with pytest.raises(ValueError, match='tool_context is required'):
+    handler._request_credential()
+
+
+def test_get_auth_response_without_tool_context_raises(
+    openid_connect_scheme, openid_connect_credential
+):
+  handler = ToolAuthHandler(
+      None, openid_connect_scheme, openid_connect_credential
+  )
+
+  with pytest.raises(ValueError, match='tool_context is required'):
+    handler._get_auth_response()
+
+
+def test_external_exchange_required_oauth2_type_without_oauth2_raises(
+    openid_connect_scheme,
+):
+  handler = ToolAuthHandler(
+      create_mock_tool_context(), openid_connect_scheme, None
+  )
+  credential = AuthCredential(auth_type=AuthCredentialTypes.OAUTH2)
+
+  with pytest.raises(ValueError, match='has no oauth2'):
+    handler._external_exchange_required(credential)
+
+
+def test_credential_keys_accept_custom_scheme_with_str_type():
+  store = ToolContextCredentialStore(tool_context=create_mock_tool_context())
+  scheme = CustomAuthScheme(type='my_custom')
+
+  key = store.get_credential_key(scheme, None)
+  legacy_key = store._get_legacy_credential_key(scheme, None)
+
+  assert key.startswith('my_custom_')
+  assert legacy_key.startswith('my_custom_')
+
+
+def test_credential_keys_escape_state_prefix_in_custom_scheme_type():
+  store = ToolContextCredentialStore(tool_context=create_mock_tool_context())
+  scheme = CustomAuthScheme(type='app:custom')
+
+  key = store.get_credential_key(scheme, None)
+  legacy_key = store._get_legacy_credential_key(scheme, None)
+
+  assert key.startswith('app_custom_')
+  assert legacy_key.startswith('app_custom_')
+  assert ':' not in key
+  assert ':' not in legacy_key
+
+
+@pytest.mark.asyncio
+async def test_handle_unauthorized_error_service_account_evicts_and_budgets():
+  """Service account 401 evicts before re-exchange and respects budget."""
+  sa_config = ServiceAccount(use_default_credential=True)
+  auth_scheme, auth_credential = service_account_scheme_credential(sa_config)
+  exchanged = AuthCredential(
+      auth_type=AuthCredentialTypes.HTTP,
+      http=HttpAuth(
+          scheme='bearer', credentials=HttpCredentials(token='same_token')
+      ),
+  )
+  exchanger = create_autospec(BaseAuthCredentialExchanger, instance=True)
+  exchanger.exchange_credential.return_value = exchanged
+  tool_context = create_mock_tool_context()
+  handler = ToolAuthHandler.from_tool_context(
+      tool_context=tool_context,
+      auth_scheme=auth_scheme,
+      auth_credential=auth_credential,
+      credential_exchanger=exchanger,
+  )
+
+  call_order: list[str] = []
+
+  def record_evict(cfg):
+    assert cfg == sa_config
+    call_order.append('evict')
+    return True
+
+  def record_exchange(scheme, cred):
+    assert scheme == auth_scheme
+    assert cred == auth_credential
+    call_order.append('exchange')
+    return exchanged
+
+  exchanger.exchange_credential.side_effect = record_exchange
+
+  with (
+      patch.object(
+          tool_auth_handler.service_account_exchanger,
+          '_evict_cached_token',
+          autospec=True,
+          side_effect=record_evict,
+      ),
+      patch.object(
+          handler, '_request_credential', wraps=handler._request_credential
+      ) as mock_req,
+  ):
+    assert await handler.handle_unauthorized_error() == 'refreshed'
+    assert call_order == ['evict', 'exchange']
+    # Budget is spent until a non-401 call succeeds.
+    assert await handler.handle_unauthorized_error() == 'failed'
+    assert call_order == ['evict', 'exchange']
+    mock_req.assert_not_called()
+
+    handler.note_successful_call()
+    assert await handler.handle_unauthorized_error() == 'refreshed'
+    assert call_order == ['evict', 'exchange', 'evict', 'exchange']
+
+
+@pytest.mark.asyncio
+async def test_handle_unauthorized_error_service_account_failure_keeps_budget():
+  """Failed SA re-exchange returns failed without reauth or spending budget."""
+  sa_config = ServiceAccount(use_default_credential=True)
+  auth_scheme, auth_credential = service_account_scheme_credential(sa_config)
+  exchanged = AuthCredential(
+      auth_type=AuthCredentialTypes.HTTP,
+      http=HttpAuth(
+          scheme='bearer', credentials=HttpCredentials(token='fresh_token')
+      ),
+  )
+  exchanger = create_autospec(BaseAuthCredentialExchanger, instance=True)
+  exchanger.exchange_credential.side_effect = [
+      AuthCredentialMissingError('metadata server unavailable'),
+      exchanged,
+  ]
+  tool_context = create_mock_tool_context()
+  handler = ToolAuthHandler.from_tool_context(
+      tool_context=tool_context,
+      auth_scheme=auth_scheme,
+      auth_credential=auth_credential,
+      credential_exchanger=exchanger,
+  )
+
+  with (
+      patch.object(
+          tool_auth_handler.service_account_exchanger,
+          '_evict_cached_token',
+          autospec=True,
+          return_value=True,
+      ) as mock_evict,
+      patch.object(
+          handler, '_request_credential', wraps=handler._request_credential
+      ) as mock_req,
+  ):
+    assert await handler.handle_unauthorized_error() == 'failed'
+    assert mock_evict.call_count == 1
+    mock_req.assert_not_called()
+    assert await handler.handle_unauthorized_error() == 'refreshed'
+    assert mock_evict.call_count == 2
+    assert exchanger.exchange_credential.call_count == 2
+
+
+@pytest.mark.asyncio
+async def test_handle_unauthorized_error_service_account_without_scheme():
+  """SA 401 without an auth_scheme fails without evicting or exchanging."""
+  sa_config = ServiceAccount(use_default_credential=True)
+  _, auth_credential = service_account_scheme_credential(sa_config)
+  exchanger = create_autospec(BaseAuthCredentialExchanger, instance=True)
+  handler = ToolAuthHandler.from_tool_context(
+      tool_context=create_mock_tool_context(),
+      auth_scheme=None,
+      auth_credential=auth_credential,
+      credential_exchanger=exchanger,
+  )
+
+  with patch.object(
+      tool_auth_handler.service_account_exchanger,
+      '_evict_cached_token',
+      autospec=True,
+  ) as mock_evict:
+    assert await handler.handle_unauthorized_error() == 'failed'
+    mock_evict.assert_not_called()
+    exchanger.exchange_credential.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_stored_service_account_with_none_raw_credential():
+  """Stored SA credential sets source_auth_type and recovers on 401."""
+  sa_config = ServiceAccount(use_default_credential=True)
+  auth_scheme, stored_sa = service_account_scheme_credential(sa_config)
+  exchanged = AuthCredential(
+      auth_type=AuthCredentialTypes.HTTP,
+      http=HttpAuth(scheme='bearer', credentials=HttpCredentials(token='tok')),
+  )
+  exchanger = create_autospec(BaseAuthCredentialExchanger, instance=True)
+  exchanger.exchange_credential.return_value = exchanged
+  tool_context = create_mock_tool_context()
+  handler = ToolAuthHandler.from_tool_context(
+      tool_context=tool_context,
+      auth_scheme=auth_scheme,
+      auth_credential=None,
+      credential_exchanger=exchanger,
+  )
+  key = handler.credential_store.get_credential_key(auth_scheme, None)
+  handler.credential_store.store_credential(key, stored_sa)
+
+  prep = await handler.prepare_auth_credentials()
+  assert prep._source_auth_type == AuthCredentialTypes.SERVICE_ACCOUNT
+  assert 'source_auth_type' not in prep.model_dump()
+
+  with patch.object(
+      tool_auth_handler.service_account_exchanger,
+      '_evict_cached_token',
+      autospec=True,
+      return_value=True,
+  ) as mock_evict:
+    assert await handler.handle_unauthorized_error() == 'refreshed'
+    mock_evict.assert_called_once_with(sa_config)
+
+
+@pytest.mark.asyncio
+async def test_stored_http_credential_not_hijacked_by_raw_service_account():
+  """Non-SA existing_credential takes precedence over raw SA credential."""
+  sa_config = ServiceAccount(use_default_credential=True)
+  auth_scheme, raw_sa = service_account_scheme_credential(sa_config)
+  stored_http = AuthCredential(
+      auth_type=AuthCredentialTypes.HTTP,
+      http=HttpAuth(scheme='bearer', credentials=HttpCredentials(token='tok')),
+  )
+  exchanger = create_autospec(BaseAuthCredentialExchanger, instance=True)
+  tool_context = create_mock_tool_context()
+  handler = ToolAuthHandler.from_tool_context(
+      tool_context=tool_context,
+      auth_scheme=auth_scheme,
+      auth_credential=raw_sa,
+      credential_exchanger=exchanger,
+  )
+  key = handler.credential_store.get_credential_key(auth_scheme, raw_sa)
+  handler.credential_store.store_credential(key, stored_http)
+
+  with patch.object(
+      tool_auth_handler.service_account_exchanger,
+      '_evict_cached_token',
+      autospec=True,
+  ) as mock_evict:
+    assert await handler.handle_unauthorized_error() == 'failed'
+    mock_evict.assert_not_called()
+    exchanger.exchange_credential.assert_not_called()
+
+
+@patch(
+    'google.adk.auth.refresher.oauth2_credential_refresher.create_oauth2_session'
+)
+@pytest.mark.asyncio
+async def test_stored_oauth2_rotated_rt_not_hijacked_by_raw_service_account(
+    mock_create_oauth2_session,
+    openid_connect_scheme,
+    openid_connect_credential,
+):
+  """Rotated-RT-only OAuth2 credential updates budget and skips SA branch."""
+  raw_sa = AuthCredential(
+      auth_type=AuthCredentialTypes.SERVICE_ACCOUNT,
+      service_account=ServiceAccount(use_default_credential=True),
+      oauth2=openid_connect_credential.oauth2,
+  )
+  stored_oauth2 = _expired_stored_credential()
+  _mock_token_endpoint(
+      mock_create_oauth2_session,
+      {
+          'access_token': stored_oauth2.oauth2.access_token,
+          'refresh_token': 'rotated_rt',
+          'expires_in': 3600,
+      },
+  )
+  exchanger = create_autospec(BaseAuthCredentialExchanger, instance=True)
+  tool_context = create_mock_tool_context()
+  handler = ToolAuthHandler.from_tool_context(
+      tool_context=tool_context,
+      auth_scheme=openid_connect_scheme,
+      auth_credential=raw_sa,
+      credential_exchanger=exchanger,
+  )
+  key = handler.credential_store.get_credential_key(
+      openid_connect_scheme, raw_sa
+  )
+  handler.credential_store.store_credential(key, stored_oauth2)
+
+  with patch.object(
+      tool_auth_handler.service_account_exchanger,
+      '_evict_cached_token',
+      autospec=True,
+  ) as mock_evict:
+    assert await handler.handle_unauthorized_error() == 'reauth_requested'
+    mock_evict.assert_not_called()
+    exchanger.exchange_credential.assert_not_called()
+    assert tool_context.state[handler._refresh_budget_key()] == 1

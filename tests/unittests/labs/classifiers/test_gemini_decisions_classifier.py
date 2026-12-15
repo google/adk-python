@@ -18,6 +18,7 @@
 from __future__ import annotations
 
 import asyncio
+import datetime
 import json
 import ssl
 from typing import Any
@@ -31,9 +32,13 @@ from google.adk.labs.classifiers import GeminiDecisionsClassifier
 from google.adk.labs.classifiers import RefusalAnswer
 from google.adk.labs.classifiers import Score
 from google.adk.labs.classifiers import ScoreAnswer
+from google.adk.utils import _gcp_metadata
+from google.adk.utils import _mtls_utils
 from google.adk.utils._client_labels_utils import classifier_client_label
+from google.auth import credentials as auth_credentials
 from google.genai import types
 import httpx
+import pydantic
 import pytest
 
 _ROUTE = Choice(
@@ -52,6 +57,7 @@ _CHOICE_ANSWER = {
     'confidence': 0.9,
 }
 _NOUL_ANSWER = {'type': 'noul', 'noul': 0.95, 'confidence': 0.95}
+_GEMINI_URL = 'https://generativelanguage.googleapis.com/v1beta/decisions'
 
 
 class _Server:
@@ -116,10 +122,7 @@ async def test_sends_every_question_type_in_one_request():
 
   assert len(server.requests) == 1
   request = server.requests[0]
-  assert str(request.url) == (
-      _gemini_decisions_classifier._DEFAULT_BASE_URL  # pylint: disable=protected-access
-      + '/v1beta/decisions'
-  )
+  assert str(request.url) == _GEMINI_URL
   assert request.headers['x-goog-api-key'] == 'test-key'
   assert classifier_client_label('gemini') in request.headers[
       'x-goog-api-client'
@@ -263,6 +266,7 @@ async def test_rejects_a_media_part_without_a_mime_type():
     'reply',
     [
         _ok({'prompt_feedback': {'block_reason': 'safety'}}),
+        _ok({'promptFeedback': {'blockReason': 'SAFETY'}}),
         _bad_request('safety'),
         _bad_request('jailbreak'),
         _bad_request('model_armor'),
@@ -386,7 +390,7 @@ async def test_default_client_presents_the_client_cert(monkeypatch):
       input='x', questions={'urgent': _URGENT}
   )
 
-  assert seen['url'] == _gemini_decisions_classifier._DEFAULT_BASE_URL  # pylint: disable=protected-access
+  assert seen['url'] == 'https://generativelanguage.googleapis.com'
   assert len(server.requests) == 1
 
 
@@ -565,3 +569,509 @@ async def test_clamps_rounding_errors():
           score=0.0, probabilities={0: 1.0, 1: 0.0, 2: 0.0}, confidence=1.0
       ),
   }
+
+
+class _FakeCredentials(auth_credentials.Credentials):
+  """Credentials that hand out a fixed token and count their refreshes."""
+
+  def __init__(self, *, quota_project_id: str | None = None):
+    super().__init__()
+    self._quota_project_id = quota_project_id
+    self.refreshes = 0
+
+  def refresh(self, request: Any) -> None:
+    del request
+    self.refreshes += 1
+    self.token = f'token-{self.refreshes}'
+    self.expiry = None
+
+
+_VERTEX_URL = (
+    'https://aiplatform.googleapis.com/v1beta1/projects/my-project'
+    '/locations/global/decisions'
+)
+
+
+def _vertex_classifier(
+    server: _Server, **kwargs: Any
+) -> GeminiDecisionsClassifier:
+  kwargs.setdefault('project', 'my-project')
+  kwargs.setdefault('credentials', _FakeCredentials())
+  return GeminiDecisionsClassifier(
+      vertexai=True,
+      http_client=httpx.AsyncClient(transport=httpx.MockTransport(server)),
+      **kwargs,
+  )
+
+
+async def test_vertexai_calls_the_global_location_with_a_bearer_token():
+  """Vertex AI requests go to the project's global location with OAuth."""
+  server = _Server(_ok({'answers': {'urgent': _NOUL_ANSWER}}))
+  classifier = _vertex_classifier(
+      server,
+      credentials=_FakeCredentials(quota_project_id='quota-project'),
+  )
+
+  response = await classifier.classify(input='x', questions={'urgent': _URGENT})
+
+  request = server.requests[0]
+  assert str(request.url) == _VERTEX_URL
+  assert request.headers['authorization'] == 'Bearer token-1'
+  assert request.headers['x-goog-user-project'] == 'quota-project'
+  assert 'x-goog-api-key' not in request.headers
+  assert server.body()['model'] == 'gemini-decision-exp'
+  assert response.answers == {
+      'urgent': BinaryAnswer(probability=0.95, confidence=0.95)
+  }
+
+
+@pytest.mark.parametrize('model', ['custom-model', 'gemini-decision-1'])
+async def test_vertexai_allows_explicit_model_override(model: str):
+  """Explicit model overrides the Vertex AI default."""
+  server = _Server(_ok({'answers': {'urgent': _NOUL_ANSWER}}))
+  classifier = _vertex_classifier(server, model=model)
+
+  await classifier.classify(input='x', questions={'urgent': _URGENT})
+
+  assert server.body()['model'] == model
+
+
+@pytest.mark.parametrize(
+    ('location', 'url'),
+    [
+        (
+            'us',
+            (
+                'https://aiplatform.us.rep.googleapis.com/v1beta1/projects'
+                '/my-project/locations/us/decisions'
+            ),
+        ),
+        (
+            'eu',
+            (
+                'https://aiplatform.eu.rep.googleapis.com/v1beta1/projects'
+                '/my-project/locations/eu/decisions'
+            ),
+        ),
+        (
+            'europe-west1',
+            (
+                'https://europe-west1-aiplatform.googleapis.com/v1beta1/projects'
+                '/my-project/locations/europe-west1/decisions'
+            ),
+        ),
+    ],
+)
+async def test_vertexai_location_picks_the_host(location, url):
+  """Multi-regions use their rep host; regions use {location}-aiplatform."""
+  server = _Server(_ok({'answers': {'urgent': _NOUL_ANSWER}}))
+
+  await _vertex_classifier(server, location=location).classify(
+      input='x', questions={'urgent': _URGENT}
+  )
+
+  assert str(server.requests[0].url) == url
+
+
+async def test_vertexai_ignores_google_cloud_location(monkeypatch):
+  """GOOGLE_CLOUD_LOCATION does not move the classifier off global."""
+  monkeypatch.setenv('GOOGLE_CLOUD_LOCATION', 'us-central1')
+  server = _Server(_ok({'answers': {'urgent': _NOUL_ANSWER}}))
+
+  await _vertex_classifier(server).classify(
+      input='x', questions={'urgent': _URGENT}
+  )
+
+  assert str(server.requests[0].url) == _VERTEX_URL
+
+
+@pytest.mark.parametrize(
+    ('api_version', 'vertexai', 'url'),
+    [
+        ('v1alpha', False, _GEMINI_URL.replace('/v1beta/', '/v1alpha/')),
+        ('v1', True, _VERTEX_URL.replace('/v1beta1/', '/v1/')),
+    ],
+)
+async def test_api_version_overrides_the_default(api_version, vertexai, url):
+  """api_version replaces the default version of either API."""
+  server = _Server(_ok({'answers': {'urgent': _NOUL_ANSWER}}))
+  if vertexai:
+    classifier = _vertex_classifier(server, api_version=api_version)
+  else:
+    classifier = _classifier(server, api_version=api_version)
+
+  await classifier.classify(input='x', questions={'urgent': _URGENT})
+
+  assert str(server.requests[0].url) == url
+
+
+async def test_vertexai_is_read_from_the_environment(monkeypatch):
+  """Without an API key, GOOGLE_GENAI_USE_ENTERPRISE selects Vertex AI."""
+  monkeypatch.setenv('GOOGLE_GENAI_USE_ENTERPRISE', 'true')
+  monkeypatch.delenv('GOOGLE_API_KEY', raising=False)
+  monkeypatch.delenv('GEMINI_API_KEY', raising=False)
+  monkeypatch.setenv('GOOGLE_CLOUD_PROJECT', 'my-project')
+  server = _Server(_ok({'answers': {'urgent': _NOUL_ANSWER}}))
+  classifier = GeminiDecisionsClassifier(
+      credentials=_FakeCredentials(),
+      http_client=httpx.AsyncClient(transport=httpx.MockTransport(server)),
+  )
+
+  await classifier.classify(input='x', questions={'urgent': _URGENT})
+
+  assert str(server.requests[0].url) == _VERTEX_URL
+  assert 'x-goog-api-key' not in server.requests[0].headers
+
+
+@pytest.mark.parametrize('key_env', ['GOOGLE_API_KEY', 'GEMINI_API_KEY'])
+@pytest.mark.parametrize(
+    'vertex_env', ['GOOGLE_GENAI_USE_ENTERPRISE', 'GOOGLE_GENAI_USE_VERTEXAI']
+)
+async def test_api_key_env_keeps_the_gemini_api(
+    monkeypatch, key_env, vertex_env
+):
+  """A setup with an API key env var still calls the Gemini API."""
+  monkeypatch.delenv('GOOGLE_API_KEY', raising=False)
+  monkeypatch.delenv('GEMINI_API_KEY', raising=False)
+  monkeypatch.delenv('GOOGLE_GENAI_USE_ENTERPRISE', raising=False)
+  monkeypatch.setenv(key_env, 'env-key')
+  monkeypatch.setenv(vertex_env, 'true')
+  server = _Server(_ok({'answers': {'urgent': _NOUL_ANSWER}}))
+  classifier = GeminiDecisionsClassifier(
+      http_client=httpx.AsyncClient(transport=httpx.MockTransport(server))
+  )
+
+  await classifier.classify(input='x', questions={'urgent': _URGENT})
+
+  assert str(server.requests[0].url) == _GEMINI_URL
+  assert server.requests[0].headers['x-goog-api-key'] == 'env-key'
+
+
+async def test_explicit_api_key_keeps_the_gemini_api(monkeypatch):
+  """An explicit api_key ignores a Vertex AI environment."""
+  monkeypatch.setenv('GOOGLE_GENAI_USE_ENTERPRISE', 'true')
+  server = _Server(_ok({'answers': {'urgent': _NOUL_ANSWER}}))
+
+  await _classifier(server).classify(input='x', questions={'urgent': _URGENT})
+
+  assert str(server.requests[0].url) == _GEMINI_URL
+  assert server.requests[0].headers['x-goog-api-key'] == 'test-key'
+
+
+async def test_vertexai_loads_default_credentials_once(monkeypatch):
+  """ADC and its project are loaded once and reused across requests."""
+  monkeypatch.delenv('GOOGLE_CLOUD_PROJECT', raising=False)
+  credentials = _FakeCredentials()
+  loads = []
+
+  def load():
+    loads.append(1)
+    return credentials, 'my-project'
+
+  monkeypatch.setattr(
+      _gemini_decisions_classifier, '_load_default_credentials', load
+  )
+  server = _Server(
+      *[_ok({'answers': {'urgent': _NOUL_ANSWER}}) for _ in range(2)]
+  )
+  classifier = GeminiDecisionsClassifier(
+      vertexai=True,
+      http_client=httpx.AsyncClient(transport=httpx.MockTransport(server)),
+  )
+
+  for _ in range(2):
+    await classifier.classify(input='x', questions={'urgent': _URGENT})
+
+  assert len(loads) == 1
+  assert credentials.refreshes == 1
+  assert [str(r.url) for r in server.requests] == [_VERTEX_URL] * 2
+
+
+async def test_vertexai_refreshes_expired_credentials():
+  """Expired credentials are refreshed before the request."""
+  credentials = _FakeCredentials()
+  credentials.token = 'stale'
+  credentials.expiry = datetime.datetime(2000, 1, 1)
+  server = _Server(_ok({'answers': {'urgent': _NOUL_ANSWER}}))
+
+  await _vertex_classifier(server, credentials=credentials).classify(
+      input='x', questions={'urgent': _URGENT}
+  )
+
+  assert credentials.refreshes == 1
+  assert server.requests[0].headers['authorization'] == 'Bearer token-1'
+
+
+async def test_vertexai_concurrent_requests_refresh_once():
+  """Concurrent first requests share one credential refresh."""
+  credentials = _FakeCredentials()
+  server = _Server(
+      *[_ok({'answers': {'urgent': _NOUL_ANSWER}}) for _ in range(3)]
+  )
+  classifier = _vertex_classifier(server, credentials=credentials)
+
+  await asyncio.gather(*[
+      classifier.classify(input='x', questions={'urgent': _URGENT})
+      for _ in range(3)
+  ])
+
+  assert credentials.refreshes == 1
+  assert len(server.requests) == 3
+
+
+async def test_vertexai_falls_back_to_the_metadata_project(monkeypatch):
+  """Without any other project, the metadata server's project is used."""
+  monkeypatch.delenv('GOOGLE_CLOUD_PROJECT', raising=False)
+  monkeypatch.setattr(
+      _gcp_metadata, 'get_project_id_from_metadata', lambda: 'my-project'
+  )
+  server = _Server(_ok({'answers': {'urgent': _NOUL_ANSWER}}))
+
+  await _vertex_classifier(server, project=None).classify(
+      input='x', questions={'urgent': _URGENT}
+  )
+
+  assert str(server.requests[0].url) == _VERTEX_URL
+
+
+async def test_vertexai_requires_a_project(monkeypatch):
+  """Vertex AI without a resolvable project fails before any request."""
+  monkeypatch.delenv('GOOGLE_CLOUD_PROJECT', raising=False)
+  monkeypatch.setattr(
+      _gcp_metadata, 'get_project_id_from_metadata', lambda: None
+  )
+  server = _Server()
+
+  with pytest.raises(ValueError, match='GOOGLE_CLOUD_PROJECT'):
+    await _vertex_classifier(server, project=None).classify(
+        input='x', questions={'urgent': _URGENT}
+    )
+
+  assert not server.requests
+
+
+async def test_vertexai_uses_the_mtls_host_with_a_client_cert(monkeypatch):
+  """With a client cert, Vertex AI requests go to the mTLS host."""
+  server = _Server(_ok({'answers': {'urgent': _NOUL_ANSWER}}))
+  monkeypatch.setattr(
+      _mtls_utils,
+      '_client_cert_ssl_context',
+      lambda verify=True: ssl.create_default_context(),
+  )
+
+  class MockedClient(httpx.AsyncClient):
+
+    def __init__(self, **kwargs):
+      super().__init__(transport=httpx.MockTransport(server), **kwargs)
+
+  monkeypatch.setattr(
+      _gemini_decisions_classifier.httpx, 'AsyncClient', MockedClient
+  )
+
+  await GeminiDecisionsClassifier(
+      vertexai=True, project='my-project', credentials=_FakeCredentials()
+  ).classify(input='x', questions={'urgent': _URGENT})
+
+  assert str(server.requests[0].url) == _VERTEX_URL.replace(
+      'aiplatform.googleapis.com', 'aiplatform.mtls.googleapis.com'
+  )
+
+
+def test_rejects_an_api_key_on_vertexai():
+  """api_key and vertexai=True are mutually exclusive."""
+  with pytest.raises(
+      pydantic.ValidationError,
+      match='Pass api_key for the Gemini Developer API or vertexai=True',
+  ):
+    GeminiDecisionsClassifier(vertexai=True, api_key='k')
+
+
+@pytest.mark.parametrize(
+    'option',
+    [
+        {'project': 'my-project'},
+        {'location': 'global'},
+        {'credentials': _FakeCredentials()},
+    ],
+)
+def test_rejects_vertexai_options_on_the_gemini_api(option):
+  """Vertex AI options with vertexai=False fail at construction."""
+  with pytest.raises(
+      pydantic.ValidationError,
+      match='Set vertexai=True to use Vertex AI, or remove them',
+  ):
+    GeminiDecisionsClassifier(vertexai=False, **option)
+
+
+async def test_rejects_vertexai_options_when_the_env_picks_gemini_api():
+  """Vertex AI options without Vertex AI enabled fail before any request."""
+  server = _Server()
+  classifier = GeminiDecisionsClassifier(
+      project='my-project',
+      http_client=httpx.AsyncClient(transport=httpx.MockTransport(server)),
+  )
+
+  with pytest.raises(
+      ValueError, match='Set vertexai=True to use Vertex AI, or remove them'
+  ):
+    await classifier.classify(input='x', questions={'urgent': _URGENT})
+
+  assert not server.requests
+
+
+@pytest.mark.parametrize(
+    ('option', 'match'),
+    [
+        ({'location': 'attacker.example#'}, 'location can only contain'),
+        ({'location': 'us/central1'}, 'location can only contain'),
+        ({'location': ''}, 'location can only contain'),
+        ({'api_version': '/v1'}, 'api_version can only contain'),
+        ({'api_version': 'v1?x=1'}, 'api_version can only contain'),
+        ({'project': 'my/project'}, 'not a Google Cloud project ID'),
+        ({'project': 'me@example.com'}, 'not a Google Cloud project ID'),
+        ({'project': '..'}, 'not a Google Cloud project ID'),
+        ({'project': 'my project'}, 'not a Google Cloud project ID'),
+    ],
+)
+def test_rejects_values_that_change_the_url(option, match):
+  """location, api_version and project cannot reshape the request URL."""
+  with pytest.raises(pydantic.ValidationError, match=match):
+    GeminiDecisionsClassifier(
+        vertexai=True, credentials=_FakeCredentials(), **option
+    )
+
+
+async def test_accepts_a_domain_scoped_project():
+  """A domain-scoped project ID goes into the request path."""
+  server = _Server(_ok({'answers': {'urgent': _NOUL_ANSWER}}))
+
+  await _vertex_classifier(server, project='example.com:my-project').classify(
+      input='x', questions={'urgent': _URGENT}
+  )
+
+  assert str(server.requests[0].url) == _VERTEX_URL.replace(
+      'my-project', 'example.com:my-project'
+  )
+
+
+async def test_rejects_an_invalid_project_from_the_environment(monkeypatch):
+  """A project from GOOGLE_CLOUD_PROJECT is checked before any request."""
+  monkeypatch.setenv('GOOGLE_CLOUD_PROJECT', 'my/project')
+  server = _Server()
+
+  with pytest.raises(ValueError, match='not a Google Cloud project ID'):
+    await _vertex_classifier(server, project=None).classify(
+        input='x', questions={'urgent': _URGENT}
+    )
+
+  assert not server.requests
+
+
+@pytest.mark.parametrize(
+    ('base_url', 'client_base_url'),
+    [
+        ('https://proxy.example', None),
+        (None, 'https://proxy.example/vertex'),
+        ('http://aiplatform.googleapis.com', None),
+    ],
+)
+async def test_default_credentials_only_go_to_google_api_hosts(
+    monkeypatch, base_url, client_base_url
+):
+  """ADC is neither loaded nor sent for a non-https-googleapis base URL."""
+
+  def load():
+    raise AssertionError('loaded default credentials')
+
+  monkeypatch.setattr(
+      _gemini_decisions_classifier, '_load_default_credentials', load
+  )
+  server = _Server()
+  client_kwargs = (
+      {} if client_base_url is None else {'base_url': client_base_url}
+  )
+  classifier = GeminiDecisionsClassifier(
+      vertexai=True,
+      project='my-project',
+      base_url=base_url,
+      http_client=httpx.AsyncClient(
+          transport=httpx.MockTransport(server), **client_kwargs
+      ),
+  )
+
+  with pytest.raises(ValueError, match='Pass credentials to call another host'):
+    await classifier.classify(input='x', questions={'urgent': _URGENT})
+
+  assert not server.requests
+
+
+async def test_explicit_credentials_can_call_another_host():
+  """Explicit credentials are sent to a custom base_url, such as a proxy."""
+  server = _Server(_ok({'answers': {'urgent': _NOUL_ANSWER}}))
+
+  await _vertex_classifier(server, base_url='https://proxy.example').classify(
+      input='x', questions={'urgent': _URGENT}
+  )
+
+  request = server.requests[0]
+  assert str(request.url) == (
+      'https://proxy.example/v1beta1/projects/my-project/locations/global'
+      '/decisions'
+  )
+  assert request.headers['authorization'] == 'Bearer token-1'
+
+
+async def test_rejects_credentials_without_a_token():
+  """Credentials that refresh to an empty token fail before the request."""
+
+  class _EmptyTokenCredentials(_FakeCredentials):
+
+    def refresh(self, request: Any) -> None:
+      del request
+      self.token = ''
+
+  server = _Server()
+
+  with pytest.raises(RuntimeError, match='no access token'):
+    await _vertex_classifier(
+        server, credentials=_EmptyTokenCredentials()
+    ).classify(input='x', questions={'urgent': _URGENT})
+
+  assert not server.requests
+
+
+@pytest.mark.parametrize(
+    ('base_url', 'has_runtime_tag'),
+    [(None, True), ('https://proxy.example', False)],
+)
+async def test_runtime_tag_only_goes_to_google_api_hosts(
+    monkeypatch, base_url, has_runtime_tag
+):
+  """The hosting runtime tag is left out for non-Google hosts."""
+  monkeypatch.setenv('K_SERVICE', 'my-service')
+  server = _Server(_ok({'answers': {'urgent': _NOUL_ANSWER}}))
+
+  await _classifier(server, base_url=base_url).classify(
+      input='x', questions={'urgent': _URGENT}
+  )
+
+  api_client = server.requests[0].headers['x-goog-api-client']
+  assert ('cloud_run' in api_client) == has_runtime_tag
+
+
+async def test_does_not_follow_redirects():
+  """A redirect fails the call instead of forwarding the API key."""
+  server = _Server(
+      httpx.Response(307, headers={'location': 'https://other.example/x'})
+  )
+  classifier = GeminiDecisionsClassifier(
+      api_key='test-key',
+      http_client=httpx.AsyncClient(
+          transport=httpx.MockTransport(server), follow_redirects=True
+      ),
+  )
+
+  with pytest.raises(RuntimeError, match='307'):
+    await classifier.classify(input='x', questions={'urgent': _URGENT})
+
+  assert len(server.requests) == 1

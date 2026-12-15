@@ -47,7 +47,6 @@ from types import MappingProxyType
 from typing import Any
 from typing import Callable
 from typing import Literal
-from typing import Optional
 from typing import Protocol
 from typing import TYPE_CHECKING
 import weakref
@@ -139,7 +138,7 @@ def _is_instance(value: Any, cls: type[Any]) -> bool:
   return type.__subclasscheck__(cls, type(value))
 
 
-def _exact_str(value: Any) -> Optional[str]:
+def _exact_str(value: Any) -> str | None:
   """Returns ``value`` as an exact ``str``, or None if it is not a string.
 
   A ``str`` subclass can override comparison and truth testing, so it is
@@ -151,7 +150,7 @@ def _exact_str(value: Any) -> Optional[str]:
   return None
 
 
-def _instance_dict(obj: Any, cls: type[Any]) -> Optional[dict[str, Any]]:
+def _instance_dict(obj: Any, cls: type[Any]) -> dict[str, Any] | None:
   """Returns the ``__dict__`` of ``obj``, an instance of ``cls``.
 
   It's read through the ``__dict__`` descriptor that ``cls`` inherits rather
@@ -166,7 +165,7 @@ def _instance_dict(obj: Any, cls: type[Any]) -> Optional[dict[str, Any]]:
   return None
 
 
-def _mcp_model_fields(result: Any) -> Optional[dict[str, Any]]:
+def _mcp_model_fields(result: Any) -> dict[str, Any] | None:
   """Returns the fields of an MCP ``CallToolResult`` model, or None."""
   for module_name in _MCP_TYPES_MODULES:
     for model_type in _imported_types(module_name, "CallToolResult"):
@@ -197,7 +196,7 @@ def _result_fields(result: Any) -> dict[str, Any]:
   }
 
 
-def _retry_answer_error_message(fields: dict[str, Any]) -> Optional[str]:
+def _retry_answer_error_message(fields: dict[str, Any]) -> str | None:
   """Returns the message of a ``ReflectAndRetryToolPlugin`` answer, or None.
 
   The answer, identified by its ``response_type``, means the tool raised and
@@ -216,7 +215,7 @@ def _retry_answer_error_message(fields: dict[str, Any]) -> Optional[str]:
   return _REFLECT_AND_RETRY_TOOL_ERROR_MESSAGE
 
 
-def _mcp_error_message(fields: dict[str, Any]) -> Optional[str]:
+def _mcp_error_message(fields: dict[str, Any]) -> str | None:
   """Returns the message of a result with an MCP error flag set, or None.
 
   The flag is the top-level ``isError`` (``is_error`` in MCP SDK 2.x) of any
@@ -231,11 +230,11 @@ def _mcp_error_message(fields: dict[str, Any]) -> Optional[str]:
 
 
 def _apply_rule(
-    rule: Callable[[dict[str, Any]], Optional[str]],
+    rule: Callable[[dict[str, Any]], str | None],
     fields: dict[str, Any],
     *,
     log: logging.Logger = logger,
-) -> Optional[str]:
+) -> str | None:
   """Applies one built-in rule on its own.
 
   The rules read separate entries, so one that fails on its entry must not
@@ -295,7 +294,7 @@ class ToolResultClassification:
   """
 
   status: Literal["OK", "ERROR"]
-  error_message: Optional[str] = None
+  error_message: str | None = None
 
   def __post_init__(self) -> None:
     if _exact_str(self.status) not in ("OK", "ERROR"):
@@ -324,11 +323,11 @@ class ToolResultClassifier(Protocol):
       tool_args: dict[str, Any],
       tool_context: ToolContext,
       result: Any,
-  ) -> Optional[ToolResultClassification]:
+  ) -> ToolResultClassification | None:
     ...
 
 
-def _classification_error_message(classification: Any) -> Optional[str]:
+def _classification_error_message(classification: Any) -> str | None:
   """Returns the error message a ``tool_result_classifier`` verdict asks for.
 
   Only exact ``str`` values are compared or tested, so a verdict whose fields
@@ -481,9 +480,9 @@ def _classify_tool_result_error(
     tool_args: dict[str, Any],
     tool_context: ToolContext,
     result: Any,
-    tool_result_classifier: Optional[ToolResultClassifier] = None,
+    tool_result_classifier: ToolResultClassifier | None = None,
     log: logging.Logger = logger,
-) -> Optional[str]:
+) -> str | None:
   """Returns the error message for a tool result that reports a failure.
 
   Three checks run in turn, each on the entries ``_result_fields`` reads

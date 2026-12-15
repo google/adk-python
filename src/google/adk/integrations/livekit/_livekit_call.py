@@ -28,7 +28,6 @@ from collections.abc import Iterator
 import contextlib
 import logging
 from types import ModuleType
-from typing import Optional
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -73,7 +72,7 @@ class LiveKitCall:
     self._hang_up_callback = hang_up_callback
 
   @property
-  def sip_participant(self) -> Optional[rtc.RemoteParticipant]:
+  def sip_participant(self) -> rtc.RemoteParticipant | None:
     """The telephony caller in the room, or None on a non-SIP call."""
     sip_kind = _sip_participant_kind()
     for participant in self.room.remote_participants.values():
@@ -82,7 +81,7 @@ class LiveKitCall:
     return None
 
   @property
-  def caller_phone_number(self) -> Optional[str]:
+  def caller_phone_number(self) -> str | None:
     """The number this call came from.
 
     Returns:
@@ -126,8 +125,8 @@ class LiveKitCall:
       *,
       method: str,
       payload: str,
-      destination_identity: Optional[str] = None,
-      response_timeout: Optional[float] = None,
+      destination_identity: str | None = None,
+      response_timeout: float | None = None,
   ) -> str:
     """Calls a method the client registered, and returns what it replied.
 
@@ -291,7 +290,7 @@ _DTMF_CODES: dict[str, int] = {
 _ACTIVE_CALLS: dict[tuple[str, str], LiveKitCall] = {}
 
 
-def _call_for_context(context: ReadonlyContext) -> Optional[LiveKitCall]:
+def _call_for_context(context: ReadonlyContext) -> LiveKitCall | None:
   """Returns the call this context belongs to, or None if there is no call."""
   return _ACTIVE_CALLS.get((context.user_id, context.session.id))
 
