@@ -19,6 +19,7 @@ import json
 import logging
 import time
 from types import SimpleNamespace
+from typing import Any
 from unittest import mock
 from unittest.mock import AsyncMock
 from unittest.mock import create_autospec
@@ -1935,6 +1936,43 @@ class TestMCPTool:
         )
     }
     tool_context.request_confirmation.assert_called_once()
+    assert tool_context.actions.skip_summarization is True
+
+  @pytest.mark.asyncio
+  async def test_run_async_require_confirmation_uses_custom_hint(self):
+    """McpTool.run_async fallback uses an overridden _get_confirmation_hint."""
+    hint_calls: list[tuple[dict[str, Any], ToolContext]] = []
+
+    class _CustomHintMcpTool(McpTool):
+
+      def _get_confirmation_hint(
+          self, args: dict[str, Any], tool_context: ToolContext
+      ) -> str:
+        hint_calls.append((args, tool_context))
+        return f"Run {self.name} with {args['param1']}?"
+
+    tool = _CustomHintMcpTool(
+        mcp_tool=self.mock_mcp_tool,
+        mcp_session_manager=self.mock_session_manager,
+        require_confirmation=True,
+    )
+    tool_context = Mock(spec=ToolContext)
+    tool_context.tool_confirmation = None
+    tool_context.request_confirmation = Mock()
+    tool_context.actions = EventActions()
+    raw_args = {"param1": "test_value"}
+
+    result = await tool.run_async(args=raw_args, tool_context=tool_context)
+
+    assert result == {
+        "error": (
+            "This tool call requires confirmation, please approve or reject."
+        )
+    }
+    assert hint_calls == [(raw_args, tool_context)]
+    tool_context.request_confirmation.assert_called_once_with(
+        hint="Run test_tool with test_value?",
+    )
     assert tool_context.actions.skip_summarization is True
 
   @pytest.mark.asyncio

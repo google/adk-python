@@ -680,11 +680,7 @@ class McpTool(BaseAuthenticatedTool):
       if require_confirmation:
         if not tool_context.tool_confirmation:
           tool_context.request_confirmation(
-              hint=(
-                  f"Please approve or reject the tool call {self.name}() by"
-                  " responding with a FunctionResponse with an expected"
-                  " ToolConfirmation payload."
-              ),
+              hint=self._get_confirmation_hint(args, tool_context),
           )
           # The pause is not a tool result for the model to summarize; without
           # this the flow re-invokes the model, which calls the tool again.
