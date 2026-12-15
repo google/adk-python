@@ -307,7 +307,11 @@ async def _execute_prepared_function_calls(
   merged_event = _merge_and_trace_function_response_events(
       invocation_context, function_response_events
   )
-  if invocation_context.live_request_queue is None:
+  abort_state = getattr(invocation_context, '_abort_state', None)
+  if (
+      abort_state is not None
+      and getattr(invocation_context, 'live_request_queue', None) is None
+  ):
     plain_events = [
         event for event in function_response_events if _is_plain_result(event)
     ]
@@ -317,21 +321,19 @@ async def _execute_prepared_function_calls(
           if len(plain_events) == len(function_response_events)
           else _merge_plain_responses(invocation_context, plain_events)
       )
-      abort_state = getattr(invocation_context, '_abort_state', None)
-      if abort_state is not None:
-        if is_aborting(invocation_context):
-          abort_state.record_kept_event(plain_event)
-        elif plain_event is not merged_event:
-          abort_state.register_pending_plain_response(
-              merged_event.id, plain_event
-          )
+      if is_aborting(invocation_context):
+        abort_state.record_kept_event(plain_event)
+      elif plain_event is not merged_event:
+        abort_state.register_pending_plain_response(
+            merged_event.id, plain_event
+        )
   return merged_event
 
 
 def is_aborting(invocation_context: InvocationContext) -> bool:
   """True when the invocation is aborted or its root task is cancelling."""
   # is True rather than truthiness: mocked contexts return a truthy Mock.
-  if invocation_context.is_aborted is True:  # pylint: disable=g-bool-id-comparison
+  if getattr(invocation_context, 'is_aborted', False) is True:  # pylint: disable=g-bool-id-comparison
     return True
   abort_state = getattr(invocation_context, '_abort_state', None)
   return getattr(abort_state, 'is_aborting', False) is True
@@ -354,7 +356,7 @@ def pop_plain_response_event(
     function_response_event: Event,
 ) -> Event | None:
   """Returns the plain-only response subset for `function_response_event`."""
-  if invocation_context.live_request_queue is not None:
+  if getattr(invocation_context, 'live_request_queue', None) is not None:
     return None
   abort_state = getattr(invocation_context, '_abort_state', None)
   if abort_state is not None:
@@ -390,7 +392,7 @@ def _keep_completed_responses(
   be and returned for the flow postprocessor to yield or for abort sealing to
   record. Live mode is skipped.
   """
-  if invocation_context.live_request_queue is not None:
+  if getattr(invocation_context, 'live_request_queue', None) is not None:
     return None
   finished = [
       t.result()

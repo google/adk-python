@@ -21,7 +21,9 @@ import contextvars
 from unittest import mock
 
 from google.adk.agents.invocation_context import _AbortState
+from google.adk.agents.invocation_context import InvocationContext
 from google.adk.agents.llm.task._finish_task_tool import FINISH_TASK_TOOL_NAME
+from google.adk.agents.llm_agent import LlmAgent
 from google.adk.events.event import Event
 from google.adk.events.event_actions import EventActions
 from google.adk.flows.llm_flows.core import _function_call_postprocessor
@@ -30,6 +32,7 @@ from google.adk.flows.llm_flows.core._resume import ResumeAction
 from google.adk.flows.llm_flows.tools import _batch_executor as _batch_tool_executor
 from google.adk.flows.llm_flows.tools._caller import _PreparedFunctionCall
 from google.adk.tools.base_tool import BaseTool
+from google.adk.tools.function_tool import FunctionTool
 from google.adk.tools.tool_confirmation import ToolConfirmation
 from google.adk.tools.tool_context import ToolContext
 from google.adk.workflow._errors import NodeInterruptedError
@@ -702,3 +705,70 @@ async def test_handle_function_calls_live_compat_wrapper() -> None:
         function_call_event=mock_event,
         tools_dict=mock_tools,
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('with_abort_state', [False, True])
+async def test_spec_mock_invocation_context_without_live_request_queue(
+    with_abort_state: bool,
+) -> None:
+  """Mock(spec=InvocationContext) without Pydantic fields works in batch executor."""
+  mock_ic = mock.MagicMock(spec=InvocationContext)
+  mock_ic.agent = LlmAgent(name='agent')
+  mock_ic.invocation_id = 'inv-1'
+  mock_ic.branch = None
+  mock_ic.session = mock.MagicMock()
+  mock_ic.session.state = {}
+  mock_ic.plugin_manager = mock.AsyncMock()
+  mock_ic.plugin_manager.run_before_tool_callback.return_value = None
+  mock_ic.plugin_manager.run_after_tool_callback.return_value = None
+  mock_ic.run_config = None
+  if with_abort_state:
+    mock_ic._abort_state = _AbortState()
+
+  def ping() -> dict[str, str]:
+    return {'status': 'ok'}
+
+  tool = FunctionTool(ping)
+  call = types.FunctionCall(name='ping', id='call-1', args={})
+
+  response_event = await _batch_tool_executor.handle_function_call_list_async(
+      mock_ic, [call], {'ping': tool}
+  )
+
+  assert response_event is not None
+  responses = response_event.get_function_responses()
+  assert [r.name for r in responses] == ['ping']
+  assert (
+      _batch_tool_executor.pop_plain_response_event(mock_ic, response_event)
+      is response_event
+  )
+
+  async def _returns_event() -> Event:
+    return response_event
+
+  task = asyncio.create_task(_returns_event())
+  await task
+  kept = _batch_tool_executor._keep_completed_responses(mock_ic, [task])
+  assert kept is response_event
+
+
+@pytest.mark.asyncio
+async def test_plain_mock_invocation_context_treats_live_queue_as_present() -> (
+    None
+):
+  """Unspec'd MagicMock() treats auto-created live_request_queue as non-None."""
+  mock_ic = mock.MagicMock()
+  plain_event = _response_event('ping')
+
+  assert (
+      _batch_tool_executor.pop_plain_response_event(mock_ic, plain_event)
+      is None
+  )
+
+  async def _returns_event() -> Event:
+    return plain_event
+
+  task = asyncio.create_task(_returns_event())
+  await task
+  assert _batch_tool_executor._keep_completed_responses(mock_ic, [task]) is None
