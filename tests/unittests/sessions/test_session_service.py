@@ -17,16 +17,19 @@ from contextlib import asynccontextmanager
 from datetime import datetime
 from datetime import timezone
 import enum
+import gc
 import importlib
 import inspect
 import os
 from pathlib import Path
+import pickle
 import sqlite3
 import threading
 import time
 from typing import Any
 from unittest import mock
 import warnings
+import weakref
 
 from google.adk.errors import StaleSessionError
 from google.adk.errors.already_exists_error import AlreadyExistsError
@@ -35,7 +38,10 @@ from google.adk.events.event import Event
 from google.adk.events.event_actions import EventActions
 from google.adk.features import FeatureName
 from google.adk.features import override_feature_enabled
+from google.adk.features._feature_registry import temporary_feature_override
 from google.adk.sessions import database_session_service
+from google.adk.sessions import in_memory_session_service
+from google.adk.sessions._session_util import StoredEventIds
 from google.adk.sessions.base_session_service import BaseSessionService
 from google.adk.sessions.base_session_service import GetSessionConfig
 from google.adk.sessions.database_session_service import DatabaseSessionService
@@ -5038,6 +5044,670 @@ async def test_append_different_events_not_deduplicated(session_service):
   assert [e.author for e in retrieved.events] == ['user', 'agent']
 
 
+@pytest.fixture(params=[False, True], ids=['scan', 'event_id_index'])
+def event_id_index(request: pytest.FixtureRequest):
+  """Runs a test with IN_MEMORY_SESSION_SERVICE_EVENT_ID_INDEX off and on."""
+  with temporary_feature_override(
+      FeatureName.IN_MEMORY_SESSION_SERVICE_EVENT_ID_INDEX, request.param
+  ):
+    yield request.param
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ('event_id_index', 'expected_scans'),
+    [(False, 20), (True, 1)],
+    indirect=['event_id_index'],
+    ids=['scan', 'event_id_index'],
+)
+async def test_append_event_rescans_stored_events_only_without_event_id_index(
+    event_id_index, expected_scans
+):
+  """Appending distinct events reads the stored events once under the feature.
+
+  Replaying a long history appends one event at a time, so a scan of every
+  stored event per append makes the replay quadratic in its length. Without
+  the feature every append scans, as it did before the feature existed.
+  """
+  del event_id_index
+
+  class _CountingList(list):
+
+    def __init__(self):
+      super().__init__()
+      self.iterations = 0
+
+    def __iter__(self):
+      self.iterations += 1
+      return super().__iter__()
+
+  service = InMemorySessionService()
+  session = await service.create_session(
+      app_name='test_app', user_id='u', session_id='s'
+  )
+  stored = _CountingList()
+  service.sessions['test_app']['u']['s'].events = stored
+
+  for i in range(20):
+    await service.append_event(
+        session=session, event=Event(invocation_id=f'inv_{i}', author='agent')
+    )
+
+  assert len(stored) == 20
+  assert stored.iterations == expected_scans
+
+
+@pytest.mark.asyncio
+async def test_append_event_dedupes_an_older_event_after_many_appends(
+    event_id_index,
+):
+  """A re-delivered event is found however many events were stored after it."""
+  del event_id_index
+  service = InMemorySessionService()
+  session = await service.create_session(
+      app_name='test_app', user_id='u', session_id='s'
+  )
+  events = [Event(invocation_id=f'inv_{i}', author='agent') for i in range(50)]
+  for event in events:
+    await service.append_event(session=session, event=event)
+
+  await service.append_event(
+      session=session, event=events[3].model_copy(deep=True)
+  )
+
+  stored = service.sessions['test_app']['u']['s'].events
+  assert [e.id for e in stored] == [e.id for e in events]
+
+
+@pytest.mark.asyncio
+async def test_append_event_keeps_distinct_events_that_share_an_id(
+    event_id_index,
+):
+  """An event that shares a stored event's id but differs from it is stored."""
+  del event_id_index
+  service = InMemorySessionService()
+  session = await service.create_session(
+      app_name='test_app', user_id='u', session_id='s'
+  )
+  first = Event(id='shared-event-id', invocation_id='inv_a', author='user')
+  second = Event(id='shared-event-id', invocation_id='inv_b', author='agent')
+
+  await service.append_event(session=session, event=first)
+  await service.append_event(session=session, event=second)
+  await service.append_event(
+      session=session, event=second.model_copy(deep=True)
+  )
+
+  stored = service.sessions['test_app']['u']['s'].events
+  assert [e.author for e in stored] == ['user', 'agent']
+
+
+@pytest.mark.asyncio
+async def test_get_session_copies_only_selected_events_after_appends(
+    event_id_index,
+):
+  """A filtered read copies no event it does not return, feature on or off."""
+  del event_id_index
+  service = InMemorySessionService()
+  session = await service.create_session(
+      app_name='test_app', user_id='u', session_id='s'
+  )
+  await service.append_event(
+      session, Event(author='user', custom_metadata={'v': _CountsDeepCopies()})
+  )
+  await service.append_event(session, Event(author='user', invocation_id='i2'))
+  stored_old_value = (
+      service.sessions['test_app']['u']['s'].events[0].custom_metadata['v']
+  )
+
+  fetched = await service.get_session(
+      app_name='test_app',
+      user_id='u',
+      session_id='s',
+      config=GetSessionConfig(num_recent_events=1),
+  )
+
+  assert [e.invocation_id for e in fetched.events] == ['i2']
+  assert stored_old_value.copies == 0
+
+
+@pytest.mark.asyncio
+async def test_append_event_dedupe_follows_stored_events_changed_elsewhere(
+    event_id_index,
+):
+  """The duplicate check reflects stored events added or removed directly."""
+  del event_id_index
+  service = InMemorySessionService()
+  session = await service.create_session(
+      app_name='test_app', user_id='u', session_id='s'
+  )
+  first = Event(invocation_id='inv_1', author='agent')
+  second = Event(invocation_id='inv_2', author='agent')
+  await service.append_event(session=session, event=first)
+  storage = service.sessions['test_app']['u']['s']
+
+  # Added directly: a re-delivery is still a duplicate.
+  storage.events.append(second)
+  await service.append_event(session=session, event=second)
+  assert [e.id for e in storage.events] == [first.id, second.id]
+
+  # Removed directly: appending it again is not a duplicate.
+  storage.events.remove(first)
+  await service.append_event(session=session, event=first)
+  assert [e.id for e in storage.events] == [second.id, first.id]
+
+  # Replaced by a list with an event not seen before: its re-delivery is a
+  # duplicate, and so is that of an event carried over.
+  third = Event(invocation_id='inv_3', author='agent')
+  storage.events = [*storage.events, third]
+  await service.append_event(session=session, event=third)
+  await service.append_event(session=session, event=second)
+  assert [e.id for e in storage.events] == [second.id, first.id, third.id]
+
+
+@pytest.mark.asyncio
+async def test_append_event_dedupe_follows_an_equal_length_replacement(
+    event_id_index,
+):
+  """A stored list replaced by another of the same length is read again."""
+  del event_id_index
+  service = InMemorySessionService()
+  session = await service.create_session(
+      app_name='test_app', user_id='u', session_id='s'
+  )
+  old = [Event(invocation_id=f'old_{i}', author='agent') for i in range(3)]
+  new = [Event(invocation_id=f'new_{i}', author='agent') for i in range(3)]
+  for event in old:
+    await service.append_event(session=session, event=event)
+  storage = service.sessions['test_app']['u']['s']
+
+  storage.events = list(new)
+  await service.append_event(session=session, event=new[1])
+
+  assert [e.id for e in storage.events] == [e.id for e in new]
+
+
+@pytest.mark.asyncio
+async def test_append_event_dedupe_follows_a_last_event_changed_elsewhere(
+    event_id_index,
+):
+  """A last stored event changed directly is noticed.
+
+  The stored list and its length are as they were when the ids were read.
+  """
+  del event_id_index
+  service = InMemorySessionService()
+  session = await service.create_session(
+      app_name='test_app', user_id='u', session_id='s'
+  )
+  first, second, third, fourth = (
+      Event(invocation_id=f'inv_{i}', author='agent') for i in range(4)
+  )
+  await service.append_event(session=session, event=first)
+  await service.append_event(session=session, event=second)
+  storage = service.sessions['test_app']['u']['s']
+
+  # Replaced in place: a re-delivery of the new last event is a duplicate.
+  storage.events[-1] = third
+  await service.append_event(session=session, event=third)
+  assert [e.id for e in storage.events] == [first.id, third.id]
+
+  # Removed and another added: its re-delivery is a duplicate too.
+  storage.events.pop()
+  storage.events.append(fourth)
+  await service.append_event(session=session, event=fourth)
+  assert [e.id for e in storage.events] == [first.id, fourth.id]
+
+
+@pytest.mark.asyncio
+async def test_append_event_reads_ids_of_a_list_changed_elsewhere_once():
+  """Ids read from a list that already holds events serve later calls too."""
+
+  class _CountingList(list):
+
+    def __init__(self, events):
+      super().__init__(events)
+      self.iterations = 0
+
+    def __iter__(self):
+      self.iterations += 1
+      return super().__iter__()
+
+  service = InMemorySessionService()
+  session = await service.create_session(
+      app_name='test_app', user_id='u', session_id='s'
+  )
+  first = Event(invocation_id='inv_1', author='agent')
+  second = Event(invocation_id='inv_2', author='agent')
+  stored = _CountingList([first, second])
+  service.sessions['test_app']['u']['s'].events = stored
+
+  with temporary_feature_override(
+      FeatureName.IN_MEMORY_SESSION_SERVICE_EVENT_ID_INDEX, True
+  ):
+    await service.append_event(session=session, event=first)
+    await service.append_event(session=session, event=second)
+
+  # One read of the ids, then one equality check for each re-delivery.
+  assert stored.iterations == 3
+  assert [e.id for e in stored] == [first.id, second.id]
+
+
+def test_stored_event_ids_of_a_session_without_events_are_read_once():
+  """The ids of a stored session that has no events are not read twice."""
+  session = Session(id='s', app_name='test_app', user_id='u')
+
+  ids_read = in_memory_session_service._stored_event_ids(session)
+
+  assert in_memory_session_service._stored_event_ids(session) is ids_read
+  assert ids_read.last is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ('event_id_index', 'expected_invocation_ids'),
+    [(False, ['inv_2', 'inv_3']), (True, ['inv_2', 'inv_3', 'inv_2'])],
+    indirect=['event_id_index'],
+    ids=['scan', 'event_id_index'],
+)
+async def test_append_event_misses_an_in_place_swap_under_event_id_index(
+    event_id_index, expected_invocation_ids
+):
+  """Pins one of two cases the feature changes: an in-place swap is missed.
+
+  A stored event before the last one, replaced in place by one with another id,
+  leaves the list, its length and its last event as they were, so under the
+  feature an equal re-delivery of the new event is stored a second time. Without
+  the feature it is a duplicate. One event removed and another inserted before
+  the last one is the same case.
+  """
+  del event_id_index
+  service = InMemorySessionService()
+  session = await service.create_session(
+      app_name='test_app', user_id='u', session_id='s'
+  )
+  first = Event(invocation_id='inv_1', author='agent')
+  second = Event(invocation_id='inv_2', author='agent')
+  third = Event(invocation_id='inv_3', author='agent')
+  await service.append_event(session=session, event=first)
+  await service.append_event(session=session, event=third)
+  storage = service.sessions['test_app']['u']['s']
+
+  storage.events[0] = second
+  await service.append_event(session=session, event=second)
+
+  assert [e.invocation_id for e in storage.events] == expected_invocation_ids
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ('light_copy', 'event_id_index', 'expected_ids'),
+    [
+        (False, False, ['old-id', 'new-id']),
+        (False, True, ['old-id', 'new-id']),
+        (True, False, ['new-id']),
+        (True, True, ['new-id', 'new-id']),
+    ],
+    indirect=['event_id_index'],
+    ids=['deep_scan', 'deep_index', 'light_scan', 'light_index'],
+)
+async def test_append_event_misses_an_id_set_after_append_under_event_id_index(
+    light_copy, event_id_index, expected_ids
+):
+  """Pins the other case the feature changes: a stored event given a new id.
+
+  Under light copy the stored event is the object that was appended. When the
+  caller sets its id afterwards, the ids read earlier still hold the old one,
+  so under the feature an equal re-delivery with the new id is stored a second
+  time. Without the feature it is a duplicate. Without light copy the stored
+  event is a copy and keeps the old id, with the feature or without.
+  """
+  del event_id_index
+  with temporary_feature_override(
+      FeatureName.IN_MEMORY_SESSION_SERVICE_LIGHT_COPY, light_copy
+  ):
+    service = InMemorySessionService()
+    session = await service.create_session(
+        app_name='test_app', user_id='u', session_id='s'
+    )
+    event = Event(id='old-id', invocation_id='inv_1', author='agent')
+    await service.append_event(session=session, event=event)
+    storage = service.sessions['test_app']['u']['s']
+
+    event.id = 'new-id'
+    await service.append_event(
+        session=session, event=event.model_copy(deep=True)
+    )
+
+    assert [e.id for e in storage.events] == expected_ids
+
+
+@pytest.mark.asyncio
+async def test_append_event_dedupes_after_a_partial_event(event_id_index):
+  """A partial event stores nothing; later events dedupe as before it."""
+  del event_id_index
+  service = InMemorySessionService()
+  session = await service.create_session(
+      app_name='test_app', user_id='u', session_id='s'
+  )
+  first = Event(invocation_id='inv_1', author='agent')
+  second = Event(invocation_id='inv_2', author='agent')
+  await service.append_event(session=session, event=first)
+  await service.append_event(
+      session=session,
+      event=Event(invocation_id='inv_partial', author='agent', partial=True),
+  )
+  await service.append_event(session=session, event=second)
+
+  for event in (second, first):
+    await service.append_event(
+        session=session, event=event.model_copy(deep=True)
+    )
+
+  stored = service.sessions['test_app']['u']['s'].events
+  assert [e.id for e in stored] == [first.id, second.id]
+
+
+@pytest.mark.asyncio
+async def test_append_event_dedupes_through_the_stored_session(event_id_index):
+  """Appending through the stored session object itself dedupes too."""
+  del event_id_index
+  service = InMemorySessionService()
+  await service.create_session(app_name='test_app', user_id='u', session_id='s')
+  storage = service.sessions['test_app']['u']['s']
+  events = [Event(invocation_id=f'inv_{i}', author='agent') for i in range(5)]
+  for event in events:
+    await service.append_event(session=storage, event=event)
+
+  await service.append_event(
+      session=storage, event=events[1].model_copy(deep=True)
+  )
+
+  assert [e.id for e in storage.events] == [e.id for e in events]
+
+
+@pytest.mark.asyncio
+async def test_append_event_reads_ids_again_after_event_id_index_was_off():
+  """Events stored while the feature was off are known once it is on again."""
+  service = InMemorySessionService()
+  session = await service.create_session(
+      app_name='test_app', user_id='u', session_id='s'
+  )
+  storage = service.sessions['test_app']['u']['s']
+  first, second, third, fourth = (
+      Event(invocation_id=f'inv_{i}', author='agent') for i in range(4)
+  )
+  feature = FeatureName.IN_MEMORY_SESSION_SERVICE_EVENT_ID_INDEX
+  with temporary_feature_override(feature, True):
+    for event in (first, second, third):
+      await service.append_event(session=session, event=event)
+
+  with temporary_feature_override(feature, False):
+    await service.append_event(session=session, event=fourth)
+    # Same list, length and last event as when the ids were read, with another
+    # event in it.
+    storage.events.remove(fourth)
+    storage.events[0] = fourth
+
+  with temporary_feature_override(feature, True):
+    await service.append_event(
+        session=session, event=fourth.model_copy(deep=True)
+    )
+
+  assert [e.id for e in storage.events] == [fourth.id, second.id, third.id]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('light_copy', [False, True])
+@pytest.mark.parametrize('private_attributes_dropped', [False, True])
+async def test_append_event_accepts_a_stored_session_without_an_id_cache(
+    light_copy, private_attributes_dropped, event_id_index
+):
+  """A stored session that holds no id cache is read, appended to and deduped.
+
+  `Session` gives every instance a cache, an unpickled instance too. This is a
+  session whose private attributes other code removed or replaced.
+  """
+  del event_id_index
+  with temporary_feature_override(
+      FeatureName.IN_MEMORY_SESSION_SERVICE_LIGHT_COPY, light_copy
+  ):
+    service = InMemorySessionService()
+    session = await service.create_session(
+        app_name='test_app', user_id='u', session_id='s'
+    )
+    first = Event(invocation_id='inv_1', author='agent')
+    await service.append_event(session=session, event=first)
+    storage = service.sessions['test_app']['u']['s']
+    if private_attributes_dropped:
+      object.__setattr__(storage, '__pydantic_private__', None)
+    else:
+      del storage.__pydantic_private__['_stored_event_ids']
+
+    fetched = await service.get_session(
+        app_name='test_app', user_id='u', session_id='s'
+    )
+    listed = await service.list_sessions(app_name='test_app', user_id='u')
+    second = Event(invocation_id='inv_2', author='agent')
+    await service.append_event(session=fetched, event=second)
+    await service.append_event(
+        session=fetched, event=first.model_copy(deep=True)
+    )
+    await service.append_event(
+        session=fetched, event=second.model_copy(deep=True)
+    )
+
+    assert len(listed.sessions) == 1
+    assert [e.id for e in fetched.events] == [first.id, second.id]
+    assert [e.id for e in storage.events] == [first.id, second.id]
+
+
+@pytest.mark.asyncio
+async def test_stored_session_pickles_without_its_event_id_cache(
+    event_id_index,
+):
+  """A stored session's pickle leaves the id cache out, and loads with one.
+
+  The pickle names nothing that code without the cache lacks, the session it
+  gives equals the one pickled, and pickling leaves the stored session's own
+  cache as it was.
+  """
+  service = InMemorySessionService()
+  session = await service.create_session(
+      app_name='test_app', user_id='u', session_id='s', state={'k': 1}
+  )
+  event = Event(invocation_id='inv_1', author='agent')
+  await service.append_event(session=session, event=event)
+  storage = service.sessions['test_app']['u']['s']
+  cache_before = storage._stored_event_ids
+
+  pickled = pickle.dumps(storage)
+  restored = pickle.loads(pickled)
+
+  assert b'StoredEventIds' not in pickled
+  assert b'_stored_event_ids' not in pickled
+  assert restored == storage
+  assert [e.id for e in restored.events] == [event.id]
+  assert restored._stored_event_ids.events is None
+  assert restored._stored_event_ids.ids == set()
+  assert storage._stored_event_ids is cache_before
+  assert (cache_before.events is storage.events) == event_id_index
+
+
+def test_session_unpickled_from_a_state_without_an_id_cache_gets_one():
+  """A pickle state made before the id cache existed loads like any other."""
+  session = Session(id='s', app_name='test_app', user_id='u', state={'k': 1})
+  state = {
+      '__dict__': dict(session.__dict__),
+      '__pydantic_extra__': None,
+      '__pydantic_fields_set__': set(session.__pydantic_fields_set__),
+      '__pydantic_private__': {
+          k: v
+          for k, v in session.__pydantic_private__.items()
+          if k != '_stored_event_ids'
+      },
+  }
+  private_before = dict(state['__pydantic_private__'])
+
+  restored = Session.__new__(Session)
+  restored.__setstate__(state)
+
+  assert restored == session
+  assert isinstance(restored._stored_event_ids, StoredEventIds)
+  assert restored._storage_update_marker is None
+  assert state['__pydantic_private__'] == private_before
+
+
+def test_session_pickle_keeps_dropped_private_attributes_dropped():
+  """A session without private attributes pickles and loads as one without."""
+  session = Session(id='s', app_name='test_app', user_id='u')
+  object.__setattr__(session, '__pydantic_private__', None)
+
+  restored = pickle.loads(pickle.dumps(session))
+
+  assert restored.__pydantic_private__ is None
+  assert restored.model_dump() == session.model_dump()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('light_copy', [False, True])
+async def test_append_event_dedupes_on_an_unpickled_stored_session(
+    light_copy, event_id_index
+):
+  """An unpickled session put into `sessions` is appended to and deduped."""
+  del event_id_index
+  with temporary_feature_override(
+      FeatureName.IN_MEMORY_SESSION_SERVICE_LIGHT_COPY, light_copy
+  ):
+    service = InMemorySessionService()
+    session = await service.create_session(
+        app_name='test_app', user_id='u', session_id='s'
+    )
+    first = Event(invocation_id='inv_1', author='agent')
+    await service.append_event(session=session, event=first)
+    service.sessions['test_app']['u']['s'] = pickle.loads(
+        pickle.dumps(service.sessions['test_app']['u']['s'])
+    )
+    storage = service.sessions['test_app']['u']['s']
+
+    fetched = await service.get_session(
+        app_name='test_app', user_id='u', session_id='s'
+    )
+    second = Event(invocation_id='inv_2', author='agent')
+    await service.append_event(session=fetched, event=second)
+    await service.append_event(
+        session=fetched, event=first.model_copy(deep=True)
+    )
+    await service.append_event(
+        session=fetched, event=second.model_copy(deep=True)
+    )
+
+    assert [e.id for e in storage.events] == [first.id, second.id]
+
+
+@pytest.mark.asyncio
+async def test_append_event_dedupe_does_not_survive_session_deletion(
+    event_id_index,
+):
+  """A re-created session does not treat the old session's events as stored."""
+  del event_id_index
+  service = InMemorySessionService()
+  session = await service.create_session(
+      app_name='test_app', user_id='u', session_id='s'
+  )
+  event = Event(invocation_id='inv_1', author='agent')
+  await service.append_event(session=session, event=event)
+  await service.delete_session(app_name='test_app', user_id='u', session_id='s')
+
+  session = await service.create_session(
+      app_name='test_app', user_id='u', session_id='s'
+  )
+  await service.append_event(session=session, event=event)
+
+  stored = service.sessions['test_app']['u']['s'].events
+  assert [e.id for e in stored] == [event.id]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('light_copy', [False, True])
+async def test_append_event_keeps_no_events_of_a_session_dropped_elsewhere(
+    light_copy, event_id_index
+):
+  """A session removed from `sessions` directly leaves its events unheld.
+
+  A subclass may evict by popping from `sessions` rather than through
+  `delete_session`. Neither the service nor a session it returned earlier may
+  keep the evicted session's event list alive.
+  """
+  del event_id_index
+
+  class _WeakRefList(list):
+    pass
+
+  with temporary_feature_override(
+      FeatureName.IN_MEMORY_SESSION_SERVICE_LIGHT_COPY, light_copy
+  ):
+    service = InMemorySessionService()
+    session = await service.create_session(
+        app_name='test_app', user_id='u', session_id='s'
+    )
+    stored = _WeakRefList()
+    service.sessions['test_app']['u']['s'].events = stored
+    for i in range(3):
+      await service.append_event(
+          session=session,
+          event=Event(invocation_id=f'inv_{i}', author='agent'),
+      )
+    fetched = await service.get_session(
+        app_name='test_app', user_id='u', session_id='s'
+    )
+    listed = await service.list_sessions(app_name='test_app', user_id='u')
+    assert len(stored) == 3
+    stored_ref = weakref.ref(stored)
+    del stored
+
+    service.sessions['test_app']['u'].pop('s')
+    gc.collect()
+
+    assert stored_ref() is None
+    assert len(fetched.events) == 3
+    assert len(listed.sessions) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('light_copy', [False, True])
+async def test_append_event_does_not_change_session_equality(
+    light_copy, event_id_index
+):
+  """Sessions with equal fields are equal whichever of them stored events."""
+  del event_id_index
+  with temporary_feature_override(
+      FeatureName.IN_MEMORY_SESSION_SERVICE_LIGHT_COPY, light_copy
+  ):
+    service = InMemorySessionService()
+    session = await service.create_session(
+        app_name='test_app', user_id='u', session_id='s'
+    )
+    event = Event(invocation_id='inv_1', author='agent')
+    await service.append_event(session=session, event=event)
+    stored = service.sessions['test_app']['u']['s']
+    fetched = await service.get_session(
+        app_name='test_app', user_id='u', session_id='s'
+    )
+
+    built = Session(
+        id='s',
+        app_name='test_app',
+        user_id='u',
+        events=[event],
+        last_update_time=stored.last_update_time,
+    )
+
+    assert stored == built
+    assert fetched == built
+    assert fetched == stored
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     'service_type',
@@ -5083,7 +5753,11 @@ async def test_append_event_applies_and_trims_temp_state_once(
 
 @pytest.mark.parametrize(
     'backend',
-    [b for b in _conformance.BACKENDS if b.name != 'in_memory_light_copy'],
+    [
+        b
+        for b in _conformance.BACKENDS
+        if not b.name.startswith('in_memory_light_copy')
+    ],
     ids=lambda b: b.name,
 )
 async def test_mutating_appended_event_does_not_change_stored_session(
@@ -5151,7 +5825,11 @@ async def test_mutating_appended_event_does_not_change_stored_session(
 
 @pytest.mark.parametrize(
     'backend',
-    [b for b in _conformance.BACKENDS if b.name != 'in_memory_light_copy'],
+    [
+        b
+        for b in _conformance.BACKENDS
+        if not b.name.startswith('in_memory_light_copy')
+    ],
     ids=lambda b: b.name,
 )
 async def test_mutating_caller_session_after_append_leaves_storage_intact(
