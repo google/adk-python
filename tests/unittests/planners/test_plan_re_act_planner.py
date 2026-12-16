@@ -193,3 +193,24 @@ def test_preserves_parallel_function_calls_after_leading_text():
   )
 
   assert _function_call_names(result) == ["get_weather", "get_time"]
+
+
+def test_drops_empty_named_function_calls_in_parallel_group():
+  """Empty-named calls are dropped wherever they sit in the group.
+
+  The first function call is already filtered this way; a nameless call
+  later in the same parallel group must not slip through to execution,
+  and dropping it must not cut off the valid calls after it.
+  """
+  planner = PlanReActPlanner()
+  response_parts = [
+      types.Part.from_function_call(name="get_weather", args={"city": "SF"}),
+      types.Part.from_function_call(name="", args={}),
+      types.Part.from_function_call(name="get_time", args={"city": "SF"}),
+  ]
+
+  result = planner.process_planning_response(
+      callback_context=None, response_parts=response_parts
+  )
+
+  assert _function_call_names(result) == ["get_weather", "get_time"]
