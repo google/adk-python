@@ -70,6 +70,7 @@ This release expands classifier capabilities with multi-question routing and Ver
 * decode XML references in DOCX artifacts ([5d64b2a](https://github.com/google/adk-python/commit/5d64b2aded2260f7d219677b591c29b349c70614))
 * **deps:** allow OpenAI SDK 3.x ([95661be](https://github.com/google/adk-python/commit/95661be7fb556d34f2ced86f0dd93928b1c6dac9)), closes [#8099](https://github.com/google/adk-python/issues/8099)
 * drop malformed streamed function calls in interactions ([7f577eb](https://github.com/google/adk-python/commit/7f577eb737ca4093691d96338f9fafd3dcf86994))
+* enable built-in and function tool combination on Gemini 3+ ([84b0a44](https://github.com/google/adk-python/commit/84b0a441c596b8f733ad2ce253eaf9a6d6d083f7))
 * enable output_schema_and_tools for unmapped Vertex Gemini ([b41a974](https://github.com/google/adk-python/commit/b41a974d2ee0cda94bc8f34d3bd576d18cd61d1c))
 * **eval:** count streamed model generations once across chunks ([decea13](https://github.com/google/adk-python/commit/decea1351c9338d92620b5476b0c4c9aac98a0ee)), closes [#7351](https://github.com/google/adk-python/issues/7351)
 * **eval:** keep three-argument EvalSetResultsManager subclasses working ([0d3e185](https://github.com/google/adk-python/commit/0d3e185833c6937b3b2516b853b1f510e62b92ad))
