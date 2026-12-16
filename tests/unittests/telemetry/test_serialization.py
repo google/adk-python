@@ -629,6 +629,9 @@ def test_is_credential_arg_name_covers_debug_logging_sensitive_suffixes(
         'passwd',
         'db_passwd',
         'openai_api_key',
+        'apikey',
+        'my_apikey',
+        'x-apikey',
         'service_account_credentials',
     ],
 )

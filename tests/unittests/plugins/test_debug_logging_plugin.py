@@ -856,6 +856,9 @@ class TestDebugLoggingPluginRedaction:
 
     result = plugin._safe_serialize({
         "apiKey": _SENTINEL_CLIENT_SECRET,
+        "apikey": _SENTINEL_CLIENT_SECRET,
+        "x-apikey": _SENTINEL_CLIENT_SECRET,
+        "my_apikey": _SENTINEL_CLIENT_SECRET,
         "secret_key": _SENTINEL_CLIENT_SECRET,
         "bearer_token": _SENTINEL_ACCESS_TOKEN,
         "credentials": _SENTINEL_CLIENT_SECRET,
