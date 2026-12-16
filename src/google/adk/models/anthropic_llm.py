@@ -197,6 +197,7 @@ class _ToolUseAccumulator:
   name: str
   args_json: str
   tracker: streaming_utils._JsonPathTracker | None = None
+  stopped: bool = False
 
 
 @dataclasses.dataclass
@@ -1769,6 +1770,7 @@ class AnthropicLlm(BaseLlm):
     cached_input_tokens: int | None = None
     cache_creation_tokens: int | None = None
     stop_reason: anthropic_types.StopReason | None = None
+    message_stopped = False
     model_version: str | None = None
 
     async for event in raw_stream:
@@ -1927,6 +1929,13 @@ class AnthropicLlm(BaseLlm):
         if event.delta and event.delta.stop_reason:
           stop_reason = event.delta.stop_reason
 
+      elif event.type == "content_block_stop":
+        if event.index in tool_use_blocks:
+          tool_use_blocks[event.index].stopped = True
+
+      elif event.type == "message_stop":
+        message_stopped = True
+
     input_tokens = _prompt_token_count(
         uncached=uncached_input_tokens,
         cached=cached_input_tokens,
@@ -1960,6 +1969,20 @@ class AnthropicLlm(BaseLlm):
         and all_indices[-1] in tool_use_blocks
     ):
       yield _truncated_tool_use_response(
+          usage_metadata=usage_metadata,
+          cache_creation_token_count=cache_creation_tokens,
+          model_version=model_version,
+      )
+      return
+    if tool_use_blocks and (
+        not message_stopped
+        or any(not acc.stopped for acc in tool_use_blocks.values())
+    ):
+      yield LlmResponse(
+          error_code="INCOMPLETE_STREAM",
+          error_message=(
+              "The SSE stream ended prematurely before the tool call completed."
+          ),
           usage_metadata=usage_metadata,
           cache_creation_token_count=cache_creation_tokens,
           model_version=model_version,
