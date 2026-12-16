@@ -1044,6 +1044,19 @@ _WINDOWS_INVALID_SAVE_CASES = [
     pytest.param(
         {"filename": "user:notes/a*b.txt"}, "filename", id="user-scoped-nested"
     ),
+    # Win32 drops trailing dots and spaces, so these would silently share a
+    # directory with `alice`, `notes` and `dir`.
+    pytest.param({"user_id": "alice."}, "user_id", id="trailing-dot-user-id"),
+    pytest.param(
+        {"filename": "notes."}, "filename", id="trailing-dot-filename"
+    ),
+    pytest.param(
+        {"filename": "dir /a.txt"}, "filename", id="trailing-space-component"
+    ),
+    # Reserved device names, in any casing.
+    pytest.param({"user_id": "NUL"}, "user_id", id="device-user-id"),
+    pytest.param({"session_id": "com1"}, "session_id", id="device-session-id"),
+    pytest.param({"filename": "sub/Aux"}, "filename", id="device-component"),
 ]
 
 
@@ -1085,6 +1098,34 @@ async def test_file_save_allows_user_namespace_prefix_on_windows(
       user_id="user0",
       session_id="sess0",
       filename="user:notes/report.txt",
+      artifact=types.Part(text="hi"),
+  )
+
+  assert version == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "filename",
+    [
+        "report.txt ",  # The service trims the whole name before storing.
+        "con.txt",  # Only bare device names are reserved.
+        "notes/v1.2/report.txt",  # Inner dots are fine.
+        "a/./b.txt",  # `.` components are normalized away.
+    ],
+)
+async def test_file_save_allows_names_windows_stores_as_given(
+    tmp_path: Path, monkeypatch, filename
+):
+  """The Windows check rejects only names Windows would change or refuse."""
+  monkeypatch.setattr(file_artifact_service, "_IS_WINDOWS", True)
+  service = FileArtifactService(root_dir=tmp_path / "artifacts")
+
+  version = await service.save_artifact(
+      app_name="app0",
+      user_id="user0",
+      session_id="sess0",
+      filename=filename,
       artifact=types.Part(text="hi"),
   )
 
