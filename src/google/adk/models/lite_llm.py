@@ -55,6 +55,7 @@ from typing_extensions import override
 from typing_extensions import Required
 
 from . import _prompt_cache
+from ..utils import _schema_utils
 from ..utils import streaming_utils
 from ..utils._google_client_headers import merge_tracking_headers
 from ..utils._schema_utils import enforce_strict_openai_schema
@@ -64,6 +65,7 @@ from ..utils.model_name_utils import is_gemini_model
 from ._capabilities import LlmCapabilities
 from .base_llm import BaseLlm
 from .interactions_utils import extract_system_instruction
+from .llm_request import _is_transient_user_content
 from .llm_request import LlmRequest
 from .llm_response import LlmResponse
 
@@ -708,6 +710,15 @@ def _get_provider_from_model(model: str) -> str:
 # Providers that natively support response schemas (e.g. Azure OpenAI, OpenAI).
 _NATIVE_SCHEMA_PROVIDERS = frozenset({"azure", "openai"})
 
+# Providers that accept tool->user and user->user turns and benefit from caching.
+# Strict templates (e.g. Mistral, Perplexity, DeepSeek reasoner, Llama/Ollama)
+# reject those sequences with HTTP 400 and stay on system_instruction.
+_DYNAMIC_INSTRUCTION_ROUTING_PROVIDERS = frozenset(
+    {"anthropic", "azure", "openai"}
+)
+_ROUTING_BEDROCK_PROVIDERS = frozenset({"bedrock", "bedrock_converse"})
+_ROUTING_VERTEX_PROVIDERS = frozenset({"vertex_ai", "vertex_ai_beta"})
+
 # Providers that can route to Anthropic. bedrock and vertex_ai are multi-model
 # platforms, so _is_anthropic_route also checks the model name for them.
 _ANTHROPIC_PROVIDERS = frozenset({"anthropic", "bedrock", "vertex_ai"})
@@ -738,6 +749,39 @@ def _is_anthropic_route(provider: str, model: str) -> bool:
     )
     return _is_anthropic_model(prefixed_model)
   return True
+
+
+def _litellm_supports_dynamic_instruction_routing(
+    model: str, custom_llm_provider: str | None = None
+) -> bool:
+  custom = (
+      custom_llm_provider.strip().lower()
+      if isinstance(custom_llm_provider, str)
+      else ""
+  )
+  provider = (
+      custom
+      if custom and custom != _PROXY_PROVIDER
+      else _get_provider_from_model(model)
+  )
+  if provider in _DYNAMIC_INSTRUCTION_ROUTING_PROVIDERS:
+    return True
+  model_part = (model or "").strip().lower()
+  if model_part.startswith(f"{_PROXY_PROVIDER}/"):
+    model_part = model_part[len(_PROXY_PROVIDER) + 1 :]
+  if provider and model_part.startswith(f"{provider}/"):
+    model_part = model_part[len(provider) + 1 :]
+  if provider in _ROUTING_BEDROCK_PROVIDERS:
+    return "anthropic" in model_part or "claude" in model_part
+  if provider in _ROUTING_VERTEX_PROVIDERS:
+    return (
+        "anthropic" in model_part
+        or "claude" in model_part
+        or is_gemini_model(model_part)
+    )
+  if provider == "gemini":
+    return is_gemini_model(model_part)
+  return False
 
 
 def _infer_mime_type_from_uri(uri: str) -> str | None:
@@ -939,7 +983,7 @@ def _convert_reasoning_value_to_parts(reasoning_value: Any) -> list[types.Part]:
         if block_type == "redacted":
           continue
         if block_type == "thinking":
-          thinking_text = block.get("thinking", "")
+          thinking_text = block.get("thinking") or ""
           signature = block.get("signature")
           # Anthropic streams a signature in a final chunk with empty text.
           # Preserve signature-only blocks so the signature survives aggregation.
@@ -985,7 +1029,11 @@ def _aggregate_streaming_thought_parts(
     if part.thought_signature:
       aggregated.append(
           types.Part(
-              text="".join(current_texts),
+              text=(
+                  "".join(current_texts)
+                  if current_texts or part.text is not None
+                  else None
+              ),
               thought=True,
               thought_signature=part.thought_signature,
           )
@@ -1330,6 +1378,8 @@ def _append_fallback_user_content_if_missing(
   """
   for content in reversed(llm_request.contents):
     if content.role == "user":
+      if _is_transient_user_content(llm_request, content):
+        continue
       parts = content.parts or []
       if any(_part_has_payload(part) for part in parts):
         return
@@ -1445,8 +1495,44 @@ def _extract_cache_creation_tokens(usage: Any) -> int | None:
   return None
 
 
+_UNCACHEABLE_BLOCK_TYPES = frozenset({"thinking", "redacted_thinking"})
+
+
+def _is_cacheable_message(message: Message) -> bool:
+  role = message.get("role")
+  if role == "system":
+    return False
+  content = message.get("content")
+  if isinstance(content, str):
+    return bool(content) or role != "assistant"
+  if isinstance(content, list) and content:
+    last_block = content[-1]
+    return not (
+        isinstance(last_block, dict)
+        and last_block.get("type") in _UNCACHEABLE_BLOCK_TYPES
+    )
+  return False
+
+
+def _cache_message_index(
+    messages: Sequence[Message], first_transient: Message | None
+) -> int | None:
+  """Returns the last cacheable non-system message index before ``first_transient``."""
+  if first_transient is None:
+    return -1
+  last_cacheable: int | None = None
+  for idx, message in enumerate(messages):
+    if message is first_transient:
+      return last_cacheable
+    if _is_cacheable_message(message):
+      last_cacheable = idx
+  return -1
+
+
 def _cache_control_injection_points(
     cache_config: ContextCacheConfig,
+    *,
+    message_index: int | None = -1,
 ) -> list[dict[str, Any]]:
   """Describes the prefix LiteLLM should mark as cacheable.
 
@@ -1457,13 +1543,15 @@ def _cache_control_injection_points(
   before the request leaves.
 
   The system instruction is one point because it is the stable head of the
-  prompt. The final message is the other, which caches the conversation so far
-  and moves forward on its own as the conversation grows. Tool definitions get
-  no point of their own, because LiteLLM's only tool-level location is
-  specific to one provider.
+  prompt. The last stable conversation message (before any transient ADK
+  instruction) is the other, so ephemeral content stays outside the cached
+  prefix. Tool definitions get no point of their own, because LiteLLM's only
+  tool-level location is specific to one provider.
 
   Args:
     cache_config: Cache configuration for the request.
+    message_index: Index of the last stable non-system message to cache, or
+      ``None`` when no non-system message precedes the first transient one.
 
   Returns:
     Injection points to hand to LiteLLM.
@@ -1471,10 +1559,14 @@ def _cache_control_injection_points(
   control: dict[str, Any] = {"type": "ephemeral"}
   if _prompt_cache.use_one_hour_ttl(cache_config):
     control["ttl"] = "1h"
-  return [
+  points: list[dict[str, Any]] = [
       {"location": "message", "role": "system", "control": control},
-      {"location": "message", "index": -1, "control": control},
   ]
+  if message_index is not None:
+    points.append(
+        {"location": "message", "index": message_index, "control": control}
+    )
+  return points
 
 
 def _decode_thought_signature(value: Any) -> bytes | None:
@@ -1808,11 +1900,12 @@ async def _content_to_message_param(
     # Streaming splits one Anthropic thinking block across many deltas:
     # text-only chunks followed by a signature-only chunk at block_stop.
     # Aggregate them back into one thinking block for outbound.
+    aggregated_parts: list[types.Part] | None = None
     if model and _is_anthropic_model(model) and reasoning_parts:
       aggregated_parts = _aggregate_streaming_thought_parts(reasoning_parts)
       thinking_blocks: list[_ThinkingBlock] = []
       for part in aggregated_parts:
-        if part.text and part.thought_signature:
+        if part.text is not None and part.thought_signature:
           signature: str | bytes = part.thought_signature
           if isinstance(signature, bytes):
             signature = base64.b64encode(signature).decode("utf-8")
@@ -1838,9 +1931,11 @@ async def _content_to_message_param(
     # multi-turn conversations. On multi-model platforms (bedrock, vertex_ai)
     # this must only apply to actual Claude models, not Gemini/Llama/etc.
     if reasoning_parts and _is_anthropic_route(provider, model):
+      if aggregated_parts is None:
+        aggregated_parts = _aggregate_streaming_thought_parts(reasoning_parts)
       content_list: list[_AssistantContentObject] = []
-      for part in reasoning_parts:
-        if part.text:
+      for part in aggregated_parts:
+        if part.text is not None and (part.text or part.thought_signature):
           block = _ThinkingBlock(type="thinking", thinking=part.text)
           if part.thought_signature:
             block_sig: str | bytes = part.thought_signature
@@ -1857,7 +1952,14 @@ async def _content_to_message_param(
           tool_calls=tool_calls or None,
       )
 
-    reasoning_content = _merge_reasoning_texts(reasoning_parts)
+    # Groq rejects reasoning_content on assistant messages with a 400.
+    is_groq = provider == "groq" or (
+        custom_llm_provider is not None
+        and custom_llm_provider.strip().lower() == "groq"
+    )
+    reasoning_content = (
+        None if is_groq else _merge_reasoning_texts(reasoning_parts)
+    )
     return _assistant_message(
         content=final_content,
         tool_calls=tool_calls or None,
@@ -3283,90 +3385,17 @@ def _schema_to_dict(schema: types.Schema | dict[str, Any]) -> dict[str, Any]:
 # calling schemas (OpenAI enforces a 1024-character ceiling on description).
 _MAX_TOOL_DESCRIPTION_LENGTH = 1024
 
-_SCHEMA_TYPE_TO_LABEL = {
-    "object": "a JSON object",
-    "array": "a JSON array",
-    "string": "a string",
-    "number": "a number",
-    "integer": "an integer",
-    "boolean": "a boolean",
-    "null": "a null value",
-}
-
-
-def _append_response_schema_to_description(
-    description: str,
-    function_declaration: types.FunctionDeclaration,
-) -> str:
-  """Appends a rendering of the function's output schema to its description.
-
-  OpenAI-compatible chat completions tool definitions have no standard field
-  for declaring the schema of a tool's result, so the schema is rendered into
-  the tool description, which is forwarded to the model. The description is
-  returned unchanged when the function declaration has no output schema, when
-  the schema carries no structure beyond its type, or when appending the schema
-  would exceed the maximum description length (1024 characters).
-
-  Args:
-    description: The original tool description.
-    function_declaration: The function declaration to read the output schema
-      from. `response_json_schema` takes precedence over `response`.
-
-  Returns:
-    The description, with the rendered output schema appended when one exists
-    and fits within length limits.
-  """
-  response_schema: dict[str, Any] | None = None
-  if function_declaration.response_json_schema:
-    if isinstance(function_declaration.response_json_schema, types.Schema):
-      response_schema = _schema_to_dict(
-          function_declaration.response_json_schema
-      )
-    else:
-      response_schema = dict(function_declaration.response_json_schema)
-  elif function_declaration.response:
-    response_schema = _schema_to_dict(function_declaration.response)
-
-  if not response_schema or set(response_schema) <= {"type"}:
-    return description
-
-  schema_type = response_schema.get("type")
-  if isinstance(schema_type, str):
-    schema_type_lower = schema_type.lower()
-    if schema_type_lower in _SCHEMA_TYPE_TO_LABEL:
-      type_label = _SCHEMA_TYPE_TO_LABEL[schema_type_lower]
-    else:
-      article = (
-          "an" if schema_type_lower and schema_type_lower[0] in "aeiou" else "a"
-      )
-      type_label = f"{article} {schema_type}"
-  else:
-    type_label = "a value"
-
-  rendered_schema = json.dumps(
-      response_schema, sort_keys=True, separators=(",", ":")
-  )
-  suffix = f"Returns {type_label} conforming to this schema: {rendered_schema}"
-  candidate = f"{description}\n{suffix}" if description else suffix
-  if len(candidate) > _MAX_TOOL_DESCRIPTION_LENGTH:
-    logger.debug(
-        "Omitting output schema for tool %s: rendered description length %d"
-        " exceeds limit %d",
-        function_declaration.name,
-        len(candidate),
-        _MAX_TOOL_DESCRIPTION_LENGTH,
-    )
-    return description
-  return candidate
-
 
 def _function_declaration_to_tool_param(
     function_declaration: types.FunctionDeclaration,
+    *,
+    fenced: bool = False,
 ) -> dict[str, Any]:
   """Converts a types.FunctionDeclaration to an openapi spec dictionary.
 
   Args:
     function_declaration: The function declaration to convert.
+    fenced: Whether the tool's declaration is fenced as untrusted.
 
   Returns:
     The openapi spec dictionary representation of the function declaration.
@@ -3393,8 +3422,12 @@ def _function_declaration_to_tool_param(
       "type": "function",
       "function": {
           "name": function_declaration.name,
-          "description": _append_response_schema_to_description(
-              function_declaration.description or "", function_declaration
+          "description": _schema_utils.append_response_schema_to_description(
+              function_declaration.description or "",
+              function_declaration,
+              schema_to_dict=_schema_to_dict,
+              max_length=_MAX_TOOL_DESCRIPTION_LENGTH,
+              fenced=fenced,
           ),
           "parameters": parameters,
       },
@@ -3967,7 +4000,7 @@ def _drop_params_rejected_by_anthropic_thinking(params: dict[str, Any]) -> None:
     params.pop("top_p")
 
 
-async def _get_completion_inputs(
+async def _build_completion_inputs(
     llm_request: LlmRequest,
     model: str,
     upload_params: dict[str, Any] | None = None,
@@ -3982,8 +4015,9 @@ async def _get_completion_inputs(
     dict[str, Any] | None,
     dict[str, Any] | None,
     str | None,
+    int | None,
 ]:
-  """Converts an LlmRequest to litellm inputs and extracts generation params.
+  """Converts an LlmRequest to litellm inputs, generation params, and cache index.
 
   Args:
     llm_request: The LlmRequest to convert.
@@ -3997,7 +4031,7 @@ async def _get_completion_inputs(
 
   Returns:
     The litellm inputs (message list, tool dictionary, response format,
-    generation params, and tool_choice).
+    generation params, tool_choice, and message index to cache or ``None``).
   """
   _ensure_litellm_imported()
 
@@ -4006,6 +4040,7 @@ async def _get_completion_inputs(
 
   # 1. Construct messages
   messages: list[Message] = []
+  first_transient_message: Message | None = None
   for content in llm_request.contents or []:
     message_param_or_list = await _content_to_message_param(
         content,
@@ -4016,9 +4051,18 @@ async def _get_completion_inputs(
         custom_llm_provider=custom_llm_provider,
     )
     if isinstance(message_param_or_list, list):
-      messages.extend(message_param_or_list)
-    elif message_param_or_list:  # Ensure it's not None before appending
-      messages.append(message_param_or_list)
+      added = message_param_or_list
+    elif message_param_or_list:
+      added = [message_param_or_list]
+    else:
+      added = []
+    if (
+        first_transient_message is None
+        and added
+        and _is_transient_user_content(llm_request, content)
+    ):
+      first_transient_message = added[0]
+    messages.extend(added)
 
   system_instruction = extract_system_instruction(llm_request.config)
   if system_instruction:
@@ -4034,17 +4078,21 @@ async def _get_completion_inputs(
       model,
       custom_llm_provider=custom_llm_provider,
   )
+  cache_message_index = _cache_message_index(messages, first_transient_message)
 
   # 2. Convert tool declarations
   tools: list[dict[str, Any]] | None = None
   if llm_request.config and llm_request.config.tools:
     tools = []
+    fenced_names = _schema_utils.fenced_tool_names(llm_request)
     for tool in llm_request.config.tools:
       if not isinstance(tool, types.Tool):
         continue
       if tool.function_declarations:
         tools.extend(
-            _function_declaration_to_tool_param(func_decl)
+            _function_declaration_to_tool_param(
+                func_decl, fenced=func_decl.name in fenced_names
+            )
             for func_decl in tool.function_declarations
         )
       else:
@@ -4291,6 +4339,44 @@ async def _get_completion_inputs(
   if not tools:
     tool_choice = None
 
+  return (
+      messages,
+      tools,
+      response_format,
+      generation_params,
+      tool_choice,
+      cache_message_index,
+  )
+
+
+async def _get_completion_inputs(
+    llm_request: LlmRequest,
+    model: str,
+    upload_params: dict[str, Any] | None = None,
+    *,
+    is_proxied: bool = False,
+    custom_llm_provider: str | None = None,
+    max_tokens: int | None = None,
+    has_constructor_reasoning: bool = False,
+) -> tuple[
+    list[Message],
+    list[dict[str, Any]] | None,
+    dict[str, Any] | None,
+    dict[str, Any] | None,
+    str | None,
+]:
+  """Converts an LlmRequest to litellm inputs and extracts generation params."""
+  messages, tools, response_format, generation_params, tool_choice, _ = (
+      await _build_completion_inputs(
+          llm_request,
+          model,
+          upload_params=upload_params,
+          is_proxied=is_proxied,
+          custom_llm_provider=custom_llm_provider,
+          max_tokens=max_tokens,
+          has_constructor_reasoning=has_constructor_reasoning,
+      )
+  )
   return messages, tools, response_format, generation_params, tool_choice
 
 
@@ -4674,18 +4760,15 @@ class LiteLlm(BaseLlm):
           e,
       )
 
-    if is_native_provider:
-      # Custom Azure/OpenAI deployments (e.g. azure/my-deployment) are absent
-      # from litellm's static model pricing map and raise exceptions from
-      # get_model_info, but should still be treated as supporting schema and
-      # tools under native providers.
+    if is_native_provider or is_gemini_model(self.model):
+      # Unmapped native-provider and Vertex AI Gemini ids support schema+tools.
       try:
         litellm.get_model_info(
             model=stripped_model, custom_llm_provider=provider
         )
       except Exception as e:
         logger.debug(
-            "get_model_info failed for native provider %s, model %s: %s",
+            "get_model_info failed for provider %s, model %s: %s",
             provider,
             stripped_model,
             e,
@@ -4718,23 +4801,26 @@ class LiteLlm(BaseLlm):
     constructor_max_tokens = self._additional_args.get("max_completion_tokens")
     if constructor_max_tokens is None:
       constructor_max_tokens = self._additional_args.get("max_tokens")
-    messages, tools, response_format, generation_params, tool_choice = (
-        await _get_completion_inputs(
-            llm_request,
-            effective_model,
-            upload_params=_get_upload_params(
-                effective_model, self._additional_args
-            ),
-            is_proxied=_is_proxied_model(
-                effective_model, self._additional_args
-            ),
-            custom_llm_provider=custom_llm_provider,
-            max_tokens=constructor_max_tokens,
-            has_constructor_reasoning=(
-                self._additional_args.get("thinking") is not None
-                or self._additional_args.get("reasoning_effort") is not None
-            ),
-        )
+    (
+        messages,
+        tools,
+        response_format,
+        generation_params,
+        tool_choice,
+        cache_message_index,
+    ) = await _build_completion_inputs(
+        llm_request,
+        effective_model,
+        upload_params=_get_upload_params(
+            effective_model, self._additional_args
+        ),
+        is_proxied=_is_proxied_model(effective_model, self._additional_args),
+        custom_llm_provider=custom_llm_provider,
+        max_tokens=constructor_max_tokens,
+        has_constructor_reasoning=(
+            self._additional_args.get("thinking") is not None
+            or self._additional_args.get("reasoning_effort") is not None
+        ),
     )
     normalized_messages = _normalize_ollama_chat_messages(
         messages,
@@ -4765,7 +4851,9 @@ class LiteLlm(BaseLlm):
         and "cache_control_injection_points" not in completion_args
     ):
       completion_args["cache_control_injection_points"] = (
-          _cache_control_injection_points(cache_config)
+          _cache_control_injection_points(
+              cache_config, message_index=cache_message_index
+          )
       )
 
     # merge headers
@@ -5361,6 +5449,25 @@ class LiteLlm(BaseLlm):
             if not p.thought or (has_tool_calls and p.thought_signature)
         ]
       yield llm_response
+
+  @classmethod
+  @override
+  def _supports_dynamic_instruction_routing_for_model(
+      cls, model: str
+  ) -> bool | None:
+    if (
+        cls._supports_dynamic_instruction_routing
+        is LiteLlm._supports_dynamic_instruction_routing
+    ):
+      return _litellm_supports_dynamic_instruction_routing(model)
+    return None
+
+  @override
+  def _supports_dynamic_instruction_routing(self) -> bool:
+    return _litellm_supports_dynamic_instruction_routing(
+        self.model,
+        self._additional_args.get("custom_llm_provider"),
+    )
 
   @classmethod
   @override

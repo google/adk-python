@@ -173,13 +173,15 @@ from two defaults, `gemini-2.5-flash` and a thinking *budget* rather than a
 thinking *level*; on Gemini 4 and later it sends level `HIGH` instead of the
 budget. Prefer `GEPARootAgentOptimizer`, which does everything it does.
 
-`GEPARootAgentOptimizer` is decorated `@experimental`, so constructing it emits
-a `UserWarning` reading `[EXPERIMENTAL] GEPARootAgentOptimizer: ...`. The
-algorithm itself lives in the third-party `gepa` package, which ADK imports
-lazily inside `optimize`. Without it the call raises ``ImportError: Eval module
-is not installed, please install via `pip install "google-adk[eval]"`.``
+Both GEPA optimizers are gated behind `FeatureName.GEPA_OPTIMIZER` (default
+on), so the first construction of either optimizer in a process emits a
+`UserWarning` reading `[EXPERIMENTAL] feature GEPA_OPTIMIZER is enabled.`, and
+setting `ADK_DISABLE_GEPA_OPTIMIZER=1` disables them. The algorithm itself lives
+in the third-party `gepa` package, which ADK imports lazily inside `optimize`.
+Without it the call raises ``ImportError: Eval module is not installed, please
+install via `pip install "google-adk[eval]"`.``
 
-It also requires `initial_agent.instruction` to be a plain string. An agent
+Both also require `initial_agent.instruction` to be a plain string. An agent
 whose instruction is a callable provider raises `ValueError` before any
 evaluation runs, because a request-scoped provider cannot be resolved without a
 live invocation to resolve it against. That check sits behind the `gepa` import,

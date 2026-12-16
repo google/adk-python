@@ -27,6 +27,8 @@ from ....utils.context_utils import Aclosing
 from ....workflow._errors import NodeInterruptedError
 from ..prompt import _schema as _output_schema_processor
 from ..tools._batch_executor import _pop_kept_function_response_event
+from ..tools._batch_executor import is_aborting
+from ..tools._batch_executor import pop_plain_response_event
 from ._utils import require_agent as _require_agent
 
 
@@ -70,6 +72,16 @@ def _has_settled_responses(function_response_event: Event) -> bool:
   )
 
 
+def _stash_event_for_abort(
+    invocation_context: InvocationContext,
+    kept_event: Event,
+) -> None:
+  """Stashes a kept response event onto _abort_state when available."""
+  abort_state = getattr(invocation_context, '_abort_state', None)
+  if abort_state is not None:
+    abort_state.record_kept_event(kept_event)
+
+
 async def postprocess_handle_function_calls_async(
     invocation_context: InvocationContext,
     function_call_event: Event,
@@ -82,35 +94,59 @@ async def postprocess_handle_function_calls_async(
     )
   except (Exception, NodeInterruptedError) as e:
     kept_event = _pop_kept_function_response_event(e)
-    if kept_event is not None and not invocation_context.is_aborted:
-      yield kept_event
+    if kept_event is not None:
+      if is_aborting(invocation_context):
+        _stash_event_for_abort(invocation_context, kept_event)
+      else:
+        try:
+          yield kept_event
+        except GeneratorExit:
+          if is_aborting(invocation_context):
+            _stash_event_for_abort(invocation_context, kept_event)
+          raise
     raise
   if function_response_event:
+    plain_event = pop_plain_response_event(
+        invocation_context, function_response_event
+    )
     auth_event = functions.generate_auth_event(
         invocation_context, function_response_event
     )
-    if auth_event:
-      yield auth_event
+    response_yielded = False
+    try:
+      if auth_event:
+        yield auth_event
 
-      # Interrupt invocation (mirrors _resolve_toolset_auth behavior)
-      invocation_context.end_invocation = True
+        # Interrupt invocation (mirrors _resolve_toolset_auth behavior)
+        invocation_context.end_invocation = True
 
-    tool_confirmation_event = functions.generate_request_confirmation_event(
-        invocation_context, function_call_event, function_response_event
-    )
-    if tool_confirmation_event:
-      if _has_settled_responses(function_response_event):
-        # Yield settled sibling responses before the confirmation pause so
-        # callers stopping at `tool_confirmation_event` still persist them.
-        function_response_event.actions.skip_summarization = None
-        yield function_response_event
-        yield tool_confirmation_event
+      tool_confirmation_event = functions.generate_request_confirmation_event(
+          invocation_context, function_call_event, function_response_event
+      )
+      if tool_confirmation_event:
+        if _has_settled_responses(function_response_event):
+          # Yield settled sibling responses before the confirmation pause so
+          # callers stopping at `tool_confirmation_event` still persist them.
+          function_response_event.actions.skip_summarization = None
+          yield function_response_event
+          response_yielded = True
+          yield tool_confirmation_event
+        else:
+          yield tool_confirmation_event
+          yield function_response_event
+          response_yielded = True
       else:
-        yield tool_confirmation_event
+        # Always yield the function response event first
         yield function_response_event
-    else:
-      # Always yield the function response event first
-      yield function_response_event
+        response_yielded = True
+    except GeneratorExit:
+      if (
+          plain_event is not None
+          and not response_yielded
+          and is_aborting(invocation_context)
+      ):
+        _stash_event_for_abort(invocation_context, plain_event)
+      raise
 
     # Check if this is a set_model_response function response
     if json_response := _output_schema_processor.get_structured_model_response(

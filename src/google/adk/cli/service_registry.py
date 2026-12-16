@@ -382,8 +382,9 @@ def _register_builtin_services(registry: ServiceRegistry) -> None:
           "A2A task store support requires the 'a2a' package."
           " Install it with: pip install google-adk[a2a]"
       ) from e
+    from ..a2a.utils._bounded_task_store import _BoundedTaskStore
 
-    return InMemoryTaskStore()
+    return _BoundedTaskStore(InMemoryTaskStore())
 
   def database_task_store_factory(uri: str, **kwargs: Any) -> Any:
     try:

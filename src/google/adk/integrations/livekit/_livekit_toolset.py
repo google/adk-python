@@ -16,10 +16,6 @@
 
 from __future__ import annotations
 
-from typing import List
-from typing import Optional
-from typing import Union
-
 from ...agents.readonly_context import ReadonlyContext
 from ...features import experimental
 from ...features import FeatureName
@@ -59,8 +55,8 @@ class LiveKitToolset(BaseToolset):
   def __init__(
       self,
       *,
-      tool_filter: Optional[Union[ToolPredicate, List[str]]] = None,
-      tool_name_prefix: Optional[str] = None,
+      tool_filter: ToolPredicate | list[str] | None = None,
+      tool_name_prefix: str | None = None,
   ):
     """Initializes the toolset.
 
@@ -78,7 +74,7 @@ class LiveKitToolset(BaseToolset):
     self._send_dtmf = FunctionTool(send_dtmf)
 
   async def get_tools(
-      self, readonly_context: Optional[ReadonlyContext] = None
+      self, readonly_context: ReadonlyContext | None = None
   ) -> list[BaseTool]:
     """Returns the tools the call in progress can honor.
 

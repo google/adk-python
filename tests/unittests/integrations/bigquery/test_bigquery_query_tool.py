@@ -18,7 +18,6 @@ import datetime
 import decimal
 import os
 import textwrap
-from typing import Optional
 from unittest import mock
 import uuid
 
@@ -43,7 +42,7 @@ import pytest
 
 
 async def get_tool(
-    name: str, tool_settings: Optional[BigQueryToolConfig] = None
+    name: str, tool_settings: BigQueryToolConfig | None = None
 ) -> BaseTool:
   """Get a tool from BigQuery toolset.
 

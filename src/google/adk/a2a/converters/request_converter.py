@@ -18,7 +18,6 @@ from collections.abc import Callable
 import functools
 import logging
 from typing import Any
-from typing import Optional
 
 from a2a.server.agent_execution import RequestContext
 from google.genai import types as genai_types
@@ -28,6 +27,7 @@ from .. import _compat
 from ...agents.run_config import RunConfig
 from .part_converter import A2APartToGenAIPartConverter
 from .part_converter import convert_a2a_part_to_genai_part
+from .part_converter import is_file_uri_placeholder
 
 logger = logging.getLogger('google_adk.' + __name__)
 
@@ -37,12 +37,12 @@ A2A_METADATA_KEY = 'a2a_metadata'
 class AgentRunRequest(BaseModel):
   """Data model for arguments passed to the ADK runner."""
 
-  user_id: Optional[str] = None
-  session_id: Optional[str] = None
-  invocation_id: Optional[str] = None
-  new_message: Optional[genai_types.Content] = None
-  state_delta: Optional[dict[str, Any]] = None
-  run_config: Optional[RunConfig] = None
+  user_id: str | None = None
+  session_id: str | None = None
+  invocation_id: str | None = None
+  new_message: genai_types.Content | None = None
+  state_delta: dict[str, Any] | None = None
+  run_config: RunConfig | None = None
 
 
 A2ARequestToAgentRunRequestConverter = Callable[
@@ -125,6 +125,10 @@ def convert_a2a_request_to_agent_run_request(
     if not isinstance(genai_parts, list):
       genai_parts = [genai_parts] if genai_parts else []
     output_parts.extend(genai_parts)
+
+  # The runner rejects a function response mixed with text parts.
+  if any(p.function_response is not None for p in output_parts):
+    output_parts = [p for p in output_parts if not is_file_uri_placeholder(p)]
 
   return AgentRunRequest(
       user_id=_get_user_id(request),

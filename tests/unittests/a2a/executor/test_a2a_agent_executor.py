@@ -30,6 +30,7 @@ from a2a.types import TaskStatusUpdateEvent
 from google.adk.a2a import _compat
 from google.adk.a2a.agent.interceptors.new_integration_extension import _NEW_A2A_ADK_INTEGRATION_EXTENSION
 from google.adk.a2a.converters.request_converter import AgentRunRequest
+from google.adk.a2a.executor import interceptors
 from google.adk.a2a.executor.a2a_agent_executor import A2aAgentExecutor
 from google.adk.a2a.executor.a2a_agent_executor import A2aAgentExecutorConfig
 from google.adk.a2a.executor.config import ExecuteInterceptor
@@ -38,6 +39,7 @@ from google.adk.agents.context import Context
 from google.adk.agents.llm_agent import LlmAgent
 from google.adk.agents.parallel_agent import ParallelAgent
 from google.adk.agents.sequential_agent import SequentialAgent
+from google.adk.artifacts import InMemoryArtifactService
 from google.adk.events.event import Event
 from google.adk.models.base_llm import BaseLlm
 from google.adk.models.llm_response import LlmResponse
@@ -52,6 +54,8 @@ from google.adk.workflow import START
 from google.adk.workflow import Workflow
 from google.genai import types
 from google.genai.types import Content
+from google.genai.types import FunctionCall
+from google.genai.types import FunctionResponse
 from google.genai.types import Part
 import pytest
 
@@ -125,6 +129,37 @@ def _final_events(call_args_list):
   if _compat.IS_A2A_V1:
     return events[-1:]
   return [e for e in events if getattr(e, "final", False)]
+
+
+def _text_event(author, branch, *extra, scope=None):
+  return Event(
+      author=author,
+      invocation_id="inv",
+      branch=branch,
+      isolation_scope=scope,
+      content=Content(role="model", parts=[Part(text="kept"), *extra]),
+  )
+
+
+def _finish_event(author, branch, scope=None):
+  return Event(
+      author=author,
+      invocation_id="inv",
+      branch=branch,
+      isolation_scope=scope,
+      content=Content(
+          role="user",
+          parts=[
+              Part(
+                  function_response=FunctionResponse(
+                      id="fc",
+                      name="finish_task",
+                      response={"result": "Task completed."},
+                  )
+              )
+          ],
+      ),
+  )
 
 
 class TestA2aAgentExecutor:
@@ -837,12 +872,33 @@ class TestA2aAgentExecutor:
     self.mock_event_queue.enqueue_event.assert_not_awaited()
 
   @pytest.mark.asyncio
-  async def test_execute_cancelled_does_not_publish_failure(self):
+  @pytest.mark.parametrize("cancel_source", ["converter", "runner"])
+  async def test_execute_cancelled_does_not_publish_failure(
+      self, cancel_source: str
+  ):
     """Test that a cancelled execution is not reported as a failure."""
     self.mock_context.task_id = "test-task-id"
     self.mock_context.current_task = None
 
-    self.mock_request_converter.side_effect = asyncio.CancelledError()
+    if cancel_source == "converter":
+      self.mock_request_converter.side_effect = asyncio.CancelledError()
+    else:
+      self.mock_request_converter.return_value = AgentRunRequest(
+          user_id="test-user",
+          session_id="test-session",
+          new_message=Mock(spec=Content),
+          run_config=RunConfig(),
+      )
+      self.mock_runner.session_service.get_session = AsyncMock(
+          return_value=Mock(id="test-session")
+      )
+
+      async def cancelled_run_async(**unused_kwargs):
+        for item in ():
+          yield item
+        raise asyncio.CancelledError()
+
+      self.mock_runner.run_async = cancelled_run_async
 
     with pytest.raises(asyncio.CancelledError):
       await self.executor.execute(self.mock_context, self.mock_event_queue)
@@ -1724,6 +1780,59 @@ class TestA2aAgentExecutor:
         for e in _final_events(idle_queue.enqueue_event.call_args_list)
     ] == [_compat.TS_CANCELED]
 
+  @pytest.mark.asyncio
+  async def test_nested_run_id_finish_task_is_stripped(self):
+    """Drop a task-hop finish_task. Keep sibling text, lanes and the root."""
+    self.mock_request_converter.return_value = AgentRunRequest(
+        user_id="test-user",
+        session_id="test-session",
+        new_message=Mock(spec=Content),
+        run_config=RunConfig(),
+    )
+    mock_session = Mock()
+    mock_session.id = "test-session"
+    self.mock_runner.session_service.get_session = AsyncMock(
+        return_value=mock_session
+    )
+    self.mock_runner._new_invocation_context.return_value = Mock()
+    call = Part(
+        function_call=FunctionCall(
+            id="fc", name="finish_task", args={"result": "x"}
+        )
+    )
+    text = _text_event("inner", "inner@fc", scope="fc")
+    mixed = _text_event("inner", "inner@fc", call, scope="fc")
+    nested = _finish_event("inner", "inner@fc", "fc")
+    middle = _text_event("middle", None)
+    parallel = _finish_event("child", "par.child")
+    lane = _finish_event(
+        "worker_a", "worker_a@lane_a", "wf@1/fan@1/worker_a@lane_a"
+    )
+    root = _finish_event("reporter", None)
+
+    async def mock_run_async(**kwargs):
+      del kwargs
+      for item in (text, mixed, nested, middle, parallel, lane, root):
+        yield item
+
+    self.mock_runner.run_async = mock_run_async
+    self.mock_event_converter.return_value = []
+    await self.executor.execute(self.mock_context, self.mock_event_queue)
+    forwarded = [
+        item.args[0] for item in self.mock_event_converter.call_args_list
+    ]
+    assert [event.author for event in forwarded] == [
+        "inner",
+        "inner",
+        "middle",
+        "child",
+        "worker_a",
+        "reporter",
+    ]
+    assert forwarded[1].get_function_calls() == []
+    assert forwarded[1].content.parts[0].text == "kept"
+    assert mixed.get_function_calls()
+
 
 # Tests for runs that emit an error event and then keep going: the task fails
 # only when the run did not recover from the error.
@@ -1771,6 +1880,7 @@ async def _execute(
     agent: BaseAgent | None = None,
     node: Workflow | None = None,
     config: A2aAgentExecutorConfig | None = None,
+    artifact_service: InMemoryArtifactService | None = None,
 ) -> list[A2AEvent]:
   """Runs the agent or node through A2aAgentExecutor and returns events."""
   context = Mock(spec=RequestContext)
@@ -1790,6 +1900,7 @@ async def _execute(
       agent=agent,
       node=node,
       session_service=InMemorySessionService(),
+      artifact_service=artifact_service,
   )
   executor = A2aAgentExecutor(
       runner=runner, config=config, force_new_version=force_new_version
@@ -2095,3 +2206,44 @@ async def test_task_fails_on_interceptor_failure_for_non_error_event() -> None:
   events = await _execute(force_new_version=False, agent=root, config=config)
 
   assert events[-1].status.state == _compat.TS_FAILED
+
+
+@_EXECUTOR_VERSIONS
+async def test_artifact_saved_by_agent_callback_is_published(
+    force_new_version: bool,
+) -> None:
+  """An artifact saved by an agent callback reaches the A2A task.
+
+  Setup: the agent answers, then its after_agent_callback saves an artifact
+    and returns no content, so the runner yields an event whose only payload
+    is the artifact_delta.
+  Assert: include_artifacts_in_a2a_event_interceptor publishes the artifact,
+    and the answer is still published as the task's result.
+  """
+
+  async def _save_report(callback_context: Context) -> None:
+    await callback_context.save_artifact(
+        "report.txt", Part(text="quarterly numbers")
+    )
+
+  root = _agent(
+      "root",
+      _text_response("Report is ready."),
+      after_agent_callback=_save_report,
+  )
+  config = A2aAgentExecutorConfig(
+      execute_interceptors=[
+          interceptors.include_artifacts_in_a2a_event_interceptor
+      ]
+  )
+
+  events = await _execute(
+      force_new_version=force_new_version,
+      agent=root,
+      config=config,
+      artifact_service=InMemoryArtifactService(),
+  )
+
+  assert events[-1].status.state == _compat.TS_COMPLETED
+  assert "quarterly numbers" in _artifact_texts(events)
+  assert "Report is ready." in _artifact_texts(events)

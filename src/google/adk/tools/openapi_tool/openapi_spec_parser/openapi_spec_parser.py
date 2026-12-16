@@ -16,10 +16,9 @@ from __future__ import annotations
 
 import copy
 from typing import Any
-from typing import Dict
-from typing import List
-from typing import Optional
-from typing import Set
+from typing import cast
+from urllib.parse import urljoin
+from urllib.parse import urlparse
 
 from fastapi.openapi.models import Operation
 from pydantic import BaseModel
@@ -34,7 +33,7 @@ from .operation_parser import OperationParser
 # Valid JSON Schema types as per OpenAPI 3.0/3.1 specification.
 #
 # These are the only types accepted by Pydantic 2.11+ for Schema.type.
-_VALID_SCHEMA_TYPES: Set[str] = frozenset({
+_VALID_SCHEMA_TYPES: frozenset[str] = frozenset({
     "array",
     "boolean",
     "integer",
@@ -44,7 +43,35 @@ _VALID_SCHEMA_TYPES: Set[str] = frozenset({
     "string",
 })
 
-_SCHEMA_CONTAINER_KEYS: Set[str] = frozenset({"schema", "schemas"})
+_SCHEMA_CONTAINER_KEYS: frozenset[str] = frozenset({"schema", "schemas"})
+
+
+def _first_server_url(servers: object) -> str | None:
+  """Returns the URL of the first server, or None if it declares none."""
+  if not isinstance(servers, list) or not servers:
+    return None
+  if not isinstance(servers[0], dict):
+    return None
+  url: object = servers[0].get("url")
+  if not isinstance(url, str) or not url:
+    return None
+  return url
+
+
+def _resolve_server_url(servers: object, enclosing_url: str) -> str:
+  """Returns the first server URL, resolved against the enclosing URL."""
+  url = _first_server_url(servers)
+  if url is None:
+    return enclosing_url
+  try:
+    resolved_url = urljoin(enclosing_url, url)
+    enclosing_scheme = urlparse(enclosing_url).scheme
+    resolved_scheme = urlparse(resolved_url).scheme
+  except ValueError:
+    return enclosing_url
+  if enclosing_scheme == "https" and resolved_scheme != "https":
+    return enclosing_url
+  return resolved_url
 
 
 class OperationEndpoint(BaseModel):
@@ -58,11 +85,11 @@ class ParsedOperation(BaseModel):
   description: str
   endpoint: OperationEndpoint
   operation: Operation
-  parameters: List[ApiParameter]
+  parameters: list[ApiParameter]
   return_value: ApiParameter
-  auth_scheme: Optional[AuthScheme] = None
-  auth_credential: Optional[AuthCredential] = None
-  additional_context: Optional[Any] = None
+  auth_scheme: AuthScheme | None = None
+  auth_credential: AuthCredential | None = None
+  additional_context: Any | None = None
 
 
 class OpenApiSpecParser:
@@ -83,7 +110,7 @@ class OpenApiSpecParser:
     """
     self._preserve_property_names = preserve_property_names
 
-  def parse(self, openapi_spec_dict: Dict[str, Any]) -> List[ParsedOperation]:
+  def parse(self, openapi_spec_dict: dict[str, Any]) -> list[ParsedOperation]:
     """Extracts an OpenAPI spec dict into a list of ParsedOperation objects.
 
     ParsedOperation objects are further used for generating RestApiTool.
@@ -101,8 +128,8 @@ class OpenApiSpecParser:
     return operations
 
   def _sanitize_schema_types(
-      self, openapi_spec: Dict[str, Any]
-  ) -> Dict[str, Any]:
+      self, openapi_spec: dict[str, Any]
+  ) -> dict[str, Any]:
     """Recursively sanitizes schema types in an OpenAPI specification.
 
     Pydantic 2.11+ strictly validates that schema types are one of:
@@ -120,7 +147,7 @@ class OpenApiSpecParser:
     """
     openapi_spec = copy.deepcopy(openapi_spec)
 
-    def sanitize_type_field(schema_dict: Dict[str, Any]) -> None:
+    def sanitize_type_field(schema_dict: dict[str, Any]) -> None:
       if "type" not in schema_dict:
         return
 
@@ -169,18 +196,17 @@ class OpenApiSpecParser:
       else:
         return obj
 
-    return sanitize_recursive(openapi_spec, in_schema=False)
+    sanitize_recursive(openapi_spec, in_schema=False)
+    return openapi_spec
 
   def _collect_operations(
-      self, openapi_spec: Dict[str, Any]
-  ) -> List[ParsedOperation]:
+      self, openapi_spec: dict[str, Any]
+  ) -> list[ParsedOperation]:
     """Collects operations from an OpenAPI spec."""
     operations = []
 
     # Taking first server url, or default to empty string if not present
-    base_url = ""
-    if openapi_spec.get("servers"):
-      base_url = openapi_spec["servers"][0].get("url", "")
+    root_base_url = _first_server_url(openapi_spec.get("servers")) or ""
 
     # Get global security scheme (if any).
     global_scheme_name = _required_scheme_name(openapi_spec.get("security"))
@@ -190,6 +216,11 @@ class OpenApiSpecParser:
     for path, path_item in openapi_spec.get("paths", {}).items():
       if path_item is None:
         continue
+
+      # Path-level servers override the root servers for this path.
+      path_base_url = _resolve_server_url(
+          path_item.get("servers"), root_base_url
+      )
 
       for method in (
           "get",
@@ -227,6 +258,11 @@ class OpenApiSpecParser:
           temp_id = _to_snake_case(f"{path}_{method}")
           operation_dict["operationId"] = temp_id
 
+        # Operation-level servers override the path and root servers.
+        base_url = _resolve_server_url(
+            operation_dict.get("servers"), path_base_url
+        )
+
         url = OperationEndpoint(base_url=base_url, path=path, method=method)
         operation = Operation.model_validate(operation_dict)
         operation_parser = OperationParser(
@@ -259,7 +295,7 @@ class OpenApiSpecParser:
 
     return operations
 
-  def _resolve_references(self, openapi_spec: Dict[str, Any]) -> Dict[str, Any]:
+  def _resolve_references(self, openapi_spec: dict[str, Any]) -> dict[str, Any]:
     """Recursively resolves all $ref references in an OpenAPI specification.
 
     Handles circular references correctly.
@@ -273,9 +309,9 @@ class OpenApiSpecParser:
     """
 
     openapi_spec = copy.deepcopy(openapi_spec)  # Work on a copy
-    resolved_cache = {}  # Cache resolved references
+    resolved_cache: dict[str, object] = {}  # Cache resolved references
 
-    def resolve_ref(ref_string, current_doc):
+    def resolve_ref(ref_string: str, current_doc: dict[str, Any]) -> object:
       """Resolves a single $ref string."""
       parts = ref_string.split("/")
       if parts[0] != "#":
@@ -289,7 +325,11 @@ class OpenApiSpecParser:
           return None  # Reference not found
       return current
 
-    def recursive_resolve(obj, current_doc, seen_refs=None):
+    def recursive_resolve(
+        obj: object,
+        current_doc: dict[str, Any],
+        seen_refs: set[str] | None = None,
+    ) -> object:
       """Recursively resolves references, handling circularity.
 
       Args:
@@ -334,7 +374,7 @@ class OpenApiSpecParser:
             return obj  # return original if no resolved value.
 
         else:
-          new_dict = {}
+          new_dict: dict[object, object] = {}
           for key, value in obj.items():
             new_dict[key] = recursive_resolve(value, current_doc, seen_refs)
           return new_dict
@@ -344,4 +384,5 @@ class OpenApiSpecParser:
       else:
         return obj
 
-    return recursive_resolve(openapi_spec, openapi_spec)
+    # An OpenAPI document's root is an object and is never itself a $ref.
+    return cast(dict[str, Any], recursive_resolve(openapi_spec, openapi_spec))

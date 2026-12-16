@@ -36,6 +36,7 @@ from google.adk.runners import RunConfig
 from google.adk.runners import Runner
 from google.adk.sessions.base_session_service import GetSessionConfig
 from google.adk.utils._error_reporting import ENV_DEBUG_ERRORS
+from google.genai import types
 from google.genai.types import Content
 import pytest
 
@@ -72,6 +73,39 @@ def _final_events(call_args_list):
   if _compat.IS_A2A_V1:
     return events[-1:]
   return [e for e in events if getattr(e, "final", False)]
+
+
+def _text_event(author, branch, *extra, scope=None):
+  return Event(
+      author=author,
+      invocation_id="inv",
+      branch=branch,
+      isolation_scope=scope,
+      content=types.Content(
+          role="model", parts=[types.Part(text="kept"), *extra]
+      ),
+  )
+
+
+def _finish_event(author, branch, scope=None):
+  return Event(
+      author=author,
+      invocation_id="inv",
+      branch=branch,
+      isolation_scope=scope,
+      content=types.Content(
+          role="user",
+          parts=[
+              types.Part(
+                  function_response=types.FunctionResponse(
+                      id="fc",
+                      name="finish_task",
+                      response={"result": "Task completed."},
+                  )
+              )
+          ],
+      ),
+  )
 
 
 class TestA2aAgentExecutor:
@@ -474,12 +508,33 @@ class TestA2aAgentExecutor:
     self.mock_event_queue.enqueue_event.assert_not_awaited()
 
   @pytest.mark.asyncio
-  async def test_execute_cancelled_does_not_publish_failure(self):
+  @pytest.mark.parametrize("cancel_source", ["converter", "runner"])
+  async def test_execute_cancelled_does_not_publish_failure(
+      self, cancel_source: str
+  ):
     """Test that a cancelled execution is not reported as a failure."""
     self.mock_context.task_id = "test-task-id"
     self.mock_context.current_task = None
 
-    self.mock_request_converter.side_effect = asyncio.CancelledError()
+    if cancel_source == "converter":
+      self.mock_request_converter.side_effect = asyncio.CancelledError()
+    else:
+      self.mock_request_converter.return_value = AgentRunRequest(
+          user_id="test-user",
+          session_id="test-session",
+          new_message=Mock(spec=Content),
+          run_config=RunConfig(),
+      )
+      self.mock_runner.session_service.get_session = AsyncMock(
+          return_value=Mock(id="test-session")
+      )
+
+      async def cancelled_run_async(**unused_kwargs):
+        for item in ():
+          yield item
+        raise asyncio.CancelledError()
+
+      self.mock_runner.run_async = cancelled_run_async
 
     with pytest.raises(asyncio.CancelledError):
       await self.executor.execute(self.mock_context, self.mock_event_queue)
@@ -959,3 +1014,55 @@ class TestA2aAgentExecutor:
     assert self.mock_event_queue.enqueue_event.call_count == 1
     final_event = self.mock_event_queue.enqueue_event.call_args_list[0][0][0]
     assert final_event.status.state == _compat.TS_COMPLETED
+
+  @pytest.mark.asyncio
+  async def test_nested_run_id_finish_task_is_stripped(self):
+    """Drop a task-hop finish_task. Keep sibling text, lanes and the root."""
+    self.mock_request_converter.return_value = AgentRunRequest(
+        user_id="test-user",
+        session_id="test-session",
+        new_message=Mock(spec=Content),
+        run_config=RunConfig(),
+    )
+    mock_session = Mock()
+    mock_session.id = "test-session"
+    self.mock_runner.session_service.get_session = AsyncMock(
+        return_value=mock_session
+    )
+    call = types.Part(
+        function_call=types.FunctionCall(
+            id="fc", name="finish_task", args={"result": "x"}
+        )
+    )
+    text = _text_event("inner", "inner@fc", scope="fc")
+    mixed = _text_event("inner", "inner@fc", call, scope="fc")
+    nested = _finish_event("inner", "inner@fc", "fc")
+    middle = _text_event("middle", None)
+    parallel = _finish_event("child", "par.child")
+    lane = _finish_event(
+        "worker_a", "worker_a@lane_a", "wf@1/fan@1/worker_a@lane_a"
+    )
+    root = _finish_event("reporter", None)
+
+    async def mock_run_async(**kwargs):
+      del kwargs
+      for item in (text, mixed, nested, middle, parallel, lane, root):
+        yield item
+
+    self.mock_runner.run_async = mock_run_async
+    self.mock_event_converter.return_value = []
+    await self.executor.execute(self.mock_context, self.mock_event_queue)
+    forwarded = [
+        item.args[0] for item in self.mock_event_converter.call_args_list
+    ]
+    assert [event.author for event in forwarded] == [
+        "inner",
+        "inner",
+        "middle",
+        "child",
+        "worker_a",
+        "reporter",
+    ]
+    assert forwarded[1].get_function_calls() == []
+    assert forwarded[1].content.parts[0].text == "kept"
+    assert mixed.get_function_calls()

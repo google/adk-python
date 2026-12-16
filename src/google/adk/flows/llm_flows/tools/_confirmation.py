@@ -13,6 +13,7 @@
 # limitations under the License.
 from __future__ import annotations
 
+from collections.abc import Collection
 import logging
 from typing import Any
 from typing import AsyncGenerator
@@ -22,6 +23,7 @@ from typing import TYPE_CHECKING
 from google.genai import types
 from typing_extensions import override
 
+from . import _toolset_auth
 from ....agents.invocation_context import InvocationContext
 from ....agents.readonly_context import ReadonlyContext
 from ....events.event import Event
@@ -76,6 +78,8 @@ async def _resolve_confirmation_targets(
     confirmation_fc_ids: set[str],
     confirmations_by_fc_id: dict[str, ToolConfirmation],
     tools_dict: dict[str, BaseTool],
+    *,
+    toolsets_missing_credential: Collection[str] = (),
 ) -> tuple[dict[str, ToolConfirmation], dict[str, types.FunctionCall]]:
   """Find original function calls for confirmed tools and validate them.
 
@@ -92,6 +96,8 @@ async def _resolve_confirmation_targets(
     confirmations_by_fc_id: Mapping of confirmation FC ID ->
       ``ToolConfirmation``.
     tools_dict: Dictionary of registered tools.
+    toolsets_missing_credential: Names of the toolsets that had no credential
+      when `tools_dict` was built, for the unregistered-tool error.
 
   Returns:
     Tuple of ``(tool_confirmation_dict, original_fcs_dict)`` where both
@@ -169,9 +175,13 @@ async def _resolve_confirmation_targets(
 
       tool = tools_dict.get(tool_name)
       if not tool:
-        raise ValueError(
-            f"Tool '{original_function_call.name}' is not registered."
-        )
+        message = f"Tool '{original_function_call.name}' is not registered."
+        if toolsets_missing_credential:
+          message += (
+              " Toolsets with no credential, whose tools may be missing:"
+              f" {', '.join(toolsets_missing_credential)}."
+          )
+        raise ValueError(message)
 
       # Check 2: Does the tool require confirmation for these arguments?
       # We check if it is either statically required, or if it was dynamically
@@ -358,7 +368,20 @@ class _RequestConfirmationLlmRequestProcessor(BaseLlmRequestProcessor):
     # dedup above so a consumed confirmation does not force a toolset
     # resolution, which can be a remote call for e.g. MCP toolsets.
     tools_dict = {}
+    toolsets_missing_credential: list[str] = []
     if agent is not None and hasattr(agent, "canonical_tools"):
+      # Runs before `toolset_auth`, so put toolset credentials in place
+      # before the tools are listed.
+      missing_credentials = await _toolset_auth.resolve_toolset_credentials(
+          invocation_context, agent
+      )
+      # Function-level: `auth_preprocessor` imports this package.
+      from ....auth.auth_preprocessor import TOOLSET_AUTH_CREDENTIAL_ID_PREFIX
+
+      toolsets_missing_credential = [
+          toolset_id.removeprefix(TOOLSET_AUTH_CREDENTIAL_ID_PREFIX)
+          for toolset_id in missing_credentials
+      ]
       tools_dict = {
           tool.name: tool
           for tool in await cast("LlmAgent", agent).canonical_tools(
@@ -383,6 +406,7 @@ class _RequestConfirmationLlmRequestProcessor(BaseLlmRequestProcessor):
             confirmation_fc_ids,
             confirmations_by_fc_id,
             tools_dict,
+            toolsets_missing_credential=toolsets_missing_credential,
         )
     )
 

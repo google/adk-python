@@ -15,6 +15,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import logging
 from typing import Any
 from typing import cast
@@ -151,3 +152,26 @@ def extract_json_safe_state_delta(
       dict[str, dict[str, Any]],
       make_json_safe_state(extract_state_delta(state)),
   )
+
+
+def derive_scoped_session_id(
+    app_name: str, user_id: str, session_id: str
+) -> str:
+  """Derives a deterministic session identifier scoped to app and user.
+
+  Session IDs are only unique within an (app_name, user_id) pair, so all three
+  components are length-prefixed before hashing into a fixed-length hex digest.
+
+  Args:
+    app_name: The app the session belongs to.
+    user_id: The user the session belongs to.
+    session_id: The session ID within the app and user.
+
+  Returns:
+    A deterministic SHA-256 hex digest uniquely scoped to the session tuple.
+  """
+  key = "|".join(
+      f"{len(component)}:{component}"
+      for component in (app_name, user_id, session_id)
+  )
+  return hashlib.sha256(key.encode("utf-8")).hexdigest()

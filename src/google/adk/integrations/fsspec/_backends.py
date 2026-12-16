@@ -17,12 +17,11 @@
 from __future__ import annotations
 
 import abc
-import collections
+from collections.abc import Callable
 from collections.abc import Mapping
 import concurrent.futures
 import dataclasses
 import datetime
-import logging
 import re
 import sys
 from typing import Any
@@ -41,8 +40,6 @@ from ...platform import time as platform_time
 if TYPE_CHECKING:
   import fsspec
 
-logger = logging.getLogger("google_adk." + __name__)
-
 
 _DEFAULT_MIME_TYPE = "application/octet-stream"
 _GCS_PROTOCOLS = frozenset({"gs", "gcs"})
@@ -53,21 +50,9 @@ _AZURE_PROTOCOLS = frozenset({"abfs", "abfss", "az"})
 _AZURE_CONFLICT_ERROR_CODES = frozenset(
     {"BlobAlreadyExists", "ConditionNotMet"}
 )
-_RAPID_PRECONDITION_ERROR_NAMES = frozenset({
-    "FailedPrecondition",
-    "PreconditionFailed",
-})
-# Parameter names consumed by GCSFileSystem.setxattrs (plus fsspec's
-# sync_wrapper), which would collide or be intercepted when unpacking
-# **blob_metadata on Rapid buckets.
-_RAPID_SETXATTRS_RESERVED_KEYS = frozenset({
-    "self",
-    "path",
-    "content_type",
-    "content_encoding",
-    "fixed_key_metadata",
-    "timeout",
-})
+# First gcsfs release whose Rapid (gRPC) writes store content type and
+# metadata and honor mode="create".
+_MIN_GCSFS_VERSION: str = "2026.12.0"
 # Concurrent HeadObject calls when listing S3 versions.
 _S3_MAX_HEAD_WORKERS = 8
 
@@ -94,10 +79,6 @@ _INTERNAL_METADATA_KEYS = frozenset({
 _S3_INTERNAL_METADATA_KEYS = {
     key.lower().replace("_", "-"): key for key in _INTERNAL_METADATA_KEYS
 }
-# Printable ASCII except "%", left as is when percent-encoding ADK's own values.
-_S3_SAFE_METADATA_CHARS = "".join(
-    chr(code) for code in range(0x20, 0x7F) if chr(code) != "%"
-)
 # Azure ignores case in metadata keys. Maps ADK's keys, lowercased, back.
 _AZURE_INTERNAL_METADATA_KEYS = {
     key.lower(): key for key in _INTERNAL_METADATA_KEYS
@@ -111,12 +92,14 @@ _AZURE_RESERVED_METADATA_KEYS = {
 }
 # Azure metadata keys must be C# identifiers.
 _AZURE_METADATA_KEY_PATTERN = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
-# Metadata values Azure keeps as given: printable ASCII without spaces at either
-# end, which the Azure SDK strips from header values.
-_AZURE_METADATA_VALUE_PATTERN = re.compile(r"(?:[!-~](?:[ -~]*[!-~])?)?")
+# S3 metadata keys are HTTP header names (RFC 9110 tokens).
+_HTTP_TOKEN_PATTERN = re.compile(r"[!#$%&'*+.^_`|~0-9A-Za-z-]+")
+# Metadata values the stores keep as given: printable ASCII without spaces at
+# either end, which stores and clients trim from header values.
+_METADATA_VALUE_PATTERN = re.compile(r"(?:[!-~](?:[ -~]*[!-~])?)?")
 # Printable ASCII except space and "%", left as is when percent-encoding ADK's
-# own values for Azure. Spaces are encoded because the Azure SDK strips them.
-_AZURE_SAFE_METADATA_CHARS = "".join(
+# own values. Spaces are encoded because stores trim them from header values.
+_ASCII_METADATA_CHARS = "".join(
     chr(code) for code in range(0x21, 0x7F) if chr(code) != "%"
 )
 
@@ -168,42 +151,53 @@ def _parse_timestamp(info: Mapping[str, Any]) -> float:
   return platform_time.get_time()
 
 
-def _to_azure_metadata(metadata: Mapping[str, str]) -> dict[str, str]:
-  """Returns ``metadata`` in a form Azure stores and returns unchanged.
+def _encode_ascii_metadata(
+    metadata: Mapping[str, str],
+    *,
+    store: str,
+    key_rule: str,
+    is_valid_key: Callable[[str], Any],
+    store_key: Callable[[str], str],
+    reserved: Mapping[str, str],
+) -> dict[str, str]:
+  """Returns ``metadata`` for stores that only keep ASCII metadata (S3, Azure).
 
   ADK's own values, such as display names and file URIs, are percent-encoded so
-  they round-trip. Caller metadata that Azure would reject or change is
+  they round-trip. Caller metadata that the store would reject or change is
   rejected instead.
 
   Args:
     metadata: Metadata to store, including ADK's own keys.
+    store: Store name for error messages.
+    key_rule: The store's rule for keys, for error messages.
+    is_valid_key: Returns whether the store accepts a caller key.
+    store_key: Returns a key in the form the store compares keys in.
+    reserved: Keys, in store form, that callers may not use, mapped to the key
+      that owns them.
 
   Raises:
-    InputValidationError: If a caller key is not a C# identifier, a caller
+    InputValidationError: If a caller key breaks ``is_valid_key``, a caller
       value is not printable ASCII or has spaces at either end, or a caller key
-      matches ADK's or adlfs's own keys or another caller key, ignoring case.
+      is stored as the same key as a reserved key or another caller key.
   """
   encoded = {}
-  # Lowercased keys of caller metadata seen so far, mapped to the caller key.
+  # Store-form keys of caller metadata seen so far, mapped to the caller key.
   seen: dict[str, str] = {}
   for key, value in metadata.items():
     if key in _INTERNAL_METADATA_KEYS:
-      encoded[key] = urllib.parse.quote(value, safe=_AZURE_SAFE_METADATA_CHARS)
+      encoded[key] = urllib.parse.quote(value, safe=_ASCII_METADATA_CHARS)
       continue
-    if not (
-        _AZURE_METADATA_KEY_PATTERN.fullmatch(key)
-        and _AZURE_METADATA_VALUE_PATTERN.fullmatch(value)
-    ):
+    if not (is_valid_key(key) and _METADATA_VALUE_PATTERN.fullmatch(value)):
       raise InputValidationError(
-          "custom_metadata on Azure needs C# identifier keys and printable"
+          f"custom_metadata on {store} needs {key_rule} keys and printable"
           " ASCII values without spaces at either end, got"
           f" {key!r}: {value!r}."
       )
-    stored_as = key.lower()
-    owner = _AZURE_RESERVED_METADATA_KEYS.get(stored_as) or seen.get(stored_as)
+    stored_as = store_key(key)
+    owner = reserved.get(stored_as) or seen.get(stored_as)
     if owner is not None:
       raise InputValidationError(
-          f"custom_metadata key {key!r} is stored on Azure as the same key"
+          f"custom_metadata key {key!r} is stored on {store} as the same key"
           f" as {owner!r}."
       )
     seen[stored_as] = key
@@ -245,7 +239,7 @@ class _ObjectMetadata:
 
   @property
   def display_name(self) -> Optional[str]:
-    """Returns the ``Blob.display_name`` recorded on the object, if any."""
+    """Returns the ``Blob`` or ``FileData`` ``display_name``, if recorded."""
     return self._get_reserved(_ADK_DISPLAY_NAME_METADATA_KEY) or None
 
   @property
@@ -272,6 +266,12 @@ class _BackendAdapter(abc.ABC):
   # Whether ``create_object`` stores content type and custom metadata. If not,
   # the service rejects saves that need them.
   stores_custom_metadata: ClassVar[bool] = False
+  # Start of a browser URL that opens an object for a viewer signed in with an
+  # account that can read it. The quoted object path follows. None when the
+  # backend has no such URL.
+  authenticated_url_base: ClassVar[Optional[str]] = None
+  # Whether ``sign_url`` can create signed URLs with ``fs.sign()``.
+  signs_urls: ClassVar[bool] = False
 
   def __init__(self, fs: fsspec.AbstractFileSystem) -> None:
     self._fs = fs
@@ -326,6 +326,45 @@ class _BackendAdapter(abc.ABC):
     """
     return {key: self.from_info(key, info) for key, info in entries.items()}
 
+  def check_signed_url_options(
+      self, method: str, signing_version: Optional[str]
+  ) -> None:
+    """Rejects signed URL options that ``fs.sign()`` cannot honor.
+
+    s3fs and adlfs sign read URLs only, and have no signing versions.
+
+    Raises:
+      ValueError: If ``method`` is not ``GET`` or ``signing_version`` is set.
+    """
+    store = _fs_protocols(self._fs)[0]
+    if method.upper() != "GET":
+      raise ValueError(
+          f"Signed URLs on {store}:// only allow method 'GET', not {method!r}."
+      )
+    if signing_version is not None:
+      raise ValueError(
+          f"Signed URLs on {store}:// do not take a signing_version."
+      )
+
+  def sign_url(
+      self,
+      key: str,
+      *,
+      expiration_seconds: int,
+      method: str,
+      signing_version: Optional[str],
+      options: Mapping[str, Any],
+  ) -> str:
+    """Returns a URL that grants access to ``key`` for ``expiration_seconds``.
+
+    Only called when ``signs_urls`` is True and ``check_signed_url_options``
+    accepted ``method`` and ``signing_version``. ``options`` are extra keyword
+    arguments for ``fs.sign()``.
+    """
+    del method, signing_version
+    url: str = self._fs.sign(key, expiration=expiration_seconds, **options)
+    return url
+
   @abc.abstractmethod
   def create_object(
       self,
@@ -350,9 +389,67 @@ class _GcsBackendAdapter(_BackendAdapter):
 
   ``gcsfs`` returns ``metadata`` and ``contentType`` in both ``info()`` and
   listings, so no per-object calls are needed.
+
+  Every bucket type is written with one ``pipe_file(mode="create")`` call that
+  carries the content type and metadata. On Rapid buckets gcsfs writes over
+  gRPC and leaves objects unfinalized unless asked, so ``finalize_on_close``
+  is set. Other buckets ignore it.
+
+  Saving through a ``gcsfs.core.GCSFileSystem`` (or a subclass) needs gcsfs
+  ``_MIN_GCSFS_VERSION`` or newer. Older releases drop the content type and
+  metadata on Rapid writes, and their core filesystem rejects
+  ``finalize_on_close``.
+
+  ``gcsfs``'s ``sign()`` calls ``Blob.generate_signed_url``, like
+  ``GcsArtifactService.get_signed_url``, so ``method``, ``signing_version`` and
+  extra options are passed through as they are.
   """
 
   stores_custom_metadata = True
+  authenticated_url_base = "https://storage.cloud.google.com/"
+  signs_urls = True
+
+  def __init__(self, fs: fsspec.AbstractFileSystem) -> None:
+    super().__init__(fs)
+    gcsfs = sys.modules.get("gcsfs")
+    # gcsfs can rebind gcsfs.GCSFileSystem to a subclass, so use the base class.
+    gcs_filesystem = getattr(
+        getattr(gcsfs, "core", None), "GCSFileSystem", None
+    )
+    try:
+      self._needs_newer_gcsfs = (
+          gcs_filesystem is not None
+          and isinstance(fs, gcs_filesystem)
+          and Version(gcsfs.__version__) < Version(_MIN_GCSFS_VERSION)
+      )
+    except InvalidVersion:  # A source build can report a non-PEP 440 version.
+      self._needs_newer_gcsfs = False
+
+  @override
+  def check_signed_url_options(
+      self, method: str, signing_version: Optional[str]
+  ) -> None:
+    del method, signing_version
+
+  @override
+  def sign_url(
+      self,
+      key: str,
+      *,
+      expiration_seconds: int,
+      method: str,
+      signing_version: Optional[str],
+      options: Mapping[str, Any],
+  ) -> str:
+    sign_kwargs = dict(options)
+    if signing_version is not None:
+      # ``Blob.generate_signed_url`` names it ``version``.
+      sign_kwargs["version"] = signing_version
+    # gcsfs passes timedelta(seconds=expiration), a duration under V2 and V4.
+    url: str = self._fs.sign(
+        key, expiration=expiration_seconds, method=method, **sign_kwargs
+    )
+    return url
 
   @override
   def create_object(
@@ -363,89 +460,17 @@ class _GcsBackendAdapter(_BackendAdapter):
       content_type: Optional[str],
       metadata: Mapping[str, str],
   ) -> None:
-    if self._is_rapid_bucket(key):
-      self._write_rapid(key, data, content_type, metadata)
-      return
-    write_kwargs: dict[str, Any] = {"mode": "create"}
+    if self._needs_newer_gcsfs:
+      raise ImportError(
+          f"Saving artifacts on GCS needs gcsfs {_MIN_GCSFS_VERSION} or newer."
+          " Upgrade it with `pip install -U gcsfs`."
+      )
+    write_kwargs: dict[str, Any] = {"mode": "create", "finalize_on_close": True}
     if content_type is not None:
       write_kwargs["content_type"] = content_type
     if metadata:
       write_kwargs["metadata"] = dict(metadata)
     self._fs.pipe_file(key, data, **write_kwargs)
-
-  def _is_rapid_bucket(self, key: str) -> bool:
-    """Returns True when ``key`` is in a Rapid bucket.
-
-    Rapid buckets report the ``ZONAL_HIERARCHICAL`` bucket type in gcsfs.
-    """
-    lookup = getattr(self._fs, "_sync_lookup_bucket_type", None)
-    split_path = getattr(self._fs, "split_path", None)
-    if not (callable(lookup) and callable(split_path)):
-      return False
-    bucket, _, _ = split_path(key)
-    return str(lookup(bucket)).endswith("ZONAL_HIERARCHICAL")
-
-  def _write_rapid(
-      self,
-      key: str,
-      data: bytes,
-      content_type: Optional[str],
-      metadata: Mapping[str, str],
-  ) -> None:
-    """Creates ``key`` on a Rapid bucket, then patches its metadata."""
-    reserved = sorted(_RAPID_SETXATTRS_RESERVED_KEYS & metadata.keys())
-    if reserved:
-      raise InputValidationError(
-          "custom_metadata keys are not supported on Rapid GCS buckets:"
-          f" {', '.join(reserved)}."
-      )
-    # ExtendedGcsFileSystem._pipe_file ignores mode="create", leaves objects
-    # unfinalized, and drops content_type and metadata during gRPC upload.
-    # Open with generation=0 (exclusive create) and finalize_on_close=True,
-    # then patch contentType (including GCS's HTTP octet-stream default) and
-    # metadata via setxattrs. The object is briefly visible without metadata
-    # between the two steps; gcsfs offers no single-step alternative.
-    stream = self._fs.open(key, "wb", generation=0, finalize_on_close=True)
-    try:
-      if data:
-        stream.write(data)
-      stream.close()
-    except Exception as exc:
-      # Prevent __del__() from calling close() to re-flush a failed stream.
-      stream.closed = True
-      if type(exc).__name__ in _RAPID_PRECONDITION_ERROR_NAMES:
-        raise FileExistsError(key) from exc
-      # The appendable writer is only set once the exclusive create
-      # succeeded, so the (unfinalized) object is ours to remove.
-      if getattr(stream, "aaow", None) is not None:
-        self._remove_failed_version(key)
-      raise
-    try:
-      self._fs.setxattrs(
-          key,
-          content_type=content_type or _DEFAULT_MIME_TYPE,
-          **metadata,
-      )
-    except Exception:
-      self._remove_failed_version(key)
-      raise
-
-  def _remove_failed_version(self, key: str) -> None:
-    """Best-effort removal of a version object left behind by a failed save.
-
-    A failed save must not leave a partial or metadata-less object that later
-    loads as a corrupt version. Removal errors are logged, not raised, so the
-    original failure is what the caller sees.
-    """
-    try:
-      self._fs.rm_file(key)
-    except Exception:  # pylint: disable=broad-exception-caught
-      logger.warning(
-          "Could not remove artifact version %s after a failed save.",
-          key,
-          exc_info=True,
-      )
-    self._fs.invalidate_cache(key)
 
 
 class _S3BackendAdapter(_BackendAdapter):
@@ -456,9 +481,9 @@ class _S3BackendAdapter(_BackendAdapter):
   turned into ``-``. ADK's own keys are mapped back, caller keys are not.
 
   S3 metadata must be ASCII. ADK's own values, such as display names and file
-  URIs, are percent-encoded so they round-trip. Caller metadata must be ASCII,
-  and caller keys that would read back as ADK's own keys or as each other are
-  rejected.
+  URIs, are percent-encoded so they round-trip. Caller keys must be HTTP header
+  names, and caller values printable ASCII without spaces at either end. Caller
+  keys that would read back as ADK's own keys or as each other are rejected.
 
   Reading one version takes two HeadObject requests, ``info()`` for content
   type and time and ``metadata()`` for user metadata, because s3fs returns them
@@ -470,9 +495,12 @@ class _S3BackendAdapter(_BackendAdapter):
   concurrent saves could replace the same version. A 409
   ``ConditionalRequestConflict`` from a concurrent conditional write is retried
   at the next version, like ``FileExistsError``.
+
+  ``s3fs``'s ``sign()`` creates presigned ``GetObject`` URLs.
   """
 
   stores_custom_metadata = True
+  signs_urls = True
 
   @override
   def from_info(self, key: str, info: Mapping[str, Any]) -> _ObjectMetadata:
@@ -514,20 +542,20 @@ class _S3BackendAdapter(_BackendAdapter):
       content_type: Optional[str],
       metadata: Mapping[str, str],
   ) -> None:
-    metadata = {
-        name: (
-            urllib.parse.quote(value, safe=_S3_SAFE_METADATA_CHARS)
-            if name in _INTERNAL_METADATA_KEYS
-            else value
-        )
-        for name, value in metadata.items()
+    write_kwargs: dict[str, Any] = {
+        "mode": "create",
+        # S3 would default to binary/octet-stream. Match GCS and Azure.
+        "ContentType": content_type or _DEFAULT_MIME_TYPE,
     }
-    self._validate_metadata(metadata)
-    write_kwargs: dict[str, Any] = {"mode": "create"}
-    if content_type is not None:
-      write_kwargs["ContentType"] = content_type
     if metadata:
-      write_kwargs["Metadata"] = dict(metadata)
+      write_kwargs["Metadata"] = _encode_ascii_metadata(
+          metadata,
+          store="S3",
+          key_rule="HTTP header name",
+          is_valid_key=_HTTP_TOKEN_PATTERN.fullmatch,
+          store_key=lambda key: key.lower().replace("_", "-"),
+          reserved=_S3_INTERNAL_METADATA_KEYS,
+      )
     try:
       self._fs.pipe_file(key, data, **write_kwargs)
     except OSError as exc:
@@ -537,38 +565,6 @@ class _S3BackendAdapter(_BackendAdapter):
       if response.get("Error", {}).get("Code") == "ConditionalRequestConflict":
         raise FileExistsError(key) from exc
       raise
-
-  @staticmethod
-  def _validate_metadata(metadata: Mapping[str, str]) -> None:
-    """Rejects metadata that S3 cannot store or would read back differently."""
-    for key, value in metadata.items():
-      # botocore raises ParamValidationError on non-ASCII metadata.
-      if not (key.isascii() and value.isascii()):
-        raise InputValidationError(
-            "custom_metadata keys and values must be ASCII on S3, got"
-            f" {key!r}: {value!r}."
-        )
-    s3_keys = {key: key.lower().replace("_", "-") for key in metadata}
-    reserved = sorted(
-        key
-        for key, s3_key in s3_keys.items()
-        if key not in _INTERNAL_METADATA_KEYS
-        and s3_key in _S3_INTERNAL_METADATA_KEYS
-    )
-    if reserved:
-      raise InputValidationError(
-          "custom_metadata keys would read back as ADK keys on S3:"
-          f" {', '.join(reserved)}."
-      )
-    counts = collections.Counter(s3_keys.values())
-    merged = sorted(
-        key for key, s3_key in s3_keys.items() if counts[s3_key] > 1
-    )
-    if merged:
-      raise InputValidationError(
-          "custom_metadata keys would read back as the same key on S3:"
-          f" {', '.join(merged)}."
-      )
 
 
 class _AzureBackendAdapter(_BackendAdapter):
@@ -589,9 +585,13 @@ class _AzureBackendAdapter(_BackendAdapter):
   if a key is not an identifier, a value is not printable ASCII or has spaces
   at either end, or a key matches ADK's or adlfs's own keys or another caller
   key, ignoring case.
+
+  ``adlfs``'s ``sign()`` creates read-only SAS URLs, which needs an account key
+  or a connection string with one.
   """
 
   stores_custom_metadata = True
+  signs_urls = True
 
   def __init__(self, fs: fsspec.AbstractFileSystem) -> None:
     super().__init__(fs)
@@ -654,7 +654,16 @@ class _AzureBackendAdapter(_BackendAdapter):
           "Saving artifacts on Azure needs adlfs 2026.8.0 or newer. Upgrade it"
           " with `pip install -U adlfs`."
       )
-    open_kwargs: dict[str, Any] = {"metadata": _to_azure_metadata(metadata)}
+    open_kwargs: dict[str, Any] = {
+        "metadata": _encode_ascii_metadata(
+            metadata,
+            store="Azure",
+            key_rule="C# identifier",
+            is_valid_key=_AZURE_METADATA_KEY_PATTERN.fullmatch,
+            store_key=str.lower,
+            reserved=_AZURE_RESERVED_METADATA_KEYS,
+        )
+    }
     if content_type is not None:
       open_kwargs["content_settings"] = {"content_type": content_type}
     stream = self._fs.open(key, "xb", **open_kwargs)

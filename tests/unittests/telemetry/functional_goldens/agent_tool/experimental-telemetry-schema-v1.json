@@ -9,7 +9,8 @@
         "attributes": {
           "gen_ai.operation.name": "invoke_workflow",
           "gen_ai.conversation.id": "PRESENT",
-          "gen_ai.workflow.name": "my_agent_tool_workflow"
+          "gen_ai.workflow.name": "my_agent_tool_workflow",
+          "gcp.vertex.agent.invocation_id": "PRESENT"
         },
         "status": "UNSET",
         "children": [
@@ -509,6 +510,17 @@
           "gen_ai.workflow.name": "my_agent_tool_workflow"
         },
         "value": 408
+      }
+    ],
+    "gen_ai.client.inference.duration": [
+      {
+        "attributes": {
+          "gen_ai.operation.name": "generate_content",
+          "gen_ai.provider.name": "gcp.gemini",
+          "gen_ai.request.model": "gemini-2.5-flash",
+          "gen_ai.response.model": "gemini-2.5-flash"
+        },
+        "value": "PRESENT"
       }
     ],
     "gen_ai.client.inference.operation.input_tokens": [
