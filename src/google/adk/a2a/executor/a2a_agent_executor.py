@@ -33,6 +33,7 @@ from google.adk.sessions.session import Session
 from typing_extensions import override
 
 from .. import _compat
+from ...agents.llm.task._finish_task_tool import without_nested_finish_task
 from ...events.event import Event
 from ...utils._error_reporting import report_error
 from ..agent.interceptors.new_integration_extension import _NEW_A2A_ADK_INTEGRATION_EXTENSION
@@ -284,8 +285,13 @@ class A2aAgentExecutor(AgentExecutor):
 
     async def _on_event(adk_event: Event) -> None:
       nonlocal aborted, last_adk_event
+      # Before last_adk_event: a nested finish_task is not this task.
+      forwarded = without_nested_finish_task(adk_event)
+      if forwarded is None:
+        return
+      adk_event = forwarded
       last_adk_event = adk_event
-      if adk_event and _is_abort_adk_event(adk_event):
+      if _is_abort_adk_event(adk_event):
         aborted = True
       error_tracker.observe(adk_event)
       is_error_event = _is_error_event(adk_event)
