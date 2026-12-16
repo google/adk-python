@@ -26,11 +26,14 @@ from fastapi.openapi.models import OAuthFlowAuthorizationCode
 from fastapi.openapi.models import OAuthFlowClientCredentials
 from fastapi.openapi.models import OAuthFlows
 from fastapi.openapi.models import OpenIdConnect
+from google.adk.auth.auth_credential import _redact_credential_secrets
 from google.adk.auth.auth_credential import AuthCredential
 from google.adk.auth.auth_credential import AuthCredentialTypes
 from google.adk.auth.auth_credential import HttpAuth
 from google.adk.auth.auth_credential import HttpCredentials
 from google.adk.auth.auth_credential import OAuth2Auth
+from google.adk.auth.auth_credential import ServiceAccount
+from google.adk.auth.auth_credential import ServiceAccountCredential
 from google.adk.auth.auth_handler import AuthHandler
 from google.adk.auth.auth_schemes import OpenIdConnectWithConfig
 from google.adk.auth.auth_tool import AuthConfig
@@ -514,6 +517,28 @@ class TestGenerateAuthUri:
       handler.generate_auth_uri()
 
 
+def _service_account_credential() -> AuthCredential:
+  return AuthCredential(
+      auth_type=AuthCredentialTypes.SERVICE_ACCOUNT,
+      service_account=ServiceAccount(
+          service_account_credential=ServiceAccountCredential(
+              type="service_account",
+              project_id="test_project",
+              private_key_id="test_key_id",
+              private_key="-----BEGIN PRIVATE KEY-----test",
+              client_email="test@example.com",
+              client_id="test_client_id",
+              auth_uri="https://example.com/o/oauth2/auth",
+              token_uri="https://example.com/token",
+              auth_provider_x509_cert_url="https://example.com/certs",
+              client_x509_cert_url="https://example.com/x509",
+              universe_domain="example.com",
+          ),
+          scopes=["https://example.com/auth/cloud-platform"],
+      ),
+  )
+
+
 class TestGenerateAuthRequest:
   """Tests for the generate_auth_request method."""
 
@@ -570,6 +595,91 @@ class TestGenerateAuthRequest:
     assert requested_http.credentials.token is None
     assert requested_http.additional_headers is None
     assert requested_http.credentials.username == "test_user"
+
+  def test_service_account_credential_is_not_requested(self):
+    """The service account credential belongs to the agent, so it is dropped."""
+    config = AuthConfig(
+        auth_scheme=APIKey(**{"name": "test_api_key", "in": APIKeyIn.header}),
+        raw_auth_credential=_service_account_credential(),
+    )
+
+    result = AuthHandler(config).generate_auth_request()
+
+    assert result.raw_auth_credential.service_account is None
+    configured = (
+        config.raw_auth_credential.service_account.service_account_credential
+    )
+    assert configured.private_key == "-----BEGIN PRIVATE KEY-----test"
+
+  def test_service_account_default_credential_is_not_requested(self):
+    """An ADC service account config is dropped from the auth request too."""
+    config = AuthConfig(
+        auth_scheme=APIKey(**{"name": "test_api_key", "in": APIKeyIn.header}),
+        raw_auth_credential=AuthCredential(
+            auth_type=AuthCredentialTypes.SERVICE_ACCOUNT,
+            service_account=ServiceAccount(use_default_credential=True),
+        ),
+    )
+
+    result = AuthHandler(config).generate_auth_request()
+
+    assert result.raw_auth_credential.service_account is None
+    assert config.raw_auth_credential.service_account.use_default_credential
+
+  def test_oauth2_tokens_and_codes_are_not_requested(self, oauth2_auth_scheme):
+    """Pre-configured OAuth2 tokens and codes are not sent out in requests."""
+    credential = AuthCredential(
+        auth_type=AuthCredentialTypes.OAUTH2,
+        oauth2=OAuth2Auth(
+            client_id="mock_client_id",
+            client_secret="mock_client_secret",
+            redirect_uri="https://example.com/callback",
+            access_token="mock_access_token",
+            refresh_token="mock_refresh_token",
+            id_token="mock_id_token",
+            auth_code="mock_auth_code",
+            auth_response_uri=(
+                "https://example.com/callback?code=mock_auth_code"
+            ),
+        ),
+    )
+    config = AuthConfig(
+        auth_scheme=oauth2_auth_scheme,
+        raw_auth_credential=credential,
+    )
+
+    result = AuthHandler(config).generate_auth_request()
+
+    assert result.exchanged_auth_credential.oauth2.auth_uri is not None
+    for requested in (
+        result.raw_auth_credential.oauth2,
+        result.exchanged_auth_credential.oauth2,
+    ):
+      assert requested.access_token is None
+      assert requested.refresh_token is None
+      assert requested.id_token is None
+      assert requested.auth_code is None
+      assert requested.auth_response_uri is None
+      assert requested.client_secret is None
+      assert requested.client_id == "mock_client_id"
+    assert config.raw_auth_credential.oauth2.access_token == "mock_access_token"
+    assert config.raw_auth_credential.oauth2.auth_code == "mock_auth_code"
+
+  def test_requested_config_round_trips_through_validation(self):
+    """A redacted request validates directly and after API-server redaction."""
+    config = AuthConfig(
+        auth_scheme=APIKey(**{"name": "test_api_key", "in": APIKeyIn.header}),
+        raw_auth_credential=_service_account_credential(),
+    )
+
+    result = AuthHandler(config).generate_auth_request()
+    serialized = result.model_dump(
+        mode="json", exclude_none=True, by_alias=True
+    )
+    for payload in (serialized, _redact_credential_secrets(serialized)):
+      echoed = AuthConfig.model_validate(payload)
+      assert echoed.credential_key == result.credential_key
+      assert echoed.raw_auth_credential.service_account is None
 
   def test_with_existing_auth_uri(self, auth_config_with_exchanged):
     """Test when auth_uri already exists in exchanged credential."""
@@ -917,6 +1027,49 @@ class TestGetAuthResponse:
     # The exchanged token is kept, the secret that exchanged it is not.
     assert state[credential_key].oauth2.access_token == "mock_access_token"
     assert state[credential_key].oauth2.client_secret is None
+
+  @patch("google.adk.auth.oauth2_credential_util.OAuth2Session")
+  def test_exchanges_user_code_when_raw_config_had_preconfigured_token(
+      self, mock_oauth2_session, oauth2_auth_scheme
+  ):
+    """Resume exchanges the user's code instead of reusing a stripped token."""
+    raw_credential = AuthCredential(
+        auth_type=AuthCredentialTypes.OAUTH2,
+        oauth2=OAuth2Auth(
+            client_id="mock_client_id",
+            client_secret="mock_client_secret",
+            redirect_uri="https://example.com/callback",
+            access_token="preconfigured_access_token",
+            refresh_token="preconfigured_refresh_token",
+        ),
+    )
+    config = AuthConfig(
+        auth_scheme=oauth2_auth_scheme,
+        raw_auth_credential=raw_credential,
+    )
+    requested = AuthHandler(config).generate_auth_request()
+    assert requested.exchanged_auth_credential.oauth2.access_token is None
+
+    echoed = requested.exchanged_auth_credential.model_copy(deep=True)
+    echoed.oauth2.auth_code = "user_auth_code"
+    echoed.oauth2.auth_response_uri = (
+        "https://example.com/callback?code=user_auth_code"
+    )
+    state = MockState()
+    state["temp:" + config.credential_key] = echoed
+
+    mock_client = Mock()
+    mock_oauth2_session.return_value = mock_client
+    mock_client.fetch_token.return_value = OAuth2Token(
+        {"access_token": "exchanged_user_token"}
+    )
+
+    result = AuthHandler(config).get_auth_response(state)
+
+    assert result.oauth2.access_token == "exchanged_user_token"
+    assert mock_oauth2_session.call_args[0][0] == "mock_client_id"
+    assert mock_oauth2_session.call_args[0][1] == "mock_client_secret"
+    mock_client.fetch_token.assert_called_once()
 
   @patch("google.adk.auth.oauth2_credential_util.OAuth2Session")
   def test_get_auth_response_exchanges_public_client(

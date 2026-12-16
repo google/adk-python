@@ -24,6 +24,9 @@ from unittest import mock
 from unittest.mock import AsyncMock
 
 from google.adk import version
+from google.adk.features._feature_registry import FeatureName
+from google.adk.features._feature_registry import temporary_feature_override
+from google.adk.flows.llm_flows.context import _fencing
 from google.adk.models.apigee_llm import ApigeeLlm
 from google.adk.models.apigee_llm import ChatCompletionsResponseHandler
 from google.adk.models.apigee_llm import CompletionsHTTPClient
@@ -717,6 +720,78 @@ async def test_generate_content_async_dispatch_to_completions_client(
     ]
     mock_completions_generate_content.assert_called_once()
     mock_genai_client.assert_not_called()
+
+
+_WEATHER_DECLARATION = types.FunctionDeclaration(
+    name='get_weather',
+    description='Gets the weather.',
+    response_json_schema={
+        'type': 'object',
+        'properties': {'temp_c': {'type': 'number'}},
+    },
+)
+
+
+@pytest.mark.asyncio
+async def test_chat_completions_omits_output_schema_by_default():
+  """The output schema stays out of the description unless the flag is on."""
+  description = await _sent_tool_description(_WEATHER_DECLARATION)
+
+  assert description == 'Gets the weather.'
+
+
+@pytest.mark.asyncio
+async def test_chat_completions_fences_schema_for_fenced_tool():
+  """A tool marked fenced on the request gets its schema fenced."""
+  declaration = types.FunctionDeclaration(
+      name='mcp_tool',
+      response_json_schema={'type': 'object', 'title': 'T'},
+  )
+
+  with temporary_feature_override(
+      FeatureName.TOOL_OUTPUT_SCHEMA_IN_DESCRIPTION, True
+  ):
+    description = await _sent_tool_description(declaration, fenced=True)
+
+  assert description == (
+      f'{_fencing.UNTRUSTED_TOOL_DESCRIPTION_BEGIN}\nReturns a JSON object'
+      ' conforming to this schema: {"title":"T","type":"object"}'
+      f'\n{_fencing.UNTRUSTED_TOOL_DESCRIPTION_END}'
+  )
+
+
+@pytest.mark.asyncio
+async def test_chat_completions_appends_output_schema_when_enabled():
+  """With the flag on, the output schema is rendered into the description."""
+  with temporary_feature_override(
+      FeatureName.TOOL_OUTPUT_SCHEMA_IN_DESCRIPTION, True
+  ):
+    description = await _sent_tool_description(_WEATHER_DECLARATION)
+
+  assert description == (
+      'Gets the weather.\nReturns a JSON object conforming to this schema:'
+      ' {"properties":{"temp_c":{"type":"number"}},"type":"object"}'
+  )
+
+
+@pytest.mark.asyncio
+async def test_chat_completions_omits_output_schema_over_length_limit():
+  """A schema that would exceed OpenAI's description ceiling is dropped."""
+  declaration = types.FunctionDeclaration(
+      name='big',
+      description='desc',
+      response_json_schema={
+          'type': 'object',
+          'properties': {'k': {'type': 'string', 'description': 'x' * 1000}},
+      },
+  )
+
+  with temporary_feature_override(
+      FeatureName.TOOL_OUTPUT_SCHEMA_IN_DESCRIPTION, True
+  ):
+    description = await _sent_tool_description(declaration)
+
+  assert description == 'desc'
 
 
 @pytest.mark.asyncio
@@ -1529,3 +1604,35 @@ async def test_completions_http_client_retries_transient_status_by_default(
 
   assert http_client.post.await_count == 2
   assert _response_parts(responses[0])[0].text == 'recovered'
+
+
+async def _sent_tool_description(
+    declaration: types.FunctionDeclaration, *, fenced: bool = False
+) -> str:
+  """Returns the tool description CompletionsHTTPClient sends for a declaration."""
+  request = LlmRequest(
+      model='apigee/openai/gpt-4o',
+      contents=[],
+      config=types.GenerateContentConfig(
+          tools=[types.Tool(function_declarations=[declaration])]
+      ),
+  )
+  if fenced:
+    request._mark_tool_fenced(declaration.name)  # pylint: disable=protected-access
+  response = mock.create_autospec(httpx.Response, instance=True)
+  response.json.return_value = {
+      'choices': [{
+          'message': {'role': 'assistant', 'content': 'Done'},
+          'finish_reason': 'stop',
+      }]
+  }
+  http_client = mock.create_autospec(httpx.AsyncClient, instance=True)
+  http_client.post.return_value = response
+  with mock.patch(
+      'google.adk.models.apigee_llm.httpx.AsyncClient',
+      return_value=http_client,
+  ):
+    client = CompletionsHTTPClient(base_url=PROXY_URL)
+    _ = [item async for item in client.generate_content_async(request, False)]
+  _, call_kwargs = http_client.post.await_args
+  return call_kwargs['json']['tools'][0]['function']['description']

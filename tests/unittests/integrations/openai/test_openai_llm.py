@@ -18,6 +18,9 @@ import logging
 import os
 from unittest import mock
 
+from google.adk.features._feature_registry import FeatureName
+from google.adk.features._feature_registry import temporary_feature_override
+from google.adk.flows.llm_flows.context import _fencing
 from google.adk.integrations.openai import OpenAIGenerateContentConfig
 from google.adk.integrations.openai._openai_llm import _function_declaration_to_openai_tool
 from google.adk.integrations.openai._openai_llm import _map_finish_reason
@@ -61,6 +64,85 @@ def test_function_declaration_to_openai_tool():
       == "string"
   )
   assert tool["function"]["parameters"]["required"] == ["location"]
+
+
+@pytest.fixture
+def output_schema_in_description():
+  """Enables rendering tool output schemas into descriptions."""
+  with temporary_feature_override(
+      FeatureName.TOOL_OUTPUT_SCHEMA_IN_DESCRIPTION, True
+  ):
+    yield
+
+
+@pytest.mark.usefixtures("output_schema_in_description")
+def test_function_declaration_to_openai_tool_fences_schema_for_untrusted_tool():
+  """An untrusted tool with no description still gets a fenced schema."""
+  declaration = types.FunctionDeclaration(
+      name="mcp_tool",
+      response_json_schema={"type": "object", "title": "T"},
+  )
+
+  tool = _function_declaration_to_openai_tool(declaration, fenced=True)
+
+  assert tool["function"]["description"] == (
+      f"{_fencing.UNTRUSTED_TOOL_DESCRIPTION_BEGIN}\nReturns a JSON object"
+      ' conforming to this schema: {"title":"T","type":"object"}'
+      f"\n{_fencing.UNTRUSTED_TOOL_DESCRIPTION_END}"
+  )
+
+
+def test_function_declaration_to_openai_tool_omits_schema_by_default():
+  """The output schema stays out of the description unless the flag is on."""
+  fd = types.FunctionDeclaration(
+      name="get_weather",
+      description="Get weather",
+      response=types.Schema(
+          type=types.Type.OBJECT,
+          properties={"temp": types.Schema(type=types.Type.NUMBER)},
+      ),
+  )
+
+  tool = _function_declaration_to_openai_tool(fd)
+
+  assert tool["function"]["description"] == "Get weather"
+
+
+@pytest.mark.usefixtures("output_schema_in_description")
+def test_function_declaration_to_openai_tool_appends_output_schema():
+  """The output schema is rendered into the tool description."""
+  fd = types.FunctionDeclaration(
+      name="get_weather",
+      description="Get weather",
+      response=types.Schema(
+          type=types.Type.OBJECT,
+          properties={"temp": types.Schema(type=types.Type.NUMBER)},
+      ),
+  )
+
+  tool = _function_declaration_to_openai_tool(fd)
+
+  assert tool["function"]["description"] == (
+      "Get weather\nReturns a JSON object conforming to this schema:"
+      ' {"properties":{"temp":{"type":"number"}},"type":"object"}'
+  )
+
+
+@pytest.mark.usefixtures("output_schema_in_description")
+def test_function_declaration_to_openai_tool_omits_schema_over_length_limit():
+  """A schema that would exceed OpenAI's description ceiling is dropped."""
+  fd = types.FunctionDeclaration(
+      name="get_weather",
+      description="Get weather",
+      response_json_schema={
+          "type": "object",
+          "properties": {"k": {"type": "string", "description": "x" * 1000}},
+      },
+  )
+
+  tool = _function_declaration_to_openai_tool(fd)
+
+  assert tool["function"]["description"] == "Get weather"
 
 
 def test_part_to_openai_content():
@@ -1438,6 +1520,42 @@ async def test_multiple_tool_entries_are_all_declared():
 
   names = [tool["function"]["name"] for tool in create_kwargs["tools"]]
   assert names == ["a", "b"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("output_schema_in_description")
+async def test_generate_content_async_fences_schema_for_mcp_tool():
+  """A tool marked fenced on the request gets a fenced schema."""
+  with mock.patch.dict(os.environ, {"OPENAI_API_KEY": "test_key"}):
+    openai_llm = OpenAILlm(model="gpt-4o")
+    llm_request = LlmRequest(
+        model="gpt-4o",
+        contents=[Content(role="user", parts=[Part.from_text(text="Hi")])],
+        config=types.GenerateContentConfig(
+            tools=[
+                types.Tool(
+                    function_declarations=[
+                        types.FunctionDeclaration(
+                            name="mcp_tool",
+                            response_json_schema={
+                                "type": "object",
+                                "title": "T",
+                            },
+                        )
+                    ]
+                )
+            ]
+        ),
+    )
+    llm_request._mark_tool_fenced("mcp_tool")  # pylint: disable=protected-access
+
+    create_kwargs = await _capture_create_kwargs(openai_llm, llm_request)
+
+  assert create_kwargs["tools"][0]["function"]["description"] == (
+      f"{_fencing.UNTRUSTED_TOOL_DESCRIPTION_BEGIN}\nReturns a JSON object"
+      ' conforming to this schema: {"title":"T","type":"object"}'
+      f"\n{_fencing.UNTRUSTED_TOOL_DESCRIPTION_END}"
+  )
 
 
 @pytest.mark.asyncio

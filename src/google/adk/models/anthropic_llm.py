@@ -53,7 +53,10 @@ from pydantic import PrivateAttr
 from typing_extensions import override
 
 from . import _prompt_cache
+from ..features import FeatureName
+from ..features import is_feature_enabled
 from ..utils import _json_utils
+from ..utils import _schema_utils
 from ..utils import streaming_utils
 from ..utils._dependency import missing_extra
 from ..utils._google_client_headers import get_tracking_headers
@@ -1109,6 +1112,8 @@ def message_to_generate_content_response(
 
 def function_declaration_to_tool_param(
     function_declaration: types.FunctionDeclaration,
+    *,
+    fenced: bool = False,
 ) -> anthropic_types.ToolParam:
   """Converts a function declaration to an Anthropic tool param."""
   assert function_declaration.name
@@ -1135,9 +1140,14 @@ def function_declaration_to_tool_param(
       input_schema["required"] = required_params
     lowercase_schema_types(input_schema)
 
+  description = function_declaration.description or ""
+  if is_feature_enabled(FeatureName.TOOL_OUTPUT_SCHEMA_IN_DESCRIPTION):
+    description = _schema_utils.append_response_schema_to_description(
+        description, function_declaration, fenced=fenced
+    )
   return anthropic_types.ToolParam(
       name=function_declaration.name,
-      description=function_declaration.description or "",
+      description=description,
       input_schema=input_schema,
   )
 
@@ -1621,8 +1631,11 @@ class AnthropicLlm(BaseLlm):
               configured_tool.function_declarations or []
           )
     if function_declarations:
+      fenced_names = _schema_utils.fenced_tool_names(llm_request)
       tools = [
-          function_declaration_to_tool_param(tool)
+          function_declaration_to_tool_param(
+              tool, fenced=tool.name in fenced_names
+          )
           for tool in function_declarations
       ]
     thinking = _build_anthropic_thinking_param(llm_request.config)

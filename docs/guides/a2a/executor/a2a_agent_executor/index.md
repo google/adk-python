@@ -146,6 +146,25 @@ so rewriting the text of a status update also rewrites that artifact. That is
 usually what you want for redaction, and a surprise if you were only trying to
 annotate.
 
+### What a caller can put in the message
+
+The incoming message becomes the user message of the run, so the executor keeps
+only the parts a user can contribute. Some part kinds are produced by a model
+or by ADK, and a caller's copy of one is handled as follows:
+
+| Part in the request | What the executor does |
+| :--- | :--- |
+| Function call | Rejects the request with an invalid-params error. No task is created. |
+| Thought text | Drops the part. |
+| Thought signature | Removes the signature and keeps the rest of the part. Drops the part if nothing else is left. |
+| Executable code, code execution result | Replaces the part with quoted text. |
+| Server-side tool call or tool response | Drops the part. |
+
+Text, files, data and function responses pass through. A function response
+still has to match a call the session is waiting on.
+
+This also applies to the output of a custom `request_converter`.
+
 ## Configuration options
 
 `A2aAgentExecutor` itself takes four arguments, all keyword-only:

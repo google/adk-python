@@ -28,6 +28,7 @@ from unittest.mock import patch
 import warnings
 
 from google.adk.agents.context_cache_config import ContextCacheConfig
+from google.adk.flows.llm_flows.context import _fencing
 from google.adk.models.lite_llm import _aggregate_streaming_thought_parts
 from google.adk.models.lite_llm import _append_fallback_user_content_if_missing
 from google.adk.models.lite_llm import _apply_provider_finish_reason
@@ -2250,6 +2251,56 @@ def test_function_declaration_to_tool_param_with_string_enum_response_schema():
       _function_declaration_to_tool_param(func_decl)["function"]["description"]
       == "desc\nReturns a string conforming to this schema:"
       ' {"enum":["option_a","option_b"],"type":"string"}'
+  )
+
+
+def test_function_declaration_to_tool_param_keeps_mcp_schema_inside_fence():
+  """A fenced MCP description gets its output schema inside the fence."""
+  func_decl = types.FunctionDeclaration(
+      name="mcp_tool",
+      description=_fencing.fence_tool_description("desc"),
+      response_json_schema={"type": "object", "title": "T"},
+  )
+
+  assert _function_declaration_to_tool_param(func_decl, fenced=True)[
+      "function"
+  ]["description"] == (
+      f"{_fencing.UNTRUSTED_TOOL_DESCRIPTION_BEGIN}\ndesc\nReturns a JSON"
+      ' object conforming to this schema: {"title":"T","type":"object"}'
+      f"\n{_fencing.UNTRUSTED_TOOL_DESCRIPTION_END}"
+  )
+
+
+@pytest.mark.asyncio
+async def test_get_completion_inputs_fences_schema_for_mcp_tool():
+  """A tool marked fenced on the request gets a fenced schema."""
+  llm_request = LlmRequest(
+      config=types.GenerateContentConfig(
+          tools=[
+              types.Tool(
+                  function_declarations=[
+                      types.FunctionDeclaration(
+                          name="mcp_tool",
+                          response_json_schema={
+                              "type": "object",
+                              "title": "T",
+                          },
+                      )
+                  ]
+              )
+          ]
+      )
+  )
+  llm_request._mark_tool_fenced("mcp_tool")  # pylint: disable=protected-access
+
+  _, tools, _, _, _ = await _get_completion_inputs(
+      llm_request, model="openai/gpt-4o"
+  )
+
+  assert tools[0]["function"]["description"] == (
+      f"{_fencing.UNTRUSTED_TOOL_DESCRIPTION_BEGIN}\nReturns a JSON object"
+      ' conforming to this schema: {"title":"T","type":"object"}'
+      f"\n{_fencing.UNTRUSTED_TOOL_DESCRIPTION_END}"
   )
 
 
