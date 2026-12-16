@@ -47,6 +47,7 @@ from google.genai.interactions import InteractionCompletedEvent
 from google.genai.interactions import InteractionCreatedEvent
 from google.genai.interactions import InteractionSSEEvent
 from google.genai.interactions import InteractionSseEventInteraction
+from google.genai.interactions import InteractionStatusUpdate
 from google.genai.interactions import ModelOutputStep
 from google.genai.interactions import StepDelta
 from google.genai.interactions import StepDeltaMetadata
@@ -1619,6 +1620,78 @@ class TestConvertInteractionToLlmResponse:
     assert result.error_message == 'Bad request'
 
   @pytest.mark.parametrize(
+      ('status', 'expected_code', 'expected_message'),
+      [
+          ('failed', 'UNKNOWN_ERROR', 'Unknown error'),
+          ('cancelled', 'CANCELLED', 'Interaction ended with status cancelled'),
+          (
+              'budget_exceeded',
+              'BUDGET_EXCEEDED',
+              'Interaction ended with status budget_exceeded',
+          ),
+      ],
+  )
+  def test_unsuccessful_status_response_is_error(
+      self, status, expected_code, expected_message
+  ) -> None:
+    """An interaction that ended early is an error that keeps its usage."""
+    interaction = _interaction_with_status(
+        status, text='Partial answer'
+    ).model_copy(
+        update={'usage': Usage(total_input_tokens=12, total_output_tokens=7)}
+    )
+
+    result = interactions_utils.convert_interaction_to_llm_response(interaction)
+
+    assert result.error_code == expected_code
+    assert result.error_message == expected_message
+    assert result.content is None
+    assert result.finish_reason is None
+    assert result.usage_metadata.prompt_token_count == 12
+    assert result.usage_metadata.candidates_token_count == 7
+
+  def test_incomplete_response_keeps_truncated_output(self) -> None:
+    """An interaction cut off at max_output_tokens keeps its output."""
+    result = interactions_utils.convert_interaction_to_llm_response(
+        _interaction_with_status('incomplete', text='Partial answer')
+    )
+
+    assert result.error_code is None
+    assert result.error_message is None
+    assert result.content.parts[0].text == 'Partial answer'
+    assert result.finish_reason == types.FinishReason.MAX_TOKENS
+    assert result.turn_complete is True
+
+  def test_incomplete_response_without_output_is_error(self) -> None:
+    """A truncated interaction with no output reports MAX_TOKENS as an error."""
+    result = interactions_utils.convert_interaction_to_llm_response(
+        _interaction_with_status('incomplete')
+    )
+
+    assert result.error_code == types.FinishReason.MAX_TOKENS
+    assert result.error_message
+    assert result.content is None
+    assert result.finish_reason == types.FinishReason.MAX_TOKENS
+    assert result.turn_complete is True
+
+  def test_incomplete_response_with_only_thoughts_is_error(self) -> None:
+    """A truncated interaction with only thoughts reports MAX_TOKENS."""
+    interaction = _interaction_with_status('incomplete')
+    interaction.steps = [
+        ThoughtStep(
+            type='thought',
+            signature=base64.b64encode(b'sig-bytes').decode('utf-8'),
+        )
+    ]
+
+    result = interactions_utils.convert_interaction_to_llm_response(interaction)
+
+    assert result.error_code == types.FinishReason.MAX_TOKENS
+    assert result.error_message
+    assert result.content.parts[0].thought is True
+    assert result.finish_reason == types.FinishReason.MAX_TOKENS
+
+  @pytest.mark.parametrize(
       ('errors', 'expected_code', 'expected_message'),
       [
           pytest.param(
@@ -3063,6 +3136,182 @@ class TestConvertInteractionEventToLlmResponse:
     assert result is not None
     assert result.error_code == 'UNKNOWN_ERROR'
     assert result.interaction_id == 'int_failed'
+
+  @pytest.mark.parametrize(
+      ('status', 'event_usage', 'expected_code', 'expected_input_tokens'),
+      [
+          ('failed', Usage(total_input_tokens=12), 'UNKNOWN_ERROR', 12),
+          ('cancelled', Usage(total_input_tokens=12), 'CANCELLED', 12),
+          (
+              'budget_exceeded',
+              Usage(total_input_tokens=12),
+              'BUDGET_EXCEEDED',
+              12,
+          ),
+          ('failed', None, 'UNKNOWN_ERROR', 5),
+      ],
+  )
+  def test_status_update_unsuccessful_is_error(
+      self, status, event_usage, expected_code, expected_input_tokens
+  ):
+    """An unsuccessful status update is an error carrying the best usage."""
+    result = interactions_utils.convert_interaction_event_to_llm_response(
+        InteractionStatusUpdate(
+            event_type='interaction.status_update',
+            interaction_id='int_failed',
+            status=status,
+            usage=event_usage,
+        ),
+        interactions_utils._StreamState(
+            total_usage=Usage(total_input_tokens=5)
+        ),
+        interaction_id='int_failed',
+    )
+    assert result.error_code == expected_code
+    assert result.turn_complete is True
+    assert result.interaction_id == 'int_failed'
+    assert result.usage_metadata.prompt_token_count == expected_input_tokens
+
+  def test_completed_event_after_unsuccessful_status_update_returns_none(
+      self,
+  ):
+    """A completed event after an error status update is not reported again."""
+    state = interactions_utils._StreamState()
+    first = interactions_utils.convert_interaction_event_to_llm_response(
+        InteractionStatusUpdate(
+            event_type='interaction.status_update',
+            interaction_id='int_1',
+            status='cancelled',
+        ),
+        state,
+        interaction_id='int_1',
+    )
+    second = interactions_utils.convert_interaction_event_to_llm_response(
+        InteractionCompletedEvent(
+            event_type='interaction.completed',
+            interaction=InteractionSseEventInteraction(
+                id='int_1', status='cancelled', steps=[]
+            ),
+        ),
+        state,
+        interaction_id='int_1',
+    )
+    assert first.error_code == 'CANCELLED'
+    assert second is None
+
+  @pytest.mark.parametrize('status', ['in_progress', 'incomplete'])
+  def test_status_update_not_an_error_returns_none(self, status):
+    """A status update that is not an error yields no response."""
+    result = interactions_utils.convert_interaction_event_to_llm_response(
+        InteractionStatusUpdate(
+            event_type='interaction.status_update',
+            interaction_id='int_ok',
+            status=status,
+        ),
+        interactions_utils._StreamState(),
+        interaction_id='int_ok',
+    )
+    assert result is None
+
+  @pytest.mark.parametrize(
+      ('status', 'expected_code', 'expected_finish_reason'),
+      [
+          ('failed', 'UNKNOWN_ERROR', None),
+          ('cancelled', 'CANCELLED', None),
+          ('budget_exceeded', 'BUDGET_EXCEEDED', None),
+          ('completed', None, types.FinishReason.STOP),
+          ('incomplete', None, types.FinishReason.MAX_TOKENS),
+          ('in_progress', None, None),
+      ],
+  )
+  def test_completed_event_after_streamed_parts(
+      self, status, expected_code, expected_finish_reason, caplog
+  ):
+    """Streamed parts are returned only when the interaction finished a turn."""
+    state = interactions_utils._StreamState()
+    for event in (
+        StepDelta(
+            event_type='step.delta',
+            index=0,
+            delta={'type': 'text', 'text': 'Partial answer'},
+        ),
+        StepStart(
+            event_type='step.start',
+            index=1,
+            step=FunctionCallStep(
+                type='function_call',
+                id='call_1',
+                name='get_weather',
+                arguments={},
+            ),
+        ),
+        StepDelta(
+            event_type='step.delta',
+            index=1,
+            delta={'type': 'arguments_delta', 'arguments': '{"city": "Paris"}'},
+        ),
+        StepStop(event_type='step.stop', index=1),
+    ):
+      interactions_utils.convert_interaction_event_to_llm_response(
+          event, state, interaction_id='int_1'
+      )
+    caplog.set_level(logging.WARNING, logger=interactions_utils.logger.name)
+    result = interactions_utils.convert_interaction_event_to_llm_response(
+        InteractionCompletedEvent(
+            event_type='interaction.completed',
+            interaction=InteractionSseEventInteraction(
+                id='int_1',
+                status=status,
+                steps=[],
+                usage=Usage(total_input_tokens=12, total_output_tokens=7),
+            ),
+        ),
+        state,
+        interaction_id='int_1',
+    )
+    assert result.error_code == expected_code
+    assert result.finish_reason == expected_finish_reason
+    assert result.interaction_id == 'int_1'
+    assert result.usage_metadata.prompt_token_count == 12
+    if expected_finish_reason is None:
+      assert result.content is None
+    else:
+      assert result.content.parts[0].text == 'Partial answer'
+      assert result.content.parts[1].function_call.name == 'get_weather'
+    discarded = any(
+        'discarded 2 streamed part(s)' in r.getMessage() for r in caplog.records
+    )
+    assert discarded == (status == 'in_progress')
+
+  def test_completed_event_incomplete_after_only_thoughts_is_error(self):
+    """A truncated stream with only a thought signature reports MAX_TOKENS."""
+    state = interactions_utils._StreamState()
+    interactions_utils.convert_interaction_event_to_llm_response(
+        StepDelta(
+            event_type='step.delta',
+            index=0,
+            delta={
+                'type': 'thought_signature',
+                'signature': base64.b64encode(b'sig-bytes').decode('utf-8'),
+            },
+        ),
+        state,
+        interaction_id='int_1',
+    )
+    result = interactions_utils.convert_interaction_event_to_llm_response(
+        InteractionCompletedEvent(
+            event_type='interaction.completed',
+            interaction=InteractionSseEventInteraction(
+                id='int_1', status='incomplete', steps=[]
+            ),
+        ),
+        state,
+        interaction_id='int_1',
+    )
+    assert result.error_code == types.FinishReason.MAX_TOKENS
+    assert result.error_message
+    assert result.finish_reason == types.FinishReason.MAX_TOKENS
+    assert result.content.parts[0].thought is True
 
   def test_function_call_streaming_flow(self):
     """Test the complete streaming flow for function calls (Start, Delta, Stop)."""
