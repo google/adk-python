@@ -73,6 +73,17 @@ def _is_live_request_queue_annotation(param: inspect.Parameter) -> bool:
   )
 
 
+def _tool_accepts_input_stream(tool: BaseTool) -> bool:
+  """Returns True if the tool declares `input_stream: LiveRequestQueue`."""
+  func = getattr(tool, 'func', None)
+  if func is None:
+    return False
+  sig = inspect.signature(func)
+  return 'input_stream' in sig.parameters and _is_live_request_queue_annotation(
+      sig.parameters['input_stream']
+  )
+
+
 def _message_content_for_user(
     event: Event, *, tool: BaseTool
 ) -> types.Content | None:
@@ -335,18 +346,51 @@ async def _process_function_live_helper(
     run_config = invocation_context.run_config
     if run_config is None:
       raise RuntimeError('Live function execution requires a run config.')
-    thread_pool_config = run_config.tool_thread_pool_config
-    if thread_pool_config is not None:
-      function_response = await _call_tool_in_thread_pool(
-          tool,
-          args=function_args,
-          tool_context=tool_context,
-          max_workers=thread_pool_config.max_workers,
+
+    input_stream: LiveRequestQueue | None = None
+    registered_here = False
+    function_call_id: str | None = None
+    if _tool_accepts_input_stream(tool):
+      function_call_id = _require_function_call_id(
+          tool_context.function_call_id, tool.name
       )
-    else:
-      function_response = await _call_tool_async(
-          tool, args=function_args, tool_context=tool_context
-      )
+      input_stream = LiveRequestQueue()
+      active_tools = invocation_context._active_background_tools or {}
+      existing = active_tools.get(function_call_id)
+      if existing is not None:
+        existing.input_stream = input_stream
+      else:
+        invocation_context._add_background_tool(
+            ActiveBackgroundTool(
+                tool_name=tool.name,
+                function_call_id=function_call_id,
+                task=asyncio.current_task(),
+                input_stream=input_stream,
+                is_generator=False,
+            )
+        )
+        registered_here = True
+
+    try:
+      thread_pool_config = run_config.tool_thread_pool_config
+      if thread_pool_config is not None:
+        function_response = await _call_tool_in_thread_pool(
+            tool,
+            args=function_args,
+            tool_context=tool_context,
+            max_workers=thread_pool_config.max_workers,
+        )
+      else:
+        function_response = await _call_tool_async(
+            tool, args=function_args, tool_context=tool_context
+        )
+    finally:
+      if input_stream is not None:
+        input_stream.close()
+      if registered_here and function_call_id is not None:
+        (invocation_context._active_background_tools or {}).pop(
+            function_call_id, None
+        )
   return function_response
 
 

@@ -401,3 +401,121 @@ async def test_handle_function_calls_live_only_non_blocking_returns_none() -> (
 
   assert res is None
   mock_launch.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_non_generator_tool_with_input_stream_receives_queue_and_cleans_up() -> (
+    None
+):
+  """A regular async function declaring input_stream: LiveRequestQueue receives it."""
+  received_queues: list[LiveRequestQueue] = []
+
+  async def read_once(input_stream: LiveRequestQueue) -> dict[str, str]:
+    received_queues.append(input_stream)
+    req = await input_stream.get()
+    text = (
+        req.content.parts[0].text
+        if req.content and req.content.parts and req.content.parts[0].text
+        else ''
+    )
+    return {'received': text}
+
+  tool = FunctionTool(read_once)
+  registry = {}
+  mock_ic = mock.MagicMock(
+      _active_background_tools=registry,
+      run_config=mock.MagicMock(tool_thread_pool_config=None),
+  )
+  mock_ic._add_background_tool.side_effect = lambda entry: registry.update(
+      {entry.function_call_id: entry}
+  )
+  tool_context = ToolContext(
+      invocation_context=mock_ic,
+      function_call_id='fc-input-1',
+  )
+
+  async def feeder() -> None:
+    while 'fc-input-1' not in registry:
+      await asyncio.sleep(0)
+    entry = registry['fc-input-1']
+    assert entry.input_stream is not None
+    assert not entry.is_generator
+    entry.input_stream.send_content(
+        types.Content(role='user', parts=[types.Part.from_text(text='ping')])
+    )
+
+  feeder_task = asyncio.create_task(feeder())
+  result = await _live_caller._process_function_live_helper(
+      tool,
+      tool_context,
+      types.FunctionCall(name='read_once', id='fc-input-1', args={}),
+      {},
+      mock_ic,
+  )
+  await feeder_task
+
+  assert result == {'received': 'ping'}
+  assert len(received_queues) == 1
+  assert 'fc-input-1' not in registry
+
+
+@pytest.mark.asyncio
+async def test_non_blocking_non_generator_tool_with_input_stream() -> None:
+  """A NON_BLOCKING regular async function with input_stream receives its queue."""
+
+  async def read_next(input_stream: LiveRequestQueue) -> dict[str, str]:
+    req = await input_stream.get()
+    text = (
+        req.content.parts[0].text
+        if req.content and req.content.parts and req.content.parts[0].text
+        else ''
+    )
+    return {'status': text}
+
+  tool = FunctionTool(read_next)
+  tool.behavior = types.Behavior.NON_BLOCKING
+  registry = {}
+  mock_ic = mock.MagicMock(
+      invocation_id='inv-1',
+      branch=None,
+      _event_queue=asyncio.Queue(),
+      _enqueue_event=mock.AsyncMock(),
+      _active_background_tools=registry,
+      run_config=mock.MagicMock(tool_thread_pool_config=None),
+  )
+  mock_ic._add_background_tool.side_effect = lambda entry: registry.update(
+      {entry.function_call_id: entry}
+  )
+  mock_ic.session.state = {}
+  mock_ic.agent.name = 'test_agent'
+  mock_ic.agent.before_tool_callback = None
+  mock_ic.agent.after_tool_callback = None
+  mock_ic.plugin_manager.run_before_tool_callback = mock.AsyncMock(
+      return_value=None
+  )
+  mock_ic.plugin_manager.run_after_tool_callback = mock.AsyncMock(
+      return_value=None
+  )
+
+  await _live_caller._launch_non_blocking_call_live(
+      invocation_context=mock_ic,
+      function_call=types.FunctionCall(name='read_next', id='fc-nb-1', args={}),
+      tool=tool,
+      tools_dict={'read_next': tool},
+      agent=mock_ic.agent,
+  )
+
+  while (
+      'fc-nb-1' not in registry or registry['fc-nb-1'].input_stream is None
+  ):
+    await asyncio.sleep(0)
+
+  entry = registry['fc-nb-1']
+  assert not entry.is_generator
+  entry.input_stream.send_content(
+      types.Content(role='user', parts=[types.Part.from_text(text='frame_ok')])
+  )
+  await entry.task
+
+  assert 'fc-nb-1' not in registry
+  mock_ic.live_request_queue.send_content.assert_called_once()
