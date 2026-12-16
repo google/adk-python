@@ -19,10 +19,10 @@ import warnings
 
 from google.adk.agents.common_configs import CodeConfig
 from google.adk.errors.not_found_error import NotFoundError
-from google.adk.evaluation._efficiency_evaluators import _InferenceCallCountV1Evaluator
-from google.adk.evaluation._efficiency_evaluators import _InvocationDurationV1Evaluator
-from google.adk.evaluation._efficiency_evaluators import _TokenUsageV1Evaluator
-from google.adk.evaluation._efficiency_evaluators import _ToolCallCountV1Evaluator
+from google.adk.evaluation._efficiency_evaluators import InferenceCallCountV1Evaluator
+from google.adk.evaluation._efficiency_evaluators import InvocationDurationV1Evaluator
+from google.adk.evaluation._efficiency_evaluators import TokenUsageV1Evaluator
+from google.adk.evaluation._efficiency_evaluators import ToolCallCountV1Evaluator
 from google.adk.evaluation.custom_metric_evaluator import _CustomMetricEvaluator
 from google.adk.evaluation.eval_config import CustomMetricConfig
 from google.adk.evaluation.eval_config import EvalConfig
@@ -45,6 +45,7 @@ from google.adk.evaluation.metric_evaluator_registry import RubricBasedFinalResp
 from google.adk.evaluation.metric_evaluator_registry import RubricBasedMultiTurnTrajectoryMetricInfoProvider
 from google.adk.evaluation.metric_evaluator_registry import RubricBasedToolUseV1EvaluatorMetricInfoProvider
 from google.adk.evaluation.metric_evaluator_registry import SafetyEvaluatorV1MetricInfoProvider
+from google.adk.evaluation.metric_evaluator_registry import ToolParameterMatchEvaluatorMetricInfoProvider
 from google.adk.evaluation.metric_evaluator_registry import TrajectoryEvaluator
 from google.adk.evaluation.metric_evaluator_registry import TrajectoryEvaluatorMetricInfoProvider
 from google.adk.evaluation.metric_info_providers import InferenceCallCountV1MetricInfoProvider
@@ -156,15 +157,15 @@ class TestMetricEvaluatorRegistry:
   @pytest.mark.parametrize(
       ("metric_name", "evaluator_type"),
       [
-          (PrebuiltMetrics.TOOL_CALL_COUNT_V1.value, _ToolCallCountV1Evaluator),
+          (PrebuiltMetrics.TOOL_CALL_COUNT_V1.value, ToolCallCountV1Evaluator),
           (
               PrebuiltMetrics.INFERENCE_CALL_COUNT_V1.value,
-              _InferenceCallCountV1Evaluator,
+              InferenceCallCountV1Evaluator,
           ),
-          (PrebuiltMetrics.TOKEN_USAGE_V1.value, _TokenUsageV1Evaluator),
+          (PrebuiltMetrics.TOKEN_USAGE_V1.value, TokenUsageV1Evaluator),
           (
               PrebuiltMetrics.INVOCATION_DURATION_V1.value,
-              _InvocationDurationV1Evaluator,
+              InvocationDurationV1Evaluator,
           ),
       ],
   )
@@ -783,6 +784,7 @@ class TestMetricInfoProviders:
         provider.get_metric_info().metric_name
         for provider in [
             TrajectoryEvaluatorMetricInfoProvider(),
+            ToolParameterMatchEvaluatorMetricInfoProvider(),
             ResponseEvaluatorMetricInfoProvider(
                 PrebuiltMetrics.RESPONSE_EVALUATION_SCORE.value
             ),

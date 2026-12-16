@@ -27,6 +27,7 @@ from google.adk.evaluation.eval_case import InvocationEvents
 from google.adk.evaluation.eval_case import SessionInput
 from google.adk.evaluation.eval_rubrics import Rubric
 from google.adk.evaluation.eval_rubrics import RubricContent
+from google.adk.events.event import Event
 from google.genai import types as genai_types
 import pytest
 
@@ -202,6 +203,36 @@ def test_session_input_accepts_session_id():
 def test_session_input_session_id_defaults_to_none():
   """Tests that session_id is optional and defaults to None."""
   assert SessionInput(app_name='a', user_id='u').session_id is None
+
+
+def test_session_input_accepts_events():
+  """Tests that SessionInput accepts events and round-trips them."""
+  event = Event(
+      content=genai_types.Content(
+          role='user',
+          parts=[genai_types.Part.from_text(text='hello')],
+      ),
+      author='user',
+  )
+  session_input = SessionInput(app_name='a', user_id='u', events=[event])
+
+  assert session_input.events is not None
+  assert len(session_input.events) == 1
+  assert session_input.events[0].content.role == 'user'
+  assert session_input.events[0].content.parts[0].text == 'hello'
+
+  round_tripped = SessionInput.model_validate_json(
+      session_input.model_dump_json()
+  )
+  assert round_tripped.events is not None
+  assert len(round_tripped.events) == 1
+  assert round_tripped.events[0].content.role == 'user'
+  assert round_tripped.events[0].content.parts[0].text == 'hello'
+
+
+def test_session_input_events_defaults_to_none():
+  """Tests that events is optional and defaults to None."""
+  assert SessionInput(app_name='a', user_id='u').events is None
 
 
 def test_get_all_tool_calls_with_none_input():
@@ -492,3 +523,104 @@ def test_get_all_usage_metadata():
       ),
   )
   assert get_all_usage_metadata(inv_events) == [usage1, usage2]
+
+
+@pytest.mark.parametrize(
+    'client_call_name',
+    ['adk_request_confirmation', 'adk_request_credential'],
+)
+def test_get_all_tool_calls_excludes_client_function_calls(client_call_name):
+  """Framework-emitted client calls are not model tool calls."""
+  invocation_events = InvocationEvents(
+      invocation_events=[
+          InvocationEvent(
+              author='agent',
+              content=genai_types.Content(
+                  parts=[
+                      genai_types.Part(
+                          function_call=genai_types.FunctionCall(
+                              id='1', name='cancel_order', args={}
+                          )
+                      ),
+                      genai_types.Part(
+                          function_call=genai_types.FunctionCall(
+                              id='2', name=client_call_name, args={}
+                          )
+                      ),
+                  ]
+              ),
+          ),
+          InvocationEvent(
+              author='user',
+              content=genai_types.Content(
+                  parts=[
+                      genai_types.Part(
+                          function_response=genai_types.FunctionResponse(
+                              id='1', name='cancel_order', response={}
+                          )
+                      ),
+                      genai_types.Part(
+                          function_response=genai_types.FunctionResponse(
+                              id='2', name=client_call_name, response={}
+                          )
+                      ),
+                  ]
+              ),
+          ),
+      ]
+  )
+
+  assert [c.name for c in get_all_tool_calls(invocation_events)] == [
+      'cancel_order'
+  ]
+  assert [r.name for r in get_all_tool_responses(invocation_events)] == [
+      'cancel_order'
+  ]
+
+
+def test_get_all_tool_calls_excludes_client_calls_in_intermediate_data():
+  """Client calls recorded in IntermediateData are excluded too."""
+  intermediate_data = IntermediateData(
+      tool_uses=[
+          genai_types.FunctionCall(id='1', name='cancel_order', args={}),
+          genai_types.FunctionCall(
+              id='2', name='adk_request_confirmation', args={}
+          ),
+      ],
+      tool_responses=[
+          genai_types.FunctionResponse(
+              id='1', name='cancel_order', response={}
+          ),
+          genai_types.FunctionResponse(
+              id='2', name='adk_request_confirmation', response={}
+          ),
+      ],
+  )
+
+  assert [c.name for c in get_all_tool_calls(intermediate_data)] == [
+      'cancel_order'
+  ]
+  assert [r.name for r in get_all_tool_responses(intermediate_data)] == [
+      'cancel_order'
+  ]
+
+
+def test_get_all_tool_calls_keeps_model_chosen_request_input():
+  """The model-chosen request_input tool is a real tool call."""
+  intermediate_data = IntermediateData(
+      tool_uses=[
+          genai_types.FunctionCall(id='1', name='adk_request_input', args={}),
+      ],
+      tool_responses=[
+          genai_types.FunctionResponse(
+              id='1', name='adk_request_input', response={}
+          ),
+      ],
+  )
+
+  assert [c.name for c in get_all_tool_calls(intermediate_data)] == [
+      'adk_request_input'
+  ]
+  assert [r.name for r in get_all_tool_responses(intermediate_data)] == [
+      'adk_request_input'
+  ]

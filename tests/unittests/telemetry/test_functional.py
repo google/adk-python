@@ -14,14 +14,17 @@
 
 from __future__ import annotations
 
+from contextlib import aclosing
+from dataclasses import dataclass
+from importlib import metadata
 from typing import Any
 from typing import AsyncGenerator
 
 from google.adk.models.llm_response import LlmResponse
 from google.adk.telemetry import _genai_instrumentor
 from google.adk.telemetry import tracing
+from opentelemetry.instrumentation.dependencies import get_dependency_conflicts
 from opentelemetry.instrumentation.google_genai import GoogleGenAiSdkInstrumentor
-from opentelemetry.instrumentation.google_genai import version as instrumentor_version
 from opentelemetry.sdk._logs.export import InMemoryLogRecordExporter
 from opentelemetry.sdk.metrics.export import InMemoryMetricReader
 from opentelemetry.sdk.trace import TracerProvider
@@ -102,9 +105,6 @@ async def test_async_generators_wrapped_in_aclosing(
   Necessary because instrumentation utilizes contextvars, which run into
   "ContextVar was created in a different Context" errors when a given
   coroutine gets indeterminately suspended.
-
-  Kept as a single non-parametrized test because the underlying
-  ``gc.get_referrers`` walk is expensive (~5 seconds per scenario).
   """
   install_telemetry(
       monkeypatch,
@@ -115,6 +115,88 @@ async def test_async_generators_wrapped_in_aclosing(
 
   with aclosing_wrapping_assertions():
     await run_agent_scenario(build_test_runner(mock_test_model()))
+
+
+@pytest.mark.asyncio
+async def test_aclosing_assertion_rejects_unwrapped_generator() -> None:
+  """Iterating an async generator outside aclosing raises AssertionError."""
+
+  async def _gen() -> AsyncGenerator[int, None]:
+    yield 1
+
+  gen = _gen()
+  try:
+    with aclosing_wrapping_assertions():
+      with pytest.raises(AssertionError, match="not wrapped in aclosing"):
+        await anext(gen)
+  finally:
+    await gen.aclose()
+
+
+@pytest.mark.asyncio
+async def test_aclosing_assertion_rejects_unentered_aclosing() -> None:
+  """An aclosing created but never entered does not count as wrapping."""
+
+  async def _gen() -> AsyncGenerator[int, None]:
+    yield 1
+
+  gen = _gen()
+  _ = aclosing(gen)
+  try:
+    with aclosing_wrapping_assertions():
+      with pytest.raises(AssertionError, match="not wrapped in aclosing"):
+        await anext(gen)
+  finally:
+    await gen.aclose()
+
+
+@pytest.mark.asyncio
+async def test_aclosing_assertion_ignores_non_weakrefable_resource() -> None:
+  """Non-weakrefable non-generator resources work inside aclosing."""
+
+  class _SlottedCloser:
+    __slots__ = ("closed",)
+
+    def __init__(self) -> None:
+      self.closed = False
+
+    async def aclose(self) -> None:
+      self.closed = True
+
+  resource = _SlottedCloser()
+  with aclosing_wrapping_assertions():
+    async with aclosing(resource) as entered:
+      assert entered is resource
+  assert resource.closed
+
+
+@pytest.mark.asyncio
+async def test_aclosing_assertion_ignores_unhashable_resource() -> None:
+  """Unhashable non-generator resources work inside aclosing."""
+
+  @dataclass
+  class _UnhashableCloser:
+    closed: bool = False
+
+    async def aclose(self) -> None:
+      self.closed = True
+
+  resource = _UnhashableCloser()
+  with aclosing_wrapping_assertions():
+    async with aclosing(resource) as entered:
+      assert entered is resource
+  assert resource.closed
+
+
+@pytest.mark.asyncio
+async def test_aclosing_assertion_restores_hooks_after_exit() -> None:
+  """Exiting the assertion context restores the original aclosing methods."""
+  orig_aenter = aclosing.__aenter__
+  orig_aexit = aclosing.__aexit__
+  with aclosing_wrapping_assertions():
+    pass
+  assert aclosing.__aenter__ is orig_aenter
+  assert aclosing.__aexit__ is orig_aexit
 
 
 @pytest.mark.asyncio
@@ -253,6 +335,10 @@ async def test_who_records_the_inference_when_already_instrumented(
 
 def test_is_instrumented():
   instrumentor = GoogleGenAiSdkInstrumentor()
+  if conflict := get_dependency_conflicts(
+      instrumentor.instrumentation_dependencies()
+  ):
+    pytest.skip(str(conflict))
 
   assert not _genai_instrumentor.is_instrumented()
   try:
@@ -264,21 +350,26 @@ def test_is_instrumented():
 
 
 @pytest.mark.parametrize(
-    ("installed_version", "expected"),
-    [
-        ("0.7b2", True),
-        ("0.7b1", True),
-        ("0.7b0", True),
-        ("1.0b0", False),
-        ("1.2b0", False),
-    ],
+    ("installed_util_version", "expected"),
+    [("0.3b0", True), ("1.2b0", True), ("1.3b0", True), ("1.4b0", False)],
 )
 def test_should_emit_inference_token_metrics_under_the_instrumentor(
-    monkeypatch: pytest.MonkeyPatch, installed_version: str, expected: bool
+    monkeypatch: pytest.MonkeyPatch, installed_util_version: str, expected: bool
 ):
-  """ADK records them beside an instrumentor verified not to record them."""
-  monkeypatch.setattr(instrumentor_version, "__version__", installed_version)
+  """ADK records them beside a util-genai verified not to record them."""
+  real_version = metadata.version
+  monkeypatch.setattr(
+      metadata,
+      "version",
+      lambda name: installed_util_version
+      if name == "opentelemetry-util-genai"
+      else real_version(name),
+  )
   instrumentor = GoogleGenAiSdkInstrumentor()
+  if conflict := get_dependency_conflicts(
+      instrumentor.instrumentation_dependencies()
+  ):
+    pytest.skip(str(conflict))
 
   assert _genai_instrumentor.should_emit_inference_token_metrics(
       "gemini-2.5-flash"

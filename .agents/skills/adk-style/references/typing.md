@@ -112,13 +112,13 @@ def run_agent(
     ...
 ```
 
-## Path and Node Builders (`_NodePathBuilder`, `_BranchPath`, `build_node`)
+## Path and Node Builders (`NodePathBuilder`, `_BranchPath`, `build_node`)
 
 Never manipulate workflow node paths or execution branch strings with ad-hoc
 `str.split`, `str.startswith`, or f-string concatenation, and never manually
 wrap or mutate `NodeLike` targets in place:
 
-- **Workflow node paths (`'wf@1/node@2'`)**: use `_NodePathBuilder` from
+- **Workflow node paths (`'wf@1/node@2'`)**: use `NodePathBuilder` from
   `google.adk.events._node_path_builder` (`.from_string()`, `.append()`,
   `.parent`, `.node_name`, `.run_id`, `.static_path`, `.is_descendant_of()`,
   `.is_direct_child_of()`, `.get_direct_child()`).
@@ -139,11 +139,11 @@ sub_branch = f'{ctx.branch}.{agent.name}' if ctx.branch else agent.name
 
 # Good — structured builders handle run_ids and hierarchy checks
 from ..events._branch_path import _BranchPath
-from ..events._node_path_builder import _NodePathBuilder
+from ..events._node_path_builder import NodePathBuilder
 from ..workflow.utils._workflow_graph_utils import build_node
 
-self_path = _NodePathBuilder.from_string(node_path)
-ev_path = _NodePathBuilder.from_string(event_path)
+self_path = NodePathBuilder.from_string(node_path)
+ev_path = NodePathBuilder.from_string(event_path)
 if ev_path == self_path or ev_path.is_descendant_of(self_path):
   ...
 sub_branch = str(

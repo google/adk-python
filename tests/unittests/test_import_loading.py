@@ -43,6 +43,7 @@ _LAZY_PACKAGES = (
     'google.adk.cli.utils',
     'google.adk.flows.llm_flows',
     'google.adk.flows.llm_flows.prompt',
+    'google.adk.integrations.fsspec',
     'google.adk.telemetry',
     'google.adk.workflow',
 )
@@ -178,6 +179,16 @@ _ENTRY_POINT_PACKAGE_ALLOWLIST = frozenset({
             ),
         ),
         (
+            # The scheduler is loaded on every agent's first turn, so the
+            # OAuth stack stays behind the auth-resume path instead of on it.
+            'google.adk.workflow._dynamic_node_scheduler',
+            (
+                'authlib',
+                'google.adk.auth._auth_resume',
+                'google.adk.auth.auth_handler',
+            ),
+        ),
+        (
             'google.adk.cli.cli_tools_click',
             (
                 'fastapi',
@@ -214,6 +225,13 @@ _ENTRY_POINT_PACKAGE_ALLOWLIST = frozenset({
             'google.adk.integrations.parameter_manager',
             ('google.api_core', 'google.cloud.parametermanager_v1'),
         ),
+        (
+            'google.adk.integrations.fsspec',
+            (
+                'fsspec',
+                'google.adk.integrations.fsspec._fsspec_artifact_service',
+            ),
+        ),
     ],
     ids=(
         'root',
@@ -225,12 +243,14 @@ _ENTRY_POINT_PACKAGE_ALLOWLIST = frozenset({
         'code_executors',
         'built_in_code_executor',
         'workflow',
+        'workflow_scheduler',
         'cli_commands',
         'bigquery_toolset',
         'vertex_ai_eval_facade',
         'gcs',
         'secret_manager',
         'parameter_manager',
+        'fsspec',
     ),
 )
 def test_package_import_defers_unrelated_runtime(

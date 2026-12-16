@@ -18,7 +18,6 @@ import asyncio
 from collections.abc import Sequence
 import logging
 import threading
-from typing import Optional
 from weakref import WeakKeyDictionary
 from weakref import WeakValueDictionary
 
@@ -28,6 +27,7 @@ from ..agents.callback_context import CallbackContext
 from ..tools.openapi_tool.auth.credential_exchangers.service_account_exchanger import ServiceAccountCredentialExchanger
 from .auth_credential import AuthCredential
 from .auth_credential import AuthCredentialTypes
+from .auth_handler import AuthHandler
 from .auth_provider_registry import AuthProviderRegistry
 from .auth_schemes import AuthSchemeType
 from .auth_schemes import CustomAuthScheme
@@ -191,10 +191,7 @@ class CredentialManager:
     )
 
     # TODO: Move ServiceAccountCredentialExchanger to the auth module
-    self._exchanger_registry.register(
-        AuthCredentialTypes.SERVICE_ACCOUNT,
-        ServiceAccountCredentialExchanger(),
-    )
+    self._service_account_exchanger = ServiceAccountCredentialExchanger()
 
     oauth2_refresher = OAuth2CredentialRefresher()
     self._refresher_registry.register(
@@ -227,7 +224,7 @@ class CredentialManager:
 
   async def get_auth_credential(
       self, context: CallbackContext
-  ) -> Optional[AuthCredential]:
+  ) -> AuthCredential | None:
     """Load and prepare authentication credential through a structured workflow."""
 
     # Step 0: Handle CustomAuthScheme if present
@@ -402,7 +399,7 @@ class CredentialManager:
 
   async def _load_existing_credential(
       self, context: CallbackContext
-  ) -> Optional[AuthCredential]:
+  ) -> AuthCredential | None:
     """Load existing credential from credential service."""
 
     # Try loading from credential service first
@@ -414,7 +411,7 @@ class CredentialManager:
 
   async def _load_from_credential_service(
       self, context: CallbackContext
-  ) -> Optional[AuthCredential]:
+  ) -> AuthCredential | None:
     """Load credential from credential service if available."""
     credential_service = context._invocation_context.credential_service
     if credential_service:
@@ -425,15 +422,24 @@ class CredentialManager:
 
   async def _load_from_auth_response(
       self, context: CallbackContext
-  ) -> Optional[AuthCredential]:
+  ) -> AuthCredential | None:
     """Load credential from auth response in context."""
-    return context.get_auth_response(self._auth_config)
+    return await AuthHandler(self._auth_config)._get_auth_response_async(
+        context.state
+    )
 
   async def _exchange_credential(
       self, credential: AuthCredential
   ) -> tuple[AuthCredential, bool]:
     """Exchange credential if needed and return the credential and whether it was exchanged."""
-    exchanger = self._exchanger_registry.get_exchanger(credential.auth_type)
+    exchanger: (
+        BaseCredentialExchanger | ServiceAccountCredentialExchanger | None
+    ) = self._exchanger_registry.get_exchanger(credential.auth_type)
+    if (
+        exchanger is None
+        and credential.auth_type == AuthCredentialTypes.SERVICE_ACCOUNT
+    ):
+      exchanger = self._service_account_exchanger
     if not exchanger:
       return credential, False
 
@@ -441,8 +447,10 @@ class CredentialManager:
     # and only implements the synchronous exchange_credential().
     if isinstance(exchanger, ServiceAccountCredentialExchanger):
       return (
-          exchanger.exchange_credential(
-              self._auth_config.auth_scheme, credential
+          await asyncio.to_thread(
+              exchanger.exchange_credential,
+              self._auth_config.auth_scheme,
+              credential,
           ),
           True,
       )

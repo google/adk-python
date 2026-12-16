@@ -22,7 +22,6 @@ from typing import Any
 from typing import cast
 from typing import Generator
 from typing import Iterable
-from typing import Optional
 from typing import TYPE_CHECKING
 
 from google.auth.credentials import Credentials
@@ -52,8 +51,8 @@ def execute_sql(
     credentials: Credentials,
     settings: SpannerToolSettings,
     tool_context: ToolContext,
-    params: Optional[dict[str, Any]] = None,
-    params_types: Optional[dict[str, Any]] = None,
+    params: dict[str, Any] | None = None,
+    params_types: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
   """Utility function to run a Spanner Read-Only query in the spanner database and return the result.
 
@@ -138,7 +137,7 @@ def execute_sql(
 def embed_contents(
     vertex_ai_embedding_model_name: str,
     contents: list[str],
-    output_dimensionality: Optional[int] = None,
+    output_dimensionality: int | None = None,
     genai_client: Client | None = None,
 ) -> list[list[float]]:
   """Embed the given contents into list of vectors using the Vertex AI embedding model endpoint."""
@@ -166,7 +165,7 @@ def embed_contents(
 async def embed_contents_async(
     vertex_ai_embedding_model_name: str,
     contents: list[str],
-    output_dimensionality: Optional[int] = None,
+    output_dimensionality: int | None = None,
     genai_client: Client | None = None,
 ) -> list[list[float]]:
   """Embed the given contents into list of vectors using the Vertex AI embedding model endpoint."""

@@ -108,9 +108,10 @@ which are `adk_request_credential`, `adk_request_confirmation`,
 
 When the model calls an MCP tool, the toolset sends the call to the server and
 returns the server's result to the model. The toolset pools its sessions with
-the server by the headers they send. Calls with the same headers share a
-session, and calls with different headers, such as calls made on behalf of two
-users with different tokens, get separate sessions.
+the server by the headers they send and the running event loop. Calls with the
+same headers on the same event loop share a session, and calls with different
+headers, such as calls made on behalf of two users with different tokens, get
+separate sessions.
 
 If the server reports an error, or the call fails for another reason, the model
 receives an error message as the tool result and the agent keeps running. ADK
@@ -165,12 +166,13 @@ the same name. Every tool from this toolset then reaches the model as
 
 Set `use_mcp_resources=True` when the server publishes documents, which MCP
 calls resources, as well as tools. The toolset adds a `load_mcp_resource` tool,
-and before every model call ADK asks the server for its resource names and adds
-them to the request so that the model knows what it can load. Listing the
-resources adds one extra round trip to the server per model call. When the model
-loads a resource, ADK adds its contents to the next request only and does not
-store them in the session, so the model loads the resource again when it needs
-it in a later turn.
+which `tool_filter` does not remove, because the filter selects among the
+server's tools only. Before every model call, ADK asks the server for its
+resource names and adds them to the request so that the model knows what it can
+load. Listing the resources adds one extra round trip to the server per model
+call. When the model loads a resource, ADK adds its contents to the next request
+only and does not store them in the session, so the model loads the resource
+again when it needs it in a later turn.
 
 ### Cache the tool list
 
@@ -184,6 +186,19 @@ invisible, or stays visible, until the cached entry expires. Choose the TTL as
 the longest time you can accept a stale list. The toolset keeps a separate
 cached list for each set of request headers, so users with different credentials
 never share an entry, and the cache holds at most 64 entries.
+
+### Send output schemas
+
+When a server tool declares an `outputSchema` and `JSON_SCHEMA_FOR_FUNC_DECL`
+is enabled, which is the default, ADK sends it to the model as the
+declaration's `response_json_schema`. By default, ADK drops any output schema
+that serializes to more than 16,384 characters, because large server-generated
+schemas can push a request past the model's input token limit, and logs a
+warning the first time it drops one for each tool. Set
+`include_output_schema=True` to send every output schema whatever its size,
+subject to model-adapter limits such as LiteLLM's 1,024-character tool
+description ceiling and Anthropic omitting response schemas, or
+`include_output_schema=False` to never send one.
 
 ### Authenticate the connection
 

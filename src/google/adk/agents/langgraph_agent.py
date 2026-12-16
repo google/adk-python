@@ -14,7 +14,6 @@
 
 from __future__ import annotations
 
-import hashlib
 from typing import Any
 from typing import AsyncGenerator
 
@@ -29,6 +28,7 @@ from pydantic import ConfigDict
 from typing_extensions import override
 
 from ..events.event import Event
+from ..sessions._session_util import derive_scoped_session_id
 from .base_agent import BaseAgent
 from .invocation_context import InvocationContext
 
@@ -53,11 +53,7 @@ def _get_thread_id(app_name: str, user_id: str, session_id: str) -> str:
   Returns:
     a deterministic thread id for the session
   """
-  key = '|'.join(
-      f'{len(component)}:{component}'
-      for component in (app_name, user_id, session_id)
-  )
-  return hashlib.sha256(key.encode('utf-8')).hexdigest()
+  return derive_scoped_session_id(app_name, user_id, session_id)
 
 
 def _get_last_human_messages(
@@ -140,7 +136,12 @@ class LangGraphAgent(BaseAgent):
 
     # Use the Runnable
     final_state = await self.graph.ainvoke({'messages': messages}, config)
-    result = final_state['messages'][-1].content
+    message = final_state['messages'][-1]
+    # Content can be a list of blocks (e.g. reasoning and text); `.text` keeps
+    # only the text. String content is passed through unchanged.
+    result = (
+        message.content if isinstance(message.content, str) else message.text
+    )
 
     result_event = Event(
         invocation_id=ctx.invocation_id,

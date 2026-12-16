@@ -20,10 +20,7 @@ import json
 import time
 from typing import Any
 from typing import cast
-from typing import Dict
-from typing import List
 from typing import Protocol
-from typing import Tuple
 
 import google.auth
 from google.auth import default as default_service_credential
@@ -41,6 +38,8 @@ _DEFAULT_MTLS_INTEGRATIONS_ENDPOINT_TEMPLATE = (
     "integrations.mtls.googleapis.com"
 )
 _DEFAULT_REQUEST_TIMEOUT_SECONDS = 30
+# Upper bound on waiting for a schema long-running operation to finish.
+_DEFAULT_OPERATION_TIMEOUT_SECONDS = 300
 
 
 class _ServiceAccountCredentialsFactory(Protocol):
@@ -85,7 +84,7 @@ class ConnectionsClient:
     self.service_account_json = service_account_json
     self.credential_cache: Credentials | None = None
 
-  def get_connection_details(self) -> Dict[str, Any]:
+  def get_connection_details(self) -> dict[str, Any]:
     """Retrieves service details (service name and host) for a given connection.
 
     Also returns if auth override is enabled for the connection.
@@ -118,7 +117,7 @@ class ConnectionsClient:
 
   def get_entity_schema_and_operations(
       self, entity: str
-  ) -> Tuple[Dict[str, Any], List[str]]:
+  ) -> tuple[dict[str, Any], list[str]]:
     """Retrieves the JSON schema for a given entity in a connection.
 
     Args:
@@ -130,6 +129,7 @@ class ConnectionsClient:
     Raises:
         PermissionError: If there are credential issues.
         ValueError: If there's a request or processing error.
+        TimeoutError: If the schema operation is not done within 300 seconds.
         Exception: For any other unexpected errors.
     """
     url = f"{self.connector_url}/v1/projects/{self.project}/locations/{self.location}/connections/{self.connection}/connectionSchemaMetadata:getEntityType?entityId={entity}"
@@ -148,7 +148,7 @@ class ConnectionsClient:
     operations = operation_response.get("response", {}).get("operations", [])
     return schema, operations
 
-  def get_action_schema(self, action: str) -> Dict[str, Any]:
+  def get_action_schema(self, action: str) -> dict[str, Any]:
     """Retrieves the input and output JSON schema for a given action in a connection.
 
     Args:
@@ -160,6 +160,7 @@ class ConnectionsClient:
     Raises:
         PermissionError: If there are credential issues.
         ValueError: If there's a request or processing error.
+        TimeoutError: If the schema operation is not done within 300 seconds.
         Exception: For any other unexpected errors.
     """
     url = f"{self.connector_url}/v1/projects/{self.project}/locations/{self.location}/connections/{self.connection}/connectionSchemaMetadata:getAction?actionId={action}"
@@ -189,7 +190,7 @@ class ConnectionsClient:
     }
 
   @staticmethod
-  def get_connector_base_spec() -> Dict[str, Any]:
+  def get_connector_base_spec() -> dict[str, Any]:
     return {
         "openapi": "3.0.1",
         "info": {
@@ -342,7 +343,7 @@ class ConnectionsClient:
       action_display_name: str,
       tool_name: str = "",
       tool_instructions: str = "",
-  ) -> Dict[str, Any]:
+  ) -> dict[str, Any]:
     description = f"Use this tool to execute {action}"
     if operation == "EXECUTE_QUERY":
       description += (
@@ -392,7 +393,7 @@ class ConnectionsClient:
       schema_as_string: str = "",
       tool_name: str = "",
       tool_instructions: str = "",
-  ) -> Dict[str, Any]:
+  ) -> dict[str, Any]:
     return {
         "post": {
             "summary": f"List {entity}",
@@ -442,7 +443,7 @@ class ConnectionsClient:
       schema_as_string: str = "",
       tool_name: str = "",
       tool_instructions: str = "",
-  ) -> Dict[str, Any]:
+  ) -> dict[str, Any]:
     return {
         "post": {
             "summary": f"Get {entity}",
@@ -485,7 +486,7 @@ class ConnectionsClient:
   @staticmethod
   def create_operation(
       entity: str, tool_name: str = "", tool_instructions: str = ""
-  ) -> Dict[str, Any]:
+  ) -> dict[str, Any]:
     return {
         "post": {
             "summary": f"Creates a new {entity}",
@@ -524,7 +525,7 @@ class ConnectionsClient:
   @staticmethod
   def update_operation(
       entity: str, tool_name: str = "", tool_instructions: str = ""
-  ) -> Dict[str, Any]:
+  ) -> dict[str, Any]:
     return {
         "post": {
             "summary": f"Updates the {entity}",
@@ -563,7 +564,7 @@ class ConnectionsClient:
   @staticmethod
   def delete_operation(
       entity: str, tool_name: str = "", tool_instructions: str = ""
-  ) -> Dict[str, Any]:
+  ) -> dict[str, Any]:
     return {
         "post": {
             "summary": f"Delete the {entity}",
@@ -600,7 +601,7 @@ class ConnectionsClient:
     }
 
   @staticmethod
-  def create_operation_request(entity: str) -> Dict[str, Any]:
+  def create_operation_request(entity: str) -> dict[str, Any]:
     return {
         "type": "object",
         "required": [
@@ -627,7 +628,7 @@ class ConnectionsClient:
     }
 
   @staticmethod
-  def update_operation_request(entity: str) -> Dict[str, Any]:
+  def update_operation_request(entity: str) -> dict[str, Any]:
     return {
         "type": "object",
         "required": [
@@ -657,7 +658,7 @@ class ConnectionsClient:
     }
 
   @staticmethod
-  def get_operation_request() -> Dict[str, Any]:
+  def get_operation_request() -> dict[str, Any]:
     return {
         "type": "object",
         "required": [
@@ -682,7 +683,7 @@ class ConnectionsClient:
     }
 
   @staticmethod
-  def delete_operation_request() -> Dict[str, Any]:
+  def delete_operation_request() -> dict[str, Any]:
     return {
         "type": "object",
         "required": [
@@ -708,7 +709,7 @@ class ConnectionsClient:
     }
 
   @staticmethod
-  def list_operation_request() -> Dict[str, Any]:
+  def list_operation_request() -> dict[str, Any]:
     return {
         "type": "object",
         "required": [
@@ -735,7 +736,7 @@ class ConnectionsClient:
     }
 
   @staticmethod
-  def action_request(action: str) -> Dict[str, Any]:
+  def action_request(action: str) -> dict[str, Any]:
     return {
         "type": "object",
         "required": [
@@ -762,7 +763,7 @@ class ConnectionsClient:
     }
 
   @staticmethod
-  def action_response(action: str) -> Dict[str, Any]:
+  def action_response(action: str) -> dict[str, Any]:
     return {
         "type": "object",
         "properties": {
@@ -773,7 +774,7 @@ class ConnectionsClient:
     }
 
   @staticmethod
-  def execute_custom_query_request() -> Dict[str, Any]:
+  def execute_custom_query_request() -> dict[str, Any]:
     return {
         "type": "object",
         "required": [
@@ -951,7 +952,7 @@ class ConnectionsClient:
       raise ValueError("Connections API response must be a JSON object.")
     return cast(dict[str, Any], payload)
 
-  def _poll_operation(self, operation_id: str) -> Dict[str, Any]:
+  def _poll_operation(self, operation_id: str) -> dict[str, Any]:
     """Polls an operation until it is done.
 
     Args:
@@ -962,16 +963,32 @@ class ConnectionsClient:
 
     Raises:
         PermissionError: If there are credential issues.
-        ValueError: If there's a request error.
+        ValueError: If there's a request error, or the operation finished with
+          an error.
+        TimeoutError: If the operation is not done within
+          `_DEFAULT_OPERATION_TIMEOUT_SECONDS`.
         Exception: For any other unexpected errors.
     """
     operation_done: bool = False
-    operation_response: Dict[str, Any] = {}
+    operation_response: dict[str, Any] = {}
+    deadline = time.monotonic() + _DEFAULT_OPERATION_TIMEOUT_SECONDS
     while not operation_done:
       get_operation_url = f"{self.connector_url}/v1/{operation_id}"
       response = self._execute_api_call(get_operation_url)
       operation_response = self._response_json(response)
       operation_done = bool(operation_response.get("done", False))
       if not operation_done:
+        if time.monotonic() >= deadline:
+          raise TimeoutError(
+              f"Operation {operation_id} did not complete within"
+              f" {_DEFAULT_OPERATION_TIMEOUT_SECONDS} second timeout."
+          )
         time.sleep(1)
+
+    # A finished operation carries either `response` or `error`; without this
+    # check a failed lookup reads as an empty schema and yields no tools.
+    error = operation_response.get("error")
+    if error is not None:
+      message = error.get("message") if isinstance(error, dict) else None
+      raise ValueError(f"Operation {operation_id} failed: {message or error}")
     return operation_response

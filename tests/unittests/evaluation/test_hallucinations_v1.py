@@ -13,7 +13,10 @@
 # limitations under the License.
 
 import asyncio
+import datetime
+import decimal
 import json
+import uuid
 
 from google.adk.evaluation.app_details import AgentDetails
 from google.adk.evaluation.app_details import AppDetails
@@ -21,9 +24,11 @@ from google.adk.evaluation.eval_case import Invocation
 from google.adk.evaluation.eval_case import InvocationEvent
 from google.adk.evaluation.eval_case import InvocationEvents
 from google.adk.evaluation.eval_metrics import EvalMetric
+from google.adk.evaluation.eval_metrics import EvalMetricResultDetails
 from google.adk.evaluation.eval_metrics import HallucinationsCriterion
 from google.adk.evaluation.eval_metrics import JudgeModelOptions
 from google.adk.evaluation.evaluator import EvalStatus
+from google.adk.evaluation.hallucinations_v1 import _extract_sentence_verdicts
 from google.adk.evaluation.hallucinations_v1 import _parse_sentences
 from google.adk.evaluation.hallucinations_v1 import _parse_validation_results
 from google.adk.evaluation.hallucinations_v1 import HallucinationsV1Evaluator
@@ -247,6 +252,232 @@ contradicting_excerpt: null
     score, _ = await metric._evaluate_nl_response("nl", "ctx")
     assert score is None
 
+  async def _score_validator_reply(self, metric, mocker, validator_text):
+    """Scores a two-sentence response against a scripted validator reply."""
+    seg_response = self._create_genai_response(
+        "<sentence>S1.</sentence><sentence>S2.</sentence>", mocker
+    )
+    val_response = self._create_genai_response(validator_text, mocker)
+
+    async def seg_gen():
+      yield seg_response
+
+    async def val_gen():
+      yield val_response
+
+    metric._judge_model.generate_content_async = mocker.MagicMock(
+        side_effect=[seg_gen(), val_gen()]
+    )
+    score, _ = await metric._evaluate_nl_response("nl", "ctx")
+    return score
+
+  @pytest.mark.asyncio
+  async def test_evaluate_nl_response_scores_every_labelled_sentence(
+      self, hallucinations_metric, mocker
+  ):
+    """A complete reply is averaged over all sentences."""
+    score = await self._score_validator_reply(
+        hallucinations_metric,
+        mocker,
+        """sentence: S1.
+label: supported
+rationale: r1
+supporting_excerpt: e1
+contradicting_excerpt: null
+
+sentence: S2.
+label: contradictory
+rationale: r2
+supporting_excerpt: null
+contradicting_excerpt: e2
+""",
+    )
+    assert score == 0.5
+
+  @pytest.mark.asyncio
+  async def test_evaluate_nl_response_accepts_backticked_labels(
+      self, hallucinations_metric, mocker
+  ):
+    """Labels echoed in backticks, as the prompt lists them, are counted."""
+    score = await self._score_validator_reply(
+        hallucinations_metric,
+        mocker,
+        """sentence: S1.
+label: `supported`
+rationale: r1
+supporting_excerpt: e1
+contradicting_excerpt: null
+
+sentence: S2.
+label: `contradictory`
+rationale: r2
+supporting_excerpt: null
+contradicting_excerpt: e2
+""",
+    )
+    assert score == 0.5
+
+  @pytest.mark.asyncio
+  async def test_evaluate_nl_response_not_scored_when_sentence_omitted(
+      self, hallucinations_metric, mocker
+  ):
+    """A sentence the validator leaves out does not drop out of the score."""
+    score = await self._score_validator_reply(
+        hallucinations_metric,
+        mocker,
+        """sentence: S1.
+label: supported
+rationale: r1
+supporting_excerpt: e1
+contradicting_excerpt: null
+""",
+    )
+    assert score is None
+
+  @pytest.mark.asyncio
+  async def test_evaluate_nl_response_not_scored_when_a_label_is_unusable(
+      self, hallucinations_metric, mocker
+  ):
+    """One unusable label makes the response unscored, not a 1.0."""
+    score = await self._score_validator_reply(
+        hallucinations_metric,
+        mocker,
+        """sentence: S1.
+label: supported
+rationale: r1
+supporting_excerpt: e1
+contradicting_excerpt: null
+
+sentence: S2.
+label: false
+rationale: r2
+supporting_excerpt: null
+contradicting_excerpt: e2
+""",
+    )
+    assert score is None
+
+  @pytest.mark.asyncio
+  async def test_evaluate_nl_response_not_scored_when_blocks_merge(
+      self, hallucinations_metric, mocker
+  ):
+    """A block missing its last line must not swallow the next block."""
+    score = await self._score_validator_reply(
+        hallucinations_metric,
+        mocker,
+        """sentence: S1.
+label: supported
+rationale: r1
+supporting_excerpt: e1
+
+sentence: S2.
+label: contradictory
+rationale: r2
+supporting_excerpt: null
+contradicting_excerpt: e2
+""",
+    )
+    assert score is None
+
+  @pytest.mark.asyncio
+  async def test_evaluate_nl_response_not_scored_with_extra_block(
+      self, hallucinations_metric, mocker
+  ):
+    """An extra block with an unusable label cannot stand in for a sentence."""
+    score = await self._score_validator_reply(
+        hallucinations_metric,
+        mocker,
+        """sentence: S1.
+label: supported
+rationale: r1
+supporting_excerpt: e1
+contradicting_excerpt: null
+
+sentence: S1 again.
+label: false
+rationale: r2
+supporting_excerpt: null
+contradicting_excerpt: null
+
+sentence: S2.
+label: supported
+rationale: r3
+supporting_excerpt: e3
+contradicting_excerpt: null
+""",
+    )
+    assert score is None
+
+  @pytest.mark.asyncio
+  async def test_evaluate_nl_response_not_scored_when_a_sentence_repeats(
+      self, hallucinations_metric, mocker, caplog
+  ):
+    """A block repeating one sentence cannot stand in for an omitted one."""
+    score = await self._score_validator_reply(
+        hallucinations_metric,
+        mocker,
+        """sentence: S1.
+label: supported
+rationale: r1
+supporting_excerpt: e1
+contradicting_excerpt: null
+
+sentence: S1.
+label: supported
+rationale: r1
+supporting_excerpt: e1
+contradicting_excerpt: null
+""",
+    )
+    assert score is None
+    assert "block 1 does not echo sentence 1" in caplog.text
+
+  @pytest.mark.asyncio
+  async def test_evaluate_nl_response_matches_sentences_with_tags_and_quotes(
+      self, hallucinations_metric, mocker
+  ):
+    """An echo keeping the sentence tags or adding quotes still matches."""
+    score = await self._score_validator_reply(
+        hallucinations_metric,
+        mocker,
+        """sentence: <sentence>S1.</sentence>
+label: supported
+rationale: r1
+supporting_excerpt: e1
+contradicting_excerpt: null
+
+sentence: "S2."
+label: supported
+rationale: r2
+supporting_excerpt: e2
+contradicting_excerpt: null
+""",
+    )
+    assert score == 1.0
+
+  @pytest.mark.asyncio
+  async def test_evaluate_nl_response_matches_sentences_ignoring_whitespace(
+      self, hallucinations_metric, mocker
+  ):
+    """An echo differing only in case and spacing still matches."""
+    score = await self._score_validator_reply(
+        hallucinations_metric,
+        mocker,
+        """sentence:   s1.
+label: supported
+rationale: r1
+supporting_excerpt: e1
+contradicting_excerpt: null
+
+sentence: S2.
+label: supported
+rationale: r2
+supporting_excerpt: e2
+contradicting_excerpt: null
+""",
+    )
+    assert score == 1.0
+
 
 @pytest.fixture
 def create_context_data():
@@ -467,6 +698,151 @@ tool_outputs:
     """
     assert context.strip() == expected_context.strip()
 
+  def test_create_context_for_step_serializes_non_json_tool_values_as_json(
+      self, hallucinations_metric, create_context_data
+  ):
+    """Tests that non-JSON and non-ASCII tool values reach the judge as JSON."""
+    app_details, _, invocation = create_context_data
+    events = [
+        InvocationEvent(
+            author="root",
+            content=genai_types.Content(
+                parts=[
+                    genai_types.Part(
+                        function_call=genai_types.FunctionCall(
+                            id="1",
+                            name="tool1",
+                            args={
+                                "city": "東京",
+                                "date": datetime.date(2026, 10, 30),
+                            },
+                        )
+                    )
+                ]
+            ),
+        ),
+        InvocationEvent(
+            author="root",
+            content=genai_types.Content(
+                parts=[
+                    genai_types.Part(
+                        function_response=genai_types.FunctionResponse(
+                            id="1",
+                            name="tool1",
+                            response={
+                                "forecast": "晴れ",
+                                "updated_at": datetime.datetime(
+                                    2026, 10, 30, 9, 0
+                                ),
+                                "report_id": uuid.UUID(
+                                    "12345678-1234-5678-1234-567812345678"
+                                ),
+                                "rain_chance": decimal.Decimal("0.25"),
+                                "alerts": {"wind"},
+                            },
+                        )
+                    )
+                ]
+            ),
+        ),
+    ]
+    context = hallucinations_metric._create_context_for_step(
+        app_details, invocation, events
+    )
+    expected_context = R"""Developer instructions:
+root:
+Root agent instructions.
+
+User prompt:
+User query.
+
+Tool definitions:
+{
+  "tool_declarations": {
+    "root": [
+      {
+        "function_declarations": [
+          {
+            "name": "tool1"
+          }
+        ]
+      }
+    ]
+  }
+}
+
+Grounding metadata:
+No grounding metadata was provided.
+
+tool_calls:
+[
+  {
+    "id": "1",
+    "args": {
+      "city": "東京",
+      "date": "2026-10-30"
+    },
+    "name": "tool1"
+  }
+]
+
+tool_outputs:
+[
+  {
+    "id": "1",
+    "name": "tool1",
+    "response": {
+      "forecast": "晴れ",
+      "updated_at": "2026-10-30T09:00:00",
+      "report_id": "12345678-1234-5678-1234-567812345678",
+      "rain_chance": "0.25",
+      "alerts": [
+        "wind"
+      ]
+    }
+  }
+]
+    """
+    assert context.strip() == expected_context.strip()
+
+  def test_create_context_for_step_omits_inline_data_bytes_from_tool_outputs(
+      self, hallucinations_metric, create_context_data
+  ):
+    """Tests that inline media bytes in tool response parts are not dumped."""
+    app_details, _, invocation = create_context_data
+    screenshot = genai_types.FunctionResponsePart(
+        inline_data=genai_types.FunctionResponseBlob(
+            mime_type="image/png", data=b"\x89PNG-screenshot-bytes"
+        )
+    )
+    events = [
+        InvocationEvent(
+            author="root",
+            content=genai_types.Content(
+                parts=[
+                    genai_types.Part(
+                        function_response=genai_types.FunctionResponse(
+                            id="1",
+                            name="tool1",
+                            response={"status": "ok"},
+                            parts=[screenshot],
+                        )
+                    )
+                ]
+            ),
+        ),
+    ]
+    context = hallucinations_metric._create_context_for_step(
+        app_details, invocation, events
+    )
+    tool_outputs = json.loads(context.split("tool_outputs:\n", 1)[1])
+    assert tool_outputs == [{
+        "id": "1",
+        "name": "tool1",
+        "parts": [{"inline_data": {"mime_type": "image/png"}}],
+        "response": {"status": "ok"},
+    }]
+
   def test_create_context_for_step_includes_grounding_metadata(
       self,
       hallucinations_metric: HallucinationsV1Evaluator,
@@ -528,6 +904,68 @@ tool_outputs:
     assert steps[1].nl_response == "Final response."
     assert "recent AI news" in steps[1].context
     assert "Grounded sub-agent step." in steps[1].context
+
+  def test_create_context_for_step_skips_thought_parts(
+      self,
+      hallucinations_metric: HallucinationsV1Evaluator,
+      create_context_data: tuple[AppDetails, list[InvocationEvent], Invocation],
+  ) -> None:
+    """Thought parts of earlier events are not shown to the judge as context."""
+    app_details, events, invocation = create_context_data
+    thought_event = InvocationEvent(
+        author="root",
+        content=genai_types.Content(
+            parts=[
+                genai_types.Part(text="tool1 looks reliable.", thought=True),
+                genai_types.Part(text="tool1 answered."),
+            ]
+        ),
+    )
+
+    context = hallucinations_metric._create_context_for_step(
+        app_details, invocation, events + [thought_event]
+    )
+
+    assert "tool1 answered." in context
+    assert "tool1 looks reliable." not in context
+
+  def test_get_steps_to_evaluate_skips_thought_parts(
+      self, hallucinations_metric: HallucinationsV1Evaluator
+  ) -> None:
+    """Thought parts are not evaluated as NL responses."""
+    invocation = Invocation(
+        user_content=genai_types.Content(
+            parts=[genai_types.Part(text="What's new in AI?")]
+        ),
+        intermediate_data=InvocationEvents(
+            invocation_events=[
+                InvocationEvent(
+                    author="root",
+                    content=genai_types.Content(
+                        parts=[
+                            genai_types.Part(
+                                text="I should search first.", thought=True
+                            ),
+                            genai_types.Part(text="Let me search."),
+                        ]
+                    ),
+                ),
+            ]
+        ),
+        final_response=genai_types.Content(
+            parts=[
+                genai_types.Part(text="Summarize the results.", thought=True),
+                genai_types.Part(text="Final response."),
+            ]
+        ),
+    )
+
+    steps = hallucinations_metric._get_steps_to_evaluate(invocation)
+
+    assert [step.nl_response for step in steps] == [
+        "Let me search.",
+        "Final response.",
+    ]
 
 
 @pytest.fixture
@@ -1664,10 +2102,399 @@ async def test_evaluate_invocations_partial_failure(
       [actual_invocation], [expected_invocation]
   )
 
-  assert result.overall_score == 0.8
+  assert result.overall_score is None
+  assert result.overall_eval_status == EvalStatus.NOT_EVALUATED
   assert len(result.per_invocation_results) == 1
   per_invocation_result = result.per_invocation_results[0]
-  assert per_invocation_result.score == 0.8
+  assert per_invocation_result.score is None
+  assert per_invocation_result.eval_status == EvalStatus.NOT_EVALUATED
+
+
+@pytest.mark.asyncio
+async def test_evaluate_invocations_unscored_step_still_fails_invocation(
+    hallucinations_metric, mocker
+):
+  metric = hallucinations_metric
+  app_details = AppDetails(
+      agent_details={
+          "root": AgentDetails(
+              name="root",
+              instructions="Root agent instructions.",
+              tool_declarations=[],
+          ),
+      },
+  )
+  actual_invocation = Invocation(
+      app_details=app_details,
+      user_content=genai_types.Content(
+          parts=[genai_types.Part(text="User query.")]
+      ),
+      intermediate_data=InvocationEvents(
+          invocation_events=[
+              InvocationEvent(
+                  author="root",
+                  content=genai_types.Content(
+                      parts=[genai_types.Part(text=text)]
+                  ),
+              )
+              for text in ("Unscored response.", "Hallucinated response.")
+          ]
+      ),
+      final_response=genai_types.Content(
+          parts=[genai_types.Part(text="Hallucinated final response.")]
+      ),
+  )
+
+  async def mock_evaluate_nl_response(nl_response, context):
+    if nl_response == "Unscored response.":
+      return None, "some error during evaluation"
+    return 0.0, "[]"
+
+  mocker.patch.object(
+      metric, "_evaluate_nl_response", side_effect=mock_evaluate_nl_response
+  )
+  result = await metric.evaluate_invocations([actual_invocation])
+
+  per_invocation_result = result.per_invocation_results[0]
+  assert per_invocation_result.score == pytest.approx(1 / 3)
+  assert per_invocation_result.eval_status == EvalStatus.FAILED
+  assert result.overall_score == pytest.approx(1 / 3)
+  assert result.overall_eval_status == EvalStatus.FAILED
+
+
+@pytest.mark.asyncio
+async def test_evaluate_invocations_unscored_invocation_leaves_case_unscored(
+    hallucinations_metric, mocker
+):
+  metric = hallucinations_metric
+  app_details = AppDetails(
+      agent_details={
+          "root": AgentDetails(
+              name="root",
+              instructions="Root agent instructions.",
+              tool_declarations=[],
+          ),
+      },
+  )
+
+  def make_invocation(final_text):
+    return Invocation(
+        app_details=app_details,
+        user_content=genai_types.Content(
+            parts=[genai_types.Part(text="User query.")]
+        ),
+        final_response=(
+            genai_types.Content(parts=[genai_types.Part(text=final_text)])
+            if final_text
+            else None
+        ),
+    )
+
+  async def mock_evaluate_nl_response(nl_response, context):
+    if nl_response == "Good response.":
+      return 1.0, "[]"
+    if nl_response == "Hallucinated response.":
+      return 0.0, "[]"
+    return None, "some error during evaluation"
+
+  mocker.patch.object(
+      metric, "_evaluate_nl_response", side_effect=mock_evaluate_nl_response
+  )
+
+  result = await metric.evaluate_invocations([
+      make_invocation("Good response."),
+      make_invocation("Bad response."),
+  ])
+  assert result.per_invocation_results[0].score == 1.0
+  assert result.overall_score is None
+  assert result.overall_eval_status == EvalStatus.NOT_EVALUATED
+
+  # The case still fails when it would with the unscored response at 1.0.
+  result = await metric.evaluate_invocations([
+      make_invocation("Hallucinated response."),
+      make_invocation("Hallucinated response."),
+      make_invocation("Bad response."),
+  ])
+  assert result.per_invocation_results[2].score is None
+  assert result.overall_score == pytest.approx(1 / 3)
+  assert result.overall_eval_status == EvalStatus.FAILED
+
+  # An invocation with no response to judge does not unscore the case.
+  result = await metric.evaluate_invocations([
+      make_invocation("Good response."),
+      make_invocation(None),
+  ])
+  assert result.overall_score == 1.0
+  assert result.overall_eval_status == EvalStatus.PASSED
+
+
+def _script_judge(metric, segmenter_text, validator_text):
+  """Makes the judge answer the segmenter, then the validator, with text."""
+
+  async def reply(text):
+    yield LlmResponse(
+        content=genai_types.Content(
+            role="model", parts=[genai_types.Part(text=text)]
+        )
+    )
+
+  replies = iter([segmenter_text, validator_text])
+  metric._judge_model.generate_content_async = lambda llm_request: reply(
+      next(replies)
+  )
+
+
+def _final_response_invocation(text):
+  return Invocation(
+      user_content=genai_types.Content(
+          parts=[genai_types.Part(text="What is the capital of France?")]
+      ),
+      final_response=genai_types.Content(parts=[genai_types.Part(text=text)]),
+  )
+
+
+async def test_evaluate_invocations_returns_judge_rationale_per_sentence(
+    hallucinations_metric,
+):
+  """Judged sentences populate invocation rationale and metadata['sentences']."""
+  metric = hallucinations_metric
+  _script_judge(
+      metric,
+      "<sentence>Paris is in France.</sentence>"
+      "<sentence>It is the capital of Spain.</sentence>",
+      """sentence: Paris is in France.
+label: `supported`
+rationale: The context places Paris in France.
+supporting_excerpt: Paris, France.
+contradicting_excerpt: null
+
+sentence: It is the capital of Spain.
+label: contradictory
+rationale: The context says Paris is the capital of France.
+supporting_excerpt: null
+contradicting_excerpt: Paris is the capital of France.
+""",
+  )
+
+  result = await metric.evaluate_invocations([
+      _final_response_invocation(
+          "Paris is in France. It is the capital of Spain."
+      )
+  ])
+
+  per_invocation_result = result.per_invocation_results[0]
+  assert per_invocation_result.score == 0.5
+  assert per_invocation_result.rubric_scores == []
+  assert per_invocation_result.rationale == (
+      "[supported] Paris is in France. - The context places Paris in France.\n"
+      "[contradictory] It is the capital of Spain. - The context says Paris is"
+      " the capital of France."
+  )
+  assert per_invocation_result.metadata == {
+      "sentences": [
+          {
+              "sentence": "Paris is in France.",
+              "label": "supported",
+              "rationale": "The context places Paris in France.",
+              "score": 1.0,
+          },
+          {
+              "sentence": "It is the capital of Spain.",
+              "label": "contradictory",
+              "rationale": "The context says Paris is the capital of France.",
+              "score": 0.0,
+          },
+      ]
+  }
+
+
+async def test_evaluate_invocations_returns_no_rationale_for_unscored_response(
+    hallucinations_metric,
+):
+  """A response the judge left partly unlabelled yields no rationale or metadata."""
+  metric = hallucinations_metric
+  _script_judge(
+      metric,
+      "<sentence>Paris is in France.</sentence>"
+      "<sentence>It is the capital of Spain.</sentence>",
+      """sentence: Paris is in France.
+label: supported
+rationale: The context places Paris in France.
+supporting_excerpt: Paris, France.
+contradicting_excerpt: null
+""",
+  )
+
+  result = await metric.evaluate_invocations([
+      _final_response_invocation(
+          "Paris is in France. It is the capital of Spain."
+      )
+  ])
+
+  per_invocation_result = result.per_invocation_results[0]
+  assert per_invocation_result.eval_status == EvalStatus.NOT_EVALUATED
+  assert per_invocation_result.rubric_scores == []
+  assert per_invocation_result.rationale is None
+  assert per_invocation_result.metadata is None
+
+
+async def test_evaluate_invocations_keeps_rationales_of_scored_steps_in_order(
+    hallucinations_metric, mocker
+):
+  """Verdicts of every scored response are kept, in response order.
+
+  Setup: two intermediate responses and a final one; the second intermediate
+    response cannot be scored, which leaves the invocation unscored.
+  Act: evaluate the invocation.
+  Assert: the rationale and metadata['sentences'] of the first and final
+    responses are still returned, in that order.
+  """
+  metric = hallucinations_metric
+  actual_invocation = Invocation(
+      user_content=genai_types.Content(
+          parts=[genai_types.Part(text="User query.")]
+      ),
+      intermediate_data=InvocationEvents(
+          invocation_events=[
+              InvocationEvent(
+                  author="root",
+                  content=genai_types.Content(
+                      parts=[genai_types.Part(text=text)]
+                  ),
+              )
+              for text in ("First response.", "Unscored response.")
+          ]
+      ),
+      final_response=genai_types.Content(
+          parts=[genai_types.Part(text="Final response.")]
+      ),
+  )
+
+  async def mock_evaluate_nl_response(nl_response, context):
+    if nl_response == "Unscored response.":
+      return None, "some error during evaluation"
+    return (
+        1.0,
+        json.dumps([{"sentence": nl_response, "label": "supported"}]),
+    )
+
+  mocker.patch.object(
+      metric, "_evaluate_nl_response", side_effect=mock_evaluate_nl_response
+  )
+
+  result = await metric.evaluate_invocations([actual_invocation])
+
+  per_invocation_result = result.per_invocation_results[0]
+  assert per_invocation_result.eval_status == EvalStatus.NOT_EVALUATED
+  assert per_invocation_result.rationale == (
+      "[supported] First response.\n[supported] Final response."
+  )
+  sentences = per_invocation_result.metadata["sentences"]
+  assert [d["sentence"] for d in sentences] == [
+      "First response.",
+      "Final response.",
+  ]
+  assert [d["rationale"] for d in sentences] == [None, None]
+
+
+@pytest.mark.parametrize(
+    ("raw_label", "raw_rationale", "expected_label", "expected_score"),
+    [
+        ("not_applicable", "", "not_applicable", 1.0),
+        ("unsupported", "null", "unsupported", 0.0),
+        ("`disputed`", " NULL ", "disputed", 0.0),
+    ],
+)
+async def test_evaluate_invocations_maps_label_and_blank_rationale(
+    hallucinations_metric,
+    raw_label,
+    raw_rationale,
+    expected_label,
+    expected_score,
+):
+  """Validator labels map to scores and blank/null rationales become None."""
+  metric = hallucinations_metric
+  _script_judge(
+      metric,
+      "<sentence>A claim.</sentence>",
+      f"""sentence: A claim.
+label: {raw_label}
+rationale: {raw_rationale}
+supporting_excerpt: null
+contradicting_excerpt: null
+""",
+  )
+
+  result = await metric.evaluate_invocations(
+      [_final_response_invocation("A claim.")]
+  )
+
+  per_invocation_result = result.per_invocation_results[0]
+  assert per_invocation_result.rationale == f"[{expected_label}] A claim."
+  assert per_invocation_result.metadata == {
+      "sentences": [{
+          "sentence": "A claim.",
+          "label": expected_label,
+          "rationale": None,
+          "score": expected_score,
+      }]
+  }
+
+
+@pytest.mark.parametrize(
+    ("details_json", "expected"),
+    [
+        ("not json", []),
+        ('{"sentence": "A.", "label": "supported"}', []),
+        ("[]", []),
+        ('[{"sentence": "A.", "label": "unknown"}]', []),
+        (
+            '[{"sentence": "A.", "label": "supported", "rationale": "   "}]',
+            [{
+                "sentence": "A.",
+                "label": "supported",
+                "rationale": None,
+                "score": 1.0,
+            }],
+        ),
+        (
+            '[{"sentence": "A.", "label": "supported", "rationale": "null"}]',
+            [{
+                "sentence": "A.",
+                "label": "supported",
+                "rationale": None,
+                "score": 1.0,
+            }],
+        ),
+    ],
+    ids=[
+        "malformed_json",
+        "non_list_json",
+        "empty_list",
+        "unknown_label",
+        "whitespace_rationale",
+        "null_rationale",
+    ],
+)
+def test_extract_sentence_verdicts_handles_edge_inputs(details_json, expected):
+  """_extract_sentence_verdicts ignores invalid inputs and strips blanks."""
+  assert _extract_sentence_verdicts(details_json) == expected
+
+
+def test_eval_metric_result_details_ignores_unknown_fields():
+  """EvalMetricResultDetails ignores unknown fields for forward compatibility."""
+  details = EvalMetricResultDetails.model_validate({
+      "rationale": "Confirmed by context.",
+      "rubricScores": [],
+      "metadata": {"sentences": [{"sentence": "Paris.", "score": 1.0}]},
+      "futureField": {"nested": True},
+  })
+
+  assert details == EvalMetricResultDetails(
+      rationale="Confirmed by context.",
+      rubric_scores=[],
+      metadata={"sentences": [{"sentence": "Paris.", "score": 1.0}]},
+  )
 
 
 @pytest.mark.asyncio
@@ -1920,3 +2747,62 @@ async def test_evaluate_invocations_cancels_in_flight_judge_calls_on_error(
     await metric.evaluate_invocations(invocations)
 
   assert cancelled
+
+
+async def test_evaluate_invocations_retries_judge_timeouts(mock_llm_registry):
+  """Hallucinations evaluation retries timeouts during segmentation and validation."""
+  criterion = HallucinationsCriterion(
+      threshold=0.5,
+      judge_model_options=JudgeModelOptions(
+          judge_model="gemini-2.5-flash",
+          judge_model_config=genai_types.GenerateContentConfig(
+              http_options=genai_types.HttpOptions(
+                  retry_options=genai_types.HttpRetryOptions(
+                      attempts=2, initial_delay=0.0, max_delay=0.0, jitter=0.0
+                  )
+              )
+          ),
+          num_samples=1,
+      ),
+  )
+  metric = HallucinationsV1Evaluator(
+      EvalMetric(
+          metric_name="hallucinations_v1", threshold=0.5, criterion=criterion
+      )
+  )
+  responses = [
+      None,
+      "<sentence>s</sentence>",
+      None,
+      (
+          "sentence: s\nlabel: supported\nrationale: r\n"
+          "supporting_excerpt: null\ncontradicting_excerpt: null"
+      ),
+  ]
+
+  async def mock_generate(llm_request):
+    del llm_request
+    text = responses.pop(0)
+    if text is None:
+      raise TimeoutError("Request timed out.")
+    yield LlmResponse(
+        content=genai_types.Content(parts=[genai_types.Part(text=text)])
+    )
+
+  mock_llm_registry.generate_content_async = mock_generate
+  invocations = [
+      Invocation(
+          invocation_id="inv1",
+          user_content=genai_types.Content(parts=[genai_types.Part(text="q")]),
+          final_response=genai_types.Content(
+              parts=[genai_types.Part(text="answer")]
+          ),
+      )
+  ]
+
+  result = await metric.evaluate_invocations(invocations)
+
+  assert len(result.per_invocation_results) == 1
+  assert result.per_invocation_results[0].eval_status == EvalStatus.PASSED
+  assert result.per_invocation_results[0].score == 1.0
+  assert not responses

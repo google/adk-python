@@ -40,6 +40,27 @@ class TrajectoryEvaluatorMetricInfoProvider(MetricInfoProvider):
     )
 
 
+class ToolParameterMatchEvaluatorMetricInfoProvider(MetricInfoProvider):
+  """Metric info provider for tool parameter matching."""
+
+  def get_metric_info(self) -> MetricInfo:
+    return MetricInfo(
+        metric_name=PrebuiltMetrics.TOOL_PARAMETER_MATCH.value,
+        description=(
+            "Scores expected tool-call arguments against actual arguments."
+            " Calls are paired as the criterion's `matchType` sets, in order"
+            " by default, and each expected argument contributes equally to"
+            " the score. Arguments must be equal unless the criterion sets"
+            " `argsMatcher`. Arguments are compared with `ToolArgsMatcher`,"
+            " so the metric needs the `TOOL_ARGS_MATCHER` feature, which is"
+            " on by default."
+        ),
+        metric_value_info=MetricValueInfo(
+            interval=Interval(min_value=0.0, max_value=1.0)
+        ),
+    )
+
+
 class ResponseEvaluatorMetricInfoProvider(MetricInfoProvider):
   """Metric info provider for ResponseEvaluator."""
 
@@ -263,7 +284,7 @@ class RubricBasedMultiTurnTrajectoryMetricInfoProvider(MetricInfoProvider):
 
 
 class ToolCallCountV1MetricInfoProvider(MetricInfoProvider):
-  """Metric info provider for _ToolCallCountV1Evaluator."""
+  """Metric info provider for ToolCallCountV1Evaluator."""
 
   def get_metric_info(self) -> MetricInfo:
     return MetricInfo(
@@ -282,7 +303,7 @@ class ToolCallCountV1MetricInfoProvider(MetricInfoProvider):
 
 
 class InferenceCallCountV1MetricInfoProvider(MetricInfoProvider):
-  """Metric info provider for _InferenceCallCountV1Evaluator."""
+  """Metric info provider for InferenceCallCountV1Evaluator."""
 
   def get_metric_info(self) -> MetricInfo:
     return MetricInfo(
@@ -304,7 +325,7 @@ class InferenceCallCountV1MetricInfoProvider(MetricInfoProvider):
 
 
 class InvocationDurationV1MetricInfoProvider(MetricInfoProvider):
-  """Metric info provider for _InvocationDurationV1Evaluator."""
+  """Metric info provider for InvocationDurationV1Evaluator."""
 
   def get_metric_info(self) -> MetricInfo:
     return MetricInfo(
@@ -332,7 +353,7 @@ class InvocationDurationV1MetricInfoProvider(MetricInfoProvider):
 
 
 class TokenUsageV1MetricInfoProvider(MetricInfoProvider):
-  """Metric info provider for _TokenUsageV1Evaluator."""
+  """Metric info provider for TokenUsageV1Evaluator."""
 
   def get_metric_info(self) -> MetricInfo:
     return MetricInfo(

@@ -20,6 +20,7 @@ from pathlib import Path
 from pathlib import PurePosixPath
 from pathlib import PureWindowsPath
 import shutil
+import sys
 import tempfile
 from typing import Any
 
@@ -83,7 +84,7 @@ def _read_bytes_if_present(path: Path) -> bytes | None:
 
 
 def _read_text_if_present(path: Path) -> str | None:
-  """Reads a UTF-8 text payload from disk.
+  """Reads a UTF-8 text payload with its original line endings.
 
   Args:
     path: Location of the payload.
@@ -92,7 +93,7 @@ def _read_text_if_present(path: Path) -> str | None:
     The decoded file contents, or None if it is not a readable file.
   """
   try:
-    return path.read_text(encoding="utf-8")
+    return path.read_bytes().decode("utf-8")
   except FileNotFoundError:
     return None
   except (OSError, UnicodeDecodeError) as exc:
@@ -560,7 +561,7 @@ class FileArtifactService(BaseArtifactService):
         )
         display_name = artifact.inline_data.display_name
       elif artifact.text is not None:
-        content_path.write_text(artifact.text, encoding="utf-8")
+        content_path.write_bytes(artifact.text.encode("utf-8"))
         mime_type = None
       else:
         raise InputValidationError(
@@ -764,10 +765,26 @@ class FileArtifactService(BaseArtifactService):
     versions_dir = _versions_dir(artifact_dir)
     if not versions_dir.exists():
       return
+
+    def on_remove_error(
+        _function: object, _path: object, error: BaseException
+    ) -> None:
+      # Concurrent deleters may remove entries at any level of the tree.
+      if not isinstance(error, FileNotFoundError):
+        raise error
+
     # Only this artifact's own versions go. Its directory may also be the
     # parent of a nested artifact ("doc" vs "doc/nested"), so it is pruned
     # separately and only if nothing is left under it.
-    shutil.rmtree(versions_dir)
+    if sys.version_info >= (3, 12):
+      shutil.rmtree(versions_dir, onexc=on_remove_error)
+    else:
+      shutil.rmtree(
+          versions_dir,
+          onerror=lambda function, path, exc_info: on_remove_error(
+              function, path, exc_info[1]
+          ),
+      )
     scope_root = self._scope_root(
         self._base_root(app_name, user_id), session_id, filename
     )

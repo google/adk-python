@@ -120,10 +120,10 @@ async def test_add_session_to_memory():
   assert user_key in memory_service._session_events
   session_memory = memory_service._session_events[user_key]
   assert MOCK_SESSION_1.id in session_memory
-  # Check that the event with no content was filtered out
-  assert len(session_memory[MOCK_SESSION_1.id]) == 2
-  assert session_memory[MOCK_SESSION_1.id][0].id == 'event-1a'
-  assert session_memory[MOCK_SESSION_1.id][1].id == 'event-1c'
+  # The event with no content is kept only as a contentless rewind anchor.
+  stored = session_memory[MOCK_SESSION_1.id]
+  assert [e.id for e in stored] == ['event-1a', 'event-1b', 'event-1c']
+  assert [e.content is None for e in stored] == [False, True, False]
 
 
 @pytest.mark.asyncio
@@ -231,6 +231,7 @@ async def test_add_events_to_memory_appends_without_replacing():
   session_memory = memory_service._session_events[user_key]
   assert [event.id for event in session_memory[MOCK_SESSION_1.id]] == [
       'event-1a',
+      'event-1b',
       'event-1c',
       'event-1d',
   ]
@@ -260,6 +261,7 @@ async def test_add_events_to_memory_deduplicates_event_ids():
   session_memory = memory_service._session_events[user_key]
   assert [event.id for event in session_memory[MOCK_SESSION_1.id]] == [
       'event-1a',
+      'event-1b',
       'event-1c',
   ]
 
@@ -424,6 +426,42 @@ async def test_search_memory_does_not_collide_on_slash_in_identifiers():
         ('私はPythonでADKを使っています', 'Java', 0),
         ('私はmy_var_nameを使う', 'my_var_name', 1),
         ('私はcafé_1を使う', 'café_1', 1),
+        # Latin word inside an unspaced-script query, e.g. a user message
+        # that preload_memory searches with
+        ('I write my backend in Python.', 'Pythonについて教えて', 1),
+        ('I write my backend in Python.', '我用Python写代码', 1),
+        ('I visited İstanbul last year.', 'İstanbul旅行', 1),
+        ('I write my backend in Python.', 'Javaについて教えて', 0),
+        ('I write my backend in Python.', 'thonについて教えて', 0),
+        # A run split out of a query word matches whole words only
+        ('私と犬', 'Pythonと', 0),
+        # "İ".lower() is "i" plus U+0307: no stray "i" word to match on
+        ('I like cats.', 'İstanbul旅行', 0),
+        # Combining marks are part of a word: Thai vowel and tone marks,
+        # Devanagari vowel signs
+        ('ข้าวผัดอร่อยมาก', 'ข้าว', 1),
+        ('ขอบคุณครับ', 'ข้าว', 0),
+        ('मुझे हिंदी पसंद है', 'हिंदी', 1),
+        ('मैं हैदराबाद में रहता हूँ', 'हिंदी', 0),
+        # A mark with no letter before it, such as the emoji variation
+        # selector U+FE0F, is not a word
+        ('I love cats ❤️', 'Dogs ❤️', 0),
+        # Bengali and Tamil vowel signs and virama
+        ('আমি ভাত খাই', 'ভাত', 1),
+        ('ভালো আছি', 'ভাত', 0),
+        ('தமிழ் எனக்கு பிடிக்கும்', 'தமிழ்', 1),
+        ('நான் சாதம் சாப்பிடுகிறேன்', 'தமிழ்', 0),
+        # Latin word inside Thai text
+        ('ฉันใช้Pythonเขียนโปรแกรม', 'Python', 1),
+        ('ฉันใช้Pythonเขียนโปรแกรม', 'เขียน', 1),
+        ('ฉันใช้Pythonเขียนโปรแกรม', 'ข้าว', 0),
+        # Keycap emoji: 1, U+FE0F and the enclosing keycap mark U+20E3
+        ('Room 1️⃣ is free', '1️⃣', 1),
+        ('Room 1 is free', '1️⃣', 0),
+        ('Room 2 is busy', '1️⃣', 0),
+        # Latin word with non-precomposed combining marks must not split
+        ('ọ̀rọ̀ Yorùbá', 'ọ̀rọ̀', 1),
+        ('ọmọ Yorùbá', 'ọ̀rọ̀', 0),
         # Latin partial-word must NOT match (regression guard)
         ('I like to code in Python.', 'thon', 0),
         ('私はPythonでADKを使っています', 'thon', 0),
@@ -586,6 +624,7 @@ def test_search_memory_is_thread_safe_against_concurrent_writes():
 
   errors = []
   stop = threading.Event()
+  writer_done = threading.Event()
   barrier = threading.Barrier(3)
 
   def writer():
@@ -602,14 +641,15 @@ def test_search_memory_is_thread_safe_against_concurrent_writes():
       errors.append(e)
       stop.set()
     finally:
+      writer_done.set()
       loop.close()
 
   def reader():
     loop = asyncio.new_event_loop()
     barrier.wait()
     try:
-      for _ in range(500):
-        if stop.is_set():
+      for i in range(500):
+        if stop.is_set() or (writer_done.is_set() and i > 0):
           return
         loop.run_until_complete(
             memory_service.search_memory(
@@ -965,6 +1005,7 @@ def test_delete_memory_is_thread_safe_against_concurrent_searches():
 
   errors = []
   stop = threading.Event()
+  deleter_done = threading.Event()
   barrier = threading.Barrier(3)
 
   def deleter():
@@ -985,14 +1026,15 @@ def test_delete_memory_is_thread_safe_against_concurrent_searches():
       errors.append(e)
       stop.set()
     finally:
+      deleter_done.set()
       loop.close()
 
   def reader():
     loop = asyncio.new_event_loop()
     barrier.wait()
     try:
-      for _ in range(500):
-        if stop.is_set():
+      for i in range(500):
+        if stop.is_set() or (deleter_done.is_set() and i > 0):
           return
         loop.run_until_complete(
             memory_service.search_memory(
@@ -1126,3 +1168,184 @@ async def test_add_session_to_memory_skips_rewound_events():
   )
   assert not rewound.memories
   assert [m.content.parts[0].text for m in kept.memories] == ['trip to paris']
+
+
+def _boundary_event(event_id: str, invocation_id: str) -> Event:
+  return Event(id=event_id, invocation_id=invocation_id, author='user')
+
+
+async def _ingest_deltas(
+    memory_service: InMemoryMemoryService,
+    events: list[Event],
+    session_id: str | None = None,
+) -> None:
+  for event in events:
+    await memory_service.add_events_to_memory(
+        app_name=MOCK_APP_NAME,
+        user_id=MOCK_USER_ID,
+        session_id=session_id,
+        events=[event],
+    )
+
+
+_BAKER = _text_event('baker', 'address is baker street')
+_PADDINGTON = _text_event('paddington', 'station is paddington')
+_START = _boundary_event('event-start', 'inv-start')
+_GREEN = _text_event('green', 'favourite colour is green')
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    'steps',
+    [
+        pytest.param(
+            [(
+                'add',
+                [_GREEN, _BAKER, _PADDINGTON, _rewind_event('inv-baker')],
+            )],
+            id='rewound_and_later_turns',
+        ),
+        pytest.param(
+            [(
+                'add',
+                [
+                    _GREEN,
+                    _START,
+                    _BAKER,
+                    _PADDINGTON,
+                    _rewind_event('inv-start'),
+                ],
+            )],
+            id='contentless_invocation_from_delta',
+        ),
+        pytest.param(
+            [
+                ('session', [_GREEN, _START, _BAKER, _PADDINGTON]),
+                ('add', [_rewind_event('inv-start')]),
+            ],
+            id='contentless_invocation_from_session',
+        ),
+        pytest.param(
+            [
+                ('add', [_GREEN, _BAKER, _PADDINGTON]),
+                ('delete', _BAKER.id),
+                ('add', [_rewind_event('inv-baker')]),
+            ],
+            id='deleted_invocation',
+        ),
+        pytest.param(
+            [
+                ('add', [_GREEN, _BAKER]),
+                ('delete', _BAKER.id),
+                ('add', [_BAKER, _PADDINGTON, _rewind_event('inv-baker')]),
+            ],
+            id='deleted_payload_redelivered',
+        ),
+    ],
+)
+async def test_add_events_to_memory_rewind_delta_removes_rewound_turns(steps):
+  """A rewind delta removes its target and every later turn, not earlier."""
+  memory_service = InMemoryMemoryService()
+  for action, arg in steps:
+    if action == 'session':
+      await memory_service.add_session_to_memory(
+          Session(
+              app_name=MOCK_APP_NAME,
+              user_id=MOCK_USER_ID,
+              id='session-rewind',
+              events=arg,
+          )
+      )
+    elif action == 'delete':
+      await memory_service.delete_memory(
+          app_name=MOCK_APP_NAME, user_id=MOCK_USER_ID, memory_id=arg
+      )
+    else:
+      await _ingest_deltas(memory_service, arg, session_id='session-rewind')
+
+  for query in ('baker', 'paddington'):
+    result = await memory_service.search_memory(
+        app_name=MOCK_APP_NAME, user_id=MOCK_USER_ID, query=query
+    )
+    assert not result.memories
+  kept = await memory_service.search_memory(
+      app_name=MOCK_APP_NAME, user_id=MOCK_USER_ID, query='green'
+  )
+  assert [memory.id for memory in kept.memories] == [_GREEN.id]
+
+
+@pytest.mark.asyncio
+async def test_add_events_to_memory_rewind_delta_stays_in_its_session():
+  """A rewind delta only resolves against its own session bucket."""
+  memory_service = InMemoryMemoryService()
+  await _ingest_deltas(memory_service, [_BAKER], session_id='session-a')
+  await _ingest_deltas(
+      memory_service,
+      [_BAKER, _rewind_event('inv-baker')],
+      session_id='session-b',
+  )
+
+  user_key = (MOCK_APP_NAME, MOCK_USER_ID)
+  session_memory = memory_service._session_events[user_key]
+  assert [e.id for e in session_memory['session-a']] == ['event-baker']
+  assert not session_memory['session-b']
+
+
+@pytest.mark.asyncio
+async def test_add_events_to_memory_keeps_minimal_anchors():
+  """Anchors keep only id and invocation, once per invocation, never an id."""
+  memory_service = InMemoryMemoryService()
+  boundary = Event(
+      id='reused', invocation_id='inv-a', author='user', output='kept out'
+  )
+  no_invocation = Event(id='no-invocation', author='user')
+  await _ingest_deltas(memory_service, [boundary, boundary, no_invocation])
+  payload = Event(
+      id='reused',
+      invocation_id='inv-a',
+      author='user',
+      content=types.Content(parts=[types.Part(text='station is paddington')]),
+  )
+  await _ingest_deltas(memory_service, [payload])
+
+  bucket = memory_service._session_events[(MOCK_APP_NAME, MOCK_USER_ID)][None]
+  assert [event.id for event in bucket] == ['reused', 'reused']
+  assert [event.content is None for event in bucket] == [True, False]
+  assert bucket[0].output is None
+  assert not bucket[0].author
+
+
+@pytest.mark.asyncio
+async def test_delete_memory_on_anchor_does_not_block_its_payload():
+  """Deleting an id held only by an anchor records nothing as deleted."""
+  memory_service = InMemoryMemoryService()
+  await _ingest_deltas(memory_service, [_boundary_event('reused', 'inv-a')])
+  await memory_service.delete_memory(
+      app_name=MOCK_APP_NAME, user_id=MOCK_USER_ID, memory_id='reused'
+  )
+  payload = Event(
+      id='reused',
+      invocation_id='inv-a',
+      author='user',
+      content=types.Content(parts=[types.Part(text='station is paddington')]),
+  )
+  await _ingest_deltas(memory_service, [payload])
+
+  result = await memory_service.search_memory(
+      app_name=MOCK_APP_NAME, user_id=MOCK_USER_ID, query='paddington'
+  )
+  assert [memory.id for memory in result.memories] == ['reused']
+
+
+@pytest.mark.asyncio
+async def test_delete_memory_drops_payload_inside_invocation_without_anchor():
+  """A deleted payload that does not start its invocation leaves no anchor."""
+  memory_service = InMemoryMemoryService()
+  second = _BAKER.model_copy(update={'id': 'event-baker-2'})
+  await _ingest_deltas(memory_service, [_BAKER, second])
+  await memory_service.delete_memory(
+      app_name=MOCK_APP_NAME, user_id=MOCK_USER_ID, memory_id=second.id
+  )
+
+  bucket = memory_service._session_events[(MOCK_APP_NAME, MOCK_USER_ID)][None]
+  assert [event.id for event in bucket] == [_BAKER.id]

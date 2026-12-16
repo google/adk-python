@@ -76,7 +76,7 @@ def lru_cache_allowing_unhashable(maxsize: int) -> Callable[[_F], _F]:
   return decorator
 
 
-def _is_routine(func: Any) -> bool:
+def is_routine(func: Any) -> bool:
   """Returns True if func is a routine or method-wrapper across Python versions."""
   return inspect.isroutine(func) or isinstance(func, _METHOD_WRAPPER_TYPES)
 
@@ -108,7 +108,7 @@ def unwrap_callable(
       func = func.__func__
     elif (
         hasattr(func, "__call__")
-        and not _is_routine(func)
+        and not is_routine(func)
         and not isinstance(func, type)
     ):
       if follow_wrapped:
@@ -284,7 +284,7 @@ def _resolve_best_effort_annotations(
   if not isinstance(raw_annotations, dict) or not raw_annotations:
     if (
         hasattr(func, "__call__")
-        and not _is_routine(func)
+        and not is_routine(func)
         and not isinstance(func, type)
     ):
       target = func.__call__
@@ -359,7 +359,7 @@ def get_type_hints_cached(
   if (
       not hints
       and hasattr(func, "__call__")
-      and not _is_routine(func)
+      and not is_routine(func)
       and not isinstance(func, type)
   ):
     try:
@@ -393,7 +393,7 @@ def get_callable_doc(func: Callable[..., Any]) -> str:
     return get_callable_doc(func.func)
   if _is_dataclass_generated_doc(func, doc):
     doc = ""
-  if not doc and not _is_routine(func) and not isinstance(func, type):
+  if not doc and not is_routine(func) and not isinstance(func, type):
     call_method = getattr(func, "__call__", None)
     if call_method is not None:
       call_doc = _clean_doc(call_method)

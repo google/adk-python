@@ -51,12 +51,13 @@ ensures the remote resources are deleted and the underlying HTTP sessions
 are closed to prevent resource leaks.
 
 The environment resolves all relative file paths against /workspaces, which
-serves as the persistent home directory inside the sandbox. When writing
-files to nested paths, the environment automatically creates missing
-parent directories. The execute method runs shell commands and returns an
-ExecutionResult. Because Daytona combines standard output and standard
-error into a single stream, the stderr attribute of the result is always
-empty.
+serves as the persistent home directory inside the sandbox. A relative path (or
+an absolute path prefixed with `/workspaces`) that climbs out of `/workspaces`
+raises `ValueError` before any I/O happens. When writing files to nested paths,
+the environment automatically creates missing parent directories. The execute
+method runs shell commands and returns an ExecutionResult. Because Daytona
+combines standard output and standard error into a single stream, the stderr
+attribute of the result is always empty.
 
 ## Configuration options
 

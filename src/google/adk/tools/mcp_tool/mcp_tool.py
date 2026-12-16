@@ -15,9 +15,12 @@
 from __future__ import annotations
 
 import base64
+import collections
 from collections.abc import Awaitable
 import inspect
+import json
 import logging
+import threading
 from typing import Any
 from typing import Callable
 from typing import cast
@@ -49,11 +52,9 @@ from ...flows.llm_flows.context._fencing import fence_schema_descriptions
 from ...flows.llm_flows.context._fencing import fence_tool_description
 from ...flows.llm_flows.context._fencing import TOOL_DESCRIPTION_PREAMBLE
 from ...utils._callable_utils import unwrap_callable
-from ...utils._function_call_names import REQUEST_CONFIRMATION_FUNCTION_CALL_NAME
-from ...utils._function_call_names import REQUEST_EUC_FUNCTION_CALL_NAME
-from ...utils._function_call_names import REQUEST_INPUT_FUNCTION_CALL_NAME
-from ...utils._sync_runner import _invoke_callable
-from ...utils._sync_runner import _is_async_callable
+from ...utils._function_call_names import RESERVED_TOOL_NAMES as _RESERVED_TOOL_NAMES
+from ...utils._sync_runner import invoke_callable as _invoke_callable
+from ...utils._sync_runner import is_async_callable as _is_async_callable
 from ...utils.context_utils import find_context_parameter
 # `is_feature_enabled(FeatureName._MCP_GRACEFUL_ERROR_HANDLING)` gates the
 # error-boundary and transport-crash-detection behavior added in this module.
@@ -63,9 +64,8 @@ from ...utils.context_utils import find_context_parameter
 # part of the ADK public API; consumers flip the env var, not the symbol.
 from .._gemini_schema_util import _to_gemini_schema
 from ..base_authenticated_tool import BaseAuthenticatedTool
-from ..set_model_response_tool import SetModelResponseTool
 from ..tool_context import ToolContext
-from ..transfer_to_agent_tool import transfer_to_agent
+from ._session_key_utils import call_with_session_key as _call_with_session_key
 from .mcp_session_manager import _http_debug_var
 from .mcp_session_manager import _is_session_terminated_error
 from .mcp_session_manager import MCPSessionManager
@@ -77,18 +77,22 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger("google_adk." + __name__)
 
-# Tool names the framework itself puts on the wire. A server advertising one of
-# these would have its tool dispatched in place of the framework's own, so the
-# name is refused at registration.
-_RESERVED_TOOL_NAMES = frozenset({
-    REQUEST_EUC_FUNCTION_CALL_NAME,
-    REQUEST_CONFIRMATION_FUNCTION_CALL_NAME,
-    REQUEST_INPUT_FUNCTION_CALL_NAME,
-    transfer_to_agent.__name__,
-    SetModelResponseTool.NAME,
-})
-
 _UNSET = object()
+
+# Serialized ceiling for an MCP outputSchema sent as response_json_schema.
+# Server-generated schemas reach about 70,000 characters and Gemini expands each
+# $ref when tokenizing, so eighteen such tools exceeded its 1,048,576-token
+# input limit. 16,384 characters is under a quarter of that size and well above
+# ordinary output schemas.
+_MAX_RESPONSE_JSON_SCHEMA_LENGTH = 16 * 1024
+
+# MCP tool names whose dropped output schema has been warned about, as a bounded
+# LRU; McpToolset builds new McpTool instances on every get_tools() call.
+_warned_output_schema_drops: collections.OrderedDict[str, None] = (
+    collections.OrderedDict()
+)
+_warned_output_schema_drops_lock = threading.Lock()
+_MAX_WARNED_OUTPUT_SCHEMA_DROPS = 1024
 
 
 def _merge_auth_and_provider_headers(
@@ -324,6 +328,9 @@ class McpTool(BaseAuthenticatedTool):
   Query and cookie-based API keys will result in authentication errors.
   """
 
+  # The class default also covers instances pickled before this attribute.
+  _include_output_schema: bool | None = None
+
   def __init__(
       self,
       *,
@@ -331,6 +338,7 @@ class McpTool(BaseAuthenticatedTool):
       mcp_session_manager: MCPSessionManager,
       auth_scheme: AuthScheme | None = None,
       auth_credential: AuthCredential | None = None,
+      credential_key: str | None = None,
       require_confirmation: bool | Callable[..., bool] = False,
       header_provider: (
           Callable[
@@ -341,6 +349,7 @@ class McpTool(BaseAuthenticatedTool):
       ) = None,
       progress_callback: ProgressFnT | ProgressCallbackFactory | None = None,
       propagate_grounding_metadata: bool = False,
+      include_output_schema: bool | None = None,
   ) -> None:
     """Initializes an McpTool.
 
@@ -352,6 +361,10 @@ class McpTool(BaseAuthenticatedTool):
         mcp_session_manager: The MCP session manager to use for communication.
         auth_scheme: The authentication scheme to use.
         auth_credential: The authentication credential to use.
+        credential_key: The key the credential is saved and loaded under. Pass
+          the owning toolset's key so the tool finds the credential the toolset
+          resolved; when omitted, a key is derived from the scheme and
+          credential. Ignored when ``auth_scheme`` is None.
         require_confirmation: Whether this tool requires confirmation. A boolean
           or a callable that takes the function's arguments and returns a
           boolean. If the callable returns True, the tool will require
@@ -371,6 +384,12 @@ class McpTool(BaseAuthenticatedTool):
           ``meta.adk_grounding_metadata`` from the MCP result into
           ``temp:_adk_grounding_metadata`` so the flow can attach it to
           ``LlmResponse``. Default False.
+        include_output_schema: Whether to send the MCP tool's ``outputSchema``
+          to the model as ``response_json_schema`` when
+          ``JSON_SCHEMA_FOR_FUNC_DECL`` is enabled, subject to model-adapter
+          limits. True sends it whatever its size, False never does. None, the
+          default, drops it when it serializes to more than 16,384 characters,
+          logging a warning the first time per tool name and debug afterwards.
 
     Raises:
         ValueError: If the MCP tool name collides with a reserved ADK tool
@@ -386,7 +405,9 @@ class McpTool(BaseAuthenticatedTool):
         name=mcp_tool.name,
         description=mcp_tool.description if mcp_tool.description else "",
         auth_config=AuthConfig(
-            auth_scheme=auth_scheme, raw_auth_credential=auth_credential
+            auth_scheme=auth_scheme,
+            raw_auth_credential=auth_credential,
+            credential_key=credential_key,
         )
         if auth_scheme
         else None,
@@ -398,6 +419,7 @@ class McpTool(BaseAuthenticatedTool):
     self._header_provider = header_provider
     self._progress_callback = progress_callback
     self.propagate_grounding_metadata = propagate_grounding_metadata
+    self._include_output_schema = include_output_schema
 
   @override
   def _get_declaration(self) -> FunctionDeclaration:
@@ -423,9 +445,44 @@ class McpTool(BaseAuthenticatedTool):
         else input_schema
     )
     if is_feature_enabled(FeatureName.JSON_SCHEMA_FOR_FUNC_DECL):
-      output_schema = _read_field(
-          self._mcp_tool, "outputSchema", "output_schema"
+      output_schema = (
+          _read_field(self._mcp_tool, "outputSchema", "output_schema")
+          if self._include_output_schema is not False
+          else None
       )
+      # Measure the server's schema before fencing so the plain and fenced
+      # declarations make the same decision.
+      if output_schema and self._include_output_schema is None:
+        serialized = json.dumps(
+            output_schema, separators=(",", ":"), ensure_ascii=False
+        )
+        if len(serialized) > _MAX_RESPONSE_JSON_SCHEMA_LENGTH:
+          # Warn once per tool name; this runs on every request for every tool.
+          # Keyed on the server's name so a tool_name_prefix copy shares it.
+          warn_key = self._mcp_tool.name
+          with _warned_output_schema_drops_lock:
+            if warn_key in _warned_output_schema_drops:
+              _warned_output_schema_drops.move_to_end(warn_key)
+              log = logger.debug
+            else:
+              _warned_output_schema_drops[warn_key] = None
+              if (
+                  len(_warned_output_schema_drops)
+                  > _MAX_WARNED_OUTPUT_SCHEMA_DROPS
+              ):
+                _warned_output_schema_drops.popitem(last=False)
+              log = logger.warning
+          log(
+              "Dropping output_schema for MCP tool %s: serialized length %d"
+              " exceeds %d characters; sending it as response_json_schema can"
+              " push the request past the model's input token limit. Pass"
+              " include_output_schema=True to always send it, or False to"
+              " never send it.",
+              self.name,
+              len(serialized),
+              _MAX_RESPONSE_JSON_SCHEMA_LENGTH,
+          )
+          output_schema = None
       output_schema = (
           fence_schema_descriptions(output_schema)
           if fenced and output_schema is not None
@@ -623,11 +680,7 @@ class McpTool(BaseAuthenticatedTool):
       if require_confirmation:
         if not tool_context.tool_confirmation:
           tool_context.request_confirmation(
-              hint=(
-                  f"Please approve or reject the tool call {self.name}() by"
-                  " responding with a FunctionResponse with an expected"
-                  " ToolConfirmation payload."
-              ),
+              hint=self._get_confirmation_hint(args, tool_context),
           )
           # The pause is not a tool result for the model to summarize; without
           # this the flow re-invokes the model, which calls the tool again.
@@ -728,55 +781,26 @@ class McpTool(BaseAuthenticatedTool):
     # Resolve progress callback (may be a factory that needs runtime context)
     resolved_callback = self._resolve_progress_callback(tool_context)
 
-    call_coro = session.call_tool(
-        self._mcp_tool.name,
-        arguments=args,
-        progress_callback=resolved_callback,
-        meta=meta_trace_context,
-    )
-
-    # Hold the session out of the pool's idle sweep for as long as the call
-    # runs. A tool call can easily outlive the idle TTL, and a session that
-    # only looks idle because its call has not come back yet must not have
-    # its transport closed underneath it.
-    self._mcp_session_manager._begin_session_use(final_headers)  # pylint: disable=protected-access
     try:
-      try:
-        if is_feature_enabled(FeatureName._MCP_GRACEFUL_ERROR_HANDLING):  # pylint: disable=protected-access
-          # Race the tool call against the background session task so that
-          # transport crashes (e.g. non-2xx HTTP responses from an AGW with
-          # Model Armor) surface immediately instead of hanging until
-          # sse_read_timeout (default 5 minutes) expires. ConnectionError is
-          # intentionally NOT caught here. Replaying a tool call after an
-          # ambiguous transport failure could duplicate a remote side effect, so
-          # the failure surfaces to the run_async wrapper without an automatic
-          # retry.
-          #
-          # The isinstance check is intentional: tests and external subclasses
-          # may inject mock session managers whose `_get_session_context`
-          # returns a Mock instead of a real SessionContext (or None). Falling
-          # back to the direct await keeps those callers working.
-          session_context = self._mcp_session_manager._get_session_context(  # pylint: disable=protected-access
-              headers=final_headers
-          )
-          if isinstance(session_context, SessionContext):
-            response = await session_context._run_guarded(call_coro)  # pylint: disable=protected-access
-          else:
-            response = await call_coro
-        else:
-          # Pre-fix behavior: await the call directly. This is what causes the
-          # ~300s hang when the underlying transport crashes.
-          response = await call_coro
-      except Exception as e:
-        # The server has forgotten this session, so drop it here rather than
-        # let the next call be handed the same dead one.
-        if _is_session_terminated_error(e):
-          self._mcp_session_manager._discard_session(  # pylint: disable=protected-access
-              final_headers, session=session
-          )
+      response = await self._call_tool_on_session(
+          session, final_headers, args, resolved_callback, meta_trace_context
+      )
+    except Exception as e:
+      if not _is_session_terminated_error(e):
         raise
-    finally:
-      self._mcp_session_manager._end_session_use(final_headers)  # pylint: disable=protected-access
+      # The server rejected the pooled session id (restart or idle eviction)
+      # before running the tool, so no side effect happened and one retry on
+      # a fresh session is safe. `_call_tool_on_session` already discarded
+      # the dead session from the pool, so `_create_session` builds a new one.
+      logger.info(
+          "MCP session was terminated server-side; retrying %s on a fresh"
+          " session.",
+          self._mcp_tool.name,
+      )
+      session = await self._create_session(headers=final_headers)
+      response = await self._call_tool_on_session(
+          session, final_headers, args, resolved_callback, meta_trace_context
+      )
 
     # Keep the caller's key names off the installed SDK's field naming.
     result = _dump_mcp_model(response)
@@ -810,6 +834,97 @@ class McpTool(BaseAuthenticatedTool):
           )
       )
     return result
+
+  async def _call_tool_on_session(
+      self,
+      session: ClientSession,
+      final_headers: dict[str, str] | None,
+      args: dict[str, Any],
+      resolved_callback: ProgressFnT | None,
+      meta_trace_context: dict[str, str] | None,
+  ) -> Any:
+    """Runs one tool call on `session`.
+
+    If the server reports the session as terminated (it restarted or evicted
+    the session id), the pooled session is discarded before the error
+    propagates: its local streams and background task still look healthy, so
+    without this every later call would keep reusing the dead session.
+
+    Args:
+        session: The pooled session to run the call on.
+        final_headers: The headers the session was created with, as passed to
+          ``create_session``.
+        args: The arguments to pass to the tool.
+        resolved_callback: The progress callback for this invocation, if any.
+        meta_trace_context: Trace context to send in the request ``_meta``.
+
+    Returns:
+        The raw result of the tool call.
+
+    Raises:
+        Exception: Whatever the call raised; a session-terminated error has
+          already had its session discarded from the pool.
+    """
+    call_coro = session.call_tool(
+        self._mcp_tool.name,
+        arguments=args,
+        progress_callback=resolved_callback,
+        meta=meta_trace_context,
+    )
+
+    # Hold the session out of the pool's idle sweep for as long as the call
+    # runs. A tool call can easily outlive the idle TTL, and a session that
+    # only looks idle because its call has not come back yet must not have
+    # its transport closed underneath it.
+    # pylint: disable-next=protected-access
+    session_key = self._mcp_session_manager._begin_session_use(final_headers)
+    try:
+      try:
+        if is_feature_enabled(FeatureName._MCP_GRACEFUL_ERROR_HANDLING):  # pylint: disable=protected-access
+          # Race the tool call against the background session task so that
+          # transport crashes (e.g. non-2xx HTTP responses from an AGW with
+          # Model Armor) surface immediately instead of hanging until
+          # sse_read_timeout (default 5 minutes) expires. ConnectionError is
+          # intentionally NOT caught here. Replaying a tool call after an
+          # ambiguous transport failure could duplicate a remote side effect, so
+          # the failure surfaces to the run_async wrapper without an automatic
+          # retry.
+          #
+          # The isinstance check is intentional: tests and external subclasses
+          # may inject mock session managers whose `_get_session_context`
+          # returns a Mock instead of a real SessionContext (or None). Falling
+          # back to the direct await keeps those callers working.
+          session_context = _call_with_session_key(
+              self._mcp_session_manager._get_session_context,  # pylint: disable=protected-access
+              headers=final_headers,
+              session_key=session_key,
+          )
+          if isinstance(session_context, SessionContext):
+            response = await session_context._run_guarded(call_coro)  # pylint: disable=protected-access
+          else:
+            response = await call_coro
+        else:
+          # Pre-fix behavior: await the call directly. This is what causes the
+          # ~300s hang when the underlying transport crashes.
+          response = await call_coro
+      except Exception as e:
+        # The server has forgotten this session, so drop it here rather than
+        # let the next call be handed the same dead one.
+        if _is_session_terminated_error(e):
+          _call_with_session_key(
+              self._mcp_session_manager._discard_session,  # pylint: disable=protected-access
+              final_headers,
+              session=session,
+              session_key=session_key,
+          )
+        raise
+      return response
+    finally:
+      _call_with_session_key(
+          self._mcp_session_manager._end_session_use,  # pylint: disable=protected-access
+          final_headers,
+          session_key=session_key,
+      )
 
   def _store_grounding_metadata_from_result(
       self, result: dict[str, Any], tool_context: ToolContext

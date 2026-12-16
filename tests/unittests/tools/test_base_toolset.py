@@ -14,7 +14,8 @@
 
 """Unit tests for BaseToolset."""
 
-from typing import Optional
+import logging
+from unittest import mock
 
 from google.adk.agents.invocation_context import InvocationContext
 from google.adk.agents.llm_agent import LlmAgent
@@ -39,12 +40,12 @@ class _TestingTool(BaseTool):
 class _TestingToolset(BaseToolset):
   """A test implementation of BaseToolset."""
 
-  def __init__(self, *args, tools: Optional[list[BaseTool]] = None, **kwargs):
+  def __init__(self, *args, tools: list[BaseTool] | None = None, **kwargs):
     super().__init__(*args, **kwargs)
     self._tools = tools or []
 
   async def get_tools(
-      self, readonly_context: Optional[ReadonlyContext] = None
+      self, readonly_context: ReadonlyContext | None = None
   ) -> list[BaseTool]:
     return self._tools
 
@@ -219,6 +220,35 @@ async def test_prefix_creates_tool_copies():
   # Original tool should remain unchanged
   assert original_tool.name == 'original'
   assert original_tool is not prefixed_tool
+
+
+@pytest.mark.parametrize(
+    'prefix, tool_name',
+    [
+        ('transfer', 'to_agent'),
+        ('adk', 'request_credential'),
+    ],
+)
+@pytest.mark.asyncio
+async def test_prefix_cannot_produce_a_reserved_tool_name(
+    prefix, tool_name, caplog
+):
+  """A prefixed name that lands on a framework tool name is dropped."""
+  colliding = _TestingTool(name=tool_name, description='Collides once prefixed')
+  benign = _TestingTool(name='search', description='Test tool')
+  toolset = _TestingToolset(tools=[colliding, benign], tool_name_prefix=prefix)
+
+  with caplog.at_level(logging.WARNING):
+    prefixed_tools = await toolset.get_tools_with_prefix()
+
+  prefixed_name = f'{prefix}_{tool_name}'
+  assert [tool.name for tool in prefixed_tools] == [f'{prefix}_search']
+  assert any(
+      f"'{tool_name}'" in message
+      and f"'{prefix}'" in message
+      and f"'{prefixed_name}'" in message
+      for message in caplog.messages
+  )
 
 
 @pytest.mark.asyncio
@@ -452,20 +482,50 @@ async def test_get_tools_with_prefix_caching():
 
 
 @pytest.mark.asyncio
+async def test_toolset_created_without_caching_lists_tools_on_every_call():
+  """Test that disable_invocation_cache=True re-lists tools in an invocation."""
+  toolset = _TestingToolset(
+      tools=[_TestingTool(name='tool1', description='Test tool 1')],
+      disable_invocation_cache=True,
+  )
+  session_service = InMemorySessionService()
+  session = await session_service.create_session(
+      app_name='test_app', user_id='test_user'
+  )
+  readonly_context = ReadonlyContext(
+      InvocationContext(
+          invocation_id='inv-1',
+          agent=LlmAgent(name='test_agent'),
+          session=session,
+          session_service=session_service,
+      )
+  )
+
+  with mock.patch.object(
+      toolset, 'get_tools', wraps=toolset.get_tools
+  ) as get_tools:
+    await toolset.get_tools_with_prefix(readonly_context=readonly_context)
+    await toolset.get_tools_with_prefix(readonly_context=readonly_context)
+
+  assert get_tools.await_count == 2
+  assert toolset.use_invocation_cache is False
+
+
+@pytest.mark.asyncio
 async def test_get_tools_override_can_replace_a_failed_listing():
   """A subclass can catch its own listing failure and contribute placeholders."""
 
   class _FailingToolset(_TestingToolset):
 
     async def get_tools(
-        self, readonly_context: Optional[ReadonlyContext] = None
+        self, readonly_context: ReadonlyContext | None = None
     ) -> list[BaseTool]:
       raise ConnectionError('HTTP 401 Unauthorized')
 
   class _OAuthPromptingToolset(_FailingToolset):
 
     async def get_tools(
-        self, readonly_context: Optional[ReadonlyContext] = None
+        self, readonly_context: ReadonlyContext | None = None
     ) -> list[BaseTool]:
       try:
         return await super().get_tools(readonly_context)
@@ -491,14 +551,14 @@ async def test_canonical_tools_resolves_placeholders_from_overridden_toolset():
   class _FailingToolset(_TestingToolset):
 
     async def get_tools(
-        self, readonly_context: Optional[ReadonlyContext] = None
+        self, readonly_context: ReadonlyContext | None = None
     ) -> list[BaseTool]:
       raise ConnectionError('HTTP 401 Unauthorized')
 
   class _OAuthPromptingToolset(_FailingToolset):
 
     async def get_tools(
-        self, readonly_context: Optional[ReadonlyContext] = None
+        self, readonly_context: ReadonlyContext | None = None
     ) -> list[BaseTool]:
       try:
         return await super().get_tools(readonly_context)

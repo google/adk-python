@@ -17,10 +17,10 @@ from __future__ import annotations
 import json
 import logging
 from typing import ClassVar
-from typing import Optional
 
 from typing_extensions import override
 
+from ..utils.content_utils import extract_text_from_content
 from .eval_case import ConversationScenario
 from .eval_case import Invocation
 from .eval_case import InvocationEvents
@@ -193,11 +193,9 @@ class RubricBasedMultiTurnTrajectoryEvaluator(RubricBasedEvaluator):
     for turn_index, invocation in enumerate(actual_invocations):
       # USER TURN
       if invocation.user_content and invocation.user_content.parts:
-        text_parts = [p.text for p in invocation.user_content.parts if p.text]
-        if text_parts:
-          dialogue_lines.append(
-              f"USER TURN {turn_index + 1}: {' '.join(text_parts)}"
-          )
+        text = extract_text_from_content(invocation.user_content, splitter=" ")
+        if text:
+          dialogue_lines.append(f"USER TURN {turn_index + 1}: {text}")
 
       # INTERMEDIATE TOOL EVENTS
       if isinstance(invocation.intermediate_data, InvocationEvents):
@@ -208,15 +206,18 @@ class RubricBasedMultiTurnTrajectoryEvaluator(RubricBasedEvaluator):
               else f"AGENT ({event.author})"
           )
           if event.content and event.content.parts:
-            text_parts = [p.text for p in event.content.parts if p.text]
-            if text_parts:
-              dialogue_lines.append(
-                  f"{role} TURN {turn_index + 1}: {' '.join(text_parts)}"
-              )
+            text = extract_text_from_content(event.content, splitter=" ")
+            if text:
+              dialogue_lines.append(f"{role} TURN {turn_index + 1}: {text}")
             for p in event.content.parts:
               if p.function_call:
                 args = (
-                    json.dumps(dict(p.function_call.args))
+                    json.dumps(
+                        p.function_call.model_dump(
+                            mode="json", include={"args"}, exclude_none=True
+                        )["args"],
+                        ensure_ascii=False,
+                    )
                     if p.function_call.args
                     else "{}"
                 )
@@ -226,7 +227,12 @@ class RubricBasedMultiTurnTrajectoryEvaluator(RubricBasedEvaluator):
                 )
               if p.function_response:
                 resp = (
-                    json.dumps(dict(p.function_response.response))
+                    json.dumps(
+                        p.function_response.model_dump(
+                            mode="json", include={"response"}, exclude_none=True
+                        )["response"],
+                        ensure_ascii=False,
+                    )
                     if p.function_response.response
                     else "{}"
                 )
@@ -245,11 +251,11 @@ class RubricBasedMultiTurnTrajectoryEvaluator(RubricBasedEvaluator):
         ):
           agent_name = intermediate_data.invocation_events[0].author
         role = f"AGENT ({agent_name})"
-        text_parts = [p.text for p in invocation.final_response.parts if p.text]
-        if text_parts:
-          dialogue_lines.append(
-              f"{role} TURN {turn_index + 1}: {' '.join(text_parts)}"
-          )
+        text = extract_text_from_content(
+            invocation.final_response, splitter=" "
+        )
+        if text:
+          dialogue_lines.append(f"{role} TURN {turn_index + 1}: {text}")
 
     self._formatted_dialogue = "\n".join(dialogue_lines)
 
@@ -288,8 +294,8 @@ class RubricBasedMultiTurnTrajectoryEvaluator(RubricBasedEvaluator):
   async def evaluate_invocations(
       self,
       actual_invocations: list[Invocation],
-      expected_invocations: Optional[list[Invocation]] = None,
-      conversation_scenario: Optional[ConversationScenario] = None,
+      expected_invocations: list[Invocation] | None = None,
+      conversation_scenario: ConversationScenario | None = None,
   ) -> EvaluationResult:
     """Evaluates multiple turns locally, collecting full dialogue history."""
     # Parse out Pydantic types locally without server-side imports
@@ -305,7 +311,7 @@ class RubricBasedMultiTurnTrajectoryEvaluator(RubricBasedEvaluator):
     self._assemble_dialogue_history(actual_invocations)
 
     # If expected_invocations are not supplied, provide a list of None.
-    expected_by_invocation: list[Optional[Invocation]] = (
+    expected_by_invocation: list[Invocation | None] = (
         [None] * len(actual_invocations)
         if expected_invocations is None
         else list(expected_invocations)
@@ -361,7 +367,7 @@ class RubricBasedMultiTurnTrajectoryEvaluator(RubricBasedEvaluator):
   def format_auto_rater_prompt(
       self,
       actual_invocation: Invocation,
-      _: Optional[Invocation],
+      _: Invocation | None,
   ) -> str:
     """Returns the fully rendered validation prompt using locally configured rubrics."""
     self.create_effective_rubrics_list(actual_invocation.rubrics)
@@ -379,7 +385,7 @@ class RubricBasedMultiTurnTrajectoryEvaluator(RubricBasedEvaluator):
       if r.type:
         rubrics_dict["type"] = r.type
       rubrics_list.append(rubrics_dict)
-    formatted_rubrics = json.dumps(rubrics_list, indent=2)
+    formatted_rubrics = json.dumps(rubrics_list, indent=2, ensure_ascii=False)
 
     prompt = self._auto_rater_prompt_template.format(
         user_agent_dialogue=self._formatted_dialogue,
