@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import logging
+from pathlib import PurePath
 from typing import Any
 from typing import TYPE_CHECKING
 
@@ -132,11 +133,12 @@ class EnvironmentToolset(BaseToolset):
     if working_dir is not None:
       # `as_posix` keeps a sandbox path such as `/workspace` intact when ADK
       # itself runs on Windows, where `str(Path('/workspace'))` is
-      # `\workspace`.
+      # `\workspace`. A custom environment that returns a `str` despite the
+      # `Path` annotation is still shown as-is.
+      if isinstance(working_dir, PurePath):
+        working_dir = working_dir.as_posix()
       instruction = (
-          ENVIRONMENT_WORKING_DIR_INSTRUCTION.format(
-              working_dir=working_dir.as_posix()
-          )
+          ENVIRONMENT_WORKING_DIR_INSTRUCTION.format(working_dir=working_dir)
           + '\n'
           + instruction
       )

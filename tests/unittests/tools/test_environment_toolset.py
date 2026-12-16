@@ -256,6 +256,18 @@ async def test_instruction_shows_working_dir_with_forward_slashes(
   assert "\\" not in instruction
 
 
+@pytest.mark.asyncio
+async def test_instruction_shows_str_working_dir_as_is():
+  """A custom environment returning a `str` working_dir still works."""
+  env = _FakeEnvironment(stdout="", file_content=b"")
+  env._working_dir = "/custom/dir"  # Not a Path, despite the annotation.
+  toolset = EnvironmentToolset(environment=env)
+
+  instruction = await _instruction(toolset)
+
+  assert "Your environment is at /custom/dir/\n" in instruction
+
+
 class _RaisingBeforeInitEnvironment(_FakeEnvironment):
   """Raises from `working_dir` until initialized, as older environments do."""
 
