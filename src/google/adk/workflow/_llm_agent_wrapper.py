@@ -469,6 +469,17 @@ def process_llm_agent_output(
       if event.content.parts
       else ''
   )
+  if not agent.output_schema and not text:
+    # A model event with no non-thought text carries no final answer unless it
+    # delivers a media payload (inline_data / file_data). Skipping empty-parts,
+    # thought-only, and code-execution-only events avoids setting an empty
+    # output first and failing the real answer or polluting output_key.
+    if not any(
+        not part.thought
+        and (part.inline_data is not None or part.file_data is not None)
+        for part in event.content.parts or ()
+    ):
+      return
   if agent.output_schema:
     if text.strip():
       output = validate_schema(agent.output_schema, text)
@@ -482,7 +493,13 @@ def process_llm_agent_output(
 
   event.output = output
   if not agent.output_schema:
-    event.node_info.message_as_output = True
+    # Copy node_info rather than mutating in place: base_llm_flow reuses a
+    # single model_response_event via shallow model_copy across streaming
+    # chunks, so in-place mutation poisons later partial chunks with
+    # message_as_output=True and event.output=None.
+    event.node_info = event.node_info.model_copy(
+        update={'message_as_output': True}
+    )
 
 
 async def run_llm_agent_as_node(

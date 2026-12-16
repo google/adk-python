@@ -288,6 +288,7 @@ async def process_auth_resume(
     interrupt_id: str,
     *,
     events: Sequence[Event],
+    skip_if_exchangeable: bool = False,
 ) -> None:
   """Stores credentials from an auth resume response into session state.
 
@@ -314,6 +315,8 @@ async def process_auth_resume(
     interrupt_id: The interrupt ID of the auth request being resumed.
     events: Session events used to look up the server-authored OAuth state for
       ``interrupt_id``.
+    skip_if_exchangeable: When True, skip re-storing exchangeable one-time
+      OAuth2 codes while still repopulating non-exchangeable credentials.
 
   Raises:
     WorkflowDataError: If the response is malformed or does not carry back the
@@ -341,6 +344,7 @@ async def process_auth_resume(
       state=state,
       interrupt_id=interrupt_id,
       expected_oauth_state=expected_oauth_state,
+      skip_if_exchangeable=skip_if_exchangeable,
   )
   if stored is None:
     raise WorkflowDataError(

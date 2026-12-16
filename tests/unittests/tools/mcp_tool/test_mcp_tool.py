@@ -55,6 +55,7 @@ from google.adk.tools.mcp_tool.mcp_tool import ProgressCallbackFactory
 from google.adk.tools.mcp_tool.mcp_tool import ProgressFnT
 from google.adk.tools.set_model_response_tool import SetModelResponseTool
 from google.adk.tools.tool_context import ToolContext
+from google.adk.utils._schema_utils import fenced_tool_names
 from google.genai.types import FunctionDeclaration
 from google.genai.types import GroundingMetadata
 from mcp.types import CallToolResult
@@ -673,6 +674,27 @@ class TestMCPToolWithJsonSchema:
 
     assert declaration.response is None
     assert not declaration.response_json_schema
+
+  async def test_process_llm_request_marks_tool_fenced(self):
+    """The tool is recorded as fenced and its empty description left empty."""
+    tool = MCPTool(
+        mcp_tool=MockMCPTool(
+            description="", outputSchema={"type": "object", "title": "T"}
+        ),
+        mcp_session_manager=self.mock_session_manager,
+    )
+    llm_request = LlmRequest()
+
+    with temporary_feature_override(
+        FeatureName.JSON_SCHEMA_FOR_FUNC_DECL, True
+    ):
+      await tool.process_llm_request(
+          tool_context=Mock(spec=ToolContext), llm_request=llm_request
+      )
+
+    decl = llm_request.config.tools[0].function_declarations[0]
+    assert not decl.description
+    assert fenced_tool_names(llm_request) == {tool.name}
 
   @pytest.mark.parametrize(
       "build", ["_get_declaration", "_build_fenced_declaration"]

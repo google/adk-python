@@ -214,6 +214,7 @@ async def store_auth_response(
     state: State,
     interrupt_id: str,
     expected_oauth_state: str | None = None,
+    skip_if_exchangeable: bool = False,
 ) -> AuthConfig | None:
   """Pins the client's auth response to `requested` and stores the credential.
 
@@ -232,6 +233,8 @@ async def store_auth_response(
     interrupt_id: The interrupt / function call ID of the auth request.
     expected_oauth_state: Optional server-issued OAuth state from session
       events, taking precedence over `requested` and `state`.
+    skip_if_exchangeable: When True, return without exchanging or mutating
+      state if the credential still requires a one-time OAuth2 token exchange.
 
   Returns:
     The pinned `AuthConfig` if valid and stored, or `None` if the response is
@@ -306,8 +309,23 @@ async def store_auth_response(
           interrupt_id,
       )
       return None
-    if recorded_state is not None:
-      state[state_key] = None
+
+  if skip_if_exchangeable:
+    candidate_config = requested.model_copy(deep=True)
+    candidate_config.exchanged_auth_credential = (
+        _merge_credential_oauth2_fields(
+            exchanged_credential.model_copy(deep=True),
+            candidate_config.exchanged_auth_credential
+            or candidate_config.raw_auth_credential,
+        )
+    )
+    if AuthHandler(auth_config=candidate_config)._has_exchangeable_credential(
+        allow_public=True
+    ):
+      return candidate_config
+
+  if resolved_expected_state is not None and recorded_state is not None:
+    state[state_key] = None
 
   credential_key = oauth_credential_key(interrupt_id)
   stored_credential = state.get(credential_key)
