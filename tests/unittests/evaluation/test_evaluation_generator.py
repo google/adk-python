@@ -63,8 +63,12 @@ from google.adk.plugins.base_plugin import BasePlugin
 from google.adk.runners import Runner
 from google.adk.sessions.in_memory_session_service import InMemorySessionService
 from google.adk.sessions.session import Session
+from google.genai import errors
 from google.genai import types
 import pytest
+from websockets.exceptions import ConnectionClosedError
+from websockets.exceptions import ConnectionClosedOK
+from websockets.frames import Close
 
 from tests.unittests import testing_utils
 
@@ -1932,20 +1936,29 @@ class TestLiveSessionNodeRouting:
     # The next agent's turn_complete must release the waiter.
     assert live_session.turn_complete_event.is_set()
 
+  @pytest.mark.parametrize(
+      "build_closure",
+      [
+          lambda: errors.APIError(1000, {}, None),
+          lambda: ConnectionClosedOK(None, None),
+      ],
+      ids=["api_error_1000", "connection_closed_ok"],
+  )
   @pytest.mark.asyncio
-  async def test_workflow_root_tolerates_normal_ws_closure(self, mocker):
+  async def test_workflow_root_tolerates_normal_ws_closure(
+      self, mocker, build_closure
+  ):
     from google.adk.workflow import Workflow
-    from google.genai import errors
 
     # The node runner unwraps the end-of-session `1000` closure and re-raises it
-    # from `run_live`; the session must treat it as a normal end of stream
-    # rather than aborting the eval case.
+    # from `run_live`; the session must treat it and `ConnectionClosedOK` as a
+    # normal end of stream rather than aborting the eval case.
     mock_workflow = mocker.MagicMock(spec=Workflow)
     mock_runner = mocker.MagicMock()
     mock_runner.agent = mock_workflow
 
     async def mock_run_live(*args, **kwargs):
-      raise errors.APIError(1000, {}, None)
+      raise build_closure()
       yield  # pragma: no cover - makes this an async generator
 
     mock_runner.run_live.return_value = mock_run_live()
@@ -1964,10 +1977,24 @@ class TestLiveSessionNodeRouting:
     assert live_session.live_finished.is_set()
     assert live_session.turn_complete_event.is_set()
 
+  @pytest.mark.parametrize(
+      ("build_closure", "expected_exc"),
+      [
+          (lambda: errors.APIError(1011, {}, None), errors.APIError),
+          (
+              lambda: ConnectionClosedError(
+                  Close(1011, "internal error"), None
+              ),
+              ConnectionClosedError,
+          ),
+      ],
+      ids=["api_error_1011", "connection_closed_error_1011"],
+  )
   @pytest.mark.asyncio
-  async def test_workflow_root_reraises_abnormal_ws_closure(self, mocker):
+  async def test_workflow_root_reraises_abnormal_ws_closure(
+      self, mocker, build_closure, expected_exc
+  ):
     from google.adk.workflow import Workflow
-    from google.genai import errors
 
     # A non-1000 closure is a real failure and must propagate.
     mock_workflow = mocker.MagicMock(spec=Workflow)
@@ -1975,7 +2002,7 @@ class TestLiveSessionNodeRouting:
     mock_runner.agent = mock_workflow
 
     async def mock_run_live(*args, **kwargs):
-      raise errors.APIError(1011, {}, None)
+      raise build_closure()
       yield  # pragma: no cover - makes this an async generator
 
     mock_runner.run_live.return_value = mock_run_live()
@@ -1987,7 +2014,7 @@ class TestLiveSessionNodeRouting:
         session_id="test_session",
     )
 
-    with pytest.raises(errors.APIError):
+    with pytest.raises(expected_exc):
       await live_session._consume_events()
 
   @pytest.mark.asyncio
