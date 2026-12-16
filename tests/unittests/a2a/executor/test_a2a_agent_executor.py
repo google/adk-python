@@ -29,6 +29,8 @@ from a2a.types import TaskArtifactUpdateEvent
 from a2a.types import TaskStatusUpdateEvent
 from google.adk.a2a import _compat
 from google.adk.a2a.agent.interceptors.new_integration_extension import _NEW_A2A_ADK_INTEGRATION_EXTENSION
+from google.adk.a2a.converters.part_converter import A2APartToGenAIPartConverter
+from google.adk.a2a.converters.request_converter import A2ARequestToAgentRunRequestConverter
 from google.adk.a2a.converters.request_converter import AgentRunRequest
 from google.adk.a2a.executor import interceptors
 from google.adk.a2a.executor.a2a_agent_executor import A2aAgentExecutor
@@ -212,7 +214,7 @@ class TestA2aAgentExecutor:
     self.mock_request_converter.return_value = AgentRunRequest(
         user_id="test-user",
         session_id="test-session",
-        new_message=Mock(spec=Content),
+        new_message=Content(),
         run_config=RunConfig(),
     )
     # Mock session service
@@ -313,7 +315,7 @@ class TestA2aAgentExecutor:
     self.mock_request_converter.return_value = AgentRunRequest(
         user_id="test-user",
         session_id="test-session",
-        new_message=Mock(spec=Content),
+        new_message=Content(),
         run_config=RunConfig(),
     )
     mock_session = Mock()
@@ -378,7 +380,7 @@ class TestA2aAgentExecutor:
     self.mock_request_converter.return_value = AgentRunRequest(
         user_id="test-user",
         session_id="test-session",
-        new_message=Mock(spec=Content),
+        new_message=Content(),
         run_config=RunConfig(),
     )
 
@@ -441,7 +443,7 @@ class TestA2aAgentExecutor:
     run_args = AgentRunRequest(
         user_id="test-user",
         session_id=None,
-        new_message=Mock(spec=Content),
+        new_message=Content(),
         run_config=RunConfig(),
     )
 
@@ -469,7 +471,7 @@ class TestA2aAgentExecutor:
     run_args = AgentRunRequest(
         user_id="test-user",
         session_id="existing-session",
-        new_message=Mock(spec=Content),
+        new_message=Content(),
         run_config=RunConfig(),
     )
 
@@ -496,7 +498,7 @@ class TestA2aAgentExecutor:
     self.mock_event_converter.return_value = [Mock(spec=A2AEvent)]
     self.mock_request_converter.return_value = AgentRunRequest(
         user_id="test-user",
-        new_message=Mock(spec=Content),
+        new_message=Content(),
         run_config=RunConfig(),
     )
     prepared_session = Mock()
@@ -661,7 +663,7 @@ class TestA2aAgentExecutor:
     self.mock_request_converter.return_value = AgentRunRequest(
         user_id="test-user",
         session_id="test-session",
-        new_message=Mock(spec=Content),
+        new_message=Content(),
         run_config=RunConfig(),
     )
 
@@ -719,7 +721,7 @@ class TestA2aAgentExecutor:
     self.mock_request_converter.return_value = AgentRunRequest(
         user_id="test-user",
         session_id="test-session",
-        new_message=Mock(spec=Content),
+        new_message=Content(),
         run_config=RunConfig(),
     )
 
@@ -775,7 +777,7 @@ class TestA2aAgentExecutor:
     self.mock_request_converter.return_value = AgentRunRequest(
         user_id="test-user",
         session_id="test-session",
-        new_message=Mock(spec=Content),
+        new_message=Content(),
         run_config=RunConfig(),
     )
 
@@ -886,7 +888,7 @@ class TestA2aAgentExecutor:
       self.mock_request_converter.return_value = AgentRunRequest(
           user_id="test-user",
           session_id="test-session",
-          new_message=Mock(spec=Content),
+          new_message=Content(),
           run_config=RunConfig(),
       )
       self.mock_runner.session_service.get_session = AsyncMock(
@@ -981,7 +983,7 @@ class TestA2aAgentExecutor:
     self.mock_request_converter.return_value = AgentRunRequest(
         user_id="test-user",
         session_id="test-session",
-        new_message=Mock(spec=Content),
+        new_message=Content(),
         run_config=RunConfig(),
     )
 
@@ -1052,7 +1054,7 @@ class TestA2aAgentExecutor:
     self.mock_request_converter.return_value = AgentRunRequest(
         user_id="test-user",
         session_id="test-session",
-        new_message=Mock(spec=Content),
+        new_message=Content(),
         run_config=RunConfig(),
     )
 
@@ -1126,7 +1128,7 @@ class TestA2aAgentExecutor:
     self.mock_request_converter.return_value = AgentRunRequest(
         user_id="test-user",
         session_id="test-session",
-        new_message=Mock(spec=Content),
+        new_message=Content(),
         run_config=RunConfig(),
     )
 
@@ -1214,7 +1216,7 @@ class TestA2aAgentExecutor:
     self.mock_request_converter.return_value = AgentRunRequest(
         user_id="test-user",
         session_id="test-session",
-        new_message=Mock(spec=Content),
+        new_message=Content(),
         run_config=RunConfig(),
     )
 
@@ -1291,7 +1293,7 @@ class TestA2aAgentExecutor:
     self.mock_request_converter.return_value = AgentRunRequest(
         user_id="test-user",
         session_id="test-session",
-        new_message=Mock(spec=Content),
+        new_message=Content(),
         run_config=RunConfig(),
     )
 
@@ -1397,7 +1399,7 @@ class TestA2aAgentExecutor:
     self.mock_request_converter.return_value = AgentRunRequest(
         user_id="test-user",
         session_id="test-session",
-        new_message=Mock(spec=Content),
+        new_message=Content(),
         run_config=RunConfig(),
     )
 
@@ -1786,7 +1788,7 @@ class TestA2aAgentExecutor:
     self.mock_request_converter.return_value = AgentRunRequest(
         user_id="test-user",
         session_id="test-session",
-        new_message=Mock(spec=Content),
+        new_message=Content(),
         run_config=RunConfig(),
     )
     mock_session = Mock()
@@ -2247,3 +2249,82 @@ async def test_artifact_saved_by_agent_callback_is_published(
   assert events[-1].status.state == _compat.TS_COMPLETED
   assert "quarterly numbers" in _artifact_texts(events)
   assert "Report is ready." in _artifact_texts(events)
+
+
+# Tests for parts a caller may not contribute to the user message.
+
+_INVALID_PARAMS_ERROR = type(_compat.make_invalid_params_error(""))
+
+
+def _converter_returning(
+    *parts: Part,
+) -> A2ARequestToAgentRunRequestConverter:
+  """A custom request converter that puts the given parts in the message."""
+
+  def convert(
+      context: RequestContext, part_converter: A2APartToGenAIPartConverter
+  ) -> AgentRunRequest:
+    del part_converter  # Unused.
+    return AgentRunRequest(
+        user_id="test-user",
+        session_id=context.context_id,
+        new_message=types.Content(role="user", parts=list(parts)),
+        run_config=RunConfig(),
+    )
+
+  return convert
+
+
+@_EXECUTOR_VERSIONS
+@pytest.mark.asyncio
+async def test_model_only_parts_from_custom_request_converter_are_removed(
+    force_new_version: bool,
+) -> None:
+  agent = _agent("root", _text_response("done"))
+  config = A2aAgentExecutorConfig(
+      request_converter=_converter_returning(
+          Part(text="hello"),
+          Part(text="hidden", thought=True),
+          Part(thought_signature=b"sig"),
+          Part(
+              executable_code=types.ExecutableCode(
+                  code="print(1)", language="PYTHON"
+              )
+          ),
+      )
+  )
+
+  await _execute(
+      force_new_version=force_new_version, agent=agent, config=config
+  )
+
+  user_parts = []
+  for content in agent.model.requests[-1].contents:
+    if content.role == "user":
+      user_parts.extend(content.parts)
+  assert len(user_parts) == 2
+  assert user_parts[0].text == "hello"
+  assert "print(1)" in user_parts[1].text
+  assert not any(part.thought or part.executable_code for part in user_parts)
+
+
+@_EXECUTOR_VERSIONS
+@pytest.mark.asyncio
+async def test_function_call_from_request_converter_is_invalid_params(
+    force_new_version: bool,
+) -> None:
+  agent = _agent("root", _text_response("done"))
+  config = A2aAgentExecutorConfig(
+      request_converter=_converter_returning(
+          Part.from_function_call(name="delete_all", args={})
+      )
+  )
+
+  with pytest.raises(
+      _INVALID_PARAMS_ERROR, match="cannot contain a function call"
+  ):
+    await _execute(
+        force_new_version=force_new_version, agent=agent, config=config
+    )
+
+  assert not agent.model.requests

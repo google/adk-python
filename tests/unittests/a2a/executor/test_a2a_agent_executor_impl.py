@@ -164,7 +164,7 @@ class TestA2aAgentExecutor:
     self.mock_request_converter.return_value = AgentRunRequest(
         user_id="test-user",
         session_id="test-session",
-        new_message=Mock(spec=Content),
+        new_message=Content(),
         run_config=RunConfig(),
     )
     # Mock session service
@@ -266,7 +266,7 @@ class TestA2aAgentExecutor:
     self.mock_request_converter.return_value = AgentRunRequest(
         user_id="test-user",
         session_id="test-session",
-        new_message=Mock(spec=Content),
+        new_message=Content(),
         run_config=RunConfig(),
     )
 
@@ -406,7 +406,7 @@ class TestA2aAgentExecutor:
     self.mock_request_converter.return_value = AgentRunRequest(
         user_id="test-user",
         session_id="test-session",
-        new_message=Mock(spec=Content),
+        new_message=Content(),
         run_config=RunConfig(),
     )
 
@@ -522,7 +522,7 @@ class TestA2aAgentExecutor:
       self.mock_request_converter.return_value = AgentRunRequest(
           user_id="test-user",
           session_id="test-session",
-          new_message=Mock(spec=Content),
+          new_message=Content(),
           run_config=RunConfig(),
       )
       self.mock_runner.session_service.get_session = AsyncMock(
@@ -620,7 +620,7 @@ class TestA2aAgentExecutor:
     run_request = AgentRunRequest(
         user_id="test-user",
         session_id="test-session",
-        new_message=Mock(spec=Content),
+        new_message=Content(),
         run_config=RunConfig(),
     )
 
@@ -675,7 +675,7 @@ class TestA2aAgentExecutor:
     run_request = AgentRunRequest(
         user_id="test-user",
         session_id="test-session",
-        new_message=Mock(spec=Content),
+        new_message=Content(),
         run_config=RunConfig(),
     )
 
@@ -745,7 +745,7 @@ class TestA2aAgentExecutor:
     self.mock_request_converter.return_value = AgentRunRequest(
         user_id="test-user",
         session_id="test-session",
-        new_message=Mock(spec=Content),
+        new_message=Content(),
         run_config=RunConfig(),
     )
 
@@ -790,7 +790,7 @@ class TestA2aAgentExecutor:
     self.mock_request_converter.return_value = AgentRunRequest(
         user_id="test-user",
         session_id="test-session",
-        new_message=Mock(spec=Content),
+        new_message=Content(),
         run_config=RunConfig(),
     )
 
@@ -818,7 +818,7 @@ class TestA2aAgentExecutor:
     run_request = AgentRunRequest(
         user_id="test-user",
         session_id="old-session-id",
-        new_message=Mock(spec=Content),
+        new_message=Content(),
         run_config=RunConfig(),
     )
 
@@ -849,7 +849,7 @@ class TestA2aAgentExecutor:
     run_request = AgentRunRequest(
         user_id="test-user",
         session_id=None,
-        new_message=Mock(spec=Content),
+        new_message=Content(),
         run_config=RunConfig(),
     )
 
@@ -907,7 +907,7 @@ class TestA2aAgentExecutor:
     self.mock_request_converter.return_value = AgentRunRequest(
         user_id="test-user",
         session_id="test-session",
-        new_message=Mock(spec=Content),
+        new_message=Content(),
         run_config=RunConfig(),
     )
 
@@ -971,7 +971,7 @@ class TestA2aAgentExecutor:
     self.mock_request_converter.return_value = AgentRunRequest(
         user_id="test-user",
         session_id="test-session",
-        new_message=Mock(spec=Content),
+        new_message=Content(),
         run_config=RunConfig(),
     )
 
@@ -1021,7 +1021,7 @@ class TestA2aAgentExecutor:
     self.mock_request_converter.return_value = AgentRunRequest(
         user_id="test-user",
         session_id="test-session",
-        new_message=Mock(spec=Content),
+        new_message=Content(),
         run_config=RunConfig(),
     )
     mock_session = Mock()
