@@ -471,6 +471,104 @@ async def test_similarity_search_orders_nearest_rows_first(
   assert expected_order_by in sql
 
 
+@pytest.mark.parametrize(
+    ("dialect", "search_options"),
+    [
+        pytest.param(
+            DatabaseDialect.GOOGLE_STANDARD_SQL,
+            {"distance_type": "COSINE"},
+            id="googlesql_knn",
+        ),
+        pytest.param(
+            DatabaseDialect.GOOGLE_STANDARD_SQL,
+            {
+                "distance_type": "DOT_PRODUCT",
+                "nearest_neighbors_algorithm": "APPROXIMATE_NEAREST_NEIGHBORS",
+            },
+            id="googlesql_ann",
+        ),
+        pytest.param(
+            DatabaseDialect.POSTGRESQL,
+            {"distance_type": "DOT_PRODUCT"},
+            id="postgresql_knn",
+        ),
+    ],
+)
+@pytest.mark.parametrize(
+    ("additional_filter", "expected_where"),
+    [
+        pytest.param(
+            None,
+            "WHERE embedding_col IS NOT NULL ORDER BY",
+            id="no_filter",
+        ),
+        pytest.param(
+            "price < 100 OR category = 'books'",
+            "WHERE embedding_col IS NOT NULL AND (price < 100 OR category ="
+            " 'books') ORDER BY",
+            id="filter_with_or",
+        ),
+    ],
+)
+@pytest.mark.asyncio
+@mock.patch.object(client, "get_spanner_client")
+async def test_similarity_search_skips_rows_without_embedding(
+    mock_get_spanner_client,
+    mock_spanner_ids,
+    mock_credentials,
+    dialect,
+    search_options,
+    additional_filter,
+    expected_where,
+):
+  """Rows with a NULL embedding are filtered out, whatever the filter says.
+
+  Their distance is NULL, which sorts first in GoogleSQL ascending order and
+  in PostgreSQL descending order, so they would come before the nearest rows.
+  """
+  mock_spanner_client = MagicMock()
+  mock_instance = MagicMock()
+  mock_database = MagicMock()
+  mock_snapshot = MagicMock()
+  mock_embedding_result = MagicMock()
+  mock_embedding_result.one.return_value = ([0.1, 0.2, 0.3],)
+  mock_snapshot.execute_sql.side_effect = [
+      mock_embedding_result,
+      iter([("result",)]),
+  ]
+  mock_database.snapshot.return_value.__enter__.return_value = mock_snapshot
+  mock_database.database_dialect = dialect
+  mock_instance.database.return_value = mock_database
+  mock_spanner_client.instance.return_value = mock_instance
+  mock_get_spanner_client.return_value = mock_spanner_client
+  if dialect == DatabaseDialect.POSTGRESQL:
+    embedding_options = {
+        "spanner_postgresql_vertex_ai_embedding_model_endpoint": (
+            "projects/test-project/locations/us-central1/publishers/google/models/text-embedding-005"
+        )
+    }
+  else:
+    embedding_options = {"spanner_googlesql_embedding_model_name": "test_model"}
+
+  result = await search_tool.similarity_search(
+      project_id=mock_spanner_ids["project_id"],
+      instance_id=mock_spanner_ids["instance_id"],
+      database_id=mock_spanner_ids["database_id"],
+      table_name=mock_spanner_ids["table_name"],
+      query="test query",
+      embedding_column_to_search="embedding_col",
+      columns=["col1"],
+      embedding_options=embedding_options,
+      credentials=mock_credentials,
+      additional_filter=additional_filter,
+      search_options={**search_options, "top_k": 4},
+  )
+
+  assert result["status"] == "SUCCESS", result
+  sql = " ".join(mock_snapshot.execute_sql.call_args.args[0].split())
+  assert expected_where in sql
+
+
 @pytest.mark.asyncio
 @mock.patch.object(client, "get_spanner_client")
 async def test_similarity_search_gsql_missing_embedding_model_error(

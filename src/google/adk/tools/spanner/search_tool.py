@@ -314,6 +314,19 @@ def _get_order_by_clause(distance_type: str) -> str:
   return f"ORDER BY {_DISTANCE_ALIAS}"
 
 
+def _get_where_clause(
+    embedding_column_to_search: str, additional_filter: str | None
+) -> str:
+  # A row without an embedding has a NULL distance, and NULLs sort first in
+  # GoogleSQL ascending order and in PostgreSQL descending order, ahead of the
+  # nearest rows. The parentheses keep an OR in additional_filter from
+  # bypassing the NULL check.
+  where_clause = f"WHERE {embedding_column_to_search} IS NOT NULL"
+  if additional_filter:
+    where_clause = f"{where_clause} AND ({additional_filter})"
+  return where_clause
+
+
 def _generate_sql_for_knn(
     dialect: DatabaseDialect,
     table_name: str,
@@ -341,8 +354,6 @@ def _generate_sql_for_knn(
   """,
   ]
   columns_sql = ", ".join(selected_columns)
-  if additional_filter is None:
-    additional_filter = "1=1"
 
   optional_limit_clause = ""
   if top_k > 0:
@@ -350,7 +361,7 @@ def _generate_sql_for_knn(
   return f"""
     SELECT {columns_sql}
     FROM {table_name}
-    WHERE {additional_filter}
+    {_get_where_clause(embedding_column_to_search, additional_filter)}
     {_get_order_by_clause(distance_type)}
     {optional_limit_clause}
   """
@@ -385,14 +396,11 @@ def _generate_sql_for_ann(
   """,
   ]
   columns_sql = ", ".join(selected_columns)
-  query_filter = f"{embedding_column_to_search} IS NOT NULL"
-  if additional_filter is not None:
-    query_filter = f"{query_filter} AND {additional_filter}"
 
   return f"""
     SELECT {columns_sql}
     FROM {table_name}
-    WHERE {query_filter}
+    {_get_where_clause(embedding_column_to_search, additional_filter)}
     {_get_order_by_clause(distance_type)}
     LIMIT {top_k}
   """
