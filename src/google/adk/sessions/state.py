@@ -47,7 +47,8 @@ def _shared_recorded_keys(state: State, delta: dict[str, Any]) -> set[str]:
   entry = _DELTA_RECORDED_KEYS.setdefault(delta_id, [set(), 0])
   entry[1] += 1
   weakref.finalize(state, _release_delta_group, delta_id)
-  return entry[0]
+  keys: set[str] = entry[0]
+  return keys
 
 
 class StateSchemaError(TypeError):

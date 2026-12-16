@@ -18,9 +18,11 @@ from __future__ import annotations
 
 import dataclasses
 import datetime
+import gc
 import threading
 from typing import Any
 
+from google.adk.sessions.state import _DELTA_RECORDED_KEYS
 from google.adk.sessions.state import State
 from google.adk.sessions.state import StateSchemaError
 from google.protobuf import duration_pb2
@@ -460,9 +462,6 @@ def test_shared_delta_withdraws_nested_container_made_non_json_by_another_state(
 
 
 def test_delta_recorded_keys_released_when_states_are_collected():
-  import gc
-  from google.adk.sessions.state import _DELTA_RECORDED_KEYS
-
   _DELTA_RECORDED_KEYS.clear()
 
   def _run_once() -> int:
