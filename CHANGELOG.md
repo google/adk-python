@@ -169,6 +169,7 @@ This release expands classifier capabilities with multi-question routing and Ver
 * **workflow:** enforce transfer target eligibility in transfer routing ([edf3caa](https://github.com/google/adk-python/commit/edf3caa8097f3807d8591b4fcadf2351cc114a45))
 * **workflow:** pause ToolNode when a before_tool_callback requests confirmation or auth ([5c67a37](https://github.com/google/adk-python/commit/5c67a37b9a9a62be5e34863593e0eec7d152e659))
 * **workflow:** preserve item rerun_on_resume across Node.model_copy ([b454d28](https://github.com/google/adk-python/commit/b454d287d4695307b3584bbc8361eb686f157241))
+* **workflow:** repopulate non-exchangeable credentials on confirmation resume ([8aac65e](https://github.com/google/adk-python/commit/8aac65ed222b7a46231ce47cd0a0c10f24c58119))
 
 
 ### Performance Improvements
