@@ -2291,6 +2291,310 @@ async def test_preprocess_request_converts_inline_data_safely():
     assert my_llm_request.contents[0].parts[0].text == "safe_text"
 
 
+_FUNCTION_TOOL = types.Tool(
+    function_declarations=[types.FunctionDeclaration(name="get_weather")]
+)
+_GOOGLE_SEARCH_TOOL = types.Tool(google_search=types.GoogleSearch())
+
+
+async def _config_sent_to_model(
+    model: str,
+    tools: list[types.Tool],
+    *,
+    vertexai: bool = False,
+    tool_config: types.ToolConfig | dict[str, object] | None = None,
+    use_interactions_api: bool = False,
+) -> types.GenerateContentConfig:
+  """Sends one request through Gemini and returns the config the SDK got."""
+  gemini = Gemini(
+      model=model,
+      use_interactions_api=use_interactions_api,
+      client=Client(vertexai=vertexai, api_key="test-key"),
+  )
+  llm_request = LlmRequest(
+      model=model,
+      contents=[Content(role="user", parts=[Part.from_text(text="Hello")])],
+      config=types.GenerateContentConfig(tools=tools),
+  )
+  if tool_config is not None:
+    llm_request.config.tool_config = tool_config  # type: ignore[assignment]
+  if use_interactions_api:
+    await gemini._preprocess_request(llm_request)
+    return llm_request.config
+  with mock.patch.object(
+      gemini.api_client.aio.models, "generate_content", autospec=True
+  ) as generate_content:
+    generate_content.return_value = types.GenerateContentResponse()
+    async for _ in gemini.generate_content_async(llm_request):
+      pass
+  return generate_content.call_args.kwargs["config"]
+
+
+@pytest.mark.parametrize(
+    ("model", "server_side_tool"),
+    [
+        pytest.param(
+            "gemini-3-flash-preview", _GOOGLE_SEARCH_TOOL, id="google_search"
+        ),
+        pytest.param(
+            "gemini-3-flash-preview",
+            types.Tool(url_context=types.UrlContext()),
+            id="url_context",
+        ),
+        pytest.param(
+            "gemini-3-flash-preview",
+            types.Tool(code_execution=types.ToolCodeExecution()),
+            id="code_execution",
+        ),
+        pytest.param(
+            "gemini-3-flash-preview",
+            types.Tool(google_maps=types.GoogleMaps()),
+            id="google_maps",
+        ),
+        pytest.param(
+            "gemini-3-flash-preview",
+            types.Tool(
+                file_search=types.FileSearch(
+                    file_search_store_names=["fileSearchStores/test"]
+                )
+            ),
+            id="file_search",
+        ),
+        pytest.param("gemini-4-custom", _GOOGLE_SEARCH_TOOL, id="gemini_4"),
+        pytest.param(
+            "gemini-flash-latest", _GOOGLE_SEARCH_TOOL, id="latest_alias"
+        ),
+        pytest.param(
+            "models/gemini-3.1-pro-preview",
+            _GOOGLE_SEARCH_TOOL,
+            id="models_prefix",
+        ),
+        pytest.param("gemma-4-31b-it", _GOOGLE_SEARCH_TOOL, id="gemma_4"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_generate_content_async_enables_server_side_tool_invocations(
+    model: str, server_side_tool: types.Tool
+):
+  """Enables server-side tool invocations for mixed tools on Gemini API."""
+  config = await _config_sent_to_model(
+      model, [server_side_tool, _FUNCTION_TOOL]
+  )
+
+  assert config.tool_config == types.ToolConfig(
+      include_server_side_tool_invocations=True
+  )
+
+
+@pytest.mark.parametrize(
+    ("model", "vertexai", "tools", "tool_config", "use_interactions_api"),
+    [
+        pytest.param(
+            "gemini-3-flash-preview",
+            True,
+            [_GOOGLE_SEARCH_TOOL, _FUNCTION_TOOL],
+            None,
+            False,
+            id="vertex_ai",
+        ),
+        pytest.param(
+            "gemini-2.5-flash",
+            False,
+            [_GOOGLE_SEARCH_TOOL, _FUNCTION_TOOL],
+            None,
+            False,
+            id="gemini_2",
+        ),
+        pytest.param(
+            "models/gemini-2.5-flash",
+            False,
+            [_GOOGLE_SEARCH_TOOL, _FUNCTION_TOOL],
+            None,
+            False,
+            id="gemini_2_models_prefix",
+        ),
+        pytest.param(
+            "gemini-2.0rc1-flash",
+            False,
+            [_GOOGLE_SEARCH_TOOL, _FUNCTION_TOOL],
+            None,
+            False,
+            id="gemini_2_prerelease",
+        ),
+        pytest.param(
+            "gemini-3-flash-preview",
+            False,
+            [_GOOGLE_SEARCH_TOOL],
+            None,
+            False,
+            id="built_in_tool_only",
+        ),
+        pytest.param(
+            "gemini-3-flash-preview",
+            False,
+            [_FUNCTION_TOOL],
+            None,
+            False,
+            id="function_tool_only",
+        ),
+        pytest.param(
+            "gemini-3-flash-preview",
+            False,
+            [_GOOGLE_SEARCH_TOOL, _FUNCTION_TOOL],
+            types.ToolConfig(include_server_side_tool_invocations=False),
+            False,
+            id="explicitly_disabled",
+        ),
+        pytest.param(
+            "gemini-4-custom",
+            False,
+            [_GOOGLE_SEARCH_TOOL, _FUNCTION_TOOL],
+            None,
+            True,
+            id="interactions_api",
+        ),
+    ],
+)
+@pytest.mark.asyncio
+async def test_generate_content_async_leaves_tool_config_unchanged(
+    model: str,
+    vertexai: bool,
+    tools: list[types.Tool],
+    tool_config: types.ToolConfig | None,
+    use_interactions_api: bool,
+):
+  """Leaves tool_config unchanged when auto-enabling does not apply."""
+  config = await _config_sent_to_model(
+      model,
+      tools,
+      vertexai=vertexai,
+      tool_config=tool_config,
+      use_interactions_api=use_interactions_api,
+  )
+
+  assert config.tool_config == tool_config
+
+
+@pytest.mark.asyncio
+async def test_generate_content_async_copies_tool_config_for_mixed_tools():
+  """Copies caller ToolConfig before setting server-side tool invocations."""
+  function_calling_config = types.FunctionCallingConfig(
+      mode=types.FunctionCallingConfigMode.VALIDATED
+  )
+  tool_config = types.ToolConfig(
+      function_calling_config=function_calling_config
+  )
+
+  config = await _config_sent_to_model(
+      "gemini-3-flash-preview",
+      [_GOOGLE_SEARCH_TOOL, _FUNCTION_TOOL],
+      tool_config=tool_config,
+  )
+
+  assert config.tool_config == types.ToolConfig(
+      function_calling_config=function_calling_config,
+      include_server_side_tool_invocations=True,
+  )
+  assert tool_config.include_server_side_tool_invocations is None
+
+
+@pytest.mark.asyncio
+async def test_generate_content_async_handles_dict_tool_config():
+  """Handles dict tool_config without mutating caller or explicit False."""
+  caller_cfg = {"function_calling_config": {"mode": "VALIDATED"}}
+  config = await _config_sent_to_model(
+      "gemini-4-custom",
+      [_GOOGLE_SEARCH_TOOL, _FUNCTION_TOOL],
+      tool_config=caller_cfg,
+  )
+  assert config.tool_config == {
+      "function_calling_config": {"mode": "VALIDATED"},
+      "include_server_side_tool_invocations": True,
+  }
+  assert "include_server_side_tool_invocations" not in caller_cfg
+
+  for key in (
+      "includeServerSideToolInvocations",
+      "include_server_side_tool_invocations",
+  ):
+    config_off = await _config_sent_to_model(
+        "gemini-4-custom",
+        [_GOOGLE_SEARCH_TOOL, _FUNCTION_TOOL],
+        tool_config={key: False},
+    )
+    assert config_off.tool_config == {key: False}
+
+
+@pytest.mark.asyncio
+async def test_generate_content_async_stream_keeps_server_side_tool_parts():
+  """Keeps server-side tool parts when streaming mixed-tool responses."""
+  parts = [
+      Part(
+          tool_call=types.ToolCall(
+              id="tc1",
+              tool_type=types.ToolType.GOOGLE_SEARCH_WEB,
+              args={"queries": ["weather in Paris"]},
+          ),
+          thought_signature=b"call-signature",
+      ),
+      Part(
+          tool_response=types.ToolResponse(
+              id="tc1",
+              tool_type=types.ToolType.GOOGLE_SEARCH_WEB,
+              response={"search_suggestions": "<div></div>"},
+          ),
+          thought_signature=b"response-signature",
+      ),
+      Part(
+          function_call=types.FunctionCall(
+              id="fc1", name="get_weather", args={"city": "Paris"}
+          ),
+          thought_signature=b"function-signature",
+      ),
+  ]
+  gemini = Gemini(
+      model="gemini-3-flash-preview",
+      client=Client(api_key="test-key"),
+  )
+  llm_request = LlmRequest(
+      model="gemini-3-flash-preview",
+      contents=[Content(role="user", parts=[Part.from_text(text="Hello")])],
+      config=types.GenerateContentConfig(
+          tools=[_GOOGLE_SEARCH_TOOL, _FUNCTION_TOOL]
+      ),
+  )
+  chunks = [
+      types.GenerateContentResponse(
+          candidates=[
+              types.Candidate(
+                  content=Content(role="model", parts=[part]),
+                  finish_reason=(
+                      types.FinishReason.STOP if part is parts[-1] else None
+                  ),
+              )
+          ]
+      )
+      for part in parts
+  ]
+
+  with mock.patch.object(
+      gemini.api_client.aio.models, "generate_content_stream", autospec=True
+  ) as generate_content_stream:
+    generate_content_stream.return_value = MockAsyncIterator(chunks)
+    responses = [
+        response
+        async for response in gemini.generate_content_async(
+            llm_request, stream=True
+        )
+    ]
+
+  assert generate_content_stream.call_args.kwargs["config"].tool_config == (
+      types.ToolConfig(include_server_side_tool_invocations=True)
+  )
+  assert responses[-1].partial is False
+  assert responses[-1].content.parts == parts
+
+
 @pytest.mark.asyncio
 async def test_generate_content_async_stream_aggregated_content_regardless_of_finish_reason():
   """Test that aggregated content is generated regardless of finish_reason."""
