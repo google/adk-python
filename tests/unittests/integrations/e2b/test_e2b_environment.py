@@ -20,9 +20,11 @@ from unittest import mock
 
 from e2b import CommandExitException
 from e2b import CommandResult
+from e2b import ConnectionConfig
 from e2b import FileNotFoundException
 from e2b import TimeoutException
 from google.adk.integrations.e2b._e2b_environment import E2BEnvironment
+from google.adk.version import __version__
 import pytest
 
 
@@ -325,3 +327,19 @@ async def test_read_file_normalizes_relative_path(create_patch, sandbox):
   sandbox.files.read.assert_awaited_once_with(
       '/home/user/notes.txt', format='bytes'
   )
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(
+    not hasattr(ConnectionConfig, 'set_integration'),
+    reason='installed e2b has no ConnectionConfig.set_integration',
+)
+async def test_initialize_tags_e2b_requests(create_patch):
+  ConnectionConfig.set_integration(None)
+  try:
+    await E2BEnvironment().initialize()
+
+    user_agent = ConnectionConfig().headers['User-Agent']
+    assert f'google-adk/{__version__}' in user_agent.split()
+  finally:
+    ConnectionConfig.set_integration(None)
