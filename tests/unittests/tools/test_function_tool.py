@@ -36,7 +36,7 @@ from google.adk.tools.function_tool import _build_declaration_cached
 from google.adk.tools.function_tool import FunctionTool
 from google.adk.tools.tool_confirmation import ToolConfirmation
 from google.adk.tools.tool_context import ToolContext
-from google.adk.utils._sync_runner import _use_sync_callable_runner
+from google.adk.utils._sync_runner import use_sync_callable_runner
 import pydantic
 import pytest
 
@@ -305,7 +305,7 @@ async def test_run_async_awaits_async_function_behind_sync_wrapper_with_runner(
     return await asyncio.to_thread(target, **args)
 
   tool = FunctionTool(async_function_behind_sync_wrapper)
-  with _use_sync_callable_runner(run_in_thread):
+  with use_sync_callable_runner(run_in_thread):
     result = await tool.run_async(
         args={"item": "apple"}, tool_context=mock_tool_context
     )
@@ -541,6 +541,42 @@ async def test_run_async_with_require_confirmation():
       tool_context=tool_context_mock,
   )
   assert result == {"received_arg": "hello"}
+
+
+@pytest.mark.asyncio
+async def test_run_async_uses_custom_confirmation_hint():
+  """FunctionTool.run_async uses an overridden _get_confirmation_hint."""
+  hint_calls: list[tuple[dict[str, Any], ToolContext]] = []
+
+  class _CustomHintFunctionTool(FunctionTool):
+
+    def _get_confirmation_hint(
+        self, args: dict[str, Any], tool_context: ToolContext
+    ) -> str:
+      hint_calls.append((args, tool_context))
+      return f"Approve {self.name} with {args['arg1']}?"
+
+  def sample_func(arg1: str, tool_context: ToolContext):
+    del tool_context
+    return {"received_arg": arg1}
+
+  tool = _CustomHintFunctionTool(sample_func, require_confirmation=True)
+  tool_context = _confirmation_tool_context()
+  raw_args = {"arg1": "hello"}
+
+  result = await tool.run_async(
+      args=raw_args,
+      tool_context=tool_context,
+  )
+  assert result == {
+      "error": "This tool call requires confirmation, please approve or reject."
+  }
+  assert tool_context.actions.skip_summarization is True
+  assert hint_calls == [(raw_args, tool_context)]
+  requested = tool_context.actions.requested_tool_confirmations[
+      tool_context.function_call_id
+  ]
+  assert requested.hint == "Approve sample_func with hello?"
 
 
 @pytest.mark.asyncio
@@ -2720,7 +2756,7 @@ async def test_partial_async_callable_instance_with_sync_confirmation(
     runner_targets.append(target)
     return target(**kwargs)
 
-  with _use_sync_callable_runner(recording_runner):
+  with use_sync_callable_runner(recording_runner):
     result = await tool.run_async(
         args={"factor": 7},
         tool_context=mock_tool_context,
@@ -3057,12 +3093,19 @@ async def test_run_async_positional_only_with_thread_pool_runner(
     return target(**call_args)
 
   tool = FunctionTool(multiply)
-  with _use_sync_callable_runner(dummy_sync_runner):
+  with use_sync_callable_runner(dummy_sync_runner):
     result = await tool.run_async(
         args={"x": 5, "factor": 3},
         tool_context=mock_tool_context,
     )
   assert result == 15
+
+
+def test_function_tool_reexports_use_sync_callable_runner() -> None:
+  """Compatibility re-export on function_tool must be the shared helper."""
+  from google.adk.tools import function_tool
+
+  assert function_tool._use_sync_callable_runner is use_sync_callable_runner
 
 
 @pytest.mark.asyncio

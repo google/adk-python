@@ -19,11 +19,8 @@ import logging
 from typing import cast
 from typing import Protocol
 
+from . import _efficiency_evaluators
 from ..errors.not_found_error import NotFoundError
-from ._efficiency_evaluators import _InferenceCallCountV1Evaluator
-from ._efficiency_evaluators import _InvocationDurationV1Evaluator
-from ._efficiency_evaluators import _TokenUsageV1Evaluator
-from ._efficiency_evaluators import _ToolCallCountV1Evaluator
 from ._tool_parameter_match_evaluator import _ToolParameterMatchEvaluator
 from .custom_metric_evaluator import _CustomMetricEvaluator
 from .eval_config import EvalConfig
@@ -267,19 +264,19 @@ def _register_standard_metrics(
   # Efficiency metrics.
   metric_evaluator_registry.register_evaluator(
       metric_info=ToolCallCountV1MetricInfoProvider().get_metric_info(),
-      evaluator=_ToolCallCountV1Evaluator,
+      evaluator=_efficiency_evaluators.ToolCallCountV1Evaluator,
   )
   metric_evaluator_registry.register_evaluator(
       metric_info=InferenceCallCountV1MetricInfoProvider().get_metric_info(),
-      evaluator=_InferenceCallCountV1Evaluator,
+      evaluator=_efficiency_evaluators.InferenceCallCountV1Evaluator,
   )
   metric_evaluator_registry.register_evaluator(
       metric_info=TokenUsageV1MetricInfoProvider().get_metric_info(),
-      evaluator=_TokenUsageV1Evaluator,
+      evaluator=_efficiency_evaluators.TokenUsageV1Evaluator,
   )
   metric_evaluator_registry.register_evaluator(
       metric_info=InvocationDurationV1MetricInfoProvider().get_metric_info(),
-      evaluator=_InvocationDurationV1Evaluator,
+      evaluator=_efficiency_evaluators.InvocationDurationV1Evaluator,
   )
 
 

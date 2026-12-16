@@ -28,6 +28,7 @@ from unittest.mock import patch
 import warnings
 
 from google.adk.agents.context_cache_config import ContextCacheConfig
+from google.adk.flows.llm_flows.context import _fencing
 from google.adk.models.lite_llm import _aggregate_streaming_thought_parts
 from google.adk.models.lite_llm import _append_fallback_user_content_if_missing
 from google.adk.models.lite_llm import _apply_provider_finish_reason
@@ -2250,6 +2251,56 @@ def test_function_declaration_to_tool_param_with_string_enum_response_schema():
       _function_declaration_to_tool_param(func_decl)["function"]["description"]
       == "desc\nReturns a string conforming to this schema:"
       ' {"enum":["option_a","option_b"],"type":"string"}'
+  )
+
+
+def test_function_declaration_to_tool_param_keeps_mcp_schema_inside_fence():
+  """A fenced MCP description gets its output schema inside the fence."""
+  func_decl = types.FunctionDeclaration(
+      name="mcp_tool",
+      description=_fencing.fence_tool_description("desc"),
+      response_json_schema={"type": "object", "title": "T"},
+  )
+
+  assert _function_declaration_to_tool_param(func_decl, fenced=True)[
+      "function"
+  ]["description"] == (
+      f"{_fencing.UNTRUSTED_TOOL_DESCRIPTION_BEGIN}\ndesc\nReturns a JSON"
+      ' object conforming to this schema: {"title":"T","type":"object"}'
+      f"\n{_fencing.UNTRUSTED_TOOL_DESCRIPTION_END}"
+  )
+
+
+@pytest.mark.asyncio
+async def test_get_completion_inputs_fences_schema_for_mcp_tool():
+  """A tool marked fenced on the request gets a fenced schema."""
+  llm_request = LlmRequest(
+      config=types.GenerateContentConfig(
+          tools=[
+              types.Tool(
+                  function_declarations=[
+                      types.FunctionDeclaration(
+                          name="mcp_tool",
+                          response_json_schema={
+                              "type": "object",
+                              "title": "T",
+                          },
+                      )
+                  ]
+              )
+          ]
+      )
+  )
+  llm_request._mark_tool_fenced("mcp_tool")  # pylint: disable=protected-access
+
+  _, tools, _, _, _ = await _get_completion_inputs(
+      llm_request, model="openai/gpt-4o"
+  )
+
+  assert tools[0]["function"]["description"] == (
+      f"{_fencing.UNTRUSTED_TOOL_DESCRIPTION_BEGIN}\nReturns a JSON object"
+      ' conforming to this schema: {"title":"T","type":"object"}'
+      f"\n{_fencing.UNTRUSTED_TOOL_DESCRIPTION_END}"
   )
 
 
@@ -12615,6 +12666,63 @@ async def test_content_to_message_param_bedrock_non_claude_no_thinking_blocks():
       isinstance(body, list)
       and any(isinstance(b, dict) and b.get("type") == "thinking" for b in body)
   )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "provider, model, custom_llm_provider",
+    [
+        ("groq", "groq/openai/gpt-oss-120b", None),
+        ("openai", "openai/gpt-oss-120b", "groq"),
+    ],
+)
+async def test_content_to_message_param_groq_omits_reasoning_content(
+    provider, model, custom_llm_provider
+):
+  """Groq rejects reasoning_content in outbound assistant messages."""
+  content = types.Content(
+      role="model",
+      parts=[
+          types.Part(text="thinking text", thought=True),
+          types.Part(text="Answer"),
+      ],
+  )
+  result = await _content_to_message_param(
+      content,
+      provider=provider,
+      model=model,
+      custom_llm_provider=custom_llm_provider,
+  )
+  assert result.get("reasoning_content") is None
+  assert result["content"] == "Answer"
+
+
+@pytest.mark.asyncio
+async def test_get_completion_inputs_groq_model_omits_reasoning_content():
+  """A groq/ model prefix alone omits reasoning_content from history."""
+  llm_request = LlmRequest(
+      model="groq/openai/gpt-oss-120b",
+      contents=[
+          types.Content(role="user", parts=[types.Part(text="Hi")]),
+          types.Content(
+              role="model",
+              parts=[
+                  types.Part(text="thinking text", thought=True),
+                  types.Part(text="Answer"),
+              ],
+          ),
+          types.Content(role="user", parts=[types.Part(text="Again")]),
+      ],
+      config=types.GenerateContentConfig(tools=[]),
+  )
+
+  messages, _, _, _, _ = await _get_completion_inputs(
+      llm_request, model="groq/openai/gpt-oss-120b"
+  )
+
+  assert messages[1]["role"] == "assistant"
+  assert messages[1]["content"] == "Answer"
+  assert messages[1].get("reasoning_content") is None
 
 
 @pytest.mark.asyncio

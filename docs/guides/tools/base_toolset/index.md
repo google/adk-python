@@ -206,6 +206,10 @@ the names apart, so each call reaches the tool you intended. ADK uses the prefix
 as you give it, so choose one that your model provider accepts as part of a
 function name, such as a short lowercase word.
 
+A prefixed name that lands on one of the names ADK's own framework tools use,
+such as `transfer_to_agent`, would take the calls meant for that tool. ADK
+leaves such a tool out of the list and logs a warning naming it.
+
 ### Using both options together
 
 The names you write in `tool_filter` are the toolset's own names, without the

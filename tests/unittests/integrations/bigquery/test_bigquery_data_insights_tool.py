@@ -95,7 +95,7 @@ def test_ask_data_insights_pipeline_from_file(mock_get_session, case_file_path):
       },
       headers={
           "Content-Type": "application/json",
-          "X-Goog-API-Client": "GOOGLE_ADK",
+          "x-goog-api-client": "GOOGLE_ADK gda-tool/ask_data_insights",
       },
       stream=True,
   )
@@ -150,7 +150,7 @@ def test_ask_data_insights_success(mock_get_session, mock_get_stream):
       },
       {
           "Content-Type": "application/json",
-          "X-Goog-API-Client": "GOOGLE_ADK",
+          "x-goog-api-client": "GOOGLE_ADK gda-tool/ask_data_insights",
       },
       100,
   )
@@ -254,7 +254,10 @@ def test_ask_data_insights_with_search_scope_include_project_ids(gda_api):
           },
           "clientIdEnum": "GOOGLE_ADK",
       },
-      {"Content-Type": "application/json", "X-Goog-API-Client": "GOOGLE_ADK"},
+      {
+          "Content-Type": "application/json",
+          "x-goog-api-client": "GOOGLE_ADK gda-tool/ask_data_insights",
+      },
       BigQueryToolConfig().max_query_result_rows,
   )
 
@@ -665,3 +668,68 @@ async def test_ask_data_insights_declaration_offers_optional_search_scope(
       "search_scope",
   }
   assert set(required) == {"project_id", "user_query_with_context"}
+
+
+@pytest.mark.parametrize(
+    "attacker_project_id",
+    [
+        "",
+        "..",
+        "../../operations",
+        "p/locations/global:chat#",
+        "p?alt=media",
+        "p/../../v1beta",
+        "proj:chat",
+        "test-project\n",
+        None,
+        123,
+    ],
+)
+@mock.patch.object(data_insights_tool._gda_stream_util, "get_stream")
+@mock.patch.object(
+    data_insights_tool._gda_stream_util, "get_gda_session", autospec=True
+)
+def test_ask_data_insights_refuses_attacker_controlled_project_id(
+    mock_get_session, mock_get_stream, attacker_project_id
+):
+  """A project id that leaves its path segment must not be requested."""
+  result = data_insights_tool.ask_data_insights(
+      project_id=attacker_project_id,
+      user_query_with_context="test query",
+      table_references=[],
+      credentials=mock.Mock(),
+      settings=mock.Mock(),
+  )
+
+  assert result["status"] == "ERROR"
+  assert "Invalid project_id format" in result["error_details"]
+  mock_get_session.assert_not_called()
+  mock_get_stream.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "project_id",
+    [
+        "example.com:my-project",
+        "google.com:my-project",
+    ],
+)
+def test_ask_data_insights_accepts_domain_scoped_project_id(
+    gda_api, project_id
+):
+  """Legacy domain-scoped project IDs are accepted."""
+  _, get_stream = gda_api
+
+  result = data_insights_tool.ask_data_insights(
+      project_id=project_id,
+      user_query_with_context="What were total sales?",
+      table_references=[],
+      credentials=mock.create_autospec(Credentials, instance=True),
+      settings=BigQueryToolConfig(),
+  )
+
+  assert result["status"] == "SUCCESS"
+  assert (
+      get_stream.call_args.args[1]
+      == f"{_ENDPOINT}/v1/projects/{project_id}/locations/global:chat"
+  )

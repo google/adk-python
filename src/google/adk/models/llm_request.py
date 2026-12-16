@@ -172,6 +172,15 @@ class LlmRequest(BaseModel):
   )
   """Non-static transient user contents inserted by ``_insert_transient_user_content``."""
 
+  _fenced_tool_names: set[str] = PrivateAttr(default_factory=set)
+  """Names of tools whose declarations are fenced as untrusted (e.g. MCP tools).
+
+  Set through ``_mark_tool_fenced`` and read through
+  ``_schema_utils.fenced_tool_names()`` by adapters that render a tool's output
+  schema into its description, so the schema stays fenced even when the
+  description is empty.
+  """
+
   def __deepcopy__(self, memo: dict[int, Any] | None = None) -> Self:
     # Share one memo dict so model_copy(deep=True) keeps transient identities.
     return super().__deepcopy__({} if memo is None else memo)
@@ -179,6 +188,10 @@ class LlmRequest(BaseModel):
   def _append_dynamic_instructions(self, instructions: list[str]) -> None:
     """Appends dynamic instructions to the request."""
     self._dynamic_instructions.extend(instructions)
+
+  def _mark_tool_fenced(self, name: str) -> None:
+    """Records that the named tool's declaration is fenced as untrusted."""
+    self._fenced_tool_names.add(name)
 
   def append_instructions(
       self, instructions: list[str] | types.Content

@@ -19,10 +19,9 @@ from __future__ import annotations
 import re
 from typing import TYPE_CHECKING
 
-from packaging.version import InvalidVersion
-from packaging.version import Version
 from typing_extensions import deprecated
 
+from ._model_name_utils import parse_gemini_major_version as _parse_gemini_major_version
 from .env_utils import is_env_enabled
 
 if TYPE_CHECKING:
@@ -187,15 +186,9 @@ def _is_gemini_eap_model(model_string: str | None) -> bool:
 
 def _gemini_major_version(model_string: str | None) -> int | None:
   """Returns the numeric major version of a Gemini model, or None."""
-  if not model_string or not is_gemini_model(model_string):
+  if not model_string:
     return None
-
-  model_name = extract_model_name(model_string)
-  version_string = model_name[len('gemini-') :].split('-', 1)[0]
-  try:
-    return Version(version_string).major
-  except InvalidVersion:
-    return None
+  return _parse_gemini_major_version(extract_model_name(model_string))
 
 
 def _is_gemini_3_or_newer(model_string: str | None) -> bool:
@@ -253,23 +246,55 @@ def _supports_builtin_tools_with_function_calling(
   return _is_gemini_3_or_newer(model_string)
 
 
-def _is_gemini_3_x_live(model_string: str | None) -> bool:
-  """Check if the model is a Gemini 3.x Live model.
+def _is_gemini_3_or_newer_live(model_string: str | None) -> bool:
+  """Check if the model is a Gemini 3.0 or later Live model.
 
   Args:
     model_string: The model name
 
   Returns:
-    True if it's a Gemini 3.x Live model, False otherwise
+    True if it's a Gemini 3.0 or later Live model, False otherwise
   """
   if not model_string:
     return False
   model_name = extract_model_name(model_string)
   return (
-      model_name.startswith('gemini-3.')
+      _is_gemini_3_or_newer(model_string)
       and '-live' in model_name
-      and not is_gemini_3_5_live_translate(model_string)
+      and not _is_gemini_live_translate(model_string)
   )
+
+
+def _is_gemini_4_or_newer_live(model_string: str | None) -> bool:
+  """Check if the model is a Gemini 4.0 or later Live model.
+
+  Args:
+    model_string: The model name
+
+  Returns:
+    True if it's a Gemini 4.0 or later Live model, False otherwise
+  """
+  major = _gemini_major_version(model_string)
+  return (
+      major is not None
+      and major >= 4
+      and _is_gemini_3_or_newer_live(model_string)
+  )
+
+
+def _is_gemini_live_translate(model_string: str | None) -> bool:
+  """Check if the model is a Gemini Live Translate model of any version.
+
+  Args:
+    model_string: The model name
+
+  Returns:
+    True if it's a Gemini Live Translate model, False otherwise
+  """
+  if not model_string:
+    return False
+  model_name = extract_model_name(model_string)
+  return model_name.startswith('gemini-') and '-live-translate' in model_name
 
 
 def is_gemini_3_5_live_translate(model_string: str | None) -> bool:

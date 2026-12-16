@@ -194,7 +194,7 @@ def _build_node_declaration(
   return decl
 
 
-def _arg_validation_error(name: str, detail: Any) -> dict[str, str]:
+def arg_validation_error(name: str, detail: Any) -> dict[str, str]:
   """Builds a tool argument validation error dict."""
   return {
       'error': (
@@ -313,7 +313,7 @@ class NodeTool(BaseTool):
     schema = _to_json_schema(input_schema) if input_schema is not None else None
     if isinstance(schema, dict) and schema.get('type') != 'object':
       if 'request' not in args:
-        return _arg_validation_error(
+        return arg_validation_error(
             self.name, 'Missing required argument "request".'
         )
       node_input = args.get('request')
@@ -325,9 +325,9 @@ class NodeTool(BaseTool):
     except (ValidationError, WorkflowDataError) as e:
       # Same shape as FunctionTool's argument validation errors, so the
       # model can correct its arguments and retry.
-      return _arg_validation_error(self.name, e)
+      return arg_validation_error(self.name, e)
 
-    res = await _run_node_in_tool_context(
+    res = await run_node_in_tool_context(
         self.node,
         tool_name=self.name,
         node_input=node_input,
@@ -338,7 +338,7 @@ class NodeTool(BaseTool):
     return res
 
 
-async def _run_node_in_tool_context(
+async def run_node_in_tool_context(
     node: BaseNode,
     *,
     tool_name: str,

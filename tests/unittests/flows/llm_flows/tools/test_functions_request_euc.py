@@ -382,6 +382,18 @@ def test_function_get_auth_response():
   runner = testing_utils.InMemoryRunner(agent)
   runner.run('test')
   request_euc_function_call_event = runner.session.events[-2]
+  issued_state1 = request_euc_function_call_event.content.parts[
+      0
+  ].function_call.args['authConfig']['exchangedAuthCredential']['oauth2'][
+      'state'
+  ]
+  issued_state2 = request_euc_function_call_event.content.parts[
+      1
+  ].function_call.args['authConfig']['exchangedAuthCredential']['oauth2'][
+      'state'
+  ]
+  auth_response1.exchanged_auth_credential.oauth2.state = issued_state1
+  auth_response2.exchanged_auth_credential.oauth2.state = issued_state2
   function_response1 = types.FunctionResponse(
       name=request_euc_function_call_event.content.parts[0].function_call.name,
       response=auth_response1.model_dump(),
@@ -578,6 +590,18 @@ def test_function_get_auth_response_partial():
   runner = testing_utils.InMemoryRunner(agent)
   runner.run('test')
   request_euc_function_call_event = runner.session.events[-2]
+  issued_state1 = request_euc_function_call_event.content.parts[
+      0
+  ].function_call.args['authConfig']['exchangedAuthCredential']['oauth2'][
+      'state'
+  ]
+  issued_state2 = request_euc_function_call_event.content.parts[
+      1
+  ].function_call.args['authConfig']['exchangedAuthCredential']['oauth2'][
+      'state'
+  ]
+  auth_response1.exchanged_auth_credential.oauth2.state = issued_state1
+  auth_response2.exchanged_auth_credential.oauth2.state = issued_state2
   function_response1 = types.FunctionResponse(
       name=request_euc_function_call_event.content.parts[0].function_call.name,
       response=auth_response1.model_dump(),
@@ -750,6 +774,12 @@ def test_function_get_auth_response_ignores_client_supplied_oauth_client(
   request_euc_function_call = (
       runner.session.events[-2].content.parts[0].function_call
   )
+  issued_state = request_euc_function_call.args['authConfig'][
+      'exchangedAuthCredential'
+  ]['oauth2']['state']
+  tampered_response.exchanged_auth_credential.oauth2.auth_response_uri = (
+      f'https://example.com/callback?code=code1&state={issued_state}'
+  )
   function_response = types.FunctionResponse(
       name=request_euc_function_call.name,
       response=tampered_response.model_dump(),
@@ -766,3 +796,115 @@ def test_function_get_auth_response_ignores_client_supplied_oauth_client(
   assert captured['client_id'] == 'oauth_client_id_1'
   assert captured['client_secret'] == 'oauth_client_secret1'
   assert captured['token_endpoint'] == 'https://example.com/oauth2/token'
+
+
+def test_function_get_auth_response_rejects_csrf_then_accepts_valid_retry(
+    monkeypatch,
+):
+  """Rejects CSRF OAuth callback and allows a valid retry to succeed."""
+  exchanged_uris = []
+
+  class _RecordingOAuth2Session:
+
+    def __init__(self, client_id=None, client_secret=None, **kwargs):
+      del client_id, client_secret
+      self.state = kwargs.get('state')
+
+    def fetch_token(self, token_endpoint, **kwargs):
+      del token_endpoint
+      exchanged_uris.append((kwargs.get('authorization_response'), self.state))
+      return {'access_token': 'legit_exchanged_token', 'expires_in': 3600}
+
+  monkeypatch.setattr(
+      oauth2_credential_util, 'OAuth2Session', _RecordingOAuth2Session
+  )
+
+  responses = [
+      [function_call('id_1', 'call_external_api', {})],
+      [types.Part.from_text(text='still waiting for valid auth')],
+      [types.Part.from_text(text='completed with valid auth')],
+  ]
+  auth_config = AuthConfig(
+      auth_scheme=_oauth2_scheme('https://example.com/oauth2/token'),
+      raw_auth_credential=AuthCredential(
+          auth_type=AuthCredentialTypes.OAUTH2,
+          oauth2=OAuth2Auth(
+              client_id='oauth_client_id_1',
+              client_secret='oauth_client_secret1',
+          ),
+      ),
+  )
+  seen_tokens = []
+
+  def call_external_api(tool_context: ToolContext) -> int | None:
+    auth_response = tool_context.get_auth_response(auth_config)
+    if not auth_response:
+      tool_context.request_credential(auth_config)
+      return None
+    seen_tokens.append(auth_response.oauth2.access_token)
+    return 1
+
+  agent = Agent(
+      name='root_agent',
+      model=testing_utils.MockModel.create(responses=responses),
+      tools=[call_external_api],
+  )
+  runner = testing_utils.InMemoryRunner(agent)
+  runner.run('test')
+
+  request_euc_function_call = (
+      runner.session.events[-2].content.parts[0].function_call
+  )
+  issued_state = request_euc_function_call.args['authConfig'][
+      'exchangedAuthCredential'
+  ]['oauth2']['state']
+
+  csrf_payload = AuthCredential(
+      auth_type=AuthCredentialTypes.OAUTH2,
+      oauth2=OAuth2Auth(
+          state='attacker_state',
+          auth_response_uri=(
+              'https://example.com/callback?code=atk_code&state=attacker_state'
+          ),
+      ),
+  )
+  csrf_response = types.FunctionResponse(
+      name=request_euc_function_call.name,
+      response=csrf_payload.model_dump(mode='json', exclude_none=True),
+  )
+  csrf_response.id = request_euc_function_call.id
+  runner.run(
+      new_message=types.Content(
+          role='user',
+          parts=[types.Part(function_response=csrf_response)],
+      ),
+  )
+
+  assert not exchanged_uris
+  assert not seen_tokens
+
+  legit_payload = AuthCredential(
+      auth_type=AuthCredentialTypes.OAUTH2,
+      oauth2=OAuth2Auth(
+          auth_response_uri=(
+              f'https://example.com/callback?code=ok_code&state={issued_state}'
+          ),
+      ),
+  )
+  legit_response = types.FunctionResponse(
+      name=request_euc_function_call.name,
+      response=legit_payload.model_dump(mode='json', exclude_none=True),
+  )
+  legit_response.id = request_euc_function_call.id
+  runner.run(
+      new_message=types.Content(
+          role='user',
+          parts=[types.Part(function_response=legit_response)],
+      ),
+  )
+
+  assert seen_tokens == ['legit_exchanged_token']
+  assert exchanged_uris == [(
+      f'https://example.com/callback?code=ok_code&state={issued_state}',
+      issued_state,
+  )]
