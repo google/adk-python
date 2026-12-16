@@ -195,6 +195,14 @@ class AuthHandler:
       return False
     return bool(oauth2.client_secret or allow_public)
 
+  def _has_exchangeable_credential(self, *, allow_public: bool = False) -> bool:
+    """Returns whether the pinned credential still needs token exchange."""
+    credential = _with_configured_client(
+        credential=self.auth_config.exchanged_auth_credential,
+        raw_credential=self.auth_config.raw_auth_credential,
+    )
+    return self._is_exchangeable(credential, allow_public=allow_public)
+
   def _read_stored_credential(
       self, state: State
   ) -> tuple[str, AuthCredential] | None:
