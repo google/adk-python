@@ -19,10 +19,9 @@ from __future__ import annotations
 import re
 from typing import TYPE_CHECKING
 
-from packaging.version import InvalidVersion
-from packaging.version import Version
 from typing_extensions import deprecated
 
+from ._model_name_utils import parse_gemini_major_version as _parse_gemini_major_version
 from .env_utils import is_env_enabled
 
 if TYPE_CHECKING:
@@ -187,15 +186,9 @@ def _is_gemini_eap_model(model_string: str | None) -> bool:
 
 def _gemini_major_version(model_string: str | None) -> int | None:
   """Returns the numeric major version of a Gemini model, or None."""
-  if not model_string or not is_gemini_model(model_string):
+  if not model_string:
     return None
-
-  model_name = extract_model_name(model_string)
-  version_string = model_name[len('gemini-') :].split('-', 1)[0]
-  try:
-    return Version(version_string).major
-  except InvalidVersion:
-    return None
+  return _parse_gemini_major_version(extract_model_name(model_string))
 
 
 def _is_gemini_3_or_newer(model_string: str | None) -> bool:
