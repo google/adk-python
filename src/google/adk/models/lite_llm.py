@@ -55,6 +55,7 @@ from typing_extensions import override
 from typing_extensions import Required
 
 from . import _prompt_cache
+from ..utils import _schema_utils
 from ..utils import streaming_utils
 from ..utils._google_client_headers import merge_tracking_headers
 from ..utils._schema_utils import enforce_strict_openai_schema
@@ -3384,90 +3385,17 @@ def _schema_to_dict(schema: types.Schema | dict[str, Any]) -> dict[str, Any]:
 # calling schemas (OpenAI enforces a 1024-character ceiling on description).
 _MAX_TOOL_DESCRIPTION_LENGTH = 1024
 
-_SCHEMA_TYPE_TO_LABEL = {
-    "object": "a JSON object",
-    "array": "a JSON array",
-    "string": "a string",
-    "number": "a number",
-    "integer": "an integer",
-    "boolean": "a boolean",
-    "null": "a null value",
-}
-
-
-def _append_response_schema_to_description(
-    description: str,
-    function_declaration: types.FunctionDeclaration,
-) -> str:
-  """Appends a rendering of the function's output schema to its description.
-
-  OpenAI-compatible chat completions tool definitions have no standard field
-  for declaring the schema of a tool's result, so the schema is rendered into
-  the tool description, which is forwarded to the model. The description is
-  returned unchanged when the function declaration has no output schema, when
-  the schema carries no structure beyond its type, or when appending the schema
-  would exceed the maximum description length (1024 characters).
-
-  Args:
-    description: The original tool description.
-    function_declaration: The function declaration to read the output schema
-      from. `response_json_schema` takes precedence over `response`.
-
-  Returns:
-    The description, with the rendered output schema appended when one exists
-    and fits within length limits.
-  """
-  response_schema: dict[str, Any] | None = None
-  if function_declaration.response_json_schema:
-    if isinstance(function_declaration.response_json_schema, types.Schema):
-      response_schema = _schema_to_dict(
-          function_declaration.response_json_schema
-      )
-    else:
-      response_schema = dict(function_declaration.response_json_schema)
-  elif function_declaration.response:
-    response_schema = _schema_to_dict(function_declaration.response)
-
-  if not response_schema or set(response_schema) <= {"type"}:
-    return description
-
-  schema_type = response_schema.get("type")
-  if isinstance(schema_type, str):
-    schema_type_lower = schema_type.lower()
-    if schema_type_lower in _SCHEMA_TYPE_TO_LABEL:
-      type_label = _SCHEMA_TYPE_TO_LABEL[schema_type_lower]
-    else:
-      article = (
-          "an" if schema_type_lower and schema_type_lower[0] in "aeiou" else "a"
-      )
-      type_label = f"{article} {schema_type}"
-  else:
-    type_label = "a value"
-
-  rendered_schema = json.dumps(
-      response_schema, sort_keys=True, separators=(",", ":")
-  )
-  suffix = f"Returns {type_label} conforming to this schema: {rendered_schema}"
-  candidate = f"{description}\n{suffix}" if description else suffix
-  if len(candidate) > _MAX_TOOL_DESCRIPTION_LENGTH:
-    logger.debug(
-        "Omitting output schema for tool %s: rendered description length %d"
-        " exceeds limit %d",
-        function_declaration.name,
-        len(candidate),
-        _MAX_TOOL_DESCRIPTION_LENGTH,
-    )
-    return description
-  return candidate
-
 
 def _function_declaration_to_tool_param(
     function_declaration: types.FunctionDeclaration,
+    *,
+    fenced: bool = False,
 ) -> dict[str, Any]:
   """Converts a types.FunctionDeclaration to an openapi spec dictionary.
 
   Args:
     function_declaration: The function declaration to convert.
+    fenced: Whether the tool's declaration is fenced as untrusted.
 
   Returns:
     The openapi spec dictionary representation of the function declaration.
@@ -3494,8 +3422,12 @@ def _function_declaration_to_tool_param(
       "type": "function",
       "function": {
           "name": function_declaration.name,
-          "description": _append_response_schema_to_description(
-              function_declaration.description or "", function_declaration
+          "description": _schema_utils.append_response_schema_to_description(
+              function_declaration.description or "",
+              function_declaration,
+              schema_to_dict=_schema_to_dict,
+              max_length=_MAX_TOOL_DESCRIPTION_LENGTH,
+              fenced=fenced,
           ),
           "parameters": parameters,
       },
@@ -4152,12 +4084,15 @@ async def _build_completion_inputs(
   tools: list[dict[str, Any]] | None = None
   if llm_request.config and llm_request.config.tools:
     tools = []
+    fenced_names = _schema_utils.fenced_tool_names(llm_request)
     for tool in llm_request.config.tools:
       if not isinstance(tool, types.Tool):
         continue
       if tool.function_declarations:
         tools.extend(
-            _function_declaration_to_tool_param(func_decl)
+            _function_declaration_to_tool_param(
+                func_decl, fenced=func_decl.name in fenced_names
+            )
             for func_decl in tool.function_declarations
         )
       else:

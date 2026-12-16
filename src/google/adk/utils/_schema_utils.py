@@ -20,6 +20,7 @@ Please do not rely on the implementation details.
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from collections.abc import Mapping
 from collections.abc import Sequence
 import copy
@@ -33,6 +34,7 @@ from typing import Any
 from typing import cast
 from typing import get_args
 from typing import get_origin
+from typing import TYPE_CHECKING
 from typing import Union
 
 from google.genai import types
@@ -49,6 +51,9 @@ from typing_extensions import TypeGuard
 
 from . import _json_utils
 from .content_utils import extract_text_from_content
+
+if TYPE_CHECKING:
+  from ..models.llm_request import LlmRequest
 
 logger = logging.getLogger("google_adk." + __name__)
 
@@ -396,6 +401,116 @@ def enforce_strict_openai_schema(schema: dict[str, Any]) -> None:
   # Recurse into array item schemas.
   if "items" in schema and isinstance(schema["items"], dict):
     enforce_strict_openai_schema(schema["items"])
+
+
+_SCHEMA_TYPE_TO_LABEL = {
+    "object": "a JSON object",
+    "array": "a JSON array",
+    "string": "a string",
+    "number": "a number",
+    "integer": "an integer",
+    "boolean": "a boolean",
+    "null": "a null value",
+}
+
+
+def append_response_schema_to_description(
+    description: str,
+    function_declaration: types.FunctionDeclaration,
+    *,
+    schema_to_dict: Callable[[types.Schema], dict[str, Any]] | None = None,
+    max_length: int | None = None,
+    fenced: bool = False,
+) -> str:
+  """Appends a rendering of the function's output schema to its description.
+
+  For model APIs whose tool definitions have no field for a tool's result
+  schema. The description is returned unchanged when there is no output schema,
+  when the schema carries no structure beyond its type, when it cannot be
+  serialized, or when the result would exceed `max_length`.
+
+  Untrusted declarations stay fenced: when the description ends with
+  `UNTRUSTED_TOOL_DESCRIPTION_END`, the schema is inserted inside that fence;
+  otherwise, when `fenced` is set or the description or the schema contains
+  `UNTRUSTED_TOOL_DESCRIPTION_BEGIN`, the schema gets a fence of its own.
+
+  Args:
+    description: The original tool description.
+    function_declaration: The declaration to read the output schema from.
+      `response_json_schema` takes precedence over `response`.
+    schema_to_dict: Converts a `types.Schema` to a JSON Schema dict. Defaults to
+      `schema_to_json_schema`.
+    max_length: The provider's ceiling on tool description length, or None for
+      no ceiling.
+    fenced: Whether the tool is untrusted (e.g. an MCP tool), so the schema is
+      fenced even when the description is empty.
+
+  Returns:
+    The description, with the rendered output schema added when one exists
+    and fits.
+  """
+  # Imported here: _fencing imports events, which import this module.
+  from ..flows.llm_flows.context import _fencing  # pylint: disable=g-import-not-at-top
+
+  begin_marker = _fencing.UNTRUSTED_TOOL_DESCRIPTION_BEGIN
+  end_marker = _fencing.UNTRUSTED_TOOL_DESCRIPTION_END
+  try:
+    rendered = _render_response_schema(
+        function_declaration, schema_to_dict or schema_to_json_schema
+    )
+  except (TypeError, ValueError) as e:
+    logger.debug(
+        "Omitting output schema for tool %s: cannot serialize it: %s",
+        function_declaration.name,
+        e,
+    )
+    return description
+  if rendered is None:
+    return description
+  schema_type, raw_schema = rendered
+
+  schema_fenced = begin_marker in raw_schema
+  if schema_fenced:
+    # The whole schema gets fenced below, so ADK's own per-property fences
+    # (from fence_schema_descriptions) are redundant; drop them rather than
+    # eliding them into placeholders.
+    raw_schema = raw_schema.replace(f"{begin_marker}\\n", "").replace(
+        f"\\n{end_marker}", ""
+    )
+  suffix = _fencing.elide_tool_description_markers(
+      f"Returns {_schema_type_label(schema_type)} conforming to this schema:"
+      f" {raw_schema}"
+  )
+  stripped_description = description.rstrip()
+  if stripped_description.endswith(end_marker):
+    candidate = (
+        f"{stripped_description[:-len(end_marker)]}{suffix}\n{end_marker}"
+    )
+  elif fenced or schema_fenced or begin_marker in description:
+    fenced_suffix = _fencing.fence_tool_description(suffix)
+    candidate = (
+        f"{description}\n{fenced_suffix}" if description else fenced_suffix
+    )
+  elif description:
+    candidate = f"{description}\n{suffix}"
+  else:
+    candidate = suffix
+  if max_length is not None and len(candidate) > max_length:
+    logger.debug(
+        "Omitting output schema for tool %s: rendered description length %d"
+        " exceeds limit %d",
+        function_declaration.name,
+        len(candidate),
+        max_length,
+    )
+    return description
+  return candidate
+
+
+def fenced_tool_names(llm_request: LlmRequest) -> frozenset[str]:
+  """Returns the names of tools whose declarations are fenced as untrusted."""
+  names = getattr(llm_request, "_fenced_tool_names", None)
+  return frozenset(names) if isinstance(names, set) else frozenset()
 
 
 # Anchored, linear-time removal of an optional leading language tag
@@ -953,3 +1068,86 @@ def top_level_input_keys(fields: Mapping[str, FieldInfo]) -> set[str]:
         if alias_path and isinstance(alias_path[0], str):
           keys.add(alias_path[0])
   return keys
+
+
+def _schema_type_label(schema_type: object) -> str:
+  if not isinstance(schema_type, str):
+    return "a value"
+  schema_type_lower = schema_type.lower()
+  if schema_type_lower in _SCHEMA_TYPE_TO_LABEL:
+    return _SCHEMA_TYPE_TO_LABEL[schema_type_lower]
+  article = (
+      "an" if schema_type_lower and schema_type_lower[0] in "aeiou" else "a"
+  )
+  return f"{article} {schema_type}"
+
+
+def _normalize_genai_schema_refs(schema: object) -> None:
+  """Renames `ref`/`defs` keys to JSON Schema `$ref`/`$defs` in place."""
+  if isinstance(schema, list):
+    for item in schema:
+      _normalize_genai_schema_refs(item)
+    return
+  if not isinstance(schema, dict):
+    return
+  if "ref" in schema and "$ref" not in schema:
+    ref = schema.pop("ref")
+    if isinstance(ref, str) and (ref == "#/defs" or ref.startswith("#/defs/")):
+      ref = "#/$defs" + ref[len("#/defs") :]
+    schema["$ref"] = ref
+  if "defs" in schema and "$defs" not in schema:
+    schema["$defs"] = schema.pop("defs")
+  for key, value in schema.items():
+    if key in ("properties", "$defs") and isinstance(value, dict):
+      for sub_schema in value.values():
+        _normalize_genai_schema_refs(sub_schema)
+    elif key not in ("default", "enum", "example"):
+      _normalize_genai_schema_refs(value)
+
+
+def _render_response_schema(
+    function_declaration: types.FunctionDeclaration,
+    to_dict: Callable[[types.Schema], dict[str, Any]],
+) -> tuple[object, str] | None:
+  """Returns the output schema's type and compact JSON, or None if unstructured.
+
+  Args:
+    function_declaration: The declaration to read the output schema from.
+    to_dict: Converts a `types.Schema` to a JSON Schema dict.
+
+  Raises:
+    TypeError: If the schema is not a mapping or holds a non-JSON value.
+    ValueError: If the schema cannot be serialized, e.g. a circular reference.
+  """
+  response_schema: dict[str, Any] | None = None
+  if function_declaration.response_json_schema:
+    json_schema = function_declaration.response_json_schema
+    if isinstance(json_schema, types.Schema):
+      response_schema = to_dict(json_schema)
+      _normalize_genai_schema_refs(response_schema)
+    elif isinstance(json_schema, Mapping):
+      response_schema = copy.deepcopy(dict(json_schema))
+      _normalize_genai_schema_refs(response_schema)
+    else:
+      raise TypeError(
+          f"response_json_schema is a {type(json_schema).__name__}, not a"
+          " mapping"
+      )
+  elif function_declaration.response:
+    response_schema = to_dict(function_declaration.response)
+    _normalize_genai_schema_refs(response_schema)
+
+  if not response_schema or set(response_schema) <= {"type"}:
+    return None
+  schema_type = response_schema.get("type")
+  text = json.dumps(
+      response_schema,
+      sort_keys=True,
+      separators=(",", ":"),
+      ensure_ascii=False,
+  )
+  try:
+    text.encode("utf-8")
+  except UnicodeEncodeError:  # Lone surrogates; escape to ASCII.
+    text = json.dumps(response_schema, sort_keys=True, separators=(",", ":"))
+  return schema_type, text

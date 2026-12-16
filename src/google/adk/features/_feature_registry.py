@@ -90,6 +90,7 @@ class FeatureName(str, Enum):
   TOOL_ARGS_MATCHER = "TOOL_ARGS_MATCHER"
   TOOL_CONFIG = "TOOL_CONFIG"
   TOOL_CONFIRMATION = "TOOL_CONFIRMATION"
+  TOOL_OUTPUT_SCHEMA_IN_DESCRIPTION = "TOOL_OUTPUT_SCHEMA_IN_DESCRIPTION"
   PLUGGABLE_AUTH = "PLUGGABLE_AUTH"
   SNAKE_CASE_SKILL_NAME = "SNAKE_CASE_SKILL_NAME"
   IN_MEMORY_SESSION_SERVICE_LIGHT_COPY = "IN_MEMORY_SESSION_SERVICE_LIGHT_COPY"
@@ -292,6 +293,9 @@ _FEATURE_REGISTRY: dict[FeatureName, FeatureConfig] = {
     ),
     FeatureName.TOOL_CONFIRMATION: FeatureConfig(
         FeatureStage.STABLE, default_on=True
+    ),
+    FeatureName.TOOL_OUTPUT_SCHEMA_IN_DESCRIPTION: FeatureConfig(
+        FeatureStage.EXPERIMENTAL, default_on=False
     ),
     FeatureName.PLUGGABLE_AUTH: FeatureConfig(
         FeatureStage.STABLE, default_on=True

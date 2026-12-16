@@ -483,11 +483,8 @@ class McpTool(BaseAuthenticatedTool):
               _MAX_RESPONSE_JSON_SCHEMA_LENGTH,
           )
           output_schema = None
-      output_schema = (
-          fence_schema_descriptions(output_schema)
-          if fenced and output_schema is not None
-          else output_schema
-      )
+      if fenced and output_schema is not None:
+        output_schema = fence_schema_descriptions(output_schema)
       function_decl = FunctionDeclaration(
           name=self.name,
           description=description,
@@ -533,6 +530,8 @@ class McpTool(BaseAuthenticatedTool):
           for i in range(len(function_declarations) - 1, -1, -1):
             if getattr(function_declarations[i], "name", None) == self.name:
               function_declarations[i] = self._build_fenced_declaration()
+              # Lets adapters keep a rendered output schema fenced.
+              llm_request._mark_tool_fenced(self.name)  # pylint: disable=protected-access
               replaced = True
               break
         if replaced:

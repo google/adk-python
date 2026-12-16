@@ -70,7 +70,10 @@ whatever happens to be there is what made ``tools_dict`` crash the wrapper, and
 a private attribute added later could hold a lock or a session just as easily.
 """
 
-_UNSNAPSHOTTED_PRIVATE: tuple[str, ...] = ()
+_UNSNAPSHOTTED_PRIVATE: tuple[str, ...] = (
+    # Set by tools before the model runs; models only read it.
+    '_fenced_tool_names',
+)
 """The private attributes of ``LlmRequest`` a rollback deliberately leaves.
 
 Somewhere for an attribute that must not be copied — one holding a lock, a
