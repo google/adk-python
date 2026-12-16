@@ -457,3 +457,27 @@ def test_shared_delta_withdraws_nested_container_made_non_json_by_another_state(
   second['bag']['ts'] = datetime.datetime(2026, 1, 1)
   assert not second.has_delta()
   assert 'bag' not in shared_delta
+
+
+def test_delta_recorded_keys_released_when_states_are_collected():
+  import gc
+  from google.adk.sessions.state import _DELTA_RECORDED_KEYS
+
+  _DELTA_RECORDED_KEYS.clear()
+
+  def _run_once() -> int:
+    session_state: dict[str, Any] = {'cfg': {'k': 1}}
+    delta: dict[str, Any] = {}
+    s1 = State(value=session_state, delta=delta)
+    s2 = State(value=session_state, delta=delta)
+    s1['cfg']['nested'] = 2
+    assert s1.has_delta()
+    assert len(_DELTA_RECORDED_KEYS[id(delta)][0]) == 1
+    assert _DELTA_RECORDED_KEYS[id(delta)][1] == 2
+    assert s2.has_delta()
+    return id(delta)
+
+  delta_id = _run_once()
+  gc.collect()
+  assert delta_id not in _DELTA_RECORDED_KEYS
+  assert _DELTA_RECORDED_KEYS == {}

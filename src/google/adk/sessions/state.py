@@ -31,27 +31,23 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger("google_adk." + __name__)
 
-_DELTA_RECORDED_KEYS: dict[int, tuple[set[str], weakref.WeakSet[State]]] = {}
+_DELTA_RECORDED_KEYS: dict[int, list[Any]] = {}
 
 
 def _release_delta_group(delta_id: int) -> None:
   entry = _DELTA_RECORDED_KEYS.get(delta_id)
-  if entry is not None and not entry[1]:
-    _DELTA_RECORDED_KEYS.pop(delta_id, None)
+  if entry is not None:
+    entry[1] -= 1
+    if entry[1] <= 0:
+      _DELTA_RECORDED_KEYS.pop(delta_id, None)
 
 
 def _shared_recorded_keys(state: State, delta: dict[str, Any]) -> set[str]:
   delta_id = id(delta)
-  entry = _DELTA_RECORDED_KEYS.get(delta_id)
-  if entry is None:
-    keys: set[str] = set()
-    states: weakref.WeakSet[State] = weakref.WeakSet()
-    _DELTA_RECORDED_KEYS[delta_id] = (keys, states)
-  else:
-    keys, states = entry
-  states.add(state)
+  entry = _DELTA_RECORDED_KEYS.setdefault(delta_id, [set(), 0])
+  entry[1] += 1
   weakref.finalize(state, _release_delta_group, delta_id)
-  return keys
+  return entry[0]
 
 
 class StateSchemaError(TypeError):
