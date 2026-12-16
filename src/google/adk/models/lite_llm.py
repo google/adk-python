@@ -55,6 +55,7 @@ from typing_extensions import override
 from typing_extensions import Required
 
 from . import _prompt_cache
+from ..utils import _schema_utils
 from ..utils import streaming_utils
 from ..utils._google_client_headers import merge_tracking_headers
 from ..utils._schema_utils import enforce_strict_openai_schema
@@ -982,7 +983,7 @@ def _convert_reasoning_value_to_parts(reasoning_value: Any) -> list[types.Part]:
         if block_type == "redacted":
           continue
         if block_type == "thinking":
-          thinking_text = block.get("thinking", "")
+          thinking_text = block.get("thinking") or ""
           signature = block.get("signature")
           # Anthropic streams a signature in a final chunk with empty text.
           # Preserve signature-only blocks so the signature survives aggregation.
@@ -1028,7 +1029,11 @@ def _aggregate_streaming_thought_parts(
     if part.thought_signature:
       aggregated.append(
           types.Part(
-              text="".join(current_texts),
+              text=(
+                  "".join(current_texts)
+                  if current_texts or part.text is not None
+                  else None
+              ),
               thought=True,
               thought_signature=part.thought_signature,
           )
@@ -1895,11 +1900,12 @@ async def _content_to_message_param(
     # Streaming splits one Anthropic thinking block across many deltas:
     # text-only chunks followed by a signature-only chunk at block_stop.
     # Aggregate them back into one thinking block for outbound.
+    aggregated_parts: list[types.Part] | None = None
     if model and _is_anthropic_model(model) and reasoning_parts:
       aggregated_parts = _aggregate_streaming_thought_parts(reasoning_parts)
       thinking_blocks: list[_ThinkingBlock] = []
       for part in aggregated_parts:
-        if part.text and part.thought_signature:
+        if part.text is not None and part.thought_signature:
           signature: str | bytes = part.thought_signature
           if isinstance(signature, bytes):
             signature = base64.b64encode(signature).decode("utf-8")
@@ -1925,9 +1931,11 @@ async def _content_to_message_param(
     # multi-turn conversations. On multi-model platforms (bedrock, vertex_ai)
     # this must only apply to actual Claude models, not Gemini/Llama/etc.
     if reasoning_parts and _is_anthropic_route(provider, model):
+      if aggregated_parts is None:
+        aggregated_parts = _aggregate_streaming_thought_parts(reasoning_parts)
       content_list: list[_AssistantContentObject] = []
-      for part in reasoning_parts:
-        if part.text:
+      for part in aggregated_parts:
+        if part.text is not None and (part.text or part.thought_signature):
           block = _ThinkingBlock(type="thinking", thinking=part.text)
           if part.thought_signature:
             block_sig: str | bytes = part.thought_signature
@@ -1944,7 +1952,14 @@ async def _content_to_message_param(
           tool_calls=tool_calls or None,
       )
 
-    reasoning_content = _merge_reasoning_texts(reasoning_parts)
+    # Groq rejects reasoning_content on assistant messages with a 400.
+    is_groq = provider == "groq" or (
+        custom_llm_provider is not None
+        and custom_llm_provider.strip().lower() == "groq"
+    )
+    reasoning_content = (
+        None if is_groq else _merge_reasoning_texts(reasoning_parts)
+    )
     return _assistant_message(
         content=final_content,
         tool_calls=tool_calls or None,
@@ -3370,90 +3385,17 @@ def _schema_to_dict(schema: types.Schema | dict[str, Any]) -> dict[str, Any]:
 # calling schemas (OpenAI enforces a 1024-character ceiling on description).
 _MAX_TOOL_DESCRIPTION_LENGTH = 1024
 
-_SCHEMA_TYPE_TO_LABEL = {
-    "object": "a JSON object",
-    "array": "a JSON array",
-    "string": "a string",
-    "number": "a number",
-    "integer": "an integer",
-    "boolean": "a boolean",
-    "null": "a null value",
-}
-
-
-def _append_response_schema_to_description(
-    description: str,
-    function_declaration: types.FunctionDeclaration,
-) -> str:
-  """Appends a rendering of the function's output schema to its description.
-
-  OpenAI-compatible chat completions tool definitions have no standard field
-  for declaring the schema of a tool's result, so the schema is rendered into
-  the tool description, which is forwarded to the model. The description is
-  returned unchanged when the function declaration has no output schema, when
-  the schema carries no structure beyond its type, or when appending the schema
-  would exceed the maximum description length (1024 characters).
-
-  Args:
-    description: The original tool description.
-    function_declaration: The function declaration to read the output schema
-      from. `response_json_schema` takes precedence over `response`.
-
-  Returns:
-    The description, with the rendered output schema appended when one exists
-    and fits within length limits.
-  """
-  response_schema: dict[str, Any] | None = None
-  if function_declaration.response_json_schema:
-    if isinstance(function_declaration.response_json_schema, types.Schema):
-      response_schema = _schema_to_dict(
-          function_declaration.response_json_schema
-      )
-    else:
-      response_schema = dict(function_declaration.response_json_schema)
-  elif function_declaration.response:
-    response_schema = _schema_to_dict(function_declaration.response)
-
-  if not response_schema or set(response_schema) <= {"type"}:
-    return description
-
-  schema_type = response_schema.get("type")
-  if isinstance(schema_type, str):
-    schema_type_lower = schema_type.lower()
-    if schema_type_lower in _SCHEMA_TYPE_TO_LABEL:
-      type_label = _SCHEMA_TYPE_TO_LABEL[schema_type_lower]
-    else:
-      article = (
-          "an" if schema_type_lower and schema_type_lower[0] in "aeiou" else "a"
-      )
-      type_label = f"{article} {schema_type}"
-  else:
-    type_label = "a value"
-
-  rendered_schema = json.dumps(
-      response_schema, sort_keys=True, separators=(",", ":")
-  )
-  suffix = f"Returns {type_label} conforming to this schema: {rendered_schema}"
-  candidate = f"{description}\n{suffix}" if description else suffix
-  if len(candidate) > _MAX_TOOL_DESCRIPTION_LENGTH:
-    logger.debug(
-        "Omitting output schema for tool %s: rendered description length %d"
-        " exceeds limit %d",
-        function_declaration.name,
-        len(candidate),
-        _MAX_TOOL_DESCRIPTION_LENGTH,
-    )
-    return description
-  return candidate
-
 
 def _function_declaration_to_tool_param(
     function_declaration: types.FunctionDeclaration,
+    *,
+    fenced: bool = False,
 ) -> dict[str, Any]:
   """Converts a types.FunctionDeclaration to an openapi spec dictionary.
 
   Args:
     function_declaration: The function declaration to convert.
+    fenced: Whether the tool's declaration is fenced as untrusted.
 
   Returns:
     The openapi spec dictionary representation of the function declaration.
@@ -3480,8 +3422,12 @@ def _function_declaration_to_tool_param(
       "type": "function",
       "function": {
           "name": function_declaration.name,
-          "description": _append_response_schema_to_description(
-              function_declaration.description or "", function_declaration
+          "description": _schema_utils.append_response_schema_to_description(
+              function_declaration.description or "",
+              function_declaration,
+              schema_to_dict=_schema_to_dict,
+              max_length=_MAX_TOOL_DESCRIPTION_LENGTH,
+              fenced=fenced,
           ),
           "parameters": parameters,
       },
@@ -4138,12 +4084,15 @@ async def _build_completion_inputs(
   tools: list[dict[str, Any]] | None = None
   if llm_request.config and llm_request.config.tools:
     tools = []
+    fenced_names = _schema_utils.fenced_tool_names(llm_request)
     for tool in llm_request.config.tools:
       if not isinstance(tool, types.Tool):
         continue
       if tool.function_declarations:
         tools.extend(
-            _function_declaration_to_tool_param(func_decl)
+            _function_declaration_to_tool_param(
+                func_decl, fenced=func_decl.name in fenced_names
+            )
             for func_decl in tool.function_declarations
         )
       else:
@@ -4811,18 +4760,15 @@ class LiteLlm(BaseLlm):
           e,
       )
 
-    if is_native_provider:
-      # Custom Azure/OpenAI deployments (e.g. azure/my-deployment) are absent
-      # from litellm's static model pricing map and raise exceptions from
-      # get_model_info, but should still be treated as supporting schema and
-      # tools under native providers.
+    if is_native_provider or is_gemini_model(self.model):
+      # Unmapped native-provider and Vertex AI Gemini ids support schema+tools.
       try:
         litellm.get_model_info(
             model=stripped_model, custom_llm_provider=provider
         )
       except Exception as e:
         logger.debug(
-            "get_model_info failed for native provider %s, model %s: %s",
+            "get_model_info failed for provider %s, model %s: %s",
             provider,
             stripped_model,
             e,

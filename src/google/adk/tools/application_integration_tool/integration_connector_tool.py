@@ -16,9 +16,6 @@ from __future__ import annotations
 
 import logging
 from typing import Any
-from typing import Dict
-from typing import Optional
-from typing import Union
 
 from google.genai.types import FunctionDeclaration
 from typing_extensions import override
@@ -29,6 +26,8 @@ from ...features import FeatureName
 from ...features import is_feature_enabled
 from .._gemini_schema_util import _to_gemini_schema
 from ..base_tool import BaseTool
+from ..openapi_tool.auth.auth_helpers import _json_to_auth_credential
+from ..openapi_tool.auth.auth_helpers import _json_to_auth_scheme
 from ..openapi_tool.openapi_spec_parser.rest_api_tool import RestApiTool
 from ..openapi_tool.openapi_spec_parser.tool_auth_handler import ToolAuthHandler
 from ..tool_context import ToolContext
@@ -74,13 +73,13 @@ class IntegrationConnectorTool(BaseTool):
       connection_name: str,
       connection_host: str,
       connection_service_name: str,
-      entity: Optional[str],
+      entity: str | None,
       operation: str,
-      action: Optional[str],
+      action: str | None,
       rest_api_tool: RestApiTool,
-      auth_scheme: Optional[Union[AuthScheme, str]] = None,
-      auth_credential: Optional[Union[AuthCredential, str]] = None,
-      credential_key: Optional[str] = None,
+      auth_scheme: AuthScheme | str | None = None,
+      auth_credential: AuthCredential | str | None = None,
+      credential_key: str | None = None,
   ):
     """Initializes the ApplicationIntegrationTool.
 
@@ -103,6 +102,14 @@ class IntegrationConnectorTool(BaseTool):
           operation. This tool will be called by ApplicationIntegrationTool with
           added connection and context arguments. tool =
           [RestApiTool.from_parsed_operation(o) for o in operations]
+        auth_scheme: Optional authentication scheme, or a JSON string for a
+          standard OpenAPI security scheme. An empty string means no scheme.
+        auth_credential: Optional authentication credential, or a JSON string
+          for one. An empty string means no credential.
+
+    Raises:
+        ValueError: If auth_scheme or auth_credential is a malformed or invalid
+          JSON string.
     """
     # Gemini restrict the length of function name to be less than 64 characters
     super().__init__(
@@ -116,8 +123,16 @@ class IntegrationConnectorTool(BaseTool):
     self._operation = operation
     self._action = action
     self._rest_api_tool = rest_api_tool
-    self._auth_scheme = auth_scheme
-    self._auth_credential = auth_credential
+    self._auth_scheme: AuthScheme | None = (
+        _json_to_auth_scheme(auth_scheme)
+        if isinstance(auth_scheme, str)
+        else auth_scheme
+    )
+    self._auth_credential: AuthCredential | None = (
+        _json_to_auth_credential(auth_credential)
+        if isinstance(auth_credential, str)
+        else auth_credential
+    )
     self._credential_key = credential_key
 
   @override
@@ -144,7 +159,7 @@ class IntegrationConnectorTool(BaseTool):
       )
     return function_decl
 
-  def _prepare_dynamic_euc(self, auth_credential: AuthCredential) -> str:
+  def _prepare_dynamic_euc(self, auth_credential: AuthCredential) -> str | None:
     if (
         auth_credential
         and auth_credential.http
@@ -156,9 +171,8 @@ class IntegrationConnectorTool(BaseTool):
 
   @override
   async def run_async(
-      self, *, args: dict[str, Any], tool_context: Optional[ToolContext]
-  ) -> Dict[str, Any]:
-
+      self, *, args: dict[str, Any], tool_context: ToolContext | None
+  ) -> dict[str, Any]:
     tool_auth_handler = ToolAuthHandler.from_tool_context(
         tool_context,
         self._auth_scheme,
@@ -203,7 +217,7 @@ class IntegrationConnectorTool(BaseTool):
     )
     return await self._rest_api_tool.call(args=args, tool_context=tool_context)
 
-  def __str__(self):
+  def __str__(self) -> str:
     return (
         f'ApplicationIntegrationTool(name="{self.name}",'
         f' description="{self.description}",'
@@ -211,7 +225,7 @@ class IntegrationConnectorTool(BaseTool):
         f' operation="{self._operation}", action="{self._action}")'
     )
 
-  def __repr__(self):
+  def __repr__(self) -> str:
     return (
         f'ApplicationIntegrationTool(name="{self.name}",'
         f' description="{self.description}",'

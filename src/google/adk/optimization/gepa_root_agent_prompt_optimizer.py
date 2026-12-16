@@ -26,8 +26,9 @@ from pydantic import Field
 
 from ..agents.llm_agent import Agent
 from ..evaluation.constants import MISSING_EVAL_DEPENDENCIES_MESSAGE
+from ..features import experimental
+from ..features import FeatureName
 from ..models.registry import LLMRegistry
-from ..utils.feature_decorator import experimental
 from ..utils.model_name_utils import _with_gemini_4_thinking_level
 from ._gepa_utils import generate_reflection_response
 from ._gepa_utils import GEPAPrompt
@@ -223,7 +224,7 @@ def _create_agent_gepa_adapter_class() -> type[Any]:
   return _AgentGEPAAdapter
 
 
-@experimental
+@experimental(FeatureName.GEPA_OPTIMIZER)
 class GEPARootAgentPromptOptimizer(
     AgentOptimizer[UnstructuredSamplingResult, AgentWithScores]
 ):

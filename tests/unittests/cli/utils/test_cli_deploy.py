@@ -16,21 +16,23 @@
 
 from __future__ import annotations
 
+import contextlib
 import importlib
 import inspect
+import io
 import json
+import logging
+import os
 from pathlib import Path
 import re
 import shutil
 import subprocess
 import sys
+import traceback
 import types
 from typing import Any
 from typing import Callable
-from typing import Dict
-from typing import List
-from typing import Optional
-from typing import Tuple
+from typing import Iterator
 from unittest import mock
 
 import click
@@ -49,18 +51,18 @@ class _Recorder:
   """A callable object that records every invocation."""
 
   def __init__(self) -> None:
-    self.calls: List[Tuple[Tuple[Any, ...], Dict[str, Any]]] = []
+    self.calls: list[tuple[tuple[Any, ...], dict[str, Any]]] = []
 
   def __call__(self, *args: Any, **kwargs: Any) -> None:
     self.calls.append((args, kwargs))
 
-  def get_last_call_args(self) -> Tuple[Any, ...]:
+  def get_last_call_args(self) -> tuple[Any, ...]:
     """Returns the positional arguments of the last call."""
     if not self.calls:
       raise IndexError("No calls have been recorded.")
     return self.calls[-1][0]
 
-  def get_last_call_kwargs(self) -> Dict[str, Any]:
+  def get_last_call_kwargs(self) -> dict[str, Any]:
     """Returns the keyword arguments of the last call."""
     if not self.calls:
       raise IndexError("No calls have been recorded.")
@@ -82,6 +84,36 @@ def _allow_origins_args(dockerfile_content: str) -> List[str]:
 
 
 # Fixtures
+_AGENTPLATFORM_SHIM_PACKAGES = (
+    "src.google.adk.dependencies",
+    "google.adk.dependencies",
+)
+
+
+def _evict_agentplatform_shim(package_name: str) -> None:
+  sys.modules.pop(f"{package_name}._agentplatform", None)
+  deps_pkg = sys.modules.get(package_name)
+  if deps_pkg is not None:
+    deps_pkg.__dict__.pop("_agentplatform", None)
+
+
+@pytest.fixture(autouse=True)
+def _isolate_agentplatform_shim() -> Iterator[None]:
+  """Evict the agentplatform shim if this test caused its initial import."""
+  missing_before = [
+      pkg
+      for pkg in _AGENTPLATFORM_SHIM_PACKAGES
+      if f"{pkg}._agentplatform" not in sys.modules
+  ]
+  for pkg in missing_before:
+    _evict_agentplatform_shim(pkg)
+  try:
+    yield
+  finally:
+    for pkg in missing_before:
+      _evict_agentplatform_shim(pkg)
+
+
 @pytest.fixture(autouse=True)
 def _mute_click(monkeypatch: pytest.MonkeyPatch) -> None:
   """Suppress click.echo to keep test output clean."""
@@ -323,7 +355,7 @@ def test_to_agent_engine_happy_path(
           )
       )
 
-    def update(self, *, name: str, config: Dict[str, Any]) -> None:
+    def update(self, *, name: str, config: dict[str, Any]) -> None:
       del name
       del config
 
@@ -1003,7 +1035,7 @@ class TestValidateAppName:
             )
         )
 
-      def update(self, *, name: str, config: Dict[str, Any]) -> None:
+      def update(self, *, name: str, config: dict[str, Any]) -> None:
         del name
         del config
 
@@ -1683,8 +1715,8 @@ def test_ensure_agent_engine_dependency_ignores_commented_out_pin(
 
 
 def _make_recording_agentplatform(
-    captured_configs: List[Dict[str, Any]],
-    created_instances: Optional[List[Any]] = None,
+    captured_configs: list[dict[str, Any]],
+    created_instances: list[Any] | None = None,
 ) -> types.ModuleType:
   """Returns a fake `agentplatform` module whose client records configs."""
   fake_agentplatform = types.ModuleType("agentplatform")
@@ -1700,7 +1732,7 @@ def _make_recording_agentplatform(
           )
       )
 
-    def update(self, *, name: str, config: Dict[str, Any]) -> None:
+    def update(self, *, name: str, config: dict[str, Any]) -> None:
       del name
       captured_configs.append(config)
 
@@ -1730,7 +1762,7 @@ def test_to_agent_engine_rejects_client_without_runtimes(
   created, instead of an AttributeError from the create call.
   """
   monkeypatch.setattr(shutil, "rmtree", _Recorder())
-  created: List[Any] = []
+  created: list[Any] = []
 
   class _FakeAgentEngines:
 
@@ -1775,7 +1807,7 @@ def test_to_agent_engine_with_extra_packages_adds_to_source_packages(
 ) -> None:
   """extra_packages basenames should be appended to source_packages."""
   monkeypatch.setattr(shutil, "rmtree", _Recorder())
-  captured: List[Dict[str, Any]] = []
+  captured: list[dict[str, Any]] = []
   recording_agentplatform = _make_recording_agentplatform(captured)
   monkeypatch.setitem(sys.modules, "agentplatform", recording_agentplatform)
   monkeypatch.setattr(
@@ -1809,7 +1841,7 @@ def test_to_agent_engine_installs_telemetry_extras(
 ) -> None:
   """The container must install the extras the telemetry flags need."""
   monkeypatch.setattr(shutil, "rmtree", _Recorder())
-  captured: List[Dict[str, Any]] = []
+  captured: list[dict[str, Any]] = []
   recording_agentplatform = _make_recording_agentplatform(captured)
   monkeypatch.setitem(sys.modules, "agentplatform", recording_agentplatform)
   monkeypatch.setattr(
@@ -1841,7 +1873,7 @@ def test_to_agent_engine_with_extra_packages_copies_into_temp_and_dockerfile(
 ) -> None:
   """extra_packages should be staged into the temp folder and copied in Docker."""
   monkeypatch.setattr(shutil, "rmtree", _Recorder())
-  captured: List[Dict[str, Any]] = []
+  captured: list[dict[str, Any]] = []
   recording_agentplatform = _make_recording_agentplatform(captured)
   monkeypatch.setitem(sys.modules, "agentplatform", recording_agentplatform)
   monkeypatch.setattr(
@@ -1879,7 +1911,7 @@ def test_to_agent_engine_extra_packages_missing_path_raises(
 ) -> None:
   """A nonexistent extra_packages path should raise a ClickException."""
   monkeypatch.setattr(shutil, "rmtree", lambda *a, **k: None)
-  captured: List[Dict[str, Any]] = []
+  captured: list[dict[str, Any]] = []
   recording_agentplatform = _make_recording_agentplatform(captured)
   monkeypatch.setitem(sys.modules, "agentplatform", recording_agentplatform)
   monkeypatch.setattr(
@@ -1908,7 +1940,7 @@ def test_to_agent_engine_extra_packages_from_config_file(
 ) -> None:
   """The config-file `extra_packages` key should stage without being forwarded."""
   monkeypatch.setattr(shutil, "rmtree", _Recorder())
-  captured: List[Dict[str, Any]] = []
+  captured: list[dict[str, Any]] = []
   recording_agentplatform = _make_recording_agentplatform(captured)
   monkeypatch.setitem(sys.modules, "agentplatform", recording_agentplatform)
   monkeypatch.setattr(
@@ -1943,7 +1975,7 @@ def test_to_agent_engine_config_file_relative_entry_resolves_to_agent_folder(
 ) -> None:
   """Relative config-file entries resolve against the agent folder, not cwd."""
   monkeypatch.setattr(shutil, "rmtree", _Recorder())
-  captured: List[Dict[str, Any]] = []
+  captured: list[dict[str, Any]] = []
   recording_agentplatform = _make_recording_agentplatform(captured)
   monkeypatch.setitem(sys.modules, "agentplatform", recording_agentplatform)
   monkeypatch.setattr(
@@ -2051,7 +2083,7 @@ def test_to_agent_engine_extra_packages_single_file_uses_file_form_copy(
 ) -> None:
   """A single-file extra package is staged and copied with the file-form COPY."""
   monkeypatch.setattr(shutil, "rmtree", _Recorder())
-  captured: List[Dict[str, Any]] = []
+  captured: list[dict[str, Any]] = []
   recording_agentplatform = _make_recording_agentplatform(captured)
   monkeypatch.setitem(sys.modules, "agentplatform", recording_agentplatform)
   monkeypatch.setattr(
@@ -2089,7 +2121,7 @@ def test_to_agent_engine_extra_packages_conflicting_name_raises(
 ) -> None:
   """A package basename that collides with a reserved name raises."""
   monkeypatch.setattr(shutil, "rmtree", lambda *a, **k: None)
-  captured: List[Dict[str, Any]] = []
+  captured: list[dict[str, Any]] = []
   recording_agentplatform = _make_recording_agentplatform(captured)
   monkeypatch.setitem(sys.modules, "agentplatform", recording_agentplatform)
   monkeypatch.setattr(
@@ -2120,7 +2152,7 @@ def test_to_agent_engine_extra_packages_duplicate_basename_raises(
 ) -> None:
   """Two extra packages that share a basename raise a ClickException."""
   monkeypatch.setattr(shutil, "rmtree", lambda *a, **k: None)
-  captured: List[Dict[str, Any]] = []
+  captured: list[dict[str, Any]] = []
   recording_agentplatform = _make_recording_agentplatform(captured)
   monkeypatch.setitem(sys.modules, "agentplatform", recording_agentplatform)
   monkeypatch.setattr(
@@ -2152,7 +2184,7 @@ def test_to_agent_engine_extra_packages_dockerfile_keeps_inherited_pythonpath(
 ) -> None:
   """The emitted PYTHONPATH prepends `/app` instead of discarding the old value."""
   monkeypatch.setattr(shutil, "rmtree", _Recorder())
-  captured: List[Dict[str, Any]] = []
+  captured: list[dict[str, Any]] = []
   recording_agentplatform = _make_recording_agentplatform(captured)
   monkeypatch.setitem(sys.modules, "agentplatform", recording_agentplatform)
   monkeypatch.setattr(
@@ -2189,7 +2221,7 @@ def test_to_agent_engine_extra_packages_agents_name_raises(
 ) -> None:
   """A package basename already staged in the build context raises."""
   monkeypatch.setattr(shutil, "rmtree", lambda *a, **k: None)
-  captured: List[Dict[str, Any]] = []
+  captured: list[dict[str, Any]] = []
   recording_agentplatform = _make_recording_agentplatform(captured)
   monkeypatch.setitem(sys.modules, "agentplatform", recording_agentplatform)
   monkeypatch.setattr(
@@ -2220,7 +2252,7 @@ def test_to_agent_engine_extra_packages_requirements_txt_is_not_clobbered(
 ) -> None:
   """An extra package named requirements.txt leaves the agent's file intact."""
   monkeypatch.setattr(shutil, "rmtree", _Recorder())
-  captured: List[Dict[str, Any]] = []
+  captured: list[dict[str, Any]] = []
   recording_agentplatform = _make_recording_agentplatform(captured)
   monkeypatch.setitem(sys.modules, "agentplatform", recording_agentplatform)
   monkeypatch.setattr(
@@ -2405,7 +2437,7 @@ def test_to_agent_engine_gates_gemini_enterprise_flag_by_version(
 ) -> None:
   """The api_server flag is only emitted for versions that accept it."""
   monkeypatch.setattr(shutil, "rmtree", _Recorder())
-  captured: List[Dict[str, Any]] = []
+  captured: list[dict[str, Any]] = []
   recording_agentplatform = _make_recording_agentplatform(captured)
   monkeypatch.setitem(sys.modules, "agentplatform", recording_agentplatform)
   monkeypatch.setattr(
@@ -2439,7 +2471,7 @@ def test_to_agent_engine_env_vars_override_reports_names_only(
 ) -> None:
   """The env_vars override notice names the variables without their values."""
   monkeypatch.setattr(shutil, "rmtree", _Recorder())
-  captured: List[Dict[str, Any]] = []
+  captured: list[dict[str, Any]] = []
   recording_agentplatform = _make_recording_agentplatform(captured)
   monkeypatch.setitem(sys.modules, "agentplatform", recording_agentplatform)
   monkeypatch.setattr(
@@ -2472,6 +2504,87 @@ def test_to_agent_engine_env_vars_override_reports_names_only(
   assert "OTHER_VAR" in override_messages[0]
   # The values are still deployed, only the terminal output omits them.
   assert captured[0]["env_vars"]["GOOGLE_API_KEY"] == "secret-key-value"
+
+
+@pytest.mark.parametrize(
+    "dotenv, config_env_vars, expected_env_vars",
+    [
+        pytest.param(
+            None,
+            {"MY_SETTING": "keep-me"},
+            {
+                "MY_SETTING": "keep-me",
+                "GOOGLE_CLOUD_AGENT_ENGINE_ENABLE_TELEMETRY": "true",
+                "ADK_CAPTURE_MESSAGE_CONTENT_IN_SPANS": "false",
+            },
+            id="keeps_config_env_vars",
+        ),
+        pytest.param(
+            None,
+            {
+                "GOOGLE_CLOUD_AGENT_ENGINE_ENABLE_TELEMETRY": "false",
+                "ADK_CAPTURE_MESSAGE_CONTENT_IN_SPANS": "true",
+            },
+            {
+                "GOOGLE_CLOUD_AGENT_ENGINE_ENABLE_TELEMETRY": "true",
+                "ADK_CAPTURE_MESSAGE_CONTENT_IN_SPANS": "true",
+            },
+            id="flag_sets_telemetry_on_and_keeps_capture_setting",
+        ),
+        pytest.param(
+            None,
+            None,
+            {
+                "GOOGLE_CLOUD_AGENT_ENGINE_ENABLE_TELEMETRY": "true",
+                "ADK_CAPTURE_MESSAGE_CONTENT_IN_SPANS": "false",
+            },
+            id="null_config_env_vars",
+        ),
+        pytest.param(
+            'FROM_DOTENV="1"\n',
+            {"FROM_CONFIG": "replaced-by-dotenv"},
+            {
+                "FROM_DOTENV": "1",
+                "GOOGLE_CLOUD_AGENT_ENGINE_ENABLE_TELEMETRY": "true",
+                "ADK_CAPTURE_MESSAGE_CONTENT_IN_SPANS": "false",
+            },
+            id="dotenv_takes_precedence_over_config",
+        ),
+    ],
+)
+def test_to_agent_engine_otel_to_cloud_adds_to_deployed_env_vars(
+    monkeypatch: pytest.MonkeyPatch,
+    agent_dir: Callable[[bool, bool], Path],
+    dotenv: str | None,
+    config_env_vars: dict[str, str] | None,
+    expected_env_vars: dict[str, str],
+) -> None:
+  """`--otel_to_cloud` adds its variables to the env_vars it deploys."""
+  monkeypatch.setattr(shutil, "rmtree", _Recorder())
+  captured: list[dict[str, Any]] = []
+  recording_agentplatform = _make_recording_agentplatform(captured)
+  monkeypatch.setitem(sys.modules, "agentplatform", recording_agentplatform)
+  monkeypatch.setattr(
+      "src.google.adk.dependencies._agentplatform.agentplatform",
+      recording_agentplatform,
+  )
+  src_dir = agent_dir(False, False)
+  if dotenv is not None:
+    (src_dir / ".env").write_text(dotenv)
+  config_file = src_dir.parent / "config.json"
+  config_file.write_text(json.dumps({"env_vars": config_env_vars}))
+
+  cli_deploy.to_agent_engine(
+      agent_folder=str(src_dir),
+      temp_folder="tmp",
+      project="my-gcp-project",
+      region="us-central1",
+      adk_version="1.2.0",
+      agent_engine_config_file=str(config_file),
+      otel_to_cloud=True,
+  )
+
+  assert captured[0]["env_vars"] == expected_env_vars
 
 
 # _robust_rmtree / _on_rm_error tests
@@ -2547,7 +2660,7 @@ def test_validate_worker_pool_rejects_malformed_names(bad_pool: str) -> None:
 
 def test_apply_worker_pool_nests_cli_value_into_build_config() -> None:
   """CLI worker_pool is nested under build_config for the Vertex SDK."""
-  agent_config: Dict[str, Any] = {}
+  agent_config: dict[str, Any] = {}
   cli_deploy._apply_worker_pool_to_agent_config(
       agent_config, _VALID_WORKER_POOL
   )
@@ -2557,7 +2670,7 @@ def test_apply_worker_pool_nests_cli_value_into_build_config() -> None:
 
 def test_apply_worker_pool_pops_top_level_config_key() -> None:
   """Top-level worker_pool in .agent_engine_config.json is nested and removed."""
-  agent_config: Dict[str, Any] = {"worker_pool": _VALID_WORKER_POOL}
+  agent_config: dict[str, Any] = {"worker_pool": _VALID_WORKER_POOL}
   cli_deploy._apply_worker_pool_to_agent_config(agent_config, None)
   assert agent_config["build_config"]["worker_pool"] == _VALID_WORKER_POOL
   assert "worker_pool" not in agent_config
@@ -2566,7 +2679,7 @@ def test_apply_worker_pool_pops_top_level_config_key() -> None:
 def test_apply_worker_pool_cli_overrides_config_file() -> None:
   """Explicit CLI worker_pool overrides values from the config file."""
   override = "projects/other/locations/europe-west1/workerPools/compliance-pool"
-  agent_config: Dict[str, Any] = {
+  agent_config: dict[str, Any] = {
       "build_config": {"worker_pool": _VALID_WORKER_POOL},
   }
   cli_deploy._apply_worker_pool_to_agent_config(agent_config, override)
@@ -2575,7 +2688,7 @@ def test_apply_worker_pool_cli_overrides_config_file() -> None:
 
 def test_apply_worker_pool_preserves_other_build_config_fields() -> None:
   """Existing build_config.service_account is kept when adding worker_pool."""
-  agent_config: Dict[str, Any] = {
+  agent_config: dict[str, Any] = {
       "build_config": {
           "service_account": "builder@example.iam.gserviceaccount.com",
       },
@@ -2595,7 +2708,7 @@ def test_to_agent_engine_forwards_worker_pool_in_update_config(
 ) -> None:
   """to_agent_engine puts worker_pool under build_config on runtimes.update."""
   monkeypatch.setattr(shutil, "rmtree", _Recorder())
-  captured: List[Dict[str, Any]] = []
+  captured: list[dict[str, Any]] = []
   recording_agentplatform = _make_recording_agentplatform(captured)
   monkeypatch.setitem(sys.modules, "agentplatform", recording_agentplatform)
   monkeypatch.setattr(
@@ -2623,7 +2736,7 @@ def test_to_agent_engine_reads_worker_pool_from_config_file(
 ) -> None:
   """worker_pool from .agent_engine_config.json is forwarded on deploy."""
   monkeypatch.setattr(shutil, "rmtree", _Recorder())
-  captured: List[Dict[str, Any]] = []
+  captured: list[dict[str, Any]] = []
   recording_agentplatform = _make_recording_agentplatform(captured)
   monkeypatch.setitem(sys.modules, "agentplatform", recording_agentplatform)
   monkeypatch.setattr(
@@ -2653,7 +2766,7 @@ def test_to_agent_engine_rejects_invalid_worker_pool(
 ) -> None:
   """An invalid --worker_pool value fails before calling Agent Engine APIs."""
   monkeypatch.setattr(shutil, "rmtree", _Recorder())
-  captured: List[Dict[str, Any]] = []
+  captured: list[dict[str, Any]] = []
   recording_agentplatform = _make_recording_agentplatform(captured)
   monkeypatch.setitem(sys.modules, "agentplatform", recording_agentplatform)
   monkeypatch.setattr(
@@ -2764,7 +2877,7 @@ def test_to_agent_engine_sets_gcp_project_and_enterprise_env(
     agent_dir: Callable[[bool, bool], Path],
 ) -> None:
   """Tests that to_agent_engine configures GCP project and enterprise env vars."""
-  update_config: Dict[str, Any] = {}
+  update_config: dict[str, Any] = {}
   fake_agentplatform = types.ModuleType("agentplatform")
 
   class _FakeRuntimes:
@@ -2776,7 +2889,7 @@ def test_to_agent_engine_sets_gcp_project_and_enterprise_env(
           )
       )
 
-    def update(self, *, name: str, config: Dict[str, Any]) -> None:
+    def update(self, *, name: str, config: dict[str, Any]) -> None:
       del name
       nonlocal update_config
       update_config = config
@@ -2895,7 +3008,7 @@ def test_to_agent_engine_rejects_multiline_env_file_value(
   monkeypatch.setattr(
       subprocess, "run", lambda *a, **k: types.SimpleNamespace(stdout="\n")
   )
-  created: List[Any] = []
+  created: list[Any] = []
   recording_agentplatform = _make_recording_agentplatform([], created)
   monkeypatch.setitem(sys.modules, "agentplatform", recording_agentplatform)
   monkeypatch.setattr(
@@ -2994,7 +3107,7 @@ def test_validate_service_account_rejects_malformed_emails(
 
 def test_apply_service_account_sets_top_level_config_field() -> None:
   """CLI service_account is set as a top-level Agent Engine config field."""
-  agent_config: Dict[str, Any] = {}
+  agent_config: dict[str, Any] = {}
   cli_deploy._apply_service_account_to_agent_config(
       agent_config, _VALID_SERVICE_ACCOUNT
   )
@@ -3004,7 +3117,7 @@ def test_apply_service_account_sets_top_level_config_field() -> None:
 def test_apply_service_account_cli_overrides_config_file() -> None:
   """Explicit CLI service_account overrides the config-file value."""
   override = "other@my-gcp-project.iam.gserviceaccount.com"
-  agent_config: Dict[str, Any] = {
+  agent_config: dict[str, Any] = {
       "service_account": _VALID_SERVICE_ACCOUNT,
   }
   cli_deploy._apply_service_account_to_agent_config(agent_config, override)
@@ -3013,7 +3126,7 @@ def test_apply_service_account_cli_overrides_config_file() -> None:
 
 def test_apply_service_account_validates_config_file_value() -> None:
   """service_account from .agent_engine_config.json is validated in place."""
-  agent_config: Dict[str, Any] = {
+  agent_config: dict[str, Any] = {
       "service_account": _VALID_SERVICE_ACCOUNT,
   }
   cli_deploy._apply_service_account_to_agent_config(agent_config, None)
@@ -3026,7 +3139,7 @@ def test_to_agent_engine_forwards_service_account_in_update_config(
 ) -> None:
   """to_agent_engine puts service_account on runtimes.update config."""
   monkeypatch.setattr(shutil, "rmtree", _Recorder())
-  captured: List[Dict[str, Any]] = []
+  captured: list[dict[str, Any]] = []
   recording_agentplatform = _make_recording_agentplatform(captured)
   monkeypatch.setitem(sys.modules, "agentplatform", recording_agentplatform)
   monkeypatch.setattr(
@@ -3054,7 +3167,7 @@ def test_to_agent_engine_reads_service_account_from_config_file(
 ) -> None:
   """service_account from .agent_engine_config.json is forwarded on deploy."""
   monkeypatch.setattr(shutil, "rmtree", _Recorder())
-  captured: List[Dict[str, Any]] = []
+  captured: list[dict[str, Any]] = []
   recording_agentplatform = _make_recording_agentplatform(captured)
   monkeypatch.setitem(sys.modules, "agentplatform", recording_agentplatform)
   monkeypatch.setattr(
@@ -3083,7 +3196,7 @@ def test_to_agent_engine_reads_service_account_from_env_file(
 ) -> None:
   """GOOGLE_CLOUD_SERVICE_ACCOUNT in .env becomes runtime service_account."""
   monkeypatch.setattr(shutil, "rmtree", _Recorder())
-  captured: List[Dict[str, Any]] = []
+  captured: list[dict[str, Any]] = []
   recording_agentplatform = _make_recording_agentplatform(captured)
   monkeypatch.setitem(sys.modules, "agentplatform", recording_agentplatform)
   monkeypatch.setattr(
@@ -3116,7 +3229,7 @@ def test_to_agent_engine_rejects_invalid_service_account(
 ) -> None:
   """An invalid --service_account value fails before Agent Engine APIs."""
   monkeypatch.setattr(shutil, "rmtree", _Recorder())
-  captured: List[Dict[str, Any]] = []
+  captured: list[dict[str, Any]] = []
   recording_agentplatform = _make_recording_agentplatform(captured)
   monkeypatch.setitem(sys.modules, "agentplatform", recording_agentplatform)
   monkeypatch.setattr(
@@ -3236,7 +3349,7 @@ def test_to_agent_engine_renders_python_version_and_pops_config_key(
 ) -> None:
   """to_agent_engine supports python_version from .agent_engine_config.json."""
   monkeypatch.setattr(shutil, "rmtree", _Recorder())
-  captured: List[Dict[str, Any]] = []
+  captured: list[dict[str, Any]] = []
   recording_agentplatform = _make_recording_agentplatform(captured)
   monkeypatch.setitem(sys.modules, "agentplatform", recording_agentplatform)
   monkeypatch.setattr(
@@ -3274,7 +3387,7 @@ def test_to_agent_engine_cli_python_version_overrides_config_file(
   different one, so the override cannot depend on a default sentinel.
   """
   monkeypatch.setattr(shutil, "rmtree", _Recorder())
-  captured: List[Dict[str, Any]] = []
+  captured: list[dict[str, Any]] = []
   recording_agentplatform = _make_recording_agentplatform(captured)
   monkeypatch.setitem(sys.modules, "agentplatform", recording_agentplatform)
   monkeypatch.setattr(
@@ -3306,7 +3419,7 @@ def test_to_agent_engine_defaults_python_version_without_flag_or_config(
 ) -> None:
   """With neither the flag nor a config key, the image is built on 3.11."""
   monkeypatch.setattr(shutil, "rmtree", _Recorder())
-  captured: List[Dict[str, Any]] = []
+  captured: list[dict[str, Any]] = []
   recording_agentplatform = _make_recording_agentplatform(captured)
   monkeypatch.setitem(sys.modules, "agentplatform", recording_agentplatform)
   monkeypatch.setattr(
@@ -3355,7 +3468,7 @@ def test_to_agent_engine_reports_python_version_override(
 ) -> None:
   """Overriding the config file's python_version prints a notice naming the winner."""
   monkeypatch.setattr(shutil, "rmtree", _Recorder())
-  captured: List[Dict[str, Any]] = []
+  captured: list[dict[str, Any]] = []
   recording_agentplatform = _make_recording_agentplatform(captured)
   monkeypatch.setitem(sys.modules, "agentplatform", recording_agentplatform)
   monkeypatch.setattr(
@@ -3915,69 +4028,6 @@ _VALID_APP_EXPORT = (
     "app = App(name='test_app', root_agent=BaseAgent(name='test_agent'))\n"
 )
 
-_STARTUP_HARNESS_BOOTSTRAP = """\
-import json
-import os
-from pathlib import Path
-import sys
-from unittest import mock
-import google.auth
-import uvicorn
-
-
-def install_stubs() -> None:
-  probe_path = Path(os.environ["_ADK_TEST_PROBE_PATH"])
-  requests_spec = json.loads(os.environ.get("_ADK_TEST_REQUESTS", "[]"))
-  google.auth.default = lambda *a, **k: (
-      mock.MagicMock(),
-      os.environ.get("GOOGLE_CLOUD_PROJECT", "my-gcp-project"),
-  )
-
-  def _fake_server_run(self: uvicorn.Server) -> None:
-    responses = []
-    if requests_spec:
-      from fastapi.testclient import TestClient
-
-      with TestClient(self.config.app) as client:
-        for req in requests_spec:
-          resp = client.request(
-              req["method"], req["path"], json=req.get("json")
-          )
-          responses.append(
-              {"status_code": resp.status_code, "body": resp.json()}
-          )
-    probe_path.write_text(
-        json.dumps({
-            "server_started": True,
-            "sys_argv": list(sys.argv),
-            "env": dict(os.environ),
-            "responses": responses,
-        })
-    )
-
-  uvicorn.Server.run = _fake_server_run
-"""
-
-_STARTUP_HARNESS_RUNNER = """\
-import sys
-import _startup_bootstrap
-
-_startup_bootstrap.install_stubs()
-code = sys.argv[1]
-sys.argv = ["-c", *sys.argv[2:]]
-exec(compile(code, "<cmd>", "exec"), {"__name__": "__main__"})
-"""
-
-_STARTUP_HARNESS_ADK = """\
-#!{python_executable}
-import sys
-import _startup_bootstrap
-from google.adk.cli.cli_tools_click import main
-
-_startup_bootstrap.install_stubs()
-sys.exit(main())
-"""
-
 
 def _expected_preload_code(app_name: str) -> str:
   return (
@@ -4340,11 +4390,11 @@ def test_to_agent_engine_dockerfile_includes_agent_import_check_when_enabled(
   monkeypatch.setattr(shutil, "rmtree", _Recorder())
   captured: List[Dict[str, Any]] = []
   recording_agentplatform = _make_recording_agentplatform(captured)
+  monkeypatch.setitem(sys.modules, "agentplatform", recording_agentplatform)
   monkeypatch.setattr(
       "src.google.adk.dependencies._agentplatform.agentplatform",
       recording_agentplatform,
   )
-  monkeypatch.setitem(sys.modules, "agentplatform", recording_agentplatform)
   src_dir = agent_dir(False, False)
   tmp_dir = src_dir.parent / "tmp"
 
@@ -4403,11 +4453,11 @@ def test_to_agent_engine_dockerfile_omits_agent_import_check_when_skipped(
   monkeypatch.setattr(shutil, "rmtree", _Recorder())
   captured: List[Dict[str, Any]] = []
   recording_agentplatform = _make_recording_agentplatform(captured)
+  monkeypatch.setitem(sys.modules, "agentplatform", recording_agentplatform)
   monkeypatch.setattr(
       "src.google.adk.dependencies._agentplatform.agentplatform",
       recording_agentplatform,
   )
-  monkeypatch.setitem(sys.modules, "agentplatform", recording_agentplatform)
   src_dir = agent_dir(False, False)
   tmp_dir = src_dir.parent / "tmp"
 
@@ -4460,11 +4510,11 @@ def test_to_agent_engine_gates_agent_import_check_by_adk_version(
   monkeypatch.setattr(shutil, "rmtree", _Recorder())
   captured: List[Dict[str, Any]] = []
   recording_agentplatform = _make_recording_agentplatform(captured)
+  monkeypatch.setitem(sys.modules, "agentplatform", recording_agentplatform)
   monkeypatch.setattr(
       "src.google.adk.dependencies._agentplatform.agentplatform",
       recording_agentplatform,
   )
-  monkeypatch.setitem(sys.modules, "agentplatform", recording_agentplatform)
   src_dir = agent_dir(False, False)
   tmp_dir = src_dir.parent / "tmp"
 
@@ -4516,21 +4566,53 @@ def test_to_agent_engine_gates_agent_import_check_by_adk_version(
     ]
 
 
+def _evict_staged_agent_modules(
+    app_name: str,
+    staged_agents_dir: Path,
+    prior_modules: set[str] | None = None,
+) -> None:
+  prefix = f"{app_name}."
+  if prior_modules is None:
+    for mod_name in list(sys.modules):
+      if mod_name == app_name or mod_name.startswith(prefix):
+        sys.modules.pop(mod_name, None)
+    importlib.invalidate_caches()
+    return
+  resolved_agents_dir = staged_agents_dir.resolve()
+  for mod_name in list(sys.modules):
+    if mod_name == app_name or mod_name.startswith(prefix):
+      sys.modules.pop(mod_name, None)
+      continue
+    if mod_name in prior_modules:
+      continue
+    mod = sys.modules.get(mod_name)
+    mod_file = getattr(mod, "__file__", None)
+    if not mod_file:
+      continue
+    try:
+      if Path(mod_file).resolve().is_relative_to(resolved_agents_dir):
+        sys.modules.pop(mod_name, None)
+    except OSError:
+      pass
+  importlib.invalidate_caches()
+
+
 def _run_rendered_startup_cmd(
     dockerfile_content: str,
     app_name: str,
     staged_agents_dir: Path,
     *,
-    env: Optional[Dict[str, str]] = None,
-    requests: Optional[List[Dict[str, Any]]] = None,
-) -> Tuple[
-    List[str],
+    env: dict[str, str] | None = None,
+    requests: list[dict[str, Any]] | None = None,
+) -> tuple[
+    list[str],
     subprocess.CompletedProcess[str],
-    Optional[Dict[str, Any]],
+    dict[str, Any] | None,
 ]:
-  """Parses the Dockerfile CMD and runs it end-to-end against stubbed uvicorn."""
-  import os
-  import uuid
+  """Parses the Dockerfile CMD and runs it in-process against stubbed uvicorn."""
+  from google.adk.cli import fast_api
+  import google.auth
+  import uvicorn
 
   run_lines_with_loader = [
       line
@@ -4554,7 +4636,7 @@ def _run_rendered_startup_cmd(
   )
   assert cmd_lines[0] == expected_cmd
 
-  rewritten_argv: List[str] = []
+  rewritten_argv: list[str] = []
   for arg in argv:
     updated = arg.replace("/app/agents", staged_agents_dir.as_posix())
     if updated.startswith("--session_service_uri=agentengine://"):
@@ -4563,48 +4645,108 @@ def _run_rendered_startup_cmd(
       updated = "--memory_service_uri=memory://"
     rewritten_argv.append(updated)
 
-  harness_dir = (
-      staged_agents_dir.parent / f"_cmd_harness_{uuid.uuid4().hex[:8]}"
-  )
-  harness_dir.mkdir(parents=True, exist_ok=True)
-  probe_path = harness_dir / "probe.json"
-  (harness_dir / "_startup_bootstrap.py").write_text(_STARTUP_HARNESS_BOOTSTRAP)
-  (harness_dir / "run_cmd.py").write_text(_STARTUP_HARNESS_RUNNER)
-  adk_shim = harness_dir / "adk"
-  adk_shim.write_text(
-      _STARTUP_HARNESS_ADK.format(python_executable=sys.executable)
-  )
-  adk_shim.chmod(0o755)
-
   proc_env = dict(env) if env is not None else dict(os.environ)
   for line in dockerfile_content.splitlines():
     if line.startswith("ENV GOOGLE_"):
       key, _, raw_val = line[len("ENV ") :].partition("=")
       proc_env.setdefault(key.strip(), raw_val.strip().strip('"'))
 
-  existing_pythonpath = proc_env.get("PYTHONPATH", "")
-  pythonpath_parts = [str(harness_dir)]
-  if existing_pythonpath:
-    pythonpath_parts.append(existing_pythonpath)
-  proc_env["PYTHONPATH"] = os.pathsep.join(pythonpath_parts)
-  existing_path = proc_env.get("PATH", "")
-  proc_env["PATH"] = (
-      f"{harness_dir}{os.pathsep}{existing_path}"
-      if existing_path
-      else str(harness_dir)
-  )
-  proc_env["_ADK_TEST_PROBE_PATH"] = str(probe_path)
-  proc_env["_ADK_TEST_REQUESTS"] = json.dumps(requests or [])
+  probe: dict[str, Any] | None = None
 
-  proc = subprocess.run(
-      [sys.executable, str(harness_dir / "run_cmd.py"), *rewritten_argv[2:]],
-      capture_output=True,
-      text=True,
-      check=False,
-      env=proc_env,
-      cwd=str(staged_agents_dir.parent),
+  def _fake_server_run(self: uvicorn.Server) -> None:
+    nonlocal probe
+    responses = []
+    if requests:
+      from fastapi.testclient import TestClient
+
+      with TestClient(self.config.app) as client:
+        for req in requests:
+          resp = client.request(
+              req["method"], req["path"], json=req.get("json")
+          )
+          responses.append(
+              {"status_code": resp.status_code, "body": resp.json()}
+          )
+    probe = {
+        "server_started": True,
+        "sys_argv": list(sys.argv),
+        "env": dict(os.environ),
+        "responses": responses,
+    }
+
+  saved_argv = list(sys.argv)
+  saved_env = dict(os.environ)
+  saved_cwd = os.getcwd()
+  saved_sys_path = list(sys.path)
+  orig_get_fast_api_app = fast_api.get_fast_api_app
+  orig_auth_default = google.auth.default
+  orig_configure_logging = uvicorn.Config.configure_logging
+  orig_server_run = uvicorn.Server.run
+  root_logger = logging.getLogger()
+  saved_root_level = root_logger.level
+  saved_root_handlers = list(root_logger.handlers)
+  adk_logger = logging.getLogger("google_adk")
+  saved_adk_level = adk_logger.level
+
+  stdout_buf = io.StringIO()
+  stderr_buf = io.StringIO()
+  returncode = 0
+
+  _evict_staged_agent_modules(app_name, staged_agents_dir)
+  prior_modules = set(sys.modules)
+  try:
+    os.environ.clear()
+    os.environ.update(proc_env)
+    os.chdir(staged_agents_dir.parent)
+    sys.argv = ["-c", *rewritten_argv[3:]]
+    google.auth.default = lambda *a, **k: (
+        object(),
+        os.environ.get("GOOGLE_CLOUD_PROJECT", "my-gcp-project"),
+    )
+    # Prevent uvicorn's dictConfig from closing pytest-captured streams.
+    uvicorn.Config.configure_logging = lambda self: None
+    uvicorn.Server.run = _fake_server_run
+    with (
+        contextlib.redirect_stdout(stdout_buf),
+        contextlib.redirect_stderr(stderr_buf),
+    ):
+      try:
+        exec(
+            compile(rewritten_argv[2], "<cmd>", "exec"),
+            {"__name__": "__main__"},
+        )
+      except SystemExit as exc:
+        if exc.code is None:
+          returncode = 0
+        elif isinstance(exc.code, int):
+          returncode = exc.code
+        else:
+          stderr_buf.write(f"{exc.code}\n")
+          returncode = 1
+      except Exception:
+        traceback.print_exc(file=stderr_buf)
+        returncode = 1
+  finally:
+    fast_api.get_fast_api_app = orig_get_fast_api_app
+    google.auth.default = orig_auth_default
+    uvicorn.Config.configure_logging = orig_configure_logging
+    uvicorn.Server.run = orig_server_run
+    sys.argv = saved_argv
+    sys.path[:] = saved_sys_path
+    os.chdir(saved_cwd)
+    os.environ.clear()
+    os.environ.update(saved_env)
+    root_logger.setLevel(saved_root_level)
+    root_logger.handlers = saved_root_handlers
+    adk_logger.setLevel(saved_adk_level)
+    _evict_staged_agent_modules(app_name, staged_agents_dir, prior_modules)
+
+  proc = subprocess.CompletedProcess(
+      args=rewritten_argv,
+      returncode=returncode,
+      stdout=stdout_buf.getvalue(),
+      stderr=stderr_buf.getvalue(),
   )
-  probe = json.loads(probe_path.read_text()) if probe_path.is_file() else None
   return argv, proc, probe
 
 
@@ -4614,32 +4756,33 @@ def _deploy_and_run_agent_import_check(
     tmp_dir: Path,
     *,
     adk_version: str = "2.14.0",
-    env: Optional[Dict[str, str]] = None,
-    requests: Optional[List[Dict[str, Any]]] = None,
-) -> Tuple[
+    env: dict[str, str] | None = None,
+    requests: list[dict[str, Any]] | None = None,
+) -> tuple[
     str,
-    List[str],
+    list[str],
     subprocess.CompletedProcess[str],
-    Optional[Dict[str, Any]],
+    dict[str, Any] | None,
 ]:
   """Deploys to fake Agent Engine and runs the rendered Dockerfile startup CMD."""
-  monkeypatch.setattr(shutil, "rmtree", _Recorder())
-  captured: List[Dict[str, Any]] = []
-  recording_agentplatform = _make_recording_agentplatform(captured)
-  monkeypatch.setattr(
-      "src.google.adk.dependencies._agentplatform.agentplatform",
-      recording_agentplatform,
-  )
-  monkeypatch.setitem(sys.modules, "agentplatform", recording_agentplatform)
+  with monkeypatch.context() as mp:
+    mp.setattr(shutil, "rmtree", _Recorder())
+    captured: list[dict[str, Any]] = []
+    recording_agentplatform = _make_recording_agentplatform(captured)
+    mp.setitem(sys.modules, "agentplatform", recording_agentplatform)
+    mp.setattr(
+        "src.google.adk.dependencies._agentplatform.agentplatform",
+        recording_agentplatform,
+    )
 
-  cli_deploy.to_agent_engine(
-      agent_folder=str(agent_src_dir),
-      temp_folder=tmp_dir.name,
-      project="my-gcp-project",
-      region="us-central1",
-      adk_version=adk_version,
-      skip_agent_import_validation=False,
-  )
+    cli_deploy.to_agent_engine(
+        agent_folder=str(agent_src_dir),
+        temp_folder=tmp_dir.name,
+        project="my-gcp-project",
+        region="us-central1",
+        adk_version=adk_version,
+        skip_agent_import_validation=False,
+    )
 
   dockerfile_content = (tmp_dir / "Dockerfile").read_text()
   argv, proc, probe = _run_rendered_startup_cmd(
@@ -4979,17 +5122,6 @@ def test_to_agent_engine_startup_import_check_supports_runtime_env_vars_without_
     tmp_path: Path,
 ) -> None:
   """Agents reading runtime env_vars at import time preload once and serve requests without leaking secrets to Dockerfile."""
-  import os
-
-  monkeypatch.setattr(shutil, "rmtree", _Recorder())
-  captured: List[Dict[str, Any]] = []
-  recording_agentplatform = _make_recording_agentplatform(captured)
-  monkeypatch.setattr(
-      "src.google.adk.dependencies._agentplatform.agentplatform",
-      recording_agentplatform,
-  )
-  monkeypatch.setitem(sys.modules, "agentplatform", recording_agentplatform)
-
   counter_file = tmp_path / "env_load_count.txt"
   pkg_dir = tmp_path / "env_dependent_agent"
   pkg_dir.mkdir()
@@ -5007,14 +5139,23 @@ def test_to_agent_engine_startup_import_check_supports_runtime_env_vars_without_
   (pkg_dir / ".gitignore").write_text(".env\n")
   tmp_dir = tmp_path / "tmp"
 
-  cli_deploy.to_agent_engine(
-      agent_folder=str(pkg_dir),
-      temp_folder="tmp",
-      project="my-gcp-project",
-      region="us-central1",
-      adk_version="2.14.0",
-      skip_agent_import_validation=False,
-  )
+  captured: list[dict[str, Any]] = []
+  with monkeypatch.context() as mp:
+    mp.setattr(shutil, "rmtree", _Recorder())
+    recording_agentplatform = _make_recording_agentplatform(captured)
+    mp.setitem(sys.modules, "agentplatform", recording_agentplatform)
+    mp.setattr(
+        "src.google.adk.dependencies._agentplatform.agentplatform",
+        recording_agentplatform,
+    )
+    cli_deploy.to_agent_engine(
+        agent_folder=str(pkg_dir),
+        temp_folder="tmp",
+        project="my-gcp-project",
+        region="us-central1",
+        adk_version="2.14.0",
+        skip_agent_import_validation=False,
+    )
 
   assert not (tmp_dir / "agents" / "env_dependent_agent" / ".env").exists()
   dockerfile_content = (tmp_dir / "Dockerfile").read_text()

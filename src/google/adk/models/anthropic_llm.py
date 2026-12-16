@@ -19,6 +19,7 @@ from __future__ import annotations
 import asyncio
 import base64
 from collections.abc import Collection
+from collections.abc import Mapping
 import contextlib
 import copy
 import dataclasses
@@ -37,6 +38,7 @@ from typing import TYPE_CHECKING
 from typing import TypeAlias
 import warnings
 
+import anthropic
 from anthropic import AsyncAnthropic
 from anthropic import AsyncAnthropicVertex
 from anthropic import NOT_GIVEN
@@ -51,7 +53,10 @@ from pydantic import PrivateAttr
 from typing_extensions import override
 
 from . import _prompt_cache
+from ..features import FeatureName
+from ..features import is_feature_enabled
 from ..utils import _json_utils
+from ..utils import _schema_utils
 from ..utils import streaming_utils
 from ..utils._dependency import missing_extra
 from ..utils._google_client_headers import get_tracking_headers
@@ -1107,6 +1112,8 @@ def message_to_generate_content_response(
 
 def function_declaration_to_tool_param(
     function_declaration: types.FunctionDeclaration,
+    *,
+    fenced: bool = False,
 ) -> anthropic_types.ToolParam:
   """Converts a function declaration to an Anthropic tool param."""
   assert function_declaration.name
@@ -1133,9 +1140,14 @@ def function_declaration_to_tool_param(
       input_schema["required"] = required_params
     lowercase_schema_types(input_schema)
 
+  description = function_declaration.description or ""
+  if is_feature_enabled(FeatureName.TOOL_OUTPUT_SCHEMA_IN_DESCRIPTION):
+    description = _schema_utils.append_response_schema_to_description(
+        description, function_declaration, fenced=fenced
+    )
   return anthropic_types.ToolParam(
       name=function_declaration.name,
-      description=function_declaration.description or "",
+      description=description,
       input_schema=input_schema,
   )
 
@@ -1381,6 +1393,51 @@ def _ensure_messages_end_with_user(
   })
 
 
+_SAMPLING_REMOVED_API_VERSION = "2026-10-21"
+_API_VERSION_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+
+
+def _anthropic_sdk_major_version() -> int | None:
+  version = getattr(anthropic, "__version__", "")
+  if not isinstance(version, str):
+    return None
+  major, _, _ = version.partition(".")
+  return int(major) if major.isdigit() else None
+
+
+def _extract_anthropic_version_header(
+    client: AsyncAnthropic,
+) -> str | None:
+  """Returns the client's effective anthropic-version header, if set."""
+  # _custom_headers holds caller overrides ahead of the SDK's lowercase default.
+  for attr in ("_custom_headers", "default_headers"):
+    headers = getattr(client, attr, None)
+    if not isinstance(headers, Mapping):
+      continue
+    found = False
+    api_version: str | None = None
+    for key, value in headers.items():
+      if isinstance(key, str) and key.lower() == "anthropic-version":
+        found = True
+        api_version = value.strip() if isinstance(value, str) else None
+    if found:
+      return api_version
+  return None
+
+
+def _client_rejects_sampling(
+    client: AsyncAnthropic | AsyncAnthropicVertex | None,
+) -> bool:
+  """Returns whether the client targets API version 2026-10-21 or later."""
+  # Vertex sends anthropic_version in the body, not as an HTTP header.
+  if client is not None and not isinstance(client, AsyncAnthropicVertex):
+    api_version = _extract_anthropic_version_header(client)
+    if api_version is not None and _API_VERSION_DATE_RE.match(api_version):
+      return api_version >= _SAMPLING_REMOVED_API_VERSION
+  major = _anthropic_sdk_major_version()
+  return major is not None and major >= 2
+
+
 class AnthropicLlm(BaseLlm):
   """Integration with Claude models via the Anthropic API.
 
@@ -1427,6 +1484,14 @@ class AnthropicLlm(BaseLlm):
         return match.group(1)
     return model
 
+  def _resolved_anthropic_client(
+      self,
+  ) -> AsyncAnthropic | AsyncAnthropicVertex | None:
+    cached_client = self.__dict__.get("_anthropic_client")
+    if cached_client is not None:
+      return cast(AsyncAnthropic | AsyncAnthropicVertex, cached_client)
+    return self.client
+
   def _build_anthropic_kwargs(
       self,
       llm_request: LlmRequest,
@@ -1440,6 +1505,7 @@ class AnthropicLlm(BaseLlm):
           | NotGiven
       ),
       *,
+      client: AsyncAnthropic | AsyncAnthropicVertex | None = None,
       transient_message_indices: Collection[int] = (),
   ) -> dict[str, Any]:
     system: str | NotGiven = NOT_GIVEN
@@ -1481,27 +1547,40 @@ class AnthropicLlm(BaseLlm):
     exclude_sampling = _thinking_is_enabled(thinking) or (effort is not None)
 
     if llm_request.config:
-      # Models released after Claude Opus 4.6 do not support setting
-      # temperature, top_k, or top_p when thinking is enabled or effort is set.
-      if not exclude_sampling:
-        if llm_request.config.temperature is not None:
-          kwargs["temperature"] = llm_request.config.temperature
-        if llm_request.config.top_p is not None:
-          kwargs["top_p"] = llm_request.config.top_p
-        if llm_request.config.top_k is not None:
-          kwargs["top_k"] = int(llm_request.config.top_k)
-      else:
-        if (
-            llm_request.config.temperature is not None
-            or llm_request.config.top_p is not None
-            or llm_request.config.top_k is not None
-        ):
+      has_sampling = (
+          llm_request.config.temperature is not None
+          or llm_request.config.top_p is not None
+          or llm_request.config.top_k is not None
+      )
+      if has_sampling:
+        if client is None:
+          client = self._resolved_anthropic_client()
+        # Models after Claude Opus 4.6 reject sampling params with thinking or
+        # effort enabled.
+        if exclude_sampling:
           warnings.warn(
               "Sampling parameters (temperature, top_p, top_k) are ignored "
               "because thinking/effort is enabled.",
               category=UserWarning,
               stacklevel=3,
           )
+        elif _client_rejects_sampling(client):
+          warnings.warn(
+              "Sampling parameters (temperature, top_p, top_k) are ignored "
+              "because Claude API version 2026-10-21 removed them.",
+              category=UserWarning,
+              stacklevel=3,
+          )
+        else:
+          # SDK 1.0 dropped these from create(); pre-2026-10-21 APIs take them.
+          sampling: dict[str, float | int] = {}
+          if llm_request.config.temperature is not None:
+            sampling["temperature"] = llm_request.config.temperature
+          if llm_request.config.top_p is not None:
+            sampling["top_p"] = llm_request.config.top_p
+          if llm_request.config.top_k is not None:
+            sampling["top_k"] = int(llm_request.config.top_k)
+          kwargs["extra_body"] = sampling
 
       if llm_request.config.stop_sequences:
         kwargs["stop_sequences"] = llm_request.config.stop_sequences
@@ -1552,8 +1631,11 @@ class AnthropicLlm(BaseLlm):
               configured_tool.function_declarations or []
           )
     if function_declarations:
+      fenced_names = _schema_utils.fenced_tool_names(llm_request)
       tools = [
-          function_declaration_to_tool_param(tool)
+          function_declaration_to_tool_param(
+              tool, fenced=tool.name in fenced_names
+          )
           for tool in function_declarations
       ]
     thinking = _build_anthropic_thinking_param(llm_request.config)
@@ -1591,13 +1673,16 @@ class AnthropicLlm(BaseLlm):
           else {}
       )
       if not stream:
+        extra_kwargs: dict[str, Any] = dict(transient_kwargs)
+        if client is not self._resolved_anthropic_client():
+          extra_kwargs["client"] = client
         kwargs = self._build_anthropic_kwargs(
             llm_request,
             messages,
             tools,
             tool_choice,
             thinking,
-            **transient_kwargs,
+            **extra_kwargs,
         )
         message = await client.messages.create(**kwargs)
         response = message_to_generate_content_response(message)
@@ -1651,20 +1736,22 @@ class AnthropicLlm(BaseLlm):
       Partial LlmResponse objects as content arrives, followed by
       a final aggregated LlmResponse with all content.
     """
-    transient_kwargs = (
+    client = await self._get_anthropic_client()
+    extra_kwargs: dict[str, Any] = (
         {"transient_message_indices": transient_message_indices}
         if transient_message_indices
         else {}
     )
+    if client is not self._resolved_anthropic_client():
+      extra_kwargs["client"] = client
     kwargs = self._build_anthropic_kwargs(
         llm_request,
         messages,
         tools,
         tool_choice,
         thinking,
-        **transient_kwargs,
+        **extra_kwargs,
     )
-    client = await self._get_anthropic_client()
     raw_stream = await client.messages.create(
         stream=True,
         **kwargs,
