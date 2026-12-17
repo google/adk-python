@@ -169,8 +169,11 @@ def _try_extract_docx_text(data: bytes) -> str | None:
       t_tag = f'{prefix}:t'
 
       paragraphs = []
-      for p in re.split(rf'<{p_tag}(?:[^>]*)>', xml_content):
-        texts = re.findall(rf'<{t_tag}(?:[^>]*)>([^<]*)</{t_tag}>', p)
+      # Match only the paragraph tag itself, not other tags that share its
+      # prefix (e.g. <w:proofErr>, <w:pPr>, <w:permStart>). Exclude '<' so
+      # unclosed tags cannot cause O(n^2) scanning on untrusted input.
+      for p in re.split(rf'<{p_tag}(?:\s[^<>]*|/)?>', xml_content):
+        texts = re.findall(rf'<{t_tag}(?:\s[^<>]*)?>([^<]*)</{t_tag}>', p)
         if texts:
           paragraphs.append(
               _XML_REFERENCE_PATTERN.sub(_decode_xml_reference, ''.join(texts))

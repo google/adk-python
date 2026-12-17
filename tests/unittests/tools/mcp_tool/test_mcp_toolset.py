@@ -54,6 +54,7 @@ from google.adk.tools.mcp_tool.mcp_session_manager import StreamableHTTPConnecti
 from google.adk.tools.mcp_tool.mcp_tool import McpTool
 from google.adk.tools.mcp_tool.mcp_toolset import McpToolset
 from google.adk.tools.mcp_tool.mcp_toolset import McpToolsetConfig
+from google.adk.tools.mcp_tool.session_context import SessionContext
 from google.adk.tools.set_model_response_tool import SetModelResponseTool
 from google.adk.tools.tool_configs import ToolArgsConfig
 from google.adk.tools.tool_context import ToolContext
@@ -769,8 +770,12 @@ class TestMcpToolset:
     with pytest.raises(ConnectionError, match="Failed to get tools"):
       await toolset.get_tools()
 
+    expected_key = self.mock_session_manager._begin_session_use.return_value
     self.mock_session_manager._discard_session.assert_called_with(
-        None, session=self.mock_session
+        None, session=self.mock_session, session_key=expected_key
+    )
+    self.mock_session_manager._end_session_use.assert_called_with(
+        None, session_key=expected_key
     )
 
   @pytest.mark.asyncio
@@ -804,6 +809,55 @@ class TestMcpToolset:
       await toolset.get_tools()
 
     self.mock_session_manager._discard_session.assert_not_called()
+
+  @pytest.mark.asyncio
+  async def test_get_tools_releases_the_key_begin_session_use_returned(self):
+    """_end_session_use receives the key returned by _begin_session_use."""
+    expected_headers = {"X-Tenant-ID": "test-tenant"}
+    toolset = McpToolset(
+        connection_params=self.mock_stdio_params,
+        header_provider=lambda _ctx: expected_headers,
+    )
+    toolset._mcp_session_manager = self.mock_session_manager
+    self.mock_session.list_tools = AsyncMock(
+        return_value=MockListToolsResult([MockMCPTool("tool1")])
+    )
+    mock_readonly_context = Mock(spec=ReadonlyContext)
+
+    tools = await toolset.get_tools(readonly_context=mock_readonly_context)
+
+    assert len(tools) == 1
+    self.mock_session_manager._begin_session_use.assert_called_once_with(
+        expected_headers
+    )
+    expected_key = self.mock_session_manager._begin_session_use.return_value
+    self.mock_session_manager._end_session_use.assert_called_once_with(
+        expected_headers, session_key=expected_key
+    )
+
+  @pytest.mark.asyncio
+  async def test_get_tools_supports_legacy_session_manager_signatures(self):
+    """Fakes lacking session_key params and _session_identity_key still work."""
+    legacy_manager = _LegacyToolsetSessionManager(self.mock_session)
+    self.mock_session.list_tools = AsyncMock(
+        side_effect=[
+            make_mcp_error(32600, "Session terminated"),
+            MockListToolsResult([MockMCPTool("tool1")]),
+        ]
+    )
+    toolset = McpToolset(
+        connection_params=self.mock_stdio_params,
+        tool_list_cache_ttl_seconds=60.0,
+    )
+    toolset._mcp_session_manager = legacy_manager
+
+    tools = await toolset.get_tools()
+
+    assert len(tools) == 1
+    assert legacy_manager.key_calls == [None, None]
+    assert legacy_manager.begins == [None, None]
+    assert legacy_manager.discards == [(None, self.mock_session)]
+    assert legacy_manager.ends == [None, None]
 
   @pytest.mark.asyncio
   async def test_get_tools_retry_decorator(self):
@@ -1582,7 +1636,7 @@ class TestMcpToolsetToolListCache:
     self.mock_session_manager.create_session = AsyncMock(
         return_value=self.mock_session
     )
-    self.mock_session_manager._session_key_for = Mock(
+    self.mock_session_manager._session_identity_key = Mock(
         side_effect=lambda headers=None: repr(sorted((headers or {}).items()))
     )
 
@@ -1600,7 +1654,7 @@ class TestMcpToolsetToolListCache:
     await toolset.get_tools()
 
     assert self.mock_session.list_tools.await_count == 2
-    self.mock_session_manager._session_key_for.assert_not_called()
+    self.mock_session_manager._session_identity_key.assert_not_called()
 
   @pytest.mark.asyncio
   async def test_second_call_reuses_the_cached_tool_list(self):
@@ -1644,6 +1698,64 @@ class TestMcpToolsetToolListCache:
 
     # Two listings for two tenants; the third call reuses tenant-a's entry.
     assert self.mock_session.list_tools.await_count == 2
+
+  @pytest.mark.asyncio
+  async def test_event_loops_share_a_cache_entry(self):
+    """A tool list fetched on one event loop is reused on another."""
+    toolset = McpToolset(
+        connection_params=StreamableHTTPConnectionParams(
+            url="http://example.com/mcp"
+        ),
+        tool_list_cache_ttl_seconds=60,
+    )
+
+    with patch.object(
+        toolset._mcp_session_manager,
+        "create_session",
+        autospec=True,
+        return_value=self.mock_session,
+    ):
+      await toolset.get_tools()
+      other_loop_tools = await asyncio.to_thread(
+          asyncio.run, toolset.get_tools()
+      )
+
+    assert self.mock_session.list_tools.await_count == 1
+    assert [tool.name for tool in other_loop_tools] == ["tool1", "tool2"]
+
+  @pytest.mark.asyncio
+  async def test_tool_list_cache_key_strips_loop_scope_for_legacy_double(self):
+    """Legacy doubles without _session_identity_key still share cache keys."""
+    real_manager = MCPSessionManager(
+        StreamableHTTPConnectionParams(url="http://example.com/mcp")
+    )
+
+    class _LegacyDelegatingManager:
+      """Double lacking _session_identity_key, delegating _session_key_for."""
+
+      def _session_key_for(self, headers=None):
+        return real_manager._session_key_for(headers)
+
+    toolset = McpToolset(
+        connection_params=StreamableHTTPConnectionParams(
+            url="http://example.com/mcp"
+        ),
+        tool_list_cache_ttl_seconds=60,
+    )
+    toolset._mcp_session_manager = _LegacyDelegatingManager()
+
+    async def key_on_running_loop() -> tuple[int, str | None]:
+      return id(asyncio.get_running_loop()), toolset._tool_list_cache_key({})
+
+    loop_a, key_a = await key_on_running_loop()
+    loop_b, key_b = await asyncio.to_thread(asyncio.run, key_on_running_loop())
+
+    assert loop_a != loop_b
+    assert f"@loop{loop_a}" in real_manager._session_key_for(None)
+    assert key_a == key_b
+    assert isinstance(key_a, str)
+    assert "@loop" not in key_a
+    assert key_a == real_manager._session_identity_key(None)
 
   @pytest.mark.asyncio
   async def test_tool_filter_still_runs_on_a_cache_hit(self):
@@ -1773,7 +1885,7 @@ class TestMcpToolsetSessionInUse:
         )
     )
     manager = toolset._mcp_session_manager
-    session_key = manager._generate_session_key(manager._merge_headers(None))
+    session_key = manager._session_key_for()
 
     pooled_session = Mock()
     pooled_session._read_stream = Mock(_closed=False)
@@ -1813,3 +1925,231 @@ class TestMcpToolsetSessionInUse:
         time.monotonic() - manager._session_last_used[session_key]
         < _SESSION_IDLE_TTL_SECONDS
     )
+
+
+class _LegacyToolsetSessionManager:
+  """Session manager double with pre-session_key hooks and no identity key."""
+
+  def __init__(self, session):
+    self._session = session
+    self.key_calls = []
+    self.begins = []
+    self.discards = []
+    self.ends = []
+
+  async def create_session(self, headers=None):
+    del headers
+    return self._session
+
+  def _session_key_for(self, headers=None):
+    self.key_calls.append(headers)
+    return "legacy-pool-key"
+
+  def _begin_session_use(self, headers=None):
+    self.begins.append(headers)
+    return "legacy-pool-key"
+
+  def _discard_session(self, headers=None, *, session=None):
+    self.discards.append((headers, session))
+
+  def _end_session_use(self, headers=None):
+    self.ends.append(headers)
+
+
+class TestMcpToolsetGracefulErrorHandling:
+  """Tests that McpToolset._execute_with_session guards against transport crashes."""
+
+  @pytest.mark.asyncio
+  async def test_get_tools_fails_fast_when_session_runner_crashes_mid_call(
+      self, monkeypatch
+  ):
+    """get_tools fails fast when the background session task dies mid-call."""
+    monkeypatch.setenv("GOOGLE_API_USE_CLIENT_CERTIFICATE", "false")
+    session_count = 0
+    crash_runner = asyncio.Event()
+
+    class _FakeSession:
+
+      def __init__(self, session_num: int):
+        self._session_num = session_num
+        self._list_calls = 0
+        self._read_stream = Mock(_closed=False)
+        self._write_stream = Mock(_closed=False)
+
+      async def __aenter__(self):
+        return self
+
+      async def __aexit__(self, *args):
+        pass
+
+      async def initialize(self):
+        return None
+
+      async def list_tools(self):
+        self._list_calls += 1
+        if self._session_num == 1 and self._list_calls == 2:
+          crash_runner.set()
+          # Simulate an orphaned wait after the transport task dies.
+          await asyncio.Future()
+        return MockListToolsResult(
+            tools=[
+                MockMCPTool(
+                    name=f"tool_session_{self._session_num}",
+                    description="test tool",
+                )
+            ]
+        )
+
+    @asynccontextmanager
+    async def fake_streamable_client(*args, **kwargs):
+      del args, kwargs
+      nonlocal session_count
+      session_count += 1
+      current = session_count
+      read_stream, write_stream = Mock(), Mock()
+
+      async def post_request():
+        await crash_runner.wait()
+        raise RuntimeError("simulated transport error")
+
+      async with anyio.create_task_group() as tg:
+        if current == 1:
+          tg.start_soon(post_request)
+        try:
+          yield (read_stream, write_stream, lambda: f"sid-{current}")
+        finally:
+          tg.cancel_scope.cancel()
+
+    monkeypatch.setattr(
+        "google.adk.tools.mcp_tool.mcp_session_manager.streamable_http_client",
+        fake_streamable_client,
+    )
+    monkeypatch.setattr(
+        "google.adk.tools.mcp_tool.session_context.ClientSession",
+        lambda *args, **kwargs: _FakeSession(session_count),
+    )
+
+    toolset = McpToolset(
+        connection_params=StreamableHTTPConnectionParams(
+            url="http://mcp.test/mcp",
+            timeout=5.0,
+        )
+    )
+
+    with temporary_feature_override(
+        FeatureName._MCP_GRACEFUL_ERROR_HANDLING, True
+    ):
+      try:
+        # Warm session 1.
+        first_tools = await toolset.get_tools()
+        assert [t.name for t in first_tools] == ["tool_session_1"]
+
+        # Second call hits a TaskGroup transport crash on session 1; must fail
+        # fast (well under the 5s timeout) instead of hanging until read
+        # timeout.
+        with pytest.raises(
+            ConnectionError,
+            match="MCP session connection lost.*simulated transport error",
+        ):
+          await asyncio.wait_for(toolset.get_tools(), timeout=1.0)
+      finally:
+        await toolset.close()
+
+  @pytest.mark.asyncio
+  @pytest.mark.parametrize("session_context_value", [None, Mock()])
+  async def test_execute_with_session_falls_back_for_non_session_context(
+      self, session_context_value
+  ):
+    """Non-SessionContext values from _get_session_context fall back to direct await."""
+    mock_session_manager = MagicMock(spec=MCPSessionManager)
+    mock_session = AsyncMock()
+    mock_session_manager.create_session.return_value = mock_session
+    mock_session_manager._begin_session_use.return_value = "pool-key-1"
+    mock_session_manager._get_session_context.return_value = (
+        session_context_value
+    )
+
+    toolset = McpToolset(
+        connection_params=StreamableHTTPConnectionParams(
+            url="http://example.com/mcp", timeout=5.0
+        )
+    )
+    toolset._mcp_session_manager = mock_session_manager
+
+    async def dummy_coro(session):
+      del session
+      return "ok"
+
+    headers = {"Authorization": "Bearer test-token"}
+    with temporary_feature_override(
+        FeatureName._MCP_GRACEFUL_ERROR_HANDLING, True
+    ):
+      result = await toolset._execute_with_session(
+          dummy_coro, "error", headers=headers
+      )
+
+    assert result == "ok"
+    mock_session_manager._get_session_context.assert_called_once_with(
+        headers=headers, session_key="pool-key-1"
+    )
+
+  @pytest.mark.asyncio
+  async def test_execute_with_session_falls_back_for_non_coroutine_awaitable(
+      self,
+  ):
+    """Non-coroutine awaitables (e.g. Future) skip SessionContext._run_guarded."""
+    mock_session_manager = MagicMock(spec=MCPSessionManager)
+    mock_session = AsyncMock()
+    mock_session_context = MagicMock(spec=SessionContext)
+    mock_session_manager.create_session.return_value = mock_session
+    mock_session_manager._begin_session_use.return_value = "pool-key-1"
+    mock_session_manager._get_session_context.return_value = (
+        mock_session_context
+    )
+
+    toolset = McpToolset(
+        connection_params=StreamableHTTPConnectionParams(
+            url="http://example.com/mcp", timeout=5.0
+        )
+    )
+    toolset._mcp_session_manager = mock_session_manager
+
+    def future_call(session):
+      del session
+      fut = asyncio.get_running_loop().create_future()
+      fut.set_result("ok")
+      return fut
+
+    with temporary_feature_override(
+        FeatureName._MCP_GRACEFUL_ERROR_HANDLING, True
+    ):
+      result = await toolset._execute_with_session(future_call, "error")
+
+    assert result == "ok"
+    mock_session_context._run_guarded.assert_not_called()
+
+  @pytest.mark.asyncio
+  async def test_execute_with_session_skips_run_guarded_when_flag_off(self):
+    """When _MCP_GRACEFUL_ERROR_HANDLING is off, _get_session_context is not consulted."""
+    mock_session_manager = MagicMock(spec=MCPSessionManager)
+    mock_session = AsyncMock()
+    mock_session_manager.create_session.return_value = mock_session
+
+    toolset = McpToolset(
+        connection_params=StreamableHTTPConnectionParams(
+            url="http://example.com/mcp", timeout=5.0
+        )
+    )
+    toolset._mcp_session_manager = mock_session_manager
+
+    async def dummy_coro(session):
+      del session
+      return "ok"
+
+    with temporary_feature_override(
+        FeatureName._MCP_GRACEFUL_ERROR_HANDLING, False
+    ):
+      result = await toolset._execute_with_session(dummy_coro, "error")
+
+    assert result == "ok"
+    mock_session_manager._get_session_context.assert_not_called()

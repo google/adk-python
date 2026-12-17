@@ -67,8 +67,6 @@ _LEGACY_FEATURE_DECORATOR_MODULES = frozenset({
 # google.adk.features.
 _LEGACY_FEATURE_DECORATOR_USERS = {
     'src/google/adk/a2a/experimental.py',
-    'src/google/adk/optimization/gepa_root_agent_optimizer.py',
-    'src/google/adk/optimization/gepa_root_agent_prompt_optimizer.py',
 }
 
 # google.adk.utils.feature_decorator itself and the legacy modules' own tests,

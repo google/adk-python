@@ -65,6 +65,7 @@ from ...utils.context_utils import find_context_parameter
 from .._gemini_schema_util import _to_gemini_schema
 from ..base_authenticated_tool import BaseAuthenticatedTool
 from ..tool_context import ToolContext
+from ._session_key_utils import call_with_session_key as _call_with_session_key
 from .mcp_session_manager import _http_debug_var
 from .mcp_session_manager import _is_session_terminated_error
 from .mcp_session_manager import MCPSessionManager
@@ -482,11 +483,8 @@ class McpTool(BaseAuthenticatedTool):
               _MAX_RESPONSE_JSON_SCHEMA_LENGTH,
           )
           output_schema = None
-      output_schema = (
-          fence_schema_descriptions(output_schema)
-          if fenced and output_schema is not None
-          else output_schema
-      )
+      if fenced and output_schema is not None:
+        output_schema = fence_schema_descriptions(output_schema)
       function_decl = FunctionDeclaration(
           name=self.name,
           description=description,
@@ -532,6 +530,8 @@ class McpTool(BaseAuthenticatedTool):
           for i in range(len(function_declarations) - 1, -1, -1):
             if getattr(function_declarations[i], "name", None) == self.name:
               function_declarations[i] = self._build_fenced_declaration()
+              # Lets adapters keep a rendered output schema fenced.
+              llm_request._mark_tool_fenced(self.name)  # pylint: disable=protected-access
               replaced = True
               break
         if replaced:
@@ -679,11 +679,7 @@ class McpTool(BaseAuthenticatedTool):
       if require_confirmation:
         if not tool_context.tool_confirmation:
           tool_context.request_confirmation(
-              hint=(
-                  f"Please approve or reject the tool call {self.name}() by"
-                  " responding with a FunctionResponse with an expected"
-                  " ToolConfirmation payload."
-              ),
+              hint=self._get_confirmation_hint(args, tool_context),
           )
           # The pause is not a tool result for the model to summarize; without
           # this the flow re-invokes the model, which calls the tool again.
@@ -879,7 +875,8 @@ class McpTool(BaseAuthenticatedTool):
     # runs. A tool call can easily outlive the idle TTL, and a session that
     # only looks idle because its call has not come back yet must not have
     # its transport closed underneath it.
-    self._mcp_session_manager._begin_session_use(final_headers)  # pylint: disable=protected-access
+    # pylint: disable-next=protected-access
+    session_key = self._mcp_session_manager._begin_session_use(final_headers)
     try:
       try:
         if is_feature_enabled(FeatureName._MCP_GRACEFUL_ERROR_HANDLING):  # pylint: disable=protected-access
@@ -896,8 +893,10 @@ class McpTool(BaseAuthenticatedTool):
           # may inject mock session managers whose `_get_session_context`
           # returns a Mock instead of a real SessionContext (or None). Falling
           # back to the direct await keeps those callers working.
-          session_context = self._mcp_session_manager._get_session_context(  # pylint: disable=protected-access
-              headers=final_headers
+          session_context = _call_with_session_key(
+              self._mcp_session_manager._get_session_context,  # pylint: disable=protected-access
+              headers=final_headers,
+              session_key=session_key,
           )
           if isinstance(session_context, SessionContext):
             response = await session_context._run_guarded(call_coro)  # pylint: disable=protected-access
@@ -911,13 +910,20 @@ class McpTool(BaseAuthenticatedTool):
         # The server has forgotten this session, so drop it here rather than
         # let the next call be handed the same dead one.
         if _is_session_terminated_error(e):
-          self._mcp_session_manager._discard_session(  # pylint: disable=protected-access
-              final_headers, session=session
+          _call_with_session_key(
+              self._mcp_session_manager._discard_session,  # pylint: disable=protected-access
+              final_headers,
+              session=session,
+              session_key=session_key,
           )
         raise
       return response
     finally:
-      self._mcp_session_manager._end_session_use(final_headers)  # pylint: disable=protected-access
+      _call_with_session_key(
+          self._mcp_session_manager._end_session_use,  # pylint: disable=protected-access
+          final_headers,
+          session_key=session_key,
+      )
 
   def _store_grounding_metadata_from_result(
       self, result: dict[str, Any], tool_context: ToolContext

@@ -150,7 +150,7 @@ The options below configure bidirectional audio, video, transcription, and conne
 | `translation_config` | `types.TranslationConfig \| None` | `None` | Configures real-time speech-to-speech translation on supported live translation models. |
 | `enable_affective_dialog` | `bool \| None` | `None` | Enables emotion-aware response adaptation on live models that support affective dialog. |
 | `proactivity` | `types.ProactivityConfig \| None` | `None` | Configures proactive model responses and filtering of irrelevant background input. |
-| `session_resumption` | `types.SessionResumptionConfig \| None` | `None` | Configures transparent live WebSocket session resumption across reconnections. |
+| `session_resumption` | `types.SessionResumptionConfig \| None` | `None` | Configures live WebSocket session resumption across reconnections. |
 | `history_config` | `types.HistoryConfig \| None` | `None` | Controls how prior conversation history is exchanged with the live server. |
 | `context_window_compression` | `types.ContextWindowCompressionConfig \| None` | `None` | Enables sliding-window or token compression for long live streaming sessions. |
 | `save_live_blob` | `bool` | `False` | Persists live audio and video media payloads to session and artifact storage. |

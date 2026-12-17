@@ -130,17 +130,12 @@ deliberately disabling one. Some default to off, such as
 selects between an old and a new behavior. Nothing raises. The flag changes
 what happens, and the only way to know is the release note or the source.
 
-**A label with no flag.** The two GEPA optimizers, `GEPARootAgentOptimizer` and
-`GEPARootAgentPromptOptimizer`, carry the legacy `@experimental` from
-`google.adk.utils.feature_decorator` instead. It predates the registry: it
-has no `FeatureName`, so `ADK_ENABLE_<NAME>` and `ADK_DISABLE_<NAME>` do not
-apply, and it never blocks anything. It only warns, once per unit, with text of
-the form `[EXPERIMENTAL] <ClassName>: <message>`. Set
-`ADK_SUPPRESS_EXPERIMENTAL_FEATURE_WARNINGS=1` to silence those warnings; the
-same variable also silences the registry's `[EXPERIMENTAL] feature <name>`
-warnings, but not its `[WIP] feature <name>` ones. New code does not use the
-legacy decorator or the A2A-only `a2a_experimental` built on it, and a
-compliance check rejects new imports of either.
+**Legacy label-only decorators.** Earlier releases decorated some classes with
+`@experimental` from `google.adk.utils.feature_decorator` or
+`@a2a_experimental` from `google.adk.a2a.experimental`, which had no
+`FeatureName` and only warned without gating. No ADK API uses them anymore;
+both modules remain only for backward compatibility with external callers, and
+a compliance check rejects new imports of either.
 
 ## Functions and types
 

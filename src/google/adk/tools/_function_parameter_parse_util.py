@@ -15,12 +15,14 @@
 
 from __future__ import annotations
 
+import dataclasses
 from enum import Enum
 import inspect
 import json
 import logging
 import types as typing_types
 from typing import _GenericAlias  # type: ignore[attr-defined]
+from typing import Annotated
 from typing import Any
 from typing import cast
 from typing import get_args
@@ -30,6 +32,9 @@ from typing import Union
 
 from google.genai import types
 import pydantic
+import pydantic.json_schema
+import pydantic_core
+from typing_extensions import override
 
 from ..tools.tool_context import ToolContext
 from ..utils.variant_utils import GoogleLLMVariant
@@ -184,6 +189,203 @@ def _render_enum_value(value: object, annotation: object) -> str:
     ) from e
 
 
+def _render_enum_json_value(value: object, annotation: object) -> str:
+  """Renders an enum value to string from its JSON form.
+
+  Unlike `_render_enum_value`, a value that `json.dumps` cannot encode but
+  pydantic can, such as a date, is rendered as pydantic encodes it.
+  """
+  return _render_enum_value(pydantic_core.to_jsonable_python(value), annotation)
+
+
+def _render_enum_members(value: object, *, by_alias: bool) -> Any:
+  """Renders every Enum member in a default as its schema declares it.
+
+  Enum members are looked up through lists, tuples, sets, dict keys and values,
+  and models. Values that are not Enum members are left as they are.
+
+  Args:
+    value: The default to render.
+    by_alias: Whether a model's fields are keyed by their aliases.
+
+  Returns:
+    `value` with each Enum member rendered like the values
+    `_StringEnumGenerateJsonSchema` declares, each model as a dict, and each
+    tuple or set as a list.
+  """
+  if isinstance(value, Enum):
+    return _render_enum_json_value(value.value, type(value))
+  if isinstance(value, pydantic.BaseModel):
+    return _render_enum_members(
+        value.model_dump(by_alias=by_alias), by_alias=by_alias
+    )
+  if isinstance(value, dict):
+    return {
+        (
+            _render_enum_members(key, by_alias=by_alias)
+            if isinstance(key, Enum)
+            else key
+        ): _render_enum_members(item, by_alias=by_alias)
+        for key, item in value.items()
+    }
+  if isinstance(value, (list, tuple, set, frozenset)):
+    rendered = [_render_enum_members(item, by_alias=by_alias) for item in value]
+    if isinstance(value, (set, frozenset)):
+      # A set has no order of its own; sorting keeps the declaration stable.
+      try:
+        rendered.sort()
+      except TypeError:
+        pass
+    return rendered
+  return value
+
+
+def _contains_enum_member(value: object, *, _in_model: bool = False) -> bool:
+  """Returns whether a default holds an Enum member with a non-string value.
+
+  Pydantic already encodes a member with a string value as that value, as
+  `_render_enum_members` does. Members are looked up where
+  `_render_enum_members` renders them, including the fields of a dataclass
+  inside a model, which a model dumps as a dict.
+  """
+  if isinstance(value, Enum):
+    return not isinstance(value.value, str)
+  if isinstance(value, pydantic.BaseModel):
+    # Not `iter(value)`, which a model such as a RootModel may override.
+    items = [*vars(value).values(), *(value.__pydantic_extra__ or {}).values()]
+    return any(_contains_enum_member(item, _in_model=True) for item in items)
+  if (
+      _in_model
+      and dataclasses.is_dataclass(value)
+      and not isinstance(value, type)
+  ):
+    return any(
+        _contains_enum_member(getattr(value, field.name, None), _in_model=True)
+        for field in dataclasses.fields(value)
+    )
+  if isinstance(value, dict):
+    return any(
+        (isinstance(key, Enum) and _contains_enum_member(key))
+        or _contains_enum_member(item, _in_model=_in_model)
+        for key, item in value.items()
+    )
+  if isinstance(value, (list, tuple, set, frozenset)):
+    return any(
+        _contains_enum_member(item, _in_model=_in_model) for item in value
+    )
+  return False
+
+
+class _StringEnumGenerateJsonSchema(pydantic.json_schema.GenerateJsonSchema):
+  """Declares every Enum as a STRING schema with string values.
+
+  `types.Schema.enum` only takes strings, so the schema pydantic emits for an
+  Enum with other values, such as `{'enum': [1, 2], 'type': 'integer'}` for an
+  IntEnum, cannot be converted to it. `_parse_schema_from_parameter` declares an
+  Enum the same way. Enum members in field defaults are rendered to match,
+  except in the default of an int, float or bool field.
+  """
+
+  _keep_enum_members = False
+
+  @override
+  def enum_schema(
+      self, schema: pydantic_core.core_schema.EnumSchema
+  ) -> pydantic.json_schema.JsonSchemaValue:
+    json_schema = super().enum_schema(schema)
+    json_schema['type'] = 'string'
+    json_schema['enum'] = [
+        _render_enum_json_value(member.value, schema['cls'])
+        for member in schema['members']
+    ]
+    return json_schema
+
+  @override
+  def default_schema(
+      self, schema: pydantic_core.core_schema.WithDefaultSchema
+  ) -> pydantic.json_schema.JsonSchemaValue:
+    """Generates a field's schema with its default from `encode_default`.
+
+    Enum members are kept as they are in the default of an int, float or bool
+    field, including one wrapped in Optional or a validator, which declares no
+    enum.
+    """
+    inner_schema = schema['schema']
+    while inner_schema['type'] in (
+        'nullable',
+        'function-after',
+        'function-before',
+        'function-wrap',
+    ):
+      inner_schema = inner_schema['schema']
+    keep_enum_members = self._keep_enum_members
+    self._keep_enum_members = inner_schema['type'] in ('int', 'float', 'bool')
+    try:
+      return super().default_schema(schema)
+    finally:
+      self._keep_enum_members = keep_enum_members
+
+  @override
+  def encode_default(self, dft: Any) -> Any:
+    """Encodes a field default with its Enum members rendered as strings.
+
+    Raises:
+      pydantic_core.PydanticSerializationError: If the rendered default cannot
+        be encoded, so that `default_schema` leaves it out.
+    """
+    if self._keep_enum_members or not _contains_enum_member(dft):
+      return super().encode_default(dft)
+    try:
+      return super().encode_default(
+          _render_enum_members(dft, by_alias=self.by_alias)
+      )
+    except pydantic_core.PydanticSerializationError:
+      raise
+    except Exception as e:
+      # `default_schema` drops a default, rather than failing, only on this.
+      raise pydantic_core.PydanticSerializationError(
+          f'Unable to encode default value {dft}'
+      ) from e
+
+
+def _json_schema_default(param: inspect.Parameter) -> Any:
+  """Returns the default of `param` as its pydantic-generated schema needs it.
+
+  Args:
+    param: The parameter, whose default is neither empty nor None.
+
+  Returns:
+    The default rendered by `_render_enum_members`, so an Enum member in it is
+    one of the values of its schema's `enum`. The default of an int, float or
+    bool parameter, which declares no `enum`, is returned as it is.
+  """
+  default = param.default
+  annotation = param.annotation
+  while True:
+    if get_origin(annotation) is Annotated:
+      annotation = get_args(annotation)[0]
+      continue
+    if get_origin(annotation) in (Union, typing_types.UnionType):
+      members = [arg for arg in get_args(annotation) if arg is not type(None)]
+      if len(members) == 1:
+        annotation = members[0]
+        continue
+    break
+  if annotation in (int, float, bool):
+    return default
+  if (
+      inspect.isclass(param.annotation)
+      and issubclass(param.annotation, Enum)
+      and not isinstance(default, param.annotation)
+  ):
+    # `_raise_for_invalid_enum_value` has checked it is one of the values.
+    default = param.annotation(
+        default.value if isinstance(default, Enum) else default
+    )
+  # Keyed by field name, as google.genai dumps a model default.
+  return _render_enum_members(default, by_alias=False)
+
+
 def _generate_json_schema_for_parameter(
     param: inspect.Parameter,
 ) -> dict[str, Any]:
@@ -198,7 +400,9 @@ def _generate_json_schema_for_parameter(
         param.annotation,
         config=pydantic.ConfigDict(arbitrary_types_allowed=True),
     )
-  json_schema_dict = param_schema_adapter.json_schema()
+  json_schema_dict = param_schema_adapter.json_schema(
+      schema_generator=_StringEnumGenerateJsonSchema
+  )
   json_schema_dict = _dereference_schema(json_schema_dict)
   json_schema_dict = _add_unevaluated_items_to_fixed_len_tuple_schema(
       json_schema_dict

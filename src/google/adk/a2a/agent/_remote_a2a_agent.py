@@ -17,6 +17,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Mapping
 import hashlib
+import http.cookiejar
 import ipaddress
 import json
 import logging
@@ -60,8 +61,8 @@ from ...auth.auth_credential import AuthCredential
 from ...auth.auth_schemes import AuthScheme
 from ...auth.auth_tool import AuthConfig
 from ...events.event import Event
-from ...flows.llm_flows.context._fencing import _is_other_agent_reply
 from ...flows.llm_flows.context._fencing import _present_other_agent_message
+from ...flows.llm_flows.context._fencing import is_other_agent_reply
 from ...flows.llm_flows.context._fencing import quote_untrusted
 from ...flows.llm_flows.tools._functions import find_matching_function_call
 from ...sessions.session import Session
@@ -849,10 +850,12 @@ class RemoteA2aAgent(BaseAgent):
       agent_card: AgentCard object, URL string, or file path string
       description: Agent description (autopopulated from card if empty)
       httpx_client: Optional shared HTTP client (will create own if not
-        provided) [deprecated] Use a2a_client_factory instead.
+        provided). A caller-supplied client is shared across invocations,
+        including its cookie jar. [deprecated] Use a2a_client_factory instead.
       timeout: HTTP timeout in seconds
       a2a_client_factory: Optional A2AClientFactory object (will create own if
-        not provided)
+        not provided). Any httpx_client configured on it is shared across
+        invocations, including its cookie jar.
       a2a_request_meta_provider: Optional callable that takes InvocationContext
         and A2AMessage and returns a metadata object to attach to the A2A
         request.
@@ -1081,9 +1084,14 @@ class RemoteA2aAgent(BaseAgent):
         )
       # Another caller may have created the client during the await.
       if not self._httpx_client:
+        # Reject all cookies so the client keeps no state between invocations.
+        no_cookies = http.cookiejar.CookieJar(
+            policy=http.cookiejar.DefaultCookiePolicy(allowed_domains=[])
+        )
         self._httpx_client = httpx.AsyncClient(
             timeout=httpx.Timeout(timeout=self._timeout),
             headers=_compat.a2a_version_headers(),
+            cookies=no_cookies,
             **client_cert_kwargs,
         )
         self._httpx_client_needs_cleanup = True
@@ -1620,7 +1628,7 @@ class RemoteA2aAgent(BaseAgent):
       # after it would be too late.
       scrubbed_event = _without_credential_parts(event)
       processed_event: Event | None = scrubbed_event
-      if _is_other_agent_reply(self.name, scrubbed_event):
+      if is_other_agent_reply(self.name, scrubbed_event):
         processed_event = _present_other_agent_message(scrubbed_event)
 
       if (

@@ -51,7 +51,7 @@ class _AgentTransferLlmRequestProcessor(BaseLlmRequestProcessor):
       self, invocation_context: InvocationContext, llm_request: LlmRequest
   ) -> AsyncGenerator[Event, None]:
     agent = as_llm_agent(invocation_context)
-    transfer_targets = _get_transfer_targets(agent)
+    transfer_targets = get_transfer_targets(agent)
     if not transfer_targets:
       return
 
@@ -230,7 +230,7 @@ If neither you nor the other agents are best for the question, transfer to your 
   return si
 
 
-def _get_transfer_targets(agent: BaseAgent) -> list[BaseAgent]:
+def get_transfer_targets(agent: BaseAgent) -> list[BaseAgent]:
   """Gets the list of agents that the current agent can transfer to.
 
   The transfer targets include:
@@ -354,6 +354,10 @@ def _get_incompatible_builtin_tool_error(
   return None
 
 
+# Temporary backward-compatibility alias; remove once callers migrate.
+_get_transfer_targets = get_transfer_targets
+
+
 __all__ = [
     '_AgentLike',
     '_AgentTransferLlmRequestProcessor',
@@ -363,6 +367,7 @@ __all__ = [
     '_build_transfer_tool',
     '_get_incompatible_builtin_tool_error',
     '_get_transfer_targets',
+    'get_transfer_targets',
     'line_break',
     'request_processor',
 ]

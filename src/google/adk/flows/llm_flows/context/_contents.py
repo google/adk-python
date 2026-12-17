@@ -37,16 +37,16 @@ from ....utils._function_call_names import REQUEST_CONFIRMATION_FUNCTION_CALL_NA
 from ....utils._function_call_names import REQUEST_EUC_FUNCTION_CALL_NAME
 from .._base_llm_processor import BaseLlmRequestProcessor
 from ..core._utils import as_llm_agent
-from ..tools._functions import _collect_function_call_ids
-from ..tools._rearranger import _drop_orphaned_function_responses
-from ..tools._rearranger import _rearrange_events_for_async_function_responses_in_history
-from ..tools._rearranger import _rearrange_events_for_latest_function_response
+from ..tools._functions import collect_function_call_ids
 from ..tools._rearranger import drop_orphaned_function_calls
+from ..tools._rearranger import drop_orphaned_function_responses
+from ..tools._rearranger import rearrange_events_for_async_function_responses_in_history
+from ..tools._rearranger import rearrange_events_for_latest_function_response
 from ._compaction import _process_compaction_events
-from ._compaction import _recover_compacted_function_calls
-from ._fencing import _is_other_agent_reply
+from ._compaction import recover_compacted_function_calls
 from ._fencing import _present_other_agent_message
 from ._fencing import has_relayable_other_agent_parts
+from ._fencing import is_other_agent_reply
 
 logger = logging.getLogger('google_adk.' + __name__)
 
@@ -191,7 +191,7 @@ class _ContentLlmRequestProcessor(BaseLlmRequestProcessor):
       )
 
     # Add instruction-related contents to proper position in conversation
-    await _add_instructions_to_user_content(
+    await add_instructions_to_user_content(
         invocation_context, llm_request, instruction_related_contents
     )
 
@@ -388,7 +388,7 @@ def _should_include_event_in_context(
       _contains_empty_content(event, include_thoughts=include_thoughts)
       or not _is_event_belongs_to_branch(current_branch, event)
       or _is_adk_framework_event(event)
-      or _is_auth_event(event)
+      or is_auth_event(event)
       or _is_request_confirmation_event(event)
   )
 
@@ -514,7 +514,7 @@ def _get_contents(
       node_path=node_path,
       allow_ancestor_node_paths=True,
   )
-  tool_call_ids = _collect_function_call_ids(rewind_filtered_events)
+  tool_call_ids = collect_function_call_ids(rewind_filtered_events)
 
   # Parse the events, leaving the contents and the function calls and
   # responses from the current agent.
@@ -528,10 +528,10 @@ def _get_contents(
           node_path=node_path,
           include_thoughts=(
               include_thoughts_from_other_agents
-              and _is_other_agent_reply(agent_name, e)
+              and is_other_agent_reply(agent_name, e)
           ),
       )
-      and not _is_tool_sub_branch_event(
+      and not is_tool_sub_branch_event(
           current_branch, e, agent_name, tool_call_ids
       )
   ]
@@ -547,7 +547,7 @@ def _get_contents(
     # Compaction may have removed a function_call whose response survives
     # (e.g. a long-running call resumed after it was compacted); restore it so
     # the call/response pairing is intact.
-    events_to_process = _recover_compacted_function_calls(
+    events_to_process = recover_compacted_function_calls(
         events_to_process, raw_filtered_events
     )
   else:
@@ -604,7 +604,7 @@ def _get_contents(
         )
         accumulated_output_transcription = ''
 
-    is_other_reply = _is_other_agent_reply(agent_name, event)
+    is_other_reply = is_other_agent_reply(agent_name, event)
 
     # Check if it's a FunctionResponse for another agent
     if not is_other_reply and event.content:
@@ -631,11 +631,9 @@ def _get_contents(
       filtered_events.append(event)
 
   # Rearrange events for proper function call/response pairing
-  filtered_events = _drop_orphaned_function_responses(filtered_events)
-  result_events = _rearrange_events_for_latest_function_response(
-      filtered_events
-  )
-  result_events = _rearrange_events_for_async_function_responses_in_history(
+  filtered_events = drop_orphaned_function_responses(filtered_events)
+  result_events = rearrange_events_for_latest_function_response(filtered_events)
+  result_events = rearrange_events_for_async_function_responses_in_history(
       result_events
   )
   result_events = drop_orphaned_function_calls(result_events)
@@ -747,7 +745,7 @@ def _get_current_turn_contents(
 
   turn_start: int | None = None
   unmatched_response_ids: set[str] = set()
-  tool_call_ids = _collect_function_call_ids(scoped_events)
+  tool_call_ids = collect_function_call_ids(scoped_events)
   for i in range(len(scoped_events) - 1, -1, -1):
     event = scoped_events[i]
     unmatched_response_ids -= {
@@ -762,7 +760,7 @@ def _get_current_turn_contents(
           for function_response in event.get_function_responses()
           if function_response.id and function_response.id in tool_call_ids
       )
-    is_other_reply = _is_other_agent_reply(agent_name, event)
+    is_other_reply = is_other_agent_reply(agent_name, event)
     if (
         not unmatched_response_ids
         and _should_include_event_in_context(
@@ -777,7 +775,7 @@ def _get_current_turn_contents(
         and (event.author == 'user' or is_other_reply)
         and not _is_direct_transfer(event)
         and not is_submitted_result
-        and not _is_tool_sub_branch_event(
+        and not is_tool_sub_branch_event(
             current_branch, event, agent_name, tool_call_ids
         )
     ):
@@ -821,7 +819,7 @@ def _is_event_belongs_to_branch(
   return _BranchPath.is_same_or_below(invocation_branch, event_branch)
 
 
-def _is_tool_sub_branch_event(
+def is_tool_sub_branch_event(
     current_branch: str | None,
     event: Event,
     agent_name: str,
@@ -848,6 +846,10 @@ def _is_tool_sub_branch_event(
   )
 
 
+# TODO: remove once callers of the old private name have moved to the new one.
+_is_tool_sub_branch_event = is_tool_sub_branch_event
+
+
 def _is_function_call_event(event: Event, function_name: str) -> bool:
   """Checks if an event is a function call/response for a given function name."""
   if not event.content or not event.content.parts:
@@ -860,7 +862,7 @@ def _is_function_call_event(event: Event, function_name: str) -> bool:
   return False
 
 
-def _is_auth_event(event: Event) -> bool:
+def is_auth_event(event: Event) -> bool:
   """Checks if the event is an authentication event."""
   return _is_function_call_event(event, REQUEST_EUC_FUNCTION_CALL_NAME)
 
@@ -974,7 +976,7 @@ def _add_model_input_context_to_user_content(
   llm_request.contents[insert_index:insert_index] = model_input_context
 
 
-async def _add_instructions_to_user_content(
+async def add_instructions_to_user_content(
     invocation_context: InvocationContext,
     llm_request: LlmRequest,
     instruction_contents: list[types.Content],
@@ -999,6 +1001,11 @@ async def _add_instructions_to_user_content(
   )
 
 
+# Temporary backward-compatibility aliases; remove once callers migrate.
+_add_instructions_to_user_content = add_instructions_to_user_content
+_is_auth_event = is_auth_event
+
+
 __all__ = [
     '_ContentLlmRequestProcessor',
     '_SINGLE_TURN_NUDGE',
@@ -1020,5 +1027,7 @@ __all__ = [
     '_is_request_confirmation_event',
     '_is_submitted_tool_result',
     '_should_include_event_in_context',
+    'add_instructions_to_user_content',
+    'is_auth_event',
     'request_processor',
 ]
