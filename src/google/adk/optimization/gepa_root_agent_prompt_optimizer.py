@@ -78,7 +78,8 @@ class GEPARootAgentPromptOptimizerConfig(BaseModel):
       description=(
           "The configuration for the optimizer model. Its default thinking"
           " budget is sent as thinking level HIGH to Gemini 4 and later"
-          " models."
+          " models and unnumbered current Gemini names such as"
+          " gemini-flash-latest."
       ),
   )
 
