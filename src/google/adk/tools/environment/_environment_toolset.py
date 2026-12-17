@@ -135,10 +135,13 @@ class EnvironmentToolset(BaseToolset):
       # itself runs on Windows, where `str(Path('/workspace'))` is
       # `\workspace`. A custom environment that returns a `str` despite the
       # `Path` annotation is still shown as-is.
-      if isinstance(working_dir, PurePath):
-        working_dir = working_dir.as_posix()
+      shown_dir = (
+          working_dir.as_posix()
+          if isinstance(working_dir, PurePath)
+          else working_dir
+      )
       instruction = (
-          ENVIRONMENT_WORKING_DIR_INSTRUCTION.format(working_dir=working_dir)
+          ENVIRONMENT_WORKING_DIR_INSTRUCTION.format(working_dir=shown_dir)
           + '\n'
           + instruction
       )
