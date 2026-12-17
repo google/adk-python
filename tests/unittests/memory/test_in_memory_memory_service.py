@@ -18,6 +18,7 @@ import unicodedata
 
 from google.adk.events.event import Event
 from google.adk.events.event_actions import EventActions
+from google.adk.memory import SqliteMemoryService
 from google.adk.memory.base_memory_service import BaseMemoryService
 from google.adk.memory.base_memory_service import SearchMemoryResponse
 from google.adk.memory.in_memory_memory_service import InMemoryMemoryService
@@ -1349,3 +1350,177 @@ async def test_delete_memory_drops_payload_inside_invocation_without_anchor():
 
   bucket = memory_service._session_events[(MOCK_APP_NAME, MOCK_USER_ID)][None]
   assert [event.id for event in bucket] == [_BAKER.id]
+
+
+@pytest.fixture(params=['in_memory', 'sqlite'])
+async def windowed_memory_service(request, tmp_path):
+  """InMemory and Sqlite memory services, which store windowed adds alike."""
+  if request.param == 'in_memory':
+    yield InMemoryMemoryService()
+    return
+  service = SqliteMemoryService(tmp_path / 'memory.db')
+  yield service
+  await service.close()
+
+
+def _session_with(events: list[Event]) -> Session:
+  return Session(
+      app_name=MOCK_APP_NAME,
+      user_id=MOCK_USER_ID,
+      id='session-windowed',
+      events=list(events),
+  )
+
+
+async def _texts_for(memory_service: BaseMemoryService, query: str):
+  result = await memory_service.search_memory(
+      app_name=MOCK_APP_NAME, user_id=MOCK_USER_ID, query=query
+  )
+  return sorted(m.content.parts[0].text for m in result.memories)
+
+
+_OLDER = _text_event('older', 'trip to paris')
+_BAKER_STREET = _text_event('target', 'address is baker street')
+_LATER = _text_event('later', 'flight to london')
+
+
+@pytest.mark.parametrize(
+    ('stored_events', 'window_events', 'expected'),
+    [
+        pytest.param(
+            [_OLDER, _BAKER_STREET],
+            [_LATER],
+            {
+                'paris': ['trip to paris'],
+                'baker': ['address is baker street'],
+                'london': ['flight to london'],
+            },
+            id='turns_outside_the_window_stay',
+        ),
+        pytest.param(
+            [_OLDER],
+            [],
+            {'paris': ['trip to paris']},
+            id='no_recent_events_removes_nothing',
+        ),
+        pytest.param(
+            [_OLDER, _BAKER_STREET],
+            [_OLDER, _BAKER_STREET],
+            {'paris': ['trip to paris'], 'baker': ['address is baker street']},
+            id='full_session_added_again_stores_events_once',
+        ),
+        pytest.param(
+            [_OLDER, _BAKER_STREET],
+            [_BAKER_STREET, _rewind_event('inv-target')],
+            {'paris': ['trip to paris'], 'baker': []},
+            id='rewind_inside_the_window',
+        ),
+        pytest.param(
+            [_OLDER, _BAKER_STREET, _LATER],
+            [
+                _BAKER_STREET,
+                _rewind_event('inv-target'),
+                _LATER,
+                _rewind_event('inv-later'),
+            ],
+            {'paris': ['trip to paris'], 'baker': [], 'london': []},
+            id='rewind_skipped_by_a_later_rewind',
+        ),
+        pytest.param(
+            [_BAKER_STREET],
+            [_OLDER, _BAKER_STREET, _rewind_event('inv-target')],
+            {'paris': ['trip to paris'], 'baker': []},
+            id='rewind_target_stored_before_an_earlier_turn',
+        ),
+    ],
+)
+@pytest.mark.asyncio
+async def test_add_session_to_memory_with_a_truncated_session(
+    windowed_memory_service, stored_events, window_events, expected
+):
+  """A session loaded with num_recent_events keeps what lies outside it."""
+  await windowed_memory_service.add_session_to_memory(
+      _session_with(stored_events)
+  )
+
+  await windowed_memory_service.add_session_to_memory(
+      _session_with(window_events)
+  )
+
+  for query, texts in expected.items():
+    assert await _texts_for(windowed_memory_service, query) == texts
+
+
+@pytest.mark.asyncio
+async def test_delete_memory_then_windowed_add_does_not_restore_it():
+  """A deleted memory stays deleted when a truncated session is re-added."""
+  memory_service = InMemoryMemoryService()
+  older = _text_event('older', 'trip to paris')
+  deleted = _text_event('deleted', 'paris address is baker street')
+  recent = _text_event('recent', 'flight to london')
+  await memory_service.add_session_to_memory(
+      _session_with([older, deleted, recent])
+  )
+
+  await memory_service.delete_memory(
+      app_name=MOCK_APP_NAME, user_id=MOCK_USER_ID, memory_id=deleted.id
+  )
+  # Re-added once with the deleted event in the window, once without it.
+  await memory_service.add_session_to_memory(_session_with([deleted, recent]))
+  await memory_service.add_session_to_memory(_session_with([recent]))
+
+  assert await _texts_for(memory_service, 'paris') == ['trip to paris']
+  assert await _texts_for(memory_service, 'london') == ['flight to london']
+
+
+@pytest.mark.asyncio
+async def test_add_events_and_windowed_session_adds_share_one_session(
+    windowed_memory_service,
+):
+  """Events added directly and windowed session adds on one session coexist."""
+  direct = _text_event('direct', 'note about paris museums')
+  turn_1 = _text_event('t1', 'trip to paris')
+  turn_2 = _text_event('t2', 'flight to london')
+  await windowed_memory_service.add_events_to_memory(
+      app_name=MOCK_APP_NAME,
+      user_id=MOCK_USER_ID,
+      events=[direct],
+      session_id='session-windowed',
+  )
+  await windowed_memory_service.add_session_to_memory(_session_with([turn_1]))
+
+  # A windowed add that holds only the next turn keeps both earlier entries,
+  # and adding the same events again stores each of them once.
+  await windowed_memory_service.add_session_to_memory(_session_with([turn_2]))
+  await windowed_memory_service.add_events_to_memory(
+      app_name=MOCK_APP_NAME,
+      user_id=MOCK_USER_ID,
+      events=[direct, turn_2],
+      session_id='session-windowed',
+  )
+  await windowed_memory_service.add_session_to_memory(_session_with([turn_2]))
+
+  assert await _texts_for(windowed_memory_service, 'paris') == [
+      'note about paris museums',
+      'trip to paris',
+  ]
+  assert await _texts_for(windowed_memory_service, 'london') == [
+      'flight to london'
+  ]
+
+
+@pytest.mark.asyncio
+async def test_windowed_add_rewinds_an_invocation_started_outside_the_window():
+  """A rewind whose target starts before the window drops the stored turns."""
+  memory_service = InMemoryMemoryService()
+  await memory_service.add_session_to_memory(
+      _session_with([_OLDER, _BAKER_STREET, _LATER])
+  )
+
+  await memory_service.add_session_to_memory(
+      _session_with([_LATER, _rewind_event('inv-target')])
+  )
+
+  assert not await _texts_for(memory_service, 'baker')
+  assert not await _texts_for(memory_service, 'london')
+  assert await _texts_for(memory_service, 'paris') == ['trip to paris']

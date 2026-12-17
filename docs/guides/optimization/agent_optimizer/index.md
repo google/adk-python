@@ -170,8 +170,9 @@ The module list also contains `GEPARootAgentPromptOptimizer`, which is the
 earlier, narrower version of the same thing: it evolves the root instruction
 only and ignores skills entirely. Its configuration is otherwise identical apart
 from two defaults, `gemini-2.5-flash` and a thinking *budget* rather than a
-thinking *level*; on Gemini 4 and later it sends level `HIGH` instead of the
-budget. Prefer `GEPARootAgentOptimizer`, which does everything it does.
+thinking *level*; on Gemini 4 and later or unnumbered current Gemini names such
+as `gemini-flash-latest`, it sends level `HIGH` instead of the budget. Prefer
+`GEPARootAgentOptimizer`, which does everything it does.
 
 Both GEPA optimizers are gated behind `FeatureName.GEPA_OPTIMIZER` (default
 on), so the first construction of either optimizer in a process emits a
@@ -218,15 +219,16 @@ judged on.
 | Option | Type | Default | Description |
 | :--- | :--- | :--- | :--- |
 | `optimizer_model` | `str` | `"gemini-2.5-flash"` | Model that rewrites the prompt. Not the agent's own model. |
-| `model_configuration` | `GenerateContentConfig` | thinking on, budget 10240 (thinking level `HIGH` on Gemini 4 and later) | Generation config for the optimizer model. |
+| `model_configuration` | `GenerateContentConfig` | thinking on, budget 10240 (thinking level `HIGH` on Gemini 4 and later or unnumbered current Gemini names such as `gemini-flash-latest`) | Generation config for the optimizer model. |
 | `num_iterations` | `int` | `10` | Candidate prompts to try. |
 | `batch_size` | `int` | `5` | Training examples scored per candidate. |
 
 `optimizer_model` names the model doing the rewriting, and it is independent of
 whatever model the agent under optimization runs on. The default enables
 thinking with a budget of 10240 tokens, because the rewrite is a reasoning task.
-Gemini 4 and later models get thinking level `HIGH` in place of that budget,
-unless you set a different thinking config.
+Gemini 4 and later models, and unnumbered current Gemini names such as
+`gemini-flash-latest`, get thinking level `HIGH` in place of that budget, unless
+you set a different thinking config.
 
 `batch_size` trades cost against signal. Every candidate costs `batch_size`
 agent runs, so a run costs roughly `(num_iterations + 1) * batch_size` training

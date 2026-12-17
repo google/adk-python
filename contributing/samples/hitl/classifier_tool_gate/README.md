@@ -8,7 +8,7 @@ The agent manages a small customer database through two tools: `run_sql` and `se
 
 `FunctionTool(require_confirmation=...)` decides per tool, or with code you write for each tool. A classifier decides from the arguments, so one question covers every tool: a `SELECT` through `run_sql` runs, and a `DELETE` through the same tool asks first.
 
-This sample uses `GeminiDecisionsClassifier`, which calls the Gemini Decisions API (`gemini-decision-1`) in a single forward pass, making it fast enough for a check that runs before every tool call. Set `GOOGLE_API_KEY` or `GEMINI_API_KEY` to run it, or swap in any other `BaseClassifier`, such as `LlmClassifier`, without other changes.
+This sample uses `GeminiDecisionsClassifier`, which calls the Gemini Decisions API (`gemini-decision-2`) in a single forward pass, making it fast enough for a check that runs before every tool call. Set `GOOGLE_API_KEY` or `GEMINI_API_KEY` to run it, or swap in any other `BaseClassifier`, such as `LlmClassifier`, without other changes.
 
 ## Sample Inputs
 

@@ -742,10 +742,10 @@ def _log_ingest_task_error(task: asyncio.Task[object]) -> None:
 def _should_filter_out_event(event: Event) -> bool:
   """Returns whether the event should be filtered out."""
   # Deferred: a module-level import would load the agent and flow stack too.
-  from ..flows.llm_flows.context._contents import _is_auth_event
+  from ..flows.llm_flows.context._contents import is_auth_event
 
   content = _without_thoughts(event.content)
-  return _is_empty_content(content) or _is_auth_event(event)
+  return _is_empty_content(content) or is_auth_event(event)
 
 
 def _without_thoughts(content: types.Content | None) -> types.Content | None:

@@ -1031,6 +1031,104 @@ async def test_save_artifact_rejects_reserved_user_as_session_id(
     )
 
 
+_WINDOWS_INVALID_SAVE_CASES = [
+    pytest.param({"user_id": "auth0|abc123"}, "user_id", id="auth0-user-id"),
+    pytest.param(
+        {"user_id": "google-oauth2:1234"}, "user_id", id="colon-user-id"
+    ),
+    pytest.param({"app_name": "app<1>"}, "app_name", id="app-name"),
+    pytest.param({"session_id": "s?1"}, "session_id", id="session-id"),
+    pytest.param(
+        {"filename": "meeting 10:30.txt"}, "filename", id="colon-filename"
+    ),
+    pytest.param(
+        {"filename": "user:notes/a*b.txt"}, "filename", id="user-scoped-nested"
+    ),
+]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("overrides", "field"), _WINDOWS_INVALID_SAVE_CASES)
+async def test_file_save_rejects_names_windows_cannot_store(
+    tmp_path: Path, monkeypatch, overrides, field
+):
+  """On Windows these names used to fail inside mkdir with a bare OSError."""
+  monkeypatch.setattr(file_artifact_service, "_IS_WINDOWS", True)
+  root = tmp_path / "artifacts"
+  service = FileArtifactService(root_dir=root)
+  kwargs = {
+      "app_name": "app0",
+      "user_id": "user0",
+      "session_id": "sess0",
+      "filename": "report.txt",
+      **overrides,
+  }
+
+  with pytest.raises(
+      InputValidationError, match=f"^{field} .* cannot be stored .* Windows"
+  ):
+    await service.save_artifact(**kwargs, artifact=types.Part(text="hi"))
+
+  assert not root.exists() or not any(root.rglob("*"))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("session_id", "filename"),
+    [
+        pytest.param("sess0", "user:notes/report.txt", id="user-namespace"),
+        pytest.param(
+            "s?1", "user:notes/report.txt", id="unused-invalid-session-id"
+        ),
+        pytest.param("sess0", " report.txt\n", id="surrounding-whitespace"),
+    ],
+)
+async def test_file_save_allows_names_windows_can_store(
+    tmp_path: Path, monkeypatch, session_id, filename
+):
+  """Only the parts of a name that reach the stored path are checked."""
+  monkeypatch.setattr(file_artifact_service, "_IS_WINDOWS", True)
+  service = FileArtifactService(root_dir=tmp_path / "artifacts")
+
+  version = await service.save_artifact(
+      app_name="app0",
+      user_id="user0",
+      session_id=session_id,
+      filename=filename,
+      artifact=types.Part(text="hi"),
+  )
+
+  assert version == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(os.name == "nt", reason="Windows cannot store these names.")
+@pytest.mark.parametrize(("overrides", "field"), _WINDOWS_INVALID_SAVE_CASES)
+async def test_file_save_keeps_accepting_these_names_off_windows(
+    tmp_path: Path, overrides, field
+):
+  """Other platforms store these names, so the Windows check stays out."""
+  del field
+  service = FileArtifactService(root_dir=tmp_path / "artifacts")
+  kwargs = {
+      "app_name": "app0",
+      "user_id": "user0",
+      "session_id": "sess0",
+      "filename": "report.txt",
+      **overrides,
+  }
+
+  await service.save_artifact(**kwargs, artifact=types.Part(text="hi"))
+  loaded = await service.load_artifact(
+      app_name=kwargs["app_name"],
+      user_id=kwargs["user_id"],
+      session_id=kwargs["session_id"],
+      filename=kwargs["filename"],
+  )
+
+  assert loaded is not None and loaded.text == "hi"
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("session_id", ["user", "user/x", "user\\x"])
 async def test_file_allows_reserved_user_as_session_id(
