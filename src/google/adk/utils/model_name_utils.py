@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import re
 from typing import Optional
+from typing import TYPE_CHECKING
 
 from packaging.version import InvalidVersion
 from packaging.version import Version
@@ -25,6 +26,8 @@ from typing_extensions import deprecated
 
 from .env_utils import is_env_enabled
 
+if TYPE_CHECKING:
+  from google.genai import types
 _DISABLE_GEMINI_MODEL_ID_CHECK_ENV_VAR = 'ADK_DISABLE_GEMINI_MODEL_ID_CHECK'
 
 
@@ -171,6 +174,49 @@ def _is_gemini_eap_model(model_string: Optional[str]) -> bool:
       )
       is not None
   )
+
+
+def _gemini_major_version(model_string: Optional[str]) -> Optional[int]:
+  """Returns the numeric major version of a Gemini model, or None."""
+  if not model_string or not is_gemini_model(model_string):
+    return None
+
+  model_name = extract_model_name(model_string)
+  version_string = model_name[len('gemini-') :].split('-', 1)[0]
+  try:
+    return int(Version(version_string).major)
+  except InvalidVersion:
+    return None
+
+
+def _with_gemini_4_thinking_level(
+    config: types.GenerateContentConfig,
+    *,
+    model: Optional[str],
+    default_thinking_config: types.ThinkingConfig,
+    thinking_level: types.ThinkingLevel,
+) -> types.GenerateContentConfig:
+  """Replaces the default thinking budget with `thinking_level` on Gemini 4+.
+
+  Returns `config` itself unless `model` is Gemini 4 or later and
+  `config.thinking_config` still equals `default_thinking_config`, in which
+  case it returns a copy that sets `thinking_level` instead of the budget.
+  """
+  major = _gemini_major_version(model)
+  if (
+      major is None
+      or major < 4
+      or config.thinking_config != default_thinking_config
+  ):
+    return config
+  from google.genai import types
+
+  request_config = config.model_copy(deep=True)
+  request_config.thinking_config = types.ThinkingConfig(
+      include_thoughts=default_thinking_config.include_thoughts,
+      thinking_level=thinking_level,
+  )
+  return request_config
 
 
 def _is_gemini_3_x_live(model_string: Optional[str]) -> bool:
