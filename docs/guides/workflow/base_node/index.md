@@ -106,6 +106,8 @@ Free text, empty by default. A `FunctionNode` fills it from the wrapped function
 
 With the default `False`, the node does not run again. It is marked complete and the user's resuming input becomes its output. That is what you want for a node that asked a question and only needs the answer.
 
+A tool confirmation or credential request is the exception. It pauses a tool call made by an agent the node runs in its own body, for example an `LlmAgent` whose events the node re-yields, and only that tool call can use the answer. The node therefore runs again on that answer even with `rerun_on_resume=False`, with the same consequences as `True`. To be resumed, the agent's events must keep the agent as their author: set `ctx.event_author = event.author` before re-yielding each one.
+
 With `True`, the node runs again from the top. Completed child runs are replayed from history rather than re-executed, so `ctx.run_node()` calls that already finished return their cached outputs. Anything else in the function body does happen twice, which is why the [dynamic nodes](../dynamic_nodes/index.md) guide advises keeping such a node to control flow and pushing side effects into children.
 
 When the node raised several interrupts, it runs again as soon as any one of them is answered, with the answers received so far in `ctx.resume_inputs`. To wait for all of them, yield the unanswered interrupts again; to continue with whichever answer arrives first, leave the rest unanswered.

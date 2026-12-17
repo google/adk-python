@@ -309,6 +309,57 @@ def test_cross_turn_all_resolved_rerun():
   assert result.resume_inputs == {'fc-1': 'ans'}
 
 
+def test_cross_turn_answered_tool_call_pause_reruns_node_without_rerun_on_resume():
+  """An answered tool confirmation reruns the node instead of completing it.
+
+  The answer belongs to the tool call an agent made inside the node, which only
+  gets it when the node runs again.
+  """
+  # Given an answered tool confirmation
+  recovered = _ChildScanState(
+      run_id='1',
+      interrupt_ids={'fc-1'},
+      resolved_ids={'fc-1'},
+      resolved_responses={'fc-1': {'confirmed': True}},
+      tool_call_interrupt_ids={'fc-1'},
+  )
+  node = BaseNode(name='node', rerun_on_resume=False)
+
+  # When checked
+  result = check_interception(
+      node=node,
+      recovered=recovered,
+  )
+
+  # Then it reruns with the answer instead of taking it as output
+  assert result.should_run
+  assert result.output is None
+  assert result.resume_inputs == {'fc-1': {'confirmed': True}}
+
+
+def test_cross_turn_partly_answered_tool_call_pauses_rerun_node_without_rerun_on_resume():
+  """A tool confirmation answered while another waits reruns the node."""
+  # Given one answered and one open tool confirmation
+  recovered = _ChildScanState(
+      run_id='1',
+      interrupt_ids={'fc-1', 'fc-2'},
+      resolved_ids={'fc-1'},
+      resolved_responses={'fc-1': 'ans'},
+      tool_call_interrupt_ids={'fc-1', 'fc-2'},
+  )
+  node = BaseNode(name='node', rerun_on_resume=False)
+
+  # When checked
+  result = check_interception(
+      node=node,
+      recovered=recovered,
+  )
+
+  # Then it reruns with the answered input
+  assert result.should_run
+  assert result.resume_inputs == {'fc-1': 'ans'}
+
+
 @pytest.mark.parametrize('finished_after_resume', [False, True])
 def test_cross_turn_no_outcome_static_vs_dynamic_run(
     finished_after_resume: bool,
