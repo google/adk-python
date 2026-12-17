@@ -248,21 +248,14 @@ def load_web_page(url: str) -> str:
   Returns:
       str: The text content of the url.
   """
-  try:
-    from bs4 import BeautifulSoup
-    import lxml  # noqa: F401 -- verify lxml is available for the parser
-  except ImportError as e:
-    raise ImportError(
-        'load_web_page requires the "beautifulsoup4" and "lxml" packages. '
-        'Install them with: pip install google-adk[extensions]'
-    ) from e
-
   # Requests are issued with allow_redirects=False to prevent SSRF attacks via
   # redirection, and the response body is capped to bound memory usage.
   try:
     content = _fetch_content(url)
   except (ValueError, requests.RequestException):
     return _failed_to_fetch_message(url)
+
+  from bs4 import BeautifulSoup
 
   soup = BeautifulSoup(content, 'lxml')
   text = soup.get_text(separator='\n', strip=True)

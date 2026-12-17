@@ -201,7 +201,8 @@ def _resolve_direct_addresses(hostname: str) -> tuple[_ResolvedAddress, ...]:
 
 def _get_proxy_url(url: str) -> str | None:
   proxies = get_environ_proxies(url)
-  return select_proxy(url, proxies)
+  proxy = select_proxy(url, proxies)
+  return proxy if isinstance(proxy, str) else None
 
 
 def _reject_blocked_proxied_hostname(hostname: str) -> None:

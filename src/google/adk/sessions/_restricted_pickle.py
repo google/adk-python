@@ -127,9 +127,8 @@ def _walk_model_tree(roots: list[Any]) -> set[tuple[str, str]]:
     try:
       if issubclass(annotation, BaseModel):
         allowed.add((annotation.__module__, annotation.__qualname__))
-        stack.extend(
-            field.annotation for field in annotation.model_fields.values()
-        )
+        model_fields = getattr(annotation, "model_fields", {})
+        stack.extend(field.annotation for field in model_fields.values())
       elif issubclass(annotation, Enum):
         allowed.add((annotation.__module__, annotation.__qualname__))
     except TypeError:

@@ -85,11 +85,14 @@ def _validate_subquery(
 ) -> Optional[dict[str, Any]]:
   """Dry runs a subquery and validates it is a SELECT statement."""
   try:
+    user_agent: list[str] = [caller_id]
+    if settings and settings.application_name:
+      user_agent.insert(0, settings.application_name)
     bq_client = client.get_bigquery_client(
         project=project_id,
         credentials=credentials,
         location=settings.location,
-        user_agent=[settings.application_name, caller_id],
+        user_agent=user_agent,
     )
     bq_job_labels = (
         settings.job_labels.copy() if settings and settings.job_labels else {}
@@ -146,11 +149,14 @@ def _execute_sql(
       }
 
     # Get BigQuery client
+    user_agent: list[str] = [caller_id]
+    if settings and settings.application_name:
+      user_agent.insert(0, settings.application_name)
     bq_client = client.get_bigquery_client(
         project=project_id,
         credentials=credentials,
         location=settings.location,
-        user_agent=[settings.application_name, caller_id],
+        user_agent=user_agent,
     )
 
     # BigQuery connection properties where applicable
@@ -1428,6 +1434,8 @@ def detect_anomalies(
           }
   """
   try:
+    if horizon is None:
+      raise TypeError("horizon cannot be None")
     horizon = int(horizon)
   except (TypeError, ValueError):
     return {
@@ -1436,6 +1444,8 @@ def detect_anomalies(
     }
 
   try:
+    if anomaly_prob_threshold is None:
+      raise TypeError("anomaly_prob_threshold cannot be None")
     anomaly_prob_threshold = float(anomaly_prob_threshold)
   except (TypeError, ValueError):
     return {
