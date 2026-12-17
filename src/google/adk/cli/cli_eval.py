@@ -767,40 +767,50 @@ def _wrap_to_width(line: str, width: int) -> list[str]:
   """
   if all(_char_width(char) == 1 for char in line):
     return textwrap.wrap(line, width)
-  lines = []
+  lines: list[str] = []
   current = ""
+  # Widths are kept as running totals, so long text without spaces (e.g.
+  # Chinese or Japanese) wraps in linear time.
+  current_width = 0
   for chunk in _WRAP_CHUNK.findall(line.expandtabs()):
     if chunk.isascii() and chunk.isspace():
       # Like `textwrap`, keep whitespace inside a line and at the start of the
       # value, and drop it where a line breaks.
       if current or not lines:
         current += " " * len(chunk)
+        current_width += len(chunk)
       continue
-    if current.strip(" ") and (
-        _display_width(current) + _display_width(chunk) > width
-    ):
+    chunk_width = _display_width(chunk)
+    if current.strip(" ") and current_width + chunk_width > width:
       lines.append(current.rstrip(" "))
-      current = ""
+      current, current_width = "", 0
     # A word wider than what is left of the line, e.g. Chinese or Japanese text,
     # which has no spaces, is broken where the line is full.
-    while _display_width(current) + _display_width(chunk) > width:
-      head = ""
-      space_left = width - _display_width(current)
-      for char in chunk:
-        if _display_width(head) + _char_width(char) > space_left:
+    start = 0
+    while current_width + chunk_width > width:
+      space_left = width - current_width
+      end, head_width = start, 0
+      while end < len(chunk):
+        char_width = _char_width(chunk[end])
+        if head_width + char_width > space_left:
           break
-        head += char
-      if not head and current:
+        head_width += char_width
+        end += 1
+      if end == start and current:
         # Only indentation is left on this line and the next character does
         # not fit after it: drop the indentation.
-        current = ""
+        current, current_width = "", 0
         continue
-      # A character wider than the whole line still goes on a line of its own.
-      head = head or chunk[0]
-      lines.append(current + head)
-      chunk = chunk[len(head) :]
-      current = ""
-    current += chunk
+      if end == start:
+        # A character wider than the whole line still goes on a line of its
+        # own.
+        end, head_width = start + 1, _char_width(chunk[start])
+      lines.append(current + chunk[start:end])
+      chunk_width -= head_width
+      start = end
+      current, current_width = "", 0
+    current += chunk[start:]
+    current_width += chunk_width
   if current.strip(" "):
     lines.append(current.rstrip(" "))
   return lines

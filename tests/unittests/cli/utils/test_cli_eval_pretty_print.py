@@ -471,6 +471,53 @@ def test_invocation_details_break_text_without_spaces_by_columns(capsys):
   assert "".join(line[30:] for line in lines) == text
 
 
+def test_invocation_details_give_combining_marks_no_width(capsys):
+  """A combining mark takes no column, so NFD text fills a line like NFC."""
+  text = unicodedata.normalize("NFD", "café ") * 30
+
+  lines = _printed_prompt(capsys, text)
+
+  # Each `café` takes 4 columns: 16 of them and their spaces fill 79 of 80.
+  assert [len(line[30:].split()) for line in lines] == [16, 14]
+
+
+def test_invocation_details_align_a_wide_metric_name_by_columns(capsys):
+  """A custom metric named in Korean starts its value at column 30."""
+  metric = EvalMetricResult(
+      metric_name="응답_품질",
+      score=0.9,
+      eval_status=EvalStatus.PASSED,
+  )
+  eval_result = EvalCaseResult(
+      eval_set_id="eval-set",
+      eval_id="eval-id",
+      final_eval_status=EvalStatus.PASSED,
+      overall_eval_metric_results=[],
+      eval_metric_result_per_invocation=[
+          EvalMetricResultPerInvocation(
+              actual_invocation=Invocation(
+                  user_content=genai_types.Content(
+                      parts=[genai_types.Part(text="hi")]
+                  )
+              ),
+              eval_metric_results=[metric],
+          )
+      ],
+      session_id="session-id",
+  )
+
+  pretty_print_eval_result(eval_result)
+
+  line = next(
+      line
+      for line in capsys.readouterr().out.splitlines()
+      if line.startswith("  응답_품질:")
+  )
+  value = _format_metric_cell(metric)
+  assert line.endswith(value)
+  assert _columns(line[: -len(value)]) == 30
+
+
 def _run_result(
     *, repetition_index: int | None, score: float, eval_status: EvalStatus
 ) -> EvalCaseResult:
