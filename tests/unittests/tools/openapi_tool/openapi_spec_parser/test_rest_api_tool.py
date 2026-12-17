@@ -1370,8 +1370,15 @@ class TestRestApiTool:
 
       assert result == {"result": "success"}
 
+  @pytest.mark.parametrize(
+      "base_url",
+      [
+          "https://integrations.googleapis.com",
+          "https://integrations.mtls.googleapis.com",
+      ],
+  )
   def test_prepare_request_params_extracts_embedded_query_params(
-      self, sample_auth_credential, sample_auth_scheme
+      self, sample_auth_credential, sample_auth_scheme, base_url
   ):
     """Test that query params embedded in the URL path are extracted.
 
@@ -1388,7 +1395,7 @@ class TestRestApiTool:
         "#POST_files"
     )
     endpoint = OperationEndpoint(
-        base_url="https://integrations.googleapis.com",
+        base_url=base_url,
         path=integration_path,
         method="POST",
     )
@@ -1412,7 +1419,7 @@ class TestRestApiTool:
     assert "?" not in request_params["url"]
     assert "#" not in request_params["url"]
     assert request_params["url"] == (
-        "https://integrations.googleapis.com"
+        f"{base_url}"
         "/v2/projects/my-proj/locations/us-central1"
         "/integrations/ExecuteConnection:execute"
     )
