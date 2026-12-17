@@ -35,7 +35,7 @@ from ...events._interrupts import extract_event_interrupt_ids
 from ...events._interrupts import is_interrupt_event
 from ...events._node_path_builder import NodePathBuilder
 from ...events.event import Event
-from ...flows.llm_flows.tools._functions import _collect_function_call_ids
+from ...flows.llm_flows.tools._functions import collect_function_call_ids
 from ...utils._function_call_names import REQUEST_INPUT_FUNCTION_CALL_NAME
 from ...utils._schema_utils import _strip_json_code_fence
 from ...utils._schema_utils import is_type_schema
@@ -388,7 +388,7 @@ def _reconstruct_node_states(
         return base_path
       return None
 
-  tool_call_ids = _collect_function_call_ids(events)
+  tool_call_ids = collect_function_call_ids(events)
   for event in events:
     if invocation_id and event.invocation_id != invocation_id:
       continue

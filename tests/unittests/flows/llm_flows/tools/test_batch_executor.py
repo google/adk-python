@@ -30,7 +30,7 @@ from google.adk.flows.llm_flows.core import _function_call_postprocessor
 from google.adk.flows.llm_flows.core._resume import decide_step_resume
 from google.adk.flows.llm_flows.core._resume import ResumeAction
 from google.adk.flows.llm_flows.tools import _batch_executor as _batch_tool_executor
-from google.adk.flows.llm_flows.tools._caller import _PreparedFunctionCall
+from google.adk.flows.llm_flows.tools._caller import PreparedFunctionCall
 from google.adk.tools.base_tool import BaseTool
 from google.adk.tools.function_tool import FunctionTool
 from google.adk.tools.tool_confirmation import ToolConfirmation
@@ -268,14 +268,14 @@ _probe: contextvars.ContextVar[str] = contextvars.ContextVar(
 )
 
 
-def _prepared_call_with_snapshot(value: str) -> _PreparedFunctionCall:
+def _prepared_call_with_snapshot(value: str) -> PreparedFunctionCall:
   """Builds a prepared call whose snapshot has `_probe` set to `value`."""
 
   def take_snapshot() -> contextvars.Context:
     _probe.set(value)
     return contextvars.copy_context()
 
-  return _PreparedFunctionCall(
+  return PreparedFunctionCall(
       function_call=types.FunctionCall(name='t', id='call-1', args={}),
       tool=BaseTool(name='t', description='desc'),
       tool_context=mock.create_autospec(ToolContext, instance=True),
@@ -345,7 +345,7 @@ async def test_execute_prepared_function_calls_sets_live_session_id_and_merges()
   )
   call_executor = mock.AsyncMock(side_effect=[ev1, ev2])
 
-  merged = await _batch_tool_executor._execute_prepared_function_calls(
+  merged = await _batch_tool_executor.execute_prepared_function_calls(
       mock_ic,
       [prepared_1, prepared_2],
       call_executor=call_executor,
@@ -478,7 +478,7 @@ async def test_execute_prepared_calls_abort_stashing(
     done_count = 0
     fast_done = asyncio.Event()
 
-    async def run_cancel(prepared: _PreparedFunctionCall) -> Event | None:
+    async def run_cancel(prepared: PreparedFunctionCall) -> Event | None:
       nonlocal done_count
       if prepared is calls[4]:
         await asyncio.Event().wait()
@@ -498,7 +498,7 @@ async def test_execute_prepared_calls_abort_stashing(
       return _response_event(FINISH_TASK_TOOL_NAME)
 
     batch_task = asyncio.create_task(
-        _batch_tool_executor._execute_prepared_function_calls(
+        _batch_tool_executor.execute_prepared_function_calls(
             mock_ic, calls, call_executor=run_cancel
         )
     )
@@ -513,7 +513,7 @@ async def test_execute_prepared_calls_abort_stashing(
     )
     fast_done = asyncio.Event()
 
-    async def run_err(prepared: _PreparedFunctionCall) -> Event | None:
+    async def run_err(prepared: PreparedFunctionCall) -> Event | None:
       if prepared is c1:
         fast_done.set()
         return _response_event('plain')
@@ -522,11 +522,11 @@ async def test_execute_prepared_calls_abort_stashing(
       raise RuntimeError('boom')
 
     with pytest.raises(RuntimeError, match='boom') as exc_info:
-      await _batch_tool_executor._execute_prepared_function_calls(
+      await _batch_tool_executor.execute_prepared_function_calls(
           mock_ic, [c1, c2], call_executor=run_err
       )
     assert (
-        _batch_tool_executor._pop_kept_function_response_event(exc_info.value)
+        _batch_tool_executor.pop_kept_function_response_event(exc_info.value)
         is None
     )
   else:
@@ -534,13 +534,13 @@ async def test_execute_prepared_calls_abort_stashing(
         'c2'
     )
 
-    async def run_normal(prepared: _PreparedFunctionCall) -> Event | None:
+    async def run_normal(prepared: PreparedFunctionCall) -> Event | None:
       if prepared is c1:
         return _response_event('plain', state_delta={'k': 'v'})
       mock_ic.is_aborted = True
       return _response_event('second', transfer_to_agent='other')
 
-    merged = await _batch_tool_executor._execute_prepared_function_calls(
+    merged = await _batch_tool_executor.execute_prepared_function_calls(
         mock_ic, [c1, c2], call_executor=run_normal
     )
     assert merged is not None
@@ -590,7 +590,7 @@ async def test_execute_and_postprocess_preserve_completed_responses_on_node_inte
   fast_runs = 0
   slow_runs = 0
 
-  async def run_one(prepared: _PreparedFunctionCall) -> Event | None:
+  async def run_one(prepared: PreparedFunctionCall) -> Event | None:
     nonlocal fast_runs, slow_runs
     if prepared is prepared_1:
       fast_runs += 1
@@ -608,7 +608,7 @@ async def test_execute_and_postprocess_preserve_completed_responses_on_node_inte
         for p in (prepared_1, prepared_2)
         if not call_ids or p.function_call.id in call_ids
     ]
-    return await _batch_tool_executor._execute_prepared_function_calls(
+    return await _batch_tool_executor.execute_prepared_function_calls(
         ic, active_prepared, call_executor=run_one
     )
 
