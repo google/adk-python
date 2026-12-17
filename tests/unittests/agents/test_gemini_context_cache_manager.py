@@ -21,8 +21,8 @@ from unittest.mock import MagicMock
 from unittest.mock import patch
 
 from google.adk.agents.context_cache_config import ContextCacheConfig
-from google.adk.models.cache_metadata import CacheMetadata
 from google.adk.models import gemini_context_cache_manager
+from google.adk.models.cache_metadata import CacheMetadata
 from google.adk.models.gemini_context_cache_manager import GeminiContextCacheManager
 from google.adk.models.llm_request import LlmRequest
 from google.adk.models.llm_response import LlmResponse
