@@ -147,13 +147,13 @@ class ContextCacheRequestProcessor(BaseLlmRequestProcessor):
           # Same invocation or no active cache - return copy as-is
           cache_metadata = event.cache_metadata.model_copy()
 
-      # Look for previous prompt token count (from actual LLM response events)
-      if (
-          previous_token_count is None
-          and event.usage_metadata
-          and event.usage_metadata.prompt_token_count is not None
-      ):
-        previous_token_count = event.usage_metadata.prompt_token_count
+      # Look for previous prompt token count (from actual LLM response events).
+      # On multi-hop continuations, prompt_token_count totals input tokens
+      # across all hops; initial_prompt_token_count reports the first hop's
+      # prompt size and falls back to prompt_token_count on single-hop
+      # responses.
+      if previous_token_count is None and event.usage_metadata is not None:
+        previous_token_count = event.usage_metadata.initial_prompt_token_count
 
       # Stop early if we found both pieces of information
       if cache_metadata is not None and previous_token_count is not None:

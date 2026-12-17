@@ -108,9 +108,10 @@ which are `adk_request_credential`, `adk_request_confirmation`,
 
 When the model calls an MCP tool, the toolset sends the call to the server and
 returns the server's result to the model. The toolset pools its sessions with
-the server by the headers they send. Calls with the same headers share a
-session, and calls with different headers, such as calls made on behalf of two
-users with different tokens, get separate sessions.
+the server by the headers they send and the running event loop. Calls with the
+same headers on the same event loop share a session, and calls with different
+headers, such as calls made on behalf of two users with different tokens, get
+separate sessions.
 
 If the server reports an error, or the call fails for another reason, the model
 receives an error message as the tool result and the agent keeps running. ADK
@@ -185,6 +186,24 @@ invisible, or stays visible, until the cached entry expires. Choose the TTL as
 the longest time you can accept a stale list. The toolset keeps a separate
 cached list for each set of request headers, so users with different credentials
 never share an entry, and the cache holds at most 64 entries.
+
+### Send output schemas
+
+When a server tool declares an `outputSchema` and `JSON_SCHEMA_FOR_FUNC_DECL`
+is enabled, which is the default, ADK sends it to the model as the
+declaration's `response_json_schema`. By default, ADK drops any output schema
+that serializes to more than 16,384 characters, because large server-generated
+schemas can push a request past the model's input token limit, and logs a
+warning the first time it drops one for each tool. Set
+`include_output_schema=True` to send every output schema whatever its size, or
+`include_output_schema=False` to never send one, for any model.
+
+Model APIs without a field for a tool's result schema, such as Anthropic and
+OpenAI, get the schema appended to the tool description instead. LiteLLM does
+this by default. The Anthropic and OpenAI adapters do it only when the
+`TOOL_OUTPUT_SCHEMA_IN_DESCRIPTION` feature is on, for example with
+`ADK_ENABLE_TOOL_OUTPUT_SCHEMA_IN_DESCRIPTION=1`. The OpenAI and LiteLLM
+adapters omit a schema that would push the description past 1,024 characters.
 
 ### Authenticate the connection
 

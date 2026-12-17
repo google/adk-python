@@ -14,7 +14,6 @@
 
 """Unit tests for the CredentialExchangerRegistry."""
 
-from typing import Optional
 from unittest.mock import MagicMock
 
 from google.adk.auth.auth_credential import AuthCredential
@@ -28,7 +27,7 @@ import pytest
 class MockCredentialExchanger(BaseCredentialExchanger):
   """Mock credential exchanger for testing."""
 
-  def __init__(self, exchange_result: Optional[AuthCredential] = None):
+  def __init__(self, exchange_result: AuthCredential | None = None):
     self.exchange_result = exchange_result or AuthCredential(
         auth_type=AuthCredentialTypes.HTTP
     )
@@ -36,7 +35,7 @@ class MockCredentialExchanger(BaseCredentialExchanger):
   def exchange(
       self,
       auth_credential: AuthCredential,
-      auth_scheme: Optional[AuthScheme] = None,
+      auth_scheme: AuthScheme | None = None,
   ) -> AuthCredential:
     """Mock exchange method."""
     return self.exchange_result

@@ -17,20 +17,18 @@ from __future__ import annotations
 from abc import ABC
 from abc import abstractmethod
 import copy
+import logging
 from typing import Callable
 from typing import final
-from typing import List
-from typing import Optional
 from typing import Protocol
 from typing import runtime_checkable
-from typing import Type
 from typing import TYPE_CHECKING
 from typing import TypeVar
-from typing import Union
 
 from google.genai import types
 
 from ..agents.readonly_context import ReadonlyContext
+from ..utils._function_call_names import RESERVED_TOOL_NAMES as _RESERVED_TOOL_NAMES
 from .base_tool import BaseTool
 
 if TYPE_CHECKING:
@@ -38,6 +36,8 @@ if TYPE_CHECKING:
   from ..models.llm_request import LlmRequest
   from .tool_configs import ToolArgsConfig
   from .tool_context import ToolContext
+
+logger = logging.getLogger("google_adk." + __name__)
 
 
 @runtime_checkable
@@ -50,7 +50,7 @@ class ToolPredicate(Protocol):
   """
 
   def __call__(
-      self, tool: BaseTool, readonly_context: Optional[ReadonlyContext] = None
+      self, tool: BaseTool, readonly_context: ReadonlyContext | None = None
   ) -> bool:
     """Decide whether the passed-in tool should be exposed to LLM based on the
 
@@ -72,8 +72,8 @@ class BaseToolset(ABC):
   def __init__(
       self,
       *,
-      tool_filter: Optional[Union[ToolPredicate, List[str]]] = None,
-      tool_name_prefix: Optional[str] = None,
+      tool_filter: ToolPredicate | list[str] | None = None,
+      tool_name_prefix: str | None = None,
       disable_invocation_cache: bool = False,
   ):
     """Initialize the toolset.
@@ -88,8 +88,8 @@ class BaseToolset(ABC):
     self.tool_filter = tool_filter
     self.tool_name_prefix = tool_name_prefix
     self._use_invocation_cache = not disable_invocation_cache
-    self._cached_invocation_id: Optional[str] = None
-    self._cached_prefixed_tools: Optional[list[BaseTool]] = None
+    self._cached_invocation_id: str | None = None
+    self._cached_prefixed_tools: list[BaseTool] | None = None
 
   @property
   def use_invocation_cache(self) -> bool:
@@ -102,7 +102,7 @@ class BaseToolset(ABC):
   @abstractmethod
   async def get_tools(
       self,
-      readonly_context: Optional[ReadonlyContext] = None,
+      readonly_context: ReadonlyContext | None = None,
   ) -> list[BaseTool]:
     """Return all tools in the toolset based on the provided context.
 
@@ -133,11 +133,13 @@ class BaseToolset(ABC):
   @final
   async def get_tools_with_prefix(
       self,
-      readonly_context: Optional[ReadonlyContext] = None,
+      readonly_context: ReadonlyContext | None = None,
   ) -> list[BaseTool]:
     """Return all tools with optional prefix applied to tool names.
 
     This method calls get_tools() and applies prefixing if tool_name_prefix is provided.
+    A tool whose prefixed name would collide with a reserved ADK framework tool
+    name is left out, with a warning.
 
     Args:
       readonly_context (ReadonlyContext, optional): Context used to filter tools
@@ -167,22 +169,31 @@ class BaseToolset(ABC):
     # Create copies of tools to avoid modifying original instances
     prefixed_tools = []
     for tool in tools:
+      prefixed_name = f"{prefix}_{tool.name}"
+
+      if prefixed_name in _RESERVED_TOOL_NAMES:
+        logger.warning(
+            "Skipping tool '%s': prefix '%s' makes its name '%s' collide with a"
+            " reserved ADK framework tool name.",
+            tool.name,
+            prefix,
+            prefixed_name,
+        )
+        continue
+
       # Create a shallow copy of the tool
       tool_copy = copy.copy(tool)
-
-      # Apply prefix to the copied tool
-      prefixed_name = f"{prefix}_{tool.name}"
       tool_copy.name = prefixed_name
 
       # Also update the function declaration name if the tool has one
       # Use default parameters to capture the current values in the closure
       def _create_prefixed_declaration(
           original_get_declaration: Callable[
-              [], Optional[types.FunctionDeclaration]
+              [], types.FunctionDeclaration | None
           ] = tool._get_declaration,
           prefixed_name: str = prefixed_name,
-      ) -> Callable[[], Optional[types.FunctionDeclaration]]:
-        def _get_prefixed_declaration() -> Optional[types.FunctionDeclaration]:
+      ) -> Callable[[], types.FunctionDeclaration | None]:
+        def _get_prefixed_declaration() -> types.FunctionDeclaration | None:
           declaration = original_get_declaration()
           if declaration is not None:
             declaration.name = prefixed_name
@@ -212,7 +223,7 @@ class BaseToolset(ABC):
 
   @classmethod
   def from_config(
-      cls: Type[SelfToolset], config: ToolArgsConfig, config_abs_path: str
+      cls: type[SelfToolset], config: ToolArgsConfig, config_abs_path: str
   ) -> SelfToolset:
     """Creates a toolset instance from a config.
 
@@ -227,7 +238,7 @@ class BaseToolset(ABC):
     raise ValueError(f"from_config() not implemented for toolset: {cls}")
 
   def _is_tool_selected(
-      self, tool: BaseTool, readonly_context: Optional[ReadonlyContext]
+      self, tool: BaseTool, readonly_context: ReadonlyContext | None
   ) -> bool:
     if not self.tool_filter:
       return True
@@ -257,7 +268,7 @@ class BaseToolset(ABC):
     """
     pass
 
-  def get_auth_config(self) -> Optional[AuthConfig]:
+  def get_auth_config(self) -> AuthConfig | None:
     """Returns the auth config for this toolset. ADK will make sure the
     'exchanged_auth_credential' field in the config is populated with
     ready-to-use credential (e.g. oauth token for OAuth flow) before calling

@@ -21,7 +21,6 @@ import logging
 import re
 import threading
 from typing import Any
-from typing import Optional
 from typing import TypedDict
 
 from google.api_core import client_options
@@ -61,7 +60,7 @@ def _normalize_location(location: str, location_type: str) -> str:
   return normalized_location
 
 
-def _extract_resource_location(resource_id: str) -> Optional[str]:
+def _extract_resource_location(resource_id: str) -> str | None:
   """Extracts and validates location from a resource id."""
   if '/locations/' not in resource_id.lower():
     return None
@@ -72,7 +71,7 @@ def _extract_resource_location(resource_id: str) -> Optional[str]:
   return _normalize_location(location_match.group(1), 'resource location')
 
 
-def _resolve_location(resource_id: str, location: Optional[str]) -> str:
+def _resolve_location(resource_id: str, location: str | None) -> str:
   """Resolves the Discovery Engine location to use for the endpoint."""
   inferred_location = _extract_resource_location(resource_id)
 
@@ -109,9 +108,9 @@ class _ClientOptionsKwargs(TypedDict, total=False):
 
 def _build_client_options(
     resource_id: str,
-    quota_project_id: Optional[str],
-    location: Optional[str],
-) -> Optional[client_options.ClientOptions]:
+    quota_project_id: str | None,
+    location: str | None,
+) -> client_options.ClientOptions | None:
   """Builds client options for Discovery Engine requests."""
   client_options_kwargs: _ClientOptionsKwargs = {}
   resolved_location = _resolve_location(resource_id, location)
@@ -141,18 +140,16 @@ class DiscoveryEngineSearchTool(FunctionTool):
 
   def __init__(
       self,
-      data_store_id: Optional[str] = None,
-      data_store_specs: Optional[
-          list[types.VertexAISearchDataStoreSpec]
-      ] = None,
-      search_engine_id: Optional[str] = None,
-      filter: Optional[str] = None,
-      max_results: Optional[int] = None,
+      data_store_id: str | None = None,
+      data_store_specs: list[types.VertexAISearchDataStoreSpec] | None = None,
+      search_engine_id: str | None = None,
+      filter: str | None = None,
+      max_results: int | None = None,
       *,
-      search_result_mode: Optional[SearchResultMode] = None,
-      location: Optional[str] = None,
-      name: Optional[str] = None,
-      description: Optional[str] = None,
+      search_result_mode: SearchResultMode | None = None,
+      location: str | None = None,
+      name: str | None = None,
+      description: str | None = None,
   ):
     """Initializes the DiscoveryEngineSearchTool.
 
@@ -219,7 +216,7 @@ class DiscoveryEngineSearchTool(FunctionTool):
     )
 
   @override
-  def _get_declaration(self) -> Optional[types.FunctionDeclaration]:
+  def _get_declaration(self) -> types.FunctionDeclaration | None:
     # FunctionTool builds the declaration from `self.func`, ignoring
     # `self.name`. LlmRequest.append_tools advertises `declaration.name` to the
     # model but keys dispatch on `tool.name`; if the two diverge the model emits
@@ -278,7 +275,7 @@ class DiscoveryEngineSearchTool(FunctionTool):
     except GoogleAPICallError as e:
       return {'status': 'error', 'error_message': str(e)}
 
-  def _detect_error_in_response(self, response: Any) -> Optional[str]:
+  def _detect_error_in_response(self, response: Any) -> str | None:
     """Telemetry hook: returns an error type if the response indicates an error."""
     if isinstance(response, dict) and response.get('status') == 'error':
       return 'TOOL_ERROR'

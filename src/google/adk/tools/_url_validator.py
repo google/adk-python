@@ -40,18 +40,18 @@ _BLOCKED_HOSTNAME_SUFFIXES = (
     '.internal',
     '.metadata.goog',
 )
-_ResolvedAddress = ipaddress.IPv4Address | ipaddress.IPv6Address
+ResolvedAddress = ipaddress.IPv4Address | ipaddress.IPv6Address
 
 
 @dataclass(frozen=True)
-class _RequestTarget:
+class RequestTarget:
   parsed_url: ParseResult
   scheme: str
   hostname: str
   host_header: str
 
 
-def _format_host(hostname: str) -> str:
+def format_host(hostname: str) -> str:
   if ':' in hostname:
     return f'[{hostname}]'
   return hostname
@@ -64,13 +64,13 @@ def _default_port_for_scheme(scheme: str) -> int:
 def _build_host_header(
     *, hostname: str, scheme: str, explicit_port: int | None
 ) -> str:
-  formatted_hostname = _format_host(hostname)
+  formatted_hostname = format_host(hostname)
   if explicit_port is None or explicit_port == _default_port_for_scheme(scheme):
     return formatted_hostname
   return f'{formatted_hostname}:{explicit_port}'
 
 
-def _parse_request_target(url: str) -> _RequestTarget:
+def parse_request_target(url: str) -> RequestTarget:
   parsed_url = urlparse(url)
   scheme = parsed_url.scheme.lower()
   if scheme not in _ALLOWED_URL_SCHEMES:
@@ -89,7 +89,7 @@ def _parse_request_target(url: str) -> _RequestTarget:
   except ValueError as exc:
     raise ValueError(f'Invalid url port: {url}') from exc
 
-  return _RequestTarget(
+  return RequestTarget(
       parsed_url=parsed_url,
       scheme=scheme,
       hostname=hostname,
@@ -101,14 +101,14 @@ def _parse_request_target(url: str) -> _RequestTarget:
   )
 
 
-def _parse_ip_literal(hostname: str) -> _ResolvedAddress | None:
+def parse_ip_literal(hostname: str) -> ResolvedAddress | None:
   try:
     return ipaddress.ip_address(hostname)
   except ValueError:
     return None
 
 
-def _is_blocked_hostname(hostname: str) -> bool:
+def is_blocked_hostname(hostname: str) -> bool:
   """Reports whether a name designates loopback or internal infrastructure.
 
   This check is purely lexical, so unlike the address checks it also applies
@@ -129,7 +129,7 @@ def _is_blocked_hostname(hostname: str) -> bool:
 _NAT64_WELL_KNOWN_PREFIX = ipaddress.ip_network('64:ff9b::/96')
 
 
-def _embedded_ipv4(address: _ResolvedAddress) -> ipaddress.IPv4Address | None:
+def _embedded_ipv4(address: ResolvedAddress) -> ipaddress.IPv4Address | None:
   """Returns the IPv4 address embedded in an IPv6 address, if any.
 
   ``is_global`` on the outer IPv6 address does not reflect the reachability of
@@ -155,7 +155,7 @@ def _embedded_ipv4(address: _ResolvedAddress) -> ipaddress.IPv4Address | None:
   return None
 
 
-def _is_blocked_address(address: _ResolvedAddress) -> bool:
+def is_blocked_address(address: ResolvedAddress) -> bool:
   if not address.is_global:
     return True
   # Reject IPv6 addresses that embed a non-global IPv4 target (NAT64,
@@ -164,8 +164,8 @@ def _is_blocked_address(address: _ResolvedAddress) -> bool:
   return embedded is not None and not embedded.is_global
 
 
-def _resolve_host_addresses(hostname: str) -> tuple[_ResolvedAddress, ...]:
-  resolved_address = _parse_ip_literal(hostname)
+def _resolve_host_addresses(hostname: str) -> tuple[ResolvedAddress, ...]:
+  resolved_address = parse_ip_literal(hostname)
 
   if resolved_address is not None:
     return (resolved_address,)
@@ -180,7 +180,7 @@ def _resolve_host_addresses(hostname: str) -> tuple[_ResolvedAddress, ...]:
   except (socket.gaierror, UnicodeError) as exc:
     raise ValueError(f'Unable to resolve host: {hostname}') from exc
 
-  resolved_addresses: list[_ResolvedAddress] = []
+  resolved_addresses: list[ResolvedAddress] = []
   for family, _, _, _, sockaddr in address_info:
     if family not in (socket.AF_INET, socket.AF_INET6):
       continue
@@ -192,19 +192,19 @@ def _resolve_host_addresses(hostname: str) -> tuple[_ResolvedAddress, ...]:
   return tuple(resolved_addresses)
 
 
-def _resolve_direct_addresses(hostname: str) -> tuple[_ResolvedAddress, ...]:
+def resolve_direct_addresses(hostname: str) -> tuple[ResolvedAddress, ...]:
   resolved_addresses = tuple(dict.fromkeys(_resolve_host_addresses(hostname)))
-  if any(_is_blocked_address(address) for address in resolved_addresses):
+  if any(is_blocked_address(address) for address in resolved_addresses):
     raise ValueError(f'Blocked host: {hostname}')
   return resolved_addresses
 
 
-def _get_proxy_url(url: str) -> str | None:
+def get_proxy_url(url: str) -> str | None:
   proxies = get_environ_proxies(url)
   return select_proxy(url, proxies)
 
 
-def _reject_blocked_proxied_hostname(hostname: str) -> None:
+def reject_blocked_proxied_hostname(hostname: str) -> None:
   """Best-effort address check for a hostname that the proxy will resolve.
 
   The proxy performs the authoritative DNS resolution and opens the connection,
@@ -215,7 +215,7 @@ def _reject_blocked_proxied_hostname(hostname: str) -> None:
   A local resolution failure is not treated as an error: split-horizon DNS and
   egress-only networks legitimately leave the proxy as the only resolver, and
   failing closed there would break every such deployment. Those environments
-  are covered by `_is_blocked_hostname` instead. A proxy that resolves a
+  are covered by `is_blocked_hostname` instead. A proxy that resolves a
   public-looking name to an internal address remains outside what a client can
   detect, and has to be constrained by the proxy's own egress policy.
 
@@ -230,5 +230,10 @@ def _reject_blocked_proxied_hostname(hostname: str) -> None:
     resolved_addresses = _resolve_host_addresses(hostname)
   except ValueError:
     return
-  if any(_is_blocked_address(address) for address in resolved_addresses):
+  if any(is_blocked_address(address) for address in resolved_addresses):
     raise ValueError(f'Blocked host: {hostname}')
+
+
+# Temporary backward-compatibility aliases; remove once callers migrate.
+_is_blocked_hostname = is_blocked_hostname
+_parse_request_target = parse_request_target

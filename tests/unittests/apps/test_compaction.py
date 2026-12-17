@@ -32,8 +32,10 @@ from google.adk.events.event_actions import EventActions
 from google.adk.events.event_actions import EventCompaction
 from google.adk.flows.llm_flows import contents as _contents
 from google.adk.sessions.base_session_service import BaseSessionService
+from google.adk.sessions.in_memory_session_service import InMemorySessionService
 from google.adk.sessions.session import Session
 from google.adk.tools.tool_confirmation import ToolConfirmation
+from google.genai import _extra_utils as genai_extra_utils
 from google.genai import errors as genai_errors
 from google.genai import types
 from google.genai.types import Content
@@ -3261,3 +3263,175 @@ async def test_compaction_cancels_inflight_summarizer_on_abort(
     assert not await asyncio.wait_for(task, timeout=0.5)
     assert cancelled.is_set()
   svc.append_event.assert_not_called()
+
+
+def _merge_continuation_usage(
+    hop0_prompt_tokens: int, hop1_prompt_tokens: int
+) -> types.GenerateContentResponseUsageMetadata:
+  """Merges two continuation hops with the GenAI SDK's real model merger."""
+  hop0 = types.GenerateContentResponseUsageMetadata(
+      prompt_token_count=hop0_prompt_tokens,
+      candidates_token_count=65_000,
+      total_token_count=hop0_prompt_tokens + 65_000,
+  )
+  hop1 = types.GenerateContentResponseUsageMetadata(
+      prompt_token_count=hop1_prompt_tokens,
+      candidates_token_count=60_000,
+      total_token_count=hop1_prompt_tokens + 60_000,
+  )
+  return genai_extra_utils.merge_pydantic_models(hop0, hop1)
+
+
+def test_latest_prompt_token_count_uses_initial_prompt_on_multihop():
+  """Uses hop 0 prompt tokens rather than the cumulative multi-hop total."""
+  # pylint: disable=protected-access
+  merged_usage = _merge_continuation_usage(80_000, 145_000)
+  event = Event(
+      timestamp=1.0,
+      invocation_id='inv1',
+      author='agent',
+      content=Content(role='model', parts=[Part(text='done')]),
+      usage_metadata=merged_usage,
+  )
+
+  token_count = compaction_module._latest_prompt_token_count(
+      [event], agent_name='agent'
+  )
+
+  assert merged_usage.prompt_token_count == 225_000
+  assert token_count == 80_000 + len('done') // 4
+
+
+@pytest.mark.asyncio
+async def test_token_threshold_does_not_compact_on_multihop_sum():
+  """Skips compaction when hop 0 plus tail stays below the token threshold."""
+  # pylint: disable=protected-access
+  merged_usage = _merge_continuation_usage(80_000, 145_000)
+  session = Session(
+      app_name='app',
+      user_id='user',
+      id='session-id',
+      events=[
+          _create_trace_test_event(
+              timestamp=1.0, invocation_id='inv1', text='first turn'
+          ),
+          _create_trace_test_event(
+              timestamp=2.0, invocation_id='inv2', text='second turn'
+          ),
+          Event(
+              timestamp=3.0,
+              invocation_id='inv3',
+              author='agent',
+              content=Content(role='model', parts=[Part(text='done')]),
+              usage_metadata=merged_usage,
+          ),
+      ],
+  )
+  session_service = AsyncMock(spec=BaseSessionService)
+  compacted_event = _create_trace_compacted_event(
+      start_ts=1.0, end_ts=2.0, summary_text='summary'
+  )
+  summarizer = _StubSummarizer(compacted_event)
+  config = EventsCompactionConfig(
+      summarizer=summarizer,
+      token_threshold=100_000,
+      event_retention_size=1,
+  )
+
+  compacted = (
+      await compaction_module._run_compaction_for_token_threshold_config(
+          config=config,
+          session=session,
+          session_service=session_service,
+          agent=Mock(spec=BaseAgent),
+          agent_name='agent',
+      )
+  )
+
+  assert not compacted
+  assert summarizer.called_with_events is None
+  session_service.append_event.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_in_memory_session_preserves_initial_prompt_token_count():
+  """InMemorySessionService keeps hop 0 prompt tokens across reloads."""
+  # pylint: disable=protected-access
+  merged_usage = _merge_continuation_usage(80_000, 145_000)
+  session_service = InMemorySessionService()
+  session = await session_service.create_session(
+      app_name='app', user_id='user', session_id='s1'
+  )
+  event = Event(
+      timestamp=1.0,
+      invocation_id='inv1',
+      author='agent',
+      content=Content(role='model', parts=[Part(text='done')]),
+      usage_metadata=merged_usage,
+  )
+
+  await session_service.append_event(session, event)
+  reloaded = await session_service.get_session(
+      app_name='app', user_id='user', session_id='s1'
+  )
+
+  assert reloaded is not None
+  assert len(reloaded.events) == 1
+  reloaded_usage = reloaded.events[0].usage_metadata
+  assert reloaded_usage is not None
+  assert reloaded_usage is not merged_usage
+  assert reloaded_usage.prompt_token_count == 225_000
+  assert reloaded_usage.initial_prompt_token_count == 80_000
+  assert (
+      compaction_module._latest_prompt_token_count(
+          reloaded.events, agent_name='agent'
+      )
+      == 80_000 + len('done') // 4
+  )
+
+
+@pytest.mark.parametrize('prompt_token_count', [0, 500])
+def test_latest_prompt_token_count_single_hop_unchanged(
+    prompt_token_count: int,
+):
+  """Single-hop responses keep using prompt_token_count plus unmeasured tail."""
+  # pylint: disable=protected-access
+  usage_metadata = types.GenerateContentResponseUsageMetadata(
+      prompt_token_count=prompt_token_count,
+      candidates_token_count=20,
+  )
+  event = Event(
+      timestamp=1.0,
+      invocation_id='inv1',
+      author='agent',
+      content=Content(role='model', parts=[Part(text='done')]),
+      usage_metadata=usage_metadata,
+  )
+
+  token_count = compaction_module._latest_prompt_token_count(
+      [event], agent_name='agent'
+  )
+
+  assert usage_metadata.initial_prompt_token_count == prompt_token_count
+  assert token_count == prompt_token_count + len('done') // 4
+
+
+def test_latest_prompt_token_count_none_prompt_falls_back_to_estimate():
+  """Usage metadata with prompt_token_count=None falls back to char estimate."""
+  # pylint: disable=protected-access
+  event = Event(
+      timestamp=1.0,
+      invocation_id='inv1',
+      author='agent',
+      content=Content(role='model', parts=[Part(text='abcdefgh')]),
+      usage_metadata=types.GenerateContentResponseUsageMetadata(
+          prompt_token_count=None,
+          candidates_token_count=20,
+      ),
+  )
+
+  token_count = compaction_module._latest_prompt_token_count(
+      [event], agent_name='agent'
+  )
+
+  assert token_count == len('abcdefgh') // 4

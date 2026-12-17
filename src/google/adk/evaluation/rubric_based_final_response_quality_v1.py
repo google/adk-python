@@ -16,7 +16,6 @@ from __future__ import annotations
 
 import logging
 from typing import ClassVar
-from typing import Optional
 
 from typing_extensions import override
 
@@ -279,7 +278,7 @@ class RubricBasedFinalResponseQualityV1Evaluator(RubricBasedEvaluator):
   def format_auto_rater_prompt(
       self,
       actual_invocation: Invocation,
-      _: Optional[Invocation],
+      _: Invocation | None,
   ) -> str:
     """Returns the autorater prompt."""
     self.create_effective_rubrics_list(actual_invocation.rubrics)
@@ -328,9 +327,15 @@ class RubricBasedFinalResponseQualityV1Evaluator(RubricBasedEvaluator):
       elif app_details.agent_details:
         agent_name = next(iter(app_details.agent_details))
 
-      if agent_name:
+      if agent_name and agent_name in app_details.agent_details:
         developer_instructions = app_details.get_developer_instructions(
             agent_name=agent_name
+        )
+      elif agent_name:
+        logger.debug(
+            "No agent details for agent %r, e.g. a callback short-circuited"
+            " the model call; rating without developer instructions.",
+            agent_name,
         )
       tool_declarations = get_tool_declarations_as_json_str(app_details)
 

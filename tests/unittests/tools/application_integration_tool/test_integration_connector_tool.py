@@ -14,6 +14,7 @@
 
 from unittest import mock
 
+from fastapi.openapi.models import HTTPBearer
 from google.adk.auth.auth_credential import AuthCredential
 from google.adk.auth.auth_credential import AuthCredentialTypes
 from google.adk.auth.auth_credential import HttpAuth
@@ -321,6 +322,74 @@ async def test_run_with_auth_async_keeps_token_out_of_caller_args_and_logs(
       for record in caplog.records
   )
   assert "secret-token" not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_init_parses_json_auth_strings(mock_rest_api_tool):
+  credential = AuthCredential(
+      auth_type=AuthCredentialTypes.HTTP,
+      http=HttpAuth(
+          scheme="bearer", credentials=HttpCredentials(token="mocked_token")
+      ),
+  )
+  tool = IntegrationConnectorTool(
+      name="test_integration_tool",
+      description="Test integration tool description.",
+      connection_name="test-conn",
+      connection_host="test.example.com",
+      connection_service_name="test-service",
+      entity="TestEntity",
+      operation="LIST",
+      action=None,
+      rest_api_tool=mock_rest_api_tool,
+      auth_scheme='{"type": "http", "scheme": "bearer"}',
+      auth_credential=credential.model_dump_json(),
+  )
+
+  assert isinstance(tool._auth_scheme, HTTPBearer)
+  assert tool._auth_credential == credential
+
+  with mock.patch.object(
+      ToolAuthHandler, "from_tool_context", autospec=True
+  ) as mock_from_tool_context:
+    mock_from_tool_context.return_value.prepare_auth_credentials = (
+        mock.AsyncMock(return_value=AuthPreparationResult(state="pending"))
+    )
+    await tool.run_async(args={}, tool_context=None)
+
+  _, auth_scheme, auth_credential = mock_from_tool_context.call_args.args
+  assert isinstance(auth_scheme, HTTPBearer)
+  assert auth_credential == credential
+
+
+def test_init_rejects_malformed_json_auth_strings(mock_rest_api_tool):
+  with pytest.raises(ValueError):
+    IntegrationConnectorTool(
+        name="test_integration_tool",
+        description="Test integration tool description.",
+        connection_name="test-conn",
+        connection_host="test.example.com",
+        connection_service_name="test-service",
+        entity="TestEntity",
+        operation="LIST",
+        action=None,
+        rest_api_tool=mock_rest_api_tool,
+        auth_scheme="{not valid json",
+    )
+
+  with pytest.raises(ValueError):
+    IntegrationConnectorTool(
+        name="test_integration_tool",
+        description="Test integration tool description.",
+        connection_name="test-conn",
+        connection_host="test.example.com",
+        connection_service_name="test-service",
+        entity="TestEntity",
+        operation="LIST",
+        action=None,
+        rest_api_tool=mock_rest_api_tool,
+        auth_credential="{not valid json",
+    )
 
 
 class TestIntegrationConnectorToolWithJsonSchema:

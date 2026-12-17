@@ -20,7 +20,9 @@ Please do not rely on the implementation details.
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from collections.abc import Mapping
+from collections.abc import Sequence
 import copy
 from enum import Enum
 import inspect
@@ -32,6 +34,7 @@ from typing import Any
 from typing import cast
 from typing import get_args
 from typing import get_origin
+from typing import TYPE_CHECKING
 from typing import Union
 
 from google.genai import types
@@ -39,12 +42,19 @@ import jsonschema
 from pydantic import AliasChoices
 from pydantic import AliasPath
 from pydantic import BaseModel
+from pydantic import RootModel
 from pydantic import TypeAdapter
+from pydantic import ValidationInfo
+from pydantic import ValidatorFunctionWrapHandler
 from pydantic.fields import FieldInfo
 from typing_extensions import Annotated
+from typing_extensions import TypeGuard
 
 from . import _json_utils
 from .content_utils import extract_text_from_content
+
+if TYPE_CHECKING:
+  from ..models.llm_request import LlmRequest
 
 logger = logging.getLogger("google_adk." + __name__)
 
@@ -61,6 +71,114 @@ Supports all schema types that the underlying Google GenAI API supports:
 """
 
 
+def _has_dict_and_genai_schema(annotation: object) -> bool:
+  """Returns whether annotation unions an untyped dict with types.Schema."""
+  stack = [annotation]
+  has_dict = False
+  has_schema = False
+  while stack:
+    item = stack.pop()
+    origin = get_origin(item)
+    if origin in (Union, UnionType):
+      stack.extend(get_args(item))
+    elif origin is Annotated and item == SchemaType:
+      stack.append(get_args(item)[0])
+    elif item is dict or (
+        origin is dict and get_args(item) in ((), (Any, Any))
+    ):
+      has_dict = True
+    elif item is types.Schema:
+      has_schema = True
+  return has_dict and has_schema
+
+
+def _has_only_schema_type_metadata(metadata: Sequence[object]) -> bool:
+  """Returns whether field metadata adds no constraints beyond SchemaType."""
+  if not metadata:
+    return True
+  return (
+      get_origin(SchemaType) is Annotated
+      and tuple(metadata) == get_args(SchemaType)[1:]
+  )
+
+
+def _has_inner_field_validator(cls: type[BaseModel], field_name: str) -> bool:
+  """Returns whether cls runs another field_validator inside this wrap."""
+  for decorator in cls.__pydantic_decorators__.field_validators.values():
+    if (
+        field_name not in decorator.info.fields
+        and "*" not in decorator.info.fields
+    ):
+      continue
+    if (
+        getattr(decorator.func, "__func__", decorator.func)
+        is validate_schema_field
+    ):
+      return False
+    return True
+  return False
+
+
+def validate_schema_field(
+    cls: type[BaseModel],
+    value: object,
+    handler: ValidatorFunctionWrapHandler,
+    info: ValidationInfo,
+) -> object:
+  """Workaround for genai's CaseInSensitiveEnum raising AttributeError on lists.
+
+  Runs Pydantic's normal validator first and falls back to a dict copy only
+  when a Mapping triggers AttributeError on an unconstrained SchemaType field.
+  Remove once google-genai guards CaseInSensitiveEnum._missing_ against
+  non-string values across supported releases.
+
+  Args:
+    cls: The Pydantic model class being validated.
+    value: Raw input value for the schema field.
+    handler: Pydantic's inner field validator.
+    info: Pydantic validation info identifying the field being validated.
+
+  Returns:
+    The validated schema value or a dict copy on the enum AttributeError.
+  """
+  try:
+    return handler(value)
+  except AttributeError as exc:
+    if exc.name not in ("upper", "lower") or isinstance(exc.obj, str):
+      raise
+    is_strict = bool(info.config and info.config.get("strict"))
+    if (
+        isinstance(value, Mapping)
+        and (isinstance(value, dict) or not is_strict)
+        and info.field_name is not None
+        and not _has_inner_field_validator(cls, info.field_name)
+    ):
+      field = cls.model_fields[info.field_name]
+      if _has_only_schema_type_metadata(
+          field.metadata
+      ) and _has_dict_and_genai_schema(field.annotation):
+        return dict(value)
+    raise
+
+
+def is_type_schema(schema: SchemaType) -> TypeGuard[type[object]]:
+  """Check if the schema is a Python type rather than a JSON schema.
+
+  Python types include classes and type expressions such as ``list[str]`` or
+  ``int | None``, which is what ``TypeAdapter`` accepts. Anything other than a
+  ``dict`` or ``types.Schema``, including a ``str``, returns ``True``, so this
+  is not a safety check for untrusted or event-supplied schemas before
+  ``TypeAdapter``.
+
+  Args:
+    schema: The schema to check.
+
+  Returns:
+    False if schema is a dict or ``types.Schema``, True otherwise.
+  """
+  return not isinstance(schema, (dict, types.Schema))
+
+
 def is_basemodel_schema(schema: SchemaType) -> bool:
   """Check if the schema is a BaseModel type (not a generic alias).
 
@@ -75,7 +193,9 @@ def is_basemodel_schema(schema: SchemaType) -> bool:
   return isinstance(schema, type) and issubclass(schema, BaseModel)
 
 
-def is_list_of_basemodel(schema: SchemaType) -> bool:
+def is_list_of_basemodel(
+    schema: SchemaType,
+) -> TypeGuard[type[list[BaseModel]]]:
   """Check if a schema represents a list of BaseModel objects.
 
   Args:
@@ -135,7 +255,14 @@ def schema_to_json_schema(schema: SchemaType) -> dict[str, Any]:
   """
   if isinstance(schema, dict):
     return schema
-  return TypeAdapter(schema).json_schema()
+  if is_type_schema(schema):
+    return TypeAdapter(schema).json_schema()
+  # dict returned above; is_type_schema is False only for dict or types.Schema.
+  json_schema = cast(types.Schema, schema).model_dump(
+      by_alias=True, exclude_none=True, mode="json"
+  )
+  lowercase_schema_types(json_schema)
+  return json_schema
 
 
 def lowercase_schema_types(value: object) -> None:
@@ -277,6 +404,116 @@ def enforce_strict_openai_schema(schema: dict[str, Any]) -> None:
     enforce_strict_openai_schema(schema["items"])
 
 
+_SCHEMA_TYPE_TO_LABEL = {
+    "object": "a JSON object",
+    "array": "a JSON array",
+    "string": "a string",
+    "number": "a number",
+    "integer": "an integer",
+    "boolean": "a boolean",
+    "null": "a null value",
+}
+
+
+def append_response_schema_to_description(
+    description: str,
+    function_declaration: types.FunctionDeclaration,
+    *,
+    schema_to_dict: Callable[[types.Schema], dict[str, Any]] | None = None,
+    max_length: int | None = None,
+    fenced: bool = False,
+) -> str:
+  """Appends a rendering of the function's output schema to its description.
+
+  For model APIs whose tool definitions have no field for a tool's result
+  schema. The description is returned unchanged when there is no output schema,
+  when the schema carries no structure beyond its type, when it cannot be
+  serialized, or when the result would exceed `max_length`.
+
+  Untrusted declarations stay fenced: when the description ends with
+  `UNTRUSTED_TOOL_DESCRIPTION_END`, the schema is inserted inside that fence;
+  otherwise, when `fenced` is set or the description or the schema contains
+  `UNTRUSTED_TOOL_DESCRIPTION_BEGIN`, the schema gets a fence of its own.
+
+  Args:
+    description: The original tool description.
+    function_declaration: The declaration to read the output schema from.
+      `response_json_schema` takes precedence over `response`.
+    schema_to_dict: Converts a `types.Schema` to a JSON Schema dict. Defaults to
+      `schema_to_json_schema`.
+    max_length: The provider's ceiling on tool description length, or None for
+      no ceiling.
+    fenced: Whether the tool is untrusted (e.g. an MCP tool), so the schema is
+      fenced even when the description is empty.
+
+  Returns:
+    The description, with the rendered output schema added when one exists
+    and fits.
+  """
+  # Imported here: _fencing imports events, which import this module.
+  from ..flows.llm_flows.context import _fencing  # pylint: disable=g-import-not-at-top
+
+  begin_marker = _fencing.UNTRUSTED_TOOL_DESCRIPTION_BEGIN
+  end_marker = _fencing.UNTRUSTED_TOOL_DESCRIPTION_END
+  try:
+    rendered = _render_response_schema(
+        function_declaration, schema_to_dict or schema_to_json_schema
+    )
+  except (TypeError, ValueError) as e:
+    logger.debug(
+        "Omitting output schema for tool %s: cannot serialize it: %s",
+        function_declaration.name,
+        e,
+    )
+    return description
+  if rendered is None:
+    return description
+  schema_type, raw_schema = rendered
+
+  schema_fenced = begin_marker in raw_schema
+  if schema_fenced:
+    # The whole schema gets fenced below, so ADK's own per-property fences
+    # (from fence_schema_descriptions) are redundant; drop them rather than
+    # eliding them into placeholders.
+    raw_schema = raw_schema.replace(f"{begin_marker}\\n", "").replace(
+        f"\\n{end_marker}", ""
+    )
+  suffix = _fencing.elide_tool_description_markers(
+      f"Returns {_schema_type_label(schema_type)} conforming to this schema:"
+      f" {raw_schema}"
+  )
+  stripped_description = description.rstrip()
+  if stripped_description.endswith(end_marker):
+    candidate = (
+        f"{stripped_description[:-len(end_marker)]}{suffix}\n{end_marker}"
+    )
+  elif fenced or schema_fenced or begin_marker in description:
+    fenced_suffix = _fencing.fence_tool_description(suffix)
+    candidate = (
+        f"{description}\n{fenced_suffix}" if description else fenced_suffix
+    )
+  elif description:
+    candidate = f"{description}\n{suffix}"
+  else:
+    candidate = suffix
+  if max_length is not None and len(candidate) > max_length:
+    logger.debug(
+        "Omitting output schema for tool %s: rendered description length %d"
+        " exceeds limit %d",
+        function_declaration.name,
+        len(candidate),
+        max_length,
+    )
+    return description
+  return candidate
+
+
+def fenced_tool_names(llm_request: LlmRequest) -> frozenset[str]:
+  """Returns the names of tools whose declarations are fenced as untrusted."""
+  names = getattr(llm_request, "_fenced_tool_names", None)
+  return frozenset(names) if isinstance(names, set) else frozenset()
+
+
 # Anchored, linear-time removal of an optional leading language tag
 # (e.g. the "json" in ```json). No overlapping whitespace quantifiers,
 # so it cannot backtrack catastrophically.
@@ -306,6 +543,120 @@ def _strip_json_code_fence(json_text: str) -> str:
     inner = _FENCE_LANG_RE.sub("", inner, count=1)
     return inner.strip()
   return json_text
+
+
+def dump_model(model: BaseModel) -> Any:
+  """Dumps a model, omitting ``None`` only if it is a model field's default."""
+  dumped = model.model_dump(exclude_none=True)
+  if _dropped_non_default_none(model, dumped):
+    excluded = _default_none_exclude(model, dumped)
+    full = (
+        model.model_dump(exclude=excluded) if excluded else model.model_dump()
+    )
+    _restore_none(model, dumped, full)
+  return dumped
+
+
+def _dropped_non_default_none(value: Any, dumped: Any) -> bool:
+  """Whether ``dumped`` lacks a ``None`` in ``value`` that is not a default."""
+  if isinstance(value, RootModel):
+    return _dropped_non_default_none(value.root, dumped)
+  if isinstance(value, BaseModel) and isinstance(dumped, dict):
+    values = vars(value)
+    for name, field in type(value).model_fields.items():
+      if field.exclude:
+        continue
+      item = values.get(name)
+      if item is None:
+        if field.default is not None:
+          return True
+      elif _dropped_non_default_none(
+          item, dumped.get(name, dumped.get(field.serialization_alias))
+      ):
+        return True
+    return False
+  if isinstance(value, (list, tuple)) and isinstance(dumped, (list, tuple)):
+    return any(map(_dropped_non_default_none, value, dumped))
+  if isinstance(value, dict) and isinstance(dumped, dict):
+    return any(
+        _dropped_non_default_none(item, dumped.get(key))
+        for key, item in value.items()
+    )
+  return False
+
+
+def _default_none_exclude(value: Any, dumped: Any) -> dict[Any, Any] | None:
+  """Builds a ``model_dump(exclude=...)`` map for default-``None`` fields."""
+  if isinstance(value, RootModel):
+    return _default_none_exclude(value.root, dumped)
+  if isinstance(value, BaseModel) and isinstance(dumped, dict):
+    values = vars(value)
+    excluded: dict[Any, Any] = {}
+    for name, field in type(value).model_fields.items():
+      if field.exclude:
+        continue
+      item = values.get(name)
+      if item is None:
+        if field.default is None:
+          excluded[name] = True
+      elif sub := _default_none_exclude(
+          item, dumped.get(name, dumped.get(field.serialization_alias))
+      ):
+        excluded[name] = sub
+    return excluded or None
+  if isinstance(value, (list, tuple)) and isinstance(dumped, (list, tuple)):
+    return {
+        i: sub
+        for i, (item, d_item) in enumerate(zip(value, dumped))
+        if (sub := _default_none_exclude(item, d_item))
+    } or None
+  if isinstance(value, dict) and isinstance(dumped, dict):
+    # Pydantic treats "__all__" in exclude maps as a wildcard over all entries.
+    return {
+        k: sub
+        for k, item in value.items()
+        if k != "__all__"
+        and k in dumped
+        and (sub := _default_none_exclude(item, dumped[k]))
+    } or None
+  return None
+
+
+def _restore_none(value: Any, dumped: Any, full: Any) -> None:
+  """Adds to ``dumped`` each ``None`` in ``full`` that is not a default."""
+  if isinstance(value, RootModel):
+    _restore_none(value.root, dumped, full)
+  elif (
+      isinstance(value, BaseModel)
+      and isinstance(dumped, dict)
+      and isinstance(full, dict)
+  ):
+    values = vars(value)
+    for name, field in type(value).model_fields.items():
+      key = name if name in full else field.serialization_alias
+      if key in dumped and key in full:
+        _restore_none(values.get(name), dumped[key], full[key])
+      elif (
+          key in full and field.default is not None and values.get(name) is None
+      ):
+        dumped[key] = full[key]
+    in_dump_order = {key: dumped.pop(key) for key in full if key in dumped}
+    dumped.update(in_dump_order)
+  elif (
+      isinstance(value, (list, tuple))
+      and isinstance(dumped, (list, tuple))
+      and isinstance(full, (list, tuple))
+  ):
+    for item, dumped_item, full_item in zip(value, dumped, full):
+      _restore_none(item, dumped_item, full_item)
+  elif (
+      isinstance(value, dict)
+      and isinstance(dumped, dict)
+      and isinstance(full, dict)
+  ):
+    for key, item in value.items():
+      if key in dumped and key in full:
+        _restore_none(item, dumped[key], full[key])
 
 
 def _expand_nullable_schema(schema: dict[str, Any]) -> dict[str, Any]:
@@ -356,24 +707,19 @@ def validate_schema(schema: SchemaType, json_text: str) -> Any:
       schema = get_args(schema)[0]
     # is_basemodel_schema verified schema is now a BaseModel subclass.
     model = cast(type[BaseModel], schema)
-    return model.model_validate_json(json_text).model_dump(exclude_none=True)
+    return dump_model(model.model_validate_json(json_text))
   elif is_list_of_basemodel(schema):
     # For list[BaseModel], use TypeAdapter to validate
     type_adapter: TypeAdapter[list[BaseModel]] = TypeAdapter(schema)
     validated = type_adapter.validate_json(json_text)
-    return [item.model_dump(exclude_none=True) for item in validated]
+    return [dump_model(item) for item in validated]
   elif isinstance(schema, (dict, types.Schema)):
     # For raw JSON Schema dicts and Schema objects, validate the parsed
     # value against the JSON Schema (Schema uses uppercase type names, so
     # lowercase them first to match the JSON Schema vocabulary).
     parsed = _json_utils.safe_json_loads(json_text, context="schema value")
-    json_schema = (
-        schema
-        if isinstance(schema, dict)
-        else schema.model_dump(exclude_none=True, mode="json", by_alias=True)
-    )
+    json_schema = schema_to_json_schema(schema)
     if not isinstance(schema, dict):
-      lowercase_schema_types(json_schema)
       json_schema = _expand_nullable_schema(json_schema)
     jsonschema.validate(instance=parsed, schema=json_schema)
     return parsed
@@ -462,12 +808,12 @@ def validate_node_data(
   if data is None or schema is None:
     return data
 
-  if isinstance(schema, (dict, types.Schema)):
+  if not is_type_schema(schema):
     return data
 
   def _to_serializable(val: Any) -> Any:
     if isinstance(val, BaseModel):
-      return val.model_dump(exclude_none=True)
+      return dump_model(val)
     if isinstance(val, list):
       return [_to_serializable(item) for item in val]
     if isinstance(val, dict):
@@ -761,3 +1107,86 @@ def top_level_input_keys(fields: Mapping[str, FieldInfo]) -> set[str]:
         if alias_path and isinstance(alias_path[0], str):
           keys.add(alias_path[0])
   return keys
+
+
+def _schema_type_label(schema_type: object) -> str:
+  if not isinstance(schema_type, str):
+    return "a value"
+  schema_type_lower = schema_type.lower()
+  if schema_type_lower in _SCHEMA_TYPE_TO_LABEL:
+    return _SCHEMA_TYPE_TO_LABEL[schema_type_lower]
+  article = (
+      "an" if schema_type_lower and schema_type_lower[0] in "aeiou" else "a"
+  )
+  return f"{article} {schema_type}"
+
+
+def _normalize_genai_schema_refs(schema: object) -> None:
+  """Renames `ref`/`defs` keys to JSON Schema `$ref`/`$defs` in place."""
+  if isinstance(schema, list):
+    for item in schema:
+      _normalize_genai_schema_refs(item)
+    return
+  if not isinstance(schema, dict):
+    return
+  if "ref" in schema and "$ref" not in schema:
+    ref = schema.pop("ref")
+    if isinstance(ref, str) and (ref == "#/defs" or ref.startswith("#/defs/")):
+      ref = "#/$defs" + ref[len("#/defs") :]
+    schema["$ref"] = ref
+  if "defs" in schema and "$defs" not in schema:
+    schema["$defs"] = schema.pop("defs")
+  for key, value in schema.items():
+    if key in ("properties", "$defs") and isinstance(value, dict):
+      for sub_schema in value.values():
+        _normalize_genai_schema_refs(sub_schema)
+    elif key not in ("default", "enum", "example"):
+      _normalize_genai_schema_refs(value)
+
+
+def _render_response_schema(
+    function_declaration: types.FunctionDeclaration,
+    to_dict: Callable[[types.Schema], dict[str, Any]],
+) -> tuple[object, str] | None:
+  """Returns the output schema's type and compact JSON, or None if unstructured.
+
+  Args:
+    function_declaration: The declaration to read the output schema from.
+    to_dict: Converts a `types.Schema` to a JSON Schema dict.
+
+  Raises:
+    TypeError: If the schema is not a mapping or holds a non-JSON value.
+    ValueError: If the schema cannot be serialized, e.g. a circular reference.
+  """
+  response_schema: dict[str, Any] | None = None
+  if function_declaration.response_json_schema:
+    json_schema = function_declaration.response_json_schema
+    if isinstance(json_schema, types.Schema):
+      response_schema = to_dict(json_schema)
+      _normalize_genai_schema_refs(response_schema)
+    elif isinstance(json_schema, Mapping):
+      response_schema = copy.deepcopy(dict(json_schema))
+      _normalize_genai_schema_refs(response_schema)
+    else:
+      raise TypeError(
+          f"response_json_schema is a {type(json_schema).__name__}, not a"
+          " mapping"
+      )
+  elif function_declaration.response:
+    response_schema = to_dict(function_declaration.response)
+    _normalize_genai_schema_refs(response_schema)
+
+  if not response_schema or set(response_schema) <= {"type"}:
+    return None
+  schema_type = response_schema.get("type")
+  text = json.dumps(
+      response_schema,
+      sort_keys=True,
+      separators=(",", ":"),
+      ensure_ascii=False,
+  )
+  try:
+    text.encode("utf-8")
+  except UnicodeEncodeError:  # Lone surrogates; escape to ASCII.
+    text = json.dumps(response_schema, sort_keys=True, separators=(",", ":"))
+  return schema_type, text

@@ -53,7 +53,10 @@ findings the user asked for and mixes review output with new, unreviewed edits.
 ### 2. Design
 
 - **Complexity**: functions or classes that would be clearer split up.
-- **Coupling**: high cohesion, low coupling; no anti-patterns introduced.
+- **Coupling**: high cohesion, low coupling; no parallel orchestration loops,
+  feature-specific flags or transient bookkeeping fields on core runtime or
+  persisted models when a plugin, `RunConfig`, or `custom_metadata` fits, or
+  single-process global memory state for durable or multi-instance concerns.
 - **Performance**: redundant computation, repeated I/O in a loop, or
   allocations that scale with input where they need not.
 - **Security**: inputs validated, sensitive data not logged, no injection,
@@ -69,11 +72,14 @@ Confirm the changed files pass `pre-commit run --files {paths}`.
 
 ### 4. Architecture and unintended outcomes
 
-- **Public API stability**: does the change modify, remove, or narrow a
-  public interface, class, method, argument list, or CLI surface under
-  `src/google/adk/`? A breaking change needs a deprecation cycle first, because
-  the package is released under Semantic Versioning and users pin minor
-  versions.
+- **Public API stability**: does the change modify, remove, or narrow an
+  existing public interface, class, method, argument list, or CLI surface under
+  `src/google/adk/`? Also list every new public export (`__all__` /
+  `__init__.py`), non-underscore `.py` file under `src/google/adk/`, new
+  public class/method/parameter, CLI command/option, FastAPI/WebSocket route,
+  `FeatureName` flag, or dependency change in `pyproject.toml`. A breaking
+  change needs a deprecation cycle first, because the package is released under
+  Semantic Versioning and users pin minor versions.
 - **Session, Artifact, and Memory service changes**: adding any new field to
   `Session`, `ArtifactVersion`, `MemoryEntry`, or to `BaseSessionService`,
   `BaseArtifactService`, `BaseMemoryService` and their schemas is a **breaking
@@ -119,6 +125,9 @@ Confirm the changed files pass `pre-commit run --files {paths}`.
 - Every new or modified code path has a test under `tests/unittests/`.
 - A new test belongs in the existing `test_{module}*.py` file for its unit, not
   in a file named after the change, which fragments that unit's coverage.
+- Tests exercise observable behavior (mocking only external boundaries, not the
+  changed unit itself) and never permanently skip in CI (for example,
+  `pytest.importorskip` on packages outside `pyproject.toml`'s `[test]` extra).
 - Tests follow the rules in the `adk-style` testing reference: one behavior per
   test, behavior-named tests, no assertions on private attributes, minimal
   fixtures, arrange/act/assert structure.

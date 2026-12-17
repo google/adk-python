@@ -20,7 +20,6 @@ import os
 import re
 import time
 from typing import Any
-from typing import Optional
 import uuid
 
 from google.genai import types as genai_types
@@ -151,10 +150,12 @@ def convert_eval_set_to_pydantic_schema(
         "initial_session" in old_eval_case
         and len(old_eval_case["initial_session"]) > 0
     ):
+      initial_session_data = old_eval_case["initial_session"]
       session_input = SessionInput(
-          app_name=old_eval_case["initial_session"].get("app_name", ""),
-          user_id=old_eval_case["initial_session"].get("user_id", ""),
-          state=old_eval_case["initial_session"].get("state", {}),
+          app_name=initial_session_data.get("app_name", ""),
+          user_id=initial_session_data.get("user_id", ""),
+          state=initial_session_data.get("state", {}),
+          events=initial_session_data.get("events"),
       )
 
     new_eval_case = EvalCase(
@@ -196,7 +197,7 @@ class LocalEvalSetsManager(EvalSetsManager):
     self._agents_dir = agents_dir
 
   @override
-  def get_eval_set(self, app_name: str, eval_set_id: str) -> Optional[EvalSet]:
+  def get_eval_set(self, app_name: str, eval_set_id: str) -> EvalSet | None:
     """Returns an EvalSet identified by an app_name and eval_set_id."""
     # Load the eval set file data
     try:
@@ -266,7 +267,7 @@ class LocalEvalSetsManager(EvalSetsManager):
   @override
   def get_eval_case(
       self, app_name: str, eval_set_id: str, eval_case_id: str
-  ) -> Optional[EvalCase]:
+  ) -> EvalCase | None:
     """Returns an EvalCase if found; otherwise, None."""
     eval_set = self.get_eval_set(app_name, eval_set_id)
     if not eval_set:

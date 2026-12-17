@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import logging
 from typing import TYPE_CHECKING
+from typing import TypeGuard
 
 from fastapi.openapi.models import OAuthFlows
 from fastapi.openapi.models import SecurityBase
@@ -101,11 +102,18 @@ def _credential_from_string(
 def _credential_without_configured_secrets(
     credential: AuthCredential | None,
 ) -> AuthCredential | None:
-  """Returns a copy of credential with every agent-supplied secret removed."""
+  """Returns a copy of credential with configured secrets removed."""
   redacted = _credential_without_client_secret(credential)
   if redacted is None:
     return None
   redacted.api_key = None
+  redacted.service_account = None
+  if redacted.oauth2 is not None:
+    redacted.oauth2.auth_code = None
+    redacted.oauth2.access_token = None
+    redacted.oauth2.refresh_token = None
+    redacted.oauth2.id_token = None
+    redacted.oauth2.auth_response_uri = None
   if redacted.http is not None:
     redacted.http.credentials.password = None
     redacted.http.credentials.token = None
@@ -117,10 +125,12 @@ def _without_configured_secrets(auth_config: AuthConfig) -> AuthConfig:
   """Returns a copy of auth_config carrying no secret the agent configured.
 
   The auth request travels to, and is echoed back by, the client, and is
-  persisted in the session. An API key, an HTTP password or token, and an
-  OAuth2 client secret all belong to the agent rather than to the end user,
-  so none of them are sent. The tool's own configuration still holds them when
-  the credential is finally prepared.
+  persisted in the session. An API key, an HTTP password or token, a service
+  account credential, and an OAuth2 client secret, access token, refresh token,
+  id token, auth code, or auth response URI do not belong in an outgoing auth
+  request, so none of them are sent. Only the configured OAuth2 client ID and
+  secret are re-attached on resume; stripped OAuth2 tokens and service account
+  credentials are not.
   """
   redacted = auth_config.model_copy(deep=True)
   redacted.raw_auth_credential = _credential_without_configured_secrets(
@@ -144,9 +154,12 @@ class AuthHandler:
   async def exchange_auth_token(
       self,
   ) -> AuthCredential:
+    credential = self.auth_config.exchanged_auth_credential
+    if credential is None:
+      raise ValueError("exchanged_auth_credential is empty.")
     exchanger = OAuth2CredentialExchanger()
     exchange_result = await exchanger.exchange(
-        self.auth_config.exchanged_auth_credential, self.auth_config.auth_scheme
+        credential, self.auth_config.auth_scheme
     )
     return exchange_result.credential
 
@@ -177,7 +190,7 @@ class AuthHandler:
       credential: AuthCredential | None,
       *,
       allow_public: bool = False,
-  ) -> bool:
+  ) -> TypeGuard[AuthCredential]:
     """Returns whether credential still needs, and can do, a token exchange."""
     if not isinstance(
         self.auth_config.auth_scheme, SecurityBase
@@ -190,6 +203,14 @@ class AuthHandler:
     if not oauth2 or oauth2.access_token or not oauth2.client_id:
       return False
     return bool(oauth2.client_secret or allow_public)
+
+  def _has_exchangeable_credential(self, *, allow_public: bool = False) -> bool:
+    """Returns whether the pinned credential still needs token exchange."""
+    credential = _with_configured_client(
+        credential=self.auth_config.exchanged_auth_credential,
+        raw_credential=self.auth_config.raw_auth_credential,
+    )
+    return self._is_exchangeable(credential, allow_public=allow_public)
 
   def _read_stored_credential(
       self, state: State
@@ -237,9 +258,9 @@ class AuthHandler:
     if stored is None:
       return None
 
-    key, credential = stored
+    key, stored_credential = stored
     credential = _with_configured_client(
-        credential=credential,
+        credential=stored_credential,
         raw_credential=self.auth_config.raw_auth_credential,
     )
     if not self._is_exchangeable(credential, allow_public=True):
@@ -259,9 +280,9 @@ class AuthHandler:
     if stored is None:
       return None
 
-    key, credential = stored
+    key, stored_credential = stored
     credential = _with_configured_client(
-        credential=credential,
+        credential=stored_credential,
         raw_credential=self.auth_config.raw_auth_credential,
     )
     if not self._is_exchangeable(credential, allow_public=True):

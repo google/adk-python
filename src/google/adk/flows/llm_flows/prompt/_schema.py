@@ -23,6 +23,7 @@ import json
 from typing import AsyncGenerator
 from typing import TYPE_CHECKING
 
+from pydantic_core import to_jsonable_python
 from typing_extensions import override
 
 from ....agents.invocation_context import InvocationContext
@@ -138,7 +139,7 @@ def get_structured_model_response(function_response_event: Event) -> str | None:
       response = function_response_event.actions.set_model_response
       if response is None:
         return None
-      return json.dumps(response, ensure_ascii=False)
+      return json.dumps(to_jsonable_python(response), ensure_ascii=False)
 
   return None
 
