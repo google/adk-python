@@ -318,6 +318,11 @@ def _maybe_set_proxy_session_id_header(
   ):
     return
 
+  if raw_headers is not None:
+    # Copy caller headers so litellm's in-place `headers.update(extra_headers)`
+    # cannot leak this session's ID onto subsequent calls or fail on a
+    # read-only Mapping.
+    completion_args["headers"] = dict(raw_headers)
   if isinstance(global_headers, Mapping) and global_headers:
     extra_headers = dict(global_headers)
   elif raw_extra is not None:

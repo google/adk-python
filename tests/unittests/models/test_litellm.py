@@ -5573,3 +5573,63 @@ async def test_generate_content_async_ignores_non_mapping_body_fields(
   )
 
   assert kwargs["extra_headers"] == {"x-litellm-session-id": "session-123"}
+
+
+@pytest.mark.asyncio
+async def test_generate_content_async_copies_headers_across_sessions(
+    mock_response, mock_client
+):
+  """Copies constructor headers so in-place litellm updates do not leak."""
+  seen_headers: list[dict[str, Any]] = []
+
+  async def _simulating_litellm_acompletion(**kwargs):
+    if "headers" in kwargs and "extra_headers" in kwargs:
+      kwargs["headers"].update(kwargs["extra_headers"])
+    seen_headers.append(dict(kwargs["headers"]))
+    return mock_response
+
+  mock_client.acompletion = AsyncMock(
+      side_effect=_simulating_litellm_acompletion
+  )
+  caller_headers = {"X-App": "demo"}
+  lite_llm = LiteLlm(
+      model="litellm_proxy/gpt-4o",
+      llm_client=mock_client,
+      headers=caller_headers,
+  )
+
+  async for _ in lite_llm.generate_content_async(
+      _session_llm_request(session_id="session-1")
+  ):
+    pass
+  async for _ in lite_llm.generate_content_async(
+      _session_llm_request(session_id="session-2")
+  ):
+    pass
+
+  assert seen_headers == [
+      {"X-App": "demo", "x-litellm-session-id": "session-1"},
+      {"X-App": "demo", "x-litellm-session-id": "session-2"},
+  ]
+  assert caller_headers == {"X-App": "demo"}
+
+
+@pytest.mark.asyncio
+async def test_generate_content_async_copies_readonly_mapping_headers(
+    mock_acompletion, mock_client
+):
+  """Copies read-only Mapping headers to a mutable dict before injection."""
+  readonly_headers = MappingProxyType({"X-App": "demo"})
+  lite_llm = LiteLlm(
+      model="litellm_proxy/gpt-4o",
+      llm_client=mock_client,
+      headers=readonly_headers,
+  )
+
+  kwargs = await _session_completion_kwargs(
+      mock_acompletion, lite_llm, _session_llm_request()
+  )
+
+  assert isinstance(kwargs["headers"], dict)
+  assert kwargs["headers"] == {"X-App": "demo"}
+  assert kwargs["extra_headers"] == {"x-litellm-session-id": "session-123"}
