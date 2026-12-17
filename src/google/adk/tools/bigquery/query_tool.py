@@ -149,9 +149,11 @@ def _execute_sql(
       }
 
     # Get BigQuery client
-    user_agent: list[str] = [caller_id]
-    if settings and settings.application_name:
-      user_agent.insert(0, settings.application_name)
+    user_agent = [
+        ua
+        for ua in (settings.application_name if settings else None, caller_id)
+        if ua
+    ]
     bq_client = client.get_bigquery_client(
         project=project_id,
         credentials=credentials,
