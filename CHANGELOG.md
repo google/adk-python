@@ -2,22 +2,12 @@
 
 ## [2.17.1](https://github.com/google/adk-python/compare/v2.17.0...v2.17.1) (2026-12-17)
 
-
 ### Highlights
 
 This release improves model observability and compatibility by propagating session IDs to LiteLLM proxies and expanding support for unversioned Gemini model names.
 
 * **Models**: Track session context downstream by automatically forwarding ADK session IDs to LiteLLM proxies. ([012496b](https://github.com/google/adk-python/commit/012496b0208d135275a7fa647fd5870446acd1e4))
 * **Models**: Use unversioned Gemini model names directly without encountering model resolution issues. ([8921b94](https://github.com/google/adk-python/commit/8921b94f3379ceb381d886298c5d42042a4172f2))
-
-### Features
-
-* **models:** send the ADK session id to a LiteLLM proxy ([012496b](https://github.com/google/adk-python/commit/012496b0208d135275a7fa647fd5870446acd1e4))
-
-
-### Bug Fixes
-
-* treat Gemini names without a version number as current models ([8921b94](https://github.com/google/adk-python/commit/8921b94f3379ceb381d886298c5d42042a4172f2))
 
 ## [2.17.0](https://github.com/google/adk-python/compare/v2.16.1...v2.17.0) (2026-12-15)
 
