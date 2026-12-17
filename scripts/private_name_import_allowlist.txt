@@ -438,7 +438,7 @@ src/google/adk/tools/openapi_tool/openapi_spec_parser/rest_api_tool.py: google.a
 src/google/adk/tools/openapi_tool/openapi_spec_parser/tool_auth_handler.py: google.adk.auth.auth_tool._stable_model_digest
 src/google/adk/tools/skill_toolset.py: google.adk.agents.llm_agent._wrap_base_node_as_tool
 src/google/adk/tools/skill_toolset.py: google.adk.skills._utils._validate_relative_resource_path
-src/google/adk/tools/tool_args_matcher/_semantic_arg_matcher.py: google.adk.utils.model_name_utils._gemini_major_version
+src/google/adk/tools/tool_args_matcher/_semantic_arg_matcher.py: google.adk.utils.model_name_utils._with_gemini_4_thinking_level
 src/google/adk/tools/url_context_tool.py: google.adk.utils.model_name_utils._is_managed_agent
 src/google/adk/utils/_callback_pipeline.py: google.adk.agents._callback_metadata._CallbackContext
 src/google/adk/utils/_callback_pipeline.py: google.adk.agents._callback_metadata._callback_scope

@@ -21,6 +21,7 @@ from typing import TYPE_CHECKING
 
 from typing_extensions import deprecated
 
+from ._model_name_utils import is_gemini_major_or_newer as _is_gemini_name_major_or_newer
 from ._model_name_utils import parse_gemini_major_version as _parse_gemini_major_version
 from .env_utils import is_env_enabled
 
@@ -191,10 +192,16 @@ def _gemini_major_version(model_string: str | None) -> int | None:
   return _parse_gemini_major_version(extract_model_name(model_string))
 
 
+def _is_gemini_major_or_newer(model_string: str | None, major: int) -> bool:
+  """Whether `model_string` names a Gemini model of version `major` or later."""
+  if not model_string:
+    return False
+  return _is_gemini_name_major_or_newer(extract_model_name(model_string), major)
+
+
 def _is_gemini_3_or_newer(model_string: str | None) -> bool:
   """Whether `model_string` names a Gemini 3.0 or later model."""
-  major = _gemini_major_version(model_string)
-  return major is not None and major >= 3
+  return _is_gemini_major_or_newer(model_string, 3)
 
 
 def _with_gemini_4_thinking_level(
@@ -210,10 +217,8 @@ def _with_gemini_4_thinking_level(
   `config.thinking_config` still equals `default_thinking_config`, in which
   case it returns a copy that sets `thinking_level` instead of the budget.
   """
-  major = _gemini_major_version(model)
   if (
-      major is None
-      or major < 4
+      not _is_gemini_major_or_newer(model, 4)
       or config.thinking_config != default_thinking_config
   ):
     return config
@@ -235,7 +240,7 @@ def _supports_builtin_tools_with_function_calling(
   Gemini 3 and later accept built-in tools such as ``google_search`` in the
   same request as function declarations. Earlier Gemini models reject that
   combination with ``400 INVALID_ARGUMENT: Tool use with function calling is
-  unsupported``. Unknown or non-Gemini names are treated as unsupported.
+  unsupported``. Non-Gemini names are treated as unsupported.
 
   Args:
     model_string: Either a simple model name or path-based model name.
@@ -274,12 +279,9 @@ def _is_gemini_4_or_newer_live(model_string: str | None) -> bool:
   Returns:
     True if it's a Gemini 4.0 or later Live model, False otherwise
   """
-  major = _gemini_major_version(model_string)
-  return (
-      major is not None
-      and major >= 4
-      and _is_gemini_3_or_newer_live(model_string)
-  )
+  return _is_gemini_major_or_newer(
+      model_string, 4
+  ) and _is_gemini_3_or_newer_live(model_string)
 
 
 def _is_gemini_live_translate(model_string: str | None) -> bool:

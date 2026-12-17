@@ -9505,6 +9505,7 @@ async def test_get_completion_inputs_maps_thinking_level_to_reasoning_effort(
         ("gemini/gemini-3-flash-preview", 4096, {"reasoning_effort": "high"}),
         ("gemini/gemini-3-flash-preview", 0, {"reasoning_effort": "none"}),
         ("vertex_ai/gemini-3-flash-preview", 0, {"reasoning_effort": "none"}),
+        ("gemini/gemini-flash-latest", 1024, {"reasoning_effort": "low"}),
         ("openai/o3-mini", 1024, {"reasoning_effort": "low"}),
         ("openai/o3-mini", 2048, {"reasoning_effort": "medium"}),
         ("openai/o3-mini", 4096, {"reasoning_effort": "high"}),

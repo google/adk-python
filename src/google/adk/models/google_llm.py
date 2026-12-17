@@ -48,7 +48,7 @@ from ..utils._genai_api_version import with_default_api_version as _with_default
 from ..utils._google_client_headers import get_tracking_headers
 from ..utils._google_client_headers import merge_tracking_headers
 from ..utils._google_client_headers import merge_tracking_http_options
-from ..utils._model_name_utils import parse_gemini_major_version as _parse_gemini_major_version
+from ..utils._model_name_utils import is_gemini_major_or_newer as _is_gemini_major_or_newer
 from ..utils.context_utils import Aclosing
 from ..utils.model_name_utils import extract_model_name as _extract_model_name
 from ..utils.streaming_utils import StreamingResponseAggregator
@@ -1032,11 +1032,13 @@ def _enable_server_side_tool_invocations(
 
 
 def _is_gemini_1_or_2_model(model: str | None) -> bool:
-  """Whether the model name identifies a Gemini 1.x or 2.x model."""
+  """Whether the model name is a Gemini name that is not Gemini 3 or later."""
   if not model:
     return False
-  major = _parse_gemini_major_version(_extract_model_name(model))
-  return major is not None and major < 3
+  model_name = _extract_model_name(model)
+  return model_name.startswith('gemini-') and not _is_gemini_major_or_newer(
+      model_name, 3
+  )
 
 
 def _remove_display_name_if_present(
