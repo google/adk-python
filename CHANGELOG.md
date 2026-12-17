@@ -1,6 +1,6 @@
 # Changelog
 
-## [2.18.0](https://github.com/google/adk-python/compare/v2.17.0...v2.18.0) (2026-12-17)
+## [2.17.1](https://github.com/google/adk-python/compare/v2.17.0...v2.17.1) (2026-12-17)
 
 
 ### Highlights
