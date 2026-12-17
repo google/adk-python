@@ -3164,6 +3164,6 @@ def test_execute_sql_serializes_bytes_and_interval():
             "neg_month_only": "-0-1 0 0:0:0",
             "neg_minute_only": "0-0 0 -0:30:0",
             "sub_us_six": "0-0 0 0:0:0.123400",
-            "hours_25": "0-0 0 25:0:0",
+            "hours_25": "0-0 1 1:0:0",
         }],
     }
