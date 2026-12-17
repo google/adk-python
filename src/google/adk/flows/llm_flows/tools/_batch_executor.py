@@ -36,9 +36,9 @@ from ....tools.base_tool import BaseTool
 from ....tools.tool_confirmation import ToolConfirmation
 from ....workflow._errors import NodeInterruptedError
 from ..core._utils import as_llm_agent as _as_llm_agent
-from ._caller import _execute_single_prepared_call_async
-from ._caller import _prepare_single
-from ._caller import _PreparedFunctionCall
+from ._caller import execute_single_prepared_call_async
+from ._caller import prepare_single
+from ._caller import PreparedFunctionCall
 
 if TYPE_CHECKING:
   from ....agents.invocation_context import InvocationContext
@@ -53,7 +53,8 @@ def deep_merge_dicts(d1: dict[str, Any], d2: dict[str, Any]) -> dict[str, Any]:
   """Recursively merges d2 into d1."""
   for key, value in d2.items():
     if key in d1 and isinstance(d1[key], dict) and isinstance(value, dict):
-      d1[key] = deep_merge_dicts(d1[key], value)
+      # Copy so a nested dict shared with session state is not mutated.
+      d1[key] = deep_merge_dicts(dict(d1[key]), value)
     else:
       d1[key] = value
   return d1
@@ -79,13 +80,18 @@ def merge_parallel_function_response_events(
 
   # Merge actions from all events
   merged_actions_data: dict[str, Any] = {}
+  merged_state_delta: dict[str, Any] = {}
   aggregated_ui_widgets = []
   for event in function_response_events:
     if event.actions:
       # Use `by_alias=True` because it converts the model to a dictionary
       # while respecting field aliases, ensuring that the enum fields are
       # correctly handled without creating a duplicate.
-      actions_dict = event.actions.model_dump(exclude_none=True, by_alias=True)
+      # state_delta is merged as written: model_dump would turn values such as
+      # GroundingMetadata into camelCase dicts that then deep-merge.
+      actions_dict = event.actions.model_dump(
+          exclude_none=True, by_alias=True, exclude={'state_delta'}
+      )
       ui_widgets = actions_dict.pop(
           'renderUiWidgets', None
       ) or actions_dict.pop('render_ui_widgets', None)
@@ -96,9 +102,13 @@ def merge_parallel_function_response_events(
           merged_actions_data,
           actions_dict,
       )
+      merged_state_delta = deep_merge_dicts(
+          merged_state_delta, event.actions.state_delta
+      )
 
   if aggregated_ui_widgets:
     merged_actions_data['renderUiWidgets'] = aggregated_ui_widgets
+  merged_actions_data['stateDelta'] = merged_state_delta
 
   merged_actions = EventActions.model_validate(merged_actions_data)
 
@@ -170,7 +180,7 @@ def _merge_and_trace_function_response_events(
 
 
 def _start_execute_task(
-    prepared_call: _PreparedFunctionCall,
+    prepared_call: PreparedFunctionCall,
     coro: Coroutine[Any, Any, _T],
 ) -> asyncio.Task[_T]:
   """Starts the execute phase of one call in the context its prepare left behind.
@@ -213,7 +223,7 @@ async def _gather_or_cancel(tasks: list[asyncio.Task[_T]]) -> list[_T]:
     raise
 
 
-async def _prepare_function_calls(
+async def prepare_function_calls(
     invocation_context: InvocationContext,
     function_calls: list[types.FunctionCall],
     tools_dict: dict[str, BaseTool],
@@ -221,7 +231,7 @@ async def _prepare_function_calls(
     *,
     filters: set[str] | None = None,
     tool_confirmation_dict: dict[str, ToolConfirmation] | None = None,
-) -> list[_PreparedFunctionCall]:
+) -> list[PreparedFunctionCall]:
   """Prepares every call that the execute phase will run, in parallel."""
   filtered_calls = [
       fc for fc in function_calls if not filters or fc.id in filters
@@ -232,7 +242,7 @@ async def _prepare_function_calls(
 
   tasks = [
       asyncio.create_task(
-          _prepare_single(
+          prepare_single(
               invocation_context,
               function_call,
               tools_dict,
@@ -250,12 +260,12 @@ async def _prepare_function_calls(
 _KEPT_FUNCTION_RESPONSE_EVENT_ATTR = '_adk_kept_function_response_event'
 
 
-async def _execute_prepared_function_calls(
+async def execute_prepared_function_calls(
     invocation_context: InvocationContext,
-    prepared_calls: list[_PreparedFunctionCall],
+    prepared_calls: list[PreparedFunctionCall],
     *,
     call_executor: Callable[
-        [_PreparedFunctionCall], Coroutine[Any, Any, Event | None]
+        [PreparedFunctionCall], Coroutine[Any, Any, Event | None]
     ],
     live_session_id: str | None = None,
 ) -> Event | None:
@@ -274,12 +284,22 @@ async def _execute_prepared_function_calls(
     maybe_function_response_events = await _gather_or_cancel(tasks)
   except (Exception, NodeInterruptedError) as e:
     # A call raised and its unfinished siblings were cancelled. Calls that had
-    # already finished may have had side effects, so keep their real results
-    # for the postprocessor to yield before the error unwinds the agent.
-    if (
+    # already finished may have had side effects, so keep their real results:
+    # on a normal error yield them in-flow via the postprocessor; when an abort
+    # has already landed, stash them for abort sealing to record instead.
+    if is_aborting(invocation_context):
+      _record_completed_plain_responses_for_abort(invocation_context, tasks)
+    elif (
         kept_event := _keep_completed_responses(invocation_context, tasks)
     ) is not None:
       setattr(e, _KEPT_FUNCTION_RESPONSE_EVENT_ATTR, kept_event)
+    raise
+  except asyncio.CancelledError:
+    # Only stash completed results when the invocation itself is aborting or
+    # cancelling, never on internal cancellations (e.g. timeouts or sibling
+    # escalation).
+    if is_aborting(invocation_context):
+      _record_completed_plain_responses_for_abort(invocation_context, tasks)
     raise
 
   # Filter out None results
@@ -294,9 +314,81 @@ async def _execute_prepared_function_calls(
   if not function_response_events:
     return None
 
-  return _merge_and_trace_function_response_events(
+  merged_event = _merge_and_trace_function_response_events(
       invocation_context, function_response_events
   )
+  abort_state = getattr(invocation_context, '_abort_state', None)
+  if (
+      abort_state is not None
+      and getattr(invocation_context, 'live_request_queue', None) is None
+  ):
+    plain_events = [
+        event for event in function_response_events if _is_plain_result(event)
+    ]
+    if plain_events:
+      plain_event = (
+          merged_event
+          if len(plain_events) == len(function_response_events)
+          else _merge_plain_responses(invocation_context, plain_events)
+      )
+      if is_aborting(invocation_context):
+        abort_state.record_kept_event(plain_event)
+      elif plain_event is not merged_event:
+        abort_state.register_pending_plain_response(
+            merged_event.id, plain_event
+        )
+  return merged_event
+
+
+def is_aborting(invocation_context: InvocationContext) -> bool:
+  """True when the invocation is aborted or its root task is cancelling."""
+  # is True rather than truthiness: mocked contexts return a truthy Mock.
+  if getattr(invocation_context, 'is_aborted', False) is True:  # pylint: disable=g-bool-id-comparison
+    return True
+  abort_state = getattr(invocation_context, '_abort_state', None)
+  return getattr(abort_state, 'is_aborting', False) is True
+
+
+def _merge_plain_responses(
+    invocation_context: InvocationContext,
+    plain_events: list[Event],
+) -> Event:
+  """Merges plain response events without emitting an extra merged trace span."""
+  merged_event = merge_parallel_function_response_events(plain_events)
+  _apply_latest_state_writes(
+      merged_event, plain_events, invocation_context.session.state
+  )
+  return merged_event
+
+
+def pop_plain_response_event(
+    invocation_context: InvocationContext,
+    function_response_event: Event,
+) -> Event | None:
+  """Returns the plain-only response subset for `function_response_event`."""
+  if getattr(invocation_context, 'live_request_queue', None) is not None:
+    return None
+  abort_state = getattr(invocation_context, '_abort_state', None)
+  if abort_state is not None:
+    popped = abort_state.pop_pending_plain_response(function_response_event.id)
+    if isinstance(popped, Event):
+      return popped
+  if _is_plain_result(function_response_event):
+    return function_response_event
+  return None
+
+
+def _record_completed_plain_responses_for_abort(
+    invocation_context: InvocationContext,
+    tasks: list[asyncio.Task[Event | None]],
+) -> None:
+  """Stashes completed plain tool responses onto _abort_state for sealing."""
+  kept_event = _keep_completed_responses(invocation_context, tasks)
+  if kept_event is None:
+    return
+  abort_state = getattr(invocation_context, '_abort_state', None)
+  if abort_state is not None:
+    abort_state.record_kept_event(kept_event)
 
 
 def _keep_completed_responses(
@@ -307,13 +399,10 @@ def _keep_completed_responses(
 
   Only plain tool results are kept: a call that was cancelled, raised or
   returned no event gets nothing. They are merged as a complete batch would
-  be and returned for the flow postprocessor to yield before re-raising. Live
-  mode and aborted invocations are skipped.
+  be and returned for the flow postprocessor to yield or for abort sealing to
+  record. Live mode is skipped.
   """
-  if (
-      invocation_context.live_request_queue is not None
-      or invocation_context.is_aborted
-  ):
+  if getattr(invocation_context, 'live_request_queue', None) is not None:
     return None
   finished = [
       t.result()
@@ -332,7 +421,7 @@ def _keep_completed_responses(
   )
 
 
-def _pop_kept_function_response_event(
+def pop_kept_function_response_event(
     error: BaseException,
 ) -> Event | None:
   """Pops and returns any kept function response event attached to `error`."""
@@ -369,14 +458,14 @@ def _is_plain_result(event: Event) -> bool:
 
 async def _execute_prepared_function_calls_async(
     invocation_context: InvocationContext,
-    prepared_calls: list[_PreparedFunctionCall],
+    prepared_calls: list[PreparedFunctionCall],
     agent: LlmAgent,
 ) -> Event | None:
   """Runs the prepared calls in parallel and merges their response events."""
-  return await _execute_prepared_function_calls(
+  return await execute_prepared_function_calls(
       invocation_context,
       prepared_calls,
-      call_executor=lambda prepared_call: _execute_single_prepared_call_async(
+      call_executor=lambda prepared_call: execute_single_prepared_call_async(
           invocation_context, prepared_call, agent
       ),
   )
@@ -391,7 +480,7 @@ async def handle_function_call_list_async(
 ) -> Event | None:
   """Calls the functions and returns the function response event."""
   agent = _as_llm_agent(invocation_context)
-  prepared_calls = await _prepare_function_calls(
+  prepared_calls = await prepare_function_calls(
       invocation_context,
       function_calls,
       tools_dict,

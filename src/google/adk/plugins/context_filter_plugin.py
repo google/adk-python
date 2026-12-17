@@ -17,7 +17,6 @@ from __future__ import annotations
 from collections.abc import Sequence
 import logging
 from typing import Callable
-from typing import Optional
 
 from google.genai import types
 
@@ -112,10 +111,10 @@ class ContextFilterPlugin(BasePlugin):
 
   def __init__(
       self,
-      num_invocations_to_keep: Optional[int] = None,
-      custom_filter: Optional[
-          Callable[[list[types.Content]], list[types.Content]]
-      ] = None,
+      num_invocations_to_keep: int | None = None,
+      custom_filter: (
+          Callable[[list[types.Content]], list[types.Content]] | None
+      ) = None,
       name: str = "context_filter_plugin",
       remove_amount: int = 1,
   ):
@@ -140,7 +139,7 @@ class ContextFilterPlugin(BasePlugin):
 
   async def before_model_callback(
       self, *, callback_context: CallbackContext, llm_request: LlmRequest
-  ) -> Optional[LlmResponse]:
+  ) -> LlmResponse | None:
     """Filters the LLM request's context before it is sent to the model."""
     try:
       contents: list[types.Content] = llm_request.contents

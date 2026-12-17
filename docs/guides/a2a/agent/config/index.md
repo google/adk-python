@@ -163,6 +163,7 @@ hook functions are handed.
 | `a2a_status_update_converter` | callable | `convert_a2a_status_update_to_event` | Turns a `TaskStatusUpdateEvent` into an ADK `Event`. |
 | `a2a_artifact_update_converter` | callable | `convert_a2a_artifact_update_to_event` | Turns a `TaskArtifactUpdateEvent` into an ADK `Event`. |
 | `a2a_part_converter` | callable | `convert_a2a_part_to_genai_part` | Turns one A2A part into a GenAI part. Used by the four converters above. |
+| `file_uri_policy` | `FileUriPolicy \| None` | `None` | Controls which file URIs from the remote agent reach the model. Defaults to denying all URIs; mutually exclusive with a custom `a2a_part_converter`. |
 
 Replacing a converter takes over a whole translation stage, which is a bigger
 commitment than it looks. If you only want to adjust the event that comes out,

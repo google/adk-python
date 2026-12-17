@@ -13,7 +13,6 @@
 # limitations under the License.
 
 import time
-from typing import Optional
 from unittest.mock import Mock
 from unittest.mock import patch
 
@@ -44,7 +43,7 @@ def openid_connect_scheme() -> OpenIdConnectWithConfig:
 
 def create_oauth2_auth_credential(
     auth_type=AuthCredentialTypes.OPEN_ID_CONNECT,
-    token_endpoint_auth_method: Optional[str] = None,
+    token_endpoint_auth_method: str | None = None,
 ):
   """Helper function to create OAuth2Auth credential with optional token_endpoint_auth_method."""
   oauth2_auth = OAuth2Auth(

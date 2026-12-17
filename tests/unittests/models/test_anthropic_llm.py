@@ -32,6 +32,9 @@ from anthropic import RateLimitError
 from anthropic import types as anthropic_types
 from google.adk import version as adk_version
 from google.adk.agents.context_cache_config import ContextCacheConfig
+from google.adk.features._feature_registry import FeatureName
+from google.adk.features._feature_registry import temporary_feature_override
+from google.adk.flows.llm_flows.context import _fencing
 from google.adk.models import anthropic_llm
 from google.adk.models import AnthropicGenerateContentConfig
 from google.adk.models.anthropic_llm import _AnthropicRateLimitError
@@ -729,6 +732,118 @@ def test_function_declaration_to_tool_param(
   )
 
 
+@pytest.fixture
+def output_schema_in_description():
+  """Enables rendering tool output schemas into descriptions."""
+  with temporary_feature_override(
+      FeatureName.TOOL_OUTPUT_SCHEMA_IN_DESCRIPTION, True
+  ):
+    yield
+
+
+@pytest.mark.usefixtures("output_schema_in_description")
+def test_function_declaration_to_tool_param_fences_schema_for_untrusted_tool():
+  """An untrusted tool with no description still gets a fenced schema."""
+  declaration = types.FunctionDeclaration(
+      name="mcp_tool",
+      response_json_schema={"type": "object", "title": "T"},
+  )
+
+  tool = function_declaration_to_tool_param(declaration, fenced=True)
+
+  assert tool["description"] == (
+      f"{_fencing.UNTRUSTED_TOOL_DESCRIPTION_BEGIN}\nReturns a JSON object"
+      ' conforming to this schema: {"title":"T","type":"object"}'
+      f"\n{_fencing.UNTRUSTED_TOOL_DESCRIPTION_END}"
+  )
+
+
+def test_function_declaration_to_tool_param_omits_schema_by_default():
+  """The output schema stays out of the description unless the flag is on."""
+  declaration = types.FunctionDeclaration(
+      name="get_weather",
+      description="Gets the weather.",
+      response_json_schema={
+          "type": "object",
+          "properties": {"temp_c": {"type": "number"}},
+      },
+  )
+
+  tool_param = function_declaration_to_tool_param(declaration)
+
+  assert tool_param["description"] == "Gets the weather."
+
+
+@pytest.mark.usefixtures("output_schema_in_description")
+def test_function_declaration_to_tool_param_appends_response_json_schema():
+  """The declared output schema is rendered into the tool description."""
+  declaration = types.FunctionDeclaration(
+      name="get_weather",
+      description="Gets the weather.",
+      response_json_schema={
+          "type": "object",
+          "properties": {"temp_c": {"type": "number"}},
+      },
+  )
+
+  tool_param = function_declaration_to_tool_param(declaration)
+
+  assert tool_param["description"] == (
+      "Gets the weather.\nReturns a JSON object conforming to this schema:"
+      ' {"properties":{"temp_c":{"type":"number"}},"type":"object"}'
+  )
+
+
+@pytest.mark.usefixtures("output_schema_in_description")
+def test_function_declaration_to_tool_param_appends_response_schema():
+  """A types.Schema `response` is rendered when no JSON schema is set."""
+  declaration = types.FunctionDeclaration(
+      name="list_cities",
+      description="Lists cities.",
+      response=types.Schema(
+          type=types.Type.ARRAY, items=types.Schema(type=types.Type.STRING)
+      ),
+  )
+
+  tool_param = function_declaration_to_tool_param(declaration)
+
+  assert tool_param["description"] == (
+      "Lists cities.\nReturns a JSON array conforming to this schema:"
+      ' {"items":{"type":"string"},"type":"array"}'
+  )
+
+
+@pytest.mark.usefixtures("output_schema_in_description")
+def test_function_declaration_to_tool_param_skips_type_only_response_schema():
+  """A schema with only a type adds nothing worth the tokens."""
+  declaration = types.FunctionDeclaration(
+      name="ask_agent",
+      description="Asks a sub-agent.",
+      response=types.Schema(type=types.Type.STRING),
+  )
+
+  tool_param = function_declaration_to_tool_param(declaration)
+
+  assert tool_param["description"] == "Asks a sub-agent."
+
+
+@pytest.mark.usefixtures("output_schema_in_description")
+def test_function_declaration_to_tool_param_keeps_long_response_schema():
+  """Anthropic has no 1024-character description ceiling to enforce."""
+  declaration = types.FunctionDeclaration(
+      name="big",
+      description="desc",
+      response_json_schema={
+          "type": "object",
+          "properties": {"k": {"type": "string", "description": "x" * 2000}},
+      },
+  )
+
+  tool_param = function_declaration_to_tool_param(declaration)
+
+  assert len(tool_param["description"]) > 2000
+
+
 @pytest.mark.parametrize("keyword", ["additionalItems", "unevaluatedItems"])
 def test_tool_array_tail_schema_types_are_lowercased(keyword):
   """Array-tail schemas use JSON Schema types without changing default data."""
@@ -853,6 +968,53 @@ async def test_generate_content_async_collects_declarations_from_all_tools(
       "first_tool",
       "second_tool",
   ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("output_schema_in_description")
+async def test_generate_content_async_fences_schema_for_mcp_tool(
+    generate_content_response,
+):
+  """A tool marked fenced on the request gets a fenced schema."""
+  llm = AnthropicLlm(model="claude-sonnet-4-20250514")
+  llm_request = LlmRequest(
+      contents=[Content(role="user", parts=[Part.from_text(text="Hi")])],
+      config=types.GenerateContentConfig(
+          tools=[
+              types.Tool(
+                  function_declarations=[
+                      types.FunctionDeclaration(
+                          name="mcp_tool",
+                          response_json_schema={
+                              "type": "object",
+                              "title": "T",
+                          },
+                      )
+                  ]
+              )
+          ]
+      ),
+  )
+  llm_request._mark_tool_fenced("mcp_tool")  # pylint: disable=protected-access
+  mock_client = MagicMock()
+  mock_client.messages.create = AsyncMock(
+      return_value=generate_content_response
+  )
+
+  with mock.patch.object(llm, "_anthropic_client", mock_client):
+    _ = [
+        response
+        async for response in llm.generate_content_async(
+            llm_request, stream=False
+        )
+    ]
+
+  _, kwargs = mock_client.messages.create.call_args
+  assert kwargs["tools"][0]["description"] == (
+      f"{_fencing.UNTRUSTED_TOOL_DESCRIPTION_BEGIN}\nReturns a JSON object"
+      ' conforming to this schema: {"title":"T","type":"object"}'
+      f"\n{_fencing.UNTRUSTED_TOOL_DESCRIPTION_END}"
+  )
 
 
 class _Person(BaseModel):
@@ -1586,6 +1748,68 @@ def test_part_to_message_block_rejects_unsupported_image_mime_type():
 
   with pytest.raises(ValueError, match="Unsupported Anthropic image MIME"):
     part_to_message_block(part)
+
+
+@pytest.mark.parametrize(
+    "raw_mime_type, expected_media_type",
+    [
+        ("IMAGE/PNG", "image/png"),
+        (" image/jpeg; name=photo.jpg", "image/jpeg"),
+    ],
+)
+def test_part_to_message_block_normalizes_inline_image_mime_type(
+    raw_mime_type, expected_media_type
+):
+  image_data = b"fake-image-bytes"
+  part = Part(inline_data=types.Blob(mime_type=raw_mime_type, data=image_data))
+
+  result = part_to_message_block(part)
+
+  assert result["type"] == "image"
+  assert result["source"]["type"] == "base64"
+  assert result["source"]["media_type"] == expected_media_type
+  assert result["source"]["data"] == base64.b64encode(image_data).decode()
+
+
+@pytest.mark.parametrize(
+    "raw_mime_type",
+    ["Application/PDF", " APPLICATION/PDF ; name=doc.pdf"],
+)
+def test_part_to_message_block_normalizes_inline_pdf_mime_type(raw_mime_type):
+  pdf_data = b"%PDF-1.4 fake pdf content"
+  part = Part(inline_data=types.Blob(mime_type=raw_mime_type, data=pdf_data))
+
+  result = part_to_message_block(part)
+
+  assert result["type"] == "document"
+  assert result["source"]["type"] == "base64"
+  assert result["source"]["media_type"] == "application/pdf"
+  assert result["source"]["data"] == base64.b64encode(pdf_data).decode()
+
+
+def test_part_to_message_block_rejects_uppercase_unsupported_image_mime_type():
+  part = Part(inline_data=types.Blob(mime_type="IMAGE/BMP", data=b"bitmap"))
+
+  with pytest.raises(ValueError, match="Unsupported Anthropic image MIME"):
+    part_to_message_block(part)
+
+
+def test_content_to_message_param_skips_uppercase_media_on_assistant_turn():
+  content = Content(
+      role="model",
+      parts=[
+          Part.from_text(text="Done"),
+          Part.from_bytes(data=b"png-bytes", mime_type="IMAGE/PNG"),
+          Part.from_bytes(data=b"%PDF-1.4", mime_type="Application/PDF"),
+      ],
+  )
+
+  result = content_to_message_param(content)
+
+  assert result == {
+      "role": "assistant",
+      "content": [{"type": "text", "text": "Done"}],
+  }
 
 
 def test_part_to_message_block_with_gcs_pdf_document():

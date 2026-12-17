@@ -227,6 +227,15 @@ class SqliteSessionService(BaseSessionService):
           f" {self._db_path}.new to {self._db_path}."
       )
 
+  def __init_subclass__(cls, **kwargs: Any) -> None:
+    super().__init_subclass__(**kwargs)
+    # A batch would bypass this subclass's append_event, so it appends singly.
+    if (
+        cls.append_event is not SqliteSessionService.append_event
+        and cls.append_events is SqliteSessionService.append_events
+    ):
+      setattr(cls, "append_events", BaseSessionService.append_events)
+
   @override
   async def create_session(
       self,
@@ -460,16 +469,52 @@ class SqliteSessionService(BaseSessionService):
 
   @override
   async def append_event(self, session: Session, event: Event) -> Event:
-    if event.partial:
-      return event
+    return (await self._append_events(session, [event]))[0]
 
-    # Apply temp state to in-memory session before trimming, so that
-    # subsequent agents within the same invocation can read temp values.
-    self._apply_temp_state(session, event)
-    # Trim temp state before persisting
-    event = self._trim_temp_delta_state(event)
-    event_timestamp = event.timestamp
+  @override
+  async def append_events(
+      self, session: Session, events: list[Event]
+  ) -> list[Event]:
+    return await self._append_events(session, events)
 
+  async def _append_events(
+      self, session: Session, events: list[Event]
+  ) -> list[Event]:
+    """Stores the non-partial events in one transaction."""
+    stored = [event for event in events if not event.partial]
+    if not stored:
+      return list(events)
+
+    app_state_delta: dict[str, Any] = {}
+    app_update_time = 0.0
+    user_state_delta: dict[str, Any] = {}
+    user_update_time = 0.0
+    session_state_delta: dict[str, Any] = {}
+    event_rows: list[tuple[str, str, str, str, str, float, str]] = []
+    for event in stored:
+      if event.actions and event.actions.state_delta:
+        state_deltas = _session_util.extract_json_safe_state_delta(
+            event.actions.state_delta
+        )
+        if state_deltas["app"]:
+          app_state_delta.update(state_deltas["app"])
+          app_update_time = event.timestamp
+        if state_deltas["user"]:
+          user_state_delta.update(state_deltas["user"])
+          user_update_time = event.timestamp
+        if state_deltas["session"]:
+          session_state_delta.update(state_deltas["session"])
+      event_rows.append((
+          event.id,
+          session.app_name,
+          session.user_id,
+          session.id,
+          event.invocation_id,
+          event.timestamp,
+          _without_temp_delta_state(event).model_dump_json(exclude_none=True),
+      ))
+
+    last_timestamp = stored[-1].timestamp
     async with self._get_db_connection() as db:
       try:
         # Holds the write lock from the stale check through the commit.
@@ -490,76 +535,59 @@ class SqliteSessionService(BaseSessionService):
                 " Please check if it is a stale session."
             )
 
-        # Apply state delta if present
-        has_session_state_delta = False
-        if event.actions.state_delta:
-          state_deltas = _session_util.extract_json_safe_state_delta(
-              event.actions.state_delta
+        if app_state_delta:
+          await self._upsert_app_state(
+              db, session.app_name, app_state_delta, app_update_time
           )
-          app_state_delta = state_deltas["app"]
-          user_state_delta = state_deltas["user"]
-          session_state_delta = state_deltas["session"]
-
-          if app_state_delta:
-            await self._upsert_app_state(
-                db, session.app_name, app_state_delta, event_timestamp
-            )
-          if user_state_delta:
-            await self._upsert_user_state(
-                db,
-                session.app_name,
-                session.user_id,
-                user_state_delta,
-                event_timestamp,
-            )
-          if session_state_delta:
-            await self._update_session_state_in_db(
-                db,
-                session.app_name,
-                session.user_id,
-                session.id,
-                session_state_delta,
-                event_timestamp,
-            )
-            has_session_state_delta = True
-
-        # Insert event and update session timestamp
-        await db.execute(
-            """
-            INSERT INTO events (id, app_name, user_id, session_id, invocation_id, timestamp, event_data)
-            VALUES (?, ?, ?, ?, ?, ?, ?)
-            """,
-            (
-                event.id,
-                session.app_name,
-                session.user_id,
-                session.id,
-                event.invocation_id,
-                event.timestamp,
-                event.model_dump_json(exclude_none=True),
-            ),
-        )
-        if not has_session_state_delta:
+        if user_state_delta:
+          await self._upsert_user_state(
+              db,
+              session.app_name,
+              session.user_id,
+              user_state_delta,
+              user_update_time,
+          )
+        if session_state_delta:
+          await self._update_session_state_in_db(
+              db,
+              session.app_name,
+              session.user_id,
+              session.id,
+              session_state_delta,
+              last_timestamp,
+          )
+        else:
           await db.execute(
-              "UPDATE sessions SET update_time=? WHERE app_name=? AND user_id=?"
-              " AND id=?",
+              "UPDATE sessions SET update_time=? WHERE app_name=? AND"
+              " user_id=? AND id=?",
               (
-                  event_timestamp,
+                  last_timestamp,
                   session.app_name,
                   session.user_id,
                   session.id,
               ),
           )
+        await db.executemany(
+            """
+            INSERT INTO events (id, app_name, user_id, session_id, invocation_id, timestamp, event_data)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            """,
+            event_rows,
+        )
         await db.commit()
       except BaseException:
         await db.rollback()
         raise
 
-      # Update timestamp based on event time
-      session.last_update_time = event_timestamp
-
-    # Also update the in-memory session
-    return self._commit_event_to_session(session, event)
+    session.last_update_time = last_timestamp
+    processed: list[Event] = []
+    for event in events:
+      if not event.partial:
+        self._apply_temp_state(session, event)
+        event = self._trim_temp_delta_state(event)
+        event = self._commit_event_to_session(session, event)
+      processed.append(event)
+    return processed
 
   async def close(self) -> None:
     """Closes any persistent resources."""
@@ -742,6 +770,23 @@ class SqliteSessionService(BaseSessionService):
       raise RuntimeError(
           f"Error accessing database {self._db_path}: {e}"
       ) from e
+
+
+def _without_temp_delta_state(event: Event) -> Event:
+  """Returns an event without `temp:` keys in `state_delta`."""
+  delta = event.actions.state_delta if event.actions else None
+  if not delta or not any(key.startswith(State.TEMP_PREFIX) for key in delta):
+    return event
+  actions = event.actions.model_copy(
+      update={
+          "state_delta": {
+              key: value
+              for key, value in delta.items()
+              if not key.startswith(State.TEMP_PREFIX)
+          }
+      }
+  )
+  return event.model_copy(update={"actions": actions})
 
 
 def _merge_state(

@@ -18,6 +18,7 @@ import ast
 import base64
 import binascii
 import bisect
+from collections.abc import Mapping
 import copy
 import importlib.util
 import json
@@ -57,6 +58,7 @@ from typing_extensions import override
 from typing_extensions import Required
 
 from . import _prompt_cache
+from ..utils import _schema_utils
 from ..utils import streaming_utils
 from ..utils._google_client_headers import merge_tracking_headers
 from ..utils._schema_utils import enforce_strict_openai_schema
@@ -421,6 +423,155 @@ _FILE_ID_REQUIRED_PROVIDERS = frozenset({"openai", "azure"})
 # Routing-only prefix: requests go through a LiteLLM Proxy deployment, but the
 # payload must still be shaped for the provider named in the next segment.
 _PROXY_PROVIDER = "litellm_proxy"
+_PROXY_SESSION_ID_HEADER = "x-litellm-session-id"
+_MAX_PROXY_SESSION_ID_HEADER_LEN = 512
+_PROXY_CORRELATION_HEADERS = frozenset({
+    _PROXY_SESSION_ID_HEADER,
+    "x-litellm-trace-id",
+    "x-session-id",
+    "traceparent",
+})
+_PROXY_CORRELATION_BODY_KEYS = ("litellm_session_id", "litellm_trace_id")
+_PROXY_CORRELATION_METADATA_KEYS = ("session_id", "trace_id")
+
+
+def _is_valid_header_value(value: str) -> bool:
+  """Returns whether `value` is a safe ASCII HTTP header value without CTLs."""
+  return (
+      bool(value)
+      and len(value) <= _MAX_PROXY_SESSION_ID_HEADER_LEN
+      and value[0] != " "
+      and value[-1] != " "
+      and all(0x20 <= ord(c) <= 0x7E for c in value)
+  )
+
+
+def _normalize_ascii_header_name(key: object) -> str | None:
+  """Returns the lowercased ASCII header name, or None otherwise."""
+  if isinstance(key, str) and key.isascii():
+    return key.lower()
+  if isinstance(key, bytes) and key.isascii():
+    return key.decode("ascii").lower()
+  return None
+
+
+def _baggage_has_session_id(value: object) -> bool:
+  """Returns whether a W3C `baggage` header carries a non-empty `session.id`."""
+  if isinstance(value, bytes):
+    text = value.decode("latin-1")
+  elif isinstance(value, str):
+    text = value
+  else:
+    return False
+  for pair in text.split(","):
+    member_key, _, member_val = pair.strip().partition("=")
+    if member_key.strip() == "session.id" and member_val.strip():
+      return True
+  return False
+
+
+def _has_proxy_correlation_header(mapping: Mapping[Any, Any]) -> bool:
+  """Returns whether `mapping` sets a LiteLLM Proxy session/trace header."""
+  for key, value in mapping.items():
+    name = _normalize_ascii_header_name(key)
+    if name is None:
+      continue
+    if name == "baggage":
+      if _baggage_has_session_id(value):
+        return True
+      continue
+    if name in _PROXY_CORRELATION_HEADERS or (
+        name.startswith("x-")
+        and name.endswith("-session-id")
+        and len(name) > len("x--session-id")
+    ):
+      return True
+  return False
+
+
+def _has_proxy_correlation_body(completion_args: Mapping[str, Any]) -> bool:
+  """Returns whether request args or `extra_body` set session/trace IDs."""
+  containers: list[Mapping[Any, Any]] = [completion_args]
+  extra_body = completion_args.get("extra_body")
+  if isinstance(extra_body, Mapping):
+    containers.append(extra_body)
+  for container in containers:
+    if any(container.get(k) for k in _PROXY_CORRELATION_BODY_KEYS):
+      return True
+    for meta_key in ("metadata", "litellm_metadata"):
+      meta = container.get(meta_key)
+      if isinstance(meta, Mapping) and any(
+          meta.get(k) for k in _PROXY_CORRELATION_METADATA_KEYS
+      ):
+        return True
+  return False
+
+
+def _maybe_set_proxy_session_id_header(
+    completion_args: dict[str, Any],
+    effective_model: str,
+    session_id: str | None,
+) -> None:
+  """Adds `x-litellm-session-id` for proxied calls when no correlation is set."""
+  if (
+      not session_id
+      or not _is_proxied_model(effective_model, completion_args)
+      or _has_proxy_correlation_body(completion_args)
+  ):
+    return
+  if not _is_valid_header_value(session_id):
+    logger.debug(
+        "Skipping %s header: session_id is not a valid ASCII header value.",
+        _PROXY_SESSION_ID_HEADER,
+    )
+    return
+
+  raw_extra = completion_args.get("extra_headers")
+  if raw_extra is not None and not isinstance(raw_extra, Mapping):
+    logger.debug(
+        "Skipping %s header: extra_headers is not a mapping.",
+        _PROXY_SESSION_ID_HEADER,
+    )
+    return
+  raw_headers = completion_args.get("headers")
+  if raw_headers is not None and not isinstance(raw_headers, Mapping):
+    logger.debug(
+        "Skipping %s header: headers is not a mapping.",
+        _PROXY_SESSION_ID_HEADER,
+    )
+    return
+
+  # LiteLLM folds `extra_headers` into `headers` before falling back via
+  # `headers = headers or litellm.headers`, so injecting `extra_headers` when
+  # no per-call headers are present would drop global headers.
+  global_headers: object = None
+  if not raw_extra and not raw_headers:
+    litellm_mod = sys.modules.get("litellm") or litellm
+    if litellm_mod is not None:
+      global_headers = getattr(litellm_mod, "headers", None)
+  if global_headers and not isinstance(global_headers, Mapping):
+    logger.debug(
+        "Skipping %s header: litellm.headers is not a mapping.",
+        _PROXY_SESSION_ID_HEADER,
+    )
+    return
+
+  if any(
+      _has_proxy_correlation_header(m)
+      for m in (raw_extra, raw_headers, global_headers)
+      if isinstance(m, Mapping)
+  ):
+    return
+
+  if isinstance(global_headers, Mapping) and global_headers:
+    extra_headers = dict(global_headers)
+  elif raw_extra is not None:
+    extra_headers = dict(raw_extra)
+  else:
+    extra_headers = {}
+  extra_headers[_PROXY_SESSION_ID_HEADER] = session_id
+  completion_args["extra_headers"] = extra_headers
+
 
 _MIME_TYPE_TO_EXTENSION = {
     "application/pdf": ".pdf",
@@ -985,7 +1136,7 @@ def _convert_reasoning_value_to_parts(reasoning_value: Any) -> list[types.Part]:
         if block_type == "redacted":
           continue
         if block_type == "thinking":
-          thinking_text = block.get("thinking", "")
+          thinking_text = block.get("thinking") or ""
           signature = block.get("signature")
           # Anthropic streams a signature in a final chunk with empty text.
           # Preserve signature-only blocks so the signature survives aggregation.
@@ -1031,7 +1182,11 @@ def _aggregate_streaming_thought_parts(
     if part.thought_signature:
       aggregated.append(
           types.Part(
-              text="".join(current_texts),
+              text=(
+                  "".join(current_texts)
+                  if current_texts or part.text is not None
+                  else None
+              ),
               thought=True,
               thought_signature=part.thought_signature,
           )
@@ -1598,6 +1753,9 @@ def _extract_reasoning_tokens(usage: Any) -> int:
   """Extracts reasoning tokens from LiteLLM usage.
 
   Providers expose reasoning token metrics under completion_tokens_details.
+  When completion_tokens is an integer, the extracted value is clamped to it so
+  candidates_token_count and thoughts_token_count stay non-negative and sum to
+  completion_tokens even if provider counters disagree.
 
   Args:
     usage: Usage dictionary or object from LiteLLM response.
@@ -1622,11 +1780,22 @@ def _extract_reasoning_tokens(usage: Any) -> int:
     if isinstance(details, dict):
       value = details.get("reasoning_tokens")
       if isinstance(value, int):
+        value = max(value, 0)
+        completion_tokens = usage_dict.get("completion_tokens")
+        if isinstance(completion_tokens, int):
+          return min(value, max(completion_tokens, 0))
         return value
   except (TypeError, AttributeError) as e:
     logger.debug("Error extracting reasoning tokens: %s", e)
 
   return 0
+
+
+def _candidate_token_count(
+    *, completion_tokens: int, reasoning_tokens: int
+) -> int:
+  """Returns candidate tokens by excluding reasoning tokens from completion."""
+  return max(completion_tokens - reasoning_tokens, 0)
 
 
 def _merge_reasoning_texts(reasoning_parts: Iterable[types.Part]) -> str:
@@ -1847,7 +2016,7 @@ async def _content_to_message_param(
             id=tool_call_id,
             function={
                 "name": function_call.name,
-                "arguments": _safe_json_serialize(function_call.args),
+                "arguments": _safe_json_serialize(function_call.args or {}),
             },
         )
         # Preserve thought_signature for Gemini thinking models.
@@ -1898,11 +2067,12 @@ async def _content_to_message_param(
     # Streaming splits one Anthropic thinking block across many deltas:
     # text-only chunks followed by a signature-only chunk at block_stop.
     # Aggregate them back into one thinking block for outbound.
+    aggregated_parts: list[types.Part] | None = None
     if model and _is_anthropic_model(model) and reasoning_parts:
       aggregated_parts = _aggregate_streaming_thought_parts(reasoning_parts)
       thinking_blocks: list[_ThinkingBlock] = []
       for part in aggregated_parts:
-        if part.text and part.thought_signature:
+        if part.text is not None and part.thought_signature:
           signature: str | bytes = part.thought_signature
           if isinstance(signature, bytes):
             signature = base64.b64encode(signature).decode("utf-8")
@@ -1928,9 +2098,11 @@ async def _content_to_message_param(
     # multi-turn conversations. On multi-model platforms (bedrock, vertex_ai)
     # this must only apply to actual Claude models, not Gemini/Llama/etc.
     if reasoning_parts and _is_anthropic_route(provider, model):
+      if aggregated_parts is None:
+        aggregated_parts = _aggregate_streaming_thought_parts(reasoning_parts)
       content_list: list[_AssistantContentObject] = []
-      for part in reasoning_parts:
-        if part.text:
+      for part in aggregated_parts:
+        if part.text is not None and (part.text or part.thought_signature):
           block = _ThinkingBlock(type="thinking", thinking=part.text)
           if part.thought_signature:
             block_sig: str | bytes = part.thought_signature
@@ -1947,7 +2119,14 @@ async def _content_to_message_param(
           tool_calls=tool_calls or None,
       )
 
-    reasoning_content = _merge_reasoning_texts(reasoning_parts)
+    # Groq rejects reasoning_content on assistant messages with a 400.
+    is_groq = provider == "groq" or (
+        custom_llm_provider is not None
+        and custom_llm_provider.strip().lower() == "groq"
+    )
+    reasoning_content = (
+        None if is_groq else _merge_reasoning_texts(reasoning_parts)
+    )
     return _assistant_message(
         content=final_content,
         tool_calls=tool_calls or None,
@@ -3373,90 +3552,17 @@ def _schema_to_dict(schema: types.Schema | dict[str, Any]) -> dict[str, Any]:
 # calling schemas (OpenAI enforces a 1024-character ceiling on description).
 _MAX_TOOL_DESCRIPTION_LENGTH = 1024
 
-_SCHEMA_TYPE_TO_LABEL = {
-    "object": "a JSON object",
-    "array": "a JSON array",
-    "string": "a string",
-    "number": "a number",
-    "integer": "an integer",
-    "boolean": "a boolean",
-    "null": "a null value",
-}
-
-
-def _append_response_schema_to_description(
-    description: str,
-    function_declaration: types.FunctionDeclaration,
-) -> str:
-  """Appends a rendering of the function's output schema to its description.
-
-  OpenAI-compatible chat completions tool definitions have no standard field
-  for declaring the schema of a tool's result, so the schema is rendered into
-  the tool description, which is forwarded to the model. The description is
-  returned unchanged when the function declaration has no output schema, when
-  the schema carries no structure beyond its type, or when appending the schema
-  would exceed the maximum description length (1024 characters).
-
-  Args:
-    description: The original tool description.
-    function_declaration: The function declaration to read the output schema
-      from. `response_json_schema` takes precedence over `response`.
-
-  Returns:
-    The description, with the rendered output schema appended when one exists
-    and fits within length limits.
-  """
-  response_schema: dict[str, Any] | None = None
-  if function_declaration.response_json_schema:
-    if isinstance(function_declaration.response_json_schema, types.Schema):
-      response_schema = _schema_to_dict(
-          function_declaration.response_json_schema
-      )
-    else:
-      response_schema = dict(function_declaration.response_json_schema)
-  elif function_declaration.response:
-    response_schema = _schema_to_dict(function_declaration.response)
-
-  if not response_schema or set(response_schema) <= {"type"}:
-    return description
-
-  schema_type = response_schema.get("type")
-  if isinstance(schema_type, str):
-    schema_type_lower = schema_type.lower()
-    if schema_type_lower in _SCHEMA_TYPE_TO_LABEL:
-      type_label = _SCHEMA_TYPE_TO_LABEL[schema_type_lower]
-    else:
-      article = (
-          "an" if schema_type_lower and schema_type_lower[0] in "aeiou" else "a"
-      )
-      type_label = f"{article} {schema_type}"
-  else:
-    type_label = "a value"
-
-  rendered_schema = json.dumps(
-      response_schema, sort_keys=True, separators=(",", ":")
-  )
-  suffix = f"Returns {type_label} conforming to this schema: {rendered_schema}"
-  candidate = f"{description}\n{suffix}" if description else suffix
-  if len(candidate) > _MAX_TOOL_DESCRIPTION_LENGTH:
-    logger.debug(
-        "Omitting output schema for tool %s: rendered description length %d"
-        " exceeds limit %d",
-        function_declaration.name,
-        len(candidate),
-        _MAX_TOOL_DESCRIPTION_LENGTH,
-    )
-    return description
-  return candidate
-
 
 def _function_declaration_to_tool_param(
     function_declaration: types.FunctionDeclaration,
+    *,
+    fenced: bool = False,
 ) -> dict[str, Any]:
   """Converts a types.FunctionDeclaration to an openapi spec dictionary.
 
   Args:
     function_declaration: The function declaration to convert.
+    fenced: Whether the tool's declaration is fenced as untrusted.
 
   Returns:
     The openapi spec dictionary representation of the function declaration.
@@ -3483,8 +3589,12 @@ def _function_declaration_to_tool_param(
       "type": "function",
       "function": {
           "name": function_declaration.name,
-          "description": _append_response_schema_to_description(
-              function_declaration.description or "", function_declaration
+          "description": _schema_utils.append_response_schema_to_description(
+              function_declaration.description or "",
+              function_declaration,
+              schema_to_dict=_schema_to_dict,
+              max_length=_MAX_TOOL_DESCRIPTION_LENGTH,
+              fenced=fenced,
           ),
           "parameters": parameters,
       },
@@ -3725,7 +3835,10 @@ def _model_response_to_generate_content_response(
     reasoning_tokens = _extract_reasoning_tokens(usage_dict)
     llm_response.usage_metadata = types.GenerateContentResponseUsageMetadata(
         prompt_token_count=usage_dict.get("prompt_tokens", 0),
-        candidates_token_count=usage_dict.get("completion_tokens", 0),
+        candidates_token_count=_candidate_token_count(
+            completion_tokens=usage_dict.get("completion_tokens", 0) or 0,
+            reasoning_tokens=reasoning_tokens,
+        ),
         total_token_count=usage_dict.get("total_tokens", 0),
         cached_content_token_count=_extract_cached_prompt_tokens(usage_dict),
         thoughts_token_count=reasoning_tokens if reasoning_tokens else None,
@@ -4213,12 +4326,15 @@ async def _build_completion_inputs(
   tools: list[dict[str, Any]] | None = None
   if llm_request.config and llm_request.config.tools:
     tools = []
+    fenced_names = _schema_utils.fenced_tool_names(llm_request)
     for tool in llm_request.config.tools:
       if not isinstance(tool, types.Tool):
         continue
       if tool.function_declarations:
         tools.extend(
-            _function_declaration_to_tool_param(func_decl)
+            _function_declaration_to_tool_param(
+                func_decl, fenced=func_decl.name in fenced_names
+            )
             for func_decl in tool.function_declarations
         )
       else:
@@ -4889,18 +5005,15 @@ class LiteLlm(BaseLlm):
           e,
       )
 
-    if is_native_provider:
-      # Custom Azure/OpenAI deployments (e.g. azure/my-deployment) are absent
-      # from litellm's static model pricing map and raise exceptions from
-      # get_model_info, but should still be treated as supporting schema and
-      # tools under native providers.
+    if is_native_provider or is_gemini_model(self.model):
+      # Unmapped native-provider and Vertex AI Gemini ids support schema+tools.
       try:
         litellm.get_model_info(
             model=stripped_model, custom_llm_provider=provider
         )
       except Exception as e:
         logger.debug(
-            "get_model_info failed for native provider %s, model %s: %s",
+            "get_model_info failed for provider %s, model %s: %s",
             provider,
             stripped_model,
             e,
@@ -5034,8 +5147,8 @@ class LiteLlm(BaseLlm):
       http_opts = llm_request.config.http_options
       if http_opts.headers:
         extra_headers = completion_args.get("extra_headers", {})
-        if isinstance(extra_headers, dict):
-          extra_headers = extra_headers.copy()
+        if isinstance(extra_headers, Mapping):
+          extra_headers = dict(extra_headers)
         else:
           extra_headers = {}
         extra_headers.update(http_opts.headers)
@@ -5054,6 +5167,14 @@ class LiteLlm(BaseLlm):
 
       if http_opts.extra_body is not None:
         completion_args["extra_body"] = http_opts.extra_body
+
+    # Lets a LiteLLM Proxy group the calls of an ADK session without overriding
+    # caller-supplied correlation headers/body fields or global litellm.headers.
+    _maybe_set_proxy_session_id_header(
+        completion_args,
+        effective_model,
+        llm_request._session_id,  # pylint: disable=protected-access
+    )
 
     include_thoughts = (
         llm_request.config.thinking_config.include_thoughts
@@ -5432,7 +5553,10 @@ class LiteLlm(BaseLlm):
           elif isinstance(chunk, UsageMetadataChunk):
             usage_metadata = types.GenerateContentResponseUsageMetadata(
                 prompt_token_count=chunk.prompt_tokens,
-                candidates_token_count=chunk.completion_tokens,
+                candidates_token_count=_candidate_token_count(
+                    completion_tokens=chunk.completion_tokens,
+                    reasoning_tokens=chunk.reasoning_tokens,
+                ),
                 total_token_count=chunk.total_tokens,
                 cached_content_token_count=chunk.cached_prompt_tokens,
                 thoughts_token_count=chunk.reasoning_tokens

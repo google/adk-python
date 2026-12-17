@@ -14,6 +14,7 @@
 
 from __future__ import annotations
 
+import inspect
 import logging
 from typing import Any
 from unittest import mock
@@ -59,6 +60,7 @@ async def test_bigtable_toolset_tools_default():
 
   assert len(tools) == 7
   assert all([isinstance(tool, GoogleTool) for tool in tools])
+  assert all(inspect.iscoroutinefunction(tool.func) for tool in tools)
 
   expected_tool_names = set([
       "list_instances",
