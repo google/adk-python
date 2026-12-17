@@ -82,6 +82,7 @@ _CREDENTIAL_MODELS = (
 _SENSITIVE_KEYS = frozenset({
     "access_token",
     "api_key",
+    "apikey",
     "auth_code",
     "auth_response_uri",
     "authorization",
@@ -122,7 +123,7 @@ _SENSITIVE_SUBSTRINGS = (
 # A key ending in one of these names a secret: `bearer_token`,
 # `session_token`. Matched as a suffix rather than as a substring so that the
 # usage counters, `prompt_token_count` and its siblings, keep their values.
-_SENSITIVE_SUFFIXES = ("_token",)
+_SENSITIVE_SUFFIXES = ("_token", "_apikey")
 
 # Session state keys are namespaced by scope. The scope says nothing about
 # whether the value is a secret, so it is stripped before matching, otherwise

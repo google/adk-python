@@ -57,6 +57,7 @@ CREDENTIAL_TYPE_NAMES = frozenset({
 CREDENTIAL_ARG_NAMES = frozenset({
     'additional_headers',
     'api_key',
+    'apikey',
     'auth_code',
     'auth_config',
     'auth_credential',
@@ -80,6 +81,7 @@ CREDENTIAL_ARG_NAMES = frozenset({
 })
 CREDENTIAL_ARG_SUFFIXES = (
     '_api_key',
+    '_apikey',
     '_auth_config',
     '_authorization',
     '_cookie',
