@@ -1974,14 +1974,17 @@ class AnthropicLlm(BaseLlm):
           model_version=model_version,
       )
       return
+    # A stop_reason from message_delta means no more blocks follow, so a
+    # missing message_stop alone does not make closed tool blocks incomplete.
     if tool_use_blocks and (
-        not message_stopped
-        or any(not acc.stopped for acc in tool_use_blocks.values())
+        any(not acc.stopped for acc in tool_use_blocks.values())
+        or (not message_stopped and stop_reason is None)
     ):
       yield LlmResponse(
           error_code="INCOMPLETE_STREAM",
           error_message=(
-              "The SSE stream ended prematurely before the tool call completed."
+              "The SSE stream ended prematurely before a tool call or"
+              " structured output was complete."
           ),
           usage_metadata=usage_metadata,
           cache_creation_token_count=cache_creation_tokens,

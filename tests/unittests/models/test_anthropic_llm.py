@@ -6750,7 +6750,9 @@ async def test_streaming_tool_use_early_eof_returns_error_without_function_call(
 
   request = LlmRequest(
       model="claude-sonnet-4-20250514",
-      contents=[Content(role="user", parts=[Part.from_text(text="Look up Paris")])],
+      contents=[
+          Content(role="user", parts=[Part.from_text(text="Look up Paris")])
+      ],
   )
   with mock.patch.object(llm, "_anthropic_client", mock_client):
     responses = [
@@ -6814,7 +6816,9 @@ async def test_streaming_tool_use_empty_args_completed_executes_normally():
 
   request = LlmRequest(
       model="claude-sonnet-4-20250514",
-      contents=[Content(role="user", parts=[Part.from_text(text="Run lookup")])],
+      contents=[
+          Content(role="user", parts=[Part.from_text(text="Run lookup")])
+      ],
   )
   with mock.patch.object(llm, "_anthropic_client", mock_client):
     responses = [
@@ -6827,3 +6831,68 @@ async def test_streaming_tool_use_empty_args_completed_executes_normally():
   assert len(calls) == 1
   assert calls[0].name == "lookup"
   assert calls[0].args == {}
+
+
+@pytest.mark.asyncio
+async def test_streaming_tool_use_stop_reason_without_message_stop_emits_call():
+  """All tool blocks closed and a stop_reason sent: the call is complete."""
+  llm = AnthropicLlm(model="claude-sonnet-4-20250514")
+  events = [
+      MagicMock(
+          type="message_start",
+          message=MagicMock(
+              model="claude-sonnet-4-20250514",
+              usage=MagicMock(
+                  input_tokens=10,
+                  output_tokens=1,
+                  cache_read_input_tokens=None,
+                  cache_creation_input_tokens=None,
+              ),
+          ),
+      ),
+      MagicMock(
+          type="content_block_start",
+          index=0,
+          content_block=anthropic_types.ToolUseBlock(
+              id="toolu_1", name="lookup", input={}, type="tool_use"
+          ),
+      ),
+      MagicMock(
+          type="content_block_delta",
+          index=0,
+          delta=anthropic_types.InputJSONDelta(
+              partial_json='{"city":"Paris"}', type="input_json_delta"
+          ),
+      ),
+      MagicMock(type="content_block_stop", index=0),
+      MagicMock(
+          type="message_delta",
+          delta=MagicMock(stop_reason="tool_use"),
+          usage=MagicMock(
+              output_tokens=5,
+              input_tokens=None,
+              cache_read_input_tokens=None,
+              cache_creation_input_tokens=None,
+          ),
+      ),
+  ]
+  mock_client = mock.Mock(spec=["messages"])
+  mock_client.messages = mock.Mock(spec=["create"])
+  mock_client.messages.create = AsyncMock(
+      return_value=_make_mock_stream_events(events)
+  )
+  request = LlmRequest(
+      model="claude-sonnet-4-20250514",
+      contents=[
+          Content(role="user", parts=[Part.from_text(text="Look up Paris")])
+      ],
+  )
+  with mock.patch.object(llm, "_anthropic_client", mock_client):
+    responses = [
+        r async for r in llm.generate_content_async(request, stream=True)
+    ]
+  final_responses = [r for r in responses if not r.partial]
+  assert len(final_responses) == 1
+  assert final_responses[0].error_code is None
+  calls = final_responses[0].get_function_calls()
+  assert [(c.name, c.args) for c in calls] == [("lookup", {"city": "Paris"})]
