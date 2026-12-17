@@ -248,6 +248,15 @@ class SessionContext:
     """
     return self._task is not None and not self._task.done()
 
+  def _on_task_done(self, task: asyncio.Task[None]) -> None:
+    """Retrieves background task exceptions and unblocks readiness waiters."""
+    if not task.cancelled():
+      task.exception()
+    # Unblock waiters even if `_task` was cancelled before `_run()`'s
+    # first tick (where `_run()`'s `finally:` never executes).
+    self._ready_event.set()
+    self._close_event.set()
+
   async def start(self) -> ClientSession:
     """Start the runner and wait for the session to be ready.
 
@@ -280,12 +289,7 @@ class SessionContext:
 
       if not self._task:
         self._task = asyncio.create_task(self._run())
-
-        def _retrieve_exception(t: asyncio.Task[None]) -> None:
-          if not t.cancelled():
-            t.exception()
-
-        self._task.add_done_callback(_retrieve_exception)
+        self._task.add_done_callback(self._on_task_done)
 
     try:
       if (

@@ -795,6 +795,85 @@ class TestSessionContext:
     ) and 'task cancelled' in str(start_task.exception())
 
   @pytest.mark.asyncio
+  @pytest.mark.parametrize('graceful_flag', [False, True])
+  async def test_close_before_runner_first_tick_unblocks_start(
+      self, graceful_flag: bool
+  ):
+    """Closing before _run() starts unblocks start() immediately."""
+
+    class _TrackingMockClient(MockClient):
+
+      def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+        self.enter_started = False
+
+      async def __aenter__(self):
+        self.enter_started = True
+        return await super().__aenter__()
+
+    mock_client = _TrackingMockClient(delay_on_enter=10.0)
+    session_context = SessionContext(
+        mock_client, timeout=5.0, sse_read_timeout=None
+    )
+
+    with temporary_feature_override(
+        FeatureName._MCP_GRACEFUL_ERROR_HANDLING, graceful_flag  # pylint: disable=protected-access
+    ):
+      start_task = asyncio.create_task(session_context.start())
+      close_task = asyncio.create_task(session_context.close())
+      try:
+        await close_task
+        with pytest.raises(ConnectionError, match='task cancelled'):
+          await asyncio.wait_for(start_task, timeout=1.0)
+      finally:
+        if not start_task.done():
+          start_task.cancel()
+          await asyncio.gather(start_task, return_exceptions=True)
+
+      assert not mock_client.enter_started
+
+  @pytest.mark.asyncio
+  async def test_external_task_cancel_before_first_tick_marks_session_closed(
+      self,
+  ):
+    """Cancelling _task directly before first tick closes the session."""
+
+    class _TrackingMockClient(MockClient):
+
+      def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+        self.enter_started = False
+
+      async def __aenter__(self):
+        self.enter_started = True
+        return await super().__aenter__()
+
+    mock_client = _TrackingMockClient(delay_on_enter=10.0)
+    session_context = SessionContext(
+        mock_client, timeout=5.0, sse_read_timeout=None
+    )
+
+    async def _cancel_runner_task() -> None:
+      task = session_context._task  # pylint: disable=protected-access
+      assert task is not None
+      task.cancel()
+
+    start_task = asyncio.create_task(session_context.start())
+    cancel_task = asyncio.create_task(_cancel_runner_task())
+    try:
+      await cancel_task
+      with pytest.raises(ConnectionError, match='task cancelled'):
+        await asyncio.wait_for(start_task, timeout=1.0)
+    finally:
+      if not start_task.done():
+        start_task.cancel()
+        await asyncio.gather(start_task, return_exceptions=True)
+
+    assert not mock_client.enter_started
+    with pytest.raises(ConnectionError, match='session already closed'):
+      await session_context.start()
+
+  @pytest.mark.asyncio
   async def test_close_before_start_called(self):
     """Test that close() before start() called sets the close event."""
     mock_client = MockClient()
