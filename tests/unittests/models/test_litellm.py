@@ -19,6 +19,8 @@ import logging
 import os
 import sys
 import tempfile
+from types import MappingProxyType
+from typing import Any
 import unittest
 from unittest.mock import ANY
 from unittest.mock import AsyncMock
@@ -14863,3 +14865,650 @@ async def test_cache_control_injection_points_bound_before_transient_content(
       ],
   ]
   assert _injection_points(mock_acompletion) == expected
+
+
+def _session_llm_request(
+    session_id: str | None = "session-123",
+    headers: dict[str, str] | None = None,
+) -> LlmRequest:
+  llm_request = LlmRequest(
+      contents=[
+          types.Content(
+              role="user", parts=[types.Part.from_text(text="Test prompt")]
+          )
+      ],
+      config=types.GenerateContentConfig(
+          http_options=(
+              types.HttpOptions(headers=headers)
+              if headers is not None
+              else None
+          )
+      ),
+  )
+  llm_request._session_id = session_id
+  return llm_request
+
+
+async def _session_completion_kwargs(
+    mock_acompletion: AsyncMock, lite_llm: LiteLlm, llm_request: LlmRequest
+) -> dict[str, Any]:
+  async for _ in lite_llm.generate_content_async(llm_request):
+    pass
+  mock_acompletion.assert_called_once()
+  _, kwargs = mock_acompletion.call_args
+  return kwargs
+
+
+def test_llm_request_session_id_is_private_and_not_serialized():
+  llm_request = _session_llm_request()
+
+  assert llm_request._session_id == "session-123"
+  assert "session_id" not in LlmRequest.model_fields
+  assert "session_id" not in llm_request.model_dump()
+  assert "_session_id" not in llm_request.model_dump()
+  assert "session-123" not in llm_request.model_dump_json()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "model, extra_kwargs",
+    [
+        ("litellm_proxy/gpt-4o", {}),
+        ("gpt-4o", {"custom_llm_provider": "litellm_proxy"}),
+    ],
+)
+async def test_generate_content_async_sends_session_id_header_to_proxy(
+    mock_acompletion, mock_client, model, extra_kwargs
+):
+  lite_llm = LiteLlm(model=model, llm_client=mock_client, **extra_kwargs)
+
+  kwargs = await _session_completion_kwargs(
+      mock_acompletion, lite_llm, _session_llm_request()
+  )
+
+  assert kwargs["extra_headers"] == {"x-litellm-session-id": "session-123"}
+
+
+@pytest.mark.asyncio
+async def test_generate_content_async_streaming_sends_session_id_to_proxy(
+    mock_completion, mock_client
+):
+  mock_completion.return_value = []
+  lite_llm = LiteLlm(model="litellm_proxy/gpt-4o", llm_client=mock_client)
+
+  async for _ in lite_llm.generate_content_async(
+      _session_llm_request(), stream=True
+  ):
+    pass
+
+  mock_completion.assert_called_once()
+  _, kwargs = mock_completion.call_args
+  assert kwargs["extra_headers"] == {"x-litellm-session-id": "session-123"}
+
+
+@pytest.mark.asyncio
+async def test_generate_content_async_omits_session_id_header_for_direct_provider(
+    mock_acompletion, mock_client
+):
+  lite_llm = LiteLlm(model="openai/gpt-4o", llm_client=mock_client)
+
+  kwargs = await _session_completion_kwargs(
+      mock_acompletion, lite_llm, _session_llm_request()
+  )
+
+  assert "extra_headers" not in kwargs
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "session_id",
+    [
+        None,
+        "",
+        " ",
+        " session-123",
+        "session-123 ",
+        "session\r\nX-Injected: 1",
+        "session\x00id",
+        "session\x1b[31m",
+        "session\tid",
+        "session\x7fid",
+        "session-été",
+        "会话-1",
+        "a" * 513,
+    ],
+)
+async def test_generate_content_async_skips_missing_or_invalid_session_id(
+    mock_acompletion, mock_client, session_id
+):
+  lite_llm = LiteLlm(model="litellm_proxy/gpt-4o", llm_client=mock_client)
+
+  kwargs = await _session_completion_kwargs(
+      mock_acompletion, lite_llm, _session_llm_request(session_id=session_id)
+  )
+
+  assert "extra_headers" not in kwargs
+
+
+@pytest.mark.asyncio
+async def test_generate_content_async_keeps_session_id_header_from_constructor(
+    mock_acompletion, mock_client
+):
+  lite_llm = LiteLlm(
+      model="litellm_proxy/gpt-4o",
+      llm_client=mock_client,
+      extra_headers={"X-LiteLLM-Session-Id": "caller-session"},
+  )
+
+  kwargs = await _session_completion_kwargs(
+      mock_acompletion, lite_llm, _session_llm_request()
+  )
+
+  assert kwargs["extra_headers"] == {"X-LiteLLM-Session-Id": "caller-session"}
+
+
+@pytest.mark.asyncio
+async def test_generate_content_async_keeps_session_id_from_constructor_headers(
+    mock_acompletion, mock_client
+):
+  lite_llm = LiteLlm(
+      model="litellm_proxy/gpt-4o",
+      llm_client=mock_client,
+      headers={"X-LiteLLM-Session-Id": "caller-session"},
+  )
+
+  kwargs = await _session_completion_kwargs(
+      mock_acompletion, lite_llm, _session_llm_request()
+  )
+
+  assert kwargs["headers"] == {"X-LiteLLM-Session-Id": "caller-session"}
+  assert "extra_headers" not in kwargs
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "header_name", ["x-litellm-session-id", "X-LiteLLM-Session-Id"]
+)
+async def test_generate_content_async_keeps_session_id_header_from_http_options(
+    mock_acompletion, mock_client, header_name
+):
+  lite_llm = LiteLlm(model="litellm_proxy/gpt-4o", llm_client=mock_client)
+
+  kwargs = await _session_completion_kwargs(
+      mock_acompletion,
+      lite_llm,
+      _session_llm_request(headers={header_name: "caller-session"}),
+  )
+
+  assert kwargs["extra_headers"] == {header_name: "caller-session"}
+
+
+@pytest.mark.asyncio
+async def test_generate_content_async_adds_session_id_to_other_extra_headers(
+    mock_acompletion, mock_client
+):
+  constructor_headers = {"X-Api-Key": "secret-key"}
+  request_headers = {"X-Trace-Id": "trace-1"}
+  lite_llm = LiteLlm(
+      model="litellm_proxy/gpt-4o",
+      llm_client=mock_client,
+      extra_headers=constructor_headers,
+  )
+
+  kwargs = await _session_completion_kwargs(
+      mock_acompletion,
+      lite_llm,
+      _session_llm_request(headers=request_headers),
+  )
+
+  assert kwargs["extra_headers"] == {
+      "X-Api-Key": "secret-key",
+      "X-Trace-Id": "trace-1",
+      "x-litellm-session-id": "session-123",
+  }
+  # Neither constructor nor per-request header dicts are mutated.
+  assert constructor_headers == {"X-Api-Key": "secret-key"}
+  assert request_headers == {"X-Trace-Id": "trace-1"}
+
+
+@pytest.mark.asyncio
+async def test_generate_content_async_preserves_mapping_extra_headers(
+    mock_acompletion, mock_client
+):
+  readonly_headers = MappingProxyType({"X-Api-Key": "secret-key"})
+  lite_llm = LiteLlm(
+      model="litellm_proxy/gpt-4o",
+      llm_client=mock_client,
+      extra_headers=readonly_headers,
+  )
+
+  kwargs = await _session_completion_kwargs(
+      mock_acompletion, lite_llm, _session_llm_request()
+  )
+
+  assert kwargs["extra_headers"] == {
+      "X-Api-Key": "secret-key",
+      "x-litellm-session-id": "session-123",
+  }
+
+
+@pytest.mark.asyncio
+async def test_generate_content_async_skips_non_mapping_extra_headers(
+    mock_acompletion, mock_client
+):
+  raw_pairs = [("X-Api-Key", "secret-key")]
+  lite_llm = LiteLlm(
+      model="litellm_proxy/gpt-4o",
+      llm_client=mock_client,
+      extra_headers=raw_pairs,
+  )
+
+  kwargs = await _session_completion_kwargs(
+      mock_acompletion, lite_llm, _session_llm_request()
+  )
+
+  assert kwargs["extra_headers"] == raw_pairs
+
+
+@pytest.mark.asyncio
+async def test_generate_content_async_handles_bytes_and_non_str_header_keys(
+    mock_acompletion, mock_client
+):
+  lite_llm = LiteLlm(
+      model="litellm_proxy/gpt-4o",
+      llm_client=mock_client,
+      extra_headers={123: "v", b"X-LiteLLM-Session-Id": b"caller-session"},
+  )
+
+  kwargs = await _session_completion_kwargs(
+      mock_acompletion, lite_llm, _session_llm_request()
+  )
+
+  assert kwargs["extra_headers"] == {
+      123: "v",
+      b"X-LiteLLM-Session-Id": b"caller-session",
+  }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "init_kwargs", [{}, {"extra_headers": {}}, {"headers": {}}]
+)
+async def test_generate_content_async_merges_global_litellm_headers(
+    mock_acompletion, mock_client, monkeypatch, init_kwargs
+):
+  global_headers = {"X-Global-Auth": "token-123"}
+  monkeypatch.setattr(litellm, "headers", global_headers)
+  lite_llm = LiteLlm(
+      model="litellm_proxy/gpt-4o", llm_client=mock_client, **init_kwargs
+  )
+
+  kwargs = await _session_completion_kwargs(
+      mock_acompletion, lite_llm, _session_llm_request()
+  )
+
+  assert kwargs["extra_headers"] == {
+      "X-Global-Auth": "token-123",
+      "x-litellm-session-id": "session-123",
+  }
+  assert global_headers == {"X-Global-Auth": "token-123"}
+
+
+@pytest.mark.asyncio
+async def test_generate_content_async_keeps_session_id_from_global_litellm_headers(
+    mock_acompletion, mock_client, monkeypatch
+):
+  monkeypatch.setattr(
+      litellm,
+      "headers",
+      {"X-LiteLLM-Session-Id": "global-session", "X-Global": "1"},
+  )
+  lite_llm = LiteLlm(model="litellm_proxy/gpt-4o", llm_client=mock_client)
+
+  kwargs = await _session_completion_kwargs(
+      mock_acompletion, lite_llm, _session_llm_request()
+  )
+
+  assert "extra_headers" not in kwargs
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "init_kwargs, expected_extra",
+    [
+        (
+            {"extra_headers": {"X-Per-Call": "abc"}},
+            {"X-Per-Call": "abc", "x-litellm-session-id": "session-123"},
+        ),
+        (
+            {"headers": {"X-Per-Call": "abc"}},
+            {"x-litellm-session-id": "session-123"},
+        ),
+    ],
+)
+async def test_generate_content_async_does_not_merge_global_headers_when_per_call_set(
+    mock_acompletion, mock_client, monkeypatch, init_kwargs, expected_extra
+):
+  monkeypatch.setattr(litellm, "headers", {"X-Global-Auth": "token-123"})
+  lite_llm = LiteLlm(
+      model="litellm_proxy/gpt-4o", llm_client=mock_client, **init_kwargs
+  )
+
+  kwargs = await _session_completion_kwargs(
+      mock_acompletion, lite_llm, _session_llm_request()
+  )
+
+  assert kwargs["extra_headers"] == expected_extra
+
+
+@pytest.mark.asyncio
+async def test_generate_content_async_skips_non_mapping_global_litellm_headers(
+    mock_acompletion, mock_client, monkeypatch
+):
+  monkeypatch.setattr(litellm, "headers", [("X-Global-Auth", "token-123")])
+  lite_llm = LiteLlm(model="litellm_proxy/gpt-4o", llm_client=mock_client)
+
+  kwargs = await _session_completion_kwargs(
+      mock_acompletion, lite_llm, _session_llm_request()
+  )
+
+  assert "extra_headers" not in kwargs
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "header_name, header_value",
+    [
+        ("X-LiteLLM-Trace-Id", "trace-123"),
+        ("X-Session-Id", "session-abc12345"),
+        ("X-Claude-Code-Session-Id", "vendor-abc12345"),
+        (
+            "traceparent",
+            "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
+        ),
+        ("Baggage", "session.id=bag-123"),
+    ],
+)
+async def test_generate_content_async_skips_when_correlation_header_present(
+    mock_acompletion, mock_client, header_name, header_value
+):
+  lite_llm = LiteLlm(
+      model="litellm_proxy/gpt-4o",
+      llm_client=mock_client,
+      extra_headers={header_name: header_value},
+  )
+
+  kwargs = await _session_completion_kwargs(
+      mock_acompletion, lite_llm, _session_llm_request()
+  )
+
+  assert kwargs["extra_headers"] == {header_name: header_value}
+
+
+@pytest.mark.asyncio
+async def test_generate_content_async_sends_when_x_double_dash_session_id(
+    mock_acompletion, mock_client
+):
+  lite_llm = LiteLlm(
+      model="litellm_proxy/gpt-4o",
+      llm_client=mock_client,
+      extra_headers={"x--session-id": "not-a-vendor"},
+  )
+
+  kwargs = await _session_completion_kwargs(
+      mock_acompletion, lite_llm, _session_llm_request()
+  )
+
+  assert kwargs["extra_headers"] == {
+      "x--session-id": "not-a-vendor",
+      "x-litellm-session-id": "session-123",
+  }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "init_kwargs, extra_body",
+    [
+        ({"metadata": {"session_id": "caller-sess"}}, None),
+        ({"metadata": {"trace_id": "caller-trace"}}, None),
+        ({"litellm_metadata": {"session_id": "caller-sess"}}, None),
+        ({"litellm_metadata": {"trace_id": "caller-trace"}}, None),
+        ({"litellm_session_id": "caller-sess"}, None),
+        ({"litellm_trace_id": "caller-trace"}, None),
+        ({}, {"metadata": {"session_id": "caller-sess"}}),
+        ({}, {"metadata": {"trace_id": "caller-trace"}}),
+        ({}, {"litellm_session_id": "caller-sess"}),
+        ({}, {"litellm_trace_id": "caller-trace"}),
+    ],
+)
+async def test_generate_content_async_skips_when_correlation_body_present(
+    mock_acompletion, mock_client, init_kwargs, extra_body
+):
+  lite_llm = LiteLlm(
+      model="litellm_proxy/gpt-4o", llm_client=mock_client, **init_kwargs
+  )
+  llm_request = _session_llm_request()
+  if extra_body is not None:
+    llm_request.config.http_options = types.HttpOptions(extra_body=extra_body)
+
+  kwargs = await _session_completion_kwargs(
+      mock_acompletion, lite_llm, llm_request
+  )
+
+  assert "extra_headers" not in kwargs
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "init_kwargs",
+    [
+        {"metadata": {"session_id": None, "trace_id": "", "tag": "ok"}},
+        {"litellm_session_id": None, "litellm_trace_id": ""},
+    ],
+)
+async def test_generate_content_async_sends_when_correlation_body_empty(
+    mock_acompletion, mock_client, init_kwargs
+):
+  lite_llm = LiteLlm(
+      model="litellm_proxy/gpt-4o", llm_client=mock_client, **init_kwargs
+  )
+
+  kwargs = await _session_completion_kwargs(
+      mock_acompletion, lite_llm, _session_llm_request()
+  )
+
+  assert kwargs["extra_headers"] == {"x-litellm-session-id": "session-123"}
+
+
+@pytest.mark.asyncio
+async def test_generate_content_async_accepts_max_length_session_id(
+    mock_acompletion, mock_client
+):
+  max_session_id = "a" * 512
+  lite_llm = LiteLlm(model="litellm_proxy/gpt-4o", llm_client=mock_client)
+
+  kwargs = await _session_completion_kwargs(
+      mock_acompletion,
+      lite_llm,
+      _session_llm_request(session_id=max_session_id),
+  )
+
+  assert kwargs["extra_headers"] == {"x-litellm-session-id": max_session_id}
+
+
+@pytest.mark.asyncio
+async def test_generate_content_async_isolates_sequential_session_ids(
+    mock_acompletion, mock_client
+):
+  lite_llm = LiteLlm(model="litellm_proxy/gpt-4o", llm_client=mock_client)
+
+  async for _ in lite_llm.generate_content_async(
+      _session_llm_request(session_id="session-1")
+  ):
+    pass
+  async for _ in lite_llm.generate_content_async(
+      _session_llm_request(session_id="session-2")
+  ):
+    pass
+
+  assert mock_acompletion.call_count == 2
+  assert mock_acompletion.call_args_list[0].kwargs["extra_headers"] == {
+      "x-litellm-session-id": "session-1"
+  }
+  assert mock_acompletion.call_args_list[1].kwargs["extra_headers"] == {
+      "x-litellm-session-id": "session-2"
+  }
+
+
+@pytest.mark.asyncio
+async def test_generate_content_async_skips_non_mapping_headers(
+    mock_acompletion, mock_client
+):
+  raw_pairs = [("X-LiteLLM-Session-Id", "caller-session")]
+  lite_llm = LiteLlm(
+      model="litellm_proxy/gpt-4o",
+      llm_client=mock_client,
+      headers=raw_pairs,
+  )
+
+  kwargs = await _session_completion_kwargs(
+      mock_acompletion, lite_llm, _session_llm_request()
+  )
+
+  assert kwargs["headers"] == raw_pairs
+  assert "extra_headers" not in kwargs
+
+
+@pytest.mark.asyncio
+async def test_generate_content_async_preserves_mapping_extra_headers_with_http_options(
+    mock_acompletion, mock_client
+):
+  readonly_headers = MappingProxyType({
+      "X-Api-Key": "secret-key",
+      "X-LiteLLM-Session-Id": "caller-session",
+  })
+  lite_llm = LiteLlm(
+      model="litellm_proxy/gpt-4o",
+      llm_client=mock_client,
+      extra_headers=readonly_headers,
+  )
+
+  kwargs = await _session_completion_kwargs(
+      mock_acompletion,
+      lite_llm,
+      _session_llm_request(headers={"X-Trace": "1"}),
+  )
+
+  assert kwargs["extra_headers"] == {
+      "X-Api-Key": "secret-key",
+      "X-LiteLLM-Session-Id": "caller-session",
+      "X-Trace": "1",
+  }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "baggage_value",
+    ["tenant=acme,user.id=42", "tenant=acme, session.id=", b"env=prod"],
+)
+async def test_generate_content_async_sends_when_baggage_lacks_session_id(
+    mock_acompletion, mock_client, baggage_value
+):
+  lite_llm = LiteLlm(
+      model="litellm_proxy/gpt-4o",
+      llm_client=mock_client,
+      extra_headers={"Baggage": baggage_value},
+  )
+
+  kwargs = await _session_completion_kwargs(
+      mock_acompletion, lite_llm, _session_llm_request()
+  )
+
+  assert kwargs["extra_headers"] == {
+      "Baggage": baggage_value,
+      "x-litellm-session-id": "session-123",
+  }
+
+
+@pytest.mark.asyncio
+async def test_generate_content_async_skips_when_baggage_bytes_has_session_id(
+    mock_acompletion, mock_client
+):
+  lite_llm = LiteLlm(
+      model="litellm_proxy/gpt-4o",
+      llm_client=mock_client,
+      extra_headers={b"baggage": b"tenant=acme, session.id=bag-123"},
+  )
+
+  kwargs = await _session_completion_kwargs(
+      mock_acompletion, lite_llm, _session_llm_request()
+  )
+
+  assert kwargs["extra_headers"] == {
+      b"baggage": b"tenant=acme, session.id=bag-123"
+  }
+
+
+@pytest.mark.asyncio
+async def test_generate_content_async_skips_traceparent_in_headers_and_global(
+    mock_acompletion, mock_client, monkeypatch
+):
+  tp = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+  lite_llm_per_call = LiteLlm(
+      model="litellm_proxy/gpt-4o",
+      llm_client=mock_client,
+      headers={"traceparent": tp},
+  )
+  kwargs = await _session_completion_kwargs(
+      mock_acompletion, lite_llm_per_call, _session_llm_request()
+  )
+  assert "extra_headers" not in kwargs
+
+  mock_acompletion.reset_mock()
+  monkeypatch.setattr(litellm, "headers", {"traceparent": tp})
+  lite_llm_global = LiteLlm(
+      model="litellm_proxy/gpt-4o", llm_client=mock_client
+  )
+  kwargs = await _session_completion_kwargs(
+      mock_acompletion, lite_llm_global, _session_llm_request()
+  )
+  assert "extra_headers" not in kwargs
+
+
+@pytest.mark.asyncio
+async def test_generate_content_async_ignores_non_ascii_bytes_header_key(
+    mock_acompletion, mock_client
+):
+  lite_llm = LiteLlm(
+      model="litellm_proxy/gpt-4o",
+      llm_client=mock_client,
+      extra_headers={b"\xff": b"v"},
+  )
+
+  kwargs = await _session_completion_kwargs(
+      mock_acompletion, lite_llm, _session_llm_request()
+  )
+
+  assert kwargs["extra_headers"] == {
+      b"\xff": b"v",
+      "x-litellm-session-id": "session-123",
+  }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "init_kwargs",
+    [{"extra_body": "raw"}, {"metadata": "bad"}, {"litellm_metadata": ["x"]}],
+)
+async def test_generate_content_async_ignores_non_mapping_body_fields(
+    mock_acompletion, mock_client, init_kwargs
+):
+  lite_llm = LiteLlm(
+      model="litellm_proxy/gpt-4o", llm_client=mock_client, **init_kwargs
+  )
+
+  kwargs = await _session_completion_kwargs(
+      mock_acompletion, lite_llm, _session_llm_request()
+  )
+
+  assert kwargs["extra_headers"] == {"x-litellm-session-id": "session-123"}
