@@ -80,12 +80,11 @@ def convert_examples_to_text(examples: list[Example], model: str | None) -> str:
           function_args = part.function_call.args
           if not isinstance(function_args, dict):
             function_args = {}
-          # Convert function call part to python-like function call
+          # Convert function call part to python-like function call.
+          # repr() keeps a string value inside its quotes when it holds a
+          # quote, backslash or newline of its own.
           for k, v in function_args.items():
-            if isinstance(v, str):
-              args.append(f"{k}='{v}'")
-            else:
-              args.append(f"{k}={v}")
+            args.append(f"{k}={v!r}")
           prefix = _FUNCTION_PREFIX if is_gemini else _FUNCTION_CALL_PREFIX
           output += (
               f"{prefix}{part.function_call.name}({', '.join(args)}){_FUNCTION_CALL_SUFFIX}"
