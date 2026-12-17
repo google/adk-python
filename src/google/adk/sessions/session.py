@@ -26,6 +26,7 @@ from pydantic import PrivateAttr
 from pydantic import SerializerFunctionWrapHandler
 from pydantic_core import PydanticSerializationError
 
+from . import _session_util
 from ..events.event import Event
 from ..events.event_actions import _coerce_non_utf8_bytes
 from ..utils import _model_copy
@@ -93,3 +94,34 @@ input, model response, function call/response).""",
 
   _unstored_event_count: int = PrivateAttr(default=0)
   """Number of events in `events` that ADK added without storing them."""
+
+  _stored_event_ids: _session_util.StoredEventIds = PrivateAttr(
+      default_factory=_session_util.StoredEventIds
+  )
+  """Internal cache of the ids in `events`, kept by InMemorySessionService."""
+
+  def __getstate__(self) -> dict[Any, Any]:
+    """Returns the pickle state without the event id cache.
+
+    The cache can be read again from `events`. Without it, the pickle holds
+    what it held before the cache existed, so code that has no
+    `StoredEventIds` can load it.
+    """
+    state = super().__getstate__()
+    private = state.get('__pydantic_private__')
+    if private and '_stored_event_ids' in private:
+      state['__pydantic_private__'] = {
+          k: v for k, v in private.items() if k != '_stored_event_ids'
+      }
+    return state
+
+  def __setstate__(self, state: dict[Any, Any]) -> None:
+    """Restores the pickle state and gives the session an empty id cache."""
+    super().__setstate__(state)
+    private = self.__pydantic_private__
+    if private is not None:
+      object.__setattr__(
+          self,
+          '__pydantic_private__',
+          {**private, '_stored_event_ids': _session_util.StoredEventIds()},
+      )

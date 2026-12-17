@@ -156,6 +156,13 @@ _SPANNER_PG_VERTEX_AI_EMBEDDING_MODEL_ENDPOINT = (
 _VERTEX_AI_EMBEDDING_MODEL_NAME = "vertex_ai_embedding_model_name"
 _OUTPUT_DIMENSIONALITY = "output_dimensionality"
 
+_VERTEX_AI_MODEL_ID = r"[A-Za-z0-9][A-Za-z0-9._@-]*"
+_VERTEX_AI_MODEL_ID_RE = re.compile(_VERTEX_AI_MODEL_ID)
+_PG_VERTEX_AI_ENDPOINT_RE = re.compile(
+    r"projects/[A-Za-z0-9_-]+/locations/[A-Za-z0-9_-]+"
+    rf"/publishers/google/models/{_VERTEX_AI_MODEL_ID}"
+)
+
 # Search options
 _TOP_K = "top_k"
 _DISTANCE_TYPE = "distance_type"
@@ -424,8 +431,9 @@ async def similarity_search(
         `vertex_ai_embedding_model_name`, `spanner_googlesql_embedding_model_name`,
         or `spanner_postgresql_vertex_ai_embedding_model_endpoint`.
         - vertex_ai_embedding_model_name (str): (Supported both **GoogleSQL and
-            PostgreSQL** dialects Spanner database) The name of a
-            public Vertex AI embedding model (e.g., `'text-embedding-005'`).
+            PostgreSQL** dialects Spanner database) The ID of a
+            public Vertex AI embedding model (e.g., `'text-embedding-005'`),
+            without a `projects/`, `publishers/` or `models/` prefix.
             If specified, the tool generates embeddings client-side using the
             Vertex AI embedding model.
         - spanner_googlesql_embedding_model_name (str): (For GoogleSQL dialect) The
@@ -531,20 +539,29 @@ async def similarity_search(
       _validate_additional_filter(additional_filter)
 
     opts = embedding_options or {}
-    gsql_model = opts.get(_SPANNER_GSQL_EMBEDDING_MODEL_NAME)
-    if gsql_model:
+    gsql_model = _optional_str_option(opts, _SPANNER_GSQL_EMBEDDING_MODEL_NAME)
+    if gsql_model is not None:
       _validate_identifier(gsql_model, _SPANNER_GSQL_EMBEDDING_MODEL_NAME)
 
-    pg_endpoint = opts.get(_SPANNER_PG_VERTEX_AI_EMBEDDING_MODEL_ENDPOINT)
-    if pg_endpoint:
-      if not re.match(
-          r"^projects/[\w-]+/locations/[\w-]+/publishers/[\w-]+/models/[\w.-]+$",
-          pg_endpoint,
-      ):
+    pg_endpoint = _optional_str_option(
+        opts, _SPANNER_PG_VERTEX_AI_EMBEDDING_MODEL_ENDPOINT
+    )
+    if pg_endpoint is not None:
+      if not _PG_VERTEX_AI_ENDPOINT_RE.fullmatch(pg_endpoint):
         raise ValueError(
             "Invalid Vertex AI endpoint format: "
             f"{pg_endpoint!r}. Expected format: "
             "projects/$project/locations/$location/publishers/google/models/$model"
+        )
+
+    vertex_ai_model = _optional_str_option(
+        opts, _VERTEX_AI_EMBEDDING_MODEL_NAME
+    )
+    if vertex_ai_model is not None:
+      if not _VERTEX_AI_MODEL_ID_RE.fullmatch(vertex_ai_model):
+        raise ValueError(
+            f"Invalid {_VERTEX_AI_EMBEDDING_MODEL_NAME}: {vertex_ai_model!r}."
+            " Expected a bare model ID such as 'text-embedding-005'."
         )
 
     return await _similarity_search_internal(

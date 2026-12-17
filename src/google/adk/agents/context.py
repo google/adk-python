@@ -673,6 +673,18 @@ class Context(ReadonlyContext):
 
     return AuthHandler(auth_config).get_auth_response(self.state)
 
+  async def _get_auth_response_async(
+      self, auth_config: AuthConfig
+  ) -> AuthCredential | None:
+    """Same as `get_auth_response`, awaiting the token request in place."""
+    from ..auth.auth_handler import AuthHandler
+
+    session = self.session
+    return await AuthHandler(auth_config)._get_auth_response_async(
+        self.state,
+        lock_scope=(session.app_name, session.user_id, session.id),
+    )
+
   def request_credential(self, auth_config: AuthConfig) -> None:
     """Requests a credential for the current tool call.
 

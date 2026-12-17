@@ -845,71 +845,6 @@ def list_accessible_data_agents(
     }
 
 
-def _get_data_agent_info(
-    data_agent_name: str,
-    credentials: Credentials,
-    session: requests.Session | None = None,
-    settings: DataAgentToolConfig | None = None,
-    *,
-    tool_name: str = "get_data_agent_info",
-) -> dict[str, Any]:
-  try:
-    invalid_name_error = _validate_data_agent_name(data_agent_name)
-    if invalid_name_error:
-      return invalid_name_error
-
-    real_session: requests.Session | None = session
-    real_settings: DataAgentToolConfig | None = settings
-
-    extracted_location = _extract_location_from_resource_name(data_agent_name)
-    location = extracted_location or (
-        real_settings.location
-        if real_settings and isinstance(real_settings.location, str)
-        else None
-    )
-    api_endpoint = (
-        real_settings.api_endpoint
-        if real_settings and isinstance(real_settings.api_endpoint, str)
-        else None
-    )
-
-    kwargs: dict[str, str] = {}
-    if location:
-      kwargs["location"] = location
-    if api_endpoint:
-      kwargs["api_endpoint"] = api_endpoint
-
-    endpoint = _gda_stream_util.get_gda_endpoint(**kwargs)
-    base_url = f"{endpoint}/v1"
-    get_url = f"{base_url}/{data_agent_name}"
-    headers = _gda_stream_util.gda_headers(tool_name)
-    if real_session:
-      resp = real_session.get(
-          get_url,
-          headers=headers,
-          timeout=_GDA_REQUEST_TIMEOUT_SECONDS,
-      )
-    else:
-      local_session, _ = _gda_stream_util.get_gda_session(credentials, **kwargs)
-      with local_session:
-        resp = local_session.get(
-            get_url,
-            headers=headers,
-            timeout=_GDA_REQUEST_TIMEOUT_SECONDS,
-        )
-
-    resp.raise_for_status()
-    return {
-        "status": "SUCCESS",
-        "response": resp.json(),
-    }
-  except Exception as ex:  # pylint: disable=broad-except
-    return {
-        "status": "ERROR",
-        "error_details": str(ex),
-    }
-
-
 def get_data_agent_info(
     data_agent_name: str,
     credentials: Credentials,
@@ -959,7 +894,50 @@ def get_data_agent_info(
           }
       }
   """
-  return _get_data_agent_info(data_agent_name, credentials, settings=settings)
+  try:
+    invalid_name_error = _validate_data_agent_name(data_agent_name)
+    if invalid_name_error:
+      return invalid_name_error
+
+    extracted_location = _extract_location_from_resource_name(data_agent_name)
+    location = extracted_location or (
+        settings.location
+        if settings and isinstance(settings.location, str)
+        else None
+    )
+    api_endpoint = (
+        settings.api_endpoint
+        if settings and isinstance(settings.api_endpoint, str)
+        else None
+    )
+
+    kwargs: dict[str, str] = {}
+    if location:
+      kwargs["location"] = location
+    if api_endpoint:
+      kwargs["api_endpoint"] = api_endpoint
+
+    session, endpoint = _gda_stream_util.get_gda_session(credentials, **kwargs)
+    base_url = f"{endpoint}/v1"
+    get_url = f"{base_url}/{data_agent_name}"
+    headers = _gda_stream_util.gda_headers("get_data_agent_info")
+    with session:
+      resp = session.get(
+          get_url,
+          headers=headers,
+          timeout=_GDA_REQUEST_TIMEOUT_SECONDS,
+      )
+
+    resp.raise_for_status()
+    return {
+        "status": "SUCCESS",
+        "response": resp.json(),
+    }
+  except Exception as ex:  # pylint: disable=broad-except
+    return {
+        "status": "ERROR",
+        "error_details": str(ex),
+    }
 
 
 def ask_data_agent(
@@ -1073,17 +1051,6 @@ def ask_data_agent(
     session, endpoint = _gda_stream_util.get_gda_session(credentials, **kwargs)
     with session:
       base_url = f"{endpoint}/v1"
-
-      agent_info = _get_data_agent_info(
-          data_agent_name,
-          credentials,
-          session=session,
-          settings=settings,
-          tool_name="ask_data_agent",
-      )
-
-      if agent_info.get("status") == "ERROR":
-        return agent_info
       parent = data_agent_name.rsplit("/", 2)[0]
       chat_url = f"{base_url}/{parent}:chat"
       chat_payload = {

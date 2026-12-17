@@ -141,8 +141,18 @@ class InMemoryMemoryService(BaseMemoryService):
     with self._lock:
       deleted_ids = self._deleted_memory_ids.get(user_key, set())
       self._session_events[user_key] = self._session_events.get(user_key, {})
+      # Merged into what is stored, so turns outside a session loaded with
+      # num_recent_events are kept. Stored copies of session events are left
+      # out, so rewinds walk the session order and cannot drop a live turn.
+      session_ids = {event.id for event in session.events}
       self._session_events[user_key][session.id] = _merge_events(
-          [], session.events, deleted_ids
+          [
+              event
+              for event in self._session_events[user_key].get(session.id, [])
+              if event.id not in session_ids
+          ],
+          session.events,
+          deleted_ids,
       )
 
   @override

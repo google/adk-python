@@ -13,15 +13,25 @@
 # limitations under the License.
 
 
+import asyncio
 import json
 import threading
+import time
 from unittest.mock import create_autospec
+from unittest.mock import MagicMock
 from unittest.mock import Mock
 from unittest.mock import patch
 
+from google.adk.agents.invocation_context import InvocationContext
+from google.adk.agents.llm_agent import LlmAgent
+from google.adk.auth.auth_credential import AuthCredential
+from google.adk.auth.auth_credential import AuthCredentialTypes
+from google.adk.auth.auth_credential import OAuth2Auth
 from google.adk.auth.auth_tool import AuthConfig
 from google.adk.integrations.bigquery.bigquery_credentials import BIGQUERY_TOKEN_CACHE_KEY
 from google.adk.integrations.bigquery.bigquery_credentials import BigQueryCredentialsConfig
+from google.adk.sessions.in_memory_session_service import InMemorySessionService
+from google.adk.sessions.session import Session
 from google.adk.tools import _google_credentials
 from google.adk.tools._google_credentials import BaseGoogleCredentialsConfig
 from google.adk.tools._google_credentials import GoogleCredentialsManager
@@ -52,7 +62,7 @@ class TestGoogleCredentialsManager:
     Now includes state dictionary for testing caching behavior.
     """
     context = create_autospec(ToolContext, instance=True)
-    context.get_auth_response.return_value = None
+    context._get_auth_response_async.return_value = None
     context.state = {}
     return context
 
@@ -95,7 +105,7 @@ class TestGoogleCredentialsManager:
 
     assert result == mock_creds
     # Verify no OAuth flow was triggered
-    mock_tool_context.get_auth_response.assert_not_called()
+    mock_tool_context._get_auth_response_async.assert_not_called()
     mock_tool_context.request_credential.assert_not_called()
 
   @pytest.mark.parametrize(
@@ -132,7 +142,7 @@ class TestGoogleCredentialsManager:
       )
 
     # Verify no OAuth flow was triggered
-    mock_tool_context.get_auth_response.assert_not_called()
+    mock_tool_context._get_auth_response_async.assert_not_called()
     mock_tool_context.request_credential.assert_not_called()
 
   @pytest.mark.asyncio
@@ -430,7 +440,7 @@ class TestGoogleCredentialsManager:
     mock_auth_response = Mock()
     mock_auth_response.oauth2.access_token = "new_access_token"
     mock_auth_response.oauth2.refresh_token = "new_refresh_token"
-    mock_tool_context.get_auth_response.return_value = mock_auth_response
+    mock_tool_context._get_auth_response_async.return_value = mock_auth_response
 
     # Create a mock credentials instance that will represent our created credentials
     mock_creds = create_autospec(OAuthCredentials, instance=True)
@@ -477,7 +487,7 @@ class TestGoogleCredentialsManager:
     """
     # No existing credentials, no auth response (flow not completed)
     manager.credentials_config.credentials = None
-    mock_tool_context.get_auth_response.return_value = None
+    mock_tool_context._get_auth_response_async.return_value = None
 
     result = await manager.get_valid_credentials(mock_tool_context)
 
@@ -495,7 +505,7 @@ class TestGoogleCredentialsManager:
   ):
     mock_auth_response = Mock()
     mock_auth_response.oauth2 = None
-    mock_tool_context.get_auth_response.return_value = mock_auth_response
+    mock_tool_context._get_auth_response_async.return_value = mock_auth_response
 
     with pytest.raises(ValueError, match="no OAuth2 credential"):
       await manager.get_valid_credentials(mock_tool_context)
@@ -517,7 +527,7 @@ class TestGoogleCredentialsManager:
     mock_auth_response = Mock()
     mock_auth_response.oauth2.access_token = "cached_access_token"
     mock_auth_response.oauth2.refresh_token = "cached_refresh_token"
-    mock_tool_context.get_auth_response.return_value = mock_auth_response
+    mock_tool_context._get_auth_response_async.return_value = mock_auth_response
 
     # Create the mock credentials instance that will be returned by the constructor
     mock_creds = create_autospec(OAuthCredentials, instance=True)
@@ -553,7 +563,7 @@ class TestGoogleCredentialsManager:
     credentials_config.credentials = None
 
     # Reset auth response to None (no new OAuth flow available)
-    mock_tool_context.get_auth_response.return_value = None
+    mock_tool_context._get_auth_response_async.return_value = None
 
     # Mock the from_authorized_user_info method for the second manager
     with patch.object(
@@ -665,3 +675,84 @@ class TestGoogleCredentialsManager:
     )
     BaseGoogleCredentialsConfig(external_access_token_key="some_key")
     BaseGoogleCredentialsConfig(client_id="id", client_secret="secret")
+
+
+def _create_tool_context():
+  return ToolContext(
+      function_call_id="test-fc-id",
+      invocation_context=InvocationContext(
+          agent=LlmAgent(name="test"),
+          session=Session(app_name="test", user_id="123", id="123"),
+          invocation_id="123",
+          session_service=InMemorySessionService(),
+      ),
+  )
+
+
+@pytest.mark.asyncio
+async def test_oauth_flow_exchange_does_not_block_the_event_loop():
+  """Test that redeeming the auth code does not freeze the event loop.
+
+  The Google tools refresh the credentials in a thread already, but the
+  authorization code exchange was still run on the calling thread, which
+  stalled every other request served by the same event loop.
+  """
+  config = BaseGoogleCredentialsConfig(
+      client_id="test_client_id",
+      client_secret="test_client_secret",
+      scopes=["https://www.googleapis.com/auth/calendar"],
+  )
+  manager = GoogleCredentialsManager(config)
+  tool_context = _create_tool_context()
+
+  # The first pass finds no stored response and asks the user to authorize,
+  # which tells us the key the response is stored under.
+  assert await manager._perform_oauth_flow(tool_context) is None
+  requested = tool_context.actions.requested_auth_configs["test-fc-id"]
+  credential_key = requested.credential_key
+
+  stored = AuthCredential(
+      auth_type=AuthCredentialTypes.OAUTH2,
+      oauth2=OAuth2Auth(
+          client_id="test_client_id",
+          redirect_uri="https://example.com/callback",
+          auth_code="test_auth_code",
+          auth_response_uri="https://example.com/callback?code=test_auth_code",
+      ),
+  )
+  tool_context.state["temp:" + credential_key] = stored
+
+  mock_client = MagicMock()
+
+  def slow_fetch_token(*args, **kwargs):
+    time.sleep(0.5)
+    return {"access_token": "slow_access_token", "token_type": "bearer"}
+
+  mock_client.fetch_token.side_effect = slow_fetch_token
+
+  ticks = 0
+  done = False
+
+  async def ticker():
+    nonlocal ticks
+    while not done:
+      await asyncio.sleep(0.01)
+      ticks += 1
+
+  ticker_task = asyncio.create_task(ticker())
+  await asyncio.sleep(0)
+  try:
+    with patch(
+        "google.adk.auth.oauth2_credential_util.OAuth2Session",
+        lambda *args, **kwargs: mock_client,
+    ):
+      creds = await manager._perform_oauth_flow(tool_context)
+  finally:
+    done = True
+    await ticker_task
+
+  assert creds is not None
+  assert creds.token == "slow_access_token"
+  # The loop kept running while the token request was in flight. A blocking
+  # exchange leaves a single tick, the one that ran before it started.
+  assert ticks > 1
