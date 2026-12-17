@@ -38,7 +38,6 @@ from typing import TYPE_CHECKING
 from typing import Union
 
 from google.genai import types
-import jsonschema
 from pydantic import AliasChoices
 from pydantic import AliasPath
 from pydantic import BaseModel
@@ -714,6 +713,8 @@ def validate_schema(schema: SchemaType, json_text: str) -> Any:
     validated = type_adapter.validate_json(json_text)
     return [dump_model(item) for item in validated]
   elif isinstance(schema, (dict, types.Schema)):
+    import jsonschema  # pylint: disable=g-import-not-at-top
+
     # For raw JSON Schema dicts and Schema objects, validate the parsed
     # value against the JSON Schema (Schema uses uppercase type names, so
     # lowercase them first to match the JSON Schema vocabulary).
