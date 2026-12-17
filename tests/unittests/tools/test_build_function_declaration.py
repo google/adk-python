@@ -1919,3 +1919,31 @@ class TestBuildFunctionDeclarationFromSchemaDict:
     schema = decl.parameters.properties['count']
     assert schema.type == 'INTEGER'
     assert schema.any_of is None
+
+  def test_for_crewai_resolves_nested_model_and_enum_arguments(self):
+    """Nested models and enums in a CrewAI schema are declared in full."""
+
+    class Kind(str, Enum):
+      HOME = 'home'
+      WORK = 'work'
+
+    class Address(BaseModel):
+      city: str
+
+    class ContactArgs(BaseModel):
+      address: Address
+      kind: Kind = Kind.HOME
+
+    util = _automatic_function_calling_util
+    decl = util.build_function_declaration_for_params_for_crewai(
+        False,
+        'add_contact',
+        'Adds.',
+        lambda: None,
+        ContactArgs.model_json_schema(),
+    )
+
+    properties = decl.parameters.properties
+    assert properties['address'].properties['city'].type == 'STRING'
+    assert properties['kind'].enum == ['home', 'work']
+    assert decl.parameters.required == ['address']

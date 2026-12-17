@@ -24,6 +24,7 @@ from langchain_core.tools.structured import StructuredTool
 from typing_extensions import override
 
 from ...tools import _automatic_function_calling_util
+from ...tools._gemini_schema_util import dereference_schema
 from ...tools.function_tool import FunctionTool
 from ...tools.tool_configs import BaseToolConfig
 from ...tools.tool_configs import ToolArgsConfig
@@ -171,7 +172,7 @@ class LangchainTool(FunctionTool):
               self.name,
               self.description,
               self.func,
-              tool_wrapper.args,
+              _get_dereferenced_args(tool_wrapper),
           )
 
       # Need to provide a way to override the function names and descriptions
@@ -216,3 +217,16 @@ class LangchainToolConfig(BaseToolConfig):
 
   description: str = ''
   """The description of the tool."""
+
+
+def _get_dereferenced_args(tool: LangchainBaseTool) -> dict[str, Any]:
+  """Returns `tool.args` with `$ref`s resolved; `args` drops their `$defs`."""
+  schema = tool.tool_call_schema
+  if isinstance(schema, dict):
+    json_schema = schema
+  elif hasattr(schema, 'model_json_schema'):
+    json_schema = schema.model_json_schema()
+  else:
+    json_schema = schema.schema()
+  properties: dict[str, Any] = dereference_schema(json_schema)['properties']
+  return properties
