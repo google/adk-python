@@ -2422,6 +2422,14 @@ async def test_generate_content_async_enables_server_side_tool_invocations(
             id="gemini_2_prerelease",
         ),
         pytest.param(
+            "gemini-live-2.5-flash-native-audio",
+            False,
+            [_GOOGLE_SEARCH_TOOL, _FUNCTION_TOOL],
+            None,
+            False,
+            id="gemini_2_version_after_live",
+        ),
+        pytest.param(
             "gemini-3-flash-preview",
             False,
             [_GOOGLE_SEARCH_TOOL],

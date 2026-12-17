@@ -12,7 +12,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import asyncio
 import copy
+import threading
 import time
 from unittest.mock import Mock
 from unittest.mock import patch
@@ -1212,6 +1214,146 @@ class TestGetAuthResponse:
     )
 
     assert result is None
+
+  @pytest.mark.asyncio
+  @patch("google.adk.auth.oauth2_credential_util.OAuth2Session")
+  async def test_async_concurrent_callers_of_one_scope_redeem_the_code_once(
+      self,
+      mock_oauth2_session,
+      auth_config,
+      oauth2_credentials_with_auth_code,
+  ):
+    """Two callers of one session must not both redeem the same auth code."""
+    stored = oauth2_credentials_with_auth_code.model_copy(deep=True)
+    state = MockState()
+    credential_key = "temp:" + auth_config.credential_key
+    state[credential_key] = stored
+
+    mock_client = Mock()
+    mock_oauth2_session.return_value = mock_client
+    token_calls = []
+
+    def fetch_token(*args, **kwargs):
+      call_index = len(token_calls)
+      token_calls.append(kwargs)
+      # Keeps the first exchange in flight while the second caller runs.
+      time.sleep(0.05)
+      if call_index:
+        raise ValueError("invalid_grant: code already used")
+      return OAuth2Token({"access_token": "concurrent_access_token"})
+
+    mock_client.fetch_token.side_effect = fetch_token
+
+    handler = AuthHandler(auth_config)
+    scope = ("app", "user", "session")
+    first, second = await asyncio.gather(
+        handler._get_auth_response_async(state, lock_scope=scope),
+        handler._get_auth_response_async(state, lock_scope=scope),
+    )
+
+    assert len(token_calls) == 1
+    assert first.oauth2.access_token == "concurrent_access_token"
+    assert second.oauth2.access_token == "concurrent_access_token"
+    assert (
+        state[credential_key].oauth2.access_token == "concurrent_access_token"
+    )
+
+  @pytest.mark.asyncio
+  @patch("google.adk.auth.oauth2_credential_util.OAuth2Session")
+  async def test_async_callers_seeing_different_state_keys_redeem_once(
+      self,
+      mock_oauth2_session,
+      auth_config,
+      oauth2_credentials_with_auth_code,
+  ):
+    """A code moved to the fallback state key is still redeemed once."""
+    state = MockState()
+    temp_key = "temp:" + auth_config.credential_key
+    state[temp_key] = oauth2_credentials_with_auth_code.model_copy(deep=True)
+
+    mock_client = Mock()
+    mock_oauth2_session.return_value = mock_client
+    token_calls = []
+    exchanging = threading.Event()
+    release = threading.Event()
+
+    def fetch_token(*args, **kwargs):
+      call_index = len(token_calls)
+      token_calls.append(kwargs)
+      if call_index:
+        raise ValueError("invalid_grant: code already used")
+      exchanging.set()
+      release.wait(timeout=10)
+      return OAuth2Token({"access_token": "first_access_token"})
+
+    mock_client.fetch_token.side_effect = fetch_token
+
+    handler = AuthHandler(auth_config)
+    scope = ("app", "user", "session")
+    first_task = asyncio.create_task(
+        handler._get_auth_response_async(state, lock_scope=scope)
+    )
+    try:
+      assert await asyncio.to_thread(exchanging.wait, 10)
+      state[auth_config.credential_key] = state.pop(temp_key)
+      second_task = asyncio.create_task(
+          handler._get_auth_response_async(state, lock_scope=scope)
+      )
+      await asyncio.sleep(0.05)
+    finally:
+      release.set()
+    first, second = await asyncio.gather(first_task, second_task)
+
+    assert len(token_calls) == 1
+    assert first.oauth2.access_token == "first_access_token"
+    assert second.oauth2.access_token == "first_access_token"
+
+  @pytest.mark.asyncio
+  @patch("google.adk.auth.oauth2_credential_util.OAuth2Session")
+  async def test_async_callers_of_different_scopes_exchange_concurrently(
+      self,
+      mock_oauth2_session,
+      auth_config,
+      oauth2_credentials_with_auth_code,
+  ):
+    """Credentials of different sessions must be exchanged independently.
+
+    The lock is scoped to the session that owns the credential, so one user's
+    token request does not delay another user's.
+    """
+    mock_client = Mock()
+    mock_oauth2_session.return_value = mock_client
+    # Both exchanges have to be in flight at the same time. A lock shared by
+    # the two scopes would serialize them and break the barrier.
+    barrier = threading.Barrier(2, timeout=10)
+
+    def fetch_token(*args, **kwargs):
+      barrier.wait()
+      return OAuth2Token({"access_token": "access_token"})
+
+    mock_client.fetch_token.side_effect = fetch_token
+
+    handler = AuthHandler(auth_config)
+    first_state = MockState()
+    first_state["temp:" + auth_config.credential_key] = (
+        oauth2_credentials_with_auth_code.model_copy(deep=True)
+    )
+    second_state = MockState()
+    second_state["temp:" + auth_config.credential_key] = (
+        oauth2_credentials_with_auth_code.model_copy(deep=True)
+    )
+
+    first, second = await asyncio.gather(
+        handler._get_auth_response_async(
+            first_state, lock_scope=("app", "user", "session-1")
+        ),
+        handler._get_auth_response_async(
+            second_state, lock_scope=("app", "user", "session-2")
+        ),
+    )
+
+    assert first.oauth2.access_token == "access_token"
+    assert second.oauth2.access_token == "access_token"
 
 
 class TestParseAndStoreAuthResponse:

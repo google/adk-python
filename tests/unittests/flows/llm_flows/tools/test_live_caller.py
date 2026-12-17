@@ -27,7 +27,7 @@ from google.adk.agents.invocation_context import InvocationContext
 from google.adk.agents.llm_agent import Agent
 from google.adk.events.event import Event
 from google.adk.flows.llm_flows.tools import _live_caller
-from google.adk.flows.llm_flows.tools._caller import _PreparedFunctionCall
+from google.adk.flows.llm_flows.tools._caller import PreparedFunctionCall
 from google.adk.live._active_background_tool import ActiveBackgroundTool
 from google.adk.live.live_request_queue import LiveRequestQueue
 from google.adk.tools.base_tool import BaseTool
@@ -97,31 +97,31 @@ async def test_emit_streaming_tool_event_enqueues_user_message() -> None:
 
 
 def test_is_non_blocking_tool() -> None:
-  assert not _live_caller._is_non_blocking_tool(None)
+  assert not _live_caller.is_non_blocking_tool(None)
 
   tool_without_scheduling = BaseTool(name='t1', description='desc')
-  assert not _live_caller._is_non_blocking_tool(tool_without_scheduling)
+  assert not _live_caller.is_non_blocking_tool(tool_without_scheduling)
 
   tool_with_scheduling = BaseTool(
       name='t2',
       description='desc',
       response_scheduling=types.FunctionResponseScheduling.WHEN_IDLE,
   )
-  assert _live_caller._is_non_blocking_tool(tool_with_scheduling)
+  assert _live_caller.is_non_blocking_tool(tool_with_scheduling)
 
   tool_with_behavior_non_blocking = BaseTool(
       name='t3',
       description='desc',
       behavior=types.Behavior.NON_BLOCKING,
   )
-  assert _live_caller._is_non_blocking_tool(tool_with_behavior_non_blocking)
+  assert _live_caller.is_non_blocking_tool(tool_with_behavior_non_blocking)
 
   tool_with_behavior_blocking = BaseTool(
       name='t4',
       description='desc',
       behavior=types.Behavior.BLOCKING,
   )
-  assert not _live_caller._is_non_blocking_tool(tool_with_behavior_blocking)
+  assert not _live_caller.is_non_blocking_tool(tool_with_behavior_blocking)
 
   # Explicit behavior overrides response_scheduling
   tool_blocking_with_scheduling = BaseTool(
@@ -130,7 +130,7 @@ def test_is_non_blocking_tool() -> None:
       behavior=types.Behavior.BLOCKING,
       response_scheduling=types.FunctionResponseScheduling.WHEN_IDLE,
   )
-  assert not _live_caller._is_non_blocking_tool(tool_blocking_with_scheduling)
+  assert not _live_caller.is_non_blocking_tool(tool_blocking_with_scheduling)
 
   tool_non_blocking_with_scheduling = BaseTool(
       name='t6',
@@ -138,11 +138,11 @@ def test_is_non_blocking_tool() -> None:
       behavior=types.Behavior.NON_BLOCKING,
       response_scheduling=types.FunctionResponseScheduling.WHEN_IDLE,
   )
-  assert _live_caller._is_non_blocking_tool(tool_non_blocking_with_scheduling)
+  assert _live_caller.is_non_blocking_tool(tool_non_blocking_with_scheduling)
 
 
 def test_is_streaming_tool() -> None:
-  assert not _live_caller._is_streaming_tool(None)
+  assert not _live_caller.is_streaming_tool(None)
 
   def sync_fn() -> str:
     return 'ok'
@@ -150,8 +150,8 @@ def test_is_streaming_tool() -> None:
   async def async_gen():
     yield 'chunk'
 
-  assert not _live_caller._is_streaming_tool(FunctionTool(sync_fn))
-  assert _live_caller._is_streaming_tool(FunctionTool(async_gen))
+  assert not _live_caller.is_streaming_tool(FunctionTool(sync_fn))
+  assert _live_caller.is_streaming_tool(FunctionTool(async_gen))
 
 
 @pytest.mark.parametrize(
@@ -187,7 +187,7 @@ async def test_launch_non_blocking_call_live(
 
   with (
       mock.patch.object(
-          _live_caller, '_prepare_single', new_callable=mock.AsyncMock
+          _live_caller, 'prepare_single', new_callable=mock.AsyncMock
       ),
       mock.patch.object(
           _live_caller,
@@ -261,14 +261,14 @@ async def test_execute_prepared_function_calls_live_merges_and_sets_session_id()
   mock_ic.session.state = {}
   fc_event = Event(invocation_id='inv-1', live_session_id='live-sess-1')
 
-  prepared_1 = _PreparedFunctionCall(
+  prepared_1 = PreparedFunctionCall(
       function_call=types.FunctionCall(name='t1', id='c1', args={}),
       tool=BaseTool(name='t1', description='desc'),
       tool_context=mock.create_autospec(ToolContext, instance=True),
       function_args={},
       contextvars_snapshot=contextvars.copy_context(),
   )
-  prepared_2 = _PreparedFunctionCall(
+  prepared_2 = PreparedFunctionCall(
       function_call=types.FunctionCall(name='t2', id='c2', args={}),
       tool=BaseTool(name='t2', description='desc'),
       tool_context=mock.create_autospec(ToolContext, instance=True),
@@ -356,7 +356,7 @@ async def test_handle_function_calls_live_splits_blocking_and_non_blocking() -> 
       ) as mock_launch,
       mock.patch.object(
           _live_caller,
-          '_prepare_function_calls',
+          'prepare_function_calls',
           new_callable=mock.AsyncMock,
           return_value=[mock.MagicMock()],
       ) as mock_prepare,

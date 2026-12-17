@@ -777,10 +777,12 @@ class ToolAuthHandler:
     self.tool_context.request_credential(self._build_auth_config())
     return None
 
-  def _get_auth_response(self) -> AuthCredential | None:
+  async def _get_auth_response(self) -> AuthCredential | None:
     if self.tool_context is None:
       raise ValueError("tool_context is required to read an auth response.")
-    return self.tool_context.get_auth_response(self._build_auth_config())
+    return await self.tool_context._get_auth_response_async(
+        self._build_auth_config()
+    )
 
   def _external_exchange_required(self, credential: AuthCredential) -> bool:
     if credential.auth_type not in (
@@ -815,7 +817,7 @@ class ToolAuthHandler:
     # adk framework supports exchange access_token already
     # for other credential, adk can also get back the credential directly
     if not credential or self._external_exchange_required(credential):
-      credential = self._get_auth_response()
+      credential = await self._get_auth_response()
       # store fetched credential
       if credential:
         self._store_credential(credential)

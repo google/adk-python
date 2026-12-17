@@ -137,6 +137,42 @@ _METADATA_FILENAME = "metadata.json"
 _VERSIONS_DIRNAME = "versions"
 
 
+_IS_WINDOWS = os.name == "nt"
+
+# Characters Win32 does not allow in a file or directory name. Path separators
+# are left out: filenames may be nested.
+_WINDOWS_INVALID_NAME_CHARS = frozenset('<>:"|?*') | frozenset(
+    chr(code) for code in range(1, 32)
+)
+
+
+def _check_storable_on_windows(value: str, field_name: str) -> None:
+  """Rejects a value Windows cannot use in a path, on Windows only.
+
+  Such a value fails deep inside `mkdir` with a bare `OSError` (for example
+  `WinError 123`), which callers such as the API server report as an internal
+  error. Raising `InputValidationError` up front names the problem instead.
+  Other platforms accept these characters, so nothing changes there.
+
+  Args:
+    value: An app name, user id, session id or artifact filename.
+    field_name: Human-readable name used in the error message.
+
+  Raises:
+    InputValidationError: If running on Windows and `value` contains a
+      character Windows does not allow in file names.
+  """
+  if not _IS_WINDOWS:
+    return
+  invalid = sorted(set(value) & _WINDOWS_INVALID_NAME_CHARS)
+  if invalid:
+    raise InputValidationError(
+        f"{field_name} {value!r} cannot be stored by FileArtifactService on"
+        f" Windows: it contains {''.join(invalid)!r}, which Windows does not"
+        " allow in file names."
+    )
+
+
 def _is_reserved_artifact_name(name: str) -> bool:
   """Checks whether an artifact directory name collides with the metadata doc.
 
@@ -488,7 +524,10 @@ class FileArtifactService(BaseArtifactService):
     computed scope root; absolute paths or inputs that traverse outside that
     root (for example ``"../../secret.txt"``) raise ``ValueError``. The final
     name ``metadata.json`` and any ``versions`` path component are reserved for
-    the service's storage layout and are rejected in any casing.
+    the service's storage layout and are rejected in any casing. On Windows,
+    an app name, user id, filename, or (for session-scoped artifacts) session
+    id containing a character Windows does not allow in file names (such as
+    ``:`` or ``|``) raises ``InputValidationError``.
     """
     return await asyncio.to_thread(
         self._save_artifact_sync,
@@ -536,6 +575,14 @@ class FileArtifactService(BaseArtifactService):
           f" not contain a {_VERSIONS_DIRNAME!r} component (in any casing)"
           " because that directory stores artifact versions."
       )
+    # Also write-only: on Windows, reads, listings and deletes of such names
+    # find nothing rather than failing. Runs after the checks above so their
+    # more specific errors (drive-qualified, empty, ...) still win.
+    _check_storable_on_windows(app_name, "app_name")
+    _check_storable_on_windows(user_id, "user_id")
+    if session_id is not None and not _file_has_user_namespace(filename):
+      _check_storable_on_windows(session_id, "session_id")
+    _check_storable_on_windows(relative.as_posix(), "filename")
     artifact_dir.mkdir(parents=True, exist_ok=True)
 
     next_version, staging_dir, version_dir = _reserve_version_dir(artifact_dir)

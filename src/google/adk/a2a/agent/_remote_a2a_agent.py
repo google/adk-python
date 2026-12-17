@@ -61,8 +61,8 @@ from ...auth.auth_credential import AuthCredential
 from ...auth.auth_schemes import AuthScheme
 from ...auth.auth_tool import AuthConfig
 from ...events.event import Event
-from ...flows.llm_flows.context._fencing import _is_other_agent_reply
 from ...flows.llm_flows.context._fencing import _present_other_agent_message
+from ...flows.llm_flows.context._fencing import is_other_agent_reply
 from ...flows.llm_flows.context._fencing import quote_untrusted
 from ...flows.llm_flows.tools._functions import find_matching_function_call
 from ...sessions.session import Session
@@ -1628,7 +1628,7 @@ class RemoteA2aAgent(BaseAgent):
       # after it would be too late.
       scrubbed_event = _without_credential_parts(event)
       processed_event: Event | None = scrubbed_event
-      if _is_other_agent_reply(self.name, scrubbed_event):
+      if is_other_agent_reply(self.name, scrubbed_event):
         processed_event = _present_other_agent_message(scrubbed_event)
 
       if (
