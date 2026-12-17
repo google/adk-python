@@ -25,14 +25,10 @@ from typing import Any
 from typing import Callable
 import uuid
 
+from dateutil.relativedelta import relativedelta
 from google.api_core import exceptions as api_exceptions
 from google.auth.credentials import Credentials
 from google.cloud import bigquery
-
-try:
-  from dateutil.relativedelta import relativedelta
-except ImportError:  # pragma: no cover
-  relativedelta = None  # type: ignore[assignment]
 
 from . import client
 from ...tools.tool_context import ToolContext
@@ -363,13 +359,15 @@ def _execute_sql(
     }
 
 
-def _format_interval(val: Any) -> str:
+def _format_interval(val: relativedelta) -> str:
   """Formats a dateutil.relativedelta as BigQuery canonical '[sign]Y-M [sign]D [sign]H:M:S[.F]'."""
   total_months = val.years * 12 + val.months
   cal_sign = "-" if total_months < 0 else ""
   abs_months = abs(total_months)
   cal_str = f"{cal_sign}{abs_months // 12}-{abs_months % 12}"
 
+  # Time component is normalized into H:M:S[.F] without carrying into days (e.g. 25h -> 25:0:0),
+  # matching BigQuery's independent day and time parts.
   total_us = (
       (val.hours * 60 + val.minutes) * 60 + val.seconds
   ) * 1_000_000 + val.microseconds
@@ -378,7 +376,12 @@ def _format_interval(val: Any) -> str:
   total_s, us = divmod(abs_us, 1_000_000)
   hours, rem_s = divmod(total_s, 3600)
   minutes, seconds = divmod(rem_s, 60)
-  frac = f".{us:06d}".rstrip("0") if us else ""
+  if not us:
+    frac = ""
+  elif us % 1000 == 0:
+    frac = f".{us // 1000:03d}"
+  else:
+    frac = f".{us:06d}"
   return f"{cal_str} {val.days} {time_sign}{hours}:{minutes}:{seconds}{frac}"
 
 
@@ -386,7 +389,7 @@ def _serialize_bq_value(val: Any) -> Any:
   """Serializes BigQuery row values into JSON-safe representations."""
   if isinstance(val, (bytes, bytearray)):
     return base64.b64encode(val).decode("ascii")
-  if relativedelta is not None and isinstance(val, relativedelta):
+  if isinstance(val, relativedelta):
     return _format_interval(val)
   try:
     # if the json serialization of the value succeeds, use it as is

@@ -3108,31 +3108,33 @@ def test_execute_sql_serializes_bytes_and_interval():
 
   project = "my_project"
   query = "SELECT x FROM t"
-  query_result = [
-      {
-          "raw_bytes": b"Hello World!",
-          "raw_bytearray": bytearray(b"\x00\xff"),
-          "pos_days": relativedelta(days=10),
-          "full_pos": relativedelta(
-              years=1,
-              months=2,
-              days=3,
-              hours=4,
-              minutes=5,
-              seconds=6,
-              microseconds=500000,
-          ),
-          "full_neg": relativedelta(
-              years=-1,
-              months=-2,
-              days=-3,
-              hours=-4,
-              minutes=-5,
-              seconds=-6,
-              microseconds=-250000,
-          ),
-      }
-  ]
+  query_result = [{
+      "raw_bytes": b"Hello World!",
+      "raw_bytearray": bytearray(b"\x00\xff"),
+      "pos_days": relativedelta(days=10),
+      "full_pos": relativedelta(
+          years=1,
+          months=2,
+          days=3,
+          hours=4,
+          minutes=5,
+          seconds=6,
+          microseconds=500000,
+      ),
+      "full_neg": relativedelta(
+          years=-1,
+          months=-2,
+          days=-3,
+          hours=-4,
+          minutes=-5,
+          seconds=-6,
+          microseconds=-250000,
+      ),
+      "neg_month_only": relativedelta(months=-1),
+      "neg_minute_only": relativedelta(minutes=-30),
+      "sub_us_six": relativedelta(microseconds=123400),
+      "hours_25": relativedelta(hours=25),
+  }]
   credentials = mock.create_autospec(Credentials, instance=True)
   tool_settings = BigQueryToolConfig()
   tool_context = mock.create_autospec(ToolContext, instance=True)
@@ -3153,13 +3155,15 @@ def test_execute_sql_serializes_bytes_and_interval():
     )
     assert result == {
         "status": "SUCCESS",
-        "rows": [
-            {
-                "raw_bytes": "SGVsbG8gV29ybGQh",
-                "raw_bytearray": "AP8=",
-                "pos_days": "0-0 10 0:0:0",
-                "full_pos": "1-2 3 4:5:6.5",
-                "full_neg": "-1-2 -3 -4:5:6.25",
-            }
-        ],
+        "rows": [{
+            "raw_bytes": "SGVsbG8gV29ybGQh",
+            "raw_bytearray": "AP8=",
+            "pos_days": "0-0 10 0:0:0",
+            "full_pos": "1-2 3 4:5:6.500",
+            "full_neg": "-1-2 -3 -4:5:6.250",
+            "neg_month_only": "-0-1 0 0:0:0",
+            "neg_minute_only": "0-0 0 -0:30:0",
+            "sub_us_six": "0-0 0 0:0:0.123400",
+            "hours_25": "0-0 0 25:0:0",
+        }],
     }
