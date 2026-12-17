@@ -1750,6 +1750,9 @@ def _extract_reasoning_tokens(usage: Any) -> int:
   """Extracts reasoning tokens from LiteLLM usage.
 
   Providers expose reasoning token metrics under completion_tokens_details.
+  When completion_tokens is an integer, the extracted value is clamped to it so
+  candidates_token_count and thoughts_token_count stay non-negative and sum to
+  completion_tokens even if provider counters disagree.
 
   Args:
     usage: Usage dictionary or object from LiteLLM response.
@@ -1774,11 +1777,22 @@ def _extract_reasoning_tokens(usage: Any) -> int:
     if isinstance(details, dict):
       value = details.get("reasoning_tokens")
       if isinstance(value, int):
+        value = max(value, 0)
+        completion_tokens = usage_dict.get("completion_tokens")
+        if isinstance(completion_tokens, int):
+          return min(value, max(completion_tokens, 0))
         return value
   except (TypeError, AttributeError) as e:
     logger.debug("Error extracting reasoning tokens: %s", e)
 
   return 0
+
+
+def _candidate_token_count(
+    *, completion_tokens: int, reasoning_tokens: int
+) -> int:
+  """Returns candidate tokens by excluding reasoning tokens from completion."""
+  return max(completion_tokens - reasoning_tokens, 0)
 
 
 def _merge_reasoning_texts(reasoning_parts: Iterable[types.Part]) -> str:
@@ -3818,7 +3832,10 @@ def _model_response_to_generate_content_response(
     reasoning_tokens = _extract_reasoning_tokens(usage_dict)
     llm_response.usage_metadata = types.GenerateContentResponseUsageMetadata(
         prompt_token_count=usage_dict.get("prompt_tokens", 0),
-        candidates_token_count=usage_dict.get("completion_tokens", 0),
+        candidates_token_count=_candidate_token_count(
+            completion_tokens=usage_dict.get("completion_tokens", 0) or 0,
+            reasoning_tokens=reasoning_tokens,
+        ),
         total_token_count=usage_dict.get("total_tokens", 0),
         cached_content_token_count=_extract_cached_prompt_tokens(usage_dict),
         thoughts_token_count=reasoning_tokens if reasoning_tokens else None,
@@ -5446,7 +5463,10 @@ class LiteLlm(BaseLlm):
           elif isinstance(chunk, UsageMetadataChunk):
             usage_metadata = types.GenerateContentResponseUsageMetadata(
                 prompt_token_count=chunk.prompt_tokens,
-                candidates_token_count=chunk.completion_tokens,
+                candidates_token_count=_candidate_token_count(
+                    completion_tokens=chunk.completion_tokens,
+                    reasoning_tokens=chunk.reasoning_tokens,
+                ),
                 total_token_count=chunk.total_tokens,
                 cached_content_token_count=chunk.cached_prompt_tokens,
                 thoughts_token_count=chunk.reasoning_tokens

@@ -2759,8 +2759,8 @@ async def test_generate_content_async_with_usage_metadata(
       ],
       usage={
           "prompt_tokens": 10,
-          "completion_tokens": 5,
-          "total_tokens": 15,
+          "completion_tokens": 10,
+          "total_tokens": 20,
           "cached_tokens": 8,
           "completion_tokens_details": {"reasoning_tokens": 5},
       },
@@ -2782,7 +2782,7 @@ async def test_generate_content_async_with_usage_metadata(
     assert response.content.parts[0].text == "Test response"
     assert response.usage_metadata.prompt_token_count == 10
     assert response.usage_metadata.candidates_token_count == 5
-    assert response.usage_metadata.total_token_count == 15
+    assert response.usage_metadata.total_token_count == 20
     assert response.usage_metadata.cached_content_token_count == 8
     assert response.usage_metadata.thoughts_token_count == 5
 
@@ -7322,8 +7322,8 @@ async def test_generate_content_async_stream_with_reasoning_tokens(
       ModelResponseStream(
           usage={
               "prompt_tokens": 10,
-              "completion_tokens": 5,
-              "total_tokens": 15,
+              "completion_tokens": 10,
+              "total_tokens": 20,
               "completion_tokens_details": {"reasoning_tokens": 5},
           },
           choices=[
@@ -7361,7 +7361,7 @@ async def test_generate_content_async_stream_with_reasoning_tokens(
 
   assert responses[5].usage_metadata.prompt_token_count == 10
   assert responses[5].usage_metadata.candidates_token_count == 5
-  assert responses[5].usage_metadata.total_token_count == 15
+  assert responses[5].usage_metadata.total_token_count == 20
   assert responses[5].usage_metadata.thoughts_token_count == 5
 
   mock_completion.assert_called_once()
@@ -7393,8 +7393,8 @@ async def test_generate_content_async_stream_with_usage_metadata(
       ModelResponseStream(
           usage={
               "prompt_tokens": 10,
-              "completion_tokens": 5,
-              "total_tokens": 15,
+              "completion_tokens": 10,
+              "total_tokens": 20,
               "cached_tokens": 8,
               "completion_tokens_details": {"reasoning_tokens": 5},
           },
@@ -7419,9 +7419,71 @@ async def test_generate_content_async_stream_with_usage_metadata(
   assert len(responses) == 6
   assert responses[5].usage_metadata.prompt_token_count == 10
   assert responses[5].usage_metadata.candidates_token_count == 5
-  assert responses[5].usage_metadata.total_token_count == 15
+  assert responses[5].usage_metadata.total_token_count == 20
   assert responses[5].usage_metadata.cached_content_token_count == 8
   assert responses[5].usage_metadata.thoughts_token_count == 5
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize(
+    "completion_tokens, reasoning_tokens, expected_candidates,"
+    " expected_thoughts",
+    [
+        (25, 5, 20, 5),
+        (20, 50, 0, 20),
+        (25, -3, 25, None),
+    ],
+)
+async def test_reasoning_tokens_are_not_counted_twice_in_output(
+    mock_acompletion,
+    mock_completion,
+    lite_llm_instance,
+    stream,
+    completion_tokens,
+    reasoning_tokens,
+    expected_candidates,
+    expected_thoughts,
+):
+  """Candidate tokens exclude reasoning tokens already in completion_tokens.
+
+  LiteLLM follows OpenAI usage semantics, where completion_tokens includes
+  reasoning tokens, while candidates_token_count excludes thoughts.
+  """
+  usage = {
+      "prompt_tokens": 10,
+      "completion_tokens": completion_tokens,
+      "total_tokens": 10 + completion_tokens,
+      "completion_tokens_details": {"reasoning_tokens": reasoning_tokens},
+  }
+  mock_acompletion.return_value = ModelResponse(
+      choices=[
+          Choices(
+              message=ChatCompletionAssistantMessage(
+                  role="assistant", content="Test response"
+              )
+          )
+      ],
+      usage=usage,
+  )
+  mock_completion.return_value = iter([
+      *STREAMING_MODEL_RESPONSE,
+      ModelResponseStream(
+          usage=usage, choices=[StreamingChoices(finish_reason=None)]
+      ),
+  ])
+
+  responses = [
+      response
+      async for response in lite_llm_instance.generate_content_async(
+          LLM_REQUEST_WITH_FUNCTION_DECLARATION, stream=stream
+      )
+  ]
+
+  usage_metadata = responses[-1].usage_metadata
+  assert usage_metadata.candidates_token_count == expected_candidates
+  assert usage_metadata.thoughts_token_count == expected_thoughts
+  assert usage_metadata.total_token_count == 10 + completion_tokens
 
 
 @pytest.mark.asyncio
