@@ -73,6 +73,8 @@ a private attribute added later could hold a lock or a session just as easily.
 _UNSNAPSHOTTED_PRIVATE: tuple[str, ...] = (
     # Set by tools before the model runs; models only read it.
     '_fenced_tool_names',
+    # Immutable str | None set by the flow before the call; models only read it.
+    '_session_id',
 )
 """The private attributes of ``LlmRequest`` a rollback deliberately leaves.
 
