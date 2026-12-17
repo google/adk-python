@@ -27,11 +27,20 @@ class TestUUID(unittest.TestCase):
     platform_uuid.reset_id_provider()
 
   def test_default_id_provider(self) -> None:
-    # Verify it returns a string uuid
+    # Verify it returns a valid RFC 9562 UUIDv7 string.
     uid = platform_uuid.new_uuid()
     self.assertIsInstance(uid, str)
-    # Should be parseable as uuid
-    uuid.UUID(uid)
+    self.assertEqual(len(uid), 36)
+    parsed = uuid.UUID(uid)
+    self.assertEqual(parsed.version, 7)
+    self.assertEqual(parsed.variant, uuid.RFC_4122)
+
+  def test_default_id_provider_is_strictly_monotonic(self) -> None:
+    # Verify rapid consecutive calls produce strictly increasing UUID strings
+    # even within the same millisecond.
+    ids = [platform_uuid.new_uuid() for _ in range(5000)]
+    self.assertEqual(ids, sorted(ids))
+    self.assertEqual(len(set(ids)), len(ids))
 
   def test_custom_id_provider(self) -> None:
     # Test override
