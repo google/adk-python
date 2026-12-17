@@ -106,6 +106,94 @@ def test_merge_parallel_function_response_events_multiple() -> None:
   assert merged.actions.state_delta == {'key1': 'val1', 'key2': 'val2'}
 
 
+_GROUNDING_METADATA_KEY = 'temp:_adk_grounding_metadata'
+
+
+def _grounding_event(value: object) -> Event:
+  return Event(
+      invocation_id='inv-1',
+      author='agent',
+      actions=EventActions(state_delta={_GROUNDING_METADATA_KEY: value}),
+  )
+
+
+@pytest.mark.parametrize('extra', [{}, None, {'groundingChunks': 'invalid'}])
+def test_merge_parallel_function_response_events_keeps_grounding_citations(
+    extra: object,
+) -> None:
+  first = {
+      'webSearchQueries': ['first'],
+      'groundingChunks': [{'web': {'uri': 'a'}}, {'web': {'uri': 'b'}}],
+      'groundingSupports': [{'groundingChunkIndices': [0, 1]}],
+      'searchEntryPoint': {'renderedContent': 'first'},
+  }
+  last = types.GroundingMetadata.model_validate({
+      'webSearchQueries': ['last'],
+      'groundingChunks': [{'web': {'uri': 'c'}}],
+      'groundingSupports': [
+          {'groundingChunkIndices': [0], 'renderedParts': [0]}
+      ],
+      'googleMapsWidgetContextToken': 'last',
+  })
+
+  merged = _batch_tool_executor.merge_parallel_function_response_events([
+      _grounding_event(first),
+      _grounding_event({'retrievalQueries': ['middle']}),
+      _grounding_event(extra),
+      _grounding_event(last),
+  ])
+
+  # Sources of every call are kept, later citations are shifted past the
+  # chunks of earlier calls, and other fields come from the last valid call.
+  metadata = types.GroundingMetadata.model_validate(
+      merged.actions.state_delta[_GROUNDING_METADATA_KEY]
+  )
+  assert [chunk.web.uri for chunk in metadata.grounding_chunks] == [
+      'a',
+      'b',
+      'c',
+  ]
+  assert [s.grounding_chunk_indices for s in metadata.grounding_supports] == [
+      [0, 1],
+      [2],
+  ]
+  assert metadata.grounding_supports[-1].rendered_parts == [0]
+  assert metadata.web_search_queries == ['first', 'last']
+  assert metadata.retrieval_queries == ['middle']
+  assert metadata.search_entry_point is None
+  assert metadata.google_maps_widget_context_token == 'last'
+  assert last.grounding_supports[0].grounding_chunk_indices == [0]
+
+
+def test_merge_parallel_function_response_events_keeps_single_grounding_value() -> (
+    None
+):
+  metadata = types.GroundingMetadata(web_search_queries=['query'])
+
+  merged = _batch_tool_executor.merge_parallel_function_response_events([
+      _grounding_event(metadata),
+      Event(invocation_id='inv-1', author='agent'),
+  ])
+
+  assert (
+      types.GroundingMetadata.model_validate(
+          merged.actions.state_delta[_GROUNDING_METADATA_KEY]
+      )
+      == metadata
+  )
+
+
+def test_merge_parallel_function_response_events_keeps_invalid_grounding_values() -> (
+    None
+):
+  merged = _batch_tool_executor.merge_parallel_function_response_events([
+      _grounding_event({'foo': 'bar'}),
+      _grounding_event({'foo': 'baz'}),
+  ])
+
+  assert merged.actions.state_delta[_GROUNDING_METADATA_KEY] == {'foo': 'baz'}
+
+
 @pytest.mark.asyncio
 async def test_gather_or_cancel_success() -> None:
   async def worker(n: int) -> int:

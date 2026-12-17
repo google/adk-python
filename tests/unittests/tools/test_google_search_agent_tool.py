@@ -183,3 +183,140 @@ async def test_grounding_metadata_is_not_stored_in_state_after_invocation():
 
   # Verify grounding_metadata is not stored in the root_agent's state
   assert 'temp:_adk_grounding_metadata' not in runner.session.state
+
+
+@mark.asyncio
+async def test_grounding_metadata_keeps_its_type_with_parallel_tool_calls():
+  """Grounding metadata stays typed when another tool runs in the same step."""
+  search_grounding_metadata = types.GroundingMetadata(
+      web_search_queries=['test query'],
+      search_entry_point=types.SearchEntryPoint(
+          rendered_content='<div>search suggestions</div>'
+      ),
+  )
+  tool_agent_model = testing_utils.MockModel.create(
+      responses=[
+          LlmResponse(
+              content=types.Content(
+                  parts=[Part.from_text(text='response from tool')]
+              ),
+              grounding_metadata=search_grounding_metadata,
+          )
+      ]
+  )
+
+  tool_agent = Agent(
+      name='tool_agent',
+      model=tool_agent_model,
+  )
+
+  def other_tool() -> str:
+    return 'other result'
+
+  # Both calls come in one model response, so they run in parallel and their
+  # response events are merged.
+  root_agent_model = testing_utils.MockModel.create(
+      responses=[
+          [
+              function_call_no_schema,
+              Part.from_function_call(name='other_tool', args={}),
+          ],
+          'Final response from root',
+      ]
+  )
+
+  root_agent = Agent(
+      name='root_agent',
+      model=root_agent_model,
+      tools=[GoogleSearchAgentTool(agent=tool_agent), other_tool],
+  )
+
+  runner = testing_utils.InMemoryRunner(root_agent)
+  events = runner.run('test input')
+
+  assert any(len(event.get_function_responses()) == 2 for event in events)
+  final_event = events[-1]
+  assert final_event.content.parts[0].text == 'Final response from root'
+  assert isinstance(final_event.grounding_metadata, types.GroundingMetadata)
+  assert final_event.grounding_metadata == search_grounding_metadata
+
+
+@mark.asyncio
+async def test_grounding_metadata_keeps_citations_of_parallel_searches():
+  """Sources of both searches are kept when two run in the same step."""
+
+  def search_agent(name: str, uri: str, query: str) -> Agent:
+    metadata = types.GroundingMetadata(
+        web_search_queries=[query],
+        grounding_chunks=[
+            types.GroundingChunk(web=types.GroundingChunkWeb(uri=uri))
+        ],
+        grounding_supports=[
+            types.GroundingSupport(
+                segment=types.Segment(text=f'answer from {name}'),
+                grounding_chunk_indices=[0],
+            )
+        ],
+    )
+    model = testing_utils.MockModel.create(
+        responses=[
+            LlmResponse(
+                content=types.Content(
+                    parts=[Part.from_text(text=f'answer from {name}')]
+                ),
+                grounding_metadata=metadata,
+            )
+        ]
+    )
+    return Agent(name=name, model=model)
+
+  # Both calls come in one model response, so they run in parallel and their
+  # response events are merged.
+  root_agent_model = testing_utils.MockModel.create(
+      responses=[
+          [
+              Part.from_function_call(
+                  name='first_search', args={'request': 'first'}
+              ),
+              Part.from_function_call(
+                  name='second_search', args={'request': 'second'}
+              ),
+          ],
+          'Final response from root',
+      ]
+  )
+
+  root_agent = Agent(
+      name='root_agent',
+      model=root_agent_model,
+      tools=[
+          GoogleSearchAgentTool(
+              agent=search_agent('first_search', 'https://a.test', 'q1')
+          ),
+          GoogleSearchAgentTool(
+              agent=search_agent('second_search', 'https://b.test', 'q2')
+          ),
+      ],
+  )
+
+  runner = testing_utils.InMemoryRunner(root_agent)
+  events = runner.run('test input')
+
+  assert any(len(event.get_function_responses()) == 2 for event in events)
+  final_event = events[-1]
+  assert final_event.content.parts[0].text == 'Final response from root'
+  metadata = final_event.grounding_metadata
+  assert isinstance(metadata, types.GroundingMetadata)
+  assert metadata.web_search_queries == ['q1', 'q2']
+  assert [chunk.web.uri for chunk in metadata.grounding_chunks] == [
+      'https://a.test',
+      'https://b.test',
+  ]
+  # Each citation still points at the source of the search that produced it.
+  assert [
+      (support.segment.text, support.grounding_chunk_indices)
+      for support in metadata.grounding_supports
+  ] == [
+      ('answer from first_search', [0]),
+      ('answer from second_search', [1]),
+  ]

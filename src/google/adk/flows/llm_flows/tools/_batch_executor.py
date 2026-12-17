@@ -26,6 +26,7 @@ from typing import TypeVar
 import warnings
 
 from google.genai import types
+from pydantic import ValidationError
 
 from ....agents.llm.task._finish_task_tool import FINISH_TASK_TOOL_NAME
 from ....events.event import Event
@@ -59,6 +60,37 @@ def deep_merge_dicts(d1: dict[str, Any], d2: dict[str, Any]) -> dict[str, Any]:
   return d1
 
 
+_GROUNDING_METADATA_KEY = 'temp:_adk_grounding_metadata'
+
+
+def _merge_grounding_metadata(
+    values: list[Any],
+) -> types.GroundingMetadata | None:
+  """Combines citations and takes other fields from the last valid value."""
+  last = None
+  lists: dict[str, list[Any]] = {}
+  for value in values:
+    try:
+      last = types.GroundingMetadata.model_validate(value)
+    except ValidationError:
+      continue
+    offset = len(lists.get('grounding_chunks', []))
+    for name, items in last:
+      if not isinstance(items, list):
+        continue
+      combined = lists.setdefault(name, [])
+      if name != 'grounding_supports' or not offset:
+        combined.extend(items)
+        continue
+      for support in items:
+        if indices := support.grounding_chunk_indices:
+          support = support.model_copy(
+              update={'grounding_chunk_indices': [i + offset for i in indices]}
+          )
+        combined.append(support)
+  return last.model_copy(update=lists) if last is not None else None
+
+
 def merge_parallel_function_response_events(
     function_response_events: list[Event],
 ) -> Event:
@@ -80,8 +112,13 @@ def merge_parallel_function_response_events(
   # Merge actions from all events
   merged_actions_data: dict[str, Any] = {}
   aggregated_ui_widgets = []
+  grounding_values = []
   for event in function_response_events:
     if event.actions:
+      if _GROUNDING_METADATA_KEY in event.actions.state_delta:
+        grounding_values.append(
+            event.actions.state_delta[_GROUNDING_METADATA_KEY]
+        )
       # Use `by_alias=True` because it converts the model to a dictionary
       # while respecting field aliases, ensuring that the enum fields are
       # correctly handled without creating a duplicate.
@@ -99,6 +136,12 @@ def merge_parallel_function_response_events(
 
   if aggregated_ui_widgets:
     merged_actions_data['renderUiWidgets'] = aggregated_ui_widgets
+
+  # The recursive merge above would mix the fields of two calls' grounding
+  # metadata, leaving citations that point at the other call's chunks.
+  if len(grounding_values) > 1:
+    if (metadata := _merge_grounding_metadata(grounding_values)) is not None:
+      merged_actions_data['stateDelta'][_GROUNDING_METADATA_KEY] = metadata
 
   merged_actions = EventActions.model_validate(merged_actions_data)
 
