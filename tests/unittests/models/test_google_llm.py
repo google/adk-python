@@ -733,16 +733,31 @@ def test_live_api_version_gemini_api(gemini_llm):
     assert gemini_llm._live_api_version == "v1alpha"
 
 
-def test_live_api_client_uses_api_version_from_google_base_url():
+@pytest.mark.parametrize(
+    ("base_url", "expected_base_url"),
+    [
+        (
+            "https://generativelanguage.googleapis.com/v1alpha",
+            "https://generativelanguage.googleapis.com/",
+        ),
+        (
+            "https://generativelanguage.mtls.googleapis.com/v1alpha",
+            "https://generativelanguage.mtls.googleapis.com/",
+        ),
+    ],
+)
+def test_live_api_client_uses_api_version_from_google_base_url(
+    base_url, expected_base_url
+):
   gemini_llm = Gemini(
       model="gemini-2.5-flash",
-      base_url="https://generativelanguage.googleapis.com/v1alpha",
+      base_url=base_url,
   )
 
   client = gemini_llm._live_api_client
   http_options = client._api_client._http_options
 
-  assert http_options.base_url == "https://generativelanguage.googleapis.com/"
+  assert http_options.base_url == expected_base_url
   assert http_options.api_version == "v1alpha"
 
 
@@ -2846,10 +2861,8 @@ async def test_generate_content_async_stream_keeps_server_side_tool_parts():
           thought_signature=b"function-signature",
       ),
   ]
-  gemini = Gemini(
-      model="gemini-3-flash-preview",
-      client=Client(api_key="test-key"),
-  )
+  gemini = Gemini(model="gemini-3-flash-preview")
+  gemini.__dict__["api_client"] = Client(api_key="test-key")
   llm_request = LlmRequest(
       model="gemini-3-flash-preview",
       contents=[Content(role="user", parts=[Part.from_text(text="Hello")])],
