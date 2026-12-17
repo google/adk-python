@@ -110,3 +110,51 @@ async def test_processor_appended_to_request_processors_sees_no_tools_yet():
   await _run_preprocess(flow, Agent(name='test_agent', tools=[_a_tool]))
 
   assert probe.seen_tool_names == []
+
+
+@pytest.mark.asyncio
+async def test_process_agent_tools_cancels_siblings_when_listing_cancels():
+  """Child-originated CancelledError settles and cancels sibling toolset listings."""
+  import asyncio
+  from google.adk.tools.base_toolset import BaseToolset
+
+  started = asyncio.Event()
+  release = asyncio.Event()
+  cleaned = asyncio.Event()
+  completed = asyncio.Event()
+
+  class _WaitingToolset(BaseToolset):
+
+    async def get_tools(self, readonly_context=None):
+      del readonly_context
+      started.set()
+      try:
+        await release.wait()
+        completed.set()
+        return []
+      finally:
+        cleaned.set()
+
+    async def close(self):
+      pass
+
+  class _CancellingToolset(BaseToolset):
+
+    async def get_tools(self, readonly_context=None):
+      del readonly_context
+      await started.wait()
+      raise asyncio.CancelledError('listing cancelled')
+
+    async def close(self):
+      pass
+
+  agent = Agent(name='test_agent', tools=[_WaitingToolset(), _CancellingToolset()])
+  ctx = await testing_utils.create_invocation_context(
+      agent=agent, user_content='test message'
+  )
+
+  with pytest.raises(asyncio.CancelledError):
+    await _agent_tools.process_agent_tools(ctx, LlmRequest())
+
+  assert cleaned.is_set()
+  assert not completed.is_set()
