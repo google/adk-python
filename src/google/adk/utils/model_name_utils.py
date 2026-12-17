@@ -19,9 +19,8 @@ from __future__ import annotations
 import re
 from typing import Optional
 
-from packaging.version import InvalidVersion
-from packaging.version import Version
-
+from ._model_name_utils import is_gemini_major_or_newer as _is_gemini_name_major_or_newer
+from ._model_name_utils import parse_gemini_major_version as _parse_gemini_major_version
 from .env_utils import is_env_enabled
 
 _DISABLE_GEMINI_MODEL_ID_CHECK_ENV_VAR = 'ADK_DISABLE_GEMINI_MODEL_ID_CHECK'
@@ -100,19 +99,18 @@ def is_gemini_1_model(model_string: Optional[str]) -> bool:
 
 
 def is_gemini_eap_or_2_or_above(model_string: Optional[str]) -> bool:
-  """Check if the model is a Gemini EAP or a Gemini 2.0+ model.
+  """Check if the model is a Gemini EAP, 2.0+, or unnumbered current model.
 
-  EAP (Early Access Program) Gemini models follow a different naming
-  convention (see ``_is_gemini_eap_model``) and do not encode a numeric
-  version, so they are checked first. Otherwise the model name is parsed
-  as a semantic version and is considered a match when the major version
-  is ``>= 2``.
+  EAP (Early Access Program) Gemini models and current unnumbered Gemini
+  names (such as ``gemini-flash-latest``) do not encode a numeric version and
+  count as current models. Pre-Gemini-3 unnumbered names (such as
+  ``gemini-pro`` or ``gemini-exp-1206``) return False.
 
   Args:
     model_string: Either a simple model name or path-based model name
 
   Returns:
-    True if it's a Gemini EAP model or a Gemini 2.0+ model, False otherwise
+    True if it's a Gemini EAP, 2.0+, or current unnumbered model.
   """
   if not model_string:
     return False
@@ -120,20 +118,7 @@ def is_gemini_eap_or_2_or_above(model_string: Optional[str]) -> bool:
   if _is_gemini_eap_model(model_string):
     return True
 
-  model_name = extract_model_name(model_string)
-  if not model_name.startswith('gemini-'):
-    return False
-
-  version_string = model_name[len('gemini-') :].split('-', 1)[0]
-  if not version_string:
-    return False
-
-  try:
-    parsed_version = Version(version_string)
-  except InvalidVersion:
-    return False
-
-  return parsed_version.major >= 2
+  return _is_gemini_major_or_newer(model_string, 2)
 
 
 def _is_gemini_eap_model(model_string: Optional[str]) -> bool:
@@ -159,6 +144,25 @@ def _is_gemini_eap_model(model_string: Optional[str]) -> bool:
       re.match(r'^gemini-[a-z0-9_]+(?:-[a-z0-9_]+)*-early-exp\d*$', model_name)
       is not None
   )
+
+
+def _gemini_major_version(model_string: Optional[str]) -> Optional[int]:
+  """Returns the numeric major version of a Gemini model, or None."""
+  if not model_string:
+    return None
+  return _parse_gemini_major_version(extract_model_name(model_string))
+
+
+def _is_gemini_major_or_newer(model_string: Optional[str], major: int) -> bool:
+  """Whether `model_string` names a Gemini model of version `major` or later."""
+  if not model_string:
+    return False
+  return _is_gemini_name_major_or_newer(extract_model_name(model_string), major)
+
+
+def _is_gemini_3_or_newer(model_string: Optional[str]) -> bool:
+  """Whether `model_string` names a Gemini 3.0 or later model."""
+  return _is_gemini_major_or_newer(model_string, 3)
 
 
 def _is_gemini_3_x_live(model_string: Optional[str]) -> bool:
