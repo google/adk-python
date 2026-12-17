@@ -366,8 +366,8 @@ def _format_interval(val: relativedelta) -> str:
   abs_months = abs(total_months)
   cal_str = f"{cal_sign}{abs_months // 12}-{abs_months % 12}"
 
-  # Time component is normalized into H:M:S[.F] without carrying into days (e.g. 25h -> 25:0:0),
-  # matching BigQuery's independent day and time parts.
+  # Normalize the time part to H:M:S[.F] without carrying into val.days
+  # (the BigQuery client already normalizes e.g. 25h into 1 day 1:00:00).
   total_us = (
       (val.hours * 60 + val.minutes) * 60 + val.seconds
   ) * 1_000_000 + val.microseconds
