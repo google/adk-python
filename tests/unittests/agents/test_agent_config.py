@@ -679,7 +679,7 @@ def test_resolve_code_reference_blocks_yaml_and_ruamel_deserialization(
     "blocked_ref", _YAML_UNSAFE_LOADER_REFS + _RUAMEL_UNSAFE_LOADER_REFS
 )
 def test_resolve_tools_blocks_yaml_and_ruamel_deserialization(blocked_ref: str):
-  """yaml and ruamel's unsafe/full loaders are rejected as user-defined tools."""
+  """yaml and ruamel unsafe/full loaders are rejected as user-defined tools."""
   from google.adk.tools.tool_configs import ToolConfig
 
   tool_config = ToolConfig(name=blocked_ref)
@@ -755,6 +755,7 @@ def test_base_agent_from_config_blocks_args_key_when_enforced(tmp_path: Path):
   try:
     cfg = LlmAgentConfig(
         name="my_agent",
+        instruction="test",
         tools=[ToolConfig(name="my_pkg.tool", args={"x": 1})],
     )
     with pytest.raises(ValueError, match="Blocked key 'args' found"):
@@ -811,6 +812,6 @@ def test_validate_module_reference_blocks_exact_internal_prefixes(
 def test_resolve_code_ref_blocks_core_gadgets_and_private_adk(
     blocked_ref: str,
 ):
-  """Core dependency gadgets, CLI internals, and private ADK symbols are rejected."""
+  """Core dependency gadgets, CLI internals, and private ADK symbols fail."""
   with pytest.raises(ValueError, match="Blocked module reference"):
     config_agent_utils.resolve_code_reference(CodeConfig(name=blocked_ref))

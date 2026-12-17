@@ -238,7 +238,6 @@ def _fully_populated_event_actions() -> EventActions:
       end_of_agent=True,
       agent_state={"key": "value"},
       rewind_before_invocation_id="invocation-1",
-      route=["edge", 1, True],
       render_ui_widgets=[
           UiWidget(id="widget-1", provider="mcp", payload={"key": "value"})
       ],

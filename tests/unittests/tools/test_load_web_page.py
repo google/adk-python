@@ -547,7 +547,7 @@ def test_load_web_page_passes_timeout_to_pinned_session(monkeypatch):
 
 
 def test_load_web_page_passes_timeout_to_proxied_get(monkeypatch):
-  """Verify that the default timeout is passed to requests.get when proxy is used."""
+  """Verifies default timeout is passed to requests.get through a proxy."""
   _set_proxy_env(monkeypatch)
   monkeypatch.setattr(
       url_validator_module.socket,
@@ -573,7 +573,7 @@ def test_load_web_page_passes_timeout_to_proxied_get(monkeypatch):
 
 
 def test_load_web_page_returns_failure_on_timeout(monkeypatch):
-  """Verify that a timeout exception is converted to a failed to fetch message."""
+  """Verifies a timeout exception returns a failed-to-fetch message."""
   _clear_proxy_env(monkeypatch)
   monkeypatch.setattr(
       url_validator_module.socket,

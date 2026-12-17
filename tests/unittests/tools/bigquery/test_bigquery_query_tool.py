@@ -962,6 +962,7 @@ def test_execute_sql_unconfined_stmt_write_protected(query, statement_type):
   credentials = mock.create_autospec(Credentials, instance=True)
   tool_settings = BigQueryToolConfig(write_mode=WriteMode.PROTECTED)
   tool_context = mock.create_autospec(ToolContext, instance=True)
+  tool_context.state.get.return_value = None
 
   with mock.patch.object(bigquery, "Client", autospec=True) as Client:
     # The mock instance

@@ -17,6 +17,7 @@ from datetime import datetime
 import importlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -458,7 +459,7 @@ def _validate_app_name(app_name: str) -> None:
 
 
 def _validate_dockerfile_env_value(name: str, value: Optional[str]) -> None:
-  """Validates a value before it is written into a Dockerfile ENV instruction."""
+  """Validates a value written into a Dockerfile ENV instruction."""
   if value is not None and ('\n' in value or '\r' in value):
     raise click.ClickException(
         f'Invalid value for {name}. The value is written into the generated'
@@ -467,7 +468,7 @@ def _validate_dockerfile_env_value(name: str, value: Optional[str]) -> None:
 
 
 def _validate_dockerfile_literal(name: str, value: Any) -> str:
-  """Validates a value interpolated into a single-line Dockerfile instruction."""
+  """Validates a value interpolated into a single-line Dockerfile line."""
   text = str(value)
   if '\n' in text or '\r' in text:
     raise click.ClickException(
@@ -489,7 +490,8 @@ def _render_install_agent_deps(
   if not os.path.exists(requirements_txt_path):
     return missing_comment
   return _to_exec_form(
-      'RUN', ['pip', 'install', '-r', f'/app/agents/{app_name}/requirements.txt']
+      'RUN',
+      ['pip', 'install', '-r', f'/app/agents/{app_name}/requirements.txt'],
   )
 
 
@@ -516,7 +518,9 @@ def _render_dockerfile(
   _validate_dockerfile_env_value('GOOGLE_CLOUD_LOCATION', gcp_region)
   port_text = _validate_dockerfile_literal('port', port)
   adk_version_text = _validate_dockerfile_literal('adk_version', adk_version)
-  install_adk = _to_exec_form('RUN', ['pip', 'install', f'google-adk=={adk_version_text}'])
+  install_adk = _to_exec_form(
+      'RUN', ['pip', 'install', f'google-adk=={adk_version_text}']
+  )
   cmd_args = ['adk', *command.split(), f'--port={port_text}']
   for opt in (
       host_option,

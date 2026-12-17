@@ -5019,9 +5019,7 @@ def test_is_proxied_model_detection(isolated_proxy_env):
       )
       is True
   )
-  assert (
-      _is_proxied_model("openai/gpt-4o", {"use_litellm_proxy": True}) is True
-  )
+  assert _is_proxied_model("openai/gpt-4o", {"use_litellm_proxy": True}) is True
   assert (
       _is_proxied_model("openai/gpt-4o", {"use_litellm_proxy": "true"}) is True
   )
@@ -5038,34 +5036,28 @@ def test_is_proxied_model_detection(isolated_proxy_env):
 
 def test_get_upload_params_explicit_and_proxy_fallbacks(isolated_proxy_env):
   """Extracts explicit overrides and falls back to proxy env/module attrs."""
-  assert (
-      _get_upload_params(
-          "openai/gpt-4o",
-          {
-              "api_base": " https://gateway.internal/v1/ ",
-              "api_key": " key-123 ",
-              "api_version": "2024-06-01",
-          },
-      )
-      == {
-          "api_base": "https://gateway.internal/v1",
-          "api_key": "key-123",
+  assert _get_upload_params(
+      "openai/gpt-4o",
+      {
+          "api_base": " https://gateway.internal/v1/ ",
+          "api_key": " key-123 ",
           "api_version": "2024-06-01",
-      }
-  )
+      },
+  ) == {
+      "api_base": "https://gateway.internal/v1",
+      "api_key": "key-123",
+      "api_version": "2024-06-01",
+  }
   assert _get_upload_params("openai/gpt-4o", {}) is None
 
   isolated_proxy_env.setenv(
       "LITELLM_PROXY_API_BASE", "https://proxy.internal/v1/"
   )
   isolated_proxy_env.setenv("LITELLM_PROXY_API_KEY", "proxy-secret")
-  assert (
-      _get_upload_params("openai/gpt-4o", {"use_litellm_proxy": True})
-      == {
-          "api_base": "https://proxy.internal/v1",
-          "api_key": "proxy-secret",
-      }
-  )
+  assert _get_upload_params("openai/gpt-4o", {"use_litellm_proxy": True}) == {
+      "api_base": "https://proxy.internal/v1",
+      "api_key": "proxy-secret",
+  }
 
   # Direct models ignore LITELLM_PROXY_* fallbacks.
   assert _get_upload_params("openai/gpt-4o", {}) is None
@@ -5075,9 +5067,7 @@ def test_get_upload_params_rejects_blank_or_slash_only_env(isolated_proxy_env):
   """Ignores whitespace-only or slash-only proxy env values."""
   isolated_proxy_env.setenv("LITELLM_PROXY_API_BASE", " /// ")
   isolated_proxy_env.setenv("LITELLM_PROXY_API_KEY", "   ")
-  assert (
-      _get_upload_params("litellm_proxy/openai/gpt-4o", {}) is None
-  )
+  assert _get_upload_params("litellm_proxy/openai/gpt-4o", {}) is None
 
 
 def test_requires_file_uri_fallback_honors_proxy(isolated_proxy_env):
@@ -5141,9 +5131,7 @@ async def test_get_content_forwards_endpoint_overrides_to_acreate_file(
 ):
   """Forwards api_base/api_key/api_version for proxied and direct uploads."""
   pdf_part = types.Part(
-      inline_data=types.Blob(
-          data=b"%PDF-1.4 body", mime_type="application/pdf"
-      )
+      inline_data=types.Blob(data=b"%PDF-1.4 body", mime_type="application/pdf")
   )
   mock_file_resp = MagicMock(id="file-proxy-123")
   with patch(
@@ -5194,12 +5182,12 @@ async def test_get_content_forwards_endpoint_overrides_to_acreate_file(
 
 @pytest.mark.asyncio
 async def test_generate_content_async_proxied_upload_stays_in_proxy(
-    isolated_proxy_env, mock_acompletion
+    isolated_proxy_env, mock_client
 ):
   """End-to-end: LiteLlm forwards proxy endpoint to acreate_file."""
-  del mock_acompletion
   llm = LiteLlm(
       model="openai/gpt-4o",
+      llm_client=mock_client,
       api_base="https://proxy.internal/v1/",
       api_key="proxy-key",
       use_litellm_proxy=True,
@@ -5225,9 +5213,7 @@ async def test_generate_content_async_proxied_upload_stays_in_proxy(
       new_callable=AsyncMock,
       return_value=mock_file_resp,
   ) as mock_acreate_file:
-    responses = [
-        resp async for resp in llm.generate_content_async(llm_request)
-    ]
+    responses = [resp async for resp in llm.generate_content_async(llm_request)]
     assert responses
     mock_acreate_file.assert_awaited_once_with(
         file=b"%PDF-1.4 confidential",

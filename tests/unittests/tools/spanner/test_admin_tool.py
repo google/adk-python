@@ -405,7 +405,7 @@ async def test_create_database_rejects_unsafe_database_id(
     mock_db_admin_client_cls, mock_credentials, database_id
 ):
   """Tests that create_database rejects a database id outside the grammar."""
-  mock_db_admin_client = _mock_admin_client(mock_db_admin_client_cls)
+  mock_db_admin_client = mock_db_admin_client_cls.return_value
 
   result = await admin_tool.create_database(
       project_id="test-project",

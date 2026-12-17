@@ -642,7 +642,8 @@ class TestValidateAppName:
       )
     assert "Invalid app name" in str(exc_info.value)
 
-    # Trailing slash in agent_folder should resolve to valid app_name when app_name is empty.
+    # Trailing slash in agent_folder should resolve to a valid app_name when
+    # app_name is empty.
     cli_deploy.to_cloud_run(
         agent_folder=str(src_dir) + "/",
         project="proj",
@@ -698,9 +699,9 @@ class TestValidateAppName:
       cli_deploy.to_agent_engine(
           agent_folder=str(invalid_dir),
           temp_folder="tmp",
+          adk_app="agent_engine_app",
           project="my-gcp-project",
           region="us-central1",
-          adk_version="1.2.0",
       )
     assert "Invalid app name" in str(exc_info.value)
 
@@ -713,9 +714,9 @@ class TestValidateAppName:
     cli_deploy.to_agent_engine(
         agent_folder=str(dotted_dir) + "/",
         temp_folder="tmp",
+        adk_app="agent_engine_app",
         project="my-gcp-project",
         region="us-central1",
-        adk_version="1.2.0",
     )
 
   def test_to_gke_validates_app_name_and_trailing_slash(
@@ -752,7 +753,8 @@ class TestValidateAppName:
       )
     assert "Invalid app name" in str(exc_info.value)
 
-    # Trailing slash in agent_folder should resolve to valid app_name when app_name is empty.
+    # Trailing slash in agent_folder should resolve to a valid app_name when
+    # app_name is empty.
     cli_deploy.to_gke(
         agent_folder=str(src_dir) + "/",
         project="gke-proj",
@@ -998,5 +1000,12 @@ def test_render_dockerfile_uses_exec_form_and_quotes_metacharacters(
       trigger_sources_option="",
   )
   assert 'RUN ["pip", "install", "google-adk==1.39.1"]' in df
-  assert 'RUN ["pip", "install", "-r", "/app/agents/my_app/requirements.txt"]' in df
-  assert 'CMD ["adk", "api_server", "--port=8080", "--host=0.0.0.0", "--session_service_uri=sqlite:///$(id)", "/app/agents"]' in df
+  assert (
+      'RUN ["pip", "install", "-r", "/app/agents/my_app/requirements.txt"]'
+      in df
+  )
+  assert (
+      'CMD ["adk", "api_server", "--port=8080", "--host=0.0.0.0",'
+      ' "--session_service_uri=sqlite:///$(id)", "/app/agents"]'
+      in df
+  )
