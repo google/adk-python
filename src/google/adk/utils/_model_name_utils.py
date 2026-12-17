@@ -27,6 +27,6 @@ def parse_gemini_major_version(model_name: str) -> int | None:
 
   version_string = model_name[len('gemini-') :].split('-', 1)[0]
   try:
-    return Version(version_string).major
+    return int(Version(version_string).major)
   except InvalidVersion:
     return None
