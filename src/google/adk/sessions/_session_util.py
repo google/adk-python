@@ -15,6 +15,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import logging
 from typing import Any
 from typing import cast
@@ -35,6 +36,35 @@ logger = logging.getLogger("google_adk." + __name__)
 M = TypeVar("M", bound=BaseModel)
 
 _reported_lossy_storage: set[str] = set()
+
+
+class StoredEventIds:
+  """The ids of the events in a stored session's `events` list.
+
+  Under IN_MEMORY_SESSION_SERVICE_EVENT_ID_INDEX, InMemorySessionService fills
+  one on each session it stores, so that `append_event` need not scan `events`
+  for a duplicate. It is empty otherwise. It is a cache: every instance compares
+  equal and deep-copies as an empty one, so it changes neither whether two
+  sessions are equal nor what a deep copy of one copies. `Session` leaves it
+  out of its pickle state and starts an unpickled session with an empty one.
+  """
+
+  __slots__ = ("events", "length", "last", "ids")
+
+  def __init__(self) -> None:
+    # The list the ids were read from, with its length and its last event at
+    # that time. `last` keeps that one event alive until the ids are read
+    # again, also when the list was emptied elsewhere.
+    self.events: list[Event] | None = None
+    self.length = 0
+    self.last: Event | None = None
+    self.ids: set[str] = set()
+
+  def __eq__(self, other: object) -> bool:
+    return isinstance(other, StoredEventIds)
+
+  def __deepcopy__(self, memo: dict[int, Any]) -> StoredEventIds:
+    return StoredEventIds()
 
 
 def decode_model(data: object | None, model_cls: type[M]) -> M | None:
@@ -151,3 +181,26 @@ def extract_json_safe_state_delta(
       dict[str, dict[str, Any]],
       make_json_safe_state(extract_state_delta(state)),
   )
+
+
+def derive_scoped_session_id(
+    app_name: str, user_id: str, session_id: str
+) -> str:
+  """Derives a deterministic session identifier scoped to app and user.
+
+  Session IDs are only unique within an (app_name, user_id) pair, so all three
+  components are length-prefixed before hashing into a fixed-length hex digest.
+
+  Args:
+    app_name: The app the session belongs to.
+    user_id: The user the session belongs to.
+    session_id: The session ID within the app and user.
+
+  Returns:
+    A deterministic SHA-256 hex digest uniquely scoped to the session tuple.
+  """
+  key = "|".join(
+      f"{len(component)}:{component}"
+      for component in (app_name, user_id, session_id)
+  )
+  return hashlib.sha256(key.encode("utf-8")).hexdigest()

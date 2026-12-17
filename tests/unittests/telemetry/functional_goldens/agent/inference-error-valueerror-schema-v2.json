@@ -5,6 +5,7 @@
       "gen_ai.operation.name": "invoke_workflow",
       "gen_ai.conversation.id": "PRESENT",
       "gen_ai.workflow.name": "some_root_agent",
+      "gcp.vertex.agent.invocation_id": "PRESENT",
       "error.type": "ValueError"
     },
     "status": "ERROR",
@@ -69,6 +70,17 @@
     "logs": []
   },
   "metric_points": {
+    "gen_ai.client.inference.duration": [
+      {
+        "attributes": {
+          "gen_ai.operation.name": "generate_content",
+          "gen_ai.provider.name": "gcp.gemini",
+          "gen_ai.request.model": "gemini-2.5-flash",
+          "error.type": "ValueError"
+        },
+        "value": "PRESENT"
+      }
+    ],
     "gen_ai.client.inference.operation.input_tokens": [
       {
         "attributes": {

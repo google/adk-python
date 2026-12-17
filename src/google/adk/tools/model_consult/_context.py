@@ -33,7 +33,7 @@ from pydantic import BaseModel
 from pydantic import ConfigDict
 from pydantic import Field
 
-from ...events._rewind_events import _apply_rewinds
+from ...events._rewind_events import get_active_events
 
 if TYPE_CHECKING:
   from ...events.event import Event
@@ -405,7 +405,7 @@ def build_advisor_contents(
   # Rewound invocations are still in the log but the executor no longer sees
   # them, and the point of the handover is that the advisor sees what the
   # executor saw. Same helper the prompt builder and the compactor use.
-  live = _apply_rewinds(list(events))
+  live = get_active_events(list(events))
   kept = [event for event in live if not event.partial]
   if config.max_events is not None:
     kept = kept[-config.max_events :]

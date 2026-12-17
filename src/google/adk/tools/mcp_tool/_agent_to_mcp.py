@@ -21,12 +21,12 @@ import base64
 import logging
 from typing import Any
 from typing import MutableMapping
-from typing import Optional
 import weakref
 
 from google.genai import types
 
 from ...agents.base_agent import BaseAgent
+from ...apps.app import App
 from ...artifacts.in_memory_artifact_service import InMemoryArtifactService
 from ...auth.credential_service.in_memory_credential_service import InMemoryCredentialService
 from ...dependencies._mcp import Context
@@ -44,11 +44,20 @@ _INLINE_RESOURCE_URI = "resource://adk-agent/inline-data"
 _MAX_REAP_ATTEMPTS = 3
 
 
-def _build_runner(agent: BaseAgent) -> Runner:
-  """Builds a Runner for the agent using in-memory services."""
+def _build_runner(agent: BaseAgent | App) -> Runner:
+  """Builds a Runner for the agent or app using in-memory services."""
+  app: App | None = None
+  root_agent: BaseAgent | None = None
+  app_name: str | None = None
+  if isinstance(agent, App):
+    app = agent
+  else:
+    root_agent = agent
+    app_name = agent.name or "adk_agent"
   return Runner(
-      app_name=agent.name or "adk_agent",
-      agent=agent,
+      app=app,
+      app_name=app_name,
+      agent=root_agent,
       artifact_service=InMemoryArtifactService(),
       session_service=InMemorySessionService(),
       memory_service=InMemoryMemoryService(),
@@ -56,7 +65,7 @@ def _build_runner(agent: BaseAgent) -> Runner:
   )
 
 
-def _part_to_content(part: types.Part) -> Optional[mcp_types.ContentBlock]:
+def _part_to_content(part: types.Part) -> mcp_types.ContentBlock | None:
   """Maps one ADK content part to an MCP content block.
 
   Args:
@@ -142,7 +151,7 @@ async def _reap_orphaned_sessions(
     runner: Runner,
     sessions: MutableMapping[object, str],
     created: set[str],
-    reap_failures: Optional[MutableMapping[str, int]] = None,
+    reap_failures: MutableMapping[str, int] | None = None,
 ) -> None:
   """Deletes ADK sessions whose MCP connection is gone.
 
@@ -214,11 +223,11 @@ async def _reap_orphaned_sessions(
 async def _run_agent(
     runner: Runner,
     request: str,
-    ctx: Optional[Context[ServerSession, Any]] = None,
-    sessions: Optional[MutableMapping[object, str]] = None,
-    created: Optional[set[str]] = None,
-    locks: Optional[MutableMapping[object, asyncio.Lock]] = None,
-    session_id: Optional[str] = None,
+    ctx: Context[ServerSession, Any] | None = None,
+    sessions: MutableMapping[object, str] | None = None,
+    created: set[str] | None = None,
+    locks: MutableMapping[object, asyncio.Lock] | None = None,
+    session_id: str | None = None,
 ) -> list[mcp_types.ContentBlock]:
   """Runs the agent for one request and returns its final response content.
 
@@ -246,8 +255,8 @@ async def _run_agent(
     The agent's final response as a list of MCP content blocks (text plus any
     images, audio, or other data the agent produced).
   """
-  resolved_session_id: Optional[str] = session_id
-  connection: Optional[object] = None
+  resolved_session_id: str | None = session_id
+  connection: object | None = None
   if resolved_session_id is None and ctx is not None and sessions is not None:
     connection = _connection_key(ctx)
     resolved_session_id = sessions.get(connection)
@@ -304,14 +313,14 @@ async def _run_agent(
 
 
 def to_mcp_server(
-    agent: BaseAgent,
+    agent: BaseAgent | App,
     *,
-    name: Optional[str] = None,
-    instructions: Optional[str] = None,
-    runner: Optional[Runner] = None,
+    name: str | None = None,
+    instructions: str | None = None,
+    runner: Runner | None = None,
     session_id_arg: bool = False,
 ) -> FastMCP:
-  """Exposes an ADK agent as an MCP server.
+  """Exposes an ADK agent or app as an MCP server.
 
   The returned server registers a single MCP tool that runs the agent: an MCP
   host (e.g. Claude Code, OpenAI Codex, an IDE, or any MCP client) sends a
@@ -344,8 +353,9 @@ def to_mcp_server(
   enable this for hosts you trust to hold it.
 
   Args:
-    agent: The ADK agent to serve.
-    name: The MCP server and tool name. Defaults to the agent's name.
+    agent: The ADK agent or App to serve. With the default runner, an App
+      retains its application-level plugins and configuration.
+    name: The MCP server and tool name. Defaults to the agent or app name.
     instructions: Optional instructions the MCP host may show to its model.
     runner: A pre-built Runner. If omitted, one is created with in-memory
       services.
@@ -363,9 +373,11 @@ def to_mcp_server(
       server.run(transport="stdio")
   """
   tool_name = name or agent.name or "adk_agent"
+  root = agent.root_agent if isinstance(agent, App) else agent
+  description = root.description if root is not None else ""
   server = FastMCP(name=tool_name, instructions=instructions)
   agent_runner = runner if runner is not None else _build_runner(agent)
-  tool_description = agent.description or f"Run the {tool_name} agent."
+  tool_description = description or f"Run the {tool_name} agent."
   if session_id_arg:
     tool_description = (
         f"{tool_description} Pass back the returned session_id on every later"
@@ -378,7 +390,7 @@ def to_mcp_server(
     async def call_agent_with_session_id(
         request: str,
         ctx: Context[ServerSession, Any],
-        session_id: Optional[str] = None,
+        session_id: str | None = None,
     ) -> mcp_types.CallToolResult:
       """Runs the agent for one turn of a conversation.
 

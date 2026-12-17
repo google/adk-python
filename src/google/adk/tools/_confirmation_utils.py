@@ -55,13 +55,9 @@ async def apply_confirmation_gate(
 
   confirmation = tool_context.tool_confirmation
   if confirmation is None:
-    tool_context.request_confirmation(
-        hint=(
-            f'Please approve or reject the tool call {tool.name}() by'
-            ' responding with a FunctionResponse with an expected'
-            ' ToolConfirmation payload.'
-        ),
-    )
+    # pylint: disable-next=protected-access
+    hint = tool._get_confirmation_hint(function_args, tool_context)
+    tool_context.request_confirmation(hint=hint)
     return {
         'error': (
             'This tool call requires confirmation, please approve or reject.'

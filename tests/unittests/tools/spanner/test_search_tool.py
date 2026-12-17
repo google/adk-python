@@ -53,6 +53,12 @@ def mock_spanner_ids():
             [0.4, 0.5, 0.6],
             id="vertex_ai_embedding_model",
         ),
+        pytest.param(
+            "vertex_ai_embedding_model_name",
+            "textembedding-gecko@003",
+            [0.4, 0.5, 0.6],
+            id="vertex_ai_embedding_model_with_version",
+        ),
     ],
 )
 @pytest.mark.asyncio
@@ -580,7 +586,7 @@ async def test_vector_store_similarity_search_bypass_validation(
     mock_embed_contents_async,
     mock_credentials,
 ):
-  """Test that vector_store_similarity_search bypasses validation for complex filter."""
+  """Test vector_store_similarity_search trusts developer-configured settings."""
   from google.adk.tools.spanner.settings import SpannerToolSettings
   from google.adk.tools.spanner.settings import SpannerVectorStoreSettings
 
@@ -597,7 +603,12 @@ async def test_vector_store_similarity_search_bypass_validation(
   mock_embed_contents_async.return_value = [[0.1, 0.2, 0.3]]
   mock_snapshot.execute_sql.return_value = iter([("result1",), ("result2",)])
 
-  # col1 = col2 is rejected by _validate_additional_filter, but should pass here
+  # similarity_search rejects this filter and this model name, but should pass
+  # here.
+  model_name = (
+      "projects/test-project/locations/us-central1/publishers/google/models"
+      "/text-embedding-005"
+  )
   vector_store_settings = SpannerVectorStoreSettings(
       project_id="test-project",
       instance_id="test-instance",
@@ -606,7 +617,7 @@ async def test_vector_store_similarity_search_bypass_validation(
       content_column="content",
       embedding_column="embedding",
       vector_length=3,
-      vertex_ai_embedding_model_name="text-embedding-005",
+      vertex_ai_embedding_model_name=model_name,
       selected_columns=["col1"],
       additional_filter="col1 = col2",
   )
@@ -621,6 +632,7 @@ async def test_vector_store_similarity_search_bypass_validation(
   )
   assert result["status"] == "SUCCESS", result
   assert result["rows"] == [("result1",), ("result2",)]
+  assert mock_embed_contents_async.call_args.args[0] == model_name
 
 
 @pytest.mark.parametrize(
@@ -735,3 +747,116 @@ async def test_similarity_search_numeric_string_options(
   sql = mock_snapshot.execute_sql.call_args.args[0]
   assert "LIMIT 10" in sql
   assert '"num_leaves_to_search": 500' in sql
+
+
+@pytest.mark.parametrize(
+    ("option_key", "option_value", "expected_error"),
+    [
+        pytest.param(
+            "spanner_googlesql_embedding_model_name",
+            "",
+            "Invalid SQL identifier",
+            id="gsql_model_empty",
+        ),
+        pytest.param(
+            "spanner_postgresql_vertex_ai_embedding_model_endpoint",
+            "",
+            "Invalid Vertex AI endpoint format",
+            id="pg_endpoint_empty",
+        ),
+        pytest.param(
+            "spanner_postgresql_vertex_ai_embedding_model_endpoint",
+            "projects/test-project/locations/us-central1/publishers/other"
+            "/models/text-embedding-005",
+            "Invalid Vertex AI endpoint format",
+            id="pg_endpoint_other_publisher",
+        ),
+        pytest.param(
+            "spanner_postgresql_vertex_ai_embedding_model_endpoint",
+            "projects/test-project/locations/us-central1/publishers/google"
+            "/models/text-embedding-005\n",
+            "Invalid Vertex AI endpoint format",
+            id="pg_endpoint_trailing_newline",
+        ),
+        pytest.param(
+            "spanner_postgresql_vertex_ai_embedding_model_endpoint",
+            "projects/pr\u00f6ject/locations/us-central1/publishers/google"
+            "/models/text-embedding-005",
+            "Invalid Vertex AI endpoint format",
+            id="pg_endpoint_non_ascii",
+        ),
+        pytest.param(
+            "spanner_postgresql_vertex_ai_embedding_model_endpoint",
+            "projects/test-project/locations/us-central1/publishers/google"
+            "/models/..",
+            "Invalid Vertex AI endpoint format",
+            id="pg_endpoint_dot_dot_model",
+        ),
+        pytest.param(
+            "vertex_ai_embedding_model_name",
+            "",
+            "Invalid vertex_ai_embedding_model_name",
+            id="vertex_model_empty",
+        ),
+        pytest.param(
+            "vertex_ai_embedding_model_name",
+            "projects/other-project/locations/us-central1/publishers/google"
+            "/models/text-embedding-005",
+            "Invalid vertex_ai_embedding_model_name",
+            id="vertex_model_resource_path",
+        ),
+        pytest.param(
+            "vertex_ai_embedding_model_name",
+            "projects/other-project/locations/us-central1/endpoints/123",
+            "Invalid vertex_ai_embedding_model_name",
+            id="vertex_model_endpoint_path",
+        ),
+        pytest.param(
+            "vertex_ai_embedding_model_name",
+            "other-publisher/text-embedding-005",
+            "Invalid vertex_ai_embedding_model_name",
+            id="vertex_model_other_publisher",
+        ),
+        pytest.param(
+            "vertex_ai_embedding_model_name",
+            "text-embedding-005?alt=json",
+            "Invalid vertex_ai_embedding_model_name",
+            id="vertex_model_query_string",
+        ),
+        pytest.param(
+            "vertex_ai_embedding_model_name",
+            "text-embedding-005\n",
+            "Invalid vertex_ai_embedding_model_name",
+            id="vertex_model_trailing_newline",
+        ),
+    ],
+)
+@pytest.mark.asyncio
+@mock.patch.object(utils, "embed_contents_async", autospec=True)
+@mock.patch.object(client, "get_spanner_client")
+async def test_similarity_search_rejects_unsafe_embedding_option(
+    mock_get_spanner_client,
+    mock_embed_contents_async,
+    mock_spanner_ids,
+    mock_credentials,
+    option_key,
+    option_value,
+    expected_error,
+):
+  """Test similarity_search rejects an unsafe embedding option before any call."""
+  result = await search_tool.similarity_search(
+      project_id=mock_spanner_ids["project_id"],
+      instance_id=mock_spanner_ids["instance_id"],
+      database_id=mock_spanner_ids["database_id"],
+      table_name=mock_spanner_ids["table_name"],
+      query="test query",
+      embedding_column_to_search="embedding_col",
+      columns=["col1"],
+      embedding_options={option_key: option_value},
+      credentials=mock_credentials,
+  )
+
+  assert result["status"] == "ERROR"
+  assert expected_error in result["error_details"]
+  mock_get_spanner_client.assert_not_called()
+  mock_embed_contents_async.assert_not_called()

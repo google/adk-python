@@ -19,8 +19,13 @@ from __future__ import annotations
 from typing import Any
 from unittest import mock
 
+from google.adk.agents.llm.task import _finish_task_tool
 from google.adk.agents.llm.task._finish_task_tool import FINISH_TASK_TOOL_NAME
 from google.adk.agents.llm.task._finish_task_tool import FinishTaskTool
+from google.adk.agents.llm.task._finish_task_tool import get_output_wrapper_key
+from google.adk.events.event import Event
+from google.adk.events.event_actions import EventActions
+from google.genai import types
 from pydantic import BaseModel
 import pytest
 
@@ -71,6 +76,22 @@ class TestFinishTaskTool:
     assert tool.output_schema is SampleOutputSchema
     assert 'Signal that this agent has completed' in tool.description
     assert 'output data' in tool.description
+
+  @pytest.mark.parametrize(
+      'output_schema',
+      [
+          {'type': 'object'},
+          types.Schema(type=types.Type.OBJECT),
+      ],
+      ids=['dict', 'genai_schema'],
+  )
+  def test_init_with_non_type_output_schema_raises_type_error(
+      self, output_schema
+  ):
+    """Non-type output schemas are rejected with a clear TypeError."""
+    agent = _make_task_agent(output_schema=output_schema)
+    with pytest.raises(TypeError, match='output_schema to be a Python type'):
+      FinishTaskTool(task_agent=agent)
 
   def test_get_declaration_without_output_schema(self):
     """Test function declaration generation without output schema."""
@@ -361,3 +382,147 @@ class TestFinishTaskToolAllSchemaTypes:
     assert 'SampleOutputSchema' in schema['$defs']
     # The nested result schema should not contain $defs
     assert '$defs' not in schema['properties']['result']
+
+
+_TEXT = types.Part(text='kept')
+_CALL = types.Part(
+    function_call=types.FunctionCall(
+        id='fc', name='finish_task', args={'result': 'x'}
+    )
+)
+_DONE = types.Part(
+    function_response=types.FunctionResponse(
+        id='fc', name='finish_task', response={'result': 'Task completed.'}
+    )
+)
+_RETRY = types.Part(
+    function_response=types.FunctionResponse(
+        id='fc', name='finish_task', response={'error': 'missing result'}
+    )
+)
+
+
+def _event(
+    branch: str | None, scope: str | None, parts: list[types.Part]
+) -> Event:
+  return Event(
+      author='a',
+      invocation_id='i',
+      branch=branch,
+      isolation_scope=scope,
+      content=types.Content(role='model', parts=parts),
+  )
+
+
+@pytest.mark.parametrize(
+    'branch, scope, parts, expected_parts',
+    [
+        (None, None, [_TEXT], [_TEXT]),
+        (None, None, [_TEXT, _CALL], [_TEXT, _CALL]),
+        (None, None, [_DONE], [_DONE]),
+        (None, None, [_RETRY], [_RETRY]),
+        ('par.c', None, [_TEXT], [_TEXT]),
+        ('par.c', None, [_TEXT, _CALL], [_TEXT, _CALL]),
+        ('par.c', None, [_DONE], [_DONE]),
+        ('par.c', None, [_RETRY], [_RETRY]),
+        ('inner@fc', 'fc', [_TEXT], [_TEXT]),
+        ('inner@fc', 'fc', [_TEXT, _CALL], [_TEXT]),
+        ('inner@fc', 'fc', [_DONE], None),
+        ('inner@fc', 'fc', [_RETRY], None),
+        ('lane@1', None, [_DONE], [_DONE]),
+        ('lane@1.inner@fc', 'fc', [_DONE], None),
+        ('worker_a@lane_a', 'wf@1/fan@1/worker_a@lane_a', [_DONE], [_DONE]),
+    ],
+    ids=[
+        'root_text',
+        'root_text_call',
+        'root_terminal_fr',
+        'root_retry_fr',
+        'parallel_text',
+        'parallel_text_call',
+        'parallel_terminal_fr',
+        'parallel_retry_fr',
+        'run_id_text',
+        'run_id_text_call',
+        'run_id_terminal_fr',
+        'run_id_retry_fr',
+        'scheduler_run_id_terminal_fr',
+        'delegation_under_scheduler_run_id_terminal_fr',
+        'named_run_id_lane_terminal_fr',
+    ],
+)
+def test_without_nested_finish_task(branch, scope, parts, expected_parts):
+  """Strips finish_task parts only on a delegated task's branch."""
+  result = _finish_task_tool.without_nested_finish_task(
+      _event(branch, scope, parts)
+  )
+
+  if expected_parts is None:
+    assert result is None
+  else:
+    assert result is not None
+    assert result.content.parts == expected_parts
+
+
+def test_without_nested_finish_task_does_not_mutate_source():
+  """The stripped copy leaves the source event's parts in place."""
+  source = _event('inner@fc', 'fc', [_TEXT, _CALL])
+
+  _finish_task_tool.without_nested_finish_task(source)
+
+  assert source.content.parts == [_TEXT, _CALL]
+
+
+@pytest.mark.parametrize(
+    'update',
+    [
+        {'error_code': 'FAILED'},
+        {'error_message': 'boom'},
+        {'actions': EventActions(state_delta={'out': 'x'})},
+        {'actions': EventActions(artifact_delta={'f.txt': 1})},
+    ],
+    ids=['error_code', 'error_message', 'state_delta', 'artifact_delta'],
+)
+def test_without_nested_finish_task_keeps_error_and_deltas(update):
+  """A stripped event that has nothing but an error or delta still forwards."""
+  source = _event('inner@fc', 'fc', [_DONE]).model_copy(update=update)
+  source.actions.skip_summarization = True
+
+  result = _finish_task_tool.without_nested_finish_task(source)
+
+  assert result is not None
+  assert result.content is None
+  assert result.actions.skip_summarization is None
+  for field, value in update.items():
+    if field == 'actions':
+      assert result.actions.state_delta == value.state_delta
+      assert result.actions.artifact_delta == value.artifact_delta
+    else:
+      assert getattr(result, field) == value
+  assert source.content.parts == [_DONE]
+  assert source.actions.skip_summarization is True
+
+
+class TestGetOutputWrapperKey:
+  """Tests for get_output_wrapper_key with dict and genai Schema inputs."""
+
+  @pytest.mark.parametrize(
+      'output_schema, expected_wrapper_key',
+      [
+          ({'type': 'object'}, None),
+          ({'type': 'OBJECT'}, None),
+          ({'type': 'string'}, 'result'),
+          (types.Schema(type=types.Type.OBJECT), None),
+          (types.Schema(type=types.Type.STRING), 'result'),
+      ],
+      ids=[
+          'dict_object',
+          'dict_OBJECT',
+          'dict_string',
+          'genai_schema_object',
+          'genai_schema_string',
+      ],
+  )
+  def test_non_type_schemas(self, output_schema, expected_wrapper_key):
+    """Dict and genai Schema inputs wrap only non-object schemas."""
+    assert get_output_wrapper_key(output_schema) == expected_wrapper_key

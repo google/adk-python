@@ -21,7 +21,6 @@ from collections.abc import Mapping
 from collections.abc import Sequence
 from contextlib import asynccontextmanager
 import hashlib
-import itertools
 from pathlib import Path
 import sqlite3
 from typing import Any
@@ -37,7 +36,7 @@ from google.genai import types
 from typing_extensions import override
 
 from . import _utils
-from ..events._rewind_events import _apply_rewinds
+from ..events._rewind_events import get_active_events
 from .base_memory_service import BaseMemoryService
 from .base_memory_service import SearchMemoryResponse
 from .memory_entry import MemoryEntry
@@ -301,7 +300,7 @@ class SqliteMemoryService(BaseMemoryService):
   @override
   async def add_session_to_memory(self, session: Session) -> None:
     """Stores live events and deletes those a rewind took back."""
-    live_events = _apply_rewinds(session.events)
+    live_events = get_active_events(session.events)
     live_ids = {event.id for event in live_events}
     await self._write_events_to_memory(
         app_name=session.app_name,
@@ -548,12 +547,6 @@ def _extract_event_text(event: Event) -> str:
   return " ".join(parts)
 
 
-def _is_latin(c: str) -> bool:
-  if c.isascii():
-    return c.isalnum() or c == "_"
-  return unicodedata.name(c, "").startswith("LATIN")
-
-
 # Chinese, Japanese and Thai put no spaces between words, and Korean attaches
 # particles to nouns. Matched as substrings of the character name so that
 # halfwidth forms such as "HALFWIDTH KATAKANA LETTER A" are included.
@@ -580,22 +573,8 @@ def _split_script_runs(text: str) -> str:
     return text
   chunks = []
   for word in text.split():
-    if word.isascii():
-      chunks.append(word)
-    else:
-      for _, group in itertools.groupby(word, _is_latin):
-        chunks.append("".join(group))
+    chunks.extend(_utils.split_script_runs(word))
   return " ".join(chunks)
-
-
-def _is_mark(c: str) -> bool:
-  return unicodedata.category(c).startswith("M")
-
-
-# Combining marks count as word characters: \w alone would split a word at
-# them, such as the Thai vowel and tone marks in ข้าว.
-def _is_token_char(c: str) -> bool:
-  return c.isalnum() or c in "_%" or _is_mark(c)
 
 
 def _extract_tokens(query: str) -> list[str]:
@@ -603,13 +582,9 @@ def _extract_tokens(query: str) -> list[str]:
   normalized = _split_script_runs(normalized)
   seen = set()
   tokens = []
-  for is_token, group in itertools.groupby(normalized, _is_token_char):
-    if not is_token:
-      continue
-    # Marks with no letter before them are dropped: the emoji variation
-    # selector U+FE0F is a mark, and as a token it would match any emoji.
-    lowered = "".join(itertools.dropwhile(_is_mark, group)).lower()
-    if lowered and lowered not in seen:
+  for word in _utils.extract_word_tokens(normalized, extra_chars="%"):
+    lowered = word.lower()
+    if lowered not in seen:
       seen.add(lowered)
       tokens.append(lowered)
   return tokens
