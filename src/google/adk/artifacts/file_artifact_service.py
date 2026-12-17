@@ -146,13 +146,25 @@ _WINDOWS_INVALID_NAME_CHARS = frozenset('<>:"|?*') | frozenset(
 )
 
 
-def _check_storable_on_windows(value: str, field_name: str) -> None:
-  """Rejects a value Windows cannot use in a path, on Windows only.
+# Device names Win32 reserves. A path component that is exactly one of these
+# (in any casing) opens the device instead of a file or directory.
+_WINDOWS_RESERVED_DEVICE_NAMES = frozenset(
+    ["con", "prn", "aux", "nul"]
+    + [f"com{i}" for i in range(1, 10)]
+    + [f"lpt{i}" for i in range(1, 10)]
+)
 
-  Such a value fails deep inside `mkdir` with a bare `OSError` (for example
-  `WinError 123`), which callers such as the API server report as an internal
-  error. Raising `InputValidationError` up front names the problem instead.
-  Other platforms accept these characters, so nothing changes there.
+
+def _check_storable_on_windows(value: str, field_name: str) -> None:
+  """Rejects a value Windows cannot store as-is, on Windows only.
+
+  On Windows such a value either fails deep inside `mkdir` with a bare
+  `OSError` (for example `WinError 123`), which callers such as the API server
+  report as an internal error, or is silently stored under another name:
+  Win32 drops trailing dots and spaces from each path component, so `notes.`
+  and `notes` (or user ids `alice.` and `alice`) share one directory. Raising
+  `InputValidationError` up front names the problem instead. Other platforms
+  store these values as given, so nothing changes there.
 
   Args:
     value: An app name, user id, session id or artifact filename.
@@ -160,7 +172,8 @@ def _check_storable_on_windows(value: str, field_name: str) -> None:
 
   Raises:
     InputValidationError: If running on Windows and `value` contains a
-      character Windows does not allow in file names.
+      character Windows does not allow in file names, or a path component
+      that ends in a dot or space or is a reserved device name.
   """
   if not _IS_WINDOWS:
     return
@@ -171,6 +184,20 @@ def _check_storable_on_windows(value: str, field_name: str) -> None:
         f" Windows: it contains {''.join(invalid)!r}, which Windows does not"
         " allow in file names."
     )
+  for component in value.replace("\\", "/").split("/"):
+    if component in ("", "."):
+      continue
+    if component.endswith((".", " ")):
+      raise InputValidationError(
+          f"{field_name} {value!r} cannot be stored by FileArtifactService on"
+          f" Windows: the part {component!r} ends in a dot or space, which"
+          " Windows drops, so it would be stored under another name."
+      )
+    if component.casefold() in _WINDOWS_RESERVED_DEVICE_NAMES:
+      raise InputValidationError(
+          f"{field_name} {value!r} cannot be stored by FileArtifactService on"
+          f" Windows: {component!r} is a reserved device name."
+      )
 
 
 def _is_reserved_artifact_name(name: str) -> bool:
