@@ -936,6 +936,16 @@ class LlmAgent(BaseAgent):
     resolved_tools = []
     for tool_config in tool_configs:
       if '.' not in tool_config.name:
+        from . import config_agent_utils
+
+        if (
+            config_agent_utils._ENFORCE_DENYLIST
+            and tool_config.name.startswith('_')
+        ):
+          raise ValueError(
+              f'Blocked module reference: {tool_config.name!r}. Agent'
+              ' configurations cannot reference private ADK symbols.'
+          )
         # ADK built-in tools
         module = importlib.import_module('google.adk.tools')
         obj = getattr(module, tool_config.name)

@@ -90,6 +90,11 @@ def _set_enforce_yaml_key_denylist(value: bool) -> None:
   _ENFORCE_YAML_KEY_DENYLIST = value
 
 
+def _enforce_yaml_key_denylist(data: Any, filename: str) -> None:
+  if _ENFORCE_YAML_KEY_DENYLIST:
+    _check_config_for_blocked_keys(data, filename)
+
+
 def _check_config_for_blocked_keys(node: Any, filename: str) -> None:
   """Recursively check if the configuration contains any blocked keys."""
   if isinstance(node, dict):
@@ -126,8 +131,7 @@ def _load_config_from_path(config_path: str) -> AgentConfig:
   with open(config_path, "r", encoding="utf-8") as f:
     config_data = yaml.safe_load(f)
 
-  if _ENFORCE_YAML_KEY_DENYLIST:
-    _check_config_for_blocked_keys(config_data, config_path)
+  _enforce_yaml_key_denylist(config_data, config_path)
 
   return AgentConfig.model_validate(config_data)
 
@@ -231,7 +235,20 @@ _BLOCKED_MODULES = frozenset({
     # requiring no other preconditions.
     "ruamel",
     "yaml",
+    # Core ADK dependencies with process, import, or file-mutation entry points.
+    "anyio",
+    "click",
+    "dotenv",
+    "graphviz",
+    "uvicorn",
+    "watchdog",
 })
+
+_BLOCKED_MODULE_PREFIXES = (
+    "google.adk.cli",
+    "pydantic._internal",
+    "pydantic.v1",
+)
 
 
 def _validate_module_reference(fully_qualified_name: str) -> None:
@@ -242,13 +259,14 @@ def _validate_module_reference(fully_qualified_name: str) -> None:
       ``"my_package.my_module.my_func"``).
 
   Raises:
-    ValueError: If the top-level module is part of the Python standard library
-      or is in ``_BLOCKED_MODULES``.
+    ValueError: If the reference targets the Python standard library, a module
+      in ``_BLOCKED_MODULES``, ``_BLOCKED_MODULE_PREFIXES``, or a private
+      symbol under ``google.adk``.
   """
   if not _ENFORCE_DENYLIST:
     return
-  # Extract the top-level package from the fully-qualified name.
-  top_module = fully_qualified_name.split(".")[0]
+  parts = fully_qualified_name.split(".")
+  top_module = parts[0]
   if top_module in _BLOCKED_MODULES or top_module in _STDLIB_MODULES:
     raise ValueError(
         f"Blocked module reference: {fully_qualified_name!r}. Agent "
@@ -256,6 +274,22 @@ def _validate_module_reference(fully_qualified_name: str) -> None:
         "standard library is blocked in full because too much of it can "
         "execute arbitrary code. Reference your own agent package, "
         "'google.adk', or a third-party package instead."
+    )
+  if any(
+      fully_qualified_name == prefix
+      or fully_qualified_name.startswith(f"{prefix}.")
+      for prefix in _BLOCKED_MODULE_PREFIXES
+  ):
+    raise ValueError(
+        f"Blocked module reference: {fully_qualified_name!r}. Agent"
+        " configurations cannot import CLI or library-internal modules."
+    )
+  if parts[:2] == ["google", "adk"] and any(
+      segment.startswith("_") for segment in parts[2:]
+  ):
+    raise ValueError(
+        f"Blocked module reference: {fully_qualified_name!r}. Agent"
+        " configurations cannot reference private ADK modules or symbols."
     )
 
 

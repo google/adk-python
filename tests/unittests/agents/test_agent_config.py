@@ -744,3 +744,73 @@ def test_load_config_from_path_blocks_args_when_enforced(tmp_path):
     assert "Blocked key 'args' found" in str(exc_info.value)
   finally:
     config_agent_utils._set_enforce_yaml_key_denylist(False)
+
+
+def test_base_agent_from_config_blocks_args_key_when_enforced(tmp_path: Path):
+  """BaseAgent.from_config also enforces the YAML key denylist when enabled."""
+  from google.adk.agents.llm_agent_config import LlmAgentConfig
+  from google.adk.tools.tool_configs import ToolConfig
+
+  config_agent_utils._set_enforce_yaml_key_denylist(True)
+  try:
+    cfg = LlmAgentConfig(
+        name="my_agent",
+        tools=[ToolConfig(name="my_pkg.tool", args={"x": 1})],
+    )
+    with pytest.raises(ValueError, match="Blocked key 'args' found"):
+      LlmAgent.from_config(cfg, str(tmp_path / "agent.yaml"))
+  finally:
+    config_agent_utils._set_enforce_yaml_key_denylist(False)
+
+
+def test_llm_agent_resolve_tools_blocks_private_builtin_tool():
+  """LlmAgent._resolve_tools rejects underscore-prefixed ADK tool names."""
+  from google.adk.tools.tool_configs import ToolConfig
+
+  with pytest.raises(ValueError, match="Blocked module reference"):
+    LlmAgent._resolve_tools(
+        [ToolConfig(name="_private_builtin")], "/fake/path.yaml"
+    )
+
+
+@pytest.mark.parametrize(
+    "blocked_prefix",
+    [
+        "google.adk.cli",
+        "pydantic._internal",
+        "pydantic.v1",
+    ],
+)
+def test_validate_module_reference_blocks_exact_internal_prefixes(
+    blocked_prefix: str,
+):
+  """Exact CLI and Pydantic-internal package names are blocked."""
+  with pytest.raises(ValueError, match="Blocked module reference"):
+    config_agent_utils._validate_module_reference(blocked_prefix)
+
+
+@pytest.mark.parametrize(
+    "blocked_ref",
+    [
+        "anyio.run_process",
+        "click.edit",
+        "click.launch",
+        "dotenv.load_dotenv",
+        "dotenv.set_key",
+        "graphviz.backend.execute.run_check",
+        "uvicorn.importer.import_from_string",
+        "watchdog.utils.load_class",
+        "pydantic._internal._validators.import_string",
+        "pydantic.v1.utils.import_string",
+        "google.adk.agents.config_agent_utils._set_enforce_denylist",
+        "google.adk.agents.config_agent_utils._set_enforce_yaml_key_denylist",
+        "google.adk.tools.mcp_tool.mcp_toolset._set_allow_config_stdio_servers",
+        "google.adk.cli.built_in_agents.tools.write_files.write_files",
+    ],
+)
+def test_resolve_code_ref_blocks_core_gadgets_and_private_adk(
+    blocked_ref: str,
+):
+  """Core dependency gadgets, CLI internals, and private ADK symbols are rejected."""
+  with pytest.raises(ValueError, match="Blocked module reference"):
+    config_agent_utils.resolve_code_reference(CodeConfig(name=blocked_ref))
