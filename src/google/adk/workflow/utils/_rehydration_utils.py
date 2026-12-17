@@ -52,7 +52,7 @@ _RESULT_KEY = 'result'
 
 
 @dataclass
-class _ChildScanState:
+class ChildScanState:
   """State accumulated for a child node during event scanning.
 
   Every field starts empty and is filled in as the scan walks the event list,
@@ -95,6 +95,10 @@ class _ChildScanState:
 
   finished_after_resume: bool = False
   """Whether the child emitted a direct completion event since its last answer (or start)."""
+
+
+# Temporary backward-compatibility alias; remove once callers migrate.
+_ChildScanState = ChildScanState
 
 
 def _wrap_response(value: Any) -> dict[str, Any]:
@@ -366,9 +370,9 @@ def _reconstruct_node_states(
     base_path: str,
     invocation_id: str,
     group_by_direct_child: bool = False,
-) -> dict[str, _ChildScanState]:
+) -> dict[str, ChildScanState]:
   """Scans session events to reconstruct node states for resume."""
-  scan_states: dict[str, _ChildScanState] = {}
+  scan_states: dict[str, ChildScanState] = {}
   interrupt_owner: dict[str, str] = {}
   schemas_by_id: dict[str, Any] = {}
 
@@ -430,7 +434,7 @@ def _reconstruct_node_states(
           owner = interrupt_owner.get(fr.id)
           if owner:
             if owner not in scan_states:
-              scan_states[owner] = _ChildScanState()
+              scan_states[owner] = ChildScanState()
             scan_states[owner].resolved_ids.add(fr.id)
             # The node paused mid-run to ask this, so what it emitted earlier
             # in the scan is not its result. Its route stays: a node that does
@@ -502,7 +506,7 @@ def _reconstruct_node_states(
     # 3. Initialize state for the owner if needed
     owner_path_builder = NodePathBuilder.from_string(owner_key)
     if owner_key not in scan_states:
-      scan_states[owner_key] = _ChildScanState(run_id=owner_path_builder.run_id)
+      scan_states[owner_key] = ChildScanState(run_id=owner_path_builder.run_id)
 
     # 4. Determine if event is direct child or delegated output
     is_direct = False

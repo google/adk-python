@@ -387,7 +387,6 @@ src/google/adk/utils/instructions_utils.py: google.adk.flows.llm_flows.prompt._i
 src/google/adk/workflow/_base_node.py: google.adk.utils._sync_runner._use_sync_callable_context
 src/google/adk/workflow/_dynamic_node_scheduler.py: google.adk.agents.context._derive_node_path
 src/google/adk/workflow/_dynamic_node_scheduler.py: google.adk.events._branch_path._BranchPath
-src/google/adk/workflow/_dynamic_node_scheduler.py: google.adk.workflow.utils._rehydration_utils._ChildScanState
 src/google/adk/workflow/_dynamic_node_scheduler.py: google.adk.workflow.utils._rehydration_utils._reconstruct_node_states
 src/google/adk/workflow/_function_node.py: google.adk.tools._function_tool_declarations._build_parameters_json_schema
 src/google/adk/workflow/_function_node.py: google.adk.utils._schema_utils._unwrap_content_payload
@@ -401,16 +400,13 @@ src/google/adk/workflow/_node_runner_utils.py: google.adk.utils._runner_utils._r
 src/google/adk/workflow/_parallel_worker.py: google.adk.utils._schema_utils._unwrap_content_payload
 src/google/adk/workflow/_parallel_worker.py: google.adk.workflow.utils._retry_utils._with_retry_config
 src/google/adk/workflow/_workflow.py: google.adk.events._branch_path._BranchPath
-src/google/adk/workflow/_workflow.py: google.adk.workflow.utils._rehydration_utils._ChildScanState
 src/google/adk/workflow/_workflow.py: google.adk.workflow.utils._retry_utils._has_own_retry_config
 src/google/adk/workflow/_workflow.py: google.adk.workflow.utils._retry_utils._with_retry_config
 src/google/adk/workflow/utils/_rehydration_utils.py: google.adk.events._branch_path._BranchPath
 src/google/adk/workflow/utils/_rehydration_utils.py: google.adk.utils._schema_utils._strip_json_code_fence
 src/google/adk/workflow/utils/_rehydration_utils.py: google.adk.workflow._function_node._GENERATOR_ORIGINS
-src/google/adk/workflow/utils/_replay_interceptor.py: google.adk.workflow.utils._rehydration_utils._ChildScanState
 src/google/adk/workflow/utils/_replay_interceptor.py: google.adk.workflow.utils._rehydration_utils._process_rehydrated_output
 src/google/adk/workflow/utils/_replay_manager.py: google.adk.events._branch_path._BranchPath
-src/google/adk/workflow/utils/_replay_manager.py: google.adk.workflow.utils._rehydration_utils._ChildScanState
 src/google/adk/workflow/utils/_replay_manager.py: google.adk.workflow.utils._rehydration_utils._event_has_result
 src/google/adk/workflow/utils/_replay_manager.py: google.adk.workflow.utils._rehydration_utils._reconstruct_node_states
 src/google/adk/workflow/utils/_retry_utils.py: google.adk.workflow._parallel_worker._ParallelWorker
