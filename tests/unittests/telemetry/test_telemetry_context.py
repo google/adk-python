@@ -296,6 +296,22 @@ def test_capture_mode_env_legacy_coercion_is_silent(
   )
 
 
+@pytest.mark.parametrize('legacy', ['false', 'False', '0'])
+def test_capture_mode_env_legacy_falsy_is_silent(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    legacy: str,
+):
+  """Legacy falsy coercion means NO_CONTENT without warning."""
+  monkeypatch.setenv(_ENV_CAPTURE, legacy)
+  with caplog.at_level('WARNING', logger='google_adk'):
+    assert TelemetryConfig().content_capturing_mode_value == ''
+  assert not caplog.records, (
+      'legacy falsy values must be silent; got log records:'
+      f' {[(r.levelname, r.message) for r in caplog.records]}'
+  )
+
+
 @pytest.mark.parametrize(
     'env_name,rejected,fallback,accepted',
     [

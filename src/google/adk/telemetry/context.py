@@ -159,6 +159,9 @@ def _read_content_capturing_mode() -> ContentCapturingMode:
   # Back-compat: the old env path was boolean; a truthy value means EVENT_ONLY.
   if stripped.lower() in _TRUTHY_ENV_VALUES:
     return ContentCapturingMode.EVENT_ONLY
+  # The legacy falsy values (0/false) mean NO_CONTENT, not typos.
+  if stripped.lower() in _FALSY_ENV_VALUES:
+    return ContentCapturingMode.NO_CONTENT
   try:
     return ContentCapturingMode(stripped.upper())
   except ValueError:
@@ -167,7 +170,8 @@ def _read_content_capturing_mode() -> ContentCapturingMode:
           OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT,
           stripped,
           'NO_CONTENT',
-          'NO_CONTENT, EVENT_ONLY, SPAN_ONLY, SPAN_AND_EVENT; legacy 1/true',
+          'NO_CONTENT, EVENT_ONLY, SPAN_ONLY, SPAN_AND_EVENT; '
+          'legacy 1/true/0/false',
       )
     return ContentCapturingMode.NO_CONTENT
 
