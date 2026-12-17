@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 from bisect import bisect_left
+from collections.abc import Collection
 import logging
 
 from google.genai import types
@@ -206,6 +207,8 @@ def rearrange_events_for_async_function_responses_in_history(
 
 def drop_orphaned_function_responses(
     events: list[Event],
+    *,
+    known_call_ids: Collection[str] = (),
 ) -> list[Event]:
   """Drops function_response parts that have no matching function_call.
 
@@ -221,6 +224,9 @@ def drop_orphaned_function_responses(
 
   Args:
     events: The events being assembled into request contents.
+    known_call_ids: Ids of function calls made elsewhere in the session, such
+      as in another branch. Responses to them are still dropped, but are not
+      logged, since they are expected rather than orphaned.
 
   Returns:
     The events with orphaned function_response parts removed.
@@ -245,7 +251,8 @@ def drop_orphaned_function_responses(
               )
           )
           if not is_matched:
-            orphaned_ids.append(response.id or '<missing-id>')
+            if response.id not in known_call_ids:
+              orphaned_ids.append(response.id or '<missing-id>')
             continue
         kept_parts.append(part)
 

@@ -18,6 +18,8 @@ Branch format: agent_1.agent_2.agent_3 (parent.child.grandchild)
 Child agents can see parent agents' events, but not sibling agents' events.
 """
 
+import logging
+
 from google.adk.agents.llm_agent import Agent
 from google.adk.events.event import Event
 from google.adk.flows.llm_flows.context import _contents
@@ -507,3 +509,102 @@ async def test_root_agent_still_sees_legacy_child_agent_events():
     pass
 
   assert "Child response" in str(llm_request.contents)
+
+
+def _branch_call_event(call_id: str, agent_name: str, branch: str) -> Event:
+  return Event(
+      invocation_id="inv1",
+      author=agent_name,
+      branch=branch,
+      content=types.Content(
+          role="model",
+          parts=[
+              types.Part(
+                  function_call=types.FunctionCall(
+                      id=call_id, name="approve", args={}
+                  )
+              )
+          ],
+      ),
+  )
+
+
+def _user_responses_event(*call_ids: str) -> Event:
+  return Event(
+      invocation_id="inv1",
+      author="user",
+      content=types.Content(
+          role="user",
+          parts=[
+              types.Part(
+                  function_response=types.FunctionResponse(
+                      id=call_id, name="approve", response={"result": "ok"}
+                  )
+              )
+              for call_id in call_ids
+          ],
+      ),
+  )
+
+
+async def _build_branch_a_request(events: list[Event]) -> LlmRequest:
+  agent = Agent(model="gemini-2.5-flash", name="a")
+  llm_request = LlmRequest(model="gemini-2.5-flash")
+  invocation_context = await testing_utils.create_invocation_context(
+      agent=agent
+  )
+  invocation_context.branch = "root.a"
+  invocation_context.session.events = events
+  async for _ in request_processor.run_async(invocation_context, llm_request):
+    pass
+  return llm_request
+
+
+def _response_ids(llm_request: LlmRequest) -> list[str]:
+  return [
+      part.function_response.id
+      for content in llm_request.contents
+      for part in content.parts or []
+      if part.function_response
+  ]
+
+
+@pytest.mark.asyncio
+async def test_sibling_branch_response_is_dropped_without_warning(caplog):
+  """A response to a sibling branch's call is dropped silently."""
+  events = [
+      _branch_call_event("call_a", "a", "root.a"),
+      _branch_call_event("call_b", "b", "root.b"),
+      # One message answering both branches carries no branch.
+      _user_responses_event("call_a", "call_b"),
+  ]
+
+  with caplog.at_level(logging.WARNING, logger="google_adk"):
+    llm_request = await _build_branch_a_request(events)
+
+  assert _response_ids(llm_request) == ["call_a"]
+  assert not [
+      r
+      for r in caplog.records
+      if "Dropping function responses" in r.getMessage()
+  ]
+
+
+@pytest.mark.asyncio
+async def test_orphaned_response_still_warns_next_to_sibling_response(caplog):
+  """A response with no call anywhere in the session is still reported."""
+  events = [
+      _branch_call_event("call_a", "a", "root.a"),
+      _branch_call_event("call_b", "b", "root.b"),
+      _user_responses_event("call_a", "call_b", "ghost"),
+  ]
+
+  with caplog.at_level(logging.WARNING, logger="google_adk"):
+    llm_request = await _build_branch_a_request(events)
+
+  assert _response_ids(llm_request) == ["call_a"]
+  assert [
+      r.getMessage()
+      for r in caplog.records
+      if "Dropping function responses" in r.getMessage()
+  ] == ["Dropping function responses with no matching function call: ['ghost']"]
