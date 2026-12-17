@@ -172,7 +172,7 @@ def _gemini_major_version(model_string: Optional[str]) -> Optional[int]:
   model_name = extract_model_name(model_string)
   version_string = model_name[len('gemini-') :].split('-', 1)[0]
   try:
-    return Version(version_string).major
+    return int(Version(version_string).major)
   except InvalidVersion:
     return None
 

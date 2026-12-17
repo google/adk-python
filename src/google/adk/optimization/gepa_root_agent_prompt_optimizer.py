@@ -277,9 +277,8 @@ class GEPARootAgentPromptOptimizer(
         response_text = ""
         async with Aclosing(llm.generate_content_async(llm_request)) as agen:
           async for llm_response in agen:
-            llm_response: LlmResponse
-            generated_content: genai_types.Content = llm_response.content
-            if not generated_content.parts:
+            generated_content = llm_response.content
+            if not generated_content or not generated_content.parts:
               continue
             response_text = "".join(
                 part.text
