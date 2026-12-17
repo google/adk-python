@@ -54,6 +54,15 @@ def test_deep_merge_dicts_overwrite() -> None:
   assert merged == {'a': 99, 'nested': {'x': 20}}
 
 
+def test_deep_merge_dicts_does_not_mutate_nested_dict_of_d1() -> None:
+  nested = {'x': 1}
+  merged = _batch_tool_executor.deep_merge_dicts(
+      {'nested': nested}, {'nested': {'y': 2}}
+  )
+  assert merged == {'nested': {'x': 1, 'y': 2}}
+  assert nested == {'x': 1}
+
+
 def test_merge_parallel_function_response_events_empty() -> None:
   with pytest.raises(ValueError, match='No function response events provided.'):
     _batch_tool_executor.merge_parallel_function_response_events([])
@@ -104,6 +113,38 @@ def test_merge_parallel_function_response_events_multiple() -> None:
   assert merged.content.parts[0].text == 'part1'
   assert merged.content.parts[1].text == 'part2'
   assert merged.actions.state_delta == {'key1': 'val1', 'key2': 'val2'}
+
+
+def _state_delta_event(state_delta: dict[str, object]) -> Event:
+  return Event(
+      invocation_id='inv-1',
+      author='agent',
+      actions=EventActions(state_delta=state_delta),
+  )
+
+
+def test_merge_parallel_events_model_then_dict_no_mixing() -> None:
+  merged = _batch_tool_executor.merge_parallel_function_response_events([
+      _state_delta_event(
+          {'key': types.GroundingMetadata(web_search_queries=['first'])}
+      ),
+      _state_delta_event({'key': {'retrievalQueries': ['second']}}),
+  ])
+  assert merged.actions.state_delta == {'key': {'retrievalQueries': ['second']}}
+
+
+def test_merge_parallel_events_keeps_model_in_dict_typed() -> None:
+  metadata = types.GroundingMetadata(web_search_queries=['query'])
+  merged = _batch_tool_executor.merge_parallel_function_response_events([
+      _state_delta_event({'key': {'metadata': metadata}}),
+      _state_delta_event({'key': {'other': 1}}),
+  ])
+  assert merged.actions.state_delta == {
+      'key': {'metadata': metadata, 'other': 1}
+  }
+  assert isinstance(
+      merged.actions.state_delta['key']['metadata'], types.GroundingMetadata
+  )
 
 
 @pytest.mark.asyncio

@@ -53,7 +53,8 @@ def deep_merge_dicts(d1: dict[str, Any], d2: dict[str, Any]) -> dict[str, Any]:
   """Recursively merges d2 into d1."""
   for key, value in d2.items():
     if key in d1 and isinstance(d1[key], dict) and isinstance(value, dict):
-      d1[key] = deep_merge_dicts(d1[key], value)
+      # Copy so a nested dict shared with session state is not mutated.
+      d1[key] = deep_merge_dicts(dict(d1[key]), value)
     else:
       d1[key] = value
   return d1
@@ -79,13 +80,18 @@ def merge_parallel_function_response_events(
 
   # Merge actions from all events
   merged_actions_data: dict[str, Any] = {}
+  merged_state_delta: dict[str, Any] = {}
   aggregated_ui_widgets = []
   for event in function_response_events:
     if event.actions:
       # Use `by_alias=True` because it converts the model to a dictionary
       # while respecting field aliases, ensuring that the enum fields are
       # correctly handled without creating a duplicate.
-      actions_dict = event.actions.model_dump(exclude_none=True, by_alias=True)
+      # state_delta is merged as written: model_dump would turn values such as
+      # GroundingMetadata into camelCase dicts that then deep-merge.
+      actions_dict = event.actions.model_dump(
+          exclude_none=True, by_alias=True, exclude={'state_delta'}
+      )
       ui_widgets = actions_dict.pop(
           'renderUiWidgets', None
       ) or actions_dict.pop('render_ui_widgets', None)
@@ -96,9 +102,13 @@ def merge_parallel_function_response_events(
           merged_actions_data,
           actions_dict,
       )
+      merged_state_delta = deep_merge_dicts(
+          merged_state_delta, event.actions.state_delta
+      )
 
   if aggregated_ui_widgets:
     merged_actions_data['renderUiWidgets'] = aggregated_ui_widgets
+  merged_actions_data['stateDelta'] = merged_state_delta
 
   merged_actions = EventActions.model_validate(merged_actions_data)
 
