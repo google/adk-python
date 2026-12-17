@@ -143,7 +143,7 @@ def test_to_cloud_run_happy_path(
   dockerfile_content = dockerfile_path.read_text()
 
   expected_command = "web" if with_ui else "api_server"
-  assert f"CMD adk {expected_command} --port=8080" in dockerfile_content
+  assert f'CMD ["adk", "{expected_command}", "--port=8080"' in dockerfile_content
   assert "FROM python:3.11-slim" in dockerfile_content
   assert (
       'RUN adduser --disabled-password --gecos "" myuser' in dockerfile_content
@@ -151,14 +151,14 @@ def test_to_cloud_run_happy_path(
   assert "USER myuser" in dockerfile_content
   assert "ENV GOOGLE_CLOUD_PROJECT=proj" in dockerfile_content
   assert "ENV GOOGLE_CLOUD_LOCATION=asia-northeast1" in dockerfile_content
-  assert "RUN pip install google-adk==1.3.0" in dockerfile_content
+  assert 'RUN ["pip", "install", "google-adk==1.3.0"]' in dockerfile_content
   assert "--trace_to_cloud" in dockerfile_content
   assert "--otel_to_cloud" in dockerfile_content
 
   # Check agent dependencies installation based on include_requirements
   if include_requirements:
     assert (
-        'RUN pip install -r "/app/agents/agent/requirements.txt"'
+        'RUN ["pip", "install", "-r", "/app/agents/agent/requirements.txt"]'
         in dockerfile_content
     )
   else:

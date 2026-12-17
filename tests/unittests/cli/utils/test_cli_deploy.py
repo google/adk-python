@@ -504,8 +504,8 @@ def test_to_gke_happy_path(
   dockerfile_path = tmp_path / "Dockerfile"
   assert dockerfile_path.is_file()
   dockerfile_content = dockerfile_path.read_text()
-  assert "CMD adk web --port=9090" in dockerfile_content
-  assert "RUN pip install google-adk==1.2.0" in dockerfile_content
+  assert 'CMD ["adk", "web", "--port=9090"' in dockerfile_content
+  assert 'RUN ["pip", "install", "google-adk==1.2.0"]' in dockerfile_content
 
   assert len(run_recorder.calls) == 3, "Expected 3 subprocess calls"
 
@@ -965,3 +965,38 @@ def test_to_agent_engine_triggers_onboarding(
   assert kwargs.get("project") == "fake_project"
   assert kwargs.get("location") == "fake_region"
   assert "api_key" not in kwargs or kwargs.get("api_key") is None
+
+
+@pytest.mark.parametrize("bad_val", ["proj\nRUN id", "proj\rRUN id"])
+def test_validate_dockerfile_env_value_rejects_multiline(bad_val: str):
+  """Multi-line env values are rejected before Dockerfile generation."""
+  with pytest.raises(click.ClickException, match="GOOGLE_CLOUD_PROJECT"):
+    cli_deploy._validate_dockerfile_env_value("GOOGLE_CLOUD_PROJECT", bad_val)
+
+
+def test_render_dockerfile_uses_exec_form_and_quotes_metacharacters(
+    tmp_path: Path,
+):
+  """Shell metacharacters stay inside JSON exec-form CMD array."""
+  req_file = tmp_path / "requirements.txt"
+  req_file.write_text("requests\n")
+  deps = cli_deploy._render_install_agent_deps("my_app", str(req_file), "")
+  df = cli_deploy._render_dockerfile(
+      gcp_project_id="my-proj",
+      gcp_region="us-central1",
+      app_name="my_app",
+      port=8080,
+      command="api_server",
+      install_agent_deps=deps,
+      service_options=["--session_service_uri=sqlite:///$(id)"],
+      trace_to_cloud_option="",
+      otel_to_cloud_option="",
+      allow_origins_option="",
+      adk_version="1.39.1",
+      host_option="--host=0.0.0.0",
+      a2a_option="",
+      trigger_sources_option="",
+  )
+  assert 'RUN ["pip", "install", "google-adk==1.39.1"]' in df
+  assert 'RUN ["pip", "install", "-r", "/app/agents/my_app/requirements.txt"]' in df
+  assert 'CMD ["adk", "api_server", "--port=8080", "--host=0.0.0.0", "--session_service_uri=sqlite:///$(id)", "/app/agents"]' in df
