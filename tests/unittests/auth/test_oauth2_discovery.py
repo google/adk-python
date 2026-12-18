@@ -180,6 +180,41 @@ class TestOAuth2Discovery:
 
   @patch("httpx.AsyncClient.get")
   @pytest.mark.asyncio
+  async def test_discover_auth_server_metadata_with_trailing_slash_path(
+      self,
+      mock_get,
+      auth_server_metadata,
+      mock_failed_response,
+  ):
+    """Test path-based issuer URL with trailing slash strips it per RFC 8414."""
+    auth_server_metadata.issuer = "https://auth.example.com/oauth"
+    mock_get.side_effect = [
+        mock_failed_response,
+        mock_failed_response,
+        self.mock_success_response(auth_server_metadata),
+    ]
+    discovery_manager = OAuth2DiscoveryManager()
+    result = await discovery_manager.discover_auth_server_metadata(
+        "https://auth.example.com/oauth/"
+    )
+    assert result == auth_server_metadata
+    mock_get.assert_has_calls([
+        call(
+            "https://auth.example.com/.well-known/oauth-authorization-server/oauth",
+            timeout=5,
+        ),
+        call(
+            "https://auth.example.com/.well-known/openid-configuration/oauth",
+            timeout=5,
+        ),
+        call(
+            "https://auth.example.com/oauth/.well-known/openid-configuration",
+            timeout=5,
+        ),
+    ])
+
+  @patch("httpx.AsyncClient.get")
+  @pytest.mark.asyncio
   async def test_discover_auth_server_metadata_discard_mismatched_issuer(
       self,
       mock_get,
@@ -281,6 +316,24 @@ class TestOAuth2Discovery:
     discovery_manager = OAuth2DiscoveryManager()
     result = await discovery_manager.discover_resource_metadata(
         "https://resource.example.com/tenant1"
+    )
+    assert result == resource_metadata
+    mock_get.assert_called_once_with(
+        "https://resource.example.com/.well-known/oauth-protected-resource/tenant1",
+        timeout=5,
+    )
+
+  @patch("httpx.AsyncClient.get")
+  @pytest.mark.asyncio
+  async def test_discover_resource_metadata_with_trailing_slash_path_and_resource(
+      self, mock_get, resource_metadata
+  ):
+    """Test trailing-slash resource URL strips slash and matches resource with trailing slash."""
+    resource_metadata.resource = "https://resource.example.com/tenant1/"
+    mock_get.return_value = self.mock_success_response(resource_metadata)
+    discovery_manager = OAuth2DiscoveryManager()
+    result = await discovery_manager.discover_resource_metadata(
+        "https://resource.example.com/tenant1/"
     )
     assert result == resource_metadata
     mock_get.assert_called_once_with(
