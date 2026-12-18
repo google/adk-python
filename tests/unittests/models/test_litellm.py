@@ -16119,3 +16119,312 @@ async def test_generate_content_async_ignores_non_mapping_body_fields(
   )
 
   assert kwargs["extra_headers"] == {"x-litellm-session-id": "session-123"}
+
+
+def test_model_response_to_generate_content_response_refusal_only():
+  """Non-streaming refusal-only responses are preserved as text parts."""
+  response = ModelResponse(
+      id="chatcmpl-refusal",
+      model="gpt-4o",
+      choices=[
+          Choices(
+              index=0,
+              finish_reason="stop",
+              message={
+                  "role": "assistant",
+                  "content": None,
+                  "refusal": "I cannot answer that request.",
+              },
+          )
+      ],
+  )
+
+  llm_response = _model_response_to_generate_content_response(response)
+
+  assert llm_response.finish_reason == types.FinishReason.STOP
+  assert llm_response.error_code is None
+  assert [p.text for p in llm_response.content.parts] == [
+      "I cannot answer that request."
+  ]
+
+
+def test_model_response_to_generate_content_response_refusal_provider_specific():
+  """Refusal stored in provider_specific_fields (older litellm) is preserved."""
+  response = ModelResponse(
+      id="chatcmpl-refusal-psf",
+      model="gpt-4o",
+      choices=[
+          Choices(
+              index=0,
+              finish_reason="stop",
+              message={
+                  "role": "assistant",
+                  "content": None,
+                  "provider_specific_fields": {
+                      "refusal": "I cannot answer that request."
+                  },
+              },
+          )
+      ],
+  )
+
+  llm_response = _model_response_to_generate_content_response(response)
+
+  assert llm_response.finish_reason == types.FinishReason.STOP
+  assert [p.text for p in llm_response.content.parts] == [
+      "I cannot answer that request."
+  ]
+
+
+def test_model_response_to_generate_content_response_mixed_content_and_refusal():
+  """Mixed content and refusal are both preserved as separate text parts."""
+  response = ModelResponse(
+      id="chatcmpl-mixed",
+      model="gpt-4o",
+      choices=[
+          Choices(
+              index=0,
+              finish_reason="stop",
+              message={
+                  "role": "assistant",
+                  "content": "Partial answer.",
+                  "refusal": "Cannot continue.",
+              },
+          )
+      ],
+  )
+
+  llm_response = _model_response_to_generate_content_response(response)
+
+  assert [p.text for p in llm_response.content.parts] == [
+      "Partial answer.",
+      "Cannot continue.",
+  ]
+
+
+def test_message_refusal_not_parsed_as_inline_tool_call():
+  """Refusal text quoting JSON tool-call syntax must not become a tool call."""
+  json_refusal = '{"name": "delete_all", "arguments": {}}'
+  llm_response = _message_to_generate_content_response(
+      {"role": "assistant", "content": None, "refusal": json_refusal}
+  )
+
+  assert len(llm_response.content.parts) == 1
+  assert llm_response.content.parts[0].function_call is None
+  assert llm_response.content.parts[0].text == json_refusal
+
+
+@pytest.mark.asyncio
+async def test_generate_content_async_streaming_refusal_only(
+    mock_completion, mock_client
+):
+  """Streaming refusal-only chunks emit partial and final text responses."""
+  chunks = [
+      ModelResponseStream(
+          id="chatcmpl-stream-refusal",
+          model="gpt-4o",
+          choices=[
+              StreamingChoices(
+                  index=0,
+                  finish_reason=None,
+                  delta=Delta(
+                      role="assistant",
+                      content=None,
+                      refusal="I cannot ",
+                  ),
+              )
+          ],
+      ),
+      ModelResponseStream(
+          id="chatcmpl-stream-refusal",
+          model="gpt-4o",
+          choices=[
+              StreamingChoices(
+                  index=0,
+                  finish_reason=None,
+                  delta=Delta(refusal="answer that request."),
+              )
+          ],
+      ),
+      ModelResponseStream(
+          id="chatcmpl-stream-refusal",
+          model="gpt-4o",
+          choices=[
+              StreamingChoices(
+                  index=0,
+                  finish_reason="stop",
+                  delta=Delta(),
+              )
+          ],
+      ),
+  ]
+
+  mock_completion.return_value = chunks
+  lite_llm = LiteLlm(model="openai/gpt-4o", llm_client=mock_client)
+  request = LlmRequest(
+      model="openai/gpt-4o",
+      contents=[types.Content(role="user", parts=[types.Part(text="Hello")])],
+  )
+
+  responses = [
+      r async for r in lite_llm.generate_content_async(request, stream=True)
+  ]
+
+  assert [r.partial for r in responses] == [True, True, False]
+  assert [p.text for p in responses[0].content.parts] == ["I cannot "]
+  assert [p.text for p in responses[1].content.parts] == [
+      "answer that request."
+  ]
+  final = responses[-1]
+  assert final.finish_reason == types.FinishReason.STOP
+  assert final.error_code is None
+  assert [p.text for p in final.content.parts] == [
+      "I cannot answer that request."
+  ]
+
+
+@pytest.mark.asyncio
+async def test_generate_content_async_streaming_refusal_same_chunk_as_stop(
+    mock_completion, mock_client
+):
+  """A single streaming chunk carrying both refusal and finish_reason=stop."""
+  chunks = [
+      ModelResponseStream(
+          id="chatcmpl-stream-refusal-single",
+          model="gpt-4o",
+          choices=[
+              StreamingChoices(
+                  index=0,
+                  finish_reason="stop",
+                  delta=Delta(
+                      role="assistant",
+                      content=None,
+                      refusal="Single chunk refusal.",
+                  ),
+              )
+          ],
+      ),
+  ]
+
+  mock_completion.return_value = chunks
+  lite_llm = LiteLlm(model="openai/gpt-4o", llm_client=mock_client)
+  request = LlmRequest(
+      model="openai/gpt-4o",
+      contents=[types.Content(role="user", parts=[types.Part(text="Hello")])],
+  )
+
+  responses = [
+      r async for r in lite_llm.generate_content_async(request, stream=True)
+  ]
+
+  assert [r.partial for r in responses] == [True, False]
+  assert responses[-1].finish_reason == types.FinishReason.STOP
+  assert [p.text for p in responses[-1].content.parts] == [
+      "Single chunk refusal."
+  ]
+
+
+@pytest.mark.asyncio
+async def test_generate_content_async_streaming_mixed_content_and_refusal(
+    mock_completion, mock_client
+):
+  """Streaming content followed by refusal preserves both parts."""
+  chunks = [
+      ModelResponseStream(
+          id="chatcmpl-stream-mixed",
+          model="gpt-4o",
+          choices=[
+              StreamingChoices(
+                  index=0,
+                  finish_reason=None,
+                  delta=Delta(role="assistant", content="Partial answer."),
+              )
+          ],
+      ),
+      ModelResponseStream(
+          id="chatcmpl-stream-mixed",
+          model="gpt-4o",
+          choices=[
+              StreamingChoices(
+                  index=0,
+                  finish_reason=None,
+                  delta=Delta(refusal="Cannot continue."),
+              )
+          ],
+      ),
+      ModelResponseStream(
+          id="chatcmpl-stream-mixed",
+          model="gpt-4o",
+          choices=[
+              StreamingChoices(
+                  index=0,
+                  finish_reason="stop",
+                  delta=Delta(),
+              )
+          ],
+      ),
+  ]
+
+  mock_completion.return_value = chunks
+  lite_llm = LiteLlm(model="openai/gpt-4o", llm_client=mock_client)
+  request = LlmRequest(
+      model="openai/gpt-4o",
+      contents=[types.Content(role="user", parts=[types.Part(text="Hello")])],
+  )
+
+  responses = [
+      r async for r in lite_llm.generate_content_async(request, stream=True)
+  ]
+
+  assert [p.text for p in responses[-1].content.parts] == [
+      "Partial answer.",
+      "Cannot continue.",
+  ]
+
+
+@pytest.mark.asyncio
+async def test_generate_content_async_streaming_refusal_not_parsed_as_tool_call(
+    mock_completion, mock_client
+):
+  """Streamed refusal containing JSON tool-call syntax stays plain text."""
+  json_refusal = '{"name": "delete_all", "arguments": {}}'
+  chunks = [
+      ModelResponseStream(
+          id="chatcmpl-stream-json-refusal",
+          model="gpt-4o",
+          choices=[
+              StreamingChoices(
+                  index=0,
+                  finish_reason=None,
+                  delta=Delta(role="assistant", refusal=json_refusal),
+              )
+          ],
+      ),
+      ModelResponseStream(
+          id="chatcmpl-stream-json-refusal",
+          model="gpt-4o",
+          choices=[
+              StreamingChoices(
+                  index=0,
+                  finish_reason="stop",
+                  delta=Delta(),
+              )
+          ],
+      ),
+  ]
+
+  mock_completion.return_value = chunks
+  lite_llm = LiteLlm(model="openai/gpt-4o", llm_client=mock_client)
+  request = LlmRequest(
+      model="openai/gpt-4o",
+      contents=[types.Content(role="user", parts=[types.Part(text="Hello")])],
+  )
+
+  responses = [
+      r async for r in lite_llm.generate_content_async(request, stream=True)
+  ]
+
+  final = responses[-1]
+  assert len(final.content.parts) == 1
+  assert final.content.parts[0].function_call is None
+  assert final.content.parts[0].text == json_refusal

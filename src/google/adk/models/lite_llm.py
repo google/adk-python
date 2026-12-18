@@ -1412,6 +1412,7 @@ class FunctionChunk(BaseModel):
 
 class TextChunk(BaseModel):
   text: str
+  is_refusal: bool = False
 
 
 class ReasoningChunk(BaseModel):
@@ -3677,6 +3678,21 @@ def _function_declaration_to_tool_param(
   return tool_params
 
 
+def _extract_refusal(message: Message | Delta | None) -> str | None:
+  """Extracts refusal text from a LiteLLM Message or Delta across versions."""
+  if message is None:
+    return None
+  refusal = message.get("refusal")
+  if isinstance(refusal, str) and refusal:
+    return refusal
+  provider_fields = message.get("provider_specific_fields")
+  if isinstance(provider_fields, Mapping):
+    refusal = provider_fields.get("refusal")
+    if isinstance(refusal, str) and refusal:
+      return refusal
+  return None
+
+
 def _model_response_to_chunk(
     response: ModelResponse | ModelResponseStream,
     *,
@@ -3708,6 +3724,7 @@ def _model_response_to_chunk(
       return False
     return bool(
         message.get("content")
+        or _extract_refusal(message)
         or message.get("tool_calls")
         or message.get("function_call")
         or message.get("reasoning_content")
@@ -3741,6 +3758,7 @@ def _model_response_to_chunk(
       message = None
 
     message_content: OpenAIMessageContent | None = None
+    refusal: str | None = None
     tool_calls: list[ChatCompletionMessageToolCall] = []
     reasoning_parts: list[types.Part] = []
 
@@ -3754,6 +3772,7 @@ def _model_response_to_chunk(
           parse_inline_tool_calls=parse_inline_tool_calls,
           allow_bare_json=allow_bare_json,
       )
+      refusal = _extract_refusal(message)
       reasoning_value = _extract_reasoning_value(message)
       if reasoning_value:
         reasoning_parts = _convert_reasoning_value_to_parts(reasoning_value)
@@ -3763,6 +3782,9 @@ def _model_response_to_chunk(
 
     if message_content:
       yield TextChunk(text=message_content), finish_reason
+
+    if refusal:
+      yield TextChunk(text=refusal, is_refusal=True), finish_reason
 
     if tool_calls:
       for idx, tool_call in enumerate(tool_calls):
@@ -3793,7 +3815,9 @@ def _model_response_to_chunk(
               thought_signature=thought_signature,
           ), finish_reason
 
-    if finish_reason and not (message_content or tool_calls or reasoning_parts):
+    if finish_reason and not (
+        message_content or refusal or tool_calls or reasoning_parts
+    ):
       yield None, finish_reason
 
   # Ideally usage would be expected with the last ModelResponseStream with a
@@ -3927,6 +3951,7 @@ def _message_to_generate_content_response(
     is_partial: bool = False,
     model_version: str | None = None,
     thought_parts: list[types.Part] | None = None,
+    refusal: str | None = None,
 ) -> LlmResponse:
   """Converts a litellm message to LlmResponse.
 
@@ -3953,6 +3978,9 @@ def _message_to_generate_content_response(
   )
   if isinstance(message_content, str) and message_content:
     parts.append(types.Part.from_text(text=message_content))
+  refusal_text = refusal if refusal is not None else _extract_refusal(message)
+  if refusal_text:
+    parts.append(types.Part.from_text(text=refusal_text))
 
   malformed_tool_calls: list[tuple[str, int]] = []
   if tool_calls:
@@ -5213,6 +5241,7 @@ class LiteLlm(BaseLlm):
       # item does not get CPython's in-place unicode concat, so it would copy
       # the whole buffer on every streamed chunk.
       text_parts: list[str] = []
+      refusal_parts: list[str] = []
       # Every delta's text, including text parsed into calls on arrival.
       raw_text_parts: list[str] = []
       text_tracker = _StreamTextTracker()
@@ -5355,6 +5384,7 @@ class LiteLlm(BaseLlm):
             thought_parts=_finalized_thought_parts(
                 has_tool_calls=bool(tool_calls)
             ),
+            refusal="".join(refusal_parts) or None,
         )
         _stamp_finish_reason(llm_response, finish_reason)
         return llm_response
@@ -5370,6 +5400,7 @@ class LiteLlm(BaseLlm):
             ),
             model_version=model_version,
             thought_parts=_finalized_thought_parts(has_tool_calls=False),
+            refusal="".join(refusal_parts) or None,
         )
         _stamp_finish_reason(llm_response, finish_reason)
         return llm_response
@@ -5377,6 +5408,7 @@ class LiteLlm(BaseLlm):
       def _reset_stream_buffers() -> None:
         nonlocal reasoning_parts, last_finish_reason, saw_structured_tool_calls
         text_parts.clear()
+        refusal_parts.clear()
         raw_text_parts.clear()
         text_tracker.reset()
         saw_structured_tool_calls = False
@@ -5556,15 +5588,35 @@ class LiteLlm(BaseLlm):
             )
           elif isinstance(chunk, TextChunk):
             if chunk.text:
-              text_parts.append(chunk.text)
-            yield _message_to_generate_content_response(
-                ChatCompletionAssistantMessage(
-                    role="assistant",
-                    content=chunk.text,
-                ),
-                is_partial=True,
-                model_version=part.model,
-            )
+              if chunk.is_refusal:
+                refusal_parts.append(chunk.text)
+                yield LlmResponse(
+                    content=types.Content(
+                        role="model",
+                        parts=[types.Part.from_text(text=chunk.text)],
+                    ),
+                    partial=True,
+                    model_version=part.model,
+                )
+              else:
+                text_parts.append(chunk.text)
+                yield _message_to_generate_content_response(
+                    ChatCompletionAssistantMessage(
+                        role="assistant",
+                        content=chunk.text,
+                    ),
+                    is_partial=True,
+                    model_version=part.model,
+                )
+            elif not chunk.is_refusal:
+              yield _message_to_generate_content_response(
+                  ChatCompletionAssistantMessage(
+                      role="assistant",
+                      content=chunk.text,
+                  ),
+                  is_partial=True,
+                  model_version=part.model,
+              )
           elif isinstance(chunk, ReasoningChunk):
             if chunk.parts:
               reasoning_parts.extend(chunk.parts)
@@ -5607,7 +5659,7 @@ class LiteLlm(BaseLlm):
           ) and (function_calls or _has_held_back_tool_calls()):
             finalize_tool_calls = True
             finalize_finish_reason = finish_reason
-          if (text_parts or reasoning_parts) and (
+          if (text_parts or refusal_parts or reasoning_parts) and (
               finish_reason == "length"
               or (
                   finish_reason == "stop"
@@ -5630,7 +5682,7 @@ class LiteLlm(BaseLlm):
               finish_reason=finalize_finish_reason,
           )
           if (
-              text_parts or reasoning_parts
+              text_parts or refusal_parts or reasoning_parts
           ) and aggregated_llm_response_with_tool_call.content is None:
             # Assign to the single text slot so the later stream segment wins.
             aggregated_llm_response = _finalize_text_response(
@@ -5662,7 +5714,7 @@ class LiteLlm(BaseLlm):
             finish_reason=last_finish_reason or "tool_calls",
         )
         if (
-            (text_parts or reasoning_parts)
+            (text_parts or refusal_parts or reasoning_parts)
             and not aggregated_llm_response
             and aggregated_llm_response_with_tool_call.content is None
         ):
@@ -5675,7 +5727,9 @@ class LiteLlm(BaseLlm):
           )
         _reset_stream_buffers()
 
-      if (text_parts or reasoning_parts) and not aggregated_llm_response:
+      if (
+          text_parts or refusal_parts or reasoning_parts
+      ) and not aggregated_llm_response:
         aggregated_llm_response = _finalize_text_response(
             model_version=resolved_model_version,
             finish_reason=(
