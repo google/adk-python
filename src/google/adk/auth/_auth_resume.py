@@ -27,6 +27,7 @@ import urllib.parse
 
 from pydantic import ValidationError
 
+from ..utils._function_call_names import OAUTH_CREDENTIAL_STATE_PREFIX
 from ..utils._function_call_names import REQUEST_EUC_FUNCTION_CALL_NAME
 from .auth_credential import AuthCredential
 from .auth_handler import _credential_from_string
@@ -42,7 +43,6 @@ if TYPE_CHECKING:
 logger = logging.getLogger("google_adk." + __name__)
 
 _OAUTH_STATE_KEY_PREFIX = "adk_oauth_state:"
-_OAUTH_CREDENTIAL_KEY_PREFIX = "adk_oauth_credential:"
 
 
 def oauth_state_key(interrupt_id: str) -> str:
@@ -56,7 +56,7 @@ _oauth_state_key = oauth_state_key
 
 def oauth_credential_key(interrupt_id: str) -> str:
   """Returns the session state key holding the generated OAuth credential."""
-  return f"{_OAUTH_CREDENTIAL_KEY_PREFIX}{interrupt_id}"
+  return f"{OAUTH_CREDENTIAL_STATE_PREFIX}{interrupt_id}"
 
 
 def _merge_credential_oauth2_fields(
