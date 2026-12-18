@@ -604,6 +604,22 @@ async def test_run_async_parameter_filtering(mock_tool_context):
   assert "unexpected_param" not in result
 
 
+@pytest.mark.asyncio
+async def test_run_async_passes_extra_arguments_to_var_keyword(mock_tool_context):
+  """Extra arguments reach a **kwargs parameter instead of being filtered."""
+
+  def kwargs_func(arg1: str, **kwargs):
+    return {"arg1": arg1, "extra": kwargs}
+
+  tool = FunctionTool(kwargs_func)
+  result = await tool.run_async(
+      args={"arg1": "test", "extra": 42},
+      tool_context=mock_tool_context,
+  )
+
+  assert result == {"arg1": "test", "extra": {"extra": 42}}
+
+
 def test_context_param_detection_with_context_type():
   """Test that FunctionTool detects context parameter by Context type annotation."""
 
