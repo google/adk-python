@@ -24,6 +24,7 @@ import os
 from pathlib import Path
 import pickle
 import sqlite3
+import sys
 import threading
 import time
 from typing import Any
@@ -736,13 +737,13 @@ async def test_sqlite_append_events_matches_appending_each_event(
 ) -> None:
   """A batch stores the same events, state and update time as single appends."""
 
-  def batch() -> list[Event]:
+  def batch(base: float) -> list[Event]:
     return [
         Event(
             id='e1',
             invocation_id='inv',
             author='user',
-            timestamp=1.0,
+            timestamp=base + 1.0,
             actions=EventActions(
                 state_delta={
                     'app:a': 1,
@@ -760,7 +761,7 @@ async def test_sqlite_append_events_matches_appending_each_event(
             id='e2',
             invocation_id='inv',
             author='agent',
-            timestamp=2.0,
+            timestamp=base + 2.0,
             partial=True,
             actions=EventActions(
                 state_delta={
@@ -775,7 +776,7 @@ async def test_sqlite_append_events_matches_appending_each_event(
             id='e3',
             invocation_id='inv',
             author='agent',
-            timestamp=3.0,
+            timestamp=base + 3.0,
             actions=EventActions(
                 state_delta={
                     'app:over': 2,
@@ -785,7 +786,9 @@ async def test_sqlite_append_events_matches_appending_each_event(
                 }
             ),
         ),
-        Event(id='e4', invocation_id='inv', author='agent', timestamp=4.0),
+        Event(
+            id='e4', invocation_id='inv', author='agent', timestamp=base + 4.0
+        ),
     ]
 
   db_path = tmp_path / 'sessions.db'
@@ -794,9 +797,10 @@ async def test_sqlite_append_events_matches_appending_each_event(
   batched = await service.create_session(
       app_name='batched_app', user_id='batched'
   )
+  base = max(single.last_update_time, batched.last_update_time)
 
-  await BaseSessionService.append_events(service, single, batch())
-  returned = await service.append_events(batched, batch())
+  await BaseSessionService.append_events(service, single, batch(base))
+  returned = await service.append_events(batched, batch(base))
 
   stored_single = await service.get_session(
       app_name='single_app', user_id='single', session_id=single.id
@@ -829,8 +833,8 @@ async def test_sqlite_append_events_matches_appending_each_event(
       'over': 2,
   }
   assert stored_single.state == stored_batched.state
-  assert stored_batched.last_update_time == 4.0
-  assert stored_single.last_update_time == 4.0
+  assert stored_batched.last_update_time == base + 4.0
+  assert stored_single.last_update_time == base + 4.0
   assert batched.events == single.events
   assert batched.state == {
       'app:a': 1,
@@ -843,14 +847,14 @@ async def test_sqlite_append_events_matches_appending_each_event(
       'temp:over': 2,
   }
   assert single.state == batched.state
-  assert batched.last_update_time == 4.0
+  assert batched.last_update_time == base + 4.0
   with sqlite3.connect(db_path) as conn:
     assert conn.execute(
         'SELECT app_name, update_time FROM app_states ORDER BY app_name'
-    ).fetchall() == [('batched_app', 3.0), ('single_app', 3.0)]
+    ).fetchall() == [('batched_app', base + 3.0), ('single_app', base + 3.0)]
     assert conn.execute(
         'SELECT app_name, update_time FROM user_states ORDER BY app_name'
-    ).fetchall() == [('batched_app', 3.0), ('single_app', 3.0)]
+    ).fetchall() == [('batched_app', base + 3.0), ('single_app', base + 3.0)]
 
 
 class _RecordingAppendEventMixin:
@@ -2996,6 +3000,115 @@ async def test_sqlite_append_event_uses_typed_stale_session_error(tmp_path):
     )
 
   assert isinstance(error.value, ValueError)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('offset', [-1.0, 0.0], ids=['delayed', 'equal'])
+async def test_sqlite_revision_advances_for_delayed_or_equal_event(
+    tmp_path: Path, offset: float
+) -> None:
+  """An event not newer than the session still invalidates stale copies."""
+  service = SqliteSessionService(str(tmp_path / 'sessions.db'))
+  session = await service.create_session(app_name='app', user_id='user')
+  stale = session.model_copy(deep=True)
+  initial_revision = session.last_update_time
+  event = Event(
+      invocation_id='first',
+      author='agent',
+      timestamp=initial_revision + offset,
+      actions=EventActions(state_delta={'step': 1}),
+  )
+  await service.append_event(session, event)
+  assert session.last_update_time > initial_revision
+  loaded = await service.get_session(
+      app_name='app', user_id='user', session_id=session.id
+  )
+  assert loaded is not None
+  assert loaded.last_update_time == session.last_update_time
+  assert loaded.events[0].timestamp == event.timestamp
+
+  with pytest.raises(StaleSessionError):
+    await service.append_event(
+        stale,
+        Event(
+            invocation_id='stale',
+            author='agent',
+            actions=EventActions(state_delta={'step': 2}),
+        ),
+    )
+  latest = await service.get_session(
+      app_name='app', user_id='user', session_id=session.id
+  )
+  assert latest is not None
+  assert latest.state['step'] == 1
+  assert len(latest.events) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    'offsets',
+    [[0.0, 0.0], [-1.0, -1.0], [2.0, 1.0]],
+    ids=['tied', 'delayed', 'out_of_order'],
+)
+async def test_sqlite_append_events_tied_or_out_of_order_matches_single(
+    tmp_path: Path, offsets: list[float]
+) -> None:
+  """A batch with tied or out-of-order timestamps matches single appends."""
+  service = SqliteSessionService(str(tmp_path / 'sessions.db'))
+  base = time.time()
+  # Both sessions start at the same update time so their results compare.
+  with mock.patch('google.adk.platform.time.get_time', return_value=base):
+    single = await service.create_session(app_name='app', user_id='single')
+    batched = await service.create_session(app_name='app', user_id='batched')
+
+  def batch() -> list[Event]:
+    return [
+        Event(invocation_id='inv', author='agent', timestamp=base + offset)
+        for offset in offsets
+    ]
+
+  stale = batched.model_copy(deep=True)
+  await BaseSessionService.append_events(service, single, batch())
+  await service.append_events(batched, batch())
+
+  stored_single = await service.get_session(
+      app_name='app', user_id='single', session_id=single.id
+  )
+  stored_batched = await service.get_session(
+      app_name='app', user_id='batched', session_id=batched.id
+  )
+  assert stored_single is not None
+  assert stored_batched is not None
+  assert stored_batched.last_update_time == stored_single.last_update_time
+  assert stored_batched.last_update_time > base + max(offsets)
+  assert batched.last_update_time == stored_batched.last_update_time
+  assert single.last_update_time == stored_single.last_update_time
+  with pytest.raises(StaleSessionError):
+    await service.append_events(
+        stale, [Event(invocation_id='stale', author='agent')]
+    )
+  await service.append_events(
+      batched, [Event(invocation_id='next', author='agent')]
+  )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('timestamp', [float('inf'), sys.float_info.max])
+async def test_sqlite_append_events_rejects_infinite_update_time(
+    tmp_path: Path, timestamp: float
+) -> None:
+  """An update time that would reach infinity is rejected before writing."""
+  service = SqliteSessionService(str(tmp_path / 'sessions.db'))
+  session = await service.create_session(app_name='app', user_id='user')
+  events = [Event(author='agent', timestamp=timestamp), Event(author='agent')]
+  with pytest.raises(ValueError):
+    await service.append_events(session, events)
+  stored = await service.get_session(
+      app_name='app', user_id='user', session_id=session.id
+  )
+  assert stored is not None
+  assert stored.last_update_time == session.last_update_time
+  assert not stored.events
 
 
 @pytest.mark.asyncio
