@@ -23,6 +23,7 @@ import logging
 import os
 from pathlib import Path
 import sys
+import textwrap
 from types import SimpleNamespace
 from typing import Any
 from unittest import mock
@@ -2268,6 +2269,116 @@ def test_cli_eval_with_eval_set_file_path(
       app_name="my_agent"
   )
   assert len(eval_set_results) == 1
+
+
+# An agent that answers from module-level state and then changes it.
+_LIGHT_AGENT_SOURCE = textwrap.dedent("""\
+    from google.adk.agents.base_agent import BaseAgent
+    from google.adk.events.event import Event
+    from google.genai import types
+
+    _LIGHT = "ON"
+
+
+    def reset_data():
+      global _LIGHT
+      _LIGHT = "ON"
+
+
+    class LightAgent(BaseAgent):
+
+      async def _run_async_impl(self, ctx):
+        global _LIGHT
+        reply = f"The light is {_LIGHT}."
+        _LIGHT = "OFF"
+        yield Event(
+            author=self.name,
+            invocation_id=ctx.invocation_id,
+            content=types.Content(
+                role="model", parts=[types.Part(text=reply)]
+            ),
+        )
+
+
+    root_agent = LightAgent(name="light_agent")
+    """)
+
+
+@pytest.mark.unmute_click
+@pytest.mark.parametrize(
+    "package_files",
+    [
+        {
+            "__init__.py": "from . import agent\n",
+            "agent.py": _LIGHT_AGENT_SOURCE,
+        },
+        {
+            "__init__.py": "from .agent import root_agent\n",
+            "agent.py": _LIGHT_AGENT_SOURCE,
+        },
+        {"__init__.py": _LIGHT_AGENT_SOURCE},
+    ],
+    ids=["imports_agent_module", "imports_root_agent", "agent_in_package"],
+)
+def test_cli_eval_resets_agent_state_before_each_eval_case(
+    tmp_path: Path, package_files: dict[str, str]
+):
+  """`adk eval` calls the agent module's `reset_data()` before each eval case.
+
+  The agent answers from module-level state and then changes it, so two
+  identical eval cases both pass only if that state is reset between them.
+  """
+  agent_path = tmp_path / "light_agent"
+  agent_path.mkdir()
+  for file_name, source in package_files.items():
+    (agent_path / file_name).write_text(source)
+  eval_cases = [
+      EvalCase(
+          eval_id=eval_id,
+          conversation=[
+              Invocation(
+                  user_content=genai_types.Content(
+                      role="user",
+                      parts=[genai_types.Part(text="Is the light on?")],
+                  ),
+                  final_response=genai_types.Content(
+                      role="model",
+                      parts=[genai_types.Part(text="The light is ON.")],
+                  ),
+              )
+          ],
+      )
+      for eval_id in ("case_1", "case_2")
+  ]
+  eval_set_file = tmp_path / "light.evalset.json"
+  eval_set_file.write_text(
+      EvalSet(eval_set_id="light", eval_cases=eval_cases).model_dump_json()
+  )
+  config_path = tmp_path / "eval_config.json"
+  config_path.write_text(
+      json.dumps({"criteria": {"response_match_score": 1.0}})
+  )
+
+  # `adk eval` imports the agent folder as the package `agent`.
+  for module_name in ("agent", "agent.agent"):
+    sys.modules.pop(module_name, None)
+  try:
+    result = CliRunner().invoke(
+        cli_tools_click.main,
+        [
+            "eval",
+            str(agent_path),
+            str(eval_set_file),
+            "--config_file_path",
+            str(config_path),
+        ],
+    )
+  finally:
+    for module_name in ("agent", "agent.agent"):
+      sys.modules.pop(module_name, None)
+
+  assert "Tests passed: 2" in result.output
+  assert result.exit_code == 0
 
 
 def test_cli_eval_with_eval_set_id(

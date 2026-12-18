@@ -1717,6 +1717,7 @@ async def test_perform_inference_single_eval_item_live(
   mock_generate_live.assert_called_once_with(
       root_agent=dummy_agent,
       user_simulator=mock_user_sim,
+      reset_func=None,
       initial_session=None,
       session_id="test_session_id",
       session_service=eval_service._session_service,
@@ -1761,6 +1762,7 @@ async def test_perform_inference_single_eval_item_non_live(
   mock_generate.assert_called_once_with(
       root_agent=dummy_agent,
       user_simulator=mock_user_sim,
+      reset_func=None,
       initial_session=None,
       session_id="test_session_id",
       session_service=eval_service._session_service,
@@ -1809,6 +1811,7 @@ async def test_perform_inference_single_eval_item_uses_session_input_id(
   mock_generate.assert_called_once_with(
       root_agent=dummy_agent,
       user_simulator=mock_user_sim,
+      reset_func=None,
       initial_session=eval_case.session_input,
       session_id=None,
       session_service=eval_service._session_service,
@@ -1992,6 +1995,158 @@ async def test_perform_inference_live_forwards_app(
 
   mock_generate_live.assert_awaited_once()
   assert mock_generate_live.await_args.kwargs["app"] is app
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("generator", "use_live"),
+    [
+        ("_generate_inferences_from_root_agent", False),
+        ("_generate_inferences_from_root_agent_live", True),
+    ],
+)
+async def test_perform_inference_forwards_reset_func_to_evaluation_generator(
+    dummy_agent, mock_eval_sets_manager, mocker, generator, use_live
+):
+  """The generator calls the reset function before each run of an eval case."""
+  reset_func = mocker.MagicMock()
+  mock_eval_sets_manager.get_eval_set.return_value = EvalSet(
+      eval_set_id="set-1",
+      eval_cases=[EvalCase(eval_id="case-1", conversation=[])],
+  )
+  mock_generate = mocker.patch(
+      f"google.adk.evaluation.local_eval_service.EvaluationGenerator.{generator}",
+      new=mocker.AsyncMock(return_value=[]),
+  )
+  service = LocalEvalService(
+      root_agent=dummy_agent,
+      eval_sets_manager=mock_eval_sets_manager,
+      reset_func=reset_func,
+  )
+
+  request = InferenceRequest(
+      app_name="test_app",
+      eval_set_id="set-1",
+      inference_config=InferenceConfig(use_live=use_live),
+  )
+  async for _ in service.perform_inference(inference_request=request):
+    pass
+
+  mock_generate.assert_awaited_once()
+  assert mock_generate.await_args.kwargs["reset_func"] is reset_func
+
+
+@pytest.mark.parametrize(
+    ("has_reset_func", "expected_max_running"),
+    [(False, 4), (True, 1)],
+    ids=["no_reset_func", "reset_func"],
+)
+@pytest.mark.asyncio
+async def test_perform_inference_runs_eval_cases_one_at_a_time_with_reset_func(
+    dummy_agent,
+    mock_eval_sets_manager,
+    mocker,
+    has_reset_func,
+    expected_max_running,
+):
+  """Eval cases share the state that the reset function resets.
+
+  An eval case that starts would reset the state of the eval cases still
+  running, so with a reset function they run one at a time.
+  """
+  mock_eval_sets_manager.get_eval_set.return_value = EvalSet(
+      eval_set_id="set-1",
+      eval_cases=[
+          EvalCase(eval_id=f"case-{i}", conversation=[]) for i in range(8)
+      ],
+  )
+  service = LocalEvalService(
+      root_agent=dummy_agent,
+      eval_sets_manager=mock_eval_sets_manager,
+      reset_func=mocker.MagicMock() if has_reset_func else None,
+  )
+  running = 0
+  max_running = 0
+
+  async def _perform_inference_single_eval_item(**kwargs):
+    del kwargs
+    nonlocal running, max_running
+    running += 1
+    max_running = max(max_running, running)
+    await asyncio.sleep(0)
+    running -= 1
+    return mocker.MagicMock()
+
+  service._perform_inference_single_eval_item = (
+      _perform_inference_single_eval_item
+  )
+  request = InferenceRequest(
+      app_name="test_app",
+      eval_set_id="set-1",
+      inference_config=InferenceConfig(parallelism=4),
+  )
+  async for _ in service.perform_inference(inference_request=request):
+    pass
+
+  assert max_running == expected_max_running
+
+
+@pytest.mark.parametrize(
+    ("has_reset_func", "parallelism", "expected_messages"),
+    [
+        (
+            True,
+            4,
+            [
+                "The agent has a reset function, so eval cases run one at a"
+                " time during inference instead of 4 at a time."
+            ],
+        ),
+        (True, 1, []),
+        (False, 4, []),
+    ],
+    ids=["reset_func_in_parallel", "reset_func_one_at_a_time", "no_reset_func"],
+)
+@pytest.mark.asyncio
+async def test_perform_inference_logs_when_eval_cases_run_one_at_a_time(
+    dummy_agent,
+    mock_eval_sets_manager,
+    mocker,
+    caplog,
+    has_reset_func,
+    parallelism,
+    expected_messages,
+):
+  """Running fewer eval cases at once than configured is logged once."""
+  mock_eval_sets_manager.get_eval_set.return_value = EvalSet(
+      eval_set_id="set-1",
+      eval_cases=[
+          EvalCase(eval_id=f"case-{i}", conversation=[]) for i in range(2)
+      ],
+  )
+  service = LocalEvalService(
+      root_agent=dummy_agent,
+      eval_sets_manager=mock_eval_sets_manager,
+      reset_func=mocker.MagicMock() if has_reset_func else None,
+  )
+  service._perform_inference_single_eval_item = mocker.AsyncMock(
+      return_value=mocker.MagicMock()
+  )
+  request = InferenceRequest(
+      app_name="test_app",
+      eval_set_id="set-1",
+      inference_config=InferenceConfig(parallelism=parallelism),
+  )
+
+  with caplog.at_level(logging.INFO, logger=local_eval_service.logger.name):
+    async for _ in service.perform_inference(inference_request=request):
+      pass
+
+  assert [
+      record.getMessage()
+      for record in caplog.records
+      if record.name == local_eval_service.logger.name
+  ] == expected_messages
 
 
 @pytest.mark.asyncio

@@ -1500,6 +1500,7 @@ def cli_eval(
     from .cli_eval import parse_and_get_evals_to_run
     from .cli_eval import pretty_print_eval_result
     from .cli_eval import pretty_print_multi_run_summary_table
+    from .cli_eval import try_get_reset_func
     from .utils import _eval_storage
   except ModuleNotFoundError as mnf:
     raise click.ClickException(_missing_eval_dependencies_message()) from mnf
@@ -1620,6 +1621,9 @@ def cli_eval(
   user_simulator_provider = UserSimulatorProvider(
       user_simulator_config=eval_config.user_simulator_config
   )
+  # An agent module can define `reset_data()` to reset the state its tools
+  # keep in memory. The eval service calls it before each eval case.
+  reset_func = try_get_reset_func(agent_module_file_path)
 
   try:
     metric_evaluator_registry = register_custom_metrics_from_config(eval_config)
@@ -1631,6 +1635,7 @@ def cli_eval(
         user_simulator_provider=user_simulator_provider,
         metric_evaluator_registry=metric_evaluator_registry,
         app=app,
+        reset_func=reset_func,
     )
 
     # `num_runs` is carried on the InferenceConfig, so the eval service repeats
