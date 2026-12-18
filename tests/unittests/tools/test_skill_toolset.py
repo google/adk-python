@@ -20,6 +20,7 @@ import json
 import logging
 from pathlib import Path
 from pathlib import PurePosixPath
+from pathlib import PureWindowsPath
 import re
 import shlex
 import sys
@@ -303,6 +304,50 @@ def test_init_accepts_skills_folder(mock_skill1):
       [mock_skill1], environment=mock_env, skills_folder=Path("/custom/skills")
   )
   assert toolset.skills_folder == Path("/custom/skills")
+
+
+@pytest.mark.parametrize(
+    "skills_folder",
+    [
+        # What `Path('/home/user/skills')` is when ADK runs on Windows and
+        # the environment is a remote Linux sandbox.
+        PureWindowsPath("/home/user/skills"),
+        PurePosixPath("/home/user/skills"),
+        "/home/user/skills",
+    ],
+)
+def test_init_accepts_posix_skills_folder_in_any_path_flavor(
+    mock_skill1, skills_folder
+):
+  """A POSIX sandbox path is accepted whichever path flavor holds it."""
+  mock_env = mock.create_autospec(BaseEnvironment, instance=True)
+  toolset = skill_toolset.SkillToolset(
+      [mock_skill1], environment=mock_env, skills_folder=skills_folder
+  )
+  assert toolset.skills_folder.as_posix() == "/home/user/skills"
+
+
+def test_init_accepts_windows_drive_skills_folder(mock_skill1):
+  """A Windows drive path is still accepted."""
+  mock_env = mock.create_autospec(BaseEnvironment, instance=True)
+  toolset = skill_toolset.SkillToolset(
+      [mock_skill1],
+      environment=mock_env,
+      skills_folder=PureWindowsPath("C:\\agent\\skills"),
+  )
+  assert toolset.skills_folder is not None
+
+
+@pytest.mark.parametrize(
+    "skills_folder", [PureWindowsPath("skills"), "skills", Path("skills")]
+)
+def test_init_rejects_relative_skills_folder(mock_skill1, skills_folder):
+  """A relative path is still refused in every flavor."""
+  mock_env = mock.create_autospec(BaseEnvironment, instance=True)
+  with pytest.raises(ValueError, match="must be an absolute path"):
+    skill_toolset.SkillToolset(
+        [mock_skill1], environment=mock_env, skills_folder=skills_folder
+    )
 
 
 def test_init_raises_when_skills_folder_provided_without_environment(
