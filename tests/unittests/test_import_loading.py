@@ -354,6 +354,113 @@ for module_name in {_LAZY_PACKAGES!r}:
   assert result.returncode == 0, result.stderr
 
 
+# Packages that resolve their exports in a hand-written __getattr__ rather than
+# through _lazy.accessors, so each needs its own __dir__.
+_HAND_WRITTEN_LAZY_PACKAGES = (
+    'google.adk.a2a.agent',
+    'google.adk.apps',
+    'google.adk.artifacts',
+    'google.adk.code_executors',
+    'google.adk.evaluation.simulation',
+    'google.adk.memory',
+    'google.adk.models',
+    'google.adk.tools.retrieval',
+)
+
+
+@pytest.mark.parametrize('module_name', _HAND_WRITTEN_LAZY_PACKAGES)
+def test_hand_written_lazy_packages_list_their_exports(module_name):
+  """dir() lists every export, which Sphinx autodoc needs to document it."""
+  result = run_isolated(f"""
+import importlib
+
+package = importlib.import_module({module_name!r})
+missing = sorted(set(package.__all__) - set(dir(package)))
+assert not missing, missing
+""")
+
+  assert result.returncode == 0, result.stderr
+
+
+@pytest.mark.parametrize('module_name', _HAND_WRITTEN_LAZY_PACKAGES)
+def test_hand_written_lazy_packages_hide_exports_from_freezegun(module_name):
+  """freezegun getattr()s every dir() name, so dir() must not list lazy ones."""
+  result = run_isolated(f"""
+import importlib
+
+package = importlib.import_module({module_name!r})
+ns = {{'__name__': 'freezegun.api', 'package': package}}
+exec('names = dir(package)', ns)
+listed = sorted((set(package.__all__) - set(vars(package))) & set(ns['names']))
+assert not listed, listed
+""")
+
+  assert result.returncode == 0, result.stderr
+
+
+# Optional dependencies behind the hand-written packages' lazy exports.
+_OPTIONAL_EXPORT_DEPENDENCIES = (
+    'a2a',
+    'anthropic',
+    'docker',
+    'kubernetes',
+    'litellm',
+    'llama_index',
+)
+
+
+@pytest.mark.parametrize('module_name', _HAND_WRITTEN_LAZY_PACKAGES)
+def test_hand_written_lazy_packages_introspect_without_optional_dependencies(
+    module_name,
+):
+  """help() and getmembers() skip only AttributeError, never ImportError."""
+  result = run_isolated(f"""
+import importlib
+import inspect
+import pydoc
+import sys
+
+# A None entry makes both import and importlib.util.find_spec report the
+# module as missing, as on an install without the extras.
+for dependency in {_OPTIONAL_EXPORT_DEPENDENCIES!r}:
+  sys.modules[dependency] = None
+
+package = importlib.import_module({module_name!r})
+inspect.getmembers(package)
+pydoc.render_doc(package)
+""")
+
+  assert result.returncode == 0, result.stderr
+
+
+@pytest.mark.parametrize(
+    'stub', ('types.ModuleType(dependency)', 'mock.MagicMock()')
+)
+@pytest.mark.parametrize('module_name', _HAND_WRITTEN_LAZY_PACKAGES)
+def test_hand_written_lazy_packages_introspect_with_stubbed_dependencies(
+    module_name, stub
+):
+  """A stub in sys.modules has no __spec__, so find_spec raises ValueError."""
+  result = run_isolated(f"""
+import importlib
+import inspect
+import pydoc
+import sys
+import types
+from unittest import mock
+
+for dependency in {_OPTIONAL_EXPORT_DEPENDENCIES!r}:
+  sys.modules[dependency] = {stub}
+
+package = importlib.import_module({module_name!r})
+dir(package)
+inspect.getmembers(package)
+pydoc.render_doc(package)
+""")
+
+  assert result.returncode == 0, result.stderr
+
+
 def test_lazy_packages_resolve_subpackages_as_attributes():
   """A subpackage stays reachable on its parent, as eager imports left it."""
   result = run_isolated("""

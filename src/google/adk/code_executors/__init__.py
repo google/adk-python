@@ -42,6 +42,13 @@ __all__ = [
 ]
 
 
+# Lazy exports that need an optional dependency, by the module they import.
+_OPTIONAL_DEPENDENCIES: dict[str, str] = {
+    'ContainerCodeExecutor': 'docker',
+    'GkeCodeExecutor': 'kubernetes',
+}
+
+
 def __getattr__(name: str) -> object:
   if name == 'BuiltInCodeExecutor':
     from .built_in_code_executor import BuiltInCodeExecutor
@@ -92,3 +99,9 @@ def __getattr__(name: str) -> object:
           'Please install with: pip install "google-adk[extensions]"'
       ) from e
   raise AttributeError(f"module '{__name__}' has no attribute '{name}'")
+
+
+def __dir__() -> list[str]:
+  from ..utils._lazy import exported_dir
+
+  return exported_dir(globals(), _OPTIONAL_DEPENDENCIES)
