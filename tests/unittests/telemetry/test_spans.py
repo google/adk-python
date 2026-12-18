@@ -3459,6 +3459,192 @@ def test_use_extra_generate_content_attributes_older_version(monkeypatch):
     pytest.fail(f'Graceful degradation failed: {e}')
 
 
+def test_use_extra_generate_content_attributes_missing_key_warns_once(
+    monkeypatch, caplog
+):
+  """Missing event-only context key logs a one-time warning when dropping."""
+  from opentelemetry.instrumentation import google_genai
+
+  monkeypatch.delenv('ADK_STORE_USER_ID', raising=False)
+  monkeypatch.setattr(
+      'google.adk.telemetry.tracing._warned_missing_event_only_key', False
+  )
+  if hasattr(
+      google_genai, 'GENERATE_CONTENT_EVENT_ONLY_EXTRA_ATTRIBUTES_CONTEXT_KEY'
+  ):
+    monkeypatch.delattr(
+        google_genai, 'GENERATE_CONTENT_EVENT_ONLY_EXTRA_ATTRIBUTES_CONTEXT_KEY'
+    )
+
+  with caplog.at_level('WARNING', logger='google_adk'):
+    with mock.patch('opentelemetry.context.set_value') as mock_set_value:
+      with _use_extra_generate_content_attributes(
+          extra_attributes={'span.attr': 'value'},
+          log_only_extra_attributes={USER_ID: 'user_123'},
+      ):
+        pass
+      with _use_extra_generate_content_attributes(
+          extra_attributes={'span.attr': 'value'},
+          log_only_extra_attributes={USER_ID: 'user_123'},
+      ):
+        pass
+
+  mock_set_value.assert_called_with(
+      google_genai.GENERATE_CONTENT_EXTRA_ATTRIBUTES_CONTEXT_KEY,
+      {'span.attr': 'value'},
+  )
+  assert len(caplog.records) == 1
+  assert USER_ID in caplog.records[0].getMessage()
+
+
+@pytest.mark.parametrize('mode', ['SPAN_ONLY', 'SPAN_AND_EVENT'])
+def test_use_extra_generate_content_attributes_span_opt_in_forwards_user_id(
+    monkeypatch, caplog, mode
+):
+  """``ADK_STORE_USER_ID=SPAN_ONLY|SPAN_AND_EVENT`` merges log-only attrs onto span extras."""
+  from opentelemetry.instrumentation import google_genai
+
+  monkeypatch.setenv('ADK_STORE_USER_ID', mode)
+  monkeypatch.setattr(
+      'google.adk.telemetry.tracing._warned_missing_event_only_key', False
+  )
+  if hasattr(
+      google_genai, 'GENERATE_CONTENT_EVENT_ONLY_EXTRA_ATTRIBUTES_CONTEXT_KEY'
+  ):
+    monkeypatch.delattr(
+        google_genai, 'GENERATE_CONTENT_EVENT_ONLY_EXTRA_ATTRIBUTES_CONTEXT_KEY'
+    )
+
+  with caplog.at_level('WARNING', logger='google_adk'):
+    with mock.patch('opentelemetry.context.set_value') as mock_set_value:
+      with _use_extra_generate_content_attributes(
+          extra_attributes={'span.attr': 'value'},
+          log_only_extra_attributes={USER_ID: 'user_123'},
+      ):
+        pass
+
+  mock_set_value.assert_called_once_with(
+      google_genai.GENERATE_CONTENT_EXTRA_ATTRIBUTES_CONTEXT_KEY,
+      {'span.attr': 'value', USER_ID: 'user_123'},
+  )
+  assert not caplog.records
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    'mode,expect_in_extra,expect_in_log_only',
+    [
+        (None, False, True),
+        ('NO_CONTENT', False, False),
+        ('EVENT_ONLY', False, True),
+        ('SPAN_ONLY', True, False),
+        ('SPAN_AND_EVENT', True, False),
+    ],
+)
+@mock.patch(
+    'google.adk.telemetry.tracing._use_extra_generate_content_attributes'
+)
+async def test_use_inference_span_delegation_respects_adk_store_user_id(
+    mock_use_extra,
+    monkeypatch,
+    mode,
+    expect_in_extra,
+    expect_in_log_only,
+):
+  """Delegated Gemini inference obeys ``ADK_STORE_USER_ID``."""
+  monkeypatch.setattr(
+      'google.adk.telemetry._genai_instrumentor.is_instrumented',
+      lambda: True,
+  )
+  monkeypatch.setenv(
+      'OTEL_SEMCONV_STABILITY_OPT_IN', 'gen_ai_latest_experimental'
+  )
+  if mode is None:
+    monkeypatch.delenv('ADK_STORE_USER_ID', raising=False)
+  else:
+    monkeypatch.setenv('ADK_STORE_USER_ID', mode)
+
+  agent = LlmAgent(name='test_agent', model='gemini-1.5-pro')
+  invocation_context = await _create_invocation_context(agent)
+  llm_request = LlmRequest(
+      model='gemini-1.5-pro',
+      contents=[types.Content(role='user', parts=[types.Part(text='Hello')])],
+  )
+  model_response_event = mock.MagicMock()
+  model_response_event.id = 'event-123'
+
+  async with use_inference_span(
+      llm_request, invocation_context, model_response_event
+  ):
+    pass
+
+  mock_use_extra.assert_called_once()
+  extra_attrs = mock_use_extra.call_args.args[0]
+  log_only_attrs = mock_use_extra.call_args.kwargs['log_only_extra_attributes']
+  assert (USER_ID in extra_attrs) is expect_in_extra
+  assert (USER_ID in log_only_attrs) is expect_in_log_only
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    'mode,expect_on_span,expect_on_log',
+    [
+        ('NO_CONTENT', False, False),
+        ('EVENT_ONLY', False, True),
+        ('SPAN_ONLY', True, False),
+        ('SPAN_AND_EVENT', True, True),
+    ],
+)
+@mock.patch('google.adk.telemetry.tracing.otel_logger')
+@mock.patch('google.adk.telemetry.tracing.tracer')
+async def test_use_inference_span_native_respects_adk_store_user_id(
+    mock_tracer,
+    mock_otel_logger,
+    monkeypatch,
+    mode,
+    expect_on_span,
+    expect_on_log,
+):
+  """Native inference spans and operation-details logs obey ``ADK_STORE_USER_ID``."""
+  monkeypatch.setenv('ADK_TELEMETRY_SCHEMA_VERSION_OPT_IN', '2')
+  monkeypatch.setenv(
+      'OTEL_SEMCONV_STABILITY_OPT_IN', 'gen_ai_latest_experimental'
+  )
+  monkeypatch.setenv('ADK_STORE_USER_ID', mode)
+  monkeypatch.delenv(
+      'OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT', raising=False
+  )
+
+  mock_span = mock.MagicMock()
+  mock_tracer.start_as_current_span.return_value.__enter__.return_value = (
+      mock_span
+  )
+
+  agent = LlmAgent(name='test_agent', model='some-model')
+  invocation_context = await _create_invocation_context(agent)
+  llm_request = LlmRequest(
+      model='some-model',
+      contents=[types.Content(role='user', parts=[types.Part(text='Hello')])],
+  )
+  model_response_event = mock.MagicMock()
+  model_response_event.id = 'event-123'
+
+  async with use_inference_span(
+      llm_request, invocation_context, model_response_event
+  ):
+    pass
+
+  span_set_attrs = {}
+  for call in mock_span.set_attributes.call_args_list:
+    span_set_attrs.update(call.args[0])
+  for call in mock_span.set_attribute.call_args_list:
+    span_set_attrs[call.args[0]] = call.args[1]
+
+  assert (USER_ID in span_set_attrs) is expect_on_span
+  log_record = mock_otel_logger.emit.call_args.args[0]
+  assert (USER_ID in (log_record.attributes or {})) is expect_on_log
+
+
 # ---------------------------------------------------------------------------
 # Tests for _detect_error_in_response
 # ---------------------------------------------------------------------------

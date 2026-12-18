@@ -427,3 +427,44 @@ async def test_adk_records_inference_tokens_when_it_skips_the_instrumentor(
       for point in metric.data.data_points
   ]
   assert (point.count, point.sum) == (1, 10)
+
+
+@pytest.mark.parametrize(
+    "store_user_id_mode,expect_user_id_on_span",
+    [
+        (None, False),
+        ("NO_CONTENT", False),
+        ("EVENT_ONLY", False),
+        ("SPAN_ONLY", True),
+        ("SPAN_AND_EVENT", True),
+    ],
+)
+@pytest.mark.asyncio
+async def test_instrumented_span_records_user_id_when_opted_in(
+    monkeypatch: pytest.MonkeyPatch,
+    provider: TracerProvider,
+    store_user_id_mode: str | None,
+    expect_user_id_on_span: bool,
+) -> None:
+  """``ADK_STORE_USER_ID`` controls ``user.id`` on the instrumentor's span."""
+  monkeypatch.setenv("ADK_TELEMETRY_SCHEMA_VERSION_OPT_IN", "2")
+  monkeypatch.setenv("OTEL_SEMCONV_STABILITY_OPT_IN", _EXPERIMENTAL)
+  if store_user_id_mode is None:
+    monkeypatch.delenv("ADK_STORE_USER_ID", raising=False)
+  else:
+    monkeypatch.setenv("ADK_STORE_USER_ID", store_user_id_mode)
+
+  with _instrumented(monkeypatch, provider) as exporter:
+    await _run_inference(TelemetryConfig())
+
+  gen_ai_spans = [
+      span
+      for span in exporter.get_finished_spans()
+      if span.name.startswith("generate_content")
+  ]
+  assert len(gen_ai_spans) == 1
+  attrs = gen_ai_spans[0].attributes or {}
+  if expect_user_id_on_span:
+    assert attrs.get("user.id") == "test_user"
+  else:
+    assert "user.id" not in attrs
