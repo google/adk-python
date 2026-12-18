@@ -54,9 +54,10 @@ behavior:
   and free of filler."). Write each property as one fair, achievable behavior;
   avoid bundling several requirements into one rubric.
 
-The `rubrics` list must be non-empty. The evaluator still constructs with an
-empty list, so the failure surfaces mid-run: scoring the first eval case raises
-`ValueError: Rubrics are required.`
+The effective rubric list must be non-empty for each case and criterion. The
+criterion-level `rubrics` list can be empty or omitted if the case supplies
+rubrics with the matching `type`, as described below. If neither scope supplies
+a matching rubric, scoring raises `ValueError: Rubrics are required.`
 
 For each invocation the judge is sampled `num_samples` times (here `5`); the
 per-rubric verdicts are combined by majority vote, and the criterion score is the
@@ -84,6 +85,27 @@ case's `EvalCase.rubrics` raises an error: duplicates are not silently
 deduplicated or overridden. Use criterion-level rubrics for expectations shared
 across the whole eval set and per-case rubrics for expectations unique to one
 scenario.
+
+For example, add this `rubrics` field to the `list_bedroom_devices` case in
+`home_automation.evalset.json`, alongside `eval_id` and `conversation`:
+
+```json
+"rubrics": [
+  {
+    "rubric_id": "bedroom_device_state",
+    "type": "FINAL_RESPONSE_QUALITY",
+    "rubric_content": {
+      "text_property": "The response says that device_2 is in the Bedroom and is off."
+    }
+  }
+]
+```
+
+You can then omit `rubrics` from the `rubric_based_final_response_quality_v1`
+criterion in `eval_config.json` to score only this case-specific expectation.
+Keep the tool-use criterion's rubrics: a `FINAL_RESPONSE_QUALITY` rubric does
+not satisfy `rubric_based_tool_use_quality_v1`. A case-level rubric without a
+`type` is filtered out by both criteria.
 
 ### When quality rubrics beat reference matching
 
