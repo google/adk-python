@@ -8609,5 +8609,92 @@ def test_setup_instrumentation_lib_checks_dependency_conflicts(
     assert "Skipping GoogleGenAiSdkInstrumentor" in caplog.text
 
 
+async def _noop_app(scope: dict[str, Any], receive: Any, send: Any) -> None:
+  return None
+
+
+def _make_rewrite_scope(
+    path: str, raw_path: bytes | None = None, scope_type: str = "http"
+) -> dict:
+  """Build a scope the way uvicorn does: decoded path, raw bytes."""
+  if raw_path is None:
+    raw_path = quote(path, safe="/").encode("ascii")
+  return {"type": scope_type, "path": path, "raw_path": raw_path}
+
+
+async def test_default_app_rewrite_leaves_non_ascii_path_alone():
+  """A non-ASCII path must not raise UnicodeEncodeError."""
+  middleware = api_server_module._DefaultAppRewriteMiddleware(
+      _noop_app, "data_agent"
+  )
+  path = "/apps/data_agent/users/u/sessions/s/artifacts/分析报告.md"
+  scope = _make_rewrite_scope(path)
+  expected_raw_path = scope["raw_path"]
+
+  await middleware(scope, None, None)
+
+  assert scope["path"] == path
+  assert scope["raw_path"] == expected_raw_path
+
+
+async def test_default_app_rewrite_prefixes_raw_path_as_bytes():
+  """Rewriting prepends the prefix and keeps the client's encoding."""
+  middleware = api_server_module._DefaultAppRewriteMiddleware(
+      _noop_app, "data_agent"
+  )
+  scope = _make_rewrite_scope(
+      "/users/u/sessions/a~b", b"/users/u/sessions/a%7Eb"
+  )
+
+  await middleware(scope, None, None)
+
+  assert scope["path"] == "/apps/data_agent/users/u/sessions/a~b"
+  assert scope["raw_path"] == b"/apps/data_agent/users/u/sessions/a%7Eb"
+
+
+async def test_default_app_rewrite_keeps_latin1_path_bytes():
+  """A latin-1 character must keep the client's UTF-8 percent-encoding."""
+  middleware = api_server_module._DefaultAppRewriteMiddleware(
+      _noop_app, "data_agent"
+  )
+  scope = _make_rewrite_scope(
+      "/users/u/sessions/é", b"/users/u/sessions/%C3%A9"
+  )
+
+  await middleware(scope, None, None)
+
+  assert scope["path"] == "/apps/data_agent/users/u/sessions/é"
+  assert scope["raw_path"] == b"/apps/data_agent/users/u/sessions/%C3%A9"
+
+
+async def test_default_app_rewrite_handles_websocket_non_ascii_path():
+  """A non-ASCII websocket path must not raise UnicodeEncodeError."""
+  middleware = api_server_module._DefaultAppRewriteMiddleware(
+      _noop_app, "data_agent"
+  )
+  path = "/live/分析报告"
+  scope = _make_rewrite_scope(path, scope_type="websocket")
+  expected_raw_path = scope["raw_path"]
+
+  await middleware(scope, None, None)
+
+  assert scope["path"] == path
+  assert scope["raw_path"] == expected_raw_path
+
+
+async def test_default_app_rewrite_keeps_websocket_latin1_path_bytes():
+  """A latin-1 websocket path must keep the client's percent-encoding."""
+  middleware = api_server_module._DefaultAppRewriteMiddleware(
+      _noop_app, "data_agent"
+  )
+  scope = _make_rewrite_scope("/live/é", scope_type="websocket")
+  expected_raw_path = scope["raw_path"]
+
+  await middleware(scope, None, None)
+
+  assert scope["path"] == "/live/é"
+  assert scope["raw_path"] == expected_raw_path
+
+
 if __name__ == "__main__":
   pytest.main(["-xvs", __file__])
