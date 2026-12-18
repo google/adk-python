@@ -154,10 +154,20 @@ def _get_gcp_logs_exporter(project_id: str) -> LogRecordProcessor:
   default_log_name = os.environ.get(
       _GCP_LOG_NAME_ENV_VARIABLE_NAME, _DEFAULT_LOG_NAME
   )
+  exporter_cls = CloudLoggingExporter
+  if 'force_flush' in getattr(exporter_cls, '__abstractmethods__', ()):
+
+    class _CompatCloudLoggingExporter(CloudLoggingExporter):  # type: ignore[misc]
+      """Adds LogExporter.force_flush required by opentelemetry-sdk 1.45."""
+
+      def force_flush(self, timeout_millis: int = 30000) -> bool:
+        del timeout_millis
+        return True
+
+    exporter_cls = _CompatCloudLoggingExporter
+
   return BatchLogRecordProcessor(
-      CloudLoggingExporter(
-          project_id=project_id, default_log_name=default_log_name
-      ),
+      exporter_cls(project_id=project_id, default_log_name=default_log_name),
   )
 
 

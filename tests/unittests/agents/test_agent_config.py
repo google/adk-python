@@ -650,6 +650,71 @@ def test_third_party_module_reference_is_not_blocked():
   assert result is BaseModel
 
 
+# yaml is a hard, always-installed dependency of adk-python itself (not an
+# optional integration), and ruamel is a common transitive dependency.
+# Both ship exec-capable deserialization entry points.
+_YAML_UNSAFE_LOADER_REFS = [
+    "yaml.unsafe_load",
+    "yaml.load",
+    "yaml.full_load",
+]
+
+_RUAMEL_UNSAFE_LOADER_REFS = [
+    "ruamel.yaml.round_trip_load",
+]
+
+
+@pytest.mark.parametrize(
+    "blocked_ref", _YAML_UNSAFE_LOADER_REFS + _RUAMEL_UNSAFE_LOADER_REFS
+)
+def test_resolve_code_reference_blocks_yaml_and_ruamel_deserialization(
+    blocked_ref: str,
+):
+  """yaml and ruamel's unsafe/full loaders are rejected as code references."""
+  with pytest.raises(ValueError, match="Blocked module reference"):
+    config_agent_utils.resolve_code_reference(CodeConfig(name=blocked_ref))
+
+
+@pytest.mark.parametrize(
+    "blocked_ref", _YAML_UNSAFE_LOADER_REFS + _RUAMEL_UNSAFE_LOADER_REFS
+)
+def test_resolve_tools_blocks_yaml_and_ruamel_deserialization(blocked_ref: str):
+  """yaml and ruamel unsafe/full loaders are rejected as user-defined tools."""
+  from google.adk.tools.tool_configs import ToolConfig
+
+  tool_config = ToolConfig(name=blocked_ref)
+  with pytest.raises(ValueError, match="Blocked module reference"):
+    LlmAgent._resolve_tools([tool_config], "/fake/path.yaml")
+
+
+_YAML_SAFE_LOOKING_REFS = [
+    "yaml.safe_load",
+    "yaml.dump",
+    "yaml.SafeLoader",
+]
+
+_RUAMEL_SAFE_LOOKING_REFS = [
+    "ruamel.yaml.safe_load",
+    "ruamel.yaml.dump",
+]
+
+
+@pytest.mark.parametrize(
+    "blocked_ref", _YAML_SAFE_LOOKING_REFS + _RUAMEL_SAFE_LOOKING_REFS
+)
+def test_harmless_looking_yaml_and_ruamel_references_are_also_blocked(
+    blocked_ref: str,
+):
+  """The whole yaml and ruamel modules are off-limits, not just the scary parts.
+
+  Blocking them in full locks in the module-wide intent and prevents
+  future bypasses if new unsafe loaders are added or if safe-looking names
+  are refactored to resolve differently.
+  """
+  with pytest.raises(ValueError, match="Blocked module reference"):
+    config_agent_utils.resolve_code_reference(CodeConfig(name=blocked_ref))
+
+
 def test_denylist_can_be_disabled():
   """Verify _set_enforce_denylist(False) disables module blocking."""
   config_agent_utils._set_enforce_denylist(False)
@@ -679,3 +744,74 @@ def test_load_config_from_path_blocks_args_when_enforced(tmp_path):
     assert "Blocked key 'args' found" in str(exc_info.value)
   finally:
     config_agent_utils._set_enforce_yaml_key_denylist(False)
+
+
+def test_base_agent_from_config_blocks_args_key_when_enforced(tmp_path: Path):
+  """BaseAgent.from_config also enforces the YAML key denylist when enabled."""
+  from google.adk.agents.llm_agent_config import LlmAgentConfig
+  from google.adk.tools.tool_configs import ToolConfig
+
+  config_agent_utils._set_enforce_yaml_key_denylist(True)
+  try:
+    cfg = LlmAgentConfig(
+        name="my_agent",
+        instruction="test",
+        tools=[ToolConfig(name="my_pkg.tool", args={"x": 1})],
+    )
+    with pytest.raises(ValueError, match="Blocked key 'args' found"):
+      LlmAgent.from_config(cfg, str(tmp_path / "agent.yaml"))
+  finally:
+    config_agent_utils._set_enforce_yaml_key_denylist(False)
+
+
+def test_llm_agent_resolve_tools_blocks_private_builtin_tool():
+  """LlmAgent._resolve_tools rejects underscore-prefixed ADK tool names."""
+  from google.adk.tools.tool_configs import ToolConfig
+
+  with pytest.raises(ValueError, match="Blocked module reference"):
+    LlmAgent._resolve_tools(
+        [ToolConfig(name="_private_builtin")], "/fake/path.yaml"
+    )
+
+
+@pytest.mark.parametrize(
+    "blocked_prefix",
+    [
+        "google.adk.cli",
+        "pydantic._internal",
+        "pydantic.v1",
+    ],
+)
+def test_validate_module_reference_blocks_exact_internal_prefixes(
+    blocked_prefix: str,
+):
+  """Exact CLI and Pydantic-internal package names are blocked."""
+  with pytest.raises(ValueError, match="Blocked module reference"):
+    config_agent_utils._validate_module_reference(blocked_prefix)
+
+
+@pytest.mark.parametrize(
+    "blocked_ref",
+    [
+        "anyio.run_process",
+        "click.edit",
+        "click.launch",
+        "dotenv.load_dotenv",
+        "dotenv.set_key",
+        "graphviz.backend.execute.run_check",
+        "uvicorn.importer.import_from_string",
+        "watchdog.utils.load_class",
+        "pydantic._internal._validators.import_string",
+        "pydantic.v1.utils.import_string",
+        "google.adk.agents.config_agent_utils._set_enforce_denylist",
+        "google.adk.agents.config_agent_utils._set_enforce_yaml_key_denylist",
+        "google.adk.tools.mcp_tool.mcp_toolset._set_allow_config_stdio_servers",
+        "google.adk.cli.built_in_agents.tools.write_files.write_files",
+    ],
+)
+def test_resolve_code_ref_blocks_core_gadgets_and_private_adk(
+    blocked_ref: str,
+):
+  """Core dependency gadgets, CLI internals, and private ADK symbols fail."""
+  with pytest.raises(ValueError, match="Blocked module reference"):
+    config_agent_utils.resolve_code_reference(CodeConfig(name=blocked_ref))

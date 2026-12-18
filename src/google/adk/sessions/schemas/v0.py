@@ -32,6 +32,7 @@ import json
 import logging
 import pickle
 from typing import Any
+from typing import cast
 from typing import Optional
 
 from google.adk.platform import uuid as platform_uuid
@@ -53,6 +54,7 @@ from sqlalchemy.types import PickleType
 from sqlalchemy.types import String
 from sqlalchemy.types import TypeDecorator
 
+from .. import _restricted_pickle
 from .. import _session_util
 from ...events.event import Event
 from ...events.event_actions import EventActions
@@ -89,10 +91,17 @@ def _truncate_str(value: Optional[str], max_length: int) -> Optional[str]:
   return value
 
 
-class DynamicPickleType(TypeDecorator):
-  """Represents a type that can be pickled."""
+class DynamicPickleType(TypeDecorator[object]):  # type: ignore[misc]
+  """Represents a type that can be pickled.
 
-  impl = PickleType
+  Values read back from the database are untrusted input, so they are always
+  unpickled through the restricted unpickler.
+  """
+
+  impl = PickleType(pickler=_restricted_pickle)
+  # Behavior depends only on the dialect, which the compiled cache already
+  # keys on, so statements using this type are safe to cache.
+  cache_ok = True
 
   def load_dialect_impl(self, dialect):
     if dialect.name == "mysql":
@@ -114,7 +123,10 @@ class DynamicPickleType(TypeDecorator):
     """Ensures the raw bytes from the database are unpickled back into a Python object."""
     if value is not None:
       if dialect.name in ("spanner+spanner", "mysql"):
-        return pickle.loads(value)
+        decoded: object = _restricted_pickle.loads(
+            cast("bytes | bytearray", value)
+        )
+        return decoded
     return value
 
 

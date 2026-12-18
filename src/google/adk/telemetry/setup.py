@@ -19,11 +19,9 @@ from dataclasses import field
 import os
 from typing import Optional
 
-from opentelemetry import _events
 from opentelemetry import _logs
 from opentelemetry import metrics
 from opentelemetry import trace
-from opentelemetry.sdk._events import EventLoggerProvider
 from opentelemetry.sdk._logs import LoggerProvider
 from opentelemetry.sdk._logs import LogRecordProcessor
 from opentelemetry.sdk._logs.export import BatchLogRecordProcessor
@@ -36,6 +34,14 @@ from opentelemetry.sdk.resources import Resource
 from opentelemetry.sdk.trace import SpanProcessor
 from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export import BatchSpanProcessor
+
+try:
+  from opentelemetry import _events
+  from opentelemetry.sdk._events import EventLoggerProvider
+except ImportError:
+  # OpenTelemetry 1.45+ removed the deprecated private _events API.
+  _events = None  # type: ignore[assignment]
+  EventLoggerProvider = None  # type: ignore[assignment,misc]
 
 
 @dataclass
@@ -117,9 +123,11 @@ def maybe_set_otel_providers(
     for exporter in log_record_processors:
       new_logger_provider.add_log_record_processor(exporter)
     _logs.set_logger_provider(new_logger_provider)
-    # Add event provider to logger provider to support gen_ai events.
-    event_logger_provider = EventLoggerProvider(new_logger_provider)
-    _events.set_event_logger_provider(event_logger_provider)
+    if _events is not None and EventLoggerProvider is not None:
+      # Add event provider to logger provider to support gen_ai events on
+      # OpenTelemetry < 1.45 where the deprecated _events module still exists.
+      event_logger_provider = EventLoggerProvider(new_logger_provider)
+      _events.set_event_logger_provider(event_logger_provider)
 
 
 def _get_otel_resource() -> Resource:
