@@ -104,11 +104,17 @@ def execute_sql(
           if settings and settings.max_executed_query_result_rows > 0
           else DEFAULT_MAX_EXECUTED_QUERY_RESULT_ROWS
       )
+      truncated = False
       rows_to_read: Iterable[object] = result_set
       if settings and settings.query_result_mode is QueryResultMode.DICT_LIST:
         rows_to_read = result_set.to_dict_list()
 
       for row in rows_to_read:
+        # Only a row beyond the limit proves that the result was cut off; a
+        # result with exactly the limit's rows is complete.
+        if counter <= 0:
+          truncated = True
+          break
         try:
           # if the json serialization of the row succeeds, use it as is
           json.dumps(row)
@@ -117,11 +123,9 @@ def execute_sql(
 
         rows.append(row)
         counter -= 1
-        if counter <= 0:
-          break
 
       result: dict[str, Any] = {"status": "SUCCESS", "rows": rows}
-      if counter <= 0:
+      if truncated:
         result["result_is_likely_truncated"] = True
       return result
   except Exception as ex:
