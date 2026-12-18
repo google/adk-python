@@ -14,6 +14,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import collections
 from collections.abc import Iterator
 import contextlib
@@ -32,6 +33,7 @@ from pydantic import PrivateAttr
 from typing_extensions import override
 
 from ..agents.invocation_context import InvocationContext
+from ..artifacts import artifact_util
 from .base_code_executor import BaseCodeExecutor
 from .code_execution_utils import CodeExecutionInput
 from .code_execution_utils import CodeExecutionResult
@@ -104,8 +106,12 @@ class AgentEngineSandboxCodeExecutor(BaseCodeExecutor):
     agent_engine_resource_name: The resource name of the agent engine to use
       to create the code execution sandbox. Format:
       projects/123/locations/us-central1/reasoningEngines/456
+    artifact_refs: Artifact filenames to load when a session sandbox starts.
+      Use the ``user:`` prefix for user-scoped files. The sandbox sees the
+      filename without the prefix. Changes take effect on sandbox replacement.
   """
 
+  artifact_refs: tuple[str, ...] = ()
   sandbox_resource_name: str | None = None
 
   agent_engine_resource_name: str | None = None
@@ -143,6 +149,17 @@ class AgentEngineSandboxCodeExecutor(BaseCodeExecutor):
     """
     super().__init__(**data)
     self._agent_engine_creation_lock = threading.Lock()
+    if self.artifact_refs and sandbox_resource_name is not None:
+      raise ValueError('artifact_refs requires a per-session sandbox.')
+    names = set()
+    for ref in self.artifact_refs:
+      name = ref.removeprefix('user:')
+      artifact_util.validate_path_segment(name, 'artifact_refs')
+      if '/' in name or '\\' in name or ':' in name:
+        raise ValueError(f'Expected an artifact filename, got {ref!r}.')
+      if name in names:
+        raise ValueError(f'Duplicate sandbox filename: {name!r}.')
+      names.add(name)
 
     # Case 1: sandbox_resource_name is provided.
     if sandbox_resource_name is not None:
@@ -245,12 +262,47 @@ class AgentEngineSandboxCodeExecutor(BaseCodeExecutor):
         else:
           self._session_locks[session_key] = (lock, waiters - 1)
 
+  async def _load_artifact_files(
+      self, invocation_context: InvocationContext
+  ) -> list[dict[str, str | bytes]]:
+    service = invocation_context.artifact_service
+    if service is None:
+      raise ValueError('artifact_refs requires an artifact service.')
+    session = invocation_context.session
+    files: list[dict[str, str | bytes]] = []
+    for ref in self.artifact_refs:
+      part = await service.load_artifact(
+          app_name=session.app_name,
+          user_id=session.user_id,
+          session_id=session.id,
+          filename=ref,
+      )
+      if part is None:
+        raise FileNotFoundError(f'Artifact {ref!r} was not found.')
+      blob = part.inline_data
+      if blob is None or blob.data is None:
+        raise ValueError(f'Artifact {ref!r} must contain inline bytes.')
+      # The Agent Platform SDK reads mimeType when constructing file chunks.
+      files.append({
+          'name': ref.removeprefix('user:'),
+          'content': blob.data,
+          'mimeType': blob.mime_type or 'application/octet-stream',
+      })
+    return files
+
   @override
   def execute_code(
       self,
       invocation_context: InvocationContext,
       code_execution_input: CodeExecutionInput,
   ) -> CodeExecutionResult:
+    if self.artifact_refs and code_execution_input.input_files:
+      names = {ref.removeprefix('user:') for ref in self.artifact_refs}
+      for file in code_execution_input.input_files:
+        if file.name in names:
+          raise ValueError(
+              f'Input file would overwrite artifact {file.name!r}.'
+          )
     if (
         self.sandbox_resource_name is None
         and self.agent_engine_resource_name is None
@@ -315,6 +367,12 @@ class AgentEngineSandboxCodeExecutor(BaseCodeExecutor):
               raise
 
         if create_new_sandbox:
+          # ADK runs the synchronous executor on a worker thread.
+          artifacts = (
+              asyncio.run(self._load_artifact_files(invocation_context))
+              if self.artifact_refs
+              else []
+          )
           # Create a new sandbox and assign it to sandbox_name.
           operation = self._get_api_client().sandboxes.create(
               spec={'code_execution_environment': {}},
@@ -332,6 +390,13 @@ class AgentEngineSandboxCodeExecutor(BaseCodeExecutor):
               cast(str, operation.response.name),
               self.agent_engine_resource_name,
           )
+          # Publish the binding only after the first request has uploaded
+          # its files. Concurrent callers must not see an empty sandbox.
+          first_result = None
+          if artifacts:
+            first_result = self._execute_in_sandbox(
+                sandbox_name, code_execution_input, artifacts
+            )
           if _belongs_to_agent_engine(
               sandbox_name, self.agent_engine_resource_name
           ):
@@ -341,19 +406,29 @@ class AgentEngineSandboxCodeExecutor(BaseCodeExecutor):
               if len(self._sandboxes_by_session) > _MAX_REMEMBERED_SESSIONS:
                 self._sandboxes_by_session.popitem(last=False)
 
-    # Execute the code.
+          if first_result is not None:
+            return first_result
+
+    assert sandbox_name is not None
+    return self._execute_in_sandbox(sandbox_name, code_execution_input)
+
+  def _execute_in_sandbox(
+      self,
+      sandbox_name: str,
+      code_execution_input: CodeExecutionInput,
+      artifacts: list[dict[str, str | bytes]] | None = None,
+  ) -> CodeExecutionResult:
     input_data: dict[str, object] = {
         'code': code_execution_input.code,
     }
-    if code_execution_input.input_files:
-      input_data['files'] = [
-          {
-              'name': f.name,
-              'content': f.content,
-              'mime_type': f.mime_type,
-          }
-          for f in code_execution_input.input_files
-      ]
+    files = [
+        {'name': f.name, 'content': f.content, 'mime_type': f.mime_type}
+        for f in code_execution_input.input_files
+    ]
+    if artifacts:
+      files.extend(artifacts)
+    if files:
+      input_data['files'] = files
 
     code_execution_response = self._get_api_client().sandboxes.execute_code(
         name=sandbox_name,
