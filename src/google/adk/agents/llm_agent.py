@@ -284,7 +284,7 @@ class LlmAgent(BaseAgent, abc.ABC):
   DEFAULT_MODEL: ClassVar[str] = 'gemini-3.5-flash'
   """System default model used when no model is set on an agent."""
 
-  DEFAULT_LIVE_MODEL: ClassVar[str] = 'gemini-live-2.5-flash-native-audio'
+  DEFAULT_LIVE_MODEL: ClassVar[str] = 'gemini-3.8-live'
   """System default model used for live mode when no model is set on an agent."""
 
   _default_model: ClassVar[str | BaseLlm] = DEFAULT_MODEL
