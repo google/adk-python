@@ -5436,3 +5436,178 @@ class TestCreateInteractionsWaitsForPending:
     assert not api_client.get_calls
     assert len(responses) == 1
     assert responses[0].content.parts[0].text == 'Sunny in Tokyo.'
+
+
+class TestDebugLogGuards:
+  """Debug log builders are skipped when DEBUG logging is disabled."""
+
+  async def test_streaming_skips_log_builders_when_debug_disabled(
+      self, monkeypatch, caplog
+  ):
+    """Streaming skips request and SSE event log builders below DEBUG."""
+    req_calls = 0
+    event_calls = 0
+    orig_req = interactions_utils.build_interactions_request_log
+    orig_event = interactions_utils.build_interactions_event_log
+
+    def spy_req(*args, **kwargs):
+      nonlocal req_calls
+      req_calls += 1
+      return orig_req(*args, **kwargs)
+
+    def spy_event(*args, **kwargs):
+      nonlocal event_calls
+      event_calls += 1
+      return orig_event(*args, **kwargs)
+
+    monkeypatch.setattr(
+        interactions_utils, 'build_interactions_request_log', spy_req
+    )
+    monkeypatch.setattr(
+        interactions_utils, 'build_interactions_event_log', spy_event
+    )
+
+    events = [
+        StepDelta(index=0, delta=interactions.TextDelta(text='Hello')),
+        StepDelta(index=0, delta=interactions.TextDelta(text=' world')),
+    ]
+    api_client = _FakeApiClient(events=events)
+    llm_request = LlmRequest(
+        model='gemini-2.5-flash',
+        contents=[
+            types.Content(role='user', parts=[types.Part.from_text(text='hi')])
+        ],
+    )
+
+    with caplog.at_level(logging.INFO, logger=interactions_utils.logger.name):
+      await _drain(
+          interactions_utils.generate_content_via_interactions(
+              api_client, llm_request, stream=True
+          )
+      )
+
+    assert req_calls == 0
+    assert event_calls == 0
+
+  async def test_streaming_builds_logs_when_debug_enabled(
+      self, monkeypatch, caplog
+  ):
+    """Streaming invokes request and SSE event log builders at DEBUG."""
+    req_calls = 0
+    event_calls = 0
+    orig_req = interactions_utils.build_interactions_request_log
+    orig_event = interactions_utils.build_interactions_event_log
+
+    def spy_req(*args, **kwargs):
+      nonlocal req_calls
+      req_calls += 1
+      return orig_req(*args, **kwargs)
+
+    def spy_event(*args, **kwargs):
+      nonlocal event_calls
+      event_calls += 1
+      return orig_event(*args, **kwargs)
+
+    monkeypatch.setattr(
+        interactions_utils, 'build_interactions_request_log', spy_req
+    )
+    monkeypatch.setattr(
+        interactions_utils, 'build_interactions_event_log', spy_event
+    )
+
+    events = [
+        StepDelta(index=0, delta=interactions.TextDelta(text='Hello')),
+        StepDelta(index=0, delta=interactions.TextDelta(text=' world')),
+    ]
+    api_client = _FakeApiClient(events=events)
+    llm_request = LlmRequest(
+        model='gemini-2.5-flash',
+        contents=[
+            types.Content(role='user', parts=[types.Part.from_text(text='hi')])
+        ],
+    )
+
+    with caplog.at_level(logging.DEBUG, logger=interactions_utils.logger.name):
+      await _drain(
+          interactions_utils.generate_content_via_interactions(
+              api_client, llm_request, stream=True
+          )
+      )
+
+    assert req_calls == 1
+    assert event_calls == len(events)
+    assert any(
+        r.levelno == logging.DEBUG
+        and 'Interactions SSE Event: step.delta' in r.getMessage()
+        for r in caplog.records
+    )
+
+  async def test_non_streaming_and_polling_skip_response_log_when_debug_disabled(
+      self, monkeypatch, caplog, recorded_sleeps
+  ):
+    """Non-streaming and polling skip response log builder below DEBUG."""
+    del recorded_sleeps
+    resp_calls = 0
+    orig_resp = interactions_utils.build_interactions_response_log
+
+    def spy_resp(*args, **kwargs):
+      nonlocal resp_calls
+      resp_calls += 1
+      return orig_resp(*args, **kwargs)
+
+    monkeypatch.setattr(
+        interactions_utils, 'build_interactions_response_log', spy_resp
+    )
+
+    api_client = _FakeApiClient(
+        interaction=_interaction_with_status('queued'),
+        poll_results=[
+            _interaction_with_status('completed', text='Sunny in Tokyo.')
+        ],
+    )
+
+    with caplog.at_level(logging.INFO, logger=interactions_utils.logger.name):
+      await _drain(
+          interactions_utils._create_interactions(
+              api_client,
+              create_kwargs={'model': 'gemini-2.5-flash'},
+              stream=False,
+          )
+      )
+
+    assert resp_calls == 0
+
+  async def test_non_streaming_and_polling_build_response_logs_when_debug_enabled(
+      self, monkeypatch, caplog, recorded_sleeps
+  ):
+    """Non-streaming and polling invoke response log builder at DEBUG."""
+    del recorded_sleeps
+    resp_calls = 0
+    orig_resp = interactions_utils.build_interactions_response_log
+
+    def spy_resp(*args, **kwargs):
+      nonlocal resp_calls
+      resp_calls += 1
+      return orig_resp(*args, **kwargs)
+
+    monkeypatch.setattr(
+        interactions_utils, 'build_interactions_response_log', spy_resp
+    )
+
+    api_client = _FakeApiClient(
+        interaction=_interaction_with_status('queued'),
+        poll_results=[
+            _interaction_with_status('completed', text='Sunny in Tokyo.')
+        ],
+    )
+
+    with caplog.at_level(logging.DEBUG, logger=interactions_utils.logger.name):
+      await _drain(
+          interactions_utils._create_interactions(
+              api_client,
+              create_kwargs={'model': 'gemini-2.5-flash'},
+              stream=False,
+          )
+      )
+
+    assert resp_calls == 2
