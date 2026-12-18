@@ -35,6 +35,7 @@ from . import _session_util
 from ..events.event import Event
 from ..events.event_actions import EventActions
 from ..events.event_actions import EventCompaction
+from ..utils._event_loop_cache import aclose_client
 from ..utils._event_loop_cache import per_loop_value
 from ..utils._google_client_headers import merge_tracking_http_options
 from ..utils.vertex_ai_utils import get_express_mode_api_key
@@ -635,7 +636,12 @@ class VertexAiSessionService(BaseSessionService):
     Returns:
       An API client for the given project and location or express mode api key.
     """
-    return per_loop_value(self, '_api_client_per_loop', self._build_api_client)
+    return per_loop_value(
+        self,
+        '_api_client_per_loop',
+        self._build_api_client,
+        on_close=aclose_client,
+    )
 
   def _build_api_client(self) -> agentplatform.AsyncClient:
     """Instantiates an API client for the given project and location.

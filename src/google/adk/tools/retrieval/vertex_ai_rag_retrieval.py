@@ -26,6 +26,7 @@ from google.genai import types
 from typing_extensions import override
 
 from ...models.llm_request import LlmRequest
+from ...utils._event_loop_cache import aclose_client
 from ...utils._event_loop_cache import per_loop_value
 from ...utils.model_name_utils import is_gemini_model
 from ...utils.model_name_utils import is_gemini_model_id_check_disabled
@@ -193,7 +194,12 @@ class VertexAiRagRetrieval(BaseRetrievalTool):
     project, location = self._project_and_location()
 
     clients: dict[tuple[str | None, str | None], agentplatform.AsyncClient] = (
-        per_loop_value(self, "_api_clients_per_loop", dict)
+        per_loop_value(
+            self,
+            "_api_clients_per_loop",
+            dict,
+            on_close=_aclose_clients,
+        )
     )
     client = clients.get((project, location))
     if client is None:
@@ -215,3 +221,18 @@ class VertexAiRagRetrieval(BaseRetrievalTool):
         if not contexts
         else [context.text for context in contexts if context.text is not None]
     )
+
+
+async def _aclose_clients(
+    clients: dict[tuple[str | None, str | None], Any],
+) -> None:
+  """Closes every cached async client created for the shutting-down loop."""
+  first_error: BaseException | None = None
+  for client in list(clients.values()):
+    try:
+      await aclose_client(client)
+    except BaseException as exc:  # pylint: disable=broad-except
+      if first_error is None:
+        first_error = exc
+  if first_error is not None:
+    raise first_error

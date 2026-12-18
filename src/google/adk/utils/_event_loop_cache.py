@@ -17,8 +17,10 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import AsyncGenerator
 from collections.abc import Callable
 from functools import cached_property
+import inspect
 import threading
 from typing import Any
 from typing import cast
@@ -27,7 +29,51 @@ from typing import TYPE_CHECKING
 from typing import TypeVar
 import weakref
 
+_OwnerT = TypeVar('_OwnerT')
 _T = TypeVar('_T')
+
+
+async def aclose_client(client: object) -> None:
+  """Awaits ``client.aclose()`` when the client provides an async closer."""
+  aclose = getattr(client, 'aclose', None)
+  if callable(aclose):
+    result = aclose()
+    if inspect.isawaitable(result):
+      await result
+
+
+async def _run_on_loop_shutdown(
+    close: Callable[[], Any],
+    on_finished: Callable[[], None],
+) -> AsyncGenerator[None, None]:
+  try:
+    yield
+  finally:
+    on_finished()
+    result = close()
+    if inspect.isawaitable(result):
+      await result
+
+
+def _register_loop_shutdown(
+    close: Callable[[], Any],
+    on_finished: Callable[[], None],
+) -> AsyncGenerator[None, None]:
+  """Starts an async generator on the running loop to run ``close`` at shutdown.
+
+  ``asyncio.run()`` awaits ``loop.shutdown_asyncgens()`` before closing the
+  loop, which finalizes every started generator still referenced. Advancing
+  the generator synchronously to its initial ``yield`` registers it with the
+  running loop immediately (even if the caller returns without another
+  ``await``), without spawning a task that might be cancelled before running.
+  """
+  lifetime = _run_on_loop_shutdown(close, on_finished)
+  step = lifetime.__anext__()
+  try:
+    step.send(None)
+  except StopIteration:
+    pass
+  return lifetime
 
 
 class _NoRunningLoop:
@@ -80,6 +126,9 @@ class _PerLoopCache(Generic[_T]):
     self._build_locks: weakref.WeakKeyDictionary[Any, threading.Lock] = (
         weakref.WeakKeyDictionary()
     )
+    self._lifetimes: weakref.WeakKeyDictionary[
+        Any, AsyncGenerator[None, None]
+    ] = weakref.WeakKeyDictionary()
 
   def __reduce__(self) -> tuple[type[_PerLoopCache[Any]], tuple[()]]:
     """Copies and pickles as an empty cache.
@@ -90,7 +139,12 @@ class _PerLoopCache(Generic[_T]):
     """
     return (_PerLoopCache, ())
 
-  def get(self, build: Callable[[], _T]) -> _T:
+  def get(
+      self,
+      build: Callable[[], _T],
+      *,
+      on_close: Callable[[_T], Any] | None = None,
+  ) -> _T:
     """Returns the value for the running loop, calling ``build`` on a miss."""
     try:
       loop: Any = asyncio.get_running_loop()
@@ -114,10 +168,10 @@ class _PerLoopCache(Generic[_T]):
     with self._lock:
       if loop in self._values:
         return self._values[loop]
-      # Dropping an entry runs no disposal hook. An entry is only dropped once
-      # its loop is closed or already collected, and neither state can run the
-      # asynchronous teardown a client would need; the value releases its
-      # sockets when it is itself collected.
+      # Dropping a stale entry runs no disposal hook here: its loop is already
+      # closed and cannot run asynchronous teardown. Entries with ``on_close``
+      # run their teardown earlier on their owning loop during
+      # ``shutdown_asyncgens()``; this sweep catches loops closed without it.
       #
       # Iterate the mapping itself rather than its underlying table: that
       # defers the collection callbacks, which fire on whichever thread
@@ -128,6 +182,7 @@ class _PerLoopCache(Generic[_T]):
           if key is not _NO_RUNNING_LOOP and key.is_closed()
       ]:
         del self._values[stale]
+        self._lifetimes.pop(stale, None)
       build_lock = self._build_locks.setdefault(loop, threading.Lock())
 
     # Two threads missing the same key at once would otherwise each build a
@@ -138,8 +193,31 @@ class _PerLoopCache(Generic[_T]):
       if loop in self._values:
         return self._values[loop]
       built = build()
+      lifetime: AsyncGenerator[None, None] | None = None
+      if on_close is not None and loop is not _NO_RUNNING_LOOP:
+        loop_ref = weakref.ref(loop)
+
+        def _release() -> None:
+          owner_loop = loop_ref()
+          if owner_loop is None:
+            return
+          with self._lock:
+            if owner_loop in self._values and self._values[owner_loop] is built:
+              del self._values[owner_loop]
+            if (
+                owner_loop in self._lifetimes
+                and self._lifetimes[owner_loop] is lifetime
+            ):
+              del self._lifetimes[owner_loop]
+
+        lifetime = _register_loop_shutdown(
+            lambda: on_close(built),
+            _release,
+        )
       with self._lock:
         self._values[loop] = built
+        if lifetime is not None:
+          self._lifetimes[loop] = lifetime
       return built
 
 
@@ -157,7 +235,13 @@ def _cache_for(owner: Any, key: str) -> _PerLoopCache[Any]:
   return cast('_PerLoopCache[Any]', cache)
 
 
-def per_loop_value(owner: Any, key: str, build: Callable[[], _T]) -> _T:
+def per_loop_value(
+    owner: Any,
+    key: str,
+    build: Callable[[], _T],
+    *,
+    on_close: Callable[[_T], Any] | None = None,
+) -> _T:
   """Returns a value for ``owner``, built once per running event loop.
 
   Args:
@@ -165,12 +249,15 @@ def per_loop_value(owner: Any, key: str, build: Callable[[], _T]) -> _T:
     key: The ``owner.__dict__`` entry holding the cache. Must not collide with a
       field name.
     build: Called to produce the value when the running loop has none.
+    on_close: Optional callback run with the cached value on its owning loop
+      during ``loop.shutdown_asyncgens()``. If it returns an awaitable, it is
+      awaited. Ignored when built with no running loop.
 
   Returns:
     The value belonging to the running event loop.
   """
   cache: _PerLoopCache[_T] = _cache_for(owner, key)
-  return cache.get(build)
+  return cache.get(build, on_close=on_close)
 
 
 if TYPE_CHECKING:
@@ -181,6 +268,13 @@ if TYPE_CHECKING:
   # recognizes only ``functools.cached_property`` itself, not a subclass of it.
   # Declaring the alias keeps every such override valid.
   PerLoopCachedProperty = cached_property
+
+  def per_loop_cached_property(
+      *,
+      on_close: Callable[[_OwnerT, _T], Any] | None = None,
+  ) -> Callable[[Callable[[_OwnerT], _T]], cached_property[_T]]:
+    ...
+
 else:
 
   class PerLoopCachedProperty(cached_property):
@@ -206,9 +300,37 @@ else:
     ``cached_property`` by module name rather than by type.
     """
 
+    def __init__(
+        self,
+        func: Callable[[Any], Any],
+        *,
+        on_close: Callable[[Any, Any], Any] | None = None,
+    ) -> None:
+      super().__init__(func)
+      self._on_close = on_close
+
     def __get__(self, instance, owner=None):
       if instance is None:
         return self
-      return per_loop_value(
-          instance, f'_per_loop_{self.attrname}', lambda: self.func(instance)
+      on_close = (
+          None
+          if self._on_close is None
+          else lambda value: self._on_close(instance, value)
       )
+      return per_loop_value(
+          instance,
+          f'_per_loop_{self.attrname}',
+          lambda: self.func(instance),
+          on_close=on_close,
+      )
+
+  def per_loop_cached_property(
+      *,
+      on_close: Callable[[Any, Any], Any] | None = None,
+  ) -> Callable[[Callable[[Any], Any]], PerLoopCachedProperty]:
+    """Returns a ``PerLoopCachedProperty`` decorator with shutdown cleanup."""
+
+    def _decorate(func: Callable[[Any], Any]) -> PerLoopCachedProperty:
+      return PerLoopCachedProperty(func, on_close=on_close)
+
+    return _decorate
