@@ -677,7 +677,7 @@ class _BearerAuthMiddleware:
   def __init__(
       self,
       app: Any,
-      token: Optional[str] = None,
+      token: str | None = None,
       *,
       exempt_trigger_routes: bool = False,
   ) -> None:
@@ -710,7 +710,7 @@ class _BearerAuthMiddleware:
       await self._app(scope, receive, send)
       return
 
-    auth_header: Optional[str] = None
+    auth_header: str | None = None
     for candidate_name, candidate_value in scope.get("headers", []):
       if candidate_name.lower() == b"authorization":
         auth_header = candidate_value.decode("latin-1")
