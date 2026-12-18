@@ -250,9 +250,15 @@ async def _render_with_jinja2(
       )
     return _artifact_to_text(artifact, filename)
 
+  class _ConditionalStrictUndefined(jinja2.StrictUndefined):
+    """StrictUndefined that evaluates to False in boolean/conditional checks."""
+
+    def __bool__(self) -> bool:
+      return False
+
   env = SandboxedEnvironment(
       enable_async=True,
-      undefined=jinja2.StrictUndefined,
+      undefined=_ConditionalStrictUndefined,
       autoescape=False,
   )
   jinja_template = env.from_string(template)
