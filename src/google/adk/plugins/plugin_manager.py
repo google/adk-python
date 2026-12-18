@@ -31,12 +31,14 @@ from .base_plugin import BasePlugin
 if TYPE_CHECKING:
   from ..agents.base_agent import BaseAgent
   from ..agents.callback_context import CallbackContext
+  from ..agents.context import Context
   from ..agents.invocation_context import InvocationContext
   from ..events.event import Event
   from ..models.llm_request import LlmRequest
   from ..models.llm_response import LlmResponse
   from ..tools.base_tool import BaseTool
   from ..tools.tool_context import ToolContext
+  from ..workflow._base_node import BaseNode
 
 # A type alias for the names of the available plugin callbacks.
 # This helps with static analysis and prevents typos when calling run_callbacks.
@@ -45,6 +47,8 @@ PluginCallbackName = Literal[
     "before_run_callback",
     "after_run_callback",
     "on_event_callback",
+    "before_node_callback",
+    "after_node_callback",
     "before_agent_callback",
     "after_agent_callback",
     "before_tool_callback",
@@ -181,6 +185,20 @@ class PluginManager:
         "on_event_callback",
         invocation_context=invocation_context,
         event=event,
+    )
+
+  async def run_before_node_callback(
+      self, *, node: BaseNode, ctx: Context
+  ) -> None:
+    """Runs the before hook for a node attempt."""
+    await self._run_callbacks("before_node_callback", node=node, ctx=ctx)
+
+  async def run_after_node_callback(
+      self, *, node: BaseNode, ctx: Context
+  ) -> None:
+    """Notifies plugins when a node attempt ends."""
+    await self._run_notification_callbacks(
+        "after_node_callback", node=node, ctx=ctx
     )
 
   async def run_before_agent_callback(
