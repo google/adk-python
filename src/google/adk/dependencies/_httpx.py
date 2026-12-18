@@ -74,11 +74,12 @@ class PortableTimeout(Timeout, tuple[float | None, ...]):
   client factory is written against one major and stays there. So a timeout
   handed to such a factory can reach the wrong constructor. Each major's
   `Timeout` recognizes its own class, falls back to a four-item tuple, and
-  otherwise stores whatever it was handed whole as all four fields. A foreign
-  `Timeout` therefore lands in that last branch and only fails much later, as
-  arithmetic on the first request. Being both classes at once, this takes the
-  first branch at home and the tuple branch abroad, and loses nothing either
-  way.
+  otherwise handles whatever it was handed in a last branch. A foreign
+  `Timeout` lands in that branch. There `httpx` and `httpx2` before 2.17 store
+  it whole as all four fields, which only fails much later, as arithmetic on
+  the first request, and `httpx2` from 2.17 raises a `TypeError`. Being both
+  classes at once, this takes the first branch at home and the tuple branch
+  abroad, and loses nothing either way.
   """
 
   def __new__(cls, timeout: Timeout) -> PortableTimeout:
