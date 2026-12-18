@@ -89,10 +89,12 @@ from google.adk.models.llm_request import LlmRequest
 from google.adk.models.llm_response import LlmResponse
 from google.adk.utils._schema_utils import enforce_strict_openai_schema
 from google.genai import types
+from jsonschema import Draft202012Validator
 import litellm
 from litellm import ChatCompletionAssistantMessage
 from litellm import ChatCompletionMessageToolCall
 from litellm import Function
+from litellm.llms.vertex_ai.gemini import vertex_and_google_ai_studio_gemini
 from litellm.types.utils import ChatCompletionDeltaToolCall
 from litellm.types.utils import Choices
 from litellm.types.utils import Delta
@@ -337,6 +339,54 @@ def test_to_litellm_response_format_handles_model_dump_object():
 
   assert formatted["type"] == "json_object"
   assert formatted["response_schema"] == schema_obj.model_dump()
+
+
+def test_nullable_object_response_schema_keeps_strict_validation():
+  """Nullable objects keep strict object constraints in the non-null branch."""
+  schema = types.Schema(
+      type=types.Type.OBJECT,
+      properties={
+          "details": types.Schema(
+              type=types.Type.OBJECT,
+              nullable=True,
+              properties={"name": types.Schema(type=types.Type.STRING)},
+          )
+      },
+  )
+
+  formatted = _to_litellm_response_format(schema, model="gpt-4o-mini")
+
+  validator = Draft202012Validator(formatted["json_schema"]["schema"])
+  assert validator.is_valid({"details": None})
+  assert validator.is_valid({"details": {"name": "Paris"}})
+  assert not validator.is_valid({"details": {}})
+  assert not validator.is_valid({"details": {"name": "Paris", "extra": 1}})
+  assert schema.properties["details"].nullable is True
+
+
+@pytest.mark.parametrize("use_json_schema", [False, True])
+def test_tool_parameters_preserve_nullable_values(use_json_schema):
+  """Both declaration formats advertise null as a valid tool argument."""
+  schema = types.Schema(
+      type=types.Type.OBJECT,
+      properties={"city": types.Schema(type=types.Type.STRING, nullable=True)},
+      required=["city"],
+  )
+  declaration = types.FunctionDeclaration(name="weather")
+  if use_json_schema:
+    declaration.parameters_json_schema = schema.model_dump(
+        by_alias=True, exclude_none=True, mode="json"
+    )
+  else:
+    declaration.parameters = schema
+
+  tool = _function_declaration_to_tool_param(declaration)
+
+  validator = Draft202012Validator(tool["function"]["parameters"])
+  assert validator.is_valid({"city": None})
+  assert validator.is_valid({"city": "Paris"})
+  assert not validator.is_valid({"city": 7})
+  assert schema.properties["city"].nullable is True
 
 
 def test_to_litellm_response_format_handles_genai_schema_instance():
@@ -15055,6 +15105,166 @@ def test_unsupported_output_schema_warns_and_skips_format(
   assert _to_litellm_response_format(schema, model) is None
   assert _prepare_litellm_response_format(schema, model) == (None, False)
   assert "Unsupported response_schema type" in caplog.text
+
+
+
+def test_strict_nullable_object_type_list_requires_all_properties():
+  """Nullable objects retain strict constraints without moving properties."""
+  schema = {
+      "type": ["object", "null"],
+      "properties": {"name": {"type": ["string", "null"]}},
+  }
+
+  enforce_strict_openai_schema(schema)
+
+  assert schema["required"] == ["name"]
+  assert schema["additionalProperties"] is False
+  validator = Draft202012Validator(schema)
+  assert validator.is_valid(None)
+  assert validator.is_valid({"name": None})
+  assert not validator.is_valid({})
+  assert not validator.is_valid({"name": "Paris", "extra": 1})
+
+
+def _nullable_lookup_request() -> LlmRequest:
+  """A request whose tool parameters and response schema are nullable."""
+  schema = types.Schema(
+      type=types.Type.OBJECT,
+      properties={
+          "city": types.Schema(type=types.Type.STRING, nullable=True),
+          "choice": types.Schema(
+              type=types.Type.STRING, nullable=True, enum=["x", "y"]
+          ),
+      },
+  )
+  return LlmRequest(
+      config=types.GenerateContentConfig(
+          tools=[
+              types.Tool(
+                  function_declarations=[
+                      types.FunctionDeclaration(
+                          name="lookup",
+                          parameters=schema,
+                      )
+                  ]
+              )
+          ],
+          response_schema=schema,
+      )
+  )
+
+
+def _set_proxy_switch(monkeypatch, proxy_switch: str | None) -> None:
+  """Turns on LiteLLM's global proxy switch the way `proxy_switch` names."""
+  if proxy_switch == "env":
+    monkeypatch.setenv("USE_LITELLM_PROXY", "true")
+  elif proxy_switch == "module":
+    monkeypatch.setattr(litellm, "use_litellm_proxy", True)
+
+
+@pytest.mark.parametrize("proxy_switch", [None, "env", "module"])
+@pytest.mark.parametrize(
+    ("model", "custom_llm_provider"),
+    [
+        ("gemini/gemini-2.5-flash", None),
+        ("vertex_ai/gemini-2.5-flash", None),
+        ("litellm_proxy/vertex_ai/gemini-2.5-flash", None),
+        ("vertex_ai_beta/gemini-2.5-flash", None),
+        ("gemini/gemma-3-27b-it", None),
+        ("gemini-2.5-flash", "vertex_ai"),
+        ("gemini-2.5-flash", None),
+        ("litellm_proxy/gemini-2.5-flash", None),
+        ("gemini-2.5-flash", "litellm_proxy"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_nullable_provider_payload(
+    model, custom_llm_provider, proxy_switch, mock_client, monkeypatch, capsys
+):
+  """Gemini preserves nullable enums through LiteLLM's own transformation."""
+  _set_proxy_switch(monkeypatch, proxy_switch)
+  client = LiteLlm(
+      model=model,
+      llm_client=mock_client,
+      custom_llm_provider=custom_llm_provider,
+  )
+  capsys.readouterr()
+
+  async for _ in client.generate_content_async(_nullable_lookup_request()):
+    pass
+
+  assert capsys.readouterr().out == ""
+  payload = mock_client.acompletion_mock.call_args.kwargs
+  config = vertex_and_google_ai_studio_gemini.VertexGeminiConfig()
+  tools = config._map_function(payload["tools"], {})
+  optional_params = {}
+  config.apply_response_schema_transformation(
+      payload["response_format"], optional_params, model.rsplit("/", 1)[-1]
+  )
+  response = optional_params.get("response_json_schema") or (
+      optional_params["response_schema"]
+  )
+  for result in (
+      tools[0]["function_declarations"][0]["parameters"],
+      response,
+  ):
+    assert result["properties"]["city"]["nullable"] is True
+    assert result["properties"]["choice"]["nullable"] is True
+    assert result["properties"]["choice"]["enum"] == ["x", "y"]
+
+
+@pytest.mark.parametrize(
+    ("model", "custom_llm_provider", "proxy_switch"),
+    [
+        ("openai/gpt-4o-mini", None, None),
+        ("openai/gpt-4o-mini", None, "module"),
+        ("litellm_proxy/my-alias", None, None),
+        ("my-alias", "litellm_proxy", None),
+        ("my-alias", None, "env"),
+        ("my-alias", None, "module"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_nullable_openai_payload_uses_type_lists(
+    model, custom_llm_provider, proxy_switch, mock_client, monkeypatch, capsys
+):
+  """Non-Gemini routes and unknown aliases get type lists, printing nothing."""
+  _set_proxy_switch(monkeypatch, proxy_switch)
+  client = LiteLlm(
+      model=model,
+      llm_client=mock_client,
+      custom_llm_provider=custom_llm_provider,
+  )
+  capsys.readouterr()
+
+  async for _ in client.generate_content_async(_nullable_lookup_request()):
+    pass
+
+  assert capsys.readouterr().out == ""
+  payload = mock_client.acompletion_mock.call_args.kwargs
+  parameters = payload["tools"][0]["function"]["parameters"]
+  response = payload["response_format"]["json_schema"]["schema"]
+  for result in (parameters, response):
+    assert result["properties"]["city"]["type"] == ["string", "null"]
+    assert result["properties"]["choice"]["enum"] == ["x", "y", None]
+    assert "nullable" not in result["properties"]["choice"]
+
+
+@pytest.mark.asyncio
+async def test_nullable_tool_payload_follows_provider_override(mock_client):
+  """A non-proxy `custom_llm_provider` decides the route over the prefix."""
+  client = LiteLlm(
+      model="gemini/gemini-2.5-flash",
+      llm_client=mock_client,
+      custom_llm_provider="openai",
+  )
+
+  async for _ in client.generate_content_async(_nullable_lookup_request()):
+    pass
+
+  payload = mock_client.acompletion_mock.call_args.kwargs
+  city = payload["tools"][0]["function"]["parameters"]["properties"]["city"]
+  assert city == {"type": ["string", "null"]}
 
 
 def test_append_fallback_user_content_skips_transient_content():

@@ -15,8 +15,11 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Iterator
 from collections.abc import Mapping
 from collections.abc import MutableMapping
+import contextlib
+import contextvars
 from typing import Any
 
 from google.adk.platform import uuid as platform_uuid
@@ -60,6 +63,12 @@ from .run_config import RunConfig
 # Queue item shapes: (Event, processed_signal), (None, processed_signal) flush
 # barrier from NodeRunner._wait_for_enqueued_events, or (done_sentinel, None).
 _EventQueueItem = tuple[object, asyncio.Event | None]
+
+# (session state dict, keys) pairs collecting the state_delta keys of events
+# appended to that session while a node awaits a child run.
+_STATE_WRITE_TRACKERS: contextvars.ContextVar[
+    tuple[tuple[dict[str, Any], set[str]], ...]
+] = contextvars.ContextVar("adk_state_write_trackers", default=())
 
 
 class LlmCallsLimitExceededError(Exception):
@@ -564,9 +573,27 @@ class InvocationContext(BaseModel):
       await self._event_queue.put((event, None))
     else:
       # Non-partial events: block until main loop appends to session.
+      # Captured before append_event trims temp: keys from state_delta.
+      written_keys = tuple(event.actions.state_delta)
       processed = asyncio.Event()
       await self._event_queue.put((event, processed))
       await processed.wait()
+      if written_keys:
+        for state, keys in _STATE_WRITE_TRACKERS.get():
+          if state is self.session.state:
+            keys.update(written_keys)
+
+  @contextlib.contextmanager
+  def _track_state_writes(self) -> Iterator[set[str]]:
+    """Collects state_delta keys of events appended to this session."""
+    written: set[str] = set()
+    token = _STATE_WRITE_TRACKERS.set(
+        _STATE_WRITE_TRACKERS.get() + ((self.session.state, written),)
+    )
+    try:
+      yield written
+    finally:
+      _STATE_WRITE_TRACKERS.reset(token)
 
   def set_agent_state(
       self,

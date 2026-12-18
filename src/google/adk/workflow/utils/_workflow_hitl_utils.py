@@ -32,6 +32,7 @@ from ...events.request_input import RequestInput
 from ...tools.tool_confirmation import ToolConfirmation
 from ...utils._function_call_names import REQUEST_EUC_FUNCTION_CALL_NAME
 from ...utils._function_call_names import REQUEST_INPUT_FUNCTION_CALL_NAME
+from ...utils._function_call_names import WORKFLOW_AUTH_INTERRUPT_PREFIX
 from ...utils._schema_utils import schema_to_json_schema
 from .._errors import WorkflowDataError
 
@@ -41,8 +42,6 @@ if TYPE_CHECKING:
   from ...auth.auth_tool import AuthToolArguments
   from ...sessions.state import State
 
-_AUTH_INTERRUPT_PREFIX = 'wf_auth:'
-
 
 def confirmation_interrupt_id(node_path: str) -> str:
   """Returns the interrupt id of a node run's confirmation request."""
@@ -51,7 +50,7 @@ def confirmation_interrupt_id(node_path: str) -> str:
 
 def auth_interrupt_id(node_path: str) -> str:
   """Returns the interrupt id of a node run's auth request."""
-  return f'{_AUTH_INTERRUPT_PREFIX}{node_path}'
+  return f'{WORKFLOW_AUTH_INTERRUPT_PREFIX}{node_path}'
 
 
 def parse_tool_confirmation(response: Any) -> ToolConfirmation:
@@ -264,8 +263,10 @@ def find_workflow_auth_request_config(
   # Deferred so loading the workflow scheduler skips the OAuth stack.
   from ...auth._auth_resume import find_requested_auth_configs
 
-  if interrupt_id.startswith(_AUTH_INTERRUPT_PREFIX):
-    expected_node_path = interrupt_id.removeprefix(_AUTH_INTERRUPT_PREFIX)
+  if interrupt_id.startswith(WORKFLOW_AUTH_INTERRUPT_PREFIX):
+    expected_node_path = interrupt_id.removeprefix(
+        WORKFLOW_AUTH_INTERRUPT_PREFIX
+    )
     candidate_events = [
         event
         for event in events

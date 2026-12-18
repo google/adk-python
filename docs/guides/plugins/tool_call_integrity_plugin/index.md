@@ -53,7 +53,7 @@ app = App(
 
 ## How it works
 
-1. **Stamping (`on_event_callback`)**: For each function call in an emitted event, the plugin computes `"v1:" + HMAC-SHA256(secret_key, payload)` and stores it in `event.custom_metadata["__adk_internal_fc_hmac"]`, keyed by function call ID. This runs before the event is persisted. A response that repeats a function call ID is refused instead (see [Limitations](#limitations)).
+1. **Stamping (`on_event_callback`)**: For each function call in an emitted event, the plugin computes `"v1:" + HMAC-SHA256(secret_key, payload)` and stores it in `event.custom_metadata["__adk_internal_fc_hmac"]`, keyed by function call ID. This runs before the event is persisted. ADK replaces repeated function call IDs in model responses with fresh IDs before stamping; any other non-partial event that repeats a function call ID is refused instead (see [Limitations](#limitations)).
 2. **Verification (`before_run_callback`)**: Before every run, including resumes with `new_message=None`, the plugin recomputes the HMAC for every function call in the session history, answered or not, and compares it with the stored stamp. Events without function calls are skipped, and so are function calls without an ID, which cannot be stamped.
 3. **Execution gate (`before_tool_callback`)**: Before a tool runs, the plugin finds the stored events that contain the call's ID, checks each stamp, and requires the tool's name and arguments to match one of those stamped calls. Copies in events marked as restored never count, so a tool never runs from a call that exists only in restored history. A call without an ID never runs either: ADK gives every new call an ID before running it, so only a call replayed from the session can lack one. Tools used directly as workflow nodes skip this check, because their calls are created by the workflow and are not stored in the session first.
 
@@ -63,7 +63,7 @@ ADK reserves `custom_metadata` keys that start with `__adk_internal_`. They are 
 
 Each call is checked on its own. There is no chain across events, so concurrent or reordered event writes do not cause failures.
 
-When verification fails, or a model response repeats a function call ID, the plugin raises `ToolCallIntegrityError`. `PluginManager` re-raises plugin errors as `RuntimeError`, so callers see a `RuntimeError` whose `__cause__` is the `ToolCallIntegrityError`.
+When verification fails, or a non-partial event repeats a function call ID when emitted (ADK replaces repeated IDs in model responses with fresh ones first), the plugin raises `ToolCallIntegrityError`. `PluginManager` re-raises plugin errors as `RuntimeError`, so callers see a `RuntimeError` whose `__cause__` is the `ToolCallIntegrityError`.
 
 ## Configuration options
 
@@ -185,6 +185,6 @@ Stamping costs one HMAC per function call when the event is emitted. Verificatio
 - **Plugin order.** `PluginManager` stops at the first `on_event_callback` that returns an event. Register this plugin before other plugins: a plugin placed before it that returns an event stops it from running, and a plugin placed after it must not change function calls or replace `custom_metadata`.
 - **Do not modify stored events in place.** The in-memory session service stores the events the runner yields, so changing a yielded event, or changing `function_call.args` inside an `LlmRequest` from a `before_model_callback`, changes the stored call and it no longer verifies.
 - **Large integers on Vertex AI.** `VertexAiSessionService` stores numbers as doubles, so an integer argument above 2^53 comes back changed and no longer verifies. Pass such values, like account numbers, as strings.
-- **Duplicate call IDs in one response.** Stamps are keyed by call ID, so a model response that repeats a function call ID is refused when it is emitted: the run fails with `ToolCallIntegrityError` before the response is stored, none of its calls run, and the session stays usable. Model provider APIs emit unique IDs, so this is not expected in practice.
+- **Duplicate call IDs in one event.** Stamps are keyed by call ID, so an event that repeats a function call ID cannot be stamped. In model responses, ADK replaces each repeated function call ID after its first occurrence with a fresh ID before the plugin runs, so each call is stamped separately. Any other non-partial event that reaches the plugin with a repeated function call ID (such as a non-model event) is refused when emitted: the run fails with `ToolCallIntegrityError` before the event is stored, none of its calls run, and the session stays usable. Partial events are neither stored nor executed.
 - **The key must stay secret.** The plugin assumes an attacker can write to the session store but does not have the key.
 - **Deleted events are not detected.** A deleted event is no longer in the history, so its calls are not verified and the plugin does not report the deletion. If a confirmation request is deleted and the original call is replayed, the tool asks for confirmation again.

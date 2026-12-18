@@ -3556,12 +3556,14 @@ _MAX_TOOL_DESCRIPTION_LENGTH = 1024
 def _function_declaration_to_tool_param(
     function_declaration: types.FunctionDeclaration,
     *,
+    convert_nullable: bool = True,
     fenced: bool = False,
 ) -> dict[str, Any]:
   """Converts a types.FunctionDeclaration to an openapi spec dictionary.
 
   Args:
     function_declaration: The function declaration to convert.
+    convert_nullable: Whether to rewrite OpenAPI `nullable` as JSON Schema.
     fenced: Whether the tool's declaration is fenced as untrusted.
 
   Returns:
@@ -3572,7 +3574,6 @@ def _function_declaration_to_tool_param(
 
   if function_declaration.parameters_json_schema:
     parameters = copy.deepcopy(function_declaration.parameters_json_schema)
-    lowercase_schema_types(parameters)
   elif function_declaration.parameters:
     parameters = _schema_to_dict(function_declaration.parameters)
     if "type" not in parameters:
@@ -3584,6 +3585,8 @@ def _function_declaration_to_tool_param(
         "type": "object",
         "properties": {},
     }
+
+  lowercase_schema_types(parameters, convert_nullable=convert_nullable)
 
   tool_params: dict[str, Any] = {
       "type": "function",
@@ -4051,6 +4054,8 @@ _OUTPUT_SCHEMA_VALUE_KEY = "response"
 def _to_litellm_response_format(
     response_schema: types.SchemaUnion,
     model: str,
+    *,
+    convert_nullable: bool = True,
 ) -> dict[str, Any] | None:
   """Converts ADK response schema objects into LiteLLM-compatible payloads.
 
@@ -4059,11 +4064,14 @@ def _to_litellm_response_format(
     model: The model string to determine the appropriate format. Gemini models
       use 'response_schema' key, while OpenAI-compatible models use
       'json_schema' key.
+    convert_nullable: Whether to rewrite OpenAPI `nullable` as JSON Schema.
 
   Returns:
     A dictionary with the appropriate response format for LiteLLM.
   """
-  return _prepare_litellm_response_format(response_schema, model)[0]
+  return _prepare_litellm_response_format(
+      response_schema, model, convert_nullable=convert_nullable
+  )[0]
 
 
 def _get_litellm_output_schema(
@@ -4118,6 +4126,8 @@ def _get_litellm_output_schema(
 def _prepare_litellm_response_format(
     response_schema: types.SchemaUnion,
     model: str,
+    *,
+    convert_nullable: bool = True,
 ) -> tuple[dict[str, Any] | None, bool]:
   """Builds the provider format and records whether its value was nested."""
   try:
@@ -4142,7 +4152,7 @@ def _prepare_litellm_response_format(
     }, False
 
   # Strict output needs an object root, with references kept at document root.
-  lowercase_schema_types(schema_dict)
+  lowercase_schema_types(schema_dict, convert_nullable=convert_nullable)
   enforce_strict_openai_schema(schema_dict)
   if (
       schema_dict.get("type") == "object"
@@ -4323,6 +4333,15 @@ async def _build_completion_inputs(
   cache_message_index = _cache_message_index(messages, first_transient_message)
 
   # 2. Convert tool declarations
+  convert_nullable = True
+  if llm_request.config and (
+      llm_request.config.tools
+      or llm_request.config.response_schema
+      or llm_request.config.response_json_schema
+  ):
+    convert_nullable = not _uses_litellm_gemini_schema(
+        model, custom_llm_provider
+    )
   tools: list[dict[str, Any]] | None = None
   if llm_request.config and llm_request.config.tools:
     tools = []
@@ -4333,7 +4352,9 @@ async def _build_completion_inputs(
       if tool.function_declarations:
         tools.extend(
             _function_declaration_to_tool_param(
-                func_decl, fenced=func_decl.name in fenced_names
+                func_decl,
+                convert_nullable=convert_nullable,
+                fenced=func_decl.name in fenced_names,
             )
             for func_decl in tool.function_declarations
         )
@@ -4354,7 +4375,9 @@ async def _build_completion_inputs(
       response_schema = llm_request.config.response_json_schema
     if response_schema is not None:
       response_format = _to_litellm_response_format(
-          response_schema, model=model
+          response_schema,
+          model=model,
+          convert_nullable=convert_nullable,
       )
 
   # 4. Extract generation parameters
@@ -4752,6 +4775,44 @@ def _is_litellm_gemini_model(model_string: str) -> bool:
   """
   return _strip_proxy_prefix(model_string).startswith(
       ("gemini/gemini-", "vertex_ai/gemini-")
+  )
+
+
+def _uses_litellm_gemini_schema(
+    model: str, custom_llm_provider: str | None = None
+) -> bool:
+  """Returns True when LiteLLM converts schemas with its Gemini config.
+
+  LiteLLM applies that config, which reads OpenAPI `nullable` itself, for the
+  `gemini` and `vertex_ai_beta` providers and for `vertex_ai` models whose name
+  contains `gemini`. One rule picks the provider on every route. `litellm_proxy`
+  only picks the transport, whether a model prefix, `custom_llm_provider` or
+  LiteLLM's global proxy switch names it, so a proxied route is judged by the
+  model behind the proxy. The provider is `custom_llm_provider` when set to
+  anything else, else the model's first path segment, else the provider
+  LiteLLM's model map lists for a bare name. A name the map does not list, such
+  as a proxy alias, is not a Gemini route. Reading the map prints nothing.
+  """
+  model = model.strip()
+  if model.lower().startswith(_PROXY_PROVIDER + "/"):
+    model = model[len(_PROXY_PROVIDER) + 1 :]
+  provider = (custom_llm_provider or "").strip().lower()
+  if provider == _PROXY_PROVIDER:
+    provider = ""
+  if provider:
+    if model.lower().startswith(provider + "/"):
+      model = model[len(provider) + 1 :]
+  elif "/" in model:
+    provider, model = model.split("/", 1)
+    provider = provider.lower()
+  elif model:
+    _ensure_litellm_imported()
+    entry = litellm.model_cost.get(model)
+    listed = entry.get("litellm_provider") if isinstance(entry, dict) else None
+    # The map lists Vertex models under names like `vertex_ai-language-models`.
+    provider = listed.split("-", 1)[0] if isinstance(listed, str) else ""
+  return provider in ("gemini", "vertex_ai_beta") or (
+      provider == "vertex_ai" and "gemini" in model
   )
 
 
