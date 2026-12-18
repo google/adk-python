@@ -15,6 +15,7 @@
 import asyncio
 import copy
 import json
+import logging
 from pathlib import Path
 import ssl
 import tempfile
@@ -4992,6 +4993,97 @@ class TestRemoteA2aAgentExecution:
                     A2A_METADATA_PREFIX + "request"
                     in mock_event.custom_metadata
                 )
+
+  async def _run_single_message_stream(self):
+    """Runs ``_run_async_impl`` over a one-message stream; returns its events.
+
+    Mocks the same boundaries as the neighbouring tests: the session lookups,
+    the A2A client and the event conversion.
+    """
+    with patch.object(self.agent, "_ensure_resolved"):
+      with patch.object(
+          self.agent, "_create_a2a_request_for_user_function_response"
+      ) as mock_create_func:
+        mock_create_func.return_value = None
+        with patch.object(
+            self.agent, "_construct_message_parts_from_session"
+        ) as mock_construct:
+          a2a_part = _compat.make_text_part("test")
+          mock_construct.return_value = ([a2a_part], "context-123")
+
+          mock_a2a_client = create_autospec(spec=A2AClient, instance=True)
+          mock_send_message = AsyncMock()
+          mock_send_message.__aiter__.return_value = [
+              _make_stream_message(
+                  A2AMessage(
+                      message_id="m1",
+                      role=_compat.ROLE_USER,
+                      parts=[a2a_part],
+                  )
+              )
+          ]
+          mock_a2a_client.send_message.return_value = mock_send_message
+          self.agent._a2a_client = mock_a2a_client
+          self.agent._ensure_resolved.return_value = mock_a2a_client
+
+          mock_event = Event(
+              author=self.agent.name,
+              invocation_id=self.mock_context.invocation_id,
+              branch=self.mock_context.branch,
+          )
+          with patch.object(
+              self.agent, "_handle_a2a_response", return_value=mock_event
+          ):
+            with patch(
+                "google.adk.a2a._compat.a2a_to_dict",
+                return_value={"k": "v"},
+            ):
+              return [
+                  event
+                  async for event in self.agent._run_async_impl(
+                      self.mock_context
+                  )
+              ]
+
+  @pytest.mark.asyncio
+  async def test_run_async_impl_skips_a2a_log_builders_unless_debug(
+      self, caplog
+  ):
+    """The A2A log builders walk the whole task, so DEBUG must gate them."""
+    with caplog.at_level(logging.INFO, logger=remote_a2a_agent.logger.name):
+      with patch(
+          "google.adk.a2a.agent._remote_a2a_agent.build_a2a_request_log"
+      ) as mock_req_log:
+        with patch(
+            "google.adk.a2a.agent._remote_a2a_agent.build_a2a_response_log"
+        ) as mock_resp_log:
+          events = await self._run_single_message_stream()
+
+    assert len(events) == 1
+    mock_req_log.assert_not_called()
+    mock_resp_log.assert_not_called()
+
+  @pytest.mark.asyncio
+  async def test_run_async_impl_logs_a2a_request_and_response_at_debug(
+      self, caplog
+  ):
+    """With DEBUG enabled the request and each response are still logged."""
+    with caplog.at_level(logging.DEBUG, logger=remote_a2a_agent.logger.name):
+      with patch(
+          "google.adk.a2a.agent._remote_a2a_agent.build_a2a_request_log",
+          return_value="Mock request log",
+      ) as mock_req_log:
+        with patch(
+            "google.adk.a2a.agent._remote_a2a_agent.build_a2a_response_log",
+            return_value="Mock response log",
+        ) as mock_resp_log:
+          events = await self._run_single_message_stream()
+
+    assert len(events) == 1
+    mock_req_log.assert_called_once()
+    mock_resp_log.assert_called_once()
+    assert "Mock request log" in caplog.text
+    assert "Mock response log" in caplog.text
 
   @pytest.mark.asyncio
   async def test_run_async_impl_uses_custom_context_builder(self):
