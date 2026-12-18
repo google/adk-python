@@ -68,16 +68,16 @@ class DataFileUtil:
   """The code template to load the data file."""
 
 
-_DATA_FILE_UTIL_MAP = {
+DATA_FILE_UTIL_MAP = {
     'text/csv': DataFileUtil(
         extension='.csv',
         # Note: The template does not quote {filename} because repr() in
-        # _get_data_file_preprocessing_code supplies quotes and escaping.
+        # get_data_file_preprocessing_code supplies quotes and escaping.
         loader_code_template='pd.read_csv({filename})',
     ),
 }
 
-_NON_BUILTIN_EXECUTOR_INSTRUCTION = """\
+NON_BUILTIN_EXECUTOR_INSTRUCTION = """\
 # CRITICAL: Code execution format
 
 You have access to an external Python sandbox managed by the host
@@ -96,7 +96,7 @@ Always wrap Python code in the markdown fence shown above.
 """
 
 
-_DATA_FILE_HELPER_LIB = '''
+DATA_FILE_HELPER_LIB = '''
 import pandas as pd
 
 def crop(s: str, max_chars: int = 64) -> str:
@@ -176,7 +176,7 @@ class _CodeExecutionRequestProcessor(BaseLlmRequestProcessor):  # type: ignore[m
       return
 
     async with Aclosing(
-        _run_pre_processor(invocation_context, llm_request)
+        run_pre_processor(invocation_context, llm_request)
     ) as agen:
       async for event in agen:
         yield event
@@ -211,7 +211,7 @@ class _CodeExecutionResponseProcessor(BaseLlmResponseProcessor):  # type: ignore
       return
 
     async with Aclosing(
-        _run_post_processor(invocation_context, llm_response)
+        run_post_processor(invocation_context, llm_response)
     ) as agen:
       async for event in agen:
         yield event
@@ -220,7 +220,7 @@ class _CodeExecutionResponseProcessor(BaseLlmResponseProcessor):  # type: ignore
 response_processor = _CodeExecutionResponseProcessor()
 
 
-async def _run_pre_processor(
+async def run_pre_processor(
     invocation_context: InvocationContext,
     llm_request: LlmRequest,
 ) -> AsyncGenerator[Event, None]:
@@ -249,7 +249,7 @@ async def _run_pre_processor(
   # tool is declared on the request, and a native emission would be
   # rejected by the API as UNEXPECTED_TOOL_CALL / MALFORMED_FUNCTION_CALL.
   llm_request.append_instructions([
-      _NON_BUILTIN_EXECUTOR_INSTRUCTION.format(
+      NON_BUILTIN_EXECUTOR_INSTRUCTION.format(
           code_fence_start=code_block_delimiter[0],
           code_fence_end=code_block_delimiter[1],
       )
@@ -267,7 +267,7 @@ async def _run_pre_processor(
   # [Step 1] Extract data files from the session_history and store them in
   # memory. Meanwhile, mutate the inline data file to text part in session
   # history from all turns.
-  all_input_files = _extract_and_replace_inline_files(
+  all_input_files = extract_and_replace_inline_files(
       code_executor_context, llm_request
   )
 
@@ -279,7 +279,7 @@ async def _run_pre_processor(
       f for f in all_input_files if f.name not in processed_file_names
   ]
   for file in files_to_process:
-    code_str = _get_data_file_preprocessing_code(file)
+    code_str = get_data_file_preprocessing_code(file)
     # Skip for unsupported file or executor types.
     if not code_str:
       return
@@ -306,7 +306,7 @@ async def _run_pre_processor(
         CodeExecutionInput(
             code=code_str,
             input_files=[file],
-            execution_id=_get_or_set_execution_id(
+            execution_id=get_or_set_execution_id(
                 invocation_context, code_executor_context
             ),
         ),
@@ -322,7 +322,7 @@ async def _run_pre_processor(
     code_executor_context.add_processed_file_names([file.name])
 
     # Emit the execution result, and add it to the LLM request.
-    execution_result_event = await _post_process_code_execution_result(
+    execution_result_event = await post_process_code_execution_result(
         invocation_context, code_executor_context, code_execution_result
     )
     yield execution_result_event
@@ -332,7 +332,7 @@ async def _run_pre_processor(
     llm_request.contents.append(copy.deepcopy(execution_result_content))
 
 
-async def _run_post_processor(
+async def run_post_processor(
     invocation_context: InvocationContext,
     llm_response: LlmResponse,
 ) -> AsyncGenerator[Event, None]:
@@ -439,7 +439,7 @@ async def _run_post_processor(
       CodeExecutionInput(
           code=code_str,
           input_files=code_executor_context.get_input_files(),
-          execution_id=_get_or_set_execution_id(
+          execution_id=get_or_set_execution_id(
               invocation_context, code_executor_context
           ),
       ),
@@ -451,7 +451,7 @@ async def _run_post_processor(
       code_execution_result.stdout,
       code_execution_result.stderr,
   )
-  yield await _post_process_code_execution_result(
+  yield await post_process_code_execution_result(
       invocation_context, code_executor_context, code_execution_result
   )
 
@@ -495,7 +495,7 @@ def _unique_file_name(file_name: str, taken: Container[str]) -> str:
   return f'{stem}_{number}{extension}'
 
 
-def _extract_and_replace_inline_files(
+def extract_and_replace_inline_files(
     code_executor_context: CodeExecutorContext,
     llm_request: LlmRequest,
 ) -> list[File]:
@@ -514,10 +514,7 @@ def _extract_and_replace_inline_files(
     for j, part in enumerate(parts):
       # Skip if the inline data is not supported.
       inline_data = part.inline_data
-      if (
-          inline_data is None
-          or inline_data.mime_type not in _DATA_FILE_UTIL_MAP
-      ):
+      if inline_data is None or inline_data.mime_type not in DATA_FILE_UTIL_MAP:
         continue
 
       data = inline_data.data
@@ -527,7 +524,7 @@ def _extract_and_replace_inline_files(
 
       # Replace the inline data file with a file name placeholder.
       mime_type = inline_data.mime_type
-      file_name = f'data_{i+1}_{j+1}' + _DATA_FILE_UTIL_MAP[mime_type].extension
+      file_name = f'data_{i+1}_{j+1}' + DATA_FILE_UTIL_MAP[mime_type].extension
       parts[j] = types.Part(text='\nAvailable file: `%s`\n' % file_name)
 
       # Add the inline data as input file to the code executor context.
@@ -543,7 +540,7 @@ def _extract_and_replace_inline_files(
   return all_input_files
 
 
-def _get_or_set_execution_id(
+def get_or_set_execution_id(
     invocation_context: InvocationContext,
     code_executor_context: CodeExecutorContext,
 ) -> str | None:
@@ -565,7 +562,7 @@ def _get_or_set_execution_id(
   return execution_id
 
 
-async def _post_process_code_execution_result(
+async def post_process_code_execution_result(
     invocation_context: InvocationContext,
     code_executor_context: CodeExecutorContext,
     code_execution_result: CodeExecutionResult,
@@ -635,7 +632,7 @@ def get_content_as_bytes(output_content: str | bytes) -> bytes:
   return base64.b64decode(output_content)
 
 
-def _get_data_file_preprocessing_code(file: File) -> str | None:
+def get_data_file_preprocessing_code(file: File) -> str | None:
   """Returns the code to explore the data file."""
 
   def _get_normalized_file_name(file_name: str) -> str:
@@ -650,15 +647,15 @@ def _get_data_file_preprocessing_code(file: File) -> str | None:
       var_name = '_' + var_name
     return var_name
 
-  if file.mime_type not in _DATA_FILE_UTIL_MAP:
+  if file.mime_type not in DATA_FILE_UTIL_MAP:
     return None
 
   var_name = _get_normalized_file_name(file.name)
-  loader_code = _DATA_FILE_UTIL_MAP[file.mime_type].loader_code_template.format(
+  loader_code = DATA_FILE_UTIL_MAP[file.mime_type].loader_code_template.format(
       filename=repr(file.name)
   )
   return f"""
-{_DATA_FILE_HELPER_LIB}
+{DATA_FILE_HELPER_LIB}
 
 # Load the dataframe.
 {var_name} = {loader_code}
@@ -668,8 +665,23 @@ explore_df({var_name})
 """
 
 
+# Temporary backward-compatibility aliases; remove once callers migrate.
+_DATA_FILE_HELPER_LIB = DATA_FILE_HELPER_LIB
+_DATA_FILE_UTIL_MAP = DATA_FILE_UTIL_MAP
+_NON_BUILTIN_EXECUTOR_INSTRUCTION = NON_BUILTIN_EXECUTOR_INSTRUCTION
+_extract_and_replace_inline_files = extract_and_replace_inline_files
+_get_data_file_preprocessing_code = get_data_file_preprocessing_code
+_get_or_set_execution_id = get_or_set_execution_id
+_post_process_code_execution_result = post_process_code_execution_result
+_run_post_processor = run_post_processor
+_run_pre_processor = run_pre_processor
+
+
 __all__ = [
+    'DATA_FILE_HELPER_LIB',
+    'DATA_FILE_UTIL_MAP',
     'DataFileUtil',
+    'NON_BUILTIN_EXECUTOR_INSTRUCTION',
     '_CodeExecutionRequestProcessor',
     '_CodeExecutionResponseProcessor',
     '_DATA_FILE_HELPER_LIB',
@@ -681,8 +693,14 @@ __all__ = [
     '_post_process_code_execution_result',
     '_run_post_processor',
     '_run_pre_processor',
+    'extract_and_replace_inline_files',
     'get_content_as_bytes',
+    'get_data_file_preprocessing_code',
+    'get_or_set_execution_id',
     'logger',
+    'post_process_code_execution_result',
     'request_processor',
     'response_processor',
+    'run_post_processor',
+    'run_pre_processor',
 ]

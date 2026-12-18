@@ -22,7 +22,6 @@ from collections.abc import Mapping
 import concurrent.futures
 import dataclasses
 import datetime
-import logging
 import re
 import sys
 from typing import Any
@@ -41,8 +40,6 @@ from ...platform import time as platform_time
 if TYPE_CHECKING:
   import fsspec
 
-logger = logging.getLogger("google_adk." + __name__)
-
 
 _DEFAULT_MIME_TYPE = "application/octet-stream"
 _GCS_PROTOCOLS = frozenset({"gs", "gcs"})
@@ -53,21 +50,9 @@ _AZURE_PROTOCOLS = frozenset({"abfs", "abfss", "az"})
 _AZURE_CONFLICT_ERROR_CODES = frozenset(
     {"BlobAlreadyExists", "ConditionNotMet"}
 )
-_RAPID_PRECONDITION_ERROR_NAMES = frozenset({
-    "FailedPrecondition",
-    "PreconditionFailed",
-})
-# Parameter names consumed by GCSFileSystem.setxattrs (plus fsspec's
-# sync_wrapper), which would collide or be intercepted when unpacking
-# **blob_metadata on Rapid buckets.
-_RAPID_SETXATTRS_RESERVED_KEYS = frozenset({
-    "self",
-    "path",
-    "content_type",
-    "content_encoding",
-    "fixed_key_metadata",
-    "timeout",
-})
+# First gcsfs release whose Rapid (gRPC) writes store content type and
+# metadata and honor mode="create".
+_MIN_GCSFS_VERSION: str = "2026.12.0"
 # Concurrent HeadObject calls when listing S3 versions.
 _S3_MAX_HEAD_WORKERS = 8
 
@@ -405,6 +390,16 @@ class _GcsBackendAdapter(_BackendAdapter):
   ``gcsfs`` returns ``metadata`` and ``contentType`` in both ``info()`` and
   listings, so no per-object calls are needed.
 
+  Every bucket type is written with one ``pipe_file(mode="create")`` call that
+  carries the content type and metadata. On Rapid buckets gcsfs writes over
+  gRPC and leaves objects unfinalized unless asked, so ``finalize_on_close``
+  is set. Other buckets ignore it.
+
+  Saving through a ``gcsfs.core.GCSFileSystem`` (or a subclass) needs gcsfs
+  ``_MIN_GCSFS_VERSION`` or newer. Older releases drop the content type and
+  metadata on Rapid writes, and their core filesystem rejects
+  ``finalize_on_close``.
+
   ``gcsfs``'s ``sign()`` calls ``Blob.generate_signed_url``, like
   ``GcsArtifactService.get_signed_url``, so ``method``, ``signing_version`` and
   extra options are passed through as they are.
@@ -413,6 +408,22 @@ class _GcsBackendAdapter(_BackendAdapter):
   stores_custom_metadata = True
   authenticated_url_base = "https://storage.cloud.google.com/"
   signs_urls = True
+
+  def __init__(self, fs: fsspec.AbstractFileSystem) -> None:
+    super().__init__(fs)
+    gcsfs = sys.modules.get("gcsfs")
+    # gcsfs can rebind gcsfs.GCSFileSystem to a subclass, so use the base class.
+    gcs_filesystem = getattr(
+        getattr(gcsfs, "core", None), "GCSFileSystem", None
+    )
+    try:
+      self._needs_newer_gcsfs = (
+          gcs_filesystem is not None
+          and isinstance(fs, gcs_filesystem)
+          and Version(gcsfs.__version__) < Version(_MIN_GCSFS_VERSION)
+      )
+    except InvalidVersion:  # A source build can report a non-PEP 440 version.
+      self._needs_newer_gcsfs = False
 
   @override
   def check_signed_url_options(
@@ -449,106 +460,17 @@ class _GcsBackendAdapter(_BackendAdapter):
       content_type: Optional[str],
       metadata: Mapping[str, str],
   ) -> None:
-    if self._is_rapid_bucket(key):
-      self._write_rapid(key, data, content_type, metadata)
-      return
-    write_kwargs: dict[str, Any] = {"mode": "create"}
+    if self._needs_newer_gcsfs:
+      raise ImportError(
+          f"Saving artifacts on GCS needs gcsfs {_MIN_GCSFS_VERSION} or newer."
+          " Upgrade it with `pip install -U gcsfs`."
+      )
+    write_kwargs: dict[str, Any] = {"mode": "create", "finalize_on_close": True}
     if content_type is not None:
       write_kwargs["content_type"] = content_type
     if metadata:
       write_kwargs["metadata"] = dict(metadata)
     self._fs.pipe_file(key, data, **write_kwargs)
-
-  def _is_rapid_bucket(self, key: str) -> bool:
-    """Returns True when ``key`` is in a Rapid GCS bucket."""
-    split_path = getattr(self._fs, "split_path", None)
-    if not callable(split_path):
-      return False
-    bucket_name, _, _ = split_path(key)
-    # gcsfs checks the BucketLayout.is_zonal property via
-    # _sync_lookup_bucket_layout. Older releases (<= 2026.10.1) expose
-    # _sync_lookup_bucket_type instead.
-    lookup_layout = getattr(self._fs, "_sync_lookup_bucket_layout", None)
-    if callable(lookup_layout):
-      return bool(getattr(lookup_layout(bucket_name), "is_zonal", False))
-    lookup_type = getattr(self._fs, "_sync_lookup_bucket_type", None)
-    if callable(lookup_type):
-      return str(lookup_type(bucket_name)).endswith("ZONAL_HIERARCHICAL")
-    if hasattr(self._fs, "_init_aaow") and not getattr(
-        self, "_warned_no_bucket_lookup", False
-    ):
-      # The filesystem can write Rapid buckets but has no lookup this adapter
-      # knows, e.g. after a gcsfs rename. Saves to Rapid buckets would then
-      # lose their metadata, so say so once.
-      self._warned_no_bucket_lookup = True
-      logger.warning(
-          "Can't tell whether GCS buckets are Rapid: %s has no bucket layout"
-          " lookup. Saves to Rapid buckets may lose their metadata.",
-          type(self._fs).__name__,
-      )
-    return False
-
-  def _write_rapid(
-      self,
-      key: str,
-      data: bytes,
-      content_type: Optional[str],
-      metadata: Mapping[str, str],
-  ) -> None:
-    """Creates ``key`` on a Rapid bucket, then patches its metadata."""
-    reserved = sorted(_RAPID_SETXATTRS_RESERVED_KEYS & metadata.keys())
-    if reserved:
-      raise InputValidationError(
-          "custom_metadata keys are not supported on Rapid GCS buckets:"
-          f" {', '.join(reserved)}."
-      )
-    # ExtendedGcsFileSystem._pipe_file ignores mode="create", leaves objects
-    # unfinalized, and drops content_type and metadata during gRPC upload.
-    # Open with generation=0 (exclusive create) and finalize_on_close=True,
-    # then patch contentType (including GCS's HTTP octet-stream default) and
-    # metadata via setxattrs. The object is briefly visible without metadata
-    # between the two steps; gcsfs offers no single-step alternative.
-    stream = self._fs.open(key, "wb", generation=0, finalize_on_close=True)
-    try:
-      if data:
-        stream.write(data)
-      stream.close()
-    except Exception as exc:
-      # Prevent __del__() from calling close() to re-flush a failed stream.
-      stream.closed = True
-      if type(exc).__name__ in _RAPID_PRECONDITION_ERROR_NAMES:
-        raise FileExistsError(key) from exc
-      # The appendable writer is only set once the exclusive create
-      # succeeded, so the (unfinalized) object is ours to remove.
-      if getattr(stream, "aaow", None) is not None:
-        self._remove_failed_version(key)
-      raise
-    try:
-      self._fs.setxattrs(
-          key,
-          content_type=content_type or _DEFAULT_MIME_TYPE,
-          **metadata,
-      )
-    except Exception:
-      self._remove_failed_version(key)
-      raise
-
-  def _remove_failed_version(self, key: str) -> None:
-    """Best-effort removal of a version object left behind by a failed save.
-
-    A failed save must not leave a partial or metadata-less object that later
-    loads as a corrupt version. Removal errors are logged, not raised, so the
-    original failure is what the caller sees.
-    """
-    try:
-      self._fs.rm_file(key)
-    except Exception:  # pylint: disable=broad-exception-caught
-      logger.warning(
-          "Could not remove artifact version %s after a failed save.",
-          key,
-          exc_info=True,
-      )
-    self._fs.invalidate_cache(key)
 
 
 class _S3BackendAdapter(_BackendAdapter):

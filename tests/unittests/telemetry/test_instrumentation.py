@@ -1887,7 +1887,7 @@ def _workflow_spans(telemetry: _Telemetry):
 
 def _root_context(
     ic: InvocationContext,
-    entrypoint_scope: _instrumentation._WorkflowScope | None,
+    entrypoint_scope: _instrumentation.WorkflowScope | None,
 ) -> Context:
   """Builds the context the runner starts its root node under."""
   context = Context(ic)

@@ -17,8 +17,8 @@
 Generic BaseArtifactService contract coverage runs through
 ArtifactServiceType.FSSPEC and ArtifactServiceType.FSSPEC_MEMORY in
 tests/unittests/artifacts/test_artifact_service.py. This module covers package
-lazy exports, feature-flag gating, filesystem/URL normalization, GCS Rapid
-uploads, backend-specific metadata/timestamp parsing, real memory:// and file://
+lazy exports, feature-flag gating, filesystem/URL normalization, GCS write
+kwargs, backend-specific metadata/timestamp parsing, real memory:// and file://
 backends, and bidirectional GcsArtifactService compatibility.
 """
 
@@ -29,7 +29,7 @@ from datetime import datetime
 from datetime import timedelta
 from datetime import timezone
 import io
-import logging
+import os
 from pathlib import Path
 import sys
 import threading
@@ -38,6 +38,7 @@ from typing import Any
 from unittest import mock
 import uuid
 
+from fsspec.implementations.local import LocalFileSystem
 from google.adk.artifacts import artifact_util
 from google.adk.errors.input_validation_error import InputValidationError
 from google.adk.features import FeatureName
@@ -391,7 +392,7 @@ async def test_version_metadata_reads_allow_reserved_user_session_id(
 
 
 # ---------------------------------------------------------------------------
-# save_artifact validation, metadata sanitization, Rapid GCS, and contention
+# save_artifact validation, metadata sanitization, GCS writes, and contention
 # ---------------------------------------------------------------------------
 
 
@@ -455,380 +456,109 @@ async def test_save_artifact_strips_internal_metadata_keys(
   assert version_meta.custom_metadata == {"origin": "unit-test"}
 
 
-class _FakeRapidPreconditionError(Exception):
-  """Stand-in for google.api_core.exceptions.FailedPrecondition."""
+async def test_save_artifact_gcs_creates_object_in_one_call() -> None:
+  """GCS saves pass create mode, finalization, and metadata to pipe_file.
 
-
-_FakeRapidPreconditionError.__name__ = "FailedPrecondition"
-
-
-class _FakeRapidStream:
-  """Minimal gcsfs ZonalFile (Rapid bucket) stand-in with generation=0 create.
-
-  Like gcsfs, ``aaow`` stays None until the exclusive create succeeds; the
-  object then exists (unfinalized) until ``close()`` finalizes it.
+  gcsfs writes Rapid buckets over gRPC, where objects stay unfinalized unless
+  finalize_on_close is set. gcsfs releases that accept it on every bucket type
+  are enforced by the version check below.
   """
+  gcs = FakeFsspecObjectStore()
+  service = FsspecArtifactService("gs://bucket", fs=gcs)
 
-  def __init__(
-      self,
-      store: FakeFsspecObjectStore,
-      key: str,
-      *,
-      generation: int | None,
-      error_on_write: Exception | None = None,
-      error_after_create: Exception | None = None,
-  ) -> None:
-    self._store = store
-    self._key = key
-    self._generation = generation
-    self._error_on_write = error_on_write
-    self._error_after_create = error_after_create
-    self._buf = bytearray()
-    self.aaow: object | None = None
-    self.closed = False
-
-  def _ensure_created(self) -> None:
-    if self._error_on_write is not None:
-      raise self._error_on_write
-    if self.aaow is not None:
-      return
-    if self._generation == 0 and self._key in self._store.objects:
-      raise _FakeRapidPreconditionError(self._key)
-    self.aaow = object()
-    self._store.put(self._key, b"")  # Unfinalized object now exists.
-    if self._error_after_create is not None:
-      raise self._error_after_create
-
-  def write(self, data: bytes) -> int:
-    self._ensure_created()
-    self._buf.extend(data)
-    return len(data)
-
-  def close(self) -> None:
-    if self.closed:
-      return
-    self._ensure_created()
-    self.closed = True
-    self._store.put(self._key, bytes(self._buf))
-
-
-# Default bucket layout of _FakeGcsStore: a Rapid (zonal) bucket.
-_ZONAL_LAYOUT = SimpleNamespace(is_zonal=True)
-
-
-class _FakeGcsStore(FakeFsspecObjectStore):
-  """GCS fake with gRPC-style open(generation=0), setxattrs and a bucket lookup.
-
-  ``lookup_attr`` names the lookup method to expose (None exposes none), and
-  ``lookup_result`` is what it returns (a zonal layout by default).
-  """
-
-  def __init__(
-      self,
-      *,
-      error_on_write: Exception | None = None,
-      error_after_create: Exception | None = None,
-      error_on_setxattrs: Exception | None = None,
-      lookup_attr: str | None = "_sync_lookup_bucket_layout",
-      lookup_result: Any = _ZONAL_LAYOUT,
-  ) -> None:
-    super().__init__()
-    self.open_calls: list[tuple[str, str, dict[str, Any]]] = []
-    self.streams: list[_FakeRapidStream] = []
-    self.setxattrs_calls: list[tuple[str, str | None, dict[str, Any]]] = []
-    self.removed_keys: list[str] = []
-    self._error_on_write = error_on_write
-    self._error_after_create = error_after_create
-    self._error_on_setxattrs = error_on_setxattrs
-    if lookup_attr is not None:
-      setattr(self, lookup_attr, lambda bucket: lookup_result)
-
-  def split_path(self, path: str) -> tuple[str, str, None]:
-    bucket, _, key = self._strip_protocol(path).partition("/")
-    return bucket, key, None
-
-  def open(
-      self, path: str, mode: str = "rb", **kwargs: Any
-  ) -> _FakeRapidStream:
-    key = self._strip_protocol(path)
-    self.open_calls.append((key, mode, dict(kwargs)))
-    stream = _FakeRapidStream(
-        self,
-        key,
-        generation=kwargs.get("generation"),
-        error_on_write=self._error_on_write,
-        error_after_create=self._error_after_create,
+  with mock.patch.object(gcs, "pipe_file", wraps=gcs.pipe_file) as pipe_file:
+    await service.save_artifact(
+        **SCOPE,
+        filename="note.txt",
+        artifact=types.Part(text="hello"),
+        custom_metadata={"env": "rapid"},
     )
-    self.streams.append(stream)
-    return stream
-
-  def setxattrs(
-      self,
-      path: str,
-      content_type: str | None = None,
-      **metadata_kwargs: Any,
-  ) -> dict[str, Any]:
-    self.setxattrs_calls.append((path, content_type, dict(metadata_kwargs)))
-    if self._error_on_setxattrs is not None:
-      raise self._error_on_setxattrs
-    return super().setxattrs(path, content_type=content_type, **metadata_kwargs)
-
-  def rm_file(self, path: str) -> None:
-    self.removed_keys.append(self._strip_protocol(path))
-    super().rm_file(path)
-
-
-@pytest.mark.parametrize(
-    ("lookup_attr", "lookup_result"),
-    [
-        ("_sync_lookup_bucket_layout", SimpleNamespace(is_zonal=True)),
-        ("_sync_lookup_bucket_type", "ZONAL_HIERARCHICAL"),
-    ],
-)
-async def test_save_artifact_rapid_gcs_applies_metadata_via_setxattrs(
-    lookup_attr: str,
-    lookup_result: Any,
-) -> None:
-  """Rapid GCS uses exclusive finalized open() and patches metadata/MIME."""
-  rapid = _FakeGcsStore(lookup_attr=lookup_attr, lookup_result=lookup_result)
-  service = FsspecArtifactService("gs://rapid-bucket", fs=rapid)
-
-  await service.save_artifact(
-      **SCOPE,
-      filename="note.txt",
-      artifact=types.Part(text="hello"),
-      custom_metadata={"env": "rapid"},
-  )
-  await service.save_artifact(
-      **SCOPE,
-      filename="ref.json",
-      artifact=types.Part(file_data=types.FileData(file_uri="gs://ext/opaque")),
-  )
-  loaded = await service.load_artifact(**SCOPE, filename="note.txt")
-  loaded_ref = await service.load_artifact(**SCOPE, filename="ref.json")
+    await service.save_artifact(
+        **SCOPE,
+        filename="raw.bin",
+        artifact=types.Part(inline_data=types.Blob(data=b"bytes")),
+    )
   version_meta = await service.get_artifact_version(
       **SCOPE, filename="note.txt"
   )
 
-  assert [call[2] for call in rapid.open_calls] == [
-      {"generation": 0, "finalize_on_close": True},
-      {"generation": 0, "finalize_on_close": True},
-  ]
-  assert rapid.setxattrs_calls == [
-      (
-          "rapid-bucket/app/u/s/note.txt/0",
-          "text/plain",
-          {"env": "rapid", "adkIsText": "true"},
+  assert pipe_file.call_args_list == [
+      mock.call(
+          "bucket/app/u/s/note.txt/0",
+          b"hello",
+          mode="create",
+          finalize_on_close=True,
+          content_type="text/plain",
+          metadata={"env": "rapid", "adkIsText": "true"},
       ),
-      (
-          "rapid-bucket/app/u/s/ref.json/0",
-          "application/octet-stream",
-          {"adkFileUri": "gs://ext/opaque"},
+      mock.call(
+          "bucket/app/u/s/raw.bin/0",
+          b"bytes",
+          mode="create",
+          finalize_on_close=True,
       ),
   ]
-  assert loaded == types.Part(text="hello")
-  assert loaded_ref == types.Part(
-      file_data=types.FileData(
-          file_uri="gs://ext/opaque", mime_type="application/octet-stream"
-      )
-  )
   assert version_meta is not None
   assert version_meta.mime_type == "text/plain"
   assert version_meta.custom_metadata == {"env": "rapid"}
 
 
-async def test_save_artifact_rapid_gcs_retries_on_precondition_collision() -> (
-    None
-):
-  """Rapid generation=0 collision maps to FileExistsError and retries."""
-  rapid = _FakeGcsStore()
-  rapid.put(
-      "rapid-bucket/app/u/s/note.txt/0",
-      b"existing",
-      contentType="text/plain",
-      metadata={"adkIsText": "true"},
-  )
-  service = FsspecArtifactService("gs://rapid-bucket", fs=rapid)
-
-  with mock.patch.object(rapid, "find", return_value={}):
-    version = await service.save_artifact(
-        **SCOPE, filename="note.txt", artifact=types.Part(text="second")
-    )
-
-  assert version == 1
-  assert [s.closed for s in rapid.streams] == [True, True]
-  assert await service.load_artifact(
-      **SCOPE, filename="note.txt", version=0
-  ) == types.Part(text="existing")
-  assert await service.load_artifact(
-      **SCOPE, filename="note.txt", version=1
-  ) == types.Part(text="second")
+class _FakeGCSFileSystem(FakeFsspecObjectStore):
+  """Stands in for gcsfs.core.GCSFileSystem in the gcsfs version check tests."""
 
 
-async def test_save_artifact_rapid_gcs_reraises_error_before_create() -> None:
-  """Errors before the exclusive create propagate without touching the key.
-
-  Another writer may own the key, so nothing is removed when our create never
-  succeeded.
-  """
-  rapid = _FakeGcsStore(error_on_write=PermissionError("denied"))
-  service = FsspecArtifactService("gs://rapid-bucket", fs=rapid)
-
-  with pytest.raises(PermissionError, match="denied"):
-    await service.save_artifact(
-        **SCOPE, filename="note.txt", artifact=types.Part(text="fail")
-    )
-
-  assert rapid.streams[0].closed is True
-  assert rapid.removed_keys == []
+class _FakeExtendedGcsFileSystem(_FakeGCSFileSystem):
+  """Stands in for gcsfs's ExtendedGcsFileSystem, a core subclass."""
 
 
-async def test_save_artifact_rapid_gcs_removes_partial_object_on_failure() -> (
-    None
-):
-  """A write failing after the exclusive create removes the partial object."""
-  rapid = _FakeGcsStore(error_after_create=TimeoutError("stream reset"))
-  service = FsspecArtifactService("gs://rapid-bucket", fs=rapid)
-
-  with pytest.raises(TimeoutError, match="stream reset"):
-    await service.save_artifact(
-        **SCOPE, filename="note.txt", artifact=types.Part(text="partial")
-    )
-
-  assert rapid.streams[0].closed is True
-  assert rapid.removed_keys == ["rapid-bucket/app/u/s/note.txt/0"]
-  assert await service.list_versions(**SCOPE, filename="note.txt") == []
-
-
-async def test_save_artifact_rapid_gcs_removes_object_on_setxattrs_error() -> (
-    None
-):
-  """A metadata patch failure removes the finalized object and propagates.
-
-  Without this, the version would survive without ``adkIsText`` and later load
-  as raw bytes instead of the text that was saved.
-  """
-  rapid = _FakeGcsStore(error_on_setxattrs=ConnectionError("patch failed"))
-  service = FsspecArtifactService("gs://rapid-bucket", fs=rapid)
-
-  with pytest.raises(ConnectionError, match="patch failed"):
-    await service.save_artifact(
-        **SCOPE, filename="note.txt", artifact=types.Part(text="orphan")
-    )
-
-  assert rapid.removed_keys == ["rapid-bucket/app/u/s/note.txt/0"]
-  assert await service.load_artifact(**SCOPE, filename="note.txt") is None
-
-
-async def test_save_artifact_rapid_gcs_cleanup_failure_keeps_original_error(
-    caplog: pytest.LogCaptureFixture,
-) -> None:
-  """If removing the failed version also fails, the save error still wins."""
-  rapid = _FakeGcsStore(error_on_setxattrs=ConnectionError("patch failed"))
-  service = FsspecArtifactService("gs://rapid-bucket", fs=rapid)
-
-  with mock.patch.object(
-      rapid, "rm_file", side_effect=PermissionError("no delete")
-  ):
-    with caplog.at_level(logging.WARNING):
-      with pytest.raises(ConnectionError, match="patch failed"):
-        await service.save_artifact(
-            **SCOPE, filename="note.txt", artifact=types.Part(text="x")
-        )
-
-  assert any(
-      "Could not remove artifact version" in record.getMessage()
-      for record in caplog.records
+def _fake_gcsfs(version: str) -> SimpleNamespace:
+  return SimpleNamespace(
+      __version__=version,
+      core=SimpleNamespace(GCSFileSystem=_FakeGCSFileSystem),
   )
 
 
 @pytest.mark.parametrize(
-    "reserved_key",
+    ("gcsfs_version", "fs_type", "rejected"),
     [
-        "self",
-        "path",
-        "content_type",
-        "content_encoding",
-        "fixed_key_metadata",
-        "timeout",
+        ("2026.10.1", _FakeGCSFileSystem, True),
+        ("2026.10.1", _FakeExtendedGcsFileSystem, True),
+        ("2026.12.0", _FakeGCSFileSystem, False),
+        ("UNKNOWN", _FakeGCSFileSystem, False),
     ],
 )
-async def test_save_artifact_rapid_gcs_rejects_reserved_setxattrs_keys(
-    reserved_key: str,
+async def test_gcs_save_checks_gcsfs_version(
+    monkeypatch: pytest.MonkeyPatch,
+    gcsfs_version: str,
+    fs_type: type[FakeFsspecObjectStore],
+    rejected: bool,
 ) -> None:
-  """Rapid GCS rejects custom_metadata keys that collide with setxattrs."""
-  rapid = _FakeGcsStore()
-  service = FsspecArtifactService("gs://rapid-bucket", fs=rapid)
+  """gcsfs releases that drop metadata on Rapid writes are rejected on save."""
+  monkeypatch.setitem(sys.modules, "gcsfs", _fake_gcsfs(gcsfs_version))
+  service = FsspecArtifactService("gs://b", fs=fs_type())
 
-  with pytest.raises(InputValidationError, match=reserved_key):
-    await service.save_artifact(
-        **SCOPE,
-        filename="note.txt",
-        artifact=types.Part(text="hello"),
-        custom_metadata={reserved_key: "collide"},
-    )
-
-  assert rapid.open_calls == []
-  assert rapid.setxattrs_calls == []
+  save = service.save_artifact(
+      **SCOPE, filename="doc", artifact=types.Part(text="hi")
+  )
+  if rejected:
+    with pytest.raises(ImportError, match="gcsfs 2026.12.0"):
+      await save
+  else:
+    assert await save == 0
 
 
-@pytest.mark.parametrize(
-    ("lookup_attr", "lookup_result"),
-    [
-        ("_sync_lookup_bucket_layout", SimpleNamespace(is_zonal=False)),
-        ("_sync_lookup_bucket_layout", None),
-        ("_sync_lookup_bucket_type", "REGIONAL"),
-        (None, None),
-    ],
-)
-async def test_save_artifact_standard_gcs_lookup_passes_upload_kwargs(
-    lookup_attr: str | None,
-    lookup_result: Any,
+async def test_gcs_save_skips_gcsfs_version_check_for_other_filesystems(
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-  """Non-Rapid gcsfs buckets pass content_type and metadata to pipe_file."""
-  gcs_store = _FakeGcsStore(
-      lookup_attr=lookup_attr, lookup_result=lookup_result
+  """An old gcsfs import doesn't block saves through another filesystem."""
+  monkeypatch.setitem(sys.modules, "gcsfs", _fake_gcsfs("2026.10.1"))
+  service = FsspecArtifactService("gs://b", fs=FakeFsspecObjectStore())
+
+  version = await service.save_artifact(
+      **SCOPE, filename="doc", artifact=types.Part(text="hi")
   )
-  service = FsspecArtifactService("gs://std-bucket", fs=gcs_store)
 
-  await service.save_artifact(
-      **SCOPE,
-      filename="raw.bin",
-      artifact=types.Part(inline_data=types.Blob(data=b"bytes")),
-  )
-  loaded = await service.load_artifact(**SCOPE, filename="raw.bin")
-
-  assert loaded == types.Part.from_bytes(
-      data=b"bytes", mime_type="application/octet-stream"
-  )
-  assert not gcs_store.open_calls
-  assert not gcs_store.setxattrs_calls
-
-
-async def test_save_artifact_warns_once_without_bucket_lookup(
-    caplog: pytest.LogCaptureFixture,
-) -> None:
-  """A Rapid-capable gcsfs without a known bucket lookup warns once."""
-  gcs_store = _FakeGcsStore(lookup_attr=None)
-  # ExtendedGcsFileSystem's writer hook, which marks it as able to write Rapid.
-  setattr(gcs_store, "_init_aaow", lambda *args, **kwargs: None)
-  service = FsspecArtifactService("gs://std-bucket", fs=gcs_store)
-
-  with caplog.at_level(logging.WARNING):
-    for filename in ("first.bin", "second.bin"):
-      await service.save_artifact(
-          **SCOPE,
-          filename=filename,
-          artifact=types.Part(inline_data=types.Blob(data=b"bytes")),
-      )
-
-  warnings = [
-      record
-      for record in caplog.records
-      if "Can't tell whether GCS buckets are Rapid" in record.getMessage()
-  ]
-  assert len(warnings) == 1
-  assert not gcs_store.open_calls
+  assert version == 0
 
 
 @pytest.mark.parametrize(
@@ -1806,6 +1536,145 @@ async def test_local_backend_handles_file_ancestor_as_absent(
   )
 
 
+@pytest.mark.parametrize("backend", ["memory", "file"])
+@pytest.mark.parametrize(
+    ("first_name", "second_name"),
+    [
+        ("report", "report/0"),
+        ("report", "report/0/sub"),
+        ("report/0", "report"),
+        ("report/0/sub", "report"),
+    ],
+)
+async def test_hierarchical_backend_rejects_numeric_nested_collision(
+    tmp_path: Path,
+    backend: str,
+    first_name: str,
+    second_name: str,
+) -> None:
+  """A name colliding with '<name>/<version>' raises InputValidationError."""
+  base_url = (
+      f"memory://adk-fsspec-{uuid.uuid4().hex}"
+      if backend == "memory"
+      else tmp_path.as_uri()
+  )
+  service = FsspecArtifactService(base_url)
+  payload = types.Part.from_bytes(data=b"data", mime_type="application/pdf")
+
+  v0 = await service.save_artifact(
+      **SCOPE, filename=first_name, artifact=payload
+  )
+  assert v0 == 0
+
+  with pytest.raises(InputValidationError, match="conflicts"):
+    await service.save_artifact(**SCOPE, filename=second_name, artifact=payload)
+
+  assert await service.list_versions(**SCOPE, filename=first_name) == [0]
+  assert await service.list_versions(**SCOPE, filename=second_name) == []
+  loaded = await service.load_artifact(**SCOPE, filename=first_name, version=0)
+  assert loaded is not None and loaded.inline_data is not None
+  assert loaded.inline_data.data == b"data"
+  assert (
+      await service.load_artifact(**SCOPE, filename=second_name, version=0)
+      is None
+  )
+
+
+@pytest.mark.parametrize("backend", ["memory", "file"])
+async def test_hierarchical_backend_rejects_later_version_collision(
+    tmp_path: Path, backend: str
+) -> None:
+  """Saving 'report' again fails cleanly when 'report/1' exists."""
+  base_url = (
+      f"memory://adk-fsspec-{uuid.uuid4().hex}"
+      if backend == "memory"
+      else tmp_path.as_uri()
+  )
+  service = FsspecArtifactService(base_url)
+  payload = types.Part.from_bytes(
+      data=b"data", mime_type="application/octet-stream"
+  )
+
+  assert (
+      await service.save_artifact(**SCOPE, filename="report", artifact=payload)
+      == 0
+  )
+  assert (
+      await service.save_artifact(
+          **SCOPE, filename="report/1", artifact=payload
+      )
+      == 0
+  )
+
+  with pytest.raises(InputValidationError, match="conflicts"):
+    await service.save_artifact(**SCOPE, filename="report", artifact=payload)
+
+  assert await service.list_versions(**SCOPE, filename="report") == [0]
+
+
+async def test_gcs_backend_allows_numeric_nested_artifact(
+    store: FakeFsspecObjectStore, svc: FsspecArtifactService
+) -> None:
+  """Flat object stores like gs:// allow both 'report' and 'report/0'."""
+  del store
+  payload = types.Part.from_bytes(data=b"data", mime_type="application/pdf")
+  assert (
+      await svc.save_artifact(**SCOPE, filename="report/0", artifact=payload)
+      == 0
+  )
+  assert (
+      await svc.save_artifact(**SCOPE, filename="report", artifact=payload) == 0
+  )
+  assert await svc.list_versions(**SCOPE, filename="report") == [0]
+  assert await svc.list_versions(**SCOPE, filename="report/0") == [0]
+
+
+async def test_gcs_backend_retries_conflict_below_version_object(
+    svc: FsspecArtifactService,
+) -> None:
+  """On gs://, a conflict under the 'report/0' object advances the version."""
+  payload = types.Part.from_bytes(data=b"data", mime_type="application/pdf")
+  await svc.save_artifact(**SCOPE, filename="report", artifact=payload)
+  real_create = svc._backend_adapter.create_object
+  keys: list[str] = []
+
+  def conflict_once(key: str, data: bytes, **kwargs: Any) -> None:
+    keys.append(key)
+    if len(keys) == 1:
+      raise FileExistsError(key)
+    real_create(key, data, **kwargs)
+
+  with mock.patch.object(
+      svc._backend_adapter, "create_object", side_effect=conflict_once
+  ):
+    version = await svc.save_artifact(
+        **SCOPE, filename="report/0/sub", artifact=payload
+    )
+
+  assert version == 1
+  assert await svc.list_versions(**SCOPE, filename="report/0/sub") == [1]
+
+
+async def test_gcs_backend_skips_directory_handling(
+    store: FakeFsspecObjectStore, svc: FsspecArtifactService
+) -> None:
+  """On gs://, a missing-object error is not retried and delete skips rmdir."""
+  payload = types.Part.from_bytes(data=b"data", mime_type="application/pdf")
+  with mock.patch.object(
+      svc._backend_adapter,
+      "create_object",
+      side_effect=FileNotFoundError("b"),
+  ) as create:
+    with pytest.raises(FileNotFoundError):
+      await svc.save_artifact(**SCOPE, filename="report/x", artifact=payload)
+  assert create.call_count == 1
+
+  await svc.save_artifact(**SCOPE, filename="report/x", artifact=payload)
+  with mock.patch.object(store, "rmdir") as rmdir:
+    await svc.delete_artifact(**SCOPE, filename="report/x")
+  rmdir.assert_not_called()
+
+
 async def test_memory_backend_rejects_metadata_and_honors_tombstone() -> None:
   """Real memory:// rejects metadata inputs and honors rewind tombstones."""
   root = f"adk-fsspec-{uuid.uuid4().hex}"
@@ -2463,3 +2332,201 @@ async def test_gcs_service_reads_and_versions_match_artifacts_written_by_fsspec(
       ) == await service.get_artifact_version(
           **SCOPE, filename=filename, version=version
       )
+
+
+@pytest.mark.parametrize("backend", ["memory", "file"])
+@pytest.mark.parametrize("nested_name", ["report/0", "report/0/sub"])
+async def test_delete_nested_artifact_cleans_empty_dirs(
+    tmp_path: Path, backend: str, nested_name: str
+) -> None:
+  """Deleting an artifact under ``report/0`` leaves ``report`` saveable."""
+  base_url = (
+      f"memory://adk-fsspec-{uuid.uuid4().hex}"
+      if backend == "memory"
+      else tmp_path.as_uri()
+  )
+  service = FsspecArtifactService(base_url)
+  await service.save_artifact(
+      **SCOPE,
+      filename=nested_name,
+      artifact=types.Part.from_bytes(data=b"nested", mime_type="text/plain"),
+  )
+  await service.delete_artifact(**SCOPE, filename=nested_name)
+
+  version = await service.save_artifact(
+      **SCOPE,
+      filename="report",
+      artifact=types.Part.from_bytes(data=b"parent", mime_type="text/plain"),
+  )
+  assert version == 0
+  loaded = await service.load_artifact(**SCOPE, filename="report")
+  assert loaded is not None
+  assert loaded.inline_data is not None
+  assert loaded.inline_data.data == b"parent"
+
+
+async def test_save_retries_when_concurrent_delete_prunes_artifact_dir(
+    tmp_path: Path,
+) -> None:
+  """A save retries when a concurrent delete prunes its artifact directory."""
+  service = FsspecArtifactService(f"file://{tmp_path / 'artifacts'}")
+  fs = service._fs
+  real_open = fs.open
+  pruned: list[str] = []
+
+  def open_after_prune(path: str, mode: str = "rb", **kwargs: Any) -> Any:
+    if mode == "xb" and not pruned:
+      parent = path.rsplit("/", 1)[0]
+      fs.rmdir(parent)
+      pruned.append(parent)
+    return real_open(path, mode, **kwargs)
+
+  with mock.patch.object(fs, "open", side_effect=open_after_prune):
+    version = await service.save_artifact(
+        **SCOPE,
+        filename="report/x",
+        artifact=types.Part.from_bytes(data=b"data", mime_type="text/plain"),
+    )
+
+  assert pruned
+  assert version == 0
+  loaded = await service.load_artifact(**SCOPE, filename="report/x")
+  assert loaded is not None
+  assert loaded.inline_data is not None
+  assert loaded.inline_data.data == b"data"
+
+
+async def test_save_rejects_file_ancestor_reported_as_not_found(
+    tmp_path: Path,
+) -> None:
+  """A FileNotFoundError from a file ancestor, as on Windows, is rejected."""
+  service = FsspecArtifactService(f"file://{tmp_path / 'artifacts'}")
+  payload = types.Part.from_bytes(data=b"data", mime_type="text/plain")
+  await service.save_artifact(**SCOPE, filename="report", artifact=payload)
+
+  with mock.patch.object(
+      service._backend_adapter,
+      "create_object",
+      side_effect=FileNotFoundError("path not found"),
+  ) as create:
+    with pytest.raises(InputValidationError, match="conflicts"):
+      await service.save_artifact(
+          **SCOPE, filename="report/0/sub", artifact=payload
+      )
+  assert create.call_count == 1
+
+
+async def test_save_rejects_directory_collision_reported_as_permission_error(
+    tmp_path: Path,
+) -> None:
+  """A PermissionError on a directory key, as on Windows, is rejected."""
+  service = FsspecArtifactService(f"file://{tmp_path / 'artifacts'}")
+  payload = types.Part.from_bytes(data=b"data", mime_type="text/plain")
+  await service.save_artifact(**SCOPE, filename="report/0", artifact=payload)
+
+  with mock.patch.object(
+      service._backend_adapter,
+      "create_object",
+      side_effect=PermissionError("access denied"),
+  ) as create:
+    with pytest.raises(InputValidationError, match="conflicts"):
+      await service.save_artifact(**SCOPE, filename="report", artifact=payload)
+    with pytest.raises(PermissionError):
+      await service.save_artifact(**SCOPE, filename="other", artifact=payload)
+  assert create.call_count == 2
+
+
+class _WindowsBackslashLocalFileSystem(LocalFileSystem):
+  """LocalFileSystem that normalizes backslashes like Windows does."""
+
+  # fsspec's own spelling of its instance-caching switch.
+  cachable = False  # codespell:ignore cachable
+
+  @classmethod
+  def _strip_protocol(cls, path: Any) -> str:
+    return str(super()._strip_protocol(path)).replace("\\", "/")
+
+
+async def test_windows_backslash_collision_and_delete_cleanup(
+    tmp_path: Path,
+) -> None:
+  """Windows-normalized backslashes detect collisions and prune empty dirs."""
+  root = tmp_path / "artifacts"
+  service = FsspecArtifactService(
+      root.as_uri(), fs=_WindowsBackslashLocalFileSystem()
+  )
+  payload = types.Part.from_bytes(data=b"data", mime_type="text/plain")
+  scope_dir = root / "app" / "u" / "s"
+
+  assert (
+      await service.save_artifact(**SCOPE, filename="report", artifact=payload)
+      == 0
+  )
+  with pytest.raises(InputValidationError, match="conflicts"):
+    await service.save_artifact(
+        **SCOPE, filename=r"report\0\sub", artifact=payload
+    )
+
+  await service.delete_artifact(**SCOPE, filename="report")
+  assert (
+      await service.save_artifact(
+          **SCOPE, filename=r"report\0", artifact=payload
+      )
+      == 0
+  )
+  await service.delete_artifact(**SCOPE, filename=r"report\0")
+  assert not (scope_dir / "report").exists()
+  assert scope_dir.is_dir()
+
+  assert (
+      await service.save_artifact(
+          **SCOPE, filename=r"report\0\sub", artifact=payload
+      )
+      == 0
+  )
+  await service.delete_artifact(**SCOPE, filename=r"report\0\sub")
+  assert not (scope_dir / "report").exists()
+  assert (
+      await service.save_artifact(**SCOPE, filename="report", artifact=payload)
+      == 0
+  )
+
+
+@pytest.mark.skipif(os.sep != "/", reason="POSIX literal backslash")
+async def test_posix_literal_backslash_filenames_stay_intact(
+    tmp_path: Path,
+) -> None:
+  """On POSIX, literal backslashes in filenames are not split as separators."""
+  root = tmp_path / "artifacts"
+  service = FsspecArtifactService(root.as_uri())
+  payload = types.Part.from_bytes(data=b"data", mime_type="text/plain")
+  scope_dir = root / "app" / "u" / "s"
+
+  assert (
+      await service.save_artifact(**SCOPE, filename="report", artifact=payload)
+      == 0
+  )
+  assert (
+      await service.save_artifact(
+          **SCOPE, filename=r"report\0", artifact=payload
+      )
+      == 0
+  )
+  with pytest.raises(InputValidationError, match="conflicts"):
+    await service.save_artifact(
+        **SCOPE, filename=r"report\0/0/sub", artifact=payload
+    )
+
+  assert (
+      await service.save_artifact(
+          **SCOPE, filename=r"report\0/sub", artifact=payload
+      )
+      == 0
+  )
+  await service.delete_artifact(**SCOPE, filename=r"report\0")
+  assert await service.list_versions(**SCOPE, filename=r"report\0/sub") == [0]
+
+  await service.delete_artifact(**SCOPE, filename=r"report\0/sub")
+  assert not (scope_dir / r"report\0").exists()
+  assert (scope_dir / "report" / "0").is_file()
+  assert scope_dir.is_dir()

@@ -149,7 +149,9 @@ async def test_bigquery_toolset_unknown_tool(selected_tools, returned_tools):
 @pytest.mark.asyncio
 async def test_bigquery_toolset_tools_run_off_event_loop() -> None:
   """Test that BigQueryToolset tools run off the event loop."""
-  credentials = mock.create_autospec(Credentials, instance=True)
+  credentials = mock.create_autospec(
+      Credentials, instance=True, universe_domain="googleapis.com"
+  )
   toolset = BigQueryToolset()
   tools = await toolset.get_tools()
   assert len(tools) == 11
@@ -164,6 +166,7 @@ async def test_bigquery_toolset_tools_run_off_event_loop() -> None:
   query_may_return = threading.Event()
   ticks = 0
   loop_ticked = False
+  query_thread_name = ""
 
   async def count_ticks() -> None:
     nonlocal ticks
@@ -175,7 +178,8 @@ async def test_bigquery_toolset_tools_run_off_event_loop() -> None:
   def blocking_query_and_wait(
       *args: Any, **kwargs: Any
   ) -> list[dict[str, int]]:
-    nonlocal loop_ticked
+    nonlocal loop_ticked, query_thread_name
+    query_thread_name = threading.current_thread().name
     query_started.set()
     loop_ticked = query_may_return.wait(timeout=10)
     return [{"num": 123}]
@@ -203,6 +207,7 @@ async def test_bigquery_toolset_tools_run_off_event_loop() -> None:
 
   assert loop_ticked, "the event loop was blocked for the whole query"
   assert ticks >= 3
+  assert query_thread_name.startswith("adk_tool_executor")
   assert result == {"status": "SUCCESS", "rows": [{"num": 123}]}
 
 

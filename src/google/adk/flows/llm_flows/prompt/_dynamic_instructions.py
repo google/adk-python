@@ -65,17 +65,17 @@ async def finalize_dynamic_instructions(
   if _routes_into_contents(invocation_context) and is_feature_enabled(
       FeatureName.DYNAMIC_INSTRUCTION_ROUTING
   ):
-    from ..context._contents import _add_instructions_to_user_content
-    from ._instructions import _label_dynamic_instruction
+    from ..context._contents import add_instructions_to_user_content
+    from ._instructions import label_dynamic_instruction
 
     # Same user-role carrier as the agent's instruction, so same label.
     instruction_content = types.Content(
         role='user',
         parts=[
-            types.Part.from_text(text=_label_dynamic_instruction(combined_text))
+            types.Part.from_text(text=label_dynamic_instruction(combined_text))
         ],
     )
-    await _add_instructions_to_user_content(
+    await add_instructions_to_user_content(
         invocation_context,
         llm_request,
         [instruction_content],

@@ -85,6 +85,26 @@ class MockClient:
     return False
 
 
+class _SlowExitMockClient(MockClient):
+  """Mock MCP client whose __aexit__ waits on release_exit."""
+
+  def __init__(
+      self,
+      *,
+      exit_started: asyncio.Event,
+      release_exit: asyncio.Event,
+  ):
+    super().__init__()
+    self._exit_started = exit_started
+    self._release_exit = release_exit
+
+  async def __aexit__(self, exc_type, exc_val, exc_tb):
+    self._exit_started.set()
+    await self._release_exit.wait()
+    self._exited = True
+    return False
+
+
 class TestSessionContext:
   """Test suite for SessionContext class."""
 
@@ -174,6 +194,206 @@ class TestSessionContext:
 
       # Verify ready_event was set
       assert session_context._ready_event.is_set()
+
+  @pytest.mark.asyncio
+  @pytest.mark.parametrize('flag_on', [True, False])
+  async def test_start_closes_connection_when_caller_is_cancelled(
+      self, flag_on
+  ):
+    """A start abandoned mid-connect must not leave the connection open."""
+
+    class _YieldingExitClient(MockClient):
+
+      async def __aexit__(self, exc_type, exc_val, exc_tb):
+        # Yields so only a drained connect has closed the client by the time
+        # the cancellation reaches the caller.
+        await asyncio.sleep(0)
+        return await super().__aexit__(exc_type, exc_val, exc_tb)
+
+    mock_client = _YieldingExitClient()
+    session_context = SessionContext(
+        mock_client, timeout=5.0, sse_read_timeout=None
+    )
+    handshake_started = asyncio.Event()
+    release_handshake = asyncio.Event()
+    mock_session = MockClientSession()
+
+    async def slow_initialize():
+      handshake_started.set()
+      await release_handshake.wait()
+
+    mock_session.initialize = slow_initialize
+
+    with (
+        temporary_feature_override(
+            FeatureName._MCP_GRACEFUL_ERROR_HANDLING, flag_on
+        ),
+        patch(
+            'google.adk.tools.mcp_tool.session_context.ClientSession'
+        ) as mock_session_class,
+    ):
+      mock_session_class.return_value = mock_session
+
+      caller = asyncio.create_task(session_context.start())
+      await handshake_started.wait()
+      caller.cancel()
+      with pytest.raises(asyncio.CancelledError):
+        await caller
+
+      assert mock_client._entered
+      assert mock_client._exited
+      assert session_context._task.done()
+      assert session_context.session is None
+
+  @pytest.mark.asyncio
+  @pytest.mark.parametrize('flag_on', [True, False])
+  async def test_start_after_cancel_past_ready_raises(self, flag_on):
+    """A cancel landing after the session is ready leaves it unusable."""
+    mock_client = MockClient()
+    session_context = SessionContext(
+        mock_client, timeout=5.0, sse_read_timeout=None
+    )
+    mock_session = MockClientSession()
+    caller = None
+
+    async def initialize_then_cancel_caller():
+      # The caller is cancelled in the same step that marks the session
+      # ready, so it resumes with `_session` already set.
+      caller.cancel()
+
+    mock_session.initialize = initialize_then_cancel_caller
+
+    with (
+        temporary_feature_override(
+            FeatureName._MCP_GRACEFUL_ERROR_HANDLING, flag_on
+        ),
+        patch(
+            'google.adk.tools.mcp_tool.session_context.ClientSession'
+        ) as mock_session_class,
+    ):
+      mock_session_class.return_value = mock_session
+
+      caller = asyncio.create_task(session_context.start())
+      with pytest.raises(asyncio.CancelledError):
+        await caller
+
+      assert mock_client._exited
+      assert session_context.session is None
+      with pytest.raises(ConnectionError, match='already closed'):
+        await session_context.start()
+
+  @pytest.mark.asyncio
+  @pytest.mark.parametrize('flag_on', [True, False])
+  async def test_start_after_connect_outlives_cancel_drain_raises(
+      self, flag_on
+  ):
+    """A connect that outlives the cancel drain never exposes its session."""
+    mock_client = MockClient()
+    session_context = SessionContext(
+        mock_client, timeout=5.0, sse_read_timeout=None
+    )
+    handshake_started = asyncio.Event()
+    release_handshake = asyncio.Event()
+    mock_session = MockClientSession()
+
+    async def initialize_ignoring_cancel():
+      handshake_started.set()
+      try:
+        await release_handshake.wait()
+      except asyncio.CancelledError:
+        # Swallows the drain's cancel, as `wait_for` can on Python 3.11.
+        await release_handshake.wait()
+
+    mock_session.initialize = initialize_ignoring_cancel
+
+    with (
+        temporary_feature_override(
+            FeatureName._MCP_GRACEFUL_ERROR_HANDLING, flag_on
+        ),
+        patch(
+            'google.adk.tools.mcp_tool.session_context.ClientSession'
+        ) as mock_session_class,
+        patch(
+            'google.adk.tools.mcp_tool.session_context._CANCEL_DRAIN_TIMEOUT',
+            0.01,
+        ),
+    ):
+      mock_session_class.return_value = mock_session
+
+      caller = asyncio.create_task(session_context.start())
+      await handshake_started.wait()
+      caller.cancel()
+      with pytest.raises(asyncio.CancelledError):
+        await caller
+      assert not session_context._task.done()
+
+      release_handshake.set()
+      await asyncio.wait([session_context._task], timeout=1.0)
+
+      assert session_context._task.done()
+      assert mock_client._exited
+      assert session_context.session is None
+      with pytest.raises(ConnectionError, match='already closed'):
+        await session_context.start()
+
+  @pytest.mark.asyncio
+  @pytest.mark.parametrize('flag_on', [True, False])
+  async def test_start_racing_close_raises(self, flag_on):
+    """A start() that races close() raises instead of returning no session."""
+    # On Python 3.11, bounded `wait_for` only drops `CancelledError` when its
+    # child task is already done and otherwise re-raises even if swallowed;
+    # `timeout=None` awaits inline while keeping `start()` on the flag-off path.
+    session_context = SessionContext(
+        MockClient(),
+        timeout=5.0 if flag_on else None,
+        sse_read_timeout=None,
+    )
+    handshake_started = asyncio.Event()
+    mock_session = MockClientSession()
+
+    async def initialize_ignoring_cancel():
+      handshake_started.set()
+      try:
+        await asyncio.Event().wait()
+      except asyncio.CancelledError:
+        # Swallows close()'s cancel, as `wait_for` can on Python 3.11.
+        pass
+
+    mock_session.initialize = initialize_ignoring_cancel
+
+    with (
+        temporary_feature_override(
+            FeatureName._MCP_GRACEFUL_ERROR_HANDLING, flag_on
+        ),
+        patch(
+            'google.adk.tools.mcp_tool.session_context.ClientSession'
+        ) as mock_session_class,
+    ):
+      mock_session_class.return_value = mock_session
+
+      caller = asyncio.create_task(session_context.start())
+      await handshake_started.wait()
+      await session_context.close()
+
+      with pytest.raises(ConnectionError, match='already closed'):
+        await caller
+
+  @pytest.mark.asyncio
+  async def test_start_after_close_raises(self):
+    """start() on a closed context raises instead of returning its session."""
+    session_context = SessionContext(
+        MockClient(), timeout=5.0, sse_read_timeout=None
+    )
+
+    with patch(
+        'google.adk.tools.mcp_tool.session_context.ClientSession'
+    ) as mock_session_class:
+      mock_session_class.return_value = MockClientSession()
+      await session_context.start()
+      await session_context.close()
+
+      with pytest.raises(ConnectionError, match='already closed'):
+        await session_context.start()
 
   @pytest.mark.asyncio
   async def test_close_cleans_up_task(self):
@@ -575,6 +795,85 @@ class TestSessionContext:
     ) and 'task cancelled' in str(start_task.exception())
 
   @pytest.mark.asyncio
+  @pytest.mark.parametrize('graceful_flag', [False, True])
+  async def test_close_before_runner_first_tick_unblocks_start(
+      self, graceful_flag: bool
+  ):
+    """Closing before _run() starts unblocks start() immediately."""
+
+    class _TrackingMockClient(MockClient):
+
+      def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+        self.enter_started = False
+
+      async def __aenter__(self):
+        self.enter_started = True
+        return await super().__aenter__()
+
+    mock_client = _TrackingMockClient(delay_on_enter=10.0)
+    session_context = SessionContext(
+        mock_client, timeout=5.0, sse_read_timeout=None
+    )
+
+    with temporary_feature_override(
+        FeatureName._MCP_GRACEFUL_ERROR_HANDLING, graceful_flag  # pylint: disable=protected-access
+    ):
+      start_task = asyncio.create_task(session_context.start())
+      close_task = asyncio.create_task(session_context.close())
+      try:
+        await close_task
+        with pytest.raises(ConnectionError, match='task cancelled'):
+          await asyncio.wait_for(start_task, timeout=1.0)
+      finally:
+        if not start_task.done():
+          start_task.cancel()
+          await asyncio.gather(start_task, return_exceptions=True)
+
+      assert not mock_client.enter_started
+
+  @pytest.mark.asyncio
+  async def test_external_task_cancel_before_first_tick_marks_session_closed(
+      self,
+  ):
+    """Cancelling _task directly before first tick closes the session."""
+
+    class _TrackingMockClient(MockClient):
+
+      def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+        self.enter_started = False
+
+      async def __aenter__(self):
+        self.enter_started = True
+        return await super().__aenter__()
+
+    mock_client = _TrackingMockClient(delay_on_enter=10.0)
+    session_context = SessionContext(
+        mock_client, timeout=5.0, sse_read_timeout=None
+    )
+
+    async def _cancel_runner_task() -> None:
+      task = session_context._task  # pylint: disable=protected-access
+      assert task is not None
+      task.cancel()
+
+    start_task = asyncio.create_task(session_context.start())
+    cancel_task = asyncio.create_task(_cancel_runner_task())
+    try:
+      await cancel_task
+      with pytest.raises(ConnectionError, match='task cancelled'):
+        await asyncio.wait_for(start_task, timeout=1.0)
+    finally:
+      if not start_task.done():
+        start_task.cancel()
+        await asyncio.gather(start_task, return_exceptions=True)
+
+    assert not mock_client.enter_started
+    with pytest.raises(ConnectionError, match='session already closed'):
+      await session_context.start()
+
+  @pytest.mark.asyncio
   async def test_close_before_start_called(self):
     """Test that close() before start() called sets the close event."""
     mock_client = MockClient()
@@ -678,16 +977,9 @@ class TestSessionContext:
     """Test that close() propagates cancellation of the calling task."""
     exit_started = asyncio.Event()
     release_exit = asyncio.Event()
-
-    class SlowExitMockClient(MockClient):
-
-      async def __aexit__(self, exc_type, exc_val, exc_tb):
-        exit_started.set()
-        await release_exit.wait()
-        self._exited = True
-        return False
-
-    mock_client = SlowExitMockClient()
+    mock_client = _SlowExitMockClient(
+        exit_started=exit_started, release_exit=release_exit
+    )
     session_context = SessionContext(
         mock_client, timeout=5.0, sse_read_timeout=None
     )
@@ -763,16 +1055,9 @@ class TestSessionContext:
     release_exit = asyncio.Event()
     entered = asyncio.Event()
     post_close_ran = False
-
-    class SlowExitMockClient(MockClient):
-
-      async def __aexit__(self, exc_type, exc_val, exc_tb):
-        exit_started.set()
-        await release_exit.wait()
-        self._exited = True
-        return False
-
-    mock_client = SlowExitMockClient()
+    mock_client = _SlowExitMockClient(
+        exit_started=exit_started, release_exit=release_exit
+    )
     session_context = SessionContext(
         mock_client, timeout=5.0, sse_read_timeout=None
     )
@@ -817,16 +1102,9 @@ class TestSessionContext:
     """Test that outer asyncio.wait_for timeout is not swallowed by close()."""
     exit_started = asyncio.Event()
     release_exit = asyncio.Event()
-
-    class SlowExitMockClient(MockClient):
-
-      async def __aexit__(self, exc_type, exc_val, exc_tb):
-        exit_started.set()
-        await release_exit.wait()
-        self._exited = True
-        return False
-
-    mock_client = SlowExitMockClient()
+    mock_client = _SlowExitMockClient(
+        exit_started=exit_started, release_exit=release_exit
+    )
     session_context = SessionContext(
         mock_client, timeout=5.0, sse_read_timeout=None
     )
@@ -851,7 +1129,302 @@ class TestSessionContext:
       assert session_task.cancelled()
 
   @pytest.mark.asyncio
-  async def test_close_handles_exception_during_cleanup(self):
+  async def test_close_propagates_synchronously_queued_caller_cancellation(
+      self,
+  ):
+    """Test that a cancel queued synchronously before close() propagates."""
+    exit_started = asyncio.Event()
+    release_exit = asyncio.Event()
+    mock_client = _SlowExitMockClient(
+        exit_started=exit_started, release_exit=release_exit
+    )
+    session_context = SessionContext(
+        mock_client, timeout=5.0, sse_read_timeout=None
+    )
+    mock_session = MockClientSession()
+
+    with patch(
+        'google.adk.tools.mcp_tool.session_context.ClientSession'
+    ) as mock_session_class:
+      mock_session_class.return_value = mock_session
+      await session_context.start()
+      session_task = session_context._task  # pylint: disable=protected-access
+      assert session_task is not None
+
+      async def _queue_cancel_then_close():
+        curr = asyncio.current_task()
+        assert curr is not None
+        curr.cancel()
+        await session_context.close()
+
+      caller_task = asyncio.create_task(_queue_cancel_then_close())
+      with pytest.raises(asyncio.CancelledError):
+        await caller_task
+
+      await asyncio.wait_for(
+          asyncio.gather(session_task, return_exceptions=True),
+          timeout=2.0,
+      )
+      assert session_task.cancelled()
+
+  @pytest.mark.asyncio
+  async def test_close_propagates_timeout_when_client_exit_stalls_on_cancel(
+      self,
+  ):
+    """Test that close() returns promptly when __aexit__ ignores cancel."""
+    exit_started = asyncio.Event()
+    cancel_seen = asyncio.Event()
+    release_exit = asyncio.Event()
+
+    class StubbornExitMockClient(MockClient):
+      """Mock client whose __aexit__ absorbs CancelledError briefly."""
+
+      async def __aexit__(self, exc_type, exc_val, exc_tb):
+        exit_started.set()
+        try:
+          await release_exit.wait()
+        except asyncio.CancelledError:
+          cancel_seen.set()
+          try:
+            await asyncio.wait_for(release_exit.wait(), timeout=1.0)
+          except asyncio.TimeoutError:
+            pass
+        self._exited = True
+        return False
+
+    mock_client = StubbornExitMockClient()
+    session_context = SessionContext(
+        mock_client, timeout=5.0, sse_read_timeout=None
+    )
+    mock_session = MockClientSession()
+
+    with patch(
+        'google.adk.tools.mcp_tool.session_context.ClientSession'
+    ) as mock_session_class:
+      mock_session_class.return_value = mock_session
+      await session_context.start()
+      session_task = session_context._task  # pylint: disable=protected-access
+      assert session_task is not None
+
+      try:
+        with pytest.raises(asyncio.TimeoutError):
+          await asyncio.wait_for(session_context.close(), timeout=0.05)
+
+        assert exit_started.is_set()
+        await asyncio.wait_for(cancel_seen.wait(), timeout=2.0)
+        assert not session_task.done()
+        assert not mock_client._exited  # pylint: disable=protected-access
+      finally:
+        release_exit.set()
+        await asyncio.wait_for(
+            asyncio.gather(session_task, return_exceptions=True),
+            timeout=2.0,
+        )
+
+  @pytest.mark.asyncio
+  async def test_close_propagates_base_exception_from_session_task(self):
+    """Test that non-Exception BaseExceptions from _task propagate out."""
+
+    class _CustomBaseError(BaseException):
+      """Custom BaseException subclass for propagation check."""
+
+    class BaseErrorMockSession(MockClientSession):
+      """Mock session whose __aexit__ raises _CustomBaseError."""
+
+      async def __aexit__(self, exc_type, exc_val, exc_tb):
+        raise _CustomBaseError('fatal')
+
+    mock_client = MockClient()
+    session_context = SessionContext(
+        mock_client, timeout=5.0, sse_read_timeout=None
+    )
+
+    with patch(
+        'google.adk.tools.mcp_tool.session_context.ClientSession'
+    ) as mock_session_class:
+      mock_session_class.return_value = BaseErrorMockSession()
+      await session_context.start()
+
+      with pytest.raises(_CustomBaseError, match='fatal'):
+        await session_context.close()
+
+  @pytest.mark.asyncio
+  async def test_close_inner_timeout_logs_warning_and_cancels_session_task(
+      self, caplog
+  ):
+    """Test that inner close timeout logs a warning and cancels _task."""
+    exit_started = asyncio.Event()
+    release_exit = asyncio.Event()
+    mock_client = _SlowExitMockClient(
+        exit_started=exit_started, release_exit=release_exit
+    )
+    session_context = SessionContext(
+        mock_client, timeout=0.05, sse_read_timeout=None
+    )
+
+    with patch(
+        'google.adk.tools.mcp_tool.session_context.ClientSession'
+    ) as mock_session_class:
+      mock_session_class.return_value = MockClientSession()
+      await session_context.start()
+      session_task = session_context._task  # pylint: disable=protected-access
+      assert session_task is not None
+
+      try:
+        with caplog.at_level('WARNING'):
+          result = await session_context.close()
+
+        assert result is None
+        assert exit_started.is_set()
+        assert 'Failed to close MCP session: task timed out' in caplog.text
+        assert session_task.done()
+        assert session_task.cancelled()
+      finally:
+        release_exit.set()
+
+  @pytest.mark.asyncio
+  async def test_close_inner_timeout_logs_exception_during_cancel_unwind(
+      self, caplog
+  ):
+    """Test that inner-timeout drain logs an Exception raised during unwind."""
+    release_exit = asyncio.Event()
+
+    class RaisingOnCancelMockClient(MockClient):
+      """Mock client whose __aexit__ raises RuntimeError when cancelled."""
+
+      async def __aexit__(self, exc_type, exc_val, exc_tb):
+        try:
+          await release_exit.wait()
+        except asyncio.CancelledError:
+          raise RuntimeError('unwind boom') from None
+        return False
+
+    mock_client = RaisingOnCancelMockClient()
+    session_context = SessionContext(
+        mock_client, timeout=0.05, sse_read_timeout=None
+    )
+
+    with patch(
+        'google.adk.tools.mcp_tool.session_context.ClientSession'
+    ) as mock_session_class:
+      mock_session_class.return_value = MockClientSession()
+      await session_context.start()
+      session_task = session_context._task  # pylint: disable=protected-access
+      assert session_task is not None
+
+      try:
+        with caplog.at_level('WARNING'):
+          result = await session_context.close()
+
+        assert result is None
+        assert session_task.done()
+        assert 'Failed to close MCP session: task timed out' in caplog.text
+        assert 'Failed to close MCP session: unwind boom' in caplog.text
+      finally:
+        release_exit.set()
+
+  @pytest.mark.asyncio
+  async def test_close_inner_timeout_returns_when_cancel_drain_times_out(
+      self, caplog
+  ):
+    """Test that inner-timeout drain expiration logs a warning and returns."""
+    exit_started = asyncio.Event()
+    cancel_seen = asyncio.Event()
+    release_exit = asyncio.Event()
+
+    class StubbornDrainMockClient(MockClient):
+      """Mock client whose __aexit__ suppresses cancel until released."""
+
+      async def __aexit__(self, exc_type, exc_val, exc_tb):
+        exit_started.set()
+        try:
+          await release_exit.wait()
+        except asyncio.CancelledError:
+          cancel_seen.set()
+          await release_exit.wait()
+        self._exited = True
+        return False
+
+    mock_client = StubbornDrainMockClient()
+    session_context = SessionContext(
+        mock_client, timeout=0.05, sse_read_timeout=None
+    )
+
+    with (
+        patch(
+            'google.adk.tools.mcp_tool.session_context.ClientSession',
+            return_value=MockClientSession(),
+        ),
+        patch(
+            'google.adk.tools.mcp_tool.session_context.'
+            '_CLOSE_CANCEL_DRAIN_TIMEOUT',
+            0.05,
+        ),
+    ):
+      await session_context.start()
+      session_task = session_context._task  # pylint: disable=protected-access
+      assert session_task is not None
+
+      try:
+        with caplog.at_level('WARNING'):
+          assert (
+              await asyncio.wait_for(session_context.close(), timeout=2.0)
+              is None
+          )
+        assert exit_started.is_set()
+        assert cancel_seen.is_set()
+        assert 'Failed to close MCP session: task timed out' in caplog.text
+        assert (
+            'Timed out after 0.05s waiting for cancelled MCP session task to'
+            ' unwind'
+            in caplog.text
+        )
+        assert not session_task.done()
+      finally:
+        release_exit.set()
+        await asyncio.wait_for(
+            asyncio.gather(session_task, return_exceptions=True),
+            timeout=2.0,
+        )
+
+  @pytest.mark.asyncio
+  async def test_close_caller_base_exception_cancels_session_task(self):
+    """Test that caller-side non-Exception BaseException cancels _task."""
+
+    class _CallerBaseError(BaseException):
+      """Custom BaseException subclass thrown into a suspended close()."""
+
+    mock_client = MockClient()
+    session_context = SessionContext(
+        mock_client, timeout=5.0, sse_read_timeout=None
+    )
+
+    with patch(
+        'google.adk.tools.mcp_tool.session_context.ClientSession'
+    ) as mock_session_class:
+      mock_session_class.return_value = MockClientSession()
+      await session_context.start()
+      session_task = session_context._task  # pylint: disable=protected-access
+      assert session_task is not None
+
+      coro = session_context.close()
+      try:
+        # Advance close() until it suspends inside asyncio.wait().
+        coro.send(None)
+        with pytest.raises(_CallerBaseError, match='caller fatal'):
+          coro.throw(_CallerBaseError('caller fatal'))
+
+        assert session_task.cancelling() > 0 or session_task.cancelled()
+      finally:
+        coro.close()
+        session_task.cancel()
+        await asyncio.wait_for(
+            asyncio.gather(session_task, return_exceptions=True),
+            timeout=2.0,
+        )
+
+  @pytest.mark.asyncio
+  async def test_close_handles_exception_during_cleanup(self, caplog):
     """Test that close() handles exceptions during cleanup gracefully."""
     mock_client = MockClient()
     session_context = SessionContext(
@@ -873,11 +1446,13 @@ class TestSessionContext:
 
       await session_context.start()
 
-      # Close should handle the exception gracefully
-      await session_context.close()
+      # Close should handle the exception gracefully and log a warning
+      with caplog.at_level(logging.WARNING):
+        await session_context.close()
 
       # Should not raise exception
       assert session_context._close_event.is_set()
+      assert 'Failed to close MCP session: Cleanup failed' in caplog.text
 
   @pytest.mark.asyncio
   async def test_passes_elicitation_callback_to_client_session(self):

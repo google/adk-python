@@ -33,6 +33,8 @@ from google.adk.agents.llm_agent import LlmAgent
 from google.adk.apps.app import ResumabilityConfig
 from google.adk.artifacts.in_memory_artifact_service import InMemoryArtifactService
 from google.adk.events.event import Event
+from google.adk.events.event_actions import EventActions
+from google.adk.events.ui_widget import UiWidget
 from google.adk.plugins.base_plugin import BasePlugin
 from google.adk.plugins.plugin_manager import PluginManager
 from google.adk.sessions.in_memory_session_service import InMemorySessionService
@@ -836,6 +838,57 @@ async def test_run_async_agent_callback_records_artifact_delta(
   assert events[reply_event_idx].content == types.Content(
       parts=[types.Part(text='Hello, world!')]
   )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('phase', ['before', 'after'])
+@pytest.mark.parametrize(
+    ('field', 'value'),
+    [
+        (None, None),
+        ('escalate', True),
+        ('transfer_to_agent', 'helper'),
+        ('skip_summarization', True),
+        ('render_ui_widgets', [UiWidget(id='result', provider='mcp')]),
+    ],
+)
+async def test_run_async_agent_callback_emits_action_only_event(
+    request: pytest.FixtureRequest,
+    phase: str,
+    field: str | None,
+    value: object,
+) -> None:
+  """A callback that only sets actions emits them; a no-op emits nothing."""
+
+  def _callback(callback_context: CallbackContext) -> None:
+    # Reads of nested state and of actions must not count as changes.
+    _ = dict(callback_context.state['nested'])
+    _ = callback_context.actions
+    if field:
+      setattr(callback_context.actions, field, value)
+
+  agent = _TestingAgent(
+      name=f'{request.function.__name__}_test_agent',
+      before_agent_callback=_callback if phase == 'before' else None,
+      after_agent_callback=_callback if phase == 'after' else None,
+  )
+  parent_ctx = await _create_parent_invocation_context(
+      request.function.__name__, agent
+  )
+  parent_ctx.session.state['nested'] = {'k': 'v'}
+
+  events = [e async for e in agent.run_async(parent_ctx)]
+
+  reply = types.Content(parts=[types.Part(text='Hello, world!')])
+  if field is None:
+    assert [e.content for e in events] == [reply]
+    return
+  action_idx = 0 if phase == 'before' else 1
+  assert len(events) == 2
+  assert events[action_idx].author == agent.name
+  assert events[action_idx].content is None
+  assert events[action_idx].actions == EventActions(**{field: value})
+  assert events[1 - action_idx].content == reply
 
 
 @pytest.mark.asyncio

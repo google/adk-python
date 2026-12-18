@@ -26,7 +26,7 @@ from google.adk.events.event_actions import EventActions
 from google.adk.events.event_actions import EventCompaction
 from google.adk.flows.llm_flows.context import _contents
 from google.adk.flows.llm_flows.context._compaction import _process_compaction_events
-from google.adk.flows.llm_flows.context._compaction import _recover_compacted_function_calls
+from google.adk.flows.llm_flows.context._compaction import recover_compacted_function_calls
 from google.adk.runners import Runner
 from google.adk.sessions.in_memory_session_service import InMemorySessionService
 from google.adk.sessions.sqlite_session_service import SqliteSessionService
@@ -132,7 +132,7 @@ def test_recover_compacted_function_calls_reinjects_missing_call():
   effective = [summary_event, resume_response]
   source = [call_event, resume_response]
 
-  result = _recover_compacted_function_calls(effective, source)
+  result = recover_compacted_function_calls(effective, source)
 
   assert result == [summary_event, call_event, resume_response]
 
@@ -143,7 +143,7 @@ def test_recover_compacted_function_calls_noop_when_call_present():
   resume_response = _long_running_response_event({"result": "done"})
   effective = [call_event, resume_response]
 
-  result = _recover_compacted_function_calls(effective, effective)
+  result = recover_compacted_function_calls(effective, effective)
 
   assert result is effective
 
@@ -204,7 +204,7 @@ def test_recover_compacted_function_calls_uses_latest_sibling_response():
   effective = [summary_event, lr1_result]
   source = [parallel_call, lr2_placeholder, lr2_result, lr1_result]
 
-  result = _recover_compacted_function_calls(effective, source)
+  result = recover_compacted_function_calls(effective, source)
 
   assert result == [summary_event, parallel_call, lr2_result, lr1_result]
   assert result[2].get_function_responses()[0].response == {"result": "done-2"}

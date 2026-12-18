@@ -363,9 +363,12 @@ async def test_first_reply_warms_up_the_client_once(synthesizer):
   assert synthesizer.metadata_requests == 1
 
 
-async def test_transient_error_is_retried_before_any_audio(synthesizer):
+@pytest.mark.parametrize('status_code', [503, 529])
+async def test_transient_error_is_retried_before_any_audio(
+    synthesizer, status_code
+):
   """A request that fails transiently before any audio is sent again."""
-  synthesizer.request_errors['One.'] = [_api_error(503)]
+  synthesizer.request_errors['One.'] = [_api_error(status_code)]
 
   events = await _speak(GeminiTTS(), 'One.')
 

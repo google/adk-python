@@ -23,6 +23,7 @@ import json
 from typing import AsyncGenerator
 from typing import TYPE_CHECKING
 
+from pydantic_core import to_jsonable_python
 from typing_extensions import override
 
 from ....agents.invocation_context import InvocationContext
@@ -33,7 +34,7 @@ from ....utils._agent_mode import AgentMode
 from .._base_llm_processor import BaseLlmRequestProcessor
 from ..core._utils import as_llm_agent
 from ..core._utils import require_agent_name
-from ..extensions._agent_transfer import _get_transfer_targets
+from ..extensions._agent_transfer import get_transfer_targets
 
 if TYPE_CHECKING:
   from ....agents.llm_agent import LlmAgent
@@ -46,7 +47,7 @@ def _has_function_tools(agent: LlmAgent) -> bool:
   agent with transfer targets declares a function even when it has no tools
   of its own.
   """
-  return bool(agent.tools) or bool(_get_transfer_targets(agent))
+  return bool(agent.tools) or bool(get_transfer_targets(agent))
 
 
 class _OutputSchemaRequestProcessor(BaseLlmRequestProcessor):
@@ -138,7 +139,7 @@ def get_structured_model_response(function_response_event: Event) -> str | None:
       response = function_response_event.actions.set_model_response
       if response is None:
         return None
-      return json.dumps(response, ensure_ascii=False)
+      return json.dumps(to_jsonable_python(response), ensure_ascii=False)
 
   return None
 
