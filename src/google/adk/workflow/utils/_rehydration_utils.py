@@ -121,6 +121,19 @@ def _unwrap_response(data: Any, *, parse_json: bool = True) -> Any:
   ``parse_json`` is False.
 
   Otherwise returns ``data`` unchanged.
+
+  When a ``RequestInput`` object schema declares its own ``result`` field,
+  resume (``_reconstruct_node_states``) keeps ``{"result": value}`` as the
+  answer itself, with one exception: a text value that parses to an object is
+  taken as the whole answer. When ``result`` is a string field, that object
+  must also be non-empty with only schema fields as keys. So when the only
+  property is a string ``result``, the text
+  ``'{"result": "x"}'`` resolves to ``{"result": "x"}``, while ``'{"a": 1}'``,
+  ``'{}'``, ``'[1, 2]'`` or ``'plain'`` stay the literal value of ``result``.
+  This precedence is intended: the CLI and web clients wrap typed text as
+  ``{"result": text}``, and unwrapping is how a structured answer typed by a
+  user reaches the node. Text that is itself a valid answer is therefore
+  always unwrapped.
   """
   if isinstance(data, dict) and len(data) == 1 and _RESULT_KEY in data:
     value = data[_RESULT_KEY]
@@ -167,6 +180,15 @@ def _schema_expects_text(schema: Any) -> bool:
       option_types.update(names)
     return 'string' in option_types and option_types <= {'string', 'null'}
   return False
+
+
+def _is_object_answer(value: Any, schema: dict[str, Any]) -> bool:
+  """Whether text parsed to ``value`` is the whole answer for ``schema``."""
+  if not isinstance(value, dict):
+    return False
+  if not _schema_expects_text(schema['properties'][_RESULT_KEY]):
+    return True
+  return bool(value) and value.keys() <= schema['properties'].keys()
 
 
 def _extract_schema_from_event(event: Event, interrupt_id: str) -> Any | None:
@@ -416,12 +438,15 @@ def _reconstruct_node_states(
               and isinstance(fr.response, dict)
               and not (
                   isinstance(fr.response.get(_RESULT_KEY), str)
-                  and isinstance(response_data, dict)
+                  and _is_object_answer(response_data, schema)
               )
           ):
             # The schema has its own "result" field, so {"result": value} is
             # the answer itself. A text reply wrapped as {"result": "<json>"}
-            # that parses to an object is still unwrapped.
+            # is still unwrapped when it parses to an object, which for a
+            # string "result" field must be made only of schema fields. Any
+            # other text, including JSON such as '{"a": 1}', stays the literal
+            # value of a string "result".
             response_data = fr.response
           if schema:
             try:
