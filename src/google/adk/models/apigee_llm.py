@@ -40,8 +40,11 @@ import tenacity
 from typing_extensions import override
 
 from . import _malformed_function_calls
+from ..features import FeatureName
+from ..features import is_feature_enabled
 from ..integrations.openai import _openai_common
 from ..utils import _json_utils
+from ..utils import _schema_utils
 from ..utils import streaming_utils
 from ..utils._event_loop_cache import PerLoopCachedProperty
 from ..utils._genai_api_version import GEMINI_API_VERSION as _GEMINI_API_VERSION
@@ -790,7 +793,11 @@ class CompletionsHTTPClient:
 
     if llm_request.config:
       self._map_config_parameters(llm_request.config, payload)
-      self._map_tools(llm_request.config, payload)
+      self._map_tools(
+          llm_request.config,
+          payload,
+          fenced_names=_schema_utils.fenced_tool_names(llm_request),
+      )
 
     return payload
 
@@ -856,7 +863,11 @@ class CompletionsHTTPClient:
       payload['response_format'] = {'type': 'json_object'}
 
   def _map_tools(
-      self, config: types.GenerateContentConfig, payload: dict[str, Any]
+      self,
+      config: types.GenerateContentConfig,
+      payload: dict[str, Any],
+      *,
+      fenced_names: frozenset[str] = frozenset(),
   ) -> None:
     """Maps tools and tool configuration to the payload."""
     tools: list[dict[str, Any]] = []
@@ -870,7 +881,11 @@ class CompletionsHTTPClient:
           )
         if tool.function_declarations:
           for func in tool.function_declarations:
-            tools.append(self._function_declaration_to_tool(func))
+            tools.append(
+                self._function_declaration_to_tool(
+                    func, fenced=func.name in fenced_names
+                )
+            )
             if func.name:
               declared_tool_names.add(func.name)
     if tools:
@@ -1115,7 +1130,7 @@ class CompletionsHTTPClient:
       )
 
   def _function_declaration_to_tool(
-      self, func: types.FunctionDeclaration
+      self, func: types.FunctionDeclaration, *, fenced: bool = False
   ) -> dict[str, Any]:
     """Converts a FunctionDeclaration to an OpenAI tool dictionary."""
     parameters = {}
@@ -1124,11 +1139,19 @@ class CompletionsHTTPClient:
     elif func.parameters:
       parameters = func.parameters.model_dump(exclude_none=True)
 
+    description = func.description
+    if is_feature_enabled(FeatureName.TOOL_OUTPUT_SCHEMA_IN_DESCRIPTION):
+      description = _schema_utils.append_response_schema_to_description(
+          description or '',
+          func,
+          max_length=_openai_common.MAX_TOOL_DESCRIPTION_LENGTH,
+          fenced=fenced,
+      )
     return {
         'type': 'function',
         'function': {
             'name': func.name,
-            'description': func.description,
+            'description': description,
             'parameters': parameters,
         },
     }

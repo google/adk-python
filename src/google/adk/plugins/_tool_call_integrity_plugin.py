@@ -256,10 +256,10 @@ class ToolCallIntegrityPlugin(BasePlugin):
     calls = [fc for fc in event.get_function_calls() if fc.id]
     # Stamps are keyed by call ID, so a response that repeats an ID cannot be
     # stamped, and before_run_callback would reject the session on every later
-    # run. This is hypothetical: model provider APIs emit unique IDs, and ADK
-    # fills in missing ones. The response is refused before it is stored, so
-    # none of its calls run and the session stays usable. Partial events are
-    # neither stored nor executed.
+    # run. ADK fills in missing IDs and replaces repeated ones in model
+    # responses, so only an event from elsewhere reaches this. The event is
+    # refused before it is stored, so none of its calls run and the session
+    # stays usable. Partial events are neither stored nor executed.
     if not event.partial:
       seen: set[str | None] = set()
       for fc in calls:

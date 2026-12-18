@@ -519,20 +519,28 @@ class Context(ReadonlyContext):
 
     from ..workflow import _dynamic_node_scheduler
 
-    return await _dynamic_node_scheduler.run_node_internal(
-        self,
-        node,
-        node_input=node_input,
-        use_as_output=use_as_output,
-        run_id=run_id,
-        use_sub_branch=use_sub_branch,
-        override_branch=override_branch,
-        override_isolation_scope=override_isolation_scope,
-        raise_on_wait=raise_on_wait,
-        return_ctx=return_ctx,
-        resume_inputs=resume_inputs,
-        skip_run_id_validation=skip_run_id_validation,
-    )
+    # pylint: disable=protected-access
+    with self._invocation_context._track_state_writes() as child_written_keys:
+      try:
+        return await _dynamic_node_scheduler.run_node_internal(
+            self,
+            node,
+            node_input=node_input,
+            use_as_output=use_as_output,
+            run_id=run_id,
+            use_sub_branch=use_sub_branch,
+            override_branch=override_branch,
+            override_isolation_scope=override_isolation_scope,
+            raise_on_wait=raise_on_wait,
+            return_ctx=return_ctx,
+            resume_inputs=resume_inputs,
+            skip_run_id_validation=skip_run_id_validation,
+        )
+      finally:
+        # Only keys written by this child run supersede this node's pending
+        # writes, so concurrent siblings (such as parallel NodeTool calls) keep
+        # reading their own writes.
+        self._state._drop_superseded_deltas(child_written_keys)
 
   # ============================================================================
   # Artifact methods
@@ -672,6 +680,18 @@ class Context(ReadonlyContext):
     from ..auth.auth_handler import AuthHandler
 
     return AuthHandler(auth_config).get_auth_response(self.state)
+
+  async def _get_auth_response_async(
+      self, auth_config: AuthConfig
+  ) -> AuthCredential | None:
+    """Same as `get_auth_response`, awaiting the token request in place."""
+    from ..auth.auth_handler import AuthHandler
+
+    session = self.session
+    return await AuthHandler(auth_config)._get_auth_response_async(
+        self.state,
+        lock_scope=(session.app_name, session.user_id, session.id),
+    )
 
   def request_credential(self, auth_config: AuthConfig) -> None:
     """Requests a credential for the current tool call.

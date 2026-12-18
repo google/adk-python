@@ -555,6 +555,45 @@ class TestRemoteA2aAgentResolution:
       await agent.cleanup()
 
   @pytest.mark.asyncio
+  async def test_ensure_httpx_client_does_not_persist_cookies(self):
+    """The self-created client ignores Set-Cookie and keeps explicit headers."""
+    agent = RemoteA2aAgent(
+        name="test_agent", agent_card=create_test_agent_card()
+    )
+    seen_cookies: list[str | None] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+      seen_cookies.append(request.headers.get("cookie"))
+      headers = (
+          {"set-cookie": "sid=session-1; Path=/; HttpOnly"}
+          if len(seen_cookies) == 1
+          else {}
+      )
+      return httpx.Response(200, json={"ok": True}, headers=headers)
+
+    client = await agent._ensure_httpx_client()
+    try:
+      with patch.object(
+          client,
+          "_transport_for_url",
+          return_value=httpx.MockTransport(handler),
+      ):
+        url = "https://example.com/a2a"
+        await client.send(client.build_request("POST", url, json={}))
+        await client.send(client.build_request("POST", url, json={}))
+        await client.send(
+            client.build_request(
+                "POST", url, json={}, headers={"Cookie": "explicit=1"}
+            )
+        )
+        await client.send(client.build_request("POST", url, json={}))
+
+      assert seen_cookies == [None, None, "explicit=1", None]
+      assert len(client.cookies.jar) == 0
+    finally:
+      await agent.cleanup()
+
+  @pytest.mark.asyncio
   async def test_ensure_httpx_client_reuses_existing_client(self):
     """Test that _ensure_httpx_client reuses existing client."""
     existing_client = httpx.AsyncClient()

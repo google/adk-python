@@ -68,7 +68,8 @@ def _get_kms_client() -> Any:
     if "client" not in _KMS_CLIENT_CACHE:
       _KMS_CLIENT_CACHE["client"] = client
     else:
-      client.close()
+      # google-cloud-kms leaves the transport's close() unannotated.
+      client.transport.close()  # type: ignore[no-untyped-call]
     return _KMS_CLIENT_CACHE["client"]
 
 

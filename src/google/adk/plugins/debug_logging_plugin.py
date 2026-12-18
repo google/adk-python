@@ -16,6 +16,8 @@
 
 from __future__ import annotations
 
+import collections.abc
+import dataclasses
 from datetime import date
 from datetime import datetime
 from datetime import time
@@ -23,7 +25,6 @@ from enum import Enum
 import logging
 import os
 from pathlib import Path
-import re
 from typing import Any
 from typing import TYPE_CHECKING
 
@@ -33,18 +34,12 @@ from pydantic import Field
 from typing_extensions import override
 import yaml
 
+from . import _callback_helpers
 from ..agents.base_agent import BaseAgent
 from ..agents.callback_context import CallbackContext
-from ..auth.auth_credential import AuthCredential
-from ..auth.auth_credential import HttpAuth
-from ..auth.auth_credential import HttpCredentials
-from ..auth.auth_credential import OAuth2Auth
-from ..auth.auth_credential import ServiceAccount
-from ..auth.auth_credential import ServiceAccountCredential
 from ..events.event import Event
 from ..models.llm_request import LlmRequest
 from ..models.llm_response import LlmResponse
-from ..sessions.state import State
 from ..tools.base_tool import BaseTool
 from ._callback_helpers import _classify_tool_result_error
 from ._callback_helpers import _is_durable_node_error
@@ -60,161 +55,9 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger("google_adk." + __name__)
 
-_REDACTED = "[REDACTED]"
-
-# Models that exist to carry a secret; an instance is replaced wholesale
-# rather than dumped field by field.
-_CREDENTIAL_MODELS = (
-    AuthCredential,
-    HttpAuth,
-    HttpCredentials,
-    OAuth2Auth,
-    ServiceAccount,
-    ServiceAccountCredential,
-)
-
-# Mapping keys whose value is a secret, for credentials that reach the plugin
-# as plain dicts rather than as models: session state rehydrated from a session
-# service, or the already dumped credential the OpenAPI tool auth handler keeps
-# in state. Starts from the set bigquery_agent_analytics_plugin applies, plus
-# the OAuth2 authorization-code fields, which ADK itself populates and which
-# are enough on their own to complete a token exchange.
-_SENSITIVE_KEYS = frozenset({
-    "access_token",
-    "api_key",
-    "auth_code",
-    "auth_response_uri",
-    "authorization",
-    "client_secret",
-    "code_verifier",
-    "google_access_id",
-    "id_token",
-    "password",
-    "private_key",
-    "private_key_id",
-    "proxy_authorization",
-    "refresh_token",
-    "secret",
-    "sig",
-    "signature",
-    "token",
-    "x_amz_credential",
-    "x_amz_signature",
-    "x_api_key",
-    "x_goog_credential",
-    "x_goog_security_token",
-    "x_goog_signature",
-})
-
-# Substrings that name a secret wherever they sit in a key. Matched as
-# substrings, not whole keys, so that the spellings the exact set above cannot
-# enumerate are covered too: `openai_api_key`, `secret_key`,
-# `service_account_credentials`.
-_SENSITIVE_SUBSTRINGS = (
-    "api_key",
-    "credentials",
-    "passwd",
-    "password",
-    "private_key",
-    "secret",
-)
-
-# A key ending in one of these names a secret: `bearer_token`,
-# `session_token`. Matched as a suffix rather than as a substring so that the
-# usage counters, `prompt_token_count` and its siblings, keep their values.
-_SENSITIVE_SUFFIXES = ("_token",)
-
-# Session state keys are namespaced by scope. The scope says nothing about
-# whether the value is a secret, so it is stripped before matching, otherwise
-# `api_key` is redacted while `user:api_key` is written out.
-_STATE_PREFIXES = (State.APP_PREFIX, State.USER_PREFIX)
-
-# Splits a camel-cased key so that `apiKey` and `XApiKey` normalize to the
-# same `api_key` that `api-key` and `api_key` do.
-_CAMEL_BOUNDARY = re.compile(r"(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])")
-
-# A credential pasted into session state or a tool argument arrives as one
-# long string, and a service account file keeps its private key inside that
-# string, so no key name identifies it. Only an armored private key block is
-# looked for. It is unambiguous, where a general secret scan would be both slow
-# and prone to blanking ordinary text. The armor header is matched as a unit so
-# that prose quoting one of its fragments is left alone, and only the block
-# itself is replaced, so the rest of the string stays readable. A block whose
-# footer never arrives is redacted to the end of the string rather than left in
-# place.
-_PRIVATE_KEY_BLOCK = re.compile(
-    r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY( BLOCK)?-----"
-    r".*?"
-    r"(-----END [A-Z0-9 ]*PRIVATE KEY( BLOCK)?-----|\Z)",
-    re.DOTALL,
-)
-
 # The debug file is written with the process umask otherwise, which commonly
 # leaves it world-readable.
 _OUTPUT_FILE_MODE = 0o600
-
-# Bounds both walks below, which are otherwise unterminated on a
-# self-referential object. Deeper than any credential model nests.
-_MAX_WALK_DEPTH = 20
-
-
-def _is_sensitive_key(key: Any) -> bool:
-  """Whether a mapping key names a credential-bearing value."""
-  if not isinstance(key, str):
-    return False
-  # `str.__str__` drops a subclass override of `lower`; hyphens and case
-  # boundaries are folded so that `X-Api-Key` and `apiKey` match the same way
-  # `api_key` does.
-  normalized = (
-      _CAMEL_BOUNDARY.sub("_", str.__str__(key)).lower().replace("-", "_")
-  )
-  # ADK stores exchanged auth credentials under a `temp:`-prefixed state key.
-  if normalized.startswith(State.TEMP_PREFIX):
-    return True
-  for prefix in _STATE_PREFIXES:
-    if normalized.startswith(prefix):
-      normalized = normalized[len(prefix) :]
-      break
-  if normalized in _SENSITIVE_KEYS or normalized.endswith(_SENSITIVE_SUFFIXES):
-    return True
-  return any(marker in normalized for marker in _SENSITIVE_SUBSTRINGS)
-
-
-def _redact_private_keys(value: str) -> str:
-  """Blanks any armored private key block, leaving the rest of the string."""
-  # `str.__str__` drops a subclass override of `__contains__`, which `in`
-  # would otherwise dispatch to, the same way `_is_sensitive_key` drops one
-  # of `lower`.
-  return _PRIVATE_KEY_BLOCK.sub(_REDACTED, str.__str__(value))
-
-
-def _model_items(model: BaseModel) -> list[tuple[str, Any]]:
-  """The (name, value) pairs held by a model, including any extra fields."""
-  return [
-      *model.__dict__.items(),
-      *(model.__pydantic_extra__ or {}).items(),
-  ]
-
-
-def _holds_credential(obj: Any, depth: int = 0) -> bool:
-  """Whether a credential model instance is reachable from `obj`.
-
-  Dumping a model flattens a credential nested inside it into a plain dict, at
-  which point only its key name could still identify it. A model that carries
-  one anywhere below it therefore has to be walked field by field instead.
-  """
-  if depth > _MAX_WALK_DEPTH:
-    return False
-  if isinstance(obj, _CREDENTIAL_MODELS):
-    return True
-  child_depth = depth + 1
-  if isinstance(obj, BaseModel):
-    return any(_holds_credential(v, child_depth) for _, v in _model_items(obj))
-  if isinstance(obj, dict):
-    return any(_holds_credential(v, child_depth) for v in obj.values())
-  if isinstance(obj, (list, tuple, set, frozenset)):
-    return any(_holds_credential(v, child_depth) for v in obj)
-  return False
 
 
 class _DebugEntry(BaseModel):
@@ -346,10 +189,18 @@ class DebugLoggingPlugin(BasePlugin):
               "args": self._safe_serialize(part.function_call.args),
           }
         if part.function_response:
+          raw_response: Any = part.function_response.response
+          if _callback_helpers.is_credential_hitl_part(
+              name=part.function_response.name,
+              call_id=part.function_response.id,
+          ):
+            raw_response = _callback_helpers.sanitize_credential_response(
+                raw_response
+            )
           part_data["function_response"] = {
               "id": part.function_response.id,
               "name": part.function_response.name,
-              "response": self._safe_serialize(part.function_response.response),
+              "response": self._safe_serialize(raw_response),
           }
         if part.inline_data:
           part_data["inline_data"] = {
@@ -390,9 +241,9 @@ class DebugLoggingPlugin(BasePlugin):
     """
     if obj is None:
       return None
-    if isinstance(obj, _CREDENTIAL_MODELS):
-      return _REDACTED
-    if depth > _MAX_WALK_DEPTH:
+    if _callback_helpers.is_credential_model(obj):
+      return _callback_helpers.REDACTED
+    if depth > _callback_helpers.MAX_CREDENTIAL_WALK_DEPTH:
       # Terminates a self-referential object. Only the type name survives, so
       # reaching the bound cannot uncover a value.
       return f"<{type(obj).__name__} ...>"
@@ -403,24 +254,26 @@ class DebugLoggingPlugin(BasePlugin):
       # which writes a `!!python/object` tag that `yaml.safe_load` refuses.
       return self._safe_serialize(obj.value, child_depth)
     if isinstance(obj, str):
-      return _redact_private_keys(obj)
+      return _callback_helpers.redact_private_keys(obj)
     if isinstance(obj, (int, float, bool)):
       return obj
     if isinstance(obj, (date, time)):
       return obj.isoformat()
-    if isinstance(obj, (list, tuple)):
+    if isinstance(
+        obj, (collections.abc.Sequence, collections.abc.Set)
+    ) and not isinstance(obj, (str, bytes, bytearray, memoryview, range)):
       return [self._safe_serialize(item, child_depth) for item in obj]
-    if isinstance(obj, dict):
+    if isinstance(obj, collections.abc.Mapping):
       return {
           k: (
-              _REDACTED
-              if _is_sensitive_key(k)
+              _callback_helpers.REDACTED
+              if _callback_helpers.is_sensitive_key(k)
               else self._safe_serialize(v, child_depth)
           )
           for k, v in obj.items()
       }
     if isinstance(obj, BaseModel):
-      if _holds_credential(obj):
+      if _callback_helpers.holds_credential(obj):
         # Serialize the raw field values, so that the nested credential is
         # still a model instance when it is reached. Dumping first would leave
         # only its key name to go on, and that name is caller-chosen. The
@@ -429,7 +282,7 @@ class DebugLoggingPlugin(BasePlugin):
         return self._safe_serialize(
             {
                 name: value
-                for name, value in _model_items(obj)
+                for name, value in _callback_helpers.model_items(obj)
                 if value is not None
             },
             depth,
@@ -440,6 +293,15 @@ class DebugLoggingPlugin(BasePlugin):
         return str(obj)
       # Recurse so that credential-named keys within the dump are redacted.
       return self._safe_serialize(dumped, depth)
+    if dataclasses.is_dataclass(obj) and not isinstance(obj, type):
+      return self._safe_serialize(
+          {
+              name: value
+              for name, value in _callback_helpers.model_items(obj)
+              if value is not None
+          },
+          depth,
+      )
     if isinstance(obj, bytes):
       return f"<bytes: {len(obj)} bytes>"
     try:

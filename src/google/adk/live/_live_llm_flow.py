@@ -50,7 +50,7 @@ from ._flow_utils import ReconnectSentinel
 from ._flow_utils import require_live_request_queue as require_live_request_queue
 from ._flow_utils import run_config_for_new_live_session
 from ._flow_utils import stop_background_tool_tasks as stop_background_tool_tasks
-from ._flow_utils import wait_for_tool_calls
+from ._flow_utils import wait_for_tool_calls_to_finish
 
 if TYPE_CHECKING:
   from ..agents.llm_agent import LlmAgent
@@ -597,7 +597,7 @@ async def run_live_flow(
   function_response_queue: asyncio.Queue[Event] = asyncio.Queue()
 
   async def finish_in_flight_calls() -> AsyncGenerator[Event, None]:
-    await wait_for_tool_calls(invocation_context)
+    await wait_for_tool_calls_to_finish(invocation_context)
     while not function_response_queue.empty():
       yield function_response_queue.get_nowait()
 

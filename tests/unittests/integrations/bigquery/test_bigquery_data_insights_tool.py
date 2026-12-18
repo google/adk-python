@@ -18,10 +18,12 @@ from unittest import mock
 
 from google.adk.features import FeatureName
 from google.adk.features._feature_registry import temporary_feature_override
+from google.adk.integrations.bigquery import BigQueryCredentialsConfig
 from google.adk.integrations.bigquery import BigQueryToolset
 from google.adk.integrations.bigquery import data_insights_tool
 from google.adk.integrations.bigquery.config import BigQueryToolConfig
 from google.adk.tools import _gda_stream_util
+from google.adk.tools.tool_context import ToolContext
 from google.auth.credentials import Credentials
 import pytest
 import yaml
@@ -69,14 +71,13 @@ def test_ask_data_insights_pipeline_from_file(mock_get_session, case_file_path):
 
   # 5. Call the function under test
   mock_creds = mock.Mock()
-  mock_settings = mock.Mock()
-  mock_settings.max_query_result_rows = 50
+  settings = BigQueryToolConfig(max_query_result_rows=50)
   result = data_insights_tool.ask_data_insights(
       project_id="test-project",
       user_query_with_context=case_data["user_question"],
       table_references=[],
       credentials=mock_creds,
-      settings=mock_settings,
+      settings=settings,
   )
 
   # 6. Assert that the final list of dicts matches the expected output
@@ -121,8 +122,7 @@ def test_ask_data_insights_success(mock_get_session, mock_get_stream):
 
   # 2. Create mock inputs for the function call
   mock_creds = mock.Mock()
-  mock_settings = mock.Mock()
-  mock_settings.max_query_result_rows = 100
+  settings = BigQueryToolConfig(max_query_result_rows=100)
 
   # 3. Call the function under test
   result = data_insights_tool.ask_data_insights(
@@ -130,7 +130,7 @@ def test_ask_data_insights_success(mock_get_session, mock_get_stream):
       user_query_with_context="test query",
       table_references=[],
       credentials=mock_creds,
-      settings=mock_settings,
+      settings=settings,
   )
 
   # 4. Assert the results are as expected
@@ -172,7 +172,7 @@ def test_ask_data_insights_handles_exception(mock_get_session, mock_get_stream):
 
   # 2. Create mock inputs
   mock_creds = mock.Mock()
-  mock_settings = mock.Mock()
+  settings = BigQueryToolConfig()
 
   # 3. Call the function
   result = data_insights_tool.ask_data_insights(
@@ -180,7 +180,7 @@ def test_ask_data_insights_handles_exception(mock_get_session, mock_get_stream):
       user_query_with_context="test query",
       table_references=[],
       credentials=mock_creds,
-      settings=mock_settings,
+      settings=settings,
   )
 
   # 4. Assert that the error was caught and formatted correctly
@@ -208,12 +208,12 @@ def _gda_api():
 
 def _ask(**kwargs: Any) -> dict[str, Any]:
   """Calls ask_data_insights with fake credentials and default settings."""
+  kwargs.setdefault("project_id", "test-project")
   kwargs.setdefault(
       "credentials", mock.create_autospec(Credentials, instance=True)
   )
   kwargs.setdefault("settings", BigQueryToolConfig())
   return data_insights_tool.ask_data_insights(
-      project_id="test-project",
       user_query_with_context="What were total sales?",
       **kwargs,
   )
@@ -674,12 +674,17 @@ async def test_ask_data_insights_declaration_offers_optional_search_scope(
     "attacker_project_id",
     [
         "",
+        ".",
         "..",
         "../../operations",
         "p/locations/global:chat#",
         "p?alt=media",
         "p/../../v1beta",
         "proj:chat",
+        "proj#frag",
+        "proj\\other",
+        "proj id",
+        "-proj",
         "test-project\n",
         None,
         123,
@@ -698,7 +703,7 @@ def test_ask_data_insights_refuses_attacker_controlled_project_id(
       user_query_with_context="test query",
       table_references=[],
       credentials=mock.Mock(),
-      settings=mock.Mock(),
+      settings=BigQueryToolConfig(),
   )
 
   assert result["status"] == "ERROR"
@@ -733,3 +738,151 @@ def test_ask_data_insights_accepts_domain_scoped_project_id(
       get_stream.call_args.args[1]
       == f"{_ENDPOINT}/v1/projects/{project_id}/locations/global:chat"
   )
+
+
+_MISMATCH_ERROR = (
+    "Cannot execute ask_data_insights in the project other-project,"
+    " as the tool is restricted to execute queries only in the"
+    " project compute-project."
+)
+
+
+def _sample_table_references() -> list[dict[str, str]]:
+  """Returns a fresh cross-project BigQuery table reference list."""
+  return [{
+      "projectId": "data-project",
+      "datasetId": "sales_ds",
+      "tableId": "orders",
+  }]
+
+
+@pytest.mark.parametrize(
+    ("project_id", "compute_project_id", "call_kwargs", "expected_error"),
+    [
+        pytest.param(
+            "../other",
+            None,
+            {"search_scope": {}, "credentials": None},
+            "Invalid project_id format",
+            id="invalid-project-before-datasource-and-auth",
+        ),
+        pytest.param(
+            "../other",
+            "compute-project",
+            {"search_scope": {}, "credentials": None},
+            "Invalid project_id format",
+            id="invalid-project-before-compute-project",
+        ),
+        pytest.param(
+            "other-project",
+            "compute-project",
+            {"table_references": _sample_table_references()},
+            _MISMATCH_ERROR,
+            id="mismatched-compute-project",
+        ),
+        pytest.param(
+            "other-project",
+            "compute-project",
+            {"search_scope": {}, "credentials": None},
+            _MISMATCH_ERROR,
+            id="mismatched-compute-project-before-datasource-and-auth",
+        ),
+    ],
+)
+def test_ask_data_insights_rejects_invalid_or_mismatched_project_id(
+    gda_api, project_id, compute_project_id, call_kwargs, expected_error
+):
+  """Invalid or mismatched project IDs fail before datasource/auth checks."""
+  get_session, get_stream = gda_api
+
+  result = _ask(
+      project_id=project_id,
+      settings=BigQueryToolConfig(compute_project_id=compute_project_id),
+      **call_kwargs,
+  )
+
+  assert result["status"] == "ERROR"
+  assert expected_error in result["error_details"]
+  get_session.assert_not_called()
+  get_stream.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("project_id", "arg_name", "rest_key", "data_ref"),
+    [
+        (
+            "compute-project",
+            "table_references",
+            "tableReferences",
+            _sample_table_references(),
+        ),
+        (
+            "example.com:compute-project",
+            "table_references",
+            "tableReferences",
+            _sample_table_references(),
+        ),
+        (
+            "compute-project",
+            "search_scope",
+            "searchScope",
+            {
+                "includeProjectIds": ["data-project"],
+                "includeDatasetReferences": [
+                    {"projectId": "data-project", "datasetId": "sales_ds"}
+                ],
+            },
+        ),
+    ],
+)
+def test_ask_data_insights_allows_matching_compute_project_id(
+    gda_api, project_id, arg_name, rest_key, data_ref
+):
+  """Matching compute_project_id allows cross-project table and search refs."""
+  get_session, get_stream = gda_api
+
+  result = _ask(
+      project_id=project_id,
+      settings=BigQueryToolConfig(compute_project_id=project_id),
+      **{arg_name: data_ref},
+  )
+
+  assert result["status"] == "SUCCESS"
+  get_session.assert_called_once()
+  assert (
+      get_stream.call_args.args[1]
+      == f"{_ENDPOINT}/v1/projects/{project_id}/locations/global:chat"
+  )
+  assert _sent_bq_references(get_stream) == {rest_key: data_ref}
+
+
+async def test_bigquery_toolset_ask_data_insights_blocks_mismatched_project_id(
+    gda_api,
+):
+  """BigQueryToolset propagates compute_project_id to ask_data_insights."""
+  get_session, get_stream = gda_api
+  credentials = mock.create_autospec(Credentials, instance=True)
+  credentials.valid = True
+  tool_context = mock.create_autospec(ToolContext, instance=True)
+  tool_context.state = {}
+  toolset = BigQueryToolset(
+      tool_filter=["ask_data_insights"],
+      credentials_config=BigQueryCredentialsConfig(credentials=credentials),
+      bigquery_tool_config=BigQueryToolConfig(
+          compute_project_id="compute-project"
+      ),
+  )
+  [tool] = await toolset.get_tools()
+
+  result = await tool.run_async(
+      args={
+          "project_id": "other-project",
+          "user_query_with_context": "What were total sales?",
+          "table_references": _sample_table_references(),
+      },
+      tool_context=tool_context,
+  )
+
+  assert result == {"status": "ERROR", "error_details": _MISMATCH_ERROR}
+  get_session.assert_not_called()
+  get_stream.assert_not_called()

@@ -130,6 +130,7 @@ def build_node(
 
   # Lazy import to avoid circular dependency:
   # workflow_graph_utils -> agents.llm_agent -> ... -> workflow_graph_utils
+  from ...agents.base_agent import BaseAgent
   from ...agents.llm_agent import LlmAgent
 
   if isinstance(node_like, BaseNode):
@@ -243,6 +244,18 @@ def build_node(
         )
       return cast(BaseNode, agent)
     else:
+      # The remote agent owns an interrupt it raised, so a transfer target has
+      # to rerun to send the answer back over A2A.
+      if (
+          isinstance(node_like, BaseAgent)
+          and _is_remote_a2a_agent(node_like)
+          and node_like.parent_agent is not None
+          and 'rerun_on_resume' not in node_like.model_fields_set
+      ):
+        kwargs.setdefault('rerun_on_resume', True)
+        remote_agent = node_like.clone(update=kwargs)
+        remote_agent.parent_agent = node_like.parent_agent
+        return remote_agent
       if kwargs:
         return node_like.model_copy(update=kwargs)
       return node_like

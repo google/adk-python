@@ -32,7 +32,7 @@ from pydantic import PrivateAttr
 from typing_extensions import override
 
 from ..events.event import Event
-from ..flows.llm_flows.context._interactions import _find_previous_interaction_state
+from ..flows.llm_flows.context._interactions import find_previous_interaction_state
 from ..models.interactions_utils import _build_mcp_server_param
 from ..models.interactions_utils import _convert_content_to_step
 from ..models.interactions_utils import _create_interactions
@@ -402,7 +402,7 @@ class ManagedAgent(BaseAgent):
 
     # Recovery and tool resolution run outside the try so config errors (e.g.
     # unsupported tools) surface loudly rather than becoming an error event.
-    prev_interaction_id, prev_environment_id = _find_previous_interaction_state(
+    prev_interaction_id, prev_environment_id = find_previous_interaction_state(
         ctx.session.events,
         agent_name=self.name,
         current_branch=ctx.branch,

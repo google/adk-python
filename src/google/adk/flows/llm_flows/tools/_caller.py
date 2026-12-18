@@ -169,7 +169,7 @@ def _try_decode_computer_use_image(
     return None
 
 
-def _as_function_response_part(
+def as_function_response_part(
     value: object,
 ) -> types.FunctionResponsePart | None:
   """Converts a tool-returned part into a function response part.
@@ -206,7 +206,7 @@ def _extract_media_from_entry(
     was media, or a container left empty once its media was taken out, is not
     kept.
   """
-  part = _as_function_response_part(value)
+  part = as_function_response_part(value)
   if part is not None:
     parts.append(part)
     return False, None
@@ -238,7 +238,7 @@ def _extract_multimodal_parts(
     None when the result carries no media, in which case the result is
     returned unchanged.
   """
-  single_part = _as_function_response_part(function_result)
+  single_part = as_function_response_part(function_result)
   if single_part is not None:
     return {}, [single_part]
 
@@ -282,7 +282,7 @@ def _unwrap_enums(value: object) -> object:
   return value
 
 
-def _build_function_response_content(
+def build_function_response_content(
     tool: BaseTool,
     function_result: object,
     function_call_id: str | None,
@@ -353,7 +353,7 @@ def _build_response_event(
         tool, function_result
     )
 
-  content = _build_function_response_content(
+  content = build_function_response_content(
       tool,
       function_result,
       tool_context.function_call_id,
@@ -408,7 +408,7 @@ def _build_response_event(
 
 
 @dataclasses.dataclass
-class _PreparedFunctionCall:
+class PreparedFunctionCall:
   """One function call resolved to the tool it names.
 
   Attributes:
@@ -432,13 +432,13 @@ class _PreparedFunctionCall:
   tool_lookup_error: Exception | None = None
 
 
-async def _prepare_single(
+async def prepare_single(
     invocation_context: InvocationContext,
     function_call: types.FunctionCall,
     tools_dict: dict[str, BaseTool],
     agent: LlmAgent,
     tool_confirmation: ToolConfirmation | None = None,
-) -> _PreparedFunctionCall:
+) -> PreparedFunctionCall:
   """Resolves one call to the tool it names and the context it will run in.
 
   No callback and no tool runs here. The before-tool callbacks belong to the
@@ -470,7 +470,7 @@ async def _prepare_single(
     # one of them can still answer the call.
     tool_lookup_error = tool_error
 
-  return _PreparedFunctionCall(
+  return PreparedFunctionCall(
       function_call=function_call,
       tool=tool,
       tool_context=tool_context,
@@ -481,9 +481,9 @@ async def _prepare_single(
   )
 
 
-async def _execute_single_prepared_call(
+async def execute_single_prepared_call(
     invocation_context: InvocationContext,
-    prepared_call: _PreparedFunctionCall,
+    prepared_call: PreparedFunctionCall,
     agent: LlmAgent,
     *,
     tool_runner: Callable[[], Awaitable[Any]],
@@ -676,7 +676,7 @@ async def _execute_single_prepared_call(
     return tel_ctx.function_response_event
 
 
-async def _call_tool_async(
+async def call_tool_async(
     tool: BaseTool,
     args: dict[str, Any],
     tool_context: ToolContext,
@@ -686,9 +686,9 @@ async def _call_tool_async(
   return result
 
 
-async def _execute_single_prepared_call_async(
+async def execute_single_prepared_call_async(
     invocation_context: InvocationContext,
-    prepared_call: _PreparedFunctionCall,
+    prepared_call: PreparedFunctionCall,
     agent: LlmAgent,
 ) -> Event | None:
   """Runs one prepared function call and builds its response event.
@@ -705,13 +705,17 @@ async def _execute_single_prepared_call_async(
   without the config.
   """
 
-  return await _execute_single_prepared_call(
+  return await execute_single_prepared_call(
       invocation_context,
       prepared_call,
       agent,
-      tool_runner=lambda: _call_tool_async(
+      tool_runner=lambda: call_tool_async(
           prepared_call.tool,
           args=prepared_call.function_args,
           tool_context=prepared_call.tool_context,
       ),
   )
+
+
+# Temporary backward-compatibility alias; remove once callers migrate.
+_build_function_response_content = build_function_response_content

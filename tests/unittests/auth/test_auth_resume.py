@@ -806,3 +806,39 @@ class TestStoreAuthResponse:
     assert stored_requested is None
     assert "temp:oauth_cred" not in state
     assert not self.exchanged_schemes
+
+  @pytest.mark.parametrize(
+      ("oauth2_payload", "expect_stored"),
+      [
+          (
+              {
+                  "client_id": "",
+                  "auth_code": "code-123",
+                  "state": "expected-state",
+              },
+              True,
+          ),
+          ({"auth_code": "code-123", "state": "wrong-state"}, False),
+      ],
+  )
+  @pytest.mark.asyncio
+  async def test_skip_if_exchangeable_pins_client_and_validates_state(
+      self, oauth2_payload, expect_stored
+  ):
+    """skip_if_exchangeable pins empty client_id and still enforces state."""
+    state = _empty_state()
+    state[oauth_state_key("int-1")] = "expected-state"
+    stored = await store_auth_response(
+        requested=_oauth_auth_config(
+            credential_key="oauth_cred", state_token="expected-state"
+        ),
+        response={"auth_type": "oauth2", "oauth2": oauth2_payload},
+        state=state,
+        interrupt_id="int-1",
+        expected_oauth_state="expected-state",
+        skip_if_exchangeable=True,
+    )
+    assert (stored is not None) is expect_stored
+    assert not self.exchanged_schemes
+    assert "temp:oauth_cred" not in state
+    assert state[oauth_state_key("int-1")] == "expected-state"

@@ -1478,7 +1478,7 @@ async def test_downstream_part_mutation_does_not_corrupt_session_events():
     pass
 
   # nl_planning clears thoughts in place on the request parts.
-  _nl_planning._remove_thought_from_request(llm_request)
+  _nl_planning.remove_thought_from_request(llm_request)
 
   assert fc_part.thought is True
   assert events[1].content.parts[0].thought is True
@@ -2084,7 +2084,7 @@ def test_rearrange_async_function_responses_backward_compatibility():
           content=types.UserContent("hi"),
       ),
   ]
-  result = contents._rearrange_events_for_async_function_responses_in_history(  # pylint: disable=protected-access
+  result = contents.rearrange_events_for_async_function_responses_in_history(
       events
   )
   assert result is events
