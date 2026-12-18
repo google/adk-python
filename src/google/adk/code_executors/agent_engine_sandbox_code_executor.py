@@ -19,7 +19,6 @@ from collections.abc import Iterator
 import contextlib
 import json
 import logging
-import mimetypes
 import os
 import re
 import threading
@@ -32,6 +31,7 @@ from pydantic import PrivateAttr
 from typing_extensions import override
 
 from ..agents.invocation_context import InvocationContext
+from ..utils._mime_types import guess_mime_type
 from .base_code_executor import BaseCodeExecutor
 from .code_execution_utils import CodeExecutionInput
 from .code_execution_utils import CodeExecutionResult
@@ -387,7 +387,7 @@ class AgentEngineSandboxCodeExecutor(BaseCodeExecutor):
             file_name = raw_file_name
         mime_type = output.mime_type
         if not mime_type:
-          mime_type, _ = mimetypes.guess_type(file_name)
+          mime_type = guess_mime_type(file_name)
         saved_files.append(
             File(
                 name=file_name,
