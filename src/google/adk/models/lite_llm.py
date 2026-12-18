@@ -3474,6 +3474,44 @@ def _split_message_content_and_tool_calls(
   return content, []
 
 
+def _legacy_function_call(
+    message: Message | Delta,
+) -> tuple[str | None, str | None, bytes | None] | None:
+  """Returns the parts of a message's legacy `function_call`.
+
+  A request that carries the legacy `functions` parameter, which
+  `LiteLlm(functions=...)` passes through, is answered with `function_call`
+  instead of `tool_calls`: OpenAI does this, and so does LiteLLM's Gemini
+  adapter, which puts the call's thought signature on it.
+
+  Returns:
+    `(name, arguments, thought_signature)`, any of which a streamed fragment
+    can leave out, or None when the message has no legacy function call.
+  """
+  function_call = message.get("function_call")
+  if not function_call:
+    return None
+  if isinstance(function_call, Mapping):
+    name = function_call.get("name")
+    arguments = function_call.get("arguments")
+    provider_fields = function_call.get("provider_specific_fields")
+  else:
+    name = getattr(function_call, "name", None)
+    arguments = getattr(function_call, "arguments", None)
+    provider_fields = getattr(function_call, "provider_specific_fields", None)
+  signature = (
+      provider_fields.get("thought_signature")
+      if isinstance(provider_fields, Mapping)
+      else None
+  )
+  thought_signature = (
+      _decode_thought_signature(signature) if signature else None
+  )
+  if not name and not arguments and not thought_signature:
+    return None
+  return name, arguments, thought_signature
+
+
 def _to_litellm_role(role: str | None) -> Literal["user", "assistant"]:
   """Converts a types.Content role to a litellm role.
 
@@ -3804,8 +3842,26 @@ def _model_response_to_chunk(
               index=func_index,
               thought_signature=thought_signature,
           ), finish_reason
+    legacy_call = (
+        _legacy_function_call(message)
+        if message is not None and not tool_calls
+        else None
+    )
+    if legacy_call:
+      legacy_name, legacy_args, legacy_signature = legacy_call
+      # The legacy form is a single call with no id. Only the delta that names
+      # it opens it, so that one gets the id the argument deltas then join.
+      yield FunctionChunk(
+          id=f"call_{uuid.uuid4().hex}" if legacy_name else None,
+          name=legacy_name,
+          args=legacy_args,
+          index=0,
+          thought_signature=legacy_signature,
+      ), finish_reason
 
-    if finish_reason and not (message_content or tool_calls or reasoning_parts):
+    if finish_reason and not (
+        message_content or tool_calls or reasoning_parts or legacy_call
+    ):
       yield None, finish_reason
 
   # Ideally usage would be expected with the last ModelResponseStream with a
@@ -3963,6 +4019,21 @@ def _message_to_generate_content_response(
   message_content, tool_calls = _split_message_content_and_tool_calls(
       message, parse_inline_tool_calls=not is_partial
   )
+  if not tool_calls and (legacy_call := _legacy_function_call(message)):
+    legacy_name, legacy_args, legacy_signature = legacy_call
+    legacy_tool_call = ChatCompletionMessageToolCall(
+        type="function",
+        id=f"call_{uuid.uuid4().hex}",
+        function=ChatCompletionToolCallFunctionChunk(
+            name=legacy_name,
+            arguments=legacy_args or "",
+        ),
+    )
+    if legacy_signature:
+      legacy_tool_call["extra_content"] = {
+          "google": {"thought_signature": legacy_signature}
+      }
+    tool_calls = [legacy_tool_call]
   if isinstance(message_content, str) and message_content:
     parts.append(types.Part.from_text(text=message_content))
 

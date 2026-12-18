@@ -14455,6 +14455,149 @@ async def test_generate_content_async_omits_tool_choice_when_functions_override(
   assert "tool_choice" not in kwargs
 
 
+_LEGACY_FUNCTIONS = [{"name": "roll_die", "parameters": {"type": "object"}}]
+
+
+def _legacy_function_call_llm(*, response=None, chunks=None):
+  return LiteLlm(
+      model="openai/gpt-4o",
+      llm_client=MockLLMClient(
+          AsyncMock(return_value=response),
+          Mock(return_value=iter(chunks or [])),
+      ),
+      functions=_LEGACY_FUNCTIONS,
+  )
+
+
+def _roll_die_request():
+  return LlmRequest(
+      contents=[
+          types.Content(
+              role="user", parts=[types.Part.from_text(text="Roll a die.")]
+          )
+      ]
+  )
+
+
+@pytest.mark.asyncio
+async def test_generate_content_async_reads_legacy_function_call():
+  """A legacy `function_call` answer to `functions` becomes a function call."""
+  llm = _legacy_function_call_llm(
+      response=ModelResponse(
+          model="gpt-4o",
+          choices=[
+              Choices(
+                  index=0,
+                  finish_reason="function_call",
+                  message=ChatCompletionAssistantMessage(
+                      role="assistant",
+                      content=None,
+                      function_call={
+                          "name": "roll_die",
+                          "arguments": '{"sides": 6}',
+                      },
+                  ),
+              )
+          ],
+      )
+  )
+
+  responses = [
+      response
+      async for response in llm.generate_content_async(_roll_die_request())
+  ]
+
+  assert len(responses) == 1
+  assert responses[0].finish_reason == types.FinishReason.STOP
+  (part,) = responses[0].content.parts
+  assert part.function_call.name == "roll_die"
+  assert part.function_call.args == {"sides": 6}
+  assert part.function_call.id
+
+
+@pytest.mark.asyncio
+async def test_generate_content_async_stream_reads_legacy_function_call():
+  """Streamed `function_call` deltas join into one function call."""
+
+  def chunk(delta, finish_reason=None):
+    return ModelResponseStream(
+        model="gpt-4o",
+        choices=[
+            StreamingChoices(
+                index=0, finish_reason=finish_reason, delta=Delta(**delta)
+            )
+        ],
+    )
+
+  llm = _legacy_function_call_llm(
+      chunks=[
+          chunk({
+              "role": "assistant",
+              "function_call": {"name": "roll_die", "arguments": ""},
+          }),
+          chunk({"function_call": {"arguments": '{"sides"'}}),
+          chunk({"function_call": {"arguments": ": 6}"}}),
+          chunk({}, finish_reason="function_call"),
+      ]
+  )
+
+  responses = [
+      response
+      async for response in llm.generate_content_async(
+          _roll_die_request(), stream=True
+      )
+  ]
+
+  final = responses[-1]
+  assert not final.partial
+  assert final.finish_reason == types.FinishReason.STOP
+  (part,) = final.content.parts
+  assert part.function_call.name == "roll_die"
+  assert part.function_call.args == {"sides": 6}
+  assert part.function_call.id
+  assert {
+      response.content.parts[0].function_call.id for response in responses
+  } == {part.function_call.id}
+
+
+@pytest.mark.asyncio
+async def test_generate_content_async_keeps_legacy_function_call_signature():
+  """LiteLLM's Gemini adapter signs a legacy `function_call`; keep the signature."""
+  llm = _legacy_function_call_llm(
+      response=ModelResponse(
+          model="gemini-3-pro",
+          choices=[
+              Choices(
+                  index=0,
+                  finish_reason="stop",
+                  message=ChatCompletionAssistantMessage(
+                      role="assistant",
+                      content=None,
+                      function_call={
+                          "name": "roll_die",
+                          "arguments": '{"sides": 6}',
+                          "provider_specific_fields": {
+                              "thought_signature": (
+                                  base64.b64encode(b"signature").decode()
+                              )
+                          },
+                      },
+                  ),
+              )
+          ],
+      )
+  )
+
+  responses = [
+      response
+      async for response in llm.generate_content_async(_roll_die_request())
+  ]
+
+  (part,) = responses[0].content.parts
+  assert part.function_call.name == "roll_die"
+  assert part.thought_signature == b"signature"
+
+
 def _cache_llm_request(cache_config=None, contents=None):
   return LlmRequest(
       contents=(
