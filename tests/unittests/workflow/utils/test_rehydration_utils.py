@@ -19,16 +19,18 @@ from google.adk.events.event import NodeInfo
 from google.adk.events.event_actions import EventActions
 from google.adk.events.request_input import RequestInput
 from google.adk.workflow._base_node import BaseNode
-from google.adk.workflow.utils._rehydration_utils import _ChildScanState
+from google.adk.workflow._errors import WorkflowDataError
 from google.adk.workflow.utils._rehydration_utils import _process_rehydrated_output
 from google.adk.workflow.utils._rehydration_utils import _reconstruct_node_states
 from google.adk.workflow.utils._rehydration_utils import _unwrap_response
 from google.adk.workflow.utils._rehydration_utils import _validate_resume_response
 from google.adk.workflow.utils._rehydration_utils import _wrap_response
+from google.adk.workflow.utils._rehydration_utils import ChildScanState
 from google.adk.workflow.utils._rehydration_utils import is_terminal_event
 from google.adk.workflow.utils._workflow_hitl_utils import create_request_input_event
 from google.genai import types
 from pydantic import BaseModel
+from pydantic import Field
 import pytest
 
 # --- _wrap_response ---
@@ -194,6 +196,102 @@ class TestProcessRehydratedOutput:
     ):
       _process_rehydrated_output(node, content)
 
+  @pytest.mark.parametrize(
+      "output_schema",
+      [
+          {"type": "object"},
+          types.Schema(type=types.Type.OBJECT),
+      ],
+      ids=["dict", "genai_schema"],
+  )
+  def test_parses_json_text_with_json_schema_output_schema(self, output_schema):
+    node = BaseNode(name="dummy", output_schema=output_schema)
+    content = types.Content(parts=[types.Part(text='{"foo": "bar"}')])
+    assert _process_rehydrated_output(node, content) == {"foo": "bar"}
+
+  @pytest.mark.parametrize(
+      "output_schema",
+      [
+          {"type": "object"},
+          types.Schema(type=types.Type.OBJECT),
+      ],
+      ids=["dict", "genai_schema"],
+  )
+  def test_returns_text_when_not_json_with_json_schema_output_schema(
+      self, output_schema
+  ):
+    node = BaseNode(name="dummy", output_schema=output_schema)
+    content = types.Content(parts=[types.Part(text="hello")])
+    assert _process_rehydrated_output(node, content) == "hello"
+
+  @pytest.mark.parametrize(
+      "output_schema",
+      [
+          {"type": "string"},
+          {"type": "STRING"},
+          {"type": ["string", "null"]},
+          {"anyOf": [{"type": "string"}, {"type": "null"}]},
+          {"anyOf": [{"type": "STRING"}, {"type": "NULL"}]},
+          types.Schema(type=types.Type.STRING),
+          types.Schema(
+              any_of=[
+                  types.Schema(type=types.Type.STRING),
+                  types.Schema(type=types.Type.NULL),
+              ]
+          ),
+      ],
+      ids=[
+          "dict_string",
+          "dict_STRING",
+          "dict_type_list_nullable_string",
+          "dict_nullable_string",
+          "dict_nullable_STRING",
+          "genai_string",
+          "genai_nullable_string",
+      ],
+  )
+  @pytest.mark.parametrize("text", ["94103", "true", "null"])
+  def test_keeps_raw_text_for_string_json_output_schema(
+      self, output_schema, text
+  ):
+    node = BaseNode(name="dummy", output_schema=output_schema)
+    content = types.Content(parts=[types.Part(text=text)])
+    assert _process_rehydrated_output(node, content) == text
+
+  @pytest.mark.parametrize(
+      "output_schema, text, expected",
+      [
+          ({"type": "null"}, "null", None),
+          ({"type": ["string", "integer"]}, "94103", 94103),
+          ({"anyOf": [{"type": "null"}]}, "null", None),
+          ({"anyOf": [{"type": "string"}, {}]}, "94103", 94103),
+          (
+              {"anyOf": [{"type": "string"}, {"type": "integer"}]},
+              "94103",
+              94103,
+          ),
+          (
+              {"type": "object"},
+              '```json\n{"foo": "bar"}\n```',
+              {"foo": "bar"},
+          ),
+      ],
+      ids=[
+          "dict_null",
+          "dict_string_or_integer",
+          "any_of_null",
+          "any_of_string_and_untyped",
+          "any_of_string_or_integer",
+          "dict_fenced_json",
+      ],
+  )
+  def test_parses_json_for_non_string_json_output_schema(
+      self, output_schema, text, expected
+  ):
+    node = BaseNode(name="dummy", output_schema=output_schema)
+    content = types.Content(parts=[types.Part(text=text)])
+    assert _process_rehydrated_output(node, content) == expected
+
 
 # --- _validate_resume_response ---
 
@@ -256,6 +354,117 @@ class TestValidateResumeResponse:
 
     assert _validate_resume_response("data", schema) == "data"
     assert not marker.exists()
+
+  def test_object_schema_uses_declared_defaults_for_missing_fields(self):
+    """A partial resume answer keeps the optional fields' schema defaults."""
+
+    class Decision(BaseModel):
+      approved: bool
+      priority: int = 3
+      tags: list[str] = []
+      reviewer: str = "manager"
+      note: str | None = None
+
+    answer = _validate_resume_response(
+        {"approved": True}, Decision.model_json_schema()
+    )
+
+    assert answer == {
+        "approved": True,
+        "priority": 3,
+        "tags": [],
+        "reviewer": "manager",
+        "note": None,
+    }
+    # The next node rebuilds the model from this answer; it must not fail.
+    assert Decision.model_validate(answer) == Decision(approved=True)
+
+  def test_object_schema_explicit_values_override_declared_defaults(self):
+    """A provided optional field wins over its schema default."""
+
+    class Decision(BaseModel):
+      approved: bool
+      priority: int = 3
+      tags: list[str] = []
+      reviewer: str = "manager"
+
+    answer = _validate_resume_response(
+        {
+            "approved": False,
+            "priority": 7,
+            "tags": ["urgent"],
+            "reviewer": "director",
+        },
+        Decision.model_json_schema(),
+    )
+
+    assert answer == {
+        "approved": False,
+        "priority": 7,
+        "tags": ["urgent"],
+        "reviewer": "director",
+    }
+
+  def test_object_schema_leaves_out_omitted_fields_without_default(self):
+    """A default_factory field carries no JSON-schema default to restore."""
+
+    class Decision(BaseModel):
+      approved: bool
+      tags: list[str] = Field(default_factory=list)
+
+    answer = _validate_resume_response(
+        {"approved": True}, Decision.model_json_schema()
+    )
+
+    assert answer == {"approved": True}
+    # The downstream node rebuilds the model: the factory fills tags in.
+    assert Decision.model_validate(answer) == Decision(approved=True)
+
+  def test_object_schema_keeps_given_fields_without_default(self):
+    """An answer's own value for a no-default field is kept, including None."""
+
+    class Decision(BaseModel):
+      approved: bool
+      tags: list[str] | None = Field(default_factory=list)
+
+    answer = _validate_resume_response(
+        {"approved": True, "tags": None}, Decision.model_json_schema()
+    )
+    assert answer == {"approved": True, "tags": None}
+
+    answer = _validate_resume_response(
+        {"approved": True, "tags": ["urgent"]}, Decision.model_json_schema()
+    )
+    assert answer == {"approved": True, "tags": ["urgent"]}
+
+  def test_object_schema_missing_required_field_still_raises(self):
+    """Declared defaults do not fill in a required field."""
+    schema = {
+        "type": "object",
+        "properties": {
+            "approved": {"type": "boolean", "default": True},
+            "priority": {"type": "integer", "default": 3},
+        },
+        "required": ["approved"],
+    }
+
+    with pytest.raises(ValueError, match="Validation failed for object schema"):
+      _validate_resume_response({"priority": 1}, schema)
+
+  def test_list_type_schema_is_skipped(self):
+    assert (
+        _validate_resume_response("94103", {"type": ["string", "null"]})
+        == "94103"
+    )
+
+  def test_object_schema_with_list_type_property(self):
+    schema = {
+        "type": "object",
+        "properties": {"note": {"type": ["string", "null"]}},
+    }
+    assert _validate_resume_response({"note": "94103"}, schema) == {
+        "note": "94103"
+    }
 
 
 # --- _reconstruct_node_states ---
@@ -347,6 +556,41 @@ class TestScanNodeEvents:
         results["node_a@1"].resolved_responses["interrupt-1"] == "user answer"
     )
 
+  @staticmethod
+  def _interrupt_event(node: str, response_schema=None) -> Event:
+    event = create_request_input_event(
+        RequestInput(interrupt_id="int-1", response_schema=response_schema)
+    )
+    event.node_info = NodeInfo(path=f"/wf@1/{node}")
+    event.invocation_id = "test_id"
+    return event
+
+  @staticmethod
+  def _user_reply(value: str, branch: str | None = None) -> Event:
+    fr = types.FunctionResponse(
+        id=f"resp-{value}" if branch else "int-1",
+        name="adk_request_input",
+        response={"result": value},
+    )
+    return Event(
+        author="user",
+        branch=branch,
+        content=types.Content(parts=[types.Part(function_response=fr)]),
+        invocation_id="test_id",
+    )
+
+  @pytest.mark.parametrize("branch", [None, "wf@1.node_a@int-1"])
+  def test_scan_interrupt_id_shared_by_two_waiting_nodes_raises(self, branch):
+    events = [
+        self._interrupt_event("node_a@1"),
+        self._interrupt_event("node_b@1"),
+        self._user_reply("ok", branch),
+    ]
+    with pytest.raises(WorkflowDataError, match="Ambiguous interrupt id"):
+      _reconstruct_node_states(
+          events, "/wf@1", invocation_id="test_id", group_by_direct_child=True
+      )
+
   def test_scan_resolves_by_branch_run_id_not_substring(self):
     # The branch is a dot-joined `name@run_id` path. Matching an interrupt id
     # against it as a substring resolves any id contained in the one the branch
@@ -387,6 +631,38 @@ class TestScanNodeEvents:
 
     assert "int-10" in results["node_b@1"].resolved_ids
     assert "int-1" not in results["node_a@1"].resolved_ids
+
+  @pytest.mark.parametrize(
+      "b1,ask_b,b2",
+      [
+          ("wf@1.node_a@int-1", True, None),
+          ("wf@1.node_a@int-1", True, "wf@1.node_b@int-1"),
+          ("wf@1.node_a@int-1", False, "wf@1.node_a@int-1"),
+          (None, True, None),
+      ],
+  )
+  def test_scan_branch_resolved_interrupt_can_be_reused(self, b1, ask_b, b2):
+    """Answered ids release owner and schema without re-resolving later."""
+    done = Event(
+        node_info=NodeInfo(path="/wf@1/node_a@1"),
+        output="done-a",
+        invocation_id="test_id",
+    )
+    events = [
+        self._interrupt_event("node_a@1", {"type": "integer"}),
+        self._user_reply("1", b1),
+        done,
+        *([self._interrupt_event("node_b@1")] if ask_b else []),
+        self._user_reply("plain", b2),
+    ]
+    results = _reconstruct_node_states(
+        events, "/wf@1", invocation_id="test_id", group_by_direct_child=True
+    )
+    assert results["node_a@1"].resolved_responses == {"int-1": 1}
+    assert results["node_a@1"].output == "done-a"
+    assert results["node_a@1"].finished_after_resume is True
+    if ask_b:
+      assert results["node_b@1"].resolved_responses == {"int-1": "plain"}
 
   def test_scan_clears_output_emitted_before_the_node_paused(self):
     # What a node emitted before stopping to ask is not its result; leaving it
@@ -538,6 +814,167 @@ class TestScanNodeEvents:
     assert results["node_a@1"].resolved_responses["interrupt-1"] == {
         "count": 42
     }
+
+  @pytest.mark.parametrize(
+      "response, expected",
+      [
+          ({"result": "pass"}, {"result": "pass"}),
+          ({"result": '{"result": "fail"}'}, {"result": "fail"}),
+      ],
+  )
+  def test_scan_keeps_object_answer_with_a_result_field(
+      self, response, expected
+  ):
+    """An object answer for a schema with a "result" field is kept as is."""
+
+    class Review(BaseModel):
+      result: str
+
+    ri = RequestInput(interrupt_id="interrupt-1", response_schema=Review)
+    event_int = create_request_input_event(ri)
+    event_int.node_info = NodeInfo(path="/wf@1/node_a@1")
+    event_int.invocation_id = "test_id"
+    event_fr = Event(
+        author="user",
+        content=types.Content(
+            parts=[
+                types.Part(
+                    function_response=types.FunctionResponse(
+                        id="interrupt-1",
+                        name="adk_request_input",
+                        response=response,
+                    )
+                )
+            ]
+        ),
+        invocation_id="test_id",
+    )
+
+    results = _reconstruct_node_states(
+        [event_int, event_fr],
+        "/wf@1",
+        invocation_id="test_id",
+        group_by_direct_child=True,
+    )
+
+    assert results["node_a@1"].resolved_responses["interrupt-1"] == expected
+
+  def test_scan_keeps_object_answer_with_an_object_result_field(self):
+    """A "result" field that holds an object is not taken as the answer."""
+
+    class Check(BaseModel):
+      result: dict[str, int]
+
+    ri = RequestInput(interrupt_id="interrupt-1", response_schema=Check)
+    event_int = create_request_input_event(ri)
+    event_int.node_info = NodeInfo(path="/wf@1/node_a@1")
+    event_int.invocation_id = "test_id"
+    event_fr = Event(
+        author="user",
+        content=types.Content(
+            parts=[
+                types.Part(
+                    function_response=types.FunctionResponse(
+                        id="interrupt-1",
+                        name="adk_request_input",
+                        response={"result": {"k": 1}},
+                    )
+                )
+            ]
+        ),
+        invocation_id="test_id",
+    )
+
+    results = _reconstruct_node_states(
+        [event_int, event_fr],
+        "/wf@1",
+        invocation_id="test_id",
+        group_by_direct_child=True,
+    )
+
+    assert results["node_a@1"].resolved_responses["interrupt-1"] == {
+        "result": {"k": 1}
+    }
+
+  def test_scan_rejects_text_answer_for_object_schema_without_result_field(
+      self,
+  ):
+    """Text that is not JSON does not resolve an object schema."""
+
+    class Options(BaseModel):
+      a: int = 1
+      b: str = "x"
+
+    ri = RequestInput(interrupt_id="interrupt-1", response_schema=Options)
+    event_int = create_request_input_event(ri)
+    event_int.node_info = NodeInfo(path="/wf@1/node_a@1")
+    event_int.invocation_id = "test_id"
+    event_fr = Event(
+        author="user",
+        content=types.Content(
+            parts=[
+                types.Part(
+                    function_response=types.FunctionResponse(
+                        id="interrupt-1",
+                        name="adk_request_input",
+                        response={"result": "hello"},
+                    )
+                )
+            ]
+        ),
+        invocation_id="test_id",
+    )
+
+    with pytest.raises(WorkflowDataError):
+      _reconstruct_node_states(
+          [event_int, event_fr],
+          "/wf@1",
+          invocation_id="test_id",
+          group_by_direct_child=True,
+      )
+
+  @pytest.mark.parametrize(
+      "response_schema",
+      [
+          {"type": "STRING"},
+          {"type": ["string", "null"]},
+      ],
+      ids=["dict_STRING", "dict_type_list_nullable_string"],
+  )
+  def test_scan_keeps_raw_text_for_string_resume_schema(self, response_schema):
+    """Uppercase and list-typed string schemas keep numeric text unparsed."""
+    ri = RequestInput(
+        interrupt_id="interrupt-1",
+        response_schema=response_schema,
+    )
+    event_int = create_request_input_event(ri)
+    event_int.node_info = NodeInfo(path="/wf@1/node_a@1")
+    event_int.invocation_id = "test_id"
+
+    event_fr = Event(
+        author="user",
+        content=types.Content(
+            parts=[
+                types.Part(
+                    function_response=types.FunctionResponse(
+                        id="interrupt-1",
+                        name="adk_request_input",
+                        response={"result": "94103"},
+                    )
+                )
+            ]
+        ),
+        invocation_id="test_id",
+    )
+
+    results = _reconstruct_node_states(
+        [event_int, event_fr],
+        "/wf@1",
+        invocation_id="test_id",
+        group_by_direct_child=True,
+    )
+
+    assert results["node_a@1"].resolved_responses["interrupt-1"] == "94103"
 
   def test_scan_does_not_evaluate_a_string_schema_from_an_event(self, tmp_path):
     """The model writes the request_input args, so a schema is never code."""
@@ -1141,6 +1578,8 @@ class TestScanNodeEvents:
               "INVOCATION_ABORTED",
               False,
           ),
+          ("two_owner_seal", "node_a@1", set(), None, "RuntimeError", False),
+          ("two_owner_seal", "node_b@1", {"int-a"}, ["ok"], None, False),
       ],
   )
   def test_scan_error_function_response_clears_interrupt_without_resolving(
@@ -1222,6 +1661,11 @@ class TestScanNodeEvents:
             ),
             _ev("/wf@1/node_a@1", iid="int-a"),
             _seal("int-a", "INVOCATION_ABORTED"),
+        ],
+        "two_owner_seal": [
+            _ev("/wf@1/node_a@1", iid="int-a"),
+            _ev("/wf@1/node_b@1", author="node_b", output=["ok"], iid="int-a"),
+            _seal("int-a", "RuntimeError", "/wf@1/node_a@1"),
         ],
     }
 

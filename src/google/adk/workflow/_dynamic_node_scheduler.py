@@ -46,8 +46,8 @@ from ._graph import NodeLike
 from ._node_runner import NodeRunner
 from ._node_state import NodeState
 from ._node_status import NodeStatus
-from .utils._rehydration_utils import _ChildScanState
 from .utils._rehydration_utils import _reconstruct_node_states
+from .utils._rehydration_utils import ChildScanState
 from .utils._replay_interceptor import check_interception
 from .utils._replay_interceptor import create_mock_context
 from .utils._replay_manager import ReplayManager
@@ -83,7 +83,7 @@ class DynamicNodeRun:
   transfer_to_agent: str | None = None
   """The target agent name if this node execution transferred."""
 
-  recovered_state: _ChildScanState | None = None
+  recovered_state: ChildScanState | None = None
   """The raw scan state from events, used for replay interception."""
 
   is_static: bool = False
@@ -848,6 +848,16 @@ async def run_node_internal(
       override_isolation_scope=override_isolation_scope,
       resume_inputs=resume_inputs,
   )
+
+  if (
+      use_as_output
+      and not isinstance(ctx.node, Workflow)
+      and child_ctx
+      and child_ctx.output is not None
+      and not child_ctx.error
+      and not child_ctx.interrupt_ids
+  ):
+    ctx._delegated_output = child_ctx.output
 
   transfer_to_agent = child_ctx.actions.transfer_to_agent if child_ctx else None
   if child_ctx and child_ctx.actions.skip_summarization:

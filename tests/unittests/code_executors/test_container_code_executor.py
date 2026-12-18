@@ -32,9 +32,11 @@ import docker
 from google.adk.agents.invocation_context import InvocationContext
 from google.adk.code_executors import container_code_executor
 from google.adk.code_executors.code_execution_utils import CodeExecutionInput
+from google.adk.code_executors.code_execution_utils import CodeExecutionUtils
 from google.adk.code_executors.code_execution_utils import File
 from google.adk.code_executors.container_code_executor import ContainerCodeExecutor
 from google.adk.platform.thread import create_thread
+from google.genai import types
 import pydantic
 import pytest
 
@@ -213,6 +215,63 @@ def test_execute_code_reports_the_exit_code(mock_docker, exit_code):
   )
 
   assert result.exit_code == exit_code
+
+
+@mock.patch('google.adk.code_executors.container_code_executor.docker')
+@pytest.mark.parametrize(
+    'exit_code, stderr, expected_error, expected_outcome',
+    [
+        (
+            7,
+            b'',
+            'Code execution exited with status 7.',
+            types.Outcome.OUTCOME_FAILED,
+        ),
+        (
+            -9,
+            b'',
+            'Code execution exited with status -9.',
+            types.Outcome.OUTCOME_FAILED,
+        ),
+        (0, b'', '', types.Outcome.OUTCOME_OK),
+        (0, b'warning', 'warning', types.Outcome.OUTCOME_FAILED),
+        (7, b'original error', 'original error', types.Outcome.OUTCOME_FAILED),
+        (
+            124,
+            b'',
+            'Code execution timed out after 7 seconds.',
+            types.Outcome.OUTCOME_FAILED,
+        ),
+        (
+            124,
+            b'original error',
+            'original error\nCode execution timed out after 7 seconds.',
+            types.Outcome.OUTCOME_FAILED,
+        ),
+    ],
+)
+def test_execute_code_preserves_output_and_reports_failure(
+    mock_docker, exit_code, stderr, expected_error, expected_outcome
+):
+  """Silent failures get a diagnostic; existing output and timeouts survive."""
+  client = _mock_docker_client()
+  mock_docker.from_env.return_value = client
+  with ContainerCodeExecutor(image='test-image', timeout_seconds=7) as executor:
+    _set_python3_result(
+        client.containers.run.return_value,
+        exit_code=exit_code,
+        output=(b'partial output', stderr),
+    )
+
+    result = executor.execute_code(
+        mock.MagicMock(), CodeExecutionInput(code='import os; os._exit(7)')
+    )
+
+  part = CodeExecutionUtils.build_code_execution_result_part(result)
+  assert result.exit_code == exit_code
+  assert result.stdout == 'partial output'
+  assert result.stderr == expected_error
+  assert part.code_execution_result.outcome == expected_outcome
 
 
 # The wrapper below is a string of Python that only ever runs inside the
@@ -694,6 +753,142 @@ def test_execute_code_with_output_files(mock_docker):
           mime_type='text/csv',
       ),
   ]
+
+
+@mock.patch('google.adk.code_executors.container_code_executor.docker')
+def test_execute_code_with_hardlinked_output_files(mock_docker):
+  """Hard-linked output files retain both names and contents."""
+  client = _mock_docker_client()
+  container = client.containers.run.return_value
+  mock_docker.from_env.return_value = client
+  executor = ContainerCodeExecutor(image='test-image:latest')
+
+  content = b'shared file content'
+  tar_buffer = io.BytesIO()
+
+  with tarfile.open(fileobj=tar_buffer, mode='w') as tar:
+    original = tarfile.TarInfo(name='outputs/original.txt')
+    original.size = len(content)
+    tar.addfile(original, io.BytesIO(content))
+
+    linked = tarfile.TarInfo(name='outputs/linked.txt')
+    linked.type = tarfile.LNKTYPE
+    linked.linkname = 'outputs/original.txt'
+    tar.addfile(linked)
+
+    symlink = tarfile.TarInfo(name='outputs/symlink.txt')
+    symlink.type = tarfile.SYMTYPE
+    symlink.linkname = 'original.txt'
+    tar.addfile(symlink)
+
+  container.get_archive.return_value = (
+      [tar_buffer.getvalue()],
+      mock.MagicMock(),
+  )
+
+  context = mock.MagicMock(spec=InvocationContext)
+  result = executor.execute_code(
+      context,
+      CodeExecutionInput(code='print("test")'),
+  )
+
+  assert result.output_files == [
+      File(
+          name='original.txt',
+          content=content,
+          mime_type='text/plain',
+      ),
+      File(
+          name='linked.txt',
+          content=content,
+          mime_type='text/plain',
+      ),
+  ]
+
+
+@mock.patch('google.adk.code_executors.container_code_executor.docker')
+def test_execute_code_skips_hardlinks_to_symlinks(mock_docker):
+  """Hard links to symlinks are excluded without losing unrelated outputs."""
+  client = _mock_docker_client()
+  container = client.containers.run.return_value
+  mock_docker.from_env.return_value = client
+  executor = ContainerCodeExecutor(image='test-image:latest')
+
+  content = b'ordinary output'
+  tar_buffer = io.BytesIO()
+  with tarfile.open(fileobj=tar_buffer, mode='w') as tar:
+    ordinary = tarfile.TarInfo('outputs/ordinary.txt')
+    ordinary.size = len(content)
+    tar.addfile(ordinary, io.BytesIO(content))
+
+    linked = tarfile.TarInfo('outputs/linked.txt')
+    linked.type = tarfile.LNKTYPE
+    linked.linkname = ordinary.name
+    tar.addfile(linked)
+
+    chained = tarfile.TarInfo('outputs/chained.txt')
+    chained.type = tarfile.LNKTYPE
+    chained.linkname = linked.name
+    tar.addfile(chained)
+
+    for symlink_name, target in (
+        ('broken-symlink.txt', 'missing-target'),
+        ('valid-symlink.txt', 'ordinary.txt'),
+    ):
+      symlink = tarfile.TarInfo(f'outputs/{symlink_name}')
+      symlink.type = tarfile.SYMTYPE
+      symlink.linkname = target
+      tar.addfile(symlink)
+
+      alias = tarfile.TarInfo(f'outputs/hard-{symlink_name}')
+      alias.type = tarfile.LNKTYPE
+      alias.linkname = symlink.name
+      tar.addfile(alias)
+
+  container.get_archive.return_value = (
+      [tar_buffer.getvalue()],
+      mock.MagicMock(),
+  )
+  context = mock.MagicMock(spec=InvocationContext)
+  result = executor.execute_code(
+      context, CodeExecutionInput(code='print("test")')
+  )
+
+  assert result.output_files == [
+      File(name='ordinary.txt', content=content, mime_type='text/plain'),
+      File(name='linked.txt', content=content, mime_type='text/plain'),
+      File(name='chained.txt', content=content, mime_type='text/plain'),
+  ]
+
+
+@mock.patch.object(container_code_executor, '_MAX_OUTPUT_ARCHIVE_BYTES', 16_384)
+@mock.patch('google.adk.code_executors.container_code_executor.docker')
+def test_execute_code_limits_hardlink_expansion(mock_docker):
+  """Hard links cannot bypass the output size budget with duplicate data."""
+  client = _mock_docker_client()
+  container = client.containers.run.return_value
+  mock_docker.from_env.return_value = client
+  executor = ContainerCodeExecutor(image='test-image:latest')
+
+  content = b'x' * 4096
+  tar_buffer = io.BytesIO()
+  with tarfile.open(fileobj=tar_buffer, mode='w') as tar:
+    original = tarfile.TarInfo(name='outputs/original.bin')
+    original.size = len(content)
+    tar.addfile(original, io.BytesIO(content))
+    for index in range(5):
+      linked = tarfile.TarInfo(name=f'outputs/linked-{index}.bin')
+      linked.type = tarfile.LNKTYPE
+      linked.linkname = 'outputs/original.bin'
+      tar.addfile(linked)
+
+  archive_bytes = tar_buffer.getvalue()
+  assert len(archive_bytes) < 16_384
+  container.get_archive.return_value = ([archive_bytes], mock.MagicMock())
+  context = mock.MagicMock(spec=InvocationContext)
+
+  with pytest.raises(RuntimeError, match='after resolving links'):
+    executor.execute_code(context, CodeExecutionInput(code='print("test")'))
 
 
 @mock.patch('google.adk.code_executors.container_code_executor.docker')

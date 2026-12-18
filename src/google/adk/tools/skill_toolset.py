@@ -1542,8 +1542,8 @@ _materialize_and_run()
 
       stdout = result.stdout
       stderr = result.stderr
-      generated_files = []
-      skipped_files = []
+      generated_files: list[dict[str, Any]] = []
+      skipped_files: list[str] = []
 
       # The status the script exited with, or None when nothing reported one.
       rc: int | None = None

@@ -33,7 +33,7 @@ from google.adk.artifacts.in_memory_artifact_service import InMemoryArtifactServ
 from google.adk.events.event import Event
 from google.adk.features import FeatureName
 from google.adk.features._feature_registry import temporary_feature_override
-from google.adk.flows.llm_flows.tools._thread_pool import _call_tool_in_thread_pool
+from google.adk.flows.llm_flows.tools._thread_pool import call_tool_in_thread_pool
 from google.adk.memory.in_memory_memory_service import InMemoryMemoryService
 from google.adk.models.llm_request import LlmRequest
 from google.adk.models.llm_response import LlmResponse
@@ -2766,7 +2766,7 @@ async def test_agent_tool_in_tool_thread_pool_returns_nested_reply():
   tool_agent = _nested_llm_agent()
   invocation_context = await _caller_context_bound_to_this_loop(tool_agent)
 
-  result = await _call_tool_in_thread_pool(
+  result = await call_tool_in_thread_pool(
       AgentTool(agent=tool_agent),
       {'request': 'hello'},
       ToolContext(invocation_context),

@@ -14,6 +14,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import random
 
 from google.adk import platform as adk_platform
@@ -31,6 +32,7 @@ from google.adk.workflow.utils._retry_utils import _has_own_retry_config
 from google.adk.workflow.utils._retry_utils import _node_retry_config
 from google.adk.workflow.utils._retry_utils import _should_retry_node
 from google.adk.workflow.utils._retry_utils import _with_retry_config
+from pydantic import ValidationError
 import pytest
 
 
@@ -243,6 +245,48 @@ class TestShouldRetryNode:
         _should_retry_node(error, config, NodeState(attempt_count=1)) is False
     )
 
+  @pytest.mark.parametrize(
+      "collection",
+      [
+          {ValueError, "TimeoutError"},
+          frozenset({ValueError, TimeoutError}),
+      ],
+      ids=["set", "frozenset"],
+  )
+  def test_accepts_set_and_frozenset_exceptions(
+      self, collection: set[object] | frozenset[object]
+  ) -> None:
+    """Sets and frozensets of exception classes/names remain valid."""
+    config = RetryConfig(exceptions=collection)
+
+    assert set(config.exceptions or []) == {"ValueError", "TimeoutError"}
+    assert (
+        _should_retry_node(TimeoutError(), config, NodeState(attempt_count=1))
+        is True
+    )
+    assert (
+        _should_retry_node(KeyError(), config, NodeState(attempt_count=1))
+        is False
+    )
+
+  @pytest.mark.parametrize(
+      "invalid_exceptions",
+      [
+          "ValueError",
+          b"ValueError",
+          ValueError,
+          123,
+          {"ValueError": True},
+      ],
+      ids=["str", "bytes", "single_class", "int", "dict"],
+  )
+  def test_non_sequence_or_string_exceptions_raises_validation_error(
+      self, invalid_exceptions: object
+  ) -> None:
+    """Bare strings, mappings and non-collections fail validation."""
+    with pytest.raises(ValidationError, match="must be a sequence or set"):
+      RetryConfig(exceptions=invalid_exceptions)
+
 
 class TestDelegatesItemRetry:
 
@@ -371,3 +415,84 @@ class TestWithRetryConfig:
     assert cloned.retry_config == policy
     assert cloned.parent_agent is parent
     assert cloned.sub_agents[0].parent_agent is cloned
+
+
+class TestRetryConfigMethods:
+
+  def test_should_retry_and_delay_delegate_cleanly(self) -> None:
+    """RetryConfig methods evaluate policy and compute backoff."""
+    config = RetryConfig(
+        max_attempts=3,
+        initial_delay=2.0,
+        backoff_factor=2.0,
+        jitter=0.0,
+        exceptions=[ValueError],
+    )
+
+    assert config.should_retry(_CustomValueError(), attempt_count=1) is True
+    assert config.should_retry(_CustomValueError(), attempt_count=3) is False
+    assert config.should_retry(KeyError(), attempt_count=1) is False
+    assert (
+        config.should_retry(WorkflowConfigurationError("bad"), attempt_count=1)
+        is False
+    )
+    assert config.get_retry_delay(attempt_count=2) == 4.0
+
+  @pytest.mark.parametrize(
+      "exc",
+      [asyncio.CancelledError(), KeyboardInterrupt()],
+      ids=["cancelled_error", "keyboard_interrupt"],
+  )
+  def test_should_retry_never_retries_non_exception(
+      self, exc: BaseException
+  ) -> None:
+    """Non-Exception BaseExceptions are never retried even without filter."""
+    config = RetryConfig(max_attempts=3)
+
+    assert config.should_retry(exc, attempt_count=1) is False
+
+  def test_get_retry_delay_handles_overflow_and_negative_bounds(self) -> None:
+    """Large attempt counts and non-positive jitter clamp to [0, max_delay]."""
+    overflow_config = RetryConfig(
+        initial_delay=1.0,
+        max_delay=30.0,
+        backoff_factor=2.0,
+        jitter=0.0,
+    )
+    assert overflow_config.get_retry_delay(attempt_count=10_000) == 30.0
+
+    negative_backoff_config = RetryConfig(
+        initial_delay=1.0,
+        max_delay=30.0,
+        backoff_factor=-2.0,
+        jitter=0.0,
+    )
+    assert negative_backoff_config.get_retry_delay(attempt_count=2) == 0.0
+
+    zero_initial_config = RetryConfig(
+        initial_delay=0.0,
+        max_delay=30.0,
+        backoff_factor=2.0,
+        jitter=0.0,
+    )
+    assert zero_initial_config.get_retry_delay(attempt_count=10_000) == 0.0
+
+  @pytest.mark.parametrize("attempt_count", [0, -1])
+  def test_attempt_count_below_one_clamps_to_one(
+      self, attempt_count: int
+  ) -> None:
+    """Clamps attempt_count < 1 to 1 across should_retry and get_retry_delay."""
+    assert (
+        RetryConfig(max_attempts=1).should_retry(ValueError(), attempt_count)
+        is False
+    )
+    assert (
+        RetryConfig(max_attempts=2).should_retry(ValueError(), attempt_count)
+        is True
+    )
+    assert (
+        RetryConfig(
+            initial_delay=2.0, backoff_factor=3.0, jitter=0.0
+        ).get_retry_delay(attempt_count)
+        == 2.0
+    )

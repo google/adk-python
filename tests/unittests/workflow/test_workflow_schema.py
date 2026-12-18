@@ -435,6 +435,35 @@ async def test_e2e_input_and_output_schema_pipeline(
   assert any(e.output == 'result=done, score=88' for e in data_events)
 
 
+class _Draft(BaseModel):
+  title: str
+  body: str | None
+
+
+@pytest.mark.asyncio
+async def test_e2e_none_in_field_without_default_reaches_typed_consumer(
+    request: pytest.FixtureRequest,
+):
+  """A None the producer sets in a required field validates at the consumer."""
+
+  def produce() -> _Draft:
+    return _Draft(title='notes', body=None)
+
+  def consume(node_input: _Draft) -> str:
+    return f'title={node_input.title}, body={node_input.body}'
+
+  agent = Workflow(
+      name='wf',
+      edges=[(START, produce), (produce, consume)],
+  )
+  app = App(name=request.function.__name__, root_agent=agent)
+  runner = testing_utils.InMemoryRunner(app=app)
+  events = await runner.run_async(testing_utils.get_user_content('start'))
+
+  data_events = [e for e in events if isinstance(e, Event) and e.output]
+  assert any(e.output == 'title=notes, body=None' for e in data_events)
+
+
 @pytest.mark.asyncio
 async def test_e2e_output_schema_fails_before_input_schema(
     request: pytest.FixtureRequest,

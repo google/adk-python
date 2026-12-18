@@ -20,8 +20,6 @@ from google.auth.credentials import Credentials
 
 from .config import BigQueryToolConfig
 
-_GDA_CLIENT_ID = "GOOGLE_ADK"
-
 # Per-list limit enforced by the Conversational Analytics API:
 # https://cloud.google.com/gemini/docs/conversational-analytics-api/troubleshoot-ca-errors
 _MAX_SEARCH_SCOPE_ENTRIES = 100
@@ -72,7 +70,10 @@ def ask_data_insights(
   datasets that hold the relevant tables are known.
 
   Args:
-      project_id (str): The project that the inquiry is performed in.
+      project_id (str): The project that the inquiry is performed in. Must be
+        the configured compute project when one is set, and must be a
+        well-formed GCP project ID (e.g. `my-project` or
+        `example.com:my-project`).
       user_query_with_context (str): The user's original request, enriched with
         relevant context from the conversation history. The user's core intent
         should be preserved, but context should be added to resolve ambiguities
@@ -162,6 +163,21 @@ def ask_data_insights(
       ... )
   """
   try:
+    _gda_stream_util.validate_project_id(project_id)
+    if settings is None:
+      settings = BigQueryToolConfig()
+    if (
+        settings.compute_project_id
+        and project_id != settings.compute_project_id
+    ):
+      return {
+          "status": "ERROR",
+          "error_details": (
+              f"Cannot execute ask_data_insights in the project {project_id},"
+              " as the tool is restricted to execute queries only in the"
+              f" project {settings.compute_project_id}."
+          ),
+      }
     bq_datasource_references = _build_bq_datasource_references(
         table_references, search_scope
     )
@@ -169,15 +185,10 @@ def ask_data_insights(
       raise ValueError(
           "credentials are required to call the Conversational Analytics API."
       )
-    if settings is None:
-      settings = BigQueryToolConfig()
     location = "global"
     session, endpoint = _gda_stream_util.get_gda_session(credentials)
     with session:
-      headers = {
-          "Content-Type": "application/json",
-          "X-Goog-API-Client": _GDA_CLIENT_ID,
-      }
+      headers = _gda_stream_util.gda_headers("ask_data_insights")
       ca_url = f"{endpoint}/v1/projects/{project_id}/locations/{location}:chat"
 
       instructions = """**INSTRUCTIONS - FOLLOW THESE RULES:**
@@ -193,7 +204,7 @@ def ask_data_insights(
               "datasourceReferences": {"bq": bq_datasource_references},
               "systemInstruction": instructions,
           },
-          "clientIdEnum": _GDA_CLIENT_ID,
+          "clientIdEnum": _gda_stream_util.GDA_CLIENT_ID,
       }
 
       resp = _gda_stream_util.get_stream(

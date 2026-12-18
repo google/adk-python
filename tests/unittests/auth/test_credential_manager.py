@@ -1406,6 +1406,29 @@ class TestCredentialManager:
     assert result is None
 
   @pytest.mark.asyncio
+  async def test_load_from_auth_response_scopes_lock_to_session(self):
+    """The auth response exchange is locked per (app, user, session)."""
+    auth_config = Mock(spec=AuthConfig)
+    mock_credential = Mock(spec=AuthCredential)
+    tool_context = Mock()
+    tool_context.session.app_name = "test_app"
+    tool_context.session.user_id = "user_a"
+    tool_context.session.id = "session_a"
+
+    manager = CredentialManager(auth_config)
+    with patch.object(
+        AuthHandler,
+        "_get_auth_response_async",
+        AsyncMock(return_value=mock_credential),
+    ) as mock_get_auth_response:
+      result = await manager._load_from_auth_response(tool_context)
+
+    mock_get_auth_response.assert_awaited_once_with(
+        tool_context.state, lock_scope=("test_app", "user_a", "session_a")
+    )
+    assert result == mock_credential
+
+  @pytest.mark.asyncio
   async def test_save_credential_with_service(self):
     """Test _save_credential with credential service."""
     auth_scheme = OAuth2(
