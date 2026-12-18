@@ -96,6 +96,9 @@ class ChildScanState:
   finished_after_resume: bool = False
   """Whether the child emitted a direct completion event since its last answer (or start)."""
 
+  route_precedes_response: bool = False
+  """Whether the recorded route was chosen before the latest answer."""
+
 
 # Temporary backward-compatibility alias; remove once callers migrate.
 _ChildScanState = ChildScanState
@@ -472,6 +475,7 @@ def _reconstruct_node_states(
             # The node paused mid-run to ask this, so what it emitted earlier
             # in the scan is not its result. Its route stays: a node that does
             # not rerun never gets to pick an edge again.
+            scan_states[owner].route_precedes_response = True
             scan_states[owner].output = None
             scan_states[owner].resolved_responses[fr.id] = response_data
             scan_states[owner].finished_after_resume = False
@@ -503,6 +507,7 @@ def _reconstruct_node_states(
                   o_state.resolved_responses[int_id] = response_data
                   # Same reason as the direct branch: the node paused mid-run
                   # to ask this, so what it emitted earlier is not its result.
+                  o_state.route_precedes_response = True
                   o_state.output = None
                   o_state.finished_after_resume = False
       continue
@@ -635,6 +640,7 @@ def _reconstruct_node_states(
         child.output = event.content
       if event.actions and event.actions.route is not None:
         child.route = event.actions.route
+        child.route_precedes_response = False
       if event.actions and event.actions.transfer_to_agent is not None:
         child.transfer_to_agent = event.actions.transfer_to_agent
 

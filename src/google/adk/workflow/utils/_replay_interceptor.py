@@ -104,6 +104,11 @@ def check_interception(
     )
 
   unresolved = recovered.interrupt_ids - recovered.resolved_ids
+  # A pre-answer route still selects the edge for a node that won't rerun.
+  # A rerun starts from scratch and may finish without choosing any route.
+  recovered_route = recovered.route
+  if node.rerun_on_resume and recovered.route_precedes_response:
+    recovered_route = None
 
   should_run = False
   output = None
@@ -121,14 +126,14 @@ def check_interception(
     if node.rerun_on_resume and recovered.resolved_ids:
       has_result = (
           recovered.output is not None
-          or recovered.route is not None
+          or recovered_route is not None
           or recovered.transfer_to_agent is not None
       )
       if recovered.finished_after_resume and (
           has_result or not node.wait_for_output
       ):
         output = _process_rehydrated_output(node, recovered.output)
-        route = recovered.route
+        route = recovered_route
       else:
         should_run = True
         resume_inputs = recovered.resolved_responses
@@ -143,14 +148,14 @@ def check_interception(
     resume_inputs = recovered.resolved_responses
 
   elif (
-      recovered.route is not None
+      recovered_route is not None
       or recovered.output is not None
       or recovered.transfer_to_agent is not None
   ):
     # Case 4: Cross-turn successfully completed in a prior turn (fast-forward).
     # Bypass execution completely and return the cached output and route.
     output = _process_rehydrated_output(node, recovered.output)
-    route = recovered.route
+    route = recovered_route
 
   elif recovered.interrupt_ids:
     # Case 5: Cross-turn all prior interrupts are resolved, but no output yet.

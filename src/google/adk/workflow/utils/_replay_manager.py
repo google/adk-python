@@ -306,6 +306,9 @@ class ReplayManager:
           if fr and fr.id:
             owner_seg = interrupt_owner.pop(fr.id, None)
             if owner_seg is not None:
+              # A route flushed after the interrupt can look like a completed
+              # result. A rerun must be able to release this slot immediately.
+              completed.discard(owner_seg)
               open_interrupts[owner_seg].discard(fr.id)
             elif event.branch:
               branch_run_ids = _BranchPath.from_string(event.branch).run_ids
@@ -313,6 +316,7 @@ class ReplayManager:
                   fid for fid in interrupt_owner if fid in branch_run_ids
               ]:
                 owner_seg = interrupt_owner.pop(int_id)
+                completed.discard(owner_seg)
                 open_interrupts[owner_seg].discard(int_id)
         continue
 

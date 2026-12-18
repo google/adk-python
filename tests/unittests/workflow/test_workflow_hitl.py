@@ -1291,6 +1291,100 @@ async def test_rerun_on_resume_reruns_when_any_interrupt_resolves(
   }
 
 
+@pytest.mark.parametrize(
+    ('rerun', 'early_route', 'expected'),
+    [
+        (False, True, ['asked', 'left']),
+        (True, False, ['asked', 'resumed', 'right']),
+        (True, True, ['asked', 'resumed', 'right']),
+    ],
+)
+@pytest.mark.asyncio
+async def test_route_selection_on_resume(
+    rerun: bool, early_route: bool, expected: list[str]
+) -> None:
+  """Only a node that reruns can replace its route with the user's choice."""
+  visits = []
+
+  @node(rerun_on_resume=rerun)
+  def choose(ctx: Context) -> Iterator[RequestInput]:
+    if 'exit' in ctx.resume_inputs:
+      visits.append('resumed')
+      ctx.route = ctx.resume_inputs['exit']
+      return
+    visits.append('asked')
+    if early_route:
+      ctx.route = 'left'
+    yield RequestInput(interrupt_id='exit', message='Which exit?')
+
+  def left() -> None:
+    visits.append('left')
+
+  def right() -> None:
+    visits.append('right')
+
+  workflow = Workflow(
+      name='route_on_resume',
+      edges=[(START, choose), (choose, {'left': left, 'right': right})],
+  )
+  runner = testing_utils.InMemoryRunner(node=workflow)
+  events = await runner.run_async('go')
+  assert workflow_testing_utils.get_request_input_events(events)
+  assert visits == ['asked']
+
+  await runner.run_async(
+      testing_utils.UserContent(
+          create_request_input_response('exit', {'result': 'right'})
+      )
+  )
+  assert visits == expected
+
+
+@pytest.mark.asyncio
+async def test_later_resume_replays_only_the_route_chosen_on_rerun() -> None:
+  """An output-only rerun does not revive the old route on a sibling's resume."""
+  visits = []
+
+  @node(rerun_on_resume=True)
+  def choose(ctx: Context) -> Iterator[RequestInput | Event]:
+    if 'choice' in ctx.resume_inputs:
+      visits.append('resumed')
+      yield Event(output='done')
+      return
+    ctx.route = 'left'
+    yield RequestInput(interrupt_id='choice', message='Continue?')
+
+  def left() -> None:
+    visits.append('left')
+
+  @node(rerun_on_resume=True)
+  def sibling(ctx: Context) -> Iterator[RequestInput]:
+    if 'other' in ctx.resume_inputs:
+      visits.append('confirmed')
+      return
+    yield RequestInput(interrupt_id='other', message='Confirm?')
+
+  workflow = Workflow(
+      name='replay_route',
+      edges=[(START, (choose, sibling)), (choose, {'left': left})],
+  )
+  runner = testing_utils.InMemoryRunner(node=workflow)
+  await runner.run_async('go')
+  await runner.run_async(
+      testing_utils.UserContent(
+          create_request_input_response('choice', {'ok': True})
+      )
+  )
+  assert visits == ['resumed']
+
+  await runner.run_async(
+      testing_utils.UserContent(
+          create_request_input_response('other', {'ok': True})
+      )
+  )
+  assert visits == ['resumed', 'confirmed']
+
+
 @pytest.mark.parametrize('resumable', [False, True])
 @pytest.mark.asyncio
 async def test_rerun_on_resume_node_continues_with_first_answer(
