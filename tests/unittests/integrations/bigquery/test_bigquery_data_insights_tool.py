@@ -210,7 +210,10 @@ def _ask(**kwargs: Any) -> dict[str, Any]:
   """Calls ask_data_insights with fake credentials and default settings."""
   kwargs.setdefault("project_id", "test-project")
   kwargs.setdefault(
-      "credentials", mock.create_autospec(Credentials, instance=True)
+      "credentials",
+      mock.create_autospec(
+          Credentials, instance=True, universe_domain="googleapis.com"
+      ),
   )
   kwargs.setdefault("settings", BigQueryToolConfig())
   return data_insights_tool.ask_data_insights(
@@ -616,7 +619,9 @@ def test_ask_data_insights_without_settings_uses_default_row_limit(gda_api):
 def test_ask_data_insights_accepts_positional_arguments(gda_api):
   """Table references, credentials and settings still bind positionally."""
   get_session, get_stream = gda_api
-  credentials = mock.create_autospec(Credentials, instance=True)
+  credentials = mock.create_autospec(
+      Credentials, instance=True, universe_domain="googleapis.com"
+  )
   table_references = [{"projectId": "p1", "datasetId": "d1", "tableId": "t1"}]
 
   result = data_insights_tool.ask_data_insights(
