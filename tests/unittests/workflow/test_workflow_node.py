@@ -36,9 +36,11 @@ from google.adk.runners import Runner
 from google.adk.sessions.in_memory_session_service import InMemorySessionService
 from google.adk.sessions.session import Session
 from google.adk.tools.base_tool import BaseTool
+from google.adk.tools.tool_context import ToolContext
 from google.adk.utils.context_utils import Aclosing
 from google.adk.workflow import FunctionNode
 from google.adk.workflow import START
+from google.adk.workflow._errors import DynamicNodeFailError
 from google.adk.workflow._node import Node
 from google.adk.workflow._node import node
 from google.adk.workflow._parallel_worker import _ParallelWorker as ParallelWorker
@@ -64,13 +66,19 @@ ANY = mock.ANY
 from .._invariants import InvariantPlugin
 
 
-async def _run_workflow(wf, message="start", *, check_invariants: bool = True):
+async def _run_workflow(
+    wf,
+    message="start",
+    *,
+    check_invariants: bool = True,
+    state: dict[str, Any] | None = None,
+):
   """Run a Workflow through Runner, return collected events."""
   ss = InMemorySessionService()
   runner = Runner(app_name="test", node=wf, session_service=ss)
   if check_invariants:
     runner.plugin_manager.plugins.insert(0, InvariantPlugin())
-  session = await ss.create_session(app_name="test", user_id="u")
+  session = await ss.create_session(app_name="test", user_id="u", state=state)
   msg = types.Content(parts=[types.Part(text=message)], role="user")
   events = []
   async for event in runner.run_async(
@@ -1298,3 +1306,303 @@ async def test_node_run_impl_early_close_closes_inner_generator():
     assert first is first_event
 
   assert cleaned_up
+
+
+@pytest.mark.asyncio
+async def test_parent_node_preserves_child_tool_state_update_across_turns():
+  """Child tool writes via run_node are visible to parent and survive flush."""
+  observed_reads: list[str] = []
+
+  def confirm_lesson(time: str, tool_context: ToolContext) -> dict[str, str]:
+    tool_context.state["appointment_time"] = time
+    return {"confirmed_time": tool_context.state["appointment_time"]}
+
+  def read_lesson(tool_context: ToolContext) -> dict[str, str]:
+    val = tool_context.state["appointment_time"]
+    observed_reads.append(val)
+    return {"appointment_time": val}
+
+  mock_model = testing_utils.MockModel.create(
+      responses=[
+          types.Part.from_function_call(
+              name="confirm_lesson", args={"time": "14:00"}
+          ),
+          "Confirmed for 14:00.",
+          types.Part.from_function_call(name="read_lesson", args={}),
+          "Booked for 14:00.",
+      ]
+  )
+  booking_assistant = LlmAgent(
+      name="booking_assistant",
+      model=mock_model,
+      tools=[confirm_lesson, read_lesson],
+  )
+
+  @node(rerun_on_resume=True)
+  async def manage_booking(
+      ctx: context_lib.Context, node_input: str
+  ) -> dict[str, Any]:
+    if "appointment_time" not in ctx.state:
+      ctx.state["appointment_time"] = "10:00"
+    ctx.state["topic"] = "scales"
+    reply = await ctx.run_node(booking_assistant, node_input=node_input)
+    return {
+        "assistant_reply": reply,
+        "appointment_time": ctx.state["appointment_time"],
+    }
+
+  ss = InMemorySessionService()
+  runner = Runner(node=manage_booking, app_name="test", session_service=ss)
+  runner.plugin_manager.plugins.insert(0, InvariantPlugin())
+  await ss.create_session(app_name="test", user_id="u", session_id="s")
+
+  turn1 = [
+      e
+      async for e in runner.run_async(
+          user_id="u",
+          session_id="s",
+          new_message=testing_utils.UserContent("Change to 14:00"),
+      )
+  ]
+  parent_outputs = [
+      e.output for e in turn1 if e.author == "manage_booking" and e.output
+  ]
+  assert parent_outputs == [
+      {"assistant_reply": "Confirmed for 14:00.", "appointment_time": "14:00"}
+  ]
+
+  saved1 = await ss.get_session(app_name="test", user_id="u", session_id="s")
+  assert saved1 is not None
+  assert saved1.state["appointment_time"] == "14:00"
+  assert saved1.state["topic"] == "scales"
+
+  async for _ in runner.run_async(
+      user_id="u",
+      session_id="s",
+      new_message=testing_utils.UserContent("What time is it?"),
+  ):
+    pass
+
+  assert observed_reads == ["14:00"]
+  saved2 = await ss.get_session(app_name="test", user_id="u", session_id="s")
+  assert saved2 is not None
+  assert saved2.state["appointment_time"] == "14:00"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("child_kind", "expected"),
+    [
+        ("state", "new"),
+        ("actions", "new"),
+        ("deferred_actions", "new"),
+        ("event_state", "new"),
+        ("output_key", "new"),
+        ("failed_before_flush", "old"),
+    ],
+)
+async def test_parent_flush_does_not_overwrite_child_update_without_reread(
+    child_kind: str, expected: str
+):
+  """Parent flush drops keys a child persisted even if it never rereads them."""
+  child: Any
+  if child_kind == "state":
+
+    @node
+    async def _state_child(ctx: context_lib.Context) -> str:
+      ctx.state["target"] = "new"
+      return "done"
+
+    child = _state_child
+  elif child_kind == "actions":
+
+    @node
+    async def _actions_child(ctx: context_lib.Context) -> str:
+      ctx.actions.state_delta["target"] = "new"
+      return "done"
+
+    child = _actions_child
+  elif child_kind == "deferred_actions":
+
+    class _DeferredActionsNode(Node):
+
+      async def run_node_impl(
+          self, *, ctx: context_lib.Context, node_input: Any
+      ) -> AsyncGenerator[Any, None]:
+        ctx.actions.state_delta["target"] = "new"
+        if False:
+          yield
+
+    child = _DeferredActionsNode(name="child")
+  elif child_kind == "event_state":
+
+    @node
+    async def _event_state_child() -> Event:
+      return Event(state={"target": "new", "temp:target": "new"})
+
+    child = _event_state_child
+  elif child_kind == "failed_before_flush":
+
+    @node
+    async def _failing_grandchild() -> str:
+      raise ValueError("boom")
+
+    @node(rerun_on_resume=True)
+    async def _failed_child(ctx: context_lib.Context) -> str:
+      ctx.state["target"] = "new"
+      await ctx.run_node(_failing_grandchild)
+      return "done"
+
+    child = _failed_child
+  else:
+    child = LlmAgent(
+        name="child",
+        mode="chat",
+        output_key="target",
+        model=testing_utils.MockModel.create(responses=["new"]),
+    )
+
+  observed_temp: list[Any] = []
+
+  @node(rerun_on_resume=True)
+  async def parent_node(ctx: context_lib.Context, node_input: Any) -> Any:
+    ctx.state["target"] = "old"
+    ctx.state["temp:target"] = "old"
+    ctx.state["untouched"] = "kept"
+    try:
+      result = await ctx.run_node(child)
+    except DynamicNodeFailError:
+      result = "failed"
+    if child_kind == "event_state":
+      observed_temp.append(ctx.state["temp:target"])
+    return result
+
+  _, ss, session = await _run_workflow(parent_node, "go")
+
+  saved = await ss.get_session(
+      app_name="test", user_id="u", session_id=session.id
+  )
+  assert saved is not None
+  assert saved.state.get("target") == expected
+  assert saved.state["untouched"] == "kept"
+  if child_kind == "event_state":
+    assert observed_temp == ["new"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("in_place", "expected"),
+    [(False, ["c", "d"]), (True, ["a"])],
+    ids=["replace", "in_place_rollback"],
+)
+async def test_parent_mutation_after_child_updates_read_container(
+    in_place: bool, expected: list[str]
+):
+  """Post-child container edits and rollbacks persist after a prior read."""
+
+  @node
+  async def child_update(ctx: context_lib.Context) -> str:
+    if in_place:
+      ctx.state["items"].append("b")
+    else:
+      ctx.state["items"] = ["c"]
+    return "done"
+
+  @node(rerun_on_resume=True)
+  async def parent_node(ctx: context_lib.Context) -> str:
+    items = ctx.state["items"]
+    await ctx.run_node(child_update)
+    if in_place:
+      items.pop()
+    else:
+      ctx.state["items"].append("d")
+    return "done"
+
+  _, ss, session = await _run_workflow(parent_node, state={"items": ["a"]})
+
+  saved = await ss.get_session(
+      app_name="test", user_id="u", session_id=session.id
+  )
+  assert saved is not None
+  assert saved.state["items"] == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("child_write", "expected"),
+    [
+        ("none", {1: 1, 2: 2}),
+        ("second_state", {1: 1, 2: 20}),
+        ("partial_event", {1: 1, 2: 2}),
+    ],
+    ids=[
+        "sibling_only",
+        "second_child_updates_own_key",
+        "partial_event_ignored",
+    ],
+)
+async def test_parallel_node_tools_keep_their_state_per_call(
+    child_write: str, expected: dict[int, int]
+):
+  """Parallel NodeTool calls keep state unless their own child wrote it."""
+  both_in_tool = asyncio.Event()
+  second_written = asyncio.Event()
+  entered = 0
+  observed: dict[int, int] = {}
+
+  @node
+  async def record(
+      value: int, ctx: context_lib.Context
+  ) -> AsyncGenerator[Any, None]:
+    nonlocal entered
+    entered += 1
+    if entered == 2:
+      both_in_tool.set()
+    await asyncio.wait_for(both_in_tool.wait(), timeout=2)
+    if child_write == "partial_event":
+      yield Event(partial=True, state={"seen": 99})
+    elif value == 1:
+      ctx.state["child_only"] = "x"
+      if child_write == "second_state":
+        await asyncio.wait_for(second_written.wait(), timeout=2)
+    elif child_write == "second_state":
+      ctx.state["seen"] = 20
+      second_written.set()
+    yield {"value": value}
+
+  async def before_tool(
+      tool: BaseTool, args: dict[str, Any], tool_context: ToolContext
+  ) -> None:
+    tool_context.state["seen"] = args["value"]
+
+  async def after_tool(
+      tool: BaseTool,
+      args: dict[str, Any],
+      tool_context: ToolContext,
+      tool_response: dict[str, Any],
+  ) -> None:
+    observed[args["value"]] = tool_context.state["seen"]
+
+  agent = LlmAgent(
+      name="parallel_agent",
+      model=testing_utils.MockModel.create(
+          responses=[
+              [
+                  types.Part.from_function_call(
+                      name="record", args={"value": 1}
+                  ),
+                  types.Part.from_function_call(
+                      name="record", args={"value": 2}
+                  ),
+              ],
+              "Done.",
+          ]
+      ),
+      tools=[record],
+      before_tool_callback=before_tool,
+      after_tool_callback=after_tool,
+  )
+
+  await _run_workflow(agent)
+
+  assert observed == expected
