@@ -861,3 +861,22 @@ def test_merge_parallel_function_response_events_merges_grounding_metadata() -> 
       [0],
       [1],
   ]
+
+
+def test_merge_parallel_function_response_events_skips_invalid_grounding_metadata() -> None:
+  gm_valid = types.GroundingMetadata(web_search_queries=['valid query'])
+  ev_invalid = Event(
+      author='user',
+      actions=EventActions(state_delta={'temp:_adk_grounding_metadata': 'bad'}),
+  )
+  ev_valid = Event(
+      author='user',
+      actions=EventActions(
+          state_delta={'temp:_adk_grounding_metadata': gm_valid}
+      ),
+  )
+
+  merged = _batch_tool_executor.merge_parallel_function_response_events(
+      [ev_invalid, ev_valid]
+  )
+  assert merged.actions.state_delta['temp:_adk_grounding_metadata'] == gm_valid

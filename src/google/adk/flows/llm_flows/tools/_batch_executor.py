@@ -28,6 +28,7 @@ from typing import TypeVar
 import warnings
 
 from google.genai import types
+from pydantic import ValidationError
 
 from ....agents.llm.task._finish_task_tool import FINISH_TASK_TOOL_NAME
 from ....events.event import Event
@@ -66,14 +67,19 @@ def deep_merge_dicts(d1: dict[str, Any], d2: dict[str, Any]) -> dict[str, Any]:
 
 def _merge_grounding_metadata(
     items: list[Any],
-) -> types.GroundingMetadata:
+) -> types.GroundingMetadata | None:
   """Merges GroundingMetadata entries from parallel tool calls consistently."""
-  normalized = [
-      item
-      if isinstance(item, types.GroundingMetadata)
-      else types.GroundingMetadata.model_validate(item)
-      for item in items
-  ]
+  normalized: list[types.GroundingMetadata] = []
+  for item in items:
+    if isinstance(item, types.GroundingMetadata):
+      normalized.append(item)
+    else:
+      try:
+        normalized.append(types.GroundingMetadata.model_validate(item))
+      except ValidationError as e:
+        logger.warning('Ignoring invalid temp:_adk_grounding_metadata: %s', e)
+  if not normalized:
+    return None
   if len(normalized) == 1:
     return normalized[0]
 
@@ -186,9 +192,11 @@ def merge_parallel_function_response_events(
     merged_actions_data['renderUiWidgets'] = aggregated_ui_widgets
   merged_actions_data['stateDelta'] = merged_state_delta
   if aggregated_grounding_metadata:
-    merged_actions_data.setdefault('stateDelta', {})[
-        'temp:_adk_grounding_metadata'
-    ] = _merge_grounding_metadata(aggregated_grounding_metadata)
+    merged_gm = _merge_grounding_metadata(aggregated_grounding_metadata)
+    if merged_gm is not None:
+      merged_actions_data.setdefault('stateDelta', {})[
+          'temp:_adk_grounding_metadata'
+      ] = merged_gm
 
   merged_actions = EventActions.model_validate(merged_actions_data)
 
