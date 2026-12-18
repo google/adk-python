@@ -191,10 +191,7 @@ class CredentialManager:
     )
 
     # TODO: Move ServiceAccountCredentialExchanger to the auth module
-    self._exchanger_registry.register(
-        AuthCredentialTypes.SERVICE_ACCOUNT,
-        ServiceAccountCredentialExchanger(),
-    )
+    self._service_account_exchanger = ServiceAccountCredentialExchanger()
 
     oauth2_refresher = OAuth2CredentialRefresher()
     self._refresher_registry.register(
@@ -428,14 +425,26 @@ class CredentialManager:
   ) -> AuthCredential | None:
     """Load credential from auth response in context."""
     return await AuthHandler(self._auth_config)._get_auth_response_async(
-        context.state
+        context.state,
+        lock_scope=(
+            context.session.app_name,
+            context.session.user_id,
+            context.session.id,
+        ),
     )
 
   async def _exchange_credential(
       self, credential: AuthCredential
   ) -> tuple[AuthCredential, bool]:
     """Exchange credential if needed and return the credential and whether it was exchanged."""
-    exchanger = self._exchanger_registry.get_exchanger(credential.auth_type)
+    exchanger: (
+        BaseCredentialExchanger | ServiceAccountCredentialExchanger | None
+    ) = self._exchanger_registry.get_exchanger(credential.auth_type)
+    if (
+        exchanger is None
+        and credential.auth_type == AuthCredentialTypes.SERVICE_ACCOUNT
+    ):
+      exchanger = self._service_account_exchanger
     if not exchanger:
       return credential, False
 

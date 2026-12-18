@@ -243,7 +243,7 @@ When a dynamic child interrupts:
 On resume, the Workflow re-executes the graph node (because
 `rerun_on_resume=True`). The graph node calls `ctx.run_node()`
 again, which hits the scheduler. `_rehydrate_from_events` scans session
-events for the child's prior state into a `_ChildScanState`, and
+events for the child's prior state into a `ChildScanState`, and
 `check_interception` reads that scanned state, finds the resolved FR, and
 either fast-forwards with cached output or re-executes the dynamic child
 with `resume_inputs`.

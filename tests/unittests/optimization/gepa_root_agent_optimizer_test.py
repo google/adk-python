@@ -19,8 +19,12 @@ from collections.abc import Callable
 import sys
 import types
 from typing import Any
+import warnings
 
 from google.adk.agents.llm_agent import Agent
+from google.adk.features import _feature_registry
+from google.adk.features import FeatureName
+from google.adk.features import override_feature_enabled
 from google.adk.optimization import gepa_root_agent_optimizer
 from google.adk.optimization.data_types import UnstructuredSamplingResult
 from google.adk.optimization.gepa_root_agent_optimizer import _create_agent_from_candidate
@@ -500,3 +504,41 @@ def test_adapter_evaluate_missing_example_id_in_scores(
       "Example train2 missing from sampling result; scoring it 0.0."
       in caplog.text
   )
+
+
+def test_gepa_root_agent_optimizer_warns_when_enabled(monkeypatch):
+  """Constructing the optimizer warns under FeatureName.GEPA_OPTIMIZER."""
+  monkeypatch.delenv(
+      "ADK_SUPPRESS_EXPERIMENTAL_FEATURE_WARNINGS", raising=False
+  )
+  monkeypatch.delenv("ADK_ENABLE_GEPA_OPTIMIZER", raising=False)
+  monkeypatch.delenv("ADK_DISABLE_GEPA_OPTIMIZER", raising=False)
+  monkeypatch.setattr(_feature_registry, "_WARNED_FEATURES", set())
+  monkeypatch.setattr(_feature_registry, "_FEATURE_OVERRIDES", {})
+
+  with warnings.catch_warnings(record=True) as recorded:
+    warnings.simplefilter("always")
+    GEPARootAgentOptimizer(GEPARootAgentOptimizerConfig())
+
+  messages = [str(w.message) for w in recorded]
+  assert "[EXPERIMENTAL] feature GEPA_OPTIMIZER is enabled." in messages
+
+
+def test_gepa_root_agent_optimizer_raises_when_disabled(monkeypatch):
+  """Setting ADK_DISABLE_GEPA_OPTIMIZER blocks construction."""
+  monkeypatch.delenv("ADK_ENABLE_GEPA_OPTIMIZER", raising=False)
+  monkeypatch.setenv("ADK_DISABLE_GEPA_OPTIMIZER", "1")
+  monkeypatch.setattr(_feature_registry, "_FEATURE_OVERRIDES", {})
+
+  with pytest.raises(RuntimeError, match="GEPA_OPTIMIZER"):
+    GEPARootAgentOptimizer(GEPARootAgentOptimizerConfig())
+
+
+def test_gepa_root_agent_optimizer_raises_when_overridden_disabled(monkeypatch):
+  """Disabling GEPA_OPTIMIZER programmatically blocks construction."""
+  monkeypatch.setenv("ADK_ENABLE_GEPA_OPTIMIZER", "1")
+  monkeypatch.setattr(_feature_registry, "_FEATURE_OVERRIDES", {})
+  override_feature_enabled(FeatureName.GEPA_OPTIMIZER, False)
+
+  with pytest.raises(RuntimeError, match="GEPA_OPTIMIZER"):
+    GEPARootAgentOptimizer(GEPARootAgentOptimizerConfig())

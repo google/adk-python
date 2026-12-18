@@ -91,13 +91,13 @@ class LlmEventSummarizer(BaseEventsSummarizer):
     conversation context, which is why the request path drops them too.
     """
     # Deferred: the context package imports this module via apps.compaction.
-    from ..flows.llm_flows.context._contents import _is_auth_event
+    from ..flows.llm_flows.context._contents import is_auth_event
 
     formatted_history = []
     for event in events:
       if not (event.content and event.content.parts):
         continue
-      if _is_auth_event(event):
+      if is_auth_event(event):
         continue
       is_compaction = bool(event.actions and event.actions.compaction)
       for part in event.content.parts:

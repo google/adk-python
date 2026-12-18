@@ -31,7 +31,7 @@ from ....models.llm_request import LlmRequest
 from ....tools.base_toolset import BaseToolset
 from ....tools.tool_context import ToolContext
 from .._base_llm_processor import BaseLlmRequestProcessor
-from ._live_caller import _is_streaming_tool
+from ._live_caller import is_streaming_tool
 
 if TYPE_CHECKING:
   from ....agents.llm_agent import LlmAgent
@@ -75,9 +75,9 @@ async def process_agent_tools(
     return
   agent = cast('LlmAgent', raw_agent)
 
-  from ..extensions._agent_transfer import _get_transfer_targets
+  from ..extensions._agent_transfer import get_transfer_targets
 
-  multiple_tools = len(agent.tools) > 1 or bool(_get_transfer_targets(agent))
+  multiple_tools = len(agent.tools) > 1 or bool(get_transfer_targets(agent))
   model = agent.canonical_model
 
   from ....agents.llm_agent import _convert_tool_union_to_tools
@@ -140,7 +140,7 @@ def _mark_live_function_declaration_behavior(llm_request: LlmRequest) -> None:
       tool = llm_request.tools_dict.get(declaration_name)
       if tool is None:
         continue
-      if _is_streaming_tool(tool):
+      if is_streaming_tool(tool):
         declaration.behavior = types.Behavior.NON_BLOCKING
       elif tool.behavior is not None:
         declaration.behavior = tool.behavior

@@ -26,10 +26,7 @@ BIGQUERY_DEFAULT_SCOPE = ["https://www.googleapis.com/auth/bigquery"]
 
 
 class BigQueryCredentialsConfig(BaseGoogleCredentialsConfig):
-  """BigQuery Credentials Configuration for Google API tools.
-
-  Please do not use this in production, as it may be deprecated later.
-  """
+  """BigQuery Credentials Configuration for Google API tools."""
 
   def __post_init__(self) -> BigQueryCredentialsConfig:
     """Populate default scope if scopes is None."""

@@ -58,7 +58,7 @@ def test_contents_shim_exports():
       shim_contents._is_adk_framework_event
       is ctx_contents._is_adk_framework_event
   )
-  assert shim_contents._is_auth_event is ctx_contents._is_auth_event
+  assert shim_contents._is_auth_event is ctx_contents.is_auth_event
   assert shim_contents._is_direct_transfer is ctx_contents._is_direct_transfer
   assert (
       shim_contents._is_function_call_event
@@ -83,7 +83,7 @@ def test_contents_shim_exports():
   )
   assert (
       shim_contents._add_instructions_to_user_content
-      is ctx_contents._add_instructions_to_user_content
+      is ctx_contents.add_instructions_to_user_content
   )
   assert (
       shim_contents._add_model_input_context_to_user_content
@@ -101,7 +101,7 @@ def test_contents_shim_exports():
   )
   assert (
       shim_contents._recover_compacted_function_calls
-      is ctx_compaction._recover_compacted_function_calls
+      is ctx_compaction.recover_compacted_function_calls
   )
   # Re-exported from fencing & rearranger
   assert hasattr(shim_contents, '_is_other_agent_reply')
@@ -147,7 +147,7 @@ def test_interactions_processor_shim_exports():
   )
   assert (
       shim_interactions._find_previous_interaction_state
-      is ctx_interactions._find_previous_interaction_state
+      is ctx_interactions.find_previous_interaction_state
   )
   assert shim_interactions.logger is ctx_interactions.logger
 
