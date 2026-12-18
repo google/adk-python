@@ -422,6 +422,34 @@ pydoc.render_doc(package)
   assert result.returncode == 0, result.stderr
 
 
+@pytest.mark.parametrize(
+    'stub', ('types.ModuleType(dependency)', 'mock.MagicMock()')
+)
+@pytest.mark.parametrize('module_name', _HAND_WRITTEN_LAZY_PACKAGES)
+def test_hand_written_lazy_packages_introspect_with_stubbed_dependencies(
+    module_name, stub
+):
+  """A stub in sys.modules has no __spec__, so find_spec raises ValueError."""
+  result = run_isolated(f"""
+import importlib
+import inspect
+import pydoc
+import sys
+import types
+from unittest import mock
+
+for dependency in {_OPTIONAL_EXPORT_DEPENDENCIES!r}:
+  sys.modules[dependency] = {stub}
+
+package = importlib.import_module({module_name!r})
+dir(package)
+inspect.getmembers(package)
+pydoc.render_doc(package)
+""")
+
+  assert result.returncode == 0, result.stderr
+
+
 def test_lazy_packages_resolve_subpackages_as_attributes():
   """A subpackage stays reachable on its parent, as eager imports left it."""
   result = run_isolated("""

@@ -102,6 +102,18 @@ def exported_dir(
     return sorted(module_globals)
   names = set(module_globals) | set(module_globals.get('__all__', ()))
   for name, module in (requires or {}).items():
-    if name not in module_globals and importlib.util.find_spec(module) is None:
+    if name not in module_globals and not is_available(module):
       names.discard(name)
   return sorted(names)
+
+
+def is_available(module: str) -> bool:
+  """Reports whether ``module`` can be imported, without importing it."""
+  try:
+    return importlib.util.find_spec(module) is not None
+  except ValueError:
+    # Already in sys.modules with no __spec__, as a test stub such as
+    # types.ModuleType() or MagicMock() is. Importing the export from a stub
+    # still fails, so leave it out, as dir() did before these packages had
+    # a __dir__.
+    return False
