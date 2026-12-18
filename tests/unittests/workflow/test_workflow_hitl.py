@@ -1342,7 +1342,12 @@ async def test_route_selection_on_resume(
 
 @pytest.mark.asyncio
 async def test_sibling_answer_cannot_commit_a_route_while_waiting() -> None:
-  """A route flushed with a second request must wait for its own answer."""
+  """A route flushed with a second request must wait for its own answer.
+
+  Setup: The chooser and its sibling both request input.
+  Act: Start the chooser, answer the sibling, then choose right.
+  Assert: The chooser asks once and only the right branch runs.
+  """
   visits = []
 
   @node(rerun_on_resume=True)
@@ -1385,7 +1390,12 @@ async def test_sibling_answer_cannot_commit_a_route_while_waiting() -> None:
 
 @pytest.mark.asyncio
 async def test_late_answer_keeps_route_from_completed_rerun() -> None:
-  """An answer to an unused alternative cannot reopen a finished choice."""
+  """An answer to an unused alternative cannot reopen a finished choice.
+
+  Setup: Either answer selects a branch. The right branch asks for confirmation.
+  Act: Choose right, send a late left answer, then confirm.
+  Assert: The chooser runs only once after the pause and confirmation succeeds.
+  """
   choices = []
 
   @node(rerun_on_resume=True)
@@ -1427,8 +1437,9 @@ async def test_later_resume_replays_only_the_route_chosen_on_rerun(
 ) -> None:
   """A sibling's answer cannot restore the route from before the pause.
 
-  The rerun emits only an output. Replay must keep that result whether all
-  requests were answered or the node continued without its alternative.
+  Setup: The chooser sets a route and asks one or two questions.
+  Act: Answer one, let the rerun emit only an output, then answer the sibling.
+  Assert: The old branch never runs, even with an unanswered alternative.
   """
   visits = []
 

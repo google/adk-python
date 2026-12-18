@@ -102,7 +102,7 @@ class ChildScanState:
   route_precedes_response: bool = False
   """Whether the route belongs to an interrupted attempt that got an answer."""
 
-  def resolve_interrupt(self, interrupt_id: str, response: Any) -> None:
+  def resolve_interrupt(self, *, interrupt_id: str, response: object) -> None:
     """Record an answer without reopening a completed alternative choice."""
     self.resolved_ids.add(interrupt_id)
     self.resolved_responses[interrupt_id] = response
@@ -491,7 +491,9 @@ def _reconstruct_node_states(
             schemas_by_id.pop(fr.id, None)
             if owner not in scan_states:
               scan_states[owner] = ChildScanState()
-            scan_states[owner].resolve_interrupt(fr.id, response_data)
+            scan_states[owner].resolve_interrupt(
+                interrupt_id=fr.id, response=response_data
+            )
 
           elif event.branch:
             # Match the branch's run ids exactly. A substring test on the raw
@@ -512,7 +514,9 @@ def _reconstruct_node_states(
                   interrupt_owners.pop(int_id, None)
                   schemas_by_id.pop(int_id, None)
                   # The branch identifies the interrupt, not the reply ID.
-                  o_state.resolve_interrupt(int_id, response_data)
+                  o_state.resolve_interrupt(
+                      interrupt_id=int_id, response=response_data
+                  )
       continue
 
     event_node_path = (event.node_info.path if event.node_info else None) or ''
