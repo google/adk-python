@@ -20,10 +20,10 @@ import re
 from typing import Optional
 from typing import TYPE_CHECKING
 
-from packaging.version import InvalidVersion
-from packaging.version import Version
 from typing_extensions import deprecated
 
+from ._model_name_utils import is_gemini_major_or_newer as _is_gemini_name_major_or_newer
+from ._model_name_utils import parse_gemini_major_version as _parse_gemini_major_version
 from .env_utils import is_env_enabled
 
 if TYPE_CHECKING:
@@ -112,19 +112,18 @@ def is_gemini_1_model(model_string: Optional[str]) -> bool:
     ' 1.x is fully deprecated. Use is_gemini_model instead.'
 )
 def is_gemini_eap_or_2_or_above(model_string: Optional[str]) -> bool:
-  """Check if the model is a Gemini EAP or a Gemini 2.0+ model.
+  """Check if the model is a Gemini EAP, 2.0+, or unnumbered current model.
 
-  EAP (Early Access Program) Gemini models follow a different naming
-  convention (see ``_is_gemini_eap_model``) and do not encode a numeric
-  version, so they are checked first. Otherwise the model name is parsed
-  as a semantic version and is considered a match when the major version
-  is ``>= 2``.
+  EAP (Early Access Program) Gemini models and current unnumbered Gemini
+  names (such as ``gemini-flash-latest``) do not encode a numeric version and
+  count as current models. Pre-Gemini-3 unnumbered names (such as
+  ``gemini-pro`` or ``gemini-exp-1206``) return False.
 
   Args:
     model_string: Either a simple model name or path-based model name
 
   Returns:
-    True if it's a Gemini EAP model or a Gemini 2.0+ model, False otherwise
+    True if it's a Gemini EAP, 2.0+, or current unnumbered model.
   """
   if not model_string:
     return False
@@ -132,20 +131,7 @@ def is_gemini_eap_or_2_or_above(model_string: Optional[str]) -> bool:
   if _is_gemini_eap_model(model_string):
     return True
 
-  model_name = extract_model_name(model_string)
-  if not model_name.startswith('gemini-'):
-    return False
-
-  version_string = model_name[len('gemini-') :].split('-', 1)[0]
-  if not version_string:
-    return False
-
-  try:
-    parsed_version = Version(version_string)
-  except InvalidVersion:
-    return False
-
-  return parsed_version.major >= 2
+  return _is_gemini_major_or_newer(model_string, 2)
 
 
 def _is_gemini_eap_model(model_string: Optional[str]) -> bool:
@@ -178,15 +164,21 @@ def _is_gemini_eap_model(model_string: Optional[str]) -> bool:
 
 def _gemini_major_version(model_string: Optional[str]) -> Optional[int]:
   """Returns the numeric major version of a Gemini model, or None."""
-  if not model_string or not is_gemini_model(model_string):
+  if not model_string:
     return None
+  return _parse_gemini_major_version(extract_model_name(model_string))
 
-  model_name = extract_model_name(model_string)
-  version_string = model_name[len('gemini-') :].split('-', 1)[0]
-  try:
-    return int(Version(version_string).major)
-  except InvalidVersion:
-    return None
+
+def _is_gemini_major_or_newer(model_string: Optional[str], major: int) -> bool:
+  """Whether `model_string` names a Gemini model of version `major` or later."""
+  if not model_string:
+    return False
+  return _is_gemini_name_major_or_newer(extract_model_name(model_string), major)
+
+
+def _is_gemini_3_or_newer(model_string: Optional[str]) -> bool:
+  """Whether `model_string` names a Gemini 3.0 or later model."""
+  return _is_gemini_major_or_newer(model_string, 3)
 
 
 def _with_gemini_4_thinking_level(
@@ -198,14 +190,13 @@ def _with_gemini_4_thinking_level(
 ) -> types.GenerateContentConfig:
   """Replaces the default thinking budget with `thinking_level` on Gemini 4+.
 
-  Returns `config` itself unless `model` is Gemini 4 or later and
+  Returns `config` itself unless `model` is Gemini 4 or later (or an
+  unnumbered current Gemini name such as `gemini-flash-latest`) and
   `config.thinking_config` still equals `default_thinking_config`, in which
   case it returns a copy that sets `thinking_level` instead of the budget.
   """
-  major = _gemini_major_version(model)
   if (
-      major is None
-      or major < 4
+      not _is_gemini_major_or_newer(model, 4)
       or config.thinking_config != default_thinking_config
   ):
     return config

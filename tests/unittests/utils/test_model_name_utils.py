@@ -14,7 +14,11 @@
 
 """Tests for model name utility functions."""
 
+from google.adk.utils.model_name_utils import _gemini_major_version
+from google.adk.utils.model_name_utils import _is_gemini_3_or_newer
 from google.adk.utils.model_name_utils import _is_gemini_3_x_live
+from google.adk.utils.model_name_utils import _is_gemini_eap_model
+from google.adk.utils.model_name_utils import _is_gemini_major_or_newer
 from google.adk.utils.model_name_utils import _with_gemini_4_thinking_level
 from google.adk.utils.model_name_utils import extract_model_name
 from google.adk.utils.model_name_utils import is_gemini_1_model
@@ -241,16 +245,19 @@ class TestIsGemini2Model:
     assert is_gemini_eap_or_2_or_above('my-gemini-2.5-model') is False
     assert is_gemini_eap_or_2_or_above('custom-gemini-2.5-flash') is False
 
-    # Test with invalid versions
+    # Test with invalid or pre-Gemini-3 unnumbered names
     assert (
         is_gemini_eap_or_2_or_above('gemini-2.') is False
     )  # Missing version number
     assert is_gemini_eap_or_2_or_above('gemini-0.9-test') is False
-    assert is_gemini_eap_or_2_or_above('gemini-one') is False
+    assert is_gemini_eap_or_2_or_above('gemini-pro') is False
+    assert is_gemini_eap_or_2_or_above('gemini-exp-1206') is False
+    assert is_gemini_eap_or_2_or_above('gemini-flash-latest') is True
+    assert is_gemini_eap_or_2_or_above('gemini-pro-latest') is True
 
     # The EAP variant is optional, but the 'early-exp' marker is not.
-    assert is_gemini_eap_or_2_or_above('gemini-early') is False
-    assert is_gemini_eap_or_2_or_above('gemini-early-exp-flash') is False
+    assert _is_gemini_eap_model('gemini-early') is False
+    assert _is_gemini_eap_model('gemini-early-exp-flash') is False
     assert is_gemini_eap_or_2_or_above('my-gemini-early-exp') is False
 
 
@@ -381,6 +388,81 @@ class TestIsGemini3XLive:
     assert _is_gemini_3_x_live('') is False
 
 
+class TestIsGeminiMajorOrNewer:
+  """Tests for _is_gemini_major_or_newer and _is_gemini_3_or_newer."""
+
+  @pytest.mark.parametrize(
+      ('model_string', 'expected_major'),
+      [
+          ('gemini-3.0-pro', 3),
+          ('gemini-3.5-flash', 3),
+          ('gemini-4-hydrogen', 4),
+          ('models/gemini-4-hydrogen', 4),
+          (
+              'projects/my-project/locations/global/publishers/google/models/gemini-4-hydrogen',
+              4,
+          ),
+          ('apigee/vertex_ai/v1beta/gemini-4-hydrogen', 4),
+          ('gemini-flash-latest', None),
+          ('gemini-pro-latest', None),
+          ('gemini-flash-lite-latest', None),
+          ('gemini-early-exp', None),
+          ('gemini-flash-early-exp', None),
+          ('models/gemini-flash-latest', None),
+          (
+              'projects/my-project/locations/global/publishers/google/models/gemini-flash-latest',
+              None,
+          ),
+      ],
+  )
+  def test_gemini_3_and_later_or_unnumbered_current_models(
+      self, model_string: str, expected_major: int | None
+  ):
+    """Treats Gemini 3+ and unnumbered current Gemini names as current."""
+    assert _gemini_major_version(model_string) == expected_major
+    assert _is_gemini_3_or_newer(model_string)
+    assert _is_gemini_major_or_newer(model_string, 3)
+
+  @pytest.mark.parametrize(
+      ('model_string', 'expected_major'),
+      [
+          ('gemini-1.5-pro', 1),
+          ('gemini-2.5-flash', 2),
+          (
+              'projects/my-project/locations/global/publishers/google/models/gemini-2.5-flash',
+              2,
+          ),
+          ('gemini-pro', None),
+          ('gemini-pro-vision', None),
+          ('gemini-ultra', None),
+          ('gemini-exp-1206', None),
+          ('gemini-robotics-er-1.5-preview', None),
+          ('gemini-live-2.5-flash-native-audio', None),
+          ('models/gemini-pro', None),
+          ('gemini-', None),
+          ('gemini-3.', None),
+          ('claude-sonnet-4-5', None),
+          ('gpt-4', None),
+          ('', None),
+          (None, None),
+      ],
+  )
+  def test_older_malformed_or_non_gemini_models(
+      self, model_string: str | None, expected_major: int | None
+  ):
+    """Rejects pre-3.0, pre-3 unnumbered, malformed, and non-Gemini names."""
+    assert _gemini_major_version(model_string) == expected_major
+    assert not _is_gemini_3_or_newer(model_string)
+    assert not _is_gemini_major_or_newer(model_string, 3)
+
+  def test_unnumbered_current_names_count_as_gemini_4_or_newer(self):
+    """Unnumbered current names satisfy major=4 checks too."""
+    assert _is_gemini_major_or_newer('gemini-flash-latest', 4)
+    assert _is_gemini_major_or_newer('models/gemini-pro-latest', 4)
+    assert not _is_gemini_major_or_newer('gemini-3.5-flash', 4)
+    assert not _is_gemini_major_or_newer('gemini-exp-1206', 4)
+
+
 _DEFAULT_THINKING = types.ThinkingConfig(
     include_thoughts=True, thinking_budget=10240
 )
@@ -396,10 +478,15 @@ class TestWithGemini4ThinkingLevel:
           'gemini-5-pro',
           'models/gemini-4-hydrogen',
           'projects/p/locations/global/publishers/google/models/gemini-4-hydrogen',
+          'gemini-flash-latest',
+          'models/gemini-pro-latest',
       ],
   )
   def test_default_budget_becomes_level_on_gemini_4_and_later(self, model):
-    """A default thinking budget becomes the given level on Gemini 4+."""
+    """A default thinking budget becomes the given level on Gemini 4+.
+
+    A Gemini name with no version number counts as later than Gemini 4.
+    """
     config = types.GenerateContentConfig(
         temperature=0.3, thinking_config=_DEFAULT_THINKING.model_copy()
     )
@@ -424,14 +511,14 @@ class TestWithGemini4ThinkingLevel:
       [
           'gemini-2.5-pro',
           'gemini-3.5-flash',
-          'gemini-flash-latest',
+          'gemini-exp-1206',
           'claude-sonnet-4-5',
           'openai/gpt-4o',
           None,
       ],
   )
   def test_default_budget_is_kept_before_gemini_4_and_off_gemini(self, model):
-    """Pre-4 Gemini, unversioned and non-Gemini models keep the budget."""
+    """Pre-4 Gemini and non-Gemini models keep the budget."""
     config = types.GenerateContentConfig(
         thinking_config=_DEFAULT_THINKING.model_copy()
     )
