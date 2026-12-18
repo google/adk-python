@@ -59,6 +59,7 @@ from google.adk.models.lite_llm import _is_anthropic_provider
 from google.adk.models.lite_llm import _is_anthropic_route
 from google.adk.models.lite_llm import _is_file_uri_supported
 from google.adk.models.lite_llm import _is_litellm_gemini_model
+from google.adk.models.lite_llm import _is_litellm_map_schema
 from google.adk.models.lite_llm import _is_litellm_vertex_model
 from google.adk.models.lite_llm import _is_proxied_model
 from google.adk.models.lite_llm import _looks_like_openai_file_id
@@ -15106,6 +15107,121 @@ def test_unsupported_output_schema_warns_and_skips_format(
   assert _prepare_litellm_response_format(schema, model) == (None, False)
   assert "Unsupported response_schema type" in caplog.text
 
+
+@pytest.mark.parametrize("convert_nullable", [True, False])
+def test_nullable_output_schema_root(convert_nullable, caplog):
+  """A nullable object root nests so `null` stays valid; nullable maps fail."""
+  obj = types.Schema(
+      type=types.Type.OBJECT,
+      nullable=True,
+      properties={"a": types.Schema(type=types.Type.STRING)},
+  )
+  formatted, nests = _prepare_litellm_response_format(
+      obj, "openai/gpt-4o", convert_nullable=convert_nullable
+  )
+  schema = formatted["json_schema"]["schema"]
+  assert nests is convert_nullable
+  validator = Draft202012Validator(schema)
+  assert validator.is_valid({"response": None} if nests else {"a": "x"})
+  nullable_map = types.Schema(
+      type=types.Type.OBJECT,
+      nullable=True,
+      additional_properties=types.Schema(type=types.Type.INTEGER),
+  )
+  assert _prepare_litellm_response_format(
+      nullable_map, "openai/gpt-4o", convert_nullable=convert_nullable
+  ) == (None, False)
+  assert "Unsupported response_schema type" in caplog.text
+
+
+@pytest.mark.parametrize(
+    "model", ["openai/gpt-4o", "anthropic/claude-sonnet-4-5"]
+)
+async def test_nullable_map_output_schema_sends_no_format(
+    model, mock_client, mock_acompletion, caplog
+):
+  """A Pydantic `anyOf` nullable map root sends no strict format."""
+  request = LlmRequest(model=model)
+  request.set_output_schema(dict[str, int] | None)
+  mock_acompletion.return_value = ModelResponse(
+      choices=[
+          Choices(
+              message=ChatCompletionAssistantMessage(
+                  role="assistant", content='{"a": 1}'
+              )
+          )
+      ]
+  )
+  llm = LiteLlm(model=model, llm_client=mock_client)
+
+  _ = [r async for r in llm.generate_content_async(request)]
+
+  assert mock_acompletion.call_args.kwargs.get("response_format") is None
+  assert "Unsupported response_schema type" in caplog.text
+
+
+@pytest.mark.parametrize(
+    "model", ["openai/gpt-4o", "anthropic/claude-sonnet-4-5"]
+)
+@pytest.mark.parametrize("schema", [dict[str, object], dict[str, Any]])
+async def test_untyped_map_output_schema_sends_no_format(
+    schema, model, mock_client, mock_acompletion, caplog
+):
+  """An `additionalProperties: true` map root sends no strict format."""
+  request = LlmRequest(model=model)
+  request.set_output_schema(schema)
+  mock_acompletion.return_value = ModelResponse(
+      choices=[
+          Choices(
+              message=ChatCompletionAssistantMessage(
+                  role="assistant", content='{"a": 1}'
+              )
+          )
+      ]
+  )
+  llm = LiteLlm(model=model, llm_client=mock_client)
+
+  _ = [r async for r in llm.generate_content_async(request)]
+
+  assert mock_acompletion.call_args.kwargs.get("response_format") is None
+  assert "Unsupported response_schema type" in caplog.text
+
+
+@pytest.mark.parametrize(
+    "schema,is_map",
+    [
+        ({"type": "object", "additionalProperties": True}, True),
+        ({"type": "object", "additionalProperties": {}}, True),
+        ({"type": "object", "additionalProperties": False}, False),
+        (
+            {
+                "type": "object",
+                "properties": {"a": {"type": "integer"}},
+                "additionalProperties": True,
+            },
+            False,
+        ),
+    ],
+)
+def test_is_litellm_map_schema(schema, is_map):
+  """Only property-less objects open to extra keys are maps."""
+  assert _is_litellm_map_schema(schema) is is_map
+
+
+def test_object_with_properties_and_extra_keys_stays_strict():
+  """Declared properties keep a strict format with extra keys closed."""
+  schema = {
+      "type": "object",
+      "properties": {"a": {"type": "integer"}},
+      "additionalProperties": True,
+  }
+
+  formatted = _to_litellm_response_format(schema, "openai/gpt-4o")
+
+  sent = formatted["json_schema"]["schema"]
+  assert formatted["json_schema"]["strict"] is True
+  assert sent["additionalProperties"] is False
+  assert sent["required"] == ["a"]
 
 
 def test_strict_nullable_object_type_list_requires_all_properties():

@@ -4123,6 +4123,25 @@ def _get_litellm_output_schema(
   return schema_dict, schema_name
 
 
+def _is_litellm_map_schema(schema: Any) -> bool:
+  """Whether a schema is a typed map, which strict output cannot express."""
+  if not isinstance(schema, dict):
+    return False
+  schema_type = schema.get("type")
+  return (
+      (
+          schema_type == "object"
+          or (isinstance(schema_type, list) and "object" in schema_type)
+      )
+      and "properties" not in schema
+      # `true` and `{}` are untyped maps, e.g. `dict[str, Any]`.
+      and (
+          schema.get("additionalProperties") is True
+          or isinstance(schema.get("additionalProperties"), dict)
+      )
+  )
+
+
 def _prepare_litellm_response_format(
     response_schema: types.SchemaUnion,
     model: str,
@@ -4154,11 +4173,13 @@ def _prepare_litellm_response_format(
   # Strict output needs an object root, with references kept at document root.
   lowercase_schema_types(schema_dict, convert_nullable=convert_nullable)
   enforce_strict_openai_schema(schema_dict)
-  if (
-      schema_dict.get("type") == "object"
-      and "properties" not in schema_dict
-      and isinstance(schema_dict.get("additionalProperties"), dict)
-  ):
+  # A nullable map root is a type list or an anyOf/oneOf with a null branch.
+  root_branches = [
+      schema_dict,
+      *schema_dict.get("anyOf", []),
+      *schema_dict.get("oneOf", []),
+  ]
+  if any(_is_litellm_map_schema(branch) for branch in root_branches):
     logger.warning(
         "Unsupported response_schema type %s for LiteLLM structured outputs.",
         type(response_schema),
@@ -5135,7 +5156,11 @@ class LiteLlm(BaseLlm):
         response_schema = llm_request.config.response_json_schema
       if response_schema is not None:
         _, nests_output = _prepare_litellm_response_format(
-            response_schema, effective_model
+            response_schema,
+            effective_model,
+            convert_nullable=not _uses_litellm_gemini_schema(
+                effective_model, custom_llm_provider
+            ),
         )
     normalized_messages = _normalize_ollama_chat_messages(
         messages,
