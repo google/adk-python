@@ -23,7 +23,6 @@ import copy
 import importlib.util
 import json
 import logging
-import mimetypes
 import os
 import re
 import sys
@@ -59,6 +58,8 @@ from . import _prompt_cache
 from ..utils import _schema_utils
 from ..utils import streaming_utils
 from ..utils._google_client_headers import merge_tracking_headers
+from ..utils._mime_types import guess_file_extension
+from ..utils._mime_types import guess_mime_type
 from ..utils._schema_utils import enforce_strict_openai_schema
 from ..utils._schema_utils import lowercase_schema_types
 from ..utils.model_name_utils import _is_gemini_3_or_newer
@@ -967,9 +968,7 @@ def _infer_mime_type_from_uri(uri: str) -> str | None:
     if not segments:
       return None
 
-    candidate = segments[-1]
-    mime_type, _ = mimetypes.guess_type(candidate)
-    return mime_type
+    return guess_mime_type(segments[-1])
   except (ValueError, AttributeError) as e:
     logger.debug("Could not infer MIME type from URI %s: %s", uri, e)
     return None
@@ -2309,7 +2308,7 @@ async def _get_content(
             )
           upload_provider = "openai" if proxied else provider
           ext = (
-              mimetypes.guess_extension(mime_type)
+              guess_file_extension(mime_type)
               or _MIME_TYPE_TO_EXTENSION.get(mime_type)
               or ".bin"
           )
@@ -2356,8 +2355,7 @@ async def _get_content(
       if not file_mime_type:
         file_mime_type = _infer_mime_type_from_uri(part.file_data.file_uri)
       if not file_mime_type and part.file_data.display_name:
-        guessed_mime_type, _ = mimetypes.guess_type(part.file_data.display_name)
-        file_mime_type = guessed_mime_type
+        file_mime_type = guess_mime_type(part.file_data.display_name)
       if file_mime_type:
         file_mime_type = _normalize_mime_type(file_mime_type)
 

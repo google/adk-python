@@ -12084,16 +12084,16 @@ async def test_get_content_pdf_azure_uses_file_id(mocker):
 
 @pytest.mark.asyncio
 async def test_get_content_guess_extension_fallback(mocker):
-  """Test that guess_extension fallback is used when guess_extension returns None."""
-  import mimetypes
-
+  """Test that the extension fallback is used when no extension is known."""
   mock_file_response = mocker.create_autospec(litellm.FileObject)
   mock_file_response.id = "file-docx123"
   mock_acreate_file = AsyncMock(return_value=mock_file_response)
   mocker.patch.object(litellm, "acreate_file", new=mock_acreate_file)
 
-  # Mock mimetypes.guess_extension to simulate environment without mime db
-  mocker.patch.object(mimetypes, "guess_extension", return_value=None)
+  # Simulate a MIME table that has no extension for the type.
+  mocker.patch(
+      "google.adk.models.lite_llm.guess_file_extension", return_value=None
+  )
 
   parts = [
       types.Part.from_bytes(
