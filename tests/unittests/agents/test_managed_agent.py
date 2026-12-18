@@ -1423,3 +1423,51 @@ def test_run_async_logs_environment_summary_without_config_fields(
   expected_sent = prior_env_id or environment
   if expected_sent is not None:
     assert client.aio.interactions.calls[0]['environment'] == expected_sent
+
+
+def test_run_async_skips_request_log_builder_when_debug_disabled(
+    monkeypatch, caplog
+):
+  """ManagedAgent skips request log formatting when DEBUG is disabled."""
+  from google.adk.agents import _managed_agent
+
+  calls = 0
+  orig = _managed_agent.build_interactions_request_log
+
+  def spy(*args, **kwargs):
+    nonlocal calls
+    calls += 1
+    return orig(*args, **kwargs)
+
+  monkeypatch.setattr(_managed_agent, 'build_interactions_request_log', spy)
+
+  client = _RecordingClient([[]])
+  agent = ManagedAgent(name='mgr', agent_id='agents/a', api_client=client)
+
+  with caplog.at_level(logging.INFO, logger=_managed_agent.logger.name):
+    asyncio.run(_drain(agent._run_async_impl(_user_ctx('hi'))))
+
+  assert calls == 0
+
+
+def test_run_async_builds_request_log_when_debug_enabled(monkeypatch, caplog):
+  """ManagedAgent invokes request log formatting when DEBUG is enabled."""
+  from google.adk.agents import _managed_agent
+
+  calls = 0
+  orig = _managed_agent.build_interactions_request_log
+
+  def spy(*args, **kwargs):
+    nonlocal calls
+    calls += 1
+    return orig(*args, **kwargs)
+
+  monkeypatch.setattr(_managed_agent, 'build_interactions_request_log', spy)
+
+  client = _RecordingClient([[]])
+  agent = ManagedAgent(name='mgr', agent_id='agents/a', api_client=client)
+
+  with caplog.at_level(logging.DEBUG, logger=_managed_agent.logger.name):
+    asyncio.run(_drain(agent._run_async_impl(_user_ctx('hi'))))
+
+  assert calls == 1
