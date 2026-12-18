@@ -96,8 +96,28 @@ class ChildScanState:
   finished_after_resume: bool = False
   """Whether the child emitted a direct completion event since its last answer (or start)."""
 
+  pending_interrupts: set[str] = field(default_factory=set)
+  """Interrupts raised since the last answer, including reissued requests."""
+
   route_precedes_response: bool = False
-  """Whether the recorded route was chosen before the latest answer."""
+  """Whether the route belongs to an interrupted attempt that got an answer."""
+
+  def resolve_interrupt(self, interrupt_id: str, response: Any) -> None:
+    """Record an answer without reopening a completed alternative choice."""
+    self.resolved_ids.add(interrupt_id)
+    self.resolved_responses[interrupt_id] = response
+    if interrupt_id in self.pending_interrupts:
+      # A rerun must ask again for any answers it still needs. A late reply
+      # to an alternative from this attempt cannot invalidate its new route.
+      self.pending_interrupts.clear()
+      self.route_precedes_response = self.route is not None
+    elif self.route is not None:
+      return
+
+    # A node that does not rerun never gets to pick an edge again, so keep
+    # its route even though the output it emitted before pausing is stale.
+    self.output = None
+    self.finished_after_resume = False
 
 
 # Temporary backward-compatibility alias; remove once callers migrate.
@@ -471,14 +491,7 @@ def _reconstruct_node_states(
             schemas_by_id.pop(fr.id, None)
             if owner not in scan_states:
               scan_states[owner] = ChildScanState()
-            scan_states[owner].resolved_ids.add(fr.id)
-            # The node paused mid-run to ask this, so what it emitted earlier
-            # in the scan is not its result. Its route stays: a node that does
-            # not rerun never gets to pick an edge again.
-            scan_states[owner].route_precedes_response = True
-            scan_states[owner].output = None
-            scan_states[owner].resolved_responses[fr.id] = response_data
-            scan_states[owner].finished_after_resume = False
+            scan_states[owner].resolve_interrupt(fr.id, response_data)
 
           elif event.branch:
             # Match the branch's run ids exactly. A substring test on the raw
@@ -498,18 +511,8 @@ def _reconstruct_node_states(
                     )
                   interrupt_owners.pop(int_id, None)
                   schemas_by_id.pop(int_id, None)
-                  o_state.resolved_ids.add(int_id)
-                  # Keyed by the interrupt id, like `resolved_ids` and like
-                  # the direct branch above: the consumer looks these up as
-                  # `ctx.resume_inputs.get(interrupt_id)`. `fr.id` here is the
-                  # id of the response that came back on the branch, which is
-                  # not the interrupt it resolves.
-                  o_state.resolved_responses[int_id] = response_data
-                  # Same reason as the direct branch: the node paused mid-run
-                  # to ask this, so what it emitted earlier is not its result.
-                  o_state.route_precedes_response = True
-                  o_state.output = None
-                  o_state.finished_after_resume = False
+                  # The branch identifies the interrupt, not the reply ID.
+                  o_state.resolve_interrupt(int_id, response_data)
       continue
 
     event_node_path = (event.node_info.path if event.node_info else None) or ''
@@ -551,6 +554,7 @@ def _reconstruct_node_states(
               if owner in scan_states:
                 o_state = scan_states[owner]
                 o_state.interrupt_ids.discard(fr.id)
+                o_state.pending_interrupts.discard(fr.id)
                 if not has_event_path or is_direct_seal:
                   o_state.output = None
                   o_state.route = None
@@ -667,6 +671,7 @@ def _reconstruct_node_states(
     if interrupt_ids_to_process:
       for interrupt_id in interrupt_ids_to_process:
         child.interrupt_ids.add(interrupt_id)
+        child.pending_interrupts.add(interrupt_id)
         child.resolved_ids.discard(interrupt_id)
         child.resolved_responses.pop(interrupt_id, None)
         interrupt_owners.setdefault(interrupt_id, set()).add(owner_key)

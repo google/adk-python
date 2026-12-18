@@ -123,7 +123,10 @@ def check_interception(
     # A node that already reran with the answered interrupts and finished chose
     # to continue without the rest; fast-forward it so its side effects do not
     # run again.
-    if node.rerun_on_resume and recovered.resolved_ids:
+    if recovered.route is not None and recovered.pending_interrupts:
+      # A route flush after a new request does not complete the rerun.
+      interrupts = unresolved
+    elif node.rerun_on_resume and recovered.resolved_ids:
       has_result = (
           recovered.output is not None
           or recovered_route is not None
