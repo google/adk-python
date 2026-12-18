@@ -37,6 +37,7 @@ from google.genai import types
 from . import _error_handler as _tool_error_handler
 from ....agents._callback_metadata import CallbackType
 from ....events.event import Event
+from ....sessions.state import State
 from ....telemetry import _instrumentation
 from ....tools._confirmation_utils import apply_confirmation_gate
 from ....tools.base_tool import BaseTool
@@ -59,6 +60,8 @@ logger = logging.getLogger('google_adk.' + __name__)
 # media, and the bound also stops a self-referential result being walked
 # forever.
 _MAX_MEDIA_CONTAINER_DEPTH = 1
+
+STATE_WRITES_ATTR = '_adk_tool_state_writes'
 
 
 def _normalize_tool_result(function_result: object) -> dict[str, Any]:
@@ -398,13 +401,20 @@ def _build_response_event(
       content.parts.append(types.Part.from_text(text=result_text))
 
   # Builds the function response event.
-  return Event(
+  event = Event(
       invocation_id=invocation_context.invocation_id,
       author=_require_agent_name(invocation_context),
       content=content,
       actions=tool_context.actions,
       branch=invocation_context.branch,
   )
+  # Skip mocked contexts whose state is not a State instance.
+  state = tool_context.state
+  if isinstance(state, State):
+    accesses = state._accesses  # pylint: disable=protected-access
+    if accesses is not None:
+      setattr(event, STATE_WRITES_ATTR, accesses.writes.copy())
+  return event
 
 
 @dataclasses.dataclass

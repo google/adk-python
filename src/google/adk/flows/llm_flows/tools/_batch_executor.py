@@ -19,7 +19,9 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Callable
 from collections.abc import Coroutine
+from itertools import count
 import logging
+from threading import Lock
 from typing import Any
 from typing import TYPE_CHECKING
 from typing import TypeVar
@@ -30,6 +32,7 @@ from google.genai import types
 from ....agents.llm.task._finish_task_tool import FINISH_TASK_TOOL_NAME
 from ....events.event import Event
 from ....events.event_actions import EventActions
+from ....sessions.state import State
 from ....telemetry.tracing import trace_merged_tool_calls
 from ....telemetry.tracing import tracer
 from ....tools.base_tool import BaseTool
@@ -39,6 +42,7 @@ from ..core._utils import as_llm_agent as _as_llm_agent
 from ._caller import execute_single_prepared_call_async
 from ._caller import prepare_single
 from ._caller import PreparedFunctionCall
+from ._caller import STATE_WRITES_ATTR
 
 if TYPE_CHECKING:
   from ....agents.invocation_context import InvocationContext
@@ -127,12 +131,15 @@ def merge_parallel_function_response_events(
   return merged_event
 
 
+_NO_STATE_WRITE = object()
+
+
 def _apply_latest_state_writes(
     merged_event: Event,
     function_response_events: list[Event],
     session_state: dict[str, Any],
 ) -> None:
-  """Re-applies the latest value of list and dict keys several calls wrote.
+  """Re-applies the latest shared-state values for keys several calls wrote.
 
   Calls share the session state, so a call that reads a key after another call
   wrote it builds on that write, which merging in call order alone can drop.
@@ -140,18 +147,42 @@ def _apply_latest_state_writes(
   merged_delta = merged_event.actions.state_delta
   latest_writes: dict[str, Any] = {}
   for key in merged_delta:
-    latest = session_state.get(key)
-    if not isinstance(latest, (dict, list)):
-      continue
-    writes = [
-        event.actions.state_delta[key]
+    writers = [
+        event
         for event in function_response_events
         if key in event.actions.state_delta
     ]
-    # State stores the same object in the session and in the call's delta.
-    if len(writes) > 1 and any(write is latest for write in writes):
+    if len(writers) < 2:
+      continue
+    latest = session_state.get(key)
+    if isinstance(latest, (dict, list)) and any(
+        event.actions.state_delta[key] is latest for event in writers
+    ):
+      # State stores the same object in the session and in the call's delta.
       latest_writes[key] = latest
+      continue
+    latest_write = _latest_scalar_state_write(key, writers)
+    if latest_write is not _NO_STATE_WRITE:
+      latest_writes[key] = latest_write
   deep_merge_dicts(merged_delta, latest_writes)
+  # The merge reuses the original event when only one tool returned a result.
+  if hasattr(merged_event, STATE_WRITES_ATTR):
+    delattr(merged_event, STATE_WRITES_ATTR)
+
+
+def _latest_scalar_state_write(key: str, writers: list[Event]) -> object:
+  """Returns the latest scalar write when every writer used State."""
+  latest_write: tuple[int, Any] | None = None
+  for event in writers:
+    write = getattr(event, STATE_WRITES_ATTR, {}).get(key)
+    # Direct actions.state_delta writes keep their original call-order merge.
+    if write is None or write[1] is not event.actions.state_delta[key]:
+      return _NO_STATE_WRITE
+    if latest_write is None or latest_write[0] < write[0]:
+      latest_write = write
+  if latest_write is None or isinstance(latest_write[1], (dict, list)):
+    return _NO_STATE_WRITE
+  return latest_write[1]
 
 
 def _merge_and_trace_function_response_events(
@@ -272,6 +303,14 @@ async def execute_prepared_function_calls(
   """Runs prepared calls in parallel and merges their response events."""
   if not prepared_calls:
     return None
+
+  if len(prepared_calls) > 1:
+    lock, sequence = Lock(), count()
+    for prepared_call in prepared_calls:
+      state = prepared_call.tool_context.state
+      # Skip mocked contexts whose state is not a State instance.
+      if isinstance(state, State):
+        state._track_writes(lock, sequence)  # pylint: disable=protected-access
 
   # Create tasks for parallel execution
   tasks = [
