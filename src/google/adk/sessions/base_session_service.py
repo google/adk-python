@@ -209,6 +209,15 @@ class BaseSessionService(abc.ABC):
     session.events.append(event)
     return event
 
+  async def check_ready(self) -> None:
+    """Checks that the service can serve requests now.
+
+    The API server's `/ready` endpoint calls this. The default does nothing,
+    which suits a service with no external store. A service backed by a store
+    overrides it with one cheap round trip that creates, reads and changes no
+    session, and raises when the store cannot be reached.
+    """
+
   async def flush(self) -> None:
     """Flushes any buffered events.
 
