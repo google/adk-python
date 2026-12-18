@@ -1606,3 +1606,33 @@ async def test_parallel_node_tools_keep_their_state_per_call(
   await _run_workflow(agent)
 
   assert observed == expected
+
+
+@pytest.mark.asyncio
+async def test_run_node_accepts_minimal_invocation_context():
+  """Context.run_node works with custom invocation contexts lacking tracker hooks."""
+
+  class _MinimalInvocationContext:
+    """Minimal invocation context double without state-write tracker methods."""
+
+    def __init__(self) -> None:
+      self.session = Session(id="s", app_name="test", user_id="u")
+      self.invocation_id = "inv"
+      self.branch = None
+      self._event_queue: asyncio.Queue[Any] = asyncio.Queue()
+
+    async def _enqueue_event(self, event: Event) -> None:
+      del event
+
+    def model_copy(self, **_kwargs: Any) -> Any:
+      return self
+
+  @node
+  async def echo(node_input: str) -> str:
+    return node_input
+
+  invocation_context: Any = _MinimalInvocationContext()
+  ctx = context_lib.Context(invocation_context)
+  result = await ctx.run_node(echo, "ok")
+
+  assert result == "ok"

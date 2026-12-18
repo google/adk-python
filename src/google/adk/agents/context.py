@@ -24,6 +24,7 @@ from typing import TYPE_CHECKING
 from typing_extensions import override
 
 from ._callback_metadata import CallbackInfo
+from ._state_write_tracker import track_state_writes as _track_state_writes
 from .readonly_context import ReadonlyContext
 
 if TYPE_CHECKING:
@@ -520,7 +521,9 @@ class Context(ReadonlyContext):
     from ..workflow import _dynamic_node_scheduler
 
     # pylint: disable=protected-access
-    with self._invocation_context._track_state_writes() as child_written_keys:
+    with _track_state_writes(
+        self._invocation_context.session.state
+    ) as child_written_keys:
       try:
         return await _dynamic_node_scheduler.run_node_internal(
             self,
