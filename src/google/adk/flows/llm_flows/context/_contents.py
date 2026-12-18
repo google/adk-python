@@ -791,7 +791,12 @@ def _get_current_turn_contents(
         break
 
   if turn_start is None:
-    return []
+    if isolation_scope is None:
+      return []
+    # A scoped task's input lives outside its scope (the delegating call or
+    # `user_content`), so its first turn has no in-scope anchor. Everything in
+    # scope belongs to that turn; `_get_contents` prepends the task input.
+    turn_start = 0
   return _get_contents(
       current_branch,
       scoped_events[turn_start:],
