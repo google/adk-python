@@ -314,7 +314,7 @@ class A2aAgentExecutor(AgentExecutor):
           task_result_aggregator.process_event(e)
           await event_queue.enqueue_event(e)
 
-    await _consume_runner_with_abort(
+    rejection = await _consume_runner_with_abort(
         runner.run_async, run_request, abort_signal, _on_event
     )
     if abort_signal.is_set():
@@ -347,7 +347,15 @@ class A2aAgentExecutor(AgentExecutor):
           final_metadata[_get_adk_metadata_key(key)] = val
 
     # publish the task result event - this is final
-    if (
+    if rejection is not None and not aborted:
+      final_event = _compat.make_task_status_update_event(
+          task_id=task_id,
+          context_id=context_id,
+          status=rejection,
+          final=True,
+          metadata=final_metadata,
+      )
+    elif (
         not aborted
         and task_result_aggregator.task_state == _compat.TS_WORKING
         and task_result_aggregator.task_status_message is not None
