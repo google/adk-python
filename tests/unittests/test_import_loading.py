@@ -393,6 +393,59 @@ asyncio.run(_run_one_turn())
   )
 
 
+def test_llm_agent_turn_defers_fastapi():
+  """An LlmAgent turn without function or tool nodes does not load FastAPI.
+
+  The workflow scheduler builds every agent turn as a node, so it has to check
+  for FunctionNode and _ToolNode without importing them: their auth imports
+  bring in FastAPI's OpenAPI models.
+  """
+  assert_modules_unloaded(
+      """
+import asyncio
+
+from google.adk.agents.llm_agent import LlmAgent
+from google.adk.models.base_llm import BaseLlm
+from google.adk.models.llm_response import LlmResponse
+from google.adk.runners import InMemoryRunner
+from google.genai import types
+
+
+class _ReplyLlm(BaseLlm):
+
+  async def generate_content_async(self, llm_request, stream=False):
+    yield LlmResponse(
+        content=types.Content(role='model', parts=[types.Part(text='ok')])
+    )
+
+
+async def _run_one_turn():
+  runner = InMemoryRunner(
+      agent=LlmAgent(name='agent', model=_ReplyLlm(model='reply')),
+      app_name='app',
+  )
+  session = await runner.session_service.create_session(
+      app_name='app', user_id='user'
+  )
+  events = [
+      event
+      async for event in runner.run_async(
+          user_id='user',
+          session_id=session.id,
+          new_message=types.Content(
+              role='user', parts=[types.Part(text='hi')]
+          ),
+      )
+  ]
+  assert any(event.content and event.content.parts for event in events)
+
+
+asyncio.run(_run_one_turn())
+""",
+      ('fastapi', 'starlette'),
+  )
+
+
 def test_lazy_packages_support_star_imports():
   """Every lazy package still resolves through Python's public import syntax."""
   result = run_isolated(f"""
