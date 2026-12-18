@@ -769,7 +769,7 @@ def test_kms_client_losing_race_closes_client(monkeypatch):
   _KMS_CLIENT_CACHE.clear()
 
   mock_existing_client = MagicMock()
-  mock_new_client = MagicMock()
+  mock_new_client = MagicMock(spec=["transport"])
 
   mock_kms_module = MagicMock()
 
@@ -788,7 +788,7 @@ def test_kms_client_losing_race_closes_client(monkeypatch):
   try:
     client = _real_get_kms_client()
     assert client is mock_existing_client
-    mock_new_client.close.assert_called_once()
+    mock_new_client.transport.close.assert_called_once()
   finally:
     _KMS_CLIENT_CACHE.clear()
 

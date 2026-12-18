@@ -20,12 +20,12 @@ from google.adk.events.event_actions import EventActions
 from google.adk.events.request_input import RequestInput
 from google.adk.workflow._base_node import BaseNode
 from google.adk.workflow._errors import WorkflowDataError
-from google.adk.workflow.utils._rehydration_utils import _ChildScanState
 from google.adk.workflow.utils._rehydration_utils import _process_rehydrated_output
 from google.adk.workflow.utils._rehydration_utils import _reconstruct_node_states
 from google.adk.workflow.utils._rehydration_utils import _unwrap_response
 from google.adk.workflow.utils._rehydration_utils import _validate_resume_response
 from google.adk.workflow.utils._rehydration_utils import _wrap_response
+from google.adk.workflow.utils._rehydration_utils import ChildScanState
 from google.adk.workflow.utils._rehydration_utils import is_terminal_event
 from google.adk.workflow.utils._workflow_hitl_utils import create_request_input_event
 from google.genai import types
@@ -556,6 +556,41 @@ class TestScanNodeEvents:
         results["node_a@1"].resolved_responses["interrupt-1"] == "user answer"
     )
 
+  @staticmethod
+  def _interrupt_event(node: str, response_schema=None) -> Event:
+    event = create_request_input_event(
+        RequestInput(interrupt_id="int-1", response_schema=response_schema)
+    )
+    event.node_info = NodeInfo(path=f"/wf@1/{node}")
+    event.invocation_id = "test_id"
+    return event
+
+  @staticmethod
+  def _user_reply(value: str, branch: str | None = None) -> Event:
+    fr = types.FunctionResponse(
+        id=f"resp-{value}" if branch else "int-1",
+        name="adk_request_input",
+        response={"result": value},
+    )
+    return Event(
+        author="user",
+        branch=branch,
+        content=types.Content(parts=[types.Part(function_response=fr)]),
+        invocation_id="test_id",
+    )
+
+  @pytest.mark.parametrize("branch", [None, "wf@1.node_a@int-1"])
+  def test_scan_interrupt_id_shared_by_two_waiting_nodes_raises(self, branch):
+    events = [
+        self._interrupt_event("node_a@1"),
+        self._interrupt_event("node_b@1"),
+        self._user_reply("ok", branch),
+    ]
+    with pytest.raises(WorkflowDataError, match="Ambiguous interrupt id"):
+      _reconstruct_node_states(
+          events, "/wf@1", invocation_id="test_id", group_by_direct_child=True
+      )
+
   def test_scan_resolves_by_branch_run_id_not_substring(self):
     # The branch is a dot-joined `name@run_id` path. Matching an interrupt id
     # against it as a substring resolves any id contained in the one the branch
@@ -596,6 +631,38 @@ class TestScanNodeEvents:
 
     assert "int-10" in results["node_b@1"].resolved_ids
     assert "int-1" not in results["node_a@1"].resolved_ids
+
+  @pytest.mark.parametrize(
+      "b1,ask_b,b2",
+      [
+          ("wf@1.node_a@int-1", True, None),
+          ("wf@1.node_a@int-1", True, "wf@1.node_b@int-1"),
+          ("wf@1.node_a@int-1", False, "wf@1.node_a@int-1"),
+          (None, True, None),
+      ],
+  )
+  def test_scan_branch_resolved_interrupt_can_be_reused(self, b1, ask_b, b2):
+    """Answered ids release owner and schema without re-resolving later."""
+    done = Event(
+        node_info=NodeInfo(path="/wf@1/node_a@1"),
+        output="done-a",
+        invocation_id="test_id",
+    )
+    events = [
+        self._interrupt_event("node_a@1", {"type": "integer"}),
+        self._user_reply("1", b1),
+        done,
+        *([self._interrupt_event("node_b@1")] if ask_b else []),
+        self._user_reply("plain", b2),
+    ]
+    results = _reconstruct_node_states(
+        events, "/wf@1", invocation_id="test_id", group_by_direct_child=True
+    )
+    assert results["node_a@1"].resolved_responses == {"int-1": 1}
+    assert results["node_a@1"].output == "done-a"
+    assert results["node_a@1"].finished_after_resume is True
+    if ask_b:
+      assert results["node_b@1"].resolved_responses == {"int-1": "plain"}
 
   def test_scan_clears_output_emitted_before_the_node_paused(self):
     # What a node emitted before stopping to ask is not its result; leaving it
@@ -1511,6 +1578,8 @@ class TestScanNodeEvents:
               "INVOCATION_ABORTED",
               False,
           ),
+          ("two_owner_seal", "node_a@1", set(), None, "RuntimeError", False),
+          ("two_owner_seal", "node_b@1", {"int-a"}, ["ok"], None, False),
       ],
   )
   def test_scan_error_function_response_clears_interrupt_without_resolving(
@@ -1592,6 +1661,11 @@ class TestScanNodeEvents:
             ),
             _ev("/wf@1/node_a@1", iid="int-a"),
             _seal("int-a", "INVOCATION_ABORTED"),
+        ],
+        "two_owner_seal": [
+            _ev("/wf@1/node_a@1", iid="int-a"),
+            _ev("/wf@1/node_b@1", author="node_b", output=["ok"], iid="int-a"),
+            _seal("int-a", "RuntimeError", "/wf@1/node_a@1"),
         ],
     }
 

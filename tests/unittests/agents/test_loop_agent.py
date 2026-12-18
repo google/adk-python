@@ -18,12 +18,15 @@ from typing import AsyncGenerator
 from unittest.mock import patch
 
 from google.adk.agents.base_agent import BaseAgent
+from google.adk.agents.callback_context import CallbackContext
 from google.adk.agents.invocation_context import InvocationContext
 from google.adk.agents.loop_agent import LoopAgent
 from google.adk.agents.loop_agent import LoopAgentState
 from google.adk.apps import ResumabilityConfig
 from google.adk.events.event import Event
 from google.adk.events.event_actions import EventActions
+from google.adk.plugins.base_plugin import BasePlugin
+from google.adk.plugins.plugin_manager import PluginManager
 from google.adk.sessions.in_memory_session_service import InMemorySessionService
 from google.genai import types
 import pytest
@@ -364,3 +367,49 @@ async def test_non_resumable_loop_agent_stops_immediately_on_pause_event(
   assert testing_utils.simplify_resumable_app_events(events) == [
       (agent_1.name, f'Hello, async {agent_1.name}!'),
   ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('phase', ['before', 'after'])
+@pytest.mark.parametrize('use_plugin', [False, True])
+async def test_callback_escalation_stops_loop(
+    phase: str, use_plugin: bool
+) -> None:
+  """An action-only escalate from a callback or plugin stops the loop."""
+
+  def escalate(callback_context: CallbackContext) -> None:
+    callback_context.actions.escalate = True
+
+  class _EscalatePlugin(BasePlugin):
+
+    async def before_agent_callback(
+        self, *, agent: BaseAgent, callback_context: CallbackContext
+    ) -> None:
+      if agent.name == 'worker' and phase == 'before':
+        escalate(callback_context)
+
+    async def after_agent_callback(
+        self, *, agent: BaseAgent, callback_context: CallbackContext
+    ) -> None:
+      if agent.name == 'worker' and phase == 'after':
+        escalate(callback_context)
+
+  callback = None if use_plugin else escalate
+  child = _TestingAgent(
+      name='worker',
+      before_agent_callback=callback if phase == 'before' else None,
+      after_agent_callback=callback if phase == 'after' else None,
+  )
+  loop = LoopAgent(name='loop', sub_agents=[child], max_iterations=3)
+  ctx = await _create_parent_invocation_context('callback_escalation', loop)
+  if use_plugin:
+    ctx.plugin_manager = PluginManager(plugins=[_EscalatePlugin(name='esc')])
+
+  events = [event async for event in loop.run_async(ctx)]
+
+  # The worker runs once; a before-callback escalate does not skip its body.
+  shapes = [
+      (e.author, bool(e.content), bool(e.actions.escalate)) for e in events
+  ]
+  expected = [('worker', True, False), ('worker', False, True)]
+  assert shapes == (expected[::-1] if phase == 'before' else expected)

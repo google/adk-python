@@ -216,14 +216,17 @@ class TestBasicLlmRequestProcessor:
     assert llm_request.live_connect_config.enable_affective_dialog is None
     assert llm_request.live_connect_config.proactivity is None
 
+  @pytest.mark.parametrize(
+      'model', ['gemini-4-live', 'gemini-flash-live-preview']
+  )
   @pytest.mark.asyncio
   async def test_strips_affective_dialog_and_proactive_audio_for_gemini_4_live(
-      self,
+      self, model
   ):
     """Gemini 4+ Live drops affective_dialog and proactive_audio."""
     agent = LlmAgent(
         name='test_agent',
-        model='gemini-4-live',
+        model=model,
     )
     invocation_context = await _create_invocation_context(agent)
     invocation_context.run_config = RunConfig(
@@ -242,16 +245,22 @@ class TestBasicLlmRequestProcessor:
         proactive_audio=False
     )
 
+  @pytest.mark.parametrize(
+      'model', ['gemini-4-live', 'gemini-flash-live-preview']
+  )
   @pytest.mark.asyncio
   @pytest.mark.skipif(
       'proactive_video' not in types.ProactivityConfig.model_fields,
       reason='proactive_video requires google-genai >= 3.1.0',
   )
-  async def test_keeps_proactive_video_for_gemini_4_live(self):
-    """Gemini 4+ Live strips proactive_audio, keeping other proactivity fields."""
+  async def test_keeps_proactive_video_for_gemini_4_live(self, model):
+    """Gemini 4+ Live strips proactive_audio, keeping other proactivity fields.
+
+    A Live name with no version number counts as later than Gemini 4.
+    """
     agent = LlmAgent(
         name='test_agent',
-        model='gemini-4-live',
+        model=model,
     )
     invocation_context = await _create_invocation_context(agent)
     invocation_context.run_config = RunConfig(

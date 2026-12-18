@@ -16,8 +16,15 @@
 
 from __future__ import annotations
 
+import re
+
 from packaging.version import InvalidVersion
 from packaging.version import Version
+
+_PRE_GEMINI_3_UNNUMBERED_NAME = re.compile(
+    r'gemini-(?:(?:pro|ultra)(?:-vision)?|exp-\d+|live-2\.5-.+'
+    r'|robotics-er-1\.5-.+)'
+)
 
 
 def parse_gemini_major_version(model_name: str) -> int | None:
@@ -30,3 +37,26 @@ def parse_gemini_major_version(model_name: str) -> int | None:
     return Version(version_string).major
   except InvalidVersion:
     return None
+
+
+def is_gemini_major_or_newer(model_name: str, major: int) -> bool:
+  """Whether an extracted model name is Gemini version `major` or later.
+
+  A Gemini name with no version number, such as `gemini-flash-latest`, names a
+  current model and counts as later than every numbered version. The
+  unnumbered names that predate Gemini 3 do not.
+
+  Args:
+    model_name: The model name, without a path or provider prefix.
+    major: The lowest Gemini major version that counts.
+
+  Returns:
+    True if the model is that Gemini version or later, False otherwise.
+  """
+  version = parse_gemini_major_version(model_name)
+  if version is not None:
+    return version >= major
+  return (
+      re.match(r'gemini-[a-z]', model_name) is not None
+      and _PRE_GEMINI_3_UNNUMBERED_NAME.fullmatch(model_name) is None
+  )

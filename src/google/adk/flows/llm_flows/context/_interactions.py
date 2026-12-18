@@ -41,7 +41,7 @@ def _is_event_in_branch(current_branch: str | None, event: Event) -> bool:
   return event.branch == current_branch or not event.branch
 
 
-def _find_previous_interaction_state(
+def find_previous_interaction_state(
     events: list[Event],
     *,
     agent_name: str,
@@ -185,7 +185,7 @@ class InteractionsRequestProcessor(BaseLlmRequestProcessor):
       self, invocation_context: InvocationContext
   ) -> str | None:
     """Find the previous interaction ID from session events."""
-    interaction_id, _ = _find_previous_interaction_state(
+    interaction_id, _ = find_previous_interaction_state(
         invocation_context.session.events,
         agent_name=require_agent_name(invocation_context),
         current_branch=invocation_context.branch,
@@ -193,11 +193,15 @@ class InteractionsRequestProcessor(BaseLlmRequestProcessor):
     return interaction_id
 
 
+# Temporary backward-compatibility alias; remove once callers migrate.
+_find_previous_interaction_state = find_previous_interaction_state
+
 request_processor = InteractionsRequestProcessor()
 
 __all__ = [
     'InteractionsRequestProcessor',
     '_find_previous_interaction_state',
     '_is_event_in_branch',
+    'find_previous_interaction_state',
     'request_processor',
 ]

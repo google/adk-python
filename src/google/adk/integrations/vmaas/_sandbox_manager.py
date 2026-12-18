@@ -491,9 +491,11 @@ def _find_active_template(
     if (
         template.display_name == display_name
         and template.state == _TEMPLATE_STATE_ACTIVE
+        and template.name
     ):
       logger.info("Reusing sandbox template: %s", template.name)
-      return template.name
+      name: str = template.name
+      return name
   return None
 
 
@@ -508,7 +510,8 @@ def _is_template_active(
     if e.code == 404:
       return False
     raise
-  return template.state == _TEMPLATE_STATE_ACTIVE
+  is_active: bool = template.state == _TEMPLATE_STATE_ACTIVE
+  return is_active
 
 
 def _create_template(
@@ -527,9 +530,10 @@ def _create_template(
       poll_interval_seconds=_TEMPLATE_POLL_INTERVAL_SECONDS,
   )
   template = operation.response
-  if template is None or template.state != _TEMPLATE_STATE_ACTIVE:
+  name: str | None = template.name if template is not None else None
+  if template is None or not name or template.state != _TEMPLATE_STATE_ACTIVE:
     raise RuntimeError(
         f"Failed to create sandbox template {display_name!r}: {operation.error}"
     )
-  logger.info("Created sandbox template: %s", template.name)
-  return template.name
+  logger.info("Created sandbox template: %s", name)
+  return name

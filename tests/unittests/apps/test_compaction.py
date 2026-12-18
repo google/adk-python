@@ -3119,6 +3119,137 @@ async def test_token_threshold_compaction_scopes_to_target_isolation_scope():
   assert appended_event.isolation_scope == 'task-scope-1'
 
 
+def _branch_test_event(
+    timestamp: float, branch: str | None, part: str, invocation_id: str
+) -> Event:
+  """Builds an event whose part is `text`, `call:<id>` or `response:<id>`."""
+  kind, _, call_id = part.partition(':')
+  if kind == 'call':
+    content_part = Part(
+        function_call=types.FunctionCall(id=call_id, name='tool', args={})
+    )
+  elif kind == 'response':
+    content_part = Part(
+        function_response=types.FunctionResponse(
+            id=call_id, name='tool', response={'ok': True}
+        )
+    )
+  else:
+    content_part = Part(text=_LONG_TURN)
+  return Event(
+      timestamp=timestamp,
+      invocation_id=invocation_id,
+      author='inner',
+      branch=branch,
+      content=Content(
+          role='user' if kind == 'response' else 'model', parts=[content_part]
+      ),
+  )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ('current_branch', 'events', 'retention', 'summarized', 'bounds'),
+    [
+        pytest.param(
+            'workflow_tool@fc-1',
+            [
+                (None, 'call:fc-1', 'inv1'),
+                ('workflow_tool@fc-1', 'text', 'inv1'),
+                ('workflow_tool@fc-1', 'call:fc-2', 'inv1'),
+                ('workflow_tool@fc-1.helper_tool@fc-2', 'text', 'inv1'),
+                ('workflow_tool@fc-1', 'response:fc-2', 'inv1'),
+                (None, 'response:fc-1', 'inv1'),
+                (None, 'text', 'inv1'),
+            ],
+            1,
+            [0, 1, 2, 4, 5],
+            (1.0, 6.0),
+            id='tool_below_the_agents_own_tool_branch',
+        ),
+        pytest.param(
+            'workflow_tool@fc-1',
+            [
+                (None, 'call:fc-0', 'inv1'),
+                ('write_report@fc-0', 'text', 'inv1'),
+                (None, 'response:fc-0', 'inv1'),
+                ('workflow_tool@fc-1', 'text', 'inv1'),
+                ('workflow_tool@fc-1', 'text', 'inv1'),
+            ],
+            1,
+            [0, 2, 3],
+            (1.0, 4.0),
+            id='sibling_tool_branch',
+        ),
+        pytest.param(
+            None,
+            [
+                (None, 'text', 'inv1'),
+                (None, 'call:fc-1', 'inv1'),
+                ('write_report@fc-1', 'text', 'inv1'),
+                (None, 'text', 'inv2'),
+                (None, 'text', 'inv2'),
+            ],
+            2,
+            [0, 1],
+            (1.0, 3.0),
+            id='dropped_event_ends_the_range',
+        ),
+    ],
+)
+async def test_token_threshold_compaction_drops_tool_sub_branch_events(
+    current_branch, events, retention, summarized, bounds
+):
+  """The summarizer gets no tool sub-branch event; the summary spans them all.
+
+  Setup: an agent `inner` on `current_branch` whose session holds tool
+    sub-branch events: below its own tool branch, on a sibling tool branch,
+    or, from a call that never answered, at the end of the range.
+  Act: token-threshold compaction for that agent.
+  Assert: the summarizer gets every event in the range except the tool
+    sub-branch ones, and the summary keeps the range's first and last
+    timestamps.
+  """
+  # Arrange
+  session_events = [
+      _branch_test_event(index + 1.0, branch, part, invocation_id)
+      for index, (branch, part, invocation_id) in enumerate(events)
+  ]
+  expected_events = [session_events[index] for index in summarized]
+  summary = _create_trace_compacted_event(
+      start_ts=expected_events[0].timestamp,
+      end_ts=expected_events[-1].timestamp,
+      summary_text='inner summary',
+  )
+  summarizer = _StubSummarizer(summary)
+  config = EventsCompactionConfig(
+      summarizer=summarizer, token_threshold=10, event_retention_size=retention
+  )
+  session = Session(
+      app_name='test', user_id='u1', id='session-id', events=session_events
+  )
+
+  # Act
+  compacted = (
+      await compaction_module._run_compaction_for_token_threshold_config(
+          config=config,
+          session=session,
+          session_service=AsyncMock(spec=BaseSessionService),
+          agent=Mock(spec=BaseAgent),
+          agent_name='inner',
+          current_branch=current_branch,
+      )
+  )
+
+  # Assert
+  assert compacted is True
+  assert summarizer.called_with_events == expected_events
+  assert (
+      summary.actions.compaction.start_timestamp,
+      summary.actions.compaction.end_timestamp,
+  ) == bounds
+
+
 def test_latest_prompt_token_count_includes_parent_task_delegation_input():
   """Token estimation for a child isolation_scope includes the parent task FC args."""
   # Arrange

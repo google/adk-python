@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import concurrent.futures
+import json
 import threading
 import time
 from unittest import mock
@@ -21,11 +22,10 @@ from google.adk.tools import discovery_engine_search_tool
 from google.adk.tools.discovery_engine_search_tool import DiscoveryEngineSearchTool
 from google.adk.tools.discovery_engine_search_tool import SearchResultMode
 from google.api_core import exceptions
+import google.auth
 from google.cloud import discoveryengine_v1beta as discoveryengine
 from google.genai import types
 import pytest
-
-from google import auth
 
 
 @mock.patch(
@@ -325,7 +325,7 @@ class TestDiscoveryEngineSearchTool:
     mock_credentials.quota_project_id = "test-quota-project"
 
     with mock.patch.object(
-        auth, "default", return_value=(mock_credentials, "project")
+        google.auth, "default", return_value=(mock_credentials, "project")
     ):
       DiscoveryEngineSearchTool(
           data_store_id=(
@@ -373,7 +373,7 @@ class TestDiscoveryEngineSearchTool:
     mock_credentials.quota_project_id = "test-quota-project"
 
     with mock.patch.object(
-        auth, "default", return_value=(mock_credentials, "project")
+        google.auth, "default", return_value=(mock_credentials, "project")
     ) as mock_auth:
       tool = DiscoveryEngineSearchTool(data_store_id="test_data_store")
       result = tool.discovery_engine_search("test query")
@@ -483,6 +483,7 @@ class TestDiscoveryEngineSearchTool:
         struct_data={
             "title": "Jira Issue",
             "uri": "https://jira.example.com/123",
+            "link": "https://jira.example.com/browse/123",
             "summary": "Bug fix for login",
         },
     )
@@ -502,7 +503,9 @@ class TestDiscoveryEngineSearchTool:
     assert len(result["results"]) == 1
     assert result["results"][0]["title"] == "Jira Issue"
     assert result["results"][0]["url"] == "https://jira.example.com/123"
-    assert "Bug fix for login" in result["results"][0]["content"]
+    assert json.loads(result["results"][0]["content"]) == {
+        "summary": "Bug fix for login"
+    }
 
   @mock.patch.object(
       discoveryengine,
@@ -538,6 +541,198 @@ class TestDiscoveryEngineSearchTool:
     assert result["results"][0]["title"] == "Web Page"
     assert result["results"][0]["url"] == "https://example.com"
     assert "Relevant text here" in result["results"][0]["content"]
+
+  @pytest.mark.parametrize(
+      ("doc_fields", "expected_title", "expected_url", "expected_content"),
+      [
+          pytest.param(
+              {
+                  "derived_struct_data": {
+                      "title": 7,
+                      "link": "https://example.com",
+                      "snippets": 3,
+                      "extractive_answers": ["Extracted answer"],
+                  }
+              },
+              "",
+              "https://example.com",
+              "Extracted answer",
+              id="derived_non_sequence_snippets",
+          ),
+          pytest.param(
+              {
+                  "derived_struct_data": {
+                      "title": "Doc",
+                      "link": "https://example.com",
+                      "snippets": "not a list",
+                      "extractive_answers": ["Extracted answer"],
+                  }
+              },
+              "Doc",
+              "https://example.com",
+              "Extracted answer",
+              id="derived_string_snippets",
+          ),
+          pytest.param(
+              {
+                  "derived_struct_data": {
+                      "title": "Doc",
+                      "link": 9,
+                      "snippets": [],
+                      "extractive_answers": 5,
+                  }
+              },
+              "Doc",
+              "",
+              "",
+              id="derived_non_sequence_answers",
+          ),
+          pytest.param(
+              {
+                  "derived_struct_data": {
+                      "title": "Doc",
+                      "link": "https://example.com",
+                      "snippets": [],
+                      "extractive_answers": "not a list",
+                  }
+              },
+              "Doc",
+              "https://example.com",
+              "",
+              id="derived_string_answers",
+          ),
+          pytest.param(
+              {
+                  "struct_data": {
+                      "title": 7,
+                      "uri": 42,
+                      "link": "https://example.com",
+                      "summary": "ok",
+                  }
+              },
+              "",
+              "https://example.com",
+              '{"summary": "ok"}',
+              id="struct_non_text_uri_falls_back_to_link",
+          ),
+          pytest.param(
+              {
+                  "struct_data": {
+                      "title": 7,
+                      "uri": 42,
+                      "link": 99,
+                      "summary": "ok",
+                  }
+              },
+              "",
+              "",
+              '{"summary": "ok"}',
+              id="struct_non_text_title_uri_and_link",
+          ),
+      ],
+  )
+  @mock.patch.object(
+      discoveryengine,
+      "SearchServiceClient",
+  )
+  def test_discovery_engine_search_documents_unexpected_value_types(
+      self,
+      mock_search_client,
+      doc_fields,
+      expected_title,
+      expected_url,
+      expected_content,
+  ):
+    """Test DOCUMENTS mode skips values that are not text or lists."""
+    mock_doc = discoveryengine.Document(
+        name="projects/p/locations/l/doc3",
+        id="doc3",
+        **doc_fields,
+    )
+    mock_response = discoveryengine.SearchResponse()
+    mock_response.results = [
+        discoveryengine.SearchResponse.SearchResult(document=mock_doc)
+    ]
+    mock_search_client.return_value.search.return_value = mock_response
+
+    tool = DiscoveryEngineSearchTool(
+        data_store_id="test_data_store",
+        search_result_mode=SearchResultMode.DOCUMENTS,
+    )
+    result = tool.discovery_engine_search("test query")
+
+    assert result["status"] == "success"
+    assert result["results"][0]["title"] == expected_title
+    assert result["results"][0]["url"] == expected_url
+    assert result["results"][0]["content"] == expected_content
+
+  @mock.patch.object(
+      discoveryengine,
+      "SearchServiceClient",
+  )
+  def test_discovery_engine_search_documents_structured_nested_values(
+      self, mock_search_client
+  ):
+    """Test DOCUMENTS mode serializes nested objects and lists in struct_data."""
+    mock_doc = discoveryengine.Document(
+        name="projects/p/locations/l/doc4",
+        id="doc4",
+        struct_data={
+            "title": "Issue",
+            "uri": "https://example.com",
+            "meta": {"owner": "alice", "labels": ["p0", "bug"]},
+            "items": [{"id": 1}],
+        },
+    )
+    mock_response = discoveryengine.SearchResponse()
+    mock_response.results = [
+        discoveryengine.SearchResponse.SearchResult(document=mock_doc)
+    ]
+    mock_search_client.return_value.search.return_value = mock_response
+
+    tool = DiscoveryEngineSearchTool(
+        data_store_id="test_data_store",
+        search_result_mode=SearchResultMode.DOCUMENTS,
+    )
+    result = tool.discovery_engine_search("test query")
+
+    assert result["status"] == "success"
+    assert json.loads(result["results"][0]["content"]) == {
+        "meta": {"owner": "alice", "labels": ["p0", "bug"]},
+        "items": [{"id": 1}],
+    }
+
+  @mock.patch.object(
+      discoveryengine,
+      "SearchServiceClient",
+  )
+  def test_discovery_engine_search_chunks_keeps_uri_over_non_text_struct_uri(
+      self, mock_search_client
+  ):
+    """Test CHUNKS mode keeps the document uri when struct_data's is not text."""
+    mock_response = discoveryengine.SearchResponse()
+    mock_response.results = [
+        discoveryengine.SearchResponse.SearchResult(
+            chunk=discoveryengine.Chunk(
+                document_metadata={
+                    "title": "Test Title",
+                    "uri": "gs://test_bucket/test_file",
+                    "struct_data": {"uri": 42},
+                },
+                content="Test Content",
+            )
+        )
+    ]
+    mock_search_client.return_value.search.return_value = mock_response
+
+    tool = DiscoveryEngineSearchTool(
+        data_store_id="test_data_store",
+        search_result_mode=SearchResultMode.CHUNKS,
+    )
+    result = tool.discovery_engine_search("test query")
+
+    assert result["status"] == "success"
+    assert result["results"][0]["url"] == "gs://test_bucket/test_file"
 
   @mock.patch.object(
       discoveryengine,

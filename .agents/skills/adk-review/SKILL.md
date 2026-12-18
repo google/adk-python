@@ -86,6 +86,17 @@ Confirm the changed files pass `pre-commit run --files {paths}`.
   change** (even if optional or defaulted), because existing downstream storage
   subclasses and external backends will not persist or deserialize unknown
   fields, causing silent state loss upon reload.
+- **Extensible service interface methods (`Config` parameter)**: adding even an
+  optional parameter to an existing method on an ABC or extensible base class
+  breaks downstream subclass overrides (`bad-override`). For a new public method
+  on a parameter-list service interface (`BaseSessionService`,
+  `BaseArtifactService`, `BaseMemoryService`, `BaseCredentialService` — not
+  context/request hooks like `BasePlugin`, `BaseTool`, `BaseToolset`, or
+  `BaseLlm`) where future call options (such as pagination or filtering) are
+  expected or uncertain, prefer a flat `config: <Method>Config | None = None`
+  Pydantic `BaseModel` (`ConfigDict(extra='forbid')`), even if empty initially;
+  do not flag such an initially empty config as dead code or YAGNI, and do not
+  force empty configs onto methods that have no plausible future options.
 - **Execution and resumption**: changes to workflows, nodes, or state must stay
   compatible with the event execution lifecycle and with session resumption
   (human-in-the-loop steps and checkpoints). See the `adk-architecture` skill.

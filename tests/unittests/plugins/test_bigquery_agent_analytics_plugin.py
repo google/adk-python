@@ -14,6 +14,7 @@
 from __future__ import annotations
 
 import asyncio
+import collections
 from collections.abc import Callable
 from collections.abc import Collection
 from collections.abc import Iterator
@@ -22,6 +23,7 @@ import contextlib
 import contextvars
 import dataclasses
 import datetime
+import enum
 import functools
 import gc
 import importlib.util
@@ -39,7 +41,14 @@ import threading
 import time
 import traceback
 from types import SimpleNamespace
+from typing import Annotated
 from typing import Any
+from typing import Generic
+from typing import Literal
+from typing import NamedTuple
+from typing import NewType
+from typing import TypeVar
+from typing import Union
 from unittest import mock
 import warnings
 import weakref
@@ -51,6 +60,9 @@ from google.adk.agents.callback_context import CallbackContext
 from google.adk.agents.invocation_context import InvocationContext
 from google.adk.agents.run_config import RunConfig
 from google.adk.apps.app import App
+from google.adk.auth.auth_credential import AuthCredential
+from google.adk.auth.auth_credential import AuthCredentialTypes
+from google.adk.auth.auth_credential import OAuth2Auth
 from google.adk.events import event as event_lib
 from google.adk.events import event_actions as event_actions_lib
 from google.adk.models import base_llm
@@ -87,11 +99,20 @@ from google.cloud.bigquery import schema as bq_schema
 from google.genai import types
 from opentelemetry import trace
 import pyarrow as pa
+import pydantic
 from pydantic import BaseModel
+from pydantic import computed_field
+from pydantic import ConfigDict
 from pydantic import Field
 from pydantic import field_serializer
+from pydantic import model_serializer
+from pydantic import model_validator
+from pydantic import PlainSerializer
 from pydantic import ValidationError
+from pydantic import WrapSerializer
 import pytest
+from typing_extensions import TypeAliasType
+from typing_extensions import TypedDict
 
 from .. import testing_utils
 
@@ -11969,6 +11990,2313 @@ class TestHITLTracing:
     # on_event_callback only logs STATE_DELTA and HITL events; a regular
     # function call produces neither.
     assert mock_write_client.append_rows.call_count == 0
+
+
+# pylint: disable=redefined-outer-name
+class _NeutralCredentialCarrier(BaseModel):
+  label: str
+  item: AuthCredential
+  internal_note: str = Field(default="EXCLUDED-CARRIER-NOTE", exclude=True)
+
+
+class TestCredentialAndHitlRedaction:
+  """Verifies secret redaction for HITL auth, camelCase keys, and state."""
+
+  @pytest.mark.asyncio
+  async def test_adk_request_credential_user_response_redacts_bare_result_and_camel_case(
+      self,
+      mock_auth_default,
+      mock_bq_client,
+      mock_write_client,
+      mock_to_arrow_schema,
+      dummy_arrow_schema,
+      mock_asyncio_to_thread,
+      invocation_context,
+  ):
+    """Redacts plain result and nested auth_config inside EUC responses."""
+    _ = mock_auth_default, mock_bq_client, mock_to_arrow_schema
+    _ = mock_asyncio_to_thread
+    fake_api_key = "test-api-key-placeholder-value"
+    fake_access_token = "test-access-token-placeholder"
+    fake_nested_result_secret = "test-nested-result-secret-placeholder"
+    fake_refresh_token = "test-refresh-token-placeholder"
+    fake_verifier = "test-pkce-verifier-placeholder"
+
+    user_msg = types.Content(
+        role="user",
+        parts=[
+            types.Part(
+                function_response=types.FunctionResponse(
+                    id="euc-call-1",
+                    name="adk_request_credential",
+                    response={
+                        "credentialKey": "api_cred",
+                        "result": fake_api_key,
+                    },
+                )
+            ),
+            types.Part(
+                function_response=types.FunctionResponse(
+                    id="euc-call-2",
+                    name="adk_request_credential",
+                    response={
+                        "credentialKey": "oauth_cred",
+                        "authConfig": {
+                            "authType": "oauth2",
+                            "rawSecretField": fake_access_token,
+                        },
+                        "result": {
+                            "authType": "oauth2",
+                            "opaqueSecret": fake_nested_result_secret,
+                        },
+                    },
+                )
+            ),
+            types.Part(
+                function_response=types.FunctionResponse(
+                    id="regular-tool-1",
+                    name="fetch_profile",
+                    response={
+                        "payload": {
+                            "accessToken": fake_refresh_token,
+                            "codeVerifier": fake_verifier,
+                            "displayName": "Alice",
+                        }
+                    },
+                )
+            ),
+        ],
+    )
+
+    async with managed_plugin(
+        PROJECT_ID,
+        DATASET_ID,
+        table_id=TABLE_ID,
+        config=bigquery_agent_analytics_plugin.BigQueryLoggerConfig(
+            log_multi_modal_content=True
+        ),
+    ) as plugin:
+      await plugin.on_user_message_callback(
+          invocation_context=invocation_context,
+          user_message=user_msg,
+      )
+      llm_req = llm_request_lib.LlmRequest(
+          model="gemini-2.5-flash",
+          contents=[user_msg],
+      )
+      cb_ctx = CallbackContext(invocation_context)
+      await plugin.before_model_callback(
+          callback_context=cb_ctx,
+          llm_request=llm_req,
+      )
+      await plugin.flush()
+
+    rows = await _get_captured_rows_async(mock_write_client, dummy_arrow_schema)
+    event_types = [r["event_type"] for r in rows]
+    assert "USER_MESSAGE_RECEIVED" in event_types
+    assert "HITL_CREDENTIAL_REQUEST_COMPLETED" in event_types
+    assert "TOOL_COMPLETED" in event_types
+    assert "LLM_REQUEST" in event_types
+
+    serialized_all = json.dumps(rows, default=str)
+    assert fake_api_key not in serialized_all
+    assert fake_access_token not in serialized_all
+    assert fake_nested_result_secret not in serialized_all
+    assert fake_refresh_token not in serialized_all
+    assert fake_verifier not in serialized_all
+    assert "Alice" in serialized_all
+
+  @pytest.mark.asyncio
+  async def test_on_event_and_user_message_wf_auth_and_euc_redaction(
+      self,
+      mock_auth_default,
+      mock_bq_client,
+      mock_write_client,
+      mock_to_arrow_schema,
+      dummy_arrow_schema,
+      mock_asyncio_to_thread,
+      invocation_context,
+  ):
+    """Routes wf_auth parts to HITL credential events and redacts secrets."""
+    _ = mock_auth_default, mock_bq_client, mock_to_arrow_schema
+    _ = mock_asyncio_to_thread
+    fake_raw_cred = "test-raw-auth-credential-placeholder"
+    fake_exchanged_cred = "test-exchanged-auth-credential-placeholder"
+    fake_additional_header = "test-additional-header-secret-placeholder"
+    fake_user_secret = "test-workflow-user-token-placeholder"
+    fake_evt_euc_secret = "test-event-euc-token-placeholder"
+    fake_evt_wf_secret = "test-event-wf-token-placeholder"
+
+    wf_call_event = event_lib.Event(
+        author="agent",
+        invocation_id=invocation_context.invocation_id,
+        long_running_tool_ids={"wf_auth:billing_node"},
+        content=types.Content(
+            role="model",
+            parts=[
+                types.Part(
+                    function_call=types.FunctionCall(
+                        id="wf_auth:billing_node",
+                        name="billing_node",
+                        args={
+                            "authConfig": {
+                                "authScheme": {"type": "oauth2"},
+                                "rawAuthCredential": {
+                                    "oauth2": {"opaque": fake_raw_cred}
+                                },
+                                "exchangedAuthCredential": {
+                                    "oauth2": {"opaque": fake_exchanged_cred}
+                                },
+                                "additional_headers": {
+                                    "X-Custom-Auth": fake_additional_header
+                                },
+                            }
+                        },
+                    )
+                )
+            ],
+        ),
+    )
+    resp_event = event_lib.Event(
+        author="user",
+        invocation_id=invocation_context.invocation_id,
+        content=types.Content(
+            role="user",
+            parts=[
+                types.Part(
+                    function_response=types.FunctionResponse(
+                        id="euc-evt-1",
+                        name="adk_request_credential",
+                        response={
+                            "credentialKey": "evt_cred",
+                            "authConfig": {
+                                "authType": "oauth2",
+                                "secretValue": fake_evt_euc_secret,
+                            },
+                            "result": fake_evt_euc_secret,
+                        },
+                    )
+                ),
+                types.Part(
+                    function_response=types.FunctionResponse(
+                        id="wf_auth:billing_node",
+                        name="billing_node",
+                        response={"result": fake_evt_wf_secret},
+                    )
+                ),
+            ],
+        ),
+    )
+    user_msg = types.Content(
+        role="user",
+        parts=[
+            types.Part(
+                function_response=types.FunctionResponse(
+                    id="wf_auth:billing_node",
+                    name="billing_node",
+                    response={"result": fake_user_secret},
+                )
+            )
+        ],
+    )
+
+    async with managed_plugin(
+        PROJECT_ID, DATASET_ID, table_id=TABLE_ID
+    ) as plugin:
+      await plugin.on_event_callback(
+          invocation_context=invocation_context,
+          event=wf_call_event,
+      )
+      await plugin.on_event_callback(
+          invocation_context=invocation_context,
+          event=resp_event,
+      )
+      await plugin.on_user_message_callback(
+          invocation_context=invocation_context,
+          user_message=user_msg,
+      )
+      await plugin.flush()
+
+    rows = await _get_captured_rows_async(mock_write_client, dummy_arrow_schema)
+    req_rows = [r for r in rows if r["event_type"] == "HITL_CREDENTIAL_REQUEST"]
+    paused_rows = [r for r in rows if r["event_type"] == "TOOL_PAUSED"]
+    comp_rows = [
+        r
+        for r in rows
+        if r["event_type"] == "HITL_CREDENTIAL_REQUEST_COMPLETED"
+    ]
+    assert len(req_rows) == 1
+    assert len(paused_rows) == 1
+    assert (
+        json.loads(paused_rows[0]["attributes"])["adk"]["pause_kind"]
+        == "hitl_credential"
+    )
+    req_content = json.loads(req_rows[0]["content"])
+    assert req_content["args"]["authConfig"] == {
+        "authScheme": {"type": "oauth2"},
+        "rawAuthCredential": "[REDACTED]",
+        "exchangedAuthCredential": "[REDACTED]",
+        "additional_headers": "[REDACTED]",
+    }
+    assert len(comp_rows) == 3
+    assert "TOOL_COMPLETED" not in [r["event_type"] for r in rows]
+
+    serialized_all = json.dumps(rows, default=str)
+    for secret in (
+        fake_raw_cred,
+        fake_exchanged_cred,
+        fake_additional_header,
+        fake_user_secret,
+        fake_evt_euc_secret,
+        fake_evt_wf_secret,
+    ):
+      assert secret not in serialized_all
+    assert "evt_cred" in serialized_all
+    assert "oauth2" in serialized_all
+
+  @pytest.mark.asyncio
+  async def test_state_delta_and_session_metadata_redact_scoped_and_oauth_credentials(
+      self,
+      mock_auth_default,
+      mock_bq_client,
+      mock_write_client,
+      mock_to_arrow_schema,
+      dummy_arrow_schema,
+      mock_asyncio_to_thread,
+      invocation_context,
+  ):
+    """Redacts sensitive keys, credential models, carriers, and PEM blocks."""
+    _ = mock_auth_default, mock_bq_client, mock_to_arrow_schema
+    _ = mock_asyncio_to_thread
+
+    fake_user_key = "test-user-scoped-api-key"
+    fake_app_secret = "test-app-scoped-client-secret"
+    fake_pkce = "test-oauth-pkce-verifier-value"
+    fake_nested_pkce = "test-nested-carrier-pkce-value"
+    fake_cookie = "sid=test-session-cookie-secret"
+    fake_session_tok = "test-suffix-session-token"
+    fake_aws_secret = "test-substring-aws-secret-key"
+    fake_state_prefixed = "test-oauth-state-prefixed-value"
+    fake_namespaced = "test-namespaced-secret-value"
+    fake_unsep = "test-unseparated-secret-value"
+    fake_secrets_scalar = "test-secrets-scalar-value"
+    fake_secrets_map = "test-secrets-mapping-value"
+    fake_pem = (
+        "-----BEGIN PRIVATE KEY-----\n"
+        "FAKEKEYMATERIALONLYFORTESTING==\n"
+        "-----END PRIVATE KEY-----"
+    )
+
+    direct_cred = AuthCredential(
+        auth_type=AuthCredentialTypes.OAUTH2,
+        oauth2=OAuth2Auth(
+            client_id="public-client-id",
+            code_verifier=fake_pkce,
+        ),
+    )
+    carrier_cred = _NeutralCredentialCarrier(
+        label="keep-carrier-label",
+        item=AuthCredential(
+            auth_type=AuthCredentialTypes.OAUTH2,
+            oauth2=OAuth2Auth(
+                client_id="carrier-client-id",
+                code_verifier=fake_nested_pkce,
+            ),
+        ),
+    )
+    invocation_context.session.state.update({
+        "customer_tier": "enterprise",
+        "user:apiKey": fake_user_key,
+        "app:client_secret": fake_app_secret,
+        "adk_oauth_credential:node_1": fake_state_prefixed,
+        "a2a:access_token": fake_namespaced,
+        "mcp:api_key": fake_namespaced,
+        "oauth:client_secret": fake_namespaced,
+        "secrets": fake_secrets_scalar,
+        "neutral_cred": direct_cred,
+        "neutral_carrier": carrier_cred,
+        "neutral_headers": {
+            "Cookie": fake_cookie,
+            "session_cookie": fake_cookie,
+            "sessionToken": fake_session_tok,
+            "awsSecretAccessKey": fake_aws_secret,
+            "serviceAccountCredentials": fake_aws_secret,
+            "rawAuthCredential": fake_state_prefixed,
+            "exchangedAuthCredential": fake_state_prefixed,
+            "additional_headers": {"X-Auth": fake_state_prefixed},
+            "apikey": fake_unsep,
+            "APIKEY": fake_unsep,
+            "accesstoken": fake_unsep,
+            "refreshtoken": fake_unsep,
+            "idtoken": fake_unsep,
+            "privatekey": fake_unsep,
+            "codeverifier": fake_unsep,
+            "authcode": fake_unsep,
+            "xapikey": fake_unsep,
+            "setcookie": fake_unsep,
+            "Accept": "application/json",
+        },
+        "notes": f"cert below:\n{fake_pem}",
+    })
+
+    state_event = event_lib.Event(
+        author="agent",
+        invocation_id=invocation_context.invocation_id,
+        actions=event_actions_lib.EventActions(
+            state_delta={
+                "user:apiKey": fake_user_key,
+                "app:clientSecret": fake_app_secret,
+                "adk_oauth_credential:node_1": fake_state_prefixed,
+                "a2a:access_token": fake_namespaced,
+                "secrets": {"stripe": fake_secrets_map},
+                "payload": {
+                    "codeVerifier": fake_pkce,
+                    "cookie": fake_cookie,
+                    "session_cookie": fake_cookie,
+                    "sessionToken": fake_session_tok,
+                    "awsSecretAccessKey": fake_aws_secret,
+                    "serviceAccountCredentials": fake_aws_secret,
+                    "rawAuthCredential": fake_state_prefixed,
+                    "safeField": "keep-safe-field",
+                },
+                "safe_counter": 7,
+            }
+        ),
+    )
+
+    async with managed_plugin(
+        PROJECT_ID,
+        DATASET_ID,
+        table_id=TABLE_ID,
+        config=bigquery_agent_analytics_plugin.BigQueryLoggerConfig(
+            log_session_metadata=True
+        ),
+    ) as plugin:
+      await plugin.on_event_callback(
+          invocation_context=invocation_context,
+          event=state_event,
+      )
+      await plugin.flush()
+
+    rows = await _get_captured_rows_async(mock_write_client, dummy_arrow_schema)
+    state_rows = [r for r in rows if r["event_type"] == "STATE_DELTA"]
+    assert len(state_rows) == 1
+    attrs = json.loads(state_rows[0]["attributes"])
+    assert attrs["state_delta"]["safe_counter"] == 7
+    assert attrs["state_delta"]["user:apiKey"] == "[REDACTED]"
+    assert attrs["state_delta"]["app:clientSecret"] == "[REDACTED]"
+    assert attrs["state_delta"]["adk_oauth_credential:node_1"] == "[REDACTED]"
+    assert attrs["state_delta"]["a2a:access_token"] == "[REDACTED]"
+    assert attrs["state_delta"]["secrets"] == "[REDACTED]"
+    assert attrs["state_delta"]["payload"] == {
+        "codeVerifier": "[REDACTED]",
+        "cookie": "[REDACTED]",
+        "session_cookie": "[REDACTED]",
+        "sessionToken": "[REDACTED]",
+        "awsSecretAccessKey": "[REDACTED]",
+        "serviceAccountCredentials": "[REDACTED]",
+        "rawAuthCredential": "[REDACTED]",
+        "safeField": "keep-safe-field",
+    }
+    session_state = attrs["session_metadata"]["state"]
+    assert session_state["customer_tier"] == "enterprise"
+    assert session_state["a2a:access_token"] == "[REDACTED]"
+    assert session_state["mcp:api_key"] == "[REDACTED]"
+    assert session_state["oauth:client_secret"] == "[REDACTED]"
+    assert session_state["secrets"] == "[REDACTED]"
+    assert session_state["neutral_cred"] == "[REDACTED]"
+    assert session_state["neutral_carrier"] == {
+        "label": "keep-carrier-label",
+        "item": "[REDACTED]",
+    }
+    assert session_state["neutral_headers"]["Accept"] == "application/json"
+    for key in (
+        "Cookie",
+        "session_cookie",
+        "sessionToken",
+        "awsSecretAccessKey",
+        "serviceAccountCredentials",
+        "rawAuthCredential",
+        "exchangedAuthCredential",
+        "additional_headers",
+        "apikey",
+        "APIKEY",
+        "accesstoken",
+        "refreshtoken",
+        "idtoken",
+        "privatekey",
+        "codeverifier",
+        "authcode",
+        "xapikey",
+        "setcookie",
+    ):
+      assert session_state["neutral_headers"][key] == "[REDACTED]"
+
+    serialized_all = json.dumps(rows, default=str)
+    for secret in (
+        fake_user_key,
+        fake_app_secret,
+        fake_pkce,
+        fake_nested_pkce,
+        fake_cookie,
+        fake_session_tok,
+        fake_aws_secret,
+        fake_state_prefixed,
+        fake_namespaced,
+        fake_unsep,
+        fake_secrets_scalar,
+        fake_secrets_map,
+        "FAKEKEYMATERIALONLYFORTESTING",
+        "EXCLUDED-CARRIER-NOTE",
+    ):
+      assert secret not in serialized_all
+
+  def test_normalize_json_native_redacts_pem_and_sensitive_keys(self):
+    """Redacts PEM blocks and sensitive key spellings in JSON-native data."""
+    fake_pem = (
+        "-----BEGIN RSA PRIVATE KEY-----\n"
+        "TEXTSURFACEKEYBODY12345==\n"
+        "-----END RSA PRIVATE KEY-----"
+    )
+    # pylint: disable=protected-access
+    norm_val, _ = bigquery_agent_analytics_plugin._normalize_json_native(
+        {
+            "pem_note": f"prefix {fake_pem} suffix",
+            "user:apiKey": "NORM-USER-KEY",
+            "a2a:access_token": "NORM-A2A-TOKEN",
+            "apikey": "NORM-UNSEP-KEY",
+            "secrets": "NORM-SECRETS-VAL",
+            "sessionToken": "NORM-SESSION-TOKEN",
+            "awsSecretAccessKey": "NORM-AWS-SECRET",
+            "cookie": "NORM-COOKIE-VAL",
+            "plain": "keep-me",
+        },
+        max_len=1000,
+    )
+    # pylint: enable=protected-access
+    assert norm_val == {
+        "pem_note": "prefix [REDACTED] suffix",
+        "user:apiKey": "[REDACTED]",
+        "a2a:access_token": "[REDACTED]",
+        "apikey": "[REDACTED]",
+        "secrets": "[REDACTED]",
+        "sessionToken": "[REDACTED]",
+        "awsSecretAccessKey": "[REDACTED]",
+        "cookie": "[REDACTED]",
+        "plain": "keep-me",
+    }
+
+  def test_recursive_smart_truncate_redacts_json_embedded_pem(self):
+    """Redacts PEM blocks embedded inside JSON string blobs."""
+    fake_pem = (
+        "-----BEGIN RSA PRIVATE KEY-----\n"
+        "TEXTSURFACEKEYBODY12345==\n"
+        "-----END RSA PRIVATE KEY-----"
+    )
+    json_with_pem = json.dumps({"note": f"embedded {fake_pem}", "ok": True})
+    # pylint: disable=protected-access
+    trunc_json, _ = bigquery_agent_analytics_plugin._recursive_smart_truncate(
+        json_with_pem, 1000
+    )
+    # pylint: enable=protected-access
+    assert json.loads(trunc_json) == {"note": "embedded [REDACTED]", "ok": True}
+
+  def test_sanitize_sensitive_text_redacts_keys_headers_and_pem(self):
+    """Redacts sensitive keys, multi-cookie headers, and PEM in text."""
+    fake_pem = (
+        "-----BEGIN RSA PRIVATE KEY-----\n"
+        "TEXTSURFACEKEYBODY12345==\n"
+        "-----END RSA PRIVATE KEY-----"
+    )
+    prose = (
+        "access-token=PROSE-HYPHEN-TOK apiKey=PROSE-CAMEL-KEY "
+        "code-verifier=PROSE-PKCE-VER cookie=PROSE-COOKIE-VAL "
+        "cookies: PROSE-COOKIES-VAL "
+        f"adk_oauth_credential:node_1=PROSE-STATE-CRED {fake_pem}\n"
+        "Cookie: theme=dark; session_id=MULTI-COOKIE-SECRET; csrf=CSRF-SECRET\n"
+        "Set-Cookie: sid=SET-COOKIE-SECRET; Path=/; HttpOnly\n"
+        "Next-Header: keep-this-line"
+    )
+    # pylint: disable=protected-access
+    sanitized_prose, changed = (
+        bigquery_agent_analytics_plugin._sanitize_sensitive_text(prose, 2000)
+    )
+    # pylint: enable=protected-access
+    assert changed
+    for secret in (
+        "PROSE-HYPHEN-TOK",
+        "PROSE-CAMEL-KEY",
+        "PROSE-PKCE-VER",
+        "PROSE-COOKIE-VAL",
+        "PROSE-COOKIES-VAL",
+        "PROSE-STATE-CRED",
+        "TEXTSURFACEKEYBODY12345",
+        "MULTI-COOKIE-SECRET",
+        "CSRF-SECRET",
+        "SET-COOKIE-SECRET",
+    ):
+      assert secret not in sanitized_prose
+    assert "Next-Header: keep-this-line" in sanitized_prose
+
+  @pytest.mark.asyncio
+  async def test_external_uri_redacts_sensitive_path_segments_and_query_params(
+      self,
+  ):
+    """Redacts sensitive URI path segments and query parameter values."""
+    parser = bigquery_agent_analytics_plugin.HybridContentParser(
+        offloader=None,
+        trace_id="t",
+        span_id="s",
+        max_length=1000,
+    )
+    uri = (
+        "https://example.test/reports/credentials/q3-summary.pdf"
+        "/accessToken/URI-PATH-SECRET"
+        "/cookies/URI-COOKIES-PATH-SECRET"
+        "/apikey/URI-APIKEY-PATH-SECRET"
+        "/a2a:access_token/URI-A2A-PATH-SECRET"
+        "/temp:auth_token/URI-TEMP-SECRET"
+        "/adk_oauth_credential:n/URI-OAUTH-SECRET"
+        "/passWord/URI-PASS-SECRET"
+        "?codeVerifier=URI-PKCE-SECRET"
+        "&sessionToken=URI-SUFFIX-SECRET"
+        "&cookie=URI-COOKIE-SECRET"
+        "&secrets=URI-SECRETS-QUERY-SECRET"
+        "&a2a:access_token=URI-A2A-QUERY-SECRET"
+        "&page=2"
+    )
+    _, parts, uri_changed = await parser.parse(
+        types.Content(
+            parts=[types.Part.from_uri(file_uri=uri, mime_type="text/plain")]
+        )
+    )
+    stored_uri = parts[0]["uri"]
+    assert uri_changed
+    for secret in (
+        "URI-PATH-SECRET",
+        "URI-COOKIES-PATH-SECRET",
+        "URI-APIKEY-PATH-SECRET",
+        "URI-A2A-PATH-SECRET",
+        "URI-TEMP-SECRET",
+        "URI-OAUTH-SECRET",
+        "URI-PASS-SECRET",
+        "URI-PKCE-SECRET",
+        "URI-SUFFIX-SECRET",
+        "URI-COOKIE-SECRET",
+        "URI-SECRETS-QUERY-SECRET",
+        "URI-A2A-QUERY-SECRET",
+    ):
+      assert secret not in stored_uri
+    assert "/reports/credentials/q3-summary.pdf/" in stored_uri
+    assert "page=2" in stored_uri
+
+  def test_serialize_part_model_redacts_escaped_sensitive_keys(self):
+    """Redacts escaped sensitive keys in serialized part models."""
+    parser = bigquery_agent_analytics_plugin.HybridContentParser(
+        offloader=None,
+        trace_id="t",
+        span_id="s",
+        max_length=1000,
+    )
+    part_model = types.FunctionResponse(
+        name="lookup",
+        response={
+            "code%56erifier": "PART-ENCODED-PKCE-SECRET",
+            "session\\u0054oken": "PART-ENCODED-SESSION-SECRET",
+            "service%41ccountCredentials": "PART-ENCODED-CREDS-SECRET",
+            "passWord": "PART-CAMEL-PASSWORD-SECRET",
+            "safeLabel": "keep-part-label",
+        },
+    )
+    # pylint: disable=protected-access
+    serialized_part, part_lost = parser._serialize_part_model(part_model)
+    # pylint: enable=protected-access
+    assert part_lost
+    assert serialized_part["response"] == {
+        "code%56erifier": "[REDACTED]",
+        "session\\u0054oken": "[REDACTED]",
+        "service%41ccountCredentials": "[REDACTED]",
+        "passWord": "[REDACTED]",
+        "safeLabel": "keep-part-label",
+    }
+
+  def test_recursive_smart_truncate_preserves_serializers_on_credential_carrier(
+      self,
+  ):
+    """Preserves Pydantic serializers while masking nested credentials."""
+    cred = AuthCredential(
+        auth_type=AuthCredentialTypes.OAUTH2,
+        oauth2=OAuth2Auth(client_id="cid", code_verifier="CARRIER-PKCE-SECRET"),
+        opaque_extra="CARRIER-OPAQUE-EXTRA-SECRET",
+    )
+
+    class _SerializedCarrier(BaseModel):
+      masked_by_field: str
+      masked_by_plain: Annotated[str, PlainSerializer(lambda _: "PLAIN-MASKED")]
+      direct: AuthCredential
+      in_list: list[AuthCredential]
+      in_dict: dict[str, AuthCredential]
+
+      @field_serializer("masked_by_field")
+      def _mask_field(self, _: str) -> str:
+        return "FIELD-MASKED"
+
+      @computed_field
+      @property
+      def summary(self) -> str:
+        return "COMPUTED-OK"
+
+    class _ModelSerializerCarrier(BaseModel):
+      sibling: str
+      cred_item: AuthCredential
+
+      @model_serializer(mode="wrap")
+      def _ser(self, handler):
+        out = handler(self)
+        out["sibling"] = "MODEL-SER-MASKED"
+        return out
+
+    class _RenamingModelSerializerCarrier(BaseModel):
+      sibling: str
+      cred_item: AuthCredential
+
+      @model_serializer
+      def _ser(self):
+        return {
+            "sibling": "KEEP-SIBLING",
+            "renamed_cred": self.cred_item.model_dump(),
+        }
+
+    carrier = _SerializedCarrier(
+        masked_by_field="RAW-FIELD-SECRET",
+        masked_by_plain="RAW-PLAIN-SECRET",
+        direct=cred,
+        in_list=[cred],
+        in_dict={"k": cred},
+    )
+    # pylint: disable=protected-access
+    out, trunc = bigquery_agent_analytics_plugin._recursive_smart_truncate(
+        carrier, 1000
+    )
+    assert trunc is False
+    assert out == {
+        "masked_by_field": "FIELD-MASKED",
+        "masked_by_plain": "PLAIN-MASKED",
+        "direct": "[REDACTED]",
+        "in_list": ["[REDACTED]"],
+        "in_dict": {"k": "[REDACTED]"},
+        "summary": "COMPUTED-OK",
+    }
+    assert "RAW-FIELD-SECRET" not in json.dumps(out)
+    assert "RAW-PLAIN-SECRET" not in json.dumps(out)
+    assert "CARRIER-OPAQUE-EXTRA-SECRET" not in json.dumps(out)
+
+    wrapped, _ = bigquery_agent_analytics_plugin._recursive_smart_truncate(
+        _ModelSerializerCarrier(sibling="RAW-SIBLING-SECRET", cred_item=cred),
+        1000,
+    )
+    assert wrapped == {
+        "sibling": "MODEL-SER-MASKED",
+        "cred_item": "[REDACTED]",
+    }
+
+    renamed, _ = bigquery_agent_analytics_plugin._recursive_smart_truncate(
+        _RenamingModelSerializerCarrier(sibling="RAW", cred_item=cred),
+        1000,
+    )
+    assert renamed == "[REDACTED]"
+
+    class _OverwriteSiblingSerializer(BaseModel):
+      sibling: str
+      cred_item: AuthCredential
+
+      @model_serializer
+      def _ser(self):
+        return {
+            "sibling": self.cred_item.model_dump(),
+            "other": "safe",
+        }
+
+    overwritten, _ = bigquery_agent_analytics_plugin._recursive_smart_truncate(
+        _OverwriteSiblingSerializer(sibling="safe", cred_item=cred), 1000
+    )
+    assert overwritten == "[REDACTED]"
+    assert "CARRIER-OPAQUE-EXTRA-SECRET" not in json.dumps(overwritten)
+
+    class _AliasSwapModelSerializer(BaseModel):
+      cred: AuthCredential = Field(alias="note")
+      note: str = Field(alias="memo")
+
+      @model_serializer
+      def _ser(self):
+        return {"note": self.cred.model_dump(), "memo": self.note}
+
+    swapped, _ = bigquery_agent_analytics_plugin._recursive_smart_truncate(
+        _AliasSwapModelSerializer(note=cred, memo="hi"), 1000
+    )
+    assert swapped == "[REDACTED]"
+    assert "CARRIER-OPAQUE-EXTRA-SECRET" not in json.dumps(swapped)
+
+    @pydantic.dataclasses.dataclass(config=ConfigDict(serialize_by_alias=True))
+    class _AliasedPydanticDc:
+      cred: AuthCredential = Field(alias="note")
+      note: str = Field(alias="memo")
+
+    class _DcHolder(BaseModel):
+      dc: _AliasedPydanticDc
+
+    dc_out, _ = bigquery_agent_analytics_plugin._recursive_smart_truncate(
+        _DcHolder(dc=_AliasedPydanticDc(note=cred, memo="hi")), 1000
+    )
+    assert dc_out == {"dc": {"note": "[REDACTED]", "memo": "hi"}}
+    assert "CARRIER-OPAQUE-EXTRA-SECRET" not in json.dumps(dc_out)
+
+    class _ComputedModelSerializer(BaseModel):
+      label: str = "safe"
+
+      @computed_field
+      @property
+      def auth_info(self) -> AuthCredential:
+        return cred
+
+      @model_serializer
+      def _ser(self):
+        return {"renamed": self.auth_info.model_dump(), "label": self.label}
+
+    class _ComputedNonDictSerializer(BaseModel):
+
+      @computed_field
+      @property
+      def auth_info(self) -> AuthCredential:
+        return cred
+
+      @model_serializer
+      def _ser(self):
+        return [self.auth_info.model_dump()]
+
+    comp_dict, _ = bigquery_agent_analytics_plugin._recursive_smart_truncate(
+        _ComputedModelSerializer(), 1000
+    )
+    assert comp_dict == "[REDACTED]"
+    comp_list, _ = bigquery_agent_analytics_plugin._recursive_smart_truncate(
+        _ComputedNonDictSerializer(), 1000
+    )
+    assert comp_list == "[REDACTED]"
+
+    class _ExcludedInner(BaseModel):
+      hidden: AuthCredential = Field(exclude=True)
+      safe: str = "ok"
+
+    class _OuterEmitsExcluded(BaseModel):
+      inner: _ExcludedInner
+
+      @model_serializer
+      def _ser(self):
+        return {"leaked": self.inner.hidden.model_dump()}
+
+    excl_out, _ = bigquery_agent_analytics_plugin._recursive_smart_truncate(
+        _OuterEmitsExcluded(inner=_ExcludedInner(hidden=cred)), 1000
+    )
+    assert excl_out == "[REDACTED]"
+    assert "CARRIER-OPAQUE-EXTRA-SECRET" not in json.dumps(excl_out)
+
+    class _DequeCarrier(BaseModel):
+      items: collections.deque[Any]
+
+      @field_serializer("items")
+      def _ser_items(self, v: collections.deque[Any]) -> list[Any]:
+        return [
+            x.model_dump(warnings=False) if isinstance(x, BaseModel) else x
+            for x in v
+        ]
+
+    deque_out, _ = bigquery_agent_analytics_plugin._recursive_smart_truncate(
+        _DequeCarrier(items=collections.deque([cred, "keep"])), 1000
+    )
+    assert deque_out == {"items": ["[REDACTED]", "keep"]}
+    assert "CARRIER-OPAQUE-EXTRA-SECRET" not in json.dumps(deque_out)
+
+    class _OverwriteDictKeySerializer(BaseModel):
+      data: dict[str, Any]
+
+      @field_serializer("data")
+      def _ser_data(self, v: dict[str, Any]) -> dict[str, Any]:
+        return {"label": v["cred"].model_dump()}
+
+    dict_overwrite, _ = (
+        bigquery_agent_analytics_plugin._recursive_smart_truncate(
+            _OverwriteDictKeySerializer(data={"cred": cred, "label": "safe"}),
+            1000,
+        )
+    )
+    assert dict_overwrite == {"data": {"label": "[REDACTED]"}}
+    assert "CARRIER-OPAQUE-EXTRA-SECRET" not in json.dumps(dict_overwrite)
+
+    class _InnerWithCred(BaseModel):
+      cred: AuthCredential
+      label: str = "ok"
+
+    class _OuterFieldSerializerRenames(BaseModel):
+      inner: _InnerWithCred
+
+      @field_serializer("inner")
+      def _ser_inner(self, v: _InnerWithCred) -> dict[str, Any]:
+        return {"renamed": v.cred.model_dump(), "label": v.label}
+
+    renamed_inner, _ = (
+        bigquery_agent_analytics_plugin._recursive_smart_truncate(
+            _OuterFieldSerializerRenames(inner=_InnerWithCred(cred=cred)), 1000
+        )
+    )
+    assert renamed_inner == {"inner": "[REDACTED]"}
+    assert "CARRIER-OPAQUE-EXTRA-SECRET" not in json.dumps(renamed_inner)
+
+    class _FieldEmitsExcluded(BaseModel):
+      hidden: AuthCredential = Field(exclude=True)
+      label: str = "ok"
+
+      @field_serializer("label")
+      def _ser_label(self, _: str) -> dict[str, Any]:
+        return self.hidden.model_dump()
+
+    field_excl, _ = bigquery_agent_analytics_plugin._recursive_smart_truncate(
+        _FieldEmitsExcluded(hidden=cred), 1000
+    )
+    assert field_excl == "[REDACTED]"
+    assert "CARRIER-OPAQUE-EXTRA-SECRET" not in json.dumps(field_excl)
+
+    class _SafeStrToListSerializer(BaseModel):
+      tags: str
+
+      @field_serializer("tags")
+      def _ser_tags(self, v: str) -> list[str]:
+        return v.split(",")
+
+    safe_tags, _ = bigquery_agent_analytics_plugin._recursive_smart_truncate(
+        _SafeStrToListSerializer(tags="a,b"), 1000
+    )
+    # pylint: enable=protected-access
+    assert safe_tags == {"tags": ["a", "b"]}
+
+  def test_recursive_smart_truncate_handles_deep_and_cyclic_credential_models(
+      self,
+  ):
+    """Masks deep credentials and handles cyclic models without hanging."""
+    deep_cred = AuthCredential(
+        auth_type=AuthCredentialTypes.OAUTH2,
+        oauth2=OAuth2Auth(client_id="cid"),
+        opaque_extra="DEEP-EXTRA-SECRET",
+    )
+    nested: Any = deep_cred
+    for _ in range(30):
+      nested = {"wrap": nested}
+
+    too_deep: Any = {"leaf": "ok"}
+    for _ in range(bigquery_agent_analytics_plugin._MAX_SANITIZE_DEPTH + 5):
+      too_deep = {"wrap": too_deep}
+
+    class _AnyHolder(BaseModel):
+      payload: Any
+      cred: AuthCredential | None = None
+
+    class _TypedCyclic(BaseModel):
+      child: Any = None
+
+    # Deep (>20, <50) credential inside a BaseModel must still be masked.
+    # pylint: disable=protected-access
+    deep_out, deep_trunc = (
+        bigquery_agent_analytics_plugin._recursive_smart_truncate(
+            _AnyHolder(payload=nested), 1000
+        )
+    )
+    assert deep_trunc is False
+    assert "DEEP-EXTRA-SECRET" not in json.dumps(deep_out)
+
+    # Exceeding _MAX_SANITIZE_DEPTH preserves [MAX_DEPTH_EXCEEDED] sentinel.
+    over_deep_out, over_deep_trunc = (
+        bigquery_agent_analytics_plugin._recursive_smart_truncate(
+            _AnyHolder(payload=too_deep), 1000
+        )
+    )
+    assert over_deep_trunc is True
+    assert "[MAX_DEPTH_EXCEEDED]" in json.dumps(over_deep_out)
+    assert "[UNPARSEABLE_JSON_BLOB]" not in json.dumps(over_deep_out)
+
+    # Two-way cyclic list inside BaseModel preserves [CIRCULAR_REFERENCE].
+    cyc_list: list[Any] = []
+    cyc_list.extend([cyc_list, cyc_list])
+    cyc_out, cyc_trunc = (
+        bigquery_agent_analytics_plugin._recursive_smart_truncate(
+            _AnyHolder(payload=cyc_list, cred=deep_cred), 1000
+        )
+    )
+    assert cyc_trunc is False
+    assert cyc_out == {
+        "payload": ["[CIRCULAR_REFERENCE]", "[CIRCULAR_REFERENCE]"],
+        "cred": "[REDACTED]",
+    }
+    assert "DEEP-EXTRA-SECRET" not in json.dumps(cyc_out)
+
+    # Mutually referencing BaseModels preserve [CIRCULAR_REFERENCE] without
+    # flagging truncation.
+    m1 = _TypedCyclic()
+    m2 = _TypedCyclic(child=m1)
+    m1.child = m2
+    mutual_out, mutual_trunc = (
+        bigquery_agent_analytics_plugin._recursive_smart_truncate(m1, 1000)
+    )
+    # pylint: enable=protected-access
+    assert mutual_trunc is False
+    assert mutual_out == {"child": {"child": "[CIRCULAR_REFERENCE]"}}
+
+  def test_mask_credential_values_shares_budget_and_safe_cache(self):
+    """Shared budget and safe_min_depth prevent O(N*M) fallback stalls."""
+    shared_list = [{"x": i} for i in range(5000)]
+
+    class _DroppingSerializerModel(BaseModel):
+      data: dict[str, Any]
+
+      @field_serializer("data")
+      def _drop(self, v: dict[str, Any]) -> dict[str, Any]:
+        return {"keep": v["keep"]}
+
+    class _RenamingSerializerModel(BaseModel):
+      data: dict[str, Any]
+
+      @field_serializer("data")
+      def _rename(self, v: dict[str, Any]) -> dict[str, Any]:
+        return {"renamed_keep": v["keep"]}
+
+    class _FrozensetListModel(BaseModel):
+      items: list[Any]
+
+    wide_dict: dict[str, Any] = {"keep": "ok"}
+    for i in range(1000):
+      wide_dict[f"k{i}"] = shared_list
+
+    # pylint: disable=protected-access
+    t0 = time.monotonic()
+    drop_budget = [bigquery_agent_analytics_plugin._MAX_SANITIZE_NODES]
+    dropped, drop_trunc = (
+        bigquery_agent_analytics_plugin._recursive_smart_truncate(
+            _DroppingSerializerModel(data=wide_dict), 1000, budget=drop_budget
+        )
+    )
+    assert dropped == {"data": {"keep": "ok"}}
+    assert drop_trunc is False
+    assert (
+        drop_budget[0]
+        > bigquery_agent_analytics_plugin._MAX_SANITIZE_NODES - 5000
+    )
+
+    renamed, rename_trunc = (
+        bigquery_agent_analytics_plugin._recursive_smart_truncate(
+            _RenamingSerializerModel(data=wide_dict), 1000
+        )
+    )
+    assert renamed == {"data": {"renamed_keep": "ok"}}
+    assert rename_trunc is False
+
+    shared_fs = frozenset(tuple((i,) for i in range(5000)))
+    fs_out, fs_trunc = (
+        bigquery_agent_analytics_plugin._recursive_smart_truncate(
+            _FrozensetListModel(items=[shared_fs] * 1000), 1000
+        )
+    )
+    assert fs_trunc is True
+    assert len(fs_out["items"]) == 1000
+    assert time.monotonic() - t0 < 5.0
+
+    # Distinct containers exhaust a tight shared budget instead of resetting it.
+    distinct_sets = [frozenset((i, i + 1)) for i in range(100)]
+    tight_budget = [40]
+    bounded_out, bounded_trunc = (
+        bigquery_agent_analytics_plugin._recursive_smart_truncate(
+            _FrozensetListModel(items=distinct_sets),
+            1000,
+            budget=tight_budget,
+        )
+    )
+    # pylint: enable=protected-access
+    assert bounded_trunc is True
+    assert tight_budget[0] <= 0
+    assert "[SANITIZE_BUDGET_EXCEEDED]" in json.dumps(bounded_out)
+
+  def test_serialize_part_model_masks_live_credential_in_function_response(
+      self,
+  ):
+    """Masks live AuthCredential models inside non-EUC function responses."""
+    cred = AuthCredential(
+        auth_type=AuthCredentialTypes.OAUTH2,
+        oauth2=OAuth2Auth(client_id="cid", access_token="PART-ACCESS-SECRET"),
+        opaque_extra="PART-OPAQUE-EXTRA-SECRET",
+    )
+    parser = bigquery_agent_analytics_plugin.HybridContentParser(
+        offloader=None, trace_id="trace-1", span_id="span-1", max_length=1000
+    )
+    part_model = types.FunctionResponse(
+        name="custom_tool",
+        response={"item": cred, "label": "keep-label"},
+    )
+    # pylint: disable=protected-access
+    serialized_part, _ = parser._serialize_part_model(part_model)
+    colliding_part = types.FunctionResponse(
+        name="custom_tool",
+        response={"nested": {"1": "safe", 1: cred}},
+    )
+    colliding_out, _ = parser._serialize_part_model(colliding_part)
+    colliding_dict_part = types.FunctionResponse(
+        name="custom_tool",
+        response={"nested": {"1": {"a": "safe"}, 1: cred}},
+    )
+    colliding_dict_out, _ = parser._serialize_part_model(colliding_dict_part)
+    # pylint: enable=protected-access
+    assert serialized_part["response"] == {
+        "item": "[REDACTED]",
+        "label": "keep-label",
+    }
+    assert "PART-OPAQUE-EXTRA-SECRET" not in json.dumps(serialized_part)
+    assert "PART-ACCESS-SECRET" not in json.dumps(serialized_part)
+    assert colliding_out["response"] == {"nested": {"1": "[REDACTED]"}}
+    assert "PART-OPAQUE-EXTRA-SECRET" not in json.dumps(colliding_out)
+    assert "PART-ACCESS-SECRET" not in json.dumps(colliding_out)
+    assert "PART-OPAQUE-EXTRA-SECRET" not in json.dumps(colliding_dict_out)
+    assert "PART-ACCESS-SECRET" not in json.dumps(colliding_dict_out)
+
+  def test_serialize_part_model_does_not_halve_node_budget(self, monkeypatch):
+    """Keeps separate node budgets for credential masking and truncation."""
+    monkeypatch.setattr(
+        bigquery_agent_analytics_plugin, "_MAX_SANITIZE_NODES", 50
+    )
+    parser = bigquery_agent_analytics_plugin.HybridContentParser(
+        offloader=None, trace_id="trace-1", span_id="span-1", max_length=1000
+    )
+    part_model = types.FunctionResponse(
+        name="custom_tool",
+        response={"items": list(range(30))},
+    )
+    oversized_part = types.FunctionResponse(
+        name="custom_tool",
+        response={"items": list(range(60))},
+    )
+    # pylint: disable=protected-access
+    serialized_part, content_lost = parser._serialize_part_model(part_model)
+    oversized_out, oversized_lost = parser._serialize_part_model(oversized_part)
+    # pylint: enable=protected-access
+    assert content_lost is False
+    assert serialized_part["response"] == {"items": list(range(30))}
+    assert oversized_lost is True
+    assert oversized_out.get("response") != {"items": list(range(60))}
+
+  def test_sanitize_credential_response_unwraps_str_subclass_and_nested_result(
+      self,
+  ):
+    """Sanitizes nested mapping results and unwraps str-subclass keys."""
+
+    class _SpoofStr(str):
+
+      def __eq__(self, other: object) -> bool:
+        return False
+
+      def __hash__(self) -> int:
+        return super().__hash__()
+
+    payload = {
+        _SpoofStr("credentialKey"): "cred_1",
+        _SpoofStr("result"): {
+            _SpoofStr("authType"): "oauth2",
+            "secret_token": "NESTED-RESULT-SECRET",
+        },
+        "other": "TOP-LEVEL-SECRET",
+    }
+    sanitized = _callback_helpers.sanitize_credential_response(payload)
+    assert sanitized == {
+        "credentialKey": "cred_1",
+        "result": {
+            "authType": "oauth2",
+            "secret_token": "[REDACTED]",
+        },
+        "other": "[REDACTED]",
+    }
+
+  def test_response_text_key_rejects_sensitive_namespaced_and_camel_case_keys(
+      self,
+  ):
+    """Skips response_text_key summary when the key is sensitive."""
+    for key in ("accessToken", "a2a:access_token", "apikey", "secrets"):
+      plugin = _make_offline_plugin(
+          bigquery_agent_analytics_plugin.BigQueryLoggerConfig(
+              response_text_key=key
+          )
+      )
+      # pylint: disable=protected-access
+      summary = plugin._extract_structured_response_summary(
+          {key: "SENSITIVE-VALUE"}
+      )
+      # pylint: enable=protected-access
+      assert summary is None
+
+  def test_recursive_smart_truncate_short_circuits_credential_models(self):
+    """Redacts credential models directly without invoking model_dump."""
+
+    class _CustomDumpCredential(AuthCredential):
+
+      def model_dump(self, *args, **kwargs):
+        raise AssertionError("model_dump must not run on credential models")
+
+    sub_cred = _CustomDumpCredential(
+        auth_type=AuthCredentialTypes.OAUTH2,
+        oauth2=OAuth2Auth(client_id="cid", code_verifier="SUB-CRED-SECRET"),
+    )
+    plain_cred = AuthCredential(
+        auth_type=AuthCredentialTypes.OAUTH2,
+        oauth2=OAuth2Auth(client_id="cid", code_verifier="PLAIN-CRED-SECRET"),
+    )
+    # pylint: disable=protected-access
+    sub_out, sub_trunc = (
+        bigquery_agent_analytics_plugin._recursive_smart_truncate(
+            sub_cred, 1000
+        )
+    )
+    short_out, short_trunc = (
+        bigquery_agent_analytics_plugin._recursive_smart_truncate(plain_cred, 5)
+    )
+    # pylint: enable=protected-access
+    assert sub_out == "[REDACTED]"
+    assert not sub_trunc
+    assert short_out == "[REDACTED]"
+    assert not short_trunc
+
+  def test_recursive_smart_truncate_redacts_secret_before_or_after_colon(self):
+    """Redacts namespaced keys whether the secret sits before or after ':'."""
+    # pylint: disable=protected-access
+    out, trunc = bigquery_agent_analytics_plugin._recursive_smart_truncate(
+        {
+            "api_key:prod": "PREFIX-API-KEY-SECRET",
+            "secret:stripe": "PREFIX-STRIPE-SECRET",
+            "password:db": "PREFIX-DB-PASSWORD",
+            "access_token:prod": "PREFIX-ACCESS-TOKEN",
+            "a2a:token": "SUFFIX-A2A-TOKEN",
+            "user:api_key:prod": "MIDDLE-API-KEY-SECRET",
+            "service:status": "ok",
+            "app:prompt_token_count": 42,
+        },
+        1000,
+    )
+    # pylint: enable=protected-access
+    assert not trunc
+    assert out == {
+        "api_key:prod": "[REDACTED]",
+        "secret:stripe": "[REDACTED]",
+        "password:db": "[REDACTED]",
+        "access_token:prod": "[REDACTED]",
+        "a2a:token": "[REDACTED]",
+        "user:api_key:prod": "[REDACTED]",
+        "service:status": "ok",
+        "app:prompt_token_count": 42,
+    }
+
+  @pytest.mark.parametrize(
+      "shape",
+      [
+          "str",
+          "model",
+          "stdlib_dc",
+          "pydantic_dc",
+          "dict",
+          "list",
+          "set",
+          "frozenset_in_dict",
+          "unknown",
+      ],
+  )
+  def test_mask_credential_values_fails_closed_for_serializer_dump_across_live_shapes(
+      self, shape: str
+  ):
+    """Fails closed when a serializer emits a credential dump for any shape."""
+    cred = AuthCredential(
+        auth_type=AuthCredentialTypes.OAUTH2,
+        oauth2=OAuth2Auth(client_id="cid", access_token="SHAPE-TOKEN-SECRET"),
+        opaque_extra="SHAPE-EXTRA-SECRET",
+    )
+
+    class _InnerModel(BaseModel):
+      opaque_extra: str = "safe"
+
+    @dataclasses.dataclass
+    class _StdlibDc:
+      opaque_extra: str = "safe"
+
+    @pydantic.dataclasses.dataclass
+    class _PydanticDc:
+      opaque_extra: str = "safe"
+
+    class _Unknown:
+      pass
+
+    targets: dict[str, Any] = {
+        "str": "plain",
+        "model": _InnerModel(),
+        "stdlib_dc": _StdlibDc(),
+        "pydantic_dc": _PydanticDc(),
+        "dict": {"a": "safe"},
+        "list": ["a", "b"],
+        "set": {"a"},
+        "frozenset_in_dict": {"tags": frozenset({"a"})},
+        "unknown": _Unknown(),
+    }
+
+    class _ListDumpCarrier(BaseModel):
+      model_config = ConfigDict(arbitrary_types_allowed=True)
+      cred: AuthCredential
+      target: Any
+
+      @field_serializer("target")
+      def _ser_target(self, _: Any) -> Any:
+        if shape == "frozenset_in_dict":
+          return {"tags": [self.cred.model_dump()]}
+        return [self.cred.model_dump()]
+
+    class _DictDumpCarrier(BaseModel):
+      model_config = ConfigDict(arbitrary_types_allowed=True)
+      cred: AuthCredential
+      target: Any
+
+      @field_serializer("target")
+      def _ser_target(self, _: Any) -> Any:
+        if shape == "frozenset_in_dict":
+          return {"tags": self.cred.model_dump()}
+        return self.cred.model_dump()
+
+    for carrier_cls in (_ListDumpCarrier, _DictDumpCarrier):
+      carrier = carrier_cls(cred=cred, target=targets[shape])
+      # pylint: disable=protected-access
+      out, trunc = bigquery_agent_analytics_plugin._recursive_smart_truncate(
+          carrier, 1000
+      )
+      # pylint: enable=protected-access
+      assert trunc is False
+      assert "SHAPE-EXTRA-SECRET" not in json.dumps(out)
+      assert "SHAPE-TOKEN-SECRET" not in json.dumps(out)
+      if shape == "frozenset_in_dict":
+        assert out == {"cred": "[REDACTED]", "target": {"tags": "[REDACTED]"}}
+      else:
+        assert out == {"cred": "[REDACTED]", "target": "[REDACTED]"}
+
+  def test_mask_credential_values_redacts_non_container_dump_and_dict_overwrites(
+      self,
+  ):
+    """Redacts non-container dumps, colliding JSON keys, and overwrites."""
+    cred = AuthCredential(
+        auth_type=AuthCredentialTypes.OAUTH2,
+        oauth2=OAuth2Auth(client_id="cid", access_token="OVERWRITE-TOKEN"),
+        opaque_extra="OVERWRITE-EXTRA-SECRET",
+    )
+
+    class _StringifyingCredCarrier(BaseModel):
+      cred: AuthCredential
+
+      @model_serializer
+      def _ser(self) -> str:
+        return f"leaked={self.cred.oauth2.access_token}"
+
+    str_carrier = _StringifyingCredCarrier(cred=cred)
+    str_masked, str_trunc = _callback_helpers.mask_credential_values(
+        str_carrier, str_carrier.model_dump(warnings=False), max_depth=20
+    )
+    assert str_trunc is False
+    assert str_masked == "[REDACTED]"
+
+    parser = bigquery_agent_analytics_plugin.HybridContentParser(
+        offloader=None, trace_id="t", span_id="s", max_length=1000
+    )
+    # pylint: disable=protected-access
+    partial_overlap_part = types.FunctionResponse(
+        name="custom_tool",
+        response={"nested": {"1": {"opaque_extra": "safe"}, 1: cred}},
+    )
+    partial_out, _ = parser._serialize_part_model(partial_overlap_part)
+    assert "OVERWRITE-EXTRA-SECRET" not in json.dumps(partial_out)
+    assert "OVERWRITE-TOKEN" not in json.dumps(partial_out)
+    assert partial_out["response"] == {"nested": {"1": "[REDACTED]"}}
+
+    cred_json_keys = {
+        k: dict.fromkeys(v, "x") if isinstance(v, dict) else "x"
+        for k, v in cred.model_dump(exclude_none=True, mode="json").items()
+    }
+    exact_overlap_part = types.FunctionResponse(
+        name="custom_tool",
+        response={"nested": {"1": cred_json_keys, 1: cred}},
+    )
+    exact_out, _ = parser._serialize_part_model(exact_overlap_part)
+    assert "OVERWRITE-EXTRA-SECRET" not in json.dumps(exact_out)
+    assert "OVERWRITE-TOKEN" not in json.dumps(exact_out)
+    assert exact_out["response"] == {"nested": {"1": "[REDACTED]"}}
+
+    class _DictOverwriteCarrier(BaseModel):
+      data: dict[str, Any]
+
+      @field_serializer("data")
+      def _ser_data(self, v: dict[str, Any]) -> dict[str, Any]:
+        return {"label": v["cred"].model_dump()}
+
+    partial_dict_out, _ = (
+        bigquery_agent_analytics_plugin._recursive_smart_truncate(
+            _DictOverwriteCarrier(
+                data={"cred": cred, "label": {"opaque_extra": "safe"}}
+            ),
+            1000,
+        )
+    )
+    assert "OVERWRITE-EXTRA-SECRET" not in json.dumps(partial_dict_out)
+    assert partial_dict_out == {"data": {"label": "[REDACTED]"}}
+
+    cred_py_keys = {
+        k: dict.fromkeys(v, "x") if isinstance(v, dict) else "x"
+        for k, v in cred.model_dump().items()
+    }
+    exact_dict_out, _ = (
+        bigquery_agent_analytics_plugin._recursive_smart_truncate(
+            _DictOverwriteCarrier(data={"cred": cred, "label": cred_py_keys}),
+            1000,
+        )
+    )
+    # pylint: enable=protected-access
+    assert "OVERWRITE-EXTRA-SECRET" not in json.dumps(exact_dict_out)
+    assert "OVERWRITE-TOKEN" not in json.dumps(exact_dict_out)
+    assert exact_dict_out == {"data": "[REDACTED]"}
+
+  def test_mask_credential_values_preserves_excluded_cred_siblings_int_keys_and_primitive_seqs(
+      self,
+  ):
+    """Preserves excluded-cred siblings, non-str keys, and primitive seqs."""
+    cred = AuthCredential(
+        auth_type=AuthCredentialTypes.OAUTH2,
+        oauth2=OAuth2Auth(client_id="cid", access_token="PRESERVE-TOKEN"),
+        opaque_extra="PRESERVE-EXTRA-SECRET",
+    )
+
+    class _ExcludedCred(BaseModel):
+      hidden: AuthCredential = Field(exclude=True)
+      label: str = "keep-me"
+
+    cred_py_keys = {
+        k: dict.fromkeys(v, "x") if isinstance(v, dict) else "x"
+        for k, v in cred.model_dump().items()
+    }
+
+    class _ExcludedCredDict(BaseModel):
+      hidden: AuthCredential = Field(exclude=True)
+      label: dict[str, Any]
+
+    class _OuterPlainSerializer(BaseModel):
+      inner: Annotated[
+          _ExcludedCredDict,
+          PlainSerializer(lambda v: {"label": v.hidden.model_dump()}),
+      ]
+
+    class _OuterWildcardSerializer(BaseModel):
+      inner: _ExcludedCredDict
+
+      @field_serializer("*")
+      def _ser_all(self, v: Any) -> Any:
+        return {"label": v.hidden.model_dump()}
+
+    class _RootExcludedSerializer(pydantic.RootModel[_ExcludedCredDict]):
+
+      @model_serializer
+      def _ser(self) -> dict[str, Any]:
+        return {"label": self.root.hidden.model_dump()}
+
+    class _Color(enum.Enum):
+      RED = "red"
+
+    class _Code(enum.IntEnum):
+      OK = 7
+
+    class _PrimitiveSeqSiblingCarrier(BaseModel):
+      model_config = ConfigDict(arbitrary_types_allowed=True)
+      tags: str
+      nums: range
+      labels: set[str]
+      cred: AuthCredential
+
+      @field_serializer("tags")
+      def _ser_tags(self, v: str) -> list[str]:
+        return v.split(",")
+
+      @field_serializer("nums")
+      def _ser_nums(self, v: range) -> list[int]:
+        return list(v)
+
+      @field_serializer("labels")
+      def _ser_labels(self, v: set[str]) -> list[str]:
+        return sorted(v)
+
+    # pylint: disable=protected-access
+    excl_out, excl_trunc = (
+        bigquery_agent_analytics_plugin._recursive_smart_truncate(
+            _ExcludedCred(hidden=cred), 1000
+        )
+    )
+    assert excl_trunc is False
+    assert excl_out == {"label": "keep-me"}
+    assert "PRESERVE-EXTRA-SECRET" not in json.dumps(excl_out)
+
+    plain_out, _ = bigquery_agent_analytics_plugin._recursive_smart_truncate(
+        _OuterPlainSerializer(
+            inner=_ExcludedCredDict(hidden=cred, label=cred_py_keys)
+        ),
+        1000,
+    )
+    assert plain_out == {"inner": "[REDACTED]"}
+    assert "PRESERVE-EXTRA-SECRET" not in json.dumps(plain_out)
+
+    wildcard_out, _ = bigquery_agent_analytics_plugin._recursive_smart_truncate(
+        _OuterWildcardSerializer(
+            inner=_ExcludedCredDict(hidden=cred, label=cred_py_keys)
+        ),
+        1000,
+    )
+    assert wildcard_out == {"inner": "[REDACTED]"}
+    assert "PRESERVE-EXTRA-SECRET" not in json.dumps(wildcard_out)
+
+    root_out, _ = bigquery_agent_analytics_plugin._recursive_smart_truncate(
+        _RootExcludedSerializer(
+            _ExcludedCredDict(hidden=cred, label=cred_py_keys)
+        ),
+        1000,
+    )
+    assert root_out == "[REDACTED]"
+    assert "PRESERVE-EXTRA-SECRET" not in json.dumps(root_out)
+
+    parser = bigquery_agent_analytics_plugin.HybridContentParser(
+        offloader=None, trace_id="t", span_id="s", max_length=1000
+    )
+    non_str_key_part = types.FunctionResponse(
+        name="custom_tool",
+        response={
+            "cred": cred,
+            "by_id": {
+                2: "alpha",
+                3: "beta",
+                1.5: "gamma",
+                True: "delta",
+                False: "eps",
+                None: "zeta",
+                _Color.RED: "eta",
+                _Code.OK: "theta",
+            },
+        },
+    )
+    non_str_out, _ = parser._serialize_part_model(non_str_key_part)
+    assert non_str_out["response"] == {
+        "cred": "[REDACTED]",
+        "by_id": {
+            "2": "alpha",
+            "3": "beta",
+            "1.5": "gamma",
+            "true": "delta",
+            "false": "eps",
+            "None": "zeta",
+            "red": "eta",
+            "7": "theta",
+        },
+    }
+
+    seq_out, seq_trunc = (
+        bigquery_agent_analytics_plugin._recursive_smart_truncate(
+            _PrimitiveSeqSiblingCarrier(
+                tags="a,b", nums=range(3), labels={"x", "y"}, cred=cred
+            ),
+            1000,
+        )
+    )
+    # pylint: enable=protected-access
+    assert seq_trunc is False
+    assert seq_out["tags"] == ["a", "b"]
+    assert seq_out["nums"] == [0, 1, 2]
+    assert sorted(seq_out["labels"]) == ["x", "y"]
+    assert seq_out["cred"] == "[REDACTED]"
+
+  def test_holds_credential_and_mask_fail_closed_on_raising_computed_fields_and_caches(
+      self,
+  ):
+    """Fails closed on raising @computed_field getters and walk caches."""
+    cred = AuthCredential(
+        auth_type=AuthCredentialTypes.OAUTH2,
+        oauth2=OAuth2Auth(client_id="cid", access_token="COMPUTED-TOKEN"),
+    )
+
+    class _RaisingModel(BaseModel):
+      label: str = "ok"
+
+      @computed_field
+      @property
+      def broken(self) -> str:
+        raise RuntimeError("computed failure")
+
+    @pydantic.dataclasses.dataclass
+    class _RaisingPydanticDc:
+      label: str = "ok"
+
+      @computed_field
+      @property
+      def broken(self) -> str:
+        raise RuntimeError("dc computed failure")
+
+    assert _callback_helpers.holds_credential(_RaisingModel()) is True
+    assert _callback_helpers.holds_credential(_RaisingPydanticDc()) is True
+
+    calls = 0
+
+    class _FlakyMatchedComputed(BaseModel):
+      label: str = "ok"
+
+      @computed_field
+      @property
+      def flaky(self) -> str:
+        nonlocal calls
+        calls += 1
+        if calls > 1:
+          raise RuntimeError("failed on second read")
+        return "initial"
+
+    flaky = _FlakyMatchedComputed()
+    flaky_dumped = flaky.model_dump(warnings=False)
+    flaky_masked, flaky_trunc = _callback_helpers.mask_credential_values(
+        flaky, flaky_dumped, max_depth=20
+    )
+    assert flaky_trunc is False
+    assert flaky_masked == {"label": "ok", "flaky": "[REDACTED]"}
+
+    class _UnmatchedRaisingComputed(BaseModel):
+      label: str = "ok"
+
+      @computed_field
+      @property
+      def broken(self) -> str:
+        raise RuntimeError("unmatched computed failure")
+
+      @model_serializer
+      def _ser(self) -> dict[str, Any]:
+        return {"label": self.label}
+
+    unmatched = _UnmatchedRaisingComputed()
+    unmatched_masked, unmatched_trunc = (
+        _callback_helpers.mask_credential_values(
+            unmatched, unmatched.model_dump(warnings=False), max_depth=20
+        )
+    )
+    assert unmatched_trunc is False
+    assert unmatched_masked == "[REDACTED]"
+
+    # Local memoization avoids exponential walks on a shared DAG.
+    dag: Any = {"leaf": "ok"}
+    for _ in range(18):
+      dag = [dag, dag]
+    assert _callback_helpers.holds_credential(dag, budget=[1000]) is False
+
+    # A cyclic node explored under a credential-bearing ancestor must not be
+    # merged into the shared safe cache.
+    ancestor: list[Any] = []
+    child: list[Any] = [ancestor]
+    ancestor.extend([child, cred])
+    shared_cache: dict[int, tuple[int, Any]] = {}
+    assert (
+        _callback_helpers.holds_credential(
+            ancestor, safe_min_depth=shared_cache
+        )
+        is True
+    )
+    assert id(child) not in shared_cache
+    assert (
+        _callback_helpers.holds_credential([child], safe_min_depth=shared_cache)
+        is True
+    )
+    assert (
+        _callback_helpers.holds_credential(child, safe_min_depth=shared_cache)
+        is True
+    )
+
+  def test_mask_credential_values_redacts_unaligned_containers_holding_credentials(
+      self,
+  ):
+    """Redacts unaligned mapping, sequence, and set credential values."""
+    cred = AuthCredential(
+        auth_type=AuthCredentialTypes.OAUTH2,
+        oauth2=OAuth2Auth(client_id="cid", access_token="UNALIGNED-TOKEN"),
+    )
+
+    class _MapToStrCarrier(BaseModel):
+      data: dict[str, Any]
+
+      @field_serializer("data")
+      def _ser_data(self, v: dict[str, Any]) -> str:
+        return f"leaked={v['c'].oauth2.access_token}"
+
+    class _SeqMismatchCarrier(BaseModel):
+      items: list[Any]
+
+      @field_serializer("items")
+      def _ser_items(self, v: list[Any]) -> list[str]:
+        return [v[0].oauth2.access_token]
+
+    @dataclasses.dataclass(frozen=True)
+    class _HashableCredBox:
+      cred: Any
+
+      def __hash__(self) -> int:
+        return id(self)
+
+    class _SetToListCarrier(BaseModel):
+      model_config = ConfigDict(arbitrary_types_allowed=True)
+      items: set[Any]
+
+      @field_serializer("items")
+      def _ser_items(self, v: set[Any]) -> list[str]:
+        return [next(iter(v)).cred.oauth2.access_token]
+
+    # pylint: disable=protected-access
+    map_out, _ = bigquery_agent_analytics_plugin._recursive_smart_truncate(
+        _MapToStrCarrier(data={"c": cred}), 1000
+    )
+    seq_out, _ = bigquery_agent_analytics_plugin._recursive_smart_truncate(
+        _SeqMismatchCarrier(items=[cred, "safe"]), 1000
+    )
+    set_out, _ = bigquery_agent_analytics_plugin._recursive_smart_truncate(
+        _SetToListCarrier(items={_HashableCredBox(cred=cred)}), 1000
+    )
+    # pylint: enable=protected-access
+    assert map_out == {"data": "[REDACTED]"}
+    assert seq_out == {"items": "[REDACTED]"}
+    assert set_out == {"items": "[REDACTED]"}
+    for out in (map_out, seq_out, set_out):
+      assert "UNALIGNED-TOKEN" not in json.dumps(out)
+
+  @pytest.mark.parametrize(
+      "case",
+      [
+          "dict_field_ser",
+          "list_field_ser",
+          "extra_model_ser",
+          "extra_wildcard_ser",
+          "extra_typed_annotated",
+          "outer_wrapping_extra",
+          "outer_wrapping_mid",
+          "outer_model_ser",
+          "self_model_ser_excluded",
+          "self_field_ser_excluded",
+          "self_computed_excluded",
+      ],
+  )
+  def test_mask_credential_values_propagates_serializer_flag_across_nested_paths(
+      self, case: str
+  ):
+    """Propagates under_serializer through containers, models, and extras."""
+    cred = AuthCredential(
+        auth_type=AuthCredentialTypes.OAUTH2,
+        oauth2=OAuth2Auth(client_id="cid", access_token="PROP-TOKEN"),
+        opaque_extra="PROP-EXTRA-SECRET",
+    )
+    cred_py_keys = {
+        k: dict.fromkeys(v, "x") if isinstance(v, dict) else "x"
+        for k, v in cred.model_dump().items()
+    }
+
+    class _ExcludedCredDict(BaseModel):
+      hidden: AuthCredential = Field(exclude=True)
+      label: dict[str, Any]
+
+    plain_ser = PlainSerializer(lambda v: {"label": v.hidden.model_dump()})
+    inner = _ExcludedCredDict(hidden=cred, label=cred_py_keys)
+
+    if case == "dict_field_ser":
+
+      class _DictSerCarrier(BaseModel):
+        items: dict[str, _ExcludedCredDict]
+
+        @field_serializer("items")
+        def _ser_items(self, v: dict[str, _ExcludedCredDict]) -> dict[str, Any]:
+          return {k: {"label": m.hidden.model_dump()} for k, m in v.items()}
+
+      model: BaseModel = _DictSerCarrier(items={"k": inner})
+      expected: Any = {"items": {"k": "[REDACTED]"}}
+    elif case == "list_field_ser":
+
+      class _ListSerCarrier(BaseModel):
+        items: list[_ExcludedCredDict]
+
+        @field_serializer("items")
+        def _ser_items(self, v: list[_ExcludedCredDict]) -> list[Any]:
+          return [{"label": m.hidden.model_dump()} for m in v]
+
+      model = _ListSerCarrier(items=[inner])
+      expected = {"items": ["[REDACTED]"]}
+    elif case == "extra_model_ser":
+
+      class _ExtraModelSerCarrier(BaseModel):
+        model_config = ConfigDict(extra="allow")
+
+        @model_serializer
+        def _ser(self) -> dict[str, Any]:
+          return {"dyn": {"label": self.dyn.hidden.model_dump()}}
+
+      model = _ExtraModelSerCarrier(dyn=inner)
+      expected = {"dyn": "[REDACTED]"}
+    elif case == "extra_wildcard_ser":
+
+      class _ExtraWildcardSerCarrier(BaseModel):
+        model_config = ConfigDict(extra="allow")
+
+        @field_serializer("*")
+        def _ser(self, v: Any) -> dict[str, Any]:
+          return {"label": v.hidden.model_dump()}
+
+      model = _ExtraWildcardSerCarrier(dyn=inner)
+      expected = {"dyn": "[REDACTED]"}
+    elif case == "extra_typed_annotated":
+
+      class _ExtraTypedCarrier(BaseModel):
+        model_config = ConfigDict(extra="allow")
+        __pydantic_extra__: dict[str, Annotated[_ExcludedCredDict, plain_ser]]
+
+      model = _ExtraTypedCarrier(dyn=inner)
+      expected = {"dyn": "[REDACTED]"}
+    elif case == "outer_wrapping_extra":
+
+      class _ExtraPlainHolder(BaseModel):
+        model_config = ConfigDict(extra="allow")
+
+      class _OuterWrappingExtra(BaseModel):
+        holder: _ExtraPlainHolder
+
+        @field_serializer("holder")
+        def _ser_holder(self, v: _ExtraPlainHolder) -> dict[str, Any]:
+          return {"dyn": {"label": v.dyn.hidden.model_dump()}}
+
+      model = _OuterWrappingExtra(holder=_ExtraPlainHolder(dyn=inner))
+      expected = {"holder": {"dyn": "[REDACTED]"}}
+    elif case == "outer_wrapping_mid":
+
+      class _MidPlainModel(BaseModel):
+        inner: _ExcludedCredDict
+
+      class _OuterWrappingMid(BaseModel):
+        mid: _MidPlainModel
+
+        @field_serializer("mid")
+        def _ser_mid(self, v: _MidPlainModel) -> dict[str, Any]:
+          return {"inner": {"label": v.inner.hidden.model_dump()}}
+
+      model = _OuterWrappingMid(mid=_MidPlainModel(inner=inner))
+      expected = {"mid": {"inner": "[REDACTED]"}}
+    elif case == "outer_model_ser":
+
+      class _OuterModelSer(BaseModel):
+        inner: _ExcludedCredDict
+
+        @model_serializer
+        def _ser(self) -> dict[str, Any]:
+          return {"inner": {"label": self.inner.hidden.model_dump()}}
+
+      model = _OuterModelSer(inner=inner)
+      expected = {"inner": "[REDACTED]"}
+    elif case == "self_model_ser_excluded":
+
+      class _SelfModelSerExcluded(BaseModel):
+        hidden: AuthCredential = Field(exclude=True)
+        label: dict[str, Any]
+
+        @model_serializer
+        def _ser(self) -> dict[str, Any]:
+          return {"label": self.hidden.model_dump()}
+
+      model = _SelfModelSerExcluded(hidden=cred, label=cred_py_keys)
+      expected = "[REDACTED]"
+    elif case == "self_field_ser_excluded":
+
+      class _SelfFieldSerExcluded(BaseModel):
+        hidden: AuthCredential = Field(exclude=True)
+        label: dict[str, Any]
+
+        @field_serializer("label")
+        def _ser_label(self, _: Any) -> dict[str, Any]:
+          return self.hidden.model_dump()
+
+      model = _SelfFieldSerExcluded(hidden=cred, label=cred_py_keys)
+      expected = "[REDACTED]"
+    else:
+
+      class _SelfComputedExcluded(BaseModel):
+        hidden: AuthCredential = Field(exclude=True)
+        label: str = "keep-me"
+
+        @computed_field
+        @property
+        def summary(self) -> dict[str, Any]:
+          return self.hidden.model_dump()
+
+      model = _SelfComputedExcluded(hidden=cred)
+      expected = "[REDACTED]"
+
+    # pylint: disable=protected-access
+    out, trunc = bigquery_agent_analytics_plugin._recursive_smart_truncate(
+        model, 1000
+    )
+    # pylint: enable=protected-access
+    assert trunc is False
+    assert out == expected
+    assert "PROP-EXTRA-SECRET" not in json.dumps(out)
+    assert "PROP-TOKEN" not in json.dumps(out)
+
+  @pytest.mark.parametrize(
+      "case",
+      [
+          "root_field_ser",
+          "root_wildcard_ser",
+          "outer_wrapping_plain_root",
+          "root_annotated_plain",
+          "root_dict_annotated_plain",
+          "nested_dict_annotated_plain",
+          "nested_list_annotated_wrap",
+          "newtype_annotated_plain",
+          "stdlib_dc_annotated",
+          "typeddict_annotated",
+          "typealiastype_annotated",
+          "recursive_typealiastype_annotated",
+          "namedtuple_annotated",
+          "pydantic_dc_any_annotated",
+          "generic_pydantic_dc_annotated",
+          "model_validator_annotated",
+          "recursive_model_annotated",
+          "computed_annotated_plain",
+      ],
+  )
+  def test_mask_credential_values_handles_root_and_nested_metadata_serializers(
+      self, case: str
+  ):
+    """Detects function serializers across core-schema shapes."""
+    cred = AuthCredential(
+        auth_type=AuthCredentialTypes.OAUTH2,
+        oauth2=OAuth2Auth(client_id="cid", access_token="META-TOKEN"),
+        opaque_extra="META-EXTRA-SECRET",
+    )
+    cred_py_keys = {
+        k: dict.fromkeys(v, "x") if isinstance(v, dict) else "x"
+        for k, v in cred.model_dump().items()
+    }
+
+    class _ExcludedCredDict(BaseModel):
+      hidden: AuthCredential = Field(exclude=True)
+      label: dict[str, Any]
+
+    plain_ser = PlainSerializer(lambda v: {"label": v.hidden.model_dump()})
+    wrap_ser = WrapSerializer(lambda v, _: {"label": v.hidden.model_dump()})
+    inner = _ExcludedCredDict(hidden=cred, label=cred_py_keys)
+
+    if case == "root_field_ser":
+
+      class _RootFieldSer(pydantic.RootModel[_ExcludedCredDict]):
+
+        @field_serializer("root")
+        def _ser(self, v: _ExcludedCredDict) -> dict[str, Any]:
+          return {"label": v.hidden.model_dump()}
+
+      model: BaseModel = _RootFieldSer(inner)
+      expected: Any = "[REDACTED]"
+    elif case == "root_wildcard_ser":
+
+      class _RootWildcardSer(pydantic.RootModel[_ExcludedCredDict]):
+
+        @field_serializer("*")
+        def _ser(self, v: Any) -> dict[str, Any]:
+          return {"label": v.hidden.model_dump()}
+
+      model = _RootWildcardSer(inner)
+      expected = "[REDACTED]"
+    elif case == "outer_wrapping_plain_root":
+
+      class _PlainRoot(pydantic.RootModel[_ExcludedCredDict]):
+        pass
+
+      class _OuterWrappingPlainRoot(BaseModel):
+        root_box: _PlainRoot
+
+        @field_serializer("root_box")
+        def _ser(self, v: _PlainRoot) -> dict[str, Any]:
+          return {"label": v.root.hidden.model_dump()}
+
+      model = _OuterWrappingPlainRoot(root_box=_PlainRoot(inner))
+      expected = {"root_box": "[REDACTED]"}
+    elif case == "root_annotated_plain":
+
+      class _RootAnnotatedPlain(
+          pydantic.RootModel[Annotated[_ExcludedCredDict, plain_ser]]
+      ):
+        pass
+
+      model = _RootAnnotatedPlain(inner)
+      expected = "[REDACTED]"
+    elif case == "root_dict_annotated_plain":
+
+      class _RootDictAnnotatedPlain(
+          pydantic.RootModel[dict[str, Annotated[_ExcludedCredDict, plain_ser]]]
+      ):
+        pass
+
+      model = _RootDictAnnotatedPlain({"k": inner})
+      expected = {"k": "[REDACTED]"}
+    elif case == "nested_dict_annotated_plain":
+
+      class _NestedDictAnnotatedPlain(BaseModel):
+        items: dict[str, Annotated[_ExcludedCredDict, plain_ser]]
+
+      model = _NestedDictAnnotatedPlain(items={"k": inner})
+      expected = {"items": {"k": "[REDACTED]"}}
+    elif case == "nested_list_annotated_wrap":
+
+      class _NestedListAnnotatedWrap(BaseModel):
+        items: list[Annotated[_ExcludedCredDict, wrap_ser]] | None = None
+
+      model = _NestedListAnnotatedWrap(items=[inner])
+      expected = {"items": ["[REDACTED]"]}
+    elif case == "newtype_annotated_plain":
+      wrapped_inner = NewType(
+          "_WrappedInner", Annotated[_ExcludedCredDict, plain_ser]
+      )
+
+      class _NewTypeAnnotatedPlain(BaseModel):
+        inner: wrapped_inner
+
+      model = _NewTypeAnnotatedPlain(inner=inner)
+      expected = {"inner": "[REDACTED]"}
+    elif case == "stdlib_dc_annotated":
+
+      @dataclasses.dataclass
+      class _StdlibDcAnn:
+        inner: Annotated[_ExcludedCredDict, plain_ser]
+
+      class _StdlibDcWrap(BaseModel):
+        d: _StdlibDcAnn
+
+      model = _StdlibDcWrap(d=_StdlibDcAnn(inner=inner))
+      expected = {"d": {"inner": "[REDACTED]"}}
+    elif case == "typeddict_annotated":
+
+      class _TdAnn(TypedDict):
+        inner: Annotated[_ExcludedCredDict, plain_ser]
+
+      class _TdWrap(BaseModel):
+        d: _TdAnn
+
+      model = _TdWrap(d={"inner": inner})
+      expected = {"d": {"inner": "[REDACTED]"}}
+    elif case == "typealiastype_annotated":
+      alias_t = TypeAliasType("AliasT", Annotated[_ExcludedCredDict, plain_ser])
+
+      class _AliasWrap(BaseModel):
+        items: dict[str, alias_t]
+
+      model = _AliasWrap(items={"a": inner})
+      expected = {"items": {"a": "[REDACTED]"}}
+    elif case == "recursive_typealiastype_annotated":
+      rec_alias = TypeAliasType(
+          "RecAlias",
+          Union[Annotated[_ExcludedCredDict, plain_ser], list["RecAlias"]],
+      )
+
+      class _RecAliasWrap(BaseModel):
+        x: rec_alias
+
+      _RecAliasWrap.model_rebuild(
+          _types_namespace={
+              "rec_alias": rec_alias,
+              "RecAlias": rec_alias,
+              "_ExcludedCredDict": _ExcludedCredDict,
+              "plain_ser": plain_ser,
+          }
+      )
+      model = _RecAliasWrap(x=[inner])
+      expected = {"x": ["[REDACTED]"]}
+    elif case == "namedtuple_annotated":
+
+      class _NtAnn(NamedTuple):
+        inner: Annotated[_ExcludedCredDict, plain_ser]
+
+      class _NtWrap(BaseModel):
+        t: _NtAnn
+
+      model = _NtWrap(t=_NtAnn(inner=inner))
+      expected = {"t": ("[REDACTED]",)}
+    elif case == "pydantic_dc_any_annotated":
+
+      @pydantic.dataclasses.dataclass
+      class _PdcAnn:
+        inner: Annotated[_ExcludedCredDict, plain_ser]
+
+      class _AnyWrap(BaseModel):
+        d: Any
+
+      model = _AnyWrap(d=_PdcAnn(inner=inner))
+      expected = {"d": {"inner": "[REDACTED]"}}
+    elif case == "generic_pydantic_dc_annotated":
+      type_var = TypeVar("type_var")
+
+      @pydantic.dataclasses.dataclass
+      class _Gdc(Generic[type_var]):
+        val: type_var
+
+      class _GdcWrap(BaseModel):
+        d: _Gdc[Annotated[_ExcludedCredDict, plain_ser]]
+
+      model = _GdcWrap(d=_Gdc(val=inner))
+      expected = {"d": {"val": "[REDACTED]"}}
+    elif case == "model_validator_annotated":
+
+      class _ValidatedWrap(BaseModel):
+        inner: Annotated[_ExcludedCredDict, plain_ser]
+
+        @model_validator(mode="after")
+        def _validate(self) -> _ValidatedWrap:
+          return self
+
+      model = _ValidatedWrap(inner=inner)
+      expected = {"inner": "[REDACTED]"}
+    elif case == "recursive_model_annotated":
+
+      class _RecursiveAnnotated(BaseModel):
+        inner: Annotated[_ExcludedCredDict, plain_ser]
+        child: _RecursiveAnnotated | None = None
+
+      _RecursiveAnnotated.model_rebuild(
+          _types_namespace={
+              "_RecursiveAnnotated": _RecursiveAnnotated,
+              "_ExcludedCredDict": _ExcludedCredDict,
+              "plain_ser": plain_ser,
+          }
+      )
+      model = _RecursiveAnnotated(
+          inner=inner, child=_RecursiveAnnotated(inner=inner)
+      )
+      expected = {
+          "inner": "[REDACTED]",
+          "child": {"inner": "[REDACTED]", "child": None},
+      }
+    else:
+
+      class _ComputedAnnotatedPlain(BaseModel):
+        inner: _ExcludedCredDict
+
+        @computed_field
+        @property
+        def leaked(self) -> Annotated[_ExcludedCredDict, plain_ser]:
+          return self.inner
+
+      model = _ComputedAnnotatedPlain(inner=inner)
+      expected = None
+
+    # pylint: disable=protected-access
+    out, trunc = bigquery_agent_analytics_plugin._recursive_smart_truncate(
+        model, 1000
+    )
+    # pylint: enable=protected-access
+    assert trunc is False
+    if expected is None:
+      assert out["leaked"] == "[REDACTED]"
+    else:
+      assert out == expected
+    assert "META-EXTRA-SECRET" not in json.dumps(out)
+    assert "META-TOKEN" not in json.dumps(out)
+
+  def test_mask_credential_values_preserves_non_serializer_schema_shapes(self):
+    """Preserves safe models, recursive schemas, and tagged-union choices."""
+    cred = AuthCredential(
+        auth_type=AuthCredentialTypes.OAUTH2,
+        oauth2=OAuth2Auth(client_id="cid", access_token="SAFE-SCHEMA-TOKEN"),
+        opaque_extra="SAFE-SCHEMA-EXTRA",
+    )
+
+    class _ExcludedCredSafe(BaseModel):
+      hidden: AuthCredential = Field(exclude=True)
+      label: str = "keep-me"
+
+    class _PlainRootSafe(pydantic.RootModel[_ExcludedCredSafe]):
+      pass
+
+    class _UnrelatedAnnotatedSibling(BaseModel):
+      hidden: AuthCredential = Field(exclude=True)
+      label: Annotated[str, PlainSerializer(lambda v: v.upper())] = "keep-me"
+
+    class _RecursiveSafeNode(BaseModel):
+      label: str = "node"
+      child: _RecursiveSafeNode | None = None
+
+    _RecursiveSafeNode.model_rebuild(
+        _types_namespace={"_RecursiveSafeNode": _RecursiveSafeNode}
+    )
+
+    class _TagSer(BaseModel):
+      kind: Literal["serialization"] = "serialization"
+      label: str = "ok"
+
+      @model_validator(mode="wrap")
+      @classmethod
+      def _wrap(cls, v: Any, handler: Any) -> Any:
+        return handler(v)
+
+    class _TagOther(BaseModel):
+      kind: Literal["other"] = "other"
+      label: str = "ok"
+
+    class _TaggedCarrier(BaseModel):
+      item: Annotated[Union[_TagSer, _TagOther], Field(discriminator="kind")]
+
+    # pylint: disable=protected-access
+    safe_root_out, _ = (
+        bigquery_agent_analytics_plugin._recursive_smart_truncate(
+            _PlainRootSafe(_ExcludedCredSafe(hidden=cred)), 1000
+        )
+    )
+    safe_sib_out, _ = bigquery_agent_analytics_plugin._recursive_smart_truncate(
+        _UnrelatedAnnotatedSibling(hidden=cred), 1000
+    )
+    rec_out, _ = bigquery_agent_analytics_plugin._recursive_smart_truncate(
+        _RecursiveSafeNode(child=_RecursiveSafeNode(label="leaf")), 1000
+    )
+    tagged = _TaggedCarrier(item=_TagOther())
+    tagged_meta = _callback_helpers._model_field_infos(tagged)
+    tagged_meta_cached = _callback_helpers._model_field_infos(tagged)
+    _TaggedCarrier.model_rebuild(
+        force=True,
+        _types_namespace={
+            "_TagSer": _TagSer,
+            "_TagOther": _TagOther,
+            "Annotated": Annotated,
+            "Union": Union,
+            "Field": Field,
+        },
+    )
+    tagged_meta_rebuilt = _callback_helpers._model_field_infos(tagged)
+    # pylint: enable=protected-access
+    assert safe_root_out == {"label": "keep-me"}
+    assert safe_sib_out == {"label": "KEEP-ME"}
+    assert rec_out == {
+        "label": "node",
+        "child": {"label": "leaf", "child": None},
+    }
+    assert tagged_meta.serialized_fields == set()
+    assert tagged_meta_cached is tagged_meta
+    assert tagged_meta_rebuilt is not tagged_meta
+
+  @pytest.mark.parametrize(
+      "case",
+      [
+          "int_str_collision_after_str",
+          "tuple_key_collision_dict",
+          "date_key_collision_dict",
+          "tuple_key_collision_str",
+      ],
+  )
+  def test_mask_credential_values_redacts_colliding_json_keys(self, case: str):
+    """Redacts colliding int, tuple, and date keys in JSON-mode dicts."""
+    cred = AuthCredential(
+        auth_type=AuthCredentialTypes.OAUTH2,
+        oauth2=OAuth2Auth(client_id="cid", access_token="COLLIDE-TOKEN"),
+        opaque_extra="COLLIDE-EXTRA-SECRET",
+    )
+    cred_json_keys = {
+        k: dict.fromkeys(v, "x") if isinstance(v, dict) else "x"
+        for k, v in cred.model_dump(exclude_none=True, mode="json").items()
+    }
+
+    class _StringifyingCred(BaseModel):
+      cred: AuthCredential
+
+      @model_serializer
+      def _ser(self) -> str:
+        return f"leaked={self.cred.oauth2.access_token}"
+
+    if case == "int_str_collision_after_str":
+      response: dict[str, Any] = {
+          "nested": {"1": "safe", 1: _StringifyingCred(cred=cred)}
+      }
+      expected: Any = {"nested": {"1": "[REDACTED]"}}
+    elif case == "tuple_key_collision_dict":
+      response = {"nested": {"1,2": cred_json_keys, (1, 2): cred}}
+      expected = {"nested": "[REDACTED]"}
+    elif case == "date_key_collision_dict":
+      response = {
+          "nested": {
+              "2026-01-01": cred_json_keys,
+              datetime.date(2026, 1, 1): cred,
+          }
+      }
+      expected = {"nested": "[REDACTED]"}
+    else:
+      response = {
+          "nested": {"1,2": "safe", (1, 2): _StringifyingCred(cred=cred)}
+      }
+      expected = {"nested": "[REDACTED]"}
+
+    parser = bigquery_agent_analytics_plugin.HybridContentParser(
+        offloader=None, trace_id="t", span_id="s", max_length=1000
+    )
+    # pylint: disable=protected-access
+    out, _ = parser._serialize_part_model(
+        types.FunctionResponse(name="custom_tool", response=response)
+    )
+    # pylint: enable=protected-access
+    assert out["response"] == expected
+    assert "COLLIDE-EXTRA-SECRET" not in json.dumps(out)
+    assert "COLLIDE-TOKEN" not in json.dumps(out)
+
+  def test_mask_credential_values_preserves_stdlib_dc_sibling_and_prim_seq_budget(
+      self,
+  ):
+    """Preserves stdlib dataclass siblings and bounds primitive seq checks."""
+    cred = AuthCredential(
+        auth_type=AuthCredentialTypes.OAUTH2,
+        oauth2=OAuth2Auth(client_id="cid", access_token="DC-BUDGET-TOKEN"),
+    )
+
+    @dataclasses.dataclass
+    class _StdlibDcSibling:
+      label: str
+      cred: AuthCredential
+
+    class _StdlibDcWrap(BaseModel):
+      dc: _StdlibDcSibling
+
+    # pylint: disable=protected-access
+    dc_out, dc_trunc = (
+        bigquery_agent_analytics_plugin._recursive_smart_truncate(
+            _StdlibDcWrap(dc=_StdlibDcSibling(label="keep-me", cred=cred)), 1000
+        )
+    )
+    # pylint: enable=protected-access
+    assert dc_trunc is False
+    assert dc_out == {"dc": {"label": "keep-me", "cred": "[REDACTED]"}}
+
+    class _LargePrimSeqCarrier(BaseModel):
+      tags: str
+      cred: AuthCredential
+
+      @field_serializer("tags")
+      def _ser_tags(self, v: str) -> list[str]:
+        return v.split(",")
+
+    carrier = _LargePrimSeqCarrier(tags=",".join(["x"] * 50), cred=cred)
+    budget = [10]
+    masked, trunc = _callback_helpers.mask_credential_values(
+        carrier, carrier.model_dump(warnings=False), max_depth=20, budget=budget
+    )
+    assert trunc is False
+    assert masked == {"tags": "[REDACTED]", "cred": "[REDACTED]"}
+    assert budget[0] >= 0
+
+
+# pylint: enable=redefined-outer-name
 
 
 # ==============================================================================
@@ -27548,18 +29876,18 @@ def test_capture_custom_metadata_namespace_and_allowlist():
 def test_capture_custom_metadata_redaction_does_not_set_flag():
   plugin = _make_offline_plugin(
       bigquery_agent_analytics_plugin.BigQueryLoggerConfig(
-          custom_metadata_allowlist=["secrets"]
+          custom_metadata_allowlist=["payload"]
       )
   )
   event_data = bigquery_agent_analytics_plugin.EventData(
-      source_event=_FakeMetaEvent({"secrets": {"api_key": "abc", "ok": "v"}})
+      source_event=_FakeMetaEvent({"payload": {"api_key": "abc", "ok": "v"}})
   )
   attrs: dict = {}
   truncated = plugin._capture_custom_metadata(event_data, attrs)
   # redaction returns [REDACTED] without flipping is_truncated
   assert truncated is False
-  assert attrs["custom_metadata"]["secrets"]["api_key"] == "[REDACTED]"
-  assert attrs["custom_metadata"]["secrets"]["ok"] == "v"
+  assert attrs["custom_metadata"]["payload"]["api_key"] == "[REDACTED]"
+  assert attrs["custom_metadata"]["payload"]["ok"] == "v"
 
 
 def test_capture_custom_metadata_truncation_sets_flag():

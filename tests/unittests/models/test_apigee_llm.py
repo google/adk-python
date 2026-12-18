@@ -37,6 +37,7 @@ from google.genai import types
 from google.genai.types import Content
 from google.genai.types import Part
 import httpx
+from jsonschema import Draft202012Validator
 import pytest
 
 BASE_MODEL_ID = 'gemini-2.5-flash'
@@ -1367,6 +1368,32 @@ def test_construct_payload_rejects_non_genai_tools() -> None:
   client = CompletionsHTTPClient(base_url='http://test')
   with pytest.raises(TypeError, match='require google.genai.types.Tool'):
     client._construct_payload(request, stream=False)
+
+
+def test_construct_payload_nullable_response_schema_accepts_null() -> None:
+  """A nullable response schema property accepts null in response_format."""
+  client = CompletionsHTTPClient(base_url='http://test')
+  request = LlmRequest(
+      model='apigee/openai/gpt-4o',
+      contents=[],
+      config=types.GenerateContentConfig(
+          response_schema=types.Schema(
+              type=types.Type.OBJECT,
+              properties={
+                  'city': types.Schema(type=types.Type.STRING, nullable=True)
+              },
+          )
+      ),
+  )
+
+  payload = client._construct_payload(request, stream=False)
+
+  schema = payload['response_format']['json_schema']['schema']
+  validator = Draft202012Validator(schema)
+  assert validator.is_valid({'city': None})
+  assert validator.is_valid({'city': 'Paris'})
+  assert not validator.is_valid({'city': 7})
+  assert 'nullable' not in schema['properties']['city']
 
 
 def test_content_conversion_rejects_unnamed_function_call() -> None:
