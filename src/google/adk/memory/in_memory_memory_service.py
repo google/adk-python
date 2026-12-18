@@ -15,8 +15,6 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from collections.abc import Sequence
-import itertools
-import re
 import threading
 from typing import TYPE_CHECKING
 import unicodedata
@@ -24,13 +22,13 @@ import unicodedata
 from typing_extensions import override
 
 from . import _utils
-from ..events._rewind_events import _apply_rewinds
+from ..events._rewind_events import get_active_events
+from ..events.event import Event
 from .base_memory_service import BaseMemoryService
 from .base_memory_service import SearchMemoryResponse
 from .memory_entry import MemoryEntry
 
 if TYPE_CHECKING:
-  from ..events.event import Event
   from ..sessions.session import Session
 
 _MAX_SEARCH_RESULTS = 10
@@ -40,24 +38,18 @@ def _user_key(app_name: str, user_id: str) -> tuple[str, str]:
   return (app_name, user_id)
 
 
-def _is_latin(c: str) -> bool:
-  if c.isascii():
-    return c.isalnum() or c == '_'
-  return unicodedata.name(c, '').startswith('LATIN')
-
-
 def _extract_words_lower(text: str) -> set[str]:
   """Extracts Unicode-aware tokens from a string in lowercase."""
-  text = unicodedata.normalize('NFC', text)
-  return set(word.lower() for word in re.findall(r'\w+', text))
+  text = unicodedata.normalize("NFC", text)
+  return set(word.lower() for word in _utils.extract_word_tokens(text))
 
 
 def _extract_searchable_words(text: str) -> set[str]:
-  r"""Extracts the words a query or an event is matched on, in lowercase.
+  """Extracts the words a query or an event is matched on, in lowercase.
 
   The tokens of _extract_words_lower, plus, for a token that mixes Latin and
   non-Latin scripts, each of its single-script runs. Japanese and Chinese are
-  written without spaces, so 私はPythonを使う is a single \w+ token and a query
+  written without spaces, so 私はPythonを使う is a single token and a query
   for Python matches nothing. Splitting on the boundary between Latin and
   non-Latin scripts makes the embedded Latin word a token of its own, while
   still keeping a partial word such as thon from matching. Queries and events
@@ -68,16 +60,53 @@ def _extract_searchable_words(text: str) -> set[str]:
     text: The text of a query or an event.
   """
   words: set[str] = set()
-  for word in re.findall(r'\w+', unicodedata.normalize('NFC', text)):
+  for word in _utils.extract_word_tokens(unicodedata.normalize("NFC", text)):
     words.add(word.lower())
     if not word.isascii():
       # Split before lowercasing: "İ".lower() is "i" plus U+0307, which is
       # not Latin, so splitting afterwards yields a stray "i" word.
-      words.update(
-          ''.join(group).lower()
-          for _, group in itertools.groupby(word, _is_latin)
-      )
+      for run in _utils.split_script_runs(word):
+        words.add(run.lower())
   return words
+
+
+def _anchor(event: Event) -> Event:
+  """Returns a contentless stand-in that keeps the event's place for rewinds."""
+  return Event(id=event.id, invocation_id=event.invocation_id)
+
+
+def _merge_events(
+    stored_events: list[Event],
+    events: Sequence[Event],
+    deleted_ids: set[str],
+) -> list[Event]:
+  """Appends events to stored_events and returns the ones rewinds left live.
+
+  Payloads are deduplicated by id. An event without parts or a deleted payload
+  is kept as an anchor only when it starts its invocation, so a later rewind
+  can still find where that invocation began.
+  """
+  # Stored events are already copies or anchors, so they are kept as they are.
+  stored_ids = {id(event) for event in stored_events}
+  merged: list[Event] = []
+  payload_ids: set[str] = set()
+  invocation_ids: set[str] = set()
+  for event in get_active_events([*stored_events, *events]):
+    if id(event) in stored_ids:
+      merged.append(event)
+      if event.content:
+        payload_ids.add(event.id)
+      invocation_ids.add(event.invocation_id)
+    elif event.id in payload_ids:
+      continue
+    elif event.content and event.content.parts and event.id not in deleted_ids:
+      merged.append(event.model_copy(deep=True))
+      payload_ids.add(event.id)
+      invocation_ids.add(event.invocation_id)
+    elif event.invocation_id and event.invocation_id not in invocation_ids:
+      merged.append(_anchor(event))
+      invocation_ids.add(event.invocation_id)
+  return merged
 
 
 class InMemoryMemoryService(BaseMemoryService):
@@ -112,13 +141,19 @@ class InMemoryMemoryService(BaseMemoryService):
     with self._lock:
       deleted_ids = self._deleted_memory_ids.get(user_key, set())
       self._session_events[user_key] = self._session_events.get(user_key, {})
-      self._session_events[user_key][session.id] = [
-          event.model_copy(deep=True)
-          for event in _apply_rewinds(session.events)
-          if event.content
-          and event.content.parts
-          and event.id not in deleted_ids
-      ]
+      # Merged into what is stored, so turns outside a session loaded with
+      # num_recent_events are kept. Stored copies of session events are left
+      # out, so rewinds walk the session order and cannot drop a live turn.
+      session_ids = {event.id for event in session.events}
+      self._session_events[user_key][session.id] = _merge_events(
+          [
+              event
+              for event in self._session_events[user_key].get(session.id, [])
+              if event.id not in session_ids
+          ],
+          session.events,
+          deleted_ids,
+      )
 
   @override
   async def add_events_to_memory(
@@ -133,22 +168,15 @@ class InMemoryMemoryService(BaseMemoryService):
     _ = custom_metadata
     user_key = _user_key(app_name, user_id)
     scoped_session_id = session_id or None
-    events_to_add = [
-        event for event in events if event.content and event.content.parts
-    ]
 
     with self._lock:
       deleted_ids = self._deleted_memory_ids.get(user_key, set())
       self._session_events[user_key] = self._session_events.get(user_key, {})
-      existing_events = self._session_events[user_key].get(
-          scoped_session_id, []
+      self._session_events[user_key][scoped_session_id] = _merge_events(
+          self._session_events[user_key].get(scoped_session_id, []),
+          events,
+          deleted_ids,
       )
-      existing_ids = {event.id for event in existing_events}
-      for event in events_to_add:
-        if event.id not in existing_ids and event.id not in deleted_ids:
-          existing_events.append(event.model_copy(deep=True))
-          existing_ids.add(event.id)
-      self._session_events[user_key][scoped_session_id] = existing_events
 
   @override
   async def search_memory(
@@ -177,14 +205,14 @@ class InMemoryMemoryService(BaseMemoryService):
         visible_parts = [
             part for part in event.content.parts if not part.thought
         ]
-        event_text = ' '.join(
+        event_text = " ".join(
             [part.text for part in visible_parts if part.text]
         )
         words_in_event = _extract_searchable_words(event_text)
         if not words_in_event:
           continue
 
-        event_text_lower = unicodedata.normalize('NFC', event_text).lower()
+        event_text_lower = unicodedata.normalize("NFC", event_text).lower()
         matched_words = sum(
             1
             for query_word in words_in_query
@@ -205,7 +233,7 @@ class InMemoryMemoryService(BaseMemoryService):
                   content=event.content.model_copy(
                       deep=True,
                       update={
-                          'parts': [
+                          "parts": [
                               part.model_copy(deep=True)
                               for part in visible_parts
                           ]
@@ -238,8 +266,18 @@ class InMemoryMemoryService(BaseMemoryService):
       return
     user_key = _user_key(app_name, user_id)
     with self._lock:
-      for session_id, events in self._session_events.get(user_key, {}).items():
-        kept = [event for event in events if event.id != memory_id]
-        if len(kept) != len(events):
-          self._session_events[user_key][session_id] = kept
-          self._deleted_memory_ids.setdefault(user_key, set()).add(memory_id)
+      buckets = self._session_events.get(user_key, {})
+      for session_id, events in buckets.items():
+        if any(event.id == memory_id and event.content for event in events):
+          deleted_ids = self._deleted_memory_ids.setdefault(user_key, set())
+          deleted_ids.add(memory_id)
+          kept: list[Event] = []
+          invocation_ids: set[str] = set()
+          for event in events:
+            starts_invocation = event.invocation_id not in invocation_ids
+            invocation_ids.add(event.invocation_id)
+            if event.id != memory_id or not event.content:
+              kept.append(event)
+            elif event.invocation_id and starts_invocation:
+              kept.append(_anchor(event))
+          buckets[session_id] = kept

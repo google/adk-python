@@ -15,8 +15,11 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Iterator
 from collections.abc import Mapping
 from collections.abc import MutableMapping
+import contextlib
+import contextvars
 from typing import Any
 
 from google.adk.platform import uuid as platform_uuid
@@ -37,7 +40,7 @@ from ..auth.credential_service.base_credential_service import BaseCredentialServ
 from ..events._branch_path import _BranchPath
 from ..events._internal_metadata import without_internal_metadata
 from ..events._interrupts import extract_event_interrupt_ids
-from ..events._node_path_builder import _NodePathBuilder
+from ..events._node_path_builder import NodePathBuilder
 from ..events.event import Event
 from ..live import _active_background_tool
 from ..live._active_streaming_tool import ActiveStreamingTool
@@ -60,6 +63,12 @@ from .run_config import RunConfig
 # Queue item shapes: (Event, processed_signal), (None, processed_signal) flush
 # barrier from NodeRunner._wait_for_enqueued_events, or (done_sentinel, None).
 _EventQueueItem = tuple[object, asyncio.Event | None]
+
+# (session state dict, keys) pairs collecting the state_delta keys of events
+# appended to that session while a node awaits a child run.
+_STATE_WRITE_TRACKERS: contextvars.ContextVar[
+    tuple[tuple[dict[str, Any], set[str]], ...]
+] = contextvars.ContextVar("adk_state_write_trackers", default=())
 
 
 class LlmCallsLimitExceededError(Exception):
@@ -119,6 +128,39 @@ class _AbortState:
     self.loop = loop
     self.aborted = False
     self.event_synthesized = False
+    self.root_task: asyncio.Task[Any] | None = None
+    self._kept_function_response_events: list[Event] = []
+    self._pending_plain_responses: dict[str, Event] = {}
+
+  @property
+  def is_aborting(self) -> bool:
+    """True once aborted or the invocation's root task is cancelling."""
+    return (
+        self.aborted
+        or self.signal.is_set()
+        or (self.root_task is not None and self.root_task.cancelling() > 0)
+    )
+
+  def record_kept_event(self, event: Event) -> None:
+    """Stashes a merged plain response event for abort sealing."""
+    self._kept_function_response_events.append(event)
+
+  def drain_kept_events(self) -> list[Event]:
+    """Returns and clears all stashed response events in stash order."""
+    events = list(self._kept_function_response_events)
+    self._kept_function_response_events.clear()
+    self._pending_plain_responses.clear()
+    return events
+
+  def register_pending_plain_response(
+      self, merged_event_id: str, plain_event: Event
+  ) -> None:
+    """Holds the plain-only subset of a mixed merged response until popped."""
+    self._pending_plain_responses[merged_event_id] = plain_event
+
+  def pop_pending_plain_response(self, merged_event_id: str) -> Event | None:
+    """Pops the plain-only subset registered for `merged_event_id`, if any."""
+    return self._pending_plain_responses.pop(merged_event_id, None)
 
   def __deepcopy__(self, memo: dict[int, Any] | None) -> _AbortState:
     # Preserve single-instance sharing across deepcopies and avoid traversing
@@ -531,9 +573,27 @@ class InvocationContext(BaseModel):
       await self._event_queue.put((event, None))
     else:
       # Non-partial events: block until main loop appends to session.
+      # Captured before append_event trims temp: keys from state_delta.
+      written_keys = tuple(event.actions.state_delta)
       processed = asyncio.Event()
       await self._event_queue.put((event, processed))
       await processed.wait()
+      if written_keys:
+        for state, keys in _STATE_WRITE_TRACKERS.get():
+          if state is self.session.state:
+            keys.update(written_keys)
+
+  @contextlib.contextmanager
+  def _track_state_writes(self) -> Iterator[set[str]]:
+    """Collects state_delta keys of events appended to this session."""
+    written: set[str] = set()
+    token = _STATE_WRITE_TRACKERS.set(
+        _STATE_WRITE_TRACKERS.get() + ((self.session.state, written),)
+    )
+    try:
+      yield written
+    finally:
+      _STATE_WRITE_TRACKERS.reset(token)
 
   def set_agent_state(
       self,
@@ -695,12 +755,12 @@ class InvocationContext(BaseModel):
           }
         return branch_fc_ids
 
-      self_node_path: _NodePathBuilder | None = None
+      self_node_path: NodePathBuilder | None = None
       if (
           getattr(self.agent, "mode", None) == AgentMode.SINGLE_TURN
           and self.node_path
       ):
-        self_node_path = _NodePathBuilder.from_string(self.node_path)
+        self_node_path = NodePathBuilder.from_string(self.node_path)
 
       def _is_branch_match(event: Event) -> bool:
         """Determines whether an event is part of this invocation's subtree.
@@ -788,8 +848,8 @@ class InvocationContext(BaseModel):
 
     Should meet all following conditions to pause an invocation:
       1. The current event has an interrupt function call (either in
-         `long_running_tool_ids` or a legacy HITL `adk_request_input` /
-         `adk_request_credential` call).
+         `long_running_tool_ids` or an `adk_request_input` /
+         `adk_request_credential` / `adk_request_confirmation` call).
 
     Args:
       event: The current event.

@@ -197,6 +197,13 @@ async def call_llm_async(
     model_call_context = trace.set_span_in_context(span, caller_context)
 
   async def _call_llm_with_tracing() -> AsyncGenerator[LlmResponse, None]:
+    # Record the session ID before before_model_callback so callbacks can
+    # inspect, override, or clear it without the flow refilling it afterwards.
+    if llm_request._session_id is None:  # pylint: disable=protected-access
+      llm_request._session_id = (  # pylint: disable=protected-access
+          invocation_context.session.id
+      )
+
     # Runs before_model_callback inside the call_llm span so
     # plugins observe the same span as after/error callbacks.
     if response := await flow._handle_before_model_callback(
@@ -247,12 +254,13 @@ async def call_llm_async(
           )
       ) as agen:
         async for event in agen:
+          live_event = event if isinstance(event, Event) else None
           # Rebind to call_llm span for after_model_callback.
           with trace.use_span(span, end_on_exit=False):
             if altered := await flow._handle_after_model_callback(
                 invocation_context,
                 event,
-                model_response_event,
+                live_event or model_response_event,
             ):
               event = altered
           # only yield partial response in SSE streaming mode
@@ -260,6 +268,24 @@ async def call_llm_async(
               run_config.streaming_mode == StreamingMode.SSE
               or not event.partial
           ):
+            if live_event is not None:
+              if not isinstance(event, Event):
+                base_event = Event(
+                    id=model_response_event.id,
+                    invocation_id=model_response_event.invocation_id,
+                    author=live_event.author or model_response_event.author,
+                    branch=(
+                        live_event.branch
+                        if live_event.branch is not None
+                        else model_response_event.branch
+                    ),
+                    actions=live_event.actions,
+                )
+                event = flow._finalize_model_response_event(
+                    llm_request, event, base_event
+                )
+              if not event.partial:
+                model_response_event.id = Event.new_id()
             yield event
           if event.turn_complete:
             queue = invocation_context.live_request_queue

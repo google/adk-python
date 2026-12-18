@@ -16,7 +16,6 @@ from __future__ import annotations
 
 from abc import ABC
 from abc import abstractmethod
-from typing import Optional
 from typing import TYPE_CHECKING
 
 from ...agents.callback_context import CallbackContext
@@ -35,7 +34,7 @@ class BaseCredentialService(ABC):
       self,
       auth_config: AuthConfig,
       callback_context: CallbackContext,
-  ) -> Optional[AuthCredential]:
+  ) -> AuthCredential | None:
     """
     Loads the credential by auth config and current callback context from the
     backend credential store.
@@ -49,7 +48,7 @@ class BaseCredentialService(ABC):
         trying to load the credential.
 
     Returns:
-        Optional[AuthCredential]: the credential saved in the store.
+        AuthCredential | None: the credential saved in the store.
 
     """
 

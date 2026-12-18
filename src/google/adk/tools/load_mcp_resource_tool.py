@@ -23,6 +23,7 @@ from typing import TYPE_CHECKING
 from google.genai import types
 from typing_extensions import override
 
+from . import _confirmation_utils
 from ..features import FeatureName
 from ..features import is_feature_enabled
 from ..models.llm_request import LlmRequest
@@ -47,6 +48,16 @@ class LoadMcpResourceTool(BaseTool):
 NOTE: Call when you need access to resources.""",
     )
     self._mcp_toolset = mcp_toolset
+
+  @override
+  async def check_require_confirmation(
+      self, args: dict[str, Any], tool_context: ToolContext
+  ) -> bool:
+    return await _confirmation_utils.check_require_confirmation(
+        self._mcp_toolset.require_confirmation,
+        args=args,
+        tool_context=tool_context,
+    )
 
   def _get_declaration(self) -> types.FunctionDeclaration | None:
     if is_feature_enabled(FeatureName.JSON_SCHEMA_FOR_FUNC_DECL):

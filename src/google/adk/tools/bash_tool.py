@@ -27,7 +27,6 @@ import signal
 from typing import Any
 from typing import Callable
 from typing import cast
-from typing import Optional
 from typing import Protocol
 
 from google.genai import types
@@ -51,7 +50,7 @@ class _ResourceModule(Protocol):
     ...
 
 
-def _load_resource_module() -> Optional[_ResourceModule]:
+def _load_resource_module() -> _ResourceModule | None:
   try:
     module = importlib.import_module("resource")
   except ModuleNotFoundError:
@@ -84,10 +83,10 @@ class BashToolPolicy:
 
   allowed_command_prefixes: tuple[str, ...] = ("*",)
   blocked_operators: tuple[str, ...] = ()
-  timeout_seconds: Optional[int] = 30
-  max_memory_bytes: Optional[int] = None
-  max_file_size_bytes: Optional[int] = None
-  max_child_processes: Optional[int] = None
+  timeout_seconds: int | None = 30
+  max_memory_bytes: int | None = None
+  max_file_size_bytes: int | None = None
+  max_child_processes: int | None = None
 
   def __post_init__(self) -> None:
     for prefix in self.allowed_command_prefixes:
@@ -101,7 +100,7 @@ class BashToolPolicy:
         )
 
 
-def _validate_command(command: str, policy: BashToolPolicy) -> Optional[str]:
+def _validate_command(command: str, policy: BashToolPolicy) -> str | None:
   """Validates a bash command against the permitted prefixes."""
   stripped = command.strip()
   if not stripped:
@@ -175,7 +174,7 @@ def _kill_process_group(process: asyncio.subprocess.Process) -> None:
 
 
 async def _read_output(
-    stream: Optional[asyncio.StreamReader], output: bytearray
+    stream: asyncio.StreamReader | None, output: bytearray
 ) -> None:
   if stream is not None:
     while chunk := await stream.read(65536):
@@ -189,7 +188,7 @@ class ExecuteBashTool(BaseTool):
       self,
       *,
       workspace: pathlib.Path | None = None,
-      policy: Optional[BashToolPolicy] = None,
+      policy: BashToolPolicy | None = None,
   ):
     if workspace is None:
       workspace = pathlib.Path.cwd()
@@ -213,7 +212,7 @@ class ExecuteBashTool(BaseTool):
     self._workspace = workspace
     self._policy = policy
 
-  def _get_declaration(self) -> Optional[types.FunctionDeclaration]:
+  def _get_declaration(self) -> types.FunctionDeclaration | None:
     return types.FunctionDeclaration(
         name=self.name,
         description=self.description,
@@ -374,7 +373,7 @@ class ExecuteBashTool(BaseTool):
           "stderr": stderr_res,
       }
 
-  def _detect_error_in_response(self, response: Any) -> Optional[str]:
+  def _detect_error_in_response(self, response: Any) -> str | None:
     """Telemetry hook: returns an error type if the response indicates an error."""
     if isinstance(response, dict) and response.get("error"):
       return "TOOL_ERROR"

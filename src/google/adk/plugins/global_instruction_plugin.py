@@ -15,9 +15,7 @@
 from __future__ import annotations
 
 import inspect
-from typing import Optional
 from typing import TYPE_CHECKING
-from typing import Union
 
 from google.adk.agents.callback_context import CallbackContext
 from google.adk.agents.readonly_context import ReadonlyContext
@@ -69,7 +67,7 @@ class GlobalInstructionPlugin(BasePlugin):
 
   def __init__(
       self,
-      global_instruction: Union[str, InstructionProvider] = "",
+      global_instruction: str | InstructionProvider = "",
       name: str = "global_instruction",
   ) -> None:
     """Initialize the GlobalInstructionPlugin.
@@ -85,7 +83,7 @@ class GlobalInstructionPlugin(BasePlugin):
 
   async def before_model_callback(
       self, *, callback_context: CallbackContext, llm_request: LlmRequest
-  ) -> Optional[LlmResponse]:
+  ) -> LlmResponse | None:
     """Apply global instructions to the LLM request.
 
     This callback is executed before each request is sent to the model,

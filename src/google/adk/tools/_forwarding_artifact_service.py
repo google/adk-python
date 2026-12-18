@@ -15,7 +15,6 @@
 from __future__ import annotations
 
 from typing import Any
-from typing import Optional
 from typing import TYPE_CHECKING
 
 from google.genai import types
@@ -44,8 +43,8 @@ class ForwardingArtifactService(BaseArtifactService):
       user_id: str,
       filename: str,
       artifact: types.Part | dict[str, Any],
-      session_id: Optional[str] = None,
-      custom_metadata: Optional[dict[str, Any]] = None,
+      session_id: str | None = None,
+      custom_metadata: dict[str, Any] | None = None,
   ) -> int:
     return await self.tool_context.save_artifact(
         filename=filename,
@@ -60,16 +59,16 @@ class ForwardingArtifactService(BaseArtifactService):
       app_name: str,
       user_id: str,
       filename: str,
-      session_id: Optional[str] = None,
-      version: Optional[int] = None,
-  ) -> Optional[types.Part]:
+      session_id: str | None = None,
+      version: int | None = None,
+  ) -> types.Part | None:
     return await self.tool_context.load_artifact(
         filename=filename, version=version
     )
 
   @override
   async def list_artifact_keys(
-      self, *, app_name: str, user_id: str, session_id: Optional[str] = None
+      self, *, app_name: str, user_id: str, session_id: str | None = None
   ) -> list[str]:
     return await self.tool_context.list_artifacts()
 
@@ -80,7 +79,7 @@ class ForwardingArtifactService(BaseArtifactService):
       app_name: str,
       user_id: str,
       filename: str,
-      session_id: Optional[str] = None,
+      session_id: str | None = None,
   ) -> None:
     del app_name, user_id, session_id
     if self._invocation_context.artifact_service is None:
@@ -99,7 +98,7 @@ class ForwardingArtifactService(BaseArtifactService):
       app_name: str,
       user_id: str,
       filename: str,
-      session_id: Optional[str] = None,
+      session_id: str | None = None,
   ) -> list[int]:
     del app_name, user_id, session_id
     if self._invocation_context.artifact_service is None:
@@ -118,7 +117,7 @@ class ForwardingArtifactService(BaseArtifactService):
       app_name: str,
       user_id: str,
       filename: str,
-      session_id: Optional[str] = None,
+      session_id: str | None = None,
   ) -> list[ArtifactVersion]:
     del app_name, user_id, session_id
     if self._invocation_context.artifact_service is None:
@@ -139,9 +138,9 @@ class ForwardingArtifactService(BaseArtifactService):
       app_name: str,
       user_id: str,
       filename: str,
-      session_id: Optional[str] = None,
-      version: Optional[int] = None,
-  ) -> Optional[ArtifactVersion]:
+      session_id: str | None = None,
+      version: int | None = None,
+  ) -> ArtifactVersion | None:
     del app_name, user_id, session_id
     if self._invocation_context.artifact_service is None:
       raise ValueError("Artifact service is not initialized.")

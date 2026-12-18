@@ -15,13 +15,13 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+from collections.abc import Sequence
 import enum
 import json
 import logging
 import re
 import threading
 from typing import Any
-from typing import Optional
 from typing import TypedDict
 
 from google.api_core import client_options
@@ -49,6 +49,20 @@ _LOCATION_PATTERN = re.compile(
 _VALID_LOCATION_PATTERN = re.compile(r'^[a-z0-9-]+$')
 
 
+def _as_text(value: object) -> str:
+  return value if isinstance(value, str) else ''
+
+
+def _json_default(value: object) -> object:
+  if isinstance(value, Mapping):
+    return dict(value)
+  if isinstance(value, Sequence) and not isinstance(value, (str, bytes)):
+    return list(value)
+  raise TypeError(
+      f'Object of type {type(value).__name__} is not JSON serializable'
+  )
+
+
 def _normalize_location(location: str, location_type: str) -> str:
   """Normalizes and validates a location value."""
   normalized_location = location.strip().lower()
@@ -61,7 +75,7 @@ def _normalize_location(location: str, location_type: str) -> str:
   return normalized_location
 
 
-def _extract_resource_location(resource_id: str) -> Optional[str]:
+def _extract_resource_location(resource_id: str) -> str | None:
   """Extracts and validates location from a resource id."""
   if '/locations/' not in resource_id.lower():
     return None
@@ -72,7 +86,7 @@ def _extract_resource_location(resource_id: str) -> Optional[str]:
   return _normalize_location(location_match.group(1), 'resource location')
 
 
-def _resolve_location(resource_id: str, location: Optional[str]) -> str:
+def _resolve_location(resource_id: str, location: str | None) -> str:
   """Resolves the Discovery Engine location to use for the endpoint."""
   inferred_location = _extract_resource_location(resource_id)
 
@@ -109,9 +123,9 @@ class _ClientOptionsKwargs(TypedDict, total=False):
 
 def _build_client_options(
     resource_id: str,
-    quota_project_id: Optional[str],
-    location: Optional[str],
-) -> Optional[client_options.ClientOptions]:
+    quota_project_id: str | None,
+    location: str | None,
+) -> client_options.ClientOptions | None:
   """Builds client options for Discovery Engine requests."""
   client_options_kwargs: _ClientOptionsKwargs = {}
   resolved_location = _resolve_location(resource_id, location)
@@ -141,18 +155,16 @@ class DiscoveryEngineSearchTool(FunctionTool):
 
   def __init__(
       self,
-      data_store_id: Optional[str] = None,
-      data_store_specs: Optional[
-          list[types.VertexAISearchDataStoreSpec]
-      ] = None,
-      search_engine_id: Optional[str] = None,
-      filter: Optional[str] = None,
-      max_results: Optional[int] = None,
+      data_store_id: str | None = None,
+      data_store_specs: list[types.VertexAISearchDataStoreSpec] | None = None,
+      search_engine_id: str | None = None,
+      filter: str | None = None,
+      max_results: int | None = None,
       *,
-      search_result_mode: Optional[SearchResultMode] = None,
-      location: Optional[str] = None,
-      name: Optional[str] = None,
-      description: Optional[str] = None,
+      search_result_mode: SearchResultMode | None = None,
+      location: str | None = None,
+      name: str | None = None,
+      description: str | None = None,
   ):
     """Initializes the DiscoveryEngineSearchTool.
 
@@ -219,7 +231,7 @@ class DiscoveryEngineSearchTool(FunctionTool):
     )
 
   @override
-  def _get_declaration(self) -> Optional[types.FunctionDeclaration]:
+  def _get_declaration(self) -> types.FunctionDeclaration | None:
     # FunctionTool builds the declaration from `self.func`, ignoring
     # `self.name`. LlmRequest.append_tools advertises `declaration.name` to the
     # model but keys dispatch on `tool.name`; if the two diverge the model emits
@@ -278,7 +290,7 @@ class DiscoveryEngineSearchTool(FunctionTool):
     except GoogleAPICallError as e:
       return {'status': 'error', 'error_message': str(e)}
 
-  def _detect_error_in_response(self, response: Any) -> Optional[str]:
+  def _detect_error_in_response(self, response: Any) -> str | None:
     """Telemetry hook: returns an error type if the response indicates an error."""
     if isinstance(response, dict) and response.get('status') == 'error':
       return 'TOOL_ERROR'
@@ -358,7 +370,9 @@ class DiscoveryEngineSearchTool(FunctionTool):
       uri = doc_metadata.uri
       # Prioritize URI from struct_data if it exists.
       if doc_metadata.struct_data and 'uri' in doc_metadata.struct_data:
-        uri = doc_metadata.struct_data['uri']
+        struct_uri = doc_metadata.struct_data['uri']
+        if isinstance(struct_uri, str):
+          uri = struct_uri
     return {
         'title': title,
         'url': uri,
@@ -375,17 +389,22 @@ class DiscoveryEngineSearchTool(FunctionTool):
 
     # Structured data: fields are in struct_data.
     if doc.struct_data:
-      data = dict(doc.struct_data)
-      title = data.pop('title', '')
-      uri = data.pop('uri', data.pop('link', ''))
-      content = json.dumps(data)
+      data: dict[str, object] = dict(doc.struct_data)
+      title = _as_text(data.pop('title', ''))
+      link = _as_text(data.pop('link', ''))
+      uri = _as_text(data.pop('uri', '')) or link
+      content = json.dumps(data, default=_json_default)
     # Unstructured data: fields are in derived_struct_data.
     elif doc.derived_struct_data:
       data = dict(doc.derived_struct_data)
-      title = data.get('title', '')
-      uri = data.get('link', '')
+      title = _as_text(data.get('title', ''))
+      uri = _as_text(data.get('link', ''))
       snippets = data.get('snippets', [])
-      if snippets:
+      if (
+          snippets
+          and isinstance(snippets, Sequence)
+          and not isinstance(snippets, (str, bytes))
+      ):
         snippet_texts = []
         for s in snippets:
           s_snippet = s.get('snippet') if isinstance(s, Mapping) else None
@@ -395,7 +414,12 @@ class DiscoveryEngineSearchTool(FunctionTool):
             snippet_texts.append(str(s))
         content = '\n'.join(snippet_texts)
       extractive_answers = data.get('extractive_answers', [])
-      if not content and extractive_answers:
+      if (
+          not content
+          and extractive_answers
+          and isinstance(extractive_answers, Sequence)
+          and not isinstance(extractive_answers, (str, bytes))
+      ):
         content = '\n'.join(str(a) for a in extractive_answers)
 
     return {

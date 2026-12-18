@@ -15,7 +15,7 @@
 import asyncio
 import logging
 import os
-from pathlib import Path
+import pathlib
 import shlex
 import signal
 import sys
@@ -31,9 +31,12 @@ if sys.platform == "win32":
 
 import resource
 
+from google.adk.agents import config_agent_utils
 from google.adk.tools import bash_tool
 from google.adk.tools import tool_context
+from google.adk.tools.tool_configs import ToolArgsConfig
 from google.adk.tools.tool_confirmation import ToolConfirmation
+from pydantic import ValidationError
 
 
 @pytest.fixture
@@ -299,7 +302,7 @@ class TestExecuteBashTool:
   @pytest.mark.asyncio
   async def test_timeout(
       self,
-      workspace: Path,
+      workspace: pathlib.Path,
       tool_context_confirmed: tool_context.ToolContext,
       monkeypatch: pytest.MonkeyPatch,
   ) -> None:
@@ -426,7 +429,7 @@ class TestExecuteBashTool:
 @pytest.mark.parametrize("escaped_child", [False, True])
 @pytest.mark.asyncio
 async def test_real_timeout_preserves_output(
-    workspace: Path,
+    workspace: pathlib.Path,
     tool_context_confirmed: tool_context.ToolContext,
     escaped_child: bool,
 ) -> None:
@@ -499,3 +502,88 @@ async def test_real_timeout_preserves_output(
           os.kill(pid, signal.SIGKILL)
       except (FileNotFoundError, ValueError, ProcessLookupError):
         pass
+
+
+class TestExecuteBashToolFromConfig:
+
+  def test_deserializes_policy_and_workspace(
+      self, tmp_path: pathlib.Path
+  ) -> None:
+    sandbox = tmp_path / "sandbox"
+    sandbox.mkdir()
+    cfg = str(tmp_path / "agent.yaml")
+    policy = {
+        "allowed_command_prefixes": ["ls", "cat"],
+        "blocked_operators": ["|", ";"],
+        "timeout_seconds": 15,
+        "max_memory_bytes": 1024,
+        "max_file_size_bytes": 0,
+        "max_child_processes": 4,
+    }
+    tool = bash_tool.ExecuteBashTool.from_config(
+        ToolArgsConfig(workspace="sandbox", policy=policy), cfg
+    )
+    assert tool._workspace == sandbox
+    assert tool._policy == bash_tool.BashToolPolicy(**{
+        **policy,
+        "allowed_command_prefixes": ("ls", "cat"),
+        "blocked_operators": ("|", ";"),
+    })
+    empty = bash_tool.ExecuteBashTool.from_config(
+        ToolArgsConfig(
+            workspace=None,
+            policy={"allowed_command_prefixes": [], "timeout_seconds": None},
+        ),
+        cfg,
+    )
+    assert empty._workspace == pathlib.Path.cwd()
+    assert empty._policy.allowed_command_prefixes == ()
+    assert empty._policy.timeout_seconds is None
+
+  def test_agent_yaml_round_trip(
+      self, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+  ) -> None:
+    monkeypatch.setattr(config_agent_utils, "_ENFORCE_YAML_KEY_DENYLIST", False)
+    sandbox = tmp_path / "sandbox"
+    sandbox.mkdir()
+    agent_yaml = tmp_path / "root_agent.yaml"
+    agent_yaml.write_text(
+        "name: bash_agent\n"
+        "model: gemini-2.5-flash\n"
+        "instruction: Run read-only commands.\n"
+        "tools:\n"
+        "  - name: google.adk.tools.bash_tool.ExecuteBashTool\n"
+        "    args: {workspace: ./sandbox, policy: {allowed_command_prefixes:"
+        " [ls, cat]}}\n"
+    )
+    tool = config_agent_utils.from_config(str(agent_yaml)).tools[0]
+    assert isinstance(tool, bash_tool.ExecuteBashTool)
+    assert tool._workspace == sandbox
+    assert tool._policy.allowed_command_prefixes == ("ls", "cat")
+
+  @pytest.mark.parametrize(
+      "args",
+      [
+          {"unknown_arg": {}},
+          {"policy": {"unknown_policy_field": ["ls"]}},
+          {"policy": {"allowed_command_prefixes": "ls *"}},
+          {"policy": {"allowed_command_prefixes": b"ls *"}},
+          {"policy": {"allowed_command_prefixes": {"*": 1}}},
+          {"policy": {"blocked_operators": "|;"}},
+          {"policy": "ls"},
+          {"workspace": 123},
+          {"workspace": b"sandbox"},
+      ],
+  )
+  def test_rejects_invalid_config_fail_closed(
+      self, tmp_path: pathlib.Path, args: dict[str, object]
+  ) -> None:
+    with pytest.raises(ValueError) as exc_info:
+      bash_tool.ExecuteBashTool.from_config(
+          ToolArgsConfig(**args), str(tmp_path / "agent.yaml")
+      )
+    msg = str(exc_info.value)
+    assert not isinstance(exc_info.value, ValidationError)
+    assert "ExecuteBashTool" in msg
+    assert next(iter(args)) in msg
+    assert "functools.partial" not in msg

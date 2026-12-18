@@ -27,7 +27,7 @@ from google.auth.credentials import Credentials
 from google.genai import types
 from typing_extensions import override
 
-from ..events._rewind_events import _apply_rewinds
+from ..events._rewind_events import get_active_events
 from ..utils._event_loop_cache import per_loop_value
 from ..utils._google_client_headers import merge_tracking_http_options
 from ..utils.vertex_ai_utils import get_express_mode_api_key
@@ -245,7 +245,7 @@ class VertexAiMemoryBankService(BaseMemoryService):
     await self._add_events_to_memory_from_events(
         app_name=session.app_name,
         user_id=session.user_id,
-        events_to_process=_apply_rewinds(session.events),
+        events_to_process=get_active_events(session.events),
     )
 
   @override
@@ -742,10 +742,10 @@ def _log_ingest_task_error(task: asyncio.Task[object]) -> None:
 def _should_filter_out_event(event: Event) -> bool:
   """Returns whether the event should be filtered out."""
   # Deferred: a module-level import would load the agent and flow stack too.
-  from ..flows.llm_flows.context._contents import _is_auth_event
+  from ..flows.llm_flows.context._contents import is_auth_event
 
   content = _without_thoughts(event.content)
-  return _is_empty_content(content) or _is_auth_event(event)
+  return _is_empty_content(content) or is_auth_event(event)
 
 
 def _without_thoughts(content: types.Content | None) -> types.Content | None:
