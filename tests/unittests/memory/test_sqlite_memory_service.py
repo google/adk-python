@@ -59,9 +59,11 @@ def _make_event(
     timestamp: float,
     *,
     event_id: str | None = None,
+    invocation_id: str = "",
 ) -> Event:
   event = Event(
       author=author,
+      invocation_id=invocation_id,
       timestamp=timestamp,
       content=types.Content(
           role="user",
@@ -1170,3 +1172,278 @@ async def test_add_session_to_memory_keeps_turns_outside_a_truncated_session(
       app_name="app", user_id="user", query="paris"
   )
   assert [m.content.parts[0].text for m in result.memories] == ["trip to paris"]
+
+
+def _make_rewind(rewound_invocation_id: str, timestamp: float) -> Event:
+  return Event(
+      invocation_id="inv-rewind",
+      author="user",
+      timestamp=timestamp,
+      actions=EventActions(rewind_before_invocation_id=rewound_invocation_id),
+  )
+
+
+async def _search_texts(service: SqliteMemoryService, query: str) -> list[str]:
+  result = await service.search_memory(
+      app_name="app", user_id="user", query=query
+  )
+  return sorted(m.content.parts[0].text for m in result.memories)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ingestion", ["events", "session"])
+async def test_rewind_removes_turns_added_as_events(
+    tmp_path, fts_mode, ingestion
+):
+  """A later rewind removes stored turns, sent as events or with its session."""
+  service = SqliteMemoryService(db_path=tmp_path / "memory.db", fts=fts_mode)
+  kept = _make_event("user", "trip to paris", 1.0, invocation_id="inv-kept")
+  rewound = _make_event(
+      "user", "address is baker street", 2.0, invocation_id="inv-rewound"
+  )
+  later = _make_event("user", "dinner in rome", 2.5, invocation_id="inv-later")
+  await service.add_events_to_memory(
+      app_name="app",
+      user_id="user",
+      session_id="session-1",
+      events=[kept, rewound, later],
+  )
+  rewind = _make_rewind("inv-rewound", 3.0)
+
+  if ingestion == "session":
+    await service.add_session_to_memory(
+        _make_session([kept, rewound, later, rewind])
+    )
+  else:
+    await service.add_events_to_memory(
+        app_name="app",
+        user_id="user",
+        session_id="session-1",
+        events=[rewind],
+    )
+
+  assert await _search_texts(service, "paris baker rome") == ["trip to paris"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("session_id", ["session-1", None])
+async def test_rewind_in_the_same_call_skips_the_turns_it_took_back(
+    tmp_path, fts_mode, session_id
+):
+  """A rewind sent with the turns it took back keeps them out of memory."""
+  service = SqliteMemoryService(db_path=tmp_path / "memory.db", fts=fts_mode)
+  events = [
+      _make_event("user", "trip to paris", 1.0, invocation_id="inv-kept"),
+      _make_event(
+          "user", "address is baker street", 2.0, invocation_id="inv-rewound"
+      ),
+      _make_rewind("inv-rewound", 3.0),
+  ]
+
+  await service.add_events_to_memory(
+      app_name="app", user_id="user", session_id=session_id, events=events
+  )
+
+  assert await _search_texts(service, "paris baker") == ["trip to paris"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("resend_rewind", [False, True])
+async def test_rewind_removes_only_turns_from_the_rewound_one_to_itself(
+    tmp_path, fts_mode, resend_rewind
+):
+  """A rewind keeps the turns before the rewound one and after the rewind."""
+  service = SqliteMemoryService(db_path=tmp_path / "memory.db", fts=fts_mode)
+  await service.add_events_to_memory(
+      app_name="app",
+      user_id="user",
+      session_id="session-1",
+      events=[
+          _make_event("user", "trip to paris", 1.0, invocation_id="inv-kept"),
+          _make_event(
+              "user",
+              "address is baker street",
+              2.0,
+              invocation_id="inv-rewound",
+          ),
+      ],
+  )
+  rewind = _make_rewind("inv-rewound", 3.0)
+
+  await service.add_events_to_memory(
+      app_name="app",
+      user_id="user",
+      session_id="session-1",
+      events=[
+          _make_event("user", "dinner in rome", 2.5, invocation_id="inv-later"),
+          rewind,
+          _make_event(
+              "user", "flight to london", 4.0, invocation_id="inv-after"
+          ),
+      ],
+  )
+  if resend_rewind:
+    await service.add_events_to_memory(
+        app_name="app", user_id="user", session_id="session-1", events=[rewind]
+    )
+
+  assert await _search_texts(service, "paris baker rome london") == [
+      "flight to london",
+      "trip to paris",
+  ]
+
+
+@pytest.mark.asyncio
+async def test_rewind_keeps_turns_of_other_sessions_and_users(
+    tmp_path, fts_mode
+):
+  """A rewind leaves the turns of another session or user in place."""
+  service = SqliteMemoryService(db_path=tmp_path / "memory.db", fts=fts_mode)
+  for user_id, session_id in [
+      ("user", "session-1"),
+      ("user", "session-2"),
+      ("other-user", "session-1"),
+  ]:
+    await service.add_events_to_memory(
+        app_name="app",
+        user_id=user_id,
+        session_id=session_id,
+        events=[
+            _make_event("user", "trip to paris", 1.0, invocation_id="inv-kept"),
+            _make_event(
+                "user",
+                "address is baker street",
+                2.0,
+                invocation_id="inv-rewound",
+            ),
+            _make_event(
+                "user", "dinner in rome", 2.5, invocation_id="inv-later"
+            ),
+        ],
+    )
+
+  await service.add_events_to_memory(
+      app_name="app",
+      user_id="user",
+      session_id="session-1",
+      events=[_make_rewind("inv-rewound", 3.0)],
+  )
+
+  user_result = await service.search_memory(
+      app_name="app", user_id="user", query="baker rome"
+  )
+  other_user_result = await service.search_memory(
+      app_name="app", user_id="other-user", query="baker rome"
+  )
+  assert [m.custom_metadata["session_id"] for m in user_result.memories] == [
+      "session-2",
+      "session-2",
+  ]
+  assert [
+      m.custom_metadata["session_id"] for m in other_user_result.memories
+  ] == ["session-1", "session-1"]
+
+
+@pytest.mark.asyncio
+async def test_rewind_without_session_id_keeps_turns_from_earlier_calls(
+    tmp_path, fts_mode
+):
+  """Without a session ID, a rewind sent on its own deletes no stored turns.
+
+  Turns added without a session ID share one bucket across conversations, so
+  a later rewind cannot tell the turns it took back from other ones.
+  """
+  service = SqliteMemoryService(db_path=tmp_path / "memory.db", fts=fts_mode)
+  await service.add_events_to_memory(
+      app_name="app",
+      user_id="user",
+      events=[
+          _make_event("user", "trip to paris", 1.0, invocation_id="inv-kept"),
+          _make_event(
+              "user",
+              "address is baker street",
+              2.0,
+              invocation_id="inv-rewound",
+          ),
+      ],
+  )
+
+  await service.add_events_to_memory(
+      app_name="app", user_id="user", events=[_make_rewind("inv-rewound", 3.0)]
+  )
+
+  assert await _search_texts(service, "paris baker") == [
+      "address is baker street",
+      "trip to paris",
+  ]
+
+
+@pytest.mark.asyncio
+async def test_rewind_works_on_a_database_created_without_invocation_ids(
+    tmp_path, fts_mode
+):
+  """A database from before invocation IDs were stored is upgraded on open."""
+  db_path = tmp_path / "memory.db"
+  with closing(sqlite3.connect(db_path)) as conn:
+    conn.executescript("""
+        CREATE TABLE adk_memory_metadata (
+          key TEXT PRIMARY KEY,
+          value TEXT NOT NULL
+        );
+        INSERT INTO adk_memory_metadata (key, value)
+        VALUES ('schema_version', '1');
+        CREATE TABLE memory_events (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          app_name TEXT NOT NULL,
+          user_id TEXT NOT NULL,
+          session_id TEXT NOT NULL,
+          event_id TEXT NOT NULL,
+          author TEXT NOT NULL,
+          timestamp REAL NOT NULL,
+          content_json TEXT NOT NULL,
+          search_text TEXT NOT NULL,
+          UNIQUE(app_name, user_id, session_id, event_id)
+        );
+        CREATE INDEX idx_memory_events_scope
+        ON memory_events(app_name, user_id, timestamp DESC);
+        INSERT INTO memory_events (
+          app_name, user_id, session_id, event_id,
+          author, timestamp, content_json, search_text
+        ) VALUES (
+          'app', 'user', 'session-1', 'old', 'user', 0.5,
+          '{"parts":[{"text":"old note on lisbon"}],"role":"user"}',
+          'old note on lisbon'
+        );
+        """)
+  service = SqliteMemoryService(db_path=db_path, fts=fts_mode)
+
+  await service.add_events_to_memory(
+      app_name="app",
+      user_id="user",
+      session_id="session-1",
+      events=[
+          _make_event("user", "trip to paris", 1.0, invocation_id="inv-kept"),
+          _make_event(
+              "user",
+              "address is baker street",
+              2.0,
+              invocation_id="inv-rewound",
+          ),
+      ],
+  )
+  await service.add_events_to_memory(
+      app_name="app",
+      user_id="user",
+      session_id="session-1",
+      events=[_make_rewind("inv-rewound", 3.0)],
+  )
+
+  assert await _search_texts(service, "lisbon paris baker") == [
+      "old note on lisbon",
+      "trip to paris",
+  ]
+  with closing(sqlite3.connect(db_path)) as conn:
+    columns = [
+        row[1] for row in conn.execute("PRAGMA table_info(memory_events)")
+    ]
+  assert "invocation_id" in columns
