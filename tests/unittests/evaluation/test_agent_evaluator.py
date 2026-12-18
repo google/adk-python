@@ -851,6 +851,42 @@ def test_get_results_as_rows_handles_missing_expected_invocation():
   assert rows[0]["actual_response"] == "hello"
 
 
+def test_get_results_as_rows_skips_thought_parts():
+  """Rows show the response the metrics scored, without the model's thoughts.
+
+  With `include_thoughts` or `PlanReActPlanner`, a final response holds
+  thought parts. The metrics skip them, so the failure table must too, or it
+  shows the model's reasoning as part of the response.
+  """
+  thought = genai_types.Part(text="1. Recall the capital.", thought=True)
+  answer = genai_types.Part(text="Paris")
+  result = _EvalMetricResultWithInvocation(
+      actual_invocation=Invocation(
+          user_content=_content("Capital of France?"),
+          final_response=genai_types.Content(parts=[thought, answer]),
+      ),
+      expected_invocation=Invocation(
+          user_content=_content("Capital of France?"),
+          final_response=genai_types.Content(parts=[thought, answer]),
+      ),
+      eval_metric_result=EvalMetricResult(
+          metric_name="response_match_score",
+          threshold=0.8,
+          score=1.0,
+          eval_status=EvalStatus.PASSED,
+      ),
+  )
+
+  rows = AgentEvaluator._get_results_as_rows(
+      eval_set_id="s",
+      eval_id="c",
+      eval_metric_results={"response_match_score": [result]},
+  )
+
+  assert rows[0]["actual_response"] == "Paris"
+  assert rows[0]["expected_response"] == "Paris"
+
+
 def test_process_metrics_informational_metric_is_never_a_failure():
   """An informational metric (INFORMATIONAL status) never fails or raises.
 

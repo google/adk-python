@@ -378,6 +378,54 @@ def test_invocation_details_are_vertical(capsys):
   )
 
 
+def test_invocation_details_skip_thought_parts(capsys):
+  """The responses shown leave out thought parts, as the metrics do.
+
+  With `include_thoughts` or `PlanReActPlanner`, a final response holds
+  thought parts. Showing them would present the model's reasoning as part of
+  the response that `response_match_score` scored.
+  """
+  final_response = genai_types.Content(
+      parts=[
+          genai_types.Part(text="1. Recall the capital.", thought=True),
+          genai_types.Part(text="Paris"),
+      ]
+  )
+  metric = EvalMetricResult(
+      metric_name=PrebuiltMetrics.RESPONSE_MATCH_SCORE.value,
+      threshold=0.8,
+      score=1.0,
+      eval_status=EvalStatus.PASSED,
+  )
+  invocation = Invocation(
+      user_content=genai_types.Content(
+          parts=[genai_types.Part(text="Capital of France?")]
+      ),
+      final_response=final_response,
+  )
+  eval_result = EvalCaseResult(
+      eval_set_id="eval-set",
+      eval_id="eval-id",
+      final_eval_status=EvalStatus.PASSED,
+      overall_eval_metric_results=[metric],
+      eval_metric_result_per_invocation=[
+          EvalMetricResultPerInvocation(
+              actual_invocation=invocation,
+              expected_invocation=invocation,
+              eval_metric_results=[metric],
+          )
+      ],
+      session_id="session-id",
+  )
+
+  pretty_print_eval_result(eval_result)
+
+  details = capsys.readouterr().out.split("Invocation Details:\n")[1]
+  assert "Recall the capital" not in details
+  assert "expected_response:          Paris\n" in details
+  assert "actual_response:            Paris\n" in details
+
+
 def test_invocation_details_wrap_long_values(capsys):
   """A long value wraps under its own value column, not back to the margin."""
   invocation = Invocation(
