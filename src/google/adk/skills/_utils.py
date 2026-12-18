@@ -182,6 +182,8 @@ def _parse_skill_md_content(content: str) -> tuple[dict[str, Any], str]:
   Raises:
     ValueError: If SKILL.md is invalid.
   """
+  # Editors such as Windows Notepad save UTF-8 files with a leading BOM.
+  content = content.removeprefix("\ufeff")
   if not content.startswith("---"):
     raise ValueError("SKILL.md must start with YAML frontmatter (---)")
 
