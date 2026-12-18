@@ -2055,8 +2055,9 @@ class TestMCPTool:
     tool_context.request_confirmation = Mock()
     args = {"param1": "test_value", "extra_arg": 123}
 
-    with patch.object(
-        tool, "_invoke_callable", new_callable=AsyncMock
+    with patch(
+        "google.adk.tools._confirmation_utils.invoke_callable",
+        new_callable=AsyncMock,
     ) as mock_invoke_callable:
       mock_invoke_callable.return_value = (
           True  # Mock the return of require_confirmation
@@ -2068,7 +2069,9 @@ class TestMCPTool:
           "tool_context": tool_context,
       }
       mock_invoke_callable.assert_called_once_with(
-          _require_confirmation_func, expected_args_to_call
+          _require_confirmation_func,
+          expected_args_to_call,
+          unwrapped=_require_confirmation_func,
       )
 
       assert result == {
@@ -2491,8 +2494,9 @@ class TestMCPTool:
     tool_context.request_confirmation = Mock()
     args = {"param1": "test_value", "extra_arg": 123}
 
-    with patch.object(
-        tool, "_invoke_callable", new_callable=AsyncMock
+    with patch(
+        "google.adk.tools._confirmation_utils.invoke_callable",
+        new_callable=AsyncMock,
     ) as mock_invoke_callable:
       mock_invoke_callable.return_value = True
 
@@ -2504,7 +2508,9 @@ class TestMCPTool:
           "ctx": tool_context,
       }
       mock_invoke_callable.assert_called_once_with(
-          _require_confirmation_func, expected_args_to_call
+          _require_confirmation_func,
+          expected_args_to_call,
+          unwrapped=_require_confirmation_func,
       )
 
       assert result == {

@@ -43,6 +43,9 @@ from google.adk.dependencies._mcp import Context as McpContext
 from google.adk.dependencies._mcp import FastMCP
 from google.adk.features import FeatureName
 from google.adk.features._feature_registry import temporary_feature_override
+from google.adk.models.llm_request import LlmRequest
+from google.adk.sessions.session import Session
+from google.adk.tools._confirmation_utils import apply_confirmation_gate
 from google.adk.tools.load_mcp_resource_tool import LoadMcpResourceTool
 from google.adk.tools.mcp_tool import mcp_toolset as mcp_toolset_module
 from google.adk.tools.mcp_tool.mcp_session_manager import _http_debug_var
@@ -57,7 +60,9 @@ from google.adk.tools.mcp_tool.mcp_toolset import McpToolsetConfig
 from google.adk.tools.mcp_tool.session_context import SessionContext
 from google.adk.tools.set_model_response_tool import SetModelResponseTool
 from google.adk.tools.tool_configs import ToolArgsConfig
+from google.adk.tools.tool_confirmation import ToolConfirmation
 from google.adk.tools.tool_context import ToolContext
+from google.genai import types
 from mcp import StdioServerParameters
 from mcp.shared.memory import create_client_server_memory_streams
 from mcp.types import BlobResourceContents
@@ -69,6 +74,22 @@ import pytest
 
 from ._in_memory_session import _lowlevel_server
 from ._sdk_compat import make_mcp_error
+
+_FUNCTION_CALL_ID = "call-1"
+
+
+def _make_tool_context(
+    tool_confirmation: ToolConfirmation | None = None,
+) -> ToolContext:
+  invocation_context = MagicMock(spec=InvocationContext)
+  invocation_context._state_schema = None
+  invocation_context.session = MagicMock(spec=Session)
+  invocation_context.session.state = {}
+  return ToolContext(
+      invocation_context=invocation_context,
+      function_call_id=_FUNCTION_CALL_ID,
+      tool_confirmation=tool_confirmation,
+  )
 
 
 class MockMCPTool:
@@ -402,6 +423,147 @@ class TestMcpToolset:
     assert tools[1].name == "tool2"
     assert tools[2].name == "tool3"
     assert tools[3].name == "load_mcp_resource"
+
+  async def _get_resource_tool(self, require_confirmation):
+    self.mock_session.list_tools = AsyncMock(
+        return_value=MockListToolsResult([])
+    )
+    toolset = McpToolset(
+        connection_params=self.mock_stdio_params,
+        require_confirmation=require_confirmation,
+        use_mcp_resources=True,
+    )
+    toolset._mcp_session_manager = self.mock_session_manager
+    (resource_tool,) = await toolset.get_tools()
+    assert isinstance(resource_tool, LoadMcpResourceTool)
+    return resource_tool
+
+  @pytest.mark.asyncio
+  @pytest.mark.parametrize(
+      ("tool_confirmation", "expected"),
+      [
+          (
+              None,
+              {
+                  "error": (
+                      "This tool call requires confirmation, please approve"
+                      " or reject."
+                  )
+              },
+          ),
+          (
+              ToolConfirmation(confirmed=False),
+              {"error": "This tool call is rejected."},
+          ),
+          (ToolConfirmation(confirmed=True), None),
+      ],
+  )
+  @pytest.mark.parametrize(
+      "require_confirmation",
+      [
+          True,
+          lambda path: path.startswith("/private"),
+          lambda resource_names: set(resource_names) & {"private"},
+      ],
+      ids=["true", "missing_parameter", "truthy_non_bool"],
+  )
+  async def test_resource_tool_applies_toolset_confirmation(
+      self, require_confirmation, tool_confirmation, expected
+  ):
+    """A call needing confirmation loads resource contents only if approved."""
+    resource_tool = await self._get_resource_tool(require_confirmation)
+    tool_context = _make_tool_context(tool_confirmation)
+    args = {"resource_names": ["private"]}
+
+    response = await apply_confirmation_gate(resource_tool, args, tool_context)
+    if response is None:
+      response = await resource_tool.run_async(
+          args=args, tool_context=tool_context
+      )
+    llm_request = LlmRequest(
+        model="dummy",
+        contents=[
+            types.Content(
+                role="user",
+                parts=[
+                    types.Part.from_function_response(
+                        name=resource_tool.name, response=response
+                    )
+                ],
+            )
+        ],
+    )
+    toolset = resource_tool._mcp_toolset
+    with (
+        patch.object(
+            toolset, "list_resources", AsyncMock(return_value=["private"])
+        ),
+        patch.object(
+            toolset, "read_resource", AsyncMock(return_value=[])
+        ) as read_resource,
+    ):
+      await resource_tool.process_llm_request(
+          tool_context=tool_context, llm_request=llm_request
+      )
+
+    if expected is None:
+      read_resource.assert_awaited_once_with(
+          "private", readonly_context=tool_context
+      )
+    else:
+      assert response == expected
+      read_resource.assert_not_awaited()
+    requested = tool_context.actions.requested_tool_confirmations
+    assert list(requested) == (
+        [_FUNCTION_CALL_ID] if tool_confirmation is None else []
+    )
+
+  @pytest.mark.asyncio
+  async def test_resource_tool_without_confirmation_proceeds(self):
+    """Without require_confirmation, load_mcp_resource runs ungated."""
+    resource_tool = await self._get_resource_tool(require_confirmation=False)
+    tool_context = _make_tool_context()
+
+    response = await apply_confirmation_gate(
+        resource_tool, {"resource_names": ["private"]}, tool_context
+    )
+
+    assert response is None
+    assert not tool_context.actions.requested_tool_confirmations
+
+  @pytest.mark.asyncio
+  async def test_resource_tool_uses_confirmation_predicate(self):
+    """A toolset predicate decides per call from the resource names."""
+    seen_contexts = []
+
+    async def needs_confirmation(resource_names, tool_context):
+      seen_contexts.append(tool_context)
+      return "private" in resource_names
+
+    resource_tool = await self._get_resource_tool(
+        require_confirmation=needs_confirmation
+    )
+    public_context = _make_tool_context()
+    private_context = _make_tool_context()
+
+    public = await apply_confirmation_gate(
+        resource_tool, {"resource_names": ["public"]}, public_context
+    )
+    private = await apply_confirmation_gate(
+        resource_tool, {"resource_names": ["private"]}, private_context
+    )
+
+    assert public is None
+    assert private == {
+        "error": (
+            "This tool call requires confirmation, please approve or reject."
+        )
+    }
+    assert seen_contexts == [public_context, private_context]
+    assert not public_context.actions.requested_tool_confirmations
+    assert list(private_context.actions.requested_tool_confirmations) == [
+        _FUNCTION_CALL_ID
+    ]
 
   @pytest.mark.asyncio
   async def test_get_tools_follows_pagination_cursor(self):

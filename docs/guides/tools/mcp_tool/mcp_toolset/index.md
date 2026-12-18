@@ -231,7 +231,11 @@ confirmation to every tool the server publishes, including tools it adds later.
 You can pass a function instead. It receives the call's arguments as keyword
 arguments, plus the call's `Context` if it declares a parameter annotated with
 `Context` or named `tool_context`, and returns `True` when the call needs
-approval.
+approval. With `use_mcp_resources=True`, the setting also gates
+`load_mcp_resource`, whose calls carry a single `resource_names` argument. A
+call missing an argument the function requires without a default, such as a
+`load_mcp_resource` call under a function that requires `path`, is held for
+confirmation.
 [ToolConfirmation](../../tool_confirmation/index.md) describes how the client
 application answers the request.
 
