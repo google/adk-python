@@ -351,11 +351,17 @@ def _execute_sql(
       rows.append(row_values)
 
     result: dict[str, Any] = {"status": "SUCCESS", "rows": rows}
-    if (
-        settings.max_query_result_rows is not None
-        and len(rows) == settings.max_query_result_rows
-    ):
-      result["result_is_likely_truncated"] = True
+    if settings.max_query_result_rows is not None:
+      # The row iterator reports the full size of the query result, so use it
+      # when available instead of guessing from the number of rows fetched,
+      # which flags a result with exactly max_query_result_rows rows.
+      total_rows = getattr(row_iterator, "total_rows", None)
+      if isinstance(total_rows, int):
+        is_truncated = total_rows > len(rows)
+      else:
+        is_truncated = len(rows) == settings.max_query_result_rows
+      if is_truncated:
+        result["result_is_likely_truncated"] = True
     return result
   except Exception as ex:  # pylint: disable=broad-except
     return {
