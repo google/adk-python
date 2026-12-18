@@ -25,6 +25,8 @@ from __future__ import annotations
 
 import asyncio
 import collections
+from collections.abc import Awaitable
+from collections.abc import Callable
 from collections.abc import Mapping
 from collections.abc import Sequence
 import hashlib
@@ -33,11 +35,13 @@ import logging
 import time
 from typing import Any
 from typing import TYPE_CHECKING
+from typing import TypeVar
 
 if TYPE_CHECKING:
   import agentplatform
 
 logger = logging.getLogger("google_adk." + __name__)
+_T = TypeVar("_T")
 
 _AGENT_ENGINE_DISPLAY_NAME = "adk-sandboxes"
 _SHELL_TEMPLATE_PREFIX = "adk-shell"
@@ -128,7 +132,12 @@ class SandboxManager:
       )
     state = self.__dict__.copy()
     # The locks belong to this process, and cannot be pickled.
-    for name in ("_agent_engine_lock", "_template_locks", "_sandbox_locks"):
+    for name in (
+        "_agent_engine_lock",
+        "_template_locks",
+        "_sandbox_locks",
+        "_sandbox_lock_waiters",
+    ):
       del state[name]
     state["_client"] = None
     return state
@@ -146,6 +155,9 @@ class SandboxManager:
     )
     self._sandbox_locks: collections.defaultdict[str, asyncio.Lock] = (
         collections.defaultdict(asyncio.Lock)
+    )
+    self._sandbox_lock_waiters: collections.defaultdict[str, int] = (
+        collections.defaultdict(int)
     )
 
   async def get_agent_engine_name(self) -> str:
@@ -267,6 +279,42 @@ class SandboxManager:
     )
     return _state(sandbox)
 
+  async def _run_with_sandbox_lock(
+      self, sandbox_name: str, op: Callable[[], Awaitable[_T]]
+  ) -> _T:
+    """Runs ``op`` serialized per sandbox, holding the lock until it finishes.
+
+    If the caller is cancelled while ``op`` is already running inside the lock
+    (for instance during an ``asyncio.to_thread`` SDK call), the caller still
+    cancels promptly while the shielded task keeps the lock until the worker
+    completes. The lock entry is removed only once no waiters remain.
+    """
+    lock = self._sandbox_locks[sandbox_name]
+    self._sandbox_lock_waiters[sandbox_name] += 1
+    cancelled = False
+
+    async def _runner() -> _T:
+      try:
+        async with lock:
+          if cancelled:
+            raise asyncio.CancelledError
+          return await op()
+      finally:
+        self._sandbox_lock_waiters[sandbox_name] -= 1
+        if self._sandbox_lock_waiters[sandbox_name] == 0:
+          self._sandbox_lock_waiters.pop(sandbox_name, None)
+          self._sandbox_locks.pop(sandbox_name, None)
+
+    task = asyncio.create_task(_runner())
+    # Prevent "Task exception was never retrieved" if op() fails after the
+    # caller has already been cancelled.
+    task.add_done_callback(lambda t: None if t.cancelled() else t.exception())
+    try:
+      return await asyncio.shield(task)
+    except BaseException:
+      cancelled = True
+      raise
+
   async def pause_sandbox(self, sandbox_name: str) -> bool:
     """Pauses a sandbox, keeping its filesystem for a later resume.
 
@@ -274,7 +322,8 @@ class SandboxManager:
       Whether the sandbox was paused by this call. A sandbox that is already
       paused or pausing is left as is.
     """
-    async with self._sandbox_locks[sandbox_name]:
+
+    async def _op() -> bool:
       state = await self.get_sandbox_state(sandbox_name)
       if state in (_SANDBOX_STATE_PAUSED, _SANDBOX_STATE_PAUSING):
         return False
@@ -290,13 +339,16 @@ class SandboxManager:
         )
       return True
 
+    return await self._run_with_sandbox_lock(sandbox_name, _op)
+
   async def resume_sandbox_if_paused(self, sandbox_name: str) -> bool:
     """Resumes a sandbox if it is paused.
 
     Returns:
       Whether the sandbox was resumed by this call.
     """
-    async with self._sandbox_locks[sandbox_name]:
+
+    async def _op() -> bool:
       if await self.get_sandbox_state(sandbox_name) != _SANDBOX_STATE_PAUSED:
         return False
       logger.info("Resuming sandbox: %s", sandbox_name)
@@ -311,6 +363,8 @@ class SandboxManager:
         )
       return True
 
+    return await self._run_with_sandbox_lock(sandbox_name, _op)
+
   async def delete_sandbox(self, sandbox_name: str) -> None:
     """Deletes a sandbox, after any pause or resume of it has finished.
 
@@ -318,12 +372,14 @@ class SandboxManager:
     that is still resuming, so a deletion waits for this manager's own pause or
     resume of the sandbox to finish first.
     """
-    async with self._sandbox_locks[sandbox_name]:
+
+    async def _op() -> None:
       logger.info("Deleting sandbox: %s", sandbox_name)
       await asyncio.to_thread(
           self._get_client().sandboxes.delete, name=sandbox_name
       )
-    self._sandbox_locks.pop(sandbox_name, None)
+
+    await self._run_with_sandbox_lock(sandbox_name, _op)
 
   async def sandbox_exists(self, sandbox_name: str) -> bool:
     """Returns whether a sandbox exists and has not terminated."""
