@@ -1,5 +1,24 @@
 # Changelog
 
+## [1.40.0](https://github.com/google/adk-python/compare/v1.39.1...v1.40.0) (2026-12-18)
+
+
+### Features
+
+* **models:** send the ADK session id to a LiteLLM proxy (v1 backport) ([#8746](https://github.com/google/adk-python/issues/8746)) ([6264579](https://github.com/google/adk-python/commit/62645790549447b073b10b41bebfa12bdd9ed02f))
+* Stop using obsolete Gemini 1.x / 2+ model-id check in UrlContextTool (v1 backport) ([#8747](https://github.com/google/adk-python/issues/8747)) ([ed60e6c](https://github.com/google/adk-python/commit/ed60e6cfac339ad6e91ba8a26598708acaec855e))
+* Stop using obsolete Gemini 1.x / 2+ model-id checks in ADK (v1 backport) ([#8748](https://github.com/google/adk-python/issues/8748)) ([dba45c8](https://github.com/google/adk-python/commit/dba45c873476e56ad0ea4656fe78ff9f19d7f504))
+
+
+### Bug Fixes
+
+* **ci:** fix Python 3.11-3.14 BigQuery universe_domain mocks and StaticPool reset on v1 ([#8757](https://github.com/google/adk-python/issues/8757)) ([ef69bff](https://github.com/google/adk-python/commit/ef69bff7608be4d76ba520e683503a92a18e11f4))
+* enable built-in and function tool combination on Gemini 3+ (v1 backport) ([#8751](https://github.com/google/adk-python/issues/8751)) ([08b93ed](https://github.com/google/adk-python/commit/08b93ed7b64705170a733557b13177cc19c1adf8))
+* **eval:** send Gemini 4 a thinking level instead of the default budget (v1 backport) ([#8749](https://github.com/google/adk-python/issues/8749)) ([1ecb1ef](https://github.com/google/adk-python/commit/1ecb1ef05f474c75708616e26af3eaecc4902f5f))
+* **security:** backport 19 Tier 0 security hardening fixes to v1 ([#8745](https://github.com/google/adk-python/issues/8745)) ([8943cbc](https://github.com/google/adk-python/commit/8943cbc1c481020ef19ec2190e50bdd58a64e259))
+* stop retrying context cache creation on models that refuse it (v1 backport) ([#8750](https://github.com/google/adk-python/issues/8750)) ([f9181c6](https://github.com/google/adk-python/commit/f9181c6a08c675a67a5f822bf42046e55da34751))
+* treat Gemini names without a version number as current models (v1 backport) ([#8752](https://github.com/google/adk-python/issues/8752)) ([4c472bc](https://github.com/google/adk-python/commit/4c472bcd16614d408ecd1a1d6035416fdd428adc))
+
 ## [1.39.1](https://github.com/google/adk-python/compare/v1.39.0...v1.39.1) (2026-08-27)
 
 
