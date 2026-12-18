@@ -122,6 +122,12 @@ class ToolSimulationConfig(BaseModel):
     return self
 
 
+_DEFAULT_THINKING_CONFIG = genai_types.ThinkingConfig(
+    include_thoughts=False,
+    thinking_budget=10240,
+)
+
+
 @experimental(FeatureName.ENVIRONMENT_SIMULATION)
 class EnvironmentSimulationConfig(BaseModel):
   """Configuration for EnvironmentSimulation."""
@@ -142,7 +148,11 @@ class EnvironmentSimulationConfig(BaseModel):
           )
       ),
   )
-  """The configuration for the internal simulator LLM calls."""
+  """The configuration for the internal simulator LLM calls.
+
+  Its default thinking budget is sent as thinking level MEDIUM to Gemini 4 and
+  later models and unnumbered current Gemini names such as gemini-flash-latest.
+  """
 
   tracing: Optional[str] = None
   """Tracing data (e.g., a prior agent run trace in JSON string format) to

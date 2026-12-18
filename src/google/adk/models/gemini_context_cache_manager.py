@@ -35,9 +35,30 @@ logger = logging.getLogger("google_adk." + __name__)
 
 # Gemini API requires a minimum of 4096 tokens for cached content.
 _GEMINI_MIN_CACHE_TOKENS = 4096
+_EXPLICIT_CACHING_UNSUPPORTED_SUBSTRINGS = (
+    "does not support explicit context caching",
+    "explicit caching is not supported for ",
+    "is not supported for context caching",
+)
+_models_without_explicit_caching: set[tuple[str, str]] = set()
 
 if TYPE_CHECKING:
   from google.genai import Client
+
+
+def _is_explicit_caching_unsupported(error: Exception) -> bool:
+  """Return whether an API error reports no explicit caching for the model."""
+  message = str(error).lower()
+  return any(
+      phrase in message for phrase in _EXPLICIT_CACHING_UNSUPPORTED_SUBSTRINGS
+  )
+
+
+def _require_model(llm_request: LlmRequest) -> str:
+  model = llm_request.model
+  if model is None:
+    raise ValueError("Context caching requires a model name.")
+  return model
 
 
 @experimental
@@ -321,6 +342,13 @@ class GeminiContextCacheManager:
     Returns:
         Cache metadata if successful, None otherwise
     """
+    model = _require_model(llm_request)
+    refusal_key = (
+        json.dumps(self._cache_scope(), sort_keys=True, default=str),
+        model,
+    )
+    if refusal_key in _models_without_explicit_caching:
+      return None
     # Check if we have token count from previous response for cache size validation
     if llm_request.cacheable_contents_token_count is None:
       logger.info(
@@ -353,6 +381,16 @@ class GeminiContextCacheManager:
       # Create cache using Gemini API directly
       return await self._create_gemini_cache(llm_request, cache_contents_count)
     except Exception as e:
+      if _is_explicit_caching_unsupported(e):
+        if refusal_key not in _models_without_explicit_caching:
+          _models_without_explicit_caching.add(refusal_key)
+          logger.warning(
+              "Model %s does not support explicit context caching; "
+              "ContextCacheConfig has no effect for this model and requests "
+              "will be sent without an explicit cache.",
+              model,
+          )
+        return None
       logger.warning("Failed to create cache: %s", e)
       return None
 

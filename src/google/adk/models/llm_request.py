@@ -22,6 +22,7 @@ from google.genai import types
 from pydantic import BaseModel
 from pydantic import ConfigDict
 from pydantic import Field
+from pydantic import PrivateAttr
 
 from ..agents.context_cache_config import ContextCacheConfig
 from ..tools.base_tool import BaseTool
@@ -98,6 +99,15 @@ class LlmRequest(BaseModel):
   When using the interactions API, this ID is used to chain interactions
   together, allowing the API to maintain conversation state without sending
   the full history.
+  """
+
+  _session_id: Optional[str] = PrivateAttr(default=None)
+  """Internal ADK session ID populated by the LLM flow before model callbacks.
+
+  Used by adapters that forward conversation grouping metadata (such as
+  ``LiteLlm`` proxy requests). Excluded from serialization and the public
+  ``LlmRequest`` schema; ``None`` for requests built outside an LLM flow or on
+  live paths.
   """
 
   def append_instructions(

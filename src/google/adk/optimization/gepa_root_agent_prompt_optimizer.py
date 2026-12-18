@@ -31,6 +31,7 @@ from ..models.llm_response import LlmResponse
 from ..models.registry import LLMRegistry
 from ..utils.context_utils import Aclosing
 from ..utils.feature_decorator import experimental
+from ..utils.model_name_utils import _with_gemini_4_thinking_level
 from .agent_optimizer import AgentOptimizer
 from .data_types import AgentWithScores
 from .data_types import OptimizerResult
@@ -40,6 +41,11 @@ from .sampler import Sampler
 _logger = logging.getLogger("google_adk." + __name__)
 
 _AGENT_PROMPT_NAME = "agent_prompt"
+
+_DEFAULT_THINKING_CONFIG = genai_types.ThinkingConfig(
+    include_thoughts=True,
+    thinking_budget=10240,
+)
 
 
 class GEPARootAgentPromptOptimizerConfig(BaseModel):
@@ -59,7 +65,12 @@ class GEPARootAgentPromptOptimizerConfig(BaseModel):
               thinking_budget=10240,
           )
       ),
-      description="The configuration for the optimizer model.",
+      description=(
+          "The configuration for the optimizer model. Its default thinking"
+          " budget is sent as thinking level HIGH to Gemini 4 and later"
+          " models and unnumbered current Gemini names such as"
+          " gemini-flash-latest."
+      ),
   )
 
   max_metric_calls: int = Field(
@@ -244,11 +255,17 @@ class GEPARootAgentPromptOptimizer(
     )
 
     llm = self._llm_class(model=self._config.optimizer_model)
+    reflection_config = _with_gemini_4_thinking_level(
+        self._config.model_configuration,
+        model=self._config.optimizer_model,
+        default_thinking_config=_DEFAULT_THINKING_CONFIG,
+        thinking_level=genai_types.ThinkingLevel.HIGH,
+    )
 
     def reflection_lm(prompt: str) -> str:
       llm_request = LlmRequest(
           model=self._config.optimizer_model,
-          config=self._config.model_configuration,
+          config=reflection_config,
           contents=[
               genai_types.Content(
                   parts=[genai_types.Part(text=prompt)],
@@ -261,9 +278,8 @@ class GEPARootAgentPromptOptimizer(
         response_text = ""
         async with Aclosing(llm.generate_content_async(llm_request)) as agen:
           async for llm_response in agen:
-            llm_response: LlmResponse
-            generated_content: genai_types.Content = llm_response.content
-            if not generated_content.parts:
+            generated_content = llm_response.content
+            if not generated_content or not generated_content.parts:
               continue
             response_text = "".join(
                 part.text

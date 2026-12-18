@@ -17,6 +17,7 @@ from datetime import datetime
 import importlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -87,7 +88,7 @@ ENV GOOGLE_CLOUD_LOCATION={gcp_region}
 # Set up environment variables - End
 
 # Install ADK - Start
-RUN pip install google-adk=={adk_version}
+{install_adk}
 # Install ADK - End
 
 # Copy agent - Start
@@ -103,7 +104,7 @@ COPY --chown=myuser:myuser "agents/{app_name}/" "/app/agents/{app_name}/"
 
 EXPOSE {port}
 
-CMD adk {command} --port={port} {host_option} {service_option} {trace_to_cloud_option} {otel_to_cloud_option} {allow_origins_option} {a2a_option} {trigger_sources_option} "/app/agents"
+{start_command}
 """
 
 _AGENT_ENGINE_APP_TEMPLATE: Final[str] = """
@@ -427,6 +428,123 @@ def _resolve_project(project_in_option: Optional[str]) -> str:
   return project
 
 
+# app_name is interpolated verbatim into the generated Dockerfile (COPY/RUN
+# instructions and the shell-form CMD) by _DOCKERFILE_TEMPLATE. It defaults to
+# the basename of the agent source folder, so its value can come from a
+# directory name the deploying developer did not choose (a cloned or shared
+# agent template). Restrict it to a plain identifier before it reaches the
+# template so it cannot break out of a Dockerfile instruction or the CMD shell.
+_APP_NAME_PATTERN: Final[re.Pattern[str]] = re.compile(
+    r'^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,62}$'
+)
+
+
+def _validate_app_name(app_name: str) -> None:
+  """Validates the deploy app name before it is written into a Dockerfile.
+
+  Args:
+    app_name: The app name, either passed via --app_name or derived from the
+      agent source folder basename.
+
+  Raises:
+    click.ClickException: If the app name is not a plain identifier.
+  """
+  if not _APP_NAME_PATTERN.fullmatch(app_name):
+    raise click.ClickException(
+        f'Invalid app name {app_name!r}. The app name is used in the generated'
+        ' Dockerfile and must contain only letters, digits, hyphens,'
+        ' underscores, and periods (1-63 characters, starting with a letter,'
+        ' digit, hyphen, or underscore).'
+    )
+
+
+def _validate_dockerfile_env_value(name: str, value: Optional[str]) -> None:
+  """Validates a value written into a Dockerfile ENV instruction."""
+  if value is not None and ('\n' in value or '\r' in value):
+    raise click.ClickException(
+        f'Invalid value for {name}. The value is written into the generated'
+        ' Dockerfile and must not span multiple lines.'
+    )
+
+
+def _validate_dockerfile_literal(name: str, value: Any) -> str:
+  """Validates a value interpolated into a single-line Dockerfile line."""
+  text = str(value)
+  if '\n' in text or '\r' in text:
+    raise click.ClickException(
+        f'Invalid {name}: {text!r}. Value must not contain line breaks.'
+    )
+  return text
+
+
+def _to_exec_form(instruction: str, args: list[str]) -> str:
+  """Renders a Dockerfile instruction in exec (JSON array) form."""
+  return f'{instruction} {json.dumps(args)}'
+
+
+def _render_install_agent_deps(
+    app_name: str, requirements_txt_path: str, missing_comment: str
+) -> str:
+  """Renders the agent requirements install line in exec form."""
+  _validate_app_name(app_name)
+  if not os.path.exists(requirements_txt_path):
+    return missing_comment
+  return _to_exec_form(
+      'RUN',
+      ['pip', 'install', '-r', f'/app/agents/{app_name}/requirements.txt'],
+  )
+
+
+def _render_dockerfile(
+    *,
+    gcp_project_id: Optional[str],
+    gcp_region: Optional[str],
+    app_name: str,
+    port: int,
+    command: str,
+    install_agent_deps: str,
+    service_options: list[str],
+    trace_to_cloud_option: str,
+    otel_to_cloud_option: str,
+    allow_origins_option: str,
+    adk_version: str,
+    host_option: str,
+    a2a_option: str,
+    trigger_sources_option: str,
+) -> str:
+  """Renders the deploy Dockerfile with validated literals and exec-form CMD."""
+  _validate_app_name(app_name)
+  _validate_dockerfile_env_value('GOOGLE_CLOUD_PROJECT', gcp_project_id)
+  _validate_dockerfile_env_value('GOOGLE_CLOUD_LOCATION', gcp_region)
+  port_text = _validate_dockerfile_literal('port', port)
+  adk_version_text = _validate_dockerfile_literal('adk_version', adk_version)
+  install_adk = _to_exec_form(
+      'RUN', ['pip', 'install', f'google-adk=={adk_version_text}']
+  )
+  cmd_args = ['adk', *command.split(), f'--port={port_text}']
+  for opt in (
+      host_option,
+      *service_options,
+      trace_to_cloud_option,
+      otel_to_cloud_option,
+      allow_origins_option,
+      a2a_option,
+      trigger_sources_option,
+  ):
+    if opt:
+      cmd_args.append(opt)
+  cmd_args.append('/app/agents')
+  return _DOCKERFILE_TEMPLATE.format(
+      gcp_project_id=gcp_project_id,
+      gcp_region=gcp_region,
+      app_name=app_name,
+      port=port_text,
+      install_adk=install_adk,
+      install_agent_deps=install_agent_deps,
+      start_command=_to_exec_form('CMD', cmd_args),
+  )
+
+
 def _validate_gcloud_extra_args(
     extra_gcloud_args: Optional[tuple[str, ...]], adk_managed_args: set[str]
 ) -> None:
@@ -589,14 +707,14 @@ def _validate_agent_import(
         sys.modules.pop(key, None)
 
 
-def _get_service_option_by_adk_version(
+def _get_service_options_by_adk_version(
     adk_version: str,
     session_uri: Optional[str],
     artifact_uri: Optional[str],
     memory_uri: Optional[str],
     use_local_storage: Optional[bool] = None,
-) -> str:
-  """Returns service option string based on adk_version."""
+) -> list[str]:
+  """Returns service options based on adk_version, one per argv entry."""
   parsed_version = parse(adk_version)
   options: list[str] = []
 
@@ -619,7 +737,26 @@ def _get_service_option_by_adk_version(
           else '--no_use_local_storage'
       ))
 
-  return ' '.join(options)
+  return options
+
+
+def _get_service_option_by_adk_version(
+    adk_version: str,
+    session_uri: Optional[str],
+    artifact_uri: Optional[str],
+    memory_uri: Optional[str],
+    use_local_storage: Optional[bool] = None,
+) -> str:
+  """Returns service option string based on adk_version."""
+  return ' '.join(
+      _get_service_options_by_adk_version(
+          adk_version,
+          session_uri,
+          artifact_uri,
+          memory_uri,
+          use_local_storage,
+      )
+  )
 
 
 def _get_ignore_patterns_func(
@@ -714,7 +851,8 @@ def to_cloud_run(
     memory_service_uri: The URI of the memory service.
     use_local_storage: Whether to use local .adk storage in the container.
   """
-  app_name = app_name or os.path.basename(agent_folder)
+  app_name = app_name or os.path.basename(os.path.normpath(agent_folder))
+  _validate_app_name(app_name)
   if parse(adk_version) >= parse('1.3.0') and not use_local_storage:
     session_service_uri = session_service_uri or 'memory://'
     artifact_service_uri = artifact_service_uri or 'memory://'
@@ -733,10 +871,8 @@ def to_cloud_run(
     ignore_func = _get_ignore_patterns_func(agent_folder)
     shutil.copytree(agent_folder, agent_src_path, ignore=ignore_func)
     requirements_txt_path = os.path.join(agent_src_path, 'requirements.txt')
-    install_agent_deps = (
-        f'RUN pip install -r "/app/agents/{app_name}/requirements.txt"'
-        if os.path.exists(requirements_txt_path)
-        else '# No requirements.txt found.'
+    install_agent_deps = _render_install_agent_deps(
+        app_name, requirements_txt_path, '# No requirements.txt found.'
     )
     click.echo('Copying agent source code completed.')
 
@@ -750,14 +886,14 @@ def to_cloud_run(
     trigger_sources_option = (
         f'--trigger_sources={trigger_sources}' if trigger_sources else ''
     )
-    dockerfile_content = _DOCKERFILE_TEMPLATE.format(
+    dockerfile_content = _render_dockerfile(
         gcp_project_id=project,
         gcp_region=region,
         app_name=app_name,
         port=port,
         command='web' if with_ui else 'api_server',
         install_agent_deps=install_agent_deps,
-        service_option=_get_service_option_by_adk_version(
+        service_options=_get_service_options_by_adk_version(
             adk_version,
             session_service_uri,
             artifact_service_uri,
@@ -945,9 +1081,10 @@ def to_agent_engine(
       useful when the local environment does not have the same dependencies as
       the deployment environment.
   """
-  app_name = os.path.basename(agent_folder)
+  app_name = os.path.basename(os.path.normpath(agent_folder))
+  _validate_app_name(app_name)
   display_name = display_name or app_name
-  parent_folder = os.path.dirname(agent_folder)
+  parent_folder = os.path.dirname(os.path.normpath(agent_folder))
   adk_app_object = adk_app_object or 'root_agent'
   if adk_app_object not in ['root_agent', 'app']:
     click.echo(
@@ -1266,7 +1403,8 @@ def to_gke(
   click.echo(f'  Cluster:         {cluster_name}')
   click.echo('--------------------------------------------------\n')
 
-  app_name = app_name or os.path.basename(agent_folder)
+  app_name = app_name or os.path.basename(os.path.normpath(agent_folder))
+  _validate_app_name(app_name)
   if parse(adk_version) >= parse('1.3.0') and not use_local_storage:
     session_service_uri = session_service_uri or 'memory://'
     artifact_service_uri = artifact_service_uri or 'memory://'
@@ -1286,10 +1424,8 @@ def to_gke(
     ignore_func = _get_ignore_patterns_func(agent_folder)
     shutil.copytree(agent_folder, agent_src_path, ignore=ignore_func)
     requirements_txt_path = os.path.join(agent_src_path, 'requirements.txt')
-    install_agent_deps = (
-        f'RUN pip install -r "/app/agents/{app_name}/requirements.txt"'
-        if os.path.exists(requirements_txt_path)
-        else ''
+    install_agent_deps = _render_install_agent_deps(
+        app_name, requirements_txt_path, ''
     )
     click.secho('✅ Environment prepared.', fg='green')
 
@@ -1301,14 +1437,14 @@ def to_gke(
     click.secho('\nSTEP 2: Generating deployment files...', bold=True)
     click.echo('  - Creating Dockerfile...')
     host_option = '--host=0.0.0.0' if adk_version > '0.5.0' else ''
-    dockerfile_content = _DOCKERFILE_TEMPLATE.format(
+    dockerfile_content = _render_dockerfile(
         gcp_project_id=project,
         gcp_region=region,
         app_name=app_name,
         port=port,
         command='web' if with_ui else 'api_server',
         install_agent_deps=install_agent_deps,
-        service_option=_get_service_option_by_adk_version(
+        service_options=_get_service_options_by_adk_version(
             adk_version,
             session_service_uri,
             artifact_service_uri,

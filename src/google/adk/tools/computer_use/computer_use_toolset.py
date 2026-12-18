@@ -133,9 +133,9 @@ class ComputerUseToolset(BaseToolset):
     @functools.wraps(navigate_method)
     async def wrapper(url: str) -> Any:
       # Deferred to keep `requests` off the computer-use import path.
-      from ..load_web_page import _is_blocked_hostname
-      from ..load_web_page import _parse_request_target
-      from ..load_web_page import _resolve_direct_addresses
+      from .._url_validator import _is_blocked_hostname
+      from .._url_validator import _parse_request_target
+      from .._url_validator import _resolve_direct_addresses
 
       try:
         if not isinstance(url, str):
