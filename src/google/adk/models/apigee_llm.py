@@ -435,6 +435,24 @@ def _parse_logprobs(
   )
 
 
+def _parse_usage(
+    usage: dict[str, Any],
+) -> types.GenerateContentResponseUsageMetadata:
+  """Parses OpenAI usage data into GenerateContentResponseUsageMetadata."""
+  # A reported 0 is kept; None means the provider did not report the field.
+  return types.GenerateContentResponseUsageMetadata(
+      prompt_token_count=usage.get('prompt_tokens', 0),
+      candidates_token_count=usage.get('completion_tokens', 0),
+      total_token_count=usage.get('total_tokens', 0),
+      thoughts_token_count=(usage.get('completion_tokens_details') or {}).get(
+          'reasoning_tokens'
+      ),
+      cached_content_token_count=(usage.get('prompt_tokens_details') or {}).get(
+          'cached_tokens'
+      ),
+  )
+
+
 def _is_malformed_arguments(arguments: object) -> bool:
   """Whether tool call arguments are given but are not a JSON object."""
   if not isinstance(arguments, str) or not arguments:
@@ -1277,15 +1295,7 @@ class ChatCompletionsResponseHandler:
     parts = self._get_content_parts()
 
     usage = response.get('usage', {})
-    reasoning_tokens = (usage.get('completion_tokens_details', {}) or {}).get(
-        'reasoning_tokens', 0
-    ) or 0
-    usage_metadata = types.GenerateContentResponseUsageMetadata(
-        prompt_token_count=usage.get('prompt_tokens', 0),
-        candidates_token_count=usage.get('completion_tokens', 0),
-        total_token_count=usage.get('total_tokens', 0),
-        thoughts_token_count=reasoning_tokens if reasoning_tokens else None,
-    )
+    usage_metadata = _parse_usage(usage)
     logprobs_result = _parse_logprobs(choice.get('logprobs'))
 
     custom_metadata = {}
@@ -1335,11 +1345,7 @@ class ChatCompletionsResponseHandler:
 
     usage_metadata = None
     if self.usage:
-      usage_metadata = types.GenerateContentResponseUsageMetadata(
-          prompt_token_count=self.usage.get('prompt_tokens', 0),
-          candidates_token_count=self.usage.get('completion_tokens', 0),
-          total_token_count=self.usage.get('total_tokens', 0),
-      )
+      usage_metadata = _parse_usage(self.usage)
 
     choices = chunk.get('choices')
     if not choices:

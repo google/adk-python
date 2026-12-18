@@ -1203,6 +1203,79 @@ def test_parse_response_usage_metadata() -> None:
   assert usage_metadata.thoughts_token_count == 4
 
 
+def test_parse_response_usage_metadata_cached_and_reasoning() -> None:
+  """Non-stream response maps reasoning and cached prompt tokens."""
+  client = CompletionsHTTPClient(base_url='http://test')
+  response_dict = {
+      'choices': [{
+          'message': {'role': 'assistant', 'content': 'hello'},
+          'finish_reason': 'stop',
+      }],
+      'usage': {
+          'prompt_tokens': 100,
+          'completion_tokens': 400,
+          'total_tokens': 500,
+          'completion_tokens_details': {'reasoning_tokens': 300},
+          'prompt_tokens_details': {'cached_tokens': 64},
+      },
+  }
+  llm_response = client._parse_response(response_dict)
+  usage_metadata = llm_response.usage_metadata
+  assert usage_metadata is not None
+  assert usage_metadata.thoughts_token_count == 300
+  assert usage_metadata.cached_content_token_count == 64
+
+
+def test_stream_chunk_usage_metadata_carries_reasoning_and_cached() -> None:
+  """Streamed final chunk carries reasoning and cached prompt tokens."""
+  handler = ChatCompletionsResponseHandler()
+  chunk = {
+      'model': 'test-model',
+      'choices': [{'delta': {'content': 'hi'}, 'finish_reason': 'stop'}],
+      'usage': {
+          'prompt_tokens': 100,
+          'completion_tokens': 400,
+          'total_tokens': 500,
+          'completion_tokens_details': {'reasoning_tokens': 300},
+          'prompt_tokens_details': {'cached_tokens': 64},
+      },
+  }
+  responses = list(handler.process_chunk(chunk))
+  usage_metadata = responses[-1].usage_metadata
+  assert usage_metadata is not None
+  assert usage_metadata.thoughts_token_count == 300
+  assert usage_metadata.cached_content_token_count == 64
+
+
+def test_parse_response_usage_metadata_keeps_reported_zero() -> None:
+  """A reported zero is kept; an unreported detail stays None."""
+  client = CompletionsHTTPClient(base_url='http://test')
+  response_dict = {
+      'choices': [{
+          'message': {'role': 'assistant', 'content': 'hello'},
+          'finish_reason': 'stop',
+      }],
+      'usage': {
+          'prompt_tokens': 10,
+          'completion_tokens': 5,
+          'total_tokens': 15,
+          'completion_tokens_details': {'reasoning_tokens': 0},
+          'prompt_tokens_details': {'cached_tokens': 0},
+      },
+  }
+  usage_metadata = client._parse_response(response_dict).usage_metadata
+  assert usage_metadata is not None
+  assert usage_metadata.thoughts_token_count == 0
+  assert usage_metadata.cached_content_token_count == 0
+
+  del response_dict['usage']['completion_tokens_details']
+  del response_dict['usage']['prompt_tokens_details']
+  usage_metadata = client._parse_response(response_dict).usage_metadata
+  assert usage_metadata is not None
+  assert usage_metadata.thoughts_token_count is None
+  assert usage_metadata.cached_content_token_count is None
+
+
 @pytest.mark.asyncio
 @mock.patch('google.genai.Client')
 async def test_api_client_passes_credentials_when_provided(
