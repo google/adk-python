@@ -896,7 +896,7 @@ class TestScanNodeEvents:
         "result": {"k": 1}
     }
 
-  @pytest.mark.parametrize("text", ['{"a": 1}', "plain"])
+  @pytest.mark.parametrize("text", ['{"a": 1}', "{}", "[1, 2]", "plain"])
   def test_scan_keeps_text_for_a_string_result_field(self, text):
     """Text for a string "result" field is kept, even when it is JSON."""
     ri = RequestInput(

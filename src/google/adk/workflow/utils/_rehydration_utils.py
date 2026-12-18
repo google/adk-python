@@ -121,6 +121,18 @@ def _unwrap_response(data: Any, *, parse_json: bool = True) -> Any:
   ``parse_json`` is False.
 
   Otherwise returns ``data`` unchanged.
+
+  When a ``RequestInput`` object schema declares its own ``result`` field,
+  resume (``_reconstruct_node_states``) keeps ``{"result": value}`` as the
+  answer itself, with one exception: a text value that parses to a non-empty
+  object whose keys are all schema fields is taken as the whole answer. So
+  when the only property is a string ``result``, the text
+  ``'{"result": "x"}'`` resolves to ``{"result": "x"}``, while ``'{"a": 1}'``,
+  ``'{}'``, ``'[1, 2]'`` or ``'plain'`` stay the literal value of ``result``.
+  This precedence is intended: the CLI and web clients wrap typed text as
+  ``{"result": text}``, and unwrapping is how a structured answer typed by a
+  user reaches the node. Text that is itself a valid answer is therefore
+  always unwrapped.
   """
   if isinstance(data, dict) and len(data) == 1 and _RESULT_KEY in data:
     value = data[_RESULT_KEY]
