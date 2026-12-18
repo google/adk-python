@@ -34,6 +34,8 @@ class ContextCacheConfig(BaseModel):
   Context caching can significantly reduce costs and improve response times
   by reusing previously processed context across multiple requests.
 
+  This config has no effect on a model that does not support explicit context
+  caching, such as Gemini 4: its requests are sent without an explicit cache.
   Attributes:
       cache_intervals: Maximum number of invocations to reuse the same cache before refreshing it
       ttl_seconds: Time-to-live for cache in seconds

@@ -41,19 +41,23 @@ from google.adk.models.lite_llm import _function_declaration_to_tool_param
 from google.adk.models.lite_llm import _get_completion_inputs
 from google.adk.models.lite_llm import _get_content
 from google.adk.models.lite_llm import _get_provider_from_model
+from google.adk.models.lite_llm import _get_upload_params
 from google.adk.models.lite_llm import _is_anthropic_model
+from google.adk.models.lite_llm import _is_proxied_model
 from google.adk.models.lite_llm import _message_to_generate_content_response
 from google.adk.models.lite_llm import _MISSING_TOOL_RESULT_MESSAGE
 from google.adk.models.lite_llm import _model_response_to_chunk
 from google.adk.models.lite_llm import _model_response_to_generate_content_response
 from google.adk.models.lite_llm import _parse_tool_calls_from_text
 from google.adk.models.lite_llm import _redirect_litellm_loggers_to_stdout
+from google.adk.models.lite_llm import _requires_file_uri_fallback
 from google.adk.models.lite_llm import _safe_json_serialize
 from google.adk.models.lite_llm import _schema_to_dict
 from google.adk.models.lite_llm import _split_message_content_and_tool_calls
 from google.adk.models.lite_llm import _THOUGHT_SIGNATURE_SEPARATOR
 from google.adk.models.lite_llm import _to_litellm_response_format
 from google.adk.models.lite_llm import _to_litellm_role
+from google.adk.models.lite_llm import _warn_gemini_via_litellm
 from google.adk.models.lite_llm import FunctionChunk
 from google.adk.models.lite_llm import LiteLlm
 from google.adk.models.lite_llm import LiteLLMClient
@@ -4988,6 +4992,238 @@ async def test_generate_content_async_skips_request_log_build_above_debug(
       assert mock_build.called is should_call
   finally:
     litellm_logger.setLevel(original_level)
+
+
+@pytest.fixture
+def isolated_proxy_env(monkeypatch):
+  """Clears proxy-related env vars and module flags for isolated testing."""
+  for var in (
+      "LITELLM_PROXY_API_BASE",
+      "LITELLM_PROXY_API_KEY",
+      "OPENAI_BASE_URL",
+      "OPENAI_API_BASE",
+      "OPENAI_API_KEY",
+      "USE_LITELLM_PROXY",
+  ):
+    monkeypatch.delenv(var, raising=False)
+  for attr in ("api_base", "api_key", "api_version", "use_litellm_proxy"):
+    monkeypatch.setattr(litellm, attr, None, raising=False)
+  return monkeypatch
+
+
+def test_is_proxied_model_detection(isolated_proxy_env):
+  """Detects LiteLLM proxy via prefix, completion args, module, and env."""
+  assert _is_proxied_model("litellm_proxy/openai/gpt-4o") is True
+  assert _is_proxied_model("openai/gpt-4o") is False
+  assert (
+      _is_proxied_model(
+          "openai/gpt-4o", {"custom_llm_provider": "litellm_proxy"}
+      )
+      is True
+  )
+  assert _is_proxied_model("openai/gpt-4o", {"use_litellm_proxy": True}) is True
+  assert (
+      _is_proxied_model("openai/gpt-4o", {"use_litellm_proxy": "true"}) is True
+  )
+  assert (
+      _is_proxied_model("openai/gpt-4o", {"use_litellm_proxy": "false"})
+      is False
+  )
+  isolated_proxy_env.setattr(litellm, "use_litellm_proxy", True)
+  assert _is_proxied_model("openai/gpt-4o") is True
+  isolated_proxy_env.setattr(litellm, "use_litellm_proxy", False)
+  isolated_proxy_env.setenv("USE_LITELLM_PROXY", "true")
+  assert _is_proxied_model("openai/gpt-4o") is True
+
+
+def test_get_upload_params_explicit_and_proxy_fallbacks(isolated_proxy_env):
+  """Extracts explicit overrides and falls back to proxy env/module attrs."""
+  assert _get_upload_params(
+      "openai/gpt-4o",
+      {
+          "api_base": " https://gateway.internal/v1/ ",
+          "api_key": " key-123 ",
+          "api_version": "2024-06-01",
+      },
+  ) == {
+      "api_base": "https://gateway.internal/v1",
+      "api_key": "key-123",
+      "api_version": "2024-06-01",
+  }
+  assert _get_upload_params("openai/gpt-4o", {}) is None
+
+  isolated_proxy_env.setenv(
+      "LITELLM_PROXY_API_BASE", "https://proxy.internal/v1/"
+  )
+  isolated_proxy_env.setenv("LITELLM_PROXY_API_KEY", "proxy-secret")
+  assert _get_upload_params("openai/gpt-4o", {"use_litellm_proxy": True}) == {
+      "api_base": "https://proxy.internal/v1",
+      "api_key": "proxy-secret",
+  }
+
+  # Direct models ignore LITELLM_PROXY_* fallbacks.
+  assert _get_upload_params("openai/gpt-4o", {}) is None
+
+
+def test_get_upload_params_rejects_blank_or_slash_only_env(isolated_proxy_env):
+  """Ignores whitespace-only or slash-only proxy env values."""
+  isolated_proxy_env.setenv("LITELLM_PROXY_API_BASE", " /// ")
+  isolated_proxy_env.setenv("LITELLM_PROXY_API_KEY", "   ")
+  assert _get_upload_params("litellm_proxy/openai/gpt-4o", {}) is None
+
+
+def test_requires_file_uri_fallback_honors_proxy(isolated_proxy_env):
+  """Skips file URI text fallback when routed through a LiteLLM proxy."""
+  assert (
+      _requires_file_uri_fallback(
+          "openai", "openai/gpt-4o", "https://example.com/doc.pdf"
+      )
+      is True
+  )
+  assert (
+      _requires_file_uri_fallback(
+          "openai",
+          "openai/gpt-4o",
+          "https://example.com/doc.pdf",
+          is_proxied=True,
+      )
+      is False
+  )
+
+
+def test_warn_gemini_via_litellm_suppressed_for_proxied_models(
+    isolated_proxy_env,
+):
+  """Does not emit native Gemini warning when routed via LiteLLM proxy."""
+  with warnings.catch_warnings(record=True) as caught:
+    warnings.simplefilter("always")
+    _warn_gemini_via_litellm(
+        "gemini/gemini-2.5-flash", {"use_litellm_proxy": True}
+    )
+  assert not caught
+
+
+@pytest.mark.asyncio
+async def test_get_content_proxied_upload_without_endpoint_raises(
+    isolated_proxy_env,
+):
+  """Fails closed when a proxied file upload has no proxy api_base."""
+  pdf_part = types.Part(
+      inline_data=types.Blob(
+          data=b"%PDF-1.4 secret", mime_type="application/pdf"
+      )
+  )
+  with patch(
+      "litellm.acreate_file", new_callable=AsyncMock
+  ) as mock_acreate_file:
+    with pytest.raises(ValueError, match="LiteLLM Proxy endpoint is unknown"):
+      await _get_content(
+          [pdf_part],
+          provider="openai",
+          model="openai/gpt-4o",
+          upload_params={"api_key": "proxy-key"},
+          is_proxied=True,
+      )
+    mock_acreate_file.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_get_content_forwards_endpoint_overrides_to_acreate_file(
+    isolated_proxy_env,
+):
+  """Forwards api_base/api_key/api_version for proxied and direct uploads."""
+  pdf_part = types.Part(
+      inline_data=types.Blob(data=b"%PDF-1.4 body", mime_type="application/pdf")
+  )
+  mock_file_resp = MagicMock(id="file-proxy-123")
+  with patch(
+      "litellm.acreate_file",
+      new_callable=AsyncMock,
+      return_value=mock_file_resp,
+  ) as mock_acreate_file:
+    # Proxied Azure upload routes via openai provider to the proxy endpoint.
+    result = await _get_content(
+        [pdf_part],
+        provider="azure",
+        model="azure/gpt-4o",
+        upload_params={
+            "api_base": "https://proxy.internal/v1",
+            "api_key": "proxy-key",
+        },
+        is_proxied=True,
+    )
+    assert result == [{"type": "file", "file": {"file_id": "file-proxy-123"}}]
+    mock_acreate_file.assert_awaited_once_with(
+        file=b"%PDF-1.4 body",
+        purpose="assistants",
+        custom_llm_provider="openai",
+        api_base="https://proxy.internal/v1",
+        api_key="proxy-key",
+    )
+
+    # Direct OpenAI upload with explicit gateway api_base forwards overrides.
+    mock_acreate_file.reset_mock()
+    await _get_content(
+        [pdf_part],
+        provider="openai",
+        model="openai/gpt-4o",
+        upload_params={
+            "api_base": "https://gateway.internal/v1",
+            "api_key": "gw-key",
+        },
+        is_proxied=False,
+    )
+    mock_acreate_file.assert_awaited_once_with(
+        file=b"%PDF-1.4 body",
+        purpose="assistants",
+        custom_llm_provider="openai",
+        api_base="https://gateway.internal/v1",
+        api_key="gw-key",
+    )
+
+
+@pytest.mark.asyncio
+async def test_generate_content_async_proxied_upload_stays_in_proxy(
+    isolated_proxy_env, mock_client
+):
+  """End-to-end: LiteLlm forwards proxy endpoint to acreate_file."""
+  llm = LiteLlm(
+      model="openai/gpt-4o",
+      llm_client=mock_client,
+      api_base="https://proxy.internal/v1/",
+      api_key="proxy-key",
+      use_litellm_proxy=True,
+  )
+  llm_request = LlmRequest(
+      contents=[
+          types.Content(
+              role="user",
+              parts=[
+                  types.Part(
+                      inline_data=types.Blob(
+                          data=b"%PDF-1.4 confidential",
+                          mime_type="application/pdf",
+                      )
+                  )
+              ],
+          )
+      ]
+  )
+  mock_file_resp = MagicMock(id="file-in-proxy")
+  with patch(
+      "litellm.acreate_file",
+      new_callable=AsyncMock,
+      return_value=mock_file_resp,
+  ) as mock_acreate_file:
+    responses = [resp async for resp in llm.generate_content_async(llm_request)]
+    assert responses
+    mock_acreate_file.assert_awaited_once_with(
+        file=b"%PDF-1.4 confidential",
+        purpose="assistants",
+        custom_llm_provider="openai",
+        api_base="https://proxy.internal/v1",
+        api_key="proxy-key",
+    )
 
 
 def _session_llm_request(

@@ -637,6 +637,16 @@ class BaseAgent(BaseModel):
     Returns:
       The created agent.
     """
+    from .config_agent_utils import _enforce_yaml_key_denylist  # pylint: disable=g-import-not-at-top
+
+    if isinstance(config, BaseModel):
+      data = config.model_dump(exclude_unset=True)
+      if hasattr(config, 'model_extra') and config.model_extra:
+        data.update(config.model_extra)
+      _enforce_yaml_key_denylist(data, config_abs_path)
+    elif isinstance(config, dict):
+      _enforce_yaml_key_denylist(config, config_abs_path)
+
     kwargs = cls.__create_kwargs(config, config_abs_path)
     kwargs = cls._parse_config(config, config_abs_path, kwargs)
     return cls(**kwargs)
