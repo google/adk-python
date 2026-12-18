@@ -188,6 +188,55 @@ def test_get_examples_filters_results_below_similarity_threshold(
   ]
 
 
+def test_get_examples_requests_the_configured_top_k(search_examples):
+  search_examples.return_value = SimpleNamespace(results=[])
+
+  VertexAiExampleStore(_STORE_NAME, top_k=3).get_examples("query")
+
+  assert search_examples.call_args.kwargs["config"] == {"top_k": 3}
+
+
+def test_get_examples_filters_results_below_configured_threshold(
+    search_examples,
+):
+  search_examples.return_value = SimpleNamespace(
+      results=[
+          _result(search_key="below", score=0.79),
+          _result(search_key="at threshold", score=0.8),
+          _result(search_key="above", score=0.95),
+      ]
+  )
+
+  examples = VertexAiExampleStore(
+      _STORE_NAME, similarity_threshold=0.8
+  ).get_examples("query")
+
+  assert [example.input.parts[0].text for example in examples] == [
+      "at threshold",
+      "above",
+  ]
+
+
+def test_get_examples_keeps_low_scores_with_lowered_threshold(
+    search_examples,
+):
+  search_examples.return_value = SimpleNamespace(
+      results=[_result(search_key="low score", score=0.2)]
+  )
+
+  examples = VertexAiExampleStore(
+      _STORE_NAME, similarity_threshold=0.1
+  ).get_examples("query")
+
+  assert [example.input.parts[0].text for example in examples] == ["low score"]
+
+
+@pytest.mark.parametrize("top_k", [0, -1])
+def test_init_rejects_top_k_below_one(top_k):
+  with pytest.raises(ValueError, match="top_k must be at least 1"):
+    VertexAiExampleStore(_STORE_NAME, top_k=top_k)
+
+
 def test_get_examples_converts_function_call_part(search_examples):
   search_examples.return_value = SimpleNamespace(
       results=[
