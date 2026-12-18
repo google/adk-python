@@ -51,17 +51,17 @@ DEFAULT_MAX_RECONNECT_ATTEMPTS = 5
 DEFAULT_ENABLE_CACHE_STATISTICS = False
 
 
-class _ReconnectMode(enum.Enum):
+class ReconnectMode(enum.Enum):
   """The mode of reconnection for the live session."""
 
   RESUME = 'resume'
   RESTART = 'restart'
 
 
-class _ReconnectSentinel(Event):
+class ReconnectSentinel(Event):
   """Internal sentinel event to signal a silent reconnection request."""
 
-  mode: _ReconnectMode = _ReconnectMode.RESUME
+  mode: ReconnectMode = ReconnectMode.RESUME
 
 
 def require_live_request_queue(
@@ -93,7 +93,7 @@ def run_config_for_new_live_session(run_config: RunConfig) -> RunConfig:
   return copied
 
 
-async def wait_for_tool_calls(
+async def wait_for_tool_calls_to_finish(
     invocation_context: InvocationContext,
 ) -> None:
   """Waits for the running non-streaming tool calls to finish.

@@ -53,7 +53,10 @@ from pydantic import PrivateAttr
 from typing_extensions import override
 
 from . import _prompt_cache
+from ..features import FeatureName
+from ..features import is_feature_enabled
 from ..utils import _json_utils
+from ..utils import _schema_utils
 from ..utils import streaming_utils
 from ..utils._dependency import missing_extra
 from ..utils._google_client_headers import get_tracking_headers
@@ -502,12 +505,16 @@ def _empty_response_error(
   )
 
 
+def _base_media_type(mime_type: str) -> str:
+  return mime_type.split(";", 1)[0].strip().lower()
+
+
 def _is_image_part(part: types.Part) -> bool:
   inline_data = part.inline_data
   return bool(
       inline_data is not None
       and inline_data.mime_type is not None
-      and inline_data.mime_type.startswith("image/")
+      and _base_media_type(inline_data.mime_type).startswith("image/")
   )
 
 
@@ -516,7 +523,7 @@ def _is_pdf_part(part: types.Part) -> bool:
   return bool(
       inline_data is not None
       and inline_data.mime_type is not None
-      and inline_data.mime_type.split(";", 1)[0].strip() == "application/pdf"
+      and _base_media_type(inline_data.mime_type) == "application/pdf"
   )
 
 
@@ -560,7 +567,7 @@ def _is_content_free_signature(part: types.Part) -> bool:
 
 
 def _normalize_image_media_type(mime_type: str) -> _ImageMediaType:
-  normalized = mime_type.split(";", 1)[0].strip().lower()
+  normalized = _base_media_type(mime_type)
   if normalized not in _ANTHROPIC_IMAGE_MEDIA_TYPES:
     raise ValueError(f"Unsupported Anthropic image MIME type: {mime_type}")
   return cast(_ImageMediaType, normalized)
@@ -589,7 +596,7 @@ def _function_response_media_blocks(
       mime_type, uri, raw = file_data.mime_type, file_data.file_uri, None
     else:
       continue
-    media_type = mime_type.split(";", 1)[0].strip().lower()
+    media_type = _base_media_type(mime_type)
     if (
         media_type not in _ANTHROPIC_IMAGE_MEDIA_TYPES
         and media_type != "application/pdf"
@@ -844,7 +851,7 @@ def _part_to_message_block(
   elif part.file_data:
     file_data = part.file_data
     uri = file_data.file_uri or ""
-    mime_type = (file_data.mime_type or "").split(";", 1)[0].strip().lower()
+    mime_type = _base_media_type(file_data.mime_type or "")
     # Claude rejects URL sources upstream, so gs:// objects are downloaded
     # and sent inline as base64. Any other URI scheme stays unsupported.
     if not uri.startswith("gs://"):
@@ -1109,6 +1116,8 @@ def message_to_generate_content_response(
 
 def function_declaration_to_tool_param(
     function_declaration: types.FunctionDeclaration,
+    *,
+    fenced: bool = False,
 ) -> anthropic_types.ToolParam:
   """Converts a function declaration to an Anthropic tool param."""
   assert function_declaration.name
@@ -1135,9 +1144,14 @@ def function_declaration_to_tool_param(
       input_schema["required"] = required_params
     lowercase_schema_types(input_schema)
 
+  description = function_declaration.description or ""
+  if is_feature_enabled(FeatureName.TOOL_OUTPUT_SCHEMA_IN_DESCRIPTION):
+    description = _schema_utils.append_response_schema_to_description(
+        description, function_declaration, fenced=fenced
+    )
   return anthropic_types.ToolParam(
       name=function_declaration.name,
-      description=function_declaration.description or "",
+      description=description,
       input_schema=input_schema,
   )
 
@@ -1621,8 +1635,11 @@ class AnthropicLlm(BaseLlm):
               configured_tool.function_declarations or []
           )
     if function_declarations:
+      fenced_names = _schema_utils.fenced_tool_names(llm_request)
       tools = [
-          function_declaration_to_tool_param(tool)
+          function_declaration_to_tool_param(
+              tool, fenced=tool.name in fenced_names
+          )
           for tool in function_declarations
       ]
     thinking = _build_anthropic_thinking_param(llm_request.config)

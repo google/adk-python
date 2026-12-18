@@ -17,8 +17,6 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-from typing import List
-from typing import Optional
 from urllib.parse import urlparse
 
 import httpx
@@ -47,15 +45,15 @@ class AuthorizationServerMetadata(BaseModel):
   issuer: str
   authorization_endpoint: str
   token_endpoint: str
-  scopes_supported: Optional[List[str]] = None
-  registration_endpoint: Optional[str] = None
+  scopes_supported: list[str] | None = None
+  registration_endpoint: str | None = None
 
 
 class ProtectedResourceMetadata(BaseModel):
   """Represents the OAuth2 protected resource metadata per RFC9728."""
 
   resource: str
-  authorization_servers: List[str] = []
+  authorization_servers: list[str] = []
 
 
 # Discovery may be routed to the mTLS host, which names itself in the metadata
@@ -99,7 +97,7 @@ class OAuth2DiscoveryManager:
 
   async def discover_auth_server_metadata(
       self, issuer_url: str
-  ) -> Optional[AuthorizationServerMetadata]:
+  ) -> AuthorizationServerMetadata | None:
     """Discovers the OAuth2 authorization server metadata."""
     try:
       parsed_url = urlparse(issuer_url)
@@ -154,7 +152,7 @@ class OAuth2DiscoveryManager:
 
   async def discover_resource_metadata(
       self, resource_url: str
-  ) -> Optional[ProtectedResourceMetadata]:
+  ) -> ProtectedResourceMetadata | None:
     """Discovers the OAuth2 protected resource metadata."""
     try:
       parsed_url = urlparse(resource_url)

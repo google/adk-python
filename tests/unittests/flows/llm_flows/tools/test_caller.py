@@ -30,7 +30,6 @@ from google.adk.events.event_actions import EventActions
 from google.adk.flows.llm_flows import functions
 from google.adk.flows.llm_flows.tools import _caller as _tool_caller
 from google.adk.plugins.base_plugin import BasePlugin
-from google.adk.plugins.multimodal_tool_results_plugin import MultimodalToolResultsPlugin
 from google.adk.telemetry import tracing
 from google.adk.tools.base_tool import BaseTool
 from google.adk.tools.function_tool import FunctionTool
@@ -57,7 +56,7 @@ def test_as_callback_result() -> None:
 
 def test_build_function_response_content() -> None:
   tool = BaseTool(name='my_tool', description='desc')
-  content = _tool_caller._build_function_response_content(
+  content = _tool_caller.build_function_response_content(
       tool=tool,
       function_result={'status': 'ok'},
       function_call_id='call-123',
@@ -94,7 +93,7 @@ def test_build_function_response_content_sends_enum_values(
     function_result: object, expected_response: dict[str, Any]
 ) -> None:
   tool = BaseTool(name='my_tool', description='desc')
-  content = _tool_caller._build_function_response_content(
+  content = _tool_caller.build_function_response_content(
       tool=tool,
       function_result=function_result,
       function_call_id='call-123',
@@ -136,7 +135,7 @@ async def test_execute_single_prepared_call_runs_tool_runner() -> None:
   tool_context.function_call_id = 'call-1'
 
   fc = types.FunctionCall(name='echo_tool', id='call-1', args={'val': 42})
-  prepared = _tool_caller._PreparedFunctionCall(
+  prepared = _tool_caller.PreparedFunctionCall(
       function_call=fc,
       tool=tool,
       tool_context=tool_context,
@@ -165,7 +164,7 @@ async def test_execute_single_prepared_call_runs_tool_runner() -> None:
     runner_called = True
     return {'val': 84}
 
-  event = await _tool_caller._execute_single_prepared_call(
+  event = await _tool_caller.execute_single_prepared_call(
       invocation_context,
       prepared,
       agent,
@@ -189,7 +188,7 @@ async def test_execute_single_prepared_call_lookup_failure() -> None:
   tool_context.function_call_id = 'call-missing'
 
   fc = types.FunctionCall(name='missing_tool', id='call-missing')
-  prepared = _tool_caller._PreparedFunctionCall(
+  prepared = _tool_caller.PreparedFunctionCall(
       function_call=fc,
       tool=tool,
       tool_context=tool_context,
@@ -233,7 +232,7 @@ async def test_execute_single_prepared_call_lookup_failure() -> None:
     runner_called = True
     return {}
 
-  event = await _tool_caller._execute_single_prepared_call(
+  event = await _tool_caller.execute_single_prepared_call(
       invocation_context,
       prepared,
       agent,
@@ -262,7 +261,7 @@ async def test_lookup_failure_answerable_by_before_callback() -> None:
   tool_context.function_call_id = 'call-missing'
 
   fc = types.FunctionCall(name='missing_tool', id='call-missing')
-  prepared = _tool_caller._PreparedFunctionCall(
+  prepared = _tool_caller.PreparedFunctionCall(
       function_call=fc,
       tool=tool,
       tool_context=tool_context,
@@ -298,7 +297,7 @@ async def test_lookup_failure_answerable_by_before_callback() -> None:
     runner_called = True
     return {}
 
-  event = await _tool_caller._execute_single_prepared_call(
+  event = await _tool_caller.execute_single_prepared_call(
       invocation_context,
       prepared,
       agent,
@@ -536,6 +535,19 @@ class _ReplaceAfterToolPlugin(BasePlugin):
     return {'answer': 'from a plugin'}
 
 
+class _PassThroughAfterToolPlugin(BasePlugin):
+
+  async def after_tool_callback(
+      self,
+      *,
+      tool: BaseTool,
+      tool_args: dict[str, Any],
+      tool_context: ToolContext,
+      result: dict[str, Any],
+  ) -> dict[str, Any]:
+    return result
+
+
 @pytest.mark.asyncio
 async def test_execute_tool_span_names_a_plugin_after_tool_replacement(
     span_exporter: InMemorySpanExporter,
@@ -572,7 +584,8 @@ async def test_execute_tool_span_not_marked_when_after_tool_returns_its_input(
     return {'answer': 'from the tool'}
 
   invocation_context = await testing_utils.create_invocation_context(
-      LlmAgent(name='test_agent'), plugins=[MultimodalToolResultsPlugin()]
+      LlmAgent(name='test_agent'),
+      plugins=[_PassThroughAfterToolPlugin(name='pass_through_after_tool')],
   )
 
   await functions.handle_function_call_list_async(

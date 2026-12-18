@@ -27,8 +27,6 @@ import logging
 from typing import Any
 from typing import AsyncGenerator
 from typing import AsyncIterator
-from typing import Dict
-from typing import Optional
 
 from google.genai import types
 from pydantic import BaseModel
@@ -90,14 +88,14 @@ class ElevenLabsSTT(LiveIngress):
       self,
       *,
       model_id: str = "scribe_v2_realtime",
-      language_code: Optional[str] = None,
+      language_code: str | None = None,
       vad_silence_threshold_secs: float = 0.8,
       vad_threshold: float = 0.4,
       min_speech_duration_ms: int = 100,
       min_silence_duration_ms: int = 100,
       min_chunk_ms: int = 100,
       flush_timeout_secs: float = 3.0,
-      api_key: Optional[str] = None,
+      api_key: str | None = None,
   ) -> None:
     """Configures the recognizer.
 
@@ -137,7 +135,7 @@ class ElevenLabsSTT(LiveIngress):
     speaking = False
     last_partial = ""
 
-    def on_partial(data: Dict[str, Any]) -> None:
+    def on_partial(data: dict[str, Any]) -> None:
       nonlocal speaking, last_partial
       text = (data.get("text") or "").strip()
       if not text or text == last_partial:
@@ -149,7 +147,7 @@ class ElevenLabsSTT(LiveIngress):
         events.put_nowait(UserSpeechStarted())
       events.put_nowait(PartialTranscript(text=text))
 
-    def on_committed(data: Dict[str, Any]) -> None:
+    def on_committed(data: dict[str, Any]) -> None:
       nonlocal speaking, last_partial
       committed.set()
       last_partial = ""
@@ -159,7 +157,7 @@ class ElevenLabsSTT(LiveIngress):
         # Emit complete user turn event.
         events.put_nowait(UserTurnFinished(text=text))
 
-    def on_error(data: Dict[str, Any]) -> None:
+    def on_error(data: dict[str, Any]) -> None:
       events.put_nowait(
           _Failure(message=str(data.get("error") or data.get("message_type")))
       )
@@ -171,7 +169,7 @@ class ElevenLabsSTT(LiveIngress):
             f' rates: {", ".join(str(rate) for rate in _SUPPORTED_RATES)}.'
         )
 
-      options: Dict[str, Any] = {
+      options: dict[str, Any] = {
           "model_id": self._model_id,
           "audio_format": elevenlabs.AudioFormat(f"pcm_{sample_rate}"),
           "sample_rate": sample_rate,

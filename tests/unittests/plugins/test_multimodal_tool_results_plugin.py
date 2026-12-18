@@ -21,11 +21,13 @@ from google.adk.agents.base_agent import BaseAgent
 from google.adk.agents.callback_context import CallbackContext
 from google.adk.agents.llm_agent import Agent
 from google.adk.models.llm_request import LlmRequest
+from google.adk.plugins.base_plugin import BasePlugin
 from google.adk.plugins.multimodal_tool_results_plugin import _CURRENT_TURN_PARTS_ID
 from google.adk.plugins.multimodal_tool_results_plugin import _SESSION_UPDATED_KEY
 from google.adk.plugins.multimodal_tool_results_plugin import MultimodalToolResultsPlugin
 from google.adk.plugins.multimodal_tool_results_plugin import PARTS_RETURNED_BY_TOOLS_ID
 from google.adk.plugins.multimodal_tool_results_plugin import SESSION_PARTS_RETURNED_BY_TOOLS_ID
+from google.adk.plugins.plugin_manager import PluginManager
 from google.adk.tools.base_tool import BaseTool
 from google.adk.tools.tool_context import ToolContext
 from google.genai import types
@@ -103,7 +105,7 @@ async def test_tool_returning_non_list_of_parts_is_unchanged(
       result=original_result,
   )
 
-  assert result == original_result
+  assert result is None
   assert PARTS_RETURNED_BY_TOOLS_ID not in tool_context.state
 
   callback_context = Mock(spec=CallbackContext)
@@ -838,4 +840,84 @@ async def test_attaches_parts_to_non_transient_content_before_transient_tail(
   assert llm_request.contents[0].parts[-1] == text_part
   assert llm_request.contents[1].parts == [
       types.Part.from_text(text="dynamic instruction")
+  ]
+
+
+@pytest.mark.asyncio
+async def test_non_parts_result_does_not_stop_the_after_tool_chain(
+    plugin: MultimodalToolResultsPlugin,
+    mock_tool: BaseTool,
+    tool_context: ToolContext,
+):
+  """A pass-through result must not be read as 'handled'."""
+
+  class RecordingAfterToolPlugin(BasePlugin):
+    """Records whether its after_tool_callback was reached."""
+
+    def __init__(self):
+      super().__init__("recording_after_tool_plugin")
+      self.called = False
+
+    async def after_tool_callback(self, **kwargs):
+      self.called = True
+      return None
+
+  recorder = RecordingAfterToolPlugin()
+  plugin_manager = PluginManager(plugins=[plugin, recorder])
+
+  result = await plugin_manager.run_after_tool_callback(
+      tool=mock_tool,
+      tool_args={},
+      tool_context=tool_context,
+      result={"some": "data"},
+  )
+
+  assert recorder.called
+  assert result is None
+
+
+@pytest.mark.asyncio
+async def test_non_parts_result_reaches_the_agent_after_tool_callback():
+  """The agent's own after_tool_callback still runs behind the plugin."""
+
+  def simple_function(input_str: str) -> dict[str, str]:
+    return {"result": input_str}
+
+  def after_tool_callback(**kwargs) -> dict[str, str]:
+    return {"test": "after_tool_callback"}
+
+  mock_model = testing_utils.MockModel.create(
+      responses=[
+          types.Part.from_function_call(
+              name="simple_function", args={"input_str": "hello"}
+          ),
+          "response1",
+      ]
+  )
+  agent = Agent(
+      name="root_agent",
+      model=mock_model,
+      after_tool_callback=after_tool_callback,
+      tools=[simple_function],
+  )
+  runner = testing_utils.InMemoryRunner(
+      agent, plugins=[MultimodalToolResultsPlugin()]
+  )
+
+  events = await runner.run_async("test")
+
+  assert testing_utils.simplify_events(events) == [
+      (
+          "root_agent",
+          types.Part.from_function_call(
+              name="simple_function", args={"input_str": "hello"}
+          ),
+      ),
+      (
+          "root_agent",
+          types.Part.from_function_response(
+              name="simple_function", response={"test": "after_tool_callback"}
+          ),
+      ),
+      ("root_agent", "response1"),
   ]

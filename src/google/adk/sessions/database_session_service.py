@@ -292,6 +292,23 @@ def _setup_database_schema(connection: Connection, metadata: MetaData) -> None:
   _ensure_schema_indexes_exist(connection, metadata)
 
 
+def _without_temp_delta_state(event: Event) -> Event:
+  """Returns an event without `temp:` keys in `state_delta`."""
+  delta = event.actions.state_delta if event.actions else None
+  if not delta or not any(key.startswith(State.TEMP_PREFIX) for key in delta):
+    return event
+  actions = event.actions.model_copy(
+      update={
+          "state_delta": {
+              key: value
+              for key, value in delta.items()
+              if not key.startswith(State.TEMP_PREFIX)
+          }
+      }
+  )
+  return event.model_copy(update={"actions": actions})
+
+
 def _merge_state(
     app_state: dict[str, Any],
     user_state: dict[str, Any],
@@ -475,6 +492,15 @@ class DatabaseSessionService(BaseSessionService):
     self._locks: dict[_LockKey, asyncio.Lock] = {}
     self._lock_ref_count: dict[_LockKey, int] = {}
     self._locks_guard = asyncio.Lock()
+
+  def __init_subclass__(cls, **kwargs: Any) -> None:
+    super().__init_subclass__(**kwargs)
+    # A batch would bypass this subclass's append_event, so it appends singly.
+    if (
+        cls.append_event is not DatabaseSessionService.append_event
+        and cls.append_events is DatabaseSessionService.append_events
+    ):
+      setattr(cls, "append_events", BaseSessionService.append_events)
 
   def _get_schema_classes(self) -> _SchemaClasses:
     return _SchemaClasses(self._db_schema_version)
@@ -975,24 +1001,97 @@ class DatabaseSessionService(BaseSessionService):
 
   @override
   async def append_event(self, session: Session, event: Event) -> Event:
-    await self.prepare_tables()
     if event.partial:
       return event
+    return (await self._append_events(session, [event]))[0]
 
-    # Apply temp state to in-memory session before trimming, so that
-    # subsequent agents within the same invocation can read temp values.
-    self._apply_temp_state(session, event)
-    # Trim temp state before persisting
-    event = self._trim_temp_delta_state(event)
+  @override
+  async def append_events(
+      self, session: Session, events: list[Event]
+  ) -> list[Event]:
+    """Appends events to a session in one transaction.
+
+    Has the same effect on `session` and the store as calling `append_event`
+    for each event, but checks for a stale session once and commits once, so
+    the events are stored all or none. Partial events are returned unchanged
+    and not stored, as `append_event` does.
+
+    If the events are not stored, `session` and the events are left as they
+    were, `temp:` state included, so the same events can be sent again.
+
+    Args:
+      session: The session to append events to.
+      events: The events to append, in order.
+
+    Returns:
+      The processed events in order, matching what `append_event` returns for
+      each event.
+
+    Raises:
+      StaleSessionError: The session was modified in storage since it was
+        loaded. No event is stored.
+      SessionNotFoundError: The session is not in storage. No event is stored.
+      ValueError: The app or user state row for the session is missing. No
+        event is stored.
+    """
+    return await self._append_events(session, events)
+
+  async def _append_events(
+      self, session: Session, events: list[Event]
+  ) -> list[Event]:
+    """Stores the non-partial events in one transaction, then applies them."""
+    # Stored copies drop temp: keys; `session` and the events change only
+    # once the store succeeds.
+    to_store = [
+        _without_temp_delta_state(event)
+        for event in events
+        if not event.partial
+    ]
+    if not to_store:
+      return list(events)
+    await self.prepare_tables()
+    await self._store_events(session, to_store)
+
+    processed: list[Event] = []
+    for event in events:
+      if not event.partial:
+        # Apply temp state to in-memory session before trimming, so that
+        # subsequent agents within the same invocation can read temp values.
+        self._apply_temp_state(session, event)
+        event = self._trim_temp_delta_state(event)
+        # Also update the in-memory session
+        self._commit_event_to_session(session, event)
+      processed.append(event)
+    return processed
+
+  async def _store_events(
+      self, session: Session, to_store: list[Event]
+  ) -> None:
+    """Stores the events in one transaction, after checking for staleness.
+
+    Raises:
+      StaleSessionError: The session was modified in storage since it was
+        loaded. No event is stored.
+    """
 
     # 1. Validate the session has not gone stale.
-    # 2. Update session attributes based on event config.
-    # 3. Store the new event.
+    # 2. Update session attributes based on the events.
+    # 3. Store the new events.
     schema = self._get_schema_classes()
     use_row_level_locking = self._supports_row_level_locking()
 
-    state_delta = event.actions.state_delta if event.actions.state_delta else {}
-    state_deltas = _session_util.extract_json_safe_state_delta(state_delta)
+    # Merged in order, as one append per event would.
+    state_deltas: dict[str, dict[str, Any]] = {
+        "app": {},
+        "user": {},
+        "session": {},
+    }
+    for event in to_store:
+      event_deltas = _session_util.extract_json_safe_state_delta(
+          event.actions.state_delta if event.actions.state_delta else {}
+      )
+      for scope, delta in event_deltas.items():
+        state_deltas[scope].update(delta)
     has_app_delta = bool(state_deltas["app"])
     has_user_delta = bool(state_deltas["user"])
 
@@ -1059,10 +1158,6 @@ class DatabaseSessionService(BaseSessionService):
           # instead of relying on rounded timestamps.
           if session._storage_update_marker != storage_update_marker:
             raise StaleSessionError(_STALE_SESSION_ERROR_MESSAGE)
-          # Keep the float timestamp synchronized with the exact storage value
-          # so tiny round-trip differences do not trigger false stale checks on
-          # the next append.
-          session.last_update_time = storage_update_time
         elif storage_update_time > session.last_update_time:
           # Backward-compatible fallback for marker-less session objects, such
           # as older in-memory sessions or manually constructed Session values.
@@ -1072,8 +1167,6 @@ class DatabaseSessionService(BaseSessionService):
               sql_session=sql_session, schema=schema, session=session
           ):
             raise StaleSessionError(_STALE_SESSION_ERROR_MESSAGE)
-          session.last_update_time = storage_update_time
-        session._storage_update_marker = storage_update_marker
 
         # Merge pre-extracted state deltas into storage.
         if has_app_delta:
@@ -1083,11 +1176,15 @@ class DatabaseSessionService(BaseSessionService):
         if state_deltas["session"]:
           storage_session.state.update(state_deltas["session"])
 
-        update_time = datetime.fromtimestamp(event.timestamp, timezone.utc)
+        # The session's update time is that of its last appended event.
+        update_time = datetime.fromtimestamp(
+            to_store[-1].timestamp, timezone.utc
+        )
         if self._uses_naive_datetime():
           update_time = update_time.replace(tzinfo=None)
         storage_session.update_time = update_time
-        sql_session.add(schema.StorageEvent.from_event(session, event))
+        for event in to_store:
+          sql_session.add(schema.StorageEvent.from_event(session, event))
 
         # Read revision fields before commit. Post-commit ORM attribute access
         # can lazy-load expired columns and trigger MissingGreenlet with asyncpg
@@ -1098,9 +1195,6 @@ class DatabaseSessionService(BaseSessionService):
 
         session.last_update_time = last_update_time
         session._storage_update_marker = storage_update_marker
-
-    # Also update the in-memory session
-    return self._commit_event_to_session(session, event)
 
   async def close(self) -> None:
     """Disposes the SQLAlchemy engine and closes pooled connections."""

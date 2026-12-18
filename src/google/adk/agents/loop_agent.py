@@ -65,6 +65,11 @@ class LoopAgent(BaseAgent):
   When sub-agent generates an event with escalate or max_iterations are
   reached, the loop agent will stop.
 
+  The escalate flag is checked after the current sub-agent finishes. If a
+  sub-agent's before_agent_callback sets escalate without returning content,
+  that sub-agent still runs once before the loop stops; return content from
+  the callback to skip the sub-agent's run.
+
   .. deprecated::
     LoopAgent is deprecated in favor of Workflow and will be removed in a
     future version. Workflow cannot yet be used as an LlmAgent sub-agent.

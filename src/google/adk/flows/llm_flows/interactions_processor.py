@@ -21,8 +21,8 @@ all symbols for backward compatibility.
 
 from __future__ import annotations
 
-from .context._interactions import _find_previous_interaction_state as _find_previous_interaction_state
 from .context._interactions import _is_event_in_branch as _is_event_in_branch
+from .context._interactions import find_previous_interaction_state as _find_previous_interaction_state
 from .context._interactions import InteractionsRequestProcessor as InteractionsRequestProcessor
 from .context._interactions import logger as logger
 from .context._interactions import request_processor as request_processor

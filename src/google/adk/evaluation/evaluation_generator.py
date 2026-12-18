@@ -42,6 +42,8 @@ from ..agents.run_config import RunConfig
 from ..apps.app import App
 from ..artifacts.base_artifact_service import BaseArtifactService
 from ..artifacts.in_memory_artifact_service import InMemoryArtifactService
+from ..events._internal_metadata import mark_restored
+from ..events._rewind_events import get_active_events
 from ..events.event import Event
 from ..flows.llm_flows.tools._live_caller import handle_function_calls_live
 from ..live import _runner_utils as _live_runner_utils
@@ -157,26 +159,31 @@ async def _get_or_create_eval_session(
 
   if pinned_session_id:
     # A pinned id may name a session the caller prepared, so reuse it instead
-    # of replacing it; `initial_session.state` then applies only on create.
+    # of replacing it; `initial_session.state` and `initial_session.events`
+    # then apply only on create.
     session = await session_service.get_session(
         app_name=app_name, user_id=user_id, session_id=pinned_session_id
     )
     if session:
       return session
 
-  return await session_service.create_session(
+  session = await session_service.create_session(
       app_name=app_name,
       user_id=user_id,
       state=initial_session.state if initial_session else {},
       session_id=pinned_session_id or fallback_session_id or str(uuid.uuid4()),
   )
+  if initial_session and initial_session.events:
+    for event in initial_session.events:
+      await session_service.append_event(
+          session=session, event=mark_restored(event.model_copy(deep=True))
+      )
+  return session
 
 
 # Keyword-argument names accepted by `Runner`, used when building the eval
 # Runner kwargs so the strings are not duplicated at each call site.
 _APP_NAME_KEY = "app_name"
-_AGENT_KEY = "agent"
-_PLUGINS_KEY = "plugins"
 _APP_KEY = "app"
 
 
@@ -194,15 +201,26 @@ def _build_eval_runner_kwargs(
   application-wide configuration participate in the eval run. The copy leaves
   the caller's App instance untouched, and `root_agent` is overridden so the
   Runner targets the agent the caller asked to evaluate, which may be a
-  sub-agent. When `app` is None, the Runner is built from the bare
-  `root_agent` with only the internal eval plugins.
+  sub-agent. When `app` is None, `root_agent` is wrapped in a new App that
+  holds only the internal eval plugins, because passing `plugins=` to Runner
+  is deprecated. Like Runner's own wrapping of a bare agent, this uses
+  `model_construct` so that eval app names which are not valid App names
+  keep working.
+
+  Raises:
+    ValueError: If `app` is None and `app_name` is empty.
   """
   if app is None:
-    return {
-        _APP_NAME_KEY: app_name,
-        _AGENT_KEY: root_agent,
-        _PLUGINS_KEY: internal_eval_plugins,
-    }
+    if not app_name:
+      raise ValueError(
+          "app_name is required when agent is provided without app."
+      )
+    runner_app = App.model_construct(
+        name=app_name,
+        root_agent=root_agent,
+        plugins=list(internal_eval_plugins),
+    )
+    return {_APP_KEY: runner_app, _APP_NAME_KEY: app_name}
 
   runner_app = app.model_copy(
       update={
@@ -1020,6 +1038,10 @@ class EvaluationGenerator:
   ) -> list[Invocation]:
     """Converts a list of events to eval invocations.
 
+    Events removed by a session rewind (and the rewind marker itself) are
+    dropped first. Event groups with no user message, final response, or
+    recorded events (e.g. state-only updates) produce no invocation.
+
     Args:
       events: The events to convert, across one or more invocations.
       app_details_per_invocation: App details keyed by invocation id.
@@ -1036,7 +1058,9 @@ class EvaluationGenerator:
         under the same conditions as `durations_per_invocation`.
     """
     events_by_invocation_id = (
-        EvaluationGenerator._collect_events_by_invocation_id(events)
+        EvaluationGenerator._collect_events_by_invocation_id(
+            get_active_events(events)
+        )
     )
 
     invocations = []
@@ -1142,9 +1166,11 @@ class EvaluationGenerator:
           merged_report_indices.add(index)
 
       merged_events = []
+      merged_event_sources: list[Event] = []
       for index, e in enumerate(events_to_add):
         if index in merged_report_indices:
           continue
+        merged_event_sources.append(e)
         merged_events.append(
             InvocationEvent(
                 author=e.author,
@@ -1162,27 +1188,125 @@ class EvaluationGenerator:
                 model_version=e.model_version,
             )
         )
-      invocations.append(
-          Invocation(
-              invocation_id=invocation_id,
-              user_content=user_content,
-              final_response=final_response,
-              intermediate_data=InvocationEvents(
-                  invocation_events=merged_events
-              ),
-              creation_timestamp=invocation_timestamp,
-              duration=(durations_per_invocation or {}).get(invocation_id),
-              model_duration=(model_durations_per_invocation or {}).get(
-                  invocation_id
-              ),
-              tool_duration=(tool_durations_per_invocation or {}).get(
-                  invocation_id
-              ),
-              app_details=app_details,
+      # A bucket with no user message, response or recorded events (e.g. a
+      # state-only update) is not a turn, and replaying it would fail.
+      if (
+          not user_content.parts
+          and final_response is None
+          and not merged_events
+      ):
+        continue
+
+      invocation = Invocation(
+          invocation_id=invocation_id,
+          user_content=user_content,
+          final_response=final_response,
+          intermediate_data=InvocationEvents(invocation_events=merged_events),
+          creation_timestamp=invocation_timestamp,
+          duration=(durations_per_invocation or {}).get(invocation_id),
+          model_duration=(model_durations_per_invocation or {}).get(
+              invocation_id
+          ),
+          tool_duration=(tool_durations_per_invocation or {}).get(
+              invocation_id
+          ),
+          app_details=app_details,
+      )
+      invocation._inference_call_count = (  # pylint: disable=protected-access
+          EvaluationGenerator._count_streamed_inference_calls(
+              events, merged_event_sources
           )
       )
+      invocations.append(invocation)
 
     return invocations
+
+  @staticmethod
+  def _count_streamed_inference_calls(
+      events: list[Event], merged_event_sources: list[Event]
+  ) -> int | None:
+    """Counts model generations before stream completion markers are dropped."""
+    turn_bounded_keys = {
+        (event.author, event.live_session_id)
+        for event in events
+        if event.author.lower() != _USER_AUTHOR
+        and (
+            event.live_session_id is not None
+            or event.turn_complete
+            or event.interrupted
+        )
+    }
+    stream_keys = turn_bounded_keys | {
+        (event.author, event.live_session_id)
+        for event in events
+        if event.author.lower() != _USER_AUTHOR and event.partial
+    }
+    if not stream_keys:
+      # Old eval files and ordinary unary responses retain event-based counting.
+      return None
+
+    # Standalone usage merged into a model event must not start another call.
+    # Keep the raw sequence for boundaries, including markers absent from evals.
+    model_event_ids = {id(event) for event in merged_event_sources}
+    count = 0
+    active_sessions: set[tuple[str, str | None]] = set()
+    for event in events:
+      if event.author.lower() == _USER_AUTHOR:
+        # Live input transcriptions can interleave with the model response.
+        # `_normalize_live_transcriptions` keeps `input_transcription` so they
+        # stay distinguishable from a typed user message even when the Live
+        # backend omits `live_session_id`.
+        if event.input_transcription is None and event.live_session_id is None:
+          active_sessions.clear()
+        continue
+
+      has_model_data = (
+          event.model_version is not None or event.usage_metadata is not None
+      )
+      # Completion/interrupt metadata does not start a new call. Text flushes
+      # carry model_version so sessions that omit partial chunks still count.
+      has_payload = (
+          bool(event.content and event.content.parts)
+          or event.usage_metadata is not None
+          or (
+              event.grounding_metadata is not None
+              and not event.turn_complete
+              and not event.interrupted
+          )
+      )
+      key = (event.author, event.live_session_id)
+      if id(event) in model_event_ids and has_model_data and has_payload:
+        if key not in stream_keys:
+          # Unary responses still count individually in mixed invocations,
+          # including usage-only responses with no content.
+          count += 1
+        elif key not in active_sessions:
+          count += 1
+          active_sessions.add(key)
+
+      if event.get_function_responses() and event.live_session_id is None:
+        # Tool responses without connection identity (legacy records and Gemini
+        # Developer API Live) close only their own author's generation.
+        active_sessions = {
+            active_key
+            for active_key in active_sessions
+            if active_key[0] != event.author
+        }
+      elif (
+          event.turn_complete
+          or event.interrupted
+          or event.get_function_responses()
+          or (key not in turn_bounded_keys and not event.partial)
+      ):
+        # SSE ends on its final non-partial response (possibly only
+        # usage/error metadata). Turn-bounded streams (Live, Interactions) can
+        # flush text before tools or emit non-partial audio chunks, so they
+        # wait for an explicit turn, interruption, or tool boundary. A
+        # non-blocking Live tool's response looks the same as a blocking one,
+        # so one that lands mid-generation still splits it.
+        active_sessions.discard(key)
+
+    return count
 
   @staticmethod
   def _get_app_details_by_invocation_id(
@@ -1239,7 +1363,9 @@ class EvaluationGenerator:
         continue
 
       rewritten = event.model_copy(deep=True)
-      rewritten.input_transcription = None
+      # Keep `input_transcription` so generation counting can still tell
+      # recognized speech from a newly typed user message when the Live backend
+      # omits `live_session_id` (Gemini Developer API).
       rewritten.output_transcription = None
       rewritten.content = Content(
           role=role, parts=[types.Part(text=transcription.text)]

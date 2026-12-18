@@ -70,7 +70,7 @@ class AutoTracingPlugin(BasePlugin):
 
   @override
   async def before_run_callback(
-      self, *, invocation_context: "InvocationContext"
+      self, *, invocation_context: InvocationContext
   ) -> None:
     if not self._tracer_eligible:
       return

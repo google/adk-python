@@ -24,6 +24,9 @@ from unittest import mock
 from unittest.mock import AsyncMock
 
 from google.adk import version
+from google.adk.features._feature_registry import FeatureName
+from google.adk.features._feature_registry import temporary_feature_override
+from google.adk.flows.llm_flows.context import _fencing
 from google.adk.models.apigee_llm import ApigeeLlm
 from google.adk.models.apigee_llm import ChatCompletionsResponseHandler
 from google.adk.models.apigee_llm import CompletionsHTTPClient
@@ -33,6 +36,8 @@ from google.auth.credentials import Credentials
 from google.genai import types
 from google.genai.types import Content
 from google.genai.types import Part
+import httpx
+from jsonschema import Draft202012Validator
 import pytest
 
 BASE_MODEL_ID = 'gemini-2.5-flash'
@@ -718,6 +723,78 @@ async def test_generate_content_async_dispatch_to_completions_client(
     mock_genai_client.assert_not_called()
 
 
+_WEATHER_DECLARATION = types.FunctionDeclaration(
+    name='get_weather',
+    description='Gets the weather.',
+    response_json_schema={
+        'type': 'object',
+        'properties': {'temp_c': {'type': 'number'}},
+    },
+)
+
+
+@pytest.mark.asyncio
+async def test_chat_completions_omits_output_schema_by_default():
+  """The output schema stays out of the description unless the flag is on."""
+  description = await _sent_tool_description(_WEATHER_DECLARATION)
+
+  assert description == 'Gets the weather.'
+
+
+@pytest.mark.asyncio
+async def test_chat_completions_fences_schema_for_fenced_tool():
+  """A tool marked fenced on the request gets its schema fenced."""
+  declaration = types.FunctionDeclaration(
+      name='mcp_tool',
+      response_json_schema={'type': 'object', 'title': 'T'},
+  )
+
+  with temporary_feature_override(
+      FeatureName.TOOL_OUTPUT_SCHEMA_IN_DESCRIPTION, True
+  ):
+    description = await _sent_tool_description(declaration, fenced=True)
+
+  assert description == (
+      f'{_fencing.UNTRUSTED_TOOL_DESCRIPTION_BEGIN}\nReturns a JSON object'
+      ' conforming to this schema: {"title":"T","type":"object"}'
+      f'\n{_fencing.UNTRUSTED_TOOL_DESCRIPTION_END}'
+  )
+
+
+@pytest.mark.asyncio
+async def test_chat_completions_appends_output_schema_when_enabled():
+  """With the flag on, the output schema is rendered into the description."""
+  with temporary_feature_override(
+      FeatureName.TOOL_OUTPUT_SCHEMA_IN_DESCRIPTION, True
+  ):
+    description = await _sent_tool_description(_WEATHER_DECLARATION)
+
+  assert description == (
+      'Gets the weather.\nReturns a JSON object conforming to this schema:'
+      ' {"properties":{"temp_c":{"type":"number"}},"type":"object"}'
+  )
+
+
+@pytest.mark.asyncio
+async def test_chat_completions_omits_output_schema_over_length_limit():
+  """A schema that would exceed OpenAI's description ceiling is dropped."""
+  declaration = types.FunctionDeclaration(
+      name='big',
+      description='desc',
+      response_json_schema={
+          'type': 'object',
+          'properties': {'k': {'type': 'string', 'description': 'x' * 1000}},
+      },
+  )
+
+  with temporary_feature_override(
+      FeatureName.TOOL_OUTPUT_SCHEMA_IN_DESCRIPTION, True
+  ):
+    description = await _sent_tool_description(declaration)
+
+  assert description == 'desc'
+
+
 @pytest.mark.asyncio
 async def test_chat_completions_honors_request_timeout():
   """Chat completions use the timeout configured on the LLM request."""
@@ -1293,6 +1370,32 @@ def test_construct_payload_rejects_non_genai_tools() -> None:
     client._construct_payload(request, stream=False)
 
 
+def test_construct_payload_nullable_response_schema_accepts_null() -> None:
+  """A nullable response schema property accepts null in response_format."""
+  client = CompletionsHTTPClient(base_url='http://test')
+  request = LlmRequest(
+      model='apigee/openai/gpt-4o',
+      contents=[],
+      config=types.GenerateContentConfig(
+          response_schema=types.Schema(
+              type=types.Type.OBJECT,
+              properties={
+                  'city': types.Schema(type=types.Type.STRING, nullable=True)
+              },
+          )
+      ),
+  )
+
+  payload = client._construct_payload(request, stream=False)
+
+  schema = payload['response_format']['json_schema']['schema']
+  validator = Draft202012Validator(schema)
+  assert validator.is_valid({'city': None})
+  assert validator.is_valid({'city': 'Paris'})
+  assert not validator.is_valid({'city': 7})
+  assert 'nullable' not in schema['properties']['city']
+
+
 def test_content_conversion_rejects_unnamed_function_call() -> None:
   content = types.Content(
       role='model',
@@ -1485,3 +1588,78 @@ def test_streaming_named_fragments_without_id_stay_apart() -> None:
       ('f1', {'a': 1}),
       ('f2', {'b': 2}),
   ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('status_code', [429, 503, 529])
+async def test_completions_http_client_retries_transient_status_by_default(
+    status_code: int,
+) -> None:
+  """Default retry codes include 529 alongside 408, 429, 500, 502, 503, 504."""
+  request = LlmRequest(model='apigee/openai/gpt-4o', contents=[])
+  httpx_request = httpx.Request('POST', f'{PROXY_URL}/chat/completions')
+  transient_response = httpx.Response(status_code, request=httpx_request)
+  ok_response = httpx.Response(
+      200,
+      json={
+          'choices': [{
+              'message': {'role': 'assistant', 'content': 'recovered'},
+              'finish_reason': 'stop',
+          }]
+      },
+      request=httpx_request,
+  )
+  http_client = mock.MagicMock()
+  http_client.post = AsyncMock(side_effect=[transient_response, ok_response])
+
+  with mock.patch(
+      'google.adk.models.apigee_llm.httpx.AsyncClient',
+      return_value=http_client,
+  ):
+    client = CompletionsHTTPClient(
+        base_url=PROXY_URL,
+        retry_options=types.HttpRetryOptions(
+            attempts=2, initial_delay=0, max_delay=0, jitter=0
+        ),
+    )
+    try:
+      responses = [
+          item async for item in client.generate_content_async(request, False)
+      ]
+    finally:
+      client.close()
+
+  assert http_client.post.await_count == 2
+  assert _response_parts(responses[0])[0].text == 'recovered'
+
+
+async def _sent_tool_description(
+    declaration: types.FunctionDeclaration, *, fenced: bool = False
+) -> str:
+  """Returns the tool description CompletionsHTTPClient sends for a declaration."""
+  request = LlmRequest(
+      model='apigee/openai/gpt-4o',
+      contents=[],
+      config=types.GenerateContentConfig(
+          tools=[types.Tool(function_declarations=[declaration])]
+      ),
+  )
+  if fenced:
+    request._mark_tool_fenced(declaration.name)  # pylint: disable=protected-access
+  response = mock.create_autospec(httpx.Response, instance=True)
+  response.json.return_value = {
+      'choices': [{
+          'message': {'role': 'assistant', 'content': 'Done'},
+          'finish_reason': 'stop',
+      }]
+  }
+  http_client = mock.create_autospec(httpx.AsyncClient, instance=True)
+  http_client.post.return_value = response
+  with mock.patch(
+      'google.adk.models.apigee_llm.httpx.AsyncClient',
+      return_value=http_client,
+  ):
+    client = CompletionsHTTPClient(base_url=PROXY_URL)
+    _ = [item async for item in client.generate_content_async(request, False)]
+  _, call_kwargs = http_client.post.await_args
+  return call_kwargs['json']['tools'][0]['function']['description']
