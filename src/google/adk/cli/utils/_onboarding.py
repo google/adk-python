@@ -24,6 +24,10 @@ from pydantic import BaseModel
 
 from . import gcp_utils
 
+# gcloud is a batch script on Windows, which subprocess only runs by its full
+# name.
+_GCLOUD_CMD = "gcloud.cmd" if os.name == "nt" else "gcloud"
+
 _GOOGLE_API_MSG = """
 Don't have API Key? Create one in AI Studio: https://aistudio.google.com/apikey
 """
@@ -66,7 +70,7 @@ def get_gcp_project_from_gcloud() -> str:
   """Uses gcloud to get default project."""
   try:
     result = subprocess.run(
-        ["gcloud", "config", "get-value", "project"],
+        [_GCLOUD_CMD, "config", "get-value", "project"],
         capture_output=True,
         text=True,
         check=True,
@@ -80,7 +84,7 @@ def get_gcp_region_from_gcloud() -> str:
   """Uses gcloud to get default region."""
   try:
     result = subprocess.run(
-        ["gcloud", "config", "get-value", "compute/region"],
+        [_GCLOUD_CMD, "config", "get-value", "compute/region"],
         capture_output=True,
         text=True,
         check=True,
@@ -282,7 +286,7 @@ Choose region""",
           if click.confirm("Run 'gcloud config unset project'?", default=True):
             try:
               subprocess.run(
-                  ["gcloud", "config", "unset", "project"],
+                  [_GCLOUD_CMD, "config", "unset", "project"],
                   check=True,
                   capture_output=True,
               )
