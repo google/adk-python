@@ -116,9 +116,18 @@ def _is_non_spaced_script(char: str) -> bool:
   )
 
 
+def _is_variation_selector(char: str) -> bool:
+  code = ord(char)
+  return 0xFE00 <= code <= 0xFE0F or 0xE0100 <= code <= 0xE01EF
+
+
 def _is_word_char(char: str) -> bool:
   # Combining marks (e.g. Thai vowel signs, Devanagari matras) are not
   # alphanumeric on their own but must stay attached to their base character.
+  # Variation selectors (e.g. U+FE0F emoji presentation selector) are formatting
+  # marks rather than lexical word characters.
+  if _is_variation_selector(char):
+    return False
   return char.isalnum() or unicodedata.category(char).startswith("M")
 
 
@@ -148,7 +157,10 @@ class _UnicodeAwareTokenizer:
     text = unicodedata.normalize("NFKC", text).lower()
     processed_chars: list[str] = []
     for char in text:
-      if not _is_word_char(char):
+      if not _is_word_char(char) or (
+          unicodedata.category(char).startswith("M")
+          and (not processed_chars or processed_chars[-1] == " ")
+      ):
         processed_chars.append(" ")
       elif _is_cjk(char):
         processed_chars.extend([" ", char, " "])
