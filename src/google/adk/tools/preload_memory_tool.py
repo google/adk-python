@@ -40,10 +40,20 @@ class PreloadMemoryTool(BaseTool):
   NOTE: Currently this tool only uses text part from the memory.
   """
 
-  def __init__(self) -> None:
+  def __init__(self, *, anchor_to_user_turn: bool = False) -> None:
+    """Initializes the preload memory tool.
+
+    Args:
+      anchor_to_user_turn: If True, inserts the preloaded memory block right
+        before the current turn's user message instead of appending it as
+        trailing transient user content. This keeps the request prefix stable
+        across tool-call iterations for prefix-based prompt caches (e.g.
+        OpenAI/LiteLLM).
+    """
     # Name and description are not used because this tool only
     # changes llm_request.
     super().__init__(name='preload_memory', description='preload_memory')
+    self.anchor_to_user_turn = anchor_to_user_turn
 
   @override
   async def process_llm_request(
@@ -89,11 +99,16 @@ They may be useful for answering the user's current query.
 {full_memory_text}
 </PAST_CONVERSATIONS>
 """
-    llm_request._insert_transient_user_content([  # pylint: disable=protected-access
-        types.Content(
-            role='user', parts=[types.Part.from_text(text=memory_context)]
-        )
-    ])
+    memory_content = types.Content(
+        role='user', parts=[types.Part.from_text(text=memory_context)]
+    )
+    if self.anchor_to_user_turn and tool_context.user_content is not None:
+      for i in range(len(llm_request.contents) - 1, -1, -1):
+        if llm_request.contents[i] == tool_context.user_content:
+          llm_request.contents.insert(i, memory_content)
+          return
+
+    llm_request._insert_transient_user_content([memory_content])  # pylint: disable=protected-access
 
 
 preload_memory_tool = PreloadMemoryTool()
