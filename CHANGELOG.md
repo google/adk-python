@@ -1,5 +1,31 @@
 # Changelog
 
+## [1.40.0](https://github.com/google/adk-python/compare/v1.39.1...v1.40.0) (2026-12-18)
+
+### Security Hardening
+
+* **agents:** block `yaml` / `ruamel` deserialization entry points, internal ADK toggles, core dependency execution gadgets, and private built-in tool names in YAML agent configs ([#8745](https://github.com/google/adk-python/issues/8745))
+* **cli:** validate `app_name` and Dockerfile ENV/literal values against newlines and render Dockerfile `RUN` / `CMD` instructions in exec form ([#8745](https://github.com/google/adk-python/issues/8745))
+* **deps:** require `authlib>=1.9.1,<2` and raise `opentelemetry-api` / `opentelemetry-sdk` ceiling to `<=1.45.2` (with OpenTelemetry 1.45 compatibility for `telemetry/setup.py` and `CloudLoggingExporter`) ([#8745](https://github.com/google/adk-python/issues/8745))
+* **models:** keep proxied LiteLLM file uploads inside the configured proxy endpoint and fail closed when the proxy endpoint is unknown ([#8745](https://github.com/google/adk-python/issues/8745))
+* **sessions:** restrict legacy v0 `events.actions` unpickling to an explicit allowlist of ADK, Pydantic, and stdlib data types ([#8745](https://github.com/google/adk-python/issues/8745))
+* **tools:** add SSRF protection (host/IP validation, IP pinning, redirect blocking, and `allow_private_network_access` opt-in) to `RestApiTool`, `OpenAPIToolset`, `APIHubToolset`, `ApplicationIntegrationToolset`, `load_web_page`, and `ComputerUseToolset` ([#8745](https://github.com/google/adk-python/issues/8745))
+* **tools:** add BigQuery SQL injection guards (including `detect_anomalies` `target_data` subquery validation) and enforce BigQuery `WriteMode.PROTECTED` confinement to the session anonymous dataset ([#8745](https://github.com/google/adk-python/issues/8745))
+* **tools:** validate Spanner `database_id` against the Spanner grammar before `CREATE DATABASE` and match `ExecuteBashTool` allowlists on whole shell tokens ([#8745](https://github.com/google/adk-python/issues/8745))
+
+### Features
+
+* **models:** forward the ADK session ID as `x-litellm-session-id` to LiteLLM Proxy requests while respecting caller correlation headers and body fields ([#8746](https://github.com/google/adk-python/issues/8746)) ([6264579](https://github.com/google/adk-python/commit/62645790549447b073b10b41bebfa12bdd9ed02f))
+* **tools:** stop using obsolete Gemini 1.x / 2+ model-id checks in `UrlContextTool`, `BuiltInCodeExecutor`, `VertexAiRagRetrieval`, `output_schema_utils`, and built-in search/grounding tools ([#8747](https://github.com/google/adk-python/issues/8747), [#8748](https://github.com/google/adk-python/issues/8748))
+
+### Bug Fixes
+
+* **eval:** send `ThinkingLevel.HIGH` / `ThinkingLevel.MEDIUM` instead of default `thinking_budget=10240` to Gemini 4+ and unnumbered current Gemini models ([#8749](https://github.com/google/adk-python/issues/8749), [#8752](https://github.com/google/adk-python/issues/8752))
+* **models:** enable server-side built-in and function tool combination (`include_server_side_tool_invocations=True`) on Gemini 3+ and unnumbered current Gemini models on the Gemini Developer API ([#8751](https://github.com/google/adk-python/issues/8751), [#8752](https://github.com/google/adk-python/issues/8752))
+* **models:** stop retrying explicit context-cache creation on models that refuse it ([#8750](https://github.com/google/adk-python/issues/8750)) ([f9181c6](https://github.com/google/adk-python/commit/f9181c6a08c675a67a5f822bf42046e55da34751))
+* **models:** treat unnumbered current Gemini model names (such as `gemini-flash-latest`) as current models ([#8752](https://github.com/google/adk-python/issues/8752)) ([4c472bc](https://github.com/google/adk-python/commit/4c472bcd16614d408ecd1a1d6035416fdd428adc))
+* **sessions:** disable `pool_reset_on_return` for `StaticPool` in `DatabaseSessionService` to prevent concurrent in-memory SQLite rollbacks ([#8757](https://github.com/google/adk-python/issues/8757)) ([ef69bff](https://github.com/google/adk-python/commit/ef69bff7608be4d76ba520e683503a92a18e11f4))
+
 ## [1.39.1](https://github.com/google/adk-python/compare/v1.39.0...v1.39.1) (2026-08-27)
 
 
