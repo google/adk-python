@@ -1672,6 +1672,60 @@ def _build_tool_log(tool: ToolParam) -> str:
   return f'{tool_type}'
 
 
+def _format_step_result_log(result: object) -> str:
+  result_str = (
+      result if isinstance(result, str) else json.dumps(result, default=str)
+  )
+  if len(result_str) > 200:
+    return result_str[:200] + '...'
+  return result_str
+
+
+def _format_request_step_log(step: StepParam) -> str:
+  step_dict = cast('Mapping[str, object]', step)
+  step_type = step_dict.get('type')
+  label = step_type or step_dict.get('role') or 'unknown'
+
+  if 'content' in step_dict:
+    contents = cast(
+        'list[Mapping[str, object]]', step_dict.get('content') or []
+    )
+    content_strs = []
+    for content in contents:
+      content_type = content.get('type', 'unknown')
+      if content_type == 'text':
+        text = content.get('text', '')
+        if isinstance(text, str) and len(text) > 200:
+          text = text[:200] + '...'
+        content_strs.append(f'text: "{text}"')
+      elif content_type == 'function_call':
+        name = content.get('name', '')
+        args = content.get('arguments', {})
+        content_strs.append(
+            f'function_call: {name}({json.dumps(args, default=str)})'
+        )
+      elif content_type == 'function_result':
+        call_id = content.get('call_id', '')
+        result_str = _format_step_result_log(content.get('result', ''))
+        content_strs.append(f'function_result[{call_id}]: {result_str}')
+      else:
+        content_strs.append(f'{content_type}: ...')
+    return f'  [{label}]: {", ".join(content_strs)}'
+
+  if step_type == 'function_call':
+    name = step_dict.get('name', '')
+    args = step_dict.get('arguments', {})
+    return f'  [function_call]: {name}({json.dumps(args, default=str)})'
+
+  if step_type == 'function_result':
+    call_id = step_dict.get('call_id', '')
+    result_str = _format_step_result_log(step_dict.get('result', ''))
+    call_prefix = f'[{call_id}] ' if call_id else ''
+    return f'  [function_result]: {call_prefix}{result_str}'
+
+  return f'  [{label}]: ...'
+
+
 def build_interactions_request_log(
     model: str,
     input_steps: list[StepParam],
@@ -1695,35 +1749,7 @@ def build_interactions_request_log(
   Returns:
     A formatted log string describing the request.
   """
-  # Format input steps for logging
-  steps_logs = []
-  for step in input_steps:
-    role = step.get('role', 'unknown')
-    # Only user_input and model_output steps carry a content list.
-    contents = cast('list[Mapping[str, object]]', step.get('content', []))
-    content_strs = []
-    for content in contents:
-      content_type = content.get('type', 'unknown')
-      if content_type == 'text':
-        text = content.get('text', '')
-        # Truncate long text
-        if isinstance(text, str) and len(text) > 200:
-          text = text[:200] + '...'
-        content_strs.append(f'text: "{text}"')
-      elif content_type == 'function_call':
-        name = content.get('name', '')
-        args = content.get('arguments', {})
-        content_strs.append(f'function_call: {name}({json.dumps(args)})')
-      elif content_type == 'function_result':
-        call_id = content.get('call_id', '')
-        result = content.get('result', '')
-        # Truncate long results
-        if isinstance(result, str) and len(result) > 200:
-          result = result[:200] + '...'
-        content_strs.append(f'function_result[{call_id}]: {result}')
-      else:
-        content_strs.append(f'{content_type}: ...')
-    steps_logs.append(f'  [{role}]: {", ".join(content_strs)}')
+  steps_logs = [_format_request_step_log(step) for step in input_steps]
 
   # Format tools for logging
   tools_logs = []

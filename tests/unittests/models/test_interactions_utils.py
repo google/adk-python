@@ -4979,6 +4979,123 @@ class TestBuildInteractionsRequestLog:
 
     assert 'Tools:\n  google_search\n' in log
 
+  @pytest.mark.parametrize(
+      ('role', 'expected_label'),
+      [
+          ('user', 'user_input'),
+          ('model', 'model_output'),
+      ],
+  )
+  def test_content_steps_report_step_type_instead_of_unknown(
+      self, role: str, expected_label: str
+  ) -> None:
+    """User and model text steps log their step type rather than [unknown]."""
+    steps = interactions_utils._convert_contents_to_steps(
+        [types.Content(role=role, parts=[types.Part(text='Hello')])]
+    )
+
+    log = interactions_utils.build_interactions_request_log(
+        model='m',
+        input_steps=steps,
+        system_instruction=None,
+        tools=None,
+        generation_config=None,
+        previous_interaction_id=None,
+        stream=False,
+    )
+
+    assert f'  [{expected_label}]: text: "Hello"\n' in log
+
+  def test_function_call_step_logs_name_and_arguments(self) -> None:
+    """FunctionCallStepParam entries log function name and JSON arguments."""
+    steps = interactions_utils._convert_contents_to_steps([
+        types.Content(
+            role='model',
+            parts=[
+                types.Part(
+                    function_call=types.FunctionCall(
+                        id='call_1',
+                        name='get_weather',
+                        args={'city': 'Paris'},
+                    )
+                )
+            ],
+        )
+    ])
+
+    log = interactions_utils.build_interactions_request_log(
+        model='m',
+        input_steps=steps,
+        system_instruction=None,
+        tools=None,
+        generation_config=None,
+        previous_interaction_id=None,
+        stream=False,
+    )
+
+    assert '  [function_call]: get_weather({"city": "Paris"})\n' in log
+
+  def test_function_result_step_logs_call_id_and_truncates_long_payload(
+      self,
+  ) -> None:
+    """FunctionResultStepParam entries log call_id and cap long payloads."""
+    steps = interactions_utils._convert_contents_to_steps([
+        types.Content(
+            role='user',
+            parts=[
+                types.Part(
+                    function_response=types.FunctionResponse(
+                        id='call_1',
+                        name='get_weather',
+                        response={'temp': '22C'},
+                    )
+                ),
+                types.Part(
+                    function_response=types.FunctionResponse(
+                        id='call_2',
+                        name='big_tool',
+                        response={'data': 'z' * 500},
+                    )
+                ),
+            ],
+        )
+    ])
+
+    log = interactions_utils.build_interactions_request_log(
+        model='m',
+        input_steps=steps,
+        system_instruction=None,
+        tools=None,
+        generation_config=None,
+        previous_interaction_id=None,
+        stream=False,
+    )
+
+    assert '  [function_result]: [call_1] {"temp": "22C"}\n' in log
+    assert '  [function_result]: [call_2] {"data": "' in log
+    assert 'z' * 201 not in log
+
+  def test_non_content_step_logs_step_type_placeholder(self) -> None:
+    """Non-content steps such as thought log their step type placeholder."""
+    steps = interactions_utils._convert_contents_to_steps([
+        types.Content(
+            role='model',
+            parts=[types.Part(thought=True, thought_signature=b'sig')],
+        )
+    ])
+
+    log = interactions_utils.build_interactions_request_log(
+        model='m',
+        input_steps=steps,
+        system_instruction=None,
+        tools=None,
+        generation_config=None,
+        previous_interaction_id=None,
+        stream=False,
+    )
+
+    assert '  [thought]: ...\n' in log
+
 
 class TestBuildInteractionsResponseLog:
   """Tests for build_interactions_response_log."""
