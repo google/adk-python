@@ -191,7 +191,7 @@ def _map_pydantic_type_to_property_schema(
     property_schema['type'] = _py_type_2_schema_type.get(
         property_schema['type'], 'TYPE_UNSPECIFIED'
     )
-    if property_schema['type'] == 'ARRAY':
+    if property_schema['type'] == 'ARRAY' and 'items' in property_schema:
       _map_pydantic_type_to_property_schema(property_schema['items'])
   for type_ in property_schema.get('anyOf', []):
     if 'type' in type_:
@@ -335,6 +335,11 @@ def build_function_declaration_util(
     func: Callable[..., Any],
     before_param_pydantic_schema: _JsonSchema,
 ) -> types.FunctionDeclaration:
+  before_param_pydantic_schema = (
+      _function_parameter_parse_util._normalize_tuple_schema_for_genai_schema(
+          before_param_pydantic_schema
+      )
+  )
   _map_pydantic_type_to_schema_type(before_param_pydantic_schema)
   properties = before_param_pydantic_schema.get('properties', {})
   required = before_param_pydantic_schema.get('required', [])
