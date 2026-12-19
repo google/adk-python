@@ -738,6 +738,12 @@ def validate_schema(schema: SchemaType, json_text: str) -> Any:
       - dict for BaseModel
       - list of dicts for list[BaseModel]
       - raw value for other schema types (list[str], dict, etc.)
+
+  Raises:
+    ValidationError: If schema is a BaseModel/list[BaseModel] or a generic
+      alias (e.g. list[str], dict[str, int]) and json_text does not conform.
+    jsonschema.ValidationError: If schema is a raw JSON Schema dict or a
+      ``types.Schema`` and json_text does not conform.
   """
   json_text = _strip_json_code_fence(json_text)
 
@@ -753,9 +759,26 @@ def validate_schema(schema: SchemaType, json_text: str) -> Any:
     type_adapter: TypeAdapter[list[BaseModel]] = TypeAdapter(schema)
     validated = type_adapter.validate_json(json_text)
     return [dump_model(item) for item in validated]
+  elif isinstance(schema, (dict, types.Schema)):
+    import jsonschema  # pylint: disable=g-import-not-at-top
+    from referencing import Registry  # pylint: disable=g-import-not-at-top
+
+    parsed = _json_utils.safe_json_loads(json_text, context="schema value")
+    json_schema = schema_to_json_schema(schema)
+    if isinstance(schema, types.Schema):
+      # Normalize only the private copy. Workflow resume still needs Gemini's
+      # native nullable attribute, while JSON Schema validation needs unions.
+      _normalize_genai_schema_refs(json_schema)
+      lowercase_schema_types(json_schema)
+    # Local references can resolve without fetching external documents.
+    jsonschema.validate(
+        instance=parsed, schema=json_schema, registry=Registry()
+    )
+    return parsed
   else:
-    # For other schema types (list[str], dict, Schema, etc.),
-    return _json_utils.safe_json_loads(json_text, context="schema value")
+    # For other generic alias schema types (list[str], dict[str, int], etc.),
+    # use TypeAdapter to validate.
+    return TypeAdapter(schema).validate_json(json_text)
 
 
 def _strip_annotated(tp: Any) -> Any:
