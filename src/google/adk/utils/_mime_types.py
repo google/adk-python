@@ -31,7 +31,9 @@ import mimetypes
 
 # Common types the built-in table lacks on older Python versions, which hosts
 # used to supply through their own tables. Without these, a `.webp` or `.docx`
-# file would fall back to `application/octet-stream`.
+# file would fall back to `application/octet-stream`. The values match Python
+# 3.14's table, except `.flv`, which no version's table has, and `.wav`, which
+# 3.14 maps to `audio/vnd.wave` and older versions to `audio/x-wav`.
 _EXTRA_TYPES = {
     '.docx': (
         'application/vnd.openxmlformats-officedocument.wordprocessingml'
@@ -49,6 +51,15 @@ _EXTRA_TYPES = {
     '.flac': 'audio/flac',
     '.ogg': 'audio/ogg',
     '.m4a': 'audio/mp4',
+    '.wav': 'audio/wav',
+    '.yaml': 'application/yaml',
+    '.yml': 'application/yaml',
+    '.epub': 'application/epub+zip',
+    '.odt': 'application/vnd.oasis.opendocument.text',
+    '.7z': 'application/x-7z-compressed',
+    '.mkv': 'video/matroska',
+    '.wmv': 'video/x-ms-wmv',
+    '.flv': 'video/x-flv',
 }
 
 _MIME_TYPES = mimetypes.MimeTypes()
