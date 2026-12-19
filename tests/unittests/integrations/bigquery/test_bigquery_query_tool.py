@@ -2743,6 +2743,99 @@ def test_execute_sql_maximum_bytes_billed_config():
     assert call_args.kwargs["job_config"].maximum_bytes_billed == 11_000_000
 
 
+@pytest.mark.parametrize(
+    "write_mode",
+    [
+        pytest.param(WriteMode.BLOCKED, id="write-blocked"),
+        pytest.param(WriteMode.PROTECTED, id="write-protected"),
+        pytest.param(WriteMode.ALLOWED, id="write-allowed"),
+    ],
+)
+def test_execute_sql_job_timeout_ms_config(write_mode):
+  """Test execute_sql runs the query with job_timeout_ms from config."""
+  credentials = mock.create_autospec(
+      Credentials, instance=True, universe_domain="googleapis.com"
+  )
+  tool_config = BigQueryToolConfig(write_mode=write_mode, job_timeout_ms=30_000)
+  tool_context = mock.create_autospec(ToolContext, instance=True)
+  tool_context.state.get.return_value = None
+
+  with mock.patch.object(bigquery, "Client", autospec=True) as Client:
+    bq_client = Client.return_value
+    query_job = mock.create_autospec(bigquery.QueryJob)
+    query_job.statement_type = "SELECT"
+    bq_client.query.return_value = query_job
+
+    result = query_tool.execute_sql(
+        "my_project",
+        "SELECT 123 AS num",
+        credentials,
+        tool_config,
+        tool_context,
+    )
+
+    assert result["status"] == "SUCCESS"
+    bq_client.query_and_wait.assert_called_once()
+    job_config = bq_client.query_and_wait.call_args.kwargs["job_config"]
+    # The client keeps int64 fields as strings, as the REST API sends them.
+    assert int(job_config.job_timeout_ms) == 30_000
+
+
+def test_execute_sql_no_job_timeout_by_default():
+  """Test execute_sql sets no job timeout when the config has none."""
+  credentials = mock.create_autospec(
+      Credentials, instance=True, universe_domain="googleapis.com"
+  )
+  tool_config = BigQueryToolConfig()
+  tool_context = mock.create_autospec(ToolContext, instance=True)
+
+  with mock.patch.object(bigquery, "Client", autospec=True) as Client:
+    bq_client = Client.return_value
+    query_job = mock.create_autospec(bigquery.QueryJob)
+    query_job.statement_type = "SELECT"
+    bq_client.query.return_value = query_job
+
+    query_tool.execute_sql(
+        "my_project",
+        "SELECT 123 AS num",
+        credentials,
+        tool_config,
+        tool_context,
+    )
+
+    job_config = bq_client.query_and_wait.call_args.kwargs["job_config"]
+    assert job_config.job_timeout_ms is None
+
+
+def test_execute_sql_returns_error_when_job_times_out():
+  """Test execute_sql reports a query stopped by job_timeout_ms as an error."""
+  credentials = mock.create_autospec(
+      Credentials, instance=True, universe_domain="googleapis.com"
+  )
+  tool_config = BigQueryToolConfig(job_timeout_ms=10_000)
+  tool_context = mock.create_autospec(ToolContext, instance=True)
+
+  with mock.patch.object(bigquery, "Client", autospec=True) as Client:
+    bq_client = Client.return_value
+    query_job = mock.create_autospec(bigquery.QueryJob)
+    query_job.statement_type = "SELECT"
+    bq_client.query.return_value = query_job
+    bq_client.query_and_wait.side_effect = api_exceptions.Cancelled(
+        "Job execution was cancelled: Job timed out after 10 sec"
+    )
+
+    result = query_tool.execute_sql(
+        "my_project",
+        "SELECT 123 AS num",
+        credentials,
+        tool_config,
+        tool_context,
+    )
+
+    assert result["status"] == "ERROR"
+    assert "Job timed out after 10 sec" in result["error_details"]
+
+
 _KMS_KEY_NAME = "projects/p/locations/us/keyRings/r/cryptoKeys/k"
 
 
