@@ -315,6 +315,8 @@ def _execute_sql(
     )
     if settings.maximum_bytes_billed:
       job_config.maximum_bytes_billed = settings.maximum_bytes_billed
+    if settings.job_timeout_ms:
+      job_config.job_timeout_ms = settings.job_timeout_ms
     if settings.kms_key_name:
       if statement_type is None:
         statement_type = bq_client.query(
