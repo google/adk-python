@@ -429,8 +429,8 @@ optional-dependencies.tools = [
   "google-api-python-client>=2.157,<3",
 ]
 urls.changelog = "https://github.com/google/adk-python/blob/main/CHANGELOG.md"
-urls.documentation = "https://google.github.io/adk-docs/"
-urls.homepage = "https://google.github.io/adk-docs/"
+urls.documentation = "https://adk.dev/"
+urls.homepage = "https://adk.dev/"
 urls.repository = "https://github.com/google/adk-python"
 scripts.adk = "google.adk.cli:main"
 
