@@ -17,14 +17,10 @@ from __future__ import annotations
 import copy
 import logging
 from typing import cast
-from typing import Optional
 from typing import Protocol
 
+from . import _efficiency_evaluators
 from ..errors.not_found_error import NotFoundError
-from ._efficiency_evaluators import _InferenceCallCountV1Evaluator
-from ._efficiency_evaluators import _InvocationDurationV1Evaluator
-from ._efficiency_evaluators import _TokenUsageV1Evaluator
-from ._efficiency_evaluators import _ToolCallCountV1Evaluator
 from ._tool_parameter_match_evaluator import _ToolParameterMatchEvaluator
 from .custom_metric_evaluator import _CustomMetricEvaluator
 from .eval_config import EvalConfig
@@ -114,7 +110,7 @@ class MetricEvaluatorRegistry:
     evaluator_factory = cast(_EvalMetricEvaluatorFactory, evaluator_type)
     return evaluator_factory(eval_metric=eval_metric)
 
-  def _custom_function_path(self, eval_metric: EvalMetric) -> Optional[str]:
+  def _custom_function_path(self, eval_metric: EvalMetric) -> str | None:
     """Returns the module path to import for a custom metric, if known.
 
     Both sources are eval config entries: one recorded when the metric was
@@ -144,7 +140,7 @@ class MetricEvaluatorRegistry:
       self,
       metric_info: MetricInfo,
       evaluator: type[Evaluator],
-      custom_function_path: Optional[str],
+      custom_function_path: str | None,
   ) -> None:
     """Registers an evaluator, along with the function path it may need.
 
@@ -268,19 +264,19 @@ def _register_standard_metrics(
   # Efficiency metrics.
   metric_evaluator_registry.register_evaluator(
       metric_info=ToolCallCountV1MetricInfoProvider().get_metric_info(),
-      evaluator=_ToolCallCountV1Evaluator,
+      evaluator=_efficiency_evaluators.ToolCallCountV1Evaluator,
   )
   metric_evaluator_registry.register_evaluator(
       metric_info=InferenceCallCountV1MetricInfoProvider().get_metric_info(),
-      evaluator=_InferenceCallCountV1Evaluator,
+      evaluator=_efficiency_evaluators.InferenceCallCountV1Evaluator,
   )
   metric_evaluator_registry.register_evaluator(
       metric_info=TokenUsageV1MetricInfoProvider().get_metric_info(),
-      evaluator=_TokenUsageV1Evaluator,
+      evaluator=_efficiency_evaluators.TokenUsageV1Evaluator,
   )
   metric_evaluator_registry.register_evaluator(
       metric_info=InvocationDurationV1MetricInfoProvider().get_metric_info(),
-      evaluator=_InvocationDurationV1Evaluator,
+      evaluator=_efficiency_evaluators.InvocationDurationV1Evaluator,
   )
 
 
@@ -307,7 +303,7 @@ def _get_default_metric_info(
 
 def register_custom_metrics_from_config(
     eval_config: EvalConfig,
-    metric_evaluator_registry: Optional[MetricEvaluatorRegistry] = None,
+    metric_evaluator_registry: MetricEvaluatorRegistry | None = None,
 ) -> MetricEvaluatorRegistry:
   """Registers custom metrics declared in the given eval config.
 

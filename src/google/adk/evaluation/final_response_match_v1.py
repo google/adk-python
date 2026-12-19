@@ -15,7 +15,6 @@
 from __future__ import annotations
 
 from typing import Any
-from typing import Optional
 import unicodedata
 
 from typing_extensions import override
@@ -47,8 +46,8 @@ class RougeEvaluator(Evaluator):
   def evaluate_invocations(
       self,
       actual_invocations: list[Invocation],
-      expected_invocations: Optional[list[Invocation]] = None,
-      conversation_scenario: Optional[ConversationScenario] = None,
+      expected_invocations: list[Invocation] | None = None,
+      conversation_scenario: ConversationScenario | None = None,
   ) -> EvaluationResult:
     if expected_invocations is None:
       raise ValueError("expected_invocations is required for this metric.")
@@ -149,7 +148,9 @@ class _UnicodeAwareTokenizer:
     text = unicodedata.normalize("NFKC", text).lower()
     processed_chars: list[str] = []
     for char in text:
-      if _is_cjk(char):
+      if not _is_word_char(char):
+        processed_chars.append(" ")
+      elif _is_cjk(char):
         processed_chars.extend([" ", char, " "])
       elif _is_non_spaced_script(char):
         if unicodedata.category(char).startswith("M"):
@@ -158,10 +159,16 @@ class _UnicodeAwareTokenizer:
         else:
           # Base consonant: start a new grapheme cluster boundary by prepending a space!
           processed_chars.extend([" ", char])
-      elif _is_word_char(char):
-        processed_chars.append(char)
       else:
-        processed_chars.append(" ")
+        if (
+            char.isalnum()
+            and processed_chars
+            and _is_non_spaced_script(processed_chars[-1])
+        ):
+          # A cluster only gets a space before it, so a letter or digit of
+          # another script would otherwise join the cluster it follows.
+          processed_chars.append(" ")
+        processed_chars.append(char)
     words = "".join(processed_chars).split()
     tokens: list[str] = []
     for word in words:

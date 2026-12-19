@@ -476,7 +476,7 @@ def test_maybe_install_request_metrics_middleware(
       else None
   )
   monkeypatch.setattr(
-      "google.adk.telemetry._agent_engine._get_agent_engine_metrics_setup",
+      "google.adk.telemetry._agent_engine.get_agent_engine_metrics_setup",
       lambda: state,
   )
   app = fastapi.FastAPI()
@@ -491,9 +491,9 @@ def test_maybe_install_request_metrics_middleware(
 @pytest.fixture(autouse=True)
 def _clear_agent_engine_metrics_cache():
   """The memoized agent-engine metrics builder must not leak across tests."""
-  _agent_engine._get_agent_engine_metrics_setup.cache_clear()
+  _agent_engine.get_agent_engine_metrics_setup.cache_clear()
   yield
-  _agent_engine._get_agent_engine_metrics_setup.cache_clear()
+  _agent_engine.get_agent_engine_metrics_setup.cache_clear()
 
 
 def test_agent_engine_metrics_skipped_off_agent_engine(
@@ -502,7 +502,7 @@ def test_agent_engine_metrics_skipped_off_agent_engine(
   """Without GOOGLE_CLOUD_AGENT_ENGINE_ID, no metric state is built."""
   monkeypatch.delenv("GOOGLE_CLOUD_AGENT_ENGINE_ID", raising=False)
 
-  assert _agent_engine._get_agent_engine_metrics_setup() is None
+  assert _agent_engine.get_agent_engine_metrics_setup() is None
 
 
 def test_agent_engine_metrics_skipped_when_meter_provider_installed(
@@ -515,7 +515,7 @@ def test_agent_engine_metrics_skipped_when_meter_provider_installed(
       lambda: MeterProvider(),
   )
 
-  assert _agent_engine._get_agent_engine_metrics_setup() is None
+  assert _agent_engine.get_agent_engine_metrics_setup() is None
 
 
 def test_agent_engine_metrics_built_on_agent_engine(
@@ -537,7 +537,7 @@ def test_agent_engine_metrics_built_on_agent_engine(
       lambda exporter: fake_state,
   )
 
-  assert _agent_engine._get_agent_engine_metrics_setup() is fake_state
+  assert _agent_engine.get_agent_engine_metrics_setup() is fake_state
 
 
 def test_agent_engine_metrics_memoized(
@@ -566,8 +566,8 @@ def test_agent_engine_metrics_memoized(
       _build,
   )
 
-  first = _agent_engine._get_agent_engine_metrics_setup()
-  second = _agent_engine._get_agent_engine_metrics_setup()
+  first = _agent_engine.get_agent_engine_metrics_setup()
+  second = _agent_engine.get_agent_engine_metrics_setup()
 
   assert first is second is fake_state
   assert calls["n"] == 1
@@ -587,7 +587,7 @@ def test_agent_engine_metrics_none_when_exporter_unavailable(
       lambda **_: None,
   )
 
-  assert _agent_engine._get_agent_engine_metrics_setup() is None
+  assert _agent_engine.get_agent_engine_metrics_setup() is None
 
 
 def test_agent_engine_metrics_builder_takes_no_args() -> None:
@@ -595,6 +595,6 @@ def test_agent_engine_metrics_builder_takes_no_args() -> None:
   exporter-setup and middleware-install call sites only holds if the builder is
   nullary. Guard against a param sneaking in and silently breaking export."""
   sig = inspect.signature(
-      _agent_engine._get_agent_engine_metrics_setup.__wrapped__
+      _agent_engine.get_agent_engine_metrics_setup.__wrapped__
   )
   assert not sig.parameters

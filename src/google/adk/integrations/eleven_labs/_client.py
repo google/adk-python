@@ -18,7 +18,6 @@ from __future__ import annotations
 
 import os
 from typing import Any
-from typing import Optional
 
 API_KEY_ENV = "ELEVENLABS_API_KEY"
 
@@ -35,7 +34,7 @@ def load_elevenlabs() -> Any:
   return elevenlabs
 
 
-def resolve_api_key(api_key: Optional[str] = None) -> str:
+def resolve_api_key(api_key: str | None = None) -> str:
   """Returns the explicit key, else `$ELEVENLABS_API_KEY`, else raises."""
   if api_key:
     return api_key

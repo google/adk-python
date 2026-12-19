@@ -17,6 +17,8 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+import importlib.util
+import sys
 from typing import Any
 from typing import cast
 from typing import Literal
@@ -31,6 +33,36 @@ from .._function_node import FunctionNode
 from .._graph import NodeLike
 from .._retry_config import RetryConfig
 from .._tool_node import _ToolNode
+
+# Resolved relative to __package__ so _is_remote_a2a_agent can look up
+# RemoteA2aAgent in sys.modules without importing the optional a2a extra.
+_REMOTE_A2A_AGENT_MODULE_NAMES: tuple[str, ...] = tuple(
+    importlib.util.resolve_name(module_name, __package__)
+    for module_name in (
+        '...a2a.agent._remote_a2a_agent',
+        '...agents.remote_a2a_agent',
+    )
+)
+
+
+def _is_remote_a2a_agent(node: BaseNode) -> bool:
+  """Returns whether ``node`` is a ``RemoteA2aAgent`` without importing a2a.
+
+  A node can only be an instance of a class whose module is already imported,
+  so looking ``RemoteA2aAgent`` up in ``sys.modules`` avoids importing the
+  optional ``a2a`` extra (and repeatedly recompiling it when absent).
+
+  Args:
+    node: The workflow node to inspect.
+
+  Returns:
+    True if ``node`` is an instance of ``RemoteA2aAgent``.
+  """
+  for module_name in _REMOTE_A2A_AGENT_MODULE_NAMES:
+    agent_type = getattr(sys.modules.get(module_name), 'RemoteA2aAgent', None)
+    if isinstance(agent_type, type) and isinstance(node, agent_type):
+      return True
+  return False
 
 
 def is_node_like(item: Any) -> bool:
@@ -79,25 +111,27 @@ def build_node(
 
   Raises:
     WorkflowConfigurationError: If node_like is not a valid type (BaseNode,
-      BaseAgent, BaseTool, callable, or 'START'), or if it is a task-mode
-      RemoteA2aAgent with no parent agent.
+      BaseAgent, BaseTool, callable, or 'START'), if it is a task-mode
+      RemoteA2aAgent with no parent agent, if auth_config or
+      require_confirmation is provided for a non-FunctionNode target or without
+      rerun_on_resume=True, or if rerun_on_resume is False for a tool node.
   """
 
   if node_like == 'START':
+    if require_confirmation:
+      raise WorkflowConfigurationError(
+          "require_confirmation is only supported on FunctionNode, got 'START'."
+      )
+    if auth_config is not None:
+      raise WorkflowConfigurationError(
+          "auth_config is only supported on FunctionNode, got 'START'."
+      )
     return START
 
   # Lazy import to avoid circular dependency:
   # workflow_graph_utils -> agents.llm_agent -> ... -> workflow_graph_utils
+  from ...agents.base_agent import BaseAgent
   from ...agents.llm_agent import LlmAgent
-
-  # Optional dependency: RemoteA2aAgent is only available if a2a is installed.
-  _remote_a2a_agent_type: Any = None
-  try:
-    from ...agents.remote_a2a_agent import RemoteA2aAgent  # pylint: disable=g-import-not-at-top
-
-    _remote_a2a_agent_type = RemoteA2aAgent
-  except ImportError:
-    pass
 
   if isinstance(node_like, BaseNode):
     kwargs: dict[str, Any] = {}
@@ -115,28 +149,54 @@ def build_node(
           if require_confirmation is not None
           else node_like.require_confirmation
       )
-      if effective_confirmation and rerun_on_resume is False:
+      if require_confirmation is not None:
+        kwargs['require_confirmation'] = require_confirmation
+        if require_confirmation and rerun_on_resume is None:
+          kwargs['rerun_on_resume'] = True
+      effective_rerun = bool(
+          kwargs.get('rerun_on_resume', node_like.rerun_on_resume)
+      )
+      if effective_confirmation and not effective_rerun:
         raise WorkflowConfigurationError(
             'FunctionNode with require_confirmation requires'
             ' rerun_on_resume=True. The node must rerun after confirmation is'
             ' provided.'
         )
-      if require_confirmation is not None:
-        kwargs['require_confirmation'] = require_confirmation
-        if require_confirmation and rerun_on_resume is None:
-          kwargs['rerun_on_resume'] = True
-    elif require_confirmation:
-      raise WorkflowConfigurationError(
-          'require_confirmation is only supported on FunctionNode, got'
-          f' {type(node_like).__name__}.'
+      effective_auth = (
+          auth_config if auth_config is not None else node_like.auth_config
       )
+      if effective_auth is not None and not effective_rerun:
+        raise WorkflowConfigurationError(
+            'FunctionNode with auth_config requires rerun_on_resume=True.'
+            ' The node must rerun after credentials are provided.'
+        )
+      if auth_config is not None:
+        kwargs['auth_config'] = auth_config
+    else:
+      if require_confirmation:
+        raise WorkflowConfigurationError(
+            'require_confirmation is only supported on FunctionNode, got'
+            f' {type(node_like).__name__}.'
+        )
+      if auth_config is not None:
+        raise WorkflowConfigurationError(
+            'auth_config is only supported on FunctionNode, got'
+            f' {type(node_like).__name__}.'
+        )
+      if isinstance(node_like, _ToolNode):
+        effective_rerun = bool(
+            kwargs.get('rerun_on_resume', node_like.rerun_on_resume)
+        )
+        if not effective_rerun:
+          raise WorkflowConfigurationError(
+              'Tool nodes require rerun_on_resume=True. The node must rerun'
+              ' after confirmation or credentials are provided.'
+          )
 
-    is_remote_a2a_task = False
-    if _remote_a2a_agent_type is not None:
-      is_remote_a2a_task = (
-          isinstance(node_like, _remote_a2a_agent_type)
-          and node_like.mode == AgentMode.TASK
-      )
+    is_remote_a2a_task = (
+        _is_remote_a2a_agent(node_like)
+        and getattr(node_like, 'mode', None) == AgentMode.TASK
+    )
     if is_remote_a2a_task and getattr(node_like, 'parent_agent', None) is None:
       raise WorkflowConfigurationError(
           'RemoteA2aAgent in task mode is not supported as a standalone '
@@ -184,6 +244,18 @@ def build_node(
         )
       return cast(BaseNode, agent)
     else:
+      # The remote agent owns an interrupt it raised, so a transfer target has
+      # to rerun to send the answer back over A2A.
+      if (
+          isinstance(node_like, BaseAgent)
+          and _is_remote_a2a_agent(node_like)
+          and node_like.parent_agent is not None
+          and 'rerun_on_resume' not in node_like.model_fields_set
+      ):
+        kwargs.setdefault('rerun_on_resume', True)
+        remote_agent = node_like.clone(update=kwargs)
+        remote_agent.parent_agent = node_like.parent_agent
+        return remote_agent
       if kwargs:
         return node_like.model_copy(update=kwargs)
       return node_like
@@ -204,6 +276,7 @@ def build_node(
           rerun_on_resume=rerun_on_resume,
           retry_config=retry_config,
           timeout=timeout,
+          auth_config=auth_config,
           require_confirmation=require_confirmation,
       )
 
@@ -212,6 +285,16 @@ def build_node(
       raise WorkflowConfigurationError(
           'require_confirmation is only supported for FunctionNode or callable'
           f' functions, got {type(node_like).__name__}.'
+      )
+    if auth_config is not None:
+      raise WorkflowConfigurationError(
+          'auth_config is only supported for FunctionNode or callable'
+          f' functions, got {type(node_like).__name__}.'
+      )
+    if rerun_on_resume is not None and not rerun_on_resume:
+      raise WorkflowConfigurationError(
+          'Tool nodes require rerun_on_resume=True. The node must rerun after'
+          ' confirmation or credentials are provided.'
       )
     return _ToolNode(
         tool=node_like,

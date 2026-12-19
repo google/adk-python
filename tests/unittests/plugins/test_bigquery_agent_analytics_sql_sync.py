@@ -507,12 +507,12 @@ def test_events_table_is_read_once_for_the_events_of_a_turn(
 def test_instruction_falls_back_to_the_logged_system_prompt(
     bodies: dict[str, str],
 ) -> None:
-  """An agent's instruction is its AGENT_STARTING text, else its prompt."""
+  """An agent's instruction prefers scoped prompt, then session prompt."""
   sql = _squash(bodies[_CTE_FILE])
 
   assert (
-      "'instruction', COALESCE(NULLIF(instruction, ''), logged_system_prompt,"
-      " '')"
+      "'instruction', COALESCE(NULLIF(instruction, ''), scoped_system_prompt,"
+      " logged_system_prompt, '')"
   ) in sql
 
 
@@ -540,15 +540,24 @@ def _ctes_by_name(sql: str) -> dict[str, str]:
 def test_session_events_excludes_sub_agent_sessions(
     bodies: dict[str, str],
 ) -> None:
-  """SessionEvents filters parent_session_id as the sole RawEvents reader."""
+  """SessionEvents filters parent_session_id as the sole RawEvents reader.
+
+  It also reads the text summary of each event once, for the later steps.
+  """
   ctes = _ctes_by_name(bodies[_CTE_FILE])
   squashed_body = _squash(bodies[_CTE_FILE])
+  summary_sql = (
+      "COALESCE(JSON_VALUE(content, '$.text_summary'),"
+      " JSON_VALUE(content, '$'), '')"
+  )
 
   assert (
-      "SessionEvents AS (SELECT * FROM RawEvents"
+      f"SessionEvents AS (SELECT *, {summary_sql} AS content_text_summary"
+      " FROM RawEvents"
       " WHERE JSON_VALUE(attributes, '$.adk.parent_session_id') IS NULL)"
   ) in _squash(ctes["SessionEvents"])
   assert re.findall(r"\bFROM RawEvents\b", squashed_body) == ["FROM RawEvents"]
+  assert squashed_body.count(summary_sql) == 1
 
 
 @pytest.mark.parametrize(
@@ -566,6 +575,23 @@ def test_downstream_ctes_read_from_session_events(
   assert "FROM RawEvents" not in cte_sql
 
 
+_RESPONSE_TEXT_SENTINELS = (
+    "'[FORMATTER_FAILED]'",
+    "'[FORMATTING FAILED]'",
+    "'[REDACTED]'",
+    "'[CONTENT_PARSE_FAILED]'",
+    "'[UNPARSEABLE_JSON_BLOB]'",
+    "'[UNSUPPORTED_OBJECT]'",
+    "'[REDACTED_SENSITIVE_TEXT]'",
+)
+_USER_MESSAGE_PLACEHOLDER_SENTINELS = (
+    "'[BINARY DATA]'",
+    "'[UPLOAD FAILED]'",
+    "'[MEDIA OFFLOADED]'",
+    *_RESPONSE_TEXT_SENTINELS,
+)
+
+
 def test_formatted_response_and_response_text_delimiters(
     bodies: dict[str, str],
 ) -> None:
@@ -578,11 +604,7 @@ def test_formatted_response_and_response_text_delimiters(
       "IF(TRIM(JSON_VALUE(content, '$.response')) != '',"
       " JSON_VALUE(content, '$.response'), NULL)"
   ) in typed_sql
-  sentinel_sql = (
-      "'[FORMATTER_FAILED]', '[FORMATTING FAILED]', '[REDACTED]',"
-      " '[CONTENT_PARSE_FAILED]', '[UNPARSEABLE_JSON_BLOB]',"
-      " '[UNSUPPORTED_OBJECT]', '[REDACTED_SENSITIVE_TEXT]'"
-  )
+  sentinel_sql = ", ".join(_RESPONSE_TEXT_SENTINELS)
   assert (
       "IF(JSON_TYPE(content) = 'string'"
       " AND TRIM(JSON_VALUE(content, '$')) != ''"
@@ -602,3 +624,104 @@ def test_formatted_response_and_response_text_delimiters(
   )
   assert 'r"\' [|] other(?: [|] |$)"' in response_sql
   assert "r' [|] " not in response_sql
+
+
+def test_user_message_columns_reuse_text_summary_and_sentinels(
+    bodies: dict[str, str],
+) -> None:
+  """TypedEvents user-message columns reuse content_text_summary and sentinels."""
+  typed_sql = _squash(_ctes_by_name(bodies[_CTE_FILE])["TypedEvents"])
+  msg_start = typed_sql.index("IF(event_type = 'USER_MESSAGE_RECEIVED',")
+  msg_end = typed_sql.index("AS message_text", msg_start)
+  message_text_sql = typed_sql[msg_start:msg_end]
+  fr_end = typed_sql.index("AS is_function_response", msg_end)
+  function_response_sql = typed_sql[msg_end:fr_end]
+
+  # Reuse SessionEvents.content_text_summary instead of re-reading content.
+  assert "content_text_summary" in message_text_sql
+  assert "content_text_summary" in function_response_sql
+  assert "JSON_VALUE(content, '$.text_summary')" not in message_text_sql
+  assert "JSON_VALUE(content, '$.text_summary')" not in function_response_sql
+
+  # Every response-text sentinel and media placeholder is guarded in
+  # message_text.
+  for sentinel in _USER_MESSAGE_PLACEHOLDER_SENTINELS:
+    assert sentinel in message_text_sql
+
+
+def test_turn_rollup_uses_deterministic_tiebreakers(
+    bodies: dict[str, str],
+) -> None:
+  """TurnRollup breaks timestamp ties by event_id."""
+  turn_rollup_sql = _squash(_ctes_by_name(bodies[_CTE_FILE])["TurnRollup"])
+
+  assert "user_id IGNORE NULLS ORDER BY timestamp, event_id LIMIT 1" in (
+      turn_rollup_sql
+  )
+  assert (
+      "root_agent_name IGNORE NULLS ORDER BY timestamp, event_id LIMIT 1"
+      in turn_rollup_sql
+  )
+  assert "agent IGNORE NULLS ORDER BY timestamp, event_id LIMIT 1" in (
+      turn_rollup_sql
+  )
+
+
+def test_turn_rollup_pairs_agent_transfer_with_empty_function_response(
+    bodies: dict[str, str],
+) -> None:
+  """TurnRollup pairs AGENT_TRANSFER and reuses TraceEvents.event_time."""
+  ctes = _ctes_by_name(bodies[_CTE_FILE])
+  trace_events_sql = _squash(ctes["TraceEvents"])
+  turn_rollup_sql = _squash(ctes["TurnRollup"])
+
+  assert (
+      "FORMAT_TIMESTAMP('%Y-%m-%dT%H:%M:%E6SZ', timestamp) AS event_time"
+      in trace_events_sql
+  )
+  assert trace_events_sql.count("FORMAT_TIMESTAMP(") == 1
+  assert "'event_time', event_time" in turn_rollup_sql
+  assert "FORMAT_TIMESTAMP(" not in turn_rollup_sql
+  assert "ARRAY_CONCAT_AGG(" in turn_rollup_sql
+  assert (
+      "'function_response', JSON_OBJECT('name', 'transfer_to_agent',"
+      " 'response', JSON_OBJECT())"
+      in turn_rollup_sql
+  )
+
+
+def test_agent_latest_and_session_rollup_use_deterministic_tiebreakers(
+    bodies: dict[str, str],
+) -> None:
+  """AgentLatest and SessionRollup break ties and keep Turn 1 root_agent."""
+  ctes = _ctes_by_name(bodies[_CTE_FILE])
+  agent_latest_sql = _squash(ctes["AgentLatest"])
+  session_sql = _squash(bodies["eval_session_query_v1.sql"])
+
+  for column in (
+      "instruction",
+      "description",
+      "sub_agents",
+      "tool_declarations",
+  ):
+    assert (
+        f"{column} IGNORE NULLS ORDER BY timestamp DESC, event_id DESC LIMIT 1"
+        in agent_latest_sql
+    )
+  assert (
+      "system_prompt IGNORE NULLS ORDER BY timestamp, event_id LIMIT 1"
+      in agent_latest_sql
+  )
+  assert "AS scoped_system_prompt" in agent_latest_sql
+  assert (
+      "user_id IGNORE NULLS ORDER BY turn_start_timestamp, invocation_id"
+      " LIMIT 1"
+      in session_sql
+  )
+  assert (
+      "root_agent IGNORE NULLS ORDER BY turn_start_timestamp, invocation_id"
+      " LIMIT 1"
+      in session_sql
+  )
+  assert "first_root_agent_name" not in session_sql
+  assert "first_agent" not in session_sql

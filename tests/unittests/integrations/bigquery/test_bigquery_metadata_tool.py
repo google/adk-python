@@ -34,7 +34,9 @@ def test_list_dataset_ids_no_default_auth(
 ):
   """Test list_dataset_ids tool invocation involves no default auth."""
   project = "my_project_id"
-  mock_credentials = mock.create_autospec(Credentials, instance=True)
+  mock_credentials = mock.create_autospec(
+      Credentials, instance=True, universe_domain="googleapis.com"
+  )
   tool_settings = BigQueryToolConfig()
 
   # Simulate the behavior of default auth - on purpose throw exception when
@@ -59,7 +61,9 @@ def test_list_dataset_ids_no_default_auth(
 @mock.patch.object(google.auth, "default", autospec=True)
 def test_get_dataset_info_no_default_auth(mock_default_auth, mock_get_dataset):
   """Test get_dataset_info tool invocation involves no default auth."""
-  mock_credentials = mock.create_autospec(Credentials, instance=True)
+  mock_credentials = mock.create_autospec(
+      Credentials, instance=True, universe_domain="googleapis.com"
+  )
   tool_settings = BigQueryToolConfig()
 
   # Simulate the behavior of default auth - on purpose throw exception when
@@ -89,7 +93,9 @@ def test_list_table_ids_no_default_auth(mock_default_auth, mock_list_tables):
   project = "my_project_id"
   dataset = "my_dataset_id"
   dataset_ref = bigquery.DatasetReference(project, dataset)
-  mock_credentials = mock.create_autospec(Credentials, instance=True)
+  mock_credentials = mock.create_autospec(
+      Credentials, instance=True, universe_domain="googleapis.com"
+  )
   tool_settings = BigQueryToolConfig()
 
   # Simulate the behavior of default auth - on purpose throw exception when
@@ -114,7 +120,9 @@ def test_list_table_ids_no_default_auth(mock_default_auth, mock_list_tables):
 @mock.patch.object(google.auth, "default", autospec=True)
 def test_get_table_info_no_default_auth(mock_default_auth, mock_get_table):
   """Test get_table_info tool invocation involves no default auth."""
-  mock_credentials = mock.create_autospec(Credentials, instance=True)
+  mock_credentials = mock.create_autospec(
+      Credentials, instance=True, universe_domain="googleapis.com"
+  )
   tool_settings = BigQueryToolConfig()
 
   # Simulate the behavior of default auth - on purpose throw exception when
@@ -123,7 +131,9 @@ def test_get_table_info_no_default_auth(mock_default_auth, mock_get_table):
       "Your default credentials were not found"
   )
 
-  mock_get_table.return_value = mock.create_autospec(Credentials, instance=True)
+  mock_get_table.return_value = mock.create_autospec(
+      bigquery.Table, instance=True
+  )
   result = metadata_tool.get_table_info(
       "my_project_id",
       "my_dataset_id",
@@ -143,7 +153,9 @@ def test_get_table_info_no_default_auth(mock_default_auth, mock_get_table):
 @mock.patch.object(google.auth, "default", autospec=True)
 def test_get_job_info_no_default_auth(mock_default_auth, mock_get_job):
   """Test get_job_info tool invocation involves no default auth."""
-  mock_credentials = mock.create_autospec(Credentials, instance=True)
+  mock_credentials = mock.create_autospec(
+      Credentials, instance=True, universe_domain="googleapis.com"
+  )
   tool_settings = BigQueryToolConfig()
 
   # Simulate the behavior of default auth - on purpose throw exception when
@@ -172,7 +184,9 @@ def test_get_job_info_no_default_auth(mock_default_auth, mock_get_job):
 def test_list_dataset_ids_bq_client_creation(mock_get_bigquery_client):
   """Test BigQuery client creation params during list_dataset_ids tool invocation."""
   bq_project = "my_project_id"
-  bq_credentials = mock.create_autospec(Credentials, instance=True)
+  bq_credentials = mock.create_autospec(
+      Credentials, instance=True, universe_domain="googleapis.com"
+  )
   application_name = "my-agent"
   tool_settings = BigQueryToolConfig(application_name=application_name)
 
@@ -194,7 +208,9 @@ def test_get_dataset_info_bq_client_creation(mock_get_bigquery_client):
   """Test BigQuery client creation params during get_dataset_info tool invocation."""
   bq_project = "my_project_id"
   bq_dataset = "my_dataset_id"
-  bq_credentials = mock.create_autospec(Credentials, instance=True)
+  bq_credentials = mock.create_autospec(
+      Credentials, instance=True, universe_domain="googleapis.com"
+  )
   application_name = "my-agent"
   tool_settings = BigQueryToolConfig(application_name=application_name)
 
@@ -218,7 +234,9 @@ def test_list_table_ids_bq_client_creation(mock_get_bigquery_client):
   """Test BigQuery client creation params during list_table_ids tool invocation."""
   bq_project = "my_project_id"
   bq_dataset = "my_dataset_id"
-  bq_credentials = mock.create_autospec(Credentials, instance=True)
+  bq_credentials = mock.create_autospec(
+      Credentials, instance=True, universe_domain="googleapis.com"
+  )
   application_name = "my-agent"
   tool_settings = BigQueryToolConfig(application_name=application_name)
 
@@ -243,7 +261,9 @@ def test_get_table_info_bq_client_creation(mock_get_bigquery_client):
   bq_project = "my_project_id"
   bq_dataset = "my_dataset_id"
   bq_table = "my_table_id"
-  bq_credentials = mock.create_autospec(Credentials, instance=True)
+  bq_credentials = mock.create_autospec(
+      Credentials, instance=True, universe_domain="googleapis.com"
+  )
   application_name = "my-agent"
   tool_settings = BigQueryToolConfig(application_name=application_name)
 
@@ -267,7 +287,9 @@ def test_get_job_info_bq_client_creation(mock_get_bigquery_client):
   """Test BigQuery client creation params during get_table_info tool invocation."""
   bq_project = "my_project_id"
   bq_job_id = "my_job_id"
-  bq_credentials = mock.create_autospec(Credentials, instance=True)
+  bq_credentials = mock.create_autospec(
+      Credentials, instance=True, universe_domain="googleapis.com"
+  )
   application_name = "my-agent"
   tool_settings = BigQueryToolConfig(application_name=application_name)
 

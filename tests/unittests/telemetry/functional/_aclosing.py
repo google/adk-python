@@ -25,24 +25,50 @@ from collections.abc import AsyncGenerator
 from collections.abc import Iterator
 from contextlib import aclosing
 from contextlib import contextmanager
-import gc
 import inspect
 import sys
 from types import CodeType
+from typing import Any
+import weakref
 
 
 @contextmanager
 def aclosing_wrapping_assertions() -> Iterator[None]:
   """Context manager that asserts every async generator is wrapped in ``aclosing``.
 
-  The check uses ``gc.get_referrers`` on every async generator first
-  iterated within the block, which is expensive (~5 seconds per
-  scenario). Run this once per scenario rather than per parametrized
-  test case.
-
-  On exit the original ``sys`` async-gen hooks are restored.
+  Tracks generators entered via ``contextlib.aclosing`` in O(1) instead of
+  scanning GC referrers. On exit the original ``aclosing`` methods and ``sys``
+  async-gen hooks are restored.
   """
   prev_firstiter, prev_finalizer = sys.get_asyncgen_hooks()
+  orig_aenter = aclosing.__aenter__
+  orig_aexit = aclosing.__aexit__
+  active: weakref.WeakKeyDictionary[AsyncGenerator[Any, Any], int] = (
+      weakref.WeakKeyDictionary()
+  )
+  entered: weakref.WeakKeyDictionary[Any, AsyncGenerator[Any, Any]] = (
+      weakref.WeakKeyDictionary()
+  )
+
+  async def tracked_aenter(self: Any) -> Any:
+    thing = await orig_aenter(self)
+    if not inspect.isasyncgen(thing):
+      return thing
+    entered[self] = thing
+    active[thing] = active.get(thing, 0) + 1
+    return thing
+
+  async def tracked_aexit(self: Any, *exc_info: object) -> None:
+    try:
+      await orig_aexit(self, *exc_info)
+    finally:
+      thing = entered.pop(self, None)
+      if thing is not None:
+        count = active.get(thing, 0)
+        if count <= 1:
+          active.pop(thing, None)
+        else:
+          active[thing] = count - 1
 
   def wrapped_firstiter(coro: AsyncGenerator[object, object]):
     if _is_async_context_manager():
@@ -50,22 +76,20 @@ def aclosing_wrapping_assertions() -> Iterator[None]:
         prev_firstiter(coro)
       return
 
-    assert any(
-        isinstance(referrer, aclosing)
-        or isinstance(indirect_referrer, aclosing)
-        for referrer in gc.get_referrers(coro)
-        # Some coroutines have a layer of indirection in Python 3.10
-        for indirect_referrer in gc.get_referrers(referrer)
-    ), _no_aclosing_assertion_error(coro)
+    assert coro in active, _no_aclosing_assertion_error(coro)
 
     if prev_firstiter:
       prev_firstiter(coro)
 
+  aclosing.__aenter__ = tracked_aenter  # type: ignore[method-assign,assignment]
+  aclosing.__aexit__ = tracked_aexit  # type: ignore[method-assign,assignment]
   sys.set_asyncgen_hooks(wrapped_firstiter, prev_finalizer)
   try:
     yield
   finally:
     sys.set_asyncgen_hooks(prev_firstiter, prev_finalizer)
+    aclosing.__aenter__ = orig_aenter  # type: ignore[method-assign]
+    aclosing.__aexit__ = orig_aexit  # type: ignore[method-assign]
 
 
 def _no_aclosing_assertion_error(coro: AsyncGenerator[object, object]) -> str:

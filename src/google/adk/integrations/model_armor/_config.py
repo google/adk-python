@@ -14,8 +14,6 @@
 
 from __future__ import annotations
 
-from typing import Optional
-
 from pydantic import BaseModel
 from pydantic import ConfigDict
 from pydantic import model_validator
@@ -29,7 +27,7 @@ class ModelArmorConfig(BaseModel):
 
   model_config = ConfigDict(extra='forbid')
 
-  prompt_template_name: Optional[str] = None
+  prompt_template_name: str | None = None
   """The Model Armor template used to screen user input (prompts).
 
   Should use the fully-qualified resource name:
@@ -37,7 +35,7 @@ class ModelArmorConfig(BaseModel):
   If unset, input screening is skipped.
   """
 
-  response_template_name: Optional[str] = None
+  response_template_name: str | None = None
   """The Model Armor template used to screen model output (responses).
 
   Should use the fully-qualified resource name:
@@ -45,7 +43,7 @@ class ModelArmorConfig(BaseModel):
   If unset, output screening is skipped.
   """
 
-  tool_output_template_name: Optional[str] = None
+  tool_output_template_name: str | None = None
   """The Model Armor template used to screen tool output.
 
   Should use the fully-qualified resource name:

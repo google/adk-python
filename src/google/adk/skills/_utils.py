@@ -24,8 +24,6 @@ import re
 from typing import Any
 from typing import Callable
 from typing import cast
-from typing import Dict
-from typing import Union
 import zipfile
 
 from google.auth import credentials as auth
@@ -33,6 +31,9 @@ from pydantic import ValidationError
 import yaml
 
 from . import models
+
+# Manifest file names a skill directory may use, in lookup order.
+_SKILL_MANIFEST_NAMES = ("SKILL.md", "skill.md")
 
 
 def _validate_path_segment(value: str, field_name: str) -> None:
@@ -116,7 +117,7 @@ def _validate_relative_resource_path(path: str) -> str:
   return normalized
 
 
-def _load_dir(directory: pathlib.Path) -> dict[str, Union[str, bytes]]:
+def _load_dir(directory: pathlib.Path) -> dict[str, str | bytes]:
   """Recursively load files from a directory into a dictionary.
 
   Keys are forward-slash POSIX relative paths regardless of the host OS, so
@@ -129,7 +130,7 @@ def _load_dir(directory: pathlib.Path) -> dict[str, Union[str, bytes]]:
     Dictionary mapping relative file paths to their content: a `str` for
     UTF-8 text files, or raw `bytes` for binary files.
   """
-  files: dict[str, Union[str, bytes]] = {}
+  files: dict[str, str | bytes] = {}
   if directory.exists() and directory.is_dir():
     for file_path in directory.rglob("*"):
       if "__pycache__" in file_path.parts:
@@ -146,7 +147,7 @@ def _load_dir(directory: pathlib.Path) -> dict[str, Union[str, bytes]]:
 
 
 def _build_scripts(
-    raw_scripts: dict[str, Union[str, bytes]],
+    raw_scripts: dict[str, str | bytes],
 ) -> dict[str, models.Script]:
   """Wrap raw script sources in `Script` models.
 
@@ -223,7 +224,7 @@ def _parse_skill_md(
     raise FileNotFoundError(f"Skill directory '{skill_dir}' not found.")
 
   skill_md = None
-  for name in ("SKILL.md", "skill.md"):
+  for name in _SKILL_MANIFEST_NAMES:
     path = skill_dir / name
     if path.exists():
       skill_md = path
@@ -238,7 +239,33 @@ def _parse_skill_md(
   return parsed, body, skill_md
 
 
-def _load_skill_from_dir(skill_dir: Union[str, pathlib.Path]) -> models.Skill:
+def _load_skill_from_markdown(
+    markdown: str, *, resources: models.Resources | None = None
+) -> models.Skill:
+  """Load a skill from the text of a SKILL.md file.
+
+  The skill name is not compared with a directory name, since there is none.
+
+  Args:
+    markdown: The SKILL.md text: YAML frontmatter between `---` lines, then the
+      instructions.
+    resources: The skill's references, assets and scripts.
+
+  Returns:
+    Skill object built from the frontmatter, instructions and resources.
+
+  Raises:
+    ValueError: If the frontmatter is missing, malformed, or fails validation.
+  """
+  parsed, body = _parse_skill_md_content(markdown)
+  return models.Skill(
+      frontmatter=models.Frontmatter.model_validate(parsed),
+      instructions=body,
+      resources=resources if resources is not None else models.Resources(),
+  )
+
+
+def _load_skill_from_dir(skill_dir: str | pathlib.Path) -> models.Skill:
   """Load a complete skill from a directory.
 
   Args:
@@ -286,7 +313,7 @@ def _load_skill_from_dir(skill_dir: Union[str, pathlib.Path]) -> models.Skill:
 
 
 def _load_skills_from_dir(
-    skills_dir: Union[str, pathlib.Path],
+    skills_dir: str | pathlib.Path,
 ) -> list[models.Skill]:
   """Load all skills from subdirectories within a directory.
 
@@ -311,10 +338,7 @@ def _load_skills_from_dir(
   for subdir in sorted(skills_dir.iterdir()):
     if not subdir.is_dir():
       continue
-    if (
-        not (subdir / "SKILL.md").exists()
-        and not (subdir / "skill.md").exists()
-    ):
+    if not any((subdir / name).exists() for name in _SKILL_MANIFEST_NAMES):
       continue
     skills.append(_load_skill_from_dir(subdir))
 
@@ -323,7 +347,7 @@ def _load_skills_from_dir(
 
 def _read_zip_member(
     z: zipfile.ZipFile,
-    member: Union[str, zipfile.ZipInfo],
+    member: str | zipfile.ZipInfo,
     budget: int,
 ) -> tuple[bytes, int]:
   """Read one archive member in fixed steps, against a byte budget.
@@ -421,7 +445,7 @@ def _load_skill_from_zip_bytes(zip_bytes: bytes) -> models.Skill:
 
     # Find SKILL.md or skill.md
     skill_md_content = None
-    for name in ("SKILL.md", "skill.md"):
+    for name in _SKILL_MANIFEST_NAMES:
       try:
         skill_md_bytes, budget = _read_zip_member(z, name, budget)
       except KeyError:
@@ -445,9 +469,9 @@ def _load_skill_from_zip_bytes(zip_bytes: bytes) -> models.Skill:
     frontmatter = models.Frontmatter.model_validate(parsed)
 
     # Helper to load files under a directory prefix inside the zip
-    def _load_zip_dir(prefix: str) -> dict[str, Union[str, bytes]]:
+    def _load_zip_dir(prefix: str) -> dict[str, str | bytes]:
       nonlocal budget
-      result: dict[str, Union[str, bytes]] = {}
+      result: dict[str, str | bytes] = {}
       if not prefix.endswith("/"):
         prefix += "/"
       for info in z.infolist():
@@ -491,7 +515,7 @@ def _load_skill_from_zip_bytes(zip_bytes: bytes) -> models.Skill:
 
 
 def _validate_skill_dir(
-    skill_dir: Union[str, pathlib.Path],
+    skill_dir: str | pathlib.Path,
 ) -> list[str]:
   """Validate a skill directory without fully loading it.
 
@@ -513,7 +537,7 @@ def _validate_skill_dir(
     return [f"'{skill_dir}' is not a directory."]
 
   skill_md = None
-  for name in ("SKILL.md", "skill.md"):
+  for name in _SKILL_MANIFEST_NAMES:
     path = skill_dir / name
     if path.exists():
       skill_md = path
@@ -546,7 +570,7 @@ def _validate_skill_dir(
 
 
 def _read_skill_properties(
-    skill_dir: Union[str, pathlib.Path],
+    skill_dir: str | pathlib.Path,
 ) -> models.Frontmatter:
   """Read only the frontmatter properties from a skill directory.
 
@@ -569,7 +593,7 @@ def _read_skill_properties(
 
 
 def _list_skills_in_dir(
-    skills_base_path: Union[str, pathlib.Path],
+    skills_base_path: str | pathlib.Path,
     on_error: Callable[[str, Exception], None] | None = None,
 ) -> dict[str, models.Frontmatter]:
   """List skills in a local directory.
@@ -630,7 +654,7 @@ def _list_skills_in_gcs_dir(
     project_id: str | None = None,
     credentials: auth.Credentials | None = None,
     on_error: Callable[[str, Exception], None] | None = None,
-) -> Dict[str, models.Frontmatter]:
+) -> dict[str, models.Frontmatter]:
   """List skills in a GCS directory.
 
   Args:
@@ -675,9 +699,9 @@ def _list_skills_in_gcs_dir(
 
   skills: dict[str, models.Frontmatter] = {}
   for skill_prefix in sorted(iterator.prefixes):
-    manifest_blob = bucket.blob(f"{skill_prefix}SKILL.md")
+    manifest_blob = _find_gcs_skill_manifest(bucket, skill_prefix)
 
-    if manifest_blob.exists():
+    if manifest_blob is not None:
       content = manifest_blob.download_as_text()
       skill_id = skill_prefix.rstrip("/").split("/")[-1]
       try:
@@ -696,6 +720,26 @@ def _list_skills_in_gcs_dir(
             e,
         )
   return skills
+
+
+def _find_gcs_skill_manifest(
+    bucket: Any,  # A storage.Bucket; google-cloud-storage is imported lazily.
+    skill_prefix: str,
+) -> Any:
+  """Returns the blob holding a GCS skill's manifest, or None if it has none.
+
+  Accepts the same manifest names as the local and zip loaders, in the same
+  order, so a skill directory loads the same way wherever it is stored.
+
+  Args:
+    bucket: The GCS bucket that holds the skill.
+    skill_prefix: The skill directory's object prefix, ending in "/".
+  """
+  for name in _SKILL_MANIFEST_NAMES:
+    blob = bucket.blob(f"{skill_prefix}{name}")
+    if blob.exists():
+      return blob
+  return None
 
 
 def _load_skill_from_gcs_dir(
@@ -750,9 +794,9 @@ def _load_skill_from_gcs_dir(
     base_prefix += "/"
 
   skill_dir_prefix = f"{base_prefix}{skill_id}/"
-  manifest_blob = bucket.blob(f"{skill_dir_prefix}SKILL.md")
+  manifest_blob = _find_gcs_skill_manifest(bucket, skill_dir_prefix)
 
-  if not manifest_blob.exists():
+  if manifest_blob is None:
     raise FileNotFoundError(
         f"SKILL.md not found at gs://{bucket_name}/{skill_dir_prefix}SKILL.md"
     )
@@ -769,7 +813,7 @@ def _load_skill_from_gcs_dir(
         f" name '{skill_name_expected}'."
     )
 
-  def _load_files_in_dir(subdir: str) -> dict[str, Union[str, bytes]]:
+  def _load_files_in_dir(subdir: str) -> dict[str, str | bytes]:
     prefix = f"{skill_dir_prefix}{subdir}/"
     blobs = bucket.list_blobs(prefix=prefix)
     result: dict[str, str | bytes] = {}
