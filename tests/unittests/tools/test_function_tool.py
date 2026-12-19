@@ -14,6 +14,7 @@
 
 import asyncio
 import dataclasses
+import datetime
 from enum import Enum
 import functools
 import inspect
@@ -1083,6 +1084,74 @@ async def test_run_async_passes_through_unknown_enum_value(
     )
   assert result == {"unit": "kelvin"}
   assert "is not a value of enum" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_run_async_parses_iso_8601_date_and_time_args(mock_tool_context):
+  """The declaration asks for ISO 8601 strings, so the model sends strings.
+
+  The function must receive the datetime, date, time or timedelta it declared.
+  """
+
+  def tool_with_dates(
+      start: datetime.datetime,
+      day: datetime.date,
+      at: datetime.time,
+      length: datetime.timedelta,
+      end: Optional[datetime.datetime] = None,
+  ):
+    return {"start": start, "day": day, "at": at, "length": length, "end": end}
+
+  tool = FunctionTool(tool_with_dates)
+  declaration = tool._get_declaration()
+  properties = declaration.parameters_json_schema["properties"]
+  assert properties["start"]["format"] == "date-time"
+  assert properties["day"]["format"] == "date"
+
+  result = await tool.run_async(
+      args={
+          "start": "2026-03-01T09:30:00Z",
+          "day": "2026-03-01",
+          "at": "09:30:00",
+          "length": "PT1H30M",
+          "end": "2026-03-01T11:00:00+01:00",
+      },
+      tool_context=mock_tool_context,
+  )
+  assert result == {
+      "start": datetime.datetime(
+          2026, 3, 1, 9, 30, tzinfo=datetime.timezone.utc
+      ),
+      "day": datetime.date(2026, 3, 1),
+      "at": datetime.time(9, 30),
+      "length": datetime.timedelta(hours=1, minutes=30),
+      "end": datetime.datetime(
+          2026,
+          3,
+          1,
+          11,
+          tzinfo=datetime.timezone(datetime.timedelta(hours=1)),
+      ),
+  }
+
+
+@pytest.mark.asyncio
+async def test_run_async_passes_through_invalid_date_arg(
+    mock_tool_context, caplog
+):
+  """A string that is not a date is passed through unchanged, with a warning."""
+
+  def tool_with_date(day: datetime.date, end: Optional[datetime.date] = None):
+    return {"day": day, "end": end}
+
+  tool = FunctionTool(tool_with_date)
+  with caplog.at_level(logging.WARNING, logger="google_adk"):
+    result = await tool.run_async(
+        args={"day": "next tuesday", "end": None},
+        tool_context=mock_tool_context,
+    )
+  assert result == {"day": "next tuesday", "end": None}
+  assert "Failed to convert argument 'day' to date" in caplog.text
 
 
 @pytest.mark.asyncio
