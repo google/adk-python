@@ -1852,12 +1852,22 @@ def build_interactions_event_log(event: InteractionSSEEvent) -> str:
         details.append(f'{delta_type}: ...')
 
   elif event_type in ('interaction.completed', 'interaction.requires_action'):
-    status = getattr(event, 'status', 'unknown')
+    # The SDK carries the status on the nested interaction.
+    interaction = getattr(event, 'interaction', None)
+    status = (
+        getattr(interaction, 'status', None)
+        or getattr(event, 'status', None)
+        or 'unknown'
+    )
     details.append(f'status: {status}')
 
-  elif event_type == 'interaction.error':
-    code = getattr(event, 'code', 'unknown')
-    message = getattr(event, 'message', 'unknown')
+  elif event_type in ('error', 'interaction.error'):
+    # The SDK's ErrorEvent nests code and message under ``error``.
+    error = getattr(event, 'error', None)
+    code = getattr(error, 'code', None) or getattr(event, 'code', 'unknown')
+    message = getattr(error, 'message', None) or getattr(
+        event, 'message', 'unknown'
+    )
     details.append(f'error: {code} - {message}')
 
   details_str = ', '.join(details) if details else ''
