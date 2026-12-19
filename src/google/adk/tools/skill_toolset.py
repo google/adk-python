@@ -26,7 +26,6 @@ from enum import Enum
 import hashlib
 import json
 import logging
-import mimetypes
 import os
 from pathlib import Path
 from pathlib import PurePosixPath
@@ -54,6 +53,7 @@ from ..skills._utils import _validate_relative_resource_path
 from ..telemetry import _hallucination
 from ..telemetry import _instrumentation
 from ..utils import instructions_utils
+from ..utils._mime_types import guess_mime_type
 from .base_tool import BaseTool
 from .base_toolset import BaseToolset
 from .base_toolset import ToolPredicate
@@ -1269,9 +1269,7 @@ class LoadSkillResourceTool(BaseTool):
         continue
 
       # Determine mime type based on extension
-      mime_type, _ = mimetypes.guess_type(file_path)
-      if not mime_type:
-        mime_type = "application/octet-stream"
+      mime_type = guess_mime_type(file_path) or "application/octet-stream"
 
       # Append binary content to llm_request
       llm_request.contents.append(
