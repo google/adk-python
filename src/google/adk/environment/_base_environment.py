@@ -24,6 +24,7 @@ import functools
 import inspect
 import os
 from pathlib import Path
+from pathlib import PurePath
 from pathlib import PurePosixPath
 import posixpath
 from typing import Any
@@ -367,7 +368,10 @@ def resolve_sandbox_path(
     ValueError: If a relative path escapes ``workspace_root``, or an absolute
       path under ``workspace_root`` normalizes outside it.
   """
-  candidate = PurePosixPath(os.fspath(path))
+  # A Windows path object keeps backslash separators, which a POSIX path
+  # reads as part of one name, so path objects are read with as_posix().
+  raw = path.as_posix() if isinstance(path, PurePath) else os.fspath(path)
+  candidate = PurePosixPath(raw)
   root = PurePosixPath(workspace_root)
   root_str = str(root)
   if candidate.is_absolute():
