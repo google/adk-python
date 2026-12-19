@@ -47,7 +47,7 @@ def make_upper_case(node_input: str):
 explain_topic = Agent(
     name="explain_topic",
     instruction=(
-        "Explain how the following topic relates the the original topic: "
+        "Explain how the following topic relates to the original topic: "
         '"{topic}".'
     ),
     parallel_worker=True,
