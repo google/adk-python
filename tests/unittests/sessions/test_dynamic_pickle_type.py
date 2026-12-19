@@ -730,3 +730,47 @@ def test_defaultdict_factory_must_itself_be_allowlisted():
   """A `defaultdict` carries a callable, which the allowlist must cover too."""
   with pytest.raises(pickle.UnpicklingError):
     _restricted_pickle.loads(pickle.dumps(collections.defaultdict(os.system)))
+
+
+@pytest.mark.parametrize(
+    "global_opcodes",
+    [
+        pytest.param(b"\x8c\x07pathlib\x8c\rPurePosixPath\x93", id="class"),
+        pytest.param(
+            b"\x8c\x16fastapi.openapi.models\x8c\x0eSecurityScheme\x93",
+            id="union_alias",
+        ),
+    ],
+)
+def test_build_opcode_cannot_mutate_allowlisted_class_attributes(
+    global_opcodes,
+):
+  """A crafted BUILD opcode targeting an allowlisted global must be refused."""
+  # Protocol 4 payload: push the global onto the stack, then push
+  # (None, {"is_absolute": int}) and apply BUILD ('b') directly to it.
+  payload = (
+      b"\x80\x04"
+      + global_opcodes
+      + b"N}\x8c\x0bis_absolute\x8c\x08builtins\x8c\x03int\x93s\x86b."
+  )
+  original_is_absolute = pathlib.PurePosixPath.is_absolute
+
+  with pytest.raises(pickle.UnpicklingError, match="Refusing to apply BUILD"):
+    _restricted_pickle.loads(payload)
+
+  assert pathlib.PurePosixPath.is_absolute is original_is_absolute
+  assert not pathlib.PurePosixPath("relative/path.txt").is_absolute()
+
+
+def test_build_opcode_cannot_mutate_allowlisted_enum_member():
+  """BUILD on an enum member would mutate the process-wide singleton."""
+  member = AuthCredentialTypes.API_KEY
+  # Drops the trailing STOP and appends {"_value_": "EVIL"}, BUILD, STOP.
+  payload = (
+      pickle.dumps(member, protocol=4)[:-1] + b"}\x8c\x07_value_\x8c\x04EVILsb."
+  )
+
+  with pytest.raises(pickle.UnpicklingError, match="Refusing to apply BUILD"):
+    _restricted_pickle.loads(payload)
+
+  assert member.value == "apiKey"

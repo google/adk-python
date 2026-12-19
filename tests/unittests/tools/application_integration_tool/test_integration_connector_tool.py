@@ -19,6 +19,7 @@ from google.adk.auth.auth_credential import AuthCredential
 from google.adk.auth.auth_credential import AuthCredentialTypes
 from google.adk.auth.auth_credential import HttpAuth
 from google.adk.auth.auth_credential import HttpCredentials
+from google.adk.auth.exchanger.base_credential_exchanger import CredentialExchangeError
 from google.adk.features import FeatureName
 from google.adk.features._feature_registry import temporary_feature_override
 from google.adk.tools.application_integration_tool.integration_connector_tool import IntegrationConnectorTool
@@ -322,6 +323,31 @@ async def test_run_with_auth_async_keeps_token_out_of_caller_args_and_logs(
       for record in caplog.records
   )
   assert "secret-token" not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_run_async_returns_error_on_credential_exchange_error(
+    integration_tool_with_auth, mock_rest_api_tool
+):
+  """Tests run_async returns an error dict when credential exchange fails."""
+  with mock.patch.object(
+      ToolAuthHandler, "from_tool_context", autospec=True
+  ) as mock_from_tool_context:
+    mock_handler = mock.create_autospec(ToolAuthHandler, instance=True)
+    mock_handler.prepare_auth_credentials = mock.AsyncMock(
+        side_effect=CredentialExchangeError(
+            "Failed to exchange OAuth2 client credentials for an access token."
+        )
+    )
+    mock_from_tool_context.return_value = mock_handler
+
+    result = await integration_tool_with_auth.run_async(
+        args={"user_id": "user123"}, tool_context=None
+    )
+
+  assert "error" in result
+  assert "Failed to exchange OAuth2 client credentials" in result["error"]
+  mock_rest_api_tool.call.assert_not_called()
 
 
 @pytest.mark.asyncio

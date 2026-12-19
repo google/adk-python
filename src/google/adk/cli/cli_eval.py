@@ -704,6 +704,8 @@ def _invocation_fields(
     fields.append(
         (metric_result.metric_name, _format_metric_cell(metric_result))
     )
+    if metric_result.details and metric_result.details.rationale:
+      fields.append(("rationale", metric_result.details.rationale))
     if metric_result.details and metric_result.details.rubric_scores:
       rubrics = (
           metric_result.criterion.rubrics

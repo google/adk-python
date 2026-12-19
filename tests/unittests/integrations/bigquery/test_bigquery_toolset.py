@@ -149,7 +149,9 @@ async def test_bigquery_toolset_unknown_tool(selected_tools, returned_tools):
 @pytest.mark.asyncio
 async def test_bigquery_toolset_tools_run_off_event_loop() -> None:
   """Test that BigQueryToolset tools run off the event loop."""
-  credentials = mock.create_autospec(Credentials, instance=True)
+  credentials = mock.create_autospec(
+      Credentials, instance=True, universe_domain="googleapis.com"
+  )
   toolset = BigQueryToolset()
   tools = await toolset.get_tools()
   assert len(tools) == 11

@@ -35,14 +35,14 @@ from ....tools.tool_context import ToolContext
 from ....utils.context_utils import Aclosing
 from ..core._utils import as_llm_agent as _as_llm_agent
 from ..core._utils import require_agent_name as _require_agent_name
-from ._batch_executor import _execute_prepared_function_calls
-from ._batch_executor import _prepare_function_calls
-from ._caller import _build_function_response_content
-from ._caller import _call_tool_async
-from ._caller import _execute_single_prepared_call
-from ._caller import _prepare_single
-from ._caller import _PreparedFunctionCall
-from ._thread_pool import _call_tool_in_thread_pool
+from ._batch_executor import execute_prepared_function_calls
+from ._batch_executor import prepare_function_calls
+from ._caller import build_function_response_content
+from ._caller import call_tool_async
+from ._caller import execute_single_prepared_call
+from ._caller import prepare_single
+from ._caller import PreparedFunctionCall
+from ._thread_pool import call_tool_in_thread_pool
 
 if TYPE_CHECKING:
   from ....agents.invocation_context import InvocationContext
@@ -172,7 +172,7 @@ async def _run_streaming_tool(
   if live_request_queue is None:
     raise RuntimeError('Streaming tools require a live request queue.')
 
-  res = await _call_tool_async(
+  res = await call_tool_async(
       tool=tool,
       args=function_args,
       tool_context=tool_context,
@@ -189,7 +189,7 @@ async def _run_streaming_tool(
           )
           continue
 
-        updated_content = _build_function_response_content(
+        updated_content = build_function_response_content(
             tool, result, tool_context.function_call_id
         )
         live_request_queue.send_content(updated_content, partial=True)
@@ -201,7 +201,7 @@ async def _run_streaming_tool(
     # (as long-running tools do) instead of relaying the error. Relaying
     # it closes the call id with the model, so a later approval would
     # have to send a second response reusing that same id.
-    updated_content = _build_function_response_content(
+    updated_content = build_function_response_content(
         tool, res, tool_context.function_call_id
     )
     live_request_queue.send_content(updated_content, partial=False)
@@ -302,7 +302,7 @@ async def _process_function_live_helper(
         # The exception text is deliberately not forwarded to the model: it can
         # carry internal detail that is irrelevant to it. It is logged instead.
         logger.exception('Error executing streaming tool %s.', tool.name)
-        error_content = _build_function_response_content(
+        error_content = build_function_response_content(
             tool,
             {
                 'error': (
@@ -349,14 +349,14 @@ async def _process_function_live_helper(
       raise RuntimeError('Live function execution requires a run config.')
     thread_pool_config = run_config.tool_thread_pool_config
     if thread_pool_config is not None:
-      function_response = await _call_tool_in_thread_pool(
+      function_response = await call_tool_in_thread_pool(
           tool,
           args=function_args,
           tool_context=tool_context,
           max_workers=thread_pool_config.max_workers,
       )
     else:
-      function_response = await _call_tool_async(
+      function_response = await call_tool_async(
           tool, args=function_args, tool_context=tool_context
       )
   return function_response
@@ -364,16 +364,16 @@ async def _process_function_live_helper(
 
 async def _execute_single_prepared_call_live(
     invocation_context: InvocationContext,
-    prepared_call: _PreparedFunctionCall,
+    prepared_call: PreparedFunctionCall,
     agent: LlmAgent,
 ) -> Event | None:
   """Runs one prepared function call in live mode.
 
-  This is the live counterpart of `_execute_single_prepared_call_async`: steps
+  This is the live counterpart of `execute_single_prepared_call_async`: steps
   1 to 6 of the tool pipeline, with the tool call itself going through
   `_process_function_live_helper`.
   """
-  return await _execute_single_prepared_call(
+  return await execute_single_prepared_call(
       invocation_context,
       prepared_call,
       agent,
@@ -387,14 +387,14 @@ async def _execute_single_prepared_call_live(
   )
 
 
-def _is_streaming_tool(tool: BaseTool | None) -> bool:
+def is_streaming_tool(tool: BaseTool | None) -> bool:
   """Checks if a tool is a streaming tool."""
   if tool is None:
     return False
   return hasattr(tool, 'func') and inspect.isasyncgenfunction(tool.func)
 
 
-def _is_non_blocking_tool(tool: BaseTool | None) -> bool:
+def is_non_blocking_tool(tool: BaseTool | None) -> bool:
   """Checks if a tool is non-blocking in live mode."""
   if tool is None:
     return False
@@ -435,7 +435,7 @@ async def _launch_non_blocking_call_live(
 
   async def _background_task() -> None:
     try:
-      prepared_call = await _prepare_single(
+      prepared_call = await prepare_single(
           invocation_context, function_call, tools_dict, agent
       )
       function_response_event = await _execute_single_prepared_call_live(
@@ -488,7 +488,7 @@ def _build_error_response_event(
       invocation_id=invocation_context.invocation_id,
       author=_require_agent_name(invocation_context),
       branch=invocation_context.branch,
-      content=_build_function_response_content(
+      content=build_function_response_content(
           tool,
           {'error': f'Invoking `{tool.name}()` failed with an internal error.'},
           function_call_id,
@@ -519,11 +519,11 @@ def _launch_function_call_live(
       return _pending_response()
 
     try:
-      prepared_call = await _prepare_single(
+      prepared_call = await prepare_single(
           invocation_context, function_call, tools_dict, agent
       )
-      if _is_streaming_tool(prepared_call.tool):
-        function_response_event = await _execute_single_prepared_call(
+      if is_streaming_tool(prepared_call.tool):
+        function_response_event = await execute_single_prepared_call(
             invocation_context, prepared_call, agent, tool_runner=defer_stream
         )
       else:
@@ -568,7 +568,7 @@ def _launch_function_call_live(
 
   task = asyncio.create_task(_background_task())
   tool = tools_dict.get(tool_name)
-  is_streaming = _is_streaming_tool(tool)
+  is_streaming = is_streaming_tool(tool)
   entry = ActiveBackgroundTool(
       tool_name=tool_name,
       function_call_id=function_call_id,
@@ -610,14 +610,14 @@ def launch_function_calls_live(
 async def _execute_prepared_function_calls_live(
     invocation_context: InvocationContext,
     function_call_event: Event,
-    prepared_calls: list[_PreparedFunctionCall],
+    prepared_calls: list[PreparedFunctionCall],
     agent: LlmAgent,
 ) -> Event | None:
   """Runs the prepared live calls in parallel and merges their events."""
   if not prepared_calls:
     return None
 
-  return await _execute_prepared_function_calls(
+  return await execute_prepared_function_calls(
       invocation_context,
       prepared_calls,
       call_executor=lambda prepared_call: _execute_single_prepared_call_live(
@@ -644,7 +644,7 @@ async def handle_function_calls_live(
   blocking_calls: list[types.FunctionCall] = []
   for function_call in function_call_event.get_function_calls():
     tool = tools_dict.get(function_call.name) if function_call.name else None
-    if not _is_streaming_tool(tool) and _is_non_blocking_tool(tool):
+    if not is_streaming_tool(tool) and is_non_blocking_tool(tool):
       assert tool is not None
       await _launch_non_blocking_call_live(
           invocation_context=invocation_context,
@@ -660,7 +660,7 @@ async def handle_function_calls_live(
   if not blocking_calls:
     return None
 
-  prepared_calls = await _prepare_function_calls(
+  prepared_calls = await prepare_function_calls(
       invocation_context,
       blocking_calls,
       tools_dict,
@@ -672,3 +672,7 @@ async def handle_function_calls_live(
       prepared_calls,
       agent,
   )
+
+
+# Temporary backward-compatibility re-export; remove once callers migrate.
+_build_function_response_content = build_function_response_content

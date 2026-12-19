@@ -29,6 +29,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -262,6 +263,334 @@ async def test_close_before_initialize_does_nothing():
   await AgentEngineEnvironment(vertexai_client=client).close()
 
   assert not client.sandboxes.pause_calls
+
+
+async def test_pause_keeps_environment_initialized_and_next_command_resumes():
+  """Pausing leaves the environment usable; the next command resumes it."""
+  client = _make_client()
+  environment = await _make_environment(client)
+  sandbox = environment.sandbox_name
+
+  paused = await environment.pause()
+  state_after_pause = client.sandboxes.states[sandbox]
+  result = await environment.execute("echo back")
+
+  assert paused
+  assert state_after_pause == "STATE_PAUSED"
+  assert environment.is_initialized
+  assert result.stdout == "back\n"
+  assert client.sandboxes.resume_calls == [sandbox]
+  assert len(client.sandboxes.create_calls) == 1
+
+
+async def test_pause_waits_for_running_command():
+  """A pause requested while a command runs happens after the command ends."""
+  client = _make_client()
+  environment = await _make_environment(client)
+  timeline = []
+  execute_bash = client.sandboxes.execute_bash
+  pause = client.sandboxes.pause
+
+  def recording_execute_bash(**kwargs):
+    timeline.append("command started")
+    result = execute_bash(**kwargs)
+    timeline.append("command finished")
+    return result
+
+  def recording_pause(**kwargs):
+    timeline.append("paused")
+    return pause(**kwargs)
+
+  client.sandboxes.execute_bash = recording_execute_bash
+  client.sandboxes.pause = recording_pause
+
+  command = asyncio.create_task(environment.execute("sleep 0.3; echo done"))
+  while not timeline:
+    await asyncio.sleep(0.01)
+  await environment.pause()
+  result = await command
+
+  assert timeline == ["command started", "command finished", "paused"]
+  assert result.stdout == "done\n"
+
+
+async def test_command_sent_during_pause_runs_once_after_it():
+  """A command sent while a pause is under way runs once, after the pause."""
+  client = _make_client()
+  environment = await _make_environment(client)
+  sandbox = environment.sandbox_name
+  timeline = []
+  execute_bash = client.sandboxes.execute_bash
+  pause = client.sandboxes.pause
+
+  def recording_execute_bash(**kwargs):
+    # Records only commands the sandbox ran, not ones it rejected while
+    # paused.
+    result = execute_bash(**kwargs)
+    timeline.append("command ran")
+    return result
+
+  def slow_pause(**kwargs):
+    timeline.append("pause started")
+    time.sleep(0.3)
+    result = pause(**kwargs)
+    timeline.append("pause finished")
+    return result
+
+  client.sandboxes.execute_bash = recording_execute_bash
+  client.sandboxes.pause = slow_pause
+
+  pausing = asyncio.create_task(environment.pause())
+  while not timeline:
+    await asyncio.sleep(0.01)
+  result = await environment.execute("echo after")
+  await pausing
+
+  assert timeline == ["pause started", "pause finished", "command ran"]
+  assert result.stdout == "after\n"
+  assert client.sandboxes.resume_calls == [sandbox]
+
+
+async def _wait_for_state(client, sandbox, state, timeout=2.0):
+  """Waits for a background pause to bring the sandbox to a state."""
+  deadline = time.monotonic() + timeout
+  while client.sandboxes.states[sandbox] != state:
+    assert time.monotonic() < deadline, "timed out"
+    await asyncio.sleep(0.01)
+
+
+async def test_idle_pause_pauses_after_idle_period():
+  """An environment with ``idle_pause_seconds`` pauses once idle."""
+  client = _make_client()
+  environment = await _make_environment(client, idle_pause_seconds=0.2)
+  sandbox = environment.sandbox_name
+
+  await environment.execute("true")
+  state_right_after = client.sandboxes.states[sandbox]
+  await _wait_for_state(client, sandbox, "STATE_PAUSED")
+
+  assert state_right_after == "STATE_RUNNING"
+  assert client.sandboxes.pause_calls == [sandbox]
+  assert environment.is_initialized
+
+
+async def test_command_cancels_scheduled_pause():
+  """A command sent before the idle period ends resets the timer."""
+  client = _make_client()
+  environment = await _make_environment(client, idle_pause_seconds=0.25)
+
+  await environment.execute("true")
+  await asyncio.sleep(0.1)
+  await environment.execute("true")
+  await asyncio.sleep(0.1)
+
+  assert not client.sandboxes.pause_calls
+  await _wait_for_state(client, environment.sandbox_name, "STATE_PAUSED")
+
+
+async def test_idle_period_counts_from_end_of_running_command():
+  """A command that takes longer than ``idle_pause_seconds`` is not cut off."""
+  client = _make_client()
+  environment = await _make_environment(client, idle_pause_seconds=0.15)
+  sandbox = environment.sandbox_name
+
+  await environment.execute("sleep 0.3")
+  state_right_after_command = client.sandboxes.states[sandbox]
+  await _wait_for_state(client, sandbox, "STATE_PAUSED")
+
+  assert state_right_after_command == "STATE_RUNNING"
+  assert client.sandboxes.pause_calls == [sandbox]
+
+
+async def test_concurrent_commands_arm_idle_pause_once():
+  """Overlapping commands arm only one idle pause after the last finishes."""
+  client = _make_client()
+  environment = await _make_environment(client, idle_pause_seconds=0.1)
+
+  await asyncio.gather(*(environment.execute("true") for _ in range(5)))
+  await _wait_for_state(client, environment.sandbox_name, "STATE_PAUSED")
+  await asyncio.sleep(0.2)
+
+  assert len(client.sandboxes.pause_calls) == 1
+
+
+async def test_close_cancels_scheduled_pause():
+  """Closing pauses at once and drops the pending idle pause."""
+  client = _make_client()
+  environment = await _make_environment(client, idle_pause_seconds=0.1)
+
+  await environment.execute("true")
+  await environment.close()
+  await asyncio.sleep(0.2)
+
+  assert len(client.sandboxes.pause_calls) == 1
+
+
+async def test_pause_cancels_scheduled_pause():
+  """Pausing directly drops a pending idle pause, so it does not fire later."""
+  client = _make_client()
+  environment = await _make_environment(client, idle_pause_seconds=0.2)
+  sandbox = environment.sandbox_name
+
+  await environment.execute("true")
+  await environment.pause()
+  await asyncio.sleep(0.35)
+
+  assert client.sandboxes.pause_calls == [sandbox]
+  assert client.sandboxes.states[sandbox] == "STATE_PAUSED"
+
+
+async def test_command_waits_through_back_to_back_pauses():
+  """A waiting command stays blocked across two concurrent/back-to-back pauses."""
+  client = _make_client()
+  environment = await _make_environment(client)
+  sandbox = environment.sandbox_name
+  timeline = []
+  pause_count = 0
+  first_pause_started = threading.Event()
+  release_first_pause = threading.Event()
+  execute_bash = client.sandboxes.execute_bash
+  pause = client.sandboxes.pause
+
+  def recording_execute_bash(**kwargs):
+    result = execute_bash(**kwargs)
+    timeline.append("command ran")
+    return result
+
+  def sequenced_pause(**kwargs):
+    nonlocal pause_count
+    pause_count += 1
+    current = pause_count
+    timeline.append(f"pause {current} started")
+    if current == 1:
+      first_pause_started.set()
+      release_first_pause.wait(timeout=2.0)
+      timeline.append("pause 1 finished")
+      # Keep state running so the second pause() also invokes pause_sandbox().
+      return SimpleNamespace(error=None)
+    time.sleep(0.15)
+    result = pause(**kwargs)
+    timeline.append("pause 2 finished")
+    return result
+
+  client.sandboxes.execute_bash = recording_execute_bash
+  client.sandboxes.pause = sequenced_pause
+  pausing_one = asyncio.create_task(environment.pause())
+  while not first_pause_started.is_set():
+    await asyncio.sleep(0.01)
+  pausing_two = asyncio.create_task(environment.pause())
+  command = asyncio.create_task(environment.execute("echo after"))
+  await asyncio.sleep(0.05)
+  release_first_pause.set()
+  await asyncio.gather(pausing_one, pausing_two)
+  result = await command
+  assert timeline == [
+      "pause 1 started",
+      "pause 1 finished",
+      "pause 2 started",
+      "pause 2 finished",
+      "command ran",
+  ]
+  assert result.stdout == "after\n"
+  assert client.sandboxes.resume_calls == [sandbox]
+
+
+async def test_close_cancels_expired_idle_pause_waiting_on_lock(caplog):
+  """An idle pause expiring while close() is in flight does not fire or log."""
+  client = _make_client()
+  environment = await _make_environment(client, idle_pause_seconds=0.05)
+  sandbox = environment.sandbox_name
+  cmd_started = threading.Event()
+  release_cmd = threading.Event()
+  pause_started = threading.Event()
+  release_pause = threading.Event()
+  execute_bash = client.sandboxes.execute_bash
+  pause = client.sandboxes.pause
+
+  def blocking_execute_bash(**kwargs):
+    cmd_started.set()
+    release_cmd.wait(timeout=2.0)
+    return execute_bash(**kwargs)
+
+  def blocking_pause(**kwargs):
+    pause_started.set()
+    release_pause.wait(timeout=2.0)
+    return pause(**kwargs)
+
+  client.sandboxes.execute_bash = blocking_execute_bash
+  client.sandboxes.pause = blocking_pause
+  running = asyncio.create_task(environment.execute("true"))
+  while not cmd_started.is_set():
+    await asyncio.sleep(0.01)
+  closing = asyncio.create_task(environment.close())
+  while not pause_started.is_set():
+    await asyncio.sleep(0.01)
+  release_cmd.set()
+  await running
+  await asyncio.sleep(0.12)
+  with caplog.at_level("WARNING"):
+    release_pause.set()
+    await closing
+  client.sandboxes.execute_bash = execute_bash
+  client.sandboxes.pause = pause
+  await environment.initialize()
+  await asyncio.sleep(0.15)
+  assert client.sandboxes.pause_calls == [sandbox]
+  assert client.sandboxes.states[sandbox] == "STATE_RUNNING"
+  assert "Scheduled pause of the sandbox failed" not in caplog.text
+
+
+@requires_gnu_coreutils
+async def test_pause_waits_for_whole_chunked_write(tmp_path):
+  """A pause requested during a write of several commands waits for all."""
+  client = _make_client()
+  environment = await _make_environment(client)
+  timeline = []
+  execute_bash = client.sandboxes.execute_bash
+  pause = client.sandboxes.pause
+
+  def recording_execute_bash(**kwargs):
+    timeline.append("command")
+    return execute_bash(**kwargs)
+
+  def recording_pause(**kwargs):
+    timeline.append("paused")
+    return pause(**kwargs)
+
+  client.sandboxes.execute_bash = recording_execute_bash
+  client.sandboxes.pause = recording_pause
+  path = str(tmp_path / "chunked.bin")
+
+  writing = asyncio.create_task(
+      environment.write_file(path, os.urandom(300 * 1024))
+  )
+  while not timeline:
+    await asyncio.sleep(0.001)
+  await environment.pause()
+  await writing
+
+  assert timeline.count("command") > 2
+  assert timeline[-1] == "paused"
+
+
+@pytest.mark.parametrize(
+    "idle_seconds",
+    [float("nan"), float("inf"), float("-inf"), -1, -0.01, True, False],
+)
+def test_idle_pause_seconds_rejects_invalid_values(idle_seconds):
+  """Constructing an environment with negative, non-finite, or bool idle time raises."""
+  with pytest.raises(ValueError, match="idle_pause_seconds"):
+    AgentEngineEnvironment(
+        vertexai_client=_make_client(), idle_pause_seconds=idle_seconds
+    )
+
+
+async def test_pause_before_initialize_raises():
+  """Pausing an environment that was never initialized raises."""
+  environment = AgentEngineEnvironment(vertexai_client=_make_client())
+
+  with pytest.raises(RuntimeError, match="not started"):
+    await environment.pause()
 
 
 async def test_execute_reports_output_and_exit_code():

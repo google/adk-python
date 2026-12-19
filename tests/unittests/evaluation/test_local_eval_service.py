@@ -2956,3 +2956,85 @@ def test_accepts_multi_run_case_summaries_if_signature_is_unreadable(mocker):
   assert local_eval_service._accepts_multi_run_case_summaries(
       _ThreeArgumentResultsManager()
   )
+
+
+async def test_evaluate_forwards_rationale_and_metadata(
+    dummy_agent, mock_eval_sets_manager
+):
+  """LocalEvalService copies per-invocation rationale and metadata."""
+  metadata = {
+      "sentences": [{
+          "sentence": "Lyon is the capital.",
+          "label": "contradictory",
+          "rationale": "Paris is the capital.",
+          "score": 0.0,
+      }]
+  }
+
+  class _DetailedEvaluator(FakeEvaluator):
+
+    @override
+    def evaluate_invocations(
+        self,
+        actual_invocations: list[Invocation],
+        expected_invocations: list[Invocation] | None = None,
+        conversation_scenario: ConversationScenario | None = None,
+    ) -> EvaluationResult:
+      return EvaluationResult(
+          overall_score=0.0,
+          overall_eval_status=EvalStatus.FAILED,
+          per_invocation_results=[
+              PerInvocationResult(
+                  actual_invocation=actual_invocations[0],
+                  expected_invocation=(
+                      expected_invocations[0] if expected_invocations else None
+                  ),
+                  score=0.0,
+                  eval_status=EvalStatus.FAILED,
+                  rationale="Wrong city.",
+                  metadata=metadata,
+              )
+          ],
+      )
+
+  registry = metric_evaluator_registry.MetricEvaluatorRegistry()
+  registry.register_evaluator(
+      metric_info=FakeEvaluator.get_metric_info(),
+      evaluator=_DetailedEvaluator,
+  )
+  service = LocalEvalService(
+      root_agent=dummy_agent,
+      eval_sets_manager=mock_eval_sets_manager,
+      metric_evaluator_registry=registry,
+  )
+  invocation = Invocation(
+      user_content=genai_types.Content(parts=[genai_types.Part(text="hello")]),
+  )
+  mock_eval_sets_manager.get_eval_case.return_value = EvalCase(
+      eval_id="case_0", conversation=[invocation.model_copy(deep=True)]
+  )
+  evaluate_request = EvaluateRequest(
+      inference_results=[
+          InferenceResult(
+              app_name="test_app",
+              eval_set_id="test_eval_set",
+              eval_case_id="case_0",
+              inferences=[invocation.model_copy(deep=True)],
+              session_id="session_0",
+          )
+      ],
+      evaluate_config=EvaluateConfig(
+          eval_metrics=[EvalMetric(metric_name="fake_metric", threshold=0.5)]
+      ),
+  )
+
+  results = [result async for result in service.evaluate(evaluate_request)]
+
+  details = (
+      results[0]
+      .eval_metric_result_per_invocation[0]
+      .eval_metric_results[0]
+      .details
+  )
+  assert details.rationale == "Wrong city."
+  assert details.metadata == metadata

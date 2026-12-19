@@ -137,6 +137,13 @@ _NEW_LINE = '\n'
 # waiting on tool results that only the caller can supply.
 _PENDING_INTERACTION_STATUSES = frozenset({'queued', 'in_progress'})
 
+# Final statuses whose output, if any, must not be used as a model turn.
+# 'incomplete' is not one: it is how the API reports hitting max_output_tokens,
+# and its truncated output is kept.
+_UNSUCCESSFUL_INTERACTION_STATUSES = frozenset(
+    {'failed', 'cancelled', 'budget_exceeded'}
+)
+
 # Poll schedule for a pending interaction. Starts short so a brief queue wait
 # is not padded much, then backs off so a long one costs few requests.
 _POLL_INITIAL_DELAY_SECONDS = 5.0
@@ -901,6 +908,39 @@ def _build_usage_metadata(
   )
 
 
+_MAX_TOKENS_NO_OUTPUT_MESSAGE = (
+    'Interaction reached max_output_tokens before producing any output'
+)
+
+
+def _finished_turn_reason(status: str) -> types.FinishReason | None:
+  """Return the finish reason for a status whose output is a model turn."""
+  if status in ('completed', 'requires_action'):
+    return types.FinishReason.STOP
+  if status == 'incomplete':
+    return types.FinishReason.MAX_TOKENS
+  return None
+
+
+def _max_tokens_error(
+    finish_reason: types.FinishReason | None, parts: list[types.Part]
+) -> tuple[str | None, str | None]:
+  """Return the error code and message for a turn truncated before output."""
+  if finish_reason == types.FinishReason.MAX_TOKENS and not any(
+      not p.thought for p in parts
+  ):
+    # Thinking used up the budget: report the truncation, not a silent turn.
+    return finish_reason, _MAX_TOKENS_NO_OUTPUT_MESSAGE
+  return None, None
+
+
+def _unsuccessful_status_error(status: str) -> tuple[str, str]:
+  """Return the default error code and message for an unsuccessful status."""
+  if status == 'failed':
+    return 'UNKNOWN_ERROR', 'Unknown error'
+  return status.upper(), f'Interaction ended with status {status}'
+
+
 def convert_interaction_to_llm_response(
     interaction: Interaction | InteractionSseEventInteraction,
 ) -> LlmResponse:
@@ -914,15 +954,19 @@ def convert_interaction_to_llm_response(
   """
   from .llm_response import LlmResponse
 
-  if interaction.status == 'failed':
+  if interaction.status in _UNSUCCESSFUL_INTERACTION_STATUSES:
     # InteractionSseEventInteraction has no errors field.
     errors = (
         interaction.errors if isinstance(interaction, Interaction) else None
     ) or []
+    default_code, default_message = _unsuccessful_status_error(
+        interaction.status
+    )
     return LlmResponse(
-        error_code=next((e.code for e in errors if e.code), 'UNKNOWN_ERROR'),
+        error_code=next((e.code for e in errors if e.code), default_code),
         error_message='; '.join(e.message for e in errors if e.message)
-        or 'Unknown error',
+        or default_message,
+        usage_metadata=_build_usage_metadata(interaction.usage),
         interaction_id=interaction.id,
     )
 
@@ -941,20 +985,22 @@ def convert_interaction_to_llm_response(
   usage_metadata = _build_usage_metadata(interaction.usage)
 
   # Determine finish reason based on status.
-  # Interaction status can be: 'completed', 'requires_action', 'failed', or
-  # 'in_progress'. The 'failed' status is handled earlier in this function.
-  # For 'in_progress', finish_reason stays None as the interaction is ongoing.
-  # Both 'completed' and 'requires_action' indicate the model has finished
-  # its current turn (requires_action means it's waiting for tool results).
-  finish_reason = None
-  if interaction.status in ('completed', 'requires_action'):
-    finish_reason = types.FinishReason.STOP
+  # Interaction status can be: 'completed', 'requires_action', 'incomplete',
+  # 'in_progress', or one of the unsuccessful statuses handled earlier in this
+  # function. For 'in_progress', finish_reason stays None as the interaction is
+  # ongoing. Both 'completed' and 'requires_action' indicate the model has
+  # finished its current turn (requires_action means it's waiting for tool
+  # results); 'incomplete' means it stopped at max_output_tokens.
+  finish_reason = _finished_turn_reason(interaction.status)
+  error_code, error_message = _max_tokens_error(finish_reason, parts)
 
   return LlmResponse(
       content=content,
       usage_metadata=usage_metadata,
       finish_reason=finish_reason,
-      turn_complete=interaction.status in ('completed', 'requires_action'),
+      error_code=error_code,
+      error_message=error_message,
+      turn_complete=finish_reason is not None,
       interaction_id=interaction.id,
       model_version=interaction.model,  # type: ignore[union-attr]
   )
@@ -991,6 +1037,9 @@ class _StreamState:
   # Latest usage streamed in step delta metadata.
   total_usage: Usage | None = None
   has_parse_error: bool = False
+  # Set once a status update reported an unsuccessful status, so the completed
+  # event that follows it does not report the same error again.
+  has_status_error: bool = False
 
 
 def _partial_part_response(
@@ -1427,12 +1476,19 @@ def convert_interaction_event_to_llm_response(
 
   elif isinstance(event, InteractionCompletedEvent):
     grounding_metadata = _build_grounding_metadata(state)
-    if state.parts or grounding_metadata is not None:
+    # Only a finished turn may persist its buffered parts as a final response;
+    # a failed, cancelled or over-budget interaction is an error even after
+    # partial output streamed.
+    finish_reason = _finished_turn_reason(event.interaction.status)
+    if finish_reason is not None and (
+        state.parts or grounding_metadata is not None
+    ):
       content = (
           types.Content(role='model', parts=state.parts)
           if state.parts
           else None
       )
+      error_code, error_message = _max_tokens_error(finish_reason, state.parts)
       return LlmResponse(
           content=content,
           grounding_metadata=grounding_metadata,
@@ -1441,11 +1497,31 @@ def convert_interaction_event_to_llm_response(
           ),
           partial=False,
           turn_complete=True,
-          finish_reason=types.FinishReason.STOP,
+          finish_reason=finish_reason,
+          error_code=error_code,
+          error_message=error_message,
           interaction_id=interaction_id,
           model_version=event.interaction.model,
       )
-    # No streaming parts or grounding collected: convert the final interaction.
+    if (
+        state.has_status_error
+        and event.interaction.status in _UNSUCCESSFUL_INTERACTION_STATUSES
+    ):
+      return None
+    if (
+        finish_reason is None
+        and state.parts
+        and event.interaction.status not in _UNSUCCESSFUL_INTERACTION_STATUSES
+    ):
+      logger.warning(
+          'Interactions streaming converter discarded %d streamed part(s):'
+          ' interaction %s completed with status %r.',
+          len(state.parts),
+          interaction_id,
+          event.interaction.status,
+      )
+    # Unfinished, or no streaming parts or grounding collected: convert the
+    # final interaction.
     response = convert_interaction_to_llm_response(event.interaction)
     if response.usage_metadata is None:
       response.usage_metadata = _build_usage_metadata(state.total_usage)
@@ -1456,10 +1532,15 @@ def convert_interaction_event_to_llm_response(
     return convert_interaction_to_llm_response(event)
 
   elif isinstance(event, InteractionStatusUpdate):
-    if event.status == 'failed':
+    if event.status in _UNSUCCESSFUL_INTERACTION_STATUSES:
+      state.has_status_error = True
+      error_code, error_message = _unsuccessful_status_error(event.status)
       return LlmResponse(
-          error_code='UNKNOWN_ERROR',
-          error_message='Unknown error',
+          error_code=error_code,
+          error_message=error_message,
+          usage_metadata=_build_usage_metadata(
+              event.usage or state.total_usage
+          ),
           turn_complete=True,
           interaction_id=interaction_id,
       )
