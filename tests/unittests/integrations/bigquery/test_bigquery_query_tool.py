@@ -1504,7 +1504,9 @@ def test_execute_sql_result_dtype_nested_circular_reference(
     mock_query, mock_query_and_wait
 ):
   """Test execute_sql converts only the circular part of a nested value."""
-  credentials = mock.create_autospec(Credentials, instance=True)
+  credentials = mock.create_autospec(
+      Credentials, instance=True, universe_domain="googleapis.com"
+  )
   tool_settings = BigQueryToolConfig()
   tool_context = mock.create_autospec(ToolContext, instance=True)
   query_job = mock.create_autospec(bigquery.QueryJob)
