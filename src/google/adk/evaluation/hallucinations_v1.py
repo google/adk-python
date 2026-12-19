@@ -239,45 +239,81 @@ def _normalize_sentence(text: str) -> str:
   return " ".join(text.split()).lower()
 
 
+_VALIDATION_FIELD_PATTERN = re.compile(
+    r"^[ \t]*(?:[-*][ \t]+)?[*`]*("
+    r"sentence|label|rationale|supporting_excerpt|contradicting_excerpt"
+    r")[*`]*[ \t]*:[*`]*[ \t]*(.*)$",
+    re.IGNORECASE,
+)
+
+_REQUIRED_VALIDATION_FIELDS = frozenset({
+    "sentence",
+    "label",
+    "rationale",
+    "supporting_excerpt",
+    "contradicting_excerpt",
+})
+
+
+def _normalize_optional_validation_field(raw: str | None) -> str | None:
+  """Returns stripped field text, or None if empty or literal 'null'."""
+  if raw is None:
+    return None
+  stripped = raw.strip()
+  return stripped if stripped and stripped.lower() != "null" else None
+
+
 def _parse_validation_results(
     response_text: str,
 ) -> list[dict[str, str | None]]:
   """Parses sentence validation results from LLM response."""
-  results = []
-  pattern = re.compile(
-      r"sentence:(.*?)\nlabel:(.*?)\nrationale:(.*?)\nsupporting_excerpt:(.*?)\ncontradicting_excerpt:(.*?)(?=\nsentence:|\Z)",
-      re.DOTALL | re.IGNORECASE,
-  )
-  for match in pattern.finditer(response_text.strip()):
-    try:
-      sentence, label, rationale, sup_exc, con_exc = match.groups()
-      rationale_text = rationale.strip()
-      results.append({
-          "sentence": sentence.strip(),
-          "label": label.strip(),
-          "rationale": (
-              rationale_text
-              if rationale_text and rationale_text.lower() != "null"
-              else None
-          ),
-          "supporting_excerpt": (
-              sup_exc.strip() if sup_exc.strip().lower() != "null" else None
-          ),
-          "contradicting_excerpt": (
-              con_exc.strip() if con_exc.strip().lower() != "null" else None
-          ),
-      })
-    except Exception:  # pylint: disable=broad-except
-      logger.warning(
-          "Failed to parse sentence validation block: %s", match.group(0)
-      )
+  results: list[dict[str, str | None]] = []
+  current: dict[str, list[str]] | None = None
+  active_field: str | None = None
+
+  def _flush() -> None:
+    if current is None or not _REQUIRED_VALIDATION_FIELDS.issubset(current):
+      return
+    results.append({
+        "sentence": "\n".join(current["sentence"]).strip(),
+        "label": "\n".join(current["label"]).strip(),
+        "rationale": _normalize_optional_validation_field(
+            "\n".join(current["rationale"])
+        ),
+        "supporting_excerpt": _normalize_optional_validation_field(
+            "\n".join(current["supporting_excerpt"])
+        ),
+        "contradicting_excerpt": _normalize_optional_validation_field(
+            "\n".join(current["contradicting_excerpt"])
+        ),
+    })
+
+  for line in response_text.splitlines():
+    match = _VALIDATION_FIELD_PATTERN.match(line)
+    if match:
+      field = match.group(1).lower()
+      value = match.group(2)
+      if field == "sentence":
+        _flush()
+        current = {"sentence": [value]}
+        active_field = "sentence"
+        continue
+      if current is not None and field not in current:
+        current[field] = [value]
+        active_field = field
+        continue
+    if current is not None and active_field is not None:
+      current[active_field].append(line)
+
+  _flush()
   return results
 
 
 def _score_label(raw_label: str) -> tuple[str, float] | None:
   """Normalizes a validator label and maps it to its numeric score."""
-  # The prompt lists labels in backticks, so the validator may echo them.
-  label = raw_label.strip().strip("`").strip().lower()
+  # The prompt lists labels in backticks, so the validator may echo them
+  # (sometimes wrapped in markdown bold as well).
+  label = raw_label.strip().strip("*`").strip().lower()
   if label in _POSITIVE_LABELS:
     return label, 1.0
   if label in _NEGATIVE_LABELS:
