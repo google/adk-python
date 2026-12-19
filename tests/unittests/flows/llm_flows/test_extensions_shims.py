@@ -31,7 +31,7 @@ def test_agent_transfer_shim_exports():
   )
   assert (
       shim_agent_transfer._get_transfer_targets
-      is ext_agent_transfer._get_transfer_targets
+      is ext_agent_transfer.get_transfer_targets
   )
   assert (
       shim_agent_transfer._build_transfer_instruction_body
@@ -64,6 +64,14 @@ def test_agent_transfer_shim_exports():
 def test_code_execution_shim_exports():
   """All symbols in _code_execution shim match extensions._code_execution."""
   assert (
+      shim_code_execution._CodeExecutionRequestProcessor
+      is ext_code_execution._CodeExecutionRequestProcessor
+  )
+  assert (
+      shim_code_execution._CodeExecutionResponseProcessor
+      is ext_code_execution._CodeExecutionResponseProcessor
+  )
+  assert (
       shim_code_execution.request_processor
       is ext_code_execution.request_processor
   )
@@ -77,40 +85,40 @@ def test_code_execution_shim_exports():
   )
   assert (
       shim_code_execution._DATA_FILE_HELPER_LIB
-      is ext_code_execution._DATA_FILE_HELPER_LIB
+      is ext_code_execution.DATA_FILE_HELPER_LIB
   )
   assert (
       shim_code_execution._DATA_FILE_UTIL_MAP
-      is ext_code_execution._DATA_FILE_UTIL_MAP
+      is ext_code_execution.DATA_FILE_UTIL_MAP
   )
   assert (
       shim_code_execution._NON_BUILTIN_EXECUTOR_INSTRUCTION
-      is ext_code_execution._NON_BUILTIN_EXECUTOR_INSTRUCTION
+      is ext_code_execution.NON_BUILTIN_EXECUTOR_INSTRUCTION
   )
   assert shim_code_execution.DataFileUtil is ext_code_execution.DataFileUtil
   assert (
       shim_code_execution._extract_and_replace_inline_files
-      is ext_code_execution._extract_and_replace_inline_files
+      is ext_code_execution.extract_and_replace_inline_files
   )
   assert (
       shim_code_execution._get_data_file_preprocessing_code
-      is ext_code_execution._get_data_file_preprocessing_code
+      is ext_code_execution.get_data_file_preprocessing_code
   )
   assert (
       shim_code_execution._get_or_set_execution_id
-      is ext_code_execution._get_or_set_execution_id
+      is ext_code_execution.get_or_set_execution_id
   )
   assert (
       shim_code_execution._post_process_code_execution_result
-      is ext_code_execution._post_process_code_execution_result
+      is ext_code_execution.post_process_code_execution_result
   )
   assert (
       shim_code_execution._run_post_processor
-      is ext_code_execution._run_post_processor
+      is ext_code_execution.run_post_processor
   )
   assert (
       shim_code_execution._run_pre_processor
-      is ext_code_execution._run_pre_processor
+      is ext_code_execution.run_pre_processor
   )
   assert shim_code_execution.logger is ext_code_execution.logger
 
@@ -119,10 +127,10 @@ def test_planning_shim_exports():
   """All symbols in _nl_planning shim match extensions._planning."""
   assert shim_planning.request_processor is ext_planning.request_processor
   assert shim_planning.response_processor is ext_planning.response_processor
-  assert shim_planning._get_planner is ext_planning._get_planner
+  assert shim_planning._get_planner is ext_planning.get_planner
   assert (
       shim_planning._remove_thought_from_request
-      is ext_planning._remove_thought_from_request
+      is ext_planning.remove_thought_from_request
   )
   assert (
       shim_planning._NlPlanningRequestProcessor

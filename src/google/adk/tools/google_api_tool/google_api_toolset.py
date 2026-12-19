@@ -25,6 +25,7 @@ from ...auth.auth_credential import ServiceAccount
 from ...auth.auth_schemes import OpenIdConnectWithConfig
 from ...tools.base_toolset import BaseToolset
 from ...tools.base_toolset import ToolPredicate
+from ...utils import _mtls_utils
 from ...utils._mtls_utils import MtlsClientCerts
 from ...utils._mtls_utils import use_client_cert_effective
 from ..openapi_tool import OpenAPIToolset
@@ -81,9 +82,16 @@ class GoogleApiToolset(BaseToolset):
 
     self._httpx_client_factory: Callable[[], httpx.AsyncClient] | None = None
     self._mtls_certs: MtlsClientCerts | None = None
-    use_client_cert = use_client_cert_effective()
 
-    if use_client_cert:
+    if (
+        not _mtls_utils.has_default_client_cert_loader()
+        and use_client_cert_effective()
+    ):
+      # RestApiTool._request() reloads the default client cert for
+      # *.googleapis.com URLs via client_cert_httpx_kwargs(), which requires
+      # mtls.load_default_client_cert (added in google-auth 2.56.0). Keep the
+      # startup file snapshot only for older google-auth releases so they do
+      # not silently fall back to plain TLS.
       self._mtls_certs = MtlsClientCerts()
       cert_path, key_path, passphrase = self._mtls_certs.get_certs()
       if cert_path and key_path:

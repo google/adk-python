@@ -70,11 +70,24 @@ from .eval_case import InvocationEvent
 from .eval_case import InvocationEvents
 from .eval_metrics import DurationDetails
 from .eval_metrics import EvalMetric
+from .eval_metrics import PrebuiltMetrics
 from .eval_metrics import TokenUsageDetails
 from .evaluator import EvalStatus
 from .evaluator import EvaluationResult
 from .evaluator import Evaluator
 from .evaluator import PerInvocationResult
+
+# Informational efficiency metrics that are reported automatically for every
+# eval, without the user having to enable them in the config. They are
+# reference-free and never pass or fail (their status is always
+# INFORMATIONAL); they simply report a value for the user to track. Because
+# they require no configuration, they are always on and cannot be turned off.
+DEFAULT_EFFICIENCY_METRICS: tuple[str, ...] = (
+    PrebuiltMetrics.TOOL_CALL_COUNT_V1.value,
+    PrebuiltMetrics.INFERENCE_CALL_COUNT_V1.value,
+    PrebuiltMetrics.TOKEN_USAGE_V1.value,
+    PrebuiltMetrics.INVOCATION_DURATION_V1.value,
+)
 
 
 def _reject_threshold(eval_metric: EvalMetric | None) -> None:
@@ -144,7 +157,7 @@ def _evaluate_efficiency_metric(
   )
 
 
-class _ToolCallCountV1Evaluator(Evaluator):
+class ToolCallCountV1Evaluator(Evaluator):
   """Counts the number of tool (function) calls made in an invocation.
 
   Unit: tool calls per invocation.
@@ -175,7 +188,7 @@ class _ToolCallCountV1Evaluator(Evaluator):
     return _evaluate_efficiency_metric(actual_invocations, self._compute_value)
 
 
-class _InferenceCallCountV1Evaluator(Evaluator):
+class InferenceCallCountV1Evaluator(Evaluator):
   """Counts the number of inference (model) calls made in an invocation.
 
   Unit: inference calls per invocation.
@@ -200,6 +213,9 @@ class _InferenceCallCountV1Evaluator(Evaluator):
     self._eval_metric = eval_metric
 
   def _compute_value(self, invocation: Invocation) -> float | None:
+    inference_call_count = invocation._inference_call_count  # pylint: disable=protected-access
+    if inference_call_count is not None:
+      return float(inference_call_count)
     if not isinstance(invocation.intermediate_data, InvocationEvents):
       return None
     model_events = [
@@ -222,7 +238,7 @@ class _InferenceCallCountV1Evaluator(Evaluator):
     return _evaluate_efficiency_metric(actual_invocations, self._compute_value)
 
 
-class _InvocationDurationV1Evaluator(Evaluator):
+class InvocationDurationV1Evaluator(Evaluator):
   """Reports how long an invocation took, in seconds, and where the time went.
 
   Unit: seconds per invocation.
@@ -366,7 +382,7 @@ class _InvocationDurationV1Evaluator(Evaluator):
     )
 
 
-class _TokenUsageV1Evaluator(Evaluator):
+class TokenUsageV1Evaluator(Evaluator):
   """Sums the token usage reported across all model calls in an invocation.
 
   Unit: tokens per invocation.
@@ -509,3 +525,9 @@ class _TokenUsageV1Evaluator(Evaluator):
         per_invocation_results=per_invocation_results,
         overall_token_usage_details=overall_details,
     )
+
+
+# Temporary backward-compatibility aliases; remove once callers migrate.
+_ToolCallCountV1Evaluator = ToolCallCountV1Evaluator
+_InferenceCallCountV1Evaluator = InferenceCallCountV1Evaluator
+_TokenUsageV1Evaluator = TokenUsageV1Evaluator

@@ -67,8 +67,6 @@ _LEGACY_FEATURE_DECORATOR_MODULES = frozenset({
 # google.adk.features.
 _LEGACY_FEATURE_DECORATOR_USERS = {
     'src/google/adk/a2a/experimental.py',
-    'src/google/adk/optimization/gepa_root_agent_optimizer.py',
-    'src/google/adk/optimization/gepa_root_agent_prompt_optimizer.py',
 }
 
 # google.adk.utils.feature_decorator itself and the legacy modules' own tests,
@@ -88,6 +86,7 @@ _REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
 _PRIVATE_NAME_IMPORT_ALLOWLIST = (
     _REPO_ROOT / 'scripts' / 'private_name_import_allowlist.txt'
 )
+
 
 def check_logger(content: str) -> bool:
   # Forbidden: getLogger(__name__) without the 'google_adk.' prefix.

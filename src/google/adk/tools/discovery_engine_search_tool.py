@@ -15,6 +15,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+from collections.abc import Sequence
 import enum
 import json
 import logging
@@ -46,6 +47,20 @@ _LOCATION_PATTERN = re.compile(
     r'/locations/([a-z0-9-]+)(?:/|$)', flags=re.IGNORECASE
 )
 _VALID_LOCATION_PATTERN = re.compile(r'^[a-z0-9-]+$')
+
+
+def _as_text(value: object) -> str:
+  return value if isinstance(value, str) else ''
+
+
+def _json_default(value: object) -> object:
+  if isinstance(value, Mapping):
+    return dict(value)
+  if isinstance(value, Sequence) and not isinstance(value, (str, bytes)):
+    return list(value)
+  raise TypeError(
+      f'Object of type {type(value).__name__} is not JSON serializable'
+  )
 
 
 def _normalize_location(location: str, location_type: str) -> str:
@@ -355,7 +370,9 @@ class DiscoveryEngineSearchTool(FunctionTool):
       uri = doc_metadata.uri
       # Prioritize URI from struct_data if it exists.
       if doc_metadata.struct_data and 'uri' in doc_metadata.struct_data:
-        uri = doc_metadata.struct_data['uri']
+        struct_uri = doc_metadata.struct_data['uri']
+        if isinstance(struct_uri, str):
+          uri = struct_uri
     return {
         'title': title,
         'url': uri,
@@ -372,17 +389,22 @@ class DiscoveryEngineSearchTool(FunctionTool):
 
     # Structured data: fields are in struct_data.
     if doc.struct_data:
-      data = dict(doc.struct_data)
-      title = data.pop('title', '')
-      uri = data.pop('uri', data.pop('link', ''))
-      content = json.dumps(data)
+      data: dict[str, object] = dict(doc.struct_data)
+      title = _as_text(data.pop('title', ''))
+      link = _as_text(data.pop('link', ''))
+      uri = _as_text(data.pop('uri', '')) or link
+      content = json.dumps(data, default=_json_default)
     # Unstructured data: fields are in derived_struct_data.
     elif doc.derived_struct_data:
       data = dict(doc.derived_struct_data)
-      title = data.get('title', '')
-      uri = data.get('link', '')
+      title = _as_text(data.get('title', ''))
+      uri = _as_text(data.get('link', ''))
       snippets = data.get('snippets', [])
-      if snippets:
+      if (
+          snippets
+          and isinstance(snippets, Sequence)
+          and not isinstance(snippets, (str, bytes))
+      ):
         snippet_texts = []
         for s in snippets:
           s_snippet = s.get('snippet') if isinstance(s, Mapping) else None
@@ -392,7 +414,12 @@ class DiscoveryEngineSearchTool(FunctionTool):
             snippet_texts.append(str(s))
         content = '\n'.join(snippet_texts)
       extractive_answers = data.get('extractive_answers', [])
-      if not content and extractive_answers:
+      if (
+          not content
+          and extractive_answers
+          and isinstance(extractive_answers, Sequence)
+          and not isinstance(extractive_answers, (str, bytes))
+      ):
         content = '\n'.join(str(a) for a in extractive_answers)
 
     return {

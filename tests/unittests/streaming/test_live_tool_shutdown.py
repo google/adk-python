@@ -781,8 +781,8 @@ async def test_restart_stops_tools_before_the_restarted_session_connects():
         if event.get_function_calls():
           # Restart only once the tool is running, so it is in flight.
           await started.wait()
-          yield _flow_utils._ReconnectSentinel(
-              mode=_flow_utils._ReconnectMode.RESTART
+          yield _flow_utils.ReconnectSentinel(
+              mode=_flow_utils.ReconnectMode.RESTART
           )
           return
 
@@ -1054,9 +1054,9 @@ async def test_tool_call_finishes_when_the_live_run_ends():
       raise
     return 'done'
 
-  original_wait = _live_llm_flow.wait_for_tool_calls
+  original_wait = _live_llm_flow.wait_for_tool_calls_to_finish
 
-  async def _wait_for_tool_calls(*args: Any, **kwargs: Any) -> None:
+  async def _wait_for_tool_calls_to_finish(*args: Any, **kwargs: Any) -> None:
     waiting.set()
     await original_wait(*args, **kwargs)
 
@@ -1090,7 +1090,9 @@ async def test_tool_call_finishes_when_the_live_run_ends():
           live_request_queue.close()
 
   with mock.patch.object(
-      _live_llm_flow, 'wait_for_tool_calls', _wait_for_tool_calls
+      _live_llm_flow,
+      'wait_for_tool_calls_to_finish',
+      _wait_for_tool_calls_to_finish,
   ):
     await asyncio.wait_for(_consume(), timeout=5.0)
 

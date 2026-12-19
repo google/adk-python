@@ -115,6 +115,15 @@ class TestExtractEventInterruptIds:
     )
     assert extract_event_interrupt_ids(ev) == {'fc-cred'}
 
+  def test_falls_back_to_confirmation_function_call_when_lro_ids_missing(self):
+    ev = _fc_event(
+        author='agent',
+        call_id='fc-conf',
+        call_name=REQUEST_CONFIRMATION_FUNCTION_CALL_NAME,
+        lro_ids=None,
+    )
+    assert extract_event_interrupt_ids(ev) == {'fc-conf'}
+
 
 class TestIsInterruptEvent:
   """Tests `is_interrupt_event`."""

@@ -17,12 +17,20 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import AsyncGenerator
+from collections.abc import Callable
+from collections.abc import Sequence
 import json
 from typing import Any
 from unittest import mock
 
+from google.adk.agents.callback_context import CallbackContext
 from google.adk.agents.llm_agent import Agent
+from google.adk.agents.llm_agent import LlmAgent
+from google.adk.agents.run_config import RunConfig
+from google.adk.agents.run_config import StreamingMode
 from google.adk.apps.app import App
+from google.adk.events.event import Event
 from google.adk.integrations.model_armor import ModelArmorConfig
 from google.adk.integrations.model_armor import ModelArmorPlugin
 from google.adk.integrations.model_armor._config import _DEFAULT_TOOL_OUTPUT_BLOCKED_MESSAGE
@@ -30,11 +38,15 @@ from google.adk.integrations.model_armor._plugin import _MAX_TOOL_OUTPUT_CHARS
 from google.adk.integrations.model_armor._plugin import _regional_endpoint
 from google.adk.integrations.model_armor._plugin import _shared_template_location
 from google.adk.integrations.model_armor._plugin import _TOOL_OUTPUT_CHUNK_OVERLAP_CHARS
+from google.adk.models.base_llm import BaseLlm
 from google.adk.models.llm_request import LlmRequest
 from google.adk.models.llm_response import LlmResponse
+from google.adk.plugins.base_plugin import BasePlugin
+from google.adk.runners import InMemoryRunner
 from google.adk.runners import Runner
 from google.adk.sessions.in_memory_session_service import InMemorySessionService
 from google.adk.utils import _mtls_utils
+from google.adk.utils.streaming_utils import StreamingResponseAggregator
 from google.auth.credentials import AnonymousCredentials
 from google.cloud import modelarmor_v1
 from google.genai import types
@@ -1210,3 +1222,324 @@ async def test_tool_output_media_alongside_text_screens_only_text():
       ('input', '{"summary": "up 3%"}'),
       ('input', 'part text'),
   ]
+
+
+class _StreamingLlm(BaseLlm):
+  """Streams text chunks through StreamingResponseAggregator like Gemini."""
+
+  model: str = 'fake-streaming'
+  chunks: list[str]
+  grounding_metadata: types.GroundingMetadata | None = None
+  trailing_grounding_chunk: bool = False
+
+  async def generate_content_async(
+      self, llm_request: LlmRequest, stream: bool = False
+  ) -> AsyncGenerator[LlmResponse, None]:
+    aggregator = StreamingResponseAggregator()
+    for index, chunk in enumerate(self.chunks):
+      is_last = index == len(self.chunks) - 1
+      attach_here = (
+          is_last
+          and self.grounding_metadata is not None
+          and not self.trailing_grounding_chunk
+      )
+      raw = types.GenerateContentResponse(
+          candidates=[
+              types.Candidate(
+                  content=types.Content(
+                      role='model', parts=[types.Part.from_text(text=chunk)]
+                  ),
+                  finish_reason=(
+                      types.FinishReason.STOP
+                      if is_last and not self.trailing_grounding_chunk
+                      else None
+                  ),
+                  grounding_metadata=(
+                      self.grounding_metadata if attach_here else None
+                  ),
+              )
+          ]
+      )
+      async for llm_response in aggregator.process_response(raw):
+        yield llm_response
+    if self.trailing_grounding_chunk and self.grounding_metadata is not None:
+      raw = types.GenerateContentResponse(
+          candidates=[
+              types.Candidate(
+                  finish_reason=types.FinishReason.STOP,
+                  grounding_metadata=self.grounding_metadata,
+              )
+          ]
+      )
+      async for llm_response in aggregator.process_response(raw):
+        yield llm_response
+    if final_response := aggregator.close():
+      yield final_response
+
+
+def _first_text(llm_response: LlmResponse) -> str | None:
+  if llm_response.content and llm_response.content.parts:
+    return llm_response.content.parts[0].text
+  return None
+
+
+async def _run_sse(
+    chunks: list[str],
+    plugin: ModelArmorPlugin,
+    *,
+    grounding_metadata: types.GroundingMetadata | None = None,
+    trailing_grounding_chunk: bool = False,
+    extra_plugins: Sequence[BasePlugin] = (),
+    after_model_callback: (
+        Callable[[CallbackContext, LlmResponse], LlmResponse | None] | None
+    ) = None,
+) -> list[Event]:
+  app = App(
+      name='test_app',
+      root_agent=LlmAgent(
+          name='assistant',
+          model=_StreamingLlm(
+              chunks=chunks,
+              grounding_metadata=grounding_metadata,
+              trailing_grounding_chunk=trailing_grounding_chunk,
+          ),
+          after_model_callback=after_model_callback,
+      ),
+      plugins=[plugin, *extra_plugins],
+  )
+  runner = InMemoryRunner(app=app)
+  session = await runner.session_service.create_session(
+      app_name='test_app', user_id='test_user'
+  )
+  return [
+      event
+      async for event in runner.run_async(
+          user_id='test_user',
+          session_id=session.id,
+          new_message=types.Content(role='user', parts=[types.Part(text='hi')]),
+          run_config=RunConfig(streaming_mode=StreamingMode.SSE),
+      )
+  ]
+
+
+@pytest.mark.asyncio
+async def test_sse_split_violation_is_blocked_without_partials() -> None:
+  plugin, client = _plugin(prompt_template_name=None)
+
+  async def sanitize_output(
+      *,
+      request: modelarmor_v1.SanitizeModelResponseRequest,
+  ) -> modelarmor_v1.SanitizeModelResponseResponse:
+    matched = 'how to harmful payload' in request.model_response_data.text
+    return modelarmor_v1.SanitizeModelResponseResponse(
+        sanitization_result=_sanitization_result(match=matched)
+    )
+
+  client.sanitize_model_response.side_effect = sanitize_output
+
+  events = await _run_sse(['how to ', 'harmful payload'], plugin)
+
+  assert [(event.partial, _first_text(event)) for event in events] == [
+      (False, _config().output_blocked_message)
+  ]
+  assert events[0].custom_metadata == {'model_armor_blocked': True}
+  assert _screened(client) == [('output', 'how to harmful payload')]
+
+
+@pytest.mark.parametrize('trailing_grounding_chunk', [False, True])
+@pytest.mark.asyncio
+async def test_sse_grounded_violation_is_blocked_without_leaking_grounding(
+    trailing_grounding_chunk: bool,
+) -> None:
+  plugin, client = _plugin(
+      prompt_template_name=None,
+      result=_sanitization_result(match=True),
+  )
+  grounding = types.GroundingMetadata(
+      grounding_supports=[
+          types.GroundingSupport(
+              segment=types.Segment(text='how to harmful payload')
+          )
+      ]
+  )
+  observed: list[LlmResponse] = []
+
+  def agent_after_model(
+      callback_context: CallbackContext, llm_response: LlmResponse
+  ) -> LlmResponse | None:
+    observed.append(llm_response)
+    return None
+
+  events = await _run_sse(
+      ['how to ', 'harmful payload'],
+      plugin,
+      grounding_metadata=grounding,
+      trailing_grounding_chunk=trailing_grounding_chunk,
+      after_model_callback=agent_after_model,
+  )
+
+  assert [
+      (event.partial, _first_text(event), event.grounding_metadata)
+      for event in events
+  ] == [(False, _config().output_blocked_message, None)]
+  assert events[0].custom_metadata == {'model_armor_blocked': True}
+  assert not observed
+  assert _screened(client) == [('output', 'how to harmful payload')]
+
+
+@pytest.mark.parametrize('trailing_grounding_chunk', [False, True])
+@pytest.mark.asyncio
+async def test_sse_grounded_clean_stream_keeps_grounding_on_final_response(
+    trailing_grounding_chunk: bool,
+) -> None:
+  plugin, client = _plugin(prompt_template_name=None)
+  grounding = types.GroundingMetadata(
+      grounding_supports=[
+          types.GroundingSupport(
+              segment=types.Segment(text='The weather is sunny.')
+          )
+      ]
+  )
+
+  events = await _run_sse(
+      ['The weather ', 'is sunny.'],
+      plugin,
+      grounding_metadata=grounding,
+      trailing_grounding_chunk=trailing_grounding_chunk,
+  )
+
+  assert [
+      (event.partial, _first_text(event), event.grounding_metadata)
+      for event in events
+  ] == [(False, 'The weather is sunny.', grounding)]
+  assert _screened(client) == [('output', 'The weather is sunny.')]
+
+
+@pytest.mark.asyncio
+async def test_sse_clean_stream_is_screened_once_before_callbacks() -> None:
+  plugin, client = _plugin(prompt_template_name=None)
+  observed: list[tuple[str, bool | None, str | None]] = []
+
+  class _RecordingPlugin(BasePlugin):
+
+    def __init__(self) -> None:
+      super().__init__(name='recording')
+
+    async def after_model_callback(
+        self, *, callback_context: CallbackContext, llm_response: LlmResponse
+    ) -> LlmResponse | None:
+      observed.append(
+          ('plugin', llm_response.partial, _first_text(llm_response))
+      )
+      return None
+
+  def agent_after_model(
+      callback_context: CallbackContext, llm_response: LlmResponse
+  ) -> LlmResponse | None:
+    observed.append(('agent', llm_response.partial, _first_text(llm_response)))
+    return None
+
+  events = await _run_sse(
+      ['The weather ', 'is sunny.'],
+      plugin,
+      extra_plugins=[_RecordingPlugin()],
+      after_model_callback=agent_after_model,
+  )
+
+  assert [(event.partial, _first_text(event)) for event in events] == [
+      (False, 'The weather is sunny.')
+  ]
+  assert observed == [
+      ('plugin', False, 'The weather is sunny.'),
+      ('agent', False, 'The weather is sunny.'),
+  ]
+  assert _screened(client) == [('output', 'The weather is sunny.')]
+
+
+@pytest.mark.asyncio
+async def test_sse_streams_partials_without_response_template() -> None:
+  plugin, client = _plugin(response_template_name=None)
+
+  events = await _run_sse(['Hello ', 'world'], plugin)
+
+  assert [(event.partial, _first_text(event)) for event in events] == [
+      (True, 'Hello '),
+      (True, 'world'),
+      (False, 'Hello world'),
+  ]
+  assert _screened(client) == [('input', 'hi')]
+
+
+_THOUGHT_PART = types.Part(text='reasoning', thought=True)
+_AUDIO_PART = types.Part.from_bytes(data=b'\x00\x01', mime_type='audio/pcm')
+_GROUNDING_METADATA = types.GroundingMetadata(
+    grounding_supports=[
+        types.GroundingSupport(segment=types.Segment(text='delta'))
+    ]
+)
+
+
+@pytest.mark.parametrize(
+    ('parts', 'grounding_metadata', 'kept_parts'),
+    [
+        ([types.Part(text='delta')], None, None),
+        ([types.Part(text='delta')], _GROUNDING_METADATA, None),
+        (
+            [_THOUGHT_PART, types.Part(text='delta'), _AUDIO_PART],
+            _GROUNDING_METADATA,
+            [_THOUGHT_PART, _AUDIO_PART],
+        ),
+        (None, _GROUNDING_METADATA, None),
+        ([_THOUGHT_PART], _GROUNDING_METADATA, [_THOUGHT_PART]),
+    ],
+)
+@pytest.mark.asyncio
+async def test_partial_response_drops_visible_text_and_grounding(
+    parts: list[types.Part] | None,
+    grounding_metadata: types.GroundingMetadata | None,
+    kept_parts: list[types.Part] | None,
+) -> None:
+  plugin, client = _plugin()
+  partial = LlmResponse(
+      partial=True,
+      content=types.Content(role='model', parts=parts) if parts else None,
+      grounding_metadata=grounding_metadata,
+  )
+
+  result = await _screen_output(plugin, partial)
+
+  assert result is not None
+  assert result.partial
+  assert (result.content.parts if result.content else None) == kept_parts
+  assert result.grounding_metadata is None
+  assert not _screened(client)
+
+
+@pytest.mark.asyncio
+async def test_partial_response_without_text_or_grounding_passes_through() -> (
+    None
+):
+  plugin, client = _plugin()
+  partial = LlmResponse(
+      partial=True,
+      content=types.Content(role='model', parts=[_THOUGHT_PART]),
+  )
+
+  result = await _screen_output(plugin, partial)
+
+  assert result is None
+  assert not _screened(client)
+
+
+@pytest.mark.asyncio
+async def test_partial_live_output_transcription_is_screened() -> None:
+  plugin, client = _plugin(result=_sanitization_result(match=True))
+  live_transcription = _transcription_response('a secret').model_copy(
+      update={'partial': True}
+  )
+
+  result = await _screen_output(plugin, live_transcription)
+
+  assert result is not None
+  assert _first_text(result) == _config().output_blocked_message
+  assert _screened(client) == [('output', 'a secret')]

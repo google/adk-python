@@ -22,6 +22,7 @@ from typing_extensions import override
 
 from ...auth.auth_credential import AuthCredential
 from ...auth.auth_schemes import AuthScheme
+from ...auth.exchanger.base_credential_exchanger import CredentialExchangeError
 from ...features import FeatureName
 from ...features import is_feature_enabled
 from .._gemini_schema_util import _to_gemini_schema
@@ -179,7 +180,10 @@ class IntegrationConnectorTool(BaseTool):
         self._auth_credential,
         credential_key=self._credential_key,
     )
-    auth_result = await tool_auth_handler.prepare_auth_credentials()
+    try:
+      auth_result = await tool_auth_handler.prepare_auth_credentials()
+    except CredentialExchangeError as e:
+      return {'error': f'Tool {self.name} execution failed: {e}'}
 
     if auth_result.state == 'pending':
       return {
