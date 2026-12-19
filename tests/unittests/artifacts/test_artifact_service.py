@@ -702,9 +702,7 @@ async def test_save_load_delete(service_type, artifact_service_factory):
     "invalid_artifact",
     [
         types.Part(),
-        types.Part.from_uri(
-            file_uri="gs://bucket/report.txt", mime_type="text/plain"
-        ),
+        types.Part(file_data=types.FileData(file_uri="")),
     ],
 )
 async def test_file_rejected_save_preserves_artifact_catalog(
@@ -734,7 +732,7 @@ async def test_file_rejected_save_preserves_artifact_catalog(
         artifact=previous,
     )
 
-  with pytest.raises(InputValidationError, match="inline_data or text"):
+  with pytest.raises(InputValidationError, match="inline_data|file_uri"):
     await artifact_service.save_artifact(
         app_name=app_name,
         user_id=user_id,
@@ -5722,3 +5720,116 @@ async def test_in_memory_plain_identifier_keys_are_unchanged():
       "app/u1/s1/notes.txt",
       "app/u1/user/user:prefs.json",
   }
+
+
+@pytest.mark.asyncio
+async def test_file_save_artifact_with_external_uri_round_trips(tmp_path):
+  """FileArtifactService stores and restores a file_data URI reference."""
+  service = FileArtifactService(root_dir=tmp_path / "artifacts")
+  artifact = types.Part(
+      file_data=types.FileData(
+          file_uri="gs://my-bucket/report.pdf",
+          mime_type="application/pdf",
+      )
+  )
+
+  version = await service.save_artifact(
+      app_name="app",
+      user_id="user1",
+      session_id="sess1",
+      filename="report.pdf",
+      artifact=artifact,
+  )
+  assert version == 0
+
+  loaded = await service.load_artifact(
+      app_name="app",
+      user_id="user1",
+      session_id="sess1",
+      filename="report.pdf",
+  )
+  assert loaded is not None
+  assert loaded.file_data is not None
+  assert loaded.file_data.file_uri == "gs://my-bucket/report.pdf"
+  assert loaded.file_data.mime_type == "application/pdf"
+
+
+@pytest.mark.asyncio
+async def test_file_save_artifact_with_artifact_ref_resolves(tmp_path):
+  """FileArtifactService resolves an internal artifact:// reference on load."""
+  service = FileArtifactService(root_dir=tmp_path / "artifacts")
+  await service.save_artifact(
+      app_name="app",
+      user_id="user1",
+      session_id="sess1",
+      filename="source.txt",
+      artifact=types.Part(text="source content"),
+  )
+  artifact_ref_uri = (
+      "artifact://apps/app/users/user1/sessions/sess1/artifacts/"
+      "source.txt/versions/0"
+  )
+  ref = types.Part(
+      file_data=types.FileData(
+          file_uri=artifact_ref_uri,
+          mime_type="text/plain",
+      )
+  )
+
+  version = await service.save_artifact(
+      app_name="app",
+      user_id="user1",
+      session_id="sess1",
+      filename="ref.txt",
+      artifact=ref,
+  )
+  assert version == 0
+
+  loaded = await service.load_artifact(
+      app_name="app",
+      user_id="user1",
+      session_id="sess1",
+      filename="ref.txt",
+  )
+  assert loaded is not None
+  assert loaded.text == "source content"
+
+
+@pytest.mark.asyncio
+async def test_file_save_artifact_file_data_missing_uri_raises(tmp_path):
+  """FileArtifactService rejects a file_data reference without a URI."""
+  service = FileArtifactService(root_dir=tmp_path / "artifacts")
+  artifact = types.Part(file_data=types.FileData(file_uri=""))
+
+  with pytest.raises(InputValidationError):
+    await service.save_artifact(
+        app_name="app",
+        user_id="user1",
+        session_id="sess1",
+        filename="empty.bin",
+        artifact=artifact,
+    )
+
+
+@pytest.mark.asyncio
+async def test_file_save_artifact_file_data_out_of_scope_ref_raises(tmp_path):
+  """FileArtifactService rejects an artifact reference outside caller scope."""
+  service = FileArtifactService(root_dir=tmp_path / "artifacts")
+  artifact = types.Part(
+      file_data=types.FileData(
+          file_uri=(
+              "artifact://apps/other/users/other/sessions/sess1/artifacts/"
+              "secret.txt/versions/0"
+          ),
+          mime_type="text/plain",
+      )
+  )
+
+  with pytest.raises(InputValidationError):
+    await service.save_artifact(
+        app_name="app",
+        user_id="user1",
+        session_id="sess1",
+        filename="ref.txt",
+        artifact=artifact,
+    )
