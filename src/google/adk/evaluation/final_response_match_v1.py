@@ -19,9 +19,8 @@ import unicodedata
 
 from typing_extensions import override
 
-from ..dependencies.rouge_scorer import rouge_scorer
-from ..dependencies.rouge_scorer import tokenizers
 from ..utils.content_utils import extract_text_from_content
+from .constants import MISSING_EVAL_DEPENDENCIES_MESSAGE
 from .eval_case import ConversationScenario
 from .eval_case import Invocation
 from .eval_metrics import _get_metric_threshold
@@ -142,6 +141,10 @@ class _UnicodeAwareTokenizer:
   """
 
   def __init__(self, use_stemmer: bool = False):
+    try:
+      from ..dependencies.rouge_scorer import tokenizers  # pylint: disable=g-import-not-at-top
+    except ModuleNotFoundError as e:
+      raise ModuleNotFoundError(MISSING_EVAL_DEPENDENCIES_MESSAGE) from e
     self._default_tokenizer = tokenizers.DefaultTokenizer(use_stemmer)
 
   def tokenize(self, text: str) -> list[str]:
@@ -197,6 +200,10 @@ def _calculate_rouge_1_scores(candidate: str, reference: str) -> Any:
   Returns:
       A dictionary containing the ROUGE-1 precision, recall, and f-measure.
   """
+  try:
+    from ..dependencies.rouge_scorer import rouge_scorer  # pylint: disable=g-import-not-at-top
+  except ModuleNotFoundError as e:
+    raise ModuleNotFoundError(MISSING_EVAL_DEPENDENCIES_MESSAGE) from e
   scorer = rouge_scorer.RougeScorer(
       ["rouge1"], tokenizer=_UnicodeAwareTokenizer(use_stemmer=True)
   )
