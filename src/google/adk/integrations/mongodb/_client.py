@@ -26,7 +26,7 @@ if TYPE_CHECKING:
 
 def get_mongo_client(
     connection_string: str, timeout_ms: int | None = None
-) -> MongoClient:
+) -> MongoClient[dict[str, Any]]:
   """Creates a PyMongo client for the given connection string.
 
   PyMongo connects lazily, so the returned client does not perform any

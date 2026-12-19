@@ -147,7 +147,7 @@ black==25.12.0
     # via
     #   -c constraints-3.15.txt.stable.tmp
     #   pyink
-bracex==3.0.1
+bracex==3.2.1
     # via
     #   -c constraints-3.15.txt.stable.tmp
     #   wcmatch
@@ -289,7 +289,7 @@ distro==1.9.0
     #   google-genai
     #   langsmith
     #   openai
-dnspython==2.8.0
+dnspython==2.9.2
     # via
     #   -c constraints-3.15.txt.stable.tmp
     #   pymongo
@@ -825,7 +825,7 @@ joblib==1.6.0
     #   -c constraints-3.15.txt.stable.tmp
     #   nltk
     #   scikit-learn
-joserfc==1.7.5
+joserfc==1.7.6
     # via
     #   -c constraints-3.15.txt.stable.tmp
     #   authlib
@@ -889,7 +889,7 @@ langchain-text-splitters==1.1.3
     # via
     #   -c constraints-3.15.txt.stable.tmp
     #   langchain-classic
-langgraph==1.2.13
+langgraph==1.2.14
     # via
     #   -c constraints-3.15.txt.stable.tmp
     #   google-adk (pyproject.toml)
@@ -903,7 +903,7 @@ langgraph-prebuilt==1.1.0
     # via
     #   -c constraints-3.15.txt.stable.tmp
     #   langgraph
-langgraph-sdk==0.4.5
+langgraph-sdk==0.4.6
     # via
     #   -c constraints-3.15.txt.stable.tmp
     #   langgraph
@@ -1068,7 +1068,7 @@ networkx==3.7
     # via
     #   -c constraints-3.15.txt.stable.tmp
     #   llama-index-core
-nltk==3.10.3
+nltk==3.10.4
     # via
     #   -c constraints-3.15.txt.stable.tmp
     #   google-adk (pyproject.toml)
@@ -1401,7 +1401,7 @@ pyarrow==25.0.1
     # via
     #   -c constraints-3.15.txt.stable.tmp
     #   google-adk (pyproject.toml)
-pyasn1==0.6.4
+pyasn1==0.6.5
     # via
     #   -c constraints-3.15.txt.stable.tmp
     #   pyasn1-modules
@@ -1487,7 +1487,7 @@ pylint==4.1.2
     # via
     #   -c constraints-3.15.txt.stable.tmp
     #   google-adk (pyproject.toml)
-pymongo==4.18.2
+pymongo==4.18.3
     # via
     #   -c constraints-3.15.txt.stable.tmp
     #   google-adk (pyproject.toml)
@@ -1499,7 +1499,7 @@ pyparsing==3.3.3
     # via
     #   -c constraints-3.15.txt.stable.tmp
     #   httplib2
-pypdf==6.19.0
+pypdf==6.21.4
     # via
     #   -c constraints-3.15.txt.stable.tmp
     #   llama-index-readers-file
@@ -2011,7 +2011,7 @@ uvicorn==0.54.0
     #   google-adk
     #   google-antigravity
     #   mcp
-virtualenv==21.14.5
+virtualenv==21.14.13
     # via
     #   -c constraints-3.15.txt.stable.tmp
     #   pre-commit
@@ -2021,7 +2021,7 @@ watchdog==7.1.0
     #   -c constraints-3.15.txt.stable.tmp
     #   google-adk (pyproject.toml)
     #   google-adk
-wcmatch==11.0.1
+wcmatch==11.2
     # via
     #   -c constraints-3.15.txt.stable.tmp
     #   e2b

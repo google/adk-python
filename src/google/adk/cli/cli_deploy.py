@@ -259,6 +259,33 @@ def _apply_service_account_to_agent_config(
   agent_config['service_account'] = _validate_service_account(existing)
 
 
+def _deployed_env_vars(agent_config: dict[str, Any]) -> dict[str, Any]:
+  """Returns the ``env_vars`` being deployed so that a flag can add to them.
+
+  They come from ``.env`` or the agent platform config file. The returned dict
+  is the one stored on ``agent_config``, so additions to it are deployed.
+
+  Args:
+    agent_config: The Agent Engine update config being built.
+
+  Returns:
+    The ``env_vars`` dict stored on ``agent_config``.
+
+  Raises:
+    click.ClickException: If ``env_vars`` is set to a value that is not a JSON
+      object.
+  """
+  deployed_env_vars = agent_config.get('env_vars')
+  if deployed_env_vars is None:
+    deployed_env_vars = {}
+  elif not isinstance(deployed_env_vars, dict):
+    raise click.ClickException(
+        'env_vars in agent platform config must be a JSON object.'
+    )
+  agent_config['env_vars'] = deployed_env_vars
+  return deployed_env_vars
+
+
 def _resolve_python_version_from_agent_config(
     agent_config: dict[str, Any],
     python_version: str | None,
@@ -2005,20 +2032,6 @@ def to_agent_engine(
                 f'{service_account=} set by GOOGLE_CLOUD_SERVICE_ACCOUNT in'
                 f' {env_file}'
             )
-    if api_key:
-      if 'GOOGLE_API_KEY' in env_vars:
-        click.secho(
-            'Ignoring GOOGLE_API_KEY in .env as `--api_key` was'
-            ' explicitly passed and takes precedence',
-            fg='yellow',
-        )
-      else:
-        env_vars['GOOGLE_GENAI_USE_ENTERPRISE'] = '1'
-        env_vars['GOOGLE_API_KEY'] = api_key
-    elif not project:
-      if 'GOOGLE_API_KEY' in env_vars:
-        api_key = env_vars['GOOGLE_API_KEY']
-        click.echo(f'api_key set by GOOGLE_API_KEY in {env_file}')
     if env_vars:
       if 'env_vars' in agent_config:
         # sorted() over a dict iterates its keys, so this prints the variable
@@ -2031,11 +2044,32 @@ def to_agent_engine(
     _apply_service_account_to_agent_config(agent_config, service_account)
     # Set env_vars in agent_config to None if it is not set.
     agent_config['env_vars'] = agent_config.get('env_vars', env_vars)
+    if api_key:
+      # Merge into the env_vars being deployed (from .env or the config file)
+      # so the user's own variables survive.
+      deployed_env_vars = _deployed_env_vars(agent_config)
+      if 'GOOGLE_API_KEY' in env_vars:
+        click.secho(
+            'Ignoring GOOGLE_API_KEY in .env as `--api_key` was'
+            ' explicitly passed and takes precedence',
+            fg='yellow',
+        )
+      elif 'GOOGLE_API_KEY' in deployed_env_vars:
+        click.secho(
+            'Ignoring GOOGLE_API_KEY in agent platform config env_vars as'
+            ' `--api_key` was explicitly passed and takes precedence',
+            fg='yellow',
+        )
+      deployed_env_vars['GOOGLE_GENAI_USE_ENTERPRISE'] = '1'
+      deployed_env_vars['GOOGLE_API_KEY'] = api_key
+    elif not project:
+      if 'GOOGLE_API_KEY' in env_vars:
+        api_key = env_vars['GOOGLE_API_KEY']
+        click.echo(f'api_key set by GOOGLE_API_KEY in {env_file}')
     if otel_to_cloud:
       # Merge into the env_vars being deployed (from .env or the config file)
       # so the user's own variables survive.
-      deployed_env_vars = agent_config['env_vars'] or {}
-      agent_config['env_vars'] = deployed_env_vars
+      deployed_env_vars = _deployed_env_vars(agent_config)
       if 'GOOGLE_CLOUD_AGENT_ENGINE_ENABLE_TELEMETRY' in deployed_env_vars:
         click.secho(
             'Ignoring GOOGLE_CLOUD_AGENT_ENGINE_ENABLE_TELEMETRY in env_vars'

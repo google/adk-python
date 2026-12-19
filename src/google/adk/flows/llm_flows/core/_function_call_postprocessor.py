@@ -26,8 +26,8 @@ from ....models.llm_request import LlmRequest
 from ....utils.context_utils import Aclosing
 from ....workflow._errors import NodeInterruptedError
 from ..prompt import _schema as _output_schema_processor
-from ..tools._batch_executor import _pop_kept_function_response_event
 from ..tools._batch_executor import is_aborting
+from ..tools._batch_executor import pop_kept_function_response_event
 from ..tools._batch_executor import pop_plain_response_event
 from ._utils import require_agent as _require_agent
 
@@ -44,7 +44,7 @@ def get_agent_to_run(
 
   from google.adk.agents.llm_agent import LlmAgent
 
-  from ..extensions._agent_transfer import _get_transfer_targets
+  from ..extensions._agent_transfer import get_transfer_targets
 
   # Restrict transfers to declared targets (or itself) to prevent
   # unauthorized escalation. The agent that runs is taken from those
@@ -54,7 +54,7 @@ def get_agent_to_run(
   if isinstance(agent, LlmAgent):
     if agent_name == agent.name:
       return agent
-    for target in _get_transfer_targets(agent):
+    for target in get_transfer_targets(agent):
       if target.name == agent_name:
         return target
     raise ValueError(
@@ -93,7 +93,7 @@ async def postprocess_handle_function_calls_async(
         invocation_context, function_call_event, llm_request.tools_dict
     )
   except (Exception, NodeInterruptedError) as e:
-    kept_event = _pop_kept_function_response_event(e)
+    kept_event = pop_kept_function_response_event(e)
     if kept_event is not None:
       if is_aborting(invocation_context):
         _stash_event_for_abort(invocation_context, kept_event)

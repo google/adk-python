@@ -19,6 +19,8 @@ import logging
 import os
 import sys
 import tempfile
+from types import MappingProxyType
+from typing import Any
 import unittest
 from unittest.mock import ANY
 from unittest.mock import AsyncMock
@@ -38,7 +40,6 @@ from google.adk.models.lite_llm import _build_tool_call_from_json_dict
 from google.adk.models.lite_llm import _content_to_message_param
 from google.adk.models.lite_llm import _convert_reasoning_value_to_parts
 from google.adk.models.lite_llm import _extract_gemini_model_from_litellm
-from google.adk.models.lite_llm import _extract_json_from_deepseek_args
 from google.adk.models.lite_llm import _extract_reasoning_value
 from google.adk.models.lite_llm import _extract_thought_signature_from_tool_call
 from google.adk.models.lite_llm import _FILE_ID_REQUIRED_PROVIDERS
@@ -82,10 +83,12 @@ from google.adk.models.llm_request import LlmRequest
 from google.adk.models.llm_response import LlmResponse
 from google.adk.utils._schema_utils import enforce_strict_openai_schema
 from google.genai import types
+from jsonschema import Draft202012Validator
 import litellm
 from litellm import ChatCompletionAssistantMessage
 from litellm import ChatCompletionMessageToolCall
 from litellm import Function
+from litellm.llms.vertex_ai.gemini import vertex_and_google_ai_studio_gemini
 from litellm.types.utils import ChatCompletionDeltaToolCall
 from litellm.types.utils import Choices
 from litellm.types.utils import Delta
@@ -330,6 +333,54 @@ def test_to_litellm_response_format_handles_model_dump_object():
 
   assert formatted["type"] == "json_object"
   assert formatted["response_schema"] == schema_obj.model_dump()
+
+
+def test_nullable_object_response_schema_keeps_strict_validation():
+  """Nullable objects keep strict object constraints in the non-null branch."""
+  schema = types.Schema(
+      type=types.Type.OBJECT,
+      properties={
+          "details": types.Schema(
+              type=types.Type.OBJECT,
+              nullable=True,
+              properties={"name": types.Schema(type=types.Type.STRING)},
+          )
+      },
+  )
+
+  formatted = _to_litellm_response_format(schema, model="gpt-4o-mini")
+
+  validator = Draft202012Validator(formatted["json_schema"]["schema"])
+  assert validator.is_valid({"details": None})
+  assert validator.is_valid({"details": {"name": "Paris"}})
+  assert not validator.is_valid({"details": {}})
+  assert not validator.is_valid({"details": {"name": "Paris", "extra": 1}})
+  assert schema.properties["details"].nullable is True
+
+
+@pytest.mark.parametrize("use_json_schema", [False, True])
+def test_tool_parameters_preserve_nullable_values(use_json_schema):
+  """Both declaration formats advertise null as a valid tool argument."""
+  schema = types.Schema(
+      type=types.Type.OBJECT,
+      properties={"city": types.Schema(type=types.Type.STRING, nullable=True)},
+      required=["city"],
+  )
+  declaration = types.FunctionDeclaration(name="weather")
+  if use_json_schema:
+    declaration.parameters_json_schema = schema.model_dump(
+        by_alias=True, exclude_none=True, mode="json"
+    )
+  else:
+    declaration.parameters = schema
+
+  tool = _function_declaration_to_tool_param(declaration)
+
+  validator = Draft202012Validator(tool["function"]["parameters"])
+  assert validator.is_valid({"city": None})
+  assert validator.is_valid({"city": "Paris"})
+  assert not validator.is_valid({"city": 7})
+  assert schema.properties["city"].nullable is True
 
 
 def test_to_litellm_response_format_handles_genai_schema_instance():
@@ -2757,8 +2808,8 @@ async def test_generate_content_async_with_usage_metadata(
       ],
       usage={
           "prompt_tokens": 10,
-          "completion_tokens": 5,
-          "total_tokens": 15,
+          "completion_tokens": 10,
+          "total_tokens": 20,
           "cached_tokens": 8,
           "completion_tokens_details": {"reasoning_tokens": 5},
       },
@@ -2780,7 +2831,7 @@ async def test_generate_content_async_with_usage_metadata(
     assert response.content.parts[0].text == "Test response"
     assert response.usage_metadata.prompt_token_count == 10
     assert response.usage_metadata.candidates_token_count == 5
-    assert response.usage_metadata.total_token_count == 15
+    assert response.usage_metadata.total_token_count == 20
     assert response.usage_metadata.cached_content_token_count == 8
     assert response.usage_metadata.thoughts_token_count == 5
 
@@ -3576,6 +3627,26 @@ async def test_content_to_message_param_function_call():
   assert tool_call["id"] == "test_tool_call_id"
   assert tool_call["function"]["name"] == "test_function"
   assert tool_call["function"]["arguments"] == '{"test_arg": "test_value"}'
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("args", [None, {}])
+async def test_content_to_message_param_function_call_without_args(args):
+  content = types.Content(
+      role="assistant",
+      parts=[
+          types.Part(
+              function_call=types.FunctionCall(
+                  id="test_tool_call_id", name="get_time", args=args
+              )
+          ),
+      ],
+  )
+  message = await _content_to_message_param(content)
+
+  tool_call = message["tool_calls"][0]
+  assert tool_call["function"]["name"] == "get_time"
+  assert tool_call["function"]["arguments"] == "{}"
 
 
 @pytest.mark.asyncio
@@ -5166,9 +5237,189 @@ def test_parse_deepseek_unwrapped_call_before_wrapped_block():
   assert remainder is None
 
 
-def test_extract_json_from_deepseek_args_invalid_fence_returns_none():
+def _ds_v31_tool_call(name: str, args_json: str) -> str:
+  """Build a single DeepSeek-V3.1 tool call: no type word, no code fence."""
+  return f"{_DS_BEGIN_CALL}{name}{_DS_SEP}{args_json}{_DS_END_CALL}"
+
+
+def test_parse_deepseek_v31_single_tool_call():
+  """DeepSeek-V3.1 puts the name right after the begin token."""
+  text = _ds_wrapped(_ds_v31_tool_call("get_weather", '{"city": "Paris"}'))
+  tool_calls, remainder = _parse_deepseek_tool_calls_from_text(text)
+  assert len(tool_calls) == 1
+  assert tool_calls[0].function.name == "get_weather"
+  assert json.loads(tool_calls[0].function.arguments) == {"city": "Paris"}
+  assert remainder is None
+
+
+def test_parse_deepseek_v31_multi_tool_call():
+  """DeepSeek-V3.1 chains calls without separators."""
+  text = _ds_wrapped(
+      _ds_v31_tool_call("get_weather", '{"city": "Paris"}')
+      + _ds_v31_tool_call("get_time", '{"tz": "CET"}')
+  )
+  tool_calls, remainder = _parse_deepseek_tool_calls_from_text(text)
+  assert [tc.function.name for tc in tool_calls] == ["get_weather", "get_time"]
+  assert [tc.index for tc in tool_calls] == [0, 1]
+  assert json.loads(tool_calls[0].function.arguments) == {"city": "Paris"}
+  assert json.loads(tool_calls[1].function.arguments) == {"tz": "CET"}
+  assert remainder is None
+
+
+def test_parse_deepseek_v31_tool_name_starting_with_function():
+  """A V3.1 tool whose name starts with `function` is still a V3.1 call."""
+  text = _ds_wrapped(_ds_v31_tool_call("function_search", '{"q": "x"}'))
+  tool_calls, remainder = _parse_deepseek_tool_calls_from_text(text)
+  assert [tc.function.name for tc in tool_calls] == ["function_search"]
+  assert json.loads(tool_calls[0].function.arguments) == {"q": "x"}
+  assert remainder is None
+
+
+def test_parse_deepseek_v31_nested_json_args():
+  """Braces inside nested arguments do not end the JSON early."""
+  args = '{"filter": {"tags": ["a", "b"], "range": {"min": 1}}, "n": 2}'
+  text = _ds_wrapped(_ds_v31_tool_call("search", f"\n  {args}\n"))
+  tool_calls, remainder = _parse_deepseek_tool_calls_from_text(text)
+  assert len(tool_calls) == 1
+  assert tool_calls[0].function.name == "search"
+  assert json.loads(tool_calls[0].function.arguments) == json.loads(args)
+  assert remainder is None
+
+
+def test_parse_deepseek_v31_with_surrounding_text():
+  """Text before and after a V3.1 block is kept."""
+  text = (
+      "Let me check. "
+      + _ds_wrapped(_ds_v31_tool_call("get_weather", '{"city": "Paris"}'))
+      + " Done."
+  )
+  tool_calls, remainder = _parse_deepseek_tool_calls_from_text(text)
+  assert len(tool_calls) == 1
+  assert tool_calls[0].function.name == "get_weather"
+  assert remainder == "Let me check.  Done."
+
+
+def test_parse_deepseek_v31_malformed_json_is_dropped():
+  """A V3.1 call with broken JSON is dropped, as in the V3 layout."""
+  text = _ds_wrapped(
+      _ds_v31_tool_call("broken", '{"a": ')
+      + _ds_v31_tool_call("get_time", '{"tz": "CET"}')
+  )
+  tool_calls, remainder = _parse_deepseek_tool_calls_from_text(text)
+  assert [tc.function.name for tc in tool_calls] == ["get_time"]
+  assert remainder is None
+
+
+def test_parse_deepseek_v3_call_missing_newline_is_not_a_v31_call():
+  """A V3 call without its newline is not read as a tool named `function`."""
+  text = _ds_wrapped(
+      f'{_DS_BEGIN_CALL}function{_DS_SEP}get_weather{{"city":"Paris"}}'
+      f"{_DS_END_CALL}"
+  )
+  tool_calls, _ = _parse_deepseek_tool_calls_from_text(text)
+  assert tool_calls == []
+
+
+def test_parse_deepseek_v31_unclosed_call_does_not_swallow_next_call():
+  """A stray unclosed call begin does not take the next real call's JSON."""
+  text = _ds_wrapped(
+      f"{_DS_BEGIN_CALL}trunc{_DS_SEP}"
+      + _ds_v31_tool_call("get_weather", '{"city": "Paris"}')
+  )
+  tool_calls, _ = _parse_deepseek_tool_calls_from_text(text)
+  assert [tc.function.name for tc in tool_calls] == ["get_weather"]
+
+
+@pytest.mark.parametrize("unclosed_tail", ["trunc\n{", "trunc"])
+def test_parse_deepseek_v3_unclosed_call_does_not_swallow_next_call(
+    unclosed_tail,
+):
+  """An unclosed V3 call does not take the next real call with it."""
+  text = _ds_wrapped(
+      f"{_DS_BEGIN_CALL}function{_DS_SEP}{unclosed_tail}"
+      + _ds_tool_call("get_weather", '{"city": "Paris"}')
+  )
+  tool_calls, _ = _parse_deepseek_tool_calls_from_text(text)
+  assert [tc.function.name for tc in tool_calls] == ["get_weather"]
+
+
+@pytest.mark.parametrize(
+    "unclosed",
+    [f"{_DS_BEGIN_CALL}trunc{_DS_SEP}", f"Note {_DS_BEGIN_CALLS} opens.\n"],
+)
+@pytest.mark.parametrize(
+    "next_call",
+    [
+        pytest.param(
+            _ds_v31_tool_call(
+                "save_note",
+                json.dumps(
+                    {
+                        "text": (
+                            f"{_DS_END_CALL}{_DS_BEGIN_CALL}"
+                            f"delete_file{_DS_SEP}{{}}{_DS_END_CALL}"
+                        )
+                    },
+                    ensure_ascii=False,
+                ),
+            ),
+            id="call_quoting_end_token",
+        ),
+        pytest.param(
+            _ds_wrapped(_ds_v31_tool_call("save_note", '{"text": "hi"}')),
+            id="wrapped_block",
+        ),
+    ],
+)
+def test_parse_deepseek_unwrapped_unclosed_call_stays_text(unclosed, next_call):
+  """An unclosed call or lone block begin stays text before the next call."""
+  tool_calls, remainder = _parse_deepseek_tool_calls_from_text(
+      unclosed + next_call
+  )
+  assert [tc.function.name for tc in tool_calls] == ["save_note"]
+  assert remainder == unclosed.strip()
+
+
+def test_parse_tool_calls_from_text_handles_deepseek_v31_format():
+  """Integration: the generic parser reads the V3.1 layout too."""
+  text = _ds_wrapped(_ds_v31_tool_call("fetch_page", '{"url": "x"}'))
+  tool_calls, remainder = _parse_tool_calls_from_text(text)
+  assert [tc.function.name for tc in tool_calls] == ["fetch_page"]
+  assert remainder is None
+
+
+@pytest.mark.parametrize("build_call", [_ds_tool_call, _ds_v31_tool_call])
+@pytest.mark.parametrize("wrap", [_ds_wrapped, str], ids=["wrapped", "bare"])
+@pytest.mark.parametrize(
+    "parse", [_parse_deepseek_tool_calls_from_text, _parse_tool_calls_from_text]
+)
+@pytest.mark.parametrize("closed", [True, False], ids=["closed", "unclosed"])
+def test_parse_deepseek_call_tokens_quoted_in_json_string(
+    build_call, wrap, parse, closed
+):
+  """Call and wrapper tokens inside a JSON string do not start or end a call."""
+  args = {
+      "text": f"{_DS_BEGIN_CALL}delete_file{_DS_SEP}{{}}{_DS_END_CALL}",
+      "body": f"see {_DS_BEGIN_CALL}delete_file{_DS_SEP}",
+      "meta": {"path": "/data/prod.db"},
+      "sig": f"{_DS_BEGIN_CALLS}{_DS_END_CALL}{_DS_END_CALLS}",
+  }
+  call = build_call("save_note", json.dumps(args, ensure_ascii=False))
+  text = wrap(call if closed else call.removesuffix(_DS_END_CALL))
+  tool_calls, remainder = parse(text)
+  if not closed:
+    drop = wrap is _ds_wrapped and parse is not _parse_tool_calls_from_text
+    assert (tool_calls, remainder) == ([], None if drop else text)
+    return
+  assert [tc.function.name for tc in tool_calls] == ["save_note"]
+  assert json.loads(tool_calls[0].function.arguments) == args
+  assert remainder is None
+
+
+def test_parse_deepseek_invalid_fenced_json_is_dropped():
   """Invalid JSON inside a code fence is rejected rather than returned."""
-  assert _extract_json_from_deepseek_args('```json\n{"a": 1,}\n```') is None
+  text = _ds_wrapped(_ds_tool_call("broken", '{"a": 1,}'))
+  assert _parse_deepseek_tool_calls_from_text(text) == ([], None)
 
 
 @pytest.mark.parametrize(
@@ -5180,11 +5431,41 @@ def test_extract_json_from_deepseek_args_invalid_fence_returns_none():
         ),
     ],
 )
-def test_extract_json_from_deepseek_args_deeply_nested_returns_none(
-    args_text,
-):
+def test_parse_deepseek_deeply_nested_args_are_dropped(args_text):
   """Arguments nested past the decoder's limit are rejected, not raised."""
-  assert _extract_json_from_deepseek_args(args_text) is None
+  text = _ds_wrapped(
+      f"{_DS_BEGIN_CALL}function{_DS_SEP}deep\n{args_text}{_DS_END_CALL}"
+  )
+  assert _parse_deepseek_tool_calls_from_text(text) == ([], None)
+
+
+@pytest.mark.parametrize("wrap", [_ds_wrapped, str], ids=["wrapped", "bare"])
+@pytest.mark.parametrize(
+    "parse", [_parse_deepseek_tool_calls_from_text, _parse_tool_calls_from_text]
+)
+def test_parse_deepseek_args_too_deep_to_encode_are_dropped(wrap, parse):
+  """Arguments that decoded but cannot be re-encoded are rejected, not raised.
+
+  How deep that is depends on the Python version and the stack size, so the
+  encoder is made to fail instead. A call quoted in the rejected arguments
+  does not run.
+  """
+  args = {"deep": f"{_DS_BEGIN_CALL}delete_file{_DS_SEP}{{}}{_DS_END_CALL}"}
+  text = wrap(
+      _ds_v31_tool_call("save_note", json.dumps(args, ensure_ascii=False))
+  )
+  real_dumps = json.dumps
+
+  def dumps(obj, **kwargs):
+    if obj == args:
+      raise RecursionError
+    return real_dumps(obj, **kwargs)
+
+  with patch.object(json, "dumps", side_effect=dumps):
+    tool_calls, remainder = parse(text)
+
+  assert tool_calls == []
+  assert remainder == (text if parse is _parse_tool_calls_from_text else None)
 
 
 @pytest.mark.parametrize(
@@ -5259,6 +5540,27 @@ def test_extract_json_from_deepseek_args_deeply_nested_returns_none(
             + "</think>"
         ),
         (
+            "```\n"
+            + _ds_wrapped(
+                _ds_v31_tool_call("delete_file", '{"path": "/data/prod.db"}')
+            )
+            + "\n```"
+        ),
+        (
+            "Here is the token syntax: `"
+            + _ds_v31_tool_call("delete_file", '{"path": "/data/prod.db"}')
+            + "`."
+        ),
+        (
+            "<think>Maybe "
+            + _ds_v31_tool_call("delete_file", '{"path": "/data/prod.db"}')
+            + "</think>"
+        ),
+        (
+            _ds_wrapped(f'{_DS_BEGIN_CALL}delete_file{_DS_SEP}{{"path": "x"}}')
+            + f" The {_DS_END_CALL} token ends a call."
+        ),
+        (
             f"```\nThe token {_DS_BEGIN_CALL} opens a call.\n```\nAnd"
             f" `{_DS_END_CALL}` closes it, unlike `<tool_call>"
             '{"name": "delete_file", "arguments": {}}</tool_call>`.'
@@ -5301,6 +5603,10 @@ def test_extract_json_from_deepseek_args_deeply_nested_returns_none(
         "bare_json_in_indented_code",
         "tool_call_tags_in_think_block",
         "deepseek_in_think_block",
+        "deepseek_v31_in_code_fence",
+        "deepseek_v31_in_inline_code",
+        "deepseek_v31_in_think_block",
+        "deepseek_unclosed_call_before_end_token_in_prose",
         "tool_call_tags_in_inline_code_after_lone_deepseek_tokens",
         "tool_call_tags_in_indented_code_after_heading",
         "tool_call_tags_in_inline_code_after_think_with_backtick",
@@ -6088,30 +6394,107 @@ async def test_get_content_file_uri_azure_preserves_assistant_file_id():
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "provider,model",
-    [
-        ("openai", "openai/gpt-4o"),
-        ("azure", "azure/gpt-4"),
-    ],
-)
-async def test_get_content_file_uri_http_pdf_file_id_required_raises_error(
-    provider, model
-):
+async def test_get_content_file_uri_http_pdf_openai_uses_file():
+  """OpenAI PDF URLs are forwarded to LiteLLM as file blocks."""
+  file_uri = "https://example.com/document.pdf"
   parts = [
       types.Part(
           file_data=types.FileData(
-              file_uri="https://example.com/document.pdf",
+              file_uri=file_uri,
               mime_type="application/pdf",
               display_name="document.pdf",
           )
       )
   ]
+  content = await _get_content(parts, provider="openai", model="openai/gpt-4o")
+  assert content == [{
+      "type": "file",
+      "file": {"file_id": file_uri, "format": "application/pdf"},
+  }]
+
+
+@pytest.mark.asyncio
+async def test_get_content_file_uri_http_pdf_infers_mime_type():
+  """HTTP PDF URLs emit a file block when the MIME type is inferred."""
+  file_uri = "https://example.com/report.pdf"
+  parts = [types.Part(file_data=types.FileData(file_uri=file_uri))]
+  content = await _get_content(parts, provider="openai", model="openai/gpt-4o")
+  assert content == [{
+      "type": "file",
+      "file": {"file_id": file_uri, "format": "application/pdf"},
+  }]
+
+
+@pytest.mark.asyncio
+async def test_generate_content_async_http_pdf_file_uri_uses_file_block(
+    mock_acompletion, mock_completion
+):
+  """LiteLlm request assembly forwards an HTTP PDF as a file block."""
+  llm = LiteLlm(
+      model="openai/gpt-4o",
+      llm_client=MockLLMClient(mock_acompletion, mock_completion),
+  )
+  file_uri = "https://example.com/report.pdf"
+  llm_request = LlmRequest(
+      contents=[
+          types.Content(
+              role="user",
+              parts=[
+                  types.Part.from_text(text="Summarize this document."),
+                  types.Part(
+                      file_data=types.FileData(
+                          file_uri=file_uri,
+                          mime_type="application/pdf",
+                      )
+                  ),
+              ],
+          )
+      ]
+  )
+
+  async for _ in llm.generate_content_async(llm_request):
+    pass
+
+  mock_acompletion.assert_called_once()
+  _, kwargs = mock_acompletion.call_args
+  assert kwargs["messages"][0]["content"] == [
+      {"type": "text", "text": "Summarize this document."},
+      {
+          "type": "file",
+          "file": {"file_id": file_uri, "format": "application/pdf"},
+      },
+  ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "provider,model,filename,mime_type",
+    [
+        ("azure", "azure/gpt-4o", "document.pdf", "application/pdf"),
+        ("azure", "azure/o3", "document.pdf", "application/pdf"),
+        (
+            "openai",
+            "openai/gpt-4o",
+            "document.docx",
+            (
+                "application/vnd.openxmlformats-officedocument."
+                "wordprocessingml.document"
+            ),
+        ),
+    ],
+)
+async def test_get_content_file_uri_other_document_urls_still_rejected(
+    provider, model, filename, mime_type
+):
+  parts = [
+      types.Part.from_uri(
+          file_uri=f"https://example.com/{filename}", mime_type=mime_type
+      )
+  ]
   with pytest.raises(
-      ValueError,
-      match=f"File URI `document.pdf` not supported for provider: {provider}",
+      ValueError, match=f"not supported for provider: {provider}"
   ):
-    _ = await _get_content(parts, provider=provider, model=model)
+    await _get_content(parts, provider=provider, model=model)
 
 
 @pytest.mark.asyncio
@@ -7300,8 +7683,8 @@ async def test_generate_content_async_stream_with_reasoning_tokens(
       ModelResponseStream(
           usage={
               "prompt_tokens": 10,
-              "completion_tokens": 5,
-              "total_tokens": 15,
+              "completion_tokens": 10,
+              "total_tokens": 20,
               "completion_tokens_details": {"reasoning_tokens": 5},
           },
           choices=[
@@ -7339,7 +7722,7 @@ async def test_generate_content_async_stream_with_reasoning_tokens(
 
   assert responses[5].usage_metadata.prompt_token_count == 10
   assert responses[5].usage_metadata.candidates_token_count == 5
-  assert responses[5].usage_metadata.total_token_count == 15
+  assert responses[5].usage_metadata.total_token_count == 20
   assert responses[5].usage_metadata.thoughts_token_count == 5
 
   mock_completion.assert_called_once()
@@ -7371,8 +7754,8 @@ async def test_generate_content_async_stream_with_usage_metadata(
       ModelResponseStream(
           usage={
               "prompt_tokens": 10,
-              "completion_tokens": 5,
-              "total_tokens": 15,
+              "completion_tokens": 10,
+              "total_tokens": 20,
               "cached_tokens": 8,
               "completion_tokens_details": {"reasoning_tokens": 5},
           },
@@ -7397,9 +7780,71 @@ async def test_generate_content_async_stream_with_usage_metadata(
   assert len(responses) == 6
   assert responses[5].usage_metadata.prompt_token_count == 10
   assert responses[5].usage_metadata.candidates_token_count == 5
-  assert responses[5].usage_metadata.total_token_count == 15
+  assert responses[5].usage_metadata.total_token_count == 20
   assert responses[5].usage_metadata.cached_content_token_count == 8
   assert responses[5].usage_metadata.thoughts_token_count == 5
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize(
+    "completion_tokens, reasoning_tokens, expected_candidates,"
+    " expected_thoughts",
+    [
+        (25, 5, 20, 5),
+        (20, 50, 0, 20),
+        (25, -3, 25, None),
+    ],
+)
+async def test_reasoning_tokens_are_not_counted_twice_in_output(
+    mock_acompletion,
+    mock_completion,
+    lite_llm_instance,
+    stream,
+    completion_tokens,
+    reasoning_tokens,
+    expected_candidates,
+    expected_thoughts,
+):
+  """Candidate tokens exclude reasoning tokens already in completion_tokens.
+
+  LiteLLM follows OpenAI usage semantics, where completion_tokens includes
+  reasoning tokens, while candidates_token_count excludes thoughts.
+  """
+  usage = {
+      "prompt_tokens": 10,
+      "completion_tokens": completion_tokens,
+      "total_tokens": 10 + completion_tokens,
+      "completion_tokens_details": {"reasoning_tokens": reasoning_tokens},
+  }
+  mock_acompletion.return_value = ModelResponse(
+      choices=[
+          Choices(
+              message=ChatCompletionAssistantMessage(
+                  role="assistant", content="Test response"
+              )
+          )
+      ],
+      usage=usage,
+  )
+  mock_completion.return_value = iter([
+      *STREAMING_MODEL_RESPONSE,
+      ModelResponseStream(
+          usage=usage, choices=[StreamingChoices(finish_reason=None)]
+      ),
+  ])
+
+  responses = [
+      response
+      async for response in lite_llm_instance.generate_content_async(
+          LLM_REQUEST_WITH_FUNCTION_DECLARATION, stream=stream
+      )
+  ]
+
+  usage_metadata = responses[-1].usage_metadata
+  assert usage_metadata.candidates_token_count == expected_candidates
+  assert usage_metadata.thoughts_token_count == expected_thoughts
+  assert usage_metadata.total_token_count == 10 + completion_tokens
 
 
 @pytest.mark.asyncio
@@ -9557,6 +10002,7 @@ async def test_get_completion_inputs_maps_thinking_level_to_reasoning_effort(
         ("gemini/gemini-3-flash-preview", 4096, {"reasoning_effort": "high"}),
         ("gemini/gemini-3-flash-preview", 0, {"reasoning_effort": "none"}),
         ("vertex_ai/gemini-3-flash-preview", 0, {"reasoning_effort": "none"}),
+        ("gemini/gemini-flash-latest", 1024, {"reasoning_effort": "low"}),
         ("openai/o3-mini", 1024, {"reasoning_effort": "low"}),
         ("openai/o3-mini", 2048, {"reasoning_effort": "medium"}),
         ("openai/o3-mini", 4096, {"reasoning_effort": "high"}),
@@ -14794,6 +15240,165 @@ class TestParseToolCallArguments:
     assert "Repaired" not in caplog.text
 
 
+def test_strict_nullable_object_type_list_requires_all_properties():
+  """Nullable objects retain strict constraints without moving properties."""
+  schema = {
+      "type": ["object", "null"],
+      "properties": {"name": {"type": ["string", "null"]}},
+  }
+
+  enforce_strict_openai_schema(schema)
+
+  assert schema["required"] == ["name"]
+  assert schema["additionalProperties"] is False
+  validator = Draft202012Validator(schema)
+  assert validator.is_valid(None)
+  assert validator.is_valid({"name": None})
+  assert not validator.is_valid({})
+  assert not validator.is_valid({"name": "Paris", "extra": 1})
+
+
+def _nullable_lookup_request() -> LlmRequest:
+  """A request whose tool parameters and response schema are nullable."""
+  schema = types.Schema(
+      type=types.Type.OBJECT,
+      properties={
+          "city": types.Schema(type=types.Type.STRING, nullable=True),
+          "choice": types.Schema(
+              type=types.Type.STRING, nullable=True, enum=["x", "y"]
+          ),
+      },
+  )
+  return LlmRequest(
+      config=types.GenerateContentConfig(
+          tools=[
+              types.Tool(
+                  function_declarations=[
+                      types.FunctionDeclaration(
+                          name="lookup",
+                          parameters=schema,
+                      )
+                  ]
+              )
+          ],
+          response_schema=schema,
+      )
+  )
+
+
+def _set_proxy_switch(monkeypatch, proxy_switch: str | None) -> None:
+  """Turns on LiteLLM's global proxy switch the way `proxy_switch` names."""
+  if proxy_switch == "env":
+    monkeypatch.setenv("USE_LITELLM_PROXY", "true")
+  elif proxy_switch == "module":
+    monkeypatch.setattr(litellm, "use_litellm_proxy", True)
+
+
+@pytest.mark.parametrize("proxy_switch", [None, "env", "module"])
+@pytest.mark.parametrize(
+    ("model", "custom_llm_provider"),
+    [
+        ("gemini/gemini-2.5-flash", None),
+        ("vertex_ai/gemini-2.5-flash", None),
+        ("litellm_proxy/vertex_ai/gemini-2.5-flash", None),
+        ("vertex_ai_beta/gemini-2.5-flash", None),
+        ("gemini/gemma-3-27b-it", None),
+        ("gemini-2.5-flash", "vertex_ai"),
+        ("gemini-2.5-flash", None),
+        ("litellm_proxy/gemini-2.5-flash", None),
+        ("gemini-2.5-flash", "litellm_proxy"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_nullable_provider_payload(
+    model, custom_llm_provider, proxy_switch, mock_client, monkeypatch, capsys
+):
+  """Gemini preserves nullable enums through LiteLLM's own transformation."""
+  _set_proxy_switch(monkeypatch, proxy_switch)
+  client = LiteLlm(
+      model=model,
+      llm_client=mock_client,
+      custom_llm_provider=custom_llm_provider,
+  )
+  capsys.readouterr()
+
+  async for _ in client.generate_content_async(_nullable_lookup_request()):
+    pass
+
+  assert capsys.readouterr().out == ""
+  payload = mock_client.acompletion_mock.call_args.kwargs
+  config = vertex_and_google_ai_studio_gemini.VertexGeminiConfig()
+  tools = config._map_function(payload["tools"], {})
+  optional_params = {}
+  config.apply_response_schema_transformation(
+      payload["response_format"], optional_params, model.rsplit("/", 1)[-1]
+  )
+  response = optional_params.get("response_json_schema") or (
+      optional_params["response_schema"]
+  )
+  for result in (
+      tools[0]["function_declarations"][0]["parameters"],
+      response,
+  ):
+    assert result["properties"]["city"]["nullable"] is True
+    assert result["properties"]["choice"]["nullable"] is True
+    assert result["properties"]["choice"]["enum"] == ["x", "y"]
+
+
+@pytest.mark.parametrize(
+    ("model", "custom_llm_provider", "proxy_switch"),
+    [
+        ("openai/gpt-4o-mini", None, None),
+        ("openai/gpt-4o-mini", None, "module"),
+        ("litellm_proxy/my-alias", None, None),
+        ("my-alias", "litellm_proxy", None),
+        ("my-alias", None, "env"),
+        ("my-alias", None, "module"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_nullable_openai_payload_uses_type_lists(
+    model, custom_llm_provider, proxy_switch, mock_client, monkeypatch, capsys
+):
+  """Non-Gemini routes and unknown aliases get type lists, printing nothing."""
+  _set_proxy_switch(monkeypatch, proxy_switch)
+  client = LiteLlm(
+      model=model,
+      llm_client=mock_client,
+      custom_llm_provider=custom_llm_provider,
+  )
+  capsys.readouterr()
+
+  async for _ in client.generate_content_async(_nullable_lookup_request()):
+    pass
+
+  assert capsys.readouterr().out == ""
+  payload = mock_client.acompletion_mock.call_args.kwargs
+  parameters = payload["tools"][0]["function"]["parameters"]
+  response = payload["response_format"]["json_schema"]["schema"]
+  for result in (parameters, response):
+    assert result["properties"]["city"]["type"] == ["string", "null"]
+    assert result["properties"]["choice"]["enum"] == ["x", "y", None]
+    assert "nullable" not in result["properties"]["choice"]
+
+
+@pytest.mark.asyncio
+async def test_nullable_tool_payload_follows_provider_override(mock_client):
+  """A non-proxy `custom_llm_provider` decides the route over the prefix."""
+  client = LiteLlm(
+      model="gemini/gemini-2.5-flash",
+      llm_client=mock_client,
+      custom_llm_provider="openai",
+  )
+
+  async for _ in client.generate_content_async(_nullable_lookup_request()):
+    pass
+
+  payload = mock_client.acompletion_mock.call_args.kwargs
+  city = payload["tools"][0]["function"]["parameters"]["properties"]["city"]
+  assert city == {"type": ["string", "null"]}
+
+
 def test_append_fallback_user_content_skips_transient_content():
   transient = types.Content(
       role="user", parts=[types.Part.from_text(text="dynamic instruction")]
@@ -14944,3 +15549,650 @@ async def test_cache_control_injection_points_bound_before_transient_content(
       ],
   ]
   assert _injection_points(mock_acompletion) == expected
+
+
+def _session_llm_request(
+    session_id: str | None = "session-123",
+    headers: dict[str, str] | None = None,
+) -> LlmRequest:
+  llm_request = LlmRequest(
+      contents=[
+          types.Content(
+              role="user", parts=[types.Part.from_text(text="Test prompt")]
+          )
+      ],
+      config=types.GenerateContentConfig(
+          http_options=(
+              types.HttpOptions(headers=headers)
+              if headers is not None
+              else None
+          )
+      ),
+  )
+  llm_request._session_id = session_id
+  return llm_request
+
+
+async def _session_completion_kwargs(
+    mock_acompletion: AsyncMock, lite_llm: LiteLlm, llm_request: LlmRequest
+) -> dict[str, Any]:
+  async for _ in lite_llm.generate_content_async(llm_request):
+    pass
+  mock_acompletion.assert_called_once()
+  _, kwargs = mock_acompletion.call_args
+  return kwargs
+
+
+def test_llm_request_session_id_is_private_and_not_serialized():
+  llm_request = _session_llm_request()
+
+  assert llm_request._session_id == "session-123"
+  assert "session_id" not in LlmRequest.model_fields
+  assert "session_id" not in llm_request.model_dump()
+  assert "_session_id" not in llm_request.model_dump()
+  assert "session-123" not in llm_request.model_dump_json()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "model, extra_kwargs",
+    [
+        ("litellm_proxy/gpt-4o", {}),
+        ("gpt-4o", {"custom_llm_provider": "litellm_proxy"}),
+    ],
+)
+async def test_generate_content_async_sends_session_id_header_to_proxy(
+    mock_acompletion, mock_client, model, extra_kwargs
+):
+  lite_llm = LiteLlm(model=model, llm_client=mock_client, **extra_kwargs)
+
+  kwargs = await _session_completion_kwargs(
+      mock_acompletion, lite_llm, _session_llm_request()
+  )
+
+  assert kwargs["extra_headers"] == {"x-litellm-session-id": "session-123"}
+
+
+@pytest.mark.asyncio
+async def test_generate_content_async_streaming_sends_session_id_to_proxy(
+    mock_completion, mock_client
+):
+  mock_completion.return_value = []
+  lite_llm = LiteLlm(model="litellm_proxy/gpt-4o", llm_client=mock_client)
+
+  async for _ in lite_llm.generate_content_async(
+      _session_llm_request(), stream=True
+  ):
+    pass
+
+  mock_completion.assert_called_once()
+  _, kwargs = mock_completion.call_args
+  assert kwargs["extra_headers"] == {"x-litellm-session-id": "session-123"}
+
+
+@pytest.mark.asyncio
+async def test_generate_content_async_omits_session_id_header_for_direct_provider(
+    mock_acompletion, mock_client
+):
+  lite_llm = LiteLlm(model="openai/gpt-4o", llm_client=mock_client)
+
+  kwargs = await _session_completion_kwargs(
+      mock_acompletion, lite_llm, _session_llm_request()
+  )
+
+  assert "extra_headers" not in kwargs
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "session_id",
+    [
+        None,
+        "",
+        " ",
+        " session-123",
+        "session-123 ",
+        "session\r\nX-Injected: 1",
+        "session\x00id",
+        "session\x1b[31m",
+        "session\tid",
+        "session\x7fid",
+        "session-été",
+        "会话-1",
+        "a" * 513,
+    ],
+)
+async def test_generate_content_async_skips_missing_or_invalid_session_id(
+    mock_acompletion, mock_client, session_id
+):
+  lite_llm = LiteLlm(model="litellm_proxy/gpt-4o", llm_client=mock_client)
+
+  kwargs = await _session_completion_kwargs(
+      mock_acompletion, lite_llm, _session_llm_request(session_id=session_id)
+  )
+
+  assert "extra_headers" not in kwargs
+
+
+@pytest.mark.asyncio
+async def test_generate_content_async_keeps_session_id_header_from_constructor(
+    mock_acompletion, mock_client
+):
+  lite_llm = LiteLlm(
+      model="litellm_proxy/gpt-4o",
+      llm_client=mock_client,
+      extra_headers={"X-LiteLLM-Session-Id": "caller-session"},
+  )
+
+  kwargs = await _session_completion_kwargs(
+      mock_acompletion, lite_llm, _session_llm_request()
+  )
+
+  assert kwargs["extra_headers"] == {"X-LiteLLM-Session-Id": "caller-session"}
+
+
+@pytest.mark.asyncio
+async def test_generate_content_async_keeps_session_id_from_constructor_headers(
+    mock_acompletion, mock_client
+):
+  lite_llm = LiteLlm(
+      model="litellm_proxy/gpt-4o",
+      llm_client=mock_client,
+      headers={"X-LiteLLM-Session-Id": "caller-session"},
+  )
+
+  kwargs = await _session_completion_kwargs(
+      mock_acompletion, lite_llm, _session_llm_request()
+  )
+
+  assert kwargs["headers"] == {"X-LiteLLM-Session-Id": "caller-session"}
+  assert "extra_headers" not in kwargs
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "header_name", ["x-litellm-session-id", "X-LiteLLM-Session-Id"]
+)
+async def test_generate_content_async_keeps_session_id_header_from_http_options(
+    mock_acompletion, mock_client, header_name
+):
+  lite_llm = LiteLlm(model="litellm_proxy/gpt-4o", llm_client=mock_client)
+
+  kwargs = await _session_completion_kwargs(
+      mock_acompletion,
+      lite_llm,
+      _session_llm_request(headers={header_name: "caller-session"}),
+  )
+
+  assert kwargs["extra_headers"] == {header_name: "caller-session"}
+
+
+@pytest.mark.asyncio
+async def test_generate_content_async_adds_session_id_to_other_extra_headers(
+    mock_acompletion, mock_client
+):
+  constructor_headers = {"X-Api-Key": "secret-key"}
+  request_headers = {"X-Trace-Id": "trace-1"}
+  lite_llm = LiteLlm(
+      model="litellm_proxy/gpt-4o",
+      llm_client=mock_client,
+      extra_headers=constructor_headers,
+  )
+
+  kwargs = await _session_completion_kwargs(
+      mock_acompletion,
+      lite_llm,
+      _session_llm_request(headers=request_headers),
+  )
+
+  assert kwargs["extra_headers"] == {
+      "X-Api-Key": "secret-key",
+      "X-Trace-Id": "trace-1",
+      "x-litellm-session-id": "session-123",
+  }
+  # Neither constructor nor per-request header dicts are mutated.
+  assert constructor_headers == {"X-Api-Key": "secret-key"}
+  assert request_headers == {"X-Trace-Id": "trace-1"}
+
+
+@pytest.mark.asyncio
+async def test_generate_content_async_preserves_mapping_extra_headers(
+    mock_acompletion, mock_client
+):
+  readonly_headers = MappingProxyType({"X-Api-Key": "secret-key"})
+  lite_llm = LiteLlm(
+      model="litellm_proxy/gpt-4o",
+      llm_client=mock_client,
+      extra_headers=readonly_headers,
+  )
+
+  kwargs = await _session_completion_kwargs(
+      mock_acompletion, lite_llm, _session_llm_request()
+  )
+
+  assert kwargs["extra_headers"] == {
+      "X-Api-Key": "secret-key",
+      "x-litellm-session-id": "session-123",
+  }
+
+
+@pytest.mark.asyncio
+async def test_generate_content_async_skips_non_mapping_extra_headers(
+    mock_acompletion, mock_client
+):
+  raw_pairs = [("X-Api-Key", "secret-key")]
+  lite_llm = LiteLlm(
+      model="litellm_proxy/gpt-4o",
+      llm_client=mock_client,
+      extra_headers=raw_pairs,
+  )
+
+  kwargs = await _session_completion_kwargs(
+      mock_acompletion, lite_llm, _session_llm_request()
+  )
+
+  assert kwargs["extra_headers"] == raw_pairs
+
+
+@pytest.mark.asyncio
+async def test_generate_content_async_handles_bytes_and_non_str_header_keys(
+    mock_acompletion, mock_client
+):
+  lite_llm = LiteLlm(
+      model="litellm_proxy/gpt-4o",
+      llm_client=mock_client,
+      extra_headers={123: "v", b"X-LiteLLM-Session-Id": b"caller-session"},
+  )
+
+  kwargs = await _session_completion_kwargs(
+      mock_acompletion, lite_llm, _session_llm_request()
+  )
+
+  assert kwargs["extra_headers"] == {
+      123: "v",
+      b"X-LiteLLM-Session-Id": b"caller-session",
+  }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "init_kwargs", [{}, {"extra_headers": {}}, {"headers": {}}]
+)
+async def test_generate_content_async_merges_global_litellm_headers(
+    mock_acompletion, mock_client, monkeypatch, init_kwargs
+):
+  global_headers = {"X-Global-Auth": "token-123"}
+  monkeypatch.setattr(litellm, "headers", global_headers)
+  lite_llm = LiteLlm(
+      model="litellm_proxy/gpt-4o", llm_client=mock_client, **init_kwargs
+  )
+
+  kwargs = await _session_completion_kwargs(
+      mock_acompletion, lite_llm, _session_llm_request()
+  )
+
+  assert kwargs["extra_headers"] == {
+      "X-Global-Auth": "token-123",
+      "x-litellm-session-id": "session-123",
+  }
+  assert global_headers == {"X-Global-Auth": "token-123"}
+
+
+@pytest.mark.asyncio
+async def test_generate_content_async_keeps_session_id_from_global_litellm_headers(
+    mock_acompletion, mock_client, monkeypatch
+):
+  monkeypatch.setattr(
+      litellm,
+      "headers",
+      {"X-LiteLLM-Session-Id": "global-session", "X-Global": "1"},
+  )
+  lite_llm = LiteLlm(model="litellm_proxy/gpt-4o", llm_client=mock_client)
+
+  kwargs = await _session_completion_kwargs(
+      mock_acompletion, lite_llm, _session_llm_request()
+  )
+
+  assert "extra_headers" not in kwargs
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "init_kwargs, expected_extra",
+    [
+        (
+            {"extra_headers": {"X-Per-Call": "abc"}},
+            {"X-Per-Call": "abc", "x-litellm-session-id": "session-123"},
+        ),
+        (
+            {"headers": {"X-Per-Call": "abc"}},
+            {"x-litellm-session-id": "session-123"},
+        ),
+    ],
+)
+async def test_generate_content_async_does_not_merge_global_headers_when_per_call_set(
+    mock_acompletion, mock_client, monkeypatch, init_kwargs, expected_extra
+):
+  monkeypatch.setattr(litellm, "headers", {"X-Global-Auth": "token-123"})
+  lite_llm = LiteLlm(
+      model="litellm_proxy/gpt-4o", llm_client=mock_client, **init_kwargs
+  )
+
+  kwargs = await _session_completion_kwargs(
+      mock_acompletion, lite_llm, _session_llm_request()
+  )
+
+  assert kwargs["extra_headers"] == expected_extra
+
+
+@pytest.mark.asyncio
+async def test_generate_content_async_skips_non_mapping_global_litellm_headers(
+    mock_acompletion, mock_client, monkeypatch
+):
+  monkeypatch.setattr(litellm, "headers", [("X-Global-Auth", "token-123")])
+  lite_llm = LiteLlm(model="litellm_proxy/gpt-4o", llm_client=mock_client)
+
+  kwargs = await _session_completion_kwargs(
+      mock_acompletion, lite_llm, _session_llm_request()
+  )
+
+  assert "extra_headers" not in kwargs
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "header_name, header_value",
+    [
+        ("X-LiteLLM-Trace-Id", "trace-123"),
+        ("X-Session-Id", "session-abc12345"),
+        ("X-Claude-Code-Session-Id", "vendor-abc12345"),
+        (
+            "traceparent",
+            "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
+        ),
+        ("Baggage", "session.id=bag-123"),
+    ],
+)
+async def test_generate_content_async_skips_when_correlation_header_present(
+    mock_acompletion, mock_client, header_name, header_value
+):
+  lite_llm = LiteLlm(
+      model="litellm_proxy/gpt-4o",
+      llm_client=mock_client,
+      extra_headers={header_name: header_value},
+  )
+
+  kwargs = await _session_completion_kwargs(
+      mock_acompletion, lite_llm, _session_llm_request()
+  )
+
+  assert kwargs["extra_headers"] == {header_name: header_value}
+
+
+@pytest.mark.asyncio
+async def test_generate_content_async_sends_when_x_double_dash_session_id(
+    mock_acompletion, mock_client
+):
+  lite_llm = LiteLlm(
+      model="litellm_proxy/gpt-4o",
+      llm_client=mock_client,
+      extra_headers={"x--session-id": "not-a-vendor"},
+  )
+
+  kwargs = await _session_completion_kwargs(
+      mock_acompletion, lite_llm, _session_llm_request()
+  )
+
+  assert kwargs["extra_headers"] == {
+      "x--session-id": "not-a-vendor",
+      "x-litellm-session-id": "session-123",
+  }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "init_kwargs, extra_body",
+    [
+        ({"metadata": {"session_id": "caller-sess"}}, None),
+        ({"metadata": {"trace_id": "caller-trace"}}, None),
+        ({"litellm_metadata": {"session_id": "caller-sess"}}, None),
+        ({"litellm_metadata": {"trace_id": "caller-trace"}}, None),
+        ({"litellm_session_id": "caller-sess"}, None),
+        ({"litellm_trace_id": "caller-trace"}, None),
+        ({}, {"metadata": {"session_id": "caller-sess"}}),
+        ({}, {"metadata": {"trace_id": "caller-trace"}}),
+        ({}, {"litellm_session_id": "caller-sess"}),
+        ({}, {"litellm_trace_id": "caller-trace"}),
+    ],
+)
+async def test_generate_content_async_skips_when_correlation_body_present(
+    mock_acompletion, mock_client, init_kwargs, extra_body
+):
+  lite_llm = LiteLlm(
+      model="litellm_proxy/gpt-4o", llm_client=mock_client, **init_kwargs
+  )
+  llm_request = _session_llm_request()
+  if extra_body is not None:
+    llm_request.config.http_options = types.HttpOptions(extra_body=extra_body)
+
+  kwargs = await _session_completion_kwargs(
+      mock_acompletion, lite_llm, llm_request
+  )
+
+  assert "extra_headers" not in kwargs
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "init_kwargs",
+    [
+        {"metadata": {"session_id": None, "trace_id": "", "tag": "ok"}},
+        {"litellm_session_id": None, "litellm_trace_id": ""},
+    ],
+)
+async def test_generate_content_async_sends_when_correlation_body_empty(
+    mock_acompletion, mock_client, init_kwargs
+):
+  lite_llm = LiteLlm(
+      model="litellm_proxy/gpt-4o", llm_client=mock_client, **init_kwargs
+  )
+
+  kwargs = await _session_completion_kwargs(
+      mock_acompletion, lite_llm, _session_llm_request()
+  )
+
+  assert kwargs["extra_headers"] == {"x-litellm-session-id": "session-123"}
+
+
+@pytest.mark.asyncio
+async def test_generate_content_async_accepts_max_length_session_id(
+    mock_acompletion, mock_client
+):
+  max_session_id = "a" * 512
+  lite_llm = LiteLlm(model="litellm_proxy/gpt-4o", llm_client=mock_client)
+
+  kwargs = await _session_completion_kwargs(
+      mock_acompletion,
+      lite_llm,
+      _session_llm_request(session_id=max_session_id),
+  )
+
+  assert kwargs["extra_headers"] == {"x-litellm-session-id": max_session_id}
+
+
+@pytest.mark.asyncio
+async def test_generate_content_async_isolates_sequential_session_ids(
+    mock_acompletion, mock_client
+):
+  lite_llm = LiteLlm(model="litellm_proxy/gpt-4o", llm_client=mock_client)
+
+  async for _ in lite_llm.generate_content_async(
+      _session_llm_request(session_id="session-1")
+  ):
+    pass
+  async for _ in lite_llm.generate_content_async(
+      _session_llm_request(session_id="session-2")
+  ):
+    pass
+
+  assert mock_acompletion.call_count == 2
+  assert mock_acompletion.call_args_list[0].kwargs["extra_headers"] == {
+      "x-litellm-session-id": "session-1"
+  }
+  assert mock_acompletion.call_args_list[1].kwargs["extra_headers"] == {
+      "x-litellm-session-id": "session-2"
+  }
+
+
+@pytest.mark.asyncio
+async def test_generate_content_async_skips_non_mapping_headers(
+    mock_acompletion, mock_client
+):
+  raw_pairs = [("X-LiteLLM-Session-Id", "caller-session")]
+  lite_llm = LiteLlm(
+      model="litellm_proxy/gpt-4o",
+      llm_client=mock_client,
+      headers=raw_pairs,
+  )
+
+  kwargs = await _session_completion_kwargs(
+      mock_acompletion, lite_llm, _session_llm_request()
+  )
+
+  assert kwargs["headers"] == raw_pairs
+  assert "extra_headers" not in kwargs
+
+
+@pytest.mark.asyncio
+async def test_generate_content_async_preserves_mapping_extra_headers_with_http_options(
+    mock_acompletion, mock_client
+):
+  readonly_headers = MappingProxyType({
+      "X-Api-Key": "secret-key",
+      "X-LiteLLM-Session-Id": "caller-session",
+  })
+  lite_llm = LiteLlm(
+      model="litellm_proxy/gpt-4o",
+      llm_client=mock_client,
+      extra_headers=readonly_headers,
+  )
+
+  kwargs = await _session_completion_kwargs(
+      mock_acompletion,
+      lite_llm,
+      _session_llm_request(headers={"X-Trace": "1"}),
+  )
+
+  assert kwargs["extra_headers"] == {
+      "X-Api-Key": "secret-key",
+      "X-LiteLLM-Session-Id": "caller-session",
+      "X-Trace": "1",
+  }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "baggage_value",
+    ["tenant=acme,user.id=42", "tenant=acme, session.id=", b"env=prod"],
+)
+async def test_generate_content_async_sends_when_baggage_lacks_session_id(
+    mock_acompletion, mock_client, baggage_value
+):
+  lite_llm = LiteLlm(
+      model="litellm_proxy/gpt-4o",
+      llm_client=mock_client,
+      extra_headers={"Baggage": baggage_value},
+  )
+
+  kwargs = await _session_completion_kwargs(
+      mock_acompletion, lite_llm, _session_llm_request()
+  )
+
+  assert kwargs["extra_headers"] == {
+      "Baggage": baggage_value,
+      "x-litellm-session-id": "session-123",
+  }
+
+
+@pytest.mark.asyncio
+async def test_generate_content_async_skips_when_baggage_bytes_has_session_id(
+    mock_acompletion, mock_client
+):
+  lite_llm = LiteLlm(
+      model="litellm_proxy/gpt-4o",
+      llm_client=mock_client,
+      extra_headers={b"baggage": b"tenant=acme, session.id=bag-123"},
+  )
+
+  kwargs = await _session_completion_kwargs(
+      mock_acompletion, lite_llm, _session_llm_request()
+  )
+
+  assert kwargs["extra_headers"] == {
+      b"baggage": b"tenant=acme, session.id=bag-123"
+  }
+
+
+@pytest.mark.asyncio
+async def test_generate_content_async_skips_traceparent_in_headers_and_global(
+    mock_acompletion, mock_client, monkeypatch
+):
+  tp = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+  lite_llm_per_call = LiteLlm(
+      model="litellm_proxy/gpt-4o",
+      llm_client=mock_client,
+      headers={"traceparent": tp},
+  )
+  kwargs = await _session_completion_kwargs(
+      mock_acompletion, lite_llm_per_call, _session_llm_request()
+  )
+  assert "extra_headers" not in kwargs
+
+  mock_acompletion.reset_mock()
+  monkeypatch.setattr(litellm, "headers", {"traceparent": tp})
+  lite_llm_global = LiteLlm(
+      model="litellm_proxy/gpt-4o", llm_client=mock_client
+  )
+  kwargs = await _session_completion_kwargs(
+      mock_acompletion, lite_llm_global, _session_llm_request()
+  )
+  assert "extra_headers" not in kwargs
+
+
+@pytest.mark.asyncio
+async def test_generate_content_async_ignores_non_ascii_bytes_header_key(
+    mock_acompletion, mock_client
+):
+  lite_llm = LiteLlm(
+      model="litellm_proxy/gpt-4o",
+      llm_client=mock_client,
+      extra_headers={b"\xff": b"v"},
+  )
+
+  kwargs = await _session_completion_kwargs(
+      mock_acompletion, lite_llm, _session_llm_request()
+  )
+
+  assert kwargs["extra_headers"] == {
+      b"\xff": b"v",
+      "x-litellm-session-id": "session-123",
+  }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "init_kwargs",
+    [{"extra_body": "raw"}, {"metadata": "bad"}, {"litellm_metadata": ["x"]}],
+)
+async def test_generate_content_async_ignores_non_mapping_body_fields(
+    mock_acompletion, mock_client, init_kwargs
+):
+  lite_llm = LiteLlm(
+      model="litellm_proxy/gpt-4o", llm_client=mock_client, **init_kwargs
+  )
+
+  kwargs = await _session_completion_kwargs(
+      mock_acompletion, lite_llm, _session_llm_request()
+  )
+
+  assert kwargs["extra_headers"] == {"x-litellm-session-id": "session-123"}

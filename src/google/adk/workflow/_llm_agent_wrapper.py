@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import AsyncGenerator
 from collections.abc import Mapping
 from contextlib import aclosing
@@ -24,12 +25,16 @@ from typing import cast
 from typing import TYPE_CHECKING
 
 from google.genai import types
+from pydantic import ValidationError
 
 from ..agents.context import Context
 from ..agents.llm.task._finish_task_tool import FINISH_TASK_TOOL_NAME as _FINISH_TASK_FC_NAME
 from ..agents.llm.task._finish_task_tool import is_finish_task_terminal_fr
 from ..events._internal_metadata import add_unstored_event
 from ..events._internal_metadata import remove_unstored_event
+from ..events._interrupts import extract_event_interrupt_ids
+from ..events._interrupts import index_open_interrupts
+from ..events._node_path_builder import join_node_path
 from ..events._node_path_builder import NodePathBuilder
 from ..events._rewind_events import get_active_events
 from ..events.event import Event
@@ -38,6 +43,7 @@ from ..utils._agent_mode import DELEGATED_TASK_MODES
 from ..utils._function_call_names import REQUEST_CONFIRMATION_FUNCTION_CALL_NAME
 from ..utils._schema_utils import validate_schema
 from ..utils.content_utils import to_user_content
+from ._errors import DynamicNodeFailError
 from ._errors import WorkflowConfigurationError
 from ._errors import WorkflowInvariantError
 
@@ -277,14 +283,65 @@ async def _dispatch_task_fc(
 
   wrapped_target = build_node(target_agent)
   cast(Any, wrapped_target).parent_agent = target_agent.parent_agent
-  return await ctx.run_node(
-      wrapped_target,
-      node_input=fc.args,
-      run_id=fc.id,
-      use_sub_branch=True,
-      override_isolation_scope=fc.id,
-      raise_on_wait=True,
-  )
+  try:
+    return await ctx.run_node(
+        wrapped_target,
+        node_input=fc.args,
+        run_id=fc.id,
+        use_sub_branch=True,
+        override_isolation_scope=fc.id,
+        raise_on_wait=True,
+    )
+  except (DynamicNodeFailError, ValidationError) as e:
+    # With replay enabled, input_schema validation runs in the scheduler before
+    # NodeRunner and raises ValidationError directly.
+    err: Exception = e.error if isinstance(e, DynamicNodeFailError) else e
+    # A miswired agent tree is not the task's answer; let it fail the run.
+    if isinstance(err, (WorkflowConfigurationError, WorkflowInvariantError)):
+      raise
+    # The client closed a live session, so no input will ever resume the
+    # parent's run_live; answering would leave it waiting forever.
+    live_queue = ctx.get_invocation_context().live_request_queue
+    if live_queue is not None and live_queue.closed:
+      raise
+    # The task left an interrupt open, which would pause the caller after the
+    # answer; let the failure end the run instead.
+    if await _has_open_task_interrupt(ctx, fc.id, target_agent.name):
+      raise
+  # Answer the call with the error, so the parent's model can react to it.
+  # Raising would leave the call unanswered in the session, and every later
+  # turn would dispatch it again before reaching the model.
+  return {'error': f'{type(err).__name__}: {err}', 'is_error': True}
+
+
+async def _has_open_task_interrupt(
+    ctx: Context, fc_id: str, target_name: str
+) -> bool:
+  """Returns whether the task run for ``fc_id`` left an interrupt open.
+
+  Reads the session rather than the failed context, which misses interrupts of
+  nested tasks, of sibling tool calls and of earlier retry attempts.
+  """
+  ic = ctx.get_invocation_context()
+  if ic._event_queue is not None:
+    # Wait until the task's queued events have been appended to the session.
+    processed = asyncio.Event()
+    await ic._event_queue.put((None, processed))
+    await processed.wait()
+  events = get_active_events(ctx.session.events)
+  open_ids = index_open_interrupts(events).keys()
+  task_path = join_node_path(ctx.node_path, target_name, fc_id)
+  for event in events:
+    if event.invocation_id != ctx.invocation_id:
+      continue
+    path = event.node_info.path or ''
+    if (
+        event.isolation_scope == fc_id
+        or path == task_path
+        or path.startswith(f'{task_path}/')
+    ) and extract_event_interrupt_ids(event) & open_ids:
+      return True
+  return False
 
 
 def _synthesize_task_fr_event(fc: types.FunctionCall, output: Any) -> Event:

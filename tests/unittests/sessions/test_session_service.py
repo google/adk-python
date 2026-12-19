@@ -24,6 +24,7 @@ import os
 from pathlib import Path
 import pickle
 import sqlite3
+import sys
 import threading
 import time
 from typing import Any
@@ -58,10 +59,12 @@ from google.adk.tools.tool_confirmation import ToolConfirmation
 from google.genai import types
 import pytest
 from sqlalchemy import delete
+from sqlalchemy import event as sqlalchemy_event
 from sqlalchemy import select
 from sqlalchemy import text
 from sqlalchemy import update
 from sqlalchemy.exc import ArgumentError
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.exc import InvalidRequestError
 from sqlalchemy.ext.asyncio import create_async_engine
 from sqlalchemy.pool import StaticPool
@@ -463,6 +466,116 @@ async def test_sqlite_session_service_memory_rolls_back_failed_operation() -> (
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('list_only', [False, True], ids=['get', 'list'])
+async def test_sqlite_session_reads_one_revision(
+    tmp_path: Path, list_only: bool
+) -> None:
+  db_path = tmp_path / 'sessions.db'
+  service = SqliteSessionService(str(db_path))
+  initial = {'step': 0, 'app:step': 0, 'user:step': 0}
+  updated = dict.fromkeys(initial, 1)
+  session = await service.create_session(
+      app_name='app', user_id='user', state=initial
+  )
+  # WAL lets a second connection commit while the read transaction stays open.
+  conn = sqlite3.connect(db_path)
+  try:
+    conn.execute('PRAGMA journal_mode=WAL')
+  finally:
+    conn.close()
+
+  event = Event(
+      author='agent',
+      invocation_id='inv',
+      actions=EventActions(state_delta=updated),
+  )
+  get_app_state = service._get_app_state
+
+  async def append_then_read_app_state(db, app_name):
+    await service.append_event(session, event)
+    return await get_app_state(db, app_name)
+
+  with mock.patch.object(service, '_get_app_state', append_then_read_app_state):
+    if list_only:
+      [snapshot] = (
+          await service.list_sessions(app_name='app', user_id='user')
+      ).sessions
+    else:
+      snapshot = await service.get_session(
+          app_name='app', user_id='user', session_id=session.id
+      )
+
+  assert snapshot is not None
+  assert snapshot.state == initial
+  assert snapshot.events == []
+  latest = await service.get_session(
+      app_name='app', user_id='user', session_id=session.id
+  )
+  assert latest is not None
+  assert latest.state == updated
+  assert latest.events == [event]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('list_only', [False, True], ids=['get', 'list'])
+async def test_sqlite_append_waits_for_read_in_default_journal_mode(
+    tmp_path: Path, list_only: bool
+) -> None:
+  """In rollback journal mode an append commits once the read has finished."""
+  db_path = tmp_path / 'sessions.db'
+  service = SqliteSessionService(str(db_path))
+  initial = {'step': 0, 'app:step': 0, 'user:step': 0}
+  updated = dict.fromkeys(initial, 1)
+  session = await service.create_session(
+      app_name='app', user_id='user', state=initial
+  )
+  conn = sqlite3.connect(db_path)
+  try:
+    assert conn.execute('PRAGMA journal_mode').fetchone() == ('delete',)
+  finally:
+    conn.close()
+
+  event = Event(
+      author='agent',
+      invocation_id='inv',
+      actions=EventActions(state_delta=updated),
+  )
+  get_app_state = service._get_app_state
+  appends = []
+
+  async def start_append_then_read_app_state(db, app_name):
+    appends.append(asyncio.create_task(service.append_event(session, event)))
+    await asyncio.wait(appends, timeout=0.2)
+    # The append cannot commit while this read holds its shared lock.
+    assert not appends[0].done()
+    return await get_app_state(db, app_name)
+
+  with mock.patch.object(
+      service, '_get_app_state', start_append_then_read_app_state
+  ):
+    if list_only:
+      [snapshot] = (
+          await service.list_sessions(app_name='app', user_id='user')
+      ).sessions
+    else:
+      snapshot = await service.get_session(
+          app_name='app', user_id='user', session_id=session.id
+      )
+
+  assert snapshot is not None
+  assert snapshot.state == initial
+  assert snapshot.events == []
+  [append] = appends
+  assert await append == event
+  latest = await service.get_session(
+      app_name='app', user_id='user', session_id=session.id
+  )
+  assert latest is not None
+  assert latest.state == updated
+  assert latest.events == [event]
+
+
+@pytest.mark.asyncio
 async def test_sqlite_session_service_rejects_concurrent_stale_writer(
     tmp_path: Path,
 ) -> None:
@@ -624,13 +737,13 @@ async def test_sqlite_append_events_matches_appending_each_event(
 ) -> None:
   """A batch stores the same events, state and update time as single appends."""
 
-  def batch() -> list[Event]:
+  def batch(base: float) -> list[Event]:
     return [
         Event(
             id='e1',
             invocation_id='inv',
             author='user',
-            timestamp=1.0,
+            timestamp=base + 1.0,
             actions=EventActions(
                 state_delta={
                     'app:a': 1,
@@ -648,7 +761,7 @@ async def test_sqlite_append_events_matches_appending_each_event(
             id='e2',
             invocation_id='inv',
             author='agent',
-            timestamp=2.0,
+            timestamp=base + 2.0,
             partial=True,
             actions=EventActions(
                 state_delta={
@@ -663,7 +776,7 @@ async def test_sqlite_append_events_matches_appending_each_event(
             id='e3',
             invocation_id='inv',
             author='agent',
-            timestamp=3.0,
+            timestamp=base + 3.0,
             actions=EventActions(
                 state_delta={
                     'app:over': 2,
@@ -673,7 +786,9 @@ async def test_sqlite_append_events_matches_appending_each_event(
                 }
             ),
         ),
-        Event(id='e4', invocation_id='inv', author='agent', timestamp=4.0),
+        Event(
+            id='e4', invocation_id='inv', author='agent', timestamp=base + 4.0
+        ),
     ]
 
   db_path = tmp_path / 'sessions.db'
@@ -682,9 +797,10 @@ async def test_sqlite_append_events_matches_appending_each_event(
   batched = await service.create_session(
       app_name='batched_app', user_id='batched'
   )
+  base = max(single.last_update_time, batched.last_update_time)
 
-  await BaseSessionService.append_events(service, single, batch())
-  returned = await service.append_events(batched, batch())
+  await BaseSessionService.append_events(service, single, batch(base))
+  returned = await service.append_events(batched, batch(base))
 
   stored_single = await service.get_session(
       app_name='single_app', user_id='single', session_id=single.id
@@ -717,8 +833,8 @@ async def test_sqlite_append_events_matches_appending_each_event(
       'over': 2,
   }
   assert stored_single.state == stored_batched.state
-  assert stored_batched.last_update_time == 4.0
-  assert stored_single.last_update_time == 4.0
+  assert stored_batched.last_update_time == base + 4.0
+  assert stored_single.last_update_time == base + 4.0
   assert batched.events == single.events
   assert batched.state == {
       'app:a': 1,
@@ -731,14 +847,14 @@ async def test_sqlite_append_events_matches_appending_each_event(
       'temp:over': 2,
   }
   assert single.state == batched.state
-  assert batched.last_update_time == 4.0
+  assert batched.last_update_time == base + 4.0
   with sqlite3.connect(db_path) as conn:
     assert conn.execute(
         'SELECT app_name, update_time FROM app_states ORDER BY app_name'
-    ).fetchall() == [('batched_app', 3.0), ('single_app', 3.0)]
+    ).fetchall() == [('batched_app', base + 3.0), ('single_app', base + 3.0)]
     assert conn.execute(
         'SELECT app_name, update_time FROM user_states ORDER BY app_name'
-    ).fetchall() == [('batched_app', 3.0), ('single_app', 3.0)]
+    ).fetchall() == [('batched_app', base + 3.0), ('single_app', base + 3.0)]
 
 
 class _RecordingAppendEventMixin:
@@ -777,12 +893,20 @@ async def test_sqlite_append_events_calls_subclass_append_event_per_event(
   assert service.appended_ids == ['e1', 'e2']
 
 
-async def test_sqlite_subclass_overriding_append_events_keeps_its_own(
-    tmp_path: Path,
+@pytest.mark.parametrize(
+    ('store', 'url_prefix'),
+    [
+        (SqliteSessionService, ''),
+        (DatabaseSessionService, 'sqlite+aiosqlite:///'),
+    ],
+    ids=['sqlite', 'database'],
+)
+async def test_subclass_overriding_append_events_keeps_its_own(
+    store: type[BaseSessionService], url_prefix: str, tmp_path: Path
 ) -> None:
   """A subclass overriding both methods keeps its append_events and batches."""
 
-  class _BatchingService(_RecordingAppendEventMixin, SqliteSessionService):
+  class _BatchingService(_RecordingAppendEventMixin, store):
 
     async def append_events(
         self, session: Session, events: list[Event]
@@ -790,7 +914,7 @@ async def test_sqlite_subclass_overriding_append_events_keeps_its_own(
       self.appended_ids.append('batch')
       return await super().append_events(session, events)
 
-  service = _BatchingService(str(tmp_path / 'sessions.db'))
+  service = _BatchingService(f"{url_prefix}{tmp_path / 'sessions.db'}")
   session = await service.create_session(app_name='app', user_id='user')
 
   await service.append_events(
@@ -802,6 +926,7 @@ async def test_sqlite_subclass_overriding_append_events_keeps_its_own(
   )
 
   assert service.appended_ids == ['batch']
+  await service.close()
 
 
 @pytest.mark.asyncio
@@ -2496,6 +2621,232 @@ async def test_append_event_to_stale_session():
     ]
 
 
+async def _database_service_for_schema(
+    schema_module: Any, db_path: Path
+) -> DatabaseSessionService:
+  db_url = f'sqlite+aiosqlite:///{db_path}'
+  if schema_module is v0:
+    engine = create_async_engine(db_url)
+    async with engine.begin() as conn:
+      await conn.run_sync(v0.Base.metadata.create_all)
+    await engine.dispose()
+  return DatabaseSessionService(db_url)
+
+
+def _batch_events(start: float) -> list[Event]:
+  return [
+      Event(
+          invocation_id='inv1',
+          author='agent',
+          timestamp=start + 1,
+          content=types.Content(role='model', parts=[types.Part(text='a')]),
+          actions=EventActions(
+              state_delta={'k': 1, 'user:u': 1, 'app:a': 1, 'temp:t': 1}
+          ),
+      ),
+      Event(
+          invocation_id='inv1',
+          author='agent',
+          timestamp=start + 2,
+          content=types.Content(role='model', parts=[types.Part(text='b')]),
+          actions=EventActions(state_delta={'k': 2, 'user:u': None}),
+      ),
+      Event(
+          invocation_id='inv1',
+          author='agent',
+          timestamp=start + 3,
+          content=types.Content(role='model', parts=[types.Part(text='c')]),
+          actions=EventActions(state_delta={'other': 'x'}),
+      ),
+  ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('schema_module', [v0, v1], ids=['v0', 'v1'])
+async def test_database_append_events_matches_one_append_per_event(
+    schema_module: Any, tmp_path: Path
+) -> None:
+  """`append_events` has the effect of one `append_event` per event."""
+  start = datetime.now().astimezone(timezone.utc).timestamp()
+  outcomes = {}
+  for mode in ('one_by_one', 'batched'):
+    service = await _database_service_for_schema(
+        schema_module, tmp_path / f'{mode}.db'
+    )
+    async with service:
+      session = await service.create_session(app_name='app', user_id='u')
+      events = _batch_events(start)
+      if mode == 'batched':
+        returned = await service.append_events(session, events)
+      else:
+        returned = [await service.append_event(session, e) for e in events]
+      assert [e.id for e in returned] == [e.id for e in events]
+      assert [e.id for e in session.events] == [e.id for e in events]
+      stored = await service.get_session(
+          app_name='app', user_id='u', session_id=session.id
+      )
+      assert [e.id for e in stored.events] == [e.id for e in events]
+      assert all('temp:t' not in e.actions.state_delta for e in stored.events)
+      outcomes[mode] = (
+          [e.actions.state_delta for e in returned],
+          [e.content.parts[0].text for e in stored.events],
+          dict(session.state),
+          session.last_update_time,
+          dict(stored.state),
+          stored.last_update_time,
+      )
+      # The session is still current, so it can be appended to again.
+      await service.append_event(
+          session,
+          Event(invocation_id='inv2', author='user', timestamp=start + 4),
+      )
+
+  assert outcomes['batched'] == outcomes['one_by_one']
+  _, texts, live_state, live_time, stored_state, stored_time = outcomes[
+      'batched'
+  ]
+  assert texts == ['a', 'b', 'c']
+  assert stored_state == {'k': 2, 'user:u': None, 'app:a': 1, 'other': 'x'}
+  assert live_state['temp:t'] == 1
+  assert live_time == stored_time == start + 3
+
+
+@pytest.mark.asyncio
+async def test_database_append_events_uses_one_transaction() -> None:
+  """`append_events` commits a batch once."""
+  service = DatabaseSessionService('sqlite+aiosqlite:///:memory:')
+  async with service:
+    session = await service.create_session(app_name='app', user_id='u')
+    start = datetime.now().astimezone(timezone.utc).timestamp()
+    commits = []
+    sqlalchemy_event.listen(
+        service.db_engine.sync_engine, 'commit', commits.append
+    )
+    await service.append_events(session, _batch_events(start))
+    assert len(commits) == 1
+
+
+@pytest.mark.asyncio
+async def test_database_append_events_to_stale_session_stores_nothing() -> None:
+  """A batch to a stale session stores nothing and leaves the session as is."""
+  service = DatabaseSessionService('sqlite+aiosqlite:///:memory:')
+  async with service:
+    stale = await service.create_session(app_name='app', user_id='u')
+    start = stale.last_update_time + 1
+    fresh = await service.get_session(
+        app_name='app', user_id='u', session_id=stale.id
+    )
+    await service.append_event(
+        fresh, Event(invocation_id='inv0', author='user', timestamp=start)
+    )
+
+    stale.state['temp:t'] = 0
+    events = _batch_events(start)
+    deltas = [dict(e.actions.state_delta) for e in events]
+
+    with pytest.raises(StaleSessionError):
+      await service.append_events(stale, events)
+
+    stored = await service.get_session(
+        app_name='app', user_id='u', session_id=stale.id
+    )
+    assert [e.invocation_id for e in stored.events] == ['inv0']
+    assert stored.state == {}
+    assert stale.events == []
+    # The session and the events are left as they were, temp: state included.
+    assert stale.state['temp:t'] == 0
+    assert [e.actions.state_delta for e in events] == deltas
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('has_marker', [True, False])
+@pytest.mark.parametrize('at_commit', [False, True])
+async def test_database_append_events_failed_write_stores_nothing(
+    has_marker: bool, at_commit: bool
+) -> None:
+  """A failure while writing the batch rolls back every event in it."""
+  service = DatabaseSessionService('sqlite+aiosqlite:///:memory:')
+  async with service:
+    session = await service.create_session(app_name='app', user_id='u')
+    start = datetime.now().astimezone(timezone.utc).timestamp()
+    if not has_marker:
+      session._storage_update_marker = None
+    session.last_update_time -= 0.0001
+    original_update_time = session.last_update_time
+    original_marker = session._storage_update_marker
+    storage_event = service._get_schema_classes().StorageEvent
+    real_from_event = storage_event.from_event
+    calls = 0
+
+    def fail_on_second_event(*args: Any, **kwargs: Any) -> Any:
+      nonlocal calls
+      calls += 1
+      if calls == 2 and not at_commit:
+        raise RuntimeError('write failed')
+      return real_from_event(*args, **kwargs)
+
+    events = _batch_events(start)
+    if at_commit:
+      # A duplicate event id fails only when the batch's SQL is flushed.
+      events[2] = events[2].model_copy(update={'id': events[0].id})
+    deltas = [dict(e.actions.state_delta) for e in events]
+    with mock.patch.object(
+        storage_event, 'from_event', side_effect=fail_on_second_event
+    ):
+      with pytest.raises(IntegrityError if at_commit else RuntimeError):
+        await service.append_events(session, events)
+
+    stored = await service.get_session(
+        app_name='app', user_id='u', session_id=session.id
+    )
+    assert stored.events == []
+    assert stored.state == {}
+    assert session.events == []
+    assert session.last_update_time == original_update_time
+    assert session._storage_update_marker == original_marker
+    # The session and the events are left as they were, temp: state included.
+    assert 'temp:t' not in session.state
+    assert [e.actions.state_delta for e in events] == deltas
+    # Nothing was stored, so the session is still current.
+    await service.append_event(
+        session, Event(invocation_id='inv2', author='user', timestamp=start)
+    )
+
+
+@pytest.mark.asyncio
+async def test_database_append_events_skips_partial_events() -> None:
+  """Partial events are returned unchanged and neither stored nor applied."""
+  service = DatabaseSessionService('sqlite+aiosqlite:///:memory:')
+  async with service:
+    session = await service.create_session(app_name='app', user_id='u')
+    start = datetime.now().astimezone(timezone.utc).timestamp()
+    partial = Event(
+        invocation_id='inv1',
+        author='agent',
+        timestamp=start,
+        partial=True,
+        actions=EventActions(state_delta={'k': 1, 'temp:t': 1}),
+    )
+    full = Event(invocation_id='inv1', author='agent', timestamp=start + 1)
+
+    assert await service.append_events(session, [partial, full]) == [
+        partial,
+        full,
+    ]
+    with mock.patch.object(service, 'prepare_tables') as prepare_tables:
+      assert await service.append_events(session, [partial]) == [partial]
+      assert await service.append_events(session, []) == []
+    prepare_tables.assert_not_called()
+
+    stored = await service.get_session(
+        app_name='app', user_id='u', session_id=session.id
+    )
+    assert [e.id for e in stored.events] == [full.id]
+    assert [e.id for e in session.events] == [full.id]
+    assert stored.state == session.state == {}
+    assert partial.actions.state_delta == {'k': 1, 'temp:t': 1}
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize('schema_module', [v0, v1], ids=['v0', 'v1'])
 async def test_append_event_same_timestamp_single_writer_not_stale(
@@ -2649,6 +3000,115 @@ async def test_sqlite_append_event_uses_typed_stale_session_error(tmp_path):
     )
 
   assert isinstance(error.value, ValueError)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('offset', [-1.0, 0.0], ids=['delayed', 'equal'])
+async def test_sqlite_revision_advances_for_delayed_or_equal_event(
+    tmp_path: Path, offset: float
+) -> None:
+  """An event not newer than the session still invalidates stale copies."""
+  service = SqliteSessionService(str(tmp_path / 'sessions.db'))
+  session = await service.create_session(app_name='app', user_id='user')
+  stale = session.model_copy(deep=True)
+  initial_revision = session.last_update_time
+  event = Event(
+      invocation_id='first',
+      author='agent',
+      timestamp=initial_revision + offset,
+      actions=EventActions(state_delta={'step': 1}),
+  )
+  await service.append_event(session, event)
+  assert session.last_update_time > initial_revision
+  loaded = await service.get_session(
+      app_name='app', user_id='user', session_id=session.id
+  )
+  assert loaded is not None
+  assert loaded.last_update_time == session.last_update_time
+  assert loaded.events[0].timestamp == event.timestamp
+
+  with pytest.raises(StaleSessionError):
+    await service.append_event(
+        stale,
+        Event(
+            invocation_id='stale',
+            author='agent',
+            actions=EventActions(state_delta={'step': 2}),
+        ),
+    )
+  latest = await service.get_session(
+      app_name='app', user_id='user', session_id=session.id
+  )
+  assert latest is not None
+  assert latest.state['step'] == 1
+  assert len(latest.events) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    'offsets',
+    [[0.0, 0.0], [-1.0, -1.0], [2.0, 1.0]],
+    ids=['tied', 'delayed', 'out_of_order'],
+)
+async def test_sqlite_append_events_tied_or_out_of_order_matches_single(
+    tmp_path: Path, offsets: list[float]
+) -> None:
+  """A batch with tied or out-of-order timestamps matches single appends."""
+  service = SqliteSessionService(str(tmp_path / 'sessions.db'))
+  base = time.time()
+  # Both sessions start at the same update time so their results compare.
+  with mock.patch('google.adk.platform.time.get_time', return_value=base):
+    single = await service.create_session(app_name='app', user_id='single')
+    batched = await service.create_session(app_name='app', user_id='batched')
+
+  def batch() -> list[Event]:
+    return [
+        Event(invocation_id='inv', author='agent', timestamp=base + offset)
+        for offset in offsets
+    ]
+
+  stale = batched.model_copy(deep=True)
+  await BaseSessionService.append_events(service, single, batch())
+  await service.append_events(batched, batch())
+
+  stored_single = await service.get_session(
+      app_name='app', user_id='single', session_id=single.id
+  )
+  stored_batched = await service.get_session(
+      app_name='app', user_id='batched', session_id=batched.id
+  )
+  assert stored_single is not None
+  assert stored_batched is not None
+  assert stored_batched.last_update_time == stored_single.last_update_time
+  assert stored_batched.last_update_time > base + max(offsets)
+  assert batched.last_update_time == stored_batched.last_update_time
+  assert single.last_update_time == stored_single.last_update_time
+  with pytest.raises(StaleSessionError):
+    await service.append_events(
+        stale, [Event(invocation_id='stale', author='agent')]
+    )
+  await service.append_events(
+      batched, [Event(invocation_id='next', author='agent')]
+  )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('timestamp', [float('inf'), sys.float_info.max])
+async def test_sqlite_append_events_rejects_infinite_update_time(
+    tmp_path: Path, timestamp: float
+) -> None:
+  """An update time that would reach infinity is rejected before writing."""
+  service = SqliteSessionService(str(tmp_path / 'sessions.db'))
+  session = await service.create_session(app_name='app', user_id='user')
+  events = [Event(author='agent', timestamp=timestamp), Event(author='agent')]
+  with pytest.raises(ValueError):
+    await service.append_events(session, events)
+  stored = await service.get_session(
+      app_name='app', user_id='user', session_id=session.id
+  )
+  assert stored is not None
+  assert stored.last_update_time == session.last_update_time
+  assert not stored.events
 
 
 @pytest.mark.asyncio
