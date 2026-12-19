@@ -1651,3 +1651,118 @@ async def test_rewind_of_a_turn_stored_ahead_of_older_turns_keeps_them():
   assert await _texts_for(memory_service, 'baker') == [
       'address is baker street'
   ]
+
+
+def _rewind_event_in(
+    invocation_id: str, rewind_before_invocation_id: str
+) -> Event:
+  return Event(
+      invocation_id=invocation_id,
+      author='user',
+      actions=EventActions(
+          rewind_before_invocation_id=rewind_before_invocation_id
+      ),
+  )
+
+
+@pytest.mark.asyncio
+async def test_undone_rewind_restores_the_turn():
+  """A turn is stored again once the rewind that took it back is undone."""
+  memory_service = InMemoryMemoryService()
+  rewind = _rewind_event_in('inv-rewind', 'inv-target')
+  undo = _rewind_event_in('inv-undo', 'inv-rewind')
+  await memory_service.add_session_to_memory(
+      _session_with([_OLDER, _BAKER_STREET])
+  )
+  await memory_service.add_session_to_memory(
+      _session_with([_OLDER, _BAKER_STREET, rewind])
+  )
+  assert not await _texts_for(memory_service, 'baker')
+
+  await memory_service.add_session_to_memory(
+      _session_with([_OLDER, _BAKER_STREET, rewind, undo])
+  )
+
+  assert await _texts_for(memory_service, 'baker') == [
+      'address is baker street'
+  ]
+  assert await _texts_for(memory_service, 'paris') == ['trip to paris']
+
+
+@pytest.mark.asyncio
+async def test_snapshot_with_only_an_earlier_rewind_keeps_the_turn_out():
+  """A stale snapshot carrying another rewind does not restore the turn."""
+  memory_service = InMemoryMemoryService()
+  earlier_rewind = _rewind_event_in('inv-earlier-rewind', 'inv-later')
+  rewind = _rewind_event_in('inv-rewind', 'inv-target')
+  await memory_service.add_session_to_memory(
+      _session_with([_OLDER, _BAKER_STREET, _LATER, earlier_rewind, rewind])
+  )
+
+  await memory_service.add_session_to_memory(
+      _session_with([_OLDER, _BAKER_STREET, _LATER, earlier_rewind])
+  )
+
+  assert not await _texts_for(memory_service, 'baker')
+  assert not await _texts_for(memory_service, 'london')
+  assert await _texts_for(memory_service, 'paris') == ['trip to paris']
+
+
+@pytest.mark.parametrize('rewind_added_with_session', [True, False])
+@pytest.mark.asyncio
+async def test_full_snapshot_restores_turns_a_misordered_rewind_dropped(
+    rewind_added_with_session,
+):
+  """Live turns dropped over out-of-order stored events come back."""
+  memory_service = InMemoryMemoryService()
+  rewind = _rewind_event('inv-later')
+  await memory_service.add_session_to_memory(_session_with([_LATER]))
+  await memory_service.add_session_to_memory(
+      _session_with([_OLDER, _BAKER_STREET])
+  )
+  if rewind_added_with_session:
+    await memory_service.add_session_to_memory(_session_with([rewind]))
+  else:
+    await memory_service.add_events_to_memory(
+        app_name=MOCK_APP_NAME,
+        user_id=MOCK_USER_ID,
+        events=[rewind],
+        session_id='session-windowed',
+    )
+
+  await memory_service.add_session_to_memory(
+      _session_with([_OLDER, _BAKER_STREET, _LATER, rewind])
+  )
+
+  assert not await _texts_for(memory_service, 'london')
+  assert await _texts_for(memory_service, 'paris') == ['trip to paris']
+  assert await _texts_for(memory_service, 'baker') == [
+      'address is baker street'
+  ]
+
+
+@pytest.mark.asyncio
+async def test_rewound_ids_are_kept_only_for_sessions_with_a_rewind():
+  """No bookkeeping entry is created for a session without rewound events."""
+  memory_service = InMemoryMemoryService()
+  rewind = _rewind_event_in('inv-rewind', 'inv-target')
+  undo = _rewind_event_in('inv-undo', 'inv-rewind')
+  await memory_service.add_session_to_memory(
+      _session_with([_OLDER, _BAKER_STREET])
+  )
+  await memory_service.add_events_to_memory(
+      app_name=MOCK_APP_NAME, user_id=MOCK_USER_ID, events=[_LATER]
+  )
+  assert not memory_service._rewound_event_ids
+
+  await memory_service.add_session_to_memory(
+      _session_with([_OLDER, _BAKER_STREET, rewind])
+  )
+  assert list(memory_service._rewound_event_ids) == [
+      (MOCK_APP_NAME, MOCK_USER_ID, 'session-windowed')
+  ]
+
+  await memory_service.add_session_to_memory(
+      _session_with([_OLDER, _BAKER_STREET, rewind, undo])
+  )
+  assert not memory_service._rewound_event_ids
