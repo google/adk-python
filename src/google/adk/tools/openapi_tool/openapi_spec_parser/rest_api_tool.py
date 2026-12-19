@@ -18,6 +18,7 @@ import asyncio
 from dataclasses import dataclass
 import email.message
 import logging
+import re
 import ssl
 from typing import Any
 from typing import Callable
@@ -134,6 +135,34 @@ _DEFAULT_TIMEOUT: Final[httpx.Timeout] = httpx.Timeout(
     write=600.0,
     pool=10.0,
 )
+
+_PATH_TEMPLATE_PATTERN: Final[re.Pattern[str]] = re.compile(
+    r"\{\{|\}\}|\{([^{}]*)\}|[{}]"
+)
+
+
+def _format_path(path: str, path_params: dict[str, str]) -> str:
+  """Substitutes `{name}` placeholders in `path` using literal key lookups.
+
+  Unlike `str.format()`, names containing `.`, `[...]`, `:`, or `!` are matched
+  literally instead of being parsed as attribute access, indexing, format specs,
+  or conversions.
+  """
+
+  def _replace(match: re.Match[str]) -> str:
+    token = match.group(0)
+    if token == "{{":
+      return "{"
+    if token == "}}":
+      return "}"
+    if token in ("{", "}"):
+      raise ValueError(f"Unmatched brace in path template {path!r}.")
+    name = match.group(1)
+    if not name:
+      raise ValueError(f"Empty placeholder in path template {path!r}.")
+    return path_params[name]
+
+  return _PATH_TEMPLATE_PATTERN.sub(_replace, path)
 
 
 def _encode_path_param(*, name: str, value: str) -> str:
@@ -475,7 +504,7 @@ class RestApiTool(BaseTool):
     if not method:
       raise ValueError("Operation method not found.")
 
-    path_params: dict[str, Any] = {}
+    path_params: dict[str, str] = {}
     query_params: dict[str, Any] = {}
     spread_query_keys: set[str] = set()
     header_params: dict[str, str] = {}
@@ -554,7 +583,7 @@ class RestApiTool(BaseTool):
     base_url = self.endpoint.base_url or ""
     base_url = base_url[:-1] if base_url.endswith("/") else base_url
     try:
-      formatted_path = self.endpoint.path.format(**path_params)
+      formatted_path = _format_path(self.endpoint.path, path_params)
     except KeyError as e:
       missing_param = e.args[0] if e.args else str(e)
       for param in parameters:
