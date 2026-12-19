@@ -228,5 +228,7 @@ def _get_dereferenced_args(tool: LangchainBaseTool) -> dict[str, Any]:
     json_schema = schema.model_json_schema()
   else:
     json_schema = schema.schema()
-  properties: dict[str, Any] = dereference_schema(json_schema)['properties']
+  properties: dict[str, Any] = dereference_schema(json_schema).get(
+      'properties', {}
+  )
   return properties

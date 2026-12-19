@@ -438,3 +438,19 @@ def test_declaration_resolves_dict_args_schema_without_changing_it():
   assert address.properties["city"].type == "STRING"
   assert langchain_tool._get_declaration() == first
   assert args_schema == original
+
+
+def test_declaration_accepts_dict_args_schema_without_properties():
+  """A dict args_schema with no properties declares a tool with no parameters."""
+  langchain_tool = StructuredTool.from_function(
+      lambda **kwargs: None,
+      name="ping",
+      description="Pings",
+      args_schema={"type": "object"},
+  )
+
+  declaration = LangchainTool(langchain_tool)._get_declaration()
+
+  assert declaration.name == "ping"
+  assert declaration.description == "Pings"
+  assert declaration.parameters is None
