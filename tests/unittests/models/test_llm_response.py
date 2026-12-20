@@ -528,3 +528,100 @@ def test_create_non_stop_finish_without_parts_sets_error():
   assert response.finish_reason == types.FinishReason.MAX_TOKENS
   assert response.error_code == types.FinishReason.MAX_TOKENS
   assert response.error_message == 'Hit max_output_tokens'
+
+
+@pytest.mark.parametrize(
+    ('parts', 'finish_reason', 'expected_kept_count'),
+    [
+        pytest.param(
+            [types.Part(text='Analyzing tool arguments...', thought=True)],
+            types.FinishReason.MALFORMED_FUNCTION_CALL,
+            1,
+            id='thought_only_malformed_function_call',
+        ),
+        pytest.param(
+            [
+                types.Part(
+                    text='Budget spent in reasoning...',
+                    thought=True,
+                    thought_signature=b'sig-1',
+                ),
+                types.Part(text='   '),
+            ],
+            types.FinishReason.MAX_TOKENS,
+            1,
+            id='thought_plus_whitespace_max_tokens',
+        ),
+        pytest.param(
+            [types.Part(text='', thought_signature=b'sig-2')],
+            types.FinishReason.UNEXPECTED_TOOL_CALL,
+            1,
+            id='signature_only_unexpected_tool_call',
+        ),
+        pytest.param(
+            [types.Part(text=' \n\t ')],
+            types.FinishReason.MAX_TOKENS,
+            0,
+            id='whitespace_only_max_tokens',
+        ),
+    ],
+)
+def test_create_non_stop_finish_with_non_actionable_parts_sets_error(
+    parts: list[types.Part],
+    finish_reason: types.FinishReason,
+    expected_kept_count: int,
+):
+  response = LlmResponse.create(
+      types.GenerateContentResponse(
+          candidates=[
+              types.Candidate(
+                  content=types.Content(role='model', parts=parts),
+                  finish_reason=finish_reason,
+                  finish_message='Model failed before producing output',
+              )
+          ]
+      )
+  )
+
+  assert response.finish_reason == finish_reason
+  assert response.error_code == finish_reason
+  assert response.error_message == 'Model failed before producing output'
+  if expected_kept_count == 0:
+    assert response.content is None
+  else:
+    assert response.content is not None
+    assert len(response.content.parts) == expected_kept_count
+    assert all(
+        p.thought or (p.thought_signature and p.text is None)
+        for p in response.content.parts
+    )
+
+
+@pytest.mark.parametrize(
+    'finish_reason',
+    [
+        None,
+        types.FinishReason.FINISH_REASON_UNSPECIFIED,
+        types.FinishReason.CONTINUATION,
+    ],
+)
+def test_create_thought_only_non_terminal_finish_reason_has_no_error(
+    finish_reason: types.FinishReason | None,
+):
+  response = LlmResponse.create(
+      types.GenerateContentResponse(
+          candidates=[
+              types.Candidate(
+                  content=types.Content(
+                      role='model',
+                      parts=[types.Part(text='still thinking', thought=True)],
+                  ),
+                  finish_reason=finish_reason,
+              )
+          ]
+      )
+  )
+
+  assert response.error_code is None
+  assert response.content is not None
+  assert response.content.parts[0].thought is True

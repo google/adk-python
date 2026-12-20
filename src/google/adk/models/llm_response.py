@@ -252,8 +252,19 @@ class LlmResponse(BaseModel):
     usage_metadata = generate_content_response.usage_metadata
     if generate_content_response.candidates:
       candidate = generate_content_response.candidates[0]
+      has_parts = bool(candidate.content and candidate.content.parts)
+      is_non_stop_failure = candidate.finish_reason not in (
+          None,
+          types.FinishReason.STOP,
+          types.FinishReason.FINISH_REASON_UNSPECIFIED,
+          types.FinishReason.CONTINUATION,
+      )
       if (
-          candidate.content and candidate.content.parts
+          has_parts
+          and not (
+              is_non_stop_failure
+              and not _has_actionable_content(candidate.content)
+          )
       ) or candidate.finish_reason == types.FinishReason.STOP:
         return LlmResponse(
             content=candidate.content,
@@ -267,7 +278,14 @@ class LlmResponse(BaseModel):
             model_version=generate_content_response.model_version,
         )
       else:
+        retained_content = (
+            _retain_thought_and_signature_parts(candidate.content)
+            if has_parts
+            else None
+        )
         return LlmResponse(
+            content=retained_content,
+            grounding_metadata=candidate.grounding_metadata,
             error_code=candidate.finish_reason,
             error_message=candidate.finish_message,
             citation_metadata=candidate.citation_metadata,
@@ -300,3 +318,53 @@ class LlmResponse(BaseModel):
             usage_metadata=usage_metadata,
             model_version=generate_content_response.model_version,
         )
+
+
+def _has_actionable_content(content: types.Content | None) -> bool:
+  """Returns whether `content` carries visible or executable model output."""
+  if not content or not content.parts:
+    return False
+  for part in content.parts:
+    if part.function_call is not None or part.function_response is not None:
+      return True
+    if (
+        getattr(part, 'tool_call', None) is not None
+        or getattr(part, 'tool_response', None) is not None
+    ):
+      return True
+    if (
+        part.executable_code is not None
+        or part.code_execution_result is not None
+    ):
+      return True
+    if part.inline_data is not None or part.file_data is not None:
+      return True
+    if not getattr(part, 'thought', False) and part.text and part.text.strip():
+      return True
+  return False
+
+
+def _retain_thought_and_signature_parts(
+    content: types.Content | None,
+) -> types.Content | None:
+  """Keeps only thought or thought-signature parts on non-actionable errors."""
+  if not content or not content.parts:
+    return None
+  kept_parts: list[types.Part] = []
+  changed = False
+  for part in content.parts:
+    if getattr(part, 'thought', False):
+      kept_parts.append(part)
+    elif part.thought_signature:
+      if part.text is not None:
+        kept_parts.append(part.model_copy(update={'text': None}))
+        changed = True
+      else:
+        kept_parts.append(part)
+    else:
+      changed = True
+  if not kept_parts:
+    return None
+  if not changed and len(kept_parts) == len(content.parts):
+    return content
+  return content.model_copy(update={'parts': kept_parts})

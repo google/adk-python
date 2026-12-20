@@ -1092,3 +1092,62 @@ async def test_sse_streaming_malformed_function_call_retry_budget(
     ] == ["done"]
   else:
     assert [e.error_code for e in final_events if e.error_code] == [_MALFORMED]
+
+
+async def test_unary_thought_only_malformed_call_retries_without_resetting_budget() -> (
+    None
+):
+  """Unary thought-only MALFORMED_FUNCTION_CALL triggers retry and increments budget."""
+  candidates = [
+      types.Candidate(finish_reason=_MALFORMED, finish_message="empty bad"),
+      types.Candidate(
+          content=types.Content(
+              role="model",
+              parts=[
+                  types.Part(text="Thinking how to call tool...", thought=True),
+                  types.Part(text="   "),
+              ],
+          ),
+          finish_reason=_MALFORMED,
+          finish_message="thought bad",
+      ),
+      types.Candidate(
+          content=types.Content(role="model", parts=[types.Part(text="done")]),
+          finish_reason=types.FinishReason.STOP,
+      ),
+  ]
+  calls = {"n": 0}
+
+  async def fake_generate_content(**_):
+    idx = calls["n"]
+    calls["n"] += 1
+    return types.GenerateContentResponse(candidates=[candidates[idx]])
+
+  client = Client(api_key="fake-key")
+  client.aio.models.generate_content = fake_generate_content
+  agent = LlmAgent(
+      name="root_agent",
+      model=Gemini(model="gemini-2.5-flash", client=client),
+      output_key="answer",
+  )
+  plugin = ReflectAndRetryModelPlugin(max_retries=2)
+  runner = testing_utils.TestInMemoryRunner(
+      app=App(name="InMemoryRunner", root_agent=agent, plugins=[plugin])
+  )
+
+  events = await runner.run_async_with_new_session("hi")
+
+  retry_counts = [
+      fc.args["retry_count"]
+      for e in events
+      for fc in e.get_function_calls()
+      if fc.name == _HANDLE_ERROR_TOOL
+  ]
+  assert calls["n"] == 3
+  assert retry_counts == [1, 2]
+  state_deltas = [
+      e.actions.state_delta["answer"]
+      for e in events
+      if e.actions and "answer" in e.actions.state_delta
+  ]
+  assert state_deltas == ["done"]
