@@ -382,15 +382,6 @@ def _collect_answered_call_keys(
   return answered_call_keys
 
 
-def _collect_long_running_tool_ids(events: list[Event]) -> set[str]:
-  """Returns the ids of all long-running tool calls marked in ``events``."""
-  ids: set[str] = set()
-  for event in events:
-    if event.long_running_tool_ids:
-      ids.update(event.long_running_tool_ids)
-  return ids
-
-
 def drop_orphaned_function_calls(
     events: list[Event],
 ) -> list[Event]:
@@ -405,8 +396,8 @@ def drop_orphaned_function_calls(
   some model families, so a missing id does not imply a missing response.
 
   Pending long-running tool calls (including auth and confirmation requests)
-  marked in ``event.long_running_tool_ids`` are also left alone because they
-  legitimately emit no response until resumed.
+  marked on the same event in ``long_running_tool_ids`` are also left alone
+  because they legitimately emit no response until resumed.
 
   Responses pair with the newest call carrying the same id, so an id reused in
   a later turn cannot keep an earlier or later unanswered call alive.
@@ -418,7 +409,6 @@ def drop_orphaned_function_calls(
     The events with orphaned function_call parts removed.
   """
   answered_call_keys = _collect_answered_call_keys(events)
-  long_running_ids = _collect_long_running_tool_ids(events)
 
   orphaned_ids: list[str] = []
   result_events: list[Event] = []
@@ -435,7 +425,7 @@ def drop_orphaned_function_calls(
           call
           and call.id
           and (event_index, call.id) not in answered_call_keys
-          and call.id not in long_running_ids
+          and call.id not in (event.long_running_tool_ids or ())
       ):
         orphaned_ids.append(call.id)
         continue

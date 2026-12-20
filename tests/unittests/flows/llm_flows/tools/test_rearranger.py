@@ -317,6 +317,42 @@ def test_drop_orphaned_calls_preserves_pending_long_running_tool():
   assert result == [lr_call]
 
 
+def test_drop_orphaned_calls_long_running_exemption_is_event_local():
+  """A long-running marker only exempts calls carried by the same event."""
+
+  def _call(invocation_id: str, name: str, marked: bool) -> Event:
+    return Event(
+        invocation_id=invocation_id,
+        author="test_agent",
+        long_running_tool_ids={"same"} if marked else None,
+        content=types.Content(
+            role="model",
+            parts=[
+                types.Part(
+                    function_call=types.FunctionCall(
+                        id="same", name=name, args={}
+                    )
+                )
+            ],
+        ),
+    )
+
+  pending = _call("inv1", "watch", True)
+  ordinary = _call("inv2", "lookup", False)
+
+  assert drop_orphaned_function_calls([pending, ordinary]) == [pending]
+  assert drop_orphaned_function_calls([ordinary, pending]) == [pending]
+
+  pending_response = _resp_event("same", "watch", "done", invocation_id="inv1")
+  user_turn = Event(
+      author="user",
+      content=types.Content(role="user", parts=[types.Part(text="next")]),
+  )
+  assert drop_orphaned_function_calls(
+      [pending, pending_response, user_turn, ordinary]
+  ) == [pending, pending_response, user_turn]
+
+
 def test_drop_orphaned_calls_preserves_pending_auth_and_confirmation_calls():
   """Pending auth and confirmation calls with long_running_tool_ids are preserved."""
   auth_call = Event(
