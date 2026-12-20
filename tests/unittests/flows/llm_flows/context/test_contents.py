@@ -572,6 +572,193 @@ async def test_rewind_events_are_filtered_out():
   ]
 
 
+def _function_call_content(call_id: str, name: str) -> types.Content:
+  return types.Content(
+      role="model",
+      parts=[
+          types.Part(
+              function_call=types.FunctionCall(id=call_id, name=name, args={})
+          )
+      ],
+  )
+
+
+def _function_response_content(call_id: str, name: str) -> types.Content:
+  return types.Content(
+      role="user",
+      parts=[
+          types.Part(
+              function_response=types.FunctionResponse(
+                  id=call_id, name=name, response={"result": "ok"}
+              )
+          )
+      ],
+  )
+
+
+async def _current_turn_contents(
+    events: list[Event],
+    *,
+    isolation_scope: str | None = None,
+    user_content: str = "",
+) -> list[types.Content]:
+  agent = Agent(
+      model="gemini-2.5-flash", name="test_agent", include_contents="none"
+  )
+  llm_request = LlmRequest(model="gemini-2.5-flash")
+  invocation_context = await testing_utils.create_invocation_context(
+      agent=agent, user_content=user_content
+  )
+  if isolation_scope is not None:
+    invocation_context.isolation_scope = isolation_scope
+  invocation_context.session.events = events
+  async for _ in contents.request_processor.run_async(
+      invocation_context, llm_request
+  ):
+    pass
+  return llm_request.contents
+
+
+def _rewind_event(invocation_id: str) -> Event:
+  return Event(
+      invocation_id="rewind_inv",
+      author="user",
+      actions=EventActions(rewind_before_invocation_id=invocation_id),
+  )
+
+
+@pytest.mark.asyncio
+async def test_include_contents_none_skips_rewound_latest_turn():
+  """A rewound latest user turn falls back to the previous live turn."""
+  events = [
+      Event(
+          invocation_id="inv1",
+          author="user",
+          content=types.UserContent("Keep this turn."),
+      ),
+      Event(
+          invocation_id="inv1",
+          author="test_agent",
+          content=types.ModelContent("Kept response."),
+      ),
+      Event(
+          invocation_id="inv2",
+          author="user",
+          content=types.UserContent("Discard this turn."),
+      ),
+      Event(
+          invocation_id="inv2",
+          author="test_agent",
+          content=types.ModelContent("Discarded response."),
+      ),
+  ]
+
+  assert await _current_turn_contents(events + [_rewind_event("inv2")]) == [
+      types.UserContent("Keep this turn."),
+      types.ModelContent("Kept response."),
+  ]
+
+
+@pytest.mark.asyncio
+async def test_include_contents_none_without_rewind_keeps_latest_turn():
+  """Without a rewind, the latest user turn is still the anchor."""
+  events = [
+      Event(
+          invocation_id="inv1",
+          author="user",
+          content=types.UserContent("Earlier turn."),
+      ),
+      Event(
+          invocation_id="inv2",
+          author="user",
+          content=types.UserContent("Latest turn."),
+      ),
+  ]
+
+  assert await _current_turn_contents(events) == [
+      types.UserContent("Latest turn.")
+  ]
+
+
+@pytest.mark.asyncio
+async def test_include_contents_none_skips_rewound_turn_with_tool_call():
+  """A rewound turn's tool call and result do not displace the live turn."""
+  events = [
+      Event(
+          invocation_id="inv1",
+          author="user",
+          content=types.UserContent("Keep this turn."),
+      ),
+      Event(
+          invocation_id="inv1",
+          author="test_agent",
+          content=_function_call_content("call_1", "lookup"),
+      ),
+      Event(
+          invocation_id="inv1",
+          author="test_agent",
+          content=_function_response_content("call_1", "lookup"),
+      ),
+      Event(
+          invocation_id="inv2",
+          author="user",
+          content=types.UserContent("Discard this turn."),
+      ),
+      Event(
+          invocation_id="inv2",
+          author="test_agent",
+          content=_function_call_content("call_2", "lookup"),
+      ),
+      Event(
+          invocation_id="inv2",
+          author="test_agent",
+          content=_function_response_content("call_2", "lookup"),
+      ),
+      _rewind_event("inv2"),
+  ]
+
+  result = await _current_turn_contents(events)
+
+  assert result[0] == types.UserContent("Keep this turn.")
+  assert [p.function_call.name for p in result[1].parts] == ["lookup"]
+  assert [p.function_response.name for p in result[2].parts] == ["lookup"]
+  assert len(result) == 3
+
+
+@pytest.mark.asyncio
+async def test_include_contents_none_scoped_task_skips_rewound_turn():
+  """A scoped task agent anchors on its last live turn after a rewind."""
+  events = [
+      Event(
+          invocation_id="inv1",
+          author="user",
+          isolation_scope="task_1",
+          content=types.UserContent("Keep this turn."),
+      ),
+      Event(
+          invocation_id="inv1",
+          author="test_agent",
+          isolation_scope="task_1",
+          content=types.ModelContent("Kept response."),
+      ),
+      Event(
+          invocation_id="inv2",
+          author="user",
+          isolation_scope="task_1",
+          content=types.UserContent("Discard this turn."),
+      ),
+      _rewind_event("inv2"),
+  ]
+
+  assert await _current_turn_contents(
+      events, isolation_scope="task_1", user_content="Run the task."
+  ) == [
+      types.Content(role="user", parts=[types.Part(text="Run the task.")]),
+      types.UserContent("Keep this turn."),
+      types.ModelContent("Kept response."),
+  ]
+
+
 @pytest.mark.asyncio
 async def test_other_agent_empty_content():
   """Test that other agent messages with only thoughts or empty content are filtered out."""
