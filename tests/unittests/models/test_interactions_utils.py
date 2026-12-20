@@ -5096,6 +5096,42 @@ class TestBuildInteractionsRequestLog:
 
     assert '  [thought]: ...\n' in log
 
+  @pytest.mark.parametrize(
+      ('step', 'expected_line'),
+      [
+          pytest.param(
+              {'type': 'user_input', 'content': 'Plain text prompt'},
+              '  [user_input]: text: "Plain text prompt"\n',
+              id='short_string_content',
+          ),
+          pytest.param(
+              {'type': 'user_input', 'content': 'a' * 300},
+              '  [user_input]: text: "' + 'a' * 200 + '..."\n',
+              id='long_string_content_truncated',
+          ),
+          pytest.param(
+              {'role': 'user', 'content': 'Legacy turn text'},
+              '  [user]: text: "Legacy turn text"\n',
+              id='legacy_turn_string_content',
+          ),
+      ],
+  )
+  def test_string_step_content_is_logged_and_truncated(
+      self, step: object, expected_line: str
+  ) -> None:
+    """Plain-string step content logs as text without iterating characters."""
+    log = interactions_utils.build_interactions_request_log(
+        model='m',
+        input_steps=[step],
+        system_instruction=None,
+        tools=None,
+        generation_config=None,
+        previous_interaction_id=None,
+        stream=False,
+    )
+
+    assert expected_line in log
+
 
 class TestBuildInteractionsResponseLog:
   """Tests for build_interactions_response_log."""

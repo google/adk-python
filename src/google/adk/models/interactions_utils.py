@@ -1687,9 +1687,13 @@ def _format_request_step_log(step: StepParam) -> str:
   label = step_type or step_dict.get('role') or 'unknown'
 
   if 'content' in step_dict:
-    contents = cast(
-        'list[Mapping[str, object]]', step_dict.get('content') or []
-    )
+    raw_content = step_dict.get('content')
+    if isinstance(raw_content, str):
+      truncated = (
+          raw_content[:200] + '...' if len(raw_content) > 200 else raw_content
+      )
+      return f'  [{label}]: text: "{truncated}"'
+    contents = cast('list[Mapping[str, object]]', raw_content or [])
     content_strs = []
     for content in contents:
       content_type = content.get('type', 'unknown')
