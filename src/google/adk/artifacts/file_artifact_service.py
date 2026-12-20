@@ -714,6 +714,7 @@ class FileArtifactService(BaseArtifactService):
         filename,
         session_id,
         version,
+        artifact_util._MAX_ARTIFACT_REFERENCE_DEPTH,
     )
 
   def _load_artifact_sync(
@@ -723,8 +724,9 @@ class FileArtifactService(BaseArtifactService):
       filename: str,
       session_id: str | None,
       version: int | None,
+      remaining_depth: int,
   ) -> types.Part | None:
-    """Loads an artifact from disk."""
+    """Loads an artifact from disk within `remaining_depth` reference hops."""
     artifact_dir, _ = self._artifact_dir(
         app_name=app_name,
         user_id=user_id,
@@ -758,16 +760,12 @@ class FileArtifactService(BaseArtifactService):
     if metadata and metadata.file_uri:
       file_uri = metadata.file_uri
       if file_uri.startswith("artifact://"):
-        parsed_uri = artifact_util.parse_artifact_uri(file_uri)
-        if not parsed_uri:
-          raise InputValidationError(
-              f"Invalid artifact reference URI: {file_uri}"
-          )
-        artifact_util.validate_artifact_reference_scope(
+        parsed_uri = artifact_util.resolve_artifact_reference(
+            file_uri=file_uri,
             app_name=app_name,
             user_id=user_id,
             session_id=session_id,
-            parsed_uri=parsed_uri,
+            remaining_depth=remaining_depth,
         )
         return self._load_artifact_sync(
             app_name=parsed_uri.app_name,
@@ -775,6 +773,7 @@ class FileArtifactService(BaseArtifactService):
             filename=parsed_uri.filename,
             session_id=parsed_uri.session_id,
             version=parsed_uri.version,
+            remaining_depth=remaining_depth - 1,
         )
       return types.Part(
           file_data=types.FileData(
