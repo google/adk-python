@@ -239,6 +239,40 @@ def test_drop_orphaned_calls_prunes_unanswered_in_parallel_tool_calls():
   assert result[1] == resp_1
 
 
+def test_drop_orphaned_calls_reused_id_drops_earlier_orphan():
+  """A response for a later call with the same id does not keep an older orphan."""
+  orphan_call = _call_event("call_1", "lookup", invocation_id="inv1")
+  user_turn = Event(
+      invocation_id="inv2",
+      author="user",
+      content=types.UserContent("try again"),
+  )
+  answered_call = _call_event("call_1", "lookup", invocation_id="inv2")
+  answered_resp = _resp_event("call_1", "lookup", "found", invocation_id="inv2")
+  events = [orphan_call, user_turn, answered_call, answered_resp]
+
+  result = drop_orphaned_function_calls(events)
+
+  assert result == [user_turn, answered_call, answered_resp]
+
+
+def test_drop_orphaned_calls_reused_id_drops_later_orphan():
+  """An earlier response with a reused id does not keep a later unanswered call."""
+  answered_call = _call_event("call_1", "lookup", invocation_id="inv1")
+  answered_resp = _resp_event("call_1", "lookup", "found", invocation_id="inv1")
+  user_turn = Event(
+      invocation_id="inv2",
+      author="user",
+      content=types.UserContent("stop"),
+  )
+  orphan_call = _call_event("call_1", "lookup", invocation_id="inv2")
+  events = [answered_call, answered_resp, user_turn, orphan_call]
+
+  result = drop_orphaned_function_calls(events)
+
+  assert result == [answered_call, answered_resp, user_turn]
+
+
 def test_drop_orphaned_calls_prevents_unclosed_tool_use_in_anthropic_conversion():
   """Pruned events converted for Anthropic contain no unclosed tool_use blocks."""
   orphan_call = _call_event("fc_interrupted", "slow_tool")

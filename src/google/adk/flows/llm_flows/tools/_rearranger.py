@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 from bisect import bisect_left
+from bisect import bisect_right
 import logging
 
 from google.genai import types
@@ -350,14 +351,35 @@ def drop_orphaned_function_responses(
   return result_events
 
 
-def _collect_function_response_ids(events: list[Event]) -> set[str]:
-  """Returns the ids of every function response recorded in ``events``."""
-  response_ids: set[str] = set()
-  for event in events:
+def _collect_answered_call_keys(
+    events: list[Event],
+) -> set[tuple[int, str]]:
+  """Returns the (event index, call id) pairs that have a matching response.
+
+  Each response answers the newest call at or before it carrying the same id.
+  A reused id therefore cannot keep an orphaned call alive or drop a call that
+  its own later response answers.
+  """
+  call_event_indices_by_id: dict[str, list[int]] = {}
+  for i, event in enumerate(events):
+    for function_call in event.get_function_calls():
+      if function_call.id:
+        call_event_indices_by_id.setdefault(function_call.id, []).append(i)
+
+  answered_call_keys: set[tuple[int, str]] = set()
+  for i, event in enumerate(events):
     for function_response in event.get_function_responses():
-      if function_response.id:
-        response_ids.add(function_response.id)
-  return response_ids
+      if not function_response.id:
+        continue
+      call_event_indices = call_event_indices_by_id.get(function_response.id)
+      if not call_event_indices:
+        continue
+      preceding_calls = bisect_right(call_event_indices, i)
+      if preceding_calls:
+        answered_call_keys.add(
+            (call_event_indices[preceding_calls - 1], function_response.id)
+        )
+  return answered_call_keys
 
 
 def _collect_long_running_tool_ids(events: list[Event]) -> set[str]:
@@ -386,18 +408,21 @@ def drop_orphaned_function_calls(
   marked in ``event.long_running_tool_ids`` are also left alone because they
   legitimately emit no response until resumed.
 
+  Responses pair with the newest call carrying the same id, so an id reused in
+  a later turn cannot keep an earlier or later unanswered call alive.
+
   Args:
     events: The events being assembled into request contents.
 
   Returns:
     The events with orphaned function_call parts removed.
   """
-  response_ids = _collect_function_response_ids(events)
+  answered_call_keys = _collect_answered_call_keys(events)
   long_running_ids = _collect_long_running_tool_ids(events)
 
   orphaned_ids: list[str] = []
   result_events: list[Event] = []
-  for event in events:
+  for event_index, event in enumerate(events):
     parts = event.content.parts if event.content else None
     if not parts or not event.get_function_calls():
       result_events.append(event)
@@ -409,7 +434,7 @@ def drop_orphaned_function_calls(
       if (
           call
           and call.id
-          and call.id not in response_ids
+          and (event_index, call.id) not in answered_call_keys
           and call.id not in long_running_ids
       ):
         orphaned_ids.append(call.id)

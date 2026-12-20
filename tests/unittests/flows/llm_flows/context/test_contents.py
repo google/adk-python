@@ -2654,3 +2654,58 @@ def test_get_contents_pairs_results_posted_together_for_calls_from_two_turns():
       ["both done"],
       ["thanks"],
   ]
+
+
+def test_get_contents_drops_unanswered_call_with_reused_id():
+  """A response for an earlier call with the same id does not keep a later orphan."""
+
+  def _call(args: str, invocation_id: str) -> Event:
+    return Event(
+        invocation_id=invocation_id,
+        author="my_agent",
+        content=types.ModelContent([
+            types.Part(
+                function_call=types.FunctionCall(
+                    id="call_1", name="lookup", args={"q": args}
+                )
+            )
+        ]),
+    )
+
+  def _response(result: str, invocation_id: str) -> Event:
+    return Event(
+        invocation_id=invocation_id,
+        author="my_agent",
+        content=types.UserContent([
+            types.Part(
+                function_response=types.FunctionResponse(
+                    id="call_1",
+                    name="lookup",
+                    response={"result": result},
+                )
+            )
+        ]),
+    )
+
+  events = [
+      _call("first", "inv1"),
+      _response("first result", "inv1"),
+      Event(
+          invocation_id="inv2",
+          author="user",
+          content=types.UserContent("stop, do something else"),
+      ),
+      _call("second", "inv2"),
+  ]
+
+  result = contents._get_contents(  # pylint: disable=protected-access
+      None, events, agent_name="my_agent"
+  )
+
+  function_calls = [
+      part.function_call
+      for content in result
+      for part in content.parts or []
+      if part.function_call
+  ]
+  assert [call.args for call in function_calls] == [{"q": "first"}]
