@@ -194,7 +194,7 @@ async def test_grounding_metadata_is_not_stored_in_state_after_invocation():
 async def test_grounding_metadata_after_parallel_tool_calls(
     second_metadata: types.GroundingMetadata | None,
 ):
-  """Metadata stays typed, and the last grounding call's metadata wins."""
+  """Metadata stays typed, and parallel grounding calls combine queries."""
   first_metadata = types.GroundingMetadata(
       web_search_queries=['first query'],
       search_entry_point=types.SearchEntryPoint(
@@ -253,4 +253,12 @@ async def test_grounding_metadata_after_parallel_tool_calls(
   final_event = events[-1]
   assert final_event.content.parts[0].text == 'Final response from root'
   assert isinstance(final_event.grounding_metadata, types.GroundingMetadata)
-  assert final_event.grounding_metadata == (second_metadata or first_metadata)
+  expected_metadata = (
+      types.GroundingMetadata(
+          web_search_queries=['first query', 'second query']
+      )
+      if second_metadata
+      else first_metadata
+  )
+  assert final_event.grounding_metadata == expected_metadata
+
