@@ -278,6 +278,63 @@ async def test_load_artifacts_converts_docx_to_text(xml_text, expected_text):
 
 
 @pytest.mark.asyncio
+async def test_load_artifacts_converts_docx_preserves_inline_layout():
+  """Tabs, line breaks and non-breaking hyphens survive DOCX extraction."""
+  artifact_name = 'document.docx'
+
+  # Word stores these as empty elements between <w:t> runs.
+  docx_bytes_io = io.BytesIO()
+  with zipfile.ZipFile(docx_bytes_io, 'w') as zf:
+    zf.writestr(
+        'word/document.xml',
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n<w:document'
+        ' xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+        '<w:body>'
+        '<w:p><w:r><w:t>Name:</w:t><w:tab/><w:t>Ada</w:t></w:r></w:p>'
+        '<w:p><w:r><w:t>123 Main Street</w:t><w:br/>'
+        '<w:t>Springfield</w:t><w:cr/><w:t>USA</w:t></w:r></w:p>'
+        '<w:p><w:r><w:t>an e</w:t><w:noBreakHyphen/><w:t>mail</w:t></w:r></w:p>'
+        '</w:body></w:document>',
+    )
+
+  docx_bytes = docx_bytes_io.getvalue()
+
+  artifact = types.Part(
+      inline_data=types.Blob(
+          data=docx_bytes, mime_type='application/octet-stream'
+      )
+  )
+
+  tool_context = _StubToolContext({artifact_name: artifact})
+  llm_request = LlmRequest(
+      contents=[
+          types.Content(
+              role='user',
+              parts=[
+                  types.Part(
+                      function_response=types.FunctionResponse(
+                          name='load_artifacts',
+                          response={'artifact_names': [artifact_name]},
+                      )
+                  )
+              ],
+          )
+      ]
+  )
+
+  await load_artifacts_tool.process_llm_request(
+      tool_context=tool_context, llm_request=llm_request
+  )
+
+  artifact_part = llm_request.contents[-1].parts[1]
+  assert artifact_part.inline_data is None
+  assert (
+      artifact_part.text
+      == 'Name:\tAda\n123 Main Street\nSpringfield\nUSA\nan e-mail'
+  )
+
+
+@pytest.mark.asyncio
 async def test_load_artifacts_converts_docx_octet_stream_inline_file_to_text():
   """DOCX binary payloads named 'inline-file' with octet-stream are extracted."""
   artifact_name = 'inline-file'
