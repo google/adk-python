@@ -1710,6 +1710,55 @@ async def test_generate_content_async(mock_acompletion, lite_llm_instance):
   )
 
 
+@pytest.mark.parametrize(
+    "call_format",
+    ["wrapped_deepseek", "unwrapped_deepseek", "tag"],
+)
+@pytest.mark.parametrize(
+    "code_before_call", [True, False], ids=["before", "after"]
+)
+async def test_generate_content_async_preserves_indented_code_with_inline_call(
+    call_format, code_before_call, mock_acompletion, lite_llm_instance
+):
+  """Extracting an inline call leaves Markdown code indentation intact."""
+  inner = (
+      "<｜tool▁call▁begin｜>function<｜tool▁sep｜>lookup\n"
+      "```json\n{}\n```<｜tool▁call▁end｜>"
+  )
+  call = {
+      "wrapped_deepseek": f"<｜tool▁calls▁begin｜>{inner}<｜tool▁calls▁end｜>",
+      "unwrapped_deepseek": inner,
+      "tag": '<tool_call>{"name":"lookup","arguments":{}}</tool_call>',
+  }[call_format]
+  code = "    print(42)"
+  content = f"{code}\n\n{call}" if code_before_call else f"{call}\n\n{code}"
+  mock_acompletion.return_value = ModelResponse(
+      model="test_model",
+      choices=[
+          Choices(
+              message=ChatCompletionAssistantMessage(
+                  role="assistant", content=content
+              )
+          )
+      ],
+  )
+
+  responses = [
+      response
+      async for response in lite_llm_instance.generate_content_async(
+          LLM_REQUEST_WITH_FUNCTION_DECLARATION
+      )
+  ]
+
+  parts = responses[0].content.parts
+  assert [part.function_call.name for part in parts if part.function_call] == [
+      "lookup"
+  ]
+  assert [part.text for part in parts if part.text is not None] == [
+      f"{code}\n\n" if code_before_call else f"\n\n{code}"
+  ]
+
+
 @pytest.mark.asyncio
 async def test_generate_content_async_with_model_override(
     mock_acompletion, lite_llm_instance
@@ -5194,7 +5243,7 @@ def test_parse_tool_calls_from_text_mixed_formats():
   assert len(tool_calls) == 2
   assert tool_calls[0].function.name == "ds_func"
   assert tool_calls[1].function.name == "std_func"
-  assert remainder == "some text"
+  assert remainder == "\nsome text"
 
 
 def test_parse_tool_calls_from_text_deepseek_indexes_follow_earlier_calls():
@@ -5377,7 +5426,7 @@ def test_parse_deepseek_unwrapped_unclosed_call_stays_text(unclosed, next_call):
       unclosed + next_call
   )
   assert [tc.function.name for tc in tool_calls] == ["save_note"]
-  assert remainder == unclosed.strip()
+  assert remainder == unclosed
 
 
 def test_parse_tool_calls_from_text_handles_deepseek_v31_format():
@@ -5641,7 +5690,7 @@ def test_split_message_content_keeps_tool_call_json_quoted_in_text(text):
                 "Let me check that for you.\n<tool_call>\n"
                 '{"name": "alpha", "arguments": {"value": 1}}\n</tool_call>'
             ),
-            "Let me check that for you.",
+            "Let me check that for you.\n",
         ),
         (
             (
@@ -5656,14 +5705,14 @@ def test_split_message_content_keeps_tool_call_json_quoted_in_text(text):
                 "Here is an unclosed fence:\n```\n<tool_call>\n"
                 '{"name": "alpha", "arguments": {"value": 1}}\n</tool_call>'
             ),
-            "Here is an unclosed fence:\n```",
+            "Here is an unclosed fence:\n```\n",
         ),
         (
             (
                 "<think>The user wants alpha.</think>\n"
                 '{"name": "alpha", "arguments": {"value": 1}}'
             ),
-            "<think>The user wants alpha.</think>",
+            "<think>The user wants alpha.</think>\n",
         ),
         (
             '<|python_tag|>{"name": "alpha", "arguments": {"value": 1}}',
@@ -5698,7 +5747,7 @@ def test_split_message_content_keeps_tool_call_json_quoted_in_text(text):
                 'Let me check.\n<tool_call>\n~~~JSON\n{"name": "alpha",'
                 ' "arguments": {"value": 1}}\n~~~\n</tool_call>'
             ),
-            "Let me check.",
+            "Let me check.\n",
         ),
         (
             (
@@ -5707,8 +5756,8 @@ def test_split_message_content_keeps_tool_call_json_quoted_in_text(text):
                 ' "arguments": {"value": 1}}</tool_call>'
             ),
             (
-                "<think>Not <tool_call>"
-                '{"name": "delete_file", "arguments": {}}</tool_call>.</think>'
+                '<think>Not <tool_call>{"name": "delete_file", "arguments":'
+                " {}}</tool_call>.</think>\n"
             ),
         ),
         (
@@ -5731,14 +5780,14 @@ def test_split_message_content_keeps_tool_call_json_quoted_in_text(text):
                 "<think>First.</think>\n<think>Second.</think>\n"
                 '{"name": "alpha", "arguments": {"value": 1}}'
             ),
-            "<think>First.</think>\n<think>Second.</think>",
+            "<think>First.</think>\n<think>Second.</think>\n",
         ),
         (
             (
                 "<think>Maybe call alpha.\n<tool_call>"
                 '{"name": "alpha", "arguments": {"value": 1}}</tool_call>'
             ),
-            "<think>Maybe call alpha.",
+            "<think>Maybe call alpha.\n",
         ),
     ],
     ids=[
@@ -5954,10 +6003,10 @@ def test_parse_tool_calls_from_text_indented_think_block_keeps_code(text):
 @pytest.mark.parametrize(
     ("prefix", "expected_content"),
     [
-        ("Wait - run `bar: ", "Wait - run `bar:"),
+        ("Wait - run `bar: ", "Wait - run `bar: "),
         (
             "Here is an unclosed fence:\n```\n",
-            "Here is an unclosed fence:\n```",
+            "Here is an unclosed fence:\n```\n",
         ),
     ],
     ids=["after_lone_backtick", "after_unclosed_fence"],
@@ -5984,10 +6033,10 @@ def test_split_message_content_parses_tool_call_with_code_marks_in_args(
 @pytest.mark.parametrize(
     ("prefix", "expected_content"),
     [
-        ("Wait - run `bar: ", "Wait - run `bar:"),
+        ("Wait - run `bar: ", "Wait - run `bar: "),
         (
             "Here is an unclosed fence:\n```\n",
-            "Here is an unclosed fence:\n```",
+            "Here is an unclosed fence:\n```\n",
         ),
     ],
     ids=["after_lone_backtick", "after_unclosed_fence"],
@@ -6067,7 +6116,7 @@ def test_split_message_content_keeps_lone_deepseek_token_quoted_in_fence(
   content, tool_calls = _split_message_content_and_tool_calls(message)
 
   assert [tool_call.function.name for tool_call in tool_calls] == ["alpha"]
-  assert content == quoted
+  assert content == quoted + "\n"
 
 
 @pytest.mark.parametrize(

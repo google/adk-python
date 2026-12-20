@@ -2796,8 +2796,8 @@ def _parse_deepseek_tool_calls_from_text(
       if tool_call:
         tool_calls.append(tool_call)
 
-  remainder = "".join(p for p in remainder_parts if p).strip()
-  return tool_calls, remainder or None
+  remainder = "".join(remainder_parts)
+  return tool_calls, remainder if remainder.strip() else None
 
 
 _TOOL_CALL_OPEN = "<tool_call>"
@@ -3440,7 +3440,8 @@ def _parse_tool_calls_from_text(
     if start == run_pos:
       pos = run_pos = _skip_whitespace(text_block, end)
   remainder_parts.append(text_block[cursor:])
-  return tool_calls, "".join(remainder_parts).strip() or None
+  remainder = "".join(remainder_parts)
+  return tool_calls, remainder if remainder.strip() else None
 
 
 def _split_message_content_and_tool_calls(
