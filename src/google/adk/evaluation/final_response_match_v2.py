@@ -14,6 +14,7 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import re
 from typing import ClassVar
@@ -111,6 +112,50 @@ def _extract_label_value(response: str, key: str) -> str | None:
   return raw.strip().lower()
 
 
+def _decode_json_string(raw: str) -> str:
+  """Decodes JSON escape sequences, keeping literal newlines intact."""
+  try:
+    decoded = json.loads(f'"{raw}"', strict=False)
+    if isinstance(decoded, str):
+      return decoded
+  except json.JSONDecodeError:
+    pass
+  return raw
+
+
+def _parse_reasoning(response: str) -> str | None:
+  """Extracts the judge's reasoning from its critique.
+
+  Args:
+    response: model response
+
+  Returns:
+    The reasoning, or None if the critique has none.
+  """
+  # The critique is not always valid JSON (code fences, trailing commas, or a
+  # value wrapped in a list as the prompt template shows), so the field is
+  # matched directly rather than parsing the whole response.
+  list_match = re.search(
+      r'"reasoning":\s*\['
+      r'(\s*"(?:[^"\\]|\\.)*"(?:\s*,\s*"(?:[^"\\]|\\.)*")*)'
+      r"\s*(?:,\s*)?\]",
+      response,
+  )
+  if list_match:
+    parts = [
+        text
+        for raw_item in re.findall(r'"((?:[^"\\]|\\.)*)"', list_match.group(1))
+        if (text := _decode_json_string(raw_item).strip())
+    ]
+    return " ".join(parts) or None
+  reasoning_match = re.search(
+      r'"reasoning":\s*\[?\s*"((?:[^"\\]|\\.)*)"', response
+  )
+  if not reasoning_match:
+    return None
+  return _decode_json_string(reasoning_match.group(1)).strip() or None
+
+
 def _parse_critique(response: str) -> Label:
   """Parses the judge model critique and extracts the final label.
 
@@ -147,6 +192,9 @@ class FinalResponseMatchV2Evaluator(LlmAsJudge[LlmAsAJudgeCriterion]):
   are aggregated by taking majority vote, and then the overall score is the
   fraction, ranging from 0 to 1, of valid samples. Higher values of overall
   score indicate better final response performance of the agent.
+
+  The judge's reasoning for the sample that decided an invocation is returned
+  in that invocation's `rationale`.
   """
 
   criterion_type: ClassVar[type[LlmAsAJudgeCriterion]] = LlmAsAJudgeCriterion
@@ -198,11 +246,16 @@ class FinalResponseMatchV2Evaluator(LlmAsJudge[LlmAsAJudgeCriterion]):
       return AutoRaterScore()
     label = _parse_critique(response_text)
     if label == Label.VALID:
-      return AutoRaterScore(score=1.0)
+      score = 1.0
     elif label == Label.INVALID:
-      return AutoRaterScore(score=0.0)
+      score = 0.0
     else:
-      return AutoRaterScore()
+      score = None
+
+    return AutoRaterScore(
+        score=score,
+        rationale=_parse_reasoning(response_text),
+    )
 
   @override
   def aggregate_per_invocation_samples(

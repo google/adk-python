@@ -197,6 +197,13 @@ async def call_llm_async(
     model_call_context = trace.set_span_in_context(span, caller_context)
 
   async def _call_llm_with_tracing() -> AsyncGenerator[LlmResponse, None]:
+    # Record the session ID before before_model_callback so callbacks can
+    # inspect, override, or clear it without the flow refilling it afterwards.
+    if llm_request._session_id is None:  # pylint: disable=protected-access
+      llm_request._session_id = (  # pylint: disable=protected-access
+          invocation_context.session.id
+      )
+
     # Runs before_model_callback inside the call_llm span so
     # plugins observe the same span as after/error callbacks.
     if response := await flow._handle_before_model_callback(

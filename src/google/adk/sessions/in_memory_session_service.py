@@ -48,6 +48,8 @@ def _light_copy(session: Session) -> Session:
   copied_session = session.model_copy(deep=False)
   copied_session.events = copy.copy(session.events)
   copied_session.state = copy.copy(session.state)
+  # A shallow copy shares the original's cache, which holds its event list.
+  copied_session._stored_event_ids = _session_util.StoredEventIds()  # pylint: disable=protected-access
   return copied_session
 
 
@@ -79,6 +81,56 @@ def _copy_event(event: Event) -> Event:
   if is_feature_enabled(FeatureName.IN_MEMORY_SESSION_SERVICE_LIGHT_COPY):
     return event
   return copy.deepcopy(event)
+
+
+def _cached_event_ids(session: Session) -> _session_util.StoredEventIds | None:
+  """Returns the id cache held on a session, or None when it holds none.
+
+  `Session` gives every instance one, an unpickled instance too. A session
+  whose private attributes other code removed or replaced holds none.
+
+  Args:
+    session: A session held in `InMemorySessionService.sessions`.
+  """
+  private = session.__pydantic_private__
+  return private.get('_stored_event_ids') if private else None
+
+
+def _stored_event_ids(session: Session) -> _session_util.StoredEventIds:
+  """Returns the ids of a stored session's events.
+
+  Used under IN_MEMORY_SESSION_SERVICE_EVENT_ID_INDEX. Cached on the session so
+  that each `append_event` costs O(1) rather than a scan of every stored event,
+  and so that the cache goes when the stored session does. Read again when
+  `session.events` was replaced, or its length or its last event changed
+  elsewhere. A change made elsewhere that keeps the list, its length and its
+  last event but not its ids (an event before the last replaced in place, one
+  removed and another inserted before the last, or a stored event given
+  another id) is not noticed.
+
+  Args:
+    session: A session held in `InMemorySessionService.sessions`.
+
+  Returns:
+    The ids of `session.events`, with the list, length and last event they
+    were read from.
+  """
+  stored_ids = _cached_event_ids(session)
+  events = session.events
+  if (
+      stored_ids is None
+      or stored_ids.events is not events
+      or stored_ids.length != len(events)
+      or (events and events[-1] is not stored_ids.last)
+  ):
+    # Replaced rather than updated: a shallow copy of `session` shares it.
+    stored_ids = _session_util.StoredEventIds()
+    stored_ids.events = events
+    stored_ids.length = len(events)
+    stored_ids.last = events[-1] if events else None
+    stored_ids.ids = {e.id for e in events}
+    session._stored_event_ids = stored_ids  # pylint: disable=protected-access
+  return stored_ids
 
 
 class InMemorySessionService(BaseSessionService):
@@ -352,6 +404,19 @@ class InMemorySessionService(BaseSessionService):
     aliased and state buckets are shallow-copied; subclasses that mutate
     ``session.events`` in place must either enable light copy or update
     ``self.sessions[app_name][user_id][session_id]`` as well.
+
+    Under ``IN_MEMORY_SESSION_SERVICE_EVENT_ID_INDEX``, the check for an equal
+    re-delivery reads the stored events only when one of them has the event's
+    id, so appending does not get slower as the session grows. Two changes
+    made outside this method are not noticed. One keeps the stored event
+    list, its length and its last event but brings in an event with another
+    id (an event before the last replaced in place, or one removed and
+    another inserted before the last). The other gives a stored event
+    another ``id``; under
+    ``IN_MEMORY_SESSION_SERVICE_LIGHT_COPY`` the stored event is the object
+    that was appended, so setting its ``id`` after the append does this. In
+    both cases an equal re-delivery of the event that has the new id is
+    stored, and its state delta applied, a second time.
     """
     if event.partial:
       return event
@@ -373,7 +438,18 @@ class InMemorySessionService(BaseSessionService):
     # equality gated on a matching id; distinct events that merely share an
     # id (e.g. tests that stamp a fixed uuid) are not equal and are kept.
     storage_session = self.sessions[app_name][user_id][session_id]
-    if any(e == event for e in storage_session.events if e.id == event.id):
+    stored_ids = None
+    if is_feature_enabled(FeatureName.IN_MEMORY_SESSION_SERVICE_EVENT_ID_INDEX):
+      stored_ids = _stored_event_ids(storage_session)
+    else:
+      cached_ids = _cached_event_ids(storage_session)
+      if cached_ids is not None and cached_ids.events is not None:
+        # Ids read while the feature was on: appends are not recorded now.
+        # pylint: disable-next=protected-access
+        storage_session._stored_event_ids = _session_util.StoredEventIds()
+    if (stored_ids is None or event.id in stored_ids.ids) and any(
+        e == event for e in storage_session.events if e.id == event.id
+    ):
       return event
 
     # Update the in-memory session.
@@ -388,6 +464,16 @@ class InMemorySessionService(BaseSessionService):
     else:
       storage_session.events.append(stored_event)
       storage_session.last_update_time = event.timestamp
+    # Keep the ids current when this call stored exactly one more event than
+    # they cover; anything else is read again by the next call.
+    if (
+        stored_ids is not None
+        and stored_ids.events is storage_session.events
+        and len(storage_session.events) == stored_ids.length + 1
+    ):
+      stored_ids.ids.add(stored_event.id)
+      stored_ids.length += 1
+      stored_ids.last = stored_event
 
     if event.actions and event.actions.state_delta:
       state_deltas = _session_util.extract_state_delta(

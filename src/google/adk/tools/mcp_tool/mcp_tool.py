@@ -51,17 +51,15 @@ from ...features import is_feature_enabled
 from ...flows.llm_flows.context._fencing import fence_schema_descriptions
 from ...flows.llm_flows.context._fencing import fence_tool_description
 from ...flows.llm_flows.context._fencing import TOOL_DESCRIPTION_PREAMBLE
-from ...utils._callable_utils import unwrap_callable
 from ...utils._function_call_names import RESERVED_TOOL_NAMES as _RESERVED_TOOL_NAMES
-from ...utils._sync_runner import invoke_callable as _invoke_callable
 from ...utils._sync_runner import is_async_callable as _is_async_callable
-from ...utils.context_utils import find_context_parameter
 # `is_feature_enabled(FeatureName._MCP_GRACEFUL_ERROR_HANDLING)` gates the
 # error-boundary and transport-crash-detection behavior added in this module.
 # When the flag is off (default) or via ADK_DISABLE_MCP_GRACEFUL_ERROR_HANDLING=1
 # `run_async` and `_run_async_impl` fall back to the pre-fix behavior.
 # The enum member is intentionally private (leading underscore) so it is not
 # part of the ADK public API; consumers flip the env var, not the symbol.
+from .._confirmation_utils import check_require_confirmation as _check_confirm
 from .._gemini_schema_util import _to_gemini_schema
 from ..base_authenticated_tool import BaseAuthenticatedTool
 from ..tool_context import ToolContext
@@ -251,9 +249,6 @@ class ProgressFnT(Protocol):
       message: str | None,
   ) -> None:
     ...
-
-
-_ConfirmationPredicate = Callable[..., bool | Awaitable[bool]]
 
 
 @runtime_checkable
@@ -483,11 +478,8 @@ class McpTool(BaseAuthenticatedTool):
               _MAX_RESPONSE_JSON_SCHEMA_LENGTH,
           )
           output_schema = None
-      output_schema = (
-          fence_schema_descriptions(output_schema)
-          if fenced and output_schema is not None
-          else output_schema
-      )
+      if fenced and output_schema is not None:
+        output_schema = fence_schema_descriptions(output_schema)
       function_decl = FunctionDeclaration(
           name=self.name,
           description=description,
@@ -533,6 +525,8 @@ class McpTool(BaseAuthenticatedTool):
           for i in range(len(function_declarations) - 1, -1, -1):
             if getattr(function_declarations[i], "name", None) == self.name:
               function_declarations[i] = self._build_fenced_declaration()
+              # Lets adapters keep a rendered output schema fenced.
+              llm_request._mark_tool_fenced(self.name)  # pylint: disable=protected-access
               replaced = True
               break
         if replaced:
@@ -602,65 +596,13 @@ class McpTool(BaseAuthenticatedTool):
       return uri
     return None
 
-  async def _invoke_callable(
-      self,
-      target: _ConfirmationPredicate,
-      args_to_call: dict[str, Any],
-  ) -> bool:
-    """Invokes a callable, handling both sync and async cases."""
-    return cast(
-        bool,
-        await _invoke_callable(
-            target, args_to_call, unwrapped=unwrap_callable(target)
-        ),
-    )
-
-  def _prepare_callable_args(
-      self,
-      target: Callable[..., Any],
-      args: dict[str, Any],
-      tool_context: ToolContext,
-  ) -> dict[str, Any]:
-    """Prepares arguments for invoking a user-provided callable."""
-    args_to_call = args.copy()
-    try:
-      signature = inspect.signature(target)
-    except (ValueError, TypeError):
-      return args_to_call
-
-    valid_params = set(signature.parameters.keys())
-    has_kwargs = any(
-        param.kind == inspect.Parameter.VAR_KEYWORD
-        for param in signature.parameters.values()
-    )
-
-    # Detect context parameter by type or fallback to 'tool_context' name
-    context_param = find_context_parameter(target) or "tool_context"
-    if context_param in valid_params or has_kwargs:
-      args_to_call[context_param] = tool_context
-
-    # Filter args_to_call only if there's no **kwargs
-    if not has_kwargs:
-      # Add context param to valid_params if it was added to args_to_call
-      if context_param in args_to_call:
-        valid_params.add(context_param)
-      args_to_call = {
-          k: v for k, v in args_to_call.items() if k in valid_params
-      }
-    return args_to_call
-
   @override
   async def check_require_confirmation(
       self, args: dict[str, Any], tool_context: ToolContext
   ) -> bool:
-    if callable(self._require_confirmation):
-      args_to_call = self._prepare_callable_args(
-          self._require_confirmation, args, tool_context
-      )
-      return await self._invoke_callable(
-          self._require_confirmation, args_to_call
-      )
-    return bool(self._require_confirmation)
+    return await _check_confirm(
+        self._require_confirmation, args=args, tool_context=tool_context
+    )
 
   @override
   async def run_async(
@@ -680,11 +622,7 @@ class McpTool(BaseAuthenticatedTool):
       if require_confirmation:
         if not tool_context.tool_confirmation:
           tool_context.request_confirmation(
-              hint=(
-                  f"Please approve or reject the tool call {self.name}() by"
-                  " responding with a FunctionResponse with an expected"
-                  " ToolConfirmation payload."
-              ),
+              hint=self._get_confirmation_hint(args, tool_context),
           )
           # The pause is not a tool result for the model to summarize; without
           # this the flow re-invokes the model, which calls the tool again.

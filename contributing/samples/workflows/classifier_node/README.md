@@ -11,7 +11,7 @@ A `ClassifierNode` asks one typed question about its input and emits the answer 
 - A `Choice` question routes to the chosen label.
 - A `Binary` question routes to `True` when the probability is at or above `threshold`, otherwise to `False`.
 
-The node's output is its unchanged input, so the next node receives the ticket. This sample uses `GeminiDecisionsClassifier`, which calls the Gemini Decisions API (`gemini-decision-1`) using a Gemini API key (`GOOGLE_API_KEY` or `GEMINI_API_KEY`). Any other `BaseClassifier`, such as `LlmClassifier`, can be swapped in without changing the graph.
+The node's output is its unchanged input, so the next node receives the ticket. This sample uses `GeminiDecisionsClassifier`, which calls the Gemini Decisions API (`gemini-decision-2`) using a Gemini API key (`GOOGLE_API_KEY` or `GEMINI_API_KEY`). Any other `BaseClassifier`, such as `LlmClassifier`, can be swapped in without changing the graph.
 
 ## Sample Inputs
 

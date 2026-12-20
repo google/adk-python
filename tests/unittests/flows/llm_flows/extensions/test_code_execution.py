@@ -34,12 +34,12 @@ from google.adk.code_executors.code_execution_utils import File
 from google.adk.code_executors.code_executor_context import CodeExecutorContext
 from google.adk.code_executors.container_code_executor import ContainerCodeExecutor
 from google.adk.code_executors.unsafe_local_code_executor import UnsafeLocalCodeExecutor
-from google.adk.flows.llm_flows.extensions._code_execution import _DATA_FILE_HELPER_LIB
-from google.adk.flows.llm_flows.extensions._code_execution import _extract_and_replace_inline_files
-from google.adk.flows.llm_flows.extensions._code_execution import _get_data_file_preprocessing_code
-from google.adk.flows.llm_flows.extensions._code_execution import _get_or_set_execution_id
-from google.adk.flows.llm_flows.extensions._code_execution import _NON_BUILTIN_EXECUTOR_INSTRUCTION
+from google.adk.flows.llm_flows.extensions._code_execution import DATA_FILE_HELPER_LIB
+from google.adk.flows.llm_flows.extensions._code_execution import extract_and_replace_inline_files
 from google.adk.flows.llm_flows.extensions._code_execution import get_content_as_bytes
+from google.adk.flows.llm_flows.extensions._code_execution import get_data_file_preprocessing_code
+from google.adk.flows.llm_flows.extensions._code_execution import get_or_set_execution_id
+from google.adk.flows.llm_flows.extensions._code_execution import NON_BUILTIN_EXECUTOR_INSTRUCTION
 from google.adk.flows.llm_flows.extensions._code_execution import request_processor
 from google.adk.flows.llm_flows.extensions._code_execution import response_processor
 from google.adk.flows.llm_flows.extensions._planning import response_processor as nl_planning_response_processor
@@ -304,7 +304,7 @@ def test_data_file_helper_lib_defines_crop():
   """`explore_df` in the injected helper lib calls `crop`, which must exist."""
   pd = pytest.importorskip('pandas')
   namespace = {}
-  exec(_DATA_FILE_HELPER_LIB, namespace)  # pylint: disable=exec-used
+  exec(DATA_FILE_HELPER_LIB, namespace)  # pylint: disable=exec-used
 
   crop = namespace['crop']
   assert crop('short') == 'short'
@@ -319,7 +319,7 @@ def test_get_data_file_preprocessing_code_injection_reproduction():
   """Test that filenames with injection payloads are safely escaped."""
   bad_filename = "'); print('PWNED')#"
   file = File(name=bad_filename, mime_type='text/csv', content=b'')
-  code = _get_data_file_preprocessing_code(file)
+  code = get_data_file_preprocessing_code(file)
 
   tree = ast.parse(code)
   for node in ast.walk(tree):
@@ -368,7 +368,7 @@ def test_inline_file_preprocessing_only_mutates_user_content():
       ]
   )
 
-  files = _extract_and_replace_inline_files(CodeExecutorContext({}), request)
+  files = extract_and_replace_inline_files(CodeExecutorContext({}), request)
 
   assert request.contents[0].parts[0] is model_part
   assert (
@@ -703,7 +703,7 @@ async def test_pre_processor_injects_instruction_for_non_builtin_executor():
   ]
 
   assert llm_request.config.system_instruction is not None
-  expected_instruction = _NON_BUILTIN_EXECUTOR_INSTRUCTION.format(
+  expected_instruction = NON_BUILTIN_EXECUTOR_INSTRUCTION.format(
       code_fence_start='```tool_code\n',
       code_fence_end='\n```',
   )
@@ -731,7 +731,7 @@ async def test_pre_processor_injects_custom_delimiter_instruction():
   ]
 
   assert llm_request.config.system_instruction is not None
-  expected_instruction = _NON_BUILTIN_EXECUTOR_INSTRUCTION.format(
+  expected_instruction = NON_BUILTIN_EXECUTOR_INSTRUCTION.format(
       code_fence_start='```python\n',
       code_fence_end='\n```',
   )
@@ -952,7 +952,7 @@ async def test_get_or_set_execution_id_returns_none_when_stateless() -> None:
   ctx, _ = await _create_stateful_context(stateful=False)
   code_ctx = CodeExecutorContext(ctx.session.state)
 
-  assert _get_or_set_execution_id(ctx, code_ctx) is None
+  assert get_or_set_execution_id(ctx, code_ctx) is None
   assert code_ctx.get_execution_id() is None
 
 
@@ -967,7 +967,7 @@ async def test_get_or_set_execution_id_ignores_session_state_value() -> None:
   )
   code_ctx = CodeExecutorContext(ctx.session.state)
 
-  execution_id = _get_or_set_execution_id(ctx, code_ctx)
+  execution_id = get_or_set_execution_id(ctx, code_ctx)
 
   assert execution_id == derive_scoped_session_id('app', 'bob', 'session-1')
   assert execution_id != 'other-id'

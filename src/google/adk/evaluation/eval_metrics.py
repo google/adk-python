@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import abc
 from enum import Enum
+from typing import Any
 
 from google.genai import types as genai_types
 from pydantic import alias_generators
@@ -543,6 +544,15 @@ def _get_metric_threshold(eval_metric: EvalMetric) -> float:
 
 
 class EvalMetricResultDetails(EvalBaseModel):
+  # Persisted inside `EvalSetResult` JSON without `exclude_none`, so older
+  # readers must ignore additive fields added in newer ADK versions.
+  model_config = ConfigDict(extra="ignore")
+
+  rationale: str | None = Field(
+      default=None,
+      description="The judge's reasoning behind the score for this invocation.",
+  )
+
   rubric_scores: list[RubricScore] | None = Field(
       default=None,
       description=(
@@ -564,6 +574,15 @@ class EvalMetricResultDetails(EvalBaseModel):
       description=(
           "Where the seconds behind an invocation duration score went."
           " Populated only by the invocation duration metric."
+      ),
+  )
+
+  metadata: dict[str, Any] | None = Field(
+      default=None,
+      description=(
+          "Optional metric-specific structured breakdown (JSON-serializable),"
+          " e.g. per-sentence verdicts under `sentences` for"
+          " `hallucinations_v1`."
       ),
   )
 

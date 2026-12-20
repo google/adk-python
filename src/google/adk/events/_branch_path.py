@@ -16,8 +16,10 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 
-class _BranchPath:
+
+class BranchPath:
   """Represents a hierarchical path for execution branches.
 
   A path consists of dot-separated segments (e.g., 'segment1.segment2'),
@@ -29,12 +31,12 @@ class _BranchPath:
   """
 
   def __init__(self, segments: list[str]):
-    """Initializes a _BranchPath with a list of segments."""
+    """Initializes a BranchPath with a list of segments."""
     self._segments = list(segments)
 
   @classmethod
-  def from_string(cls, path_str: str | None) -> _BranchPath:
-    """Parses a _BranchPath from a dot-separated string representation."""
+  def from_string(cls, path_str: str | None) -> BranchPath:
+    """Parses a BranchPath from a dot-separated string representation."""
     if not path_str:
       return cls([])
     return cls(path_str.split("."))
@@ -45,7 +47,7 @@ class _BranchPath:
 
   def __eq__(self, other: object) -> bool:
     """Returns True if segments are equal."""
-    if not isinstance(other, _BranchPath):
+    if not isinstance(other, BranchPath):
       return NotImplemented
     return self._segments == other._segments
 
@@ -80,13 +82,13 @@ class _BranchPath:
     return set(self.ordered_run_ids)
 
   @property
-  def parent(self) -> _BranchPath | None:
-    """Returns the parent _BranchPath, or None if this is a root path."""
+  def parent(self) -> BranchPath | None:
+    """Returns the parent BranchPath, or None if this is a root path."""
     if len(self._segments) <= 1:
       return None
-    return _BranchPath(self._segments[:-1])
+    return BranchPath(self._segments[:-1])
 
-  def is_descendant_of(self, ancestor: _BranchPath) -> bool:
+  def is_descendant_of(self, ancestor: BranchPath) -> bool:
     """Checks if this path is a descendant of the ancestor path.
 
     A path is a descendant if it starts with all segments of the ancestor path
@@ -97,10 +99,10 @@ class _BranchPath:
     return self._segments[: len(ancestor._segments)] == ancestor._segments
 
   @staticmethod
-  def common_prefix(paths: list[_BranchPath]) -> _BranchPath:
-    """Finds the common prefix of a list of _BranchPath objects."""
+  def common_prefix(paths: Sequence[BranchPath]) -> BranchPath:
+    """Finds the common prefix of a sequence of BranchPath objects."""
     if not paths:
-      return _BranchPath([])
+      return BranchPath([])
 
     common_segments = []
     for segments in zip(*[p.segments for p in paths]):
@@ -108,28 +110,28 @@ class _BranchPath:
         common_segments.append(segments[0])
       else:
         break
-    return _BranchPath(common_segments)
+    return BranchPath(common_segments)
 
   def append(
       self,
-      segment_or_path: str | _BranchPath,
+      segment_or_path: str | BranchPath,
       run_id: str | None = None,
-  ) -> _BranchPath:
-    """Returns a new _BranchPath with segment(s) appended.
+  ) -> BranchPath:
+    """Returns a new BranchPath with segment(s) appended.
 
     Args:
       segment_or_path: A segment name (str), dot-separated path (str), or another
-        _BranchPath instance to append.
+        BranchPath instance to append.
       run_id: Optional run ID (or function_call_id) to format segment as
         'name@run_id'.
     """
-    if isinstance(segment_or_path, _BranchPath):
+    if isinstance(segment_or_path, BranchPath):
       if run_id is not None:
         raise ValueError(
-            "run_id cannot be provided when segment_or_path is a _BranchPath"
+            "run_id cannot be provided when segment_or_path is a BranchPath"
             " instance."
         )
-      return _BranchPath(self._segments + segment_or_path.segments)
+      return BranchPath(self._segments + segment_or_path.segments)
 
     if run_id is not None:
       if "." in segment_or_path:
@@ -138,10 +140,10 @@ class _BranchPath:
             " path."
         )
       segment = f"{segment_or_path}@{run_id}"
-      return _BranchPath(self._segments + [segment])
+      return BranchPath(self._segments + [segment])
 
     new_segments = [s for s in segment_or_path.split(".") if s]
-    return _BranchPath(self._segments + new_segments)
+    return BranchPath(self._segments + new_segments)
 
   @classmethod
   def is_tool_branch(
@@ -248,8 +250,12 @@ class _BranchPath:
     """Creates a new dot-separated branch path string by appending a segment.
 
     Example:
-      _BranchPath.create_sub_branch('parent', name='child', run_id='1') ->
+      BranchPath.create_sub_branch('parent', name='child', run_id='1') ->
       'parent.child@1'
-      _BranchPath.create_sub_branch(None, name='agent') -> 'agent'
+      BranchPath.create_sub_branch(None, name='agent') -> 'agent'
     """
     return str(cls.from_string(base_branch).append(name, run_id=run_id))
+
+
+# Temporary alias for existing ADK and external callers until migrated.
+_BranchPath = BranchPath

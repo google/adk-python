@@ -19,8 +19,13 @@ from google.adk.agents.base_agent import BaseAgent
 from google.adk.agents.callback_context import CallbackContext
 from google.adk.agents.invocation_context import InvocationContext
 from google.adk.agents.llm_agent import LlmAgent
+from google.adk.agents.run_config import RunConfig
+from google.adk.agents.run_config import StreamingMode
 from google.adk.apps.app import App
 from google.adk.apps.app import ResumabilityConfig
+from google.adk.features import FeatureName
+from google.adk.features._feature_registry import temporary_feature_override
+from google.adk.models.google_llm import Gemini
 from google.adk.models.llm_request import LlmRequest
 from google.adk.models.llm_response import LlmResponse
 from google.adk.plugins import ReflectAndRetryToolPlugin
@@ -31,7 +36,9 @@ from google.adk.plugins._reflect_retry_model_plugin import TrackingScope
 from google.adk.tools.function_tool import FunctionTool
 from google.adk.tools.long_running_tool import LongRunningFunctionTool
 from google.adk.tools.tool_context import ToolContext
+from google.genai import Client
 from google.genai import types
+import pytest
 
 from .. import testing_utils
 
@@ -944,3 +951,144 @@ class TestReflectAndRetryModelPlugin(IsolatedAsyncioTestCase):
     )
     await runner_aborted.run_async("go")
     self.assertEqual(plugin_aborted._tracker._scoped_failure_counters, {})
+
+
+_HANDLE_ERROR_TOOL = ReflectAndRetryModelPlugin.adk_handle_model_error.__name__
+_MALFORMED = types.FinishReason.MALFORMED_FUNCTION_CALL
+_RESERVED_PART = types.Part.from_function_call(name=_HANDLE_ERROR_TOOL, args={})
+
+
+def _make_callback_context() -> Mock:
+  ctx = Mock(spec=CallbackContext)
+  ctx.get_invocation_context.return_value = Mock(
+      agent=Mock(spec=LlmAgent, canonical_model=Mock(model="TEST_MODEL")),
+      invocation_id="TEST_INVOCATION_ID",
+  )
+  return ctx
+
+
+def _malformed_response(*, partial: bool) -> LlmResponse:
+  return LlmResponse(
+      error_code=_MALFORMED, finish_reason=_MALFORMED, partial=partial
+  )
+
+
+async def _yield_once(cand: types.Candidate):
+  yield types.GenerateContentResponse(candidates=[cand])
+
+
+@pytest.mark.parametrize(
+    ("partial_response", "expected_error_type"),
+    [
+        pytest.param(
+            _malformed_response(partial=True), _MALFORMED, id="model_error"
+        ),
+        pytest.param(
+            LlmResponse(
+                content=types.Content(role="model", parts=[_RESERVED_PART]),
+                partial=True,
+            ),
+            RESERVED_TOOL_CALL_ERROR_TYPE,
+            id="reserved_tool_call",
+        ),
+    ],
+)
+async def test_after_model_callback_counts_streamed_failure_once(
+    partial_response: LlmResponse, expected_error_type: str
+) -> None:
+  """Partial failure chunks are ignored; only the completed response counts."""
+  ctx = _make_callback_context()
+  cb = ReflectAndRetryModelPlugin(max_retries=1).after_model_callback
+  final_response = partial_response.model_copy(update={"partial": False})
+
+  assert await cb(callback_context=ctx, llm_response=partial_response) is None
+  result = await cb(callback_context=ctx, llm_response=final_response)
+
+  fc = result.content.parts[0].function_call
+  assert fc.args["error_type"] == expected_error_type
+  assert fc.args["retry_count"] == 1
+
+
+async def test_after_model_callback_partial_chunk_does_not_reset_retry_count():
+  """Intermediate partial chunks do not reset the consecutive failure count."""
+  ctx = _make_callback_context()
+  cb = ReflectAndRetryModelPlugin(max_retries=3).after_model_callback
+  error = _malformed_response(partial=False)
+  partial_text = LlmResponse(
+      content=types.Content(role="model", parts=[types.Part(text="partial")]),
+      partial=True,
+  )
+
+  first = await cb(callback_context=ctx, llm_response=error)
+  partial = await cb(callback_context=ctx, llm_response=partial_text)
+  second = await cb(callback_context=ctx, llm_response=error)
+
+  assert first.content.parts[0].function_call.args["retry_count"] == 1
+  assert partial is None
+  assert second.content.parts[0].function_call.args["retry_count"] == 2
+
+
+@pytest.mark.parametrize(
+    ("failing_turns", "throw_if_exceeded", "expected_outcome"),
+    [
+        pytest.param(1, True, "done", id="recovers_within_budget"),
+        pytest.param(2, True, "raises", id="raises_when_budget_exhausted"),
+        pytest.param(
+            2, False, "error_event", id="returns_error_when_throw_disabled"
+        ),
+    ],
+)
+async def test_sse_streaming_malformed_function_call_retry_budget(
+    failing_turns: int, throw_if_exceeded: bool, expected_outcome: str
+) -> None:
+  """Progressive SSE enforces exact max_retries=1 across recovery/exhaustion."""
+  calls = {"n": 0}
+  err_cand = types.Candidate(finish_reason=_MALFORMED, finish_message="bad")
+  ok_cand = types.Candidate(
+      content=types.Content(role="model", parts=[types.Part(text="done")]),
+      finish_reason=types.FinishReason.STOP,
+  )
+
+  async def fake_stream(**_):
+    calls["n"] += 1
+    return _yield_once(err_cand if calls["n"] <= failing_turns else ok_cand)
+
+  client = Client(api_key="fake-key")
+  client.aio.models.generate_content_stream = fake_stream
+  agent = LlmAgent(
+      name="root_agent", model=Gemini(model="gemini-2.5-flash", client=client)
+  )
+  plugin = ReflectAndRetryModelPlugin(
+      max_retries=1, throw_exception_if_retry_exceeded=throw_if_exceeded
+  )
+  runner = testing_utils.TestInMemoryRunner(
+      app=App(name="InMemoryRunner", root_agent=agent, plugins=[plugin])
+  )
+  run_cfg = RunConfig(streaming_mode=StreamingMode.SSE)
+
+  with temporary_feature_override(FeatureName.PROGRESSIVE_SSE_STREAMING, True):
+    if expected_outcome == "raises":
+      with pytest.raises(RuntimeError, match="retry limit has been exceeded"):
+        await runner.run_async_with_new_session("hi", run_config=run_cfg)
+      assert calls["n"] == 2
+      return
+    events = await runner.run_async_with_new_session("hi", run_config=run_cfg)
+
+  reflections = []
+  for e in events:
+    reflections.extend(
+        (e.partial, fc.args["retry_count"])
+        for fc in e.get_function_calls()
+        if fc.name == _HANDLE_ERROR_TOOL
+    )
+  assert calls["n"] == 2
+  assert reflections == [(False, 1)]
+  final_events = [e for e in events if not e.partial]
+  if expected_outcome == "done":
+    assert [
+        e.content.parts[0].text
+        for e in final_events
+        if e.content and e.content.parts and e.content.parts[0].text
+    ] == ["done"]
+  else:
+    assert [e.error_code for e in final_events if e.error_code] == [_MALFORMED]

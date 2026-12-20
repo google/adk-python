@@ -20,6 +20,7 @@ from unittest.mock import patch
 
 from google.adk.agents.base_agent import BaseAgent
 from google.adk.agents.base_agent import BaseAgentState
+from google.adk.agents.callback_context import CallbackContext
 from google.adk.agents.invocation_context import InvocationContext
 from google.adk.agents.loop_agent import LoopAgent
 from google.adk.agents.parallel_agent import _merge_agent_run
@@ -637,6 +638,35 @@ async def test_run_async_short_circuits_other_agents_on_escalate_action(
         f'Escalating from {escalating_agent.name}!'
     )
     assert events[1].actions.escalate
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('phase', ['before', 'after'])
+async def test_callback_escalation_stops_sibling_agents(phase: str) -> None:
+  """An action-only escalate from a sub-agent callback cancels its siblings."""
+
+  def escalate(callback_context: CallbackContext) -> None:
+    callback_context.actions.escalate = True
+
+  escalating_agent = _TestingAgent(
+      name='escalating',
+      before_agent_callback=escalate if phase == 'before' else None,
+      after_agent_callback=escalate if phase == 'after' else None,
+  )
+  slow_agent = _TestingAgent(name='slow', delay=0.5)
+  parallel_agent = ParallelAgent(
+      name='parallel', sub_agents=[escalating_agent, slow_agent]
+  )
+  parent_ctx = await _create_parent_invocation_context(
+      'callback_escalation', parallel_agent
+  )
+
+  events = [e async for e in parallel_agent.run_async(parent_ctx)]
+
+  assert all(e.author != slow_agent.name for e in events)
+  assert events[-1].author == escalating_agent.name
+  assert events[-1].content is None
+  assert events[-1].actions.escalate
 
 
 @pytest.mark.asyncio

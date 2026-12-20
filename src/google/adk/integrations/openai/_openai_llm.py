@@ -50,11 +50,15 @@ from pydantic import Field
 from typing_extensions import override
 
 from . import _openai_common
+from ...features import FeatureName
+from ...features import is_feature_enabled
 from ...models.base_llm import BaseLlm
 from ...models.llm_request import LlmRequest
 from ...models.llm_response import LlmResponse
 from ...utils import streaming_utils
+from ...utils._schema_utils import append_response_schema_to_description
 from ...utils._schema_utils import enforce_strict_openai_schema
+from ...utils._schema_utils import fenced_tool_names
 from ...utils._schema_utils import lowercase_schema_types
 
 logger = logging.getLogger("google_adk." + __name__)
@@ -209,6 +213,8 @@ def _content_to_openai_messages(
 
 def _function_declaration_to_openai_tool(
     function_declaration: types.FunctionDeclaration,
+    *,
+    fenced: bool = False,
 ) -> ChatCompletionToolParam:
   """Converts a function declaration to an OpenAI tool param."""
   if not function_declaration.name:
@@ -236,11 +242,19 @@ def _function_declaration_to_openai_tool(
       parameters["required"] = required_params
     lowercase_schema_types(parameters)
 
+  description = function_declaration.description or ""
+  if is_feature_enabled(FeatureName.TOOL_OUTPUT_SCHEMA_IN_DESCRIPTION):
+    description = append_response_schema_to_description(
+        description,
+        function_declaration,
+        max_length=_openai_common.MAX_TOOL_DESCRIPTION_LENGTH,
+        fenced=fenced,
+    )
   return {
       "type": "function",
       "function": {
           "name": function_declaration.name,
-          "description": function_declaration.description or "",
+          "description": description,
           "parameters": parameters,
       },
   }
@@ -411,6 +425,7 @@ class OpenAILlm(BaseLlm):
 
     tools = []
     if llm_request.config and llm_request.config.tools:
+      fenced_names = fenced_tool_names(llm_request)
       for configured_tool in llm_request.config.tools:
         # ADK only places types.Tool in config.tools; agents reject other kinds.
         tool = cast(types.Tool, configured_tool)
@@ -422,7 +437,10 @@ class OpenAILlm(BaseLlm):
           continue
         for function_declaration in tool.function_declarations:
           tools.append(
-              _function_declaration_to_openai_tool(function_declaration)
+              _function_declaration_to_openai_tool(
+                  function_declaration,
+                  fenced=function_declaration.name in fenced_names,
+              )
           )
 
     tool_choice = None

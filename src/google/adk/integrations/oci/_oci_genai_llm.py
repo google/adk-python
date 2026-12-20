@@ -36,8 +36,12 @@ if not TYPE_CHECKING and importlib.util.find_spec("oci") is None:
       "\nOr: pip install oci"
   )
 
+from google.adk.features import FeatureName
+from google.adk.features import is_feature_enabled
 from google.adk.models.base_llm import BaseLlm
 from google.adk.models.llm_response import LlmResponse
+from google.adk.utils._schema_utils import append_response_schema_to_description
+from google.adk.utils._schema_utils import fenced_tool_names
 
 if TYPE_CHECKING:
   from google.adk.models.llm_request import LlmRequest
@@ -373,6 +377,8 @@ def _final_llm_response(
 
 def _function_declaration_to_oci_tool(
     fn: types.FunctionDeclaration,
+    *,
+    fenced: bool = False,
 ) -> Any:
   """Convert an ADK FunctionDeclaration to an OCI GenAI Tool."""
   import oci.generative_ai_inference.models as oci_models
@@ -391,10 +397,15 @@ def _function_declaration_to_oci_tool(
     if fn.parameters.required:
       parameters["required"] = fn.parameters.required
 
+  description = fn.description or ""
+  if is_feature_enabled(FeatureName.TOOL_OUTPUT_SCHEMA_IN_DESCRIPTION):
+    description = append_response_schema_to_description(
+        description, fn, fenced=fenced
+    )
   return oci_models.FunctionDefinition(
       type=oci_models.FunctionDefinition.TYPE_FUNCTION,
       name=fn.name,
-      description=fn.description or "",
+      description=description,
       parameters=parameters,
   )
 
@@ -565,8 +576,11 @@ class OCIGenAILlm(BaseLlm):
           isinstance(first_tool, types.Tool)
           and first_tool.function_declarations
       ):
+        fenced_names = fenced_tool_names(llm_request)
         oci_tools = [
-            _function_declaration_to_oci_tool(fn)
+            _function_declaration_to_oci_tool(
+                fn, fenced=fn.name in fenced_names
+            )
             for fn in first_tool.function_declarations
         ]
 

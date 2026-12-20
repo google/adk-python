@@ -16,6 +16,7 @@ import base64
 import datetime
 import json
 import logging
+from unittest.mock import AsyncMock
 from unittest.mock import Mock
 
 from google.adk.auth._kms_encryptor import _DEK_FERNET_CACHE
@@ -446,7 +447,7 @@ async def test_google_credentials_manager_oauth_completion_encryption():
       access_token="oauth_access_token",
       refresh_token="oauth_refresh_token",
   )
-  tool_context.get_auth_response = Mock(return_value=auth_response)
+  tool_context._get_auth_response_async = AsyncMock(return_value=auth_response)
 
   creds = await manager.get_valid_credentials(tool_context)
   assert isinstance(creds, KmsEncryptedCredentials)
@@ -486,7 +487,7 @@ async def test_google_credentials_manager_oauth_completion_without_scopes():
       access_token="oauth_access_token",
       refresh_token="oauth_refresh_token",
   )
-  tool_context.get_auth_response = Mock(return_value=auth_response)
+  tool_context._get_auth_response_async = AsyncMock(return_value=auth_response)
 
   creds = await manager.get_valid_credentials(tool_context)
   assert isinstance(creds, KmsEncryptedCredentials)
@@ -515,7 +516,7 @@ async def test_google_credentials_manager_decryption_failure_fallback():
   }
   tool_context = Mock(spec=ToolContext)
   tool_context.state = {"user_token": json.dumps(corrupted_creds)}
-  tool_context.get_auth_response = Mock(return_value=None)
+  tool_context._get_auth_response_async = AsyncMock(return_value=None)
   tool_context.request_credential = Mock()
 
   # Should not raise exception; instead requests new credential via OAuth
@@ -663,7 +664,7 @@ async def test_google_credentials_manager_unconfigured_kms_rejects_encrypted_sta
           "client_secret": "my_client_secret",
       })
   }
-  tool_context.get_auth_response = Mock(return_value=None)
+  tool_context._get_auth_response_async = AsyncMock(return_value=None)
   tool_context.request_credential = Mock()
 
   result = await manager.get_valid_credentials(tool_context)
@@ -694,7 +695,7 @@ async def test_google_credentials_manager_decryption_failure_logs_warning(
   }
   tool_context = Mock(spec=ToolContext)
   tool_context.state = {"user_token": json.dumps(corrupted_creds)}
-  tool_context.get_auth_response = Mock(return_value=None)
+  tool_context._get_auth_response_async = AsyncMock(return_value=None)
   tool_context.request_credential = Mock()
 
   with caplog.at_level(logging.WARNING):
@@ -722,7 +723,7 @@ async def test_google_credentials_manager_invalid_json_payload_fallback():
 
   tool_context = Mock(spec=ToolContext)
   tool_context.state = {"user_token": "{not-valid-json: xyz"}
-  tool_context.get_auth_response = Mock(return_value=None)
+  tool_context._get_auth_response_async = AsyncMock(return_value=None)
   tool_context.request_credential = Mock()
 
   result = await manager.get_valid_credentials(tool_context)
@@ -748,7 +749,7 @@ async def test_google_credentials_manager_invalid_json_payload_logs_warning(
 
   tool_context = Mock(spec=ToolContext)
   tool_context.state = {"user_token": "corrupt_non_json_string"}
-  tool_context.get_auth_response = Mock(return_value=None)
+  tool_context._get_auth_response_async = AsyncMock(return_value=None)
   tool_context.request_credential = Mock()
 
   with caplog.at_level(logging.WARNING):
@@ -768,7 +769,7 @@ def test_kms_client_losing_race_closes_client(monkeypatch):
   _KMS_CLIENT_CACHE.clear()
 
   mock_existing_client = MagicMock()
-  mock_new_client = MagicMock()
+  mock_new_client = MagicMock(spec=["transport"])
 
   mock_kms_module = MagicMock()
 
@@ -787,7 +788,7 @@ def test_kms_client_losing_race_closes_client(monkeypatch):
   try:
     client = _real_get_kms_client()
     assert client is mock_existing_client
-    mock_new_client.close.assert_called_once()
+    mock_new_client.transport.close.assert_called_once()
   finally:
     _KMS_CLIENT_CACHE.clear()
 
