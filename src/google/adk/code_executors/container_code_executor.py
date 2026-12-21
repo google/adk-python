@@ -321,13 +321,13 @@ class ContainerCodeExecutor(BaseCodeExecutor):
     logger.debug('Executed code:\n```\n%s\n```', code_execution_input.code)
 
     if exec_result.output and exec_result.output[0]:
-      output = exec_result.output[0].decode('utf-8')
+      output = exec_result.output[0].decode('utf-8', errors='replace')
     if (
         exec_result.output
         and len(exec_result.output) > 1
         and exec_result.output[1]
     ):
-      error = exec_result.output[1].decode('utf-8')
+      error = exec_result.output[1].decode('utf-8', errors='replace')
 
     if exec_result.exit_code == _TIMEOUT_EXIT_CODE:
       # Appended rather than assigned: whatever the code managed to write to
