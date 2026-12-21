@@ -36,6 +36,7 @@ from ..agents.base_agent import BaseAgent
 from ..apps.app import App
 from ..artifacts.base_artifact_service import BaseArtifactService
 from ..utils import _json_utils
+from ..utils.content_utils import extract_text_from_content
 from ..utils.context_utils import Aclosing
 from ..workflow import BaseNode
 from .constants import MISSING_EVAL_DEPENDENCIES_MESSAGE
@@ -652,10 +653,8 @@ class AgentEvaluator:
 
   @staticmethod
   def _convert_content_to_text(content: genai_types.Content | None) -> str:
-    if content and content.parts:
-      return "\n".join([p.text for p in content.parts if p.text])
-
-    return ""
+    """Returns the non-thought text of `content`, as the metrics score it."""
+    return extract_text_from_content(content, splitter="\n")
 
   @staticmethod
   def _convert_tool_calls_to_text(
