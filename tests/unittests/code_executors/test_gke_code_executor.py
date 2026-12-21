@@ -812,3 +812,46 @@ class TestGkeCodeExecutor:
     mock_client_instance.delete_sandbox.assert_called_once_with(
         "sandbox-claim-1234abcd", namespace="default"
     )
+
+  def test_execute_code_cleans_up_configmap_on_job_creation_failure(
+      self, mock_k8s_clients, mock_invocation_context
+  ):
+    """Deletes the orphaned ConfigMap when Job creation fails."""
+    mock_k8s_clients["batch_v1"].create_namespaced_job.side_effect = (
+        ApiException(status=429, reason="Too Many Requests")
+    )
+
+    executor = GkeCodeExecutor()
+    result = executor.execute_code(
+        mock_invocation_context, CodeExecutionInput(code="print(1)")
+    )
+
+    assert "Kubernetes API error: Too Many Requests" in result.stderr
+    created_name = (
+        mock_k8s_clients["core_v1"]
+        .create_namespaced_config_map.call_args.kwargs["body"]
+        .metadata.name
+    )
+    mock_k8s_clients[
+        "core_v1"
+    ].delete_namespaced_config_map.assert_called_once_with(
+        name=created_name, namespace="default"
+    )
+
+  @patch("google.adk.code_executors.gke_code_executor.Watch")
+  def test_execute_code_timeout_without_pod_returns_result(
+      self, mock_watch, mock_k8s_clients, mock_invocation_context
+  ):
+    """Returns a structured error result if a timed-out Job has no Pod."""
+    mock_watch.return_value.stream.return_value = []
+    mock_k8s_clients["core_v1"].list_namespaced_pod.return_value.items = []
+
+    executor = GkeCodeExecutor(timeout_seconds=1)
+    result = executor.execute_code(
+        mock_invocation_context, CodeExecutionInput(code="print(1)")
+    )
+
+    assert "Executor timed out" in result.stderr
+    assert "Pod Logs:\n(unavailable:" in result.stderr
+    assert "Could not find Pod for Job" in result.stderr
+    mock_k8s_clients["core_v1"].delete_namespaced_config_map.assert_not_called()
