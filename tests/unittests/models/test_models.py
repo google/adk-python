@@ -42,6 +42,63 @@ def test_match_gemini_family(model_name):
 
 
 @pytest.mark.parametrize(
+    'model_name', ['models/gemini-2.5-flash', 'models/gemma-4-31b-it']
+)
+def test_gemini_api_model_resource_name(model_name):
+  assert models.LLMRegistry.resolve(model_name) is Gemini
+  llm = models.LLMRegistry.new_llm(model_name)
+  assert type(llm) is Gemini
+  assert llm.model == model_name
+
+
+def test_gemini_api_resource_name_resolves_registered_gemini_subclass():
+  class CustomGemini(Gemini):
+
+    @classmethod
+    def supported_models(cls):
+      return ['custom-gemini']
+
+  try:
+    with mock.patch.dict(registry._llm_registry_dict):
+      models.LLMRegistry.register(CustomGemini)
+      assert models.LLMRegistry.resolve('models/custom-gemini') is CustomGemini
+  finally:
+    models.LLMRegistry.resolve.cache_clear()
+
+
+def test_explicit_model_resource_registration_takes_precedence():
+  name = 'models/gemini-test'
+
+  class CustomLlm(BaseLlm):
+
+    @classmethod
+    def supported_models(cls):
+      return [r'models/gemini-.*']
+
+  try:
+    with mock.patch.dict(registry._llm_registry_dict):
+      assert models.LLMRegistry.resolve(name) is Gemini
+      models.LLMRegistry.register(CustomLlm)
+      assert models.LLMRegistry.resolve(name) is CustomLlm
+  finally:
+    models.LLMRegistry.resolve.cache_clear()
+
+
+@pytest.mark.parametrize(
+    'model_name',
+    [
+        'models/gpt-4o',
+        'models/gemma-3-1b-it',
+        'models/models/gemini-2.5-flash',
+        'models/gemini:other',
+    ],
+)
+def test_model_resource_name_rejects_unsupported_models(model_name):
+  with pytest.raises(ValueError, match='Model .* not found'):
+    models.LLMRegistry.resolve(model_name)
+
+
+@pytest.mark.parametrize(
     'model_name',
     [
         'claude-3-5-haiku@20241022',
