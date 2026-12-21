@@ -31,6 +31,7 @@ from unittest import mock
 
 from google.adk.agents.context import Context
 from google.adk.events.event import Event
+from google.adk.events.request_input import RequestInput
 from google.adk.runners import Runner
 from google.adk.sessions.in_memory_session_service import InMemorySessionService
 from google.adk.workflow import node
@@ -898,6 +899,175 @@ async def test_dynamic_node_use_as_output_then_equal_ctx_output():
   outputs = _outputs(events)
   assert outputs.count({'count': 10}) == 1
   assert 'Packed: 10' in outputs
+
+
+def _interrupting_receipt(seen: list[Any]):
+  """Builds a downstream node that interrupts once, then reports its input."""
+
+  @node(rerun_on_resume=True)
+  async def receipt(ctx, node_input=None):
+    seen.append(node_input)
+    if 'fc-1' not in ctx.resume_inputs:
+      yield RequestInput(message='approve?', interrupt_id='fc-1')
+      return
+    yield f'receipt got: {node_input}'
+
+  return receipt
+
+
+async def _run_then_resume(wf: Workflow):
+  """Runs a workflow, then resumes its downstream 'fc-1' interrupt."""
+  ss = InMemorySessionService()
+  runner = create_runner(app_name='test', node=wf, session_service=ss)
+  session = await ss.create_session(app_name='test', user_id='u')
+  events1 = await _run(runner, ss, session, 'go')
+  events2 = await _resume(runner, ss, session, 'fc-1', 'approved')
+  return events1, events2
+
+
+@pytest.mark.asyncio
+async def test_failed_delegation_fallback_return_survives_resume():
+  """A fallback returned after a failed delegate survives resume.
+
+  Setup: dispatch delegates a child that yields a partial output and then
+    fails, catches the failure, and returns a fallback; the downstream
+    receipt interrupts.
+  Act: resume the receipt interrupt.
+  Assert: the receipt receives the fallback in both runs, never 'partial'.
+  """
+  seen: list[Any] = []
+
+  @node(rerun_on_resume=True)
+  async def child(ctx, node_input):
+    yield 'partial'
+    raise RuntimeError('child failed')
+
+  @node(rerun_on_resume=True)
+  async def dispatch(ctx, node_input):
+    with contextlib.suppress(DynamicNodeFailError):
+      await ctx.run_node(child, node_input, use_as_output=True)
+    return 'fallback'
+
+  wf = Workflow(
+      name='wf_failed_fallback_resume',
+      edges=[(START, dispatch, _interrupting_receipt(seen))],
+  )
+  _, events2 = await _run_then_resume(wf)
+  assert seen == ['fallback', 'fallback']
+  assert 'receipt got: fallback' in _outputs(events2)
+
+
+@pytest.mark.asyncio
+async def test_failed_delegation_partial_not_resurrected_on_resume():
+  """A failed delegate's partial output is not replayed on resume.
+
+  Setup: dispatch delegates a child that yields a partial output and then
+    fails, catches the failure, and produces no output of its own; the
+    downstream receipt interrupts.
+  Act: resume the receipt interrupt.
+  Assert: the receipt receives no input in either run, never 'partial'.
+  """
+  seen: list[Any] = []
+
+  @node(rerun_on_resume=True)
+  async def child(ctx, node_input):
+    yield 'partial'
+    raise RuntimeError('child failed')
+
+  @node(rerun_on_resume=True)
+  async def dispatch(ctx, node_input):
+    with contextlib.suppress(DynamicNodeFailError):
+      await ctx.run_node(child, node_input, use_as_output=True)
+
+  wf = Workflow(
+      name='wf_failed_no_output_resume',
+      edges=[(START, dispatch, _interrupting_receipt(seen))],
+  )
+  _, events2 = await _run_then_resume(wf)
+  assert seen == [None, None]
+  assert 'receipt got: None' in _outputs(events2)
+  assert 'receipt got: partial' not in _outputs(events2)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('fallback_style', ['yield', 'ctx_output'])
+async def test_failed_delegation_fallback_output_survives_resume(
+    fallback_style: str,
+):
+  """A fallback yielded or assigned after a failed delegate survives resume."""
+  seen: list[Any] = []
+
+  @node(rerun_on_resume=True)
+  async def child(ctx, node_input):
+    yield 'partial'
+    raise RuntimeError('child failed')
+
+  @node(rerun_on_resume=True)
+  async def dispatch(ctx, node_input):
+    with contextlib.suppress(DynamicNodeFailError):
+      await ctx.run_node(child, node_input, use_as_output=True)
+    if fallback_style == 'yield':
+      yield 'fallback'
+    else:
+      ctx.output = 'fallback'
+
+  wf = Workflow(
+      name=f'wf_failed_{fallback_style}_resume',
+      edges=[(START, dispatch, _interrupting_receipt(seen))],
+  )
+  _, events2 = await _run_then_resume(wf)
+  assert seen == ['fallback', 'fallback']
+  assert 'receipt got: fallback' in _outputs(events2)
+
+
+@pytest.mark.asyncio
+async def test_failed_delegation_validation_fallback_survives_resume():
+  """A fallback after a delegate fails output validation survives resume."""
+  seen: list[Any] = []
+
+  class Order(BaseModel):
+    count: int
+
+  @node(rerun_on_resume=True)
+  async def child(ctx, node_input) -> Order:
+    yield {'count': 'not-an-int'}
+
+  @node(rerun_on_resume=True)
+  async def dispatch(ctx, node_input) -> Order:
+    try:
+      await ctx.run_node(child, node_input, use_as_output=True)
+    except DynamicNodeFailError:
+      return {'count': 7}
+
+  wf = Workflow(
+      name='wf_failed_validation_resume',
+      edges=[(START, dispatch, _interrupting_receipt(seen))],
+  )
+  _, events2 = await _run_then_resume(wf)
+  assert seen == [{'count': 7}, {'count': 7}]
+  assert "receipt got: {'count': 7}" in _outputs(events2)
+
+
+@pytest.mark.asyncio
+async def test_successful_delegation_output_survives_resume():
+  """A successful delegate's output still reaches downstream after resume."""
+  seen: list[Any] = []
+
+  @node(rerun_on_resume=True)
+  async def child(ctx, node_input):
+    return 'from child'
+
+  @node(rerun_on_resume=True)
+  async def dispatch(ctx, node_input):
+    await ctx.run_node(child, node_input, use_as_output=True)
+
+  wf = Workflow(
+      name='wf_delegated_resume',
+      edges=[(START, dispatch, _interrupting_receipt(seen))],
+  )
+  _, events2 = await _run_then_resume(wf)
+  assert seen == ['from child', 'from child']
+  assert 'receipt got: from child' in _outputs(events2)
 
 
 # =========================================================================

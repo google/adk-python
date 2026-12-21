@@ -213,6 +213,12 @@ class Context(ReadonlyContext):
     self._attempt_count = attempt_count
     self._output_delegated = False
     self._delegated_output: Any = None
+    # Set when a use_as_output delegate fails: it produced no valid output,
+    # so a fallback output the caller emits after catching the failure is
+    # the caller's only output and must be persisted, not suppressed as
+    # delegated. _output_delegated stays set so a second delegate is still
+    # rejected.
+    self._output_delegation_void = False
     self._output_value: Any = None
     self._output_emitted: bool = False
     self._route_value: RouteValue | list[RouteValue] | None = None
