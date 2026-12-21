@@ -63,12 +63,23 @@ def _is_delegated_duplicate(ctx: Context, value: Any) -> bool:
     # output claimed before finalize): the claimed event already persisted
     # the output, so suppress a second copy.
     return True
-  if type(value) is not type(delegated):
-    return False
-  try:
-    return bool(value == delegated)
-  except Exception:  # pylint: disable=broad-except
-    return value is delegated
+  def _strict_equal(left: Any, right: Any) -> bool:
+    if type(left) is not type(right):
+      return False
+    if isinstance(left, dict):
+      return left.keys() == right.keys() and all(
+          _strict_equal(left[k], right[k]) for k in left
+      )
+    if isinstance(left, (list, tuple)):
+      return len(left) == len(right) and all(
+          _strict_equal(a, b) for a, b in zip(left, right)
+      )
+    try:
+      return bool(left == right)
+    except Exception:  # pylint: disable=broad-except
+      return left is right
+
+  return _strict_equal(value, delegated)
 
 
 def _has_non_output_content(event: Event) -> bool:
