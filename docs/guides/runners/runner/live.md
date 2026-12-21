@@ -141,7 +141,7 @@ A streaming tool can also declare a parameter named `input_stream` with the type
 
 ## Limitations
 
-*   **Gemini Live Model Requirement:** `run_live` requires model endpoints that support the Gemini Multimodal Live API. An `LlmAgent` with no `model` set uses `LlmAgent.DEFAULT_LIVE_MODEL` (`gemini-live-2.5-flash-native-audio`) in live mode.
+*   **Gemini Live Model Requirement:** `run_live` requires model endpoints that support the Gemini Multimodal Live API. An `LlmAgent` with no `model` set uses `LlmAgent.DEFAULT_LIVE_MODEL` (`gemini-3.8-live`) in live mode.
 *   **Inline Audio Persistence:** Raw PCM audio blobs (`inline_data`) are intentionally omitted from session storage. To retain session audio and video history, set `save_live_blob=True` on `RunConfig`.
 *   **Frame Limit:** With `save_live_blob=True`, ADK keeps at most 600 of the user's image frames until the turn ends. Past the limit, the oldest frames are dropped.
 *   **Experimental API:** `run_live` is marked experimental, and its API or behavior may change in future releases.

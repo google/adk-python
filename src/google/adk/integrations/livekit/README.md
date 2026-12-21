@@ -126,7 +126,7 @@ list like any other:
 from google.adk.integrations.livekit import LiveKitToolset
 
 root_agent = Agent(
-    model="gemini-live-2.5-flash-native-audio",
+    model="gemini-3.8-live",
     instruction="...",
     tools=[check_line_status, LiveKitToolset()],
 )
