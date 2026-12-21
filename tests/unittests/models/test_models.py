@@ -88,7 +88,9 @@ def test_explicit_model_resource_registration_takes_precedence():
     'model_name',
     [
         'models/gpt-4o',
+        'models/gemma-2-9b-it',
         'models/gemma-3-1b-it',
+        'models/gemma-7b-it',
         'models/models/gemini-2.5-flash',
         'models/gemini:other',
     ],

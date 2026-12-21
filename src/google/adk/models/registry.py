@@ -189,15 +189,18 @@ class LLMRegistry:
     if match := re.fullmatch(r'models/([^/:]+)', model):
       from .google_llm import Gemini
 
-      model_id = match.group(1)
-      # Gemma 3's generate_content_async requires a bare gemma- name.
-      if not model_id.startswith('gemma-3'):
-        try:
-          candidate = LLMRegistry.resolve(model_id)
-        except ValueError:
-          pass  # Report the caller's original resource name below.
-        else:
-          if issubclass(candidate, Gemini):
+      try:
+        candidate = LLMRegistry.resolve(match.group(1))
+      except ValueError:
+        pass  # Report the caller's original resource name below.
+      else:
+        if candidate is Gemini:
+          return candidate
+        if issubclass(candidate, Gemini):
+          from .gemma_llm import Gemma
+
+          # The Gemma workaround requires a bare gemma- name at call time.
+          if not issubclass(candidate, Gemma):
             return candidate
 
     if '/' in model:
