@@ -14,8 +14,12 @@
 
 from __future__ import annotations
 
+from collections.abc import AsyncGenerator
+import copy
 import json
 import re
+import threading
+from typing import Any
 
 from google.adk.agents.common_configs import CodeConfig
 from google.adk.evaluation.eval_config import _DEFAULT_EFFICIENCY_METRICS
@@ -28,13 +32,29 @@ from google.adk.evaluation.eval_config import get_evaluation_criteria_or_default
 from google.adk.evaluation.eval_config import MultiRunConfig
 from google.adk.evaluation.eval_config import MultiRunCriterion
 from google.adk.evaluation.eval_config import PassKMultiRunCriterion
+from google.adk.evaluation.eval_metrics import BaseCriterion
 from google.adk.evaluation.eval_metrics import EvalMetric
+from google.adk.evaluation.eval_metrics import EvalMetricResult
+from google.adk.evaluation.eval_metrics import EvalStatus
+from google.adk.evaluation.eval_metrics import HallucinationsCriterion
 from google.adk.evaluation.eval_metrics import JudgeModelOptions
 from google.adk.evaluation.eval_metrics import LlmAsAJudgeCriterion
+from google.adk.evaluation.eval_metrics import LlmBackedUserSimulatorCriterion
+from google.adk.evaluation.eval_metrics import RubricsBasedCriterion
+from google.adk.evaluation.eval_metrics import ToolParameterMatchCriterion
+from google.adk.evaluation.eval_metrics import ToolTrajectoryCriterion
 from google.adk.evaluation.eval_rubrics import Rubric
 from google.adk.evaluation.eval_rubrics import RubricContent
 from google.adk.evaluation.simulation._llm_audio_user_simulator import LlmAudioUserSimulatorConfig
 from google.adk.evaluation.simulation.llm_backed_user_simulator import LlmBackedUserSimulatorConfig
+from google.adk.models.base_llm import BaseLlm
+from google.adk.models.google_llm import Gemini
+from google.adk.models.llm_request import LlmRequest
+from google.adk.models.llm_response import LlmResponse
+from google.genai import Client
+from google.genai import types as genai_types
+from pydantic import Field
+from pydantic import PrivateAttr
 from pydantic import ValidationError
 import pytest
 
@@ -1054,3 +1074,512 @@ def test_eval_config_rejects_parallelism_below_one(parallelism):
   """Running fewer than one eval case in parallel is a config error."""
   with pytest.raises(ValidationError, match="parallelism"):
     EvalConfig.model_validate({"parallelism": parallelism})
+
+
+class _CustomGatewayLlm(BaseLlm):
+  """Minimal pre-configured BaseLlm carrying secrets and unpicklable state."""
+
+  api_key: str = "secret-key"
+  base_url: str = "https://gateway.example.test/v1"
+  client: Any = Field(default_factory=object)
+  _http_client: Any = PrivateAttr(default_factory=object)
+  _lock: Any = PrivateAttr(default_factory=threading.Lock)
+
+  async def generate_content_async(
+      self, llm_request: LlmRequest, stream: bool = False
+  ) -> AsyncGenerator[LlmResponse, None]:
+    del llm_request, stream
+    yield LlmResponse(
+        content=genai_types.Content(
+            parts=[
+                genai_types.Part(
+                    text=(
+                        '{"reasoning": "ok",'
+                        ' "is_the_agent_response_valid": "valid"}'
+                    )
+                )
+            ]
+        )
+    )
+
+
+def test_judge_model_options_accepts_base_llm_instance():
+  """JudgeModelOptions keeps a pre-configured BaseLlm instance intact."""
+  custom_llm = _CustomGatewayLlm(model="custom-gateway/judge-v1")
+
+  options = JudgeModelOptions(judge_model=custom_llm)
+
+  assert isinstance(options.judge_model, _CustomGatewayLlm)
+  assert options.judge_model is custom_llm
+  assert options.judge_model.base_url == "https://gateway.example.test/v1"
+
+
+@pytest.mark.parametrize("field_name", ["judge_model", "judgeModel"])
+def test_judge_model_options_rejects_dict_as_judge_model(field_name):
+  """Raw dicts fail validation cleanly in Python and JSON modes."""
+  payload = {field_name: {"model": "custom-gateway/judge-v1"}}
+  with pytest.raises(ValidationError):
+    JudgeModelOptions.model_validate(payload)
+  with pytest.raises(ValidationError):
+    JudgeModelOptions.model_validate_json(json.dumps(payload))
+  with pytest.raises(ValidationError):
+    LlmAsAJudgeCriterion.model_validate_json(
+        json.dumps({"threshold": 0.5, "judgeModelOptions": payload})
+    )
+
+
+def test_judge_model_options_serializes_base_llm_to_model_name():
+  """Dumping JudgeModelOptions or EvalMetricResult emits only the model name."""
+  custom_llm = _CustomGatewayLlm(
+      model="custom-gateway/judge-v1",
+      api_key="do-not-serialize-me",
+  )
+  eval_metric = EvalMetric(
+      metric_name="final_response_match_v2",
+      threshold=0.8,
+      criterion=LlmAsAJudgeCriterion(
+          threshold=0.8,
+          judge_model_options=JudgeModelOptions(judge_model=custom_llm),
+      ),
+  )
+
+  for mode in ("python", "json"):
+    dumped = eval_metric.model_dump(mode=mode)
+    assert (
+        dumped["criterion"]["judge_model_options"]["judge_model"]
+        == "custom-gateway/judge-v1"
+    )
+    assert "do-not-serialize-me" not in str(dumped)
+
+  metric_result = EvalMetricResult(
+      score=1.0,
+      eval_status=EvalStatus.PASSED,
+      **eval_metric.model_dump(),
+  )
+  serialized_json = metric_result.model_dump_json()
+
+  assert "custom-gateway/judge-v1" in serialized_json
+  assert "do-not-serialize-me" not in serialized_json
+  parsed = json.loads(serialized_json)
+  assert (
+      parsed["criterion"]["judge_model_options"]["judge_model"]
+      == "custom-gateway/judge-v1"
+  )
+  restored = EvalMetricResult.model_validate_json(serialized_json)
+  assert restored.criterion is not None
+  reloaded_criterion = LlmAsAJudgeCriterion.model_validate(
+      restored.criterion.model_dump()
+  )
+  assert (
+      reloaded_criterion.judge_model_options.judge_model
+      == "custom-gateway/judge-v1"
+  )
+  parsed_aliased = json.loads(eval_metric.model_dump_json(by_alias=True))
+  assert (
+      parsed_aliased["criterion"]["judgeModelOptions"]["judgeModel"]
+      == "custom-gateway/judge-v1"
+  )
+
+
+@pytest.mark.parametrize(
+    ("options_key", "model_key"),
+    [
+        ("judge_model_options", "judge_model"),
+        ("judgeModelOptions", "judgeModel"),
+    ],
+)
+def test_raw_dict_eval_config_and_base_criterion_redact_base_llm(
+    options_key, model_key
+):
+  """Raw-dict criteria holding a BaseLlm redact secrets and deep-copy safely."""
+  custom_llm = _CustomGatewayLlm(
+      model="custom-gateway/judge-v1",
+      api_key="do-not-serialize-me",
+  )
+  eval_config = EvalConfig(
+      criteria={
+          "final_response_match_v2": {
+              "threshold": 0.8,
+              options_key: {model_key: custom_llm},
+          }
+      }
+  )
+
+  eval_metrics = get_eval_metrics_from_config(eval_config)
+  eval_metric = eval_metrics[0]
+  assert getattr(eval_metric.criterion, options_key).judge_model is custom_llm
+
+  for mode in ("python", "json"):
+    config_dump = eval_config.model_dump(mode=mode)
+    assert "do-not-serialize-me" not in str(config_dump)
+    metric_dump = eval_metric.model_dump(mode=mode)
+    assert "do-not-serialize-me" not in str(metric_dump)
+    assert (
+        metric_dump["criterion"][options_key]["judge_model"]
+        == "custom-gateway/judge-v1"
+    )
+
+  config_json = eval_config.model_dump_json()
+  assert "custom-gateway/judge-v1" in config_json
+  assert "do-not-serialize-me" not in config_json
+
+  metric_result = EvalMetricResult(
+      score=1.0,
+      eval_status=EvalStatus.PASSED,
+      **eval_metric.model_dump(),
+  )
+  result_json = metric_result.model_dump_json()
+  assert "custom-gateway/judge-v1" in result_json
+  assert "do-not-serialize-me" not in result_json
+  restored = EvalMetricResult.model_validate_json(result_json)
+  assert restored.criterion is not None
+  reloaded = LlmAsAJudgeCriterion.model_validate(
+      restored.criterion.model_dump()
+  )
+  assert reloaded.judge_model_options.judge_model == "custom-gateway/judge-v1"
+
+  copied_config = eval_config.model_copy(deep=True)
+  deepcopied_config = copy.deepcopy(eval_config)
+  assert (
+      getattr(
+          copied_config.criteria["final_response_match_v2"], options_key
+      ).judge_model
+      is custom_llm
+  )
+  assert (
+      getattr(
+          deepcopied_config.criteria["final_response_match_v2"], options_key
+      ).judge_model
+      is custom_llm
+  )
+
+  with pytest.raises(ValidationError):
+    BaseCriterion(
+        threshold=0.8,
+        **{options_key: {model_key: custom_llm, "num_samples": 0}},
+    )
+
+
+def test_typed_eval_config_preserves_base_llm_and_serializes_cleanly():
+  """Typed EvalConfig preserves BaseLlm identity and redacts on JSON dump."""
+  custom_llm = _CustomGatewayLlm(
+      model="custom-gateway/judge-v1",
+      api_key="do-not-serialize-me",
+  )
+  eval_config = EvalConfig(
+      criteria={
+          "final_response_match_v2": LlmAsAJudgeCriterion(
+              threshold=0.8,
+              judge_model_options=JudgeModelOptions(judge_model=custom_llm),
+          )
+      }
+  )
+
+  eval_metrics = get_eval_metrics_from_config(eval_config)
+  assert isinstance(eval_metrics[0].criterion, LlmAsAJudgeCriterion)
+  assert eval_metrics[0].criterion.judge_model_options.judge_model is custom_llm
+  serialized = eval_config.model_dump_json()
+  assert "custom-gateway/judge-v1" in serialized
+  assert "do-not-serialize-me" not in serialized
+
+
+def test_judge_model_options_deep_copy_keeps_base_llm_shared():
+  """Deep copy and model_copy share live BaseLlm while copying other fields."""
+  custom_llm = _CustomGatewayLlm(model="custom-gateway/judge-v1")
+  judge_config = genai_types.GenerateContentConfig(temperature=0.2)
+  options = JudgeModelOptions(
+      judge_model=custom_llm,
+      judge_model_config=judge_config,
+      num_samples=2,
+  )
+  eval_metric = EvalMetric(
+      metric_name="final_response_match_v2",
+      threshold=0.8,
+      criterion=LlmAsAJudgeCriterion(
+          threshold=0.8,
+          judge_model_options=options,
+      ),
+  )
+  eval_config = EvalConfig(
+      criteria={"final_response_match_v2": eval_metric.criterion}
+  )
+
+  deep_copied = copy.deepcopy(options)
+  assert deep_copied.judge_model is custom_llm
+  assert deep_copied.judge_model_config is not judge_config
+  assert deep_copied.judge_model_config == judge_config
+
+  model_copied = options.model_copy(deep=True)
+  assert model_copied.judge_model is custom_llm
+  assert model_copied.judge_model_config is not judge_config
+
+  update = {"num_samples": 3}
+  updated_copy = options.model_copy(deep=True, update=update)
+  assert update == {"num_samples": 3}
+  assert updated_copy.judge_model is custom_llm
+  assert updated_copy.num_samples == 3
+  assert updated_copy.judge_model_config is not judge_config
+
+  replaced_copy = options.model_copy(
+      deep=True, update={"judge_model": "other-model"}
+  )
+  assert replaced_copy.judge_model == "other-model"
+  assert replaced_copy.judge_model_config is not judge_config
+
+  copied_metric = eval_metric.model_copy(deep=True)
+  assert isinstance(copied_metric.criterion, LlmAsAJudgeCriterion)
+  assert copied_metric.criterion.judge_model_options.judge_model is custom_llm
+  assert (
+      copied_metric.criterion.judge_model_options.judge_model_config
+      is not judge_config
+  )
+
+  copied_config = eval_config.model_copy(deep=True)
+  copied_criterion = copied_config.criteria["final_response_match_v2"]
+  assert isinstance(copied_criterion, LlmAsAJudgeCriterion)
+  assert copied_criterion.judge_model_options.judge_model is custom_llm
+
+  gemini_llm = Gemini(
+      model="gemini-2.5-flash",
+      client=Client(api_key="test-key"),
+  )
+  gemini_options = JudgeModelOptions(
+      judge_model=gemini_llm,
+      judge_model_config=judge_config,
+  )
+  assert copy.deepcopy(gemini_options).judge_model is gemini_llm
+  assert gemini_options.model_copy(deep=True).judge_model is gemini_llm
+  assert (
+      gemini_options.model_copy(
+          deep=True, update={"num_samples": 3}
+      ).judge_model
+      is gemini_llm
+  )
+
+
+@pytest.mark.parametrize(
+    ("options_key", "model_key"),
+    [
+        ("judge_model_options", "judge_model"),
+        ("judgeModelOptions", "judgeModel"),
+    ],
+)
+def test_post_init_mutated_base_criterion_redacts_and_deep_copies_base_llm(
+    options_key, model_key
+):
+  """Post-init BaseLlm mutation in raw dict extras stays redacted & copyable."""
+  custom_llm = _CustomGatewayLlm(
+      model="custom-gateway/judge-v1",
+      api_key="do-not-serialize-me",
+  )
+  judge_config = genai_types.GenerateContentConfig(temperature=0.2)
+  eval_config = EvalConfig.model_validate_json(
+      json.dumps({
+          "criteria": {
+              "final_response_match_v2": {
+                  "threshold": 0.8,
+                  options_key: {
+                      model_key: "gemini-2.5-flash",
+                      "num_samples": 3,
+                  },
+              }
+          }
+      })
+  )
+  eval_metric = get_eval_metrics_from_config(eval_config)[0]
+  criterion = eval_config.criteria["final_response_match_v2"]
+  assert isinstance(criterion, BaseCriterion)
+  # Plain string dict remains a dict for existing indexing callers.
+  assert isinstance(getattr(criterion, options_key), dict)
+  assert getattr(criterion, options_key)[model_key] == "gemini-2.5-flash"
+
+  # Mutate post-init to attach a live BaseLlm and mutable config without
+  # triggering re-validation; model_extra remains a raw dict.
+  getattr(criterion, options_key)[model_key] = custom_llm
+  getattr(criterion, options_key)["judge_model_config"] = judge_config
+  assert isinstance(getattr(criterion, options_key), dict)
+
+  for mode in ("python", "json"):
+    dumped_criterion = criterion.model_dump(mode=mode)
+    assert dumped_criterion[options_key][model_key] == "custom-gateway/judge-v1"
+    assert "do-not-serialize-me" not in str(dumped_criterion)
+    assert "gateway.example.test" not in str(dumped_criterion)
+    dumped_metric = eval_metric.model_dump(mode=mode)
+    assert (
+        dumped_metric["criterion"][options_key][model_key]
+        == "custom-gateway/judge-v1"
+    )
+    assert "do-not-serialize-me" not in str(dumped_metric)
+    dumped_config = eval_config.model_dump(mode=mode)
+    assert "do-not-serialize-me" not in str(dumped_config)
+
+  criterion_json = criterion.model_dump_json(by_alias=True)
+  assert "custom-gateway/judge-v1" in criterion_json
+  assert "do-not-serialize-me" not in criterion_json
+  assert "includeIntermediateResponsesInFinal" in criterion_json
+
+  config_json = eval_config.model_dump_json()
+  assert "custom-gateway/judge-v1" in config_json
+  assert "do-not-serialize-me" not in config_json
+
+  metric_result = EvalMetricResult(
+      score=1.0,
+      eval_status=EvalStatus.PASSED,
+      **eval_metric.model_dump(),
+  )
+  result_json = metric_result.model_dump_json()
+  assert "custom-gateway/judge-v1" in result_json
+  assert "do-not-serialize-me" not in result_json
+  restored = EvalMetricResult.model_validate_json(result_json)
+  assert restored.criterion is not None
+  reloaded = LlmAsAJudgeCriterion.model_validate(
+      restored.criterion.model_dump()
+  )
+  assert reloaded.judge_model_options.judge_model == "custom-gateway/judge-v1"
+
+  # Serialization must never mutate the live raw dict or criterion in place.
+  assert isinstance(getattr(criterion, options_key), dict)
+  assert getattr(criterion, options_key)[model_key] is custom_llm
+
+  # Deep copy and model_copy share live BaseLlm while isolating raw dict/config.
+  for copied in (
+      copy.deepcopy(criterion),
+      criterion.model_copy(deep=True),
+  ):
+    assert isinstance(getattr(copied, options_key), dict)
+    assert getattr(copied, options_key) is not getattr(criterion, options_key)
+    assert getattr(copied, options_key)[model_key] is custom_llm
+    assert (
+        getattr(copied, options_key)["judge_model_config"] is not judge_config
+    )
+    assert getattr(copied, options_key)["judge_model_config"] == judge_config
+
+  update = {"threshold": 0.9}
+  updated_copy = criterion.model_copy(deep=True, update=update)
+  assert update == {"threshold": 0.9}
+  assert updated_copy.threshold == 0.9
+  assert isinstance(getattr(updated_copy, options_key), dict)
+  assert getattr(updated_copy, options_key) is not getattr(
+      criterion, options_key
+  )
+  assert getattr(updated_copy, options_key)[model_key] is custom_llm
+  assert (
+      getattr(updated_copy, options_key)["judge_model_config"]
+      is not judge_config
+  )
+
+  assert (
+      getattr(
+          copy.deepcopy(eval_config).criteria["final_response_match_v2"],
+          options_key,
+      )[model_key]
+      is custom_llm
+  )
+  assert (
+      getattr(eval_metric.model_copy(deep=True).criterion, options_key)[
+          model_key
+      ]
+      is custom_llm
+  )
+
+  # Direct post-init attribute assignment with live Gemini client also works.
+  gemini_llm = Gemini(
+      model="gemini-2.5-flash",
+      client=Client(api_key="test-key"),
+  )
+  assigned = BaseCriterion(threshold=0.8)
+  setattr(assigned, options_key, {model_key: gemini_llm})
+  assigned_json = assigned.model_dump_json()
+  assert "gemini-2.5-flash" in assigned_json
+  assert "test-key" not in assigned_json
+  assert isinstance(getattr(assigned, options_key), dict)
+  assert getattr(copy.deepcopy(assigned), options_key)[model_key] is gemini_llm
+  assert (
+      getattr(
+          assigned.model_copy(deep=True, update={"threshold": 0.9}),
+          options_key,
+      )[model_key]
+      is gemini_llm
+  )
+
+
+def test_subclass_model_copy_preserves_declared_field_with_colliding_extra():
+  """Colliding extra dict on a subclass never corrupts declared options."""
+  custom_llm = _CustomGatewayLlm(
+      model="custom-gateway/judge-v1",
+      api_key="do-not-serialize-me",
+  )
+  criterion = LlmAsAJudgeCriterion.model_validate({
+      "threshold": 0.8,
+      "judgeModelOptions": {"judgeModel": "gemini-2.5-pro"},
+      "judge_model_options": {"judge_model": "gemini-2.5-flash"},
+  })
+  assert criterion.model_extra is not None
+  criterion.model_extra["judge_model_options"]["judge_model"] = custom_llm
+
+  copied = criterion.model_copy(deep=True, update={"threshold": 0.9})
+  assert copied.threshold == 0.9
+  assert isinstance(copied.judge_model_options, JudgeModelOptions)
+  assert copied.judge_model_options.judge_model == "gemini-2.5-pro"
+  assert copied.model_extra is not None
+  assert (
+      copied.model_extra["judge_model_options"]
+      is not criterion.model_extra["judge_model_options"]
+  )
+  assert copied.model_extra["judge_model_options"]["judge_model"] is custom_llm
+  assert "do-not-serialize-me" not in str(copied.model_dump(mode="python"))
+  assert "do-not-serialize-me" not in copied.model_dump_json()
+
+  replaced = criterion.model_copy(
+      deep=True,
+      update={"judge_model_options": JudgeModelOptions(judge_model="other")},
+  )
+  assert isinstance(replaced.judge_model_options, JudgeModelOptions)
+  assert replaced.judge_model_options.judge_model == "other"
+  assert replaced.model_extra is not None
+  assert (
+      replaced.model_extra["judge_model_options"]
+      is not criterion.model_extra["judge_model_options"]
+  )
+  assert (
+      replaced.model_extra["judge_model_options"]["judge_model"] is custom_llm
+  )
+
+
+@pytest.mark.parametrize("mode", ["validation", "serialization"])
+def test_judge_model_options_json_schema_stays_string_typed(mode):
+  """OpenAPI/JSON schema for judgeModel stays a plain string with default."""
+  options_schema = JudgeModelOptions.model_json_schema(mode=mode)
+  judge_model_schema = options_schema["properties"]["judgeModel"]
+  assert judge_model_schema["type"] == "string"
+  assert judge_model_schema["default"] == "gemini-2.5-flash"
+  assert "anyOf" not in judge_model_schema
+  assert "BaseLlm" not in options_schema.get("$defs", {})
+
+  base_schema = BaseCriterion.model_json_schema(mode=mode)
+  assert "threshold" in base_schema["properties"]
+
+  for judge_criterion_cls in (
+      LlmAsAJudgeCriterion,
+      RubricsBasedCriterion,
+      HallucinationsCriterion,
+      LlmBackedUserSimulatorCriterion,
+  ):
+    criterion_schema = judge_criterion_cls.model_json_schema(mode=mode)
+    assert "judgeModelOptions" in criterion_schema["properties"]
+    defs = criterion_schema.get("$defs", {})
+    assert "BaseLlm" not in defs
+    criterion_judge_schema = defs["JudgeModelOptions"]["properties"][
+        "judgeModel"
+    ]
+    assert criterion_judge_schema["type"] == "string"
+    assert criterion_judge_schema["default"] == "gemini-2.5-flash"
+    assert "anyOf" not in criterion_judge_schema
+
+  for non_judge_criterion_cls in (
+      ToolTrajectoryCriterion,
+      ToolParameterMatchCriterion,
+  ):
+    non_judge_schema = non_judge_criterion_cls.model_json_schema(mode=mode)
+    assert "threshold" in non_judge_schema["properties"]
+    assert "matchType" in non_judge_schema["properties"]

@@ -15,7 +15,10 @@
 from __future__ import annotations
 
 import abc
+from collections.abc import Mapping
+import copy
 from enum import Enum
+from typing import Annotated
 from typing import Any
 
 from google.genai import types as genai_types
@@ -23,12 +26,21 @@ from pydantic import alias_generators
 from pydantic import BaseModel
 from pydantic import ConfigDict
 from pydantic import Field
+from pydantic import field_serializer
 from pydantic import field_validator
+from pydantic import GetCoreSchemaHandler
+from pydantic import model_serializer
+from pydantic import model_validator
 from pydantic import PrivateAttr
 from pydantic import SerializeAsAny
+from pydantic import SerializerFunctionWrapHandler
 from pydantic.json_schema import SkipJsonSchema
+from pydantic_core import core_schema
+from typing_extensions import override
+from typing_extensions import Self
 from typing_extensions import TypeAlias
 
+from ..models.base_llm import BaseLlm
 from ..telemetry._token_usage import CACHE_READ_INPUT_TOKENS_MEANING
 from ..telemetry._token_usage import CANDIDATE_OUTPUT_TOKENS_MEANING
 from ..telemetry._token_usage import INPUT_TOKENS_MEANING
@@ -109,15 +121,75 @@ MetricName: TypeAlias = str | PrebuiltMetrics
 Threshold: TypeAlias = float
 
 
+class _BaseLlmInstance:
+  """Pydantic schema annotation that accepts only live `BaseLlm` instances.
+
+  Unlike `pydantic.InstanceOf[BaseLlm]`, which emits a JSON fallback schema
+  that attempts to instantiate `BaseLlm` during `model_validate_json()`, this
+  rejects all non-`BaseLlm` inputs (including JSON objects) with a
+  `ValidationError` in both Python and JSON validation modes.
+  """
+
+  @classmethod
+  def __get_pydantic_core_schema__(
+      cls, source_type: Any, handler: GetCoreSchemaHandler
+  ) -> core_schema.CoreSchema:
+    del source_type, handler
+    return core_schema.is_instance_schema(BaseLlm)
+
+
 class JudgeModelOptions(EvalBaseModel):
   """Options for an eval metric's judge model."""
 
-  judge_model: str = Field(
-      default="gemini-2.5-flash",
-      description=(
-          "The judge model to use for evaluation. It can be a model name."
-      ),
+  judge_model: str | SkipJsonSchema[Annotated[BaseLlm, _BaseLlmInstance]] = (
+      Field(
+          default="gemini-2.5-flash",
+          description=(
+              "The judge model to use for evaluation. It can be a model name or"
+              " a pre-configured BaseLlm instance."
+          ),
+      )
   )
+
+  @field_serializer("judge_model")
+  def _serialize_judge_model(  # type: ignore[no-untyped-def]
+      self, value: str | BaseLlm
+  ):
+    # Return annotation intentionally omitted so serialization JSON schema
+    # falls through to `default_schema` and preserves `"default"`.
+    if isinstance(value, BaseLlm):
+      return value.model
+    return value
+
+  @override
+  def __deepcopy__(self, memo: dict[int, Any] | None = None) -> Self:
+    """Deep-copies options while keeping a live `BaseLlm` instance shared."""
+    if isinstance(self.judge_model, BaseLlm):
+      if memo is None:
+        memo = {}
+      memo.setdefault(id(self.judge_model), self.judge_model)
+    return super().__deepcopy__(memo)
+
+  @override
+  def model_copy(
+      self, *, update: Mapping[str, Any] | None = None, deep: bool = False
+  ) -> Self:
+    """Returns a copy of options, keeping a live `BaseLlm` instance shared."""
+    # Pydantic >=2.12 skips __deepcopy__ when deep=True and update is
+    # non-empty, deep-copying non-updated fields directly.
+    preserve_unset_judge_model = False
+    if (
+        deep
+        and update
+        and "judge_model" not in update
+        and isinstance(self.judge_model, BaseLlm)
+    ):
+      preserve_unset_judge_model = "judge_model" not in self.model_fields_set
+      update = {**update, "judge_model": self.judge_model}
+    copied = super().model_copy(update=update, deep=deep)
+    if preserve_unset_judge_model:
+      copied.model_fields_set.discard("judge_model")
+    return copied
 
   judge_model_config: SkipJsonSchema[
       genai_types.GenerateContentConfig | None
@@ -148,6 +220,29 @@ class JudgeModelOptions(EvalBaseModel):
   )
 
 
+_JUDGE_MODEL_OPTIONS_KEYS = ("judge_model_options", "judgeModelOptions")
+_JUDGE_MODEL_KEYS = ("judge_model", "judgeModel")
+
+
+def _extract_raw_options_base_llms(value: object) -> list[BaseLlm]:
+  """Returns live `BaseLlm` values from a raw `judge_model_options` mapping."""
+  if not isinstance(value, Mapping):
+    return []
+  return [
+      candidate
+      for model_key in _JUDGE_MODEL_KEYS
+      if isinstance(candidate := value.get(model_key), BaseLlm)
+  ]
+
+
+def _redact_raw_options_mapping(value: Mapping[Any, Any]) -> dict[Any, Any]:
+  """Copies a raw `judge_model_options` mapping with `BaseLlm`s replaced."""
+  return {
+      k: v.model if k in _JUDGE_MODEL_KEYS and isinstance(v, BaseLlm) else v
+      for k, v in value.items()
+  }
+
+
 class BaseCriterion(BaseModel):
   """Base criterion to use for an Eval Metric."""
 
@@ -173,6 +268,99 @@ class BaseCriterion(BaseModel):
           " text both before and after tool calls within a single invocation."
       ),
   )
+
+  @model_validator(mode="after")
+  def _coerce_base_llm_judge_model_options(self) -> Self:
+    """Upgrades raw `judge_model_options` dicts carrying a live `BaseLlm`.
+
+    Plain string/JSON dicts stay untouched so existing callers that index
+    `criterion.judge_model_options["judge_model"]` continue to work, while
+    dicts holding a live `BaseLlm` instance are upgraded to `JudgeModelOptions`
+    so serialization redacts custom client/auth state and deep copies keep the
+    `BaseLlm` shared.
+    """
+    model_extra = self.model_extra
+    if not model_extra:
+      return self
+    for key in _JUDGE_MODEL_OPTIONS_KEYS:
+      raw = model_extra.get(key)
+      if _extract_raw_options_base_llms(raw):
+        model_extra[key] = JudgeModelOptions.model_validate(raw)
+    return self
+
+  @model_serializer(mode="wrap")
+  def _serialize_model(  # type: ignore[no-untyped-def]
+      self, handler: SerializerFunctionWrapHandler
+  ):
+    """Redacts any post-init `BaseLlm` added to raw options dict extras."""
+    # Return annotation intentionally omitted so Pydantic preserves the
+    # field-derived serialization JSON schema for BaseCriterion subclasses.
+    model_extra = self.model_extra
+    if not model_extra:
+      return handler(self)
+    redacted_extras: dict[str, Any] = {}
+    for key in _JUDGE_MODEL_OPTIONS_KEYS:
+      raw = model_extra.get(key)
+      if isinstance(raw, Mapping) and _extract_raw_options_base_llms(raw):
+        redacted_extras[key] = _redact_raw_options_mapping(raw)
+    if not redacted_extras:
+      return handler(self)
+    copied = self.__copy__()
+    copied_extra = dict(model_extra)
+    copied_extra.update(redacted_extras)
+    object.__setattr__(copied, "__pydantic_extra__", copied_extra)
+    return handler(copied)
+
+  @override
+  def __deepcopy__(self, memo: dict[int, Any] | None = None) -> Self:
+    """Deep-copies criterion while keeping live `BaseLlm` extras shared."""
+    model_extra = self.model_extra
+    if model_extra:
+      for key in _JUDGE_MODEL_OPTIONS_KEYS:
+        llms = _extract_raw_options_base_llms(model_extra.get(key))
+        if llms:
+          if memo is None:
+            memo = {}
+          for llm in llms:
+            memo.setdefault(id(llm), llm)
+    return super().__deepcopy__(memo)
+
+  @override
+  def model_copy(
+      self, *, update: Mapping[str, Any] | None = None, deep: bool = False
+  ) -> Self:
+    """Returns a copy of criterion, keeping live `BaseLlm` extras shared."""
+    model_extra = self.model_extra
+    if not (deep and update and model_extra):
+      return super().model_copy(update=update, deep=deep)
+    raw_extra_copies: dict[str, Any] = {}
+    memo: dict[int, Any] = {}
+    model_fields = type(self).model_fields
+    for key in _JUDGE_MODEL_OPTIONS_KEYS:
+      if key not in model_extra:
+        continue
+      if key in update and key not in model_fields:
+        continue
+      raw = model_extra[key]
+      llms = _extract_raw_options_base_llms(raw)
+      if llms:
+        for llm in llms:
+          memo.setdefault(id(llm), llm)
+        raw_extra_copies[key] = copy.deepcopy(raw, memo)
+    if not raw_extra_copies:
+      return super().model_copy(update=update, deep=deep)
+    scratch = self.__copy__()
+    scratch_extra = dict(model_extra)
+    for key in raw_extra_copies:
+      scratch_extra[key] = None
+    object.__setattr__(scratch, "__pydantic_extra__", scratch_extra)
+    copied = super(BaseCriterion, scratch).model_copy(update=update, deep=deep)
+    copied_extra = copied.__pydantic_extra__
+    if copied_extra is None:
+      copied_extra = {}
+      object.__setattr__(copied, "__pydantic_extra__", copied_extra)
+    copied_extra.update(raw_extra_copies)
+    return copied
 
 
 class LlmAsAJudgeCriterion(BaseCriterion):
