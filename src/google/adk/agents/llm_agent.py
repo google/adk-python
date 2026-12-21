@@ -401,6 +401,13 @@ class LlmAgent(BaseAgent, abc.ABC):
   NOTE: not all fields are usable, e.g. tools must be configured via `tools`,
   thinking_config can be configured here or via the `planner`. If both are set, the planner's configuration takes precedence.
 
+  When the app configures ``context_cache_config``, ADK uses
+  ``cached_content`` as the first-turn cache seed (stripping
+  ``system_instruction``, ``tools``, and ``tool_config`` from requests that
+  attach it, so the pre-created cache must already hold them) and rolls over to
+  its own session cache after ``cache_intervals``, ``ttl_seconds``, or a
+  fingerprint change.
+
   For example: use this config to adjust model temperature, configure safety
   settings, etc.
   """
@@ -459,6 +466,8 @@ class LlmAgent(BaseAgent, abc.ABC):
     - list[primitive]: e.g., list[str], list[int]
     - dict: Raw dict schemas
     - Schema: Google's Schema type
+
+  Task mode needs a Python type; a dict or ``Schema`` raises a ``TypeError``.
 
   NOTE:
     The ADK supports using `output_schema` and `tools` together. It works by
@@ -898,9 +907,9 @@ class LlmAgent(BaseAgent, abc.ABC):
     # We may need to wrap some built-in tools if there are other tools
     # because the built-in tools cannot be used together with other tools.
     # TODO: Remove once the workaround is no longer needed.
-    from ..flows.llm_flows.extensions._agent_transfer import _get_transfer_targets
+    from ..flows.llm_flows.extensions._agent_transfer import get_transfer_targets
 
-    multiple_tools = len(self.tools) > 1 or bool(_get_transfer_targets(self))
+    multiple_tools = len(self.tools) > 1 or bool(get_transfer_targets(self))
     model = self.canonical_model
 
     results = await asyncio.gather(*(
@@ -1044,11 +1053,11 @@ class LlmAgent(BaseAgent, abc.ABC):
 
   def __get_agent_to_run(self, agent_name: str) -> BaseAgent:
     """Find the agent this agent transferred to, by name."""
-    from ..flows.llm_flows.extensions._agent_transfer import _get_transfer_targets
+    from ..flows.llm_flows.extensions._agent_transfer import get_transfer_targets
 
     # Prefer this agent's own declared targets, so that resuming a transfer
     # cannot run a same-named agent from an unrelated branch of the tree.
-    for target in _get_transfer_targets(self):
+    for target in get_transfer_targets(self):
       if target.name == agent_name:
         return target
 

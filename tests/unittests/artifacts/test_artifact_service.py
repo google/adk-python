@@ -22,6 +22,7 @@ from datetime import timedelta
 from datetime import timezone
 import enum
 import json
+import os
 from pathlib import Path
 import stat
 import threading
@@ -65,6 +66,8 @@ class ArtifactServiceType(Enum):
   GCS = "GCS"
   FSSPEC = "FSSPEC"
   FSSPEC_MEMORY = "FSSPEC_MEMORY"
+  FSSPEC_S3 = "FSSPEC_S3"
+  FSSPEC_AZURE = "FSSPEC_AZURE"
 
 
 # memory:// has no object contentType or custom metadata, so contract cases
@@ -356,9 +359,224 @@ class FakeFsspecObjectStore(fsspec.AbstractFileSystem):
       return result
 
 
+class FakeS3ObjectStore(FakeFsspecObjectStore):
+  """In-memory fsspec filesystem whose behavior matches s3fs.
+
+  ``pipe_file`` takes boto3's ``ContentType`` and ``Metadata``, and the content
+  type defaults to ``binary/octet-stream``. ``info()`` has no user metadata,
+  and listings have neither user metadata nor content type. ``metadata()``
+  returns user metadata with keys lowercased and ``_`` turned into ``-``.
+  """
+
+  protocol: Any = ("s3", "s3a")
+
+  def __init__(self, **kwargs: Any) -> None:
+    super().__init__(**kwargs)
+    self.head_metadata: dict[str, dict[str, str]] = {}
+
+  def pipe_file(  # type: ignore[override]
+      self,
+      path: str,
+      value: bytes,
+      mode: str = "overwrite",
+      ContentType: str | None = None,  # pylint: disable=invalid-name
+      Metadata: dict[str, str] | None = None,  # pylint: disable=invalid-name
+  ) -> None:
+    key = self._strip_protocol(path)
+    entry: dict[str, Any] = {
+        "name": key,
+        "size": len(value),
+        "type": "file",
+        "LastModified": datetime.fromtimestamp(
+            FIXED_DATETIME.timestamp(), tz=timezone.utc
+        ),
+        "ContentType": ContentType or "binary/octet-stream",
+    }
+    with self._lock:
+      if mode == "create" and key in self.objects:
+        raise FileExistsError(key)
+      self.objects[key] = (bytes(value), entry)
+      self.head_metadata[key] = {
+          k.lower().replace("_", "-"): v for k, v in (Metadata or {}).items()
+      }
+
+  def metadata(self, path: str, **kwargs: Any) -> dict[str, str]:
+    key = self._strip_protocol(path)
+    with self._lock:
+      if key not in self.objects:
+        raise FileNotFoundError(path)
+      return dict(self.head_metadata.get(key, {}))
+
+  def rm_file(self, path: str) -> None:
+    super().rm_file(path)
+    with self._lock:
+      self.head_metadata.pop(self._strip_protocol(path), None)
+
+  def find(self, path: str, *args: Any, **kwargs: Any) -> dict[str, Any]:
+    listing = super().find(path, *args, **kwargs)
+    return {
+        key: {
+            k: v
+            for k, v in info.items()
+            if k in ("name", "size", "type", "LastModified")
+        }
+        for key, info in listing.items()
+    }
+
+
+class ResourceExistsError(Exception):
+  """Stands in for azure.core.exceptions.ResourceExistsError."""
+
+  error_code = "BlobAlreadyExists"
+
+
+class _FakeAzureWriter:
+  """Buffers an ``open(..., "wb"/"xb")`` write and commits it on close."""
+
+  def __init__(self, commit: Callable[[bytes], None]) -> None:
+    self._commit = commit
+    self._chunks: list[bytes] = []
+    self.closed = False
+
+  def write(self, data: bytes) -> int:
+    self._chunks.append(bytes(data))
+    return len(data)
+
+  def close(self) -> None:
+    if not self.closed:
+      self.closed = True
+      self._commit(b"".join(self._chunks))
+
+  def __enter__(self) -> "_FakeAzureWriter":
+    return self
+
+  def __exit__(self, *args: Any) -> None:
+    self.close()
+
+  def __del__(self) -> None:
+    # Like fsspec's AbstractBufferedFile, an unclosed writer commits on GC.
+    if not self.closed:
+      self.close()
+
+
+class FakeAzureObjectStore(FakeFsspecObjectStore):
+  """In-memory fsspec filesystem whose behavior matches adlfs.
+
+  ``pipe_file`` stores adlfs's ``{"is_directory": "false"}`` metadata and
+  cannot take ``metadata=``. ``open(path, "xb", metadata=, content_settings=)``
+  creates an object with metadata, and the content type defaults to
+  ``application/octet-stream``. ``info()`` and listings return ``metadata``,
+  ``content_settings`` and ``creation_time``, except that ``find`` returns
+  ``[path]`` when ``path`` is a file. As in adlfs, a conflicting exclusive
+  create of an empty payload raises ``ResourceExistsError`` instead of
+  ``FileExistsError``, and ``info()`` trusts a cached listing of the parent,
+  which ``invalidate_cache(path)`` drops only for ``path`` itself.
+  """
+
+  protocol: Any = ("abfs", "az", "abfss")
+
+  def invalidate_cache(self, path: str | None = None) -> None:
+    super().invalidate_cache(path)
+    if path is None:
+      self.dircache.clear()
+    else:
+      self.dircache.pop(self._strip_protocol(path), None)
+
+  def info(self, path: str, **kwargs: Any) -> dict[str, Any]:
+    key = self._strip_protocol(path)
+    listing = self.dircache.get(self._parent(key))
+    if listing is not None and all(entry["name"] != key for entry in listing):
+      raise FileNotFoundError(path)
+    return super().info(path, **kwargs)
+
+  def _store(
+      self,
+      key: str,
+      value: bytes,
+      metadata: dict[str, str],
+      content_settings: dict[str, Any] | None,
+      exclusive: bool,
+  ) -> None:
+    content_type = (content_settings or {}).get("content_type")
+    entry: dict[str, Any] = {
+        "name": key,
+        "size": len(value),
+        "type": "file",
+        "creation_time": datetime.fromtimestamp(
+            FIXED_DATETIME.timestamp(), tz=timezone.utc
+        ),
+        "metadata": dict(metadata),
+        "content_settings": {
+            "content_type": content_type or "application/octet-stream"
+        },
+    }
+    with self._lock:
+      if exclusive and key in self.objects:
+        raise ResourceExistsError(key) if not value else FileExistsError(key)
+      self.objects[key] = (bytes(value), entry)
+
+  def pipe_file(  # type: ignore[override]
+      self,
+      path: str,
+      value: bytes,
+      mode: str = "overwrite",
+      content_settings: dict[str, Any] | None = None,
+  ) -> None:
+    self._store(
+        self._strip_protocol(path),
+        value,
+        {"is_directory": "false"},
+        content_settings,
+        exclusive=mode == "create",
+    )
+
+  def find(self, path: str, prefix: str = "", **kwargs: Any) -> Any:
+    full_path = self._strip_protocol(path).strip("/")
+    if full_path in self.objects:
+      return [full_path]
+    target = f"{full_path}/{prefix.strip('/')}"
+    with self._lock:
+      return {
+          key: {**info, "metadata": dict(info.get("metadata") or {})}
+          for key, (_, info) in sorted(self.objects.items())
+          if key.startswith(target)
+      }
+
+  def open(  # type: ignore[override]
+      self,
+      path: str,
+      mode: str = "rb",
+      metadata: dict[str, str] | None = None,
+      content_settings: dict[str, Any] | None = None,
+      **kwargs: Any,
+  ) -> _FakeAzureWriter:
+    assert mode in ("wb", "xb"), mode
+    return _FakeAzureWriter(
+        lambda data: self._store(
+            self._strip_protocol(path),
+            data,
+            metadata or {"is_directory": "false"},
+            content_settings,
+            exclusive=mode == "xb",
+        )
+    )
+
+
 def mock_fsspec_artifact_service() -> FsspecArtifactService:
   with temporary_feature_override(FeatureName.FSSPEC_ARTIFACT_SERVICE, True):
     return FsspecArtifactService("gs://test_bucket", fs=FakeFsspecObjectStore())
+
+
+def mock_fsspec_s3_artifact_service() -> FsspecArtifactService:
+  with temporary_feature_override(FeatureName.FSSPEC_ARTIFACT_SERVICE, True):
+    return FsspecArtifactService("s3://test_bucket", fs=FakeS3ObjectStore())
+
+
+def mock_fsspec_azure_artifact_service() -> FsspecArtifactService:
+  with temporary_feature_override(FeatureName.FSSPEC_ARTIFACT_SERVICE, True):
+    return FsspecArtifactService(
+        "abfs://test_bucket", fs=FakeAzureObjectStore()
+    )
 
 
 def mock_fsspec_memory_artifact_service() -> FsspecArtifactService:
@@ -379,6 +597,10 @@ def artifact_service_factory(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
       return mock_gcs_artifact_service()
     if service_type == ArtifactServiceType.FSSPEC:
       return mock_fsspec_artifact_service()
+    if service_type == ArtifactServiceType.FSSPEC_S3:
+      return mock_fsspec_s3_artifact_service()
+    if service_type == ArtifactServiceType.FSSPEC_AZURE:
+      return mock_fsspec_azure_artifact_service()
     if service_type == ArtifactServiceType.FSSPEC_MEMORY:
       return mock_fsspec_memory_artifact_service()
     if service_type == ArtifactServiceType.FILE:
@@ -396,6 +618,8 @@ def artifact_service_factory(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
         ArtifactServiceType.GCS,
         ArtifactServiceType.FILE,
         ArtifactServiceType.FSSPEC,
+        ArtifactServiceType.FSSPEC_S3,
+        ArtifactServiceType.FSSPEC_AZURE,
         ArtifactServiceType.FSSPEC_MEMORY,
     ],
 )
@@ -418,6 +642,8 @@ async def test_load_empty(service_type, artifact_service_factory):
         ArtifactServiceType.GCS,
         ArtifactServiceType.FILE,
         ArtifactServiceType.FSSPEC,
+        ArtifactServiceType.FSSPEC_S3,
+        ArtifactServiceType.FSSPEC_AZURE,
         ArtifactServiceType.FSSPEC_MEMORY,
     ],
 )
@@ -780,6 +1006,8 @@ async def test_fsspec_memory_rejected_save_preserves_artifact_catalog(
         ArtifactServiceType.IN_MEMORY,
         ArtifactServiceType.GCS,
         ArtifactServiceType.FSSPEC,
+        ArtifactServiceType.FSSPEC_S3,
+        ArtifactServiceType.FSSPEC_AZURE,
         ArtifactServiceType.FSSPEC_MEMORY,
     ],
 )
@@ -801,6 +1029,154 @@ async def test_save_artifact_rejects_reserved_user_as_session_id(
         filename="report.txt",
         artifact=types.Part(text="hello"),
     )
+
+
+_WINDOWS_INVALID_SAVE_CASES = [
+    pytest.param({"user_id": "auth0|abc123"}, "user_id", id="auth0-user-id"),
+    pytest.param(
+        {"user_id": "google-oauth2:1234"}, "user_id", id="colon-user-id"
+    ),
+    pytest.param({"app_name": "app<1>"}, "app_name", id="app-name"),
+    pytest.param({"session_id": "s?1"}, "session_id", id="session-id"),
+    pytest.param(
+        {"filename": "meeting 10:30.txt"}, "filename", id="colon-filename"
+    ),
+    pytest.param(
+        {"filename": "user:notes/a*b.txt"}, "filename", id="user-scoped-nested"
+    ),
+    # Win32 drops trailing dots and spaces, so these would silently share a
+    # directory with `alice`, `notes` and `dir`.
+    pytest.param({"user_id": "alice."}, "user_id", id="trailing-dot-user-id"),
+    pytest.param(
+        {"filename": "notes."}, "filename", id="trailing-dot-filename"
+    ),
+    pytest.param(
+        {"filename": "dir /a.txt"}, "filename", id="trailing-space-component"
+    ),
+    # Reserved device names, in any casing, with or without an extension.
+    pytest.param({"user_id": "NUL"}, "user_id", id="device-user-id"),
+    pytest.param({"session_id": "com1"}, "session_id", id="device-session-id"),
+    pytest.param({"filename": "sub/Aux"}, "filename", id="device-component"),
+    pytest.param({"filename": "con.txt"}, "filename", id="device-extension"),
+]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("overrides", "field"), _WINDOWS_INVALID_SAVE_CASES)
+async def test_file_save_rejects_names_windows_cannot_store(
+    tmp_path: Path, monkeypatch, overrides, field
+):
+  """On Windows these names used to fail inside mkdir with a bare OSError."""
+  monkeypatch.setattr(file_artifact_service, "_IS_WINDOWS", True)
+  real_resolve = Path.resolve
+
+  def resolve_like_windows(self, strict=False):
+    # Windows drops trailing dots and spaces from existing path components.
+    resolved = real_resolve(self, strict=strict)
+    return Path(resolved.anchor, *(p.rstrip(". ") for p in resolved.parts[1:]))
+
+  monkeypatch.setattr(Path, "resolve", resolve_like_windows)
+  root = tmp_path / "artifacts"
+  service = FileArtifactService(root_dir=root)
+  kwargs = {
+      "app_name": "app0",
+      "user_id": "user0",
+      "session_id": "sess0",
+      "filename": "report.txt",
+      **overrides,
+  }
+
+  with pytest.raises(
+      InputValidationError, match=f"^{field} .* cannot be stored .* Windows"
+  ):
+    await service.save_artifact(**kwargs, artifact=types.Part(text="hi"))
+
+  assert not root.exists() or not any(root.rglob("*"))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("session_id", "filename"),
+    [
+        pytest.param("sess0", "user:notes/report.txt", id="user-namespace"),
+        pytest.param(
+            "s?1", "user:notes/report.txt", id="unused-invalid-session-id"
+        ),
+        pytest.param("sess0", " report.txt\n", id="surrounding-whitespace"),
+    ],
+)
+async def test_file_save_allows_names_windows_can_store(
+    tmp_path: Path, monkeypatch, session_id, filename
+):
+  """Only the parts of a name that reach the stored path are checked."""
+  monkeypatch.setattr(file_artifact_service, "_IS_WINDOWS", True)
+  service = FileArtifactService(root_dir=tmp_path / "artifacts")
+
+  version = await service.save_artifact(
+      app_name="app0",
+      user_id="user0",
+      session_id=session_id,
+      filename=filename,
+      artifact=types.Part(text="hi"),
+  )
+
+  assert version == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "filename",
+    [
+        "report.txt ",  # The service trims the whole name before storing.
+        "console.txt",  # Only whole device names are reserved.
+        "notes/v1.2/report.txt",  # Inner dots are fine.
+        "a/./b.txt",  # `.` components are normalized away.
+    ],
+)
+async def test_file_save_allows_names_windows_stores_as_given(
+    tmp_path: Path, monkeypatch, filename
+):
+  """The Windows check rejects only names Windows would change or refuse."""
+  monkeypatch.setattr(file_artifact_service, "_IS_WINDOWS", True)
+  service = FileArtifactService(root_dir=tmp_path / "artifacts")
+
+  version = await service.save_artifact(
+      app_name="app0",
+      user_id="user0",
+      session_id="sess0",
+      filename=filename,
+      artifact=types.Part(text="hi"),
+  )
+
+  assert version == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(os.name == "nt", reason="Windows cannot store these names.")
+@pytest.mark.parametrize(("overrides", "field"), _WINDOWS_INVALID_SAVE_CASES)
+async def test_file_save_keeps_accepting_these_names_off_windows(
+    tmp_path: Path, overrides, field
+):
+  """Other platforms store these names, so the Windows check stays out."""
+  del field
+  service = FileArtifactService(root_dir=tmp_path / "artifacts")
+  kwargs = {
+      "app_name": "app0",
+      "user_id": "user0",
+      "session_id": "sess0",
+      "filename": "report.txt",
+      **overrides,
+  }
+
+  await service.save_artifact(**kwargs, artifact=types.Part(text="hi"))
+  loaded = await service.load_artifact(
+      app_name=kwargs["app_name"],
+      user_id=kwargs["user_id"],
+      session_id=kwargs["session_id"],
+      filename=kwargs["filename"],
+  )
+
+  assert loaded is not None and loaded.text == "hi"
 
 
 @pytest.mark.asyncio
@@ -838,6 +1214,8 @@ async def test_file_allows_reserved_user_as_session_id(
         ArtifactServiceType.IN_MEMORY,
         ArtifactServiceType.GCS,
         ArtifactServiceType.FSSPEC,
+        ArtifactServiceType.FSSPEC_S3,
+        ArtifactServiceType.FSSPEC_AZURE,
         ArtifactServiceType.FSSPEC_MEMORY,
     ],
 )
@@ -950,6 +1328,8 @@ def _artifact_reference_part(
         ArtifactServiceType.IN_MEMORY,
         ArtifactServiceType.GCS,
         ArtifactServiceType.FSSPEC,
+        ArtifactServiceType.FSSPEC_S3,
+        ArtifactServiceType.FSSPEC_AZURE,
         FSSPEC_MEMORY_REQUIRES_METADATA,
     ],
 )
@@ -978,6 +1358,8 @@ async def test_load_artifact_rejects_self_referential_artifact_reference(
         ArtifactServiceType.IN_MEMORY,
         ArtifactServiceType.GCS,
         ArtifactServiceType.FSSPEC,
+        ArtifactServiceType.FSSPEC_S3,
+        ArtifactServiceType.FSSPEC_AZURE,
         FSSPEC_MEMORY_REQUIRES_METADATA,
     ],
 )
@@ -1021,6 +1403,8 @@ async def test_load_artifact_rejects_too_long_artifact_reference_chain(
         ArtifactServiceType.GCS,
         ArtifactServiceType.FILE,
         ArtifactServiceType.FSSPEC,
+        ArtifactServiceType.FSSPEC_S3,
+        ArtifactServiceType.FSSPEC_AZURE,
         ArtifactServiceType.FSSPEC_MEMORY,
     ],
 )
@@ -1051,6 +1435,110 @@ async def test_list_keys(service_type, artifact_service_factory):
   )
 
 
+@pytest.mark.skipif(
+    os.name == "nt" or os.geteuid() == 0,
+    reason="Requires POSIX permissions enforced for an unprivileged process",
+)
+async def test_file_delete_reports_permission_failure(tmp_path: Path) -> None:
+  """A permission error during deletion propagates and keeps the artifact."""
+  service = FileArtifactService(tmp_path)
+  scope = dict(app_name="app", user_id="user", session_id="session")
+  content = types.Part(text="saved")
+  await service.save_artifact(**scope, filename="doc", artifact=content)
+  versions = (
+      tmp_path / "apps/app/users/user/sessions/session/artifacts/doc/versions"
+  )
+  version_dir = versions / "0"
+  mode = version_dir.stat().st_mode
+  version_dir.chmod(0o500)
+
+  try:
+    with pytest.raises(PermissionError):
+      await service.delete_artifact(**scope, filename="doc")
+  finally:
+    version_dir.chmod(mode)
+
+  assert await service.load_artifact(**scope, filename="doc") == content
+
+
+async def test_file_delete_continues_after_payload_disappears(
+    tmp_path: Path,
+) -> None:
+  """A payload removed mid-deletion does not leave other version files."""
+  service = FileArtifactService(tmp_path)
+  scope = dict(app_name="app", user_id="user", session_id="session")
+  await service.save_artifact(
+      **scope, filename="doc", artifact=types.Part(text="parent")
+  )
+  unlink = os.unlink
+  removed_payload = False
+
+  def unlink_after_other_deleter(path, *args, **kwargs):
+    nonlocal removed_payload
+    if Path(path).name == "doc" and not removed_payload:
+      unlink(path, *args, **kwargs)
+      removed_payload = True
+    return unlink(path, *args, **kwargs)
+
+  with mock.patch.object(os, "unlink", side_effect=unlink_after_other_deleter):
+    await service.delete_artifact(**scope, filename="doc")
+
+  assert removed_payload
+  assert await service.list_versions(**scope, filename="doc") == []
+
+
+@pytest.mark.parametrize("session_id", [None, "session"])
+async def test_file_concurrent_deletes_preserve_nested_artifact(
+    tmp_path: Path, session_id: str | None
+) -> None:
+  """Two deletions both succeed without removing a nested artifact.
+
+  Setup: two services share a root containing a parent and nested artifact.
+  Act: both deletions pass the existence check before either removes versions.
+  Assert: both calls succeed, and the nested artifact remains readable.
+  """
+  first = FileArtifactService(tmp_path)
+  second = FileArtifactService(tmp_path)
+  scope = dict(app_name="app", user_id="user", session_id=session_id)
+  nested = types.Part(text="nested")
+  await first.save_artifact(
+      **scope, filename="doc", artifact=types.Part(text="parent")
+  )
+  await first.save_artifact(**scope, filename="doc/nested", artifact=nested)
+  both_entered = threading.Barrier(2)
+  first_finished = threading.Event()
+  remove_tree = file_artifact_service.shutil.rmtree
+
+  def remove_after_both_enter(path: Path, **kwargs: Any) -> None:
+    turn = both_entered.wait(timeout=5)
+    if turn == 0:
+      try:
+        remove_tree(path, **kwargs)
+      finally:
+        first_finished.set()
+    else:
+      assert first_finished.wait(timeout=5)
+      remove_tree(path, **kwargs)
+
+  with mock.patch.object(
+      file_artifact_service.shutil,
+      "rmtree",
+      side_effect=remove_after_both_enter,
+  ):
+    outcomes = await asyncio.wait_for(
+        asyncio.gather(
+            first.delete_artifact(**scope, filename="doc"),
+            second.delete_artifact(**scope, filename="doc"),
+            return_exceptions=True,
+        ),
+        timeout=10,
+    )
+
+  assert outcomes == [None, None]
+  assert await first.list_versions(**scope, filename="doc") == []
+  assert await first.load_artifact(**scope, filename="doc/nested") == nested
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "service_type",
@@ -1059,6 +1547,8 @@ async def test_list_keys(service_type, artifact_service_factory):
         ArtifactServiceType.GCS,
         ArtifactServiceType.FILE,
         ArtifactServiceType.FSSPEC,
+        ArtifactServiceType.FSSPEC_S3,
+        ArtifactServiceType.FSSPEC_AZURE,
         ArtifactServiceType.FSSPEC_MEMORY,
     ],
 )
@@ -1109,6 +1599,8 @@ async def test_list_versions(service_type, artifact_service_factory):
         ArtifactServiceType.GCS,
         ArtifactServiceType.FILE,
         ArtifactServiceType.FSSPEC,
+        ArtifactServiceType.FSSPEC_S3,
+        ArtifactServiceType.FSSPEC_AZURE,
         ArtifactServiceType.FSSPEC_MEMORY,
     ],
 )
@@ -1201,6 +1693,8 @@ async def test_nested_artifact_does_not_leak_versions_into_parent(
         ArtifactServiceType.GCS,
         ArtifactServiceType.FILE,
         ArtifactServiceType.FSSPEC,
+        ArtifactServiceType.FSSPEC_S3,
+        ArtifactServiceType.FSSPEC_AZURE,
         ArtifactServiceType.FSSPEC_MEMORY,
     ],
 )
@@ -1237,6 +1731,8 @@ async def test_list_artifact_versions_excludes_nested_artifact(
   if service_type in (
       ArtifactServiceType.GCS,
       ArtifactServiceType.FSSPEC,
+      ArtifactServiceType.FSSPEC_S3,
+      ArtifactServiceType.FSSPEC_AZURE,
       ArtifactServiceType.FSSPEC_MEMORY,
   ):
     assert versions[0].canonical_uri.endswith("/doc/0")
@@ -1250,6 +1746,8 @@ async def test_list_artifact_versions_excludes_nested_artifact(
         ArtifactServiceType.GCS,
         ArtifactServiceType.FILE,
         ArtifactServiceType.FSSPEC,
+        ArtifactServiceType.FSSPEC_S3,
+        ArtifactServiceType.FSSPEC_AZURE,
         ArtifactServiceType.FSSPEC_MEMORY,
     ],
 )
@@ -1314,6 +1812,8 @@ async def test_delete_artifact_keeps_nested_artifact(
         ArtifactServiceType.GCS,
         ArtifactServiceType.FILE,
         ArtifactServiceType.FSSPEC,
+        ArtifactServiceType.FSSPEC_S3,
+        ArtifactServiceType.FSSPEC_AZURE,
         ArtifactServiceType.FSSPEC_MEMORY,
     ],
 )
@@ -1351,6 +1851,8 @@ async def test_list_keys_includes_nested_artifact(
         ArtifactServiceType.GCS,
         ArtifactServiceType.FILE,
         ArtifactServiceType.FSSPEC,
+        ArtifactServiceType.FSSPEC_S3,
+        ArtifactServiceType.FSSPEC_AZURE,
         ArtifactServiceType.FSSPEC_MEMORY,
     ],
 )
@@ -1411,7 +1913,94 @@ async def test_list_keys_preserves_user_prefix(
     [
         ArtifactServiceType.IN_MEMORY,
         ArtifactServiceType.GCS,
+        ArtifactServiceType.FILE,
+    ],
+)
+async def test_no_session_id_addresses_user_namespace(
+    service_type, artifact_service_factory
+):
+  """session_id=None reaches the user namespace, as the "user:" prefix does."""
+  artifact_service = artifact_service_factory(service_type)
+  app_name = "app0"
+  user_id = "user0"
+
+  version = await artifact_service.save_artifact(
+      app_name=app_name,
+      user_id=user_id,
+      session_id=None,
+      filename="profile.txt",
+      artifact=types.Part.from_bytes(data=b"v0", mime_type="text/plain"),
+  )
+  assert version == 0
+
+  # A session reads it back through the "user:" prefix...
+  loaded = await artifact_service.load_artifact(
+      app_name=app_name,
+      user_id=user_id,
+      session_id="123",
+      filename="user:profile.txt",
+  )
+  assert loaded.inline_data.data == b"v0"
+
+  # ...and saving through the prefix adds a version to the same artifact.
+  await artifact_service.save_artifact(
+      app_name=app_name,
+      user_id=user_id,
+      session_id="123",
+      filename="user:profile.txt",
+      artifact=types.Part.from_bytes(data=b"v1", mime_type="text/plain"),
+  )
+  assert await artifact_service.list_versions(
+      app_name=app_name,
+      user_id=user_id,
+      session_id=None,
+      filename="profile.txt",
+  ) == [0, 1]
+  # Both saves went to one artifact, so their URIs differ only in the version.
+  uri_v0, uri_v1 = [
+      artifact_version.canonical_uri
+      for artifact_version in await artifact_service.list_artifact_versions(
+          app_name=app_name,
+          user_id=user_id,
+          session_id=None,
+          filename="profile.txt",
+      )
+  ]
+  assert uri_v1 == uri_v0.replace("/0", "/1")
+  loaded = await artifact_service.load_artifact(
+      app_name=app_name,
+      user_id=user_id,
+      session_id=None,
+      filename="profile.txt",
+  )
+  assert loaded.inline_data.data == b"v1"
+
+  await artifact_service.delete_artifact(
+      app_name=app_name,
+      user_id=user_id,
+      session_id=None,
+      filename="profile.txt",
+  )
+  assert (
+      await artifact_service.load_artifact(
+          app_name=app_name,
+          user_id=user_id,
+          session_id="123",
+          filename="user:profile.txt",
+      )
+      is None
+  )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "service_type",
+    [
+        ArtifactServiceType.IN_MEMORY,
+        ArtifactServiceType.GCS,
         ArtifactServiceType.FSSPEC,
+        ArtifactServiceType.FSSPEC_S3,
+        ArtifactServiceType.FSSPEC_AZURE,
         FSSPEC_MEMORY_REQUIRES_METADATA,
     ],
 )
@@ -1461,6 +2050,12 @@ async def test_list_artifact_versions_and_get_artifact_version(
         uri = (
             f"gs://test_bucket/{app_name}/{user_id}/{session_id}/{filename}/{i}"
         )
+      elif service_type == ArtifactServiceType.FSSPEC_S3:
+        uri = (
+            f"s3://test_bucket/{app_name}/{user_id}/{session_id}/{filename}/{i}"
+        )
+      elif service_type == ArtifactServiceType.FSSPEC_AZURE:
+        uri = f"abfs://test_bucket/{app_name}/{user_id}/{session_id}/{filename}/{i}"
       else:
         uri = f"memory://apps/{app_name}/users/{user_id}/sessions/{session_id}/artifacts/{filename}/versions/{i}"
       expected_artifact_versions.append(
@@ -1505,6 +2100,8 @@ async def test_list_artifact_versions_and_get_artifact_version(
         ArtifactServiceType.IN_MEMORY,
         ArtifactServiceType.GCS,
         ArtifactServiceType.FSSPEC,
+        ArtifactServiceType.FSSPEC_S3,
+        ArtifactServiceType.FSSPEC_AZURE,
         FSSPEC_MEMORY_REQUIRES_METADATA,
     ],
 )
@@ -1553,6 +2150,10 @@ async def test_list_artifact_versions_with_user_prefix(
       metadata = {"key": "value" + str(i)}
       if service_type in (ArtifactServiceType.GCS, ArtifactServiceType.FSSPEC):
         uri = f"gs://test_bucket/{app_name}/{user_id}/user/{user_scoped_filename}/{i}"
+      elif service_type == ArtifactServiceType.FSSPEC_S3:
+        uri = f"s3://test_bucket/{app_name}/{user_id}/user/{user_scoped_filename}/{i}"
+      elif service_type == ArtifactServiceType.FSSPEC_AZURE:
+        uri = f"abfs://test_bucket/{app_name}/{user_id}/user/{user_scoped_filename}/{i}"
       else:
         uri = f"memory://apps/{app_name}/users/{user_id}/artifacts/{user_scoped_filename}/versions/{i}"
       expected_artifact_versions.append(
@@ -1574,6 +2175,8 @@ async def test_list_artifact_versions_with_user_prefix(
         ArtifactServiceType.IN_MEMORY,
         ArtifactServiceType.GCS,
         ArtifactServiceType.FSSPEC,
+        ArtifactServiceType.FSSPEC_S3,
+        ArtifactServiceType.FSSPEC_AZURE,
         ArtifactServiceType.FSSPEC_MEMORY,
     ],
 )
@@ -1597,6 +2200,8 @@ async def test_get_artifact_version_artifact_does_not_exist(
         ArtifactServiceType.IN_MEMORY,
         ArtifactServiceType.GCS,
         ArtifactServiceType.FSSPEC,
+        ArtifactServiceType.FSSPEC_S3,
+        ArtifactServiceType.FSSPEC_AZURE,
         ArtifactServiceType.FSSPEC_MEMORY,
     ],
 )
@@ -1670,6 +2275,8 @@ async def test_get_artifact_version_out_of_index(
         ArtifactServiceType.GCS,
         ArtifactServiceType.FILE,
         ArtifactServiceType.FSSPEC,
+        ArtifactServiceType.FSSPEC_S3,
+        ArtifactServiceType.FSSPEC_AZURE,
         ArtifactServiceType.FSSPEC_MEMORY,
     ],
 )
@@ -1711,6 +2318,8 @@ async def test_load_and_get_artifact_version_reject_negative_version(
         ArtifactServiceType.GCS,
         ArtifactServiceType.FILE,
         ArtifactServiceType.FSSPEC,
+        ArtifactServiceType.FSSPEC_S3,
+        ArtifactServiceType.FSSPEC_AZURE,
         FSSPEC_MEMORY_REQUIRES_METADATA,
     ],
 )
@@ -2024,6 +2633,8 @@ async def test_file_metadata_camelcase(tmp_path, artifact_service_factory):
         ArtifactServiceType.GCS,
         ArtifactServiceType.FILE,
         ArtifactServiceType.FSSPEC,
+        ArtifactServiceType.FSSPEC_S3,
+        ArtifactServiceType.FSSPEC_AZURE,
         FSSPEC_MEMORY_REQUIRES_METADATA,
     ],
 )
@@ -2529,6 +3140,8 @@ INVALID_PATH_SEGMENT_CASES = (
         ArtifactServiceType.GCS,
         ArtifactServiceType.FILE,
         ArtifactServiceType.FSSPEC,
+        ArtifactServiceType.FSSPEC_S3,
+        ArtifactServiceType.FSSPEC_AZURE,
         ArtifactServiceType.FSSPEC_MEMORY,
     ],
 )
@@ -2570,6 +3183,8 @@ async def test_save_and_load_namespaced_user_id_succeeds(
         ArtifactServiceType.GCS,
         ArtifactServiceType.FILE,
         ArtifactServiceType.FSSPEC,
+        ArtifactServiceType.FSSPEC_S3,
+        ArtifactServiceType.FSSPEC_AZURE,
         ArtifactServiceType.FSSPEC_MEMORY,
     ],
 )
@@ -2597,6 +3212,8 @@ async def test_save_artifact_rejects_traversal_in_app_name(
         ArtifactServiceType.GCS,
         ArtifactServiceType.FILE,
         ArtifactServiceType.FSSPEC,
+        ArtifactServiceType.FSSPEC_S3,
+        ArtifactServiceType.FSSPEC_AZURE,
         ArtifactServiceType.FSSPEC_MEMORY,
     ],
 )
@@ -2624,6 +3241,8 @@ async def test_save_artifact_rejects_traversal_in_user_id(
         ArtifactServiceType.GCS,
         ArtifactServiceType.FILE,
         ArtifactServiceType.FSSPEC,
+        ArtifactServiceType.FSSPEC_S3,
+        ArtifactServiceType.FSSPEC_AZURE,
         ArtifactServiceType.FSSPEC_MEMORY,
     ],
 )
@@ -2652,6 +3271,8 @@ async def test_save_artifact_rejects_traversal_in_session_id(
         ArtifactServiceType.GCS,
         ArtifactServiceType.FILE,
         ArtifactServiceType.FSSPEC,
+        ArtifactServiceType.FSSPEC_S3,
+        ArtifactServiceType.FSSPEC_AZURE,
         ArtifactServiceType.FSSPEC_MEMORY,
     ],
 )
@@ -2677,6 +3298,8 @@ async def test_load_artifact_rejects_traversal_in_app_name(
         ArtifactServiceType.GCS,
         ArtifactServiceType.FILE,
         ArtifactServiceType.FSSPEC,
+        ArtifactServiceType.FSSPEC_S3,
+        ArtifactServiceType.FSSPEC_AZURE,
         ArtifactServiceType.FSSPEC_MEMORY,
     ],
 )
@@ -2702,6 +3325,8 @@ async def test_load_artifact_rejects_traversal_in_user_id(
         ArtifactServiceType.GCS,
         ArtifactServiceType.FILE,
         ArtifactServiceType.FSSPEC,
+        ArtifactServiceType.FSSPEC_S3,
+        ArtifactServiceType.FSSPEC_AZURE,
         ArtifactServiceType.FSSPEC_MEMORY,
     ],
 )
@@ -2728,6 +3353,8 @@ async def test_load_artifact_rejects_traversal_in_session_id(
         ArtifactServiceType.GCS,
         ArtifactServiceType.FILE,
         ArtifactServiceType.FSSPEC,
+        ArtifactServiceType.FSSPEC_S3,
+        ArtifactServiceType.FSSPEC_AZURE,
         ArtifactServiceType.FSSPEC_MEMORY,
     ],
 )
@@ -2753,6 +3380,8 @@ async def test_delete_artifact_rejects_traversal_in_app_name(
         ArtifactServiceType.GCS,
         ArtifactServiceType.FILE,
         ArtifactServiceType.FSSPEC,
+        ArtifactServiceType.FSSPEC_S3,
+        ArtifactServiceType.FSSPEC_AZURE,
         ArtifactServiceType.FSSPEC_MEMORY,
     ],
 )
@@ -2778,6 +3407,8 @@ async def test_delete_artifact_rejects_traversal_in_user_id(
         ArtifactServiceType.GCS,
         ArtifactServiceType.FILE,
         ArtifactServiceType.FSSPEC,
+        ArtifactServiceType.FSSPEC_S3,
+        ArtifactServiceType.FSSPEC_AZURE,
         ArtifactServiceType.FSSPEC_MEMORY,
     ],
 )
@@ -2804,6 +3435,8 @@ async def test_delete_artifact_rejects_traversal_in_session_id(
         ArtifactServiceType.GCS,
         ArtifactServiceType.FILE,
         ArtifactServiceType.FSSPEC,
+        ArtifactServiceType.FSSPEC_S3,
+        ArtifactServiceType.FSSPEC_AZURE,
         ArtifactServiceType.FSSPEC_MEMORY,
     ],
 )
@@ -2828,6 +3461,8 @@ async def test_list_artifact_keys_rejects_traversal_in_app_name(
         ArtifactServiceType.GCS,
         ArtifactServiceType.FILE,
         ArtifactServiceType.FSSPEC,
+        ArtifactServiceType.FSSPEC_S3,
+        ArtifactServiceType.FSSPEC_AZURE,
         ArtifactServiceType.FSSPEC_MEMORY,
     ],
 )
@@ -2852,6 +3487,8 @@ async def test_list_artifact_keys_rejects_traversal_in_user_id(
         ArtifactServiceType.GCS,
         ArtifactServiceType.FILE,
         ArtifactServiceType.FSSPEC,
+        ArtifactServiceType.FSSPEC_S3,
+        ArtifactServiceType.FSSPEC_AZURE,
         ArtifactServiceType.FSSPEC_MEMORY,
     ],
 )
@@ -2901,6 +3538,8 @@ async def test_file_save_artifact_rejects_absolute_path_within_scope(tmp_path):
         ArtifactServiceType.IN_MEMORY,
         ArtifactServiceType.GCS,
         ArtifactServiceType.FSSPEC,
+        ArtifactServiceType.FSSPEC_S3,
+        ArtifactServiceType.FSSPEC_AZURE,
         FSSPEC_MEMORY_REQUIRES_METADATA,
     ],
 )
@@ -2951,6 +3590,8 @@ async def test_artifact_reference_allows_same_session_scope(
         ArtifactServiceType.IN_MEMORY,
         ArtifactServiceType.GCS,
         ArtifactServiceType.FSSPEC,
+        ArtifactServiceType.FSSPEC_S3,
+        ArtifactServiceType.FSSPEC_AZURE,
         FSSPEC_MEMORY_REQUIRES_METADATA,
     ],
 )
@@ -3001,6 +3642,8 @@ async def test_artifact_reference_allows_same_user_user_scope(
         ArtifactServiceType.IN_MEMORY,
         ArtifactServiceType.GCS,
         ArtifactServiceType.FSSPEC,
+        ArtifactServiceType.FSSPEC_S3,
+        ArtifactServiceType.FSSPEC_AZURE,
         FSSPEC_MEMORY_REQUIRES_METADATA,
     ],
 )
@@ -3044,6 +3687,8 @@ async def test_artifact_reference_rejects_cross_user_on_save(
         ArtifactServiceType.IN_MEMORY,
         ArtifactServiceType.GCS,
         ArtifactServiceType.FSSPEC,
+        ArtifactServiceType.FSSPEC_S3,
+        ArtifactServiceType.FSSPEC_AZURE,
         FSSPEC_MEMORY_REQUIRES_METADATA,
     ],
 )
@@ -3087,6 +3732,8 @@ async def test_artifact_reference_rejects_cross_app_on_save(
         ArtifactServiceType.IN_MEMORY,
         ArtifactServiceType.GCS,
         ArtifactServiceType.FSSPEC,
+        ArtifactServiceType.FSSPEC_S3,
+        ArtifactServiceType.FSSPEC_AZURE,
         FSSPEC_MEMORY_REQUIRES_METADATA,
     ],
 )
@@ -3139,9 +3786,15 @@ async def test_artifact_reference_rejects_cross_session_on_load(
     )
     blob = artifact_service.bucket.get_blob(blob_name)
     blob.metadata["adkFileUri"] = new_uri
-  elif service_type == ArtifactServiceType.FSSPEC:
+  elif service_type in (
+      ArtifactServiceType.FSSPEC,
+      ArtifactServiceType.FSSPEC_AZURE,
+  ):
     ref_key = "test_bucket/app0/user0/sess0/ref.txt/0"
     artifact_service._fs.objects[ref_key][1]["metadata"]["adkFileUri"] = new_uri
+  elif service_type == ArtifactServiceType.FSSPEC_S3:
+    ref_key = "test_bucket/app0/user0/sess0/ref.txt/0"
+    artifact_service._fs.head_metadata[ref_key]["adkfileuri"] = new_uri
   elif service_type == ArtifactServiceType.IN_MEMORY:
     ref_path = artifact_service._artifact_path(
         "app0", "user0", "ref.txt", "sess0"
@@ -3468,6 +4121,32 @@ async def test_gcs_load_artifact_file_data_fallback_compatibility() -> None:
   assert loaded.file_data is not None
   assert loaded.file_data.file_uri == "gs://my-bucket/old_report.pdf"
   assert loaded.file_data.mime_type == "application/pdf"
+
+
+@pytest.mark.asyncio  # type: ignore[untyped-decorator]
+async def test_gcs_load_artifact_file_data_empty_display_name_is_none() -> None:
+  """GcsArtifactService loads an empty stored display name as None."""
+  service = mock_gcs_artifact_service()  # type: ignore[no-untyped-call]
+  blob_name = service._get_blob_name("app", "user1", "report.pdf", 0, "sess1")
+  blob = service.bucket.blob(blob_name)
+  blob.metadata = {
+      "adkFileUri": "gs://my-bucket/report.pdf",
+      "adkDisplayName": "",
+  }
+  blob.upload_from_string(b"", content_type="application/pdf")
+
+  loaded = await service.load_artifact(
+      app_name="app",
+      user_id="user1",
+      session_id="sess1",
+      filename="report.pdf",
+  )
+
+  assert loaded == types.Part(
+      file_data=types.FileData(
+          file_uri="gs://my-bucket/report.pdf", mime_type="application/pdf"
+      )
+  )
 
 
 @pytest.mark.asyncio  # type: ignore[untyped-decorator]
@@ -3848,6 +4527,8 @@ async def test_gcs_get_signed_url_cyclic_reference_raises_error() -> None:
         ArtifactServiceType.GCS,
         ArtifactServiceType.FILE,
         ArtifactServiceType.FSSPEC,
+        ArtifactServiceType.FSSPEC_S3,
+        ArtifactServiceType.FSSPEC_AZURE,
         ArtifactServiceType.FSSPEC_MEMORY,
     ],
 )
@@ -3897,6 +4578,8 @@ async def test_save_artifact_with_camel_case_dict(
         ArtifactServiceType.GCS,
         ArtifactServiceType.FILE,
         ArtifactServiceType.FSSPEC,
+        ArtifactServiceType.FSSPEC_S3,
+        ArtifactServiceType.FSSPEC_AZURE,
         ArtifactServiceType.FSSPEC_MEMORY,
     ],
 )
@@ -3945,6 +4628,8 @@ async def test_save_artifact_with_snake_case_dict(
         ArtifactServiceType.GCS,
         ArtifactServiceType.FILE,
         ArtifactServiceType.FSSPEC,
+        ArtifactServiceType.FSSPEC_S3,
+        ArtifactServiceType.FSSPEC_AZURE,
         FSSPEC_MEMORY_REQUIRES_METADATA,
     ],
 )
@@ -3991,8 +4676,64 @@ async def test_load_artifact_preserves_inline_data_display_name(
     [
         ArtifactServiceType.IN_MEMORY,
         ArtifactServiceType.GCS,
+        ArtifactServiceType.FSSPEC,
+        ArtifactServiceType.FSSPEC_S3,
+        ArtifactServiceType.FSSPEC_AZURE,
+        FSSPEC_MEMORY_REQUIRES_METADATA,
+    ],
+)
+@pytest.mark.parametrize(
+    "display_name",
+    [
+        pytest.param(None, id="no-label"),
+        pytest.param("Quarterly report (final).pdf", id="ascii-label"),
+        pytest.param(" \u56fe 100%.pdf ", id="non-ascii-label"),
+    ],
+)
+async def test_load_artifact_preserves_file_data_display_name(
+    service_type: ArtifactServiceType,
+    display_name: str | None,
+    artifact_service_factory: Callable[
+        [ArtifactServiceType], BaseArtifactService
+    ],
+) -> None:
+  """URI artifact load restores file_data.display_name after save."""
+  service = artifact_service_factory(service_type)
+  artifact = types.Part(
+      file_data=types.FileData(
+          file_uri="gs://my-bucket/report.pdf",
+          mime_type="application/pdf",
+          display_name=display_name,
+      )
+  )
+
+  await service.save_artifact(
+      app_name="app0",
+      user_id="user0",
+      session_id="sess0",
+      filename="report.pdf",
+      artifact=artifact,
+  )
+  loaded = await service.load_artifact(
+      app_name="app0",
+      user_id="user0",
+      session_id="sess0",
+      filename="report.pdf",
+  )
+
+  assert loaded == artifact
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "service_type",
+    [
+        ArtifactServiceType.IN_MEMORY,
+        ArtifactServiceType.GCS,
         ArtifactServiceType.FILE,
         ArtifactServiceType.FSSPEC,
+        ArtifactServiceType.FSSPEC_S3,
+        ArtifactServiceType.FSSPEC_AZURE,
         FSSPEC_MEMORY_REQUIRES_METADATA,
     ],
 )
@@ -4058,6 +4799,8 @@ async def test_file_save_text_artifact_preserves_utf8_bytes(tmp_path, filename):
         ArtifactServiceType.GCS,
         ArtifactServiceType.FILE,
         ArtifactServiceType.FSSPEC,
+        ArtifactServiceType.FSSPEC_S3,
+        ArtifactServiceType.FSSPEC_AZURE,
         FSSPEC_MEMORY_REQUIRES_METADATA,
     ],
 )
@@ -4096,6 +4839,8 @@ async def test_save_load_empty_text_artifact(
         ArtifactServiceType.GCS,
         ArtifactServiceType.FILE,
         ArtifactServiceType.FSSPEC,
+        ArtifactServiceType.FSSPEC_S3,
+        ArtifactServiceType.FSSPEC_AZURE,
         FSSPEC_MEMORY_REQUIRES_METADATA,
     ],
 )
@@ -4143,6 +4888,8 @@ _REWIND_TOMBSTONE = types.Part(
         ArtifactServiceType.GCS,
         ArtifactServiceType.FILE,
         ArtifactServiceType.FSSPEC,
+        ArtifactServiceType.FSSPEC_S3,
+        ArtifactServiceType.FSSPEC_AZURE,
         ArtifactServiceType.FSSPEC_MEMORY,
     ],
 )
@@ -4183,6 +4930,8 @@ async def test_artifact_removed_by_rewind_loads_as_none(
         ArtifactServiceType.GCS,
         ArtifactServiceType.FILE,
         ArtifactServiceType.FSSPEC,
+        ArtifactServiceType.FSSPEC_S3,
+        ArtifactServiceType.FSSPEC_AZURE,
         ArtifactServiceType.FSSPEC_MEMORY,
     ],
 )
@@ -4717,6 +5466,22 @@ async def test_load_artifact_survives_malformed_metadata_on_binary_payload(
             ("team%2Fproject", "alice", "s1", "notes.txt"),
             ("team/project", "alice", "s1", "notes.txt"),
         ),
+        (
+            ("team/project", "alice", None, "notes.txt"),
+            ("team%2Fproject", "alice", None, "notes.txt"),
+        ),
+        (
+            ("app", "team/alice", None, "notes.txt"),
+            ("app", "team%2Falice", None, "notes.txt"),
+        ),
+        (
+            ("team/project", "alice", None, "notes.txt"),
+            ("team", "project/alice", None, "notes.txt"),
+        ),
+        (
+            ("team", "project", "alice", "user/user:notes.txt"),
+            ("team/project", "alice", None, "notes.txt"),
+        ),
     ],
 )
 async def test_in_memory_slash_in_identifiers_keeps_scopes_separate(
@@ -4808,6 +5573,126 @@ async def test_in_memory_slash_in_identifiers_keeps_scopes_separate(
   )
   assert reloaded_first is not None
   assert reloaded_first.text == "first scope value"
+
+
+@pytest.mark.parametrize(
+    ("owner", "caller_app", "caller_user", "target_filename"),
+    [
+        (
+            ("team/project", "alice", None, "secret.txt"),
+            "team%2Fproject",
+            "alice",
+            "secret.txt",
+        ),
+        (
+            ("app", "team/alice", None, "secret.txt"),
+            "app",
+            "team%2Falice",
+            "secret.txt",
+        ),
+        (
+            ("team", "project", "alice", "user/user:secret.txt"),
+            "team/project",
+            "alice",
+            "secret.txt",
+        ),
+    ],
+)
+async def test_in_memory_user_scoped_artifact_ref_keeps_scopes_separate(
+    owner: tuple[str, str, str | None, str],
+    caller_app: str,
+    caller_user: str,
+    target_filename: str,
+) -> None:
+  """User-scoped artifact:// refs stay isolated for '/' and '%' identifiers."""
+  artifact_service = InMemoryArtifactService()
+  await artifact_service.save_artifact(
+      app_name=owner[0],
+      user_id=owner[1],
+      session_id=owner[2],
+      filename=owner[3],
+      artifact=types.Part.from_text(text="owner value"),
+  )
+  ref = types.Part(
+      file_data=types.FileData(
+          file_uri=artifact_util.get_artifact_uri(
+              app_name=caller_app,
+              user_id=caller_user,
+              filename=target_filename,
+              version=0,
+          ),
+          mime_type="text/plain",
+      )
+  )
+  await artifact_service.save_artifact(
+      app_name=caller_app,
+      user_id=caller_user,
+      session_id="s1",
+      filename="ref.txt",
+      artifact=ref,
+  )
+
+  assert (
+      await artifact_service.load_artifact(
+          app_name=caller_app,
+          user_id=caller_user,
+          session_id="s1",
+          filename="ref.txt",
+      )
+      is None
+  )
+
+
+@pytest.mark.parametrize(
+    ("app_name", "user_id"),
+    [
+        ("team/project", "alice"),
+        ("app", "team/alice"),
+        ("team%2Fproject", "alice"),
+    ],
+)
+async def test_in_memory_user_scoped_artifact_ref_resolves_encoded_scope(
+    app_name: str,
+    user_id: str,
+) -> None:
+  """User-scoped artifact:// refs with bare filenames resolve encoded scopes."""
+  artifact_service = InMemoryArtifactService()
+  saved = types.Part.from_text(text="owner value")
+  await artifact_service.save_artifact(
+      app_name=app_name,
+      user_id=user_id,
+      session_id=None,
+      filename="secret.txt",
+      artifact=saved,
+  )
+  ref = types.Part(
+      file_data=types.FileData(
+          file_uri=artifact_util.get_artifact_uri(
+              app_name=app_name,
+              user_id=user_id,
+              filename="secret.txt",
+              version=0,
+          ),
+          mime_type="text/plain",
+      )
+  )
+  await artifact_service.save_artifact(
+      app_name=app_name,
+      user_id=user_id,
+      session_id="s1",
+      filename="ref.txt",
+      artifact=ref,
+  )
+
+  assert (
+      await artifact_service.load_artifact(
+          app_name=app_name,
+          user_id=user_id,
+          session_id="s1",
+          filename="ref.txt",
+      )
+      == saved
+  )
 
 
 @pytest.mark.asyncio

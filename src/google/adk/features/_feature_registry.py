@@ -36,7 +36,9 @@ class FeatureName(str, Enum):
   BIG_QUERY_TOOL_CONFIG = "BIG_QUERY_TOOL_CONFIG"
   BIGTABLE_TOOL_SETTINGS = "BIGTABLE_TOOL_SETTINGS"
   BIGTABLE_TOOLSET = "BIGTABLE_TOOLSET"
+  BUFFERED_SESSION_SERVICE = "BUFFERED_SESSION_SERVICE"
   CASCADE_LIVE = "CASCADE_LIVE"
+  CHECK_GROUNDING = "CHECK_GROUNDING"
   CLASSIFIER = "CLASSIFIER"
   COMPUTER_USE = "COMPUTER_USE"
   DATA_AGENT_TOOL_CONFIG = "DATA_AGENT_TOOL_CONFIG"
@@ -55,8 +57,10 @@ class FeatureName(str, Enum):
   GCS_ADMIN_TOOLSET = "GCS_ADMIN_TOOLSET"
   GCS_TOOL_SETTINGS = "GCS_TOOL_SETTINGS"
   GCS_TOOLSET = "GCS_TOOLSET"
+  GEPA_OPTIMIZER = "GEPA_OPTIMIZER"
   GOOGLE_CREDENTIALS_CONFIG = "GOOGLE_CREDENTIALS_CONFIG"
   GOOGLE_TOOL = "GOOGLE_TOOL"
+  GRID_SEARCH_AGENT_OPTIMIZER = "GRID_SEARCH_AGENT_OPTIMIZER"
   JSON_SCHEMA_FOR_FUNC_DECL = "JSON_SCHEMA_FOR_FUNC_DECL"
   LIVEKIT = "LIVEKIT"
   MCP_AGENT_SERVER = "MCP_AGENT_SERVER"
@@ -86,9 +90,15 @@ class FeatureName(str, Enum):
   TOOL_ARGS_MATCHER = "TOOL_ARGS_MATCHER"
   TOOL_CONFIG = "TOOL_CONFIG"
   TOOL_CONFIRMATION = "TOOL_CONFIRMATION"
+  TOOL_OUTPUT_SCHEMA_IN_DESCRIPTION = "TOOL_OUTPUT_SCHEMA_IN_DESCRIPTION"
   PLUGGABLE_AUTH = "PLUGGABLE_AUTH"
   SNAKE_CASE_SKILL_NAME = "SNAKE_CASE_SKILL_NAME"
   IN_MEMORY_SESSION_SERVICE_LIGHT_COPY = "IN_MEMORY_SESSION_SERVICE_LIGHT_COPY"
+  # Off by default while it rolls out. Enable with
+  # `ADK_ENABLE_IN_MEMORY_SESSION_SERVICE_EVENT_ID_INDEX=1`.
+  IN_MEMORY_SESSION_SERVICE_EVENT_ID_INDEX = (
+      "IN_MEMORY_SESSION_SERVICE_EVENT_ID_INDEX"
+  )
 
 
 class FeatureStage(Enum):
@@ -148,7 +158,13 @@ _FEATURE_REGISTRY: dict[FeatureName, FeatureConfig] = {
     FeatureName.BIGTABLE_TOOLSET: FeatureConfig(
         FeatureStage.STABLE, default_on=True
     ),
+    FeatureName.BUFFERED_SESSION_SERVICE: FeatureConfig(
+        FeatureStage.EXPERIMENTAL, default_on=True
+    ),
     FeatureName.CASCADE_LIVE: FeatureConfig(
+        FeatureStage.EXPERIMENTAL, default_on=True
+    ),
+    FeatureName.CHECK_GROUNDING: FeatureConfig(
         FeatureStage.EXPERIMENTAL, default_on=True
     ),
     FeatureName.CLASSIFIER: FeatureConfig(
@@ -164,7 +180,7 @@ _FEATURE_REGISTRY: dict[FeatureName, FeatureConfig] = {
         FeatureStage.STABLE, default_on=True
     ),
     FeatureName.DYNAMIC_INSTRUCTION_ROUTING: FeatureConfig(
-        FeatureStage.EXPERIMENTAL, default_on=False
+        FeatureStage.EXPERIMENTAL, default_on=True
     ),
     FeatureName.DAYTONA_ENVIRONMENT: FeatureConfig(
         FeatureStage.STABLE, default_on=True
@@ -182,10 +198,10 @@ _FEATURE_REGISTRY: dict[FeatureName, FeatureConfig] = {
         FeatureStage.STABLE, default_on=True
     ),
     FeatureName.EVENTARC_TOOL_CONFIG: FeatureConfig(
-        FeatureStage.EXPERIMENTAL, default_on=True
+        FeatureStage.STABLE, default_on=True
     ),
     FeatureName.EVENTARC_TOOLSET: FeatureConfig(
-        FeatureStage.EXPERIMENTAL, default_on=True
+        FeatureStage.STABLE, default_on=True
     ),
     FeatureName.FALLBACK_MODEL: FeatureConfig(
         FeatureStage.EXPERIMENTAL, default_on=True
@@ -205,11 +221,17 @@ _FEATURE_REGISTRY: dict[FeatureName, FeatureConfig] = {
     FeatureName.GCS_TOOLSET: FeatureConfig(
         FeatureStage.STABLE, default_on=True
     ),
+    FeatureName.GEPA_OPTIMIZER: FeatureConfig(
+        FeatureStage.EXPERIMENTAL, default_on=True
+    ),
     FeatureName.GOOGLE_CREDENTIALS_CONFIG: FeatureConfig(
         FeatureStage.STABLE, default_on=True
     ),
     FeatureName.GOOGLE_TOOL: FeatureConfig(
         FeatureStage.STABLE, default_on=True
+    ),
+    FeatureName.GRID_SEARCH_AGENT_OPTIMIZER: FeatureConfig(
+        FeatureStage.EXPERIMENTAL, default_on=True
     ),
     FeatureName.JSON_SCHEMA_FOR_FUNC_DECL: FeatureConfig(
         FeatureStage.STABLE, default_on=True
@@ -277,6 +299,9 @@ _FEATURE_REGISTRY: dict[FeatureName, FeatureConfig] = {
     FeatureName.TOOL_CONFIRMATION: FeatureConfig(
         FeatureStage.STABLE, default_on=True
     ),
+    FeatureName.TOOL_OUTPUT_SCHEMA_IN_DESCRIPTION: FeatureConfig(
+        FeatureStage.EXPERIMENTAL, default_on=False
+    ),
     FeatureName.PLUGGABLE_AUTH: FeatureConfig(
         FeatureStage.STABLE, default_on=True
     ),
@@ -285,6 +310,9 @@ _FEATURE_REGISTRY: dict[FeatureName, FeatureConfig] = {
     ),
     FeatureName.IN_MEMORY_SESSION_SERVICE_LIGHT_COPY: FeatureConfig(
         FeatureStage.WIP, default_on=False
+    ),
+    FeatureName.IN_MEMORY_SESSION_SERVICE_EVENT_ID_INDEX: FeatureConfig(
+        FeatureStage.EXPERIMENTAL, default_on=False
     ),
 }
 
@@ -295,7 +323,7 @@ _WARNED_FEATURES: set[FeatureName] = set()
 _FEATURE_OVERRIDES: dict[FeatureName, bool] = {}
 
 
-def _feature_display_name(feature_name: FeatureName | str) -> str:
+def feature_display_name(feature_name: FeatureName | str) -> str:
   """Returns the bare flag name, as spelled in `ADK_ENABLE_<NAME>`.
 
   On Python 3.11 and later, formatting a `str`-mixin enum member in an f-string
@@ -313,7 +341,7 @@ def _feature_display_name(feature_name: FeatureName | str) -> str:
   return feature_name
 
 
-def _get_feature_config(
+def get_feature_config(
     feature_name: FeatureName,
 ) -> FeatureConfig | None:
   """Get the stage of a feature from the registry.
@@ -327,7 +355,7 @@ def _get_feature_config(
   return _FEATURE_REGISTRY.get(feature_name, None)
 
 
-def _register_feature(
+def register_feature(
     feature_name: FeatureName,
     config: FeatureConfig,
 ) -> None:
@@ -362,10 +390,10 @@ def override_feature_enabled(
     override_feature_enabled(FeatureName.JSON_SCHEMA_FOR_FUNC_DECL, True)
     ```
   """
-  config = _get_feature_config(feature_name)
+  config = get_feature_config(feature_name)
   if config is None:
     raise ValueError(
-        f"Feature {_feature_display_name(feature_name)} is not registered."
+        f"Feature {feature_display_name(feature_name)} is not registered."
     )
   _FEATURE_OVERRIDES[feature_name] = enabled
 
@@ -398,10 +426,10 @@ def is_feature_enabled(feature_name: FeatureName) -> bool:
         return _declaration_with_schema()
     ```
   """
-  config = _get_feature_config(feature_name)
+  config = get_feature_config(feature_name)
   if config is None:
     raise ValueError(
-        f"Feature {_feature_display_name(feature_name)} is not registered."
+        f"Feature {feature_display_name(feature_name)} is not registered."
     )
 
   # Check programmatic overrides first (highest priority)
@@ -412,7 +440,7 @@ def is_feature_enabled(feature_name: FeatureName) -> bool:
     return enabled
 
   # Check environment variables second
-  feature_name_str = _feature_display_name(feature_name)
+  feature_name_str = feature_display_name(feature_name)
   enable_var = f"ADK_ENABLE_{feature_name_str}"
   disable_var = f"ADK_DISABLE_{feature_name_str}"
   if is_env_enabled(enable_var):
@@ -448,7 +476,7 @@ def _emit_non_stable_warning_once(
     _WARNED_FEATURES.add(feature_name)
     full_message = (
         f"[{feature_stage.name.upper()}] feature"
-        f" {_feature_display_name(feature_name)} is enabled."
+        f" {feature_display_name(feature_name)} is enabled."
     )
     warnings.warn(full_message, category=UserWarning, stacklevel=4)
 
@@ -482,10 +510,10 @@ def temporary_feature_override(
     # Feature is restored to original state here
     ```
   """
-  config = _get_feature_config(feature_name)
+  config = get_feature_config(feature_name)
   if config is None:
     raise ValueError(
-        f"Feature {_feature_display_name(feature_name)} is not registered."
+        f"Feature {feature_display_name(feature_name)} is not registered."
     )
 
   # Save the original override state

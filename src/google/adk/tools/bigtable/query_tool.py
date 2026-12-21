@@ -19,8 +19,6 @@ import asyncio
 import json
 import logging
 from typing import Any
-from typing import Dict
-from typing import List
 
 from google.auth.credentials import Credentials
 from google.cloud.bigtable import data
@@ -41,10 +39,10 @@ async def execute_sql(
     credentials: Credentials,
     settings: BigtableToolSettings,
     tool_context: ToolContext,
-    parameters: Dict[str, Any] | None = None,
-    parameter_types: Dict[str, Any] | None = None,
-    _view_parameters: Dict[str, Any] | None = None,
-) -> Dict[str, Any]:
+    parameters: dict[str, Any] | None = None,
+    parameter_types: dict[str, Any] | None = None,
+    _view_parameters: dict[str, Any] | None = None,
+) -> dict[str, Any]:
   """Execute a GoogleSQL query from a Bigtable table.
 
   Args:
@@ -84,7 +82,7 @@ async def execute_sql(
   """
   del tool_context  # Unused for now
 
-  def _execute_sql() -> Dict[str, Any]:
+  def _execute_sql() -> dict[str, Any]:
     bt_client: data.BigtableDataClient | None = None
     try:
       bt_client = client.get_bigtable_data_client(
@@ -98,7 +96,7 @@ async def execute_sql(
           view_parameters=_view_parameters,
       )
 
-      rows: List[Dict[str, Any]] = []
+      rows: list[dict[str, Any]] = []
       max_rows = (
           settings.max_query_result_rows
           if settings and settings.max_query_result_rows > 0
@@ -124,7 +122,7 @@ async def execute_sql(
       finally:
         eqi.close()
 
-      result: Dict[str, Any] = {"status": "SUCCESS", "rows": rows}
+      result: dict[str, Any] = {"status": "SUCCESS", "rows": rows}
       if truncated:
         result["result_is_likely_truncated"] = True
       return result

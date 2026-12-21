@@ -18,7 +18,6 @@ from abc import ABC
 from collections.abc import Iterator
 import logging
 from typing import AsyncGenerator
-from typing import cast
 from typing import TYPE_CHECKING
 
 from google.adk.platform import time as platform_time
@@ -53,6 +52,7 @@ from .core._resume import ResumeAction
 from .core._utils import as_llm_agent as _as_llm_agent
 from .core._utils import copy_http_options
 from .core._utils import require_run_config as _require_run_config
+from .core._utils import supplies_model as _supplies_model
 from .prompt import _dynamic_instructions
 from .prompt import _schema as _output_schema_processor
 from .tools import _agent_tools
@@ -68,9 +68,6 @@ _handle_after_model_callback = handle_after_model_callback
 _run_and_handle_error = run_and_handle_error
 _resolve_toolset_auth = _toolset_auth.resolve_toolset_auth
 _process_agent_tools = _agent_tools.process_agent_tools
-_mark_live_async_tools_non_blocking = (
-    _agent_tools.mark_live_async_tools_non_blocking
-)
 _finalize_dynamic_instructions = (
     _dynamic_instructions.finalize_dynamic_instructions
 )
@@ -379,12 +376,9 @@ class BaseLlmFlow(ABC):
         )
     ) as agen:
       async for llm_response in agen:
-        if run_config.support_cfc:
-          # When support_cfc is True, _call_llm_async delegates to run_live,
-          # which already performs full live postprocessing (including tool
-          # execution via handle_function_calls_live). Yield the event directly
-          # to prevent duplicate tool execution in _postprocess_async.
-          yield cast(Event, llm_response)
+        if run_config.support_cfc and isinstance(llm_response, Event):
+          # run_live already ran live postprocessing and tool execution.
+          yield llm_response
           continue
 
         # Postprocess after calling the LLM.
@@ -423,10 +417,10 @@ class BaseLlmFlow(ABC):
       Events emitted by the request processors.
     """
     agent = _as_llm_agent(invocation_context)
-    if not hasattr(agent, 'tools') or not hasattr(agent, 'canonical_model'):
+    if not hasattr(agent, 'tools') or not _supplies_model(agent):
       raise TypeError(
-          'Expected agent to have tools and canonical_model attributes,'
-          f' but got {type(agent)}'
+          'Expected agent to have tools and a model, by either the sync or'
+          f' the async accessor, but got {type(agent)}'
       )
 
     # Request defaults; _BasicLlmRequestProcessor merges them onto agent config.

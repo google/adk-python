@@ -28,6 +28,7 @@ from pydantic import field_validator
 
 from ..utils._schema_utils import SchemaType
 from ..utils._schema_utils import validate_node_data
+from ..utils._schema_utils import validate_schema_field as _validate_schema_field
 from ..utils._sync_runner import _use_sync_callable_context
 from ._errors import WorkflowConfigurationError
 from ._retry_config import RetryConfig
@@ -98,10 +99,15 @@ class BaseNode(BaseModel, abc.ABC):
   attempt had completed, at any depth below the node, instead of running
   them again.
 
-  On a ``Workflow``, a failure of any node inside it is a failure of the
-  workflow, so the whole sub-workflow is retried. Children that already
-  produced an output or a state change are replayed rather than run again;
-  a child that produced neither leaves nothing to replay and runs again.
+  On a ``Workflow``, static graph children that have no ``retry_config`` of
+  their own inherit this one. They take it when the workflow is built or
+  copied (``Workflow(...)``, ``node(workflow, retry_config=...)``); the field
+  is frozen on ``Workflow``, so assigning it to an existing workflow raises
+  ``pydantic.ValidationError``. A failed child is retried in place with its
+  own budget while its siblings keep running; once that budget is spent, the
+  workflow fails and is not retried on top. A failure of the workflow itself,
+  such as its ``timeout``, still retries the whole workflow; see the
+  RetryConfig guide for how that interacts with the children's budgets.
 
   On a parallel worker (``parallel_worker=True``), the policy applies to each
   item: a failed item is retried in place while the other items keep
@@ -139,13 +145,19 @@ class BaseNode(BaseModel, abc.ABC):
   """Schema to validate and coerce node output data.
 
   Validated with ``TypeAdapter``; a validated ``BaseModel`` is dumped to a
-  dict with ``None`` fields dropped. A raw ``dict`` JSON schema or a genai
-  ``Schema`` is accepted but never enforced.
+  dict, leaving out a ``None`` only where it is a model field's default (one
+  inside a dataclass or TypedDict value is still left out). A raw ``dict``
+  JSON schema or a genai ``Schema`` is accepted but never enforced.
 
   ``None`` means no output validation (the default). ``FunctionNode`` fills
   this in after construction from the wrapped function's return hint, so on
   that subclass ``None`` also means inference found nothing usable.
   """
+
+  # Keep direct binding; _has_inner_field_validator matches func by identity.
+  _validate_schema_fields = field_validator(
+      'input_schema', 'output_schema', mode='wrap'
+  )(classmethod(_validate_schema_field))
 
   state_schema: type[BaseModel] | None = None
   """Optional Pydantic model declaring the expected state keys and types.

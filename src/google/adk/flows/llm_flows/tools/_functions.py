@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import logging
 from typing import TYPE_CHECKING
+import warnings
 
 from google.adk.platform import uuid as platform_uuid
 from google.genai import types
@@ -66,9 +67,12 @@ def _new_client_function_call_id() -> str:
 def populate_client_function_call_id(model_response_event: Event) -> None:
   if not model_response_event.get_function_calls():
     return
+  # Calls sharing an id would share one tool node and one resumed answer.
+  seen_ids: set[str] = set()
   for function_call in model_response_event.get_function_calls():
-    if not function_call.id:
+    if not function_call.id or function_call.id in seen_ids:
       function_call.id = _new_client_function_call_id()
+    seen_ids.add(function_call.id)
 
 
 def remove_client_function_call_id(content: types.Content | None) -> None:
@@ -288,6 +292,13 @@ async def handle_function_calls_live(
     tools_dict: dict[str, BaseTool],
 ) -> Event | None:
   """Calls the functions and returns the function response event."""
+  warnings.warn(
+      'handle_function_calls_live is deprecated: run_live no longer uses it,'
+      ' there is no replacement outside run_live, and it will be removed in a'
+      ' future version.',
+      DeprecationWarning,
+      stacklevel=2,
+  )
   return await _handle_function_calls_live(
       invocation_context=invocation_context,
       function_call_event=function_call_event,
@@ -307,7 +318,7 @@ def find_event_by_function_call_id(
   return None
 
 
-def _collect_function_call_ids(events: list[Event]) -> set[str]:
+def collect_function_call_ids(events: list[Event]) -> set[str]:
   """Returns the ids of every function call recorded in ``events``."""
   call_ids: set[str] = set()
   for event in events:

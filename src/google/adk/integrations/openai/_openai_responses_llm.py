@@ -69,11 +69,15 @@ except ImportError as e:
   ) from e
 
 from . import _openai_common
+from ...features import FeatureName
+from ...features import is_feature_enabled
 from ...models.base_llm import BaseLlm
 from ...models.llm_request import LlmRequest
 from ...models.llm_response import LlmResponse
 from ...utils import streaming_utils
+from ...utils._schema_utils import append_response_schema_to_description
 from ...utils._schema_utils import enforce_strict_openai_schema
+from ...utils._schema_utils import fenced_tool_names
 from ...utils._schema_utils import lowercase_schema_types
 
 logger = logging.getLogger('google_adk.' + __name__)
@@ -608,6 +612,8 @@ def _content_to_response_input_items(
 
 def _function_declaration_to_response_tool(
     function_declaration: types.FunctionDeclaration,
+    *,
+    fenced: bool = False,
 ) -> FunctionToolParam:
   """Converts an ADK FunctionDeclaration to a Responses function tool."""
   if not function_declaration.name:
@@ -631,10 +637,18 @@ def _function_declaration_to_response_tool(
   if required and 'required' not in parameters:
     parameters['required'] = required
 
+  description = function_declaration.description or ''
+  if is_feature_enabled(FeatureName.TOOL_OUTPUT_SCHEMA_IN_DESCRIPTION):
+    description = append_response_schema_to_description(
+        description,
+        function_declaration,
+        max_length=_openai_common.MAX_TOOL_DESCRIPTION_LENGTH,
+        fenced=fenced,
+    )
   return FunctionToolParam(
       type='function',
       name=function_declaration.name,
-      description=function_declaration.description or '',
+      description=description,
       parameters=parameters,
       strict=False,
   )
@@ -1275,6 +1289,10 @@ class OpenAIResponsesLlm(BaseLlm):
     tier outside its range, or any tier for a model that takes no effort)
     raises ``ValueError`` while the request is assembled, before anything is
     sent to the backend.
+
+  ``GenerateContentConfig.stop_sequences`` is ignored with a logged warning:
+  the Responses API has no ``stop`` parameter. For an OpenAI-compatible backend
+  that accepts one, pass ``extra_request_args={'extra_body': {'stop': [...]}}``.
   """
 
   model: str = 'gpt-5'
@@ -1333,11 +1351,36 @@ class OpenAIResponsesLlm(BaseLlm):
     }
     instructions = _serialize_system_instruction(config.system_instruction)
     if instructions:
-      kwargs['instructions'] = instructions
+      extra_request_args = self.extra_request_args
+      if (
+          llm_request.previous_interaction_id
+          or extra_request_args.get('previous_response_id')
+          or extra_request_args.get('conversation')
+          or 'instructions' in extra_request_args
+          or 'input' in extra_request_args
+      ):
+        # Top-level instructions are not carried over by previous_response_id
+        # or a conversation, whereas input items are stored with the response:
+        # a developer message would pile up one copy per chained turn.
+        # extra_request_args 'instructions' / 'input' override the computed
+        # values below, as they always have.
+        kwargs['instructions'] = instructions
+      else:
+        # GPT-6.2+ bills top-level instructions as uncached input on every
+        # request; a leading developer message in input is cacheable. Do not
+        # move this back to kwargs['instructions'].
+        kwargs['input'].insert(
+            0,
+            EasyInputMessageParam(
+                type='message', role='developer', content=instructions
+            ),
+        )
     if llm_request.previous_interaction_id:
       kwargs['previous_response_id'] = llm_request.previous_interaction_id
 
-    self._apply_config(config, kwargs)
+    self._apply_config(
+        config, kwargs, fenced_names=fenced_tool_names(llm_request)
+    )
     # Reasoning models (o-series, gpt-5.x, gpt-6.x) reject a non-default
     # ``temperature`` / ``top_p`` on the Responses API too. Drop them for the
     # effective model rather than letting the backend 400.
@@ -1354,15 +1397,7 @@ class OpenAIResponsesLlm(BaseLlm):
     # the request (with a warning) when it would 400.
     _openai_common.strip_unsupported_sampling_params(kwargs, model)
     self._apply_model_options(kwargs)
-    # extra_request_args overrides computed top-level kwargs, but extra_body is
-    # merged so a user-supplied extra_body does not silently drop computed keys
-    # such as stop sequences.
-    extra_args = dict(self.extra_request_args)
-    extra_body: dict[str, Any] = {
-        **kwargs.get('extra_body', {}),
-        **extra_args.pop('extra_body', {}),
-    }
-    kwargs.update(extra_args)
+    kwargs.update(self.extra_request_args)
     # tool_choice is resolved here, after extra_request_args are merged, rather
     # than in _apply_config: tools may come from config.tools or from
     # extra_request_args, so resolving off the final kwargs['tools'] applies it
@@ -1373,8 +1408,6 @@ class OpenAIResponsesLlm(BaseLlm):
       tool_choice = _tool_choice(config)
       if tool_choice:
         kwargs['tool_choice'] = tool_choice
-    if extra_body:
-      kwargs['extra_body'] = extra_body
     return {key: value for key, value in kwargs.items() if value is not None}
 
   def _get_response_input(
@@ -1441,7 +1474,11 @@ class OpenAIResponsesLlm(BaseLlm):
     return items
 
   def _apply_config(
-      self, config: types.GenerateContentConfig, kwargs: dict[str, Any]
+      self,
+      config: types.GenerateContentConfig,
+      kwargs: dict[str, Any],
+      *,
+      fenced_names: frozenset[str] = frozenset(),
   ) -> None:
     if config.temperature is not None:
       kwargs['temperature'] = config.temperature
@@ -1450,10 +1487,15 @@ class OpenAIResponsesLlm(BaseLlm):
     if config.max_output_tokens is not None:
       kwargs['max_output_tokens'] = config.max_output_tokens
     if config.stop_sequences:
-      kwargs['extra_body'] = {
-          **kwargs.get('extra_body', {}),
-          'stop': config.stop_sequences,
-      }
+      # The Responses API has no stop parameter and 400s on an unknown one, so
+      # drop it rather than fail every request.
+      logger.warning(
+          'Ignoring stop_sequences=%r: the OpenAI Responses API does not'
+          ' support stop sequences. For a compatible backend that accepts'
+          ' `stop`, pass it via extra_request_args={"extra_body": {"stop":'
+          ' [...]}}.',
+          config.stop_sequences,
+      )
     text = _response_text_config(config)
     if text:
       kwargs['text'] = text
@@ -1482,7 +1524,10 @@ class OpenAIResponsesLlm(BaseLlm):
         continue
       for function_declaration in tool.function_declarations:
         tools.append(
-            _function_declaration_to_response_tool(function_declaration)
+            _function_declaration_to_response_tool(
+                function_declaration,
+                fenced=function_declaration.name in fenced_names,
+            )
         )
     if tools:
       kwargs['tools'] = tools

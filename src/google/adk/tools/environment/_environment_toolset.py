@@ -16,9 +16,10 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 import logging
 from typing import Any
-from typing import Optional
+from typing import cast
 from typing import TYPE_CHECKING
 
 from typing_extensions import override
@@ -30,6 +31,7 @@ from ._edit_file_tool import EditFileTool
 from ._execute_tool import ExecuteTool
 from ._read_file_tool import ReadFileTool
 from ._utils import close_if_initialized
+from ._utils import working_dir_or_none
 from ._write_file_tool import WriteFileTool
 
 if TYPE_CHECKING:
@@ -63,7 +65,7 @@ class EnvironmentToolset(BaseToolset):
       self,
       *,
       environment: BaseEnvironment,
-      max_output_chars: Optional[int] = None,
+      max_output_chars: int | None = None,
       **kwargs: Any,
   ):
     """Create an environment toolset.
@@ -80,7 +82,9 @@ class EnvironmentToolset(BaseToolset):
     self._max_output_chars = max_output_chars
 
   def __getstate__(self) -> dict[str, Any]:
-    state = dict(super().__getstate__())
+    # object.__getstate__() returns the instance __dict__; keep super() so a
+    # future BaseToolset.__getstate__ still runs.
+    state = dict(cast(Mapping[str, Any], super().__getstate__()))
     # Cached prefixed tools wrap local functions, which cannot be pickled.
     state['_cached_prefixed_tools'] = None
     state['_cached_invocation_id'] = None
@@ -105,7 +109,7 @@ class EnvironmentToolset(BaseToolset):
   @override
   async def get_tools(
       self,
-      readonly_context: Optional[ReadonlyContext] = None,
+      readonly_context: ReadonlyContext | None = None,
   ) -> list[BaseTool]:
     return [
         ExecuteTool(self._environment, max_output_chars=self._max_output_chars),
@@ -122,17 +126,16 @@ class EnvironmentToolset(BaseToolset):
   ) -> None:
     """Inject environment-level system instruction.
 
-    Does not initialize the environment. Until a tool call has, the
-    instruction leaves out the working directory, which may not exist yet.
+    Does not initialize the environment. While the environment has no
+    working directory, the instruction leaves it out.
     """
     instruction = ENVIRONMENT_INSTRUCTION
-    # TODO: Check initialization through a method that takes `ctx`, so a
-    # session-scoped environment can answer from `ctx.state`.
-    if self._environment.is_initialized:
+    # TODO: Read the working directory through a method that takes `ctx`, so
+    # a session-scoped environment can answer from `ctx.state`.
+    working_dir = working_dir_or_none(self._environment)
+    if working_dir is not None:
       instruction = (
-          ENVIRONMENT_WORKING_DIR_INSTRUCTION.format(
-              working_dir=self._environment.working_dir
-          )
+          ENVIRONMENT_WORKING_DIR_INSTRUCTION.format(working_dir=working_dir)
           + '\n'
           + instruction
       )

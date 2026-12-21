@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import AsyncGenerator
 from collections.abc import Mapping
 from contextlib import aclosing
@@ -24,16 +25,25 @@ from typing import cast
 from typing import TYPE_CHECKING
 
 from google.genai import types
+from pydantic import ValidationError
 
 from ..agents.context import Context
 from ..agents.llm.task._finish_task_tool import FINISH_TASK_TOOL_NAME as _FINISH_TASK_FC_NAME
 from ..agents.llm.task._finish_task_tool import is_finish_task_terminal_fr
+from ..events._internal_metadata import add_unstored_event
+from ..events._internal_metadata import remove_unstored_event
+from ..events._interrupts import extract_event_interrupt_ids
+from ..events._interrupts import index_open_interrupts
+from ..events._node_path_builder import join_node_path
+from ..events._node_path_builder import NodePathBuilder
+from ..events._rewind_events import get_active_events
 from ..events.event import Event
 from ..utils._agent_mode import AgentMode
 from ..utils._agent_mode import DELEGATED_TASK_MODES
 from ..utils._function_call_names import REQUEST_CONFIRMATION_FUNCTION_CALL_NAME
 from ..utils._schema_utils import validate_schema
 from ..utils.content_utils import to_user_content
+from ._errors import DynamicNodeFailError
 from ._errors import WorkflowConfigurationError
 from ._errors import WorkflowInvariantError
 
@@ -184,7 +194,6 @@ def _find_unresolved_task_delegations(
     pass it to keep one instance from adopting a sibling's unresolved FC.
     Only the FC side is scoped; a resolving FR counts wherever it lives.
   """
-  from ..events._rewind_events import _apply_rewinds
   from ..tools.agent_tool import _TaskAgentTool
 
   # Fast path: only calls to a _TaskAgentTool are collected below, so an agent
@@ -195,7 +204,7 @@ def _find_unresolved_task_delegations(
 
   fc_by_id: dict[str, types.FunctionCall] = {}
   fr_ids: set[str] = set()
-  for event in _apply_rewinds(session.events):
+  for event in get_active_events(session.events):
     if event.author != owner and event.author != 'user':
       continue
     if not event.content or not event.content.parts:
@@ -274,14 +283,65 @@ async def _dispatch_task_fc(
 
   wrapped_target = build_node(target_agent)
   cast(Any, wrapped_target).parent_agent = target_agent.parent_agent
-  return await ctx.run_node(
-      wrapped_target,
-      node_input=fc.args,
-      run_id=fc.id,
-      use_sub_branch=True,
-      override_isolation_scope=fc.id,
-      raise_on_wait=True,
-  )
+  try:
+    return await ctx.run_node(
+        wrapped_target,
+        node_input=fc.args,
+        run_id=fc.id,
+        use_sub_branch=True,
+        override_isolation_scope=fc.id,
+        raise_on_wait=True,
+    )
+  except (DynamicNodeFailError, ValidationError) as e:
+    # With replay enabled, input_schema validation runs in the scheduler before
+    # NodeRunner and raises ValidationError directly.
+    err: Exception = e.error if isinstance(e, DynamicNodeFailError) else e
+    # A miswired agent tree is not the task's answer; let it fail the run.
+    if isinstance(err, (WorkflowConfigurationError, WorkflowInvariantError)):
+      raise
+    # The client closed a live session, so no input will ever resume the
+    # parent's run_live; answering would leave it waiting forever.
+    live_queue = ctx.get_invocation_context().live_request_queue
+    if live_queue is not None and live_queue.closed:
+      raise
+    # The task left an interrupt open, which would pause the caller after the
+    # answer; let the failure end the run instead.
+    if await _has_open_task_interrupt(ctx, fc.id, target_agent.name):
+      raise
+  # Answer the call with the error, so the parent's model can react to it.
+  # Raising would leave the call unanswered in the session, and every later
+  # turn would dispatch it again before reaching the model.
+  return {'error': f'{type(err).__name__}: {err}', 'is_error': True}
+
+
+async def _has_open_task_interrupt(
+    ctx: Context, fc_id: str, target_name: str
+) -> bool:
+  """Returns whether the task run for ``fc_id`` left an interrupt open.
+
+  Reads the session rather than the failed context, which misses interrupts of
+  nested tasks, of sibling tool calls and of earlier retry attempts.
+  """
+  ic = ctx.get_invocation_context()
+  if ic._event_queue is not None:
+    # Wait until the task's queued events have been appended to the session.
+    processed = asyncio.Event()
+    await ic._event_queue.put((None, processed))
+    await processed.wait()
+  events = get_active_events(ctx.session.events)
+  open_ids = index_open_interrupts(events).keys()
+  task_path = join_node_path(ctx.node_path, target_name, fc_id)
+  for event in events:
+    if event.invocation_id != ctx.invocation_id:
+      continue
+    path = event.node_info.path or ''
+    if (
+        event.isolation_scope == fc_id
+        or path == task_path
+        or path.startswith(f'{task_path}/')
+    ) and extract_event_interrupt_ids(event) & open_ids:
+      return True
+  return False
 
 
 def _synthesize_task_fr_event(fc: types.FunctionCall, output: Any) -> Event:
@@ -337,6 +397,53 @@ def prepare_llm_agent_context(agent: LlmAgent, ctx: Context) -> Context:
   return agent_ctx
 
 
+def _find_resume_input_insert_index(
+    events: list[Event],
+    *,
+    node_path: str,
+    invocation_id: str,
+    isolation_scope: str | None,
+    branch: str | None,
+) -> int | None:
+  """Returns where to restore a resumed single-turn node's input, or None."""
+  self_path = NodePathBuilder.from_string(node_path)
+  expected_scope = isolation_scope or None
+  expected_branch = branch or None
+  first_event: Event | None = None
+  for event in get_active_events(events):
+    ev_path_str = event.node_info.path if event.node_info is not None else None
+    if not ev_path_str:
+      continue
+    ev_path = NodePathBuilder.from_string(ev_path_str)
+    if ev_path != self_path and not ev_path.is_descendant_of(self_path):
+      continue
+    if (
+        event.author == 'user'
+        and ev_path == self_path
+        and event.content is not None
+        and event.content.role == 'user'
+        and not event.get_function_responses()
+        and (event.isolation_scope or None) == expected_scope
+        and (event.branch or None) == expected_branch
+        and (
+            not invocation_id
+            or not event.invocation_id
+            or event.invocation_id == invocation_id
+        )
+    ):
+      return None
+    if invocation_id and event.invocation_id != invocation_id:
+      continue
+    if first_event is None:
+      first_event = event
+  if first_event is None:
+    return None
+  for idx, event in enumerate(events):
+    if event is first_event:
+      return idx
+  return None
+
+
 def prepare_llm_agent_input(
     agent: LlmAgent, ctx: Context, node_input: object
 ) -> Event | None:
@@ -344,8 +451,9 @@ def prepare_llm_agent_input(
 
   For ``single_turn`` mode, append a user-role event with the input
   directly to session.events (legacy behavior). When resuming with
-  ``resume_inputs``, skip appending to avoid injecting duplicate synthetic
-  user events that shadow user function responses.
+  ``resume_inputs``, insert it before this node run's first active event so it
+  does not shadow trailing user function responses, and skip insertion if no
+  prior node event exists or an input event for the node is already present.
 
   For ``task`` mode, the input is the parent's task-delegation FC
   args.  Those are NOT appended here — the content-builder
@@ -359,32 +467,44 @@ def prepare_llm_agent_input(
   For workflow nodes running in a sub-branch, stamp the input event with that
   branch. A private node input should not look like the shared root user turn.
   """
-  # Skip injection if:
-  # 1. No input was provided.
-  # 2. Agent is not single_turn (task mode handles its own leading turn).
-  # 3. Resuming from pause/interrupt (e.g. HITL confirmation): node is re-run
-  #    with resume_inputs; injecting synthetic user input would shadow the
-  #    user's FunctionResponse on the branch tail and cause infinite loops.
   if (
       node_input is None
       or _effective_llm_agent_mode(agent) != AgentMode.SINGLE_TURN
-      or bool(ctx.resume_inputs)
   ):
     return None
+  node_path = ctx.node_path or None
+  isolation_scope = ctx.isolation_scope or None
+  branch = ctx._invocation_context.branch
+  insert_index: int | None = None
+  if ctx.resume_inputs:
+    if node_path is None:
+      return None
+    insert_index = _find_resume_input_insert_index(
+        ctx.session.events,
+        node_path=node_path,
+        invocation_id=ctx.invocation_id,
+        isolation_scope=isolation_scope,
+        branch=branch,
+    )
+    if insert_index is None:
+      return None
   agent_input = to_user_content(node_input)
   user_event = Event(author='user', message=agent_input)
   if user_event.content is not None:
     user_event.content.role = 'user'
-  node_path = getattr(ctx, 'node_path', None)
-  if isinstance(node_path, str) and node_path:
+  if node_path is not None:
     user_event.node_info.path = node_path
-  iso = getattr(ctx, 'isolation_scope', None)
-  if iso:
-    user_event.isolation_scope = iso
-  branch = ctx._invocation_context.branch
+  if isolation_scope is not None:
+    user_event.isolation_scope = isolation_scope
   if branch:
     user_event.branch = branch
-  ctx.session.events.append(user_event)
+  if insert_index is not None:
+    # Align with the node's first event so compaction sorting preserves order.
+    user_event.timestamp = ctx.session.events[insert_index].timestamp
+  # The input is only for this node's LLM request. It is never appended
+  # through the session service, so it must not change the session's storage
+  # version either.
+  add_unstored_event(ctx.session, user_event, insert_index)
   return user_event
 
 
@@ -406,6 +526,17 @@ def process_llm_agent_output(
       if event.content.parts
       else ''
   )
+  if not agent.output_schema and not text:
+    # A model event with no non-thought text carries no final answer unless it
+    # delivers a media payload (inline_data / file_data). Skipping empty-parts,
+    # thought-only, and code-execution-only events avoids setting an empty
+    # output first and failing the real answer or polluting output_key.
+    if not any(
+        not part.thought
+        and (part.inline_data is not None or part.file_data is not None)
+        for part in event.content.parts or ()
+    ):
+      return
   if agent.output_schema:
     if text.strip():
       output = validate_schema(agent.output_schema, text)
@@ -419,24 +550,13 @@ def process_llm_agent_output(
 
   event.output = output
   if not agent.output_schema:
-    event.node_info.message_as_output = True
-
-
-def _remove_event(events: list[Event], event: Event) -> None:
-  """Removes the first entry equal to `event`, as `list.remove` would.
-
-  A drop-in for list.remove that compares ids before falling back to
-  pydantic's field-by-field ==, which is the expensive part; equal events
-  always share an id, so the result is identical.
-
-  Args:
-    events: The events to remove from.
-    event: The event to remove. Nothing is removed if no entry equals it.
-  """
-  for i, candidate in enumerate(events):
-    if candidate is event or (candidate.id == event.id and candidate == event):
-      del events[i]
-      return
+    # Copy node_info rather than mutating in place: base_llm_flow reuses a
+    # single model_response_event via shallow model_copy across streaming
+    # chunks, so in-place mutation poisons later partial chunks with
+    # message_as_output=True and event.output=None.
+    event.node_info = event.node_info.model_copy(
+        update={'message_as_output': True}
+    )
 
 
 async def run_llm_agent_as_node(
@@ -500,7 +620,7 @@ async def run_llm_agent_as_node(
       ctx.actions.transfer_to_agent = None
     finally:
       if injected_input_event is not None:
-        _remove_event(agent_ctx.session.events, injected_input_event)
+        remove_unstored_event(agent_ctx.session, injected_input_event)
     return
 
   # Chat and Task modes share the outer task-delegation dispatch loop.

@@ -16,6 +16,8 @@ from unittest.mock import MagicMock
 
 from google.adk.events.event_actions import EventActions
 from google.adk.integrations.langchain import LangchainTool
+from google.adk.tools.tool_configs import ToolArgsConfig
+from langchain_core.tools import Tool
 from langchain_core.tools import tool
 from langchain_core.tools.structured import StructuredTool
 from pydantic import BaseModel
@@ -52,6 +54,24 @@ async def async_add(x, y) -> int:
 
 def sync_add(x, y) -> int:
   return x + y
+
+
+def shout(text: str) -> str:
+  return text.upper()
+
+
+async def ashout(text: str) -> str:
+  return text.upper()
+
+
+def _declared_params(langchain_tool):
+  """Returns the (names, required) parameters the model is shown."""
+  declaration = langchain_tool._get_declaration()
+  if declaration.parameters_json_schema is not None:
+    schema = declaration.parameters_json_schema
+    return list(schema.get("properties", {})), schema.get("required", [])
+  schema = declaration.parameters
+  return list(schema.properties or {}), schema.required or []
 
 
 class AddSchema(BaseModel):
@@ -140,6 +160,123 @@ def test_plain_structured_tool_without_func_raises():
     LangchainTool(tool=tool)
 
 
+def test_plain_tool_declares_func_params_not_config():
+  """A plain Tool declares its func's parameters, not Tool._run's config."""
+  langchain_tool = LangchainTool(
+      tool=Tool(name="shout", func=shout, description="Shouts")
+  )
+  names, required = _declared_params(langchain_tool)
+  assert names == ["text"]
+  assert required == ["text"]
+  assert "config" not in names
+
+
+@pytest.mark.asyncio
+async def test_plain_tool_run_async_calls_func():
+  """A plain Tool runs its func with the model's arguments."""
+  langchain_tool = LangchainTool(
+      tool=Tool(name="shout", func=shout, description="Shouts")
+  )
+  result = await langchain_tool.run_async(
+      args={"text": "hi"}, tool_context=MagicMock()
+  )
+  assert result == "HI"
+
+
+@pytest.mark.asyncio
+async def test_plain_tool_with_only_coroutine_works():
+  """A plain Tool with only a coroutine declares and runs the coroutine."""
+  langchain_tool = LangchainTool(
+      tool=Tool(name="shout", func=None, coroutine=ashout, description="Shouts")
+  )
+  names, required = _declared_params(langchain_tool)
+  assert names == ["text"]
+  assert required == ["text"]
+  result = await langchain_tool.run_async(
+      args={"text": "hi"}, tool_context=MagicMock()
+  )
+  assert result == "HI"
+
+
+@pytest.mark.asyncio
+async def test_tool_subclass_overriding_run_uses_run():
+  """A Tool subclass that overrides _run runs through _run."""
+
+  class ShoutTool(Tool):
+
+    def _run(self, text: str) -> str:
+      return text.upper()
+
+  langchain_tool = LangchainTool(
+      tool=ShoutTool(name="shout", func=None, description="Shouts")
+  )
+  result = await langchain_tool.run_async(
+      args={"text": "hi"}, tool_context=MagicMock()
+  )
+  assert result == "HI"
+
+
+@pytest.mark.asyncio
+async def test_tool_subclass_overriding_run_with_func_uses_run():
+  """A Tool subclass that overrides _run keeps it even when built with func.
+
+  Matches LangChain's own Tool.run(), which calls the override.
+  """
+
+  class OverridingShoutTool(Tool):
+
+    def _run(self, text: str) -> str:
+      return f"override:{text}"
+
+  langchain_tool = LangchainTool(
+      tool=OverridingShoutTool(name="shout", func=shout, description="Shouts")
+  )
+
+  assert (
+      getattr(langchain_tool.func, "__func__", None) is OverridingShoutTool._run
+  )
+  names, required = _declared_params(langchain_tool)
+  assert names == ["text"]
+  assert required == ["text"]
+  result = await langchain_tool.run_async(
+      args={"text": "hi"}, tool_context=MagicMock()
+  )
+  assert result == "override:hi"
+
+
+@pytest.mark.asyncio
+async def test_structured_tool_subclass_with_func_stays_func_first():
+  """A StructuredTool subclass built with func runs func."""
+
+  class AddTool(StructuredTool):
+
+    def _run(self, x: int, y: int) -> int:
+      return -1
+
+  langchain_tool = LangchainTool(
+      tool=AddTool(
+          name="add",
+          func=sync_add,
+          description="Adds",
+          args_schema=AddSchema,
+      )
+  )
+
+  assert langchain_tool.func is sync_add
+  result = await langchain_tool.run_async(
+      args={"x": 1, "y": 3}, tool_context=MagicMock()
+  )
+  assert result == 4
+
+
+def test_plain_tool_without_func_or_coroutine_raises():
+  """A plain Tool has no runnable function, so it is rejected."""
+  tool = Tool(name="shout", func=None, description="Shouts")
+
+  with pytest.raises(ValueError, match="must have a func"):
+    LangchainTool(tool=tool)
+
+
 @pytest.mark.asyncio
 async def test_return_direct_sets_skip_summarization():
   """A tool with return_direct=True skips summarization on run."""
@@ -200,3 +337,37 @@ async def test_return_direct_default_false_leaves_skip_summarization():
 
   assert result == 4
   assert tool_context.actions.skip_summarization is None
+
+
+def test_from_config_keeps_the_tool_name_and_description():
+  """Options a config leaves out keep the wrapped tool's own metadata."""
+  config = ToolArgsConfig(tool=f"{__name__}.sync_add_with_annotation")
+
+  langchain_tool = LangchainTool.from_config(config, "")
+
+  assert langchain_tool.name == "sync_add_with_annotation"
+  assert langchain_tool.description == "Adds two numbers"
+
+
+def test_from_config_overrides_only_the_name_it_sets():
+  """A config that sets only a name keeps the tool's description."""
+  config = ToolArgsConfig(
+      tool=f"{__name__}.sync_add_with_annotation", name="adder"
+  )
+
+  langchain_tool = LangchainTool.from_config(config, "")
+
+  assert langchain_tool.name == "adder"
+  assert langchain_tool.description == "Adds two numbers"
+
+
+def test_from_config_overrides_only_the_description_it_sets():
+  """A config that sets only a description keeps the tool's name."""
+  config = ToolArgsConfig(
+      tool=f"{__name__}.sync_add_with_annotation", description="Adds"
+  )
+
+  langchain_tool = LangchainTool.from_config(config, "")
+
+  assert langchain_tool.name == "sync_add_with_annotation"
+  assert langchain_tool.description == "Adds"
