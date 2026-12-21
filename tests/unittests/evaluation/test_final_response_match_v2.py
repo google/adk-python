@@ -28,6 +28,7 @@ from google.adk.evaluation.final_response_match_v2 import _parse_reasoning
 from google.adk.evaluation.final_response_match_v2 import FinalResponseMatchV2Evaluator
 from google.adk.evaluation.llm_as_judge import AutoRaterScore
 from google.adk.evaluation.llm_as_judge_utils import Label
+from google.adk.models.base_llm import BaseLlm
 from google.adk.models.llm_response import LlmResponse
 from google.genai import types as genai_types
 import pytest
@@ -871,9 +872,11 @@ def test_aggregate_invocation_results():
       per_invocation_results
   )
 
-  # Only 4 / 8 invocations are evaluated, and 2 / 4 are valid.
-  assert aggregated_result.overall_score == 0.5
-  assert aggregated_result.overall_eval_status == EvalStatus.PASSED
+  # 4 / 7 invocations are evaluated (2 valid). With the 3 unscored ones counted
+  # as valid the case would score 5 / 7, above the 0.5 threshold, so the
+  # outcome is unknown rather than a PASS on the scored 4.
+  assert aggregated_result.overall_score is None
+  assert aggregated_result.overall_eval_status == EvalStatus.NOT_EVALUATED
 
 
 def test_aggregate_invocation_results_none_evaluated():
@@ -905,6 +908,105 @@ def test_aggregate_invocation_results_none_evaluated():
   assert aggregated_result.overall_score is None
   assert aggregated_result.overall_eval_status == EvalStatus.NOT_EVALUATED
   assert aggregated_result.per_invocation_results == per_invocation_results
+
+
+def _unscored_and_scored_results(scores: list[float | None]):
+  actual_invocation, expected_invocation = _create_test_invocations(
+      "candidate text", "reference text"
+  )
+  return [
+      PerInvocationResult(
+          actual_invocation=actual_invocation,
+          expected_invocation=expected_invocation,
+          score=score,
+          eval_status=EvalStatus.NOT_EVALUATED
+          if score is None
+          else EvalStatus.PASSED
+          if score == 1.0
+          else EvalStatus.FAILED,
+      )
+      for score in scores
+  ]
+
+
+def test_aggregate_invocation_results_unscored_invocation_does_not_pass():
+  """A judge failure on one invocation must not turn the case into a PASS."""
+  evaluator = _create_test_evaluator_gemini(threshold=0.8)
+
+  aggregated_result = evaluator.aggregate_invocation_results(
+      _unscored_and_scored_results([1.0, None])
+  )
+
+  # Before: the unscored invocation dropped out and the case passed at 1.0.
+  assert aggregated_result.overall_score is None
+  assert aggregated_result.overall_eval_status == EvalStatus.NOT_EVALUATED
+
+
+class _JudgeFailingOnOneInvocation(BaseLlm):
+  """Judge that rates every response valid but errors on one invocation."""
+
+  model: str = "fake-judge"
+
+  async def generate_content_async(self, llm_request, stream=False):
+    if "unreachable answer" in llm_request.contents[0].parts[0].text:
+      raise RuntimeError("judge backend error")
+    yield LlmResponse(
+        content=genai_types.Content(
+            parts=[
+                genai_types.Part(
+                    text='{"is_the_agent_response_valid": "valid"}'
+                )
+            ]
+        )
+    )
+
+
+async def test_evaluate_invocations_judge_error_does_not_pass_case():
+  """Setup: two invocations; the judge rates one valid and errors on the other.
+
+  Act: evaluate both at threshold 0.8.
+  Assert: the case is NOT_EVALUATED, not PASSED at 1.0 on the scored one.
+  """
+  evaluator = _create_test_evaluator_gemini(threshold=0.8)
+  evaluator._judge_model = _JudgeFailingOnOneInvocation()
+  actual_a, expected_a = _create_test_invocations("Paris.", "Paris.")
+  actual_b, expected_b = _create_test_invocations(
+      "Lyon, the unreachable answer.", "Paris."
+  )
+
+  result = await evaluator.evaluate_invocations(
+      [actual_a, actual_b], [expected_a, expected_b]
+  )
+
+  assert [r.eval_status for r in result.per_invocation_results] == [
+      EvalStatus.PASSED,
+      EvalStatus.NOT_EVALUATED,
+  ]
+  assert result.overall_score is None
+  assert result.overall_eval_status == EvalStatus.NOT_EVALUATED
+
+
+def test_aggregate_invocation_results_fails_even_at_best_case():
+  """The case still fails when it would fail with every unscored one valid."""
+  evaluator = _create_test_evaluator_gemini(threshold=0.8)
+
+  aggregated_result = evaluator.aggregate_invocation_results(
+      _unscored_and_scored_results([0.0, 0.0, None])
+  )
+
+  assert aggregated_result.overall_score == pytest.approx(1 / 3)
+  assert aggregated_result.overall_eval_status == EvalStatus.FAILED
+
+
+def test_aggregate_invocation_results_all_scored_is_unchanged():
+  evaluator = _create_test_evaluator_gemini(threshold=0.5)
+
+  aggregated_result = evaluator.aggregate_invocation_results(
+      _unscored_and_scored_results([1.0, 0.0, 1.0, 0.0])
+  )
+
+  assert aggregated_result.overall_score == 0.5
+  assert aggregated_result.overall_eval_status == EvalStatus.PASSED
 
 
 async def test_evaluate_invocations_returns_reasoning_of_majority_verdict():
