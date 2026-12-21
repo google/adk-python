@@ -75,6 +75,9 @@ _UNSNAPSHOTTED_PRIVATE: tuple[str, ...] = (
     '_fenced_tool_names',
     # Immutable str | None set by the flow before the call; models only read it.
     '_session_id',
+    # Per-step cache of resolved BaseLlm instances; models never edit it, and a
+    # BaseLlm holds transport clients that cannot be deep-copied.
+    '_resolved_models',
 )
 """The private attributes of ``LlmRequest`` a rollback deliberately leaves.
 

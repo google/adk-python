@@ -37,6 +37,8 @@ from ....utils._function_call_names import REQUEST_CONFIRMATION_FUNCTION_CALL_NA
 from ....utils._function_call_names import REQUEST_EUC_FUNCTION_CALL_NAME
 from .._base_llm_processor import BaseLlmRequestProcessor
 from ..core._utils import as_llm_agent
+from ..core._utils import resolve_model_async
+from ..core._utils import supplies_model
 from ..tools._functions import collect_function_call_ids
 from ..tools._rearranger import drop_orphaned_function_calls
 from ..tools._rearranger import drop_orphaned_function_responses
@@ -127,8 +129,10 @@ class _ContentLlmRequestProcessor(BaseLlmRequestProcessor):
 
     agent = as_llm_agent(invocation_context)
     preserve_function_call_ids = False
-    if hasattr(agent, 'canonical_model'):
-      canonical_model = agent.canonical_model
+    if supplies_model(agent):
+      canonical_model = await resolve_model_async(
+          agent, invocation_context, llm_request=llm_request
+      )
       if (
           isinstance(canonical_model, Gemini)
           and canonical_model.use_interactions_api

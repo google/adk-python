@@ -79,25 +79,54 @@ def _merge_events(
     stored_events: list[Event],
     events: Sequence[Event],
     deleted_ids: set[str],
+    rewound_ids: set[str],
+    rewound_invocation_ids: set[str],
 ) -> list[Event]:
   """Appends events to stored_events and returns the ones rewinds left live.
 
   Payloads are deduplicated by id. An event without parts or a deleted payload
   is kept as an anchor only when it starts its invocation, so a later rewind
   can still find where that invocation began.
+
+  The ids of the events a rewind takes back are added to rewound_ids, and the
+  invocation ids of those events and of a rewind's target, when none of that
+  invocation's events are live, to rewound_invocation_ids. A snapshot taken
+  before the rewind then cannot bring back any event of a rewound invocation,
+  including one this service never saw, not even as an anchor that a replayed
+  rewind would cut from.
   """
   # Stored events are already copies or anchors, so they are kept as they are.
   stored_ids = {id(event) for event in stored_events}
+  all_events = [*stored_events, *events]
+  active_events = get_active_events(all_events)
+  active_ids = {event.id for event in active_events}
+  active_invocation_ids = {event.invocation_id for event in active_events}
+  for event in all_events:
+    target = event.actions.rewind_before_invocation_id
+    if target:
+      if target not in active_invocation_ids:
+        rewound_invocation_ids.add(target)
+    elif event.id not in active_ids:
+      rewound_ids.add(event.id)
+      if (
+          event.invocation_id
+          and event.invocation_id not in active_invocation_ids
+      ):
+        rewound_invocation_ids.add(event.invocation_id)
   merged: list[Event] = []
   payload_ids: set[str] = set()
   invocation_ids: set[str] = set()
-  for event in get_active_events([*stored_events, *events]):
+  for event in active_events:
     if id(event) in stored_ids:
       merged.append(event)
       if event.content:
         payload_ids.add(event.id)
       invocation_ids.add(event.invocation_id)
-    elif event.id in payload_ids:
+    elif (
+        event.id in payload_ids
+        or event.id in rewound_ids
+        or event.invocation_id in rewound_invocation_ids
+    ):
       continue
     elif event.content and event.content.parts and event.id not in deleted_ids:
       merged.append(event.model_copy(deep=True))
@@ -133,6 +162,13 @@ class InMemoryMemoryService(BaseMemoryService):
     """Keys are (app_name, user_id). Values are sets of deleted memory_ids
     (event IDs) to prevent re-ingestion from subsequent session additions.
     """
+    self._rewound_ids: dict[
+        tuple[str, str, str | None], tuple[set[str], set[str]]
+    ] = {}
+    """Keys are (app_name, user_id, session_id). Values are the event ids and
+    the invocation ids a rewind took back, so that a session snapshot taken
+    before the rewind does not restore them when it is added afterwards.
+    """
 
   @override
   async def add_session_to_memory(self, session: Session) -> None:
@@ -153,6 +189,9 @@ class InMemoryMemoryService(BaseMemoryService):
           ],
           session.events,
           deleted_ids,
+          *self._rewound_ids.setdefault(
+              (session.app_name, session.user_id, session.id), (set(), set())
+          ),
       )
 
   @override
@@ -176,6 +215,9 @@ class InMemoryMemoryService(BaseMemoryService):
           self._session_events[user_key].get(scoped_session_id, []),
           events,
           deleted_ids,
+          *self._rewound_ids.setdefault(
+              (app_name, user_id, scoped_session_id), (set(), set())
+          ),
       )
 
   @override
