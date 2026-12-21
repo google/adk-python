@@ -79,7 +79,9 @@ async def process_agent_tools(
   from ..extensions._agent_transfer import get_transfer_targets
 
   multiple_tools = len(agent.tools) > 1 or bool(get_transfer_targets(agent))
-  model = await resolve_model_async(agent, invocation_context)
+  model = await resolve_model_async(
+      agent, invocation_context, llm_request=llm_request
+  )
 
   from ....agents.llm_agent import _convert_tool_union_to_tools
 

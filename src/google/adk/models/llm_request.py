@@ -35,6 +35,42 @@ if TYPE_CHECKING:
   from google.genai import Client
   from google.genai._api_client import BaseApiClient
 
+  from .base_llm import BaseLlm
+
+
+class _StepModelCache:
+  """Models resolved for one ``LlmRequest``, separated by ``live`` mode.
+
+  Each entry records the agent identity it was resolved for, so reusing a
+  request object with another agent misses instead of returning the wrong
+  model. ``live=False`` and ``live=True`` hold distinct slots because request
+  assembly queries both on the same request.
+  """
+
+  def __init__(self) -> None:
+    self._entries: dict[bool, tuple[object, BaseLlm]] = {}
+
+  def get(self, agent: object, *, live: bool) -> BaseLlm | None:
+    entry = self._entries.get(live)
+    if entry is not None and entry[0] is agent:
+      return entry[1]
+    return None
+
+  def put(self, agent: object, *, live: bool, model: BaseLlm) -> None:
+    self._entries[live] = (agent, model)
+
+  def __eq__(self, other: object) -> bool:
+    # Pydantic compares private attrs; cached models must not affect equality.
+    return True if isinstance(other, _StepModelCache) else NotImplemented
+
+  def __deepcopy__(self, memo: dict[int, Any]) -> _StepModelCache:
+    del memo
+    # A BaseLlm holds transport clients that cannot be deep-copied.
+    return _StepModelCache()
+
+  def __reduce__(self) -> tuple[type[_StepModelCache], tuple[()]]:
+    return (_StepModelCache, ())
+
 
 def _is_transient_user_content(
     llm_request: LlmRequest, content: types.Content
@@ -190,9 +226,23 @@ class LlmRequest(BaseModel):
   description is empty.
   """
 
+  _resolved_models: _StepModelCache = PrivateAttr(
+      default_factory=_StepModelCache
+  )
+  """Per-step cache of models resolved while assembling and sending this request."""
+
   def __deepcopy__(self, memo: dict[int, Any] | None = None) -> Self:
     # Share one memo dict so model_copy(deep=True) keeps transient identities.
     return super().__deepcopy__({} if memo is None else memo)
+
+  @staticmethod
+  def _get_model_cache(
+      llm_request: LlmRequest | None,
+  ) -> _StepModelCache | None:
+    if llm_request is None:
+      return None
+    cache = getattr(llm_request, "_resolved_models", None)
+    return cache if isinstance(cache, _StepModelCache) else None
 
   def _append_dynamic_instructions(self, instructions: list[str]) -> None:
     """Appends dynamic instructions to the request."""

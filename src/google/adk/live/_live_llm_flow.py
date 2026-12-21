@@ -30,6 +30,7 @@ from ..agents.invocation_context import InvocationContext
 from ..events.event import Event
 from ..events.event_actions import EventActions
 from ..flows.llm_flows.core._model_call import conformance_replay_config
+from ..flows.llm_flows.core._model_call import get_flow_llm as _get_flow_llm
 from ..flows.llm_flows.core._utils import as_llm_agent as _as_llm_agent
 from ..flows.llm_flows.core._utils import copy_request_scoped_fields
 from ..flows.llm_flows.core._utils import require_run_config as _require_run_config
@@ -640,9 +641,13 @@ async def run_live_flow(
     # of model resolution applies here too. The request names that same model,
     # except under a conformance replay: `_get_llm` then substitutes the
     # recorded model, and the request keeps naming the agent's own.
-    llm = await flow._get_llm(invocation_context)
+    llm = await _get_flow_llm(flow, invocation_context, llm_request)
     llm_request.model = (
-        (await _resolve_model_async(agent, invocation_context, live=True)).model
+        (
+            await _resolve_model_async(
+                agent, invocation_context, live=True, llm_request=llm_request
+            )
+        ).model
         if conformance_replay_config(invocation_context)
         else llm.model
     )

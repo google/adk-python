@@ -27,6 +27,7 @@ from ....agents.base_agent import BaseAgent
 from ....agents.invocation_context import InvocationContext
 from ....agents.readonly_context import ReadonlyContext
 from ....agents.run_config import RunConfig
+from ....models.llm_request import LlmRequest
 
 if TYPE_CHECKING:
   from ....agents.llm_agent import LlmAgent
@@ -145,6 +146,7 @@ async def resolve_model_async(
     invocation_context: InvocationContext,
     *,
     live: bool = False,
+    llm_request: LlmRequest | None = None,
 ) -> BaseLlm:
   """Returns the model an agent calls for this invocation.
 
@@ -153,22 +155,37 @@ async def resolve_model_async(
   property, a shape :func:`as_llm_agent` documents, is read through that
   instead.
 
+  When ``llm_request`` is passed, the resolved model is cached on it for the
+  same ``agent`` object and ``live`` flag, keeping every read within one step
+  consistent and avoiding repeated async lookups.
+
   Args:
     agent: The agent whose model to resolve.
     invocation_context: The invocation being served.
     live: Whether to resolve the live-mode model.
+    llm_request: Optional request carrying the per-step cache.
 
   Returns:
     The model to call.
   """
+  cache = LlmRequest._get_model_cache(llm_request)  # pylint: disable=protected-access
+  if cache is not None:
+    cached = cache.get(agent, live=live)
+    if cached is not None:
+      return cached
   ctx = ReadonlyContext(invocation_context)
   if live:
     if hasattr(agent, 'canonical_live_model_async'):
-      return await agent.canonical_live_model_async(ctx)
-    return agent.canonical_live_model
-  if hasattr(agent, 'canonical_model_async'):
-    return await agent.canonical_model_async(ctx)
-  return agent.canonical_model
+      model = await agent.canonical_live_model_async(ctx)
+    else:
+      model = agent.canonical_live_model
+  elif hasattr(agent, 'canonical_model_async'):
+    model = await agent.canonical_model_async(ctx)
+  else:
+    model = agent.canonical_model
+  if cache is not None:
+    cache.put(agent, live=live, model=model)
+  return model
 
 
 def require_agent_name(invocation_context: InvocationContext) -> str:

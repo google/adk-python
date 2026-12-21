@@ -79,7 +79,9 @@ async def _build_basic_request(
   """
   agent = as_llm_agent(invocation_context)
   run_config = require_run_config(invocation_context)
-  model = await resolve_model_async(agent, invocation_context)
+  model = await resolve_model_async(
+      agent, invocation_context, llm_request=llm_request
+  )
   llm_request.model = model.model
 
   # Preserved across the agent-config overwrite below, then merged back.
@@ -156,7 +158,9 @@ async def _build_basic_request(
   )
   active_model_name = llm_request.model
   if supplies_model(agent, live=True):
-    live_model = await resolve_model_async(agent, invocation_context, live=True)
+    live_model = await resolve_model_async(
+        agent, invocation_context, live=True, llm_request=llm_request
+    )
     active_model_name = live_model.model or active_model_name
   is_gemini_3_or_newer_live = model_name_utils._is_gemini_3_or_newer_live(
       active_model_name

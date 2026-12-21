@@ -123,7 +123,9 @@ class InteractionsRequestProcessor(BaseLlmRequestProcessor):
 
     agent = as_llm_agent(invocation_context)
     model = (
-        await resolve_model_async(agent, invocation_context)
+        await resolve_model_async(
+            agent, invocation_context, llm_request=llm_request
+        )
         if supplies_model(agent)
         else None
     )

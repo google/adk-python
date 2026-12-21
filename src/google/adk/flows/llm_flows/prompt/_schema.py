@@ -72,7 +72,9 @@ class _OutputSchemaRequestProcessor(BaseLlmRequestProcessor):
         not agent.output_schema
         or not _has_function_tools(agent)
         or (
-            await resolve_model_async(agent, invocation_context)
+            await resolve_model_async(
+                agent, invocation_context, llm_request=llm_request
+            )
         ).capabilities.output_schema_and_tools
         or getattr(agent, 'mode', None) == AgentMode.TASK
     ):

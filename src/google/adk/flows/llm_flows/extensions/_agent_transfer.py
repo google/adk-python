@@ -62,7 +62,7 @@ class _AgentTransferLlmRequestProcessor(BaseLlmRequestProcessor):
         agent, live=True
     ):
       live_model = await resolve_model_async(
-          agent, invocation_context, live=True
+          agent, invocation_context, live=True, llm_request=llm_request
       )
       model = live_model.model or model
     if err_msg := _get_incompatible_builtin_tool_error(agent, model):

@@ -130,7 +130,9 @@ class _ContentLlmRequestProcessor(BaseLlmRequestProcessor):
     agent = as_llm_agent(invocation_context)
     preserve_function_call_ids = False
     if supplies_model(agent):
-      canonical_model = await resolve_model_async(agent, invocation_context)
+      canonical_model = await resolve_model_async(
+          agent, invocation_context, llm_request=llm_request
+      )
       if (
           isinstance(canonical_model, Gemini)
           and canonical_model.use_interactions_api
