@@ -264,7 +264,7 @@ async def test_resolve_llm_rejects_an_agent_with_no_model_at_all():
       agent=agent
   )
 
-  with pytest.raises(TypeError, match='canonical_model'):
+  with pytest.raises(TypeError, match='Expected agent to have a model'):
     await _model_call.resolve_llm(invocation_context)
 
 

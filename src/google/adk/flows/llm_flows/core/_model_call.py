@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+from typing import Any
 from typing import AsyncGenerator
 from typing import TYPE_CHECKING
 
@@ -26,7 +27,6 @@ from opentelemetry.semconv.attributes.error_attributes import ERROR_TYPE
 
 from ....agents._streaming_mode import StreamingMode
 from ....agents.invocation_context import InvocationContext
-from ....agents.readonly_context import ReadonlyContext
 from ....events.event import Event
 from ....features import FeatureName
 from ....features import is_feature_enabled
@@ -41,6 +41,8 @@ from ....utils.context_utils import Aclosing
 from ._finalizer import has_meaningful_content
 from ._utils import as_llm_agent as _as_llm_agent
 from ._utils import require_run_config as _require_run_config
+from ._utils import resolve_model_async
+from ._utils import supplies_model
 
 if TYPE_CHECKING:
   from ....models.base_llm import BaseLlm
@@ -104,6 +106,13 @@ def apply_empty_response_policy(
     llm_response.error_message = llm_response.error_message or default_message
 
 
+def conformance_replay_config(
+    invocation_context: InvocationContext,
+) -> dict[str, Any] | None:
+  """The conformance replay config for this invocation, if it is replaying."""
+  return invocation_context.session.state.get('_adk_replay_config')
+
+
 async def resolve_llm(invocation_context: InvocationContext) -> BaseLlm:
   """Resolves the model this invocation should call.
 
@@ -126,7 +135,7 @@ async def resolve_llm(invocation_context: InvocationContext) -> BaseLlm:
   agent = _as_llm_agent(invocation_context)
 
   # Check for conformance test replay mode
-  if config := invocation_context.session.state.get('_adk_replay_config'):
+  if config := conformance_replay_config(invocation_context):
     from ....cli.conformance._conformance_test_google_llm import _ConformanceTestGemini
 
     # Models are stateless, so the current replay state is cached in the
@@ -149,24 +158,15 @@ async def resolve_llm(invocation_context: InvocationContext) -> BaseLlm:
     config['_adk_replay_indexes'] = replay_indexes
     return model
 
-  ctx = ReadonlyContext(invocation_context)
-
-  # An agent from outside this package may supply the LlmAgent surface
-  # without subclassing it, and predates the async accessors, so fall back
-  # to the property it does have. See `as_llm_agent`.
   if invocation_context.live_request_queue is not None:
-    if hasattr(agent, 'canonical_live_model_async'):
-      return await agent.canonical_live_model_async(ctx)
-    return agent.canonical_live_model
+    return await resolve_model_async(agent, invocation_context, live=True)
 
-  if not hasattr(agent, 'canonical_model'):
+  if not supplies_model(agent):
     raise TypeError(
-        'Expected agent to have canonical_model attribute,'
-        f' but got {type(agent)}'
+        'Expected agent to have a model, by either the sync or the async'
+        f' accessor, but got {type(agent)}'
     )
-  if hasattr(agent, 'canonical_model_async'):
-    return await agent.canonical_model_async(ctx)
-  return agent.canonical_model
+  return await resolve_model_async(agent, invocation_context)
 
 
 async def call_llm_async(
