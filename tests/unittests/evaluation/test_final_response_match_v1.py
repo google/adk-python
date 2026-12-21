@@ -131,6 +131,16 @@ def test_calculate_rouge_1_scores_cjk_partial_overlap_and_inversion():
   assert rouge_1_score.fmeasure == pytest.approx(1.0)
 
 
+def test_response_match_score_splits_extension_b_ideographs_from_digits():
+  """An Extension B character and a number match with or without a space."""
+  actual, expected = _create_test_invocations("𠮷2026", "𠮷 2026")
+  evaluator = _create_test_rouge_evaluator(threshold=1.0)
+
+  result = evaluator.evaluate_invocations([actual], [expected])
+
+  assert result.overall_score == pytest.approx(1.0)
+
+
 def test_calculate_rouge_1_scores_mixed_language_text():
   candidate = "hello สวัสดี"
   reference = "hello world"
