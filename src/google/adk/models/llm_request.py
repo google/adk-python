@@ -25,6 +25,7 @@ from pydantic import Field
 from pydantic import PrivateAttr
 from typing_extensions import Self
 
+from . import _transient_user_content
 from ..agents.context_cache_config import ContextCacheConfig
 from ..tools.base_tool import BaseTool
 from ..utils._schema_utils import SchemaType
@@ -72,24 +73,8 @@ class _StepModelCache:
     return (_StepModelCache, ())
 
 
-def _is_transient_user_content(
-    llm_request: LlmRequest, content: types.Content
-) -> bool:
-  """Returns whether ADK inserted ``content`` rather than the user."""
-  transient = getattr(llm_request, "_transient_user_contents", None)
-  return type(transient) is list and any(
-      content is added for added in transient
-  )
-
-
-def _last_non_transient_content(
-    llm_request: LlmRequest,
-) -> types.Content | None:
-  """Returns the last content not inserted as transient ADK context."""
-  for content in reversed(llm_request.contents or ()):
-    if not _is_transient_user_content(llm_request, content):
-      return content
-  return None
+_is_transient_user_content = _transient_user_content.is_transient_user_content
+_last_non_transient_content = _transient_user_content.last_non_transient_content
 
 
 def _find_tool_with_function_declarations(
@@ -231,8 +216,13 @@ class LlmRequest(BaseModel):
   )
   """Per-step cache of models resolved while assembling and sending this request."""
 
+  _tool_appended_contents: list[types.Content] = PrivateAttr(
+      default_factory=list
+  )
+  """Request-scoped user contents appended by tools during request assembly."""
+
   def __deepcopy__(self, memo: dict[int, Any] | None = None) -> Self:
-    # Share one memo dict so model_copy(deep=True) keeps transient identities.
+    # Share one memo dict so model_copy(deep=True) keeps content identities.
     return super().__deepcopy__({} if memo is None else memo)
 
   @staticmethod

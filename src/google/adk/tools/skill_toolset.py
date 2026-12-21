@@ -47,6 +47,7 @@ from ..code_executors.base_code_executor import BaseCodeExecutor
 from ..code_executors.code_execution_utils import CodeExecutionInput
 from ..features import FeatureName
 from ..features import is_feature_enabled
+from ..models._transient_user_content import append_tool_content as _append_tool_content
 from ..skills import models
 from ..skills import prompt
 from ..skills import SkillRegistry
@@ -54,6 +55,7 @@ from ..skills._utils import _validate_relative_resource_path
 from ..telemetry import _hallucination
 from ..telemetry import _instrumentation
 from ..utils import instructions_utils
+from ._function_response_utils import find_function_responses as _find_function_responses
 from .base_tool import BaseTool
 from .base_toolset import BaseToolset
 from .base_toolset import ToolPredicate
@@ -1223,15 +1225,10 @@ class LoadSkillResourceTool(BaseTool):
         tool_context=tool_context, llm_request=llm_request
     )
 
-    if not llm_request.contents:
-      return
-
-    # Check for LoadSkillResource calls on binary files in the last turn
-    for part in llm_request.contents[-1].parts:
-      if not part.function_response or part.function_response.name != self.name:
-        continue
-
-      response = part.function_response.response or {}
+    for function_response in _find_function_responses(
+        llm_request, name=self.name
+    ):
+      response = function_response.response or {}
       if response.get("status") != _BINARY_FILE_DETECTED_MSG:
         continue
 
@@ -1273,8 +1270,8 @@ class LoadSkillResourceTool(BaseTool):
       if not mime_type:
         mime_type = "application/octet-stream"
 
-      # Append binary content to llm_request
-      llm_request.contents.append(
+      _append_tool_content(
+          llm_request,
           types.Content(
               role="user",
               parts=[
@@ -1288,7 +1285,7 @@ class LoadSkillResourceTool(BaseTool):
                       )
                   ),
               ],
-          )
+          ),
       )
 
 

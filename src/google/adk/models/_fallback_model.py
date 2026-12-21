@@ -62,6 +62,7 @@ _SNAPSHOT_PRIVATE = (
     '_has_static_instruction',
     '_static_instruction_prefix_end_index',
     '_transient_user_contents',
+    '_tool_appended_contents',
 )
 """The private attributes of ``LlmRequest`` a rollback restores.
 
