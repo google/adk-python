@@ -48,7 +48,7 @@ logger = logging.getLogger("google_adk." + __name__)
 class _InvocationRecordingState(BaseModel):
   """Per-invocation recording state to isolate concurrent runs."""
 
-  test_case_path: str
+  recordings_file: Path
   user_message_index: int
   records: Recordings
 
@@ -322,18 +322,10 @@ class RecordingsPlugin(BasePlugin):
                 "Incomplete tool recording for agent %s, skipping",
                 pending.agent_name,
             )
-      if self._streaming_mode == "sse":
-        recordings_file = (
-            f"{state.test_case_path}/generated-recordings-sse.yaml"
-        )
-      elif self._streaming_mode == "none":
-        recordings_file = f"{state.test_case_path}/generated-recordings.yaml"
-      else:
-        raise ValueError(f"Unsupported streaming mode: {self._streaming_mode}")
 
       dump_pydantic_to_yaml(
           state.records,
-          recordings_file,
+          state.recordings_file,
           sort_keys=False,
           exclude={
               "recordings": {
@@ -352,7 +344,7 @@ class RecordingsPlugin(BasePlugin):
       logger.info(
           "Saved %d recordings to %s",
           len(state.records.recordings),
-          recordings_file,
+          state.recordings_file,
       )
     finally:
       # Cleanup per-invocation recording state
@@ -395,18 +387,18 @@ class RecordingsPlugin(BasePlugin):
     config = session_state.get("_adk_recordings_config", {})
     case_dir = config.get("dir")
     msg_index = config.get("user_message_index")
-    self._streaming_mode = config.get("streaming_mode", "")
+    streaming_mode = config.get("streaming_mode", "")
 
     if not case_dir or msg_index is None:
       raise ValueError("Recording parameters are missing from session state")
 
     # Load or create recordings
-    if self._streaming_mode == "sse":
+    if streaming_mode == "sse":
       recordings_file = Path(case_dir) / "generated-recordings-sse.yaml"
-    elif self._streaming_mode == "none":
+    elif streaming_mode == "none":
       recordings_file = Path(case_dir) / "generated-recordings.yaml"
     else:
-      raise ValueError(f"Unsupported streaming mode: {self._streaming_mode}")
+      raise ValueError(f"Unsupported streaming mode: {streaming_mode}")
 
     if recordings_file.exists():
       try:
@@ -423,7 +415,7 @@ class RecordingsPlugin(BasePlugin):
 
     # Create and store invocation state
     state = _InvocationRecordingState(
-        test_case_path=case_dir,
+        recordings_file=recordings_file,
         user_message_index=msg_index,
         records=records,
     )

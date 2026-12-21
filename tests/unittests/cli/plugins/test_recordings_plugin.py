@@ -135,12 +135,31 @@ async def test_failure_to_save_recordings_is_surfaced(tmp_path: Path):
 
 
 @pytest.mark.asyncio
+async def test_overlapping_runs_save_to_their_own_streaming_mode(
+    tmp_path: Path,
+):
+  plugin = RecordingsPlugin()
+  plain = await _make_invocation_context(tmp_path / 'plain')
+  stream = await _make_invocation_context(tmp_path / 'stream')
+  stream.invocation_id = 'stream'
+  stream.session.state['_adk_recordings_config']['streaming_mode'] = 'sse'
+
+  await plugin.before_run_callback(invocation_context=plain)
+  await plugin.before_run_callback(invocation_context=stream)
+  await plugin.after_run_callback(invocation_context=plain)
+  await plugin.after_run_callback(invocation_context=stream)
+
+  assert (tmp_path / 'plain' / 'generated-recordings.yaml').exists()
+  assert not (tmp_path / 'plain' / 'generated-recordings-sse.yaml').exists()
+  assert (tmp_path / 'stream' / 'generated-recordings-sse.yaml').exists()
+
+
+@pytest.mark.asyncio
 async def test_unsupported_streaming_mode_is_surfaced(tmp_path: Path):
   invocation_context = await _make_invocation_context(tmp_path)
+  config = invocation_context.session.state['_adk_recordings_config']
+  config['streaming_mode'] = 'bidi'
   plugin = RecordingsPlugin()
 
-  await plugin.before_run_callback(invocation_context=invocation_context)
-  plugin._streaming_mode = 'bidi'
-
   with pytest.raises(ValueError, match='Unsupported streaming mode'):
-    await plugin.after_run_callback(invocation_context=invocation_context)
+    await plugin.before_run_callback(invocation_context=invocation_context)
