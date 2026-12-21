@@ -6916,6 +6916,78 @@ async def test_forced_tool_choice_with_manual_thinking_falls_back_to_auto(
   assert kwargs["tool_choice"] == {"type": "auto"}
 
 
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize(
+    "model",
+    [
+        "claude-opus-5-5",
+        "claude-sonnet-5-5",
+        "claude-fable-5-1",
+        "claude-fable-5-2",
+        "claude-mythos-5-1",
+        "claude-mythos-5-2",
+    ],
+)
+@pytest.mark.parametrize(
+    "function_calling_config",
+    [
+        types.FunctionCallingConfig(mode="ANY"),
+        types.FunctionCallingConfig(
+            mode="ANY", allowed_function_names=["_get_weather"]
+        ),
+    ],
+)
+@pytest.mark.asyncio
+async def test_forced_tool_choice_falls_back_to_auto_where_the_model_rejects_it(
+    function_calling_config, model, stream
+):
+  """These models reject tool_choice any and tool, so the tools are offered."""
+  llm_request = _tool_choice_request(function_calling_config)
+  llm_request.model = model
+
+  kwargs = await _sent_anthropic_kwargs(llm_request, stream=stream)
+
+  assert [tool["name"] for tool in kwargs["tools"]] == [
+      "_get_weather",
+      "_get_time",
+  ]
+  assert kwargs["tool_choice"] == {"type": "auto"}
+
+
+@pytest.mark.parametrize(
+    "model", ["claude-opus-5", "claude-sonnet-5", "claude-haiku-5-5"]
+)
+@pytest.mark.asyncio
+async def test_forced_tool_choice_is_kept_where_the_model_accepts_it(model):
+  """Models that accept forced tool use still get the configured mode."""
+  llm_request = _tool_choice_request(
+      types.FunctionCallingConfig(
+          mode="ANY", allowed_function_names=["_get_weather"]
+      )
+  )
+  llm_request.model = model
+
+  kwargs = await _sent_anthropic_kwargs(llm_request)
+
+  assert kwargs["tool_choice"] == {"type": "tool", "name": "_get_weather"}
+
+
+@pytest.mark.parametrize(
+    "mode,expected", [("NONE", {"type": "none"}), ("AUTO", {"type": "auto"})]
+)
+@pytest.mark.asyncio
+async def test_unforced_tool_choice_is_unchanged_where_forcing_is_rejected(
+    mode, expected
+):
+  """Only forced modes change on these models."""
+  llm_request = _tool_choice_request(types.FunctionCallingConfig(mode=mode))
+  llm_request.model = "claude-sonnet-5-5"
+
+  kwargs = await _sent_anthropic_kwargs(llm_request)
+
+  assert kwargs["tool_choice"] == expected
+
+
 @pytest.mark.asyncio
 async def test_forced_tool_choice_is_kept_with_adaptive_thinking():
   """Claude accepts forced tool use with adaptive thinking."""

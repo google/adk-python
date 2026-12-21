@@ -302,13 +302,14 @@ def _build_tool_choice(
     config: types.GenerateContentConfig | None,
     *,
     forced_tool_use_blocked: bool,
+    model_rejects_forced_tool_use: bool = False,
 ) -> anthropic_types.ToolChoiceParam:
   """Maps the request's function calling mode to Claude's tool_choice.
 
   Claude cannot restrict a call to a subset of several tools, so ``ANY`` with
   more than one allowed function name becomes ``any``. Claude rejects forced
-  tool use with manual extended thinking, so ``ANY`` falls back to ``auto``
-  then.
+  tool use with manual extended thinking, and some models reject it always,
+  so ``ANY`` falls back to ``auto`` then.
   """
   function_calling_config = (
       config.tool_config.function_calling_config
@@ -326,6 +327,13 @@ def _build_tool_choice(
           "Claude does not allow forcing a tool call with manual extended"
           " thinking; sending tool_choice 'auto' instead of the configured"
           " function calling mode ANY."
+      )
+      return anthropic_types.ToolChoiceAutoParam(type="auto")
+    if model_rejects_forced_tool_use:
+      logger.warning(
+          "This Claude model does not allow forcing a tool call; sending"
+          " tool_choice 'auto' instead of the configured function calling"
+          " mode ANY."
       )
       return anthropic_types.ToolChoiceAutoParam(type="auto")
     allowed_names = function_calling_config.allowed_function_names or []
@@ -1722,12 +1730,16 @@ class AnthropicLlm(BaseLlm):
           for tool in function_declarations
       ]
     thinking = _build_anthropic_thinking_param(llm_request.config)
+    forced_supported = not _rejects_forced_tool_choice(
+        self._resolve_model_name(llm_request.model)
+    )
     tool_choice: anthropic_types.ToolChoiceParam | NotGiven = (
         _build_tool_choice(
             llm_request.config,
             forced_tool_use_blocked=(
                 isinstance(thinking, dict) and thinking.get("type") == "enabled"
             ),
+            model_rejects_forced_tool_use=not forced_supported,
         )
         if llm_request.tools_dict
         else NOT_GIVEN
@@ -1742,9 +1754,6 @@ class AnthropicLlm(BaseLlm):
         and not function_declarations
     ):
       response_schema = llm_request.config.response_schema
-      forced_supported = not _rejects_forced_tool_choice(
-          self._resolve_model_name(llm_request.model)
-      )
       if not forced_supported:
         output_format = _output_format_for_schema(response_schema)
       if output_format is None:
