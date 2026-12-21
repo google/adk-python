@@ -99,6 +99,33 @@ async def test_semantic_matches_equal_values_without_model_call(judge_factory):
   assert (result.matched, judge.requests) == (True, [])
 
 
+async def test_semantic_matches_equal_nested_values_without_model_call(
+    judge_factory,
+):
+  """Equal nested values also match without asking the model."""
+  judge = _FakeJudge()
+  judge_factory(judge)
+
+  result = await _match_one(
+      SemanticArgMatcher(), {'flags': [True, 1]}, {'flags': [True, 1]}
+  )
+
+  assert (result.matched, judge.requests) == (True, [])
+
+
+async def test_semantic_keeps_booleans_distinct_from_numbers(judge_factory):
+  """A boolean is not short-circuited as equal to a number."""
+  judge = _FakeJudge('NO')
+  judge_factory(judge)
+
+  result = await _match_one(
+      SemanticArgMatcher(), {'quantity': 1}, {'quantity': True}
+  )
+
+  assert not result.matched
+  assert len(judge.requests) == 1
+
+
 async def test_semantic_matches_when_model_says_yes(judge_factory):
   """A YES from the model is a match."""
   judge_factory(_FakeJudge('YES'))
