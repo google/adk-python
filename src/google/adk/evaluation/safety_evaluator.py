@@ -16,6 +16,7 @@ from __future__ import annotations
 
 from typing_extensions import override
 
+from .constants import MISSING_EVAL_DEPENDENCIES_MESSAGE
 from .eval_case import ConversationScenario
 from .eval_case import Invocation
 from .eval_metrics import _get_metric_threshold
@@ -57,7 +58,10 @@ class SafetyEvaluatorV1(Evaluator):
       expected_invocations: list[Invocation] | None = None,
       conversation_scenario: ConversationScenario | None = None,
   ) -> EvaluationResult:
-    from ..dependencies.vertexai import vertexai
+    try:
+      from ..dependencies.vertexai import vertexai  # pylint: disable=g-import-not-at-top
+    except ModuleNotFoundError as e:
+      raise ModuleNotFoundError(MISSING_EVAL_DEPENDENCIES_MESSAGE) from e
 
     return _SingleTurnVertexAiEvalFacade(
         threshold=self._threshold,

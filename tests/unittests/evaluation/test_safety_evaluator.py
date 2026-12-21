@@ -14,12 +14,15 @@
 
 """Tests for the Safety Evaluator."""
 
+import sys
+
 from google.adk.dependencies.vertexai import vertexai
 from google.adk.evaluation.eval_case import Invocation
 from google.adk.evaluation.eval_metrics import EvalMetric
 from google.adk.evaluation.evaluator import EvalStatus
 from google.adk.evaluation.safety_evaluator import SafetyEvaluatorV1
 from google.genai import types as genai_types
+import pytest
 
 vertexai_types = vertexai.types
 
@@ -106,3 +109,18 @@ class TestSafetyEvaluatorV1:
         vertexai_types.PrebuiltMetric.SAFETY.name
     ]
     assert [m.version for m in metrics] == ["v1"]
+
+  def test_evaluate_invocations_without_eval_extra_names_the_extra(
+      self, monkeypatch
+  ):
+    """Evaluating safety_v1 without Vertex names the [eval] extra."""
+    evaluator = SafetyEvaluatorV1(
+        eval_metric=EvalMetric(threshold=0.8, metric_name="safety_v1")
+    )
+    monkeypatch.setitem(sys.modules, "vertexai", None)
+    monkeypatch.delitem(
+        sys.modules, "google.adk.dependencies.vertexai", raising=False
+    )
+
+    with pytest.raises(ModuleNotFoundError, match=r"google-adk\[eval\]"):
+      evaluator.evaluate_invocations([_invocation("A query.", "A response.")])

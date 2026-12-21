@@ -16,6 +16,7 @@ from __future__ import annotations
 
 from typing_extensions import override
 
+from .constants import MISSING_EVAL_DEPENDENCIES_MESSAGE
 from .eval_case import ConversationScenario
 from .eval_case import Invocation
 from .eval_metrics import _get_metric_threshold
@@ -65,7 +66,10 @@ class ResponseEvaluator(Evaluator):
       raise ValueError("A response evaluation threshold is required.")
 
     if PrebuiltMetrics.RESPONSE_EVALUATION_SCORE.value == metric_name:
-      from ..dependencies.vertexai import vertexai
+      try:
+        from ..dependencies.vertexai import vertexai  # pylint: disable=g-import-not-at-top
+      except ModuleNotFoundError as e:
+        raise ModuleNotFoundError(MISSING_EVAL_DEPENDENCIES_MESSAGE) from e
 
       self._metric_name = vertexai.types.PrebuiltMetric.COHERENCE
     elif PrebuiltMetrics.RESPONSE_MATCH_SCORE.value == metric_name:

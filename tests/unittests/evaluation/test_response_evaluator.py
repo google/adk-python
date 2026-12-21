@@ -16,6 +16,8 @@ from __future__ import annotations
 
 """Tests for the Response Evaluator."""
 
+import sys
+
 from google.adk.dependencies.vertexai import vertexai
 from google.adk.evaluation.eval_case import Invocation
 from google.adk.evaluation.eval_metrics import PrebuiltMetrics
@@ -118,3 +120,15 @@ class TestResponseEvaluator:
     assert [m.name for m in mock_kwargs["metrics"]] == [
         vertexai_types.PrebuiltMetric.COHERENCE.name
     ]
+
+  def test_response_evaluation_score_without_eval_extra_names_the_extra(
+      self, monkeypatch
+  ):
+    """Resolving response_evaluation_score without Vertex names the extra."""
+    monkeypatch.setitem(sys.modules, "vertexai", None)
+    monkeypatch.delitem(
+        sys.modules, "google.adk.dependencies.vertexai", raising=False
+    )
+
+    with pytest.raises(ModuleNotFoundError, match=r"google-adk\[eval\]"):
+      ResponseEvaluator(threshold=0.8, metric_name="response_evaluation_score")
