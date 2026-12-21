@@ -1534,6 +1534,14 @@ class AnthropicLlm(BaseLlm):
     To configure thinking effort, user must use `AnthropicGenerateContentConfig`
     and set its `effort` field directly (e.g., `effort="xhigh"`).
 
+    Some Claude models (Opus 5.5, Sonnet 5.5, Fable 5.1 and 5.2, Mythos 5.1
+    and 5.2) reject forced tool use. On these models, function calling mode
+    ``ANY`` is sent as tool_choice ``auto``, so the model may answer without
+    calling a tool. A response schema is sent as ``output_config.format``; a
+    schema with an open object (such as ``dict[str, int]``) cannot be sent
+    that way, so it is offered as a tool, and the model may answer in plain
+    text. Use schemas with fixed fields for a reliable structured response.
+
   Attributes:
     model: The name of the Claude model.
     max_tokens: The maximum number of tokens to generate.
@@ -1756,6 +1764,14 @@ class AnthropicLlm(BaseLlm):
       response_schema = llm_request.config.response_schema
       if not forced_supported:
         output_format = _output_format_for_schema(response_schema)
+        if output_format is None:
+          logger.warning(
+              "This Claude model does not allow forcing a tool call, and the"
+              " response schema cannot be sent as output_config.format (for"
+              " example, it has an open object such as a dict). The schema"
+              " is offered as a tool instead, so the model may answer in"
+              " plain text."
+          )
       if output_format is None:
         output_schema_tool = _OutputSchemaTool.for_schema(response_schema)
         tools = [output_schema_tool.param]

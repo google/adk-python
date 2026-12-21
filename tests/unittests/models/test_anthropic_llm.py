@@ -1358,7 +1358,7 @@ async def test_output_schema_follows_the_request_model_over_the_default():
 
 
 @pytest.mark.asyncio
-async def test_open_object_schema_falls_back_to_an_offered_tool():
+async def test_open_object_schema_falls_back_to_an_offered_tool(caplog):
   """output_config.format closes every object, so an open dict keeps the tool."""
   kwargs, _ = await _run_structured_output_turn(
       AnthropicLlm(model="claude-opus-5-5"),
@@ -1366,6 +1366,7 @@ async def test_open_object_schema_falls_back_to_an_offered_tool():
       _tool_use_message({"a": 1}),
   )
 
+  assert "may answer in plain text" in caplog.text
   assert "output_config" not in kwargs
   assert [tool["name"] for tool in kwargs["tools"]] == ["structured_output"]
   assert kwargs["tool_choice"] == {
