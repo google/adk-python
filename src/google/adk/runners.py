@@ -19,6 +19,7 @@ from contextlib import aclosing
 import contextvars
 import inspect
 import logging
+import math
 from pathlib import Path
 import queue
 from types import TracebackType
@@ -185,6 +186,23 @@ def _has_alternate_llm_input_source(
       or type(agent)._run_async_impl is not LlmAgentCls._run_async_impl  # pylint: disable=protected-access
       or type(agent).run_async is not LlmAgentCls.run_async
   )
+
+
+def _avoid_compaction_boundary(session: Session, event: Event) -> None:
+  """Keep a new turn out of an inclusive summary ending on this clock tick."""
+  if event.actions.compaction:
+    return
+  # History can be shuffled. A summary may also have been written later
+  # than its inclusive end. Keep the new event after both on timestamp-sorted
+  # stores, including those persisting datetimes at microsecond precision.
+  boundary = event.timestamp
+  for previous in reversed(session.events):
+    summary = previous.actions.compaction
+    if summary and summary.end_timestamp == boundary:
+      latest = max(boundary, previous.timestamp)
+      event.timestamp = max(
+          event.timestamp, latest + 1e-6, math.nextafter(latest, math.inf)
+      )
 
 
 def _apply_run_config_custom_metadata(
@@ -729,6 +747,7 @@ class Runner:
         event.isolation_scope, _ = active_scope
     _apply_run_config_custom_metadata(event, ic.run_config)
     _stamp_event_branch_context(ic, event)
+    _avoid_compaction_boundary(target_session, event)
     return await self.session_service.append_event(
         session=target_session, event=event
     )
@@ -854,6 +873,7 @@ class Runner:
           ):
             output_event = output_event.model_copy()
             output_event.output = None
+          _avoid_compaction_boundary(ic.session, output_event)
           await self.session_service.append_event(
               session=ic.session, event=output_event
           )
@@ -1632,6 +1652,8 @@ class Runner:
         event=event,
     )
 
+    if output_event.partial is not True:
+      _avoid_compaction_boundary(invocation_context.session, output_event)
     if is_live_call:
       if output_event.partial is not True and self._should_append_event(
           output_event, is_live_call

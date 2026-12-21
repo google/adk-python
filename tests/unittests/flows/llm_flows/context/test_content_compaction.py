@@ -27,6 +27,7 @@ from google.adk.events.event_actions import EventCompaction
 from google.adk.flows.llm_flows.context import _contents
 from google.adk.flows.llm_flows.context._compaction import _process_compaction_events
 from google.adk.flows.llm_flows.context._compaction import recover_compacted_function_calls
+from google.adk.platform import time as platform_time
 from google.adk.runners import Runner
 from google.adk.sessions.in_memory_session_service import InMemorySessionService
 from google.adk.sessions.sqlite_session_service import SqliteSessionService
@@ -309,8 +310,9 @@ def test_resumed_response_keeps_its_call_after_compaction(
 
 
 @pytest.mark.parametrize("backend", ["memory", "sqlite"])
+@pytest.mark.parametrize("tied_clock", [False, True])
 async def test_runner_resumes_compacted_call_with_reused_id(
-    backend: str, tmp_path: Path
+    backend: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, tied_clock: bool
 ) -> None:
   """Persisted resume history sends the current call's args to the model."""
   service = (
@@ -369,6 +371,9 @@ async def test_runner_resumes_compacted_call_with_reused_id(
     assert loaded_session is not None
     session = loaded_session
     timestamps = [event.timestamp for event in session.events]
+    if tied_clock:
+      # Summary and resumed events all share the last compacted clock tick.
+      monkeypatch.setattr(platform_time, "get_time", lambda: max(timestamps))
     await service.append_event(
         session=session,
         event=Event(
