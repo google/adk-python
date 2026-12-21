@@ -740,9 +740,11 @@ def _get_current_turn_contents(
   # back far enough to include the call it answers: the conversation can carry
   # on while a long-running tool is pending, so an ordinary user turn can sit
   # between the two, and anchoring there would leave the result orphaned.
+  # Rewound events are dropped first, as in `_get_contents`, so a rewound user
+  # message can never become the anchor.
   scoped_events = _filter_single_turn_node_events(
       current_branch,
-      events,
+      get_active_events(events),
       is_single_turn=is_single_turn,
       node_path=node_path,
   )

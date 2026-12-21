@@ -572,6 +572,111 @@ async def test_rewind_events_are_filtered_out():
   ]
 
 
+def _turn(
+    invocation_id: str,
+    author: str,
+    content: types.Content,
+    isolation_scope: str | None = None,
+) -> Event:
+  return Event(
+      invocation_id=invocation_id,
+      author=author,
+      content=content,
+      isolation_scope=isolation_scope,
+  )
+
+
+_REWIND_INV2 = Event(
+    invocation_id="rewind_inv",
+    author="user",
+    actions=EventActions(rewind_before_invocation_id="inv2"),
+)
+_CALL = types.ModelContent([
+    types.Part(
+        function_call=types.FunctionCall(id="call_1", name="lookup", args={})
+    )
+])
+_RESULT = types.UserContent([
+    types.Part(
+        function_response=types.FunctionResponse(
+            id="call_1", name="lookup", response={"result": "ok"}
+        )
+    )
+])
+
+
+@pytest.mark.parametrize(
+    ("events", "isolation_scope", "expected"),
+    [
+        pytest.param(
+            [
+                _turn("inv1", "user", types.UserContent("Keep.")),
+                _turn("inv1", "test_agent", types.ModelContent("Kept.")),
+                _turn("inv2", "user", types.UserContent("Discard.")),
+                _turn("inv2", "test_agent", types.ModelContent("Discarded.")),
+                _REWIND_INV2,
+            ],
+            None,
+            [types.UserContent("Keep."), types.ModelContent("Kept.")],
+            id="latest_turn",
+        ),
+        pytest.param(
+            [
+                _turn("inv1", "user", types.UserContent("Keep.")),
+                _turn("inv1", "test_agent", _CALL),
+                _turn("inv1", "test_agent", _RESULT),
+                _turn("inv2", "user", types.UserContent("Discard.")),
+                _turn("inv2", "test_agent", _CALL),
+                _turn("inv2", "test_agent", _RESULT),
+                _REWIND_INV2,
+            ],
+            None,
+            [types.UserContent("Keep."), _CALL, _RESULT],
+            id="turn_with_tool_call",
+        ),
+        pytest.param(
+            [
+                _turn("inv1", "user", types.UserContent("Keep."), "task_1"),
+                _turn(
+                    "inv1", "test_agent", types.ModelContent("Kept."), "task_1"
+                ),
+                _turn("inv2", "user", types.UserContent("Discard."), "task_1"),
+                _REWIND_INV2,
+            ],
+            "task_1",
+            [
+                types.Content(
+                    role="user", parts=[types.Part(text="Run the task.")]
+                ),
+                types.UserContent("Keep."),
+                types.ModelContent("Kept."),
+            ],
+            id="scoped_task",
+        ),
+    ],
+)
+@pytest.mark.asyncio
+async def test_include_contents_none_skips_rewound_turn(
+    events, isolation_scope, expected
+):
+  """A rewound user turn never becomes the current-turn anchor."""
+  agent = Agent(
+      model="gemini-2.5-flash", name="test_agent", include_contents="none"
+  )
+  llm_request = LlmRequest(model="gemini-2.5-flash")
+  invocation_context = await testing_utils.create_invocation_context(
+      agent=agent, user_content="Run the task." if isolation_scope else ""
+  )
+  invocation_context.isolation_scope = isolation_scope
+  invocation_context.session.events = events
+  async for _ in contents.request_processor.run_async(
+      invocation_context, llm_request
+  ):
+    pass
+
+  assert llm_request.contents == expected
+
+
 @pytest.mark.asyncio
 async def test_other_agent_empty_content():
   """Test that other agent messages with only thoughts or empty content are filtered out."""
