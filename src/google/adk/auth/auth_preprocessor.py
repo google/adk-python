@@ -25,6 +25,8 @@ from ..agents.readonly_context import ReadonlyContext
 from ..events.event import Event
 from ..flows.llm_flows._base_llm_processor import BaseLlmRequestProcessor
 from ..flows.llm_flows.tools import _toolset_auth
+from ..flows.llm_flows.tools._functions import build_resumed_dispatch_marker_event
+from ..flows.llm_flows.tools._functions import collect_resumed_function_call_ids
 from ..flows.llm_flows.tools._functions import handle_function_calls_async
 from ..models.llm_request import LlmRequest
 from ..sessions.state import State
@@ -135,10 +137,12 @@ class _AuthLlmRequestProcessor(BaseLlmRequestProcessor):
     # Find the last user-authored event with function responses to
     # identify adk_request_credential responses.
     last_event_with_content = None
+    last_event_index = -1
     for i in range(len(events) - 1, -1, -1):
       event = events[i]
       if event.content is not None:
         last_event_with_content = event
+        last_event_index = i
         break
 
     if not last_event_with_content or last_event_with_content.author != "user":
@@ -172,6 +176,13 @@ class _AuthLlmRequestProcessor(BaseLlmRequestProcessor):
         auth_fc_ids,
         auth_responses,
         State(value=invocation_context.session.state, delta={}),
+    )
+
+    # Drop calls a previous step already dispatched without a function
+    # response (long-running tool returning None); re-dispatching would
+    # re-execute the tool on every LLM step.
+    tools_to_resume -= collect_resumed_function_call_ids(
+        events[last_event_index + 1 :]
     )
 
     if not tools_to_resume:
@@ -220,13 +231,33 @@ class _AuthLlmRequestProcessor(BaseLlmRequestProcessor):
                   for toolset_id in missing_credentials
               ),
           )
-        if function_response_event := await handle_function_calls_async(
+        function_response_event = await handle_function_calls_async(
             invocation_context,
             event,
             tools_dict,
             tools_to_resume,
-        ):
+        )
+        if function_response_event:
           yield function_response_event
+        answered_fc_ids = (
+            {
+                fr.id
+                for fr in function_response_event.get_function_responses()
+                if fr.id
+            }
+            if function_response_event
+            else set()
+        )
+        dispatched_fc_ids = {
+            function_call.id
+            for function_call in function_calls
+            if function_call.id in tools_to_resume
+        }
+        unanswered_fc_ids = dispatched_fc_ids - answered_fc_ids
+        if unanswered_fc_ids:
+          yield build_resumed_dispatch_marker_event(
+              invocation_context, unanswered_fc_ids
+          )
         return
     return
 
