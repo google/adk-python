@@ -16,9 +16,11 @@
 
 from __future__ import annotations
 
+from a2a.extensions.common import HTTP_EXTENSION_HEADER
 from a2a.types import Artifact
 from a2a.types import TaskArtifactUpdateEvent
 from google.adk.a2a import _compat
+from google.adk.a2a.agent.interceptors.new_integration_extension import _NEW_A2A_ADK_INTEGRATION_EXTENSION
 from google.adk.a2a.executor.config import A2aAgentExecutorConfig
 from google.adk.a2a.executor.interceptors.include_artifacts_in_a2a_event import include_artifacts_in_a2a_event_interceptor
 from google.adk.agents.remote_a2a_agent import A2A_METADATA_PREFIX
@@ -258,6 +260,40 @@ async def test_non_streaming_round_trip():
   assert len(received_requests) == 1
   assert received_requests[0]["session_id"] is not None
   assert "Hello world" in result["texts"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "use_legacy, expected_extensions",
+    [
+        (False, [_NEW_A2A_ADK_INTEGRATION_EXTENSION]),
+        (True, []),
+    ],
+)
+async def test_remote_agent_sends_integration_extension_header(
+    use_legacy, expected_extensions
+):
+  """RemoteA2aAgent puts its integration extension on the wire on 1.x."""
+  sent_extensions = []
+
+  async def record(request):
+    value = request.headers.get(HTTP_EXTENSION_HEADER, "")
+    sent_extensions.append([uri for uri in value.split(",") if uri])
+
+  app = create_server_app_v1(_non_streaming_run_async([]))
+
+  async with app.router.lifespan_context(app):
+    agent = create_client(
+        app,
+        streaming=False,
+        use_legacy=use_legacy,
+        event_hooks={"request": [record]},
+    )
+    result = await _run_client(agent)
+
+  assert "Hello world" in result["texts"]
+  assert sent_extensions
+  assert all(sent == expected_extensions for sent in sent_extensions)
 
 
 @pytest.mark.asyncio
