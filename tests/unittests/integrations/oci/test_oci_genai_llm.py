@@ -29,6 +29,9 @@ pytest.importorskip(
     "oci.generative_ai_inference", reason="Requires oci (google-adk[oci])"
 )
 
+from google.adk.features._feature_registry import FeatureName
+from google.adk.features._feature_registry import temporary_feature_override
+from google.adk.flows.llm_flows.context import _fencing
 from google.adk.integrations.oci._oci_genai_llm import _content_to_oci_message
 from google.adk.integrations.oci._oci_genai_llm import _function_declaration_to_oci_tool
 from google.adk.integrations.oci._oci_genai_llm import _oci_response_to_llm_response
@@ -373,6 +376,41 @@ def test_build_chat_details_flattens_multiple_tool_messages(oci_llm):
   assert messages[1].tool_call_id == "call_B"
 
 
+def test_build_chat_details_fences_schema_for_mcp_tool(oci_llm):
+  """A tool marked fenced on the request gets a fenced schema."""
+  request = LlmRequest(
+      model="google.gemini-2.5-flash",
+      contents=[Content(role="user", parts=[Part.from_text(text="Hi")])],
+      config=types.GenerateContentConfig(
+          tools=[
+              types.Tool(
+                  function_declarations=[
+                      types.FunctionDeclaration(
+                          name="mcp_tool",
+                          response_json_schema={
+                              "type": "object",
+                              "title": "T",
+                          },
+                      )
+                  ]
+              )
+          ]
+      ),
+  )
+  request._mark_tool_fenced("mcp_tool")  # pylint: disable=protected-access
+
+  with temporary_feature_override(
+      FeatureName.TOOL_OUTPUT_SCHEMA_IN_DESCRIPTION, True
+  ):
+    chat_details = oci_llm._build_chat_details(request)
+
+  assert chat_details.chat_request.tools[0].description == (
+      f"{_fencing.UNTRUSTED_TOOL_DESCRIPTION_BEGIN}\nReturns a JSON object"
+      ' conforming to this schema: {"title":"T","type":"object"}'
+      f"\n{_fencing.UNTRUSTED_TOOL_DESCRIPTION_END}"
+  )
+
+
 # ---------------------------------------------------------------------------
 # _oci_response_to_llm_response
 # ---------------------------------------------------------------------------
@@ -535,6 +573,55 @@ def test_function_declaration_to_oci_tool_json_schema():
   tool = _function_declaration_to_oci_tool(fn)
   assert isinstance(tool, oci_models.FunctionDefinition)
   assert tool.parameters["required"] == ["value"]
+
+
+_WEATHER_DECLARATION = types.FunctionDeclaration(
+    name="get_weather",
+    description="Gets the weather.",
+    response_json_schema={
+        "type": "object",
+        "properties": {"temp_c": {"type": "number"}},
+    },
+)
+
+
+def test_function_declaration_to_oci_tool_omits_output_schema_by_default():
+  """The output schema stays out of the description unless the flag is on."""
+  tool = _function_declaration_to_oci_tool(_WEATHER_DECLARATION)
+
+  assert tool.description == "Gets the weather."
+
+
+def test_function_declaration_to_oci_tool_fences_schema_for_fenced_tool():
+  """An untrusted tool with no description still gets a fenced schema."""
+  declaration = types.FunctionDeclaration(
+      name="mcp_tool",
+      response_json_schema={"type": "object", "title": "T"},
+  )
+
+  with temporary_feature_override(
+      FeatureName.TOOL_OUTPUT_SCHEMA_IN_DESCRIPTION, True
+  ):
+    tool = _function_declaration_to_oci_tool(declaration, fenced=True)
+
+  assert tool.description == (
+      f"{_fencing.UNTRUSTED_TOOL_DESCRIPTION_BEGIN}\nReturns a JSON object"
+      ' conforming to this schema: {"title":"T","type":"object"}'
+      f"\n{_fencing.UNTRUSTED_TOOL_DESCRIPTION_END}"
+  )
+
+
+def test_function_declaration_to_oci_tool_appends_output_schema_when_enabled():
+  """With the flag on, the output schema is rendered into the description."""
+  with temporary_feature_override(
+      FeatureName.TOOL_OUTPUT_SCHEMA_IN_DESCRIPTION, True
+  ):
+    tool = _function_declaration_to_oci_tool(_WEATHER_DECLARATION)
+
+  assert tool.description == (
+      "Gets the weather.\nReturns a JSON object conforming to this schema:"
+      ' {"properties":{"temp_c":{"type":"number"}},"type":"object"}'
+  )
 
 
 # ---------------------------------------------------------------------------

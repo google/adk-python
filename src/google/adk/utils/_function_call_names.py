@@ -21,6 +21,8 @@ the reserved set a user tool is not allowed to take over.
 from __future__ import annotations
 
 AF_FUNCTION_CALL_ID_PREFIX = 'adk-'
+OAUTH_CREDENTIAL_STATE_PREFIX = 'adk_oauth_credential:'
+WORKFLOW_AUTH_INTERRUPT_PREFIX = 'wf_auth:'
 REQUEST_EUC_FUNCTION_CALL_NAME = 'adk_request_credential'
 REQUEST_CONFIRMATION_FUNCTION_CALL_NAME = 'adk_request_confirmation'
 REQUEST_INPUT_FUNCTION_CALL_NAME = 'adk_request_input'

@@ -62,7 +62,7 @@ _MAX_WARM_UP_WAIT_S = 2.0
 _SYNTHESIS_RETRY_DELAYS_S = (0.1, 0.3)
 
 # HTTP status codes of errors worth retrying.
-_TRANSIENT_STATUS_CODES = frozenset({408, 429, 500, 502, 503, 504})
+_TRANSIENT_STATUS_CODES = frozenset({408, 429, 500, 502, 503, 504, 529})
 
 # Ends the queue of a segment's audio, or the queue of segments.
 _END = object()

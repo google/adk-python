@@ -33,10 +33,12 @@ from google.adk.sessions.session import Session
 from typing_extensions import override
 
 from .. import _compat
+from ...agents.llm.task._finish_task_tool import without_nested_finish_task
 from ...events.event import Event
 from ...utils._error_reporting import report_error
 from ..agent.interceptors.new_integration_extension import _NEW_A2A_ADK_INTEGRATION_EXTENSION
 from ..converters._file_uri_policy import DisallowedFileUriError
+from ..converters._user_parts import DisallowedUserPartError
 from ..converters.request_converter import AgentRunRequest
 from ..converters.utils import _get_adk_metadata_key
 from .a2a_agent_executor_impl import _A2aAgentExecutor as ExecutorImpl
@@ -191,11 +193,8 @@ class A2aAgentExecutor(AgentExecutor):
     )
 
     try:
-      run_request = self._config.request_converter(
-          context,
-          self._config._effective_a2a_part_converter(),
-      )
-    except DisallowedFileUriError as e:
+      run_request = self._config._convert_request(context)
+    except (DisallowedFileUriError, DisallowedUserPartError) as e:
       raise _compat.make_invalid_params_error(str(e)) from e
     except Exception as e:
       await _compat.enqueue_submitted_signal(event_queue, context=context)
@@ -230,10 +229,7 @@ class A2aAgentExecutor(AgentExecutor):
     # Reuse the request converted before the submitted signal when available.
     run_request = self._preconverted_requests.pop(id(context), None)
     if run_request is None:
-      run_request = self._config.request_converter(
-          context,
-          self._config._effective_a2a_part_converter(),
-      )
+      run_request = self._config._convert_request(context)
 
     # ensure the session exists
     session = await self._prepare_session(context, run_request, runner)
@@ -284,8 +280,13 @@ class A2aAgentExecutor(AgentExecutor):
 
     async def _on_event(adk_event: Event) -> None:
       nonlocal aborted, last_adk_event
+      # Before last_adk_event: a nested finish_task is not this task.
+      forwarded = without_nested_finish_task(adk_event)
+      if forwarded is None:
+        return
+      adk_event = forwarded
       last_adk_event = adk_event
-      if adk_event and _is_abort_adk_event(adk_event):
+      if _is_abort_adk_event(adk_event):
         aborted = True
       error_tracker.observe(adk_event)
       is_error_event = _is_error_event(adk_event)

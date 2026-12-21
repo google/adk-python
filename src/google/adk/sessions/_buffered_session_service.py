@@ -272,6 +272,22 @@ class BufferedSessionService(BaseSessionService):
         ),
     )
 
+  async def _flush_live_session(self, session: Session) -> None:
+    """Flushes `session` ignoring another handle's `StaleSessionError`."""
+    self._buffer.check_loop()
+    if not session.id.strip():
+      raise ValueError(
+          'BufferedSessionService.flush_session requires a session id.'
+      )
+    await self._buffer.flush_for_session(
+        session,
+        lambda: self._delegate.flush_session(
+            app_name=session.app_name,
+            user_id=session.user_id,
+            session_id=session.id,
+        ),
+    )
+
   @override
   async def flush(self) -> None:
     """Waits until every session's buffered writes are stored.

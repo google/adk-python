@@ -71,6 +71,11 @@ class TestMcpInstructionProvider:
     self.mock_session.get_prompt.assert_called_once_with(
         self.prompt_name, arguments=None
     )
+    self.mock_mcp_session_manager._begin_session_use.assert_called_once_with()
+    expected_key = self.mock_mcp_session_manager._begin_session_use.return_value
+    self.mock_mcp_session_manager._end_session_use.assert_called_once_with(
+        session_key=expected_key
+    )
 
   @pytest.mark.asyncio
   async def test_call_does_not_send_session_state(self):
@@ -206,3 +211,45 @@ class TestMcpInstructionProvider:
     self.mock_session.get_prompt.assert_called_once_with(
         self.prompt_name, arguments=None
     )
+
+  @pytest.mark.asyncio
+  async def test_call_supports_legacy_session_manager_without_session_key(self):
+    """Works with a fake manager whose _end_session_use takes no session_key."""
+    mock_msg = MagicMock()
+    mock_msg.content.type = "text"
+    mock_msg.content.text = "hello"
+    self.mock_session.get_prompt.return_value = MagicMock(messages=[mock_msg])
+    legacy_manager = _LegacyInstructionSessionManager(self.mock_session)
+    self.provider._mcp_session_manager = legacy_manager
+
+    mock_invocation_context = MagicMock()
+    mock_invocation_context.session.state = {}
+    context = ReadonlyContext(mock_invocation_context)
+
+    instruction = await self.provider(context)
+
+    assert instruction == "hello"
+    assert legacy_manager.begins == 1
+    assert legacy_manager.ends == 1
+
+
+class _LegacyInstructionSessionManager:
+  """Session manager fake whose _end_session_use has the legacy signature."""
+
+  def __init__(self, session):
+    self._session = session
+    self.begins = 0
+    self.ends = 0
+
+  async def create_session(self, headers=None):
+    del headers
+    return self._session
+
+  def _begin_session_use(self, headers=None):
+    del headers
+    self.begins += 1
+    return "legacy-key"
+
+  def _end_session_use(self, headers=None):
+    del headers
+    self.ends += 1

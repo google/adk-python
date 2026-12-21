@@ -119,10 +119,17 @@ async def _summarize_events_with_trace(
     config: EventsCompactionConfig,
     events: list[Event],
     events_to_compact: list[Event],
+    compacted_range: list[Event] | None = None,
     trigger: str,
     abort_signal: asyncio.Event | None = None,
 ) -> Event | None:
-  """Summarizes events within a trace span labeled for compaction."""
+  """Summarizes events within a trace span labeled for compaction.
+
+  `compacted_range` is the range the summary replaces when `events_to_compact`
+  leaves some of its events out. A summary dated by the first and last event it
+  was given is widened to the range's first and last event, so the next
+  compaction does not pick a dropped event at either end up again.
+  """
   if config.summarizer is None or (
       abort_signal is not None and abort_signal.is_set()
   ):
@@ -178,6 +185,12 @@ async def _summarize_events_with_trace(
           exc_info=True,
       )
       return None
+    if compaction_event is not None and compacted_range:
+      _widen_to_compacted_range(
+          compaction_event,
+          summarized=events_to_compact,
+          compacted_range=compacted_range,
+      )
     span.set_attributes(_build_compaction_result_attributes(compaction_event))
     if compaction_event is not None:
       _instrumentation.count_compaction()
@@ -193,6 +206,22 @@ async def _summarize_events_with_trace(
             len(events_to_compact),
         )
     return compaction_event
+
+
+def _widen_to_compacted_range(
+    compaction_event: Event,
+    *,
+    summarized: list[Event],
+    compacted_range: list[Event],
+) -> None:
+  """Moves summary bounds taken from `summarized` to `compacted_range`."""
+  compaction = compaction_event.actions.compaction
+  if compaction is None or not summarized:
+    return
+  if compaction.start_timestamp == summarized[0].timestamp:
+    compaction.start_timestamp = compacted_range[0].timestamp
+  if compaction.end_timestamp == summarized[-1].timestamp:
+    compaction.end_timestamp = compacted_range[-1].timestamp
 
 
 def _count_chars_in_content(content: types.Content | None) -> int:
@@ -562,6 +591,65 @@ def _events_to_compact_for_token_threshold(
   return events_to_compact
 
 
+def _without_tool_sub_branch_events(
+    events_to_compact: list[Event],
+    *,
+    events: list[Event],
+    current_branch: str | None,
+    agent_name: str,
+) -> list[Event]:
+  """Drops the events that prompt building never shows the agent.
+
+  A tool that runs a node on its own branch (generator FunctionTool, NodeTool,
+  single-turn sub-agent) publishes its intermediate events on the sub-branch
+  `<tool>@<function_call_id>`, and the agent only gets the tool's
+  FunctionResponse. A summary of those events would carry them into every later
+  prompt, so they are left out of it, by the same check the contents processor
+  applies. The compacted range is chosen before this, so the open call checks
+  still see every event.
+
+  Compaction coverage is by timestamp and ignores branches, so a dropped event
+  is hidden from every prompt, not only from this summary. From the root
+  (`current_branch` None) that includes an inner agent's own tool-branch
+  events, such as an LlmAgent inside a NodeTool. This is safe only because a
+  tool branch carries its function call id and an open call keeps the range
+  from covering a paused run; a change to range selection must keep both true.
+
+  Args:
+    events_to_compact: The events chosen for the summary.
+    events: The live events of the scope, for their function call ids.
+    current_branch: The branch of the agent the summary is for; None for the
+      root.
+    agent_name: The agent the summary is for, empty when there is none.
+
+  Returns:
+    The events to summarize.
+  """
+  # Deferred: the context package imports this module via apps.compaction.
+  from ..flows.llm_flows.context._contents import is_tool_sub_branch_event
+
+  tool_call_ids: set[str] = set()
+  for event in events:
+    tool_call_ids |= _event_function_call_ids(event)
+
+  def _is_tool_event(event: Event) -> bool:
+    branch = event.branch
+    if (
+        current_branch
+        and branch
+        and branch != current_branch
+        and not branch.startswith(f'{current_branch}.')
+        and not current_branch.startswith(f'{branch}.')
+    ):
+      # A branch beside the agent's: any tool segment on it is hidden.
+      return is_tool_sub_branch_event(None, event, '', tool_call_ids)
+    return is_tool_sub_branch_event(
+        current_branch, event, agent_name, tool_call_ids
+    )
+
+  return [event for event in events_to_compact if not _is_tool_event(event)]
+
+
 def _event_function_call_ids(event: Event) -> set[str]:
   """Returns function call ids found in an event."""
   function_call_ids: set[str] = set()
@@ -780,9 +868,15 @@ async def _run_compaction_for_token_threshold_config(
   if prompt_token_count is None or prompt_token_count < config.token_threshold:
     return False
 
-  events_to_compact = _events_to_compact_for_token_threshold(
+  compacted_range = _events_to_compact_for_token_threshold(
       events=events,
       event_retention_size=config.event_retention_size,
+  )
+  events_to_compact = _without_tool_sub_branch_events(
+      compacted_range,
+      events=events,
+      current_branch=current_branch,
+      agent_name=agent_name,
   )
   if not events_to_compact:
     return False
@@ -801,6 +895,7 @@ async def _run_compaction_for_token_threshold_config(
       config=config,
       events=events,
       events_to_compact=events_to_compact,
+      compacted_range=compacted_range,
       trigger='token_threshold',
       abort_signal=abort_signal,
   )
@@ -979,6 +1074,10 @@ async def _run_compaction_for_sliding_window_config(
       events_to_compact = _longest_self_contained_prefix(
           events_to_compact, all_events=events
       )
+  compacted_range = events_to_compact
+  events_to_compact = _without_tool_sub_branch_events(
+      compacted_range, events=events, current_branch=None, agent_name=''
+  )
 
   if not events_to_compact:
     return
@@ -997,6 +1096,7 @@ async def _run_compaction_for_sliding_window_config(
       config=config,
       events=events,
       events_to_compact=events_to_compact,
+      compacted_range=compacted_range,
       trigger='sliding_window',
       abort_signal=abort_signal,
   )

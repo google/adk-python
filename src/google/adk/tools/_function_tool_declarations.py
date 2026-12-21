@@ -138,7 +138,7 @@ def _collapse_redundant_outer_optional(tp: Any) -> Any:
 def _get_function_fields(
     func: Callable[..., Any],
     ignore_params: list[str] | None = None,
-) -> dict[str, tuple[type[Any], Any]]:
+) -> dict[str, tuple[object, Any]]:
   """Extract function parameters as Pydantic field definitions.
 
   Args:
@@ -153,7 +153,7 @@ def _get_function_fields(
     ignore_params = []
 
   sig = inspect.signature(func)
-  fields: dict[str, tuple[type[Any], Any]] = {}
+  fields: dict[str, tuple[object, Any]] = {}
 
   # Get type hints with forward reference resolution
   try:

@@ -648,7 +648,9 @@ def test_execute_sql_select_stmt(write_mode):
   query = "SELECT 123 AS num"
   statement_type = "SELECT"
   query_result = [{"num": 123}]
-  credentials = mock.create_autospec(Credentials, instance=True)
+  credentials = mock.create_autospec(
+      Credentials, instance=True, universe_domain="googleapis.com"
+  )
   tool_settings = BigQueryToolConfig(write_mode=write_mode)
   tool_context = mock.create_autospec(ToolContext, instance=True)
   tool_context.state.get.return_value = (
@@ -706,7 +708,9 @@ def test_execute_sql_non_select_stmt_write_allowed(query, statement_type):
   """Test execute_sql tool for non-SELECT query when writes are blocked."""
   project = "my_project"
   query_result = []
-  credentials = mock.create_autospec(Credentials, instance=True)
+  credentials = mock.create_autospec(
+      Credentials, instance=True, universe_domain="googleapis.com"
+  )
   tool_settings = BigQueryToolConfig(write_mode=WriteMode.ALLOWED)
   tool_context = mock.create_autospec(ToolContext, instance=True)
 
@@ -760,7 +764,9 @@ def test_execute_sql_non_select_stmt_write_blocked(query, statement_type):
   """Test execute_sql tool for non-SELECT query when writes are blocked."""
   project = "my_project"
   query_result = []
-  credentials = mock.create_autospec(Credentials, instance=True)
+  credentials = mock.create_autospec(
+      Credentials, instance=True, universe_domain="googleapis.com"
+  )
   tool_settings = BigQueryToolConfig(write_mode=WriteMode.BLOCKED)
   tool_context = mock.create_autospec(ToolContext, instance=True)
 
@@ -817,7 +823,9 @@ def test_execute_sql_non_select_stmt_write_protected(query, statement_type):
   """Test execute_sql tool for non-SELECT query when writes are protected."""
   project = "my_project"
   query_result = []
-  credentials = mock.create_autospec(Credentials, instance=True)
+  credentials = mock.create_autospec(
+      Credentials, instance=True, universe_domain="googleapis.com"
+  )
   tool_settings = BigQueryToolConfig(write_mode=WriteMode.PROTECTED)
   tool_context = mock.create_autospec(ToolContext, instance=True)
   tool_context.state.get.return_value = (
@@ -883,7 +891,9 @@ def test_execute_sql_non_select_stmt_write_protected_persistent_target(
   """
   project = "my_project"
   query_result = []
-  credentials = mock.create_autospec(Credentials, instance=True)
+  credentials = mock.create_autospec(
+      Credentials, instance=True, universe_domain="googleapis.com"
+  )
   tool_settings = BigQueryToolConfig(write_mode=WriteMode.PROTECTED)
   tool_context = mock.create_autospec(ToolContext, instance=True)
 
@@ -965,7 +975,9 @@ def test_execute_sql_unconfined_stmt_write_protected(query, statement_type):
   """
   project = "my_project"
   query_result = []
-  credentials = mock.create_autospec(Credentials, instance=True)
+  credentials = mock.create_autospec(
+      Credentials, instance=True, universe_domain="googleapis.com"
+  )
   tool_settings = BigQueryToolConfig(write_mode=WriteMode.PROTECTED)
   tool_context = mock.create_autospec(ToolContext, instance=True)
 
@@ -1010,7 +1022,9 @@ def test_validate_subquery_success():
   """Test _validate_subquery with a SELECT statement."""
   subquery = "SELECT 1"
   project_id = "test-project"
-  credentials = mock.create_autospec(Credentials, instance=True)
+  credentials = mock.create_autospec(
+      Credentials, instance=True, universe_domain="googleapis.com"
+  )
   settings = BigQueryToolConfig()
   caller_id = "test_caller"
 
@@ -1038,7 +1052,9 @@ def test_validate_subquery_failure_non_select():
   """Test _validate_subquery with a non-SELECT statement."""
   subquery = "DROP TABLE my_table"
   project_id = "test-project"
-  credentials = mock.create_autospec(Credentials, instance=True)
+  credentials = mock.create_autospec(
+      Credentials, instance=True, universe_domain="googleapis.com"
+  )
   settings = BigQueryToolConfig()
   caller_id = "test_caller"
 
@@ -1061,7 +1077,9 @@ def test_validate_subquery_exception_bad_request():
   """Test _validate_subquery when BigQuery client raises BadRequest."""
   subquery = "INVALID SQL"
   project_id = "test-project"
-  credentials = mock.create_autospec(Credentials, instance=True)
+  credentials = mock.create_autospec(
+      Credentials, instance=True, universe_domain="googleapis.com"
+  )
   settings = BigQueryToolConfig()
   caller_id = "test_caller"
 
@@ -1080,7 +1098,9 @@ def test_validate_subquery_exception_generic():
   """Test _validate_subquery when BigQuery client raises a generic exception."""
   subquery = "VALID SQL"
   project_id = "test-project"
-  credentials = mock.create_autospec(Credentials, instance=True)
+  credentials = mock.create_autospec(
+      Credentials, instance=True, universe_domain="googleapis.com"
+  )
   settings = BigQueryToolConfig()
   caller_id = "test_caller"
 
@@ -1099,7 +1119,9 @@ def test_execute_sql_write_protected_ignores_session_info_in_state():
   """Test protected write mode ignores BigQuery session info found in state."""
   project = "my_project"
   query = "CREATE TABLE my_dataset.my_table AS SELECT 123 AS num"
-  credentials = mock.create_autospec(Credentials, instance=True)
+  credentials = mock.create_autospec(
+      Credentials, instance=True, universe_domain="googleapis.com"
+  )
   tool_settings = BigQueryToolConfig(write_mode=WriteMode.PROTECTED)
   tool_context = mock.create_autospec(ToolContext, instance=True)
   tool_context.session = Session(
@@ -1146,7 +1168,9 @@ def test_execute_sql_write_protected_without_bq_session_info():
   """Test protected write mode reports a dry run that opened no session."""
   project = "my_project"
   query = "CREATE TEMP TABLE my_table AS SELECT 123 AS num"
-  credentials = mock.create_autospec(Credentials, instance=True)
+  credentials = mock.create_autospec(
+      Credentials, instance=True, universe_domain="googleapis.com"
+  )
   tool_settings = BigQueryToolConfig(write_mode=WriteMode.PROTECTED)
   tool_context = mock.create_autospec(ToolContext, instance=True)
   tool_context.session = Session(
@@ -1173,7 +1197,9 @@ def test_execute_sql_write_protected_reuses_bq_session_of_same_session():
   """Test protected write mode reuses the BigQuery session of the session."""
   project = "my_project"
   query = "SELECT 123 AS num"
-  credentials = mock.create_autospec(Credentials, instance=True)
+  credentials = mock.create_autospec(
+      Credentials, instance=True, universe_domain="googleapis.com"
+  )
   tool_settings = BigQueryToolConfig(write_mode=WriteMode.PROTECTED)
   tool_context = mock.create_autospec(ToolContext, instance=True)
   tool_context.session = Session(
@@ -1216,7 +1242,9 @@ def test_execute_sql_dry_run_true():
   """Test execute_sql tool with dry_run=True."""
   project = "my_project"
   query = "SELECT 123 AS num"
-  credentials = mock.create_autospec(Credentials, instance=True)
+  credentials = mock.create_autospec(
+      Credentials, instance=True, universe_domain="googleapis.com"
+  )
   tool_settings = BigQueryToolConfig(write_mode=WriteMode.ALLOWED)
   tool_context = mock.create_autospec(ToolContext, instance=True)
   api_repr = {
@@ -1261,7 +1289,9 @@ def test_execute_sql_no_default_auth(
   query = "SELECT 123 AS num"
   statement_type = "SELECT"
   query_result = [{"num": 123}]
-  credentials = mock.create_autospec(Credentials, instance=True)
+  credentials = mock.create_autospec(
+      Credentials, instance=True, universe_domain="googleapis.com"
+  )
   tool_settings = BigQueryToolConfig(write_mode=write_mode)
   tool_context = mock.create_autospec(ToolContext, instance=True)
   tool_context.state.get.return_value = (
@@ -1414,7 +1444,9 @@ def test_execute_sql_result_dtype(
   """
   project = "my_project"
   statement_type = "SELECT"
-  credentials = mock.create_autospec(Credentials, instance=True)
+  credentials = mock.create_autospec(
+      Credentials, instance=True, universe_domain="googleapis.com"
+  )
   tool_settings = BigQueryToolConfig()
   tool_context = mock.create_autospec(ToolContext, instance=True)
 
@@ -1440,7 +1472,9 @@ def test_execute_sql_result_dtype_circular_reference(
     mock_query, mock_query_and_wait
 ):
   """Test execute_sql converts circular values to strings."""
-  credentials = mock.create_autospec(Credentials, instance=True)
+  credentials = mock.create_autospec(
+      Credentials, instance=True, universe_domain="googleapis.com"
+  )
   tool_settings = BigQueryToolConfig()
   tool_context = mock.create_autospec(ToolContext, instance=True)
   query_job = mock.create_autospec(bigquery.QueryJob)
@@ -1465,7 +1499,9 @@ def test_execute_sql_bq_client_creation(mock_get_bigquery_client):
   """Test BigQuery client creation params during execute_sql tool invocation."""
   project = "my_project_id"
   query = "SELECT 1"
-  credentials = mock.create_autospec(Credentials, instance=True)
+  credentials = mock.create_autospec(
+      Credentials, instance=True, universe_domain="googleapis.com"
+  )
   application_name = "my-agent"
   tool_settings = BigQueryToolConfig(application_name=application_name)
   tool_context = mock.create_autospec(ToolContext, instance=True)
@@ -1487,7 +1523,9 @@ def test_execute_sql_unexpected_project_id():
   compute_project_id = "compute_project_id"
   tool_call_project_id = "project_id"
   query = "SELECT 1"
-  credentials = mock.create_autospec(Credentials, instance=True)
+  credentials = mock.create_autospec(
+      Credentials, instance=True, universe_domain="googleapis.com"
+  )
   tool_settings = BigQueryToolConfig(compute_project_id=compute_project_id)
   tool_context = mock.create_autospec(ToolContext, instance=True)
 
@@ -2262,7 +2300,9 @@ def test_execute_sql_job_labels(
   project = "my_project"
   query = "SELECT 123 AS num"
   statement_type = "SELECT"
-  credentials = mock.create_autospec(Credentials, instance=True)
+  credentials = mock.create_autospec(
+      Credentials, instance=True, universe_domain="googleapis.com"
+  )
   tool_settings = BigQueryToolConfig(
       write_mode=write_mode, application_name="test-app"
   )
@@ -2319,7 +2359,9 @@ def test_execute_sql_user_job_labels_augment_internal_labels(
   project = "my_project"
   query = "SELECT 123 AS num"
   statement_type = "SELECT"
-  credentials = mock.create_autospec(Credentials, instance=True)
+  credentials = mock.create_autospec(
+      Credentials, instance=True, universe_domain="googleapis.com"
+  )
   user_labels = {"environment": "test", "team": "data"}
   tool_settings = BigQueryToolConfig(
       write_mode=write_mode,
@@ -2367,7 +2409,9 @@ def test_execute_sql_user_job_labels_augment_internal_labels(
                 history_data="SELECT * FROM `test-dataset.test-table`",
                 timestamp_col="ts_col",
                 data_col="data_col",
-                credentials=mock.create_autospec(Credentials, instance=True),
+                credentials=mock.create_autospec(
+                    Credentials, instance=True, universe_domain="googleapis.com"
+                ),
                 settings=BigQueryToolConfig(write_mode=WriteMode.ALLOWED),
                 tool_context=tool_context,
             ),
@@ -2381,7 +2425,9 @@ def test_execute_sql_user_job_labels_augment_internal_labels(
                 dimension_id_cols=["dim1", "dim2"],
                 contribution_metric="SUM(metric)",
                 is_test_col="is_test",
-                credentials=mock.create_autospec(Credentials, instance=True),
+                credentials=mock.create_autospec(
+                    Credentials, instance=True, universe_domain="googleapis.com"
+                ),
                 settings=BigQueryToolConfig(write_mode=WriteMode.ALLOWED),
                 tool_context=tool_context,
             ),
@@ -2394,7 +2440,9 @@ def test_execute_sql_user_job_labels_augment_internal_labels(
                 history_data="SELECT * FROM `test-dataset.test-table`",
                 times_series_timestamp_col="ts_timestamp",
                 times_series_data_col="ts_data",
-                credentials=mock.create_autospec(Credentials, instance=True),
+                credentials=mock.create_autospec(
+                    Credentials, instance=True, universe_domain="googleapis.com"
+                ),
                 settings=BigQueryToolConfig(write_mode=WriteMode.ALLOWED),
                 tool_context=tool_context,
             ),
@@ -2435,7 +2483,9 @@ def test_ml_tool_job_labels(mock_validate, tool_call, expected_tool_label):
                 history_data="SELECT * FROM `test-dataset.test-table`",
                 timestamp_col="ts_col",
                 data_col="data_col",
-                credentials=mock.create_autospec(Credentials, instance=True),
+                credentials=mock.create_autospec(
+                    Credentials, instance=True, universe_domain="googleapis.com"
+                ),
                 settings=BigQueryToolConfig(
                     write_mode=WriteMode.ALLOWED, application_name="test-app"
                 ),
@@ -2451,7 +2501,9 @@ def test_ml_tool_job_labels(mock_validate, tool_call, expected_tool_label):
                 dimension_id_cols=["dim1", "dim2"],
                 contribution_metric="SUM(metric)",
                 is_test_col="is_test",
-                credentials=mock.create_autospec(Credentials, instance=True),
+                credentials=mock.create_autospec(
+                    Credentials, instance=True, universe_domain="googleapis.com"
+                ),
                 settings=BigQueryToolConfig(
                     write_mode=WriteMode.ALLOWED, application_name="test-app"
                 ),
@@ -2466,7 +2518,9 @@ def test_ml_tool_job_labels(mock_validate, tool_call, expected_tool_label):
                 history_data="SELECT * FROM `test-dataset.test-table`",
                 times_series_timestamp_col="ts_timestamp",
                 times_series_data_col="ts_data",
-                credentials=mock.create_autospec(Credentials, instance=True),
+                credentials=mock.create_autospec(
+                    Credentials, instance=True, universe_domain="googleapis.com"
+                ),
                 settings=BigQueryToolConfig(
                     write_mode=WriteMode.ALLOWED, application_name="test-app"
                 ),
@@ -2514,7 +2568,9 @@ def test_ml_tool_job_labels_w_application_name(
                 history_data="SELECT * FROM `test-dataset.test-table`",
                 timestamp_col="ts_col",
                 data_col="data_col",
-                credentials=mock.create_autospec(Credentials, instance=True),
+                credentials=mock.create_autospec(
+                    Credentials, instance=True, universe_domain="googleapis.com"
+                ),
                 settings=BigQueryToolConfig(
                     write_mode=WriteMode.ALLOWED,
                     job_labels={"environment": "prod", "app": "forecaster"},
@@ -2535,7 +2591,9 @@ def test_ml_tool_job_labels_w_application_name(
                 dimension_id_cols=["dim1", "dim2"],
                 contribution_metric="SUM(metric)",
                 is_test_col="is_test",
-                credentials=mock.create_autospec(Credentials, instance=True),
+                credentials=mock.create_autospec(
+                    Credentials, instance=True, universe_domain="googleapis.com"
+                ),
                 settings=BigQueryToolConfig(
                     write_mode=WriteMode.ALLOWED,
                     job_labels={"environment": "prod", "app": "analyzer"},
@@ -2555,7 +2613,9 @@ def test_ml_tool_job_labels_w_application_name(
                 history_data="SELECT * FROM `test-dataset.test-table`",
                 times_series_timestamp_col="ts_timestamp",
                 times_series_data_col="ts_data",
-                credentials=mock.create_autospec(Credentials, instance=True),
+                credentials=mock.create_autospec(
+                    Credentials, instance=True, universe_domain="googleapis.com"
+                ),
                 settings=BigQueryToolConfig(
                     write_mode=WriteMode.ALLOWED,
                     job_labels={"environment": "prod", "app": "detector"},
@@ -2601,7 +2661,9 @@ def test_execute_sql_max_rows_config():
   query = "SELECT 123 AS num"
   statement_type = "SELECT"
   query_result = [{"num": i} for i in range(20)]  # 20 rows
-  credentials = mock.create_autospec(Credentials, instance=True)
+  credentials = mock.create_autospec(
+      Credentials, instance=True, universe_domain="googleapis.com"
+  )
   tool_config = BigQueryToolConfig(max_query_result_rows=10)
   tool_context = mock.create_autospec(ToolContext, instance=True)
 
@@ -2632,7 +2694,9 @@ def test_execute_sql_no_truncation():
   query = "SELECT 123 AS num"
   statement_type = "SELECT"
   query_result = [{"num": i} for i in range(3)]  # Only 3 rows
-  credentials = mock.create_autospec(Credentials, instance=True)
+  credentials = mock.create_autospec(
+      Credentials, instance=True, universe_domain="googleapis.com"
+  )
   tool_config = BigQueryToolConfig(max_query_result_rows=10)
   tool_context = mock.create_autospec(ToolContext, instance=True)
 
@@ -2657,7 +2721,9 @@ def test_execute_sql_maximum_bytes_billed_config():
   project = "my_project"
   query = "SELECT 123 AS num"
   statement_type = "SELECT"
-  credentials = mock.create_autospec(Credentials, instance=True)
+  credentials = mock.create_autospec(
+      Credentials, instance=True, universe_domain="googleapis.com"
+  )
   tool_config = BigQueryToolConfig(maximum_bytes_billed=11_000_000)
   tool_context = mock.create_autospec(ToolContext, instance=True)
 
@@ -2696,7 +2762,9 @@ def test_execute_sql_encrypts_select_results_with_kms_key(
   Blocked and protected write modes reuse the dry run they already make to
   find the statement type. Allowed write mode makes one dry run for it.
   """
-  credentials = mock.create_autospec(Credentials, instance=True)
+  credentials = mock.create_autospec(
+      Credentials, instance=True, universe_domain="googleapis.com"
+  )
   tool_config = BigQueryToolConfig(
       write_mode=write_mode, kms_key_name=_KMS_KEY_NAME
   )
@@ -2731,7 +2799,9 @@ def test_execute_sql_does_not_set_kms_key_for_non_select():
 
   BigQuery rejects a job-level key for DDL, DML and scripts.
   """
-  credentials = mock.create_autospec(Credentials, instance=True)
+  credentials = mock.create_autospec(
+      Credentials, instance=True, universe_domain="googleapis.com"
+  )
   tool_config = BigQueryToolConfig(
       write_mode=WriteMode.ALLOWED, kms_key_name=_KMS_KEY_NAME
   )
@@ -2758,7 +2828,9 @@ def test_execute_sql_does_not_set_kms_key_for_non_select():
 
 def test_execute_sql_without_kms_key_adds_no_dry_run():
   """Without a KMS key, allowed write mode still makes no dry run."""
-  credentials = mock.create_autospec(Credentials, instance=True)
+  credentials = mock.create_autospec(
+      Credentials, instance=True, universe_domain="googleapis.com"
+  )
   tool_config = BigQueryToolConfig(write_mode=WriteMode.ALLOWED)
   tool_context = mock.create_autospec(ToolContext, instance=True)
 
@@ -2785,7 +2857,9 @@ def test_execute_sql_without_kms_key_adds_no_dry_run():
             lambda settings, tool_context: query_tool.execute_sql(
                 project_id="test-project",
                 query="SELECT * FROM `test-dataset.test-table`",
-                credentials=mock.create_autospec(Credentials, instance=True),
+                credentials=mock.create_autospec(
+                    Credentials, instance=True, universe_domain="googleapis.com"
+                ),
                 settings=settings,
                 tool_context=tool_context,
             ),
@@ -2797,7 +2871,9 @@ def test_execute_sql_without_kms_key_adds_no_dry_run():
                 history_data="SELECT * FROM `test-dataset.test-table`",
                 timestamp_col="ts_col",
                 data_col="data_col",
-                credentials=mock.create_autospec(Credentials, instance=True),
+                credentials=mock.create_autospec(
+                    Credentials, instance=True, universe_domain="googleapis.com"
+                ),
                 settings=settings,
                 tool_context=tool_context,
             ),
@@ -2810,7 +2886,9 @@ def test_execute_sql_without_kms_key_adds_no_dry_run():
                 dimension_id_cols=["dim1", "dim2"],
                 contribution_metric="SUM(metric)",
                 is_test_col="is_test",
-                credentials=mock.create_autospec(Credentials, instance=True),
+                credentials=mock.create_autospec(
+                    Credentials, instance=True, universe_domain="googleapis.com"
+                ),
                 settings=settings,
                 tool_context=tool_context,
             ),
@@ -2822,7 +2900,9 @@ def test_execute_sql_without_kms_key_adds_no_dry_run():
                 history_data="SELECT * FROM `test-dataset.test-table`",
                 times_series_timestamp_col="ts_timestamp",
                 times_series_data_col="ts_data",
-                credentials=mock.create_autospec(Credentials, instance=True),
+                credentials=mock.create_autospec(
+                    Credentials, instance=True, universe_domain="googleapis.com"
+                ),
                 settings=settings,
                 tool_context=tool_context,
             ),
@@ -2871,7 +2951,9 @@ def test_tool_call_doesnt_change_global_settings(mock_validate, tool_call):
             lambda settings, tool_context: query_tool.execute_sql(
                 project_id="test-project",
                 query="SELECT * FROM `test-dataset.test-table`",
-                credentials=mock.create_autospec(Credentials, instance=True),
+                credentials=mock.create_autospec(
+                    Credentials, instance=True, universe_domain="googleapis.com"
+                ),
                 settings=settings,
                 tool_context=tool_context,
             ),
@@ -2883,7 +2965,9 @@ def test_tool_call_doesnt_change_global_settings(mock_validate, tool_call):
                 history_data="SELECT * FROM `test-dataset.test-table`",
                 timestamp_col="ts_col",
                 data_col="data_col",
-                credentials=mock.create_autospec(Credentials, instance=True),
+                credentials=mock.create_autospec(
+                    Credentials, instance=True, universe_domain="googleapis.com"
+                ),
                 settings=settings,
                 tool_context=tool_context,
             ),
@@ -2896,7 +2980,9 @@ def test_tool_call_doesnt_change_global_settings(mock_validate, tool_call):
                 dimension_id_cols=["dim1", "dim2"],
                 contribution_metric="SUM(metric)",
                 is_test_col="is_test",
-                credentials=mock.create_autospec(Credentials, instance=True),
+                credentials=mock.create_autospec(
+                    Credentials, instance=True, universe_domain="googleapis.com"
+                ),
                 settings=settings,
                 tool_context=tool_context,
             ),
@@ -2908,7 +2994,9 @@ def test_tool_call_doesnt_change_global_settings(mock_validate, tool_call):
                 history_data="SELECT * FROM `test-dataset.test-table`",
                 times_series_timestamp_col="ts_timestamp",
                 times_series_data_col="ts_data",
-                credentials=mock.create_autospec(Credentials, instance=True),
+                credentials=mock.create_autospec(
+                    Credentials, instance=True, universe_domain="googleapis.com"
+                ),
                 settings=settings,
                 tool_context=tool_context,
             ),

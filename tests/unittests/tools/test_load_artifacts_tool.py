@@ -15,6 +15,7 @@
 import base64
 import io
 import logging
+import time
 from typing import Any
 from typing import cast
 from unittest import mock
@@ -412,6 +413,176 @@ async def test_load_artifacts_converts_docx_with_custom_namespace_prefix_to_text
   artifact_part = llm_request.contents[-1].parts[1]
   assert artifact_part.inline_data is None
   assert artifact_part.text == 'Hello Custom Prefix'
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ('prefix', 'body_xml', 'expected_text'),
+    [
+        pytest.param(
+            'w',
+            (
+                '<w:p>'
+                '<w:pPr><w:jc w:val="left"/></w:pPr>'
+                '<w:r><w:t xml:space="preserve">The quick </w:t></w:r>'
+                '<w:proofErr w:type="spellStart"/>'
+                '<w:r><w:t>brwn</w:t></w:r>'
+                '<w:proofErr w:type="spellEnd"/>'
+                '<w:r><w:t xml:space="preserve"> fox </w:t></w:r>'
+                '<w:proofErr w:type="gramStart"/>'
+                '<w:r><w:t>jumps</w:t></w:r>'
+                '<w:proofErr w:type="gramEnd"/>'
+                '<w:r><w:t>.</w:t></w:r>'
+                '</w:p>'
+                '<w:p/>'
+                '<w:p w:rsidR="00A1"><w:r><w:t>Second'
+                ' paragraph.</w:t></w:r></w:p>'
+                '<w:p><w:r><w:t>Third paragraph.</w:t></w:r></w:p>'
+            ),
+            'The quick brwn fox jumps.\nSecond paragraph.\nThird paragraph.',
+            id='proofing_marks_and_attributed_paragraph',
+        ),
+        pytest.param(
+            'w',
+            (
+                '<w:p><w:r><w:t>Intro.</w:t></w:r></w:p>'
+                '<w:p\n  w:rsidR="0002">'
+                '<w:permStart w:id="1"/>'
+                '<w:r><w:t xml:space="preserve">Protected </w:t></w:r>'
+                '<w:permEnd w:id="1"/>'
+                '<w:r><w:t>text</w:t></w:r>'
+                '</w:p>'
+                '<w:sectPr><w:pgSz w:w="12240"/></w:sectPr>'
+            ),
+            'Intro.\nProtected text',
+            id='other_p_prefixed_tags_and_multiline_open',
+        ),
+        pytest.param(
+            'ns0',
+            (
+                '<ns0:p>'
+                '<ns0:pPr><ns0:pStyle ns0:val="Heading1"/></ns0:pPr>'
+                '<ns0:r><ns0:t xml:space="preserve">Hello </ns0:t></ns0:r>'
+                '<ns0:proofErr ns0:type="spellStart"/>'
+                '<ns0:r><ns0:t>wrld</ns0:t></ns0:r>'
+                '<ns0:proofErr ns0:type="spellEnd"/>'
+                '</ns0:p>'
+                '<ns0:p ns0:rsidR="00B2"><ns0:r><ns0:t>Next'
+                ' line.</ns0:t></ns0:r></ns0:p>'
+            ),
+            'Hello wrld\nNext line.',
+            id='custom_namespace_prefix_with_proofing_marks',
+        ),
+    ],
+)
+async def test_load_artifacts_keeps_docx_paragraph_whole_at_p_prefixed_tags(
+    prefix: str, body_xml: str, expected_text: str
+):
+  """Tags sharing the paragraph tag prefix do not split a DOCX paragraph."""
+  artifact_name = 'document.docx'
+  ns = 'http://schemas.openxmlformats.org/wordprocessingml/2006/main'
+  xml_doc = (
+      '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n'
+      f'<{prefix}:document xmlns:{prefix}="{ns}">'
+      f'<{prefix}:body>{body_xml}</{prefix}:body>'
+      f'</{prefix}:document>'
+  )
+
+  docx_bytes_io = io.BytesIO()
+  with zipfile.ZipFile(docx_bytes_io, 'w') as zf:
+    zf.writestr('word/document.xml', xml_doc)
+
+  artifact = types.Part(
+      inline_data=types.Blob(
+          data=docx_bytes_io.getvalue(),
+          mime_type=(
+              'application/vnd.openxmlformats-officedocument'
+              '.wordprocessingml.document'
+          ),
+      )
+  )
+
+  tool_context = _StubToolContext({artifact_name: artifact})
+  llm_request = LlmRequest(
+      contents=[
+          types.Content(
+              role='user',
+              parts=[
+                  types.Part(
+                      function_response=types.FunctionResponse(
+                          name='load_artifacts',
+                          response={'artifact_names': [artifact_name]},
+                      )
+                  )
+              ],
+          )
+      ]
+  )
+
+  await load_artifacts_tool.process_llm_request(
+      tool_context=tool_context, llm_request=llm_request
+  )
+
+  artifact_part = llm_request.contents[-1].parts[1]
+  assert artifact_part.inline_data is None
+  assert artifact_part.text == expected_text
+
+
+@pytest.mark.asyncio
+async def test_load_artifacts_docx_ignores_many_unclosed_tags_in_linear_time():
+  """Many unclosed <w:p / <w:t sequences do not cause quadratic backtracking."""
+  artifact_name = 'malformed.docx'
+  xml_doc = (
+      '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n'
+      '<w:document'
+      ' xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+      '<w:body>'
+      '<w:p><w:r><w:t>Still extracted</w:t></w:r></w:p>'
+      + '<w:t ' * 50_000
+      + '<w:p ' * 50_000
+  )
+
+  docx_bytes_io = io.BytesIO()
+  with zipfile.ZipFile(docx_bytes_io, 'w') as zf:
+    zf.writestr('word/document.xml', xml_doc)
+
+  artifact = types.Part(
+      inline_data=types.Blob(
+          data=docx_bytes_io.getvalue(),
+          mime_type=(
+              'application/vnd.openxmlformats-officedocument'
+              '.wordprocessingml.document'
+          ),
+      )
+  )
+  tool_context = _StubToolContext({artifact_name: artifact})
+  llm_request = LlmRequest(
+      contents=[
+          types.Content(
+              role='user',
+              parts=[
+                  types.Part(
+                      function_response=types.FunctionResponse(
+                          name='load_artifacts',
+                          response={'artifact_names': [artifact_name]},
+                      )
+                  )
+              ],
+          )
+      ]
+  )
+
+  start = time.monotonic()
+  await load_artifacts_tool.process_llm_request(
+      tool_context=tool_context, llm_request=llm_request
+  )
+  elapsed = time.monotonic() - start
+
+  artifact_part = llm_request.contents[-1].parts[1]
+  assert artifact_part.inline_data is None
+  assert artifact_part.text == 'Still extracted'
+  # Takes <10 ms with [^<>]* vs. >9 s with lookahead [^>]* or plain [^>]*.
+  assert elapsed < 2.0
 
 
 @pytest.mark.asyncio

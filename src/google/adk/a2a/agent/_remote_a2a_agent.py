@@ -16,7 +16,9 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Mapping
+import copy
 import hashlib
+import http.cookiejar
 import ipaddress
 import json
 import logging
@@ -49,6 +51,7 @@ except ImportError:
 
 from ...agents.base_agent import BaseAgent
 from ...agents.invocation_context import InvocationContext
+from ...agents.llm.task._finish_task_tool import FINISH_TASK_DEFAULT_WRAPPER_KEY
 from ...agents.llm.task._finish_task_tool import FINISH_TASK_ERROR_RESULT
 from ...agents.llm.task._finish_task_tool import FINISH_TASK_SUCCESS_RESULT
 from ...agents.llm.task._finish_task_tool import FINISH_TASK_TOOL_NAME
@@ -59,8 +62,8 @@ from ...auth.auth_credential import AuthCredential
 from ...auth.auth_schemes import AuthScheme
 from ...auth.auth_tool import AuthConfig
 from ...events.event import Event
-from ...flows.llm_flows.context._fencing import _is_other_agent_reply
 from ...flows.llm_flows.context._fencing import _present_other_agent_message
+from ...flows.llm_flows.context._fencing import is_other_agent_reply
 from ...flows.llm_flows.context._fencing import quote_untrusted
 from ...flows.llm_flows.tools._functions import find_matching_function_call
 from ...sessions.session import Session
@@ -69,6 +72,8 @@ from ...utils._agent_mode import AgentMode
 from ...utils._agent_mode import TaskAgentMode
 from ...utils._function_call_names import CLIENT_FUNCTION_CALL_NAMES
 from ...utils._function_call_names import REQUEST_EUC_FUNCTION_CALL_NAME
+from ...utils._schema_utils import annotation_expects_str
+from ...utils.content_utils import extract_text_from_content
 from ...utils.context_utils import Aclosing
 from ..converters._file_uri_policy import DisallowedAction
 from ..converters._file_uri_policy import FileUriPolicy
@@ -762,6 +767,49 @@ def _build_auth_interceptors(
   )
 
 
+class _Clients:
+  """An A2A client and the httpx client it sends through."""
+
+  def __init__(self) -> None:
+    self.a2a_client: A2AClient | None = None
+    self.a2a_client_factory: A2AClientFactory | None = None
+    self.httpx_client: httpx.AsyncClient | None = None
+    self.is_resolved = False
+
+
+class _SharedResolution:
+  """The resolved card and clients of a RemoteA2aAgent and all its clones."""
+
+  def __init__(self) -> None:
+    self.agent_card: AgentCard | None = None
+    self.httpx_client_needs_cleanup = False
+    self.shared_clients = _Clients()
+    self.clients_by_loop: dict[asyncio.AbstractEventLoop, _Clients] = {}
+
+  def clients(self) -> _Clients:
+    """Returns the clients to use on the running event loop."""
+    # Pooled connections are bound to the loop that opened them, and the sync
+    # Runner.run() runs each turn on a fresh loop, so an httpx client the agent
+    # opens itself is kept per loop. A client the caller passed in is shared.
+    if not self.httpx_client_needs_cleanup:
+      return self.shared_clients
+    try:
+      loop = asyncio.get_running_loop()
+    except RuntimeError:
+      return self.shared_clients
+    clients = self.clients_by_loop.get(loop)
+    if clients is None:
+      # A finished loop's connections cannot be closed from another loop, so
+      # its clients are dropped.
+      for old_loop in list(self.clients_by_loop):
+        if old_loop.is_closed():
+          self.clients_by_loop.pop(old_loop, None)
+      clients = self.clients_by_loop.setdefault(
+          loop, copy.copy(self.shared_clients)
+      )
+    return clients
+
+
 class RemoteA2aAgent(BaseAgent):
   """Agent that communicates with a remote A2A agent via A2A client.
 
@@ -792,13 +840,100 @@ class RemoteA2aAgent(BaseAgent):
   task-mode agents, or must be manually implemented on custom A2A servers
   by returning a FunctionResponse named ``finish_task`` with a response
   containing a ``result`` key matching ``"Task completed."`` for success, or
-  ``"Task failed."`` for failure). Additionally, the client's ``output_schema``
-  must be set to mirror the remote agent's output schema to ensure correct
-  output unwrapping. When the remote task fails, is canceled, or cannot be
-  reached, the parent's delegating call receives ``{"error": message}`` and
-  control returns to the parent. ``None`` (default) leaves the agent as a
-  plain ``transfer_to_agent`` target.
+  ``"Task failed."`` for failure). If the matching ``finish_task`` call is
+  never sent, a successful response's output is the non-thought text of the
+  same message: as is for a ``str`` ``output_schema``, as
+  ``{"result": text}`` when ``output_schema`` is unset. Any other
+  ``output_schema`` needs the ``finish_task`` call with its arguments. A
+  ``"Task failed."`` response without the call completes with ``{}``, which
+  fails output validation unless ``output_schema`` is unset or accepts
+  ``{}``. By default, text sent in a ``submitted`` or ``working`` status
+  update is marked as thought, so send it in a message or a ``completed``
+  status update.
+  Additionally, the client's ``output_schema`` must be set to mirror the
+  remote agent's output schema to ensure correct output unwrapping. When the
+  remote task fails, is canceled, or cannot be reached, the parent's
+  delegating call receives ``{"error": message}`` and control returns to the
+  parent. ``None`` (default) leaves the agent as a plain ``transfer_to_agent``
+  target.
   """
+
+  # The agent tree is cloned for every invocation (BaseAgent.clone() is a
+  # shallow model_copy), so the resolved card and clients live on an object
+  # the clones share: the first turn resolves them, and cleanup() on this
+  # instance closes what any clone opened. Deleting one of these attributes
+  # resets it, which unittest.mock.patch.object does on exit.
+  @property
+  def _agent_card(self) -> AgentCard | None:
+    return self._resolution.agent_card
+
+  @_agent_card.setter
+  def _agent_card(self, value: AgentCard | None) -> None:
+    self._resolution.agent_card = value
+
+  @_agent_card.deleter
+  def _agent_card(self) -> None:
+    self._resolution.agent_card = None
+
+  @property
+  def _a2a_client(self) -> A2AClient | None:
+    return self._resolution.clients().a2a_client
+
+  @_a2a_client.setter
+  def _a2a_client(self, value: A2AClient | None) -> None:
+    self._resolution.clients().a2a_client = value
+
+  @_a2a_client.deleter
+  def _a2a_client(self) -> None:
+    self._resolution.clients().a2a_client = None
+
+  @property
+  def _a2a_client_factory(self) -> A2AClientFactory | None:
+    return self._resolution.clients().a2a_client_factory
+
+  @_a2a_client_factory.setter
+  def _a2a_client_factory(self, value: A2AClientFactory | None) -> None:
+    self._resolution.clients().a2a_client_factory = value
+
+  @_a2a_client_factory.deleter
+  def _a2a_client_factory(self) -> None:
+    self._resolution.clients().a2a_client_factory = None
+
+  @property
+  def _httpx_client(self) -> httpx.AsyncClient | None:
+    return self._resolution.clients().httpx_client
+
+  @_httpx_client.setter
+  def _httpx_client(self, value: httpx.AsyncClient | None) -> None:
+    self._resolution.clients().httpx_client = value
+
+  @_httpx_client.deleter
+  def _httpx_client(self) -> None:
+    self._resolution.clients().httpx_client = None
+
+  @property
+  def _httpx_client_needs_cleanup(self) -> bool:
+    return self._resolution.httpx_client_needs_cleanup
+
+  @_httpx_client_needs_cleanup.setter
+  def _httpx_client_needs_cleanup(self, value: bool) -> None:
+    self._resolution.httpx_client_needs_cleanup = value
+
+  @_httpx_client_needs_cleanup.deleter
+  def _httpx_client_needs_cleanup(self) -> None:
+    self._resolution.httpx_client_needs_cleanup = False
+
+  @property
+  def _is_resolved(self) -> bool:
+    return self._resolution.clients().is_resolved
+
+  @_is_resolved.setter
+  def _is_resolved(self, value: bool) -> None:
+    self._resolution.clients().is_resolved = value
+
+  @_is_resolved.deleter
+  def _is_resolved(self) -> None:
+    self._resolution.clients().is_resolved = False
 
   def __init__(
       self,
@@ -836,10 +971,12 @@ class RemoteA2aAgent(BaseAgent):
       agent_card: AgentCard object, URL string, or file path string
       description: Agent description (autopopulated from card if empty)
       httpx_client: Optional shared HTTP client (will create own if not
-        provided) [deprecated] Use a2a_client_factory instead.
+        provided). A caller-supplied client is shared across invocations,
+        including its cookie jar. [deprecated] Use a2a_client_factory instead.
       timeout: HTTP timeout in seconds
       a2a_client_factory: Optional A2AClientFactory object (will create own if
-        not provided)
+        not provided). Any httpx_client configured on it is shared across
+        invocations, including its cookie jar.
       a2a_request_meta_provider: Optional callable that takes InvocationContext
         and A2AMessage and returns a metadata object to attach to the A2A
         request.
@@ -872,20 +1009,20 @@ class RemoteA2aAgent(BaseAgent):
     if agent_card is None:
       raise ValueError("agent_card cannot be None")
 
-    self._agent_card: AgentCard | None = None
+    self._resolution = _SharedResolution()
     self._agent_card_source: str | None = None
-    self._a2a_client: A2AClient | None = None
     # This is stored to support backward compatible usage of class.
     # In future, the client is expected to be present in the factory.
     self._httpx_client = httpx_client
     if a2a_client_factory and a2a_client_factory._config.httpx_client:
       self._httpx_client = a2a_client_factory._config.httpx_client
-    self._httpx_client_needs_cleanup = self._httpx_client is None
     self._timeout = timeout
     self._is_resolved = False
     self._genai_part_converter = genai_part_converter
     self._a2a_part_converter = a2a_part_converter
-    self._a2a_client_factory: A2AClientFactory | None = a2a_client_factory
+    self._a2a_client_factory = a2a_client_factory
+    # Set last: once it is true, the client attributes above are per loop.
+    self._httpx_client_needs_cleanup = self._httpx_client is None
     self._a2a_request_meta_provider = a2a_request_meta_provider
     self._full_history_when_stateless_param = full_history_when_stateless
     self._context_builder = context_builder
@@ -1068,9 +1205,14 @@ class RemoteA2aAgent(BaseAgent):
         )
       # Another caller may have created the client during the await.
       if not self._httpx_client:
+        # Reject all cookies so the client keeps no state between invocations.
+        no_cookies = http.cookiejar.CookieJar(
+            policy=http.cookiejar.DefaultCookiePolicy(allowed_domains=[])
+        )
         self._httpx_client = httpx.AsyncClient(
             timeout=httpx.Timeout(timeout=self._timeout),
             headers=_compat.a2a_version_headers(),
+            cookies=no_cookies,
             **client_cert_kwargs,
         )
         self._httpx_client_needs_cleanup = True
@@ -1607,7 +1749,7 @@ class RemoteA2aAgent(BaseAgent):
       # after it would be too late.
       scrubbed_event = _without_credential_parts(event)
       processed_event: Event | None = scrubbed_event
-      if _is_other_agent_reply(self.name, scrubbed_event):
+      if is_other_agent_reply(self.name, scrubbed_event):
         processed_event = _present_other_agent_message(scrubbed_event)
 
       if (
@@ -2215,17 +2357,28 @@ class RemoteA2aAgent(BaseAgent):
                 else:
                   event.output = args
               else:
-                # A custom A2A server may signal completion with the response
-                # alone and never send the matching call, so there is nothing
-                # to read an output from. The task still finished: leaving the
-                # output unset would read as "still running" and strand the
-                # delegation, so the parent never gets its turn back.
-                event.output = {}
-                logger.warning(
-                    "Could not find finish_task arguments for isolation scope"
-                    " '%s'. Completing the task with an empty output.",
-                    ctx.isolation_scope,
-                )
+                # Without the call, use the text unless the task failed.
+                text_out = ""
+                if any(
+                    fr.name == FINISH_TASK_TOOL_NAME
+                    and (fr.response or {}).get("result")
+                    == FINISH_TASK_SUCCESS_RESULT
+                    for fr in event.get_function_responses()
+                ):
+                  text_out = extract_text_from_content(event.content)
+                if text_out and self.output_schema is None:
+                  event.output = {FINISH_TASK_DEFAULT_WRAPPER_KEY: text_out}
+                elif text_out and annotation_expects_str(self.output_schema):
+                  event.output = text_out
+                else:
+                  # An unset output would strand the delegation.
+                  event.output = {}
+                  logger.warning(
+                      "Could not find finish_task arguments for isolation"
+                      " scope '%s'. Completing the task with an empty"
+                      " output.",
+                      ctx.isolation_scope,
+                  )
               # Yield the semantic output event so the parent runner can capture
               # the final task output and record the tool response in history.
               yield event
@@ -2444,25 +2597,50 @@ class RemoteA2aAgent(BaseAgent):
       if event.error_code is not None and state in self._FAILED_TASK_STATES:
         return False
 
-    text_chunks = [
-        part.text
-        for part in event.content.parts
-        if part.text
-        and not part.thought
-        and not part.function_call
-        and not part.function_response
-    ]
-    if not text_chunks:
+    text = extract_text_from_content(event.content)
+    if not text:
       return False
-    event.output = "".join(text_chunks)
+    event.output = text
     event.node_info.message_as_output = True
     return True
 
   async def cleanup(self) -> None:
     """Clean up resources, especially the HTTP client if owned by this agent."""
-    if self._httpx_client_needs_cleanup and self._httpx_client:
+    if not self._httpx_client_needs_cleanup:
+      return
+    resolution = self._resolution
+    current_loop = asyncio.get_running_loop()
+    owned = [(current_loop, resolution.shared_clients)]
+    owned += list(resolution.clients_by_loop.items())
+    resolution.clients_by_loop.clear()
+    closed: set[int] = set()
+    for loop, clients in owned:
+      client = clients.httpx_client
+      if client is None:
+        continue
+      clients.httpx_client = None
+      # The A2A client sends through the closed transport, so the next turn
+      # builds a new one.
+      clients.a2a_client = None
+      clients.is_resolved = False
+      if id(client) in closed:
+        continue
+      closed.add(id(client))
+      if loop is not current_loop:
+        if loop.is_running():
+          # Its loop is running in another thread, so close it there.
+          asyncio.run_coroutine_threadsafe(client.aclose(), loop)
+        else:
+          # A stopped or closed loop would never run a scheduled close, and
+          # its connections cannot be closed from this loop, so it is dropped.
+          logger.debug(
+              "Dropped HTTP client of agent %s opened on a loop that is not"
+              " running",
+              self.name,
+          )
+        continue
       try:
-        await self._httpx_client.aclose()
+        await client.aclose()
         logger.debug("Closed HTTP client for agent %s", self.name)
       except Exception as e:
         logger.warning(
@@ -2470,5 +2648,3 @@ class RemoteA2aAgent(BaseAgent):
             self.name,
             e,
         )
-      finally:
-        self._httpx_client = None

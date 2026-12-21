@@ -22,12 +22,15 @@ from typing import Optional
 from google.adk.agents.invocation_context import InvocationContext
 from google.adk.agents.llm_agent import LlmAgent
 from google.adk.agents.run_config import RunConfig
+from google.adk.events.event import Event
 from google.adk.features._feature_registry import FeatureName
 from google.adk.features._feature_registry import temporary_feature_override
+from google.adk.flows.llm_flows.prompt._schema import get_structured_model_response
 from google.adk.models._capabilities import LlmCapabilities
 from google.adk.sessions.in_memory_session_service import InMemorySessionService
 from google.adk.tools.set_model_response_tool import SetModelResponseTool
 from google.adk.tools.tool_context import ToolContext
+from google.adk.utils._schema_utils import validate_schema
 from google.genai import types
 from pydantic import BaseModel
 from pydantic import ConfigDict
@@ -114,6 +117,18 @@ class ComplexSchema(BaseModel):
   tags: list[str] = Field(default_factory=list)
   metadata: dict[str, str] = Field(default_factory=dict)
   is_active: bool = True
+
+
+class NoteSchema(BaseModel):
+  """Test schema whose only field is nullable and has no default."""
+
+  note: str | None
+
+
+class ModeSchema(BaseModel):
+  """Test schema whose nullable field has a non-None default."""
+
+  mode: str | None = 'auto'
 
 
 async def _create_invocation_context(agent: LlmAgent) -> InvocationContext:
@@ -372,6 +387,54 @@ async def test_run_async_aliased_schema_accepts_field_names_and_aliases(args):
 
   assert result == {'first_name': 'Ada', 'age_years': 36}
   assert tool_context.actions.set_model_response == result
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ('schema', 'args', 'expected'),
+    [
+        (NoteSchema, {'note': None}, {'note': None}),
+        (list[NoteSchema], {'items': [{'note': None}]}, [{'note': None}]),
+        (ModeSchema, {'mode': None}, {'mode': None}),
+    ],
+    ids=['model', 'list_of_models', 'non_none_default'],
+)
+async def test_run_async_keeps_non_default_none_through_validation(
+    schema, args, expected
+):
+  """A non-default None survives set_model_response and validate_schema."""
+  tool = SetModelResponseTool(schema)
+  agent = LlmAgent(name='test_agent', model='gemini-2.5-flash')
+  invocation_context = await _create_invocation_context(agent)
+  tool_context = ToolContext(invocation_context)
+
+  result = await tool.run_async(args=args, tool_context=tool_context)
+
+  assert result == expected
+  assert tool_context.actions.set_model_response == expected
+
+  function_response_event = Event(
+      author='test_agent',
+      actions=tool_context.actions,
+      content=types.Content(
+          role='user',
+          parts=[
+              types.Part(
+                  function_response=types.FunctionResponse(
+                      name=SetModelResponseTool.NAME,
+                      response=(
+                          result
+                          if isinstance(result, dict)
+                          else {'result': result}
+                      ),
+                  )
+              )
+          ],
+      ),
+  )
+  json_response = get_structured_model_response(function_response_event)
+  assert json_response is not None
+  assert validate_schema(schema, json_response) == expected
 
 
 @pytest.mark.asyncio

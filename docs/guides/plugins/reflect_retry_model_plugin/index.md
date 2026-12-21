@@ -54,7 +54,7 @@ If the model returns a malformed function call, the plugin injects reflection gu
 The plugin hooks two points of the model pipeline exposed by `BasePlugin`:
 
 1. **Tool injection (`before_model_callback`)**: Before each call, it registers an internal `FunctionTool`, `adk_handle_model_error`. This reserved tool lets the plugin express reflection guidance as an ordinary function-call turn the model already understands.
-2. **Response inspection (`after_model_callback`)**: After the model responds, it checks whether the model misused the reserved tool, whether the response is a tracked error (an `error_code` **and** a `finish_reason` in `on_model_errors`), or whether the turn succeeded (which resets that model's counter).
+2. **Response inspection (`after_model_callback`)**: After the model responds, it checks whether the model misused the reserved tool, whether the response is a tracked error (an `error_code` **and** a `finish_reason` in `on_model_errors`), or whether the turn succeeded (which resets that model's counter). Under streaming, partial response chunks (`partial=True`) are ignored so only the completed response counts toward or resets the consecutive retry limit.
 3. **Track and retry**: On a caught failure it increments a per-model counter via `ScopedFailureTracker`. While the count is within `max_retries`, it returns a synthetic `LlmResponse` calling `adk_handle_model_error` with the error details and attempt number — a reflection turn telling the model not to repeat the same call.
 4. **Exhaustion**: Once the count exceeds `max_retries`, it either raises `RuntimeError` or returns the original failed response, depending on `throw_exception_if_retry_exceeded`.
 
@@ -115,6 +115,7 @@ retry_plugin = ReflectAndRetryModelPlugin(
 - **Depends on function calling**: Reflection guidance is delivered as a synthetic function call, so models without tool-calling support can't use it.
 - **Model-level failures only**: For tool failures use `ReflectAndRetryToolPlugin`.
 - **Requires an `LlmAgent`** with a resolvable model, or it raises `ValueError`.
+- **Streaming nuances**: Under progressive SSE streaming (the default), SSE consumers still observe the transient `partial=True` error chunk before reflection triggers on the completed response. Non-progressive SSE (`ADK_DISABLE_PROGRESSIVE_SSE_STREAMING=1`) can still emit duplicate completed error frames when a stream ends in an error chunk.
 
 ## Related samples
 

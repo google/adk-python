@@ -67,6 +67,7 @@ from google.adk.agents.invocation_context import InvocationContext
 from google.adk.agents.llm.task._finish_task_tool import FINISH_TASK_ERROR_RESULT
 from google.adk.agents.llm.task._finish_task_tool import FINISH_TASK_SUCCESS_RESULT
 from google.adk.agents.llm.task._finish_task_tool import FINISH_TASK_TOOL_NAME
+from google.adk.agents.llm_agent import LlmAgent
 from google.adk.agents.remote_a2a_agent import A2A_METADATA_PREFIX
 from google.adk.agents.remote_a2a_agent import AgentCardResolutionError
 from google.adk.agents.remote_a2a_agent import RemoteA2aAgent
@@ -79,6 +80,7 @@ from google.adk.events.event_actions import EventActions
 from google.adk.flows.llm_flows.context._fencing import QUOTED_CONTENT_BEGIN
 from google.adk.flows.llm_flows.context._fencing import QUOTED_CONTENT_END
 from google.adk.flows.llm_flows.tools._functions import REQUEST_EUC_FUNCTION_CALL_NAME
+from google.adk.platform.thread import create_thread
 from google.adk.sessions.base_session_service import BaseSessionService
 from google.adk.sessions.session import Session
 from google.adk.utils import _mtls_utils
@@ -551,6 +553,45 @@ class TestRemoteA2aAgentResolution:
 
     try:
       assert all(client is clients[0] for client in clients)
+    finally:
+      await agent.cleanup()
+
+  @pytest.mark.asyncio
+  async def test_ensure_httpx_client_does_not_persist_cookies(self):
+    """The self-created client ignores Set-Cookie and keeps explicit headers."""
+    agent = RemoteA2aAgent(
+        name="test_agent", agent_card=create_test_agent_card()
+    )
+    seen_cookies: list[str | None] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+      seen_cookies.append(request.headers.get("cookie"))
+      headers = (
+          {"set-cookie": "sid=session-1; Path=/; HttpOnly"}
+          if len(seen_cookies) == 1
+          else {}
+      )
+      return httpx.Response(200, json={"ok": True}, headers=headers)
+
+    client = await agent._ensure_httpx_client()
+    try:
+      with patch.object(
+          client,
+          "_transport_for_url",
+          return_value=httpx.MockTransport(handler),
+      ):
+        url = "https://example.com/a2a"
+        await client.send(client.build_request("POST", url, json={}))
+        await client.send(client.build_request("POST", url, json={}))
+        await client.send(
+            client.build_request(
+                "POST", url, json={}, headers={"Cookie": "explicit=1"}
+            )
+        )
+        await client.send(client.build_request("POST", url, json={}))
+
+      assert seen_cookies == [None, None, "explicit=1", None]
+      assert len(client.cookies.jar) == 0
     finally:
       await agent.cleanup()
 
@@ -6661,6 +6702,10 @@ class _TestSingleFieldOutput(BaseModel):
   result: str
 
 
+class _TestAnswerOutput(BaseModel):
+  answer: str
+
+
 class TestRemoteA2aAgentTaskModeOutputUnwrapping:
   """Test that RemoteA2aAgent correctly unwraps task output based on schema."""
 
@@ -6767,6 +6812,176 @@ class TestRemoteA2aAgentTaskModeOutputUnwrapping:
             # The first yielded event should be the one modified with output
             success_event = events[0]
             assert success_event.output == expected_output
+
+  async def _run_with_response_only_finish_task(
+      self,
+      output_schema,
+      text_parts,
+      result=FINISH_TASK_SUCCESS_RESULT,
+      status_state=None,
+  ):
+    """Returns the event of a finish_task response sent without its call.
+
+    ``status_state=None`` sends a bare message, otherwise a status update.
+    """
+    agent = RemoteA2aAgent(
+        name="test_agent",
+        agent_card=create_test_agent_card(),
+        mode="task",
+        output_schema=output_schema,
+    )
+
+    mock_context = Mock(spec=InvocationContext)
+    mock_context.session = Mock(spec=Session)
+    mock_context.session.events = [_make_dummy_task_trigger_event()]
+    mock_context.session.state = {}
+    mock_context.agent_states = {}
+    mock_context.end_of_agents = {}
+    mock_context.isolation_scope = "task-1"
+    mock_context.invocation_id = "invocation-123"
+    mock_context.branch = "main"
+
+    fr_part = _compat.make_data_part(
+        data={
+            "name": FINISH_TASK_TOOL_NAME,
+            "response": {"result": result},
+            "id": "ft-1",
+        },
+        metadata={"adk_type": "function_response"},
+    )
+    message = A2AMessage(
+        message_id="m-fr",
+        role=_compat.ROLE_AGENT,
+        parts=text_parts + [fr_part],
+        context_id="context-123",
+    )
+    if status_state is None:
+      stream_item = _make_stream_message(message)
+    else:
+      status = _compat.make_task_status(status_state, message=message)
+      update = _compat.make_task_status_update_event(
+          task_id="task-123",
+          context_id="context-123",
+          status=status,
+          final=status_state == _compat.TS_COMPLETED,
+      )
+      if _compat.IS_A2A_V1:
+        from a2a.types import StreamResponse
+
+        stream_item = StreamResponse(status_update=update)
+      else:
+        task = _compat.make_task(
+            id="task-123", status=status, context_id="context-123"
+        )
+        stream_item = (task, update)
+    mock_a2a_client = Mock()
+    mock_send_message = AsyncMock()
+    mock_send_message.__aiter__.return_value = [stream_item]
+    mock_a2a_client.send_message.return_value = mock_send_message
+    agent._a2a_client = mock_a2a_client
+
+    with patch.object(
+        agent, "_ensure_resolved", AsyncMock(return_value=mock_a2a_client)
+    ):
+      with patch.object(
+          agent, "_construct_message_parts_from_session"
+      ) as mock_construct:
+        mock_construct.return_value = (
+            [_compat.make_text_part("dummy_input")],
+            "context-123",
+        )
+        events = [ev async for ev in agent._run_async_impl(mock_context)]
+
+    fr_events = [ev for ev in events if ev.get_function_responses()]
+    assert len(fr_events) == 1
+    return fr_events[0]
+
+  @pytest.mark.parametrize(
+      "output_schema, expected_output",
+      [
+          (str, "17 * 23 = 391"),
+          (str | None, "17 * 23 = 391"),
+          (None, {"result": "17 * 23 = 391"}),
+      ],
+      ids=["str_schema", "optional_str_schema", "default_schema"],
+  )
+  @pytest.mark.asyncio
+  async def test_finish_task_response_only_uses_final_text(
+      self, output_schema, expected_output
+  ):
+    """A finish_task response with no matching call outputs the event's text."""
+    fr_event = await self._run_with_response_only_finish_task(
+        output_schema, [_compat.make_text_part("17 * 23 = 391")]
+    )
+
+    assert fr_event.output == expected_output
+
+  @pytest.mark.parametrize(
+      "status_state, expected_output",
+      [
+          (_compat.TS_COMPLETED, "17 * 23 = 391"),
+          (_compat.TS_WORKING, {}),
+      ],
+      ids=["completed_status", "working_status"],
+  )
+  @pytest.mark.asyncio
+  async def test_finish_task_response_only_in_status_update(
+      self, status_state, expected_output
+  ):
+    """A status update's text is the output when completed, not when working."""
+    fr_event = await self._run_with_response_only_finish_task(
+        str,
+        [_compat.make_text_part("17 * 23 = 391")],
+        status_state=status_state,
+    )
+
+    assert fr_event.output == expected_output
+
+  @pytest.mark.parametrize(
+      "output_schema, text_parts, result",
+      [
+          (str, [], FINISH_TASK_SUCCESS_RESULT),
+          (
+              _TestAnswerOutput,
+              [_compat.make_text_part("17 * 23 = 391")],
+              FINISH_TASK_SUCCESS_RESULT,
+          ),
+          (
+              _TestAnswerOutput | None,
+              [_compat.make_text_part("17 * 23 = 391")],
+              FINISH_TASK_SUCCESS_RESULT,
+          ),
+          (
+              list[str],
+              [_compat.make_text_part("17 * 23 = 391")],
+              FINISH_TASK_SUCCESS_RESULT,
+          ),
+          (
+              str,
+              [_compat.make_text_part("could not compute")],
+              FINISH_TASK_ERROR_RESULT,
+          ),
+      ],
+      ids=[
+          "no_text",
+          "object_schema",
+          "optional_object_schema",
+          "list_schema",
+          "failed_task",
+      ],
+  )
+  @pytest.mark.asyncio
+  async def test_finish_task_response_only_outputs_empty(
+      self, output_schema, text_parts, result, caplog
+  ):
+    """A finish_task response with no call and no usable text outputs {}."""
+    with caplog.at_level("WARNING"):
+      fr_event = await self._run_with_response_only_finish_task(
+          output_schema, text_parts, result
+      )
+
+    assert fr_event.output == {}
+    assert "Could not find finish_task arguments" in caplog.text
 
   @pytest.mark.asyncio
   async def test_output_unwrapping_integration_with_history(self):
@@ -9451,6 +9666,179 @@ async def test_after_request_metadata_overrides_are_preserved():
     assert turn[-1].custom_metadata["a2a:task_id"] == "caller-task"
     assert turn[-1].custom_metadata["a2a:context_id"] == "caller-context"
     assert turn[-1].custom_metadata["a2a:response"]["id"] == "currency-task"
+
+
+class TestRemoteA2aAgentClonesShareResolution:
+  """The agent tree is cloned per invocation, so clones share resolution."""
+
+  _CARD_URL = "https://example.com/.well-known/agent-card.json"
+
+  @pytest.mark.asyncio
+  async def test_card_is_fetched_once_across_turns(self):
+    from tests.unittests import testing_utils
+
+    remote = RemoteA2aAgent(name="remote", agent_card=self._CARD_URL)
+    root = LlmAgent(
+        name="root",
+        model=testing_utils.MockModel.create(responses=["ok", "ok", "ok"]),
+        sub_agents=[remote],
+    )
+    runner = testing_utils.InMemoryRunner(root_agent=root)
+    resolve = AsyncMock(return_value=create_test_agent_card())
+
+    with patch.object(RemoteA2aAgent, "_resolve_agent_card", resolve):
+      for _ in range(3):
+        await runner.run_async(testing_utils.get_user_content("hi"))
+
+    assert resolve.await_count == 1
+    assert remote._agent_card is not None
+    await remote.cleanup()
+
+  @pytest.mark.asyncio
+  async def test_clones_reuse_one_card_and_client(self):
+    agent = RemoteA2aAgent(name="remote", agent_card=self._CARD_URL)
+    resolve = AsyncMock(return_value=create_test_agent_card())
+
+    with patch.object(RemoteA2aAgent, "_resolve_agent_card", resolve):
+      first = await agent.clone()._ensure_resolved()
+      second = await agent.clone()._ensure_resolved()
+
+    try:
+      assert first is second
+      assert resolve.await_count == 1
+      assert agent._agent_card is not None
+      assert agent._httpx_client is not None
+    finally:
+      await agent.cleanup()
+
+  @pytest.mark.asyncio
+  async def test_cleanup_closes_client_created_by_clone(self):
+    agent = RemoteA2aAgent(name="remote", agent_card=self._CARD_URL)
+    clone = agent.clone()
+    with patch.object(
+        RemoteA2aAgent,
+        "_resolve_agent_card",
+        AsyncMock(return_value=create_test_agent_card()),
+    ):
+      await clone._ensure_resolved()
+    client = clone._httpx_client
+
+    await agent.cleanup()
+
+    assert client.is_closed
+    assert clone._httpx_client is None
+
+  @pytest.mark.asyncio
+  async def test_resolving_after_cleanup_opens_a_new_client(self):
+    agent = RemoteA2aAgent(name="remote", agent_card=self._CARD_URL)
+    with patch.object(
+        RemoteA2aAgent,
+        "_resolve_agent_card",
+        AsyncMock(return_value=create_test_agent_card()),
+    ):
+      first = await agent.clone()._ensure_resolved()
+      await agent.cleanup()
+      second = await agent.clone()._ensure_resolved()
+
+    try:
+      assert second is not first
+      assert not agent._httpx_client.is_closed
+    finally:
+      await agent.cleanup()
+
+  def test_client_opened_on_a_finished_loop_is_replaced(self):
+    agent = RemoteA2aAgent(name="remote", agent_card=self._CARD_URL)
+    resolve = AsyncMock(return_value=create_test_agent_card())
+
+    async def first_turn():
+      return await agent.clone()._ensure_resolved(), agent._httpx_client
+
+    async def second_turn():
+      try:
+        return await agent.clone()._ensure_resolved(), agent._httpx_client
+      finally:
+        await agent.cleanup()
+
+    with patch.object(RemoteA2aAgent, "_resolve_agent_card", resolve):
+      first, first_httpx = asyncio.run(first_turn())
+      second, second_httpx = asyncio.run(second_turn())
+
+    assert second is not first
+    assert second_httpx is not first_httpx
+    assert second_httpx.is_closed
+    assert resolve.await_count == 1
+
+  def test_each_running_loop_keeps_its_own_client(self):
+    agent = RemoteA2aAgent(name="remote", agent_card=self._CARD_URL)
+    loop_a = asyncio.new_event_loop()
+    loop_b = asyncio.new_event_loop()
+    thread_b = create_thread(target=loop_b.run_forever)
+    thread_b.start()
+
+    async def turn():
+      return await agent.clone()._ensure_resolved(), agent._httpx_client
+
+    def run_on_b(coro):
+      return asyncio.run_coroutine_threadsafe(coro, loop_b).result(timeout=5)
+
+    try:
+      with patch.object(
+          RemoteA2aAgent,
+          "_resolve_agent_card",
+          AsyncMock(return_value=create_test_agent_card()),
+      ):
+        a2a_a, httpx_a = loop_a.run_until_complete(turn())
+        a2a_b, httpx_b = run_on_b(turn())
+        a2a_a_again, httpx_a_again = loop_a.run_until_complete(turn())
+
+      assert httpx_b is not httpx_a
+      assert a2a_b is not a2a_a
+      assert httpx_a_again is httpx_a
+      assert a2a_a_again is a2a_a
+
+      loop_a.run_until_complete(agent.cleanup())
+      run_on_b(asyncio.sleep(0.1))
+      assert httpx_a.is_closed
+      assert httpx_b.is_closed
+    finally:
+      loop_b.call_soon_threadsafe(loop_b.stop)
+      thread_b.join(timeout=5)
+      loop_a.close()
+      loop_b.close()
+
+  def test_cleanup_schedules_nothing_on_a_stopped_loop(self):
+    agent = RemoteA2aAgent(name="remote", agent_card=self._CARD_URL)
+    loop_a = asyncio.new_event_loop()
+    loop_b = asyncio.new_event_loop()
+
+    httpx_b = None
+
+    async def turn():
+      return await agent.clone()._ensure_resolved(), agent._httpx_client
+
+    try:
+      with patch.object(
+          RemoteA2aAgent,
+          "_resolve_agent_card",
+          AsyncMock(return_value=create_test_agent_card()),
+      ):
+        loop_a.run_until_complete(turn())
+        a2a_b, httpx_b = loop_b.run_until_complete(turn())
+
+        loop_a.run_until_complete(agent.cleanup())
+        loop_b.run_until_complete(asyncio.sleep(0.1))
+        assert not httpx_b.is_closed
+
+        a2a_b_again, httpx_b_again = loop_b.run_until_complete(turn())
+        assert a2a_b_again is not a2a_b
+        assert httpx_b_again is not httpx_b
+        loop_b.run_until_complete(agent.cleanup())
+        assert httpx_b_again.is_closed
+    finally:
+      if httpx_b is not None:
+        loop_b.run_until_complete(httpx_b.aclose())
+      loop_a.close()
+      loop_b.close()
 
 
 def _failed_task_stream(*, streaming, use_v2, text):

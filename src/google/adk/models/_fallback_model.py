@@ -70,7 +70,15 @@ whatever happens to be there is what made ``tools_dict`` crash the wrapper, and
 a private attribute added later could hold a lock or a session just as easily.
 """
 
-_UNSNAPSHOTTED_PRIVATE: tuple[str, ...] = ()
+_UNSNAPSHOTTED_PRIVATE: tuple[str, ...] = (
+    # Set by tools before the model runs; models only read it.
+    '_fenced_tool_names',
+    # Immutable str | None set by the flow before the call; models only read it.
+    '_session_id',
+    # Per-step cache of resolved BaseLlm instances; models never edit it, and a
+    # BaseLlm holds transport clients that cannot be deep-copied.
+    '_resolved_models',
+)
 """The private attributes of ``LlmRequest`` a rollback deliberately leaves.
 
 Somewhere for an attribute that must not be copied — one holding a lock, a
@@ -261,6 +269,7 @@ class FallbackModel(BaseLlm):
       502,  # Bad gateway.
       503,  # Service unavailable.
       504,  # Gateway timeout.
+      529,  # Overloaded.
   })
   """HTTP status codes that move the request on to the next model by default.
 

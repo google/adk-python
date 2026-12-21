@@ -25,8 +25,8 @@ from ...agents.base_agent import BaseAgent
 from ...agents.context import Context
 from .._base_node import BaseNode
 from .._node_status import NodeStatus
-from ._rehydration_utils import _ChildScanState
 from ._rehydration_utils import _process_rehydrated_output
+from ._rehydration_utils import ChildScanState
 
 if TYPE_CHECKING:
   from .._dynamic_node_scheduler import DynamicNodeRun
@@ -58,7 +58,7 @@ class InterceptionResult:
 def check_interception(
     *,
     node: BaseNode,
-    recovered: _ChildScanState | None = None,
+    recovered: ChildScanState | None = None,
     current_run: DynamicNodeRun | None = None,
 ) -> InterceptionResult:
   """Determine if a node execution should be intercepted based on history."""

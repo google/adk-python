@@ -22,6 +22,11 @@ from unittest.mock import MagicMock
 from unittest.mock import patch
 
 from authlib.common.errors import AuthlibBaseError
+from authlib.integrations.requests_client import OAuth2Session
+from fastapi.openapi.models import OAuth2
+from fastapi.openapi.models import OAuthFlowAuthorizationCode
+from fastapi.openapi.models import OAuthFlowClientCredentials
+from fastapi.openapi.models import OAuthFlows
 from google.adk.agents.invocation_context import InvocationContext
 from google.adk.agents.llm_agent import LlmAgent
 from google.adk.auth.auth_credential import AuthCredential
@@ -32,6 +37,8 @@ from google.adk.auth.auth_credential import OAuth2Auth
 from google.adk.auth.auth_credential import ServiceAccount
 from google.adk.auth.auth_schemes import AuthScheme
 from google.adk.auth.auth_schemes import CustomAuthScheme
+from google.adk.auth.auth_schemes import OpenIdConnectWithConfig
+from google.adk.auth.exchanger.base_credential_exchanger import CredentialExchangeError
 from google.adk.auth.refresher.oauth2_credential_refresher import OAuth2CredentialRefresher
 from google.adk.events.event import Event
 from google.adk.sessions.in_memory_session_service import InMemorySessionService
@@ -284,7 +291,9 @@ async def test_openid_connect_with_auth_response(
       auth_type=AuthCredentialTypes.OPEN_ID_CONNECT,
       oauth2=OAuth2Auth(auth_response_uri='test_auth_response_uri'),
   )
-  mock_auth_handler.get_auth_response.return_value = returned_credential
+  mock_auth_handler._get_auth_response_async = AsyncMock(
+      return_value=returned_credential
+  )
   mock_auth_handler_path = 'google.adk.auth.auth_handler.AuthHandler'
   monkeypatch.setattr(
       mock_auth_handler_path, lambda *args, **kwargs: mock_auth_handler
@@ -307,7 +316,127 @@ async def test_openid_connect_with_auth_response(
       openid_connect_scheme, openid_connect_credential
   )
   assert stored_credential == returned_credential
-  mock_auth_handler.get_auth_response.assert_called_once()
+  mock_auth_handler._get_auth_response_async.assert_awaited_once_with(
+      tool_context.state, lock_scope=('test', '123', '123')
+  )
+
+
+@pytest.mark.asyncio
+async def test_openid_connect_exchange_does_not_block_the_event_loop(
+    openid_connect_scheme, openid_connect_credential, monkeypatch
+):
+  """Test that redeeming the auth code does not freeze the event loop.
+
+  The token request has to be awaited rather than run on the calling thread,
+  otherwise a slow token endpoint stalls every other request served by the
+  same event loop.
+  """
+  stored = openid_connect_credential.model_copy(deep=True)
+  stored.oauth2.client_secret = None
+  stored.oauth2.auth_code = 'auth-code'
+  stored.oauth2.auth_response_uri = 'test.com?code=auth-code'
+
+  tool_context = create_mock_tool_context()
+  handler = ToolAuthHandler(
+      tool_context,
+      openid_connect_scheme,
+      openid_connect_credential,
+  )
+  auth_config = handler._build_auth_config()
+  tool_context.state['temp:' + auth_config.credential_key] = stored
+
+  mock_client = MagicMock()
+
+  def slow_fetch_token(*args, **kwargs):
+    time.sleep(0.5)
+    return {'access_token': 'slow_access_token', 'token_type': 'bearer'}
+
+  mock_client.fetch_token.side_effect = slow_fetch_token
+  monkeypatch.setattr(
+      'google.adk.auth.oauth2_credential_util.OAuth2Session',
+      lambda *args, **kwargs: mock_client,
+  )
+
+  ticks = 0
+  done = False
+
+  async def ticker():
+    nonlocal ticks
+    while not done:
+      await asyncio.sleep(0.01)
+      ticks += 1
+
+  ticker_task = asyncio.create_task(ticker())
+  await asyncio.sleep(0)
+  try:
+    result = await handler.prepare_auth_credentials()
+  finally:
+    done = True
+    await ticker_task
+
+  assert result.state == 'done'
+  assert result.auth_credential.http.credentials.token == 'slow_access_token'
+  # The loop kept running while the token request was in flight. A blocking
+  # exchange leaves a single tick, the one that ran before it started.
+  assert ticks > 1
+
+
+@pytest.mark.asyncio
+async def test_concurrent_tool_calls_in_one_session_redeem_the_code_once(
+    openid_connect_scheme, openid_connect_credential, monkeypatch
+):
+  """Two tool calls of one invocation must not both redeem the same code."""
+  stored = openid_connect_credential.model_copy(deep=True)
+  stored.oauth2.client_secret = None
+  stored.oauth2.auth_code = 'auth-code'
+  stored.oauth2.auth_response_uri = 'test.com?code=auth-code'
+
+  first_context = create_mock_tool_context()
+  second_context = ToolContext(
+      function_call_id='test-fc-id-2',
+      invocation_context=first_context._invocation_context,
+  )
+  first_handler = ToolAuthHandler(
+      first_context, openid_connect_scheme, openid_connect_credential
+  )
+  second_handler = ToolAuthHandler(
+      second_context, openid_connect_scheme, openid_connect_credential
+  )
+  auth_config = first_handler._build_auth_config()
+  first_context.state['temp:' + auth_config.credential_key] = stored
+
+  token_calls = []
+  exchanging = threading.Event()
+  release = threading.Event()
+
+  def fetch_token(*args, **kwargs):
+    call_index = len(token_calls)
+    token_calls.append(kwargs)
+    if call_index:
+      raise ValueError('invalid_grant: code already used')
+    exchanging.set()
+    release.wait(timeout=10)
+    return {'access_token': 'access_token', 'token_type': 'bearer'}
+
+  mock_client = MagicMock()
+  mock_client.fetch_token.side_effect = fetch_token
+  monkeypatch.setattr(
+      'google.adk.auth.oauth2_credential_util.OAuth2Session',
+      lambda *args, **kwargs: mock_client,
+  )
+
+  first_task = asyncio.create_task(first_handler.prepare_auth_credentials())
+  try:
+    assert await asyncio.to_thread(exchanging.wait, 10)
+    second_task = asyncio.create_task(second_handler.prepare_auth_credentials())
+    await asyncio.sleep(0.05)
+  finally:
+    release.set()
+  first, second = await asyncio.gather(first_task, second_task)
+
+  assert len(token_calls) == 1
+  assert first.auth_credential.http.credentials.token == 'access_token'
+  assert second.auth_credential.http.credentials.token == 'access_token'
 
 
 @pytest.mark.asyncio
@@ -2086,7 +2215,8 @@ def test_request_credential_without_tool_context_raises(
     handler._request_credential()
 
 
-def test_get_auth_response_without_tool_context_raises(
+@pytest.mark.asyncio
+async def test_get_auth_response_without_tool_context_raises(
     openid_connect_scheme, openid_connect_credential
 ):
   handler = ToolAuthHandler(
@@ -2094,7 +2224,7 @@ def test_get_auth_response_without_tool_context_raises(
   )
 
   with pytest.raises(ValueError, match='tool_context is required'):
-    handler._get_auth_response()
+    await handler._get_auth_response()
 
 
 def test_external_exchange_required_oauth2_type_without_oauth2_raises(
@@ -2369,3 +2499,693 @@ async def test_stored_oauth2_rotated_rt_not_hijacked_by_raw_service_account(
     mock_evict.assert_not_called()
     exchanger.exchange_credential.assert_not_called()
     assert tool_context.state[handler._refresh_budget_key()] == 1
+
+
+def _cc_token(access_token: str, **extra: object) -> dict[str, object]:
+  """Builds a mock authlib OAuth2Token payload with a persisted expiry."""
+  return {
+      'access_token': access_token,
+      'token_type': 'Bearer',
+      'expires_at': int(time.time()) + 3600,
+      'expires_in': 3600,
+      **extra,
+  }
+
+
+def _make_client_credentials_handler(
+    *,
+    with_tool_context: bool = True,
+    access_token: str | None = None,
+) -> tuple[OAuth2, AuthCredential, ToolContext | None, ToolAuthHandler]:
+  """Builds a client_credentials-only scheme, credential, context, and handler."""
+  scheme = OAuth2(
+      flows=OAuthFlows(
+          clientCredentials=OAuthFlowClientCredentials(
+              tokenUrl='https://example.com/token', scopes={}
+          )
+      )
+  )
+  credential = AuthCredential(
+      auth_type=AuthCredentialTypes.OAUTH2,
+      oauth2=OAuth2Auth(
+          client_id='cid',
+          client_secret='csecret',
+          access_token=access_token,
+      ),
+  )
+  tool_context: ToolContext | None = None
+  if with_tool_context:
+    tool_context = create_mock_tool_context()
+    tool_context.request_credential = MagicMock(
+        wraps=tool_context.request_credential
+    )
+  handler = ToolAuthHandler.from_tool_context(tool_context, scheme, credential)
+  return scheme, credential, tool_context, handler
+
+
+@pytest.mark.asyncio
+async def test_oauth2_client_credentials_no_interactive_auth():
+  """client_credentials grant exchanges tokens without user interaction."""
+  scheme, credential, tool_context, handler = _make_client_credentials_handler()
+
+  mock_session = create_autospec(OAuth2Session, instance=True)
+  mock_session.fetch_token.return_value = _cc_token('cc_access_token')
+
+  with patch(
+      'google.adk.auth.exchanger.oauth2_credential_exchanger.create_oauth2_session',
+      return_value=(mock_session, 'https://example.com/token'),
+  ):
+    result = await handler.prepare_auth_credentials()
+
+  tool_context.request_credential.assert_not_called()
+  assert result.state == 'done'
+  assert result.auth_credential.auth_type == AuthCredentialTypes.HTTP
+  assert result.auth_credential.http.scheme == 'bearer'
+  assert result.auth_credential.http.credentials.token == 'cc_access_token'
+  stored = handler.credential_store.get_credential(scheme, credential)
+  assert stored.oauth2.access_token == 'cc_access_token'
+  assert stored.oauth2.client_secret is None
+
+
+@pytest.mark.asyncio
+async def test_oauth2_client_credentials_skips_auth_response():
+  """App-only grants ignore client-supplied auth responses in session state."""
+  scheme, credential, tool_context, handler = _make_client_credentials_handler()
+  client_supplied = AuthCredential(
+      auth_type=AuthCredentialTypes.OAUTH2,
+      oauth2=OAuth2Auth(
+          client_id='cid',
+          client_secret='csecret',
+          access_token='client_supplied_token',
+      ),
+  )
+
+  mock_session = create_autospec(OAuth2Session, instance=True)
+  mock_session.fetch_token.return_value = _cc_token('minted_cc_token')
+
+  with (
+      patch.object(
+          tool_context,
+          '_get_auth_response_async',
+          new_callable=AsyncMock,
+          return_value=client_supplied,
+      ) as mock_get_auth_response,
+      patch(
+          'google.adk.auth.exchanger.oauth2_credential_exchanger.create_oauth2_session',
+          return_value=(mock_session, 'https://example.com/token'),
+      ),
+  ):
+    result = await handler.prepare_auth_credentials()
+
+  mock_get_auth_response.assert_not_called()
+  assert result.state == 'done'
+  assert result.auth_credential.http.credentials.token == 'minted_cc_token'
+  stored = handler.credential_store.get_credential(scheme, credential)
+  assert stored.oauth2.access_token == 'minted_cc_token'
+  assert stored.oauth2.client_secret is None
+
+
+@pytest.mark.parametrize(
+    ('fetch_side_effect', 'fetch_return_value'),
+    [
+        pytest.param(
+            Exception('token endpoint down'), None, id='endpoint_exception'
+        ),
+        pytest.param(None, {'message': 'forbidden'}, id='tokenless_response'),
+    ],
+)
+@pytest.mark.parametrize('with_tool_context', [True, False])
+@pytest.mark.asyncio
+async def test_oauth2_client_credentials_exchange_failure_raises(
+    fetch_side_effect, fetch_return_value, with_tool_context
+):
+  """A failed CC exchange raises CredentialExchangeError without prompting."""
+  scheme, credential, tool_context, handler = _make_client_credentials_handler(
+      with_tool_context=with_tool_context
+  )
+
+  mock_session = create_autospec(OAuth2Session, instance=True)
+  if fetch_side_effect is not None:
+    mock_session.fetch_token.side_effect = fetch_side_effect
+  else:
+    mock_session.fetch_token.return_value = fetch_return_value
+
+  with (
+      patch(
+          'google.adk.auth.exchanger.oauth2_credential_exchanger.create_oauth2_session',
+          return_value=(mock_session, 'https://example.com/token'),
+      ),
+      pytest.raises(CredentialExchangeError),
+  ):
+    await handler.prepare_auth_credentials()
+
+  mock_session.fetch_token.assert_called_once()
+  if tool_context is not None:
+    tool_context.request_credential.assert_not_called()
+    assert handler.credential_store.get_credential(scheme, credential) is None
+
+
+@pytest.mark.asyncio
+async def test_oauth2_client_credentials_with_auth_code_stays_interactive():
+  """A scheme also offering authorizationCode keeps the interactive login."""
+  scheme = OAuth2(
+      flows=OAuthFlows(
+          clientCredentials=OAuthFlowClientCredentials(
+              tokenUrl='https://example.com/token', scopes={}
+          ),
+          authorizationCode=OAuthFlowAuthorizationCode(
+              authorizationUrl='https://example.com/auth',
+              tokenUrl='https://example.com/token',
+              scopes={},
+          ),
+      )
+  )
+  credential = AuthCredential(
+      auth_type=AuthCredentialTypes.OAUTH2,
+      oauth2=OAuth2Auth(client_id='cid', client_secret='csecret'),
+  )
+
+  tool_context = create_mock_tool_context()
+  tool_context.request_credential = create_autospec(
+      tool_context.request_credential
+  )
+
+  handler = ToolAuthHandler.from_tool_context(tool_context, scheme, credential)
+  with patch(
+      'google.adk.auth.exchanger.oauth2_credential_exchanger.create_oauth2_session',
+      autospec=True,
+  ) as mock_create_session:
+    result = await handler.prepare_auth_credentials()
+
+  mock_create_session.assert_not_called()
+  tool_context.request_credential.assert_called_once()
+  assert result.state == 'pending'
+
+
+@pytest.mark.asyncio
+async def test_oauth2_client_credentials_leaves_tool_credential_untouched():
+  """The exchange leaves handler.auth_credential and the store key intact."""
+  scheme, credential, tool_context, handler = _make_client_credentials_handler()
+
+  mock_session = create_autospec(OAuth2Session, instance=True)
+  mock_session.fetch_token.side_effect = [
+      _cc_token('cc_access_token', id_token='cc_id_token'),
+      _cc_token('cc_refreshed_token'),
+  ]
+
+  with patch(
+      'google.adk.auth.exchanger.oauth2_credential_exchanger.create_oauth2_session',
+      return_value=(mock_session, 'https://example.com/token'),
+  ):
+    result = await handler.prepare_auth_credentials()
+    second_handler = ToolAuthHandler.from_tool_context(
+        tool_context, scheme, credential
+    )
+    second_result = await second_handler.prepare_auth_credentials()
+    recovery = await handler.handle_unauthorized_error()
+
+  assert result.state == 'done'
+  assert credential.oauth2.access_token is None
+  assert handler.auth_credential.oauth2.access_token is None
+  assert handler.auth_credential.oauth2.id_token is None
+  assert second_result.state == 'done'
+  assert (
+      second_result.auth_credential.http.credentials.token == 'cc_access_token'
+  )
+  assert recovery == 'refreshed'
+  assert mock_session.fetch_token.call_count == 2
+
+
+@pytest.mark.asyncio
+async def test_oauth2_client_credentials_expired_token_remints_in_prepare():
+  """An expired stored CC token without a refresh token re-mints on prepare."""
+  scheme, credential, tool_context, handler = _make_client_credentials_handler()
+  store = handler.credential_store
+  store.store_credential(
+      store.get_credential_key(scheme, credential),
+      AuthCredential(
+          auth_type=AuthCredentialTypes.OAUTH2,
+          oauth2=OAuth2Auth(
+              client_id='cid',
+              access_token='expired_token',
+              expires_at=int(time.time()) - 60,
+              expires_in=3600,
+          ),
+      ),
+  )
+
+  expected_expires_at = int(time.time()) + 3600
+  mock_session = create_autospec(OAuth2Session, instance=True)
+  mock_session.fetch_token.return_value = _cc_token(
+      'fresh_cc_token', expires_at=expected_expires_at
+  )
+
+  with patch(
+      'google.adk.auth.exchanger.oauth2_credential_exchanger.create_oauth2_session',
+      return_value=(mock_session, 'https://example.com/token'),
+  ):
+    result = await handler.prepare_auth_credentials()
+    second_result = await handler.prepare_auth_credentials()
+
+  tool_context.request_credential.assert_not_called()
+  assert result.state == 'done'
+  assert result.auth_credential.http.credentials.token == 'fresh_cc_token'
+  assert second_result.state == 'done'
+  assert (
+      second_result.auth_credential.http.credentials.token == 'fresh_cc_token'
+  )
+  assert mock_session.fetch_token.call_count == 1
+  stored = store.get_credential(scheme, credential)
+  assert stored.oauth2.access_token == 'fresh_cc_token'
+  assert stored.oauth2.expires_at == expected_expires_at
+  assert stored.oauth2.client_secret is None
+
+
+@pytest.mark.asyncio
+async def test_oauth2_client_credentials_expired_token_failed_remint_keeps_stored():
+  """A failed re-mint of an expired stored CC token keeps the stored token."""
+  scheme, credential, tool_context, handler = _make_client_credentials_handler()
+  store = handler.credential_store
+  store.store_credential(
+      store.get_credential_key(scheme, credential),
+      AuthCredential(
+          auth_type=AuthCredentialTypes.OAUTH2,
+          oauth2=OAuth2Auth(
+              client_id='cid',
+              access_token='expired_token',
+              expires_at=int(time.time()) - 60,
+              expires_in=3600,
+          ),
+      ),
+  )
+
+  mock_session = create_autospec(OAuth2Session, instance=True)
+  mock_session.fetch_token.side_effect = Exception('token endpoint down')
+
+  with patch(
+      'google.adk.auth.exchanger.oauth2_credential_exchanger.create_oauth2_session',
+      return_value=(mock_session, 'https://example.com/token'),
+  ):
+    result = await handler.prepare_auth_credentials()
+
+  tool_context.request_credential.assert_not_called()
+  assert mock_session.fetch_token.call_count == 1
+  assert result.state == 'done'
+  assert result.auth_credential.http.credentials.token == 'expired_token'
+  stored = store.get_credential(scheme, credential)
+  assert stored.oauth2.access_token == 'expired_token'
+
+
+@pytest.mark.asyncio
+async def test_oauth2_client_credentials_401_mints_a_new_token(caplog):
+  """A rejected app-only token is replaced without asking the user."""
+  scheme, credential, tool_context, handler = _make_client_credentials_handler()
+  store = handler.credential_store
+  store.store_credential(
+      store.get_credential_key(scheme, credential),
+      AuthCredential(
+          auth_type=AuthCredentialTypes.OAUTH2,
+          oauth2=OAuth2Auth(client_id='cid', access_token='expired'),
+      ),
+  )
+
+  mock_session = create_autospec(OAuth2Session, instance=True)
+  mock_session.fetch_token.side_effect = [
+      _cc_token('fresh_1'),
+      _cc_token('fresh_2'),
+  ]
+
+  with (
+      patch(
+          'google.adk.auth.exchanger.oauth2_credential_exchanger.create_oauth2_session',
+          return_value=(mock_session, 'https://example.com/token'),
+      ),
+      caplog.at_level('WARNING'),
+  ):
+    assert await handler.handle_unauthorized_error() == 'refreshed'
+    stored = store.get_credential(scheme, credential)
+    assert stored.oauth2.access_token == 'fresh_1'
+    assert stored.oauth2.client_secret is None
+    # A fresh token that is also rejected spends the refresh budget.
+    assert await handler.handle_unauthorized_error() == 'failed'
+
+  assert mock_session.fetch_token.call_count == 1
+  assert credential.oauth2.access_token is None
+  assert not tool_context.actions.requested_auth_configs
+  assert 'Reactive refresh budget exhausted' in caplog.text
+
+
+@pytest.mark.parametrize(
+    ('stored_token', 'fetch_side_effect', 'fetch_return_value'),
+    [
+        pytest.param(
+            None,
+            Exception('token endpoint down'),
+            None,
+            id='endpoint_exception',
+        ),
+        pytest.param(
+            None,
+            None,
+            {'message': 'forbidden'},
+            id='tokenless_response',
+        ),
+        pytest.param(
+            'cached_token',
+            None,
+            _cc_token('cached_token'),
+            id='unchanged_token',
+        ),
+    ],
+)
+@pytest.mark.asyncio
+async def test_oauth2_client_credentials_401_unrecoverable_returns_failed(
+    stored_token, fetch_side_effect, fetch_return_value
+):
+  """Unrecoverable CC 401 returns failed without interactive re-auth."""
+  scheme, credential, tool_context, handler = _make_client_credentials_handler()
+  store = handler.credential_store
+  if stored_token is not None:
+    store.store_credential(
+        store.get_credential_key(scheme, credential),
+        AuthCredential(
+            auth_type=AuthCredentialTypes.OAUTH2,
+            oauth2=OAuth2Auth(client_id='cid', access_token=stored_token),
+        ),
+    )
+
+  mock_session = create_autospec(OAuth2Session, instance=True)
+  if fetch_side_effect is not None:
+    mock_session.fetch_token.side_effect = fetch_side_effect
+  else:
+    mock_session.fetch_token.return_value = fetch_return_value
+
+  with patch(
+      'google.adk.auth.exchanger.oauth2_credential_exchanger.create_oauth2_session',
+      return_value=(mock_session, 'https://example.com/token'),
+  ):
+    assert await handler.handle_unauthorized_error() == 'failed'
+
+  mock_session.fetch_token.assert_called_once()
+  assert not tool_context.actions.requested_auth_configs
+  assert not tool_context.state.get(handler._refresh_budget_key())
+  assert not tool_context.state.get(handler._reauth_budget_key())
+  if stored_token is None:
+    assert store.get_credential(scheme, credential) is None
+  else:
+    assert (
+        store.get_credential(scheme, credential).oauth2.access_token
+        == stored_token
+    )
+
+
+@pytest.mark.parametrize(
+    ('with_tool_context', 'with_store'),
+    [
+        pytest.param(False, True, id='no_tool_context'),
+        pytest.param(True, False, id='no_credential_store'),
+    ],
+)
+@pytest.mark.asyncio
+async def test_oauth2_client_credentials_401_without_budget_context_returns_failed(
+    with_tool_context, with_store
+):
+  """CC 401 fails without minting when the token and budget cannot be stored."""
+  scheme, credential, tool_context, handler = _make_client_credentials_handler(
+      with_tool_context=with_tool_context
+  )
+  if not with_store:
+    handler = ToolAuthHandler(
+        tool_context, scheme, credential, credential_store=None
+    )
+
+  mock_session = create_autospec(OAuth2Session, instance=True)
+  with patch(
+      'google.adk.auth.exchanger.oauth2_credential_exchanger.create_oauth2_session',
+      return_value=(mock_session, 'https://example.com/token'),
+  ):
+    assert await handler.handle_unauthorized_error() == 'failed'
+
+  mock_session.fetch_token.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_openid_client_credentials_only_grant_no_interactive_auth():
+  """An OIDC scheme advertising only client_credentials skips user consent."""
+  scheme = OpenIdConnectWithConfig(
+      authorization_endpoint='https://example.com/auth',
+      token_endpoint='https://example.com/token',
+      grant_types_supported=['client_credentials'],
+  )
+  credential = AuthCredential(
+      auth_type=AuthCredentialTypes.OPEN_ID_CONNECT,
+      oauth2=OAuth2Auth(client_id='cid', client_secret='csecret'),
+  )
+
+  tool_context = create_mock_tool_context()
+  tool_context.request_credential = create_autospec(
+      tool_context.request_credential
+  )
+
+  handler = ToolAuthHandler.from_tool_context(tool_context, scheme, credential)
+
+  mock_session = create_autospec(OAuth2Session, instance=True)
+  mock_session.fetch_token.return_value = _cc_token('oidc_cc_access_token')
+
+  with patch(
+      'google.adk.auth.exchanger.oauth2_credential_exchanger.create_oauth2_session',
+      return_value=(mock_session, 'https://example.com/token'),
+  ):
+    result = await handler.prepare_auth_credentials()
+
+  tool_context.request_credential.assert_not_called()
+  assert result.state == 'done'
+  assert result.auth_credential.http.credentials.token == 'oidc_cc_access_token'
+
+
+@pytest.mark.asyncio
+async def test_openid_multiple_grant_types_stays_interactive():
+  """grant_types_supported lists provider support, not the intended flow.
+
+  The exchanger only asks whether client_credentials appears; the handler
+  additionally requires it to be the only grant, so a scheme advertising an
+  interactive grant too keeps the user consent path.
+  """
+  scheme = OpenIdConnectWithConfig(
+      authorization_endpoint='https://example.com/auth',
+      token_endpoint='https://example.com/token',
+      grant_types_supported=['authorization_code', 'client_credentials'],
+  )
+  credential = AuthCredential(
+      auth_type=AuthCredentialTypes.OPEN_ID_CONNECT,
+      oauth2=OAuth2Auth(client_id='cid', client_secret='csecret'),
+  )
+
+  tool_context = create_mock_tool_context()
+  tool_context.request_credential = create_autospec(
+      tool_context.request_credential
+  )
+
+  handler = ToolAuthHandler.from_tool_context(tool_context, scheme, credential)
+  with patch(
+      'google.adk.auth.exchanger.oauth2_credential_exchanger.create_oauth2_session',
+      autospec=True,
+  ) as mock_create_session:
+    result = await handler.prepare_auth_credentials()
+
+  mock_create_session.assert_not_called()
+  tool_context.request_credential.assert_called_once()
+  assert result.state == 'pending'
+
+
+@patch(
+    'google.adk.auth.refresher.oauth2_credential_refresher.create_oauth2_session'
+)
+@pytest.mark.asyncio
+async def test_oauth2_client_credentials_401_rotation_spends_budget_before_remint(
+    mock_refresher_session,
+):
+  """A refresh-token rotation restores client_secret and spends the 401 budget."""
+  scheme, credential, tool_context, handler = _make_client_credentials_handler()
+  store = handler.credential_store
+  # Stored CC credentials omit client_secret (redacted on persist).
+  store.store_credential(
+      store.get_credential_key(scheme, credential),
+      AuthCredential(
+          auth_type=AuthCredentialTypes.OAUTH2,
+          oauth2=OAuth2Auth(
+              client_id='cid',
+              access_token='stale_token',
+              refresh_token='valid_refresh_token',
+          ),
+      ),
+  )
+  _mock_token_endpoint(
+      mock_refresher_session,
+      {
+          'access_token': 'stale_token',
+          'refresh_token': 'rotated_refresh_token',
+          'expires_at': int(time.time()) + 3600,
+          'expires_in': 3600,
+      },
+  )
+
+  mock_exchange_session = create_autospec(OAuth2Session, instance=True)
+  with patch(
+      'google.adk.auth.exchanger.oauth2_credential_exchanger.create_oauth2_session',
+      return_value=(mock_exchange_session, 'https://example.com/token'),
+  ):
+    recovery = await handler.handle_unauthorized_error()
+
+  assert recovery == 'failed'
+  mock_exchange_session.fetch_token.assert_not_called()
+  refresh_cred = mock_refresher_session.call_args[0][1]
+  assert refresh_cred.oauth2.client_secret == 'csecret'
+  assert tool_context.state[handler._refresh_budget_key()] == 1
+  stored = store.get_credential(scheme, credential)
+  assert stored.oauth2.refresh_token == 'rotated_refresh_token'
+  assert stored.oauth2.client_secret is None
+
+
+@pytest.mark.asyncio
+async def test_oauth2_client_credentials_401_remints_with_prepopulated_access_token():
+  """A handler configured with an initial access_token can still re-mint on 401."""
+  scheme, credential, _, handler = _make_client_credentials_handler(
+      access_token='initial_token'
+  )
+
+  mock_session = create_autospec(OAuth2Session, instance=True)
+  mock_session.fetch_token.return_value = _cc_token('fresh_token')
+
+  with patch(
+      'google.adk.auth.exchanger.oauth2_credential_exchanger.create_oauth2_session',
+      return_value=(mock_session, 'https://example.com/token'),
+  ):
+    assert await handler.handle_unauthorized_error() == 'refreshed'
+
+  mock_session.fetch_token.assert_called_once()
+  stored = handler.credential_store.get_credential(scheme, credential)
+  assert stored.oauth2.access_token == 'fresh_token'
+  assert stored.oauth2.client_secret is None
+  assert handler.auth_credential.oauth2.access_token == 'initial_token'
+
+
+@pytest.mark.asyncio
+async def test_oauth2_client_credentials_prepare_without_tool_context():
+  """Client-credentials exchange does not require a ToolContext."""
+  _, _, _, handler = _make_client_credentials_handler(with_tool_context=False)
+
+  mock_session = create_autospec(OAuth2Session, instance=True)
+  mock_session.fetch_token.return_value = _cc_token('cc_access_token')
+
+  with patch(
+      'google.adk.auth.exchanger.oauth2_credential_exchanger.create_oauth2_session',
+      return_value=(mock_session, 'https://example.com/token'),
+  ):
+    result = await handler.prepare_auth_credentials()
+
+  mock_session.fetch_token.assert_called_once()
+  assert result.state == 'done'
+  assert result.auth_credential.http.credentials.token == 'cc_access_token'
+
+
+@pytest.mark.asyncio
+async def test_service_account_placeholder_scheme_skips_client_credentials_flow():
+  """Service account credentials with a CC placeholder scheme use SA recovery."""
+  sa_config = ServiceAccount(use_default_credential=True)
+  auth_scheme, auth_credential = service_account_scheme_credential(sa_config)
+  exchanged = AuthCredential(
+      auth_type=AuthCredentialTypes.HTTP,
+      http=HttpAuth(
+          scheme='bearer', credentials=HttpCredentials(token='sa_token')
+      ),
+  )
+  exchanger = create_autospec(BaseAuthCredentialExchanger, instance=True)
+  exchanger.exchange_credential.return_value = exchanged
+  handler = ToolAuthHandler.from_tool_context(
+      tool_context=create_mock_tool_context(),
+      auth_scheme=auth_scheme,
+      auth_credential=auth_credential,
+      credential_exchanger=exchanger,
+  )
+
+  with (
+      patch.object(
+          tool_auth_handler.service_account_exchanger,
+          '_evict_cached_token',
+          autospec=True,
+          return_value=True,
+      ) as mock_evict,
+      patch(
+          'google.adk.auth.exchanger.oauth2_credential_exchanger.create_oauth2_session',
+          autospec=True,
+      ) as mock_create_session,
+  ):
+    assert await handler.handle_unauthorized_error() == 'refreshed'
+
+  mock_evict.assert_called_once_with(sa_config)
+  mock_create_session.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_service_account_stored_http_credential_skips_client_credentials_flow():
+  """A stored HTTP credential with SA config and CC scheme skips CC exchange."""
+  sa_config = ServiceAccount(use_default_credential=True)
+  auth_scheme, auth_credential = service_account_scheme_credential(sa_config)
+  tool_context = create_mock_tool_context()
+  handler = ToolAuthHandler.from_tool_context(
+      tool_context=tool_context,
+      auth_scheme=auth_scheme,
+      auth_credential=auth_credential,
+  )
+  store = handler.credential_store
+  store.store_credential(
+      store.get_credential_key(auth_scheme, auth_credential),
+      AuthCredential(
+          auth_type=AuthCredentialTypes.HTTP,
+          http=HttpAuth(
+              scheme='bearer', credentials=HttpCredentials(token='stale_token')
+          ),
+      ),
+  )
+
+  with patch(
+      'google.adk.auth.exchanger.oauth2_credential_exchanger.create_oauth2_session',
+      autospec=True,
+  ) as mock_create_session:
+    assert await handler.handle_unauthorized_error() == 'failed'
+
+  mock_create_session.assert_not_called()
+  assert not tool_context.actions.requested_auth_configs
+
+
+@pytest.mark.asyncio
+async def test_non_oauth2_auth_type_with_oauth2_fields_skips_client_credentials_flow():
+  """A non-OAuth2 auth_type with oauth2 fields does not trigger CC exchange."""
+  scheme = OAuth2(
+      flows=OAuthFlows(
+          clientCredentials=OAuthFlowClientCredentials(
+              tokenUrl='https://example.com/token', scopes={}
+          )
+      )
+  )
+  credential = AuthCredential(
+      auth_type=AuthCredentialTypes.HTTP,
+      http=HttpAuth(
+          scheme='bearer', credentials=HttpCredentials(token='http_token')
+      ),
+      oauth2=OAuth2Auth(client_id='cid', client_secret='csecret'),
+  )
+  handler = ToolAuthHandler.from_tool_context(
+      tool_context=create_mock_tool_context(),
+      auth_scheme=scheme,
+      auth_credential=credential,
+  )
+
+  with patch(
+      'google.adk.auth.exchanger.oauth2_credential_exchanger.create_oauth2_session',
+      autospec=True,
+  ) as mock_create_session:
+    assert await handler.handle_unauthorized_error() == 'reauth_requested'
+
+  mock_create_session.assert_not_called()
