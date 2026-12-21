@@ -5026,6 +5026,81 @@ class TestBuildInteractionsResponseLog:
 
     assert '  function_call: get_weather({"city": "London"})' in log
 
+  def test_model_output_step_logs_text(self):
+    """Final answer text is nested in a model_output step."""
+    interaction = Interaction(
+        id='interaction_1',
+        status='completed',
+        steps=[
+            ModelOutputStep(
+                type='model_output',
+                content=[TextContent(type='text', text='A short reply.')],
+            )
+        ],
+    )
+
+    log = interactions_utils.build_interactions_response_log(interaction)
+
+    assert 'text: "A short reply."' in log
+    assert 'model_output: ...' not in log
+
+  def test_model_output_step_logs_multiple_text_parts_in_order(self):
+    interaction = Interaction(
+        id='interaction_1',
+        status='completed',
+        steps=[
+            ModelOutputStep(
+                type='model_output',
+                content=[
+                    TextContent(type='text', text='First part.'),
+                    TextContent(type='text', text='Second part.'),
+                ],
+            )
+        ],
+    )
+
+    log = interactions_utils.build_interactions_response_log(interaction)
+
+    assert log.index('First part.') < log.index('Second part.')
+
+  def test_model_output_step_truncates_long_text(self):
+    interaction = Interaction(
+        id='interaction_1',
+        status='completed',
+        steps=[
+            ModelOutputStep(
+                type='model_output',
+                content=[TextContent(type='text', text='x' * 400)],
+            )
+        ],
+    )
+
+    log = interactions_utils.build_interactions_response_log(interaction)
+
+    limit = interactions_utils._MAX_LOGGED_TEXT_CHARS
+    assert 'text: "' + 'x' * limit + '..."' in log
+    assert 'x' * (limit + 1) not in log
+
+  def test_model_output_step_logs_non_text_content_by_type(self):
+    interaction = Interaction(
+        id='interaction_1',
+        status='completed',
+        steps=[
+            ModelOutputStep(
+                type='model_output',
+                content=[
+                    ImageContent(
+                        type='image', data='aGk=', mime_type='image/png'
+                    )
+                ],
+            )
+        ],
+    )
+
+    log = interactions_utils.build_interactions_response_log(interaction)
+
+    assert '  image: ...' in log
+
   @pytest.mark.parametrize(
       ('errors', 'expected_error_section'),
       [

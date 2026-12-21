@@ -1758,6 +1758,14 @@ Tools:
 """
 
 
+_MAX_LOGGED_TEXT_CHARS = 300
+
+
+def _truncate_for_log(text: str, limit: int = _MAX_LOGGED_TEXT_CHARS) -> str:
+  """Shortens text so one long output cannot flood the log."""
+  return text if len(text) <= limit else text[:limit] + '...'
+
+
 def build_interactions_response_log(interaction: Interaction) -> str:
   """Build a log string for an interactions API response.
 
@@ -1785,6 +1793,14 @@ def build_interactions_response_log(interaction: Interaction) -> str:
         name = getattr(step, 'name', '')
         args = getattr(step, 'arguments', {})
         outputs_logs.append(f'  function_call: {name}({json.dumps(args)})')
+      elif output_type == 'model_output':
+        for content in getattr(step, 'content', None) or []:
+          content_type = getattr(content, 'type', 'unknown')
+          if content_type == 'text':
+            text = _truncate_for_log(getattr(content, 'text', '') or '')
+            outputs_logs.append(f'  text: "{text}"')
+          else:
+            outputs_logs.append(f'  {content_type}: ...')
       else:
         outputs_logs.append(f'  {output_type}: ...')
 
