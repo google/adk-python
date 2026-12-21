@@ -2343,6 +2343,147 @@ class TestStreamingFunctionCallArgs:
     assert final_events[0].get_function_calls() == []
     assert final_events[0].error_code == expected_error_code
 
+  @pytest.mark.asyncio
+  @pytest.mark.parametrize(
+      "separate_stop_and_usage_chunks",
+      [False, True],
+      ids=["stop_on_final_arg_chunk", "stop_on_separate_chunk_with_usage"],
+  )
+  async def test_runner_executes_vertex_implicit_completion_on_stop(
+      self,
+      separate_stop_and_usage_chunks: bool,
+  ):
+    """Vertex streams ending with STOP without will_continue=False still run."""
+    from google.adk.agents.llm_agent import LlmAgent
+    from google.adk.agents.run_config import RunConfig
+    from google.adk.agents.run_config import StreamingMode
+    from google.adk.models.google_llm import Gemini
+    from google.adk.runners import InMemoryRunner
+    from google.genai import Client
+
+    executed_calls: list[tuple[str, str]] = []
+
+    def write_file(path: str = "default.txt", body: str = "DEFAULT") -> str:
+      executed_calls.append((path, body))
+      return "ok"
+
+    turn = 0
+
+    async def fake_stream(**_):
+      nonlocal turn
+      turn += 1
+
+      async def _gen():
+        if turn == 1:
+          yield types.GenerateContentResponse(
+              candidates=[
+                  types.Candidate(
+                      content=types.Content(
+                          role="model",
+                          parts=[
+                              types.Part(
+                                  function_call=types.FunctionCall(
+                                      name="write_file",
+                                      partial_args=[
+                                          types.PartialArg(
+                                              json_path="$.path",
+                                              string_value="app.py",
+                                          )
+                                      ],
+                                      will_continue=True,
+                                  )
+                              )
+                          ],
+                      )
+                  )
+              ]
+          )
+          yield types.GenerateContentResponse(
+              candidates=[
+                  types.Candidate(
+                      content=types.Content(
+                          role="model",
+                          parts=[
+                              types.Part(
+                                  function_call=types.FunctionCall(
+                                      partial_args=[
+                                          types.PartialArg(
+                                              json_path="$.body",
+                                              string_value="print('ok')",
+                                          )
+                                      ],
+                                      will_continue=True,
+                                  )
+                              )
+                          ],
+                      ),
+                      finish_reason=(
+                          None
+                          if separate_stop_and_usage_chunks
+                          else types.FinishReason.STOP
+                      ),
+                  )
+              ]
+          )
+          if separate_stop_and_usage_chunks:
+            yield types.GenerateContentResponse(
+                candidates=[
+                    types.Candidate(finish_reason=types.FinishReason.STOP)
+                ]
+            )
+            yield types.GenerateContentResponse(
+                usage_metadata=types.GenerateContentResponseUsageMetadata(
+                    prompt_token_count=8,
+                    candidates_token_count=6,
+                    total_token_count=14,
+                )
+            )
+        else:
+          yield types.GenerateContentResponse(
+              candidates=[
+                  types.Candidate(
+                      content=types.Content(
+                          role="model",
+                          parts=[types.Part.from_text(text="Done.")],
+                      ),
+                      finish_reason=types.FinishReason.STOP,
+                  )
+              ]
+          )
+
+      return _gen()
+
+    client = Client(api_key="fake-key")
+    client.aio.models.generate_content_stream = fake_stream
+    agent = LlmAgent(
+        name="coder",
+        model=Gemini(model="gemini-2.5-flash", client=client),
+        tools=[write_file],
+    )
+    runner = InMemoryRunner(agent=agent, app_name="test_vertex_implicit_stop")
+    session = await runner.session_service.create_session(
+        app_name="test_vertex_implicit_stop", user_id="u1"
+    )
+
+    with temporary_feature_override(
+        FeatureName.PROGRESSIVE_SSE_STREAMING, True
+    ):
+      events = [
+          event
+          async for event in runner.run_async(
+              user_id="u1",
+              session_id=session.id,
+              new_message=types.UserContent(
+                  parts=[types.Part.from_text(text="Write app.py")]
+              ),
+              run_config=RunConfig(streaming_mode=StreamingMode.SSE),
+          )
+      ]
+
+    assert executed_calls == [("app.py", "print('ok')")]
+    assert turn == 2
+    assert any(not e.partial and e.error_code is None for e in events)
+
 
 class TestJsonPathHelpers:
 
