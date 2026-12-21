@@ -1044,6 +1044,37 @@ async def test_include_contents_none_scoped_first_turn_keeps_own_tool_calls():
   assert result[2].parts[0].function_response == fr
 
 
+async def test_include_contents_none_scoped_first_turn_skips_finished_earlier_run():
+  """A reused scope's finished earlier run is not part of a new run's first turn."""
+  scope = "wf@1/intake@1"
+  fc = types.FunctionCall(
+      id="f1", name="finish_task", args={"result": "Booked Tokyo"}
+  )
+  fr = types.FunctionResponse(
+      id="f1", name="finish_task", response={"result": "Task completed."}
+  )
+  events = [
+      Event(
+          invocation_id="inv0",
+          author="agent_b",
+          isolation_scope=scope,
+          content=types.ModelContent([types.Part(function_call=fc)]),
+      ),
+      Event(
+          invocation_id="inv0",
+          author="agent_b",
+          isolation_scope=scope,
+          content=types.UserContent([types.Part(function_response=fr)]),
+      ),
+  ]
+
+  result = await _run_current_turn(
+      events, isolation_scope=scope, user_content="Book hotel in Paris"
+  )
+
+  assert result == [_user_text("Book hotel in Paris")]
+
+
 async def test_include_contents_none_scoped_later_turn_starts_at_user_reply():
   """A later in-scope user turn still anchors the task's current turn."""
   events = [
