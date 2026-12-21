@@ -172,6 +172,12 @@ _OUTPUT_SCHEMA_TOOL_DESCRIPTION = (
 )
 _OUTPUT_SCHEMA_VALUE_KEY = "response"
 
+# Claude models that reject a forced tool_choice ("any" or "tool") with a 400.
+# They take a response schema through output_config.format instead.
+_FORCED_TOOL_CHOICE_UNSUPPORTED_MODELS = re.compile(
+    r"claude-(?:opus-5-5|sonnet-5-5|fable-5-[12]|mythos-5-[12])(?![0-9])"
+)
+
 
 # anthropic is an optional dependency, so mypy resolves the base class to Any.
 class _AnthropicRateLimitError(RateLimitError):  # type: ignore[misc]
@@ -1156,15 +1162,87 @@ def function_declaration_to_tool_param(
   )
 
 
+def _response_json_schema(
+    response_schema: types.SchemaUnion,
+) -> dict[str, Any]:
+  """Returns ``response_schema`` as a JSON schema with lowercase types."""
+  if isinstance(response_schema, types.Schema):
+    json_schema = response_schema.model_dump(
+        by_alias=True, exclude_none=True, mode="json"
+    )
+  else:
+    json_schema = copy.deepcopy(schema_to_json_schema(response_schema))
+  lowercase_schema_types(json_schema)
+  return json_schema
+
+
+def _rejects_forced_tool_choice(model: str) -> bool:
+  """Whether ``model`` returns a 400 for tool_choice "any" or "tool"."""
+  return _FORCED_TOOL_CHOICE_UNSUPPORTED_MODELS.search(model) is not None
+
+
+def _type_lists_to_any_of(schema: Any) -> Any:
+  """Rewrites ``"type": [a, b]`` as ``anyOf``, which transform_schema reads."""
+  if isinstance(schema, list):
+    return [_type_lists_to_any_of(item) for item in schema]
+  if not isinstance(schema, dict):
+    return schema
+  schema = {key: _type_lists_to_any_of(value) for key, value in schema.items()}
+  type_ = schema.get("type")
+  if not isinstance(type_, list):
+    return schema
+  annotations = {
+      key: schema.pop(key) for key in ("title", "description") if key in schema
+  }
+  del schema["type"]
+  variants = [
+      {"type": "null"} if t == "null" else {**schema, "type": t} for t in type_
+  ]
+  return {**annotations, "anyOf": variants}
+
+
+def _allows_extra_properties(schema: Any) -> bool:
+  """Whether any object in ``schema`` accepts properties it does not name."""
+  if isinstance(schema, list):
+    return any(_allows_extra_properties(item) for item in schema)
+  if not isinstance(schema, dict):
+    return False
+  if schema.get("additionalProperties") not in (None, False):
+    return True
+  return any(_allows_extra_properties(value) for value in schema.values())
+
+
+def _output_format_for_schema(
+    response_schema: types.SchemaUnion,
+) -> dict[str, Any] | None:
+  """Builds the ``output_config.format`` that carries ``response_schema``.
+
+  Structured outputs accept a subset of JSON Schema: every object is closed
+  and some constraints are not enforced. ``anthropic.transform_schema`` moves
+  those constraints into descriptions. Returns None when the schema needs an
+  open object, which output_config.format cannot express, so the caller can
+  fall back to the output schema tool.
+  """
+  json_schema = _response_json_schema(response_schema)
+  if _allows_extra_properties(json_schema):
+    return None
+  try:
+    schema = anthropic.transform_schema(_type_lists_to_any_of(json_schema))
+  except (AssertionError, TypeError, ValueError) as e:
+    logger.debug("Response schema not sent as output_config.format: %s", e)
+    return None
+  return {"type": "json_schema", "schema": schema}
+
+
 @dataclasses.dataclass(frozen=True)
 class _OutputSchemaTool:
   """A response schema delivered as the one tool Claude is asked to call.
 
-  Claude takes a schema natively only through ``output_config.format`` on its
-  newest models, so a request that asks for structured output and declares no
-  tools of its own carries the schema as a tool definition instead. The call
-  Claude makes is turned back into the response text the rest of the framework
-  already expects.
+  Used where the schema is not sent as ``output_config.format`` (only models
+  that reject a forced tool choice get it that way): a request that asks for
+  structured output and declares no tools of its own carries the schema as a
+  tool definition instead. The call Claude makes is turned back into the response
+  text the rest of the framework already expects.
   """
 
   param: anthropic_types.ToolParam
@@ -1174,13 +1252,7 @@ class _OutputSchemaTool:
   @classmethod
   def for_schema(cls, response_schema: types.SchemaUnion) -> _OutputSchemaTool:
     """Builds the tool that carries ``response_schema``."""
-    if isinstance(response_schema, types.Schema):
-      input_schema = response_schema.model_dump(
-          by_alias=True, exclude_none=True, mode="json"
-      )
-    else:
-      input_schema = copy.deepcopy(schema_to_json_schema(response_schema))
-    lowercase_schema_types(input_schema)
+    input_schema = _response_json_schema(response_schema)
 
     # A tool's input schema must be an object, so a list or a scalar schema
     # becomes the single property of one.
@@ -1207,14 +1279,15 @@ class _OutputSchemaTool:
     )
 
   def choice(
-      self, *, thinking_enabled: bool
+      self, *, thinking_enabled: bool, forced_supported: bool = True
   ) -> anthropic_types.ToolChoiceParam:
     """The tool choice that asks for exactly one call to this tool.
 
-    Claude rejects forced tool use outright while extended thinking is on, so
-    a thinking request offers the tool and takes back whatever text it gets.
+    Claude rejects forced tool use outright while extended thinking is on, and
+    some models reject it always, so such a request offers the tool and takes
+    back whatever text it gets.
     """
-    if thinking_enabled:
+    if thinking_enabled or not forced_supported:
       return anthropic_types.ToolChoiceAutoParam(
           type="auto",
           disable_parallel_tool_use=True,
@@ -1511,6 +1584,7 @@ class AnthropicLlm(BaseLlm):
       *,
       client: AsyncAnthropic | AsyncAnthropicVertex | None = None,
       transient_message_indices: Collection[int] = (),
+      output_format: dict[str, Any] | None = None,
   ) -> dict[str, Any]:
     system: str | NotGiven = NOT_GIVEN
     if llm_request.config:
@@ -1545,8 +1619,13 @@ class AnthropicLlm(BaseLlm):
     }
 
     effort = _build_effort_param(llm_request.config)
+    output_config: dict[str, Any] = {}
     if effort:
-      kwargs["output_config"] = {"effort": effort}
+      output_config["effort"] = effort
+    if output_format is not None:
+      output_config["format"] = output_format
+    if output_config:
+      kwargs["output_config"] = output_config
 
     exclude_sampling = _thinking_is_enabled(thinking) or (effort is not None)
 
@@ -1656,26 +1735,37 @@ class AnthropicLlm(BaseLlm):
     # A requested schema rides along as a tool, since forcing a call on a
     # request that already declares tools would cut that turn short.
     output_schema_tool: _OutputSchemaTool | None = None
+    output_format: dict[str, Any] | None = None
     if (
         llm_request.config
         and llm_request.config.response_schema
         and not function_declarations
     ):
-      output_schema_tool = _OutputSchemaTool.for_schema(
-          llm_request.config.response_schema
+      response_schema = llm_request.config.response_schema
+      forced_supported = not _rejects_forced_tool_choice(
+          self._resolve_model_name(llm_request.model)
       )
-      tools = [output_schema_tool.param]
-      tool_choice = output_schema_tool.choice(
-          thinking_enabled=_thinking_is_enabled(thinking)
-      )
+      if not forced_supported:
+        output_format = _output_format_for_schema(response_schema)
+      if output_format is None:
+        output_schema_tool = _OutputSchemaTool.for_schema(response_schema)
+        tools = [output_schema_tool.param]
+        tool_choice = output_schema_tool.choice(
+            thinking_enabled=_thinking_is_enabled(thinking),
+            forced_supported=forced_supported,
+        )
 
     try:
       client = await self._get_anthropic_client()
-      transient_kwargs = (
+      transient_kwargs: dict[str, Any] = (
           {"transient_message_indices": transient_message_indices}
           if transient_message_indices
           else {}
       )
+      # Passed only when set, so subclasses that override these methods with
+      # the older signature keep working for every other request.
+      if output_format is not None:
+        transient_kwargs["output_format"] = output_format
       if not stream:
         extra_kwargs: dict[str, Any] = dict(transient_kwargs)
         if client is not self._resolved_anthropic_client():
@@ -1721,6 +1811,7 @@ class AnthropicLlm(BaseLlm):
       ) = NOT_GIVEN,
       *,
       output_schema_tool: _OutputSchemaTool | None = None,
+      output_format: dict[str, Any] | None = None,
       transient_message_indices: Collection[int] = (),
   ) -> AsyncGenerator[LlmResponse, None]:
     """Handles streaming responses from Anthropic models.
@@ -1733,6 +1824,8 @@ class AnthropicLlm(BaseLlm):
       thinking: Optional thinking details.
       output_schema_tool: The tool carrying a requested response schema, whose
         call is streamed as the response text rather than as a function call.
+      output_format: The ``output_config.format`` carrying a requested
+        response schema, whose JSON answer streams as ordinary text.
       transient_message_indices: Message indices carrying request-scoped ADK
         content.
 
@@ -1746,6 +1839,8 @@ class AnthropicLlm(BaseLlm):
         if transient_message_indices
         else {}
     )
+    if output_format is not None:
+      extra_kwargs["output_format"] = output_format
     if client is not self._resolved_anthropic_client():
       extra_kwargs["client"] = client
     kwargs = self._build_anthropic_kwargs(
