@@ -849,15 +849,20 @@ async def run_node_internal(
       resume_inputs=resume_inputs,
   )
 
-  if (
-      use_as_output
-      and not isinstance(ctx.node, Workflow)
-      and child_ctx
-      and child_ctx.output is not None
-      and not child_ctx.error
-      and not child_ctx.interrupt_ids
-  ):
-    ctx._delegated_output = child_ctx.output
+  if use_as_output and not isinstance(ctx.node, Workflow):
+    if (
+        child_ctx
+        and child_ctx.output is not None
+        and not child_ctx.error
+        and not child_ctx.interrupt_ids
+    ):
+      ctx._delegated_output = child_ctx.output
+    else:
+      # A failed, interrupted, or output-less delegate passes nothing. Void
+      # the delegation so an explicit output that follows is persisted as
+      # the caller's own result instead of being suppressed as delegated.
+      ctx._output_delegation_void = True
+      ctx._delegated_output = None
 
   transfer_to_agent = child_ctx.actions.transfer_to_agent if child_ctx else None
   if child_ctx and child_ctx.actions.skip_summarization:

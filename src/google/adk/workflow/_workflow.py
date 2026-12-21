@@ -1139,6 +1139,10 @@ class Workflow(BaseNode):
     ]
     if len(terminal_outputs) == 1:
       ctx.output = self._validate_output_data(terminal_outputs[0])
+      # The terminal node's event already persisted this output with
+      # output_for including this workflow; recording it as the delegated
+      # value keeps NodeRunner from emitting a duplicate.
+      ctx._delegated_output = ctx.output
     elif terminal_outputs:
       raise WorkflowConfigurationError(
           f"Workflow {self.name}: multiple terminal nodes produced"

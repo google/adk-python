@@ -213,6 +213,10 @@ class Context(ReadonlyContext):
     self._attempt_count = attempt_count
     self._output_delegated = False
     self._delegated_output: Any = None
+    # Set when a use_as_output delegate fails, interrupts, or produces no
+    # output: the delegation passes nothing, so an explicit output that
+    # follows is the node's own result and must be persisted.
+    self._output_delegation_void = False
     self._output_value: Any = None
     self._output_emitted: bool = False
     self._route_value: RouteValue | list[RouteValue] | None = None

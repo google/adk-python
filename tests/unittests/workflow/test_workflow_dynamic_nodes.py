@@ -31,6 +31,7 @@ from unittest import mock
 
 from google.adk.agents.context import Context
 from google.adk.events.event import Event
+from google.adk.events.request_input import RequestInput
 from google.adk.runners import Runner
 from google.adk.sessions.in_memory_session_service import InMemorySessionService
 from google.adk.workflow import node
@@ -898,6 +899,252 @@ async def test_dynamic_node_use_as_output_then_equal_ctx_output():
   outputs = _outputs(events)
   assert outputs.count({'count': 10}) == 1
   assert 'Packed: 10' in outputs
+
+
+def _interrupting_receipt(seen: list[Any]):
+  """Builds a downstream node that interrupts once, then reports its input."""
+
+  @node(rerun_on_resume=True)
+  async def receipt(ctx, node_input=None):
+    seen.append(node_input)
+    if 'fc-1' not in ctx.resume_inputs:
+      yield RequestInput(message='approve?', interrupt_id='fc-1')
+      return
+    yield f'receipt got: {node_input}'
+
+  return receipt
+
+
+async def _run_then_resume(wf: Workflow):
+  """Runs a workflow, then resumes its downstream 'fc-1' interrupt."""
+  ss = InMemorySessionService()
+  runner = create_runner(app_name='test', node=wf, session_service=ss)
+  session = await ss.create_session(app_name='test', user_id='u')
+  events1 = await _run(runner, ss, session, 'go')
+  events2 = await _resume(runner, ss, session, 'fc-1', 'approved')
+  return ss, session, events1, events2
+
+
+@pytest.mark.asyncio
+async def test_use_as_output_explicit_return_survives_resume():
+  """An explicit return after delegating still wins after resume.
+
+  Setup: dispatch delegates the child output, then returns its own value;
+    the downstream receipt interrupts.
+  Act: resume the receipt interrupt.
+  Assert: the receipt receives the dispatch value in both runs.
+  """
+  seen: list[Any] = []
+
+  @node(rerun_on_resume=True)
+  async def child(ctx, node_input):
+    return 'from child'
+
+  @node(rerun_on_resume=True)
+  async def dispatch(ctx, node_input):
+    await ctx.run_node(child, node_input, use_as_output=True)
+    return 'from dispatch'
+
+  wf = Workflow(
+      name='wf_return_resume',
+      edges=[(START, dispatch, _interrupting_receipt(seen))],
+  )
+  _, _, _, events2 = await _run_then_resume(wf)
+  assert seen == ['from dispatch', 'from dispatch']
+  assert 'receipt got: from dispatch' in _outputs(events2)
+
+
+@pytest.mark.asyncio
+async def test_use_as_output_explicit_yield_after_delegation_survives_resume():
+  """An explicit yield after delegating still wins after resume."""
+  seen: list[Any] = []
+
+  @node(rerun_on_resume=True)
+  async def child(ctx, node_input):
+    return 'from child'
+
+  @node(rerun_on_resume=True)
+  async def dispatch(ctx, node_input):
+    await ctx.run_node(child, node_input, use_as_output=True)
+    yield 'from dispatch'
+
+  wf = Workflow(
+      name='wf_yield_resume',
+      edges=[(START, dispatch, _interrupting_receipt(seen))],
+  )
+  _, _, _, events2 = await _run_then_resume(wf)
+  assert seen == ['from dispatch', 'from dispatch']
+  assert 'receipt got: from dispatch' in _outputs(events2)
+
+
+@pytest.mark.asyncio
+async def test_use_as_output_ctx_output_after_delegation_survives_resume():
+  """Assigning ctx.output after delegating still wins after resume."""
+  seen: list[Any] = []
+
+  @node(rerun_on_resume=True)
+  async def child(ctx, node_input):
+    return 'from child'
+
+  @node(rerun_on_resume=True)
+  async def dispatch(ctx, node_input):
+    await ctx.run_node(child, node_input, use_as_output=True)
+    ctx.output = 'from dispatch'
+
+  wf = Workflow(
+      name='wf_ctx_output_resume',
+      edges=[(START, dispatch, _interrupting_receipt(seen))],
+  )
+  _, _, _, events2 = await _run_then_resume(wf)
+  assert seen == ['from dispatch', 'from dispatch']
+  assert 'receipt got: from dispatch' in _outputs(events2)
+
+
+@pytest.mark.asyncio
+async def test_use_as_output_explicit_yield_before_delegation_survives_resume():
+  """An explicit yield before delegating is not overwritten on resume."""
+  seen: list[Any] = []
+
+  @node(rerun_on_resume=True)
+  async def child(ctx, node_input):
+    return 'from child'
+
+  @node(rerun_on_resume=True)
+  async def dispatch(ctx, node_input):
+    yield 'from dispatch'
+    await ctx.run_node(child, node_input, use_as_output=True)
+
+  wf = Workflow(
+      name='wf_yield_first_resume',
+      edges=[(START, dispatch, _interrupting_receipt(seen))],
+  )
+  _, _, _, events2 = await _run_then_resume(wf)
+  assert seen == ['from dispatch', 'from dispatch']
+  assert 'receipt got: from dispatch' in _outputs(events2)
+
+
+@pytest.mark.asyncio
+async def test_use_as_output_failed_child_fallback_survives_resume():
+  """A fallback after a failed delegated child still wins after resume."""
+  seen: list[Any] = []
+
+  @node(rerun_on_resume=True)
+  async def child(ctx, node_input):
+    yield 'partial'
+    raise RuntimeError('child failed')
+
+  @node(rerun_on_resume=True)
+  async def dispatch(ctx, node_input):
+    with contextlib.suppress(DynamicNodeFailError):
+      await ctx.run_node(child, node_input, use_as_output=True)
+    return 'fallback'
+
+  wf = Workflow(
+      name='wf_failed_fallback_resume',
+      edges=[(START, dispatch, _interrupting_receipt(seen))],
+  )
+  _, _, _, events2 = await _run_then_resume(wf)
+  assert seen == ['fallback', 'fallback']
+  assert 'receipt got: fallback' in _outputs(events2)
+
+
+@pytest.mark.asyncio
+async def test_use_as_output_failed_child_partial_not_resurrected_on_resume():
+  """A failed child's partial output is not replayed as the parent output.
+
+  Setup: dispatch delegates a child that yields then fails, suppresses the
+    failure, and produces no explicit output; receipt interrupts.
+  Act: resume the receipt interrupt.
+  Assert: the receipt receives no input in either run, never 'partial'.
+  """
+  seen: list[Any] = []
+
+  @node(rerun_on_resume=True)
+  async def child(ctx, node_input):
+    yield 'partial'
+    raise RuntimeError('child failed')
+
+  @node(rerun_on_resume=True)
+  async def dispatch(ctx, node_input):
+    with contextlib.suppress(DynamicNodeFailError):
+      await ctx.run_node(child, node_input, use_as_output=True)
+
+  wf = Workflow(
+      name='wf_failed_no_output_resume',
+      edges=[(START, dispatch, _interrupting_receipt(seen))],
+  )
+  _, _, _, events2 = await _run_then_resume(wf)
+  assert seen == [None, None]
+  assert 'receipt got: None' in _outputs(events2)
+  assert 'receipt got: partial' not in _outputs(events2)
+
+
+@pytest.mark.asyncio
+async def test_use_as_output_interrupted_child_explicit_output_wins():
+  """Explicit output after an interrupted delegated child resumes wins.
+
+  Setup: the delegated child yields a pre-interrupt value, then interrupts;
+    on resume it completes and dispatch returns its own value, then the
+    downstream receipt interrupts.
+  Act: resume the child, then resume the receipt.
+  Assert: the receipt receives the dispatch value, never the child's
+    pre-interrupt or final delegated value.
+  """
+  seen: list[Any] = []
+
+  @node(rerun_on_resume=True)
+  async def child(ctx, node_input):
+    if 'fc-child' not in ctx.resume_inputs:
+      yield 'pre-interrupt'
+      yield RequestInput(message='continue?', interrupt_id='fc-child')
+      return
+    yield 'from child'
+
+  @node(rerun_on_resume=True)
+  async def dispatch(ctx, node_input):
+    await ctx.run_node(child, node_input, use_as_output=True)
+    return 'from dispatch'
+
+  wf = Workflow(
+      name='wf_interrupted_child_resume',
+      edges=[(START, dispatch, _interrupting_receipt(seen))],
+  )
+  ss = InMemorySessionService()
+  runner = create_runner(app_name='test', node=wf, session_service=ss)
+  session = await ss.create_session(app_name='test', user_id='u')
+  await _run(runner, ss, session, 'go')
+  await _resume(runner, ss, session, 'fc-child', 'approved')
+  events3 = await _resume(runner, ss, session, 'fc-1', 'approved')
+  assert seen == ['from dispatch', 'from dispatch']
+  assert 'receipt got: from dispatch' in _outputs(events3)
+
+
+@pytest.mark.asyncio
+async def test_use_as_output_equal_ctx_output_one_event_after_resume():
+  """An equal explicit output is persisted once and replays correctly."""
+  seen: list[Any] = []
+
+  @node(rerun_on_resume=True)
+  async def child(ctx, node_input):
+    return {'count': 10}
+
+  @node(rerun_on_resume=True)
+  async def dispatch(ctx, node_input):
+    await ctx.run_node(child, node_input, use_as_output=True)
+    ctx.output = {'count': 10}
+
+  wf = Workflow(
+      name='wf_equal_resume',
+      edges=[(START, dispatch, _interrupting_receipt(seen))],
+  )
+  ss, session, _, events2 = await _run_then_resume(wf)
+  saved = await ss.get_session(
+      app_name='test', user_id='u', session_id=session.id
+  )
+  persisted = [e.output for e in saved.events if e.output == {'count': 10}]
+  assert len(persisted) == 1
+  assert seen == [{'count': 10}, {'count': 10}]
+  assert "receipt got: {'count': 10}" in _outputs(events2)
 
 
 # =========================================================================

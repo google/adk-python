@@ -96,6 +96,27 @@ class ChildScanState:
   finished_after_resume: bool = False
   """Whether the child emitted a direct completion event since its last answer (or start)."""
 
+  output_is_direct: bool = False
+  """Whether ``output`` came from the node's own event, not a delegate.
+
+  An explicit output takes precedence over a use_as_output delegate's, in
+  either event order, so a later delegated event must not overwrite it.
+  """
+
+  delegated_output_path: str | None = None
+  """Node path that emitted the current delegated ``output``, if any.
+
+  Lets a later error from that delegate void the delegated output: a failed
+  child's partial output was stamped ``output_for`` its parent before the
+  failure was known, and must not replay as the parent's result.
+  """
+
+  def clear_output(self) -> None:
+    """Drops the recorded output and its provenance."""
+    self.output = None
+    self.output_is_direct = False
+    self.delegated_output_path = None
+
 
 # Temporary backward-compatibility alias; remove once callers migrate.
 _ChildScanState = ChildScanState
@@ -472,7 +493,7 @@ def _reconstruct_node_states(
             # The node paused mid-run to ask this, so what it emitted earlier
             # in the scan is not its result. Its route stays: a node that does
             # not rerun never gets to pick an edge again.
-            scan_states[owner].output = None
+            scan_states[owner].clear_output()
             scan_states[owner].resolved_responses[fr.id] = response_data
             scan_states[owner].finished_after_resume = False
 
@@ -503,7 +524,7 @@ def _reconstruct_node_states(
                   o_state.resolved_responses[int_id] = response_data
                   # Same reason as the direct branch: the node paused mid-run
                   # to ask this, so what it emitted earlier is not its result.
-                  o_state.output = None
+                  o_state.clear_output()
                   o_state.finished_after_resume = False
       continue
 
@@ -547,7 +568,7 @@ def _reconstruct_node_states(
                 o_state = scan_states[owner]
                 o_state.interrupt_ids.discard(fr.id)
                 if not has_event_path or is_direct_seal:
-                  o_state.output = None
+                  o_state.clear_output()
                   o_state.route = None
                   o_state.transfer_to_agent = None
                   o_state.finished_after_resume = False
@@ -622,8 +643,17 @@ def _reconstruct_node_states(
 
     # 5. Extract output and route
     if is_direct or is_delegated:
+      # An explicit (direct) output takes precedence over a delegate's, in
+      # either order: a use_as_output child's event is stamped output_for
+      # the parent before the parent's own outcome is known.
+      delegated_only = is_delegated and not is_direct
       if event.output is not None:
-        child.output = event.output
+        if not (delegated_only and child.output_is_direct):
+          child.output = event.output
+          child.output_is_direct = is_direct
+          child.delegated_output_path = (
+              event_node_path if delegated_only else None
+          )
         if (
             is_direct
             and is_native
@@ -633,6 +663,10 @@ def _reconstruct_node_states(
           child.branch = event.branch
       elif use_message_as_output:
         child.output = event.content
+        child.output_is_direct = is_direct
+        child.delegated_output_path = (
+            event_node_path if delegated_only else None
+        )
       if event.actions and event.actions.route is not None:
         child.route = event.actions.route
       if event.actions and event.actions.transfer_to_agent is not None:
@@ -651,9 +685,28 @@ def _reconstruct_node_states(
         child.error_code = None
       elif event.error_code is not None:
         child.error_code = event.error_code
-        child.output = None
+        child.clear_output()
         child.route = None
         child.transfer_to_agent = None
+
+    # A delegate that errors after yielding voids its delegated output: the
+    # partial value was stamped output_for the parent before the failure was
+    # known, and a failed child passes nothing. The error event carries no
+    # output, so it reaches neither is_direct nor is_delegated above; match
+    # it to the delegate that produced the recorded output by node path
+    # (the delegate itself, an ancestor wrapping it, or its descendant).
+    if (
+        event.error_code is not None
+        and not _event_has_result(event)
+        and child.delegated_output_path
+    ):
+      delegated_path = NodePathBuilder.from_string(child.delegated_output_path)
+      if (
+          event_path_builder == delegated_path
+          or event_path_builder.is_descendant_of(delegated_path)
+          or delegated_path.is_descendant_of(event_path_builder)
+      ):
+        child.clear_output()
 
     # 6. Extract interrupts and their schemas
     interrupt_ids_to_process = extract_event_interrupt_ids(event)

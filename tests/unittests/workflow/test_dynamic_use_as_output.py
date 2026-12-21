@@ -250,9 +250,10 @@ async def test_use_as_output_multiple_disallowed(
   events = await runner.run_async(testing_utils.get_user_content('start'))
 
   outputs = _get_outputs(events)
-  # func_a's output is suppressed because it successfully delegated to func_b
-  # before failing on func_c. So only func_b's output appears.
-  assert outputs == ['from_b']
+  # func_a explicitly returns after delegating to func_b, and an explicit
+  # return takes precedence over the delegated value, so both the child's
+  # delegated event and func_a's own output event appear.
+  assert outputs == ['from_b', 'failure_as_expected']
 
 
 # ---------------------------------------------------------------------------

@@ -44,6 +44,33 @@ if TYPE_CHECKING:
 logger = logging.getLogger("google_adk." + __name__)
 
 
+def _is_delegated_duplicate(ctx: Context, value: Any) -> bool:
+  """Whether ``value`` is already persisted as the delegated output.
+
+  Only a successful delegation records ``_delegated_output``. An explicit
+  output that differs from it (or follows a failed/interrupted delegation,
+  which records nothing) is the node's own result and must be persisted, or
+  replay would resurrect the child's value instead. Equality is
+  type-sensitive so ``True`` does not dedupe against a delegated ``1``.
+  """
+  if not ctx._output_delegated or getattr(
+      ctx, "_output_delegation_void", False
+  ):
+    return False
+  delegated = ctx._delegated_output
+  if delegated is None:
+    # Delegation claimed but no value recorded (e.g. a Workflow terminal
+    # output claimed before finalize): the claimed event already persisted
+    # the output, so suppress a second copy.
+    return True
+  if type(value) is not type(delegated):
+    return False
+  try:
+    return bool(value == delegated)
+  except Exception:  # pylint: disable=broad-except
+    return value is delegated
+
+
 def _has_non_output_content(event: Event) -> bool:
   if event.content is not None or event.error_code or event.error_message:
     return True
@@ -487,11 +514,12 @@ class NodeRunner:
   async def _enqueue_event(self, event: Event, ctx: Context) -> None:
     """Enrich and enqueue event to the session.
 
-    Suppresses output if output is delegated via use_as_output (since the child
-    already emitted it), but preserves other event details. Pending deltas stay
-    in ctx for _flush_output_and_deltas.
+    Suppresses an output that duplicates the delegated use_as_output value
+    (since the child already emitted it), but preserves other event details.
+    An explicit output that differs is persisted so replay keeps it. Pending
+    deltas stay in ctx for _flush_output_and_deltas.
     """
-    if event.output is not None and ctx._output_delegated:
+    if event.output is not None and _is_delegated_duplicate(ctx, event.output):
       if not _has_non_output_content(event):
         return
       # Rehydration reads an error code without an output as a failed node.
@@ -507,6 +535,9 @@ class NodeRunner:
       ctx._output_emitted = True
     if event.node_info.message_as_output:
       ctx._output_delegated = True
+      # The message event itself is the persisted output; do not flush a
+      # second copy of it as a deferred output.
+      ctx._output_emitted = True
 
   async def _flush_output_and_deltas(self, ctx: Context) -> None:
     """Emit deferred output and/or unflushed state/artifact deltas."""
@@ -517,7 +548,7 @@ class NodeRunner:
     has_deferred_output = (
         ctx._output_value is not None
         and not ctx._output_emitted
-        and not ctx._output_delegated
+        and not _is_delegated_duplicate(ctx, ctx._output_value)
     )
     has_unflushed_route = (
         ctx._route_value is not None and not ctx._route_emitted
