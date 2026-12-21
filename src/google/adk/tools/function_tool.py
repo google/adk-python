@@ -404,6 +404,10 @@ class FunctionTool(BaseTool):
 
     signature = self._spec.signature
     valid_params = set(signature.parameters.keys())
+    has_var_keyword = any(
+        param.kind == inspect.Parameter.VAR_KEYWORD
+        for param in signature.parameters.values()
+    )
     if self._context_param_name in valid_params:
       args_to_call[self._context_param_name] = tool_context
 
@@ -417,6 +421,8 @@ class FunctionTool(BaseTool):
       active = active_tools.get(tool_context.function_call_id)
       if active is not None and active.input_stream is not None:
         args_to_call["input_stream"] = active.input_stream
+    if has_var_keyword:
+      return args_to_call
     return {k: v for k, v in args_to_call.items() if k in valid_params}
 
   @override
