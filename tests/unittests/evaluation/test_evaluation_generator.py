@@ -2516,6 +2516,58 @@ def test_generate_responses_from_session_annotates_rows_from_session(tmp_path):
   assert second["response"] == "You are welcome."
 
 
+def test_generate_responses_from_session_matches_repeated_queries_in_order(
+    tmp_path,
+):
+  """Each occurrence gets only its own answer and tool calls."""
+  events = _recorded_events()
+  query = "Roll a 6 sided dice"
+  events.extend([
+      _build_event("user", [types.Part(text=query)], "inv3"),
+      _build_event("agent", [types.Part(text="I cannot roll again.")], "inv3"),
+  ])
+  session_path = _write_session_file(tmp_path, events)
+
+  results = EvaluationGenerator.generate_responses_from_session(
+      session_path, [[{"query": query} for _ in range(3)], [{"query": query}]]
+  )
+
+  first, second, missing = results[0]
+  assert first["response"] == "I rolled a 4."
+  assert first["actual_tool_use"] == [
+      {"tool_name": "roll_die", "tool_input": {"sides": 6}}
+  ]
+  assert second["response"] == "I cannot roll again."
+  assert second["actual_tool_use"] == []
+  assert missing["response"] is None
+  assert missing["actual_tool_use"] == []
+  assert results[1] == [first]
+
+
+def test_generate_responses_from_session_skips_rewound_query_occurrences(
+    tmp_path,
+):
+  """A discarded turn does not consume the match for its replacement."""
+  events = _recorded_events()
+  events.extend([
+      Event(
+          invocation_id="rewind",
+          author="user",
+          actions=EventActions(rewind_before_invocation_id="inv1"),
+      ),
+      _build_event("user", [types.Part(text="Roll a 6 sided dice")], "inv3"),
+      _build_event("agent", [types.Part(text="I rolled a 2.")], "inv3"),
+  ])
+
+  results = EvaluationGenerator.generate_responses_from_session(
+      _write_session_file(tmp_path, events),
+      [[{"query": "Roll a 6 sided dice"}]],
+  )
+
+  assert results[0][0]["response"] == "I rolled a 2."
+  assert results[0][0]["actual_tool_use"] == []
+
+
 def test_generate_responses_from_session_query_absent_from_session(tmp_path):
   """A query the session never saw yields no tool calls and no response."""
   session_path = _write_session_file(tmp_path, _recorded_events())
