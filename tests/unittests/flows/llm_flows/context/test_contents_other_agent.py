@@ -21,6 +21,7 @@ from google.adk.agents.run_config import RunConfig
 from google.adk.events.event import Event
 from google.adk.flows.llm_flows.context import _contents
 from google.adk.flows.llm_flows.context._contents import request_processor
+from google.adk.models import interactions_utils
 from google.adk.models.llm_request import LlmRequest
 from google.genai import types
 import pytest
@@ -1073,6 +1074,52 @@ async def test_include_contents_none_scoped_first_turn_skips_finished_earlier_ru
   )
 
   assert result == [_user_text("Book hotel in Paris")]
+
+
+async def test_chained_interaction_scoped_later_turn_sends_tool_result():
+  """A chained Interactions request for a scoped task sends its tool result.
+
+  With `previous_interaction_id` set, `include_contents='default'` takes the
+  current-turn path, and the model layer then sends only the trailing user
+  turn, since the chained interaction already holds the input and the call.
+  """
+  fc = types.FunctionCall(id="call_1", name="fetch_q3", args={})
+  fr = types.FunctionResponse(
+      id="call_1", name="fetch_q3", response={"rev": 100}
+  )
+  agent = Agent(
+      model="gemini-2.5-flash", name="agent_b", include_contents="default"
+  )
+  llm_request = LlmRequest(
+      model="gemini-2.5-flash", previous_interaction_id="interaction-1"
+  )
+  invocation_context = await testing_utils.create_invocation_context(
+      agent=agent
+  )
+  invocation_context.isolation_scope = "task_1"
+  invocation_context.session.events = [
+      _task_delegation_event(),
+      Event(
+          invocation_id="inv1",
+          author="agent_b",
+          isolation_scope="task_1",
+          interaction_id="interaction-1",
+          content=types.ModelContent([types.Part(function_call=fc)]),
+      ),
+      Event(
+          invocation_id="inv1",
+          author="agent_b",
+          isolation_scope="task_1",
+          content=types.UserContent([types.Part(function_response=fr)]),
+      ),
+  ]
+
+  async for _ in request_processor.run_async(invocation_context, llm_request):
+    pass
+
+  sent = interactions_utils._get_latest_user_contents(llm_request.contents)
+  assert len(sent) == 1
+  assert [part.function_response for part in sent[0].parts] == [fr]
 
 
 async def test_include_contents_none_scoped_later_turn_starts_at_user_reply():
