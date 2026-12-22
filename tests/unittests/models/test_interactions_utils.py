@@ -22,6 +22,7 @@ from datetime import datetime
 from datetime import timezone
 import json
 import logging
+from types import SimpleNamespace
 import typing
 from unittest.mock import AsyncMock
 from unittest.mock import MagicMock
@@ -5143,6 +5144,31 @@ class TestBuildInteractionsEventLog:
     assert (
         interactions_utils.build_interactions_event_log(event)
         == 'Interactions SSE Event: error [error: unknown - unknown]'
+    )
+
+  def test_error_event_with_none_details_reports_unknown(self):
+    event = SimpleNamespace(
+        event_type='interaction.error', code=None, message=None
+    )
+
+    assert (
+        interactions_utils.build_interactions_event_log(event)
+        == 'Interactions SSE Event: interaction.error [error: unknown -'
+        ' unknown]'
+    )
+
+  def test_status_update_event_reports_status(self):
+    """The status update event carries its status on the event itself."""
+    event = InteractionStatusUpdate(
+        event_type='interaction.status_update',
+        interaction_id='interaction_123',
+        status='in_progress',
+    )
+
+    assert (
+        interactions_utils.build_interactions_event_log(event)
+        == 'Interactions SSE Event: interaction.status_update [status:'
+        ' in_progress]'
     )
 
 
