@@ -870,15 +870,23 @@ class ToolOutputClippingPlugin(BasePlugin):
         clipped, self._max_chars
     ):
       # Fallback for pathological dicts (e.g. thousands of tiny keys) that
-      # cannot fit under `max_chars` via per-field clipping alone.
+      # cannot fit under `max_chars` via per-field clipping alone. Only add
+      # fields that fit: a small budget may not have room for metadata, status
+      # values, or even `original_chars`.
       serialized = _serialize_json(working)
       original_len = len(serialized)
-      preview: dict[str, Any] = {
-          "clipped": True,
-          "original_chars": original_len,
-      }
+      preview: dict[str, Any] = {"clipped": True}
+      candidate_preview = {**preview, "original_chars": original_len}
+      if _measured_json_len(candidate_preview) <= self._max_chars:
+        preview = candidate_preview
       if artifact_meta:
-        preview.update(artifact_meta)
+        for key in ("_clipped_artifact", "_clipped_hint"):
+          value = artifact_meta.get(key)
+          if value is None:
+            continue
+          candidate_preview = {**preview, key: value}
+          if _measured_json_len(candidate_preview) <= self._max_chars:
+            preview = candidate_preview
       for key in _PRESERVED_STATUS_KEYS:
         if key in working and key not in preview:
           val = working[key]
@@ -887,20 +895,24 @@ class ToolOutputClippingPlugin(BasePlugin):
           val_len = _measured_json_len(val)
           if val_len <= 256:
             candidate_preview = {**preview, key: val}
-            if (
-                _measured_json_len(candidate_preview) + len('"output": ""') + 4
-                <= self._max_chars
-            ):
-              preview[key] = val
+            if _measured_json_len(candidate_preview) <= self._max_chars:
+              preview = candidate_preview
       # Clip `serialized` to fit the remaining budget in `preview["output"]`
       # accounting for JSON escaping of quotes/backslashes, then attach media
       # Parts outside the text budget so `_preserved_media` does not consume
       # text budget.
-      base_overhead = _measured_json_len(preview) + len(', "output": ')
-      output_budget = max(2, self._max_chars - base_overhead)
-      preview["output"] = _clip_json_string(
-          serialized, output_budget, self._strategy, self._head_ratio
-      )
+      empty_output = {**preview, "output": ""}
+      # The empty string serializes to two characters; replacing it with the
+      # clipped value grows the JSON by the value's serialized length minus 2.
+      output_budget = self._max_chars - (_measured_json_len(empty_output) - 2)
+      if output_budget >= 2:
+        preview["output"] = _clip_json_string(
+            serialized, output_budget, self._strategy, self._head_ratio
+        )
+      if _measured_json_len(preview) > self._max_chars:
+        # No dict carrying fields can fit, e.g. max_chars smaller than
+        # `{"clipped": true}`; return the smallest bounded dict.
+        return {}
       preserved_media = _extract_media_parts_shallow(working) + hoisted_media
       if preserved_media:
         preview["_preserved_media"] = preserved_media
