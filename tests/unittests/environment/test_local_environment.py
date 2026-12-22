@@ -215,13 +215,23 @@ class TestExecuteTimeout:
   # those pipes open for as long as it runs -- which is what used to make a
   # timeout wait forever. Shell, not Python: the test runner embeds its
   # interpreter and leaves `sys.executable` empty.
-  _HEARTBEAT = "while true; do echo x >> beat; sleep 0.05; done\n"
-  _COMMAND = "sh heartbeat.sh & sleep 60"
+  if os.name == "nt":
+    _SCRIPT = "heartbeat.bat"
+    _HEARTBEAT = (
+        "@echo off\n:loop\necho x>>beat\nping -n 1 127.0.0.1 >nul\ngoto loop\n"
+    )
+    _BLOCK = "ping -n 60 127.0.0.1 >nul"
+    _COMMAND = f"start /b cmd /c .\\heartbeat.bat & {_BLOCK}"
+  else:
+    _SCRIPT = "heartbeat.sh"
+    _HEARTBEAT = "while true; do echo x >> beat; sleep 0.05; done\n"
+    _BLOCK = "sleep 60"
+    _COMMAND = f"sh heartbeat.sh & {_BLOCK}"
 
   @pytest.fixture(name="spawning_command")
   def _spawning_command(self, env: LocalEnvironment) -> str:
     """Writes the background script and returns the command that starts it."""
-    (env.working_dir / "heartbeat.sh").write_text(self._HEARTBEAT)
+    (env.working_dir / self._SCRIPT).write_text(self._HEARTBEAT)
     return self._COMMAND
 
   @staticmethod
@@ -242,9 +252,6 @@ class TestExecuteTimeout:
     size = beat.stat().st_size
     assert size == before, f"still running: {before} -> {size} bytes"
 
-  @pytest.mark.skipif(
-      not hasattr(os, "killpg"), reason="needs POSIX process groups"
-  )
   @pytest.mark.asyncio
   async def test_timeout_returns_and_reaps_descendants(
       self, env: LocalEnvironment, spawning_command: str
@@ -260,9 +267,6 @@ class TestExecuteTimeout:
     assert result.timed_out
     await self._assert_stopped(env.working_dir / "beat")
 
-  @pytest.mark.skipif(
-      not hasattr(os, "killpg"), reason="needs POSIX process groups"
-  )
   @pytest.mark.asyncio
   async def test_cancellation_reaps_descendants(
       self, env: LocalEnvironment, spawning_command: str
@@ -276,3 +280,15 @@ class TestExecuteTimeout:
       await asyncio.wait_for(task, timeout=30)
 
     await self._assert_stopped(beat)
+
+  @pytest.mark.asyncio
+  async def test_timeout_keeps_output_written_before_it(
+      self, env: LocalEnvironment
+  ):
+    """What a command printed before its deadline is still returned."""
+    result = await asyncio.wait_for(
+        env.execute(f"echo started&& {self._BLOCK}", timeout=1), timeout=30
+    )
+
+    assert result.timed_out
+    assert result.stdout.strip() == "started"
