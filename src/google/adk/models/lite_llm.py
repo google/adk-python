@@ -3860,6 +3860,39 @@ def _extract_grounding_metadata(
   return None
 
 
+def _parse_logprobs(logprobs: Any) -> types.LogprobsResult | None:
+  """Converts OpenAI chat token probabilities to the GenAI response shape."""
+
+  def _field(value: Any, name: str) -> Any:
+    if isinstance(value, Mapping):
+      return value.get(name)
+    return getattr(value, name, None)
+
+  def _candidate(value: Any) -> types.LogprobsResultCandidate:
+    return types.LogprobsResultCandidate(
+        token=_field(value, "token"),
+        log_probability=_field(value, "logprob"),
+        token_id=None,
+    )
+
+  content = _field(logprobs, "content") if logprobs else None
+  if not content:
+    return None
+
+  return types.LogprobsResult(
+      chosen_candidates=[_candidate(item) for item in content],
+      top_candidates=[
+          types.LogprobsResultTopCandidates(
+              candidates=[
+                  _candidate(candidate)
+                  for candidate in _field(item, "top_logprobs") or []
+              ]
+          )
+          for item in content
+      ],
+  )
+
+
 def _model_response_to_generate_content_response(
     response: ModelResponse,
 ) -> LlmResponse:
@@ -3875,6 +3908,7 @@ def _model_response_to_generate_content_response(
 
   message = None
   finish_reason = None
+  logprobs = None
   if (choices := response.get("choices")) and choices:
     if len(choices) > 1:
       logger.error(
@@ -3884,6 +3918,7 @@ def _model_response_to_generate_content_response(
     first_choice = choices[0]
     message = first_choice.get("message", None)
     finish_reason = first_choice.get("finish_reason", None)
+    logprobs = first_choice.get("logprobs", None)
 
   # Handle case where message is None or empty (e.g., when the response contains
   # no text content or tool calls). Create empty LlmResponse instead of raising error.
@@ -3904,6 +3939,7 @@ def _model_response_to_generate_content_response(
     )
 
   _stamp_finish_reason(llm_response, finish_reason)
+  llm_response.logprobs_result = _parse_logprobs(logprobs)
   if response.get("usage", None):
     usage_dict = response["usage"]
     reasoning_tokens = _extract_reasoning_tokens(usage_dict)
@@ -4393,6 +4429,11 @@ async def _build_completion_inputs(
       if key in config_dict:
         mapped_key = param_mapping.get(key, key)
         generation_params[mapped_key] = config_dict[key]
+
+    if config_dict.get("response_logprobs"):
+      generation_params["logprobs"] = True
+      if "logprobs" in config_dict:
+        generation_params["top_logprobs"] = config_dict["logprobs"]
 
     thinking_config = config_dict.get("thinking_config") or {}
     stripped_model = _strip_proxy_prefix(model)
@@ -5244,6 +5285,8 @@ class LiteLlm(BaseLlm):
       usage_metadata = None
       cache_creation_token_count = None
       grounding_metadata = None
+      stream_chosen_candidates: list[types.LogprobsResultCandidate] = []
+      stream_top_candidates: list[types.LogprobsResultTopCandidates] = []
       last_finish_reason: str | None = None
       last_model_version: str | None = None
       fallback_index = 0
@@ -5437,6 +5480,16 @@ class LiteLlm(BaseLlm):
         finalize_text = False
         finalize_finish_reason: str = ""
         choice = next((c for c in part_choices if not c.get("index")), None)
+        part_logprobs_result = _parse_logprobs(
+            choice.get("logprobs") if choice else None
+        )
+        if part_logprobs_result:
+          stream_chosen_candidates.extend(
+              part_logprobs_result.chosen_candidates or []
+          )
+          stream_top_candidates.extend(
+              part_logprobs_result.top_candidates or []
+          )
         # As in _model_response_to_chunk, a ModelResponse chunk carries
         # `message` where a stream chunk carries `delta`.
         delta = (
@@ -5569,7 +5622,7 @@ class LiteLlm(BaseLlm):
           elif isinstance(chunk, TextChunk):
             if chunk.text:
               text_parts.append(chunk.text)
-            yield _message_to_generate_content_response(
+            partial_response = _message_to_generate_content_response(
                 ChatCompletionAssistantMessage(
                     role="assistant",
                     content=chunk.text,
@@ -5577,6 +5630,8 @@ class LiteLlm(BaseLlm):
                 is_partial=True,
                 model_version=part.model,
             )
+            partial_response.logprobs_result = part_logprobs_result
+            yield partial_response
           elif isinstance(chunk, ReasoningChunk):
             if chunk.parts:
               reasoning_parts.extend(chunk.parts)
@@ -5709,6 +5764,16 @@ class LiteLlm(BaseLlm):
             model_version=resolved_model_version,
             finish_reason=last_finish_reason or "stop",
         )
+
+      if stream_chosen_candidates:
+        final_response = (
+            aggregated_llm_response_with_tool_call or aggregated_llm_response
+        )
+        if final_response:
+          final_response.logprobs_result = types.LogprobsResult(
+              chosen_candidates=stream_chosen_candidates,
+              top_candidates=stream_top_candidates,
+          )
 
       # waiting until streaming ends to yield the llm_response as litellm tends
       # to send chunk that contains usage_metadata after the chunk with
