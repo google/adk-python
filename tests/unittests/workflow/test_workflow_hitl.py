@@ -1485,6 +1485,102 @@ async def test_later_resume_replays_only_the_route_chosen_on_rerun(
   assert visits == ['resumed', 'confirmed']
 
 
+@pytest.mark.asyncio
+async def test_late_answer_after_early_route_keeps_route_from_rerun() -> None:
+  """A late alternative answer cannot restore the route from before the pause.
+
+  Setup: The chooser sets a provisional left route, then asks two alternatives.
+  Act: Answer right, then send the late left answer.
+  Assert: The chooser reruns once and only the right branch runs.
+  """
+  visits = []
+
+  @node(rerun_on_resume=True)
+  def choose(ctx: Context) -> Iterator[RequestInput]:
+    if ctx.resume_inputs:
+      visits.append('resumed')
+      ctx.route = 'left' if 'left' in ctx.resume_inputs else 'right'
+      return
+    ctx.route = 'left'
+    yield RequestInput(interrupt_id='left', message='Go left?')
+    yield RequestInput(interrupt_id='right', message='Go right?')
+
+  def left() -> None:
+    visits.append('left')
+
+  def right() -> str:
+    visits.append('right')
+    # A branch that finishes without an output runs again on a later resume.
+    return 'done'
+
+  workflow = Workflow(
+      name='late_answer_early_route',
+      edges=[(START, choose), (choose, {'left': left, 'right': right})],
+  )
+  runner = testing_utils.InMemoryRunner(node=workflow)
+  await runner.run_async('go')
+  for answer in ('right', 'left'):
+    await runner.run_async(
+        testing_utils.UserContent(
+            create_request_input_response(answer, {'ok': True})
+        )
+    )
+    assert visits == ['resumed', 'right']
+
+
+@pytest.mark.asyncio
+async def test_same_turn_sibling_answer_does_not_restore_early_route() -> None:
+  """Answers for a chooser and its sibling can arrive in one message.
+
+  Setup: The chooser sets a provisional left route, and its sibling also asks.
+  Act: Answer both requests in a single message, choosing right.
+  Assert: Both nodes rerun once and the left branch never runs.
+  """
+  visits = []
+
+  @node(rerun_on_resume=True)
+  def choose(ctx: Context) -> Iterator[RequestInput]:
+    if 'choice' in ctx.resume_inputs:
+      visits.append('resumed')
+      ctx.route = ctx.resume_inputs['choice']
+      return
+    ctx.route = 'left'
+    yield RequestInput(interrupt_id='choice', message='Which exit?')
+
+  @node(rerun_on_resume=True)
+  def sibling(ctx: Context) -> Iterator[RequestInput]:
+    if 'other' in ctx.resume_inputs:
+      visits.append('confirmed')
+      return
+    yield RequestInput(interrupt_id='other', message='Confirm?')
+
+  def left() -> None:
+    visits.append('left')
+
+  def right() -> None:
+    visits.append('right')
+
+  workflow = Workflow(
+      name='same_turn_answers',
+      edges=[
+          (START, (choose, sibling)),
+          (choose, {'left': left, 'right': right}),
+      ],
+  )
+  runner = testing_utils.InMemoryRunner(node=workflow)
+  await runner.run_async('go')
+  await runner.run_async(
+      types.Content(
+          parts=[
+              create_request_input_response('choice', {'result': 'right'}),
+              create_request_input_response('other', {'ok': True}),
+          ],
+          role='user',
+      )
+  )
+  assert sorted(visits) == ['confirmed', 'resumed', 'right']
+
+
 @pytest.mark.parametrize('resumable', [False, True])
 @pytest.mark.asyncio
 async def test_rerun_on_resume_node_continues_with_first_answer(
