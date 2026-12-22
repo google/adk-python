@@ -1125,7 +1125,7 @@ def _build_inference_attributes(
       span_attributes[USER_ID] = user_id
 
   if (
-      telemetry_config.store_user_id_mode is ContentCapturingMode.NO_CONTENT
+      not telemetry_config.should_add_user_id_to_logs
       or telemetry_config.should_add_user_id_to_spans
   ):
     delegated_log_only_attributes: dict[str, AttributeValue] = {}

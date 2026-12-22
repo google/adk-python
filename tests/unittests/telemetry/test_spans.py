@@ -3532,13 +3532,16 @@ def test_use_extra_generate_content_attributes_span_opt_in_forwards_user_id(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    'mode,expect_in_extra,expect_in_log_only',
+    'mode,capture_env,expect_in_extra,expect_in_log_only',
     [
-        (None, False, True),
-        ('NO_CONTENT', False, False),
-        ('EVENT_ONLY', False, True),
-        ('SPAN_ONLY', True, False),
-        ('SPAN_AND_EVENT', True, False),
+        (None, None, False, False),
+        (None, 'SPAN_ONLY', False, False),
+        (None, 'EVENT_ONLY', False, True),
+        (None, 'SPAN_AND_EVENT', False, True),
+        ('NO_CONTENT', 'SPAN_AND_EVENT', False, False),
+        ('EVENT_ONLY', None, False, True),
+        ('SPAN_ONLY', 'EVENT_ONLY', True, False),
+        ('SPAN_AND_EVENT', None, True, False),
     ],
 )
 @mock.patch(
@@ -3548,10 +3551,11 @@ async def test_use_inference_span_delegation_respects_adk_store_user_id(
     mock_use_extra,
     monkeypatch,
     mode,
+    capture_env,
     expect_in_extra,
     expect_in_log_only,
 ):
-  """Delegated Gemini inference obeys ``ADK_STORE_USER_ID``."""
+  """Delegated Gemini inference obeys ``ADK_STORE_USER_ID`` and log capture."""
   monkeypatch.setattr(
       'google.adk.telemetry._genai_instrumentor.is_instrumented',
       lambda: True,
@@ -3563,6 +3567,14 @@ async def test_use_inference_span_delegation_respects_adk_store_user_id(
     monkeypatch.delenv('ADK_STORE_USER_ID', raising=False)
   else:
     monkeypatch.setenv('ADK_STORE_USER_ID', mode)
+  if capture_env is None:
+    monkeypatch.delenv(
+        'OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT', raising=False
+    )
+  else:
+    monkeypatch.setenv(
+        'OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT', capture_env
+    )
 
   agent = LlmAgent(name='test_agent', model='gemini-1.5-pro')
   invocation_context = await _create_invocation_context(agent)
@@ -3583,6 +3595,149 @@ async def test_use_inference_span_delegation_respects_adk_store_user_id(
   log_only_attrs = mock_use_extra.call_args.kwargs['log_only_extra_attributes']
   assert (USER_ID in extra_attrs) is expect_in_extra
   assert (USER_ID in log_only_attrs) is expect_in_log_only
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('use_legacy_span', [False, True])
+async def test_delegated_inference_default_no_content_skips_log_only_user_id(
+    monkeypatch, caplog, use_legacy_span
+):
+  """Default no-content delegation neither warns nor attaches ``user.id``."""
+  from opentelemetry.instrumentation import google_genai
+
+  monkeypatch.setattr(
+      'google.adk.telemetry._genai_instrumentor.is_instrumented',
+      lambda: True,
+  )
+  monkeypatch.setenv(
+      'OTEL_SEMCONV_STABILITY_OPT_IN', 'gen_ai_latest_experimental'
+  )
+  monkeypatch.delenv('ADK_STORE_USER_ID', raising=False)
+  monkeypatch.delenv(
+      'OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT', raising=False
+  )
+  monkeypatch.setattr(
+      'google.adk.telemetry.tracing._warned_missing_event_only_key', False
+  )
+  if hasattr(
+      google_genai, 'GENERATE_CONTENT_EVENT_ONLY_EXTRA_ATTRIBUTES_CONTEXT_KEY'
+  ):
+    monkeypatch.delattr(
+        google_genai, 'GENERATE_CONTENT_EVENT_ONLY_EXTRA_ATTRIBUTES_CONTEXT_KEY'
+    )
+
+  agent = LlmAgent(name='test_agent', model='gemini-1.5-pro')
+  invocation_context = await _create_invocation_context(agent)
+  llm_request = LlmRequest(
+      model='gemini-1.5-pro',
+      contents=[types.Content(role='user', parts=[types.Part(text='Hello')])],
+  )
+  model_response_event = mock.MagicMock()
+  model_response_event.id = 'event-123'
+
+  with caplog.at_level('WARNING', logger='google_adk'):
+    if use_legacy_span:
+      with use_generate_content_span(
+          llm_request, invocation_context, model_response_event
+      ):
+        pass
+    else:
+      async with use_inference_span(
+          llm_request, invocation_context, model_response_event
+      ):
+        pass
+  assert not caplog.records
+
+  mock_event_only_key = 'MOCKED_EVENT_ONLY_EXTRA_ATTRIBUTES_CONTEXT_KEY'
+  monkeypatch.setattr(
+      google_genai,
+      'GENERATE_CONTENT_EVENT_ONLY_EXTRA_ATTRIBUTES_CONTEXT_KEY',
+      mock_event_only_key,
+      raising=False,
+  )
+  with mock.patch('opentelemetry.context.set_value') as mock_set_value:
+    if use_legacy_span:
+      with use_generate_content_span(
+          llm_request, invocation_context, model_response_event
+      ):
+        pass
+    else:
+      async with use_inference_span(
+          llm_request, invocation_context, model_response_event
+      ):
+        pass
+
+  mock_set_value.assert_called_once()
+  assert (
+      mock_set_value.call_args.args[0]
+      == google_genai.GENERATE_CONTENT_EXTRA_ATTRIBUTES_CONTEXT_KEY
+  )
+  assert USER_ID not in mock_set_value.call_args.args[1]
+
+
+@pytest.mark.asyncio
+async def test_delegated_inference_log_capture_attaches_or_warns_for_user_id(
+    monkeypatch, caplog
+):
+  """Unset ``ADK_STORE_USER_ID`` with log capture on forwards ``user.id``."""
+  from opentelemetry.instrumentation import google_genai
+
+  monkeypatch.setattr(
+      'google.adk.telemetry._genai_instrumentor.is_instrumented',
+      lambda: True,
+  )
+  monkeypatch.setenv(
+      'OTEL_SEMCONV_STABILITY_OPT_IN', 'gen_ai_latest_experimental'
+  )
+  monkeypatch.delenv('ADK_STORE_USER_ID', raising=False)
+  monkeypatch.setenv(
+      'OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT', 'EVENT_ONLY'
+  )
+  monkeypatch.setattr(
+      'google.adk.telemetry.tracing._warned_missing_event_only_key', False
+  )
+  if hasattr(
+      google_genai, 'GENERATE_CONTENT_EVENT_ONLY_EXTRA_ATTRIBUTES_CONTEXT_KEY'
+  ):
+    monkeypatch.delattr(
+        google_genai, 'GENERATE_CONTENT_EVENT_ONLY_EXTRA_ATTRIBUTES_CONTEXT_KEY'
+    )
+
+  agent = LlmAgent(name='test_agent', model='gemini-1.5-pro')
+  invocation_context = await _create_invocation_context(agent)
+  llm_request = LlmRequest(
+      model='gemini-1.5-pro',
+      contents=[types.Content(role='user', parts=[types.Part(text='Hello')])],
+  )
+  model_response_event = mock.MagicMock()
+  model_response_event.id = 'event-123'
+
+  with caplog.at_level('WARNING', logger='google_adk'):
+    async with use_inference_span(
+        llm_request, invocation_context, model_response_event
+    ):
+      pass
+  assert len(caplog.records) == 1
+  assert USER_ID in caplog.records[0].getMessage()
+
+  mock_event_only_key = 'MOCKED_EVENT_ONLY_EXTRA_ATTRIBUTES_CONTEXT_KEY'
+  monkeypatch.setattr(
+      google_genai,
+      'GENERATE_CONTENT_EVENT_ONLY_EXTRA_ATTRIBUTES_CONTEXT_KEY',
+      mock_event_only_key,
+      raising=False,
+  )
+  with mock.patch('opentelemetry.context.set_value') as mock_set_value:
+    async with use_inference_span(
+        llm_request, invocation_context, model_response_event
+    ):
+      pass
+
+  mock_set_value.assert_any_call(
+      mock_event_only_key,
+      {USER_ID: invocation_context.session.user_id},
+      context=mock.ANY,
+  )
 
 
 @pytest.mark.asyncio
