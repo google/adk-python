@@ -39,6 +39,7 @@ from google.genai import interactions
 from google.genai import types
 from google.genai import version as genai_version
 from google.genai.interactions import CodeExecutionResultStep
+from google.genai.interactions import ErrorEvent
 from google.genai.interactions import FunctionCallStep
 from google.genai.interactions import FunctionResultStep
 from google.genai.interactions import ImageContent
@@ -5420,6 +5421,68 @@ class TestBuildInteractionsEventLog:
     assert (
         interactions_utils.build_interactions_event_log(event)
         == 'Interactions SSE Event: step.start []'
+    )
+
+  @pytest.mark.parametrize('status', ['completed', 'requires_action'])
+  def test_completed_event_reports_interaction_status(self, status):
+    """The completed event carries its status on the nested interaction."""
+    now = datetime.now(timezone.utc).isoformat()
+    event = InteractionCompletedEvent(
+        event_type='interaction.completed',
+        interaction=InteractionSseEventInteraction(
+            id='interaction_123', created=now, updated=now, status=status
+        ),
+    )
+
+    assert (
+        interactions_utils.build_interactions_event_log(event)
+        == f'Interactions SSE Event: interaction.completed [status: {status}]'
+    )
+
+  def test_status_update_event_reports_status(self):
+    event = InteractionStatusUpdate(
+        event_type='interaction.status_update',
+        interaction_id='interaction_123',
+        status='in_progress',
+    )
+
+    assert (
+        interactions_utils.build_interactions_event_log(event)
+        == 'Interactions SSE Event: interaction.status_update [status:'
+        ' in_progress]'
+    )
+
+  def test_error_event_reports_code_and_message(self):
+    """The error event nests its code and message under ``error``."""
+    event = ErrorEvent(
+        event_type='error',
+        error={
+            'code': 'gateway_timeout',
+            'message': 'Deadline expired before operation could complete.',
+        },
+    )
+
+    assert interactions_utils.build_interactions_event_log(event) == (
+        'Interactions SSE Event: error [error: gateway_timeout - Deadline'
+        ' expired before operation could complete.]'
+    )
+
+  @pytest.mark.parametrize(
+      'event',
+      [
+          ErrorEvent(event_type='error'),
+          MagicMock(
+              event_type='interaction.error',
+              id=None,
+              error=None,
+              code=None,
+              message=None,
+          ),
+      ],
+  )
+  def test_error_event_without_details_reports_unknown(self, event):
+    assert interactions_utils.build_interactions_event_log(event) == (
+        f'Interactions SSE Event: {event.event_type} [error: unknown - unknown]'
     )
 
 
