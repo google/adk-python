@@ -2467,6 +2467,11 @@ class RemoteA2aAgent(BaseAgent):
             a2a_request=a2a_request,
         )
 
+    except BaseException:
+      # Every release path leaves the try normally. Unwinding on close,
+      # cancellation or an error must not yield, so skip the release events.
+      should_release_task_control = False
+      raise
     finally:
       if self.mode == AgentMode.TASK and should_release_task_control:
         if task_error_message is not None:
