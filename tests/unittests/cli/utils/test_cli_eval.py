@@ -16,6 +16,8 @@
 
 from __future__ import annotations
 
+import sys
+from types import ModuleType
 from types import SimpleNamespace
 from unittest import mock
 
@@ -402,6 +404,132 @@ async def test_get_app_or_root_agent_app_attribute_not_an_app_instance(
   resolved_app, resolved_root = await get_app_or_root_agent("some/path")
   assert resolved_app is None
   assert resolved_root is root_agent
+
+
+def test_try_get_reset_func_returns_reset_data_of_agent_module(monkeypatch):
+  """`reset_data` is read from the `agent` module, next to `root_agent`."""
+
+  def reset_data():
+    pass
+
+  _patch_agent_module(monkeypatch, SimpleNamespace(reset_data=reset_data))
+
+  from google.adk.cli.cli_eval import try_get_reset_func
+
+  assert try_get_reset_func("some/path") is reset_data
+
+
+def test_try_get_reset_func_reads_package_without_agent_module(monkeypatch):
+  """Like `get_app_or_root_agent`, it falls back to the package itself."""
+
+  def reset_data():
+    pass
+
+  monkeypatch.setattr(
+      "google.adk.cli.cli_eval._get_agent_module",
+      lambda _path: SimpleNamespace(reset_data=reset_data),
+  )
+
+  from google.adk.cli.cli_eval import try_get_reset_func
+
+  assert try_get_reset_func("some/path") is reset_data
+
+
+@pytest.mark.parametrize(
+    "agent_module",
+    [SimpleNamespace(agent=SimpleNamespace()), SimpleNamespace()],
+    ids=["agent_module_without_reset_data", "empty_package"],
+)
+def test_try_get_reset_func_returns_none_without_reset_data(
+    monkeypatch, agent_module
+):
+  monkeypatch.setattr(
+      "google.adk.cli.cli_eval._get_agent_module",
+      lambda _path: agent_module,
+  )
+
+  from google.adk.cli.cli_eval import try_get_reset_func
+
+  assert try_get_reset_func("some/path") is None
+
+
+def test_try_get_reset_func_rejects_reset_data_that_is_not_callable(
+    monkeypatch,
+):
+  _patch_agent_module(monkeypatch, SimpleNamespace(reset_data="not callable"))
+
+  from google.adk.cli.cli_eval import try_get_reset_func
+
+  with pytest.raises(TypeError, match="reset_data must be callable"):
+    try_get_reset_func("some/path")
+
+
+@pytest.mark.parametrize("path_form", ["absolute", "relative"])
+def test_try_get_reset_func_uses_the_imported_agent_package(
+    monkeypatch, tmp_path, path_form
+):
+  """`reset_data` must reset the module state that the root agent works on.
+
+  Importing the package again would give it a second copy of that state.
+  """
+  from google.adk.cli.cli_eval import _get_agent_module
+  from google.adk.cli.cli_eval import try_get_reset_func
+
+  agent_path = tmp_path / "my_agent"
+  agent_path.mkdir()
+  (agent_path / "__init__.py").write_text("def reset_data():\n  pass\n")
+  monkeypatch.chdir(tmp_path)
+
+  try:
+    # `get_app_or_root_agent` imports the agent package like this.
+    agent_module = _get_agent_module(str(agent_path))
+
+    reset_func = try_get_reset_func(
+        str(agent_path) if path_form == "absolute" else "my_agent"
+    )
+
+    assert reset_func is agent_module.reset_data
+  finally:
+    sys.modules.pop("agent", None)
+
+
+def test_try_get_reset_func_imports_an_agent_package_not_imported_yet(
+    tmp_path,
+):
+  """Another agent package imported under the same name is not used."""
+  from google.adk.cli.cli_eval import _get_agent_module
+  from google.adk.cli.cli_eval import try_get_reset_func
+
+  for name in ("first_agent", "second_agent"):
+    (tmp_path / name).mkdir()
+    (tmp_path / name / "__init__.py").write_text(
+        f"def reset_data():\n  return {name!r}\n"
+    )
+
+  try:
+    _get_agent_module(str(tmp_path / "first_agent"))
+
+    reset_func = try_get_reset_func(str(tmp_path / "second_agent"))
+
+    assert reset_func() == "second_agent"
+  finally:
+    sys.modules.pop("agent", None)
+
+
+def test_try_get_reset_func_ignores_an_agent_module_without_a_file(
+    monkeypatch,
+):
+  """A module that was not imported from a file is never the agent package."""
+
+  def reset_data():
+    pass
+
+  monkeypatch.setitem(sys.modules, "agent", ModuleType("agent"))
+  _patch_agent_module(monkeypatch, SimpleNamespace(reset_data=reset_data))
+
+  from google.adk.cli.cli_eval import try_get_reset_func
+
+  assert try_get_reset_func("some/path") is reset_data
 
 
 @pytest.mark.asyncio

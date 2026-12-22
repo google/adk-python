@@ -15,6 +15,7 @@
 from __future__ import annotations
 
 from collections.abc import Awaitable
+from collections.abc import Callable
 from collections.abc import Mapping
 import importlib
 import json
@@ -22,6 +23,7 @@ import logging
 import os
 from os import path
 import statistics
+import sys
 from typing import Any
 from typing import cast
 from typing import Protocol
@@ -147,6 +149,9 @@ class AgentEvaluator:
         path, there is convention in place here, where the code is going to
         look for 'root_agent' or `get_agent_async` in the loaded module. Pass
         an agent or App when it needs values that are only known at runtime.
+        For a module path, a `reset_data()` defined next to `root_agent` is
+        called before each run of each eval case, and inference then runs one
+        eval case at a time.
       eval_set: The eval set.
       criteria: Evaluation criteria, a dictionary of metric names to their
         respective thresholds. This field is deprecated.
@@ -175,8 +180,9 @@ class AgentEvaluator:
 
     Raises:
       TypeError: If `agent_module` is not a module path, `BaseNode`, or `App`,
-        if an `App` has no `root_agent`, or if `agent_name` is set when the
-        root node is not a `BaseAgent`.
+        if an `App` has no `root_agent`, if `agent_name` is set when the root
+        node is not a `BaseAgent`, or if the module's `reset_data` is not
+        callable.
     """
     if num_runs < 1:
       raise ValueError(f"`num_runs` must be at least 1, got {num_runs}.")
@@ -213,6 +219,9 @@ class AgentEvaluator:
     agent_for_eval, app = await AgentEvaluator._get_agent_for_eval(
         module_name=agent_module, agent_name=agent_name
     )
+    # A module can define `reset_data()` to reset the state its tools keep in
+    # memory. The eval service calls it before each run of each eval case.
+    reset_func = AgentEvaluator._get_reset_func(agent_module)
     agent_label = AgentEvaluator._get_agent_label(agent_module)
     eval_metrics = get_eval_metrics_from_config(eval_config)
 
@@ -259,6 +268,7 @@ class AgentEvaluator:
         eval_set_results_manager=eval_set_results_manager,
         metric_evaluator_registry=metric_evaluator_registry,
         parallelism=parallelism,
+        reset_func=reset_func,
     )
 
     # Step 2: Post-process the results!
@@ -338,6 +348,9 @@ class AgentEvaluator:
         path, there is convention in place here, where the code is going to
         look for 'root_agent' or 'get_agent_async' in the loaded module. Pass
         an agent or App when it needs values that are only known at runtime.
+        For a module path, a `reset_data()` defined next to `root_agent` is
+        called before each run of each eval case, and inference then runs one
+        eval case at a time.
       eval_dataset_file_path_or_dir: The eval data set. This can be either a
         string representing full path to the file containing eval dataset, or a
         directory that is recursively explored for all files that have a
@@ -368,8 +381,9 @@ class AgentEvaluator:
 
     Raises:
       TypeError: If `agent_module` is not a module path, `BaseNode`, or `App`,
-        if an `App` has no `root_agent`, or if `agent_name` is set when the
-        root node is not a `BaseAgent`.
+        if an `App` has no `root_agent`, if `agent_name` is set when the root
+        node is not a `BaseAgent`, or if the module's `reset_data` is not
+        callable.
     """
     if num_runs < 1:
       raise ValueError(f"`num_runs` must be at least 1, got {num_runs}.")
@@ -766,6 +780,35 @@ class AgentEvaluator:
     return root_agent, app
 
   @staticmethod
+  def _get_reset_func(
+      agent_module: str | BaseNode | App,
+  ) -> Callable[[], object] | None:
+    """Returns the `reset_data` function of the agent's module, if any.
+
+    It is looked up next to `root_agent`, as `_load_agent_from_module` does,
+    in the module that `_load_agent_from_module` already imported. So it
+    resets the state that the loaded agent works on. An agent or `App` passed
+    in has no module, so it has no `reset_data`.
+
+    Raises:
+      TypeError: If the module defines a `reset_data` that is not callable.
+    """
+    if not isinstance(agent_module, str):
+      return None
+    loaded_module = sys.modules.get(agent_module)
+    if loaded_module is None:
+      return None
+    agent_module_with_agent: object = getattr(
+        loaded_module, "agent", loaded_module
+    )
+    reset_func: object = getattr(agent_module_with_agent, "reset_data", None)
+    if reset_func is None:
+      return None
+    if not callable(reset_func):
+      raise TypeError("agent.reset_data must be callable when provided.")
+    return reset_func
+
+  @staticmethod
   def _get_eval_sets_manager(
       app_name: str, eval_set: EvalSet
   ) -> EvalSetsManager:
@@ -798,6 +841,7 @@ class AgentEvaluator:
       eval_set_results_manager: EvalSetResultsManager | None = None,
       metric_evaluator_registry: MetricEvaluatorRegistry | None = None,
       parallelism: int | None = None,
+      reset_func: Callable[[], object] | None = None,
   ) -> dict[str, list[EvalCaseResult]]:
     """Returns EvalCaseResults grouped by eval case id.
 
@@ -824,6 +868,7 @@ class AgentEvaluator:
         app=app,
         eval_set_results_manager=eval_set_results_manager,
         metric_evaluator_registry=metric_evaluator_registry,
+        reset_func=reset_func,
     )
 
     if live_model_config:

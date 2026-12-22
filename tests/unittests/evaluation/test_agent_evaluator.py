@@ -20,6 +20,9 @@ import builtins
 import json
 import os
 from pathlib import Path
+import sys
+import textwrap
+from types import ModuleType
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -666,6 +669,42 @@ async def test_evaluate_eval_set_raises_when_num_runs_less_than_one(num_runs):
     )
 
 
+@pytest.mark.asyncio
+async def test_evaluate_eval_set_passes_reset_data_of_module_path(
+    mocker, monkeypatch
+):
+  """For a module path, the module's `reset_data` reaches LocalEvalService."""
+
+  def reset_data():
+    pass
+
+  agent_module = ModuleType("my.agent.module")
+  agent_module.reset_data = reset_data
+  monkeypatch.setitem(sys.modules, "my.agent.module", agent_module)
+  mocker.patch.object(
+      AgentEvaluator,
+      "_get_agent_for_eval",
+      new=mocker.AsyncMock(return_value=(mocker.MagicMock(), None)),
+  )
+  mock_local_eval_service_cls = mocker.patch(
+      "google.adk.evaluation.local_eval_service.LocalEvalService"
+  )
+  instance = mock_local_eval_service_cls.return_value
+  instance.perform_inference = _empty_async_gen
+  instance.evaluate = _empty_async_gen
+
+  await AgentEvaluator.evaluate_eval_set(
+      agent_module="my.agent.module",
+      eval_set=_make_eval_set(),
+      eval_config=EvalConfig(),
+      num_runs=1,
+  )
+
+  assert (
+      mock_local_eval_service_cls.call_args.kwargs["reset_func"] is reset_data
+  )
+
+
 class TestGetAgentForEval:
   """Resolution of the wrapping App alongside the agent to evaluate."""
 
@@ -735,6 +774,72 @@ class TestGetAgentForEval:
     assert resolved_app is app
 
 
+class TestGetResetFunc:
+  """The `reset_data` hook is read from the module the agent was loaded from."""
+
+  def test_returns_reset_data_of_the_agent_module(self, monkeypatch):
+    """The hook is read next to `root_agent`, in the package's `agent`."""
+
+    def reset_data():
+      pass
+
+    package = ModuleType("my_agent_package")
+    package.agent = ModuleType("my_agent_package.agent")
+    package.agent.reset_data = reset_data
+    monkeypatch.setitem(sys.modules, "my_agent_package", package)
+
+    assert AgentEvaluator._get_reset_func("my_agent_package") is reset_data
+
+  def test_reads_a_module_with_no_agent_member_itself(self, monkeypatch):
+    """For a path ending in `.agent`, the hook is read from that module."""
+
+    def reset_data():
+      pass
+
+    agent_module = ModuleType("my_agent_package.agent")
+    agent_module.reset_data = reset_data
+    monkeypatch.setitem(sys.modules, "my_agent_package.agent", agent_module)
+
+    assert (
+        AgentEvaluator._get_reset_func("my_agent_package.agent") is reset_data
+    )
+
+  def test_returns_none_without_reset_data(self, monkeypatch):
+    package = ModuleType("my_agent_package")
+    package.agent = ModuleType("my_agent_package.agent")
+    monkeypatch.setitem(sys.modules, "my_agent_package", package)
+
+    assert AgentEvaluator._get_reset_func("my_agent_package") is None
+
+  @pytest.mark.parametrize(
+      "agent_module",
+      [
+          BaseAgent(name="root_agent"),
+          App(name="my_app", root_agent=BaseAgent(name="root_agent")),
+      ],
+  )
+  def test_returns_none_for_an_agent_or_app_passed_in(self, agent_module):
+    """An agent or App passed in has no module to read a hook from."""
+    assert AgentEvaluator._get_reset_func(agent_module) is None
+
+  def test_returns_none_for_a_module_that_is_not_loaded(self, monkeypatch):
+    """A module is not imported here; `_load_agent_from_module` does that."""
+    monkeypatch.delitem(sys.modules, "my_agent_package", raising=False)
+
+    assert AgentEvaluator._get_reset_func("my_agent_package") is None
+
+  def test_rejects_reset_data_that_is_not_callable(self, monkeypatch):
+    package = ModuleType("my_agent_package")
+    package.agent = ModuleType("my_agent_package.agent")
+    package.agent.reset_data = "not callable"
+    monkeypatch.setitem(sys.modules, "my_agent_package", package)
+
+    with pytest.raises(
+        TypeError, match="agent.reset_data must be callable when provided."
+    ):
+      AgentEvaluator._get_reset_func("my_agent_package")
+
+
 class TestGetEvalResultsByEvalId:
   """The pytest-gate path forwards the App into LocalEvalService."""
 
@@ -801,6 +906,150 @@ class TestGetEvalResultsByEvalId:
     )
 
     assert mock_service_cls.call_args.kwargs["app"] is None
+
+  @pytest.mark.asyncio
+  async def test_reset_func_is_forwarded_to_local_eval_service(self, mocker):
+    """The reset function given to it reaches LocalEvalService."""
+
+    def reset_data():
+      pass
+
+    mock_service_cls = mocker.patch(
+        "google.adk.evaluation.local_eval_service.LocalEvalService"
+    )
+    mock_service = mock_service_cls.return_value
+    mock_service.perform_inference = mocker.MagicMock(
+        side_effect=self._empty_async_gen_factory()
+    )
+    mock_service.evaluate = mocker.MagicMock(
+        side_effect=self._empty_async_gen_factory()
+    )
+
+    await AgentEvaluator._get_eval_results_by_eval_id(
+        agent_for_eval=BaseAgent(name="root_agent"),
+        eval_set=EvalSet(eval_set_id="set-1", eval_cases=[]),
+        eval_metrics=[],
+        num_runs=1,
+        user_simulator_provider=UserSimulatorProvider(),
+        app_name="test_app",
+        reset_func=reset_data,
+    )
+
+    assert mock_service_cls.call_args.kwargs["reset_func"] is reset_data
+
+  @pytest.mark.asyncio
+  async def test_none_reset_func_is_forwarded_by_default(self, mocker):
+    """When no reset function is provided, LocalEvalService receives None."""
+    mock_service_cls = mocker.patch(
+        "google.adk.evaluation.local_eval_service.LocalEvalService"
+    )
+    mock_service = mock_service_cls.return_value
+    mock_service.perform_inference = mocker.MagicMock(
+        side_effect=self._empty_async_gen_factory()
+    )
+    mock_service.evaluate = mocker.MagicMock(
+        side_effect=self._empty_async_gen_factory()
+    )
+
+    await AgentEvaluator._get_eval_results_by_eval_id(
+        agent_for_eval=BaseAgent(name="root_agent"),
+        eval_set=EvalSet(eval_set_id="set-1", eval_cases=[]),
+        eval_metrics=[],
+        num_runs=1,
+        user_simulator_provider=UserSimulatorProvider(),
+        app_name="test_app",
+    )
+
+    assert mock_service_cls.call_args.kwargs["reset_func"] is None
+
+
+_LIGHT_AGENT_SOURCE = textwrap.dedent("""\
+    from google.adk.agents.base_agent import BaseAgent
+    from google.adk.events.event import Event
+    from google.genai import types
+
+    _LIGHT = "ON"
+
+
+    def reset_data():
+      global _LIGHT
+      _LIGHT = "ON"
+
+
+    class LightAgent(BaseAgent):
+
+      async def _run_async_impl(self, ctx):
+        global _LIGHT
+        reply = f"The light is {_LIGHT}."
+        _LIGHT = "OFF"
+        yield Event(
+            author=self.name,
+            invocation_id=ctx.invocation_id,
+            content=types.Content(
+                role="model", parts=[types.Part(text=reply)]
+            ),
+        )
+
+
+    root_agent = LightAgent(name="light_agent")
+    """)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "agent_module",
+    ["light_agent_package", "light_agent_package.agent"],
+    ids=["package", "agent_module"],
+)
+async def test_evaluate_eval_set_resets_agent_state_before_each_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, agent_module: str
+):
+  """A module's `reset_data()` runs before each run of each eval case.
+
+  The agent answers from module-level state and then changes it, so two
+  identical eval cases, run twice each, all pass only if that state is reset
+  before every run.
+  """
+  package_path = tmp_path / "light_agent_package"
+  package_path.mkdir()
+  (package_path / "__init__.py").write_text(
+      "from . import agent\n", encoding="utf-8"
+  )
+  (package_path / "agent.py").write_text(_LIGHT_AGENT_SOURCE, encoding="utf-8")
+  monkeypatch.syspath_prepend(str(tmp_path))
+  eval_cases = [
+      EvalCase(
+          eval_id=eval_id,
+          conversation=[
+              Invocation(
+                  user_content=genai_types.Content(
+                      role="user",
+                      parts=[genai_types.Part(text="Is the light on?")],
+                  ),
+                  final_response=genai_types.Content(
+                      role="model",
+                      parts=[genai_types.Part(text="The light is ON.")],
+                  ),
+              )
+          ],
+      )
+      for eval_id in ("case_1", "case_2")
+  ]
+
+  module_names = ("light_agent_package", "light_agent_package.agent")
+  for module_name in module_names:
+    sys.modules.pop(module_name, None)
+  try:
+    await AgentEvaluator.evaluate_eval_set(
+        agent_module=agent_module,
+        eval_set=EvalSet(eval_set_id="light", eval_cases=eval_cases),
+        eval_config=EvalConfig(criteria={"response_match_score": 1.0}),
+        num_runs=2,
+        print_detailed_results=False,
+    )
+  finally:
+    for module_name in module_names:
+      sys.modules.pop(module_name, None)
 
 
 def _content(text: str) -> genai_types.Content:
