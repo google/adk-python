@@ -871,9 +871,10 @@ def test_aggregate_invocation_results():
       per_invocation_results
   )
 
-  # Only 4 / 8 invocations are evaluated, and 2 / 4 are valid.
-  assert aggregated_result.overall_score == 0.5
-  assert aggregated_result.overall_eval_status == EvalStatus.PASSED
+  # Three unscored invocations are counted as valid for the best-case score.
+  # Since that best case (5 / 7) passes, the case must remain NOT_EVALUATED.
+  assert aggregated_result.overall_score is None
+  assert aggregated_result.overall_eval_status == EvalStatus.NOT_EVALUATED
 
 
 def test_aggregate_invocation_results_none_evaluated():
@@ -954,3 +955,61 @@ async def test_evaluate_invocations_returns_reasoning_of_majority_verdict():
       == "The agent says Lyon; the reference says Paris."
   )
   assert result.per_invocation_results[0].rubric_scores is None
+
+
+def test_aggregate_invocation_results_partial_unscored_remains_not_evaluated():
+  evaluator = _create_test_evaluator_gemini(threshold=0.8)
+  actual_invocation, expected_invocation = _create_test_invocations(
+      "candidate text", "reference text"
+  )
+  per_invocation_results = [
+      PerInvocationResult(
+          actual_invocation=actual_invocation,
+          expected_invocation=expected_invocation,
+          score=1.0,
+          eval_status=EvalStatus.PASSED,
+      ),
+      PerInvocationResult(
+          actual_invocation=actual_invocation,
+          expected_invocation=expected_invocation,
+          score=None,
+          eval_status=EvalStatus.NOT_EVALUATED,
+      ),
+  ]
+
+  result = evaluator.aggregate_invocation_results(per_invocation_results)
+
+  assert result.overall_score is None
+  assert result.overall_eval_status == EvalStatus.NOT_EVALUATED
+
+
+def test_aggregate_invocation_results_fails_even_with_unscored_as_valid():
+  evaluator = _create_test_evaluator_gemini(threshold=0.8)
+  actual_invocation, expected_invocation = _create_test_invocations(
+      "candidate text", "reference text"
+  )
+  per_invocation_results = [
+      PerInvocationResult(
+          actual_invocation=actual_invocation,
+          expected_invocation=expected_invocation,
+          score=0.0,
+          eval_status=EvalStatus.FAILED,
+      ),
+      PerInvocationResult(
+          actual_invocation=actual_invocation,
+          expected_invocation=expected_invocation,
+          score=0.0,
+          eval_status=EvalStatus.FAILED,
+      ),
+      PerInvocationResult(
+          actual_invocation=actual_invocation,
+          expected_invocation=expected_invocation,
+          score=None,
+          eval_status=EvalStatus.NOT_EVALUATED,
+      ),
+  ]
+
+  result = evaluator.aggregate_invocation_results(per_invocation_results)
+
+  assert result.overall_score == 1 / 3
+  assert result.overall_eval_status == EvalStatus.FAILED

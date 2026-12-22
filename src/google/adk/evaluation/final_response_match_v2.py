@@ -294,23 +294,36 @@ class FinalResponseMatchV2Evaluator(LlmAsJudge[LlmAsAJudgeCriterion]):
   def aggregate_invocation_results(
       self, per_invocation_results: list[PerInvocationResult]
   ) -> EvaluationResult:
-    """Computes the fraction of invocation results that are valid."""
+    """Computes the valid fraction without letting unscored invocations inflate it.
+
+    An unscored invocation is counted as valid when computing the best-case
+    score. The case remains NOT_EVALUATED unless it still fails under that
+    best-case assumption.
+    """
     num_valid: float = 0
-    num_evaluated = 0
+    num_unscored = 0
     for result in per_invocation_results:
       if result.score is None or result.eval_status == EvalStatus.NOT_EVALUATED:
+        num_unscored += 1
         continue
-      num_evaluated += 1
       num_valid += result.score
 
-    if num_evaluated == 0:
+    if not per_invocation_results:
       return EvaluationResult(
           overall_score=None,
           overall_eval_status=EvalStatus.NOT_EVALUATED,
           per_invocation_results=per_invocation_results,
       )
 
-    overall_score = num_valid / num_evaluated
+    if num_unscored:
+      best_case_score = (num_valid + num_unscored) / len(per_invocation_results)
+      overall_score = (
+          best_case_score
+          if best_case_score < self._criterion.threshold
+          else None
+      )
+    else:
+      overall_score = num_valid / len(per_invocation_results)
     return EvaluationResult(
         overall_score=overall_score,
         overall_eval_status=get_eval_status(
