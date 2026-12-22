@@ -1510,7 +1510,8 @@ async def test_late_answer_after_early_route_keeps_route_from_rerun() -> None:
 
   def right() -> str:
     visits.append('right')
-    # A branch that finishes without an output runs again on a later resume.
+    # A branch that finishes without an output runs again on a later resume
+    # (https://github.com/google/adk-python/issues/7666).
     return 'done'
 
   workflow = Workflow(
