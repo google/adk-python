@@ -29,6 +29,8 @@ from google.adk.models._capabilities import LlmCapabilities
 from google.adk.models._fallback_model import _SNAPSHOT_PRIVATE
 from google.adk.models._fallback_model import _status_code
 from google.adk.models._fallback_model import _UNSNAPSHOTTED_PRIVATE
+from google.adk.models._transient_user_content import append_tool_content
+from google.adk.models._transient_user_content import is_tool_appended_content
 from google.adk.models.base_llm import BaseLlm
 from google.adk.models.base_llm_connection import BaseLlmConnection
 from google.adk.models.google_llm import Gemini
@@ -1001,6 +1003,39 @@ async def test_rollback_preserves_transient_user_content_identity():
 
   assert len(responses) == 1
   assert transient_matches == [[True, False], [True, False]]
+
+
+@pytest.mark.asyncio
+async def test_rollback_preserves_tool_appended_content_identity():
+  appended_matches: list[list[bool]] = []
+
+  class _CheckingLlm(_MutatingLlm):
+
+    async def generate_content_async(self, llm_request, stream=False):
+      appended_matches.append([
+          is_tool_appended_content(llm_request, c) for c in llm_request.contents
+      ])
+      async for resp in super().generate_content_async(llm_request, stream):
+        yield resp
+
+  fallback = FallbackModel(
+      models=[
+          _CheckingLlm(model='primary', error=_rate_limited()),
+          _CheckingLlm(model='backup'),
+      ]
+  )
+  request = LlmRequest(
+      contents=[types.Content(role='user', parts=[types.Part(text='hello')])]
+  )
+  append_tool_content(
+      request,
+      types.Content(role='user', parts=[types.Part(text='hello')]),
+  )
+
+  responses = await _collect(fallback, request)
+
+  assert len(responses) == 1
+  assert appended_matches == [[False, True], [False, True]]
 
 
 def test_supports_dynamic_instruction_routing_requires_all_delegates():

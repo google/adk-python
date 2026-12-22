@@ -1,6 +1,6 @@
 # Agent Development Kit (ADK) 2.0
 
-[![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
+[![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](https://github.com/google/adk-python/blob/main/LICENSE)
 [![PyPI version](https://img.shields.io/pypi/v/google-adk.svg)](https://pypi.org/project/google-adk/)
 [![Python versions](https://img.shields.io/pypi/pyversions/google-adk.svg)](https://pypi.org/project/google-adk/)
 [![PyPI downloads](https://static.pepy.tech/badge/google-adk/month)](https://pepy.tech/project/google-adk)
@@ -26,32 +26,35 @@
   <a href="https://github.com/google/adk-java">ADK Java</a>,
   <a href="https://github.com/google/adk-kotlin">ADK Kotlin</a>,
   <a href="https://github.com/google/adk-go">ADK Go</a> &
-  <a href="https://github.com/google/adk-js">ADK Typescript</a>.
+  <a href="https://github.com/google/adk-js">ADK TypeScript</a>.
 </h3>
 
 Agent Development Kit (ADK) is a flexible and modular framework that applies
 software development principles to AI agent creation. It is designed to
 simplify building, deploying, and orchestrating agent workflows, from simple
-tasks to complex systems. While optimized for Gemini, ADK is model-agnostic,
-deployment-agnostic, and compatible with other frameworks.
+tasks to complex systems. While optimized for Gemini, ADK is
+[model-agnostic](https://adk.dev/agents/models/), deployment-agnostic, and
+compatible with other frameworks.
 
 ## ✨ Key Features
 
-- **Workflow Runtime**: A graph-based execution engine for composing
+- **Workflow Runtime**: A
+  [graph-based execution engine](https://adk.dev/graphs/) for composing
   deterministic execution flows for agentic apps, with support for routing,
   fan-out/fan-in, loops, retry, state management, dynamic nodes,
   human-in-the-loop, and nested workflows.
 
-- **Task API**: Structured agent-to-agent delegation with multi-turn task
-  mode, single-turn controlled output, mixed delegation patterns,
-  human-in-the-loop, and task agents as workflow nodes.
+- **Task API**:
+  [Structured agent-to-agent delegation](https://adk.dev/workflows/collaboration/)
+  with multi-turn task mode, single-turn controlled output, mixed delegation
+  patterns, human-in-the-loop, and task agents as workflow nodes.
 
 - **Modular Multi-Agent Systems**: Design scalable applications by composing
   multiple specialized agents into flexible hierarchies.
 
 - **Rich Tool Ecosystem**: Utilize pre-built tools, custom functions,
   OpenAPI specs, MCP tools or integrate existing tools to give agents diverse
-  capabilities, all for tight integration with the Google ecosystem.
+  capabilities, including tight integration with the Google ecosystem.
 
 - **Code-First Development**: Define agent logic, tools, and orchestration
   directly in Python for ultimate flexibility, testability, and versioning.
@@ -60,6 +63,16 @@ deployment-agnostic, and compatible with other frameworks.
   [Agent Config](https://adk.dev/agents/config/) feature.
 
 - **Tool Confirmation**: A [tool confirmation flow (HITL)](https://adk.dev/tools-custom/confirmation/) that can guard tool execution with explicit confirmation and custom input.
+
+- **Live and Voice Agents**: Build
+  [real-time voice, audio, and video agents](https://adk.dev/live/) with
+  bidirectional streaming.
+
+- **Agent2Agent (A2A)**: Expose an agent to other agents, or call remote
+  agents, over the [A2A protocol](https://adk.dev/a2a/).
+
+- **Built-in Evaluation**: [Evaluate](https://adk.dev/evaluate/) an agent's
+  final response and its step-by-step trajectory against test cases.
 
 - **Deploy Anywhere**: Easily containerize and deploy agents on Cloud Run or
   scale seamlessly with Agent Runtime on Gemini Enterprise Agent Platform
@@ -78,7 +91,7 @@ pip install google-adk
 **Requirements:** Python 3.11+.
 
 For transitive dependency protection, we recommend installing with our companion
-constraints files (for python 3.11 to 3.15).
+constraints files (for Python 3.11 to 3.15).
 
 Choose the constraints file matching your Python version:
 
@@ -109,9 +122,23 @@ Note: The development version is built directly from the latest code commits. Wh
 
 ## Quick Start
 
+Create an agent project:
+
+```bash
+adk create my_agent
+```
+
+The command asks which model to use and how to authenticate, for example with
+a Gemini API key from [Google AI Studio](https://aistudio.google.com/apikey).
+In the `my_agent` folder it writes `agent.py`, `__init__.py`, a `.env` file
+that holds the key, and a `.gitignore` that lists `.env`.
+
 > **Beginner Note:** ADK applications are built using two main classes:
 > **`Agent`** (defines an AI's instructions, tools, and behavior) and
 > **`Workflow`** (orchestrates agents and tasks in a graph-based flow).
+
+`agent.py` defines `root_agent`, the entry point that ADK runs. It can be an
+`Agent` or a `Workflow`.
 
 ### Agent
 
@@ -166,7 +193,14 @@ A built-in development UI to help you test, evaluate, debug, and showcase your a
 
 ### Evaluate Agents
 
-Run the bundled evaluation sample from the repo root:
+`adk eval` needs the evaluation dependencies:
+
+```bash
+pip install "google-adk[eval]"
+```
+
+Then, with `GOOGLE_API_KEY` set in your environment, run the bundled evaluation
+sample from the root of a clone of this repo:
 
 ```bash
 adk eval \
@@ -189,11 +223,17 @@ Deploying the Agent in Google Cloud (Cloud Run)
 adk deploy cloud_run --with_ui <agent-folder>
 ```
 
-You may set the following environment variables in adk command, or in a .env file instead.
+To set environment variables on the deployed service, pass `--env` once per
+variable:
 
 ```bash
 adk deploy cloud_run --with_ui --env GOOGLE_GENAI_USE_ENTERPRISE=1 <agent-folder>
 ```
+
+`adk deploy agent_engine` deploys to
+[Agent Runtime](https://adk.dev/deploy/agent-runtime/) and `adk deploy gke` to
+[Google Kubernetes Engine](https://adk.dev/deploy/gke/). See
+[Deploying Your Agent](https://adk.dev/deploy/) for every option.
 
 ## 📚 Documentation
 
@@ -211,7 +251,7 @@ adk deploy cloud_run --with_ui --env GOOGLE_GENAI_USE_ENTERPRISE=1 <agent-folder
 We welcome contributions from the community! Whether it's bug reports, feature requests, documentation improvements, or code contributions, please see our:
 
 - [General contribution guideline and flow](https://adk.dev/community/contributing-guide/).
-- [Code Contributing Guidelines](./CONTRIBUTING.md) to get started.
+- [Code Contributing Guidelines](https://github.com/google/adk-python/blob/main/CONTRIBUTING.md) to get started.
 
 ## Community Repo
 
@@ -223,14 +263,10 @@ of the ADK.
 
 If you want to develop an agent via vibe coding, the [llms.txt](https://adk.dev/llms.txt) and [llms-full.txt](https://adk.dev/llms-full.txt) files published on the ADK documentation site can be used as context for an LLM. The former is a summarized version, while the latter contains the full documentation for LLMs with a large context window.
 
-## Community Events
-
-- [Completed] ADK's 1st community meeting on Wednesday, October 15, 2025. Remember to [join our group](https://groups.google.com/g/adk-community) to get access to the [recording](https://drive.google.com/file/d/1rpXDq5NSH8-MyMeYI6_5pZ3Lhn0X9BQf/view), and [deck](https://docs.google.com/presentation/d/1_b8LG4xaiadbUUDzyNiapSFyxanc9ZgFdw7JQ6zmZ9Q/edit?slide=id.g384e60cdaca_0_658&resourcekey=0-tjFFv0VBQhpXBPCkZr0NOg#slide=id.g384e60cdaca_0_658).
-
 ## 📄 License
 
 This project is licensed under the Apache 2.0 License — see the
-[LICENSE](LICENSE) file for details.
+[LICENSE](https://github.com/google/adk-python/blob/main/LICENSE) file for details.
 
 ______________________________________________________________________
 

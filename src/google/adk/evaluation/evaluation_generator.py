@@ -15,6 +15,8 @@
 from __future__ import annotations
 
 import asyncio
+from collections import defaultdict
+from collections import deque
 import copy
 import importlib
 import logging
@@ -113,6 +115,13 @@ _LIVE_RUN_CONFIG = RunConfig(
         )
     ),
 )
+
+
+def _has_only_function_responses(content: Content) -> bool:
+  """Returns True if every part of `content` is a function response."""
+  if not content.parts:
+    return False
+  return all(part.function_response for part in content.parts)
 
 
 def _send_audio_to_live(
@@ -626,6 +635,9 @@ class EvaluationGenerator:
   ) -> list[list[dict[str, object]]]:
     """Returns evaluation responses by combining session data with eval data.
 
+    Within each conversation, repeated queries match successive recorded
+    invocations with the same user text.
+
     Args:
       session_path: Path to a json file that contains session data.
       eval_dataset: The eval data set that should be combined with the session
@@ -1083,7 +1095,12 @@ class EvaluationGenerator:
         if current_author == _USER_AUTHOR:
           # If the author is the user, then we just identify it and move on
           # to the next event.
-          if event.content is not None:
+          # A user event that only answers function calls, such as the reply
+          # to `adk_request_confirmation`, belongs to the same invocation but
+          # is not the user's message, so it must not replace one.
+          if event.content is not None and not (
+              user_content.parts and _has_only_function_responses(event.content)
+          ):
             user_content = event.content
             invocation_timestamp = event.timestamp
           continue
@@ -1398,44 +1415,48 @@ class EvaluationGenerator:
       data: list[dict[str, object]],
   ) -> list[dict[str, object]]:
     """Process the queries using the existing session data without invoking the runner."""
-    responses = data.copy()
+    events_by_invocation_id = (
+        EvaluationGenerator._collect_events_by_invocation_id(
+            get_active_events(session_data.events)
+        )
+    )
+    # Queue each invocation once per query, in recorded order.
+    invocations_by_query: dict[str, deque[list[Event]]] = defaultdict(deque)
+    for events in events_by_invocation_id.values():
+      queries = {
+          event.content.parts[0].text
+          for event in events
+          if event.author == _USER_AUTHOR
+          and event.content
+          and event.content.parts
+      }
+      for text in queries:
+        if text is not None:
+          invocations_by_query[text].append(events)
 
-    # Iterate through the provided queries and align them with the session
-    # events
-    for index, eval_entry in enumerate(responses):
+    responses = [entry.copy() for entry in data]
+    for eval_entry in responses:
       query = eval_entry.get("query")
       if not isinstance(query, str):
         raise ValueError("Each evaluation entry must contain a string query.")
       actual_tool_uses: list[dict[str, object]] = []
       response: str | None = None
 
-      # Search for the corresponding session events
-      for event in session_data.events:
-        # Match the query to a user event
-        if (
-            event.author == "user"
-            and event.content
-            and event.content.parts
-            and event.content.parts[0].text == query
-        ):
-          # Look for subsequent tool usage or model responses
-          for subsequent_event in session_data.events:
-            if subsequent_event.invocation_id == event.invocation_id:
-              content = subsequent_event.content
-              if content is None or not content.parts:
-                continue
-              first_part = content.parts[0]
-              # Extract tool usage
-              if first_part.function_call:
-                call = first_part.function_call
-                actual_tool_uses.append(
-                    {"tool_name": call.name, "tool_input": call.args}
-                )
-              # Extract final response
-              elif subsequent_event.author != "user":
-                response = first_part.text
+      matches = invocations_by_query[query]
+      if matches:
+        for event in matches.popleft():
+          content = event.content
+          if content is None or not content.parts:
+            continue
+          first_part = content.parts[0]
+          if first_part.function_call:
+            call = first_part.function_call
+            actual_tool_uses.append(
+                {"tool_name": call.name, "tool_input": call.args}
+            )
+          elif event.author != _USER_AUTHOR:
+            response = first_part.text
 
-      # Update the results for the current query
-      responses[index]["actual_tool_use"] = actual_tool_uses
-      responses[index]["response"] = response
+      eval_entry["actual_tool_use"] = actual_tool_uses
+      eval_entry["response"] = response
     return responses
