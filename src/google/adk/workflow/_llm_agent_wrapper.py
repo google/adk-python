@@ -409,10 +409,10 @@ def prepare_llm_agent_input(
   For workflow nodes running in a sub-branch, stamp the input event with that
   branch. A private node input should not look like the shared root user turn.
   """
-  if (
-      node_input is None
-      or _effective_llm_agent_mode(agent) != AgentMode.SINGLE_TURN
-  ):
+  if _effective_llm_agent_mode(agent) != AgentMode.SINGLE_TURN:
+    return None
+  ctx._invocation_context._restored_node_input = None
+  if node_input is None:
     return None
   node_path = ctx.node_path or None
   isolation_scope = ctx.isolation_scope or None
