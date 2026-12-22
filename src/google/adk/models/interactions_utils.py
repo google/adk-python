@@ -941,6 +941,18 @@ def _unsuccessful_status_error(status: str) -> tuple[str, str]:
   return status.upper(), f'Interaction ended with status {status}'
 
 
+def _convert_interaction_steps_to_parts(
+    interaction: Interaction | InteractionSseEventInteraction,
+) -> list[types.Part]:
+  """Convert an interaction's output steps to Content parts."""
+  parts: list[types.Part] = []
+  for step in interaction.steps or []:
+    step_parts = _convert_interaction_step_to_parts(step)
+    if step_parts:
+      parts.extend(step_parts)
+  return parts
+
+
 def convert_interaction_to_llm_response(
     interaction: Interaction | InteractionSseEventInteraction,
 ) -> LlmResponse:
@@ -970,14 +982,7 @@ def convert_interaction_to_llm_response(
         interaction_id=interaction.id,
     )
 
-  # Convert outputs to Content parts
-  parts = []
-  if interaction.steps:
-    for step in interaction.steps:
-      step_parts = _convert_interaction_step_to_parts(step)
-      if step_parts:
-        parts.extend(step_parts)
-
+  parts = _convert_interaction_steps_to_parts(interaction)
   content = None
   if parts:
     content = types.Content(role='model', parts=parts)
@@ -1566,12 +1571,19 @@ def convert_interaction_event_to_llm_response(
     if finish_reason is not None and (
         state.parts or grounding_metadata is not None
     ):
+      # Only grounding streamed: the answer arrives with the terminal steps.
+      parts = state.parts or _convert_interaction_steps_to_parts(
+          event.interaction
+      )
       content = (
-          types.Content(role='model', parts=_coalesce_text_parts(state))
-          if state.parts
+          types.Content(
+              role='model',
+              parts=_coalesce_text_parts(state) if state.parts else parts,
+          )
+          if parts
           else None
       )
-      error_code, error_message = _max_tokens_error(finish_reason, state.parts)
+      error_code, error_message = _max_tokens_error(finish_reason, parts)
       return LlmResponse(
           content=content,
           grounding_metadata=grounding_metadata,

@@ -2870,6 +2870,87 @@ class TestConvertInteractionEventToLlmResponse:
     assert gm.grounding_chunks[0].web.uri == 'https://e.com'
     assert gm.grounding_supports[0].grounding_chunk_indices == [0]
 
+  @staticmethod
+  def _search_query_delta() -> StepDelta:
+    return StepDelta(
+        event_type='step.delta',
+        index=0,
+        delta={
+            'type': 'google_search_call',
+            'arguments': {'queries': ['q1']},
+        },
+    )
+
+  @staticmethod
+  def _terminal_event(status: str, text: str) -> InteractionCompletedEvent:
+    return InteractionCompletedEvent(
+        event_type='interaction.completed',
+        interaction=InteractionSseEventInteraction(
+            id='int_g',
+            status=status,
+            steps=[
+                ModelOutputStep(
+                    type='model_output',
+                    content=[TextContent(type='text', text=text)],
+                )
+            ],
+            usage=Usage(total_input_tokens=5, total_output_tokens=3),
+        ),
+    )
+
+  def test_grounding_only_stream_keeps_completed_answer(self):
+    """Only grounding streamed: the answer comes from the terminal steps."""
+    state = interactions_utils._StreamState()
+    conv = interactions_utils.convert_interaction_event_to_llm_response
+    conv(self._search_query_delta(), state, interaction_id='int_g')
+    final = conv(
+        self._terminal_event('completed', 'Answer.'),
+        state,
+        interaction_id='int_g',
+    )
+    assert final is not None
+    assert final.error_code is None
+    assert final.turn_complete is True
+    assert final.finish_reason == types.FinishReason.STOP
+    assert [p.text for p in final.content.parts] == ['Answer.']
+    assert final.grounding_metadata.web_search_queries == ['q1']
+    assert final.usage_metadata.prompt_token_count == 5
+
+  def test_streamed_text_wins_over_completed_steps(self):
+    """Streamed text is not duplicated by the terminal steps."""
+    state = interactions_utils._StreamState()
+    conv = interactions_utils.convert_interaction_event_to_llm_response
+    conv(self._search_query_delta(), state, interaction_id='int_g')
+    conv(
+        StepDelta(
+            event_type='step.delta',
+            index=0,
+            delta={'type': 'text', 'text': 'Answer.'},
+        ),
+        state,
+        interaction_id='int_g',
+    )
+    final = conv(
+        self._terminal_event('completed', 'Answer.'),
+        state,
+        interaction_id='int_g',
+    )
+    assert [p.text for p in final.content.parts] == ['Answer.']
+    assert final.grounding_metadata.web_search_queries == ['q1']
+
+  def test_failed_after_grounding_only_stream_is_error(self):
+    """A failed interaction stays an error after grounding streamed."""
+    state = interactions_utils._StreamState()
+    conv = interactions_utils.convert_interaction_event_to_llm_response
+    conv(self._search_query_delta(), state, interaction_id='int_g')
+    final = conv(
+        self._terminal_event('failed', 'Answer.'),
+        state,
+        interaction_id='int_g',
+    )
+    assert final.error_code == 'UNKNOWN_ERROR'
+    assert final.content is None
+
   def test_final_event_includes_usage_metadata(self):
     """The streaming final event carries usage_metadata from the interaction."""
     state = interactions_utils._StreamState()
