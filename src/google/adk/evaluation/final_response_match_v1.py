@@ -99,6 +99,7 @@ def _is_cjk(char: str) -> bool:
   code = ord(char)
   return (
       0x4E00 <= code <= 0x9FFF  # CJK Unified Ideographs
+      or 0x20000 <= code <= 0x2A6DF  # CJK Unified Ideographs Extension B
       or 0x3040 <= code <= 0x309F  # Hiragana
       or 0x30A0 <= code <= 0x30FF  # Katakana
       or 0xAC00 <= code <= 0xD7AF  # Hangul Syllables
@@ -116,7 +117,20 @@ def _is_non_spaced_script(char: str) -> bool:
   )
 
 
+def _is_variation_selector(char: str) -> bool:
+  """Checks if a character is a Unicode variation selector."""
+  code = ord(char)
+  return (
+      0xFE00 <= code <= 0xFE0F  # Variation Selectors
+      or 0xE0100 <= code <= 0xE01EF  # Variation Selectors Supplement
+  )
+
+
 def _is_word_char(char: str) -> bool:
+  # Variation selectors are category Mn but only choose glyph presentation,
+  # so they must not form or extend tokens on their own.
+  if _is_variation_selector(char):
+    return False
   # Combining marks (e.g. Thai vowel signs, Devanagari matras) are not
   # alphanumeric on their own but must stay attached to their base character.
   return char.isalnum() or unicodedata.category(char).startswith("M")
@@ -148,17 +162,21 @@ class _UnicodeAwareTokenizer:
     text = unicodedata.normalize("NFKC", text).lower()
     processed_chars: list[str] = []
     for char in text:
+      if _is_variation_selector(char):
+        continue
       if not _is_word_char(char):
         processed_chars.append(" ")
+      elif unicodedata.category(char).startswith("M"):
+        # Combining mark (vowel/tone mark): attach directly to previous base
+        # character. Drop orphaned marks (e.g. enclosing marks after symbols)
+        # so distinct non-word symbols cannot match on a shared mark token.
+        if processed_chars and processed_chars[-1] != " ":
+          processed_chars.append(char)
       elif _is_cjk(char):
         processed_chars.extend([" ", char, " "])
       elif _is_non_spaced_script(char):
-        if unicodedata.category(char).startswith("M"):
-          # Combining mark (vowel/tone mark): attach directly to previous base consonant!
-          processed_chars.append(char)
-        else:
-          # Base consonant: start a new grapheme cluster boundary by prepending a space!
-          processed_chars.extend([" ", char])
+        # Base consonant: prepend a space to start a new grapheme cluster.
+        processed_chars.extend([" ", char])
       else:
         if (
             char.isalnum()

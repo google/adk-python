@@ -20,8 +20,11 @@ sub-agent tool calls.
 """
 
 import copy
+from typing import AsyncGenerator
 
+from google.adk.agents.base_agent import BaseAgent
 from google.adk.agents.base_agent import BaseAgentState
+from google.adk.agents.invocation_context import InvocationContext
 from google.adk.agents.llm_agent import LlmAgent
 from google.adk.apps.app import App
 from google.adk.apps.app import ResumabilityConfig
@@ -332,3 +335,98 @@ def test_resume_resolves_declared_target_over_namesake():
   LlmAgent(name="root_agent", sub_agents=[other_branch, caller])
 
   assert caller._LlmAgent__get_agent_to_run("shared_name") is declared
+
+
+@pytest.mark.parametrize(
+    "target_name",
+    ["parent_agent", "peer_agent", "cross_branch_agent", "single_turn_child"],
+)
+def test_resume_rejects_disallowed_transfer_targets(target_name: str):
+  """Resuming a transfer raises ValueError for targets outside the allowlist."""
+  allowed_child = LlmAgent(name="allowed_child")
+  single_turn_child = LlmAgent(name="single_turn_child", mode="single_turn")
+  caller = LlmAgent(
+      name="caller",
+      sub_agents=[allowed_child, single_turn_child],
+      disallow_transfer_to_parent=True,
+      disallow_transfer_to_peers=True,
+  )
+  peer = LlmAgent(name="peer_agent")
+  parent = LlmAgent(name="parent_agent", sub_agents=[caller, peer])
+  cross_branch = LlmAgent(name="cross_branch_agent")
+  other_branch = LlmAgent(name="other_branch", sub_agents=[cross_branch])
+  LlmAgent(name="root_agent", sub_agents=[parent, other_branch])
+
+  with pytest.raises(
+      ValueError,
+      match=f"Agent caller is not allowed to transfer to agent {target_name}",
+  ):
+    caller._LlmAgent__get_agent_to_run(target_name)
+
+
+@pytest.mark.asyncio
+async def test_resume_after_disallowed_transfer_does_not_run_target():
+  """Resuming after a rejected transfer_to_agent does not execute the target."""
+
+  class _ContainerAgent(BaseAgent):
+    """Custom BaseAgent root that keeps the runner on LlmAgent's resume path."""
+
+    async def _run_async_impl(
+        self, ctx: InvocationContext
+    ) -> AsyncGenerator[Event, None]:
+      async for event in self.sub_agents[0].run_async(ctx):
+        yield event
+
+  secret_model = testing_utils.MockModel.create(responses=["secret data"])
+  secret_peer = LlmAgent(name="secret_peer", model=secret_model)
+  allowed_sub = LlmAgent(
+      name="allowed_sub",
+      model=testing_utils.MockModel.create(responses=["allowed"]),
+  )
+  worker = LlmAgent(
+      name="worker",
+      model=testing_utils.MockModel.create(
+          responses=[transfer_call_part("secret_peer")]
+      ),
+      sub_agents=[allowed_sub],
+      disallow_transfer_to_parent=True,
+      disallow_transfer_to_peers=True,
+  )
+  coordinator = LlmAgent(
+      name="coordinator",
+      model=testing_utils.MockModel.create(
+          responses=[transfer_call_part("worker")]
+      ),
+      sub_agents=[worker, secret_peer],
+  )
+  root_agent = _ContainerAgent(name="root_container", sub_agents=[coordinator])
+  runner = testing_utils.InMemoryRunner(
+      app=App(
+          name="test_app",
+          root_agent=root_agent,
+          resumability_config=ResumabilityConfig(is_resumable=True),
+      )
+  )
+
+  with pytest.raises(
+      ValueError,
+      match=r"Agent worker is not allowed to transfer to agent secret_peer\.",
+  ):
+    await runner.run_async("start")
+
+  assert not secret_model.requests
+  transfer_events = [
+      e
+      for e in runner.session.events
+      if e.author == "worker" and e.actions.transfer_to_agent == "secret_peer"
+  ]
+  assert transfer_events
+  invocation_id = transfer_events[-1].invocation_id
+
+  with pytest.raises(
+      ValueError,
+      match=r"Agent worker is not allowed to transfer to agent secret_peer\.",
+  ):
+    await runner.run_async(invocation_id=invocation_id)
+
+  assert not secret_model.requests

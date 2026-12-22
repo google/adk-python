@@ -19,7 +19,10 @@ from unittest.mock import call
 from unittest.mock import Mock
 from unittest.mock import patch
 
+from google.adk.models._transient_user_content import is_tool_appended_content
+from google.adk.models._transient_user_content import is_transient_user_content
 from google.adk.models.llm_request import LlmRequest
+from google.adk.tools.load_artifacts_tool import load_artifacts_tool
 from google.adk.tools.load_mcp_resource_tool import LoadMcpResourceTool
 from google.adk.tools.mcp_tool.mcp_session_manager import MCPSessionManager
 from google.adk.tools.mcp_tool.mcp_toolset import McpToolset
@@ -264,3 +267,62 @@ class TestLoadMcpResourceTool:
         for c in session_manager.create_session.call_args_list
     )
     assert llm_request.contents[-1].parts[1].text == "hello"
+
+  @pytest.mark.asyncio
+  async def test_process_llm_request_finds_response_after_another_tool_appended(
+      self,
+  ):
+    """MCP resource is still attached after load_artifacts appends content."""
+    tool = LoadMcpResourceTool(mcp_toolset=self.mock_mcp_toolset)
+    self.mock_tool_context.list_artifacts = AsyncMock(return_value=["x.txt"])
+    self.mock_tool_context.load_artifact = AsyncMock(
+        return_value=types.Part.from_text(text="artifact body")
+    )
+    text_content = TextResourceContents(
+        uri="file:///res1", mimeType="text/plain", text="hello content"
+    )
+    self.mock_mcp_toolset.read_resource = AsyncMock(return_value=[text_content])
+    self.mock_mcp_toolset.list_resources = AsyncMock(return_value=["res1"])
+
+    llm_request = LlmRequest(
+        model="dummy",
+        contents=[
+            types.Content(
+                role="user",
+                parts=[
+                    types.Part(
+                        function_response=types.FunctionResponse(
+                            name="load_artifacts",
+                            response={"artifact_names": ["x.txt"]},
+                        )
+                    ),
+                    types.Part(
+                        function_response=types.FunctionResponse(
+                            name="load_mcp_resource",
+                            response={"resource_names": ["res1"]},
+                        )
+                    ),
+                ],
+            )
+        ],
+    )
+
+    await load_artifacts_tool.process_llm_request(
+        tool_context=self.mock_tool_context, llm_request=llm_request
+    )
+    assert llm_request.contents[-1].parts[0].text == "Artifact x.txt is:"
+
+    await tool.process_llm_request(
+        tool_context=self.mock_tool_context, llm_request=llm_request
+    )
+
+    self.mock_mcp_toolset.read_resource.assert_called_once_with(
+        "res1", readonly_context=self.mock_tool_context
+    )
+    assert len(llm_request.contents) == 3
+    new_content = llm_request.contents[-1]
+    assert new_content.role == "user"
+    assert new_content.parts[0].text == "Resource res1 is:"
+    assert new_content.parts[1].text == "hello content"
+    assert is_tool_appended_content(llm_request, new_content)
+    assert not is_transient_user_content(llm_request, new_content)

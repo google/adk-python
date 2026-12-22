@@ -3051,6 +3051,323 @@ class TestConvertInteractionEventToLlmResponse:
     assert final.partial is False
     assert final.usage_metadata is None
 
+  def test_final_event_merges_text_deltas_within_step_without_mutating_partials(
+      self,
+  ) -> None:
+    """Text deltas of one step merge on completion; partials stay intact."""
+    state = interactions_utils._StreamState()
+    conv = interactions_utils.convert_interaction_event_to_llm_response
+    partial_1 = conv(
+        StepDelta(
+            event_type='step.delta',
+            index=0,
+            delta={'type': 'text', 'text': 'Hello '},
+        ),
+        state,
+        interaction_id='int_m1',
+    )
+    partial_2 = conv(
+        StepDelta(
+            event_type='step.delta',
+            index=0,
+            delta={'type': 'text', 'text': 'world.'},
+        ),
+        state,
+        interaction_id='int_m1',
+    )
+    final = conv(
+        InteractionCompletedEvent(
+            event_type='interaction.completed',
+            interaction=InteractionSseEventInteraction(
+                id='int_m1', status='completed', steps=[]
+            ),
+        ),
+        state,
+        interaction_id='int_m1',
+    )
+    assert partial_1 is not None and partial_1.content is not None
+    assert partial_1.content.parts is not None
+    assert partial_2 is not None and partial_2.content is not None
+    assert partial_2.content.parts is not None
+    assert final is not None and final.content is not None
+    assert final.content.parts is not None
+    assert [p.text for p in final.content.parts] == ['Hello world.']
+    assert final.content.parts[0].thought is None
+    assert partial_1.content.parts[0].text == 'Hello '
+    assert partial_2.content.parts[0].text == 'world.'
+
+  def test_final_event_merges_thought_summary_deltas_and_preserves_signature(
+      self,
+  ) -> None:
+    """Thought summary deltas in one step merge; the signature follows them."""
+    state = interactions_utils._StreamState()
+    conv = interactions_utils.convert_interaction_event_to_llm_response
+    for chunk in ('Let me ', 'think.'):
+      conv(
+          StepDelta(
+              event_type='step.delta',
+              index=0,
+              delta={
+                  'type': 'thought_summary',
+                  'content': {'type': 'text', 'text': chunk},
+              },
+          ),
+          state,
+          interaction_id='int_m2',
+      )
+    conv(
+        StepDelta(
+            event_type='step.delta',
+            index=0,
+            delta={
+                'type': 'thought_signature',
+                'signature': base64.b64encode(b'sig-bytes').decode('utf-8'),
+            },
+        ),
+        state,
+        interaction_id='int_m2',
+    )
+    for chunk in ('Sunny ', 'today.'):
+      conv(
+          StepDelta(
+              event_type='step.delta',
+              index=1,
+              delta={'type': 'text', 'text': chunk},
+          ),
+          state,
+          interaction_id='int_m2',
+      )
+    final = conv(
+        InteractionCompletedEvent(
+            event_type='interaction.completed',
+            interaction=InteractionSseEventInteraction(
+                id='int_m2', status='completed', steps=[]
+            ),
+        ),
+        state,
+        interaction_id='int_m2',
+    )
+    assert final is not None and final.content is not None
+    parts = final.content.parts
+    assert parts is not None and len(parts) == 3
+    assert parts[0].text == 'Let me think.'
+    assert parts[0].thought is True
+    assert parts[0].thought_signature is None
+    assert parts[1].text is None
+    assert parts[1].thought is True
+    assert parts[1].thought_signature == b'sig-bytes'
+    assert parts[2].text == 'Sunny today.'
+    assert parts[2].thought is None
+    assert parts[2].thought_signature is None
+
+  def test_final_event_keeps_text_deltas_from_different_steps_separate(
+      self,
+  ) -> None:
+    """Text deltas from distinct steps are not merged across step boundaries."""
+    state = interactions_utils._StreamState()
+    conv = interactions_utils.convert_interaction_event_to_llm_response
+    for index, chunks in ((0, ('First ', 'step.')), (1, ('Second ', 'step.'))):
+      for chunk in chunks:
+        conv(
+            StepDelta(
+                event_type='step.delta',
+                index=index,
+                delta={'type': 'text', 'text': chunk},
+            ),
+            state,
+            interaction_id='int_m3',
+        )
+    final = conv(
+        InteractionCompletedEvent(
+            event_type='interaction.completed',
+            interaction=InteractionSseEventInteraction(
+                id='int_m3', status='completed', steps=[]
+            ),
+        ),
+        state,
+        interaction_id='int_m3',
+    )
+    assert final is not None and final.content is not None
+    assert final.content.parts is not None
+    assert [p.text for p in final.content.parts] == [
+        'First step.',
+        'Second step.',
+    ]
+
+  def test_final_event_keeps_thought_and_text_in_same_step_separate(
+      self,
+  ) -> None:
+    """Thought and regular text deltas sharing a step index stay separate."""
+    state = interactions_utils._StreamState()
+    conv = interactions_utils.convert_interaction_event_to_llm_response
+    for chunk in ('Plan ', 'first.'):
+      conv(
+          StepDelta(
+              event_type='step.delta',
+              index=0,
+              delta={
+                  'type': 'thought_summary',
+                  'content': {'type': 'text', 'text': chunk},
+              },
+          ),
+          state,
+          interaction_id='int_m4',
+      )
+    for chunk in ('Answer ', 'next.'):
+      conv(
+          StepDelta(
+              event_type='step.delta',
+              index=0,
+              delta={'type': 'text', 'text': chunk},
+          ),
+          state,
+          interaction_id='int_m4',
+      )
+    final = conv(
+        InteractionCompletedEvent(
+            event_type='interaction.completed',
+            interaction=InteractionSseEventInteraction(
+                id='int_m4', status='completed', steps=[]
+            ),
+        ),
+        state,
+        interaction_id='int_m4',
+    )
+    assert final is not None and final.content is not None
+    parts = final.content.parts
+    assert parts is not None and len(parts) == 2
+    assert parts[0].text == 'Plan first.'
+    assert parts[0].thought is True
+    assert parts[1].text == 'Answer next.'
+    assert parts[1].thought is None
+
+  def test_final_event_does_not_merge_two_signed_thought_parts_in_same_step(
+      self,
+  ) -> None:
+    """Thought blocks split by signatures are never merged across them."""
+    state = interactions_utils._StreamState()
+    conv = interactions_utils.convert_interaction_event_to_llm_response
+    for chunks, sig in (
+        (('first ', 'thought'), b'sig-1'),
+        (('second',), b'sig-2'),
+    ):
+      for text in chunks:
+        conv(
+            StepDelta(
+                event_type='step.delta',
+                index=0,
+                delta={
+                    'type': 'thought_summary',
+                    'content': {'type': 'text', 'text': text},
+                },
+            ),
+            state,
+            interaction_id='int_m5',
+        )
+      conv(
+          StepDelta(
+              event_type='step.delta',
+              index=0,
+              delta={
+                  'type': 'thought_signature',
+                  'signature': base64.b64encode(sig).decode('utf-8'),
+              },
+          ),
+          state,
+          interaction_id='int_m5',
+      )
+    final = conv(
+        InteractionCompletedEvent(
+            event_type='interaction.completed',
+            interaction=InteractionSseEventInteraction(
+                id='int_m5', status='completed', steps=[]
+            ),
+        ),
+        state,
+        interaction_id='int_m5',
+    )
+    assert final is not None and final.content is not None
+    parts = final.content.parts
+    assert parts is not None and len(parts) == 4
+    assert parts[0].text == 'first thought'
+    assert parts[0].thought_signature is None
+    assert parts[1].text is None
+    assert parts[1].thought_signature == b'sig-1'
+    assert parts[2].text == 'second'
+    assert parts[2].thought_signature is None
+    assert parts[3].text is None
+    assert parts[3].thought_signature == b'sig-2'
+
+  def test_final_event_keeps_non_text_and_unindexed_parts_as_boundaries(
+      self,
+  ) -> None:
+    """Non-text parts and text parts without a step index split blocks."""
+    state = interactions_utils._StreamState()
+    conv = interactions_utils.convert_interaction_event_to_llm_response
+    for chunk in ('Before ', 'code.'):
+      conv(
+          StepDelta(
+              event_type='step.delta',
+              index=0,
+              delta={'type': 'text', 'text': chunk},
+          ),
+          state,
+          interaction_id='int_m6',
+      )
+    conv(
+        StepDelta(
+            event_type='step.delta',
+            index=0,
+            delta={
+                'type': 'code_execution_call',
+                'arguments': {'code': 'print(1)', 'language': 'python'},
+            },
+        ),
+        state,
+        interaction_id='int_m6',
+    )
+    for chunk in ('After ', 'code.'):
+      conv(
+          StepDelta(
+              event_type='step.delta',
+              index=0,
+              delta={'type': 'text', 'text': chunk},
+          ),
+          state,
+          interaction_id='int_m6',
+      )
+    interactions_utils._handle_text(
+        interactions.TextDelta(type='text', text='Unindexed 1'),
+        state,
+        'int_m6',
+    )
+    interactions_utils._handle_text(
+        interactions.TextDelta(type='text', text='Unindexed 2'),
+        state,
+        'int_m6',
+    )
+    final = conv(
+        InteractionCompletedEvent(
+            event_type='interaction.completed',
+            interaction=InteractionSseEventInteraction(
+                id='int_m6', status='completed', steps=[]
+            ),
+        ),
+        state,
+        interaction_id='int_m6',
+    )
+    assert final is not None and final.content is not None
+    parts = final.content.parts
+    assert parts is not None and len(parts) == 5
+    assert parts[0].text == 'Before code.'
+    assert (
+        parts[1].executable_code is not None
+        and parts[1].executable_code.code == 'print(1)'
+    )
+    assert parts[2].text == 'After code.'
+    assert parts[3].text == 'Unindexed 1'
+    assert parts[4].text == 'Unindexed 2'
+
   def test_known_unhandled_delta_type_logs_debug_and_drops(self, caplog):
     """A known but unhandled delta type logs at debug and emits no event."""
     # 'url_context_call' is a recognized genai delta variant that ADK does not
