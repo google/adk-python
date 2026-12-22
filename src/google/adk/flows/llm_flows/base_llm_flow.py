@@ -488,6 +488,7 @@ class BaseLlmFlow(ABC):
         and not llm_response.error_code
         and not llm_response.interrupted
         and not llm_response.grounding_metadata
+        and not llm_response.url_context_metadata
     ):
       return
 

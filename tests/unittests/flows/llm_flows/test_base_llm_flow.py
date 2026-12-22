@@ -2204,6 +2204,131 @@ async def test_postprocess_async_yields_grounding_metadata_only():
   assert events[0].grounding_metadata == grounding_metadata
 
 
+def _url_context_metadata() -> types.UrlContextMetadata:
+  return types.UrlContextMetadata(
+      url_metadata=[
+          types.UrlMetadata(
+              retrieved_url='https://example.com',
+              url_retrieval_status=types.UrlRetrievalStatus.URL_RETRIEVAL_STATUS_ERROR,
+          )
+      ]
+  )
+
+
+@pytest.mark.asyncio
+async def test_postprocess_async_yields_url_context_metadata_only():
+  """A contentless response carrying only url_context_metadata is kept."""
+  agent = Agent(name='test_agent')
+  invocation_context = await testing_utils.create_invocation_context(
+      agent=agent
+  )
+  flow = BaseLlmFlowForTesting()
+  url_context_metadata = _url_context_metadata()
+  llm_response = LlmResponse(url_context_metadata=url_context_metadata)
+  model_response_event = Event(
+      id=Event.new_id(),
+      invocation_id=invocation_context.invocation_id,
+      author=agent.name,
+  )
+
+  events = [
+      event
+      async for event in flow._postprocess_async(
+          invocation_context, LlmRequest(), llm_response, model_response_event
+      )
+  ]
+
+  assert len(events) == 1
+  assert events[0].url_context_metadata == url_context_metadata
+
+
+@pytest.mark.asyncio
+async def test_postprocess_async_skips_response_without_content_or_metadata():
+  """A response with no content, error, or metadata is still dropped."""
+  agent = Agent(name='test_agent')
+  invocation_context = await testing_utils.create_invocation_context(
+      agent=agent
+  )
+  flow = BaseLlmFlowForTesting()
+  model_response_event = Event(
+      id=Event.new_id(),
+      invocation_id=invocation_context.invocation_id,
+      author=agent.name,
+  )
+
+  events = [
+      event
+      async for event in flow._postprocess_async(
+          invocation_context, LlmRequest(), LlmResponse(), model_response_event
+      )
+  ]
+
+  assert not events
+
+
+@pytest.mark.asyncio
+async def test_postprocess_live_yields_url_context_metadata_only():
+  """The live path keeps a response carrying only url_context_metadata."""
+  agent = Agent(name='test_agent')
+  invocation_context = await testing_utils.create_invocation_context(
+      agent=agent
+  )
+  flow = BaseLlmFlowForTesting()
+  url_context_metadata = _url_context_metadata()
+  llm_response = LlmResponse(url_context_metadata=url_context_metadata)
+  model_response_event = Event(
+      id=Event.new_id(),
+      invocation_id=invocation_context.invocation_id,
+      author=agent.name,
+  )
+
+  events = [
+      event
+      async for event in _live_llm_flow.postprocess_live_flow(
+          flow,
+          invocation_context,
+          LlmRequest(),
+          llm_response,
+          model_response_event,
+      )
+  ]
+
+  assert len(events) == 1
+  assert events[0].url_context_metadata == url_context_metadata
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('with_text', [False, True])
+async def test_sse_run_surfaces_url_context_metadata(with_text):
+  """URL retrieval status reaches runner events with or without text."""
+  candidate = types.Candidate(
+      content=(
+          types.ModelContent(parts=[types.Part(text='Done')])
+          if with_text
+          else None
+      ),
+      url_context_metadata=_url_context_metadata(),
+  )
+  llm_response = LlmResponse.create(
+      types.GenerateContentResponse(candidates=[candidate])
+  )
+  mock_model = testing_utils.MockModel.create(responses=[llm_response])
+  agent = Agent(name='root_agent', model=mock_model)
+  runner = testing_utils.TestInMemoryRunner(agent=agent)
+
+  events = await runner.run_async_with_new_session(
+      'Read the page', RunConfig(streaming_mode=StreamingMode.SSE)
+  )
+
+  statuses = [
+      item.url_retrieval_status
+      for event in events
+      if event.url_context_metadata
+      for item in event.url_context_metadata.url_metadata
+  ]
+  assert statuses == [types.UrlRetrievalStatus.URL_RETRIEVAL_STATUS_ERROR]
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     'model_name',
