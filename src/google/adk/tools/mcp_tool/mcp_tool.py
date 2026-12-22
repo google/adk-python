@@ -975,10 +975,10 @@ class McpTool(BaseAuthenticatedTool):
               "Authorization": f"Bearer {credential.http.credentials.token}"
           }
         elif credential.http.scheme.lower() == "basic":
-          # Handle basic auth
+          # Empty strings are valid Basic credentials; only None means absent.
           if (
-              credential.http.credentials.username
-              and credential.http.credentials.password
+              credential.http.credentials.username is not None
+              and credential.http.credentials.password is not None
           ):
 
             credentials = f"{credential.http.credentials.username}:{credential.http.credentials.password}"
