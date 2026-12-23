@@ -390,7 +390,7 @@ def _should_include_event_in_context(
     return False
   return not (
       _contains_empty_content(event, include_thoughts=include_thoughts)
-      or not _is_event_belongs_to_branch(current_branch, event)
+      or not is_event_belongs_to_branch(current_branch, event)
       or _is_adk_framework_event(event)
       or is_auth_event(event)
       or _is_request_confirmation_event(event)
@@ -455,7 +455,7 @@ def _filter_single_turn_node_events(
   if not is_single_turn:
     return events
   filtered = [
-      e for e in events if _is_event_belongs_to_branch(current_branch, e)
+      e for e in events if is_event_belongs_to_branch(current_branch, e)
   ]
   if not node_path:
     return filtered
@@ -811,7 +811,7 @@ def _get_current_turn_contents(
   )
 
 
-def _is_event_belongs_to_branch(
+def is_event_belongs_to_branch(
     invocation_branch: str | None, event: Event
 ) -> bool:
   """Check if an event belongs to the current branch.
@@ -1026,7 +1026,6 @@ __all__ = [
     '_is_adk_framework_event',
     '_is_auth_event',
     '_is_direct_transfer',
-    '_is_event_belongs_to_branch',
     '_is_function_call_event',
     '_is_live_model_media_event_with_inline_data',
     '_is_part_invisible',
@@ -1035,5 +1034,6 @@ __all__ = [
     '_should_include_event_in_context',
     'add_instructions_to_user_content',
     'is_auth_event',
+    'is_event_belongs_to_branch',
     'request_processor',
 ]
