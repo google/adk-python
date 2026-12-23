@@ -23,9 +23,7 @@ from collections.abc import Sequence
 from datetime import datetime
 from datetime import timedelta
 from datetime import timezone
-import itertools
 import logging
-import re
 import threading
 from typing import Any
 from typing import get_args
@@ -159,12 +157,6 @@ DEFAULT_STOP_WORDS = frozenset({
     "you",
     "your",
 })
-
-
-def _is_latin(c: str) -> bool:
-  if c.isascii():
-    return c.isalnum() or c == "_"
-  return unicodedata.name(c, "").startswith("LATIN")
 
 
 @experimental(FeatureName.MONGODB_MEMORY_SERVICE)
@@ -501,21 +493,19 @@ class MongoDbMemoryService(BaseMemoryService):
   def _extract_keywords(self, text: str) -> set[str]:
     """Extracts lowercase keywords from text, ignoring stop words.
 
+    Combining marks, such as Devanagari vowel signs, stay part of their word.
     A token mixing Latin and non-Latin scripts also yields each of its
     single-script runs, so "MongoDB" matches "使用MongoDB存储", the same way
     the in-memory and SQLite memory services tokenize.
     """
     normalized = unicodedata.normalize("NFC", text)
     words: set[str] = set()
-    for word in re.findall(r"\w+", normalized):
+    for word in _utils.extract_word_tokens(normalized):
       words.add(word.lower())
       if not word.isascii():
         # Split before lowercasing: "İ".lower() is "i" plus U+0307, which is
         # not Latin, so splitting afterwards stores a bare combining mark.
-        words.update(
-            "".join(group).lower()
-            for _, group in itertools.groupby(word, _is_latin)
-        )
+        words.update(run.lower() for run in _utils.split_script_runs(word))
     return words - self._stop_words
 
   async def _embed_texts(self, texts: list[str]) -> list[list[float]]:
