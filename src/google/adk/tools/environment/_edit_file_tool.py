@@ -35,6 +35,15 @@ if TYPE_CHECKING:
 logger = logging.getLogger('google_adk.' + __name__)
 
 
+def _detect_line_ending(text: str) -> str | None:
+  """Returns the dominant line ending in `text`, or None if it has none."""
+  crlf = text.count('\r\n')
+  lf = text.count('\n') - crlf
+  if crlf == 0 and lf == 0:
+    return None
+  return '\r\n' if crlf > lf else '\n'
+
+
 class EditFileTool(BaseTool):
   """Perform a surgical text replacement in an existing file."""
 
@@ -152,7 +161,16 @@ class EditFileTool(BaseTool):
           ),
       }
 
-    new_content = re.sub(pattern, lambda m: new_string, content, count=1)
+    match = re.search(pattern, content)
+    # Prefer the line ending of the matched text; fall back to the whole file
+    # when the match is a single line.
+    line_ending = _detect_line_ending(match.group(0)) or _detect_line_ending(
+        content
+    )
+    if line_ending is not None:
+      new_string = new_string.replace('\r\n', '\n').replace('\n', line_ending)
+
+    new_content = content[: match.start()] + new_string + content[match.end() :]
     data = new_content.encode('utf-8', errors='surrogateescape')
     try:
       await self._environment.write_file(path, data, ctx=tool_context)
