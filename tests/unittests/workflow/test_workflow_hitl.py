@@ -3368,3 +3368,55 @@ async def test_quiet_waiting_node_is_not_rerun_on_resume(resumable: bool):
   await _run_and_answer_first_request(runner)
 
   assert len(waiting.calls) == 1
+
+
+@pytest.mark.parametrize('resumable', [False, True])
+@pytest.mark.parametrize('branch_returns_value', [False, True])
+@pytest.mark.asyncio
+async def test_late_answer_does_not_rerun_a_branch_on_resume(
+    request: pytest.FixtureRequest, resumable: bool, branch_returns_value: bool
+):
+  """A late answer to the other alternative runs the chosen branch once."""
+  visits = []
+
+  @node(rerun_on_resume=True)
+  def choose(ctx: Context) -> Iterator[RequestInput]:
+    visits.append('choose')
+    if ctx.resume_inputs:
+      ctx.route = 'left' if 'left' in ctx.resume_inputs else 'right'
+      return
+    yield RequestInput(interrupt_id='left', message='Go left?')
+    yield RequestInput(interrupt_id='right', message='Go right?')
+
+  def left():
+    visits.append('left')
+
+  def right():
+    visits.append('right')
+    if branch_returns_value:
+      return 'went right'
+
+  wf = Workflow(
+      name='wf',
+      edges=[(START, choose), (choose, {'left': left, 'right': right})],
+  )
+  runner = testing_utils.InMemoryRunner(app=_gather_app(request, wf, resumable))
+
+  visits_per_turn = []
+  events = await runner.run_async('go')
+  visits_per_turn.append(visits[:])
+  visits.clear()
+  for answer in ('right', 'left'):
+    # The second answer arrives after the choice it belonged to was settled.
+    await runner.run_async(
+        new_message=testing_utils.UserContent(
+            create_request_input_response(answer, {'result': answer})
+        ),
+        invocation_id=events[0].invocation_id,
+    )
+    visits_per_turn.append(visits[:])
+    visits.clear()
+
+  # The chooser reruns once to take the first answer; nothing runs after the
+  # late one, with or without a returned value on the chosen branch.
+  assert visits_per_turn == [['choose'], ['choose', 'right'], []]
