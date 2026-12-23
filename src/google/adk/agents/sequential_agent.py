@@ -85,15 +85,14 @@ class SequentialAgentState(BaseAgentState):
 
 @deprecated(
     'SequentialAgent is deprecated in favor of Workflow and will be removed'
-    ' in a future version. Workflow cannot yet be used as an LlmAgent'
-    ' sub-agent.'
+    ' in a future version.'
 )
 class SequentialAgent(BaseAgent):
   """A shell agent that runs its sub-agents in sequence.
 
   .. deprecated::
     SequentialAgent is deprecated in favor of Workflow and will be removed in
-    a future version. Workflow cannot yet be used as an LlmAgent sub-agent.
+    a future version.
   """
 
   config_type: ClassVar[type[BaseAgentConfig]] = SequentialAgentConfig
@@ -212,6 +211,11 @@ class SequentialAgent(BaseAgent):
           )
 
     for sub_agent in self.sub_agents:
-      async with Aclosing(sub_agent.run_live(ctx)) as agen:
+      live_or_async = (
+          sub_agent.run_live(ctx)
+          if isinstance(sub_agent, BaseAgent)
+          else sub_agent.run_async(ctx)
+      )
+      async with Aclosing(live_or_async) as agen:
         async for event in agen:
           yield event

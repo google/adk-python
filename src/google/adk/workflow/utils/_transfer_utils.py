@@ -24,11 +24,12 @@ from .._errors import WorkflowDataError
 if TYPE_CHECKING:
   from ...agents.base_agent import BaseAgent
   from ...agents.context import Context
+  from .._workflow import Workflow
 
 
 def _find_direct_sub_agent(
     agent: BaseAgent | None, name: str
-) -> tuple[BaseAgent | None, str | None]:
+) -> tuple[BaseAgent | Workflow | None, str | None]:
   """Returns an eligible direct sub-agent matching name, or its delegated mode."""
   if agent is None:
     return None, None
@@ -50,7 +51,7 @@ def resolve_and_derive_transfer_context(
     root_agent: BaseAgent,
     curr_ctx: Context,
     curr_parent_ctx: Context | None,
-) -> tuple[BaseAgent, Context | None] | tuple[None, None]:
+) -> tuple[BaseAgent | Workflow, Context | None] | tuple[None, None]:
   """Resolves the target agent and derives its parent context in a single pass.
 
   Args:

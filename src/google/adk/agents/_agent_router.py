@@ -107,7 +107,9 @@ def can_transfer_between_agents(root: Any) -> bool:
   return False
 
 
-def is_transferable_across_agent_tree(agent_to_run: BaseAgent) -> bool:
+def is_transferable_across_agent_tree(
+    agent_to_run: BaseAgent, root_agent: BaseAgent | None = None
+) -> bool:
   """Whether the agent to run can transfer to any other agent in the agent tree.
 
   This typically means all agent_to_run's ancestor can transfer to their
@@ -125,6 +127,9 @@ def is_transferable_across_agent_tree(agent_to_run: BaseAgent) -> bool:
       # Only agents with transfer capability can transfer.
       return False
     if agent.disallow_transfer_to_parent:
+      return False
+    if agent.parent_agent is None and root_agent is not None and agent is not root_agent:
+      # Nodes inside a Workflow have parent_agent=None; they cannot transfer.
       return False
     agent = agent.parent_agent
   return True
@@ -245,7 +250,9 @@ def find_agent_to_run(
           (a for a in get_transfer_targets(source) if a.name == target_name),
           None,
       )
-      if target is not None and is_transferable_across_agent_tree(target):
+      if target is not None and is_transferable_across_agent_tree(
+          target, root_agent=root_agent
+      ):
         return target
     if event.author == root_agent.name:
       # Found root agent.
@@ -258,7 +265,9 @@ def find_agent_to_run(
           event.id,
       )
       continue
-    transferable = is_transferable_across_agent_tree(agent)
+    transferable = is_transferable_across_agent_tree(
+        agent, root_agent=root_agent
+    )
     if transferable:
       return _resolve_task_delegator(agent, root_agent)
   # Falls back to root agent if no suitable agents are found in the session.

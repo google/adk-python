@@ -38,6 +38,7 @@ from ..core._utils import supplies_model
 if typing.TYPE_CHECKING:
   from ....agents.base_agent import BaseAgent
   from ....agents.llm_agent import LlmAgent
+  from ....workflow import Workflow
 
 
 logger = logging.getLogger('google_adk.' + __name__)
@@ -114,7 +115,7 @@ class _TransferTargetInfo:
 
 
 async def _build_transfer_target_info(
-    target_agent: BaseAgent,
+    target_agent: BaseAgent | Workflow,
     ctx: InvocationContext,
 ) -> _TransferTargetInfo:
   """Builds transfer metadata without mutating invocation-scoped values."""
@@ -234,7 +235,7 @@ If neither you nor the other agents are best for the question, transfer to your 
   return si
 
 
-def get_transfer_targets(agent: BaseAgent) -> list[BaseAgent]:
+def get_transfer_targets(agent: BaseAgent) -> list[BaseAgent | Workflow]:
   """Gets the list of agents that the current agent can transfer to.
 
   The transfer targets include:
@@ -248,12 +249,12 @@ def get_transfer_targets(agent: BaseAgent) -> list[BaseAgent]:
     agent: The BaseAgent for which to find transfer targets.
 
   Returns:
-    A list of BaseAgent instances that are valid transfer targets.
+    A list of BaseAgent or Workflow instances that are valid transfer targets.
   """
   if not hasattr(agent, 'disallow_transfer_to_parent'):
     return []
 
-  result = []
+  result: list[BaseAgent | Workflow] = []
   if hasattr(agent, 'sub_agents') and agent.sub_agents:
     result.extend([
         sub_agent
@@ -284,7 +285,7 @@ def get_transfer_targets(agent: BaseAgent) -> list[BaseAgent]:
 
 
 def _build_transfer_tool(
-    transfer_targets: Sequence[BaseAgent],
+    transfer_targets: Sequence[BaseAgent | Workflow],
 ) -> TransferToAgentTool:
   """Builds the transfer tool offering the given agents as targets.
 

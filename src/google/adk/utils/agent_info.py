@@ -85,8 +85,8 @@ def _nearest_llm_sub_agent_names(agent: BaseAgent) -> list[str]:
   names: dict[str, None] = {}
   visited: set[int] = {id(agent)}
 
-  def _collect(current: BaseAgent) -> None:
-    for sub_agent in current.sub_agents:
+  def _collect(current: BaseNode) -> None:
+    for sub_agent in current._iter_static_children():
       if id(sub_agent) in visited:
         continue
       visited.add(id(sub_agent))
