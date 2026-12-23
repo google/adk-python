@@ -54,6 +54,7 @@ class ProtectedResourceMetadata(BaseModel):
 
   resource: str
   authorization_servers: list[str] = []
+  scopes_supported: list[str] | None = None
 
 
 # Discovery may be routed to the mTLS host, which names itself in the metadata
