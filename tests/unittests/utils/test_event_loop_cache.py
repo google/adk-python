@@ -21,9 +21,13 @@ import gc
 import pickle
 import threading
 import time
+from unittest import mock
 import warnings
 import weakref
 
+from google.adk.utils._event_loop_cache import aclose_client
+from google.adk.utils._event_loop_cache import per_loop_cached_property
+from google.adk.utils._event_loop_cache import per_loop_value
 from google.adk.utils._event_loop_cache import PerLoopCachedProperty
 import pytest
 
@@ -319,3 +323,114 @@ def test_a_used_owner_pickles_without_its_cached_values():
 
   assert not _cache(restored)
   assert restored.value is not original
+
+
+def test_per_loop_value_closes_on_its_owning_loop():
+  owner = _Owner()
+  opened_on = []
+  closed_on = []
+
+  def build():
+    opened_on.append(asyncio.get_running_loop())
+    return object()
+
+  async def close(_value):
+    await asyncio.sleep(0)
+    closed_on.append(asyncio.get_running_loop())
+
+  async def read_without_await():
+    first = per_loop_value(owner, '_resource', build, on_close=close)
+    second = per_loop_value(owner, '_resource', build, on_close=close)
+    assert first is second
+    assert asyncio.get_running_loop() not in closed_on
+
+  for loop_count in (1, 2):
+    asyncio.run(read_without_await())
+    assert len(opened_on) == loop_count
+    assert closed_on == opened_on
+
+
+def test_per_loop_value_evicts_entry_after_shutdown_asyncgens():
+  owner = _Owner()
+  closed = []
+
+  async def close(value):
+    closed.append(value)
+
+  async def read_once():
+    return per_loop_value(owner, '_resource', object, on_close=close)
+
+  loop = asyncio.new_event_loop()
+  try:
+    first = loop.run_until_complete(read_once())
+    loop.run_until_complete(loop.shutdown_asyncgens())
+    second = loop.run_until_complete(read_once())
+    loop.run_until_complete(loop.shutdown_asyncgens())
+  finally:
+    loop.close()
+
+  assert first is not second
+  assert closed == [first, second]
+
+
+def test_per_loop_value_on_close_is_ignored_without_a_running_loop():
+  owner = _Owner()
+  closed = []
+
+  first = per_loop_value(owner, '_resource', object, on_close=closed.append)
+  second = per_loop_value(owner, '_resource', object, on_close=closed.append)
+
+  assert first is second
+  assert closed == []
+
+
+def test_per_loop_cached_property_closes_on_its_owning_loop():
+  opened_on = []
+  closed = []
+
+  async def close_value(owner, value):
+    del owner
+    await asyncio.sleep(0)
+    closed.append((asyncio.get_running_loop(), value))
+
+  class _ManagedOwner:
+
+    @per_loop_cached_property(on_close=close_value)
+    def value(self):
+      opened_on.append(asyncio.get_running_loop())
+      return object()
+
+  assert isinstance(_ManagedOwner.value, PerLoopCachedProperty)
+  owner = _ManagedOwner()
+
+  async def read_twice():
+    first = owner.value
+    second = owner.value
+    assert first is second
+    return first
+
+  first_val = asyncio.run(read_twice())
+  second_val = asyncio.run(read_twice())
+
+  assert closed == [(opened_on[0], first_val), (opened_on[1], second_val)]
+
+  # Instance-level overrides bypass the descriptor and are not closed.
+  replacement = object()
+  owner.value = replacement
+  assert asyncio.run(read_twice()) is replacement
+  assert len(closed) == 2
+
+
+@pytest.mark.asyncio
+async def test_aclose_client_handles_async_and_non_async_closers():
+  async_client = mock.Mock()
+  async_client.aclose = mock.AsyncMock()
+  await aclose_client(async_client)
+  async_client.aclose.assert_awaited_once()
+
+  sync_client = mock.Mock()
+  sync_client.aclose = mock.Mock(return_value=None)
+  await aclose_client(sync_client)
+  sync_client.aclose.assert_called_once()
+
+  await aclose_client(object())
