@@ -624,6 +624,42 @@ async def test_latin_word_inside_non_latin_text_is_searchable(
   ).memories == []
 
 
+@pytest.mark.parametrize(
+    ("query", "matching", "unrelated"),
+    [
+        # Hindi: "Delhi"; "I live in Delhi" / "I like lentils".
+        ("दिल्ली", "मैं दिल्ली में रहता हूँ", "मुझे दाल पसंद है"),
+        # Tamil: "Kolkata"; "Kolkata is a big city" / "crow".
+        ("கொல்கத்தா", "கொல்கத்தா பெரிய நகரம்", "காகம்"),
+        # Arabic with vowel marks: "he wrote" / "a dog ate".
+        ("كَتَبَ", "كَتَبَ الولد", "أَكَلَ كَلب"),
+    ],
+)
+async def test_words_with_combining_marks_match_only_whole_words(
+    service: MongoDbMemoryService, query: str, matching: str, unrelated: str
+) -> None:
+  # The unrelated memory is newer, so a tie in overlap would rank it first.
+  await service.add_session_to_memory(_session_with_texts(matching, unrelated))
+
+  response = await service.search_memory(
+      app_name=APP, user_id=USER, query=query
+  )
+
+  assert [m.content.parts[0].text for m in response.memories] == [matching]
+
+
+async def test_emoji_variation_selector_is_not_a_keyword(
+    service: MongoDbMemoryService,
+) -> None:
+  await service.add_session_to_memory(_session_with_texts("love \u2764\ufe0f"))
+
+  response = await service.search_memory(
+      app_name=APP, user_id=USER, query="\u2714\ufe0f"
+  )
+
+  assert response.memories == []
+
+
 async def test_lowercasing_does_not_store_bare_combining_marks() -> None:
   client: Any = _FakeMongoClient()
   svc = MongoDbMemoryService(mongo_client=client, database_name="test_db")
