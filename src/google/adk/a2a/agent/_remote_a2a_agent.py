@@ -62,6 +62,7 @@ from ...auth.auth_credential import AuthCredential
 from ...auth.auth_schemes import AuthScheme
 from ...auth.auth_tool import AuthConfig
 from ...events.event import Event
+from ...flows.llm_flows.context._contents import is_event_belongs_to_branch
 from ...flows.llm_flows.context._fencing import _present_other_agent_message
 from ...flows.llm_flows.context._fencing import is_other_agent_reply
 from ...flows.llm_flows.context._fencing import quote_untrusted
@@ -1700,6 +1701,10 @@ class RemoteA2aAgent(BaseAgent):
         if not self._full_history_when_stateless or context_id:
           broke_loop = True
           break
+      # An agent running in parallel with this one must not have its events
+      # sent to this agent's peer, just as an LlmAgent would not see them.
+      if not is_event_belongs_to_branch(ctx.branch, event):
+        continue
       events_to_process.append(event)
 
     # In task mode, an FC-delegation task must be bounded by a triggering

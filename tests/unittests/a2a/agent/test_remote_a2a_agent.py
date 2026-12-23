@@ -1791,7 +1791,7 @@ class TestRemoteA2aAgentMessageHandling:
     mock_content = Mock()
     mock_content.parts = [mock_part]
 
-    mock_event = Mock()
+    mock_event = Mock(branch="main")
     mock_event.content = mock_content
 
     self.mock_session.events = [mock_event]
@@ -1819,7 +1819,7 @@ class TestRemoteA2aAgentMessageHandling:
     mock_content = Mock()
     mock_content.parts = [mock_part]
 
-    mock_event = Mock()
+    mock_event = Mock(branch="main")
     mock_event.content = mock_content
     mock_event.author = "user"
     mock_event.custom_metadata = None
@@ -1869,7 +1869,7 @@ class TestRemoteA2aAgentMessageHandling:
     mock_content = Mock()
     mock_content.parts = [mock_part]
 
-    mock_event = Mock()
+    mock_event = Mock(branch="main")
     mock_event.content = mock_content
 
     self.mock_session.events = [mock_event]
@@ -1919,7 +1919,7 @@ class TestRemoteA2aAgentMessageHandling:
     mock_content = Mock()
     mock_content.parts = [mock_part]
 
-    mock_event = Mock()
+    mock_event = Mock(branch="main")
     mock_event.author = "user"
     mock_event.content = mock_content
     mock_event.get_function_calls.return_value = []
@@ -1955,7 +1955,7 @@ class TestRemoteA2aAgentMessageHandling:
     fc_part.function_response = None
     fc_part.function_call = own_fc
 
-    fc_event = Mock(live_session_id=None, isolation_scope=None)
+    fc_event = Mock(branch="main", live_session_id=None, isolation_scope=None)
     fc_event.author = self.agent.name
     fc_event.content = Mock()
     fc_event.content.parts = [fc_part]
@@ -1970,7 +1970,7 @@ class TestRemoteA2aAgentMessageHandling:
         id="fc-1", name="tool_1", response={"result": "done"}
     )
 
-    fr_event = Mock(live_session_id=None, isolation_scope=None)
+    fr_event = Mock(branch="main", live_session_id=None, isolation_scope=None)
     fr_event.author = "user"
     fr_event.content = Mock()
     fr_event.content.parts = [fr_part]
@@ -2059,6 +2059,7 @@ class TestRemoteA2aAgentMessageHandling:
     content1 = Mock()
     content1.parts = [part1]
     user1 = Mock(
+        branch="main",
         live_session_id=None,
         author="user",
         custom_metadata=None,
@@ -2072,6 +2073,7 @@ class TestRemoteA2aAgentMessageHandling:
     content2 = Mock()
     content2.parts = [part2]
     agent1 = Mock(
+        branch="main",
         live_session_id=None,
         author=self.agent.name,
         content=content2,
@@ -2083,6 +2085,7 @@ class TestRemoteA2aAgentMessageHandling:
     agent1.get_function_responses.return_value = []
 
     agent2 = Mock(
+        branch="main",
         live_session_id=None,
         author=self.agent.name,
         content=None,
@@ -2098,6 +2101,7 @@ class TestRemoteA2aAgentMessageHandling:
     content3 = Mock()
     content3.parts = [part3]
     user2 = Mock(
+        branch="main",
         live_session_id=None,
         author="user",
         content=content3,
@@ -2134,6 +2138,7 @@ class TestRemoteA2aAgentMessageHandling:
     content1 = Mock()
     content1.parts = [part1]
     user1 = Mock(
+        branch="main",
         live_session_id=None,
         author="user",
         custom_metadata=None,
@@ -2147,6 +2152,7 @@ class TestRemoteA2aAgentMessageHandling:
     content2 = Mock()
     content2.parts = [part2]
     agent1 = Mock(
+        branch="main",
         live_session_id=None,
         author=self.agent.name,
         content=content2,
@@ -2162,6 +2168,7 @@ class TestRemoteA2aAgentMessageHandling:
     content3 = Mock()
     content3.parts = [part3]
     user2 = Mock(
+        branch="main",
         live_session_id=None,
         author="user",
         content=content3,
@@ -2197,7 +2204,7 @@ class TestRemoteA2aAgentMessageHandling:
     part1.text = "User 1"
     content1 = Mock()
     content1.parts = [part1]
-    user1 = Mock()
+    user1 = Mock(branch="main")
     user1.content = content1
     user1.author = "user"
     user1.custom_metadata = None
@@ -2206,7 +2213,7 @@ class TestRemoteA2aAgentMessageHandling:
     part2.text = "Agent 1"
     content2 = Mock()
     content2.parts = [part2]
-    agent1 = Mock()
+    agent1 = Mock(branch="main")
     agent1.content = content2
     agent1.author = self.agent.name
     agent1.get_function_calls.return_value = []
@@ -2219,7 +2226,7 @@ class TestRemoteA2aAgentMessageHandling:
     part3.text = "User 2"
     content3 = Mock()
     content3.parts = [part3]
-    user2 = Mock()
+    user2 = Mock(branch="main")
     user2.content = content3
     user2.author = "user"
     user2.custom_metadata = None
@@ -2503,7 +2510,7 @@ class TestRemoteA2aAgentMessageHandling:
     user_part.text = "User question"
     user_content = Mock()
     user_content.parts = [user_part]
-    user_event = Mock()
+    user_event = Mock(branch="main")
     user_event.content = user_content
     user_event.author = "user"
 
@@ -2515,7 +2522,7 @@ class TestRemoteA2aAgentMessageHandling:
     other_agent_part2.text = "[other_agent] said: Response text"
     other_agent_content = Mock()
     other_agent_content.parts = [other_agent_part1, other_agent_part2]
-    other_agent_event = Mock()
+    other_agent_event = Mock(branch="main")
     other_agent_event.content = other_agent_content
     other_agent_event.author = "other_agent"
 
@@ -3995,7 +4002,7 @@ class TestRemoteA2aAgentMessageHandlingFromFactory:
     mock_content = Mock()
     mock_content.parts = [mock_part]
 
-    mock_event = Mock()
+    mock_event = Mock(branch="main")
     mock_event.content = mock_content
 
     self.mock_session.events = [mock_event]
@@ -6087,7 +6094,7 @@ class TestRemoteA2aAgentIntegration:
     mock_content = Mock()
     mock_content.parts = [mock_part]
 
-    mock_event = Mock()
+    mock_event = Mock(branch="main")
     mock_event.content = mock_content
 
     mock_session = Mock(spec=Session)
@@ -6198,7 +6205,7 @@ class TestRemoteA2aAgentIntegration:
     mock_content = Mock()
     mock_content.parts = [mock_part]
 
-    mock_event = Mock()
+    mock_event = Mock(branch="main")
     mock_event.content = mock_content
 
     mock_session = Mock(spec=Session)
@@ -10471,3 +10478,116 @@ async def test_two_hop_nested_client_error_maps_to_task_failed(
   ]
   assert len(task_failures) == 1
   assert "inner agent unreachable" in (task_failures[0].error_message or "")
+
+
+async def _run_beside_local_sibling(make_root, *, stateful, full_history=False):
+  """Runs two turns of a remote agent whose local sibling replies after it.
+
+  Returns the text parts and the context ID of each request sent to the peer.
+  """
+  from google.adk.agents.base_agent import BaseAgent
+  from google.adk.runners import Runner
+  from google.adk.sessions import InMemorySessionService
+
+  remote_replied = asyncio.Event()
+  requests = []
+
+  class LocalSibling(BaseAgent):
+
+    async def _run_async_impl(self, ctx):
+      await remote_replied.wait()
+      remote_replied.clear()
+      yield Event(
+          author=self.name,
+          invocation_id=ctx.invocation_id,
+          branch=ctx.branch,
+          content=genai_types.Content(
+              role="model", parts=[genai_types.Part(text="Sibling reply")]
+          ),
+      )
+
+  async def send_message(client, *, request, **kwargs):
+    del client, kwargs
+    requests.append(request)
+    message = _compat.make_message(
+        message_id=f"reply-{len(requests)}",
+        role="agent",
+        parts=[_compat.make_text_part("Remote reply")],
+    )
+    if stateful:
+      message.context_id = "remote-context"
+    yield _make_stream_message(message)
+
+  remote = RemoteA2aAgent(
+      name="remote",
+      agent_card=create_test_agent_card(name="remote"),
+      full_history_when_stateless=full_history,
+  )
+  runner = Runner(
+      app_name="fan_out",
+      session_service=InMemorySessionService(),
+      auto_create_session=True,
+      **make_root(remote, LocalSibling(name="local_sibling")),
+  )
+  try:
+    with (
+        patch.object(remote, "_ensure_resolved", return_value=object()),
+        patch.object(_compat, "send_message", side_effect=send_message),
+    ):
+      for text in ("First question", "Follow-up question"):
+        async for event in runner.run_async(
+            user_id="user",
+            session_id="session",
+            new_message=genai_types.Content(
+                role="user", parts=[genai_types.Part(text=text)]
+            ),
+        ):
+          if event.author == remote.name and event.content:
+            remote_replied.set()
+  finally:
+    await runner.close()
+  return [
+      ([_compat.part_text(p) for p in r.parts], r.context_id or None)
+      for r in requests
+  ]
+
+
+def _parallel_agent_root(remote, sibling):
+  from google.adk.agents.parallel_agent import ParallelAgent
+
+  return {"agent": ParallelAgent(name="fan", sub_agents=[remote, sibling])}
+
+
+def _workflow_root(remote, sibling):
+  from google.adk.workflow import START
+  from google.adk.workflow import Workflow
+
+  return {
+      "node": Workflow(name="fan", edges=[(START, remote), (START, sibling)])
+  }
+
+
+@pytest.mark.parametrize("make_root", [_parallel_agent_root, _workflow_root])
+async def test_parallel_sibling_reply_is_not_sent_to_the_remote_agent(
+    make_root,
+):
+  """A follow-up carries neither the sibling's reply nor a new context."""
+  requests = await _run_beside_local_sibling(make_root, stateful=True)
+
+  assert requests == [
+      (["First question"], None),
+      (["Follow-up question"], "remote-context"),
+  ]
+
+
+async def test_stateless_full_history_leaves_out_parallel_sibling_reply():
+  """Full history means the remote agent's own branch, not its sibling's."""
+  requests = await _run_beside_local_sibling(
+      _parallel_agent_root, stateful=False, full_history=True
+  )
+
+  texts, _ = requests[1]
+  assert "First question" in texts
+  assert "Follow-up question" in texts
+  assert any("Remote reply" in text for text in texts)
+  assert not any("Sibling reply" in text for text in texts)
