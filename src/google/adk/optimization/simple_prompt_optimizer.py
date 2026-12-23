@@ -131,6 +131,12 @@ class SimplePromptOptimizer(
 
     response_text = ""
     async for llm_response in self._llm.generate_content_async(llm_request):
+      if llm_response.error_code:
+        logger.warning(
+            "Optimizer model returned an error: %s: %s",
+            llm_response.error_code,
+            llm_response.error_message,
+        )
       if not (llm_response.content and llm_response.content.parts):
         continue
       for part in llm_response.content.parts:
@@ -176,6 +182,14 @@ class SimplePromptOptimizer(
       new_prompt_text = await self._generate_candidate_prompt(
           best_agent, best_score
       )
+      # A blocked or token-limited response has no text. Scores vary between
+      # random batches, so an agent without an instruction could win by chance.
+      if not new_prompt_text.strip():
+        logger.warning(
+            "Optimizer model returned no prompt text. Skipping iteration %d.",
+            i + 1,
+        )
+        continue
       candidate_agent = best_agent.clone(
           update={"instruction": new_prompt_text}
       )

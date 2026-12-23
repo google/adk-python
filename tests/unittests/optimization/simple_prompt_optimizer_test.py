@@ -180,3 +180,118 @@ async def test_caller_thinking_config_is_sent_as_given_on_gemini_4(
   generate = mock_llm_class.return_value.generate_content_async
   request = generate.call_args.args[0]
   assert request.config.thinking_config == thinking_config
+
+
+def _response(
+    *texts: str,
+    thought: bool = False,
+    finish_reason: genai_types.FinishReason = genai_types.FinishReason.STOP,
+) -> LlmResponse:
+  """Builds the LlmResponse that ADK creates from a Gemini response."""
+  content = None
+  if texts:
+    content = genai_types.Content(
+        role="model",
+        parts=[genai_types.Part(text=t, thought=thought) for t in texts],
+    )
+  return LlmResponse.create(
+      genai_types.GenerateContentResponse(
+          candidates=[
+              genai_types.Candidate(
+                  content=content, finish_reason=finish_reason
+              )
+          ]
+      )
+  )
+
+
+def _sampler_with_scores(train_scores: list[float]) -> mock.MagicMock:
+  """Returns a sampler whose train batches score as listed, in order."""
+  sampler = mock.MagicMock(spec=Sampler)
+  sampler.get_train_example_ids.return_value = ["1", "2"]
+  remaining = iter(train_scores)
+
+  async def sample_and_score(
+      agent, example_set, batch=None, capture_full_eval_data=False
+  ):
+    score = next(remaining) if example_set == "train" else 0.5
+    return UnstructuredSamplingResult(scores={"1": score})
+
+  sampler.sample_and_score.side_effect = sample_and_score
+  return sampler
+
+
+@pytest.mark.parametrize(
+    "empty_response",
+    [
+        pytest.param(
+            _response(finish_reason=genai_types.FinishReason.MAX_TOKENS),
+            id="token_limit",
+        ),
+        pytest.param(
+            _response(finish_reason=genai_types.FinishReason.SAFETY),
+            id="blocked",
+        ),
+        pytest.param(
+            _response("Let me think.", thought=True), id="only_thoughts"
+        ),
+        pytest.param(_response("\n"), id="only_whitespace"),
+    ],
+)
+@mock.patch(
+    "google.adk.optimization.simple_prompt_optimizer.LLMRegistry.resolve"
+)
+async def test_response_without_prompt_text_is_not_a_candidate(
+    mock_llm_resolve: mock.MagicMock,
+    empty_response: LlmResponse,
+):
+  """An empty rewrite is skipped, and later iterations still run."""
+  responses = iter([empty_response, _response("BETTER PROMPT")])
+
+  async def generate_content_async(*args, **kwargs):
+    yield next(responses)
+
+  mock_llm_resolve.return_value.return_value.generate_content_async = (
+      generate_content_async
+  )
+  # An empty candidate would be scored 0.9 and beat the later real one.
+  sampler = _sampler_with_scores([0.1, 0.9, 0.2])
+
+  result = await SimplePromptOptimizer(
+      SimplePromptOptimizerConfig(num_iterations=2, batch_size=1)
+  ).optimize(Agent(name="test_agent", instruction="Initial Prompt"), sampler)
+
+  scored = [
+      call.args[0].instruction
+      for call in sampler.sample_and_score.call_args_list
+  ]
+  # The baseline, the one real candidate, and the final validation.
+  assert scored == ["Initial Prompt", "BETTER PROMPT", "BETTER PROMPT"]
+  optimized_agent = result.optimized_agents[0].optimized_agent
+  assert optimized_agent.instruction == "BETTER PROMPT"
+
+
+@mock.patch(
+    "google.adk.optimization.simple_prompt_optimizer.LLMRegistry.resolve"
+)
+async def test_initial_agent_is_kept_when_no_prompt_text_is_ever_returned(
+    mock_llm_resolve: mock.MagicMock,
+):
+  """The initial instruction survives an optimizer model that always fails."""
+
+  async def generate_content_async(*args, **kwargs):
+    yield _response(finish_reason=genai_types.FinishReason.MAX_TOKENS)
+
+  mock_llm_resolve.return_value.return_value.generate_content_async = (
+      generate_content_async
+  )
+
+  result = await SimplePromptOptimizer(
+      SimplePromptOptimizerConfig(num_iterations=3, batch_size=1)
+  ).optimize(
+      Agent(name="test_agent", instruction="Initial Prompt"),
+      _sampler_with_scores([0.1, 0.9, 0.9, 0.9]),
+  )
+
+  optimized_agent = result.optimized_agents[0].optimized_agent
+  assert optimized_agent.instruction == "Initial Prompt"
