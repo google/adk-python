@@ -167,10 +167,11 @@ def test_to_live_input_does_not_warn_when_rate_is_declared(caplog):
   assert not caplog.records
 
 
-def test_to_live_input_at_target_rate_is_unchanged():
+@pytest.mark.parametrize("rate", ["16000", '"16000"'])
+def test_to_live_input_at_target_rate_is_unchanged(rate: str):
   """Audio already at the Live input rate passes through unchanged."""
   pcm = _pcm([1, 2, 3, 4])
 
-  result = audio_utils.to_live_input(pcm, "audio/pcm;rate=16000")
+  result = audio_utils.to_live_input(pcm, f"audio/pcm;rate={rate}")
 
   assert result == pcm
