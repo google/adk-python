@@ -26,6 +26,7 @@ from typing_extensions import override
 
 from ....agents.invocation_context import InvocationContext
 from ....events._branch_path import _BranchPath
+from ....events._isolation_scope import find_finished_scope_runs
 from ....events._node_path_builder import NodePathBuilder
 from ....events._rewind_events import get_active_events
 from ....events.event import Event
@@ -797,7 +798,20 @@ def _get_current_turn_contents(
         break
 
   if turn_start is None:
-    return []
+    if isolation_scope is None:
+      return []
+    # A scoped task's input lives outside its scope (the delegating call or
+    # `user_content`), so its first turn has no in-scope anchor. Everything in
+    # scope belongs to that turn; `_get_contents` prepends the task input.
+    # A workflow task node's scope is its node path, which a later invocation
+    # reuses, so leave out earlier runs of this scope that already finished.
+    finished_runs = find_finished_scope_runs(get_active_events(scoped_events))
+    scoped_events = [
+        e
+        for e in scoped_events
+        if (e.isolation_scope, e.invocation_id) not in finished_runs
+    ]
+    turn_start = 0
   return _get_contents(
       current_branch,
       scoped_events[turn_start:],

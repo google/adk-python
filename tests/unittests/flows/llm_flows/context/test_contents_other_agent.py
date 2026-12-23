@@ -21,6 +21,7 @@ from google.adk.agents.run_config import RunConfig
 from google.adk.events.event import Event
 from google.adk.flows.llm_flows.context import _contents
 from google.adk.flows.llm_flows.context._contents import request_processor
+from google.adk.models import interactions_utils
 from google.adk.models.llm_request import LlmRequest
 from google.genai import types
 import pytest
@@ -974,6 +975,191 @@ async def test_include_contents_none_scoped_agent_prefers_earlier_relayable_star
           ],
       ),
   ]
+
+
+def _user_text(text: str) -> types.Content:
+  return types.Content(role="user", parts=[types.Part(text=text)])
+
+
+def _task_delegation_event() -> Event:
+  return Event(
+      invocation_id="inv1",
+      author="coordinator",
+      content=types.ModelContent([
+          types.Part(
+              function_call=types.FunctionCall(
+                  id="task_1",
+                  name="agent_b",
+                  args={"query": "Summarise the Q3 numbers."},
+              )
+          )
+      ]),
+  )
+
+
+async def test_include_contents_none_scoped_first_turn_uses_workflow_input():
+  """A scoped task with no in-scope events still receives its workflow input."""
+  result = await _run_current_turn(
+      [], isolation_scope="task_1", user_content="Summarise the Q3 numbers."
+  )
+
+  assert result == [_user_text("Summarise the Q3 numbers.")]
+
+
+async def test_include_contents_none_scoped_first_turn_uses_delegation_args():
+  """A delegated task with no in-scope events still receives the call args."""
+  result = await _run_current_turn(
+      [_task_delegation_event()], isolation_scope="task_1"
+  )
+
+  assert result == [_user_text('{"query": "Summarise the Q3 numbers."}')]
+
+
+async def test_include_contents_none_scoped_first_turn_keeps_own_tool_calls():
+  """A delegated task's own tool round trip follows its input on the first turn."""
+  fc = types.FunctionCall(id="call_1", name="fetch_q3", args={})
+  fr = types.FunctionResponse(
+      id="call_1", name="fetch_q3", response={"rev": 100}
+  )
+  events = [
+      _task_delegation_event(),
+      Event(
+          invocation_id="inv1",
+          author="agent_b",
+          isolation_scope="task_1",
+          content=types.ModelContent([types.Part(function_call=fc)]),
+      ),
+      Event(
+          invocation_id="inv1",
+          author="agent_b",
+          isolation_scope="task_1",
+          content=types.UserContent([types.Part(function_response=fr)]),
+      ),
+  ]
+
+  result = await _run_current_turn(events, isolation_scope="task_1")
+
+  assert [c.role for c in result] == ["user", "model", "user"]
+  assert result[0] == _user_text('{"query": "Summarise the Q3 numbers."}')
+  assert result[1].parts[0].function_call == fc
+  assert result[2].parts[0].function_response == fr
+
+
+async def test_include_contents_none_scoped_first_turn_skips_finished_earlier_run():
+  """A reused scope's finished earlier run is not part of a new run's first turn."""
+  scope = "wf@1/intake@1"
+  fc = types.FunctionCall(
+      id="f1", name="finish_task", args={"result": "Booked Tokyo"}
+  )
+  fr = types.FunctionResponse(
+      id="f1", name="finish_task", response={"result": "Task completed."}
+  )
+  events = [
+      Event(
+          invocation_id="inv0",
+          author="agent_b",
+          isolation_scope=scope,
+          content=types.ModelContent([types.Part(function_call=fc)]),
+      ),
+      Event(
+          invocation_id="inv0",
+          author="agent_b",
+          isolation_scope=scope,
+          content=types.UserContent([types.Part(function_response=fr)]),
+      ),
+  ]
+
+  result = await _run_current_turn(
+      events, isolation_scope=scope, user_content="Book hotel in Paris"
+  )
+
+  assert result == [_user_text("Book hotel in Paris")]
+
+
+async def test_chained_interaction_scoped_later_turn_sends_tool_result():
+  """A chained Interactions request for a scoped task sends its tool result.
+
+  With `previous_interaction_id` set, `include_contents='default'` takes the
+  current-turn path, and the model layer then sends only the trailing user
+  turn, since the chained interaction already holds the input and the call.
+  """
+  fc = types.FunctionCall(id="call_1", name="fetch_q3", args={})
+  fr = types.FunctionResponse(
+      id="call_1", name="fetch_q3", response={"rev": 100}
+  )
+  agent = Agent(
+      model="gemini-2.5-flash", name="agent_b", include_contents="default"
+  )
+  llm_request = LlmRequest(
+      model="gemini-2.5-flash", previous_interaction_id="interaction-1"
+  )
+  invocation_context = await testing_utils.create_invocation_context(
+      agent=agent
+  )
+  invocation_context.isolation_scope = "task_1"
+  invocation_context.session.events = [
+      _task_delegation_event(),
+      Event(
+          invocation_id="inv1",
+          author="agent_b",
+          isolation_scope="task_1",
+          interaction_id="interaction-1",
+          content=types.ModelContent([types.Part(function_call=fc)]),
+      ),
+      Event(
+          invocation_id="inv1",
+          author="agent_b",
+          isolation_scope="task_1",
+          content=types.UserContent([types.Part(function_response=fr)]),
+      ),
+  ]
+
+  async for _ in request_processor.run_async(invocation_context, llm_request):
+    pass
+
+  sent = interactions_utils._get_latest_user_contents(llm_request.contents)
+  assert len(sent) == 1
+  assert [part.function_response for part in sent[0].parts] == [fr]
+
+
+async def test_include_contents_none_scoped_later_turn_starts_at_user_reply():
+  """A later in-scope user turn still anchors the task's current turn."""
+  events = [
+      Event(
+          invocation_id="inv1",
+          author="agent_b",
+          isolation_scope="task_1",
+          content=types.ModelContent("Which quarter's region?"),
+      ),
+      Event(
+          invocation_id="inv1",
+          author="user",
+          isolation_scope="task_1",
+          content=types.UserContent("EMEA."),
+      ),
+  ]
+
+  result = await _run_current_turn(
+      events, isolation_scope="task_1", user_content="Summarise the Q3 numbers."
+  )
+
+  assert result == [
+      _user_text("Summarise the Q3 numbers."),
+      types.UserContent("EMEA."),
+  ]
+
+
+async def test_include_contents_none_unscoped_without_turn_start_is_empty():
+  """Unscoped requests with no user or peer turn start still get no contents."""
+  events = [
+      Event(
+          invocation_id="inv1",
+          author="agent_b",
+          content=types.ModelContent("Earlier reply."),
+      ),
+  ]
+
+  assert await _run_current_turn(events, user_content="Hello") == []
 
 
 def test_has_relayable_other_agent_content_handles_transcriptions_and_compaction():
