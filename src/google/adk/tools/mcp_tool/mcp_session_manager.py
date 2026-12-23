@@ -15,13 +15,11 @@
 from __future__ import annotations
 
 import asyncio
-from collections import deque
 import concurrent.futures
 import contextlib
 from contextlib import AbstractAsyncContextManager
 from contextlib import AsyncExitStack
 import contextvars
-import functools
 import hashlib
 import inspect
 import json
@@ -105,6 +103,7 @@ from ...features import is_feature_enabled
 from ...telemetry import tracing
 from ...utils import _mtls_utils
 from ...utils._google_client_headers import merge_tracking_headers
+from ._retry_utils import make_retry_on_errors as _make_retry_on_errors
 from ._session_key_utils import loop_scoped_key as _loop_scoped_key
 from .session_context import SessionContext
 
@@ -265,30 +264,6 @@ class _StreamableHttpClientWrapper:
     finally:
       if hasattr(self.http_client, '__aexit__'):
         await self.http_client.__aexit__(exc_type, exc_val, exc_tb)
-
-
-def _has_cancelled_error_context(exc: BaseException) -> bool:
-  """Returns True if `exc` is/was caused by `asyncio.CancelledError`.
-
-  Cancellation can be translated into other exceptions during teardown (e.g.
-  connection errors) while still retaining the original cancellation in an
-  exception's context chain.
-  """
-
-  seen: set[int] = set()
-  queue = deque([exc])
-  while queue:
-    current = queue.popleft()
-    if id(current) in seen:
-      continue
-    seen.add(id(current))
-    if isinstance(current, asyncio.CancelledError):
-      return True
-    if current.__cause__ is not None:
-      queue.append(current.__cause__)
-    if current.__context__ is not None:
-      queue.append(current.__context__)
-  return False
 
 
 # The Streamable HTTP spec has a server answer any request carrying a session
@@ -588,26 +563,7 @@ def retry_on_errors(func):
   Returns:
       The decorated function.
   """
-
-  @functools.wraps(func)  # Preserves original function metadata
-  async def wrapper(self, *args, **kwargs):
-    try:
-      return await func(self, *args, **kwargs)
-    except Exception as e:
-      task = asyncio.current_task()
-      if task is not None:
-        cancelling = getattr(task, 'cancelling', None)
-        if cancelling is not None and cancelling() > 0:
-          raise
-      if _has_cancelled_error_context(e):
-        raise
-      # If an error is thrown, we will retry the function to reconnect to the
-      # server. create_session will handle detecting and replacing disconnected
-      # sessions.
-      logger.info('Retrying %s due to error: %s', func.__name__, e)
-      return await func(self, *args, **kwargs)
-
-  return wrapper
+  return _make_retry_on_errors(retry_logger=logger)(func)
 
 
 # google.auth is skipped by the mypy config, so AsyncCredentials is Any.
