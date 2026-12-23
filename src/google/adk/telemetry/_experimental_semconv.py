@@ -678,7 +678,7 @@ def set_operation_details_common_attributes(
     log_only_attributes: Mapping[str, AnyValue] | None = None,
 ) -> None:
   operation_details_common_attributes.update(attributes)
-  if log_only_attributes and telemetry_config.should_add_content_to_logs:
+  if log_only_attributes and telemetry_config.should_add_user_id_to_logs:
     operation_details_common_attributes.update(log_only_attributes)
 
 

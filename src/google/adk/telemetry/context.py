@@ -62,6 +62,9 @@ ADK_EXPERIMENTAL_TELEMETRY = 'ADK_EXPERIMENTAL_TELEMETRY'
 # Names the experimental telemetry features to enable.
 _ADK_EXPERIMENTAL_TELEMETRY_FEATURES = 'ADK_EXPERIMENTAL_TELEMETRY_FEATURES'
 
+# Controls where user.id is stored (NO_CONTENT|EVENT_ONLY|SPAN_ONLY|SPAN_AND_EVENT).
+ADK_STORE_USER_ID = 'ADK_STORE_USER_ID'
+
 # Token in OTEL_SEMCONV_STABILITY_OPT_IN that selects experimental GenAI semconv.
 _GENAI_EXPERIMENTAL_OPT_IN = 'gen_ai_latest_experimental'
 
@@ -189,6 +192,25 @@ def _read_ignore_per_request() -> bool:
   return lock in _TRUTHY_ENV_VALUES
 
 
+def _read_store_user_id() -> ContentCapturingMode | None:
+  """Reads ``ADK_STORE_USER_ID`` (defaults to ``None``, unset)."""
+  stripped = os.getenv(ADK_STORE_USER_ID, '').strip()
+  if not stripped:
+    return None
+  try:
+    return ContentCapturingMode(stripped.upper())
+  except ValueError:
+    cache_key = f'{ADK_STORE_USER_ID}:{stripped}'
+    if cache_key not in _warnings_cache:
+      _warnings_cache.append(cache_key)
+      logger.warning(
+          'Ignoring unrecognized %s value: %s',
+          ADK_STORE_USER_ID,
+          stripped,
+      )
+    return None
+
+
 class TelemetryConfig(BaseModel):
   """Per-request OpenTelemetry configuration.
 
@@ -241,6 +263,7 @@ class TelemetryConfig(BaseModel):
   _env_enabled_experimental_features: frozenset[str] = PrivateAttr()
   _env_ignore_per_request: bool = PrivateAttr()
   _env_schema_version: int = PrivateAttr()
+  _env_store_user_id: ContentCapturingMode | None = PrivateAttr()
 
   def model_post_init(self, context: Any, /) -> None:
     """Resolves the env-backed answers now, rather than on first read."""
@@ -254,6 +277,7 @@ class TelemetryConfig(BaseModel):
     )
     self._env_ignore_per_request = _read_ignore_per_request()
     self._env_schema_version = resolve_schema_version()
+    self._env_store_user_id = _read_store_user_id()
 
   def __eq__(self, other: object) -> bool:
     """Compares the fields, ignoring the env fallbacks cached beside them."""
@@ -331,6 +355,32 @@ class TelemetryConfig(BaseModel):
         ContentCapturingMode.EVENT_ONLY,
         ContentCapturingMode.SPAN_AND_EVENT,
     )
+
+  @property
+  def store_user_id_mode(self) -> ContentCapturingMode | None:
+    """The configured ``ADK_STORE_USER_ID`` mode, or ``None`` if unset."""
+    return self._env_store_user_id
+
+  @property
+  def should_add_user_id_to_spans(self) -> bool:
+    """Whether ``user.id`` goes on inference spans."""
+    if self._env_store_user_id is None:
+      return False
+    return _is_span_bearing(self._env_store_user_id)
+
+  @property
+  def should_add_user_id_to_logs(self) -> bool:
+    """Whether ``user.id`` goes on emitted inference log records.
+
+    Uses ``ADK_STORE_USER_ID`` when set; otherwise falls back to
+    :attr:`should_add_content_to_logs`.
+    """
+    if self._env_store_user_id is not None:
+      return self._env_store_user_id in (
+          ContentCapturingMode.EVENT_ONLY,
+          ContentCapturingMode.SPAN_AND_EVENT,
+      )
+    return self.should_add_content_to_logs
 
   @property
   def should_add_content_to_experimental_spans(self) -> bool:
