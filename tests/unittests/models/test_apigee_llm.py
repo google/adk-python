@@ -32,6 +32,7 @@ from google.adk.models.apigee_llm import ChatCompletionsResponseHandler
 from google.adk.models.apigee_llm import CompletionsHTTPClient
 from google.adk.models.llm_request import LlmRequest
 from google.adk.models.llm_response import LlmResponse
+from google.adk.telemetry._token_usage import TokenUsage
 from google.auth.credentials import Credentials
 from google.genai import types
 from google.genai.types import Content
@@ -1198,7 +1199,7 @@ def test_parse_response_usage_metadata() -> None:
   usage_metadata = llm_response.usage_metadata
   assert usage_metadata is not None
   assert usage_metadata.prompt_token_count == 10
-  assert usage_metadata.candidates_token_count == 5
+  assert usage_metadata.candidates_token_count == 1
   assert usage_metadata.total_token_count == 15
   assert usage_metadata.thoughts_token_count == 4
 
@@ -1222,6 +1223,7 @@ def test_parse_response_usage_metadata_cached_and_reasoning() -> None:
   llm_response = client._parse_response(response_dict)
   usage_metadata = llm_response.usage_metadata
   assert usage_metadata is not None
+  assert usage_metadata.candidates_token_count == 100
   assert usage_metadata.thoughts_token_count == 300
   assert usage_metadata.cached_content_token_count == 64
 
@@ -1243,6 +1245,8 @@ def test_stream_chunk_usage_metadata_carries_reasoning_and_cached() -> None:
   responses = list(handler.process_chunk(chunk))
   usage_metadata = responses[-1].usage_metadata
   assert usage_metadata is not None
+  assert usage_metadata.candidates_token_count == 100
+  assert usage_metadata.total_token_count == 500
   assert usage_metadata.thoughts_token_count == 300
   assert usage_metadata.cached_content_token_count == 64
 
@@ -1265,6 +1269,7 @@ def test_parse_response_usage_metadata_keeps_reported_zero() -> None:
   }
   usage_metadata = client._parse_response(response_dict).usage_metadata
   assert usage_metadata is not None
+  assert usage_metadata.candidates_token_count == 5
   assert usage_metadata.thoughts_token_count == 0
   assert usage_metadata.cached_content_token_count == 0
 
@@ -1272,8 +1277,60 @@ def test_parse_response_usage_metadata_keeps_reported_zero() -> None:
   del response_dict['usage']['prompt_tokens_details']
   usage_metadata = client._parse_response(response_dict).usage_metadata
   assert usage_metadata is not None
+  assert usage_metadata.candidates_token_count == 5
   assert usage_metadata.thoughts_token_count is None
   assert usage_metadata.cached_content_token_count is None
+
+
+@pytest.mark.parametrize(
+    ('details', 'expected_candidates', 'expected_thoughts'),
+    [
+        ({'reasoning_tokens': 3}, 2, 3),
+        ({'reasoning_tokens': 0}, 5, 0),
+        ({}, 5, None),
+        (None, 5, None),
+        ({'reasoning_tokens': 9}, 0, 5),
+    ],
+    ids=['reasoning', 'zero', 'empty_details', 'no_details', 'clamped'],
+)
+@pytest.mark.parametrize('stream', [False, True], ids=['unary', 'stream'])
+def test_usage_output_tokens_match_completion_tokens(
+    details: dict[str, int] | None,
+    expected_candidates: int,
+    expected_thoughts: int | None,
+    stream: bool,
+) -> None:
+  """Telemetry output equals the provider's completion_tokens."""
+  usage = {
+      'prompt_tokens': 10,
+      'completion_tokens': 5,
+      'total_tokens': 15,
+  }
+  if details is not None:
+    usage['completion_tokens_details'] = details
+  if stream:
+    handler = ChatCompletionsResponseHandler()
+    chunk = {
+        'model': 'test-model',
+        'choices': [{'delta': {'content': 'hi'}, 'finish_reason': 'stop'}],
+        'usage': usage,
+    }
+    usage_metadata = list(handler.process_chunk(chunk))[-1].usage_metadata
+  else:
+    client = CompletionsHTTPClient(base_url='http://test')
+    usage_metadata = client._parse_response({
+        'choices': [{
+            'message': {'role': 'assistant', 'content': 'hello'},
+            'finish_reason': 'stop',
+        }],
+        'usage': usage,
+    }).usage_metadata
+  assert usage_metadata is not None
+  assert usage_metadata.candidates_token_count == expected_candidates
+  assert usage_metadata.thoughts_token_count == expected_thoughts
+  assert usage_metadata.total_token_count == 15
+  token_usage = TokenUsage.from_usage_metadata(usage_metadata)
+  assert token_usage.output_tokens == 5
 
 
 @pytest.mark.asyncio
