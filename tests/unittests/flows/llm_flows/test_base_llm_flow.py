@@ -1114,6 +1114,196 @@ async def test_run_live_without_run_config_handle_still_sends_history():
   mock_connection.send_history.assert_called_once()
 
 
+async def _run_live_with_session_history(
+    events, *, agent_name='root_agent', connection=None
+):
+  """Drives `BaseLlmFlow.run_live` over a pre-populated session history."""
+  real_model = Gemini()
+  mock_connection = connection if connection is not None else mock.AsyncMock()
+
+  agent = Agent(name=agent_name, model=real_model)
+  invocation_context = await testing_utils.create_invocation_context(
+      agent=agent
+  )
+  invocation_context.session.events = events
+  invocation_context.live_request_queue = LiveRequestQueue()
+
+  flow = SingleFlow()
+
+  class StopError(Exception):
+    pass
+
+  async def mock_receive():
+    yield LlmResponse(
+        content=types.Content(parts=[types.Part.from_text(text='hi')])
+    )
+    raise StopError('stop')
+
+  mock_connection.receive = mock.Mock(side_effect=mock_receive)
+
+  with mock.patch.object(
+      _live_llm_flow, 'send_to_model', new_callable=AsyncMock
+  ):
+    with mock.patch(
+        'google.adk.models.google_llm.Gemini.connect'
+    ) as mock_connect:
+      mock_connect.return_value.__aenter__.return_value = mock_connection
+
+      try:
+        async for _ in flow.run_live(invocation_context):
+          pass
+      except StopError:
+        pass
+
+  return mock_connection
+
+
+def _live_text_event(author, role, text, *, live_session_id=None):
+  return Event(
+      author=author,
+      live_session_id=live_session_id,
+      content=types.Content(role=role, parts=[types.Part(text=text)]),
+  )
+
+
+@pytest.mark.asyncio
+async def test_run_live_replays_a_completed_voice_turn_without_new_response():
+  """Reopening a voice session does not answer the completed turn again.
+
+  Live fencing rewrites the prior model reply to user-role quoted context.
+  History replay must stay passive: `turn_complete=False` and no synthetic
+  Gemini 3.x Live response trigger.
+  """
+  mock_connection = await _run_live_with_session_history([
+      _live_text_event(
+          'user', 'user', 'What is the weather?', live_session_id='live-1'
+      ),
+      _live_text_event(
+          'root_agent',
+          'model',
+          'It is 28°C and sunny.',
+          live_session_id='live-1',
+      ),
+  ])
+
+  mock_connection.send_history.assert_awaited_once()
+  history = mock_connection.send_history.call_args.args[0]
+  # The bug shape is preserved: the trailing replayed turn is user-role.
+  assert history[-1].role == 'user'
+  assert mock_connection.send_history.call_args.kwargs['turn_complete'] is False
+
+
+@pytest.mark.asyncio
+async def test_run_live_replays_a_completed_chat_turn_without_new_response():
+  """A chat-to-voice switch replays the other agent's reply without a reply."""
+  mock_connection = await _run_live_with_session_history(
+      [
+          _live_text_event('user', 'user', 'What is my order status?'),
+          _live_text_event('root_agent', 'model', 'Your order has shipped.'),
+      ],
+      agent_name='root_agent_live',
+  )
+
+  history = mock_connection.send_history.call_args.args[0]
+  assert history[-1].role == 'user'
+  assert mock_connection.send_history.call_args.kwargs['turn_complete'] is False
+
+
+@pytest.mark.asyncio
+async def test_run_live_still_answers_when_history_ends_with_a_user_turn():
+  """An unanswered user turn keeps the connection's default response trigger."""
+  mock_connection = await _run_live_with_session_history([
+      _live_text_event('root_agent', 'model', 'Earlier answer.'),
+      _live_text_event('user', 'user', 'What is next?'),
+  ])
+
+  mock_connection.send_history.assert_awaited_once()
+  assert (
+      mock_connection.send_history.call_args.kwargs.get('turn_complete') is None
+  )
+
+
+@pytest.mark.asyncio
+async def test_run_live_still_answers_after_a_transfer_handoff():
+  """A trailing transfer response is not mistaken for a completed model turn."""
+  mock_connection = await _run_live_with_session_history([
+      _live_text_event('user', 'user', 'Talk to sub', live_session_id='live-1'),
+      Event(
+          author='root_agent',
+          live_session_id='live-1',
+          content=types.Content(
+              role='model',
+              parts=[
+                  types.Part(
+                      function_call=types.FunctionCall(
+                          id='fc1',
+                          name='transfer_to_agent',
+                          args={'agent_name': 'sub_agent'},
+                      )
+                  )
+              ],
+          ),
+      ),
+      Event(
+          author='root_agent',
+          live_session_id='live-1',
+          content=types.Content(
+              role='user',
+              parts=[
+                  types.Part(
+                      function_response=types.FunctionResponse(
+                          id='fc1',
+                          name='transfer_to_agent',
+                          response={'result': 'transferred'},
+                      )
+                  )
+              ],
+          ),
+      ),
+  ])
+
+  history = mock_connection.send_history.call_args.args[0]
+  assert history[-1].role == 'user'
+  # No explicit False override: the handoff still expects a response.
+  assert (
+      mock_connection.send_history.call_args.kwargs.get('turn_complete') is None
+  )
+
+
+class _LegacyHistoryConnection:
+  """A custom connection whose `send_history` predates the override keyword."""
+
+  def __init__(self):
+    self.history_calls = []
+
+  async def send_history(self, history):
+    self.history_calls.append(history)
+
+
+@pytest.mark.asyncio
+async def test_run_live_keeps_legacy_send_history_connections_compatible():
+  """Custom connections without `turn_complete` do not get the new keyword."""
+  connection = _LegacyHistoryConnection()
+
+  await _run_live_with_session_history(
+      [
+          _live_text_event(
+              'user', 'user', 'What is the weather?', live_session_id='live-1'
+          ),
+          _live_text_event(
+              'root_agent',
+              'model',
+              'It is 28°C and sunny.',
+              live_session_id='live-1',
+          ),
+      ],
+      connection=connection,
+  )
+
+  assert len(connection.history_calls) == 1
+  assert connection.history_calls[0][-1].role == 'user'
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     'drop',

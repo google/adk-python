@@ -1275,6 +1275,53 @@ async def test_send_history_gemini_3_x_live_no_trigger_when_model_speaks_last(
 
 
 @pytest.mark.asyncio
+async def test_send_history_explicit_turn_complete_false_skips_trigger(
+    mock_gemini_session,
+):
+  """An explicit passive replay wins over a user-role trailing context."""
+  conn = GeminiLlmConnection(
+      mock_gemini_session,
+      api_backend=GoogleLLMVariant.GEMINI_API,
+      model_version='gemini-3.1-flash-live-preview',
+  )
+  history = [
+      types.Content(role='user', parts=[types.Part.from_text(text='hi')]),
+      types.Content(role='user', parts=[types.Part.from_text(text='context')]),
+  ]
+
+  await conn.send_history(history, turn_complete=False)
+
+  mock_gemini_session.send_client_content.assert_called_once_with(
+      turns=history,
+      turn_complete=False,
+  )
+  mock_gemini_session.send_realtime_input.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_send_history_explicit_turn_complete_true_triggers(
+    mock_gemini_session,
+):
+  """An explicit request for a response keeps the Gemini 3.x Live trigger."""
+  conn = GeminiLlmConnection(
+      mock_gemini_session,
+      api_backend=GoogleLLMVariant.GEMINI_API,
+      model_version='gemini-3.1-flash-live-preview',
+  )
+  history = [
+      types.Content(role='model', parts=[types.Part.from_text(text='hello')]),
+  ]
+
+  await conn.send_history(history, turn_complete=True)
+
+  mock_gemini_session.send_client_content.assert_called_once_with(
+      turns=history,
+      turn_complete=True,
+  )
+  mock_gemini_session.send_realtime_input.assert_called_once_with(text='.')
+
+
+@pytest.mark.asyncio
 async def test_send_history_gemini_3_x_live_trigger_follows_filtered_content(
     mock_gemini_session,
 ):

@@ -853,6 +853,21 @@ async def test_history_ending_with_a_model_turn_waits_for_input():
   assert not reasoner.requests
 
 
+@pytest.mark.asyncio
+async def test_history_explicit_turn_complete_false_waits_for_input():
+  """A passive replay override keeps a user-role trailing context unanswered."""
+  stt, tts = FakeStt(), FakeTts()
+  reasoner = ScriptedReasoner(turns=[[_model_text(_ANSWER)]])
+  connection = CascadeLiveConnection(LlmRequest(), reasoner, stt, tts)
+
+  await connection.send_history([_user(_UTTERANCE)], turn_complete=False)
+  # Long enough for a started turn to reach the reasoner.
+  await asyncio.sleep(0.1)
+  await connection.close()
+
+  assert not reasoner.requests
+
+
 def _has_media(contents: list[types.Content]) -> bool:
   """Whether any part carries audio or a file reference."""
   for content in contents:

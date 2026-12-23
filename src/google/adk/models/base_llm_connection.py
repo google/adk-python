@@ -35,7 +35,9 @@ class BaseLlmConnection:
   """The base class for a live model connection."""
 
   @abstractmethod
-  async def send_history(self, history: list[types.Content]) -> None:
+  async def send_history(
+      self, history: list[types.Content], *, turn_complete: bool | None = None
+  ) -> None:
     """Sends the conversation history to the model.
 
     You call this method right after setting up the model connection.
@@ -44,6 +46,12 @@ class BaseLlmConnection:
 
     Args:
       history: The conversation history to send to the model.
+      turn_complete: Whether the replayed history asks for an immediate model
+        response. `None` keeps the connection's default inference from the last
+        content's role. The live flow passes an explicit value only to
+        connections that accept it, when cross-agent fencing has rewritten a
+        completed model turn into user-role context, so the model does not
+        answer a turn it already answered.
     """
     pass
 
