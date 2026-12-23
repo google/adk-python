@@ -37,6 +37,7 @@ from google.genai import types
 from . import _error_handler as _tool_error_handler
 from ....agents._callback_metadata import CallbackType
 from ....events.event import Event
+from ....events.event import TOOL_RESPONSE_SOURCES_METADATA_KEY
 from ....sessions.state import State
 from ....telemetry import _instrumentation
 from ....tools._confirmation_utils import apply_confirmation_gate
@@ -550,6 +551,7 @@ async def execute_single_prepared_call(
       )
     if function_response is not None:
       response_source = 'before_tool_callback'
+    answered_by_before_callback = response_source == 'before_tool_callback'
 
     # A tool name that resolved to nothing is answered once the before-tool
     # callbacks have had their chance to answer it themselves. The after-tool
@@ -669,13 +671,20 @@ async def execute_single_prepared_call(
     detected_error_type = _tool_error_handler.detect_error_type_for_telemetry(
         tool, tool_context, function_response
     )
-
     # Note: State deltas are not applied here - they are collected in
     # tool_context.actions.state_delta and applied later when the session
     # service processes the events
-    return _build_response_event(
+    event = _build_response_event(
         tool, function_response, tool_context, invocation_context
     )
+    if answered_by_before_callback:
+      event.custom_metadata = {
+          **(event.custom_metadata or {}),
+          TOOL_RESPONSE_SOURCES_METADATA_KEY: {
+              tool_context.function_call_id: 'before_tool_callback'
+          },
+      }
+    return event
 
   async with _instrumentation.record_tool_execution(
       tool, agent, function_args, invocation_context=invocation_context

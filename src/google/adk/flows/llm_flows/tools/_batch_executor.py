@@ -31,6 +31,7 @@ from google.genai import types
 
 from ....agents.llm.task._finish_task_tool import FINISH_TASK_TOOL_NAME
 from ....events.event import Event
+from ....events.event import TOOL_RESPONSE_SOURCES_METADATA_KEY
 from ....events.event_actions import EventActions
 from ....sessions.state import State
 from ....telemetry.tracing import trace_merged_tool_calls
@@ -125,6 +126,15 @@ def merge_parallel_function_response_events(
       actions=merged_actions,
       live_session_id=base_event.live_session_id,
   )
+  sources: dict[str, Any] = {}
+  for event in function_response_events:
+    metadata = event.custom_metadata
+    if isinstance(metadata, dict) and isinstance(
+        metadata.get(TOOL_RESPONSE_SOURCES_METADATA_KEY), dict
+    ):
+      sources.update(metadata[TOOL_RESPONSE_SOURCES_METADATA_KEY])
+  if sources:
+    merged_event.custom_metadata = {TOOL_RESPONSE_SOURCES_METADATA_KEY: sources}
 
   # Use the base_event as the timestamp
   merged_event.timestamp = base_event.timestamp

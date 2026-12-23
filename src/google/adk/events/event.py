@@ -42,6 +42,16 @@ declare a non-empty ``BaseTool.title``. Its value is a ``dict[str, str]`` of
 string literal.
 """
 
+TOOL_RESPONSE_SOURCES_METADATA_KEY = 'adk:tool_response_sources'
+"""``Event.custom_metadata`` key mapping function call IDs to response sources.
+
+Populated on function response events when a before-tool callback, rather than
+the tool itself, supplied the response. This covers refusals as well as cached
+or mocked results. Its value is a ``dict[str, str]`` of
+``{function_call_id: 'before_tool_callback'}``. Read it via this constant
+rather than the string literal.
+"""
+
 
 ### BEGIN_GENERATED_CODE: NodeInfo
 ### Do not edit, code generation overwrites it.
