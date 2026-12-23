@@ -14,6 +14,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import dataclasses
 import logging
@@ -92,14 +93,15 @@ def _recording_span(span: trace.Span) -> Iterator[trace.Span]:
   `start_as_current_span` would, but leaves the ambient context alone: the
   span travels by value instead, so it can cross a `yield` safely.
 
-  Catches `Exception` rather than `BaseException`, for the reason upstream
-  `use_span` does: what directly subclasses `BaseException` is not an error
-  the operation made. `GeneratorExit` in particular only says the consumer
-  stopped reading, which is routine for the generators these spans wrap.
+  Records ordinary exceptions and `asyncio.CancelledError` as span errors.
+  Cancellation is a failed invocation worth recording even though it derives
+  from `BaseException`. Other `BaseException` subclasses are left alone:
+  `GeneratorExit`, for example, only says a consumer stopped reading, which is
+  routine for the generators these spans wrap.
   """
   try:
     yield span
-  except Exception as exc:  # pylint: disable=broad-except
+  except (Exception, asyncio.CancelledError) as exc:  # pylint: disable=broad-except
     if span.is_recording():
       span.record_exception(exc)
       span.set_attribute(ERROR_TYPE, tracing.resolve_error_type(exc))
@@ -702,7 +704,7 @@ def _is_sse_request(invocation_context: InvocationContext) -> bool:
 def _record_agent_metrics(
     agent_name: str,
     elapsed_s: float,
-    caught_error: Exception | None,
+    caught_error: BaseException | None,
 ) -> None:
   try:
     _metrics.record_agent_invocation_duration(
@@ -982,7 +984,7 @@ async def record_agent_invocation(
   `stream_in_scope` instead of holding a token across a yield.
   """
   start_time = time.monotonic()
-  caught_error: Exception | None = None
+  caught_error: BaseException | None = None
   span_name = f"invoke_agent {agent.name}"
   parent_context = context_api.get_current()
   span = tracing.tracer.start_span(span_name, context=parent_context)
@@ -997,7 +999,7 @@ async def record_agent_invocation(
     with _recording_span(span):
       tracing.trace_agent_invocation(span, agent, ctx)
       yield scope
-  except Exception as e:
+  except (Exception, asyncio.CancelledError) as e:
     caught_error = e
     raise
   finally:
@@ -1021,7 +1023,7 @@ async def record_tool_execution(
   start_time = time.monotonic()
   workflow_scope = _workflow_scope()
   busy_intervals = _busy_intervals()
-  caught_error: Exception | None = None
+  caught_error: BaseException | None = None
   detected_error_type: str | None = None
   span: trace.Span | None = None
   span_name = f"execute_tool {tool.name}"
@@ -1037,7 +1039,7 @@ async def record_tool_execution(
       )
       try:
         yield tel_ctx
-      except Exception as e:
+      except (Exception, asyncio.CancelledError) as e:
         caught_error = e
         raise
       finally:
