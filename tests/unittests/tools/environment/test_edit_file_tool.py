@@ -290,3 +290,118 @@ class TestEditFileTool:
       result = await tool.run_async(args=args, tool_context=None)
 
     assert result == {"status": "error", "error": "Content too large"}
+
+  @pytest.mark.asyncio
+  async def test_edit_file_crlf_file_lf_replacement_stays_crlf(
+      self, env: LocalEnvironment
+  ):
+    """CRLF file edited with an LF replacement keeps CRLF everywhere."""
+    # Arrange
+    tool = EditFileTool(env)
+    await env.write_file("test.txt", b"line1\r\nline2\r\nline3\r\n")
+
+    args = {
+        "path": "test.txt",
+        "old_string": "line1\nline2",
+        "new_string": "a\nb\nc",
+    }
+
+    # Act
+    result = await tool.run_async(args=args, tool_context=None)
+
+    # Assert
+    assert result["status"] == "ok"
+    data = await env.read_file("test.txt")
+    assert data == b"a\r\nb\r\nc\r\nline3\r\n"
+
+  @pytest.mark.asyncio
+  async def test_edit_file_lf_file_crlf_replacement_stays_lf(
+      self, env: LocalEnvironment
+  ):
+    """LF file edited with a CRLF replacement keeps LF everywhere."""
+    # Arrange
+    tool = EditFileTool(env)
+    await env.write_file("test.txt", b"line1\nline2\nline3\n")
+
+    args = {
+        "path": "test.txt",
+        "old_string": "line1\nline2",
+        "new_string": "a\r\nb",
+    }
+
+    # Act
+    result = await tool.run_async(args=args, tool_context=None)
+
+    # Assert
+    assert result["status"] == "ok"
+    data = await env.read_file("test.txt")
+    assert data == b"a\nb\nline3\n"
+
+  @pytest.mark.asyncio
+  async def test_edit_file_single_line_match_uses_file_line_ending(
+      self, env: LocalEnvironment
+  ):
+    """A one-line match in a CRLF file still gets CRLF in the replacement."""
+    # Arrange
+    tool = EditFileTool(env)
+    await env.write_file("test.txt", b"line1\r\nline2\r\nline3\r\n")
+
+    args = {
+        "path": "test.txt",
+        "old_string": "line2",
+        "new_string": "x\ny",
+    }
+
+    # Act
+    result = await tool.run_async(args=args, tool_context=None)
+
+    # Assert
+    assert result["status"] == "ok"
+    data = await env.read_file("test.txt")
+    assert data == b"line1\r\nx\r\ny\r\nline3\r\n"
+
+  @pytest.mark.asyncio
+  async def test_edit_file_mixed_file_follows_matched_text(
+      self, env: LocalEnvironment
+  ):
+    """In a mixed file, the replacement follows the matched region."""
+    # Arrange
+    tool = EditFileTool(env)
+    await env.write_file("test.txt", b"a\nb\nc\r\nd\r\ne\r\n")
+
+    args = {
+        "path": "test.txt",
+        "old_string": "c\nd",
+        "new_string": "X\nY",
+    }
+
+    # Act
+    result = await tool.run_async(args=args, tool_context=None)
+
+    # Assert
+    assert result["status"] == "ok"
+    data = await env.read_file("test.txt")
+    assert data == b"a\nb\nX\r\nY\r\ne\r\n"
+
+  @pytest.mark.asyncio
+  async def test_edit_file_no_newlines_in_file_leaves_replacement_alone(
+      self, env: LocalEnvironment
+  ):
+    """With no line breaks in the file, the replacement is written as given."""
+    # Arrange
+    tool = EditFileTool(env)
+    await env.write_file("test.txt", b"hello world")
+
+    args = {
+        "path": "test.txt",
+        "old_string": "world",
+        "new_string": "a\r\nb",
+    }
+
+    # Act
+    result = await tool.run_async(args=args, tool_context=None)
+
+    # Assert
+    assert result["status"] == "ok"
+    data = await env.read_file("test.txt")
+    assert data == b"hello a\r\nb"
