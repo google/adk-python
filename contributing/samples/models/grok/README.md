@@ -23,7 +23,7 @@ text generation, tool calling, and multi-turn memory.
 1. Install the OpenAI extra from the repository root:
 
    ```bash
-   uv sync --extra extensions
+   uv sync --extra openai
    ```
 
 1. Enable Grok 4.6 on its
@@ -59,10 +59,10 @@ exiting non-zero on failure.
 
 ```bash
 # Non-streaming
-uv run --extra extensions python contributing/samples/models/grok/run.py
+uv run --extra openai python contributing/samples/models/grok/run.py
 
 # Streaming (StreamingMode.SSE)
-uv run --extra extensions python contributing/samples/models/grok/run.py --stream
+uv run --extra openai python contributing/samples/models/grok/run.py --stream
 ```
 
 Expected output ends with:
@@ -83,7 +83,7 @@ OVERALL: PASS
 The Dev UI discovers `agent.py` from the sample directory:
 
 ```bash
-uv run --extra extensions adk web contributing/samples/models/grok
+uv run --extra openai adk web contributing/samples/models/grok
 ```
 
 Open the printed URL, select `grok`, and try

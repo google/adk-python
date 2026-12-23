@@ -17,7 +17,7 @@ that output directory.
 Install the OpenAI Responses extra from the repository root:
 
 ```bash
-uv sync --extra extensions
+uv sync --extra openai
 ```
 
 Configure Azure. `AZURE_OPENAI_ENDPOINT` is optional when
@@ -44,7 +44,7 @@ The Dev UI discovers `agent.py` from the sample directory. Enable streaming
 in the UI, then ask the agent to create a document.
 
 ```bash
-uv run --extra extensions adk web contributing/samples/models/azure_responses_streaming
+uv run --extra openai adk web contributing/samples/models/azure_responses_streaming
 ```
 
 Open the URL printed by `adk web`, select the sample agent, and send:
@@ -60,13 +60,13 @@ followed by the tool result and the generated Markdown path.
 text event and function-call delta. Run it from the repository root:
 
 ```bash
-uv run --extra extensions python contributing/samples/models/azure_responses_streaming/run.py
+uv run --extra openai python contributing/samples/models/azure_responses_streaming/run.py
 ```
 
 You can provide a custom prompt:
 
 ```bash
-uv run --extra extensions python contributing/samples/models/azure_responses_streaming/run.py \
+uv run --extra openai python contributing/samples/models/azure_responses_streaming/run.py \
   Create a security review document with threat model, controls, testing, and remediation sections.
 ```
 
