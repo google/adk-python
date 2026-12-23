@@ -22,6 +22,7 @@ from unittest import mock
 from unittest.mock import AsyncMock
 from unittest.mock import MagicMock
 from unittest.mock import patch
+from urllib.parse import parse_qs
 
 from fastapi.openapi.models import APIKey
 from fastapi.openapi.models import MediaType
@@ -6030,3 +6031,50 @@ async def test_call_returns_error_for_body_unencodable_in_declared_charset(
 
   assert not captured_requests
   assert f"cannot be encoded as {expected_charset!r}" in result["error"]
+
+
+@pytest.mark.asyncio
+async def test_call_sends_non_file_multipart_values_as_form_fields() -> None:
+  _, captured_requests = await _call_capturing_request(
+      mime_type="multipart/form-data",
+      schema=OpenAPISchema(
+          type="object",
+          properties={
+              "count": OpenAPISchema(type="integer"),
+              "flag": OpenAPISchema(type="boolean"),
+              "meta": OpenAPISchema(type="object"),
+              "note": OpenAPISchema(type="string"),
+          },
+      ),
+      args={"count": 5, "flag": True, "meta": {"a": "x"}, "note": "hi"},
+  )
+
+  (request,) = captured_requests
+  assert b'name="count"\r\n\r\n5\r\n' in request.content
+  assert b'name="flag"\r\n\r\ntrue\r\n' in request.content
+  assert (
+      b'name="meta"\r\nContent-Type: application/json\r\n\r\n{"a": "x"}\r\n'
+      in request.content
+  )
+  assert b'name="note"; filename="upload"' in request.content
+
+
+@pytest.mark.asyncio
+async def test_call_json_encodes_urlencoded_object_fields() -> None:
+  _, captured_requests = await _call_capturing_request(
+      mime_type="application/x-www-form-urlencoded",
+      schema=OpenAPISchema(
+          type="object",
+          properties={
+              "meta": OpenAPISchema(type="object"),
+              "items": OpenAPISchema(type="array"),
+          },
+      ),
+      args={"meta": {"a": "x"}, "items": [{"b": 1}]},
+  )
+
+  (request,) = captured_requests
+  assert parse_qs(request.content.decode()) == {
+      "meta": ['{"a": "x"}'],
+      "items": ['{"b": 1}'],
+  }
