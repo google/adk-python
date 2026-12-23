@@ -224,6 +224,7 @@ async def _run_client(agent, *, message_text: str = "Hi"):
   artifact_deltas = []
   func_calls = []
   func_responses = []
+  responses = []
   async for event in client_runner.run_async(
       user_id="test_user", session_id="test_session", new_message=new_message
   ):
@@ -234,6 +235,11 @@ async def _run_client(agent, *, message_text: str = "Hi"):
         if part.function_response:
           func_responses.append(part.function_response)
     func_calls.extend(event.get_function_calls())
+    response = (event.custom_metadata or {}).get(
+        A2A_METADATA_PREFIX + "response"
+    )
+    if response is not None:
+      responses.append(response)
     if event.actions and event.actions.artifact_delta:
       artifact_deltas.append(event.actions.artifact_delta)
   return {
@@ -241,6 +247,7 @@ async def _run_client(agent, *, message_text: str = "Hi"):
       "artifact_deltas": artifact_deltas,
       "func_calls": func_calls,
       "func_responses": func_responses,
+      "responses": responses,
   }
 
 
@@ -264,16 +271,16 @@ async def test_non_streaming_round_trip():
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "use_legacy, expected_extensions",
+    "use_legacy, expected_extensions, expect_activated",
     [
-        (False, [_NEW_A2A_ADK_INTEGRATION_EXTENSION]),
-        (True, []),
+        (False, [_NEW_A2A_ADK_INTEGRATION_EXTENSION], True),
+        (True, [], False),
     ],
 )
 async def test_remote_agent_sends_integration_extension_header(
-    use_legacy, expected_extensions
+    use_legacy, expected_extensions, expect_activated
 ):
-  """RemoteA2aAgent puts its integration extension on the wire on 1.x."""
+  """RemoteA2aAgent sends its integration extension and the server uses it."""
   sent_extensions = []
 
   async def record(request):
@@ -294,6 +301,16 @@ async def test_remote_agent_sends_integration_extension_header(
   assert "Hello world" in result["texts"]
   assert sent_extensions
   assert all(sent == expected_extensions for sent in sent_extensions)
+  # The server's new executor marks its task metadata under the extension
+  # URI; the legacy executor, used when the extension is missing, does not.
+  assert result["responses"]
+  activated = [
+      (response.get("metadata") or {})
+      .get(_NEW_A2A_ADK_INTEGRATION_EXTENSION, {})
+      .get("adk_agent_executor_v2", False)
+      for response in result["responses"]
+  ]
+  assert all(flag is expect_activated for flag in activated)
 
 
 @pytest.mark.asyncio
