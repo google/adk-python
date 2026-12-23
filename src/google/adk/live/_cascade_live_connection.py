@@ -220,7 +220,9 @@ class CascadeLiveConnection(BaseLlmConnection):
   # Inbound: `send_to_model` calls these.
   # ------------------------------------------------------------------
 
-  async def send_history(self, history: list[types.Content]) -> None:
+  async def send_history(
+      self, history: list[types.Content], *, turn_complete: bool | None = None
+  ) -> None:
     """Seeds the conversation, and replies if it ends with a user turn.
 
     As `BaseLlmConnection.send_history` requires: a history ending in a user
@@ -234,9 +236,13 @@ class CascadeLiveConnection(BaseLlmConnection):
 
     Args:
       history: The conversation so far, replacing any seeded contents.
+      turn_complete: Whether the replayed history asks for a response now.
+        `None` infers it from the last filtered content's role, as before.
     """
     self._contents = _filter_media_history(history)
-    if self._contents and self._contents[-1].role == 'user':
+    if turn_complete is None:
+      turn_complete = bool(self._contents and self._contents[-1].role == 'user')
+    if self._contents and turn_complete:
       self._start_reasoning()
 
   async def send_content(self, content: types.Content) -> None:

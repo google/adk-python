@@ -49,6 +49,7 @@ from ._compaction import recover_compacted_function_calls
 from ._fencing import _present_other_agent_message
 from ._fencing import has_relayable_other_agent_parts
 from ._fencing import is_other_agent_reply
+from ._fencing import OTHER_AGENT_CONTEXT_PREAMBLE
 
 logger = logging.getLogger('google_adk.' + __name__)
 
@@ -675,6 +676,61 @@ def _get_contents(
       contents.insert(0, leading)
 
   return contents
+
+
+def _ends_with_quoted_other_agent_context(
+    contents: list[types.Content],
+) -> bool:
+  """Whether the last content is quoted cross-agent context, not a user turn.
+
+  `_present_other_agent_message` rewrites another agent's turn into user-role
+  content that starts with `OTHER_AGENT_CONTEXT_PREAMBLE`, so a completed model
+  reply can look like fresh user input to a live connection's `send_history`.
+  """
+  if not contents:
+    return False
+  last_content = contents[-1]
+  if last_content.role != 'user' or not last_content.parts:
+    return False
+  return last_content.parts[0].text == OTHER_AGENT_CONTEXT_PREAMBLE
+
+
+def passive_replay_turn_complete(
+    contents: list[types.Content],
+    events: list[Event],
+    *,
+    include_thoughts_from_other_agents: bool = False,
+) -> bool | None:
+  """Returns `False` when replayed history ends in a completed model turn.
+
+  Cross-agent fencing rewrites that turn into user-role quoted context, so a
+  live connection would otherwise ask the model to answer it again on reconnect
+  or a chat-to-voice switch. The override applies only when the trailing
+  content is exactly the quoted form of the newest active content-bearing
+  event; trailing tool responses and transfer handoffs keep the connection's
+  default inference, as do histories the helper cannot attribute to a single
+  trailing event.
+  """
+  if not _ends_with_quoted_other_agent_context(contents):
+    return None
+  last_event = next(
+      (
+          event
+          for event in reversed(get_active_events(events))
+          if event.content is not None
+      ),
+      None,
+  )
+  if last_event is None:
+    return None
+  presented = _present_other_agent_message(
+      last_event, include_thoughts=include_thoughts_from_other_agents
+  )
+  if presented is None or presented.content != contents[-1]:
+    return None
+  if last_event.content.role == 'model':
+    return False
+  return None
 
 
 def _has_relayable_other_agent_content(

@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import logging
 from typing import AsyncGenerator
 from typing import cast
@@ -29,6 +30,7 @@ from websockets.exceptions import ConnectionClosedOK
 from ..agents.invocation_context import InvocationContext
 from ..events.event import Event
 from ..events.event_actions import EventActions
+from ..flows.llm_flows.context._contents import passive_replay_turn_complete
 from ..flows.llm_flows.core._model_call import conformance_replay_config
 from ..flows.llm_flows.core._model_call import get_flow_llm as _get_flow_llm
 from ..flows.llm_flows.core._utils import as_llm_agent as _as_llm_agent
@@ -592,6 +594,22 @@ async def _cancel_and_drain_send_task(
     send_task.result()
 
 
+def _supports_turn_complete_override(
+    llm_connection: BaseLlmConnection,
+) -> bool:
+  """Whether the connection accepts an explicit `turn_complete` override.
+
+  `BaseLlmConnection` implementers outside ADK may still declare `send_history`
+  with only `history`. Those connections keep their default inference instead
+  of failing on an unexpected keyword argument.
+  """
+  parameters = inspect.signature(llm_connection.send_history).parameters
+  return 'turn_complete' in parameters or any(
+      parameter.kind == inspect.Parameter.VAR_KEYWORD
+      for parameter in parameters.values()
+  )
+
+
 async def run_live_flow(
     flow: BaseLlmFlow,
     invocation_context: InvocationContext,
@@ -739,7 +757,23 @@ async def run_live_flow(
             with tracer.start_as_current_span('send_data'):
               # Combine regular contents with audio/transcription from session
               logger.debug('Sending history to model: %s', llm_request.contents)
-              await llm_connection.send_history(llm_request.contents)
+              turn_complete = passive_replay_turn_complete(
+                  llm_request.contents,
+                  invocation_context.session.events,
+                  include_thoughts_from_other_agents=(
+                      invocation_context.run_config.include_thoughts_from_other_agents
+                      if invocation_context.run_config
+                      else False
+                  ),
+              )
+              if turn_complete is None or not _supports_turn_complete_override(
+                  llm_connection
+              ):
+                await llm_connection.send_history(llm_request.contents)
+              else:
+                await llm_connection.send_history(
+                    llm_request.contents, turn_complete=turn_complete
+                )
               trace_send_data(
                   invocation_context, event_id, llm_request.contents
               )
