@@ -31,6 +31,7 @@ from typing import Any
 from typing import AsyncGenerator
 from typing import cast
 from typing import Generator
+from typing import get_origin
 from typing import Iterable
 from typing import Literal
 from typing import Sequence
@@ -51,6 +52,7 @@ if not TYPE_CHECKING and importlib.util.find_spec("litellm") is None:
 from pydantic import BaseModel
 from pydantic import Field
 from pydantic import PrivateAttr
+from pydantic import PydanticUserError
 from typing_extensions import NotRequired
 from typing_extensions import override
 from typing_extensions import Required
@@ -61,6 +63,7 @@ from ..utils import streaming_utils
 from ..utils._google_client_headers import merge_tracking_headers
 from ..utils._schema_utils import enforce_strict_openai_schema
 from ..utils._schema_utils import lowercase_schema_types
+from ..utils._schema_utils import schema_to_json_schema
 from ..utils.model_name_utils import _is_gemini_3_or_newer
 from ..utils.model_name_utils import is_gemini_model
 from ._capabilities import LlmCapabilities
@@ -4119,6 +4122,9 @@ def _stamp_finish_reason(
     )
 
 
+_OUTPUT_SCHEMA_VALUE_KEY = "response"
+
+
 def _to_litellm_response_format(
     response_schema: types.SchemaUnion,
     model: str,
@@ -4137,6 +4143,15 @@ def _to_litellm_response_format(
   Returns:
     A dictionary with the appropriate response format for LiteLLM.
   """
+  return _prepare_litellm_response_format(
+      response_schema, model, convert_nullable=convert_nullable
+  )[0]
+
+
+def _get_litellm_output_schema(
+    response_schema: types.SchemaUnion,
+) -> tuple[dict[str, Any], str]:
+  """Returns the JSON schema and its name before provider-specific wrapping."""
   schema_name = "response"
 
   if isinstance(response_schema, dict):
@@ -4145,7 +4160,7 @@ def _to_litellm_response_format(
         isinstance(schema_type, str)
         and schema_type.lower() in _LITELLM_STRUCTURED_TYPES
     ):
-      return response_schema
+      return response_schema, schema_name
     schema_dict = copy.deepcopy(response_schema)
     if "title" in schema_dict:
       schema_name = str(schema_dict["title"])
@@ -4167,30 +4182,94 @@ def _to_litellm_response_format(
     else:
       schema_dict = response_schema.__class__.model_json_schema()
       schema_name = response_schema.__class__.__name__
+  elif get_origin(response_schema) is not None or isinstance(
+      response_schema, type
+  ):
+    schema_dict = schema_to_json_schema(response_schema)
   elif hasattr(response_schema, "model_dump"):
     schema_dict = copy.deepcopy(
         response_schema.model_dump(exclude_none=True, mode="json")
     )
     schema_name = response_schema.__class__.__name__
   else:
+    schema_dict = schema_to_json_schema(response_schema)
+
+  return schema_dict, schema_name
+
+
+def _is_litellm_map_schema(schema: Any) -> bool:
+  """Whether a schema is a typed map, which strict output cannot express."""
+  if not isinstance(schema, dict):
+    return False
+  schema_type = schema.get("type")
+  return (
+      (
+          schema_type == "object"
+          or (isinstance(schema_type, list) and "object" in schema_type)
+      )
+      and "properties" not in schema
+      # `true` and `{}` are untyped maps, e.g. `dict[str, Any]`.
+      and (
+          schema.get("additionalProperties") is True
+          or isinstance(schema.get("additionalProperties"), dict)
+      )
+  )
+
+
+def _prepare_litellm_response_format(
+    response_schema: types.SchemaUnion,
+    model: str,
+    *,
+    convert_nullable: bool = True,
+) -> tuple[dict[str, Any] | None, bool]:
+  """Builds the provider format and records whether its value was nested."""
+  try:
+    schema_dict, schema_name = _get_litellm_output_schema(response_schema)
+  except (PydanticUserError, TypeError):
     logger.warning(
         "Unsupported response_schema type %s for LiteLLM structured outputs.",
         type(response_schema),
     )
-    return None
+    return None, False
+  if (
+      isinstance(schema_dict.get("type"), str)
+      and schema_dict["type"].lower() in _LITELLM_STRUCTURED_TYPES
+  ):
+    return schema_dict, False
 
   # Gemini models use a special response format with 'response_schema' key
   if _is_litellm_gemini_model(model):
     return {
         "type": "json_object",
         "response_schema": schema_dict,
-    }
+    }, False
 
-  # OpenAI-compatible format (default) per LiteLLM docs:
-  # https://docs.litellm.ai/docs/completion/json_mode
-  if isinstance(schema_dict, dict):
-    lowercase_schema_types(schema_dict, convert_nullable=convert_nullable)
-    enforce_strict_openai_schema(schema_dict)
+  # Strict output needs an object root, with references kept at document root.
+  lowercase_schema_types(schema_dict, convert_nullable=convert_nullable)
+  enforce_strict_openai_schema(schema_dict)
+  # A nullable map root is a type list or an anyOf/oneOf with a null branch.
+  root_branches = [
+      schema_dict,
+      *schema_dict.get("anyOf", []),
+      *schema_dict.get("oneOf", []),
+  ]
+  if any(_is_litellm_map_schema(branch) for branch in root_branches):
+    logger.warning(
+        "Unsupported response_schema type %s for LiteLLM structured outputs.",
+        type(response_schema),
+    )
+    return None, False
+  nests_output = schema_dict.get("type") != "object"
+  if nests_output:
+    defs = schema_dict.pop("$defs", None)
+    schema_dict = {
+        "type": "object",
+        "properties": {_OUTPUT_SCHEMA_VALUE_KEY: schema_dict},
+        "required": [_OUTPUT_SCHEMA_VALUE_KEY],
+        "additionalProperties": False,
+    }
+    if defs:
+      schema_dict["$defs"] = defs
 
   return {
       "type": "json_schema",
@@ -4199,7 +4278,28 @@ def _to_litellm_response_format(
           "strict": True,
           "schema": schema_dict,
       },
-  }
+  }, nests_output
+
+
+def _unwrap_litellm_output(response: LlmResponse) -> None:
+  """Unwraps a complete structured reply, preserving malformed/error replies."""
+  if not response.content or not response.content.parts:
+    return
+  parts = [
+      part for part in response.content.parts if part.text and not part.thought
+  ]
+  if not parts:
+    return
+  try:
+    value = json.loads("".join(part.text or "" for part in parts))
+  except json.JSONDecodeError:
+    return
+  if isinstance(value, dict) and _OUTPUT_SCHEMA_VALUE_KEY in value:
+    parts[0].text = json.dumps(
+        value[_OUTPUT_SCHEMA_VALUE_KEY], ensure_ascii=False
+    )
+    for part in parts[1:]:
+      response.content.parts.remove(part)
 
 
 _ANTHROPIC_MIN_THINKING_BUDGET_TOKENS = 1024
@@ -4330,7 +4430,9 @@ async def _build_completion_inputs(
   # 2. Convert tool declarations
   convert_nullable = True
   if llm_request.config and (
-      llm_request.config.tools or llm_request.config.response_schema
+      llm_request.config.tools
+      or llm_request.config.response_schema
+      or llm_request.config.response_json_schema
   ):
     convert_nullable = not _uses_litellm_gemini_schema(
         model, custom_llm_provider
@@ -4362,12 +4464,16 @@ async def _build_completion_inputs(
 
   # 3. Handle response format
   response_format: dict[str, Any] | None = None
-  if llm_request.config and llm_request.config.response_schema:
-    response_format = _to_litellm_response_format(
-        llm_request.config.response_schema,
-        model=model,
-        convert_nullable=convert_nullable,
-    )
+  if llm_request.config:
+    response_schema = llm_request.config.response_schema
+    if response_schema is None:
+      response_schema = llm_request.config.response_json_schema
+    if response_schema is not None:
+      response_format = _to_litellm_response_format(
+          response_schema,
+          model=model,
+          convert_nullable=convert_nullable,
+      )
 
   # 4. Extract generation parameters
   generation_params: dict[str, Any] | None = None
@@ -5117,6 +5223,19 @@ class LiteLlm(BaseLlm):
             or self._additional_args.get("reasoning_effort") is not None
         ),
     )
+    nests_output = False
+    if response_format and llm_request.config:
+      response_schema = llm_request.config.response_schema
+      if response_schema is None:
+        response_schema = llm_request.config.response_json_schema
+      if response_schema is not None:
+        _, nests_output = _prepare_litellm_response_format(
+            response_schema,
+            effective_model,
+            convert_nullable=not _uses_litellm_gemini_schema(
+                effective_model, custom_llm_provider
+            ),
+        )
     normalized_messages = _normalize_ollama_chat_messages(
         messages,
         model=effective_model,
@@ -5136,6 +5255,9 @@ class LiteLlm(BaseLlm):
         "response_format": response_format,
     }
     completion_args.update(self._additional_args)
+    nests_output = (
+        nests_output and completion_args["response_format"] == response_format
+    )
 
     # A caller who named their own injection points at construction has said
     # more about their provider than the app-level config can, so leave those
@@ -5724,6 +5846,8 @@ class LiteLlm(BaseLlm):
           usage_metadata = None
         if grounding_metadata:
           aggregated_llm_response.grounding_metadata = grounding_metadata
+        if nests_output:
+          _unwrap_litellm_output(aggregated_llm_response)
         yield aggregated_llm_response
 
       if aggregated_llm_response_with_tool_call:
@@ -5754,6 +5878,8 @@ class LiteLlm(BaseLlm):
             for p in llm_response.content.parts
             if not p.thought or (has_tool_calls and p.thought_signature)
         ]
+      if nests_output:
+        _unwrap_litellm_output(llm_response)
       yield llm_response
 
   @classmethod
