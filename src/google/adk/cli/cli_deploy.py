@@ -43,11 +43,13 @@ from ..version import __version__
 from .deployers import DeployerFactory
 from .deployers._dockerfile_template import _DEFAULT_PYTHON_VERSION
 from .deployers._dockerfile_template import _render_dockerfile
-from .deployers._dockerfile_template import _render_install_agent_deps
+from .deployers._dockerfile_template import _render_install_agent_deps as _render_install_agent_deps
 from .deployers._dockerfile_template import _to_exec_form
 from .deployers._dockerfile_template import _validate_app_name
 from .deployers._dockerfile_template import _validate_dockerfile_literal
 from .deployers._dockerfile_template import _validate_python_version
+from .deployers._dockerfile_template import agent_deps_install_layers
+from .deployers._dockerfile_template import inspect_requirements
 from .utils import _onboarding
 
 logger = logging.getLogger('google_adk.' + __name__)
@@ -1462,8 +1464,11 @@ def run(
     ignore_func = _get_ignore_patterns_func(agent_folder)
     shutil.copytree(agent_folder, agent_src_path, ignore=ignore_func)
     requirements_txt_path = os.path.join(agent_src_path, 'requirements.txt')
-    install_agent_deps = _render_install_agent_deps(
-        app_name, requirements_txt_path, '# No requirements.txt found.'
+    has_requirements, has_local_deps = inspect_requirements(
+        requirements_txt_path
+    )
+    install_agent_deps_pre, install_agent_deps_post = agent_deps_install_layers(
+        app_name, has_requirements, has_local_deps
     )
     click.echo('Copying agent source code completed.')
 
@@ -1494,7 +1499,8 @@ def run(
         app_name=app_name,
         port=port,
         command='api_server --with_ui' if with_ui else 'api_server',
-        install_agent_deps=install_agent_deps,
+        install_agent_deps_pre=install_agent_deps_pre,
+        install_agent_deps_post=install_agent_deps_post,
         service_options=_get_service_options_by_adk_version(
             adk_version,
             session_service_uri,
@@ -2146,8 +2152,11 @@ def to_agent_engine(
 
     def create_dockerfile_for_agent_engine(resource_name: str) -> None:
       requirements_txt_path = os.path.join(agent_src_path, 'requirements.txt')
-      install_agent_deps = _render_install_agent_deps(
-          app_name, requirements_txt_path, '# No requirements.txt found.'
+      has_requirements, has_local_deps = inspect_requirements(
+          requirements_txt_path
+      )
+      install_agent_deps_pre, install_agent_deps_post = (
+          agent_deps_install_layers(app_name, has_requirements, has_local_deps)
       )
       validate_agent_import = not skip_agent_import_validation
       supports_agent_loader = parse(adk_version) >= parse(
@@ -2197,7 +2206,8 @@ def to_agent_engine(
           app_name=app_name,
           port=8080,
           command='api_server',
-          install_agent_deps=install_agent_deps,
+          install_agent_deps_pre=install_agent_deps_pre,
+          install_agent_deps_post=install_agent_deps_post,
           service_options=_get_service_options_by_adk_version(
               adk_version,
               session_service_uri or agent_engine_uri,
@@ -2427,8 +2437,11 @@ def to_gke(
     ignore_func = _get_ignore_patterns_func(agent_folder)
     shutil.copytree(agent_folder, agent_src_path, ignore=ignore_func)
     requirements_txt_path = os.path.join(agent_src_path, 'requirements.txt')
-    install_agent_deps = _render_install_agent_deps(
-        app_name, requirements_txt_path, ''
+    has_requirements, has_local_deps = inspect_requirements(
+        requirements_txt_path
+    )
+    install_agent_deps_pre, install_agent_deps_post = agent_deps_install_layers(
+        app_name, has_requirements, has_local_deps
     )
     staged_extra_packages = _stage_extra_packages(
         [(pkg, os.getcwd()) for pkg in extra_packages or []],
@@ -2455,7 +2468,8 @@ def to_gke(
         app_name=app_name,
         port=port,
         command='api_server --with_ui' if with_ui else 'api_server',
-        install_agent_deps=install_agent_deps,
+        install_agent_deps_pre=install_agent_deps_pre,
+        install_agent_deps_post=install_agent_deps_post,
         service_options=_get_service_options_by_adk_version(
             adk_version,
             session_service_uri,
