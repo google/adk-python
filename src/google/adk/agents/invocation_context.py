@@ -78,6 +78,12 @@ class _InvocationCostManager(BaseModel):
   _number_of_llm_calls: int = 0
   """A counter that keeps track of number of llm calls made."""
 
+  def remaining_llm_calls(self, run_config: RunConfig | None) -> int | None:
+    """Returns remaining LLM calls allowed, or None when unbounded."""
+    if not run_config or run_config.max_llm_calls <= 0:
+      return None
+    return max(0, run_config.max_llm_calls - self._number_of_llm_calls)
+
   def increment_and_enforce_llm_calls_limit(
       self, run_config: RunConfig | None
   ) -> None:
@@ -659,6 +665,10 @@ class InvocationContext(BaseModel):
         self.agent_states[key] = BaseAgentState().model_dump(mode="json")
         # Invalidate the end_of_agent flag
         self.end_of_agents[key] = False
+
+  def remaining_llm_calls(self) -> int | None:
+    """Returns remaining LLM calls allowed by run_config, or None if unbounded."""
+    return self._invocation_cost_manager.remaining_llm_calls(self.run_config)
 
   def increment_llm_call_count(
       self,

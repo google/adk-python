@@ -37,6 +37,7 @@ from typing_extensions import Self
 from .agents.base_agent import BaseAgent
 from .agents.context_cache_config import ContextCacheConfig
 from .agents.invocation_context import InvocationContext
+from .agents.invocation_context import LlmCallsLimitExceededError
 from .agents.invocation_context import new_invocation_context_id
 from .agents.run_config import RunConfig
 from .artifacts.base_artifact_service import BaseArtifactService
@@ -977,8 +978,22 @@ class Runner:
 
     from .apps.compaction import _run_compaction_for_sliding_window_config
 
+    remaining_fn = getattr(invocation_context, 'remaining_llm_calls', None)
+    remaining = remaining_fn() if callable(remaining_fn) else None
+    if (
+        isinstance(remaining, int)
+        and not isinstance(remaining, bool)
+        and remaining < 1
+    ):
+      logger.debug(
+          'Skipping post-invocation compaction: max_llm_calls budget exhausted.'
+      )
+      return
+
     raw_signal = getattr(invocation_context, '_abort_signal', None)
     abort_signal = raw_signal if isinstance(raw_signal, asyncio.Event) else None
+    increment_fn = getattr(invocation_context, 'increment_llm_call_count', None)
+    before_summary = increment_fn if callable(increment_fn) else None
     session = invocation_context.session
     logger.debug('Running event compactor.')
     try:
@@ -989,6 +1004,7 @@ class Runner:
               session_service=self.session_service,
               agent=self.agent,
               abort_signal=abort_signal,
+              before_summary=before_summary,
           )
       ) as compaction_events:
         async for compaction_event in compaction_events:
@@ -999,6 +1015,12 @@ class Runner:
           await self.session_service.append_event(
               session=session, event=compaction_event
           )
+    except LlmCallsLimitExceededError:
+      logger.debug(
+          'Skipping post-invocation compaction for session %s; max_llm_calls'
+          ' budget exhausted.',
+          session.id,
+      )
     except StaleSessionError:
       logger.info(
           'Discarding stale post-invocation compaction for session %s; a'

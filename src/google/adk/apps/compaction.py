@@ -20,6 +20,7 @@ import json
 import logging
 import math
 from typing import AsyncGenerator
+from typing import Callable
 
 from google.genai import types
 from opentelemetry.semconv.attributes.error_attributes import ERROR_TYPE
@@ -850,6 +851,7 @@ async def _run_compaction_for_token_threshold_config(
     current_branch: str | None = None,
     isolation_scope: str | None = None,
     abort_signal: asyncio.Event | None = None,
+    before_summary: Callable[[], None] | None = None,
 ) -> bool:
   """Runs token-threshold compaction for a provided compaction config."""
   if abort_signal is not None and abort_signal.is_set():
@@ -901,6 +903,9 @@ async def _run_compaction_for_token_threshold_config(
   if config.summarizer is None:
     return False
 
+  if before_summary is not None:
+    before_summary()
+
   compaction_event = await _summarize_events_with_trace(
       session=session,
       config=config,
@@ -950,6 +955,7 @@ async def _run_compaction_for_sliding_window_config(
     session_service: BaseSessionService,
     agent: BaseNode,
     abort_signal: asyncio.Event | None = None,
+    before_summary: Callable[[], None] | None = None,
 ) -> AsyncGenerator[Event, None]:
   """Runs sliding-window compaction over the session's events.
 
@@ -1008,6 +1014,7 @@ async def _run_compaction_for_sliding_window_config(
         session_service=session_service,
         agent=agent,
         abort_signal=abort_signal,
+        before_summary=before_summary,
     )
     if token_compacted:
       return
@@ -1101,6 +1108,12 @@ async def _run_compaction_for_sliding_window_config(
   _ensure_compaction_summarizer(config=config, agent=agent)
   if config.summarizer is None:
     return
+
+  if abort_signal is not None and abort_signal.is_set():
+    return
+
+  if before_summary is not None:
+    before_summary()
 
   compaction_event = await _summarize_events_with_trace(
       session=session,
