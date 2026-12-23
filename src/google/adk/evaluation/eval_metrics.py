@@ -116,6 +116,8 @@ class PrebuiltMetrics(Enum):
 
   INVOCATION_DURATION_V1 = "invocation_duration_v1"
 
+  TIME_TO_FIRST_RESPONSE_TOKEN_V1 = "time_to_first_response_token_v1"
+
 
 MetricName: TypeAlias = str | PrebuiltMetrics
 Threshold: TypeAlias = float

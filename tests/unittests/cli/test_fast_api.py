@@ -5782,6 +5782,7 @@ def test_list_metrics_info_includes_metrics_that_need_no_threshold(
       "inference_call_count_v1",
       "token_usage_v1",
       "invocation_duration_v1",
+      "time_to_first_response_token_v1",
   ):
     assert by_name[informational]["requiresThreshold"] is False
     # Nothing bounds an informational value, so a threshold control has no
