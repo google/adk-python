@@ -28,6 +28,10 @@ __all__ = [
 ]
 
 
+# Every lazy export here needs a2a-sdk.
+_OPTIONAL_DEPENDENCIES: dict[str, str] = dict.fromkeys(__all__, "a2a")
+
+
 def __getattr__(name: str) -> object:
   if name in [
       "A2aCardRequestConfig",
@@ -68,3 +72,9 @@ def __getattr__(name: str) -> object:
     except ImportError as e:
       raise missing_extra("a2a-sdk", "a2a") from e
   raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def __dir__() -> list[str]:
+  from ...utils._lazy import exported_dir
+
+  return exported_dir(globals(), _OPTIONAL_DEPENDENCIES)
