@@ -16196,3 +16196,210 @@ async def test_generate_content_async_ignores_non_mapping_body_fields(
   )
 
   assert kwargs["extra_headers"] == {"x-litellm-session-id": "session-123"}
+
+
+def _token_logprobs(token, logprob, *alternatives):
+  return {
+      "content": [{
+          "token": token,
+          "logprob": logprob,
+          "top_logprobs": [
+              {"token": token, "logprob": logprob},
+              *[
+                  {"token": alternative, "logprob": alternative_logprob}
+                  for alternative, alternative_logprob in alternatives
+              ],
+          ],
+      }]
+  }
+
+
+@pytest.mark.asyncio
+async def test_generate_content_async_maps_logprobs_request_and_response(
+    mock_acompletion, mock_completion
+):
+  mock_acompletion.return_value = ModelResponse(
+      model="openai/gpt-4o",
+      choices=[
+          Choices(
+              message=ChatCompletionAssistantMessage(
+                  role="assistant", content="Hello"
+              ),
+              logprobs=_token_logprobs("Hello", -0.25, ("Hi", -1.5)),
+          ),
+          Choices(
+              index=1,
+              message=ChatCompletionAssistantMessage(
+                  role="assistant", content="Other"
+              ),
+              logprobs=_token_logprobs("Other", -0.75),
+          ),
+      ],
+  )
+  lite_llm = LiteLlm(
+      model="openai/gpt-4o",
+      llm_client=MockLLMClient(mock_acompletion, mock_completion),
+  )
+  request = LlmRequest(
+      contents=[
+          types.Content(role="user", parts=[types.Part.from_text(text="Hi")])
+      ],
+      config=types.GenerateContentConfig(response_logprobs=True, logprobs=2),
+  )
+
+  responses = [
+      response async for response in lite_llm.generate_content_async(request)
+  ]
+
+  _, kwargs = mock_acompletion.call_args
+  assert kwargs["logprobs"] is True
+  assert kwargs["top_logprobs"] == 2
+  result = responses[0].logprobs_result
+  assert result is not None
+  assert [(c.token, c.log_probability) for c in result.chosen_candidates] == [
+      ("Hello", -0.25)
+  ]
+  assert len(result.top_candidates) == 1
+  assert [
+      (c.token, c.log_probability) for c in result.top_candidates[0].candidates
+  ] == [("Hello", -0.25), ("Hi", -1.5)]
+
+
+@pytest.mark.asyncio
+async def test_generate_content_async_does_not_enable_logprobs_for_top_count(
+    mock_acompletion, mock_completion
+):
+  lite_llm = LiteLlm(
+      model="openai/gpt-4o",
+      llm_client=MockLLMClient(mock_acompletion, mock_completion),
+  )
+  request = LlmRequest(
+      contents=[
+          types.Content(role="user", parts=[types.Part.from_text(text="Hi")])
+      ],
+      config=types.GenerateContentConfig(logprobs=2),
+  )
+
+  async for _ in lite_llm.generate_content_async(request):
+    pass
+
+  _, kwargs = mock_acompletion.call_args
+  assert "logprobs" not in kwargs
+  assert "top_logprobs" not in kwargs
+
+
+@pytest.mark.asyncio
+async def test_generate_content_async_stream_aggregates_logprobs(
+    mock_completion, lite_llm_instance
+):
+  mock_completion.return_value = iter([
+      ModelResponseStream(
+          model="test_model",
+          choices=[
+              StreamingChoices(
+                  delta=Delta(role="assistant", content="Hello"),
+                  logprobs=_token_logprobs("Hello", -0.25, ("Hi", -1.5)),
+              )
+          ],
+      ),
+      ModelResponseStream(
+          model="test_model",
+          choices=[
+              StreamingChoices(
+                  delta=Delta(role="assistant", content=" world"),
+                  logprobs=_token_logprobs(" world", -0.5, (" there", -2.0)),
+              )
+          ],
+      ),
+      ModelResponseStream(
+          model="test_model",
+          choices=[StreamingChoices(finish_reason="stop", delta=Delta())],
+      ),
+  ])
+  request = LlmRequest(
+      contents=[
+          types.Content(role="user", parts=[types.Part.from_text(text="Hi")])
+      ],
+      config=types.GenerateContentConfig(response_logprobs=True, logprobs=2),
+  )
+
+  responses = [
+      response
+      async for response in lite_llm_instance.generate_content_async(
+          request, stream=True
+      )
+  ]
+
+  _, kwargs = mock_completion.call_args
+  assert kwargs["logprobs"] is True
+  assert kwargs["top_logprobs"] == 2
+  partials = [response for response in responses if response.partial]
+  assert [
+      response.logprobs_result.chosen_candidates[0].token
+      for response in partials
+  ] == ["Hello", " world"]
+  result = responses[-1].logprobs_result
+  assert result is not None
+  assert [c.token for c in result.chosen_candidates] == ["Hello", " world"]
+  assert [c.log_probability for c in result.chosen_candidates] == [-0.25, -0.5]
+  assert [
+      [candidate.token for candidate in position.candidates]
+      for position in result.top_candidates
+  ] == [["Hello", "Hi"], [" world", " there"]]
+
+
+@pytest.mark.asyncio
+async def test_generate_content_async_stream_keeps_logprobs_with_tool_call(
+    mock_completion, lite_llm_instance
+):
+  mock_completion.return_value = iter([
+      ModelResponseStream(
+          model="test_model",
+          choices=[
+              StreamingChoices(
+                  delta=Delta(role="assistant", content="Calling"),
+                  logprobs=_token_logprobs("Calling", -0.25),
+              )
+          ],
+      ),
+      ModelResponseStream(
+          model="test_model",
+          choices=[
+              StreamingChoices(
+                  finish_reason="tool_calls",
+                  delta=Delta(
+                      role="assistant",
+                      tool_calls=[
+                          ChatCompletionDeltaToolCall(
+                              type="function",
+                              id="call_1",
+                              function=Function(name="lookup", arguments="{}"),
+                              index=0,
+                          )
+                      ],
+                  ),
+              )
+          ],
+      ),
+  ])
+  request = LlmRequest(
+      contents=[
+          types.Content(role="user", parts=[types.Part.from_text(text="Hi")])
+      ],
+      config=types.GenerateContentConfig(response_logprobs=True),
+  )
+
+  responses = [
+      response
+      async for response in lite_llm_instance.generate_content_async(
+          request, stream=True
+      )
+  ]
+
+  final_response = responses[-1]
+  assert final_response.content.parts[-1].function_call.name == "lookup"
+  assert final_response.logprobs_result is not None
+  assert [
+      candidate.token
+      for candidate in final_response.logprobs_result.chosen_candidates
+  ] == ["Calling"]
