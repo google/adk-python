@@ -52,7 +52,7 @@ def test_contents_shim_exports():
   )
   assert (
       shim_contents._is_event_belongs_to_branch
-      is ctx_contents._is_event_belongs_to_branch
+      is ctx_contents.is_event_belongs_to_branch
   )
   assert (
       shim_contents._is_adk_framework_event
