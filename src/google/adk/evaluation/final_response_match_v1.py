@@ -98,8 +98,16 @@ def _is_cjk(char: str) -> bool:
   """Checks if a character belongs to CJK (Chinese, Japanese, Korean) scripts."""
   code = ord(char)
   return (
-      0x4E00 <= code <= 0x9FFF  # CJK Unified Ideographs
+      0x3400 <= code <= 0x4DBF  # CJK Unified Ideographs Extension A
+      or 0x4E00 <= code <= 0x9FFF  # CJK Unified Ideographs
       or 0x20000 <= code <= 0x2A6DF  # CJK Unified Ideographs Extension B
+      or 0x2A700 <= code <= 0x2B73F  # CJK Unified Ideographs Extension C
+      or 0x2B740 <= code <= 0x2B81F  # CJK Unified Ideographs Extension D
+      or 0x2B820 <= code <= 0x2CEAF  # CJK Unified Ideographs Extension E
+      or 0x2CEB0 <= code <= 0x2EBEF  # CJK Unified Ideographs Extension F
+      or 0x2EBF0 <= code <= 0x2EE5F  # CJK Unified Ideographs Extension I
+      or 0x30000 <= code <= 0x3134F  # CJK Unified Ideographs Extension G
+      or 0x31350 <= code <= 0x323AF  # CJK Unified Ideographs Extension H
       or 0x3040 <= code <= 0x309F  # Hiragana
       or 0x30A0 <= code <= 0x30FF  # Katakana
       or 0xAC00 <= code <= 0xD7AF  # Hangul Syllables

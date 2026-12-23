@@ -142,6 +142,16 @@ def test_response_match_score_splits_extension_b_ideographs_from_digits():
   assert result.overall_score == pytest.approx(1.0)
 
 
+def test_response_match_score_splits_extension_a_ideographs_from_digits():
+  """An Extension A character and a number match with or without a space."""
+  actual, expected = _create_test_invocations("廣東話請㩒1", "廣東話請㩒 1")
+  evaluator = _create_test_rouge_evaluator(threshold=1.0)
+
+  result = evaluator.evaluate_invocations([actual], [expected])
+
+  assert result.overall_score == pytest.approx(1.0)
+
+
 def test_calculate_rouge_1_scores_mixed_language_text():
   candidate = "hello สวัสดี"
   reference = "hello world"
@@ -273,6 +283,26 @@ def test_unicode_aware_tokenizer_all_branches_coverage(
 def test_is_cjk(char: str, expected: bool):
   """Tests _is_cjk helper for Chinese, Hiragana, Katakana, and Hangul boundaries."""
   assert _is_cjk(char) == expected
+
+
+@pytest.mark.parametrize(
+    "char",
+    [
+        "㐀",  # CJK Unified Ideographs Extension A
+        "一",  # CJK Unified Ideographs
+        "\U00020000",  # CJK Unified Ideographs Extension B
+        "\U0002a700",  # CJK Unified Ideographs Extension C
+        "\U0002b740",  # CJK Unified Ideographs Extension D
+        "\U0002b820",  # CJK Unified Ideographs Extension E
+        "\U0002ceb0",  # CJK Unified Ideographs Extension F
+        "\U0002ebf0",  # CJK Unified Ideographs Extension I
+        "\U00030000",  # CJK Unified Ideographs Extension G
+        "\U00031350",  # CJK Unified Ideographs Extension H
+    ],
+)
+def test_is_cjk_covers_every_unified_ideograph_block(char: str):
+  """Every CJK Unified Ideograph block is split at the character level."""
+  assert _is_cjk(char)
 
 
 @pytest.mark.parametrize(
