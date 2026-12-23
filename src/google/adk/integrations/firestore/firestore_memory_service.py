@@ -15,6 +15,7 @@
 from __future__ import annotations
 
 from collections.abc import Collection
+from collections.abc import Iterator
 from collections.abc import Mapping
 from collections.abc import Sequence
 import hashlib
@@ -47,8 +48,8 @@ DEFAULT_MEMORIES_COLLECTION = "memories"
 # Firestore allows at most 30 comparison values in an array_contains_any filter.
 _MAX_QUERY_KEYWORDS = 30
 # Firestore Standard Edition rejects query filter strings over 1500 bytes
-# (UTF-8 length plus 1 byte), so cap ASCII [A-Za-z]+ tokens at 1499 chars.
-_MAX_QUERY_KEYWORD_LENGTH = 1499
+# (UTF-8 length plus 1 byte), so cap query keywords at 1499 UTF-8 bytes.
+_MAX_QUERY_KEYWORD_BYTES = 1499
 
 
 def _memory_doc_id(
@@ -220,33 +221,33 @@ class FirestoreMemoryService(BaseMemoryService):  # type: ignore[misc]
     if count > 0:
       await batch.commit()
 
+  def _iter_keywords(self, text: str) -> Iterator[str]:
+    """Yields lowercase keywords in text order, ignoring stop words.
+
+    Stored events and queries must both use this so that they match.
+    """
+    for token in _utils.extract_word_tokens(unicodedata.normalize("NFC", text)):
+      runs = [] if token.isascii() else _utils.split_script_runs(token)
+      for word in (token, *runs):
+        keyword = word.lower()
+        if keyword not in self.stop_words:
+          yield keyword
+
   def _extract_keywords(self, text: str) -> set[str]:
     """Extracts Unicode-aware keywords from text, ignoring stop words."""
-    normalized = unicodedata.normalize("NFC", text)
-    words: set[str] = set()
-    for word in _utils.extract_word_tokens(normalized):
-      lowered = word.lower()
-      if lowered not in self.stop_words:
-        words.add(lowered)
-      if not word.isascii():
-        for run in _utils.split_script_runs(word):
-          run_lower = run.lower()
-          if run_lower not in self.stop_words:
-            words.add(run_lower)
-    return words
+    return set(self._iter_keywords(text))
 
   def _extract_query_keywords(self, text: str) -> list[str]:
     """Extracts up to `_MAX_QUERY_KEYWORDS` indexable keywords in order."""
     keywords: list[str] = []
     seen: set[str] = set()
-    for match in re.finditer(r"[A-Za-z]+", text):
-      if match.end() - match.start() > _MAX_QUERY_KEYWORD_LENGTH:
+    for keyword in self._iter_keywords(text):
+      if keyword in seen:
         continue
-      word = match.group(0).lower()
-      if word in self.stop_words or word in seen:
+      seen.add(keyword)
+      if len(keyword.encode("utf-8")) > _MAX_QUERY_KEYWORD_BYTES:
         continue
-      seen.add(word)
-      keywords.append(word)
+      keywords.append(keyword)
       if len(keywords) == _MAX_QUERY_KEYWORDS:
         break
     return keywords

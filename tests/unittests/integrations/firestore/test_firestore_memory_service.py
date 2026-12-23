@@ -939,3 +939,48 @@ async def test_add_events_to_memory_persists_non_latin_events(
   assert "привет" in written["keywords"]
   assert "мир" in written["keywords"]
   batch.commit.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("query", "expected"),
+    [
+        ("манго", ["манго"]),
+        ("Order 48213", ["order", "48213"]),
+        ("Müller", ["müller"]),
+        ("Mu\u0308ller", ["müller"]),
+        ("私はPythonを使う", ["私はpythonを使う", "私は", "python", "を使う"]),
+    ],
+)
+async def test_search_memory_queries_unicode_keywords(
+    mock_firestore_client, query, expected
+):
+  """Queries use the keywords that are stored for the same text."""
+  service = FirestoreMemoryService(client=mock_firestore_client)
+  await service.search_memory(
+      app_name="test_app", user_id="test_user", query=query
+  )
+
+  coll_ref = mock_firestore_client.collection.return_value
+  keyword_filter = coll_ref.where.call_args_list[2].kwargs["filter"]
+  assert keyword_filter.value == expected
+  assert set(expected) == service._extract_keywords(query)
+
+
+@pytest.mark.asyncio
+async def test_search_memory_limits_keywords_by_utf8_bytes(
+    mock_firestore_client,
+):
+  """A 500-character CJK token is 1500 bytes, over Firestore's limit."""
+  service = FirestoreMemoryService(client=mock_firestore_client)
+  fits = "水" * 499
+  too_long = "火" * 500
+  await service.search_memory(
+      app_name="test_app",
+      user_id="test_user",
+      query=f"{too_long} {fits} mango",
+  )
+
+  coll_ref = mock_firestore_client.collection.return_value
+  keyword_filter = coll_ref.where.call_args_list[2].kwargs["filter"]
+  assert keyword_filter.value == [fits, "mango"]
