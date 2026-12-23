@@ -59,10 +59,19 @@ class AutoRaterResponseParser(abc.ABC):
 
 _ID_PATTERN = r"(?m)^\s*ID: (.*)$"
 _PROPERTY_PATTERN = r"(?m)^\s*Property: (.*)$"
-# Require field labels on their own lines and keep accepting Markdown bullets
-# before rationale and verdict labels.
-_RATIONALE_PATTERN = r"(?m)^[ \t]*(?:[-*+][ \t]+)?Rationale: (.*)$"
-_VERDICT_PATTERN = r"(?m)^[ \t]*(?:[-*+][ \t]+)?Verdict: (.*)$"
+# Read the rationale up to the next field, including Markdown list items.
+# Inline quotes such as "Verdict: yes" remain part of the rationale.
+_FIELD_PREFIX = r"^[ \t]*(?:[-*+][ \t]+)?"
+_RATIONALE_PATTERN = (
+    rf"(?ms){_FIELD_PREFIX}Rationale:\s(.*?)"
+    rf"(?={_FIELD_PREFIX}(?:ID|Property|Rationale|Verdict):|\Z)"
+)
+# Only capture plain or bulleted verdicts. Count other Markdown labels too,
+# so a quoted verdict cannot win just because the real one is formatted.
+_VERDICT_PATTERN = (
+    rf"(?m){_FIELD_PREFIX}Verdict: (.*)$"
+    r"|^(?:[ \t]*\d+[.)])?[ \t#>*_`+-]*Verdict[*_`]*:"
+)
 # Matched against the normalized verdict and decides from the first token only,
 # after any markdown, quote or bracket chars, so "no - ... yes" is not read as
 # yes. The token must not be followed by a letter or digit (so "not", "none"
@@ -80,10 +89,29 @@ class DefaultAutoRaterResponseParser(AutoRaterResponseParser):
     """Returns a list of RubricResponse parsed from the AutoRater's response."""
     property_matches = list(re.finditer(_PROPERTY_PATTERN, auto_rater_response))
     id_matches = list(re.finditer(_ID_PATTERN, auto_rater_response))
-    rationales = re.findall(_RATIONALE_PATTERN, auto_rater_response)
-    scores = []
+    rationales = list(re.finditer(_RATIONALE_PATTERN, auto_rater_response))
+    verdicts = list(re.finditer(_VERDICT_PATTERN, auto_rater_response))
 
-    for verdict in re.findall(_VERDICT_PATTERN, auto_rater_response):
+    # A partial parse can silently omit a failed rubric and inflate the score.
+    if not len(property_matches) == len(rationales) == len(verdicts):
+      return []
+
+    rubric_responses = []
+    previous_end = 0
+    for property_match, rationale_match, verdict_match in zip(
+        property_matches, rationales, verdicts, strict=True
+    ):
+      # Equal counts can hide a missing verdict and a duplicate in the next
+      # rubric. The field immediately after the rationale must be its verdict.
+      if not previous_end <= property_match.start() < rationale_match.start():
+        return []
+      if rationale_match.end() != verdict_match.start():
+        return []
+      rationale = rationale_match.group(1).strip()
+      verdict = verdict_match.group(1)
+      if not rationale or verdict is None:
+        return []
+
       token_match = _VERDICT_TOKEN_PATTERN.match(_normalize_text(verdict))
       if token_match is None:
         score = None
@@ -92,28 +120,18 @@ class DefaultAutoRaterResponseParser(AutoRaterResponseParser):
       else:
         score = 0.0
 
-      scores.append(score)
-
-    # A partial parse can silently omit a failed rubric and inflate the score.
-    if not len(property_matches) == len(rationales) == len(scores):
-      return []
-
-    rubric_responses = []
-    for i, (property_match, rationale, score) in enumerate(
-        zip(property_matches, rationales, scores, strict=True)
-    ):
       # Match each id to the property it immediately precedes (not by index) so
       # an omitted id line can't shift a later id onto an earlier property.
-      previous_start = property_matches[i - 1].start() if i > 0 else -1
       rubric_id = None
       for id_match in id_matches:
-        if previous_start < id_match.start() < property_match.start():
+        if previous_end <= id_match.start() < property_match.start():
           rubric_id = id_match.group(1).strip() or None
+      previous_end = verdict_match.end()
       rubric_responses.append(
           RubricResponse(
               rubric_id=rubric_id,
               property_text=property_match.group(1).strip(),
-              rationale=rationale.strip(),
+              rationale=rationale,
               score=score,
           )
       )
