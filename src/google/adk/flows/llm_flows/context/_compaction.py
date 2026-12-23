@@ -50,8 +50,25 @@ class CompactionRequestProcessor(BaseLlmRequestProcessor):
       return
       yield  # Required for AsyncGenerator.
 
+    # Skip mid-turn compaction when fewer than 2 LLM calls remain:
+    # - With 0 calls left, the upcoming model call enforces max_llm_calls;
+    #   compaction must not issue an extra request past the limit.
+    # - With 1 call left, spending it on a summary would leave 0 calls for the
+    #   next model step, so the summary could never be used in this run.
+    remaining_fn = getattr(invocation_context, 'remaining_llm_calls', None)
+    remaining = remaining_fn() if callable(remaining_fn) else None
+    if (
+        isinstance(remaining, int)
+        and not isinstance(remaining, bool)
+        and remaining < 2
+    ):
+      return
+      yield  # Required for AsyncGenerator.
+
     raw_signal = getattr(invocation_context, '_abort_signal', None)
     abort_signal = raw_signal if isinstance(raw_signal, asyncio.Event) else None
+    increment_fn = getattr(invocation_context, 'increment_llm_call_count', None)
+    before_summary = increment_fn if callable(increment_fn) else None
     agent = require_agent(invocation_context)
     token_compacted = await _run_compaction_for_token_threshold_config(
         config=config,
@@ -62,6 +79,7 @@ class CompactionRequestProcessor(BaseLlmRequestProcessor):
         current_branch=invocation_context.branch,
         isolation_scope=invocation_context.isolation_scope,
         abort_signal=abort_signal,
+        before_summary=before_summary,
     )
     if token_compacted:
       invocation_context.token_compaction_checked = True
