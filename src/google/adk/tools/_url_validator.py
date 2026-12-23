@@ -18,6 +18,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import ipaddress
+import re
 import socket
 from urllib.parse import ParseResult
 from urllib.parse import urlparse
@@ -41,6 +42,10 @@ _BLOCKED_HOSTNAME_SUFFIXES = (
     '.metadata.goog',
 )
 ResolvedAddress = ipaddress.IPv4Address | ipaddress.IPv6Address
+
+
+class BlockedHostError(ValueError):
+  """A host resolved to an address that is not publicly routable."""
 
 
 @dataclass(frozen=True)
@@ -105,6 +110,15 @@ def parse_ip_literal(hostname: str) -> ResolvedAddress | None:
   try:
     return ipaddress.ip_address(hostname)
   except ValueError:
+    # Parse browser IPv4 aliases locally; DNS may interpret octal as decimal.
+    if re.fullmatch(
+        r'(?:0[xX][0-9a-fA-F]+|[0-9]+)(?:\.(?:0[xX][0-9a-fA-F]+|[0-9]+)){0,3}\.?',
+        hostname,
+    ):
+      try:
+        return ipaddress.IPv4Address(socket.inet_aton(hostname.rstrip('.')))
+      except OSError:
+        pass
     return None
 
 
@@ -195,7 +209,7 @@ def _resolve_host_addresses(hostname: str) -> tuple[ResolvedAddress, ...]:
 def resolve_direct_addresses(hostname: str) -> tuple[ResolvedAddress, ...]:
   resolved_addresses = tuple(dict.fromkeys(_resolve_host_addresses(hostname)))
   if any(is_blocked_address(address) for address in resolved_addresses):
-    raise ValueError(f'Blocked host: {hostname}')
+    raise BlockedHostError(f'Blocked host: {hostname}')
   return resolved_addresses
 
 
@@ -231,7 +245,7 @@ def reject_blocked_proxied_hostname(hostname: str) -> None:
   except ValueError:
     return
   if any(is_blocked_address(address) for address in resolved_addresses):
-    raise ValueError(f'Blocked host: {hostname}')
+    raise BlockedHostError(f'Blocked host: {hostname}')
 
 
 # Temporary backward-compatibility aliases; remove once callers migrate.
