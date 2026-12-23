@@ -635,7 +635,9 @@ def _get_contents(
       filtered_events.append(event)
 
   # Rearrange events for proper function call/response pairing
-  filtered_events = drop_orphaned_function_responses(filtered_events)
+  filtered_events = drop_orphaned_function_responses(
+      filtered_events, known_call_ids=tool_call_ids
+  )
   result_events = rearrange_events_for_latest_function_response(filtered_events)
   result_events = rearrange_events_for_async_function_responses_in_history(
       result_events
