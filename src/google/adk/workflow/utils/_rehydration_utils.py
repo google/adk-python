@@ -106,14 +106,14 @@ class ChildScanState:
     """Record an answer without reopening a completed alternative choice."""
     self.resolved_ids.add(interrupt_id)
     self.resolved_responses[interrupt_id] = response
-    if interrupt_id in self.pending_interrupts:
-      # A rerun must ask again for any answers it still needs. A late reply
-      # to an alternative from this attempt cannot invalidate its new route.
-      self.pending_interrupts.clear()
-      self.route_precedes_response = self.route is not None
-    elif self.route is not None:
+    if interrupt_id not in self.pending_interrupts:
+      # A late reply to an alternative from an attempt that was already
+      # answered. What the node recorded since then is its result.
       return
 
+    # A rerun must ask again for any answers it still needs.
+    self.pending_interrupts.clear()
+    self.route_precedes_response = self.route is not None
     # A node that does not rerun never gets to pick an edge again, so keep
     # its route even though the output it emitted before pausing is stale.
     self.output = None

@@ -1530,6 +1530,48 @@ async def test_late_answer_after_early_route_keeps_route_from_rerun() -> None:
 
 
 @pytest.mark.asyncio
+async def test_late_answer_does_not_rerun_node_that_finished_with_output() -> (
+    None
+):
+  """A late alternative answer leaves a node that finished with an output alone.
+
+  Setup: The node asks two alternatives and never sets a route.
+  Act: Answer one, so the rerun finishes with an output, then answer the other.
+  Assert: The node and its successor each run once.
+  """
+  visits = []
+
+  @node(rerun_on_resume=True)
+  def decide(ctx: Context) -> Iterator[RequestInput | Event]:
+    if ctx.resume_inputs:
+      visits.append(f'resumed with {sorted(ctx.resume_inputs)}')
+      yield Event(output='decided')
+      return
+    yield RequestInput(interrupt_id='manager', message='Manager?')
+    yield RequestInput(interrupt_id='finance', message='Finance?')
+
+  def record() -> str:
+    visits.append('record')
+    # A node that finishes without an output runs again on a later resume
+    # (https://github.com/google/adk-python/issues/7666).
+    return 'recorded'
+
+  workflow = Workflow(
+      name='late_answer_output_only',
+      edges=[(START, decide), (decide, record)],
+  )
+  runner = testing_utils.InMemoryRunner(node=workflow)
+  await runner.run_async('go')
+  for answer in ('finance', 'manager'):
+    await runner.run_async(
+        testing_utils.UserContent(
+            create_request_input_response(answer, {'ok': True})
+        )
+    )
+    assert visits == ["resumed with ['finance']", 'record']
+
+
+@pytest.mark.asyncio
 async def test_same_turn_sibling_answer_does_not_restore_early_route() -> None:
   """Answers for a chooser and its sibling can arrive in one message.
 
