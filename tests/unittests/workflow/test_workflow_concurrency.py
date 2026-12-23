@@ -588,17 +588,20 @@ async def test_max_concurrency_held_transfer_reports_divergence(
 
 
 @pytest.mark.parametrize('resumable', [True, False])
+@pytest.mark.parametrize('early_route', [False, True])
 @pytest.mark.asyncio
 async def test_slow_resumed_node_does_not_block_replayed_sibling(
     request: pytest.FixtureRequest,
     monkeypatch: pytest.MonkeyPatch,
     resumable: bool,
+    early_route: bool,
 ):
   """A resumed node that runs longer than the barrier timeout still finishes.
 
   Setup:
-    `approve_then_job` asks for approval, and `report` completes after that
-    request; a JoinNode waits for both. The barrier timeout is shortened.
+    `approve_then_job` asks for approval with or without setting a route.
+    `report` finishes after the request. A JoinNode waits for both outputs.
+    The barrier timeout is shortened.
   Act:
     - Turn 1: `approve_then_job` pauses and `report` completes.
     - Turn 2: approve, and the job runs longer than the barrier timeout.
@@ -619,6 +622,8 @@ async def test_slow_resumed_node_does_not_block_replayed_sibling(
   ) -> AsyncGenerator[Any, None]:
     del node_input
     if not ctx.resume_inputs:
+      if early_route:
+        ctx.route = 'pending'
       yield RequestInput(interrupt_id='approve', message='approve?')
       return
     calls.append('job')
