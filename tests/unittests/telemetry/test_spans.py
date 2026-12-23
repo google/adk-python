@@ -3413,6 +3413,10 @@ def test_use_extra_generate_content_attributes_upgraded_version(monkeypatch):
   # Arrange: Mock the presence of the new event-only context key in the contrib module
   from opentelemetry.instrumentation import google_genai
 
+  monkeypatch.delenv('ADK_STORE_USER_ID', raising=False)
+  monkeypatch.setenv(
+      'OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT', 'EVENT_ONLY'
+  )
   mock_event_only_key = 'MOCKED_EVENT_ONLY_EXTRA_ATTRIBUTES_CONTEXT_KEY'
   monkeypatch.setattr(
       google_genai,
@@ -3466,6 +3470,9 @@ def test_use_extra_generate_content_attributes_missing_key_warns_once(
   from opentelemetry.instrumentation import google_genai
 
   monkeypatch.delenv('ADK_STORE_USER_ID', raising=False)
+  monkeypatch.setenv(
+      'OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT', 'EVENT_ONLY'
+  )
   monkeypatch.setattr(
       'google.adk.telemetry.tracing._warned_missing_event_only_key', False
   )
@@ -3495,6 +3502,77 @@ def test_use_extra_generate_content_attributes_missing_key_warns_once(
   )
   assert len(caplog.records) == 1
   assert USER_ID in caplog.records[0].getMessage()
+
+
+@pytest.mark.parametrize(
+    'store_user_id_mode,capture_env',
+    [
+        (None, None),
+        (None, 'NO_CONTENT'),
+        (None, 'SPAN_ONLY'),
+        ('NO_CONTENT', 'SPAN_AND_EVENT'),
+    ],
+)
+def test_use_extra_generate_content_attributes_no_log_capture_skips_user_id(
+    monkeypatch, caplog, store_user_id_mode, capture_env
+):
+  """Direct callers drop log-only ``user.id`` silently when log capture is off."""
+  from opentelemetry.instrumentation import google_genai
+
+  if store_user_id_mode is None:
+    monkeypatch.delenv('ADK_STORE_USER_ID', raising=False)
+  else:
+    monkeypatch.setenv('ADK_STORE_USER_ID', store_user_id_mode)
+  if capture_env is None:
+    monkeypatch.delenv(
+        'OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT', raising=False
+    )
+  else:
+    monkeypatch.setenv(
+        'OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT', capture_env
+    )
+  monkeypatch.setattr(
+      'google.adk.telemetry.tracing._warned_missing_event_only_key', False
+  )
+  if hasattr(
+      google_genai, 'GENERATE_CONTENT_EVENT_ONLY_EXTRA_ATTRIBUTES_CONTEXT_KEY'
+  ):
+    monkeypatch.delattr(
+        google_genai, 'GENERATE_CONTENT_EVENT_ONLY_EXTRA_ATTRIBUTES_CONTEXT_KEY'
+    )
+
+  with caplog.at_level('WARNING', logger='google_adk'):
+    with mock.patch('opentelemetry.context.set_value') as mock_set_value:
+      with _use_extra_generate_content_attributes(
+          extra_attributes={'span.attr': 'value'},
+          log_only_extra_attributes={USER_ID: 'user_123'},
+      ):
+        pass
+
+  mock_set_value.assert_called_once_with(
+      google_genai.GENERATE_CONTENT_EXTRA_ATTRIBUTES_CONTEXT_KEY,
+      {'span.attr': 'value'},
+  )
+  assert not caplog.records
+
+  mock_event_only_key = 'MOCKED_EVENT_ONLY_EXTRA_ATTRIBUTES_CONTEXT_KEY'
+  monkeypatch.setattr(
+      google_genai,
+      'GENERATE_CONTENT_EVENT_ONLY_EXTRA_ATTRIBUTES_CONTEXT_KEY',
+      mock_event_only_key,
+      raising=False,
+  )
+  with mock.patch('opentelemetry.context.set_value') as mock_set_value:
+    with _use_extra_generate_content_attributes(
+        extra_attributes={'span.attr': 'value'},
+        log_only_extra_attributes={USER_ID: 'user_123'},
+    ):
+      pass
+
+  mock_set_value.assert_called_once_with(
+      google_genai.GENERATE_CONTENT_EXTRA_ATTRIBUTES_CONTEXT_KEY,
+      {'span.attr': 'value'},
+  )
 
 
 @pytest.mark.parametrize('mode', ['SPAN_ONLY', 'SPAN_AND_EVENT'])

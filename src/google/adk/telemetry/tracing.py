@@ -113,7 +113,6 @@ from ._stable_semconv import USER_CONTENT_ELIDED
 from ._stable_semconv import user_message_body
 from ._token_usage import TokenUsage
 from .context import _TRUTHY_ENV_VALUES
-from .context import ContentCapturingMode
 from .context import TelemetryConfig
 
 # Use the import symbols once the minimum OpenTelemetry SDK version is updated to 1.40.0
@@ -1306,7 +1305,7 @@ def _use_extra_generate_content_attributes(
     if effective_config.should_add_user_id_to_spans:
       resolved_extra_attributes.update(remaining_log_only)
       remaining_log_only = {}
-    elif effective_config.store_user_id_mode is ContentCapturingMode.NO_CONTENT:
+    elif not effective_config.should_add_user_id_to_logs:
       remaining_log_only = {}
 
   ctx = otel_context.set_value(
