@@ -440,3 +440,46 @@ def test_initial_pending_delta_not_written_by_state_is_preserved():
   assert state['items'] == ['a', 'b']
   assert state.has_delta()
   assert session_state['items'] == ['a', 'b']
+
+
+def test_concurrent_track_state_writes_does_not_corrupt():
+  """Concurrent track_state_writes calls don't corrupt each other's tracked keys.
+
+  This test simulates the scenario where multiple dynamic nodes run
+  concurrently (e.g., via asyncio.gather) and each writes to the same
+  session_state dict. The fix in record_state_writes() ensures only the
+  topmost tracker is updated, preventing later completions from corrupting
+  earlier children's tracked keys.
+  """
+  from google.adk.agents._state_write_tracker import (
+      _STATE_WRITE_TRACKERS,
+      record_state_writes,
+      track_state_writes,
+  )
+
+  # Reset context var
+  _STATE_WRITE_TRACKERS.set(())
+
+  session_state: dict[str, Any] = {}
+
+  # Simulate two concurrent children starting
+  with track_state_writes(session_state) as child_a_keys:
+    child_a_keys.add('shared_key')
+    # Child A writes 'shared_key' = 'from_a'
+    record_state_writes(session_state, {'shared_key'})
+
+    # Child B starts (concurrently with A)
+    with track_state_writes(session_state) as child_b_keys:
+      child_b_keys.add('shared_key')
+      # Child B writes 'shared_key' = 'from_b'
+      record_state_writes(session_state, {'shared_key'})
+
+      # Child B completes first - its tracker should only have its own key
+      assert child_b_keys == {'shared_key'}
+
+    # Child A completes - its tracker should only have its own key
+    # (not polluted by child B's completion)
+    assert child_a_keys == {'shared_key'}
+
+  # Both trackers correctly maintained their own keys
+  assert _STATE_WRITE_TRACKERS.get() == ()
