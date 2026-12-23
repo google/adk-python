@@ -39,6 +39,7 @@ from ..utils._callable_utils import get_callable_doc
 from ..utils._callable_utils import is_routine
 from ..utils._callable_utils import unwrap_callable
 from ..utils.variant_utils import GoogleLLMVariant
+from ._gemini_schema_util import dereference_schema
 from ._gemini_schema_util import sanitize_schema_formats_for_gemini
 
 logger = logging.getLogger('google_adk.' + __name__)
@@ -320,7 +321,7 @@ def build_function_declaration_for_params_for_crewai(
     param_pydantic_schema: _JsonSchema,
 ) -> types.FunctionDeclaration:
   param_pydantic_schema = _process_pydantic_schema(
-      vertexai, param_pydantic_schema
+      vertexai, dereference_schema(param_pydantic_schema)
   )
   param_copy = param_pydantic_schema.copy()
   return build_function_declaration_util(
