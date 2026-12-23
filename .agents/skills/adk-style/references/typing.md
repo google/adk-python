@@ -191,6 +191,40 @@ Use it for: constructors with 2+ non-`self` parameters, any function where
 swapping two arguments would still typecheck, and methods taking several
 `str` or `int` parameters.
 
+## Extensible Service Interface Methods (`Config` Parameter)
+
+For a new public method on an extensible service ABC whose operations take flat
+parameter lists rather than a context or request object (`BaseSessionService`,
+`BaseArtifactService`, `BaseMemoryService`, `BaseCredentialService`) where
+future call options (such as pagination or filtering) are expected or uncertain,
+include an optional `config: <Method>Config | None = None` parameter (the
+`BaseSessionService.get_session(..., config=...)` signature pattern) backed by a
+flat Pydantic `BaseModel` with `ConfigDict(extra='forbid')`, even if the config
+starts empty. Hooks that already accept a context or request object
+(`BasePlugin`, `BaseTool`, `BaseToolset`, `BaseLlm`) extend via those objects
+instead of adding per-call configs:
+
+```python
+class ListItemsConfig(BaseModel):
+  model_config = ConfigDict(extra='forbid')
+
+
+class BaseItemService(abc.ABC):
+
+  @abc.abstractmethod
+  async def list_items(
+      self,
+      *,
+      app_name: str,
+      config: ListItemsConfig | None = None,
+  ) -> list[Item]:
+    ...
+```
+
+Adding even an optional parameter to an existing base-class method later breaks
+downstream subclasses under static type checkers (`bad-override`). Keep options
+flat directly on `<Method>Config` rather than nesting single-field sub-configs.
+
 ## Mutable Default Arguments
 
 A mutable default is evaluated once at definition time and shared by every

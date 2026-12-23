@@ -16,7 +16,11 @@
 
 from __future__ import annotations
 
+import pathlib
+import re
 import sys
+import threading
+import time
 from unittest import mock
 
 import pytest
@@ -131,3 +135,162 @@ def test_required_tool(hook_id: str, expected: str | None) -> None:
 
 def test_default_targets_includes_docs() -> None:
   assert 'docs' in precommit._DEFAULT_TARGETS
+
+
+def test_missing_tool_ignored_when_no_files_match(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+  hook = precommit.Hook(
+      hook_id='addlicense',
+      files=re.compile(r'\.(py|sh)$'),
+      exclude=None,
+      args=[],
+  )
+  with (
+      mock.patch.object(precommit, 'load_config', return_value=([hook], None)),
+      mock.patch.object(precommit, 'collect_files', return_value=['README.md']),
+      mock.patch.object(precommit.shutil, 'which', return_value=None),
+      mock.patch.object(sys, 'argv', ['run_precommit_checks.py', '--check']),
+  ):
+    exit_code = precommit.main()
+
+  out = capsys.readouterr().out
+  assert exit_code == 0
+  assert 'no matching files' in out
+  assert 'NOT INSTALLED' not in out
+
+
+def test_files_from_empty_does_not_fall_back_to_default_targets(
+    tmp_path: pathlib.Path,
+) -> None:
+  files_list = tmp_path / 'files.txt'
+  files_list.write_text('\n', encoding='utf-8')
+  with (
+      mock.patch.object(precommit, 'load_config', return_value=([], None)),
+      mock.patch.object(
+          precommit, 'collect_files', return_value=[]
+      ) as collect_mock,
+      mock.patch.object(
+          sys,
+          'argv',
+          [
+              'run_precommit_checks.py',
+              '--check',
+              '--files-from',
+              str(files_list),
+          ],
+      ),
+  ):
+    exit_code = precommit.main()
+
+  assert exit_code == 0
+  collect_mock.assert_called_once_with([], None)
+
+
+def test_files_from_reads_paths_and_merges_cli_paths(
+    tmp_path: pathlib.Path,
+) -> None:
+  files_list = tmp_path / 'files.txt'
+  files_list.write_text('a.py\n\n  b.py  \n', encoding='utf-8')
+  with (
+      mock.patch.object(precommit, 'load_config', return_value=([], None)),
+      mock.patch.object(
+          precommit, 'collect_files', return_value=[]
+      ) as collect_mock,
+      mock.patch.object(
+          sys,
+          'argv',
+          [
+              'run_precommit_checks.py',
+              '--check',
+              '--files-from',
+              str(files_list),
+              'c.py',
+          ],
+      ),
+  ):
+    exit_code = precommit.main()
+
+  assert exit_code == 0
+  collect_mock.assert_called_once_with(['a.py', 'b.py', 'c.py'], None)
+
+
+def test_check_mode_preserves_hook_order_in_parallel(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+  barrier = threading.Barrier(2, timeout=5)
+  later_done = threading.Event()
+  completion_order: list[str] = []
+
+  def fake_run(hook: precommit.Hook, candidates: list[str], fix: bool) -> bool:
+    del candidates, fix
+    barrier.wait()
+    if hook.hook_id == 'ruff':
+      precommit._emit('ruff line 1')
+      assert later_done.wait(timeout=5)
+      precommit._emit('ruff line 2')
+      completion_order.append('ruff')
+    else:
+      precommit._emit('pyink line 1')
+      completion_order.append('pyink')
+      later_done.set()
+    return True
+
+  with (
+      mock.patch.object(precommit.os, 'cpu_count', return_value=4),
+      mock.patch.object(precommit, 'run_standard_hook', side_effect=fake_run),
+  ):
+    exit_code = _main([_hook('ruff'), _hook('pyink')], installed=True)
+
+  out = capsys.readouterr().out
+  assert exit_code == 0
+  assert completion_order == ['pyink', 'ruff']
+  assert (
+      '\n=== ruff ===\nruff line 1\nruff line 2\nOK\n'
+      '\n=== pyink ===\npyink line 1\nOK\n'
+  ) in out
+
+
+def test_fix_mode_runs_hooks_sequentially() -> None:
+  lock = threading.Lock()
+  active = 0
+  max_active = 0
+  call_order: list[str] = []
+  threads: set[int] = set()
+
+  def fake_run(hook: precommit.Hook, candidates: list[str], fix: bool) -> bool:
+    nonlocal active, max_active
+    del candidates
+    assert fix is True
+    threads.add(threading.get_ident())
+    with lock:
+      active += 1
+      max_active = max(max_active, active)
+    try:
+      call_order.append(hook.hook_id)
+      time.sleep(0.02)
+    finally:
+      with lock:
+        active -= 1
+    return True
+
+  with (
+      mock.patch.object(
+          precommit,
+          'load_config',
+          return_value=([_hook('ruff'), _hook('pyink')], None),
+      ),
+      mock.patch.object(precommit, 'collect_files', return_value=['a.py']),
+      mock.patch.object(
+          precommit.shutil, 'which', side_effect=lambda t: f'/usr/bin/{t}'
+      ),
+      mock.patch.object(precommit.os, 'cpu_count', return_value=4),
+      mock.patch.object(precommit, 'run_standard_hook', side_effect=fake_run),
+      mock.patch.object(sys, 'argv', ['run_precommit_checks.py']),
+  ):
+    exit_code = precommit.main()
+
+  assert exit_code == 0
+  assert max_active == 1
+  assert call_order == ['ruff', 'pyink']
+  assert threads == {threading.get_ident()}

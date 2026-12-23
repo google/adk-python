@@ -15,8 +15,10 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import AsyncGenerator
 
 from google.adk.evaluation.eval_case import Invocation
+from google.adk.evaluation.eval_metrics import BaseCriterion
 from google.adk.evaluation.eval_metrics import EvalMetric
 from google.adk.evaluation.eval_metrics import JudgeModelOptions
 from google.adk.evaluation.eval_metrics import LlmAsAJudgeCriterion
@@ -29,7 +31,10 @@ from google.adk.evaluation.llm_as_judge import LlmAsJudge
 from google.adk.evaluation.llm_as_judge_utils import build_judge_request_config
 from google.adk.evaluation.llm_as_judge_utils import get_eval_status
 from google.adk.evaluation.llm_as_judge_utils import get_text_from_content
+from google.adk.models.base_llm import BaseLlm
+from google.adk.models.llm_request import LlmRequest
 from google.adk.models.llm_response import LlmResponse
+from google.auth import exceptions as auth_exceptions
 from google.genai import types as genai_types
 import pydantic
 import pytest
@@ -548,3 +553,243 @@ async def test_evaluate_invocations_cancelled_sample(mock_llm_as_judge, mocker):
 def test_judge_model_options_invalid_parallelism_limit(invalid_limit):
   with pytest.raises(pydantic.ValidationError):
     JudgeModelOptions(parallelism_limit=invalid_limit)
+
+
+class _RecordingJudgeLlm(BaseLlm):
+  """Custom unregistered BaseLlm that records every LlmRequest it grades."""
+
+  gateway_url: str = "https://custom-gateway.example.test"
+  recorded_requests: list[LlmRequest] = pydantic.Field(
+      default_factory=list, exclude=True
+  )
+
+  async def generate_content_async(
+      self, llm_request: LlmRequest, stream: bool = False
+  ) -> AsyncGenerator[LlmResponse, None]:
+    del stream
+    self.recorded_requests.append(llm_request)
+    yield LlmResponse(
+        content=genai_types.Content(
+            parts=[genai_types.Part(text="auto rater response")]
+        )
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("use_base_criterion", [False, True])
+async def test_evaluate_invocations_uses_custom_base_llm_instance(
+    mocker,
+    use_base_criterion,
+):
+  """LlmAsJudge grades with a pre-configured BaseLlm without registry lookup."""
+  mocker.patch(
+      "google.adk.evaluation.llm_as_judge.LLMRegistry",
+      side_effect=AssertionError("LLMRegistry should not be called"),
+  )
+  custom_llm = _RecordingJudgeLlm(model="unregistered-gateway/judge-v1")
+  options = JudgeModelOptions(judge_model=custom_llm, num_samples=2)
+  criterion = (
+      BaseCriterion(threshold=0.5, judge_model_options=options)
+      if use_base_criterion
+      else LlmAsAJudgeCriterion(threshold=0.5, judge_model_options=options)
+  )
+  evaluator = MockLlmAsJudge(
+      eval_metric=EvalMetric(metric_name="test_metric", criterion=criterion),
+      criterion_type=LlmAsAJudgeCriterion,
+  )
+  invocation = Invocation(
+      invocation_id="inv-1",
+      user_content=genai_types.Content(parts=[genai_types.Part(text="hi")]),
+      final_response=genai_types.Content(
+          parts=[genai_types.Part(text="hello")]
+      ),
+  )
+
+  result = await evaluator.evaluate_invocations([invocation], [invocation])
+
+  assert result.overall_eval_status == EvalStatus.PASSED
+  assert len(custom_llm.recorded_requests) == 2
+  assert all(
+      req.model == "unregistered-gateway/judge-v1"
+      for req in custom_llm.recorded_requests
+  )
+
+
+def _make_retry_judge(
+    mocker,
+    *,
+    attempts: int,
+    num_samples: int,
+    judge_cls=PerInvocationReportingLlmAsJudge,
+):
+  mock_registry = mocker.patch("google.adk.evaluation.llm_as_judge.LLMRegistry")
+  mock_llm_cls = mocker.MagicMock()
+  mock_registry.return_value.resolve.return_value = mock_llm_cls
+  judge = judge_cls(
+      eval_metric=EvalMetric(
+          metric_name="test_metric",
+          criterion=LlmAsAJudgeCriterion(
+              threshold=0.5,
+              judge_model_options=JudgeModelOptions(
+                  judge_model="gemini-2.5-flash",
+                  judge_model_config=genai_types.GenerateContentConfig(
+                      http_options=genai_types.HttpOptions(
+                          retry_options=genai_types.HttpRetryOptions(
+                              attempts=attempts,
+                              initial_delay=0.0,
+                              max_delay=0.0,
+                              jitter=0.0,
+                          )
+                      )
+                  ),
+                  num_samples=num_samples,
+              ),
+          ),
+      ),
+      criterion_type=LlmAsAJudgeCriterion,
+  )
+  return judge, mock_llm_cls.return_value
+
+
+@pytest.mark.parametrize(
+    "timeout_exc",
+    [
+        asyncio.TimeoutError("Request timed out after 120.0 seconds."),
+        auth_exceptions.TimeoutError("Request timed out after 120.0 seconds."),
+    ],
+)
+async def test_evaluate_invocations_retries_sample_timeout_and_succeeds(
+    mocker, timeout_exc
+):
+  """A judge sample that times out is retried and graded on recovery."""
+  judge, mock_judge_model = _make_retry_judge(mocker, attempts=3, num_samples=2)
+  call_count = 0
+
+  async def mock_generate_content_async(llm_request):
+    del llm_request
+    nonlocal call_count
+    call_count += 1
+    if call_count == 1:
+      raise timeout_exc
+    yield LlmResponse(
+        content=genai_types.Content(
+            parts=[genai_types.Part(text="auto rater response")],
+        )
+    )
+
+  mock_judge_model.generate_content_async = mock_generate_content_async
+  actual_invocations = [
+      Invocation(
+          invocation_id="id1",
+          user_content=genai_types.Content(parts=[genai_types.Part(text="u1")]),
+          final_response=genai_types.Content(
+              parts=[genai_types.Part(text="r1")]
+          ),
+      ),
+  ]
+
+  result = await judge.evaluate_invocations(
+      actual_invocations, actual_invocations
+  )
+
+  assert call_count == 3  # 1 failed attempt + 1 retry + 1 second sample
+  assert len(result.per_invocation_results) == 1
+  assert result.per_invocation_results[0].eval_status == EvalStatus.PASSED
+  assert result.per_invocation_results[0].score == 1.0
+
+
+async def test_evaluate_invocations_marks_not_evaluated_when_retries_exhausted(
+    mocker,
+):
+  """Exhausting timeout retries marks only that invocation NOT_EVALUATED."""
+
+  class _InvocationIdJudge(PerInvocationReportingLlmAsJudge):
+
+    def format_auto_rater_prompt(
+        self,
+        actual_invocation: Invocation,
+        expected_invocation: Invocation | None,
+        rubrics: list[Rubric] | None = None,
+    ) -> str:
+      del expected_invocation, rubrics
+      return actual_invocation.invocation_id
+
+  judge, mock_judge_model = _make_retry_judge(
+      mocker, attempts=3, num_samples=1, judge_cls=_InvocationIdJudge
+  )
+  calls_by_id: dict[str, int] = {"id_timeout": 0, "id_ok": 0}
+
+  async def mock_generate_content_async(llm_request):
+    invocation_id = llm_request.contents[0].parts[0].text
+    calls_by_id[invocation_id] += 1
+    if invocation_id == "id_timeout":
+      raise asyncio.TimeoutError("Request timed out.")
+    yield LlmResponse(
+        content=genai_types.Content(
+            parts=[genai_types.Part(text="auto rater response")],
+        )
+    )
+
+  mock_judge_model.generate_content_async = mock_generate_content_async
+  actual_invocations = [
+      Invocation(
+          invocation_id="id_timeout",
+          user_content=genai_types.Content(parts=[genai_types.Part(text="u1")]),
+          final_response=genai_types.Content(
+              parts=[genai_types.Part(text="r1")]
+          ),
+      ),
+      Invocation(
+          invocation_id="id_ok",
+          user_content=genai_types.Content(parts=[genai_types.Part(text="u2")]),
+          final_response=genai_types.Content(
+              parts=[genai_types.Part(text="r2")]
+          ),
+      ),
+  ]
+
+  result = await judge.evaluate_invocations(
+      actual_invocations, actual_invocations
+  )
+
+  assert calls_by_id == {"id_timeout": 3, "id_ok": 1}
+  assert [r.eval_status for r in result.per_invocation_results] == [
+      EvalStatus.NOT_EVALUATED,
+      EvalStatus.PASSED,
+  ]
+  assert [r.score for r in result.per_invocation_results] == [None, 1.0]
+
+
+async def test_evaluate_invocations_does_not_retry_non_timeout_error(mocker):
+  """Non-timeout judge errors fail after a single attempt without retrying."""
+  judge, mock_judge_model = _make_retry_judge(mocker, attempts=3, num_samples=1)
+  call_count = 0
+
+  async def mock_generate_content_async(llm_request):
+    del llm_request
+    nonlocal call_count
+    call_count += 1
+    raise RuntimeError("unexpected judge failure")
+    yield  # pragma: no cover
+
+  mock_judge_model.generate_content_async = mock_generate_content_async
+  actual_invocations = [
+      Invocation(
+          invocation_id="id1",
+          user_content=genai_types.Content(parts=[genai_types.Part(text="u1")]),
+          final_response=genai_types.Content(
+              parts=[genai_types.Part(text="r1")]
+          ),
+      ),
+  ]
+
+  result = await judge.evaluate_invocations(
+      actual_invocations, actual_invocations
+  )
+
+  assert call_count == 1
+  assert len(result.per_invocation_results) == 1
+  assert (
+      result.per_invocation_results[0].eval_status == EvalStatus.NOT_EVALUATED
+  )
+  assert result.per_invocation_results[0].score is None

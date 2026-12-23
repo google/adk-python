@@ -32,6 +32,7 @@ Run with Application Default Credentials, for example:
       pytest -s tests/integration/integrations/vmaas
 """
 
+import asyncio
 import contextlib
 import hashlib
 import os
@@ -98,23 +99,28 @@ def _timed(label):
 
 
 @contextlib.asynccontextmanager
-async def _environment(agent_engine_name):
+async def _environment(agent_engine_name, **kwargs):
   """Yields an initialized environment and deletes its sandbox afterwards."""
   environment = AgentEngineEnvironment(
       project_id=_PROJECT,
       location=_LOCATION,
       agent_engine_name=agent_engine_name,
       sandbox_ttl_seconds=_SANDBOX_TTL_SECONDS,
+      **kwargs,
   )
   try:
     with _timed("initialize (template + sandbox create)"):
       await environment.initialize()
     yield environment
   finally:
-    if environment.sandbox_name:
-      await SandboxManager(
-          project_id=_PROJECT, location=_LOCATION
-      ).delete_sandbox(environment.sandbox_name)
+    sandbox_name = environment.sandbox_name
+    try:
+      await environment.close()
+    finally:
+      if sandbox_name:
+        await SandboxManager(
+            project_id=_PROJECT, location=_LOCATION
+        ).delete_sandbox(sandbox_name)
 
 
 @_SINGLE_RUN
@@ -174,6 +180,38 @@ async def test_command_to_paused_sandbox_resumes_it(agent_engine_name):
     assert await manager.get_sandbox_state(environment.sandbox_name) == (
         "STATE_RUNNING"
     )
+
+
+@_SINGLE_RUN
+async def test_idle_pause_runs_after_idle_period(agent_engine_name):
+  """An idle pause fires after ``idle_pause_seconds`` and the sandbox resumes.
+
+  Act: write a file on an environment configured with ``idle_pause_seconds=5``,
+    wait for the sandbox to pause, then run a command.
+  Assert: the sandbox is still running right after the write, pauses, and
+    the command resumes it and sees the file.
+  """
+  async with _environment(
+      agent_engine_name, idle_pause_seconds=5
+  ) as environment:
+    manager = SandboxManager(project_id=_PROJECT, location=_LOCATION)
+    await environment.write_file("kept.txt", "still here")
+
+    state_right_after = await manager.get_sandbox_state(
+        environment.sandbox_name
+    )
+    with _timed("idle period and background pause"):
+      state = state_right_after
+      deadline = time.monotonic() + 120
+      while state != "STATE_PAUSED" and time.monotonic() < deadline:
+        await asyncio.sleep(1)
+        state = await manager.get_sandbox_state(environment.sandbox_name)
+    with _timed("execute after idle pause (auto-resume)"):
+      result = await environment.execute("cat kept.txt")
+
+    assert state_right_after == "STATE_RUNNING"
+    assert state == "STATE_PAUSED"
+    assert result.stdout == "still here"
 
 
 @_SINGLE_RUN

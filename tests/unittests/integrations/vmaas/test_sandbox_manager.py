@@ -179,6 +179,29 @@ async def test_another_manager_reuses_active_template_on_same_engine():
   assert len(client.sandboxes.templates.create_calls) == 1
 
 
+async def test_unnamed_active_template_is_skipped_when_reusing():
+  """An active template with no name is ignored in favor of a later named one."""
+  client = _make_client()
+  named = await SandboxManager(
+      client=client, agent_engine_name=_ENGINE
+  ).get_shell_template_name()
+  display_name = client.sandboxes.templates.templates[0].display_name
+  client.sandboxes.templates.list = MagicMock(
+      return_value=[
+          SimpleNamespace(name=None, display_name=display_name, state="ACTIVE"),
+          SimpleNamespace(name="", display_name=display_name, state="ACTIVE"),
+          client.sandboxes.templates.templates[0],
+      ]
+  )
+
+  reused = await SandboxManager(
+      client=client, agent_engine_name=_ENGINE
+  ).get_shell_template_name()
+
+  assert reused == named
+  assert len(client.sandboxes.templates.create_calls) == 1
+
+
 async def test_template_that_is_not_active_is_not_reused():
   """A template that is not ACTIVE is replaced by a newly created one."""
   client = _make_client()
@@ -348,13 +371,23 @@ async def test_given_agent_engine_is_used_without_creating_one():
   assert call["name"] == engine
 
 
-async def test_failed_template_creation_raises():
-  """A template that fails to provision raises instead of being used."""
+@pytest.mark.parametrize(
+    "response",
+    [
+        SimpleNamespace(name="t", state="FAILED"),
+        SimpleNamespace(name=None, state="ACTIVE"),
+        SimpleNamespace(name="", state="ACTIVE"),
+        None,
+    ],
+    ids=["failed_state", "missing_name", "empty_name", "missing_response"],
+)
+async def test_failed_template_creation_raises(response):
+  """A failed, missing, or unnamed template raises instead of being used."""
   client = _make_client()
   client.sandboxes.templates = MagicMock()
   client.sandboxes.templates.list.return_value = []
   client.sandboxes.templates.create.return_value = SimpleNamespace(
-      response=SimpleNamespace(name="t", state="FAILED"), error=None
+      response=response, error=None
   )
   manager = SandboxManager(client=client)
 

@@ -329,3 +329,114 @@ def test_assigning_a_key_is_still_validated_against_the_schema():
     state['user_id'] = 12345
   with pytest.raises(StateSchemaError):
     state['unknown_field'] = 'bad'
+
+
+def test_superseded_write_by_another_state_is_visible_and_dropped_from_delta():
+  """A newer write to the shared session dict supersedes an older delta."""
+  session_state: dict[str, Any] = {}
+  parent_delta: dict[str, Any] = {}
+  parent = State(value=session_state, delta=parent_delta)
+  child = State(value=session_state, delta={})
+
+  parent['appointment_time'] = '10:00'
+  parent['other'] = 'keep'
+  child['appointment_time'] = '14:00'
+  parent._drop_superseded_deltas({'appointment_time', 'other'})
+
+  assert parent.to_dict() == {'appointment_time': '14:00', 'other': 'keep'}
+  assert parent['appointment_time'] == '14:00'
+  assert parent.get('appointment_time') == '14:00'
+  assert parent.has_delta()
+  assert parent_delta == {'other': 'keep'}
+
+
+def test_parent_reassigning_after_child_update_takes_precedence():
+  """Writing a key again after a child update records the newer value."""
+  session_state: dict[str, Any] = {}
+  parent_delta: dict[str, Any] = {}
+  parent = State(value=session_state, delta=parent_delta)
+  child = State(value=session_state, delta={})
+
+  parent['appointment_time'] = '10:00'
+  child['appointment_time'] = '14:00'
+  parent['appointment_time'] = '16:00'
+  parent._drop_superseded_deltas({'appointment_time'})
+
+  assert parent['appointment_time'] == '16:00'
+  assert parent_delta == {'appointment_time': '16:00'}
+  assert session_state == {'appointment_time': '16:00'}
+
+
+@pytest.mark.parametrize('in_place', [False, True], ids=['replace', 'in_place'])
+@pytest.mark.parametrize(
+    'before_child',
+    [
+        'recorded_nested',
+        'read_only',
+        'unrecorded_nested',
+        'assigned_then_cleared',
+    ],
+)
+def test_superseded_nested_write_is_dropped_from_delta(
+    before_child: str, in_place: bool
+):
+  """Replacing or mutating a container updates stale deltas and snapshots."""
+  parent, session_state, parent_delta = _state_with(items=['a'], other=['x'])
+  child = State(value=session_state, delta={})
+
+  if before_child == 'recorded_nested':
+    held = parent['items']
+    held.append('b')
+    assert parent.has_delta()
+  elif before_child == 'read_only':
+    held = parent['items']
+  elif before_child == 'unrecorded_nested':
+    held = parent['items']
+    held.append('b')
+  else:
+    parent['items'] = ['a']
+    parent_delta.clear()
+    held = parent['items']
+
+  parent['other'].append('keep')
+  if in_place:
+    child['items'].append('c')
+    assert child.has_delta()
+    parent._drop_superseded_deltas({'items'})
+    if before_child == 'recorded_nested':
+      parent_delta.clear()
+    expected_items = ['a', 'b'] if before_child == 'recorded_nested' else ['a']
+    # Roll back via the held ref before has_delta() so _record_nested_writes()
+    # cannot refresh the snapshot first.
+    held[:] = expected_items
+  else:
+    child['items'] = ['c']
+    parent._drop_superseded_deltas({'items'})
+    assert not parent_delta
+    assert parent['items'] == ['c']
+    # Mutate before calling has_delta() so a stale snapshot cannot be cleared
+    # accidentally by _record_nested_writes() first.
+    parent['items'].append('d')
+    expected_items = ['c', 'd']
+
+  assert parent.has_delta()
+  assert parent_delta == {'items': expected_items, 'other': ['x', 'keep']}
+
+
+def test_initial_pending_delta_not_written_by_state_is_preserved():
+  """A pre-populated delta and its snapshot still override value."""
+  pending_items = ['a']
+  session_state: dict[str, Any] = {'k': 'old', 'items': pending_items}
+  state = State(
+      value=session_state,
+      delta={'k': 'pending', 'items': pending_items},
+  )
+  _ = state['items']
+  state['items'].append('b')
+  session_state['items'] = ['replaced']
+  state._drop_superseded_deltas({'k', 'items'})
+
+  assert state['k'] == 'pending'
+  assert state['items'] == ['a', 'b']
+  assert state.has_delta()
+  assert session_state['items'] == ['a', 'b']

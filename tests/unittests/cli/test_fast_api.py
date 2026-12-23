@@ -5782,6 +5782,7 @@ def test_list_metrics_info_includes_metrics_that_need_no_threshold(
       "inference_call_count_v1",
       "token_usage_v1",
       "invocation_duration_v1",
+      "time_to_first_response_token_v1",
   ):
     assert by_name[informational]["requiresThreshold"] is False
     # Nothing bounds an informational value, so a threshold control has no
@@ -7647,6 +7648,143 @@ def test_in_memory_exporter_clear_drops_spans_but_keeps_session_index():
 
   assert exporter.get_finished_spans("session-a") == []
   assert session_trace_dict == {"session-a": [505]}
+
+
+_EVICTING_EXPORTERS = [
+    pytest.param(
+        "ApiServerSpanExporter",
+        "_DEBUG_TRACE_EVENT_LIMIT",
+        "gcp.vertex.agent.event_id",
+        id="events",
+    ),
+    pytest.param(
+        "InMemoryExporter",
+        "_DEBUG_SESSION_TRACE_LIMIT",
+        "gcp.vertex.agent.session_id",
+        id="sessions",
+    ),
+]
+
+
+def _session_spans(*trace_ids):
+  return [
+      _readable_span(
+          "call_llm",
+          trace_id=trace_id,
+          attributes={"gcp.vertex.agent.session_id": "session-a"},
+      )
+      for trace_id in trace_ids
+  ]
+
+
+@pytest.mark.parametrize(
+    "exporter_name, limit_name, key_attribute", _EVICTING_EXPORTERS
+)
+def test_exporter_evicts_oldest_keys(
+    monkeypatch, exporter_name, limit_name, key_attribute
+):
+  """The event and session indexes are FIFO-capped so `adk web` cannot OOM."""
+  monkeypatch.setattr(api_server_module, limit_name, 2)
+  store = {}
+  exporter = getattr(api_server_module, exporter_name)(store)
+
+  exporter.export([
+      _readable_span(
+          "call_llm", trace_id=trace_id, attributes={key_attribute: key}
+      )
+      for trace_id, key in enumerate(["key-a", "key-b", "key-c"], start=1)
+  ])
+
+  assert list(store) == ["key-b", "key-c"]
+
+
+def test_in_memory_exporter_evicts_oldest_spans(monkeypatch):
+  """Finished spans are deque-capped; lookups only see what still fits."""
+  monkeypatch.setattr(api_server_module, "_DEBUG_SPAN_LIMIT", 2)
+  exporter = api_server_module.InMemoryExporter({})
+  spans = _session_spans(1, 2, 3)
+
+  exporter.export(spans)
+
+  assert exporter.get_finished_spans("session-a") == spans[1:]
+
+
+def test_in_memory_exporter_get_finished_spans_tolerates_concurrent_append():
+  """get_finished_spans copies spans so a concurrent export cannot raise."""
+  span_1, span_2 = _session_spans(1, 2)
+
+  class MutatingTraceIds(list):
+
+    def __contains__(self, item):
+      exporter._spans.append(span_2)
+      return super().__contains__(item)
+
+  exporter = api_server_module.InMemoryExporter(
+      {"session-a": MutatingTraceIds([1])}
+  )
+  exporter.export([span_1])
+
+  assert exporter.get_finished_spans("session-a") == [span_1]
+
+
+@pytest.mark.parametrize(
+    "exporter_name, limit_name, key_attribute", _EVICTING_EXPORTERS
+)
+def test_exporter_eviction_is_safe_under_concurrent_export(
+    monkeypatch, exporter_name, limit_name, key_attribute
+):
+  """Two threads evicting at once must not pop the same key twice."""
+  import threading
+
+  from google.adk.platform.thread import create_thread
+
+  monkeypatch.setattr(api_server_module, limit_name, 2)
+  both_over_limit = threading.Barrier(2, timeout=0.5)
+  both_picked_oldest = threading.Barrier(2, timeout=0.5)
+
+  def wait(barrier):
+    try:
+      barrier.wait()
+    except threading.BrokenBarrierError:
+      pass
+
+  class InterleavingDict(dict):
+    """Forces both exporting threads past the size check before either pops."""
+
+    def __len__(self):
+      wait(both_over_limit)
+      return super().__len__()
+
+    def __iter__(self):
+      keys = list(super().__iter__())
+      wait(both_picked_oldest)
+      return iter(keys)
+
+  store = InterleavingDict(old_a=[], old_b=[])
+  exporter = getattr(api_server_module, exporter_name)(store)
+  errors = []
+
+  def export(key, trace_id):
+    try:
+      exporter.export([
+          _readable_span(
+              "call_llm", trace_id=trace_id, attributes={key_attribute: key}
+          )
+      ])
+    except Exception as e:  # pylint: disable=broad-exception-caught
+      errors.append(e)
+
+  threads = [
+      create_thread(export, "new_c", 3),
+      create_thread(export, "new_d", 4),
+  ]
+  for thread in threads:
+    thread.start()
+  for thread in threads:
+    thread.join()
+
+  assert errors == []
+  assert set(dict.keys(store)) == {"new_c", "new_d"}
 
 
 def test_setup_telemetry_guards_add_span_processor_on_non_sdk_provider(
