@@ -5204,7 +5204,11 @@ class LiteLlm(BaseLlm):
         completion_args["num_retries"] = http_opts.retry_options.attempts
 
       if http_opts.extra_body is not None:
-        completion_args["extra_body"] = http_opts.extra_body
+        # Request-level extra_body must extend, not replace, constructor defaults.
+        completion_args["extra_body"] = {
+          **(completion_args.get("extra_body") or {}),
+          **http_opts.extra_body,
+        }
 
     # Lets a LiteLLM Proxy group the calls of an ADK session without overriding
     # caller-supplied correlation headers/body fields or global litellm.headers.
