@@ -442,6 +442,7 @@ async def postprocess_live_flow(
       and not llm_response.usage_metadata
       and not llm_response.live_session_resumption_update
       and not llm_response.grounding_metadata
+      and not llm_response.url_context_metadata
       and not llm_response.voice_activity
   ):
     return
