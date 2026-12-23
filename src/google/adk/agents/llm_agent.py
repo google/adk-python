@@ -672,8 +672,7 @@ class LlmAgent(BaseAgent, abc.ABC):
       return
 
     if ctx.is_resumable:
-      events = ctx._get_events(current_invocation=True, current_branch=True)
-      if events and any(ctx.should_pause_invocation(e) for e in events[-2:]):
+      if ctx._is_waiting_on_long_running_call():
         return
       # Only yield an end state if the last event is no longer a long-running
       # tool call.
@@ -1017,6 +1016,16 @@ class LlmAgent(BaseAgent, abc.ABC):
        from the current agent.
     """
     events = ctx._get_events(current_invocation=True, current_branch=True)
+    # A resume that only carries a state_delta appends a content-less user
+    # event. It doesn't respond to any call, so look past it.
+    events = [
+        event
+        for event in events
+        if not (
+            event.author == 'user'
+            and not (event.content and event.content.parts)
+        )
+    ]
     if not events:
       return None
 
