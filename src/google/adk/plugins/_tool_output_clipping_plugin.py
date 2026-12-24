@@ -910,9 +910,9 @@ class ToolOutputClippingPlugin(BasePlugin):
             serialized, output_budget, self._strategy, self._head_ratio
         )
       if _measured_json_len(preview) > self._max_chars:
-        # No dict carrying fields can fit, e.g. max_chars smaller than
-        # `{"clipped": true}`; return the smallest bounded dict.
-        return {}
+        # No text fields can fit, e.g. max_chars smaller than
+        # `{"clipped": true}`. Drop them but preserve media below.
+        preview = {}
       preserved_media = _extract_media_parts_shallow(working) + hoisted_media
       if preserved_media:
         preview["_preserved_media"] = preserved_media
