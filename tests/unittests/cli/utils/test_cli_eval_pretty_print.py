@@ -327,6 +327,49 @@ def test_format_metric_cell():
   assert _format_metric_cell(tokens) == "1008 (in 844, out 164)"
 
 
+def test_format_and_pretty_print_ttft_cell(capsys):
+  """Formats and prints TTFT cells as seconds or n/a."""
+  ttft_key = PrebuiltMetrics.TIME_TO_FIRST_RESPONSE_TOKEN_V1.value
+
+  def make_metric(score):
+    return EvalMetricResult(
+        metric_name=ttft_key, score=score, eval_status=EvalStatus.INFORMATIONAL
+    )
+
+  for score, expected in (
+      (0.45, "0.45s"),
+      (0.0, "0.00s"),
+      (1.236, "1.24s"),
+      (None, "n/a"),
+  ):
+    metric = make_metric(score)
+    assert _format_metric_cell(metric) == expected
+    assert metric.eval_status == EvalStatus.INFORMATIONAL
+
+  inv = Invocation(
+      user_content=genai_types.Content(parts=[genai_types.Part(text="Hi")])
+  )
+  per_inv = [
+      EvalMetricResultPerInvocation(
+          actual_invocation=inv, eval_metric_results=[make_metric(score)]
+      )
+      for score in (0.45, None)
+  ]
+  pretty_print_eval_result(
+      EvalCaseResult(
+          eval_set_id="s",
+          eval_id="e",
+          final_eval_status=EvalStatus.PASSED,
+          overall_eval_metric_results=[make_metric(0.45)],
+          eval_metric_result_per_invocation=per_inv,
+          session_id="sid",
+      )
+  )
+  out = capsys.readouterr().out
+  assert "  time_to_first_response_token_v1: 0.45s\n" in out
+  assert "  time_to_first_response_token_v1: n/a\n" in out
+
+
 def test_invocation_details_are_vertical(capsys):
   """Each invocation prints one `label: value` line per field, aligned."""
   token_metric = EvalMetricResult(
@@ -376,6 +419,49 @@ def test_invocation_details_are_vertical(capsys):
       "                                status='OFF')\n"
       "  token_usage_v1:             1008 (in 844, out 164)\n"
   )
+
+
+def test_invocation_details_skip_thought_parts(capsys):
+  """The responses shown leave out thought parts, as the metrics do."""
+  final_response = genai_types.Content(
+      parts=[
+          genai_types.Part(text="1. Recall the capital.", thought=True),
+          genai_types.Part(text="Paris"),
+      ]
+  )
+  metric = EvalMetricResult(
+      metric_name=PrebuiltMetrics.RESPONSE_MATCH_SCORE.value,
+      threshold=0.8,
+      score=1.0,
+      eval_status=EvalStatus.PASSED,
+  )
+  invocation = Invocation(
+      user_content=genai_types.Content(
+          parts=[genai_types.Part(text="Capital of France?")]
+      ),
+      final_response=final_response,
+  )
+  eval_result = EvalCaseResult(
+      eval_set_id="eval-set",
+      eval_id="eval-id",
+      final_eval_status=EvalStatus.PASSED,
+      overall_eval_metric_results=[metric],
+      eval_metric_result_per_invocation=[
+          EvalMetricResultPerInvocation(
+              actual_invocation=invocation,
+              expected_invocation=invocation,
+              eval_metric_results=[metric],
+          )
+      ],
+      session_id="session-id",
+  )
+
+  pretty_print_eval_result(eval_result)
+
+  details = capsys.readouterr().out.split("Invocation Details:\n")[1]
+  assert "Recall the capital" not in details
+  assert "expected_response:          Paris\n" in details
+  assert "actual_response:            Paris\n" in details
 
 
 def test_invocation_details_wrap_long_values(capsys):
@@ -829,3 +915,106 @@ def test_pretty_print_multi_run_summary_table_uses_decided_runs_denominator(
 def test_format_eval_set_criterion_summary(summary, expected):
   """The mean comes with how many cases it covers, or says it has none."""
   assert _format_eval_set_criterion_summary(summary) == expected
+
+
+def test_pretty_print_eval_result_prints_judge_rationale(capsys):
+  """Per-invocation judge rationale is printed under the metric row."""
+  metric_result = EvalMetricResult(
+      metric_name=PrebuiltMetrics.FINAL_RESPONSE_MATCH_V2.value,
+      threshold=0.8,
+      score=0.0,
+      eval_status=EvalStatus.FAILED,
+      details=EvalMetricResultDetails(
+          rationale="The agent says Lyon; the reference says Paris."
+      ),
+  )
+  invocation = Invocation(
+      user_content=genai_types.Content(
+          parts=[genai_types.Part(text="Capital of France?")]
+      ),
+      final_response=genai_types.Content(parts=[genai_types.Part(text="Lyon")]),
+  )
+  eval_result = EvalCaseResult(
+      eval_set_id="set1",
+      eval_id="case1",
+      final_eval_status=EvalStatus.FAILED,
+      overall_eval_metric_results=[metric_result],
+      eval_metric_result_per_invocation=[
+          EvalMetricResultPerInvocation(
+              actual_invocation=invocation,
+              eval_metric_results=[metric_result],
+          )
+      ],
+      session_id="session1",
+  )
+
+  pretty_print_eval_result(eval_result)
+
+  out = capsys.readouterr().out
+  assert "rationale:" in out
+  assert "The agent says Lyon; the reference says Paris." in out
+
+
+def test_pretty_print_eval_result_prints_multiline_rationale(capsys):
+  """Multi-line rationales (e.g. per-sentence verdicts) print under rationale."""
+  metric_result = EvalMetricResult(
+      metric_name=PrebuiltMetrics.HALLUCINATIONS_V1.value,
+      threshold=0.8,
+      score=0.5,
+      eval_status=EvalStatus.FAILED,
+      details=EvalMetricResultDetails(
+          rationale=(
+              "[supported] Paris is in France. - Context confirms it.\n"
+              "[contradictory] The capital is Lyon. - Context says Paris."
+          ),
+          metadata={
+              "sentences": [
+                  {
+                      "sentence": "Paris is in France.",
+                      "label": "supported",
+                      "rationale": "Context confirms it.",
+                      "score": 1.0,
+                  },
+                  {
+                      "sentence": "The capital is Lyon.",
+                      "label": "contradictory",
+                      "rationale": "Context says Paris.",
+                      "score": 0.0,
+                  },
+              ]
+          },
+      ),
+  )
+  invocation = Invocation(
+      user_content=genai_types.Content(
+          parts=[genai_types.Part(text="Capital of France?")]
+      ),
+      final_response=genai_types.Content(
+          parts=[
+              genai_types.Part(text="Paris is in France. The capital is Lyon.")
+          ]
+      ),
+  )
+  eval_result = EvalCaseResult(
+      eval_set_id="set1",
+      eval_id="case1",
+      final_eval_status=EvalStatus.FAILED,
+      overall_eval_metric_results=[metric_result],
+      eval_metric_result_per_invocation=[
+          EvalMetricResultPerInvocation(
+              actual_invocation=invocation,
+              eval_metric_results=[metric_result],
+          )
+      ],
+      session_id="session1",
+  )
+
+  pretty_print_eval_result(eval_result)
+
+  out = capsys.readouterr().out
+  normalized = " ".join(out.split())
+  assert "rationale:" in out
+  assert "[supported] Paris is in France. - Context confirms it." in normalized
+  assert (
+      "[contradictory] The capital is Lyon. - Context says Paris." in normalized
+  )

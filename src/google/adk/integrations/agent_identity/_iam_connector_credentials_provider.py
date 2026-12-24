@@ -41,7 +41,7 @@ except ImportError as e:
   ) from e
 from google.longrunning.operations_pb2 import Operation
 
-from ._credential_headers import _credential_from_header_token
+from ._credential_headers import credential_from_header_token
 from .gcp_auth_provider_scheme import GcpAuthProviderScheme
 
 # Notes on the current IAM Connector Credentials service implementation:
@@ -72,7 +72,7 @@ def _construct_auth_credential(
         " service."
     )
 
-  return _credential_from_header_token(
+  return credential_from_header_token(
       response.header, response.token, auth_scheme
   )
 

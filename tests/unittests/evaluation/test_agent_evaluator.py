@@ -33,6 +33,7 @@ from google.adk.evaluation.agent_evaluator import load_json
 from google.adk.evaluation.base_eval_service import InferenceResult
 from google.adk.evaluation.eval_case import EvalCase
 from google.adk.evaluation.eval_case import Invocation
+from google.adk.evaluation.eval_case import SessionInput
 from google.adk.evaluation.eval_config import EvalConfig
 from google.adk.evaluation.eval_config import LiveModelConfig
 from google.adk.evaluation.eval_metrics import EvalMetric
@@ -47,10 +48,12 @@ from google.adk.evaluation.evaluator import EvalStatus
 from google.adk.evaluation.metric_evaluator_registry import DEFAULT_METRIC_EVALUATOR_REGISTRY
 from google.adk.evaluation.simulation.user_simulator_provider import UserSimulatorProvider
 from google.adk.evaluation.trajectory_evaluator import TrajectoryEvaluator
+from google.adk.events.event import Event
 from google.adk.workflow import Workflow
 from google.genai import types as genai_types
 import pandas as pd
 import pytest
+import tabulate
 
 _NON_ASCII_TEXT = "😀 你好 café"
 _real_open = builtins.open
@@ -118,14 +121,15 @@ async def test_get_eval_results_by_eval_id_labels_each_run_with_its_index(
   """The results of each repeated run carry that run's 0-based index."""
 
   async def _perform_inference(inference_request):
-    # Every request runs each eval case once, so the service labels it run 0.
-    yield InferenceResult(
-        app_name=inference_request.app_name,
-        eval_set_id=inference_request.eval_set_id,
-        eval_case_id="case1",
-        session_id=None,
-        repetition_index=0,
-    )
+    # The service runs each eval case `num_runs` times and labels every run.
+    for repetition_index in range(inference_request.inference_config.num_runs):
+      yield InferenceResult(
+          app_name=inference_request.app_name,
+          eval_set_id=inference_request.eval_set_id,
+          eval_case_id="case1",
+          session_id=None,
+          repetition_index=repetition_index,
+      )
 
   async def _evaluate(evaluate_request):
     for inference_result in evaluate_request.inference_results:
@@ -162,6 +166,60 @@ async def test_get_eval_results_by_eval_id_labels_each_run_with_its_index(
       eval_result.repetition_index
       for eval_result in eval_results_by_eval_id["case1"]
   ] == [0, 1, 2]
+
+
+class _UserMessageCountingAgent(BaseAgent):
+  """Replies with how many user messages its session holds."""
+
+  async def _run_async_impl(self, ctx):
+    count = sum(1 for event in ctx.session.events if event.author == "user")
+    yield Event(
+        author=self.name,
+        invocation_id=ctx.invocation_id,
+        content=genai_types.Content(
+            role="model",
+            parts=[genai_types.Part(text=f"user messages seen {count}")],
+        ),
+    )
+
+
+@pytest.mark.asyncio
+async def test_evaluate_eval_set_runs_each_repeat_in_a_fresh_pinned_session():
+  """With num_runs > 1, a later run must not reuse an earlier run's session.
+
+  The eval case pins a session id. Reusing it would show the second run the
+  first run's conversation, so the agent would see two user messages.
+  """
+  eval_set = EvalSet(
+      eval_set_id="test_eval_set",
+      eval_cases=[
+          EvalCase(
+              eval_id="case1",
+              conversation=[
+                  Invocation(
+                      user_content=genai_types.Content(
+                          role="user", parts=[genai_types.Part(text="hi")]
+                      ),
+                      final_response=genai_types.Content(
+                          role="model",
+                          parts=[genai_types.Part(text="user messages seen 1")],
+                      ),
+                  )
+              ],
+              session_input=SessionInput(
+                  app_name="test_app", user_id="user", session_id="pinned"
+              ),
+          )
+      ],
+  )
+
+  await AgentEvaluator.evaluate_eval_set(
+      agent_module=_UserMessageCountingAgent(name="counter"),
+      eval_set=eval_set,
+      eval_config=EvalConfig(criteria={"response_match_score": 1.0}),
+      num_runs=2,
+      print_detailed_results=False,
+  )
 
 
 @pytest.mark.asyncio
@@ -850,6 +908,37 @@ def test_get_results_as_rows_handles_missing_expected_invocation():
   assert rows[0]["actual_response"] == "hello"
 
 
+def test_get_results_as_rows_skips_thought_parts():
+  """Rows show the response the metrics scored, without the model's thoughts."""
+  thought = genai_types.Part(text="1. Recall the capital.", thought=True)
+  answer = genai_types.Part(text="Paris")
+  result = _EvalMetricResultWithInvocation(
+      actual_invocation=Invocation(
+          user_content=_content("Capital of France?"),
+          final_response=genai_types.Content(parts=[thought, answer]),
+      ),
+      expected_invocation=Invocation(
+          user_content=_content("Capital of France?"),
+          final_response=genai_types.Content(parts=[thought, answer]),
+      ),
+      eval_metric_result=EvalMetricResult(
+          metric_name="response_match_score",
+          threshold=0.8,
+          score=1.0,
+          eval_status=EvalStatus.PASSED,
+      ),
+  )
+
+  rows = AgentEvaluator._get_results_as_rows(
+      eval_set_id="s",
+      eval_id="c",
+      eval_metric_results={"response_match_score": [result]},
+  )
+
+  assert rows[0]["actual_response"] == "Paris"
+  assert rows[0]["expected_response"] == "Paris"
+
+
 def test_process_metrics_informational_metric_is_never_a_failure():
   """An informational metric (INFORMATIONAL status) never fails or raises.
 
@@ -877,6 +966,93 @@ def test_process_metrics_informational_metric_is_never_a_failure():
   )
 
   assert failures == []
+
+
+def test_process_metrics_prints_details_for_a_metric_without_a_threshold(
+    capsys,
+    monkeypatch,
+):
+  """An informational metric prints its detail table instead of raising.
+
+  The efficiency metrics are appended to every eval and carry no threshold, so
+  the threshold column of the printed table holds no value at all. tabulate
+  older than 0.10 raises on such a cell once `maxcolwidths` is set, and the
+  version CI installs does not, so tabulate is patched to reject one here.
+  """
+  real_tabulate = tabulate.tabulate
+
+  def tabulate_rejecting_none_cells(data, *args, **kwargs):
+    assert (
+        None not in data.to_numpy().ravel().tolist()
+    ), "tabulate<0.10 raises TypeError on a None cell"
+    return real_tabulate(data, *args, **kwargs)
+
+  monkeypatch.setattr(tabulate, "tabulate", tabulate_rejecting_none_cells)
+  result = _EvalMetricResultWithInvocation(
+      actual_invocation=Invocation(
+          user_content=_content("hi"),
+          final_response=_content("hello"),
+      ),
+      expected_invocation=None,
+      eval_metric_result=EvalMetricResult(
+          metric_name="tool_call_count_v1",
+          score=3.0,
+          eval_status=EvalStatus.INFORMATIONAL,
+      ),
+  )
+
+  AgentEvaluator._process_metrics_and_get_failures(
+      eval_metric_results={"tool_call_count_v1": [result]},
+      print_detailed_results=True,
+      agent_module="my_agent",
+  )
+
+  # A column header: the table prints it, the summary line before it does not.
+  assert "actual_response" in capsys.readouterr().out
+
+
+def test_process_metrics_prints_details_for_a_metric_with_no_score(
+    capsys,
+    monkeypatch,
+):
+  """An unscored metric prints its detail table instead of raising.
+
+  A judge model that could not run leaves every invocation unscored, so the
+  score column of the printed table holds no value at all. tabulate older than
+  0.10 raises on such a cell once `maxcolwidths` is set, and the version CI
+  installs does not, so tabulate is patched to reject one here.
+  """
+  real_tabulate = tabulate.tabulate
+
+  def tabulate_rejecting_none_cells(data, *args, **kwargs):
+    assert (
+        None not in data.to_numpy().ravel().tolist()
+    ), "tabulate<0.10 raises TypeError on a None cell"
+    return real_tabulate(data, *args, **kwargs)
+
+  monkeypatch.setattr(tabulate, "tabulate", tabulate_rejecting_none_cells)
+  result = _EvalMetricResultWithInvocation(
+      actual_invocation=Invocation(
+          user_content=_content("hi"),
+          final_response=_content("hello"),
+      ),
+      expected_invocation=None,
+      eval_metric_result=EvalMetricResult(
+          metric_name="safety_v1",
+          threshold=0.8,
+          score=None,
+          eval_status=EvalStatus.NOT_EVALUATED,
+      ),
+  )
+
+  AgentEvaluator._process_metrics_and_get_failures(
+      eval_metric_results={"safety_v1": [result]},
+      print_detailed_results=True,
+      agent_module="my_agent",
+  )
+
+  # A column header: the table prints it, the summary line before it does not.
+  assert "actual_response" in capsys.readouterr().out
 
 
 def test_process_metrics_thresholded_metric_below_threshold_still_fails():
@@ -2154,6 +2330,52 @@ def test_migrate_eval_data_round_trips_non_ascii_with_non_utf8_default(
 
   migrated = json.loads(new_eval_data_file.read_text(encoding="utf-8"))
   assert _NON_ASCII_TEXT in json.dumps(migrated, ensure_ascii=False)
+
+
+def _call_get_eval_results(mocker, **kwargs):
+  return AgentEvaluator._get_eval_results_by_eval_id(
+      agent_for_eval=mocker.MagicMock(),
+      eval_set=_make_eval_set(),
+      eval_metrics=[],
+      num_runs=1,
+      user_simulator_provider=UserSimulatorProvider(),
+      app_name="test_app",
+      **kwargs,
+  )
+
+
+async def test_agent_evaluator_sse_forwarding_and_live_rejection(mocker):
+  """Forwards enable_sse_streaming and rejects combining it with live mode."""
+  for sse in (False, True):
+    service = _mock_eval_service_for_parallelism(mocker)
+    await _call_get_eval_results(mocker, enable_sse_streaming=sse)
+    inf_cfg = service.perform_inference.call_args.kwargs[
+        "inference_request"
+    ].inference_config
+    assert (inf_cfg.enable_sse_streaming, inf_cfg.use_live) == (sse, False)
+
+  service = _mock_eval_service_for_parallelism(mocker)
+  eval_cfg = EvalConfig.model_validate_json(
+      '{"criteria": {}, "enableSseStreaming": true}'
+  )
+  await AgentEvaluator.evaluate_eval_set(
+      "pkg.agent",
+      _make_eval_set(),
+      eval_config=eval_cfg,
+      num_runs=1,
+      print_detailed_results=False,
+  )
+  inf_cfg = service.perform_inference.call_args.kwargs[
+      "inference_request"
+  ].inference_config
+  assert (inf_cfg.enable_sse_streaming, inf_cfg.use_live) == (True, False)
+
+  service = _mock_eval_service_for_parallelism(mocker)
+  with pytest.raises(ValueError, match="use_live=True"):
+    await _call_get_eval_results(
+        mocker, live_model_config=LiveModelConfig(), enable_sse_streaming=True
+    )
+  service.perform_inference.assert_not_called()
 
 
 if __name__ == "__main__":

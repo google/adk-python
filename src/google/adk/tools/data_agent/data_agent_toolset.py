@@ -16,7 +16,6 @@ from __future__ import annotations
 
 from typing import Any
 from typing import Callable
-from typing import List
 
 from google.adk.agents.readonly_context import ReadonlyContext
 from typing_extensions import override
@@ -26,6 +25,7 @@ from ...tools.base_tool import BaseTool
 from ...tools.base_toolset import BaseToolset
 from ...tools.base_toolset import ToolPredicate
 from ...tools.google_tool import GoogleTool
+from ...utils._sync_runner import wrap_async as _wrap_async
 from .config import DataAgentToolConfig
 from .credentials import DataAgentCredentialsConfig
 
@@ -66,7 +66,7 @@ class DataAgentToolset(BaseToolset):
   @override
   async def get_tools(
       self, readonly_context: ReadonlyContext | None = None
-  ) -> List[BaseTool]:
+  ) -> list[BaseTool]:
     funcs: list[Callable[..., Any]] = [
         data_agent_tool.list_accessible_data_agents,
         data_agent_tool.get_data_agent_info,
@@ -79,7 +79,7 @@ class DataAgentToolset(BaseToolset):
 
     all_tools = [
         GoogleTool(
-            func=func,
+            func=_wrap_async(func),
             credentials_config=self._credentials_config,
             tool_settings=self._tool_settings,
         )

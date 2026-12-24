@@ -420,12 +420,14 @@ def test_semantic_default_generate_content_config_is_deterministic():
         'projects/my-project/locations/global/publishers/google/models/gemini-4-hydrogen',
         'models/gemini-4-hydrogen',
         'vertex_ai/gemini-4-hydrogen',
+        'gemini-flash-latest',
+        'gemini-pro-latest',
     ],
 )
 async def test_semantic_default_config_uses_thinking_level_on_gemini_4_and_later(
     judge_factory, model: str
 ):
-  """Gemini 4+ matchers without a caller config use ThinkingLevel.LOW."""
+  """Gemini 4+ and unnumbered Gemini matchers default to ThinkingLevel.LOW."""
   judge = _FakeJudge('YES')
   judge_factory(judge)
   matcher = SemanticArgMatcher(model=model)
@@ -448,14 +450,13 @@ async def test_semantic_default_config_uses_thinking_level_on_gemini_4_and_later
         'gemini-2.5-pro',
         'gemini-3.0-flash',
         'gemini-3.5-flash',
-        'gemini-flash-latest',
         'openai/gpt-4o',
     ],
 )
 async def test_semantic_default_config_keeps_thinking_budget_on_pre_4_and_other_models(
     judge_factory, model: str | None
 ):
-  """Gemini 2.5, Gemini 3.x, unversioned and non-Gemini models keep budget 512."""
+  """Gemini 2.5, Gemini 3.x and non-Gemini models keep budget 512."""
   judge = _FakeJudge('YES')
   judge_factory(judge)
   matcher = SemanticArgMatcher(model=model)

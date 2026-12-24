@@ -68,7 +68,8 @@ def _get_kms_client() -> Any:
     if "client" not in _KMS_CLIENT_CACHE:
       _KMS_CLIENT_CACHE["client"] = client
     else:
-      client.close()
+      # google-cloud-kms leaves the transport's close() unannotated.
+      client.transport.close()  # type: ignore[no-untyped-call]
     return _KMS_CLIENT_CACHE["client"]
 
 
@@ -126,7 +127,7 @@ def _get_fernet_for_wrapped_dek(
   return fernet
 
 
-def _check_kms_encrypted_fields(info: Mapping[str, Any]) -> None:
+def check_kms_encrypted_fields(info: Mapping[str, Any]) -> None:
   """Raises ValueError if any sensitive field contains KMS-encrypted ciphertext."""
   for field in ("token", "refresh_token", "client_secret", "rapt_token"):
     value = info.get(field)
@@ -361,7 +362,7 @@ class KmsEncryptedCredentials(google.oauth2.credentials.Credentials):
     info_copy = dict(info)
 
     if not (kms_key_name and wrapped_dek):
-      _check_kms_encrypted_fields(info_copy)
+      check_kms_encrypted_fields(info_copy)
 
     if kms_key_name and wrapped_dek:
       token = info_copy.get("token")

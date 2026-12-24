@@ -41,7 +41,7 @@ except ImportError as e:
       'Please install with: pip install "google-adk[agent-identity]"'
   ) from e
 
-from ._credential_headers import _credential_from_header_token
+from ._credential_headers import credential_from_header_token
 from .gcp_auth_provider_scheme import GcpAuthProviderScheme
 
 logger = logging.getLogger("google_adk." + __name__)
@@ -63,7 +63,7 @@ def _construct_auth_credential(
         " Credentials service."
     )
 
-  return _credential_from_header_token(
+  return credential_from_header_token(
       response.success.header, response.success.token, auth_scheme
   )
 

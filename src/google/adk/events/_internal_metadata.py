@@ -40,6 +40,9 @@ session files, CLI output and A2A messages.
 RESTORED_EVENT_KEY = INTERNAL_METADATA_PREFIX + "restored_event"
 """Set on events that ADK restored into a session from outside it."""
 
+UNSTORED_EVENT_KEY = INTERNAL_METADATA_PREFIX + "unstored_event"
+"""Set on events that ADK adds to a live session without storing them."""
+
 
 def _is_internal_key(key: Any) -> bool:
   return isinstance(key, str) and key.startswith(INTERNAL_METADATA_PREFIX)
@@ -121,6 +124,60 @@ def mark_restored(event: Event) -> Event:
       RESTORED_EVENT_KEY: True,
   }
   return event
+
+
+def is_unstored_event(event: Event) -> bool:
+  """Whether ``event`` was added with ``add_unstored_event``."""
+  metadata = event.custom_metadata
+  return isinstance(metadata, Mapping) and bool(
+      metadata.get(UNSTORED_EVENT_KEY)
+  )
+
+
+def add_unstored_event(
+    session: Session, event: Event, index: int | None = None
+) -> None:
+  """Adds an event to a live session's history without storing it.
+
+  The event is visible to code that reads ``session.events``, such as an
+  LLM request builder, but it is never appended through a session service.
+  It is marked, and counted on the session, so that a session's storage
+  version can leave it out without scanning the history.
+
+  Args:
+    session: The live session.
+    event: The event to add. Its ``custom_metadata`` is updated in place.
+    index: Where to insert the event. ``None`` appends it.
+  """
+  event.custom_metadata = {
+      **(event.custom_metadata or {}),
+      UNSTORED_EVENT_KEY: True,
+  }
+  if index is None:
+    session.events.append(event)
+  else:
+    session.events.insert(index, event)
+  session._unstored_event_count += 1  # pylint: disable=protected-access
+
+
+def remove_unstored_event(session: Session, event: Event) -> None:
+  """Removes an event added with ``add_unstored_event`` from the session.
+
+  Entries are compared by id before pydantic's field-by-field ``==``, which is
+  the expensive part; equal events always share an id. Nothing is removed if
+  no entry equals ``event``.
+
+  Args:
+    session: The live session.
+    event: The event to remove.
+  """
+  events = session.events
+  for i, candidate in enumerate(events):
+    if candidate is event or (candidate.id == event.id and candidate == event):
+      del events[i]
+      if is_unstored_event(candidate):
+        session._unstored_event_count -= 1  # pylint: disable=protected-access
+      return
 
 
 def public_event(event: Event) -> Event:

@@ -16,7 +16,6 @@ from __future__ import annotations
 
 import logging
 from typing import Any
-from typing import Optional
 
 from ..utils._function_call_names import REQUEST_INPUT_FUNCTION_CALL_NAME
 from .long_running_tool import LongRunningFunctionTool
@@ -26,7 +25,7 @@ logger = logging.getLogger('google_adk.' + __name__)
 
 def _request_input_func(
     message: str,
-    response_schema: Optional[dict[str, Any]] = None,
+    response_schema: dict[str, Any] | None = None,
 ) -> None:
   """Ask the user a question and wait for their response.
 

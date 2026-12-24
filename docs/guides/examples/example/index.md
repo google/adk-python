@@ -151,9 +151,12 @@ End few-shot
 ````
 
 Function calls in an example's output render as Python-like call syntax, and
-function responses render as a dict. Which fence they get depends on the model
-name in the request: a name containing `gemini-2`, or no name at all, gets a
-plain triple-backtick fence, and anything else gets ```` ```tool_code ```` and
+function responses render as one line of JSON holding only the fields that are
+set, such as `{"name": "check_order_status", "response": {"status":
+"shipped"}}`. A response JSON cannot encode, such as one with non-string dict
+keys, falls back to its Python string form. Which fence they get depends on the
+model name in the request: a name containing `gemini-2`, or no name at all, gets
+a plain triple-backtick fence, and anything else gets ```` ```tool_code ```` and
 ```` ```tool_outputs ````. That test was written for the Gemini 1.5-to-2
 transition and has not been updated, so a Gemini 3 model takes the pre-2.0
 branch.
@@ -274,10 +277,6 @@ call it with. See `AgentCardBuilder`.
 *   **The fence heuristic misfires on Gemini 3.** The renderer tests for
     `"gemini-2"` in the model name, so Gemini 3 models receive the
     ```` ```tool_code ```` format meant for Gemini 1.5.
-*   **Rendered function responses include empty fields.** The response part is
-    stringified field by field, so unset genai fields appear in the prompt as
-    `{'will_continue': None, 'scheduling': None, 'parts': None, 'id':
-    None, 'name': ..., 'response': ...}`. It is noise the model has to read past.
 *   **Providers are called on every single turn**, synchronously, with no
     caching. The cost is per-turn, not per-session, and because the block they
     render goes into the system instruction, a provider that returns different

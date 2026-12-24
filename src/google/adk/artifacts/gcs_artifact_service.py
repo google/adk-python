@@ -244,11 +244,11 @@ class GcsArtifactService(BaseArtifactService):
     artifact_util.validate_path_segment(user_id, "user_id")
     if self._file_has_user_namespace(filename):
       return f"{app_name}/{user_id}/user/{filename}"
-
     if session_id is None:
-      raise InputValidationError(
-          "Session ID must be provided for session-scoped artifacts."
-      )
+      # No session means the user-scoped namespace, the one the "user:"
+      # prefix selects.
+      return f"{app_name}/{user_id}/user/user:{filename}"
+
     artifact_util.validate_path_segment(session_id, "session_id")
     return f"{app_name}/{user_id}/{session_id}/{filename}"
 
@@ -287,11 +287,11 @@ class GcsArtifactService(BaseArtifactService):
   ) -> int:
     from google.cloud import exceptions  # pylint: disable=g-import-not-at-top
 
-    if not self._file_has_user_namespace(filename):
-      if session_id is None:
-        raise InputValidationError(
-            "Session ID must be provided for session-scoped artifacts."
-        )
+    if session_id is None:
+      # No session means the user-scoped namespace.
+      if not self._file_has_user_namespace(filename):
+        filename = f"user:{filename}"
+    elif not self._file_has_user_namespace(filename):
       artifact_util._validate_session_id_for_flat_storage(session_id)
 
     artifact = ensure_part(artifact)
@@ -339,6 +339,8 @@ class GcsArtifactService(BaseArtifactService):
       blob_metadata[_GCS_FILE_URI_METADATA_KEY] = file_uri
       if file_data.mime_type:
         blob_metadata[_GCS_FILE_MIME_TYPE_METADATA_KEY] = file_data.mime_type
+      if file_data.display_name:
+        blob_metadata[_GCS_DISPLAY_NAME_METADATA_KEY] = file_data.display_name
       data = b""
       content_type = file_data.mime_type or None
     else:
@@ -412,6 +414,9 @@ class GcsArtifactService(BaseArtifactService):
 
     # If the artifact was saved as a file_data URI reference, restore or resolve it.
     file_uri = _get_file_uri(blob.metadata)
+    display_name = (blob.metadata or {}).get(
+        _GCS_DISPLAY_NAME_METADATA_KEY
+    ) or None
 
     if file_uri:
       if file_uri.startswith("artifact://"):
@@ -439,15 +444,13 @@ class GcsArtifactService(BaseArtifactService):
           file_data=types.FileData(
               file_uri=file_uri,
               mime_type=mime_type,
+              display_name=display_name,
           )
       )
 
     artifact_bytes = blob.download_as_bytes()
     if blob.metadata and blob.metadata.get(_GCS_IS_TEXT_METADATA_KEY) == "true":
       return types.Part(text=artifact_bytes.decode("utf-8"))
-    display_name = None
-    if blob.metadata:
-      display_name = blob.metadata.get(_GCS_DISPLAY_NAME_METADATA_KEY)
     if display_name:
       return types.Part(
           inline_data=types.Blob(

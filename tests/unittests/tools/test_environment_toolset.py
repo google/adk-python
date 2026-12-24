@@ -18,7 +18,6 @@ import asyncio
 from pathlib import Path
 import pickle
 from typing import Any
-from typing import Optional
 from unittest import mock
 
 from google.adk.agents.llm_agent import Agent
@@ -27,6 +26,7 @@ from google.adk.environment._base_environment import BaseEnvironment
 from google.adk.environment._base_environment import ExecutionResult
 from google.adk.models.llm_request import LlmRequest
 from google.adk.tools.base_tool import BaseTool
+from google.adk.tools.base_toolset import BaseToolset
 from google.adk.tools.environment._edit_file_tool import EditFileTool
 from google.adk.tools.environment._environment_toolset import EnvironmentToolset
 from google.adk.tools.environment._execute_tool import ExecuteTool
@@ -71,7 +71,7 @@ class _FakeEnvironment(BaseEnvironment):
       self,
       command: str,
       *,
-      timeout: Optional[float] = None,
+      timeout: float | None = None,
       ctx: Any = None,
   ) -> ExecutionResult:
     self.contexts.append(("execute", ctx))
@@ -530,6 +530,25 @@ async def test_environment_toolset_pickle_roundtrip():
   assert restored._environment.init_count == 3
   # The original toolset's environment is untouched by pickling.
   assert env.is_initialized
+
+
+def test_pickling_drops_attributes_the_parent_getstate_strips():
+  """Pickling drops what BaseToolset.__getstate__ strips."""
+  env = _FakeEnvironment(stdout="", file_content=b"")
+  toolset = EnvironmentToolset(environment=env)
+  toolset.transient = "unpicklable"
+
+  def fake_super_getstate(self: BaseToolset) -> dict[str, Any]:
+    state = self.__dict__.copy()
+    state.pop("transient", None)
+    return state
+
+  with mock.patch.object(
+      BaseToolset, "__getstate__", fake_super_getstate, create=True
+  ):
+    restored = pickle.loads(pickle.dumps(toolset))
+
+  assert not hasattr(restored, "transient")
 
 
 class _ReadOnlyFlagEnvironment(_AsyncCountingEnvironment):

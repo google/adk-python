@@ -119,7 +119,9 @@ def _build_mcp_toolset_with_credentials(
   ):
     registry = AgentRegistry(project_id="test-project", location="global")
     toolset = registry.get_mcp_toolset("test-mcp")
-  mock_default.assert_called_once_with()
+  mock_default.assert_called_once_with(
+      scopes=["https://www.googleapis.com/auth/cloud-platform"]
+  )
   return toolset
 
 
@@ -292,6 +294,24 @@ class TestAgentRegistry:
     ):
       registry = AgentRegistry(project_id="test-project", location="global")
       return registry
+
+  def test_connect_requests_cloud_platform_scope(self):
+    """Test that _connect passes cloud-platform scope to google.auth.default."""
+    mock_creds = MagicMock()
+    with (
+        patch(
+            "google.auth.default", return_value=(mock_creds, "project-id")
+        ) as mock_default,
+        patch(
+            "google.auth.transport.requests.AuthorizedSession",
+            autospec=True,
+        ),
+    ):
+      AgentRegistry(project_id="test-project", location="global")
+
+    mock_default.assert_called_once_with(
+        scopes=["https://www.googleapis.com/auth/cloud-platform"]
+    )
 
   @pytest.mark.asyncio
   @patch(

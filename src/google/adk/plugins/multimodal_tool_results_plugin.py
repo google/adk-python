@@ -16,12 +16,11 @@ from __future__ import annotations
 
 from typing import Any
 from typing import Literal
-from typing import Optional
 
 from google.genai import types
 
 from ..agents.callback_context import CallbackContext
-from ..flows.llm_flows.tools._caller import _as_function_response_part
+from ..flows.llm_flows.tools import _caller
 from ..models.llm_request import _last_non_transient_content
 from ..models.llm_request import LlmRequest
 from ..models.llm_response import LlmResponse
@@ -48,7 +47,7 @@ _SESSION_UPDATED_KEY = (
 
 def _is_carried_by_the_framework(value: object) -> bool:
   """Returns whether the function response will carry this part itself."""
-  return _as_function_response_part(value) is not None
+  return _caller.as_function_response_part(value) is not None
 
 
 class MultimodalToolResultsPlugin(BasePlugin):
@@ -97,7 +96,7 @@ class MultimodalToolResultsPlugin(BasePlugin):
       tool_args: dict[str, Any],
       tool_context: ToolContext,
       result: dict[str, Any],
-  ) -> Optional[dict[str, Any]]:
+  ) -> dict[str, Any] | None:
     """Saves parts returned by the tool in ToolContext.
 
     Later these are passed to LLM's context as-is. A part the function
@@ -113,7 +112,7 @@ class MultimodalToolResultsPlugin(BasePlugin):
         and result
         and isinstance(result[0], types.Part)
     ):
-      return result
+      return None
 
     parts = [result] if isinstance(result, types.Part) else result[:]
 
@@ -163,7 +162,7 @@ class MultimodalToolResultsPlugin(BasePlugin):
 
   async def before_model_callback(
       self, *, callback_context: CallbackContext, llm_request: LlmRequest
-  ) -> Optional[LlmResponse]:
+  ) -> LlmResponse | None:
     """Attach saved list[google.genai.types.Part] returned by the tool to llm_request."""
 
     if not llm_request.contents:

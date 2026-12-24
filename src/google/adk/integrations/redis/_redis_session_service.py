@@ -24,7 +24,6 @@ import re
 import time
 from typing import Any
 from typing import cast
-from typing import Optional
 from typing import TYPE_CHECKING
 
 from ...errors.already_exists_error import AlreadyExistsError
@@ -64,8 +63,8 @@ class RedisSessionService(BaseSessionService):
 
   def __init__(
       self,
-      config: Optional[RedisSessionServiceConfig] = None,
-      redis_client: Optional[Any] = None,
+      config: RedisSessionServiceConfig | None = None,
+      redis_client: Any | None = None,
   ):
     """Initializes the RedisSessionService.
 
@@ -116,8 +115,8 @@ class RedisSessionService(BaseSessionService):
 
   @staticmethod
   def _merge_state(
-      app_state: Optional[dict[str, Any]],
-      user_state: Optional[dict[str, Any]],
+      app_state: dict[str, Any] | None,
+      user_state: dict[str, Any] | None,
       session_state: dict[str, Any],
   ) -> dict[str, Any]:
     """Merge app, user, and session states into a single state dictionary."""
@@ -173,8 +172,8 @@ class RedisSessionService(BaseSessionService):
       *,
       app_name: str,
       user_id: str,
-      state: Optional[dict[str, Any]] = None,
-      session_id: Optional[str] = None,
+      state: dict[str, Any] | None = None,
+      session_id: str | None = None,
   ) -> Session:
     """Creates a new session in Redis.
 
@@ -254,8 +253,8 @@ class RedisSessionService(BaseSessionService):
       app_name: str,
       user_id: str,
       session_id: str,
-      config: Optional[GetSessionConfig] = None,
-  ) -> Optional[Session]:
+      config: GetSessionConfig | None = None,
+  ) -> Session | None:
     """Retrieves a session from Redis."""
     client = self._get_redis()
     key = self._session_key(app_name, user_id, session_id)
@@ -289,7 +288,7 @@ class RedisSessionService(BaseSessionService):
     return session
 
   async def list_sessions(
-      self, *, app_name: str, user_id: Optional[str] = None
+      self, *, app_name: str, user_id: str | None = None
   ) -> ListSessionsResponse:
     """Lists sessions matching the given app_name and optional user_id."""
     client = self._get_redis()

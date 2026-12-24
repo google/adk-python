@@ -55,6 +55,7 @@ from ..evaluation.eval_result import EvalCaseResult
 from ..evaluation.eval_result import MethodResult
 from ..evaluation.eval_sets_manager import EvalSetsManager
 from ..evaluation.evaluator import EvalStatus
+from ..utils.content_utils import extract_text_from_content
 from ..utils.context_utils import Aclosing
 
 logger = logging.getLogger("google_adk." + __name__)
@@ -240,9 +241,8 @@ async def _collect_eval_results(
 def _convert_content_to_text(
     content: genai_types.Content | None,
 ) -> str:
-  if content and content.parts:
-    return "\n".join([p.text for p in content.parts if p.text])
-  return ""
+  """Returns the non-thought text of `content`, as the metrics score it."""
+  return extract_text_from_content(content, splitter="\n")
 
 
 def _format_tool_call(tool_call: genai_types.FunctionCall) -> str:
@@ -358,6 +358,11 @@ def _format_metric_cell(metric_result: EvalMetricResult) -> str:
           f" tool {_format_seconds(duration_details.tool_seconds)},"
           f" framework {_format_seconds(duration_details.framework_seconds)})"
       )
+    return f"{score:.2f}s"
+  if (
+      metric_result.metric_name
+      == PrebuiltMetrics.TIME_TO_FIRST_RESPONSE_TOKEN_V1.value
+  ):
     return f"{score:.2f}s"
   token_details = (
       metric_result.details.token_usage_details
@@ -704,6 +709,8 @@ def _invocation_fields(
     fields.append(
         (metric_result.metric_name, _format_metric_cell(metric_result))
     )
+    if metric_result.details and metric_result.details.rationale:
+      fields.append(("rationale", metric_result.details.rationale))
     if metric_result.details and metric_result.details.rubric_scores:
       rubrics = (
           metric_result.criterion.rubrics

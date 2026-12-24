@@ -24,7 +24,7 @@ from google.adk.auth.auth_credential import HttpCredentials
 from .gcp_auth_provider_scheme import GcpAuthProviderScheme
 
 
-def _credential_from_header_token(
+def credential_from_header_token(
     header: str, token: str, auth_scheme: GcpAuthProviderScheme
 ) -> AuthCredential:
   """Formats the token using the configured header or the service's defaults."""

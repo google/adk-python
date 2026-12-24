@@ -16,14 +16,19 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 import contextlib
+from datetime import date
 from datetime import datetime
 from datetime import timedelta
 from datetime import timezone
+import decimal
+import enum
 import json
 import os
 import time
 from unittest import mock
+import uuid
 
+from google.adk import version
 from google.adk.errors import StaleSessionError
 from google.adk.errors.already_exists_error import AlreadyExistsError
 from google.adk.errors.session_not_found_error import SessionNotFoundError
@@ -32,8 +37,14 @@ from google.adk.events.event import EventActions
 from google.adk.integrations.firestore.firestore_session_service import FirestoreSessionService
 from google.adk.sessions.base_session_service import GetSessionConfig
 from google.adk.sessions.session import Session
+from google.adk.utils import _client_labels_utils
+from google.api_core.gapic_v1 import client_info as gapic_client_info
 from google.cloud import firestore
+from google.cloud.firestore_v1 import _helpers as firestore_helpers
+from google.cloud.firestore_v1.vector import Vector
 from google.genai import types
+import google.protobuf
+from pydantic import BaseModel
 import pytest
 
 
@@ -547,6 +558,196 @@ async def test_create_session_keeps_app_and_user_state_native(
   session_doc_ref = sessions_ref.document.return_value
   persisted_state = json.loads(written[session_doc_ref]["state"])
   assert isinstance(persisted_state["session_key"], str)
+
+
+class _Plan(BaseModel):
+  name: str
+  due: date
+  grid: list[list[int]]
+
+
+class _Tier(enum.Enum):
+  GOLD = 1
+
+
+# Values the Firestore client cannot encode, each with the JSON-safe form that
+# the session bucket, and the other session services, persist for it.
+_NON_NATIVE_STATE_VALUES = [
+    pytest.param(date(2024, 6, 15), "2024-06-15", id="date"),
+    pytest.param(
+        uuid.UUID(int=1), "00000000-0000-0000-0000-000000000001", id="uuid"
+    ),
+    pytest.param(decimal.Decimal("1.50"), "1.50", id="decimal"),
+    pytest.param(_Tier.GOLD, 1, id="enum"),
+    pytest.param(
+        _Plan(name="trip", due=date(2024, 1, 2), grid=[[1, 2], [3]]),
+        {"name": "trip", "due": "2024-01-02", "grid": [[1, 2], [3]]},
+        id="pydantic_model",
+    ),
+    pytest.param({1: "a"}, {"1": "a"}, id="non_str_key"),
+]
+
+
+def _store_in_firestore(data: Mapping[str, object]) -> dict[str, object]:
+  """Returns `data` as Firestore would store and return it.
+
+  Encoding is what the real client does in `transaction.set`, so a value it
+  cannot encode raises TypeError here as it would abort the transaction. The
+  client does not reject nested arrays, Firestore does server-side, so that is
+  asserted separately.
+  """
+  assert not _has_nested_array(data)
+  return firestore_helpers.decode_dict(
+      firestore_helpers.encode_dict(data), client=None
+  )
+
+
+async def _read_back_user_state(
+    service: FirestoreSessionService,
+    client: mock.MagicMock,
+    stored: Mapping[str, object],
+) -> dict[str, object]:
+  """Returns the user state `get_user_state` reads from a stored document."""
+  users_coll = client.collection.return_value.document.return_value.collection
+  users_coll.return_value.document.return_value.get = mock.AsyncMock(
+      return_value=_stored_snapshot(stored)
+  )
+  return await service.get_user_state(app_name="test_app", user_id="test_user")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("value", "expected"), _NON_NATIVE_STATE_VALUES)
+async def test_append_event_stores_non_native_app_and_user_state(
+    mock_firestore_client, value, expected
+):
+  """A value Firestore cannot encode is stored as in the session bucket."""
+  service = FirestoreSessionService(client=mock_firestore_client)
+  session = Session(id="test_session", app_name="test_app", user_id="test_user")
+
+  session_doc_snapshot = mock.MagicMock()
+  session_doc_snapshot.exists = True
+  session_doc_snapshot.to_dict.return_value = {"revision": 0}
+
+  root_coll = mock_firestore_client.collection.return_value
+  app_ref = root_coll.document.return_value
+  users_coll = app_ref.collection.return_value
+  user_ref = users_coll.document.return_value
+  sessions_ref = user_ref.collection.return_value
+  session_doc_ref = sessions_ref.document.return_value
+  session_doc_ref.get = mock.AsyncMock(return_value=session_doc_snapshot)
+
+  with mock.patch("google.cloud.firestore.async_transactional", lambda x: x):
+    await service.append_event(
+        session,
+        Event(
+            invocation_id="test_inv",
+            author="user",
+            actions=EventActions(
+                state_delta={
+                    "app:value": value,
+                    "user:value": value,
+                    "session_value": value,
+                }
+            ),
+        ),
+    )
+
+  transaction = mock_firestore_client.transaction.return_value
+  written = {
+      call.args[0]: call.args[1] for call in transaction.set.call_args_list
+  }
+  stored_app = _store_in_firestore(written[app_ref])
+  stored_user = _store_in_firestore(written[user_ref])
+  user_state = await _read_back_user_state(
+      service, mock_firestore_client, stored_user
+  )
+  session_state = json.loads(transaction.update.call_args[0][1]["state"])
+
+  assert stored_app == stored_user
+  assert user_state["value"] == expected
+  assert session_state["session_value"] == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("value", "expected"), _NON_NATIVE_STATE_VALUES)
+async def test_create_session_stores_non_native_app_and_user_state(
+    mock_firestore_client, value, expected
+):
+  """create_session stores a value Firestore cannot encode as JSON-safe."""
+  service = FirestoreSessionService(client=mock_firestore_client)
+
+  with mock.patch("google.cloud.firestore.async_transactional", lambda x: x):
+    session = await service.create_session(
+        app_name="test_app",
+        user_id="test_user",
+        state={
+            "app:value": value,
+            "user:value": value,
+            "session_value": value,
+        },
+    )
+
+  root_coll = mock_firestore_client.collection.return_value
+  app_ref = root_coll.document.return_value
+  user_ref = app_ref.collection.return_value.document.return_value
+  session_doc_ref = user_ref.collection.return_value.document.return_value
+
+  transaction = mock_firestore_client.transaction.return_value
+  written = {
+      call.args[0]: call.args[1] for call in transaction.set.call_args_list
+  }
+  stored_app = _store_in_firestore(written[app_ref])
+  stored_user = _store_in_firestore(written[user_ref])
+  user_state = await _read_back_user_state(
+      service, mock_firestore_client, stored_user
+  )
+  session_state = json.loads(written[session_doc_ref]["state"])
+
+  assert stored_app == stored_user
+  assert user_state["value"] == expected
+  assert session_state["session_value"] == expected
+  assert session.state == {
+      "app:value": expected,
+      "user:value": expected,
+      "session_value": expected,
+  }
+
+
+@pytest.mark.asyncio
+async def test_create_session_keeps_firestore_native_app_and_user_state(
+    mock_firestore_client,
+):
+  """Values Firestore stores natively are not coerced to JSON-safe forms."""
+  service = FirestoreSessionService(client=mock_firestore_client)
+  point = firestore.GeoPoint(51.5, -0.12)
+  mock_firestore_client._database_string = "projects/p/databases/(default)"
+  reference = firestore.DocumentReference(
+      "users", "alice", client=mock_firestore_client
+  )
+  state = {
+      "point": point,
+      "reference": reference,
+      "blob": b"\x00\xff",
+      "when": [datetime(2024, 1, 1)],
+      "vector": Vector([1.0, 2.0]),
+  }
+
+  with mock.patch("google.cloud.firestore.async_transactional", lambda x: x):
+    await service.create_session(
+        app_name="test_app",
+        user_id="test_user",
+        state={f"user:{key}": value for key, value in state.items()},
+    )
+
+  root_coll = mock_firestore_client.collection.return_value
+  user_ref = root_coll.document.return_value.collection.return_value
+  user_ref = user_ref.document.return_value
+  transaction = mock_firestore_client.transaction.return_value
+  written = {
+      call.args[0]: call.args[1] for call in transaction.set.call_args_list
+  }
+
+  assert written[user_ref] == state
 
 
 @pytest.mark.asyncio
@@ -1701,4 +1902,114 @@ async def test_get_user_state_reads_documents_written_before_list_wrapping(
   assert (
       await service.get_user_state(app_name="test_app", user_id="alice")
       == legacy
+  )
+
+
+_TRACKING_ENV_VARS = (
+    "GOOGLE_CLOUD_AGENT_ENGINE_ID",
+    "K_SERVICE",
+    "CLOUD_RUN_JOB",
+    "KUBERNETES_SERVICE_HOST",
+    "FIRESTORE_EMULATOR_HOST",
+)
+
+
+def _clear_tracking_env(monkeypatch: pytest.MonkeyPatch) -> None:
+  for name in _TRACKING_ENV_VARS:
+    monkeypatch.delenv(name, raising=False)
+
+
+def test_init_default_client_sets_adk_client_info(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+  """Default client includes ADK framework and Firestore session user-agent."""
+  _clear_tracking_env(monkeypatch)
+  with mock.patch(
+      "google.cloud.firestore.AsyncClient", autospec=True
+  ) as mock_client_class:
+    service = FirestoreSessionService()
+
+  assert service.client is mock_client_class.return_value
+  mock_client_class.assert_called_once()
+  kwargs = mock_client_class.call_args.kwargs
+  assert set(kwargs) == {"client_info"}
+  client_info = kwargs["client_info"]
+  assert isinstance(client_info, gapic_client_info.ClientInfo)
+  assert client_info.user_agent == (
+      f"google-adk/{version.__version__} "
+      f"google-adk-firestore-session/{version.__version__}"
+  )
+  assert client_info.client_library_version == firestore.__version__
+  assert client_info.gapic_version == firestore.__version__
+  assert client_info.protobuf_runtime_version == google.protobuf.__version__
+  assert client_info.to_user_agent().count("gl-python/") == 1
+
+
+@pytest.mark.parametrize(
+    ("env_var", "expected_tag"),
+    [
+        ("GOOGLE_CLOUD_AGENT_ENGINE_ID", "remote_reasoning_engine"),
+        ("K_SERVICE", "cloud_run"),
+        ("CLOUD_RUN_JOB", "cloud_run"),
+        ("KUBERNETES_SERVICE_HOST", "k8s"),
+    ],
+)
+def test_init_default_client_includes_runtime_tag(
+    monkeypatch: pytest.MonkeyPatch,
+    env_var: str,
+    expected_tag: str,
+) -> None:
+  """Default client attaches the hosting runtime tag to google-adk."""
+  _clear_tracking_env(monkeypatch)
+  monkeypatch.setenv(env_var, "runtime-value")
+  with mock.patch(
+      "google.cloud.firestore.AsyncClient", autospec=True
+  ) as mock_client_class:
+    FirestoreSessionService()
+
+  client_info = mock_client_class.call_args.kwargs["client_info"]
+  assert client_info.user_agent == (
+      f"google-adk/{version.__version__}+{expected_tag} "
+      f"google-adk-firestore-session/{version.__version__}"
+  )
+
+
+def test_init_default_client_omits_runtime_tag_for_emulator(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+  """Default client drops the runtime tag when targeting the local emulator."""
+  _clear_tracking_env(monkeypatch)
+  monkeypatch.setenv("K_SERVICE", "my-service")
+  monkeypatch.setenv("FIRESTORE_EMULATOR_HOST", "localhost:8080")
+  with mock.patch(
+      "google.cloud.firestore.AsyncClient", autospec=True
+  ) as mock_client_class:
+    FirestoreSessionService()
+
+  client_info = mock_client_class.call_args.kwargs["client_info"]
+  assert client_info.user_agent == (
+      f"google-adk/{version.__version__} "
+      f"google-adk-firestore-session/{version.__version__}"
+  )
+
+
+def test_init_default_client_ignores_scoped_client_label_context(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+  """Scoped client labels are not persisted onto the long-lived client."""
+  _clear_tracking_env(monkeypatch)
+  with (
+      _client_labels_utils.client_label_context(
+          _client_labels_utils.EVAL_CLIENT_LABEL
+      ),
+      mock.patch(
+          "google.cloud.firestore.AsyncClient", autospec=True
+      ) as mock_client_class,
+  ):
+    FirestoreSessionService()
+
+  client_info = mock_client_class.call_args.kwargs["client_info"]
+  assert client_info.user_agent == (
+      f"google-adk/{version.__version__} "
+      f"google-adk-firestore-session/{version.__version__}"
   )

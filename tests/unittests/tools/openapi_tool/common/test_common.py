@@ -13,8 +13,6 @@
 # limitations under the License.
 
 from typing import Any
-from typing import Dict
-from typing import List
 
 from fastapi.openapi.models import Response
 from fastapi.openapi.models import Schema
@@ -25,7 +23,7 @@ from google.adk.tools.openapi_tool.common.common import TypeHintHelper
 import pytest
 
 
-def dict_to_responses(input: Dict[str, Any]) -> Dict[str, Response]:
+def dict_to_responses(input: dict[str, Any]) -> dict[str, Response]:
   return {k: Response.model_validate(input[k]) for k in input}
 
 
@@ -200,23 +198,23 @@ class TestApiParameter:
           ),
           (
               {'type': 'array', 'items': {'type': 'integer'}},
-              List[int],
-              'List[int]',
+              list[int],
+              'list[int]',
           ),
           (
               {'type': 'array', 'items': {'type': 'string'}},
-              List[str],
-              'List[str]',
+              list[str],
+              'list[str]',
           ),
           (
               {
                   'type': 'array',
                   'items': {'type': 'object'},
               },
-              List[Dict[str, Any]],
-              'List[Dict[str, Any]]',
+              list[dict[str, Any]],
+              'list[dict[str, Any]]',
           ),
-          ({'type': 'object'}, Dict[str, Any], 'Dict[str, Any]'),
+          ({'type': 'object'}, dict[str, Any], 'dict[str, Any]'),
           ({}, Any, 'Any'),
       ],
   )
@@ -268,8 +266,8 @@ class TestTypeHintHelper:
                   'type': 'array',
                   'items': {'type': 'string'},
               },
-              List[str],
-              'List[str]',
+              list[str],
+              'list[str]',
           ),
       ],
   )
@@ -330,7 +328,7 @@ class TestPydocHelper:
         description='Test object parameter',
     )
     expected_doc = (
-        'test_param (Dict[str, Any]): Test object parameter Object'
+        'test_param (dict[str, Any]): Test object parameter Object'
         ' properties:\n       prop1 (str): Prop1 desc\n       prop2'
         ' (int): \n'
     )
@@ -344,7 +342,7 @@ class TestPydocHelper:
         param_schema=schema,
         description='The description.',
     )
-    expected_doc = 'test_param (Dict[str, Any]): The description.'
+    expected_doc = 'test_param (dict[str, Any]): The description.'
     assert PydocHelper.generate_param_doc(param) == expected_doc
 
   def test_generate_return_doc_simple(self):
@@ -387,7 +385,7 @@ class TestPydocHelper:
 
     return_doc = PydocHelper.generate_return_doc(dict_to_responses(responses))
 
-    assert 'Returns (Dict[str, Any]): Successful object response' in return_doc
+    assert 'Returns (dict[str, Any]): Successful object response' in return_doc
     assert 'prop1 (str): Prop1 desc' in return_doc
     assert 'prop2 (int):' in return_doc
 
