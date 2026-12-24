@@ -18,6 +18,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 import logging
+from pathlib import PurePath
 from typing import Any
 from typing import cast
 from typing import TYPE_CHECKING
@@ -134,8 +135,17 @@ class EnvironmentToolset(BaseToolset):
     # a session-scoped environment can answer from `ctx.state`.
     working_dir = working_dir_or_none(self._environment)
     if working_dir is not None:
+      # `as_posix` keeps a sandbox path such as `/workspace` intact when ADK
+      # itself runs on Windows, where `str(Path('/workspace'))` is
+      # `\workspace`. A custom environment that returns a `str` despite the
+      # `Path` annotation is still shown as-is.
+      shown_dir = (
+          working_dir.as_posix()
+          if isinstance(working_dir, PurePath)
+          else working_dir
+      )
       instruction = (
-          ENVIRONMENT_WORKING_DIR_INSTRUCTION.format(working_dir=working_dir)
+          ENVIRONMENT_WORKING_DIR_INSTRUCTION.format(working_dir=shown_dir)
           + '\n'
           + instruction
       )
