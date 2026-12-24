@@ -933,9 +933,12 @@ async def test_failed_delegation_fallback_return_survives_resume():
     fails, catches the failure, and returns a fallback; the downstream
     receipt interrupts.
   Act: resume the receipt interrupt.
-  Assert: the receipt receives the fallback in both runs, never 'partial'.
+  Assert: the receipt receives the fallback in both runs, never 'partial',
+    and dispatch runs only once (the persisted fallback is replayed, not
+    recomputed by re-running dispatch on resume).
   """
   seen: list[Any] = []
+  dispatch_calls: list[int] = []
 
   @node(rerun_on_resume=True)
   async def child(ctx, node_input):
@@ -944,6 +947,7 @@ async def test_failed_delegation_fallback_return_survives_resume():
 
   @node(rerun_on_resume=True)
   async def dispatch(ctx, node_input):
+    dispatch_calls.append(1)
     with contextlib.suppress(DynamicNodeFailError):
       await ctx.run_node(child, node_input, use_as_output=True)
     return 'fallback'
@@ -955,6 +959,7 @@ async def test_failed_delegation_fallback_return_survives_resume():
   _, events2 = await _run_then_resume(wf)
   assert seen == ['fallback', 'fallback']
   assert 'receipt got: fallback' in _outputs(events2)
+  assert len(dispatch_calls) == 1
 
 
 @pytest.mark.asyncio
@@ -994,8 +999,14 @@ async def test_failed_delegation_partial_not_resurrected_on_resume():
 async def test_failed_delegation_fallback_output_survives_resume(
     fallback_style: str,
 ):
-  """A fallback yielded or assigned after a failed delegate survives resume."""
+  """A fallback yielded or assigned after a failed delegate survives resume.
+
+  Dispatch must run only once: if the fallback is not persisted, dispatch
+  re-runs on resume and returns the same fallback again, which would hide
+  the bug.
+  """
   seen: list[Any] = []
+  dispatch_calls: list[int] = []
 
   @node(rerun_on_resume=True)
   async def child(ctx, node_input):
@@ -1004,6 +1015,7 @@ async def test_failed_delegation_fallback_output_survives_resume(
 
   @node(rerun_on_resume=True)
   async def dispatch(ctx, node_input):
+    dispatch_calls.append(1)
     with contextlib.suppress(DynamicNodeFailError):
       await ctx.run_node(child, node_input, use_as_output=True)
     if fallback_style == 'yield':
@@ -1018,6 +1030,7 @@ async def test_failed_delegation_fallback_output_survives_resume(
   _, events2 = await _run_then_resume(wf)
   assert seen == ['fallback', 'fallback']
   assert 'receipt got: fallback' in _outputs(events2)
+  assert len(dispatch_calls) == 1
 
 
 @pytest.mark.asyncio
