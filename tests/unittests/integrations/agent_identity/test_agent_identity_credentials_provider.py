@@ -25,6 +25,7 @@ pytest.importorskip(
 )
 
 from google.adk.agents.callback_context import CallbackContext
+from google.adk.auth._auth_headers import build_auth_headers
 from google.adk.auth.auth_credential import AuthCredentialTypes
 from google.adk.auth.auth_tool import AuthConfig
 from google.adk.auth.auth_tool import AuthToolArguments
@@ -293,6 +294,52 @@ async def test_get_auth_credential_returns_credential_if_upstream_returns_custom
       "some-x-api-key": "test-token",
       "X-GOOG-API-KEY": "test-token",
   }
+
+
+@pytest.mark.parametrize(
+    ("upstream_header", "header_name", "token_prefix", "value", "pending"),
+    [
+        (
+            "X-Upstream-Key",
+            "Authorization",
+            "Bearer",
+            "Bearer test-token",
+            False,
+        ),
+        ("Authorization: Bearer", "X-Service-Token", None, "test-token", True),
+    ],
+)
+async def test_get_auth_credential_uses_one_configured_header(
+    mock_client,
+    auth_scheme,
+    context,
+    provider,
+    upstream_header,
+    header_name,
+    token_prefix,
+    value,
+    pending,
+):
+  """The configured header replaces the upstream header and its aliases."""
+  configured_scheme = GcpAuthProviderScheme(
+      name=auth_scheme.name,
+      header_name=header_name,
+      token_prefix=token_prefix,
+  )
+  response = RetrieveCredentialsResponse({
+      "success": {"header": upstream_header, "token": "test-token"},
+  })
+  if pending:
+    mock_client.retrieve_credentials.side_effect = [
+        RetrieveCredentialsResponse({"pending": {}}),
+        response,
+    ]
+  else:
+    mock_client.retrieve_credentials.return_value = response
+
+  credential = await provider.get_auth_credential(configured_scheme, context)
+
+  assert build_auth_headers(credential) == {header_name: value}
 
 
 async def test_get_auth_credential_raises_error_if_upstream_operation_errors(
