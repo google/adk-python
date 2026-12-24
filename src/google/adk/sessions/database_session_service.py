@@ -19,6 +19,7 @@ from contextlib import asynccontextmanager
 from contextlib import AsyncExitStack
 import copy
 from datetime import datetime
+from datetime import timedelta
 from datetime import timezone
 import logging
 from types import TracebackType
@@ -105,6 +106,9 @@ _NAIVE_DATETIME_DIALECTS = (
     _MARIADB_DIALECT,
     _MSSQL_DIALECT,
 )
+# The smallest step the session update time can take: the update time columns
+# keep microseconds, and the stale-writer marker is read at that precision.
+_MIN_UPDATE_TIME_STEP = timedelta(microseconds=1)
 # The driver a URL falls back to when it names none is synchronous for each of
 # these backends, and the asyncio extension of SQLAlchemy refuses a synchronous
 # driver, so such a URL cannot be used here.
@@ -1176,10 +1180,19 @@ class DatabaseSessionService(BaseSessionService):
         if state_deltas["session"]:
           storage_session.state.update(state_deltas["session"])
 
-        # The session's update time is that of its last appended event.
-        update_time = datetime.fromtimestamp(
-            to_store[-1].timestamp, timezone.utc
-        )
+        # The update time is the stale-writer marker. Event timestamps may
+        # repeat or arrive out of order, so it advances past the stored one,
+        # at the column's microsecond precision, for every appended event.
+        update_time = storage_session.update_time
+        if update_time.tzinfo is None:
+          update_time = update_time.replace(tzinfo=timezone.utc)
+        else:
+          update_time = update_time.astimezone(timezone.utc)
+        for event in to_store:
+          update_time = max(
+              update_time + _MIN_UPDATE_TIME_STEP,
+              datetime.fromtimestamp(event.timestamp, timezone.utc),
+          )
         if self._uses_naive_datetime():
           update_time = update_time.replace(tzinfo=None)
         storage_session.update_time = update_time
