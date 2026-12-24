@@ -114,31 +114,49 @@ def _to_param_string(value: object) -> str:
   return str(value)
 
 
-def _to_multipart_fields(body: object) -> object:
+def _to_multipart_part(value: object) -> object:
+  """Turns one non-file, non-string multipart value into an httpx part."""
+  if isinstance(value, (bool, int, float)):
+    return (None, _to_param_string(value))
+  if isinstance(value, (dict, list)):
+    return (None, json.dumps(value), "application/json")
+  return value
+
+
+def _to_multipart_fields(body: object, schema: Schema) -> object:
   """Turns non-file values of a multipart body into plain httpx form fields.
 
-  Objects default to `application/json` (OpenAPI 3.0.3, "Special
-  Considerations for `multipart` Content"). Every other value is returned as
-  it is.
+  Objects default to `application/json`, and an array is sent as one part per
+  item, all with the same name (OpenAPI 3.0.3, "Special Considerations for
+  `multipart` Content"). String items are form fields unless the schema declares
+  them as `format: binary`. Every other value is returned as it is.
 
   Args:
     body: The request body built from the tool call arguments.
+    schema: The schema of the request body.
 
   Returns:
     The value to pass to httpx as `files`.
   """
   if not isinstance(body, dict):
     return body
-  fields: dict[str, object] = {}
+  fields: list[tuple[str, object]] = []
   for name, value in body.items():
     if value is None:
       continue
-    if isinstance(value, (bool, int, float)):
-      fields[name] = (None, _to_param_string(value))
-    elif isinstance(value, dict):
-      fields[name] = (None, json.dumps(value), "application/json")
-    else:
-      fields[name] = value
+    if not isinstance(value, list):
+      fields.append((name, _to_multipart_part(value)))
+      continue
+    property_schema = (schema.properties or {}).get(name)
+    item_schema = getattr(property_schema, "items", None)
+    is_binary = getattr(item_schema, "format", None) == "binary"
+    for item in value:
+      if item is None:
+        continue
+      if isinstance(item, str) and not is_binary:
+        fields.append((name, (None, item)))
+      else:
+        fields.append((name, _to_multipart_part(item)))
   return fields
 
 
@@ -677,7 +695,7 @@ class RestApiTool(BaseTool):
         elif base_mime_type == "application/x-www-form-urlencoded":
           body_kwargs["data"] = _to_urlencoded_fields(body_data)
         elif base_mime_type == "multipart/form-data":
-          multipart_fields = _to_multipart_fields(body_data)
+          multipart_fields = _to_multipart_fields(body_data, schema)
           if request_body.required and not multipart_fields:
             raise InputValidationError(
                 "The multipart request body is required, but none of its"
