@@ -6673,6 +6673,72 @@ async def test_tool_config_none_mode_is_kept_with_thinking():
   assert kwargs["tool_choice"] == {"type": "none"}
 
 
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize(
+    ("function_calling_config", "expected_tool_choice"),
+    [
+        (types.FunctionCallingConfig(mode="AUTO"), {"type": "auto"}),
+        (types.FunctionCallingConfig(mode="NONE"), {"type": "none"}),
+        (types.FunctionCallingConfig(mode="ANY"), {"type": "any"}),
+        (
+            types.FunctionCallingConfig(
+                mode="ANY", allowed_function_names=["_get_weather"]
+            ),
+            {"type": "tool", "name": "_get_weather"},
+        ),
+    ],
+)
+@pytest.mark.asyncio
+async def test_tool_config_mode_preserved_after_roundtrip_without_tools_dict(
+    function_calling_config, expected_tool_choice, stream
+):
+  """Replaying a serialized LlmRequest preserves explicit tool_choice."""
+  original_request = _tool_choice_request(function_calling_config)
+  replayed_request = LlmRequest.model_validate_json(
+      original_request.model_dump_json()
+  )
+  assert not replayed_request.tools_dict
+
+  kwargs = await _sent_anthropic_kwargs(replayed_request, stream=stream)
+
+  assert [tool["name"] for tool in kwargs["tools"]] == [
+      "_get_weather",
+      "_get_time",
+  ]
+  assert kwargs["tool_choice"] == expected_tool_choice
+
+
+@pytest.mark.parametrize(
+    "function_calling_config",
+    [
+        types.FunctionCallingConfig(mode="ANY"),
+        types.FunctionCallingConfig(
+            mode="ANY", allowed_function_names=["_get_weather"]
+        ),
+        types.FunctionCallingConfig(mode="NONE"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_tool_config_mode_without_tools_omits_tool_choice(
+    function_calling_config,
+):
+  """Without declared tools, explicit tool_config does not emit tool_choice."""
+  llm_request = LlmRequest(
+      model="claude-sonnet-4-20250514",
+      contents=[Content(role="user", parts=[Part.from_text(text="Paris?")])],
+      config=types.GenerateContentConfig(
+          tool_config=types.ToolConfig(
+              function_calling_config=function_calling_config
+          )
+      ),
+  )
+
+  kwargs = await _sent_anthropic_kwargs(llm_request)
+
+  assert kwargs["tools"] is NOT_GIVEN
+  assert kwargs["tool_choice"] is NOT_GIVEN
+
+
 def _cached_message_indices(messages) -> list[int]:
   return [
       i
