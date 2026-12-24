@@ -2867,6 +2867,41 @@ class TestRemoteA2aAgentMessageHandling:
     assert result.is_final_response()
     assert result.custom_metadata["a2a:task_id"] == "task-123"
 
+  @pytest.mark.parametrize(
+      ("role", "state", "keeps_text"),
+      [
+          (_compat.ROLE_USER, _compat.TS_SUBMITTED, False),
+          (_compat.ROLE_AGENT, _compat.TS_SUBMITTED, True),
+          (_compat.ROLE_USER, _compat.TS_WORKING, True),
+          (_compat.ROLE_USER, _compat.TS_INPUT_REQUIRED, True),
+          (_compat.ROLE_USER, _compat.TS_AUTH_REQUIRED, True),
+          (_compat.ROLE_USER, _compat.TS_COMPLETED, True),
+          (_compat.ROLE_USER, _compat.TS_FAILED, True),
+      ],
+  )
+  @pytest.mark.asyncio
+  async def test_echoed_request_keeps_task_ids_but_not_text(
+      self, role, state, keeps_text
+  ):
+    """ADK servers on a2a-sdk 0.3.x echo the request on the submitted status."""
+    message = _compat.make_message(
+        message_id="m1",
+        role=role,
+        parts=[_compat.make_text_part("hello")],
+    )
+    status = _compat.make_task_status(state, message=message)
+    task = _compat.make_task(id="task-123", context_id="ctx", status=status)
+    update = _compat.make_task_status_update_event(
+        task_id="task-123", context_id="ctx", status=status, final=False
+    )
+    agent = RemoteA2aAgent(name="remote", agent_card=create_test_agent_card())
+
+    event = await agent._handle_a2a_response((task, update), self.mock_context)
+
+    assert ("hello" in event.model_dump_json()) == keeps_text
+    assert event.custom_metadata["a2a:task_id"] == "task-123"
+    assert event.custom_metadata["a2a:context_id"] == "ctx"
+
   @pytest.mark.asyncio
   async def test_handle_a2a_response_failed_status_update_without_message(self):
     """Test failed streaming status without a message still emits an error."""
