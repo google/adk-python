@@ -1040,6 +1040,69 @@ async def test_bare_list_fallback_preserves_hoisted_media():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("max_chars", [16, 17, 50])
+async def test_fallback_preserves_top_level_media_when_no_text_fields_fit(
+    max_chars,
+):
+  """Media survives even when no preview text fields fit the budget."""
+  image = types.Part.from_bytes(data=b"img1", mime_type="image/png")
+  result = {f"k{i}": i for i in range(50)}
+  result["image"] = image
+  plugin = ToolOutputClippingPlugin(max_chars=max_chars)
+
+  clipped = await plugin.after_tool_callback(
+      tool=_make_tool(),
+      tool_args={},
+      tool_context=_make_tool_context(),
+      result=result,
+  )
+
+  assert clipped is not None
+  assert clipped["_preserved_media"] == [image]
+
+
+@pytest.mark.asyncio
+async def test_fallback_preview_fits_tight_budget():
+  """Fallback drops fields that do not fit a small max_chars budget."""
+  plugin = ToolOutputClippingPlugin(max_chars=50)
+  result = {f"key_{i}": f"val_{i}" for i in range(200)}
+
+  clipped = await plugin.after_tool_callback(
+      tool=_make_tool(),
+      tool_args={},
+      tool_context=_make_tool_context(),
+      result=result,
+  )
+
+  assert clipped is not None
+  assert clipped["clipped"] is True
+  assert len(json.dumps(clipped, ensure_ascii=False)) <= 50
+
+
+@pytest.mark.asyncio
+async def test_save_to_artifact_fallback_fits_budget():
+  """Artifact metadata is trimmed instead of exceeding max_chars."""
+  plugin = ToolOutputClippingPlugin(max_chars=200, save_to_artifact=True)
+  ctx = _make_tool_context(function_call_id="fc_fit")
+  result = {"status": "ok", "logs": [f"line_{i}" for i in range(500)]}
+
+  clipped = await plugin.after_tool_callback(
+      tool=_make_tool("fetch_logs"),
+      tool_args={},
+      tool_context=ctx,
+      result=result,
+  )
+
+  assert clipped is not None
+  assert clipped["clipped"] is True
+  assert clipped["_clipped_artifact"] == "clipped_fetch_logs_fc_fit.json"
+  assert len(json.dumps(clipped, ensure_ascii=False)) <= 200
+  assert clipped["status"] == "ok"
+  assert isinstance(clipped["output"], str)
+  ctx.save_artifact.assert_awaited_once()
+
+
+@pytest.mark.asyncio
 async def test_excluded_and_within_budget_sequences_skip_hoisting():
   """Excluded tools and within-budget lists do not walk/hoist sequences."""
   img1 = types.Part.from_bytes(data=b"img1", mime_type="image/png")
