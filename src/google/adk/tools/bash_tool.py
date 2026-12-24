@@ -133,28 +133,25 @@ def _validate_command(command: str, policy: BashToolPolicy) -> str | None:
 
 
 def _set_resource_limits(policy: BashToolPolicy) -> None:
-  """Sets resource limits for the subprocess based on the provided policy."""
+  """Sets resource limits for the subprocess based on the provided policy.
+
+  Each limit is applied on its own, so one the OS rejects (for example because
+  it is above the current hard limit) does not leave the others unenforced.
+  """
   if _resource is None:
     return
-  try:
-    _resource.setrlimit(_resource.RLIMIT_CORE, (0, 0))
-    if policy.max_memory_bytes is not None:
-      _resource.setrlimit(
-          _resource.RLIMIT_AS,
-          (policy.max_memory_bytes, policy.max_memory_bytes),
-      )
-    if policy.max_file_size_bytes is not None:
-      _resource.setrlimit(
-          _resource.RLIMIT_FSIZE,
-          (policy.max_file_size_bytes, policy.max_file_size_bytes),
-      )
-    if policy.max_child_processes is not None:
-      _resource.setrlimit(
-          _resource.RLIMIT_NPROC,
-          (policy.max_child_processes, policy.max_child_processes),
-      )
-  except (ValueError, OSError) as e:
-    logger.warning("Failed to set resource limits: %s", e)
+  for name, value in (
+      ("RLIMIT_CORE", 0),
+      ("RLIMIT_AS", policy.max_memory_bytes),
+      ("RLIMIT_FSIZE", policy.max_file_size_bytes),
+      ("RLIMIT_NPROC", policy.max_child_processes),
+  ):
+    if value is None:
+      continue
+    try:
+      _resource.setrlimit(getattr(_resource, name), (value, value))
+    except (ValueError, OSError) as e:
+      logger.warning("Failed to set resource limit %s: %s", name, e)
 
 
 def _kill_process_group(process: asyncio.subprocess.Process) -> None:
