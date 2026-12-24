@@ -240,11 +240,18 @@ class BufferedSessionService(BaseSessionService):
     # Copied first, so an event that cannot be copied changes nothing.
     snapshot = _snapshot(event)
     return self._buffer.append(
-        session, snapshot, lambda: self._apply_to_live_session(session, event)
+        session,
+        snapshot,
+        lambda: self._apply_to_live_session(session, event, snapshot),
     )
 
-  def _apply_to_live_session(self, session: Session, event: Event) -> Event:
+  def _apply_to_live_session(
+      self, session: Session, event: Event, snapshot: Event
+  ) -> Event:
     """Applies the event to the session as a store's `append_event` does."""
+    # Compared without `temp:` state, as the store receives the event.
+    if any(e == snapshot for e in session.events if e.id == snapshot.id):
+      return event
     self._apply_temp_state(session, event)
     event = self._trim_temp_delta_state(event)
     appended = self._commit_event_to_session(session, event)
