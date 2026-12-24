@@ -68,6 +68,7 @@ from ...flows.llm_flows.context._fencing import quote_untrusted
 from ...flows.llm_flows.tools._functions import find_matching_function_call
 from ...sessions.session import Session
 from ...utils import _mtls_utils
+from ...utils._a2a_data_part import get_a2a_data
 from ...utils._agent_mode import AgentMode
 from ...utils._agent_mode import TaskAgentMode
 from ...utils._function_call_names import CLIENT_FUNCTION_CALL_NAMES
@@ -2563,7 +2564,9 @@ class RemoteA2aAgent(BaseAgent):
         yield event
 
   def _promote_response_to_output(self, event: Event, node_path: str) -> bool:
-    """Sets ``event.output`` from non-thought text parts, if eligible.
+    """Sets ``event.output`` from the event's non-thought parts, if eligible.
+
+    The output is the text, or the structured data of an answer without text.
 
     Returns True iff this call assigned ``event.output``. Skips:
 
@@ -2608,10 +2611,18 @@ class RemoteA2aAgent(BaseAgent):
         return False
 
     text = extract_text_from_content(event.content)
-    if not text:
+    if text:
+      event.output = text
+      event.node_info.message_as_output = True
+      return True
+
+    values = map(get_a2a_data, event.content.parts)
+    data = [value for value in values if value is not None]
+    if not data:
       return False
-    event.output = text
-    event.node_info.message_as_output = True
+    # No ``message_as_output`` here: it stores the event without its output and
+    # rebuilds it from the text, and there is none.
+    event.output = data[0] if len(data) == 1 else data
     return True
 
   async def cleanup(self) -> None:

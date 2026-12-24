@@ -36,6 +36,7 @@ from ..events._branch_path import _BranchPath
 from ..features import FeatureName
 from ..features import is_feature_enabled
 from ..memory.in_memory_memory_service import InMemoryMemoryService
+from ..utils._a2a_data_part import get_a2a_data
 from ..utils._schema_utils import SchemaType
 from ..utils._schema_utils import validate_schema
 from ..utils.context_utils import Aclosing
@@ -521,6 +522,14 @@ class AgentTool(BaseTool):
     merged_text = '\n'.join(t for t in parts_text if t)
     if not merged_text and last_error_message:
       return last_error_message
+    if not merged_text:
+      # A remote A2A agent can answer with data alone. Next to text, a data part
+      # can be the peer's bookkeeping, so it is only used when there is no text.
+      merged_text = '\n'.join(
+          json.dumps(data, ensure_ascii=False)
+          for data in map(get_a2a_data, last_content.parts)
+          if data is not None
+      )
     output_schema = _get_output_schema(self.agent)
     if output_schema:
       tool_result = validate_schema(output_schema, merged_text)

@@ -29,6 +29,8 @@ from google.genai import types as genai_types
 from pydantic import BaseModel
 
 from .. import _compat
+from ...utils._a2a_data_part import A2A_DATA_PART_END_TAG
+from ...utils._a2a_data_part import A2A_DATA_PART_START_TAG
 from ...utils.variant_utils import get_google_llm_variant
 from ...utils.variant_utils import GoogleLLMVariant
 from ._file_uri_policy import DEFAULT_POLICY
@@ -49,8 +51,6 @@ A2A_DATA_PART_METADATA_TYPE_EXECUTABLE_CODE = 'executable_code'
 A2A_DATA_PART_METADATA_TYPE_TOOL_CALL = 'tool_call'
 A2A_DATA_PART_METADATA_TYPE_TOOL_RESPONSE = 'tool_response'
 A2A_DATA_PART_TEXT_MIME_TYPE = 'text/plain'
-A2A_DATA_PART_START_TAG = b'<a2a_datapart_json>'
-A2A_DATA_PART_END_TAG = b'</a2a_datapart_json>'
 
 # Per-part fields that qualify the caller's input media: which slice of it to
 # read, at what fidelity. They describe the request the caller made, not the
