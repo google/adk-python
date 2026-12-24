@@ -41,6 +41,7 @@ from google.genai import version as genai_version
 from google.genai.interactions import CodeExecutionResultStep
 from google.genai.interactions import FunctionCallStep
 from google.genai.interactions import FunctionResultStep
+from google.genai.interactions import GoogleSearchResultStep
 from google.genai.interactions import ImageContent
 from google.genai.interactions import Interaction
 from google.genai.interactions import InteractionCompletedEvent
@@ -2936,6 +2937,39 @@ class TestConvertInteractionEventToLlmResponse:
         interaction_id='int_g',
     )
     assert [p.text for p in final.content.parts] == ['Answer.']
+    assert final.grounding_metadata.web_search_queries == ['q1']
+
+  @staticmethod
+  def _search_result_step() -> GoogleSearchResultStep:
+    return GoogleSearchResultStep(
+        type='google_search_result',
+        call_id='call_1',
+        result=[{'search_suggestions': '<div>chips</div>'}],
+    )
+
+  def test_grounding_only_stream_skips_search_result_step(self):
+    """A completed search result step stays out of the answer content."""
+    state = interactions_utils._StreamState()
+    conv = interactions_utils.convert_interaction_event_to_llm_response
+    conv(self._search_query_delta(), state, interaction_id='int_g')
+    event = self._terminal_event('completed', 'Answer.')
+    event.interaction.steps.insert(0, self._search_result_step())
+    final = conv(event, state, interaction_id='int_g')
+    assert final.error_code is None
+    assert [p.text for p in final.content.parts] == ['Answer.']
+    assert final.grounding_metadata.web_search_queries == ['q1']
+
+  def test_incomplete_with_only_search_result_step_is_max_tokens(self):
+    """An incomplete turn with only a search result reports MAX_TOKENS."""
+    state = interactions_utils._StreamState()
+    conv = interactions_utils.convert_interaction_event_to_llm_response
+    conv(self._search_query_delta(), state, interaction_id='int_g')
+    event = self._terminal_event('incomplete', 'unused')
+    event.interaction.steps[:] = [self._search_result_step()]
+    final = conv(event, state, interaction_id='int_g')
+    assert final.content is None
+    assert final.finish_reason == types.FinishReason.MAX_TOKENS
+    assert final.error_code == types.FinishReason.MAX_TOKENS
     assert final.grounding_metadata.web_search_queries == ['q1']
 
   def test_failed_after_grounding_only_stream_is_error(self):

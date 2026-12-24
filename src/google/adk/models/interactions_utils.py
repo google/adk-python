@@ -943,10 +943,14 @@ def _unsuccessful_status_error(status: str) -> tuple[str, str]:
 
 def _convert_interaction_steps_to_parts(
     interaction: Interaction | InteractionSseEventInteraction,
+    *,
+    skip_search_results: bool = False,
 ) -> list[types.Part]:
   """Convert an interaction's output steps to Content parts."""
   parts: list[types.Part] = []
   for step in interaction.steps or []:
+    if skip_search_results and isinstance(step, GoogleSearchResultStep):
+      continue
     step_parts = _convert_interaction_step_to_parts(step)
     if step_parts:
       parts.extend(step_parts)
@@ -1572,8 +1576,9 @@ def convert_interaction_event_to_llm_response(
         state.parts or grounding_metadata is not None
     ):
       # Only grounding streamed: the answer arrives with the terminal steps.
+      # Search results are already in grounding_metadata, not the answer.
       parts = state.parts or _convert_interaction_steps_to_parts(
-          event.interaction
+          event.interaction, skip_search_results=True
       )
       content = (
           types.Content(
