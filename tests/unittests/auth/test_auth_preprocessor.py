@@ -480,6 +480,10 @@ class TestAuthLlmRequestProcessor:
     mock_auth_handler_class.return_value = mock_auth_handler
 
     mock_function_response_event = Mock(spec=Event)
+    mock_function_response_event.get_function_responses.return_value = [
+        types.FunctionResponse(name='tool', id='tool_id_1', response={}),
+        types.FunctionResponse(name='tool', id='tool_id_2', response={}),
+    ]
     mock_handle_function_calls.return_value = mock_function_response_event
 
     result = []
@@ -800,6 +804,10 @@ class TestAuthLlmRequestProcessor:
     mock_auth_handler_class.return_value = mock_auth_handler
 
     mock_function_response_event = Mock(spec=Event)
+    mock_function_response_event.get_function_responses.return_value = [
+        types.FunctionResponse(name='tool', id='original_fc_id_1', response={}),
+        types.FunctionResponse(name='tool', id='original_fc_id_2', response={}),
+    ]
     mock_handle_function_calls.return_value = mock_function_response_event
 
     with patch(
@@ -925,6 +933,9 @@ class TestAuthLlmRequestProcessor:
     mock_auth_handler_class.return_value = mock_auth_handler
 
     mock_function_response_event = Mock(spec=Event)
+    mock_function_response_event.get_function_responses.return_value = [
+        types.FunctionResponse(name='tool', id='original_fc_id_1', response={}),
+    ]
     mock_handle_function_calls.return_value = mock_function_response_event
 
     with patch(

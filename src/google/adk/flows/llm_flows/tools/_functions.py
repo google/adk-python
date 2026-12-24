@@ -249,6 +249,40 @@ def generate_request_confirmation_event(
   )
 
 
+RESUMED_FUNCTION_CALL_IDS_METADATA_KEY = 'adk_resumed_function_call_ids'
+"""``Event.custom_metadata`` key listing resumed function calls dispatched
+without producing a function response (e.g. a long-running tool returning
+None). Resume processors record it at dispatch so later steps do not
+re-execute the call: consumption cannot be inferred from a response event
+that will only arrive asynchronously, if at all."""
+
+
+def collect_resumed_function_call_ids(events: list[Event]) -> set[str]:
+  """Returns function call IDs already dispatched by a resume processor."""
+  resumed_ids: set[str] = set()
+  for event in events:
+    if event.custom_metadata:
+      resumed_ids.update(
+          event.custom_metadata.get(RESUMED_FUNCTION_CALL_IDS_METADATA_KEY, [])
+      )
+  return resumed_ids
+
+
+def build_resumed_dispatch_marker_event(
+    invocation_context: InvocationContext,
+    function_call_ids: set[str],
+) -> Event:
+  """Builds the marker event recording a resume dispatch with no response."""
+  return Event(
+      invocation_id=invocation_context.invocation_id,
+      author=_require_agent_name(invocation_context),
+      branch=invocation_context.branch,
+      custom_metadata={
+          RESUMED_FUNCTION_CALL_IDS_METADATA_KEY: sorted(function_call_ids)
+      },
+  )
+
+
 async def handle_function_call_list_async(
     invocation_context: InvocationContext,
     function_calls: list[types.FunctionCall],
