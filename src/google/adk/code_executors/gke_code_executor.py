@@ -343,6 +343,8 @@ class GkeCodeExecutor(BaseCodeExecutor):
     """Orchestrates the secure execution of a code snippet on GKE."""
     job_name = f"adk-exec-{uuid.uuid4().hex[:10]}"
     configmap_name = f"code-src-{job_name}"
+    configmap_created = False
+    owner_attached = False
 
     try:
       # The execution process:
@@ -350,6 +352,7 @@ class GkeCodeExecutor(BaseCodeExecutor):
       # 2. Create a Job that runs the code from the ConfigMap.
       # 3. Set the Job as the ConfigMap's owner for automatic cleanup.
       self._create_code_configmap(configmap_name, code)
+      configmap_created = True
       job_manifest = self._create_job_manifest(
           job_name, configmap_name, invocation_context
       )
@@ -357,6 +360,7 @@ class GkeCodeExecutor(BaseCodeExecutor):
           body=job_manifest, namespace=self.namespace
       )
       self._add_owner_reference(created_job, configmap_name)
+      owner_attached = True
 
       logger.info(
           f"Submitted Job '{job_name}' to namespace '{self.namespace}'."
@@ -372,7 +376,10 @@ class GkeCodeExecutor(BaseCodeExecutor):
       return CodeExecutionResult(stderr=f"Kubernetes API error: {e.reason}")
     except TimeoutError as e:
       logger.error(e, exc_info=True)
-      logs = self._get_pod_logs(job_name)
+      try:
+        logs = self._get_pod_logs(job_name)
+      except RuntimeError as log_err:
+        logs = f"(unavailable: {log_err})"
       stderr = f"Executor timed out: {e}\n\nPod Logs:\n{logs}"
       return CodeExecutionResult(stderr=stderr)
     except Exception as e:
@@ -383,6 +390,18 @@ class GkeCodeExecutor(BaseCodeExecutor):
       return CodeExecutionResult(
           stderr=f"An unexpected executor error occurred: {e}"
       )
+    finally:
+      if configmap_created and not owner_attached:
+        try:
+          self._core_v1.delete_namespaced_config_map(
+              name=configmap_name, namespace=self.namespace
+          )
+        except Exception as cleanup_err:
+          logger.warning(
+              "Failed to delete orphaned ConfigMap '%s': %s",
+              configmap_name,
+              cleanup_err,
+          )
 
   @override
   def execute_code(
