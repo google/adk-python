@@ -254,7 +254,7 @@ def test_find_previous_interaction_id_returns_latest_for_agent():
       _evt("other_agent", "int_3", None),
   ]
 
-  result = interactions_processor._find_previous_interaction_state(
+  result = interactions_processor.find_previous_interaction_state(
       events, agent_name="my_agent", current_branch=None
   )
 
@@ -267,7 +267,7 @@ def test_find_previous_interaction_id_respects_branch():
       _evt("my_agent", "int_other_branch", "branch_b"),
   ]
 
-  result = interactions_processor._find_previous_interaction_state(
+  result = interactions_processor.find_previous_interaction_state(
       events, agent_name="my_agent", current_branch="branch_a"
   )
 
@@ -277,7 +277,7 @@ def test_find_previous_interaction_id_respects_branch():
 def test_find_previous_interaction_id_none_when_absent():
   events = [_evt("user", None, None)]
 
-  result = interactions_processor._find_previous_interaction_state(
+  result = interactions_processor.find_previous_interaction_state(
       events, agent_name="my_agent", current_branch=None
   )
 
@@ -291,7 +291,7 @@ def test_find_previous_interaction_state_returns_both_ids():
       Event(author="my_agent", interaction_id="int_2", environment_id="env_2"),
   ]
 
-  state = interactions_processor._find_previous_interaction_state(
+  state = interactions_processor.find_previous_interaction_state(
       events, agent_name="my_agent", current_branch=None
   )
 
@@ -328,7 +328,7 @@ def test_find_previous_interaction_state_skips_rewound_turns():
       _rewind_marker("inv_2"),
   ]
 
-  state = interactions_processor._find_previous_interaction_state(
+  state = interactions_processor.find_previous_interaction_state(
       events, agent_name="my_agent", current_branch=None
   )
 
@@ -344,7 +344,7 @@ def test_find_previous_interaction_state_none_when_every_turn_rewound():
       _rewind_marker("inv_1"),
   ]
 
-  state = interactions_processor._find_previous_interaction_state(
+  state = interactions_processor.find_previous_interaction_state(
       events, agent_name="my_agent", current_branch=None
   )
 
@@ -359,7 +359,7 @@ def test_find_previous_interaction_state_chains_turns_after_a_rewind():
       Event(invocation_id="inv_3", author="my_agent", interaction_id="int_3"),
   ]
 
-  state = interactions_processor._find_previous_interaction_state(
+  state = interactions_processor.find_previous_interaction_state(
       events, agent_name="my_agent", current_branch=None
   )
 

@@ -23,8 +23,6 @@ from typing import TYPE_CHECKING
 
 from google.genai import types
 
-from ...auth._auth_resume import find_requested_auth_configs
-from ...auth._auth_resume import store_auth_response
 from ...auth.auth_credential import AuthCredential
 from ...auth.auth_credential import AuthCredentialTypes as _AuthCredentialTypes
 from ...auth.auth_credential import OAuth2Auth
@@ -263,6 +261,9 @@ def find_workflow_auth_request_config(
     The matching ``AuthToolArguments``, or ``None`` if no matching request was
     found.
   """
+  # Deferred so loading the workflow scheduler skips the OAuth stack.
+  from ...auth._auth_resume import find_requested_auth_configs
+
   if interrupt_id.startswith(_AUTH_INTERRUPT_PREFIX):
     expected_node_path = interrupt_id.removeprefix(_AUTH_INTERRUPT_PREFIX)
     candidate_events = [
@@ -287,6 +288,7 @@ async def process_auth_resume(
     interrupt_id: str,
     *,
     events: Sequence[Event],
+    skip_if_exchangeable: bool = False,
 ) -> None:
   """Stores credentials from an auth resume response into session state.
 
@@ -313,11 +315,16 @@ async def process_auth_resume(
     interrupt_id: The interrupt ID of the auth request being resumed.
     events: Session events used to look up the server-authored OAuth state for
       ``interrupt_id``.
+    skip_if_exchangeable: When True, skip re-storing exchangeable one-time
+      OAuth2 codes while still repopulating non-exchangeable credentials.
 
   Raises:
     WorkflowDataError: If the response is malformed or does not carry back the
       OAuth state that was generated for this auth request.
   """
+  # Deferred so loading the workflow scheduler skips the OAuth stack.
+  from ...auth._auth_resume import store_auth_response
+
   live_events = get_active_events(list(events))
   requested_args = find_workflow_auth_request_config(live_events, interrupt_id)
   expected_oauth_state: str | None = None
@@ -337,6 +344,7 @@ async def process_auth_resume(
       state=state,
       interrupt_id=interrupt_id,
       expected_oauth_state=expected_oauth_state,
+      skip_if_exchangeable=skip_if_exchangeable,
   )
   if stored is None:
     raise WorkflowDataError(

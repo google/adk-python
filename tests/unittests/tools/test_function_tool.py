@@ -544,6 +544,42 @@ async def test_run_async_with_require_confirmation():
 
 
 @pytest.mark.asyncio
+async def test_run_async_uses_custom_confirmation_hint():
+  """FunctionTool.run_async uses an overridden _get_confirmation_hint."""
+  hint_calls: list[tuple[dict[str, Any], ToolContext]] = []
+
+  class _CustomHintFunctionTool(FunctionTool):
+
+    def _get_confirmation_hint(
+        self, args: dict[str, Any], tool_context: ToolContext
+    ) -> str:
+      hint_calls.append((args, tool_context))
+      return f"Approve {self.name} with {args['arg1']}?"
+
+  def sample_func(arg1: str, tool_context: ToolContext):
+    del tool_context
+    return {"received_arg": arg1}
+
+  tool = _CustomHintFunctionTool(sample_func, require_confirmation=True)
+  tool_context = _confirmation_tool_context()
+  raw_args = {"arg1": "hello"}
+
+  result = await tool.run_async(
+      args=raw_args,
+      tool_context=tool_context,
+  )
+  assert result == {
+      "error": "This tool call requires confirmation, please approve or reject."
+  }
+  assert tool_context.actions.skip_summarization is True
+  assert hint_calls == [(raw_args, tool_context)]
+  requested = tool_context.actions.requested_tool_confirmations[
+      tool_context.function_call_id
+  ]
+  assert requested.hint == "Approve sample_func with hello?"
+
+
+@pytest.mark.asyncio
 async def test_run_async_parameter_filtering(mock_tool_context):
   """Test that parameter filtering works correctly for functions with explicit parameters."""
 

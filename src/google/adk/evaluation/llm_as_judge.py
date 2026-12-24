@@ -54,6 +54,8 @@ logger = logging.getLogger("google_adk." + __name__)
 
 class AutoRaterScore(EvalBaseModel):
   score: float | None = None
+  rationale: str | None = None
+  """The judge's explanation behind the score, if parsed."""
   rubric_scores: list[RubricScore] | None = None
 
 
@@ -195,6 +197,7 @@ class LlmAsJudge(Evaluator, Generic[_CriterionT]):
         expected_invocation=expected,
         score=auto_rater_score.score,
         eval_status=get_eval_status(auto_rater_score.score, self._threshold),
+        rationale=auto_rater_score.rationale,
         rubric_scores=auto_rater_score.rubric_scores,
     )
 

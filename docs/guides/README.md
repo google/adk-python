@@ -76,6 +76,7 @@ This directory contains specific developer guides for the ADK Python implementat
 * [DaytonaEnvironment](integrations/daytona/daytona_environment/index.md) - Running agent code in a Daytona hosted sandbox instead of on your machine.
 * [E2BEnvironment](integrations/e2b/e2b_environment/index.md) - Running agent code in an E2B hosted sandbox, and what happens when the sandbox expires.
 * [FirestoreSessionService](integrations/firestore/firestore_session_service/index.md) - A durable multi-process session store built on Firestore documents and transactions.
+* [FsspecArtifactService](integrations/fsspec/fsspec_artifact_service/index.md) - Storing artifacts in Cloud Storage or Amazon S3 through one fsspec-backed service, chosen by URL.
 * [GCSToolset and GCSAdminToolset](integrations/gcs/gcs_toolset/index.md) - Giving an agent access to Cloud Storage objects and buckets, read-only until you say otherwise.
 * [GroundingPlugin](integrations/discovery_engine/grounding_plugin/index.md) - Verifying model responses against registered facts with the CheckGrounding API and attaching citations.
 * [LangchainTool](integrations/langchain/langchain_tool/index.md) - Wrapping a LangChain tool so an ADK agent can call it.

@@ -27,6 +27,7 @@ from typing import AsyncGenerator
 from typing import Awaitable
 from typing import Callable
 from typing import cast
+from typing import Coroutine
 from typing import TextIO
 from typing import TypeVar
 import warnings
@@ -50,6 +51,8 @@ from ...dependencies._mcp import SamplingFnT
 from ...dependencies._mcp import StdioServerParameters
 from ...dependencies._mcp import Tool as McpBaseTool
 from ...dependencies._mcp import types as mcp_types
+from ...features import FeatureName
+from ...features import is_feature_enabled
 from ...utils._function_call_names import RESERVED_TOOL_NAMES as _RESERVED_TOOL_NAMES
 from ...utils.env_utils import is_env_enabled
 from ..base_tool import BaseTool
@@ -74,6 +77,7 @@ from .mcp_tool import MCPTool  # pylint: disable=unused-import  # noqa: F401
 from .mcp_tool import McpTool
 from .mcp_tool import ProgressCallbackFactory
 from .mcp_tool import ProgressFnT
+from .session_context import SessionContext
 
 logger = logging.getLogger("google_adk." + __name__)
 
@@ -595,9 +599,34 @@ class McpToolset(BaseToolset):
           session_headers
       )
       try:
-        return await asyncio.wait_for(
-            coroutine_func(session), timeout=timeout_in_seconds
-        )
+        session_context = None
+        if is_feature_enabled(FeatureName._MCP_GRACEFUL_ERROR_HANDLING):  # pylint: disable=protected-access
+          get_session_context = getattr(
+              self._mcp_session_manager, "_get_session_context", None
+          )
+          if callable(get_session_context):
+            session_context = _call_with_session_key(
+                get_session_context,
+                headers=session_headers,
+                session_key=session_key,
+            )
+        call_coro = coroutine_func(session)
+        if isinstance(session_context, SessionContext) and inspect.iscoroutine(
+            call_coro
+        ):
+          # Race the call against the background session task so transport
+          # crashes surface immediately instead of hanging until timeout.
+          # The isinstance check matches McpTool._call_tool_on_session: tests
+          # and external subclasses may inject mock session managers whose
+          # `_get_session_context` returns a Mock or None.
+          guarded_coro = cast(
+              Coroutine[Any, Any, T], call_coro
+          )  # Narrowed by inspect.iscoroutine above.
+          return await asyncio.wait_for(
+              session_context._run_guarded(guarded_coro),  # pylint: disable=protected-access
+              timeout=timeout_in_seconds,
+          )
+        return await asyncio.wait_for(call_coro, timeout=timeout_in_seconds)
       except Exception as e:
         logger.exception(
             f"Exception during MCP session execution: {error_message}: {e}"

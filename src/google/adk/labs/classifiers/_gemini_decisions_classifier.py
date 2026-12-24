@@ -57,15 +57,14 @@ from ._types import RefusalAnswer
 from ._types import ScoreAnswer
 
 _DEFAULT_BASE_URL = 'https://generativelanguage.googleapis.com'
-_GEMINI_DEFAULT_MODEL = 'gemini-decision-1'
-_VERTEX_DEFAULT_MODEL = 'gemini-decision-exp'
+_DEFAULT_MODEL = 'gemini-decision-2'
 _API_KEY_ENVS = ('GOOGLE_API_KEY', 'GEMINI_API_KEY')
 _GEMINI_API_VERSION = 'v1beta'
 _VERTEX_API_VERSION = 'v1beta1'
 _PROJECT_ENV = 'GOOGLE_CLOUD_PROJECT'
-# Vertex AI serves the Decisions API from the global location only for now.
-# GOOGLE_CLOUD_LOCATION is not read: it usually names the region other Vertex AI
-# calls use, where the Decisions API is not served.
+# Vertex AI serves the Decisions API from global, us and eu, not single-region
+# locations. GOOGLE_CLOUD_LOCATION is not read: it usually names a single
+# region other Vertex AI calls use, where the Decisions API is not served.
 _VERTEX_DEFAULT_LOCATION = 'global'
 # Multi-region locations have their own hosts rather than {location}-aiplatform.
 _VERTEX_MULTI_REGIONS = frozenset({'us', 'eu'})
@@ -123,13 +122,16 @@ class _ScoreAnswer(_WireAnswer):
 class _Response(pydantic.BaseModel):
   model_config = pydantic.ConfigDict(extra='ignore')
 
-  answers: dict[
-      str,
-      Annotated[
-          _NoulAnswer | _ChoiceAnswer | _ScoreAnswer,
-          Field(discriminator='type'),
-      ],
-  ] = {}
+  answers: (
+      dict[
+          str,
+          Annotated[
+              _NoulAnswer | _ChoiceAnswer | _ScoreAnswer,
+              Field(discriminator='type'),
+          ],
+      ]
+      | None
+  ) = None
   prompt_feedback: dict[str, Any] | None = Field(
       default=None,
       validation_alias=pydantic.AliasChoices(
@@ -365,9 +367,8 @@ class GeminiDecisionsClassifier(BaseClassifier):
 
   _CLIENT_LABEL_KIND: ClassVar[str] = 'gemini'
 
-  model: str = 'gemini-decision-1'
-  """The Decisions model. Defaults to ``gemini-decision-1`` on the Gemini
-  Developer API and ``gemini-decision-exp`` on Vertex AI."""
+  model: str = _DEFAULT_MODEL
+  """The Decisions model. Defaults to ``gemini-decision-2``."""
 
   vertexai: bool | None = None
   """Whether to call the Decisions API on Vertex AI instead of the Gemini
@@ -510,11 +511,6 @@ class GeminiDecisionsClassifier(BaseClassifier):
       slot.verify = kwargs.get('verify')
     return slot.client
 
-  def _resolved_model(self, *, vertexai: bool) -> str:
-    if 'model' in self.model_fields_set or self.model != _GEMINI_DEFAULT_MODEL:
-      return self.model
-    return _VERTEX_DEFAULT_MODEL if vertexai else self.model
-
   def _url(self, *, base_url: str, project: str | None) -> str:
     """Returns the request URL. ``project`` is set only on Vertex AI."""
     if project is None:
@@ -550,10 +546,13 @@ class GeminiDecisionsClassifier(BaseClassifier):
     async with slot.auth_lock:
       credentials = self.credentials or slot.credentials
       if credentials is None:
-        credentials, slot.credentials_project = await asyncio.to_thread(
+        loaded, slot.credentials_project = await asyncio.to_thread(
             _load_default_credentials
         )
-        slot.credentials = credentials
+        slot.credentials = loaded
+        if not loaded.valid:
+          await asyncio.to_thread(_refresh, loaded)
+        return loaded, slot.credentials_project
       if not credentials.valid:
         await asyncio.to_thread(_refresh, credentials)
     return credentials, slot.credentials_project
@@ -667,7 +666,7 @@ class GeminiDecisionsClassifier(BaseClassifier):
       raise ValueError('classify() needs at least one question.')
     vertexai = self._use_vertexai()
     body = {
-        'model': self._resolved_model(vertexai=vertexai),
+        'model': self.model,
         'input': _input_to_json(input),
         'questions': {
             name: _question_to_json(name, question)
@@ -708,9 +707,10 @@ class GeminiDecisionsClassifier(BaseClassifier):
       return ClassifierResponse(
           answers={name: RefusalAnswer() for name in questions}
       )
+    answers = data.answers or {}
     return ClassifierResponse(
         answers={
-            name: _to_answer(name, question, data.answers.get(name))
+            name: _to_answer(name, question, answers.get(name))
             for name, question in questions.items()
         },
     )

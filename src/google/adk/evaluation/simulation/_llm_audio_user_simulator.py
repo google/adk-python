@@ -90,7 +90,8 @@ class LlmAudioUserSimulatorConfig(BaseUserSimulatorConfig):
       description=(
           "The configuration for the text-generation model. Its default"
           " thinking budget is sent as thinking level MEDIUM to Gemini 4 and"
-          " later models."
+          " later models and unnumbered current Gemini names such as"
+          " gemini-flash-latest."
       ),
   )
 
