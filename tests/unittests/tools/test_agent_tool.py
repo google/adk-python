@@ -1730,6 +1730,59 @@ async def test_run_async_extracts_executable_code_only():
   assert result == 'print("hi")'
 
 
+def _a2a_data_part(data: str, thought: bool | None = None) -> types.Part:
+  """The form in which ADK keeps the JSON of a remote agent's data part."""
+  return types.Part(
+      inline_data=types.Blob(
+          data=f'<a2a_datapart_json>{data}</a2a_datapart_json>'.encode(),
+          mime_type='text/plain',
+      ),
+      thought=thought,
+  )
+
+
+@mark.asyncio
+@mark.parametrize(
+    ('data', 'expected'),
+    [
+        ('{"available": 7}', '{"available": 7}'),
+        ('["café", false]', '["café", false]'),
+        # a2a-sdk 0.3 keeps the whole `DataPart`.
+        ('{"kind": "data", "data": {"available": 7}}', '{"available": 7}'),
+        # Bookkeeping of an ADK Go peer, and a file that only looks tagged.
+        ('{}', ''),
+        ('{"thoughtSignature": "c2ln"}', ''),
+        ('not json', ''),
+    ],
+)
+async def test_run_async_returns_a2a_data_without_text(data, expected):
+  """A remote agent's JSON is the result, unless there is no answer in it."""
+  assert await _run_agent_tool_with_parts([_a2a_data_part(data)]) == expected
+
+
+@mark.asyncio
+async def test_run_async_returns_only_the_a2a_data_among_other_parts():
+  """Thoughts and files stay out of a structured result."""
+  result = await _run_agent_tool_with_parts([
+      _a2a_data_part('{"draft": true}', thought=True),
+      _a2a_data_part('{"available": 7}'),
+      types.Part.from_bytes(data=b'a text file', mime_type='text/plain'),
+      types.Part.from_bytes(data=b'\x89PNG', mime_type='image/png'),
+      _a2a_data_part('{"available": 2}'),
+  ])
+  assert result == '{"available": 7}\n{"available": 2}'
+
+
+@mark.asyncio
+async def test_run_async_leaves_a2a_data_out_next_to_text():
+  """Data next to text can be internal to the peer, so the text wins."""
+  result = await _run_agent_tool_with_parts([
+      _a2a_data_part('{"trace": "7f3a"}'),
+      types.Part(text='Seven left.'),
+  ])
+  assert result == 'Seven left.'
+
+
 @mark.asyncio
 async def test_run_async_skips_thought_parts():
   """Parts marked thought=True are dropped regardless of kind."""
@@ -1796,6 +1849,21 @@ async def test_run_async_preserves_error_when_only_thought_parts():
       Event(author='inner_agent', error_message='A2A request failed: 503'),
   ])
   assert result == 'A2A request failed: 503'
+
+
+@mark.asyncio
+async def test_run_async_preserves_error_when_only_a2a_data():
+  """Data that comes with an error is not reported as a good answer."""
+  result = await _run_agent_tool_with_events([
+      Event(
+          author='inner_agent',
+          content=types.Content(
+              role='model', parts=[_a2a_data_part('{"available": 0}')]
+          ),
+          error_message='Stock database is down',
+      ),
+  ])
+  assert result == 'Stock database is down'
 
 
 @mark.asyncio
