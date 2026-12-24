@@ -16,6 +16,8 @@
 
 from __future__ import annotations
 
+import copy
+from typing import Any
 from unittest import mock
 
 from google.adk.artifacts.base_artifact_service import BaseArtifactService
@@ -127,6 +129,106 @@ async def test_compute_state_delta_for_rewind_ignores_temp_keys():
   delta = await _rewind_utils.compute_state_delta_for_rewind(session, 1)
   assert delta == {"k1": "v1"}
   assert "temp:scratch" not in delta
+
+
+def _assert_same_value_and_type(actual: Any, expected: Any) -> None:
+  """Asserts two values are equal and share a type at every nesting level."""
+  assert type(actual) is type(expected), (actual, expected)
+  if isinstance(expected, dict):
+    assert actual.keys() == expected.keys()
+    for key in expected:
+      _assert_same_value_and_type(actual[key], expected[key])
+  elif isinstance(expected, (list, tuple)):
+    assert len(actual) == len(expected)
+    for actual_item, expected_item in zip(actual, expected):
+      _assert_same_value_and_type(actual_item, expected_item)
+  else:
+    assert actual == expected
+
+
+@pytest.mark.parametrize(
+    "value_at_rewind, current_value",
+    [
+        pytest.param(True, 1, id="bool_to_int"),
+        pytest.param(False, 0, id="false_to_zero"),
+        pytest.param(1, 1.0, id="int_to_float"),
+        pytest.param(
+            {"active": False, "retries": 2},
+            {"active": 0, "retries": 2.0},
+            id="nested_dict",
+        ),
+        pytest.param([True, 1], [1, 1.0], id="nested_list"),
+        pytest.param(
+            {"items": [{"enabled": True}, 1]},
+            {"items": [{"enabled": 1}, 1.0]},
+            id="dict_in_list",
+        ),
+    ],
+)
+async def test_compute_state_delta_restores_value_whose_type_changed(
+    value_at_rewind, current_value
+):
+  """A value whose type changed is restored though it compares equal."""
+  session = Session(
+      id="s1",
+      app_name="app",
+      user_id="u1",
+      state={"setting": current_value},
+      events=[
+          Event(
+              invocation_id="inv1",
+              actions=EventActions(state_delta={"setting": value_at_rewind}),
+          ),
+          Event(
+              invocation_id="inv2",
+              actions=EventActions(state_delta={"setting": current_value}),
+          ),
+      ],
+  )
+
+  delta = await _rewind_utils.compute_state_delta_for_rewind(session, 1)
+
+  assert list(delta) == ["setting"]
+  _assert_same_value_and_type(delta["setting"], value_at_rewind)
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        pytest.param(True, id="bool"),
+        pytest.param(1, id="int"),
+        pytest.param(1.0, id="float"),
+        pytest.param({"active": False, "retries": 2}, id="dict"),
+        pytest.param([True, 1, "x"], id="list"),
+        pytest.param(("a", 2), id="tuple"),
+    ],
+)
+async def test_compute_state_delta_leaves_same_typed_equal_value_untouched(
+    value,
+):
+  """A value equal at the rewind point with the same type is not re-sent."""
+  session = Session(
+      id="s1",
+      app_name="app",
+      user_id="u1",
+      state={"setting": copy.deepcopy(value)},
+      events=[
+          Event(
+              invocation_id="inv1",
+              actions=EventActions(state_delta={"setting": value}),
+          ),
+          Event(
+              invocation_id="inv2",
+              actions=EventActions(
+                  state_delta={"setting": copy.deepcopy(value)}
+              ),
+          ),
+      ],
+  )
+
+  delta = await _rewind_utils.compute_state_delta_for_rewind(session, 1)
+
+  assert delta == {}
 
 
 async def test_compute_artifact_delta_returns_empty_when_no_artifact_service():
@@ -268,6 +370,43 @@ async def test_rewind_session_appends_rewind_event_with_deltas():
   last_event = rewound_session.events[-1]
   assert last_event.actions.rewind_before_invocation_id == "inv2"
   assert last_event.actions.state_delta == {"k": "v1"}
+
+
+async def test_rewind_session_restores_type_of_state_value():
+  """Rewinding restores a state value that compares equal with a new type."""
+  session_service = InMemorySessionService()
+  session = await session_service.create_session(
+      app_name="app", user_id="u1", session_id="s1"
+  )
+  await session_service.append_event(
+      session,
+      Event(
+          invocation_id="inv1",
+          author="user",
+          actions=EventActions(state_delta={"enabled": True, "limit": 1}),
+      ),
+  )
+  await session_service.append_event(
+      session,
+      Event(
+          invocation_id="inv2",
+          author="user",
+          actions=EventActions(state_delta={"enabled": 1, "limit": 1.0}),
+      ),
+  )
+
+  await _rewind_utils.rewind_session(
+      session_service=session_service,
+      session=session,
+      rewind_before_invocation_id="inv2",
+  )
+
+  rewound_session = await session_service.get_session(
+      app_name="app", user_id="u1", session_id="s1"
+  )
+  assert rewound_session.state["enabled"] is True
+  assert type(rewound_session.state["limit"]) is int
+  assert rewound_session.state["limit"] == 1
 
 
 async def test_rewind_session_uses_custom_delta_callbacks():
