@@ -23,7 +23,6 @@ from collections.abc import Mapping
 import datetime
 import errno
 import logging
-import mimetypes
 from typing import Any
 from typing import Literal
 from typing import TYPE_CHECKING
@@ -40,6 +39,7 @@ from ...errors.input_validation_error import InputValidationError
 from ...features._feature_decorator import experimental
 from ...features._feature_registry import FeatureName
 from ...platform import time as platform_time
+from ...utils._mime_types import guess_mime_type
 from ._backends import _ADK_DISPLAY_NAME_METADATA_KEY
 from ._backends import _ADK_FILE_MIME_TYPE_METADATA_KEY
 from ._backends import _ADK_FILE_URI_METADATA_KEY
@@ -124,8 +124,7 @@ def _guess_mime(filename: str) -> str:
   """Best-effort MIME type from ``filename`` with octet-stream fallback."""
   if _file_has_user_namespace(filename):
     filename = filename[len(_USER_NAMESPACE_PREFIX) :]
-  guessed, _ = mimetypes.guess_type(filename)
-  return guessed or _DEFAULT_MIME_TYPE
+  return guess_mime_type(filename) or _DEFAULT_MIME_TYPE
 
 
 def _expiration_seconds(
