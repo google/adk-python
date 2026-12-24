@@ -6962,3 +6962,208 @@ async def test_streaming_forwards_http_options_headers_and_timeout():
   assert kwargs["stream"] is True
   assert kwargs["extra_headers"] == {"x-request-id": "stream-789"}
   assert kwargs["timeout"] == 2.0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "eof_stage",
+    ["start_eof", "args_eof", "block_eof"],
+)
+async def test_streaming_tool_use_early_eof_returns_error_without_function_call(
+    eof_stage: str,
+):
+  """Premature SSE EOF during/after tool_use must report an error and not emit a tool call."""
+  llm = AnthropicLlm(model="claude-sonnet-4-20250514")
+
+  events = [
+      MagicMock(
+          type="message_start",
+          message=MagicMock(
+              model="claude-sonnet-4-20250514",
+              usage=MagicMock(
+                  input_tokens=10,
+                  output_tokens=1,
+                  cache_read_input_tokens=None,
+                  cache_creation_input_tokens=None,
+              ),
+          ),
+      ),
+      MagicMock(
+          type="content_block_start",
+          index=0,
+          content_block=anthropic_types.ToolUseBlock(
+              id="toolu_1",
+              name="lookup",
+              input={},
+              type="tool_use",
+          ),
+      ),
+  ]
+  if eof_stage in ("args_eof", "block_eof"):
+    events.append(
+        MagicMock(
+            type="content_block_delta",
+            index=0,
+            delta=anthropic_types.InputJSONDelta(
+                partial_json='{"city":"Paris"}',
+                type="input_json_delta",
+            ),
+        )
+    )
+  if eof_stage == "block_eof":
+    events.append(MagicMock(type="content_block_stop", index=0))
+
+  mock_client = mock.Mock(spec=["messages"])
+  mock_client.messages = mock.Mock(spec=["create"])
+  mock_client.messages.create = AsyncMock(
+      return_value=_make_mock_stream_events(events)
+  )
+
+  request = LlmRequest(
+      model="claude-sonnet-4-20250514",
+      contents=[
+          Content(role="user", parts=[Part.from_text(text="Look up Paris")])
+      ],
+  )
+  with mock.patch.object(llm, "_anthropic_client", mock_client):
+    responses = [
+        r async for r in llm.generate_content_async(request, stream=True)
+    ]
+
+  final_responses = [r for r in responses if not r.partial]
+  assert len(final_responses) == 1
+  final = final_responses[0]
+  assert final.error_code == "INCOMPLETE_STREAM"
+  assert final.get_function_calls() == []
+
+
+@pytest.mark.asyncio
+async def test_streaming_tool_use_empty_args_completed_executes_normally():
+  """A properly completed tool_use block with empty arguments still emits the function call."""
+  llm = AnthropicLlm(model="claude-sonnet-4-20250514")
+
+  events = [
+      MagicMock(
+          type="message_start",
+          message=MagicMock(
+              model="claude-sonnet-4-20250514",
+              usage=MagicMock(
+                  input_tokens=10,
+                  output_tokens=1,
+                  cache_read_input_tokens=None,
+                  cache_creation_input_tokens=None,
+              ),
+          ),
+      ),
+      MagicMock(
+          type="content_block_start",
+          index=0,
+          content_block=anthropic_types.ToolUseBlock(
+              id="toolu_empty",
+              name="lookup",
+              input={},
+              type="tool_use",
+          ),
+      ),
+      MagicMock(type="content_block_stop", index=0),
+      MagicMock(
+          type="message_delta",
+          delta=MagicMock(stop_reason="tool_use"),
+          usage=MagicMock(
+              output_tokens=5,
+              input_tokens=None,
+              cache_read_input_tokens=None,
+              cache_creation_input_tokens=None,
+          ),
+      ),
+      MagicMock(type="message_stop"),
+  ]
+
+  mock_client = mock.Mock(spec=["messages"])
+  mock_client.messages = mock.Mock(spec=["create"])
+  mock_client.messages.create = AsyncMock(
+      return_value=_make_mock_stream_events(events)
+  )
+
+  request = LlmRequest(
+      model="claude-sonnet-4-20250514",
+      contents=[
+          Content(role="user", parts=[Part.from_text(text="Run lookup")])
+      ],
+  )
+  with mock.patch.object(llm, "_anthropic_client", mock_client):
+    responses = [
+        r async for r in llm.generate_content_async(request, stream=True)
+    ]
+
+  final_responses = [r for r in responses if not r.partial]
+  assert len(final_responses) == 1
+  calls = final_responses[0].get_function_calls()
+  assert len(calls) == 1
+  assert calls[0].name == "lookup"
+  assert calls[0].args == {}
+
+
+@pytest.mark.asyncio
+async def test_streaming_tool_use_stop_reason_without_message_stop_emits_call():
+  """All tool blocks closed and a stop_reason sent: the call is complete."""
+  llm = AnthropicLlm(model="claude-sonnet-4-20250514")
+  events = [
+      MagicMock(
+          type="message_start",
+          message=MagicMock(
+              model="claude-sonnet-4-20250514",
+              usage=MagicMock(
+                  input_tokens=10,
+                  output_tokens=1,
+                  cache_read_input_tokens=None,
+                  cache_creation_input_tokens=None,
+              ),
+          ),
+      ),
+      MagicMock(
+          type="content_block_start",
+          index=0,
+          content_block=anthropic_types.ToolUseBlock(
+              id="toolu_1", name="lookup", input={}, type="tool_use"
+          ),
+      ),
+      MagicMock(
+          type="content_block_delta",
+          index=0,
+          delta=anthropic_types.InputJSONDelta(
+              partial_json='{"city":"Paris"}', type="input_json_delta"
+          ),
+      ),
+      MagicMock(type="content_block_stop", index=0),
+      MagicMock(
+          type="message_delta",
+          delta=MagicMock(stop_reason="tool_use"),
+          usage=MagicMock(
+              output_tokens=5,
+              input_tokens=None,
+              cache_read_input_tokens=None,
+              cache_creation_input_tokens=None,
+          ),
+      ),
+  ]
+  mock_client = mock.Mock(spec=["messages"])
+  mock_client.messages = mock.Mock(spec=["create"])
+  mock_client.messages.create = AsyncMock(
+      return_value=_make_mock_stream_events(events)
+  )
+  request = LlmRequest(
+      model="claude-sonnet-4-20250514",
+      contents=[
+          Content(role="user", parts=[Part.from_text(text="Look up Paris")])
+      ],
+  )
+  with mock.patch.object(llm, "_anthropic_client", mock_client):
+    responses = [
+        r async for r in llm.generate_content_async(request, stream=True)
+    ]
+  final_responses = [r for r in responses if not r.partial]
+  assert len(final_responses) == 1
+  assert final_responses[0].error_code is None
+  calls = final_responses[0].get_function_calls()
+  assert [(c.name, c.args) for c in calls] == [("lookup", {"city": "Paris"})]
