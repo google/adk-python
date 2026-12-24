@@ -512,6 +512,32 @@ def _function_response_media_content_parts(
   return media_content_parts
 
 
+# Header names ADK fills with its tracking value; see merge_tracking_headers.
+_TRACKING_HEADER_NAMES = frozenset(('user-agent', 'x-goog-api-client'))
+
+
+def _merge_request_headers(
+    headers: dict[str, str], request_headers: dict[str, str]
+) -> dict[str, str]:
+  """Merges per-request headers, matching header names case-insensitively.
+
+  A request header replaces a header of the same name in any case. On the ADK
+  tracking headers the request value is appended to the tracking value, as
+  merge_tracking_headers does, so the request does not drop ADK's labels.
+  """
+  merged = dict(headers)
+  for key, value in request_headers.items():
+    name = key.lower()
+    previous = [merged.pop(k) for k in list(merged) if k.lower() == name]
+    if name in _TRACKING_HEADER_NAMES and previous:
+      parts = [p for p in ' '.join(previous).split(' ') if p]
+      parts += [p for p in value.split(' ') if p and p not in parts]
+      merged[name] = ' '.join(parts)
+    else:
+      merged[key] = value
+  return merged
+
+
 def _validate_model_string(model: str) -> bool:
   """Validates the model string for Apigee LLM.
 
@@ -702,6 +728,18 @@ class CompletionsHTTPClient:
     payload = self._construct_payload(llm_request, stream)
     timeout = self._get_request_timeout_seconds(llm_request)
     headers = self._headers.copy()
+    http_options = (
+        llm_request.config.http_options if llm_request.config else None
+    )
+    if http_options:
+      # Per-request headers and body fields, sent the way AnthropicLlm and
+      # LiteLlm send them.
+      if http_options.headers:
+        headers = _merge_request_headers(headers, http_options.headers)
+      if http_options.extra_body:
+        payload.update(http_options.extra_body)
+    for key in [k for k in headers if k.lower() == 'content-type']:
+      del headers[key]
     headers['Content-Type'] = 'application/json'
 
     url = self._base_url
