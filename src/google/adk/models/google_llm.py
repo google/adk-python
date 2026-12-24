@@ -249,6 +249,19 @@ class Gemini(BaseLlm):
 
   @classmethod
   @override
+  def _preserves_function_call_ids_for_model(cls, model: str) -> bool | None:
+    del model
+    if cls._preserves_function_call_ids is Gemini._preserves_function_call_ids:
+      default = cls.model_fields['use_interactions_api'].default
+      return default if isinstance(default, bool) else None
+    return None
+
+  @override
+  def _preserves_function_call_ids(self) -> bool:
+    return self.use_interactions_api
+
+  @classmethod
+  @override
   def _supports_dynamic_instruction_routing_for_model(
       cls, model: str
   ) -> bool | None:

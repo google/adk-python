@@ -5758,6 +5758,18 @@ class LiteLlm(BaseLlm):
 
   @classmethod
   @override
+  def _preserves_function_call_ids_for_model(cls, model: str) -> bool | None:
+    del model
+    if cls._preserves_function_call_ids is LiteLlm._preserves_function_call_ids:
+      return True
+    return None
+
+  @override
+  def _preserves_function_call_ids(self) -> bool:
+    return True
+
+  @classmethod
+  @override
   def _supports_dynamic_instruction_routing_for_model(
       cls, model: str
   ) -> bool | None:
