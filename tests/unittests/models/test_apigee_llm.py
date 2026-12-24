@@ -863,6 +863,129 @@ async def test_streaming_chat_completions_honors_request_timeout():
 
 
 @pytest.mark.asyncio
+async def test_chat_completions_sends_request_headers_and_extra_body():
+  """Chat completions send the request's http_options headers and extra_body."""
+  request = LlmRequest(
+      model='apigee/openai/gpt-4o',
+      contents=[],
+      config=types.GenerateContentConfig(
+          http_options=types.HttpOptions(
+              headers={'X-Tenant': 'acme'},
+              extra_body={'metadata': {'trace': 't1'}},
+          )
+      ),
+  )
+  response = mock.MagicMock()
+  response.json.return_value = {
+      'choices': [{
+          'message': {'role': 'assistant', 'content': 'Done'},
+          'finish_reason': 'stop',
+      }]
+  }
+  http_client = mock.MagicMock()
+  http_client.post = AsyncMock(return_value=response)
+
+  with mock.patch(
+      'google.adk.models.apigee_llm.httpx.AsyncClient',
+      return_value=http_client,
+  ):
+    client = CompletionsHTTPClient(
+        base_url=PROXY_URL, headers={'X-Client': 'kept'}
+    )
+    _ = [item async for item in client.generate_content_async(request, False)]
+
+  _, call_kwargs = http_client.post.await_args
+  assert call_kwargs['headers']['X-Tenant'] == 'acme'
+  assert call_kwargs['headers']['X-Client'] == 'kept'
+  assert call_kwargs['headers']['Content-Type'] == 'application/json'
+  assert call_kwargs['json']['metadata'] == {'trace': 't1'}
+  assert call_kwargs['json']['model'] == 'gpt-4o'
+
+
+@pytest.mark.asyncio
+async def test_chat_completions_request_headers_merge_case_insensitively():
+  """A request header replaces a client header whatever its case."""
+  request = LlmRequest(
+      model='apigee/openai/gpt-4o',
+      contents=[],
+      config=types.GenerateContentConfig(
+          http_options=types.HttpOptions(
+              headers={
+                  'User-Agent': 'my-app/1.0',
+                  'content-type': 'text/plain',
+                  'x-tenant': 'new',
+              }
+          )
+      ),
+  )
+  response = mock.MagicMock()
+  response.json.return_value = {
+      'choices': [{
+          'message': {'role': 'assistant', 'content': 'Done'},
+          'finish_reason': 'stop',
+      }]
+  }
+  http_client = mock.MagicMock()
+  http_client.post = AsyncMock(return_value=response)
+
+  with mock.patch(
+      'google.adk.models.apigee_llm.httpx.AsyncClient',
+      return_value=http_client,
+  ):
+    client = CompletionsHTTPClient(
+        base_url=PROXY_URL,
+        headers={'user-agent': 'google-adk/1.0', 'X-Tenant': 'old'},
+    )
+    _ = [item async for item in client.generate_content_async(request, False)]
+
+  _, call_kwargs = http_client.post.await_args
+  sent = call_kwargs['headers']
+  names = [key.lower() for key in sent]
+  assert len(names) == len(set(names))
+  assert sent['user-agent'] == 'google-adk/1.0 my-app/1.0'
+  assert sent['x-tenant'] == 'new'
+  assert sent['Content-Type'] == 'application/json'
+
+
+@pytest.mark.asyncio
+async def test_streaming_chat_completions_sends_request_headers_and_extra_body():
+  """Streaming chat completions send the request's headers and extra_body."""
+  request = LlmRequest(
+      model='apigee/openai/gpt-4o',
+      contents=[],
+      config=types.GenerateContentConfig(
+          http_options=types.HttpOptions(
+              headers={'X-Tenant': 'acme'},
+              extra_body={'metadata': {'trace': 't1'}},
+          )
+      ),
+  )
+
+  async def stream_lines():
+    yield 'data: [DONE]'
+
+  response = mock.MagicMock()
+  response.aiter_lines = stream_lines
+  stream_context = mock.MagicMock()
+  stream_context.__aenter__ = AsyncMock(return_value=response)
+  stream_context.__aexit__ = AsyncMock(return_value=None)
+  http_client = mock.MagicMock()
+  http_client.stream.return_value = stream_context
+
+  with mock.patch(
+      'google.adk.models.apigee_llm.httpx.AsyncClient',
+      return_value=http_client,
+  ):
+    client = CompletionsHTTPClient(base_url=PROXY_URL)
+    _ = [item async for item in client.generate_content_async(request, True)]
+
+  _, call_kwargs = http_client.stream.call_args
+  assert call_kwargs['headers']['X-Tenant'] == 'acme'
+  assert call_kwargs['json']['metadata'] == {'trace': 't1'}
+  assert call_kwargs['json']['stream'] is True
+
+
+@pytest.mark.asyncio
 async def test_chat_completions_without_request_timeout_stays_bounded():
   """A request with no configured timeout still gets the default budget."""
   request = LlmRequest(model='apigee/openai/gpt-4o', contents=[])
