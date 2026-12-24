@@ -104,6 +104,7 @@ def check_interception(
     )
 
   unresolved = recovered.interrupt_ids - recovered.resolved_ids
+  reruns = _reruns_on_resume(node, recovered)
 
   should_run = False
   output = None
@@ -118,7 +119,7 @@ def check_interception(
     # A node that already reran with the answered interrupts and finished chose
     # to continue without the rest; fast-forward it so its side effects do not
     # run again.
-    if node.rerun_on_resume and recovered.resolved_ids:
+    if reruns and recovered.resolved_ids:
       has_result = (
           recovered.output is not None
           or recovered.route is not None
@@ -157,7 +158,7 @@ def check_interception(
     # Extract responses directly if the node does not support rerun; otherwise
     # rerun natively with resolved responses to produce output, unless the node
     # already reran with them and finished without output.
-    if not node.rerun_on_resume:
+    if not reruns:
       child_resume_inputs = recovered.resolved_responses
       if len(child_resume_inputs) == 1:
         output = list(child_resume_inputs.values())[0]
@@ -245,3 +246,17 @@ def create_mock_context(
 def _reruns_while_waiting(node: BaseNode) -> bool:
   """Whether a wait_for_output node with no recorded outcome runs again."""
   return node.rerun_on_resume or isinstance(node, BaseAgent)
+
+
+def _reruns_on_resume(node: BaseNode, recovered: _ChildScanState) -> bool:
+  """Whether answering the node's interrupts runs the node again.
+
+  A node without rerun_on_resume hands an answer over as its output, which fits
+  a question the node asked itself. A tool confirmation or credential request
+  pauses a tool call that an agent made inside the node (for example an
+  LlmAgent the node runs in its own body), and only that call can use the
+  answer, so the node runs again to resume the agent.
+  """
+  return node.rerun_on_resume or bool(
+      recovered.tool_call_interrupt_ids & recovered.interrupt_ids
+  )

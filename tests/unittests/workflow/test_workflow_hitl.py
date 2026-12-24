@@ -25,11 +25,13 @@ from unittest import mock
 from google.adk.agents.context import Context
 from google.adk.agents.llm_agent import LlmAgent
 from google.adk.agents.parallel_agent import ParallelAgent
+from google.adk.agents.sequential_agent import SequentialAgent
 from google.adk.apps.app import App
 from google.adk.apps.app import ResumabilityConfig
 from google.adk.artifacts.in_memory_artifact_service import InMemoryArtifactService
 from google.adk.events._interrupts import extract_event_interrupt_ids
 from google.adk.events.event import Event
+from google.adk.events.event_actions import EventActions
 from google.adk.events.request_input import RequestInput
 from google.adk.memory.in_memory_memory_service import InMemoryMemoryService
 from google.adk.runners import Runner
@@ -3159,3 +3161,252 @@ async def test_resume_keeps_branch_retried_while_sibling_waited_for_input(
       'flaky': 'flaky_ok',
       'asker': 'answered_yes',
   } in workflow_testing_utils.get_outputs(events2)
+
+
+_CONFIRMATION_NAME = (
+    _function_call_names.REQUEST_CONFIRMATION_FUNCTION_CALL_NAME
+)
+
+
+def _is_text_answer(event: Event) -> bool:
+  """A final text answer, as opposed to a tool call or a tool result."""
+  parts = event.content.parts if event.content and event.content.parts else []
+  return (
+      not event.partial
+      and not event.long_running_tool_ids
+      and bool(parts)
+      and all(p.text is not None for p in parts)
+  )
+
+
+class _DispatcherNode(BaseNode):
+  """Runs one agent per turn in its own body, on a sub-branch.
+
+  Moves the agent's text answer onto its own branch and records which agent
+  answered, as the dispatcher in google/adk-python#7997 does.
+  """
+
+  model_config = ConfigDict(arbitrary_types_allowed=True)
+
+  agent: Any = None
+  status_line: bool = False
+
+  @override
+  async def _run_impl(
+      self, *, ctx: Context, node_input: Any
+  ) -> AsyncGenerator[Any, None]:
+    ic = ctx.get_invocation_context()
+    parent_branch = ic.branch or self.name
+    agent_ic = ic.model_copy(
+        update={'branch': f'{parent_branch}.{self.agent.name}'}
+    )
+    answered = False
+    paused = False
+    async for event in self.agent.run_async(agent_ic):
+      if _is_text_answer(event):
+        event.branch = parent_branch
+        answered = True
+      paused = paused or bool(event.long_running_tool_ids)
+      ctx.event_author = event.author
+      yield event
+    if self.status_line and paused and not answered:
+      ctx.event_author = self.agent.name
+      yield Event(
+          author=self.agent.name,
+          branch=agent_ic.branch,
+          content=types.ModelContent('Waiting for your approval.'),
+      )
+    if answered:
+      ctx.event_author = self.name
+      yield Event(
+          author=self.name,
+          branch=parent_branch,
+          actions=EventActions(state_delta={'last_agent': self.agent.name}),
+      )
+
+
+def _booking_agent(booked: list[str]) -> LlmAgent:
+
+  def book() -> dict[str, str]:
+    """Books the trip."""
+    booked.append('trip')
+    return {'result': 'booked'}
+
+  return LlmAgent(
+      name='booker',
+      model=testing_utils.MockModel.create(
+          responses=[
+              types.Part.from_function_call(name='book', args={}),
+              'Booked.',
+          ]
+      ),
+      tools=[FunctionTool(func=book, require_confirmation=True)],
+  )
+
+
+def _confirmation_calls(events: list[Event]) -> list[types.FunctionCall]:
+  return [
+      fc
+      for event in events
+      for fc in event.get_function_calls()
+      if fc.name == _CONFIRMATION_NAME
+  ]
+
+
+def _approval(call: types.FunctionCall) -> types.Content:
+  return testing_utils.UserContent(
+      types.Part(
+          function_response=types.FunctionResponse(
+              id=call.id, name=_CONFIRMATION_NAME, response={'confirmed': True}
+          )
+      )
+  )
+
+
+async def _ask_and_approve(
+    runner: testing_utils.InMemoryRunner,
+) -> tuple[list[Event], list[Event]]:
+  """Runs a turn that asks for one confirmation, then approves it."""
+  events1 = await runner.run_async(testing_utils.get_user_content('book it'))
+  [call] = _confirmation_calls(events1)
+  events2 = await runner.run_async(new_message=_approval(call))
+  return events1, events2
+
+
+def _dispatcher_runner(
+    request: pytest.FixtureRequest,
+    booked: list[str],
+    *,
+    rerun_on_resume: bool,
+    resumable: bool = False,
+    status_line: bool = False,
+) -> testing_utils.InMemoryRunner:
+  dispatcher = _DispatcherNode(
+      name='dispatcher',
+      agent=_booking_agent(booked),
+      rerun_on_resume=rerun_on_resume,
+      status_line=status_line,
+  )
+  return testing_utils.InMemoryRunner(
+      app=App(
+          name=request.function.__name__,
+          root_agent=dispatcher,
+          resumability_config=ResumabilityConfig(is_resumable=resumable),
+      )
+  )
+
+
+@pytest.mark.parametrize('resumable', [False, True])
+@pytest.mark.parametrize('rerun_on_resume', [False, True])
+async def test_node_relaying_confirmation_runs_tool_after_approval(
+    request: pytest.FixtureRequest, rerun_on_resume: bool, resumable: bool
+):
+  """An approval relayed by a node reaches the agent the node runs.
+
+  Without rerun_on_resume the approval used to become the node's output: the
+  tool never ran and nothing was logged (google/adk-python#7997).
+  """
+  booked = []
+  runner = _dispatcher_runner(
+      request, booked, rerun_on_resume=rerun_on_resume, resumable=resumable
+  )
+
+  _, events2 = await _ask_and_approve(runner)
+
+  assert booked == ['trip']
+  assert not _confirmation_calls(events2)
+
+
+@pytest.mark.parametrize('rerun_on_resume', [False, True])
+async def test_node_relaying_confirmation_finishes_its_turn_after_approval(
+    request: pytest.FixtureRequest, rerun_on_resume: bool
+):
+  """The node runs its own code after the agent answers on the resumed turn."""
+  booked = []
+  runner = _dispatcher_runner(request, booked, rerun_on_resume=rerun_on_resume)
+
+  _, events2 = await _ask_and_approve(runner)
+
+  assert runner.session.state['last_agent'] == 'booker'
+
+
+@pytest.mark.parametrize('rerun_on_resume', [False, True])
+async def test_status_line_while_waiting_keeps_a_single_approval(
+    request: pytest.FixtureRequest, rerun_on_resume: bool
+):
+  """A text event on the agent's branch while it waits does not re-ask."""
+  booked = []
+  runner = _dispatcher_runner(
+      request, booked, rerun_on_resume=rerun_on_resume, status_line=True
+  )
+
+  _, events2 = await _ask_and_approve(runner)
+
+  assert booked == ['trip']
+  assert not _confirmation_calls(events2)
+
+
+@pytest.mark.parametrize('rerun_on_resume', [False, True])
+async def test_agent_node_relaying_confirmation_runs_tool_after_approval(
+    request: pytest.FixtureRequest, rerun_on_resume: bool
+):
+  """A SequentialAgent node passes an approval on to its sub-agent."""
+  booked = []
+  steps = SequentialAgent(
+      name='steps',
+      sub_agents=[_booking_agent(booked)],
+      rerun_on_resume=rerun_on_resume,
+  )
+  runner = testing_utils.InMemoryRunner(
+      app=App(
+          name=request.function.__name__,
+          root_agent=Workflow(name='wf', edges=[(START, steps)]),
+      )
+  )
+
+  await _ask_and_approve(runner)
+
+  assert booked == ['trip']
+
+
+class _AliasedQuestionNode(BaseNode):
+  """Asks its own question under another author name."""
+
+  asked: list[str] = Field(default_factory=list)
+
+  @override
+  async def _run_impl(
+      self, *, ctx: Context, node_input: Any
+  ) -> AsyncGenerator[Any, None]:
+    self.asked.append('question')
+    ctx.event_author = 'presenter'
+    yield RequestInput(interrupt_id='ask-1', message='Proceed?')
+
+
+async def test_node_own_question_under_another_author_keeps_hand_off(
+    request: pytest.FixtureRequest,
+):
+  """A node's own question is answered once, whatever author it carries.
+
+  Only tool confirmations and credential requests rerun a node without
+  rerun_on_resume; its own RequestInput still hands the answer on.
+  """
+  asker = _AliasedQuestionNode(name='asker')
+  sink = InputCapturingNode(name='sink')
+  runner = testing_utils.InMemoryRunner(
+      app=App(
+          name=request.function.__name__,
+          root_agent=Workflow(name='wf', edges=[(START, asker), (asker, sink)]),
+      )
+  )
+
+  events1 = await runner.run_async(testing_utils.get_user_content('start'))
+  await runner.run_async(
+      new_message=testing_utils.UserContent(
+          create_request_input_response('ask-1', {'result': 'yes'})
+      ),
+      invocation_id=events1[0].invocation_id,
+  )
+
+  assert asker.asked == ['question']
+  assert sink.received_inputs == ['yes']
