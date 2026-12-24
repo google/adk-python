@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 from collections.abc import Collection
+from collections.abc import Mapping
 import hashlib
 import itertools
 import json
@@ -627,6 +628,7 @@ class ToolOutputClippingPlugin(BasePlugin):
       self,
       *,
       max_chars: int = _DEFAULT_MAX_CHARS,
+      per_tool_max_chars: Mapping[str, int] | None = None,
       strategy: Literal["head", "tail", "head_tail"] = "head_tail",
       head_ratio: float = 0.5,
       tool_names: Collection[str] | None = None,
@@ -638,8 +640,12 @@ class ToolOutputClippingPlugin(BasePlugin):
     """Initializes the tool output clipping plugin.
 
     Args:
-      max_chars: Maximum serialized character budget for a tool response before
-        clipping triggers. Must be a positive integer.
+      max_chars: Default maximum serialized character budget for a tool response
+        before clipping triggers. Must be a positive integer.
+      per_tool_max_chars: Optional mapping from tool name to a positive integer
+        character budget that overrides `max_chars` for that tool. Tools listed
+        here are eligible for clipping even when `tool_names` is set, unless
+        listed in `excluded_tool_names`.
       strategy: Clipping strategy for oversized text and lists: `"head"` keeps
         the beginning, `"tail"` keeps the end, and `"head_tail"` keeps both ends
         and clips the middle.
@@ -660,10 +666,12 @@ class ToolOutputClippingPlugin(BasePlugin):
       name: The name of the plugin instance.
 
     Raises:
-      TypeError: If `max_chars` or `max_artifact_bytes` is not an `int` (or is
-        a `bool`), or if `tool_names` / `excluded_tool_names` is a bare `str`
-        or `bytes`.
-      ValueError: If `max_chars <= 0`, `max_artifact_bytes <= 0`, `strategy` is
+      TypeError: If `max_chars`, `max_artifact_bytes`, or `per_tool_max_chars`
+        values are not `int` (or are `bool`), if `per_tool_max_chars` is not a
+        mapping with `str` keys, or if `tool_names` / `excluded_tool_names` is a
+        bare `str` or `bytes`.
+      ValueError: If `max_chars <= 0`, `max_artifact_bytes <= 0`, any
+        `per_tool_max_chars` key is empty or limit `<= 0`, `strategy` is
         invalid, or `head_ratio` is not in `(0, 1)`.
     """
     if isinstance(max_chars, bool) or not isinstance(max_chars, int):
@@ -672,6 +680,29 @@ class ToolOutputClippingPlugin(BasePlugin):
       )
     if max_chars <= 0:
       raise ValueError(f"max_chars must be positive, got {max_chars}.")
+    if per_tool_max_chars is not None:
+      if not isinstance(per_tool_max_chars, Mapping):
+        raise TypeError(
+            "per_tool_max_chars must be a mapping of tool names to int, "
+            f"got {type(per_tool_max_chars).__name__}."
+        )
+      for tool_key, limit in per_tool_max_chars.items():
+        if not isinstance(tool_key, str):
+          raise TypeError(
+              "per_tool_max_chars keys must be str, "
+              f"got {type(tool_key).__name__}."
+          )
+        if not tool_key:
+          raise ValueError("per_tool_max_chars keys must be non-empty.")
+        if isinstance(limit, bool) or not isinstance(limit, int):
+          raise TypeError(
+              f"per_tool_max_chars[{tool_key!r}] must be an int, "
+              f"got {type(limit).__name__}."
+          )
+        if limit <= 0:
+          raise ValueError(
+              f"per_tool_max_chars[{tool_key!r}] must be positive, got {limit}."
+          )
     if max_artifact_bytes is not None:
       if isinstance(max_artifact_bytes, bool) or not isinstance(
           max_artifact_bytes, int
@@ -705,23 +736,35 @@ class ToolOutputClippingPlugin(BasePlugin):
 
     super().__init__(name)
     self._max_chars = max_chars
+    self._per_tool_max_chars: dict[str, int] = (
+        dict(per_tool_max_chars) if per_tool_max_chars is not None else {}
+    )
     self._strategy: _ClippingStrategy = strategy
     self._head_ratio = head_ratio
     self._tool_names = frozenset(tool_names) if tool_names is not None else None
     excluded = set(excluded_tool_names) if excluded_tool_names else set()
     if save_to_artifact and (
-        self._tool_names is None
-        or _LOAD_ARTIFACTS_TOOL_NAME not in self._tool_names
+        (
+            self._tool_names is None
+            or _LOAD_ARTIFACTS_TOOL_NAME not in self._tool_names
+        )
+        and _LOAD_ARTIFACTS_TOOL_NAME not in self._per_tool_max_chars
     ):
       excluded.add(_LOAD_ARTIFACTS_TOOL_NAME)
     self._excluded_tool_names = frozenset(excluded)
     self._save_to_artifact = save_to_artifact
     self._max_artifact_bytes = max_artifact_bytes
 
+  def _max_chars_for_tool(self, tool_name: str) -> int:
+    """Returns the effective character budget for `tool_name`."""
+    return self._per_tool_max_chars.get(tool_name, self._max_chars)
+
   def _should_clip_tool(self, tool_name: str) -> bool:
     """Returns whether `tool_name` is eligible for output clipping."""
     if tool_name in self._excluded_tool_names:
       return False
+    if tool_name in self._per_tool_max_chars:
+      return True
     if self._tool_names is not None and tool_name not in self._tool_names:
       return False
     return True
@@ -808,17 +851,21 @@ class ToolOutputClippingPlugin(BasePlugin):
 
     Returns:
       A clipped `dict` replacing the tool response when the serialized result
-      exceeds `max_chars`, or `None` when the result is within budget, excluded,
-      a `ComputerUseTool` response, or a media-only `types.Part`. Returning a
-      non-`None` dict short-circuits subsequent plugins and agent-level
-      `after_tool_callback`s.
+      exceeds `max_chars` (or the tool's override in `per_tool_max_chars`), or
+      `None` when the result is within budget, excluded, a `ComputerUseTool`
+      response, or a media-only `types.Part`. Returning a non-`None` dict
+      short-circuits subsequent plugins and agent-level `after_tool_callback`s.
     """
     del tool_args  # Unused.
     if _is_media_part(result):
       return None
     if not self._should_clip_tool(tool.name):
       return None
-    if _is_computer_use_tool(tool) and self._tool_names is None:
+    if (
+        _is_computer_use_tool(tool)
+        and self._tool_names is None
+        and tool.name not in self._per_tool_max_chars
+    ):
       return None
 
     is_bare_sequence = isinstance(result, (list, tuple))
@@ -829,7 +876,8 @@ class ToolOutputClippingPlugin(BasePlugin):
     else:
       return None
 
-    if not _exceeds_budget(working, self._max_chars):
+    max_chars = self._max_chars_for_tool(tool.name)
+    if not _exceeds_budget(working, max_chars):
       return None
 
     artifact_source = working
@@ -854,11 +902,11 @@ class ToolOutputClippingPlugin(BasePlugin):
           ),
       }
     # Reserve space for artifact metadata before clipping so the combined
-    # response still respects `self._max_chars`.
+    # response still respects `max_chars`.
     artifact_overhead = (
         len(_serialize_json(artifact_meta)) if artifact_meta else 0
     )
-    clip_budget = max(1, self._max_chars - artifact_overhead)
+    clip_budget = max(1, max_chars - artifact_overhead)
 
     clipped = _clip_value(
         working, clip_budget, self._strategy, self._head_ratio
@@ -866,9 +914,7 @@ class ToolOutputClippingPlugin(BasePlugin):
     if isinstance(clipped, dict) and artifact_meta:
       clipped.update(artifact_meta)
 
-    if not isinstance(clipped, dict) or _exceeds_budget(
-        clipped, self._max_chars
-    ):
+    if not isinstance(clipped, dict) or _exceeds_budget(clipped, max_chars):
       # Fallback for pathological dicts (e.g. thousands of tiny keys) that
       # cannot fit under `max_chars` via per-field clipping alone.
       serialized = _serialize_json(working)
@@ -889,7 +935,7 @@ class ToolOutputClippingPlugin(BasePlugin):
             candidate_preview = {**preview, key: val}
             if (
                 _measured_json_len(candidate_preview) + len('"output": ""') + 4
-                <= self._max_chars
+                <= max_chars
             ):
               preview[key] = val
       # Clip `serialized` to fit the remaining budget in `preview["output"]`
@@ -897,7 +943,7 @@ class ToolOutputClippingPlugin(BasePlugin):
       # Parts outside the text budget so `_preserved_media` does not consume
       # text budget.
       base_overhead = _measured_json_len(preview) + len(', "output": ')
-      output_budget = max(2, self._max_chars - base_overhead)
+      output_budget = max(2, max_chars - base_overhead)
       preview["output"] = _clip_json_string(
           serialized, output_budget, self._strategy, self._head_ratio
       )
