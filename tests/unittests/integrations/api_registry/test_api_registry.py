@@ -31,10 +31,12 @@ from google.adk.tools.mcp_tool.mcp_session_manager import MCPSessionManager
 from google.adk.tools.mcp_tool.mcp_session_manager import StreamableHTTPConnectionParams
 from google.adk.tools.mcp_tool.mcp_toolset import McpToolset
 from google.adk.utils._google_client_headers import merge_tracking_headers
+from google.adk.utils.agent_info import get_tools_info
 import google.auth.credentials
 import google.oauth2.credentials
 from mcp import ClientSession
 from mcp.types import ListToolsResult
+from mcp.types import Tool
 import pytest
 import requests
 
@@ -614,6 +616,34 @@ class TestApiRegistryAuthRefresh:
     assert creds.refresh_calls == 0
     sent = [c.kwargs["headers"] for c in mock_create_session.call_args_list]
     assert sent == [{"Authorization": "Bearer cached-token"}] * 3
+
+  async def test_metadata_tool_listing_attaches_adc_headers(
+      self, mock_create_session: AsyncMock
+  ):
+    """Contextless metadata listing still authenticates Google MCP servers."""
+    creds = _FakeCredentials(
+        token="cached-token",
+        expiry=_naive_utc_now() + datetime.timedelta(hours=1),
+    )
+    _, toolset = _build_api_registry_and_toolset(creds)
+    mock_create_session.return_value.list_tools.return_value = ListToolsResult(
+        tools=[
+            Tool(
+                name="list_widgets",
+                description="List widgets",
+                inputSchema={"type": "object", "properties": {}},
+            )
+        ]
+    )
+
+    tools = await get_tools_info([toolset])
+
+    assert [tool.function_declarations[0].name for tool in tools] == [
+        "list_widgets"
+    ]
+    mock_create_session.assert_awaited_once_with(
+        headers={"Authorization": "Bearer cached-token"}
+    )
 
   async def test_expired_credentials_renewed_across_mcp_calls(
       self, context: ReadonlyContext, mock_create_session: AsyncMock
