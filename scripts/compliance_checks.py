@@ -18,6 +18,8 @@
 This script is used as a pre-commit hook and in CI to enforce coding standards.
 """
 
+from __future__ import annotations
+
 import argparse
 import ast
 import os

@@ -17,6 +17,7 @@ from abc import ABC
 from collections.abc import Awaitable
 from typing import Any
 from typing import ClassVar
+from typing import Optional
 
 from pydantic import BaseModel
 
@@ -95,6 +96,7 @@ class Evaluator(ABC):
       actual_invocations: list[Invocation],
       expected_invocations: list[Invocation] | None = None,
       conversation_scenario: ConversationScenario | None = None,
+      session: Optional["Session"] = None,
   ) -> EvaluationResult | Awaitable[EvaluationResult]:
     """Returns EvaluationResult after performing evaluations using actual and expected invocations.
 
@@ -115,5 +117,7 @@ class Evaluator(ABC):
         invocation is the same.
       conversation_scenario: An optional conversation scenario for multi-turn
         conversations.
+      session: An optional session for richer evaluation (e.g. history for
+        compliance auditing).
     """
     raise NotImplementedError()
