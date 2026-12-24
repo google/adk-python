@@ -40,6 +40,22 @@ class TrajectoryEvaluatorMetricInfoProvider(MetricInfoProvider):
     )
 
 
+class ToolTrajectoryF1MetricInfoProvider(MetricInfoProvider):
+  """Metric info provider for tool trajectory F1."""
+
+  def get_metric_info(self) -> MetricInfo:
+    return MetricInfo(
+        metric_name=PrebuiltMetrics.TOOL_TRAJECTORY_F1.value,
+        description=(
+            "Mean per-invocation F1 score for one-to-one matches between actual"
+            " and expected tool calls. Missing and extra calls lower the score."
+        ),
+        metric_value_info=MetricValueInfo(
+            interval=Interval(min_value=0.0, max_value=1.0)
+        ),
+    )
+
+
 class ToolParameterMatchEvaluatorMetricInfoProvider(MetricInfoProvider):
   """Metric info provider for tool parameter matching."""
 

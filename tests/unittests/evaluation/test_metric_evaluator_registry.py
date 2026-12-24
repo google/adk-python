@@ -47,6 +47,7 @@ from google.adk.evaluation.metric_evaluator_registry import RubricBasedMultiTurn
 from google.adk.evaluation.metric_evaluator_registry import RubricBasedToolUseV1EvaluatorMetricInfoProvider
 from google.adk.evaluation.metric_evaluator_registry import SafetyEvaluatorV1MetricInfoProvider
 from google.adk.evaluation.metric_evaluator_registry import ToolParameterMatchEvaluatorMetricInfoProvider
+from google.adk.evaluation.metric_evaluator_registry import ToolTrajectoryF1MetricInfoProvider
 from google.adk.evaluation.metric_evaluator_registry import TrajectoryEvaluator
 from google.adk.evaluation.metric_evaluator_registry import TrajectoryEvaluatorMetricInfoProvider
 from google.adk.evaluation.metric_info_providers import InferenceCallCountV1MetricInfoProvider
@@ -804,6 +805,7 @@ class TestMetricInfoProviders:
         provider.get_metric_info().metric_name
         for provider in [
             TrajectoryEvaluatorMetricInfoProvider(),
+            ToolTrajectoryF1MetricInfoProvider(),
             ToolParameterMatchEvaluatorMetricInfoProvider(),
             ResponseEvaluatorMetricInfoProvider(
                 PrebuiltMetrics.RESPONSE_EVALUATION_SCORE.value
