@@ -40,10 +40,10 @@ from a2a.types import TaskStatus as A2ATaskStatus
 from a2a.types import TaskStatusUpdateEvent
 
 try:
-  from a2a.utils.constants import PROTOCOL_VERSION_CURRENT
+  from a2a.utils.constants import PROTOCOL_VERSION_1_0
   from a2a.utils.constants import VERSION_HEADER
 except ImportError:
-  PROTOCOL_VERSION_CURRENT = "1.0"
+  PROTOCOL_VERSION_1_0 = "1.0"
   VERSION_HEADER = "A2A-Version"
 from fastapi.openapi.models import APIKey as APIKeyScheme
 from fastapi.openapi.models import APIKeyIn
@@ -683,8 +683,7 @@ class TestRemoteA2aAgentResolution:
       )
       if _compat.IS_A2A_V1:
         assert (
-            agent._httpx_client.headers[VERSION_HEADER]
-            == PROTOCOL_VERSION_CURRENT
+            agent._httpx_client.headers[VERSION_HEADER] == PROTOCOL_VERSION_1_0
         )
       assert factory._config.httpx_client is None
     finally:
