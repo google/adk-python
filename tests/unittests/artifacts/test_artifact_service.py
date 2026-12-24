@@ -4183,6 +4183,39 @@ async def test_gcs_list_versions_skips_blobs_without_a_version_suffix() -> None:
 
 
 @pytest.mark.asyncio  # type: ignore[untyped-decorator]
+async def test_gcs_list_artifact_keys_skips_blobs_without_a_version_suffix() -> (
+    None
+):
+  """GcsArtifactService lists only keys that have at least one version."""
+  service = mock_gcs_artifact_service()  # type: ignore[no-untyped-call]
+  scope = {"app_name": "app", "user_id": "user1", "session_id": "sess1"}
+  for filename in ("quarter/report.txt", "user:profile.json"):
+    for _ in range(2):
+      await service.save_artifact(
+          **scope, filename=filename, artifact=types.Part.from_text(text="v")
+      )
+  for stray_name in (
+      "app/user1/sess1/stray.txt",
+      "app/user1/sess1/quarter/raw.csv",
+      "app/user1/sess1/quarter/empty/",
+      "app/user1/sess1/invalid/notes.txt",
+      "app/user1/user/stray.txt",
+      "app/user1/user/user:profile.json/latest",
+      "app/user1/user/exports/",
+  ):
+    service.bucket.blob(stray_name).upload_from_string(b"")
+
+  keys = await service.list_artifact_keys(**scope)
+
+  assert keys == ["quarter/report.txt", "user:profile.json"]
+  for key in keys:
+    assert await service.list_versions(**scope, filename=key) == [0, 1]
+  assert await service.list_artifact_keys(app_name="app", user_id="user1") == [
+      "user:profile.json"
+  ]
+
+
+@pytest.mark.asyncio  # type: ignore[untyped-decorator]
 async def test_gcs_load_artifact_returns_none_for_missing_version() -> None:
   """GcsArtifactService returns None instead of surfacing a storage 404."""
   service = mock_gcs_artifact_service()  # type: ignore[no-untyped-call]
