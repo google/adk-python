@@ -50,6 +50,7 @@ from pydantic import BaseModel
 from pydantic import Field
 from pydantic import model_validator
 from pydantic import PrivateAttr
+from pydantic_core import to_jsonable_python
 from typing_extensions import override
 
 from . import _prompt_cache
@@ -776,7 +777,7 @@ def _part_to_message_block(
     ):
       result = response_data["result"]
       if isinstance(result, (dict, list)):
-        content = json.dumps(result)
+        content = _tool_result_to_json(result)
       else:
         content = str(result)
     elif response_data:
@@ -784,7 +785,7 @@ def _part_to_message_block(
       # returning arbitrary key structures (e.g. load_skill returning
       # {"skill_name", "instructions", "frontmatter"}) are not silently
       # dropped.
-      content = json.dumps(response_data)
+      content = _tool_result_to_json(response_data)
 
     # A tool can attach media alongside the serializable part of its result.
     # It travels in a dedicated field, so it has to be mapped over explicitly
@@ -953,6 +954,26 @@ def _content_to_message_param(
       "role": role,
       "content": message_block,
   }
+
+
+def _tool_result_to_json(value: dict[str, Any] | list[Any]) -> str:
+  """Serializes a tool result as JSON text for a ``tool_result`` block.
+
+  Tools can return values the json module cannot encode, such as dates,
+  Decimals or Pydantic models. Those are converted by Pydantic, with bytes as
+  base64. Results that json can encode are sent unchanged.
+  """
+  try:
+    return json.dumps(value)
+  except TypeError:
+    return json.dumps(
+        to_jsonable_python(
+            value,
+            by_alias=False,
+            bytes_mode="base64",
+            serialize_unknown=True,
+        )
+    )
 
 
 def part_to_message_block(
