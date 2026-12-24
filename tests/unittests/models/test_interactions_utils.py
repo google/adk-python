@@ -39,6 +39,7 @@ from google.genai import interactions
 from google.genai import types
 from google.genai import version as genai_version
 from google.genai.interactions import CodeExecutionResultStep
+from google.genai.interactions import ErrorEvent
 from google.genai.interactions import FunctionCallStep
 from google.genai.interactions import FunctionResultStep
 from google.genai.interactions import ImageContent
@@ -57,6 +58,7 @@ from google.genai.interactions import TextContent
 from google.genai.interactions import ThoughtStep
 from google.genai.interactions import UnknownStepDeltaData
 from google.genai.interactions import Usage
+from google.genai.interactions import UserInputStep
 import pytest
 
 
@@ -5343,6 +5345,81 @@ class TestBuildInteractionsResponseLog:
 
     assert '  function_call: get_weather({"city": "London"})' in log
 
+  def test_model_output_step_logs_text(self):
+    """Final answer text is nested in a model_output step."""
+    interaction = Interaction(
+        id='interaction_1',
+        status='completed',
+        steps=[
+            ModelOutputStep(
+                type='model_output',
+                content=[TextContent(type='text', text='A short reply.')],
+            )
+        ],
+    )
+
+    log = interactions_utils.build_interactions_response_log(interaction)
+
+    assert 'text: "A short reply."' in log
+    assert 'model_output: ...' not in log
+
+  def test_model_output_step_logs_multiple_text_parts_in_order(self):
+    interaction = Interaction(
+        id='interaction_1',
+        status='completed',
+        steps=[
+            ModelOutputStep(
+                type='model_output',
+                content=[
+                    TextContent(type='text', text='First part.'),
+                    TextContent(type='text', text='Second part.'),
+                ],
+            )
+        ],
+    )
+
+    log = interactions_utils.build_interactions_response_log(interaction)
+
+    assert log.index('First part.') < log.index('Second part.')
+
+  def test_model_output_step_truncates_long_text(self):
+    interaction = Interaction(
+        id='interaction_1',
+        status='completed',
+        steps=[
+            ModelOutputStep(
+                type='model_output',
+                content=[TextContent(type='text', text='x' * 400)],
+            )
+        ],
+    )
+
+    log = interactions_utils.build_interactions_response_log(interaction)
+
+    limit = interactions_utils._MAX_LOGGED_TEXT_CHARS
+    assert 'text: "' + 'x' * limit + '..."' in log
+    assert 'x' * (limit + 1) not in log
+
+  def test_model_output_step_logs_non_text_content_by_type(self):
+    interaction = Interaction(
+        id='interaction_1',
+        status='completed',
+        steps=[
+            ModelOutputStep(
+                type='model_output',
+                content=[
+                    ImageContent(
+                        type='image', data='aGk=', mime_type='image/png'
+                    )
+                ],
+            )
+        ],
+    )
+
+    log = interactions_utils.build_interactions_response_log(interaction)
+
+    assert '  image: ...' in log
+
   @pytest.mark.parametrize(
       ('errors', 'expected_error_section'),
       [
@@ -5420,6 +5497,68 @@ class TestBuildInteractionsEventLog:
     assert (
         interactions_utils.build_interactions_event_log(event)
         == 'Interactions SSE Event: step.start []'
+    )
+
+  @pytest.mark.parametrize('status', ['completed', 'requires_action'])
+  def test_completed_event_reports_interaction_status(self, status):
+    """The completed event carries its status on the nested interaction."""
+    now = datetime.now(timezone.utc).isoformat()
+    event = InteractionCompletedEvent(
+        event_type='interaction.completed',
+        interaction=InteractionSseEventInteraction(
+            id='interaction_123', created=now, updated=now, status=status
+        ),
+    )
+
+    assert (
+        interactions_utils.build_interactions_event_log(event)
+        == f'Interactions SSE Event: interaction.completed [status: {status}]'
+    )
+
+  def test_status_update_event_reports_status(self):
+    event = InteractionStatusUpdate(
+        event_type='interaction.status_update',
+        interaction_id='interaction_123',
+        status='in_progress',
+    )
+
+    assert (
+        interactions_utils.build_interactions_event_log(event)
+        == 'Interactions SSE Event: interaction.status_update [status:'
+        ' in_progress]'
+    )
+
+  def test_error_event_reports_code_and_message(self):
+    """The error event nests its code and message under ``error``."""
+    event = ErrorEvent(
+        event_type='error',
+        error={
+            'code': 'gateway_timeout',
+            'message': 'Deadline expired before operation could complete.',
+        },
+    )
+
+    assert interactions_utils.build_interactions_event_log(event) == (
+        'Interactions SSE Event: error [error: gateway_timeout - Deadline'
+        ' expired before operation could complete.]'
+    )
+
+  @pytest.mark.parametrize(
+      'event',
+      [
+          ErrorEvent(event_type='error'),
+          MagicMock(
+              event_type='interaction.error',
+              id=None,
+              error=None,
+              code=None,
+              message=None,
+          ),
+      ],
+  )
+  def test_error_event_without_details_reports_unknown(self, event):
+    assert interactions_utils.build_interactions_event_log(event) == (
+        f'Interactions SSE Event: {event.event_type} [error: unknown - unknown]'
     )
 
 
@@ -5753,3 +5892,321 @@ class TestCreateInteractionsWaitsForPending:
     assert not api_client.get_calls
     assert len(responses) == 1
     assert responses[0].content.parts[0].text == 'Sunny in Tokyo.'
+
+
+class TestDebugLogGuards:
+  """Debug log builders run only when DEBUG logging is enabled."""
+
+  @pytest.mark.parametrize(
+      ('level', 'builds_logs'), [(logging.INFO, False), (logging.DEBUG, True)]
+  )
+  async def test_streaming_request_and_event_logs_are_built_only_at_debug(
+      self, monkeypatch, caplog, level, builds_logs
+  ):
+    request_log = MagicMock(
+        wraps=interactions_utils.build_interactions_request_log
+    )
+    event_log = MagicMock(wraps=interactions_utils.build_interactions_event_log)
+    monkeypatch.setattr(
+        interactions_utils, 'build_interactions_request_log', request_log
+    )
+    monkeypatch.setattr(
+        interactions_utils, 'build_interactions_event_log', event_log
+    )
+    events = [
+        StepDelta(index=0, delta=interactions.TextDelta(text='Hello')),
+        StepDelta(index=0, delta=interactions.TextDelta(text=' world')),
+    ]
+    api_client = _FakeApiClient(events=events)
+    llm_request = LlmRequest(
+        model='gemini-2.5-flash',
+        contents=[
+            types.Content(role='user', parts=[types.Part.from_text(text='hi')])
+        ],
+    )
+
+    with caplog.at_level(level, logger=interactions_utils.logger.name):
+      await _drain(
+          interactions_utils.generate_content_via_interactions(
+              api_client, llm_request, stream=True
+          )
+      )
+
+    assert request_log.call_count == (1 if builds_logs else 0)
+    assert event_log.call_count == (len(events) if builds_logs else 0)
+    assert builds_logs == any(
+        'Interactions SSE Event: step.delta' in r.getMessage()
+        for r in caplog.records
+    )
+
+  @pytest.mark.parametrize(
+      ('level', 'builds_logs'), [(logging.INFO, False), (logging.DEBUG, True)]
+  )
+  async def test_create_and_poll_response_logs_are_built_only_at_debug(
+      self, monkeypatch, caplog, recorded_sleeps, level, builds_logs
+  ):
+    del recorded_sleeps
+    response_log = MagicMock(
+        wraps=interactions_utils.build_interactions_response_log
+    )
+    monkeypatch.setattr(
+        interactions_utils, 'build_interactions_response_log', response_log
+    )
+    api_client = _FakeApiClient(
+        interaction=_interaction_with_status('queued'),
+        poll_results=[
+            _interaction_with_status('completed', text='Sunny in Tokyo.')
+        ],
+    )
+
+    with caplog.at_level(level, logger=interactions_utils.logger.name):
+      await _drain(
+          interactions_utils._create_interactions(
+              api_client,
+              create_kwargs={'model': 'gemini-2.5-flash'},
+              stream=False,
+          )
+      )
+
+    # One response log for the create call and one for the final poll.
+    assert response_log.call_count == (2 if builds_logs else 0)
+
+
+_ECHO_SIGNATURE = base64.b64encode(b'sig-bytes').decode('utf-8')
+
+
+def _echoed_function_result() -> FunctionResultStep:
+  return FunctionResultStep(
+      type='function_result',
+      call_id='call_1',
+      name='get_weather',
+      result={'weather': 'sunny'},
+  )
+
+
+def _echoed_user_input(text: str) -> UserInputStep:
+  return UserInputStep(
+      type='user_input', content=[TextContent(type='text', text=text)]
+  )
+
+
+def _model_text(text: str) -> ModelOutputStep:
+  return ModelOutputStep(
+      type='model_output', content=[TextContent(type='text', text=text)]
+  )
+
+
+def _interaction_with_steps(
+    status: str, steps: list[object], *, interaction_id: str = 'int_polled'
+) -> Interaction:
+  now = datetime.now(timezone.utc).isoformat()
+  return Interaction(
+      id=interaction_id,
+      status=status,
+      created=now,
+      updated=now,
+      steps=steps,
+  )
+
+
+class TestPolledInteractionDropsEchoedInput:
+  """A polled interaction is converted without the request's input steps.
+
+  ``interactions.get`` lists the steps the request sent ahead of the model's
+  output. Converting the echoed ``function_result`` put a
+  ``function_response`` part on the model's reply, so the turn never read as
+  final and a deferred agent called the model until ``max_llm_calls``.
+  """
+
+  @pytest.mark.parametrize(
+      ('queued', 'steps', 'expected_parts'),
+      [
+          pytest.param(
+              True,
+              [
+                  _echoed_function_result(),
+                  ThoughtStep(type='thought', signature=_ECHO_SIGNATURE),
+                  _model_text('It is sunny.'),
+              ],
+              [
+                  types.Part(thought=True, thought_signature=b'sig-bytes'),
+                  types.Part(text='It is sunny.'),
+              ],
+              id='echoed_function_result',
+          ),
+          pytest.param(
+              True,
+              [
+                  _echoed_function_result(),
+                  _echoed_user_input('It is'),
+                  _echoed_user_input(' sunny.'),
+                  _model_text('Sunny in Tokyo.'),
+              ],
+              [types.Part(text='Sunny in Tokyo.')],
+              id='every_echoed_input_step',
+          ),
+          pytest.param(
+              True,
+              [
+                  _echoed_user_input('Weather in Tokyo?'),
+                  FunctionCallStep(
+                      type='function_call',
+                      id='call_1',
+                      name='get_weather',
+                      arguments={'city': 'Tokyo'},
+                  ),
+              ],
+              [
+                  types.Part(
+                      function_call=types.FunctionCall(
+                          id='call_1',
+                          name='get_weather',
+                          args={'city': 'Tokyo'},
+                      )
+                  )
+              ],
+              id='function_call_after_echoed_user_input',
+          ),
+          pytest.param(
+              True,
+              [
+                  ThoughtStep(type='thought', signature=_ECHO_SIGNATURE),
+                  _model_text('Sunny in Tokyo.'),
+              ],
+              [
+                  types.Part(thought=True, thought_signature=b'sig-bytes'),
+                  types.Part(text='Sunny in Tokyo.'),
+              ],
+              id='no_input_steps',
+          ),
+          # Only the polled read echoes the input, so a final create is kept.
+          pytest.param(
+              False,
+              [_echoed_function_result(), _model_text('Sunny in Tokyo.')],
+              [
+                  types.Part(
+                      function_response=types.FunctionResponse(
+                          id='call_1',
+                          name='get_weather',
+                          response={'weather': 'sunny'},
+                      )
+                  ),
+                  types.Part(text='Sunny in Tokyo.'),
+              ],
+              id='final_create_unfiltered',
+          ),
+      ],
+  )
+  async def test_keeps_only_model_output(
+      self, queued, steps, expected_parts, recorded_sleeps
+  ):
+    """Only the steps after the last echoed input step are converted."""
+    del recorded_sleeps
+    completed = _interaction_with_steps('completed', steps)
+    api_client = (
+        _FakeApiClient(
+            interaction=_interaction_with_status('queued'),
+            poll_results=[completed],
+        )
+        if queued
+        else _FakeApiClient(interaction=completed)
+    )
+
+    responses = await _drain(
+        interactions_utils._create_interactions(
+            api_client,
+            create_kwargs={'model': 'gemini-2.5-flash'},
+            stream=False,
+        )
+    )
+
+    assert len(api_client.get_calls) == int(queued)
+    assert len(responses) == 1
+    assert responses[0].content.parts == expected_parts
+
+  async def test_deferred_agent_finishes_after_a_tool_call(
+      self, recorded_sleeps
+  ):
+    """A deferred agent that calls one tool reaches a final response."""
+    del recorded_sleeps
+    # Arrange: every create is queued; get returns input + output.
+    client = MagicMock(spec=Client)
+    client.vertexai = False
+    client.aio.interactions.create = AsyncMock(
+        side_effect=[
+            _interaction_with_status('queued', interaction_id='int_1'),
+            _interaction_with_status('queued', interaction_id='int_2'),
+        ]
+    )
+    client.aio.interactions.get = AsyncMock(
+        side_effect=[
+            _interaction_with_steps(
+                'requires_action',
+                [
+                    _echoed_user_input('Weather in Tokyo?'),
+                    ThoughtStep(type='thought', signature=_ECHO_SIGNATURE),
+                    FunctionCallStep(
+                        type='function_call',
+                        id='call_1',
+                        name='get_weather',
+                        arguments={'city': 'Tokyo'},
+                    ),
+                ],
+                interaction_id='int_1',
+            ),
+            _interaction_with_steps(
+                'completed',
+                [
+                    _echoed_function_result(),
+                    ThoughtStep(type='thought', signature=_ECHO_SIGNATURE),
+                    _model_text('It is sunny.'),
+                ],
+                interaction_id='int_2',
+            ),
+        ]
+    )
+
+    def get_weather(city: str) -> dict[str, str]:
+      """Returns the weather in a city."""
+      del city
+      return {'weather': 'sunny'}
+
+    runner = InMemoryRunner(
+        agent=LlmAgent(
+            name='weather_agent',
+            model=Gemini(
+                model='gemini-2.5-flash',
+                use_interactions_api=True,
+                client=client,
+            ),
+            tools=[get_weather],
+        ),
+        app_name='weather_app',
+    )
+    session = await runner.session_service.create_session(
+        app_name='weather_app', user_id='user'
+    )
+
+    # Act.
+    events = [
+        event
+        async for event in runner.run_async(
+            user_id='user',
+            session_id=session.id,
+            new_message=types.Content(
+                role='user', parts=[types.Part(text='Weather in Tokyo?')]
+            ),
+            run_config=RunConfig(
+                streaming_mode=StreamingMode.NONE,
+                service_tier='deferred',
+                max_llm_calls=4,
+            ),
+        )
+    ]
+
+    # Assert: two model calls, and the last event is the final text answer.
+    assert client.aio.interactions.create.await_count == 2
+    assert events[-1].is_final_response()
+    assert [part.text for part in events[-1].content.parts if part.text] == [
+        'It is sunny.'
+    ]

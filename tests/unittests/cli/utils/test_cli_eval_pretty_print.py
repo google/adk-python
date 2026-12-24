@@ -327,6 +327,49 @@ def test_format_metric_cell():
   assert _format_metric_cell(tokens) == "1008 (in 844, out 164)"
 
 
+def test_format_and_pretty_print_ttft_cell(capsys):
+  """Formats and prints TTFT cells as seconds or n/a."""
+  ttft_key = PrebuiltMetrics.TIME_TO_FIRST_RESPONSE_TOKEN_V1.value
+
+  def make_metric(score):
+    return EvalMetricResult(
+        metric_name=ttft_key, score=score, eval_status=EvalStatus.INFORMATIONAL
+    )
+
+  for score, expected in (
+      (0.45, "0.45s"),
+      (0.0, "0.00s"),
+      (1.236, "1.24s"),
+      (None, "n/a"),
+  ):
+    metric = make_metric(score)
+    assert _format_metric_cell(metric) == expected
+    assert metric.eval_status == EvalStatus.INFORMATIONAL
+
+  inv = Invocation(
+      user_content=genai_types.Content(parts=[genai_types.Part(text="Hi")])
+  )
+  per_inv = [
+      EvalMetricResultPerInvocation(
+          actual_invocation=inv, eval_metric_results=[make_metric(score)]
+      )
+      for score in (0.45, None)
+  ]
+  pretty_print_eval_result(
+      EvalCaseResult(
+          eval_set_id="s",
+          eval_id="e",
+          final_eval_status=EvalStatus.PASSED,
+          overall_eval_metric_results=[make_metric(0.45)],
+          eval_metric_result_per_invocation=per_inv,
+          session_id="sid",
+      )
+  )
+  out = capsys.readouterr().out
+  assert "  time_to_first_response_token_v1: 0.45s\n" in out
+  assert "  time_to_first_response_token_v1: n/a\n" in out
+
+
 def test_invocation_details_are_vertical(capsys):
   """Each invocation prints one `label: value` line per field, aligned."""
   token_metric = EvalMetricResult(
