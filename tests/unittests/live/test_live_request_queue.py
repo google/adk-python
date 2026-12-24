@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import asyncio
 from unittest.mock import MagicMock
 from unittest.mock import patch
 
@@ -81,3 +82,45 @@ def test_send_without_close_request_leaves_queue_open():
   queue.send(LiveRequest(content=types.Content(parts=[])))
 
   assert queue.closed is False
+
+
+def test_maxsize_rejects_negative():
+  with pytest.raises(ValueError, match='maxsize'):
+    LiveRequestQueue(maxsize=-1)
+
+
+def test_bounded_queue_put_nowait_raises_when_full():
+  queue = LiveRequestQueue(maxsize=1)
+  queue.send(LiveRequest(content=types.Content(parts=[])))
+
+  with pytest.raises(asyncio.QueueFull):
+    queue.send(LiveRequest(content=types.Content(parts=[])))
+
+
+@pytest.mark.asyncio
+async def test_send_async_waits_until_space_available():
+  queue = LiveRequestQueue(maxsize=1)
+  await queue.send_async(LiveRequest(content=types.Content(parts=[])))
+
+  pending = asyncio.create_task(
+      queue.send_async(LiveRequest(content=types.Content(parts=[])))
+  )
+  await asyncio.sleep(0)
+  assert not pending.done()
+
+  first = await queue.get()
+  assert first.content is not None
+  await pending
+  second = await queue.get()
+  assert second.content is not None
+
+
+def test_close_succeeds_when_bounded_queue_is_full():
+  queue = LiveRequestQueue(maxsize=1)
+  queue.send(LiveRequest(content=types.Content(parts=[])))
+
+  queue.close()
+
+  assert queue.closed is True
+  assert queue._queue.qsize() == 1
+  assert queue._queue.get_nowait().close is True
