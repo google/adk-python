@@ -17,6 +17,8 @@
 from __future__ import annotations
 
 import base64
+from collections import defaultdict
+from collections import deque
 from collections.abc import AsyncGenerator
 from collections.abc import Awaitable
 from collections.abc import Callable
@@ -101,22 +103,40 @@ _ResponsesInputItem: TypeAlias = ResponseInputItemParam | EasyInputMessageParam
 class _CallIdSanitizer:
   """Maps invalid or missing function call IDs to stable Responses IDs."""
 
-  def __init__(self) -> None:
+  def __init__(self, contents: list[types.Content]) -> None:
+    # An explicit ID later in the request may have the fallback format.
+    self._reserved_ids = {
+        item.id
+        for content in contents
+        for part in content.parts or []
+        if (item := part.function_response or part.function_call) and item.id
+    }
     self._mapping: dict[str, str] = {}
+    self._pending_by_name: dict[str | None, deque[str]] = defaultdict(deque)
     self._next_fallback = 0
 
-  def sanitize(self, call_id: str | None) -> str:
-    if call_id and re.fullmatch(r'[a-zA-Z0-9_-]+', call_id):
-      return call_id
-    if not call_id:
+  def _new_fallback(self) -> str:
+    while True:
       fallback = f'call_adk_fallback_{self._next_fallback}'
       self._next_fallback += 1
-      return fallback
-    key = call_id
-    if key not in self._mapping:
-      self._mapping[key] = f'call_adk_fallback_{self._next_fallback}'
-      self._next_fallback += 1
-    return self._mapping[key]
+      if fallback not in self._reserved_ids:
+        return fallback
+
+  def sanitize(self, item: types.FunctionCall | types.FunctionResponse) -> str:
+    if item.id:
+      if re.fullmatch(r'[a-zA-Z0-9_-]+', item.id):
+        return item.id
+      if item.id not in self._mapping:
+        self._mapping[item.id] = self._new_fallback()
+      return self._mapping[item.id]
+
+    # Without IDs, match the oldest outstanding call for the same tool.
+    pending = self._pending_by_name[item.name]
+    if isinstance(item, types.FunctionResponse):
+      return pending.popleft() if pending else self._new_fallback()
+    fallback = self._new_fallback()
+    pending.append(fallback)
+    return fallback
 
 
 def _get_value(obj: object, key: str, default: Any = None) -> Any:
@@ -369,7 +389,7 @@ def _function_call_to_response_item(
 ) -> ResponseFunctionToolCallParam:
   return ResponseFunctionToolCallParam(
       type='function_call',
-      call_id=sanitizer.sanitize(function_call.id),
+      call_id=sanitizer.sanitize(function_call),
       name=function_call.name or '',
       arguments=json.dumps(function_call.args or {}),
   )
@@ -381,7 +401,7 @@ def _function_response_to_response_item(
 ) -> FunctionCallOutput:
   return FunctionCallOutput(
       type='function_call_output',
-      call_id=sanitizer.sanitize(function_response.id),
+      call_id=sanitizer.sanitize(function_response),
       output=_serialize_json_value(function_response.response),
   )
 
@@ -402,7 +422,7 @@ def _content_to_response_input_items(
 ) -> list[_ResponsesInputItem]:
   """Converts ADK Content into Responses API input items."""
   role = _role_to_responses_role(content.role)
-  sanitizer = sanitizer or _CallIdSanitizer()
+  sanitizer = sanitizer or _CallIdSanitizer([content])
   items: list[_ResponsesInputItem] = []
   message_parts: list[ResponseInputContentParam] = []
 
@@ -1263,8 +1283,9 @@ class OpenAIResponsesLlm(BaseLlm):
       self, llm_request: LlmRequest
   ) -> list[_ResponsesInputItem]:
     input_items: list[_ResponsesInputItem] = []
-    sanitizer = _CallIdSanitizer()
-    for content in llm_request.contents or []:
+    contents = llm_request.contents or []
+    sanitizer = _CallIdSanitizer(contents)
+    for content in contents:
       input_items.extend(_content_to_response_input_items(content, sanitizer))
     return input_items
 
