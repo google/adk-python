@@ -1670,6 +1670,12 @@ class AnthropicLlm(BaseLlm):
           for tool in function_declarations
       ]
     thinking = _build_anthropic_thinking_param(llm_request.config)
+    has_explicit_function_calling_config = bool(
+        function_declarations
+        and llm_request.config
+        and llm_request.config.tool_config
+        and llm_request.config.tool_config.function_calling_config
+    )
     tool_choice: anthropic_types.ToolChoiceParam | NotGiven = (
         _build_tool_choice(
             llm_request.config,
@@ -1677,7 +1683,7 @@ class AnthropicLlm(BaseLlm):
                 isinstance(thinking, dict) and thinking.get("type") == "enabled"
             ),
         )
-        if llm_request.tools_dict
+        if llm_request.tools_dict or has_explicit_function_calling_config
         else NOT_GIVEN
     )
     # A requested schema rides along as a tool, since forcing a call on a
