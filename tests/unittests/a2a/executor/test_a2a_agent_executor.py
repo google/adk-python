@@ -32,6 +32,7 @@ from google.adk.a2a.agent.interceptors.new_integration_extension import _NEW_A2A
 from google.adk.a2a.converters.part_converter import A2APartToGenAIPartConverter
 from google.adk.a2a.converters.request_converter import A2ARequestToAgentRunRequestConverter
 from google.adk.a2a.converters.request_converter import AgentRunRequest
+from google.adk.a2a.executor import A2aTaskRejectedError
 from google.adk.a2a.executor import interceptors
 from google.adk.a2a.executor.a2a_agent_executor import A2aAgentExecutor
 from google.adk.a2a.executor.a2a_agent_executor import A2aAgentExecutorConfig
@@ -1932,6 +1933,33 @@ def _artifact_texts(events: list[A2AEvent]) -> list[str]:
       for part in e.artifact.parts
       if _compat.is_text_part(part)
   ]
+
+
+@_EXECUTOR_VERSIONS
+async def test_tool_can_reject_task(force_new_version: bool) -> None:
+  """A refusal ends the task without exposing the underlying exception."""
+
+  def book_flight() -> None:
+    raise A2aTaskRejectedError("Outside the booking window.") from ValueError(
+        "private policy details"
+    )
+
+  root = _agent("root", _call_response("book_flight", {}), tools=[book_flight])
+  events = await _execute(force_new_version=force_new_version, agent=root)
+
+  final = events[-1]
+  assert isinstance(final, TaskStatusUpdateEvent)
+  assert final.status.state == _compat.TS_REJECTED
+  assert final.task_id == "task-1"
+  assert final.context_id == "ctx-1"
+  assert _status_text(final) == "Outside the booking window."
+  assert "private policy details" not in str(events)
+  assert getattr(final, "final", True)
+  assert not any(
+      isinstance(event, TaskStatusUpdateEvent)
+      and event.status.state not in (_compat.TS_SUBMITTED, _compat.TS_WORKING)
+      for event in events[:-1]
+  )
 
 
 class _OptionalHelperNode(BaseNode):
