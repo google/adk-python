@@ -15,6 +15,7 @@
 """Tests for the optional Bearer-token auth middleware."""
 
 from typing import Any
+from typing import get_type_hints
 from typing import List
 from typing import Optional
 from typing import Tuple
@@ -519,3 +520,9 @@ def test_api_server_trigger_routes_exempt_when_verifier_configured(
   response = client.post("/apps/test_app/trigger/pubsub")
   assert response.status_code == 401
   assert "Missing or malformed Authorization bearer token" in response.text
+
+
+def test_init_type_hints_resolve():
+  hints = get_type_hints(_BearerAuthMiddleware.__init__)
+
+  assert hints["token"] == (str | None)
