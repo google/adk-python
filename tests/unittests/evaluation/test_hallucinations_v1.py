@@ -182,6 +182,44 @@ contradicting_excerpt: Pears are blue fruits
     text = ""
     assert not _parse_validation_results(text)
 
+  def test_parse_validation_results_markdown_bullets_and_bold_headers(self):
+    """Handles markdown bullets, bold headers, blank lines, and multiline fields."""
+    text = """* sentence: Apples are red.
+* label: **`supported`**
+
+* rationale: Line one.
+Line two.
+* supporting_excerpt: Apples are red fruits.
+* contradicting_excerpt: null
+
+- **sentence**: Bananas are green.
+- **label:** **contradictory**
+- **rationale**: The context states bananas are yellow.
+- **supporting_excerpt**: null
+- **contradicting_excerpt**: Bananas are yellow fruits.
+"""
+    assert _parse_validation_results(text) == [
+        {
+            "sentence": "Apples are red.",
+            "label": "**`supported`**",
+            "rationale": "Line one.\nLine two.",
+            "supporting_excerpt": "Apples are red fruits.",
+            "contradicting_excerpt": None,
+        },
+        {
+            "sentence": "Bananas are green.",
+            "label": "**contradictory**",
+            "rationale": "The context states bananas are yellow.",
+            "supporting_excerpt": None,
+            "contradicting_excerpt": "Bananas are yellow fruits.",
+        },
+    ]
+
+  def test_parse_validation_results_requires_label_header(self):
+    """Ignores incomplete blocks that mention sentence: without a label:."""
+    text = "sentence: Apples are red.\nNo label field here."
+    assert _parse_validation_results(text) == []
+
 
 class TestEvaluateNlResponse:
   """Test cases for _evaluate_nl_response method."""
@@ -300,6 +338,29 @@ contradicting_excerpt: e2
     assert score == 0.5
 
   @pytest.mark.asyncio
+  async def test_evaluate_nl_response_markdown_bullets_and_bold_labels(
+      self, hallucinations_metric, mocker
+  ):
+    """Scores prompt-formatted bulleted blocks with bold/backtick labels."""
+    score = await self._score_validator_reply(
+        hallucinations_metric,
+        mocker,
+        """* sentence: S1.
+* label: **`supported`**
+* rationale: r1
+* supporting_excerpt: e1
+* contradicting_excerpt: null
+
+* sentence: S2.
+* label: **contradictory**
+* rationale: r2
+* supporting_excerpt: null
+* contradicting_excerpt: e2
+""",
+    )
+    assert score == 0.5
+
+  @pytest.mark.asyncio
   async def test_evaluate_nl_response_accepts_backticked_labels(
       self, hallucinations_metric, mocker
   ):
@@ -318,6 +379,29 @@ label: `contradictory`
 rationale: r2
 supporting_excerpt: null
 contradicting_excerpt: e2
+""",
+    )
+    assert score == 0.5
+
+  @pytest.mark.asyncio
+  async def test_evaluate_nl_response_markdown_bullets_and_bold_labels(
+      self, hallucinations_metric, mocker
+  ):
+    """Scores prompt-formatted bulleted blocks with bold/backtick labels."""
+    score = await self._score_validator_reply(
+        hallucinations_metric,
+        mocker,
+        """* sentence: S1.
+* label: **`supported`**
+* rationale: r1
+* supporting_excerpt: e1
+* contradicting_excerpt: null
+
+* sentence: S2.
+* label: **contradictory**
+* rationale: r2
+* supporting_excerpt: null
+* contradicting_excerpt: e2
 """,
     )
     assert score == 0.5
