@@ -16,10 +16,66 @@
 
 from __future__ import annotations
 
+import inspect
 from typing import Any
+from typing import Callable
 
+from ..utils._callable_utils import unwrap_callable
+from ..utils._sync_runner import invoke_callable
+from ..utils.context_utils import find_context_parameter
 from .base_tool import BaseTool
 from .tool_context import ToolContext
+
+
+async def check_require_confirmation(
+    require_confirmation: bool | Callable[..., Any],
+    *,
+    args: dict[str, Any],
+    tool_context: ToolContext,
+) -> bool:
+  """Resolves a `require_confirmation` setting for one call.
+
+  A callable is called with the call's arguments it declares, plus the tool
+  context under the parameter annotated with a context type or named
+  `tool_context`.
+  """
+  if not callable(require_confirmation):
+    return bool(require_confirmation)
+
+  args_to_call = args.copy()
+  try:
+    signature = inspect.signature(require_confirmation)
+  except (ValueError, TypeError):
+    pass
+  else:
+    valid_params = set(signature.parameters)
+    has_kwargs = any(
+        param.kind == inspect.Parameter.VAR_KEYWORD
+        for param in signature.parameters.values()
+    )
+    context_param = (
+        find_context_parameter(require_confirmation) or 'tool_context'
+    )
+    if context_param in valid_params or has_kwargs:
+      args_to_call[context_param] = tool_context
+    if not has_kwargs:
+      args_to_call = {
+          key: value
+          for key, value in args_to_call.items()
+          if key in valid_params
+      }
+    try:
+      signature.bind(**args_to_call)
+    except TypeError:
+      # Hold a call missing an argument the predicate requires.
+      return True
+  return bool(
+      await invoke_callable(
+          require_confirmation,
+          args_to_call,
+          unwrapped=unwrap_callable(require_confirmation),
+      )
+  )
 
 
 async def apply_confirmation_gate(

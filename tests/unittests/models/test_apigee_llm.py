@@ -37,6 +37,7 @@ from google.genai import types
 from google.genai.types import Content
 from google.genai.types import Part
 import httpx
+from jsonschema import Draft202012Validator
 import pytest
 
 BASE_MODEL_ID = 'gemini-2.5-flash'
@@ -1202,6 +1203,79 @@ def test_parse_response_usage_metadata() -> None:
   assert usage_metadata.thoughts_token_count == 4
 
 
+def test_parse_response_usage_metadata_cached_and_reasoning() -> None:
+  """Non-stream response maps reasoning and cached prompt tokens."""
+  client = CompletionsHTTPClient(base_url='http://test')
+  response_dict = {
+      'choices': [{
+          'message': {'role': 'assistant', 'content': 'hello'},
+          'finish_reason': 'stop',
+      }],
+      'usage': {
+          'prompt_tokens': 100,
+          'completion_tokens': 400,
+          'total_tokens': 500,
+          'completion_tokens_details': {'reasoning_tokens': 300},
+          'prompt_tokens_details': {'cached_tokens': 64},
+      },
+  }
+  llm_response = client._parse_response(response_dict)
+  usage_metadata = llm_response.usage_metadata
+  assert usage_metadata is not None
+  assert usage_metadata.thoughts_token_count == 300
+  assert usage_metadata.cached_content_token_count == 64
+
+
+def test_stream_chunk_usage_metadata_carries_reasoning_and_cached() -> None:
+  """Streamed final chunk carries reasoning and cached prompt tokens."""
+  handler = ChatCompletionsResponseHandler()
+  chunk = {
+      'model': 'test-model',
+      'choices': [{'delta': {'content': 'hi'}, 'finish_reason': 'stop'}],
+      'usage': {
+          'prompt_tokens': 100,
+          'completion_tokens': 400,
+          'total_tokens': 500,
+          'completion_tokens_details': {'reasoning_tokens': 300},
+          'prompt_tokens_details': {'cached_tokens': 64},
+      },
+  }
+  responses = list(handler.process_chunk(chunk))
+  usage_metadata = responses[-1].usage_metadata
+  assert usage_metadata is not None
+  assert usage_metadata.thoughts_token_count == 300
+  assert usage_metadata.cached_content_token_count == 64
+
+
+def test_parse_response_usage_metadata_keeps_reported_zero() -> None:
+  """A reported zero is kept; an unreported detail stays None."""
+  client = CompletionsHTTPClient(base_url='http://test')
+  response_dict = {
+      'choices': [{
+          'message': {'role': 'assistant', 'content': 'hello'},
+          'finish_reason': 'stop',
+      }],
+      'usage': {
+          'prompt_tokens': 10,
+          'completion_tokens': 5,
+          'total_tokens': 15,
+          'completion_tokens_details': {'reasoning_tokens': 0},
+          'prompt_tokens_details': {'cached_tokens': 0},
+      },
+  }
+  usage_metadata = client._parse_response(response_dict).usage_metadata
+  assert usage_metadata is not None
+  assert usage_metadata.thoughts_token_count == 0
+  assert usage_metadata.cached_content_token_count == 0
+
+  del response_dict['usage']['completion_tokens_details']
+  del response_dict['usage']['prompt_tokens_details']
+  usage_metadata = client._parse_response(response_dict).usage_metadata
+  assert usage_metadata is not None
+  assert usage_metadata.thoughts_token_count is None
+  assert usage_metadata.cached_content_token_count is None
+
+
 @pytest.mark.asyncio
 @mock.patch('google.genai.Client')
 async def test_api_client_passes_credentials_when_provided(
@@ -1367,6 +1441,32 @@ def test_construct_payload_rejects_non_genai_tools() -> None:
   client = CompletionsHTTPClient(base_url='http://test')
   with pytest.raises(TypeError, match='require google.genai.types.Tool'):
     client._construct_payload(request, stream=False)
+
+
+def test_construct_payload_nullable_response_schema_accepts_null() -> None:
+  """A nullable response schema property accepts null in response_format."""
+  client = CompletionsHTTPClient(base_url='http://test')
+  request = LlmRequest(
+      model='apigee/openai/gpt-4o',
+      contents=[],
+      config=types.GenerateContentConfig(
+          response_schema=types.Schema(
+              type=types.Type.OBJECT,
+              properties={
+                  'city': types.Schema(type=types.Type.STRING, nullable=True)
+              },
+          )
+      ),
+  )
+
+  payload = client._construct_payload(request, stream=False)
+
+  schema = payload['response_format']['json_schema']['schema']
+  validator = Draft202012Validator(schema)
+  assert validator.is_valid({'city': None})
+  assert validator.is_valid({'city': 'Paris'})
+  assert not validator.is_valid({'city': 7})
+  assert 'nullable' not in schema['properties']['city']
 
 
 def test_content_conversion_rejects_unnamed_function_call() -> None:

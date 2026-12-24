@@ -28,8 +28,8 @@ from ..events._rewind_events import get_active_events
 from ..events.event import Event
 from ..flows.llm_flows.core._resume import decide_resume_action
 from ..flows.llm_flows.core._resume import ResumeRoute
-from ..flows.llm_flows.extensions._agent_transfer import _get_transfer_targets
-from ..flows.llm_flows.tools._functions import _collect_function_call_ids
+from ..flows.llm_flows.extensions._agent_transfer import get_transfer_targets
+from ..flows.llm_flows.tools._functions import collect_function_call_ids
 from ..flows.llm_flows.tools._functions import find_matching_function_call
 from ..utils._agent_mode import DELEGATED_TASK_MODES
 
@@ -99,7 +99,7 @@ def can_transfer_between_agents(root: Any) -> bool:
     sub_agents = getattr(agent, "sub_agents", None)
     if not isinstance(sub_agents, list):
       continue
-    if hasattr(agent, "disallow_transfer_to_parent") and _get_transfer_targets(
+    if hasattr(agent, "disallow_transfer_to_parent") and get_transfer_targets(
         agent
     ):
       return True
@@ -242,7 +242,7 @@ def find_agent_to_run(
         source := root_agent.find_agent(event.author)
     ):
       target = next(
-          (a for a in _get_transfer_targets(source) if a.name == target_name),
+          (a for a in get_transfer_targets(source) if a.name == target_name),
           None,
       )
       if target is not None and is_transferable_across_agent_tree(target):
@@ -303,7 +303,7 @@ def restore_branch_from_history(
 
   live_events = get_active_events(invocation_context.session.events)
   expected_static_path = find_static_node_path(root, node)
-  tool_call_ids = _collect_function_call_ids(live_events)
+  tool_call_ids = collect_function_call_ids(live_events)
   for event in reversed(live_events):
     if invocation_id is not None and event.invocation_id != invocation_id:
       continue

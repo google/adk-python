@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+import copy
 from types import MappingProxyType
 from unittest import mock
 
@@ -36,6 +37,34 @@ from ._sdk_compat import field
 
 class TestAdkToMcpToolType:
   """Tests for adk_to_mcp_tool_type function."""
+
+  @pytest.mark.parametrize("json_schema_enabled", [False, True])
+  @pytest.mark.parametrize(
+      "arguments",
+      [
+          {"query": None, "related_queries": ["rice"]},
+          {"query": "rice", "related_queries": [None]},
+          {"query": "rice", "related_queries": ["soup"]},
+      ],
+  )
+  def test_function_tool_nullable_arguments_remain_valid(
+      self, env_variables, json_schema_enabled, arguments
+  ):
+    """MCP clients accept null wherever the exported function allows it."""
+
+    def lookup(query: str | None, related_queries: list[str | None]) -> str:
+      """Look up records, optionally without a search query."""
+      return query or "all"
+
+    with temporary_feature_override(
+        FeatureName.JSON_SCHEMA_FOR_FUNC_DECL, json_schema_enabled
+    ):
+      result = adk_to_mcp_tool_type(FunctionTool(lookup))
+    validator = Draft202012Validator(field(result, "inputSchema"))
+
+    validator.validate(arguments)
+    assert not validator.is_valid({"query": 7, "related_queries": []})
+    assert not validator.is_valid({"query": "rice", "related_queries": [7]})
 
   @pytest.mark.parametrize("json_schema_enabled", [False, True])
   @pytest.mark.parametrize("record_id", ["record-7", 7])
@@ -76,6 +105,158 @@ class TestAdkToMcpToolType:
     assert result.name == "test_tool"
     assert result.description == "Test tool"
     assert field(result, "inputSchema") == {"type": "object", "properties": {}}
+
+  def test_nullable_json_schema_preserves_data_and_source(self):
+    """Schema conversion leaves user defaults and the declaration intact."""
+    schema = {
+        "type": "object",
+        "properties": {
+            "payload": {
+                "type": "object",
+                "nullable": True,
+                "default": {"nullable": True, "type": "STRING"},
+                "properties": {"nullable": {"type": "boolean"}},
+            },
+            "flag": {"type": "boolean", "nullable": False},
+            "note": {
+                "type": "STRING",
+                "nullable": True,
+                "default": None,
+                "enum": ["a"],
+            },
+        },
+    }
+    original = copy.deepcopy(schema)
+    mock_tool = mock.Mock(spec=BaseTool)
+    mock_tool.name = "store"
+    mock_tool.description = "Store a payload"
+    declaration = types.FunctionDeclaration(parameters_json_schema=schema)
+    mock_tool._get_declaration.return_value = declaration
+
+    result = adk_to_mcp_tool_type(mock_tool)
+    exported = field(result, "inputSchema")
+    validator = Draft202012Validator(exported)
+    validator.validate({"payload": None})
+    validator.validate({"payload": {"nullable": False}})
+    assert exported["properties"] == {
+        "payload": {
+            "type": ["object", "null"],
+            "default": {"nullable": True, "type": "STRING"},
+            "properties": {"nullable": {"type": "boolean"}},
+        },
+        "flag": {"type": "boolean"},
+        "note": {
+            "type": ["string", "null"],
+            "default": None,
+            "enum": ["a", None],
+        },
+    }
+    assert declaration.parameters_json_schema == original
+
+  def test_nullable_ref_has_no_annotation_siblings(self):
+    """Annotations move to the outer schema instead of sitting beside $ref."""
+    mock_tool = mock.Mock(spec=BaseTool)
+    mock_tool.name = "store"
+    mock_tool.description = "Store an item"
+    mock_tool._get_declaration.return_value = types.FunctionDeclaration(
+        parameters_json_schema={
+            "$defs": {"Item": {"type": "string"}},
+            "properties": {
+                "item": MappingProxyType({
+                    "$ref": "#/$defs/Item",
+                    "description": "The item",
+                    "nullable": True,
+                })
+            },
+        }
+    )
+
+    exported = field(adk_to_mcp_tool_type(mock_tool), "inputSchema")
+
+    assert exported["properties"]["item"] == {
+        "description": "The item",
+        "anyOf": [{"$ref": "#/$defs/Item"}, {"type": "null"}],
+    }
+
+  @pytest.mark.parametrize(
+      ("key", "shape"),
+      [
+          (key, shape)
+          for shape, keys in {
+              "mapping": "patternProperties $defs definitions dependentSchemas",
+              "single": (
+                  "additionalProperties additionalItems contains not if then"
+                  " else propertyNames unevaluatedProperties unevaluatedItems"
+              ),
+              "list": "items allOf anyOf oneOf prefixItems",
+          }.items()
+          for key in keys.split()
+      ],
+  )
+  def test_nullable_subschema_is_converted_under_keyword(self, key, shape):
+    """Nullable subschemas convert under every keyword that holds schemas."""
+    wrap = {"mapping": lambda s: {"a": s}, "single": lambda s: s}.get(
+        shape, lambda s: [s]
+    )
+    mock_tool = mock.Mock(spec=BaseTool)
+    mock_tool.name = "store"
+    mock_tool.description = "Store an item"
+    mock_tool._get_declaration.return_value = types.FunctionDeclaration(
+        parameters_json_schema={key: wrap({"type": "string", "nullable": True})}
+    )
+
+    exported = field(adk_to_mcp_tool_type(mock_tool), "inputSchema")
+
+    assert exported[key] == wrap({"type": ["string", "null"]})
+
+  def test_nullable_root_stays_object_and_refs_resolve(self):
+    """The root stays an object; a nullable resource keeps its JSON Pointers."""
+    mock_tool = mock.Mock(spec=BaseTool)
+    mock_tool.name = "store"
+    mock_tool.description = "Store an item"
+    mock_tool._get_declaration.return_value = types.FunctionDeclaration(
+        parameters_json_schema={
+            "type": "object",
+            "nullable": True,
+            "properties": {
+                "item": {
+                    "$schema": "https://json-schema.org/draft/2020-12/schema",
+                    "$id": "https://example.com/item",
+                    "$defs": {"Name": {"type": "string"}},
+                    "definitions": {"Count": {"type": "integer"}},
+                    "type": "object",
+                    "nullable": True,
+                    "properties": {
+                        "name": {"$ref": "#/$defs/Name"},
+                        "count": {"$ref": "#/definitions/Count"},
+                    },
+                }
+            },
+        }
+    )
+
+    exported = field(adk_to_mcp_tool_type(mock_tool), "inputSchema")
+
+    assert exported == {
+        "type": "object",
+        "properties": {
+            "item": {
+                "$schema": "https://json-schema.org/draft/2020-12/schema",
+                "$id": "https://example.com/item",
+                "$defs": {"Name": {"type": "string"}},
+                "definitions": {"Count": {"type": "integer"}},
+                "type": ["object", "null"],
+                "properties": {
+                    "name": {"$ref": "#/$defs/Name"},
+                    "count": {"$ref": "#/definitions/Count"},
+                },
+            }
+        },
+    }
+    validator = Draft202012Validator(exported)
+    validator.validate({"item": None})
+    validator.validate({"item": {"name": "a", "count": 1}})
+    assert not validator.is_valid({"item": {"name": 1}})
 
   def test_tool_with_parameters_schema(self):
     """Test conversion when tool has parameters Schema object."""
@@ -292,6 +473,7 @@ class TestAdkToMcpToolType:
           types.Schema(),
           types.Schema(type=types.Type.TYPE_UNSPECIFIED),
           types.Schema(type=types.Type.OBJECT),
+          types.Schema(type=types.Type.OBJECT, nullable=True),
       ],
   )
   def test_parameters_schema_without_type_or_properties_normalizes_to_object(
@@ -368,6 +550,9 @@ class TestAdkToMcpToolType:
       [
           {"type": None, "properties": None},
           {"type": "object", "properties": None},
+          MappingProxyType(
+              {"type": None, "properties": None, "nullable": True}
+          ),
       ],
   )
   def test_parameters_json_schema_with_none_values_normalizes_to_object(
@@ -513,19 +698,59 @@ class TestGeminiToJsonSchema:
         "example": "Rome",
     }
 
-  def test_nullable_true_is_emitted(self):
+  def test_nullable_true_accepts_null(self):
     schema = types.Schema(type=types.Type.STRING, nullable=True)
 
+    assert gemini_to_json_schema(schema) == {"type": ["string", "null"]}
+
+  def test_nullable_keeps_annotations_in_place(self):
+    schema = types.Schema(
+        type=types.Type.STRING,
+        title="City",
+        description="A city name",
+        default="Paris",
+        nullable=True,
+    )
+
     assert gemini_to_json_schema(schema) == {
-        "type": "string",
-        "nullable": True,
+        "title": "City",
+        "description": "A city name",
+        "default": "Paris",
+        "type": ["string", "null"],
     }
+
+  @pytest.mark.parametrize(
+      ("schema", "valid", "invalid"),
+      [
+          (
+              types.Schema(type=types.Type.STRING, enum=["red"], nullable=True),
+              "red",
+              "blue",
+          ),
+          (
+              types.Schema(
+                  any_of=[types.Schema(type=types.Type.INTEGER, minimum=1)],
+                  nullable=True,
+              ),
+              1,
+              0,
+          ),
+      ],
+  )
+  def test_nullable_constraints_still_accept_null(self, schema, valid, invalid):
+    """The null alternative is independent of enum and union constraints."""
+    original = schema.model_copy(deep=True)
+    validator = Draft202012Validator(gemini_to_json_schema(schema))
+    assert validator.is_valid(None)
+    assert validator.is_valid(valid)
+    assert not validator.is_valid(invalid)
+    assert schema == original
 
   def test_nullable_false_is_omitted(self):
     """Only an explicit True is meaningful; False is the default already."""
     schema = types.Schema(type=types.Type.STRING, nullable=False)
 
-    assert "nullable" not in gemini_to_json_schema(schema)
+    assert gemini_to_json_schema(schema) == {"type": "string"}
 
   def test_string_constraints_are_renamed_to_camel_case(self):
     schema = types.Schema(

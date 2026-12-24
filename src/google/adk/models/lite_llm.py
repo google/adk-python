@@ -18,6 +18,7 @@ import ast
 import base64
 import binascii
 import bisect
+from collections.abc import Mapping
 import copy
 import importlib.util
 import json
@@ -419,6 +420,155 @@ _FILE_ID_REQUIRED_PROVIDERS = frozenset({"openai", "azure"})
 # Routing-only prefix: requests go through a LiteLLM Proxy deployment, but the
 # payload must still be shaped for the provider named in the next segment.
 _PROXY_PROVIDER = "litellm_proxy"
+_PROXY_SESSION_ID_HEADER = "x-litellm-session-id"
+_MAX_PROXY_SESSION_ID_HEADER_LEN = 512
+_PROXY_CORRELATION_HEADERS = frozenset({
+    _PROXY_SESSION_ID_HEADER,
+    "x-litellm-trace-id",
+    "x-session-id",
+    "traceparent",
+})
+_PROXY_CORRELATION_BODY_KEYS = ("litellm_session_id", "litellm_trace_id")
+_PROXY_CORRELATION_METADATA_KEYS = ("session_id", "trace_id")
+
+
+def _is_valid_header_value(value: str) -> bool:
+  """Returns whether `value` is a safe ASCII HTTP header value without CTLs."""
+  return (
+      bool(value)
+      and len(value) <= _MAX_PROXY_SESSION_ID_HEADER_LEN
+      and value[0] != " "
+      and value[-1] != " "
+      and all(0x20 <= ord(c) <= 0x7E for c in value)
+  )
+
+
+def _normalize_ascii_header_name(key: object) -> str | None:
+  """Returns the lowercased ASCII header name, or None otherwise."""
+  if isinstance(key, str) and key.isascii():
+    return key.lower()
+  if isinstance(key, bytes) and key.isascii():
+    return key.decode("ascii").lower()
+  return None
+
+
+def _baggage_has_session_id(value: object) -> bool:
+  """Returns whether a W3C `baggage` header carries a non-empty `session.id`."""
+  if isinstance(value, bytes):
+    text = value.decode("latin-1")
+  elif isinstance(value, str):
+    text = value
+  else:
+    return False
+  for pair in text.split(","):
+    member_key, _, member_val = pair.strip().partition("=")
+    if member_key.strip() == "session.id" and member_val.strip():
+      return True
+  return False
+
+
+def _has_proxy_correlation_header(mapping: Mapping[Any, Any]) -> bool:
+  """Returns whether `mapping` sets a LiteLLM Proxy session/trace header."""
+  for key, value in mapping.items():
+    name = _normalize_ascii_header_name(key)
+    if name is None:
+      continue
+    if name == "baggage":
+      if _baggage_has_session_id(value):
+        return True
+      continue
+    if name in _PROXY_CORRELATION_HEADERS or (
+        name.startswith("x-")
+        and name.endswith("-session-id")
+        and len(name) > len("x--session-id")
+    ):
+      return True
+  return False
+
+
+def _has_proxy_correlation_body(completion_args: Mapping[str, Any]) -> bool:
+  """Returns whether request args or `extra_body` set session/trace IDs."""
+  containers: list[Mapping[Any, Any]] = [completion_args]
+  extra_body = completion_args.get("extra_body")
+  if isinstance(extra_body, Mapping):
+    containers.append(extra_body)
+  for container in containers:
+    if any(container.get(k) for k in _PROXY_CORRELATION_BODY_KEYS):
+      return True
+    for meta_key in ("metadata", "litellm_metadata"):
+      meta = container.get(meta_key)
+      if isinstance(meta, Mapping) and any(
+          meta.get(k) for k in _PROXY_CORRELATION_METADATA_KEYS
+      ):
+        return True
+  return False
+
+
+def _maybe_set_proxy_session_id_header(
+    completion_args: dict[str, Any],
+    effective_model: str,
+    session_id: str | None,
+) -> None:
+  """Adds `x-litellm-session-id` for proxied calls when no correlation is set."""
+  if (
+      not session_id
+      or not _is_proxied_model(effective_model, completion_args)
+      or _has_proxy_correlation_body(completion_args)
+  ):
+    return
+  if not _is_valid_header_value(session_id):
+    logger.debug(
+        "Skipping %s header: session_id is not a valid ASCII header value.",
+        _PROXY_SESSION_ID_HEADER,
+    )
+    return
+
+  raw_extra = completion_args.get("extra_headers")
+  if raw_extra is not None and not isinstance(raw_extra, Mapping):
+    logger.debug(
+        "Skipping %s header: extra_headers is not a mapping.",
+        _PROXY_SESSION_ID_HEADER,
+    )
+    return
+  raw_headers = completion_args.get("headers")
+  if raw_headers is not None and not isinstance(raw_headers, Mapping):
+    logger.debug(
+        "Skipping %s header: headers is not a mapping.",
+        _PROXY_SESSION_ID_HEADER,
+    )
+    return
+
+  # LiteLLM folds `extra_headers` into `headers` before falling back via
+  # `headers = headers or litellm.headers`, so injecting `extra_headers` when
+  # no per-call headers are present would drop global headers.
+  global_headers: object = None
+  if not raw_extra and not raw_headers:
+    litellm_mod = sys.modules.get("litellm") or litellm
+    if litellm_mod is not None:
+      global_headers = getattr(litellm_mod, "headers", None)
+  if global_headers and not isinstance(global_headers, Mapping):
+    logger.debug(
+        "Skipping %s header: litellm.headers is not a mapping.",
+        _PROXY_SESSION_ID_HEADER,
+    )
+    return
+
+  if any(
+      _has_proxy_correlation_header(m)
+      for m in (raw_extra, raw_headers, global_headers)
+      if isinstance(m, Mapping)
+  ):
+    return
+
+  if isinstance(global_headers, Mapping) and global_headers:
+    extra_headers = dict(global_headers)
+  elif raw_extra is not None:
+    extra_headers = dict(raw_extra)
+  else:
+    extra_headers = {}
+  extra_headers[_PROXY_SESSION_ID_HEADER] = session_id
+  completion_args["extra_headers"] = extra_headers
+
 
 _MIME_TYPE_TO_EXTENSION = {
     "application/pdf": ".pdf",
@@ -1600,6 +1750,9 @@ def _extract_reasoning_tokens(usage: Any) -> int:
   """Extracts reasoning tokens from LiteLLM usage.
 
   Providers expose reasoning token metrics under completion_tokens_details.
+  When completion_tokens is an integer, the extracted value is clamped to it so
+  candidates_token_count and thoughts_token_count stay non-negative and sum to
+  completion_tokens even if provider counters disagree.
 
   Args:
     usage: Usage dictionary or object from LiteLLM response.
@@ -1624,11 +1777,22 @@ def _extract_reasoning_tokens(usage: Any) -> int:
     if isinstance(details, dict):
       value = details.get("reasoning_tokens")
       if isinstance(value, int):
+        value = max(value, 0)
+        completion_tokens = usage_dict.get("completion_tokens")
+        if isinstance(completion_tokens, int):
+          return min(value, max(completion_tokens, 0))
         return value
   except (TypeError, AttributeError) as e:
     logger.debug("Error extracting reasoning tokens: %s", e)
 
   return 0
+
+
+def _candidate_token_count(
+    *, completion_tokens: int, reasoning_tokens: int
+) -> int:
+  """Returns candidate tokens by excluding reasoning tokens from completion."""
+  return max(completion_tokens - reasoning_tokens, 0)
 
 
 def _merge_reasoning_texts(reasoning_parts: Iterable[types.Part]) -> str:
@@ -1849,7 +2013,7 @@ async def _content_to_message_param(
             id=tool_call_id,
             function={
                 "name": function_call.name,
-                "arguments": _safe_json_serialize(function_call.args),
+                "arguments": _safe_json_serialize(function_call.args or {}),
             },
         )
         # Preserve thought_signature for Gemini thinking models.
@@ -2197,8 +2361,9 @@ async def _get_content(
       if file_mime_type:
         file_mime_type = _normalize_mime_type(file_mime_type)
 
-      # For OpenAI/Azure: HTTP media URLs (image, video, audio) are sent as
-      # typed URL blocks and must be handled before the generic text fallback.
+      # Handle HTTP image/video URLs before the generic file URI checks.
+      # For OpenAI only, LiteLLM also converts PDF URLs into inline file data.
+      # Do not forward an unverified document or Azure URL as an uploaded ID.
       if provider in _FILE_ID_REQUIRED_PROVIDERS and _is_http_url(
           part.file_data.file_uri
       ):
@@ -2217,6 +2382,17 @@ async def _get_content(
                 _VideoContentObject(
                     type="video_url",
                     video_url={"url": part.file_data.file_uri},
+                )
+            )
+            continue
+          if provider == "openai" and file_mime_type == "application/pdf":
+            content_objects.append(
+                _FileContentObject(
+                    type="file",
+                    file={
+                        "file_id": part.file_data.file_uri,
+                        "format": file_mime_type,
+                    },
                 )
             )
             continue
@@ -2430,48 +2606,83 @@ _DS_TCALLS_END = "\u003c\uff5ctool\u2581calls\u2581end\uff5c\u003e"
 _DS_TCALL_BEGIN = "\u003c\uff5ctool\u2581call\u2581begin\uff5c\u003e"
 _DS_TCALL_END = "\u003c\uff5ctool\u2581call\u2581end\uff5c\u003e"
 _DS_TSEP = "\u003c\uff5ctool\u2581sep\uff5c\u003e"
+_DS_TOKEN_PREFIX = "\u003c\uff5c"
 
-# Pattern: <｜tool▁call▁begin｜>function<｜tool▁sep｜>NAME \n ARGS <｜tool▁call▁end｜>
-_DS_TOOL_CALL_RE = re.compile(
+# Two call headers, each followed by JSON arguments and the call end token:
+#   V3:   <｜tool▁call▁begin｜>function<｜tool▁sep｜>NAME \n ARGS <｜tool▁call▁end｜>
+#   V3.1: <｜tool▁call▁begin｜>NAME<｜tool▁sep｜>ARGS<｜tool▁call▁end｜>
+# Group 1 is the V3 name, group 2 the V3.1 name.
+_DS_CALL_HEADER_RE = re.compile(
     re.escape(_DS_TCALL_BEGIN)
-    + r"function"
+    + r"(?:function"
     + re.escape(_DS_TSEP)
-    + r"([^\n\r]+?)\s*?\n(.*?)"
-    + re.escape(_DS_TCALL_END),
-    re.DOTALL,
+    + r"([^<\n\r]+)\r?\n|(?!function"
+    + re.escape(_DS_TSEP)
+    + r")([^<\n\r]+)"
+    + re.escape(_DS_TSEP)
+    + r")"
 )
 
 
-def _extract_json_from_deepseek_args(args_text: str) -> str | None:
-  """Extracts a JSON string from DeepSeek arguments text.
+def _ds_next_boundary(text: str, pos: int) -> int:
+  """Returns where the first call or wrapper token at or after `pos` starts."""
+  limit = len(text)
+  for token in (_DS_TCALL_BEGIN, _DS_TCALLS_BEGIN, _DS_TCALLS_END):
+    idx = text.find(token, pos, limit)
+    if idx != -1:
+      limit = idx
+  return limit
 
-  Args:
-    args_text: Raw text containing the function arguments, possibly
-      wrapped in Markdown-style code fences.
 
-  Returns:
-    The JSON string, or None if no valid JSON object could be found.
-  """
-  if not args_text:
+def _ds_call_args(block: str, pos: int) -> tuple[str | None, int] | None:
+  """Returns `(args_json, end)`, or `(None, json_end)` if unclosed or bad."""
+  limit = _ds_next_boundary(block, pos)
+  first_end = block.find(_DS_TCALL_END, pos, limit)
+  start = block.find("{", pos, first_end if first_end != -1 else limit)
+  if start == -1:
     return None
-  # Strip optional Markdown code fences (```json ... ``` or ``` ... ```).
-  fence_match = re.search(r"```(?:json)?\s*(\{[\s\S]*?\})\s*```", args_text)
-  if fence_match:
-    candidate = fence_match.group(1).strip()
+  # Decode up to a token, and past it only when it falls in a JSON string,
+  # doubling the span each time: a decode error costs time linear in its
+  # offset in the decoded text, so decoding the whole block per call is
+  # quadratic over many unclosed calls.
+  stop = start
+  while True:
+    stop = block.find(_DS_TOKEN_PREFIX, start + 2 * (stop - start))
+    if stop == -1:
+      stop = len(block)
     try:
-      json.loads(candidate)
-      return candidate
+      args, size = _JSON_DECODER.raw_decode(block[start:stop])
+      break
+    except json.JSONDecodeError as e:
+      if stop == len(block) or not e.msg.startswith("Unterminated string"):
+        return None
     except _JSON_DECODE_ERRORS:
-      pass
-  # Fall back to the first balanced { … } block.
-  open_brace = args_text.find("{")
-  if open_brace == -1:
-    return None
+      return None
+  end = start + size
+  close = block.find(_DS_TCALL_END, end, _ds_next_boundary(block, end))
+  if close == -1:
+    return None, end
   try:
-    candidate, _ = _JSON_DECODER.raw_decode(args_text, open_brace)
-    return json.dumps(candidate, ensure_ascii=False)
+    return json.dumps(args, ensure_ascii=False), close + len(_DS_TCALL_END)
   except _JSON_DECODE_ERRORS:
-    return None
+    return None, end
+
+
+def _ds_wrapped_block_end(text: str, start: int) -> int | None:
+  """Returns the end of the wrapped block at `start`, past quoted tokens."""
+  pos, next_begin, end_idx = start + len(_DS_TCALLS_BEGIN), -1, -1
+  while True:
+    if next_begin < pos:
+      found = text.find(_DS_TCALLS_BEGIN, pos)
+      next_begin, end_idx = (len(text) if found == -1 else found), -1
+    if end_idx < pos:
+      found = text.find(_DS_TCALLS_END, pos, next_begin)
+      end_idx = len(text) if found == -1 else found
+    header = _DS_CALL_HEADER_RE.search(text, pos, min(end_idx, next_begin))
+    if header is None:
+      return None if end_idx == len(text) else end_idx + len(_DS_TCALLS_END)
+    call = _ds_call_args(text, header.end())
+    pos = call[1] if call else header.end()
 
 
 def _parse_deepseek_tool_calls_from_text(
@@ -2486,7 +2697,8 @@ def _parse_deepseek_tool_calls_from_text(
 
   Token reference
     ``<｜tool▁calls▁begin｜>`` … ``<｜tool▁calls▁end｜>``  → outer wrapper
-    ``<｜tool▁call▁begin｜>function<｜tool▁sep｜>NAME``  → single call start
+    ``<｜tool▁call▁begin｜>function<｜tool▁sep｜>NAME``  → V3 call start
+    ``<｜tool▁call▁begin｜>NAME<｜tool▁sep｜>``          → V3.1 call start
     ``<｜tool▁call▁end｜>``                             → single call end
 
   Args:
@@ -2531,29 +2743,51 @@ def _parse_deepseek_tool_calls_from_text(
       remainder_parts.append(text_block[cursor:begin_idx])
 
     if in_wrapped_block:
-      end_idx = text_block.find(
-          _DS_TCALLS_END, begin_idx + len(_DS_TCALLS_BEGIN)
-      )
-      if end_idx == -1:
-        remainder_parts.append(text_block[begin_idx:])
-        break
-      block = text_block[begin_idx + len(_DS_TCALLS_BEGIN) : end_idx]
-      cursor = end_idx + len(_DS_TCALLS_END)
+      block_end = _ds_wrapped_block_end(text_block, begin_idx)
+      if block_end is None:
+        remainder_parts.append(_DS_TCALLS_BEGIN)
+        cursor = begin_idx + len(_DS_TCALLS_BEGIN)
+        continue
+      block = text_block[
+          begin_idx + len(_DS_TCALLS_BEGIN) : block_end - len(_DS_TCALLS_END)
+      ]
+      cursor = block_end
     else:
-      # Unwrapped call token — scan for a matching end token.
-      end_idx = text_block.find(_DS_TCALL_END, begin_idx + len(_DS_TCALL_BEGIN))
-      if end_idx == -1:
-        remainder_parts.append(text_block[begin_idx:])
-        break
-      block = text_block[begin_idx : end_idx + len(_DS_TCALL_END)]
-      cursor = end_idx + len(_DS_TCALL_END)
+      # Unwrapped call token — the block ends with its call, or at the first
+      # end token when it does not parse.
+      header = _DS_CALL_HEADER_RE.match(text_block, begin_idx)
+      call = _ds_call_args(text_block, header.end()) if header else None
+      if call and call[0] is not None:
+        block_end = call[1]
+      else:
+        search_from = call[1] if call else begin_idx + len(_DS_TCALL_BEGIN)
+        next_begin = text_block.find(_DS_TCALL_BEGIN, search_from)
+        limit = next_begin if next_begin != -1 else len(text_block)
+        next_block = text_block.find(_DS_TCALLS_BEGIN, search_from, limit)
+        if next_block != -1:
+          next_begin = limit = next_block
+        end_idx = text_block.find(_DS_TCALL_END, search_from, limit)
+        # An unclosed call stays text, so the call after it parses alone.
+        if next_begin != -1 and end_idx == -1:
+          remainder_parts.append(text_block[begin_idx:next_begin])
+          cursor = next_begin
+          continue
+        if end_idx == -1:
+          remainder_parts.append(text_block[begin_idx:])
+          break
+        block_end = end_idx + len(_DS_TCALL_END)
+      block = text_block[begin_idx:block_end]
+      cursor = block_end
 
     # Parse individual tool calls inside the block.
-    for match in _DS_TOOL_CALL_RE.finditer(block):
-      func_name = match.group(1).strip()
-      args_raw = match.group(2).strip()
-      args_json = _extract_json_from_deepseek_args(args_raw)
-      if not func_name or not args_json:
+    pos = 0
+    while header := _DS_CALL_HEADER_RE.search(block, pos):
+      call = _ds_call_args(block, header.end())
+      args_json, pos = call if call else (None, header.end())
+      if args_json is None:
+        continue
+      func_name = (header.group(1) or header.group(2)).strip()
+      if not func_name:
         continue
       tool_call = _build_tool_call_from_json_dict(
           {"name": func_name, "arguments": args_json},
@@ -2666,19 +2900,18 @@ def _call_block_end(text: str, start: int, token: str) -> int | None:
   if token == _TOOL_CALL_OPEN:
     tag = _match_tool_call_tag(text, start)
     return tag[1] if tag else None
-  end_token = _CALL_BLOCK_ENDS[token]
-  end = text.find(end_token, start + len(token))
-  if end == -1:
-    return None
-  # A begin token with another one before its end is a lone quoted token, not
-  # the start of a block.
-  inner = start + len(token)
-  if text.find(token, inner, end) != -1 or (
-      text.find(_DS_TCALLS_BEGIN, inner, end) != -1
-  ):
-    return None
+  if token == _DS_TCALL_BEGIN:
+    header = _DS_CALL_HEADER_RE.match(text, start)
+    call = _ds_call_args(text, header.end()) if header else None
+    if call is None or call[0] is None:
+      return None
+    block_end = call[1]
+  else:
+    wrapped_end = _ds_wrapped_block_end(text, start)
+    if wrapped_end is None:
+      return None
+    block_end = wrapped_end
   # As for `<tool_call>`, only a block that parses as a call is one.
-  block_end = end + len(end_token)
   ds_calls, ds_remainder = _parse_deepseek_tool_calls_from_text(
       text[start:block_end]
   )
@@ -3192,6 +3425,11 @@ def _parse_tool_calls_from_text(
       # response) still opens it.
       if token == _TOOL_CALL_OPEN and start == run_pos:
         pos = run_pos = _skip_whitespace(text_block, match.end())
+      elif token == _DS_TCALL_BEGIN and (
+          header := _DS_CALL_HEADER_RE.match(text_block, start)
+      ):
+        call = _ds_call_args(text_block, header.end())
+        pos = call[1] if call else header.end()
       else:
         pos = match.end()
       continue
@@ -3389,12 +3627,14 @@ _MAX_TOOL_DESCRIPTION_LENGTH = 1024
 def _function_declaration_to_tool_param(
     function_declaration: types.FunctionDeclaration,
     *,
+    convert_nullable: bool = True,
     fenced: bool = False,
 ) -> dict[str, Any]:
   """Converts a types.FunctionDeclaration to an openapi spec dictionary.
 
   Args:
     function_declaration: The function declaration to convert.
+    convert_nullable: Whether to rewrite OpenAPI `nullable` as JSON Schema.
     fenced: Whether the tool's declaration is fenced as untrusted.
 
   Returns:
@@ -3405,7 +3645,6 @@ def _function_declaration_to_tool_param(
 
   if function_declaration.parameters_json_schema:
     parameters = copy.deepcopy(function_declaration.parameters_json_schema)
-    lowercase_schema_types(parameters)
   elif function_declaration.parameters:
     parameters = _schema_to_dict(function_declaration.parameters)
     if "type" not in parameters:
@@ -3417,6 +3656,8 @@ def _function_declaration_to_tool_param(
         "type": "object",
         "properties": {},
     }
+
+  lowercase_schema_types(parameters, convert_nullable=convert_nullable)
 
   tool_params: dict[str, Any] = {
       "type": "function",
@@ -3668,7 +3909,10 @@ def _model_response_to_generate_content_response(
     reasoning_tokens = _extract_reasoning_tokens(usage_dict)
     llm_response.usage_metadata = types.GenerateContentResponseUsageMetadata(
         prompt_token_count=usage_dict.get("prompt_tokens", 0),
-        candidates_token_count=usage_dict.get("completion_tokens", 0),
+        candidates_token_count=_candidate_token_count(
+            completion_tokens=usage_dict.get("completion_tokens", 0) or 0,
+            reasoning_tokens=reasoning_tokens,
+        ),
         total_token_count=usage_dict.get("total_tokens", 0),
         cached_content_token_count=_extract_cached_prompt_tokens(usage_dict),
         thoughts_token_count=reasoning_tokens if reasoning_tokens else None,
@@ -3878,6 +4122,8 @@ def _stamp_finish_reason(
 def _to_litellm_response_format(
     response_schema: types.SchemaUnion,
     model: str,
+    *,
+    convert_nullable: bool = True,
 ) -> dict[str, Any] | None:
   """Converts ADK response schema objects into LiteLLM-compatible payloads.
 
@@ -3886,6 +4132,7 @@ def _to_litellm_response_format(
     model: The model string to determine the appropriate format. Gemini models
       use 'response_schema' key, while OpenAI-compatible models use
       'json_schema' key.
+    convert_nullable: Whether to rewrite OpenAPI `nullable` as JSON Schema.
 
   Returns:
     A dictionary with the appropriate response format for LiteLLM.
@@ -3942,7 +4189,7 @@ def _to_litellm_response_format(
   # OpenAI-compatible format (default) per LiteLLM docs:
   # https://docs.litellm.ai/docs/completion/json_mode
   if isinstance(schema_dict, dict):
-    lowercase_schema_types(schema_dict)
+    lowercase_schema_types(schema_dict, convert_nullable=convert_nullable)
     enforce_strict_openai_schema(schema_dict)
 
   return {
@@ -4081,6 +4328,13 @@ async def _build_completion_inputs(
   cache_message_index = _cache_message_index(messages, first_transient_message)
 
   # 2. Convert tool declarations
+  convert_nullable = True
+  if llm_request.config and (
+      llm_request.config.tools or llm_request.config.response_schema
+  ):
+    convert_nullable = not _uses_litellm_gemini_schema(
+        model, custom_llm_provider
+    )
   tools: list[dict[str, Any]] | None = None
   if llm_request.config and llm_request.config.tools:
     tools = []
@@ -4091,7 +4345,9 @@ async def _build_completion_inputs(
       if tool.function_declarations:
         tools.extend(
             _function_declaration_to_tool_param(
-                func_decl, fenced=func_decl.name in fenced_names
+                func_decl,
+                convert_nullable=convert_nullable,
+                fenced=func_decl.name in fenced_names,
             )
             for func_decl in tool.function_declarations
         )
@@ -4110,6 +4366,7 @@ async def _build_completion_inputs(
     response_format = _to_litellm_response_format(
         llm_request.config.response_schema,
         model=model,
+        convert_nullable=convert_nullable,
     )
 
   # 4. Extract generation parameters
@@ -4510,6 +4767,44 @@ def _is_litellm_gemini_model(model_string: str) -> bool:
   )
 
 
+def _uses_litellm_gemini_schema(
+    model: str, custom_llm_provider: str | None = None
+) -> bool:
+  """Returns True when LiteLLM converts schemas with its Gemini config.
+
+  LiteLLM applies that config, which reads OpenAPI `nullable` itself, for the
+  `gemini` and `vertex_ai_beta` providers and for `vertex_ai` models whose name
+  contains `gemini`. One rule picks the provider on every route. `litellm_proxy`
+  only picks the transport, whether a model prefix, `custom_llm_provider` or
+  LiteLLM's global proxy switch names it, so a proxied route is judged by the
+  model behind the proxy. The provider is `custom_llm_provider` when set to
+  anything else, else the model's first path segment, else the provider
+  LiteLLM's model map lists for a bare name. A name the map does not list, such
+  as a proxy alias, is not a Gemini route. Reading the map prints nothing.
+  """
+  model = model.strip()
+  if model.lower().startswith(_PROXY_PROVIDER + "/"):
+    model = model[len(_PROXY_PROVIDER) + 1 :]
+  provider = (custom_llm_provider or "").strip().lower()
+  if provider == _PROXY_PROVIDER:
+    provider = ""
+  if provider:
+    if model.lower().startswith(provider + "/"):
+      model = model[len(provider) + 1 :]
+  elif "/" in model:
+    provider, model = model.split("/", 1)
+    provider = provider.lower()
+  elif model:
+    _ensure_litellm_imported()
+    entry = litellm.model_cost.get(model)
+    listed = entry.get("litellm_provider") if isinstance(entry, dict) else None
+    # The map lists Vertex models under names like `vertex_ai-language-models`.
+    provider = listed.split("-", 1)[0] if isinstance(listed, str) else ""
+  return provider in ("gemini", "vertex_ai_beta") or (
+      provider == "vertex_ai" and "gemini" in model
+  )
+
+
 def _extract_gemini_model_from_litellm(litellm_model: str) -> str:
   """Extract the pure Gemini model name from a LiteLLM model string.
 
@@ -4890,8 +5185,8 @@ class LiteLlm(BaseLlm):
       http_opts = llm_request.config.http_options
       if http_opts.headers:
         extra_headers = completion_args.get("extra_headers", {})
-        if isinstance(extra_headers, dict):
-          extra_headers = extra_headers.copy()
+        if isinstance(extra_headers, Mapping):
+          extra_headers = dict(extra_headers)
         else:
           extra_headers = {}
         extra_headers.update(http_opts.headers)
@@ -4910,6 +5205,14 @@ class LiteLlm(BaseLlm):
 
       if http_opts.extra_body is not None:
         completion_args["extra_body"] = http_opts.extra_body
+
+    # Lets a LiteLLM Proxy group the calls of an ADK session without overriding
+    # caller-supplied correlation headers/body fields or global litellm.headers.
+    _maybe_set_proxy_session_id_header(
+        completion_args,
+        effective_model,
+        llm_request._session_id,  # pylint: disable=protected-access
+    )
 
     include_thoughts = (
         llm_request.config.thinking_config.include_thoughts
@@ -5288,7 +5591,10 @@ class LiteLlm(BaseLlm):
           elif isinstance(chunk, UsageMetadataChunk):
             usage_metadata = types.GenerateContentResponseUsageMetadata(
                 prompt_token_count=chunk.prompt_tokens,
-                candidates_token_count=chunk.completion_tokens,
+                candidates_token_count=_candidate_token_count(
+                    completion_tokens=chunk.completion_tokens,
+                    reasoning_tokens=chunk.reasoning_tokens,
+                ),
                 total_token_count=chunk.total_tokens,
                 cached_content_token_count=chunk.cached_prompt_tokens,
                 thoughts_token_count=chunk.reasoning_tokens

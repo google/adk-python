@@ -647,3 +647,27 @@ def test_function_response_keeps_non_ascii_text_readable():
   rendered = example_util.convert_examples_to_text([test_example], "gemini")
 
   assert '{"name": "test_function", "response": {"city": "北京"}}' in rendered
+
+
+@pytest.mark.parametrize(
+    "value",
+    ["O'Brien", 'say "hi"', "line one\nline two", "back\\slash"],
+)
+def test_function_call_string_args_are_escaped(value):
+  """String args render as valid quoted literals in the example call.
+
+  The example is a Python-like call the model is meant to imitate, so a
+  quote, backslash or newline inside a value must not break out of the
+  quoted string and corrupt the call.
+  """
+  test_function_call = types.FunctionCall(name="lookup", args={"query": value})
+  output_content = [
+      types.Content(
+          role="model", parts=[types.Part(function_call=test_function_call)]
+      )
+  ]
+  test_example = example.Example(input=BASIC_INPUT, output=output_content)
+
+  rendered = example_util.convert_examples_to_text([test_example], None)
+
+  assert f"lookup(query={value!r})" in rendered

@@ -62,6 +62,7 @@ _SNAPSHOT_PRIVATE = (
     '_has_static_instruction',
     '_static_instruction_prefix_end_index',
     '_transient_user_contents',
+    '_tool_appended_contents',
 )
 """The private attributes of ``LlmRequest`` a rollback restores.
 
@@ -73,6 +74,11 @@ a private attribute added later could hold a lock or a session just as easily.
 _UNSNAPSHOTTED_PRIVATE: tuple[str, ...] = (
     # Set by tools before the model runs; models only read it.
     '_fenced_tool_names',
+    # Immutable str | None set by the flow before the call; models only read it.
+    '_session_id',
+    # Per-step cache of resolved BaseLlm instances; models never edit it, and a
+    # BaseLlm holds transport clients that cannot be deep-copied.
+    '_resolved_models',
 )
 """The private attributes of ``LlmRequest`` a rollback deliberately leaves.
 

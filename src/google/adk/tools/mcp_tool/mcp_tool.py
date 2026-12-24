@@ -51,31 +51,37 @@ from ...features import is_feature_enabled
 from ...flows.llm_flows.context._fencing import fence_schema_descriptions
 from ...flows.llm_flows.context._fencing import fence_tool_description
 from ...flows.llm_flows.context._fencing import TOOL_DESCRIPTION_PREAMBLE
-from ...utils._callable_utils import unwrap_callable
 from ...utils._function_call_names import RESERVED_TOOL_NAMES as _RESERVED_TOOL_NAMES
-from ...utils._sync_runner import invoke_callable as _invoke_callable
 from ...utils._sync_runner import is_async_callable as _is_async_callable
-from ...utils.context_utils import find_context_parameter
 # `is_feature_enabled(FeatureName._MCP_GRACEFUL_ERROR_HANDLING)` gates the
 # error-boundary and transport-crash-detection behavior added in this module.
 # When the flag is off (default) or via ADK_DISABLE_MCP_GRACEFUL_ERROR_HANDLING=1
 # `run_async` and `_run_async_impl` fall back to the pre-fix behavior.
 # The enum member is intentionally private (leading underscore) so it is not
 # part of the ADK public API; consumers flip the env var, not the symbol.
+from .._confirmation_utils import check_require_confirmation as _check_confirm
 from .._gemini_schema_util import _to_gemini_schema
 from ..base_authenticated_tool import BaseAuthenticatedTool
 from ..tool_context import ToolContext
+from ._retry_utils import make_retry_on_errors as _make_retry_on_errors
 from ._session_key_utils import call_with_session_key as _call_with_session_key
+# retry_on_errors stays imported so existing mcp_tool.retry_on_errors callers
+# still resolve.
 from .mcp_session_manager import _http_debug_var
 from .mcp_session_manager import _is_session_terminated_error
 from .mcp_session_manager import MCPSessionManager
-from .mcp_session_manager import retry_on_errors
+from .mcp_session_manager import retry_on_errors  # pylint: disable=unused-import  # noqa: F401
 from .session_context import SessionContext
 
 if TYPE_CHECKING:
   from ...models.llm_request import LlmRequest
 
 logger = logging.getLogger("google_adk." + __name__)
+
+_retry_idempotent_on_errors = _make_retry_on_errors(
+    retry_logger=logger,
+    idempotent=True,
+)
 
 _UNSET = object()
 
@@ -251,9 +257,6 @@ class ProgressFnT(Protocol):
       message: str | None,
   ) -> None:
     ...
-
-
-_ConfirmationPredicate = Callable[..., bool | Awaitable[bool]]
 
 
 @runtime_checkable
@@ -601,65 +604,13 @@ class McpTool(BaseAuthenticatedTool):
       return uri
     return None
 
-  async def _invoke_callable(
-      self,
-      target: _ConfirmationPredicate,
-      args_to_call: dict[str, Any],
-  ) -> bool:
-    """Invokes a callable, handling both sync and async cases."""
-    return cast(
-        bool,
-        await _invoke_callable(
-            target, args_to_call, unwrapped=unwrap_callable(target)
-        ),
-    )
-
-  def _prepare_callable_args(
-      self,
-      target: Callable[..., Any],
-      args: dict[str, Any],
-      tool_context: ToolContext,
-  ) -> dict[str, Any]:
-    """Prepares arguments for invoking a user-provided callable."""
-    args_to_call = args.copy()
-    try:
-      signature = inspect.signature(target)
-    except (ValueError, TypeError):
-      return args_to_call
-
-    valid_params = set(signature.parameters.keys())
-    has_kwargs = any(
-        param.kind == inspect.Parameter.VAR_KEYWORD
-        for param in signature.parameters.values()
-    )
-
-    # Detect context parameter by type or fallback to 'tool_context' name
-    context_param = find_context_parameter(target) or "tool_context"
-    if context_param in valid_params or has_kwargs:
-      args_to_call[context_param] = tool_context
-
-    # Filter args_to_call only if there's no **kwargs
-    if not has_kwargs:
-      # Add context param to valid_params if it was added to args_to_call
-      if context_param in args_to_call:
-        valid_params.add(context_param)
-      args_to_call = {
-          k: v for k, v in args_to_call.items() if k in valid_params
-      }
-    return args_to_call
-
   @override
   async def check_require_confirmation(
       self, args: dict[str, Any], tool_context: ToolContext
   ) -> bool:
-    if callable(self._require_confirmation):
-      args_to_call = self._prepare_callable_args(
-          self._require_confirmation, args, tool_context
-      )
-      return await self._invoke_callable(
-          self._require_confirmation, args_to_call
-      )
-    return bool(self._require_confirmation)
+    return await _check_confirm(
+        self._require_confirmation, args=args, tool_context=tool_context
+    )
 
   @override
   async def run_async(
@@ -721,7 +672,7 @@ class McpTool(BaseAuthenticatedTool):
           )
           debug_list.extend(current_debug)
 
-  @retry_on_errors
+  @_retry_idempotent_on_errors
   async def _create_session(
       self, *, headers: dict[str, str] | None
   ) -> ClientSession:
@@ -1032,10 +983,10 @@ class McpTool(BaseAuthenticatedTool):
               "Authorization": f"Bearer {credential.http.credentials.token}"
           }
         elif credential.http.scheme.lower() == "basic":
-          # Handle basic auth
+          # Empty strings are valid Basic credentials; only None means absent.
           if (
-              credential.http.credentials.username
-              and credential.http.credentials.password
+              credential.http.credentials.username is not None
+              and credential.http.credentials.password is not None
           ):
 
             credentials = f"{credential.http.credentials.username}:{credential.http.credentials.password}"

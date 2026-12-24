@@ -15,6 +15,8 @@
 from __future__ import annotations
 
 import asyncio
+from collections import defaultdict
+from collections import deque
 import copy
 import importlib
 import logging
@@ -60,6 +62,8 @@ from ..telemetry import _instrumentation
 from ..utils.context_utils import Aclosing
 from ..workflow import BaseNode
 from ._retry_options_utils import EnsureRetryOptionsPlugin
+from ._sse_streaming_utils import sse_streaming_kwargs
+from ._sse_streaming_utils import validate_enable_sse_streaming
 from .app_details import AgentDetails
 from .app_details import AppDetails
 from .constants import DEFAULT_LIVE_TIMEOUT_SECONDS
@@ -113,6 +117,32 @@ _LIVE_RUN_CONFIG = RunConfig(
         )
     ),
 )
+
+
+def _has_only_function_responses(content: Content) -> bool:
+  """Returns True if every part of `content` is a function response."""
+  if not content.parts:
+    return False
+  return all(part.function_response for part in content.parts)
+
+
+def _has_visible_text(event: Event) -> bool:
+  """Returns whether a non-user event has non-whitespace visible text."""
+  if (event.author or _DEFAULT_AUTHOR).lower() == _USER_AUTHOR:
+    return False
+  if not event.content or not event.content.parts:
+    return False
+  role = event.content.role
+  if (
+      role is not None
+      and role.lower() == _USER_AUTHOR
+      and not event.actions.skip_summarization
+  ):
+    return False
+  return any(
+      bool(part.text and part.text.strip()) and not part.thought
+      for part in event.content.parts
+  )
 
 
 def _send_audio_to_live(
@@ -626,6 +656,9 @@ class EvaluationGenerator:
   ) -> list[list[dict[str, object]]]:
     """Returns evaluation responses by combining session data with eval data.
 
+    Within each conversation, repeated queries match successive recorded
+    invocations with the same user text.
+
     Args:
       session_path: Path to a json file that contains session data.
       eval_dataset: The eval data set that should be combined with the session
@@ -705,16 +738,27 @@ class EvaluationGenerator:
       user_id: str,
       session_id: str,
       user_content: Content,
+      *,
+      enable_sse_streaming: bool = False,
   ) -> AsyncGenerator[Event, None]:
+    validate_enable_sse_streaming(enable_sse_streaming)
     invocation_id = None
 
-    async with Aclosing(
+    run_async_stream = (
         runner.run_async(
             user_id=user_id,
             session_id=session_id,
             new_message=user_content,
+            run_config=RunConfig(streaming_mode=StreamingMode.SSE),
         )
-    ) as agen:
+        if enable_sse_streaming
+        else runner.run_async(
+            user_id=user_id,
+            session_id=session_id,
+            new_message=user_content,
+        )
+    )
+    async with Aclosing(run_async_stream) as agen:
 
       async for event in agen:
         if not invocation_id:
@@ -913,6 +957,8 @@ class EvaluationGenerator:
       artifact_service: BaseArtifactService | None = None,
       memory_service: BaseMemoryService | None = None,
       app: App | None = None,
+      *,
+      enable_sse_streaming: bool = False,
   ) -> list[Invocation]:
     """Scrapes the root agent in coordination with the user simulator.
 
@@ -923,6 +969,7 @@ class EvaluationGenerator:
     the bare `root_agent` with only the internal eval plugins, matching
     the legacy behavior.
     """
+    validate_enable_sse_streaming(enable_sse_streaming)
 
     if not session_service:
       session_service = InMemorySessionService()
@@ -969,10 +1016,12 @@ class EvaluationGenerator:
         session_service=session_service,
         memory_service=memory_service,
     ) as runner:
+      streaming_kwargs = sse_streaming_kwargs(enable_sse_streaming)
       events: list[Event] = []
       durations_by_invocation_id: dict[str, float] = {}
       model_durations_by_invocation_id: dict[str, float] = {}
       tool_durations_by_invocation_id: dict[str, float] = {}
+      time_to_first_response_token_by_invocation_id: dict[str, float] = {}
       while True:
         next_user_message = await user_simulator.get_next_user_message(
             copy.deepcopy(events)
@@ -986,19 +1035,33 @@ class EvaluationGenerator:
           # Times the agent's work; the simulator's turnaround stays outside.
           started_at = time.monotonic()
           invocation_id = None
+          first_token_at: float | None = None
           # Splits that total into the part spent awaiting a model, the part
           # spent inside tools, and the remainder that is the framework's own.
           # The collector reaches the tasks the run spawns, so a turn whose
           # sub-agents run concurrently is covered too.
           with _instrumentation.collect_busy_intervals() as busy:
-            async for (
-                event
-            ) in EvaluationGenerator._generate_inferences_for_single_user_invocation(
-                runner, user_id, session_id, user_message
-            ):
-              events.append(event)
-              if invocation_id is None:
-                invocation_id = event.invocation_id
+            async with Aclosing(
+                EvaluationGenerator._generate_inferences_for_single_user_invocation(
+                    runner,
+                    user_id,
+                    session_id,
+                    user_message,
+                    **streaming_kwargs,
+                )
+            ) as single_turn_stream:
+              async for event in single_turn_stream:
+                if invocation_id is None:
+                  invocation_id = event.invocation_id
+                if (
+                    enable_sse_streaming
+                    and first_token_at is None
+                    and _has_visible_text(event)
+                ):
+                  first_token_at = time.monotonic()
+                if enable_sse_streaming and event.partial:
+                  continue
+                events.append(event)
           if invocation_id is not None:
             # Rounded to milliseconds: the measurement is not meaningful below
             # that, and a full float would read as false precision.
@@ -1011,6 +1074,10 @@ class EvaluationGenerator:
             tool_durations_by_invocation_id[invocation_id] = round(
                 busy.tool_seconds(), 3
             )
+            if first_token_at is not None:
+              time_to_first_response_token_by_invocation_id[invocation_id] = (
+                  round(first_token_at - started_at, 3)
+              )
         else:  # no message generated
           break
 
@@ -1025,6 +1092,9 @@ class EvaluationGenerator:
           durations_by_invocation_id,
           model_durations_per_invocation=model_durations_by_invocation_id,
           tool_durations_per_invocation=tool_durations_by_invocation_id,
+          time_to_first_response_token_per_invocation=(
+              time_to_first_response_token_by_invocation_id
+          ),
       )
 
   @staticmethod
@@ -1035,6 +1105,9 @@ class EvaluationGenerator:
       *,
       model_durations_per_invocation: dict[str, float] | None = None,
       tool_durations_per_invocation: dict[str, float] | None = None,
+      time_to_first_response_token_per_invocation: (
+          dict[str, float] | None
+      ) = None,
   ) -> list[Invocation]:
     """Converts a list of events to eval invocations.
 
@@ -1056,6 +1129,9 @@ class EvaluationGenerator:
       tool_durations_per_invocation: Of each invocation's duration, the seconds
         inside a tool but not awaiting a model, keyed by invocation id. Supplied
         under the same conditions as `durations_per_invocation`.
+      time_to_first_response_token_per_invocation: Wall-clock seconds from turn start to
+        the first visible non-thought text token, keyed by invocation id. Set
+        only for SSE-streamed inference runs when visible text occurred.
     """
     events_by_invocation_id = (
         EvaluationGenerator._collect_events_by_invocation_id(
@@ -1083,7 +1159,12 @@ class EvaluationGenerator:
         if current_author == _USER_AUTHOR:
           # If the author is the user, then we just identify it and move on
           # to the next event.
-          if event.content is not None:
+          # A user event that only answers function calls, such as the reply
+          # to `adk_request_confirmation`, belongs to the same invocation but
+          # is not the user's message, so it must not replace one.
+          if event.content is not None and not (
+              user_content.parts and _has_only_function_responses(event.content)
+          ):
             user_content = event.content
             invocation_timestamp = event.timestamp
           continue
@@ -1209,6 +1290,11 @@ class EvaluationGenerator:
           ),
           tool_duration=(tool_durations_per_invocation or {}).get(
               invocation_id
+          ),
+          time_to_first_response_token=(
+              time_to_first_response_token_per_invocation.get(invocation_id)
+              if time_to_first_response_token_per_invocation is not None
+              else None
           ),
           app_details=app_details,
       )
@@ -1398,44 +1484,48 @@ class EvaluationGenerator:
       data: list[dict[str, object]],
   ) -> list[dict[str, object]]:
     """Process the queries using the existing session data without invoking the runner."""
-    responses = data.copy()
+    events_by_invocation_id = (
+        EvaluationGenerator._collect_events_by_invocation_id(
+            get_active_events(session_data.events)
+        )
+    )
+    # Queue each invocation once per query, in recorded order.
+    invocations_by_query: dict[str, deque[list[Event]]] = defaultdict(deque)
+    for events in events_by_invocation_id.values():
+      queries = {
+          event.content.parts[0].text
+          for event in events
+          if event.author == _USER_AUTHOR
+          and event.content
+          and event.content.parts
+      }
+      for text in queries:
+        if text is not None:
+          invocations_by_query[text].append(events)
 
-    # Iterate through the provided queries and align them with the session
-    # events
-    for index, eval_entry in enumerate(responses):
+    responses = [entry.copy() for entry in data]
+    for eval_entry in responses:
       query = eval_entry.get("query")
       if not isinstance(query, str):
         raise ValueError("Each evaluation entry must contain a string query.")
       actual_tool_uses: list[dict[str, object]] = []
       response: str | None = None
 
-      # Search for the corresponding session events
-      for event in session_data.events:
-        # Match the query to a user event
-        if (
-            event.author == "user"
-            and event.content
-            and event.content.parts
-            and event.content.parts[0].text == query
-        ):
-          # Look for subsequent tool usage or model responses
-          for subsequent_event in session_data.events:
-            if subsequent_event.invocation_id == event.invocation_id:
-              content = subsequent_event.content
-              if content is None or not content.parts:
-                continue
-              first_part = content.parts[0]
-              # Extract tool usage
-              if first_part.function_call:
-                call = first_part.function_call
-                actual_tool_uses.append(
-                    {"tool_name": call.name, "tool_input": call.args}
-                )
-              # Extract final response
-              elif subsequent_event.author != "user":
-                response = first_part.text
+      matches = invocations_by_query[query]
+      if matches:
+        for event in matches.popleft():
+          content = event.content
+          if content is None or not content.parts:
+            continue
+          first_part = content.parts[0]
+          if first_part.function_call:
+            call = first_part.function_call
+            actual_tool_uses.append(
+                {"tool_name": call.name, "tool_input": call.args}
+            )
+          elif event.author != _USER_AUTHOR:
+            response = first_part.text
 
-      # Update the results for the current query
-      responses[index]["actual_tool_use"] = actual_tool_uses
-      responses[index]["response"] = response
+      eval_entry["actual_tool_use"] = actual_tool_uses
+      eval_entry["response"] = response
     return responses

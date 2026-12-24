@@ -18,7 +18,11 @@ from abc import ABC
 from collections.abc import Callable as CallableABC
 import inspect
 import logging
+import os
+import pathlib
+from types import GenericAlias
 from types import UnionType
+from typing import Annotated
 from typing import Any
 from typing import Callable
 from typing import get_args
@@ -29,11 +33,18 @@ from typing import TypeVar
 from typing import Union
 
 from google.genai import types
-from pydantic import BaseModel
+# Re-exported for backward compatibility: callers import base_tool.BaseModel.
+from pydantic import BaseModel  # noqa: F401  # pylint: disable=unused-import
+from pydantic import BeforeValidator
+from pydantic import ConfigDict
+from pydantic import PydanticUserError
+from pydantic import TypeAdapter
+from pydantic import ValidationError
 
 from ..utils.variant_utils import get_google_llm_variant
 from ..utils.variant_utils import GoogleLLMVariant
 
+# Kept for backward compatibility as a public module attribute.
 logger = logging.getLogger("google_adk." + __name__)
 
 if TYPE_CHECKING:
@@ -49,8 +60,108 @@ SelfTool = TypeVar("SelfTool", bound="BaseTool")
 
 
 def _is_callable_annotation(annotation: object) -> bool:
-  """Returns whether a resolved annotation describes a callable."""
-  return annotation is Callable or get_origin(annotation) is CallableABC
+  return (
+      annotation is Callable
+      or annotation is CallableABC
+      or get_origin(annotation) is CallableABC
+  )
+
+
+def _resolve_callable(value: Any) -> Any:
+  if not isinstance(value, str):
+    return value
+  from ..agents import config_agent_utils
+
+  return config_agent_utils.resolve_fully_qualified_name(value)
+
+
+def _make_path_validator(
+    path_type: type[pathlib.PurePath], base_dir: str
+) -> BeforeValidator:
+  """Returns a validator coercing str/PathLike into ``path_type``."""
+
+  def _coerce_path(value: Any) -> Any:
+    if not isinstance(value, (str, os.PathLike)):
+      return value
+    raw = os.fspath(value)
+    if not isinstance(raw, str):
+      raise ValueError(f"Expected str path, got {type(raw).__name__}.")
+    path = path_type(raw)
+    if (
+        base_dir
+        and not path.is_absolute()
+        and isinstance(path, type(pathlib.PurePath()))
+    ):
+      return path_type(base_dir) / path
+    return path
+
+  return BeforeValidator(_coerce_path)
+
+
+def _unwrap_annotated(annotation: Any) -> Any:
+  while get_origin(annotation) is Annotated:
+    annotation = get_args(annotation)[0]
+  return annotation
+
+
+def _adapt_config_annotation(annotation: Any, base_dir: str) -> Any:
+  """Wraps callable and path annotations for config deserialization."""
+  if _is_callable_annotation(annotation):
+    return Annotated[annotation, BeforeValidator(_resolve_callable)]
+  if inspect.isclass(annotation) and issubclass(annotation, pathlib.PurePath):
+    if (
+        issubclass(annotation, pathlib.Path)
+        and not issubclass(type(pathlib.Path()), annotation)
+        and not issubclass(annotation, type(pathlib.Path()))
+    ):
+      raise TypeError(f"Unsupported path type on this OS: {annotation!r}")
+    return Annotated[annotation, _make_path_validator(annotation, base_dir)]
+  origin, args = get_origin(annotation), get_args(annotation)
+  if origin is None or not args:
+    return annotation
+  if origin is Annotated:
+    new_args = (_adapt_config_annotation(args[0], base_dir), *args[1:])
+  else:
+    if origin in (Union, UnionType) and any(
+        _unwrap_annotated(a) is str for a in args
+    ):
+      new_args = tuple(
+          a
+          if _is_callable_annotation(_unwrap_annotated(a))
+          else _adapt_config_annotation(a, base_dir)
+          for a in args
+      )
+    else:
+      new_args = tuple(_adapt_config_annotation(a, base_dir) for a in args)
+    if origin is UnionType:
+      origin = Union
+  if all(new is old for new, old in zip(new_args, args)):
+    return annotation
+  return origin[new_args[0] if len(new_args) == 1 else new_args]
+
+
+_INTERNAL_LOC_PREFIXES = (
+    "function-before[",
+    "function-after[",
+    "function-plain[",
+    "function-wrap[",
+    "lax-or-strict[",
+    "json-or-python[",
+)
+
+
+def _format_validation_error(error: ValidationError) -> str:
+  parts = []
+  for item in error.errors():
+    loc = ".".join(
+        str(part)
+        for part in item["loc"][1:]
+        if not (
+            isinstance(part, str) and part.startswith(_INTERNAL_LOC_PREFIXES)
+        )
+    )
+    parts.append(f"{loc}: {item['msg']}" if loc else item["msg"])
+  return "; ".join(parts)
 
 
 class BaseTool(ABC):
@@ -243,8 +354,15 @@ class BaseTool(ABC):
   ) -> SelfTool:
     """Creates a tool instance from a config.
 
-    This default implementation uses inspect to automatically map config values
-    to constructor arguments based on their type hints. Subclasses should
+    This default implementation validates config values against constructor type
+    hints using Pydantic, forbidding extra fields on stdlib dataclasses and
+    plain TypedDicts while honoring each BaseModel's, Pydantic dataclass's, and
+    configured TypedDict's own config (stdlib dataclasses and plain TypedDicts
+    nested inside one inherit the enclosing type's ``extra`` setting). Fully
+    qualified callable names (except in unions that also include ``str``) and
+    relative paths (resolved against ``config_abs_path``) are adapted for
+    top-level parameters and standard container or union annotations, not fields
+    nested inside dataclasses, Pydantic models, or TypedDicts. Subclasses should
     override this method for custom initialization logic.
 
     Args:
@@ -254,67 +372,59 @@ class BaseTool(ABC):
 
     Returns:
       The tool instance.
+
+    Raises:
+      ValueError: If the config contains unknown arguments, invalid values, or
+        parameters with unsupported type annotations.
     """
-    from ..agents import config_agent_utils
-
-    # Get the constructor signature and resolve type hints
-    sig = inspect.signature(cls.__init__)
-    type_hints = get_type_hints(cls.__init__)
+    params = inspect.signature(cls.__init__).parameters
+    type_hints = get_type_hints(cls.__init__, include_extras=True)
     config_dict = config.model_dump()
-    kwargs = {}
+    base_dir = os.path.dirname(config_abs_path) if config_abs_path else ""
 
-    # Iterate through constructor parameters (skip "self")
-    for param_name, _ in sig.parameters.items():
-      if param_name == "self":
+    accepted: set[str] = set()
+    var_kw: str | None = None
+    for name, param in params.items():
+      if name == "self":
         continue
-      param_type = type_hints.get(param_name)
+      if param.kind in (param.POSITIONAL_OR_KEYWORD, param.KEYWORD_ONLY):
+        accepted.add(name)
+      elif param.kind is param.VAR_KEYWORD:
+        var_kw = name
 
-      if param_name in config_dict:
-        value = config_dict[param_name]
+    if var_kw is None:
+      unknown = sorted(set(config_dict) - accepted)
+    else:
+      unknown = ["self"] if "self" in config_dict else []
+    if unknown:
+      raise ValueError(
+          f"Unknown arguments for {cls.__name__}: {', '.join(unknown)}."
+      )
 
-        # Get the actual type T of the parameter if it's Optional[T]. Before
-        # Python 3.14, `T | None` has origin UnionType rather than Union.
-        if get_origin(param_type) in (Union, UnionType):
-          # This is Optional[T] which is Union[T, None]
-          args = get_args(param_type)
-          if len(args) == 2 and type(None) in args:
-            # Get the non-None type
-            actual_type = args[0] if args[1] is type(None) else args[1]
-            param_type = actual_type
-
-        if param_type in (int, str, bool, float):
-          kwargs[param_name] = value
-        elif (
-            inspect.isclass(param_type)
-            and issubclass(param_type, BaseModel)
-            and value is not None
-        ):
-          kwargs[param_name] = param_type.model_validate(value)
-        elif _is_callable_annotation(param_type):
-          kwargs[param_name] = config_agent_utils.resolve_fully_qualified_name(
-              value
-          )
-        elif param_type in (list, set, dict):
-          kwargs[param_name] = param_type(value)
-        elif get_origin(param_type) is list:
-          list_args = get_args(param_type)
-          if inspect.isclass(list_args[0]) and issubclass(
-              list_args[0], BaseModel
-          ):
-            kwargs[param_name] = [
-                list_args[0].model_validate(item) for item in value
-            ]
-          elif list_args[0] in (int, str, bool, float):
-            kwargs[param_name] = value
-          elif _is_callable_annotation(list_args[0]):
-            kwargs[param_name] = [
-                config_agent_utils.resolve_fully_qualified_name(item)
-                for item in value
-            ]
-          else:
-            logger.warning(
-                "Unsupported parsing for list argument: %s.", param_name
-            )
-        else:
-          logger.warning("Unsupported parsing for argument: %s.", param_name)
+    kwargs: dict[str, Any] = {}
+    for name, value in config_dict.items():
+      hint_key = name if name in accepted else var_kw
+      if hint_key is None or hint_key not in type_hints:
+        raise ValueError(f"Unsupported parsing for argument: {name}.")
+      try:
+        # Wrapping in list[T] lets TypeAdapter apply extra="forbid" to stdlib
+        # dataclasses and plain TypedDicts while honoring BaseModel config.
+        adapter: TypeAdapter[Any] = TypeAdapter(
+            GenericAlias(
+                list,
+                (_adapt_config_annotation(type_hints[hint_key], base_dir),),
+            ),
+            config=ConfigDict(extra="forbid"),
+        )
+        if not adapter.pydantic_complete and not adapter.rebuild():
+          raise ValueError(f"Unsupported parsing for argument: {name}.")
+      except (TypeError, NameError, PydanticUserError) as e:
+        raise ValueError(f"Unsupported parsing for argument: {name}.") from e
+      try:
+        kwargs[name] = adapter.validate_python([value])[0]
+      except ValidationError as e:
+        raise ValueError(
+            f"Invalid value for {cls.__name__} argument '{name}':"
+            f" {_format_validation_error(e)}"
+        ) from e
     return cls(**kwargs)

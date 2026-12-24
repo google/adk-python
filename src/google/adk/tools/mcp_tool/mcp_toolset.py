@@ -25,6 +25,7 @@ from typing import Any
 from typing import Awaitable
 from typing import Callable
 from typing import cast
+from typing import Coroutine
 from typing import TextIO
 from typing import TypeVar
 import warnings
@@ -47,6 +48,8 @@ from ...dependencies._mcp import SamplingCapability
 from ...dependencies._mcp import SamplingFnT
 from ...dependencies._mcp import StdioServerParameters
 from ...dependencies._mcp import Tool as McpBaseTool
+from ...features import FeatureName
+from ...features import is_feature_enabled
 from ...utils._function_call_names import RESERVED_TOOL_NAMES as _RESERVED_TOOL_NAMES
 from ...utils.env_utils import is_env_enabled
 from ..base_tool import BaseTool
@@ -55,12 +58,15 @@ from ..base_toolset import ToolPredicate
 from ..load_mcp_resource_tool import LoadMcpResourceTool
 from ..tool_configs import BaseToolConfig
 from ..tool_configs import ToolArgsConfig
+from ._retry_utils import make_retry_on_errors as _make_retry_on_errors
 from ._session_key_utils import call_with_session_key as _call_with_session_key
 from ._session_key_utils import strip_loop_scope as _strip_loop_scope
+# retry_on_errors stays imported so existing mcp_toolset.retry_on_errors callers
+# still resolve.
 from .mcp_session_manager import _http_debug_var
 from .mcp_session_manager import _is_session_terminated_error
 from .mcp_session_manager import MCPSessionManager
-from .mcp_session_manager import retry_on_errors
+from .mcp_session_manager import retry_on_errors  # pylint: disable=unused-import  # noqa: F401
 from .mcp_session_manager import SseConnectionParams
 from .mcp_session_manager import StdioConnectionParams
 from .mcp_session_manager import StreamableHTTPConnectionParams
@@ -71,6 +77,7 @@ from .mcp_tool import MCPTool  # pylint: disable=unused-import  # noqa: F401
 from .mcp_tool import McpTool
 from .mcp_tool import ProgressCallbackFactory
 from .mcp_tool import ProgressFnT
+from .session_context import SessionContext
 
 logger = logging.getLogger("google_adk." + __name__)
 
@@ -103,6 +110,12 @@ def _allow_config_stdio_servers_enabled() -> bool:
 
 
 T = TypeVar("T")
+
+_retry_idempotent_on_errors = _make_retry_on_errors(
+    retry_logger=logger,
+    idempotent=True,
+)
+
 
 # Hard ceiling on cached tool lists, so a `header_provider` minting a fresh
 # value per request cannot grow the cache without bound while entries are
@@ -495,16 +508,41 @@ class McpToolset(BaseToolset):
           session_headers
       )
       try:
-        return await asyncio.wait_for(
-            coroutine_func(session), timeout=timeout_in_seconds
-        )
+        session_context = None
+        if is_feature_enabled(FeatureName._MCP_GRACEFUL_ERROR_HANDLING):  # pylint: disable=protected-access
+          get_session_context = getattr(
+              self._mcp_session_manager, "_get_session_context", None
+          )
+          if callable(get_session_context):
+            session_context = _call_with_session_key(
+                get_session_context,
+                headers=session_headers,
+                session_key=session_key,
+            )
+        call_coro = coroutine_func(session)
+        if isinstance(session_context, SessionContext) and inspect.iscoroutine(
+            call_coro
+        ):
+          # Race the call against the background session task so transport
+          # crashes surface immediately instead of hanging until timeout.
+          # The isinstance check matches McpTool._call_tool_on_session: tests
+          # and external subclasses may inject mock session managers whose
+          # `_get_session_context` returns a Mock or None.
+          guarded_coro = cast(
+              Coroutine[Any, Any, T], call_coro
+          )  # Narrowed by inspect.iscoroutine above.
+          return await asyncio.wait_for(
+              session_context._run_guarded(guarded_coro),  # pylint: disable=protected-access
+              timeout=timeout_in_seconds,
+          )
+        return await asyncio.wait_for(call_coro, timeout=timeout_in_seconds)
       except Exception as e:
         logger.exception(
             f"Exception during MCP session execution: {error_message}: {e}"
         )
         # Drop the session the server has forgotten, so the retry from
-        # @retry_on_errors builds a fresh one instead of being handed the
-        # same dead session back.
+        # @_retry_idempotent_on_errors builds a fresh one instead of being
+        # handed the same dead session back.
         if _is_session_terminated_error(e):
           _call_with_session_key(
               self._mcp_session_manager._discard_session,  # pylint: disable=protected-access
@@ -589,7 +627,7 @@ class McpToolset(BaseToolset):
     while len(self._tool_list_cache) > _MAX_TOOL_LIST_CACHE_ENTRIES:
       self._tool_list_cache.popitem(last=False)
 
-  @retry_on_errors
+  @_retry_idempotent_on_errors
   async def get_tools(
       self,
       readonly_context: ReadonlyContext | None = None,

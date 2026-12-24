@@ -37,6 +37,7 @@ from ...sessions import base_session_service
 from ...utils._error_reporting import report_error
 from ..agent.interceptors.new_integration_extension import _NEW_A2A_ADK_INTEGRATION_EXTENSION
 from ..converters._file_uri_policy import DisallowedFileUriError
+from ..converters._user_parts import DisallowedUserPartError
 from ..converters.from_adk_event import create_error_status_event
 from ..converters.long_running_functions import handle_user_input
 from ..converters.long_running_functions import LongRunningFunctions
@@ -144,11 +145,8 @@ class _A2aAgentExecutor(AgentExecutor):
     message, task_id, context_id = _require_request_context(context)
 
     try:
-      run_request = self._config.request_converter(
-          context,
-          self._config._effective_a2a_part_converter(),
-      )
-    except DisallowedFileUriError as e:
+      run_request = self._config._convert_request(context)
+    except (DisallowedFileUriError, DisallowedUserPartError) as e:
       raise _compat.make_invalid_params_error(str(e)) from e
     except Exception as e:
       await self._publish_failure(task_id, context_id, event_queue, e)

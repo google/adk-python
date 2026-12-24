@@ -59,7 +59,7 @@ def _is_sync_tool(tool: BaseTool) -> bool:
   )
 
 
-async def _call_tool_in_thread_pool(
+async def call_tool_in_thread_pool(
     tool: BaseTool,
     args: dict[str, Any],
     tool_context: ToolContext,

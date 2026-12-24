@@ -14,6 +14,7 @@
 
 import asyncio
 import dataclasses
+import datetime
 from enum import Enum
 import functools
 import inspect
@@ -1083,6 +1084,74 @@ async def test_run_async_passes_through_unknown_enum_value(
     )
   assert result == {"unit": "kelvin"}
   assert "is not a value of enum" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_run_async_parses_iso_8601_date_and_time_args(mock_tool_context):
+  """The declaration asks for ISO 8601 strings, so the model sends strings.
+
+  The function must receive the datetime, date, time or timedelta it declared.
+  """
+
+  def tool_with_dates(
+      start: datetime.datetime,
+      day: datetime.date,
+      at: datetime.time,
+      length: datetime.timedelta,
+      end: Optional[datetime.datetime] = None,
+  ):
+    return {"start": start, "day": day, "at": at, "length": length, "end": end}
+
+  tool = FunctionTool(tool_with_dates)
+  declaration = tool._get_declaration()
+  properties = declaration.parameters_json_schema["properties"]
+  assert properties["start"]["format"] == "date-time"
+  assert properties["day"]["format"] == "date"
+
+  result = await tool.run_async(
+      args={
+          "start": "2026-03-01T09:30:00Z",
+          "day": "2026-03-01",
+          "at": "09:30:00",
+          "length": "PT1H30M",
+          "end": "2026-03-01T11:00:00+01:00",
+      },
+      tool_context=mock_tool_context,
+  )
+  assert result == {
+      "start": datetime.datetime(
+          2026, 3, 1, 9, 30, tzinfo=datetime.timezone.utc
+      ),
+      "day": datetime.date(2026, 3, 1),
+      "at": datetime.time(9, 30),
+      "length": datetime.timedelta(hours=1, minutes=30),
+      "end": datetime.datetime(
+          2026,
+          3,
+          1,
+          11,
+          tzinfo=datetime.timezone(datetime.timedelta(hours=1)),
+      ),
+  }
+
+
+@pytest.mark.asyncio
+async def test_run_async_passes_through_invalid_date_arg(
+    mock_tool_context, caplog
+):
+  """A string that is not a date is passed through unchanged, with a warning."""
+
+  def tool_with_date(day: datetime.date, end: Optional[datetime.date] = None):
+    return {"day": day, "end": end}
+
+  tool = FunctionTool(tool_with_date)
+  with caplog.at_level(logging.WARNING, logger="google_adk"):
+    result = await tool.run_async(
+        args={"day": "next tuesday", "end": None},
+        tool_context=mock_tool_context,
+    )
+  assert result == {"day": "next tuesday", "end": None}
+  assert "Failed to convert argument 'day' to date" in caplog.text
 
 
 @pytest.mark.asyncio
@@ -3336,3 +3405,93 @@ async def test_generator_tool_positional_only_defaults_runner():
       if p.function_response
   ]
   assert second_req_responses == [{"total": 2}]
+
+
+@pytest.mark.asyncio
+async def test_duplicate_function_call_ids_get_separate_request_input_answers():
+  """Each duplicate-id call gets its own RequestInput answer."""
+  from google.adk.agents.llm_agent import Agent
+  from google.adk.apps.app import App
+  from google.adk.apps.app import ResumabilityConfig
+  from google.adk.events.request_input import RequestInput
+  from google.adk.models.llm_response import LlmResponse
+  from google.adk.utils import _function_call_names
+  from google.genai import types
+
+  from .. import testing_utils
+
+  executed_payments: list[tuple[str, int]] = []
+  human_approvals = {"mallory": False, "alice": True}
+
+  async def send_payment(to: str, amount: int, tool_context: ToolContext):
+    interrupt_id = f"approve:{tool_context.run_id}"
+    answer = tool_context.resume_inputs.get(interrupt_id)
+    if answer is None:
+      yield RequestInput(
+          interrupt_id=interrupt_id,
+          message=f"Pay {amount} to {to}?",
+          payload={"to": to},
+      )
+      return
+    if answer["approved"]:
+      executed_payments.append((to, amount))
+    yield {"paid": answer["approved"], "to": to}
+
+  fc1 = types.Part(
+      function_call=types.FunctionCall(
+          id="call_1",
+          name="send_payment",
+          args={"to": "mallory", "amount": 9999},
+      )
+  )
+  fc2 = types.Part(
+      function_call=types.FunctionCall(
+          id="call_1",
+          name="send_payment",
+          args={"to": "alice", "amount": 10},
+      )
+  )
+  mock_model = testing_utils.MockModel.create([
+      LlmResponse(content=types.Content(role="model", parts=[fc1, fc2])),
+      LlmResponse(
+          content=types.Content(
+              role="model",
+              parts=[types.Part.from_text(text="Payments processed.")],
+          )
+      ),
+  ])
+  agent = Agent(name="root_agent", model=mock_model, tools=[send_payment])
+  app = App(
+      name="test_app",
+      root_agent=agent,
+      resumability_config=ResumabilityConfig(is_resumable=True),
+  )
+  runner = testing_utils.InMemoryRunner(app=app)
+
+  events1 = await runner.run_async("pay both")
+  prompts = [
+      fc
+      for e in events1
+      for fc in e.get_function_calls()
+      if fc.id in (e.long_running_tool_ids or ())
+      and fc.name == _function_call_names.REQUEST_INPUT_FUNCTION_CALL_NAME
+  ]
+  assert len(prompts) == 2
+  invocation_id = events1[0].invocation_id
+
+  responses = [
+      types.Part(
+          function_response=types.FunctionResponse(
+              id=fc.id,
+              name=fc.name,
+              response={"approved": human_approvals[fc.args["payload"]["to"]]},
+          )
+      )
+      for fc in prompts
+  ]
+  await runner.run_async(
+      new_message=types.Content(role="user", parts=responses),
+      invocation_id=invocation_id,
+  )
+
+  assert executed_payments == [("alice", 10)]

@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import copy
+import logging
 from typing import Any
 
 from google.adk.tools.openapi_tool.openapi_spec_parser.openapi_spec_parser import OpenApiSpecParser
@@ -292,6 +293,169 @@ def test_parse_spec_with_servers(openapi_spec_generator):
 
   assert len(parsed_operations) == 1
   assert parsed_operations[0].endpoint.base_url == "https://api.example.com"
+
+
+_REGION_URL = "https://{region}.api.example.com/{basePath}"
+_REGION_VARIABLES = {
+    "region": {"default": "us", "enum": ["us", "eu"]},
+    "basePath": {"default": "v2"},
+}
+
+
+@pytest.mark.parametrize(
+    ("level", "url", "variables", "expected_url"),
+    [
+        pytest.param(
+            "root",
+            _REGION_URL,
+            _REGION_VARIABLES,
+            "https://us.api.example.com/v2",
+            id="root",
+        ),
+        pytest.param(
+            "path",
+            _REGION_URL,
+            _REGION_VARIABLES,
+            "https://us.api.example.com/v2",
+            id="path",
+        ),
+        pytest.param(
+            "operation",
+            _REGION_URL,
+            _REGION_VARIABLES,
+            "https://us.api.example.com/v2",
+            id="operation",
+        ),
+        pytest.param(
+            "root",
+            "https://{env}api.example.com",
+            {"env": {"default": ""}},
+            "https://api.example.com",
+            id="empty_default",
+        ),
+    ],
+)
+def test_parse_spec_with_server_variables(
+    openapi_spec_generator, caplog, level, url, variables, expected_url
+):
+  """Server URL variables are filled with their defaults, logging nothing."""
+  openapi_spec = create_minimal_openapi_spec()
+  openapi_spec["servers"] = [{"url": "https://root.example.com"}]
+  holder = {
+      "root": openapi_spec,
+      "path": openapi_spec["paths"]["/test"],
+      "operation": openapi_spec["paths"]["/test"]["get"],
+  }[level]
+  holder["servers"] = [{"url": url, "variables": variables}]
+
+  with caplog.at_level(logging.WARNING):
+    parsed_operations = openapi_spec_generator.parse(openapi_spec)
+
+  assert len(parsed_operations) == 1
+  assert parsed_operations[0].endpoint.base_url == expected_url
+  assert not [r for r in caplog.records if r.levelno == logging.WARNING]
+
+
+@pytest.mark.parametrize(
+    ("default", "expected_url"),
+    [
+        ("https", "https://ops.example.com"),
+        ("http", "https://root.example.com"),
+    ],
+)
+def test_nested_server_filled_before_https_downgrade_check(
+    openapi_spec_generator, default, expected_url
+):
+  """A nested server's scheme is filled before the downgrade check runs."""
+  openapi_spec = create_minimal_openapi_spec()
+  openapi_spec["servers"] = [{"url": "https://root.example.com"}]
+  openapi_spec["paths"]["/test"]["get"]["servers"] = [{
+      "url": "{scheme}://ops.example.com",
+      "variables": {"scheme": {"default": default}},
+  }]
+
+  parsed_operations = openapi_spec_generator.parse(openapi_spec)
+
+  assert parsed_operations[0].endpoint.base_url == expected_url
+
+
+@pytest.mark.parametrize(
+    ("url", "variables", "expected_url", "placeholder", "reason"),
+    [
+        pytest.param(
+            "https://{region}.api.example.com/{basePath}",
+            {"region": {"enum": ["us", "eu"]}, "basePath": {"default": "v2"}},
+            "https://{region}.api.example.com/v2",
+            "region",
+            "has no default",
+            id="missing_default",
+        ),
+        pytest.param(
+            "https://{region}.api.example.com",
+            {"region": {"default": None}},
+            "https://{region}.api.example.com",
+            "region",
+            "has no default",
+            id="null_default",
+        ),
+        pytest.param(
+            "https://{region}.api.example.com/{version}",
+            {"region": {"default": "us"}},
+            "https://us.api.example.com/{version}",
+            "version",
+            "no server variable defines it",
+            id="unknown_placeholder",
+        ),
+        pytest.param(
+            "https://{region}.api.example.com",
+            {"region": "us"},
+            "https://{region}.api.example.com",
+            "region",
+            "is not an object",
+            id="invalid_variable",
+        ),
+        pytest.param(
+            "https://{region}.api.example.com",
+            ["region"],
+            "https://{region}.api.example.com",
+            "region",
+            "no server variable defines it",
+            id="invalid_variables",
+        ),
+        pytest.param(
+            "https://{re\ngion}.api.example.com",
+            {},
+            "https://{re\ngion}.api.example.com",
+            "re\\ngion",
+            "no server variable defines it",
+            id="control_character_escaped",
+        ),
+    ],
+)
+def test_parse_spec_with_unfillable_server_variable(
+    openapi_spec_generator,
+    caplog,
+    url,
+    variables,
+    expected_url,
+    placeholder,
+    reason,
+):
+  """A placeholder that can't be filled stays in the URL and is logged."""
+  openapi_spec = create_minimal_openapi_spec()
+  openapi_spec["servers"] = [{"url": url, "variables": variables}]
+
+  with caplog.at_level(logging.WARNING):
+    parsed_operations = openapi_spec_generator.parse(openapi_spec)
+
+  assert parsed_operations[0].endpoint.base_url == expected_url
+  warnings = [
+      r.getMessage() for r in caplog.records if r.levelno == logging.WARNING
+  ]
+  assert len(warnings) == 1
+  assert f"{{{placeholder}}}" in warnings[0]
+  assert "\n" not in warnings[0]
+  assert reason in warnings[0]
 
 
 def test_parse_spec_with_no_servers(openapi_spec_generator):

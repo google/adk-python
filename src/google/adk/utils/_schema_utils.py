@@ -24,6 +24,7 @@ from collections.abc import Callable
 from collections.abc import Mapping
 from collections.abc import Sequence
 import copy
+import datetime
 from enum import Enum
 import inspect
 import json
@@ -260,39 +261,48 @@ def schema_to_json_schema(schema: SchemaType) -> dict[str, Any]:
   json_schema = cast(types.Schema, schema).model_dump(
       by_alias=True, exclude_none=True, mode="json"
   )
-  lowercase_schema_types(json_schema)
+  # Keeps nullable: workflow resume validation reads a string type.
+  lowercase_schema_types(json_schema, convert_nullable=False)
   return json_schema
 
 
-def lowercase_schema_types(value: object) -> None:
-  """Lowercases the JSON Schema ``type`` strings in a schema, in place.
+def _json_schema_equal(left: object, right: object) -> bool:
+  """Compares JSON values, keeping booleans distinct from numbers."""
+  if isinstance(left, bool) or isinstance(right, bool):
+    return type(left) is type(right) and left == right
+  if isinstance(left, list) and isinstance(right, list):
+    return len(left) == len(right) and all(
+        _json_schema_equal(a, b) for a, b in zip(left, right)
+    )
+  if isinstance(left, dict) and isinstance(right, dict):
+    return left.keys() == right.keys() and all(
+        _json_schema_equal(left[key], right[key]) for key in left
+    )
+  return left == right
 
-  ``types.Schema`` serializes its type as the uppercase enum name (``STRING``),
-  while JSON Schema and the model providers that consume it expect ``string``.
-  A type may also be a list of names, as in ``["STRING", "NULL"]``. Nested
-  subschemas are reached through the schema keywords only, so a ``type`` key
-  inside a ``default`` or ``example`` value is left untouched.
+
+def lowercase_schema_types(
+    value: object, *, convert_nullable: bool = True
+) -> None:
+  """Normalizes GenAI type names and nullability for JSON Schema, in place.
+
+  Only schema keywords are traversed; default and example values remain data.
+  Nullable typed schemas use type lists, keeping subschemas and references at
+  their original paths. Applicators that can reject null need a union instead.
 
   Args:
     value: A JSON Schema dict, or a list of them. Mutated in place.
+    convert_nullable: Whether to convert nullable to JSON Schema unions. Set to
+      False for Gemini schemas, which natively support nullable.
   """
   if isinstance(value, list):
     for item in value:
-      lowercase_schema_types(item)
+      lowercase_schema_types(item, convert_nullable=convert_nullable)
     return
-
   if not isinstance(value, dict):
     return
 
-  schema_type = value.get("type")
-  if isinstance(schema_type, str):
-    value["type"] = schema_type.lower()
-  elif isinstance(schema_type, list):
-    value["type"] = [
-        item.lower() if isinstance(item, str) else item for item in schema_type
-    ]
-
-  for dict_key in (
+  for key in (
       "$defs",
       "definitions",
       "defs",
@@ -300,12 +310,11 @@ def lowercase_schema_types(value: object) -> None:
       "patternProperties",
       "properties",
   ):
-    child_dict = value.get(dict_key)
-    if isinstance(child_dict, dict):
-      for child_value in child_dict.values():
-        lowercase_schema_types(child_value)
-
-  for single_key in (
+    children = value.get(key)
+    if isinstance(children, dict):
+      for child in children.values():
+        lowercase_schema_types(child, convert_nullable=convert_nullable)
+  for key in (
       "additionalItems",
       "additionalProperties",
       "additional_properties",
@@ -318,12 +327,6 @@ def lowercase_schema_types(value: object) -> None:
       "then",
       "unevaluatedItems",
       "unevaluatedProperties",
-  ):
-    child_value = value.get(single_key)
-    if isinstance(child_value, (dict, list)):
-      lowercase_schema_types(child_value)
-
-  for list_key in (
       "allOf",
       "all_of",
       "anyOf",
@@ -332,9 +335,71 @@ def lowercase_schema_types(value: object) -> None:
       "one_of",
       "prefixItems",
   ):
-    child_list = value.get(list_key)
-    if isinstance(child_list, list):
-      lowercase_schema_types(child_list)
+    lowercase_schema_types(value.get(key), convert_nullable=convert_nullable)
+
+  schema_type = value.get("type")
+  if isinstance(schema_type, str):
+    value["type"] = schema_type.lower()
+  elif isinstance(schema_type, list):
+    value["type"] = [
+        item.lower() if isinstance(item, str) else item for item in schema_type
+    ]
+
+  if not convert_nullable or value.pop("nullable", False) is not True:
+    return
+
+  # Widen type/enum in place, preserving properties, items and their descendants
+  # as JSON Pointer targets even when applicators also need a null alternative.
+  if "type" in value:
+    schema_type = value["type"]
+    if isinstance(schema_type, str):
+      value["type"] = (
+          [schema_type, "null"] if schema_type != "null" else ["null"]
+      )
+    elif isinstance(schema_type, list) and "null" not in schema_type:
+      schema_type.append("null")
+  if "const" in value:
+    constant = value.pop("const")
+    value["enum"] = (
+        [constant]
+        if "enum" not in value
+        or any(_json_schema_equal(constant, item) for item in value["enum"])
+        else []
+    )
+  if "enum" in value and not any(
+      _json_schema_equal(None, item) for item in value["enum"]
+  ):
+    value["enum"].append(None)
+
+  # Only applicators/references can still reject null. Move those constraints
+  # into a union, leaving all other keywords and subschemas at their old paths.
+  union_keys = (
+      "$ref",
+      "$dynamicRef",
+      "allOf",
+      "all_of",
+      "oneOf",
+      "one_of",
+      "not",
+      "if",
+      "then",
+      "else",
+  )
+  needs_union = any(key in value for key in union_keys) or (
+      "type" in value and any(key in value for key in ("anyOf", "any_of"))
+  )
+  if needs_union:
+    constraints = {
+        key: value.pop(key)
+        for key in (*union_keys, "anyOf", "any_of")
+        if key in value
+    }
+    value["anyOf"] = [constraints, {"type": "null"}]
+  elif "type" not in value:
+    for key in ("anyOf", "any_of"):
+      if key in value:
+        value[key].append({"type": "null"})
+    # Untyped type-specific keywords already accept null.
 
 
 def enforce_strict_openai_schema(schema: dict[str, Any]) -> None:
@@ -381,7 +446,11 @@ def enforce_strict_openai_schema(schema: dict[str, Any]) -> None:
 
   # Ensure all object schemas have additionalProperties: false and list every
   # property as required.
-  if schema.get("type") == "object" and "properties" in schema:
+  schema_type = schema.get("type")
+  is_object = schema_type == "object" or (
+      isinstance(schema_type, list) and "object" in schema_type
+  )
+  if is_object and "properties" in schema:
     schema["additionalProperties"] = False
     schema["required"] = sorted(schema["properties"].keys())
 
@@ -839,6 +908,15 @@ def _find_enum_member(enum_type: type[Enum], value: object) -> Enum | None:
   return None
 
 
+# Types the declaration describes as an ISO 8601 string.
+_ISO_8601_TYPES = (
+    datetime.datetime,
+    datetime.date,
+    datetime.time,
+    datetime.timedelta,
+)
+
+
 def preprocess_args(
     args: dict[str, Any],
     signature: inspect.Signature | None,
@@ -849,7 +927,9 @@ def preprocess_args(
   Converts dictionary values to Pydantic model instances where the function
   signature expects a BaseModel subclass, an Optional or list of one, raw
   values to the member where it expects an Enum, Optional[Enum] or
-  list[Enum], and integral floats to int where it expects int or list[int].
+  list[Enum], ISO 8601 strings to the value where it expects a datetime, date,
+  time or timedelta, and integral floats to int where it expects int or
+  list[int].
 
   Args:
     args: The incoming argument dictionary to preprocess.
@@ -859,7 +939,7 @@ def preprocess_args(
 
   Returns:
     A copy of args with applicable values converted to Pydantic model
-    instances, Enum members or ints.
+    instances, Enum members, dates and times, or ints.
   """
   converted_args = args.copy()
   if signature is None:
@@ -927,6 +1007,25 @@ def preprocess_args(
               )
             else:
               converted_args[param_name] = member
+          continue
+
+        # The declaration describes these types as ISO 8601 strings, so the
+        # model sends a string back. Parse it into the declared type. Only the
+        # scalar and Optional forms are parsed; a list of them is left as is.
+        if target_type in _ISO_8601_TYPES:
+          if isinstance(args[param_name], str):
+            try:
+              converted_args[param_name] = TypeAdapter(
+                  target_type
+              ).validate_python(args[param_name])
+            except Exception as e:
+              logger.warning(
+                  "Failed to convert argument '%s' to %s: %s; passing it"
+                  " through unchanged.",
+                  param_name,
+                  target_type.__name__,
+                  e,
+              )
           continue
 
         # Some session stores persist call args as a proto `Struct`, whose

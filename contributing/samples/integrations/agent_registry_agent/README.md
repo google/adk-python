@@ -52,3 +52,8 @@ It also shows (in comments) how to:
 - Get a `RemoteA2aAgent` instance using `get_remote_a2a_agent(name)`.
 - Get an `McpToolset` instance using `get_mcp_toolset(name)`.
 - Resolve a model endpoint using `get_model_name(name)`.
+
+## Resources
+
+- [Google Cloud Agent Registry documentation](https://docs.cloud.google.com/agent-registry)
+- [Tested Agent Registry Python samples](https://github.com/GoogleCloudPlatform/python-docs-samples/tree/main/agentregistry)

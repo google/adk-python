@@ -48,12 +48,14 @@ from google.adk.models.anthropic_llm import to_google_genai_finish_reason
 from google.adk.models.llm_request import LlmRequest
 from google.adk.models.llm_response import LlmResponse
 from google.adk.tools.function_tool import FunctionTool
+from google.adk.utils._google_client_headers import get_tracking_headers
 from google.api_core import exceptions as google_exceptions
 from google.auth import exceptions as google_auth_exceptions
 from google.genai import types
 from google.genai.types import Content
 from google.genai.types import Part
 import httpx
+from jsonschema import Draft202012Validator
 from pydantic import BaseModel
 import pytest
 
@@ -730,6 +732,78 @@ def test_function_declaration_to_tool_param(
       function_declaration_to_tool_param(function_declaration)
       == expected_tool_param
   )
+
+
+def test_vertex_optional_tool_parameters_still_accept_null(monkeypatch):
+  """Vertex-sanitized declarations keep null valid in the Anthropic payload."""
+  monkeypatch.setenv("GOOGLE_GENAI_USE_ENTERPRISE", "1")
+
+  def weather(city: str | None = None):
+    """Look up the weather."""
+
+  declaration = FunctionTool(weather)._get_declaration()
+
+  tool = function_declaration_to_tool_param(declaration)
+
+  validator = Draft202012Validator(tool["input_schema"])
+  assert validator.is_valid({"city": None})
+  assert validator.is_valid({"city": "Paris"})
+  assert not validator.is_valid({"city": 7})
+  assert (
+      declaration.parameters_json_schema["properties"]["city"]["nullable"]
+      is True
+  )
+
+
+def test_nullable_output_schema_tool_accepts_null():
+  """A nullable response schema property accepts null in the output tool."""
+  output_tool = anthropic_llm._OutputSchemaTool.for_schema(
+      types.Schema(
+          type=types.Type.OBJECT,
+          properties={
+              "city": types.Schema(type=types.Type.STRING, nullable=True)
+          },
+          required=["city"],
+      )
+  )
+
+  input_schema = output_tool.param["input_schema"]
+  validator = Draft202012Validator(input_schema)
+  assert validator.is_valid({"city": None})
+  assert validator.is_valid({"city": "Paris"})
+  assert not validator.is_valid({"city": 7})
+  assert "nullable" not in input_schema["properties"]["city"]
+
+
+@pytest.mark.parametrize(
+    "response_schema",
+    [
+        types.Schema(
+            type=types.Type.OBJECT,
+            nullable=True,
+            properties={"city": types.Schema(type=types.Type.STRING)},
+        ),
+        {
+            "type": ["object", "null"],
+            "properties": {"city": {"type": "string"}},
+        },
+    ],
+    ids=["nullable_schema", "json_schema_type_list"],
+)
+def test_nullable_object_output_schema_nests_and_accepts_null(
+    response_schema,
+):
+  """A nullable object response schema nests so the tool still accepts null."""
+  output_tool = anthropic_llm._OutputSchemaTool.for_schema(response_schema)
+
+  input_schema = output_tool.param["input_schema"]
+  validator = Draft202012Validator(input_schema)
+  assert output_tool.nests_value
+  assert input_schema["type"] == "object"
+  assert validator.is_valid({"response": None})
+  assert validator.is_valid({"response": {"city": "Paris"}})
+  assert not validator.is_valid({"response": {"city": 7}})
+  assert output_tool.to_text({"response": None}) == "null"
 
 
 @pytest.fixture
@@ -1748,6 +1822,68 @@ def test_part_to_message_block_rejects_unsupported_image_mime_type():
 
   with pytest.raises(ValueError, match="Unsupported Anthropic image MIME"):
     part_to_message_block(part)
+
+
+@pytest.mark.parametrize(
+    "raw_mime_type, expected_media_type",
+    [
+        ("IMAGE/PNG", "image/png"),
+        (" image/jpeg; name=photo.jpg", "image/jpeg"),
+    ],
+)
+def test_part_to_message_block_normalizes_inline_image_mime_type(
+    raw_mime_type, expected_media_type
+):
+  image_data = b"fake-image-bytes"
+  part = Part(inline_data=types.Blob(mime_type=raw_mime_type, data=image_data))
+
+  result = part_to_message_block(part)
+
+  assert result["type"] == "image"
+  assert result["source"]["type"] == "base64"
+  assert result["source"]["media_type"] == expected_media_type
+  assert result["source"]["data"] == base64.b64encode(image_data).decode()
+
+
+@pytest.mark.parametrize(
+    "raw_mime_type",
+    ["Application/PDF", " APPLICATION/PDF ; name=doc.pdf"],
+)
+def test_part_to_message_block_normalizes_inline_pdf_mime_type(raw_mime_type):
+  pdf_data = b"%PDF-1.4 fake pdf content"
+  part = Part(inline_data=types.Blob(mime_type=raw_mime_type, data=pdf_data))
+
+  result = part_to_message_block(part)
+
+  assert result["type"] == "document"
+  assert result["source"]["type"] == "base64"
+  assert result["source"]["media_type"] == "application/pdf"
+  assert result["source"]["data"] == base64.b64encode(pdf_data).decode()
+
+
+def test_part_to_message_block_rejects_uppercase_unsupported_image_mime_type():
+  part = Part(inline_data=types.Blob(mime_type="IMAGE/BMP", data=b"bitmap"))
+
+  with pytest.raises(ValueError, match="Unsupported Anthropic image MIME"):
+    part_to_message_block(part)
+
+
+def test_content_to_message_param_skips_uppercase_media_on_assistant_turn():
+  content = Content(
+      role="model",
+      parts=[
+          Part.from_text(text="Done"),
+          Part.from_bytes(data=b"png-bytes", mime_type="IMAGE/PNG"),
+          Part.from_bytes(data=b"%PDF-1.4", mime_type="Application/PDF"),
+      ],
+  )
+
+  result = content_to_message_param(content)
+
+  assert result == {
+      "role": "assistant",
+      "content": [{"type": "text", "text": "Done"}],
+  }
 
 
 def test_part_to_message_block_with_gcs_pdf_document():
@@ -4953,6 +5089,7 @@ async def test_sampling_config_fits_installed_sdk_create_signature(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("via_http_options", [False, True])
 @pytest.mark.parametrize(
     ("header_name", "header_value"),
     [
@@ -4961,18 +5098,30 @@ async def test_sampling_config_fits_installed_sdk_create_signature(
     ],
 )
 async def test_sampling_config_omitted_on_api_2026_10_21(
-    stream, header_name, header_value, generate_content_response
+    stream,
+    via_http_options,
+    header_name,
+    header_value,
+    generate_content_response,
 ):
   """API version 2026-10-21 rejects sampling params, so drop them and warn."""
+  headers = {header_name: header_value}
   client = AsyncAnthropic(
       api_key="placeholder-not-a-real-key",
-      default_headers={header_name: header_value},
+      default_headers=None if via_http_options else headers,
   )
   llm = AnthropicLlm(model="claude-sonnet-4-20250514", client=client)
   request = LlmRequest(
       model="claude-sonnet-4-20250514",
       contents=[Content(role="user", parts=[Part.from_text(text="Hello")])],
-      config=types.GenerateContentConfig(temperature=0.7, top_p=0.9, top_k=50),
+      config=types.GenerateContentConfig(
+          temperature=0.7,
+          top_p=0.9,
+          top_k=50,
+          http_options=(
+              types.HttpOptions(headers=headers) if via_http_options else None
+          ),
+      ),
   )
 
   async def reply(**kwargs):
@@ -6691,6 +6840,128 @@ async def test_transient_assistant_tail_still_appends_user_turn_and_fixed_sig_su
     with mock.patch.object(llm, "_anthropic_client", mock_client):
       _ = [r async for r in llm.generate_content_async(plain, stream=stream)]
     assert mock_client.messages.create.called
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("llm_cls", "model", "client_cls"),
+    [
+        (AnthropicLlm, "claude-sonnet-4-20250514", AsyncAnthropic),
+        (Claude, "claude-sonnet-4@20250514", AsyncAnthropicVertex),
+    ],
+)
+async def test_forwards_http_options_headers_and_timeout(
+    generate_content_response, llm_cls, model, client_cls
+):
+  """http_options headers and timeout (ms -> s) reach messages.create."""
+  mock_client = mock.MagicMock(spec=client_cls)
+  mock_client.messages = mock.MagicMock()
+  mock_client.messages.create = mock.AsyncMock(
+      return_value=generate_content_response
+  )
+  llm = llm_cls(model=model)
+
+  llm_request = LlmRequest(
+      model=model,
+      contents=[
+          types.Content(role="user", parts=[types.Part.from_text(text="Hello")])
+      ],
+      config=types.GenerateContentConfig(
+          http_options=types.HttpOptions(
+              headers={"x-request-id": "abc123", "User-Agent": "my-app/1.0"},
+              timeout=500,
+          )
+      ),
+  )
+
+  with mock.patch.object(llm, "_anthropic_client", mock_client):
+    async for _ in llm.generate_content_async(llm_request):
+      pass
+
+  _, kwargs = mock_client.messages.create.call_args
+  if client_cls is AsyncAnthropicVertex:
+    tracking = get_tracking_headers()
+    assert kwargs["extra_headers"] == {
+        "x-request-id": "abc123",
+        "user-agent": f"{tracking['user-agent']} my-app/1.0",
+        "x-goog-api-client": tracking["x-goog-api-client"],
+    }
+  else:
+    assert kwargs["extra_headers"] == {
+        "x-request-id": "abc123",
+        "User-Agent": "my-app/1.0",
+    }
+  assert kwargs["timeout"] == 0.5
+
+
+@pytest.mark.asyncio
+async def test_http_options_extra_body_merges_with_sampling_extra_body(
+    generate_content_response,
+):
+  """http_options.extra_body is merged with the sampling extra_body."""
+  mock_client = mock.MagicMock()
+  mock_client.messages.create = mock.AsyncMock(
+      return_value=generate_content_response
+  )
+  llm = AnthropicLlm(model="claude-3-5-sonnet-20241022")
+
+  llm_request = LlmRequest(
+      model="claude-3-5-sonnet-20241022",
+      contents=[
+          types.Content(role="user", parts=[types.Part.from_text(text="Hello")])
+      ],
+      config=types.GenerateContentConfig(
+          temperature=0.3,
+          top_p=0.9,
+          http_options=types.HttpOptions(
+              extra_body={"custom_flag": True},
+          ),
+      ),
+  )
+
+  with (
+      mock.patch.object(llm, "_get_anthropic_client", return_value=mock_client),
+      mock.patch.object(
+          anthropic_llm, "_client_rejects_sampling", return_value=False
+      ),
+  ):
+    async for _ in llm.generate_content_async(llm_request):
+      pass
+
+  _, kwargs = mock_client.messages.create.call_args
+  assert kwargs["extra_body"] == {
+      "temperature": 0.3,
+      "top_p": 0.9,
+      "custom_flag": True,
+  }
+
+
+@pytest.mark.asyncio
+async def test_streaming_forwards_http_options_headers_and_timeout():
+  """The streaming path forwards http_options headers and timeout too."""
+  mock_client = MagicMock()
+  mock_client.messages.create = AsyncMock(
+      return_value=_make_mock_stream_events([])
+  )
+  llm = AnthropicLlm(model="claude-sonnet-4-20250514")
+  llm_request = LlmRequest(
+      model="claude-sonnet-4-20250514",
+      contents=[Content(role="user", parts=[Part.from_text(text="Hi")])],
+      config=types.GenerateContentConfig(
+          http_options=types.HttpOptions(
+              headers={"x-request-id": "stream-789"},
+              timeout=2000,
+          )
+      ),
+  )
+
+  with mock.patch.object(llm, "_anthropic_client", mock_client):
+    _ = [r async for r in llm.generate_content_async(llm_request, stream=True)]
+
+  _, kwargs = mock_client.messages.create.call_args
+  assert kwargs["stream"] is True
+  assert kwargs["extra_headers"] == {"x-request-id": "stream-789"}
+  assert kwargs["timeout"] == 2.0
 
 
 @pytest.mark.asyncio
