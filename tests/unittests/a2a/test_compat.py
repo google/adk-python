@@ -256,14 +256,13 @@ def test_get_skill_security_v1_extracts_scheme_scopes(monkeypatch):
 # -----------------------------------------------------------------------------
 # a2a_version_headers
 # -----------------------------------------------------------------------------
-def test_a2a_version_headers_names_the_sdk_protocol_version():
+def test_a2a_version_headers_stays_on_1_0_when_the_sdk_moves_on(monkeypatch):
   if _compat.IS_A2A_V1:
-    from a2a.utils.constants import PROTOCOL_VERSION_CURRENT
-    from a2a.utils.constants import VERSION_HEADER
+    from a2a.utils import constants
 
-    assert _compat.a2a_version_headers() == {
-        VERSION_HEADER: PROTOCOL_VERSION_CURRENT
-    }
+    monkeypatch.setattr(constants, 'PROTOCOL_VERSION_CURRENT', '1.1')
+
+    assert _compat.a2a_version_headers() == {constants.VERSION_HEADER: '1.0'}
   else:
     assert _compat.a2a_version_headers() == {}
 
