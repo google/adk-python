@@ -52,6 +52,7 @@ from google.adk.tools.openapi_tool.auth.auth_helpers import service_account_sche
 from google.adk.tools.openapi_tool.auth.auth_helpers import token_to_scheme_credential
 from google.adk.tools.openapi_tool.auth.credential_exchangers import service_account_exchanger
 from google.adk.tools.openapi_tool.common.common import ApiParameter
+from google.adk.tools.openapi_tool.openapi_spec_parser.openapi_spec_parser import OpenApiSpecParser
 from google.adk.tools.openapi_tool.openapi_spec_parser.openapi_spec_parser import OperationEndpoint
 from google.adk.tools.openapi_tool.openapi_spec_parser.openapi_spec_parser import ParsedOperation
 from google.adk.tools.openapi_tool.openapi_spec_parser.operation_parser import OperationParser
@@ -6030,3 +6031,173 @@ async def test_call_returns_error_for_body_unencodable_in_declared_charset(
 
   assert not captured_requests
   assert f"cannot be encoded as {expected_charset!r}" in result["error"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "media_type, value, expected_url",
+    [
+        (
+            "application/json",
+            {"a": True},
+            "https://example.com/x?filter=%7B%22a%22%3A+true%7D",
+        ),
+        (
+            "application/vnd.api+json; charset=utf-8",
+            {"ids": [1, 2]},
+            "https://example.com/x?filter=%7B%22ids%22%3A+%5B1%2C+2%5D%7D",
+        ),
+        (
+            "application/json",
+            {},
+            "https://example.com/x?filter=%7B%7D",
+        ),
+    ],
+)
+async def test_call_serializes_query_parameter_declared_with_content(
+    media_type: str, value: dict[str, object], expected_url: str
+) -> None:
+  spec = {
+      "openapi": "3.0.3",
+      "info": {"title": "t", "version": "1"},
+      "servers": [{"url": "https://example.com"}],
+      "paths": {
+          "/x": {
+              "get": {
+                  "operationId": "op",
+                  "responses": {},
+                  "parameters": [{
+                      "name": "filter",
+                      "in": "query",
+                      "content": {
+                          media_type: {
+                              "schema": {
+                                  "type": "object",
+                                  "properties": {"a": {"type": "boolean"}},
+                              }
+                          }
+                      },
+                  }],
+              }
+          }
+      },
+  }
+  captured_urls: list[str] = []
+
+  def handler(request: httpx.Request) -> httpx.Response:
+    captured_urls.append(str(request.url))
+    return httpx.Response(200, json={"ok": True})
+
+  parsed = OpenApiSpecParser().parse(spec)[0]
+  round_tripped = ParsedOperation.model_validate_json(
+      parsed.model_dump_json(by_alias=True)
+  )
+  tool = RestApiTool.from_parsed_operation(
+      round_tripped,
+      allow_private_network_access=True,
+      httpx_client_factory=lambda: httpx.AsyncClient(
+          transport=httpx.MockTransport(handler)
+      ),
+  )
+
+  decl_schema = tool._get_declaration().parameters_json_schema
+  assert decl_schema is not None
+  assert decl_schema["properties"]["filter"]["type"] == "object"
+  assert decl_schema["properties"]["filter"]["properties"] == {
+      "a": {"type": "boolean"}
+  }
+
+  result = await tool.run_async(args={"filter": value}, tool_context=None)
+
+  assert result == {"ok": True}
+  assert captured_urls == [expected_url]
+
+
+@pytest.mark.asyncio
+async def test_call_serializes_header_cookie_and_path_parameters_with_content() -> (
+    None
+):
+  spec = {
+      "openapi": "3.0.3",
+      "info": {"title": "t", "version": "1"},
+      "servers": [{"url": "https://example.com"}],
+      "paths": {
+          "/items/{item_key}": {
+              "get": {
+                  "operationId": "get_item",
+                  "responses": {},
+                  "parameters": [
+                      {
+                          "name": "item_key",
+                          "in": "path",
+                          "required": True,
+                          "content": {
+                              "application/json": {
+                                  "schema": {
+                                      "type": "object",
+                                      "properties": {"id": {"type": "integer"}},
+                                  }
+                              }
+                          },
+                      },
+                      {
+                          "name": "X-Filter",
+                          "in": "header",
+                          "content": {
+                              "application/json": {
+                                  "schema": {
+                                      "type": "object",
+                                      "properties": {
+                                          "active": {"type": "boolean"}
+                                      },
+                                  }
+                              }
+                          },
+                      },
+                      {
+                          "name": "prefs",
+                          "in": "cookie",
+                          "content": {
+                              "application/json": {
+                                  "schema": {
+                                      "type": "object",
+                                      "properties": {
+                                          "dark": {"type": "boolean"}
+                                      },
+                                  }
+                              }
+                          },
+                      },
+                  ],
+              }
+          }
+      },
+  }
+  captured_requests: list[httpx.Request] = []
+
+  def handler(request: httpx.Request) -> httpx.Response:
+    captured_requests.append(request)
+    return httpx.Response(200, json={"ok": True})
+
+  tool = RestApiTool.from_parsed_operation(
+      OpenApiSpecParser().parse(spec)[0],
+      allow_private_network_access=True,
+      httpx_client_factory=lambda: httpx.AsyncClient(
+          transport=httpx.MockTransport(handler)
+      ),
+  )
+
+  await tool.run_async(
+      args={
+          "item_key": {"id": 7},
+          "x_filter": {"active": True},
+          "prefs": {"dark": False},
+      },
+      tool_context=None,
+  )
+
+  (request,) = captured_requests
+  assert request.url.raw_path == b"/items/%7B%22id%22%3A%207%7D"
+  assert request.headers["X-Filter"] == '{"active": true}'
+  assert "prefs=" in request.headers["cookie"]
+  assert '{"dark": false}' in request.headers["cookie"]

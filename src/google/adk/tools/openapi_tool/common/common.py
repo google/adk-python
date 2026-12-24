@@ -87,6 +87,7 @@ class ApiParameter(BaseModel):
   # OpenAPI serialization of the value; None means the location's default.
   style: str | None = None
   explode: bool | None = None
+  media_type: str | None = None
 
   def model_post_init(self, _: Any) -> None:
     if not self.py_name:
@@ -128,6 +129,7 @@ class ApiParameter(BaseModel):
         'required': self.required,
         'style': self.style,
         'explode': self.explode,
+        'media_type': self.media_type,
     }
     if info.exclude_none:
       return {k: v for k, v in data.items() if v is not None}

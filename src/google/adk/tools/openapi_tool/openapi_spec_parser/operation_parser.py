@@ -134,8 +134,13 @@ class OperationParser:
       original_name = param.name
       description = param.description or ''
       location = param.in_ or ''
+      media_type: str | None = None
+      raw_schema: object = param.schema_
+      if raw_schema is None and param.content:
+        media_type, media_type_object = next(iter(param.content.items()))
+        raw_schema = media_type_object.schema_
       schema = _schema_from_openapi(
-          param.schema_, context=f'operation parameter {original_name!r}'
+          raw_schema, context=f'operation parameter {original_name!r}'
       )
       if not schema.description:
         schema.description = description
@@ -155,6 +160,7 @@ class OperationParser:
               py_name=self._get_py_name(original_name),
               style=param.style,
               explode=param.explode,
+              media_type=media_type,
           )
       )
 
