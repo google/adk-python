@@ -99,7 +99,9 @@ class FirestoreMemoryService(BaseMemoryService):  # type: ignore[misc]
         memories_collection or DEFAULT_MEMORIES_COLLECTION
     )
     self.stop_words = (
-        stop_words if stop_words is not None else DEFAULT_STOP_WORDS
+        {unicodedata.normalize("NFC", word).lower() for word in stop_words}
+        if stop_words is not None
+        else DEFAULT_STOP_WORDS
     )
 
   @override

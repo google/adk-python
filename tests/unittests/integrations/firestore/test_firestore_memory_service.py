@@ -984,3 +984,16 @@ async def test_search_memory_limits_keywords_by_utf8_bytes(
   coll_ref = mock_firestore_client.collection.return_value
   keyword_filter = coll_ref.where.call_args_list[2].kwargs["filter"]
   assert keyword_filter.value == [fits, "mango"]
+
+
+@pytest.mark.parametrize("stop_word", ["cafe\u0301", "café", "Café"])
+def test_custom_stop_words_are_nfc_and_lowercase_normalized(
+    mock_firestore_client, stop_word
+):
+  """Custom stop words match NFC-normalized lowercase tokens on both paths."""
+  service = FirestoreMemoryService(
+      client=mock_firestore_client, stop_words={stop_word}
+  )
+
+  assert service._extract_keywords("cafe\u0301 mango") == {"mango"}
+  assert service._extract_query_keywords("cafe\u0301 mango") == ["mango"]
