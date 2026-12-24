@@ -1001,6 +1001,29 @@ async def test_get_session_falls_back_to_resource_id_without_raw_event_id(
 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures('mock_get_api_client')
+async def test_get_session_falls_back_to_api_timestamp_without_raw_event_timestamp(
+    mock_api_client_instance: MockAsyncClient,
+) -> None:
+  mock_api_client_instance.session_dict['6'] = MOCK_SESSION_WITH_OVERRIDE_JSON
+  mock_api_client_instance.event_dict['6'] = (
+      copy.deepcopy(MOCK_EVENT_WITH_OVERRIDE_JSON),
+      None,
+  )
+  session_service = mock_vertex_ai_session_service()
+
+  session = await session_service.get_session(
+      app_name='123', user_id='user_with_override', session_id='6'
+  )
+
+  assert session is not None
+  assert (
+      session.events[0].timestamp
+      == isoparse(MOCK_EVENT_WITH_OVERRIDE_JSON[0]['timestamp']).timestamp()
+  )
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures('mock_get_api_client')
 async def test_get_session_with_many_events(mock_api_client_instance):
   mock_api_client_instance.session_dict['5'] = MOCK_SESSION_JSON_5
   mock_api_client_instance.event_dict['5'] = (
@@ -1690,6 +1713,32 @@ async def test_append_event_round_trips_event_id() -> None:
 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures('mock_get_api_client')
+async def test_append_event_round_trips_exact_timestamp() -> None:
+  session_service = mock_vertex_ai_session_service()
+  session = await session_service.get_session(
+      app_name='123', user_id='user', session_id='1'
+  )
+  # The API keeps whole microseconds only, so it stores this timestamp as
+  # 12:12:15.123457. The reloaded event must keep the exact value.
+  event_to_append = Event(
+      invocation_id='inv_timestamp_rt',
+      author='user',
+      timestamp=1734005535.1234567,
+  )
+
+  await session_service.append_event(session, event_to_append)
+  retrieved = await session_service.get_session(
+      app_name='123', user_id='user', session_id='1'
+  )
+
+  appended = next(
+      e for e in retrieved.events if e.invocation_id == 'inv_timestamp_rt'
+  )
+  assert appended.timestamp == event_to_append.timestamp
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures('mock_get_api_client')
 async def test_append_event_with_compaction():
   """Compaction data round-trips through append_event and get_session."""
   session_service = mock_vertex_ai_session_service()
@@ -1728,6 +1777,69 @@ async def test_append_event_with_compaction():
   )
   # custom_metadata should remain None when only compaction was stored
   assert appended_event.custom_metadata is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures('mock_get_api_client')
+async def test_get_session_keeps_compacted_events_inside_compaction_range():
+  """Reloaded events stay inside the compaction range that summarized them.
+
+  The range ends are the exact timestamps of the first and last summarized
+  events. An event reloaded with its timestamp rounded to whole microseconds
+  can fall just outside that range, and is then sent to the model again next
+  to its summary.
+  """
+  session_service = mock_vertex_ai_session_service()
+  session = await session_service.get_session(
+      app_name='123', user_id='user', session_id='1'
+  )
+  # The API rounds the first timestamp down and the last one up.
+  first = Event(
+      invocation_id='inv_compacted',
+      author='user',
+      timestamp=1734005536.1234562,
+  )
+  last = Event(
+      invocation_id='inv_compacted',
+      author='model',
+      timestamp=1734005537.2222226,
+  )
+  compaction_event = Event(
+      invocation_id='inv_compaction',
+      author='model',
+      timestamp=1734005538.0,
+      actions=EventActions(
+          compaction=EventCompaction(
+              start_timestamp=first.timestamp,
+              end_timestamp=last.timestamp,
+              compacted_content=genai_types.Content(
+                  parts=[genai_types.Part(text='compacted summary')]
+              ),
+          )
+      ),
+  )
+  for event in (first, last, compaction_event):
+    await session_service.append_event(session, event)
+
+  retrieved = await session_service.get_session(
+      app_name='123', user_id='user', session_id='1'
+  )
+
+  compaction = next(
+      e.actions.compaction
+      for e in retrieved.events
+      if e.invocation_id == 'inv_compaction'
+  )
+  compacted = [
+      e for e in retrieved.events if e.invocation_id == 'inv_compacted'
+  ]
+  assert len(compacted) == 2
+  for event in compacted:
+    assert (
+        compaction.start_timestamp
+        <= event.timestamp
+        <= compaction.end_timestamp
+    )
 
 
 @pytest.mark.asyncio
