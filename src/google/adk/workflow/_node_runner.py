@@ -488,10 +488,16 @@ class NodeRunner:
     """Enrich and enqueue event to the session.
 
     Suppresses output if output is delegated via use_as_output (since the child
-    already emitted it), but preserves other event details. Pending deltas stay
-    in ctx for _flush_output_and_deltas.
+    already emitted it), but preserves other event details. A fallback output
+    after a failed delegate is not suppressed: the delegation produced no
+    valid output, so the fallback is the node's only output. Pending deltas
+    stay in ctx for _flush_output_and_deltas.
     """
-    if event.output is not None and ctx._output_delegated:
+    if (
+        event.output is not None
+        and ctx._output_delegated
+        and not getattr(ctx, "_output_delegation_void", False)
+    ):
       if not _has_non_output_content(event):
         return
       # Rehydration reads an error code without an output as a failed node.
@@ -517,7 +523,10 @@ class NodeRunner:
     has_deferred_output = (
         ctx._output_value is not None
         and not ctx._output_emitted
-        and not ctx._output_delegated
+        and not (
+            ctx._output_delegated
+            and not getattr(ctx, "_output_delegation_void", False)
+        )
     )
     has_unflushed_route = (
         ctx._route_value is not None and not ctx._route_emitted
