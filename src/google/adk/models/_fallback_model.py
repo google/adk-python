@@ -38,6 +38,7 @@ from typing_extensions import override
 
 from ..features import experimental
 from ..features import FeatureName
+from ..utils._function_call_names import AF_FUNCTION_CALL_ID_PREFIX
 from ..utils.context_utils import Aclosing
 from ._capabilities import LlmCapabilities
 from .base_llm import BaseLlm
@@ -395,6 +396,8 @@ class FallbackModel(BaseLlm):
       # Models read the name off the request, which the flow filled in from
       # this wrapper. Point it at the delegate or it calls the wrong model.
       llm_request.model = delegate.model
+      if not delegate._preserves_function_call_ids():  # pylint: disable=protected-access
+        _strip_client_function_call_ids(llm_request)
       response_yielded = False
       try:
         # Aclosing so that a caller who stops early — a callback that raises,
@@ -604,6 +607,22 @@ class FallbackModel(BaseLlm):
     return owner
 
   @override
+  def _preserves_function_call_ids(self) -> bool:
+    unresolved: list[str] = []
+    for entry in self.models:
+      if isinstance(entry, BaseLlm):
+        if entry._preserves_function_call_ids():  # pylint: disable=protected-access
+          return True
+      elif (built := self._resolved.get(entry)) is not None:
+        if built._preserves_function_call_ids():  # pylint: disable=protected-access
+          return True
+      else:
+        unresolved.append(entry)
+    return any(
+        _model_name_preserves_function_call_ids(entry) for entry in unresolved
+    )
+
+  @override
   def _supports_dynamic_instruction_routing(self) -> bool:
     unresolved: list[str] = []
     for entry in self.models:
@@ -647,3 +666,79 @@ def _model_name_supports_dynamic_instruction_routing(model: str) -> bool:
         exc_info=True,
     )
     return False
+
+
+def _model_name_preserves_function_call_ids(model: str) -> bool:
+  try:
+    prefix, actual_model = LLMRegistry._parse_model(model)  # pylint: disable=protected-access
+    cls = LLMRegistry.resolve(model)
+  except (ImportError, ValueError):
+    return False
+  resolved_model = (
+      actual_model
+      if prefix and LLMRegistry._match_prefix(prefix, cls.__name__)  # pylint: disable=protected-access
+      else model
+  )
+  preserves = cls._preserves_function_call_ids_for_model(  # pylint: disable=protected-access
+      resolved_model
+  )
+  if preserves is not None:
+    return preserves
+  try:
+    return cls(model=resolved_model)._preserves_function_call_ids()  # pylint: disable=protected-access
+  except Exception:  # pylint: disable=broad-except
+    logger.debug(
+        'Assuming model %r does not preserve function call IDs after'
+        ' instantiation failed.',
+        resolved_model,
+        exc_info=True,
+    )
+    return False
+
+
+def _strip_client_function_call_ids(llm_request: LlmRequest) -> None:
+  """Strips ``adk-*`` function call/response IDs from ``llm_request.contents``.
+
+  Replaces only the ``Content`` and ``Part`` objects that carry a
+  client-generated ID so caller-owned objects are never mutated in place.
+  """
+  if not llm_request.contents:
+    return
+  new_contents: list[types.Content] | None = None
+  for idx, content in enumerate(llm_request.contents):
+    parts = content.parts
+    if not parts:
+      if new_contents is not None:
+        new_contents.append(content)
+      continue
+    changed = False
+    new_parts: list[types.Part] | None = None
+    for part_idx, part in enumerate(parts):
+      fc = part.function_call
+      strip_fc = bool(
+          fc and fc.id and fc.id.startswith(AF_FUNCTION_CALL_ID_PREFIX)
+      )
+      fr = part.function_response
+      strip_fr = bool(
+          fr and fr.id and fr.id.startswith(AF_FUNCTION_CALL_ID_PREFIX)
+      )
+      if strip_fc or strip_fr:
+        if new_parts is None:
+          new_parts = list(parts[:part_idx])
+        new_part = part.model_copy()
+        if strip_fc and fc is not None:
+          new_part.function_call = fc.model_copy(update={'id': None})
+        if strip_fr and fr is not None:
+          new_part.function_response = fr.model_copy(update={'id': None})
+        new_parts.append(new_part)
+        changed = True
+      elif new_parts is not None:
+        new_parts.append(part)
+    if changed and new_parts is not None:
+      if new_contents is None:
+        new_contents = list(llm_request.contents[:idx])
+      new_contents.append(content.model_copy(update={'parts': new_parts}))
+    elif new_contents is not None:
+      new_contents.append(content)
+  if new_contents is not None:
+    llm_request.contents = new_contents

@@ -1483,6 +1483,21 @@ class AnthropicLlm(BaseLlm):
   def supported_models(cls) -> list[str]:
     return [r"claude-.*"]
 
+  @classmethod
+  @override
+  def _preserves_function_call_ids_for_model(cls, model: str) -> bool | None:
+    del model
+    if (
+        cls._preserves_function_call_ids
+        is AnthropicLlm._preserves_function_call_ids
+    ):
+      return True
+    return None
+
+  @override
+  def _preserves_function_call_ids(self) -> bool:
+    return True
+
   def _resolve_model_name(self, model: str | None) -> str:
     if not model:
       return self.model

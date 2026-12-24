@@ -87,6 +87,10 @@ class CascadeLive(BaseLlm):
     return self._resolve_llm().capabilities
 
   @override
+  def _preserves_function_call_ids(self) -> bool:
+    return self._resolve_llm()._preserves_function_call_ids()  # pylint: disable=protected-access
+
+  @override
   def _supports_dynamic_instruction_routing(self) -> bool:
     return self._resolve_llm()._supports_dynamic_instruction_routing()  # pylint: disable=protected-access
 

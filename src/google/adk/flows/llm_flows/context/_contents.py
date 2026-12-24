@@ -16,9 +16,7 @@ from __future__ import annotations
 
 import copy
 import functools
-import importlib.util
 import logging
-import sys
 from typing import AsyncGenerator
 
 from google.genai import types
@@ -89,31 +87,9 @@ def _id_pairing_model_types() -> tuple[type[BaseLlm], ...]:
   return tuple(model_types)
 
 
-# The types `_id_pairing_model_types` imports, by module and name, for
-# `_is_id_pairing_model` to look up without importing them.
-_ID_PAIRING_MODEL_TYPE_NAMES: tuple[tuple[str, str], ...] = tuple(
-    (importlib.util.resolve_name(module_name, __package__), type_name)
-    for module_name, type_name in (
-        ('....models.anthropic_llm', 'AnthropicLlm'),
-        ('....models.lite_llm', 'LiteLlm'),
-        ('....integrations.openai._openai_responses_llm', 'OpenAIResponsesLlm'),
-    )
-)
-
-
 def _is_id_pairing_model(model: BaseLlm) -> bool:
-  """Returns whether `model` pairs tool calls with their results by id.
-
-  Answers `isinstance(model, _id_pairing_model_types())` without importing the
-  providers, two of which import their SDK at module scope. A model can only
-  be an instance of a type whose module is already imported, so each type is
-  looked up in `sys.modules` instead.
-  """
-  for module_name, type_name in _ID_PAIRING_MODEL_TYPE_NAMES:
-    model_type = getattr(sys.modules.get(module_name), type_name, None)
-    if model_type is not None and isinstance(model, model_type):
-      return True
-  return False
+  """Returns whether `model` pairs tool calls with their results by id."""
+  return bool(model._preserves_function_call_ids())  # pylint: disable=protected-access
 
 
 class _ContentLlmRequestProcessor(BaseLlmRequestProcessor):
@@ -125,25 +101,14 @@ class _ContentLlmRequestProcessor(BaseLlmRequestProcessor):
   async def run_async(
       self, invocation_context: InvocationContext, llm_request: LlmRequest
   ) -> AsyncGenerator[Event, None]:
-    from ....models.google_llm import Gemini
-
     agent = as_llm_agent(invocation_context)
     preserve_function_call_ids = False
     if supplies_model(agent):
       canonical_model = await resolve_model_async(
           agent, invocation_context, llm_request=llm_request
       )
-      if (
-          isinstance(canonical_model, Gemini)
-          and canonical_model.use_interactions_api
-      ):
-        preserve_function_call_ids = True
-      else:
-        # Anthropic and LiteLLM-backed providers (e.g. OpenAI) pair tool
-        # calls with their results by id, so `adk-*` fallback ids must
-        # survive replay.
-        if _is_id_pairing_model(canonical_model):
-          preserve_function_call_ids = True
+      if isinstance(canonical_model, BaseLlm):
+        preserve_function_call_ids = _is_id_pairing_model(canonical_model)
 
     # Preserve all contents that were added by instruction processor
     # (since llm_request.contents will be completely reassigned below)
