@@ -648,6 +648,46 @@ async def test_words_with_combining_marks_match_only_whole_words(
   assert [m.content.parts[0].text for m in response.memories] == [matching]
 
 
+@pytest.mark.parametrize(
+    ("query", "stored"),
+    [
+        # Thai: "rice" / "fried rice is very tasty".
+        ("ข้าว", "ข้าวผัดอร่อยมาก"),
+        # Khmer: "Khmer" / "I speak Khmer".
+        ("ខ្មែរ", "ខ្ញុំនិយាយភាសាខ្មែរ"),
+        # Lao: "rice" / "eat rice".
+        ("ເຂົ້າ", "ກິນເຂົ້າ"),
+        # Burmese: "Myanmar" / "Myanmar language".
+        ("မြန်မာ", "မြန်မာစာ"),
+    ],
+)
+async def test_word_inside_unspaced_text_is_searchable(
+    service: MongoDbMemoryService, query: str, stored: str
+) -> None:
+  await service.add_session_to_memory(_session_with_texts(stored))
+
+  response = await service.search_memory(
+      app_name=APP, user_id=USER, query=query
+  )
+
+  assert [m.content.parts[0].text for m in response.memories] == [stored]
+
+
+@pytest.mark.parametrize(
+    "keycap", ["1\ufe0f\u20e3", "1\u20e3", "#\ufe0f\u20e3"]
+)
+@pytest.mark.parametrize("word", ["Install", "दिल्ली"])
+async def test_word_next_to_keycap_emoji_is_searchable(
+    service: MongoDbMemoryService, keycap: str, word: str
+) -> None:
+  texts = [f"{keycap}{word}", f"{word}{keycap}"]
+  await service.add_session_to_memory(_session_with_texts(*texts))
+
+  response = await service.search_memory(app_name=APP, user_id=USER, query=word)
+
+  assert {m.content.parts[0].text for m in response.memories} == set(texts)
+
+
 async def test_emoji_variation_selector_is_not_a_keyword(
     service: MongoDbMemoryService,
 ) -> None:
