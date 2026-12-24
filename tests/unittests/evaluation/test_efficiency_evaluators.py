@@ -20,6 +20,7 @@ fail, so every result has an `EvalStatus` of `INFORMATIONAL`.
 
 from google.adk.evaluation._efficiency_evaluators import InferenceCallCountV1Evaluator
 from google.adk.evaluation._efficiency_evaluators import InvocationDurationV1Evaluator
+from google.adk.evaluation._efficiency_evaluators import TimeToFirstResponseTokenV1Evaluator
 from google.adk.evaluation._efficiency_evaluators import TokenUsageV1Evaluator
 from google.adk.evaluation._efficiency_evaluators import ToolCallCountV1Evaluator
 from google.adk.evaluation.eval_case import IntermediateData
@@ -27,12 +28,14 @@ from google.adk.evaluation.eval_case import Invocation
 from google.adk.evaluation.eval_case import InvocationEvent
 from google.adk.evaluation.eval_case import InvocationEvents
 from google.adk.evaluation.eval_metrics import BaseCriterion
+from google.adk.evaluation.eval_metrics import DurationDetails
 from google.adk.evaluation.eval_metrics import EvalMetric
 from google.adk.evaluation.eval_metrics import PrebuiltMetrics
 from google.adk.evaluation.eval_metrics import TokenUsageDetails
 from google.adk.evaluation.evaluator import EvalStatus
 from google.adk.telemetry._token_usage import TokenUsage
 from google.genai import types as genai_types
+from pydantic import ValidationError
 import pytest
 
 _USER_CONTENT = genai_types.Content(
@@ -154,6 +157,10 @@ def test_tool_call_count_never_fails_even_for_high_counts():
         (
             InvocationDurationV1Evaluator,
             PrebuiltMetrics.INVOCATION_DURATION_V1.value,
+        ),
+        (
+            TimeToFirstResponseTokenV1Evaluator,
+            PrebuiltMetrics.TIME_TO_FIRST_RESPONSE_TOKEN_V1.value,
         ),
     ],
 )
@@ -845,3 +852,78 @@ def test_duration_score_is_still_the_total_after_adding_the_breakdown():
 
   assert result.overall_score == 2.844
   assert result.per_invocation_results[0].score == 2.844
+
+
+def test_ttft_evaluator_scoring_status_and_separation():
+  """Averages non-None TTFTs, stays informational, and rejects thresholds."""
+  cases = [
+      ([0.4, None, 0.8], 0.6),
+      ([0.1, 0.2, 0.4], 0.233),
+      ([None], None),
+      ([], None),
+      ([0.0, None, 0.4], 0.2),
+      ([0.0], 0.0),
+  ]
+  evaluator = TimeToFirstResponseTokenV1Evaluator()
+  for ttfts, expected in cases:
+    invs = [
+        Invocation(user_content=_USER_CONTENT, time_to_first_response_token=val)
+        for val in ttfts
+    ]
+    result = evaluator.evaluate_invocations(invs)
+    assert result.overall_score == expected
+    assert result.overall_eval_status == EvalStatus.INFORMATIONAL
+    assert [item.score for item in result.per_invocation_results] == ttfts
+    assert all(
+        item.eval_status == EvalStatus.INFORMATIONAL
+        for item in result.per_invocation_results
+    )
+
+  ttft_key = PrebuiltMetrics.TIME_TO_FIRST_RESPONSE_TOKEN_V1.value
+  assert ttft_key == "time_to_first_response_token_v1"
+  assert "time_to_first_response_token" not in DurationDetails.model_fields
+  with pytest.raises(ValueError, match="does not support a threshold"):
+    TimeToFirstResponseTokenV1Evaluator(
+        eval_metric=EvalMetric(
+            metric_name=ttft_key, criterion=BaseCriterion(threshold=0.5)
+        )
+    )
+
+
+def test_invocation_ttft_validation_and_json_serialization():
+  """Rejects negative or non-finite TTFT and omits unset TTFT in JSON."""
+  invalid = [
+      (-0.1, "greater_than_equal"),
+      (-1.0, "greater_than_equal"),
+      (float("nan"), "finite_number"),
+      (float("inf"), "finite_number"),
+      (float("-inf"), "finite_number"),
+  ]
+  snake = "time_to_first_response_token"
+  camel = "timeToFirstResponseToken"
+
+  def make_inv(val):
+    return Invocation(user_content=_USER_CONTENT, **{snake: val})
+
+  for val, err_type in invalid:
+    with pytest.raises(ValidationError) as exc:
+      make_inv(val)
+    (err,) = exc.value.errors()
+    assert (err["loc"], err["type"]) == ((snake,), err_type)
+
+  zero_inv, none_inv = make_inv(0.0), make_inv(None)
+  assert zero_inv.time_to_first_response_token == 0.0
+  assert none_inv.time_to_first_response_token is None
+  assert snake in zero_inv.model_dump()
+  assert camel in zero_inv.model_dump(by_alias=True)
+  assert snake not in none_inv.model_dump()
+  assert camel not in none_inv.model_dump(by_alias=True)
+  none_json = none_inv.model_dump_json()
+  assert snake not in none_json
+  assert camel not in none_inv.model_dump_json(by_alias=True)
+  load = Invocation.model_validate_json
+  assert load(none_json).time_to_first_response_token is None
+  zero_json = zero_inv.model_dump_json(by_alias=True)
+  assert load(zero_json).time_to_first_response_token == 0.0
+  props = Invocation.model_json_schema(mode="serialization")["properties"]
+  assert {"invocationId", "userContent", camel} <= set(props)

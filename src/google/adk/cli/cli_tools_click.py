@@ -1560,9 +1560,14 @@ def cli_eval(
         use_live=True,
         live_timeout_seconds=eval_config.live_model_config.timeout_seconds,
         num_runs=num_runs,
+        enable_sse_streaming=eval_config.enable_sse_streaming,
     )
   else:
-    inference_config = InferenceConfig(use_live=False, num_runs=num_runs)
+    inference_config = InferenceConfig(
+        use_live=False,
+        num_runs=num_runs,
+        enable_sse_streaming=eval_config.enable_sse_streaming,
+    )
   if parallelism is not None:
     inference_config.parallelism = parallelism
 

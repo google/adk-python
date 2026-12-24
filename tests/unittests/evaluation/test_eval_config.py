@@ -40,6 +40,7 @@ from google.adk.evaluation.eval_metrics import HallucinationsCriterion
 from google.adk.evaluation.eval_metrics import JudgeModelOptions
 from google.adk.evaluation.eval_metrics import LlmAsAJudgeCriterion
 from google.adk.evaluation.eval_metrics import LlmBackedUserSimulatorCriterion
+from google.adk.evaluation.eval_metrics import PrebuiltMetrics
 from google.adk.evaluation.eval_metrics import RubricsBasedCriterion
 from google.adk.evaluation.eval_metrics import ToolParameterMatchCriterion
 from google.adk.evaluation.eval_metrics import ToolTrajectoryCriterion
@@ -1583,3 +1584,57 @@ def test_judge_model_options_json_schema_stays_string_typed(mode):
     non_judge_schema = non_judge_criterion_cls.model_json_schema(mode=mode)
     assert "threshold" in non_judge_schema["properties"]
     assert "matchType" in non_judge_schema["properties"]
+
+
+def test_eval_config_ttft_defaults_sse_json_and_live_exclusion():
+  """Validates SSE defaults, strict bool parsing, JSON alias, and live mode."""
+  ttft_key = PrebuiltMetrics.TIME_TO_FIRST_RESPONSE_TOKEN_V1.value
+  cfg = EvalConfig()
+  assert not cfg.enable_sse_streaming
+  assert ttft_key not in _DEFAULT_EFFICIENCY_METRICS
+
+  def metric_names(eval_cfg):
+    metrics = get_eval_metrics_from_config(eval_cfg)
+    return [metric.metric_name for metric in metrics]
+
+  assert metric_names(cfg) == list(_DEFAULT_EFFICIENCY_METRICS)
+  sse_cfg = EvalConfig(enable_sse_streaming=True)
+  sse_metrics = get_eval_metrics_from_config(sse_cfg)
+  assert [m.metric_name for m in sse_metrics] == [
+      *_DEFAULT_EFFICIENCY_METRICS,
+      ttft_key,
+  ]
+  assert (sse_metrics[-1].threshold, sse_metrics[-1].criterion) == (None, None)
+  dup_cfg = EvalConfig(criteria={ttft_key: 0.5}, enable_sse_streaming=True)
+  assert metric_names(dup_cfg).count(ttft_key) == 1
+
+  for raw, expected in (
+      ('{"enableSseStreaming": true}', True),
+      ('{"enable_sse_streaming": true}', True),
+      ('{"enableSseStreaming": false}', False),
+  ):
+    parsed = EvalConfig.model_validate_json(raw)
+    dumped = parsed.model_dump_json(by_alias=True)
+    assert parsed.enable_sse_streaming is expected
+    reloaded = EvalConfig.model_validate_json(dumped)
+    assert reloaded.enable_sse_streaming is expected
+    assert json.loads(dumped)["enableSseStreaming"] is expected
+
+  for bad_val in (1, 0, "true", "false", "yes", "sse", None):
+    payload = json.dumps({"enableSseStreaming": bad_val})
+    with pytest.raises(ValidationError):
+      EvalConfig.model_validate({"enable_sse_streaming": bad_val})
+    with pytest.raises(ValidationError):
+      EvalConfig.model_validate_json(payload)
+
+  live = LiveModelConfig(timeout_seconds=90)
+  live_cfg = EvalConfig(live_model_config=live)
+  assert live_cfg.enable_sse_streaming is False
+  assert live_cfg.live_model_config == live
+  with pytest.raises(ValidationError, match="live_model_config"):
+    EvalConfig(enable_sse_streaming=True, live_model_config=live)
+  bad_json = (
+      '{"enableSseStreaming": true, "liveModelConfig": {"timeoutSeconds": 60}}'
+  )
+  with pytest.raises(ValidationError, match="live_model_config"):
+    EvalConfig.model_validate_json(bad_json)

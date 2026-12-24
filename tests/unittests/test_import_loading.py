@@ -180,12 +180,16 @@ _ENTRY_POINT_PACKAGE_ALLOWLIST = frozenset({
         ),
         (
             # The scheduler is loaded on every agent's first turn, so the
-            # OAuth stack stays behind the auth-resume path instead of on it.
+            # OAuth stack stays behind the auth-resume path instead of on it,
+            # and FunctionNode, _ToolNode and FastAPI load only when used.
             'google.adk.workflow._dynamic_node_scheduler',
             (
                 'authlib',
+                'fastapi',
                 'google.adk.auth._auth_resume',
                 'google.adk.auth.auth_handler',
+                'google.adk.workflow._function_node',
+                'google.adk.workflow._tool_node',
             ),
         ),
         (

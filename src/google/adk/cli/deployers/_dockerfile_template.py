@@ -20,6 +20,8 @@ from typing import Any
 from typing import Final
 
 import click
+from packaging.requirements import InvalidRequirement
+from packaging.requirements import Requirement
 
 # app_name is interpolated into the generated Dockerfile (COPY/RUN instructions
 # and CMD) by _DOCKERFILE_TEMPLATE. It defaults to the basename of the agent
@@ -155,21 +157,17 @@ ENV PATH="/home/myuser/.local/bin:$PATH"
 # Install ADK - End
 
 # Copy agent - Start
-{extra_packages_copy}
+{extra_packages_copy}{install_agent_deps_pre}
 
 # Set permission
 COPY --chown=myuser:myuser "agents/{app_name}/" "/app/agents/{app_name}/"
-# Copy agent - End
-
-# Install Agent Deps - Start
-{install_agent_deps}
+# Copy agent - End{install_agent_deps_post}
 {reinstall_extra_packages}
 # Remove dev_server.py to ensure production-safe endpoints only (disabling dev endpoints in production)
 # Shell form on purpose: this instruction interpolates nothing, and `|| true`
 # is shell syntax. Do not add a `{{...}}` placeholder to it without moving it to
 # exec form first.
 RUN python -c "import os, glob, google.adk.cli as cli; d = os.path.dirname(cli.__file__); [os.remove(f) for f in glob.glob(os.path.join(d, 'dev_server*'))]; [os.remove(f) for f in glob.glob(os.path.join(d, '__pycache__', 'dev_server*'))]" || true
-# Install Agent Deps - End
 
 EXPOSE {port}
 
@@ -281,12 +279,104 @@ def _render_install_agent_deps(
   )
 
 
+_ARCHIVE_EXTENSIONS: Final[tuple[str, ...]] = (
+    '.whl',
+    '.zip',
+    '.tar',
+    '.tar.gz',
+    '.tgz',
+    '.tar.bz2',
+    '.tbz',
+    '.tar.xz',
+    '.txz',
+    '.tlz',
+    '.tar.lz',
+    '.tar.lzma',
+)
+_COMMENT_RE: Final[re.Pattern[str]] = re.compile(r'(^|\s+)#.*$')
+
+
+def _is_normal_requirement(line: str) -> bool:
+  """Returns True if line is a standard named requirement from an index."""
+  try:
+    req = Requirement(line)
+  except InvalidRequirement:
+    return False
+  return req.url is None and not req.name.lower().endswith(_ARCHIVE_EXTENSIONS)
+
+
+def _has_local_path_dependency(requirements_content: str) -> bool:
+  """Returns True if requirements.txt may reference local paths or files."""
+  for raw_line in requirements_content.splitlines():
+    if raw_line.endswith('\\'):
+      return True
+    line = _COMMENT_RE.sub('', raw_line).strip()
+    if not line:
+      continue
+    if not _is_normal_requirement(line):
+      return True
+  return False
+
+
+def inspect_requirements(requirements_txt_path: str) -> tuple[bool, bool]:
+  """Returns (has_requirements, has_local_deps) for a requirements.txt path."""
+  if not os.path.exists(requirements_txt_path):
+    return False, False
+  try:
+    with open(requirements_txt_path, 'r', encoding='utf-8') as f:
+      return True, _has_local_path_dependency(f.read())
+  except (OSError, UnicodeDecodeError):
+    return True, True
+
+
+def _agent_deps_install_layer(
+    app_name: str,
+    has_requirements: bool,
+    has_local_deps: bool = False,
+) -> str:
+  """Returns Dockerfile lines that install agent deps.
+
+  When has_local_deps is False and has_requirements is True, requirements.txt
+  is copied as its own layer so pip install is cached when source changes.
+  When has_local_deps is True, source must be copied before pip install.
+  """
+  if not has_requirements:
+    return '# No requirements.txt found.'
+  _validate_app_name(app_name)
+  dest = f'/app/agents/{app_name}/requirements.txt'
+  run_install = _to_exec_form('RUN', ['pip', 'install', '-r', dest])
+  if has_local_deps:
+    return run_install
+  return (
+      f'COPY --chown=myuser:myuser "agents/{app_name}/requirements.txt"'
+      f' "{dest}"\n'
+      f'{run_install}'
+  )
+
+
+def agent_deps_install_layers(
+    app_name: str,
+    has_requirements: bool,
+    has_local_deps: bool = False,
+) -> tuple[str, str]:
+  """Returns (pre, post) Dockerfile blocks for installing agent deps."""
+  layer = _agent_deps_install_layer(app_name, has_requirements, has_local_deps)
+  block = (
+      f'\n\n# Install Agent Deps - Start\n{layer}\n# Install Agent Deps - End'
+  )
+  if has_local_deps:
+    return '', block
+  return block, ''
+
+
 def _render_dockerfile(
     *,
     app_name: str,
     port: Any,
     command: str,
-    install_agent_deps: str,
+    install_agent_deps: str = '',
+    install_agent_deps_pre: str = '',
+    install_agent_deps_post: str = '',
     service_options: list[str],
     trace_to_cloud_option: str,
     otel_to_cloud_option: str,
@@ -388,12 +478,23 @@ def _render_dockerfile(
       ['pip', 'install', f'google-adk[{",".join(extras)}]=={adk_version}'],
   )
 
+  if (
+      install_agent_deps
+      and not install_agent_deps_pre
+      and not install_agent_deps_post
+  ):
+    install_agent_deps_post = (
+        f'\n\n# Install Agent Deps - Start\n{install_agent_deps}\n# Install'
+        ' Agent Deps - End'
+    )
+
   return _DOCKERFILE_TEMPLATE.format(
       python_version=_validate_python_version(python_version),
       app_name=app_name,
       port=port,
       install_adk=install_adk,
-      install_agent_deps=install_agent_deps,
+      install_agent_deps_pre=install_agent_deps_pre,
+      install_agent_deps_post=install_agent_deps_post,
       extra_packages_copy=extra_packages_copy,
       reinstall_extra_packages=reinstall_extra_packages,
       extra_env_vars=extra_env_vars,
