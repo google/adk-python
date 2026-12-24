@@ -255,6 +255,8 @@ async def handle_function_call_list_async(
     tools_dict: dict[str, BaseTool],
     filters: set[str] | None = None,
     tool_confirmation_dict: dict[str, ToolConfirmation] | None = None,
+    *,
+    interrupted_call_ids: set[str] | None = None,
 ) -> Event | None:
   """Calls the functions and returns the function response event."""
   return await _handle_function_call_list_async(
@@ -263,6 +265,7 @@ async def handle_function_call_list_async(
       tools_dict=tools_dict,
       filters=filters,
       tool_confirmation_dict=tool_confirmation_dict,
+      interrupted_call_ids=interrupted_call_ids,
   )
 
 
@@ -272,6 +275,8 @@ async def handle_function_calls_async(
     tools_dict: dict[str, BaseTool],
     filters: set[str] | None = None,
     tool_confirmation_dict: dict[str, ToolConfirmation] | None = None,
+    *,
+    interrupted_call_ids: set[str] | None = None,
 ) -> Event | None:
   """Calls the functions and returns the function response event."""
   from .. import functions
@@ -283,6 +288,7 @@ async def handle_function_calls_async(
       tools_dict,
       filters,
       tool_confirmation_dict,
+      interrupted_call_ids=interrupted_call_ids,
   )
 
 

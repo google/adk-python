@@ -33,6 +33,7 @@ from typing import TypeVar
 from typing import Union
 
 from google.genai import types
+
 # Re-exported for backward compatibility: callers import base_tool.BaseModel.
 from pydantic import BaseModel  # noqa: F401  # pylint: disable=unused-import
 from pydantic import BeforeValidator
@@ -179,6 +180,17 @@ class BaseTool(ABC):
   """Whether the tool is a long running operation, which typically returns a
   resource id first and finishes the operation later."""
 
+  replay_on_resume: bool = True
+  """Whether a resumable LlmAgent may dispatch this tool again after a crash.
+
+  Set False for non-idempotent tools. ADK records an intent before dispatch.
+  If no result was saved, recovery reports an unknown outcome instead of
+  repeating the attempt. A new model request can still call the tool again.
+  Applies to ordinary tools only. Long-running and deferred responses keep
+  their own lifecycle. Requires a session service that durably saves events
+  (including custom metadata) before returning.
+  """
+
   _defers_response: bool = False
   """⚠️ Internal — do not set this from external code.
 
@@ -247,6 +259,7 @@ class BaseTool(ABC):
       description: str,
       title: str | None = None,
       is_long_running: bool = False,
+      replay_on_resume: bool = True,
       custom_metadata: dict[str, Any] | None = None,
       behavior: types.Behavior | None = None,
       response_scheduling: types.FunctionResponseScheduling | None = None,
@@ -256,6 +269,7 @@ class BaseTool(ABC):
     if title is not None:
       self.title = title
     self.is_long_running = is_long_running
+    self.replay_on_resume = replay_on_resume
     self._defers_response = False
     self.custom_metadata = custom_metadata
     self.behavior = behavior

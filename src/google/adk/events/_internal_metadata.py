@@ -37,6 +37,9 @@ agent. Stored events keep them, but they are removed from API responses, saved
 session files, CLI output and A2A messages.
 """
 
+TOOL_DISPATCH_KEY = INTERNAL_METADATA_PREFIX + "tool_dispatch"
+"""Identifies a dispatch attempt for tools that opted out of crash replay."""
+
 RESTORED_EVENT_KEY = INTERNAL_METADATA_PREFIX + "restored_event"
 """Set on events that ADK restored into a session from outside it."""
 

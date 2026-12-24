@@ -26,6 +26,7 @@ from ..events.event import Event
 from ..flows.llm_flows._base_llm_processor import BaseLlmRequestProcessor
 from ..flows.llm_flows.tools import _toolset_auth
 from ..flows.llm_flows.tools._functions import handle_function_calls_async
+from ..flows.llm_flows.tools._replay import prepare_dispatch
 from ..models.llm_request import LlmRequest
 from ..sessions.state import State
 from ..utils._function_call_names import REQUEST_EUC_FUNCTION_CALL_NAME
@@ -220,11 +221,20 @@ class _AuthLlmRequestProcessor(BaseLlmRequestProcessor):
                   for toolset_id in missing_credentials
               ),
           )
+        checkpoint, interrupted = prepare_dispatch(
+            invocation_context,
+            last_event_with_content,
+            (fc for fc in function_calls if fc.id in tools_to_resume),
+            tools_dict,
+        )
+        if checkpoint:
+          yield checkpoint
         if function_response_event := await handle_function_calls_async(
             invocation_context,
             event,
             tools_dict,
             tools_to_resume,
+            interrupted_call_ids=interrupted,
         ):
           yield function_response_event
         return

@@ -37,6 +37,7 @@ from ..utils import _schema_utils
 from ..utils._callable_utils import CallableSpec
 from ..utils._callable_utils import unwrap_callable
 from ..utils._callable_utils import unwrap_signature_chain
+
 # Re-exported for callers importing from `function_tool`.
 from ..utils._sync_runner import _use_sync_callable_context
 from ..utils._sync_runner import invoke_callable as _invoke_callable
@@ -185,6 +186,7 @@ class FunctionTool(BaseTool):
       func: Callable[..., Any],
       *,
       require_confirmation: bool | Callable[..., bool] = False,
+      replay_on_resume: bool = True,
   ):
     """Initializes the FunctionTool. Extracts metadata from a callable object.
 
@@ -195,12 +197,16 @@ class FunctionTool(BaseTool):
         the callable returns True, the tool will require confirmation from the
         user. The callable gets Enum arguments as the values the model sent,
         not as members, unless FUNCTION_TOOL_ARG_VALIDATION is on.
+      replay_on_resume: Set False to return an interruption error instead of
+        rerunning an unresolved attempt when a resumable LlmAgent recovers.
     """
     self._spec = CallableSpec(func)
     name = _function_tool_declarations.get_callable_name(func)
     doc = self._spec.doc
 
-    super().__init__(name=name, description=doc)
+    super().__init__(
+        name=name, description=doc, replay_on_resume=replay_on_resume
+    )
     self.func = func
     # Detect context parameter by type annotation, fallback to 'tool_context' name
     self._context_param_name = self._spec.context_param_name or "tool_context"

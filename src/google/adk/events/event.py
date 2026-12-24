@@ -28,6 +28,7 @@ from pydantic import model_validator
 from ..models.llm_response import LlmResponse
 from ..utils import _model_copy
 from ..utils._schema_utils import top_level_input_keys
+from ._internal_metadata import TOOL_DISPATCH_KEY
 from ._node_path_builder import NodePathBuilder
 from .event_actions import EventActions
 
@@ -324,6 +325,8 @@ class Event(LlmResponse):
     Note that when multiple agents participate in one invocation, there could be
     one event has `is_final_response()` as True for each participating agent.
     """
+    if self.custom_metadata and TOOL_DISPATCH_KEY in self.custom_metadata:
+      return False
     if self.actions.skip_summarization or self.long_running_tool_ids:
       return True
     if (

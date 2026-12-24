@@ -39,6 +39,7 @@ from ....tools.base_tool import BaseTool
 from ....tools.tool_confirmation import ToolConfirmation
 from ....workflow._errors import NodeInterruptedError
 from ..core._utils import as_llm_agent as _as_llm_agent
+from ._caller import build_function_response_content
 from ._caller import execute_single_prepared_call_async
 from ._caller import prepare_single
 from ._caller import PreparedFunctionCall
@@ -499,14 +500,35 @@ async def _execute_prepared_function_calls_async(
     invocation_context: InvocationContext,
     prepared_calls: list[PreparedFunctionCall],
     agent: LlmAgent,
+    interrupted_call_ids: set[str] | None = None,
 ) -> Event | None:
   """Runs the prepared calls in parallel and merges their response events."""
+
+  async def execute(call: PreparedFunctionCall) -> Event | None:
+    if interrupted_call_ids and call.function_call.id in interrupted_call_ids:
+      # Preserve batch ordering and skip callbacks as well as the tool body.
+      return Event(
+          invocation_id=invocation_context.invocation_id,
+          author=agent.name,
+          branch=invocation_context.branch,
+          content=build_function_response_content(
+              call.tool,
+              {
+                  'error': 'Tool execution was interrupted',
+                  'outcome': 'unknown',
+                  'guidance': 'Verify the effect before retrying.',
+              },
+              call.function_call.id,
+          ),
+      )
+    return await execute_single_prepared_call_async(
+        invocation_context, call, agent
+    )
+
   return await execute_prepared_function_calls(
       invocation_context,
       prepared_calls,
-      call_executor=lambda prepared_call: execute_single_prepared_call_async(
-          invocation_context, prepared_call, agent
-      ),
+      call_executor=execute,
   )
 
 
@@ -516,6 +538,8 @@ async def handle_function_call_list_async(
     tools_dict: dict[str, BaseTool],
     filters: set[str] | None = None,
     tool_confirmation_dict: dict[str, ToolConfirmation] | None = None,
+    *,
+    interrupted_call_ids: set[str] | None = None,
 ) -> Event | None:
   """Calls the functions and returns the function response event."""
   agent = _as_llm_agent(invocation_context)
@@ -528,7 +552,7 @@ async def handle_function_call_list_async(
       tool_confirmation_dict=tool_confirmation_dict,
   )
   return await _execute_prepared_function_calls_async(
-      invocation_context, prepared_calls, agent
+      invocation_context, prepared_calls, agent, interrupted_call_ids
   )
 
 

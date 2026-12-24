@@ -35,6 +35,7 @@ from ....utils._function_call_names import REQUEST_CONFIRMATION_FUNCTION_CALL_NA
 from .._base_llm_processor import BaseLlmRequestProcessor
 from ..agent_transfer import _build_transfer_tool
 from ..extensions import _agent_transfer
+from ._replay import prepare_dispatch
 
 if TYPE_CHECKING:
   from ....agents.llm_agent import LlmAgent
@@ -416,12 +417,19 @@ class _RequestConfirmationLlmRequestProcessor(BaseLlmRequestProcessor):
     # Step 4: Re-execute the confirmed tools.
     from .. import functions
 
+    calls = list(tools_to_resume_with_args.values())
+    checkpoint, interrupted = prepare_dispatch(
+        invocation_context, events[k], calls, tools_dict
+    )
+    if checkpoint:
+      yield checkpoint
     if function_response_event := await functions.handle_function_call_list_async(
         invocation_context,
-        list(tools_to_resume_with_args.values()),
+        calls,
         tools_dict,
         set(tools_to_resume_with_confirmation.keys()),
         tools_to_resume_with_confirmation,
+        interrupted_call_ids=interrupted,
     ):
       yield function_response_event
     return

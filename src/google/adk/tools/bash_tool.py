@@ -178,6 +178,7 @@ class ExecuteBashTool(BaseTool):
       *,
       workspace: pathlib.Path | None = None,
       policy: BashToolPolicy | None = None,
+      replay_on_resume: bool = True,
   ):
     if workspace is None:
       workspace = pathlib.Path.cwd()
@@ -192,6 +193,7 @@ class ExecuteBashTool(BaseTool):
     )
     super().__init__(
         name="execute_bash",
+        replay_on_resume=replay_on_resume,
         description=(
             "Executes a bash command with the working directory set to the"
             f" workspace. Allowed: {allowed_hint}. All commands require user"

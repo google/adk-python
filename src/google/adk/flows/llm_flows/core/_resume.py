@@ -33,10 +33,12 @@ from typing import TYPE_CHECKING
 from google.genai import types
 
 from ....events._branch_path import _BranchPath
+from ....events._internal_metadata import TOOL_DISPATCH_KEY
 from ....events._interrupts import extract_event_interrupt_ids
 from ....events.event import Event
 from ....utils._function_call_names import REQUEST_EUC_FUNCTION_CALL_NAME
 from ....utils._function_call_names import REQUEST_INPUT_FUNCTION_CALL_NAME
+from ..tools._replay import attempted_ids
 from ._utils import require_agent_name
 
 if TYPE_CHECKING:
@@ -222,16 +224,25 @@ def _unexecuted_calls_event(
   When `include_interrupted_calls` is False, long-running calls (the call
   event's interrupt ids) are also skipped because a long-running tool that
   returns `None` writes no response event when it starts, and `None` is returned
-  once the agent has written any subsequent event on the same branch after
-  `call_event`.
+  once the agent has moved on. For a partially persisted batch, a missing
+  opted-out call can still be answered locally without running the tool.
   """
-  if not include_interrupted_calls and any(
-      ev.author == call_event.author
-      and ev.branch == call_event.branch
-      and ev.content is not None
-      for ev in later_events
-  ):
-    return None
+  only_interrupted: set[str] | None = None
+  if not include_interrupted_calls:
+    for ev in later_events:
+      if (
+          ev.author == call_event.author
+          and ev.branch == call_event.branch
+          and ev.content is not None
+      ):
+        if not ev.get_function_responses():
+          return None
+        if only_interrupted is None:
+          only_interrupted = attempted_ids(
+              call_event, later_events, call_event.author, call_event.branch
+          )
+          if not only_interrupted:
+            return None
   responses = [fr for ev in later_events for fr in ev.get_function_responses()]
   answered_calls = {(fr.id, fr.name) for fr in responses if fr.id is not None}
   answered_names = Counter(fr.name for fr in responses if fr.id is None)
@@ -252,6 +263,8 @@ def _unexecuted_calls_event(
       continue
     elif answered_names[call.name]:
       answered_names[call.name] -= 1
+    elif only_interrupted is not None and call.id not in only_interrupted:
+      continue
     else:
       parts.append(part)
       has_unexecuted_call = True
@@ -423,6 +436,10 @@ def decide_step_resume(
   events = invocation_context._get_events(  # pylint: disable=protected-access
       current_invocation=True, current_branch=True
   )
+  # An intent checkpoint contains no answer. Route the call that precedes
+  # it normally so dispatch can supply an interrupted result for that call.
+  while events and TOOL_DISPATCH_KEY in (events[-1].custom_metadata or {}):
+    events = events[:-1]
   if not events:
     return ResumeDecision(ResumeAction.CONTINUE)
 

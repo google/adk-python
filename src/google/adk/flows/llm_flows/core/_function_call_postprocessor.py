@@ -29,6 +29,7 @@ from ..prompt import _schema as _output_schema_processor
 from ..tools._batch_executor import is_aborting
 from ..tools._batch_executor import pop_kept_function_response_event
 from ..tools._batch_executor import pop_plain_response_event
+from ..tools._replay import prepare_dispatch
 from ._utils import require_agent as _require_agent
 
 
@@ -88,10 +89,26 @@ async def postprocess_handle_function_calls_async(
     llm_request: LlmRequest,
 ) -> AsyncGenerator[Event, None]:
   """Executes function calls and emits auth, confirmation, schema, and transfer events."""
+  checkpoint, interrupted = prepare_dispatch(
+      invocation_context,
+      function_call_event,
+      function_call_event.get_function_calls(),
+      llm_request.tools_dict,
+  )
+  if checkpoint:
+    yield checkpoint
   try:
-    function_response_event = await functions.handle_function_calls_async(
-        invocation_context, function_call_event, llm_request.tools_dict
-    )
+    if interrupted:
+      function_response_event = await functions.handle_function_call_list_async(
+          invocation_context,
+          function_call_event.get_function_calls(),
+          llm_request.tools_dict,
+          interrupted_call_ids=interrupted,
+      )
+    else:
+      function_response_event = await functions.handle_function_calls_async(
+          invocation_context, function_call_event, llm_request.tools_dict
+      )
   except (Exception, NodeInterruptedError) as e:
     kept_event = pop_kept_function_response_event(e)
     if kept_event is not None:
