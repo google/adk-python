@@ -1973,6 +1973,15 @@ class RemoteA2aAgent(BaseAgent):
           )
           if _status_message and not getattr(_status_message, "parts", True):
             _status_message = None
+          # ADK servers on a2a-sdk 0.3.x put the caller's own message on the
+          # submitted status. It is not output of the remote agent.
+          is_request_echo = (
+              _status_message is not None
+              and getattr(_status_message, "role", None) == _compat.ROLE_USER
+              and update.status.state == _compat.TS_SUBMITTED
+          )
+          if is_request_echo:
+            _status_message = None
           failed_state = (
               _compat.TS_FAILED
               if _is_failed_status(getattr(update, "status", None))
@@ -2008,13 +2017,14 @@ class RemoteA2aAgent(BaseAgent):
               for part in event.content.parts or []:
                 part.thought = True
             _add_mock_function_call(event, update.status.state)
-          elif (
+          elif is_request_echo or (
               update.status
               and update.status.state in _TASK_RESPONSE_BOUNDARY_STATES
           ):
             # A bare pause or terminal status is still the end of an
             # interaction. Persist it so the next user turn sees the current
-            # task state.
+            # task state. An echoed request is often the first update with the
+            # context id, which the next turn needs if this one is interrupted.
             event = Event(
                 author=self.name,
                 invocation_id=ctx.invocation_id,
