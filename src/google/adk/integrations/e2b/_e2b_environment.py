@@ -31,6 +31,7 @@ from typing_extensions import override
 from ...environment._base_environment import BaseEnvironment
 from ...environment._base_environment import ExecutionResult
 from ...environment._base_environment import resolve_sandbox_path
+from ...version import __version__
 
 if TYPE_CHECKING:
   from e2b import AsyncSandbox
@@ -204,11 +205,18 @@ class E2BEnvironment(BaseEnvironment):
   async def _create_sandbox(self) -> AsyncSandbox:
     try:
       from e2b import AsyncSandbox
+      from e2b import ConnectionConfig
     except ImportError as e:
       raise ImportError(
           "The e2b package is required to use E2BEnvironment. Install it with"
           " `pip install google-adk[e2b]`."
       ) from e
+
+    # Tag E2B API requests so E2B can attribute sandbox usage to ADK.
+    # e2b < 2.32.0 has no set_integration; those requests stay untagged.
+    set_integration = getattr(ConnectionConfig, "set_integration", None)
+    if set_integration is not None:
+      set_integration(f"google-adk/{__version__}")
 
     return await AsyncSandbox.create(
         template=self._image,
