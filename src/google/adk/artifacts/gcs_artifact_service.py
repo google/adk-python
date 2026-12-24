@@ -484,10 +484,16 @@ class GcsArtifactService(BaseArtifactService):
         # blob.name is like session_prefix/filename/version
         # or session_prefix/path/to/filename/version
         # we need to extract filename including slashes, but remove prefix
-        # and /version
+        # and /version. Objects without a version suffix, such as ordinary
+        # blobs or folder markers, are not artifact versions.
         fn_and_version = blob.name[len(session_prefix) :]
-        filename = "/".join(fn_and_version.split("/")[:-1])
-        filenames.add(filename)
+        filename = fn_and_version.rpartition("/")[0]
+        if (
+            filename
+            and _parse_version(blob.name, f"{session_prefix}{filename}/")
+            is not None
+        ):
+          filenames.add(filename)
 
     user_namespace_prefix = f"{app_name}/{user_id}/user/"
     user_namespace_blobs = self.storage_client.list_blobs(
@@ -496,8 +502,13 @@ class GcsArtifactService(BaseArtifactService):
     for blob in user_namespace_blobs:
       # blob.name is like user_namespace_prefix/filename/version
       fn_and_version = blob.name[len(user_namespace_prefix) :]
-      filename = "/".join(fn_and_version.split("/")[:-1])
-      filenames.add(filename)
+      filename = fn_and_version.rpartition("/")[0]
+      if (
+          filename
+          and _parse_version(blob.name, f"{user_namespace_prefix}{filename}/")
+          is not None
+      ):
+        filenames.add(filename)
 
     return sorted(list(filenames))
 
