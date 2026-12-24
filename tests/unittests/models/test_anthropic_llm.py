@@ -1231,6 +1231,303 @@ async def test_output_schema_with_thinking_is_offered_not_forced(
   }
 
 
+def _json_text_message(text: str) -> anthropic_types.Message:
+  """A message whose only block is the JSON answer, as structured outputs send it."""
+  return anthropic_types.Message(
+      id="msg_vrtx_testid",
+      content=[
+          anthropic_types.TextBlock(citations=None, text=text, type="text")
+      ],
+      model="claude-sonnet-5-5",
+      role="assistant",
+      stop_reason="end_turn",
+      stop_sequence=None,
+      type="message",
+      usage=anthropic_types.Usage(
+          cache_creation_input_tokens=0,
+          cache_read_input_tokens=0,
+          input_tokens=13,
+          output_tokens=12,
+          server_tool_use=None,
+          service_tier=None,
+      ),
+  )
+
+
+async def _run_structured_output_turn(
+    llm: AnthropicLlm,
+    config: types.GenerateContentConfig,
+    message: anthropic_types.Message,
+    model: str | None = None,
+) -> tuple[dict[str, Any], list[LlmResponse]]:
+  """Runs one non-streaming turn; returns the sent kwargs and the responses."""
+  llm_request = LlmRequest(
+      model=model,
+      contents=[Content(role="user", parts=[Part.from_text(text="Who?")])],
+      config=config,
+  )
+  mock_client = MagicMock()
+  mock_client.messages.create = AsyncMock(return_value=message)
+  with mock.patch.object(llm, "_anthropic_client", mock_client):
+    responses = [
+        response
+        async for response in llm.generate_content_async(
+            llm_request, stream=False
+        )
+    ]
+  _, kwargs = mock_client.messages.create.call_args
+  return kwargs, responses
+
+
+@pytest.mark.parametrize(
+    "model",
+    [
+        "claude-opus-5-5",
+        "claude-sonnet-5-5",
+        "claude-fable-5-1",
+        "claude-fable-5-2",
+        "claude-mythos-5-1",
+        "claude-mythos-5-2",
+        "projects/p/locations/global/publishers/anthropic/models/claude-opus-5-5",
+    ],
+)
+@pytest.mark.asyncio
+async def test_output_schema_uses_output_config_where_forced_tools_fail(model):
+  """Models that 400 on a forced tool_choice get the schema natively."""
+  kwargs, responses = await _run_structured_output_turn(
+      AnthropicLlm(model=model),
+      types.GenerateContentConfig(response_schema=_Person),
+      _json_text_message('{"name": "Ada", "age": 36}'),
+  )
+
+  assert kwargs["tools"] is NOT_GIVEN
+  assert kwargs["tool_choice"] is NOT_GIVEN
+  output_format = kwargs["output_config"]["format"]
+  assert output_format["type"] == "json_schema"
+  schema = output_format["schema"]
+  assert schema["additionalProperties"] is False
+  assert sorted(schema["properties"]) == ["age", "name"]
+  assert sorted(schema["required"]) == ["age", "name"]
+  assert len(responses) == 1
+  assert json.loads(responses[0].content.parts[0].text) == {
+      "name": "Ada",
+      "age": 36,
+  }
+
+
+@pytest.mark.parametrize(
+    "model",
+    [
+        "claude-sonnet-4-20250514",
+        "claude-opus-5",
+        "claude-sonnet-5",
+        "claude-fable-5",
+        "claude-haiku-5-5",
+        "claude-opus-4-8",
+    ],
+)
+@pytest.mark.asyncio
+async def test_output_schema_stays_a_forced_tool_where_models_accept_it(model):
+  """Auto mode leaves every model that accepts forced tool use unchanged."""
+  kwargs, _ = await _run_structured_output_turn(
+      AnthropicLlm(model=model),
+      types.GenerateContentConfig(response_schema=_Person),
+      _tool_use_message({"name": "Ada", "age": 36}),
+  )
+
+  assert "format" not in kwargs.get("output_config", {})
+  assert [tool["name"] for tool in kwargs["tools"]] == ["structured_output"]
+  assert kwargs["tool_choice"] == {
+      "type": "tool",
+      "name": "structured_output",
+      "disable_parallel_tool_use": True,
+  }
+
+
+@pytest.mark.asyncio
+async def test_output_schema_follows_the_request_model_over_the_default():
+  """The model named on the request decides, not the instance default."""
+  kwargs, _ = await _run_structured_output_turn(
+      AnthropicLlm(model="claude-sonnet-4-20250514"),
+      types.GenerateContentConfig(response_schema=_Person),
+      _json_text_message('{"name": "Ada", "age": 36}'),
+      model="claude-sonnet-5-5",
+  )
+
+  assert kwargs["output_config"]["format"]["type"] == "json_schema"
+  assert kwargs["tools"] is NOT_GIVEN
+
+
+@pytest.mark.asyncio
+async def test_open_object_schema_falls_back_to_an_offered_tool(caplog):
+  """output_config.format closes every object, so an open dict keeps the tool."""
+  kwargs, _ = await _run_structured_output_turn(
+      AnthropicLlm(model="claude-opus-5-5"),
+      types.GenerateContentConfig(response_schema=dict[str, int]),
+      _tool_use_message({"a": 1}),
+  )
+
+  assert "may answer in plain text" in caplog.text
+  assert "output_config" not in kwargs
+  assert [tool["name"] for tool in kwargs["tools"]] == ["structured_output"]
+  assert kwargs["tool_choice"] == {
+      "type": "auto",
+      "disable_parallel_tool_use": True,
+  }
+
+
+@pytest.mark.asyncio
+async def test_output_config_keeps_effort_beside_the_format():
+  """Effort and the schema share one output_config."""
+  kwargs, _ = await _run_structured_output_turn(
+      AnthropicLlm(model="claude-opus-5-5"),
+      AnthropicGenerateContentConfig(response_schema=_Person, effort="high"),
+      _json_text_message('{"name": "Ada", "age": 36}'),
+  )
+
+  assert kwargs["output_config"]["effort"] == "high"
+  assert kwargs["output_config"]["format"]["type"] == "json_schema"
+
+
+@pytest.mark.asyncio
+async def test_output_config_with_thinking_keeps_thinking_and_answer():
+  """Thinking stays on, and the thought parts stay beside the JSON answer."""
+  message = _json_text_message('{"name": "Ada", "age": 36}')
+  message.content = [
+      anthropic_types.ThinkingBlock(
+          thinking="Who is meant here?", signature="sig", type="thinking"
+      ),
+      *message.content,
+  ]
+  kwargs, responses = await _run_structured_output_turn(
+      AnthropicLlm(model="claude-opus-5-5"),
+      types.GenerateContentConfig(
+          response_schema=_Person,
+          thinking_config=types.ThinkingConfig(thinking_budget=-1),
+      ),
+      message,
+  )
+
+  assert kwargs["thinking"]["type"] == "adaptive"
+  assert kwargs["output_config"]["format"]["type"] == "json_schema"
+  parts = responses[0].content.parts
+  assert parts[0].thought
+  assert json.loads(parts[1].text) == {"name": "Ada", "age": 36}
+
+
+@pytest.mark.parametrize(
+    ("response_schema", "valid", "invalid"),
+    [
+        pytest.param(list[str], ["a", "b"], [1], id="array_root"),
+        pytest.param(
+            types.Schema(
+                type=types.Type.OBJECT,
+                properties={
+                    "city": types.Schema(type=types.Type.STRING, nullable=True)
+                },
+                required=["city"],
+            ),
+            {"city": None},
+            {"city": 7},
+            id="nullable_property",
+        ),
+        pytest.param(
+            {
+                "type": "object",
+                "properties": {
+                    "tags": {
+                        "type": ["array", "null"],
+                        "items": {"type": "string"},
+                    }
+                },
+                "required": ["tags"],
+            },
+            {"tags": ["x"]},
+            {"tags": "x"},
+            id="type_list",
+        ),
+        pytest.param(
+            list[_Person],
+            [{"name": "Ada", "age": 36}],
+            [{"name": "Ada", "age": 36, "extra": 1}],
+            id="defs",
+        ),
+    ],
+)
+def test_output_format_keeps_the_schema_meaning(
+    response_schema, valid, invalid
+):
+  """The native schema accepts what the response schema accepts, and no more."""
+  output_format = anthropic_llm._output_format_for_schema(response_schema)
+
+  assert output_format is not None
+  validator = Draft202012Validator(output_format["schema"])
+  assert validator.is_valid(valid)
+  assert not validator.is_valid(invalid)
+
+
+@pytest.mark.asyncio
+async def test_output_config_answer_streams_as_text():
+  """Natively, the JSON answer streams as ordinary text deltas."""
+  llm = AnthropicLlm(model="claude-sonnet-5-5")
+  events = [
+      MagicMock(
+          type="message_start",
+          message=MagicMock(
+              model="claude-sonnet-5-5",
+              usage=MagicMock(input_tokens=10, output_tokens=0),
+          ),
+      ),
+      MagicMock(
+          type="content_block_start",
+          index=0,
+          content_block=anthropic_types.TextBlock(text="", type="text"),
+      ),
+      MagicMock(
+          type="content_block_delta",
+          index=0,
+          delta=anthropic_types.TextDelta(
+              text='{"name": "Ada", ', type="text_delta"
+          ),
+      ),
+      MagicMock(
+          type="content_block_delta",
+          index=0,
+          delta=anthropic_types.TextDelta(text='"age": 36}', type="text_delta"),
+      ),
+      MagicMock(type="content_block_stop", index=0),
+      MagicMock(
+          type="message_delta",
+          delta=MagicMock(stop_reason="end_turn"),
+          usage=MagicMock(output_tokens=5),
+      ),
+      MagicMock(type="message_stop"),
+  ]
+  mock_client = MagicMock()
+  mock_client.messages.create = AsyncMock(
+      return_value=_make_mock_stream_events(events)
+  )
+  llm_request = LlmRequest(
+      contents=[Content(role="user", parts=[Part.from_text(text="Who?")])],
+      config=types.GenerateContentConfig(response_schema=_Person),
+  )
+
+  with mock.patch.object(llm, "_anthropic_client", mock_client):
+    responses = [
+        r async for r in llm.generate_content_async(llm_request, stream=True)
+    ]
+
+  _, kwargs = mock_client.messages.create.call_args
+  assert kwargs["stream"] is True
+  assert kwargs["output_config"]["format"]["type"] == "json_schema"
+  assert kwargs["tools"] is NOT_GIVEN
+  assert [r.partial for r in responses] == [True, True, False]
+  assert json.loads(responses[-1].content.parts[0].text) == {
+      "name": "Ada",
+      "age": 36,
+  }
+
+
 @pytest.mark.asyncio
 async def test_output_schema_drops_the_prose_written_beside_the_call():
   """Offered rather than forced, Claude narrates, and only the call answers."""
@@ -6632,6 +6929,78 @@ async def test_forced_tool_choice_with_manual_thinking_falls_back_to_auto(
 
   assert kwargs["thinking"]["type"] == "enabled"
   assert kwargs["tool_choice"] == {"type": "auto"}
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize(
+    "model",
+    [
+        "claude-opus-5-5",
+        "claude-sonnet-5-5",
+        "claude-fable-5-1",
+        "claude-fable-5-2",
+        "claude-mythos-5-1",
+        "claude-mythos-5-2",
+    ],
+)
+@pytest.mark.parametrize(
+    "function_calling_config",
+    [
+        types.FunctionCallingConfig(mode="ANY"),
+        types.FunctionCallingConfig(
+            mode="ANY", allowed_function_names=["_get_weather"]
+        ),
+    ],
+)
+@pytest.mark.asyncio
+async def test_forced_tool_choice_falls_back_to_auto_where_the_model_rejects_it(
+    function_calling_config, model, stream
+):
+  """These models reject tool_choice any and tool, so the tools are offered."""
+  llm_request = _tool_choice_request(function_calling_config)
+  llm_request.model = model
+
+  kwargs = await _sent_anthropic_kwargs(llm_request, stream=stream)
+
+  assert [tool["name"] for tool in kwargs["tools"]] == [
+      "_get_weather",
+      "_get_time",
+  ]
+  assert kwargs["tool_choice"] == {"type": "auto"}
+
+
+@pytest.mark.parametrize(
+    "model", ["claude-opus-5", "claude-sonnet-5", "claude-haiku-5-5"]
+)
+@pytest.mark.asyncio
+async def test_forced_tool_choice_is_kept_where_the_model_accepts_it(model):
+  """Models that accept forced tool use still get the configured mode."""
+  llm_request = _tool_choice_request(
+      types.FunctionCallingConfig(
+          mode="ANY", allowed_function_names=["_get_weather"]
+      )
+  )
+  llm_request.model = model
+
+  kwargs = await _sent_anthropic_kwargs(llm_request)
+
+  assert kwargs["tool_choice"] == {"type": "tool", "name": "_get_weather"}
+
+
+@pytest.mark.parametrize(
+    "mode,expected", [("NONE", {"type": "none"}), ("AUTO", {"type": "auto"})]
+)
+@pytest.mark.asyncio
+async def test_unforced_tool_choice_is_unchanged_where_forcing_is_rejected(
+    mode, expected
+):
+  """Only forced modes change on these models."""
+  llm_request = _tool_choice_request(types.FunctionCallingConfig(mode=mode))
+  llm_request.model = "claude-sonnet-5-5"
+
+  kwargs = await _sent_anthropic_kwargs(llm_request)
+
+  assert kwargs["tool_choice"] == expected
 
 
 @pytest.mark.asyncio
