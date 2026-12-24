@@ -14,6 +14,8 @@
 
 import asyncio
 import base64
+import datetime
+import decimal
 import json
 import os
 import re
@@ -1648,6 +1650,48 @@ def test_part_to_message_block_with_traditional_result():
   assert not result["is_error"]
   # Verify the content was extracted from the traditional format
   assert "This is the result from the tool" in result["content"]
+
+
+class _Invoice(BaseModel):
+  due: datetime.date
+
+
+@pytest.mark.parametrize(
+    ("response", "expected"),
+    [
+        (
+            {
+                "total": decimal.Decimal("1350.49"),
+                "day": datetime.date(2026, 12, 1),
+            },
+            {"total": "1350.49", "day": "2026-12-01"},
+        ),
+        (
+            {"result": [{"sold_at": datetime.datetime(2026, 12, 1, 10)}]},
+            [{"sold_at": "2026-12-01T10:00:00"}],
+        ),
+        (
+            {"by_day": {datetime.date(2026, 12, 1): 2}},
+            {"by_day": {"2026-12-01": 2}},
+        ),
+        (
+            {
+                "invoice": _Invoice(due=datetime.date(2026, 12, 1)),
+                "pdf": b"\xff",
+            },
+            {"invoice": {"due": "2026-12-01"}, "pdf": "_w=="},
+        ),
+    ],
+    ids=["dict", "wrapped_list", "date_keys", "model_and_bytes"],
+)
+def test_part_to_message_block_serializes_typed_tool_results(
+    response, expected
+):
+  part = Part.from_function_response(name="run_query", response=response)
+
+  result = part_to_message_block(part)
+
+  assert json.loads(result["content"]) == expected
 
 
 def test_part_to_message_block_with_multiple_content_items():
