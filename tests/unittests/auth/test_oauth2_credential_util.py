@@ -557,3 +557,29 @@ class TestOAuth2CredentialUtil:
     # Should not raise any exceptions when oauth2 is None
     update_credential_with_tokens(credential, tokens)
     assert credential.oauth2 is None
+
+  def test_update_credential_keeps_refresh_token_when_not_rotated(self):
+    """A refresh response without a new refresh token keeps the old one.
+
+    RFC 6749 section 6 makes issuing a new refresh token optional, and the
+    submitted one stays valid until one is issued, so overwriting it with
+    None would leave the credential with nothing to refresh from.
+    """
+    credential = AuthCredential(
+        auth_type=AuthCredentialTypes.OPEN_ID_CONNECT,
+        oauth2=OAuth2Auth(
+            client_id="test_client_id",
+            access_token="old_access_token",
+            refresh_token="old_refresh_token",
+        ),
+    )
+    tokens = OAuth2Token({
+        "access_token": "new_access_token",
+        "expires_in": 3600,
+    })
+
+    update_credential_with_tokens(credential, tokens)
+
+    assert credential.oauth2 is not None
+    assert credential.oauth2.access_token == "new_access_token"
+    assert credential.oauth2.refresh_token == "old_refresh_token"
