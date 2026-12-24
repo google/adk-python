@@ -47,6 +47,7 @@ from typing_extensions import TypeGuard
 
 from ...features import experimental
 from ...features import FeatureName
+from ...utils._json_utils import json_values_equal
 from ...utils._serialized_base_model import SerializedBaseModel
 
 _MATCHER_MODEL_CONFIG = ConfigDict(
@@ -254,7 +255,7 @@ class ExactArgMatcher(BaseArgMatcher):
       expected: object,
       actual: object,
   ) -> ArgMatchResult:
-    return ArgMatchResult(matched=expected == actual)
+    return ArgMatchResult(matched=json_values_equal(expected, actual))
 
 
 @register_arg_matcher
@@ -279,7 +280,7 @@ class CasefoldArgMatcher(BaseArgMatcher):
       return ArgMatchResult(
           matched=expected.strip().casefold() == actual.strip().casefold()
       )
-    return ArgMatchResult(matched=expected == actual)
+    return ArgMatchResult(matched=json_values_equal(expected, actual))
 
 
 def _is_number(value: object) -> TypeGuard[int | float]:
@@ -338,7 +339,7 @@ class ContainsArgMatcher(BaseArgMatcher):
   ) -> ArgMatchResult:
     if isinstance(expected, str) and isinstance(actual, str):
       return ArgMatchResult(matched=expected in actual)
-    return ArgMatchResult(matched=expected == actual)
+    return ArgMatchResult(matched=json_values_equal(expected, actual))
 
 
 @register_arg_matcher

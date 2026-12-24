@@ -18,6 +18,27 @@ import json
 from typing import Any
 
 
+def json_values_equal(left: object, right: object) -> bool:
+  """Compares JSON-like values without treating booleans as numbers.
+
+  Python considers ``True == 1`` and ``False == 0``, which makes a boolean
+  argument match an integer expectation (or the reverse) both at the top level
+  and inside lists and objects. This keeps booleans distinct while preserving
+  Python numeric equality, so ``1`` and ``1.0`` still match.
+  """
+  if isinstance(left, bool) or isinstance(right, bool):
+    return type(left) is type(right) and left == right
+  if isinstance(left, list) and isinstance(right, list):
+    return len(left) == len(right) and all(
+        json_values_equal(a, b) for a, b in zip(left, right)
+    )
+  if isinstance(left, dict) and isinstance(right, dict):
+    return left.keys() == right.keys() and all(
+        json_values_equal(left[key], right[key]) for key in left
+    )
+  return left == right
+
+
 def safe_json_loads(
     text: str | bytes | bytearray, context: str | None = None
 ) -> Any:

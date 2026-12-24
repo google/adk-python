@@ -130,6 +130,35 @@ async def test_exact_rejects_different_values():
   assert not result.matched
 
 
+@pytest.mark.parametrize(
+    'matcher',
+    [ExactArgMatcher(), CasefoldArgMatcher(), ContainsArgMatcher()],
+)
+@pytest.mark.parametrize(
+    'expected,actual',
+    [
+        (1, True),
+        (0, False),
+        ({'quantity': 1}, {'quantity': True}),
+        ({'items': [{'quantity': 0}]}, {'items': [{'quantity': False}]}),
+    ],
+)
+async def test_matchers_keep_booleans_distinct_from_numbers(
+    matcher, expected, actual
+):
+  """None of the equality-based matchers treat True as 1 or False as 0."""
+  result = await _match_one(matcher, expected, actual)
+
+  assert not result.matched
+
+
+async def test_exact_keeps_numeric_equality():
+  """The exact matcher still treats 1 and 1.0 as equal."""
+  result = await _match_one(ExactArgMatcher(), {'a': [1]}, {'a': [1.0]})
+
+  assert result.matched
+
+
 async def test_casefold_ignores_case_and_surrounding_whitespace():
   """The casefold matcher matches strings that differ in case and padding."""
   result = await _match_one(CasefoldArgMatcher(), 'Straße', '  STRASSE ')
@@ -229,6 +258,17 @@ async def test_default_matcher_compares_unlisted_args_exactly():
   """Without config, arguments are compared for exact equality."""
   result = await ToolArgsMatcher().match(
       tool_name='tool', expected={'city': 'Paris'}, actual={'city': 'paris'}
+  )
+
+  assert not result.matched
+
+
+async def test_default_matcher_keeps_nested_booleans_distinct_from_numbers():
+  """The default exact matcher does not treat a nested True as 1."""
+  result = await ToolArgsMatcher().match(
+      tool_name='tool',
+      expected={'filters': {'active': True}},
+      actual={'filters': {'active': 1}},
   )
 
   assert not result.matched
