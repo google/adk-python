@@ -12,6 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import asyncio
+from collections.abc import Iterator
 import copy
 import json
 import os
@@ -24,12 +26,15 @@ from unittest.mock import MagicMock
 from unittest.mock import patch
 
 from google.adk.agents.invocation_context import InvocationContext
+from google.adk.artifacts import InMemoryArtifactService
 from google.adk.code_executors import agent_engine_sandbox_code_executor
 from google.adk.code_executors.agent_engine_sandbox_code_executor import AgentEngineSandboxCodeExecutor
 from google.adk.code_executors.code_execution_utils import CodeExecutionInput
 from google.adk.code_executors.code_execution_utils import File
 from google.adk.platform.thread import create_thread
+from google.adk.sessions import InMemorySessionService
 from google.adk.sessions.session import Session
+from google.genai.types import Part
 import pytest
 
 
@@ -72,6 +77,156 @@ def _make_create_operation(sandbox_name: str) -> types.SimpleNamespace:
 def mock_invocation_context() -> InvocationContext:
   """Fixture for a mock InvocationContext."""
   return _make_invocation_context()
+
+
+_ENGINE = "projects/123/locations/us-central1/reasoningEngines/456"
+
+
+@pytest.fixture
+def sandbox_api() -> Iterator[MagicMock]:
+  with patch("agentplatform.Client") as client:
+    api = client.return_value.sandboxes
+    api.create.side_effect = [
+        _make_create_operation(f"{_ENGINE}/sandboxEnvironments/{i}")
+        for i in range(1, 5)
+    ]
+    api.get.return_value = types.SimpleNamespace(state="STATE_RUNNING")
+    api.execute_code.return_value = _make_execute_response()
+    yield api
+
+
+@pytest.fixture
+def context() -> InvocationContext:
+  return InvocationContext(
+      invocation_id="test",
+      session=Session(app_name="app", user_id="alice", id="one"),
+      session_service=InMemorySessionService(),
+      artifact_service=InMemoryArtifactService(),
+  )
+
+
+def _save(context: InvocationContext, name: str, part: Part) -> None:
+  assert context.artifact_service is not None
+  asyncio.run(
+      context.artifact_service.save_artifact(
+          app_name=context.session.app_name,
+          user_id=context.session.user_id,
+          session_id=context.session.id,
+          filename=name,
+          artifact=part,
+      )
+  )
+
+
+def test_loads_latest_artifacts_once_per_sandbox(
+    context: InvocationContext, sandbox_api: MagicMock
+) -> None:
+  """A replacement sees new bytes and a second session gets its own files."""
+  executor = AgentEngineSandboxCodeExecutor(
+      agent_engine_resource_name=_ENGINE,
+      artifact_refs=["sales.csv", "user:lookup.bin"],
+  )
+  request = CodeExecutionInput(
+      code="read_files()", input_files=[File(name="extra.txt", content=b"x")]
+  )
+  _save(context, "sales.csv", Part.from_bytes(data=b"v1", mime_type="text/csv"))
+  _save(
+      context,
+      "user:lookup.bin",
+      Part.from_bytes(data=b"\xff\x00", mime_type="application/octet-stream"),
+  )
+  executor.execute_code(context, request)
+  _save(context, "sales.csv", Part.from_bytes(data=b"v2", mime_type="text/csv"))
+  executor.execute_code(context, request)
+  sandbox_api.get.return_value = None
+  executor.execute_code(context, request)
+  other = context.model_copy(
+      update={"session": Session(app_name="app", user_id="alice", id="two")}
+  )
+  _save(other, "sales.csv", Part.from_bytes(data=b"v3", mime_type="text/csv"))
+  executor.execute_code(other, request)
+
+  first, reused, replaced, second = [
+      call.kwargs["input_data"]["files"]
+      for call in sandbox_api.execute_code.call_args_list
+  ]
+  assert first == [
+      {"name": "extra.txt", "content": b"x", "mime_type": "text/plain"},
+      {"name": "sales.csv", "content": b"v1", "mimeType": "text/csv"},
+      {
+          "name": "lookup.bin",
+          "content": b"\xff\x00",
+          "mimeType": "application/octet-stream",
+      },
+  ]
+  assert reused == first[:1]
+  assert replaced[1]["content"] == b"v2"
+  assert second[1]["content"] == b"v3"
+  assert second[2] == first[2]
+  assert len(request.input_files) == 1
+
+
+def test_artifact_errors_prevent_sandbox_creation(
+    context: InvocationContext, sandbox_api: MagicMock
+) -> None:
+  executor = AgentEngineSandboxCodeExecutor(
+      agent_engine_resource_name=_ENGINE, artifact_refs=["data.csv"]
+  )
+  request = CodeExecutionInput(code="1")
+  with pytest.raises(ValueError, match="artifact service"):
+    executor.execute_code(
+        context.model_copy(update={"artifact_service": None}), request
+    )
+  with pytest.raises(FileNotFoundError, match="data.csv"):
+    executor.execute_code(context, request)
+  _save(context, "data.csv", Part.from_text(text="text"))
+  with pytest.raises(ValueError, match="inline bytes"):
+    executor.execute_code(context, request)
+  request.input_files.append(File(name="data.csv", content=b"other"))
+  with pytest.raises(ValueError, match="overwrite"):
+    executor.execute_code(context, request)
+  sandbox_api.create.assert_not_called()
+  sandbox_api.execute_code.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "refs",
+    [["../file"], ["user:"], ["a/b"], ["gs://bucket/key"], ["a", "user:a"]],
+)
+def test_rejects_invalid_artifact_names(refs: list[str]) -> None:
+  with pytest.raises(ValueError):
+    AgentEngineSandboxCodeExecutor(artifact_refs=refs)
+
+
+def test_static_sandbox_cannot_receive_session_artifacts() -> None:
+  with pytest.raises(ValueError, match="per-session"):
+    AgentEngineSandboxCodeExecutor(
+        sandbox_resource_name=f"{_ENGINE}/sandboxEnvironments/1",
+        artifact_refs=["data.csv"],
+    )
+
+
+def test_failed_upload_is_retried(
+    context: InvocationContext, sandbox_api: MagicMock
+) -> None:
+  executor = AgentEngineSandboxCodeExecutor(
+      agent_engine_resource_name=_ENGINE, artifact_refs=["empty.csv"]
+  )
+  _save(context, "empty.csv", Part.from_bytes(data=b"", mime_type="text/csv"))
+  request = CodeExecutionInput(code="1")
+  sandbox_api.execute_code.side_effect = [
+      RuntimeError("upload"),
+      _make_execute_response(),
+  ]
+  with pytest.raises(RuntimeError, match="upload"):
+    executor.execute_code(context, request)
+  assert executor.execute_code(context, request).stdout == "ok"
+  assert (
+      sandbox_api.execute_code.call_args.kwargs["input_data"]["files"][0][
+          "content"
+      ]
+      == b""
+  )
 
 
 class TestAgentEngineSandboxCodeExecutor:
@@ -674,10 +829,14 @@ class TestAgentEngineSandboxCodeExecutor:
     ]
     assert executed_names == [expected_sandbox, expected_sandbox]
 
+  @pytest.mark.parametrize("with_artifacts", [False, True])
   @patch("agentplatform.Client")
   def test_execute_code_serializes_concurrent_sandbox_creation_for_same_session(
-      self, mock_agentplatform_client
-  ):
+      self,
+      mock_agentplatform_client: MagicMock,
+      with_artifacts: bool,
+      context: InvocationContext,
+  ) -> None:
     """Concurrent execute_code calls for one session create only one sandbox."""
     mock_api_client = MagicMock()
     mock_agentplatform_client.return_value = mock_api_client
@@ -687,25 +846,38 @@ class TestAgentEngineSandboxCodeExecutor:
     release_create = threading.Event()
     create_count = 0
 
-    def slow_create(**kwargs):
+    def slow_create(**kwargs: Any) -> types.SimpleNamespace:
       del kwargs
       nonlocal create_count
       create_count += 1
-      entered_create.set()
-      assert release_create.wait(timeout=5)
+      if not with_artifacts:
+        entered_create.set()
+        assert release_create.wait(timeout=5)
       return _make_create_operation(sb_1)
+
+    def execute(**kwargs: Any) -> types.SimpleNamespace:
+      if kwargs["input_data"].get("files"):
+        entered_create.set()
+        assert release_create.wait(timeout=5)
+      return _make_execute_response()
 
     mock_api_client.sandboxes.create.side_effect = slow_create
     mock_api_client.sandboxes.get.return_value = types.SimpleNamespace(
         state="STATE_RUNNING"
     )
-    mock_api_client.sandboxes.execute_code.return_value = (
-        _make_execute_response()
+    mock_api_client.sandboxes.execute_code.side_effect = execute
+    if with_artifacts:
+      _save(
+          context,
+          "file.txt",
+          Part.from_bytes(data=b"x", mime_type="text/plain"),
+      )
+    executor = AgentEngineSandboxCodeExecutor(
+        agent_engine_resource_name=engine,
+        artifact_refs=["file.txt"] if with_artifacts else [],
     )
-
-    executor = AgentEngineSandboxCodeExecutor(agent_engine_resource_name=engine)
-    ctx_1 = _make_invocation_context(session_id="shared-session")
-    ctx_2 = _make_invocation_context(session_id="shared-session")
+    ctx_1 = context
+    ctx_2 = context.model_copy()
     errors: list[BaseException] = []
 
     def run(ctx: InvocationContext) -> None:
@@ -744,6 +916,9 @@ class TestAgentEngineSandboxCodeExecutor:
         for call in mock_api_client.sandboxes.execute_code.call_args_list
     ]
     assert executed_names == [sb_1, sb_1]
+    first, second = mock_api_client.sandboxes.execute_code.call_args_list
+    assert ("files" in first.kwargs["input_data"]) == with_artifacts
+    assert "files" not in second.kwargs["input_data"]
 
   @patch("agentplatform.Client")
   def test_execute_code_evicts_least_recently_used_session_binding(
