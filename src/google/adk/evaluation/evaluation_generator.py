@@ -59,6 +59,7 @@ from ..sessions.base_session_service import BaseSessionService
 from ..sessions.in_memory_session_service import InMemorySessionService
 from ..sessions.session import Session
 from ..telemetry import _instrumentation
+from ..utils.content_utils import extract_text_from_content
 from ..utils.context_utils import Aclosing
 from ..workflow import BaseNode
 from ._retry_options_utils import EnsureRetryOptionsPlugin
@@ -1517,14 +1518,14 @@ class EvaluationGenerator:
           content = event.content
           if content is None or not content.parts:
             continue
-          first_part = content.parts[0]
-          if first_part.function_call:
-            call = first_part.function_call
+          for call in event.get_function_calls():
             actual_tool_uses.append(
                 {"tool_name": call.name, "tool_input": call.args}
             )
-          elif event.author != _USER_AUTHOR:
-            response = first_part.text
+          # Match inference: the answer is the visible text of the last final
+          # response, without thought parts.
+          if event.author != _USER_AUTHOR and event.is_final_response():
+            response = extract_text_from_content(content, splitter="\n") or None
 
       eval_entry["actual_tool_use"] = actual_tool_uses
       eval_entry["response"] = response

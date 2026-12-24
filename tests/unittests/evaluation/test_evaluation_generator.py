@@ -2618,6 +2618,74 @@ def test_generate_responses_from_session_scopes_by_invocation_id(tmp_path):
   assert results[0][0]["response"] == "I rolled a 4."
 
 
+def _call(name: str) -> types.Part:
+  return types.Part.from_function_call(name=name, args={})
+
+
+def _response(name: str) -> types.Part:
+  return types.Part.from_function_response(name=name, response={"ok": True})
+
+
+@pytest.mark.parametrize(
+    "agent_turn",
+    [
+        pytest.param(
+            [
+                [_call("read_sales")],
+                [_call("read_costs")],
+                [types.Part(text="Revenue exceeded costs.")],
+            ],
+            id="single_part_events",
+        ),
+        pytest.param(
+            [
+                [_call("read_sales"), _call("read_costs")],
+                [types.Part(text="Revenue exceeded costs.")],
+            ],
+            id="parallel_calls_in_one_event",
+        ),
+        pytest.param(
+            [
+                [_call("read_sales")],
+                [_call("read_costs")],
+                [
+                    types.Part(text="Compare the two totals.", thought=True),
+                    types.Part(text="Revenue exceeded costs."),
+                ],
+            ],
+            id="thought_before_final_text",
+        ),
+        pytest.param(
+            [
+                [types.Part(text="Checking sales."), _call("read_sales")],
+                [_response("read_sales")],
+                [_call("read_costs")],
+                [_response("read_costs")],
+                [types.Part(text="Revenue exceeded costs.")],
+            ],
+            id="calls_across_events_with_text_and_responses",
+        ),
+    ],
+)
+def test_generate_responses_from_session_reads_every_part(tmp_path, agent_turn):
+  """Replay keeps all calls in order and grades only the visible answer."""
+  query = "Summarize the quarter."
+  events = [_build_event("user", [types.Part(text=query)], "inv1")]
+  for parts in agent_turn:
+    role = "user" if parts[0].function_response else None
+    events.append(_build_event("agent", parts, "inv1", role=role))
+
+  results = EvaluationGenerator.generate_responses_from_session(
+      _write_session_file(tmp_path, events), [[{"query": query}]]
+  )
+
+  assert results[0][0]["actual_tool_use"] == [
+      {"tool_name": "read_sales", "tool_input": {}},
+      {"tool_name": "read_costs", "tool_input": {}},
+  ]
+  assert results[0][0]["response"] == "Revenue exceeded costs."
+
+
 _real_open = builtins.open
 
 
