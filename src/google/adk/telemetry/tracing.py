@@ -1224,8 +1224,9 @@ def _should_emit_native_telemetry(
 ) -> bool:
   """Whether ADK, not the google-genai instrumentor, records this inference.
 
-  The instrumentor records Gemini inferences in one semconv for the whole
-  process, so ADK records whenever that is not the one this request wants.
+  The instrumentor records google-genai SDK calls in one semconv for the whole
+  process, so ADK records whenever the call does not go through the SDK, or
+  that semconv is not the one this request wants.
   """
   if not _is_gemini_agent(agent):
     return True
@@ -1278,7 +1279,20 @@ def _use_extra_generate_content_attributes(
 
 
 def _is_gemini_agent(agent: BaseAgent | BaseNode) -> bool:
-  return is_gemini_model(_agent_model_name(agent))
+  """Whether the agent calls a Gemini model through ADK's `Gemini` class.
+
+  The name alone does not tell: `LiteLlm(model="openai/gemini-2.5-flash")` is a
+  Gemini model too, but never reaches the google-genai SDK. Neither might a
+  wrapper such as `FallbackModel`, depending on which of its models answers.
+  """
+  from ..agents.llm_agent import LlmAgent
+  from ..models.google_llm import Gemini
+
+  return (
+      isinstance(agent, LlmAgent)
+      and is_gemini_model(_agent_model_name(agent))
+      and isinstance(agent.canonical_model, Gemini)
+  )
 
 
 def _set_common_generate_content_attributes(

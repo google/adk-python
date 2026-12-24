@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from collections.abc import Iterator
 from contextlib import contextmanager
 import functools
@@ -26,7 +27,10 @@ from google.adk.agents.invocation_context import InvocationContext
 from google.adk.agents.llm_agent import LlmAgent
 from google.adk.agents.run_config import RunConfig
 from google.adk.events.event import Event
-from google.adk.models.google_llm import Gemini
+from google.adk.models._fallback_model import FallbackModel
+from google.adk.models.base_llm import BaseLlm
+from google.adk.models.lite_llm import LiteLlm
+from google.adk.models.lite_llm import LiteLLMClient
 from google.adk.models.llm_request import LlmRequest
 from google.adk.sessions.in_memory_session_service import InMemorySessionService
 from google.adk.telemetry import _genai_instrumentor
@@ -37,6 +41,7 @@ from google.adk.telemetry.context import TelemetryConfig
 from google.genai import types
 from google.genai.models import AsyncModels
 from google.genai.models import Models
+from litellm.types.utils import ModelResponse
 from opentelemetry import context as otel_context
 from opentelemetry.instrumentation.dependencies import get_dependency_conflicts
 from opentelemetry.instrumentation.google_genai import GoogleGenAiSdkInstrumentor
@@ -109,8 +114,11 @@ def _instrumented(
     instrumentor.uninstrument()
 
 
-async def _run_inference(telemetry_config: TelemetryConfig) -> None:
-  agent = LlmAgent(name="root_agent", model=_MODEL)
+async def _run_inference(
+    telemetry_config: TelemetryConfig, model: str | BaseLlm = _MODEL
+) -> None:
+  agent = LlmAgent(name="root_agent", model=model)
+  llm = agent.canonical_model
   session_service = InMemorySessionService()
   session = await session_service.create_session(
       app_name="test_app", user_id="test_user"
@@ -123,15 +131,13 @@ async def _run_inference(telemetry_config: TelemetryConfig) -> None:
       run_config=RunConfig(telemetry=telemetry_config),
   )
   llm_request = LlmRequest(
-      model=_MODEL,
+      model=llm.model,
       contents=[types.Content(role="user", parts=[types.Part(text="hi")])],
   )
   async with _instrumentation.record_inference_telemetry(
       llm_request, invocation_context, Event(author="root_agent")
   ) as scope:
-    async for response in Gemini(model=_MODEL).generate_content_async(
-        llm_request
-    ):
+    async for response in llm.generate_content_async(llm_request):
       scope.record_llm_response(invocation_context, response)
 
 
@@ -190,6 +196,43 @@ async def test_one_recorder_per_inference(
     await _run_inference(config)
 
     assert _inference_span_scopes(exporter) == expected_scopes
+
+
+async def _litellm_stub(self: LiteLLMClient, **kwargs: object) -> ModelResponse:
+  del self, kwargs  # Unused.
+  return ModelResponse(
+      choices=[{
+          "message": {"role": "assistant", "content": "hello"},
+          "finish_reason": "stop",
+      }]
+  )
+
+
+@pytest.mark.parametrize(
+    "make_model",
+    [
+        lambda: LiteLlm(model="openai/gemini-2.5-flash"),
+        lambda: "openai/gemini-2.5-flash",
+        # Either entry may serve the call, so ADK has to be the recorder.
+        lambda: FallbackModel(models=[_MODEL, "openai/gemini-2.5-flash"]),
+    ],
+    ids=["litellm-instance", "litellm-by-name", "fallback-served-by-gemini"],
+)
+@pytest.mark.asyncio
+async def test_adk_records_a_gemini_name_not_served_by_the_gemini_class(
+    monkeypatch: pytest.MonkeyPatch,
+    provider: TracerProvider,
+    make_model: Callable[[], str | BaseLlm],
+) -> None:
+  """The instrumentor only sees SDK calls, whatever the model is named."""
+  monkeypatch.setenv("ADK_TELEMETRY_SCHEMA_VERSION_OPT_IN", "2")
+  monkeypatch.setenv("OTEL_SEMCONV_STABILITY_OPT_IN", _EXPERIMENTAL)
+  monkeypatch.setattr(LiteLLMClient, "acompletion", _litellm_stub)
+
+  with _instrumented(monkeypatch, provider) as exporter:
+    await _run_inference(TelemetryConfig(), make_model())
+
+    assert _inference_span_scopes(exporter) == [_ADK_SCOPE]
 
 
 @pytest.mark.asyncio

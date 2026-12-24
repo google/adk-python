@@ -30,6 +30,7 @@ import contextlib
 import copy
 from dataclasses import dataclass
 import logging
+import sys
 import time
 
 from google.genai import types
@@ -325,6 +326,7 @@ async def _collect(
 
 def _record_telemetry(
     *,
+    llm: BaseLlm,
     agent_name: str,
     elapsed_s: float,
     request: LlmRequest,
@@ -336,12 +338,23 @@ def _record_telemetry(
   try:
     # pylint: disable=protected-access
     # The instrumentor records Gemini calls itself when it supports the
-    # semconv this request wants.
-    instrumentor_records = is_gemini_model(
-        request.model
-    ) and _genai_instrumentor.records_inference(telemetry_config)
+    # semconv this request wants. It only sees google-genai SDK calls, which
+    # `LiteLlm` never makes, even for a Gemini model. Its module is loaded if
+    # `llm` is one; importing it here would fail without litellm.
+    lite_llm_type = getattr(
+        sys.modules.get('google.adk.models.lite_llm'), 'LiteLlm', ()
+    )
+    is_sdk_call = is_gemini_model(request.model) and not isinstance(
+        llm, lite_llm_type
+    )
+    instrumentor_records = (
+        is_sdk_call and _genai_instrumentor.records_inference(telemetry_config)
+    )
     emit_inference_tokens = (
-        _genai_instrumentor.should_emit_inference_token_metrics(request.model)
+        not is_sdk_call
+        or _genai_instrumentor.should_emit_inference_token_metrics(
+            request.model
+        )
     )
     if instrumentor_records and not emit_inference_tokens:
       return
@@ -496,6 +509,7 @@ async def call_advisor(
     # TimeoutError, so catch both to cover asyncio and transport timeouts.
     except (asyncio.TimeoutError, TimeoutError) as exc:
       _record_telemetry(
+          llm=llm,
           agent_name=agent_name,
           elapsed_s=time.perf_counter() - attempt_t0,
           request=req,
@@ -510,6 +524,7 @@ async def call_advisor(
       raise AdvisorError(f'Advisor ({llm.model}) timed out: {exc}') from exc
     except AdvisorError as exc:
       _record_telemetry(
+          llm=llm,
           agent_name=agent_name,
           elapsed_s=time.perf_counter() - attempt_t0,
           request=req,
@@ -520,6 +535,7 @@ async def call_advisor(
       raise
     except Exception as exc:  # pylint: disable=broad-exception-caught
       _record_telemetry(
+          llm=llm,
           agent_name=agent_name,
           elapsed_s=time.perf_counter() - attempt_t0,
           request=req,
@@ -548,6 +564,7 @@ async def call_advisor(
       raise AdvisorError(f'Advisor ({llm.model}) call failed: {exc}') from exc
 
   _record_telemetry(
+      llm=llm,
       agent_name=agent_name,
       elapsed_s=time.perf_counter() - attempt_t0,
       request=req,
