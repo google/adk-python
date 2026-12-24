@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import asyncio
+import contextlib
 import copy
 import json
 import logging
@@ -9361,7 +9362,12 @@ async def test_remote_task_continuation_respects_latest_response_and_scope(
 
 
 def _bare_task_stream(
-    state, *, use_v2=False, artifact_text=None, empty_message=False
+    state,
+    *,
+    use_v2=False,
+    artifact_text=None,
+    artifact=None,
+    empty_message=False,
 ):
   """Build SDK-native status updates with their accumulated task snapshots."""
   metadata = (
@@ -9381,6 +9387,7 @@ def _bare_task_stream(
         artifact_id="answer",
         parts=[_compat.make_text_part(artifact_text)],
     )
+  if artifact is not None:
     update = TaskArtifactUpdateEvent(
         task_id=task.id,
         context_id=task.context_id,
@@ -10563,3 +10570,125 @@ async def test_two_hop_nested_client_error_maps_to_task_failed(
   ]
   assert len(task_failures) == 1
   assert "inner agent unreachable" in (task_failures[0].error_message or "")
+
+
+_STOCK = {"product": "blue mugs", "available": 7}
+
+
+@contextlib.contextmanager
+def _remote_answers(agent, parts, *, streaming, use_v2):
+  """Makes `agent`'s peer complete with `parts` as its only artifact."""
+  artifact = _compat.make_artifact(artifact_id="answer", parts=parts)
+  if streaming:
+    responses = _bare_task_stream(
+        _compat.TS_COMPLETED, use_v2=use_v2, artifact=artifact
+    )
+  else:
+    task = _compat.make_task(
+        id="currency-task",
+        context_id="currency-context",
+        status=_compat.make_task_status(_compat.TS_COMPLETED),
+        artifacts=[artifact],
+        metadata=(
+            {remote_a2a_agent._NEW_A2A_ADK_INTEGRATION_EXTENSION: True}
+            if use_v2
+            else None
+        ),
+    )
+    responses = [_make_stream_task(task)]
+
+  async def send_message(client, **kwargs):
+    del client, kwargs
+    for response in responses:
+      yield response
+
+  with (
+      patch.object(agent, "_ensure_resolved", return_value=object()),
+      patch.object(_compat, "send_message", side_effect=send_message),
+  ):
+    yield
+
+
+@pytest.mark.parametrize("use_v2", [False, True], ids=["legacy", "v2"])
+@pytest.mark.parametrize("streaming", [True, False], ids=["streaming", "unary"])
+async def test_agent_tool_returns_a_structured_remote_answer(use_v2, streaming):
+  """A remote agent that answers with JSON is not an empty tool result."""
+  from google.adk.tools.agent_tool import AgentTool
+
+  from tests.unittests import testing_utils
+
+  agent = RemoteA2aAgent(
+      name="warehouse", agent_card=create_test_agent_card(name="warehouse")
+  )
+  model = testing_utils.MockModel.create(
+      responses=[
+          genai_types.Part.from_function_call(
+              name="warehouse", args={"request": "blue mugs"}
+          ),
+          "done",
+      ]
+  )
+  runner = testing_utils.InMemoryRunner(
+      LlmAgent(name="buyer", model=model, tools=[AgentTool(agent)])
+  )
+  with _remote_answers(
+      agent,
+      [_compat.make_data_part(data=_STOCK)],
+      streaming=streaming,
+      use_v2=use_v2,
+  ):
+    events = await runner.run_async(testing_utils.get_user_content("start"))
+
+  [response] = [fr for e in events for fr in e.get_function_responses()]
+  assert json.loads(response.response["result"]) == _STOCK
+
+
+@pytest.mark.parametrize("use_v2", [False, True], ids=["legacy", "v2"])
+async def test_structured_remote_answer_is_the_workflow_node_output(use_v2):
+  """The next node gets a remote agent's JSON answer, also after a pause.
+
+  Setup: START -> (warehouse, ask) -> join. The remote agent answers with JSON
+    while `ask` waits for the user.
+  Act: answer the question, which restores the finished node from the session.
+  Assert: the join sees the data, not None.
+  """
+  from google.adk.apps.app import App
+  from google.adk.events._interrupts import extract_event_interrupt_ids
+  from google.adk.events.request_input import RequestInput
+  from google.adk.workflow._join_node import JoinNode
+  from google.adk.workflow._workflow import Workflow
+  from google.adk.workflow.utils import _workflow_hitl_utils as hitl_utils
+
+  from tests.unittests import testing_utils
+
+  agent = RemoteA2aAgent(
+      name="warehouse", agent_card=create_test_agent_card(name="warehouse")
+  )
+
+  def ask() -> RequestInput:
+    return RequestInput(message="Order them?")
+
+  workflow = Workflow(
+      name="wf", edges=[("START", (agent, ask), JoinNode(name="join"))]
+  )
+  runner = testing_utils.InMemoryRunner(app=App(name="t", root_agent=workflow))
+  with _remote_answers(
+      agent,
+      [_compat.make_data_part(data=_STOCK)],
+      streaming=False,
+      use_v2=use_v2,
+  ):
+    events = await runner.run_async(testing_utils.get_user_content("start"))
+    [interrupt_id] = [i for e in events for i in extract_event_interrupt_ids(e)]
+    events = await runner.run_async(
+        hitl_utils.create_request_input_response(
+            interrupt_id, {"result": "yes"}
+        )
+    )
+
+  [joined] = [
+      e.output
+      for e in events
+      if e.output is not None and "join" in (e.node_info.path or "")
+  ]
+  assert joined == {"warehouse": _STOCK, "ask": "yes"}
