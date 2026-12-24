@@ -13,6 +13,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from __future__ import annotations
+
 """Runs compliance checks on ADK source files.
 
 This script is used as a pre-commit hook and in CI to enforce coding standards.
