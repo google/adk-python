@@ -175,6 +175,20 @@ def test__load_skill_from_zip_bytes_crlf_frontmatter():
   assert skill.instructions == "Body"
 
 
+def test__load_skill_from_dir_utf8_bom_frontmatter(tmp_path):
+  """A SKILL.md saved with a UTF-8 BOM (e.g. by Windows Notepad) still parses."""
+  skill_dir = tmp_path / "test-skill"
+  skill_dir.mkdir()
+  (skill_dir / "SKILL.md").write_bytes(
+      b"\xef\xbb\xbf---\nname: test-skill\ndescription: Test\n---\nBody\n"
+  )
+
+  skill = _load_skill_from_dir(skill_dir)
+
+  assert skill.frontmatter.name == "test-skill"
+  assert skill.instructions == "Body"
+
+
 @pytest.mark.parametrize(
     "content",
     [
