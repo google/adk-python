@@ -23,7 +23,6 @@ from collections.abc import Sequence
 from datetime import datetime
 from datetime import timedelta
 from datetime import timezone
-import itertools
 import logging
 import re
 import threading
@@ -74,6 +73,20 @@ else:
 
 
 logger = logging.getLogger("google_adk." + __name__)
+
+# Keycap emoji: a base character, an optional U+FE0F, and U+20E3.
+_KEYCAP = re.compile("([0-9#*])\ufe0f?\u20e3")
+
+# Scripts written without spaces between words that also use combining marks.
+_UNSPACED_SCRIPTS_WITH_MARKS = ("THAI ", "KHMER ", "LAO ", "MYANMAR ")
+
+
+def _has_unspaced_script_with_marks(word: str) -> bool:
+  return any(
+      unicodedata.name(c, "").startswith(_UNSPACED_SCRIPTS_WITH_MARKS)
+      for c in word
+  )
+
 
 DEFAULT_MEMORIES_COLLECTION = "memories"
 _DEFAULT_MAX_RESULTS = 50
@@ -159,12 +172,6 @@ DEFAULT_STOP_WORDS = frozenset({
     "you",
     "your",
 })
-
-
-def _is_latin(c: str) -> bool:
-  if c.isascii():
-    return c.isalnum() or c == "_"
-  return unicodedata.name(c, "").startswith("LATIN")
 
 
 @experimental(FeatureName.MONGODB_MEMORY_SERVICE)
@@ -501,21 +508,27 @@ class MongoDbMemoryService(BaseMemoryService):
   def _extract_keywords(self, text: str) -> set[str]:
     """Extracts lowercase keywords from text, ignoring stop words.
 
+    Combining marks, such as Devanagari vowel signs, stay part of their word.
     A token mixing Latin and non-Latin scripts also yields each of its
     single-script runs, so "MongoDB" matches "使用MongoDB存储", the same way
     the in-memory and SQLite memory services tokenize.
+
+    A keycap emoji counts as its plain character, so "1️⃣Install"
+    yields "1" and "install". Thai, Khmer, Lao and Burmese put no spaces between
+    words, so their tokens also yield the pieces between combining marks;
+    otherwise a whole sentence would be a single keyword.
     """
     normalized = unicodedata.normalize("NFC", text)
+    normalized = _KEYCAP.sub(r" \1 ", normalized)
     words: set[str] = set()
-    for word in re.findall(r"\w+", normalized):
+    for word in _utils.extract_word_tokens(normalized):
       words.add(word.lower())
       if not word.isascii():
         # Split before lowercasing: "İ".lower() is "i" plus U+0307, which is
         # not Latin, so splitting afterwards stores a bare combining mark.
-        words.update(
-            "".join(group).lower()
-            for _, group in itertools.groupby(word, _is_latin)
-        )
+        words.update(run.lower() for run in _utils.split_script_runs(word))
+        if _has_unspaced_script_with_marks(word):
+          words.update(piece.lower() for piece in re.findall(r"\w+", word))
     return words - self._stop_words
 
   async def _embed_texts(self, texts: list[str]) -> list[list[float]]:
