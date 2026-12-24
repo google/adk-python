@@ -851,6 +851,14 @@ def trace_call_llm(
         response_for_trace = llm_response.model_copy(
             update={"content": _summarize_inline_data(llm_response.content)}
         )
+      if metadata := getattr(llm_response, "custom_metadata", None):
+        from ..events._internal_metadata import public_metadata
+
+        # Legacy spans are exposed by the debug API. Keep private replay state
+        # on the original response for the next model call, not on the span.
+        response_for_trace = response_for_trace.model_copy(
+            update={"custom_metadata": public_metadata(metadata)}
+        )
       llm_response_json = response_for_trace.model_dump_json(exclude_none=True)
     except Exception:  # pylint: disable=broad-exception-caught
       llm_response_json = "<not serializable>"

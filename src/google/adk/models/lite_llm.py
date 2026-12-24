@@ -55,6 +55,7 @@ from typing_extensions import NotRequired
 from typing_extensions import override
 from typing_extensions import Required
 
+from . import _openrouter_reasoning
 from . import _prompt_cache
 from ..utils import _schema_utils
 from ..utils import streaming_utils
@@ -1350,6 +1351,7 @@ class _AssistantMessagePayload(TypedDict):
   content: Required[_AssistantContent]
   tool_calls: NotRequired[list[_OutboundToolCall] | None]
   reasoning_content: NotRequired[str | None]
+  reasoning_details: NotRequired[list[dict[str, Any]]]
   thinking_blocks: NotRequired[list[_ThinkingBlock] | None]
 
 
@@ -1364,6 +1366,7 @@ def _assistant_message(
     content: _AssistantContent,
     tool_calls: list[_OutboundToolCall] | None = None,
     reasoning_content: str | None = None,
+    reasoning_details: list[dict[str, Any]] | None = None,
     thinking_blocks: list[_ThinkingBlock] | None = None,
 ) -> Message:
   """Build an assistant payload including LiteLLM provider extensions."""
@@ -1373,6 +1376,8 @@ def _assistant_message(
       tool_calls=tool_calls,
       reasoning_content=reasoning_content,
   )
+  if reasoning_details is not None:
+    payload["reasoning_details"] = copy.deepcopy(reasoning_details)
   if thinking_blocks is not None:
     payload["thinking_blocks"] = thinking_blocks
   # LiteLLM's Message union omits fields accepted by provider adapters.
@@ -1893,6 +1898,54 @@ def _function_response_media_parts(
   return media_parts
 
 
+def _openrouter_model(model: str | None, provider: str | None) -> str | None:
+  """Return the underlying model only for an effective OpenRouter route."""
+  provider = (provider or "").strip().lower()
+  if provider not in ("", _PROXY_PROVIDER, "openrouter"):
+    return None
+  name = _strip_proxy_prefix((model or "").strip())
+  if name.lower().startswith("openrouter/"):
+    name = name[len("openrouter/") :]
+  elif provider != "openrouter":
+    return None
+  return name.strip() or None
+
+
+def _keep_openrouter_reasoning(
+    response: ModelResponse, result: LlmResponse, request_model: str
+) -> None:
+  """Save one opaque array per non-streaming tool turn, including encrypted entries."""
+  content = result.content
+  if not content or not any(p.function_call for p in content.parts or []):
+    return
+  message = response.choices[0].get("message")
+  if not message:
+    return
+  fields = message.get("provider_specific_fields")
+  details = (
+      fields.get("reasoning_details") if isinstance(fields, dict) else None
+  )
+  if details is None:
+    details = message.get("reasoning_details")
+  if (
+      not isinstance(details, list)
+      or not details
+      or not all(isinstance(entry, dict) for entry in details)
+  ):
+    return
+  result.custom_metadata = {
+      **(result.custom_metadata or {}),
+      _openrouter_reasoning.METADATA_KEY: {
+          "request": request_model,
+          "model": _openrouter_model(response.model, "openrouter"),
+          "details": copy.deepcopy(details),
+      },
+  }
+  result.content = _openrouter_reasoning.with_reasoning(
+      content, result.custom_metadata
+  )
+
+
 async def _content_to_message_param(
     content: types.Content,
     *,
@@ -2056,6 +2109,17 @@ async def _content_to_message_param(
       ]
       if text_blocks:
         final_content = _NEW_LINE.join(text_blocks)
+
+    if tool_calls and (
+        details := _openrouter_reasoning.details_for(
+            content, _openrouter_model(model, custom_llm_provider)
+        )
+    ):
+      return _assistant_message(
+          content=final_content,
+          tool_calls=tool_calls,
+          reasoning_details=details,
+      )
 
     # For Anthropic models, rebuild thinking_blocks with signatures so that
     # thinking is preserved across tool call boundaries. Without this,
@@ -5741,6 +5805,10 @@ class LiteLlm(BaseLlm):
     else:
       response = await self.llm_client.acompletion(**completion_args)
       llm_response = _model_response_to_generate_content_response(response)
+      if request_model := _openrouter_model(
+          effective_model, custom_llm_provider
+      ):
+        _keep_openrouter_reasoning(response, llm_response, request_model)
       if (
           include_thoughts is False
           and llm_response.content
