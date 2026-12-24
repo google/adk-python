@@ -531,3 +531,36 @@ def test_operation_parser_with_dict():
   assert len(parser._params) == 1
   assert parser._params[0].original_name == 'dict_param'
   assert parser._return_value.type_hint == 'str'
+
+
+def test_process_operation_parameters_extracts_schema_and_media_type_from_content():
+  """Parameters declared with OpenAPI `content` keep their inner schema."""
+  operation_dict = {
+      'operationId': 'list_items',
+      'parameters': [{
+          'name': 'filter',
+          'in': 'query',
+          'description': 'JSON filter expression',
+          'content': {
+              'application/json': {
+                  'schema': {
+                      'type': 'object',
+                      'properties': {'a': {'type': 'boolean'}},
+                  }
+              }
+          },
+      }],
+      'responses': {'200': {'description': 'OK'}},
+  }
+
+  parser = OperationParser(operation_dict)
+  (param,) = parser.get_parameters()
+  json_schema = parser.get_json_schema()
+
+  assert param.media_type == 'application/json'
+  assert param.type_hint == 'dict[str, Any]'
+  assert json_schema['properties']['filter'] == {
+      'type': 'object',
+      'properties': {'a': {'type': 'boolean'}},
+      'description': 'JSON filter expression',
+  }
