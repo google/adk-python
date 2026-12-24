@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import asyncio
 import functools
+import logging
 import os
 from pathlib import Path
 import signal
@@ -587,3 +588,132 @@ async def test_signal_process_tree_targets_windows_descendants(monkeypatch):
       stdout=asyncio.subprocess.DEVNULL,
       stderr=asyncio.subprocess.DEVNULL,
   )
+
+
+@pytest.mark.parametrize("force", [True, False])
+@pytest.mark.asyncio
+@_bounded
+async def test_signal_process_tree_kills_hanging_windows_taskkill(
+    force, monkeypatch
+):
+  """A timed-out taskkill is killed; only a forced stop kills the target."""
+  mock_process = MagicMock()
+  mock_process.pid = 123
+  mock_process.returncode = None
+  taskkill_killed = asyncio.Event()
+
+  async def wait_until_killed():
+    await taskkill_killed.wait()
+    return 1
+
+  mock_terminator = MagicMock()
+  mock_terminator.returncode = None
+  mock_terminator.kill.side_effect = taskkill_killed.set
+  mock_terminator.wait = AsyncMock(side_effect=wait_until_killed)
+  monkeypatch.setattr(dev_server, "_IS_WINDOWS", True)
+  monkeypatch.setattr(dev_server, "_PROCESS_TERMINATOR_TIMEOUT_SECONDS", 0.01)
+  monkeypatch.setattr(
+      dev_server.asyncio,
+      "create_subprocess_exec",
+      AsyncMock(return_value=mock_terminator),
+  )
+
+  await dev_server._signal_process_tree(mock_process, force=force)
+
+  mock_terminator.kill.assert_called_once_with()
+  assert mock_process.kill.called is force
+
+
+@pytest.mark.parametrize(
+    ("force", "exit_code", "target_killed"),
+    [(True, 1, True), (False, 1, False), (True, 0, False)],
+)
+@pytest.mark.asyncio
+@_bounded
+async def test_signal_process_tree_forced_stop_kills_target_if_taskkill_fails(
+    force, exit_code, target_killed, monkeypatch, caplog
+):
+  """Only a forced taskkill that exits with an error kills the target."""
+  mock_process = MagicMock()
+  mock_process.pid = 123
+  mock_process.returncode = None
+  mock_terminator = MagicMock()
+  mock_terminator.returncode = exit_code
+  mock_terminator.wait = AsyncMock(return_value=exit_code)
+  monkeypatch.setattr(dev_server, "_IS_WINDOWS", True)
+  monkeypatch.setattr(
+      dev_server.asyncio,
+      "create_subprocess_exec",
+      AsyncMock(return_value=mock_terminator),
+  )
+
+  with caplog.at_level(logging.WARNING, logger=dev_server.logger.name):
+    await dev_server._signal_process_tree(mock_process, force=force)
+
+  mock_terminator.kill.assert_not_called()
+  assert mock_process.kill.called is target_killed
+  assert (
+      f"taskkill exited with code {exit_code} for process 123" in caplog.text
+  ) is target_killed
+
+
+@pytest.mark.parametrize("force", [True, False])
+@pytest.mark.asyncio
+@_bounded
+async def test_signal_process_tree_forced_stop_kills_target_without_taskkill(
+    force, monkeypatch
+):
+  """Without taskkill, only a forced stop kills the target directly."""
+  mock_process = MagicMock()
+  mock_process.pid = 123
+  mock_process.returncode = None
+  monkeypatch.setattr(dev_server, "_IS_WINDOWS", True)
+  monkeypatch.setattr(
+      dev_server.asyncio,
+      "create_subprocess_exec",
+      AsyncMock(side_effect=OSError),
+  )
+
+  await dev_server._signal_process_tree(mock_process, force=force)
+
+  assert mock_process.kill.called is force
+
+
+@pytest.mark.asyncio
+@_bounded
+async def test_signal_process_tree_cleans_up_windows_tree_when_cancelled(
+    monkeypatch,
+):
+  """Cancelling a stop kills taskkill and the target, then re-raises."""
+  mock_process = MagicMock()
+  mock_process.pid = 123
+  mock_process.returncode = None
+  taskkill_started = asyncio.Event()
+  taskkill_killed = asyncio.Event()
+
+  async def wait_until_killed():
+    taskkill_started.set()
+    await taskkill_killed.wait()
+    return 1
+
+  mock_terminator = MagicMock()
+  mock_terminator.returncode = None
+  mock_terminator.kill.side_effect = taskkill_killed.set
+  mock_terminator.wait = AsyncMock(side_effect=wait_until_killed)
+  monkeypatch.setattr(dev_server, "_IS_WINDOWS", True)
+  monkeypatch.setattr(
+      dev_server.asyncio,
+      "create_subprocess_exec",
+      AsyncMock(return_value=mock_terminator),
+  )
+  stopping = asyncio.create_task(
+      dev_server._signal_process_tree(mock_process, force=False)
+  )
+  await taskkill_started.wait()
+
+  stopping.cancel()
+
+  with pytest.raises(asyncio.CancelledError):
+    await stopping
+  mock_terminator.kill.assert_called_once_with()
+  mock_process.kill.assert_called_once_with()
