@@ -40,6 +40,27 @@ class TrajectoryEvaluatorMetricInfoProvider(MetricInfoProvider):
     )
 
 
+class ToolParameterMatchEvaluatorMetricInfoProvider(MetricInfoProvider):
+  """Metric info provider for tool parameter matching."""
+
+  def get_metric_info(self) -> MetricInfo:
+    return MetricInfo(
+        metric_name=PrebuiltMetrics.TOOL_PARAMETER_MATCH.value,
+        description=(
+            "Scores expected tool-call arguments against actual arguments."
+            " Calls are paired as the criterion's `matchType` sets, in order"
+            " by default, and each expected argument contributes equally to"
+            " the score. Arguments must be equal unless the criterion sets"
+            " `argsMatcher`. Arguments are compared with `ToolArgsMatcher`,"
+            " so the metric needs the `TOOL_ARGS_MATCHER` feature, which is"
+            " on by default."
+        ),
+        metric_value_info=MetricValueInfo(
+            interval=Interval(min_value=0.0, max_value=1.0)
+        ),
+    )
+
+
 class ResponseEvaluatorMetricInfoProvider(MetricInfoProvider):
   """Metric info provider for ResponseEvaluator."""
 
@@ -263,7 +284,7 @@ class RubricBasedMultiTurnTrajectoryMetricInfoProvider(MetricInfoProvider):
 
 
 class ToolCallCountV1MetricInfoProvider(MetricInfoProvider):
-  """Metric info provider for _ToolCallCountV1Evaluator."""
+  """Metric info provider for ToolCallCountV1Evaluator."""
 
   def get_metric_info(self) -> MetricInfo:
     return MetricInfo(
@@ -282,7 +303,7 @@ class ToolCallCountV1MetricInfoProvider(MetricInfoProvider):
 
 
 class InferenceCallCountV1MetricInfoProvider(MetricInfoProvider):
-  """Metric info provider for _InferenceCallCountV1Evaluator."""
+  """Metric info provider for InferenceCallCountV1Evaluator."""
 
   def get_metric_info(self) -> MetricInfo:
     return MetricInfo(
@@ -304,7 +325,7 @@ class InferenceCallCountV1MetricInfoProvider(MetricInfoProvider):
 
 
 class InvocationDurationV1MetricInfoProvider(MetricInfoProvider):
-  """Metric info provider for _InvocationDurationV1Evaluator."""
+  """Metric info provider for InvocationDurationV1Evaluator."""
 
   def get_metric_info(self) -> MetricInfo:
     return MetricInfo(
@@ -332,7 +353,7 @@ class InvocationDurationV1MetricInfoProvider(MetricInfoProvider):
 
 
 class TokenUsageV1MetricInfoProvider(MetricInfoProvider):
-  """Metric info provider for _TokenUsageV1Evaluator."""
+  """Metric info provider for TokenUsageV1Evaluator."""
 
   def get_metric_info(self) -> MetricInfo:
     return MetricInfo(
@@ -346,6 +367,29 @@ class TokenUsageV1MetricInfoProvider(MetricInfoProvider):
             " the same definitions as ADK's telemetry token metrics. It is an"
             " informational efficiency metric: it reports the value for"
             " tracking and does not pass or fail the eval case."
+        ),
+        metric_value_info=MetricValueInfo(),
+        # Informational: reports a value, never gates, so no threshold
+        # is required and no value interval bounds it.
+        requires_threshold=False,
+    )
+
+
+class TimeToFirstResponseTokenV1MetricInfoProvider(MetricInfoProvider):
+  """Metric info provider for TimeToFirstResponseTokenV1Evaluator."""
+
+  def get_metric_info(self) -> MetricInfo:
+    return MetricInfo(
+        metric_name=PrebuiltMetrics.TIME_TO_FIRST_RESPONSE_TOKEN_V1.value,
+        description=(
+            "This metric reports the turn-level time to first response token"
+            " (TTFT): wall-clock seconds from the start of an invocation until"
+            " the first visible non-whitespace text token arrives, averaged"
+            " across the eval case. It is measured while the agent runs with"
+            " `enable_sse_streaming=True`; non-streaming runs, stored"
+            " sessions, and turns that emit no visible text report no value."
+            " It is an informational efficiency metric: it reports the value"
+            " for tracking and does not pass or fail the eval case."
         ),
         metric_value_info=MetricValueInfo(),
         # Informational: reports a value, never gates, so no threshold

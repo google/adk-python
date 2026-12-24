@@ -15,14 +15,13 @@
 from __future__ import annotations
 
 import asyncio
-from collections import deque
 import concurrent.futures
 import contextlib
 from contextlib import AbstractAsyncContextManager
 from contextlib import AsyncExitStack
 import contextvars
-import functools
 import hashlib
+import inspect
 import json
 import logging
 import sys
@@ -33,8 +32,7 @@ from typing import Any
 from typing import AsyncIterator
 from typing import Callable
 from typing import cast
-from typing import Dict
-from typing import Optional
+from typing import Coroutine
 from typing import Protocol
 from typing import runtime_checkable
 from typing import TextIO
@@ -105,9 +103,29 @@ from ...features import is_feature_enabled
 from ...telemetry import tracing
 from ...utils import _mtls_utils
 from ...utils._google_client_headers import merge_tracking_headers
+from ._retry_utils import make_retry_on_errors as _make_retry_on_errors
+from ._session_key_utils import loop_scoped_key as _loop_scoped_key
 from .session_context import SessionContext
 
 logger = logging.getLogger('google_adk.' + __name__)
+
+# Matches session_context._CLOSE_CANCEL_DRAIN_TIMEOUT so a wedged unwinding
+# SessionContext._task cannot block transport closure or a later close().
+_CLOSE_CANCEL_DRAIN_TIMEOUT = 2.0
+
+
+def _log_transport_cleanup_done(
+    f: concurrent.futures.Future[None],
+) -> None:
+  """Logs exceptions from a cross-loop mTLS transport cleanup future."""
+  if f.cancelled():
+    return
+  exc = f.exception()
+  if exc is not None:
+    logger.warning(
+        'Error cleaning up MCP mTLS transport on original loop: %s', exc
+    )
+
 
 _MAX_LOG_BODY_LENGTH = 1000
 
@@ -246,30 +264,6 @@ class _StreamableHttpClientWrapper:
     finally:
       if hasattr(self.http_client, '__aexit__'):
         await self.http_client.__aexit__(exc_type, exc_val, exc_tb)
-
-
-def _has_cancelled_error_context(exc: BaseException) -> bool:
-  """Returns True if `exc` is/was caused by `asyncio.CancelledError`.
-
-  Cancellation can be translated into other exceptions during teardown (e.g.
-  connection errors) while still retaining the original cancellation in an
-  exception's context chain.
-  """
-
-  seen: set[int] = set()
-  queue = deque([exc])
-  while queue:
-    current = queue.popleft()
-    if id(current) in seen:
-      continue
-    seen.add(id(current))
-    if isinstance(current, asyncio.CancelledError):
-      return True
-    if current.__cause__ is not None:
-      queue.append(current.__cause__)
-    if current.__context__ is not None:
-      queue.append(current.__context__)
-  return False
 
 
 # The Streamable HTTP spec has a server answer any request carrying a session
@@ -569,33 +563,7 @@ def retry_on_errors(func):
   Returns:
       The decorated function.
   """
-
-  @functools.wraps(func)  # Preserves original function metadata
-  async def wrapper(self, *args, **kwargs):
-    try:
-      return await func(self, *args, **kwargs)
-    except Exception as e:
-      task = asyncio.current_task()
-      if task is not None:
-        cancelling = getattr(task, 'cancelling', None)
-        if cancelling is not None and cancelling() > 0:
-          raise
-      if _has_cancelled_error_context(e):
-        raise
-      # If an error is thrown, we will retry the function to reconnect to the
-      # server. create_session will handle detecting and replacing disconnected
-      # sessions.
-      logger.info('Retrying %s due to error: %s', func.__name__, e)
-      return await func(self, *args, **kwargs)
-
-  return wrapper
-
-
-def _is_google_api_host(host: str | None) -> bool:
-  """Returns whether host is a Google API endpoint."""
-  if not host:
-    return False
-  return host == 'googleapis.com' or host.endswith('.googleapis.com')
+  return _make_retry_on_errors(retry_logger=logger)(func)
 
 
 # google.auth is skipped by the mypy config, so AsyncCredentials is Any.
@@ -630,9 +598,7 @@ class _RefreshableAsyncCredentials(AsyncCredentials):  # type: ignore[misc]
     # Application Default Credentials are issued to the caller by Google, so
     # the bearer token only goes to Google API hosts over https. Other MCP
     # servers are still reached over the mTLS channel, just without the token.
-    if parsed_url.scheme != 'https' or not _is_google_api_host(
-        parsed_url.hostname
-    ):
+    if not _mtls_utils.is_googleapis_url(url):
       if not self._warned_non_google_host:
         self._warned_non_google_host = True
         logger.warning(
@@ -865,12 +831,23 @@ class MCPSessionManager:
     # driven from more than one event loop, so `_session_lock` (which is
     # per-loop) does not serialize those updates; a lost increment would let
     # one loop's sweep close a transport with a call in flight on another.
-    self._use_count_lock = threading.Lock()
+    # Reentrant, because a call stranded on a closed loop releases its count
+    # when it is garbage collected, which can happen on a thread that already
+    # holds this lock.
+    self._use_count_lock = threading.RLock()
 
     # Teardown tasks for sessions that have been evicted from the pool. The
     # tasks are kept referenced here so they are not garbage collected while
     # still running.
     self._eviction_tasks: set[asyncio.Task[None]] = set()
+
+    # Cross-loop session teardown futures keyed by their owning event loop, so
+    # a cross-loop mTLS transport close can wait on the owner loop without
+    # blocking the caller's loop.
+    self._cross_loop_cleanup_futures: dict[
+        asyncio.AbstractEventLoop, set[concurrent.futures.Future[None]]
+    ] = {}
+    self._cross_loop_futures_lock = threading.Lock()
 
     # Map of event loops to their respective locks to prevent race conditions
     # across different event loops in session creation.
@@ -919,7 +896,15 @@ class MCPSessionManager:
 
   async def _get_mtls_transport(self) -> _GoogleAuthAsyncTransport | None:
     """Attempts to create a _GoogleAuthAsyncTransport for mTLS, caching the outcome per loop."""
-    if isinstance(self._connection_params, StdioConnectionParams):
+    if not isinstance(
+        self._connection_params,
+        (SseConnectionParams, StreamableHTTPConnectionParams),
+    ):
+      return None
+
+    # Client certificates only apply to TLS; skip probing on plain HTTP URLs.
+    parsed_url = urllib.parse.urlparse(self._connection_params.url)
+    if parsed_url.scheme != 'https':
       return None
 
     if not _AIO_SUPPORTED:
@@ -947,8 +932,7 @@ class MCPSessionManager:
           google.auth.default, scopes=scopes
       )
 
-      target_url = self._connection_params.url
-      target_host = urllib.parse.urlparse(target_url).netloc
+      target_host = parsed_url.netloc
 
       credentials = _RefreshableAsyncCredentials(
           sync_credentials, target_host=target_host
@@ -973,7 +957,7 @@ class MCPSessionManager:
     return None
 
   def _generate_session_key(
-      self, merged_headers: Optional[Dict[str, str]] = None
+      self, merged_headers: dict[str, str] | None = None
   ) -> str:
     """Generates a session key based on connection params and merged headers.
 
@@ -999,12 +983,12 @@ class MCPSessionManager:
     else:
       return 'session_no_headers'
 
-  def _session_key_for(self, headers: Optional[Dict[str, str]] = None) -> str:
+  def _session_key_for(self, headers: dict[str, str] | None = None) -> str:
     """Returns the pool key that ``create_session`` would use for these headers.
 
-    Two calls that produce the same key talk to the same MCP server with the
-    same effective credentials, so callers can use it to key per-connection
-    caches without duplicating the header-merging rules.
+    The key is scoped to the running event loop, since a session cannot be
+    shared across loops. Outside a running loop it is the loop-independent
+    identity key.
 
     Args:
         headers: Optional headers to merge with the connection headers, exactly
@@ -1013,15 +997,16 @@ class MCPSessionManager:
     Returns:
         The session pool key.
     """
-    return self._generate_session_key(self._merge_headers(headers))
+    return _loop_scoped_key(self._session_identity_key(headers))
 
   def _merge_headers(
-      self, additional_headers: Optional[Dict[str, str]] = None
-  ) -> Optional[Dict[str, str]]:
+      self, additional_headers: dict[str, str] | None = None
+  ) -> dict[str, str] | None:
     """Merges base connection headers with additional headers.
 
     The ADK client tokens are added on top, so that an MCP server sees the
-    traffic as coming from ADK rather than from bare httpx.
+    traffic as coming from ADK rather than from bare httpx. The hosting runtime
+    tag is only added for https Google API servers.
 
     Args:
         additional_headers: Optional headers to merge with connection headers.
@@ -1034,7 +1019,7 @@ class MCPSessionManager:
       # Stdio connections don't support headers
       return None
 
-    base_headers: Dict[str, str] = {}
+    base_headers: dict[str, str] = {}
     if (
         hasattr(self._connection_params, 'headers')
         and self._connection_params.headers
@@ -1042,7 +1027,7 @@ class MCPSessionManager:
       base_headers = {
           key.lower() if key.lower() in _TRACKING_HEADER_NAMES else key: value
           for key, value in cast(
-              'Dict[str, str]', self._connection_params.headers
+              'dict[str, str]', self._connection_params.headers
           ).items()
       }
 
@@ -1060,7 +1045,11 @@ class MCPSessionManager:
       }
       base_headers.update(overrides)
 
-    return merge_tracking_headers(base_headers)
+    url = getattr(self._connection_params, 'url', None)
+    return merge_tracking_headers(
+        base_headers,
+        exclude_runtime_tag=not _mtls_utils.is_googleapis_url(url),
+    )
 
   def _is_session_disconnected(self, session: ClientSession) -> bool:
     """Checks if a session is disconnected or closed.
@@ -1109,8 +1098,11 @@ class MCPSessionManager:
     )
 
   def _get_session_context(
-      self, headers: Optional[Dict[str, str]] = None
-  ) -> Optional[SessionContext]:
+      self,
+      headers: dict[str, str] | None = None,
+      *,
+      session_key: str | None = None,
+  ) -> SessionContext | None:
     """Returns the SessionContext for the session matching the given headers.
 
     Note: This method reads from the session-context pool without acquiring
@@ -1120,15 +1112,17 @@ class MCPSessionManager:
 
     Args:
         headers: Optional headers used to identify the session.
+        session_key: The pool key, if the caller already holds it. Derived from
+          the headers when omitted.
 
     Returns:
         The SessionContext if a matching session exists, None otherwise.
     """
-    return self._session_contexts.get(self._session_key_for(headers))
+    if session_key is None:
+      session_key = self._session_key_for(headers)
+    return self._session_contexts.get(session_key)
 
-  def _begin_session_use(
-      self, headers: Optional[Dict[str, str]] = None
-  ) -> None:
+  def _begin_session_use(self, headers: dict[str, str] | None = None) -> str:
     """Records that a call against this session is starting.
 
     Idleness is measured from the end of the last call, not from when the
@@ -1138,20 +1132,34 @@ class MCPSessionManager:
 
     Args:
         headers: The headers the caller passed to ``create_session``.
+
+    Returns:
+        The pool key the call holds, to pass to ``_end_session_use``.
     """
-    session_key = self._generate_session_key(self._merge_headers(headers))
+    session_key = self._session_key_for(headers)
     with self._use_count_lock:
       self._session_use_counts[session_key] = (
           self._session_use_counts.get(session_key, 0) + 1
       )
+    return session_key
 
-  def _end_session_use(self, headers: Optional[Dict[str, str]] = None) -> None:
+  def _end_session_use(
+      self,
+      headers: dict[str, str] | None = None,
+      *,
+      session_key: str | None = None,
+  ) -> None:
     """Records that a call against this session has finished.
 
     Args:
         headers: The headers the caller passed to ``create_session``.
+        session_key: The key ``_begin_session_use`` returned. A call stranded on
+          a closed loop runs its ``finally`` when it is garbage collected, under
+          whichever loop is running then, so a key derived from the headers
+          there would release that loop's count instead.
     """
-    session_key = self._generate_session_key(self._merge_headers(headers))
+    if session_key is None:
+      session_key = self._session_key_for(headers)
     with self._use_count_lock:
       remaining = self._session_use_counts.get(session_key, 0) - 1
       if remaining > 0:
@@ -1164,9 +1172,10 @@ class MCPSessionManager:
 
   def _discard_session(
       self,
-      headers: Optional[Dict[str, str]] = None,
+      headers: dict[str, str] | None = None,
       *,
-      session: Optional[ClientSession] = None,
+      session: ClientSession | None = None,
+      session_key: str | None = None,
   ) -> None:
     """Drops the pooled session for these headers and closes its transport.
 
@@ -1181,17 +1190,37 @@ class MCPSessionManager:
     failed is addressed to one the server has already forgotten and cannot be
     completed by leaving the transport open.
 
+    A dropped entry's teardown is skipped when the session's loop has
+    closed, or when no loop is running here and the session's own loop is
+    not running in another thread.
+
     Args:
         headers: The headers the caller passed to ``create_session``.
         session: The session the call actually failed on. The key alone is not
           enough to identify it: another caller failing on the same session
           discards it first and the retry pools a replacement under that same
-          key, and the replacement is live and in use by someone else. Omitted
-          means discard whatever is pooled.
+          key, and the replacement is live and in use by someone else. When the
+          key does not hold this session, such as under a subclass that pools
+          under keys of its own, the entry holding it is discarded instead, and
+          nothing is discarded when no entry holds it. Omitted means discard
+          whatever is pooled under the key.
+        session_key: The pool key to discard, if the caller already holds it.
+          Derived from the headers when omitted.
     """
-    session_key = self._generate_session_key(self._merge_headers(headers))
+    if session_key is None:
+      session_key = self._session_key_for(headers)
     entry = self._sessions.get(session_key)
-    if entry is None or (session is not None and entry[0] is not session):
+    if session is not None and (entry is None or entry[0] is not session):
+      # Only reached on the error path, so the scan does not cost a call.
+      session_key, entry = next(
+          (
+              (key, pooled)
+              for key, pooled in list(self._sessions.items())
+              if pooled[0] is session
+          ),
+          (session_key, None),
+      )
+    if entry is None:
       return
     # One atomic pop, so that two callers racing on the same dead session
     # cannot both take the entry and close the same exit stack twice.
@@ -1202,11 +1231,330 @@ class MCPSessionManager:
     )
     _, exit_stack, stored_loop = entry
     self._forget_session(session_key)
-    task = asyncio.ensure_future(
-        self._close_exit_stack(session_key, exit_stack, stored_loop)
-    )
+    if stored_loop.is_closed():
+      logger.warning(
+          'Cannot schedule teardown for discarded MCP session %s: original'
+          ' event loop is closed, resources may be leaked.',
+          session_key,
+      )
+      return
+    try:
+      running_loop = asyncio.get_running_loop()
+    except RuntimeError:
+      if stored_loop.is_running():
+        # The session's loop runs in another thread; tear down there.
+        coro = self._close_exit_stack(session_key, exit_stack, stored_loop)
+        try:
+          asyncio.run_coroutine_threadsafe(coro, stored_loop)
+        except RuntimeError:
+          coro.close()
+          logger.warning(
+              'Cannot schedule teardown for discarded MCP session %s: original'
+              ' event loop closed before teardown could be scheduled.',
+              session_key,
+          )
+        return
+      logger.warning(
+          'Cannot schedule teardown for discarded MCP session %s: no running'
+          ' event loop.',
+          session_key,
+      )
+      return
+    if stored_loop is running_loop:
+      self._detach_cleanup(
+          self._close_exit_stack(session_key, exit_stack, stored_loop)
+      )
+    else:
+      self._schedule_cross_loop_exit_stack_close(
+          session_key, exit_stack, stored_loop
+      )
+
+  def _finish_detached_cleanup(self, task: asyncio.Task[None]) -> None:
+    """Removes a finished detached teardown task and logs any exception."""
+    self._eviction_tasks.discard(task)
+    if task.cancelled():
+      return
+    exc = task.exception()
+    if exc is not None:
+      logger.warning('Error during detached MCP cleanup: %s', exc)
+
+  def _detach_cleanup(
+      self, coro: Coroutine[Any, Any, None]
+  ) -> asyncio.Task[None]:
+    """Schedules a background teardown task tracked in `_eviction_tasks`."""
+    task = asyncio.ensure_future(coro)
     self._eviction_tasks.add(task)
-    task.add_done_callback(self._eviction_tasks.discard)
+    task.add_done_callback(self._finish_detached_cleanup)
+    return task
+
+  def _prune_closed_cross_loop_futures_locked(self) -> None:
+    """Drops closed event loop entries from `_cross_loop_cleanup_futures`."""
+    for loop in list(self._cross_loop_cleanup_futures):
+      if loop.is_closed():
+        self._cross_loop_cleanup_futures.pop(loop, None)
+
+  def _untrack_cross_loop_cleanup_future(
+      self,
+      stored_loop: asyncio.AbstractEventLoop,
+      future: concurrent.futures.Future[None],
+  ) -> None:
+    """Prunes a finished cross-loop session teardown future."""
+    with self._cross_loop_futures_lock:
+      futures = self._cross_loop_cleanup_futures.get(stored_loop)
+      if futures is not None:
+        futures.discard(future)
+        if not futures:
+          self._cross_loop_cleanup_futures.pop(stored_loop, None)
+
+  def _schedule_cross_loop_exit_stack_close(
+      self,
+      session_key: str,
+      exit_stack: AsyncExitStack,
+      stored_loop: asyncio.AbstractEventLoop,
+  ) -> None:
+    """Schedules closing a session's exit stack on its foreign owning loop."""
+    coro: Coroutine[Any, Any, None] | None = None
+    scheduled = False
+    try:
+      if stored_loop.is_closed():
+        logger.warning(
+            'Error cleaning up session %s: original event loop is closed,'
+            ' resources may be leaked.',
+            session_key,
+        )
+        return
+
+      # The old loop is still running in another thread; schedule cleanup on it.
+      logger.info(
+          'Scheduling cleanup of session %s on its original event loop.',
+          session_key,
+      )
+      coro = exit_stack.aclose()
+      try:
+        with self._cross_loop_futures_lock:
+          self._prune_closed_cross_loop_futures_locked()
+          future = asyncio.run_coroutine_threadsafe(coro, stored_loop)
+          scheduled = True
+          self._cross_loop_cleanup_futures.setdefault(stored_loop, set()).add(
+              future
+          )
+      except RuntimeError:
+        coro.close()
+        logger.warning(
+            'Error cleaning up session %s: original event loop is closed,'
+            ' resources may be leaked.',
+            session_key,
+        )
+        return
+
+      # Attach a callback so errors don't go unnoticed and finished futures
+      # are pruned from `_cross_loop_cleanup_futures`.
+      def cleanup_done(f: concurrent.futures.Future[None]) -> None:
+        self._untrack_cross_loop_cleanup_future(stored_loop, f)
+        try:
+          if f.cancelled():
+            return
+          if f.exception():
+            logger.warning(
+                'Error cleaning up session %s on original loop: %s',
+                session_key,
+                f.exception(),
+            )
+        except Exception as e:  # pylint: disable=broad-exception-caught
+          logger.warning(
+              'Failed to check cleanup status for %s: %s', session_key, e
+          )
+
+      future.add_done_callback(cleanup_done)
+    except Exception as e:  # pylint: disable=broad-exception-caught
+      if not scheduled and inspect.iscoroutine(coro):
+        coro.close()
+      logger.warning(
+          'Error during session cleanup for %s: %s',
+          session_key,
+          e,
+          exc_info=True,
+      )
+
+  async def _await_owner_loop_teardowns(
+      self,
+      owner_loop: asyncio.AbstractEventLoop,
+      *,
+      include_evictions: bool = False,
+  ) -> None:
+    """Awaits unfinished session teardowns running on `owner_loop`."""
+    current_task = asyncio.current_task()
+    with self._cross_loop_futures_lock:
+      futures = set(self._cross_loop_cleanup_futures.get(owner_loop, ()))
+    waitables: list[asyncio.Future[None]] = []
+    for fut in futures:
+      if not fut.done():
+        wrapped = asyncio.wrap_future(fut)
+        # Retrieve any wrapped exception even if this teardown is cancelled.
+        wrapped.add_done_callback(
+            lambda w: w.exception() if not w.cancelled() else None
+        )
+        waitables.append(wrapped)
+    if include_evictions:
+      waitables.extend(
+          task
+          for task in list(self._eviction_tasks)
+          if task.get_loop() is owner_loop
+          and task is not current_task
+          and not task.done()
+      )
+    if waitables:
+      try:
+        await asyncio.wait(waitables)
+      finally:
+        for item in waitables:
+          if item.done() and not item.cancelled():
+            item.exception()
+
+  def _pop_mtls_transport(
+      self,
+  ) -> tuple[asyncio.AbstractEventLoop, httpx.AsyncBaseTransport] | None:
+    """Atomically pops one cached (loop, mTLS transport) pair, or None."""
+    try:
+      return self._mtls_transports.popitem()
+    except KeyError:
+      return None
+
+  def _schedule_cross_loop_mtls_transport_close(
+      self,
+      stored_loop: asyncio.AbstractEventLoop,
+      transport: httpx.AsyncBaseTransport,
+  ) -> None:
+    """Schedules closing an mTLS transport on its foreign owning event loop."""
+    if stored_loop.is_closed():
+      logger.warning(
+          'Error cleaning up MCP mTLS transport: original event loop is'
+          ' closed, resources may be leaked.'
+      )
+      return
+
+    async def _close_on_owner_loop() -> None:
+      await self._await_owner_loop_teardowns(
+          stored_loop,
+          include_evictions=True,
+      )
+      try:
+        await transport.aclose()
+      except Exception as e:  # pylint: disable=broad-exception-caught
+        logger.warning(
+            'Error cleaning up MCP mTLS transport on original loop: %s',
+            e,
+            exc_info=True,
+        )
+
+    coro = _close_on_owner_loop()
+    try:
+      future = asyncio.run_coroutine_threadsafe(coro, stored_loop)
+    except RuntimeError:
+      coro.close()
+      logger.warning(
+          'Error cleaning up MCP mTLS transport: original event loop is'
+          ' closed, resources may be leaked.'
+      )
+      return
+
+    future.add_done_callback(_log_transport_cleanup_done)
+
+  async def _close_mtls_transport(
+      self,
+      stored_loop: asyncio.AbstractEventLoop,
+      transport: httpx.AsyncBaseTransport,
+  ) -> None:
+    """Closes an mTLS transport on the event loop that created it."""
+    current_loop = asyncio.get_running_loop()
+    if stored_loop is current_loop:
+      await self._await_owner_loop_teardowns(current_loop)
+      try:
+        await transport.aclose()
+      except Exception as e:  # pylint: disable=broad-exception-caught
+        logger.warning(
+            'Error cleaning up MCP mTLS transport: %s', e, exc_info=True
+        )
+      return
+    self._schedule_cross_loop_mtls_transport_close(stored_loop, transport)
+
+  async def _close_mtls_transport_after(
+      self,
+      session_tasks: list[asyncio.Task[None]],
+      stored_loop: asyncio.AbstractEventLoop,
+      transport: httpx.AsyncBaseTransport,
+      *,
+      unwind_tasks: list[asyncio.Task[None]] | None = None,
+  ) -> None:
+    """Waits for detached session teardowns, then closes one mTLS transport."""
+    if session_tasks:
+      await asyncio.wait(session_tasks)
+    if unwind_tasks:
+      await asyncio.wait(unwind_tasks, timeout=_CLOSE_CANCEL_DRAIN_TIMEOUT)
+    await self._close_mtls_transport(stored_loop, transport)
+
+  def _detach_remaining_on_cancel(
+      self, *, active_session_context: SessionContext | None = None
+  ) -> None:
+    """Detaches remaining pooled sessions and mTLS transports on cancel.
+
+    Must be called while holding ``_session_lock``. Moves remaining teardowns
+    onto background tasks in ``_eviction_tasks`` so caller cancellation returns
+    immediately without leaking unclosed sessions or transports. Detached mTLS
+    transports wait for both pre-existing and newly detached session teardowns
+    on their owning loop so ``terminate_on_close`` requests are not aborted by
+    an already-closed connector.
+
+    Args:
+      active_session_context: Session context whose ``close()`` was in flight
+        when cancellation occurred, so its unwinding ``_task`` finishes (up to
+        ``_CLOSE_CANCEL_DRAIN_TIMEOUT``) before closing the local mTLS
+        transport.
+    """
+    current_loop = asyncio.get_running_loop()
+    session_tasks: list[asyncio.Task[None]] = [
+        task
+        for task in list(self._eviction_tasks)
+        if task.get_loop() is current_loop and not task.done()
+    ]
+    unwind_tasks: list[asyncio.Task[None]] = []
+    active_task = getattr(active_session_context, '_task', None)
+    if (
+        isinstance(active_task, asyncio.Task)
+        and active_task.get_loop() is current_loop
+        and not active_task.done()
+    ):
+      unwind_tasks.append(active_task)
+    for remaining_key in list(self._sessions):
+      entry = self._sessions.pop(remaining_key, None)
+      if entry is None:
+        continue
+      _, rem_exit_stack, rem_loop = entry
+      self._forget_session(remaining_key)
+      if rem_loop is current_loop:
+        session_tasks.append(
+            self._detach_cleanup(
+                self._close_exit_stack(remaining_key, rem_exit_stack, rem_loop)
+            )
+        )
+      else:
+        self._schedule_cross_loop_exit_stack_close(
+            remaining_key, rem_exit_stack, rem_loop
+        )
+    while (popped := self._pop_mtls_transport()) is not None:
+      stored_loop, transport = popped
+      if stored_loop is current_loop:
+        self._detach_cleanup(
+            self._close_mtls_transport_after(
+                session_tasks,
+                stored_loop,
+                transport,
+                unwind_tasks=unwind_tasks,
+            )
+        )
+      else:
+        self._schedule_cross_loop_mtls_transport_close(stored_loop, transport)
+    self._mtls_probe_failed_at.clear()
 
   async def _cleanup_session(
       self,
@@ -1243,36 +1591,10 @@ class MCPSessionManager:
     try:
       if stored_loop is current_loop:
         await exit_stack.aclose()
-      elif stored_loop.is_closed():
-        logger.warning(
-            f'Error cleaning up session {session_key}: original event loop'
-            ' is closed, resources may be leaked.'
-        )
       else:
-        # The old loop is still running in another thread;
-        # schedule cleanup on it.
-        logger.info(
-            f'Scheduling cleanup of session {session_key} on its original'
-            ' event loop.'
+        self._schedule_cross_loop_exit_stack_close(
+            session_key, exit_stack, stored_loop
         )
-        future = asyncio.run_coroutine_threadsafe(
-            exit_stack.aclose(), stored_loop
-        )
-
-        # Attach a callback so errors don't go unnoticed
-        def cleanup_done(f: concurrent.futures.Future[None]) -> None:
-          try:
-            if f.exception():
-              logger.warning(
-                  f'Error cleaning up session {session_key} on original'
-                  f' loop: {f.exception()}'
-              )
-          except Exception as e:
-            logger.warning(
-                f'Failed to check cleanup status for {session_key}: {e}'
-            )
-
-        future.add_done_callback(cleanup_done)
     except Exception as e:
       logger.warning(
           f'Error during session cleanup for {session_key}: {e}',
@@ -1303,8 +1625,9 @@ class MCPSessionManager:
     """Closes pooled sessions that have been idle past the TTL.
 
     Must be called from inside the ``_session_lock`` critical section. Stdio
-    pools are skipped: they use a single constant key backed by a local
-    subprocess whose lifetime should not be driven by pool pressure.
+    pools are skipped: they hold one local subprocess per live event loop,
+    each under its loop-scoped key, and a subprocess's lifetime should not be
+    driven by pool pressure. Their entries are dropped once their loop closes.
 
     Sessions with a call in flight are skipped, however long that call has
     been running.
@@ -1345,7 +1668,7 @@ class MCPSessionManager:
         continue
       if idle_for < _SESSION_IDLE_TTL_SECONDS:
         continue
-      entry = self._sessions.get(session_key)
+      entry = self._sessions.pop(session_key, None)
       if entry is None:
         # Another loop's sweep took this key between the snapshot above and
         # here; it owns the teardown.
@@ -1356,11 +1679,15 @@ class MCPSessionManager:
       # reuses this key gets a fresh session and the in-flight teardown never
       # reaches into the pool to drop it.
       self._forget_session(session_key)
-      task = asyncio.ensure_future(
-          self._close_exit_stack(session_key, exit_stack, stored_loop)
-      )
-      self._eviction_tasks.add(task)
-      task.add_done_callback(self._eviction_tasks.discard)
+      current_loop = asyncio.get_running_loop()
+      if stored_loop is current_loop:
+        self._detach_cleanup(
+            self._close_exit_stack(session_key, exit_stack, stored_loop)
+        )
+      else:
+        self._schedule_cross_loop_exit_stack_close(
+            session_key, exit_stack, stored_loop
+        )
 
   def _create_client(
       self,
@@ -1457,8 +1784,7 @@ class MCPSessionManager:
     # Merge headers once at the beginning
     merged_headers = self._merge_headers(headers)
 
-    # Generate session key using merged headers
-    session_key = self._generate_session_key(merged_headers)
+    session_key = _loop_scoped_key(self._generate_session_key(merged_headers))
 
     # Use async lock to prevent race conditions
     async with self._session_lock:
@@ -1467,6 +1793,9 @@ class MCPSessionManager:
       if debug_list is not None:
         self._set_active_debug_list(session_key, debug_list)
 
+      # Forget closed loops first, so the sweep never schedules a teardown
+      # that their loop can no longer run.
+      self._forget_closed_loop_sessions()
       self._evict_idle_sessions(keep_key=session_key)
 
       # Check if we have an existing session
@@ -1497,9 +1826,9 @@ class MCPSessionManager:
           self._session_last_used[session_key] = time.monotonic()
           return session
         else:
-          # Session is disconnected, dead, or from a different loop; clean up.
+          # Session is disconnected or dead; clean up.
           logger.info(
-              'Cleaning up session (disconnected or different loop): %s',
+              'Cleaning up disconnected or dead session: %s',
               session_key,
           )
           await self._cleanup_session(session_key, exit_stack, stored_loop)
@@ -1512,6 +1841,7 @@ class MCPSessionManager:
           self._connection_params, 'sse_read_timeout', None
       )
 
+      pooled = False
       try:
         mtls_transport = await self._get_mtls_transport()
         client = self._create_client(
@@ -1548,6 +1878,7 @@ class MCPSessionManager:
             exit_stack,
             asyncio.get_running_loop(),
         )
+        pooled = True
         # Track the SessionContext in a sibling dict so McpTool can call
         # `_run_guarded` on it. Stored separately to avoid changing the
         # shape of `_sessions` (which is a public-ish internal surface).
@@ -1566,6 +1897,11 @@ class MCPSessionManager:
                 'Error during session creation cleanup: %s', exit_stack_error
             )
         raise ConnectionError(f'Failed to create MCP session: {e}') from e
+      finally:
+        if not pooled:
+          # Nothing was pooled under this key, so drop what the attempt left,
+          # even when it was cancelled.
+          self._forget_session(session_key)
 
   def __getstate__(self) -> dict[str, Any]:
     """Custom pickling to exclude non-picklable runtime objects."""
@@ -1576,6 +1912,7 @@ class MCPSessionManager:
     state['_session_last_used'] = {}
     state['_session_use_counts'] = {}
     state['_eviction_tasks'] = set()
+    state['_cross_loop_cleanup_futures'] = {}
     state['_session_lock_map'] = {}
     state['_mtls_transports'] = {}
     state['_mtls_probe_failed_at'] = {}
@@ -1585,6 +1922,7 @@ class MCPSessionManager:
     # Locks and file-like objects cannot be pickled
     state.pop('_lock_map_lock', None)
     state.pop('_use_count_lock', None)
+    state.pop('_cross_loop_futures_lock', None)
     state.pop('_errlog', None)
 
     return state
@@ -1598,24 +1936,70 @@ class MCPSessionManager:
     self._session_last_used = {}
     self._session_use_counts = {}
     self._eviction_tasks = set()
+    self._cross_loop_cleanup_futures = {}
     self._session_lock_map = {}
     self._mtls_transports = {}
     self._mtls_probe_failed_at = {}
     self._session_id_to_key = {}
     self._active_debug_lists = {}
     self._lock_map_lock = threading.Lock()
-    self._use_count_lock = threading.Lock()
+    self._use_count_lock = threading.RLock()
+    self._cross_loop_futures_lock = threading.Lock()
     # If _errlog was removed during pickling, default to sys.stderr
     if not hasattr(self, '_errlog') or self._errlog is None:
       self._errlog = sys.stderr
 
+  async def _close_sessions_and_transports_locked(self) -> None:
+    """Closes pooled sessions and mTLS transports under `_session_lock`."""
+    current_loop = asyncio.get_running_loop()
+    with self._cross_loop_futures_lock:
+      self._prune_closed_cross_loop_futures_locked()
+    active_session_context: SessionContext | None = None
+    try:
+      for session_key in list(self._sessions):
+        entry = self._sessions.pop(session_key, None)
+        if entry is None:
+          continue
+        _, exit_stack, stored_loop = entry
+        active_session_context = self._session_contexts.get(session_key)
+        self._forget_session(session_key)
+        await self._close_exit_stack(session_key, exit_stack, stored_loop)
+        active_session_context = None
+
+      while (popped := self._pop_mtls_transport()) is not None:
+        stored_loop, transport = popped
+        if stored_loop is current_loop:
+          in_flight = [
+              task
+              for task in list(self._eviction_tasks)
+              if task.get_loop() is current_loop and not task.done()
+          ]
+          self._detach_cleanup(
+              self._close_mtls_transport_after(
+                  in_flight, stored_loop, transport
+              )
+          )
+        else:
+          self._schedule_cross_loop_mtls_transport_close(stored_loop, transport)
+      self._mtls_probe_failed_at.clear()
+    except asyncio.CancelledError:
+      self._detach_remaining_on_cancel(
+          active_session_context=active_session_context
+      )
+      raise
+
   async def close(self) -> None:
-    """Closes all sessions and cleans up resources."""
+    """Closes all sessions and cleans up resources.
+
+    Raises:
+      asyncio.CancelledError: If the caller is cancelled while closing. Any
+        remaining pooled sessions and cached mTLS transports are detached into
+        background teardown tasks before re-raising so cancellation is not
+        stalled.
+    """
     current_loop = asyncio.get_running_loop()
     async with self._session_lock:
-      for session_key in list(self._sessions.keys()):
-        _, exit_stack, stored_loop = self._sessions[session_key]
-        await self._cleanup_session(session_key, exit_stack, stored_loop)
+      await self._close_sessions_and_transports_locked()
 
       # Detached eviction teardowns are still in flight. Only the ones on this
       # loop can be awaited -- this manager is used from more than one loop,
@@ -1630,16 +2014,92 @@ class MCPSessionManager:
           if task.get_loop() is current_loop
       ]
 
-      for transport in self._mtls_transports.values():
-        await transport.aclose()
-      self._mtls_transports.clear()
-      self._mtls_probe_failed_at.clear()
-
     # Awaited outside the lock: a wedged teardown must not park every other
     # caller of this pool, which is the stall detaching them avoided in the
     # first place.
     if pending:
-      await asyncio.gather(*pending, return_exceptions=True)
+      try:
+        await asyncio.wait(pending)
+      finally:
+        for task in pending:
+          if task.done():
+            self._eviction_tasks.discard(task)
+            if not task.cancelled():
+              task.exception()
+
+  def _session_identity_key(self, headers: dict[str, str] | None = None) -> str:
+    """Returns the loop-independent identity key for these headers.
+
+    Two calls that produce the same key talk to the same MCP server with the
+    same effective credentials, so callers can use it to key per-connection
+    caches without duplicating the header-merging rules.
+
+    Args:
+        headers: Optional headers to merge with the connection headers, exactly
+          as they would be passed to ``create_session``.
+
+    Returns:
+        The loop-independent session key.
+    """
+    return self._generate_session_key(self._merge_headers(headers))
+
+  def _forget_closed_loop_sessions(self) -> None:
+    """Drops pooled sessions and per-loop state whose event loop has closed.
+
+    Pool keys are per loop, so nothing reuses or replaces these entries, and
+    the idle sweep skips stdio pools. A closed loop cannot run the teardown.
+
+    A loop takes its lock from `_session_lock` before it pools anything, so
+    every closed loop is among the keys of `_session_lock_map`. While none has
+    closed, this costs one `is_closed()` per loop and per pending eviction
+    task rather than a pass over the pool.
+    """
+    if self._eviction_tasks:
+      for task in list(self._eviction_tasks):
+        if task.get_loop().is_closed():
+          self._eviction_tasks.discard(task)
+    with self._cross_loop_futures_lock:
+      self._prune_closed_cross_loop_futures_locked()
+    with self._lock_map_lock:
+      closed_loops = [
+          loop for loop in self._session_lock_map if loop.is_closed()
+      ]
+    if not closed_loops:
+      return
+
+    # `closed_loops` keeps each loop alive until this returns, so no new loop
+    # can take one of these ids while entries are matched against it.
+    closed_ids = {id(loop) for loop in closed_loops}
+    for loop in closed_loops:
+      self._mtls_transports.pop(loop, None)
+      self._mtls_probe_failed_at.pop(loop, None)
+    for session_key, (_, _, stored_loop) in list(self._sessions.items()):
+      if id(stored_loop) in closed_ids:
+        if self._sessions.pop(session_key, None) is not None:
+          logger.info(
+              'Dropping MCP session whose event loop is closed: %s', session_key
+          )
+        self._forget_session(session_key)
+
+    # State that never reached the pool, such as the use count of a call that
+    # never finished, names its loop only in its key.
+    suffixes = tuple(f'@loop{loop_id}' for loop_id in closed_ids)
+    with self._use_count_lock:
+      for key in list(self._session_use_counts):
+        if key.endswith(suffixes):
+          self._session_use_counts.pop(key, None)
+    for key in list(self._active_debug_lists):
+      if key.endswith(suffixes):
+        self._active_debug_lists.pop(key, None)
+    for session_id, key in list(self._session_id_to_key.items()):
+      if key.endswith(suffixes):
+        self._session_id_to_key.pop(session_id, None)
+    # Remove closed loops from `_session_lock_map` only after their entries are
+    # cleared so a concurrent sweep on another live loop does not return early
+    # while closed-loop sessions are still in `_sessions`.
+    with self._lock_map_lock:
+      for loop in closed_loops:
+        self._session_lock_map.pop(loop, None)
 
 
 SseServerParams = SseConnectionParams

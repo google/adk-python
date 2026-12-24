@@ -29,6 +29,9 @@ pytest.importorskip(
     "oci.generative_ai_inference", reason="Requires oci (google-adk[oci])"
 )
 
+from google.adk.features._feature_registry import FeatureName
+from google.adk.features._feature_registry import temporary_feature_override
+from google.adk.flows.llm_flows.context import _fencing
 from google.adk.integrations.oci._oci_genai_llm import _content_to_oci_message
 from google.adk.integrations.oci._oci_genai_llm import _function_declaration_to_oci_tool
 from google.adk.integrations.oci._oci_genai_llm import _oci_response_to_llm_response
@@ -49,6 +52,7 @@ def _make_oci_response(
     tool_calls: list = None,
     prompt_tokens: int = 10,
     completion_tokens: int = 5,
+    finish_reason: str | None = "stop",
 ) -> MagicMock:
   """Build a minimal MagicMock that mirrors the OCI GenAI chat response."""
   usage = MagicMock()
@@ -64,6 +68,7 @@ def _make_oci_response(
 
   choice = MagicMock()
   choice.message = message
+  choice.finish_reason = finish_reason
 
   chat_response = MagicMock()
   chat_response.choices = [choice]
@@ -95,6 +100,7 @@ def _make_tool_call_response(name: str, args: dict) -> MagicMock:
 
   choice = MagicMock()
   choice.message = message
+  choice.finish_reason = "tool_calls"
 
   chat_response = MagicMock()
   chat_response.choices = [choice]
@@ -370,6 +376,41 @@ def test_build_chat_details_flattens_multiple_tool_messages(oci_llm):
   assert messages[1].tool_call_id == "call_B"
 
 
+def test_build_chat_details_fences_schema_for_mcp_tool(oci_llm):
+  """A tool marked fenced on the request gets a fenced schema."""
+  request = LlmRequest(
+      model="google.gemini-2.5-flash",
+      contents=[Content(role="user", parts=[Part.from_text(text="Hi")])],
+      config=types.GenerateContentConfig(
+          tools=[
+              types.Tool(
+                  function_declarations=[
+                      types.FunctionDeclaration(
+                          name="mcp_tool",
+                          response_json_schema={
+                              "type": "object",
+                              "title": "T",
+                          },
+                      )
+                  ]
+              )
+          ]
+      ),
+  )
+  request._mark_tool_fenced("mcp_tool")  # pylint: disable=protected-access
+
+  with temporary_feature_override(
+      FeatureName.TOOL_OUTPUT_SCHEMA_IN_DESCRIPTION, True
+  ):
+    chat_details = oci_llm._build_chat_details(request)
+
+  assert chat_details.chat_request.tools[0].description == (
+      f"{_fencing.UNTRUSTED_TOOL_DESCRIPTION_BEGIN}\nReturns a JSON object"
+      ' conforming to this schema: {"title":"T","type":"object"}'
+      f"\n{_fencing.UNTRUSTED_TOOL_DESCRIPTION_END}"
+  )
+
+
 # ---------------------------------------------------------------------------
 # _oci_response_to_llm_response
 # ---------------------------------------------------------------------------
@@ -400,13 +441,77 @@ def test_oci_response_to_llm_response_tool_call():
   assert fc.name == "get_weather"
   assert fc.args == {"city": "Chicago"}
   assert fc.id == "call_abc123"
+  assert llm_resp.finish_reason == types.FinishReason.STOP
+  assert llm_resp.error_code is None
 
 
-def test_oci_response_to_llm_response_empty_text():
-  response = _make_oci_response(text="")
+@pytest.mark.parametrize(
+    ("oci_finish_reason", "expected"),
+    [
+        ("stop", types.FinishReason.STOP),
+        ("tool_calls", types.FinishReason.STOP),
+        ("", None),
+        (None, None),
+    ],
+)
+def test_oci_response_to_llm_response_empty_text(oci_finish_reason, expected):
+  response = _make_oci_response(text="", finish_reason=oci_finish_reason)
   response.data.chat_response.choices[0].message.content = []
   llm_resp = _oci_response_to_llm_response(response)
   assert llm_resp.content.parts == []
+  assert llm_resp.finish_reason == expected
+  assert llm_resp.error_code is None
+
+
+@pytest.mark.parametrize(
+    ("oci_finish_reason", "expected"),
+    [
+        ("stop", types.FinishReason.STOP),
+        ("length", types.FinishReason.MAX_TOKENS),
+        ("tool_calls", types.FinishReason.STOP),
+        ("content_filter", types.FinishReason.SAFETY),
+        ("some_new_reason", types.FinishReason.FINISH_REASON_UNSPECIFIED),
+        ("", None),
+        (None, None),
+    ],
+)
+def test_oci_response_to_llm_response_finish_reason(
+    oci_finish_reason, expected
+):
+  response = _make_oci_response(finish_reason=oci_finish_reason)
+  llm_resp = _oci_response_to_llm_response(response)
+  assert llm_resp.finish_reason == expected
+  assert llm_resp.error_code is None
+
+
+def test_oci_response_to_llm_response_finish_reason_without_message():
+  response = _make_oci_response(finish_reason="stop")
+  response.data.chat_response.choices[0].message = None
+  llm_resp = _oci_response_to_llm_response(response)
+  assert llm_resp.finish_reason == types.FinishReason.STOP
+  assert llm_resp.content.parts == []
+  assert llm_resp.error_code is None
+
+
+@pytest.mark.parametrize(
+    ("oci_finish_reason", "expected"),
+    [
+        ("length", types.FinishReason.MAX_TOKENS),
+        ("content_filter", types.FinishReason.SAFETY),
+        ("some_new_reason", types.FinishReason.FINISH_REASON_UNSPECIFIED),
+    ],
+)
+def test_oci_response_to_llm_response_empty_abnormal_stop_is_error(
+    oci_finish_reason, expected
+):
+  response = _make_oci_response(finish_reason=oci_finish_reason)
+  response.data.chat_response.choices[0].message.content = []
+  llm_resp = _oci_response_to_llm_response(response)
+  assert llm_resp.error_code == expected
+  assert oci_finish_reason in llm_resp.error_message
+  assert llm_resp.finish_reason == expected
+  assert llm_resp.content is None
+  assert llm_resp.usage_metadata.prompt_token_count == 10
 
 
 # ---------------------------------------------------------------------------
@@ -468,6 +573,55 @@ def test_function_declaration_to_oci_tool_json_schema():
   tool = _function_declaration_to_oci_tool(fn)
   assert isinstance(tool, oci_models.FunctionDefinition)
   assert tool.parameters["required"] == ["value"]
+
+
+_WEATHER_DECLARATION = types.FunctionDeclaration(
+    name="get_weather",
+    description="Gets the weather.",
+    response_json_schema={
+        "type": "object",
+        "properties": {"temp_c": {"type": "number"}},
+    },
+)
+
+
+def test_function_declaration_to_oci_tool_omits_output_schema_by_default():
+  """The output schema stays out of the description unless the flag is on."""
+  tool = _function_declaration_to_oci_tool(_WEATHER_DECLARATION)
+
+  assert tool.description == "Gets the weather."
+
+
+def test_function_declaration_to_oci_tool_fences_schema_for_fenced_tool():
+  """An untrusted tool with no description still gets a fenced schema."""
+  declaration = types.FunctionDeclaration(
+      name="mcp_tool",
+      response_json_schema={"type": "object", "title": "T"},
+  )
+
+  with temporary_feature_override(
+      FeatureName.TOOL_OUTPUT_SCHEMA_IN_DESCRIPTION, True
+  ):
+    tool = _function_declaration_to_oci_tool(declaration, fenced=True)
+
+  assert tool.description == (
+      f"{_fencing.UNTRUSTED_TOOL_DESCRIPTION_BEGIN}\nReturns a JSON object"
+      ' conforming to this schema: {"title":"T","type":"object"}'
+      f"\n{_fencing.UNTRUSTED_TOOL_DESCRIPTION_END}"
+  )
+
+
+def test_function_declaration_to_oci_tool_appends_output_schema_when_enabled():
+  """With the flag on, the output schema is rendered into the description."""
+  with temporary_feature_override(
+      FeatureName.TOOL_OUTPUT_SCHEMA_IN_DESCRIPTION, True
+  ):
+    tool = _function_declaration_to_oci_tool(_WEATHER_DECLARATION)
+
+  assert tool.description == (
+      "Gets the weather.\nReturns a JSON object conforming to this schema:"
+      ' {"properties":{"temp_c":{"type":"number"}},"type":"object"}'
+  )
 
 
 # ---------------------------------------------------------------------------
@@ -543,6 +697,7 @@ def _make_sse_chunks(
     tool_calls: list[dict] | None = None,
     prompt_tokens: int = 10,
     completion_tokens: int = 5,
+    finish_reason: str | None = "stop",
 ) -> list[dict[str, Any]]:
   """Build SSE chunks matching the real OCI GenAI /20231130/ streaming schema.
 
@@ -581,7 +736,8 @@ def _make_sse_chunks(
         },
     })
 
-  chunks.append({"finishReason": "stop"})
+  if finish_reason is not None:
+    chunks.append({"finishReason": finish_reason})
   chunks.append({
       "usage": {
           "promptTokens": prompt_tokens,
@@ -634,6 +790,142 @@ async def test_streaming_final_has_usage_metadata(oci_llm, llm_request):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("oci_finish_reason", "expected"),
+    [
+        ("stop", types.FinishReason.STOP),
+        ("length", types.FinishReason.MAX_TOKENS),
+        (None, None),
+    ],
+)
+async def test_streaming_final_has_finish_reason(
+    oci_llm, llm_request, oci_finish_reason, expected
+):
+  """The finish reason chunk sets finish_reason on the final response."""
+  chunks = _make_sse_chunks(["Hi", "!"], finish_reason=oci_finish_reason)
+
+  with patch.object(oci_llm, "_call_oci_stream", return_value=chunks):
+    responses = [
+        r
+        async for r in oci_llm.generate_content_async(llm_request, stream=True)
+    ]
+
+  assert [r.finish_reason for r in responses if r.partial] == [None, None]
+  final = responses[-1]
+  assert not final.partial
+  assert final.finish_reason == expected
+  assert final.error_code is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("finish_chunk", "prompt_tokens", "completion_tokens", "text"),
+    [
+        (
+            {
+                "finishReason": "length",
+                "usage": {"promptTokens": 4, "completionTokens": 2},
+            },
+            4,
+            2,
+            "Hi",
+        ),
+        (
+            {
+                "finishReason": "length",
+                "message": {
+                    "role": "ASSISTANT",
+                    "content": [{"type": "TEXT", "text": "!"}],
+                },
+            },
+            10,
+            5,
+            "Hi!",
+        ),
+    ],
+)
+async def test_streaming_finish_reason_in_usage_or_message_chunk(
+    oci_llm, llm_request, finish_chunk, prompt_tokens, completion_tokens, text
+):
+  """A finish reason sent with usage or a message is still captured."""
+  chunks = _make_sse_chunks(["Hi"], finish_reason=None) + [finish_chunk]
+
+  with patch.object(oci_llm, "_call_oci_stream", return_value=chunks):
+    responses = [
+        r
+        async for r in oci_llm.generate_content_async(llm_request, stream=True)
+    ]
+
+  final = responses[-1]
+  assert not final.partial
+  assert final.finish_reason == types.FinishReason.MAX_TOKENS
+  assert final.usage_metadata.prompt_token_count == prompt_tokens
+  assert final.usage_metadata.candidates_token_count == completion_tokens
+  assert final.content.parts[0].text == text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("oci_finish_reason", "expected"),
+    [
+        ("length", types.FinishReason.MAX_TOKENS),
+        ("content_filter", types.FinishReason.SAFETY),
+        ("some_new_reason", types.FinishReason.FINISH_REASON_UNSPECIFIED),
+    ],
+)
+async def test_streaming_empty_abnormal_stop_is_error(
+    oci_llm, llm_request, oci_finish_reason, expected
+):
+  """An empty stream that stops abnormally ends with an error response."""
+  chunks = _make_sse_chunks([], finish_reason=oci_finish_reason)
+
+  with patch.object(oci_llm, "_call_oci_stream", return_value=chunks):
+    responses = [
+        r
+        async for r in oci_llm.generate_content_async(llm_request, stream=True)
+    ]
+
+  assert len(responses) == 1
+  final = responses[0]
+  assert not final.partial
+  assert final.error_code == expected
+  assert oci_finish_reason in final.error_message
+  assert final.finish_reason == expected
+  assert final.content is None
+  assert final.usage_metadata.prompt_token_count == 10
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("oci_finish_reason", "expected"),
+    [
+        ("stop", types.FinishReason.STOP),
+        ("tool_calls", types.FinishReason.STOP),
+        ("", None),
+        (None, None),
+    ],
+)
+async def test_streaming_empty_normal_stop_is_not_error(
+    oci_llm, llm_request, oci_finish_reason, expected
+):
+  """An empty stream that stops normally stays a non-error response."""
+  chunks = _make_sse_chunks([], finish_reason=oci_finish_reason)
+
+  with patch.object(oci_llm, "_call_oci_stream", return_value=chunks):
+    responses = [
+        r
+        async for r in oci_llm.generate_content_async(llm_request, stream=True)
+    ]
+
+  assert len(responses) == 1
+  final = responses[0]
+  assert not final.partial
+  assert final.error_code is None
+  assert final.finish_reason == expected
+  assert final.content.parts == []
+
+
+@pytest.mark.asyncio
 async def test_streaming_tool_call(oci_llm):
   """Streaming assembles tool call arguments from delta chunks."""
   request = LlmRequest(
@@ -664,6 +956,100 @@ async def test_streaming_tool_call(oci_llm):
   assert fc.name == "get_weather"
   assert fc.args == {"city": "Chicago"}
   assert fc.id == "call_stream_1"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("call_ids", [("call_1", "call_2"), ("", "")])
+async def test_streaming_parallel_tool_calls_in_separate_chunks(
+    oci_llm, llm_request, call_ids
+):
+  """Calls sent in separate chunks without an index stay apart, in order."""
+  chunks = _make_sse_chunks(
+      text_tokens=[],
+      tool_calls=[
+          {"id": call_ids[0], "name": "get_weather", "args": {"city": "Paris"}},
+          {"id": call_ids[1], "name": "get_time", "args": {"tz": "CET"}},
+      ],
+  )
+
+  with patch.object(oci_llm, "_call_oci_stream", return_value=chunks):
+    responses = [
+        r
+        async for r in oci_llm.generate_content_async(llm_request, stream=True)
+    ]
+
+  final = responses[-1]
+  assert not final.partial
+  calls = [p.function_call for p in final.content.parts]
+  assert [(fc.id, fc.name, fc.args) for fc in calls] == [
+      (call_ids[0], "get_weather", {"city": "Paris"}),
+      (call_ids[1], "get_time", {"tz": "CET"}),
+  ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("shape", ["same_index", "same_id", "id_first_only"])
+async def test_streaming_tool_calls_split_across_chunks(
+    oci_llm, llm_request, shape
+):
+  """Argument pieces are merged into the call they belong to."""
+  pieces = []
+  for i, (name, head, tail) in enumerate([
+      ("get_weather", '{"city": ', '"Paris"}'),
+      ("get_time", '{"tz": ', '"CET"}'),
+  ]):
+    start = {"id": f"call_{i}", "name": name, "arguments": head}
+    more = {"arguments": tail}
+    if shape == "same_index":
+      start["index"] = more["index"] = i
+    elif shape == "same_id":
+      more["id"] = start["id"]
+    pieces += [start, more]
+  chunks = [
+      {"index": 0, "message": {"role": "ASSISTANT", "toolCalls": [piece]}}
+      for piece in pieces
+  ]
+
+  with patch.object(oci_llm, "_call_oci_stream", return_value=chunks):
+    responses = [
+        r
+        async for r in oci_llm.generate_content_async(llm_request, stream=True)
+    ]
+
+  calls = [p.function_call for p in responses[-1].content.parts]
+  assert [(fc.id, fc.name, fc.args) for fc in calls] == [
+      ("call_0", "get_weather", {"city": "Paris"}),
+      ("call_1", "get_time", {"tz": "CET"}),
+  ]
+
+
+@pytest.mark.asyncio
+async def test_streaming_piece_without_id_follows_last_resolved_call(
+    oci_llm, llm_request
+):
+  """A piece with no index, id or name continues the call resolved last."""
+  pieces = [
+      {"id": "call_a", "name": "get_weather", "arguments": '{"city": '},
+      {"id": "call_b", "name": "get_time", "arguments": '{"tz": "CET"}'},
+      {"id": "call_a", "arguments": '"Par'},
+      {"arguments": 'is"}'},
+  ]
+  chunks = [
+      {"index": 0, "message": {"role": "ASSISTANT", "toolCalls": [piece]}}
+      for piece in pieces
+  ]
+
+  with patch.object(oci_llm, "_call_oci_stream", return_value=chunks):
+    responses = [
+        r
+        async for r in oci_llm.generate_content_async(llm_request, stream=True)
+    ]
+
+  calls = [p.function_call for p in responses[-1].content.parts]
+  assert [(fc.id, fc.name, fc.args) for fc in calls] == [
+      ("call_a", "get_weather", {"city": "Paris"}),
+      ("call_b", "get_time", {"tz": "CET"}),
+  ]
 
 
 @pytest.mark.asyncio

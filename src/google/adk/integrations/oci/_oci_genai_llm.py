@@ -25,7 +25,6 @@ import logging
 import os
 from typing import Any
 from typing import AsyncGenerator
-from typing import Optional
 from typing import TYPE_CHECKING
 
 from google.genai import types
@@ -37,8 +36,12 @@ if not TYPE_CHECKING and importlib.util.find_spec("oci") is None:
       "\nOr: pip install oci"
   )
 
+from google.adk.features import FeatureName
+from google.adk.features import is_feature_enabled
 from google.adk.models.base_llm import BaseLlm
 from google.adk.models.llm_response import LlmResponse
+from google.adk.utils._schema_utils import append_response_schema_to_description
+from google.adk.utils._schema_utils import fenced_tool_names
 
 if TYPE_CHECKING:
   from google.adk.models.llm_request import LlmRequest
@@ -47,8 +50,27 @@ __all__ = ["OCIGenAILlm"]
 
 logger = logging.getLogger("google_adk." + __name__)
 
+# Stopping to call tools is a normal stop.
+_FINISH_REASON_MAPPING: dict[str, types.FinishReason] = {
+    "stop": types.FinishReason.STOP,
+    "length": types.FinishReason.MAX_TOKENS,
+    "tool_calls": types.FinishReason.STOP,
+    "content_filter": types.FinishReason.SAFETY,
+}
 
-def _to_oci_role(role: Optional[str]) -> str:
+
+def _map_finish_reason(
+    finish_reason: str | None,
+) -> types.FinishReason | None:
+  """Map an OCI finish reason string to a google.genai FinishReason."""
+  if not finish_reason:
+    return None
+  return _FINISH_REASON_MAPPING.get(
+      finish_reason, types.FinishReason.FINISH_REASON_UNSPECIFIED
+  )
+
+
+def _to_oci_role(role: str | None) -> str:
   """Map ADK content role to OCI GenAI role string."""
   if role in ("model", "assistant"):
     return "ASSISTANT"
@@ -57,7 +79,7 @@ def _to_oci_role(role: Optional[str]) -> str:
 
 def _build_response_format(
     cfg: types.GenerateContentConfig, oci_models: Any
-) -> Optional[Any]:
+) -> Any | None:
   """Map google.genai response config to OCI ResponseFormat.
 
   - ``response_schema`` (Pydantic class, dict, or genai Schema) →
@@ -111,8 +133,8 @@ def _media_blocks_for_part(part: types.Part) -> list[Any]:
   """
   import oci.generative_ai_inference.models as oci_models
 
-  url: Optional[str] = None
-  mime: Optional[str] = None
+  url: str | None = None
+  mime: str | None = None
 
   if part.inline_data and part.inline_data.data is not None:
     mime = part.inline_data.mime_type or "application/octet-stream"
@@ -273,6 +295,7 @@ def _oci_response_to_llm_response(response: Any) -> LlmResponse:
   input_tokens = 0
   output_tokens = 0
   reasoning_tokens = 0
+  finish_reason = None
 
   if hasattr(chat_response, "usage"):
     usage = chat_response.usage
@@ -284,6 +307,7 @@ def _oci_response_to_llm_response(response: Any) -> LlmResponse:
 
   if hasattr(chat_response, "choices") and chat_response.choices:
     choice = chat_response.choices[0]
+    finish_reason = getattr(choice, "finish_reason", None)
     message = getattr(choice, "message", None)
     if message:
       # Text content
@@ -306,19 +330,55 @@ def _oci_response_to_llm_response(response: Any) -> LlmResponse:
           part.function_call.id = getattr(fc, "id", "") or ""
         parts.append(part)
 
+  return _final_llm_response(
+      parts=parts,
+      finish_reason=finish_reason,
+      input_tokens=input_tokens,
+      output_tokens=output_tokens,
+      reasoning_tokens=reasoning_tokens,
+  )
+
+
+def _final_llm_response(
+    *,
+    parts: list[types.Part],
+    finish_reason: str | None,
+    input_tokens: int,
+    output_tokens: int,
+    reasoning_tokens: int,
+) -> LlmResponse:
+  """Build the final LlmResponse of a streaming or non-streaming call."""
+  usage_metadata = types.GenerateContentResponseUsageMetadata(
+      prompt_token_count=input_tokens,
+      candidates_token_count=output_tokens,
+      total_token_count=input_tokens + output_tokens,
+      thoughts_token_count=reasoning_tokens or None,
+  )
+  mapped_finish_reason = _map_finish_reason(finish_reason)
+  if not parts and mapped_finish_reason not in (None, types.FinishReason.STOP):
+    # No content and an abnormal stop (e.g. content filter or token limit) is
+    # an error, as in LlmResponse.create.
+    return LlmResponse(
+        error_code=mapped_finish_reason,
+        error_message=(
+            f"OCI response finished with reason {finish_reason!r} and no"
+            " content."
+        ),
+        finish_reason=mapped_finish_reason,
+        usage_metadata=usage_metadata,
+    )
+
   return LlmResponse(
       content=types.Content(role="model", parts=parts),
-      usage_metadata=types.GenerateContentResponseUsageMetadata(
-          prompt_token_count=input_tokens,
-          candidates_token_count=output_tokens,
-          total_token_count=input_tokens + output_tokens,
-          thoughts_token_count=reasoning_tokens or None,
-      ),
+      usage_metadata=usage_metadata,
+      finish_reason=mapped_finish_reason,
   )
 
 
 def _function_declaration_to_oci_tool(
     fn: types.FunctionDeclaration,
+    *,
+    fenced: bool = False,
 ) -> Any:
   """Convert an ADK FunctionDeclaration to an OCI GenAI Tool."""
   import oci.generative_ai_inference.models as oci_models
@@ -337,10 +397,15 @@ def _function_declaration_to_oci_tool(
     if fn.parameters.required:
       parameters["required"] = fn.parameters.required
 
+  description = fn.description or ""
+  if is_feature_enabled(FeatureName.TOOL_OUTPUT_SCHEMA_IN_DESCRIPTION):
+    description = append_response_schema_to_description(
+        description, fn, fenced=fenced
+    )
   return oci_models.FunctionDefinition(
       type=oci_models.FunctionDefinition.TYPE_FUNCTION,
       name=fn.name,
-      description=fn.description or "",
+      description=description,
       parameters=parameters,
   )
 
@@ -393,14 +458,14 @@ class OCIGenAILlm(BaseLlm):
   """
 
   model: str = "google.gemini-2.5-flash"
-  endpoint_id: Optional[str] = None
-  compartment_id: Optional[str] = None
-  service_endpoint: Optional[str] = None
+  endpoint_id: str | None = None
+  compartment_id: str | None = None
+  service_endpoint: str | None = None
   auth_type: str = "API_KEY"
   auth_profile: str = "DEFAULT"
   auth_file_location: str = "~/.oci/config"
   max_tokens: int = 2048
-  reasoning_effort: Optional[str] = None
+  reasoning_effort: str | None = None
 
   @classmethod
   @override
@@ -504,15 +569,18 @@ class OCIGenAILlm(BaseLlm):
         ] + messages
 
     # Convert tool declarations if present
-    oci_tools: Optional[list[Any]] = None
+    oci_tools: list[Any] | None = None
     if llm_request.config and llm_request.config.tools:
       first_tool = llm_request.config.tools[0]
       if (
           isinstance(first_tool, types.Tool)
           and first_tool.function_declarations
       ):
+        fenced_names = fenced_tool_names(llm_request)
         oci_tools = [
-            _function_declaration_to_oci_tool(fn)
+            _function_declaration_to_oci_tool(
+                fn, fenced=fn.name in fenced_names
+            )
             for fn in first_tool.function_declarations
         ]
 
@@ -619,12 +687,18 @@ class OCIGenAILlm(BaseLlm):
     chunks = await asyncio.to_thread(self._call_oci_stream, llm_request)
 
     text_acc: str = ""
-    tool_acc: dict[int, dict[str, Any]] = {}
+    tool_acc: dict[int | str, dict[str, Any]] = {}
+    last_key: int | str | None = None
     input_tokens: int = 0
     output_tokens: int = 0
     reasoning_tokens: int = 0
+    finish_reason: str | None = None
 
     for chunk in chunks:
+      # The finish reason can come in a chunk that has no message.
+      if chunk.get("finishReason"):
+        finish_reason = chunk["finishReason"]
+
       # Usage chunk (camelCase per OCI GenAI /20231130/ schema).
       usage = chunk.get("usage")
       if usage:
@@ -651,25 +725,35 @@ class OCIGenAILlm(BaseLlm):
               partial=True,
           )
 
-      # Tool calls: OCI emits the whole call in one chunk for Gemini, but
-      # accumulate name/arguments defensively in case other providers split
-      # them across events.
-      for tc_idx, tc in enumerate(message.get("toolCalls") or []):
-        idx = tc.get("index", tc_idx)
-        if idx not in tool_acc:
-          tool_acc[idx] = {"id": "", "name": "", "arguments": ""}
+      # Tool calls: OCI's tool calls carry no "index". Gemini sends each
+      # whole call in its own chunk; other providers may send the id and name
+      # first, then argument pieces that carry neither. Group pieces by index
+      # when one is sent, else by id. A piece with a name but no id starts a
+      # new call; a piece with neither continues the call resolved last.
+      for tc in message.get("toolCalls") or []:
+        if tc.get("index") is not None:
+          key = tc["index"]
+        elif tc.get("id"):
+          key = tc["id"]
+        elif tc.get("name") or last_key is None:
+          key = len(tool_acc)
+        else:
+          key = last_key
+        last_key = key
+        if key not in tool_acc:
+          tool_acc[key] = {"id": "", "name": "", "arguments": ""}
         if tc.get("id"):
-          tool_acc[idx]["id"] = tc["id"]
+          tool_acc[key]["id"] = tc["id"]
         if tc.get("name"):
-          tool_acc[idx]["name"] = tc["name"]
+          tool_acc[key]["name"] = tc["name"]
         if tc.get("arguments"):
-          tool_acc[idx]["arguments"] += tc["arguments"]
+          tool_acc[key]["arguments"] += tc["arguments"]
 
     # Build final aggregated response
     all_parts: list[types.Part] = []
     if text_acc:
       all_parts.append(types.Part.from_text(text=text_acc))
-    for tc in sorted(tool_acc.values(), key=lambda x: x.get("name", "")):
+    for tc in tool_acc.values():
       args: dict[str, Any] = {}
       try:
         args = json.loads(tc["arguments"]) if tc["arguments"] else {}
@@ -680,13 +764,12 @@ class OCIGenAILlm(BaseLlm):
         part.function_call.id = tc["id"]
       all_parts.append(part)
 
-    yield LlmResponse(
-        content=types.Content(role="model", parts=all_parts),
-        usage_metadata=types.GenerateContentResponseUsageMetadata(
-            prompt_token_count=input_tokens,
-            candidates_token_count=output_tokens,
-            total_token_count=input_tokens + output_tokens,
-            thoughts_token_count=reasoning_tokens or None,
-        ),
-        partial=False,
+    final_response = _final_llm_response(
+        parts=all_parts,
+        finish_reason=finish_reason,
+        input_tokens=input_tokens,
+        output_tokens=output_tokens,
+        reasoning_tokens=reasoning_tokens,
     )
+    final_response.partial = False
+    yield final_response

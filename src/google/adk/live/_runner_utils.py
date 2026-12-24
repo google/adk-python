@@ -21,7 +21,6 @@ from contextlib import aclosing
 import logging
 from typing import Any
 from typing import AsyncGenerator
-from typing import Optional
 from typing import TYPE_CHECKING
 import warnings
 
@@ -45,7 +44,7 @@ def new_invocation_context_for_live(
     session: Session,
     *,
     live_request_queue: LiveRequestQueue,
-    run_config: Optional[RunConfig] = None,
+    run_config: RunConfig | None = None,
 ) -> InvocationContext:
   """Creates a new invocation context for live multi-agent."""
   run_config = run_config.model_copy() if run_config else RunConfig()
@@ -74,7 +73,7 @@ async def run_node_live(
     *,
     session: Session,
     live_request_queue: LiveRequestQueue,
-    run_config: Optional[RunConfig] = None,
+    run_config: RunConfig | None = None,
 ) -> AsyncGenerator[Event, None]:
   """Run a non-agent BaseNode in live mode."""
   from ..agents.context import Context
@@ -183,11 +182,11 @@ async def run_node_live(
 async def run_live(
     runner: Runner,
     *,
-    user_id: Optional[str] = None,
-    session_id: Optional[str] = None,
-    live_request_queue: Optional[LiveRequestQueue] = None,
-    run_config: Optional[RunConfig] = None,
-    session: Optional[Session] = None,
+    user_id: str | None = None,
+    session_id: str | None = None,
+    live_request_queue: LiveRequestQueue | None = None,
+    run_config: RunConfig | None = None,
+    session: Session | None = None,
 ) -> AsyncGenerator[Event, None]:
   """Runs the agent in live mode."""
   run_config = run_config or RunConfig()

@@ -14,13 +14,15 @@
 
 from __future__ import annotations
 
+import collections
+import dataclasses
 from datetime import datetime
 import logging
 import os
 from pathlib import Path
 import stat
+from types import MappingProxyType
 from typing import Any
-from typing import Optional
 from unittest.mock import Mock
 
 from google.adk.agents.callback_context import CallbackContext
@@ -36,7 +38,9 @@ from google.adk.events.event import NodeInfo
 from google.adk.events.event_actions import EventActions
 from google.adk.models.llm_request import LlmRequest
 from google.adk.models.llm_response import LlmResponse
+from google.adk.plugins import _callback_helpers
 from google.adk.plugins import ToolResultClassification
+from google.adk.plugins.base_plugin import BasePlugin
 from google.adk.plugins.debug_logging_plugin import DebugLoggingPlugin
 from google.adk.plugins.reflect_retry_tool_plugin import ReflectAndRetryToolPlugin
 from google.adk.sessions.session import Session
@@ -44,8 +48,14 @@ from google.adk.tools.base_tool import BaseTool
 from google.adk.tools.function_tool import FunctionTool
 from google.adk.tools.tool_context import ToolContext
 from google.genai import types
+import pydantic
 from pydantic import BaseModel
+from pydantic import computed_field
+from pydantic import Field
+from pydantic import field_serializer
+from pydantic import model_serializer
 import pytest
+from typing_extensions import override
 import yaml
 
 from .. import testing_utils
@@ -93,7 +103,7 @@ class _SelfReferentialCarrier(BaseModel):
 
   label: str
   payload: AuthCredential
-  parent: Optional[Any] = None
+  parent: Any | None = None
 
 
 @pytest.fixture
@@ -973,6 +983,361 @@ class TestDebugLoggingPluginRedaction:
     assert result["model"]["name"] == "do_it"
     assert result["model"]["args"] == {"a": 1}
 
+  async def test_credential_hitl_function_response_result_is_redacted(
+      self,
+      debug_output_file,  # pylint: disable=redefined-outer-name
+      mock_invocation_context,  # pylint: disable=redefined-outer-name
+      mock_callback_context,  # pylint: disable=redefined-outer-name
+  ):
+    """Redacts raw secrets under `result` in EUC and wf_auth responses."""
+    plugin = DebugLoggingPlugin(output_path=str(debug_output_file))
+    await plugin.before_run_callback(invocation_context=mock_invocation_context)
+
+    user_msg = types.Content(
+        role="user",
+        parts=[
+            types.Part(
+                function_response=types.FunctionResponse(
+                    id="euc-1",
+                    name="adk_request_credential",
+                    response={
+                        "credentialKey": "my_cred",
+                        "result": _SENTINEL_ACCESS_TOKEN,
+                    },
+                )
+            ),
+            types.Part(
+                function_response=types.FunctionResponse(
+                    id="wf_auth:step_1",
+                    name="step_1",
+                    response={"result": _SENTINEL_CLIENT_SECRET},
+                )
+            ),
+            types.Part(
+                function_response=types.FunctionResponse(
+                    id="tool-1",
+                    name="lookup",
+                    response={"result": "ordinary-tool-output"},
+                )
+            ),
+        ],
+    )
+    await plugin.on_user_message_callback(
+        invocation_context=mock_invocation_context, user_message=user_msg
+    )
+    llm_req = LlmRequest(model="gemini-2.5-flash", contents=[user_msg])
+    await plugin.before_model_callback(
+        callback_context=mock_callback_context, llm_request=llm_req
+    )
+    await plugin.after_run_callback(invocation_context=mock_invocation_context)
+
+    raw = debug_output_file.read_text()
+    assert _SENTINEL_ACCESS_TOKEN not in raw
+    assert _SENTINEL_CLIENT_SECRET not in raw
+    assert "my_cred" in raw
+    assert "ordinary-tool-output" in raw
+
+  async def test_shared_cookie_oauth_prefix_and_excluded_carrier_fields(
+      self,
+      debug_output_file,  # pylint: disable=redefined-outer-name
+      mock_invocation_context,  # pylint: disable=redefined-outer-name
+  ):
+    """Redacts cookie, header, and OAuth keys and omits excluded fields."""
+
+    class _ExcludedFieldCredentialCarrier(BaseModel):
+      label: str = "visible-carrier-label"
+      cred: AuthCredential
+      excluded_secret: str = Field(
+          default="sentinel-excluded-carrier-secret", exclude=True
+      )
+
+    carrier = _ExcludedFieldCredentialCarrier(
+        cred=AuthCredential(
+            auth_type=AuthCredentialTypes.OAUTH2,
+            oauth2=OAuth2Auth(access_token=_SENTINEL_ACCESS_TOKEN),
+        )
+    )
+    plugin = DebugLoggingPlugin(output_path=str(debug_output_file))
+    mock_invocation_context.session.state.update({
+        "cookie": "sid=sentinel-cookie-1",
+        "Set-Cookie": "sid=sentinel-set-cookie-2",
+        "session_cookie": "sentinel-session-cookie-3",
+        "additional_headers": {"X-Custom": "sentinel-header-4"},
+        "raw_auth_credential": {"token": "sentinel-raw-cred-5"},
+        "exchanged_auth_credential": {"token": "sentinel-exchanged-cred-6"},
+        "adk_oauth_credential:node_1": {"access_token": "sentinel-oauth-7"},
+        "passWord": "sentinel-password-8",
+        "apikey": "sentinel-unsep-apikey",
+        "APIKEY": "sentinel-unsep-upper-apikey",
+        "accesstoken": "sentinel-unsep-access",
+        "refreshtoken": "sentinel-unsep-refresh",
+        "idtoken": "sentinel-unsep-idtoken",
+        "privatekey": "sentinel-unsep-privkey",
+        "codeverifier": "sentinel-unsep-verifier",
+        "authcode": "sentinel-unsep-authcode",
+        "xapikey": "sentinel-unsep-xapikey",
+        "setcookie": "sentinel-unsep-setcookie",
+        "a2a:access_token": "sentinel-a2a-token",
+        "mcp:api_key": "sentinel-mcp-key",
+        "oauth:client_secret": "sentinel-oauth-secret",
+        "carrier": carrier,
+    })
+    await plugin.before_run_callback(invocation_context=mock_invocation_context)
+    await plugin.after_run_callback(invocation_context=mock_invocation_context)
+
+    raw = debug_output_file.read_text()
+    for sentinel in (
+        "sentinel-cookie-1",
+        "sentinel-set-cookie-2",
+        "sentinel-session-cookie-3",
+        "sentinel-header-4",
+        "sentinel-raw-cred-5",
+        "sentinel-exchanged-cred-6",
+        "sentinel-oauth-7",
+        "sentinel-password-8",
+        "sentinel-unsep-apikey",
+        "sentinel-unsep-upper-apikey",
+        "sentinel-unsep-access",
+        "sentinel-unsep-refresh",
+        "sentinel-unsep-idtoken",
+        "sentinel-unsep-privkey",
+        "sentinel-unsep-verifier",
+        "sentinel-unsep-authcode",
+        "sentinel-unsep-xapikey",
+        "sentinel-unsep-setcookie",
+        "sentinel-a2a-token",
+        "sentinel-mcp-key",
+        "sentinel-oauth-secret",
+        "sentinel-excluded-carrier-secret",
+        _SENTINEL_ACCESS_TOKEN,
+    ):
+      assert sentinel not in raw
+    doc = yaml.safe_load(raw)
+    state_entry = next(
+        e for e in doc["entries"] if e["entry_type"] == "session_state_snapshot"
+    )
+    logged_state = state_entry["data"]["state"]
+    for key in (
+        "cookie",
+        "Set-Cookie",
+        "session_cookie",
+        "additional_headers",
+        "raw_auth_credential",
+        "exchanged_auth_credential",
+        "adk_oauth_credential:node_1",
+        "passWord",
+        "apikey",
+        "APIKEY",
+        "accesstoken",
+        "refreshtoken",
+        "idtoken",
+        "privatekey",
+        "codeverifier",
+        "authcode",
+        "xapikey",
+        "setcookie",
+        "a2a:access_token",
+        "mcp:api_key",
+        "oauth:client_secret",
+    ):
+      assert logged_state[key] == "[REDACTED]"
+    assert logged_state["carrier"] == {
+        "label": "visible-carrier-label",
+        "cred": "[REDACTED]",
+    }
+
+  def test_holds_credential_revisits_shared_container_pruned_at_depth_limit(
+      self,
+  ):
+    """A shared dict pruned at max depth still matches when seen shallower."""
+    shared = {"cred": _oauth_credential()}
+    deep: Any = shared
+    for _ in range(_callback_helpers.MAX_CREDENTIAL_WALK_DEPTH - 1):
+      deep = {"wrap": deep}
+    payload = [deep, shared]
+
+    assert _callback_helpers.holds_credential(payload)
+
+  def test_safe_serialize_redacts_computed_field_and_deque_credentials(self):
+    """Redacts credentials returned by @computed_field or held in a deque."""
+    cred = AuthCredential(
+        auth_type=AuthCredentialTypes.OAUTH2,
+        oauth2=OAuth2Auth(client_id="cid", access_token=_SENTINEL_ACCESS_TOKEN),
+        opaque_extra="COMPUTED-DEQUE-EXTRA-SECRET",
+    )
+
+    class _ComputedCarrier(BaseModel):
+      label: str = "visible"
+
+      @computed_field
+      @property
+      def auth_info(self) -> AuthCredential:
+        return cred
+
+    class _DequeCarrier(BaseModel):
+      items: collections.deque[Any]
+
+    plugin = DebugLoggingPlugin()
+    computed_out = plugin._safe_serialize(_ComputedCarrier())
+    assert computed_out == {"label": "visible", "auth_info": "[REDACTED]"}
+    assert "COMPUTED-DEQUE-EXTRA-SECRET" not in str(computed_out)
+
+    deque_out = plugin._safe_serialize(
+        _DequeCarrier(items=collections.deque([cred, "safe"]))
+    )
+    assert deque_out == {"items": ["[REDACTED]", "safe"]}
+    assert "COMPUTED-DEQUE-EXTRA-SECRET" not in str(deque_out)
+
+  def test_holds_credential_handles_two_way_cycle_without_exponential_walk(
+      self,
+  ):
+    """A two-way cyclic container terminates quickly instead of O(2^20)."""
+    cyc: list[Any] = []
+    cyc.extend([cyc, cyc])
+
+    assert not _callback_helpers.holds_credential(cyc)
+
+  def test_colon_namespaced_keys_redact_secret_before_or_after_colon(self):
+    """Redacts colon-separated keys with secrets before or after ':'."""
+    plugin = DebugLoggingPlugin()
+
+    result = plugin._safe_serialize({
+        "api_key:prod": _SENTINEL_CLIENT_SECRET,
+        "secret:stripe": _SENTINEL_CLIENT_SECRET,
+        "password:db": _SENTINEL_CLIENT_SECRET,
+        "access_token:prod": _SENTINEL_ACCESS_TOKEN,
+        "a2a:token": _SENTINEL_ACCESS_TOKEN,
+        "user:api_key:prod": _SENTINEL_CLIENT_SECRET,
+        "service:status": "ok",
+        "app:prompt_token_count": 42,
+    })
+
+    for key in (
+        "api_key:prod",
+        "secret:stripe",
+        "password:db",
+        "access_token:prod",
+        "a2a:token",
+        "user:api_key:prod",
+    ):
+      assert result[key] == "[REDACTED]"
+    assert result["service:status"] == "ok"
+    assert result["app:prompt_token_count"] == 42
+
+  def test_safe_serialize_redacts_excluded_credential_serializers_dataclasses_and_mappings(
+      self,
+  ):
+    """Redacts excluded-cred serializers, dataclasses, and mappings."""
+    cred = AuthCredential(
+        auth_type=AuthCredentialTypes.OAUTH2,
+        oauth2=OAuth2Auth(client_id="cid", access_token=_SENTINEL_ACCESS_TOKEN),
+        opaque_extra="DEBUG-OPAQUE-EXTRA-SECRET",
+    )
+
+    class _FieldEmitsExcluded(BaseModel):
+      hidden: AuthCredential = Field(exclude=True)
+      label: str = "x"
+
+      @field_serializer("label")
+      def _ser_label(self, _: str) -> dict[str, Any]:
+        return self.hidden.model_dump()
+
+    class _ExcludedInner(BaseModel):
+      hidden: AuthCredential = Field(exclude=True)
+      label: str = "inner-ok"
+
+    class _OuterEmitsExcluded(BaseModel):
+      inner: _ExcludedInner
+
+      @model_serializer
+      def _ser(self) -> dict[str, Any]:
+        return {"leaked": self.inner.hidden.model_dump()}
+
+    @dataclasses.dataclass
+    class _PlainDc:
+      api_key: str
+      cred: AuthCredential
+      label: str = "keep"
+      empty: str | None = None
+
+    @pydantic.dataclasses.dataclass
+    class _PydanticDc:
+      api_key: str
+      cred: AuthCredential
+      hidden: str = Field(default="EXCLUDED-DC-SECRET", exclude=True)
+      label: str = "keep"
+
+      @computed_field
+      @property
+      def broken(self) -> str:
+        raise RuntimeError("dc computed failure")
+
+    class _Carrier(BaseModel):
+      model_config = pydantic.ConfigDict(arbitrary_types_allowed=True)
+      dc: _PlainDc
+      pdc: _PydanticDc
+      mapping: Any
+
+    class _RaisingComputedModel(BaseModel):
+      label: str = "ok"
+
+      @computed_field
+      @property
+      def broken(self) -> str:
+        raise RuntimeError("model computed failure")
+
+    plugin = DebugLoggingPlugin()
+    field_out = plugin._safe_serialize(_FieldEmitsExcluded(hidden=cred))
+    assert field_out == {"label": "x"}
+    assert "DEBUG-OPAQUE-EXTRA-SECRET" not in str(field_out)
+    assert _SENTINEL_ACCESS_TOKEN not in str(field_out)
+
+    outer_out = plugin._safe_serialize(
+        _OuterEmitsExcluded(inner=_ExcludedInner(hidden=cred))
+    )
+    assert outer_out == {"inner": {"label": "inner-ok"}}
+    assert "DEBUG-OPAQUE-EXTRA-SECRET" not in str(outer_out)
+    assert _SENTINEL_ACCESS_TOKEN not in str(outer_out)
+
+    dc = _PlainDc(api_key="SECRET-DC-KEY", cred=cred)
+    pdc = _PydanticDc(api_key="SECRET-PDC-KEY", cred=cred)
+    ro_map = MappingProxyType(
+        {"api_key": "SECRET-MAP-KEY", "cred": cred, "ok": "keep"}
+    )
+    carrier_out = plugin._safe_serialize(
+        _Carrier(dc=dc, pdc=pdc, mapping=ro_map)
+    )
+    assert carrier_out == {
+        "dc": {
+            "api_key": "[REDACTED]",
+            "cred": "[REDACTED]",
+            "label": "keep",
+        },
+        "pdc": {
+            "api_key": "[REDACTED]",
+            "cred": "[REDACTED]",
+            "label": "keep",
+            "broken": "[REDACTED]",
+        },
+        "mapping": {
+            "api_key": "[REDACTED]",
+            "cred": "[REDACTED]",
+            "ok": "keep",
+        },
+    }
+    for secret in (
+        "SECRET-DC-KEY",
+        "SECRET-PDC-KEY",
+        "SECRET-MAP-KEY",
+        "EXCLUDED-DC-SECRET",
+        "DEBUG-OPAQUE-EXTRA-SECRET",
+        _SENTINEL_ACCESS_TOKEN,
+    ):
+      assert secret not in str(carrier_out)
+
+    raising_out = plugin._safe_serialize(_RaisingComputedModel())
+    assert raising_out == {"label": "ok", "broken": "[REDACTED]"}
+
   @pytest.mark.skipif(
       os.name == "nt", reason="POSIX file permissions differ on Windows"
   )
@@ -1071,7 +1436,7 @@ def _tool(name: str) -> BaseTool:
 
 
 def _node_event(
-    *, message_as_output: Optional[bool] = None, **fields: Any
+    *, message_as_output: bool | None = None, **fields: Any
 ) -> Event:
   """Returns an event of the workflow node at path `wf@1/step@2`."""
   return Event(
@@ -1632,3 +1997,92 @@ class TestDebugLoggingPluginToolResultErrors:
     ]
     assert [e["error_message"] for e in tool_errors] == ["quota exceeded"]
     assert "tool_response" not in entry_types
+
+
+class TestDebugLoggingPluginRunErrors:
+  """Tests for writing the trace of an invocation that raises."""
+
+  async def test_failed_run_writes_redacted_error_and_clears_state(
+      self, debug_output_file: Path
+  ) -> None:
+    """A failed run writes a redacted invocation_error and frees state."""
+
+    def raising_tool() -> str:
+      raise ValueError(f"bad key {_SENTINEL_PRIVATE_KEY}")
+
+    debug_plugin = DebugLoggingPlugin(output_path=str(debug_output_file))
+    runner = testing_utils.InMemoryRunner(
+        app=testing_utils.App(
+            name="test_app",
+            root_agent=LlmAgent(
+                name="agent",
+                model=testing_utils.MockModel.create(
+                    responses=[
+                        types.Part.from_function_call(
+                            name="raising_tool", args={}
+                        ),
+                    ]
+                ),
+                tools=[FunctionTool(raising_tool)],
+            ),
+            plugins=[debug_plugin],
+        )
+    )
+
+    with pytest.raises(ValueError, match="bad key"):
+      await runner.run_async("go")
+
+    assert not debug_plugin._invocation_states
+    raw = debug_output_file.read_text()
+    assert "sentinel-key-body" not in raw
+    [document] = yaml.safe_load_all(raw)
+    entry_types = [e["entry_type"] for e in document["entries"]]
+    assert entry_types[0] == "invocation_start"
+    assert entry_types[-2:] == ["session_state_snapshot", "invocation_error"]
+    assert document["entries"][-1]["data"] == {
+        "error_type": "ValueError",
+        "error_message": "bad key [REDACTED]",
+    }
+
+  async def test_error_after_trace_was_written_does_not_write_again(
+      self, debug_output_file: Path, caplog: pytest.LogCaptureFixture
+  ) -> None:
+    """An error after the trace was written does not write it again."""
+
+    class _AfterRunRaisingPlugin(BasePlugin):
+
+      def __init__(self) -> None:
+        super().__init__(name="after_run_raising")
+
+      @override
+      async def after_run_callback(
+          self, *, invocation_context: InvocationContext
+      ) -> None:
+        raise RuntimeError("after_run boom")
+
+    debug_plugin = DebugLoggingPlugin(output_path=str(debug_output_file))
+    runner = testing_utils.InMemoryRunner(
+        app=testing_utils.App(
+            name="test_app",
+            root_agent=LlmAgent(
+                name="agent",
+                model=testing_utils.MockModel.create(responses=["done"]),
+            ),
+            plugins=[debug_plugin, _AfterRunRaisingPlugin()],
+        )
+    )
+
+    with caplog.at_level(
+        logging.DEBUG,
+        logger="google_adk.google.adk.plugins.debug_logging_plugin",
+    ):
+      with pytest.raises(RuntimeError, match="after_run boom"):
+        await runner.run_async("go")
+
+    assert "skipping write" not in caplog.text
+    assert "not recording RuntimeError" in caplog.text
+    with open(debug_output_file, "r") as f:
+      documents = list(yaml.safe_load_all(f))
+    assert [d["entries"][-1]["entry_type"] for d in documents] == [
+        "invocation_end"
+    ]

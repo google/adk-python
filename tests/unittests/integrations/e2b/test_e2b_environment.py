@@ -15,6 +15,7 @@
 """Tests for E2BEnvironment."""
 
 import contextlib
+from pathlib import Path
 from unittest import mock
 
 from e2b import CommandExitException
@@ -89,10 +90,9 @@ async def test_close_kills_sandbox_and_is_idempotent(create_patch, sandbox):
 
 
 @pytest.mark.asyncio
-async def test_working_dir_requires_initialize():
+async def test_working_dir_is_known_before_initialize():
   env = E2BEnvironment()
-  with pytest.raises(RuntimeError):
-    _ = env.working_dir
+  assert env.working_dir == Path('/home/user')
 
 
 @pytest.mark.asyncio
@@ -291,3 +291,37 @@ async def test_lazy_recreate_when_expired(sandbox):
   assert create.await_count == 2
   assert env._sandbox is fresh
   expired.set_timeout.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    'path',
+    [
+        '../../etc/passwd',
+        '/home/user/../../etc/passwd',
+        '//home/user/../../etc/passwd',
+    ],
+)
+async def test_read_file_rejects_path_escape(create_patch, sandbox, path):
+  """Model-supplied '..' paths cannot resolve outside the sandbox home."""
+  env = E2BEnvironment()
+  await env.initialize()
+
+  with pytest.raises(ValueError, match='escapes working directory'):
+    await env.read_file(path)
+
+  sandbox.is_running.assert_not_awaited()
+  sandbox.files.read.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_read_file_normalizes_relative_path(create_patch, sandbox):
+  sandbox.files.read.return_value = b'x'
+  env = E2BEnvironment()
+  await env.initialize()
+
+  await env.read_file('sub/../notes.txt')
+
+  sandbox.files.read.assert_awaited_once_with(
+      '/home/user/notes.txt', format='bytes'
+  )

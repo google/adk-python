@@ -26,7 +26,6 @@ from collections.abc import Mapping
 from collections.abc import MutableMapping
 from typing import Any
 from typing import cast
-from typing import Optional
 import warnings
 
 from pydantic import BaseModel
@@ -48,8 +47,7 @@ _ACTIVE_NON_BLOCKING_TOOL_TASKS = 'active_non_blocking_tool_tasks'
 class ActiveBackgroundTool(BaseModel):
   """One tool call running in the background of a live invocation.
 
-  Streaming tools (async generators) and non-blocking tools are both tracked
-  with this model, one entry per function call.
+  Every live function call is tracked with this model, one entry per call.
   """
 
   model_config = ConfigDict(
@@ -64,14 +62,14 @@ class ActiveBackgroundTool(BaseModel):
   function_call_id: str
   """The id of the function call this entry runs."""
 
-  task: Optional[asyncio.Task[Any]]
+  task: asyncio.Task[Any] | None
   """The task running the tool call.
 
   ``None`` only after code cleared it through the deprecated
   ``InvocationContext.active_streaming_tools``.
   """
 
-  input_stream: Optional[LiveRequestQueue] = None
+  input_stream: LiveRequestQueue | None = None
   """The input stream the tool reads live requests from.
 
   Set only for tools that declare an ``input_stream: LiveRequestQueue``

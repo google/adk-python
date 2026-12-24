@@ -332,6 +332,25 @@ class TestInvocationContext:
     assert isinstance(ctx._abort_signal, asyncio.Event)
     assert ctx._abort_signal.is_set() is False
 
+  def test_parent_invocation_id_private_attr_and_model_copy(self):
+    """The parent invocation ID is private, excluded from fields, and copied."""
+    ctx = InvocationContext(
+        session_service=Mock(spec=BaseSessionService),
+        agent=Mock(spec=BaseAgent),
+        invocation_id='inv_child',
+        session=Mock(spec=Session, events=[]),
+    )
+    assert 'parent_invocation_id' not in InvocationContext.model_fields
+    assert '_parent_invocation_id' not in InvocationContext.model_fields
+    assert not hasattr(ctx, 'parent_invocation_id')
+    assert ctx._parent_invocation_id is None
+
+    ctx._parent_invocation_id = 'inv_parent'
+    shallow_copy = ctx.model_copy()
+    deep_copy = ctx.model_copy(deep=True)
+    assert shallow_copy._parent_invocation_id == 'inv_parent'
+    assert deep_copy._parent_invocation_id == 'inv_parent'
+
   def test_attach_abort_signal(self):
     """Attaching a caller-owned abort signal shares it across model_copy() instances."""
     custom_signal = asyncio.Event()
@@ -378,6 +397,30 @@ class TestInvocationContext:
     copied.abort()
     assert copied.is_aborted is True
     assert ctx.is_aborted is True
+
+  def test_abort_state_is_aborting_and_kept_events_shared_across_copies(self):
+    """Kept events and aborting status share state across context copies."""
+    ctx = InvocationContext(
+        session_service=Mock(spec=BaseSessionService),
+        agent=Mock(spec=BaseAgent),
+        invocation_id='inv_kept',
+        session=Mock(spec=Session, events=[]),
+    )
+    shallow = ctx.model_copy()
+    deep = ctx.model_copy(deep=True)
+    ev1 = Event(invocation_id='inv_kept', author='a')
+    ev2 = Event(invocation_id='inv_kept', author='b')
+
+    shallow._abort_state.record_kept_event(ev1)
+    deep._abort_state.record_kept_event(ev2)
+    assert ctx._abort_state.drain_kept_events() == [ev1, ev2]
+    assert shallow._abort_state.drain_kept_events() == []
+
+    assert ctx._abort_state.is_aborting is False
+    ctx._abort_state.root_task = Mock(cancelling=Mock(return_value=1))
+    assert deep._abort_state.is_aborting is True
+    ctx._abort_state.root_task = None
+    assert ctx._abort_state.is_aborting is False
 
   async def test_model_copy_deep_with_running_async_generator(self):
     """Calling model_copy(deep=True) inside a running event loop with active async generators does not raise."""

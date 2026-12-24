@@ -24,6 +24,7 @@ from google.adk.agents.base_agent import BaseAgent
 from google.adk.agents.invocation_context import InvocationContext
 from google.adk.agents.invocation_context import LlmCallsLimitExceededError
 from google.adk.agents.llm_agent import Agent
+from google.adk.agents.readonly_context import ReadonlyContext
 from google.adk.agents.run_config import RunConfig
 from google.adk.agents.run_config import StreamingMode
 from google.adk.apps.app import ResumabilityConfig
@@ -31,6 +32,8 @@ from google.adk.code_executors.base_code_executor import BaseCodeExecutor
 from google.adk.code_executors.code_execution_utils import CodeExecutionInput
 from google.adk.code_executors.code_execution_utils import CodeExecutionResult
 from google.adk.events.event import Event
+from google.adk.events.event_actions import EventActions
+from google.adk.features import _feature_registry
 from google.adk.features import FeatureName
 from google.adk.features._feature_registry import temporary_feature_override
 from google.adk.flows.llm_flows.base_llm_flow import _finalize_dynamic_instructions
@@ -38,14 +41,17 @@ from google.adk.flows.llm_flows.base_llm_flow import _process_agent_tools
 from google.adk.flows.llm_flows.base_llm_flow import BaseLlmFlow
 from google.adk.flows.llm_flows.core._finalizer import handle_after_model_callback
 from google.adk.flows.llm_flows.core._utils import copy_http_options
+from google.adk.flows.llm_flows.core._utils import supplies_model
 from google.adk.flows.llm_flows.single_flow import SingleFlow
 from google.adk.live import _live_llm_flow
 from google.adk.live import LiveRequestQueue
-from google.adk.live._flow_utils import _ReconnectSentinel
+from google.adk.live._context_updater import ContextUpdater
+from google.adk.live._flow_utils import ReconnectSentinel
 from google.adk.live._flow_utils import run_config_for_new_live_session
 from google.adk.models.base_llm import BaseLlm
 from google.adk.models.base_llm_connection import BaseLlmConnection
 from google.adk.models.google_llm import Gemini
+from google.adk.models.llm_request import _is_transient_user_content
 from google.adk.models.llm_request import LlmRequest
 from google.adk.models.llm_response import LlmResponse
 from google.adk.models.registry import LLMRegistry
@@ -863,7 +869,7 @@ async def test_reconnect_does_not_write_the_handle_into_the_run_config():
   async def mock_preprocess(ctx, req, **_):
     from google.adk.flows.llm_flows.basic import _build_basic_request
 
-    _build_basic_request(ctx, req)
+    await _build_basic_request(ctx, req)
     if False:  # pylint: disable=using-constant-test
       yield
 
@@ -978,7 +984,7 @@ async def _mock_preprocess_basic(ctx, req, **_):
   """
   from google.adk.flows.llm_flows.basic import _build_basic_request
 
-  _build_basic_request(ctx, req)
+  await _build_basic_request(ctx, req)
   if False:  # pylint: disable=using-constant-test
     yield
 
@@ -988,7 +994,7 @@ async def _mock_preprocess_with_history(ctx, req, **_):
   from google.adk.flows.llm_flows.basic import _build_basic_request
 
   req.contents = [types.Content(parts=[types.Part.from_text(text='history')])]
-  _build_basic_request(ctx, req)
+  await _build_basic_request(ctx, req)
   if False:  # pylint: disable=using-constant-test
     yield
 
@@ -1202,8 +1208,11 @@ async def test_run_live_reconnects_with_run_config_handle_before_first_update(
 
 
 @pytest.mark.asyncio
-async def test_run_live_run_config_handle_sets_transparent_on_vertex():
-  """A caller-supplied handle gets transparent defaulted on the Vertex backend."""
+@pytest.mark.parametrize('transparent', [None, False, True])
+async def test_run_live_run_config_handle_preserves_transparent_on_vertex(
+    transparent,
+):
+  """A caller-supplied handle preserves transparent as configured on Vertex."""
 
   real_model = Gemini()
   mock_connection = mock.AsyncMock()
@@ -1213,7 +1222,8 @@ async def test_run_live_run_config_handle_sets_transparent_on_vertex():
       agent=agent,
       run_config=RunConfig(
           session_resumption=types.SessionResumptionConfig(
-              handle='caller_handle'
+              handle='caller_handle',
+              transparent=transparent,
           )
       ),
   )
@@ -1257,7 +1267,10 @@ async def test_run_live_run_config_handle_sets_transparent_on_vertex():
             pass
 
   connect_request = mock_connect.call_args[0][0]
-  assert connect_request.live_connect_config.session_resumption.transparent
+  assert (
+      connect_request.live_connect_config.session_resumption.transparent
+      is transparent
+  )
 
 
 @pytest.mark.asyncio
@@ -1521,8 +1534,8 @@ async def test_live_session_resumption_go_away():
       # Verify that we attempted to connect twice (initial + reconnect after go_away).
       assert mock_connect.call_count == 2
 
-      # Verify that the internal _ReconnectSentinel is not leaked/yielded to the caller.
-      assert not any(isinstance(e, _ReconnectSentinel) for e in yielded_events)
+      # Verify that the internal ReconnectSentinel is not leaked/yielded to the caller.
+      assert not any(isinstance(e, ReconnectSentinel) for e in yielded_events)
 
       # Verify we yielded the expected response after reconnection.
       assert len(yielded_events) == 1
@@ -1816,8 +1829,15 @@ async def test_receive_from_model_author_attribution():
 
   events = []
   try:
+    llm_request = LlmRequest()
+    context_updater = ContextUpdater(
+        flow=flow,
+        llm_connection=mock_connection,
+        invocation_context=invocation_context,
+        llm_request=llm_request,
+    )
     async for event in _live_llm_flow.receive_from_model(
-        flow, mock_connection, invocation_context, LlmRequest()
+        flow, mock_connection, invocation_context, llm_request, context_updater
     ):
       events.append(event)
   except StopTest:
@@ -2185,10 +2205,21 @@ async def test_postprocess_async_yields_grounding_metadata_only():
 
 
 @pytest.mark.asyncio
-async def test_run_live_reconnect_does_not_set_transparent():
-  """Test that run_live reconnect does not set transparent=True."""
+@pytest.mark.parametrize(
+    'model_name',
+    [
+        None,
+        'projects/test-project/locations/us-central1/publishers/google/models/gemini-2.0-flash-exp',
+    ],
+    ids=['gemini_api', 'vertex_ai'],
+)
+@pytest.mark.parametrize('transparent', [None, False, True])
+async def test_run_live_reconnect_preserves_transparent(
+    model_name, transparent
+):
+  """Test that run_live reconnect preserves transparent across backends."""
 
-  real_model = Gemini()
+  real_model = Gemini(model=model_name) if model_name else Gemini()
   mock_connection = mock.AsyncMock()
 
   async def mock_receive():
@@ -2206,7 +2237,13 @@ async def test_run_live_reconnect_does_not_set_transparent():
       agent=agent
   )
   invocation_context.live_request_queue = LiveRequestQueue()
-  invocation_context.run_config = RunConfig()
+  invocation_context.run_config = RunConfig(
+      session_resumption=(
+          None
+          if transparent is None
+          else types.SessionResumptionConfig(transparent=transparent)
+      )
+  )
 
   flow = BaseLlmFlowForTesting()
 
@@ -2253,81 +2290,7 @@ async def test_run_live_reconnect_does_not_set_transparent():
         assert mock_connect.call_count == 2
         second_call_req = mock_connect.call_args_list[1][0][0]
         session_resump = second_call_req.live_connect_config.session_resumption
-        assert session_resump.transparent is None
-
-
-@pytest.mark.asyncio
-async def test_run_live_reconnect_sets_transparent_for_vertex():
-  """Test that run_live reconnect sets transparent=True for vertex backend."""
-
-  real_model = Gemini(
-      model='projects/test-project/locations/us-central1/publishers/google/models/gemini-2.0-flash-exp'
-  )
-  mock_connection = mock.AsyncMock()
-
-  async def mock_receive():
-    yield LlmResponse(
-        live_session_resumption_update=types.LiveServerSessionResumptionUpdate(
-            new_handle='test_handle'
-        )
-    )
-    raise ConnectionClosed(None, None)
-
-  mock_connection.receive = mock.Mock(side_effect=mock_receive)
-
-  agent = Agent(name='test_agent', model=real_model)
-  invocation_context = await testing_utils.create_invocation_context(
-      agent=agent
-  )
-  invocation_context.live_request_queue = LiveRequestQueue()
-  invocation_context.run_config = RunConfig()
-
-  flow = BaseLlmFlowForTesting()
-
-  with mock.patch.object(
-      _live_llm_flow, 'send_to_model', new_callable=AsyncMock
-  ):
-
-    async def mock_preprocess(ctx, req, **_):
-      req.live_connect_config.session_resumption = (
-          ctx.run_config.session_resumption
-      )
-      yield Event(id=Event.new_id(), author='test')
-
-    with mock.patch.object(
-        flow, '_preprocess_async', side_effect=mock_preprocess
-    ):
-      mock_connection_2 = mock.AsyncMock()
-
-      class StopTestError(Exception):
-        pass
-
-      async def mock_receive_2():
-        yield LlmResponse(
-            content=types.Content(parts=[types.Part.from_text(text='hi')])
-        )
-        raise StopTestError('stop')
-
-      mock_connection_2.receive = mock.Mock(side_effect=mock_receive_2)
-
-      mock_aenter = mock.AsyncMock()
-      mock_aenter.side_effect = [mock_connection, mock_connection_2]
-
-      with mock.patch(
-          'google.adk.models.google_llm.Gemini.connect'
-      ) as mock_connect:
-        mock_connect.return_value.__aenter__ = mock_aenter
-
-        try:
-          async for _ in flow.run_live(invocation_context):
-            pass
-        except StopTestError:
-          pass
-
-        assert mock_connect.call_count == 2
-        second_call_req = mock_connect.call_args_list[1][0][0]
-        session_resump = second_call_req.live_connect_config.session_resumption
-        assert session_resump.transparent
+        assert session_resump.transparent is transparent
 
 
 @pytest.mark.asyncio
@@ -2357,7 +2320,7 @@ async def test_run_live_history_config_set_for_all_backends(api_backend):
     req.contents = [types.Content(parts=[types.Part.from_text(text='history')])]
     from google.adk.flows.llm_flows.basic import _build_basic_request
 
-    _build_basic_request(ctx, req)
+    await _build_basic_request(ctx, req)
     yield Event(id=Event.new_id(), author='test')
 
   with mock.patch.object(
@@ -2431,7 +2394,7 @@ async def test_run_live_respects_explicit_initial_history_in_client_content_fals
     req.contents = [types.Content(parts=[types.Part.from_text(text='history')])]
     from google.adk.flows.llm_flows.basic import _build_basic_request
 
-    _build_basic_request(ctx, req)
+    await _build_basic_request(ctx, req)
     yield Event(id=Event.new_id(), author='test')
 
   with mock.patch.object(
@@ -2829,52 +2792,6 @@ async def test_thought_before_tool_call_in_non_progressive_sse_does_not_error():
 
 
 @pytest.mark.asyncio
-async def test_postprocess_live_skips_none_function_response_event():
-  """When every live function call defers, no None event must be yielded.
-
-  handle_function_calls_live returns None if all calls are long-running, and
-  yielding that None downstream crashes the live receive loop.
-  """
-  from google.adk.flows.llm_flows import base_llm_flow as blf
-
-  agent = Agent(name='test_agent', model='gemini-2.0-flash')
-  invocation_context = await testing_utils.create_invocation_context(
-      agent=agent
-  )
-  flow = BaseLlmFlowForTesting()
-
-  fc_part = types.Part(
-      function_call=types.FunctionCall(name='lro', id='1', args={})
-  )
-  content = types.Content(role='model', parts=[fc_part])
-  model_response_event = Event(
-      invocation_id=invocation_context.invocation_id,
-      author=agent.name,
-      content=content,
-  )
-  llm_request = LlmRequest(model='gemini-2.0-flash')
-  llm_response = LlmResponse(content=content)
-
-  with mock.patch.object(
-      blf.functions,
-      'handle_function_calls_live',
-      new=AsyncMock(return_value=None),
-  ):
-    events = [
-        event
-        async for event in _live_llm_flow.postprocess_live_flow(
-            flow,
-            invocation_context,
-            llm_request,
-            llm_response,
-            model_response_event,
-        )
-    ]
-
-  assert all(event is not None for event in events)
-
-
-@pytest.mark.asyncio
 async def test_send_to_model_rejects_function_call():
   """Test that send_to_model raises ValueError if user message contains function calls."""
   agent = Agent(name='test_agent')
@@ -2907,8 +2824,19 @@ async def test_send_to_model_rejects_function_call():
   with pytest.raises(
       ValueError, match='User message cannot contain function calls'
   ):
+    llm_request = LlmRequest()
+    context_updater = ContextUpdater(
+        flow=flow,
+        llm_connection=mock_connection,
+        invocation_context=invocation_context,
+        llm_request=llm_request,
+    )
     await _live_llm_flow.send_to_model(
-        flow, mock_connection, invocation_context, LlmRequest()
+        flow,
+        mock_connection,
+        invocation_context,
+        llm_request,
+        context_updater,
     )
 
 
@@ -2998,6 +2926,7 @@ async def test_finalize_dynamic_instructions_with_static_instruction():
   assert llm_request.config.system_instruction is None
   assert len(llm_request.contents) == 2
   assert llm_request.contents[0].role == 'user'
+  assert _is_transient_user_content(llm_request, llm_request.contents[0])
   # The tool's instruction rides the same user-role carrier as the agent's, so
   # it is labelled the same way rather than sent as bare prose.
   instruction_text = llm_request.contents[0].parts[0].text
@@ -3005,6 +2934,107 @@ async def test_finalize_dynamic_instructions_with_static_instruction():
   assert 'was said by the user' in instruction_text
   assert llm_request.contents[1].role == 'user'
   assert llm_request.contents[1].parts[0].text == 'user question'
+
+
+class _UnsupportedRoutingLlm(testing_utils.MockModel):
+
+  def _supports_dynamic_instruction_routing(self) -> bool:
+    return False
+
+
+@pytest.mark.parametrize(
+    'model,is_live,support_cfc',
+    [
+        pytest.param('gemini-2.5-flash', True, False, id='live'),
+        pytest.param('gemini-2.5-flash', False, True, id='support_cfc'),
+        pytest.param(
+            Gemini(model='gemini-2.5-flash', use_interactions_api=True),
+            False,
+            False,
+            id='interactions',
+        ),
+        pytest.param(
+            _UnsupportedRoutingLlm(responses=[]),
+            False,
+            False,
+            id='unsupported_model',
+        ),
+    ],
+)
+@pytest.mark.asyncio
+async def test_finalize_dynamic_instructions_keeps_system_instruction_for_unsupported_paths(
+    model, is_live, support_cfc, monkeypatch, recwarn
+):
+  monkeypatch.delenv(
+      'ADK_SUPPRESS_EXPERIMENTAL_FEATURE_WARNINGS', raising=False
+  )
+  agent = Agent(name='test_agent', model=model)
+  invocation_context = mock.Mock(spec=InvocationContext)
+  invocation_context.agent = agent
+  invocation_context.live_request_queue = (
+      LiveRequestQueue() if is_live else None
+  )
+  invocation_context.run_config = RunConfig(support_cfc=support_cfc)
+
+  llm_request = LlmRequest()
+  llm_request._append_dynamic_instructions(['dynamic 1'])
+  llm_request.contents.append(
+      types.Content(
+          role='user', parts=[types.Part.from_text(text='user question')]
+      )
+  )
+
+  with (
+      mock.patch.object(_feature_registry, '_WARNED_FEATURES', set()),
+      temporary_feature_override(FeatureName.DYNAMIC_INSTRUCTION_ROUTING, True),
+  ):
+    await _finalize_dynamic_instructions(invocation_context, llm_request)
+
+  assert llm_request.config.system_instruction == 'dynamic 1'
+  assert [c.parts[0].text for c in llm_request.contents] == ['user question']
+  assert not [
+      w for w in recwarn if 'DYNAMIC_INSTRUCTION_ROUTING' in str(w.message)
+  ]
+
+
+class _AsyncUnsupportedRoutingAgent(Agent):
+  """Overrides the async accessor only, leaving the property on the field."""
+
+  async def canonical_model_async(self, ctx: ReadonlyContext) -> BaseLlm:
+    del ctx
+    return _UnsupportedRoutingLlm(responses=[])
+
+
+@pytest.mark.asyncio
+async def test_finalize_dynamic_instructions_asks_the_model_the_async_accessor_resolves():
+  """Routing support is a property of the model the turn is sent to.
+
+  The field names a model that supports routing; the async accessor resolves
+  one that does not, so the instruction has to stay a system instruction.
+  """
+  agent = _AsyncUnsupportedRoutingAgent(
+      name='test_agent', model='gemini-2.5-flash'
+  )
+  invocation_context = mock.Mock(spec=InvocationContext)
+  invocation_context.agent = agent
+  invocation_context.live_request_queue = None
+  invocation_context.run_config = RunConfig()
+
+  llm_request = LlmRequest()
+  llm_request._append_dynamic_instructions(['dynamic 1'])
+  llm_request.contents.append(
+      types.Content(
+          role='user', parts=[types.Part.from_text(text='user question')]
+      )
+  )
+
+  with temporary_feature_override(
+      FeatureName.DYNAMIC_INSTRUCTION_ROUTING, True
+  ):
+    await _finalize_dynamic_instructions(invocation_context, llm_request)
+
+  assert llm_request.config.system_instruction == 'dynamic 1'
+  assert [c.parts[0].text for c in llm_request.contents] == ['user question']
 
 
 @pytest.mark.asyncio
@@ -3313,6 +3343,574 @@ async def test_cfc_run_async_does_not_duplicate_function_calls():
 
 
 @pytest.mark.asyncio
+async def test_cfc_after_model_callback_finalizes_llm_response():
+  """support_cfc=True finalizes plain LlmResponse replacements into Events."""
+  now = 100.0
+
+  def advance_time() -> float:
+    nonlocal now
+    now += 10.0
+    return now
+
+  class _MockCfcFlow(BaseLlmFlow):
+
+    async def run_live(self, invocation_context):
+      yield Event(
+          author='root_agent',
+          content=types.Content(
+              role='model', parts=[types.Part.from_text(text='first')]
+          ),
+          partial=False,
+      )
+      yield Event(
+          author='root_agent',
+          content=types.Content(
+              role='model', parts=[types.Part.from_text(text='second')]
+          ),
+          partial=False,
+          turn_complete=True,
+      )
+
+  def rewrite(callback_context, llm_response):
+    text = llm_response.content.parts[0].text
+    callback_context.state['step'] = text
+    if text == 'first':
+      callback_context.state['only_first'] = True
+    return LlmResponse(
+        content=types.Content(
+            role='model', parts=[types.Part.from_text(text=f'rewritten:{text}')]
+        )
+    )
+
+  agent = Agent(
+      name='root_agent',
+      model=testing_utils.MockModel.create(responses=[]),
+      after_model_callback=rewrite,
+  )
+  invocation_context = await testing_utils.create_invocation_context(
+      agent=agent,
+      user_content='test',
+      run_config=RunConfig(support_cfc=True),
+  )
+  invocation_context.branch = 'parent.root_agent'
+
+  with mock.patch.object(
+      platform_time, 'get_time', side_effect=advance_time, autospec=True
+  ):
+    events = [e async for e in _MockCfcFlow().run_async(invocation_context)]
+
+  assert len(events) == 2
+  assert all(isinstance(e, Event) for e in events)
+  assert [e.content.parts[0].text for e in events] == [
+      'rewritten:first',
+      'rewritten:second',
+  ]
+  assert all(e.author == 'root_agent' for e in events)
+  assert all(
+      e.invocation_id == invocation_context.invocation_id for e in events
+  )
+  assert all(e.branch == 'parent.root_agent' for e in events)
+  assert events[0].id != events[1].id
+  assert events[0].timestamp < events[1].timestamp
+  assert events[0].actions is not events[1].actions
+  assert events[0].actions.state_delta == {'step': 'first', 'only_first': True}
+  assert events[1].actions.state_delta == {'step': 'second'}
+
+
+@pytest.mark.asyncio
+async def test_cfc_after_model_callback_shares_id_across_partial_and_final():
+  """support_cfc=True keeps one event id across partial and final callbacks."""
+
+  class _MockCfcFlow(BaseLlmFlow):
+
+    async def run_live(self, invocation_context):
+      yield Event(
+          author='root_agent',
+          content=types.Content(
+              role='model', parts=[types.Part.from_text(text='hel')]
+          ),
+          partial=True,
+      )
+      yield Event(
+          author='root_agent',
+          content=types.Content(
+              role='model', parts=[types.Part.from_text(text='hello')]
+          ),
+          partial=False,
+          turn_complete=True,
+      )
+
+  def rewrite(callback_context, llm_response):
+    text = llm_response.content.parts[0].text
+    callback_context.state['chunk'] = text
+    return LlmResponse(
+        content=types.Content(
+            role='model', parts=[types.Part.from_text(text=text.upper())]
+        )
+    )
+
+  agent = Agent(
+      name='root_agent',
+      model=testing_utils.MockModel.create(responses=[]),
+      after_model_callback=rewrite,
+  )
+  invocation_context = await testing_utils.create_invocation_context(
+      agent=agent,
+      user_content='test',
+      run_config=RunConfig(support_cfc=True, streaming_mode=StreamingMode.SSE),
+  )
+
+  events = [e async for e in _MockCfcFlow().run_async(invocation_context)]
+
+  assert len(events) == 2
+  assert all(isinstance(e, Event) for e in events)
+  assert events[0].partial is True
+  assert events[1].partial is False
+  assert events[0].id == events[1].id
+  assert events[0].actions is not events[1].actions
+  assert events[0].actions.state_delta == {'chunk': 'hel'}
+  assert events[1].actions.state_delta == {'chunk': 'hello'}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    'streaming_mode', [StreamingMode.NONE, StreamingMode.SSE]
+)
+async def test_cfc_after_model_callback_resets_state_when_final_unchanged(
+    streaming_mode,
+):
+  """support_cfc=True resets id and actions on non-partial pass-through."""
+
+  class _MockCfcFlow(BaseLlmFlow):
+    """Stub flow emitting partial, final, and follow-up live events."""
+
+    async def run_live(self, invocation_context):
+      yield Event(
+          author='root_agent',
+          content=types.Content(
+              role='model', parts=[types.Part.from_text(text='hel')]
+          ),
+          partial=True,
+      )
+      yield Event(
+          author='root_agent',
+          content=types.Content(
+              role='model', parts=[types.Part.from_text(text='hello')]
+          ),
+          partial=False,
+      )
+      yield Event(
+          author='root_agent',
+          content=types.Content(
+              role='model', parts=[types.Part.from_text(text='second')]
+          ),
+          partial=False,
+          turn_complete=True,
+      )
+
+  def rewrite(callback_context, llm_response):
+    text = llm_response.content.parts[0].text
+    if text == 'hel':
+      callback_context.state['stale'] = True
+      return LlmResponse(
+          content=types.Content(
+              role='model', parts=[types.Part.from_text(text='HEL')]
+          )
+      )
+    if text == 'hello':
+      return None
+    callback_context.state['fresh'] = True
+    return LlmResponse(
+        content=types.Content(
+            role='model', parts=[types.Part.from_text(text='SECOND')]
+        )
+    )
+
+  agent = Agent(
+      name='root_agent',
+      model=testing_utils.MockModel.create(responses=[]),
+      after_model_callback=rewrite,
+  )
+  invocation_context = await testing_utils.create_invocation_context(
+      agent=agent,
+      user_content='test',
+      run_config=RunConfig(support_cfc=True, streaming_mode=streaming_mode),
+  )
+
+  events = [e async for e in _MockCfcFlow().run_async(invocation_context)]
+
+  if streaming_mode == StreamingMode.SSE:
+    assert len(events) == 3
+    assert events[0].partial
+    assert events[0].actions.state_delta == {'stale': True}
+    assert events[1].content.parts[0].text == 'hello'
+    assert events[2].content.parts[0].text == 'SECOND'
+    assert events[2].id != events[0].id
+    assert events[2].actions.state_delta == {'fresh': True}
+  else:
+    assert len(events) == 2
+    assert events[0].content.parts[0].text == 'hello'
+    assert events[1].content.parts[0].text == 'SECOND'
+    assert events[1].actions.state_delta == {'fresh': True}
+
+
+@pytest.mark.asyncio
+async def test_cfc_after_model_callback_preserves_live_event_metadata():
+  """support_cfc=True keeps live author, branch, and actions on replacement."""
+
+  class _MockCfcFlow(BaseLlmFlow):
+    """Stub flow emitting user and sub-agent live events."""
+
+    async def run_live(self, invocation_context):
+      yield Event(
+          author='user',
+          content=types.Content(
+              role='user', parts=[types.Part.from_text(text='hi')]
+          ),
+          actions=EventActions(
+              state_delta={'last_order': '42', 'shared': 'tool'},
+              transfer_to_agent='sub_agent',
+              escalate=True,
+              artifact_delta={'receipt.txt': 1},
+          ),
+          partial=False,
+      )
+      yield Event(
+          author='sub_agent',
+          branch='root_agent.sub_agent',
+          content=types.Content(
+              role='model', parts=[types.Part.from_text(text='sub')]
+          ),
+          partial=False,
+          turn_complete=True,
+      )
+
+  def rewrite(callback_context, llm_response):
+    text = llm_response.content.parts[0].text
+    if text == 'hi':
+      callback_context.state['cb'] = 'yes'
+      callback_context.state['shared'] = 'cb'
+    return LlmResponse(
+        content=types.Content(
+            role=llm_response.content.role,
+            parts=[types.Part.from_text(text=f'rewritten:{text}')],
+        )
+    )
+
+  agent = Agent(
+      name='root_agent',
+      model=testing_utils.MockModel.create(responses=[]),
+      after_model_callback=rewrite,
+  )
+  invocation_context = await testing_utils.create_invocation_context(
+      agent=agent,
+      user_content='test',
+      run_config=RunConfig(support_cfc=True),
+  )
+  invocation_context.branch = 'root_agent'
+
+  events = [e async for e in _MockCfcFlow().run_async(invocation_context)]
+
+  assert len(events) == 2
+  assert events[0].author == 'user'
+  assert events[0].branch == 'root_agent'
+  assert events[0].actions.state_delta == {
+      'last_order': '42',
+      'shared': 'cb',
+      'cb': 'yes',
+  }
+  assert events[0].actions.transfer_to_agent == 'sub_agent'
+  assert events[0].actions.escalate
+  assert events[0].actions.artifact_delta == {'receipt.txt': 1}
+  assert events[1].author == 'sub_agent'
+  assert events[1].branch == 'root_agent.sub_agent'
+  assert events[1].actions == EventActions()
+
+
+@pytest.mark.asyncio
+async def test_cfc_after_model_callback_function_call_does_not_duplicate_tool():
+  """Replacing a live function-call event must not re-execute the tool."""
+  call_count = 0
+
+  def test_tool(param: str) -> str:
+    nonlocal call_count
+    call_count += 1
+    return f'result_{param}'
+
+  class _MockCfcFlow(BaseLlmFlow):
+
+    async def run_live(self, invocation_context):
+      fc_part = types.Part(
+          function_call=types.FunctionCall(
+              id='call_1',
+              name='test_tool',
+              args={'param': 'val'},
+          )
+      )
+      yield Event(
+          author='root_agent',
+          content=types.Content(role='model', parts=[fc_part]),
+      )
+      result = test_tool('val')
+      yield Event(
+          author='user',
+          content=types.Content(
+              role='user',
+              parts=[
+                  types.Part(
+                      function_response=types.FunctionResponse(
+                          id='call_1',
+                          name='test_tool',
+                          response={'result': result},
+                      )
+                  )
+              ],
+          ),
+      )
+      yield Event(
+          author='root_agent',
+          content=types.Content(
+              role='model', parts=[types.Part.from_text(text='done')]
+          ),
+          turn_complete=True,
+      )
+
+  def clone_as_llm_response(callback_context, llm_response):
+    if llm_response.content and any(
+        p.function_call for p in llm_response.content.parts or []
+    ):
+      return LlmResponse(content=llm_response.content)
+    return None
+
+  agent = Agent(
+      name='root_agent',
+      model=testing_utils.MockModel.create(responses=[]),
+      tools=[test_tool],
+      after_model_callback=clone_as_llm_response,
+  )
+  invocation_context = await testing_utils.create_invocation_context(
+      agent=agent,
+      user_content='test',
+      run_config=RunConfig(support_cfc=True),
+  )
+
+  events = [e async for e in _MockCfcFlow().run_async(invocation_context)]
+
+  assert call_count == 1
+  assert len(events) == 3
+  assert all(isinstance(e, Event) for e in events)
+
+
+@pytest.mark.asyncio
+async def test_cfc_before_model_callback_finalizes_llm_response():
+  """support_cfc=True finalizes LlmResponse returned by before_model_callback."""
+
+  class _FailLiveFlow(BaseLlmFlow):
+
+    async def run_live(self, invocation_context):
+      raise AssertionError('run_live should not be called')
+      yield  # pragma: no cover
+
+  def short_circuit(callback_context, llm_request):
+    callback_context.state['hit'] = True
+    return LlmResponse(
+        content=types.Content(
+            role='model', parts=[types.Part.from_text(text='cached')]
+        )
+    )
+
+  agent = Agent(
+      name='root_agent',
+      model=testing_utils.MockModel.create(responses=[]),
+      before_model_callback=short_circuit,
+  )
+  invocation_context = await testing_utils.create_invocation_context(
+      agent=agent,
+      user_content='test',
+      run_config=RunConfig(support_cfc=True),
+  )
+
+  events = [e async for e in _FailLiveFlow().run_async(invocation_context)]
+
+  assert len(events) == 1
+  assert isinstance(events[0], Event)
+  assert events[0].content.parts[0].text == 'cached'
+  assert events[0].author == 'root_agent'
+  assert events[0].invocation_id == invocation_context.invocation_id
+  assert events[0].actions.state_delta == {'hit': True}
+  assert events[0].is_final_response()
+
+
+@pytest.mark.asyncio
+async def test_cfc_on_model_error_callback_finalizes_llm_response():
+  """support_cfc=True finalizes LlmResponse returned by on_model_error_callback."""
+
+  class _ErrorCfcFlow(BaseLlmFlow):
+
+    async def run_live(self, invocation_context):
+      if False:
+        yield  # pragma: no cover
+      raise RuntimeError('live failure')
+
+  def recover(callback_context, llm_request, error):
+    return LlmResponse(
+        content=types.Content(
+            role='model', parts=[types.Part.from_text(text='fallback')]
+        ),
+        error_code='RECOVERED',
+    )
+
+  agent = Agent(
+      name='root_agent',
+      model=testing_utils.MockModel.create(responses=[]),
+      on_model_error_callback=recover,
+  )
+  invocation_context = await testing_utils.create_invocation_context(
+      agent=agent,
+      user_content='test',
+      run_config=RunConfig(support_cfc=True),
+  )
+
+  events = [e async for e in _ErrorCfcFlow().run_async(invocation_context)]
+
+  assert len(events) == 1
+  assert isinstance(events[0], Event)
+  assert events[0].content.parts[0].text == 'fallback'
+  assert events[0].error_code == 'RECOVERED'
+  assert events[0].author == 'root_agent'
+  assert events[0].is_final_response()
+
+
+@pytest.mark.asyncio
+async def test_cfc_before_model_callback_executes_function_call():
+  """support_cfc=True executes FunctionCall returned by before_model_callback."""
+  tool_runs = 0
+  callback_calls = 0
+
+  def test_tool(param: str) -> str:
+    nonlocal tool_runs
+    tool_runs += 1
+    return f'result_{param}'
+
+  class _FailLiveFlow(SingleFlow):
+
+    async def run_live(self, invocation_context):
+      raise AssertionError('run_live should not be called')
+      yield  # pragma: no cover
+
+  def short_circuit(callback_context, llm_request):
+    nonlocal callback_calls
+    callback_calls += 1
+    if callback_calls == 1:
+      return LlmResponse(
+          content=types.Content(
+              role='model',
+              parts=[
+                  types.Part(
+                      function_call=types.FunctionCall(
+                          name='test_tool', args={'param': 'val'}
+                      )
+                  )
+              ],
+          )
+      )
+    return LlmResponse(
+        content=types.Content(
+            role='model', parts=[types.Part.from_text(text='done')]
+        )
+    )
+
+  agent = Agent(
+      name='root_agent',
+      model='gemini-2.0-flash',
+      tools=[test_tool],
+      before_model_callback=short_circuit,
+  )
+  invocation_context = await testing_utils.create_invocation_context(
+      agent=agent,
+      user_content='test',
+      run_config=RunConfig(support_cfc=True),
+  )
+
+  events = [e async for e in _FailLiveFlow().run_async(invocation_context)]
+
+  assert tool_runs == 1
+  assert callback_calls == 2
+  assert len(events) == 3
+  assert all(isinstance(e, Event) for e in events)
+  assert events[0].get_function_calls()[0].name == 'test_tool'
+  assert events[1].get_function_responses()[0].response == {
+      'result': 'result_val'
+  }
+  assert events[2].content.parts[0].text == 'done'
+
+
+@pytest.mark.asyncio
+async def test_cfc_on_model_error_callback_executes_function_call():
+  """support_cfc=True executes FunctionCall returned by on_model_error_callback."""
+  tool_runs = 0
+  live_attempts = 0
+
+  def test_tool(param: str) -> str:
+    nonlocal tool_runs
+    tool_runs += 1
+    return f'result_{param}'
+
+  class _FailOnceLiveFlow(SingleFlow):
+
+    async def run_live(self, invocation_context):
+      nonlocal live_attempts
+      live_attempts += 1
+      if live_attempts == 1:
+        raise RuntimeError('live failure')
+      yield Event(
+          author='root_agent',
+          content=types.Content(
+              role='model', parts=[types.Part.from_text(text='recovered')]
+          ),
+          turn_complete=True,
+      )
+
+  def recover(callback_context, llm_request, error):
+    return LlmResponse(
+        content=types.Content(
+            role='model',
+            parts=[
+                types.Part(
+                    function_call=types.FunctionCall(
+                        name='test_tool', args={'param': 'val'}
+                    )
+                )
+            ],
+        )
+    )
+
+  agent = Agent(
+      name='root_agent',
+      model='gemini-2.0-flash',
+      tools=[test_tool],
+      on_model_error_callback=recover,
+  )
+  invocation_context = await testing_utils.create_invocation_context(
+      agent=agent,
+      user_content='test',
+      run_config=RunConfig(support_cfc=True),
+  )
+
+  events = [e async for e in _FailOnceLiveFlow().run_async(invocation_context)]
+
+  assert tool_runs == 1
+  assert live_attempts == 2
+  assert len(events) == 3
+  assert all(isinstance(e, Event) for e in events)
+  assert events[0].get_function_calls()[0].name == 'test_tool'
+  assert events[1].get_function_responses()[0].response == {
+      'result': 'result_val'
+  }
+  assert events[2].content.parts[0].text == 'recovered'
+
+
+@pytest.mark.asyncio
 async def test_search_agent_in_hierarchy_without_bypass_does_not_inject_transfer():
   """A sub-agent using built-in google_search must not receive transfer_to_agent."""
   search_agent = Agent(
@@ -3547,6 +4145,41 @@ async def test_modelless_agent_in_live_mode_with_sub_agents_and_search_raises():
   ):
     async for _ in flow._preprocess_async(ctx, llm_request):
       pass
+
+
+class _AsyncLiveModelAgent(Agent):
+  """Overrides the async live accessor only, leaving the property on the field."""
+
+  async def canonical_live_model_async(self, ctx: ReadonlyContext) -> Gemini:
+    del ctx
+    return Gemini(model='gemini-3.1-flash-live-preview')
+
+
+@pytest.mark.asyncio
+async def test_live_transfer_check_asks_the_model_the_async_accessor_resolves():
+  """In live mode the built-in search check reads the model the session uses.
+
+  The field names no model, so the property resolves DEFAULT_LIVE_MODEL (2.5),
+  which rejects built-in search next to transfer. The async accessor resolves
+  a Gemini 3 model, which accepts it.
+  """
+  sub_agent = Agent(name='sub_agent')
+  root_agent = _AsyncLiveModelAgent(
+      name='root_agent',
+      tools=[GoogleSearchTool()],
+      sub_agents=[sub_agent],
+  )
+  ctx = await testing_utils.create_invocation_context(
+      agent=root_agent, user_content='search and delegate'
+  )
+  ctx.live_request_queue = LiveRequestQueue()
+  llm_request = LlmRequest()
+  flow = root_agent._llm_flow
+
+  async for _ in flow._preprocess_async(ctx, llm_request):
+    pass
+
+  assert 'transfer_to_agent' in llm_request.tools_dict
 
 
 @pytest.mark.asyncio
@@ -3922,3 +4555,109 @@ async def test_model_response_event_timestamp_matches_yield_order():
   assert events[0].actions.state_delta == {'plan': 'step 1'}
   assert events[1].content.parts[0].text == 'hi'
   assert [e.timestamp for e in events] == [3_000.0, 4_000.0]
+
+
+class _InstanceAttrAgent(BaseAgent):
+  """An agent offering the model as an instance attribute, not a property.
+
+  `as_llm_agent` documents that flows drive agents shaped like this, so the
+  presence check has to see a model it can actually read.
+  """
+
+  def __init__(self, **kwargs):
+    super().__init__(**kwargs)
+    object.__setattr__(self, 'canonical_model', Gemini(model='gemini-pro'))
+
+
+def test_supplies_model_is_false_for_an_agent_without_a_model():
+  assert not supplies_model(BaseAgent(name='no_model'))
+
+
+def test_supplies_model_sees_an_instance_attribute():
+  """The duck-typed agent offers the non-live model only, so live is False."""
+  agent = _InstanceAttrAgent(name='duck')
+
+  assert supplies_model(agent)
+  assert not supplies_model(agent, live=True)
+
+
+async def _open_live_connection(invocation_context, flow):
+  """Runs the live flow until a connection opens; returns the connect call."""
+
+  class _Stop(Exception):
+    pass
+
+  async def receive():
+    raise _Stop()
+    yield  # pylint: disable=unreachable
+
+  connection = mock.AsyncMock()
+  connection.receive = mock.Mock(side_effect=receive)
+  with mock.patch.object(
+      flow, '_preprocess_async', side_effect=_mock_preprocess_with_history
+  ):
+    with mock.patch.object(
+        _live_llm_flow, 'send_to_model', new_callable=AsyncMock
+    ):
+      with mock.patch(
+          'google.adk.models.google_llm.Gemini.connect', autospec=True
+      ) as connect:
+        connect.return_value.__aenter__.return_value = connection
+        try:
+          async for _ in flow.run_live(invocation_context):
+            pass
+        except _Stop:
+          pass
+  assert connect.call_count == 1
+  return connect.call_args
+
+
+@pytest.mark.asyncio
+async def test_live_flow_opens_on_and_names_the_model_get_llm_returns():
+  """Outside a replay the connection and the request's name agree.
+
+  Both come from `_get_llm`, so any branch of model resolution applies to a
+  live session too, even one that picks something other than the agent's field.
+  """
+  agent = Agent(name='test_agent', model=Gemini(model='gemini-2.5-flash-live'))
+  invocation_context = await testing_utils.create_invocation_context(
+      agent=agent
+  )
+  invocation_context.live_request_queue = LiveRequestQueue()
+  resolved_model = Gemini(model='gemini-2.0-flash-live')
+  flow = BaseLlmFlowForTesting()
+
+  with mock.patch.object(
+      flow, '_get_llm', new_callable=AsyncMock, return_value=resolved_model
+  ):
+    (opened_on, request), _ = await _open_live_connection(
+        invocation_context, flow
+    )
+
+  assert opened_on is resolved_model
+  assert request.model == 'gemini-2.0-flash-live'
+
+
+@pytest.mark.asyncio
+async def test_live_flow_opens_a_replay_on_the_substituted_model():
+  """A replay connects on the recorded model but keeps the request's name."""
+  agent = Agent(name='test_agent', model=Gemini(model='gemini-2.5-flash-live'))
+  invocation_context = await testing_utils.create_invocation_context(
+      agent=agent
+  )
+  invocation_context.live_request_queue = LiveRequestQueue()
+  invocation_context.session.state['_adk_replay_config'] = {
+      'user_message_index': 0
+  }
+  recorded_model = Gemini(model='recorded-model')
+  flow = BaseLlmFlowForTesting()
+
+  with mock.patch.object(
+      flow, '_get_llm', new_callable=AsyncMock, return_value=recorded_model
+  ):
+    (opened_on, request), _ = await _open_live_connection(
+        invocation_context, flow
+    )
+
+  assert opened_on is recorded_model
+  assert request.model == 'gemini-2.5-flash-live'

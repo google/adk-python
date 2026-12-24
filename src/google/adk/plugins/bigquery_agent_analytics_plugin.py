@@ -17,11 +17,13 @@ from __future__ import annotations
 import asyncio
 import atexit
 import base64
+import collections
 import collections.abc
 import concurrent.futures
 from concurrent.futures import Future as ConcurrentFuture
 from concurrent.futures import ThreadPoolExecutor
 import contextvars
+import copy
 import dataclasses
 from dataclasses import dataclass
 from dataclasses import field
@@ -49,6 +51,7 @@ os.environ.setdefault("GRPC_ENABLE_FORK_SUPPORT", "1")
 
 import random
 import re
+import sys
 import threading
 import time
 from types import CoroutineType
@@ -98,6 +101,7 @@ except ImportError as e:
 
   raise missing_extra("pyarrow", "bigquery-analytics") from e
 
+from . import _callback_helpers
 from ..agents.base_agent import BaseAgent
 from ..agents.callback_context import CallbackContext
 from ..models.llm_request import LlmRequest
@@ -105,6 +109,7 @@ from ..models.llm_response import LlmResponse
 from ..platform.thread import create_thread
 from ..tools.base_tool import BaseTool
 from ..tools.tool_context import ToolContext
+from ..utils._function_call_names import OAUTH_CREDENTIAL_STATE_PREFIX as _OAUTH_CREDENTIAL_STATE_PREFIX
 from ..utils._function_call_names import REQUEST_CONFIRMATION_FUNCTION_CALL_NAME
 from ..utils._function_call_names import REQUEST_EUC_FUNCTION_CALL_NAME
 from ..utils._function_call_names import REQUEST_INPUT_FUNCTION_CALL_NAME
@@ -127,6 +132,8 @@ from .base_plugin import BasePlugin
 if TYPE_CHECKING:
   from ..agents.invocation_context import InvocationContext
   from ..events.event import Event
+  from ..events.event_actions import EventActions
+  from ..models.cache_metadata import CacheMetadata
 
 # Defined elsewhere and still importable from this module.  The names of
 # _bigquery_agent_analytics_eval_sql were defined here: that module builds the
@@ -622,6 +629,7 @@ _GRPC_DEADLINE_EXCEEDED = 4
 _GRPC_NOT_FOUND = 5
 _GRPC_ALREADY_EXISTS = 6
 _GRPC_PERMISSION_DENIED = 7
+_GRPC_ABORTED = 10
 _GRPC_OUT_OF_RANGE = 11
 _GRPC_INTERNAL = 13
 _GRPC_UNAVAILABLE = 14
@@ -880,40 +888,19 @@ def _extract_tool_declarations(
   return tools
 
 
-_SENSITIVE_KEYS = frozenset({
-    "client_secret",
-    "access_token",
-    "refresh_token",
-    "id_token",
-    "api_key",
-    "password",
-    "private_key",
-    "proxy_authorization",
-    "google_access_id",
-    "sig",
-    "signature",
-    "token",
-    "secret",
-    "authorization",
-    "x_api_key",
-    "x_amz_credential",
-    "x_amz_signature",
-    "x_goog_credential",
-    "x_goog_security_token",
-    "x_goog_signature",
-})
-
 # Credentials commonly carried in signed URLs and HTTP error text.  These are
 # values rather than structured mapping keys in those two surfaces, so they
-# need an explicit bounded text/URI pass in addition to _SENSITIVE_KEYS.
-_SENSITIVE_TEXT_KEYS = _SENSITIVE_KEYS
+# need an explicit bounded text/URI pass in addition to SENSITIVE_KEYS.
+_SENSITIVE_TEXT_KEYS = _callback_helpers.SENSITIVE_KEYS
 _SENSITIVE_TEXT_KEY_RE = re.compile(
     r"(?i)(?P<prefix>(?<![A-Za-z0-9_-])(?:[\"'])?(?:"
     r"temp:[A-Za-z0-9_.-]+|"
+    + re.escape(_OAUTH_CREDENTIAL_STATE_PREFIX)
+    + r"[A-Za-z0-9_.-]+|"
     + "|".join(
         sorted(
             (
-                re.escape(key).replace("_", "[-_]")
+                re.escape(key).replace("_", "[-_]?")
                 for key in _SENSITIVE_TEXT_KEYS
             ),
             key=len,
@@ -921,33 +908,29 @@ _SENSITIVE_TEXT_KEY_RE = re.compile(
         )
     )
     + r")(?:[\"'])?\s*[:=]\s*)(?P<value>"
-    r'"(?:\\.|[^"\\])*"'
-    r"|'(?:\\.|[^'\\])*'"
+    r'"(?:\\.|[^"\\])*(?P<dq_close>")?'
+    r"|'(?:\\.|[^'\\])*(?P<sq_close>')?"
     r"|[^\s,;&}]+)"
 )
 _AUTH_HEADER_RE = re.compile(
-    r"(?im)(?P<prefix>\b(?:authorization|proxy-authorization|x-api-key|api-key)"
-    r"[ \t]*:[ \t]*)[^\r\n]*"
+    r"(?im)(?P<prefix>\b(?:authorization|proxy-authorization|x-api-key|api-key"
+    r"|set-cookie|cookie)[ \t]*:[ \t]*)[^\r\n]*"
 )
 _BEARER_TOKEN_RE = re.compile(
-    r"(?i)(?P<prefix>\bbearer\s+)(?!of(?:\s|$))[^\s,;]+"
+    r"(?i)(?P<prefix>\bbearer\s+)(?!of(?:\s|$))"
+    r"(?P<value>\[REDACTED\]|[^\s,;\"'}\]]+)"
 )
 _BASIC_TOKEN_RE = re.compile(
     r"(?i)(?P<prefix>\bbasic\s+)(?P<value>[A-Za-z0-9+/]+={0,2})"
     r"(?![A-Za-z0-9+/=])"
 )
+_BASIC_REDACTED_RE = re.compile(r"(?i)\bbasic\s+\[REDACTED\]")
 _MAX_BASIC_AUTH_TOKEN_CHARS = 16 * 1024
 _ASCII_HEX_DIGITS = frozenset("0123456789abcdefABCDEF")
 
 
-def _is_sensitive_text_key(text: str) -> bool:
-  """Returns whether ``text`` is exactly a credential-bearing key."""
-  normalized = text.lower().replace("-", "_")
-  return normalized in _SENSITIVE_TEXT_KEYS or normalized.startswith("temp:")
-
-
 def _canonicalize_common_ascii_escapes(text: str) -> str:
-  """Decodes nested ASCII ``\\u``, ``\\x``, and percent escapes in O(n).
+  """Decodes nested ASCII ``\\u``, ``\\x``, quote, and percent escapes in O(n).
 
   This is a detection-only representation: callers retain the original text
   unless the canonical form exposes a credential construct. The output stack
@@ -958,6 +941,10 @@ def _canonicalize_common_ascii_escapes(text: str) -> str:
   for char in text:
     output.append(char)
     while True:
+      if len(output) >= 2 and output[-2] == "\\" and output[-1] in ('"', "'"):
+        escaped_quote = output.pop()
+        output[-1] = escaped_quote
+        continue
       escape_start = -1
       digits = ""
       if (
@@ -993,19 +980,80 @@ def _canonicalize_common_ascii_escapes(text: str) -> str:
   return "".join(output)
 
 
-def _redact_sensitive_patterns(text: str) -> tuple[str, bool]:
-  """Redacts plain-text credential constructs without decoding the input."""
+@dataclass(frozen=True)
+class _SensitivePatternScan:
+  """Outcome of scanning a string for plain-text credential patterns."""
+
+  sanitized: str
+  changed: bool
+  markers: collections.Counter[str]
+  saw_already_redacted: bool
+  saw_unclosed_or_container: bool
+
+
+def _scan_sensitive_patterns(text: str) -> _SensitivePatternScan:
+  """Scans and redacts plain-text credential constructs without decoding.
+
+  Returns a ``_SensitivePatternScan`` whose ``markers`` counts each credential
+  construct or already-redacted credential marker matched, even when the string
+  itself did not change.
+  """
+  markers: collections.Counter[str] = collections.Counter()
+  saw_already_redacted = False
+  saw_unclosed_or_container = False
+
+  def _redact_auth_header(match: re.Match[str]) -> str:
+    nonlocal saw_already_redacted
+    markers["header"] += 1
+    header_value = match.group(0)[len(match.group("prefix")) :]
+    if "[REDACTED]" in header_value:
+      saw_already_redacted = True
+    return f"{match.group('prefix')}[REDACTED]"
+
+  def _redact_bearer_token(match: re.Match[str]) -> str:
+    nonlocal saw_already_redacted
+    markers["bearer"] += 1
+    if match.group("value").upper() == "[REDACTED]":
+      saw_already_redacted = True
+    return f"{match.group('prefix')}[REDACTED]"
 
   def _redact_key_value(match: re.Match[str]) -> str:
+    nonlocal saw_already_redacted, saw_unclosed_or_container
+    prefix = match.group("prefix")
+    raw_key = prefix.rstrip(" \t\r\n:=").strip("\"'")
+    norm_key = raw_key.lower().replace("-", "_")
+    kind_prefix = (
+        "json_key"
+        if prefix.lstrip().startswith(('"', "'"))
+        and prefix.rstrip().endswith(":")
+        else "kv"
+    )
+    markers[f"{kind_prefix}:{norm_key}"] += 1
     value = match.group("value")
-    if value == "[REDACTED]":
-      return match.group(0)
     quote_char = value[:1] if value[:1] in ('"', "'") else ""
-    return f"{match.group('prefix')}{quote_char}[REDACTED]{quote_char}"
+    unclosed_quote = False
+    if quote_char == '"' and match.group("dq_close") is None:
+      saw_unclosed_or_container = True
+      unclosed_quote = True
+    elif quote_char == "'" and match.group("sq_close") is None:
+      saw_unclosed_or_container = True
+      unclosed_quote = True
+    elif not quote_char and (
+        value.startswith("{")
+        or (value.startswith("[") and not value.startswith("[REDACTED]"))
+    ):
+      saw_unclosed_or_container = True
+    if value in ("[REDACTED]", '"[REDACTED]"', "'[REDACTED]'"):
+      saw_already_redacted = True
+      if value == "[REDACTED]":
+        return match.group(0)
+    closing_quote = "" if unclosed_quote else quote_char
+    return f"{prefix}{quote_char}[REDACTED]{closing_quote}"
 
   def _redact_basic_credential(match: re.Match[str]) -> str:
     encoded = match.group("value")
     if len(encoded) > _MAX_BASIC_AUTH_TOKEN_CHARS:
+      markers["basic"] += 1
       return f"{match.group('prefix')}[REDACTED]"
     try:
       decoded = base64.b64decode(encoded, validate=True)
@@ -1013,29 +1061,106 @@ def _redact_sensitive_patterns(text: str) -> tuple[str, bool]:
       return match.group(0)
     if "=" not in encoded and b":" not in decoded:
       return match.group(0)
+    markers["basic"] += 1
     return f"{match.group('prefix')}[REDACTED]"
 
-  sanitized = _AUTH_HEADER_RE.sub(
-      lambda match: f"{match.group('prefix')}[REDACTED]", text
-  )
-  sanitized = _BEARER_TOKEN_RE.sub(
-      lambda match: f"{match.group('prefix')}[REDACTED]", sanitized
-  )
-  sanitized = _BASIC_TOKEN_RE.sub(_redact_basic_credential, sanitized)
+  sanitized = _AUTH_HEADER_RE.sub(_redact_auth_header, text)
   sanitized = _SENSITIVE_TEXT_KEY_RE.sub(_redact_key_value, sanitized)
-  return sanitized, sanitized != text
+  sanitized = _BEARER_TOKEN_RE.sub(_redact_bearer_token, sanitized)
+  for _ in _BASIC_REDACTED_RE.finditer(sanitized):
+    markers["basic"] += 1
+    saw_already_redacted = True
+  sanitized = _BASIC_TOKEN_RE.sub(_redact_basic_credential, sanitized)
+  sanitized = _callback_helpers.redact_private_keys(sanitized)
+  return _SensitivePatternScan(
+      sanitized=sanitized,
+      changed=sanitized != text,
+      markers=markers,
+      saw_already_redacted=saw_already_redacted,
+      saw_unclosed_or_container=saw_unclosed_or_container,
+  )
+
+
+def _redaction_covers(*, redacted: str, reference: str) -> bool:
+  """Returns whether ``redacted`` hides everything that ``reference`` hides.
+
+  Both are redactions of one canonical text. ``redacted`` covers
+  ``reference`` when its text between ``[REDACTED]`` markers appears in
+  ``reference`` in the same order: each of its markers may stand for a longer
+  span, but none of its literal text comes from a span that ``reference``
+  hid. Matching is greedy and left to right, so it stays linear.
+  """
+  segments = redacted.split("[REDACTED]")
+  if len(segments) == 1:
+    return redacted == reference
+  first, *middle, last = segments
+  end = len(reference) - len(last)
+  if (
+      end < len(first)
+      or not reference.startswith(first)
+      or not reference.endswith(last)
+  ):
+    return False
+  pos = len(first)
+  for segment in middle:
+    pos = reference.find(segment, pos, end)
+    if pos < 0:
+      return False
+    pos += len(segment)
+  return True
+
+
+_EMBEDDED_JSON_CONTAINER_RE = re.compile(r"[\{\[][\s\ufeff]*[\{\[\"\\]")
+
+
+def _is_malformed_json_container_shape(text: str) -> bool:
+  """Returns whether unparsed text has a JSON object or array prefix."""
+  stripped = _strip_bom_ws(text)
+  if stripped.startswith("{"):
+    return True
+  if stripped.startswith("["):
+    return _strip_bom_ws(stripped[1:]).startswith(("{", "[", '"', "\\"))
+  return False
+
+
+def _has_malformed_json_marker(
+    text: str, markers: collections.Counter[str]
+) -> bool:
+  """Returns whether credential markers sit in a JSON-shaped payload.
+
+  Callers pass text that did not parse as JSON. A JSON object/array container
+  prefix or embedded JSON container, or one with a quoted ``"key":`` marker, is
+  a malformed JSON document in which an already-redacted value can sit next to
+  a live one, so any marker counts. Bracket-led log prose such as ``[INFO]
+  token=[REDACTED] retrying`` does not.
+  """
+  if not markers:
+    return False
+  if (
+      _is_malformed_json_container_shape(text)
+      or _EMBEDDED_JSON_CONTAINER_RE.search(text) is not None
+  ):
+    return True
+  return any(kind.startswith("json_key:") for kind in markers)
 
 
 def _contains_sensitive_text_marker(text: str) -> bool:
-  """Returns whether raw or encoded text contains a credential construct."""
-  _, changed = _redact_sensitive_patterns(text)
-  if changed:
+  """Returns whether text carries a credential construct to fail closed on.
+
+  True for a live credential in the raw or canonical (decoded) text, and for
+  any credential marker, even an already-redacted one, in a JSON-shaped
+  payload (see ``_has_malformed_json_marker``).
+  """
+  raw_scan = _scan_sensitive_patterns(text)
+  if raw_scan.changed or _has_malformed_json_marker(text, raw_scan.markers):
     return True
   canonical = _canonicalize_common_ascii_escapes(text)
   if canonical == text:
     return False
-  _, changed = _redact_sensitive_patterns(canonical)
-  return changed
+  canonical_scan = _scan_sensitive_patterns(canonical)
+  return canonical_scan.changed or _has_malformed_json_marker(
+      canonical, canonical_scan.markers
+  )
 
 
 def _sanitize_sensitive_text(text: str, max_len: int) -> tuple[str, bool]:
@@ -1062,15 +1187,18 @@ def _sanitize_sensitive_text(text: str, max_len: int) -> tuple[str, bool]:
     length_truncated = False
 
   sanitized = text
+  parsed_json = False
+  malformed_container = False
   stripped = _strip_bom_ws(text)
   if stripped.startswith(("{", "[", '"')):
     try:
-      json.loads(stripped)
+      loaded = json.loads(stripped)
     except (TypeError, ValueError, RecursionError, MemoryError):
       # Malformed diagnostic prose is handled by the explicit marker pass
       # below; safe "[INFO] ..." messages must remain byte-identical.
-      pass
+      malformed_container = stripped.startswith(("{", "["))
     else:
+      parsed_json = isinstance(loaded, (dict, list))
       structured, _ = _recursive_smart_truncate(text, -1)
       if isinstance(structured, str):
         sanitized = structured
@@ -1079,16 +1207,63 @@ def _sanitize_sensitive_text(text: str, max_len: int) -> tuple[str, bool]:
 
   changed = sanitized != text
 
-  sanitized, patterns_changed = _redact_sensitive_patterns(sanitized)
-  changed = changed or patterns_changed
+  before_patterns = sanitized
+  raw_scan = _scan_sensitive_patterns(sanitized)
+  sanitized = raw_scan.sanitized
+  raw_markers = raw_scan.markers
+  changed = changed or raw_scan.changed
+
+  if not parsed_json:
+    if raw_scan.saw_unclosed_or_container:
+      return "[REDACTED_SENSITIVE_TEXT]", True
+    if _has_malformed_json_marker(before_patterns, raw_markers) and (
+        raw_scan.saw_already_redacted
+        or any(k.startswith("json_key:") for k in raw_markers)
+    ):
+      return "[REDACTED_SENSITIVE_TEXT]", True
 
   # Escaped/percent-encoded credential constructs cannot be safely rewritten
-  # in place without risking a partial source-to-canonical mapping. Fail the
-  # bounded diagnostic closed only when decoding actually exposes one; safe
-  # Windows paths and decoder errors remain byte-identical.
-  canonical = _canonicalize_common_ascii_escapes(sanitized)
-  if canonical != sanitized and _contains_sensitive_text_marker(canonical):
-    return "[REDACTED_SENSITIVE_TEXT]", True
+  # in place without risking a partial source-to-canonical mapping. When the
+  # input has any such escape, keep the in-place result only if its canonical
+  # form exposes no unredacted credential and hides everything that redacting
+  # the canonical input hides (an escaped quote must not leave the tail of a
+  # quoted value behind), and, for a malformed container, only if decoding
+  # reveals no credential marker that the raw scan missed.
+  canonical_input = _canonicalize_common_ascii_escapes(before_patterns)
+  if canonical_input != before_patterns:
+    canonical = _canonicalize_common_ascii_escapes(sanitized)
+    canonical_scan = _scan_sensitive_patterns(canonical)
+    reference_scan = _scan_sensitive_patterns(canonical_input)
+    has_unparsed_container = (
+        malformed_container
+        or _EMBEDDED_JSON_CONTAINER_RE.search(canonical_input) is not None
+    )
+    if (
+        canonical_scan.changed
+        or canonical_scan.saw_unclosed_or_container
+        or reference_scan.saw_unclosed_or_container
+        or not _redaction_covers(
+            redacted=canonical, reference=reference_scan.sanitized
+        )
+        or (
+            not parsed_json
+            and has_unparsed_container
+            and not (canonical_scan.markers <= raw_markers)
+        )
+        or (
+            not parsed_json
+            and _has_malformed_json_marker(
+                canonical_input, reference_scan.markers
+            )
+            and (
+                reference_scan.saw_already_redacted
+                or any(
+                    k.startswith("json_key:") for k in reference_scan.markers
+                )
+            )
+        )
+    ):
+      return "[REDACTED_SENSITIVE_TEXT]", True
 
   if max_len != -1 and len(sanitized) > max_len:
     sanitized = sanitized[:max_len] + "...[TRUNCATED]"
@@ -1100,6 +1275,16 @@ def _sanitize_sensitive_text(text: str, max_len: int) -> tuple[str, bool]:
 # raises: the formatter is a privacy/redaction boundary, so failure must
 # never fall back to the unformatted payload.
 _FORMATTER_FAILED_SENTINEL = "[FORMATTER_FAILED]"
+_FORMATTING_FAILED_SENTINEL = "[FORMATTING FAILED]"
+_RESPONSE_TEXT_SENTINELS = frozenset({
+    _FORMATTER_FAILED_SENTINEL,
+    _FORMATTING_FAILED_SENTINEL,
+    "[REDACTED]",
+    "[CONTENT_PARSE_FAILED]",
+    "[UNPARSEABLE_JSON_BLOB]",
+    "[UNSUPPORTED_OBJECT]",
+    "[REDACTED_SENSITIVE_TEXT]",
+})
 
 # CPython's Py_TPFLAGS_HEAPTYPE: set on every class created at runtime and
 # clear on static types compiled into C, whose names cannot be reassigned.
@@ -1490,7 +1675,7 @@ def _normalize_json_native(
     return "[MAX_DEPTH_EXCEEDED]", True
   try:
     if isinstance(obj, str):
-      text = obj if type(obj) is str else str.__str__(obj)
+      text = _callback_helpers.redact_private_keys(obj)
       if max_len != -1 and len(text) > max_len:
         return text[:max_len] + "...[TRUNCATED]", True
       return text, False
@@ -1530,8 +1715,7 @@ def _normalize_json_native(
         if isinstance(k, str):
           if type(k) is not str:
             k = str.__str__(k)
-          k_lower = k.lower().replace("-", "_")
-          if k_lower in _SENSITIVE_KEYS or k_lower.startswith("temp:"):
+          if _callback_helpers.is_sensitive_key(k, identifier_only=True):
             redact_value = True
         else:
           bad_keys += 1
@@ -1605,6 +1789,14 @@ def _sanitize_free_text(
   return gap + t_sanitized, True, truncated
 
 
+_SANITIZER_SENTINELS = frozenset({
+    _callback_helpers.REDACTED,
+    "[CIRCULAR_REFERENCE]",
+    "[MAX_DEPTH_EXCEEDED]",
+    "[SANITIZE_BUDGET_EXCEEDED]",
+})
+
+
 def _sanitize_json_blob(
     value: str,
     seen: set[int],
@@ -1629,6 +1821,8 @@ def _sanitize_json_blob(
   # shape check — an ASCII-only lstrip let a decoded layer hide its
   # container behind U+00A0/U+2003.
   stripped = _strip_bom_ws(value)
+  if stripped in _SANITIZER_SENTINELS:
+    return value, False, False
   # The inspection ceiling applies even in unlimited mode.
   inspect_limit = (
       min(max_len, _MAX_JSON_INSPECT_CHARS)
@@ -1886,6 +2080,14 @@ def _validate_runtime_config(config: "BigQueryLoggerConfig") -> None:
         "log_content_formatter_error_details must be a bool, got"
         f" {config.log_content_formatter_error_details!r}."
     )
+  if config.response_text_key is not None and (
+      not isinstance(config.response_text_key, str)
+      or not config.response_text_key.strip()
+  ):
+    raise ValueError(
+        "response_text_key must be a non-empty str or None, got"
+        f" {config.response_text_key!r}."
+    )
   _validate_tool_result_classifier(config.tool_result_classifier)
 
 
@@ -2063,6 +2265,7 @@ def _recursive_smart_truncate(
       if blob_replaced and obj == "[UNPARSEABLE_JSON_BLOB]":
         # The original string was discarded wholesale.
         return obj, True
+      obj = _callback_helpers.redact_private_keys(obj)
       if max_len != -1 and len(obj) > max_len:
         return obj[:max_len] + "...[TRUNCATED]", True
       return obj, blob_truncated
@@ -2102,8 +2305,7 @@ def _recursive_smart_truncate(
             # Same normalization as string values: a str-subclass key can
             # misreport itself to the redaction check below.
             k = str.__str__(k)
-          k_lower = k.lower().replace("-", "_")
-          if k_lower in _SENSITIVE_KEYS or k_lower.startswith("temp:"):
+          if _callback_helpers.is_sensitive_key(k, identifier_only=True):
             redact_value = True
         elif k is None or isinstance(k, (int, float, bool)):
           # JSON stringifies all object keys, so 1 and "1" (or True and
@@ -2151,7 +2353,7 @@ def _recursive_smart_truncate(
 
         if redact_value:
           budget[0] -= 1
-          new_dict[k] = "[REDACTED]"
+          new_dict[k] = _callback_helpers.REDACTED
           continue
         val, trunc = _recursive_smart_truncate(
             v, max_len, seen, depth + 1, budget
@@ -2204,6 +2406,8 @@ def _recursive_smart_truncate(
       return _recursive_smart_truncate(
           as_dict, max_len, seen, depth + 1, budget
       )
+    elif _callback_helpers.is_credential_model(obj):
+      return _callback_helpers.REDACTED, False
     elif model_dump_fn is not None and callable(model_dump_fn):
       # Pydantic v2. Only recurse if the conversion made PROGRESS toward a
       # JSON-native value: Mock-like objects answer every duck-typed
@@ -2221,20 +2425,36 @@ def _recursive_smart_truncate(
       # recorded as a sentinel, as is a model_dump that fails or does not take
       # the flag: reading the fields instead would record what it leaves out.
       try:
-        if _is_instance(obj, BaseModel) and (
+        is_pydantic_model = _is_instance(obj, BaseModel)
+        if is_pydantic_model and (
             getattr(model_dump_fn, "__func__", None) is not BaseModel.model_dump
         ):
           return "[UNSUPPORTED_OBJECT]", True
         dumped = model_dump_fn(warnings=False)
+        mask_truncated = False
+        if is_pydantic_model:
+          dumped, mask_truncated = _callback_helpers.mask_credential_values(
+              obj,
+              dumped,
+              max_depth=max(0, _MAX_SANITIZE_DEPTH - depth - 1),
+              seen=seen,
+              budget=budget,
+          )
+          if mask_truncated and dumped in (
+              "[MAX_DEPTH_EXCEEDED]",
+              "[SANITIZE_BUDGET_EXCEEDED]",
+          ):
+            return dumped, True
         if isinstance(
             dumped,
             (collections.abc.Mapping, list, tuple, str, bytes, bytearray),
         ):
-          return _recursive_smart_truncate(
+          res, trunc = _recursive_smart_truncate(
               dumped, max_len, seen, depth + 1, budget
           )
+          return res, trunc or mask_truncated
         if dumped is None or isinstance(dumped, (int, float, bool)):
-          return dumped, False
+          return dumped, mask_truncated
       except Exception:
         return "[UNSUPPORTED_OBJECT]", True
     elif dict_fn is not None and callable(dict_fn):
@@ -2680,7 +2900,8 @@ class BigQueryLoggerConfig:
         Each agent's ``instruction`` in the trace is the one logged by
         ``AGENT_STARTING``; when none was logged (for example a callable
         ``InstructionProvider``), it falls back to the earliest non-empty
-        ``system_prompt`` logged for that agent in the session's
+        ``system_prompt`` logged for that agent in the turn or session scope,
+        and then to the earliest non-empty ``system_prompt`` in the session's
         ``LLM_REQUEST`` events. For ``AGENT_RESPONSE``, a non-blank string
         ``$.text_summary`` (such as from a custom ``content_formatter``) takes
         precedence over ``$.response``.
@@ -2764,6 +2985,19 @@ class BigQueryLoggerConfig:
         only when debugging formatter bugs in environments where those details
         are safe to store in BigQuery. When sanitizing truncates or redacts
         the detail, the row's ``is_truncated`` is also set to ``True``.
+      response_text_key: Optional JSON object key used to populate
+        ``content.text_summary`` on structured ``AGENT_RESPONSE`` events.
+        Defaults to ``None``, which preserves existing ``content.text_summary``
+        behavior; non-``None`` values must be a non-empty, non-whitespace
+        ``str`` (validated when creating ``BigQueryAgentAnalyticsPlugin``).
+        When set and a structured ``AGENT_RESPONSE`` payload (from
+        ``LlmAgent.output_schema`` JSON text or ``final_response_tool_names``
+        tool arguments) parses to a JSON object containing that key with a
+        non-blank string value, that string is sanitized, truncated to
+        ``max_content_length``, and copied into ``content.text_summary`` while
+        keeping the serialized JSON object in ``content.response``. If
+        ``content_formatter`` is also set, it receives the resulting
+        ``AGENT_RESPONSE`` dictionary.
   """
 
   enabled: bool = True
@@ -2870,6 +3104,11 @@ class BigQueryLoggerConfig:
   # Opt-in: append sanitized, truncated exception details to the BigQuery
   # row's error_message column when content_formatter raises an Exception.
   log_content_formatter_error_details: bool = False
+  # Opt-in JSON object key whose non-blank string value is copied to
+  # content.text_summary on structured AGENT_RESPONSE events (e.g. "response"
+  # when LlmAgent.output_schema or final_response_tool_names wraps the
+  # user-facing reply alongside metadata fields).
+  response_text_key: Optional[str] = None
 
 
 _DEFAULT_MAX_OBSERVATION_SUMMARIES_PER_SEGMENT = (
@@ -2985,11 +3224,121 @@ class _SpanRecord:
   # on_agent_error_callback must not pop the invocation span instead.
   kind: str = ""
   first_token_time: Optional[float] = None
+  parent_span_id: Optional[str] = None
+  invocation_id: Optional[str] = None
+  session_id: Optional[str] = None
+  agent_name: Optional[str] = None
 
 
 _span_records_ctx: contextvars.ContextVar[Optional[list[_SpanRecord]]] = (
     contextvars.ContextVar("_bq_analytics_span_records", default=None)
 )
+
+
+@dataclass(frozen=True)
+class _InvocationFrame:
+  """Suspended parent invocation state across a nested AgentTool run."""
+
+  child_invocation_id: str
+  invocation_id: Optional[str]
+  session_id: Optional[str]
+  root_agent_name: Optional[str]
+  span_records: tuple[_SpanRecord, ...]
+
+
+_parent_invocation_frames_ctx: contextvars.ContextVar[
+    tuple[_InvocationFrame, ...]
+] = contextvars.ContextVar(
+    "_bq_analytics_parent_invocation_frames",
+    default=(),
+)
+
+
+def _safe_session_id(callback_context: CallbackContext) -> Optional[str]:
+  """Best-effort read of session.id from a CallbackContext."""
+  try:
+    session_id = callback_context._invocation_context.session.id
+  except Exception:  # pylint: disable=broad-except
+    return None
+  return session_id if isinstance(session_id, str) and session_id else None
+
+
+def _safe_agent_name(agent: object) -> str | None:
+  """Best-effort read of agent.name from an agent instance."""
+  try:
+    agent_name = getattr(agent, "name", None)
+  except Exception:  # pylint: disable=broad-except
+    return None
+  return agent_name if isinstance(agent_name, str) and agent_name else None
+
+
+def _get_nested_parent_invocation_id(
+    callback_context: Optional[CallbackContext],
+) -> Optional[str]:
+  """Returns the caller's invocation_id when this run is a nested AgentTool.
+
+  ``AgentTool`` records it on the nested run's ``InvocationContext`` only when
+  the nested run shares the caller's plugins. It is the one signal this plugin
+  uses to treat an invocation as nested, and it is ``None`` for top-level
+  runs, for nested runs with isolated plugins, and for mocked contexts.
+  """
+  if callback_context is None:
+    return None
+  try:
+    parent_inv_id = getattr(
+        callback_context._invocation_context, "_parent_invocation_id", None
+    )
+  except Exception:  # pylint: disable=broad-except
+    return None
+  if (
+      isinstance(parent_inv_id, str)
+      and parent_inv_id
+      and parent_inv_id != callback_context.invocation_id
+  ):
+    return parent_inv_id
+  return None
+
+
+def _is_foreign_invocation_stack(invocation_id: Optional[str]) -> bool:
+  """Returns whether active contextvars belong to a different invocation."""
+  active_inv = _active_invocation_id_ctx.get()
+  if active_inv is not None and active_inv != invocation_id:
+    return True
+  records = _span_records_ctx.get()
+  if records:
+    top_inv = records[-1].invocation_id
+    if top_inv is not None and top_inv != invocation_id:
+      return True
+  return False
+
+
+def _is_nested_plugin_run(
+    callback_context: CallbackContext,
+    top_record: _SpanRecord,
+) -> bool:
+  """Returns whether ``top_record`` belongs to the enclosing parent run."""
+  parent_inv_id = _get_nested_parent_invocation_id(callback_context)
+  return parent_inv_id is not None and top_record.invocation_id == parent_inv_id
+
+
+def _has_active_enclosing_parent(
+    invocation_id: Optional[str],
+    callback_context: Optional[CallbackContext] = None,
+) -> bool:
+  """Returns whether a live enclosing parent owns the active span stack."""
+  records = _span_records_ctx.get()
+  if not records:
+    return False
+  if callback_context is not None:
+    # The parent signal holds even when no invocation is active, as when the
+    # parent's ensure_invocation_span never ran.
+    return _is_nested_plugin_run(callback_context, records[-1])
+  active_inv = _active_invocation_id_ctx.get()
+  if active_inv is None or active_inv == invocation_id:
+    return False
+  # Without a context the parent signal cannot be read, so keep a live tool
+  # span of the active invocation rather than clearing it.
+  return records[-1].kind == "tool" and records[-1].invocation_id == active_inv
 
 
 class TraceManager:
@@ -3029,7 +3378,14 @@ class TraceManager:
     """Gets the trace ID from the current span stack or invocation_id."""
     records = _span_records_ctx.get()
     if records:
-      return records[-1].trace_id
+      if not _is_foreign_invocation_stack(
+          callback_context.invocation_id
+      ) or _is_nested_plugin_run(callback_context, records[-1]):
+        return records[-1].trace_id
+
+    parent_frame = TraceManager._get_parent_invocation_frame(callback_context)
+    if parent_frame and parent_frame.span_records:
+      return parent_frame.span_records[-1].trace_id
 
     # Fallback to ambient OTel context (e.g. callbacks fired before
     # any plugin span was pushed).
@@ -3043,6 +3399,10 @@ class TraceManager:
   def push_span(
       callback_context: CallbackContext,
       span_name: Optional[str] = "adk-span",
+      *,
+      parent_span_id: Optional[str] = None,
+      trace_id_override: Optional[str] = None,
+      agent_name: Optional[str] = None,
   ) -> str:
     """Pushes a BQAA-internal span record onto the stack.
 
@@ -3052,22 +3412,43 @@ class TraceManager:
 
     * ``span_id`` — newly generated 16-hex string.
     * ``trace_id`` — inherited by precedence:
-        1. Top of the existing internal stack (keeps every push
+        1. Explicit ``trace_id_override`` (when seeding a nested invocation).
+        2. Top of the existing internal stack (keeps every push
            within an invocation under one trace_id).
-        2. Ambient OTel span when valid (e.g. the framework's Runner
+        3. Ambient OTel span when valid (e.g. the framework's Runner
            span, or an Agent Engine root span) — keeps BigQuery rows
            joinable to Cloud Trace via the shared ``trace_id``.
-        3. A fresh 32-hex value (no ambient context, e.g. unit tests
+        4. A fresh 32-hex value (no ambient context, e.g. unit tests
            or non-OTel runtimes).
     * ``start_time_ns`` — for the eventual ``latency_ms`` on pop.
 
     ``span_name`` is recorded as the span ``kind`` so error callbacks
     can verify ownership before popping (no OTel span name is set).
+
+    Args:
+      callback_context: The context of the callback pushing the span; its
+        invocation and session IDs are recorded on the span.
+      span_name: The span kind, such as ``"agent"`` or ``"tool"``.
+      parent_span_id: The span to report as this span's parent when it is the
+        bottom of the stack, such as the enclosing parent's tool span for a
+        nested invocation's root. A span pushed above another reports that
+        one as its parent and ignores this value.
+      trace_id_override: The trace ID to record instead of the inherited one,
+        such as the enclosing parent's trace ID for a nested invocation's
+        root. Later pushes inherit it, so the nested run's rows share the
+        caller's trace ID.
+      agent_name: The owning agent's name when ``span_name == "agent"``, used to
+        match agent spans when unwinding orphaned child spans on pop.
+
+    Returns:
+      The new span's ``span_id``.
     """
     TraceManager.init_trace(callback_context)
 
     records = TraceManager._get_records()
-    if records:
+    if trace_id_override is not None:
+      trace_id = trace_id_override
+    elif records:
       trace_id = records[-1].trace_id
     else:
       ambient_ctx = trace.get_current_span().get_span_context()
@@ -3084,6 +3465,10 @@ class TraceManager:
         owns_span=True,
         start_time_ns=time.time_ns(),
         kind=span_name or "",
+        parent_span_id=parent_span_id,
+        invocation_id=callback_context.invocation_id,
+        session_id=_safe_session_id(callback_context),
+        agent_name=agent_name,
     )
     _span_records_ctx.set(list(records) + [record])
 
@@ -3092,6 +3477,9 @@ class TraceManager:
   @staticmethod
   def attach_current_span(
       callback_context: CallbackContext,
+      *,
+      parent_span_id: Optional[str] = None,
+      trace_id_override: Optional[str] = None,
   ) -> str:
     """Records the ambient OTel span's IDs on the stack without owning it.
 
@@ -3099,16 +3487,31 @@ class TraceManager:
     ambient span's ``trace_id`` / ``span_id`` so plugin-emitted
     BigQuery rows correlate with whatever Cloud Trace / external
     exporter the host is already running.
+
+    Args:
+      callback_context: The context of the callback seeding the span; its
+        invocation and session IDs are recorded on the span.
+      parent_span_id: The span to report as the recorded span's parent when
+        it is the bottom of the stack, such as the enclosing parent's tool
+        span when seeding a nested invocation's root.
+      trace_id_override: The trace ID to record instead of the ambient
+        span's, such as the enclosing parent's trace ID when seeding a nested
+        invocation's root, so the nested run's rows share the caller's trace
+        ID.
+
+    Returns:
+      The recorded ``span_id``: the ambient span's ID, or a fresh one when
+      there is no valid ambient span.
     """
     TraceManager.init_trace(callback_context)
 
     ambient_ctx = trace.get_current_span().get_span_context()
     if ambient_ctx.is_valid:
       span_id_str = format(ambient_ctx.span_id, "016x")
-      trace_id = format(ambient_ctx.trace_id, "032x")
+      trace_id = trace_id_override or format(ambient_ctx.trace_id, "032x")
     else:
       span_id_str = uuid.uuid4().hex[:16]
-      trace_id = uuid.uuid4().hex
+      trace_id = trace_id_override or uuid.uuid4().hex
 
     record = _SpanRecord(
         span_id=span_id_str,
@@ -3118,11 +3521,23 @@ class TraceManager:
         # attach_current_span is only used to seed the invocation root
         # (see ensure_invocation_span), so it carries the same kind.
         kind="invocation",
+        parent_span_id=parent_span_id,
+        invocation_id=callback_context.invocation_id,
+        session_id=_safe_session_id(callback_context),
     )
     records = TraceManager._get_records()
     _span_records_ctx.set(list(records) + [record])
 
     return span_id_str
+
+  @staticmethod
+  def _has_ancestor_span(span_id: str) -> bool:
+    """Returns whether any suspended parent frame owns ``span_id``."""
+    for frame in _parent_invocation_frames_ctx.get():
+      for record in frame.span_records:
+        if record.span_id == span_id:
+          return True
+    return False
 
   @staticmethod
   def ensure_invocation_span(
@@ -3135,8 +3550,15 @@ class TraceManager:
 
     * If the stack has entries for the *current* invocation → no-op
       (idempotent within the same invocation).
-    * If the stack has entries from a *different* invocation → clear
-      stale records and re-initialise (safety net for abnormal exit).
+    * If the top of the stack is the tool span of the invocation that
+      ``AgentTool`` recorded as this run's parent → suspend the parent
+      invocation frame and seed a child invocation span linked to that tool
+      span.
+    * If the stack has stale entries from a *different* invocation →
+      clear stale records and re-initialise (safety net for abnormal exit).
+      A nested run whose parent frame is still suspended (e.g. a retry after
+      a child that never reached ``after_run_callback``) rebinds to that
+      frame; any other run drops the suspended frames.
     * If the ambient OTel span is valid → ``attach_current_span``
       (reuse the runner's span without owning it).
     * Otherwise → ``push_span("invocation")`` (create a new root
@@ -3146,26 +3568,86 @@ class TraceManager:
     active_inv = _active_invocation_id_ctx.get()
 
     records = _span_records_ctx.get()
-    if records:
-      if active_inv == current_inv:
-        return  # Already initialised for this invocation.
-      # Stale records from a previous invocation that wasn't cleaned
-      # up (e.g. exception skipped after_run_callback). Clear and
-      # re-init.
-      logger.debug(
-          "Clearing %d stale span records from previous invocation.",
-          len(records),
+    if records and active_inv == current_inv:
+      return  # Already initialised for this invocation.
+
+    parent_span_id: Optional[str] = None
+    inherited_trace_id: Optional[str] = None
+    if records and _is_nested_plugin_run(callback_context, records[-1]):
+      top = records[-1]
+      frame = _InvocationFrame(
+          child_invocation_id=current_inv,
+          invocation_id=top.invocation_id,
+          session_id=top.session_id,
+          root_agent_name=_root_agent_name_ctx.get(),
+          span_records=tuple(records),
       )
-      TraceManager.clear_stack()
+      _parent_invocation_frames_ctx.set(
+          _parent_invocation_frames_ctx.get() + (frame,)
+      )
+      _span_records_ctx.set([])
+      parent_span_id = top.span_id
+      inherited_trace_id = top.trace_id
+    else:
+      if records:
+        # Stale records from a previous invocation that wasn't cleaned
+        # up (e.g. exception skipped after_run_callback). Clear and
+        # re-init.
+        logger.debug(
+            "Clearing %d stale span records from previous invocation.",
+            len(records),
+        )
+        TraceManager.clear_stack()
+      # Rebind a nested run to its still-suspended parent frame; drop every
+      # suspended frame for any other run.
+      parent_inv_id = _get_nested_parent_invocation_id(callback_context)
+      frames = _parent_invocation_frames_ctx.get()
+      matched_idx: Optional[int] = None
+      if parent_inv_id is not None:
+        for idx in range(len(frames) - 1, -1, -1):
+          if frames[idx].invocation_id == parent_inv_id:
+            matched_idx = idx
+            break
+      if matched_idx is None:
+        _parent_invocation_frames_ctx.set(())
+      else:
+        top_frame = frames[matched_idx]
+        rebound = dataclasses.replace(
+            top_frame, child_invocation_id=current_inv
+        )
+        _parent_invocation_frames_ctx.set(frames[:matched_idx] + (rebound,))
+        if top_frame.span_records:
+          parent_span_id = top_frame.span_records[-1].span_id
+          inherited_trace_id = top_frame.span_records[-1].trace_id
 
     _active_invocation_id_ctx.set(current_inv)
 
     # Check for a valid ambient span (e.g. the Runner's invocation span).
+    # When a nested runner shares the same ambient span as a suspended
+    # ancestor frame, fall back to push_span so the child root receives a
+    # distinct span_id and never introduces a cycle in BigQuery.
     ambient = trace.get_current_span()
-    if ambient.get_span_context().is_valid:
-      TraceManager.attach_current_span(callback_context)
+    ambient_ctx = ambient.get_span_context()
+    ambient_span_id = (
+        format(ambient_ctx.span_id, "016x") if ambient_ctx.is_valid else None
+    )
+    ambient_reused_from_ancestor = (
+        ambient_span_id is not None
+        and TraceManager._has_ancestor_span(ambient_span_id)
+    )
+    if ambient_ctx.is_valid and not ambient_reused_from_ancestor:
+      TraceManager.attach_current_span(
+          callback_context,
+          parent_span_id=parent_span_id,
+          trace_id_override=inherited_trace_id,
+      )
     else:
-      TraceManager.push_span(callback_context, "invocation")
+      TraceManager.push_span(
+          callback_context,
+          "invocation",
+          parent_span_id=parent_span_id,
+          trace_id_override=inherited_trace_id,
+      )
 
   @staticmethod
   def pop_span(
@@ -3198,6 +3680,100 @@ class TraceManager:
     return record.span_id, duration_ms
 
   @staticmethod
+  def _pop_agent_span(
+      expected_invocation_id: str | None,
+      *,
+      expected_agent_name: str | None = None,
+  ) -> tuple[str | None, int | None]:
+    """Pops the matching active agent span, unwinding orphaned child spans.
+
+    Scans from the top of the span stack across any unclosed child
+    ``"llm_request"``, ``"tool"``, or non-matching ``"agent"`` spans belonging
+    to ``expected_invocation_id`` (stopping at ``"invocation"``, any foreign
+    invocation's span, or any other span kind). When a matching ``"agent"``
+    span is found (matching ``expected_invocation_id`` with ``None`` on either
+    side acting as a wildcard, and matching ``record.agent_name`` against
+    ``expected_agent_name`` or ``None`` on the pushed record so manual
+    ``push_span(..., "agent")`` calls still pop while
+    ``expected_agent_name=None`` cannot fail open onto a named outer agent),
+    removes that agent span and every orphaned span above it, returning
+    ``(span_id, duration_ms)``.
+
+    If no matching ``"agent"`` span exists above the invocation root (for
+    example when another plugin failed before BQAA pushed this agent's span,
+    even if an outer agent's live ``"tool"`` span is on the stack), leaves the
+    stack untouched and returns ``(None, None)``.
+
+    Note: Matching is keyed on ``(invocation_id, agent_name)`` without a
+    per-activation token. If two active agents share a name within the same
+    invocation (via recursive re-entry or duplicate sub-agent names), this can
+    still pop the enclosing same-name agent span when either an earlier
+    plugin's ``before_agent_callback`` raises before BQAA pushes an inner span,
+    or a later ``after_agent_callback`` (the agent's own or a plugin
+    registered after BQAA) raises after BQAA already popped the inner span
+    (causing ``on_agent_error_callback`` to run).
+    """
+    records = _span_records_ctx.get()
+    if not records:
+      return None, None
+
+    def _matches_invocation(record: _SpanRecord) -> bool:
+      return expected_invocation_id is None or record.invocation_id in (
+          None,
+          expected_invocation_id,
+      )
+
+    def _matches_agent_name(record: _SpanRecord) -> bool:
+      return (
+          record.agent_name is None or record.agent_name == expected_agent_name
+      )
+
+    for idx in range(len(records) - 1, -1, -1):
+      record = records[idx]
+      if not _matches_invocation(record):
+        return None, None
+      if record.kind == "agent" and _matches_agent_name(record):
+        _span_records_ctx.set(list(records[:idx]))
+        duration_ms = int((time.time_ns() - record.start_time_ns) / 1_000_000)
+        return record.span_id, duration_ms
+      if record.kind not in ("llm_request", "tool", "agent"):
+        return None, None
+
+    return None, None
+
+  @staticmethod
+  def _pop_invocation_span(
+      expected_invocation_id: Optional[str] = None,
+  ) -> tuple[Optional[str], Optional[int]]:
+    """Pops the invocation-root span and unwinds any unclosed child spans.
+
+    Searches the span stack from top to bottom for a record with
+    ``kind == "invocation"`` matching ``expected_invocation_id`` (when
+    provided). When found, removes that record and any unclosed child
+    ``"agent"``/``"tool"`` records above it (for example when
+    ``end_invocation=True`` skips ``after_agent_callback``) so the completed
+    invocation reports the root span ID and total invocation duration.
+    Returns ``(None, None)`` when ``expected_invocation_id`` is not found, or
+    falls back to ``pop_span()`` when ``expected_invocation_id`` is ``None``.
+    """
+    records = _span_records_ctx.get()
+    if not records:
+      return None, None
+    for i in range(len(records) - 1, -1, -1):
+      if records[i].kind == "invocation" and (
+          expected_invocation_id is None
+          or records[i].invocation_id in (None, expected_invocation_id)
+      ):
+        record = records[i]
+        new_records = list(records[:i])
+        _span_records_ctx.set(new_records)
+        duration_ms = int((time.time_ns() - record.start_time_ns) / 1_000_000)
+        return record.span_id, duration_ms
+    if expected_invocation_id is not None:
+      return None, None
+    return TraceManager.pop_span()
+
+  @staticmethod
   def clear_stack() -> None:
     """Clears all span records. Safety net for cross-invocation cleanup."""
     _span_records_ctx.set([])
@@ -3215,6 +3791,8 @@ class TraceManager:
       if records[i].span_id != span_id:
         parent_id = records[i].span_id
         break
+    if parent_id is None:
+      parent_id = records[0].parent_span_id
     return span_id, parent_id
 
   @staticmethod
@@ -3224,6 +3802,124 @@ class TraceManager:
     if records:
       return records[-1].span_id
     return None
+
+  @staticmethod
+  def _get_enclosing_parent_span_id(
+      callback_context: Optional[CallbackContext] = None,
+  ) -> Optional[str]:
+    """Gets the enclosing parent tool span_id for a nested invocation."""
+    frame = TraceManager._get_parent_invocation_frame(callback_context)
+    if frame and frame.span_records:
+      return frame.span_records[-1].span_id
+    return None
+
+  @staticmethod
+  def _get_parent_invocation_frame(
+      callback_context: Optional[CallbackContext] = None,
+  ) -> Optional[_InvocationFrame]:
+    """Gets the immediate parent invocation frame if nested."""
+    frames = _parent_invocation_frames_ctx.get()
+    if not frames:
+      return None
+    if callback_context is None:
+      return frames[-1]
+    parent_inv_id = _get_nested_parent_invocation_id(callback_context)
+    if parent_inv_id is not None:
+      for frame in reversed(frames):
+        if frame.invocation_id == parent_inv_id:
+          return frame
+      return None
+    if (
+        not _is_foreign_invocation_stack(callback_context.invocation_id)
+        and frames[-1].child_invocation_id == callback_context.invocation_id
+    ):
+      return frames[-1]
+    return None
+
+  @staticmethod
+  def _restore_parent_frame(
+      frame: _InvocationFrame,
+      remaining_frames: tuple[_InvocationFrame, ...],
+  ) -> None:
+    """Restores a suspended parent invocation frame onto contextvars."""
+    _span_records_ctx.set(list(frame.span_records))
+    _active_invocation_id_ctx.set(frame.invocation_id)
+    _root_agent_name_ctx.set(frame.root_agent_name)
+    _parent_invocation_frames_ctx.set(remaining_frames)
+
+  @staticmethod
+  def _unwind_to_invocation(invocation_id: Optional[str]) -> None:
+    """Restores suspended parent state if a nested run exited abruptly."""
+    if (
+        not isinstance(invocation_id, str)
+        or not invocation_id
+        or _active_invocation_id_ctx.get() == invocation_id
+    ):
+      return
+    frames = _parent_invocation_frames_ctx.get()
+    for idx in range(len(frames) - 1, -1, -1):
+      frame = frames[idx]
+      if frame.invocation_id == invocation_id:
+        TraceManager._restore_parent_frame(frame, frames[:idx])
+        return
+
+  @staticmethod
+  def _pop_run_end_span(
+      callback_context: CallbackContext,
+      *,
+      unwind_children: bool,
+  ) -> tuple[Optional[str], Optional[int], Optional[str]]:
+    """Pops the run-end root span and resolves its enclosing parent span."""
+    invocation_id = callback_context.invocation_id
+    if not _has_active_enclosing_parent(invocation_id, callback_context):
+      was_foreign = _is_foreign_invocation_stack(invocation_id)
+      if was_foreign:
+        span_id, duration = None, None
+      elif unwind_children:
+        span_id, duration = TraceManager._pop_invocation_span(invocation_id)
+      else:
+        span_id, duration = TraceManager.pop_span(expected_kind="invocation")
+      if span_id is None:
+        TraceManager.clear_stack()
+        if was_foreign:
+          TraceManager.init_trace(callback_context)
+      parent_span_id = (
+          TraceManager.get_current_span_id()
+          or TraceManager._get_enclosing_parent_span_id(callback_context)
+      )
+      return span_id, duration, parent_span_id
+    records = _span_records_ctx.get()
+    parent_span_id = records[-1].span_id if records else None
+    return None, None, parent_span_id
+
+  @staticmethod
+  def _finish_invocation(
+      invocation_id: Optional[str],
+      callback_context: Optional[CallbackContext] = None,
+  ) -> None:
+    """Completes an invocation, restoring any suspended parent frame."""
+    if invocation_id is not None:
+      frames = _parent_invocation_frames_ctx.get()
+      for idx in range(len(frames) - 1, -1, -1):
+        frame = frames[idx]
+        if frame.child_invocation_id == invocation_id:
+          TraceManager._restore_parent_frame(frame, frames[:idx])
+          return
+      if _has_active_enclosing_parent(invocation_id, callback_context):
+        return
+      # A nested run that never suspended its parent itself (an abandoned
+      # sibling's state was still active) still hands control back to it.
+      parent_inv_id = _get_nested_parent_invocation_id(callback_context)
+      if parent_inv_id is not None and frames:
+        for idx in range(len(frames) - 1, -1, -1):
+          frame = frames[idx]
+          if frame.invocation_id == parent_inv_id:
+            TraceManager._restore_parent_frame(frame, frames[:idx])
+            return
+    TraceManager.clear_stack()
+    _active_invocation_id_ctx.set(None)
+    _root_agent_name_ctx.set(None)
+    _parent_invocation_frames_ctx.set(())
 
   @staticmethod
   def get_root_agent_name() -> Optional[str]:
@@ -3890,10 +4586,13 @@ class BatchProcessor:
                 return
               if error_code in [
                   _GRPC_DEADLINE_EXCEEDED,
+                  _GRPC_ABORTED,
                   _GRPC_INTERNAL,
                   _GRPC_UNAVAILABLE,
               ]:
-                raise _RetryableWriteResponseError(error_message)
+                raise _RetryableWriteResponseError(
+                    f"{error_code}: {error_message}"
+                )
 
               if "schema mismatch" in error_message.lower():
                 logger.error(
@@ -3973,6 +4672,7 @@ class BatchProcessor:
           ServiceUnavailable,
           TooManyRequests,
           InternalServerError,
+          api_exceptions.Aborted,
           _RetryableWriteResponseError,
           asyncio.TimeoutError,
       ) as e:
@@ -3984,9 +4684,10 @@ class BatchProcessor:
           if self.exactly_once_delivery and had_ambiguous_send:
             self._desync_stream()
           logger.error(
-              "BigQuery Batch Dropped after %s attempts. Last error: %s."
+              "BigQuery Batch Dropped after %s attempts. Last error: %s: %s."
               " Total rows dropped (retry exhausted): %s",
               self.retry_config.max_retries + 1,
+              type(e).__name__,
               e,
               total,
           )
@@ -3997,9 +4698,10 @@ class BatchProcessor:
         )
         logger.warning(
             "BigQuery write failed (Attempt %s), retrying in %.2fs..."
-            " Error: %s",
+            " Error: %s: %s",
             attempt,
             sleep_time,
+            type(e).__name__,
             e,
         )
         await asyncio.sleep(sleep_time)
@@ -4336,19 +5038,25 @@ class HybridContentParser:
     Known formatter/redaction sentinels are already safe and must not be
     reinterpreted as malformed JSON merely because they are bracketed. All
     other raw text goes through the same fail-closed credential sanitizer used
-    for structured attributes. Length truncation remains a separate pass so
-    the sanitized value is also the value sent to GCS.
+    for structured attributes, followed by the plain-text credential boundary.
+    Length truncation remains a separate pass so the sanitized value is also
+    the value sent to GCS.
     """
     if text in (_FORMATTER_FAILED_SENTINEL, "[REDACTED]"):
       return text, False
+    if text in _RESPONSE_TEXT_SENTINELS:
+      return text, True
     sanitized, content_lost = _recursive_smart_truncate(text, -1)
     if sanitized == "[UNPARSEABLE_JSON_BLOB]":
       # Raw content is user-facing prose, not an opaque attributes blob.
       # Reusing the attributes sanitizer made every invalid bracket-led
       # message ("[INFO]", Markdown links, "{not json}") disappear. Restore
-      # only bounded prose with no raw or encoded credential construct;
-      # malformed credential documents remain fail-closed while ordinary
-      # Windows paths and decoder diagnostics stay byte-identical.
+      # only bounded text with no raw or encoded live credential, and, when
+      # the text is JSON-shaped (brace/array-led or with a quoted "key":), no
+      # credential marker at all, since a malformed JSON document can carry a
+      # live value next to an already-redacted one: "{token=[REDACTED]} ..."
+      # stays fail-closed while "[INFO] token=[REDACTED] ..." is restored.
+      # Ordinary Windows paths and decoder diagnostics stay byte-identical.
       stripped = _strip_bom_ws(text)
       if (
           len(stripped) <= _MAX_JSON_INSPECT_CHARS
@@ -4359,9 +5067,11 @@ class HybridContentParser:
           json.loads(stripped)
         except (ValueError, RecursionError, MemoryError):
           return text, False
+      return "[UNPARSEABLE_JSON_BLOB]", True
     if not isinstance(sanitized, str):
       return "[UNSUPPORTED_OBJECT]", True
-    return sanitized, content_lost
+    sanitized, sens_lost = _sanitize_sensitive_text(sanitized, -1)
+    return sanitized, content_lost or sens_lost
 
   def _sanitize_and_truncate(self, text: str) -> tuple[str, bool]:
     sanitized, content_lost = self._sanitize_raw_text(text)
@@ -4398,7 +5108,7 @@ class HybridContentParser:
         changed = True
         redact_next_path_segment = False
         continue
-      if _is_sensitive_text_key(canonical_segment):
+      if _callback_helpers.is_sensitive_uri_segment(canonical_segment):
         path_segments[index] = quote("[REDACTED]", safe="")
         changed = True
         redact_next_path_segment = True
@@ -4410,7 +5120,7 @@ class HybridContentParser:
 
     safe_query: list[tuple[str, str]] = []
     for key, value in query:
-      if _is_sensitive_text_key(key):
+      if _callback_helpers.is_sensitive_key(key, identifier_only=True):
         safe_query.append((key, "[REDACTED]"))
         changed = True
         continue
@@ -4440,7 +5150,14 @@ class HybridContentParser:
     # Pydantic serializes nested models itself, without calling their own
     # model_dump.
     dumped = value.model_dump(exclude_none=True, mode="json", warnings=False)
+    dumped, mask_truncated = _callback_helpers.mask_credential_values(
+        value,
+        dumped,
+        max_depth=_MAX_SANITIZE_DEPTH,
+        max_nodes=_MAX_SANITIZE_NODES,
+    )
     sanitized, content_lost = _recursive_smart_truncate(dumped, self.max_length)
+    content_lost = content_lost or mask_truncated
     if not isinstance(sanitized, dict):
       return {"value": "[UNSUPPORTED_OBJECT]"}, True
 
@@ -4482,7 +5199,9 @@ class HybridContentParser:
             if type(key) is not str:
               key = str.__str__(key)
             canonical_key = _canonicalize_common_ascii_escapes(key)
-            redact_item = _is_sensitive_text_key(canonical_key)
+            redact_item = _callback_helpers.is_sensitive_key(
+                canonical_key, identifier_only=True
+            )
             safe_key, key_replaced = _sanitize_sensitive_text(
                 key, self.max_length
             )
@@ -4685,6 +5404,14 @@ class HybridContentParser:
         )
         if response_lost:
           is_truncated = True
+        if _callback_helpers.is_credential_hitl_part(
+            name=part.function_response.name,
+            call_id=part.function_response.id,
+        ) and isinstance(response, dict):
+          response = dict(response)
+          response["response"] = _callback_helpers.sanitize_credential_response(
+              response.get("response")
+          )
         name = response.get("name") or "unknown"
         if not isinstance(name, str):
           name = "[UNSUPPORTED_OBJECT]"
@@ -4836,9 +5563,36 @@ class HybridContentParser:
       return {"text_summary": summary}, parts, trunc
 
     elif isinstance(content, (dict, list)):
-      json_payload, is_truncated = _recursive_smart_truncate(
-          content, self.max_length
+      raw_text_summary = (
+          content.get("text_summary")
+          if type(content) is dict  # pylint: disable=unidiomatic-typecheck
+          and type(content.get("text_summary")) is str  # pylint: disable=unidiomatic-typecheck
+          else None
       )
+      if raw_text_summary is not None:
+        if raw_text_summary in _RESPONSE_TEXT_SENTINELS:
+          summary_val = raw_text_summary
+          summary_trunc = raw_text_summary in (
+              _FORMATTING_FAILED_SENTINEL,
+              "[CONTENT_PARSE_FAILED]",
+              "[UNPARSEABLE_JSON_BLOB]",
+              "[UNSUPPORTED_OBJECT]",
+              "[REDACTED_SENSITIVE_TEXT]",
+          )
+        else:
+          summary_val, summary_trunc = process_text(raw_text_summary)
+        staged_content = dict(content)
+        staged_content["text_summary"] = ""
+        json_payload, dict_trunc = _recursive_smart_truncate(
+            staged_content, self.max_length
+        )
+        if isinstance(json_payload, dict) and "text_summary" in json_payload:
+          json_payload["text_summary"] = summary_val
+        is_truncated = summary_trunc or dict_trunc
+      else:
+        json_payload, is_truncated = _recursive_smart_truncate(
+            content, self.max_length
+        )
     elif isinstance(content, str):
       json_payload, is_truncated = process_text(content)
     elif content is None:
@@ -5457,11 +6211,32 @@ WHERE
   event_type = '{event_type}'
 """
 
+# Upper bound on concurrent view lookups and view DDL jobs during setup.
+_VIEW_SETUP_MAX_WORKERS = 8
+
+# Page size requested from BigQuery list_tables during view discovery.
+_VIEW_LIST_PAGE_SIZE = 1000
+
+_ViewTaskItemT = TypeVar("_ViewTaskItemT")
+_ViewTaskResultT = TypeVar("_ViewTaskResultT")
+
+
+def _view_query(ddl: str) -> str:
+  """Returns the query of a ``CREATE OR REPLACE VIEW ... AS`` statement."""
+  return ddl.replace("\r\n", "\n").partition(" AS\n")[2].strip()
+
+
+def _is_interpreter_shutdown_error(exc: RuntimeError) -> bool:
+  """Whether a ThreadPoolExecutor RuntimeError indicates interpreter shutdown."""
+  return sys.is_finalizing() or "interpreter shutdown" in str(exc).lower()
+
+
 # The eval views rebuild event rows into the
 # ``google.cloud.aiplatform.v1beta1.AgentData`` JSON in a ``trace`` column
 # for agent evaluation:
 # - USER_MESSAGE_RECEIVED becomes user text; TOOL_STARTING and HITL_*_REQUEST
-#   a function_call; AGENT_TRANSFER a ``transfer_to_agent`` function_call; and
+#   a function_call; AGENT_TRANSFER a ``transfer_to_agent`` function_call
+#   paired with an empty ``transfer_to_agent`` function_response; and
 #   TOOL_COMPLETED and HITL_*_REQUEST_COMPLETED a function_response whose
 #   non-object result is wrapped as ``{"result": ...}``.  TOOL_ERROR, which is
 #   logged instead of TOOL_COMPLETED when a tool raises, becomes a
@@ -5498,9 +6273,11 @@ WHERE
 #   with ``TO_JSON_STRING``).
 # - An agent's ``instruction`` comes from its latest AGENT_STARTING event.
 #   Where none logged one (a callable ``InstructionProvider`` is not logged as
-#   text), it falls back to ``logged_system_prompt`` from
-#   ``SessionAgentPrompts``, the earliest non-empty ``system_prompt`` logged
-#   for that agent in the session's LLM_REQUEST events.
+#   text), it falls back to ``scoped_system_prompt`` from ``AgentLatest`` (the
+#   earliest non-empty ``system_prompt`` logged for that agent in the turn or
+#   session scope) and then to ``logged_system_prompt`` from
+#   ``SessionAgentPrompts`` (the earliest non-empty ``system_prompt`` logged
+#   for that agent in the session's LLM_REQUEST events).
 # - ``trace`` holds only ``agents`` and ``turns``, and every nested object uses
 #   proto field names only, because unknown fields are rejected.
 # - No output column is named ``status``, avoiding collisions with
@@ -5508,7 +6285,8 @@ WHERE
 # - Tool metrics (``tool_call_count``, ``tool_error_count``,
 #   ``distinct_tools_used`` and the consecutive-call columns) skip the
 #   ``transfer_to_agent`` tool, whose handoff the trace carries as the
-#   AGENT_TRANSFER function_call, and the ``adk_request_credential``,
+#   AGENT_TRANSFER function_call and paired function_response, and the
+#   ``adk_request_credential``,
 #   ``adk_request_confirmation`` and ``adk_request_input`` tools, which the
 #   framework calls to pause for a credential, a confirmation or the user's
 #   input.  A TOOL_STARTING row that names no tool is not a tool call, though
@@ -5627,6 +6405,209 @@ class EventData:
   # on terminal LLM_RESPONSE rows). When set, takes precedence over
   # getattr(source_event, "custom_metadata", None).
   custom_metadata: Optional[collections.abc.Mapping[str, Any]] = None
+  # The row's event time when it is written later than the event happened.
+  _timestamp: datetime | None = field(default=None, repr=False)
+  # Snapshot of ambient OTel SpanContext when captured before deferred emit.
+  _otel_span_context: trace.SpanContext | None = field(default=None, repr=False)
+  # Snapshot of nested AgentTool parent context ``(parent_session_id,
+  # parent_invocation_id)`` when captured before deferred emit; ``None`` means
+  # resolve live from contextvars.
+  _parent_context: tuple[str | None, str | None] | None = field(
+      default=None, repr=False
+  )
+  # When True, ``parent_span_id_override`` is applied even when ``None``
+  # (distinguishing an explicit root-level parent from an unset override).
+  _has_parent_span_id_override: bool = field(default=False, repr=False)
+  # When True, ``_log_event`` skips draining task-local held requests to avoid
+  # re-entrant drains when entered from ``_emit_held_llm_request``.
+  _skip_held_flush: bool = field(default=False, repr=False)
+  # When True, ``_log_event`` admits the row while shutdown is draining held
+  # requests (``_held_shutdown_active``), before ``_is_shutting_down`` flips.
+  _from_shutdown_drain: bool = field(default=False, repr=False)
+
+
+_MAX_HELD_LLM_REQUESTS = 1024
+
+
+@dataclass
+class _DrainProgress:
+  """Tracks claimed vs emitted counts during a shutdown held-request drain."""
+
+  claimed: int = 0
+  emitted: int = 0
+
+  @property
+  def unwritten(self) -> int:
+    return max(0, self.claimed - self.emitted)
+
+
+def _resolve_parent_context(
+    callback_context: CallbackContext,
+) -> tuple[str | None, str | None]:
+  """Returns ``(parent_session_id, parent_invocation_id)`` for nested runs."""
+  records = _span_records_ctx.get()
+  if records and _is_nested_plugin_run(callback_context, records[-1]):
+    # Like the suspended frame, read the parent from its enclosing span: no
+    # invocation is active if the parent's ensure_invocation_span never ran.
+    return (
+        records[-1].session_id or None,
+        records[-1].invocation_id or None,
+    )
+  parent_frame = TraceManager._get_parent_invocation_frame(callback_context)
+  if parent_frame is not None:
+    return (
+        parent_frame.session_id or None,
+        parent_frame.invocation_id or None,
+    )
+  return None, _get_nested_parent_invocation_id(callback_context)
+
+
+@dataclass(eq=False)
+class _HeldLlmRequest:
+  """A model request whose LLM_REQUEST row waits for the request to be final.
+
+  ``written`` lives on the object and is claimed under
+  ``_held_llm_requests_guard`` so that neither a copied context variable nor an
+  event/shutdown drain can write the same request twice.
+  """
+
+  plugin_ref: weakref.ref["BigQueryAgentAnalyticsPlugin"]
+  callback_context: CallbackContext
+  llm_request: LlmRequest
+  timestamp: datetime
+  trace_id: str | None
+  span_id: str | None
+  parent_span_id: str | None
+  invocation_id: str | None
+  event_actions: EventActions | None
+  pre_first_content: Any = None
+  otel_span_context: trace.SpanContext | None = None
+  parent_context: tuple[str | None, str | None] = (None, None)
+  task_ref: weakref.ref[asyncio.Task[Any]] | None = None
+  written: bool = False
+  generation: int = 0
+  pid: int = field(default_factory=os.getpid)
+
+
+_UNSET_INVOCATION_ID: Any = object()
+
+
+def _prune_held_ctx_entries(
+    entries: tuple[tuple[int, _HeldLlmRequest], ...],
+    *,
+    exclude_plugin_key: int | None = None,
+    exclude_invocation_id: Any = _UNSET_INVOCATION_ID,
+) -> tuple[tuple[int, _HeldLlmRequest], ...]:
+  """Drops excluded, written, cross-PID, or GC'd plugin entries."""
+  current_pid = os.getpid()
+  kept: list[tuple[int, _HeldLlmRequest]] = []
+  for k, v in entries:
+    if v.written or v.pid != current_pid or v.plugin_ref() is None:
+      continue
+    if exclude_plugin_key is not None and k == exclude_plugin_key:
+      if (
+          exclude_invocation_id is _UNSET_INVOCATION_ID
+          or v.invocation_id == exclude_invocation_id
+      ):
+        continue
+    kept.append((k, v))
+  return tuple(kept)
+
+
+def _is_finished_held_task(held: _HeldLlmRequest) -> bool:
+  """Returns True when ``held``'s owning task finished or was GC'd."""
+  if held.task_ref is None:
+    return False
+  task = held.task_ref()
+  return task is None or task.done()
+
+
+def _restore_adapter_mutated_request(
+    llm_request: LlmRequest,
+    held: _HeldLlmRequest,
+    *,
+    from_model_boundary: bool = False,
+) -> LlmRequest:
+  """Returns a non-mutating view restoring Gemma 3's prepended prompt turn.
+
+  When draining from a model boundary (``after_model_callback`` /
+  ``on_model_error_callback``), restores Gemma 3's post-callback instruction
+  directly from wire ``contents[0]`` if ``contents[1]`` is identical to the
+  pre-call first content. Fails closed for all other cases (never restoring
+  pre-callback ``system_instruction`` or ``labels`` snapshots for
+  ``computer_use``, ``GEMINI_API``, Gemma 3 empty/rebuilt turns, or explicit
+  context caching) so downstream callback redactions or clears are never
+  undone. For Gemma 3 with function tools,
+  ``Gemma._move_function_calls_into_system_instruction`` appends the
+  function-calling preamble before prepending the instruction turn and rewrites
+  tool call/response history turns to text in place; ``LLM_REQUEST`` therefore
+  logs the adapter-rewritten wire prompt (including that preamble in
+  ``system_prompt``, and leaving the prepended instruction in ``contents[0]``
+  when the original ``contents[0]`` itself was rebuilt by the adapter).
+  """
+  if not from_model_boundary:
+    return llm_request
+
+  config: Any = getattr(llm_request, "config", None)
+  if config is None:
+    return llm_request
+
+  curr_sys_instr = getattr(config, "system_instruction", None)
+  curr_contents: Any = getattr(llm_request, "contents", None)
+  model_name = getattr(llm_request, "model", None)
+  is_gemma = (
+      isinstance(model_name, str)
+      and model_name.startswith("gemma-")
+      and not model_name.startswith("gemma-4")
+  )
+
+  if (
+      not is_gemma
+      or curr_sys_instr
+      or not isinstance(curr_contents, list)
+      or len(curr_contents) <= 1
+      or held.pre_first_content is None
+      or curr_contents[1] is not held.pre_first_content
+  ):
+    return llm_request
+
+  first = curr_contents[0]
+  parts = getattr(first, "parts", None)
+  if (
+      getattr(first, "role", None) != "user"
+      or not isinstance(parts, (list, tuple))
+      or len(parts) != 1
+      or not isinstance((first_text := getattr(parts[0], "text", None)), str)
+  ):
+    return llm_request
+
+  if _is_instance(config, BaseModel):
+    restored_config = config.model_copy(
+        update={"system_instruction": first_text}
+    )
+  else:
+    restored_config = copy.copy(config)
+    restored_config.system_instruction = first_text
+  updates: dict[str, Any] = {
+      "config": restored_config,
+      "contents": list(curr_contents[1:]),
+  }
+
+  if _is_instance(llm_request, BaseModel):
+    return llm_request.model_copy(update=updates)
+  restored_request = copy.copy(llm_request)
+  for field_name, value in updates.items():
+    setattr(restored_request, field_name, value)
+  return restored_request
+
+
+_held_llm_requests_ctx: contextvars.ContextVar[
+    tuple[tuple[int, _HeldLlmRequest], ...]
+] = contextvars.ContextVar("_bq_analytics_held_llm_requests", default=())
+
+_suppress_held_flush_ctx: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "_bq_analytics_suppress_held_flush", default=False
+)
 
 
 async def _close_write_transport_helper(
@@ -5866,6 +6847,17 @@ class BigQueryAgentAnalyticsPlugin(BasePlugin):
     # client and the executor it is not invalidated by shutdown, fork, or
     # pickling, and the check is not repeated once it has passed.
     self._schema_ready = False
+    # Whether the table inspected by the current _ensure_schema_exists pass
+    # carried the adk_schema_version label: None when the pass inspected no
+    # existing table (it created the table, get_table failed, or
+    # auto_schema_upgrade is off), True when the label was present with any
+    # value, and False when it was absent. Each pass resets it, as do fork
+    # and pickling, so it is valid only during that pass and its
+    # on_schema_error callback. Downstream subclass `on_schema_error` callbacks
+    # read this private probe to distinguish ADK-managed tables from
+    # pre-existing foreign tables, so keep its name and semantics stable
+    # alongside unit tests.
+    self._last_upgrade_table_had_schema_version: bool | None = None
     self._offload_disabled_warned = False
     # Workflow observation segments of the runner calls in flight, keyed by
     # invocation ID: before_run_callback opens a call's segment, and
@@ -5876,6 +6868,9 @@ class BigQueryAgentAnalyticsPlugin(BasePlugin):
     # _MAX_IN_FLIGHT_WORKFLOW_SEGMENTS segments, and shutdown() clears it.
     self._workflow_segments: dict[str, _WorkflowObservationSegment] = {}
     self._workflow_segments_guard = threading.Lock()
+    self._held_llm_requests: list[_HeldLlmRequest] = []
+    self._held_llm_requests_guard = threading.Lock()
+    self._held_shutdown_active = False
     self._init_pid = os.getpid()
     _LIVE_PLUGINS.add(self)
 
@@ -6067,7 +7062,7 @@ class BigQueryAgentAnalyticsPlugin(BasePlugin):
       return _format_content(content, max_len=self.config.max_content_length)
     except Exception as e:
       logger.warning("Content formatter failed: %s", e)
-      return "[FORMATTING FAILED]", True
+      return _FORMATTING_FAILED_SENTINEL, True
 
   async def _close_write_transport(self, write_client: Any) -> None:
     """Best-effort bounded close for a BigQuery write-client transport."""
@@ -6511,6 +7506,14 @@ class BigQueryAgentAnalyticsPlugin(BasePlugin):
     Flushes the processor associated with the current event loop, or the
     background processor when decoupled flushing is enabled.
     """
+    if not _suppress_held_flush_ctx.get():
+      active_inv = _active_invocation_id_ctx.get()
+      await self._write_held_llm_request(
+          invocation_id=(
+              active_inv if active_inv is not None else _UNSET_INVOCATION_ID
+          )
+      )
+    await self._write_matching_held_llm_requests(reclaim_finished=True)
     try:
       self._cleanup_stale_loop_states()
       target_loop = (
@@ -6541,8 +7544,9 @@ class BigQueryAgentAnalyticsPlugin(BasePlugin):
     Reasons are LOSS INCIDENTS, not uniformly dropped rows:
     ``formatter_failed`` and ``content_parse_failed`` mean the row WAS
     written with its content replaced by a sentinel; ``setup_unavailable``,
-    ``shutdown_race``, ``shutdown_timeout``, ``shutdown_cancelled``, and
-    ``stale_loop`` mean the row was never written.
+    ``shutdown_race``, ``shutdown_timeout``, ``shutdown_cancelled``,
+    ``stale_loop``, and ``held_request_emit_failed`` mean the row was never
+    written.
     ``workflow_observation_capacity`` counts workflow observation summaries
     never written because a runner call observed more distinct node paths than
     ``BigQueryLoggerConfig.max_observation_summaries_per_segment`` (exact up to
@@ -6638,11 +7642,21 @@ class BigQueryAgentAnalyticsPlugin(BasePlugin):
     # missing/unready table. A success is remembered in _schema_ready rather
     # than in _started, which every close() clears: a host that builds a
     # short-lived Runner per request over one shared plugin closes it on each
-    # request, and replaying the pass there costs one CREATE OR REPLACE VIEW
-    # per analytics view, on the request path, against a daily quota. A view
-    # that failed leaves the flag False, so the pass runs again.
+    # request, and replaying the pass there would re-run the table check,
+    # list_tables/get_table view lookups, and DDL for any changed views on the
+    # request path. A view that failed leaves the flag False, so the pass runs
+    # again.
     if not self._schema_ready:
-      if await loop.run_in_executor(executor, self._ensure_schema_exists):
+      ensure_schema: Callable[[], bool] = self._ensure_schema_exists
+      if (
+          claimed_generation is not None
+          and getattr(ensure_schema, "__func__", None)
+          is _BASE_ENSURE_SCHEMA_EXISTS
+      ):
+        ensure_schema = functools.partial(
+            self._ensure_schema_exists, generation=claimed_generation
+        )
+      if await loop.run_in_executor(executor, ensure_schema):
         self._schema_ready = True
 
     if not self.parser:
@@ -6739,7 +7753,7 @@ class BigQueryAgentAnalyticsPlugin(BasePlugin):
           exc_info=True,
       )
 
-  def _ensure_schema_exists(self) -> bool:
+  def _ensure_schema_exists(self, *, generation: int | None = None) -> bool:
     """Ensures the BigQuery table exists with the correct schema.
 
     When ``config.auto_schema_upgrade`` is True and the table already
@@ -6749,19 +7763,32 @@ class BigQueryAgentAnalyticsPlugin(BasePlugin):
     A missing or unready table raises. View creation does not, so its
     outcome is reported here instead.
 
+    Args:
+      generation: Lifecycle generation claimed by the caller before any
+        setup ``await``. Defaults to ``self._generation``.
+
     Returns:
       True if the table is ready and every requested view was created,
-      False if a view failed and the pass is worth repeating.
+      False if a view failed and the pass is worth repeating, or if the
+      plugin is shutting down or ``generation`` is stale (without issuing
+      RPCs).
 
     Raises:
       RuntimeError: The client or the schema is not initialized.
       google.cloud.exceptions.GoogleCloudError: The table could not be read
         or created, or a required schema upgrade failed.
     """
+    if self._is_shutting_down or (
+        generation is not None and self._generation != generation
+    ):
+      return False
+    self._last_upgrade_table_had_schema_version = None
     client = self._require_client()
     self._require_schema()
+    if generation is None:
+      generation = self._generation
     try:
-      ready = self._ensure_schema_exists_impl(client)
+      ready = self._ensure_schema_exists_impl(client, generation=generation)
     except Exception as e:
       self._notify_schema_error(e)
       raise
@@ -6769,18 +7796,19 @@ class BigQueryAgentAnalyticsPlugin(BasePlugin):
       self._notify_schema_ready()
     return ready
 
-  def _ensure_schema_exists_impl(self, client: bigquery.Client) -> bool:
+  def _ensure_schema_exists_impl(
+      self, client: bigquery.Client, generation: int | None = None
+  ) -> bool:
     """Table readiness pass; see ``_ensure_schema_exists``."""
+    if generation is None:
+      generation = self._generation
+    if self._view_setup_stopped(client, generation):
+      return False
     try:
       existing_table = client.get_table(self.full_table_id)
       if self.config.auto_schema_upgrade:
         self._maybe_upgrade_schema(existing_table)
-      views_ok = True
-      if self.config.create_views:
-        views_ok = self._create_analytics_views() and views_ok
-      if self.config.create_eval_views:
-        views_ok = self._create_eval_views() and views_ok
-      return views_ok
+      return self._ensure_views(client, generation=generation)
     except cloud_exceptions.NotFound:
       logger.info("Table %s not found, creating table.", self.full_table_id)
       tbl = bigquery.Table(self.full_table_id, schema=self._schema)
@@ -6812,12 +7840,7 @@ class BigQueryAgentAnalyticsPlugin(BasePlugin):
             exc_info=True,
         )
         raise
-      views_ok = True
-      if self.config.create_views:
-        views_ok = self._create_analytics_views() and views_ok
-      if self.config.create_eval_views:
-        views_ok = self._create_eval_views() and views_ok
-      return views_ok
+      return self._ensure_views(client, generation=generation)
     except Exception as e:
       # Fail setup: swallowing control-plane errors here let
       # the plugin mark itself started against a missing/unready table.
@@ -6849,12 +7872,12 @@ class BigQueryAgentAnalyticsPlugin(BasePlugin):
         copy of the existing field with the missing sub-fields
         appended.
     """
-    existing_by_name = {f.name: f for f in existing}
+    existing_by_name = {f.name.lower(): f for f in existing}
     new_fields: list[bq_schema.SchemaField] = []
     updated_records: list[bq_schema.SchemaField] = []
 
     for desired_field in desired:
-      existing_field = existing_by_name.get(desired_field.name)
+      existing_field = existing_by_name.get(desired_field.name.lower())
       if existing_field is None:
         new_fields.append(desired_field)
         continue
@@ -6884,18 +7907,15 @@ class BigQueryAgentAnalyticsPlugin(BasePlugin):
           # Build a merged sub-field list.
           merged_sub = list(existing_field.fields)
           # Replace updated nested records in-place.
-          updated_names = {f.name for f in sub_updated}
+          updated_by_name = {f.name.lower(): f for f in sub_updated}
           merged_sub = [
-              next(u for u in sub_updated if u.name == f.name)
-              if f.name in updated_names
-              else f
-              for f in merged_sub
+              updated_by_name.get(f.name.lower(), f) for f in merged_sub
           ]
           # Append entirely new sub-fields.
           merged_sub.extend(sub_new)
           # Rebuild via API representation to preserve all
           # existing field attributes (policy_tags, etc.).
-          api_repr = existing_field.to_api_repr()
+          api_repr = dict(existing_field.to_api_repr())
           api_repr["fields"] = [sf.to_api_repr() for sf in merged_sub]
           updated_records.append(bq_schema.SchemaField.from_api_repr(api_repr))
 
@@ -6912,13 +7932,14 @@ class BigQueryAgentAnalyticsPlugin(BasePlugin):
         existing_table: The current BigQuery table object.
     """
     schema = self._require_schema()
+    stored_version = (existing_table.labels or {}).get(
+        _SCHEMA_VERSION_LABEL_KEY
+    )
+    self._last_upgrade_table_had_schema_version = stored_version is not None
     new_fields, updated_records = self._schema_fields_match(
         list(existing_table.schema or []), schema
     )
 
-    stored_version = (existing_table.labels or {}).get(
-        _SCHEMA_VERSION_LABEL_KEY
-    )
     # No-op only when there is genuinely nothing to add AND the version label
     # is current. We must NOT early-return on the label alone: ``self._schema``
     # is projection-dependent, so relaxing ``payload_column_denylist``
@@ -6934,12 +7955,10 @@ class BigQueryAgentAnalyticsPlugin(BasePlugin):
 
     if new_fields or updated_records:
       # Build merged top-level schema.
-      updated_names = {f.name for f in updated_records}
+      updated_by_name = {f.name.lower(): f for f in updated_records}
       merged = [
-          next(u for u in updated_records if u.name == f.name)
-          if f.name in updated_names
-          else f
-          for f in existing_table.schema
+          updated_by_name.get(f.name.lower(), f)
+          for f in existing_table.schema or []
       ]
       merged.extend(new_fields)
       existing_table.schema = merged
@@ -7004,19 +8023,9 @@ class BigQueryAgentAnalyticsPlugin(BasePlugin):
       kept.append(expr)
     return kept
 
-  def _create_analytics_views(self) -> bool:
-    """Creates per-event-type BigQuery views (idempotent).
-
-    Each view filters the events table by ``event_type`` and
-    extracts JSON columns into typed, queryable columns.  Uses
-    ``CREATE OR REPLACE VIEW`` so it is safe to call repeatedly.
-    Errors are logged but never raised.
-
-    Returns:
-      True if every view was created, False if any of them failed.
-    """
-    client = self._require_client()
-    created_all = True
+  def _analytics_view_ddl(self) -> dict[str, str]:
+    """Maps each analytics view name to its ``CREATE OR REPLACE VIEW`` DDL."""
+    ddl_by_view: dict[str, str] = {}
     for event_type, extra_cols in _EVENT_VIEW_DEFS.items():
       view_name = self.config.view_prefix + "_" + event_type.lower()
       # Projection-aware views -- drop any derived column whose SQL
@@ -7024,7 +8033,7 @@ class BigQueryAgentAnalyticsPlugin(BasePlugin):
       # Common columns are all protected, so they always remain.
       projected_extra = self._project_view_columns(extra_cols)
       columns = ",\n  ".join(list(_VIEW_COMMON_COLUMNS) + projected_extra)
-      sql = _VIEW_SQL_TEMPLATE.format(
+      ddl_by_view[view_name] = _VIEW_SQL_TEMPLATE.format(
           project=self.project_id,
           dataset=self.dataset_id,
           view_name=view_name,
@@ -7032,22 +8041,344 @@ class BigQueryAgentAnalyticsPlugin(BasePlugin):
           table=self.table_id,
           event_type=event_type,
       )
-      try:
-        client.query(sql).result()
-      except cloud_exceptions.Conflict:
-        logger.debug(
-            "View %s was updated concurrently by another process.",
-            view_name,
-        )
-      except Exception as e:
-        created_all = False
-        logger.error(
-            "Failed to create view %s: %s",
-            view_name,
+    return ddl_by_view
+
+  def _view_setup_stopped(
+      self, client: bigquery.Client, generation: int | None = None
+  ) -> bool:
+    """Whether shutdown has retired the client or generation of a view pass."""
+    return (
+        self._is_shutting_down
+        or self.client is not client
+        or (generation is not None and self._generation != generation)
+    )
+
+  def _run_bounded_view_tasks(
+      self,
+      items: collections.abc.Sequence[_ViewTaskItemT],
+      fn: Callable[[_ViewTaskItemT], _ViewTaskResultT],
+      *,
+      client: bigquery.Client,
+      generation: int | None,
+      task_label: str,
+  ) -> tuple[list[_ViewTaskResultT], bool]:
+    """Runs view setup tasks with bounded parallelism and safe fallbacks.
+
+    Skips thread-pool overhead for a single item, stops submitting when
+    shutdown retires the client or generation, falls back sequentially on
+    thread-limit ``RuntimeError`` without duplicating already-submitted work,
+    and aborts cleanly on interpreter-shutdown ``RuntimeError``.
+
+    Returns:
+      ``(results, aborted_by_shutdown)``.
+    """
+    if not items:
+      return [], False
+    if self._view_setup_stopped(client, generation):
+      return [], True
+    if len(items) == 1:
+      return [fn(items[0])], self._view_setup_stopped(client, generation)
+
+    slots: list[tuple[_ViewTaskResultT] | None] = [None] * len(items)
+    submitted: list[ConcurrentFuture[None]] = []
+    needs_fallback = False
+    shutdown_error: RuntimeError | None = None
+
+    def _run_index(idx: int) -> None:
+      slots[idx] = (fn(items[idx]),)
+
+    try:
+      with ThreadPoolExecutor(
+          max_workers=min(_VIEW_SETUP_MAX_WORKERS, len(items)),
+          thread_name_prefix="bqaa-views",
+      ) as pool:
+        for idx in range(len(items)):
+          if self._view_setup_stopped(client, generation):
+            break
+          try:
+            submitted.append(pool.submit(_run_index, idx))
+          except RuntimeError as e:
+            if _is_interpreter_shutdown_error(e):
+              shutdown_error = e
+            else:
+              logger.warning(
+                  "Could not schedule parallel %s (%s); falling back to"
+                  " sequential execution.",
+                  task_label,
+                  e,
+              )
+              needs_fallback = True
+            break
+    except RuntimeError as e:
+      if _is_interpreter_shutdown_error(e):
+        shutdown_error = e
+      elif not needs_fallback:
+        logger.warning(
+            "Could not schedule parallel %s (%s); falling back to sequential"
+            " execution.",
+            task_label,
             e,
-            exc_info=True,
         )
-    return created_all
+        needs_fallback = True
+
+    for fut in submitted:
+      fut.result()
+
+    if shutdown_error is not None:
+      logger.warning(
+          "Could not schedule parallel %s during interpreter shutdown (%s).",
+          task_label,
+          shutdown_error,
+      )
+      return [slot[0] for slot in slots if slot is not None], True
+
+    if needs_fallback:
+      for idx in range(len(items)):
+        if slots[idx] is not None:
+          continue
+        if self._view_setup_stopped(client, generation):
+          return [slot[0] for slot in slots if slot is not None], True
+        slots[idx] = (fn(items[idx]),)
+
+    return (
+        [slot[0] for slot in slots if slot is not None],
+        self._view_setup_stopped(client, generation),
+    )
+
+  def _stored_view_queries(
+      self,
+      client: bigquery.Client,
+      view_names: collections.abc.Collection[str],
+      generation: int | None = None,
+  ) -> dict[str, str] | None:
+    """Reads the stored query of each named view that exists in the dataset.
+
+    A view that is missing, that cannot be read, or that uses legacy SQL is
+    left out, so that the caller replaces it. Returns None if view setup was
+    stopped by plugin or interpreter shutdown.
+    """
+    if self._view_setup_stopped(client, generation):
+      return None
+    remaining = set(view_names)
+    if not remaining:
+      return {}
+    dataset = f"{self.project_id}.{self.dataset_id}"
+    try:
+      try:
+        tables = client.list_tables(dataset, page_size=_VIEW_LIST_PAGE_SIZE)
+      except TypeError:
+        tables = client.list_tables(dataset)
+      present: list[str] = []
+      for table in tables:
+        if self._view_setup_stopped(client, generation):
+          return None
+        if table.table_id in remaining:
+          remaining.discard(table.table_id)
+          if getattr(table, "table_type", "VIEW") == "VIEW":
+            present.append(table.table_id)
+          if not remaining:
+            break
+    except Exception as e:
+      logger.warning(
+          "Could not list the tables of %s (%s); replacing every view.",
+          dataset,
+          e,
+      )
+      return {}
+
+    def read(view_name: str) -> str | None:
+      if self._view_setup_stopped(client, generation):
+        return None
+      try:
+        view = client.get_table(f"{dataset}.{view_name}")
+      except Exception as e:
+        logger.warning(
+            "Could not read view %s (%s); replacing it.", view_name, e
+        )
+        return None
+      view_query = getattr(view, "view_query", None)
+      if getattr(view, "view_use_legacy_sql", None) is True or not isinstance(
+          view_query, str
+      ):
+        return None
+      return view_query.replace("\r\n", "\n").strip()
+
+    if not present:
+      return {}
+    queries, aborted_by_shutdown = self._run_bounded_view_tasks(
+        present,
+        read,
+        client=client,
+        generation=generation,
+        task_label=f"view lookup for {dataset}",
+    )
+    if aborted_by_shutdown:
+      return None
+    return {
+        view_name: query
+        for view_name, query in zip(present, queries)
+        if query is not None
+    }
+
+  def _ensure_views(
+      self, client: bigquery.Client, generation: int | None = None
+  ) -> bool:
+    """Creates the configured views that are missing or out of date."""
+    if not self.config.create_views and not self.config.create_eval_views:
+      return True
+    if generation is None:
+      generation = self._generation
+    if self._view_setup_stopped(client, generation):
+      return False
+    # Compare __func__ against saved base references so zero-arg subclass
+    # overrides (e.g., monitoring wrappers) and class/instance patches still
+    # run.
+    analytics_overridden = (
+        getattr(self._create_analytics_views, "__func__", None)
+        is not _BASE_CREATE_ANALYTICS_VIEWS
+    )
+    eval_overridden = (
+        getattr(self._create_eval_views, "__func__", None)
+        is not _BASE_CREATE_EVAL_VIEWS
+    )
+    analytics_ddl: dict[str, str] | None = None
+    view_names: list[str] = []
+    if self.config.create_views and not analytics_overridden:
+      analytics_ddl = self._analytics_view_ddl()
+      view_names += analytics_ddl
+    if self.config.create_eval_views and not eval_overridden:
+      view_names += [
+          self.config.view_prefix + "_" + suffix
+          for suffix in ("eval_session", "eval_turn")
+      ]
+    stored: dict[str, str] | None
+    if view_names:
+      stored = self._stored_view_queries(
+          client, frozenset(view_names), generation=generation
+      )
+    else:
+      stored = {}
+    if stored is None or self._view_setup_stopped(client, generation):
+      return False
+    views_ok = True
+    if self.config.create_views:
+      if analytics_overridden:
+        views_ok = self._create_analytics_views() and views_ok
+      else:
+        analytics_ok = self._create_analytics_views_impl(
+            stored,
+            client,
+            generation=generation,
+            ddl_by_view=analytics_ddl,
+        )
+        if analytics_ok is None:
+          return False
+        views_ok = analytics_ok and views_ok
+    if self.config.create_eval_views:
+      if self._view_setup_stopped(client, generation):
+        return False
+      if eval_overridden:
+        views_ok = self._create_eval_views() and views_ok
+      else:
+        views_ok = (
+            self._create_eval_views_impl(stored, client, generation=generation)
+            and views_ok
+        )
+    return views_ok
+
+  def _replace_view(
+      self,
+      client: bigquery.Client,
+      view_name: str,
+      ddl: str,
+      *,
+      generation: int | None = None,
+  ) -> bool:
+    """Runs one ``CREATE OR REPLACE VIEW`` statement; logs instead of raising."""
+    if self._view_setup_stopped(client, generation):
+      return False
+    try:
+      client.query(ddl).result()
+    except cloud_exceptions.Conflict:
+      logger.debug(
+          "View %s was updated concurrently by another process.",
+          view_name,
+      )
+    except Exception as e:
+      logger.error(
+          "Failed to create view %s: %s",
+          view_name,
+          e,
+          exc_info=True,
+      )
+      return False
+    return True
+
+  def _create_analytics_views_impl(
+      self,
+      stored: collections.abc.Mapping[str, str] | None = None,
+      client: bigquery.Client | None = None,
+      generation: int | None = None,
+      ddl_by_view: collections.abc.Mapping[str, str] | None = None,
+  ) -> bool | None:
+    """Creates per-event-type views, skipping any whose stored query matches.
+
+    Returns:
+      True if every view is up to date or created, False if any failed, or
+      None if view setup was stopped by plugin or interpreter shutdown.
+    """
+    client = client or self._require_client()
+    if generation is None:
+      generation = self._generation
+    if self._view_setup_stopped(client, generation):
+      return None
+    if ddl_by_view is None:
+      ddl_by_view = self._analytics_view_ddl()
+    stale = [
+        (view_name, ddl)
+        for view_name, ddl in ddl_by_view.items()
+        if stored is None or stored.get(view_name) != _view_query(ddl)
+    ]
+    if not stale:
+      return True
+    first_ok = True
+    remaining = stale
+    # Run stale[0] synchronously on the calling thread to warm the unlocked
+    # lazy client._http AuthorizedSession before worker threads share client.
+    if stored is None and len(stale) > 1:
+      first_ok = self._replace_view(
+          client, stale[0][0], stale[0][1], generation=generation
+      )
+      if self._view_setup_stopped(client, generation):
+        return None
+      remaining = stale[1:]
+    results, aborted_by_shutdown = self._run_bounded_view_tasks(
+        remaining,
+        lambda view: self._replace_view(
+            client, view[0], view[1], generation=generation
+        ),
+        client=client,
+        generation=generation,
+        task_label="analytics view creation",
+    )
+    if aborted_by_shutdown or self._view_setup_stopped(client, generation):
+      return None
+    if len(results) != len(remaining):
+      return False
+    return first_ok and all(results)
+
+  def _create_analytics_views(self) -> bool:
+    """Creates per-event-type BigQuery views (idempotent).
+
+    Each view filters the events table by ``event_type`` and
+    extracts JSON columns into typed, queryable columns.  Uses
+    ``CREATE OR REPLACE VIEW`` so it is safe to call repeatedly.
+    The statements run concurrently.  Errors are logged but never raised.
+
+    Returns:
+      True if every view was created, False if any of them failed.
+    """
+    return bool(self._create_analytics_views_impl())
 
   async def create_analytics_views(self) -> None:
     """Public async helper to (re-)create all analytics views.
@@ -7111,6 +8442,50 @@ class BigQueryAgentAnalyticsPlugin(BasePlugin):
             f" missing: {sorted(missing_events)}.{hint}"
         )
 
+  def _create_eval_views_impl(
+      self,
+      stored: collections.abc.Mapping[str, str] | None = None,
+      client: bigquery.Client | None = None,
+      generation: int | None = None,
+  ) -> bool:
+    """Creates eval views sequentially, skipping any matching stored query."""
+    client = client or self._require_client()
+    if generation is None:
+      generation = self._generation
+    full_table_id = f"{self.project_id}.{self.dataset_id}.{self.table_id}"
+    created_all = True
+    for view_suffix, build_view_sql in (
+        ("eval_session", _build_eval_session_view_sql),
+        ("eval_turn", _build_eval_turn_view_sql),
+    ):
+      if self._view_setup_stopped(client, generation):
+        return False
+      view_name = self.config.view_prefix + "_" + view_suffix
+      try:
+        sql = build_view_sql(
+            full_table_id,
+            view_prefix=self.config.view_prefix,
+            denied_columns=self._denied_columns,
+        )
+      except Exception as e:
+        created_all = False
+        logger.error(
+            "Failed to create view %s: %s",
+            view_name,
+            e,
+            exc_info=True,
+        )
+        continue
+      if stored is not None and stored.get(view_name) == _view_query(sql):
+        continue
+      if not self._replace_view(client, view_name, sql, generation=generation):
+        if self._view_setup_stopped(client, generation):
+          return False
+        created_all = False
+    if self._view_setup_stopped(client, generation):
+      return False
+    return created_all
+
   def _create_eval_views(self) -> bool:
     """Creates the agent evaluation session and turn views (idempotent).
 
@@ -7121,35 +8496,7 @@ class BigQueryAgentAnalyticsPlugin(BasePlugin):
     Returns:
       True if both views were created, False if either of them failed.
     """
-    client = self._require_client()
-    full_table_id = f"{self.project_id}.{self.dataset_id}.{self.table_id}"
-    created_all = True
-    for view_suffix, build_view_sql in (
-        ("eval_session", _build_eval_session_view_sql),
-        ("eval_turn", _build_eval_turn_view_sql),
-    ):
-      view_name = self.config.view_prefix + "_" + view_suffix
-      try:
-        sql = build_view_sql(
-            full_table_id,
-            view_prefix=self.config.view_prefix,
-            denied_columns=self._denied_columns,
-        )
-        client.query(sql).result()
-      except cloud_exceptions.Conflict:
-        logger.debug(
-            "View %s was updated concurrently by another process.",
-            view_name,
-        )
-      except Exception as e:
-        created_all = False
-        logger.error(
-            "Failed to create view %s: %s",
-            view_name,
-            e,
-            exc_info=True,
-        )
-    return created_all
+    return self._create_eval_views_impl()
 
   async def create_eval_views(self) -> None:
     """Public async helper to (re-)create the agent evaluation views.
@@ -7247,6 +8594,73 @@ class BigQueryAgentAnalyticsPlugin(BasePlugin):
     target_loop.call_soon_threadsafe(_callback)
     return cf
 
+  def _is_shutdown_active(self) -> bool:
+    """Returns True while shutdown is admitted or tearing down runtime state."""
+    return (
+        self._is_shutting_down
+        or self._held_shutdown_active
+        or self._shutdown_future is not None
+    )
+
+  def _is_held_shutdown_deferring_locked(self) -> bool:
+    """Returns True while shutdown owns held-request draining.
+
+    Caller must hold ``self._held_llm_requests_guard``.
+    """
+    return (
+        not self._is_shutting_down
+        and self.config.enabled
+        and (self._held_shutdown_active or self._shutdown_future is not None)
+    )
+
+  def _mark_shutting_down_locked(self) -> None:
+    """Marks the plugin shutting down under ``self._setup_guard``."""
+    self._is_shutting_down = True
+    # Invalidate any in-flight setup: its completion must not
+    # resurrect _started after this method returns.
+    self._generation += 1
+    self._started = False
+
+  async def _drain_held_requests_for_shutdown(
+      self, timeout: float | None
+  ) -> None:
+    """Drains held LLM_REQUEST entries before teardown."""
+    drain_progress = _DrainProgress()
+    drain_loss_counted = False
+    drain_coro = self._write_matching_held_llm_requests(
+        flush_all=True,
+        _progress=drain_progress,
+        from_shutdown_drain=True,
+    )
+    try:
+      if timeout is not None:
+        drain_timeout = max(timeout, 0.0)
+        try:
+          await asyncio.wait_for(drain_coro, timeout=drain_timeout)
+        except asyncio.TimeoutError:
+          with self._held_llm_requests_guard:
+            unclaimed = sum(1 for h in self._held_llm_requests if not h.written)
+            for h in self._held_llm_requests:
+              h.written = True
+            self._held_llm_requests.clear()
+          total_lost = drain_progress.unwritten + unclaimed
+          drain_loss_counted = True
+          if total_lost:
+            self._count_local_drop("shutdown_timeout", total_lost)
+          logger.warning(
+              "Timed out draining held LLM_REQUEST entries after %.1fs"
+              " during shutdown.",
+              drain_timeout,
+          )
+      else:
+        await drain_coro
+    except asyncio.CancelledError:
+      if not drain_loss_counted and drain_progress.unwritten:
+        self._count_local_drop("shutdown_cancelled", drain_progress.unwritten)
+      raise
+    with self._setup_guard:
+      self._mark_shutting_down_locked()
+
   async def shutdown(
       self,
       timeout: float | None = None,
@@ -7262,6 +8676,7 @@ class BigQueryAgentAnalyticsPlugin(BasePlugin):
           credentials. Defaults to False so background transports persist across
           ephemeral request turns.
     """
+    needs_held_drain = False
     while True:
       waiter: Optional["ConcurrentFuture[None]"] = None
       with self._setup_guard:
@@ -7269,16 +8684,21 @@ class BigQueryAgentAnalyticsPlugin(BasePlugin):
         # the lock, two threads could both observe False, both claim
         # shutdown, tear down the same snapshot twice, and double-fold
         # identical drop counters. Exactly one caller per generation gets
-        # past this point.
-        if self._is_shutting_down:
+        # past this point. Coalesce on _shutdown_future so a second caller
+        # cannot flip _is_shutting_down while the owner drains held requests.
+        if self._shutdown_future is not None:
           waiter = self._shutdown_future
+        elif self._is_shutting_down:
+          return
         else:
-          self._is_shutting_down = True
-          # Invalidate any in-flight setup: its completion must not
-          # resurrect _started after this method returns.
-          self._generation += 1
-          self._started = False
           self._shutdown_future = ConcurrentFuture()
+          with self._held_llm_requests_guard:
+            self._held_shutdown_active = True
+            needs_held_drain = self.config.enabled and any(
+                not h.written for h in self._held_llm_requests
+            )
+          if not needs_held_drain:
+            self._mark_shutting_down_locked()
       if waiter is None:
         break  # this caller owns the teardown below
       # Coalesce on the active owner: returning early made a concurrent
@@ -7297,15 +8717,23 @@ class BigQueryAgentAnalyticsPlugin(BasePlugin):
       return
     t = timeout if timeout is not None else self.config.shutdown_timeout
     loop = asyncio.get_running_loop()
-    # Stable snapshot: shutdown used to iterate the live dict, so a
-    # concurrent state publication raised "dictionary changed size during
-    # iteration" and aborted cleanup.
-    with self._loop_states_guard:
-      states_snapshot = dict(self._loop_state_by_loop)
     teardown_completed = False
     teardown_error: Optional[BaseException] = None
     retained_remote_drains = 0
     try:
+      if needs_held_drain:
+        shutdown_deadline = (
+            time.monotonic() + max(t, 0.0) if t is not None else None
+        )
+        await self._drain_held_requests_for_shutdown(t)
+        if shutdown_deadline is not None:
+          t = max(0.0, shutdown_deadline - time.monotonic())
+
+      # Stable snapshot: shutdown used to iterate the live dict, so a
+      # concurrent state publication raised "dictionary changed size during
+      # iteration" and aborted cleanup.
+      with self._loop_states_guard:
+        states_snapshot = dict(self._loop_state_by_loop)
       # Correct Multi-Loop Shutdown:
       # 1. Shutdown current loop's processor directly.
       drained: list[asyncio.AbstractEventLoop] = []
@@ -7581,6 +9009,12 @@ class BigQueryAgentAnalyticsPlugin(BasePlugin):
         # calls that were cancelled and never closed their segment.
         with self._workflow_segments_guard:
           self._workflow_segments.clear()
+        with self._held_llm_requests_guard:
+          self._held_shutdown_active = False
+          if teardown_completed:
+            for held in self._held_llm_requests:
+              held.written = True
+            self._held_llm_requests.clear()
         self._is_shutting_down = False
         self._started = False
         completion, self._shutdown_future = self._shutdown_future, None
@@ -7611,11 +9045,14 @@ class BigQueryAgentAnalyticsPlugin(BasePlugin):
     state["_loop_states_guard"] = None
     state["_drop_counts_guard"] = None
     state["_workflow_segments_guard"] = None
+    state["_held_llm_requests_guard"] = None
     state["client"] = None
     state["_loop_state_by_loop"] = {}
     state["_loop_state_futures"] = {}
     state["_builder_waiters"] = {}
     state["_workflow_segments"] = {}
+    state["_held_llm_requests"] = []
+    state["_held_shutdown_active"] = False
     state["_write_stream_name"] = None
     state["_executor"] = None
     state["offloader"] = None
@@ -7625,6 +9062,7 @@ class BigQueryAgentAnalyticsPlugin(BasePlugin):
     state["_setup_failures"] = 0
     state["_setup_retry_at"] = 0.0
     state["_is_shutting_down"] = False
+    state["_last_upgrade_table_had_schema_version"] = None
     state["_init_pid"] = 0
     return state
 
@@ -7659,11 +9097,15 @@ class BigQueryAgentAnalyticsPlugin(BasePlugin):
     self._loop_states_guard = threading.RLock()
     self._drop_counts_guard = threading.Lock()
     self._workflow_segments_guard = threading.Lock()
+    self._held_llm_requests_guard = threading.Lock()
     self._loop_state_futures = {}
     self._builder_waiters = {}
     # Runner calls in flight are not pickled, and pickles from older code have
     # no segment map.
     self._workflow_segments = {}
+    self._held_llm_requests = []
+    self._held_shutdown_active = False
+    self._last_upgrade_table_had_schema_version = None
     if getattr(self, "config", None) is not None and isinstance(
         getattr(self.config, "__dict__", None), dict
     ):
@@ -7723,12 +9165,24 @@ class BigQueryAgentAnalyticsPlugin(BasePlugin):
     self._generation = 0
     self._loop_states_guard = threading.RLock()
     self._drop_counts_guard = threading.Lock()
+    for held in self._held_llm_requests:
+      held.written = True
+    entries = _held_llm_requests_ctx.get()
+    if entries:
+      pruned_entries = _prune_held_ctx_entries(
+          entries, exclude_plugin_key=id(self)
+      )
+      if len(pruned_entries) != len(entries):
+        _held_llm_requests_ctx.set(pruned_entries)
     self._workflow_segments_guard = threading.Lock()
+    self._held_llm_requests_guard = threading.Lock()
     self.client = None
     self._loop_state_by_loop = {}
     self._loop_state_futures = {}
     self._builder_waiters = {}
     self._workflow_segments = {}
+    self._held_llm_requests = []
+    self._held_shutdown_active = False
     self._write_stream_name = None
     self._executor = None
     self.offloader = None
@@ -7738,6 +9192,7 @@ class BigQueryAgentAnalyticsPlugin(BasePlugin):
     self._setup_failures = 0
     self._setup_retry_at = 0.0
     self._is_shutting_down = False
+    self._last_upgrade_table_had_schema_version = None
     self._init_pid = os.getpid()
 
   def _count_local_drop(self, reason: str, count: int = 1) -> None:
@@ -8067,9 +9522,8 @@ class BigQueryAgentAnalyticsPlugin(BasePlugin):
 
     Resolution rules:
 
-      * **trace_id** — ambient OTel trace wins (the plugin stack already
-        shares the ambient trace when initialised from an ambient span,
-        so in practice they agree).
+      * **trace_id** — ambient OTel trace wins on top-level invocations;
+        nested invocations retain their inherited parent trace_id.
       * **span_id / parent_span_id** — the plugin's internal span stack
         (``TraceManager``) is the preferred source.  Ambient OTel spans
         are only used as a fallback when the plugin stack has no span.
@@ -8084,9 +9538,10 @@ class BigQueryAgentAnalyticsPlugin(BasePlugin):
       1. Explicit ``EventData`` overrides.
       2. Plugin's internal span stack (``TraceManager``) for
          ``span_id`` / ``parent_span_id``.
-      3. Ambient OTel span — always used for ``trace_id``; used for
-         ``span_id`` / ``parent_span_id`` only when the plugin stack
-         has no span.
+      3. Ambient OTel span — used for ``trace_id`` on top-level
+         invocations (nested invocations retain their inherited parent
+         ``trace_id``); used for ``span_id`` / ``parent_span_id`` only
+         when the plugin stack has no span.
       4. ``invocation_id`` fallback for trace_id.
 
     Returns:
@@ -8094,23 +9549,48 @@ class BigQueryAgentAnalyticsPlugin(BasePlugin):
     """
     # --- Plugin stack: span_id / parent_span_id baseline ---
     trace_id = TraceManager.get_trace_id(callback_context)
-    plugin_span_id, plugin_parent_span_id = (
-        TraceManager.get_current_span_and_parent()
+    records = _span_records_ctx.get()
+    parent_record = records[-1] if records else None
+    # The parent's stack is foreign even when no invocation is active, as when
+    # the parent's ensure_invocation_span never ran.
+    is_nested_foreign = parent_record is not None and _is_nested_plugin_run(
+        callback_context, parent_record
     )
-    span_id = plugin_span_id
-    parent_span_id = plugin_parent_span_id
+    foreign_active_stack = is_nested_foreign or _is_foreign_invocation_stack(
+        callback_context.invocation_id
+    )
+    span_id: str | None
+    parent_span_id: str | None
+    if foreign_active_stack:
+      span_id = None
+      if is_nested_foreign and parent_record is not None:
+        parent_span_id = parent_record.span_id
+      else:
+        parent_span_id = TraceManager._get_enclosing_parent_span_id(
+            callback_context
+        )
+    else:
+      plugin_span_id, plugin_parent_span_id = (
+          TraceManager.get_current_span_and_parent()
+      )
+      span_id = plugin_span_id
+      parent_span_id = plugin_parent_span_id
 
-    # --- Ambient OTel: trace_id always; span fallback only ---
+    # --- Ambient OTel: trace_id unless nested inherited parent trace;
+    # span fallback only ---
+    parent_frame = TraceManager._get_parent_invocation_frame(callback_context)
+    is_nested_invocation = is_nested_foreign or parent_frame is not None
     ambient = trace.get_current_span()
     ambient_ctx = ambient.get_span_context()
     if ambient_ctx.is_valid:
-      trace_id = format(ambient_ctx.trace_id, "032x")
+      if not (is_nested_invocation and trace_id is not None):
+        trace_id = format(ambient_ctx.trace_id, "032x")
       # Only use ambient span IDs when the plugin stack has no span.
       # Framework-internal spans (execute_tool, call_llm, etc.) are
       # never written to BQ, so deriving parent_span_id from them
       # creates phantom references.  The plugin stack guarantees
       # that both span_id and parent_span_id reference BQ rows.
-      if span_id is None:
+      if span_id is None and not foreign_active_stack:
         span_id = format(ambient_ctx.span_id, "016x")
         parent_span_id = None
         parent_ctx = getattr(ambient, "parent", None)
@@ -8122,7 +9602,10 @@ class BigQueryAgentAnalyticsPlugin(BasePlugin):
       trace_id = event_data.trace_id_override
     if event_data.span_id_override is not None:
       span_id = event_data.span_id_override
-    if event_data.parent_span_id_override is not None:
+    if (
+        event_data._has_parent_span_id_override
+        or event_data.parent_span_id_override is not None
+    ):
       parent_span_id = event_data.parent_span_id_override
 
     return trace_id, span_id, parent_span_id
@@ -8171,15 +9654,83 @@ class BigQueryAgentAnalyticsPlugin(BasePlugin):
       return getattr(source_event, "author", None)
     return None
 
+  def _extract_structured_response_summary(
+      self,
+      payload: Any,
+  ) -> Optional[tuple[str, bool]]:
+    """Extracts a sanitized text summary from a structured response payload."""
+    key = self.config.response_text_key
+    if key is None:
+      return None
+    if type(key) is not str:  # pylint: disable=unidiomatic-typecheck
+      key = str.__str__(key)
+    canonical_key = _canonicalize_common_ascii_escapes(key)
+    if _callback_helpers.is_sensitive_key(canonical_key, identifier_only=True):
+      return None
+    candidate: Any = None
+    if isinstance(payload, str):
+      if type(payload) is not str:  # pylint: disable=unidiomatic-typecheck
+        payload = str.__str__(payload)
+      stripped = _strip_bom_ws(payload)
+      if (
+          not stripped.startswith("{")
+          or len(stripped) > _MAX_JSON_INSPECT_CHARS
+          or _json_nesting_exceeds_limit(stripped)
+      ):
+        return None
+      try:
+        parsed = json.loads(stripped)
+      except (ValueError, TypeError, RecursionError, MemoryError):
+        return None
+      if isinstance(parsed, dict):
+        candidate = parsed.get(key)
+    else:
+      if isinstance(payload, collections.abc.Mapping):
+        try:
+          candidate = payload.get(key)
+        except Exception:  # pylint: disable=broad-except
+          return None
+    if not isinstance(candidate, str):
+      return None
+    if type(candidate) is not str:  # pylint: disable=unidiomatic-typecheck
+      candidate = str.__str__(candidate)
+    if not candidate.strip():
+      return None
+    if candidate.strip() in _RESPONSE_TEXT_SENTINELS:
+      return None
+    raw_sanitized, raw_truncated = HybridContentParser._sanitize_raw_text(
+        candidate
+    )
+    if (
+        not raw_sanitized
+        or not raw_sanitized.strip()
+        or raw_sanitized.strip() in _RESPONSE_TEXT_SENTINELS
+    ):
+      return None
+    sanitized_text, sens_truncated = _sanitize_sensitive_text(
+        raw_sanitized, self.config.max_content_length
+    )
+    if (
+        not sanitized_text
+        or not sanitized_text.strip()
+        or sanitized_text.strip() in _RESPONSE_TEXT_SENTINELS
+    ):
+      return None
+    return sanitized_text, (raw_truncated or sens_truncated)
+
   def _build_adk_envelope(
       self,
       callback_context: CallbackContext,
       source_event: Optional["Event"],
+      *,
+      event_data: EventData | None = None,
   ) -> dict[str, Any]:
     """Builds the ``attributes.adk`` envelope.
 
     A1 / A2 (``schema_version``, ``app_name``) stamp on every ADK-enriched
-    row regardless of origin. A3 / C1 / C2 / C3 (``source_event_id``,
+    row regardless of origin, and ``parent_session_id`` /
+    ``parent_invocation_id`` stamp on every row emitted inside a nested
+    ``AgentTool`` invocation. A3 / C1 / C2 / C3 (``source_event_id``,
     ``node``, ``branch``, ``scope``) and C8 (``route``,
     ``render_ui_widgets``, ``rewind_before_invocation_id``) only stamp
     when a source Event is provided — callback-only rows **omit** those
@@ -8197,6 +9748,17 @@ class BigQueryAgentAnalyticsPlugin(BasePlugin):
       adk["app_name"] = callback_context._invocation_context.session.app_name
     except Exception:
       adk["app_name"] = None
+
+    if event_data is not None and event_data._parent_context is not None:
+      parent_session_id, parent_invocation_id = event_data._parent_context
+    else:
+      parent_session_id, parent_invocation_id = _resolve_parent_context(
+          callback_context
+      )
+    if parent_session_id is not None:
+      adk["parent_session_id"] = parent_session_id
+    if parent_invocation_id is not None:
+      adk["parent_invocation_id"] = parent_invocation_id
 
     if source_event is None:
       return adk
@@ -8293,7 +9855,7 @@ class BigQueryAgentAnalyticsPlugin(BasePlugin):
     """
     attrs: dict[str, Any] = dict(event_data.extra_attributes)
     adk_envelope = self._build_adk_envelope(
-        callback_context, event_data.source_event
+        callback_context, event_data.source_event, event_data=event_data
     )
     # Merge producer-supplied adk_extras (long-running pair keys etc.)
     # INTO the adk envelope so consumer SQL on
@@ -8304,7 +9866,29 @@ class BigQueryAgentAnalyticsPlugin(BasePlugin):
       adk_envelope.setdefault(k, v)
     attrs["adk"] = adk_envelope
 
-    attrs["root_agent_name"] = TraceManager.get_root_agent_name()
+    records = _span_records_ctx.get()
+    root_agent_name = TraceManager.get_root_agent_name()
+    # Until a nested run seeds its own root span, when a foreign invocation's
+    # stack is still active, or when the cached root agent is unset (e.g. after
+    # an unlinked inner Runner clears the contextvar), derive it from the
+    # callback's agent tree without mutating context.
+    if (
+        root_agent_name is None
+        or _is_foreign_invocation_stack(callback_context.invocation_id)
+        or (records and _is_nested_plugin_run(callback_context, records[-1]))
+    ):
+      fallback_root_agent: Optional[str] = None
+      try:
+        cb_agent = callback_context._invocation_context.agent
+        if isinstance(cb_agent, BaseAgent):
+          candidate_name = cb_agent.root_agent.name
+          if isinstance(candidate_name, str):
+            fallback_root_agent = candidate_name
+      except (AttributeError, ValueError):
+        pass
+      attrs["root_agent_name"] = fallback_root_agent
+    else:
+      attrs["root_agent_name"] = root_agent_name
     if event_data.model:
       attrs["model"] = event_data.model
     if event_data.model_version:
@@ -8365,7 +9949,11 @@ class BigQueryAgentAnalyticsPlugin(BasePlugin):
         self.config.enable_otel_correlation
         and "attributes" not in self._denied_columns
     ):
-      otel_ctx = trace.get_current_span().get_span_context()
+      otel_ctx = (
+          event_data._otel_span_context
+          if event_data._otel_span_context is not None
+          else trace.get_current_span().get_span_context()
+      )
       if otel_ctx.is_valid:
         attrs["otel"] = {
             "span_id": format(otel_ctx.span_id, "016x"),
@@ -8425,7 +10013,7 @@ class BigQueryAgentAnalyticsPlugin(BasePlugin):
 
   def _workflow_observations_enabled(self) -> bool:
     """Returns whether callbacks may create or mutate observation state."""
-    return self.config.enabled and not self._is_shutting_down
+    return self.config.enabled and not self._is_shutdown_active()
 
   def _record_workflow_node_observation(
       self,
@@ -8555,8 +10143,28 @@ class BigQueryAgentAnalyticsPlugin(BasePlugin):
         event_data: Typed container for structured fields and extra attributes.
           Defaults to ``EventData()`` when not provided.
     """
-    if not self.config.enabled or self._is_shutting_down:
+    allow_during_held_shutdown = (
+        event_data is not None and event_data._from_shutdown_drain
+    )
+    if (
+        not self.config.enabled
+        or self._is_shutting_down
+        or (not allow_during_held_shutdown and self._is_shutdown_active())
+    ):
+      if (
+          self.config.enabled
+          and event_data is not None
+          and event_data._skip_held_flush
+          and not allow_during_held_shutdown
+      ):
+        self._count_local_drop("shutdown_race")
       return
+    if event_data is None or not event_data._skip_held_flush:
+      await self._write_held_llm_request(
+          invocation_id=getattr(
+              callback_context, "invocation_id", _UNSET_INVOCATION_ID
+          )
+      )
     if self._event_type_filtered(event_type):
       return
 
@@ -8584,16 +10192,22 @@ class BigQueryAgentAnalyticsPlugin(BasePlugin):
     # one bounded, fail-closed boundary here so every current and future error
     # producer receives the same privacy contract before formatter/parser row
     # assembly. Ordinary safe messages remain byte-for-byte unchanged.
+    error_failed_closed = False
     if event_data.error_message is not None:
+      raw_error_msg = event_data.error_message
       try:
         safe_error, error_content_lost = _sanitize_sensitive_text(
-            event_data.error_message, self.config.max_content_length
+            raw_error_msg, self.config.max_content_length
         )
       except Exception:
         safe_error, error_content_lost = (
             "[REDACTED_SENSITIVE_TEXT]",
             True,
         )
+      error_failed_closed = (
+          safe_error == "[REDACTED_SENSITIVE_TEXT]"
+          and raw_error_msg != "[REDACTED_SENSITIVE_TEXT]"
+      )
       event_data.error_message = safe_error
       is_truncated = is_truncated or error_content_lost
     if event_type in ("AGENT_ERROR", "INVOCATION_ERROR") and isinstance(
@@ -8602,9 +10216,15 @@ class BigQueryAgentAnalyticsPlugin(BasePlugin):
       try:
         error_traceback = raw_content.get("error_traceback")
         if isinstance(error_traceback, str):
-          safe_traceback, traceback_content_lost = _sanitize_sensitive_text(
-              error_traceback, self.config.max_content_length
-          )
+          if error_failed_closed:
+            safe_traceback, traceback_content_lost = (
+                "[REDACTED_SENSITIVE_TEXT]",
+                True,
+            )
+          else:
+            safe_traceback, traceback_content_lost = _sanitize_sensitive_text(
+                error_traceback, self.config.max_content_length
+            )
           raw_content = dict(raw_content)
           raw_content["error_traceback"] = safe_traceback
           is_truncated = is_truncated or traceback_content_lost
@@ -8612,7 +10232,7 @@ class BigQueryAgentAnalyticsPlugin(BasePlugin):
         raw_content = {"error_traceback": "[REDACTED_SENSITIVE_TEXT]"}
         is_truncated = True
 
-    timestamp = datetime.now(timezone.utc)
+    timestamp = event_data._timestamp or datetime.now(timezone.utc)
     formatter_error: Optional[str] = None
     if self.config.content_formatter:
       formatted: Any = None
@@ -8795,7 +10415,9 @@ class BigQueryAgentAnalyticsPlugin(BasePlugin):
     except RuntimeError:
       self._count_local_drop("shutdown_race")
       return
-    if self._is_shutting_down:
+    if self._is_shutting_down or (
+        not allow_during_held_shutdown and self._is_shutdown_active()
+    ):
       self._count_local_drop("shutdown_race")
       return
     await state.batch_processor.append(row)
@@ -8839,13 +10461,24 @@ class BigQueryAgentAnalyticsPlugin(BasePlugin):
           continue
         function_response = part.function_response
         response_name = function_response.name
-        hitl_event = (
-            _HITL_EVENT_MAP.get(response_name)
-            if response_name is not None
-            else None
+        is_cred_hitl = _callback_helpers.is_credential_hitl_part(
+            name=response_name, call_id=function_response.id
         )
+        hitl_event: str | None
+        if is_cred_hitl:
+          hitl_event = _HITL_EVENT_MAP[REQUEST_EUC_FUNCTION_CALL_NAME]
+          raw_resp = _callback_helpers.sanitize_credential_response(
+              function_response.response
+          )
+        else:
+          hitl_event = (
+              _HITL_EVENT_MAP.get(response_name)
+              if response_name is not None
+              else None
+          )
+          raw_resp = function_response.response or {}
         resp_truncated, is_truncated = _recursive_smart_truncate(
-            function_response.response or {},
+            raw_resp,
             self.config.max_content_length,
         )
         content_dict = {
@@ -8923,6 +10556,7 @@ class BigQueryAgentAnalyticsPlugin(BasePlugin):
         invocation_context: The context for the current invocation.
         event: The event raised by the runner.
     """
+    TraceManager._unwind_to_invocation(invocation_context.invocation_id)
     callback_ctx = CallbackContext(invocation_context)
 
     # A later before_model callback may short-circuit the model call. ADK
@@ -8932,6 +10566,14 @@ class BigQueryAgentAnalyticsPlugin(BasePlugin):
     # expected top span at this boundary. Streaming chunks stay attached to
     # their live llm_request span until the final response callback.
     if getattr(event, "partial", None) is not True:
+      await self._write_matching_held_llm_requests(
+          event_actions=getattr(event, "actions", None)
+      )
+    if getattr(
+        event, "partial", None
+    ) is not True and not _is_foreign_invocation_stack(
+        invocation_context.invocation_id
+    ):
       TraceManager.pop_span(expected_kind="llm_request")
 
     if self._workflow_observations_enabled():
@@ -9079,11 +10721,19 @@ class BigQueryAgentAnalyticsPlugin(BasePlugin):
         if part.function_call:
           function_call = part.function_call
           function_call_name = function_call.name
-          hitl_event = (
-              _HITL_EVENT_MAP.get(function_call_name)
-              if function_call_name is not None
-              else None
+          function_call_id = function_call.id
+          is_cred_call = _callback_helpers.is_credential_hitl_part(
+              name=function_call_name, call_id=function_call_id
           )
+          hitl_event: str | None
+          if is_cred_call:
+            hitl_event = _HITL_EVENT_MAP[REQUEST_EUC_FUNCTION_CALL_NAME]
+          else:
+            hitl_event = (
+                _HITL_EVENT_MAP.get(function_call_name)
+                if function_call_name is not None
+                else None
+            )
           if hitl_event:
             args_truncated, is_truncated = _recursive_smart_truncate(
                 function_call.args or {},
@@ -9103,17 +10753,19 @@ class BigQueryAgentAnalyticsPlugin(BasePlugin):
           # Per-id TOOL_PAUSED emit. pause_kind derives from the
           # function_call NAME — looking it up against the id value
           # would misclassify every HITL pause as 'tool'.
-          function_call_id = function_call.id
           if (
               function_call_id is not None
               and function_call_id in long_running_ids
           ):
             paused_ids_emitted.add(function_call_id)
-            pause_kind = (
-                _HITL_PAUSE_KIND_MAP.get(function_call_name, "tool")
-                if function_call_name is not None
-                else "tool"
-            )
+            if is_cred_call:
+              pause_kind = _HITL_PAUSE_KIND_MAP[REQUEST_EUC_FUNCTION_CALL_NAME]
+            else:
+              pause_kind = (
+                  _HITL_PAUSE_KIND_MAP.get(function_call_name, "tool")
+                  if function_call_name is not None
+                  else "tool"
+              )
             args_truncated, is_truncated = _recursive_smart_truncate(
                 function_call.args or {},
                 self.config.max_content_length,
@@ -9140,14 +10792,24 @@ class BigQueryAgentAnalyticsPlugin(BasePlugin):
         if part.function_response:
           function_response = part.function_response
           function_response_name = function_response.name
-          hitl_event = (
-              _HITL_EVENT_MAP.get(function_response_name)
-              if function_response_name is not None
-              else None
+          is_cred_resp = _callback_helpers.is_credential_hitl_part(
+              name=function_response_name, call_id=function_response.id
           )
+          if is_cred_resp:
+            hitl_event = _HITL_EVENT_MAP[REQUEST_EUC_FUNCTION_CALL_NAME]
+            raw_resp = _callback_helpers.sanitize_credential_response(
+                function_response.response
+            )
+          else:
+            hitl_event = (
+                _HITL_EVENT_MAP.get(function_response_name)
+                if function_response_name is not None
+                else None
+            )
+            raw_resp = function_response.response or {}
           if hitl_event:
             resp_truncated, is_truncated = _recursive_smart_truncate(
-                function_response.response or {},
+                raw_resp,
                 self.config.max_content_length,
             )
             content_dict = {
@@ -9247,16 +10909,37 @@ class BigQueryAgentAnalyticsPlugin(BasePlugin):
       # empty parts, and non-text execution parts (executable_code,
       # code_execution_result) that are internal tool execution turns
       # rather than user-facing conversational text.
-      visible_parts = [
-          p
-          for p in event_content.parts
-          if p.text and not getattr(p, "thought", None)
-      ]
+      visible_parts: list[types.Part] = []
+      visible_texts: list[str] = []
+      for p in event_content.parts:
+        if p.text and not getattr(p, "thought", None):
+          visible_parts.append(p)
+          visible_texts.append(p.text)
       if visible_parts:
         visible_content = types.Content(
             role=event_content.role, parts=visible_parts
         )
         formatted, truncated = self._format_content_safely(visible_content)
+        raw_content: dict[str, Any] = {"response": formatted}
+        if self.config.response_text_key is not None:
+          first_non_ws = next(
+              (s for t in visible_texts if (s := _strip_bom_ws(t))),
+              "",
+          )
+          summary = (
+              self._extract_structured_response_summary(
+                  "\n".join(visible_texts)
+              )
+              if first_non_ws.startswith("{")
+              else None
+          )
+          if summary is not None:
+            summary_text, summary_truncated = summary
+            raw_content = {
+                "text_summary": summary_text,
+                "response": formatted,
+            }
+            truncated = truncated or summary_truncated
         # source_event=event carries the ADK envelope (A3 / node /
         # branch / scope). The flat ``source_event_*`` extras are
         # retained for backward compat with existing AGENT_RESPONSE
@@ -9264,7 +10947,7 @@ class BigQueryAgentAnalyticsPlugin(BasePlugin):
         await self._log_event(
             "AGENT_RESPONSE",
             callback_ctx,
-            raw_content={"response": formatted},
+            raw_content=raw_content,
             is_truncated=truncated,
             event_data=EventData(
                 source_event=event,
@@ -9402,7 +11085,12 @@ class BigQueryAgentAnalyticsPlugin(BasePlugin):
     Args:
         invocation_context: The context of the current invocation.
     """
+    callback_ctx: Optional[CallbackContext] = None
     try:
+      await self._write_matching_held_llm_requests(
+          invocation_id=invocation_context.invocation_id
+      )
+      TraceManager._unwind_to_invocation(invocation_context.invocation_id)
       # Capture trace_id BEFORE popping the invocation-root span so
       # that INVOCATION_COMPLETED shares the same trace_id as all
       # earlier events in this invocation.
@@ -9412,9 +11100,11 @@ class BigQueryAgentAnalyticsPlugin(BasePlugin):
       )
       trace_id = TraceManager.get_trace_id(callback_ctx)
 
-      # Pop the invocation-root span pushed by ensure_invocation_span.
-      span_id, duration = TraceManager.pop_span()
-      parent_span_id = TraceManager.get_current_span_id()
+      # Pop the invocation-root span pushed by ensure_invocation_span,
+      # unwinding any unclosed child spans left by early termination.
+      span_id, duration, parent_span_id = TraceManager._pop_run_end_span(
+          callback_ctx, unwind_children=True
+      )
 
       await self._log_event(
           "INVOCATION_COMPLETED",
@@ -9431,13 +11121,17 @@ class BigQueryAgentAnalyticsPlugin(BasePlugin):
       # stale invocation metadata leaks into the next invocation.
       with self._workflow_segments_guard:
         self._workflow_segments.pop(invocation_context.invocation_id, None)
-      TraceManager.clear_stack()
-      _active_invocation_id_ctx.set(None)
-      _root_agent_name_ctx.set(None)
+      TraceManager._finish_invocation(
+          invocation_context.invocation_id, callback_ctx
+      )
       # Flush before returning if configured; otherwise the background batch
       # writer drains the queue.
       if self.config.flush_on_run_end:
-        await self.flush()
+        suppress_token = _suppress_held_flush_ctx.set(True)
+        try:
+          await self.flush()
+        finally:
+          _suppress_held_flush_ctx.reset(suppress_token)
 
   @_safe_callback
   async def before_agent_callback(
@@ -9449,8 +11143,13 @@ class BigQueryAgentAnalyticsPlugin(BasePlugin):
         agent: The agent instance.
         callback_context: The callback context.
     """
+    TraceManager._unwind_to_invocation(callback_context.invocation_id)
     TraceManager.init_trace(callback_context)
-    TraceManager.push_span(callback_context, "agent")
+    TraceManager.push_span(
+        callback_context,
+        "agent",
+        agent_name=_safe_agent_name(agent),
+    )
     # A callable InstructionProvider is resolved per invocation; log None
     # rather than its function repr and record instruction_source="provider".
     raw_instruction = getattr(agent, "instruction", None)
@@ -9540,12 +11239,32 @@ class BigQueryAgentAnalyticsPlugin(BasePlugin):
   ) -> None:
     """Callback after an agent completes processing.
 
+    Unwinds any orphaned child ``"llm_request"``, ``"tool"``, or inner
+    ``"agent"`` spans above this agent's span (for example when an LLM stream
+    ends cleanly after zero or only ``partial=True`` chunks, an error is
+    raised between ``before_model_callback`` and the model call, or an earlier
+    plugin short-circuits ``after_model_callback``) before popping this
+    agent's span, and leaves the stack untouched when no matching agent span
+    was pushed.
+
     Args:
         agent: The agent instance.
         callback_context: The callback context.
     """
-    span_id, duration = TraceManager.pop_span()
-    parent_span_id, _ = TraceManager.get_current_span_and_parent()
+    await self._write_held_llm_request(
+        invocation_id=callback_context.invocation_id
+    )
+    TraceManager._unwind_to_invocation(callback_context.invocation_id)
+    if not _is_foreign_invocation_stack(callback_context.invocation_id):
+      span_id, duration = TraceManager._pop_agent_span(
+          callback_context.invocation_id,
+          expected_agent_name=_safe_agent_name(agent),
+      )
+      parent_span_id = (
+          TraceManager.get_current_span_id() if span_id is not None else None
+      )
+    else:
+      span_id, duration, parent_span_id = None, None, None
 
     await self._log_event(
         "AGENT_COMPLETED",
@@ -9566,71 +11285,356 @@ class BigQueryAgentAnalyticsPlugin(BasePlugin):
   ) -> None:
     """Callback before LLM call.
 
-    Logs the LLM request details including:
-    1. Prompt content
-    2. System instruction (if available)
-
-    The content is formatted as 'Prompt: {prompt} | System Prompt:
-    {system_prompt}'.
+    Opens the ``llm_request`` span and holds the request so ``LLM_REQUEST`` is
+    emitted at the first subsequent plugin boundary (such as
+    ``after_model_callback``, ``on_model_error_callback``,
+    ``on_event_callback``, ``after_agent_callback``,
+    ``on_agent_error_callback``, ``after_run_callback``,
+    ``on_run_error_callback``, ``flush``, or ``shutdown``). Deferring emission
+    lets ``LLM_REQUEST`` capture in-place mutations from later plugins and
+    agent ``before_model_callback`` hooks across all callers without changing
+    framework interfaces.
     """
+    await self._write_held_llm_request(
+        invocation_id=callback_context.invocation_id
+    )
 
     # Defensive cleanup for a short-circuited request whose synthesized
     # event was not observed (for example, an abnormal generator exit).
     # expected_kind prevents this from disturbing the parent agent or
     # invocation span.
-    TraceManager.pop_span(expected_kind="llm_request")
+    TraceManager._unwind_to_invocation(callback_context.invocation_id)
+    if not _is_foreign_invocation_stack(callback_context.invocation_id):
+      TraceManager.pop_span(expected_kind="llm_request")
 
-    # 5. Attributes (Config & Tools)
-    attributes: dict[str, Any] = {}
-    tools_truncated = False
-    if llm_request.config:
-      config_dict = {}
-      for field_name in [
-          "temperature",
-          "top_p",
-          "top_k",
-          "candidate_count",
-          "max_output_tokens",
-          "stop_sequences",
-          "presence_penalty",
-          "frequency_penalty",
-          "response_mime_type",
-          "response_schema",
-          "seed",
-          "response_logprobs",
-          "logprobs",
-      ]:
-        val = getattr(llm_request.config, field_name, None)
-        if val is not None:
-          config_dict[field_name] = val
-
-      if config_dict:
-        attributes["llm_config"] = config_dict
-
-      if labels := getattr(llm_request.config, "labels", None):
-        attributes["labels"] = labels
-
-    if hasattr(llm_request, "tools_dict") and llm_request.tools_dict:
-      # Route tool declarations through the shared safety pipeline so unbounded
-      # descriptions / parameter schemas are size-capped and sensitive keys are
-      # redacted, consistent with every other captured attribute.
-      tools, tools_truncated = _recursive_smart_truncate(
-          _extract_tool_declarations(llm_request.tools_dict),
-          self.config.max_content_length,
-      )
-      attributes["tools"] = tools
+    will_hold = (
+        self.config.enabled
+        and not self._is_shutdown_active()
+        and not self._event_type_filtered("LLM_REQUEST")
+    )
+    parent_context = (
+        _resolve_parent_context(callback_context) if will_hold else (None, None)
+    )
 
     TraceManager.push_span(callback_context, "llm_request")
-    await self._log_event(
-        "LLM_REQUEST",
-        callback_context,
-        raw_content=llm_request,
-        is_truncated=tools_truncated,
-        event_data=EventData(
-            model=llm_request.model,
-            extra_attributes=attributes,
-        ),
+    if not will_hold:
+      return
+    trace_id, span_id, parent_span_id = self._resolve_ids(
+        EventData(), callback_context
     )
+    raw_contents = getattr(llm_request, "contents", None)
+    pre_first_content = (
+        raw_contents[0]
+        if isinstance(raw_contents, (list, tuple)) and raw_contents
+        else None
+    )
+    otel_span_context = (
+        trace.get_current_span().get_span_context()
+        if self.config.enable_otel_correlation
+        else None
+    )
+    held = _HeldLlmRequest(
+        plugin_ref=weakref.ref(self),
+        callback_context=callback_context,
+        llm_request=llm_request,
+        timestamp=datetime.now(timezone.utc),
+        trace_id=trace_id,
+        span_id=span_id,
+        parent_span_id=parent_span_id,
+        invocation_id=callback_context.invocation_id,
+        event_actions=getattr(callback_context, "_event_actions", None),
+        pre_first_content=pre_first_content,
+        otel_span_context=otel_span_context,
+        parent_context=parent_context,
+    )
+    task = asyncio.current_task()
+    current_pid = os.getpid()
+    reclaimed_finished: list[_HeldLlmRequest] = []
+    with self._held_llm_requests_guard:
+      if self._is_shutdown_active():
+        return
+      held.generation = self._generation
+      if task is not None:
+        held.task_ref = weakref.ref(task)
+      if len(self._held_llm_requests) >= _MAX_HELD_LLM_REQUESTS:
+        live_unwritten: list[_HeldLlmRequest] = []
+        for entry in self._held_llm_requests:
+          if entry.written or entry.pid != current_pid:
+            entry.written = True
+            continue
+          if _is_finished_held_task(entry):
+            entry.written = True
+            reclaimed_finished.append(entry)
+          else:
+            live_unwritten.append(entry)
+        if len(live_unwritten) >= _MAX_HELD_LLM_REQUESTS:
+          evicted_count = len(live_unwritten) - (_MAX_HELD_LLM_REQUESTS - 1)
+          logger.warning(
+              "Dropping cross-task and shutdown tracking for the oldest %d"
+              " held LLM_REQUEST entry(s) after reaching cap %d; same-task"
+              " boundaries may still emit them.",
+              evicted_count,
+              _MAX_HELD_LLM_REQUESTS,
+          )
+          live_unwritten = live_unwritten[evicted_count:]
+        self._held_llm_requests = live_unwritten
+      self._held_llm_requests.append(held)
+
+    plugin_key = id(self)
+    current = _prune_held_ctx_entries(
+        _held_llm_requests_ctx.get(),
+        exclude_plugin_key=plugin_key,
+        exclude_invocation_id=callback_context.invocation_id,
+    )
+    _held_llm_requests_ctx.set(current + ((plugin_key, held),))
+
+    if reclaimed_finished:
+      emitted_reclaimed = 0
+      try:
+        for finished_entry in reclaimed_finished:
+          await self._emit_held_llm_request(finished_entry)
+          emitted_reclaimed += 1
+      finally:
+        unemitted = len(reclaimed_finished) - emitted_reclaimed
+        if unemitted > 0 and self.config.enabled:
+          self._count_local_drop("held_request_emit_failed", unemitted)
+
+  def _claim_held_llm_request_locked(self, held: _HeldLlmRequest) -> bool:
+    """Marks ``held`` written once under ``_held_llm_requests_guard``."""
+    if self._is_held_shutdown_deferring_locked():
+      return False
+    self._held_llm_requests = [
+        h for h in self._held_llm_requests if h is not held
+    ]
+    if held.written or held.pid != os.getpid():
+      held.written = True
+      return False
+    held.written = True
+    return True
+
+  def _claim_held_llm_request(self, held: _HeldLlmRequest) -> bool:
+    """Marks ``held`` written once and removes it from the active list."""
+    with self._held_llm_requests_guard:
+      return self._claim_held_llm_request_locked(held)
+
+  @_safe_callback
+  async def _write_held_llm_request(
+      self,
+      *,
+      response_cache_metadata: CacheMetadata | None = None,
+      invocation_id: Any = _UNSET_INVOCATION_ID,
+      from_model_boundary: bool = False,
+  ) -> None:
+    """Writes held ``LLM_REQUEST`` row(s) on the current task."""
+    with self._held_llm_requests_guard:
+      if self._is_held_shutdown_deferring_locked():
+        return
+    plugin_key = id(self)
+    current_pid = os.getpid()
+    entries = _held_llm_requests_ctx.get()
+    matched: list[_HeldLlmRequest] = []
+    kept: list[tuple[int, _HeldLlmRequest]] = []
+    pruned = False
+    for k, v in entries:
+      if v.written or v.pid != current_pid or v.plugin_ref() is None:
+        pruned = True
+      elif (
+          k == plugin_key
+          and v.plugin_ref() is self
+          and (
+              invocation_id is _UNSET_INVOCATION_ID
+              or v.invocation_id == invocation_id
+          )
+      ):
+        matched.append(v)
+        pruned = True
+      else:
+        kept.append((k, v))
+    if pruned:
+      _held_llm_requests_ctx.set(tuple(kept))
+    for held in matched:
+      if self._claim_held_llm_request(held):
+        await self._emit_held_llm_request(
+            held,
+            response_cache_metadata=response_cache_metadata,
+            from_model_boundary=from_model_boundary,
+        )
+
+  @_safe_callback
+  async def _write_matching_held_llm_requests(
+      self,
+      *,
+      event_actions: EventActions | None = None,
+      invocation_id: str | None = None,
+      flush_all: bool = False,
+      reclaim_finished: bool = False,
+      _progress: _DrainProgress | None = None,
+      from_shutdown_drain: bool = False,
+  ) -> None:
+    """Claims and emits held requests matching a cross-task drain.
+
+    Matches entries by ``event_actions`` identity, ``invocation_id``, finished
+    or GC'd owning task (when ``reclaim_finished`` is True), or all remaining
+    entries (when ``flush_all`` is True during shutdown).
+    """
+    current_pid = os.getpid()
+    with self._held_llm_requests_guard:
+      if not flush_all and self._is_held_shutdown_deferring_locked():
+        return
+      matched: list[_HeldLlmRequest] = []
+      remaining: list[_HeldLlmRequest] = []
+      for held in self._held_llm_requests:
+        if held.written or held.pid != current_pid:
+          held.written = True
+          continue
+        is_match = (
+            flush_all
+            or (
+                event_actions is not None
+                and held.event_actions is event_actions
+            )
+            or (
+                invocation_id is not None
+                and held.invocation_id == invocation_id
+            )
+            or (reclaim_finished and _is_finished_held_task(held))
+        )
+        if is_match:
+          held.written = True
+          matched.append(held)
+        else:
+          remaining.append(held)
+      self._held_llm_requests = remaining
+      if _progress is not None:
+        _progress.claimed += len(matched)
+    entries = _held_llm_requests_ctx.get()
+    if entries:
+      pruned_entries = _prune_held_ctx_entries(entries)
+      if len(pruned_entries) != len(entries):
+        _held_llm_requests_ctx.set(pruned_entries)
+    emitted = 0
+    try:
+      for held in matched:
+        await self._emit_held_llm_request(
+            held, from_shutdown_drain=from_shutdown_drain
+        )
+        emitted += 1
+        if _progress is not None:
+          _progress.emitted += 1
+    finally:
+      if _progress is None and self.config.enabled:
+        unemitted = len(matched) - emitted
+        if unemitted > 0:
+          self._count_local_drop("held_request_emit_failed", unemitted)
+
+  async def _emit_held_llm_request(
+      self,
+      held: _HeldLlmRequest,
+      *,
+      response_cache_metadata: CacheMetadata | None = None,
+      from_model_boundary: bool = False,
+      from_shutdown_drain: bool = False,
+  ) -> None:
+    """Serializes and logs an already-claimed ``_HeldLlmRequest``."""
+    try:
+      if held.generation != self._generation or (
+          not from_shutdown_drain and self._is_shutdown_active()
+      ):
+        if self.config.enabled:
+          self._count_local_drop("shutdown_race", 1)
+        return
+      llm_request = held.llm_request
+
+      # 5. Attributes (Config & Tools)
+      attributes: dict[str, Any] = {}
+      tools_truncated = False
+      if llm_request.config:
+        config_dict = {}
+        for field_name in [
+            "temperature",
+            "top_p",
+            "top_k",
+            "candidate_count",
+            "max_output_tokens",
+            "stop_sequences",
+            "presence_penalty",
+            "frequency_penalty",
+            "response_mime_type",
+            "response_schema",
+            "seed",
+            "response_logprobs",
+            "logprobs",
+        ]:
+          val = getattr(llm_request.config, field_name, None)
+          if val is not None:
+            config_dict[field_name] = val
+
+        if config_dict:
+          attributes["llm_config"] = config_dict
+
+      labels = getattr(getattr(llm_request, "config", None), "labels", None)
+      if labels:
+        attributes["labels"] = labels
+
+      if hasattr(llm_request, "tools_dict") and llm_request.tools_dict:
+        # Route tool declarations through the shared safety pipeline so
+        # unbounded descriptions/schemas are size-capped and sensitive keys
+        # are redacted, consistent with every other captured attribute.
+        tools, tools_truncated = _recursive_smart_truncate(
+            _extract_tool_declarations(llm_request.tools_dict),
+            self.config.max_content_length,
+        )
+        attributes["tools"] = tools
+
+      cached_content = getattr(
+          getattr(llm_request, "config", None), "cached_content", None
+      )
+      active_cache_meta = None
+      if isinstance(cached_content, str) and cached_content:
+        attributes["cached_content"] = cached_content
+        request_cache_meta = getattr(llm_request, "cache_metadata", None)
+        if (
+            response_cache_metadata is not None
+            and getattr(response_cache_metadata, "cache_name", None)
+            == cached_content
+        ):
+          active_cache_meta = response_cache_metadata
+        elif (
+            request_cache_meta is not None
+            and getattr(request_cache_meta, "cache_name", None)
+            == cached_content
+        ):
+          active_cache_meta = request_cache_meta
+
+      raw_content = _restore_adapter_mutated_request(
+          llm_request, held, from_model_boundary=from_model_boundary
+      )
+
+      await self._log_event(
+          "LLM_REQUEST",
+          held.callback_context,
+          raw_content=raw_content,
+          is_truncated=tools_truncated,
+          event_data=EventData(
+              model=llm_request.model,
+              cache_metadata=active_cache_meta,
+              extra_attributes=attributes,
+              trace_id_override=held.trace_id,
+              span_id_override=held.span_id,
+              parent_span_id_override=held.parent_span_id,
+              _has_parent_span_id_override=True,
+              _skip_held_flush=True,
+              _from_shutdown_drain=from_shutdown_drain,
+              _timestamp=held.timestamp,
+              _otel_span_context=held.otel_span_context,
+              _parent_context=held.parent_context,
+          ),
+      )
+    except Exception:
+      self._count_local_drop("held_request_emit_failed", 1)
+      logger.exception(
+          "BigQuery analytics plugin error in _emit_held_llm_request; skipping."
+      )
 
   @_safe_callback
   async def after_model_callback(
@@ -9654,6 +11658,7 @@ class BigQueryAgentAnalyticsPlugin(BasePlugin):
         callback_context: The callback context.
         llm_response: The LLM response object.
     """
+    TraceManager._unwind_to_invocation(callback_context.invocation_id)
     is_partial = getattr(llm_response, "partial", None) is True
     content_dict: dict[str, object] = {}
     is_truncated = False
@@ -9751,6 +11756,13 @@ class BigQueryAgentAnalyticsPlugin(BasePlugin):
         cache_type = "implicit"
       extra_attributes["cache_type"] = cache_type
 
+    if self.config.enabled and not self._is_shutdown_active():
+      await self._write_held_llm_request(
+          response_cache_metadata=cache_metadata,
+          invocation_id=callback_context.invocation_id,
+          from_model_boundary=True,
+      )
+
     await self._log_event(
         "LLM_RESPONSE",
         callback_context,
@@ -9804,8 +11816,16 @@ class BigQueryAgentAnalyticsPlugin(BasePlugin):
         llm_request: The request that was sent to the model.
         error: The exception that occurred.
     """
+    TraceManager._unwind_to_invocation(callback_context.invocation_id)
     span_id, duration = TraceManager.pop_span(expected_kind="llm_request")
-    parent_span_id, _ = TraceManager.get_current_span_and_parent()
+    parent_span_id = (
+        TraceManager.get_current_span_id() if span_id is not None else None
+    )
+    if self.config.enabled and not self._is_shutdown_active():
+      await self._write_held_llm_request(
+          invocation_id=callback_context.invocation_id,
+          from_model_boundary=True,
+      )
 
     await self._log_event(
         "LLM_ERROR",
@@ -9834,6 +11854,7 @@ class BigQueryAgentAnalyticsPlugin(BasePlugin):
         tool_args: The arguments passed to the tool.
         tool_context: The tool context.
     """
+    TraceManager._unwind_to_invocation(tool_context.invocation_id)
     args_truncated, is_truncated = _recursive_smart_truncate(
         tool_args, self.config.max_content_length
     )
@@ -9876,6 +11897,7 @@ class BigQueryAgentAnalyticsPlugin(BasePlugin):
         tool_context: The tool context.
         result: The response from the tool.
     """
+    TraceManager._unwind_to_invocation(tool_context.invocation_id)
     if _pop_tool_error_recorded(self, tool_context):
       # on_tool_error_callback already recorded this call's failure and closed
       # its span; the result is the answer a later plugin gave to the error.
@@ -9992,10 +12014,19 @@ class BigQueryAgentAnalyticsPlugin(BasePlugin):
       args_truncated, args_is_truncated = _recursive_smart_truncate(
           tool_args, self.config.max_content_length
       )
+      response_raw_content: dict[str, Any] = {"response": args_truncated}
+      summary = self._extract_structured_response_summary(tool_args)
+      if summary is not None:
+        summary_text, summary_truncated = summary
+        response_raw_content = {
+            "text_summary": summary_text,
+            "response": args_truncated,
+        }
+        args_is_truncated = args_is_truncated or summary_truncated
       await self._log_event(
           "AGENT_RESPONSE",
           tool_context,
-          raw_content={"response": args_truncated},
+          raw_content=response_raw_content,
           is_truncated=args_is_truncated,
           event_data=EventData(extra_attributes={"source_tool": tool.name}),
       )
@@ -10082,6 +12113,7 @@ class BigQueryAgentAnalyticsPlugin(BasePlugin):
         tool_context: The tool context.
         error: The exception that occurred.
     """
+    TraceManager._unwind_to_invocation(tool_context.invocation_id)
     args_truncated, is_truncated = _recursive_smart_truncate(
         tool_args, self.config.max_content_length
     )
@@ -10131,19 +12163,33 @@ class BigQueryAgentAnalyticsPlugin(BasePlugin):
     Emits an AGENT_ERROR event and pops the agent span from
     TraceManager.
 
-    The pop is guarded by span kind: the agent-error contract includes
-    failures raised by *other* plugins' before_agent_callbacks, in which
-    case BQAA's own before_agent_callback never pushed an agent span and
-    there is nothing to pop (popping unconditionally would consume the
-    invocation span and corrupt the subsequent INVOCATION_ERROR row).
+    The pop unwinds any orphaned child ``"llm_request"``, ``"tool"``, or inner
+    ``"agent"`` spans sitting above this agent's span while still guarding by
+    span kind and agent name: the agent-error contract includes failures raised
+    by *other* plugins' before_agent_callbacks, in which case BQAA's own
+    before_agent_callback never pushed an agent span for this agent and there
+    is nothing to pop (popping unconditionally would consume an enclosing
+    agent's or invocation's span and corrupt subsequent error rows).
 
     Args:
         agent: The agent instance that failed.
         callback_context: The callback context.
         error: The exception that escaped agent execution.
     """
-    span_id, duration = TraceManager.pop_span(expected_kind="agent")
-    parent_span_id, _ = TraceManager.get_current_span_and_parent()
+    await self._write_held_llm_request(
+        invocation_id=callback_context.invocation_id
+    )
+    TraceManager._unwind_to_invocation(callback_context.invocation_id)
+    if not _is_foreign_invocation_stack(callback_context.invocation_id):
+      span_id, duration = TraceManager._pop_agent_span(
+          callback_context.invocation_id,
+          expected_agent_name=_safe_agent_name(agent),
+      )
+      parent_span_id = (
+          TraceManager.get_current_span_id() if span_id is not None else None
+      )
+    else:
+      span_id, duration, parent_span_id = None, None, None
 
     error_tb = "".join(
         traceback_module.format_exception(
@@ -10179,19 +12225,25 @@ class BigQueryAgentAnalyticsPlugin(BasePlugin):
         invocation_context: The context of the current invocation.
         error: The exception that escaped runner execution.
     """
+    callback_ctx: Optional[CallbackContext] = None
     try:
+      await self._write_matching_held_llm_requests(
+          invocation_id=invocation_context.invocation_id
+      )
+      TraceManager._unwind_to_invocation(invocation_context.invocation_id)
       callback_ctx = CallbackContext(invocation_context)
       await self._drain_workflow_node_observations(
           callback_ctx, drain_callback="on_run_error"
       )
       trace_id = TraceManager.get_trace_id(callback_ctx)
 
-      # Guarded pop: only consume the invocation-root span. If the failure
-      # left intermediate spans on the stack (or the root was never pushed),
-      # emit the row without span/latency rather than mis-attributing them;
-      # the finally-block clear_stack below resets the stack either way.
-      span_id, duration = TraceManager.pop_span(expected_kind="invocation")
-      parent_span_id = TraceManager.get_current_span_id()
+      # Guarded pop: only consume the invocation-root span when no active
+      # enclosing parent owns the stack. If the failure left intermediate
+      # spans on the stack (or the root was never pushed), emit the row
+      # without span/latency rather than mis-attributing them.
+      span_id, duration, parent_span_id = TraceManager._pop_run_end_span(
+          callback_ctx, unwind_children=False
+      )
 
       error_tb = "".join(
           traceback_module.format_exception(
@@ -10215,11 +12267,22 @@ class BigQueryAgentAnalyticsPlugin(BasePlugin):
       # Cleanup must run even if _log_event raises.
       with self._workflow_segments_guard:
         self._workflow_segments.pop(invocation_context.invocation_id, None)
-      TraceManager.clear_stack()
-      _active_invocation_id_ctx.set(None)
-      _root_agent_name_ctx.set(None)
+      TraceManager._finish_invocation(
+          invocation_context.invocation_id, callback_ctx
+      )
       if self.config.flush_on_run_end:
-        await self.flush()
+        suppress_token = _suppress_held_flush_ctx.set(True)
+        try:
+          await self.flush()
+        finally:
+          _suppress_held_flush_ctx.reset(suppress_token)
+
+
+_BASE_ENSURE_SCHEMA_EXISTS = BigQueryAgentAnalyticsPlugin._ensure_schema_exists
+_BASE_CREATE_ANALYTICS_VIEWS = (
+    BigQueryAgentAnalyticsPlugin._create_analytics_views
+)
+_BASE_CREATE_EVAL_VIEWS = BigQueryAgentAnalyticsPlugin._create_eval_views
 
 
 async def close_shared_background_transports(timeout: float = 10.0) -> None:

@@ -15,7 +15,6 @@
 import json
 import os
 from typing import Any
-from typing import Dict
 
 from fastapi.openapi.models import APIKey
 from fastapi.openapi.models import APIKeyIn
@@ -33,14 +32,14 @@ import pytest
 import yaml
 
 
-def load_spec(file_path: str) -> Dict:
+def load_spec(file_path: str) -> dict:
   """Loads the OpenAPI specification from a YAML file."""
   with open(file_path, "r", encoding="utf-8") as f:
     return yaml.safe_load(f)
 
 
 @pytest.fixture
-def openapi_spec() -> Dict:
+def openapi_spec() -> dict:
   """Fixture to load the OpenAPI specification."""
   current_dir = os.path.dirname(os.path.abspath(__file__))
   # Join the directory path with the filename
@@ -48,7 +47,7 @@ def openapi_spec() -> Dict:
   return load_spec(yaml_path)
 
 
-def test_openapi_toolset_initialization_from_dict(openapi_spec: Dict):
+def test_openapi_toolset_initialization_from_dict(openapi_spec: dict):
   """Test initialization of OpenAPIToolset with a dictionary."""
   toolset = OpenAPIToolset(spec_dict=openapi_spec)
   assert isinstance(toolset._tools, list)
@@ -56,7 +55,7 @@ def test_openapi_toolset_initialization_from_dict(openapi_spec: Dict):
   assert all(isinstance(tool, RestApiTool) for tool in toolset._tools)
 
 
-def test_openapi_toolset_initialization_from_yaml_string(openapi_spec: Dict):
+def test_openapi_toolset_initialization_from_yaml_string(openapi_spec: dict):
   """Test initialization of OpenAPIToolset with a YAML string."""
   spec_str = yaml.dump(openapi_spec)
   toolset = OpenAPIToolset(spec_str=spec_str, spec_str_type="yaml")
@@ -65,7 +64,7 @@ def test_openapi_toolset_initialization_from_yaml_string(openapi_spec: Dict):
   assert all(isinstance(tool, RestApiTool) for tool in toolset._tools)
 
 
-def test_openapi_toolset_tool_existing(openapi_spec: Dict):
+def test_openapi_toolset_tool_existing(openapi_spec: dict):
   """Test the tool() method for an existing tool."""
   toolset = OpenAPIToolset(spec_dict=openapi_spec)
   tool_name = "calendar_calendars_insert"  # Example operationId from the spec
@@ -117,14 +116,14 @@ def test_openapi_toolset_tool_existing(openapi_spec: Dict):
   assert isinstance(toolset.get_tool("calendar_calendars_patch"), RestApiTool)
 
 
-def test_openapi_toolset_tool_non_existing(openapi_spec: Dict):
+def test_openapi_toolset_tool_non_existing(openapi_spec: dict):
   """Test the tool() method for a non-existing tool."""
   toolset = OpenAPIToolset(spec_dict=openapi_spec)
   tool = toolset.get_tool("non_existent_tool")
   assert tool is None
 
 
-def test_openapi_toolset_configure_auth_on_init(openapi_spec: Dict):
+def test_openapi_toolset_configure_auth_on_init(openapi_spec: dict):
   """Test configuring auth during initialization."""
 
   auth_scheme = APIKey(**{
@@ -146,7 +145,7 @@ def test_openapi_toolset_configure_auth_on_init(openapi_spec: Dict):
     "verify_value", ["/path/to/enterprise-ca-bundle.crt", False]
 )
 def test_openapi_toolset_verify_on_init(
-    openapi_spec: Dict[str, Any], verify_value: str | bool
+    openapi_spec: dict[str, Any], verify_value: str | bool
 ):
   """Test configuring verify during initialization."""
   toolset = OpenAPIToolset(
@@ -157,7 +156,7 @@ def test_openapi_toolset_verify_on_init(
 
 
 def test_openapi_toolset_httpx_client_factory_on_init(
-    openapi_spec: Dict[str, Any],
+    openapi_spec: dict[str, Any],
 ):
   """The httpx_client_factory is forwarded to every generated tool."""
   custom_factory = lambda: None  # noqa: E731 - placeholder, never invoked here
@@ -171,7 +170,7 @@ def test_openapi_toolset_httpx_client_factory_on_init(
 
 
 def test_openapi_toolset_httpx_client_factory_none_by_default(
-    openapi_spec: Dict[str, Any],
+    openapi_spec: dict[str, Any],
 ):
   """httpx_client_factory is None on the toolset and each tool by default."""
   toolset = OpenAPIToolset(spec_dict=openapi_spec)
@@ -179,7 +178,7 @@ def test_openapi_toolset_httpx_client_factory_none_by_default(
   assert all(tool._httpx_client_factory is None for tool in toolset._tools)
 
 
-def test_openapi_toolset_configure_verify_all(openapi_spec: Dict[str, Any]):
+def test_openapi_toolset_configure_verify_all(openapi_spec: dict[str, Any]):
   """Test configure_verify_all method."""
   toolset = OpenAPIToolset(spec_dict=openapi_spec)
 
@@ -193,7 +192,7 @@ def test_openapi_toolset_configure_verify_all(openapi_spec: Dict[str, Any]):
   assert all(tool._ssl_verify == ca_bundle_path for tool in toolset._tools)
 
 
-async def test_openapi_toolset_tool_name_prefix(openapi_spec: Dict[str, Any]):
+async def test_openapi_toolset_tool_name_prefix(openapi_spec: dict[str, Any]):
   """Test tool_name_prefix parameter prefixes tool names."""
   prefix = "my_api"
   toolset = OpenAPIToolset(spec_dict=openapi_spec, tool_name_prefix=prefix)
@@ -213,7 +212,7 @@ async def test_openapi_toolset_tool_name_prefix(openapi_spec: Dict[str, Any]):
   assert expected_prefixed_name in prefixed_tool_names
 
 
-def test_openapi_toolset_header_provider(openapi_spec: Dict[str, Any]):
+def test_openapi_toolset_header_provider(openapi_spec: dict[str, Any]):
   """Test header_provider parameter is passed to tools."""
 
   def my_header_provider(context):
@@ -234,7 +233,7 @@ def test_openapi_toolset_header_provider(openapi_spec: Dict[str, Any]):
 
 
 def test_openapi_toolset_header_provider_none_by_default(
-    openapi_spec: Dict[str, Any],
+    openapi_spec: dict[str, Any],
 ):
   """Test that header_provider is None by default."""
   toolset = OpenAPIToolset(spec_dict=openapi_spec)
@@ -246,7 +245,7 @@ def test_openapi_toolset_header_provider_none_by_default(
   assert all(tool._header_provider is None for tool in toolset._tools)
 
 
-def test_openapi_toolset_preserve_property_names(openapi_spec: Dict[str, Any]):
+def test_openapi_toolset_preserve_property_names(openapi_spec: dict[str, Any]):
   """Test that preserve_property_names keeps original camelCase names."""
   toolset = OpenAPIToolset(
       spec_dict=openapi_spec,
@@ -266,7 +265,7 @@ def test_openapi_toolset_preserve_property_names(openapi_spec: Dict[str, Any]):
 
 
 def test_openapi_toolset_default_snake_case_conversion(
-    openapi_spec: Dict[str, Any],
+    openapi_spec: dict[str, Any],
 ):
   """Test that default behavior still converts to snake_case."""
   toolset = OpenAPIToolset(spec_dict=openapi_spec)

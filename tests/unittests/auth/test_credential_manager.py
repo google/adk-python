@@ -49,6 +49,8 @@ from google.adk.auth.credential_manager import _rehydrate_custom_scheme
 from google.adk.auth.credential_manager import CredentialManager
 from google.adk.auth.credential_manager import ServiceAccountCredentialExchanger
 from google.adk.auth.credential_service.in_memory_credential_service import InMemoryCredentialService
+from google.adk.auth.exchanger.base_credential_exchanger import BaseCredentialExchanger
+from google.adk.auth.exchanger.base_credential_exchanger import ExchangeResult
 from google.adk.auth.oauth2_discovery import AuthorizationServerMetadata
 from google.adk.auth.refresher import base_credential_refresher
 from google.adk.sessions.in_memory_session_service import InMemorySessionService
@@ -1404,6 +1406,29 @@ class TestCredentialManager:
     assert result is None
 
   @pytest.mark.asyncio
+  async def test_load_from_auth_response_scopes_lock_to_session(self):
+    """The auth response exchange is locked per (app, user, session)."""
+    auth_config = Mock(spec=AuthConfig)
+    mock_credential = Mock(spec=AuthCredential)
+    tool_context = Mock()
+    tool_context.session.app_name = "test_app"
+    tool_context.session.user_id = "user_a"
+    tool_context.session.id = "session_a"
+
+    manager = CredentialManager(auth_config)
+    with patch.object(
+        AuthHandler,
+        "_get_auth_response_async",
+        AsyncMock(return_value=mock_credential),
+    ) as mock_get_auth_response:
+      result = await manager._load_from_auth_response(tool_context)
+
+    mock_get_auth_response.assert_awaited_once_with(
+        tool_context.state, lock_scope=("test_app", "user_a", "session_a")
+    )
+    assert result == mock_credential
+
+  @pytest.mark.asyncio
   async def test_save_credential_with_service(self):
     """Test _save_credential with credential service."""
     auth_scheme = OAuth2(
@@ -1935,6 +1960,72 @@ class TestCredentialManager:
       )
       assert result == exchanged_credential
       assert was_exchanged is True
+
+  @pytest.mark.asyncio
+  async def test_exchange_credentials_service_account_keeps_loop_running(
+      self, service_account_credential, oauth2_auth_scheme
+  ):
+    """The blocking service account exchange runs off the event loop."""
+    auth_config = Mock(spec=AuthConfig)
+    auth_config.auth_scheme = oauth2_auth_scheme
+    manager = CredentialManager(auth_config)
+    loop_ran = threading.Event()
+    loop_ran_during_exchange = []
+    exchanged_credential = Mock(spec=AuthCredential)
+
+    def exchange_credential(*_):
+      loop_ran_during_exchange.append(loop_ran.wait(timeout=5))
+      return exchanged_credential
+
+    asyncio.get_running_loop().call_soon(loop_ran.set)
+    with patch.object(
+        ServiceAccountCredentialExchanger,
+        "exchange_credential",
+        side_effect=exchange_credential,
+        autospec=True,
+    ):
+      result, was_exchanged = await manager._exchange_credential(
+          service_account_credential
+      )
+
+    assert loop_ran_during_exchange == [True]
+    assert result == exchanged_credential
+    assert was_exchanged
+
+  @pytest.mark.asyncio
+  async def test_exchange_credentials_service_account_registered_exchanger_wins(
+      self, service_account_credential, oauth2_auth_scheme
+  ):
+    """A registered service account exchanger overrides the fallback."""
+    auth_config = Mock(spec=AuthConfig)
+    auth_config.auth_scheme = oauth2_auth_scheme
+    exchanged_credential = Mock(spec=AuthCredential)
+    custom_exchanger = AsyncMock(spec=BaseCredentialExchanger)
+    custom_exchanger.exchange.return_value = ExchangeResult(
+        credential=exchanged_credential,
+        was_exchanged=True,
+    )
+
+    manager = CredentialManager(auth_config)
+    manager.register_credential_exchanger(
+        AuthCredentialTypes.SERVICE_ACCOUNT, custom_exchanger
+    )
+
+    with patch.object(
+        ServiceAccountCredentialExchanger,
+        "exchange_credential",
+        autospec=True,
+    ) as mock_fallback:
+      result, was_exchanged = await manager._exchange_credential(
+          service_account_credential
+      )
+
+    custom_exchanger.exchange.assert_awaited_once_with(
+        service_account_credential, oauth2_auth_scheme
+    )
+    mock_fallback.assert_not_called()
+    assert result == exchanged_credential
+    assert was_exchanged
 
   @pytest.mark.asyncio
   async def test_exchange_credential_no_exchanger(self):

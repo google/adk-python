@@ -15,13 +15,15 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Mapping
+from collections.abc import Sequence
 import dataclasses
 import json
 import logging
 import re
 import statistics
+from typing import Any
 from typing import ClassVar
-from typing import Optional
 
 from google.genai import types as genai_types
 from pydantic import ValidationError
@@ -31,8 +33,10 @@ from ..models.base_llm import BaseLlm
 from ..models.llm_request import LlmRequest
 from ..models.registry import LLMRegistry
 from ..utils.content_utils import extract_text_from_content
-from ..utils.context_utils import Aclosing
+from ._judge_model_utils import coerce_criterion as _coerce_criterion
+from ._judge_model_utils import get_judge_model_name as _get_judge_model_name
 from ._retry_options_utils import add_default_retry_options_if_not_present
+from ._retry_options_utils import generate_content_with_timeout_retry
 from .app_details import AppDetails
 from .eval_case import ConversationScenario
 from .eval_case import Invocation
@@ -230,9 +234,16 @@ def _parse_sentences(response_text: str) -> list[str]:
   return re.findall(r"<sentence>(.*?)</sentence>", response_text, re.DOTALL)
 
 
+def _normalize_sentence(text: str) -> str:
+  """Normalizes a sentence for comparing the validator's echo with it."""
+  text = re.sub(r"</?sentence>", "", text, flags=re.IGNORECASE)
+  text = text.strip().strip("\"'`\u201c\u201d\u2018\u2019")
+  return " ".join(text.split()).lower()
+
+
 def _parse_validation_results(
     response_text: str,
-) -> list[dict[str, Optional[str]]]:
+) -> list[dict[str, str | None]]:
   """Parses sentence validation results from LLM response."""
   results = []
   pattern = re.compile(
@@ -242,10 +253,15 @@ def _parse_validation_results(
   for match in pattern.finditer(response_text.strip()):
     try:
       sentence, label, rationale, sup_exc, con_exc = match.groups()
+      rationale_text = rationale.strip()
       results.append({
           "sentence": sentence.strip(),
           "label": label.strip(),
-          "rationale": rationale.strip(),
+          "rationale": (
+              rationale_text
+              if rationale_text and rationale_text.lower() != "null"
+              else None
+          ),
           "supporting_excerpt": (
               sup_exc.strip() if sup_exc.strip().lower() != "null" else None
           ),
@@ -260,6 +276,66 @@ def _parse_validation_results(
   return results
 
 
+def _score_label(raw_label: str) -> tuple[str, float] | None:
+  """Normalizes a validator label and maps it to its numeric score."""
+  # The prompt lists labels in backticks, so the validator may echo them.
+  label = raw_label.strip().strip("`").strip().lower()
+  if label in _POSITIVE_LABELS:
+    return label, 1.0
+  if label in _NEGATIVE_LABELS:
+    return label, 0.0
+  return None
+
+
+def _extract_sentence_verdicts(details_json: str) -> list[dict[str, Any]]:
+  """Builds normalized per-sentence verdict dicts from validation JSON."""
+  try:
+    entries = json.loads(details_json)
+  except json.JSONDecodeError:
+    return []
+  if not isinstance(entries, list):
+    return []
+
+  verdicts: list[dict[str, Any]] = []
+  for entry in entries:
+    if not isinstance(entry, dict):
+      continue
+    sentence = entry.get("sentence")
+    raw_label = entry.get("label")
+    if not isinstance(sentence, str) or not isinstance(raw_label, str):
+      continue
+    scored = _score_label(raw_label)
+    if scored is None:
+      continue
+    label, score = scored
+    raw_rationale = entry.get("rationale")
+    rationale = (
+        raw_rationale.strip() if isinstance(raw_rationale, str) else None
+    )
+    if not rationale or rationale.lower() == "null":
+      rationale = None
+    verdicts.append({
+        "sentence": sentence.strip(),
+        "label": label,
+        "rationale": rationale,
+        "score": score,
+    })
+  return verdicts
+
+
+def _format_sentence_rationale(
+    verdicts: Sequence[Mapping[str, Any]],
+) -> str | None:
+  """Formats per-sentence verdicts into a human-readable invocation rationale."""
+  lines: list[str] = []
+  for verdict in verdicts:
+    line = f"[{verdict['label']}] {verdict['sentence']}"
+    if verdict.get("rationale"):
+      line = f"{line} - {verdict['rationale']}"
+    lines.append(line)
+  return "\n".join(lines) or None
+
+
 class HallucinationsV1Evaluator(Evaluator):
   """Evaluates whether a model response contains any false, contradictory, or unsupported claims.
 
@@ -270,6 +346,11 @@ class HallucinationsV1Evaluator(Evaluator):
 
   The metric computes the Accuracy Score (AS): the percentage of sentences that
   are supported or not_applicable.
+
+  Each per-invocation result summarizes the per-sentence verdicts in
+  `rationale` and includes the structured list under `metadata["sentences"]`
+  (recording `sentence`, `label`, `rationale`, and `score` in response order
+  across scored steps).
   """
 
   criterion_type: ClassVar[type[HallucinationsCriterion]] = (
@@ -288,8 +369,9 @@ class HallucinationsV1Evaluator(Evaluator):
       if self._eval_metric.criterion is None:
         raise expected_criterion_type_error
 
-      self._criterion = HallucinationsV1Evaluator.criterion_type.model_validate(
-          self._eval_metric.criterion.model_dump()
+      self._criterion = _coerce_criterion(
+          self._eval_metric.criterion,
+          HallucinationsV1Evaluator.criterion_type,
       )
     except ValidationError as e:
       raise expected_criterion_type_error from e
@@ -298,7 +380,7 @@ class HallucinationsV1Evaluator(Evaluator):
     self._judge_model = self._setup_auto_rater()
     self.segmenter_prompt = _HALLUCINATIONS_V1_SEGMENTER_PROMPT
     self.sentence_validator_prompt = _HALLUCINATIONS_V1_VALIDATOR_PROMPT
-    self._model = self._judge_model_options.judge_model
+    self._model = _get_judge_model_name(self._judge_model_options.judge_model)
     # Force AFC off on judge requests so google-genai does not log a
     # per-request warning when the judge sends no tools; see
     # build_judge_request_config.
@@ -307,14 +389,16 @@ class HallucinationsV1Evaluator(Evaluator):
     )
 
   def _setup_auto_rater(self) -> BaseLlm:
-    model_id = self._judge_model_options.judge_model
+    judge_model = self._judge_model_options.judge_model
+    if isinstance(judge_model, BaseLlm):
+      return judge_model
     llm_registry = LLMRegistry()
-    llm_class = llm_registry.resolve(model_id)
-    return llm_class(model=model_id)
+    llm_class = llm_registry.resolve(judge_model)
+    return llm_class(model=judge_model)
 
   def _create_context_for_step(
       self,
-      app_details: Optional[AppDetails],
+      app_details: AppDetails | None,
       invocation: Invocation,
       events: list[InvocationEvent],
   ) -> str:
@@ -490,10 +574,11 @@ class HallucinationsV1Evaluator(Evaluator):
         context_parts.append(
             json.dumps(
                 [
-                    tool_call.model_dump(exclude_none=True)
+                    tool_call.model_dump(mode="json", exclude_none=True)
                     for tool_call in tool_calls
                 ],
                 indent=2,
+                ensure_ascii=False,
             )
             + "\n"
         )
@@ -502,10 +587,19 @@ class HallucinationsV1Evaluator(Evaluator):
         context_parts.append(
             json.dumps(
                 [
-                    tool_response.model_dump(exclude_none=True)
+                    # Inline media bytes would add their base64 to every
+                    # later step's prompt; keep only the metadata.
+                    tool_response.model_dump(
+                        mode="json",
+                        exclude_none=True,
+                        exclude={
+                            "parts": {"__all__": {"inline_data": {"data"}}}
+                        },
+                    )
                     for tool_response in tool_responses
                 ],
                 indent=2,
+                ensure_ascii=False,
             )
             + "\n"
         )
@@ -514,7 +608,7 @@ class HallucinationsV1Evaluator(Evaluator):
 
   async def _evaluate_nl_response(
       self, nl_response: str, context: str
-  ) -> tuple[Optional[float], str]:
+  ) -> tuple[float | None, str]:
     """Runs segmentation and validation for a single NL response."""
     # Segmentation step: split the NL response into sentences.
     segmenter_llm_request = LlmRequest(
@@ -533,14 +627,17 @@ class HallucinationsV1Evaluator(Evaluator):
     )
     add_default_retry_options_if_not_present(segmenter_llm_request)
     try:
-      async with Aclosing(
-          self._judge_model.generate_content_async(segmenter_llm_request)
-      ) as agen:
-        segmenter_response = await agen.__anext__()
-        segmenter_text = get_text_from_content(segmenter_response.content)
-        if segmenter_text is None:
-          return None, "Segmenter returned no text."
-        sentences = _parse_sentences(segmenter_text)
+      segmenter_response = await generate_content_with_timeout_retry(
+          model=self._judge_model, llm_request=segmenter_llm_request
+      )
+      segmenter_text = (
+          get_text_from_content(segmenter_response.content)
+          if segmenter_response is not None
+          else None
+      )
+      if segmenter_text is None:
+        return None, "Segmenter returned no text."
+      sentences = _parse_sentences(segmenter_text)
     except Exception as e:
       return None, f"Error during sentence segmentation: {e}"
 
@@ -568,33 +665,77 @@ class HallucinationsV1Evaluator(Evaluator):
     )
     add_default_retry_options_if_not_present(validator_llm_request)
     try:
-      async with Aclosing(
-          self._judge_model.generate_content_async(validator_llm_request)
-      ) as agen:
-        validator_response = await agen.__anext__()
-        validator_text = get_text_from_content(validator_response.content)
-        if validator_text is None:
-          return None, "Sentence validator returned no text."
-        validation_results = _parse_validation_results(validator_text)
+      validator_response = await generate_content_with_timeout_retry(
+          model=self._judge_model, llm_request=validator_llm_request
+      )
+      validator_text = (
+          get_text_from_content(validator_response.content)
+          if validator_response is not None
+          else None
+      )
+      if validator_text is None:
+        return None, "Sentence validator returned no text."
+      validation_results = _parse_validation_results(validator_text)
     except Exception as e:
       return None, f"Error during sentence validation: {e}"
 
     scores = []
     for result in validation_results:
-      label = result.get("label")
-      if label is None:
+      raw_label = result.get("label")
+      if raw_label is None:
         logger.debug("No label found for sentence: %s", result)
         continue
 
-      label = label.strip().lower()
-      if label in _POSITIVE_LABELS:
-        scores.append(1)
-      elif label in _NEGATIVE_LABELS:
-        scores.append(0)
+      scored = _score_label(raw_label)
+      if scored is not None:
+        scores.append(scored[1])
       else:
-        logger.debug("Unexpected label: %s", label)
+        logger.debug(
+            "Unexpected label: %s",
+            raw_label.strip().strip("`").strip().lower(),
+        )
 
-    accuracy_score = statistics.mean(scores) if scores else None
+    # A sentence without a usable label would drop out of the mean and inflate
+    # the score, so a partial parse leaves the response unscored. Blocks are
+    # matched to sentences by echoed text so a repeat cannot stand in for one.
+    num_sentences = len(sentences)
+    mismatch_index = next(
+        (
+            i
+            for i, (result, sentence) in enumerate(
+                zip(validation_results, sentences)
+            )
+            if _normalize_sentence(result["sentence"] or "")
+            != _normalize_sentence(sentence)
+        ),
+        None,
+    )
+    if len(validation_results) != num_sentences:
+      logger.warning(
+          "Sentence validator returned %d blocks for %d sentences; this"
+          " response will not be scored.",
+          len(validation_results),
+          num_sentences,
+      )
+      return None, json.dumps(validation_results, indent=2)
+    if mismatch_index is not None:
+      logger.warning(
+          "Sentence validator block %d does not echo sentence %d; this"
+          " response will not be scored.",
+          mismatch_index,
+          mismatch_index,
+      )
+      return None, json.dumps(validation_results, indent=2)
+    if len(scores) != num_sentences:
+      logger.warning(
+          "Sentence validator returned %d usable labels for %d sentences; this"
+          " response will not be scored.",
+          len(scores),
+          num_sentences,
+      )
+      return None, json.dumps(validation_results, indent=2)
+
+    accuracy_score = statistics.mean(scores)
     return accuracy_score, json.dumps(validation_results, indent=2)
 
   def _get_steps_to_evaluate(self, actual: Invocation) -> list[EvaluationStep]:
@@ -735,17 +876,24 @@ class HallucinationsV1Evaluator(Evaluator):
       actual: Invocation,
       expected: Invocation | None,
       semaphore: asyncio.Semaphore,
-  ) -> PerInvocationResult:
-    """Evaluates all natural language steps within a single invocation."""
+  ) -> tuple[PerInvocationResult, float | None]:
+    """Evaluates all natural language steps within a single invocation.
+
+    Returns the result and, when a step is unscored, the invocation's mean with
+    each unscored step counted as 1.0.
+    """
     step_evaluations = self._get_steps_to_evaluate(actual)
 
     if not step_evaluations:
-      return PerInvocationResult(
-          actual_invocation=actual,
-          expected_invocation=expected,
-          score=None,
-          eval_status=EvalStatus.NOT_EVALUATED,
-          rubric_scores=[],
+      return (
+          PerInvocationResult(
+              actual_invocation=actual,
+              expected_invocation=expected,
+              score=None,
+              eval_status=EvalStatus.NOT_EVALUATED,
+              rubric_scores=[],
+          ),
+          None,
       )
 
     async def _evaluate_step(step: EvaluationStep) -> tuple[float | None, str]:
@@ -755,44 +903,64 @@ class HallucinationsV1Evaluator(Evaluator):
     step_results = await gather_cancelling_on_error(
         _evaluate_step(step) for step in step_evaluations
     )
+    # An unscored step would drop out of the mean and inflate the score, so
+    # the invocation is scored only when every step is, or when it fails
+    # even with each unscored step counted as 1.0.
     scores_per_step = [
         fs_score for fs_score, _ in step_results if fs_score is not None
     ]
+    sentence_verdicts: list[dict[str, Any]] = []
+    for fs_score, details_json in step_results:
+      if fs_score is not None:
+        sentence_verdicts.extend(_extract_sentence_verdicts(details_json))
 
-    invocation_score = (
-        statistics.mean(scores_per_step) if scores_per_step else None
+    best_case_score = statistics.mean(
+        scores_per_step + [1.0] * (len(step_evaluations) - len(scores_per_step))
     )
+    invocation_score: float | None = best_case_score
+    unscored_best_case_score: float | None = None
+    if len(scores_per_step) < len(step_evaluations):
+      unscored_best_case_score = best_case_score
+      if best_case_score >= self._criterion.threshold:
+        invocation_score = None
 
-    return PerInvocationResult(
-        actual_invocation=actual,
-        expected_invocation=expected,
-        score=invocation_score,
-        eval_status=get_eval_status(
-            invocation_score, self._criterion.threshold
+    return (
+        PerInvocationResult(
+            actual_invocation=actual,
+            expected_invocation=expected,
+            score=invocation_score,
+            eval_status=get_eval_status(
+                invocation_score, self._criterion.threshold
+            ),
+            rationale=_format_sentence_rationale(sentence_verdicts),
+            rubric_scores=[],
+            metadata={"sentences": sentence_verdicts}
+            if sentence_verdicts
+            else None,
         ),
-        rubric_scores=[],
+        unscored_best_case_score,
     )
 
   @override
   async def evaluate_invocations(
       self,
       actual_invocations: list[Invocation],
-      expected_invocations: Optional[list[Invocation]] = None,
-      conversation_scenario: Optional[ConversationScenario] = None,
+      expected_invocations: list[Invocation] | None = None,
+      conversation_scenario: ConversationScenario | None = None,
   ) -> EvaluationResult:
     del conversation_scenario  # not used by this metric.
     _validate_invocation_lengths(actual_invocations, expected_invocations)
 
     # expected_invocations are not required by the metric and if they are not
     # supplied, we provide a list of None to rest of the code.
-    expected_by_invocation: list[Optional[Invocation]] = (
+    expected_by_invocation: list[Invocation | None] = (
         [None] * len(actual_invocations)
         if expected_invocations is None
         else list(expected_invocations)
     )
 
     semaphore = asyncio.Semaphore(self._judge_model_options.parallelism_limit)
-    per_invocation_results = await gather_cancelling_on_error(
+    evaluated = await gather_cancelling_on_error(
         self._evaluate_invocation(
             actual=actual, expected=expected, semaphore=semaphore
         )
@@ -800,7 +968,30 @@ class HallucinationsV1Evaluator(Evaluator):
             actual_invocations, expected_by_invocation, strict=True
         )
     )
+    per_invocation_results = [result for result, _ in evaluated]
 
+    # Likewise for the case: an unscored response leaves it unscored unless it
+    # fails even at best; an invocation with no response to judge does not.
+    if any(unscored is not None for _, unscored in evaluated):
+      best_case_scores = [
+          result.score if unscored is None else unscored
+          for result, unscored in evaluated
+      ]
+      case_best_score = statistics.mean(
+          score for score in best_case_scores if score is not None
+      )
+      overall_score = (
+          case_best_score
+          if case_best_score < self._criterion.threshold
+          else None
+      )
+      return EvaluationResult(
+          overall_score=overall_score,
+          overall_eval_status=get_eval_status(
+              overall_score, self._criterion.threshold
+          ),
+          per_invocation_results=per_invocation_results,
+      )
     if per_invocation_results:
       return self._aggregate_invocation_results(per_invocation_results)
     return EvaluationResult()

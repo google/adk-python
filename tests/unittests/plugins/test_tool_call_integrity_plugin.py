@@ -1458,10 +1458,10 @@ def _duplicate_id_response(other_amount: int) -> LlmResponse:
 @pytest.mark.parametrize("other_amount", [2, 999], ids=["same", "different"])
 @pytest.mark.parametrize("allow_unstamped_calls", [False, True])
 @pytest.mark.asyncio
-async def test_e2e_response_repeating_a_call_id_is_refused_and_session_works(
+async def test_e2e_response_repeating_a_call_id_runs_each_call_once(
     allow_unstamped_calls, other_amount, mode
 ):
-  """No call from the response runs, and the next turn works."""
+  """The repeated call gets a fresh ID, so each call is stamped and runs."""
   bank = _Bank()
   plugin = ToolCallIntegrityPlugin(
       secret_key=_KEY, allow_unstamped_calls=allow_unstamped_calls
@@ -1469,36 +1469,30 @@ async def test_e2e_response_repeating_a_call_id_is_refused_and_session_works(
   runner, session_service = _resumable_runner(
       bank,
       plugin,
-      [
-          _duplicate_id_response(other_amount),
-          _transfer_response(amount=3),
-          _text_response("done"),
-      ],
+      [_duplicate_id_response(other_amount), _text_response("done")],
   )
   session = await session_service.create_session(app_name=_APP, user_id=_USER)
 
-  async def run(text: str) -> None:
-    async for _ in runner.run_async(
-        user_id=_USER,
-        session_id=session.id,
-        new_message=_user_message(text),
-        run_config=RunConfig(streaming_mode=mode),
-    ):
-      pass
+  async for _ in runner.run_async(
+      user_id=_USER,
+      session_id=session.id,
+      new_message=_user_message("pay bob"),
+      run_config=RunConfig(streaming_mode=mode),
+  ):
+    pass
 
-  with pytest.raises(RuntimeError) as raised:
-    await run("pay bob")
-
-  _assert_rejected_by_plugin(
-      raised.value, "on_event_callback", "repeats function call"
+  assert sorted(t["amount"] for t in bank.transfers) == sorted(
+      [2, other_amount]
   )
-  assert not bank.transfers
-  stored = _stored_events(session_service, session.id)
-  assert not any(e.get_function_calls() for e in stored)
-
-  await run("pay bob 3")
-
-  assert bank.transfers == [{"amount": 3, "recipient": "bob", "memo": None}]
+  [call_event] = [
+      e
+      for e in _stored_events(session_service, session.id)
+      if e.get_function_calls()
+  ]
+  call_ids = [fc.id for fc in call_event.get_function_calls()]
+  assert call_ids[0] == "dup"
+  assert len(set(call_ids)) == 2
+  assert set(call_event.custom_metadata[_HMAC_META_KEY]) == set(call_ids)
 
 
 # Fresh calls get an ID before any tool runs, so they pass the gate in every

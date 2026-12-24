@@ -283,6 +283,63 @@ class TestRunnerRewind:
         filename="f2",
     ) == types.Part.from_text(text="f2v0")
 
+  async def test_rewind_async_preserves_artifact_custom_metadata(self):
+    """The version a rewind restores keeps the rewind-point custom metadata.
+
+    Setup: invocation1 saves route.csv with unit=km; invocation2 overwrites
+      it with unit=mi.
+    Act: rewind before invocation2.
+    Assert: the new current version has the invocation1 data and unit=km.
+    """
+    runner = self.runner
+    user_id = "test_user"
+    session_id = "test_session"
+    session = await runner.session_service.create_session(
+        app_name=runner.app_name, user_id=user_id, session_id=session_id
+    )
+    for invocation_id, text, unit in (
+        ("invocation1", "Riverside,5", "km"),
+        ("invocation2", "Lakeside,8", "mi"),
+    ):
+      version = await runner.artifact_service.save_artifact(
+          app_name=runner.app_name,
+          user_id=user_id,
+          session_id=session_id,
+          filename="route.csv",
+          artifact=types.Part.from_text(text=text),
+          custom_metadata={"unit": unit},
+      )
+      await runner.session_service.append_event(
+          session=session,
+          event=Event(
+              invocation_id=invocation_id,
+              author="agent",
+              actions=EventActions(artifact_delta={"route.csv": version}),
+          ),
+      )
+
+    await runner.rewind_async(
+        user_id=user_id,
+        session_id=session_id,
+        rewind_before_invocation_id="invocation2",
+    )
+
+    restored = await runner.artifact_service.get_artifact_version(
+        app_name=runner.app_name,
+        user_id=user_id,
+        session_id=session_id,
+        filename="route.csv",
+    )
+    assert restored is not None
+    assert restored.version == 2
+    assert restored.custom_metadata == {"unit": "km"}
+    assert await runner.artifact_service.load_artifact(
+        app_name=runner.app_name,
+        user_id=user_id,
+        session_id=session_id,
+        filename="route.csv",
+    ) == types.Part.from_text(text="Riverside,5")
+
   @pytest.mark.asyncio
   async def test_rewind_async_preserves_initial_session_state(self) -> None:
     """Rewind keeps state passed to create_session and undoes later events.

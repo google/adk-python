@@ -18,6 +18,7 @@ import os
 import ssl
 from unittest.mock import MagicMock
 from unittest.mock import patch
+from urllib.parse import urlsplit
 
 from google.adk.utils import _mtls_utils
 from google.auth import exceptions as ga_exceptions
@@ -175,6 +176,53 @@ class TestMtlsUtils:
     assert endpoint == _MTLS_TEMPLATE.format(location=_LOCATION)
     mock_use_client_cert.assert_called_once()
 
+  def test_get_api_endpoint_refuses_a_location_that_hijacks_the_host(self):
+    """A fragment marker in the location ends the authority early."""
+    hijack = "x.attacker.example#"
+    hijacked_url = "https://" + _DEFAULT_TEMPLATE.format(location=hijack)
+    assert urlsplit(hijacked_url).hostname == "service.x.attacker.example"
+
+    with pytest.raises(ValueError, match="Invalid location"):
+      _mtls_utils.get_api_endpoint(hijack, _DEFAULT_TEMPLATE, _MTLS_TEMPLATE)
+
+  @pytest.mark.parametrize(
+      "bad_location",
+      [
+          "x.attacker.example?",
+          "x@attacker.example",
+          "x/../y",
+          "x\\attacker.example",
+          "us-central1:8080",
+          "us-central1\n",
+          "us central1",
+          "us.central1",
+          "-us",
+          "us-",
+          "-",
+          "a" * 64,
+      ],
+  )
+  def test_get_api_endpoint_rejects_location_outside_a_dns_label(
+      self, bad_location
+  ):
+    with pytest.raises(ValueError, match="Invalid location"):
+      _mtls_utils.get_api_endpoint(
+          bad_location, _DEFAULT_TEMPLATE, _MTLS_TEMPLATE
+      )
+
+  @pytest.mark.parametrize(
+      "location", ["", "g", "us", "us-central1", "US-CENTRAL1", "a" * 63]
+  )
+  @patch.object(_mtls_utils, "use_client_cert_effective", autospec=True)
+  @patch.dict("os.environ", {"GOOGLE_API_USE_MTLS_ENDPOINT": "never"})
+  def test_get_api_endpoint_accepts_plain_locations(
+      self, mock_use_client_cert, location
+  ):
+    endpoint = _mtls_utils.get_api_endpoint(
+        location, _DEFAULT_TEMPLATE, _MTLS_TEMPLATE
+    )
+    assert endpoint == _DEFAULT_TEMPLATE.format(location=location)
+
   @pytest.mark.parametrize(
       "url, expected",
       [
@@ -186,6 +234,9 @@ class TestMtlsUtils:
           ("https://aiplatform.us-central1.rep.googleapis.com/v1", True),
           ("https://aiplatform.us.rep.googleapis.com/v1", False),
           ("https://aiplatform.eu.rep.googleapis.com/v1", False),
+          ("https://calendar.sandbox.googleapis.com/v3", True),
+          ("https://calendar.mtls.sandbox.googleapis.com/v3", False),
+          ("https://storage-ep.p.googleapis.com/v1", False),
           (None, False),
           ("", False),
       ],
@@ -202,7 +253,17 @@ class TestMtlsUtils:
           ("https://notgoogleapis.com/v1", False),
           ("https://googleapis.com.evil.com/v1", False),
           ("https://example.com/v1", False),
+          # The apex is not a service endpoint.
+          ("https://googleapis.com/v1", False),
+          ("https://BigQuery.GoogleAPIs.com/v1", True),
+          ("https://googleapis.com@evil.com/v1", False),
+          ("https://user@bigquery.googleapis.com/v1", False),
+          ("https://evil.com\\.googleapis.com/v1", False),
+          ("https://evil.com\\@bigquery.googleapis.com/v1", False),
+          # A backslash outside the authority is fine.
+          ("https://bigquery.googleapis.com/v1?q=a\\b", True),
           ("", False),
+          (None, False),
       ],
   )
   def test_is_googleapis_url(self, url, expected):
@@ -231,6 +292,21 @@ class TestMtlsUtils:
           (
               "https://aiplatform.us.rep.googleapis.com/v1",
               "https://aiplatform.us.rep.googleapis.com/v1",
+          ),
+          # Sandbox hosts take the mtls label in front of "sandbox".
+          (
+              "https://calendar.sandbox.googleapis.com/v3",
+              "https://calendar.mtls.sandbox.googleapis.com/v3",
+          ),
+          # An mTLS sandbox host, as in a discovery mtlsRootUrl, is left alone.
+          (
+              "https://calendar.mtls.sandbox.googleapis.com/v3",
+              "https://calendar.mtls.sandbox.googleapis.com/v3",
+          ),
+          # Private Service Connect hosts have no mTLS variant.
+          (
+              "https://storage-ep.p.googleapis.com/v1",
+              "https://storage-ep.p.googleapis.com/v1",
           ),
       ],
   )
@@ -458,6 +534,40 @@ class TestClientCertSslContext:
 
     assert second is not first
     assert mock_load.call_count == 2
+
+  @patch.object(mtls, "load_default_client_cert", create=True)
+  @patch.object(mtls, "has_default_client_cert_source", autospec=True)
+  @patch.object(_mtls_utils, "use_client_cert_effective", autospec=True)
+  def test_clear_client_cert_cache_forces_reload(
+      self, mock_use_client_cert, mock_has_cert_source, mock_load
+  ):
+    mock_use_client_cert.return_value = True
+    mock_has_cert_source.return_value = True
+    mock_load.return_value = True
+
+    first_default = _mtls_utils._client_cert_ssl_context()
+    first_unverified = _mtls_utils._client_cert_ssl_context(verify=False)
+
+    _mtls_utils.clear_client_cert_cache()
+
+    second_default = _mtls_utils._client_cert_ssl_context()
+    second_unverified = _mtls_utils._client_cert_ssl_context(verify=False)
+
+    assert second_default is not first_default
+    assert second_unverified is not first_unverified
+    assert mock_load.call_count == 4
+
+  @patch.object(mtls, "load_default_client_cert", create=True)
+  def test_has_default_client_cert_loader_true(self, _mock_load):
+    assert _mtls_utils.has_default_client_cert_loader() is True
+
+  @patch.object(mtls, "load_default_client_cert", None, create=True)
+  def test_has_default_client_cert_loader_false_when_none(self):
+    assert _mtls_utils.has_default_client_cert_loader() is False
+
+  def test_has_default_client_cert_loader_false_when_missing(self, monkeypatch):
+    monkeypatch.delattr(mtls, "load_default_client_cert", raising=False)
+    assert _mtls_utils.has_default_client_cert_loader() is False
 
   @patch.object(mtls, "load_default_client_cert", None, create=True)
   @patch.object(mtls, "has_default_client_cert_source", autospec=True)

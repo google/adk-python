@@ -104,18 +104,15 @@ def extract_single_invocation_info(
 class LocalEvalSamplerConfig(BaseModel):
   """Contains configuration options required by the LocalEvalServiceInterface."""
 
-  eval_config: EvalConfig = Field(  # type: ignore[call-overload]
-      required=True,
+  eval_config: EvalConfig = Field(
       description="The configuration for the evaluation.",
   )
 
-  app_name: str = Field(  # type: ignore[call-overload]
-      required=True,
+  app_name: str = Field(
       description="The app name to use for evaluation.",
   )
 
-  train_eval_set: str = Field(  # type: ignore[call-overload]
-      required=True,
+  train_eval_set: str = Field(
       description="The name of the eval set to use for optimization.",
   )
 
@@ -237,7 +234,9 @@ class LocalEvalSampler(Sampler[UnstructuredSamplingResult]):
         app_name=self._config.app_name,
         eval_set_id=eval_set_id,
         eval_case_ids=eval_case_ids,
-        inference_config=InferenceConfig(),
+        inference_config=InferenceConfig(
+            enable_sse_streaming=(self._config.eval_config.enable_sse_streaming)
+        ),
     )
 
     # create the LocalEvalService

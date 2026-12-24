@@ -22,9 +22,37 @@ from google.genai import types
 from typing_extensions import override
 
 from ....agents.invocation_context import InvocationContext
+from ....agents.run_config import RunConfig
 from ....events.event import Event
+from ....live.live_request_queue import LiveRequestQueue
+from ....models.base_llm import BaseLlm
 from ....models.llm_request import LlmRequest
 from .._base_llm_processor import BaseLlmRequestProcessor
+from ..core._utils import resolve_model_async
+from ..core._utils import supplies_model
+
+
+async def _routes_into_contents(
+    invocation_context: InvocationContext,
+    llm_request: LlmRequest | None = None,
+) -> bool:
+  """Returns whether tool dynamic instructions should route into contents."""
+  if isinstance(
+      getattr(invocation_context, 'live_request_queue', None), LiveRequestQueue
+  ):
+    return False
+  run_config = getattr(invocation_context, 'run_config', None)
+  if isinstance(run_config, RunConfig) and run_config.support_cfc:
+    return False
+
+  agent = getattr(invocation_context, 'agent', None)
+  if agent is not None and supplies_model(agent):
+    model = await resolve_model_async(
+        agent, invocation_context, llm_request=llm_request
+    )
+    if isinstance(model, BaseLlm):
+      return bool(model._supports_dynamic_instruction_routing())  # pylint: disable=protected-access
+  return True
 
 
 async def finalize_dynamic_instructions(
@@ -40,19 +68,21 @@ async def finalize_dynamic_instructions(
   from ....features import FeatureName
   from ....features import is_feature_enabled
 
-  # TODO: Deprecate system_instruction fallback and make user content routing standard.
-  if is_feature_enabled(FeatureName.DYNAMIC_INSTRUCTION_ROUTING):
-    from ..context._contents import _add_instructions_to_user_content
-    from ._instructions import _label_dynamic_instruction
+  # Check routing support first: is_feature_enabled warns while EXPERIMENTAL.
+  if await _routes_into_contents(
+      invocation_context, llm_request
+  ) and is_feature_enabled(FeatureName.DYNAMIC_INSTRUCTION_ROUTING):
+    from ..context._contents import add_instructions_to_user_content
+    from ._instructions import label_dynamic_instruction
 
     # Same user-role carrier as the agent's instruction, so same label.
     instruction_content = types.Content(
         role='user',
         parts=[
-            types.Part.from_text(text=_label_dynamic_instruction(combined_text))
+            types.Part.from_text(text=label_dynamic_instruction(combined_text))
         ],
     )
-    await _add_instructions_to_user_content(
+    await add_instructions_to_user_content(
         invocation_context,
         llm_request,
         [instruction_content],

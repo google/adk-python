@@ -16,7 +16,6 @@ import asyncio
 import contextlib
 import json
 from typing import Any
-from typing import Optional
 from unittest.mock import patch
 
 from google.adk.agents.base_agent import BaseAgent
@@ -34,7 +33,7 @@ from google.adk.artifacts.in_memory_artifact_service import InMemoryArtifactServ
 from google.adk.events.event import Event
 from google.adk.features import FeatureName
 from google.adk.features._feature_registry import temporary_feature_override
-from google.adk.flows.llm_flows.tools._thread_pool import _call_tool_in_thread_pool
+from google.adk.flows.llm_flows.tools._thread_pool import call_tool_in_thread_pool
 from google.adk.memory.in_memory_memory_service import InMemoryMemoryService
 from google.adk.models.llm_request import LlmRequest
 from google.adk.models.llm_response import LlmResponse
@@ -96,8 +95,8 @@ async def test_agent_tool_inherits_parent_app_name(monkeypatch):
         *,
         app_name: str,
         user_id: str,
-        state: Optional[dict[str, Any]] = None,
-        session_id: Optional[str] = None,
+        state: dict[str, Any] | None = None,
+        session_id: str | None = None,
     ):
       captured['session_app_name'] = app_name
       return await super().create_session(
@@ -141,12 +140,12 @@ async def test_agent_tool_inherits_parent_app_name(monkeypatch):
         *,
         user_id: str,
         session_id: str,
-        invocation_id: Optional[str] = None,
-        new_message: Optional[types.Content] = None,
-        state_delta: Optional[dict[str, Any]] = None,
-        run_config: Optional[RunConfig] = None,
+        invocation_id: str | None = None,
+        new_message: types.Content | None = None,
+        state_delta: dict[str, Any] | None = None,
+        run_config: RunConfig | None = None,
         yield_user_message: bool = False,
-        abort_signal: Optional[asyncio.Event] = None,
+        abort_signal: asyncio.Event | None = None,
         **kwargs,
     ):
       del (
@@ -211,7 +210,7 @@ async def test_agent_tool_inherits_parent_app_name(monkeypatch):
 async def _capture_sub_runner_kwargs(
     monkeypatch,
     *,
-    parent_run_config: Optional[RunConfig] = None,
+    parent_run_config: RunConfig | None = None,
     memory_service=None,
 ) -> dict[str, Any]:
   """Returns the kwargs an AgentTool hands to the Runner it starts."""
@@ -247,12 +246,12 @@ async def _capture_sub_runner_kwargs(
         *,
         user_id: str,
         session_id: str,
-        invocation_id: Optional[str] = None,
-        new_message: Optional[types.Content] = None,
-        state_delta: Optional[dict[str, Any]] = None,
-        run_config: Optional[RunConfig] = None,
+        invocation_id: str | None = None,
+        new_message: types.Content | None = None,
+        state_delta: dict[str, Any] | None = None,
+        run_config: RunConfig | None = None,
         yield_user_message: bool = False,
-        abort_signal: Optional[asyncio.Event] = None,
+        abort_signal: asyncio.Event | None = None,
         **kwargs,
     ):
       del (
@@ -400,12 +399,12 @@ async def test_agent_tool_forwards_parent_abort_signal(monkeypatch):
         *,
         user_id: str,
         session_id: str,
-        invocation_id: Optional[str] = None,
-        new_message: Optional[types.Content] = None,
-        state_delta: Optional[dict[str, Any]] = None,
-        run_config: Optional[RunConfig] = None,
+        invocation_id: str | None = None,
+        new_message: types.Content | None = None,
+        state_delta: dict[str, Any] | None = None,
+        run_config: RunConfig | None = None,
         yield_user_message: bool = False,
-        abort_signal: Optional[asyncio.Event] = None,
+        abort_signal: asyncio.Event | None = None,
         **kwargs,
     ):
       del (
@@ -520,7 +519,7 @@ def test_use_plugins():
         *,
         callback_context: CallbackContext,
         llm_response: LlmResponse,
-    ) -> Optional[LlmResponse]:
+    ) -> LlmResponse | None:
       response_text = []
       for part in llm_response.content.parts:
         if not part.text:
@@ -2413,7 +2412,7 @@ async def test_no_schema_args_handling(monkeypatch, args, expected_text):
         state_delta=None,
         run_config=None,
         yield_user_message: bool = False,
-        abort_signal: Optional[asyncio.Event] = None,
+        abort_signal: asyncio.Event | None = None,
         **kwargs,
     ):
       del (
@@ -2620,7 +2619,7 @@ async def _run_agent_tool_and_capture_content(
         state_delta=None,
         run_config=None,
         yield_user_message: bool = False,
-        abort_signal: Optional[asyncio.Event] = None,
+        abort_signal: asyncio.Event | None = None,
         **kwargs,
     ):
       del (
@@ -2767,7 +2766,7 @@ async def test_agent_tool_in_tool_thread_pool_returns_nested_reply():
   tool_agent = _nested_llm_agent()
   invocation_context = await _caller_context_bound_to_this_loop(tool_agent)
 
-  result = await _call_tool_in_thread_pool(
+  result = await call_tool_in_thread_pool(
       AgentTool(agent=tool_agent),
       {'request': 'hello'},
       ToolContext(invocation_context),
@@ -3458,3 +3457,264 @@ async def test_agent_tool_closes_runner_when_nested_run_raises(
     await task
 
   assert toolset.close_calls == 1
+
+
+@mark.asyncio
+@mark.parametrize(
+    ('include_plugins', 'expect_parent_id'),
+    [
+        (True, True),
+        (False, False),
+    ],
+)
+async def test_agent_tool_sets_parent_invocation_id_only_when_sharing_plugins(
+    include_plugins: bool,
+    expect_parent_id: bool,
+):
+  """Stamps caller invocation_id onto child ctx only when include_plugins=True."""
+  root_inv_ids: list[str] = []
+  root_parent_ids: list[str | None] = []
+  child_inv_ids: dict[str, str] = {}
+  child_parent_ids: dict[str, str | None] = {}
+
+  def record_root_ctx(callback_context: CallbackContext):
+    root_inv_ids.append(callback_context._invocation_context.invocation_id)
+    root_parent_ids.append(
+        callback_context._invocation_context._parent_invocation_id
+    )
+
+  def record_child_ctx(callback_context: CallbackContext):
+    agent_name = callback_context.agent_name
+    child_inv_ids[agent_name] = (
+        callback_context._invocation_context.invocation_id
+    )
+    child_parent_ids[agent_name] = (
+        callback_context._invocation_context._parent_invocation_id
+    )
+
+  leaf_agent = Agent(
+      name='leaf_child',
+      model=testing_utils.MockModel.create(responses=['leaf_done']),
+      before_agent_callback=record_child_ctx,
+  )
+  seq_child = SequentialAgent(
+      name='seq_child',
+      sub_agents=[leaf_agent],
+      before_agent_callback=record_child_ctx,
+  )
+  root_model = testing_utils.MockModel.create(
+      responses=[
+          Part.from_function_call(name='seq_child', args={'request': 'run'}),
+          'root_done',
+      ]
+  )
+  root_agent = Agent(
+      name='root_agent',
+      model=root_model,
+      tools=[AgentTool(agent=seq_child, include_plugins=include_plugins)],
+      before_agent_callback=record_root_ctx,
+  )
+
+  runner = Runner(
+      app_name='test_app',
+      agent=root_agent,
+      artifact_service=InMemoryArtifactService(),
+      session_service=InMemorySessionService(),
+      memory_service=InMemoryMemoryService(),
+  )
+  session = await runner.session_service.create_session(
+      app_name='test_app', user_id='test_user'
+  )
+  async for _ in runner.run_async(
+      user_id=session.user_id,
+      session_id=session.id,
+      new_message=testing_utils.get_user_content('hello'),
+  ):
+    pass
+
+  assert len(root_inv_ids) == 1
+  assert root_parent_ids == [None]
+  assert set(child_parent_ids) == {'seq_child', 'leaf_child'}
+  assert child_inv_ids['seq_child'] == child_inv_ids['leaf_child']
+  assert child_inv_ids['seq_child'] != root_inv_ids[0]
+  expected = root_inv_ids[0] if expect_parent_id else None
+  assert child_parent_ids == {
+      'seq_child': expected,
+      'leaf_child': expected,
+  }
+
+
+@mark.asyncio
+@mark.parametrize('config_kind', ['token', 'none', 'window'])
+async def test_nested_agent_tools_keep_each_leaf_run_history_separate(
+    config_kind: str,
+):
+  """Nested repeated agent tools inherit token compaction, with fresh history.
+
+  Setup: root calls middle twice; middle calls leaf once per run. Each leaf
+    reads a large file three times. Parent uses token, window-only, or no
+    config.
+  Act: run the root through real runners and agent tools.
+  Assert: both leaf runs compact only with token settings, the second starts
+    fresh, and the caller's config is unchanged.
+  """
+
+  def read_large_file() -> str:
+    """Returns a public large fixture."""
+    return 'lorem ipsum dolor sit amet ' * 80
+
+  read_call = Part.from_function_call(name='read_large_file', args={})
+  leaf_model = testing_utils.MockModel.create(
+      responses=[read_call, read_call, read_call, 'leaf answer one']
+      + [read_call, read_call, read_call, 'leaf answer two']
+  )
+  leaf = Agent(name='leaf', model=leaf_model, tools=[read_large_file])
+  leaf_call = Part.from_function_call(name='leaf', args={'request': 'read'})
+  middle = Agent(
+      name='middle',
+      model=testing_utils.MockModel.create(
+          responses=[leaf_call, 'middle one', leaf_call, 'middle two']
+      ),
+      tools=[AgentTool(agent=leaf)],
+  )
+  middle_call = Part.from_function_call(name='middle', args={'request': 'read'})
+  root = Agent(
+      name='root',
+      model=testing_utils.MockModel.create(
+          responses=[middle_call, middle_call, 'root answer']
+      ),
+      tools=[AgentTool(agent=middle)],
+  )
+  config = None
+  if config_kind != 'none':
+    config = EventsCompactionConfig(
+        compaction_interval=1 if config_kind == 'window' else 10_000,
+        overlap_size=0,
+        token_threshold=100 if config_kind == 'token' else None,
+        event_retention_size=0 if config_kind == 'token' else None,
+        summarizer=LlmEventSummarizer(
+            llm=testing_utils.MockModel.create(
+                responses=['NESTED SUMMARY'] * 40
+            )
+        ),
+    )
+  before = config.model_dump_json(exclude={'summarizer'}) if config else None
+  app = App(
+      name='nested_history', root_agent=root, events_compaction_config=config
+  )
+  runner = Runner(app=app, session_service=InMemorySessionService())
+  session = await runner.session_service.create_session(
+      app_name=app.name, user_id='user'
+  )
+
+  try:
+    async for _ in runner.run_async(
+        user_id='user',
+        session_id=session.id,
+        new_message=types.UserContent(parts=[Part.from_text(text='go')]),
+    ):
+      pass
+  finally:
+    await runner.close()
+
+  def prompt_text(request) -> str:
+    return ' '.join(
+        part.text
+        for content in request.contents
+        for part in content.parts or []
+        if part.text
+    )
+
+  assert len(leaf_model.requests) == 8
+  for index in (3, 7):
+    assert ('NESTED SUMMARY' in prompt_text(leaf_model.requests[index])) == (
+        config_kind == 'token'
+    )
+    if config_kind != 'token':
+      assert (
+          len([
+              part
+              for content in leaf_model.requests[index].contents
+              for part in content.parts or []
+              if part.function_response
+          ])
+          == 3
+      )
+  assert len(leaf_model.requests[4].contents) == 1
+  assert 'NESTED SUMMARY' not in prompt_text(leaf_model.requests[4])
+  assert app.events_compaction_config is config
+  assert (
+      config.model_dump_json(exclude={'summarizer'}) if config else None
+  ) == before
+
+
+@mark.asyncio
+@mark.parametrize('include_plugins', [True, False])
+async def test_repeated_nested_tools_leave_shared_plugin_open(
+    include_plugins: bool,
+):
+  """The parent owns its plugin's close across repeated nested calls.
+
+  Setup: root invokes middle twice; middle invokes leaf. A recording plugin
+    raises if a model callback reaches it after close.
+  Act: finish the root run, then close its runner.
+  Assert: nested runner cleanup leaves the plugin live; the parent closes it
+    once, with nested model callbacks present only when propagation is enabled.
+  """
+
+  class RecordingPlugin(BasePlugin):
+
+    def __init__(self):
+      super().__init__(name='shared_lifecycle')
+      self.close_calls = 0
+      self.model_calls = []
+
+    async def before_model_callback(self, *, callback_context, llm_request):
+      assert self.close_calls == 0
+      self.model_calls.append(callback_context.agent_name)
+
+    async def close(self):
+      self.close_calls += 1
+
+  plugin = RecordingPlugin()
+  leaf = Agent(
+      name='leaf',
+      model=testing_utils.MockModel.create(responses=['leaf one', 'leaf two']),
+  )
+  leaf_call = Part.from_function_call(name='leaf', args={'request': 'go'})
+  middle = Agent(
+      name='middle',
+      model=testing_utils.MockModel.create(
+          responses=[leaf_call, 'middle one', leaf_call, 'middle two']
+      ),
+      tools=[AgentTool(agent=leaf, include_plugins=include_plugins)],
+  )
+  middle_call = Part.from_function_call(name='middle', args={'request': 'go'})
+  root = Agent(
+      name='root',
+      model=testing_utils.MockModel.create(
+          responses=[middle_call, middle_call, 'root answer']
+      ),
+      tools=[AgentTool(agent=middle, include_plugins=include_plugins)],
+  )
+  app = App(name='nested_lifecycle', root_agent=root, plugins=[plugin])
+  runner = Runner(app=app, session_service=InMemorySessionService())
+  session = await runner.session_service.create_session(
+      app_name=app.name, user_id='user'
+  )
+
+  try:
+    async for _ in runner.run_async(
+        user_id='user',
+        session_id=session.id,
+        new_message=types.UserContent(parts=[Part.from_text(text='go')]),
+    ):
+      pass
+    assert plugin.close_calls == 0
+  finally:
+    await runner.close()
+
+  assert plugin.close_calls == 1
+  assert plugin.model_calls.count('root') == 3
+  assert plugin.model_calls.count('middle') == (4 if include_plugins else 0)
+  assert plugin.model_calls.count('leaf') == (2 if include_plugins else 0)

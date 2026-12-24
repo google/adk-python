@@ -51,6 +51,7 @@ from google.genai.interactions import CodeExecutionCallStepParam
 from google.genai.interactions import CodeExecutionResultDelta
 from google.genai.interactions import CodeExecutionResultStep
 from google.genai.interactions import CodeExecutionResultStepParam
+from google.genai.interactions import Content
 from google.genai.interactions import ContentParam
 from google.genai.interactions import DocumentContentParam
 from google.genai.interactions import DocumentDelta
@@ -93,6 +94,7 @@ from google.genai.interactions import ToolParam
 from google.genai.interactions import UnknownStepDeltaData
 from google.genai.interactions import URLCitation
 from google.genai.interactions import Usage
+from google.genai.interactions import UserInputStep
 from google.genai.interactions import UserInputStepParam
 from google.genai.interactions import VideoContentParam
 from google.genai.interactions import VideoDelta
@@ -118,6 +120,7 @@ if TYPE_CHECKING:
 else:
   from google.genai.interactions import Interaction
 
+from ..utils._genai_api_version import default_gemini_api_version as _default_gemini_api_version
 from ..utils._google_client_headers import merge_tracking_headers
 from ._service_tier import ServiceTier
 from .llm_request import LlmRequest
@@ -134,6 +137,13 @@ _NEW_LINE = '\n'
 # 'requires_action' in particular is not pending: the model is done and is
 # waiting on tool results that only the caller can supply.
 _PENDING_INTERACTION_STATUSES = frozenset({'queued', 'in_progress'})
+
+# Final statuses whose output, if any, must not be used as a model turn.
+# 'incomplete' is not one: it is how the API reports hitting max_output_tokens,
+# and its truncated output is kept.
+_UNSUCCESSFUL_INTERACTION_STATUSES = frozenset(
+    {'failed', 'cancelled', 'budget_exceeded'}
+)
 
 # Poll schedule for a pending interaction. Starts short so a brief queue wait
 # is not padded much, then backs off so a long one costs few requests.
@@ -755,6 +765,36 @@ def _function_result_to_response(
   return {'result': result}
 
 
+def _convert_interaction_contents_to_parts(
+    contents: list[Content],
+) -> list[types.Part]:
+  """Converts text and media content items to parts, skipping other types."""
+  parts = []
+  for content in contents:
+    if content.type == 'text':
+      parts.append(types.Part.from_text(text=content.text))
+    elif content.type in ('image', 'audio', 'document', 'video'):
+      if content.data:
+        parts.append(
+            types.Part(
+                inline_data=types.Blob(
+                    data=content.data,
+                    mime_type=content.mime_type,
+                )
+            )
+        )
+      elif content.uri:
+        parts.append(
+            types.Part(
+                file_data=types.FileData(
+                    file_uri=content.uri,
+                    mime_type=content.mime_type,
+                )
+            )
+        )
+  return parts
+
+
 def _convert_interaction_step_to_parts(step: Step) -> list[types.Part]:
   """Convert an interaction output content to a list of types.Part.
 
@@ -765,33 +805,7 @@ def _convert_interaction_step_to_parts(step: Step) -> list[types.Part]:
     A list of types.Part objects.
   """
   if isinstance(step, ModelOutputStep):
-    if not step.content:
-      return []
-
-    parts = []
-    for content in step.content:
-      if content.type == 'text':
-        parts.append(types.Part.from_text(text=content.text))
-      elif content.type in ('image', 'audio', 'document', 'video'):
-        if content.data:
-          parts.append(
-              types.Part(
-                  inline_data=types.Blob(
-                      data=content.data,
-                      mime_type=content.mime_type,
-                  )
-              )
-          )
-        elif content.uri:
-          parts.append(
-              types.Part(
-                  file_data=types.FileData(
-                      file_uri=content.uri,
-                      mime_type=content.mime_type,
-                  )
-              )
-          )
-    return parts
+    return _convert_interaction_contents_to_parts(step.content or [])
   elif isinstance(step, FunctionCallStep):
     logger.debug(
         'Converting function_call output: name=%s, id=%s',
@@ -830,15 +844,25 @@ def _convert_interaction_step_to_parts(step: Step) -> list[types.Part]:
       ]
     return []
   elif isinstance(step, CodeExecutionResultStep):
+    output = step.result
+    media_parts: list[types.Part] = []
+    if isinstance(output, list):
+      media_parts = _convert_interaction_contents_to_parts(
+          [content for content in output if content.type != 'text']
+      )
+      output = ''.join(
+          content.text for content in output if content.type == 'text'
+      )
     return [
         types.Part(
             code_execution_result=types.CodeExecutionResult(
-                output=step.result or '',
+                output=output or '',
                 outcome=types.Outcome.OUTCOME_FAILED
                 if step.is_error
                 else types.Outcome.OUTCOME_OK,
             )
-        )
+        ),
+        *media_parts,
     ]
   elif isinstance(step, CodeExecutionCallStep):
     args = step.arguments
@@ -885,6 +909,39 @@ def _build_usage_metadata(
   )
 
 
+_MAX_TOKENS_NO_OUTPUT_MESSAGE = (
+    'Interaction reached max_output_tokens before producing any output'
+)
+
+
+def _finished_turn_reason(status: str) -> types.FinishReason | None:
+  """Return the finish reason for a status whose output is a model turn."""
+  if status in ('completed', 'requires_action'):
+    return types.FinishReason.STOP
+  if status == 'incomplete':
+    return types.FinishReason.MAX_TOKENS
+  return None
+
+
+def _max_tokens_error(
+    finish_reason: types.FinishReason | None, parts: list[types.Part]
+) -> tuple[str | None, str | None]:
+  """Return the error code and message for a turn truncated before output."""
+  if finish_reason == types.FinishReason.MAX_TOKENS and not any(
+      not p.thought for p in parts
+  ):
+    # Thinking used up the budget: report the truncation, not a silent turn.
+    return finish_reason, _MAX_TOKENS_NO_OUTPUT_MESSAGE
+  return None, None
+
+
+def _unsuccessful_status_error(status: str) -> tuple[str, str]:
+  """Return the default error code and message for an unsuccessful status."""
+  if status == 'failed':
+    return 'UNKNOWN_ERROR', 'Unknown error'
+  return status.upper(), f'Interaction ended with status {status}'
+
+
 def convert_interaction_to_llm_response(
     interaction: Interaction | InteractionSseEventInteraction,
 ) -> LlmResponse:
@@ -898,15 +955,19 @@ def convert_interaction_to_llm_response(
   """
   from .llm_response import LlmResponse
 
-  if interaction.status == 'failed':
+  if interaction.status in _UNSUCCESSFUL_INTERACTION_STATUSES:
     # InteractionSseEventInteraction has no errors field.
     errors = (
         interaction.errors if isinstance(interaction, Interaction) else None
     ) or []
+    default_code, default_message = _unsuccessful_status_error(
+        interaction.status
+    )
     return LlmResponse(
-        error_code=next((e.code for e in errors if e.code), 'UNKNOWN_ERROR'),
+        error_code=next((e.code for e in errors if e.code), default_code),
         error_message='; '.join(e.message for e in errors if e.message)
-        or 'Unknown error',
+        or default_message,
+        usage_metadata=_build_usage_metadata(interaction.usage),
         interaction_id=interaction.id,
     )
 
@@ -925,20 +986,22 @@ def convert_interaction_to_llm_response(
   usage_metadata = _build_usage_metadata(interaction.usage)
 
   # Determine finish reason based on status.
-  # Interaction status can be: 'completed', 'requires_action', 'failed', or
-  # 'in_progress'. The 'failed' status is handled earlier in this function.
-  # For 'in_progress', finish_reason stays None as the interaction is ongoing.
-  # Both 'completed' and 'requires_action' indicate the model has finished
-  # its current turn (requires_action means it's waiting for tool results).
-  finish_reason = None
-  if interaction.status in ('completed', 'requires_action'):
-    finish_reason = types.FinishReason.STOP
+  # Interaction status can be: 'completed', 'requires_action', 'incomplete',
+  # 'in_progress', or one of the unsuccessful statuses handled earlier in this
+  # function. For 'in_progress', finish_reason stays None as the interaction is
+  # ongoing. Both 'completed' and 'requires_action' indicate the model has
+  # finished its current turn (requires_action means it's waiting for tool
+  # results); 'incomplete' means it stopped at max_output_tokens.
+  finish_reason = _finished_turn_reason(interaction.status)
+  error_code, error_message = _max_tokens_error(finish_reason, parts)
 
   return LlmResponse(
       content=content,
       usage_metadata=usage_metadata,
       finish_reason=finish_reason,
-      turn_complete=interaction.status in ('completed', 'requires_action'),
+      error_code=error_code,
+      error_message=error_message,
+      turn_complete=finish_reason is not None,
       interaction_id=interaction.id,
       model_version=interaction.model,  # type: ignore[union-attr]
   )
@@ -961,6 +1024,9 @@ class _StreamState:
   fc_parts_by_index: dict[int, types.Part] = dataclasses.field(
       default_factory=dict
   )
+  function_result_steps_by_index: dict[int, FunctionResultStep] = (
+      dataclasses.field(default_factory=dict)
+  )
   web_search_queries: list[str] = dataclasses.field(default_factory=list)
   grounding_chunks: list[types.GroundingChunk] = dataclasses.field(
       default_factory=list
@@ -971,6 +1037,87 @@ class _StreamState:
   search_entry_point: types.SearchEntryPoint | None = None
   # Latest usage streamed in step delta metadata.
   total_usage: Usage | None = None
+  has_parse_error: bool = False
+  # Set once a status update reported an unsuccessful status, so the completed
+  # event that follows it does not report the same error again.
+  has_status_error: bool = False
+  # Step ``index`` of each part created from a ``TextDelta`` or
+  # ``ThoughtSummaryDelta``, keyed by ``id(part)``. The final response merges
+  # the deltas of one step back into a single part; parts without an entry are
+  # never merged. ``parts`` keeps every keyed part alive, so ids stay unique.
+  text_part_step_index: dict[int, int] = dataclasses.field(default_factory=dict)
+
+
+def _append_text_part(
+    part: types.Part, state: _StreamState, index: int | None
+) -> None:
+  """Appends a streamed text or thought part and records its step index."""
+  state.parts.append(part)
+  if index is not None:
+    state.text_part_step_index[id(part)] = index
+
+
+def _merge_text_block(block: list[types.Part]) -> types.Part:
+  """Joins consecutive text parts of one step into a single part."""
+  if len(block) == 1:
+    return block[0]
+  merged = types.Part(
+      text=''.join(part.text or '' for part in block), thought=block[0].thought
+  )
+  signature = next(
+      (part.thought_signature for part in block if part.thought_signature),
+      None,
+  )
+  if signature:
+    merged.thought_signature = signature
+  return merged
+
+
+def _coalesce_text_parts(state: _StreamState) -> list[types.Part]:
+  """Returns ``state.parts`` with each step's text deltas merged into one part.
+
+  Streaming keeps one part per ``TextDelta`` / ``ThoughtSummaryDelta`` so every
+  delta can be yielded as a partial response. The final response should carry
+  one part per block instead, as the non-streaming conversion does. Adjacent
+  parts are merged only when they come from the same step and are both thought
+  or both regular text. Two parts that each carry a ``thought_signature`` are
+  never merged, so no signature is dropped. Every other part, including a
+  delta that arrived without a step index, is kept as-is.
+
+  The streamed parts were already yielded in partial responses, so they are
+  never mutated; a merged block is always a new part.
+
+  Args:
+    state: The stream state holding the parts collected so far.
+
+  Returns:
+    A new list of parts for the final response.
+  """
+  coalesced: list[types.Part] = []
+  block: list[types.Part] = []
+  block_key: tuple[int, bool] | None = None
+  block_has_signature = False
+  for part in state.parts:
+    step_index = state.text_part_step_index.get(id(part))
+    key = None if step_index is None else (step_index, bool(part.thought))
+    if block and (
+        key != block_key
+        or (block_has_signature and part.thought_signature is not None)
+    ):
+      coalesced.append(_merge_text_block(block))
+      block = []
+      block_has_signature = False
+    if key is None:
+      coalesced.append(part)
+      continue
+    block.append(part)
+    block_key = key
+    block_has_signature = (
+        block_has_signature or part.thought_signature is not None
+    )
+  if block:
+    coalesced.append(_merge_text_block(block))
+  return coalesced
 
 
 def _partial_part_response(
@@ -998,13 +1145,16 @@ def _partial_grounding_response(
 
 
 def _handle_text(
-    delta: TextDelta, state: _StreamState, interaction_id: str | None
+    delta: TextDelta,
+    state: _StreamState,
+    interaction_id: str | None,
+    index: int | None = None,
 ) -> LlmResponse | None:
   text = delta.text
   if not text:
     return None
   part = types.Part.from_text(text=text)
-  state.parts.append(part)
+  _append_text_part(part, state, index)
   return _partial_part_response(part, interaction_id)
 
 
@@ -1106,14 +1256,17 @@ def _handle_unknown_delta(
 
 
 def _handle_thought_summary(
-    delta: ThoughtSummaryDelta, state: _StreamState, interaction_id: str | None
+    delta: ThoughtSummaryDelta,
+    state: _StreamState,
+    interaction_id: str | None,
+    index: int | None = None,
 ) -> LlmResponse | None:
   content = delta.content
   text = content.text if isinstance(content, TextContent) else None
   if not text:
     return None
   part = types.Part(text=text, thought=True)
-  state.parts.append(part)
+  _append_text_part(part, state, index)
   return _partial_part_response(part, interaction_id)
 
 
@@ -1241,12 +1394,22 @@ def _handle_text_annotation(
 
 
 def _handle_function_result(
-    delta: FunctionResultDelta, state: _StreamState, interaction_id: str | None
+    delta: FunctionResultDelta,
+    state: _StreamState,
+    interaction_id: str | None,
+    index: int,
 ) -> LlmResponse | None:
+  step = state.function_result_steps_by_index.get(index)
+  call_id = step.call_id if step is not None else None
+  if call_id is None:
+    # The delta type declares no call_id, but older servers send one anyway.
+    extra_call_id = (delta.model_extra or {}).get('call_id')
+    if isinstance(extra_call_id, str):
+      call_id = extra_call_id
   part = types.Part(
       function_response=types.FunctionResponse(
-          id=delta.call_id or '',
-          name=delta.name,
+          id=call_id or '',
+          name=delta.name or (step.name if step is not None else None),
           response=_function_result_to_response(delta.result),
       )
   )
@@ -1288,6 +1451,9 @@ def convert_interaction_event_to_llm_response(
     LlmResponse if this event produces one, None otherwise.
   """
 
+  if state.has_parse_error:
+    return None
+
   if isinstance(event, StepStart):
 
     # Streaming function calls follow a sequence of events (https://ai.google.dev/gemini-api/docs/interactions-breaking-changes-may-2026#streaming):
@@ -1311,6 +1477,8 @@ def convert_interaction_event_to_llm_response(
           turn_complete=False,
           interaction_id=interaction_id,
       )
+    if isinstance(event.step, FunctionResultStep):
+      state.function_result_steps_by_index[event.index] = event.step
 
   elif isinstance(event, StepDelta):
     if event.metadata and event.metadata.total_usage is not None:
@@ -1321,9 +1489,9 @@ def convert_interaction_event_to_llm_response(
     # declare the one delta it reads. A renamed class fails at import; a renamed
     # tag string would leave a branch that silently never matches.
     if isinstance(delta, TextDelta):
-      return _handle_text(delta, state, interaction_id)
+      return _handle_text(delta, state, interaction_id, event.index)
     elif isinstance(delta, ThoughtSummaryDelta):
-      return _handle_thought_summary(delta, state, interaction_id)
+      return _handle_thought_summary(delta, state, interaction_id, event.index)
     elif isinstance(delta, ThoughtSignatureDelta):
       return _handle_thought_signature(delta, state, interaction_id)
     elif isinstance(delta, (ImageDelta, AudioDelta, VideoDelta, DocumentDelta)):
@@ -1341,7 +1509,7 @@ def convert_interaction_event_to_llm_response(
     elif isinstance(delta, TextAnnotationDelta):
       return _handle_text_annotation(delta, state, interaction_id)
     elif isinstance(delta, FunctionResultDelta):
-      return _handle_function_result(delta, state, interaction_id)
+      return _handle_function_result(delta, state, interaction_id, event.index)
     else:
       return _handle_unknown_delta(delta, state, interaction_id)
 
@@ -1352,18 +1520,31 @@ def convert_interaction_event_to_llm_response(
       if fc.partial_args is not None:
         arg_str = ''.join(pa.string_value or '' for pa in fc.partial_args)
 
-        args = {}
+        args: dict[str, Any] = {}
         if arg_str:
+          parse_error: str | None = None
           try:
-            args = json.loads(arg_str)
+            parsed = json.loads(arg_str)
           except json.JSONDecodeError as e:
+            parse_error = str(e)
+          else:
+            if isinstance(parsed, dict):
+              args = parsed
+            else:
+              parse_error = f'expected JSON object, got {type(parsed).__name__}'
+          if parse_error is not None:
             logger.error(
                 'Failed to parse function call args: %s. arg_str: %s',
-                e,
+                parse_error,
                 arg_str,
             )
-            fc.args = args
-            fc.partial_args = None
+            state.parts = [p for p in state.parts if p is not target_part]
+            state.fc_parts_by_index = {
+                idx: p
+                for idx, p in state.fc_parts_by_index.items()
+                if p is not target_part
+            }
+            state.has_parse_error = True
             return LlmResponse(
                 error_code='JSON_PARSE_ERROR',
                 error_message='Failed to parse function call arguments',
@@ -1379,12 +1560,19 @@ def convert_interaction_event_to_llm_response(
 
   elif isinstance(event, InteractionCompletedEvent):
     grounding_metadata = _build_grounding_metadata(state)
-    if state.parts or grounding_metadata is not None:
+    # Only a finished turn may persist its buffered parts as a final response;
+    # a failed, cancelled or over-budget interaction is an error even after
+    # partial output streamed.
+    finish_reason = _finished_turn_reason(event.interaction.status)
+    if finish_reason is not None and (
+        state.parts or grounding_metadata is not None
+    ):
       content = (
-          types.Content(role='model', parts=state.parts)
+          types.Content(role='model', parts=_coalesce_text_parts(state))
           if state.parts
           else None
       )
+      error_code, error_message = _max_tokens_error(finish_reason, state.parts)
       return LlmResponse(
           content=content,
           grounding_metadata=grounding_metadata,
@@ -1393,11 +1581,31 @@ def convert_interaction_event_to_llm_response(
           ),
           partial=False,
           turn_complete=True,
-          finish_reason=types.FinishReason.STOP,
+          finish_reason=finish_reason,
+          error_code=error_code,
+          error_message=error_message,
           interaction_id=interaction_id,
           model_version=event.interaction.model,
       )
-    # No streaming parts or grounding collected: convert the final interaction.
+    if (
+        state.has_status_error
+        and event.interaction.status in _UNSUCCESSFUL_INTERACTION_STATUSES
+    ):
+      return None
+    if (
+        finish_reason is None
+        and state.parts
+        and event.interaction.status not in _UNSUCCESSFUL_INTERACTION_STATUSES
+    ):
+      logger.warning(
+          'Interactions streaming converter discarded %d streamed part(s):'
+          ' interaction %s completed with status %r.',
+          len(state.parts),
+          interaction_id,
+          event.interaction.status,
+      )
+    # Unfinished, or no streaming parts or grounding collected: convert the
+    # final interaction.
     response = convert_interaction_to_llm_response(event.interaction)
     if response.usage_metadata is None:
       response.usage_metadata = _build_usage_metadata(state.total_usage)
@@ -1408,10 +1616,15 @@ def convert_interaction_event_to_llm_response(
     return convert_interaction_to_llm_response(event)
 
   elif isinstance(event, InteractionStatusUpdate):
-    if event.status == 'failed':
+    if event.status in _UNSUCCESSFUL_INTERACTION_STATUSES:
+      state.has_status_error = True
+      error_code, error_message = _unsuccessful_status_error(event.status)
       return LlmResponse(
-          error_code='UNKNOWN_ERROR',
-          error_message='Unknown error',
+          error_code=error_code,
+          error_message=error_message,
+          usage_metadata=_build_usage_metadata(
+              event.usage or state.total_usage
+          ),
           turn_complete=True,
           interaction_id=interaction_id,
       )
@@ -1629,6 +1842,14 @@ Tools:
 """
 
 
+_MAX_LOGGED_TEXT_CHARS = 300
+
+
+def _truncate_for_log(text: str, limit: int = _MAX_LOGGED_TEXT_CHARS) -> str:
+  """Shortens text so one long output cannot flood the log."""
+  return text if len(text) <= limit else text[:limit] + '...'
+
+
 def build_interactions_response_log(interaction: Interaction) -> str:
   """Build a log string for an interactions API response.
 
@@ -1656,6 +1877,14 @@ def build_interactions_response_log(interaction: Interaction) -> str:
         name = getattr(step, 'name', '')
         args = getattr(step, 'arguments', {})
         outputs_logs.append(f'  function_call: {name}({json.dumps(args)})')
+      elif output_type == 'model_output':
+        for content in getattr(step, 'content', None) or []:
+          content_type = getattr(content, 'type', 'unknown')
+          if content_type == 'text':
+            text = _truncate_for_log(getattr(content, 'text', '') or '')
+            outputs_logs.append(f'  text: "{text}"')
+          else:
+            outputs_logs.append(f'  {content_type}: ...')
       else:
         outputs_logs.append(f'  {output_type}: ...')
 
@@ -1722,13 +1951,34 @@ def build_interactions_event_log(event: InteractionSSEEvent) -> str:
       else:
         details.append(f'{delta_type}: ...')
 
-  elif event_type in ('interaction.completed', 'interaction.requires_action'):
-    status = getattr(event, 'status', 'unknown')
+  elif event_type in (
+      'interaction.completed',
+      'interaction.requires_action',
+      'interaction.status_update',
+  ):
+    # Lifecycle events nest the status under ``interaction``; status updates
+    # carry it at the top level.
+    interaction = getattr(event, 'interaction', None)
+    status = (
+        getattr(interaction, 'status', None)
+        or getattr(event, 'status', None)
+        or 'unknown'
+    )
     details.append(f'status: {status}')
 
-  elif event_type == 'interaction.error':
-    code = getattr(event, 'code', 'unknown')
-    message = getattr(event, 'message', 'unknown')
+  elif event_type in ('error', 'interaction.error'):
+    # The SDK's ErrorEvent nests code and message under ``error``.
+    error = getattr(event, 'error', None)
+    code = (
+        getattr(error, 'code', None)
+        or getattr(event, 'code', None)
+        or 'unknown'
+    )
+    message = (
+        getattr(error, 'message', None)
+        or getattr(event, 'message', None)
+        or 'unknown'
+    )
     details.append(f'error: {code} - {message}')
 
   details_str = ', '.join(details) if details else ''
@@ -1786,6 +2036,7 @@ async def _wait_for_interaction(
     interaction: Interaction,
     *,
     extra_headers: dict[str, str] | None = None,
+    api_version: str | None = None,
 ) -> Interaction:
   """Re-read a pending interaction until the API reports a final status.
 
@@ -1805,6 +2056,7 @@ async def _wait_for_interaction(
     api_client: The Google GenAI client.
     interaction: The pending interaction returned by ``interactions.create``.
     extra_headers: Optional per-request HTTP headers forwarded to each poll.
+    api_version: Optional per-request API version forwarded to each poll.
 
   Returns:
     The interaction as of the first read that reported a final status.
@@ -1817,6 +2069,9 @@ async def _wait_for_interaction(
   interaction_id = interaction.id
   delay = _POLL_INITIAL_DELAY_SECONDS
   consecutive_errors = 0
+  request_kwargs: dict[str, Any] = {'extra_headers': extra_headers}
+  if api_version is not None:
+    request_kwargs['api_version'] = api_version
   while interaction.status in _PENDING_INTERACTION_STATUSES:
     if interaction_id is None:
       raise ValueError(
@@ -1826,7 +2081,7 @@ async def _wait_for_interaction(
     delay = min(delay * 2, _POLL_MAX_DELAY_SECONDS)
     try:
       interaction = await api_client.aio.interactions.get(
-          interaction_id, stream=False, extra_headers=extra_headers
+          interaction_id, stream=False, **request_kwargs
       )
     except Exception as e:  # pylint: disable=broad-except
       # Absorb a failed read rather than abandoning accepted work. Cancelling
@@ -1854,8 +2109,44 @@ async def _wait_for_interaction(
   logger.info(
       'Interaction %s reached status %s.', interaction.id, interaction.status
   )
-  logger.debug(build_interactions_response_log(interaction))
+  if logger.isEnabledFor(logging.DEBUG):
+    logger.debug(build_interactions_response_log(interaction))
   return interaction
+
+
+def _drop_echoed_input_steps(interaction: Interaction) -> Interaction:
+  """Strip the request's own input steps from a polled interaction.
+
+  ``interactions.get`` lists the steps the request sent (``user_input``,
+  ``function_result``) ahead of the model's output, while
+  ``interactions.create`` returns the output alone. Converting the echoed
+  ``function_result`` would put a ``function_response`` part on the model's
+  reply, so the turn never reads as final and the agent calls the model
+  again on every turn.
+
+  Keeps only the steps after the last input step. Locating the boundary by
+  step type rather than by counting the sent steps keeps this correct when
+  the API echoes only some of them (e.g. not the thought signature).
+
+  Args:
+    interaction: The interaction as read back by ``interactions.get``.
+
+  Returns:
+    The interaction holding only the model's output steps; the same object
+    when it carries no input steps.
+  """
+  steps = interaction.steps or []
+  last_input = max(
+      (
+          i
+          for i, step in enumerate(steps)
+          if isinstance(step, (UserInputStep, FunctionResultStep))
+      ),
+      default=None,
+  )
+  if last_input is None:
+    return interaction
+  return interaction.model_copy(update={'steps': steps[last_input + 1 :]})
 
 
 async def _create_interactions(
@@ -1864,6 +2155,7 @@ async def _create_interactions(
     create_kwargs: dict[str, Any],
     stream: bool,
     extra_headers: dict[str, str] | None = None,
+    api_version: str | None = None,
 ) -> AsyncGenerator[LlmResponse, None]:
   """Issue ``interactions.create`` and convert the response(s) to LlmResponses.
 
@@ -1878,26 +2170,35 @@ async def _create_interactions(
   Args:
     api_client: The Google GenAI client.
     create_kwargs: Keyword arguments passed verbatim to
-      ``api_client.aio.interactions.create`` (excluding ``stream`` and
-      ``extra_headers``).
+      ``api_client.aio.interactions.create`` (excluding ``stream``,
+      ``extra_headers``, and ``api_version``).
     stream: Whether to stream the response.
     extra_headers: Optional per-request HTTP headers forwarded to
       ``interactions.create`` (e.g. ADK tracking headers merged with any
       user-supplied headers). ``None`` sends no extra headers.
+    api_version: Optional per-request API version, applied only for default
+      Gemini Developer API clients (falling back to ``v1beta`` when ``None``).
 
   Yields:
     LlmResponse objects converted from interaction responses.
   """
   current_interaction_id: str | None = None
   current_environment_id: str | None = None
+  resolved_api_version = _default_gemini_api_version(
+      api_client, explicit_api_version=api_version
+  )
+  request_kwargs: dict[str, Any] = {'extra_headers': extra_headers}
+  if resolved_api_version is not None:
+    request_kwargs['api_version'] = resolved_api_version
 
   if stream:
     responses = await api_client.aio.interactions.create(
-        **create_kwargs, stream=True, extra_headers=extra_headers
+        **create_kwargs, stream=True, **request_kwargs
     )
     state = _StreamState()
     async for event in responses:
-      logger.debug(build_interactions_event_log(event))
+      if logger.isEnabledFor(logging.DEBUG):
+        logger.debug(build_interactions_event_log(event))
       interaction_id = _extract_stream_interaction_id(event)
       if interaction_id:
         current_interaction_id = interaction_id
@@ -1912,14 +2213,19 @@ async def _create_interactions(
         yield llm_response
   else:
     interaction = await api_client.aio.interactions.create(
-        **create_kwargs, stream=False, extra_headers=extra_headers
+        **create_kwargs, stream=False, **request_kwargs
     )
     logger.info('Interaction response received.')
-    logger.debug(build_interactions_response_log(interaction))
+    if logger.isEnabledFor(logging.DEBUG):
+      logger.debug(build_interactions_response_log(interaction))
     if interaction.status in _PENDING_INTERACTION_STATUSES:
       interaction = await _wait_for_interaction(
-          api_client, interaction, extra_headers=extra_headers
+          api_client,
+          interaction,
+          extra_headers=extra_headers,
+          api_version=resolved_api_version,
       )
+      interaction = _drop_echoed_input_steps(interaction)
     llm_response = convert_interaction_to_llm_response(interaction)
     llm_response.environment_id = interaction.environment_id
     yield llm_response
@@ -1931,6 +2237,7 @@ async def generate_content_via_interactions(
     stream: bool,
     *,
     service_tier: ServiceTier | str | None = None,
+    exclude_runtime_tag: bool = False,
 ) -> AsyncGenerator[LlmResponse, None]:
   """Generate content using the interactions API.
 
@@ -1947,6 +2254,8 @@ async def generate_content_via_interactions(
     stream: Whether to stream the response.
     service_tier: Optional serving tier. ``deferred`` queues the request to run
       on off-peak capacity and cannot be combined with streaming.
+    exclude_runtime_tag: Whether the tracking headers must leave out the hosting
+      runtime tag. True when api_client targets a non-Google endpoint.
 
   Yields:
     LlmResponse objects converted from interaction responses.
@@ -1988,17 +2297,20 @@ async def generate_content_via_interactions(
       previous_interaction_id,
   )
 
-  logger.debug(
-      build_interactions_request_log(
-          model=llm_request.model or '',
-          input_steps=input_steps,
-          system_instruction=system_instruction,
-          tools=interaction_tools if interaction_tools else None,
-          generation_config=generation_config if generation_config else None,
-          previous_interaction_id=previous_interaction_id,
-          stream=stream,
-      )
-  )
+  if logger.isEnabledFor(logging.DEBUG):
+    logger.debug(
+        build_interactions_request_log(
+            model=llm_request.model or '',
+            input_steps=input_steps,
+            system_instruction=system_instruction,
+            tools=interaction_tools if interaction_tools else None,
+            generation_config=(
+                generation_config if generation_config else None
+            ),
+            previous_interaction_id=previous_interaction_id,
+            stream=stream,
+        )
+    )
 
   # Assemble the create() kwargs for the model path and delegate the
   # transport + conversion loop to the shared helper.
@@ -2022,14 +2334,19 @@ async def generate_content_via_interactions(
   # Re-merge tracking headers into any request-time headers (idempotent) so the
   # interactions path forwards user-supplied headers instead of dropping them.
   config_headers = None
+  request_api_version: str | None = None
   if llm_request.config and llm_request.config.http_options:
     config_headers = llm_request.config.http_options.headers
-  extra_headers = merge_tracking_headers(config_headers)
+    request_api_version = llm_request.config.http_options.api_version
+  extra_headers = merge_tracking_headers(
+      config_headers, exclude_runtime_tag=exclude_runtime_tag
+  )
 
   async for llm_response in _create_interactions(
       api_client,
       create_kwargs=create_kwargs,
       stream=stream,
       extra_headers=extra_headers,
+      api_version=request_api_version,
   ):
     yield llm_response

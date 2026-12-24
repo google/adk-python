@@ -16,8 +16,6 @@ from __future__ import annotations
 
 import keyword
 from typing import Any
-from typing import Dict
-from typing import List
 
 from fastapi.openapi.models import Reference
 from fastapi.openapi.models import Response
@@ -50,16 +48,6 @@ def _schema_from_openapi(value: object, *, context: str) -> Schema:
   if isinstance(value, dict):
     return Schema.model_validate(value)
   raise TypeError(f'{context} must be an OpenAPI schema, got {type(value)!r}')
-
-
-def _is_dictionary_schema(value: object) -> bool:
-  """Returns whether an object accepts entries without named properties."""
-  return (
-      isinstance(value, Schema)
-      and value.type == 'object'
-      and not value.properties
-      and value.additionalProperties is not False
-  )
 
 
 def rename_python_keywords(s: str, prefix: str = 'param_') -> str:
@@ -137,6 +125,7 @@ class ApiParameter(BaseModel):
         'param_schema': self.param_schema,
         'description': self.description,
         'py_name': self.py_name,
+        'required': self.required,
         'style': self.style,
         'explode': self.explode,
     }
@@ -193,16 +182,16 @@ class TypeHintHelper:
     elif param_type == 'array':
       items_type = TypeHintHelper._get_schema_type(schema.items)
       array_type_map: dict[str, object] = {
-          'integer': List[int],
-          'number': List[float],
-          'boolean': List[bool],
-          'string': List[str],
-          'object': List[Dict[str, Any]],
-          'array': List[List[Any]],
+          'integer': list[int],
+          'number': list[float],
+          'boolean': list[bool],
+          'string': list[str],
+          'object': list[dict[str, Any]],
+          'array': list[list[Any]],
       }
-      return array_type_map.get(items_type or '', List[Any])
+      return array_type_map.get(items_type or '', list[Any])
     elif param_type == 'object':
-      return Dict[str, Any]
+      return dict[str, Any]
     else:
       return Any
 
@@ -225,7 +214,7 @@ class TypeHintHelper:
       items_type = TypeHintHelper._get_schema_type(schema.items)
 
       if items_type == 'object':
-        return 'List[Dict[str, Any]]'
+        return 'list[dict[str, Any]]'
       else:
         type_map = {
             'integer': 'int',
@@ -233,9 +222,9 @@ class TypeHintHelper:
             'boolean': 'bool',
             'string': 'str',
         }
-        return f"List[{type_map.get(items_type or '', 'Any')}]"
+        return f"list[{type_map.get(items_type or '', 'Any')}]"
     elif param_type == 'object':
-      return 'Dict[str, Any]'
+      return 'dict[str, Any]'
     else:
       return 'Any'
 
@@ -274,10 +263,10 @@ class PydocHelper:
 
     return param_doc
 
-  # The public annotation stays `Dict[str, Response]`; the body still guards
+  # The public annotation stays `dict[str, Response]`; the body still guards
   # the looser values OpenAPI actually permits here.
   @staticmethod
-  def generate_return_doc(responses: Dict[str, Response]) -> str:
+  def generate_return_doc(responses: dict[str, Response]) -> str:
     """Generates a return value documentation string.
 
     Args:

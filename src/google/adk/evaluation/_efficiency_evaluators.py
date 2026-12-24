@@ -25,8 +25,12 @@ reports in:
   - `invocation_duration_v1`: wall-clock time the turn took -- seconds, not
     milliseconds. The score is the total, and where it went -- model, tool,
     framework -- is reported alongside it as a breakdown.
+  - `time_to_first_response_token_v1`: wall-clock seconds from turn start to the
+    first visible non-whitespace text token when inference ran with
+    `enable_sse_streaming=True` (reported for SSE runs via
+    `get_eval_metrics_from_config` or when explicitly requested).
 
-Lower is better for all four. Every value is reported **per invocation** (per
+Lower is better for all five. Every value is reported **per invocation** (per
 conversation turn): each per-invocation result holds that turn's own value, and
 the overall value for the eval case is their average (see Aggregation below).
 So the overall number reads as "tool calls per turn", "tokens per turn" or
@@ -58,7 +62,6 @@ the whole conversation), sum the reported per-invocation values.
 from __future__ import annotations
 
 from collections.abc import Callable
-from typing import Optional
 
 from typing_extensions import override
 
@@ -71,14 +74,35 @@ from .eval_case import InvocationEvent
 from .eval_case import InvocationEvents
 from .eval_metrics import DurationDetails
 from .eval_metrics import EvalMetric
+from .eval_metrics import PrebuiltMetrics
 from .eval_metrics import TokenUsageDetails
 from .evaluator import EvalStatus
 from .evaluator import EvaluationResult
 from .evaluator import Evaluator
 from .evaluator import PerInvocationResult
 
+# Informational efficiency metrics that are reported automatically for every
+# eval, without the user having to enable them in the config. They are
+# reference-free and never pass or fail (their status is always
+# INFORMATIONAL); they simply report a value for the user to track. Because
+# they require no configuration, they are always on and cannot be turned off.
+DEFAULT_EFFICIENCY_METRICS: tuple[str, ...] = (
+    PrebuiltMetrics.TOOL_CALL_COUNT_V1.value,
+    PrebuiltMetrics.INFERENCE_CALL_COUNT_V1.value,
+    PrebuiltMetrics.TOKEN_USAGE_V1.value,
+    PrebuiltMetrics.INVOCATION_DURATION_V1.value,
+)
 
-def _reject_threshold(eval_metric: Optional[EvalMetric]) -> None:
+# All informational efficiency metrics where a lower score is better, including
+# opt-in metrics like `time_to_first_response_token_v1` that are not appended on default
+# non-streaming runs.
+LOWER_IS_BETTER_EFFICIENCY_METRICS: frozenset[str] = frozenset((
+    *DEFAULT_EFFICIENCY_METRICS,
+    PrebuiltMetrics.TIME_TO_FIRST_RESPONSE_TOKEN_V1.value,
+))
+
+
+def _reject_threshold(eval_metric: EvalMetric | None) -> None:
   """Rejects a threshold configured on an informational efficiency metric.
 
   These metrics report a value and never pass or fail, so a threshold has no
@@ -94,6 +118,16 @@ def _reject_threshold(eval_metric: Optional[EvalMetric]) -> None:
   # a rename of that field has to break something.
   if eval_metric.threshold is None and eval_metric.criterion is None:
     return
+  if (
+      eval_metric.metric_name
+      == PrebuiltMetrics.TIME_TO_FIRST_RESPONSE_TOKEN_V1.value
+  ):
+    raise ValueError(
+        f"`{eval_metric.metric_name}` does not support a threshold: it reports"
+        " a value and never passes or fails. Remove it from `criteria`"
+        " entirely; set `enable_sse_streaming=True` in `EvalConfig` to report"
+        " it."
+    )
   raise ValueError(
       f"`{eval_metric.metric_name}` does not support a threshold: it reports a"
       " value and never passes or fails. Remove it from `criteria` entirely;"
@@ -108,7 +142,9 @@ def _is_model_call_event(event: InvocationEvent) -> bool:
 
 def _evaluate_efficiency_metric(
     actual_invocations: list[Invocation],
-    compute_value_fn: Callable[[Invocation], Optional[float]],
+    compute_value_fn: Callable[[Invocation], float | None],
+    *,
+    round_digits: int | None = None,
 ) -> EvaluationResult:
   """Evaluates an efficiency metric across invocations using the provided computation function."""
   per_invocation_results = []
@@ -138,6 +174,8 @@ def _evaluate_efficiency_metric(
   # sum the per-invocation values. `None` values (n/a) are excluded from the
   # average; if no invocation produced a value, the overall stays None.
   overall_score = sum(values) / len(values) if values else None
+  if overall_score is not None and round_digits is not None:
+    overall_score = round(overall_score, round_digits)
   return EvaluationResult(
       overall_score=overall_score,
       overall_eval_status=EvalStatus.INFORMATIONAL,
@@ -145,7 +183,7 @@ def _evaluate_efficiency_metric(
   )
 
 
-class _ToolCallCountV1Evaluator(Evaluator):
+class ToolCallCountV1Evaluator(Evaluator):
   """Counts the number of tool (function) calls made in an invocation.
 
   Unit: tool calls per invocation.
@@ -155,20 +193,20 @@ class _ToolCallCountV1Evaluator(Evaluator):
 
   def __init__(
       self,
-      eval_metric: Optional[EvalMetric] = None,
+      eval_metric: EvalMetric | None = None,
   ):
     _reject_threshold(eval_metric)
     self._eval_metric = eval_metric
 
-  def _compute_value(self, invocation: Invocation) -> Optional[float]:
+  def _compute_value(self, invocation: Invocation) -> float | None:
     return float(len(get_all_tool_calls(invocation.intermediate_data)))
 
   @override
   def evaluate_invocations(
       self,
       actual_invocations: list[Invocation],
-      expected_invocations: Optional[list[Invocation]] = None,
-      conversation_scenario: Optional[ConversationScenario] = None,
+      expected_invocations: list[Invocation] | None = None,
+      conversation_scenario: ConversationScenario | None = None,
   ) -> EvaluationResult:
     # Efficiency metrics are reference-free, so expected invocations and
     # conversation scenarios are not used.
@@ -176,7 +214,7 @@ class _ToolCallCountV1Evaluator(Evaluator):
     return _evaluate_efficiency_metric(actual_invocations, self._compute_value)
 
 
-class _InferenceCallCountV1Evaluator(Evaluator):
+class InferenceCallCountV1Evaluator(Evaluator):
   """Counts the number of inference (model) calls made in an invocation.
 
   Unit: inference calls per invocation.
@@ -195,12 +233,15 @@ class _InferenceCallCountV1Evaluator(Evaluator):
 
   def __init__(
       self,
-      eval_metric: Optional[EvalMetric] = None,
+      eval_metric: EvalMetric | None = None,
   ):
     _reject_threshold(eval_metric)
     self._eval_metric = eval_metric
 
-  def _compute_value(self, invocation: Invocation) -> Optional[float]:
+  def _compute_value(self, invocation: Invocation) -> float | None:
+    inference_call_count = invocation._inference_call_count  # pylint: disable=protected-access
+    if inference_call_count is not None:
+      return float(inference_call_count)
     if not isinstance(invocation.intermediate_data, InvocationEvents):
       return None
     model_events = [
@@ -214,8 +255,8 @@ class _InferenceCallCountV1Evaluator(Evaluator):
   def evaluate_invocations(
       self,
       actual_invocations: list[Invocation],
-      expected_invocations: Optional[list[Invocation]] = None,
-      conversation_scenario: Optional[ConversationScenario] = None,
+      expected_invocations: list[Invocation] | None = None,
+      conversation_scenario: ConversationScenario | None = None,
   ) -> EvaluationResult:
     # Efficiency metrics are reference-free, so expected invocations and
     # conversation scenarios are not used.
@@ -223,7 +264,7 @@ class _InferenceCallCountV1Evaluator(Evaluator):
     return _evaluate_efficiency_metric(actual_invocations, self._compute_value)
 
 
-class _InvocationDurationV1Evaluator(Evaluator):
+class InvocationDurationV1Evaluator(Evaluator):
   """Reports how long an invocation took, in seconds, and where the time went.
 
   Unit: seconds per invocation.
@@ -258,7 +299,7 @@ class _InvocationDurationV1Evaluator(Evaluator):
 
   def __init__(
       self,
-      eval_metric: Optional[EvalMetric] = None,
+      eval_metric: EvalMetric | None = None,
   ):
     _reject_threshold(eval_metric)
     self._eval_metric = eval_metric
@@ -285,9 +326,9 @@ class _InvocationDurationV1Evaluator(Evaluator):
   @staticmethod
   def _framework_seconds(
       total: float,
-      model_seconds: Optional[float],
-      tool_seconds: Optional[float],
-  ) -> Optional[float]:
+      model_seconds: float | None,
+      tool_seconds: float | None,
+  ) -> float | None:
     """Returns what is left of the turn once model and tool time are out.
 
     Derived rather than measured, so the parts always agree with the total.
@@ -332,8 +373,8 @@ class _InvocationDurationV1Evaluator(Evaluator):
   def evaluate_invocations(
       self,
       actual_invocations: list[Invocation],
-      expected_invocations: Optional[list[Invocation]] = None,
-      conversation_scenario: Optional[ConversationScenario] = None,
+      expected_invocations: list[Invocation] | None = None,
+      conversation_scenario: ConversationScenario | None = None,
   ) -> EvaluationResult:
     # Efficiency metrics are reference-free, so expected invocations and
     # conversation scenarios are not used.
@@ -367,7 +408,7 @@ class _InvocationDurationV1Evaluator(Evaluator):
     )
 
 
-class _TokenUsageV1Evaluator(Evaluator):
+class TokenUsageV1Evaluator(Evaluator):
   """Sums the token usage reported across all model calls in an invocation.
 
   Unit: tokens per invocation.
@@ -384,13 +425,13 @@ class _TokenUsageV1Evaluator(Evaluator):
 
   def __init__(
       self,
-      eval_metric: Optional[EvalMetric] = None,
+      eval_metric: EvalMetric | None = None,
   ):
     _reject_threshold(eval_metric)
     self._eval_metric = eval_metric
 
   @staticmethod
-  def _add(total: Optional[float], count: Optional[int]) -> Optional[float]:
+  def _add(total: float | None, count: int | None) -> float | None:
     """Adds one call's count to a running total, keeping n/a distinct from zero.
 
     A count the call did not report leaves the total untouched, including
@@ -477,8 +518,8 @@ class _TokenUsageV1Evaluator(Evaluator):
   def evaluate_invocations(
       self,
       actual_invocations: list[Invocation],
-      expected_invocations: Optional[list[Invocation]] = None,
-      conversation_scenario: Optional[ConversationScenario] = None,
+      expected_invocations: list[Invocation] | None = None,
+      conversation_scenario: ConversationScenario | None = None,
   ) -> EvaluationResult:
     # Efficiency metrics are reference-free, so expected invocations and
     # conversation scenarios are not used.
@@ -510,3 +551,47 @@ class _TokenUsageV1Evaluator(Evaluator):
         per_invocation_results=per_invocation_results,
         overall_token_usage_details=overall_details,
     )
+
+
+class TimeToFirstResponseTokenV1Evaluator(Evaluator):
+  """Reports time to first visible text token per invocation, in seconds.
+
+  Unit: seconds per invocation.
+
+  Values are measured while the agent runs with `enable_sse_streaming=True` and
+  carried on the invocation. An invocation that did not stream over SSE, was
+  read back from a stored session, or emitted no visible text reports None
+  (n/a).
+
+  Informational only: reports the elapsed seconds, never passes or fails.
+  """
+
+  def __init__(
+      self,
+      eval_metric: EvalMetric | None = None,
+  ):
+    _reject_threshold(eval_metric)
+    self._eval_metric = eval_metric
+
+  def _compute_value(self, invocation: Invocation) -> float | None:
+    return invocation.time_to_first_response_token
+
+  @override
+  def evaluate_invocations(
+      self,
+      actual_invocations: list[Invocation],
+      expected_invocations: list[Invocation] | None = None,
+      conversation_scenario: ConversationScenario | None = None,
+  ) -> EvaluationResult:
+    # Efficiency metrics are reference-free, so expected invocations and
+    # conversation scenarios are not used.
+    del expected_invocations, conversation_scenario
+    return _evaluate_efficiency_metric(
+        actual_invocations, self._compute_value, round_digits=3
+    )
+
+
+# Temporary backward-compatibility aliases; remove once callers migrate.
+_ToolCallCountV1Evaluator = ToolCallCountV1Evaluator
+_InferenceCallCountV1Evaluator = InferenceCallCountV1Evaluator
+_TokenUsageV1Evaluator = TokenUsageV1Evaluator

@@ -31,8 +31,8 @@ import logging
 from typing import Any
 from typing import AsyncGenerator
 from typing import AsyncIterator
+from typing import get_type_hints
 from typing import NamedTuple
-from typing import Optional
 from unittest import mock
 
 from google.adk.agents.live_request_queue import LiveRequestQueue
@@ -40,6 +40,7 @@ from google.adk.agents.llm_agent import Agent
 from google.adk.agents.run_config import RunConfig
 from google.adk.artifacts.in_memory_artifact_service import InMemoryArtifactService
 from google.adk.events.event import Event
+from google.adk.live import _cascade_live_connection
 from google.adk.live import AgentSpokenOutput
 from google.adk.live import AudioChunk
 from google.adk.live import CascadeLive
@@ -48,11 +49,14 @@ from google.adk.live import LiveIngress
 from google.adk.live import UserTurnFinished
 from google.adk.live._cascade_live_connection import CascadeLiveConnection
 from google.adk.models.base_llm import BaseLlm
+from google.adk.models.google_llm import Gemini
 from google.adk.models.llm_request import LlmRequest
 from google.adk.models.llm_response import LlmResponse
 from google.adk.runners import Runner
 from google.adk.sessions.in_memory_session_service import InMemorySessionService
 from google.adk.sessions.session import Session
+from google.adk.utils import _client_labels_utils
+from google.adk.utils._google_client_headers import merge_tracking_headers
 from google.genai import types
 import pytest
 from typing_extensions import override
@@ -102,7 +106,7 @@ class FakeTts(LiveEgress):
 
   PREFIX = b'<tts>'
 
-  def __init__(self, *, fail_on: Optional[str] = None) -> None:
+  def __init__(self, *, fail_on: str | None = None) -> None:
     self.synthesized: list[str] = []
     # Raises instead of synthesizing this chunk.
     self.fail_on = fail_on
@@ -197,7 +201,7 @@ def _replayed(request: LlmRequest) -> list[str]:
   return rendered
 
 
-def _model_text(text: str, *, partial: Optional[bool] = None) -> LlmResponse:
+def _model_text(text: str, *, partial: bool | None = None) -> LlmResponse:
   """A text response, optionally marked as a streaming fragment."""
   return LlmResponse(
       content=types.Content(role='model', parts=[types.Part(text=text)]),
@@ -304,7 +308,7 @@ async def _run_live(
     tts: FakeTts,
     *,
     utterances: tuple[str, ...] = (_UTTERANCE,),
-    tools: Optional[list[Any]] = None,
+    tools: list[Any] | None = None,
 ) -> _Run:
   """Speaks each utterance in turn and collects what the client would see.
 
@@ -862,7 +866,7 @@ async def _ask_in_new_connection(
     session_id: str,
     utterance: str,
     *,
-    resumption_handle: Optional[str] = None,
+    resumption_handle: str | None = None,
 ) -> None:
   """Opens a live connection with `save_live_blob`, for one spoken turn."""
   run_config = RunConfig(response_modalities=['AUDIO'], save_live_blob=True)
@@ -902,7 +906,7 @@ async def _ask_in_new_connection(
     ids=['send_history', 'connect_request'],
 )
 async def test_saved_live_audio_is_not_replayed_to_the_reasoner(
-    resumption_handle: Optional[str],
+    resumption_handle: str | None,
 ):
   """A later connection replays the transcripts, not the saved audio.
 
@@ -1355,3 +1359,124 @@ async def test_sub_agent_replies_right_after_an_agent_transfer():
   assert replayed[0] == f'user:{_UTTERANCE}'
   assert replayed[-1].startswith('user:')
   assert 'transfer_to_agent' in replayed[-1]
+
+
+@pytest.fixture
+def _google_reasoner(monkeypatch: pytest.MonkeyPatch) -> None:
+  """Treats any reasoner as one that calls Google APIs, as `Gemini` does."""
+  monkeypatch.setattr(
+      _cascade_live_connection,
+      '_sends_google_tracking_headers',
+      lambda llm: True,
+  )
+
+
+def _api_client_header(request: LlmRequest) -> list[str]:
+  """The `x-goog-api-client` tokens `Gemini` would send for `request`.
+
+  Call it in the label context the request ran in: `Gemini` merges the
+  context's label at request time.
+  """
+  http_options = request.config.http_options
+  headers = http_options.headers if http_options else None
+  return merge_tracking_headers(headers)['x-goog-api-client'].split()
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures('_google_reasoner')
+async def test_reasoning_request_carries_cascade_live_label():
+  """The text reasoning request is labeled as coming from CascadeLive."""
+  reasoner = ScriptedReasoner(turns=[[_model_text(_ANSWER)]])
+
+  await _run_live(reasoner, FakeStt(), FakeTts())
+
+  header = _api_client_header(reasoner.requests[0])
+  assert _client_labels_utils.CASCADE_LIVE_CLIENT_LABEL in header
+  assert any(token.startswith('google-adk/') for token in header)
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures('_google_reasoner')
+async def test_reasoning_request_keeps_outer_eval_label():
+  """Under eval, the request carries both the eval and CascadeLive labels."""
+  reasoner = ScriptedReasoner(turns=[[_model_text(_ANSWER)]])
+
+  with _client_labels_utils.client_label_context(
+      _client_labels_utils.EVAL_CLIENT_LABEL
+  ):
+    await _run_live(reasoner, FakeStt(), FakeTts())
+    header = _api_client_header(reasoner.requests[0])
+
+  assert _client_labels_utils.EVAL_CLIENT_LABEL in header
+  assert _client_labels_utils.CASCADE_LIVE_CLIENT_LABEL in header
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures('_google_reasoner')
+async def test_cascade_live_label_is_added_once_per_turn():
+  """Each turn labels a copy, so the label does not pile up across turns."""
+  reasoner = ScriptedReasoner(
+      turns=[[_model_text(_ANSWER)], [_model_text(_ANSWER)]]
+  )
+
+  await _run_live(
+      reasoner, FakeStt(), FakeTts(), utterances=(_UTTERANCE, _UTTERANCE)
+  )
+
+  assert len(reasoner.requests) == 2
+  for request in reasoner.requests:
+    assert (
+        _api_client_header(request).count(
+            _client_labels_utils.CASCADE_LIVE_CLIENT_LABEL
+        )
+        == 1
+    )
+
+
+@pytest.mark.asyncio
+async def test_non_google_reasoner_gets_no_label_header():
+  """Other providers get no Google headers, which LiteLlm would forward."""
+  reasoner = ScriptedReasoner(turns=[[_model_text(_ANSWER)]])
+
+  await _run_live(reasoner, FakeStt(), FakeTts())
+
+  http_options = reasoner.requests[0].config.http_options
+  headers = (http_options.headers if http_options else None) or {}
+  assert not any(
+      _client_labels_utils.CASCADE_LIVE_CLIENT_LABEL in value
+      for value in headers.values()
+  )
+
+
+def test_only_gemini_sends_google_tracking_headers():
+  """`Gemini` models get the label header; other models do not."""
+  assert _cascade_live_connection._sends_google_tracking_headers(
+      Gemini(model='gemini-2.5-flash')
+  )
+  assert not _cascade_live_connection._sends_google_tracking_headers(
+      ScriptedReasoner()
+  )
+
+
+async def test_send_context_update_sends_nothing_to_models():
+  llm, stt, tts = mock.MagicMock(), mock.MagicMock(), mock.MagicMock()
+  connection = CascadeLiveConnection(LlmRequest(), llm, stt, tts)
+
+  await connection.send_context_update(system_instruction='Be brief.')
+
+  assert llm.mock_calls + stt.mock_calls + tts.mock_calls == []
+
+
+def test_type_hints_resolve_at_runtime():
+  assert get_type_hints(_cascade_live_connection._with_client_label) == {
+      'config': types.GenerateContentConfig | None,
+      'label': str,
+      'return': types.GenerateContentConfig,
+  }
+  assert get_type_hints(
+      CascadeLiveConnection.send_context_update, include_extras=True
+  ) == {
+      'system_instruction': str | None,
+      'tools': types.ToolListUnion | None,
+      'return': type(None),
+  }

@@ -17,7 +17,6 @@
 import asyncio
 from dataclasses import dataclass
 import threading
-from typing import Optional
 
 from google.adk.tools.retrieval.llama_index_retrieval import LlamaIndexRetrieval
 import pytest
@@ -35,7 +34,7 @@ class _FakeRetriever:
 
   def __init__(self, nodes: list[_FakeNode]):
     self._nodes = nodes
-    self.received_query: Optional[str] = None
+    self.received_query: str | None = None
 
   def retrieve(self, query):
     self.received_query = query

@@ -39,10 +39,15 @@ import httpx
 import tenacity
 from typing_extensions import override
 
+from . import _malformed_function_calls
+from ..features import FeatureName
+from ..features import is_feature_enabled
 from ..integrations.openai import _openai_common
 from ..utils import _json_utils
+from ..utils import _schema_utils
 from ..utils import streaming_utils
 from ..utils._event_loop_cache import PerLoopCachedProperty
+from ..utils._genai_api_version import GEMINI_API_VERSION as _GEMINI_API_VERSION
 from ..utils._google_client_headers import merge_tracking_headers
 from ..utils._schema_utils import lowercase_schema_types
 from ..utils._schema_utils import schema_to_json_schema
@@ -246,9 +251,17 @@ class ApigeeLlm(Gemini):
     """Provides the completions HTTP client."""
     return CompletionsHTTPClient(
         base_url=self._require_proxy_url(),
-        headers=merge_tracking_headers(self._custom_headers),
+        headers=merge_tracking_headers(
+            self._custom_headers,
+            exclude_runtime_tag=self._exclude_runtime_tag(),
+        ),
         retry_options=self.retry_options,
     )
+
+  @override
+  def _exclude_runtime_tag(self) -> bool:
+    # The proxy URL is the customer's, not a Google API endpoint.
+    return True
 
   def _require_proxy_url(self) -> str:
     if not self._proxy_url:
@@ -298,9 +311,17 @@ class ApigeeLlm(Gemini):
     from google.genai import Client
 
     http_options = types.HttpOptions(
-        api_version=self._api_version or None,
+        api_version=self._api_version
+        or (
+            None
+            if self._isvertexai or self._configured_api_version()
+            else _GEMINI_API_VERSION
+        ),
         base_url=self._require_proxy_url(),
-        headers=merge_tracking_headers(self._custom_headers),
+        headers=merge_tracking_headers(
+            self._custom_headers,
+            exclude_runtime_tag=self._exclude_runtime_tag(),
+        ),
         retry_options=self.retry_options,
     )
 
@@ -412,6 +433,66 @@ def _parse_logprobs(
   return types.LogprobsResult(
       chosen_candidates=chosen_candidates, top_candidates=top_candidates
   )
+
+
+def _parse_usage(
+    usage: dict[str, Any],
+) -> types.GenerateContentResponseUsageMetadata:
+  """Parses OpenAI usage data into GenerateContentResponseUsageMetadata."""
+  # A reported 0 is kept; None means the provider did not report the field.
+  return types.GenerateContentResponseUsageMetadata(
+      prompt_token_count=usage.get('prompt_tokens', 0),
+      candidates_token_count=usage.get('completion_tokens', 0),
+      total_token_count=usage.get('total_tokens', 0),
+      thoughts_token_count=(usage.get('completion_tokens_details') or {}).get(
+          'reasoning_tokens'
+      ),
+      cached_content_token_count=(usage.get('prompt_tokens_details') or {}).get(
+          'cached_tokens'
+      ),
+  )
+
+
+def _is_malformed_arguments(arguments: object) -> bool:
+  """Whether tool call arguments are given but are not a JSON object."""
+  if not isinstance(arguments, str) or not arguments:
+    return False
+  try:
+    return not isinstance(_json_utils.safe_json_loads(arguments), dict)
+  except ValueError:
+    return True
+
+
+def _without_malformed_tool_calls(
+    message: dict[str, Any],
+) -> tuple[dict[str, Any], list[object]]:
+  """Splits off the tool calls whose arguments are not a JSON object.
+
+  Args:
+    message: A complete chat completions message, left unchanged.
+
+  Returns:
+    The message without those calls, and their names.
+  """
+  tool_calls = list(message.get('tool_calls', []))
+  if message.get('function_call'):
+    tool_calls.append(
+        {'type': 'function', 'function': message['function_call']}
+    )
+  kept = []
+  names: list[object] = []
+  for tool_call in tool_calls:
+    function = tool_call.get('function', {})
+    # An unsupported call type stays on its existing error path.
+    if tool_call.get('type') in (None, 'function') and _is_malformed_arguments(
+        function.get('arguments')
+    ):
+      names.append(function.get('name'))
+    else:
+      kept.append(tool_call)
+  if not names:
+    return message, names
+  return {**message, 'tool_calls': kept, 'function_call': None}, names
 
 
 def _function_response_media_content_parts(
@@ -570,7 +651,7 @@ class CompletionsHTTPClient:
     default_max_delay = 60.0
     default_exp_base = 2
     default_jitter = 1
-    default_status_codes = (408, 429, 500, 502, 503, 504)
+    default_status_codes = (408, 429, 500, 502, 503, 504, 529)
 
     opts = self.retry_options
     stop = tenacity.stop_after_attempt(
@@ -730,7 +811,11 @@ class CompletionsHTTPClient:
 
     if llm_request.config:
       self._map_config_parameters(llm_request.config, payload)
-      self._map_tools(llm_request.config, payload)
+      self._map_tools(
+          llm_request.config,
+          payload,
+          fenced_names=_schema_utils.fenced_tool_names(llm_request),
+      )
 
     return payload
 
@@ -796,11 +881,16 @@ class CompletionsHTTPClient:
       payload['response_format'] = {'type': 'json_object'}
 
   def _map_tools(
-      self, config: types.GenerateContentConfig, payload: dict[str, Any]
+      self,
+      config: types.GenerateContentConfig,
+      payload: dict[str, Any],
+      *,
+      fenced_names: frozenset[str] = frozenset(),
   ) -> None:
     """Maps tools and tool configuration to the payload."""
+    tools: list[dict[str, Any]] = []
+    declared_tool_names: set[str] = set()
     if config.tools:
-      tools: list[dict[str, Any]] = []
       for tool in config.tools:
         if not isinstance(tool, types.Tool):
           raise TypeError(
@@ -809,17 +899,109 @@ class CompletionsHTTPClient:
           )
         if tool.function_declarations:
           for func in tool.function_declarations:
-            tools.append(self._function_declaration_to_tool(func))
-      if tools:
-        payload['tools'] = tools
-        if config.tool_config and config.tool_config.function_calling_config:
-          mode = config.tool_config.function_calling_config.mode
-          if mode == types.FunctionCallingConfigMode.ANY:
-            payload['tool_choice'] = 'required'
-          elif mode == types.FunctionCallingConfigMode.NONE:
-            payload['tool_choice'] = 'none'
-          elif mode == types.FunctionCallingConfigMode.AUTO:
-            payload['tool_choice'] = 'auto'
+            tools.append(
+                self._function_declaration_to_tool(
+                    func, fenced=func.name in fenced_names
+                )
+            )
+            if func.name:
+              declared_tool_names.add(func.name)
+    if tools:
+      payload['tools'] = tools
+    if config.tool_config and config.tool_config.function_calling_config:
+      tool_choice = self._build_tool_choice(
+          config.tool_config.function_calling_config,
+          declared_tool_names,
+          has_tools=bool(tools),
+      )
+      if tool_choice is not None:
+        payload['tool_choice'] = tool_choice
+
+  @staticmethod
+  def _build_tool_choice(
+      function_calling_config: types.FunctionCallingConfig,
+      declared_tool_names: set[str],
+      *,
+      has_tools: bool = True,
+  ) -> str | dict[str, Any] | None:
+    """Maps FunctionCallingConfig to an OpenAI Chat Completions tool_choice."""
+    mode = function_calling_config.mode
+    allowed_names = list(
+        dict.fromkeys(function_calling_config.allowed_function_names or ())
+    )
+
+    if mode == types.FunctionCallingConfigMode.NONE:
+      if allowed_names:
+        logger.warning(
+            'Ignoring allowed_function_names when'
+            ' FunctionCallingConfigMode is NONE.'
+        )
+      return 'none' if has_tools else None
+
+    if mode not in (
+        types.FunctionCallingConfigMode.ANY,
+        types.FunctionCallingConfigMode.AUTO,
+        types.FunctionCallingConfigMode.VALIDATED,
+    ):
+      if allowed_names:
+        logger.warning(
+            'Ignoring allowed_function_names when'
+            ' FunctionCallingConfigMode is %s.',
+            mode,
+        )
+      return None
+
+    if allowed_names:
+      unknown = [
+          name for name in allowed_names if name not in declared_tool_names
+      ]
+      if unknown:
+        unknown_list = ', '.join(repr(name) for name in unknown)
+        raise ValueError(
+            'allowed_function_names contains undeclared function(s):'
+            f' {unknown_list}'
+        )
+
+    if not has_tools:
+      if mode == types.FunctionCallingConfigMode.ANY:
+        logger.warning(
+            'Ignoring FunctionCallingConfigMode.ANY when no function'
+            ' declarations are provided.'
+        )
+      return None
+
+    if mode == types.FunctionCallingConfigMode.ANY:
+      if not allowed_names:
+        return 'required'
+      if len(allowed_names) == 1:
+        return {
+            'type': 'function',
+            'function': {'name': allowed_names[0]},
+        }
+      return {
+          'type': 'allowed_tools',
+          'allowed_tools': {
+              'mode': 'required',
+              'tools': [
+                  {'type': 'function', 'function': {'name': name}}
+                  for name in allowed_names
+              ],
+          },
+      }
+
+    # mode is AUTO or VALIDATED.
+    if not allowed_names:
+      return 'auto'
+    return {
+        'type': 'allowed_tools',
+        'allowed_tools': {
+            'mode': 'auto',
+            'tools': [
+                {'type': 'function', 'function': {'name': name}}
+                for name in allowed_names
+            ],
+        },
+    }
 
   def _content_to_messages(
       self, content: types.Content
@@ -966,7 +1148,7 @@ class CompletionsHTTPClient:
       )
 
   def _function_declaration_to_tool(
-      self, func: types.FunctionDeclaration
+      self, func: types.FunctionDeclaration, *, fenced: bool = False
   ) -> dict[str, Any]:
     """Converts a FunctionDeclaration to an OpenAI tool dictionary."""
     parameters = {}
@@ -975,11 +1157,19 @@ class CompletionsHTTPClient:
     elif func.parameters:
       parameters = func.parameters.model_dump(exclude_none=True)
 
+    description = func.description
+    if is_feature_enabled(FeatureName.TOOL_OUTPUT_SCHEMA_IN_DESCRIPTION):
+      description = _schema_utils.append_response_schema_to_description(
+          description or '',
+          func,
+          max_length=_openai_common.MAX_TOOL_DESCRIPTION_LENGTH,
+          fenced=fenced,
+      )
     return {
         'type': 'function',
         'function': {
             'name': func.name,
-            'description': func.description,
+            'description': description,
             'parameters': parameters,
         },
     }
@@ -1070,6 +1260,7 @@ class ChatCompletionsResponseHandler:
     choice = choices[0]
     message = choice.get('message', {})
     incomplete_tool_args = False
+    malformed_calls: list[object] = []
     if choice.get('finish_reason') == 'length':
       tool_calls = list(message.get('tool_calls', []))
       if message.get('function_call'):
@@ -1096,19 +1287,15 @@ class ChatCompletionsResponseHandler:
           # Validate before _upsert_tool_call parses eagerly; retain text but
           # discard the whole batch without mutating the provider response.
           message = {**message, 'tool_calls': [], 'function_call': None}
+    else:
+      # Truncation above can corrupt the whole batch; other bad arguments
+      # spoil only their own call.
+      message, malformed_calls = _without_malformed_tool_calls(message)
     _, role = self._add_chat_completion_message(message)
     parts = self._get_content_parts()
 
     usage = response.get('usage', {})
-    reasoning_tokens = (usage.get('completion_tokens_details', {}) or {}).get(
-        'reasoning_tokens', 0
-    ) or 0
-    usage_metadata = types.GenerateContentResponseUsageMetadata(
-        prompt_token_count=usage.get('prompt_tokens', 0),
-        candidates_token_count=usage.get('completion_tokens', 0),
-        total_token_count=usage.get('total_tokens', 0),
-        thoughts_token_count=reasoning_tokens if reasoning_tokens else None,
-    )
+    usage_metadata = _parse_usage(usage)
     logprobs_result = _parse_logprobs(choice.get('logprobs'))
 
     custom_metadata = {}
@@ -1117,7 +1304,7 @@ class ChatCompletionsResponseHandler:
       if v is not None:
         custom_metadata[k] = v
 
-    return LlmResponse(
+    llm_response = LlmResponse(
         content=(
             None
             if incomplete_tool_args and not parts
@@ -1138,6 +1325,9 @@ class ChatCompletionsResponseHandler:
         model_version=response.get('model'),
         custom_metadata=custom_metadata,
     )
+    return _malformed_function_calls.report_malformed_function_calls(
+        llm_response, malformed_calls
+    )
 
   def process_chunk(
       self, chunk: dict[str, Any]
@@ -1155,11 +1345,7 @@ class ChatCompletionsResponseHandler:
 
     usage_metadata = None
     if self.usage:
-      usage_metadata = types.GenerateContentResponseUsageMetadata(
-          prompt_token_count=self.usage.get('prompt_tokens', 0),
-          candidates_token_count=self.usage.get('completion_tokens', 0),
-          total_token_count=self.usage.get('total_tokens', 0),
-      )
+      usage_metadata = _parse_usage(self.usage)
 
     choices = chunk.get('choices')
     if not choices:
@@ -1232,7 +1418,8 @@ class ChatCompletionsResponseHandler:
           error_response.usage_metadata = None
         yield error_response
         return
-      yield LlmResponse(
+      malformed_calls = self._pop_malformed_tool_calls()
+      final_response = LlmResponse(
           content=types.Content(
               role=role,
               parts=self._get_content_parts(),
@@ -1242,6 +1429,9 @@ class ChatCompletionsResponseHandler:
           model_version=self.model,
           usage_metadata=usage_metadata,
           logprobs_result=logprobs_result,
+      )
+      yield _malformed_function_calls.report_malformed_function_calls(
+          final_response, malformed_calls
       )
       # Exit because the 'finish_reason' chunk is the final chunk.
       return
@@ -1265,6 +1455,26 @@ class ChatCompletionsResponseHandler:
       if not isinstance(parsed_args, dict):
         return True
     return False
+
+  def _pop_malformed_tool_calls(self) -> list[object]:
+    """Removes the calls whose streamed arguments are not a JSON object."""
+    names: list[object] = []
+    for index, part in list(self.tool_call_parts.items()):
+      if part.function_call and self._has_malformed_arguments(index):
+        names.append(part.function_call.name)
+        del self.tool_call_parts[index]
+    return names
+
+  def _has_malformed_arguments(self, index: int) -> bool:
+    """Whether streamed arguments fail to parse or merge into a JSON object."""
+    arguments = ''.join(self._tool_call_deltas.get(index, []))
+    if not arguments:
+      return False
+    try:
+      return not isinstance(_json_utils.safe_json_loads(arguments), dict)
+    except ValueError:
+      merged_args, all_deltas_merged = self._merge_tool_call_deltas(index)
+      return not all_deltas_merged or not merged_args
 
   def _merge_tool_call_deltas(self, index: int) -> tuple[dict[str, Any], bool]:
     """Merges per-delta JSON objects; the flag is False if any delta is bad."""
@@ -1433,8 +1643,8 @@ class ChatCompletionsResponseHandler:
             )
           except ValueError:
             # Fallback: try parsing individual deltas and merging them
-            merged_args, _ = self._merge_tool_call_deltas(index)
-            if not merged_args:
+            merged_args, all_deltas_merged = self._merge_tool_call_deltas(index)
+            if not all_deltas_merged or not merged_args:
               raise
             part.function_call.args = merged_args
       parts.append(part)

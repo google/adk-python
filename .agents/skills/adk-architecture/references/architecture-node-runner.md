@@ -88,11 +88,14 @@ Orchestrator
   completed, at any depth. A retry for the node's own exception keeps the
   counters, so its children run again.
 - A parallel worker (`_ParallelWorker`, or a `Node` with
-  `parallel_worker=True`) is not retried for an item's `DynamicNodeFailError`
-  (`_delegates_item_retry`): the item node already applied the retry policy
-  to that item.
+  `parallel_worker` enabled) delegates `retry_config` to its item node, skips
+  `_snapshot_dynamic_children`, and is never retried as a whole
+  (`_delegates_item_retry`), whether an item fails with `DynamicNodeFailError`
+  or the worker itself fails.
 - A `Workflow` reports a failing child by setting `ctx.error` rather than
-  raising, and NodeRunner applies the retry policy to that error as well.
+  raising. NodeRunner does not retry that error: static children retry in
+  place under their own `retry_config` or the one they inherit from the
+  workflow, so retrying the workflow on top would multiply their attempts.
 - When retries are exhausted, the error is recorded on `ctx.error` and
   `ctx.error_node_path` and the Context is returned normally — NodeRunner does
   not re-raise to the orchestrator.

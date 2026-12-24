@@ -17,7 +17,6 @@ from __future__ import annotations
 import abc
 from enum import Enum
 from typing import Literal
-from typing import Optional
 from typing import TYPE_CHECKING
 
 import pydantic
@@ -44,10 +43,10 @@ class ComputerState(pydantic.BaseModel):
     url: The current URL of the webpage being displayed.
   """
 
-  screenshot: Optional[bytes] = pydantic.Field(
+  screenshot: bytes | None = pydantic.Field(
       default=None, description="Screenshot in PNG format"
   )
-  url: Optional[str] = pydantic.Field(
+  url: str | None = pydantic.Field(
       default=None, description="Current webpage URL"
   )
 
@@ -59,7 +58,7 @@ class BaseComputer(abc.ABC):
   computer environments, including web browsers and other interactive systems.
   """
 
-  async def prepare(self, tool_context: "ToolContext") -> None:
+  async def prepare(self, tool_context: ToolContext) -> None:
     """Called before each tool invocation to prepare resources.
 
     Override this to set up session-level resources (sandbox, tokens, etc.)
@@ -163,7 +162,7 @@ class BaseComputer(abc.ABC):
     Returns:
       The current state after typing.
     """
-    state: Optional[ComputerState] = None
+    state: ComputerState | None = None
     for char in text:
       state = await self.key_combination([char])
     if press_enter:

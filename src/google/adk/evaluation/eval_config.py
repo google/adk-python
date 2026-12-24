@@ -20,8 +20,6 @@ from typing import Annotated
 from typing import Any
 from typing import get_args
 from typing import Literal
-from typing import Optional
-from typing import Union
 
 from pydantic import alias_generators
 from pydantic import BaseModel
@@ -30,10 +28,12 @@ from pydantic import Discriminator
 from pydantic import Field
 from pydantic import model_validator
 from pydantic import SerializeAsAny
+from pydantic import StrictBool
 from pydantic import Tag
 
 from ..agents.common_configs import CodeConfig
 from ..evaluation.eval_metrics import EvalMetric
+from ._efficiency_evaluators import DEFAULT_EFFICIENCY_METRICS
 from ._multi_run_aggregation_methods import get_built_in_aggregation_methods
 from .constants import DEFAULT_LIVE_TIMEOUT_SECONDS
 from .eval_metrics import BaseCriterion
@@ -49,7 +49,7 @@ logger = logging.getLogger("google_adk." + __name__)
 # deserialize into via the `type` discriminator. Add any new subclass to
 # this Union (each with a unique `Literal[...]` for its `type` field).
 _UserSimulatorConfig = Annotated[
-    Union[LlmBackedUserSimulatorConfig, LlmAudioUserSimulatorConfig],
+    LlmBackedUserSimulatorConfig | LlmAudioUserSimulatorConfig,
     Field(discriminator="type"),
 ]
 
@@ -73,7 +73,7 @@ class CustomMetricConfig(BaseModel):
           " function."
       )
   )
-  metric_info: Optional[MetricInfo] = Field(
+  metric_info: MetricInfo | None = Field(
       default=None,
       description="Metric info for the custom metric.",
   )
@@ -123,7 +123,7 @@ class MultiRunCriterion(BaseModel):
   It can also name a method declared in `custom_methods`.
   """
 
-  threshold: Optional[float] = Field(default=None, ge=0.0, le=1.0)
+  threshold: float | None = Field(default=None, ge=0.0, le=1.0)
   """The lowest value of `method` that passes, from 0.0 to 1.0.
 
   Required, except in a `PassKMultiRunCriterion`, whose value is only reported
@@ -167,10 +167,8 @@ def _cross_run_criterion_tag(value: Any) -> str:
 
 
 _CrossRunCriterion = Annotated[
-    Union[
-        Annotated[PassKMultiRunCriterion, Tag("PassKMultiRunCriterion")],
-        Annotated[MultiRunCriterion, Tag("MultiRunCriterion")],
-    ],
+    Annotated[PassKMultiRunCriterion, Tag("PassKMultiRunCriterion")]
+    | Annotated[MultiRunCriterion, Tag("MultiRunCriterion")],
     Discriminator(_cross_run_criterion_tag),
 ]
 
@@ -227,7 +225,7 @@ class MultiRunConfig(BaseModel):
       extra="forbid",
   )
 
-  num_runs: Optional[int] = Field(
+  num_runs: int | None = Field(
       default=None,
       ge=1,
       description=(
@@ -250,7 +248,7 @@ class MultiRunConfig(BaseModel):
       ),
   )
 
-  cross_run_scoring: Union[str, MultiRunCriterion] = Field(
+  cross_run_scoring: str | MultiRunCriterion = Field(
       default="mean_over_invocations",
       description=(
           "How each metric's run scores become its case score, unless"
@@ -268,19 +266,19 @@ class MultiRunConfig(BaseModel):
       ),
   )
 
-  cross_run_scoring_by_metric: Optional[
-      dict[str, Union[str, MultiRunCriterion]]
-  ] = Field(
-      default=None,
-      description=(
-          "Like `cross_run_scoring`, for individual metrics, keyed by metric"
-          " name. Each value takes either form of `cross_run_scoring` and"
-          " replaces it for that metric. Every key must be a metric in"
-          " `criteria`."
-      ),
+  cross_run_scoring_by_metric: dict[str, str | MultiRunCriterion] | None = (
+      Field(
+          default=None,
+          description=(
+              "Like `cross_run_scoring`, for individual metrics, keyed by"
+              " metric name. Each value takes either form of"
+              " `cross_run_scoring` and replaces it for that metric. Every key"
+              " must be a metric in `criteria`."
+          ),
+      )
   )
 
-  cross_run_criteria: Optional[list[_CrossRunCriterion]] = Field(
+  cross_run_criteria: list[_CrossRunCriterion] | None = Field(
       default=None,
       description=(
           "Rules that judge the eval case on its runs as a whole, on top of"
@@ -296,7 +294,7 @@ class MultiRunConfig(BaseModel):
       ),
   )
 
-  custom_methods: Optional[dict[str, CustomCrossRunMethodConfig]] = Field(
+  custom_methods: dict[str, CustomCrossRunMethodConfig] | None = Field(
       default=None,
       description=(
           "Methods of your own, keyed by name. `cross_run_scoring`,"
@@ -337,7 +335,7 @@ class MultiRunConfig(BaseModel):
     # Each rule as where it is written, the method it names, the rule itself
     # when it is written as an object, and whether it is in
     # `cross_run_criteria`.
-    rules: list[tuple[str, str, Optional[MultiRunCriterion], bool]] = []
+    rules: list[tuple[str, str, MultiRunCriterion | None, bool]] = []
     metric_rules = [
         ("cross_run_scoring", self.cross_run_scoring),
         *(
@@ -420,7 +418,7 @@ class EvalConfig(BaseModel):
       populate_by_name=True,
   )
 
-  criteria: dict[str, Union[Threshold, SerializeAsAny[BaseCriterion]]] = Field(
+  criteria: dict[str, Threshold | SerializeAsAny[BaseCriterion]] = Field(
       default_factory=dict,
       description="""A dictionary that maps criterion to be used for a metric.
 
@@ -449,7 +447,7 @@ the third one uses `LlmAsAJudgeCriterion`.
 """,
   )
 
-  custom_metrics: Optional[dict[str, CustomMetricConfig]] = Field(
+  custom_metrics: dict[str, CustomMetricConfig] | None = Field(
       default=None,
       description="""A dictionary mapping custom metric names to
 a CustomMetricConfig object.
@@ -497,7 +495,7 @@ Example:
 """,
   )
 
-  user_simulator_config: Optional[_UserSimulatorConfig] = Field(
+  user_simulator_config: _UserSimulatorConfig | None = Field(
       default=None,
       description=(
           "Config to be used by the user simulator. When authored as JSON,"
@@ -509,7 +507,7 @@ Example:
       ),
   )
 
-  live_model_config: Optional[LiveModelConfig] = Field(
+  live_model_config: LiveModelConfig | None = Field(
       default=None,
       description=(
           "Config for evaluating in live (bidirectional streaming) mode."
@@ -517,7 +515,7 @@ Example:
       ),
   )
 
-  multi_run_config: Optional[MultiRunConfig] = Field(
+  multi_run_config: MultiRunConfig | None = Field(
       default=None,
       description="""Config for running each eval case more than once.
 
@@ -582,6 +580,16 @@ is set each case runs once. `AgentEvaluator` and `adk web` do not read it yet;
       ),
   )
 
+  enable_sse_streaming: StrictBool = Field(
+      default=False,
+      description=(
+          "Whether to stream non-live inference responses over Server-Sent"
+          " Events (SSE) and report turn time-to-first-response-token (TTFT)"
+          " via `time_to_first_response_token_v1`. Defaults to False. Cannot be"
+          " combined with `live_model_config`."
+      ),
+  )
+
   @model_validator(mode="before")
   @classmethod
   def _inject_default_user_simulator_type(cls, values: Any) -> Any:
@@ -636,26 +644,26 @@ is set each case runs once. `AgentEvaluator` and `adk web` do not read it yet;
       )
     return self
 
+  @model_validator(mode="after")
+  def _validate_sse_streaming(self) -> EvalConfig:
+    """Rejects invalid live and SSE streaming combinations."""
+    if self.live_model_config is not None and self.enable_sse_streaming:
+      raise ValueError(
+          "EvalConfig cannot combine live_model_config with"
+          " enable_sse_streaming=True."
+      )
+    return self
+
 
 _DEFAULT_EVAL_CONFIG = EvalConfig(
     criteria={"tool_trajectory_avg_score": 1.0, "response_match_score": 0.8}
 )
 
-# Informational efficiency metrics that are reported automatically for every
-# eval, without the user having to enable them in the config. They are
-# reference-free and never pass or fail (their status is always
-# INFORMATIONAL); they simply report a value for the user to track. Because
-# they require no configuration, they are always on and cannot be turned off.
-_DEFAULT_EFFICIENCY_METRICS: tuple[str, ...] = (
-    PrebuiltMetrics.TOOL_CALL_COUNT_V1.value,
-    PrebuiltMetrics.INFERENCE_CALL_COUNT_V1.value,
-    PrebuiltMetrics.TOKEN_USAGE_V1.value,
-    PrebuiltMetrics.INVOCATION_DURATION_V1.value,
-)
+_DEFAULT_EFFICIENCY_METRICS = DEFAULT_EFFICIENCY_METRICS
 
 
 def get_evaluation_criteria_or_default(
-    eval_config_file_path: Optional[str],
+    eval_config_file_path: str | None,
 ) -> EvalConfig:
   """Returns EvalConfig read from the config file, if present.
 
@@ -704,7 +712,9 @@ def get_eval_metrics_from_config(eval_config: EvalConfig) -> list[EvalMetric]:
   In addition to the metrics explicitly configured in `eval_config.criteria`,
   the informational efficiency metrics in `_DEFAULT_EFFICIENCY_METRICS` are
   always appended, so that efficiency is reported for every eval without any
-  configuration. These metrics never pass or fail.
+  configuration. When `eval_config.enable_sse_streaming` is True,
+  `time_to_first_response_token_v1` is also appended automatically. These metrics never
+  pass or fail.
 
   They cannot be configured, though: naming one in `criteria` means giving it a
   threshold, and these metrics reject a threshold, so the eval fails with a
@@ -748,4 +758,9 @@ def get_eval_metrics_from_config(eval_config: EvalConfig) -> list[EvalMetric]:
       eval_metric._config_custom_function_path = custom_function_path  # pylint: disable=protected-access
       eval_metric_list.append(eval_metric)
 
-  return append_default_efficiency_metrics(eval_metric_list)
+  metrics = append_default_efficiency_metrics(eval_metric_list)
+  if eval_config.enable_sse_streaming:
+    ttft_metric_name = PrebuiltMetrics.TIME_TO_FIRST_RESPONSE_TOKEN_V1.value
+    if all(m.metric_name != ttft_metric_name for m in metrics):
+      metrics.append(EvalMetric(metric_name=ttft_metric_name))
+  return metrics

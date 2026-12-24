@@ -18,9 +18,6 @@ import inspect
 from textwrap import dedent
 from typing import Any
 from typing import cast
-from typing import Dict
-from typing import List
-from typing import Optional
 
 from fastapi.encoders import jsonable_encoder
 from fastapi.openapi.models import Operation
@@ -32,17 +29,17 @@ from fastapi.openapi.models import Response
 from fastapi.openapi.models import Schema
 
 from ..._gemini_schema_util import _to_snake_case
-from ..common.common import _is_dictionary_schema
 from ..common.common import _schema_from_openapi
 from ..common.common import ApiParameter
 from ..common.common import PydocHelper
 from ..common.common import rename_python_keywords
+from ._request_body import is_dictionary_schema
 
 _MAX_TOOL_NAME_LENGTH = 60
 
 
 def _required_scheme_name(
-    security: Optional[List[Dict[str, List[str]]]],
+    security: list[dict[str, list[str]]] | None,
 ) -> str:
   """Returns the scheme name a security list requires, or '' if it requires none.
 
@@ -70,7 +67,7 @@ class OperationParser:
 
   def __init__(
       self,
-      operation: Operation | Dict[str, Any] | str,
+      operation: Operation | dict[str, Any] | str,
       should_parse: bool = True,
       *,
       preserve_property_names: bool = False,
@@ -93,7 +90,7 @@ class OperationParser:
       self._operation = operation
 
     self._preserve_property_names = preserve_property_names
-    self._params: List[ApiParameter] = []
+    self._params: list[ApiParameter] = []
     self._return_value: ApiParameter | None = None
     if should_parse:
       self._process_operation_parameters()
@@ -104,12 +101,12 @@ class OperationParser:
   @classmethod
   def load(
       cls,
-      operation: Operation | Dict[str, Any],
-      params: List[ApiParameter],
+      operation: Operation | dict[str, Any],
+      params: list[ApiParameter],
       return_value: ApiParameter | None = None,
       *,
       preserve_property_names: bool = False,
-  ) -> 'OperationParser':
+  ) -> OperationParser:
     parser = cls(
         operation,
         should_parse=False,
@@ -190,7 +187,7 @@ class OperationParser:
       )
       description = request_body.description or ''
 
-      if _is_dictionary_schema(schema):
+      if is_dictionary_schema(schema):
         self._params.append(
             ApiParameter(
                 original_name='body',
@@ -309,10 +306,10 @@ class OperationParser:
 
   # Public API, so the return stays `Any` rather than the true `object`.
   def get_return_type_value(self) -> Any:
-    """Returns the return type value (like str, int, List[str], etc.)."""
+    """Returns the return type value (like str, int, list[str], etc.)."""
     return self._require_return_value().type_value
 
-  def get_parameters(self) -> List[ApiParameter]:
+  def get_parameters(self) -> list[ApiParameter]:
     """Returns the list of Parameter objects."""
     return self._params
 
@@ -351,7 +348,7 @@ class OperationParser:
         \"\"\"
             """).strip()
 
-  def get_json_schema(self) -> Dict[str, Any]:
+  def get_json_schema(self) -> dict[str, Any]:
     """Returns the JSON schema for the function arguments."""
     properties: dict[str, Any] = {
         cast(str, p.py_name): jsonable_encoder(
@@ -366,7 +363,7 @@ class OperationParser:
         'type': 'object',
     }
 
-  def get_signature_parameters(self) -> List[inspect.Parameter]:
+  def get_signature_parameters(self) -> list[inspect.Parameter]:
     """Returns a list of inspect.Parameter objects for the function."""
     return [
         inspect.Parameter(
@@ -377,7 +374,7 @@ class OperationParser:
         for param in self._params
     ]
 
-  def get_annotations(self) -> Dict[str, Any]:
+  def get_annotations(self) -> dict[str, Any]:
     """Returns a dictionary of parameter annotations for the function."""
     annotations: dict[str, Any] = {
         cast(str, p.py_name): p.type_value for p in self._params

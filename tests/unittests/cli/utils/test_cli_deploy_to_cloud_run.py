@@ -22,10 +22,7 @@ import shutil
 import subprocess
 import tempfile
 from typing import Any
-from typing import Dict
-from typing import List
 from typing import Protocol
-from typing import Tuple
 from unittest import mock
 
 import click
@@ -73,7 +70,7 @@ def test_dockerfile_template_preserves_multiline_ca_certificates_run() -> None:
 
 
 # Helpers
-def _parse_cmd_argv(dockerfile_content: str) -> List[str]:
+def _parse_cmd_argv(dockerfile_content: str) -> list[str]:
   """Extracts and parses the JSON array from a Dockerfile CMD instruction."""
   for line in dockerfile_content.splitlines():
     if line.startswith("CMD "):
@@ -85,18 +82,18 @@ class _Recorder:
   """A callable object that records every invocation."""
 
   def __init__(self) -> None:
-    self.calls: List[Tuple[Tuple[Any, ...], Dict[str, Any]]] = []
+    self.calls: list[tuple[tuple[Any, ...], dict[str, Any]]] = []
 
   def __call__(self, *args: Any, **kwargs: Any) -> None:
     self.calls.append((args, kwargs))
 
-  def get_last_call_args(self) -> Tuple[Any, ...]:
+  def get_last_call_args(self) -> tuple[Any, ...]:
     """Returns the positional arguments of the last call."""
     if not self.calls:
       raise IndexError("No calls have been recorded.")
     return self.calls[-1][0]
 
-  def get_last_call_kwargs(self) -> Dict[str, Any]:
+  def get_last_call_kwargs(self) -> dict[str, Any]:
     """Returns the keyword arguments of the last call."""
     if not self.calls:
       raise IndexError("No calls have been recorded.")
@@ -230,15 +227,28 @@ def test_to_cloud_run_happy_path(
   assert "--otel_to_cloud" in cmd_argv
 
   # Check agent dependencies installation based on include_requirements
+  agent_copy = 'COPY --chown=myuser:myuser "agents/agent/" "/app/agents/agent/"'
   if include_requirements:
-    assert (
+    req_copy = (
+        'COPY --chown=myuser:myuser "agents/agent/requirements.txt"'
+        ' "/app/agents/agent/requirements.txt"'
+    )
+    req_install = (
         'RUN ["pip", "install", "-r", "/app/agents/agent/requirements.txt"]'
-        in dockerfile_content
+    )
+    assert req_copy in dockerfile_content
+    assert req_install in dockerfile_content
+    assert dockerfile_content.index(req_copy) < dockerfile_content.index(
+        req_install
+    )
+    assert dockerfile_content.index(req_install) < dockerfile_content.index(
+        agent_copy
     )
   else:
     assert "# No requirements.txt found." in dockerfile_content
 
-  assert "--allow_origins=http://localhost:3000,https://my-app.com" in cmd_argv
+  assert "--allow_origins=http://localhost:3000" in cmd_argv
+  assert "--allow_origins=https://my-app.com" in cmd_argv
 
   assert len(run_recorder.calls) == 1
   gcloud_args = run_recorder.get_last_call_args()[0]
@@ -477,7 +487,7 @@ def test_to_cloud_run_cleans_temp_dir(
   tmp_dir = Path(tempfile.mkdtemp())
   src_dir = agent_dir(include_requirements=False, include_env=False)
 
-  deleted: Dict[str, Path] = {}
+  deleted: dict[str, Path] = {}
 
   def _fake_rmtree(path: str | Path, *_a: Any, **_k: Any) -> None:
     deleted["path"] = Path(path)
@@ -508,6 +518,60 @@ def test_to_cloud_run_cleans_temp_dir(
   )
 
   assert deleted["path"] == tmp_dir
+
+
+def test_to_cloud_run_with_local_dependency_copies_agent_before_pip(
+    monkeypatch: pytest.MonkeyPatch,
+    agent_dir: AgentDirFixture,
+    tmp_path: Path,
+) -> None:
+  """Local requirements.txt deps keep copy-before-install order."""
+  run_recorder = _Recorder()
+  rmtree_recorder = _Recorder()
+  monkeypatch.setattr(subprocess, "run", run_recorder)
+  monkeypatch.setattr(shutil, "rmtree", rmtree_recorder)
+
+  src_dir = agent_dir(include_requirements=True, include_env=False)
+  (src_dir / "requirements.txt").write_text("-e .\n")
+
+  cli_deploy.run(
+      agent_folder=str(src_dir),
+      provider="cloud_run",
+      project="test-proj",
+      region="us-central1",
+      service_name="test-svc",
+      app_name="agent",
+      temp_folder=str(tmp_path),
+      port=8080,
+      trace_to_cloud=False,
+      otel_to_cloud=False,
+      with_ui=False,
+      log_level="info",
+      verbosity="info",
+      adk_version="1.3.0",
+      allow_origins=None,
+      session_service_uri=None,
+      artifact_service_uri=None,
+      memory_service_uri=None,
+      use_local_storage=False,
+  )
+
+  dockerfile_path = tmp_path / "Dockerfile"
+  assert dockerfile_path.is_file()
+  dockerfile_content = dockerfile_path.read_text()
+
+  agent_copy = 'COPY --chown=myuser:myuser "agents/agent/" "/app/agents/agent/"'
+  req_copy = 'COPY --chown=myuser:myuser "agents/agent/requirements.txt"'
+  req_install = (
+      'RUN ["pip", "install", "-r", "/app/agents/agent/requirements.txt"]'
+  )
+
+  assert req_copy not in dockerfile_content
+  assert req_install in dockerfile_content
+  assert agent_copy in dockerfile_content
+  assert dockerfile_content.index(agent_copy) < dockerfile_content.index(
+      req_install
+  )
 
 
 def test_to_cloud_run_cleans_temp_dir_on_failure(
@@ -857,7 +921,7 @@ def test_render_dockerfile_rejects_malicious_app_name(
         service_options=[],
         trace_to_cloud_option="",
         otel_to_cloud_option="",
-        allow_origins_option="",
+        allow_origins=None,
         adk_version="1.3.0",
         host_option="--host=0.0.0.0",
         a2a_option="",
@@ -880,7 +944,7 @@ def test_render_dockerfile_rejects_injected_instructions(
     field: str, value: Any
 ) -> None:
   """A newline in an interpolated value would start a new Dockerfile line."""
-  kwargs: Dict[str, Any] = {
+  kwargs: dict[str, Any] = {
       "app_name": "safe_agent",
       "port": 8080,
       "command": "api_server",
@@ -888,7 +952,7 @@ def test_render_dockerfile_rejects_injected_instructions(
       "service_options": [],
       "trace_to_cloud_option": "",
       "otel_to_cloud_option": "",
-      "allow_origins_option": "",
+      "allow_origins": None,
       "adk_version": "1.3.0",
       "host_option": "--host=0.0.0.0",
       "a2a_option": "",
@@ -999,7 +1063,7 @@ def test_dockerfile_run_and_cmd_use_exec_form() -> None:
       ],
       trace_to_cloud_option="--trace_to_cloud",
       otel_to_cloud_option="--otel_to_cloud",
-      allow_origins_option="--allow_origins=https://example.com",
+      allow_origins=["https://example.com"],
       adk_version="1.3.0",
       host_option="--host=0.0.0.0",
       a2a_option="--a2a",

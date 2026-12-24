@@ -23,12 +23,18 @@ from typing import Any
 from unittest import mock
 from unittest.mock import AsyncMock
 from unittest.mock import MagicMock
+import warnings
 
+from anthropic import AsyncAnthropic
+from anthropic import AsyncAnthropicVertex
 from anthropic import NOT_GIVEN
 from anthropic import RateLimitError
 from anthropic import types as anthropic_types
 from google.adk import version as adk_version
 from google.adk.agents.context_cache_config import ContextCacheConfig
+from google.adk.features._feature_registry import FeatureName
+from google.adk.features._feature_registry import temporary_feature_override
+from google.adk.flows.llm_flows.context import _fencing
 from google.adk.models import anthropic_llm
 from google.adk.models import AnthropicGenerateContentConfig
 from google.adk.models.anthropic_llm import _AnthropicRateLimitError
@@ -42,12 +48,14 @@ from google.adk.models.anthropic_llm import to_google_genai_finish_reason
 from google.adk.models.llm_request import LlmRequest
 from google.adk.models.llm_response import LlmResponse
 from google.adk.tools.function_tool import FunctionTool
+from google.adk.utils._google_client_headers import get_tracking_headers
 from google.api_core import exceptions as google_exceptions
 from google.auth import exceptions as google_auth_exceptions
 from google.genai import types
 from google.genai.types import Content
 from google.genai.types import Part
 import httpx
+from jsonschema import Draft202012Validator
 from pydantic import BaseModel
 import pytest
 
@@ -726,6 +734,190 @@ def test_function_declaration_to_tool_param(
   )
 
 
+def test_vertex_optional_tool_parameters_still_accept_null(monkeypatch):
+  """Vertex-sanitized declarations keep null valid in the Anthropic payload."""
+  monkeypatch.setenv("GOOGLE_GENAI_USE_ENTERPRISE", "1")
+
+  def weather(city: str | None = None):
+    """Look up the weather."""
+
+  declaration = FunctionTool(weather)._get_declaration()
+
+  tool = function_declaration_to_tool_param(declaration)
+
+  validator = Draft202012Validator(tool["input_schema"])
+  assert validator.is_valid({"city": None})
+  assert validator.is_valid({"city": "Paris"})
+  assert not validator.is_valid({"city": 7})
+  assert (
+      declaration.parameters_json_schema["properties"]["city"]["nullable"]
+      is True
+  )
+
+
+def test_nullable_output_schema_tool_accepts_null():
+  """A nullable response schema property accepts null in the output tool."""
+  output_tool = anthropic_llm._OutputSchemaTool.for_schema(
+      types.Schema(
+          type=types.Type.OBJECT,
+          properties={
+              "city": types.Schema(type=types.Type.STRING, nullable=True)
+          },
+          required=["city"],
+      )
+  )
+
+  input_schema = output_tool.param["input_schema"]
+  validator = Draft202012Validator(input_schema)
+  assert validator.is_valid({"city": None})
+  assert validator.is_valid({"city": "Paris"})
+  assert not validator.is_valid({"city": 7})
+  assert "nullable" not in input_schema["properties"]["city"]
+
+
+@pytest.mark.parametrize(
+    "response_schema",
+    [
+        types.Schema(
+            type=types.Type.OBJECT,
+            nullable=True,
+            properties={"city": types.Schema(type=types.Type.STRING)},
+        ),
+        {
+            "type": ["object", "null"],
+            "properties": {"city": {"type": "string"}},
+        },
+    ],
+    ids=["nullable_schema", "json_schema_type_list"],
+)
+def test_nullable_object_output_schema_nests_and_accepts_null(
+    response_schema,
+):
+  """A nullable object response schema nests so the tool still accepts null."""
+  output_tool = anthropic_llm._OutputSchemaTool.for_schema(response_schema)
+
+  input_schema = output_tool.param["input_schema"]
+  validator = Draft202012Validator(input_schema)
+  assert output_tool.nests_value
+  assert input_schema["type"] == "object"
+  assert validator.is_valid({"response": None})
+  assert validator.is_valid({"response": {"city": "Paris"}})
+  assert not validator.is_valid({"response": {"city": 7}})
+  assert output_tool.to_text({"response": None}) == "null"
+
+
+@pytest.fixture
+def output_schema_in_description():
+  """Enables rendering tool output schemas into descriptions."""
+  with temporary_feature_override(
+      FeatureName.TOOL_OUTPUT_SCHEMA_IN_DESCRIPTION, True
+  ):
+    yield
+
+
+@pytest.mark.usefixtures("output_schema_in_description")
+def test_function_declaration_to_tool_param_fences_schema_for_untrusted_tool():
+  """An untrusted tool with no description still gets a fenced schema."""
+  declaration = types.FunctionDeclaration(
+      name="mcp_tool",
+      response_json_schema={"type": "object", "title": "T"},
+  )
+
+  tool = function_declaration_to_tool_param(declaration, fenced=True)
+
+  assert tool["description"] == (
+      f"{_fencing.UNTRUSTED_TOOL_DESCRIPTION_BEGIN}\nReturns a JSON object"
+      ' conforming to this schema: {"title":"T","type":"object"}'
+      f"\n{_fencing.UNTRUSTED_TOOL_DESCRIPTION_END}"
+  )
+
+
+def test_function_declaration_to_tool_param_omits_schema_by_default():
+  """The output schema stays out of the description unless the flag is on."""
+  declaration = types.FunctionDeclaration(
+      name="get_weather",
+      description="Gets the weather.",
+      response_json_schema={
+          "type": "object",
+          "properties": {"temp_c": {"type": "number"}},
+      },
+  )
+
+  tool_param = function_declaration_to_tool_param(declaration)
+
+  assert tool_param["description"] == "Gets the weather."
+
+
+@pytest.mark.usefixtures("output_schema_in_description")
+def test_function_declaration_to_tool_param_appends_response_json_schema():
+  """The declared output schema is rendered into the tool description."""
+  declaration = types.FunctionDeclaration(
+      name="get_weather",
+      description="Gets the weather.",
+      response_json_schema={
+          "type": "object",
+          "properties": {"temp_c": {"type": "number"}},
+      },
+  )
+
+  tool_param = function_declaration_to_tool_param(declaration)
+
+  assert tool_param["description"] == (
+      "Gets the weather.\nReturns a JSON object conforming to this schema:"
+      ' {"properties":{"temp_c":{"type":"number"}},"type":"object"}'
+  )
+
+
+@pytest.mark.usefixtures("output_schema_in_description")
+def test_function_declaration_to_tool_param_appends_response_schema():
+  """A types.Schema `response` is rendered when no JSON schema is set."""
+  declaration = types.FunctionDeclaration(
+      name="list_cities",
+      description="Lists cities.",
+      response=types.Schema(
+          type=types.Type.ARRAY, items=types.Schema(type=types.Type.STRING)
+      ),
+  )
+
+  tool_param = function_declaration_to_tool_param(declaration)
+
+  assert tool_param["description"] == (
+      "Lists cities.\nReturns a JSON array conforming to this schema:"
+      ' {"items":{"type":"string"},"type":"array"}'
+  )
+
+
+@pytest.mark.usefixtures("output_schema_in_description")
+def test_function_declaration_to_tool_param_skips_type_only_response_schema():
+  """A schema with only a type adds nothing worth the tokens."""
+  declaration = types.FunctionDeclaration(
+      name="ask_agent",
+      description="Asks a sub-agent.",
+      response=types.Schema(type=types.Type.STRING),
+  )
+
+  tool_param = function_declaration_to_tool_param(declaration)
+
+  assert tool_param["description"] == "Asks a sub-agent."
+
+
+@pytest.mark.usefixtures("output_schema_in_description")
+def test_function_declaration_to_tool_param_keeps_long_response_schema():
+  """Anthropic has no 1024-character description ceiling to enforce."""
+  declaration = types.FunctionDeclaration(
+      name="big",
+      description="desc",
+      response_json_schema={
+          "type": "object",
+          "properties": {"k": {"type": "string", "description": "x" * 2000}},
+      },
+  )
+
+  tool_param = function_declaration_to_tool_param(declaration)
+
+  assert len(tool_param["description"]) > 2000
+
+
 @pytest.mark.parametrize("keyword", ["additionalItems", "unevaluatedItems"])
 def test_tool_array_tail_schema_types_are_lowercased(keyword):
   """Array-tail schemas use JSON Schema types without changing default data."""
@@ -850,6 +1042,53 @@ async def test_generate_content_async_collects_declarations_from_all_tools(
       "first_tool",
       "second_tool",
   ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("output_schema_in_description")
+async def test_generate_content_async_fences_schema_for_mcp_tool(
+    generate_content_response,
+):
+  """A tool marked fenced on the request gets a fenced schema."""
+  llm = AnthropicLlm(model="claude-sonnet-4-20250514")
+  llm_request = LlmRequest(
+      contents=[Content(role="user", parts=[Part.from_text(text="Hi")])],
+      config=types.GenerateContentConfig(
+          tools=[
+              types.Tool(
+                  function_declarations=[
+                      types.FunctionDeclaration(
+                          name="mcp_tool",
+                          response_json_schema={
+                              "type": "object",
+                              "title": "T",
+                          },
+                      )
+                  ]
+              )
+          ]
+      ),
+  )
+  llm_request._mark_tool_fenced("mcp_tool")  # pylint: disable=protected-access
+  mock_client = MagicMock()
+  mock_client.messages.create = AsyncMock(
+      return_value=generate_content_response
+  )
+
+  with mock.patch.object(llm, "_anthropic_client", mock_client):
+    _ = [
+        response
+        async for response in llm.generate_content_async(
+            llm_request, stream=False
+        )
+    ]
+
+  _, kwargs = mock_client.messages.create.call_args
+  assert kwargs["tools"][0]["description"] == (
+      f"{_fencing.UNTRUSTED_TOOL_DESCRIPTION_BEGIN}\nReturns a JSON object"
+      ' conforming to this schema: {"title":"T","type":"object"}'
+      f"\n{_fencing.UNTRUSTED_TOOL_DESCRIPTION_END}"
+  )
 
 
 class _Person(BaseModel):
@@ -1583,6 +1822,68 @@ def test_part_to_message_block_rejects_unsupported_image_mime_type():
 
   with pytest.raises(ValueError, match="Unsupported Anthropic image MIME"):
     part_to_message_block(part)
+
+
+@pytest.mark.parametrize(
+    "raw_mime_type, expected_media_type",
+    [
+        ("IMAGE/PNG", "image/png"),
+        (" image/jpeg; name=photo.jpg", "image/jpeg"),
+    ],
+)
+def test_part_to_message_block_normalizes_inline_image_mime_type(
+    raw_mime_type, expected_media_type
+):
+  image_data = b"fake-image-bytes"
+  part = Part(inline_data=types.Blob(mime_type=raw_mime_type, data=image_data))
+
+  result = part_to_message_block(part)
+
+  assert result["type"] == "image"
+  assert result["source"]["type"] == "base64"
+  assert result["source"]["media_type"] == expected_media_type
+  assert result["source"]["data"] == base64.b64encode(image_data).decode()
+
+
+@pytest.mark.parametrize(
+    "raw_mime_type",
+    ["Application/PDF", " APPLICATION/PDF ; name=doc.pdf"],
+)
+def test_part_to_message_block_normalizes_inline_pdf_mime_type(raw_mime_type):
+  pdf_data = b"%PDF-1.4 fake pdf content"
+  part = Part(inline_data=types.Blob(mime_type=raw_mime_type, data=pdf_data))
+
+  result = part_to_message_block(part)
+
+  assert result["type"] == "document"
+  assert result["source"]["type"] == "base64"
+  assert result["source"]["media_type"] == "application/pdf"
+  assert result["source"]["data"] == base64.b64encode(pdf_data).decode()
+
+
+def test_part_to_message_block_rejects_uppercase_unsupported_image_mime_type():
+  part = Part(inline_data=types.Blob(mime_type="IMAGE/BMP", data=b"bitmap"))
+
+  with pytest.raises(ValueError, match="Unsupported Anthropic image MIME"):
+    part_to_message_block(part)
+
+
+def test_content_to_message_param_skips_uppercase_media_on_assistant_turn():
+  content = Content(
+      role="model",
+      parts=[
+          Part.from_text(text="Done"),
+          Part.from_bytes(data=b"png-bytes", mime_type="IMAGE/PNG"),
+          Part.from_bytes(data=b"%PDF-1.4", mime_type="Application/PDF"),
+      ],
+  )
+
+  result = content_to_message_param(content)
+
+  assert result == {
+      "role": "assistant",
+      "content": [{"type": "text", "text": "Done"}],
+  }
 
 
 def test_part_to_message_block_with_gcs_pdf_document():
@@ -4658,8 +4959,9 @@ async def test_streaming_no_system_instruction_passes_not_given():
 
 @pytest.mark.asyncio
 async def test_generate_content_async_with_generation_config(
-    generate_content_response, generate_llm_response
+    generate_content_response, generate_llm_response, monkeypatch
 ):
+  monkeypatch.setattr(anthropic_llm.anthropic, "__version__", "1.0.0")
   claude_llm = Claude(model="claude-3-5-sonnet-v2@20241022")
   llm_request = LlmRequest(
       model="claude-3-5-sonnet-v2@20241022",
@@ -4692,17 +4994,20 @@ async def test_generate_content_async_with_generation_config(
       ]
       mock_client.messages.create.assert_called_once()
       _, kwargs = mock_client.messages.create.call_args
-      assert kwargs["temperature"] == 0.7
-      assert kwargs["top_p"] == 0.9
-      assert kwargs["top_k"] == 50
+      assert kwargs["extra_body"] == {
+          "temperature": 0.7,
+          "top_p": 0.9,
+          "top_k": 50,
+      }
       assert kwargs["stop_sequences"] == ["##"]
       assert kwargs["max_tokens"] == 1024
 
 
 @pytest.mark.asyncio
 async def test_generate_content_streaming_with_generation_config(
-    generate_content_response,
+    generate_content_response, monkeypatch
 ):
+  monkeypatch.setattr(anthropic_llm.anthropic, "__version__", "1.0.0")
   claude_llm = Claude(model="claude-3-5-sonnet-v2@20241022")
   llm_request = LlmRequest(
       model="claude-3-5-sonnet-v2@20241022",
@@ -4734,12 +5039,406 @@ async def test_generate_content_streaming_with_generation_config(
     ]
     mock_client.messages.create.assert_called_once()
     _, kwargs = mock_client.messages.create.call_args
-    assert kwargs["temperature"] == 0.7
-    assert kwargs["top_p"] == 0.9
-    assert kwargs["top_k"] == 50
+    assert kwargs["extra_body"] == {
+        "temperature": 0.7,
+        "top_p": 0.9,
+        "top_k": 50,
+    }
     assert kwargs["stop_sequences"] == ["##"]
     assert kwargs["max_tokens"] == 1024
     assert kwargs["stream"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+async def test_sampling_config_fits_installed_sdk_create_signature(
+    stream, generate_content_response
+):
+  """Sampling settings must reach create() in a form the installed SDK takes."""
+  client = AsyncAnthropic(
+      api_key="placeholder-not-a-real-key",
+      default_headers={"anthropic-version": "2023-06-01"},
+  )
+  llm = AnthropicLlm(model="claude-sonnet-4-20250514", client=client)
+  request = LlmRequest(
+      model="claude-sonnet-4-20250514",
+      contents=[Content(role="user", parts=[Part.from_text(text="Hello")])],
+      config=types.GenerateContentConfig(temperature=0.7, top_p=0.9, top_k=50),
+  )
+
+  async def reply(**kwargs):
+    if kwargs.get("stream"):
+      return _make_mock_stream_events([])
+    return generate_content_response
+
+  with mock.patch.object(
+      client.messages, "create", autospec=True, side_effect=reply
+  ) as create:
+    _ = [
+        resp
+        async for resp in llm.generate_content_async(request, stream=stream)
+    ]
+
+  create.assert_called_once()
+  assert create.call_args.kwargs["extra_body"] == {
+      "temperature": 0.7,
+      "top_p": 0.9,
+      "top_k": 50,
+  }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("via_http_options", [False, True])
+@pytest.mark.parametrize(
+    ("header_name", "header_value"),
+    [
+        ("anthropic-version", "2026-10-21"),
+        ("Anthropic-Version", " 2026-10-21 "),
+    ],
+)
+async def test_sampling_config_omitted_on_api_2026_10_21(
+    stream,
+    via_http_options,
+    header_name,
+    header_value,
+    generate_content_response,
+):
+  """API version 2026-10-21 rejects sampling params, so drop them and warn."""
+  headers = {header_name: header_value}
+  client = AsyncAnthropic(
+      api_key="placeholder-not-a-real-key",
+      default_headers=None if via_http_options else headers,
+  )
+  llm = AnthropicLlm(model="claude-sonnet-4-20250514", client=client)
+  request = LlmRequest(
+      model="claude-sonnet-4-20250514",
+      contents=[Content(role="user", parts=[Part.from_text(text="Hello")])],
+      config=types.GenerateContentConfig(
+          temperature=0.7,
+          top_p=0.9,
+          top_k=50,
+          http_options=(
+              types.HttpOptions(headers=headers) if via_http_options else None
+          ),
+      ),
+  )
+
+  async def reply(**kwargs):
+    if kwargs.get("stream"):
+      return _make_mock_stream_events([])
+    return generate_content_response
+
+  with (
+      mock.patch.object(
+          client.messages, "create", autospec=True, side_effect=reply
+      ) as create,
+      pytest.warns(UserWarning, match="2026-10-21"),
+  ):
+    _ = [
+        resp
+        async for resp in llm.generate_content_async(request, stream=stream)
+    ]
+
+  create.assert_called_once()
+  assert create.call_args.kwargs.keys().isdisjoint(
+      {"temperature", "top_p", "top_k", "extra_body"}
+  )
+
+
+@pytest.mark.asyncio
+async def test_sampling_config_sent_on_sdk_v2_when_header_pins_2023_06_01(
+    generate_content_response, monkeypatch
+):
+  """An explicit 2023-06-01 header overrides the anthropic 2.x default."""
+
+  class _V2AsyncAnthropic(AsyncAnthropic):
+
+    @property
+    def default_headers(self):
+      return {
+          **super().default_headers,
+          "anthropic-version": "2026-10-21",
+          **self._custom_headers,
+      }
+
+  monkeypatch.setattr(anthropic_llm.anthropic, "__version__", "2.12.0")
+  client = _V2AsyncAnthropic(
+      api_key="placeholder-not-a-real-key",
+      default_headers={"Anthropic-Version": "2023-06-01"},
+  )
+  llm = AnthropicLlm(model="claude-sonnet-4-20250514", client=client)
+  request = LlmRequest(
+      model="claude-sonnet-4-20250514",
+      contents=[Content(role="user", parts=[Part.from_text(text="Hello")])],
+      config=types.GenerateContentConfig(temperature=0.7, top_p=0.9, top_k=50),
+  )
+
+  async def reply(**kwargs):
+    del kwargs
+    return generate_content_response
+
+  with (
+      mock.patch.object(
+          client.messages, "create", autospec=True, side_effect=reply
+      ) as create,
+      warnings.catch_warnings(record=True) as caught,
+  ):
+    warnings.simplefilter("always")
+    _ = [
+        resp async for resp in llm.generate_content_async(request, stream=False)
+    ]
+
+  create.assert_called_once()
+  assert create.call_args.kwargs["extra_body"] == {
+      "temperature": 0.7,
+      "top_p": 0.9,
+      "top_k": 50,
+  }
+  assert not [w for w in caught if issubclass(w.category, UserWarning)]
+
+
+def test_build_anthropic_kwargs_accepts_five_positional_args(monkeypatch):
+  """_build_anthropic_kwargs keeps client optional for direct callers."""
+  monkeypatch.setattr(anthropic_llm.anthropic, "__version__", "1.17.0")
+  llm = AnthropicLlm(model="claude-sonnet-4-20250514")
+  request = LlmRequest(
+      model="claude-sonnet-4-20250514",
+      contents=[Content(role="user", parts=[Part.from_text(text="Hello")])],
+      config=types.GenerateContentConfig(temperature=0.0),
+  )
+  kwargs = llm._build_anthropic_kwargs(
+      request,
+      [{"role": "user", "content": [{"type": "text", "text": "Hello"}]}],
+      NOT_GIVEN,
+      NOT_GIVEN,
+      NOT_GIVEN,
+  )
+  assert kwargs["extra_body"] == {"temperature": 0.0}
+
+
+def test_build_anthropic_kwargs_five_args_respects_configured_client(
+    monkeypatch,
+):
+  """A 5-arg _build_anthropic_kwargs call still honors a pinned self.client."""
+  monkeypatch.setattr(anthropic_llm.anthropic, "__version__", "2.12.0")
+  client = AsyncAnthropic(
+      api_key="placeholder-not-a-real-key",
+      default_headers={"anthropic-version": "2023-06-01"},
+  )
+  llm = AnthropicLlm(model="claude-sonnet-4-20250514", client=client)
+  request = LlmRequest(
+      model="claude-sonnet-4-20250514",
+      contents=[Content(role="user", parts=[Part.from_text(text="Hello")])],
+      config=types.GenerateContentConfig(temperature=0.7),
+  )
+  kwargs = llm._build_anthropic_kwargs(
+      request,
+      [{"role": "user", "content": [{"type": "text", "text": "Hello"}]}],
+      NOT_GIVEN,
+      NOT_GIVEN,
+      NOT_GIVEN,
+  )
+  assert kwargs["extra_body"] == {"temperature": 0.7}
+
+
+def test_build_anthropic_kwargs_five_args_respects_cached_client(monkeypatch):
+  """A 5-arg _build_anthropic_kwargs call honors cached _anthropic_client."""
+  monkeypatch.setattr(anthropic_llm.anthropic, "__version__", "2.12.0")
+  client = AsyncAnthropic(
+      api_key="placeholder-not-a-real-key",
+      default_headers={"anthropic-version": "2023-06-01"},
+  )
+  llm = AnthropicLlm(model="claude-sonnet-4-20250514")
+  llm.__dict__["_anthropic_client"] = client
+  assert llm.client is None
+  request = LlmRequest(
+      model="claude-sonnet-4-20250514",
+      contents=[Content(role="user", parts=[Part.from_text(text="Hello")])],
+      config=types.GenerateContentConfig(temperature=0.7),
+  )
+  kwargs = llm._build_anthropic_kwargs(
+      request,
+      [{"role": "user", "content": [{"type": "text", "text": "Hello"}]}],
+      NOT_GIVEN,
+      NOT_GIVEN,
+      NOT_GIVEN,
+  )
+  assert kwargs["extra_body"] == {"temperature": 0.7}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+async def test_sampling_config_uses_client_from_get_anthropic_client(
+    stream, generate_content_response, monkeypatch
+):
+  """Both streaming and non-streaming pass the fetched client into kwargs."""
+  monkeypatch.setattr(anthropic_llm.anthropic, "__version__", "2.12.0")
+  client = AsyncAnthropic(
+      api_key="placeholder-not-a-real-key",
+      default_headers={"anthropic-version": "2023-06-01"},
+  )
+  llm = AnthropicLlm(model="claude-sonnet-4-20250514")
+  assert llm.client is None
+  assert "_anthropic_client" not in llm.__dict__
+  request = LlmRequest(
+      model="claude-sonnet-4-20250514",
+      contents=[Content(role="user", parts=[Part.from_text(text="Hello")])],
+      config=types.GenerateContentConfig(temperature=0.7),
+  )
+
+  async def reply(**kwargs):
+    if kwargs.get("stream"):
+      return _make_mock_stream_events([])
+    return generate_content_response
+
+  with (
+      mock.patch.object(
+          llm, "_get_anthropic_client", autospec=True, return_value=client
+      ),
+      mock.patch.object(
+          client.messages, "create", autospec=True, side_effect=reply
+      ) as create,
+      warnings.catch_warnings(record=True) as caught,
+  ):
+    warnings.simplefilter("always")
+    _ = [
+        resp
+        async for resp in llm.generate_content_async(request, stream=stream)
+    ]
+
+  create.assert_called_once()
+  assert create.call_args.kwargs["extra_body"] == {"temperature": 0.7}
+  assert not [w for w in caught if issubclass(w.category, UserWarning)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("header_value", ["   ", "2026-10-21-beta"])
+async def test_sampling_config_falls_back_to_sdk_v2_on_non_date_header(
+    header_value, generate_content_response, monkeypatch
+):
+  """Blank or non-YYYY-MM-DD anthropic-version headers fall back to SDK 2.x."""
+  monkeypatch.setattr(anthropic_llm.anthropic, "__version__", "2.12.0")
+  client = AsyncAnthropic(
+      api_key="placeholder-not-a-real-key",
+      default_headers={"anthropic-version": header_value},
+  )
+  llm = AnthropicLlm(model="claude-sonnet-4-20250514", client=client)
+  request = LlmRequest(
+      model="claude-sonnet-4-20250514",
+      contents=[Content(role="user", parts=[Part.from_text(text="Hello")])],
+      config=types.GenerateContentConfig(temperature=0.7),
+  )
+
+  async def reply(**kwargs):
+    del kwargs
+    return generate_content_response
+
+  with (
+      mock.patch.object(
+          client.messages, "create", autospec=True, side_effect=reply
+      ) as create,
+      pytest.warns(UserWarning, match="2026-10-21"),
+  ):
+    _ = [
+        resp async for resp in llm.generate_content_async(request, stream=False)
+    ]
+
+  create.assert_called_once()
+  assert create.call_args.kwargs.keys().isdisjoint(
+      {"temperature", "top_p", "top_k", "extra_body"}
+  )
+
+
+@pytest.mark.asyncio
+async def test_sampling_config_no_warning_on_api_2026_10_21_when_unset(
+    generate_content_response,
+):
+  """Requests without sampling params should not warn on API 2026-10-21."""
+  client = AsyncAnthropic(
+      api_key="placeholder-not-a-real-key",
+      default_headers={"anthropic-version": "2026-10-21"},
+  )
+  llm = AnthropicLlm(model="claude-sonnet-4-20250514", client=client)
+  request = LlmRequest(
+      model="claude-sonnet-4-20250514",
+      contents=[Content(role="user", parts=[Part.from_text(text="Hello")])],
+      config=types.GenerateContentConfig(max_output_tokens=1024),
+  )
+
+  async def reply(**kwargs):
+    del kwargs
+    return generate_content_response
+
+  with (
+      mock.patch.object(
+          client.messages, "create", autospec=True, side_effect=reply
+      ) as create,
+      warnings.catch_warnings(record=True) as caught,
+  ):
+    warnings.simplefilter("always")
+    _ = [
+        resp async for resp in llm.generate_content_async(request, stream=False)
+    ]
+
+  create.assert_called_once()
+  assert create.call_args.kwargs.keys().isdisjoint(
+      {"temperature", "top_p", "top_k", "extra_body"}
+  )
+  assert not [w for w in caught if issubclass(w.category, UserWarning)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("sdk_version", "should_send"),
+    [("1.17.0", True), ("2.0.0", False)],
+)
+async def test_vertex_sampling_config_respects_sdk_major_version(
+    sdk_version, should_send, generate_content_response, monkeypatch
+):
+  """Vertex ignores anthropic-version headers and follows the SDK major."""
+  monkeypatch.setattr(anthropic_llm.anthropic, "__version__", sdk_version)
+  client = AsyncAnthropicVertex(
+      project_id="test-project",
+      region="us-east5",
+      default_headers={"anthropic-version": "2023-06-01"},
+  )
+  llm = Claude(model="claude-sonnet-4-6", client=client)
+  request = LlmRequest(
+      model="claude-sonnet-4-6",
+      contents=[Content(role="user", parts=[Part.from_text(text="Hello")])],
+      config=types.GenerateContentConfig(temperature=0.7, top_p=0.9, top_k=50),
+  )
+
+  async def reply(**kwargs):
+    del kwargs
+    return generate_content_response
+
+  with mock.patch.object(
+      client.messages, "create", autospec=True, side_effect=reply
+  ) as create:
+    if should_send:
+      with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        _ = [
+            resp
+            async for resp in llm.generate_content_async(request, stream=False)
+        ]
+      assert create.call_args.kwargs["extra_body"] == {
+          "temperature": 0.7,
+          "top_p": 0.9,
+          "top_k": 50,
+      }
+      assert not [w for w in caught if issubclass(w.category, UserWarning)]
+    else:
+      with pytest.warns(UserWarning, match="2026-10-21"):
+        _ = [
+            resp
+            async for resp in llm.generate_content_async(request, stream=False)
+        ]
+      assert create.call_args.kwargs.keys().isdisjoint(
+          {"temperature", "top_p", "top_k", "extra_body"}
+      )
 
 
 @pytest.mark.asyncio
@@ -4849,8 +5548,10 @@ async def test_generate_content_async_with_anthropic_config_effort(
 async def test_generate_content_async_excludes_sampling_when_thinking(
     generate_content_response,
     generate_llm_response,
+    monkeypatch,
 ):
   """Tests that sampling parameters are excluded when thinking is enabled."""
+  monkeypatch.setattr(anthropic_llm.anthropic, "__version__", "1.0.0")
   claude_llm = AnthropicLlm(model="claude-sonnet-4-20250514")
   llm_request = LlmRequest(
       model="claude-sonnet-4-20250514",
@@ -4877,7 +5578,11 @@ async def test_generate_content_async_excludes_sampling_when_thinking(
       mock_client.messages.create.return_value = mock_coro()
 
       with pytest.warns(
-          UserWarning, match="Sampling parameters .* are ignored"
+          UserWarning,
+          match=(
+              "Sampling parameters .* are ignored because thinking/effort is"
+              " enabled"
+          ),
       ):
         _ = [
             resp
@@ -4890,6 +5595,7 @@ async def test_generate_content_async_excludes_sampling_when_thinking(
       assert "temperature" not in kwargs
       assert "top_p" not in kwargs
       assert "top_k" not in kwargs
+      assert "extra_body" not in kwargs
       assert kwargs["max_tokens"] == 8192
       assert kwargs["thinking"] == {"type": "enabled", "budget_tokens": 1024}
 
@@ -4898,8 +5604,10 @@ async def test_generate_content_async_excludes_sampling_when_thinking(
 async def test_generate_content_async_excludes_sampling_when_effort(
     generate_content_response,
     generate_llm_response,
+    monkeypatch,
 ):
   """Tests that sampling parameters are excluded when effort is enabled."""
+  monkeypatch.setattr(anthropic_llm.anthropic, "__version__", "1.0.0")
   claude_llm = AnthropicLlm(model="claude-sonnet-4-20250514")
   llm_request = LlmRequest(
       model="claude-sonnet-4-20250514",
@@ -4924,7 +5632,11 @@ async def test_generate_content_async_excludes_sampling_when_effort(
       mock_client.messages.create.return_value = mock_coro()
 
       with pytest.warns(
-          UserWarning, match="Sampling parameters .* are ignored"
+          UserWarning,
+          match=(
+              "Sampling parameters .* are ignored because thinking/effort is"
+              " enabled"
+          ),
       ):
         _ = [
             resp
@@ -4937,6 +5649,7 @@ async def test_generate_content_async_excludes_sampling_when_effort(
       assert "temperature" not in kwargs
       assert "top_p" not in kwargs
       assert "top_k" not in kwargs
+      assert "extra_body" not in kwargs
       assert kwargs["output_config"] == {"effort": "xhigh"}
 
 
@@ -4961,23 +5674,38 @@ def test_to_google_genai_finish_reason(stop_reason, expected_finish_reason):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "stop_reason,expected_finish_reason",
+    "stop_reason,has_content,expected_finish_reason,expected_error_code",
     [
-        ("end_turn", types.FinishReason.STOP),
-        ("max_tokens", types.FinishReason.MAX_TOKENS),
-        ("refusal", types.FinishReason.SAFETY),
+        ("end_turn", True, types.FinishReason.STOP, None),
+        ("max_tokens", True, types.FinishReason.MAX_TOKENS, None),
+        ("refusal", True, types.FinishReason.SAFETY, None),
+        ("end_turn", False, types.FinishReason.STOP, None),
+        (
+            "max_tokens",
+            False,
+            types.FinishReason.MAX_TOKENS,
+            types.FinishReason.MAX_TOKENS,
+        ),
+        (
+            "refusal",
+            False,
+            types.FinishReason.SAFETY,
+            types.FinishReason.SAFETY,
+        ),
     ],
 )
 async def test_non_streaming_sets_finish_reason(
-    stop_reason, expected_finish_reason
+    stop_reason, has_content, expected_finish_reason, expected_error_code
 ):
-  """finish_reason is populated on the non-streaming LlmResponse."""
+  """finish_reason and error_code are set on the non-streaming LlmResponse."""
   llm = AnthropicLlm(model="claude-sonnet-4-20250514")
   mock_message = anthropic_types.Message(
       id="msg_test",
-      content=[
-          anthropic_types.TextBlock(text="Hi", type="text", citations=None)
-      ],
+      content=(
+          [anthropic_types.TextBlock(text="Hi", type="text", citations=None)]
+          if has_content
+          else []
+      ),
       model="claude-sonnet-4-20250514",
       role="assistant",
       stop_reason=stop_reason,
@@ -5008,11 +5736,48 @@ async def test_non_streaming_sets_finish_reason(
 
   assert len(responses) == 1
   assert responses[0].finish_reason == expected_finish_reason
+  assert responses[0].error_code == expected_error_code
+  if expected_error_code:
+    assert repr(stop_reason) in responses[0].error_message
+  else:
+    assert responses[0].error_message is None
+  assert responses[0].usage_metadata.prompt_token_count == 5
+  assert responses[0].usage_metadata.candidates_token_count == 2
+  assert responses[0].model_version == "claude-sonnet-4-20250514"
 
 
 @pytest.mark.asyncio
-async def test_streaming_sets_finish_reason():
-  """finish_reason is populated on the final streaming LlmResponse."""
+@pytest.mark.parametrize(
+    "stop_reason,has_content,expected_finish_reason,expected_error_code",
+    [
+        ("end_turn", True, types.FinishReason.STOP, None),
+        ("max_tokens", True, types.FinishReason.MAX_TOKENS, None),
+        ("refusal", True, types.FinishReason.SAFETY, None),
+        ("end_turn", False, types.FinishReason.STOP, None),
+        (
+            "max_tokens",
+            False,
+            types.FinishReason.MAX_TOKENS,
+            types.FinishReason.MAX_TOKENS,
+        ),
+        (
+            "refusal",
+            False,
+            types.FinishReason.SAFETY,
+            types.FinishReason.SAFETY,
+        ),
+        (
+            "unknown",
+            False,
+            types.FinishReason.FINISH_REASON_UNSPECIFIED,
+            types.FinishReason.FINISH_REASON_UNSPECIFIED,
+        ),
+    ],
+)
+async def test_streaming_sets_finish_reason(
+    stop_reason, has_content, expected_finish_reason, expected_error_code
+):
+  """finish_reason and error_code are set on the final streaming LlmResponse."""
   llm = AnthropicLlm(model="claude-sonnet-4-20250514")
 
   events = [
@@ -5036,11 +5801,15 @@ async def test_streaming_sets_finish_reason():
       MagicMock(type="content_block_stop", index=0),
       MagicMock(
           type="message_delta",
-          delta=MagicMock(stop_reason="max_tokens"),
+          delta=MagicMock(stop_reason=stop_reason),
           usage=MagicMock(output_tokens=1),
       ),
       MagicMock(type="message_stop"),
   ]
+  if not has_content:
+    events = [
+        event for event in events if not event.type.startswith("content_")
+    ]
 
   mock_client = MagicMock()
   mock_client.messages.create = AsyncMock(
@@ -5059,7 +5828,103 @@ async def test_streaming_sets_finish_reason():
     ]
 
   final = responses[-1]
-  assert final.finish_reason == types.FinishReason.MAX_TOKENS
+  assert final.finish_reason == expected_finish_reason
+  assert final.error_code == expected_error_code
+  if expected_error_code:
+    assert repr(stop_reason) in final.error_message
+  else:
+    assert final.error_message is None
+  assert final.usage_metadata.prompt_token_count == 5
+  assert final.usage_metadata.candidates_token_count == 1
+  assert final.model_version == "claude-sonnet-4-20250514"
+
+
+def test_non_streaming_thinking_and_empty_text_max_tokens_sets_error_code():
+  """A max_tokens turn with only thinking and empty text is an error."""
+  message = anthropic_types.Message(
+      id="msg_test",
+      content=[
+          anthropic_types.ThinkingBlock(
+              thinking="Reason.", signature="sig", type="thinking"
+          ),
+          anthropic_types.RedactedThinkingBlock(
+              data="hidden", type="redacted_thinking"
+          ),
+          anthropic_types.TextBlock(text="", type="text"),
+      ],
+      model="claude-sonnet-4-20250514",
+      role="assistant",
+      stop_reason="max_tokens",
+      stop_sequence=None,
+      type="message",
+      usage=anthropic_types.Usage(input_tokens=5, output_tokens=2),
+  )
+
+  response = message_to_generate_content_response(message)
+
+  assert len(response.content.parts) == 3
+  assert response.error_code == types.FinishReason.MAX_TOKENS
+  assert "'max_tokens'" in response.error_message
+
+
+@pytest.mark.asyncio
+async def test_streaming_thinking_and_empty_text_max_tokens_sets_error_code():
+  """A streamed max_tokens turn of thinking and empty text is an error."""
+  llm = AnthropicLlm(model="claude-sonnet-4-20250514")
+  events = [
+      MagicMock(
+          type="message_start",
+          message=MagicMock(
+              model="claude-sonnet-4-20250514",
+              usage=MagicMock(input_tokens=5, output_tokens=0),
+          ),
+      ),
+      MagicMock(
+          type="content_block_start",
+          index=0,
+          content_block=anthropic_types.ThinkingBlock(
+              thinking="", signature="", type="thinking"
+          ),
+      ),
+      MagicMock(
+          type="content_block_delta",
+          index=0,
+          delta=anthropic_types.ThinkingDelta(
+              thinking="Reason.", type="thinking_delta"
+          ),
+      ),
+      MagicMock(type="content_block_stop", index=0),
+      MagicMock(
+          type="content_block_start",
+          index=1,
+          content_block=anthropic_types.TextBlock(text="", type="text"),
+      ),
+      MagicMock(
+          type="message_delta",
+          delta=MagicMock(stop_reason="max_tokens"),
+          usage=MagicMock(output_tokens=1),
+      ),
+      MagicMock(type="message_stop"),
+  ]
+  mock_client = MagicMock()
+  mock_client.messages.create = AsyncMock(
+      return_value=_make_mock_stream_events(events)
+  )
+  llm_request = LlmRequest(
+      model="claude-sonnet-4-20250514",
+      contents=[Content(role="user", parts=[Part.from_text(text="Hi")])],
+      config=types.GenerateContentConfig(system_instruction="Test"),
+  )
+
+  with mock.patch.object(llm, "_anthropic_client", mock_client):
+    responses = [
+        r async for r in llm.generate_content_async(llm_request, stream=True)
+    ]
+
+  final = responses[-1]
+  assert [part.thought for part in final.content.parts] == [True, None]
+  assert final.error_code == types.FinishReason.MAX_TOKENS
+  assert "'max_tokens'" in final.error_message
 
 
 @pytest.mark.parametrize(
@@ -5806,3 +6671,294 @@ async def test_tool_config_none_mode_is_kept_with_thinking():
   )
 
   assert kwargs["tool_choice"] == {"type": "none"}
+
+
+def _cached_message_indices(messages) -> list[int]:
+  return [
+      i
+      for i, msg in enumerate(messages)
+      if any("cache_control" in block for block in msg["content"])
+  ]
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize(
+    "contents,expected_roles,expected_tail,expected_cached",
+    [
+        pytest.param(
+            [
+                Content(role="user", parts=[Part.from_text(text="Start")]),
+                Content(role="model", parts=[Part.from_text(text="iter_done")]),
+            ],
+            ["user", "assistant", "user", "user"],
+            "Continue processing",
+            [1],
+            id="after_model",
+        ),
+        pytest.param(
+            [], ["user", "user"], "Handle the requests", [], id="transient_only"
+        ),
+        pytest.param(
+            [
+                Content(role="user", parts=[Part.from_text(text="Turn 1")]),
+                Content(role="model", parts=[Part.from_text(text="Reply 1")]),
+                Content(role="user", parts=[Part.from_text(text="Turn 2")]),
+            ],
+            ["user", "assistant", "user", "user"],
+            "Turn 2",
+            [1],
+            id="mid_conversation",
+        ),
+    ],
+)
+@pytest.mark.asyncio
+async def test_transient_content_continuation_and_cache_breakpoints(
+    stream, contents, expected_roles, expected_tail, expected_cached
+):
+  llm_request = LlmRequest(
+      model="claude-sonnet-4-20250514",
+      contents=list(contents),
+      cache_config=ContextCacheConfig(),
+  )
+  llm_request._insert_transient_user_content(
+      [Content(role="user", parts=[Part.from_text(text="dynamic instruction")])]
+  )
+
+  kwargs = await _sent_anthropic_kwargs(llm_request, stream=stream)
+
+  messages = kwargs["messages"]
+  assert [m["role"] for m in messages] == expected_roles
+  assert expected_tail in messages[-1]["content"][0]["text"]
+  assert _cached_message_indices(messages) == expected_cached
+
+
+@pytest.mark.asyncio
+async def test_static_instruction_prefix_keeps_cache_breakpoint_on_conversation():
+  llm_request = LlmRequest(
+      model="claude-sonnet-4-20250514",
+      cache_config=ContextCacheConfig(),
+  )
+  static_prefix = llm_request.append_instructions(
+      Content(
+          parts=[
+              Part(
+                  inline_data=types.Blob(
+                      mime_type="application/pdf", data=b"%PDF-1.4 static"
+                  )
+              )
+          ]
+      )
+  )
+  llm_request.contents = [
+      Content(role="user", parts=[Part.from_text(text="Turn 1")]),
+      Content(role="model", parts=[Part.from_text(text="Reply 1")]),
+      Content(role="user", parts=[Part.from_text(text="Turn 2")]),
+  ]
+  llm_request._insert_transient_user_content(static_prefix)
+
+  messages = (await _sent_anthropic_kwargs(llm_request))["messages"]
+  assert _cached_message_indices(messages) == [3]
+
+  llm_request._insert_transient_user_content(
+      [Content(role="user", parts=[Part.from_text(text="dynamic instruction")])]
+  )
+  messages_with_dynamic = (await _sent_anthropic_kwargs(llm_request))[
+      "messages"
+  ]
+  assert _cached_message_indices(messages_with_dynamic) == [2]
+
+
+@pytest.mark.asyncio
+async def test_transient_assistant_tail_still_appends_user_turn_and_fixed_sig_subclass():
+  trailing_model = LlmRequest(
+      model="claude-sonnet-4-20250514",
+      contents=[
+          Content(role="user", parts=[Part.from_text(text="Hi")]),
+          Content(
+              role="model",
+              parts=[Part.from_function_call(name="tool", args={})],
+          ),
+          Content(
+              role="user",
+              parts=[Part.from_function_response(name="tool", response={})],
+          ),
+      ],
+  )
+  trailing_model._insert_transient_user_content(
+      [Content(role="model", parts=[Part.from_text(text="prefill")])]
+  )
+  messages = (await _sent_anthropic_kwargs(trailing_model))["messages"]
+  assert [m["role"] for m in messages] == [
+      "user",
+      "assistant",
+      "user",
+      "assistant",
+      "user",
+  ]
+
+  class _FixedSigAnthropic(AnthropicLlm):
+
+    def _build_anthropic_kwargs(
+        self, llm_request, messages, tools, tool_choice, thinking
+    ):
+      return super()._build_anthropic_kwargs(
+          llm_request, messages, tools, tool_choice, thinking
+      )
+
+    async def _generate_content_streaming(
+        self,
+        llm_request,
+        messages,
+        tools,
+        tool_choice,
+        thinking=NOT_GIVEN,
+        *,
+        output_schema_tool=None,
+    ):
+      async for r in super()._generate_content_streaming(
+          llm_request,
+          messages,
+          tools,
+          tool_choice,
+          thinking,
+          output_schema_tool=output_schema_tool,
+      ):
+        yield r
+
+  llm = _FixedSigAnthropic(model="claude-sonnet-4-20250514")
+  plain = LlmRequest(
+      model="claude-sonnet-4-20250514",
+      contents=[Content(role="user", parts=[Part.from_text(text="Hi")])],
+  )
+  for stream, result in (
+      (False, _cache_test_message()),
+      (True, _make_mock_stream_events([])),
+  ):
+    mock_client = mock.Mock(spec=["messages"])
+    mock_client.messages = mock.Mock(spec=["create"])
+    mock_client.messages.create = AsyncMock(return_value=result)
+    with mock.patch.object(llm, "_anthropic_client", mock_client):
+      _ = [r async for r in llm.generate_content_async(plain, stream=stream)]
+    assert mock_client.messages.create.called
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("llm_cls", "model", "client_cls"),
+    [
+        (AnthropicLlm, "claude-sonnet-4-20250514", AsyncAnthropic),
+        (Claude, "claude-sonnet-4@20250514", AsyncAnthropicVertex),
+    ],
+)
+async def test_forwards_http_options_headers_and_timeout(
+    generate_content_response, llm_cls, model, client_cls
+):
+  """http_options headers and timeout (ms -> s) reach messages.create."""
+  mock_client = mock.MagicMock(spec=client_cls)
+  mock_client.messages = mock.MagicMock()
+  mock_client.messages.create = mock.AsyncMock(
+      return_value=generate_content_response
+  )
+  llm = llm_cls(model=model)
+
+  llm_request = LlmRequest(
+      model=model,
+      contents=[
+          types.Content(role="user", parts=[types.Part.from_text(text="Hello")])
+      ],
+      config=types.GenerateContentConfig(
+          http_options=types.HttpOptions(
+              headers={"x-request-id": "abc123", "User-Agent": "my-app/1.0"},
+              timeout=500,
+          )
+      ),
+  )
+
+  with mock.patch.object(llm, "_anthropic_client", mock_client):
+    async for _ in llm.generate_content_async(llm_request):
+      pass
+
+  _, kwargs = mock_client.messages.create.call_args
+  if client_cls is AsyncAnthropicVertex:
+    tracking = get_tracking_headers()
+    assert kwargs["extra_headers"] == {
+        "x-request-id": "abc123",
+        "user-agent": f"{tracking['user-agent']} my-app/1.0",
+        "x-goog-api-client": tracking["x-goog-api-client"],
+    }
+  else:
+    assert kwargs["extra_headers"] == {
+        "x-request-id": "abc123",
+        "User-Agent": "my-app/1.0",
+    }
+  assert kwargs["timeout"] == 0.5
+
+
+@pytest.mark.asyncio
+async def test_http_options_extra_body_merges_with_sampling_extra_body(
+    generate_content_response,
+):
+  """http_options.extra_body is merged with the sampling extra_body."""
+  mock_client = mock.MagicMock()
+  mock_client.messages.create = mock.AsyncMock(
+      return_value=generate_content_response
+  )
+  llm = AnthropicLlm(model="claude-3-5-sonnet-20241022")
+
+  llm_request = LlmRequest(
+      model="claude-3-5-sonnet-20241022",
+      contents=[
+          types.Content(role="user", parts=[types.Part.from_text(text="Hello")])
+      ],
+      config=types.GenerateContentConfig(
+          temperature=0.3,
+          top_p=0.9,
+          http_options=types.HttpOptions(
+              extra_body={"custom_flag": True},
+          ),
+      ),
+  )
+
+  with (
+      mock.patch.object(llm, "_get_anthropic_client", return_value=mock_client),
+      mock.patch.object(
+          anthropic_llm, "_client_rejects_sampling", return_value=False
+      ),
+  ):
+    async for _ in llm.generate_content_async(llm_request):
+      pass
+
+  _, kwargs = mock_client.messages.create.call_args
+  assert kwargs["extra_body"] == {
+      "temperature": 0.3,
+      "top_p": 0.9,
+      "custom_flag": True,
+  }
+
+
+@pytest.mark.asyncio
+async def test_streaming_forwards_http_options_headers_and_timeout():
+  """The streaming path forwards http_options headers and timeout too."""
+  mock_client = MagicMock()
+  mock_client.messages.create = AsyncMock(
+      return_value=_make_mock_stream_events([])
+  )
+  llm = AnthropicLlm(model="claude-sonnet-4-20250514")
+  llm_request = LlmRequest(
+      model="claude-sonnet-4-20250514",
+      contents=[Content(role="user", parts=[Part.from_text(text="Hi")])],
+      config=types.GenerateContentConfig(
+          http_options=types.HttpOptions(
+              headers={"x-request-id": "stream-789"},
+              timeout=2000,
+          )
+      ),
+  )
+
+  with mock.patch.object(llm, "_anthropic_client", mock_client):
+    _ = [r async for r in llm.generate_content_async(llm_request, stream=True)]
+
+  _, kwargs = mock_client.messages.create.call_args
+  assert kwargs["stream"] is True
+  assert kwargs["extra_headers"] == {"x-request-id": "stream-789"}
+  assert kwargs["timeout"] == 2.0

@@ -14,8 +14,12 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
+import threading
 from typing import TYPE_CHECKING
+from typing import TypeGuard
+import weakref
 
 from fastapi.openapi.models import OAuthFlows
 from fastapi.openapi.models import SecurityBase
@@ -45,6 +49,40 @@ except ImportError:
   AUTHLIB_AVAILABLE = False
 
 logger = logging.getLogger("google_adk." + __name__)
+
+# An authorization code is single use: concurrent tool calls in one session must
+# not both redeem it, or the loser overwrites the winner's token.
+_credential_locks: weakref.WeakKeyDictionary[
+    asyncio.AbstractEventLoop,
+    weakref.WeakValueDictionary[tuple[str, tuple[str, ...]], asyncio.Lock],
+] = weakref.WeakKeyDictionary()
+_credential_locks_guard = threading.Lock()
+
+
+def _get_credential_lock(
+    credential_key: str,
+    lock_scope: tuple[str, ...] = (),
+) -> asyncio.Lock:
+  """Returns the event-loop-local lock that guards one stored credential.
+
+  Args:
+    credential_key: The key of the credential being exchanged.
+    lock_scope: Identifies the owner of the credential, e.g. the app name, the
+      user id and the session id. Two credentials of different owners are
+      exchanged independently.
+  """
+  loop = asyncio.get_running_loop()
+  lock_key = (credential_key, lock_scope)
+  with _credential_locks_guard:
+    locks_for_loop = _credential_locks.get(loop)
+    if locks_for_loop is None:
+      locks_for_loop = weakref.WeakValueDictionary()
+      _credential_locks[loop] = locks_for_loop
+    lock = locks_for_loop.get(lock_key)
+    if lock is None:
+      lock = asyncio.Lock()
+      locks_for_loop[lock_key] = lock
+    return lock
 
 
 def _normalize_oauth_scopes(
@@ -101,11 +139,18 @@ def _credential_from_string(
 def _credential_without_configured_secrets(
     credential: AuthCredential | None,
 ) -> AuthCredential | None:
-  """Returns a copy of credential with every agent-supplied secret removed."""
+  """Returns a copy of credential with configured secrets removed."""
   redacted = _credential_without_client_secret(credential)
   if redacted is None:
     return None
   redacted.api_key = None
+  redacted.service_account = None
+  if redacted.oauth2 is not None:
+    redacted.oauth2.auth_code = None
+    redacted.oauth2.access_token = None
+    redacted.oauth2.refresh_token = None
+    redacted.oauth2.id_token = None
+    redacted.oauth2.auth_response_uri = None
   if redacted.http is not None:
     redacted.http.credentials.password = None
     redacted.http.credentials.token = None
@@ -117,10 +162,12 @@ def _without_configured_secrets(auth_config: AuthConfig) -> AuthConfig:
   """Returns a copy of auth_config carrying no secret the agent configured.
 
   The auth request travels to, and is echoed back by, the client, and is
-  persisted in the session. An API key, an HTTP password or token, and an
-  OAuth2 client secret all belong to the agent rather than to the end user,
-  so none of them are sent. The tool's own configuration still holds them when
-  the credential is finally prepared.
+  persisted in the session. An API key, an HTTP password or token, a service
+  account credential, and an OAuth2 client secret, access token, refresh token,
+  id token, auth code, or auth response URI do not belong in an outgoing auth
+  request, so none of them are sent. Only the configured OAuth2 client ID and
+  secret are re-attached on resume; stripped OAuth2 tokens and service account
+  credentials are not.
   """
   redacted = auth_config.model_copy(deep=True)
   redacted.raw_auth_credential = _credential_without_configured_secrets(
@@ -144,9 +191,12 @@ class AuthHandler:
   async def exchange_auth_token(
       self,
   ) -> AuthCredential:
+    credential = self.auth_config.exchanged_auth_credential
+    if credential is None:
+      raise ValueError("exchanged_auth_credential is empty.")
     exchanger = OAuth2CredentialExchanger()
     exchange_result = await exchanger.exchange(
-        self.auth_config.exchanged_auth_credential, self.auth_config.auth_scheme
+        credential, self.auth_config.auth_scheme
     )
     return exchange_result.credential
 
@@ -177,7 +227,7 @@ class AuthHandler:
       credential: AuthCredential | None,
       *,
       allow_public: bool = False,
-  ) -> bool:
+  ) -> TypeGuard[AuthCredential]:
     """Returns whether credential still needs, and can do, a token exchange."""
     if not isinstance(
         self.auth_config.auth_scheme, SecurityBase
@@ -190,6 +240,14 @@ class AuthHandler:
     if not oauth2 or oauth2.access_token or not oauth2.client_id:
       return False
     return bool(oauth2.client_secret or allow_public)
+
+  def _has_exchangeable_credential(self, *, allow_public: bool = False) -> bool:
+    """Returns whether the pinned credential still needs token exchange."""
+    credential = _with_configured_client(
+        credential=self.auth_config.exchanged_auth_credential,
+        raw_credential=self.auth_config.raw_auth_credential,
+    )
+    return self._is_exchangeable(credential, allow_public=allow_public)
 
   def _read_stored_credential(
       self, state: State
@@ -237,9 +295,9 @@ class AuthHandler:
     if stored is None:
       return None
 
-    key, credential = stored
+    key, stored_credential = stored
     credential = _with_configured_client(
-        credential=credential,
+        credential=stored_credential,
         raw_credential=self.auth_config.raw_auth_credential,
     )
     if not self._is_exchangeable(credential, allow_public=True):
@@ -252,26 +310,52 @@ class AuthHandler:
     return exchange_result.credential
 
   async def _get_auth_response_async(
-      self, state: State
+      self,
+      state: State,
+      *,
+      lock_scope: tuple[str, ...] = (),
   ) -> AuthCredential | None:
-    """Same as `get_auth_response`, awaiting the token request in place."""
+    """Same as `get_auth_response`, awaiting the token request in place.
+
+    Args:
+      state: The session state holding the stored auth response.
+      lock_scope: Identifies the session that owns the credential, so that
+        exchanges in different sessions do not wait on each other.
+    """
     stored = self._read_stored_credential(state)
     if stored is None:
       return None
 
-    key, credential = stored
+    _, stored_credential = stored
     credential = _with_configured_client(
-        credential=credential,
+        credential=stored_credential,
         raw_credential=self.auth_config.raw_auth_credential,
     )
     if not self._is_exchangeable(credential, allow_public=True):
       return credential
 
-    exchange_result = await OAuth2CredentialExchanger().exchange(
-        credential, self.auth_config.auth_scheme
-    )
-    state[key] = _credential_without_client_secret(exchange_result.credential)
-    return exchange_result.credential
+    async with _get_credential_lock(
+        self.auth_config.credential_key or "", lock_scope
+    ):
+      # Re-read under the lock: another caller may have redeemed the code
+      # while this one was waiting for the lock.
+      stored = self._read_stored_credential(state)
+      if stored is None:
+        return None
+
+      key, credential = stored
+      credential = _with_configured_client(
+          credential=credential,
+          raw_credential=self.auth_config.raw_auth_credential,
+      )
+      if not self._is_exchangeable(credential, allow_public=True):
+        return credential
+
+      exchange_result = await OAuth2CredentialExchanger().exchange(
+          credential, self.auth_config.auth_scheme
+      )
+      state[key] = _credential_without_client_secret(exchange_result.credential)
+      return exchange_result.credential
 
   def generate_auth_request(self) -> AuthConfig:
     return _without_configured_secrets(self._generate_auth_request())

@@ -14,11 +14,13 @@
 
 from __future__ import annotations
 
+from google.adk.cli.cli_eval import _format_eval_set_criterion_summary
 from google.adk.cli.cli_eval import _format_metric_cell
 from google.adk.cli.cli_eval import _format_tool_call
 from google.adk.cli.cli_eval import _pretty_print_eval_results_across_runs
 from google.adk.cli.cli_eval import pretty_print_eval_result
-from google.adk.evaluation._eval_case_result_multi_run_aggregator import MethodResult
+from google.adk.cli.cli_eval import pretty_print_multi_run_summary_table
+from google.adk.evaluation._eval_case_result_multi_run_aggregator import CrossRunCriterionSummary
 from google.adk.evaluation._eval_case_result_multi_run_aggregator import MultiRunCaseResult
 from google.adk.evaluation.eval_case import IntermediateData
 from google.adk.evaluation.eval_case import Invocation
@@ -30,6 +32,7 @@ from google.adk.evaluation.eval_metrics import PrebuiltMetrics
 from google.adk.evaluation.eval_metrics import RubricsBasedCriterion
 from google.adk.evaluation.eval_metrics import TokenUsageDetails
 from google.adk.evaluation.eval_result import EvalCaseResult
+from google.adk.evaluation.eval_result import MethodResult
 from google.adk.evaluation.eval_rubrics import RubricScore
 from google.adk.evaluation.evaluator import EvalStatus
 from google.genai import types as genai_types
@@ -324,6 +327,49 @@ def test_format_metric_cell():
   assert _format_metric_cell(tokens) == "1008 (in 844, out 164)"
 
 
+def test_format_and_pretty_print_ttft_cell(capsys):
+  """Formats and prints TTFT cells as seconds or n/a."""
+  ttft_key = PrebuiltMetrics.TIME_TO_FIRST_RESPONSE_TOKEN_V1.value
+
+  def make_metric(score):
+    return EvalMetricResult(
+        metric_name=ttft_key, score=score, eval_status=EvalStatus.INFORMATIONAL
+    )
+
+  for score, expected in (
+      (0.45, "0.45s"),
+      (0.0, "0.00s"),
+      (1.236, "1.24s"),
+      (None, "n/a"),
+  ):
+    metric = make_metric(score)
+    assert _format_metric_cell(metric) == expected
+    assert metric.eval_status == EvalStatus.INFORMATIONAL
+
+  inv = Invocation(
+      user_content=genai_types.Content(parts=[genai_types.Part(text="Hi")])
+  )
+  per_inv = [
+      EvalMetricResultPerInvocation(
+          actual_invocation=inv, eval_metric_results=[make_metric(score)]
+      )
+      for score in (0.45, None)
+  ]
+  pretty_print_eval_result(
+      EvalCaseResult(
+          eval_set_id="s",
+          eval_id="e",
+          final_eval_status=EvalStatus.PASSED,
+          overall_eval_metric_results=[make_metric(0.45)],
+          eval_metric_result_per_invocation=per_inv,
+          session_id="sid",
+      )
+  )
+  out = capsys.readouterr().out
+  assert "  time_to_first_response_token_v1: 0.45s\n" in out
+  assert "  time_to_first_response_token_v1: n/a\n" in out
+
+
 def test_invocation_details_are_vertical(capsys):
   """Each invocation prints one `label: value` line per field, aligned."""
   token_metric = EvalMetricResult(
@@ -373,6 +419,49 @@ def test_invocation_details_are_vertical(capsys):
       "                                status='OFF')\n"
       "  token_usage_v1:             1008 (in 844, out 164)\n"
   )
+
+
+def test_invocation_details_skip_thought_parts(capsys):
+  """The responses shown leave out thought parts, as the metrics do."""
+  final_response = genai_types.Content(
+      parts=[
+          genai_types.Part(text="1. Recall the capital.", thought=True),
+          genai_types.Part(text="Paris"),
+      ]
+  )
+  metric = EvalMetricResult(
+      metric_name=PrebuiltMetrics.RESPONSE_MATCH_SCORE.value,
+      threshold=0.8,
+      score=1.0,
+      eval_status=EvalStatus.PASSED,
+  )
+  invocation = Invocation(
+      user_content=genai_types.Content(
+          parts=[genai_types.Part(text="Capital of France?")]
+      ),
+      final_response=final_response,
+  )
+  eval_result = EvalCaseResult(
+      eval_set_id="eval-set",
+      eval_id="eval-id",
+      final_eval_status=EvalStatus.PASSED,
+      overall_eval_metric_results=[metric],
+      eval_metric_result_per_invocation=[
+          EvalMetricResultPerInvocation(
+              actual_invocation=invocation,
+              expected_invocation=invocation,
+              eval_metric_results=[metric],
+          )
+      ],
+      session_id="session-id",
+  )
+
+  pretty_print_eval_result(eval_result)
+
+  details = capsys.readouterr().out.split("Invocation Details:\n")[1]
+  assert "Recall the capital" not in details
+  assert "expected_response:          Paris\n" in details
+  assert "actual_response:            Paris\n" in details
 
 
 def test_invocation_details_wrap_long_values(capsys):
@@ -696,3 +785,236 @@ def test_pretty_print_eval_results_across_runs_prints_cross_run_criteria(
   )
   run_at = out.index("Run: 1 of 1\n")
   assert metric_at < criterion_at < run_at
+
+
+def test_pretty_print_multi_run_summary_table_renders_pass_rate_and_run_scores(
+    capsys,
+):
+  """Summary output shows Status, Runs strip with Pass Rate, criteria, and per-run scores."""
+  runs = [
+      _run_result(repetition_index=0, score=1.0, eval_status=EvalStatus.PASSED),
+      _run_result(repetition_index=1, score=0.6, eval_status=EvalStatus.FAILED),
+  ]
+  verdict = MultiRunCaseResult(
+      eval_set_id="eval-set",
+      eval_id="flaky-case",
+      final_eval_status=EvalStatus.FAILED,
+      overall_eval_metric_results=[
+          EvalMetricResult(
+              metric_name=PrebuiltMetrics.RESPONSE_MATCH_SCORE.value,
+              score=0.8,
+              threshold=0.8,
+              eval_status=EvalStatus.PASSED,
+          )
+      ],
+      runs=runs,
+      cross_run_results=[
+          MethodResult(
+              name="pass_rate",
+              value=0.5,
+              threshold=0.8,
+              status=EvalStatus.FAILED,
+              note="1 of 2 runs passed",
+          )
+      ],
+  )
+
+  pretty_print_multi_run_summary_table([verdict])
+
+  out = capsys.readouterr().out
+  assert (
+      "\n"
+      "  flaky-case  FAILED  PF  1/2 (50%)  pass_rate=0.50 (FAILED)\n"
+      "    response_match_score: 0.80 (threshold 0.80, PASSED, runs: [1.00,"
+      " 0.60])\n"
+  ) == out
+
+
+def test_pretty_print_multi_run_summary_table_uses_decided_runs_denominator(
+    capsys,
+):
+  """The pass fraction denominator uses decided runs to match `pass_rate`."""
+  crashed_run = EvalCaseResult(
+      eval_set_id="eval-set",
+      eval_id="crashed-case",
+      final_eval_status=EvalStatus.FAILED,
+      overall_eval_metric_results=[],
+      eval_metric_result_per_invocation=[],
+      session_id="session-3",
+      repetition_index=3,
+  )
+  runs = [
+      _run_result(repetition_index=0, score=1.0, eval_status=EvalStatus.PASSED),
+      _run_result(repetition_index=1, score=0.9, eval_status=EvalStatus.PASSED),
+      _run_result(repetition_index=2, score=0.5, eval_status=EvalStatus.FAILED),
+      crashed_run,
+  ]
+  verdict = MultiRunCaseResult(
+      eval_set_id="eval-set",
+      eval_id="crashed-case",
+      final_eval_status=EvalStatus.PASSED,
+      overall_eval_metric_results=[
+          EvalMetricResult(
+              metric_name=PrebuiltMetrics.RESPONSE_MATCH_SCORE.value,
+              score=0.8,
+              threshold=0.8,
+              eval_status=EvalStatus.PASSED,
+          )
+      ],
+      runs=runs,
+      max_crashed_runs=1,
+  )
+
+  pretty_print_multi_run_summary_table([verdict])
+
+  out = capsys.readouterr().out
+  assert (
+      "\n"
+      "  crashed-case  PASSED  PPFC  2/3 (67%)\n"
+      "    response_match_score: 0.80 (threshold 0.80, PASSED, runs: [1.00,"
+      " 0.90, 0.50, -])\n"
+  ) == out
+
+
+@pytest.mark.parametrize(
+    ("summary", "expected"),
+    [
+        (
+            CrossRunCriterionSummary(
+                name="pass^3",
+                mean=0.4125,
+                num_cases_with_value=12,
+                num_cases=12,
+            ),
+            "pass^3: 0.41 (mean over 12 cases)",
+        ),
+        (
+            CrossRunCriterionSummary(
+                name="pass^3",
+                mean=0.4125,
+                num_cases_with_value=11,
+                num_cases=12,
+            ),
+            "pass^3: 0.41 (mean over 11 of 12 cases)",
+        ),
+        (
+            CrossRunCriterionSummary(
+                name="pass@3", mean=1.0, num_cases_with_value=1, num_cases=1
+            ),
+            "pass@3: 1.00 (mean over 1 case)",
+        ),
+        (
+            CrossRunCriterionSummary(
+                name="pass^3", mean=None, num_cases_with_value=0, num_cases=12
+            ),
+            "pass^3: n/a (no case had a value)",
+        ),
+    ],
+    ids=["all_cases", "some_cases", "one_case", "no_value"],
+)
+def test_format_eval_set_criterion_summary(summary, expected):
+  """The mean comes with how many cases it covers, or says it has none."""
+  assert _format_eval_set_criterion_summary(summary) == expected
+
+
+def test_pretty_print_eval_result_prints_judge_rationale(capsys):
+  """Per-invocation judge rationale is printed under the metric row."""
+  metric_result = EvalMetricResult(
+      metric_name=PrebuiltMetrics.FINAL_RESPONSE_MATCH_V2.value,
+      threshold=0.8,
+      score=0.0,
+      eval_status=EvalStatus.FAILED,
+      details=EvalMetricResultDetails(
+          rationale="The agent says Lyon; the reference says Paris."
+      ),
+  )
+  invocation = Invocation(
+      user_content=genai_types.Content(
+          parts=[genai_types.Part(text="Capital of France?")]
+      ),
+      final_response=genai_types.Content(parts=[genai_types.Part(text="Lyon")]),
+  )
+  eval_result = EvalCaseResult(
+      eval_set_id="set1",
+      eval_id="case1",
+      final_eval_status=EvalStatus.FAILED,
+      overall_eval_metric_results=[metric_result],
+      eval_metric_result_per_invocation=[
+          EvalMetricResultPerInvocation(
+              actual_invocation=invocation,
+              eval_metric_results=[metric_result],
+          )
+      ],
+      session_id="session1",
+  )
+
+  pretty_print_eval_result(eval_result)
+
+  out = capsys.readouterr().out
+  assert "rationale:" in out
+  assert "The agent says Lyon; the reference says Paris." in out
+
+
+def test_pretty_print_eval_result_prints_multiline_rationale(capsys):
+  """Multi-line rationales (e.g. per-sentence verdicts) print under rationale."""
+  metric_result = EvalMetricResult(
+      metric_name=PrebuiltMetrics.HALLUCINATIONS_V1.value,
+      threshold=0.8,
+      score=0.5,
+      eval_status=EvalStatus.FAILED,
+      details=EvalMetricResultDetails(
+          rationale=(
+              "[supported] Paris is in France. - Context confirms it.\n"
+              "[contradictory] The capital is Lyon. - Context says Paris."
+          ),
+          metadata={
+              "sentences": [
+                  {
+                      "sentence": "Paris is in France.",
+                      "label": "supported",
+                      "rationale": "Context confirms it.",
+                      "score": 1.0,
+                  },
+                  {
+                      "sentence": "The capital is Lyon.",
+                      "label": "contradictory",
+                      "rationale": "Context says Paris.",
+                      "score": 0.0,
+                  },
+              ]
+          },
+      ),
+  )
+  invocation = Invocation(
+      user_content=genai_types.Content(
+          parts=[genai_types.Part(text="Capital of France?")]
+      ),
+      final_response=genai_types.Content(
+          parts=[
+              genai_types.Part(text="Paris is in France. The capital is Lyon.")
+          ]
+      ),
+  )
+  eval_result = EvalCaseResult(
+      eval_set_id="set1",
+      eval_id="case1",
+      final_eval_status=EvalStatus.FAILED,
+      overall_eval_metric_results=[metric_result],
+      eval_metric_result_per_invocation=[
+          EvalMetricResultPerInvocation(
+              actual_invocation=invocation,
+              eval_metric_results=[metric_result],
+          )
+      ],
+      session_id="session1",
+  )
+
+  pretty_print_eval_result(eval_result)
+
+  out = capsys.readouterr().out
+  normalized = " ".join(out.split())
+  assert "rationale:" in out
+  assert "[supported] Paris is in France. - Context confirms it." in normalized
+  assert (
+      "[contradictory] The capital is Lyon. - Context says Paris." in normalized
+  )
