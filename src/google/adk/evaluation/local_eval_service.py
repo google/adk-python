@@ -40,6 +40,8 @@ from ..utils._client_labels_utils import EVAL_CLIENT_LABEL
 from ..utils._sync_runner import is_async_callable as _is_async_callable
 from ..workflow._base_node import BaseNode
 from ._eval_case_result_multi_run_aggregator import summarize_eval_case_results
+from ._sse_streaming_utils import sse_streaming_kwargs
+from ._sse_streaming_utils import validate_enable_sse_streaming
 from .base_eval_service import BaseEvalService
 from .base_eval_service import EvaluateConfig
 from .base_eval_service import EvaluateRequest
@@ -78,6 +80,17 @@ EVAL_SESSION_ID_PREFIX = "adk-eval-session-"
 
 def _get_session_id() -> str:
   return f"{EVAL_SESSION_ID_PREFIX}{str(uuid.uuid4())}"
+
+
+def _validate_sse_streaming(
+    *, use_live: bool, enable_sse_streaming: bool
+) -> None:
+  """Validates SSE streaming config before scheduling inference tasks."""
+  validate_enable_sse_streaming(enable_sse_streaming)
+  if use_live and enable_sse_streaming:
+    raise ValueError(
+        "Cannot combine use_live=True with enable_sse_streaming=True."
+    )
 
 
 def _parallelism_semaphore(parallelism: int) -> asyncio.Semaphore:
@@ -365,6 +378,13 @@ class LocalEvalService(BaseEvalService):
     semaphore = _parallelism_semaphore(
         inference_request.inference_config.parallelism
     )
+    enable_sse_streaming = (
+        inference_request.inference_config.enable_sse_streaming
+    )
+    _validate_sse_streaming(
+        use_live=inference_request.inference_config.use_live,
+        enable_sse_streaming=enable_sse_streaming,
+    )
 
     async def run_inference(
         eval_case: EvalCase,
@@ -381,6 +401,7 @@ class LocalEvalService(BaseEvalService):
             live_timeout_seconds=inference_request.inference_config.live_timeout_seconds,
             repetition_index=repetition_index,
             artifact_source_session_id=artifact_source_session_id,
+            **sse_streaming_kwargs(enable_sse_streaming),
         )
 
     # Each eval case is inferenced `num_runs` times. Running the repeats here
@@ -813,7 +834,11 @@ class LocalEvalService(BaseEvalService):
       *,
       repetition_index: int = 0,
       artifact_source_session_id: str | None = None,
+      enable_sse_streaming: bool = False,
   ) -> InferenceResult:
+    _validate_sse_streaming(
+        use_live=use_live, enable_sse_streaming=enable_sse_streaming
+    )
     initial_session = eval_case.session_input
     pinned_session_id = initial_session.session_id if initial_session else None
     # Only a fallback: the generator reads a pinned id from `initial_session`.
@@ -855,6 +880,7 @@ class LocalEvalService(BaseEvalService):
               app=self._app,
           )
         else:
+          streaming_kwargs = sse_streaming_kwargs(enable_sse_streaming)
           inferences = (
               await EvaluationGenerator._generate_inferences_from_root_agent(
                   root_agent=root_agent,
@@ -867,6 +893,7 @@ class LocalEvalService(BaseEvalService):
                   artifact_service=self._artifact_service,
                   memory_service=self._memory_service,
                   app=self._app,
+                  **streaming_kwargs,
               )
           )
 

@@ -259,6 +259,7 @@ class AgentEvaluator:
         eval_set_results_manager=eval_set_results_manager,
         metric_evaluator_registry=metric_evaluator_registry,
         parallelism=parallelism,
+        enable_sse_streaming=eval_config.enable_sse_streaming,
     )
 
     # Step 2: Post-process the results!
@@ -798,6 +799,7 @@ class AgentEvaluator:
       eval_set_results_manager: EvalSetResultsManager | None = None,
       metric_evaluator_registry: MetricEvaluatorRegistry | None = None,
       parallelism: int | None = None,
+      enable_sse_streaming: bool = False,
   ) -> dict[str, list[EvalCaseResult]]:
     """Returns EvalCaseResults grouped by eval case id.
 
@@ -830,9 +832,13 @@ class AgentEvaluator:
       inference_config = InferenceConfig(
           use_live=True,
           live_timeout_seconds=live_model_config.timeout_seconds,
+          enable_sse_streaming=enable_sse_streaming,
       )
     else:
-      inference_config = InferenceConfig(use_live=False)
+      inference_config = InferenceConfig(
+          use_live=False,
+          enable_sse_streaming=enable_sse_streaming,
+      )
     if parallelism is not None:
       inference_config.parallelism = parallelism
     # The service runs the repeats itself, labelling each with its

@@ -25,6 +25,7 @@ from google.adk.auth.auth_credential import AuthCredentialTypes
 from google.adk.auth.auth_credential import HttpAuth
 from google.adk.auth.auth_credential import HttpCredentials
 from google.adk.auth.auth_credential import OAuth2Auth
+import pytest
 
 
 def test_returns_none_without_credential():
@@ -77,6 +78,48 @@ def test_http_basic_auth():
 
   encoded = base64.b64encode(b"user:pass").decode()
   assert build_auth_headers(credential) == {"Authorization": f"Basic {encoded}"}
+
+
+@pytest.mark.parametrize(
+    "username, password, expected_headers",
+    [
+        (
+            "api-key",
+            "",
+            {
+                "Authorization": (
+                    f"Basic {base64.b64encode(b'api-key:').decode()}"
+                )
+            },
+        ),
+        (
+            "",
+            "pass",
+            {"Authorization": f"Basic {base64.b64encode(b':pass').decode()}"},
+        ),
+        (
+            "",
+            "",
+            {"Authorization": f"Basic {base64.b64encode(b':').decode()}"},
+        ),
+        (None, None, None),
+        ("user", None, None),
+        (None, "pass", None),
+    ],
+)
+def test_http_basic_auth_empty_credentials(
+    username, password, expected_headers
+):
+  """Empty Basic credentials are valid; absent (None) ones are not."""
+  credential = AuthCredential(
+      auth_type=AuthCredentialTypes.HTTP,
+      http=HttpAuth(
+          scheme="basic",
+          credentials=HttpCredentials(username=username, password=password),
+      ),
+  )
+
+  assert build_auth_headers(credential) == expected_headers
 
 
 def test_http_custom_scheme_uses_scheme_name():

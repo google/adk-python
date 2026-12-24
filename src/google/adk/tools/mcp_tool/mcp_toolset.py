@@ -58,12 +58,15 @@ from ..base_toolset import ToolPredicate
 from ..load_mcp_resource_tool import LoadMcpResourceTool
 from ..tool_configs import BaseToolConfig
 from ..tool_configs import ToolArgsConfig
+from ._retry_utils import make_retry_on_errors as _make_retry_on_errors
 from ._session_key_utils import call_with_session_key as _call_with_session_key
 from ._session_key_utils import strip_loop_scope as _strip_loop_scope
+# retry_on_errors stays imported so existing mcp_toolset.retry_on_errors callers
+# still resolve.
 from .mcp_session_manager import _http_debug_var
 from .mcp_session_manager import _is_session_terminated_error
 from .mcp_session_manager import MCPSessionManager
-from .mcp_session_manager import retry_on_errors
+from .mcp_session_manager import retry_on_errors  # pylint: disable=unused-import  # noqa: F401
 from .mcp_session_manager import SseConnectionParams
 from .mcp_session_manager import StdioConnectionParams
 from .mcp_session_manager import StreamableHTTPConnectionParams
@@ -107,6 +110,12 @@ def _allow_config_stdio_servers_enabled() -> bool:
 
 
 T = TypeVar("T")
+
+_retry_idempotent_on_errors = _make_retry_on_errors(
+    retry_logger=logger,
+    idempotent=True,
+)
+
 
 # Hard ceiling on cached tool lists, so a `header_provider` minting a fresh
 # value per request cannot grow the cache without bound while entries are
@@ -532,8 +541,8 @@ class McpToolset(BaseToolset):
             f"Exception during MCP session execution: {error_message}: {e}"
         )
         # Drop the session the server has forgotten, so the retry from
-        # @retry_on_errors builds a fresh one instead of being handed the
-        # same dead session back.
+        # @_retry_idempotent_on_errors builds a fresh one instead of being
+        # handed the same dead session back.
         if _is_session_terminated_error(e):
           _call_with_session_key(
               self._mcp_session_manager._discard_session,  # pylint: disable=protected-access
@@ -618,7 +627,7 @@ class McpToolset(BaseToolset):
     while len(self._tool_list_cache) > _MAX_TOOL_LIST_CACHE_ENTRIES:
       self._tool_list_cache.popitem(last=False)
 
-  @retry_on_errors
+  @_retry_idempotent_on_errors
   async def get_tools(
       self,
       readonly_context: ReadonlyContext | None = None,

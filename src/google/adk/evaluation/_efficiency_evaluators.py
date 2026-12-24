@@ -25,8 +25,12 @@ reports in:
   - `invocation_duration_v1`: wall-clock time the turn took -- seconds, not
     milliseconds. The score is the total, and where it went -- model, tool,
     framework -- is reported alongside it as a breakdown.
+  - `time_to_first_response_token_v1`: wall-clock seconds from turn start to the
+    first visible non-whitespace text token when inference ran with
+    `enable_sse_streaming=True` (reported for SSE runs via
+    `get_eval_metrics_from_config` or when explicitly requested).
 
-Lower is better for all four. Every value is reported **per invocation** (per
+Lower is better for all five. Every value is reported **per invocation** (per
 conversation turn): each per-invocation result holds that turn's own value, and
 the overall value for the eval case is their average (see Aggregation below).
 So the overall number reads as "tool calls per turn", "tokens per turn" or
@@ -89,6 +93,14 @@ DEFAULT_EFFICIENCY_METRICS: tuple[str, ...] = (
     PrebuiltMetrics.INVOCATION_DURATION_V1.value,
 )
 
+# All informational efficiency metrics where a lower score is better, including
+# opt-in metrics like `time_to_first_response_token_v1` that are not appended on default
+# non-streaming runs.
+LOWER_IS_BETTER_EFFICIENCY_METRICS: frozenset[str] = frozenset((
+    *DEFAULT_EFFICIENCY_METRICS,
+    PrebuiltMetrics.TIME_TO_FIRST_RESPONSE_TOKEN_V1.value,
+))
+
 
 def _reject_threshold(eval_metric: EvalMetric | None) -> None:
   """Rejects a threshold configured on an informational efficiency metric.
@@ -106,6 +118,16 @@ def _reject_threshold(eval_metric: EvalMetric | None) -> None:
   # a rename of that field has to break something.
   if eval_metric.threshold is None and eval_metric.criterion is None:
     return
+  if (
+      eval_metric.metric_name
+      == PrebuiltMetrics.TIME_TO_FIRST_RESPONSE_TOKEN_V1.value
+  ):
+    raise ValueError(
+        f"`{eval_metric.metric_name}` does not support a threshold: it reports"
+        " a value and never passes or fails. Remove it from `criteria`"
+        " entirely; set `enable_sse_streaming=True` in `EvalConfig` to report"
+        " it."
+    )
   raise ValueError(
       f"`{eval_metric.metric_name}` does not support a threshold: it reports a"
       " value and never passes or fails. Remove it from `criteria` entirely;"
@@ -121,6 +143,8 @@ def _is_model_call_event(event: InvocationEvent) -> bool:
 def _evaluate_efficiency_metric(
     actual_invocations: list[Invocation],
     compute_value_fn: Callable[[Invocation], float | None],
+    *,
+    round_digits: int | None = None,
 ) -> EvaluationResult:
   """Evaluates an efficiency metric across invocations using the provided computation function."""
   per_invocation_results = []
@@ -150,6 +174,8 @@ def _evaluate_efficiency_metric(
   # sum the per-invocation values. `None` values (n/a) are excluded from the
   # average; if no invocation produced a value, the overall stays None.
   overall_score = sum(values) / len(values) if values else None
+  if overall_score is not None and round_digits is not None:
+    overall_score = round(overall_score, round_digits)
   return EvaluationResult(
       overall_score=overall_score,
       overall_eval_status=EvalStatus.INFORMATIONAL,
@@ -524,6 +550,44 @@ class TokenUsageV1Evaluator(Evaluator):
         overall_eval_status=EvalStatus.INFORMATIONAL,
         per_invocation_results=per_invocation_results,
         overall_token_usage_details=overall_details,
+    )
+
+
+class TimeToFirstResponseTokenV1Evaluator(Evaluator):
+  """Reports time to first visible text token per invocation, in seconds.
+
+  Unit: seconds per invocation.
+
+  Values are measured while the agent runs with `enable_sse_streaming=True` and
+  carried on the invocation. An invocation that did not stream over SSE, was
+  read back from a stored session, or emitted no visible text reports None
+  (n/a).
+
+  Informational only: reports the elapsed seconds, never passes or fails.
+  """
+
+  def __init__(
+      self,
+      eval_metric: EvalMetric | None = None,
+  ):
+    _reject_threshold(eval_metric)
+    self._eval_metric = eval_metric
+
+  def _compute_value(self, invocation: Invocation) -> float | None:
+    return invocation.time_to_first_response_token
+
+  @override
+  def evaluate_invocations(
+      self,
+      actual_invocations: list[Invocation],
+      expected_invocations: list[Invocation] | None = None,
+      conversation_scenario: ConversationScenario | None = None,
+  ) -> EvaluationResult:
+    # Efficiency metrics are reference-free, so expected invocations and
+    # conversation scenarios are not used.
+    del expected_invocations, conversation_scenario
+    return _evaluate_efficiency_metric(
+        actual_invocations, self._compute_value, round_digits=3
     )
 
 
