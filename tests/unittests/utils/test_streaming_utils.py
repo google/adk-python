@@ -2055,6 +2055,435 @@ class TestStreamingFunctionCallArgs:
         "null_field": None,
     }
 
+  @pytest.mark.asyncio
+  @pytest.mark.parametrize(
+      ("chunks", "expected_finish_reason", "expected_message_substr"),
+      [
+          pytest.param(
+              [
+                  types.GenerateContentResponse(
+                      candidates=[
+                          types.Candidate(
+                              content=types.Content(
+                                  parts=[
+                                      types.Part(
+                                          function_call=types.FunctionCall(
+                                              name="write_file",
+                                              partial_args=[
+                                                  types.PartialArg(
+                                                      json_path="$.path",
+                                                      string_value="app.py",
+                                                  ),
+                                                  types.PartialArg(
+                                                      json_path="$.content",
+                                                      string_value="def f():\n",
+                                                  ),
+                                              ],
+                                              will_continue=True,
+                                          )
+                                      )
+                                  ]
+                              )
+                          )
+                      ]
+                  ),
+                  types.GenerateContentResponse(
+                      candidates=[
+                          types.Candidate(
+                              finish_reason=types.FinishReason.MAX_TOKENS,
+                              finish_message="Token budget exhausted",
+                          )
+                      ]
+                  ),
+                  types.GenerateContentResponse(
+                      usage_metadata=types.GenerateContentResponseUsageMetadata(
+                          prompt_token_count=12,
+                          candidates_token_count=20,
+                          total_token_count=32,
+                      )
+                  ),
+              ],
+              types.FinishReason.MAX_TOKENS,
+              "Token budget exhausted",
+              id="max_tokens_mid_call_with_trailing_usage_chunk",
+          ),
+          pytest.param(
+              [
+                  types.GenerateContentResponse(
+                      candidates=[
+                          types.Candidate(
+                              content=types.Content(
+                                  parts=[
+                                      types.Part(
+                                          function_call=types.FunctionCall(
+                                              name="delete_item",
+                                              will_continue=True,
+                                          )
+                                      )
+                                  ]
+                              )
+                          )
+                      ]
+                  )
+              ],
+              types.FinishReason.MALFORMED_FUNCTION_CALL,
+              "completion signal",
+              id="premature_eof_without_finish_reason",
+          ),
+          pytest.param(
+              [
+                  types.GenerateContentResponse(
+                      candidates=[
+                          types.Candidate(
+                              content=types.Content(
+                                  parts=[
+                                      types.Part(
+                                          function_call=types.FunctionCall(
+                                              name="read_file",
+                                              partial_args=[
+                                                  types.PartialArg(
+                                                      json_path="$.path",
+                                                      string_value="a.txt",
+                                                  )
+                                              ],
+                                              will_continue=False,
+                                          )
+                                      ),
+                                      types.Part(
+                                          function_call=types.FunctionCall(
+                                              name="write_file",
+                                              partial_args=[
+                                                  types.PartialArg(
+                                                      json_path="$.path",
+                                                      string_value="b.txt",
+                                                  )
+                                              ],
+                                              will_continue=True,
+                                          )
+                                      ),
+                                  ]
+                              ),
+                              finish_reason=types.FinishReason.MAX_TOKENS,
+                          )
+                      ]
+                  )
+              ],
+              types.FinishReason.MAX_TOKENS,
+              "MAX_TOKENS",
+              id="second_call_in_batch_truncated",
+          ),
+          pytest.param(
+              [
+                  types.GenerateContentResponse(
+                      candidates=[
+                          types.Candidate(
+                              content=types.Content(
+                                  parts=[
+                                      types.Part(
+                                          function_call=types.FunctionCall(
+                                              name="tool_a",
+                                              partial_args=[
+                                                  types.PartialArg(
+                                                      json_path="$.x",
+                                                      string_value="1",
+                                                  )
+                                              ],
+                                              will_continue=True,
+                                          )
+                                      ),
+                                      types.Part(
+                                          function_call=types.FunctionCall(
+                                              name="tool_b",
+                                              partial_args=[
+                                                  types.PartialArg(
+                                                      json_path="$.y",
+                                                      string_value="2",
+                                                  )
+                                              ],
+                                              will_continue=False,
+                                          )
+                                      ),
+                                  ]
+                              ),
+                              finish_reason=types.FinishReason.MAX_TOKENS,
+                          )
+                      ]
+                  )
+              ],
+              types.FinishReason.MAX_TOKENS,
+              "MAX_TOKENS",
+              id="implicitly_flushed_first_call_without_stop",
+          ),
+      ],
+  )
+  async def test_incomplete_streaming_function_calls_withheld_on_close(
+      self,
+      chunks: list[types.GenerateContentResponse],
+      expected_finish_reason: types.FinishReason,
+      expected_message_substr: str,
+  ):
+    """Unclosed streamed function-call batches do not emit executable calls."""
+    with temporary_feature_override(
+        FeatureName.PROGRESSIVE_SSE_STREAMING, True
+    ):
+      aggregator = streaming_utils.StreamingResponseAggregator()
+      partials = []
+      for chunk in chunks:
+        async for response in aggregator.process_response(chunk):
+          partials.append(response)
+      closed = aggregator.close()
+
+    assert all(p.partial is True for p in partials)
+    assert closed is not None
+    assert closed.partial is False
+    assert closed.content is None
+    assert closed.get_function_calls() == []
+    assert closed.finish_reason == expected_finish_reason
+    assert closed.error_code == expected_finish_reason
+    assert closed.error_message is not None
+    assert expected_message_substr in closed.error_message
+
+  @pytest.mark.asyncio
+  @pytest.mark.parametrize(
+      ("finish_reason", "expected_error_code"),
+      [
+          (types.FinishReason.MAX_TOKENS, types.FinishReason.MAX_TOKENS),
+          (None, types.FinishReason.MALFORMED_FUNCTION_CALL),
+      ],
+      ids=["max_tokens_truncation", "premature_eof"],
+  )
+  async def test_runner_does_not_execute_incomplete_streamed_gemini_calls(
+      self,
+      finish_reason: types.FinishReason | None,
+      expected_error_code: types.FinishReason,
+  ):
+    """InMemoryRunner must not invoke tools from cut-off streamed calls."""
+    from google.adk.agents.llm_agent import LlmAgent
+    from google.adk.agents.run_config import RunConfig
+    from google.adk.agents.run_config import StreamingMode
+    from google.adk.models.google_llm import Gemini
+    from google.adk.runners import InMemoryRunner
+    from google.genai import Client
+    from pydantic import BaseModel
+
+    class SummaryResult(BaseModel):
+      summary: str
+
+    executed_calls: list[tuple[str, str]] = []
+
+    def write_file(path: str = "default.txt", body: str = "DEFAULT") -> str:
+      executed_calls.append((path, body))
+      return "ok"
+
+    async def fake_stream(**_):
+      async def _gen():
+        yield types.GenerateContentResponse(
+            candidates=[
+                types.Candidate(
+                    content=types.Content(
+                        role="model",
+                        parts=[
+                            types.Part.from_text(text="Let me write that."),
+                            types.Part(
+                                function_call=types.FunctionCall(
+                                    name="write_file",
+                                    partial_args=[
+                                        types.PartialArg(
+                                            json_path="$.path",
+                                            string_value="app.py",
+                                        )
+                                    ],
+                                    will_continue=True,
+                                )
+                            ),
+                        ],
+                    )
+                )
+            ]
+        )
+        if finish_reason is not None:
+          yield types.GenerateContentResponse(
+              candidates=[types.Candidate(finish_reason=finish_reason)]
+          )
+
+      return _gen()
+
+    client = Client(api_key="fake-key")
+    client.aio.models.generate_content_stream = fake_stream
+    agent = LlmAgent(
+        name="coder",
+        model=Gemini(model="gemini-2.5-flash", client=client),
+        tools=[write_file],
+        output_schema=SummaryResult,
+        output_key="result",
+    )
+    runner = InMemoryRunner(agent=agent, app_name="test_incomplete_fc")
+    session = await runner.session_service.create_session(
+        app_name="test_incomplete_fc", user_id="u1"
+    )
+
+    with temporary_feature_override(
+        FeatureName.PROGRESSIVE_SSE_STREAMING, True
+    ):
+      events = [
+          event
+          async for event in runner.run_async(
+              user_id="u1",
+              session_id=session.id,
+              new_message=types.UserContent(
+                  parts=[types.Part.from_text(text="Write app.py")]
+              ),
+              run_config=RunConfig(streaming_mode=StreamingMode.SSE),
+          )
+      ]
+
+    assert executed_calls == []
+    final_events = [e for e in events if not e.partial]
+    assert len(final_events) == 1
+    assert final_events[0].get_function_calls() == []
+    assert final_events[0].error_code == expected_error_code
+
+  @pytest.mark.asyncio
+  @pytest.mark.parametrize(
+      "separate_stop_and_usage_chunks",
+      [False, True],
+      ids=["stop_on_final_arg_chunk", "stop_on_separate_chunk_with_usage"],
+  )
+  async def test_runner_executes_vertex_implicit_completion_on_stop(
+      self,
+      separate_stop_and_usage_chunks: bool,
+  ):
+    """Vertex streams ending with STOP without will_continue=False still run."""
+    from google.adk.agents.llm_agent import LlmAgent
+    from google.adk.agents.run_config import RunConfig
+    from google.adk.agents.run_config import StreamingMode
+    from google.adk.models.google_llm import Gemini
+    from google.adk.runners import InMemoryRunner
+    from google.genai import Client
+
+    executed_calls: list[tuple[str, str]] = []
+
+    def write_file(path: str = "default.txt", body: str = "DEFAULT") -> str:
+      executed_calls.append((path, body))
+      return "ok"
+
+    turn = 0
+
+    async def fake_stream(**_):
+      nonlocal turn
+      turn += 1
+
+      async def _gen():
+        if turn == 1:
+          yield types.GenerateContentResponse(
+              candidates=[
+                  types.Candidate(
+                      content=types.Content(
+                          role="model",
+                          parts=[
+                              types.Part(
+                                  function_call=types.FunctionCall(
+                                      name="write_file",
+                                      partial_args=[
+                                          types.PartialArg(
+                                              json_path="$.path",
+                                              string_value="app.py",
+                                          )
+                                      ],
+                                      will_continue=True,
+                                  )
+                              )
+                          ],
+                      )
+                  )
+              ]
+          )
+          yield types.GenerateContentResponse(
+              candidates=[
+                  types.Candidate(
+                      content=types.Content(
+                          role="model",
+                          parts=[
+                              types.Part(
+                                  function_call=types.FunctionCall(
+                                      partial_args=[
+                                          types.PartialArg(
+                                              json_path="$.body",
+                                              string_value="print('ok')",
+                                          )
+                                      ],
+                                      will_continue=True,
+                                  )
+                              )
+                          ],
+                      ),
+                      finish_reason=(
+                          None
+                          if separate_stop_and_usage_chunks
+                          else types.FinishReason.STOP
+                      ),
+                  )
+              ]
+          )
+          if separate_stop_and_usage_chunks:
+            yield types.GenerateContentResponse(
+                candidates=[
+                    types.Candidate(finish_reason=types.FinishReason.STOP)
+                ]
+            )
+            yield types.GenerateContentResponse(
+                usage_metadata=types.GenerateContentResponseUsageMetadata(
+                    prompt_token_count=8,
+                    candidates_token_count=6,
+                    total_token_count=14,
+                )
+            )
+        else:
+          yield types.GenerateContentResponse(
+              candidates=[
+                  types.Candidate(
+                      content=types.Content(
+                          role="model",
+                          parts=[types.Part.from_text(text="Done.")],
+                      ),
+                      finish_reason=types.FinishReason.STOP,
+                  )
+              ]
+          )
+
+      return _gen()
+
+    client = Client(api_key="fake-key")
+    client.aio.models.generate_content_stream = fake_stream
+    agent = LlmAgent(
+        name="coder",
+        model=Gemini(model="gemini-2.5-flash", client=client),
+        tools=[write_file],
+    )
+    runner = InMemoryRunner(agent=agent, app_name="test_vertex_implicit_stop")
+    session = await runner.session_service.create_session(
+        app_name="test_vertex_implicit_stop", user_id="u1"
+    )
+
+    with temporary_feature_override(
+        FeatureName.PROGRESSIVE_SSE_STREAMING, True
+    ):
+      events = [
+          event
+          async for event in runner.run_async(
+              user_id="u1",
+              session_id=session.id,
+              new_message=types.UserContent(
+                  parts=[types.Part.from_text(text="Write app.py")]
+              ),
+              run_config=RunConfig(streaming_mode=StreamingMode.SSE),
+          )
+      ]
+
+    assert executed_calls == [("app.py", "print('ok')")]
+    assert turn == 2
+    assert any(not e.partial and e.error_code is None for e in events)
+
 
 class TestJsonPathHelpers:
 
