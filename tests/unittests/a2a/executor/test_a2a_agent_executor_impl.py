@@ -260,7 +260,11 @@ class TestA2aAgentExecutor:
   @pytest.mark.asyncio
   async def test_execute_existing_task(self):
     """Test execution with existing task (no submitted event)."""
-    self.mock_context.current_task = Mock()
+    self.mock_context.current_task = _compat.make_task(
+        id="existing-task-id",
+        context_id="test-context-id",
+        status=_compat.make_task_status(_compat.TS_WORKING),
+    )
     self.mock_context.task_id = "existing-task-id"
 
     self.mock_request_converter.return_value = AgentRunRequest(

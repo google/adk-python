@@ -40,6 +40,8 @@ from ..converters._file_uri_policy import DisallowedFileUriError
 from ..converters._user_parts import DisallowedUserPartError
 from ..converters.from_adk_event import create_error_status_event
 from ..converters.long_running_functions import handle_user_input
+from ..converters.long_running_functions import keep_open_calls
+from ..converters.long_running_functions import long_running_calls
 from ..converters.long_running_functions import LongRunningFunctions
 from ..converters.request_converter import AgentRunRequest
 from ..converters.utils import _get_adk_metadata_key
@@ -308,6 +310,9 @@ class _A2aAgentExecutor(AgentExecutor):
           final=True,
       )
 
+    final_event = keep_open_calls(
+        final_event, context, long_running_calls(final_event.status.message)
+    )
     _compat.set_event_metadata(
         final_event, self._get_invocation_metadata(executor_context)
     )
