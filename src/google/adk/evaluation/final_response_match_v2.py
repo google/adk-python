@@ -100,10 +100,61 @@ _INVALID_KEY_VALID_LABELS = frozenset({
 })
 
 
-def _extract_label_value(response: str, key: str) -> str | None:
+_CRITIQUE_JSON_KEYS = frozenset({
+    "is_the_agent_response_valid",
+    "is_the_agent_response_invalid",
+    "reasoning",
+})
+
+_FENCED_JSON_RE = re.compile(
+    r"```(?:json)?\s*(\{.*?\})\s*```",
+    re.DOTALL | re.IGNORECASE,
+)
+
+
+def _parse_json_object(response: str) -> dict[str, object] | None:
+  """Parses a critique JSON object from the raw response or its last fenced block."""
+  candidates = [response.strip()]
+  candidates.extend(
+      reversed([match.group(1) for match in _FENCED_JSON_RE.finditer(response)])
+  )
+  for candidate in candidates:
+    try:
+      parsed = json.loads(candidate, strict=False)
+    except json.JSONDecodeError:
+      continue
+    if isinstance(parsed, dict) and any(
+        key in parsed for key in _CRITIQUE_JSON_KEYS
+    ):
+      return parsed
+  return None
+
+
+def _normalize_json_label_value(value: object) -> str | None:
+  """Normalizes a JSON verdict value (string, bool, or 1-element list)."""
+  if isinstance(value, bool):
+    return "true" if value else "false"
+  if isinstance(value, str):
+    return value.strip().lower()
+  if (
+      isinstance(value, list)
+      and len(value) == 1
+      and not isinstance(value[0], list)
+  ):
+    return _normalize_json_label_value(value[0])
+  return None
+
+
+def _extract_label_value(
+    response: str,
+    key: str,
+    parsed: dict[str, object] | None = None,
+) -> str | None:
   """Extracts the raw, lowercased label value for `key` from a judge critique."""
+  if parsed is not None:
+    return _normalize_json_label_value(parsed.get(key))
   match = re.search(
-      rf'"{re.escape(key)}":\s*\[?\s*(?:"([^"]*)"|([^"\]\s,}}]+))\s*\]?\s*[,\n\}}]',
+      rf'"{re.escape(key)}"\s*:\s*\[?\s*(?:"([^"]*)"|([^"\]\s,}}]+))\s*\]?\s*[,\n\}}]',
       response,
   )
   if not match:
@@ -165,7 +216,10 @@ def _parse_critique(response: str) -> Label:
   Returns:
     The extracted label, either VALID, INVALID, or NOT_FOUND.
   """
-  valid_value = _extract_label_value(response, "is_the_agent_response_valid")
+  parsed = _parse_json_object(response)
+  valid_value = _extract_label_value(
+      response, "is_the_agent_response_valid", parsed
+  )
   if valid_value in _VALID_KEY_INVALID_LABELS:
     return Label.INVALID
   if valid_value in _VALID_KEY_VALID_LABELS:
@@ -174,7 +228,7 @@ def _parse_critique(response: str) -> Label:
   # Fall back to the alternate key when the primary key is absent or holds an
   # unrecognized value.
   invalid_value = _extract_label_value(
-      response, "is_the_agent_response_invalid"
+      response, "is_the_agent_response_invalid", parsed
   )
   if invalid_value in _INVALID_KEY_INVALID_LABELS:
     return Label.INVALID

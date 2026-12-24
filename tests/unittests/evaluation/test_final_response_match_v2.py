@@ -64,6 +64,20 @@ from .. import testing_utils
     "is_the_agent_response_valid": ",True",
   }
   ```""",
+        """Example output:
+  "is_the_agent_response_valid": "valid"
+
+```json
+{
+  "reasoning": "Missing verdict key in final JSON."
+}
+```""",
+        """```json
+{
+  "is_the_agent_response_valid": [["valid"]],
+  "reasoning": "Nested list is not a valid label shape."
+}
+```""",
     ],
 )
 def test_parse_critique_label_not_found(response_text):
@@ -102,6 +116,12 @@ def test_parse_critique_label_not_found(response_text):
   {
     "is_the_agent_response_valid": ["VALID"],
     "reasoning": "The response is valid."
+  }
+  ```""",
+        """```json
+  {
+    "is_the_agent_response_valid" : "valid",
+    "reasoning": "Space before colon in valid JSON."
   }
   ```""",
     ],
@@ -168,6 +188,32 @@ def test_parse_critique(response_text):
     "is_the_agent_response_valid": "not valid"
   }
   ```""",
+        """Example output:
+  "is_the_agent_response_valid": "valid"
+
+```json
+{
+  "reasoning": "Agent returned 100 km instead of 100 miles.",
+  "is_the_agent_response_valid": "invalid"
+}
+```""",
+        """```json
+{
+  "reasoning": "Example ```json\\n{\\"is_the_agent_response_valid\\": \\"valid\\"}\\n``` does not apply.",
+  "is_the_agent_response_valid": "invalid"
+}
+```""",
+        """Agent returned:
+```json
+{"foo": "bar"}
+```
+Critique:
+```json
+{
+  "reasoning": "Trailing comma forces regex fallback.",
+  "is_the_agent_response_valid": "invalid",
+}
+```""",
     ],
 )
 def test_parse_critique_invalid(response_text):
