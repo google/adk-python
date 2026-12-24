@@ -170,15 +170,37 @@ def _try_extract_docx_text(data: bytes) -> str | None:
       p_tag = f'{prefix}:p'
       t_tag = f'{prefix}:t'
 
+      # Word stores tabs, line breaks and non-breaking hyphens as empty
+      # elements between <w:t> runs; keep them in position or the words on
+      # either side reach the model glued together.
+      content_pattern = re.compile(
+          rf'<{t_tag}(?:\s[^<>]*)?>([^<]*)</{t_tag}>'
+          rf'|<{prefix}:(tab|ptab|br|cr|noBreakHyphen)(?:\s[^<>]*|/)?>'
+      )
+      inline_chars = {
+          'tab': '\t',
+          'ptab': '\t',
+          'br': '\n',
+          'cr': '\n',
+          'noBreakHyphen': '-',
+      }
+
       paragraphs = []
       # Match only the paragraph tag itself, not other tags that share its
       # prefix (e.g. <w:proofErr>, <w:pPr>, <w:permStart>). Exclude '<' so
       # unclosed tags cannot cause O(n^2) scanning on untrusted input.
       for p in re.split(rf'<{p_tag}(?:\s[^<>]*|/)?>', xml_content):
-        texts = re.findall(rf'<{t_tag}(?:\s[^<>]*)?>([^<]*)</{t_tag}>', p)
-        if texts:
+        parts = []
+        has_text = False
+        for match in content_pattern.finditer(p):
+          if match.group(1) is not None:
+            parts.append(match.group(1))
+            has_text = True
+          else:
+            parts.append(inline_chars[match.group(2)])
+        if has_text:
           paragraphs.append(
-              _XML_REFERENCE_PATTERN.sub(_decode_xml_reference, ''.join(texts))
+              _XML_REFERENCE_PATTERN.sub(_decode_xml_reference, ''.join(parts))
           )
 
       return '\n'.join(paragraphs)
