@@ -18,7 +18,11 @@ from __future__ import annotations
 from datetime import datetime
 import functools
 import itertools
+import re
 import unicodedata
+
+# Digit keycap emoji: a digit, an optional U+FE0F, and U+20E3.
+_DIGIT_KEYCAP = re.compile('[0-9]\ufe0f?\u20e3')
 
 
 def format_timestamp(timestamp: float) -> str:
@@ -47,6 +51,9 @@ def _is_word_char(c: str, extra_chars: str = '') -> bool:
 def extract_word_tokens(text: str, *, extra_chars: str = '') -> list[str]:
   """Returns word tokens from NFC-normalized text, keeping combining marks.
 
+  A digit keycap emoji is a token of its own, so ``'1️⃣Install'`` yields
+  ``'1️⃣'`` and ``'Install'``.
+
   Args:
     text: An NFC-normalized string.
     extra_chars: Additional characters to treat as part of a word (e.g. ``'%'``
@@ -57,6 +64,7 @@ def extract_word_tokens(text: str, *, extra_chars: str = '') -> list[str]:
       if not extra_chars
       else functools.partial(_is_word_char, extra_chars=extra_chars)
   )
+  text = _DIGIT_KEYCAP.sub(r' \g<0> ', text)
   words: list[str] = []
   for is_word, group in itertools.groupby(text, predicate):
     if not is_word:
