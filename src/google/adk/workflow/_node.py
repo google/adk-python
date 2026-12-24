@@ -201,10 +201,15 @@ class Node(base_node.BaseNode):
 
   parallel_worker: bool = Field(default=False, frozen=True)
   max_parallel_workers: int | None = Field(default=None, frozen=True)
-  # None until model_post_init runs, and set there only when parallel_worker
-  # is True. A node that is not a parallel worker never has an inner node, so
-  # this cannot be made required.
-  _inner_node: base_node.BaseNode | None = PrivateAttr(default=None)
+  # None until _configure_parallel_worker runs, and set there only when
+  # parallel_worker is enabled. A node that is not a parallel worker never has
+  # an inner node, so this cannot be made required.
+  _inner_node: parallel_worker_lib._ParallelWorker | None = PrivateAttr(
+      default=None
+  )
+  # Preserves the per-item rerun_on_resume value before parallel_worker mode
+  # sets it to True on the outer node.
+  _item_rerun_on_resume: bool = PrivateAttr(default=False)
 
   @model_validator(mode='after')
   def _validate_parallel_worker_config(self) -> Node:
@@ -219,37 +224,52 @@ class Node(base_node.BaseNode):
         )
     return self
 
+  def _configure_parallel_worker(self) -> None:
+    self._item_rerun_on_resume = self.rerun_on_resume
+    self._inner_node = None
+    if not self.parallel_worker:
+      return
+    # Wrap a clone of the current node in a _ParallelWorker, disabling
+    # parallel_worker on the clone to avoid infinite recursion when its run()
+    # method is called while preserving subclass identity and behavior.
+    worker_node = self.model_copy(
+        update={
+            'parallel_worker': False,
+            'max_parallel_workers': None,
+        }
+    )
+    self._inner_node = parallel_worker_lib._ParallelWorker(
+        node=worker_node,
+        max_parallel_workers=self.max_parallel_workers,
+    )
+    # Synchronize rerun_on_resume with the inner node without marking an unset
+    # field as explicitly set on the outer model.
+    self.__dict__['rerun_on_resume'] = self._inner_node.rerun_on_resume
+
   def model_post_init(self, __context: Any) -> None:
     super().model_post_init(__context)
-    if self.parallel_worker:
-      # If parallel_worker is True, we wrap a clone of the current node
-      # in a _ParallelWorker. We disable parallel_worker on the clone
-      # to avoid infinite recursion when its run() method is called.
-      # The cloned node preserves the class identity and behavior of the
-      # original (essential for LlmAgent and Workflow subclasses).
-      worker_node = self.model_copy(update={'parallel_worker': False})
-
-      inner = parallel_worker_lib._ParallelWorker(
-          node=worker_node, max_parallel_workers=self.max_parallel_workers
-      )
-      self._inner_node = inner
-      # Synchronize rerun_on_resume with the inner node.
-      self.rerun_on_resume = inner.rerun_on_resume
+    self._configure_parallel_worker()
 
   @override
   def model_copy(
       self, *, update: Mapping[str, Any] | None = None, deep: bool = False
   ) -> Node:
     """Clones the node with updated fields."""
-    copied = super().model_copy(update=update, deep=deep)
-
-    if copied.parallel_worker:
-      worker_node = copied.model_copy(update={'parallel_worker': False})
-      copied._inner_node = parallel_worker_lib._ParallelWorker(
-          node=worker_node, max_parallel_workers=copied.max_parallel_workers
+    resolved_update: dict[str, Any] = dict(update) if update is not None else {}
+    clear_rerun_set = (
+        'rerun_on_resume' not in self.model_fields_set
+        and 'rerun_on_resume' not in resolved_update
+    )
+    if 'rerun_on_resume' not in resolved_update:
+      resolved_update['rerun_on_resume'] = (
+          self._item_rerun_on_resume
+          if self.parallel_worker
+          else self.rerun_on_resume
       )
-      copied.rerun_on_resume = copied._inner_node.rerun_on_resume
-
+    copied = super().model_copy(update=resolved_update, deep=deep)
+    if clear_rerun_set:
+      copied.model_fields_set.discard('rerun_on_resume')
+    copied._configure_parallel_worker()
     return copied
 
   @override

@@ -14,9 +14,6 @@
 
 """Unit tests for AutoAuthCredentialExchanger."""
 
-from typing import Dict
-from typing import Optional
-from typing import Type
 from unittest.mock import MagicMock
 
 from google.adk.auth.auth_credential import AuthCredential
@@ -35,7 +32,7 @@ class MockCredentialExchanger(BaseAuthCredentialExchanger):
   def exchange_credential(
       self,
       auth_scheme: AuthScheme,
-      auth_credential: Optional[AuthCredential] = None,
+      auth_credential: AuthCredential | None = None,
   ) -> AuthCredential:
     """Mock exchange credential method."""
     return auth_credential
@@ -56,7 +53,7 @@ def auth_scheme():
 
 def test_init_with_custom_exchangers():
   """Test initialization with custom exchangers."""
-  custom_exchangers: Dict[str, Type[BaseAuthCredentialExchanger]] = {
+  custom_exchangers: dict[str, type[BaseAuthCredentialExchanger]] = {
       AuthCredentialTypes.API_KEY: MockCredentialExchanger
   }
 

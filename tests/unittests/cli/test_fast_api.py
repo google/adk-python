@@ -172,9 +172,9 @@ async def dummy_run_async(
     session_id,
     new_message,
     state_delta=None,
-    run_config: Optional[RunConfig] = None,
-    invocation_id: Optional[str] = None,
-    abort_signal: Optional[asyncio.Event] = None,
+    run_config: RunConfig | None = None,
+    invocation_id: str | None = None,
+    abort_signal: asyncio.Event | None = None,
     **kwargs,
 ):
   run_config = run_config or RunConfig()
@@ -285,7 +285,7 @@ def mock_artifact_service():
   artifacts: dict[str, list[dict[str, Any]]] = {}
 
   def _artifact_key(
-      app_name: str, user_id: str, session_id: Optional[str], filename: str
+      app_name: str, user_id: str, session_id: str | None, filename: str
   ) -> str:
     if session_id is None:
       return f"{app_name}:{user_id}:user:{filename}"
@@ -294,7 +294,7 @@ def mock_artifact_service():
   def _canonical_uri(
       app_name: str,
       user_id: str,
-      session_id: Optional[str],
+      session_id: str | None,
       filename: str,
       version: int,
   ) -> str:
@@ -312,7 +312,7 @@ def mock_artifact_service():
 
     def __init__(self):
       self._artifacts = artifacts
-      self.save_artifact_side_effect: Optional[BaseException] = None
+      self.save_artifact_side_effect: BaseException | None = None
 
     async def save_artifact(
         self,
@@ -321,8 +321,8 @@ def mock_artifact_service():
         user_id: str,
         filename: str,
         artifact: types.Part,
-        session_id: Optional[str] = None,
-        custom_metadata: Optional[dict[str, Any]] = None,
+        session_id: str | None = None,
+        custom_metadata: dict[str, Any] | None = None,
     ) -> int:
       if self.save_artifact_side_effect is not None:
         effect = self.save_artifact_side_effect
@@ -363,9 +363,9 @@ def mock_artifact_service():
         session_id: str,
         filename: str,
         artifact: types.Part,
-        custom_metadata: Optional[dict[str, Any]] = None,
-        canonical_uri: Optional[str] = None,
-        mime_type: Optional[str] = None,
+        custom_metadata: dict[str, Any] | None = None,
+        canonical_uri: str | None = None,
+        mime_type: str | None = None,
     ) -> int:
       """Synchronous helper for tests to add artifacts."""
       key = _artifact_key(app_name, user_id, session_id, filename)
@@ -449,9 +449,9 @@ def mock_artifact_service():
         app_name: str,
         user_id: str,
         filename: str,
-        session_id: Optional[str] = None,
-        version: Optional[int] = None,
-    ) -> Optional[ArtifactVersion]:
+        session_id: str | None = None,
+        version: int | None = None,
+    ) -> ArtifactVersion | None:
       key = _artifact_key(app_name, user_id, session_id, filename)
       entries = artifacts.get(key)
       if not entries:
@@ -2183,8 +2183,8 @@ class _OptionsRecordingSessionService(InMemorySessionService):
       *,
       app_name: str,
       user_id: str,
-      state: Optional[dict[str, Any]] = None,
-      session_id: Optional[str] = None,
+      state: dict[str, Any] | None = None,
+      session_id: str | None = None,
       **kwargs: Any,
   ) -> Session:
     self.recorded_kwargs = dict(kwargs)
@@ -2208,9 +2208,9 @@ class _ExplicitOptionsSessionService(InMemorySessionService):
       *,
       app_name: str,
       user_id: str,
-      state: Optional[dict[str, Any]] = None,
-      session_id: Optional[str] = None,
-      custom_option: Optional[str] = None,
+      state: dict[str, Any] | None = None,
+      session_id: str | None = None,
+      custom_option: str | None = None,
   ) -> Session:
     self.recorded_kwargs = {"custom_option": custom_option}
     return await super().create_session(
@@ -2229,8 +2229,8 @@ class _ValidatingOptionsSessionService(InMemorySessionService):
       *,
       app_name: str,
       user_id: str,
-      state: Optional[dict[str, Any]] = None,
-      session_id: Optional[str] = None,
+      state: dict[str, Any] | None = None,
+      session_id: str | None = None,
       **kwargs: Any,
   ) -> Session:
     if kwargs.get("ttl") is not None and kwargs.get("expire_time") is not None:
@@ -2584,7 +2584,7 @@ def test_rewind_session(test_app, create_test_session, monkeypatch):
       user_id: str,
       session_id: str,
       rewind_before_invocation_id: str,
-      run_config: Optional[RunConfig] = None,
+      run_config: RunConfig | None = None,
   ):
     del self, run_config
     captured["user_id"] = user_id
@@ -3331,10 +3331,10 @@ async def _run_async_with_internal_metadata(
     *,
     user_id: str,
     session_id: str,
-    invocation_id: Optional[str] = None,
-    new_message: Optional[types.Content] = None,
-    state_delta: Optional[dict[str, Any]] = None,
-    run_config: Optional[RunConfig] = None,
+    invocation_id: str | None = None,
+    new_message: types.Content | None = None,
+    state_delta: dict[str, Any] | None = None,
+    run_config: RunConfig | None = None,
 ):
   del user_id, session_id, invocation_id, new_message, state_delta, run_config
   yield Event(
@@ -3402,17 +3402,17 @@ def test_agent_run_passes_invocation_id(
 ):
   """Test /run forwards invocation_id for resumable invocations."""
   info = create_test_session
-  captured_invocation_id: dict[str, Optional[str]] = {"invocation_id": None}
+  captured_invocation_id: dict[str, str | None] = {"invocation_id": None}
 
   async def run_async_capture(
       self,
       *,
       user_id: str,
       session_id: str,
-      invocation_id: Optional[str] = None,
-      new_message: Optional[types.Content] = None,
-      state_delta: Optional[dict[str, Any]] = None,
-      run_config: Optional[RunConfig] = None,
+      invocation_id: str | None = None,
+      new_message: types.Content | None = None,
+      state_delta: dict[str, Any] | None = None,
+      run_config: RunConfig | None = None,
   ):
     del self, user_id, session_id, new_message, state_delta, run_config
     captured_invocation_id["invocation_id"] = invocation_id
@@ -3440,17 +3440,17 @@ def test_agent_run_passes_custom_metadata(
 ):
   """Test /run forwards custom_metadata via the run config."""
   info = create_test_session
-  captured: dict[str, Optional[RunConfig]] = {"run_config": None}
+  captured: dict[str, RunConfig | None] = {"run_config": None}
 
   async def run_async_capture(
       self,
       *,
       user_id: str,
       session_id: str,
-      invocation_id: Optional[str] = None,
-      new_message: Optional[types.Content] = None,
-      state_delta: Optional[dict[str, Any]] = None,
-      run_config: Optional[RunConfig] = None,
+      invocation_id: str | None = None,
+      new_message: types.Content | None = None,
+      state_delta: dict[str, Any] | None = None,
+      run_config: RunConfig | None = None,
   ):
     del self, user_id, session_id, invocation_id, new_message, state_delta
     captured["run_config"] = run_config
@@ -3486,17 +3486,17 @@ def test_agent_run_passes_max_llm_calls(
 ):
   """Test /run forwards the server's max_llm_calls via the run config."""
   info = create_test_session
-  captured: dict[str, Optional[RunConfig]] = {"run_config": None}
+  captured: dict[str, RunConfig | None] = {"run_config": None}
 
   async def run_async_capture(
       self,
       *,
       user_id: str,
       session_id: str,
-      invocation_id: Optional[str] = None,
-      new_message: Optional[types.Content] = None,
-      state_delta: Optional[dict[str, object]] = None,
-      run_config: Optional[RunConfig] = None,
+      invocation_id: str | None = None,
+      new_message: types.Content | None = None,
+      state_delta: dict[str, object] | None = None,
+      run_config: RunConfig | None = None,
   ):
     del self, user_id, session_id, invocation_id, new_message, state_delta
     captured["run_config"] = run_config
@@ -3540,17 +3540,17 @@ def test_agent_run_sse_passes_max_llm_calls(
 ):
   """Test /run_sse forwards the server's max_llm_calls via the run config."""
   info = create_test_session
-  captured: dict[str, Optional[RunConfig]] = {"run_config": None}
+  captured: dict[str, RunConfig | None] = {"run_config": None}
 
   async def run_async_capture(
       self,
       *,
       user_id: str,
       session_id: str,
-      invocation_id: Optional[str] = None,
-      new_message: Optional[types.Content] = None,
-      state_delta: Optional[dict[str, object]] = None,
-      run_config: Optional[RunConfig] = None,
+      invocation_id: str | None = None,
+      new_message: types.Content | None = None,
+      state_delta: dict[str, object] | None = None,
+      run_config: RunConfig | None = None,
   ):
     del self, user_id, session_id, invocation_id, new_message, state_delta
     captured["run_config"] = run_config
@@ -3634,10 +3634,10 @@ def test_agent_run_sse_splits_artifact_delta(
       *,
       user_id: str,
       session_id: str,
-      invocation_id: Optional[str] = None,
-      new_message: Optional[types.Content] = None,
-      state_delta: Optional[dict[str, Any]] = None,
-      run_config: Optional[RunConfig] = None,
+      invocation_id: str | None = None,
+      new_message: types.Content | None = None,
+      state_delta: dict[str, Any] | None = None,
+      run_config: RunConfig | None = None,
       **kwargs,
   ):
     del user_id, session_id, invocation_id, new_message, state_delta, run_config
@@ -3728,10 +3728,10 @@ def test_agent_run_redacts_oauth2_client_secret(
       *,
       user_id: str,
       session_id: str,
-      invocation_id: Optional[str] = None,
-      new_message: Optional[types.Content] = None,
-      state_delta: Optional[dict[str, Any]] = None,
-      run_config: Optional[RunConfig] = None,
+      invocation_id: str | None = None,
+      new_message: types.Content | None = None,
+      state_delta: dict[str, Any] | None = None,
+      run_config: RunConfig | None = None,
   ):
     del user_id, session_id, invocation_id, new_message, state_delta, run_config
     yield Event(
@@ -3814,10 +3814,10 @@ def test_agent_run_debug_log_redacts_credential_secrets(
       *,
       user_id: str,
       session_id: str,
-      invocation_id: Optional[str] = None,
-      new_message: Optional[types.Content] = None,
-      state_delta: Optional[dict[str, Any]] = None,
-      run_config: Optional[RunConfig] = None,
+      invocation_id: str | None = None,
+      new_message: types.Content | None = None,
+      state_delta: dict[str, Any] | None = None,
+      run_config: RunConfig | None = None,
   ):
     del user_id, session_id, invocation_id, new_message, state_delta, run_config
     yield Event(
@@ -3905,10 +3905,10 @@ def test_agent_run_sse_redacts_oauth2_client_secret(
       *,
       user_id: str,
       session_id: str,
-      invocation_id: Optional[str] = None,
-      new_message: Optional[types.Content] = None,
-      state_delta: Optional[dict[str, Any]] = None,
-      run_config: Optional[RunConfig] = None,
+      invocation_id: str | None = None,
+      new_message: types.Content | None = None,
+      state_delta: dict[str, Any] | None = None,
+      run_config: RunConfig | None = None,
   ):
     del user_id, session_id, invocation_id, new_message, state_delta, run_config
     yield Event(
@@ -4838,10 +4838,10 @@ def test_agent_run_sse_does_not_split_artifact_delta_for_function_resume(
       *,
       user_id: str,
       session_id: str,
-      invocation_id: Optional[str] = None,
-      new_message: Optional[types.Content] = None,
-      state_delta: Optional[dict[str, Any]] = None,
-      run_config: Optional[RunConfig] = None,
+      invocation_id: str | None = None,
+      new_message: types.Content | None = None,
+      state_delta: dict[str, Any] | None = None,
+      run_config: RunConfig | None = None,
       **kwargs,
   ):
     del user_id, session_id, invocation_id, new_message, state_delta, run_config
@@ -5782,6 +5782,7 @@ def test_list_metrics_info_includes_metrics_that_need_no_threshold(
       "inference_call_count_v1",
       "token_usage_v1",
       "invocation_duration_v1",
+      "time_to_first_response_token_v1",
   ):
     assert by_name[informational]["requiresThreshold"] is False
     # Nothing bounds an informational value, so a threshold control has no
@@ -6986,10 +6987,10 @@ def test_agent_run_disconnect_aborts_run(
       *,
       user_id: str,
       session_id: str,
-      invocation_id: Optional[str] = None,
-      new_message: Optional[types.Content] = None,
-      state_delta: Optional[dict[str, Any]] = None,
-      run_config: Optional[RunConfig] = None,
+      invocation_id: str | None = None,
+      new_message: types.Content | None = None,
+      state_delta: dict[str, Any] | None = None,
+      run_config: RunConfig | None = None,
   ):
     del (
         self,
@@ -7649,6 +7650,143 @@ def test_in_memory_exporter_clear_drops_spans_but_keeps_session_index():
   assert session_trace_dict == {"session-a": [505]}
 
 
+_EVICTING_EXPORTERS = [
+    pytest.param(
+        "ApiServerSpanExporter",
+        "_DEBUG_TRACE_EVENT_LIMIT",
+        "gcp.vertex.agent.event_id",
+        id="events",
+    ),
+    pytest.param(
+        "InMemoryExporter",
+        "_DEBUG_SESSION_TRACE_LIMIT",
+        "gcp.vertex.agent.session_id",
+        id="sessions",
+    ),
+]
+
+
+def _session_spans(*trace_ids):
+  return [
+      _readable_span(
+          "call_llm",
+          trace_id=trace_id,
+          attributes={"gcp.vertex.agent.session_id": "session-a"},
+      )
+      for trace_id in trace_ids
+  ]
+
+
+@pytest.mark.parametrize(
+    "exporter_name, limit_name, key_attribute", _EVICTING_EXPORTERS
+)
+def test_exporter_evicts_oldest_keys(
+    monkeypatch, exporter_name, limit_name, key_attribute
+):
+  """The event and session indexes are FIFO-capped so `adk web` cannot OOM."""
+  monkeypatch.setattr(api_server_module, limit_name, 2)
+  store = {}
+  exporter = getattr(api_server_module, exporter_name)(store)
+
+  exporter.export([
+      _readable_span(
+          "call_llm", trace_id=trace_id, attributes={key_attribute: key}
+      )
+      for trace_id, key in enumerate(["key-a", "key-b", "key-c"], start=1)
+  ])
+
+  assert list(store) == ["key-b", "key-c"]
+
+
+def test_in_memory_exporter_evicts_oldest_spans(monkeypatch):
+  """Finished spans are deque-capped; lookups only see what still fits."""
+  monkeypatch.setattr(api_server_module, "_DEBUG_SPAN_LIMIT", 2)
+  exporter = api_server_module.InMemoryExporter({})
+  spans = _session_spans(1, 2, 3)
+
+  exporter.export(spans)
+
+  assert exporter.get_finished_spans("session-a") == spans[1:]
+
+
+def test_in_memory_exporter_get_finished_spans_tolerates_concurrent_append():
+  """get_finished_spans copies spans so a concurrent export cannot raise."""
+  span_1, span_2 = _session_spans(1, 2)
+
+  class MutatingTraceIds(list):
+
+    def __contains__(self, item):
+      exporter._spans.append(span_2)
+      return super().__contains__(item)
+
+  exporter = api_server_module.InMemoryExporter(
+      {"session-a": MutatingTraceIds([1])}
+  )
+  exporter.export([span_1])
+
+  assert exporter.get_finished_spans("session-a") == [span_1]
+
+
+@pytest.mark.parametrize(
+    "exporter_name, limit_name, key_attribute", _EVICTING_EXPORTERS
+)
+def test_exporter_eviction_is_safe_under_concurrent_export(
+    monkeypatch, exporter_name, limit_name, key_attribute
+):
+  """Two threads evicting at once must not pop the same key twice."""
+  import threading
+
+  from google.adk.platform.thread import create_thread
+
+  monkeypatch.setattr(api_server_module, limit_name, 2)
+  both_over_limit = threading.Barrier(2, timeout=0.5)
+  both_picked_oldest = threading.Barrier(2, timeout=0.5)
+
+  def wait(barrier):
+    try:
+      barrier.wait()
+    except threading.BrokenBarrierError:
+      pass
+
+  class InterleavingDict(dict):
+    """Forces both exporting threads past the size check before either pops."""
+
+    def __len__(self):
+      wait(both_over_limit)
+      return super().__len__()
+
+    def __iter__(self):
+      keys = list(super().__iter__())
+      wait(both_picked_oldest)
+      return iter(keys)
+
+  store = InterleavingDict(old_a=[], old_b=[])
+  exporter = getattr(api_server_module, exporter_name)(store)
+  errors = []
+
+  def export(key, trace_id):
+    try:
+      exporter.export([
+          _readable_span(
+              "call_llm", trace_id=trace_id, attributes={key_attribute: key}
+          )
+      ])
+    except Exception as e:  # pylint: disable=broad-exception-caught
+      errors.append(e)
+
+  threads = [
+      create_thread(export, "new_c", 3),
+      create_thread(export, "new_d", 4),
+  ]
+  for thread in threads:
+    thread.start()
+  for thread in threads:
+    thread.join()
+
+  assert errors == []
+  assert set(dict.keys(store)) == {"new_c", "new_d"}
+
+
 def test_setup_telemetry_guards_add_span_processor_on_non_sdk_provider(
     monkeypatch,
 ):
@@ -8164,10 +8302,10 @@ def test_agent_run_sse_deferred_without_streaming_is_allowed(
       *,
       user_id: str,
       session_id: str,
-      invocation_id: Optional[str] = None,
-      new_message: Optional[types.Content] = None,
-      state_delta: Optional[dict[str, Any]] = None,
-      run_config: Optional[RunConfig] = None,
+      invocation_id: str | None = None,
+      new_message: types.Content | None = None,
+      state_delta: dict[str, Any] | None = None,
+      run_config: RunConfig | None = None,
   ):
     del user_id, session_id, invocation_id, new_message, state_delta
     assert run_config.service_tier == "deferred"

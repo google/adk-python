@@ -15,7 +15,6 @@
 from __future__ import annotations
 
 import logging
-from typing import Optional
 
 from typing_extensions import override
 
@@ -46,7 +45,7 @@ class SessionStateCredentialService(BaseCredentialService):
       self,
       auth_config: AuthConfig,
       callback_context: CallbackContext,
-  ) -> Optional[AuthCredential]:
+  ) -> AuthCredential | None:
     """
     Loads the credential by auth config and current callback context from the
     backend credential store.
@@ -60,9 +59,13 @@ class SessionStateCredentialService(BaseCredentialService):
         trying to load the credential.
 
     Returns:
-        Optional[AuthCredential]: the credential saved in the store.
+        AuthCredential | None: the credential saved in the store.
 
     """
+    # Like AuthHandler, an empty key reads as nothing stored but cannot be
+    # saved under.
+    if not auth_config.credential_key:
+      return None
     stored = callback_context.state.get(auth_config.credential_key)
     # A session service that persists state as JSON (DatabaseSessionService,
     # SqliteSessionService) hands back what `save_credential` wrote as a plain
@@ -108,12 +111,22 @@ class SessionStateCredentialService(BaseCredentialService):
 
     Returns:
         None
+
+    Raises:
+        ValueError: If auth_config.credential_key is empty.
     """
 
     # The client secret belongs to the agent's OAuth2 client, not to the end
     # user whose session this is, and session state is readable by anything
     # that can read the session. `load_credential` re-attaches it from the
     # auth config, so it is not needed here.
-    callback_context.state[auth_config.credential_key] = (
+    callback_context.state[_require_credential_key(auth_config)] = (
         _credential_without_client_secret(auth_config.exchanged_auth_credential)
     )
+
+
+def _require_credential_key(auth_config: AuthConfig) -> str:
+  # AuthConfig sets the key when built; only a later assignment clears it.
+  if not auth_config.credential_key:
+    raise ValueError("credential_key is empty.")
+  return auth_config.credential_key

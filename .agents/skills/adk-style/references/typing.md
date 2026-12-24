@@ -112,13 +112,13 @@ def run_agent(
     ...
 ```
 
-## Path and Node Builders (`_NodePathBuilder`, `_BranchPath`, `build_node`)
+## Path and Node Builders (`NodePathBuilder`, `_BranchPath`, `build_node`)
 
 Never manipulate workflow node paths or execution branch strings with ad-hoc
 `str.split`, `str.startswith`, or f-string concatenation, and never manually
 wrap or mutate `NodeLike` targets in place:
 
-- **Workflow node paths (`'wf@1/node@2'`)**: use `_NodePathBuilder` from
+- **Workflow node paths (`'wf@1/node@2'`)**: use `NodePathBuilder` from
   `google.adk.events._node_path_builder` (`.from_string()`, `.append()`,
   `.parent`, `.node_name`, `.run_id`, `.static_path`, `.is_descendant_of()`,
   `.is_direct_child_of()`, `.get_direct_child()`).
@@ -139,11 +139,11 @@ sub_branch = f'{ctx.branch}.{agent.name}' if ctx.branch else agent.name
 
 # Good — structured builders handle run_ids and hierarchy checks
 from ..events._branch_path import _BranchPath
-from ..events._node_path_builder import _NodePathBuilder
+from ..events._node_path_builder import NodePathBuilder
 from ..workflow.utils._workflow_graph_utils import build_node
 
-self_path = _NodePathBuilder.from_string(node_path)
-ev_path = _NodePathBuilder.from_string(event_path)
+self_path = NodePathBuilder.from_string(node_path)
+ev_path = NodePathBuilder.from_string(event_path)
 if ev_path == self_path or ev_path.is_descendant_of(self_path):
   ...
 sub_branch = str(
@@ -190,6 +190,40 @@ class NodeRunner:
 Use it for: constructors with 2+ non-`self` parameters, any function where
 swapping two arguments would still typecheck, and methods taking several
 `str` or `int` parameters.
+
+## Extensible Service Interface Methods (`Config` Parameter)
+
+For a new public method on an extensible service ABC whose operations take flat
+parameter lists rather than a context or request object (`BaseSessionService`,
+`BaseArtifactService`, `BaseMemoryService`, `BaseCredentialService`) where
+future call options (such as pagination or filtering) are expected or uncertain,
+include an optional `config: <Method>Config | None = None` parameter (the
+`BaseSessionService.get_session(..., config=...)` signature pattern) backed by a
+flat Pydantic `BaseModel` with `ConfigDict(extra='forbid')`, even if the config
+starts empty. Hooks that already accept a context or request object
+(`BasePlugin`, `BaseTool`, `BaseToolset`, `BaseLlm`) extend via those objects
+instead of adding per-call configs:
+
+```python
+class ListItemsConfig(BaseModel):
+  model_config = ConfigDict(extra='forbid')
+
+
+class BaseItemService(abc.ABC):
+
+  @abc.abstractmethod
+  async def list_items(
+      self,
+      *,
+      app_name: str,
+      config: ListItemsConfig | None = None,
+  ) -> list[Item]:
+    ...
+```
+
+Adding even an optional parameter to an existing base-class method later breaks
+downstream subclasses under static type checkers (`bad-override`). Keep options
+flat directly on `<Method>Config` rather than nesting single-field sub-configs.
 
 ## Mutable Default Arguments
 

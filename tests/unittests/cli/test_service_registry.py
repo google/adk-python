@@ -284,10 +284,10 @@ def test_create_memory_service_memory(registry):
 
 # Task Store Tests
 def test_create_task_store_memory(registry):
-  from a2a.server.tasks import InMemoryTaskStore
+  from google.adk.a2a.utils._bounded_task_store import _BoundedTaskStore
 
   task_store = registry._create_task_store_service("memory://")
-  assert isinstance(task_store, InMemoryTaskStore)
+  assert isinstance(task_store, _BoundedTaskStore)
 
 
 @patch("sqlalchemy.ext.asyncio.create_async_engine")

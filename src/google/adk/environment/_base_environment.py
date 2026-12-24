@@ -22,7 +22,10 @@ from collections.abc import AsyncGenerator
 import dataclasses
 import functools
 import inspect
+import os
 from pathlib import Path
+from pathlib import PurePosixPath
+import posixpath
 from typing import Any
 from typing import Callable
 from typing import TYPE_CHECKING
@@ -188,6 +191,12 @@ class BaseEnvironment(ABC):
     in ``ctx.state``, looks them up here and creates them when missing;
     ``is_initialized`` describes only the environment as a whole.
 
+    The ID in state can outlive its resource: a backend may delete an idle
+    resource, and ``release()`` called outside an agent run does not save
+    its state changes. When the resource that an ID names no longer exists,
+    ``initialize`` creates a new one and replaces the ID in state instead of
+    failing.
+
     An exception raised here is raised from the tool call that triggered
     it, so it reaches ``on_tool_error_callback``.
 
@@ -202,6 +211,33 @@ class BaseEnvironment(ABC):
     Called when the environment is no longer needed. The default
     implementation is a no-op. Sub-classes should ensure this method is
     idempotent.
+
+    With a ``USER`` or ``SESSION`` scope, ``close()`` must not destroy a
+    resource that a later run can reconnect to through state, since other
+    instances of the agent may still be using it. ``release()`` destroys one.
+    """
+
+  async def release(self, ctx: Context) -> None:
+    """Destroys the resource that the environment keeps for ``ctx``.
+
+    Which resource that is depends on ``scope``. With ``SESSION``, it is the
+    resource of the session of ``ctx``. With ``USER``, it is the resource
+    that all sessions of the user of ``ctx`` share, so the user's other
+    sessions lose it too. With ``SHARED`` this does nothing; ``close()``
+    releases that resource. The default implementation is a no-op, so an
+    application can call it on any environment.
+
+    Calling it again, or when the resource no longer exists, does nothing.
+    An implementation also clears what it keeps in ``ctx.state``, so the next
+    tool call creates a new resource.
+
+    Code outside an agent run, such as code that deletes a session, passes a
+    context that it makes from the session. State changes on such a context
+    are not saved.
+
+    Args:
+      ctx: The context of a tool call or a callback, or a context made from a
+        session.
     """
 
   @property
@@ -254,6 +290,8 @@ class BaseEnvironment(ABC):
 
     Raises:
       FileNotFoundError: If the file does not exist.
+      ValueError: If the environment rejects the path, such as a relative
+        path or an absolute path under the working directory that escapes it.
     """
 
   async def read_file_stream(
@@ -273,6 +311,8 @@ class BaseEnvironment(ABC):
 
     Raises:
       FileNotFoundError: If the file does not exist.
+      ValueError: If the environment rejects the path, such as a relative
+        path or an absolute path under the working directory that escapes it.
     """
     yield await self.read_file(path, ctx=ctx)
 
@@ -294,4 +334,52 @@ class BaseEnvironment(ABC):
       content: The string or raw bytes to write.
       ctx: Context of the calling agent run, or ``None`` when called
         outside an agent run.
+
+    Raises:
+      ValueError: If the environment rejects the path, such as a relative
+        path or an absolute path under the working directory that escapes it.
     """
+
+
+def resolve_sandbox_path(
+    path: str | os.PathLike[str], *, workspace_root: str
+) -> str:
+  """Resolves a file path against a remote sandbox workspace root.
+
+  Relative paths are anchored at ``workspace_root`` and normalized lexically;
+  a relative path whose normalization escapes the root raises ``ValueError``,
+  so model-supplied ``..`` segments cannot reach files outside the workspace.
+  An absolute path passes through unchanged (with leading slashes
+  canonicalized) unless it starts with ``workspace_root``: such a path claims
+  to be inside the workspace, so it is validated the same way and a ``..``
+  traversal spelled in absolute form is refused too. Normalization is lexical
+  only: the filesystem that would resolve symlinks lives inside the sandbox,
+  not in this process.
+
+  Args:
+    path: The model-supplied path to resolve.
+    workspace_root: The absolute workspace root relative paths anchor at.
+
+  Returns:
+    The resolved POSIX path.
+
+  Raises:
+    ValueError: If a relative path escapes ``workspace_root``, or an absolute
+      path under ``workspace_root`` normalizes outside it.
+  """
+  candidate = PurePosixPath(os.fspath(path))
+  root = PurePosixPath(workspace_root)
+  root_str = str(root)
+  if candidate.is_absolute():
+    # PurePosixPath preserves exactly two leading slashes, which the kernel
+    # collapses to one, so canonicalize them before the workspace-prefix
+    # check or '//workspace/..' bypasses it.
+    absolute = "/" + str(candidate).lstrip("/")
+    if absolute != root_str and not absolute.startswith(root_str + "/"):
+      return absolute
+    anchored = PurePosixPath(posixpath.normpath(absolute))
+  else:
+    anchored = PurePosixPath(posixpath.normpath(str(root / candidate)))
+  if not anchored.is_relative_to(root):
+    raise ValueError(f"Path escapes working directory: {path}")
+  return str(anchored)

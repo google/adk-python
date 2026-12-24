@@ -61,7 +61,9 @@ from google.cloud import dataplex_v1
 
 
 def _mock_creds():
-  return mock.create_autospec(Credentials, instance=True)
+  return mock.create_autospec(
+      Credentials, instance=True, universe_domain="googleapis.com"
+  )
 
 
 def _mock_settings(app_name: str | None = "test-app"):

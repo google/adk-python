@@ -18,12 +18,9 @@ from __future__ import annotations
 
 import pydantic
 
-from ...features import experimental
-from ...features import FeatureName
 from ...tools._google_credentials import BaseGoogleCredentialsConfig
 
 
-@experimental(FeatureName.EVENTARC_TOOL_CONFIG)
 class EventarcToolConfig(pydantic.BaseModel):
   """Configuration for the Eventarc tool."""
 

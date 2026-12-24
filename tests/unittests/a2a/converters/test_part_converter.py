@@ -19,6 +19,7 @@ from unittest.mock import patch
 
 from a2a import types as a2a_types
 from google.adk.a2a import _compat
+from google.adk.a2a.converters import FileUriPolicy
 from google.adk.a2a.converters import part_converter
 from google.adk.a2a.converters.part_converter import A2A_DATA_PART_END_TAG
 from google.adk.a2a.converters.part_converter import A2A_DATA_PART_METADATA_TYPE_CODE_EXECUTION_RESULT
@@ -32,6 +33,7 @@ from google.adk.a2a.converters.part_converter import A2A_DATA_PART_START_TAG
 from google.adk.a2a.converters.part_converter import A2A_DATA_PART_TEXT_MIME_TYPE
 from google.adk.a2a.converters.part_converter import convert_a2a_part_to_genai_part
 from google.adk.a2a.converters.part_converter import convert_genai_part_to_a2a_part
+from google.adk.a2a.converters.part_converter import make_a2a_part_converter
 from google.adk.a2a.converters.utils import _get_adk_metadata_key
 from google.adk.utils.variant_utils import GoogleLLMVariant
 from google.genai import types as genai_types
@@ -129,19 +131,33 @@ class TestConvertA2aPartToGenaiPart:
     assert result.thought is None
 
   def test_convert_file_part_with_uri(self):
-    """Test conversion of A2A FilePart with URI to GenAI Part."""
-    # Arrange
+    """Default converter replaces file URIs with a text placeholder."""
     a2a_part = _compat.make_file_part_with_uri(
         uri="gs://bucket/file.txt",
         mime_type="text/plain",
         name="my_file.txt",
     )
 
-    # Act
     result = convert_a2a_part_to_genai_part(a2a_part)
 
-    # Assert
     assert result is not None
+    assert isinstance(result, genai_types.Part)
+    assert result.file_data is None
+    assert result.text == (
+        '[A2A file reference not loaded: name="my_file.txt", mime="text/plain"]'
+    )
+
+  def test_convert_file_part_with_uri_allowed_by_policy(self):
+    """Policy-admitted file URIs convert to FileData."""
+    a2a_part = _compat.make_file_part_with_uri(
+        uri="gs://bucket/file.txt",
+        mime_type="text/plain",
+        name="my_file.txt",
+    )
+    converter = make_a2a_part_converter(FileUriPolicy.allow_all())
+
+    result = converter(a2a_part)
+
     assert isinstance(result, genai_types.Part)
     assert result.file_data is not None
     assert result.file_data.file_uri == "gs://bucket/file.txt"
@@ -549,14 +565,15 @@ class TestConvertA2aPartToGenaiPartApiVariant:
         name="my_file.txt",
     )
     _compat.set_part_metadata(a2a_part, {"custom": "value"})
+    converter = make_a2a_part_converter(FileUriPolicy.allow_all())
 
     with patch(
         "google.adk.a2a.converters.part_converter.get_google_llm_variant",
         return_value=GoogleLLMVariant.VERTEX_AI,
     ):
-      result = convert_a2a_part_to_genai_part(a2a_part)
+      result = converter(a2a_part)
 
-    assert result is not None
+    assert isinstance(result, genai_types.Part)
     assert result.file_data is not None
     assert result.part_metadata is None
 
@@ -1017,9 +1034,10 @@ class TestRoundTripConversions:
     a2a_part = _compat.make_file_part_with_uri(
         uri=original_uri, mime_type=original_mime_type
     )
+    converter = make_a2a_part_converter(FileUriPolicy.allow_all())
 
     # Act
-    genai_part = convert_a2a_part_to_genai_part(a2a_part)
+    genai_part = converter(a2a_part)
     result_a2a_part = convert_genai_part_to_a2a_part(genai_part)
 
     # Assert
@@ -1253,9 +1271,10 @@ class TestRoundTripConversions:
         name="my_file.txt",
     )
     _compat.set_part_metadata(a2a_part, metadata)
+    converter = make_a2a_part_converter(FileUriPolicy.allow_all())
 
     # Act
-    genai_part = convert_a2a_part_to_genai_part(a2a_part)
+    genai_part = converter(a2a_part)
     result_a2a_part = convert_genai_part_to_a2a_part(genai_part)
 
     # Assert
@@ -1715,8 +1734,9 @@ class TestMediaControlFieldPreservation:
     )
 
     # Act
+    converter = make_a2a_part_converter(FileUriPolicy.allow_all())
     a2a_part = convert_genai_part_to_a2a_part(original)
-    restored = convert_a2a_part_to_genai_part(a2a_part)
+    restored = converter(a2a_part)
 
     # Assert
     assert a2a_part is not None
@@ -1727,8 +1747,9 @@ class TestMediaControlFieldPreservation:
   def test_media_part_without_control_fields_adds_no_metadata(self):
     """A plain media part must not grow metadata keys it never had."""
     # Act
+    converter = make_a2a_part_converter(FileUriPolicy.allow_all())
     a2a_part = convert_genai_part_to_a2a_part(self._file_data_part())
-    restored = convert_a2a_part_to_genai_part(a2a_part)
+    restored = converter(a2a_part)
 
     # Assert
     metadata = _compat.part_metadata(a2a_part)
@@ -1768,7 +1789,8 @@ class TestMediaControlFieldPreservation:
     )
 
     # Act
-    restored = convert_a2a_part_to_genai_part(a2a_part)
+    converter = make_a2a_part_converter(FileUriPolicy.allow_all())
+    restored = converter(a2a_part)
 
     # Assert
     assert restored is not None
@@ -1793,8 +1815,9 @@ class TestMediaControlFieldPreservation:
     )
 
     # Act
+    converter = make_a2a_part_converter(FileUriPolicy.allow_all())
     a2a_part = convert_genai_part_to_a2a_part(original)
-    restored = convert_a2a_part_to_genai_part(a2a_part)
+    restored = converter(a2a_part)
 
     # Assert
     assert restored is not None
@@ -1805,14 +1828,11 @@ class TestMediaControlFieldPreservation:
     """Converting an already-converted part must not change it again."""
     # Arrange
     original = self._file_data_part(video_metadata=self.VIDEO_METADATA)
+    converter = make_a2a_part_converter(FileUriPolicy.allow_all())
 
     # Act
-    first = convert_a2a_part_to_genai_part(
-        convert_genai_part_to_a2a_part(original)
-    )
-    second = convert_a2a_part_to_genai_part(
-        convert_genai_part_to_a2a_part(first)
-    )
+    first = converter(convert_genai_part_to_a2a_part(original))
+    second = converter(convert_genai_part_to_a2a_part(first))
 
     # Assert
     assert first == second

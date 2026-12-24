@@ -183,3 +183,74 @@ async def test_grounding_metadata_is_not_stored_in_state_after_invocation():
 
   # Verify grounding_metadata is not stored in the root_agent's state
   assert 'temp:_adk_grounding_metadata' not in runner.session.state
+
+
+@mark.parametrize(
+    'second_metadata',
+    [None, types.GroundingMetadata(web_search_queries=['second query'])],
+    ids=['with_plain_tool', 'with_second_grounding_tool'],
+)
+@mark.asyncio
+async def test_grounding_metadata_after_parallel_tool_calls(
+    second_metadata: types.GroundingMetadata | None,
+):
+  """Metadata stays typed, and the last grounding call's metadata wins."""
+  first_metadata = types.GroundingMetadata(
+      web_search_queries=['first query'],
+      search_entry_point=types.SearchEntryPoint(
+          rendered_content='<div>first suggestions</div>'
+      ),
+  )
+
+  def create_search_agent_tool(
+      name: str, metadata: types.GroundingMetadata
+  ) -> GoogleSearchAgentTool:
+    model = testing_utils.MockModel.create(
+        responses=[
+            LlmResponse(
+                content=types.Content(
+                    parts=[Part.from_text(text=f'response from {name}')]
+                ),
+                grounding_metadata=metadata,
+            )
+        ]
+    )
+    return GoogleSearchAgentTool(agent=Agent(name=name, model=model))
+
+  def second_tool(request: str) -> str:
+    return 'plain result'
+
+  # Both calls come in one model response, so they run in parallel and their
+  # response events are merged.
+  root_agent_model = testing_utils.MockModel.create(
+      responses=[
+          [
+              Part.from_function_call(
+                  name='first_tool', args={'request': 'test1'}
+              ),
+              Part.from_function_call(
+                  name='second_tool', args={'request': 'test2'}
+              ),
+          ],
+          'Final response from root',
+      ]
+  )
+  root_agent = Agent(
+      name='root_agent',
+      model=root_agent_model,
+      tools=[
+          create_search_agent_tool('first_tool', first_metadata),
+          create_search_agent_tool('second_tool', second_metadata)
+          if second_metadata
+          else second_tool,
+      ],
+  )
+
+  runner = testing_utils.InMemoryRunner(root_agent)
+  events = runner.run('test input')
+
+  assert any(len(event.get_function_responses()) == 2 for event in events)
+  final_event = events[-1]
+  assert final_event.content.parts[0].text == 'Final response from root'
+  assert isinstance(final_event.grounding_metadata, types.GroundingMetadata)
+  assert final_event.grounding_metadata == (second_metadata or first_metadata)

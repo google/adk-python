@@ -140,15 +140,42 @@ its instruction, description, sub-agents, and function declarations. Its
 that turn, numbered 0 as single-turn metrics expect, while the `turn_index`
 column keeps its place in the session.
 
+An agent transfer appears in `events` as a `transfer_to_agent` `function_call`
+from the agent that hands off, followed by a `transfer_to_agent`
+`function_response` whose `response` is empty, so that every
+`transfer_to_agent` call in the trace has a matching response. A resumed HITL
+call is unpaired only within its own turn and receives its `function_response`
+in the next turn of an `eval_session` row, whereas unresumed HITL calls and
+incomplete `TOOL_STARTING` calls remain unpaired even at session scope. Traces
+from earlier versions of these queries hold the `transfer_to_agent` call alone.
+A parser that skips transfers by ignoring `function_call` parts named
+`transfer_to_agent` must also ignore `function_response` parts with that name,
+or the empty response surfaces as an unmatched tool response or unexpected tool
+output.
+
 ### When a row is ready to judge
 
 A turn is ready when it has user text, has finished with an
 `INVOCATION_COMPLETED` event and an `AGENT_RESPONSE` event that has text, and
-its trace has events and no truncated payload. A session is ready when every
-turn is ready, with one exception: a turn that paused for a tool or for human
-input, and the turn whose function response resumes it, are ready together,
-because the paused turn has no reply of its own and the resuming turn has no
-user text.
+its trace has events and no truncated payload. User text comes from inline
+`text/plain` parts, or falls back to a non-sentinel `content.text_summary` when
+no inline `text/plain` part provides user text (for example, empty
+`content_parts`, or only non-inline, media, custom-attributed, or blank parts)
+and no inline `text/plain` part carries a placeholder sentinel. A function
+response or code part in `content_parts` rules the fallback out. Because
+`content_parts` is empty when the table withholds that column or when the
+plugin runs with `log_multi_modal_content=False`, and the plugin joins the
+summaries of a message's parts with `' | '`, the fallback also checks
+`content.text_summary`: a serialized function response or code prefix at the
+start or after `' | '`, such as `Executable code (PYTHON): print(1)`, or a
+summary whose `' | '` segments are all blank or placeholder sentinels, leaves
+the turn without user text. A session is ready when every turn is ready, with
+one exception: a turn that paused for a tool or for human input, and the turn
+whose function response resumes it, are ready together, because the paused turn
+has no reply of its own and the resuming turn has no user text. Resumption is
+detected from a `function_response` part in `content_parts`, or from a
+`Function response: ` segment in `content.text_summary` only when
+`content_parts` is empty.
 
 `has_truncated_content` is TRUE when an event in the trace was logged with part
 of its payload cut off, and such a row is never ready. The flag does not tell
@@ -250,8 +277,9 @@ These applications build on the same two conditions.
 
 The following query returns the turns that finished during the window, for
 metrics that judge one exchange at a time. Its lookback still has to reach the
-first event of each session, because a turn keeps its `turn_index` and the
-system prompt that its session logged first.
+first event of each session, because a turn keeps its `turn_index` and can fall
+back to the system prompt that its session logged first when the turn itself
+logs no `LLM_REQUEST` system prompt for that agent.
 
 ```python
 from google.adk.plugins import build_eval_turn_query_sql

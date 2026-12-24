@@ -14,6 +14,10 @@
 
 from __future__ import annotations
 
+import datetime
+import decimal
+import uuid
+
 from google.adk.evaluation.app_details import AgentDetails
 from google.adk.evaluation.app_details import AppDetails
 from google.adk.evaluation.eval_case import Invocation
@@ -27,6 +31,8 @@ from google.adk.evaluation.eval_metrics import RubricsBasedCriterion
 from google.adk.evaluation.eval_rubrics import Rubric
 from google.adk.evaluation.eval_rubrics import RubricContent
 from google.adk.evaluation.rubric_based_multi_turn_trajectory_evaluator import RubricBasedMultiTurnTrajectoryEvaluator
+from google.adk.memory.memory_entry import MemoryEntry
+from google.adk.tools.load_memory_tool import LoadMemoryResponse
 from google.genai import types as genai_types
 import pytest
 
@@ -139,6 +145,24 @@ class TestFormatAutoRaterPrompt:
     assert "You are a banking assistant." in prompt
     assert "transfer_funds" in prompt
 
+  def test_non_ascii_rubric_text_is_not_escaped(self):
+    """Tests that non-ASCII rubric text reaches the judge as written."""
+    rubrics = [
+        Rubric(
+            rubric_id="1",
+            rubric_content=RubricContent(text_property="エージェントは正しい"),
+        )
+    ]
+    evaluator = _make_evaluator(rubrics)
+    invocation = _make_invocation(user_text="こんにちは", rubrics=rubrics)
+    evaluator._formatted_dialogue = "USER TURN 1: こんにちは"
+    evaluator._formatted_instructions = ""
+    evaluator._formatted_tools = ""
+
+    prompt = evaluator.format_auto_rater_prompt(invocation, None)
+
+    assert '"property": "エージェントは正しい"' in prompt
+
 
 class TestDialogueAssembly:
   """Tests for the dialogue assembly logic in evaluate_invocations.
@@ -249,6 +273,80 @@ class TestDialogueAssembly:
     assert "get_balance" in evaluator._formatted_dialogue
     assert '"account_id": "123"' in evaluator._formatted_dialogue
     assert '"balance": 100' in evaluator._formatted_dialogue
+
+  @pytest.mark.asyncio
+  async def test_non_json_tool_values_are_serialized_as_json(self, evaluator):
+    """Tests that non-JSON and non-ASCII tool values reach the judge as JSON."""
+    tool_call_part = genai_types.Part(
+        function_call=genai_types.FunctionCall(
+            name="get_weather",
+            args={
+                "city": "東京",
+                "date": datetime.date(2026, 10, 30),
+                "request_id": uuid.UUID("12345678-1234-5678-1234-567812345678"),
+            },
+        )
+    )
+    tool_response_part = genai_types.Part(
+        function_response=genai_types.FunctionResponse(
+            name="get_weather",
+            response={
+                "forecast": "晴れ",
+                "updated_at": datetime.datetime(2026, 10, 30, 9, 0),
+                "rain_chance": decimal.Decimal("0.25"),
+                "alerts": {"wind"},
+                "memory": LoadMemoryResponse(
+                    memories=[
+                        MemoryEntry(
+                            content=genai_types.Content(
+                                role="user",
+                                parts=[
+                                    genai_types.Part(text="東京に住んでいます")
+                                ],
+                            ),
+                            author="user",
+                        )
+                    ]
+                ),
+            },
+        )
+    )
+    intermediate_data = InvocationEvents(
+        invocation_events=[
+            InvocationEvent(
+                author="weather_agent",
+                content=genai_types.Content(parts=[tool_call_part]),
+            ),
+            InvocationEvent(
+                author="weather_agent",
+                content=genai_types.Content(parts=[tool_response_part]),
+            ),
+        ]
+    )
+    invocations = [
+        _make_invocation(
+            user_text="What is the weather in Tokyo?",
+            agent_text="It is sunny.",
+            invocation_id="weather_agent",
+            rubrics=_RUBRICS,
+            intermediate_data=intermediate_data,
+        ),
+    ]
+    evaluator._assemble_dialogue_history(invocations)
+
+    assert evaluator._formatted_dialogue == (
+        "USER TURN 1: What is the weather in Tokyo?\n"
+        "AGENT (weather_agent) TURN 1 (tool call):"
+        ' get_weather({"city": "東京", "date": "2026-10-30",'
+        ' "request_id": "12345678-1234-5678-1234-567812345678"})\n'
+        "AGENT (weather_agent) TURN 1 (tool output): get_weather ->"
+        ' {"forecast": "晴れ", "updated_at": "2026-10-30T09:00:00",'
+        ' "rain_chance": "0.25", "alerts": ["wind"], "memory": {"memories":'
+        ' [{"content": {"parts": [{"text": "東京に住んでいます"}], "role":'
+        ' "user"},'
+        ' "custom_metadata": {}, "author": "user"}]}}\n'
+        "AGENT (weather_agent) TURN 1: It is sunny."
+    )
 
   @pytest.mark.asyncio
   async def test_app_details_instructions_and_tools(self, evaluator):

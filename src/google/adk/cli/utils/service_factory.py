@@ -417,6 +417,8 @@ def _create_task_store_from_options(
   """Creates an A2A task store based on CLI/web options."""
   from a2a.server.tasks import InMemoryTaskStore
 
+  from ...a2a.utils._bounded_task_store import _BoundedTaskStore
+
   registry = get_service_registry()
 
   if task_store_uri:
@@ -427,4 +429,4 @@ def _create_task_store_from_options(
     return registry._create_task_store_service(task_store_uri)
 
   logger.info("Using in-memory A2A task store")
-  return InMemoryTaskStore()
+  return _BoundedTaskStore(InMemoryTaskStore())

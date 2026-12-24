@@ -14,6 +14,13 @@
 
 from __future__ import annotations
 
+import base64
+import datetime
+from decimal import Decimal
+import enum
+import json
+import uuid
+
 from google.adk.utils.content_utils import _filter_media_history
 from google.adk.utils.content_utils import _filter_media_parts
 from google.adk.utils.content_utils import _is_adk_live_artifact_part
@@ -23,7 +30,10 @@ from google.adk.utils.content_utils import is_audio_part
 from google.adk.utils.content_utils import SKIP_THOUGHT_SIGNATURE_VALIDATOR
 from google.adk.utils.content_utils import to_user_content
 from google.genai import types
+from pydantic import Base64Bytes
 from pydantic import BaseModel
+from pydantic import Field
+from pydantic_core import PydanticSerializationError
 import pytest
 
 
@@ -95,6 +105,94 @@ def test_to_user_content_list_input_preserves_non_ascii():
   assert 'שלום' in text
   assert '你好' in text
   assert '\\u' not in text
+
+
+def test_to_user_content_dict_with_rich_types_serializes_to_json():
+  """Dicts with rich Python types serialize to UTF-8 JSON text."""
+
+  class _Color(enum.Enum):
+    RED = 'red'
+
+  ref = uuid.UUID('12345678-1234-5678-1234-567812345678')
+  content = to_user_content({
+      'start': datetime.date(2026, 10, 17),
+      'at': datetime.datetime(2026, 10, 17, 12, 34, 56),
+      'amount': Decimal('12.50'),
+      'ref': ref,
+      'color': _Color.RED,
+      'tags': {'a'},
+      'city': '北京',
+  })
+
+  text = content.parts[0].text
+  assert content.role == 'user'
+  assert '北京' in text
+  assert '\\u' not in text
+  assert json.loads(text) == {
+      'start': '2026-10-17',
+      'at': '2026-10-17T12:34:56',
+      'amount': '12.50',
+      'ref': str(ref),
+      'color': 'red',
+      'tags': ['a'],
+      'city': '北京',
+  }
+
+
+def test_to_user_content_dict_with_non_string_keys_serializes_to_json():
+  ref = uuid.UUID('12345678-1234-5678-1234-567812345678')
+  content = to_user_content({
+      datetime.date(2026, 10, 17): 'launch',
+      ref: 2,
+  })
+
+  assert json.loads(content.parts[0].text) == {
+      '2026-10-17': 'launch',
+      str(ref): 2,
+  }
+
+
+def test_to_user_content_list_with_rich_types_serializes_to_json():
+  ref = uuid.UUID('12345678-1234-5678-1234-567812345678')
+  content = to_user_content(
+      [datetime.date(2026, 10, 17), Decimal('12.50'), ref]
+  )
+
+  assert json.loads(content.parts[0].text) == [
+      '2026-10-17',
+      '12.50',
+      str(ref),
+  ]
+
+
+def test_to_user_content_nested_aliased_basemodel_uses_field_names():
+  class _Aliased(BaseModel):
+    my_field: str = Field(alias='myField')
+
+  content = to_user_content({'item': _Aliased(myField='value')})
+
+  assert json.loads(content.parts[0].text) == {'item': {'my_field': 'value'}}
+
+
+def test_to_user_content_base64_bytes_not_double_encoded():
+  class _Payload(BaseModel):
+    data: Base64Bytes
+
+  encoded = base64.b64encode(b'\xff\xfe').decode()
+  dumped = _Payload.model_validate({'data': encoded}).model_dump(
+      exclude_none=True
+  )
+  content = to_user_content(dumped)
+
+  assert json.loads(content.parts[0].text) == {'data': encoded}
+
+
+def test_to_user_content_unserializable_object_in_dict_raises():
+  class _Opaque:
+    pass
+
+  with pytest.raises(PydanticSerializationError):
+    to_user_content({'bad': _Opaque()})
 
 
 def _blob_part(mime_type: str) -> types.Part:

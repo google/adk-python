@@ -15,7 +15,6 @@
 import asyncio
 import dataclasses
 from types import SimpleNamespace
-from typing import Optional
 
 from google.adk.agents.llm_agent import Agent
 from google.adk.tools.function_tool import FunctionTool
@@ -36,8 +35,8 @@ class _LegacyRagResource:
   is exercised against the shape rather than the class.
   """
 
-  rag_corpus: Optional[str] = None
-  rag_file_ids: Optional[list[str]] = None
+  rag_corpus: str | None = None
+  rag_file_ids: list[str] | None = None
 
 
 def noop_tool(x: str) -> str:

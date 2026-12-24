@@ -150,11 +150,12 @@ The options below configure bidirectional audio, video, transcription, and conne
 | `translation_config` | `types.TranslationConfig \| None` | `None` | Configures real-time speech-to-speech translation on supported live translation models. |
 | `enable_affective_dialog` | `bool \| None` | `None` | Enables emotion-aware response adaptation on live models that support affective dialog. |
 | `proactivity` | `types.ProactivityConfig \| None` | `None` | Configures proactive model responses and filtering of irrelevant background input. |
-| `session_resumption` | `types.SessionResumptionConfig \| None` | `None` | Configures transparent live WebSocket session resumption across reconnections. |
+| `session_resumption` | `types.SessionResumptionConfig \| None` | `None` | Configures live WebSocket session resumption across reconnections. |
 | `history_config` | `types.HistoryConfig \| None` | `None` | Controls how prior conversation history is exchanged with the live server. |
 | `context_window_compression` | `types.ContextWindowCompressionConfig \| None` | `None` | Enables sliding-window or token compression for long live streaming sessions. |
 | `save_live_blob` | `bool` | `False` | Persists live audio and video media payloads to session and artifact storage. |
 | `save_live_audio` | `bool` | `False` | Deprecated alias that emits `DeprecationWarning` whenever passed, including `False`, and sets `save_live_blob=True` when `True`. |
+| `enable_live_context_updates` | `bool` | `True` | Updates the live model's system instruction and tools when session state changes or a model turn ends. See [Live context updates](../../live/context_updates/index.md). |
 
 **`output_audio_transcription` and `input_audio_transcription`** both default to a new `types.AudioTranscriptionConfig()` instance rather than `None`, so live audio sessions record input and output transcripts out of the box. Explicitly pass `output_audio_transcription=None` or `input_audio_transcription=None` to turn transcription off.
 
@@ -320,6 +321,7 @@ async def run_with_editor_context(
 
 * [Runner and InMemoryRunner](../../runners/runner/index.md) - Turn-based invocation lifecycle, session resolution, and `run_async` options.
 * [Runner Live Streaming](../../runners/runner/live.md) - Bidirectional live streaming with `Runner.run_live` and `LiveRequestQueue`.
+* [Live context updates](../../live/context_updates/index.md) - Updating a live session's system instruction and tools while the connection is open.
 * [ServiceTier](../../models/service_tier/index.md) - Off-peak deferred queuing and Interactions API serving tiers.
 * [TelemetryConfig](../../telemetry/telemetry_config/index.md) - Per-invocation OpenTelemetry span capture rules and environment locks.
 * [Session and BaseSessionService](../../sessions/session/index.md) - Session persistence backends and `GetSessionConfig` window filtering.
