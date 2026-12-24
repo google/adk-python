@@ -53,15 +53,15 @@ logger = logging.getLogger("google_adk." + __name__)
 
 
 def _enum_members_to_values(args: dict[str, Any]) -> dict[str, Any]:
-  """Returns args with each Enum member, alone or in a list, as its value."""
+  """Returns args with Enum members, alone or in a list or set, as values."""
 
   def to_value(value: Any) -> Any:
     return value.value if isinstance(value, Enum) else value
 
   return {
       name: (
-          [to_value(item) for item in value]
-          if isinstance(value, list)
+          type(value)(to_value(item) for item in value)
+          if isinstance(value, (list, set, frozenset))
           else to_value(value)
       )
       for name, value in args.items()
