@@ -677,7 +677,13 @@ class RestApiTool(BaseTool):
         elif base_mime_type == "application/x-www-form-urlencoded":
           body_kwargs["data"] = _to_urlencoded_fields(body_data)
         elif base_mime_type == "multipart/form-data":
-          body_kwargs["files"] = _to_multipart_fields(body_data)
+          multipart_fields = _to_multipart_fields(body_data)
+          if request_body.required and not multipart_fields:
+            raise InputValidationError(
+                "The multipart request body is required, but none of its"
+                " fields has a value."
+            )
+          body_kwargs["files"] = multipart_fields
         elif base_mime_type in ("application/octet-stream", "text/plain"):
           if isinstance(body_data, str):
             content_type = email.message.Message()

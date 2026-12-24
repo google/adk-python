@@ -5900,7 +5900,11 @@ def test_prepare_request_params_unresolved_schema_ref_raises(sample_endpoint):
 
 
 async def _call_capturing_request(
-    *, mime_type: str, schema: OpenAPISchema, args: dict[str, object]
+    *,
+    mime_type: str,
+    schema: OpenAPISchema,
+    args: dict[str, object],
+    required: bool = False,
 ) -> tuple[dict[str, Any], list[httpx.Request]]:
   captured_requests: list[httpx.Request] = []
 
@@ -5917,7 +5921,8 @@ async def _call_capturing_request(
       operation=Operation(
           operationId="send",
           requestBody=RequestBody(
-              content={mime_type: MediaType(schema=schema)}
+              content={mime_type: MediaType(schema=schema)},
+              required=required,
           ),
       ),
       httpx_client_factory=lambda: httpx.AsyncClient(
@@ -6057,6 +6062,35 @@ async def test_call_sends_non_file_multipart_values_as_form_fields() -> None:
       in request.content
   )
   assert b'name="note"; filename="upload"' in request.content
+
+
+@pytest.mark.asyncio
+async def test_call_omits_optional_multipart_body_without_values() -> None:
+  _, captured_requests = await _call_capturing_request(
+      mime_type="multipart/form-data",
+      schema=_OBJECT_SCHEMA,
+      args={"name": None},
+  )
+
+  (request,) = captured_requests
+  assert request.content == b""
+  assert "content-type" not in request.headers
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("args", [{"name": None}, {}])
+async def test_call_returns_error_for_required_multipart_body_without_values(
+    args: dict[str, object],
+) -> None:
+  result, captured_requests = await _call_capturing_request(
+      mime_type="multipart/form-data",
+      schema=_OBJECT_SCHEMA,
+      args=args,
+      required=True,
+  )
+
+  assert not captured_requests
+  assert "multipart request body is required" in result["error"]
 
 
 @pytest.mark.asyncio
