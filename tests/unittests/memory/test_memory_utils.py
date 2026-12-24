@@ -74,6 +74,12 @@ def test_is_mark(char, expected):
         ('\u0301abc', '', ['abc']),
         # Keycap emoji keeps combining marks attached to the base digit
         ('Room 1️⃣ is free', '', ['Room', '1️⃣', 'is', 'free']),
+        # A keycap emoji does not join the word next to it
+        ('1️⃣Install', '', ['1️⃣', 'Install']),
+        ('Step1️⃣', '', ['Step', '1️⃣']),
+        ('1️⃣2️⃣', '', ['1️⃣', '2️⃣']),
+        ('1\u20e3Install', '', ['1\u20e3', 'Install']),
+        ('2️⃣दिल्ली', '', ['2️⃣', 'दिल्ली']),
         # extra_chars preserves SQLite-specific characters like '%'
         ('50% off', '', ['50', 'off']),
         ('50% off', '%', ['50%', 'off']),
