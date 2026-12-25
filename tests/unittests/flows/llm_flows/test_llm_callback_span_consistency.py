@@ -669,6 +669,12 @@ class _ActiveSpanRecorder(BasePlugin):
   async def on_run_error_callback(self, *, invocation_context, error):
     self._record('on_run_error')
 
+  async def before_node_callback(self, *, node, ctx):
+    self._record(f'before_node {node.name}')
+
+  async def after_node_callback(self, *, node, ctx):
+    self._record(f'after_node {node.name}')
+
   async def before_agent_callback(self, *, agent, callback_context):
     self._record('before_agent')
 
@@ -791,6 +797,8 @@ async def test_agent_root_callbacks_run_inside_the_span_they_observe(
       'before_run': {run_span},
       'on_event': {run_span},
       'after_run': {run_span},
+      'before_node assistant': {run_span},
+      'after_node assistant': {run_span},
       'before_agent': {_AGENT_SPAN},
       'after_agent': {_AGENT_SPAN},
       'before_model': {model_span},
@@ -821,6 +829,12 @@ async def test_workflow_root_callbacks_run_inside_the_span_they_observe(
       'before_run': {run_span},
       'on_event': {run_span},
       'after_run': {run_span},
+      'before_node root_workflow': {run_span},
+      'after_node root_workflow': {run_span},
+      'before_node node_tool': {'invoke_node node_tool'},
+      'after_node node_tool': {'invoke_node node_tool'},
+      'before_node assistant': {run_span},
+      'after_node assistant': {run_span},
       'before_agent': {_AGENT_SPAN},
       'after_agent': {_AGENT_SPAN},
       'before_model': {model_span},
