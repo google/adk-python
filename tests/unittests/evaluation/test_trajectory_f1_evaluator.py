@@ -119,6 +119,29 @@ async def test_required_arguments_must_be_present_and_equal(args):
   assert result.overall_score == 0.0
 
 
+@pytest.mark.parametrize(
+    ("args", "score"),
+    [
+        ({"filters": {"city": "Rome"}, "limit": 2}, 1.0),
+        ({"filters": {"city": "Rome", "rooms": 2}}, 0.0),
+    ],
+)
+async def test_required_arguments_allow_extra_keys_only_at_top_level(
+    args, score
+):
+  """Nested argument values must match the reference in full."""
+  actual = types.FunctionCall(name="search", args=args)
+  expected = types.FunctionCall(
+      name="search", args={"filters": {"city": "Rome"}}
+  )
+
+  result = await _evaluate(
+      [_turn(actual)], [_turn(expected)], matchMode="name_and_required_args"
+  )
+
+  assert result.overall_score == score
+
+
 @pytest.mark.parametrize(("ordered", "score"), [(True, 0.5), (False, 1.0)])
 async def test_unordered_matching_can_reassign_a_repeated_call(ordered, score):
   """Only the first actual call can satisfy the second reference."""
