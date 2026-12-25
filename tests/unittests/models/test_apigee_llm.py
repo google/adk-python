@@ -15,6 +15,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import time
 from typing import Any
@@ -23,7 +24,11 @@ from typing import cast
 from unittest import mock
 from unittest.mock import AsyncMock
 
+from google.adk import runners
 from google.adk import version
+from google.adk.agents.llm_agent import LlmAgent
+from google.adk.agents.run_config import RunConfig
+from google.adk.agents.run_config import StreamingMode
 from google.adk.features._feature_registry import FeatureName
 from google.adk.features._feature_registry import temporary_feature_override
 from google.adk.flows.llm_flows.context import _fencing
@@ -1736,3 +1741,248 @@ async def _sent_tool_description(
     _ = [item async for item in client.generate_content_async(request, False)]
   _, call_kwargs = http_client.post.await_args
   return call_kwargs['json']['tools'][0]['function']['description']
+
+
+_TRAILING_USAGE = {
+    'prompt_tokens': 10,
+    'completion_tokens': 5,
+    'total_tokens': 15,
+    'completion_tokens_details': {'reasoning_tokens': 3},
+    'prompt_tokens_details': {'cached_tokens': 4},
+}
+
+
+def _text_stream_chunks() -> list[dict[str, Any]]:
+  return [
+      {'choices': [{'delta': {'role': 'assistant', 'content': 'Done'}}]},
+      {'choices': [{'delta': {}, 'finish_reason': 'stop'}]},
+  ]
+
+
+def _tool_call_stream_chunks() -> list[dict[str, Any]]:
+  call = {
+      'index': 0,
+      'id': 'call_1',
+      'type': 'function',
+      'function': {'name': 'get_weather', 'arguments': '{"city": "Paris"}'},
+  }
+  return [
+      {'choices': [{'delta': {'role': 'assistant', 'tool_calls': [call]}}]},
+      {'choices': [{'delta': {}, 'finish_reason': 'tool_calls'}]},
+  ]
+
+
+async def _stream_responses(
+    chunks: list[dict[str, Any]], *, done: bool = True
+) -> list[LlmResponse]:
+  """Streams SSE chunks through CompletionsHTTPClient over a mock transport."""
+  body = ''.join(f'data: {json.dumps(chunk)}\n\n' for chunk in chunks)
+  if done:
+    body += 'data: [DONE]\n\n'
+
+  def respond(request: httpx.Request) -> httpx.Response:
+    del request
+    return httpx.Response(
+        200, headers={'Content-Type': 'text/event-stream'}, content=body
+    )
+
+  async with httpx.AsyncClient(
+      transport=httpx.MockTransport(respond)
+  ) as http_client:
+    with mock.patch(
+        'google.adk.models.apigee_llm.httpx.AsyncClient',
+        return_value=http_client,
+    ):
+      client = CompletionsHTTPClient(base_url='https://apigee.test/v1')
+      request = LlmRequest(model='apigee/openai/gpt-4o', contents=[])
+      responses = [
+          response
+          async for response in client.generate_content_async(
+              request, stream=True
+          )
+      ]
+      await client.aclose()
+  return responses
+
+
+def _assert_usage_once(responses: list[LlmResponse]) -> LlmResponse:
+  """Checks that usage is counted once, on the last and only final response."""
+  final = responses[-1]
+  assert [r for r in responses if not r.partial] == [final]
+  assert [r for r in responses if not r.partial and r.usage_metadata] == [final]
+  assert final.usage_metadata is not None
+  assert final.usage_metadata.total_token_count == 15
+  assert final.usage_metadata.thoughts_token_count == 3
+  assert final.usage_metadata.cached_content_token_count == 4
+  return final
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('done', [True, False])
+async def test_streaming_trailing_usage_frame_attaches_to_final_text(
+    done: bool,
+) -> None:
+  """A usage frame after the finish reason lands on the final response."""
+  chunks = _text_stream_chunks() + [
+      {'choices': [], 'usage': _TRAILING_USAGE, 'id': 'completion_1'}
+  ]
+
+  responses = await _stream_responses(chunks, done=done)
+
+  final = _assert_usage_once(responses)
+  assert final.content is not None
+  assert final.content.parts == [types.Part.from_text(text='Done')]
+  assert final.finish_reason == types.FinishReason.STOP
+  assert final.custom_metadata is not None
+  assert final.custom_metadata['id'] == 'completion_1'
+
+
+@pytest.mark.asyncio
+async def test_streaming_trailing_usage_frame_attaches_to_final_tool_call() -> (
+    None
+):
+  """A usage frame after a tool-call finish lands on the final response."""
+  chunks = _tool_call_stream_chunks() + [
+      {'choices': [], 'usage': _TRAILING_USAGE}
+  ]
+
+  responses = await _stream_responses(chunks)
+
+  final = _assert_usage_once(responses)
+  function_calls = final.get_function_calls()
+  assert len(function_calls) == 1
+  assert function_calls[0].name == 'get_weather'
+  assert function_calls[0].args == {'city': 'Paris'}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    'make_chunks', [_text_stream_chunks, _tool_call_stream_chunks]
+)
+async def test_streaming_usage_on_finish_chunk_is_unchanged(
+    make_chunks: Any,
+) -> None:
+  """Usage sent with the finish reason stays on the final response."""
+  chunks = make_chunks()
+  chunks[-1]['usage'] = _TRAILING_USAGE
+
+  responses = await _stream_responses(chunks)
+
+  _assert_usage_once(responses)
+  assert len(responses) == len(chunks) + 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    'make_chunks', [_text_stream_chunks, _tool_call_stream_chunks]
+)
+async def test_streaming_without_usage_is_unchanged(make_chunks: Any) -> None:
+  """A stream without usage yields the same responses, none with usage."""
+  chunks = make_chunks()
+
+  responses = await _stream_responses(chunks)
+
+  assert len(responses) == len(chunks) + 1
+  assert all(r.partial for r in responses[:-1])
+  assert not responses[-1].partial
+  assert all(r.usage_metadata is None for r in responses)
+
+
+class _FailingSseStream(httpx.AsyncByteStream):
+  """Sends SSE chunks, then fails like a dropped connection."""
+
+  def __init__(self, chunks: list[dict[str, Any]]) -> None:
+    self._chunks = chunks
+
+  async def __aiter__(self) -> AsyncGenerator[bytes, None]:
+    for chunk in self._chunks:
+      yield f'data: {json.dumps(chunk)}\n\n'.encode()
+    raise httpx.ReadError('connection dropped')
+
+
+def _failing_stream_client(chunks: list[dict[str, Any]]) -> httpx.AsyncClient:
+  def respond(request: httpx.Request) -> httpx.Response:
+    del request
+    return httpx.Response(
+        200,
+        headers={'Content-Type': 'text/event-stream'},
+        stream=_FailingSseStream(chunks),
+    )
+
+  return httpx.AsyncClient(transport=httpx.MockTransport(respond))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('trailing_usage', [False, True])
+async def test_streaming_error_after_finish_yields_final_then_raises(
+    trailing_usage: bool,
+) -> None:
+  """A stream error after the finish chunk still yields the final answer."""
+  chunks = _text_stream_chunks()
+  if trailing_usage:
+    chunks.append({'choices': [], 'usage': _TRAILING_USAGE})
+  responses = []
+
+  async with _failing_stream_client(chunks) as http_client:
+    with mock.patch(
+        'google.adk.models.apigee_llm.httpx.AsyncClient',
+        return_value=http_client,
+    ):
+      client = CompletionsHTTPClient(base_url='https://apigee.test/v1')
+      request = LlmRequest(model='apigee/openai/gpt-4o', contents=[])
+      with pytest.raises(httpx.ReadError, match='connection dropped'):
+        async for response in client.generate_content_async(
+            request, stream=True
+        ):
+          responses.append(response)
+      await client.aclose()
+
+  final = responses[-1]
+  assert not final.partial
+  assert final.content is not None
+  assert final.content.parts == [types.Part.from_text(text='Done')]
+  if trailing_usage:
+    _assert_usage_once(responses)
+  else:
+    assert final.usage_metadata is None
+
+
+@pytest.mark.asyncio
+async def test_runner_emits_final_event_before_stream_error() -> None:
+  """The runner persists the final answer before surfacing a stream error."""
+  events = []
+  async with _failing_stream_client(_text_stream_chunks()) as http_client:
+    with mock.patch(
+        'google.adk.models.apigee_llm.httpx.AsyncClient',
+        return_value=http_client,
+    ):
+      llm = ApigeeLlm(
+          model='apigee/openai/gpt-4o', proxy_url='https://apigee.test/v1'
+      )
+      runner = runners.InMemoryRunner(agent=LlmAgent(name='agent', model=llm))
+      session = await runner.session_service.create_session(
+          app_name=runner.app_name, user_id='user'
+      )
+      with pytest.raises(httpx.ReadError, match='connection dropped'):
+        async for event in runner.run_async(
+            user_id='user',
+            session_id=session.id,
+            new_message=types.Content(
+                role='user', parts=[types.Part.from_text(text='hi')]
+            ),
+            run_config=RunConfig(streaming_mode=StreamingMode.SSE),
+        ):
+          events.append(event)
+      await llm._completions_http_client.aclose()
+
+  final_events = [e for e in events if e.author == 'agent' and not e.partial]
+  assert [e.content.parts[0].text for e in final_events if e.content] == [
+      'Done'
+  ]
+  session = await runner.session_service.get_session(
+      app_name=runner.app_name, user_id='user', session_id=session.id
+  )
+  assert any(
+      e.author == 'agent' and e.content and e.content.parts[0].text == 'Done'
+      for e in session.events
+  )
