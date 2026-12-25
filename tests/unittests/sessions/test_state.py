@@ -331,6 +331,55 @@ def test_assigning_a_key_is_still_validated_against_the_schema():
     state['unknown_field'] = 'bad'
 
 
+def test_invalid_nested_list_write_is_rejected_and_rolled_back():
+  state, delta = _state_under_schema()
+
+  state['tags'].append(123)
+
+  with pytest.raises(StateSchemaError):
+    state.has_delta()
+  assert state['tags'] == ['alpha']
+  assert delta == {}
+  # The rollback refreshes the snapshot, so a later check is clean.
+  assert not state.has_delta()
+
+
+def test_invalid_nested_write_after_a_valid_one_rolls_back_to_it():
+  state, delta = _state_under_schema()
+
+  state['tags'].append('beta')
+  assert state.has_delta()
+  state['tags'].append(123)
+
+  with pytest.raises(StateSchemaError):
+    state.has_delta()
+  assert state['tags'] == ['alpha', 'beta']
+  assert delta == {'tags': ['alpha', 'beta']}
+
+
+class _ItemsSchema(BaseModel):
+  items: list[int]
+  scores: dict[str, int]
+
+
+def test_invalid_nested_mutations_are_validated_like_assignment():
+  value: dict[str, Any] = {'items': [1], 'scores': {'math': 90}}
+  delta: dict[str, Any] = {}
+  state = State(value=value, delta=delta, schema=_ItemsSchema)
+
+  state['items'].append('wrong')
+  with pytest.raises(StateSchemaError):
+    state.has_delta()
+  assert value == {'items': [1], 'scores': {'math': 90}}
+  assert delta == {}
+
+  state['scores']['math'] = 'wrong'
+  with pytest.raises(StateSchemaError):
+    state.has_delta()
+  assert value == {'items': [1], 'scores': {'math': 90}}
+  assert delta == {}
+
+
 def test_superseded_write_by_another_state_is_visible_and_dropped_from_delta():
   """A newer write to the shared session dict supersedes an older delta."""
   session_state: dict[str, Any] = {}
