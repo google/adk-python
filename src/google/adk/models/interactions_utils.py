@@ -2109,7 +2109,8 @@ async def _wait_for_interaction(
   logger.info(
       'Interaction %s reached status %s.', interaction.id, interaction.status
   )
-  logger.debug(build_interactions_response_log(interaction))
+  if logger.isEnabledFor(logging.DEBUG):
+    logger.debug(build_interactions_response_log(interaction))
   return interaction
 
 
@@ -2196,7 +2197,8 @@ async def _create_interactions(
     )
     state = _StreamState()
     async for event in responses:
-      logger.debug(build_interactions_event_log(event))
+      if logger.isEnabledFor(logging.DEBUG):
+        logger.debug(build_interactions_event_log(event))
       interaction_id = _extract_stream_interaction_id(event)
       if interaction_id:
         current_interaction_id = interaction_id
@@ -2214,7 +2216,8 @@ async def _create_interactions(
         **create_kwargs, stream=False, **request_kwargs
     )
     logger.info('Interaction response received.')
-    logger.debug(build_interactions_response_log(interaction))
+    if logger.isEnabledFor(logging.DEBUG):
+      logger.debug(build_interactions_response_log(interaction))
     if interaction.status in _PENDING_INTERACTION_STATUSES:
       interaction = await _wait_for_interaction(
           api_client,
@@ -2294,17 +2297,20 @@ async def generate_content_via_interactions(
       previous_interaction_id,
   )
 
-  logger.debug(
-      build_interactions_request_log(
-          model=llm_request.model or '',
-          input_steps=input_steps,
-          system_instruction=system_instruction,
-          tools=interaction_tools if interaction_tools else None,
-          generation_config=generation_config if generation_config else None,
-          previous_interaction_id=previous_interaction_id,
-          stream=stream,
-      )
-  )
+  if logger.isEnabledFor(logging.DEBUG):
+    logger.debug(
+        build_interactions_request_log(
+            model=llm_request.model or '',
+            input_steps=input_steps,
+            system_instruction=system_instruction,
+            tools=interaction_tools if interaction_tools else None,
+            generation_config=(
+                generation_config if generation_config else None
+            ),
+            previous_interaction_id=previous_interaction_id,
+            stream=stream,
+        )
+    )
 
   # Assemble the create() kwargs for the model path and delegate the
   # transport + conversion loop to the shared helper.

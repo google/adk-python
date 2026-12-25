@@ -5894,6 +5894,84 @@ class TestCreateInteractionsWaitsForPending:
     assert responses[0].content.parts[0].text == 'Sunny in Tokyo.'
 
 
+class TestDebugLogGuards:
+  """Debug log builders run only when DEBUG logging is enabled."""
+
+  @pytest.mark.parametrize(
+      ('level', 'builds_logs'), [(logging.INFO, False), (logging.DEBUG, True)]
+  )
+  async def test_streaming_request_and_event_logs_are_built_only_at_debug(
+      self, monkeypatch, caplog, level, builds_logs
+  ):
+    request_log = MagicMock(
+        wraps=interactions_utils.build_interactions_request_log
+    )
+    event_log = MagicMock(wraps=interactions_utils.build_interactions_event_log)
+    monkeypatch.setattr(
+        interactions_utils, 'build_interactions_request_log', request_log
+    )
+    monkeypatch.setattr(
+        interactions_utils, 'build_interactions_event_log', event_log
+    )
+    events = [
+        StepDelta(index=0, delta=interactions.TextDelta(text='Hello')),
+        StepDelta(index=0, delta=interactions.TextDelta(text=' world')),
+    ]
+    api_client = _FakeApiClient(events=events)
+    llm_request = LlmRequest(
+        model='gemini-2.5-flash',
+        contents=[
+            types.Content(role='user', parts=[types.Part.from_text(text='hi')])
+        ],
+    )
+
+    with caplog.at_level(level, logger=interactions_utils.logger.name):
+      await _drain(
+          interactions_utils.generate_content_via_interactions(
+              api_client, llm_request, stream=True
+          )
+      )
+
+    assert request_log.call_count == (1 if builds_logs else 0)
+    assert event_log.call_count == (len(events) if builds_logs else 0)
+    assert builds_logs == any(
+        'Interactions SSE Event: step.delta' in r.getMessage()
+        for r in caplog.records
+    )
+
+  @pytest.mark.parametrize(
+      ('level', 'builds_logs'), [(logging.INFO, False), (logging.DEBUG, True)]
+  )
+  async def test_create_and_poll_response_logs_are_built_only_at_debug(
+      self, monkeypatch, caplog, recorded_sleeps, level, builds_logs
+  ):
+    del recorded_sleeps
+    response_log = MagicMock(
+        wraps=interactions_utils.build_interactions_response_log
+    )
+    monkeypatch.setattr(
+        interactions_utils, 'build_interactions_response_log', response_log
+    )
+    api_client = _FakeApiClient(
+        interaction=_interaction_with_status('queued'),
+        poll_results=[
+            _interaction_with_status('completed', text='Sunny in Tokyo.')
+        ],
+    )
+
+    with caplog.at_level(level, logger=interactions_utils.logger.name):
+      await _drain(
+          interactions_utils._create_interactions(
+              api_client,
+              create_kwargs={'model': 'gemini-2.5-flash'},
+              stream=False,
+          )
+      )
+
+    # One response log for the create call and one for the final poll.
+    assert response_log.call_count == (2 if builds_logs else 0)
+
+
 _ECHO_SIGNATURE = base64.b64encode(b'sig-bytes').decode('utf-8')
 
 

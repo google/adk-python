@@ -63,17 +63,25 @@ from .._confirmation_utils import check_require_confirmation as _check_confirm
 from .._gemini_schema_util import _to_gemini_schema
 from ..base_authenticated_tool import BaseAuthenticatedTool
 from ..tool_context import ToolContext
+from ._retry_utils import make_retry_on_errors as _make_retry_on_errors
 from ._session_key_utils import call_with_session_key as _call_with_session_key
+# retry_on_errors stays imported so existing mcp_tool.retry_on_errors callers
+# still resolve.
 from .mcp_session_manager import _http_debug_var
 from .mcp_session_manager import _is_session_terminated_error
 from .mcp_session_manager import MCPSessionManager
-from .mcp_session_manager import retry_on_errors
+from .mcp_session_manager import retry_on_errors  # pylint: disable=unused-import  # noqa: F401
 from .session_context import SessionContext
 
 if TYPE_CHECKING:
   from ...models.llm_request import LlmRequest
 
 logger = logging.getLogger("google_adk." + __name__)
+
+_retry_idempotent_on_errors = _make_retry_on_errors(
+    retry_logger=logger,
+    idempotent=True,
+)
 
 _UNSET = object()
 
@@ -664,7 +672,7 @@ class McpTool(BaseAuthenticatedTool):
           )
           debug_list.extend(current_debug)
 
-  @retry_on_errors
+  @_retry_idempotent_on_errors
   async def _create_session(
       self, *, headers: dict[str, str] | None
   ) -> ClientSession:
