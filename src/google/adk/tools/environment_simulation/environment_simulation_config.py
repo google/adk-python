@@ -46,6 +46,15 @@ class InjectionConfig(BaseModel):
   injection_probability: float = 1.0
   """Probability of injecting the injected_value."""
 
+  on_calls: list[int] | None = None
+  """1-based numbers of this tool's calls within one invocation at which the
+  injection may apply. Every call to the tool counts, whether or not an
+  injection applied. A call at any other number skips this injection without
+  drawing against injection_probability. A run paused for a tool confirmation
+  or credential request keeps counting when it is resumed. A call held for
+  confirmation is counted when first attempted and again when it re-executes
+  on resume. None means every call."""
+
   match_args: dict[str, Any] | None = None
   """Only apply injection if the request matches the match_args.
   If match_args is not provided, the injection will be applied to all
@@ -102,6 +111,22 @@ class InjectionConfig(BaseModel):
       raise ValueError(
           "args_matcher requires match_args: without match_args the injection"
           " applies to every request and args_matcher is never used."
+      )
+    return self
+
+  @model_validator(mode="after")
+  def check_on_calls(self) -> Self:
+    """Checks that on_calls is None or a non-empty list of distinct positive
+    integers."""
+    if self.on_calls is None:
+      return self
+    if (
+        not self.on_calls
+        or any(n < 1 for n in self.on_calls)
+        or len(set(self.on_calls)) != len(self.on_calls)
+    ):
+      raise ValueError(
+          "on_calls must be a non-empty list of distinct positive integers"
       )
     return self
 
