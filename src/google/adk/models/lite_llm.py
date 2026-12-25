@@ -4586,7 +4586,17 @@ async def _build_completion_inputs(
   ):
     mode = llm_request.config.tool_config.function_calling_config.mode
     if mode == types.FunctionCallingConfigMode.ANY:
-      tool_choice = "required"
+      allowed_names = (
+          llm_request.config.tool_config.function_calling_config.allowed_function_names
+          or ()
+      )
+      if len(allowed_names) == 1:
+        tool_choice = {
+            "type": "function",
+            "function": {"name": allowed_names[0]},
+        }
+      else:
+        tool_choice = "required"
     elif mode == types.FunctionCallingConfigMode.NONE:
       tool_choice = "none"
     # AUTO → None (provider default)
