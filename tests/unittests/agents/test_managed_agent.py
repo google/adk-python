@@ -1423,3 +1423,22 @@ def test_run_async_logs_environment_summary_without_config_fields(
   expected_sent = prior_env_id or environment
   if expected_sent is not None:
     assert client.aio.interactions.calls[0]['environment'] == expected_sent
+
+
+@pytest.mark.parametrize(
+    ('level', 'expected_calls'), [(logging.INFO, 0), (logging.DEBUG, 1)]
+)
+def test_run_async_builds_request_log_only_at_debug(
+    monkeypatch, caplog, level, expected_calls
+):
+  from google.adk.agents import _managed_agent as mod
+
+  request_log = MagicMock(wraps=mod.build_interactions_request_log)
+  monkeypatch.setattr(mod, 'build_interactions_request_log', request_log)
+  client = _RecordingClient([[]])
+  agent = ManagedAgent(name='mgr', agent_id='agents/a', api_client=client)
+
+  with caplog.at_level(level, logger=mod.logger.name):
+    asyncio.run(_drain(agent._run_async_impl(_user_ctx('hi'))))
+
+  assert request_log.call_count == expected_calls

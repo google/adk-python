@@ -2361,8 +2361,9 @@ async def _get_content(
       if file_mime_type:
         file_mime_type = _normalize_mime_type(file_mime_type)
 
-      # For OpenAI/Azure: HTTP media URLs (image, video, audio) are sent as
-      # typed URL blocks and must be handled before the generic text fallback.
+      # Handle HTTP image/video URLs before the generic file URI checks.
+      # For OpenAI only, LiteLLM also converts PDF URLs into inline file data.
+      # Do not forward an unverified document or Azure URL as an uploaded ID.
       if provider in _FILE_ID_REQUIRED_PROVIDERS and _is_http_url(
           part.file_data.file_uri
       ):
@@ -2381,6 +2382,17 @@ async def _get_content(
                 _VideoContentObject(
                     type="video_url",
                     video_url={"url": part.file_data.file_uri},
+                )
+            )
+            continue
+          if provider == "openai" and file_mime_type == "application/pdf":
+            content_objects.append(
+                _FileContentObject(
+                    type="file",
+                    file={
+                        "file_id": part.file_data.file_uri,
+                        "format": file_mime_type,
+                    },
                 )
             )
             continue
@@ -2594,48 +2606,83 @@ _DS_TCALLS_END = "\u003c\uff5ctool\u2581calls\u2581end\uff5c\u003e"
 _DS_TCALL_BEGIN = "\u003c\uff5ctool\u2581call\u2581begin\uff5c\u003e"
 _DS_TCALL_END = "\u003c\uff5ctool\u2581call\u2581end\uff5c\u003e"
 _DS_TSEP = "\u003c\uff5ctool\u2581sep\uff5c\u003e"
+_DS_TOKEN_PREFIX = "\u003c\uff5c"
 
-# Pattern: <｜tool▁call▁begin｜>function<｜tool▁sep｜>NAME \n ARGS <｜tool▁call▁end｜>
-_DS_TOOL_CALL_RE = re.compile(
+# Two call headers, each followed by JSON arguments and the call end token:
+#   V3:   <｜tool▁call▁begin｜>function<｜tool▁sep｜>NAME \n ARGS <｜tool▁call▁end｜>
+#   V3.1: <｜tool▁call▁begin｜>NAME<｜tool▁sep｜>ARGS<｜tool▁call▁end｜>
+# Group 1 is the V3 name, group 2 the V3.1 name.
+_DS_CALL_HEADER_RE = re.compile(
     re.escape(_DS_TCALL_BEGIN)
-    + r"function"
+    + r"(?:function"
     + re.escape(_DS_TSEP)
-    + r"([^\n\r]+?)\s*?\n(.*?)"
-    + re.escape(_DS_TCALL_END),
-    re.DOTALL,
+    + r"([^<\n\r]+)\r?\n|(?!function"
+    + re.escape(_DS_TSEP)
+    + r")([^<\n\r]+)"
+    + re.escape(_DS_TSEP)
+    + r")"
 )
 
 
-def _extract_json_from_deepseek_args(args_text: str) -> str | None:
-  """Extracts a JSON string from DeepSeek arguments text.
+def _ds_next_boundary(text: str, pos: int) -> int:
+  """Returns where the first call or wrapper token at or after `pos` starts."""
+  limit = len(text)
+  for token in (_DS_TCALL_BEGIN, _DS_TCALLS_BEGIN, _DS_TCALLS_END):
+    idx = text.find(token, pos, limit)
+    if idx != -1:
+      limit = idx
+  return limit
 
-  Args:
-    args_text: Raw text containing the function arguments, possibly
-      wrapped in Markdown-style code fences.
 
-  Returns:
-    The JSON string, or None if no valid JSON object could be found.
-  """
-  if not args_text:
+def _ds_call_args(block: str, pos: int) -> tuple[str | None, int] | None:
+  """Returns `(args_json, end)`, or `(None, json_end)` if unclosed or bad."""
+  limit = _ds_next_boundary(block, pos)
+  first_end = block.find(_DS_TCALL_END, pos, limit)
+  start = block.find("{", pos, first_end if first_end != -1 else limit)
+  if start == -1:
     return None
-  # Strip optional Markdown code fences (```json ... ``` or ``` ... ```).
-  fence_match = re.search(r"```(?:json)?\s*(\{[\s\S]*?\})\s*```", args_text)
-  if fence_match:
-    candidate = fence_match.group(1).strip()
+  # Decode up to a token, and past it only when it falls in a JSON string,
+  # doubling the span each time: a decode error costs time linear in its
+  # offset in the decoded text, so decoding the whole block per call is
+  # quadratic over many unclosed calls.
+  stop = start
+  while True:
+    stop = block.find(_DS_TOKEN_PREFIX, start + 2 * (stop - start))
+    if stop == -1:
+      stop = len(block)
     try:
-      json.loads(candidate)
-      return candidate
+      args, size = _JSON_DECODER.raw_decode(block[start:stop])
+      break
+    except json.JSONDecodeError as e:
+      if stop == len(block) or not e.msg.startswith("Unterminated string"):
+        return None
     except _JSON_DECODE_ERRORS:
-      pass
-  # Fall back to the first balanced { … } block.
-  open_brace = args_text.find("{")
-  if open_brace == -1:
-    return None
+      return None
+  end = start + size
+  close = block.find(_DS_TCALL_END, end, _ds_next_boundary(block, end))
+  if close == -1:
+    return None, end
   try:
-    candidate, _ = _JSON_DECODER.raw_decode(args_text, open_brace)
-    return json.dumps(candidate, ensure_ascii=False)
+    return json.dumps(args, ensure_ascii=False), close + len(_DS_TCALL_END)
   except _JSON_DECODE_ERRORS:
-    return None
+    return None, end
+
+
+def _ds_wrapped_block_end(text: str, start: int) -> int | None:
+  """Returns the end of the wrapped block at `start`, past quoted tokens."""
+  pos, next_begin, end_idx = start + len(_DS_TCALLS_BEGIN), -1, -1
+  while True:
+    if next_begin < pos:
+      found = text.find(_DS_TCALLS_BEGIN, pos)
+      next_begin, end_idx = (len(text) if found == -1 else found), -1
+    if end_idx < pos:
+      found = text.find(_DS_TCALLS_END, pos, next_begin)
+      end_idx = len(text) if found == -1 else found
+    header = _DS_CALL_HEADER_RE.search(text, pos, min(end_idx, next_begin))
+    if header is None:
+      return None if end_idx == len(text) else end_idx + len(_DS_TCALLS_END)
+    call = _ds_call_args(text, header.end())
+    pos = call[1] if call else header.end()
 
 
 def _parse_deepseek_tool_calls_from_text(
@@ -2650,7 +2697,8 @@ def _parse_deepseek_tool_calls_from_text(
 
   Token reference
     ``<｜tool▁calls▁begin｜>`` … ``<｜tool▁calls▁end｜>``  → outer wrapper
-    ``<｜tool▁call▁begin｜>function<｜tool▁sep｜>NAME``  → single call start
+    ``<｜tool▁call▁begin｜>function<｜tool▁sep｜>NAME``  → V3 call start
+    ``<｜tool▁call▁begin｜>NAME<｜tool▁sep｜>``          → V3.1 call start
     ``<｜tool▁call▁end｜>``                             → single call end
 
   Args:
@@ -2695,29 +2743,51 @@ def _parse_deepseek_tool_calls_from_text(
       remainder_parts.append(text_block[cursor:begin_idx])
 
     if in_wrapped_block:
-      end_idx = text_block.find(
-          _DS_TCALLS_END, begin_idx + len(_DS_TCALLS_BEGIN)
-      )
-      if end_idx == -1:
-        remainder_parts.append(text_block[begin_idx:])
-        break
-      block = text_block[begin_idx + len(_DS_TCALLS_BEGIN) : end_idx]
-      cursor = end_idx + len(_DS_TCALLS_END)
+      block_end = _ds_wrapped_block_end(text_block, begin_idx)
+      if block_end is None:
+        remainder_parts.append(_DS_TCALLS_BEGIN)
+        cursor = begin_idx + len(_DS_TCALLS_BEGIN)
+        continue
+      block = text_block[
+          begin_idx + len(_DS_TCALLS_BEGIN) : block_end - len(_DS_TCALLS_END)
+      ]
+      cursor = block_end
     else:
-      # Unwrapped call token — scan for a matching end token.
-      end_idx = text_block.find(_DS_TCALL_END, begin_idx + len(_DS_TCALL_BEGIN))
-      if end_idx == -1:
-        remainder_parts.append(text_block[begin_idx:])
-        break
-      block = text_block[begin_idx : end_idx + len(_DS_TCALL_END)]
-      cursor = end_idx + len(_DS_TCALL_END)
+      # Unwrapped call token — the block ends with its call, or at the first
+      # end token when it does not parse.
+      header = _DS_CALL_HEADER_RE.match(text_block, begin_idx)
+      call = _ds_call_args(text_block, header.end()) if header else None
+      if call and call[0] is not None:
+        block_end = call[1]
+      else:
+        search_from = call[1] if call else begin_idx + len(_DS_TCALL_BEGIN)
+        next_begin = text_block.find(_DS_TCALL_BEGIN, search_from)
+        limit = next_begin if next_begin != -1 else len(text_block)
+        next_block = text_block.find(_DS_TCALLS_BEGIN, search_from, limit)
+        if next_block != -1:
+          next_begin = limit = next_block
+        end_idx = text_block.find(_DS_TCALL_END, search_from, limit)
+        # An unclosed call stays text, so the call after it parses alone.
+        if next_begin != -1 and end_idx == -1:
+          remainder_parts.append(text_block[begin_idx:next_begin])
+          cursor = next_begin
+          continue
+        if end_idx == -1:
+          remainder_parts.append(text_block[begin_idx:])
+          break
+        block_end = end_idx + len(_DS_TCALL_END)
+      block = text_block[begin_idx:block_end]
+      cursor = block_end
 
     # Parse individual tool calls inside the block.
-    for match in _DS_TOOL_CALL_RE.finditer(block):
-      func_name = match.group(1).strip()
-      args_raw = match.group(2).strip()
-      args_json = _extract_json_from_deepseek_args(args_raw)
-      if not func_name or not args_json:
+    pos = 0
+    while header := _DS_CALL_HEADER_RE.search(block, pos):
+      call = _ds_call_args(block, header.end())
+      args_json, pos = call if call else (None, header.end())
+      if args_json is None:
+        continue
+      func_name = (header.group(1) or header.group(2)).strip()
+      if not func_name:
         continue
       tool_call = _build_tool_call_from_json_dict(
           {"name": func_name, "arguments": args_json},
@@ -2830,19 +2900,18 @@ def _call_block_end(text: str, start: int, token: str) -> int | None:
   if token == _TOOL_CALL_OPEN:
     tag = _match_tool_call_tag(text, start)
     return tag[1] if tag else None
-  end_token = _CALL_BLOCK_ENDS[token]
-  end = text.find(end_token, start + len(token))
-  if end == -1:
-    return None
-  # A begin token with another one before its end is a lone quoted token, not
-  # the start of a block.
-  inner = start + len(token)
-  if text.find(token, inner, end) != -1 or (
-      text.find(_DS_TCALLS_BEGIN, inner, end) != -1
-  ):
-    return None
+  if token == _DS_TCALL_BEGIN:
+    header = _DS_CALL_HEADER_RE.match(text, start)
+    call = _ds_call_args(text, header.end()) if header else None
+    if call is None or call[0] is None:
+      return None
+    block_end = call[1]
+  else:
+    wrapped_end = _ds_wrapped_block_end(text, start)
+    if wrapped_end is None:
+      return None
+    block_end = wrapped_end
   # As for `<tool_call>`, only a block that parses as a call is one.
-  block_end = end + len(end_token)
   ds_calls, ds_remainder = _parse_deepseek_tool_calls_from_text(
       text[start:block_end]
   )
@@ -3356,6 +3425,11 @@ def _parse_tool_calls_from_text(
       # response) still opens it.
       if token == _TOOL_CALL_OPEN and start == run_pos:
         pos = run_pos = _skip_whitespace(text_block, match.end())
+      elif token == _DS_TCALL_BEGIN and (
+          header := _DS_CALL_HEADER_RE.match(text_block, start)
+      ):
+        call = _ds_call_args(text_block, header.end())
+        pos = call[1] if call else header.end()
       else:
         pos = match.end()
       continue

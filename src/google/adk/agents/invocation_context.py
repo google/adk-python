@@ -51,6 +51,7 @@ from ..sessions.session import Session
 from ..tools.base_tool import BaseTool
 from ..utils._agent_mode import AgentMode
 from ..workflow._base_node import BaseNode
+from ._state_write_tracker import record_state_writes as _record_state_writes
 from .base_agent import _agent_state_key
 from .base_agent import BaseAgent
 from .base_agent import BaseAgentState
@@ -564,9 +565,12 @@ class InvocationContext(BaseModel):
       await self._event_queue.put((event, None))
     else:
       # Non-partial events: block until main loop appends to session.
+      # Captured before append_event trims temp: keys from state_delta.
+      written_keys = tuple(event.actions.state_delta)
       processed = asyncio.Event()
       await self._event_queue.put((event, processed))
       await processed.wait()
+      _record_state_writes(self.session.state, written_keys)
 
   def set_agent_state(
       self,

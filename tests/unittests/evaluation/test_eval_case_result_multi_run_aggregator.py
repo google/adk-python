@@ -1399,6 +1399,7 @@ def _runs_with_informational_metric(
         "inference_call_count_v1",
         "token_usage_v1",
         "invocation_duration_v1",
+        "time_to_first_response_token_v1",
     ],
 )
 def test_min_over_runs_takes_the_highest_score_of_an_efficiency_metric(
@@ -1911,6 +1912,30 @@ def test_pass_k_criteria_without_threshold_only_report():
       ("pass@2", pytest.approx(5 / 6), None, EvalStatus.INFORMATIONAL),
   ]
   assert aggregated.final_eval_status == EvalStatus.PASSED
+
+
+def test_pass_at_one_meets_one_in_five_threshold() -> None:
+  runs = [
+      _judged_run(i, a=score)
+      for i, score in enumerate([1.0, 0.0, 0.0, 0.0, 0.0])
+  ]
+  multi_run_config = MultiRunConfig(
+      cross_run_scoring=MultiRunCriterion(method="pass_rate", threshold=0.2),
+      cross_run_criteria=[
+          PassKMultiRunCriterion(method="pass_at_k", k=1, threshold=0.2)
+      ],
+  )
+
+  (aggregated,) = aggregate_eval_case_results(
+      runs, multi_run_config=multi_run_config
+  )
+
+  (result,) = aggregated.cross_run_results
+  assert (result.value, result.status, aggregated.final_eval_status) == (
+      0.2,
+      EvalStatus.PASSED,
+      EvalStatus.PASSED,
+  )
 
 
 def test_pass_hat_k_with_threshold_fails_the_case_below_it():

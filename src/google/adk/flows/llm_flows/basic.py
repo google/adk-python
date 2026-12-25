@@ -32,6 +32,8 @@ from .core._utils import copy_http_options as _copy_http_options
 from .core._utils import copy_or_none as _copy_or_none
 from .core._utils import copy_request_scoped_fields
 from .core._utils import require_run_config
+from .core._utils import resolve_model_async
+from .core._utils import supplies_model
 from .prompt._schema import _has_function_tools
 
 
@@ -62,7 +64,7 @@ def _merge_run_config_http_options(
       setattr(config.http_options, field, value)
 
 
-def _build_basic_request(
+async def _build_basic_request(
     invocation_context: InvocationContext,
     llm_request: LlmRequest,
 ) -> None:
@@ -77,7 +79,9 @@ def _build_basic_request(
   """
   agent = as_llm_agent(invocation_context)
   run_config = require_run_config(invocation_context)
-  model = agent.canonical_model
+  model = await resolve_model_async(
+      agent, invocation_context, llm_request=llm_request
+  )
   llm_request.model = model.model
 
   # Preserved across the agent-config overwrite below, then merged back.
@@ -152,10 +156,12 @@ def _build_basic_request(
   llm_request.live_connect_config.translation_config = (
       run_config.translation_config
   )
-  active_model_name = (
-      getattr(getattr(agent, 'canonical_live_model', None), 'model', None)
-      or llm_request.model
-  )
+  active_model_name = llm_request.model
+  if supplies_model(agent, live=True):
+    live_model = await resolve_model_async(
+        agent, invocation_context, live=True, llm_request=llm_request
+    )
+    active_model_name = live_model.model or active_model_name
   is_gemini_3_or_newer_live = model_name_utils._is_gemini_3_or_newer_live(
       active_model_name
   )
@@ -203,7 +209,7 @@ class _BasicLlmRequestProcessor(BaseLlmRequestProcessor):
   async def run_async(
       self, invocation_context: InvocationContext, llm_request: LlmRequest
   ) -> AsyncGenerator[Event, None]:
-    _build_basic_request(invocation_context, llm_request)
+    await _build_basic_request(invocation_context, llm_request)
 
     # TODO: handle tool append here, instead of in BaseTool.process_llm_request.
 

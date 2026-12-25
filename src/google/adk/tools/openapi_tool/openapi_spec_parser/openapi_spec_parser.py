@@ -15,6 +15,8 @@
 from __future__ import annotations
 
 import copy
+import logging
+import re
 from typing import Any
 from typing import cast
 from urllib.parse import urljoin
@@ -46,8 +48,47 @@ _VALID_SCHEMA_TYPES: frozenset[str] = frozenset({
 _SCHEMA_CONTAINER_KEYS: frozenset[str] = frozenset({"schema", "schemas"})
 
 
+logger = logging.getLogger("google_adk." + __name__)
+
+
+def _server_url(url: str, variables: object) -> str:
+  """Returns a server URL with each variable set to its default.
+
+  A server URL such as ``https://{region}.example.com`` is a template, and
+  OpenAPI requires the default value to be used when no other is supplied.
+  A placeholder that has no variable, or whose variable is not an object with
+  a non-null ``default``, is left as is and a warning is logged, since requests
+  to that URL will fail.
+  """
+  if not isinstance(variables, dict):
+    variables = {}
+
+  def _default(match: re.Match[str]) -> str:
+    name = match.group(1)
+    variable = variables.get(name)
+    default = variable.get("default") if isinstance(variable, dict) else None
+    if default is not None:
+      return str(default)
+    if variable is None:
+      reason = "no server variable defines it"
+    elif not isinstance(variable, dict):
+      reason = "its server variable is not an object"
+    else:
+      reason = "its server variable has no default"
+    logger.warning(
+        "Cannot fill placeholder %r in server URL %r: %s. Requests will be"
+        " sent to the URL with the placeholder unfilled.",
+        match.group(0),
+        url,
+        reason,
+    )
+    return match.group(0)
+
+  return re.sub(r"\{([^{}]+)\}", _default, url)
+
+
 def _first_server_url(servers: object) -> str | None:
-  """Returns the URL of the first server, or None if it declares none."""
+  """Returns the first server's URL with known defaults filled, or None."""
   if not isinstance(servers, list) or not servers:
     return None
   if not isinstance(servers[0], dict):
@@ -55,7 +96,7 @@ def _first_server_url(servers: object) -> str | None:
   url: object = servers[0].get("url")
   if not isinstance(url, str) or not url:
     return None
-  return url
+  return _server_url(url, servers[0].get("variables"))
 
 
 def _resolve_server_url(servers: object, enclosing_url: str) -> str:

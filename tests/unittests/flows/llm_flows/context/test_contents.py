@@ -572,6 +572,111 @@ async def test_rewind_events_are_filtered_out():
   ]
 
 
+def _turn(
+    invocation_id: str,
+    author: str,
+    content: types.Content,
+    isolation_scope: str | None = None,
+) -> Event:
+  return Event(
+      invocation_id=invocation_id,
+      author=author,
+      content=content,
+      isolation_scope=isolation_scope,
+  )
+
+
+_REWIND_INV2 = Event(
+    invocation_id="rewind_inv",
+    author="user",
+    actions=EventActions(rewind_before_invocation_id="inv2"),
+)
+_CALL = types.ModelContent([
+    types.Part(
+        function_call=types.FunctionCall(id="call_1", name="lookup", args={})
+    )
+])
+_RESULT = types.UserContent([
+    types.Part(
+        function_response=types.FunctionResponse(
+            id="call_1", name="lookup", response={"result": "ok"}
+        )
+    )
+])
+
+
+@pytest.mark.parametrize(
+    ("events", "isolation_scope", "expected"),
+    [
+        pytest.param(
+            [
+                _turn("inv1", "user", types.UserContent("Keep.")),
+                _turn("inv1", "test_agent", types.ModelContent("Kept.")),
+                _turn("inv2", "user", types.UserContent("Discard.")),
+                _turn("inv2", "test_agent", types.ModelContent("Discarded.")),
+                _REWIND_INV2,
+            ],
+            None,
+            [types.UserContent("Keep."), types.ModelContent("Kept.")],
+            id="latest_turn",
+        ),
+        pytest.param(
+            [
+                _turn("inv1", "user", types.UserContent("Keep.")),
+                _turn("inv1", "test_agent", _CALL),
+                _turn("inv1", "test_agent", _RESULT),
+                _turn("inv2", "user", types.UserContent("Discard.")),
+                _turn("inv2", "test_agent", _CALL),
+                _turn("inv2", "test_agent", _RESULT),
+                _REWIND_INV2,
+            ],
+            None,
+            [types.UserContent("Keep."), _CALL, _RESULT],
+            id="turn_with_tool_call",
+        ),
+        pytest.param(
+            [
+                _turn("inv1", "user", types.UserContent("Keep."), "task_1"),
+                _turn(
+                    "inv1", "test_agent", types.ModelContent("Kept."), "task_1"
+                ),
+                _turn("inv2", "user", types.UserContent("Discard."), "task_1"),
+                _REWIND_INV2,
+            ],
+            "task_1",
+            [
+                types.Content(
+                    role="user", parts=[types.Part(text="Run the task.")]
+                ),
+                types.UserContent("Keep."),
+                types.ModelContent("Kept."),
+            ],
+            id="scoped_task",
+        ),
+    ],
+)
+@pytest.mark.asyncio
+async def test_include_contents_none_skips_rewound_turn(
+    events, isolation_scope, expected
+):
+  """A rewound user turn never becomes the current-turn anchor."""
+  agent = Agent(
+      model="gemini-2.5-flash", name="test_agent", include_contents="none"
+  )
+  llm_request = LlmRequest(model="gemini-2.5-flash")
+  invocation_context = await testing_utils.create_invocation_context(
+      agent=agent, user_content="Run the task." if isolation_scope else ""
+  )
+  invocation_context.isolation_scope = isolation_scope
+  invocation_context.session.events = events
+  async for _ in contents.request_processor.run_async(
+      invocation_context, llm_request
+  ):
+    pass
+
+  assert llm_request.contents == expected
+
+
 @pytest.mark.asyncio
 async def test_other_agent_empty_content():
   """Test that other agent messages with only thoughts or empty content are filtered out."""
@@ -2583,3 +2688,74 @@ async def test_include_contents_none_ignores_submitted_tool_result_without_match
     pass
 
   assert llm_request.contents == [types.UserContent("current turn question")]
+
+
+def test_get_contents_pairs_results_posted_together_for_calls_from_two_turns():
+  """Results for calls from two turns, posted in one message, pair per call."""
+
+  def _call(call_id: str, name: str, invocation_id: str) -> Event:
+    return Event(
+        invocation_id=invocation_id,
+        author="my_agent",
+        content=types.ModelContent([
+            types.Part(
+                function_call=types.FunctionCall(id=call_id, name=name, args={})
+            )
+        ]),
+        long_running_tool_ids={call_id},
+    )
+
+  def _response(call_id: str, name: str, result: str) -> types.Part:
+    return types.Part(
+        function_response=types.FunctionResponse(
+            id=call_id, name=name, response={"result": result}
+        )
+    )
+
+  events = [
+      Event(invocation_id="i1", author="user", content=types.UserContent("A")),
+      _call("call_a", "tool_a", "i1"),
+      Event(invocation_id="i2", author="user", content=types.UserContent("B")),
+      _call("call_b", "tool_b", "i2"),
+      Event(
+          invocation_id="i3",
+          author="user",
+          content=types.UserContent([
+              _response("call_a", "tool_a", "A done"),
+              _response("call_b", "tool_b", "B done"),
+          ]),
+      ),
+      Event(
+          invocation_id="i3",
+          author="my_agent",
+          content=types.ModelContent("both done"),
+      ),
+      Event(
+          invocation_id="i4", author="user", content=types.UserContent("thanks")
+      ),
+  ]
+
+  result = contents._get_contents(  # pylint: disable=protected-access
+      None, events, agent_name="my_agent", preserve_function_call_ids=True
+  )
+
+  def _summary(content: types.Content) -> list[str]:
+    return [
+        f"call:{p.function_call.id}"
+        if p.function_call
+        else f"response:{p.function_response.id}"
+        if p.function_response
+        else p.text
+        for p in content.parts
+    ]
+
+  assert [_summary(c) for c in result] == [
+      ["A"],
+      ["call:call_a"],
+      ["response:call_a"],
+      ["B"],
+      ["call:call_b"],
+      ["response:call_b"],
+      ["both done"],
+      ["thanks"],
+  ]
