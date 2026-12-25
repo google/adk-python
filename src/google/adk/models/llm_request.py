@@ -242,6 +242,34 @@ class LlmRequest(BaseModel):
     """Records that the named tool's declaration is fenced as untrusted."""
     self._fenced_tool_names.add(name)
 
+  def _append_to_system_instruction(self, new_text: str) -> None:
+    """Appends text while preserving every supported ContentUnion shape."""
+    existing = self.config.system_instruction
+    if not existing:
+      self.config.system_instruction = new_text
+    elif isinstance(existing, str):
+      self.config.system_instruction = f"{existing}\n\n{new_text}"
+    elif isinstance(existing, types.Content):
+      self.config.system_instruction = existing.model_copy(
+          update={
+              "parts": [
+                  *(existing.parts or []),
+                  types.Part.from_text(text=new_text),
+              ]
+          }
+      )
+    elif isinstance(existing, list):
+      self.config.system_instruction = [*existing, new_text]
+    elif isinstance(existing, types.Part):
+      self.config.system_instruction = [existing, new_text]
+    else:
+      logging.warning(
+          "Cannot append to system_instruction of unsupported type: %s. "
+          "Only string, Content, Part, or list system_instruction is"
+          " supported.",
+          type(existing),
+      )
+
   def append_instructions(
       self, instructions: list[str] | types.Content
   ) -> list[types.Content]:
@@ -256,12 +284,13 @@ class LlmRequest(BaseModel):
       List of user contents from non-text parts (when instructions is types.Content
       with non-text parts). Empty list otherwise.
 
-    Note: Model API requires system_instruction to be a string. Non-text parts
-    in Content are processed with references in system_instruction and returned
-    as user contents.
+    Note: Non-text parts in ``instructions`` are processed with text references
+    in ``system_instruction`` and returned as user contents. Existing
+    ``system_instruction`` values of type ``str``, ``types.Content``,
+    ``types.Part``, or ``list`` are preserved rather than dropped.
 
     Behavior:
-      - list[str]: concatenates with existing system_instruction using \\n\\n
+      - list[str]: appends joined text while preserving existing shape
       - types.Content: extracts text parts with references to non-text parts,
         returns non-text parts as user contents
     """
@@ -341,18 +370,7 @@ class LlmRequest(BaseModel):
 
       # Handle text parts for system instruction
       if text_parts:
-        new_text = "\n\n".join(text_parts)
-        if not self.config.system_instruction:
-          self.config.system_instruction = new_text
-        elif isinstance(self.config.system_instruction, str):
-          self.config.system_instruction += "\n\n" + new_text
-        else:
-          # Log warning for unsupported system_instruction types
-          logging.warning(
-              "Cannot append to system_instruction of unsupported type: %s. "
-              "Only string system_instruction is supported.",
-              type(self.config.system_instruction),
-          )
+        self._append_to_system_instruction("\n\n".join(text_parts))
 
       # Add user contents directly to llm_request.contents
       if user_contents:
@@ -368,18 +386,7 @@ class LlmRequest(BaseModel):
       if not instructions:  # Handle empty list
         return []
 
-      new_text = "\n\n".join(instructions)
-      if not self.config.system_instruction:
-        self.config.system_instruction = new_text
-      elif isinstance(self.config.system_instruction, str):
-        self.config.system_instruction += "\n\n" + new_text
-      else:
-        # Log warning for unsupported system_instruction types
-        logging.warning(
-            "Cannot append to system_instruction of unsupported type: %s. "
-            "Only string system_instruction is supported.",
-            type(self.config.system_instruction),
-        )
+      self._append_to_system_instruction("\n\n".join(instructions))
       return []
 
     # Invalid input

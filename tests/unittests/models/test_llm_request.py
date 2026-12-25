@@ -19,6 +19,7 @@ import logging
 from types import SimpleNamespace
 from unittest import mock
 
+from google.adk.agents.callback_context import CallbackContext
 from google.adk.agents.invocation_context import InvocationContext
 from google.adk.agents.sequential_agent import SequentialAgent
 from google.adk.models._transient_user_content import append_tool_content
@@ -26,7 +27,9 @@ from google.adk.models._transient_user_content import is_tool_appended_content
 from google.adk.models.llm_request import _is_transient_user_content
 from google.adk.models.llm_request import _last_non_transient_content
 from google.adk.models.llm_request import LlmRequest
+from google.adk.plugins.global_instruction_plugin import GlobalInstructionPlugin
 from google.adk.sessions.in_memory_session_service import InMemorySessionService
+from google.adk.sessions.session import Session
 from google.adk.tools.base_tool import BaseTool
 from google.adk.tools.function_tool import FunctionTool
 from google.adk.tools.tool_context import ToolContext
@@ -1018,3 +1021,155 @@ def test_transient_helpers_handle_mock_and_duck_typed_requests():
     append_tool_content(request, appended)
     assert request.contents == [content, appended]
     assert not is_tool_appended_content(request, appended)
+
+
+def test_append_instructions_preserves_content_system_instruction():
+  """Appending to a Content system_instruction preserves existing parts."""
+  original = types.Content(
+      role='user', parts=[types.Part.from_text(text='Static policy')]
+  )
+  request = LlmRequest(
+      config=types.GenerateContentConfig(system_instruction=original)
+  )
+
+  request.append_instructions(['Dynamic instruction'])
+
+  result = request.config.system_instruction
+  assert isinstance(result, types.Content)
+  assert result.parts is not None
+  assert original.parts is not None
+  assert [p.text for p in result.parts] == [
+      'Static policy',
+      'Dynamic instruction',
+  ]
+  assert [p.text for p in original.parts] == ['Static policy']
+  assert types.GenerateContentConfig(system_instruction=result)
+
+  mixed = types.Content(
+      role='user',
+      parts=[
+          types.Part.from_text(text='See asset'),
+          types.Part(
+              inline_data=types.Blob(data=b'img', mime_type='image/png')
+          ),
+      ],
+  )
+  user_contents = request.append_instructions(mixed)
+  assert len(user_contents) == 1
+  result = request.config.system_instruction
+  assert isinstance(result, types.Content)
+  assert result.parts is not None
+  assert [p.text for p in result.parts] == [
+      'Static policy',
+      'Dynamic instruction',
+      (
+          'See asset\n\n[Reference to inline binary data: inline_data_0'
+          ' (type: image/png)]'
+      ),
+  ]
+
+
+def test_append_instructions_fills_content_system_instruction_with_none_parts():
+  """A Content system_instruction with parts=None receives appended text."""
+  original = types.Content(role='user', parts=None)
+  request = LlmRequest(
+      config=types.GenerateContentConfig(system_instruction=original)
+  )
+
+  request.append_instructions(['Dynamic instruction'])
+
+  result = request.config.system_instruction
+  assert isinstance(result, types.Content)
+  assert result.parts is not None
+  assert [p.text for p in result.parts] == ['Dynamic instruction']
+  assert original.parts is None
+
+
+def test_append_instructions_preserves_list_system_instruction():
+  """Appending to list[str] or list[Part] creates a new list."""
+  str_list = ['Static one']
+  req_str = LlmRequest(
+      config=types.GenerateContentConfig(system_instruction=str_list)
+  )
+  req_str.append_instructions(['Dynamic two'])
+  assert req_str.config.system_instruction == ['Static one', 'Dynamic two']
+  assert str_list == ['Static one']
+  assert types.GenerateContentConfig(
+      system_instruction=req_str.config.system_instruction
+  )
+
+  part_list = [types.Part.from_text(text='Part one')]
+  req_part = LlmRequest(
+      config=types.GenerateContentConfig(system_instruction=part_list)
+  )
+  req_part.append_instructions(
+      types.Content(
+          role='user', parts=[types.Part.from_text(text='Content two')]
+      )
+  )
+  assert req_part.config.system_instruction == [
+      types.Part.from_text(text='Part one'),
+      'Content two',
+  ]
+  assert len(part_list) == 1
+  assert types.GenerateContentConfig(
+      system_instruction=req_part.config.system_instruction
+  )
+
+
+def test_append_instructions_preserves_part_system_instruction():
+  """Appending to a single Part preserves the Part and appended text."""
+  part = types.Part.from_text(text='Static part')
+  request = LlmRequest(
+      config=types.GenerateContentConfig(system_instruction=part)
+  )
+
+  request.append_instructions(['Dynamic instruction'])
+
+  assert request.config.system_instruction == [part, 'Dynamic instruction']
+  assert types.GenerateContentConfig(
+      system_instruction=request.config.system_instruction
+  )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    'existing',
+    [
+        ['Agent instruction'],
+        types.Content(parts=[types.Part.from_text(text='Agent instruction')]),
+    ],
+)
+async def test_append_instructions_after_global_instruction_plugin(existing):
+  """GlobalInstructionPlugin followed by append_instructions keeps all text."""
+  plugin = GlobalInstructionPlugin(global_instruction='Global instruction')
+  inv_ctx = mock.Mock(spec=InvocationContext)
+  inv_ctx.session = Session(
+      app_name='test_app', user_id='test_user', id='test_session', state={}
+  )
+  cb_ctx = mock.Mock(spec=CallbackContext)
+  cb_ctx._invocation_context = inv_ctx
+  request = LlmRequest(
+      config=types.GenerateContentConfig(system_instruction=existing)
+  )
+
+  await plugin.before_model_callback(
+      callback_context=cb_ctx, llm_request=request
+  )
+  request.append_instructions(['Dynamic instruction'])
+
+  result = request.config.system_instruction
+  if isinstance(existing, types.Content):
+    assert isinstance(result, types.Content)
+    assert result.parts is not None
+    assert [p.text for p in result.parts] == [
+        'Global instruction',
+        'Agent instruction',
+        'Dynamic instruction',
+    ]
+  else:
+    assert result == [
+        'Global instruction',
+        'Agent instruction',
+        'Dynamic instruction',
+    ]
