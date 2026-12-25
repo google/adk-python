@@ -263,6 +263,33 @@ def test_process_request_body_empty_object():
   assert len(parser._params) == 0
 
 
+def test_unencodable_first_media_type_does_not_define_parameters():
+  """Parameters come from the first media type that can be encoded."""
+  operation = Operation(
+      operationId='addPet',
+      requestBody=RequestBody(
+          content={
+              'application/xml': MediaType(
+                  schema=Schema(
+                      type='object',
+                      properties={'xml_name': Schema(type='string')},
+                  )
+              ),
+              'application/json': MediaType(
+                  schema=Schema(
+                      type='object',
+                      properties={'json_name': Schema(type='string')},
+                  )
+              ),
+          }
+      ),
+  )
+
+  params = OperationParser(operation).get_parameters()
+
+  assert [param.original_name for param in params] == ['json_name']
+
+
 def test_dedupe_param_names(sample_operation):
   """Test _dedupe_param_names method."""
   parser = OperationParser(sample_operation, should_parse=False)

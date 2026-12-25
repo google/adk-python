@@ -54,6 +54,7 @@ from ..auth.auth_helpers import _json_to_auth_scheme
 from ..auth.auth_helpers import credential_to_param
 from ..auth.auth_helpers import dict_to_auth_scheme
 from ..auth.credential_exchangers.auto_auth_credential_exchanger import AutoAuthCredentialExchanger
+from ..common._request_media_type import select_request_media_type
 from ..common.common import _schema_from_openapi
 from ..common.common import ApiParameter
 from .openapi_spec_parser import OperationEndpoint
@@ -590,7 +591,9 @@ class RestApiTool(BaseTool):
     if request_body:
       if isinstance(request_body, Reference):
         raise ValueError("Request body is an unresolved $ref.")
-      for mime_type, media_type_object in request_body.content.items():
+      selected = select_request_media_type(request_body.content)
+      if selected is not None:
+        mime_type, media_type_object = selected
         schema = _schema_from_openapi(
             media_type_object.schema_,
             context=f"request body media type {mime_type!r}",
@@ -649,7 +652,6 @@ class RestApiTool(BaseTool):
         # request body unparsable by the server.
         if base_mime_type and base_mime_type != "multipart/form-data":
           header_params["Content-Type"] = mime_type
-        break  # Process only the first mime_type
 
     filtered_query_params: dict[str, Any] = {
         k: v for k, v in query_params.items() if v is not None

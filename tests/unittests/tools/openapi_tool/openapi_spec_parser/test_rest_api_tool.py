@@ -5860,6 +5860,69 @@ def test_prepare_request_params_body_without_schema(sample_endpoint):
   assert request_params["headers"]["Content-Type"] == "application/octet-stream"
 
 
+@pytest.mark.parametrize(
+    "mime_types, expected_mime_type, expected_body",
+    [
+        (
+            ["application/xml", "application/json"],
+            "application/json",
+            {"json": {"name": "rex"}},
+        ),
+        (
+            ["*/*", "application/json"],
+            "application/json",
+            {"json": {"name": "rex"}},
+        ),
+        (
+            ["application/xml", "application/vnd.api+json; charset=utf-8"],
+            "application/vnd.api+json; charset=utf-8",
+            {"json": {"name": "rex"}},
+        ),
+        (
+            ["application/x-www-form-urlencoded", "application/json"],
+            "application/x-www-form-urlencoded",
+            {"data": {"name": "rex"}},
+        ),
+        (["application/xml"], "application/xml", {}),
+    ],
+)
+def test_prepare_request_params_uses_first_encodable_media_type(
+    sample_endpoint: OperationEndpoint,
+    mime_types: list[str],
+    expected_mime_type: str,
+    expected_body: dict[str, object],
+) -> None:
+  """The body uses the first encodable type, or the first if there is none."""
+  schema = OpenAPISchema(
+      type="object", properties={"name": OpenAPISchema(type="string")}
+  )
+  operation = Operation(
+      operationId="test_op",
+      requestBody=RequestBody(
+          content={
+              mime_type: MediaType(schema=schema) for mime_type in mime_types
+          }
+      ),
+  )
+  tool = RestApiTool(
+      name="test_tool",
+      description="Test Tool",
+      endpoint=sample_endpoint,
+      operation=operation,
+  )
+  params = OperationParser(operation).get_parameters()
+
+  request_params = tool._prepare_request_params(params, {"name": "rex"})
+
+  body = {
+      key: request_params[key]
+      for key in ("json", "data", "files", "content")
+      if key in request_params
+  }
+  assert body == expected_body
+  assert request_params["headers"]["Content-Type"] == expected_mime_type
+
+
 def test_prepare_request_params_unresolved_body_ref_raises(sample_endpoint):
   tool = RestApiTool(
       name="test_tool",
@@ -6030,3 +6093,55 @@ async def test_call_returns_error_for_body_unencodable_in_declared_charset(
 
   assert not captured_requests
   assert f"cannot be encoded as {expected_charset!r}" in result["error"]
+
+
+async def test_openapi_toolset_sends_body_when_unencodable_type_is_first() -> (
+    None
+):
+  """The declared arguments and the sent body use the same media type."""
+  captured_requests: list[httpx.Request] = []
+
+  def handle_request(request: httpx.Request) -> httpx.Response:
+    captured_requests.append(request)
+    return httpx.Response(200, json={"ok": True})
+
+  def object_schema(name: str) -> dict[str, Any]:
+    return {"type": "object", "properties": {name: {"type": "string"}}}
+
+  spec = {
+      "openapi": "3.0.0",
+      "info": {"title": "Test API", "version": "1.0"},
+      "servers": [{"url": "https://api.example.com"}],
+      "paths": {
+          "/pets": {
+              "post": {
+                  "operationId": "addPet",
+                  "requestBody": {
+                      "content": {
+                          "application/xml": {
+                              "schema": object_schema("xmlName")
+                          },
+                          "application/json": {
+                              "schema": object_schema("jsonName")
+                          },
+                      },
+                  },
+                  "responses": {"200": {"description": "OK"}},
+              }
+          }
+      },
+  }
+  toolset = OpenAPIToolset(
+      spec_dict=spec,
+      httpx_client_factory=lambda: httpx.AsyncClient(
+          transport=httpx.MockTransport(handle_request)
+      ),
+  )
+  tool = toolset.get_tool("add_pet")
+  assert tool is not None
+
+  await tool.call(args={"json_name": "rex"}, tool_context=None)
+
+  (request,) = captured_requests
+  assert json.loads(request.content) == {"jsonName": "rex"}
+  assert request.headers["Content-Type"] == "application/json"
