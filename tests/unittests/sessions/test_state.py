@@ -24,6 +24,8 @@ from typing import Any
 from google.adk.sessions.state import State
 from google.adk.sessions.state import StateSchemaError
 from google.protobuf import duration_pb2
+from hypothesis import given
+import hypothesis.strategies as st
 from pydantic import BaseModel
 import pytest
 
@@ -489,3 +491,71 @@ def test_initial_pending_delta_not_written_by_state_is_preserved():
   assert state['items'] == ['a', 'b']
   assert state.has_delta()
   assert session_state['items'] == ['a', 'b']
+
+
+@given(
+    st.lists(
+        st.one_of(st.integers(), st.text(alphabet='abcdefgh', max_size=5)),
+        max_size=12,
+    )
+)
+def test_property_nested_list_appends_keep_state_schema_valid(mutations):
+  value: dict[str, Any] = {'items': [1], 'scores': {'math': 90}}
+  delta: dict[str, Any] = {}
+  state = State(value=value, delta=delta, schema=_ItemsSchema)
+  expected = [1]
+
+  for item in mutations:
+    state['items'].append(item)
+    if isinstance(item, int):
+      expected.append(item)
+      assert state.has_delta()
+      assert value['items'] == expected
+      assert delta['items'] == expected
+    else:
+      with pytest.raises(StateSchemaError):
+        state.has_delta()
+      # Rejected write rolled back; snapshot refreshed (no re-raise).
+      assert value['items'] == expected
+      assert not state.has_delta() or delta['items'] == expected
+
+  # At rest the state always validates against the schema, and so does
+  # whatever was recorded into the delta.
+  _ItemsSchema.model_validate(value)
+  if 'items' in delta:
+    _ItemsSchema.model_validate(
+        {'items': delta['items'], 'scores': value['scores']}
+    )
+
+
+@given(
+    st.lists(
+        st.tuples(
+            st.text(min_size=1, max_size=4),
+            st.one_of(st.integers(), st.text(alphabet='abcdefgh', max_size=4)),
+        ),
+        max_size=12,
+    )
+)
+def test_property_nested_dict_writes_keep_state_schema_valid(operations):
+  value: dict[str, Any] = {'items': [], 'scores': {}}
+  delta: dict[str, Any] = {}
+  state = State(value=value, delta=delta, schema=_ItemsSchema)
+  expected: dict[str, int] = {}
+
+  for key, item in operations:
+    state['scores'][key] = item
+    if isinstance(item, int):
+      expected[key] = item
+      assert state.has_delta()
+      assert value['scores'] == expected
+    else:
+      with pytest.raises(StateSchemaError):
+        state.has_delta()
+      assert value['scores'] == expected
+
+  _ItemsSchema.model_validate(value)
+  if 'scores' in delta:
+    _ItemsSchema.model_validate(
+        {'items': value['items'], 'scores': delta['scores']}
+    )
