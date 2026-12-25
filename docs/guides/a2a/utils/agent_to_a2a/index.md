@@ -22,10 +22,10 @@ collect the result. That other process might be a teammate's agent, or a system
 written in a language that has never heard of Python.
 
 You give `to_a2a` an agent and it returns a `starlette.applications.Starlette`
-app, which you run with any ASGI server, usually uvicorn. Serving it puts two
-HTTP routes on the network. One is a JSON-RPC endpoint that accepts tasks, and
-the other is a well-known agent-card endpoint that publishes a
-machine-readable description of what your agent can do. A client such as
+app, which you run with any ASGI server, usually uvicorn. Serving it puts the
+agent on the network in two parts. One accepts tasks, over JSON-RPC and, with
+a2a-sdk 1.x, over HTTP+JSON (REST) as well. The other is a well-known agent-card
+endpoint that publishes a machine-readable description of what your agent can do. A client such as
 `RemoteA2aAgent` reads the card first to work out what it is talking to, then
 posts tasks to the RPC endpoint.
 
@@ -70,7 +70,9 @@ uvicorn my_module:a2a_app --host localhost --port 8001
 ```
 
 The agent is now answering JSON-RPC calls at `http://localhost:8001/` and
-publishing its card at `http://localhost:8001/.well-known/agent-card.json`.
+publishing its card at `http://localhost:8001/.well-known/agent-card.json`. With
+a2a-sdk 1.x it also answers HTTP+JSON calls, like
+`POST http://localhost:8001/message:send`.
 
 `port=8001` appears twice, once for `to_a2a` and once for uvicorn, and the
 repetition is required rather than a slip. Nothing in `to_a2a` opens a socket,
@@ -118,7 +120,8 @@ At server startup, inside the lifespan:
     card is built exactly once per process, so an agent that changes its tool
     list at runtime will still advertise the list it had at startup.
 2.  The JSON-RPC route and the agent-card route are attached to the app, under
-    `prefix` if one was given.
+    `prefix` if one was given. On a2a-sdk 1.x the HTTP+JSON routes are attached
+    too, if the card lists an `HTTP+JSON` interface. The auto-built card does.
 3.  Your `lifespan` context manager, if you passed one, is entered last. A2A
     setup has finished by then, so `app.state` is already usable from the
     routes.
@@ -135,7 +138,7 @@ exception at import time.
 | `host` | `str` | `"localhost"` | Host written into the advertised RPC URL. Does not bind. |
 | `port` | `int` | `8000` | Port written into the advertised RPC URL. Does not bind. |
 | `protocol` | `str` | `"http"` | Scheme written into the advertised RPC URL. |
-| `rpc_path` | `str` | `""` | Path prefix to mount both routes under. Slashes are stripped. |
+| `rpc_path` | `str` | `""` | Path prefix to mount every route under. Slashes are stripped. |
 | `agent_card` | `AgentCard \| str \| None` | `None` | A pre-built card, or a filesystem path to a card JSON file. |
 | `push_config_store` | `PushNotificationConfigStore \| None` | `None` | Where push-notification configs are kept. |
 | `task_store` | `TaskStore \| None` | `None` | Where A2A task state is kept. |
@@ -155,7 +158,8 @@ port would be built as
 Where that string lands in the published card depends on which a2a-sdk is
 installed, so check the right field when you inspect one. On a2a-sdk 1.x the
 card has no top-level `url`; the URL is
-`supportedInterfaces[0].url`, alongside a `protocolBinding` of `JSONRPC`. On
+`supportedInterfaces[0].url`, alongside a `protocolBinding` of `JSONRPC`, and a
+second interface lists the same URL with a `protocolBinding` of `HTTP+JSON`. On
 0.3.x it is the top-level `url` field, with `preferredTransport` beside it. ADK
 hides the difference from you when it builds and reads cards, but not from a
 reader curling the endpoint.
@@ -175,7 +179,9 @@ that `to_a2a` cannot reach. It only ever passes `agent`, `rpc_url`,
 leaves the provider, the capabilities, the documentation URL, and the version at
 whatever defaults the builder picks. Passing `security_schemes` or
 `default_skill_security` alongside `agent_card` logs a warning, because a
-supplied card is served as-is and skips the builder. To set fields `to_a2a`
+supplied card is served as-is and skips the builder. On a2a-sdk 1.x, list an
+`HTTP+JSON` entry in the card's `supportedInterfaces` if you want that binding
+served; without one, only JSON-RPC is. To set fields `to_a2a`
 does not expose, build the card with
 [`AgentCardBuilder`](../agent_card_builder/index.md) yourself and pass the
 result back here.

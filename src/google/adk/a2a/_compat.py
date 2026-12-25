@@ -730,6 +730,32 @@ def agent_card_rpc_urls(card: AgentCard) -> list[str]:
   return urls
 
 
+def advertise_http_json(card: AgentCard) -> None:
+  """Adds an HTTP+JSON interface to a card that only lists JSON-RPC.
+
+  The new interface goes last and shares the JSON-RPC interface's URL, so a
+  client that supports both bindings still picks JSON-RPC.
+
+  0.3.x: does nothing, since ``attach_a2a_routes_to_app`` serves JSON-RPC only.
+  """
+  if not IS_A2A_V1 or _lists_http_json(card):
+    return
+  for iface in card.supported_interfaces:
+    if iface.protocol_binding == TP_JSONRPC.value:
+      http_json = card.supported_interfaces.add()
+      http_json.CopyFrom(iface)
+      http_json.protocol_binding = TP_HTTP_JSON.value
+      return
+
+
+def _lists_http_json(card: AgentCard) -> bool:
+  """Whether a 1.x card lists an HTTP+JSON interface."""
+  return any(
+      iface.protocol_binding == TP_HTTP_JSON.value
+      for iface in card.supported_interfaces
+  )
+
+
 # -----------------------------------------------------------------------------
 # Stream-item normalization
 # -----------------------------------------------------------------------------
@@ -964,7 +990,10 @@ def attach_a2a_routes_to_app(
 ) -> None:
   """Wires an A2A agent executor into an existing Starlette app.
 
-  ``prefix`` mounts both the JSON-RPC route and the agent-card well-known route
+  JSON-RPC is always served. On 1.x, HTTP+JSON is served too when
+  ``agent_card`` lists an interface for it.
+
+  ``prefix`` mounts every route, the agent-card well-known route included,
   under ``{prefix}`` so that multiple agents hosted on one app do not collide
   on the default ``/`` RPC route and ``/.well-known/...`` card route.
   """
@@ -972,6 +1001,8 @@ def attach_a2a_routes_to_app(
     from a2a.server.request_handlers import DefaultRequestHandler
     from a2a.server.routes import create_agent_card_routes
     from a2a.server.routes import create_jsonrpc_routes
+    from a2a.server.routes import create_rest_routes
+    from starlette.routing import Mount
 
     handler_factory = cast(Callable[..., Any], DefaultRequestHandler)
     handler = handler_factory(
@@ -997,6 +1028,17 @@ def attach_a2a_routes_to_app(
             enable_v0_3_compat=enable_v0_3_compat,
         ),
     ])
+    if _lists_http_json(agent_card):
+      rest_routes = create_rest_routes(
+          handler,
+          enable_v0_3_compat=enable_v0_3_compat,
+          path_prefix=prefix.rstrip("/"),
+      )
+      if not any(iface.tenant for iface in agent_card.supported_interfaces):
+        # The SDK's catch-all ``/{tenant}`` mount would shadow any nested route
+        # the app adds later, such as from its own lifespan.
+        rest_routes = [r for r in rest_routes if not isinstance(r, Mount)]
+      app.routes.extend(rest_routes)
   else:
     del enable_v0_3_compat  # Only consumed by the v1.x route factory.
     from a2a.server.apps import A2AStarletteApplication
