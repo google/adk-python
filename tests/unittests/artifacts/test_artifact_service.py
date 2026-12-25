@@ -1844,6 +1844,26 @@ async def test_list_keys_includes_nested_artifact(
 
 
 @pytest.mark.asyncio
+async def test_gcs_list_keys_ignores_non_version_objects():
+  """GCS listing ignores ordinary objects and folder markers."""
+  service = mock_gcs_artifact_service()
+  bucket = service.storage_client.bucket("test_bucket")
+  prefix = "app0/user0/123/"
+  for name in (
+      f"{prefix}quarter/report.txt/0",
+      f"{prefix}quarter/report.txt/1",
+      f"{prefix}quarter/raw.csv",
+      f"{prefix}quarter/empty/",
+      f"{prefix}invalid/notes.txt",
+  ):
+    bucket.blob(name).upload_from_string(b"")
+
+  assert await service.list_artifact_keys(
+      app_name="app0", user_id="user0", session_id="123"
+  ) == ["quarter/report.txt"]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "service_type",
     [

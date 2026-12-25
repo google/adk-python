@@ -119,6 +119,25 @@ def _parse_version(blob_name: str, prefix: str) -> int | None:
   return int(suffix)
 
 
+def _get_filename_from_blob_name(blob_name: str, scope_prefix: str) -> str | None:
+  """Extracts an artifact filename from a scoped, versioned blob name.
+
+  GCS prefixes also match ordinary objects and folder-marker objects. Those
+  objects are not artifact versions and must not be exposed as artifact keys.
+  """
+  relative_name = blob_name[len(scope_prefix) :]
+  filename, separator, version = relative_name.rpartition("/")
+  if (
+      not separator
+      or not filename
+      or not version
+      or not version.isascii()
+      or not version.isdigit()
+  ):
+    return None
+  return filename
+
+
 class GcsArtifactService(BaseArtifactService):
   """An artifact service implementation using Google Cloud Storage (GCS)."""
 
@@ -485,9 +504,9 @@ class GcsArtifactService(BaseArtifactService):
         # or session_prefix/path/to/filename/version
         # we need to extract filename including slashes, but remove prefix
         # and /version
-        fn_and_version = blob.name[len(session_prefix) :]
-        filename = "/".join(fn_and_version.split("/")[:-1])
-        filenames.add(filename)
+        filename = _get_filename_from_blob_name(blob.name, session_prefix)
+        if filename is not None:
+          filenames.add(filename)
 
     user_namespace_prefix = f"{app_name}/{user_id}/user/"
     user_namespace_blobs = self.storage_client.list_blobs(
@@ -495,9 +514,11 @@ class GcsArtifactService(BaseArtifactService):
     )
     for blob in user_namespace_blobs:
       # blob.name is like user_namespace_prefix/filename/version
-      fn_and_version = blob.name[len(user_namespace_prefix) :]
-      filename = "/".join(fn_and_version.split("/")[:-1])
-      filenames.add(filename)
+      filename = _get_filename_from_blob_name(
+          blob.name, user_namespace_prefix
+      )
+      if filename is not None:
+        filenames.add(filename)
 
     return sorted(list(filenames))
 
