@@ -138,7 +138,8 @@ class SlackRunner:
       ):
         if run_event.content and run_event.content.parts:
           for part in run_event.content.parts:
-            if part.text:
+            # Thoughts are the model's reasoning, not part of its reply.
+            if part.text and not part.thought:
               if thinking_ts:
                 await self.slack_app.client.chat_update(
                     channel=channel_id,
