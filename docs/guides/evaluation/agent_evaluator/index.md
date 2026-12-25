@@ -76,10 +76,12 @@ a turn that does not. The average in the name is the average over turns, not
 partial credit inside one, so a score of 0.5 means half the turns were exactly
 right rather than that every turn was half right. That is why `1.0` is the usual
 threshold: any lower number is a statement about how many turns you are willing
-to let go wrong. Where the metric misleads is on an agent that reaches the same
-answer by more than one route, because a harmless extra lookup scores the turn
-0.0. The fix for that is `match_type`, covered in the
-[eval config guide](../eval_config/index.md), rather than a lower threshold.
+to let go wrong. Outside live mode, a turn that ends in a model error, such as a
+reply blocked for safety, scores 0.0 even when its tool calls match. Where the
+metric misleads is on an agent that reaches the same answer by more than one
+route, because a harmless extra lookup scores the turn 0.0. The fix for that is
+`match_type`, covered in the [eval config guide](../eval_config/index.md),
+rather than a lower threshold.
 
 `response_match_score` scores what the agent said. It is a ROUGE-1 comparison,
 which reduces both texts to word stems, counts the single words they have in

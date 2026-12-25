@@ -44,7 +44,9 @@ from ..agents.run_config import RunConfig
 from ..apps.app import App
 from ..artifacts.base_artifact_service import BaseArtifactService
 from ..artifacts.in_memory_artifact_service import InMemoryArtifactService
+from ..events._branch_path import BranchPath
 from ..events._internal_metadata import mark_restored
+from ..events._node_path_builder import NodePathBuilder
 from ..events._rewind_events import get_active_events
 from ..events.event import Event
 from ..flows.llm_flows.tools._live_caller import handle_function_calls_live
@@ -143,6 +145,52 @@ def _has_visible_text(event: Event) -> bool:
       bool(part.text and part.text.strip()) and not part.thought
       for part in event.content.parts
   )
+
+
+def _is_result(event: Event) -> bool:
+  """Returns whether an agent event has an output or non-blank content."""
+  parts = (event.content and event.content.parts) or []
+  return event.output is not None or any(
+      not part.thought and (part.text is None or part.text.strip())
+      for part in parts
+  )
+
+
+def _recovers(result: Event, error: Event) -> bool:
+  """Returns whether a result means that the run got past an earlier error.
+
+  It does if it comes from the same agent at the same place in the workflow, or
+  from the error's own branch or one that encloses it. A parent's answer thus
+  covers its sub-agent's error, but one parallel branch does not cover another.
+  """
+  if result.author == error.author and (
+      NodePathBuilder.from_string(result.node_info.path).static_path
+      == NodePathBuilder.from_string(error.node_info.path).static_path
+  ):
+    return True
+  scope = BranchPath.from_string(result.branch)
+  branch = BranchPath.from_string(error.branch)
+  return branch == scope or branch.is_descendant_of(scope)
+
+
+def _find_unrecovered_error(events: list[Event]) -> Event | None:
+  """Returns the latest model error that the agent's run did not recover from.
+
+  Only errors in model responses count. Workflows also report exceptions as
+  error events, but an exception that nothing handled fails the whole inference,
+  and any other did not end the run.
+  """
+  errors: list[Event] = []
+  for event in events:
+    if event.partial or (event.author or "").lower() == _USER_AUTHOR:
+      continue
+    if _is_result(event):
+      errors = [error for error in errors if not _recovers(event, error)]
+    elif (
+        event.error_code or event.error_message
+    ) and _RequestIntercepterPlugin.is_model_response(event):
+      errors.append(event)
+  return errors[-1] if errors else None
 
 
 def _send_audio_to_live(
@@ -1095,6 +1143,7 @@ class EvaluationGenerator:
           time_to_first_response_token_per_invocation=(
               time_to_first_response_token_by_invocation_id
           ),
+          record_errors=True,
       )
 
   @staticmethod
@@ -1108,6 +1157,7 @@ class EvaluationGenerator:
       time_to_first_response_token_per_invocation: (
           dict[str, float] | None
       ) = None,
+      record_errors: bool = False,
   ) -> list[Invocation]:
     """Converts a list of events to eval invocations.
 
@@ -1132,6 +1182,9 @@ class EvaluationGenerator:
       time_to_first_response_token_per_invocation: Wall-clock seconds from turn start to
         the first visible non-thought text token, keyed by invocation id. Set
         only for SSE-streamed inference runs when visible text occurred.
+      record_errors: Whether to record the model error an invocation ended in.
+        Set only for non-live inference. Live inference marks every event of an
+        agent as a model response, and stored events become expected turns.
     """
     events_by_invocation_id = (
         EvaluationGenerator._collect_events_by_invocation_id(
@@ -1278,6 +1331,7 @@ class EvaluationGenerator:
       ):
         continue
 
+      error = _find_unrecovered_error(events) if record_errors else None
       invocation = Invocation(
           invocation_id=invocation_id,
           user_content=user_content,
@@ -1297,6 +1351,8 @@ class EvaluationGenerator:
               else None
           ),
           app_details=app_details,
+          error_code=error.error_code if error else None,
+          error_message=error.error_message if error else None,
       )
       invocation._inference_call_count = (  # pylint: disable=protected-access
           EvaluationGenerator._count_streamed_inference_calls(

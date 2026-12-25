@@ -47,7 +47,8 @@ class TrajectoryEvaluator(Evaluator):
   tool calls produced by the agent with the list of expected tool calls using
   one of three match types. If the tool calls match based on the selected match
   type, a score of 1.0 is awarded for that invocation, otherwise the score is
-  0.0. The final value is the average of these scores across all
+  0.0. An invocation that ended in an error also scores 0.0, whatever tools it
+  called. The final value is the average of these scores across all
   invocations in the eval case.
 
   The comparison can be done using one of following match types:
@@ -121,13 +122,21 @@ class TrajectoryEvaluator(Evaluator):
     for actual, expected in zip(
         actual_invocations, expected_invocations, strict=True
     ):
-      tool_use_accuracy = self._calculate_tool_use_accuracy(actual, expected)
+      error = actual.error_code or actual.error_message
+      tool_use_accuracy = (
+          0.0 if error else self._calculate_tool_use_accuracy(actual, expected)
+      )
       per_invocation_results.append(
           PerInvocationResult(
               actual_invocation=actual,
               expected_invocation=expected,
               score=tool_use_accuracy,
               eval_status=self._get_eval_status(tool_use_accuracy),
+              rationale=(
+                  f"The invocation ended in an error: {error}"
+                  if error
+                  else None
+              ),
           )
       )
       total_tool_use_accuracy += tool_use_accuracy
