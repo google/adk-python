@@ -98,9 +98,10 @@ class _StateAccesses:
 class State:
   """A state dict that maintains the current value and the pending-commit delta.
 
-  A write into a dict or list read from the state reaches the delta unvalidated:
-  only an assignment is checked against the schema, so `state['tags'].append(1)`
-  is recorded even where `tags` is declared `list[str]`. A container with no
+  A write into a dict or list read from the state is detected when the delta
+  is next recorded and checked against the schema there, so
+  `state['tags'].append(1)` is rejected and rolled back where `tags` is
+  declared `list[str]`. A container with no
   JSON form equal to it, as when it holds a protobuf message or a datetime, is
   left out of the delta, along with writes into it this state recorded earlier.
   """
@@ -221,6 +222,14 @@ class State:
       return
     self._snapshots[key] = (value, snapshot)
 
+  def _restore_snapshot(self, handed_out: Any, snapshot: Any) -> None:
+    """Restores a handed-out container to its last valid snapshot, in place."""
+    if isinstance(handed_out, list) and isinstance(snapshot, list):
+      handed_out[:] = copy.deepcopy(snapshot)
+    elif isinstance(handed_out, dict) and isinstance(snapshot, dict):
+      handed_out.clear()
+      handed_out.update(copy.deepcopy(snapshot))
+
   def _record_nested_writes(self) -> None:
     """Records each dict or list handed out by a read that has since changed.
 
@@ -230,7 +239,10 @@ class State:
     compared on every call, so a caller that reads the delta repeatedly pays
     that comparison each time. A changed container with no JSON form equal to
     it is not recorded, and one this state recorded earlier leaves the delta.
+    A changed container that fails schema validation is restored to its
+    snapshot and StateSchemaError is raised once every key has been checked.
     """
+    first_schema_error: StateSchemaError | None = None
     for key, (handed_out, snapshot) in list(self._snapshots.items()):
       if key in self._delta:
         current = self._delta[key]
@@ -251,6 +263,15 @@ class State:
       except Exception:  # pylint: disable=broad-exception-caught
         changed = True
       if changed:
+        if self._schema is not None and isinstance(self._schema, type):
+          try:
+            _validate_state_entry(self._schema, key, current)
+          except StateSchemaError as e:
+            self._restore_snapshot(handed_out, snapshot)
+            self._take_snapshot(key, current)
+            if first_schema_error is None:
+              first_schema_error = e
+            continue
         if not _equals_its_json_form(current):
           del self._snapshots[key]
           if key in self._recorded_nested_keys:
@@ -275,6 +296,8 @@ class State:
         self._delta[key] = current
         self._written_values[key] = current
         self._take_snapshot(key, current)
+    if first_schema_error is not None:
+      raise first_schema_error
 
   def __contains__(self, key: object) -> bool:
     """Whether the state dict contains the given key."""
@@ -298,7 +321,8 @@ class State:
     Not a pure query: a write made into a dict or list read from the state is
     recorded into the delta here, and a container this state recorded leaves
     the delta once it has no JSON form equal to it, so a True answer can turn
-    False with no assignment in between.
+    False with no assignment in between. When a schema is set, a nested
+    write that violates it is rolled back and raises StateSchemaError.
     """
     self._record_nested_writes()
     return bool(self._delta)
