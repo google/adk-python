@@ -22,9 +22,11 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import json
 import re
 from typing import Any
 from typing import AsyncIterator
+from unittest import mock
 
 import pytest
 
@@ -33,12 +35,15 @@ pytest.importorskip("microsoft_agents.hosting.aiohttp")
 from aiohttp import web
 from aiohttp.test_utils import TestClient
 from aiohttp.test_utils import TestServer
+from cryptography.hazmat.primitives.asymmetric import rsa
 from google.adk.agents.llm_agent import LlmAgent
 from google.adk.integrations.teams import TeamsRunner
 from google.adk.models.llm_response import LlmResponse
 from google.adk.runners import Runner
 from google.adk.sessions.in_memory_session_service import InMemorySessionService
 from google.adk.sessions.session import Session
+import jwt
+from jwt.algorithms import RSAAlgorithm
 from microsoft_agents.hosting.aiohttp import CloudAdapter
 from microsoft_agents.hosting.core import AgentApplication
 from microsoft_agents.hosting.core import AgentAuthConfiguration
@@ -46,12 +51,34 @@ from microsoft_agents.hosting.core import AnonymousTokenProvider
 from microsoft_agents.hosting.core import ConnectionManager
 from microsoft_agents.hosting.core import MemoryStorage
 from microsoft_agents.hosting.core import TurnState
+from microsoft_agents.hosting.core.authorization.jwt.jwt_token_validator import JwtTokenValidator
 
 from tests.unittests import testing_utils
 
 _APP_NAME = "teams_test_app"
 _CONVERSATION_ID = "19:conversation@thread.v2"
 _USER_AAD_ID = "00000000-0000-0000-0000-000000000001"
+_TEST_APP_ID = "00000000-0000-0000-0000-000000000002"
+_TEST_KEY_ID = "teams-test-kid"
+
+_TEST_PRIVATE_KEY = rsa.generate_private_key(
+    public_exponent=65537, key_size=2048
+)
+_TEST_JWK_DICT = json.loads(RSAAlgorithm.to_jwk(_TEST_PRIVATE_KEY.public_key()))
+_TEST_JWK_DICT["kid"] = _TEST_KEY_ID
+_TEST_JWK_DICT["use"] = "sig"
+_TEST_JWK_DICT["alg"] = "RS256"
+_TEST_PUBLIC_JWK = jwt.PyJWK.from_dict(_TEST_JWK_DICT)
+_TEST_BEARER_TOKEN = jwt.encode(
+    {
+        "aud": _TEST_APP_ID,
+        "iss": "https://api.botframework.com",
+        "appid": _TEST_APP_ID,
+    },
+    _TEST_PRIVATE_KEY,
+    algorithm="RS256",
+    headers={"kid": _TEST_KEY_ID},
+)
 
 
 class _FakeConnector:
@@ -111,12 +138,31 @@ def _make_runner(model: testing_utils.MockModel) -> Runner:
   )
 
 
+class _TestTokenProvider(AnonymousTokenProvider):
+
+  async def get_access_token(
+      self,
+      resource_url: str,
+      scopes: list[str],
+      force_refresh: bool = False,
+  ) -> str:
+    del resource_url, scopes, force_refresh
+    return "test-access-token"
+
+
 def _make_teams_app(
-    runner: Runner, *, anonymous: bool = True
+    runner: Runner, *, anonymous: bool = False
 ) -> web.Application:
-  auth_configuration = AgentAuthConfiguration(anonymous_allowed=anonymous)
+  auth_configuration = AgentAuthConfiguration(
+      client_id=None if anonymous else _TEST_APP_ID,
+      anonymous_allowed=anonymous,
+  )
   connection_manager = ConnectionManager(
-      provider_factory=lambda _: AnonymousTokenProvider(),
+      provider_factory=(
+          (lambda _: AnonymousTokenProvider())
+          if anonymous
+          else (lambda _: _TestTokenProvider())
+      ),
       connections_configurations={"SERVICE_CONNECTION": auth_configuration},
   )
   agent_app = AgentApplication[TurnState](
@@ -148,21 +194,36 @@ def _message_activity(
 
 @contextlib.asynccontextmanager
 async def _teams_client(
-    runner: Runner, *, anonymous: bool = True
+    runner: Runner, *, anonymous: bool = False
 ) -> AsyncIterator[TestClient]:
   """Serves the Teams endpoint for the duration of a test.
 
   The server drains background replies on shutdown, so it must close before
   the fake connector does.
   """
-  async with TestClient(
-      TestServer(_make_teams_app(runner, anonymous=anonymous))
-  ) as client:
-    yield client
+  with mock.patch.object(
+      JwtTokenValidator._jwk_client_manager,
+      "get_signing_key",
+      new=mock.AsyncMock(return_value=_TEST_PUBLIC_JWK),
+  ):
+    async with TestClient(
+        TestServer(_make_teams_app(runner, anonymous=anonymous))
+    ) as client:
+      yield client
 
 
-async def _post(client: TestClient, activity: dict[str, Any]) -> int:
-  response = await client.post("/api/messages", json=activity)
+async def _post(
+    client: TestClient,
+    activity: dict[str, Any],
+    *,
+    authenticated: bool = True,
+) -> int:
+  headers = (
+      {"Authorization": f"Bearer {_TEST_BEARER_TOKEN}"}
+      if authenticated
+      else None
+  )
+  response = await client.post("/api/messages", json=activity, headers=headers)
   return response.status
 
 
@@ -446,7 +507,30 @@ async def test_unauthenticated_request_is_rejected():
       _FakeConnector() as connector,
       _teams_client(runner, anonymous=False) as client,
   ):
-    status = await _post(client, _message_activity("Hello", connector.url))
+    status = await _post(
+        client,
+        _message_activity("Hello", connector.url),
+        authenticated=False,
+    )
 
   assert status == 401
   assert connector.activities == []
+
+
+async def test_anonymous_request_replies_when_allowed():
+  """With anonymous access enabled, replies succeed without proactive auth."""
+  runner = _make_runner(testing_utils.MockModel.create(["Hi from ADK!"]))
+
+  async with (
+      _FakeConnector() as connector,
+      _teams_client(runner, anonymous=True) as client,
+  ):
+    status = await _post(
+        client,
+        _message_activity("Hello", connector.url),
+        authenticated=False,
+    )
+    replies = await connector.wait_for_replies(1)
+
+  assert 200 <= status < 300
+  assert replies == ["Hi from ADK!"]
