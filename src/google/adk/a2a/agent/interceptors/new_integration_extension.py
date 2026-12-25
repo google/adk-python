@@ -38,6 +38,19 @@ async def _before_request(
   if params.client_call_context is None:
     params.client_call_context = _compat.ClientCallContext()
 
+  if _compat.IS_A2A_V1:
+    # a2a-sdk 1.x sends headers only from `service_parameters`; it does not
+    # read `state['http_kwargs']`.
+    from a2a.client.service_parameters import ServiceParametersFactory
+    from a2a.client.service_parameters import with_a2a_extensions
+
+    call_context = params.client_call_context
+    call_context.service_parameters = ServiceParametersFactory.create_from(
+        call_context.service_parameters,
+        [with_a2a_extensions([_NEW_A2A_ADK_INTEGRATION_EXTENSION])],
+    )
+    return a2a_request, params
+
   http_kwargs = params.client_call_context.state.get('http_kwargs', {})
   headers = http_kwargs.get('headers', {})
   a2a_extensions = headers.get(HTTP_EXTENSION_HEADER, '').split(',')
