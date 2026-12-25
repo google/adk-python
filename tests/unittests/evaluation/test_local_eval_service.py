@@ -84,6 +84,8 @@ from google.adk.tools.mcp_tool.mcp_session_manager import StdioConnectionParams
 from google.adk.tools.mcp_tool.mcp_toolset import McpToolset
 from google.adk.utils._client_labels_utils import EVAL_CLIENT_LABEL
 from google.adk.utils._client_labels_utils import get_client_labels
+from google.adk.workflow import START
+from google.adk.workflow import Workflow
 from google.genai import types as genai_types
 from mcp import StdioServerParameters
 from pydantic import Field
@@ -247,6 +249,34 @@ class FakeInformationalEvaluator(Evaluator):
         overall_eval_status=EvalStatus.INFORMATIONAL,
         per_invocation_results=per_invocation_results,
     )
+
+
+@pytest.mark.parametrize("instruction", ["", "Reply pong."])
+async def test_perform_inference_records_workflow_node_instructions(
+    instruction,
+):
+  """A workflow node can answer without a system instruction."""
+  worker = LlmAgent(
+      name="worker",
+      instruction=instruction,
+      model=MockModel.create(responses=["pong"]),
+  )
+  workflow = Workflow(name="flow", edges=[(START, worker)])
+  sets = InMemoryEvalSetsManager()
+  sets.create_eval_set("test_app", "test_eval_set")
+  sets.add_eval_case(
+      "test_app",
+      "test_eval_set",
+      EvalCase(eval_id="ping", conversation=[_inv("ping")]),
+  )
+  service = LocalEvalService(root_agent=workflow, eval_sets_manager=sets)
+
+  (result,) = await _run_inf(service, InferenceConfig())
+
+  assert result.status == InferenceStatus.SUCCESS, result.error_message
+  (turn,) = result.inferences
+  assert turn.final_response.parts[0].text == "pong"
+  assert turn.app_details.agent_details["worker"].instructions == instruction
 
 
 @pytest.mark.asyncio
