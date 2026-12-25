@@ -17,6 +17,8 @@
 from unittest import mock
 
 from google.adk.agents.callback_context import CallbackContext
+from google.adk.agents.invocation_context import InvocationContext
+from google.adk.flows.llm_flows.context._contents import add_instructions_to_user_content
 from google.adk.models.llm_request import LlmRequest
 from google.adk.plugins.context_filter_plugin import ContextFilterPlugin
 from google.genai import types
@@ -590,3 +592,124 @@ async def test_filter_skips_transient_user_content_as_invocation_start():
       "dynamic instruction",
       "latest_prompt",
   ]
+
+
+async def _build_request_with_static_instructions(
+    contents: list[types.Content],
+    *,
+    num_assets: int = 1,
+    dynamic_instruction: types.Content | None = None,
+) -> tuple[LlmRequest, list[types.Content]]:
+  """Builds a request through the real static_instruction runtime path."""
+  llm_request = LlmRequest()
+  llm_request.append_instructions(["Base system instruction"])
+  asset_parts = [
+      types.Part(
+          inline_data=types.Blob(
+              data=f"img-{i}".encode(),
+              mime_type="image/png",
+              display_name=f"asset_{i}.png",
+          )
+      )
+      for i in range(num_assets)
+  ]
+  static_refs = llm_request.append_instructions(
+      types.Content(role="user", parts=asset_parts)
+  )
+  llm_request.contents = list(contents)
+  inv_ctx = mock.create_autospec(InvocationContext, instance=True)
+  await add_instructions_to_user_content(inv_ctx, llm_request, static_refs)
+  if dynamic_instruction is not None:
+    await add_instructions_to_user_content(
+        inv_ctx, llm_request, [dynamic_instruction]
+    )
+  return llm_request, static_refs
+
+
+@pytest.mark.asyncio
+async def test_filter_preserves_single_static_instruction_prefix():
+  """A static instruction prefix is never counted or dropped as history."""
+  contents = [
+      _create_content("user", "old_prompt"),
+      _create_content("model", "old_answer"),
+      _create_content("user", "latest_prompt"),
+      _create_content("model", "latest_answer"),
+  ]
+  plugin = ContextFilterPlugin(num_invocations_to_keep=1)
+  llm_request, static_refs = await _build_request_with_static_instructions(
+      contents
+  )
+
+  await plugin.before_model_callback(
+      callback_context=mock.create_autospec(CallbackContext, instance=True),
+      llm_request=llm_request,
+  )
+
+  assert llm_request.contents == [*static_refs, *contents[2:]]
+
+
+@pytest.mark.asyncio
+async def test_filter_preserves_multi_content_static_prefix_and_transient():
+  """Multi-content static prefixes and later dynamic instructions stay intact."""
+  dynamic = _create_content("user", "dynamic instruction")
+  contents = [
+      _create_content("user", "old_prompt"),
+      _create_content("model", "old_answer"),
+      _create_content("user", "latest_prompt"),
+  ]
+  plugin = ContextFilterPlugin(num_invocations_to_keep=1)
+  llm_request, static_refs = await _build_request_with_static_instructions(
+      contents, num_assets=2, dynamic_instruction=dynamic
+  )
+
+  await plugin.before_model_callback(
+      callback_context=mock.create_autospec(CallbackContext, instance=True),
+      llm_request=llm_request,
+  )
+
+  assert llm_request.contents == [*static_refs, dynamic, contents[2]]
+
+
+@pytest.mark.asyncio
+async def test_filter_does_not_drop_single_invocation_after_static_prefix():
+  """A single invocation with a static prefix must not trigger truncation."""
+  contents = [
+      _create_content("user", "only_prompt"),
+      _create_function_call_content("lookup", "call_1"),
+      _create_function_response_content("lookup", "call_1"),
+  ]
+  plugin = ContextFilterPlugin(num_invocations_to_keep=1)
+  llm_request, static_refs = await _build_request_with_static_instructions(
+      contents
+  )
+
+  await plugin.before_model_callback(
+      callback_context=mock.create_autospec(CallbackContext, instance=True),
+      llm_request=llm_request,
+  )
+
+  assert llm_request.contents == [*static_refs, *contents]
+
+
+@pytest.mark.asyncio
+async def test_filter_preserves_static_prefix_with_orphan_pair_repair():
+  """Orphan function_response repair keeps both the pair and static prefix."""
+  contents = [
+      _create_content("user", "turn_1"),
+      _create_content("model", "answer_1"),
+      _create_content("user", "turn_2"),
+      _create_function_call_content("lookup", "call_2"),
+      _create_content("user", "turn_3"),
+      _create_function_response_content("lookup", "call_2"),
+  ]
+  plugin = ContextFilterPlugin(num_invocations_to_keep=1)
+  llm_request, static_refs = await _build_request_with_static_instructions(
+      contents
+  )
+
+  await plugin.before_model_callback(
+      callback_context=mock.create_autospec(CallbackContext, instance=True),
+      llm_request=llm_request,
+  )
+
+  assert llm_request.contents == [*static_refs, *contents[3:]]
