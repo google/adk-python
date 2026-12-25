@@ -31,8 +31,10 @@ import os
 from pathlib import Path
 from pathlib import PurePosixPath
 from pathlib import PureWindowsPath
+import re
 import secrets
 import shlex as _shlex
+import sys
 from typing import Any
 from typing import cast
 from typing import Sequence
@@ -45,6 +47,7 @@ from typing_extensions import override
 from ..agents.readonly_context import ReadonlyContext
 from ..code_executors.base_code_executor import BaseCodeExecutor
 from ..code_executors.code_execution_utils import CodeExecutionInput
+from ..environment._local_environment import LocalEnvironment
 from ..features import FeatureName
 from ..features import is_feature_enabled
 from ..models._transient_user_content import append_tool_content as _append_tool_content
@@ -70,6 +73,8 @@ if TYPE_CHECKING:
   from ..workflow._base_node import BaseNode
 
 logger = logging.getLogger("google_adk." + __name__)
+
+_IS_WINDOWS = os.name == "nt"
 
 _DEFAULT_SCRIPT_TIMEOUT = 300
 _MAX_SKILL_PAYLOAD_BYTES = 16 * 1024 * 1024  # 16 MB
@@ -1817,6 +1822,39 @@ def _script_interpreter_for_path(file_path: str) -> str | None:
   return None
 
 
+def _quote_for_cmd(arg: str) -> str:
+  """Quotes an argument so a program `cmd.exe` starts receives it unchanged."""
+  if "\n" in arg or "\r" in arg:
+    raise ValueError(
+        "A script argument cannot contain a line break on Windows, because"
+        " cmd.exe cannot pass one on."
+    )
+  # The started program removes this layer: it reads `\"` as a quote, and pairs
+  # of backslashes before a quote as single ones.
+  escaped = re.sub(r'(\\*)"', r'\1\1\\"', arg)
+  escaped = re.sub(r"(\\+)\Z", r"\1\1", escaped)
+  # `cmd.exe` removes this one. It covers all punctuation, not only the shell
+  # operators, because `%PATH:a=b%` still expands when just its `%` is escaped.
+  return re.sub(r"(\W)", r"^\1", f'"{escaped}"')
+
+
+def _build_script_command(
+    env: BaseEnvironment, skill_dir: str, interpreter: str, argv: list[str]
+) -> str:
+  """Builds the shell command that runs a script from its skill's folder."""
+  # A sandbox has a POSIX shell even when ADK itself runs on Windows, so the
+  # host platform only matters for commands that run on the host.
+  if _IS_WINDOWS and isinstance(env, LocalEnvironment):
+    # A Windows virtual environment may only provide python.exe. Use the
+    # running interpreter so that the script sees the same installed packages.
+    program = (
+        sys.executable if interpreter == "python3" else f"{interpreter}.exe"
+    )
+    args = " ".join(_quote_for_cmd(arg) for arg in argv)
+    return f'cd /d {_quote_for_cmd(skill_dir)} && "{program}" {args}'
+  return f"cd {_shlex.quote(skill_dir)} && {_shlex.join([interpreter, *argv])}"
+
+
 class RunSkillScriptTool(BaseTool):
   """Tool to execute scripts from a skill's scripts/ directory."""
 
@@ -2030,15 +2068,16 @@ class RunSkillScriptTool(BaseTool):
         skill_dir = PurePosixPath(
             (cast(Path, self._toolset.skills_folder) / skill.name).as_posix()
         )
-        argv = [
+        command = _build_script_command(
+            env,
+            skill_dir.as_posix(),
             interpreter,
-            script_path.relative_to(skill_dir).as_posix(),
-            *_build_script_cli_args(
-                script_args, short_options, positional_args
-            ),
-        ]
-        command = (
-            f"cd {_shlex.quote(skill_dir.as_posix())} && {_shlex.join(argv)}"
+            [
+                script_path.relative_to(skill_dir).as_posix(),
+                *_build_script_cli_args(
+                    script_args, short_options, positional_args
+                ),
+            ],
         )
         result = await env.execute(
             command=command,
@@ -2207,7 +2246,9 @@ class SkillToolset(BaseToolset):
       skills: List of skills to register.
       registry: Optional skill registry for dynamic loading.
       code_executor: Optional code executor for script execution.
-      environment: Optional environment for executing scripts.
+      environment: Optional environment for executing scripts. Python scripts
+        run with the environment's `python3`, or on a Windows host with a
+        `LocalEnvironment`, with the interpreter that runs ADK.
       skills_folder: Optional absolute path where skills are stored in the
         environment filesystem. Defaults to 'skills' under the environment's
         working directory.
