@@ -1943,6 +1943,187 @@ async def test_run_skill_script_environment_quotes_shell_metacharacters(
     await env.close()
 
 
+@pytest.fixture(name="local_skill_env")
+async def _local_skill_env(tmp_path):
+  env = LocalEnvironment(working_dir=tmp_path / "work & space")
+  try:
+    yield env
+  finally:
+    await env.close()
+
+
+def _make_show_args_skill(script="show.py"):
+  """A skill whose only script prints the arguments it received as JSON."""
+  return models.Skill(
+      frontmatter=models.Frontmatter(name="show-args", description="desc"),
+      instructions="desc",
+      resources=models.Resources(
+          scripts={
+              script: models.Script(
+                  src="import json, sys\nprint(json.dumps(sys.argv[1:]))\n"
+              )
+          },
+      ),
+  )
+
+
+@pytest.mark.parametrize("custom_folder", [False, True])
+async def test_run_skill_script_local_environment_passes_argument_list(
+    local_skill_env, custom_folder
+):
+  """Spaces in the skill directory and a list argument survive the same run."""
+  workspace = local_skill_env.working_dir
+  folder = workspace / "custom skills" if custom_folder else None
+  toolset = skill_toolset.SkillToolset(
+      [_make_show_args_skill()],
+      environment=local_skill_env,
+      skills_folder=folder,
+  )
+  tool = skill_toolset.RunSkillScriptTool(toolset)
+
+  result = await tool.run_async(
+      args={
+          "skill_name": "show-args",
+          "file_path": "show.py",
+          "args": ["hello world", "last"],
+      },
+      tool_context=_make_tool_context_with_agent(),
+  )
+
+  root = folder or workspace / "skills"
+  assert (root / "show-args" / "scripts" / "show.py").is_file()
+  assert result["exit_code"] == 0, result
+  assert json.loads(result["stdout"]) == ["hello world", "last"]
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "",
+        "hello world",
+        "x & echo injected",
+        '"& echo injected &"',
+        "%PATH%",
+        "%PATH:a=b%",
+        "100% ^sure^ (really)!",
+        "C:\\some dir\\",
+        'a \\"quoted\\" word',
+        "*",
+        "it's 中文",
+    ],
+)
+async def test_run_skill_script_local_environment_passes_argument_unchanged(
+    local_skill_env, value
+):
+  """A script run by the host's own shell receives each argument as sent."""
+  toolset = skill_toolset.SkillToolset(
+      [_make_show_args_skill()], environment=local_skill_env
+  )
+  tool = skill_toolset.RunSkillScriptTool(toolset)
+
+  result = await tool.run_async(
+      args={
+          "skill_name": "show-args",
+          "file_path": "show.py",
+          "args": {"name": value},
+          "positional_args": [value, "last"],
+      },
+      tool_context=_make_tool_context_with_agent(),
+  )
+
+  assert result["exit_code"] == 0, result
+  assert json.loads(result["stdout"]) == ["--name", value, "--", value, "last"]
+
+
+@pytest.mark.parametrize(
+    ("file_path", "program"),
+    [("show.py", sys.executable), ("show.sh", "bash.exe")],
+)
+async def test_run_skill_script_windows_host_uses_installed_interpreter(
+    local_skill_env, file_path, program
+):
+  """On a Windows host a script does not depend on a `python3` command."""
+  toolset = skill_toolset.SkillToolset(
+      [_make_show_args_skill(file_path)], environment=local_skill_env
+  )
+  tool = skill_toolset.RunSkillScriptTool(toolset)
+
+  with (
+      mock.patch.object(skill_toolset, "_IS_WINDOWS", True),
+      mock.patch.object(
+          local_skill_env,
+          "execute",
+          autospec=True,
+          return_value=ExecutionResult(),
+      ) as execute,
+  ):
+    await tool.run_async(
+        args={
+            "skill_name": "show-args",
+            "file_path": file_path,
+        },
+        tool_context=_make_tool_context_with_agent(),
+    )
+
+  command = execute.call_args.kwargs["command"]
+  assert f' && "{program}" ' in command
+
+
+async def test_run_skill_script_windows_host_keeps_posix_command_for_sandbox(
+    mock_skill1,
+):
+  """A remote sandbox gets a POSIX command even when ADK runs on Windows."""
+  mock_env = mock.create_autospec(BaseEnvironment, instance=True)
+  type(mock_env).working_dir = mock.PropertyMock(return_value=Path("."))
+  mock_env.read_file.side_effect = FileNotFoundError()
+  mock_env.execute.return_value = ExecutionResult()
+  toolset = skill_toolset.SkillToolset([mock_skill1], environment=mock_env)
+  tool = skill_toolset.RunSkillScriptTool(toolset)
+
+  with mock.patch.object(skill_toolset, "_IS_WINDOWS", True):
+    await tool.run_async(
+        args={
+            "skill_name": "skill1",
+            "file_path": "run.py",
+            "args": ["a & b"],
+        },
+        tool_context=_make_tool_context_with_agent(),
+    )
+
+  assert (
+      mock_env.execute.call_args.kwargs["command"]
+      == "cd skills/skill1 && python3 scripts/run.py 'a & b'"
+  )
+
+
+@pytest.mark.parametrize("value", ["a\nb", "a\r\nb", "a\rb"])
+async def test_run_skill_script_windows_host_rejects_line_break(
+    local_skill_env, value
+):
+  """An argument cmd.exe would cut short is reported instead of truncated."""
+  toolset = skill_toolset.SkillToolset(
+      [_make_show_args_skill()], environment=local_skill_env
+  )
+  tool = skill_toolset.RunSkillScriptTool(toolset)
+
+  with (
+      mock.patch.object(skill_toolset, "_IS_WINDOWS", True),
+      mock.patch.object(local_skill_env, "execute", autospec=True) as execute,
+  ):
+    result = await tool.run_async(
+        args={
+            "skill_name": "show-args",
+            "file_path": "show.py",
+            "args": [value],
+        },
+        tool_context=_make_tool_context_with_agent(),
+    )
+
+  assert result["error_code"] == "EXECUTION_ERROR"
+  assert "line break" in result["error"]
+  execute.assert_not_called()
+
+
 @pytest.mark.asyncio
 async def test_run_skill_script_environment_unsupported_type(mock_skill1):
   """RunSkillScriptTool rejects unsupported script extensions in environment mode."""
