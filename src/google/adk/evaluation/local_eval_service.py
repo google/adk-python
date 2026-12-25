@@ -16,6 +16,8 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Awaitable
+from collections.abc import Iterable
+from collections.abc import Sequence
 import inspect
 import logging
 from typing import AsyncGenerator
@@ -25,17 +27,21 @@ import uuid
 from typing_extensions import override
 
 from ..apps.app import App
+from ..artifacts import artifact_util
 from ..artifacts.base_artifact_service import BaseArtifactService
 from ..artifacts.in_memory_artifact_service import InMemoryArtifactService
+from ..errors.input_validation_error import InputValidationError
 from ..errors.not_found_error import NotFoundError
 from ..memory.base_memory_service import BaseMemoryService
 from ..sessions.base_session_service import BaseSessionService
 from ..sessions.in_memory_session_service import InMemorySessionService
 from ..utils._client_labels_utils import client_label_context
 from ..utils._client_labels_utils import EVAL_CLIENT_LABEL
-from ..utils._sync_runner import _is_async_callable
+from ..utils._sync_runner import is_async_callable as _is_async_callable
 from ..workflow._base_node import BaseNode
 from ._eval_case_result_multi_run_aggregator import summarize_eval_case_results
+from ._sse_streaming_utils import sse_streaming_kwargs
+from ._sse_streaming_utils import validate_enable_sse_streaming
 from .base_eval_service import BaseEvalService
 from .base_eval_service import EvaluateConfig
 from .base_eval_service import EvaluateRequest
@@ -76,6 +82,17 @@ def _get_session_id() -> str:
   return f"{EVAL_SESSION_ID_PREFIX}{str(uuid.uuid4())}"
 
 
+def _validate_sse_streaming(
+    *, use_live: bool, enable_sse_streaming: bool
+) -> None:
+  """Validates SSE streaming config before scheduling inference tasks."""
+  validate_enable_sse_streaming(enable_sse_streaming)
+  if use_live and enable_sse_streaming:
+    raise ValueError(
+        "Cannot combine use_live=True with enable_sse_streaming=True."
+    )
+
+
 def _parallelism_semaphore(parallelism: int) -> asyncio.Semaphore:
   """Returns a semaphore bounding concurrency to `parallelism`.
 
@@ -104,7 +121,7 @@ def _without_pinned_session_id(
     return eval_case
   logger.warning(
       "Eval case %s pins session %s, but num_runs is %d, so each run starts a"
-      " fresh session and the pinned session is not used.",
+      " fresh session with a copy of the pinned session's artifacts.",
       eval_case.eval_id,
       eval_case.session_input.session_id,
       num_runs,
@@ -118,44 +135,169 @@ def _without_pinned_session_id(
   )
 
 
-def _add_rubrics_to_invocation(
-    invocation: Invocation, rubrics_to_add: list[Rubric]
+async def _copy_session_artifacts(
+    artifact_service: BaseArtifactService,
+    *,
+    app_name: str,
+    user_id: str,
+    from_session_id: str,
+    to_session_id: str,
 ) -> None:
-  """Adds rubrics to invocation, throwing ValueError on duplicate rubric_id."""
-  if not invocation.rubrics:
-    invocation.rubrics = []
-  existing_ids = {r.rubric_id for r in invocation.rubrics}
-  for rubric in rubrics_to_add:
-    if rubric.rubric_id in existing_ids:
+  """Copies the session-scoped artifacts of one session into another.
+
+  An eval case that pins a session may rely on files saved under that session
+  before the eval. When each run gets a fresh session instead, copying them
+  keeps them loadable. Every version is copied, oldest first, so version
+  numbers match, along with its custom metadata. `user:` artifacts are shared
+  by the user's sessions and are not copied. A `user:` artifact that is an
+  `artifact://` reference into the pinned session cannot be loaded from a
+  run's fresh session, because a session-scoped reference must stay within its
+  own session.
+
+  Args:
+    artifact_service: The artifact service the eval runs use.
+    app_name: The app name of both sessions.
+    user_id: The user id of both sessions.
+    from_session_id: The pinned session to copy from.
+    to_session_id: The fresh session of one run.
+  """
+  try:
+    filenames = await artifact_service.list_artifact_keys(
+        app_name=app_name, user_id=user_id, session_id=from_session_id
+    )
+  except InputValidationError:
+    # A scope the artifact service rejects cannot hold artifacts to copy.
+    return
+  for filename in filenames:
+    if filename.startswith("user:"):
+      continue
+    artifact_versions = await artifact_service.list_artifact_versions(
+        app_name=app_name,
+        user_id=user_id,
+        filename=filename,
+        session_id=from_session_id,
+    )
+    for artifact_version in sorted(
+        artifact_versions, key=lambda artifact_version: artifact_version.version
+    ):
+      artifact = await artifact_service.load_artifact(
+          app_name=app_name,
+          user_id=user_id,
+          filename=filename,
+          session_id=from_session_id,
+          version=artifact_version.version,
+      )
+      await artifact_service.save_artifact(
+          app_name=app_name,
+          user_id=user_id,
+          filename=filename,
+          # A version that loads as absent, such as a rewind tombstone, stays
+          # absent, so a removed artifact does not load as an older version.
+          artifact=(
+              artifact
+              if artifact is not None
+              else artifact_util._new_rewind_tombstone()
+          ),
+          session_id=to_session_id,
+          custom_metadata=artifact_version.custom_metadata,
+      )
+
+
+def _accepts_multi_run_case_summaries(
+    eval_set_results_manager: EvalSetResultsManager,
+) -> bool:
+  """Returns whether `save_eval_set_result` takes `multi_run_case_summaries`."""
+  try:
+    params = inspect.signature(
+        eval_set_results_manager.save_eval_set_result
+    ).parameters.values()
+  except (TypeError, ValueError):
+    return True
+  return any(
+      p.kind is inspect.Parameter.VAR_KEYWORD
+      or (
+          p.name == "multi_run_case_summaries"
+          and p.kind
+          in (
+              inspect.Parameter.POSITIONAL_OR_KEYWORD,
+              inspect.Parameter.KEYWORD_ONLY,
+          )
+      )
+      for p in params
+  )
+
+
+def _prepare_actual_invocations_with_rubrics(
+    eval_case: EvalCase,
+    *,
+    expected_invocations: Sequence[Invocation] | None,
+    actual_invocations: Sequence[Invocation],
+) -> list[Invocation]:
+  """Returns shallow-copied actual invocations with eval rubrics merged."""
+  case_rubrics = (
+      eval_case.rubrics
+      if hasattr(eval_case, "rubrics") and eval_case.rubrics
+      else ()
+  )
+  case_rubric_ids: set[str] = set()
+  for rubric in case_rubrics:
+    if rubric.rubric_id in case_rubric_ids:
       raise ValueError(
           f"Rubric with rubric_id '{rubric.rubric_id}' already exists."
       )
-    invocation.rubrics.append(rubric)
-    existing_ids.add(rubric.rubric_id)
+    case_rubric_ids.add(rubric.rubric_id)
 
+  invocation_pairs: Iterable[tuple[Invocation, Invocation | None]] = (
+      zip(actual_invocations, expected_invocations, strict=True)
+      if expected_invocations
+      else ((actual, None) for actual in actual_invocations)
+  )
 
-def _copy_eval_case_rubrics_to_actual_invocations(
-    eval_case: EvalCase, actual_invocations: list[Invocation]
-) -> None:
-  """Copies EvalCase level rubrics to all actual invocations."""
-  if hasattr(eval_case, "rubrics") and eval_case.rubrics:
-    for invocation in actual_invocations:
-      _add_rubrics_to_invocation(invocation, eval_case.rubrics)
-
-
-def _copy_invocation_rubrics_to_actual_invocations(
-    expected_invocations: list[Invocation] | None,
-    actual_invocations: list[Invocation],
-) -> None:
-  """Copies invocation level rubrics to corresponding actual invocations."""
-  if expected_invocations:
-    for actual_invocation, expected_invocation in zip(
-        actual_invocations, expected_invocations
-    ):
-      if expected_invocation.rubrics:
-        _add_rubrics_to_invocation(
-            actual_invocation, expected_invocation.rubrics
+  prepared: list[Invocation] = []
+  for actual, expected in invocation_pairs:
+    turn_rubrics = expected.rubrics if expected and expected.rubrics else ()
+    eval_rubrics: list[Rubric] = list(case_rubrics)
+    seen_eval_ids = set(case_rubric_ids)
+    for rubric in turn_rubrics:
+      if rubric.rubric_id in seen_eval_ids:
+        raise ValueError(
+            f"Rubric with rubric_id '{rubric.rubric_id}' already exists."
         )
+      seen_eval_ids.add(rubric.rubric_id)
+      eval_rubrics.append(rubric)
+
+    # Check `is None` (not `not actual.rubrics`): `None` takes `model_copy()`
+    # to preserve Pydantic `model_fields_set`, whereas an explicit `[]` must
+    # still build a fresh list so it never aliases the caller's list.
+    if actual.rubrics is None and not eval_rubrics:
+      prepared.append(actual.model_copy())
+      continue
+
+    existing_by_id: dict[str, Rubric] = {}
+    merged_rubrics: list[Rubric] = []
+    for rubric in actual.rubrics or ():
+      if rubric.rubric_id in existing_by_id:
+        raise ValueError(
+            f"Rubric with rubric_id '{rubric.rubric_id}' already exists."
+        )
+      existing_by_id[rubric.rubric_id] = rubric
+      merged_rubrics.append(rubric.model_copy(deep=True))
+
+    # Skip exact-match rubrics already on `actual.rubrics` so legacy saved or
+    # rebuilt inferences can be rescored idempotently; duplicate IDs within
+    # `case_rubrics`, `turn_rubrics`, or `actual.rubrics` still raise above.
+    for rubric in eval_rubrics:
+      existing = existing_by_id.get(rubric.rubric_id)
+      if existing is None:
+        merged_rubrics.append(rubric.model_copy(deep=True))
+      elif existing != rubric:
+        raise ValueError(
+            f"Rubric with rubric_id '{rubric.rubric_id}' already exists."
+        )
+
+    prepared.append(actual.model_copy(update={"rubrics": merged_rubrics}))
+
+  return prepared
 
 
 class LocalEvalService(BaseEvalService):
@@ -236,9 +378,18 @@ class LocalEvalService(BaseEvalService):
     semaphore = _parallelism_semaphore(
         inference_request.inference_config.parallelism
     )
+    enable_sse_streaming = (
+        inference_request.inference_config.enable_sse_streaming
+    )
+    _validate_sse_streaming(
+        use_live=inference_request.inference_config.use_live,
+        enable_sse_streaming=enable_sse_streaming,
+    )
 
     async def run_inference(
-        eval_case: EvalCase, repetition_index: int
+        eval_case: EvalCase,
+        repetition_index: int,
+        artifact_source_session_id: str | None,
     ) -> InferenceResult:
       async with semaphore:
         return await self._perform_inference_single_eval_item(
@@ -249,24 +400,36 @@ class LocalEvalService(BaseEvalService):
             use_live=inference_request.inference_config.use_live,
             live_timeout_seconds=inference_request.inference_config.live_timeout_seconds,
             repetition_index=repetition_index,
+            artifact_source_session_id=artifact_source_session_id,
+            **sse_streaming_kwargs(enable_sse_streaming),
         )
 
     # Each eval case is inferenced `num_runs` times. Running the repeats here
     # (rather than in the caller) lets the parallelism semaphore above cover the
     # repeated runs as well.
     num_runs = inference_request.inference_config.num_runs
+    # Each eval case with the session its runs copy artifacts from, if any.
+    cases_to_run: list[tuple[EvalCase, str | None]] = [
+        (eval_case, None) for eval_case in eval_cases
+    ]
     if num_runs > 1:
       # A pinned session id would make every repeat after the first reuse the
       # session left behind by an earlier run, skipping `initial_session.state`.
-      # Drop the pin so each repeat starts from a fresh session. Each eval case
-      # is handled once here, so a dropped pin is reported once, not per run.
-      eval_cases = [
-          _without_pinned_session_id(eval_case, num_runs=num_runs)
+      # Drop the pin so each repeat starts from a fresh session, and copy the
+      # pinned session's artifacts into it. Each eval case is handled once
+      # here, so a dropped pin is reported once, not per run.
+      cases_to_run = [
+          (
+              _without_pinned_session_id(eval_case, num_runs=num_runs),
+              eval_case.session_input.session_id
+              if eval_case.session_input
+              else None,
+          )
           for eval_case in eval_cases
       ]
     inference_results = [
-        run_inference(eval_case, repetition_index)
-        for eval_case in eval_cases
+        run_inference(eval_case, repetition_index, artifact_source_session_id)
+        for eval_case, artifact_source_session_id in cases_to_run
         for repetition_index in range(num_runs)
     ]
     # Results are yielded in completion order, so the runs of one eval case can
@@ -318,7 +481,9 @@ class LocalEvalService(BaseEvalService):
         app_name = results[0][0]
         cases = [r[1] for r in results]
         has_multiple_runs = len(cases) > len({c.eval_id for c in cases})
-        if multi_run_config is not None or has_multiple_runs:
+        if (
+            multi_run_config is not None or has_multiple_runs
+        ) and _accepts_multi_run_case_summaries(self._eval_set_results_manager):
           multi_run_case_summaries = summarize_eval_case_results(
               cases, multi_run_config=multi_run_config
           )
@@ -417,8 +582,14 @@ class LocalEvalService(BaseEvalService):
             f" {len(expected_invocations)} conversations in eval case."
         )
 
+    scoring_invocations = _prepare_actual_invocations_with_rubrics(
+        eval_case,
+        expected_invocations=expected_invocations,
+        actual_invocations=actual_invocations,
+    )
+
     # Pre-creating the EvalMetricResults entries for each invocation.
-    for idx, actual in enumerate(actual_invocations):
+    for idx, actual in enumerate(scoring_invocations):
       eval_metric_result_per_invocation.append(
           EvalMetricResultPerInvocation(
               actual_invocation=actual,
@@ -430,21 +601,15 @@ class LocalEvalService(BaseEvalService):
           )
       )
 
-    # 1. Copy EvalCase level rubrics to all actual invocations.
-    _copy_eval_case_rubrics_to_actual_invocations(eval_case, actual_invocations)
-
-    # 2. If expected invocations are present, copy invocation level
-    # rubrics to corresponding actual invocations.
-    _copy_invocation_rubrics_to_actual_invocations(
-        expected_invocations, actual_invocations
+    scoring_inference_result = inference_result.model_copy(
+        update={"inferences": scoring_invocations}
     )
-
     for eval_metric in evaluate_config.eval_metrics:
       # Perform evaluation of the metric.
       await self._evaluate_metric_for_eval_case(
           eval_metric,
           eval_case,
-          inference_result,
+          scoring_inference_result,
           eval_metric_result_per_invocation,
           overall_eval_metric_results,
       )
@@ -582,9 +747,11 @@ class LocalEvalService(BaseEvalService):
           )
       )
       eval_metric_result_details = EvalMetricResultDetails(
+          rationale=invocation_result.rationale,
           rubric_scores=invocation_result.rubric_scores,
           token_usage_details=invocation_result.token_usage_details,
           duration_details=invocation_result.duration_details,
+          metadata=invocation_result.metadata,
       )
       invocation.eval_metric_results.append(
           EvalMetricResult(
@@ -666,7 +833,12 @@ class LocalEvalService(BaseEvalService):
       live_timeout_seconds: int,
       *,
       repetition_index: int = 0,
+      artifact_source_session_id: str | None = None,
+      enable_sse_streaming: bool = False,
   ) -> InferenceResult:
+    _validate_sse_streaming(
+        use_live=use_live, enable_sse_streaming=enable_sse_streaming
+    )
     initial_session = eval_case.session_input
     pinned_session_id = initial_session.session_id if initial_session else None
     # Only a fallback: the generator reads a pinned id from `initial_session`.
@@ -683,6 +855,17 @@ class LocalEvalService(BaseEvalService):
     )
 
     try:
+      if artifact_source_session_id and generated_session_id:
+        app_name_for_session, user_id = _get_eval_session_app_name_and_user_id(
+            initial_session
+        )
+        await _copy_session_artifacts(
+            self._artifact_service,
+            app_name=app_name_for_session,
+            user_id=user_id,
+            from_session_id=artifact_source_session_id,
+            to_session_id=generated_session_id,
+        )
       with client_label_context(EVAL_CLIENT_LABEL):
         if use_live:
           inferences = await EvaluationGenerator._generate_inferences_from_root_agent_live(
@@ -697,6 +880,7 @@ class LocalEvalService(BaseEvalService):
               app=self._app,
           )
         else:
+          streaming_kwargs = sse_streaming_kwargs(enable_sse_streaming)
           inferences = (
               await EvaluationGenerator._generate_inferences_from_root_agent(
                   root_agent=root_agent,
@@ -709,6 +893,7 @@ class LocalEvalService(BaseEvalService):
                   artifact_service=self._artifact_service,
                   memory_service=self._memory_service,
                   app=self._app,
+                  **streaming_kwargs,
               )
           )
 

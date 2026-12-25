@@ -32,7 +32,7 @@ from pydantic import PrivateAttr
 from typing_extensions import override
 
 from ..events.event import Event
-from ..flows.llm_flows.context._interactions import _find_previous_interaction_state
+from ..flows.llm_flows.context._interactions import find_previous_interaction_state
 from ..models.interactions_utils import _build_mcp_server_param
 from ..models.interactions_utils import _convert_content_to_step
 from ..models.interactions_utils import _create_interactions
@@ -45,6 +45,7 @@ from ..tools._remote_mcp_server import RemoteMcpServer
 from ..tools.base_tool import BaseTool
 from ..tools.tool_context import ToolContext
 from ..utils._agent_mode import SingleTurnAgentMode
+from ..utils._genai_api_version import GEMINI_API_VERSION
 from ..utils._google_client_headers import get_tracking_http_options
 from ..utils._google_client_headers import merge_tracking_headers
 from ..utils.content_utils import to_user_content
@@ -114,6 +115,17 @@ def _validate_client_location(api_client: Client) -> None:
         ' The Managed Agents API is only served from'
         f" '{_MANAGED_AGENT_LOCATION}'."
     )
+
+
+def _environment_log_summary(
+    environment: CreateAgentInteractionEnvironmentParam | None,
+) -> str | None:
+  """Returns a safe-to-log identifier or type for an environment config."""
+  if environment is None or isinstance(environment, str):
+    return environment
+  return (
+      environment.get('environment_id') or environment.get('type') or '<config>'
+  )
 
 
 class ManagedAgent(BaseAgent):
@@ -191,8 +203,9 @@ class ManagedAgent(BaseAgent):
     pinned to the ``global`` location (the Managed Agents API is only served
     from ``global``); the Developer API takes no ``location`` (it is
     meaningless there), and defaults to ``v1beta`` unless
-    ``GOOGLE_GENAI_API_VERSION`` is set. Caller-supplied clients keep their
-    own ``api_version``.
+    ``GOOGLE_GENAI_API_VERSION`` is set. Caller-supplied Developer API clients
+    using the SDK default send ``v1beta`` per request; clients with an explicit
+    ``api_version`` keep theirs.
     """
     if self._api_client is None:
       from google.genai import Client
@@ -206,7 +219,7 @@ class ManagedAgent(BaseAgent):
       else:
         http_options = get_tracking_http_options()
         if not os.environ.get('GOOGLE_GENAI_API_VERSION'):
-          http_options.api_version = 'v1beta'
+          http_options.api_version = GEMINI_API_VERSION
         self._api_client = Client(
             enterprise=False,
             http_options=http_options,
@@ -389,7 +402,7 @@ class ManagedAgent(BaseAgent):
 
     # Recovery and tool resolution run outside the try so config errors (e.g.
     # unsupported tools) surface loudly rather than becoming an error event.
-    prev_interaction_id, prev_environment_id = _find_previous_interaction_state(
+    prev_interaction_id, prev_environment_id = find_previous_interaction_state(
         ctx.session.events,
         agent_name=self.name,
         current_branch=ctx.branch,
@@ -449,19 +462,20 @@ class ManagedAgent(BaseAgent):
         self.agent_id,
         True,
         prev_interaction_id,
-        environment,
+        _environment_log_summary(environment),
     )
-    logger.debug(
-        build_interactions_request_log(
-            model=self.agent_id,
-            input_steps=input_steps,
-            system_instruction=system_instruction or None,
-            tools=interaction_tools if interaction_tools else None,
-            generation_config=None,
-            previous_interaction_id=prev_interaction_id,
-            stream=True,
-        )
-    )
+    if logger.isEnabledFor(logging.DEBUG):
+      logger.debug(
+          build_interactions_request_log(
+              model=self.agent_id,
+              input_steps=input_steps,
+              system_instruction=system_instruction or None,
+              tools=interaction_tools if interaction_tools else None,
+              generation_config=None,
+              previous_interaction_id=prev_interaction_id,
+              stream=True,
+          )
+      )
 
     try:
       with tracer.start_as_current_span('managed_agent_interaction'):

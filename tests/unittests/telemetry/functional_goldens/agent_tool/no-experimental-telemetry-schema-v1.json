@@ -9,7 +9,8 @@
         "attributes": {
           "gen_ai.operation.name": "invoke_workflow",
           "gen_ai.conversation.id": "PRESENT",
-          "gen_ai.workflow.name": "my_agent_tool_workflow"
+          "gen_ai.workflow.name": "my_agent_tool_workflow",
+          "gcp.vertex.agent.invocation_id": "PRESENT"
         },
         "status": "UNSET",
         "children": [

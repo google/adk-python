@@ -17,6 +17,7 @@ import logging
 import ntpath
 import os
 from pathlib import Path
+import sys
 from textwrap import dedent
 from typing import Any
 from typing import Literal
@@ -716,14 +717,74 @@ def test_modules_dropped_from_the_stdlib_are_still_blocked(blocked_ref: str):
     config_agent_utils.resolve_code_reference(CodeConfig(name=blocked_ref))
 
 
-def test_third_party_module_reference_is_not_blocked():
+def test_third_party_module_reference_is_not_blocked(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
   """Non-stdlib packages stay resolvable so integrations keep working.
 
   A compatibility guarantee for integrations like langchain, not a security
   assertion: third-party packages are still resolvable by name.
   """
-  result = config_agent_utils.resolve_fully_qualified_name("pydantic.BaseModel")
-  assert result is BaseModel
+  module_name = "sample_third_party_integration"
+  (tmp_path / f"{module_name}.py").write_text(dedent("""\
+          import functools
+          from pydantic import BaseModel
+
+          class IntegrationSchema(BaseModel):
+            value: str
+
+          def helper(x: str, prefix: str = '') -> str:
+            return prefix + x
+
+          class CallableHelper:
+            def __call__(self, x: str) -> str:
+              return f'call:{x}'
+
+          class CustomMapping(dict):
+            pass
+
+          wrapped_helper = functools.partial(helper, prefix='ok:')
+          cached_helper = functools.lru_cache(maxsize=None)(helper)
+          cached_partial_helper = functools.lru_cache(maxsize=None)(
+              wrapped_helper
+          )
+          allowed_c_classmethod = CustomMapping.fromkeys
+          callable_helper = CallableHelper()
+          CONSTANT_VALUE = 'allowed-constant'
+      """))
+  monkeypatch.syspath_prepend(str(tmp_path))
+  monkeypatch.delitem(sys.modules, module_name, raising=False)
+  try:
+    schema_cls = config_agent_utils.resolve_fully_qualified_name(
+        f"{module_name}.IntegrationSchema"
+    )
+    assert issubclass(schema_cls, BaseModel)
+    wrapped = config_agent_utils.resolve_code_reference(
+        CodeConfig(name=f"{module_name}.wrapped_helper")
+    )
+    assert wrapped("hi") == "ok:hi"
+    cached = config_agent_utils.resolve_code_reference(
+        CodeConfig(name=f"{module_name}.cached_helper")
+    )
+    assert cached("hi") == "hi"
+    cached_partial = config_agent_utils.resolve_code_reference(
+        CodeConfig(name=f"{module_name}.cached_partial_helper")
+    )
+    assert cached_partial("hi") == "ok:hi"
+    c_classmethod = config_agent_utils.resolve_code_reference(
+        CodeConfig(name=f"{module_name}.allowed_c_classmethod")
+    )
+    assert c_classmethod(["a"], 1) == {"a": 1}
+    callable_obj = config_agent_utils.resolve_code_reference(
+        CodeConfig(name=f"{module_name}.callable_helper")
+    )
+    assert callable_obj("hi") == "call:hi"
+    constant = config_agent_utils.resolve_code_reference(
+        CodeConfig(name=f"{module_name}.CONSTANT_VALUE")
+    )
+    assert constant == "allowed-constant"
+  finally:
+    sys.modules.pop(module_name, None)
 
 
 # yaml is a hard, always-installed dependency of adk-python itself (not an
@@ -902,6 +963,316 @@ def test_resolve_code_and_workflow_refs_block_core_gadgets_and_private_adk(
   with pytest.raises(ValueError, match="Invalid fully qualified name") as exc:
     config_agent_utils.from_config(str(wf_file))
   assert "Blocked module reference" in str(exc.value.__cause__)
+
+
+@pytest.mark.parametrize(
+    "blocked_ref",
+    [
+        "pydantic.TypeAdapter",
+        "pydantic.type_adapter.TypeAdapter",
+        "pydantic.create_model",
+        "pydantic.main.create_model",
+        "pydantic.deprecated.parse.load_str_bytes",
+        "pydantic.deprecated.parse.load_file",
+        "pydantic.deprecated.tools.parse_obj_as",
+        "pydantic.BaseModel",
+        "fastapi.dependencies.utils.evaluate_forwardref",
+        "fastapi.exceptions.create_model",
+    ],
+)
+def test_resolve_blocks_pydantic_and_fastapi_gadgets(
+    blocked_ref: str, tmp_path: Path
+):
+  """Pydantic and FastAPI eval/pickle gadgets are blocked across config paths."""
+  with pytest.raises(ValueError, match="Blocked module reference"):
+    config_agent_utils.resolve_code_reference(CodeConfig(name=blocked_ref))
+
+  agent_file = tmp_path / "agent.yaml"
+  agent_file.write_text(
+      "name: test_agent\n"
+      "model: gemini-2.5-flash\n"
+      "instruction: hi\n"
+      "tools:\n"
+      f"  - name: {blocked_ref}\n"
+  )
+  with pytest.raises(ValueError, match="Blocked module reference"):
+    config_agent_utils.from_config(str(agent_file))
+
+  wf_file = tmp_path / "wf.yaml"
+  wf_file.write_text(
+      "agent_class: Workflow\n"
+      "name: test_wf\n"
+      "edges:\n"
+      f"  - [START, {blocked_ref}]\n"
+  )
+  with pytest.raises(ValueError, match="Invalid fully qualified name") as exc:
+    config_agent_utils.from_config(str(wf_file))
+  assert "Blocked module reference" in str(exc.value.__cause__)
+
+
+@pytest.mark.parametrize(
+    "reexported_ref",
+    [
+        "google.adk.tools.base_tool.TypeAdapter",
+        "google.adk.tools.example_tool.TypeAdapter",
+        "google.adk.tools.set_model_response_tool.TypeAdapter",
+        "google.adk.runners.Path",
+        "google.adk.agents.config_agent_utils.inspect",
+    ],
+)
+def test_resolve_blocks_reexported_blocked_objects(
+    reexported_ref: str, tmp_path: Path
+):
+  """Blocked symbols re-exported from allowed modules are still rejected."""
+  with pytest.raises(ValueError, match="Blocked module reference"):
+    config_agent_utils.resolve_code_reference(CodeConfig(name=reexported_ref))
+
+  agent_file = tmp_path / "agent.yaml"
+  agent_file.write_text(
+      "name: test_agent\n"
+      "model: gemini-2.5-flash\n"
+      "instruction: hi\n"
+      "tools:\n"
+      f"  - name: {reexported_ref}\n"
+  )
+  with pytest.raises(ValueError, match="Blocked module reference"):
+    config_agent_utils.from_config(str(agent_file))
+
+  with pytest.raises(ValueError, match="Invalid fully qualified name") as exc:
+    config_agent_utils.resolve_fully_qualified_name(reexported_ref)
+  assert "Blocked module reference" in str(exc.value.__cause__)
+
+  # pylint: disable=protected-access
+  with pytest.raises(ValueError, match="Blocked module reference"):
+    config_agent_utils._resolve_agent_code_reference(reexported_ref)
+  # pylint: enable=protected-access
+
+
+@pytest.mark.parametrize(
+    "attr_name",
+    [
+        "aliased_cli",
+        "aliased_join",
+        "aliased_get",
+        "aliased_fromkeys",
+        "aliased_fromisoformat",
+        "aliased_root_model",
+        "aliased_base_model",
+    ],
+)
+def test_resolve_blocks_reexported_cli_and_builtin_descriptors(
+    attr_name: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+  """Re-exported CLI symbols, builtin descriptors, and raw Pydantic bases are rejected."""
+  module_name = "sample_reexported_gadgets"
+  (tmp_path / f"{module_name}.py").write_text(
+      "import datetime\n"
+      "from google.adk.cli.cli_deploy import to_cloud_run as aliased_cli\n"
+      "from pydantic import BaseModel as aliased_base_model\n"
+      "from pydantic import RootModel as aliased_root_model\n\n"
+      "aliased_join = str.join\n"
+      "aliased_get = {}.get\n"
+      "aliased_fromkeys = dict.fromkeys\n"
+      "aliased_fromisoformat = datetime.datetime.fromisoformat\n"
+  )
+  monkeypatch.syspath_prepend(str(tmp_path))
+  monkeypatch.delitem(sys.modules, module_name, raising=False)
+  try:
+    with pytest.raises(ValueError, match="Blocked module reference"):
+      config_agent_utils.resolve_code_reference(
+          CodeConfig(name=f"{module_name}.{attr_name}")
+      )
+  finally:
+    sys.modules.pop(module_name, None)
+
+
+def test_from_config_allows_user_parametrized_root_model_schema(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+  """User-defined parametrized RootModel schemas remain resolvable in output_schema."""
+  module_name = "sample_root_model_schema"
+  (tmp_path / f"{module_name}.py").write_text(
+      "from pydantic import RootModel\n\nListOfStrings = RootModel[list[str]]\n"
+  )
+  agent_file = tmp_path / "agent.yaml"
+  agent_file.write_text(
+      "name: schema_agent\n"
+      "model: gemini-2.5-flash\n"
+      "instruction: hi\n"
+      "output_schema:\n"
+      f"  name: {module_name}.ListOfStrings\n"
+  )
+  monkeypatch.syspath_prepend(str(tmp_path))
+  monkeypatch.delitem(sys.modules, module_name, raising=False)
+  try:
+    agent = config_agent_utils.from_config(str(agent_file))
+    assert isinstance(agent, LlmAgent)
+    assert agent.output_schema is sys.modules[module_name].ListOfStrings
+  finally:
+    sys.modules.pop(module_name, None)
+
+
+@pytest.mark.parametrize(
+    "attr_name",
+    [
+        "aliased_partial_create_model",
+        "aliased_lru_create_model",
+        "aliased_lru_get",
+        "aliased_lru_fromkeys",
+        "aliased_lru_partial_create_model",
+        "aliased_partial_lru_create_model",
+        "aliased_custom_wrapped_create_model",
+        "aliased_noncallable_wrapped_click",
+        "aliased_wrapper_cycle",
+    ],
+)
+def test_resolve_blocks_wrapped_blocked_callables(
+    attr_name: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+  """functools.partial, lru_cache, and __wrapped__ wrappers cannot bypass the denylist."""
+  module_name = "sample_wrapped_reexport"
+  (tmp_path / f"{module_name}.py").write_text(dedent("""\
+          import functools
+          import click
+          import pydantic
+
+          def _wrap_allowed(fn):
+            def wrapper(*args, **kwargs):
+              return fn(*args, **kwargs)
+            wrapper.__wrapped__ = fn
+            return wrapper
+
+          aliased_partial_create_model = functools.partial(
+              pydantic.create_model
+          )
+          aliased_lru_create_model = functools.lru_cache(maxsize=None)(
+              pydantic.create_model
+          )
+          aliased_lru_get = functools.lru_cache(maxsize=None)({}.get)
+          aliased_lru_fromkeys = functools.lru_cache(maxsize=None)(
+              dict.fromkeys
+          )
+          aliased_lru_partial_create_model = functools.lru_cache(maxsize=None)(
+              aliased_partial_create_model
+          )
+          aliased_partial_lru_create_model = functools.partial(
+              aliased_lru_create_model
+          )
+          aliased_custom_wrapped_create_model = _wrap_allowed(
+              pydantic.create_model
+          )
+          aliased_noncallable_wrapped_click = click.Command('anon')
+          aliased_noncallable_wrapped_click.__wrapped__ = 'not-callable'
+
+          def _cycle_a():
+            return None
+
+          def _cycle_b():
+            return None
+
+          _cycle_a.__wrapped__ = _cycle_b
+          _cycle_b.__wrapped__ = _cycle_a
+          aliased_wrapper_cycle = _cycle_a
+      """))
+  monkeypatch.syspath_prepend(str(tmp_path))
+  monkeypatch.delitem(sys.modules, module_name, raising=False)
+  try:
+    with pytest.raises(ValueError, match="Blocked module reference"):
+      config_agent_utils.resolve_code_reference(
+          CodeConfig(name=f"{module_name}.{attr_name}")
+      )
+  finally:
+    sys.modules.pop(module_name, None)
+
+
+@pytest.mark.parametrize(
+    "attr_name",
+    [
+        "aliased_fastapi_app",
+        "aliased_click_command",
+        "aliased_click_group",
+        "aliased_click_without_module",
+        "aliased_attrgetter",
+        "aliased_method_wrapper",
+        "aliased_partial_attrgetter",
+        "aliased_partial_fastapi",
+    ],
+)
+def test_resolve_blocks_reexported_callable_instances_and_slot_wrappers(
+    attr_name: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+  """Blocked callable instances and bound C slot wrappers are rejected."""
+  module_name = "sample_callable_instance_gadgets"
+  (tmp_path / f"{module_name}.py").write_text(
+      "import functools\n"
+      "import operator\n"
+      "import click\n"
+      "import fastapi\n\n"
+      "aliased_fastapi_app = fastapi.FastAPI()\n"
+      "aliased_click_command = click.Command('run')\n"
+      "aliased_click_group = click.Group('cli')\n"
+      "aliased_click_without_module = click.Command('anon')\n"
+      "aliased_click_without_module.__module__ = None\n"
+      "aliased_attrgetter = operator.attrgetter('__class__')\n"
+      "aliased_method_wrapper = ''.__str__\n"
+      "aliased_partial_attrgetter = functools.partial(\n"
+      "    operator.attrgetter('__class__')\n"
+      ")\n"
+      "aliased_partial_fastapi = functools.partial(fastapi.FastAPI())\n"
+  )
+  agent_file = tmp_path / "agent.yaml"
+  agent_file.write_text(
+      "name: test_agent\n"
+      "model: gemini-2.5-flash\n"
+      "instruction: hi\n"
+      "tools:\n"
+      f"  - name: {module_name}.{attr_name}\n"
+  )
+  monkeypatch.syspath_prepend(str(tmp_path))
+  monkeypatch.delitem(sys.modules, module_name, raising=False)
+  try:
+    ref = f"{module_name}.{attr_name}"
+    with pytest.raises(ValueError, match="Blocked module reference"):
+      config_agent_utils.resolve_code_reference(CodeConfig(name=ref))
+
+    with pytest.raises(ValueError, match="Invalid fully qualified name") as exc:
+      config_agent_utils.resolve_fully_qualified_name(ref)
+    assert "Blocked module reference" in str(exc.value.__cause__)
+
+    with pytest.raises(ValueError, match="Blocked module reference"):
+      config_agent_utils.from_config(str(agent_file))
+  finally:
+    sys.modules.pop(module_name, None)
+
+
+def test_resolve_tools_blocks_stdlib_module_on_builtin_tools_namespace():
+  """Dot-less tool names cannot resolve to stdlib modules on google.adk.tools."""
+  from google.adk.tools.tool_configs import ToolConfig  # pylint: disable=g-import-not-at-top
+
+  # pylint: disable=protected-access
+  with pytest.raises(ValueError, match="Blocked module reference"):
+    config_agent_utils._AgentConfigMapper("/fake/path.yaml")._resolve_tools(
+        [ToolConfig(name="importlib")]
+    )
+  # pylint: enable=protected-access
+
+
+@pytest.mark.parametrize(
+    "blocked_ref",
+    [
+        "third_party._internal.helper",
+        "third_party.__main__.run",
+        "third_party.__builtins__",
+        "third_party.__loader__",
+        "google.genai._gaos.utils.serializers.create_model",
+    ],
+)
+def test_resolve_blocks_private_module_segments_and_dunder_attributes(
+    blocked_ref: str,
+):
+  """Private module segments and dunder attributes are rejected for all packages."""
+  with pytest.raises(ValueError, match="Blocked module reference"):
+    config_agent_utils.resolve_code_reference(CodeConfig(name=blocked_ref))
 
 
 @pytest.fixture

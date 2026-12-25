@@ -550,11 +550,11 @@ def test_create_task_store_uses_registry(monkeypatch):
 
 
 def test_create_task_store_defaults_to_in_memory():
-  from a2a.server.tasks import InMemoryTaskStore
+  from google.adk.a2a.utils._bounded_task_store import _BoundedTaskStore
 
   service = service_factory._create_task_store_from_options()
 
-  assert isinstance(service, InMemoryTaskStore)
+  assert isinstance(service, _BoundedTaskStore)
 
 
 def test_create_task_store_raises_on_unknown_scheme(monkeypatch):

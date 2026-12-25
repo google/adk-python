@@ -22,7 +22,6 @@ import threading
 import types
 from typing import Any
 from typing import Callable
-from typing import Optional
 import uuid
 
 from google.api_core import exceptions as api_exceptions
@@ -128,7 +127,7 @@ def _validate_subquery(
     credentials: Credentials,
     settings: BigQueryToolConfig,
     caller_id: str,
-) -> Optional[dict[str, Any]]:
+) -> dict[str, Any] | None:
   """Dry runs a subquery and validates it is a SELECT statement."""
   try:
     bq_client = client.get_bigquery_client(
@@ -174,7 +173,7 @@ def _execute_sql(
     settings: BigQueryToolConfig,
     tool_context: ToolContext,
     dry_run: bool = False,
-    caller_id: Optional[str] = None,
+    caller_id: str | None = None,
 ) -> dict[str, Any]:
   try:
     # Validate compute project if applicable
@@ -213,7 +212,7 @@ def _execute_sql(
       bq_job_labels["adk-bigquery-application-name"] = settings.application_name
 
     # Statement type from a dry run, when the write mode needs one anyway
-    statement_type: Optional[str] = None
+    statement_type: str | None = None
 
     if not settings or settings.write_mode == WriteMode.BLOCKED:
       dry_run_query_job = bq_client.query(

@@ -29,14 +29,16 @@ nested-delegation path are all exercised:
 from __future__ import annotations
 
 from typing import Any
-from typing import AsyncGenerator
+from unittest import mock
 
 from google.adk.agents.context import Context
 from google.adk.agents.llm_agent import LlmAgent
 from google.adk.apps.app import App
 from google.adk.apps.app import ResumabilityConfig
+from google.adk.events._isolation_scope import find_finished_scope_runs
 from google.adk.events.event import Event
 from google.adk.flows.llm_flows.functions import REQUEST_CONFIRMATION_FUNCTION_CALL_NAME
+from google.adk.live.live_request_queue import LiveRequestQueue
 from google.adk.plugins.base_plugin import BasePlugin
 from google.adk.tools.function_tool import FunctionTool
 from google.adk.tools.long_running_tool import LongRunningFunctionTool
@@ -44,9 +46,14 @@ from google.adk.tools.tool_context import ToolContext
 from google.adk.workflow import node
 from google.adk.workflow import START
 from google.adk.workflow._base_node import BaseNode
+from google.adk.workflow._errors import DynamicNodeFailError
+from google.adk.workflow._errors import WorkflowConfigurationError
+from google.adk.workflow._errors import WorkflowInvariantError
+from google.adk.workflow._llm_agent_wrapper import _dispatch_task_fc
 from google.adk.workflow._workflow import Workflow
 from google.genai import types
 from pydantic import BaseModel
+from pydantic import ValidationError
 import pytest
 
 from tests.unittests import testing_utils
@@ -149,6 +156,359 @@ async def test_chat_root_with_single_task_sub_agent(
   assert any(
       "All done: child output." in t for t in _get_text_responses(events)
   )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "case",
+    [
+        "runtime_error",
+        "pending_delegation",
+        "bad_input_schema",
+        "nested_dynamic_fail",
+    ],
+)
+async def test_failed_task_answers_its_call_with_the_error(
+    request: pytest.FixtureRequest,
+    case: str,
+):
+  """A failing task answers its call with the error and closes its scope."""
+  delegate = _delegate_part("child", "do the thing")
+  if case == "bad_input_schema":
+    child = LlmAgent(
+        name="child",
+        model=testing_utils.MockModel.create(responses=[]),
+        mode="task",
+        input_schema=_StrictOutput,
+    )
+    delegate = types.Part.from_function_call(
+        name="child", args={"name": "Jane", "age": "thirty"}
+    )
+    expected_prefix = "ValidationError:"
+  elif case == "nested_dynamic_fail":
+    inner = LlmAgent(
+        name="inner",
+        model=testing_utils.MockModel.create(
+            responses=[], error=RuntimeError("inner boom")
+        ),
+        mode="task",
+    )
+
+    async def _run_inner(callback_context: Context) -> None:
+      await callback_context.run_node(inner, node_input="go")
+
+    child = LlmAgent(
+        name="child",
+        model=testing_utils.MockModel.create(responses=["working..."]),
+        mode="task",
+        after_agent_callback=_run_inner,
+    )
+    expected_prefix = "RuntimeError: inner boom"
+  else:
+    child = LlmAgent(
+        name="child",
+        model=testing_utils.MockModel.create(
+            responses=[], error=RuntimeError("model call failed")
+        ),
+        mode="task",
+    )
+    expected_prefix = "RuntimeError: model call failed"
+
+  root_replies = ["The helper failed.", "Hello."]
+  if case != "pending_delegation":
+    root_replies = [delegate, *root_replies]
+  root = LlmAgent(
+      name="root",
+      model=testing_utils.MockModel.create(responses=root_replies),
+      sub_agents=[child],
+  )
+  runner = testing_utils.InMemoryRunner(
+      app=App(name=f"{request.function.__name__}_{case}", root_agent=root)
+  )
+  if case == "pending_delegation":
+    fc = _function_call_part("child", {"request": "x"}, call_id="fc-pending")
+    await runner.runner.session_service.append_event(
+        session=runner.session,
+        event=Event(
+            invocation_id="prior-inv",
+            author="root",
+            content=types.Content(role="model", parts=[fc]),
+        ),
+    )
+
+  def _child_frs(evs: list[Event]) -> list[tuple[str | None, Any]]:
+    return [
+        (fr.id, fr.response)
+        for e in evs
+        for fr in e.get_function_responses()
+        if fr.name == "child"
+    ]
+
+  events = await runner.run_async(testing_utils.get_user_content("delegate"))
+  [(fr_id, fr_body)] = _child_frs(events)
+  if case == "pending_delegation":
+    assert fr_id == "fc-pending"
+  assert fr_body["is_error"] is True
+  assert fr_body["error"].startswith(expected_prefix)
+  assert "The helper failed." in _get_text_responses(events)
+
+  # The answered call is neither re-dispatched nor left as an active scope.
+  events = await runner.run_async(testing_utils.get_user_content("hello"))
+  assert not _child_frs(events)
+  assert "Hello." in _get_text_responses(events)
+  hello_ev = next(
+      e for e in reversed(runner.session.events) if e.author == "user"
+  )
+  assert hello_ev.content.parts[0].text == "hello"
+  assert hello_ev.isolation_scope is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("nested", [False, True])
+async def test_failed_task_with_pending_tool_still_fails_the_turn(
+    request: pytest.FixtureRequest,
+    nested: bool,
+):
+  """A failed task that left a long-running call open is not answered."""
+
+  def wait_for_approval() -> None:
+    return None
+
+  def broken_tool() -> str:
+    raise RuntimeError("tool broke")
+
+  child = LlmAgent(
+      name="child",
+      model=testing_utils.MockModel.create(
+          responses=[[
+              _function_call_part("wait_for_approval", {}, call_id="fc-lro"),
+              _function_call_part("broken_tool", {}, call_id="fc-broken"),
+          ]]
+      ),
+      mode="task",
+      tools=[LongRunningFunctionTool(wait_for_approval), broken_tool],
+  )
+  delegate = child
+  if nested:
+    delegate = _make_task_agent(
+        name="middle",
+        responses=[
+            _delegate_part("child", "do the thing"),
+            _finish_part({"result": "middle recovered"}),
+        ],
+        sub_agents=[child],
+    )
+  coordinator = _make_task_agent(
+      name="coordinator",
+      responses=[
+          _delegate_part(delegate.name, "do the thing"),
+          _finish_part({"result": "recovered"}),
+      ],
+      sub_agents=[delegate],
+  )
+
+  def report(node_input: dict[str, str]) -> str:
+    return f"reported: {node_input['result']}"
+
+  inner = Workflow(name="inner", edges=[(START, coordinator)])
+  runner = testing_utils.InMemoryRunner(
+      app=App(
+          name=request.function.__name__,
+          root_agent=Workflow(
+              name="outer", edges=[(START, inner), (inner, report)]
+          ),
+      ),
+      # The failed child leaves broken_tool's call unanswered in its scope.
+      check_invariants=False,
+  )
+
+  with pytest.raises(RuntimeError, match="tool broke"):
+    await runner.run_async(testing_utils.get_user_content("go"))
+
+  assert not [
+      fr
+      for e in runner.session.events
+      for fr in e.get_function_responses()
+      if fr.name in ("child", "middle")
+  ]
+
+
+def test_answered_task_scope_closes_scopes_it_delegated():
+  """Answering a task's call also closes the tasks it delegated in turn."""
+
+  def _event(
+      scope: str | None,
+      part: types.Part,
+      *,
+      path: str = "",
+      invocation_id: str = "inv",
+  ) -> Event:
+    event = Event(
+        invocation_id=invocation_id,
+        author="agent",
+        isolation_scope=scope,
+        content=types.Content(role="model", parts=[part]),
+    )
+    event.node_info.path = path
+    return event
+
+  child_path = "coord@1/child@fc-child"
+  nested_task = f"{child_path}/wf@1/intake@1"
+  deep_path = f"{child_path}/helper@1/deep@fc-deep"
+  peer_task = "coord@1/peer@1"
+  answer = types.Part(
+      function_response=types.FunctionResponse(
+          id="fc-child", name="child", response={"error": "timed out"}
+      )
+  )
+  events = [
+      _event(None, _function_call_part("child", {}, call_id="fc-child")),
+      _event(
+          "fc-child",
+          _function_call_part("grand", {}, call_id="fc-grand"),
+          path=child_path,
+      ),
+      _event("fc-grand", _text_part("Which one?")),
+      _event(nested_task, _text_part("Name?"), path=nested_task),
+      # Delegated by an unscoped node below the child.
+      _event("fc-deep", _text_part("Which file?"), path=deep_path),
+      _event(peer_task, _text_part("Still working."), path=peer_task),
+      # The same node-path scope, in an invocation the child did not run in.
+      _event(
+          nested_task,
+          _text_part("Elsewhere."),
+          path=nested_task,
+          invocation_id="inv-0",
+      ),
+      _event(None, answer, path="coord@1"),
+  ]
+
+  finished = find_finished_scope_runs(events)
+
+  assert finished >= {
+      ("fc-child", "inv"),
+      ("fc-grand", "inv"),
+      (nested_task, "inv"),
+      ("fc-deep", "inv"),
+  }
+  assert (peer_task, "inv") not in finished
+  assert (nested_task, "inv-0") not in finished
+
+  # A child that emitted nothing in its own scope still closes its nested task.
+  silent_child = [events[0], events[3], events[5], events[7]]
+
+  finished = find_finished_scope_runs(silent_child)
+
+  assert (nested_task, "inv") in finished
+  assert (peer_task, "inv") not in finished
+
+  # A run of a closed scope that starts after the answer stays open.
+  reopened = events + [
+      _event(
+          nested_task,
+          _text_part("Name again?"),
+          path=nested_task,
+          invocation_id="inv-2",
+      )
+  ]
+
+  finished = find_finished_scope_runs(reopened)
+
+  assert (nested_task, "inv") in finished
+  assert (nested_task, "inv-2") not in finished
+
+  # A silent child whose call is answered in a later invocation.
+  late_answer = _event(None, answer, path="coord@1", invocation_id="inv-3")
+  re_dispatched = [
+      _event(
+          None,
+          _function_call_part("child", {}, call_id="fc-child"),
+          invocation_id="inv-0",
+      ),
+      _event(
+          nested_task,
+          _text_part("Name?"),
+          path=nested_task,
+          invocation_id="inv-0",
+      ),
+      late_answer,
+  ]
+
+  finished = find_finished_scope_runs(re_dispatched)
+
+  assert (nested_task, "inv-0") in finished
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("error", "live_closed"),
+    [
+        (WorkflowConfigurationError("miswired"), False),
+        (WorkflowInvariantError("miswired"), False),
+        (RuntimeError("connection closed"), True),
+        (ValidationError.from_exception_data("child", []), True),
+    ],
+)
+async def test_task_failure_still_fails_the_turn(
+    error: Exception, live_closed: bool
+):
+  """A wiring error, or any failure after a live session closed, re-raises."""
+  child = _make_task_agent(name="child", responses=[])
+  root = LlmAgent(
+      name="root",
+      model=testing_utils.MockModel.create(responses=[]),
+      sub_agents=[child],
+  )
+  live_queue = LiveRequestQueue()
+  live_queue.close()
+  ctx = mock.Mock(_workflow_scheduler=None)
+  ctx.get_invocation_context.return_value.live_request_queue = (
+      live_queue if live_closed else None
+  )
+  if not isinstance(error, ValidationError):
+    error = DynamicNodeFailError(
+        message="failed", error=error, error_node_path="root/child"
+    )
+  ctx.run_node = mock.AsyncMock(side_effect=error)
+  fc = types.FunctionCall(id="fc-1", name="child", args={"request": "x"})
+
+  with pytest.raises(type(error)):
+    await _dispatch_task_fc(root, fc, ctx)
+
+
+@pytest.mark.asyncio
+async def test_task_failure_ignores_a_sibling_branch_interrupt():
+  """An interrupt a parallel branch opens does not block answering the call."""
+  child = _make_task_agent(name="child", responses=[])
+  root = LlmAgent(
+      name="root",
+      model=testing_utils.MockModel.create(responses=[]),
+      sub_agents=[child],
+  )
+  ctx = mock.Mock(node_path="coord@1", invocation_id="inv")
+  ctx.session.events = []
+  ctx.get_invocation_context.return_value.live_request_queue = None
+  ctx.get_invocation_context.return_value._event_queue = None
+
+  async def _fail_while_sibling_pauses(*args: Any, **kwargs: Any) -> None:
+    sibling = Event(
+        invocation_id="inv",
+        author="sibling",
+        isolation_scope="fc-sibling",
+        long_running_tool_ids={"sibling-interrupt"},
+    )
+    sibling.node_info.path = "coord@1/sibling@fc-sibling"
+    ctx.session.events.append(sibling)
+    raise DynamicNodeFailError(
+        message="failed", error=RuntimeError("boom"), error_node_path="c"
+    )
+
+  ctx.run_node = mock.AsyncMock(side_effect=_fail_while_sibling_pauses)
+  fc = types.FunctionCall(id="fc-1", name="child", args={"request": "x"})
+
+  result = await _dispatch_task_fc(root, fc, ctx)
+
+  assert result == {"error": "RuntimeError: boom", "is_error": True}
 
 
 # ---------------------------------------------------------------------------

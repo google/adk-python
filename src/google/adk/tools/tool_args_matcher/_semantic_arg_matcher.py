@@ -38,7 +38,7 @@ from ...models.base_llm import BaseLlm
 from ...models.llm_request import LlmRequest
 from ...models.registry import LLMRegistry
 from ...utils.context_utils import Aclosing
-from ...utils.model_name_utils import _gemini_major_version
+from ...utils.model_name_utils import _with_gemini_4_thinking_level
 from ._tool_args_matcher import ArgMatchResult
 from ._tool_args_matcher import BaseArgMatcher
 from ._tool_args_matcher import register_arg_matcher
@@ -116,7 +116,8 @@ class SemanticArgMatcher(BaseArgMatcher):
   """The content generation configuration for the model call.
 
   Defaults to temperature 0, JSON output and low thinking (thinking level LOW on
-  Gemini 4 and later, or a 512-token thinking budget otherwise).
+  Gemini 4 and later or unnumbered current Gemini names such as
+  gemini-flash-latest, and a 512-token thinking budget otherwise).
   """
 
   timeout_seconds: float | None = Field(default=_DEFAULT_TIMEOUT_SECONDS, gt=0)
@@ -175,15 +176,7 @@ class SemanticArgMatcher(BaseArgMatcher):
     return result
 
   @classmethod
-  def _default_thinking_config(
-      cls, model: str | None
-  ) -> genai_types.ThinkingConfig:
-    major = _gemini_major_version(model)
-    if major is not None and major >= 4:
-      return genai_types.ThinkingConfig(
-          include_thoughts=False,
-          thinking_level=genai_types.ThinkingLevel.LOW,
-      )
+  def _default_thinking_config(cls) -> genai_types.ThinkingConfig:
     return genai_types.ThinkingConfig(
         include_thoughts=False,
         thinking_budget=cls._THINKING_BUDGET,
@@ -196,16 +189,18 @@ class SemanticArgMatcher(BaseArgMatcher):
     return genai_types.GenerateContentConfig(
         temperature=0.0,
         response_mime_type='application/json',
-        thinking_config=cls._default_thinking_config(None),
+        thinking_config=cls._default_thinking_config(),
     )
 
   def _request_config(
       self, model_name: str
   ) -> genai_types.GenerateContentConfig:
-    config = self.generate_content_config.model_copy(deep=True)
-    if config.thinking_config == self._default_thinking_config(None):
-      config.thinking_config = self._default_thinking_config(model_name)
-    return config
+    return _with_gemini_4_thinking_level(
+        self.generate_content_config.model_copy(deep=True),
+        model=model_name,
+        default_thinking_config=self._default_thinking_config(),
+        thinking_level=genai_types.ThinkingLevel.LOW,
+    )
 
   @staticmethod
   def _to_prompt_json(value: object) -> str:

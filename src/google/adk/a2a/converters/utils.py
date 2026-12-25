@@ -23,6 +23,10 @@ ADK_CONTEXT_ID_PREFIX = "ADK"
 ADK_CONTEXT_ID_SEPARATOR = "/"
 A2A_TASK_FAILED_ERROR_CODE = "A2A_TASK_FAILED"
 A2A_TASK_FAILED_ERROR_MESSAGE = "Remote agent task failed"
+# Client-side A2A exchange failure (card/auth resolution, HTTP/transport error,
+# truncated stream, or response-handling error). Remote task failures use
+# A2A_TASK_FAILED_ERROR_CODE instead.
+A2A_CLIENT_ERROR_CODE = "A2A_CLIENT_ERROR"
 
 
 def _is_failed_status(status: Any) -> bool:

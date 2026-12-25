@@ -291,3 +291,37 @@ async def test_lazy_recreate_when_expired(sandbox):
   assert create.await_count == 2
   assert env._sandbox is fresh
   expired.set_timeout.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    'path',
+    [
+        '../../etc/passwd',
+        '/home/user/../../etc/passwd',
+        '//home/user/../../etc/passwd',
+    ],
+)
+async def test_read_file_rejects_path_escape(create_patch, sandbox, path):
+  """Model-supplied '..' paths cannot resolve outside the sandbox home."""
+  env = E2BEnvironment()
+  await env.initialize()
+
+  with pytest.raises(ValueError, match='escapes working directory'):
+    await env.read_file(path)
+
+  sandbox.is_running.assert_not_awaited()
+  sandbox.files.read.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_read_file_normalizes_relative_path(create_patch, sandbox):
+  sandbox.files.read.return_value = b'x'
+  env = E2BEnvironment()
+  await env.initialize()
+
+  await env.read_file('sub/../notes.txt')
+
+  sandbox.files.read.assert_awaited_once_with(
+      '/home/user/notes.txt', format='bytes'
+  )

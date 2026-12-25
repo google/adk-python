@@ -29,7 +29,7 @@ from google.adk.auth.auth_credential import HttpAuth
 from google.adk.auth.auth_credential import HttpCredentials
 from google.adk.auth.auth_credential import OAuth2Auth
 from google.adk.auth.auth_credential import ServiceAccountCredential
-from google.adk.plugins import debug_logging_plugin
+from google.adk.plugins import _callback_helpers
 from google.adk.telemetry._serialization import safe_json_serialize
 from google.adk.telemetry._serialization import serialize_content
 from google.adk.telemetry.tracing import _serialize_tool_response
@@ -585,7 +585,7 @@ _DEBUG_LOGGING_KEYS_NOT_ARG_NAMES = frozenset(
 @pytest.mark.parametrize(
     'key',
     sorted(
-        debug_logging_plugin._SENSITIVE_KEYS - _DEBUG_LOGGING_KEYS_NOT_ARG_NAMES
+        _callback_helpers.SENSITIVE_KEYS - _DEBUG_LOGGING_KEYS_NOT_ARG_NAMES
     ),
 )
 def test_is_credential_arg_name_covers_every_debug_logging_sensitive_key(key):
@@ -594,7 +594,7 @@ def test_is_credential_arg_name_covers_every_debug_logging_sensitive_key(key):
 
 
 @pytest.mark.parametrize(
-    'marker', sorted(debug_logging_plugin._SENSITIVE_SUBSTRINGS)
+    'marker', sorted(_callback_helpers.SENSITIVE_SUBSTRINGS)
 )
 def test_is_credential_arg_name_covers_debug_logging_sensitive_substrings(
     marker,
@@ -604,9 +604,7 @@ def test_is_credential_arg_name_covers_debug_logging_sensitive_substrings(
   assert is_credential_arg_name(f'db_{marker}') is True
 
 
-@pytest.mark.parametrize(
-    'suffix', sorted(debug_logging_plugin._SENSITIVE_SUFFIXES)
-)
+@pytest.mark.parametrize('suffix', sorted(_callback_helpers.SENSITIVE_SUFFIXES))
 def test_is_credential_arg_name_covers_debug_logging_sensitive_suffixes(
     suffix,
 ):
