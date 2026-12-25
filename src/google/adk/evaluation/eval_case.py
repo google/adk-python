@@ -177,6 +177,19 @@ class Invocation(EvalBaseModel):
   app_details: AppDetails | None = Field(default=None)
   """Details about the App that was used for this invocation."""
 
+  error_code: str | None = Field(default=None, exclude_if=_is_none)
+  """Code of the model error the agent's run ended in, such as `SAFETY`.
+
+  None when the run did not end in an error, including when it recovered from
+  one, for example because a parent agent answered after its sub-agent failed.
+  Set only when the eval itself ran the agent, and not in live mode.
+  Omitted from serialized JSON when None so other result files stay readable by
+  older versions, which reject unknown fields.
+  """
+
+  error_message: str | None = Field(default=None, exclude_if=_is_none)
+  """Message of the error in `error_code`, if it has one."""
+
   _inference_call_count: int | None = PrivateAttr(default=None)
   """Number of model generations in this invocation, however they streamed.
 

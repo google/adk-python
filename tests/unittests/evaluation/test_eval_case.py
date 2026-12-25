@@ -67,6 +67,22 @@ def test_invocation_event_content_defaults_to_none():
   assert InvocationEvent.model_validate(event.model_dump()).content is None
 
 
+def test_invocation_writes_error_fields_only_when_set():
+  """An invocation without an error stays readable by older versions."""
+  user_content = genai_types.Content(parts=[genai_types.Part(text='hi')])
+  failed = Invocation(
+      user_content=user_content, error_code='SAFETY', error_message='Blocked.'
+  )
+
+  wire = failed.model_dump_json(by_alias=True)
+
+  assert '"errorCode":"SAFETY","errorMessage":"Blocked."' in wire
+  assert Invocation.model_validate_json(wire) == failed
+  assert not {'error_code', 'error_message'} & set(
+      Invocation(user_content=user_content).model_dump()
+  )
+
+
 def test_eval_case_put_accepts_web_ui_transcript_indices():
   """Saving an eval case ignores UI-only event indices instead of 422ing.
 

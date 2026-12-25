@@ -28,6 +28,7 @@ from google.adk import runners
 from google.adk.agents.base_agent import BaseAgent
 from google.adk.agents.invocation_context import InvocationContext
 from google.adk.agents.llm_agent import LlmAgent
+from google.adk.agents.parallel_agent import ParallelAgent
 from google.adk.apps.app import App
 from google.adk.artifacts import artifact_util
 from google.adk.errors.input_validation_error import InputValidationError
@@ -41,6 +42,7 @@ from google.adk.evaluation.base_eval_service import InferenceRequest
 from google.adk.evaluation.base_eval_service import InferenceResult
 from google.adk.evaluation.base_eval_service import InferenceStatus
 from google.adk.evaluation.conversation_scenarios import ConversationScenario
+from google.adk.evaluation.eval_case import IntermediateData
 from google.adk.evaluation.eval_case import Invocation
 from google.adk.evaluation.eval_case import SessionInput
 from google.adk.evaluation.eval_config import EvalConfig
@@ -55,6 +57,7 @@ from google.adk.evaluation.eval_metrics import MetricInfo
 from google.adk.evaluation.eval_metrics import MetricValueInfo
 from google.adk.evaluation.eval_metrics import PrebuiltMetrics
 from google.adk.evaluation.eval_metrics import RubricsBasedCriterion
+from google.adk.evaluation.eval_metrics import ToolTrajectoryCriterion
 from google.adk.evaluation.eval_result import EvalCaseResult
 from google.adk.evaluation.eval_rubrics import Rubric
 from google.adk.evaluation.eval_rubrics import RubricContent
@@ -62,6 +65,7 @@ from google.adk.evaluation.eval_set import EvalCase
 from google.adk.evaluation.eval_set import EvalSet
 from google.adk.evaluation.eval_set_results_manager import EvalSetResultsManager
 from google.adk.evaluation.eval_sets_manager import EvalSetsManager
+from google.adk.evaluation.evaluation_generator import EvaluationGenerator
 from google.adk.evaluation.evaluator import EvalStatus
 from google.adk.evaluation.evaluator import EvaluationResult
 from google.adk.evaluation.evaluator import Evaluator
@@ -82,8 +86,13 @@ from google.adk.models.registry import LLMRegistry
 from google.adk.tools.mcp_tool import mcp_toolset
 from google.adk.tools.mcp_tool.mcp_session_manager import StdioConnectionParams
 from google.adk.tools.mcp_tool.mcp_toolset import McpToolset
+from google.adk.tools.tool_context import ToolContext
 from google.adk.utils._client_labels_utils import EVAL_CLIENT_LABEL
 from google.adk.utils._client_labels_utils import get_client_labels
+from google.adk.workflow import FunctionNode
+from google.adk.workflow import RetryConfig
+from google.adk.workflow import START
+from google.adk.workflow import Workflow
 from google.genai import types as genai_types
 from mcp import StdioServerParameters
 from pydantic import Field
@@ -2532,7 +2541,10 @@ async def test_batch_with_a_zero_event_turn_scores_every_eval_case(
 
 
 async def _run_eval_case(
-    eval_sets_manager, root_agent: BaseAgent, eval_case: EvalCase
+    eval_sets_manager,
+    root_agent: BaseAgent,
+    eval_case: EvalCase,
+    eval_metrics: list[EvalMetric] | None = None,
 ) -> EvalCaseResult:
   """Runs inference and then evaluation of `eval_case` for app `test_app`."""
   eval_sets_manager.get_eval_set.return_value = EvalSet(
@@ -2557,7 +2569,7 @@ async def _run_eval_case(
       async for result in service.evaluate(
           EvaluateRequest(
               inference_results=inference_results,
-              evaluate_config=EvaluateConfig(eval_metrics=[]),
+              evaluate_config=EvaluateConfig(eval_metrics=eval_metrics or []),
           )
       )
   ]
@@ -2620,6 +2632,301 @@ async def test_evaluate_reports_the_session_of_a_failed_inference(
   assert result.final_eval_status == EvalStatus.FAILED
   assert result.session_details is not None
   assert result.session_details.events[0].content == _user_content("hi")
+
+
+_LOOKUP_CALL = genai_types.FunctionCall(name="lookup", args={"q": "refund"})
+
+
+def lookup(q: str) -> str:
+  """Looks up a policy."""
+  return "Refunds within 30 days."
+
+
+def _reply(
+    *parts: genai_types.Part,
+    finish_reason: genai_types.FinishReason = genai_types.FinishReason.STOP,
+) -> LlmResponse:
+  """Returns a model reply, read the way a Gemini response is."""
+  return LlmResponse.create(
+      genai_types.GenerateContentResponse(
+          candidates=[
+              genai_types.Candidate(
+                  content=genai_types.ModelContent(list(parts))
+                  if parts
+                  else None,
+                  finish_reason=finish_reason,
+              )
+          ]
+      )
+  )
+
+
+def _agent(name: str, *replies: LlmResponse, **kwargs) -> LlmAgent:
+  return LlmAgent(
+      name=name,
+      instruction="Answer.",
+      model=MockModel.create(responses=list(replies)),
+      **kwargs,
+  )
+
+
+def _calls_sub_agent(sub_reply: LlmResponse, root_reply: LlmResponse):
+  """An agent that delegates to a sub-agent, then replies itself."""
+  delegate = genai_types.Part.from_function_call(
+      name="sub", args={"request": "refund"}
+  )
+  sub_agent = _agent("sub", sub_reply, mode="single_turn")
+  return _agent("root", _reply(delegate), root_reply, sub_agents=[sub_agent])
+
+
+def _transfers_next_to_a_blocked_sub_agent() -> LlmAgent:
+  """An agent that calls a blocked sub-agent and hands over in one reply.
+
+  Two parallel agents take over, and both answer.
+  """
+  calls = [
+      genai_types.Part.from_function_call(name="sub", args={"request": "hi"}),
+      genai_types.Part.from_function_call(
+          name="transfer_to_agent", args={"agent_name": "team"}
+      ),
+  ]
+  workers = [_agent(name, _ANSWER) for name in ("left", "right")]
+  return _agent(
+      "root",
+      _reply(*calls),
+      sub_agents=[
+          _agent("sub", _BLOCKED, mode="single_turn"),
+          ParallelAgent(name="team", sub_agents=workers),
+      ],
+  )
+
+
+def _ends_on_a_tool_response_next_to_a_blocked_sub_agent() -> LlmAgent:
+  """An agent that calls a blocked sub-agent and a tool that ends the run."""
+
+  def show(tool_context: ToolContext) -> str:
+    tool_context.actions.skip_summarization = True
+    return "Refunds within 30 days."
+
+  calls = [
+      genai_types.Part.from_function_call(name="sub", args={"request": "hi"}),
+      genai_types.Part.from_function_call(name="show", args={}),
+  ]
+  return _agent(
+      "root",
+      _reply(*calls),
+      tools=[show],
+      sub_agents=[_agent("sub", _BLOCKED, mode="single_turn")],
+  )
+
+
+def _answers_then_retries_a_node() -> Workflow:
+  """A workflow whose last node fails once, then succeeds with no output."""
+  attempts = []
+
+  def save() -> None:
+    attempts.append(1)
+    if len(attempts) == 1:
+      raise ConnectionError("database is down")
+
+  agent = _agent("agent", _reply(genai_types.Part(text="Done.")))
+  node = FunctionNode(
+      func=save,
+      name="save",
+      retry_config=RetryConfig(max_attempts=2, initial_delay=0, jitter=0),
+  )
+  return Workflow(name="workflow", edges=[(START, agent), (agent, node)])
+
+
+def _reruns_a_blocked_agent() -> Workflow:
+  """A workflow that runs two agents in parallel, twice.
+
+  The first agent is blocked, then answers. Each run of it has its own branch.
+  """
+  routes = iter(["again", "done"])
+
+  def begin(ctx) -> None:
+    ctx.route = "go"
+
+  def check(ctx) -> None:
+    ctx.route = next(routes)
+
+  begin_node = FunctionNode(func=begin, name="begin")
+  check_node = FunctionNode(func=check, name="check")
+  first = _agent("first", _BLOCKED, _ANSWER)
+  second = _agent("second", _ANSWER, _ANSWER)
+  return Workflow(
+      name="workflow",
+      edges=[
+          (START, begin_node),
+          (begin_node, {"go": (first, second)}),
+          (first, check_node),
+          (check_node, {"again": begin_node}),
+      ],
+  )
+
+
+def _blocks_the_prompt() -> LlmAgent:
+  """An agent whose prompt is blocked, so there is no finish reason."""
+  feedback = genai_types.GenerateContentResponsePromptFeedback(
+      block_reason=genai_types.BlockedReason.SAFETY
+  )
+  response = genai_types.GenerateContentResponse(prompt_feedback=feedback)
+  return _agent("root", LlmResponse.create(response))
+
+
+def _runs_one_agent_in_two_parallel_branches() -> Workflow:
+  """A workflow whose branches share an agent that is blocked, then answers."""
+  shared = _agent("shared", _BLOCKED, _ANSWER, mode="single_turn")
+  first_done = asyncio.Event()
+
+  async def first(ctx) -> None:
+    await ctx.run_node(shared, node_input="one", use_sub_branch=True)
+    first_done.set()
+
+  async def second(ctx) -> None:
+    await first_done.wait()
+    await ctx.run_node(shared, node_input="two", use_sub_branch=True)
+
+  nodes = [
+      FunctionNode(func=func, name=func.__name__, rerun_on_resume=True)
+      for func in (first, second)
+  ]
+  return Workflow(name="workflow", edges=[(START, node) for node in nodes])
+
+
+async def test_blocked_reply_fails_the_tool_trajectory_metric(
+    mock_eval_sets_manager,
+):
+  """The right tool call does not pass a turn whose reply was blocked."""
+  agent = _agent(
+      "agent",
+      _reply(genai_types.Part(function_call=_LOOKUP_CALL)),
+      _reply(finish_reason=genai_types.FinishReason.SAFETY),
+      tools=[lookup],
+  )
+  eval_case = EvalCase(
+      eval_id="case1",
+      conversation=[
+          Invocation(
+              user_content=_user_content("hi"),
+              intermediate_data=IntermediateData(tool_uses=[_LOOKUP_CALL]),
+          )
+      ],
+  )
+
+  result = await _run_eval_case(
+      mock_eval_sets_manager,
+      agent,
+      eval_case,
+      [EvalMetric(metric_name="tool_trajectory_avg_score", threshold=1.0)],
+  )
+
+  assert result.final_eval_status == EvalStatus.FAILED
+  assert result.overall_eval_metric_results[0].score == 0.0
+  [per_invocation] = result.eval_metric_result_per_invocation
+  assert per_invocation.actual_invocation.error_code == "SAFETY"
+  [metric_result] = per_invocation.eval_metric_results
+  assert "SAFETY" in metric_result.details.rationale
+  # The same turn read back from its session, as when it is saved as a new eval
+  # case, does not carry the error.
+  [stored] = EvaluationGenerator.convert_events_to_eval_invocations(
+      result.session_details.events
+  )
+  assert stored.error_code is None
+
+
+_ANSWER_PART = genai_types.Part(text="Refunds within 30 days.")
+_IMAGE_PART = genai_types.Part.from_bytes(data=b"image", mime_type="image/png")
+_ANSWER = _reply(_ANSWER_PART)
+_BLOCKED = _reply(finish_reason=genai_types.FinishReason.SAFETY)
+
+
+def _cut_off(part: genai_types.Part) -> LlmResponse:
+  """A reply that hit the token limit, as streaming reports it."""
+  return LlmResponse(
+      content=genai_types.ModelContent(part),
+      error_code="MAX_TOKENS",
+      finish_reason=genai_types.FinishReason.MAX_TOKENS,
+  )
+
+
+@pytest.mark.parametrize(
+    ("make_agent", "error_code"),
+    [
+        (lambda: _calls_sub_agent(_BLOCKED, _ANSWER), None),
+        (lambda: _calls_sub_agent(_ANSWER, _BLOCKED), "SAFETY"),
+        (
+            lambda: _calls_sub_agent(
+                _BLOCKED,
+                LlmResponse(
+                    content=genai_types.ModelContent(
+                        genai_types.Part(text="Hmm.", thought=True)
+                    )
+                ),
+            ),
+            "SAFETY",
+        ),
+        (_transfers_next_to_a_blocked_sub_agent, None),
+        (_ends_on_a_tool_response_next_to_a_blocked_sub_agent, None),
+        (_answers_then_retries_a_node, None),
+        (_reruns_a_blocked_agent, None),
+        (_runs_one_agent_in_two_parallel_branches, "SAFETY"),
+        (_blocks_the_prompt, "SAFETY"),
+        (
+            lambda: _agent(
+                "root",
+                _BLOCKED,
+                after_agent_callback=lambda callback_context: (
+                    genai_types.ModelContent(
+                        genai_types.Part(text="Hmm.", thought=True)
+                    )
+                ),
+            ),
+            "SAFETY",
+        ),
+        (lambda: _agent("root", _cut_off(_ANSWER_PART)), None),
+        (lambda: _agent("root", _cut_off(_IMAGE_PART)), None),
+    ],
+    ids=[
+        "parent_answers_after_sub_agent_is_blocked",
+        "parent_is_blocked_after_sub_agent_answers",
+        "parent_only_thinks_after_sub_agent_is_blocked",
+        "parent_transfers_next_to_a_blocked_sub_agent",
+        "run_ends_on_a_tool_response",
+        "node_succeeds_on_retry",
+        "workflow_reruns_the_blocked_agent",
+        "parallel_branch_answers",
+        "prompt_is_blocked",
+        "callback_adds_only_a_thought",
+        "cut_off_text",
+        "cut_off_image",
+    ],
+)
+async def test_only_an_unrecovered_error_fails_the_tool_trajectory_metric(
+    mock_eval_sets_manager, make_agent, error_code
+):
+  """A run that recovered from an error is scored on its tool calls."""
+  eval_case = EvalCase(
+      eval_id="case1",
+      conversation=[Invocation(user_content=_user_content("hi"))],
+  )
+  # No tool call is expected and extra ones are allowed, so only an error can
+  # lower the score.
+  metric = EvalMetric(
+      metric_name="tool_trajectory_avg_score",
+      criterion=ToolTrajectoryCriterion(threshold=1.0, match_type="ANY_ORDER"),
+  )
+
+  result = await _run_eval_case(
+      mock_eval_sets_manager, make_agent(), eval_case, [metric]
+  )
+
+  [per_invocation] = result.eval_metric_result_per_invocation
+  assert per_invocation.actual_invocation.error_code == error_code
+  assert result.overall_eval_metric_results[0].score == (
+      0.0 if error_code else 1.0
+  )
 
 
 def test_default_user_simulator_provider_is_not_shared_between_services(
