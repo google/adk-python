@@ -224,7 +224,10 @@ def test_record_agent_invocation_duration(mock_meter_setup):
   agent_duration_hist.record.assert_called_once()
   args, kwargs = agent_duration_hist.record.call_args
   assert args[0] == 1.0
-  want_attributes = {"gen_ai.agent.name": "test_agent"}
+  want_attributes = {
+      "gen_ai.operation.name": "invoke_agent",
+      "gen_ai.agent.name": "test_agent",
+  }
   assert kwargs["attributes"] == want_attributes
 
 
@@ -790,27 +793,33 @@ def _call_count_histograms(monkeypatch):
 
 
 def test_record_invoke_agent_inference_calls(call_count_histograms):
-  """The count is recorded verbatim, dimensioned only by the agent."""
+  """The count is recorded verbatim, dimensioned by operation and agent."""
   _metrics.record_invoke_agent_inference_calls("test_agent", 3)
 
   inference_calls_hist = call_count_histograms["inference_calls"]
   inference_calls_hist.record.assert_called_once()
   args, kwargs = inference_calls_hist.record.call_args
   assert args[0] == 3
-  assert kwargs["attributes"] == {"gen_ai.agent.name": "test_agent"}
+  assert kwargs["attributes"] == {
+      "gen_ai.operation.name": "invoke_agent",
+      "gen_ai.agent.name": "test_agent",
+  }
   # The two counts are separate instruments and must not cross over.
   call_count_histograms["tool_calls"].record.assert_not_called()
 
 
 def test_record_invoke_agent_tool_calls(call_count_histograms):
-  """The count is recorded verbatim, dimensioned only by the agent."""
+  """The count is recorded verbatim, dimensioned by operation and agent."""
   _metrics.record_invoke_agent_tool_calls("test_agent", 7)
 
   tool_calls_hist = call_count_histograms["tool_calls"]
   tool_calls_hist.record.assert_called_once()
   args, kwargs = tool_calls_hist.record.call_args
   assert args[0] == 7
-  assert kwargs["attributes"] == {"gen_ai.agent.name": "test_agent"}
+  assert kwargs["attributes"] == {
+      "gen_ai.operation.name": "invoke_agent",
+      "gen_ai.agent.name": "test_agent",
+  }
   call_count_histograms["inference_calls"].record.assert_not_called()
 
 

@@ -108,6 +108,16 @@ _OPERATION_BY_METRIC: dict[str, str] = {
     "adk.experimental.invoke_workflow.compactions": "invoke_workflow",
 }
 
+# The metrics semconv requires `gen_ai.operation.name` on. Their names do not
+# settle the operation: `gen_ai.invoke_agent.*` covers agents, workflows and
+# framework entrypoints alike. `gen_ai.execute_tool.duration` covers one
+# operation only, so semconv does not ask it to name it.
+_METRICS_NAMING_THEIR_OPERATION: frozenset[str] = frozenset(
+    metric
+    for metric in _OPERATION_BY_METRIC
+    if metric.startswith("gen_ai.") and metric != "gen_ai.execute_tool.duration"
+)
+
 # Attributes that split a histogram into series rather than state a fact about
 # the operation, with the reason each has no span counterpart.
 _METRIC_ONLY_DIMENSIONS: dict[str, str] = {
@@ -270,6 +280,35 @@ def test_span_records_the_facts_its_metric_records(fact: str) -> None:
             )
 
   assert not disagreements, disagreements
+
+
+def test_semconv_metrics_name_their_operation() -> None:
+  """A metric point says which operation it measured, as semconv requires."""
+  unnamed: list[str] = []
+  for case in _EVERY_CASE:
+    for metric, points in case.expected.metric_points.items():
+      if metric not in _METRICS_NAMING_THEIR_OPERATION:
+        continue
+      for point in points:
+        operation = point.attributes.get("gen_ai.operation.name")
+        if operation != _OPERATION_BY_METRIC[metric]:
+          unnamed.append(f"{_case_id(case)}: {metric} {point.attributes}")
+
+  assert not unnamed, unnamed
+
+
+def test_inference_event_names_its_operation() -> None:
+  """The event is read without its span, so semconv requires the name on it."""
+  unnamed = [
+      f"{_case_id(case)}: {span.name}"
+      for case in _EVERY_CASE
+      for span in _walk(case.expected.root_span)
+      for log in span.logs
+      if log.event_name == "gen_ai.client.inference.operation.details"
+      and log.attributes.get("gen_ai.operation.name") != "generate_content"
+  ]
+
+  assert not unnamed, unnamed
 
 
 def test_every_metric_point_covers_a_span() -> None:
