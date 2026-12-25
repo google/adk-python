@@ -47,6 +47,13 @@ def _make_thread_event(
   return event
 
 
+def _make_text_event(text: str) -> Event:
+  return Event(
+      author="agent",
+      content=types.Content(role="model", parts=[types.Part(text=text)]),
+  )
+
+
 async def _empty_run_async(
     *args: object, **kwargs: object
 ) -> AsyncIterator[Event]:
@@ -319,6 +326,48 @@ class TestSlackRunner(unittest.IsolatedAsyncioTestCase):
     self.mock_slack_app.client.chat_delete.assert_awaited_once_with(
         channel="C67890", ts="thinking_ts"
     )
+
+  async def test_error_event_replaces_placeholder(self) -> None:
+    for error, expected in (
+        ({"error_code": "SAFETY", "error_message": "Blocked."}, "Blocked."),
+        ({"error_code": "SAFETY"}, "SAFETY"),
+    ):
+      with self.subTest(error=error):
+        self.setUp()
+
+        await self._handle_events(Event(author="agent", **error))
+
+        self.mock_slack_app.client.chat_update.assert_awaited_once_with(
+            channel="C67890",
+            ts="thinking_ts",
+            text=f"Sorry, I encountered an error: {expected}",
+        )
+        self.mock_slack_app.client.chat_delete.assert_not_awaited()
+
+  async def test_error_event_after_a_reply_is_posted(self) -> None:
+    say = await self._handle_events(
+        _make_text_event("Let me check."),
+        Event(author="agent", error_code="SAFETY", error_message="Blocked."),
+    )
+
+    self.mock_slack_app.client.chat_update.assert_awaited_once_with(
+        channel="C67890", ts="thinking_ts", text="Let me check."
+    )
+    say.assert_awaited_with(
+        text="Sorry, I encountered an error: Blocked.",
+        thread_ts="1234567890.123456",
+    )
+
+  async def test_error_event_before_a_reply_is_not_posted(self) -> None:
+    say = await self._handle_events(
+        Event(author="agent", error_code="SAFETY", error_message="Blocked."),
+        _make_text_event("The answer."),
+    )
+
+    self.mock_slack_app.client.chat_update.assert_awaited_once_with(
+        channel="C67890", ts="thinking_ts", text="The answer."
+    )
+    say.assert_awaited_once()
 
   async def test_event_delivered_as_app_mention_and_message_runs_once(
       self,
