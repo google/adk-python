@@ -15,8 +15,8 @@
 """Tests for NodeRunner ↔ node integration.
 
 Verifies that NodeRunner correctly drives BaseNode.run(), enriches
-events, flushes state/artifact deltas, and delivers events to the
-session.
+events, flushes state/artifact deltas and UI widgets, and delivers
+events to the session.
 """
 
 from typing import Any
@@ -27,13 +27,23 @@ from unittest.mock import MagicMock
 from google.adk.agents.base_agent import BaseAgent
 from google.adk.agents.context import Context
 from google.adk.agents.invocation_context import InvocationContext
+from google.adk.agents.llm_agent import Agent
+from google.adk.apps.app import App
 from google.adk.events.event import Event
+from google.adk.events.event_actions import EventActions
+from google.adk.events.ui_widget import UiWidget
 from google.adk.sessions.in_memory_session_service import InMemorySessionService
 from google.adk.sessions.session import Session
+from google.adk.workflow import START
 from google.adk.workflow._base_node import BaseNode
+from google.adk.workflow._node import node
 from google.adk.workflow._node_runner import NodeRunner
+from google.adk.workflow._retry_config import RetryConfig
+from google.adk.workflow._workflow import Workflow
 from google.genai import types
 import pytest
+
+from .. import testing_utils
 
 # --- Test helper nodes ---
 
@@ -537,3 +547,209 @@ async def test_node_input_schema_validation():
 
   assert result.error is not None
   assert isinstance(result.error, ValidationError)
+
+
+# --- UI widget tests ---
+
+
+def _widget(widget_id: str) -> UiWidget:
+  return UiWidget(id=widget_id, provider='test', payload={'shown': widget_id})
+
+
+def _shown(events: list[Event]) -> list[list[str]]:
+  """The widget ids of each event that shows widgets."""
+  return [
+      [widget.id for widget in event.actions.render_ui_widgets]
+      for event in events
+      if event.actions and event.actions.render_ui_widgets
+  ]
+
+
+def _run(agent: Any, message: str) -> list[Event]:
+  app = App(name='widgets', root_agent=agent)
+  return testing_utils.InMemoryRunner(app=app).run(message)
+
+
+def test_each_nodes_widgets_show_with_its_output():
+  """A widget a node renders is on the event with the node's output."""
+
+  def first(ctx: Context) -> str:
+    ctx.render_ui_widget(_widget('chips'))
+    return 'one'
+
+  def second(ctx: Context) -> str:
+    ctx.render_ui_widget(_widget('products'))
+    return 'two'
+
+  workflow = Workflow(name='flow', edges=[(START, first), (first, second)])
+
+  events = _run(workflow, 'go')
+
+  outputs = {
+      event.output: [w.id for w in event.actions.render_ui_widgets or []]
+      for event in events
+      if event.output is not None
+  }
+  assert outputs == {'one': ['chips'], 'two': ['products']}
+
+
+def test_a_node_without_output_still_shows_its_widget():
+  """A node that renders a widget and returns nothing emits an event for it."""
+
+  def show(ctx: Context) -> None:
+    ctx.render_ui_widget(_widget('banner'))
+
+  workflow = Workflow(name='flow', edges=[(START, show)])
+
+  events = _run(workflow, 'go')
+
+  assert _shown(events) == [['banner']]
+
+
+def test_widgets_keep_the_order_the_node_rendered_them_in():
+  """A rendered widget comes before one the node puts on its event later."""
+
+  def show(ctx: Context):
+    ctx.render_ui_widget(_widget('first'))
+    yield Event(actions=EventActions(render_ui_widgets=[_widget('second')]))
+
+  workflow = Workflow(name='flow', edges=[(START, show)])
+
+  events = _run(workflow, 'go')
+
+  assert _shown(events) == [['first', 'second']]
+
+
+def test_a_widget_the_node_also_puts_on_its_event_shows_once():
+  """A node that copies its widgets onto its own event does not show them twice."""
+
+  def show(ctx: Context):
+    ctx.render_ui_widget(_widget('chips'))
+    yield Event(
+        actions=EventActions(render_ui_widgets=ctx.actions.render_ui_widgets)
+    )
+
+  workflow = Workflow(name='flow', edges=[(START, show)])
+
+  events = _run(workflow, 'go')
+
+  assert _shown(events) == [['chips']]
+
+
+def test_events_given_the_contexts_actions_keep_what_they_carry():
+  """Events yielded with ctx.actions keep their widgets and state changes."""
+
+  def show(ctx: Context):
+    ctx.render_ui_widget(_widget('chips'))
+    ctx.state['seen'] = 1
+    yield Event(actions=ctx.actions)
+    ctx.render_ui_widget(_widget('products'))
+    yield Event(actions=ctx.actions)
+
+  workflow = Workflow(name='flow', edges=[(START, show)])
+
+  events = _run(workflow, 'go')
+
+  assert _shown(events) == [['chips'], ['products']]
+  assert [
+      event.actions.state_delta for event in events if event.actions.state_delta
+  ] == [{'seen': 1}]
+
+
+def test_an_event_keeps_its_widget_when_a_child_has_shown_the_output():
+  """An event is emitted for its widget even if a child has shown its output."""
+
+  def child() -> str:
+    return 'answer'
+
+  @node(rerun_on_resume=True)
+  async def parent(ctx: Context):
+    answer = await ctx.run_node(child, use_as_output=True)
+    yield Event(
+        output=answer,
+        actions=EventActions(render_ui_widgets=[_widget('chips')]),
+    )
+
+  workflow = Workflow(name='flow', edges=[(START, parent)])
+
+  events = _run(workflow, 'go')
+
+  assert _shown(events) == [['chips']]
+  assert [e.output for e in events if e.output is not None] == ['answer']
+
+
+def test_a_retried_attempt_does_not_show_its_widgets():
+  """Only the attempt that succeeds shows its widgets."""
+
+  attempts = []
+
+  @node(retry_config=RetryConfig(max_attempts=2, initial_delay=0, jitter=0))
+  def flaky(ctx: Context) -> str:
+    attempts.append(ctx.attempt_count)
+    ctx.render_ui_widget(_widget('retry_w'))
+    if ctx.attempt_count == 1:
+      raise ValueError('the first attempt fails')
+    return 'ok'
+
+  workflow = Workflow(name='flow', edges=[(START, flaky)])
+
+  events = _run(workflow, 'go')
+
+  assert attempts == [1, 2]
+  assert [e.error_code for e in events if e.error_code] == ['ValueError']
+  assert [
+      (event.output, [w.id for w in event.actions.render_ui_widgets])
+      for event in events
+      if event.actions and event.actions.render_ui_widgets
+  ] == [('ok', ['retry_w'])]
+
+
+def test_a_nodes_last_failed_attempt_shows_its_widgets_with_the_error():
+  """Widgets from the attempt that ends the node are on its error event."""
+
+  @node(retry_config=RetryConfig(max_attempts=2, initial_delay=0, jitter=0))
+  def broken(ctx: Context) -> str:
+    ctx.render_ui_widget(_widget(f'attempt_{ctx.attempt_count}'))
+    raise ValueError('every attempt fails')
+
+  workflow = Workflow(name='flow', edges=[(START, broken)])
+  runner = testing_utils.InMemoryRunner(
+      app=App(name='widgets', root_agent=workflow)
+  )
+
+  with pytest.raises(ValueError, match='every attempt fails'):
+    runner.run('go')
+
+  events = runner.session.events
+  errors = [e for e in events if e.error_code == 'ValueError']
+  assert len(errors) == 2
+  assert _shown(events) == [['attempt_2']]
+  assert errors[-1].actions.render_ui_widgets[0].id == 'attempt_2'
+
+
+def test_a_workflow_run_as_a_tool_shows_its_widgets():
+  """Widgets a workflow's nodes render show when a model calls it as a tool."""
+
+  def find(ctx: Context) -> dict[str, Any]:
+    ctx.render_ui_widget(_widget('products'))
+    return {'found': 1}
+
+  workflow = Workflow(
+      name='find_devices',
+      description='Find devices.',
+      edges=[(START, find)],
+  )
+  model = testing_utils.MockModel.create(
+      responses=[
+          types.Part.from_function_call(name='find_devices', args={}),
+          'Here they are.',
+      ]
+  )
+  agent = Agent(name='shop', model=model, tools=[workflow])
+
+  events = _run(agent, 'find me a phone')
+
+  assert _shown(events) == [['products']]
+  responses = [r for e in events for r in e.get_function_responses()]
+  assert [r.name for r in responses] == ['find_devices']
+  assert events[-1].content.parts[0].text == 'Here they are.'

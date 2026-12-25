@@ -51,6 +51,7 @@ def _has_non_output_content(event: Event) -> bool:
     if (
         event.actions.state_delta
         or event.actions.artifact_delta
+        or event.actions.render_ui_widgets
         or event.actions.route is not None
     ):
       return True
@@ -188,11 +189,12 @@ class NodeRunner:
         raise
       except Exception as e:
         if isinstance(e, DynamicNodeFailError):
-          if not await self._attempt_retry(e.error, attempt_count):
+          if not self._should_retry(e.error, attempt_count):
             ctx._error = e.error
             ctx._error_node_path = e.error_node_path
             logger.debug("node %s end.", ctx.node_path)
             return ctx
+          await self._sleep_before_retry(attempt_count)
           self._reset_dynamic_children_for_retry(ctx, counters_at_start)
         else:
           from ..events.event import Event
@@ -209,13 +211,19 @@ class NodeRunner:
               else type(e).__name__,
               error_message=str(e),
           )
+          should_retry = self._should_retry(e, attempt_count)
+          if should_retry:
+            # A retried attempt is not the node's result, so its widgets are
+            # dropped and the next attempt renders them once.
+            ctx.actions.render_ui_widgets = None
           await self._enqueue_event(error_event, ctx)
 
-          if not await self._attempt_retry(e, attempt_count):
+          if not should_retry:
             ctx._error = e
             ctx._error_node_path = ctx.node_path
             logger.debug("node %s end.", ctx.node_path)
             return ctx
+          await self._sleep_before_retry(attempt_count)
       logger.warning(
           "Node %s failed and is being retried locally. Note: retry count is"
           " not persisted across resuming.",
@@ -285,20 +293,20 @@ class NodeRunner:
       return None
     return scheduler._replay_manager.indexed_invocation_events(ctx)
 
-  async def _attempt_retry(self, e: Exception, attempt_count: int) -> bool:
-    """Checks if node should retry and sleeps if so."""
+  def _should_retry(self, e: Exception, attempt_count: int) -> bool:
+    """Whether the node's retry_config retries this failed attempt."""
     # A parallel worker's item node applies retry_config per item; retrying the
     # outer worker would rerun completed items and reset failed items' budgets.
     if _delegates_item_retry(self._node):
       return False
 
     retry_config = self._node.retry_config
-    if not retry_config or not retry_config.should_retry(e, attempt_count):
-      return False
+    return bool(retry_config and retry_config.should_retry(e, attempt_count))
 
-    delay = retry_config.get_retry_delay(attempt_count)
-    await asyncio.sleep(delay)
-    return True
+  async def _sleep_before_retry(self, attempt_count: int) -> None:
+    """Waits the retry_config's delay before the next attempt."""
+    if retry_config := self._node.retry_config:
+      await asyncio.sleep(retry_config.get_retry_delay(attempt_count))
 
   def _create_child_context(
       self,
@@ -509,7 +517,7 @@ class NodeRunner:
       ctx._output_delegated = True
 
   async def _flush_output_and_deltas(self, ctx: Context) -> None:
-    """Emit deferred output and/or unflushed state/artifact deltas."""
+    """Emit deferred output and/or unflushed deltas and UI widgets."""
     from ..events.event import Event
 
     state_delta = ctx.actions.state_delta
@@ -522,7 +530,9 @@ class NodeRunner:
     has_unflushed_route = (
         ctx._route_value is not None and not ctx._route_emitted
     )
-    has_deltas = bool(state_delta or artifact_delta)
+    has_deltas = bool(
+        state_delta or artifact_delta or ctx.actions.render_ui_widgets
+    )
 
     if not has_deferred_output and not has_deltas and not has_unflushed_route:
       return
@@ -542,22 +552,39 @@ class NodeRunner:
       ctx._route_emitted = True
 
   def _flush_deltas(self, event: Event, ctx: Context) -> None:
-    """Move pending state/artifact deltas from ctx onto the event."""
+    """Move pending state/artifact deltas and UI widgets onto the event.
+
+    Widgets keep the order they were rendered in: pending ones come before any
+    the event carries itself, and one the node also put on the event shows once.
+    """
     from ..events.event_actions import EventActions
 
     state_delta = ctx.actions.state_delta
     artifact_delta = ctx.actions.artifact_delta
-    if not state_delta and not artifact_delta:
+    widgets = ctx.actions.render_ui_widgets
+    if not state_delta and not artifact_delta and not widgets:
       return
 
     if not event.actions:
       event.actions = EventActions()
+    elif event.actions is ctx.actions:
+      # The node passed its own pending actions on: without a copy, clearing
+      # them below would empty the event too.
+      event.actions = ctx.actions.model_copy(deep=True)
     if state_delta:
       event.actions.state_delta.update(state_delta)
       state_delta.clear()
     if artifact_delta:
       event.actions.artifact_delta.update(artifact_delta)
       artifact_delta.clear()
+    if widgets:
+      own = event.actions.render_ui_widgets or []
+      own_ids = {widget.id for widget in own}
+      event.actions.render_ui_widgets = [
+          *(widget for widget in widgets if widget.id not in own_ids),
+          *own,
+      ]
+      ctx.actions.render_ui_widgets = None
 
   def _is_native_event(self, event: Event) -> bool:
     """Whether this node produced the event itself rather than relaying it.
