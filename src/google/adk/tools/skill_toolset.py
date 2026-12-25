@@ -1298,6 +1298,7 @@ class _SkillScriptCodeExecutor:
 
   _WRAPPER_START_TEMPLATE = """
 import os
+import stat as _stat
 import tempfile
 import sys
 import json as _json
@@ -1358,8 +1359,9 @@ def _materialize_and_run():
         _rel = os.path.relpath(_full, td).replace('\\\\', '/')
         _norm = os.path.normpath(_rel).replace('\\\\', '/')
         try:
-          _st = os.stat(_full)
-          _initial_stats[_norm] = (_st.st_size, _st.st_mtime_ns)
+          _st = os.lstat(_full)
+          if not _stat.S_ISLNK(_st.st_mode):
+            _initial_stats[_norm] = (_st.st_size, _st.st_mtime_ns)
         except OSError:
           pass
     os.chdir(td)
@@ -1415,13 +1417,13 @@ _materialize_and_run()
       try:
         import base64 as _b64
         import mimetypes as _mt
-        import stat as _stat
         _generated = []
         _skipped = []
         _total = 0
         _max_file = {max_file!r}
         _max_total = {max_total!r}
         _max_count = {max_count!r}
+        _real_td = os.path.realpath(td)
         for _root, _dirs, _names in os.walk(td):
           _dirs[:] = [d for d in _dirs if d != '__pycache__']
           for _name in _names:
@@ -1436,21 +1438,40 @@ _materialize_and_run()
             ):
               continue
             try:
-              _st = os.stat(_full)
+              _st = os.lstat(_full)
             except OSError:
               continue
-            if not _stat.S_ISREG(_st.st_mode):
+            if _stat.S_ISLNK(_st.st_mode) or not _stat.S_ISREG(_st.st_mode):
+              continue
+            try:
+              _real_full = os.path.realpath(_full)
+              if os.path.commonpath([_real_td, _real_full]) != _real_td:
+                continue
+            except ValueError:
               continue
             if _norm in _initial_stats and _initial_stats[_norm] == (_st.st_size, _st.st_mtime_ns):
               continue
             _sz = _st.st_size
             if _sz > _max_file or _total + _sz > _max_total or len(_generated) >= _max_count:
-              if len(_skipped) < _max_count:
+              if len(_skipped) < _max_count and _norm not in _skipped:
                 _skipped.append(_norm)
               continue
             try:
-              with open(_full, 'rb') as _gf:
-                _data = _gf.read()
+              _flags = (
+                  os.O_RDONLY
+                  | getattr(os, 'O_NOFOLLOW', 0)
+                  | getattr(os, 'O_BINARY', 0)
+              )
+              _fd = os.open(_full, _flags)
+              with os.fdopen(_fd, 'rb') as _gf:
+                _fst = os.fstat(_gf.fileno())
+                if not _stat.S_ISREG(_fst.st_mode):
+                  continue
+                _data = _gf.read(_max_file + 1)
+                if len(_data) > _max_file or _total + len(_data) > _max_total:
+                  if len(_skipped) < _max_count and _norm not in _skipped:
+                    _skipped.append(_norm)
+                  continue
             except OSError:
               continue
             _total += len(_data)
