@@ -40,6 +40,7 @@ from .functional_node_test_cases import ALL_NODE_CASES
 from .functional_test_cases import ALL_CASES
 from .functional_test_cases import GROUNDING_CASE
 from .functional_test_cases import MCP_CASE
+from .functional_test_cases import MCP_HTTP_CASE
 
 if TYPE_CHECKING:
   from opentelemetry.util.types import AttributeValue
@@ -51,6 +52,7 @@ _EVERY_CASE: list[FunctionalTestCase] = [
     *ALL_NODE_CASES,
     GROUNDING_CASE,
     MCP_CASE,
+    MCP_HTTP_CASE,
 ]
 
 # The operation each metric measures, named as the ``gen_ai.operation.name`` of
