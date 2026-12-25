@@ -28,6 +28,7 @@ from google.adk import runners
 from google.adk.agents.base_agent import BaseAgent
 from google.adk.agents.invocation_context import InvocationContext
 from google.adk.agents.llm_agent import LlmAgent
+from google.adk.agents.parallel_agent import ParallelAgent
 from google.adk.apps.app import App
 from google.adk.artifacts import artifact_util
 from google.adk.errors.input_validation_error import InputValidationError
@@ -85,6 +86,7 @@ from google.adk.models.registry import LLMRegistry
 from google.adk.tools.mcp_tool import mcp_toolset
 from google.adk.tools.mcp_tool.mcp_session_manager import StdioConnectionParams
 from google.adk.tools.mcp_tool.mcp_toolset import McpToolset
+from google.adk.tools.tool_context import ToolContext
 from google.adk.utils._client_labels_utils import EVAL_CLIENT_LABEL
 from google.adk.utils._client_labels_utils import get_client_labels
 from google.adk.workflow import FunctionNode
@@ -2677,6 +2679,47 @@ def _calls_sub_agent(sub_reply: LlmResponse, root_reply: LlmResponse):
   return _agent("root", _reply(delegate), root_reply, sub_agents=[sub_agent])
 
 
+def _transfers_next_to_a_blocked_sub_agent() -> LlmAgent:
+  """An agent that calls a blocked sub-agent and hands over in one reply.
+
+  Two parallel agents take over, and both answer.
+  """
+  calls = [
+      genai_types.Part.from_function_call(name="sub", args={"request": "hi"}),
+      genai_types.Part.from_function_call(
+          name="transfer_to_agent", args={"agent_name": "team"}
+      ),
+  ]
+  workers = [_agent(name, _ANSWER) for name in ("left", "right")]
+  return _agent(
+      "root",
+      _reply(*calls),
+      sub_agents=[
+          _agent("sub", _BLOCKED, mode="single_turn"),
+          ParallelAgent(name="team", sub_agents=workers),
+      ],
+  )
+
+
+def _ends_on_a_tool_response_next_to_a_blocked_sub_agent() -> LlmAgent:
+  """An agent that calls a blocked sub-agent and a tool that ends the run."""
+
+  def show(tool_context: ToolContext) -> str:
+    tool_context.actions.skip_summarization = True
+    return "Refunds within 30 days."
+
+  calls = [
+      genai_types.Part.from_function_call(name="sub", args={"request": "hi"}),
+      genai_types.Part.from_function_call(name="show", args={}),
+  ]
+  return _agent(
+      "root",
+      _reply(*calls),
+      tools=[show],
+      sub_agents=[_agent("sub", _BLOCKED, mode="single_turn")],
+  )
+
+
 def _answers_then_retries_a_node() -> Workflow:
   """A workflow whose last node fails once, then succeeds with no output."""
   attempts = []
@@ -2813,6 +2856,19 @@ def _cut_off(part: genai_types.Part) -> LlmResponse:
     [
         (lambda: _calls_sub_agent(_BLOCKED, _ANSWER), None),
         (lambda: _calls_sub_agent(_ANSWER, _BLOCKED), "SAFETY"),
+        (
+            lambda: _calls_sub_agent(
+                _BLOCKED,
+                LlmResponse(
+                    content=genai_types.ModelContent(
+                        genai_types.Part(text="Hmm.", thought=True)
+                    )
+                ),
+            ),
+            "SAFETY",
+        ),
+        (_transfers_next_to_a_blocked_sub_agent, None),
+        (_ends_on_a_tool_response_next_to_a_blocked_sub_agent, None),
         (_answers_then_retries_a_node, None),
         (_reruns_a_blocked_agent, None),
         (_runs_one_agent_in_two_parallel_branches, "SAFETY"),
@@ -2835,6 +2891,9 @@ def _cut_off(part: genai_types.Part) -> LlmResponse:
     ids=[
         "parent_answers_after_sub_agent_is_blocked",
         "parent_is_blocked_after_sub_agent_answers",
+        "parent_only_thinks_after_sub_agent_is_blocked",
+        "parent_transfers_next_to_a_blocked_sub_agent",
+        "run_ends_on_a_tool_response",
         "node_succeeds_on_retry",
         "workflow_reruns_the_blocked_agent",
         "parallel_branch_answers",

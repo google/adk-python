@@ -184,6 +184,14 @@ def _find_unrecovered_error(events: list[Event]) -> Event | None:
   for event in events:
     if event.partial or (event.author or "").lower() == _USER_AUTHOR:
       continue
+    # A tool response is not an answer, unless the run ends on it or another
+    # agent takes over.
+    if (
+        event.get_function_responses()
+        and not event.is_final_response()
+        and not event.actions.transfer_to_agent
+    ):
+      continue
     if _is_result(event):
       errors = [error for error in errors if not _recovers(event, error)]
     elif (
