@@ -106,6 +106,24 @@ def _get_invocation_start_indices(
   return invocation_start_indices
 
 
+def _get_static_instruction_prefix_end(
+    llm_request: LlmRequest, contents_len: int
+) -> int:
+  """Returns the end index of the pinned static-instruction prefix, or 0."""
+  if not getattr(llm_request, "_has_static_instruction", False):
+    return 0
+  prefix_end = getattr(
+      llm_request, "_static_instruction_prefix_end_index", None
+  )
+  if (
+      isinstance(prefix_end, bool)
+      or not isinstance(prefix_end, int)
+      or prefix_end <= 0
+  ):
+    return 0
+  return min(prefix_end, contents_len)
+
+
 class ContextFilterPlugin(BasePlugin):
   """A plugin that filters the LLM context to reduce its size."""
 
@@ -148,8 +166,13 @@ class ContextFilterPlugin(BasePlugin):
           self._num_invocations_to_keep is not None
           and self._num_invocations_to_keep > 0
       ):
+        static_prefix_end = _get_static_instruction_prefix_end(
+            llm_request, len(contents)
+        )
+        static_prefix = contents[:static_prefix_end]
+        conversation = contents[static_prefix_end:]
         invocation_start_indices = _get_invocation_start_indices(
-            contents, llm_request=llm_request
+            conversation, llm_request=llm_request
         )
         if (
             len(invocation_start_indices)
@@ -160,14 +183,14 @@ class ContextFilterPlugin(BasePlugin):
           # Adjust split_index to avoid orphaned function_responses.
           split_index = (
               _adjust_split_index_to_avoid_orphaned_function_responses(
-                  contents, split_index
+                  conversation, split_index
               )
           )
           while split_index > 0 and _is_transient_user_content(
-              llm_request, contents[split_index - 1]
+              llm_request, conversation[split_index - 1]
           ):
             split_index -= 1
-          contents = contents[split_index:]
+          contents = [*static_prefix, *conversation[split_index:]]
 
       if self._custom_filter:
         contents = self._custom_filter(contents)
