@@ -115,6 +115,9 @@ class Context(ReadonlyContext):
 
   _workflow_scheduler: DynamicNodeScheduler | None = None
   _callback_info: CallbackInfo | None = None
+  # Whether the node stopped before it was done, because a node below it still
+  # waits for input or the run was aborted.
+  _unfinished: bool = False
 
   def __init__(
       self,

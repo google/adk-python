@@ -1704,6 +1704,234 @@ def _function_responses(events: list[Event]) -> list[Any]:
   ]
 
 
+def _texts(events: list[Event]) -> list[str]:
+  return [
+      part.text
+      for event in events
+      if event.content and event.content.parts
+      for part in event.content.parts
+      if part.text
+  ]
+
+
+def _runner_calling(
+    workflow: Workflow,
+    args: dict[str, Any],
+    *,
+    resumable: bool = False,
+    check_invariants: bool = True,
+) -> testing_utils.InMemoryRunner:
+  """A runner whose agent calls ``workflow`` as a tool, then answers 'done'."""
+  agent = LlmAgent(
+      name='agent',
+      model=testing_utils.MockModel.create(
+          responses=[
+              types.Part.from_function_call(name=workflow.name, args=args),
+              'done',
+          ]
+      ),
+      tools=[workflow],
+  )
+  app = App(
+      name='test_app',
+      root_agent=agent,
+      resumability_config=(
+          ResumabilityConfig(is_resumable=True) if resumable else None
+      ),
+  )
+  return testing_utils.InMemoryRunner(
+      app=app, check_invariants=check_invariants
+  )
+
+
+@pytest.mark.parametrize('resumable', [False, True])
+@pytest.mark.parametrize('last_step', ['function', 'workflow', 'run_node'])
+async def test_workflow_tool_that_finishes_without_output_answers_the_call(
+    resumable: bool, last_step: str
+):
+  """The agent goes on when its workflow tool's last step returns nothing."""
+
+  def find() -> str:
+    return 'found'
+
+  def save() -> None:
+    return None
+
+  @node(rerun_on_resume=True)
+  async def run_inner(ctx: Context) -> Any:
+    return await ctx.run_node(Workflow(name='inner', edges=[(START, save)]))
+
+  last = {
+      'function': save,
+      'workflow': Workflow(name='nested', edges=[(START, save)]),
+      'run_node': run_inner,
+  }[last_step]
+  workflow = Workflow(name='find_and_save', edges=[(START, find), (find, last)])
+  runner = _runner_calling(workflow, {}, resumable=resumable)
+
+  events = await runner.run_async('go')
+
+  assert _function_responses(events) == [{'result': None}]
+  assert _texts(events) == ['done']
+
+
+@pytest.mark.parametrize('resumable', [False, True])
+async def test_workflow_tool_that_pauses_then_finishes_without_output_answers_the_call(
+    resumable: bool,
+):
+  """The user's answer resumes the workflow, and then the agent goes on."""
+
+  @node(rerun_on_resume=True)
+  async def ask(ctx: Context):
+    if 'ok' not in ctx.resume_inputs:
+      yield RequestInput(interrupt_id='ok', message='Save it?')
+      return
+    yield 'yes'
+
+  def save() -> None:
+    return None
+
+  workflow = Workflow(name='ask_and_save', edges=[(START, ask), (ask, save)])
+  runner = _runner_calling(workflow, {}, resumable=resumable)
+  events = await runner.run_async('go')
+  assert _function_responses(events) == []
+
+  events = await runner.run_async(
+      testing_utils.UserContent(
+          create_request_input_response('ok', {'text': 'yes'})
+      )
+  )
+
+  assert {'result': None} in _function_responses(events)
+  assert _texts(events) == ['done']
+
+
+async def test_workflow_tool_answers_once_a_waiting_node_got_all_it_needs():
+  """Only a node's latest run decides whether the workflow is still waiting."""
+  received = []
+
+  def first() -> str:
+    return 'a'
+
+  def second() -> str:
+    return 'b'
+
+  @node
+  async def collect(node_input: str):
+    received.append(node_input)
+    if len(received) == 2:
+      yield Event(output='both')
+
+  collect.wait_for_output = True
+
+  def save() -> None:
+    return None
+
+  workflow = Workflow(
+      name='collect_and_save',
+      edges=[
+          (START, (first, second)),
+          (first, collect),
+          (second, collect),
+          (collect, save),
+      ],
+  )
+  runner = _runner_calling(workflow, {})
+
+  events = await runner.run_async('go')
+
+  assert sorted(received) == ['a', 'b']
+  assert _function_responses(events) == [{'result': None}]
+  assert _texts(events) == ['done']
+
+
+@pytest.mark.parametrize('resumable', [False, True])
+@pytest.mark.parametrize(
+    'place', ['node', 'nested_workflow', 'run_node', 'run_node_raise_on_wait']
+)
+async def test_workflow_tool_with_a_waiting_task_agent_leaves_the_call_open(
+    resumable: bool, place: str
+):
+  """The agent stops when a task agent inside the workflow asks the user."""
+  task_agent = LlmAgent(
+      name='task_agent',
+      model=testing_utils.MockModel.create(responses=['What is your zip?']),
+      mode='task',
+  )
+
+  @node(rerun_on_resume=True)
+  async def driver(ctx: Context, node_input: str) -> Any:
+    return await ctx.run_node(
+        task_agent,
+        node_input=node_input,
+        raise_on_wait=place == 'run_node_raise_on_wait',
+    )
+
+  step = {
+      'node': task_agent,
+      'nested_workflow': Workflow(name='nested', edges=[(START, task_agent)]),
+  }.get(place, driver)
+  workflow = Workflow(name='ask_zip', edges=[(START, step)])
+  # The checker expects every call to be answered, unless an interrupt is open.
+  runner = _runner_calling(
+      workflow, {'request': 'go'}, resumable=resumable, check_invariants=False
+  )
+
+  events = await runner.run_async('go')
+
+  assert _function_responses(events) == []
+  assert _texts(events) == ['What is your zip?']
+
+
+async def test_workflow_tool_waits_for_a_task_agent_in_a_nested_agents_tool():
+  """A question from a tool of the workflow's own agent also stops the caller."""
+  task_agent = LlmAgent(
+      name='task_agent',
+      model=testing_utils.MockModel.create(responses=['What is your zip?']),
+      mode='task',
+  )
+  helper = LlmAgent(
+      name='helper',
+      model=testing_utils.MockModel.create(
+          responses=[
+              types.Part.from_function_call(
+                  name='ask_zip', args={'request': 'go'}
+              ),
+              'helper done',
+          ]
+      ),
+      mode='single_turn',
+      tools=[Workflow(name='ask_zip', edges=[(START, task_agent)])],
+  )
+  workflow = Workflow(name='delegate', edges=[(START, helper)])
+  # The checker expects every call to be answered, unless an interrupt is open.
+  runner = _runner_calling(workflow, {'request': 'go'}, check_invariants=False)
+
+  events = await runner.run_async('go')
+
+  assert _function_responses(events) == []
+  assert _texts(events) == ['What is your zip?']
+
+
+async def test_aborted_workflow_tool_is_not_answered_as_finished():
+  """A workflow stopped by an abort did not finish without output."""
+
+  def stop(ctx: Context) -> None:
+    ctx._invocation_context.abort()  # pylint: disable=protected-access
+
+  def save() -> None:
+    return None
+
+  workflow = Workflow(name='stop_early', edges=[(START, stop), (stop, save)])
+  runner = _runner_calling(workflow, {})
+
+  events = await runner.run_async('go')
+
+  assert _function_responses(events) == [
+      {'error': 'Invocation was aborted by client.'}
+  ]
+
+
 class _TypedInput(BaseModel):
   x: int
 
