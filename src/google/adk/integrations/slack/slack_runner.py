@@ -127,6 +127,10 @@ class SlackRunner:
     new_message = types.Content(role="user", parts=[types.Part(text=text)])
 
     thinking_ts: str | None = None
+    # Set by an event that reports an error, such as a blocked model response,
+    # and cleared by a later reply, so an error the run recovered from is not
+    # reported.
+    run_error: str | None = None
     try:
       thinking_response = await say(text="_Thinking..._", thread_ts=thread_ts)
       thinking_ts = thinking_response.get("ts")
@@ -136,6 +140,8 @@ class SlackRunner:
           session_id=session_id,
           new_message=new_message,
       ):
+        if run_event.error_code or run_event.error_message:
+          run_error = run_event.error_message or run_event.error_code
         if run_event.content and run_event.content.parts:
           for part in run_event.content.parts:
             if part.text:
@@ -148,6 +154,17 @@ class SlackRunner:
                 thinking_ts = None
               else:
                 await say(text=part.text, thread_ts=thread_ts)
+              run_error = None
+      if run_error:
+        logger.warning("ADK agent run for Slack ended with: %s", run_error)
+        error_message = f"Sorry, I encountered an error: {run_error}"
+        if thinking_ts:
+          await self.slack_app.client.chat_update(
+              channel=channel_id, ts=thinking_ts, text=error_message
+          )
+          thinking_ts = None
+        else:
+          await say(text=error_message, thread_ts=thread_ts)
       if thinking_ts:
         await self.slack_app.client.chat_delete(
             channel=channel_id, ts=thinking_ts
