@@ -205,6 +205,60 @@ class TestSlackRunner(unittest.IsolatedAsyncioTestCase):
         self.mock_slack_app.client.chat_update.call_args[1]["text"],
     )
 
+  async def _handle_events(self, *events: Event) -> AsyncMock:
+    """Handles one Slack message with a run that yields `events`."""
+
+    async def mock_run_async(
+        *args: object, **kwargs: object
+    ) -> AsyncIterator[Event]:
+      for event in events:
+        yield event
+
+    self.mock_runner.run_async.side_effect = mock_run_async
+    say = AsyncMock(return_value={"ts": "thinking_ts"})
+    await self.slack_runner._handle_message(_make_thread_event("100.1"), say)
+    return say
+
+  async def test_thoughts_are_not_posted(self) -> None:
+    say = await self._handle_events(
+        Event(
+            author="agent",
+            content=types.Content(
+                role="model",
+                parts=[
+                    types.Part(text="Private reasoning.", thought=True),
+                    types.Part(text="The answer."),
+                ],
+            ),
+        )
+    )
+
+    # The answer, not the thought, replaces the placeholder.
+    self.mock_slack_app.client.chat_update.assert_awaited_once_with(
+        channel="C67890", ts="thinking_ts", text="The answer."
+    )
+    say.assert_awaited_once_with(
+        text="_Thinking..._", thread_ts="1234567890.123456"
+    )
+
+  async def test_placeholder_is_deleted_when_run_only_has_thoughts(
+      self,
+  ) -> None:
+    await self._handle_events(
+        Event(
+            author="agent",
+            content=types.Content(
+                role="model",
+                parts=[types.Part(text="Private reasoning.", thought=True)],
+            ),
+        )
+    )
+
+    self.mock_slack_app.client.chat_update.assert_not_awaited()
+    self.mock_slack_app.client.chat_delete.assert_awaited_once_with(
+        channel="C67890", ts="thinking_ts"
+    )
+
   async def test_event_delivered_as_app_mention_and_message_runs_once(
       self,
   ) -> None:
