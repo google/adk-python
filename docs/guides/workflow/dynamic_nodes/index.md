@@ -170,13 +170,14 @@ needs no configuration.
 
 What `raise_on_wait` actually covers is the other case, a child that finished
 without producing an output and was left in the `WAITING` state. That happens
-when the child has
-`wait_for_output=True`, or when the child is a nested `Workflow`. By default
-`ctx.run_node()` returns `None` for it, which is indistinguishable from a child
-that ran and legitimately produced nothing, and the parent goes on to complete
-as though the work were done. Set `raise_on_wait=True` and the call raises
-`NodeInterruptedError` instead, so the parent is recorded as `WAITING` too
-rather than falsely `COMPLETED`.
+when the child has `wait_for_output=True`, or when it is a nested `Workflow` in
+which a node is still waiting, such as a task agent that asked the user a
+question. By default `ctx.run_node()` returns `None` for it, which is
+indistinguishable from a child that ran and legitimately produced nothing, and
+the parent goes on to complete as though the work were done. Set
+`raise_on_wait=True` and the call raises `NodeInterruptedError` instead, so the
+parent is recorded as `WAITING` too rather than falsely `COMPLETED`. A nested
+`Workflow` that is done returns `None` either way.
 
 ## Advanced applications
 

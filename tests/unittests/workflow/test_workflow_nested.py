@@ -1177,3 +1177,26 @@ async def test_nested_workflow_with_task_agent(request: pytest.FixtureRequest):
 
   events2 = await runner.run_async('secret_code_123')
   assert any('outer: ' in str(e.output) for e in events2)
+
+
+async def test_raise_on_wait_returns_none_for_a_workflow_that_finished():
+  """A child workflow that finished without output does not stop the caller."""
+
+  def save() -> None:
+    return None
+
+  inner_wf = Workflow(name='inner_wf', edges=[(START, save)])
+
+  @node(rerun_on_resume=True)
+  async def outer_driver(ctx: Context):
+    res = await ctx.run_node(inner_wf, raise_on_wait=True)
+    yield Event(output=f'outer: {res}')
+
+  outer_wf = Workflow(name='outer_wf', edges=[(START, outer_driver)])
+  runner = testing_utils.InMemoryRunner(
+      app=App(name='test_app', root_agent=outer_wf)
+  )
+
+  events = await runner.run_async('hello')
+
+  assert [e.output for e in events if e.output is not None] == ['outer: None']
