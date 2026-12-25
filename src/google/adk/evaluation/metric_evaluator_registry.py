@@ -49,6 +49,7 @@ from .metric_info_providers import TimeToFirstResponseTokenV1MetricInfoProvider
 from .metric_info_providers import TokenUsageV1MetricInfoProvider
 from .metric_info_providers import ToolCallCountV1MetricInfoProvider
 from .metric_info_providers import ToolParameterMatchEvaluatorMetricInfoProvider
+from .metric_info_providers import ToolTrajectoryF1MetricInfoProvider
 from .metric_info_providers import TrajectoryEvaluatorMetricInfoProvider
 from .multi_turn_task_success_evaluator import MultiTurnTaskSuccessV1Evaluator
 from .multi_turn_tool_use_quality_evaluator import MultiTurnToolUseQualityV1Evaluator
@@ -59,6 +60,7 @@ from .rubric_based_multi_turn_trajectory_evaluator import RubricBasedMultiTurnTr
 from .rubric_based_tool_use_quality_v1 import RubricBasedToolUseV1Evaluator
 from .safety_evaluator import SafetyEvaluatorV1
 from .simulation.per_turn_user_simulator_quality_v1 import PerTurnUserSimulatorQualityV1
+from .trajectory_evaluator import ToolTrajectoryF1Evaluator
 from .trajectory_evaluator import TrajectoryEvaluator
 
 logger = logging.getLogger("google_adk." + __name__)
@@ -202,6 +204,11 @@ def _register_standard_metrics(
   metric_evaluator_registry.register_evaluator(
       metric_info=TrajectoryEvaluatorMetricInfoProvider().get_metric_info(),
       evaluator=TrajectoryEvaluator,
+  )
+
+  metric_evaluator_registry.register_evaluator(
+      metric_info=ToolTrajectoryF1MetricInfoProvider().get_metric_info(),
+      evaluator=ToolTrajectoryF1Evaluator,
   )
 
   metric_evaluator_registry.register_evaluator(

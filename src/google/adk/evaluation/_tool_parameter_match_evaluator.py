@@ -182,7 +182,7 @@ class _ToolParameterMatchEvaluator(Evaluator):
       scores = [
           [next(pair_scores) for _ in actual_indexes] for _ in expected_indexes
       ]
-      for row, column in _max_score_assignment(scores):
+      for row, column in max_score_assignment(scores):
         call_scores[expected_indexes[row]] = scores[row][column]
     return call_scores
 
@@ -311,7 +311,7 @@ def _get_criterion(
     ) from e
 
 
-def _max_score_assignment(
+def max_score_assignment(
     scores: list[list[float]],
 ) -> list[tuple[int, int]]:
   """Pairs rows with columns one-to-one so that the summed score is maximal.
@@ -329,7 +329,7 @@ def _max_score_assignment(
   if len(scores) > len(scores[0]):
     transposed = [list(column) for column in zip(*scores)]
     return sorted(
-        (row, column) for column, row in _max_score_assignment(transposed)
+        (row, column) for column, row in max_score_assignment(transposed)
     )
 
   # Minimizes the negated scores over a 1-based matrix with `rows <= columns`.

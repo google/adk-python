@@ -20,6 +20,7 @@ import copy
 from enum import Enum
 from typing import Annotated
 from typing import Any
+from typing import Literal
 
 from google.genai import types as genai_types
 from pydantic import alias_generators
@@ -69,6 +70,8 @@ class EvalStatus(Enum):
 
 class PrebuiltMetrics(Enum):
   TOOL_TRAJECTORY_AVG_SCORE = "tool_trajectory_avg_score"
+
+  TOOL_TRAJECTORY_F1 = "tool_trajectory_f1"
 
   TOOL_PARAMETER_MATCH = "tool_parameter_match"
 
@@ -511,6 +514,24 @@ def _to_tool_trajectory_match_type(value: object) -> object:
     if normalized in match_type.__members__:
       return match_type[normalized]
   return value
+
+
+class ToolTrajectoryF1Criterion(BaseCriterion):
+  """Criterion for partial credit on a trajectory of tool calls."""
+
+  match_mode: Literal[
+      "name_only", "name_and_args", "name_and_required_args"
+  ] = Field(
+      default="name_only",
+      description=(
+          "Match tool names alone, names and exact arguments, or names and"
+          " all arguments in the reference call, allowing extra arguments."
+      ),
+  )
+  ordered: bool = Field(
+      default=True,
+      description="Whether matched calls must preserve their relative order.",
+  )
 
 
 class ToolParameterMatchCriterion(BaseCriterion):

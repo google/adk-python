@@ -14,19 +14,24 @@
 
 from __future__ import annotations
 
+import asyncio
+from collections import defaultdict
 import logging
+import statistics
 from typing import ClassVar
 
 from google.genai import types as genai_types
 from pydantic import ValidationError
 from typing_extensions import override
 
+from ._tool_parameter_match_evaluator import max_score_assignment
 from .eval_case import ConversationScenario
 from .eval_case import get_all_tool_calls
 from .eval_case import Invocation
 from .eval_metrics import _get_metric_threshold
 from .eval_metrics import EvalMetric
 from .eval_metrics import ToolTrajectoryCriterion
+from .eval_metrics import ToolTrajectoryF1Criterion
 from .evaluator import _validate_invocation_lengths
 from .evaluator import EvalStatus
 from .evaluator import EvaluationResult
@@ -292,3 +297,141 @@ class TrajectoryEvaluator(Evaluator):
 
   def _get_eval_status(self, score: float) -> EvalStatus:
     return EvalStatus.PASSED if score >= self._threshold else EvalStatus.FAILED
+
+
+class ToolTrajectoryF1Evaluator(Evaluator):
+  """Scores each invocation by the F1 of one-to-one tool call matches."""
+
+  criterion_type: ClassVar[type[ToolTrajectoryF1Criterion]] = (
+      ToolTrajectoryF1Criterion
+  )
+
+  def __init__(self, *, eval_metric: EvalMetric):
+    self._criterion = (
+        self.criterion_type.model_validate(eval_metric.criterion.model_dump())
+        if eval_metric.criterion is not None
+        else self.criterion_type(threshold=_get_metric_threshold(eval_metric))
+    )
+
+  @override
+  async def evaluate_invocations(
+      self,
+      actual_invocations: list[Invocation],
+      expected_invocations: list[Invocation] | None = None,
+      conversation_scenario: ConversationScenario | None = None,
+  ) -> EvaluationResult:
+    """Returns the mean F1 across turns, or no score without references."""
+    del conversation_scenario
+    if not expected_invocations:
+      return EvaluationResult(
+          per_invocation_results=[
+              PerInvocationResult(actual_invocation=turn)
+              for turn in actual_invocations
+          ]
+      )
+    _validate_invocation_lengths(actual_invocations, expected_invocations)
+
+    results = []
+    scores = []
+    for actual, expected in zip(
+        actual_invocations, expected_invocations, strict=True
+    ):
+      score = await asyncio.to_thread(
+          self._score,
+          get_all_tool_calls(actual.intermediate_data),
+          get_all_tool_calls(expected.intermediate_data),
+      )
+      scores.append(score)
+      results.append(
+          PerInvocationResult(
+              actual_invocation=actual,
+              expected_invocation=expected,
+              score=score,
+              eval_status=self._status(score),
+          )
+      )
+
+    mean = statistics.mean(scores)
+    return EvaluationResult(
+        overall_score=mean,
+        overall_eval_status=self._status(mean),
+        per_invocation_results=results,
+    )
+
+  def _status(self, score: float) -> EvalStatus:
+    if score >= self._criterion.threshold:
+      return EvalStatus.PASSED
+    return EvalStatus.FAILED
+
+  def _matches(
+      self, actual: genai_types.FunctionCall, expected: genai_types.FunctionCall
+  ) -> bool:
+    if actual.name != expected.name:
+      return False
+    if self._criterion.match_mode == "name_only":
+      return True
+    actual_args = actual.args or {}
+    expected_args = expected.args or {}
+    if self._criterion.match_mode == "name_and_args":
+      return actual_args == expected_args
+    return expected_args.items() <= actual_args.items()
+
+  def _score(
+      self,
+      actual: list[genai_types.FunctionCall],
+      expected: list[genai_types.FunctionCall],
+  ) -> float:
+    if not actual or not expected:
+      return 1.0 if not actual and not expected else 0.0
+    matches = (
+        self._ordered_matches(actual, expected)
+        if self._criterion.ordered
+        else self._unordered_matches(actual, expected)
+    )
+    return 2 * matches / (len(actual) + len(expected))
+
+  def _ordered_matches(
+      self,
+      actual: list[genai_types.FunctionCall],
+      expected: list[genai_types.FunctionCall],
+  ) -> int:
+    """Counts the longest common subsequence using one previous row."""
+    previous = [0] * (len(expected) + 1)
+    for call in actual:
+      current = [0]
+      for j, reference in enumerate(expected):
+        if self._matches(call, reference):
+          current.append(previous[j] + 1)
+        else:
+          current.append(max(current[-1], previous[j + 1]))
+      previous = current
+    return previous[-1]
+
+  def _unordered_matches(
+      self,
+      actual: list[genai_types.FunctionCall],
+      expected: list[genai_types.FunctionCall],
+  ) -> int:
+    """Finds the most disjoint matching pairs within each tool name."""
+    actual_by_name = defaultdict(list)
+    expected_by_name = defaultdict(list)
+    for call in actual:
+      actual_by_name[call.name].append(call)
+    for call in expected:
+      expected_by_name[call.name].append(call)
+
+    matches = 0
+    for name in actual_by_name.keys() & expected_by_name.keys():
+      calls = actual_by_name[name]
+      references = expected_by_name[name]
+      if self._criterion.match_mode == "name_only":
+        matches += min(len(calls), len(references))
+        continue
+      # A call may match several references with different required arguments.
+      # Assign the pairs together so an early choice cannot block a later match.
+      scores = [
+          [float(self._matches(call, ref)) for ref in references]
+          for call in calls
+      ]
+      matches += sum(1 for i, j in max_score_assignment(scores) if scores[i][j])
+    return matches
