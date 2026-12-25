@@ -16,6 +16,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 from unittest.mock import patch
+from urllib.parse import unquote
 
 from google.adk.cli import service_registry
 from google.adk.events.event import Event
@@ -220,9 +221,29 @@ def test_file_artifact_factory_normalizes_windows_file_uri(monkeypatch):
   ) as mock_file_artifact_service:
     registry.create_artifact_service("file:///C:/tmp/adk%20artifacts")
 
-  mocked_url2pathname.assert_called_once_with("/C:/tmp/adk artifacts")
+  mocked_url2pathname.assert_called_once_with("/C:/tmp/adk%20artifacts")
   mock_file_artifact_service.assert_called_once_with(
       root_dir=Path(r"C:\tmp\adk artifacts")
+  )
+
+
+@pytest.mark.parametrize("os_name", ["nt", "posix"])
+def test_file_artifact_factory_decodes_path_once(monkeypatch, os_name):
+  """A directory whose name holds a literal `%20` keeps that name."""
+  monkeypatch.setattr(service_registry, "os", SimpleNamespace(name=os_name))
+  # Like the Windows `url2pathname`, which percent-decodes the path itself.
+  monkeypatch.setattr(service_registry, "url2pathname", unquote)
+
+  registry = service_registry.ServiceRegistry()
+  service_registry._register_builtin_services(registry)
+
+  with mock.patch(
+      "google.adk.artifacts.file_artifact_service.FileArtifactService"
+  ) as mock_file_artifact_service:
+    registry.create_artifact_service("file:///tmp/adk%2520artifacts")
+
+  mock_file_artifact_service.assert_called_once_with(
+      root_dir=Path("/tmp/adk%20artifacts")
   )
 
 
