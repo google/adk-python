@@ -55,12 +55,10 @@ class BasePlugin(ABC):
   Relation with [Agent callbacks](https://google.github.io/adk-docs/callbacks/):
 
   **Execution Order**
-  Similar to Agent callbacks, Plugins are executed in the order they are
-  registered. However, Plugin and Agent Callbacks are executed sequentially,
-  with Plugins takes precedence over agent callbacks. When the callback in a
-  plugin returns a value, it will short circuit all remaining plugins and
-  agent callbacks, causing all remaining plugins and agent callbacks
-  to be skipped.
+  Plugins run in registration order, except for `after_node_callback`,
+  which runs in reverse order to unwind nested scopes. Plugin callbacks run
+  before agent callbacks. For callbacks that support short-circuiting, a
+  non-`None` result skips the remaining plugins and agent callbacks.
 
   **Change Propagation**
   Plugins and agent callbacks can both modify the value of the input parameters,
@@ -199,15 +197,16 @@ class BasePlugin(ABC):
   async def before_node_callback(self, *, node: BaseNode, ctx: Context) -> None:
     """Runs in the node's task before each attempt, including retries.
 
-    Use this hook to set task-local configuration for the node. It receives
-    the node being executed and its per-attempt context.
+    Plugins run in registration order. Use this hook to set task-local
+    configuration for the node and its per-attempt context.
     """
 
   async def after_node_callback(self, *, node: BaseNode, ctx: Context) -> None:
     """Runs in the same task when the attempt ends, including cancellation.
 
-    Use this hook to clean up task-local configuration. Errors are logged
-    so cleanup cannot replace the node's result or original exception.
+    Plugins run in reverse registration order so each can restore the
+    task-local state it observed before setup. Cleanup errors are logged
+    without replacing the node's result or original exception.
     """
 
   async def before_agent_callback(

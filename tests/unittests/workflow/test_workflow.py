@@ -29,6 +29,7 @@ from unittest import mock
 import uuid
 import weakref
 
+import anyio
 from google.adk.agents.base_agent import BaseAgent
 from google.adk.agents.context import Context
 from google.adk.agents.llm_agent import LlmAgent
@@ -1105,6 +1106,23 @@ async def test_fan_out_fan_in():
   assert Counter(c.received_inputs) == Counter(['S', 'S'])
 
 
+async def _run_workflow_with_plugins(
+    wf: Workflow, plugins: list[BasePlugin]
+) -> None:
+  ss = InMemorySessionService()
+  runner = Runner(
+      app=App(name='test', root_agent=wf, plugins=plugins),
+      session_service=ss,
+  )
+  session = await ss.create_session(app_name='test', user_id='u')
+  async for _ in runner.run_async(
+      user_id='u',
+      session_id=session.id,
+      new_message=types.Content(role='user', parts=[types.Part(text='start')]),
+  ):
+    pass
+
+
 @pytest.mark.asyncio
 async def test_node_hooks_scope_parallel_function_nodes_and_retries() -> None:
   """Two uses of the same function get isolated, per-attempt configuration."""
@@ -1147,20 +1165,7 @@ async def test_node_hooks_scope_parallel_function_nodes_and_retries() -> None:
       name='wf',
       edges=[(START, alert), (START, info), (alert, end), (info, end)],
   )
-  ss = InMemorySessionService()
-  runner = Runner(
-      app=App(
-          name='test', root_agent=wf, plugins=[RoutingPlugin(name='route')]
-      ),
-      session_service=ss,
-  )
-  session = await ss.create_session(app_name='test', user_id='u')
-  async for _ in runner.run_async(
-      user_id='u',
-      session_id=session.id,
-      new_message=types.Content(role='user', parts=[types.Part(text='start')]),
-  ):
-    pass
+  await _run_workflow_with_plugins(wf, [RoutingPlugin(name='route')])
 
   assert Counter(end.received_inputs) == Counter(['alert', 'info'])
   for name, attempts in [('alert', 2), ('info', 1)]:
@@ -1171,6 +1176,87 @@ async def test_node_hooks_scope_parallel_function_nodes_and_retries() -> None:
     ]
   assert not tokens
   assert target.get() == 'unset'
+
+
+@pytest.mark.parametrize('timeout', [None, 5])
+async def test_node_hooks_restore_shared_context_on_retry(
+    timeout: float | None,
+) -> None:
+  """Two plugins overriding the same value unwind before the next attempt."""
+  route = ContextVar('route', default='unset')
+  seen = []
+
+  class RoutingPlugin(BasePlugin):
+
+    async def before_node_callback(
+        self, *, node: BaseNode, ctx: Context
+    ) -> None:
+      if node.name == 'send':
+        seen.append((self.name, route.get()))
+        self.token = route.set(self.name)
+
+    async def after_node_callback(
+        self, *, node: BaseNode, ctx: Context
+    ) -> None:
+      if node.name == 'send':
+        route.reset(self.token)
+        seen.append(('restored', route.get()))
+
+  @node(
+      timeout=timeout,
+      retry_config=RetryConfig(max_attempts=2, initial_delay=0, jitter=0),
+  )
+  async def send(ctx: Context) -> str:
+    seen.append(('body', route.get()))
+    if ctx.attempt_count == 1:
+      raise ValueError('retry')
+    return route.get()
+
+  wf = Workflow(name='wf', edges=[(START, send)])
+  await _run_workflow_with_plugins(
+      wf, [RoutingPlugin(name='base'), RoutingPlugin(name='override')]
+  )
+
+  expected_attempt = [
+      ('base', 'unset'),
+      ('override', 'base'),
+      ('body', 'override'),
+      ('restored', 'base'),
+      ('restored', 'unset'),
+  ]
+  assert seen == expected_attempt * 2
+
+
+async def test_node_hooks_unwind_independent_cancel_scopes() -> None:
+  """Each plugin must exit its scope while it is still the innermost one."""
+  exited = []
+
+  class ScopePlugin(BasePlugin):
+
+    async def before_node_callback(
+        self, *, node: BaseNode, ctx: Context
+    ) -> None:
+      if node.name == 'work':
+        self.scope = anyio.CancelScope()
+        self.scope.__enter__()
+
+    async def after_node_callback(
+        self, *, node: BaseNode, ctx: Context
+    ) -> None:
+      if node.name == 'work':
+        self.scope.__exit__(None, None, None)
+        exited.append(self.name)
+
+  @node
+  async def work(ctx: Context) -> str:
+    return 'done'
+
+  wf = Workflow(name='wf', edges=[(START, work)])
+  await _run_workflow_with_plugins(
+      wf, [ScopePlugin(name='outer'), ScopePlugin(name='inner')]
+  )
+
+  assert exited == ['inner', 'outer']
 
 
 @pytest.mark.asyncio
@@ -1192,23 +1278,8 @@ async def test_after_node_runs_on_timeout_without_masking_it() -> None:
     await asyncio.Event().wait()
 
   wf = Workflow(name='wf', edges=[(START, slow)])
-  ss = InMemorySessionService()
-  runner = Runner(
-      app=App(
-          name='test', root_agent=wf, plugins=[CleanupPlugin(name='cleanup')]
-      ),
-      session_service=ss,
-  )
-  session = await ss.create_session(app_name='test', user_id='u')
   with pytest.raises(NodeTimeoutError):
-    async for _ in runner.run_async(
-        user_id='u',
-        session_id=session.id,
-        new_message=types.Content(
-            role='user', parts=[types.Part(text='start')]
-        ),
-    ):
-      pass
+    await _run_workflow_with_plugins(wf, [CleanupPlugin(name='cleanup')])
   assert phases == ['body', 'cleanup']
 
 

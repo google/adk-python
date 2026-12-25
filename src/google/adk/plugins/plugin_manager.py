@@ -81,8 +81,8 @@ class PluginManager:
 
   The PluginManager is an internal class that orchestrates the invocation of
   plugin callbacks at key points in the SDK's execution lifecycle. It maintains
-  a list of registered plugins and ensures they are called in the order they
-  were registered.
+  a list of plugins and calls them in registration order, except for
+  `after_node_callback`, which unwinds node setup in reverse order.
 
   The core execution logic implements an "early exit" strategy: if any plugin
   callback returns a non-`None` value, the execution of subsequent plugins for
@@ -196,7 +196,7 @@ class PluginManager:
   async def run_after_node_callback(
       self, *, node: BaseNode, ctx: Context
   ) -> None:
-    """Notifies plugins when a node attempt ends."""
+    """Unwinds node hooks in reverse registration order."""
     await self._run_notification_callbacks(
         "after_node_callback", node=node, ctx=ctx
     )
@@ -416,8 +416,13 @@ class PluginManager:
         else nullcontext()
     )
 
+    plugins = (
+        reversed(self.plugins)
+        if callback_name == "after_node_callback"
+        else self.plugins
+    )
     with callback_scope:
-      for plugin in self.plugins:
+      for plugin in plugins:
         callback_method = getattr(plugin, callback_name)
         try:
           await callback_method(**kwargs)
