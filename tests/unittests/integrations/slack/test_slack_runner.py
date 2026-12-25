@@ -205,6 +205,82 @@ class TestSlackRunner(unittest.IsolatedAsyncioTestCase):
         self.mock_slack_app.client.chat_update.call_args[1]["text"],
     )
 
+  async def _handle_events(self, *events: Event) -> AsyncMock:
+    """Handles one Slack message with a run that yields `events`."""
+
+    async def mock_run_async(
+        *args: object, **kwargs: object
+    ) -> AsyncIterator[Event]:
+      for event in events:
+        yield event
+
+    self.mock_runner.run_async.side_effect = mock_run_async
+    say = AsyncMock(return_value={"ts": "thinking_ts"})
+    await self.slack_runner._handle_message(_make_thread_event("100.1"), say)
+    return say
+
+  async def test_reply_too_long_for_an_update_is_posted_as_a_message(
+      self,
+  ) -> None:
+    for length, fits_update in ((4000, True), (4001, False)):
+      with self.subTest(length=length):
+        self.setUp()
+        text = "a" * length
+
+        say = await self._handle_events(
+            Event(
+                author="agent",
+                content=types.Content(
+                    role="model", parts=[types.Part(text=text)]
+                ),
+            )
+        )
+
+        client = self.mock_slack_app.client
+        if fits_update:
+          client.chat_update.assert_awaited_once_with(
+              channel="C67890", ts="thinking_ts", text=text
+          )
+          say.assert_awaited_once()
+          client.chat_delete.assert_not_awaited()
+        else:
+          client.chat_update.assert_not_awaited()
+          say.assert_awaited_with(text=text, thread_ts="1234567890.123456")
+          client.chat_delete.assert_awaited_once_with(
+              channel="C67890", ts="thinking_ts"
+          )
+
+  async def test_error_too_long_for_an_update_is_posted_as_a_message(
+      self,
+  ) -> None:
+    self.mock_runner.run_async.side_effect = ValueError("a" * 4000)
+    say = AsyncMock(return_value={"ts": "thinking_ts"})
+
+    await self.slack_runner._handle_message(_make_thread_event("100.1"), say)
+
+    self.mock_slack_app.client.chat_update.assert_not_awaited()
+    say.assert_awaited_with(
+        text="Sorry, I encountered an error: " + "a" * 4000,
+        thread_ts="1234567890.123456",
+    )
+
+  async def test_failed_update_is_reported_in_the_placeholder(self) -> None:
+    update = self.mock_slack_app.client.chat_update
+    update.side_effect = [ValueError("update failed"), None]
+
+    await self._handle_events(
+        Event(
+            author="agent",
+            content=types.Content(role="model", parts=[types.Part(text="Hi")]),
+        )
+    )
+
+    update.assert_awaited_with(
+        channel="C67890",
+        ts="thinking_ts",
+        text="Sorry, I encountered an error: update failed",
+    )
+
   async def test_event_delivered_as_app_mention_and_message_runs_once(
       self,
   ) -> None:
