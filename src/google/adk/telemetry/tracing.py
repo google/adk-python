@@ -1193,7 +1193,7 @@ async def use_inference_span(
         set_operation_details_common_attributes(
             gc_span.operation_details_common_attributes,
             telemetry_config,
-            common_attributes,
+            {GEN_AI_OPERATION_NAME: "generate_content", **common_attributes},
             log_only_attributes=log_only_common_attributes,
         )
 

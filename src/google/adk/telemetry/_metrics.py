@@ -506,7 +506,10 @@ def record_agent_invocation_duration(
     error: Exception | None = None,
 ) -> None:
   """Records the duration of the agent invocation."""
-  attrs = {gen_ai_attributes.GEN_AI_AGENT_NAME: agent_name}
+  attrs = {
+      gen_ai_attributes.GEN_AI_OPERATION_NAME: "invoke_agent",
+      gen_ai_attributes.GEN_AI_AGENT_NAME: agent_name,
+  }
   if error is not None:
     attrs[error_attributes.ERROR_TYPE] = tracing.resolve_error_type(error)
   _agent_invocation_duration.record(elapsed_s, attributes=attrs)
@@ -535,13 +538,19 @@ def record_workflow_invocation_duration(
 
 def record_invoke_agent_inference_calls(agent_name: str, count: int) -> None:
   """Records the number of inference (model) calls in an agent invocation."""
-  attrs = {gen_ai_attributes.GEN_AI_AGENT_NAME: agent_name}
+  attrs = {
+      gen_ai_attributes.GEN_AI_OPERATION_NAME: "invoke_agent",
+      gen_ai_attributes.GEN_AI_AGENT_NAME: agent_name,
+  }
   _invoke_agent_inference_calls.record(count, attributes=attrs)
 
 
 def record_invoke_agent_tool_calls(agent_name: str, count: int) -> None:
   """Records the number of tool calls in an agent invocation."""
-  attrs = {gen_ai_attributes.GEN_AI_AGENT_NAME: agent_name}
+  attrs = {
+      gen_ai_attributes.GEN_AI_OPERATION_NAME: "invoke_agent",
+      gen_ai_attributes.GEN_AI_AGENT_NAME: agent_name,
+  }
   _invoke_agent_tool_calls.record(count, attributes=attrs)
 
 

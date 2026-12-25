@@ -399,12 +399,14 @@
     "gen_ai.invoke_agent.duration": [
       {
         "attributes": {
+          "gen_ai.operation.name": "invoke_agent",
           "gen_ai.agent.name": "some_root_agent"
         },
         "value": "PRESENT"
       },
       {
         "attributes": {
+          "gen_ai.operation.name": "invoke_agent",
           "gen_ai.agent.name": "some_specialist_agent"
         },
         "value": "PRESENT"
@@ -413,12 +415,14 @@
     "gen_ai.invoke_agent.inference_calls": [
       {
         "attributes": {
+          "gen_ai.operation.name": "invoke_agent",
           "gen_ai.agent.name": "some_root_agent"
         },
         "value": 1
       },
       {
         "attributes": {
+          "gen_ai.operation.name": "invoke_agent",
           "gen_ai.agent.name": "some_specialist_agent"
         },
         "value": 1
@@ -427,12 +431,14 @@
     "gen_ai.invoke_agent.tool_calls": [
       {
         "attributes": {
+          "gen_ai.operation.name": "invoke_agent",
           "gen_ai.agent.name": "some_root_agent"
         },
         "value": 1
       },
       {
         "attributes": {
+          "gen_ai.operation.name": "invoke_agent",
           "gen_ai.agent.name": "some_specialist_agent"
         },
         "value": 0

@@ -199,6 +199,18 @@
       {
         "path": [
           "attributes",
+          "gen_ai.operation.name"
+        ],
+        "example_native_instrumentation_value": "generate_content",
+        "example_otel_instrumentation_value": {
+          "missing_on_this_side": true
+        },
+        "kind": "otel_bug",
+        "reason": "The instrumentor version this suite pins omits `gen_ai.operation.name` on the event, where semconv requires it (fixed in newer releases)."
+      },
+      {
+        "path": [
+          "attributes",
           "gen_ai.provider.name"
         ],
         "example_native_instrumentation_value": "gcp.gemini",
