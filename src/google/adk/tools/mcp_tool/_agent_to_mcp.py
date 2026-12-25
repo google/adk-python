@@ -33,6 +33,7 @@ from ...dependencies._mcp import Context
 from ...dependencies._mcp import FastMCP
 from ...dependencies._mcp import ServerSession
 from ...dependencies._mcp import types as mcp_types
+from ...events._error_recovery import ErrorRecoveryTracker
 from ...memory.in_memory_memory_service import InMemoryMemoryService
 from ...runners import Runner
 from ...sessions.in_memory_session_service import InMemorySessionService
@@ -204,7 +205,7 @@ async def _run_agent(
     sessions: MutableMapping[object, str] | None = None,
     created: set[str] | None = None,
     locks: MutableMapping[object, asyncio.Lock] | None = None,
-) -> list[mcp_types.ContentBlock]:
+) -> list[mcp_types.ContentBlock] | mcp_types.CallToolResult:
   """Runs the agent for one request and returns its final response content.
 
   When ``ctx`` and ``sessions`` are supplied, one ADK session is reused per MCP
@@ -225,7 +226,9 @@ async def _run_agent(
 
   Returns:
     The agent's final response as a list of MCP content blocks (text plus any
-    images, audio, or other data the agent produced).
+    images, audio, or other data the agent produced). If the run reported an
+    error and did not recover from it, a failed tool result holding any response
+    content produced so far, followed by the error.
   """
   session_id: str | None = None
   connection: object | None = None
@@ -263,11 +266,13 @@ async def _run_agent(
           created.add(session_id)
   new_message = types.Content(role="user", parts=[types.Part(text=request)])
   final_content: list[mcp_types.ContentBlock] = []
+  error_tracker = ErrorRecoveryTracker()
   async for event in runner.run_async(
       user_id=_MCP_USER_ID,
       session_id=session_id,
       new_message=new_message,
   ):
+    error_tracker.observe(event)
     if not (event.content and event.content.parts):
       continue
     if event.is_final_response():
@@ -281,6 +286,14 @@ async def _run_agent(
       )
       if text:
         await ctx.report_progress(progress=0.0, message=text)
+  if error := error_tracker.unresolved_error:
+    # Error events usually carry no content, so without this the host would see
+    # a successful result that is empty or holds only an earlier step's answer.
+    details = ": ".join(filter(None, (error.error_code, error.error_message)))
+    final_content.append(
+        mcp_types.TextContent(type="text", text=f"Agent run failed: {details}")
+    )
+    return mcp_types.CallToolResult(content=final_content, isError=True)
   return final_content
 
 
@@ -355,7 +368,7 @@ def to_mcp_server(
 
   async def call_agent(
       request: str, ctx: Context[ServerSession, Any]
-  ) -> list[mcp_types.ContentBlock]:
+  ) -> list[mcp_types.ContentBlock] | mcp_types.CallToolResult:
     if reap_sessions:
       await _reap_orphaned_sessions(
           agent_runner, sessions, created_session_ids, reap_failures

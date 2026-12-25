@@ -34,6 +34,8 @@ from typing_extensions import override
 
 from .. import _compat
 from ...agents.llm.task._finish_task_tool import without_nested_finish_task
+from ...events._error_recovery import ErrorRecoveryTracker
+from ...events._error_recovery import is_error_event
 from ...events.event import Event
 from ...utils._error_reporting import report_error
 from ..agent.interceptors.new_integration_extension import _NEW_A2A_ADK_INTEGRATION_EXTENSION
@@ -47,9 +49,7 @@ from .executor_context import ExecutorContext
 from .task_result_aggregator import TaskResultAggregator
 from .utils import _ActiveTaskRegistry
 from .utils import _consume_runner_with_abort
-from .utils import _ErrorRecoveryTracker
 from .utils import _is_abort_adk_event
-from .utils import _is_error_event
 from .utils import _require_request_context
 from .utils import _require_user_id
 from .utils import execute_after_agent_interceptors
@@ -267,7 +267,7 @@ class A2aAgentExecutor(AgentExecutor):
     )
 
     task_result_aggregator = TaskResultAggregator()
-    error_tracker = _ErrorRecoveryTracker()
+    error_tracker = ErrorRecoveryTracker()
     # Each failure reported, in emission order, with the ADK error event it
     # reports. A failure reported for a non-error event (source None) cannot be
     # recovered from.
@@ -289,7 +289,7 @@ class A2aAgentExecutor(AgentExecutor):
       if _is_abort_adk_event(adk_event):
         aborted = True
       error_tracker.observe(adk_event)
-      is_error_event = _is_error_event(adk_event)
+      is_error = is_error_event(adk_event)
       for a2a_event in self._config.event_converter(
           adk_event,
           invocation_context,
@@ -308,9 +308,7 @@ class A2aAgentExecutor(AgentExecutor):
               isinstance(e, TaskStatusUpdateEvent)
               and e.status.state == _compat.TS_FAILED
           ):
-            failures.append(
-                (adk_event if is_error_event else None, e.status.message)
-            )
+            failures.append((adk_event if is_error else None, e.status.message))
           task_result_aggregator.process_event(e)
           await event_queue.enqueue_event(e)
 
