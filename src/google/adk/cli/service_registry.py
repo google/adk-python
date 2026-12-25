@@ -321,9 +321,11 @@ def _register_builtin_services(registry: ServiceRegistry) -> None:
     if not parsed_uri.path:
       raise ValueError("file:// artifact URIs must include a path component.")
 
-    artifact_path_str = unquote(parsed_uri.path)
     if os.name == "nt":
-      artifact_path_str = url2pathname(artifact_path_str)
+      # Also percent-decodes, so the path must not be unquoted before this.
+      artifact_path_str = url2pathname(parsed_uri.path)
+    else:
+      artifact_path_str = unquote(parsed_uri.path)
 
     artifact_path = Path(artifact_path_str)
     return FileArtifactService(root_dir=artifact_path)
