@@ -702,9 +702,7 @@ async def test_save_load_delete(service_type, artifact_service_factory):
     "invalid_artifact",
     [
         types.Part(),
-        types.Part.from_uri(
-            file_uri="gs://bucket/report.txt", mime_type="text/plain"
-        ),
+        types.Part(file_data=types.FileData(file_uri="")),
     ],
 )
 async def test_file_rejected_save_preserves_artifact_catalog(
@@ -734,7 +732,7 @@ async def test_file_rejected_save_preserves_artifact_catalog(
         artifact=previous,
     )
 
-  with pytest.raises(InputValidationError, match="inline_data or text"):
+  with pytest.raises(InputValidationError, match="inline_data|file_uri"):
     await artifact_service.save_artifact(
         app_name=app_name,
         user_id=user_id,
@@ -1327,6 +1325,7 @@ def _artifact_reference_part(
     [
         ArtifactServiceType.IN_MEMORY,
         ArtifactServiceType.GCS,
+        ArtifactServiceType.FILE,
         ArtifactServiceType.FSSPEC,
         ArtifactServiceType.FSSPEC_S3,
         ArtifactServiceType.FSSPEC_AZURE,
@@ -1357,6 +1356,7 @@ async def test_load_artifact_rejects_self_referential_artifact_reference(
     [
         ArtifactServiceType.IN_MEMORY,
         ArtifactServiceType.GCS,
+        ArtifactServiceType.FILE,
         ArtifactServiceType.FSSPEC,
         ArtifactServiceType.FSSPEC_S3,
         ArtifactServiceType.FSSPEC_AZURE,
@@ -3537,6 +3537,7 @@ async def test_file_save_artifact_rejects_absolute_path_within_scope(tmp_path):
     [
         ArtifactServiceType.IN_MEMORY,
         ArtifactServiceType.GCS,
+        ArtifactServiceType.FILE,
         ArtifactServiceType.FSSPEC,
         ArtifactServiceType.FSSPEC_S3,
         ArtifactServiceType.FSSPEC_AZURE,
@@ -3589,6 +3590,7 @@ async def test_artifact_reference_allows_same_session_scope(
     [
         ArtifactServiceType.IN_MEMORY,
         ArtifactServiceType.GCS,
+        ArtifactServiceType.FILE,
         ArtifactServiceType.FSSPEC,
         ArtifactServiceType.FSSPEC_S3,
         ArtifactServiceType.FSSPEC_AZURE,
@@ -3641,6 +3643,7 @@ async def test_artifact_reference_allows_same_user_user_scope(
     [
         ArtifactServiceType.IN_MEMORY,
         ArtifactServiceType.GCS,
+        ArtifactServiceType.FILE,
         ArtifactServiceType.FSSPEC,
         ArtifactServiceType.FSSPEC_S3,
         ArtifactServiceType.FSSPEC_AZURE,
@@ -3686,6 +3689,7 @@ async def test_artifact_reference_rejects_cross_user_on_save(
     [
         ArtifactServiceType.IN_MEMORY,
         ArtifactServiceType.GCS,
+        ArtifactServiceType.FILE,
         ArtifactServiceType.FSSPEC,
         ArtifactServiceType.FSSPEC_S3,
         ArtifactServiceType.FSSPEC_AZURE,
@@ -3731,6 +3735,7 @@ async def test_artifact_reference_rejects_cross_app_on_save(
     [
         ArtifactServiceType.IN_MEMORY,
         ArtifactServiceType.GCS,
+        ArtifactServiceType.FILE,
         ArtifactServiceType.FSSPEC,
         ArtifactServiceType.FSSPEC_S3,
         ArtifactServiceType.FSSPEC_AZURE,
@@ -3800,6 +3805,17 @@ async def test_artifact_reference_rejects_cross_session_on_load(
         "app0", "user0", "ref.txt", "sess0"
     )
     artifact_service.artifacts[ref_path][0].data.file_data.file_uri = new_uri
+  elif service_type == ArtifactServiceType.FILE:
+    artifact_dir, _ = artifact_service._artifact_dir(
+        app_name="app0",
+        user_id="user0",
+        session_id="sess0",
+        filename="ref.txt",
+    )
+    metadata_path = artifact_dir / "versions" / "0" / "metadata.json"
+    metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+    metadata["fileUri"] = new_uri
+    metadata_path.write_text(json.dumps(metadata), encoding="utf-8")
 
   with pytest.raises(InputValidationError, match="same session scope"):
     await artifact_service.load_artifact(
@@ -4676,6 +4692,7 @@ async def test_load_artifact_preserves_inline_data_display_name(
     [
         ArtifactServiceType.IN_MEMORY,
         ArtifactServiceType.GCS,
+        ArtifactServiceType.FILE,
         ArtifactServiceType.FSSPEC,
         ArtifactServiceType.FSSPEC_S3,
         ArtifactServiceType.FSSPEC_AZURE,
@@ -5722,3 +5739,160 @@ async def test_in_memory_plain_identifier_keys_are_unchanged():
       "app/u1/s1/notes.txt",
       "app/u1/user/user:prefs.json",
   }
+
+
+@pytest.mark.asyncio
+async def test_file_save_artifact_with_external_uri_round_trips(tmp_path):
+  """FileArtifactService stores and restores a file_data URI reference."""
+  service = FileArtifactService(root_dir=tmp_path / "artifacts")
+  artifact = types.Part(
+      file_data=types.FileData(
+          file_uri="gs://my-bucket/report.pdf",
+          mime_type="application/pdf",
+      )
+  )
+
+  version = await service.save_artifact(
+      app_name="app",
+      user_id="user1",
+      session_id="sess1",
+      filename="report.pdf",
+      artifact=artifact,
+  )
+  assert version == 0
+
+  loaded = await service.load_artifact(
+      app_name="app",
+      user_id="user1",
+      session_id="sess1",
+      filename="report.pdf",
+  )
+  assert loaded is not None
+  assert loaded.file_data is not None
+  assert loaded.file_data.file_uri == "gs://my-bucket/report.pdf"
+  assert loaded.file_data.mime_type == "application/pdf"
+
+
+@pytest.mark.asyncio
+async def test_file_save_artifact_with_artifact_ref_resolves(tmp_path):
+  """FileArtifactService resolves an internal artifact:// reference on load."""
+  service = FileArtifactService(root_dir=tmp_path / "artifacts")
+  await service.save_artifact(
+      app_name="app",
+      user_id="user1",
+      session_id="sess1",
+      filename="source.txt",
+      artifact=types.Part(text="source content"),
+  )
+  artifact_ref_uri = (
+      "artifact://apps/app/users/user1/sessions/sess1/artifacts/"
+      "source.txt/versions/0"
+  )
+  ref = types.Part(
+      file_data=types.FileData(
+          file_uri=artifact_ref_uri,
+          mime_type="text/plain",
+      )
+  )
+
+  version = await service.save_artifact(
+      app_name="app",
+      user_id="user1",
+      session_id="sess1",
+      filename="ref.txt",
+      artifact=ref,
+  )
+  assert version == 0
+
+  loaded = await service.load_artifact(
+      app_name="app",
+      user_id="user1",
+      session_id="sess1",
+      filename="ref.txt",
+  )
+  assert loaded is not None
+  assert loaded.text == "source content"
+
+
+@pytest.mark.asyncio
+async def test_file_save_artifact_file_data_missing_uri_raises(tmp_path):
+  """FileArtifactService rejects a file_data reference without a URI."""
+  service = FileArtifactService(root_dir=tmp_path / "artifacts")
+  artifact = types.Part(file_data=types.FileData(file_uri=""))
+
+  with pytest.raises(InputValidationError):
+    await service.save_artifact(
+        app_name="app",
+        user_id="user1",
+        session_id="sess1",
+        filename="empty.bin",
+        artifact=artifact,
+    )
+
+
+@pytest.mark.asyncio
+async def test_file_save_artifact_file_data_out_of_scope_ref_raises(tmp_path):
+  """FileArtifactService rejects an artifact reference outside caller scope."""
+  service = FileArtifactService(root_dir=tmp_path / "artifacts")
+  artifact = types.Part(
+      file_data=types.FileData(
+          file_uri=(
+              "artifact://apps/other/users/other/sessions/sess1/artifacts/"
+              "secret.txt/versions/0"
+          ),
+          mime_type="text/plain",
+      )
+  )
+
+  with pytest.raises(InputValidationError):
+    await service.save_artifact(
+        app_name="app",
+        user_id="user1",
+        session_id="sess1",
+        filename="ref.txt",
+        artifact=artifact,
+    )
+
+
+@pytest.mark.asyncio
+async def test_file_save_artifact_file_data_without_mime_type(
+    tmp_path: Path,
+) -> None:
+  """A file_data reference without a mime_type loads as that reference."""
+  service = FileArtifactService(root_dir=tmp_path / "artifacts")
+  scope = {"app_name": "app", "user_id": "user1", "session_id": "sess1"}
+  artifact = types.Part(
+      file_data=types.FileData(file_uri="https://example.com/data.bin")
+  )
+
+  await service.save_artifact(**scope, filename="data.bin", artifact=artifact)
+
+  assert await service.load_artifact(**scope, filename="data.bin") == artifact
+
+
+@pytest.mark.asyncio
+async def test_file_file_data_versions_mix_with_content_versions(
+    tmp_path: Path,
+) -> None:
+  """A file_data version sits between content versions and deletes with them."""
+  service = FileArtifactService(root_dir=tmp_path / "artifacts")
+  scope = {"app_name": "app", "user_id": "user1", "session_id": "sess1"}
+  text = types.Part.from_text(text="draft")
+  reference = types.Part.from_uri(
+      file_uri="gs://my-bucket/final.txt", mime_type="text/plain"
+  )
+  binary = types.Part.from_bytes(data=b"\x00\x01", mime_type="image/png")
+  for artifact in (text, reference, binary):
+    await service.save_artifact(**scope, filename="doc", artifact=artifact)
+
+  assert await service.list_versions(**scope, filename="doc") == [0, 1, 2]
+  for version, artifact in enumerate((text, reference, binary)):
+    assert (
+        await service.load_artifact(**scope, filename="doc", version=version)
+        == artifact
+    )
+
+  await service.delete_artifact(**scope, filename="doc")
+
+  assert await service.list_versions(**scope, filename="doc") == []
+  assert await service.load_artifact(**scope, filename="doc") is None

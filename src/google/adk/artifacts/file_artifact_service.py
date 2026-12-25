@@ -420,6 +420,12 @@ class FileArtifactVersion(ArtifactVersion):
           "User-facing filename from inline_data.display_name when persisted."
       ),
   )
+  file_uri: str | None = Field(
+      default=None,
+      description=(
+          "External or artifact:// URI stored for a file_data artifact."
+      ),
+  )
 
 
 class FileArtifactService(BaseArtifactService):
@@ -628,6 +634,7 @@ class FileArtifactService(BaseArtifactService):
     # any failure discards the whole staging directory instead of publishing it.
     try:
       display_name: str | None = None
+      file_uri: str | None = None
       if artifact.inline_data:
         data = artifact.inline_data.data
         if data is None:
@@ -642,9 +649,28 @@ class FileArtifactService(BaseArtifactService):
       elif artifact.text is not None:
         content_path.write_bytes(artifact.text.encode("utf-8"))
         mime_type = None
+      elif (file_data := artifact.file_data) is not None:
+        if not file_data.file_uri:
+          raise InputValidationError("Artifact file_data must have a file_uri.")
+        if artifact_util.is_artifact_ref(artifact):
+          parsed_uri = artifact_util.parse_artifact_uri(file_data.file_uri)
+          if not parsed_uri:
+            raise InputValidationError(
+                f"Invalid artifact reference URI: {file_data.file_uri}"
+            )
+          artifact_util.validate_artifact_reference_scope(
+              app_name=app_name,
+              user_id=user_id,
+              session_id=session_id,
+              parsed_uri=parsed_uri,
+          )
+        content_path.write_bytes(b"")
+        mime_type = file_data.mime_type
+        display_name = file_data.display_name
+        file_uri = file_data.file_uri
       else:
         raise InputValidationError(
-            "Artifact must have either inline_data or text content."
+            "Artifact must have inline_data, text, or file_data content."
         )
 
       canonical_uri = _canonical_uri(artifact_dir, next_version)
@@ -656,6 +682,7 @@ class FileArtifactService(BaseArtifactService):
           canonical_uri=canonical_uri,
           custom_metadata=custom_metadata,
           display_name=display_name,
+          file_uri=file_uri,
       )
       os.replace(staging_dir, version_dir)
     except BaseException:
@@ -687,6 +714,7 @@ class FileArtifactService(BaseArtifactService):
         filename,
         session_id,
         version,
+        artifact_util._MAX_ARTIFACT_REFERENCE_DEPTH,
     )
 
   def _load_artifact_sync(
@@ -696,8 +724,9 @@ class FileArtifactService(BaseArtifactService):
       filename: str,
       session_id: str | None,
       version: int | None,
+      remaining_depth: int,
   ) -> types.Part | None:
-    """Loads an artifact from disk."""
+    """Loads an artifact from disk within `remaining_depth` reference hops."""
     artifact_dir, _ = self._artifact_dir(
         app_name=app_name,
         user_id=user_id,
@@ -727,6 +756,32 @@ class FileArtifactService(BaseArtifactService):
     # the artifact tree and is therefore attacker-influenced input, so honoring
     # a `canonical_uri` from it would turn this into an arbitrary file read.
     content_path = version_dir / stored_filename
+
+    if metadata and metadata.file_uri:
+      file_uri = metadata.file_uri
+      if file_uri.startswith("artifact://"):
+        parsed_uri = artifact_util.resolve_artifact_reference(
+            file_uri=file_uri,
+            app_name=app_name,
+            user_id=user_id,
+            session_id=session_id,
+            remaining_depth=remaining_depth,
+        )
+        return self._load_artifact_sync(
+            app_name=parsed_uri.app_name,
+            user_id=parsed_uri.user_id,
+            filename=parsed_uri.filename,
+            session_id=parsed_uri.session_id,
+            version=parsed_uri.version,
+            remaining_depth=remaining_depth - 1,
+        )
+      return types.Part(
+          file_data=types.FileData(
+              file_uri=file_uri,
+              mime_type=mime_type,
+              display_name=metadata.display_name,
+          )
+      )
 
     # Read without a preceding `exists()` check. A separate `delete_artifact`
     # can unlink the payload between the check and the read, and reacting to
@@ -1010,6 +1065,7 @@ def _write_metadata(
     canonical_uri: str,
     custom_metadata: dict[str, Any] | None,
     display_name: str | None = None,
+    file_uri: str | None = None,
 ) -> None:
   """Persists metadata describing an artifact version."""
   metadata = FileArtifactVersion(
@@ -1018,6 +1074,7 @@ def _write_metadata(
       canonical_uri=canonical_uri,
       version=version,
       display_name=display_name,
+      file_uri=file_uri,
       # Persist caller supplied metadata for feature parity with other
       # artifact services (e.g. GCS).
       custom_metadata=dict(custom_metadata or {}),
