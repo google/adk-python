@@ -22,6 +22,7 @@ from unittest import mock
 from unittest.mock import AsyncMock
 from unittest.mock import MagicMock
 from unittest.mock import patch
+from urllib.parse import parse_qs
 
 from fastapi.openapi.models import APIKey
 from fastapi.openapi.models import MediaType
@@ -3040,7 +3041,7 @@ class TestRestApiTool:
 
     request_params = tool._prepare_request_params(params, kwargs)
 
-    assert request_params["files"] == {"file1": b"file_content"}
+    assert request_params["files"] == [("file1", b"file_content")]
     # For multipart/form-data the boundary-bearing Content-Type must be set by
     # httpx (from the `files` payload), not forced here. Forcing a boundary-less
     # "multipart/form-data" header would override the boundary httpx generates
@@ -5899,7 +5900,11 @@ def test_prepare_request_params_unresolved_schema_ref_raises(sample_endpoint):
 
 
 async def _call_capturing_request(
-    *, mime_type: str, schema: OpenAPISchema, args: dict[str, object]
+    *,
+    mime_type: str,
+    schema: OpenAPISchema,
+    args: dict[str, object],
+    required: bool = False,
 ) -> tuple[dict[str, Any], list[httpx.Request]]:
   captured_requests: list[httpx.Request] = []
 
@@ -5916,7 +5921,8 @@ async def _call_capturing_request(
       operation=Operation(
           operationId="send",
           requestBody=RequestBody(
-              content={mime_type: MediaType(schema=schema)}
+              content={mime_type: MediaType(schema=schema)},
+              required=required,
           ),
       ),
       httpx_client_factory=lambda: httpx.AsyncClient(
@@ -5925,6 +5931,10 @@ async def _call_capturing_request(
   )
   result = await tool.call(args=args, tool_context=None)
   return result, captured_requests
+
+
+def _boundary(request: httpx.Request) -> bytes:
+  return request.headers["Content-Type"].split("boundary=", 1)[1].encode()
 
 
 _OBJECT_SCHEMA = OpenAPISchema(
@@ -6030,3 +6040,182 @@ async def test_call_returns_error_for_body_unencodable_in_declared_charset(
 
   assert not captured_requests
   assert f"cannot be encoded as {expected_charset!r}" in result["error"]
+
+
+@pytest.mark.asyncio
+async def test_call_sends_non_file_multipart_values_as_form_fields() -> None:
+  _, captured_requests = await _call_capturing_request(
+      mime_type="multipart/form-data",
+      schema=OpenAPISchema(
+          type="object",
+          properties={
+              "count": OpenAPISchema(type="integer"),
+              "flag": OpenAPISchema(type="boolean"),
+              "meta": OpenAPISchema(type="object"),
+              "note": OpenAPISchema(type="string"),
+          },
+      ),
+      args={"count": 5, "flag": True, "meta": {"a": "x"}, "note": "hi"},
+  )
+
+  (request,) = captured_requests
+  assert b'name="count"\r\n\r\n5\r\n' in request.content
+  assert b'name="flag"\r\n\r\ntrue\r\n' in request.content
+  assert (
+      b'name="meta"\r\nContent-Type: application/json\r\n\r\n{"a": "x"}\r\n'
+      in request.content
+  )
+  assert b'name="note"; filename="upload"' in request.content
+
+
+@pytest.mark.asyncio
+async def test_call_omits_optional_multipart_body_without_values() -> None:
+  _, captured_requests = await _call_capturing_request(
+      mime_type="multipart/form-data",
+      schema=_OBJECT_SCHEMA,
+      args={"name": None},
+  )
+
+  (request,) = captured_requests
+  assert request.content == b""
+  assert "content-type" not in request.headers
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("args", [{"name": None}, {}])
+async def test_call_returns_error_for_required_multipart_body_without_values(
+    args: dict[str, object],
+) -> None:
+  result, captured_requests = await _call_capturing_request(
+      mime_type="multipart/form-data",
+      schema=_OBJECT_SCHEMA,
+      args=args,
+      required=True,
+  )
+
+  assert not captured_requests
+  assert "multipart request body is required" in result["error"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "item_schema, value, expected_parts",
+    [
+        (
+            OpenAPISchema(type="string"),
+            ["red", None, "blue"],
+            [b"\r\n\r\nred", b"\r\n\r\nblue"],
+        ),
+        (
+            OpenAPISchema(type="integer"),
+            [1, 2],
+            [b"\r\n\r\n1", b"\r\n\r\n2"],
+        ),
+        (
+            OpenAPISchema(type="boolean"),
+            [True, False],
+            [b"\r\n\r\ntrue", b"\r\n\r\nfalse"],
+        ),
+        (
+            OpenAPISchema(type="object"),
+            [{"a": 1}, {"a": 2}],
+            [
+                b'\r\nContent-Type: application/json\r\n\r\n{"a": 1}',
+                b'\r\nContent-Type: application/json\r\n\r\n{"a": 2}',
+            ],
+        ),
+        (
+            OpenAPISchema(type="array", items=OpenAPISchema(type="integer")),
+            [[1, 2], [3]],
+            [
+                b"\r\nContent-Type: application/json\r\n\r\n[1, 2]",
+                b"\r\nContent-Type: application/json\r\n\r\n[3]",
+            ],
+        ),
+        (
+            OpenAPISchema(type="string", format="binary"),
+            ["one", b"two"],
+            [
+                (
+                    b'; filename="upload"\r\n'
+                    b"Content-Type: application/octet-stream\r\n\r\none"
+                ),
+                (
+                    b'; filename="upload"\r\n'
+                    b"Content-Type: application/octet-stream\r\n\r\ntwo"
+                ),
+            ],
+        ),
+        (OpenAPISchema(type="string"), [], []),
+    ],
+    ids=["string", "integer", "boolean", "object", "array", "binary", "empty"],
+)
+async def test_call_sends_multipart_array_as_one_part_per_item(
+    item_schema: OpenAPISchema,
+    value: list[object],
+    expected_parts: list[bytes],
+) -> None:
+  _, captured_requests = await _call_capturing_request(
+      mime_type="multipart/form-data",
+      schema=OpenAPISchema(
+          type="object",
+          properties={
+              "count": OpenAPISchema(type="integer"),
+              "tags": OpenAPISchema(type="array", items=item_schema),
+          },
+      ),
+      args={"count": 5, "tags": value},
+  )
+
+  (request,) = captured_requests
+  prefix = b'Content-Disposition: form-data; name="tags"'
+  parts = [
+      part.strip(b"\r\n").removeprefix(prefix)
+      for part in request.content.split(b"--" + _boundary(request))
+      if prefix in part
+  ]
+  assert parts == expected_parts
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tags", [[], [None]], ids=["empty", "only_none"])
+async def test_call_returns_error_for_required_multipart_body_with_empty_array(
+    tags: list[object],
+) -> None:
+  result, captured_requests = await _call_capturing_request(
+      mime_type="multipart/form-data",
+      schema=OpenAPISchema(
+          type="object",
+          properties={
+              "tags": OpenAPISchema(
+                  type="array", items=OpenAPISchema(type="string")
+              )
+          },
+      ),
+      args={"tags": tags},
+      required=True,
+  )
+
+  assert not captured_requests
+  assert "multipart request body is required" in result["error"]
+
+
+@pytest.mark.asyncio
+async def test_call_json_encodes_urlencoded_object_fields() -> None:
+  _, captured_requests = await _call_capturing_request(
+      mime_type="application/x-www-form-urlencoded",
+      schema=OpenAPISchema(
+          type="object",
+          properties={
+              "meta": OpenAPISchema(type="object"),
+              "items": OpenAPISchema(type="array"),
+          },
+      ),
+      args={"meta": {"a": "x"}, "items": [{"b": 1}]},
+  )
+
+  (request,) = captured_requests
+  assert parse_qs(request.content.decode()) == {
+      "meta": ['{"a": "x"}'],
+      "items": ['{"b": 1}'],
+  }

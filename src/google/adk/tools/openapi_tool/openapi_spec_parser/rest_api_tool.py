@@ -17,6 +17,7 @@ from __future__ import annotations
 import asyncio
 from dataclasses import dataclass
 import email.message
+import json
 import logging
 import ssl
 from typing import Any
@@ -111,6 +112,77 @@ def _to_param_string(value: object) -> str:
         f"{k},{_to_param_string(v)}" for k, v in value.items() if v is not None
     )
   return str(value)
+
+
+def _to_multipart_part(value: object) -> object:
+  """Turns one non-file, non-string multipart value into an httpx part."""
+  if isinstance(value, (bool, int, float)):
+    return (None, _to_param_string(value))
+  if isinstance(value, (dict, list)):
+    return (None, json.dumps(value), "application/json")
+  return value
+
+
+def _to_multipart_fields(body: object, schema: Schema) -> object:
+  """Turns non-file values of a multipart body into plain httpx form fields.
+
+  Objects default to `application/json`, and an array is sent as one part per
+  item, all with the same name (OpenAPI 3.0.3, "Special Considerations for
+  `multipart` Content"). String items are form fields unless the schema declares
+  them as `format: binary`. Every other value is returned as it is.
+
+  Args:
+    body: The request body built from the tool call arguments.
+    schema: The schema of the request body.
+
+  Returns:
+    The value to pass to httpx as `files`.
+  """
+  if not isinstance(body, dict):
+    return body
+  fields: list[tuple[str, object]] = []
+  for name, value in body.items():
+    if value is None:
+      continue
+    if not isinstance(value, list):
+      fields.append((name, _to_multipart_part(value)))
+      continue
+    property_schema = (schema.properties or {}).get(name)
+    item_schema = getattr(property_schema, "items", None)
+    is_binary = getattr(item_schema, "format", None) == "binary"
+    for item in value:
+      if item is None:
+        continue
+      if isinstance(item, str) and not is_binary:
+        fields.append((name, (None, item)))
+      else:
+        fields.append((name, _to_multipart_part(item)))
+  return fields
+
+
+def _to_urlencoded_fields(body: object) -> object:
+  """JSON-encodes the objects in a form body, which httpx would send as reprs.
+
+  Args:
+    body: The request body built from the tool call arguments.
+
+  Returns:
+    The value to pass to httpx as `data`.
+  """
+  if not isinstance(body, dict):
+    return body
+
+  def encode(value: object) -> object:
+    return json.dumps(value) if isinstance(value, dict) else value
+
+  return {
+      name: (
+          [encode(item) for item in value]
+          if isinstance(value, list)
+          else encode(value)
+      )
+      for name, value in body.items()
+  }
 
 
 HttpxClientFactory = Callable[[], httpx.AsyncClient]
@@ -621,9 +693,15 @@ class RestApiTool(BaseTool):
           if body_data is not None:
             body_kwargs["json"] = body_data
         elif base_mime_type == "application/x-www-form-urlencoded":
-          body_kwargs["data"] = body_data
+          body_kwargs["data"] = _to_urlencoded_fields(body_data)
         elif base_mime_type == "multipart/form-data":
-          body_kwargs["files"] = body_data
+          multipart_fields = _to_multipart_fields(body_data, schema)
+          if request_body.required and not multipart_fields:
+            raise InputValidationError(
+                "The multipart request body is required, but none of its"
+                " fields has a value."
+            )
+          body_kwargs["files"] = multipart_fields
         elif base_mime_type in ("application/octet-stream", "text/plain"):
           if isinstance(body_data, str):
             content_type = email.message.Message()
