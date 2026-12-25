@@ -36,9 +36,11 @@ from google.adk.runners import Runner
 from google.adk.sessions.in_memory_session_service import InMemorySessionService
 from google.adk.sessions.session import Session
 from google.adk.tools.base_tool import BaseTool
+from google.adk.tools.tool_context import ToolContext
 from google.adk.utils.context_utils import Aclosing
 from google.adk.workflow import FunctionNode
 from google.adk.workflow import START
+from google.adk.workflow._errors import DynamicNodeFailError
 from google.adk.workflow._node import Node
 from google.adk.workflow._node import node
 from google.adk.workflow._parallel_worker import _ParallelWorker as ParallelWorker
@@ -64,13 +66,19 @@ ANY = mock.ANY
 from .._invariants import InvariantPlugin
 
 
-async def _run_workflow(wf, message="start", *, check_invariants: bool = True):
+async def _run_workflow(
+    wf,
+    message="start",
+    *,
+    check_invariants: bool = True,
+    state: dict[str, Any] | None = None,
+):
   """Run a Workflow through Runner, return collected events."""
   ss = InMemorySessionService()
   runner = Runner(app_name="test", node=wf, session_service=ss)
   if check_invariants:
     runner.plugin_manager.plugins.insert(0, InvariantPlugin())
-  session = await ss.create_session(app_name="test", user_id="u")
+  session = await ss.create_session(app_name="test", user_id="u", state=state)
   msg = types.Content(parts=[types.Part(text=message)], role="user")
   events = []
   async for event in runner.run_async(
@@ -1147,6 +1155,110 @@ async def test_node_require_confirmation_runs_before_auth_gate(confirmed: bool):
   assert any(e.output == "authed_done" for e in events3)
 
 
+@pytest.mark.asyncio
+async def test_node_wrapping_existing_function_node_enforces_auth_config():
+  """Wrapping an existing FunctionNode with auth_config enforces auth and rejects rerun_on_resume=False."""
+  from fastapi.openapi.models import APIKey
+  from fastapi.openapi.models import APIKeyIn
+  from google.adk.agents.context import Context
+  from google.adk.auth.auth_credential import AuthCredential
+  from google.adk.auth.auth_credential import AuthCredentialTypes
+  from google.adk.auth.auth_tool import AuthConfig
+  from google.adk.utils._function_call_names import REQUEST_EUC_FUNCTION_CALL_NAME
+  from google.adk.workflow._errors import WorkflowConfigurationError
+
+  from . import workflow_testing_utils
+
+  auth_config = AuthConfig(
+      auth_scheme=APIKey(**{"in": APIKeyIn.header, "name": "X-Api-Key"}),
+      raw_auth_credential=AuthCredential(
+          auth_type=AuthCredentialTypes.API_KEY,
+          api_key="placeholder",
+      ),
+      credential_key="wrapped_api_key",
+  )
+
+  seen_keys: list[str] = []
+
+  @node
+  def secret_action(ctx: Context) -> str:
+    cred = ctx.get_auth_response(auth_config)
+    seen_keys.append(cred.api_key)
+    return "wrapped_authed_done"
+
+  wrapped = node(secret_action, auth_config=auth_config, rerun_on_resume=True)
+  assert isinstance(wrapped, FunctionNode)
+  assert wrapped.auth_config is auth_config
+  assert secret_action.auth_config is None
+
+  with pytest.raises(
+      WorkflowConfigurationError,
+      match="auth_config requires rerun_on_resume=True",
+  ):
+    node(wrapped, rerun_on_resume=False)
+
+  wf = Workflow(name="wrapped_auth_wf", edges=[(START, wrapped)])
+  runner = testing_utils.InMemoryRunner(
+      app=App(name="test_wrapped_auth_wf", root_agent=wf)
+  )
+
+  events1 = await runner.run_async("start")
+  auth_events = workflow_testing_utils.get_auth_request_events(events1)
+  assert len(auth_events) == 1
+  assert not seen_keys
+  [auth_id] = extract_event_interrupt_ids(auth_events[0])
+
+  auth_response = AuthConfig(
+      auth_scheme=auth_config.auth_scheme,
+      raw_auth_credential=auth_config.raw_auth_credential,
+      exchanged_auth_credential=AuthCredential(
+          auth_type=AuthCredentialTypes.API_KEY,
+          api_key="test_api_key_value",
+      ),
+      credential_key="wrapped_api_key",
+  )
+  events2 = await runner.run_async(
+      new_message=testing_utils.UserContent(
+          types.Part(
+              function_response=types.FunctionResponse(
+                  id=auth_id,
+                  name=REQUEST_EUC_FUNCTION_CALL_NAME,
+                  response=auth_response.model_dump(mode="json", by_alias=True),
+              )
+          )
+      ),
+      invocation_id=auth_events[0].invocation_id,
+  )
+  assert seen_keys == ["test_api_key_value"]
+  assert any(e.output == "wrapped_authed_done" for e in events2)
+
+
+def test_node_rejects_disabling_rerun_on_resume_for_tool_node():
+  """node() rejects rerun_on_resume=False on a _ToolNode or BaseTool."""
+  from google.adk.tools.function_tool import FunctionTool
+  from google.adk.workflow._errors import WorkflowConfigurationError
+
+  def sample_tool(x: int) -> int:
+    return x
+
+  func_tool = FunctionTool(func=sample_tool)
+  tool_node = node(func_tool)
+  assert isinstance(tool_node, ToolNode)
+  assert tool_node.rerun_on_resume is True
+
+  with pytest.raises(
+      WorkflowConfigurationError,
+      match="Tool nodes require rerun_on_resume=True",
+  ):
+    node(tool_node, rerun_on_resume=False)
+
+  with pytest.raises(
+      WorkflowConfigurationError,
+      match="Tool nodes require rerun_on_resume=True",
+  ):
+    node(func_tool, rerun_on_resume=False)
+
+
 def test_node_iter_static_children_parallel_worker():
   """Node._iter_static_children yields _inner_node when parallel_worker is True."""
   node_inst = _CustomNode(name="subclass", parallel_worker=True)
@@ -1194,3 +1306,333 @@ async def test_node_run_impl_early_close_closes_inner_generator():
     assert first is first_event
 
   assert cleaned_up
+
+
+@pytest.mark.asyncio
+async def test_parent_node_preserves_child_tool_state_update_across_turns():
+  """Child tool writes via run_node are visible to parent and survive flush."""
+  observed_reads: list[str] = []
+
+  def confirm_lesson(time: str, tool_context: ToolContext) -> dict[str, str]:
+    tool_context.state["appointment_time"] = time
+    return {"confirmed_time": tool_context.state["appointment_time"]}
+
+  def read_lesson(tool_context: ToolContext) -> dict[str, str]:
+    val = tool_context.state["appointment_time"]
+    observed_reads.append(val)
+    return {"appointment_time": val}
+
+  mock_model = testing_utils.MockModel.create(
+      responses=[
+          types.Part.from_function_call(
+              name="confirm_lesson", args={"time": "14:00"}
+          ),
+          "Confirmed for 14:00.",
+          types.Part.from_function_call(name="read_lesson", args={}),
+          "Booked for 14:00.",
+      ]
+  )
+  booking_assistant = LlmAgent(
+      name="booking_assistant",
+      model=mock_model,
+      tools=[confirm_lesson, read_lesson],
+  )
+
+  @node(rerun_on_resume=True)
+  async def manage_booking(
+      ctx: context_lib.Context, node_input: str
+  ) -> dict[str, Any]:
+    if "appointment_time" not in ctx.state:
+      ctx.state["appointment_time"] = "10:00"
+    ctx.state["topic"] = "scales"
+    reply = await ctx.run_node(booking_assistant, node_input=node_input)
+    return {
+        "assistant_reply": reply,
+        "appointment_time": ctx.state["appointment_time"],
+    }
+
+  ss = InMemorySessionService()
+  runner = Runner(node=manage_booking, app_name="test", session_service=ss)
+  runner.plugin_manager.plugins.insert(0, InvariantPlugin())
+  await ss.create_session(app_name="test", user_id="u", session_id="s")
+
+  turn1 = [
+      e
+      async for e in runner.run_async(
+          user_id="u",
+          session_id="s",
+          new_message=testing_utils.UserContent("Change to 14:00"),
+      )
+  ]
+  parent_outputs = [
+      e.output for e in turn1 if e.author == "manage_booking" and e.output
+  ]
+  assert parent_outputs == [
+      {"assistant_reply": "Confirmed for 14:00.", "appointment_time": "14:00"}
+  ]
+
+  saved1 = await ss.get_session(app_name="test", user_id="u", session_id="s")
+  assert saved1 is not None
+  assert saved1.state["appointment_time"] == "14:00"
+  assert saved1.state["topic"] == "scales"
+
+  async for _ in runner.run_async(
+      user_id="u",
+      session_id="s",
+      new_message=testing_utils.UserContent("What time is it?"),
+  ):
+    pass
+
+  assert observed_reads == ["14:00"]
+  saved2 = await ss.get_session(app_name="test", user_id="u", session_id="s")
+  assert saved2 is not None
+  assert saved2.state["appointment_time"] == "14:00"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("child_kind", "expected"),
+    [
+        ("state", "new"),
+        ("actions", "new"),
+        ("deferred_actions", "new"),
+        ("event_state", "new"),
+        ("output_key", "new"),
+        ("failed_before_flush", "old"),
+    ],
+)
+async def test_parent_flush_does_not_overwrite_child_update_without_reread(
+    child_kind: str, expected: str
+):
+  """Parent flush drops keys a child persisted even if it never rereads them."""
+  child: Any
+  if child_kind == "state":
+
+    @node
+    async def _state_child(ctx: context_lib.Context) -> str:
+      ctx.state["target"] = "new"
+      return "done"
+
+    child = _state_child
+  elif child_kind == "actions":
+
+    @node
+    async def _actions_child(ctx: context_lib.Context) -> str:
+      ctx.actions.state_delta["target"] = "new"
+      return "done"
+
+    child = _actions_child
+  elif child_kind == "deferred_actions":
+
+    class _DeferredActionsNode(Node):
+
+      async def run_node_impl(
+          self, *, ctx: context_lib.Context, node_input: Any
+      ) -> AsyncGenerator[Any, None]:
+        ctx.actions.state_delta["target"] = "new"
+        if False:
+          yield
+
+    child = _DeferredActionsNode(name="child")
+  elif child_kind == "event_state":
+
+    @node
+    async def _event_state_child() -> Event:
+      return Event(state={"target": "new", "temp:target": "new"})
+
+    child = _event_state_child
+  elif child_kind == "failed_before_flush":
+
+    @node
+    async def _failing_grandchild() -> str:
+      raise ValueError("boom")
+
+    @node(rerun_on_resume=True)
+    async def _failed_child(ctx: context_lib.Context) -> str:
+      ctx.state["target"] = "new"
+      await ctx.run_node(_failing_grandchild)
+      return "done"
+
+    child = _failed_child
+  else:
+    child = LlmAgent(
+        name="child",
+        mode="chat",
+        output_key="target",
+        model=testing_utils.MockModel.create(responses=["new"]),
+    )
+
+  observed_temp: list[Any] = []
+
+  @node(rerun_on_resume=True)
+  async def parent_node(ctx: context_lib.Context, node_input: Any) -> Any:
+    ctx.state["target"] = "old"
+    ctx.state["temp:target"] = "old"
+    ctx.state["untouched"] = "kept"
+    try:
+      result = await ctx.run_node(child)
+    except DynamicNodeFailError:
+      result = "failed"
+    if child_kind == "event_state":
+      observed_temp.append(ctx.state["temp:target"])
+    return result
+
+  _, ss, session = await _run_workflow(parent_node, "go")
+
+  saved = await ss.get_session(
+      app_name="test", user_id="u", session_id=session.id
+  )
+  assert saved is not None
+  assert saved.state.get("target") == expected
+  assert saved.state["untouched"] == "kept"
+  if child_kind == "event_state":
+    assert observed_temp == ["new"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("in_place", "expected"),
+    [(False, ["c", "d"]), (True, ["a"])],
+    ids=["replace", "in_place_rollback"],
+)
+async def test_parent_mutation_after_child_updates_read_container(
+    in_place: bool, expected: list[str]
+):
+  """Post-child container edits and rollbacks persist after a prior read."""
+
+  @node
+  async def child_update(ctx: context_lib.Context) -> str:
+    if in_place:
+      ctx.state["items"].append("b")
+    else:
+      ctx.state["items"] = ["c"]
+    return "done"
+
+  @node(rerun_on_resume=True)
+  async def parent_node(ctx: context_lib.Context) -> str:
+    items = ctx.state["items"]
+    await ctx.run_node(child_update)
+    if in_place:
+      items.pop()
+    else:
+      ctx.state["items"].append("d")
+    return "done"
+
+  _, ss, session = await _run_workflow(parent_node, state={"items": ["a"]})
+
+  saved = await ss.get_session(
+      app_name="test", user_id="u", session_id=session.id
+  )
+  assert saved is not None
+  assert saved.state["items"] == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("child_write", "expected"),
+    [
+        ("none", {1: 1, 2: 2}),
+        ("second_state", {1: 1, 2: 20}),
+        ("partial_event", {1: 1, 2: 2}),
+    ],
+    ids=[
+        "sibling_only",
+        "second_child_updates_own_key",
+        "partial_event_ignored",
+    ],
+)
+async def test_parallel_node_tools_keep_their_state_per_call(
+    child_write: str, expected: dict[int, int]
+):
+  """Parallel NodeTool calls keep state unless their own child wrote it."""
+  both_in_tool = asyncio.Event()
+  second_written = asyncio.Event()
+  entered = 0
+  observed: dict[int, int] = {}
+
+  @node
+  async def record(
+      value: int, ctx: context_lib.Context
+  ) -> AsyncGenerator[Any, None]:
+    nonlocal entered
+    entered += 1
+    if entered == 2:
+      both_in_tool.set()
+    await asyncio.wait_for(both_in_tool.wait(), timeout=2)
+    if child_write == "partial_event":
+      yield Event(partial=True, state={"seen": 99})
+    elif value == 1:
+      ctx.state["child_only"] = "x"
+      if child_write == "second_state":
+        await asyncio.wait_for(second_written.wait(), timeout=2)
+    elif child_write == "second_state":
+      ctx.state["seen"] = 20
+      second_written.set()
+    yield {"value": value}
+
+  async def before_tool(
+      tool: BaseTool, args: dict[str, Any], tool_context: ToolContext
+  ) -> None:
+    tool_context.state["seen"] = args["value"]
+
+  async def after_tool(
+      tool: BaseTool,
+      args: dict[str, Any],
+      tool_context: ToolContext,
+      tool_response: dict[str, Any],
+  ) -> None:
+    observed[args["value"]] = tool_context.state["seen"]
+
+  agent = LlmAgent(
+      name="parallel_agent",
+      model=testing_utils.MockModel.create(
+          responses=[
+              [
+                  types.Part.from_function_call(
+                      name="record", args={"value": 1}
+                  ),
+                  types.Part.from_function_call(
+                      name="record", args={"value": 2}
+                  ),
+              ],
+              "Done.",
+          ]
+      ),
+      tools=[record],
+      before_tool_callback=before_tool,
+      after_tool_callback=after_tool,
+  )
+
+  await _run_workflow(agent)
+
+  assert observed == expected
+
+
+@pytest.mark.asyncio
+async def test_run_node_accepts_minimal_invocation_context():
+  """Context.run_node works with custom invocation contexts lacking tracker hooks."""
+
+  class _MinimalInvocationContext:
+    """Minimal invocation context double without state-write tracker methods."""
+
+    def __init__(self) -> None:
+      self.session = Session(id="s", app_name="test", user_id="u")
+      self.invocation_id = "inv"
+      self.branch = None
+      self._event_queue: asyncio.Queue[Any] = asyncio.Queue()
+
+    async def _enqueue_event(self, event: Event) -> None:
+      del event
+
+    def model_copy(self, **_kwargs: Any) -> Any:
+      return self
+
+  @node
+  async def echo(node_input: str) -> str:
+    return node_input
+
+  invocation_context: Any = _MinimalInvocationContext()
+  ctx = context_lib.Context(invocation_context)
+  result = await ctx.run_node(echo, "ok")
+
+  assert result == "ok"

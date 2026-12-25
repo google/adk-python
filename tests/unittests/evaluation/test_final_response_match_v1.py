@@ -24,6 +24,7 @@ from google.adk.evaluation.evaluator import EvalStatus
 from google.adk.evaluation.final_response_match_v1 import _calculate_rouge_1_scores
 from google.adk.evaluation.final_response_match_v1 import _is_cjk
 from google.adk.evaluation.final_response_match_v1 import _is_non_spaced_script
+from google.adk.evaluation.final_response_match_v1 import _is_variation_selector
 from google.adk.evaluation.final_response_match_v1 import _is_word_char
 from google.adk.evaluation.final_response_match_v1 import _UnicodeAwareTokenizer
 from google.adk.evaluation.final_response_match_v1 import RougeEvaluator
@@ -129,6 +130,16 @@ def test_calculate_rouge_1_scores_cjk_partial_overlap_and_inversion():
   assert rouge_1_score.precision == pytest.approx(1.0)
   assert rouge_1_score.recall == pytest.approx(1.0)
   assert rouge_1_score.fmeasure == pytest.approx(1.0)
+
+
+def test_response_match_score_splits_extension_b_ideographs_from_digits():
+  """An Extension B character and a number match with or without a space."""
+  actual, expected = _create_test_invocations("𠮷2026", "𠮷 2026")
+  evaluator = _create_test_rouge_evaluator(threshold=1.0)
+
+  result = evaluator.evaluate_invocations([actual], [expected])
+
+  assert result.overall_score == pytest.approx(1.0)
 
 
 def test_calculate_rouge_1_scores_mixed_language_text():
@@ -288,6 +299,9 @@ def test_is_non_spaced_script(char: str, expected: bool):
         ("中", True),
         ("ส", True),
         ("ดี"[1], True),  # Combining Mark Category Mn (Thai Vowel)
+        ("\ufe0e", False),  # Variation Selector-15 (text presentation)
+        ("\ufe0f", False),  # Variation Selector-16 (emoji presentation)
+        ("\U000e0100", False),  # Variation Selector-17 (Supplement)
         (" ", False),
         ("!", False),
     ],
@@ -295,6 +309,23 @@ def test_is_non_spaced_script(char: str, expected: bool):
 def test_is_word_char(char: str, expected: bool):
   """Tests _is_word_char helper for alphanumerics and combining marks."""
   assert _is_word_char(char) == expected
+
+
+@pytest.mark.parametrize(
+    "char, expected",
+    [
+        ("\ufe00", True),
+        ("\ufe0e", True),
+        ("\ufe0f", True),
+        ("\U000e0100", True),
+        ("\U000e01ef", True),
+        ("a", False),
+        ("ดี"[1], False),
+    ],
+)
+def test_is_variation_selector(char: str, expected: bool):
+  """Tests _is_variation_selector for standard and supplement ranges."""
+  assert _is_variation_selector(char) == expected
 
 
 @pytest.mark.parametrize(
@@ -466,3 +497,43 @@ def test_rouge_evaluator_ignores_thought_parts():
   evaluation_result = rouge_evaluator.evaluate_invocations([actual], [expected])
 
   assert evaluation_result.overall_score == pytest.approx(1.0)
+
+
+@pytest.mark.parametrize(
+    "candidate, reference",
+    [
+        pytest.param("\u2716\ufe0f", "\u2714\ufe0f", id="cross-vs-check-emoji"),
+        pytest.param("\u2716\ufe0e", "\u2714\ufe0e", id="cross-vs-check-text"),
+        pytest.param("\u2716", "\u2714", id="cross-vs-check-plain"),
+        pytest.param("#\ufe0f\u20e3", "*\ufe0f\u20e3", id="keycap-symbols"),
+        pytest.param("1\ufe0f\u20e3", "2\ufe0f\u20e3", id="keycap-digits"),
+        pytest.param(
+            "No \u2716\ufe0f", "Yes \u2714\ufe0f", id="words-with-emoji-marks"
+        ),
+    ],
+)
+def test_rouge_evaluator_does_not_match_distinct_symbols_by_variation_selector(
+    candidate: str, reference: str
+):
+  """Distinct non-word symbols with variation selectors must not match."""
+  rouge_evaluator = _create_test_rouge_evaluator(threshold=1.0)
+  actual, expected = _create_test_invocations(candidate, reference)
+
+  evaluation_result = rouge_evaluator.evaluate_invocations([actual], [expected])
+
+  assert evaluation_result.overall_score == pytest.approx(0.0)
+  assert evaluation_result.overall_eval_status == EvalStatus.FAILED
+
+
+def test_unicode_aware_tokenizer_drops_variation_selectors_and_orphaned_marks():
+  """Variation selectors and orphaned marks produce no synthetic tokens."""
+  tokenizer = _UnicodeAwareTokenizer(use_stemmer=True)
+
+  assert tokenizer.tokenize("\u2716\ufe0f") == []
+  assert tokenizer.tokenize("\u2714\ufe0f") == []
+  assert tokenizer.tokenize("#\ufe0f\u20e3") == []
+  assert tokenizer.tokenize(" \u0301") == []
+  assert tokenizer.tokenize("\u0e35\u0e14\u0e35") == ["\u0e14\u0e35"]
+  assert tokenizer.tokenize(" \u3099") == []
+  assert tokenizer.tokenize("ดี\ufe0e") == ["ดี"]
+  assert tokenizer.tokenize("Yes \u2714\ufe0f") == ["yes"]

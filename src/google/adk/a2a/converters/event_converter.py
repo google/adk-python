@@ -42,6 +42,7 @@ from .part_converter import convert_genai_part_to_a2a_part
 from .part_converter import GenAIPartToA2APartConverter
 from .utils import _get_adk_metadata_key
 from .utils import _is_failed_status
+from .utils import A2A_CLIENT_ERROR_CODE
 from .utils import A2A_TASK_FAILED_ERROR_CODE
 from .utils import A2A_TASK_FAILED_ERROR_MESSAGE
 
@@ -63,7 +64,10 @@ def _extract_text_from_event(event: Event) -> str:
 
 def _mark_a2a_task_failed(event: Event) -> Event:
   """Marks an event produced from a failed A2A task."""
-  if not event.error_code:
+  if not event.error_code or event.error_code == A2A_CLIENT_ERROR_CODE:
+    # A2A_CLIENT_ERROR describes a failure on the caller's own client hop, so a
+    # relayed one from a remote agent's nested hop is a remote task failure to
+    # this caller.
     event.error_code = A2A_TASK_FAILED_ERROR_CODE
   if not event.error_message:
     event.error_message = (
@@ -575,6 +579,12 @@ def _create_status_update_event(
   )
 
 
+def _has_session_delta(event: Event) -> bool:
+  """Returns whether the event changes session state or artifacts."""
+  actions = event.actions
+  return bool(actions and (actions.state_delta or actions.artifact_delta))
+
+
 def convert_event_to_a2a_events(
     event: Event,
     invocation_context: InvocationContext,
@@ -626,6 +636,19 @@ def convert_event_to_a2a_events(
           message, invocation_context, event, task_id, context_id
       )
       a2a_events.append(running_event)
+    elif not a2a_events and _has_session_delta(event):
+      # An event with no content can still change state or save an artifact
+      # (e.g. an agent callback or the built-in code executor). Report it as a
+      # working update so after_event interceptors and the client see it.
+      a2a_events.append(
+          _compat.make_task_status_update_event(
+              task_id=task_id,
+              context_id=context_id,
+              status=_compat.make_task_status(_compat.TS_WORKING),
+              final=False,
+              metadata=_get_context_metadata(event, invocation_context),
+          )
+      )
 
   except Exception as e:
     logger.error("Failed to convert event to A2A events: %s", e)

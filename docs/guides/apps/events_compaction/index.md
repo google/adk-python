@@ -100,6 +100,11 @@ The following rules about the range affect what ends up in a summary:
     is waiting for the user to confirm it or to provide a credential stays out
     of the summary, together with every event after it, until the call
     completes.
+*   ADK never passes the summarizer the events a generator tool, a `NodeTool`
+    or a single-turn sub-agent publishes on its `{tool_name}@{function_call_id}`
+    sub-branch. Prompt building leaves those events out, so a summary does not
+    carry them to the model either; the model still sees the tool's
+    `FunctionResponse`.
 
 Compaction adds work to the turn that triggers it. ADK compacts inside the
 `run_async` generator after it yields the last event of the turn, so your
