@@ -472,6 +472,65 @@ class TestOriginCheckMiddleware:
     assert status == 200
     assert reached
 
+  @pytest.mark.parametrize(
+      ("origin", "extra_headers"),
+      [
+          ("http://evil.example", [(b"x-forwarded-host", b"evil.example")]),
+          (
+              "http://evil.example",
+              [(b"forwarded", b"proto=http;host=evil.example")],
+          ),
+          (
+              "https://evil.example",
+              [(b"forwarded", b"proto=https;host=evil.example")],
+          ),
+          (
+              "https://evil.example",
+              [
+                  (b"x-forwarded-host", b"evil.example"),
+                  (b"x-forwarded-proto", b"https"),
+              ],
+          ),
+          (
+              "https://my-service.run.app",
+              [(b"x-forwarded-proto", b"https")],
+          ),
+      ],
+  )
+  def test_forwarded_headers_cannot_forge_request_origin(
+      self, origin: str, extra_headers: list[tuple[bytes, bytes]]
+  ):
+    """Regression (#8904): forwarding headers must not spoof same-origin."""
+    status, reached = self._call(
+        _make_http_scope(
+            method="POST",
+            host_header="my-service.run.app",
+            origin=origin,
+            extra_headers=extra_headers,
+        ),
+        bind_host="0.0.0.0",
+    )
+    assert status == 403
+    assert not reached
+
+  def test_websocket_forwarded_headers_cannot_forge_request_origin(self):
+    """Regression (#8904): WebSocket origin check ignores forwarding headers."""
+    ws_scope = _make_http_scope(
+        server_host="0.0.0.0",
+        host_header="my-service.run.app",
+        extra_headers=[(b"x-forwarded-host", b"evil.example")],
+    )
+    ws_scope["type"] = "websocket"
+    ws_scope["scheme"] = "ws"
+    assert not _is_request_origin_allowed(
+        origin="http://evil.example",
+        scope=ws_scope,
+        allowed_literal_origins=[],
+        allowed_origin_regex=None,
+        has_configured_allowed_origins=False,
+        bind_host="0.0.0.0",
+    )
+
   def test_non_http_scope_is_passed_through(self):
     """Lifespan messages are not requests and carry nothing to validate."""
     scope = _make_http_scope(host_header="evil.com:8000")
