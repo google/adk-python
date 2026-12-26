@@ -44,6 +44,25 @@ def _detect_line_ending(text: str) -> str | None:
   return '\r\n' if crlf > lf else '\n'
 
 
+_LINE_ENDING_RE = re.compile(r'\r\n|\n')
+
+
+def _match_line_endings(new_string: str, matched: str, content: str) -> str:
+  """Adapts `new_string` line endings to the file, changing them only if needed.
+
+  A replacement whose line endings already match the matched text, in the same
+  order, is returned unchanged. This keeps no-op edits byte-identical and
+  preserves mixed line endings. Otherwise the line endings are converted to the
+  dominant style of the matched text, falling back to the whole file.
+  """
+  if _LINE_ENDING_RE.findall(new_string) == _LINE_ENDING_RE.findall(matched):
+    return new_string
+  line_ending = _detect_line_ending(matched) or _detect_line_ending(content)
+  if line_ending is None:
+    return new_string
+  return _LINE_ENDING_RE.sub(line_ending, new_string)
+
+
 class EditFileTool(BaseTool):
   """Perform a surgical text replacement in an existing file."""
 
@@ -162,14 +181,7 @@ class EditFileTool(BaseTool):
       }
 
     match = re.search(pattern, content)
-    # Prefer the line ending of the matched text; fall back to the whole file
-    # when the match is a single line.
-    line_ending = _detect_line_ending(match.group(0)) or _detect_line_ending(
-        content
-    )
-    if line_ending is not None:
-      new_string = new_string.replace('\r\n', '\n').replace('\n', line_ending)
-
+    new_string = _match_line_endings(new_string, match.group(0), content)
     new_content = content[: match.start()] + new_string + content[match.end() :]
     data = new_content.encode('utf-8', errors='surrogateescape')
     try:
