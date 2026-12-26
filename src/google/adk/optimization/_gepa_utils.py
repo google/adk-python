@@ -65,6 +65,15 @@ def _message_text(content: Any) -> str:
   )
 
 
+def _is_text_part(part: Any) -> bool:
+  """Returns whether a Part carries text and nothing else."""
+  return (
+      isinstance(part, genai_types.Part)
+      and part.text is not None
+      and set(part.model_dump(exclude_none=True)) == {"text"}
+  )
+
+
 def _prompt_request(
     prompt: GEPAPrompt,
     config: genai_types.GenerateContentConfig,
@@ -112,10 +121,23 @@ def _prompt_request(
     elif isinstance(existing, list):
       config = config.model_copy(deep=True)
       config.system_instruction = [*existing, *system_texts]
+    elif isinstance(existing, genai_types.Content) and existing.parts and all(
+        _is_text_part(part) for part in existing.parts
+    ):
+      config = config.model_copy(deep=True)
+      config.system_instruction.parts.append(
+          genai_types.Part(text="\n\n".join(system_texts))
+      )
+    elif _is_text_part(existing):
+      config = config.model_copy(deep=True)
+      config.system_instruction = [
+          config.system_instruction,
+          "\n\n".join(system_texts),
+      ]
     else:
-      # A Content, Part, or File system instruction cannot be merged with
-      # text without losing it, so keep the GEPA system text as a leading
-      # user turn instead.
+      # A non-text Content, Part, or File system instruction cannot be
+      # merged with text without losing it, so keep the GEPA system text
+      # as a leading user turn instead.
       contents.insert(
           0,
           genai_types.Content(

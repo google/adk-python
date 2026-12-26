@@ -88,6 +88,81 @@ async def test_chat_message_prompt_preserves_roles_and_system_text():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "existing",
+    [
+        genai_types.Content(parts=[genai_types.Part(text="Base.")]),
+        genai_types.Content(
+            parts=[
+                genai_types.Part(text="Base."),
+                genai_types.Part(text="Be exact."),
+            ]
+        ),
+        genai_types.Part(text="Base."),
+    ],
+)
+async def test_text_system_instruction_keeps_system_role(existing):
+  llm = _FakeLlm()
+  config = genai_types.GenerateContentConfig(system_instruction=existing)
+
+  await generate_reflection_response(
+      llm=llm,
+      model="model",
+      config=config,
+      prompt=[
+          {"role": "system", "content": "Be terse."},
+          {"role": "developer", "content": "Be kind."},
+          {"role": "user", "content": "Improve it."},
+      ],
+  )
+
+  assert _texts(llm.requests[0]) == [("user", ["Improve it."])]
+  merged = llm.requests[0].config.system_instruction
+  if isinstance(merged, genai_types.Content):
+    assert [part.text for part in merged.parts] == [
+        part.text
+        for part in (
+            existing.parts if isinstance(existing, genai_types.Content) else [existing]
+        )
+    ] + ["Be terse.\n\nBe kind."]
+  else:
+    assert merged == [existing, "Be terse.\n\nBe kind."]
+  # Shared config unchanged (no accumulation across calls).
+  assert config.system_instruction == existing
+  if isinstance(existing, genai_types.Content):
+    assert len(config.system_instruction.parts) == len(existing.parts)
+
+
+@pytest.mark.asyncio
+async def test_non_text_system_instruction_keeps_fallback_turn():
+  llm = _FakeLlm()
+  existing = genai_types.Content(
+      parts=[
+          genai_types.Part(
+              inline_data=genai_types.Blob(data=b"x", mime_type="image/png")
+          )
+      ]
+  )
+  config = genai_types.GenerateContentConfig(system_instruction=existing)
+
+  await generate_reflection_response(
+      llm=llm,
+      model="model",
+      config=config,
+      prompt=[
+          {"role": "developer", "content": "Be terse."},
+          {"role": "user", "content": "Improve it."},
+      ],
+  )
+
+  assert _texts(llm.requests[0]) == [
+      ("user", ["Be terse."]),
+      ("user", ["Improve it."]),
+  ]
+  assert llm.requests[0].config.system_instruction == existing
+
+
+@pytest.mark.asyncio
 async def test_system_only_prompt_still_sends_a_turn():
   llm = _FakeLlm()
 
