@@ -591,6 +591,51 @@ class TestScanNodeEvents:
           events, "/wf@1", invocation_id="test_id", group_by_direct_child=True
       )
 
+  @pytest.mark.parametrize(
+      "reply_id, expected",
+      [
+          ("resp-42", {"int-1": "42", "int-2": 42}),
+          ("int-2", {"int-2": 42}),
+      ],
+  )
+  def test_scan_nested_reply_uses_only_the_matched_schemas(
+      self, reply_id, expected
+  ):
+    """A direct match wins, otherwise each ancestor decodes its own answer."""
+    child = create_request_input_event(
+        RequestInput(interrupt_id="int-2", response_schema={"type": "integer"})
+    )
+    child.node_info = NodeInfo(path="/wf@1/node_a@1/child@2")
+    child.invocation_id = "test_id"
+    reply = self._user_reply("42")
+    reply.branch = "wf@1.node_a@int-1.child@int-2"
+    reply.content.parts[0].function_response.id = reply_id
+    events = [
+        self._interrupt_event("node_a@1", {"type": "string"}),
+        child,
+        reply,
+    ]
+
+    results = _reconstruct_node_states(
+        events, "/wf@1", invocation_id="test_id", group_by_direct_child=True
+    )
+
+    assert results["node_a@1"].resolved_responses == expected
+
+  def test_scan_branch_reply_rejects_invalid_answer_for_waiting_interrupt(self):
+    """A branch-routed answer must satisfy the original request's schema."""
+    events = [
+        self._interrupt_event("node_a@1", {"type": "integer"}),
+        self._user_reply("invalid", "wf@1.node_a@int-1"),
+    ]
+
+    with pytest.raises(
+        WorkflowDataError, match="Validation failed for interrupt int-1"
+    ):
+      _reconstruct_node_states(
+          events, "/wf@1", invocation_id="test_id", group_by_direct_child=True
+      )
+
   def test_scan_resolves_by_branch_run_id_not_substring(self):
     # The branch is a dot-joined `name@run_id` path. Matching an interrupt id
     # against it as a substring resolves any id contained in the one the branch
