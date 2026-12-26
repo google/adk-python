@@ -823,3 +823,69 @@ class TestLocalEvalSetsManager:
       local_eval_sets_manager.delete_eval_case(
           app_name, eval_set_id, eval_case_id
       )
+
+
+  def test_local_eval_sets_manager_update_persists_appended_tool_uses(
+      self, local_eval_sets_manager
+  ):
+    """In-place appends to a default list survive an update round-trip."""
+    app_name = "test_app"
+    eval_set_id = "test_eval_set"
+    local_eval_sets_manager.create_eval_set(app_name, eval_set_id)
+    query = genai_types.Content(
+        role="user", parts=[genai_types.Part(text="Check stock")]
+    )
+    turn = Invocation(
+        user_content=query, intermediate_data=IntermediateData()
+    )
+    local_eval_sets_manager.add_eval_case(
+        app_name, eval_set_id, EvalCase(eval_id="item", conversation=[turn])
+    )
+
+    loaded = local_eval_sets_manager.get_eval_case(
+        app_name, eval_set_id, "item"
+    )
+    data = loaded.conversation[0].intermediate_data
+    data.tool_uses.append(
+        genai_types.FunctionCall(name="check_stock", args={"sku": "A"})
+    )
+    local_eval_sets_manager.update_eval_case(app_name, eval_set_id, loaded)
+
+    reloaded = local_eval_sets_manager.get_eval_case(
+        app_name, eval_set_id, "item"
+    )
+    tool_uses = reloaded.conversation[0].intermediate_data.tool_uses
+    assert [call.name for call in tool_uses] == ["check_stock"]
+
+  def test_local_eval_sets_manager_update_persists_appended_invocation(
+      self, local_eval_sets_manager
+  ):
+    """In-place appends to the conversation list survive an update too."""
+    app_name = "test_app"
+    eval_set_id = "test_eval_set"
+    local_eval_sets_manager.create_eval_set(app_name, eval_set_id)
+    query = genai_types.Content(
+        role="user", parts=[genai_types.Part(text="First")]
+    )
+    turn = Invocation(user_content=query)
+    local_eval_sets_manager.add_eval_case(
+        app_name, eval_set_id, EvalCase(eval_id="item", conversation=[turn])
+    )
+
+    loaded = local_eval_sets_manager.get_eval_case(
+        app_name, eval_set_id, "item"
+    )
+    follow_up = genai_types.Content(
+        role="user", parts=[genai_types.Part(text="Second")]
+    )
+    loaded.conversation.append(Invocation(user_content=follow_up))
+    local_eval_sets_manager.update_eval_case(app_name, eval_set_id, loaded)
+
+    reloaded = local_eval_sets_manager.get_eval_case(
+        app_name, eval_set_id, "item"
+    )
+    assert len(reloaded.conversation) == 2
+    texts = [
+        inv.user_content.parts[0].text for inv in reloaded.conversation
+    ]
+    assert texts == ["First", "Second"]
