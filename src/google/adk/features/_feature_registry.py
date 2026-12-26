@@ -49,6 +49,7 @@ class FeatureName(str, Enum):
   ELEVEN_LABS = "ELEVEN_LABS"
   OPENSANDBOX_ENVIRONMENT = "OPENSANDBOX_ENVIRONMENT"
   ENVIRONMENT_SIMULATION = "ENVIRONMENT_SIMULATION"
+  ESCALATING_MODEL = "ESCALATING_MODEL"
   EVENTARC_TOOL_CONFIG = "EVENTARC_TOOL_CONFIG"
   EVENTARC_TOOLSET = "EVENTARC_TOOLSET"
   FALLBACK_MODEL = "FALLBACK_MODEL"
@@ -196,6 +197,9 @@ _FEATURE_REGISTRY: dict[FeatureName, FeatureConfig] = {
     ),
     FeatureName.ENVIRONMENT_SIMULATION: FeatureConfig(
         FeatureStage.STABLE, default_on=True
+    ),
+    FeatureName.ESCALATING_MODEL: FeatureConfig(
+        FeatureStage.EXPERIMENTAL, default_on=True
     ),
     FeatureName.EVENTARC_TOOL_CONFIG: FeatureConfig(
         FeatureStage.STABLE, default_on=True

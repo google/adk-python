@@ -31,6 +31,7 @@ if TYPE_CHECKING:
   from google.adk.integrations.oci._oci_genai_llm import OCIGenAILlm
   from google.adk.integrations.openai import OpenAILlm
 
+  from ._escalating_model import EscalatingModel
   from ._fallback_model import FallbackModel
   from .anthropic_llm import AnthropicGenerateContentConfig
   from .anthropic_llm import Claude
@@ -45,6 +46,7 @@ __all__ = [
     'ApigeeLlm',
     'BaseLlm',
     'Claude',
+    'EscalatingModel',
     'FallbackModel',
     'Gemini',
     'Gemma',
@@ -125,6 +127,7 @@ for _name, (_patterns, _module) in _LAZY_PROVIDERS.items():
 
 _OTHER_LAZY_IMPORTS: dict[str, str] = {
     'AnthropicGenerateContentConfig': 'anthropic_llm',
+    'EscalatingModel': '_escalating_model',
     'FallbackModel': '_fallback_model',
 }
 
