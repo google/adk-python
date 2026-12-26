@@ -502,8 +502,8 @@ def split_reasoning_tokens(
   shape keeps the candidate and thought counts disjoint, and telemetry sums the
   two into output tokens. Returns ``(candidates, thoughts)``. Reasoning is
   capped at the output count, so the candidate count stays non-negative even if
-  the two counters disagree, as in ``AnthropicLlm``. Negative counts are read
-  as zero. When either count is missing, both are returned unchanged.
+  the two counters disagree. Negative counts are read as zero. When either count
+  is missing, both are returned unchanged.
   """
   if not isinstance(output_tokens, int) or not isinstance(
       reasoning_tokens, int
