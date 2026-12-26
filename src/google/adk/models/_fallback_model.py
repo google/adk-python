@@ -62,7 +62,7 @@ def _model_name(entry: str | BaseLlm) -> str:
 
 def _release_unsettled_probes(
     tracker: CircuitBreakerTracker | None,
-    unsettled: dict[int, bool],
+    unsettled: dict[int, int | None],
     *,
     exclude_index: int | None = None,
 ) -> None:
@@ -72,8 +72,10 @@ def _release_unsettled_probes(
   for index in list(unsettled):
     if index == exclude_index:
       continue
-    is_probe = unsettled.pop(index)
-    tracker.release_probe(index, is_probe=is_probe)
+    probe_generation = unsettled.pop(index)
+    tracker.release_probe(
+        index, is_probe=True, probe_generation=probe_generation
+    )
 
 
 _SNAPSHOT_PRIVATE = (
@@ -434,15 +436,21 @@ class FallbackModel(BaseLlm):
     """
     tracker = self._circuit_tracker
     candidates = (
-        tracker.acquire_candidates(len(self.models))
+        tracker.acquire_attempts(len(self.models))
         if tracker is not None
-        else [(index, False) for index in range(len(self.models))]
+        else [(index, False, None) for index in range(len(self.models))]
     )
     last_position = len(candidates) - 1
-    unsettled = {index: is_probe for index, is_probe in candidates if is_probe}
+    unsettled: dict[int, int | None] = {
+        index: generation
+        for index, is_probe, generation in candidates
+        if is_probe
+    }
 
     try:
-      for position, (index, is_probe) in enumerate(candidates):
+      for position, (index, is_probe, probe_generation) in enumerate(
+          candidates
+      ):
         # Outside the try on purpose: a delegate that cannot even be built is
         # a configuration error, and should be loud rather than fallen back
         # from.
@@ -477,7 +485,9 @@ class FallbackModel(BaseLlm):
                 )
               yield llm_response
           if tracker is not None:
-            tracker.record_success(index, is_probe=is_probe)
+            tracker.record_success(
+                index, is_probe=is_probe, probe_generation=probe_generation
+            )
             unsettled.pop(index, None)
             _release_unsettled_probes(tracker, unsettled)
           return
@@ -494,13 +504,17 @@ class FallbackModel(BaseLlm):
                 and is_probe
                 and self._should_fall_back(error)
             ):
-              tracker.record_failure(index, is_probe=True)
+              tracker.record_failure(
+                  index, is_probe=True, probe_generation=probe_generation
+              )
               unsettled.pop(index, None)
             raise
           if not self._should_fall_back(error):
             raise
           if tracker is not None:
-            tracker.record_failure(index, is_probe=is_probe)
+            tracker.record_failure(
+                index, is_probe=is_probe, probe_generation=probe_generation
+            )
             unsettled.pop(index, None)
           # Non-None from here on: `_should_fall_back` matched it against
           # `retriable_status_codes`.
@@ -554,25 +568,31 @@ class FallbackModel(BaseLlm):
     """
     if _resumption_handle(llm_request) is not None:
       active_tracker: CircuitBreakerTracker | None = None
-      candidates = [
-          (index, False) for index in self._candidate_indexes(llm_request)
+      candidates: list[tuple[int, bool, int | None]] = [
+          (index, False, None) for index in self._candidate_indexes(llm_request)
       ]
     else:
       active_tracker = self._circuit_tracker
       candidates = (
-          active_tracker.acquire_candidates(len(self.models))
+          active_tracker.acquire_attempts(len(self.models))
           if active_tracker is not None
-          else [(index, False) for index in range(len(self.models))]
+          else [(index, False, None) for index in range(len(self.models))]
       )
     last_position = len(candidates) - 1
-    unsettled = {index: is_probe for index, is_probe in candidates if is_probe}
+    unsettled: dict[int, int | None] = {
+        index: generation
+        for index, is_probe, generation in candidates
+        if is_probe
+    }
 
     # The stack closes whichever connection was opened, on the normal path and
     # on one carrying an exception out of the caller's `async with` body. A
     # model that failed to connect registered nothing, so it needs no cleanup.
     try:
       async with AsyncExitStack() as stack:
-        for position, (index, is_probe) in enumerate(candidates):
+        for position, (index, is_probe, probe_generation) in enumerate(
+            candidates
+        ):
           delegate = self._delegate(self.models[index])
           # Connecting edits the request as much as a turn does — Gemini writes
           # speech_config, system_instruction, tools, thinking_config,
@@ -595,7 +615,9 @@ class FallbackModel(BaseLlm):
             if not self._should_fall_back(error):
               raise
             if active_tracker is not None:
-              active_tracker.record_failure(index, is_probe=is_probe)
+              active_tracker.record_failure(
+                  index, is_probe=is_probe, probe_generation=probe_generation
+              )
               unsettled.pop(index, None)
             if position == last_position:
               raise
@@ -609,7 +631,9 @@ class FallbackModel(BaseLlm):
               pristine.restore(llm_request)
             continue
           if active_tracker is not None:
-            active_tracker.record_success(index, is_probe=is_probe)
+            active_tracker.record_success(
+                index, is_probe=is_probe, probe_generation=probe_generation
+            )
             unsettled.pop(index, None)
             _release_unsettled_probes(active_tracker, unsettled)
           self._remember_live_owner(llm_request, index)

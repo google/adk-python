@@ -1819,3 +1819,315 @@ def test_circuit_breaker_tracker_thread_safety():
   snaps = tracker.snapshots(['m0', 'm1', 'm2'])
   assert all(snap.in_flight_probes == 0 for snap in snaps)
 
+
+def test_late_probe_success_does_not_cancel_newer_cooldown(
+    monkeypatch: pytest.MonkeyPatch,
+):
+  """A late half-open probe success while OPEN releases slot without closing."""
+  now = 0.0
+  monkeypatch.setattr(
+      'google.adk.models._circuit_breaker.time.monotonic', lambda: now
+  )
+  tracker = CircuitBreakerTracker(
+      CircuitBreakerConfig(
+          failure_threshold=1,
+          recovery_timeout_seconds=30.0,
+          half_open_max_probes=2,
+      )
+  )
+  tracker.record_failure(0, is_probe=False)
+
+  now = 31.0
+  assert tracker.acquire_candidates(2) == [(0, True), (1, False)]
+  assert tracker.acquire_candidates(2) == [(0, True), (1, False)]
+
+  now = 32.0
+  tracker.record_failure(0, is_probe=True)
+  assert (
+      tracker.snapshots(['primary', 'backup'])[0].open_until_monotonic == 62.0
+  )
+
+  now = 33.0
+  tracker.record_success(0, is_probe=True)
+
+  primary = tracker.snapshots(['primary', 'backup'])[0]
+  assert primary.state == CircuitState.OPEN
+  assert primary.open_until_monotonic == 62.0
+  assert primary.in_flight_probes == 0
+  assert tracker.acquire_candidates(2) == [(1, False)]
+
+
+def test_late_probe_failure_does_not_extend_newer_cooldown(
+    monkeypatch: pytest.MonkeyPatch,
+):
+  """A late half-open probe failure while OPEN does not bump failures/expiry."""
+  now = 0.0
+  monkeypatch.setattr(
+      'google.adk.models._circuit_breaker.time.monotonic', lambda: now
+  )
+  tracker = CircuitBreakerTracker(
+      CircuitBreakerConfig(
+          failure_threshold=1,
+          recovery_timeout_seconds=30.0,
+          half_open_max_probes=2,
+      )
+  )
+  tracker.record_failure(0, is_probe=False)
+
+  now = 31.0
+  assert tracker.acquire_candidates(2) == [(0, True), (1, False)]
+  assert tracker.acquire_candidates(2) == [(0, True), (1, False)]
+
+  now = 32.0
+  tracker.record_failure(0, is_probe=True)
+
+  now = 35.0
+  tracker.record_failure(0, is_probe=True)
+
+  primary = tracker.snapshots(['primary', 'backup'])[0]
+  assert primary.state == CircuitState.OPEN
+  assert primary.open_until_monotonic == 62.0
+  assert primary.consecutive_failures == 2
+  assert primary.in_flight_probes == 0
+
+
+def test_late_probe_success_after_close_preserves_new_failure_count(
+    monkeypatch: pytest.MonkeyPatch,
+):
+  """A late probe success after circuit closed does not reset new failures."""
+  now = 0.0
+  monkeypatch.setattr(
+      'google.adk.models._circuit_breaker.time.monotonic', lambda: now
+  )
+  tracker = CircuitBreakerTracker(
+      CircuitBreakerConfig(
+          failure_threshold=2,
+          recovery_timeout_seconds=10.0,
+          half_open_max_probes=2,
+      )
+  )
+  tracker.record_failure(0, is_probe=False)
+  tracker.record_failure(0, is_probe=False)
+
+  now = 10.0
+  assert tracker.acquire_candidates(2) == [(0, True), (1, False)]
+  assert tracker.acquire_candidates(2) == [(0, True), (1, False)]
+
+  tracker.record_success(0, is_probe=True)
+  tracker.record_failure(0, is_probe=False)
+  tracker.record_success(0, is_probe=True)
+
+  primary = tracker.snapshots(['primary', 'backup'])[0]
+  assert primary.state == CircuitState.CLOSED
+  assert primary.consecutive_failures == 1
+  assert primary.in_flight_probes == 0
+
+
+@pytest.mark.parametrize('stale_outcome', ['success', 'failure'])
+def test_stale_probe_from_prior_half_open_window_ignored(
+    monkeypatch: pytest.MonkeyPatch, stale_outcome: str
+):
+  """A probe from an older HALF_OPEN window cannot mutate a newer window."""
+  now = 0.0
+  monkeypatch.setattr(
+      'google.adk.models._circuit_breaker.time.monotonic', lambda: now
+  )
+  tracker = CircuitBreakerTracker(
+      CircuitBreakerConfig(
+          failure_threshold=1,
+          recovery_timeout_seconds=30.0,
+          half_open_max_probes=2,
+      )
+  )
+  tracker.record_failure(0, is_probe=False)
+
+  # Window 1 at t=31: acquire probe1 and probe2.
+  now = 31.0
+  _, _, gen1 = tracker.acquire_attempts(2)[0]
+  _, _, gen2 = tracker.acquire_attempts(2)[0]
+  assert gen1 == gen2
+
+  # Probe 1 fails at t=32 -> OPEN until t=62.
+  now = 32.0
+  tracker.record_failure(0, is_probe=True, probe_generation=gen1)
+
+  # Window 2 at t=63: acquire probe3 while stale probe2 is still in flight.
+  now = 63.0
+  _, _, gen3 = tracker.acquire_attempts(2)[0]
+  assert gen3 != gen2
+  assert tracker.snapshots(['primary', 'backup'])[0].in_flight_probes == 2
+
+  # Stale probe2 returns during window 2: releases slot, leaves window 2 alone.
+  now = 64.0
+  if stale_outcome == 'success':
+    tracker.record_success(0, is_probe=True, probe_generation=gen2)
+  else:
+    tracker.record_failure(0, is_probe=True, probe_generation=gen2)
+
+  snap = tracker.snapshots(['primary', 'backup'])[0]
+  assert snap.state == CircuitState.HALF_OPEN
+  assert snap.consecutive_successes == 0
+  assert snap.in_flight_probes == 1
+
+  # Window 2's own probe still closes the circuit cleanly.
+  tracker.record_success(0, is_probe=True, probe_generation=gen3)
+  snap = tracker.snapshots(['primary', 'backup'])[0]
+  assert snap.state == CircuitState.CLOSED
+  assert snap.in_flight_probes == 0
+
+
+async def test_fallback_model_late_probe_after_reset_does_not_affect_new_probe(
+    monkeypatch: pytest.MonkeyPatch,
+):
+  """A probe in flight across reset_circuits() does not corrupt a new probe."""
+  now = 0.0
+  monkeypatch.setattr(
+      'google.adk.models._circuit_breaker.time.monotonic', lambda: now
+  )
+  stale_started = asyncio.Event()
+  release_stale = asyncio.Event()
+  fresh_started = asyncio.Event()
+  release_fresh = asyncio.Event()
+  call_count = 0
+
+  class _GatedLlm(_FakeLlm):
+
+    async def generate_content_async(
+        self, llm_request: LlmRequest, stream: bool = False
+    ) -> AsyncGenerator[LlmResponse, None]:
+      nonlocal call_count
+      self.seen_request_models.append(llm_request.model)
+      call_count += 1
+      if call_count == 1:
+        raise _rate_limited()
+      if call_count == 2:
+        stale_started.set()
+        await release_stale.wait()
+        raise _rate_limited()
+      fresh_started.set()
+      await release_fresh.wait()
+      yield self._response()
+
+  primary = _GatedLlm(model='primary')
+  backup = _FakeLlm(model='backup')
+  fallback = FallbackModel(
+      models=[primary, backup],
+      circuit_breaker=CircuitBreakerConfig(
+          failure_threshold=1, recovery_timeout_seconds=10.0
+      ),
+  )
+
+  # Call 1 opens primary.
+  await _collect(fallback, _request())
+  assert fallback.circuit_states()[0].state == CircuitState.OPEN
+
+  # Call 2 starts a HALF_OPEN probe and pauses.
+  now = 10.0
+  stale_task = asyncio.create_task(_collect(fallback, _request()))
+  await stale_started.wait()
+  assert fallback.circuit_states()[0].in_flight_probes == 1
+
+  # Reset circuits, open again, and start a fresh probe.
+  fallback.reset_circuits()
+  assert fallback.circuit_states()[0].state == CircuitState.CLOSED
+  call_count = 0
+  await _collect(fallback, _request())
+  now = 20.0
+  call_count = 2
+  fresh_task = asyncio.create_task(_collect(fallback, _request()))
+  await fresh_started.wait()
+  assert fallback.circuit_states()[0].in_flight_probes == 1
+
+  # Stale probe fails while fresh probe is in flight: must leave fresh alone.
+  release_stale.set()
+  await stale_task
+  mid = fallback.circuit_states()[0]
+  assert mid.state == CircuitState.HALF_OPEN
+  assert mid.in_flight_probes == 1
+
+  # Fresh probe finishes and closes the circuit cleanly.
+  release_fresh.set()
+  await fresh_task
+  end = fallback.circuit_states()[0]
+  assert end.state == CircuitState.CLOSED
+  assert end.in_flight_probes == 0
+
+
+async def test_fallback_model_late_probe_success_keeps_newer_cooldown(
+    monkeypatch: pytest.MonkeyPatch,
+):
+  """Two concurrent HALF_OPEN probes: failure keeps cooldown on late success."""
+  now = 0.0
+  monkeypatch.setattr(
+      'google.adk.models._circuit_breaker.time.monotonic', lambda: now
+  )
+  both_started = asyncio.Event()
+  allow_fail = asyncio.Event()
+  allow_succeed = asyncio.Event()
+  attempts = 0
+
+  class _ConcurrentProbeLlm(_FakeLlm):
+
+    async def generate_content_async(
+        self, llm_request: LlmRequest, stream: bool = False
+    ) -> AsyncGenerator[LlmResponse, None]:
+      nonlocal attempts
+      self.seen_request_models.append(llm_request.model)
+      attempts += 1
+      current = attempts
+      if current == 1:
+        raise _rate_limited()
+      if current == 3:
+        both_started.set()
+      if current == 2:
+        await allow_fail.wait()
+        raise _rate_limited()
+      await allow_succeed.wait()
+      yield self._response()
+
+  primary = _ConcurrentProbeLlm(model='primary')
+  backup = _FakeLlm(model='backup')
+  fallback = FallbackModel(
+      models=[primary, backup],
+      circuit_breaker=CircuitBreakerConfig(
+          failure_threshold=1,
+          recovery_timeout_seconds=30.0,
+          half_open_max_probes=2,
+      ),
+  )
+
+  # t=0: primary fails and opens until t=30.
+  await _collect(fallback, _request())
+  assert fallback.circuit_states()[0].open_until_monotonic == 30.0
+
+  # t=31: launch two concurrent probes.
+  now = 31.0
+  probe1 = asyncio.create_task(_collect(fallback, _request()))
+  probe2 = asyncio.create_task(_collect(fallback, _request()))
+  await both_started.wait()
+
+  # t=32: probe1 fails -> reopens until t=62.
+  now = 32.0
+  allow_fail.set()
+  await probe1
+  assert fallback.circuit_states()[0].state == CircuitState.OPEN
+  assert fallback.circuit_states()[0].open_until_monotonic == 62.0
+
+  # t=33: probe2 succeeds late -> must not clear cooldown until t=62.
+  now = 33.0
+  allow_succeed.set()
+  await probe2
+  snap = fallback.circuit_states()[0]
+  assert snap.state == CircuitState.OPEN
+  assert snap.open_until_monotonic == 62.0
+  assert snap.in_flight_probes == 0
+
+  # Next request skips primary and uses backup directly.
+  backup_before = len(backup.seen_request_models)
+  primary_before = len(primary.seen_request_models)
+  responses = await _collect(fallback, _request())
+  assert [r.content.parts[0].text for r in responses] == ['backup']
+  assert len(primary.seen_request_models) == primary_before
+  assert len(backup.seen_request_models) == backup_before + 1
+
+
