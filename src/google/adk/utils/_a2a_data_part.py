@@ -29,6 +29,19 @@ A2A_DATA_PART_START_TAG = b'<a2a_datapart_json>'
 A2A_DATA_PART_END_TAG = b'</a2a_datapart_json>'
 
 
+def _is_whole_data_part_stored() -> bool:
+  """Whether `part_converter` stores a whole `DataPart`, not only its `data`.
+
+  a2a-sdk 0.3 does and 1.x doesn't. The JSON alone can't tell them apart, since
+  an answer can have `kind` and `data` keys of its own.
+  """
+  try:
+    from ..a2a import _compat
+  except ImportError:  # No a2a-sdk, so no `DataPart` either.
+    return False
+  return not _compat.IS_A2A_V1
+
+
 def get_a2a_data(part: types.Part) -> Any:
   """Returns the value of an A2A data part, or None if `part` has no such value.
 
@@ -49,8 +62,11 @@ def get_a2a_data(part: types.Part) -> Any:
     return None
   if not isinstance(value, dict):
     return value
-  # a2a-sdk 0.3 serializes the whole `DataPart`, 1.x only its `data`.
-  if value.get('kind') == 'data' and isinstance(value.get('data'), dict):
+  if (
+      _is_whole_data_part_stored()
+      and value.get('kind') == 'data'
+      and isinstance(value.get('data'), dict)
+  ):
     value = value['data']
   # ADK Go sends a lone thought signature as data, and `{}` to clear a draft.
   return None if value.keys() <= {'thoughtSignature'} else value

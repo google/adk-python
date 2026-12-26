@@ -1747,8 +1747,6 @@ def _a2a_data_part(data: str, thought: bool | None = None) -> types.Part:
     [
         ('{"available": 7}', '{"available": 7}'),
         ('["café", false]', '["café", false]'),
-        # a2a-sdk 0.3 keeps the whole `DataPart`.
-        ('{"kind": "data", "data": {"available": 7}}', '{"available": 7}'),
         # Bookkeeping of an ADK Go peer, and a file that only looks tagged.
         ('{}', ''),
         ('{"thoughtSignature": "c2ln"}', ''),
@@ -1758,6 +1756,26 @@ def _a2a_data_part(data: str, thought: bool | None = None) -> types.Part:
 async def test_run_async_returns_a2a_data_without_text(data, expected):
   """A remote agent's JSON is the result, unless there is no answer in it."""
   assert await _run_agent_tool_with_parts([_a2a_data_part(data)]) == expected
+
+
+@mark.asyncio
+@mark.parametrize(
+    'answer',
+    [
+        {'sku': 'mug'},
+        {'kind': 'data', 'data': {'sku': 'mug'}},
+        {'kind': 'data', 'data': {'sku': 'mug'}, 'source': 'inventory'},
+    ],
+    ids=['plain', 'same_keys_as_data_part', 'extra_key'],
+)
+async def test_run_async_returns_the_whole_a2a_answer(answer):
+  """An answer that looks like a `DataPart` keeps all of its keys."""
+  from google.adk.a2a import _compat
+  from google.adk.a2a.converters.part_converter import convert_a2a_part_to_genai_part
+
+  part = convert_a2a_part_to_genai_part(_compat.make_data_part(data=answer))
+
+  assert json.loads(await _run_agent_tool_with_parts([part])) == answer
 
 
 @mark.asyncio
