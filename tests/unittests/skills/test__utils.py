@@ -86,7 +86,7 @@ Test instructions
   assert skill.resources.get_reference("ref1.md") == "ref1 content"
   assert skill.resources.get_asset("asset1.txt") == "asset1 content"
   assert skill.resources.get_script("script1.sh").src == "echo hello"
-  assert skill._uri == f"file://{skill_dir}"
+  assert skill._uri == skill_dir.as_uri()
 
 
 def _write_nested_skill(tmp_path):
