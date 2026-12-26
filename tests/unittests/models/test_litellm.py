@@ -4842,14 +4842,36 @@ def test_convert_reasoning_value_to_parts_skips_redacted_blocks():
 
 
 def test_convert_reasoning_value_to_parts_skips_empty_thinking():
-  """Blocks with empty thinking text are excluded."""
+  """Blocks with neither thinking text nor a signature are excluded."""
   thinking_blocks = [
-      {"type": "thinking", "thinking": "", "signature": "sig1"},
+      {"type": "thinking", "thinking": "", "signature": ""},
       {"type": "thinking", "thinking": "real thought", "signature": "sig2"},
   ]
   parts = _convert_reasoning_value_to_parts(thinking_blocks)
   assert len(parts) == 1
   assert parts[0].text == "real thought"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("thinking_text", ["", None])
+async def test_anthropic_empty_text_signed_thinking_round_trip(thinking_text):
+  """Signed blocks without text (display: "omitted") are replayed."""
+  parts = _convert_reasoning_value_to_parts([
+      {"type": "thinking", "thinking": thinking_text, "signature": "sig_a"},
+  ])
+  assert len(parts) == 1
+  assert parts[0].text == ""
+  assert parts[0].thought is True
+  assert parts[0].thought_signature == b"sig_a"
+
+  result = await _content_to_message_param(
+      types.Content(role="model", parts=parts + [types.Part(text="Answer")]),
+      model="vertex_ai/claude-opus-5-6",
+  )
+  assert result["thinking_blocks"] == [
+      {"type": "thinking", "thinking": "", "signature": "sig_a"},
+  ]
+  assert result["content"] == "Answer"
 
 
 def test_convert_reasoning_value_to_parts_flat_string_unchanged():
