@@ -31,6 +31,9 @@ if TYPE_CHECKING:
   from google.adk.integrations.oci._oci_genai_llm import OCIGenAILlm
   from google.adk.integrations.openai import OpenAILlm
 
+  from ._circuit_breaker import CircuitBreakerConfig
+  from ._circuit_breaker import CircuitSnapshot
+  from ._circuit_breaker import CircuitState
   from ._fallback_model import FallbackModel
   from .anthropic_llm import AnthropicGenerateContentConfig
   from .anthropic_llm import Claude
@@ -44,6 +47,9 @@ __all__ = [
     'AnthropicGenerateContentConfig',
     'ApigeeLlm',
     'BaseLlm',
+    'CircuitBreakerConfig',
+    'CircuitSnapshot',
+    'CircuitState',
     'Claude',
     'FallbackModel',
     'Gemini',
@@ -125,6 +131,9 @@ for _name, (_patterns, _module) in _LAZY_PROVIDERS.items():
 
 _OTHER_LAZY_IMPORTS: dict[str, str] = {
     'AnthropicGenerateContentConfig': 'anthropic_llm',
+    'CircuitBreakerConfig': '_circuit_breaker',
+    'CircuitSnapshot': '_circuit_breaker',
+    'CircuitState': '_circuit_breaker',
     'FallbackModel': '_fallback_model',
 }
 

@@ -136,6 +136,7 @@ point, leaving it free to fall back.
 | :--- | :--- | :--- | :--- |
 | `models` | `list[str \| BaseLlm]` | required | The models to try, in order. |
 | `retriable_status_codes` | `frozenset[int]` | `{429, 500, 502, 503, 504, 529}` | Statuses that move on to the next model. |
+| `circuit_breaker` | `CircuitBreakerConfig \| None` | `None` | Optional per-model health cooldown configuration. |
 
 `models` must hold at least one entry; an empty list is rejected at
 construction. The first entry is the primary — it is what `capabilities`
@@ -194,6 +195,51 @@ That hook is not specific to this class, so it also covers the failures a
 fallback cannot absorb: a non-retriable status, and a model that fails after
 the turn has started streaming.
 
+### Circuit-breaker cooldowns
+
+By default `FallbackModel` tries every entry from the top of `models` on every
+call. When a primary provider is down for several minutes, that adds a failing
+round-trip to every turn. Passing `circuit_breaker=CircuitBreakerConfig(...)`
+puts repeatedly failing entries on cooldown so traffic goes straight to healthy
+backups until the cooldown expires:
+
+```python
+from google.adk.models import CircuitBreakerConfig
+from google.adk.models import FallbackModel
+
+fallback = FallbackModel(
+    models=['gemini-3.1-pro-preview', 'gemini-3.5-flash'],
+    circuit_breaker=CircuitBreakerConfig(
+        failure_threshold=3,
+        recovery_timeout_seconds=30.0,
+        half_open_max_probes=1,
+        success_threshold=1,
+    ),
+)
+```
+
+| Field | Type | Default | Description |
+| :--- | :--- | :--- | :--- |
+| `failure_threshold` | `int` | `3` | Consecutive retriable failures required to open a circuit. |
+| `recovery_timeout_seconds` | `float` | `30.0` | Cooldown duration before an open circuit allows probes. |
+| `half_open_max_probes` | `int` | `1` | Maximum concurrent probe calls while half-open. |
+| `success_threshold` | `int` | `1` | Consecutive probe successes required to close the circuit. |
+
+Each entry in `models` is tracked independently by index, so two entries with
+the same model name behind different keys or regions do not share cooldown
+state. Non-retriable errors and errors without a status code do not trip a
+circuit, and a successful call resets its consecutive failure count.
+
+When every model is open or already at `half_open_max_probes`, `FallbackModel`
+falls back gracefully instead of failing without trying any model: it attempts
+entries ordered by earliest cooldown expiry (with busy half-open entries ordered
+after finite cooldowns, tie-broken by original index).
+
+Inspect or clear cooldown state at runtime with `fallback.circuit_states()`
+(returning `list[CircuitSnapshot]`) and `fallback.reset_circuits()`. On live
+connections, requests carrying a session-resumption handle are still pinned to
+their session owner and are never skipped by the circuit breaker.
+
 Live connections follow the same rule at their own boundary. `connect` tries
 each model in turn and yields the connection of the first that accepts one:
 until the connection is open nothing has crossed it, so handing the attempt to
@@ -235,6 +281,10 @@ reconnecting raises rather than guessing.
 serves the request. The request is built before any call is made, so it is
 built for the primary; keep the entries close enough in capability that one
 request suits all of them.
+
+Circuit-breaker state lives in memory on each `FallbackModel` instance, so it is
+not shared across processes and starts fresh when a new `FallbackModel` is
+constructed.
 
 ## Related samples
 
