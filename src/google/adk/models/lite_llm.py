@@ -714,9 +714,9 @@ def _convert_reasoning_value_to_parts(reasoning_value: Any) -> List[types.Part]:
       block_type = block.get("type", "")
       if block_type == "redacted":
         continue
-      thinking_text = block.get("thinking", "")
+      thinking_text = block.get("thinking") or ""
       signature = block.get("signature", "")
-      if not thinking_text:
+      if not thinking_text and not signature:
         continue
       part = types.Part(text=thinking_text, thought=True)
       if signature:
@@ -1210,7 +1210,7 @@ async def _content_to_message_param(
     if model and _is_anthropic_model(model) and reasoning_parts:
       thinking_blocks = []
       for part in reasoning_parts:
-        if part.text and part.thought_signature:
+        if part.text is not None and part.thought_signature:
           sig = part.thought_signature
           if isinstance(sig, bytes):
             sig = sig.decode("utf-8")
