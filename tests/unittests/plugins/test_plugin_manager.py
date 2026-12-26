@@ -26,7 +26,6 @@ from google.adk.agents.callback_context import CallbackContext
 from google.adk.models.llm_response import LlmResponse
 from google.adk.plugins import ChainedToolResult
 from google.adk.plugins.base_plugin import BasePlugin
-
 # Assume the following path to your modules
 # You might need to adjust this based on your project structure.
 from google.adk.plugins.plugin_manager import PluginCallbackName
@@ -739,3 +738,88 @@ async def test_after_tool_callback_wraps_exception_after_chained():
         tool_context=Mock(),
         result={"raw": True},
     )
+
+
+def test_chained_tool_result_validates_dict_payload():
+  """ChainedToolResult accepts plain dicts and rejects non-dict/nested inputs."""
+  empty = ChainedToolResult({})
+  populated = ChainedToolResult({"a": 1})
+  assert empty.result == {}
+  assert populated.result == {"a": 1}
+  assert not hasattr(populated, "__dict__")
+  with pytest.raises(AttributeError):
+    populated.result = {"b": 2}  # type: ignore[misc]
+
+  for invalid in (None, ChainedToolResult({"a": 1}), ["a"], "text", 123):
+    with pytest.raises(
+        TypeError, match=r"ChainedToolResult\.result must be a dict"
+    ):
+      ChainedToolResult(invalid)  # type: ignore[arg-type]
+
+
+@pytest.mark.asyncio
+async def test_after_tool_callback_handles_none_tool_context():
+  """run_after_tool_callback guards _callback_scope when tool_context is None."""
+  seen: list[tuple[str, dict[str, object]]] = []
+
+  class _ChainPlugin(BasePlugin):
+
+    async def after_tool_callback(
+        self, *, tool, tool_args, tool_context, result
+    ):
+      del tool, tool_args, tool_context
+      seen.append((self.name, dict(result)))
+      return ChainedToolResult({**result, "chained": True})
+
+  class _ObserverPlugin(BasePlugin):
+
+    async def after_tool_callback(
+        self, *, tool, tool_args, tool_context, result
+    ):
+      del tool, tool_args, tool_context
+      seen.append((self.name, dict(result)))
+      return None
+
+  class _StopPlugin(BasePlugin):
+
+    async def after_tool_callback(
+        self, *, tool, tool_args, tool_context, result
+    ):
+      del tool, tool_args, tool_context
+      seen.append((self.name, dict(result)))
+      return {"stopped": True}
+
+  chain_manager = PluginManager(
+      plugins=[_ChainPlugin("chain"), _ObserverPlugin("observer")]
+  )
+  chained = await chain_manager.run_after_tool_callback(
+      tool=Mock(),
+      tool_args={},
+      tool_context=None,  # type: ignore[arg-type]
+      result={"raw": True},
+  )
+  assert chained == ChainedToolResult({"raw": True, "chained": True})
+  assert seen == [
+      ("chain", {"raw": True}),
+      ("observer", {"raw": True, "chained": True}),
+  ]
+
+  seen.clear()
+  stop_manager = PluginManager(
+      plugins=[
+          _ChainPlugin("chain"),
+          _StopPlugin("stop"),
+          _ObserverPlugin("never"),
+      ]
+  )
+  stopped = await stop_manager.run_after_tool_callback(
+      tool=Mock(),
+      tool_args={},
+      tool_context=None,  # type: ignore[arg-type]
+      result={"raw": True},
+  )
+  assert stopped == {"stopped": True}
+  assert seen == [
+      ("chain", {"raw": True}),
+      ("stop", {"raw": True, "chained": True}),
+  ]

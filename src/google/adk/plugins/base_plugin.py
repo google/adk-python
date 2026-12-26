@@ -38,7 +38,7 @@ if TYPE_CHECKING:
 T = TypeVar("T")
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class ChainedToolResult:
   """Wraps a transformed tool result so subsequent callbacks still run.
 
@@ -51,6 +51,13 @@ class ChainedToolResult:
   """
 
   result: dict[str, Any]
+
+  def __post_init__(self) -> None:
+    if not isinstance(self.result, dict):
+      raise TypeError(
+          "ChainedToolResult.result must be a dict, got"
+          f" {type(self.result).__name__}."
+      )
 
 
 class BasePlugin(ABC):
@@ -74,7 +81,9 @@ class BasePlugin(ABC):
   with Plugins takes precedence over agent callbacks. When the callback in a
   plugin returns a value, it will short circuit all remaining plugins and
   agent callbacks, causing all remaining plugins and agent callbacks
-  to be skipped.
+  to be skipped. For `after_tool_callback`, returning a `ChainedToolResult`
+  instead replaces the current result and continues executing remaining
+  plugins and agent callbacks.
 
   **Change Propagation**
   Plugins and agent callbacks can both modify the value of the input parameters,

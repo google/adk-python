@@ -1005,3 +1005,53 @@ async def test_plain_dict_after_tool_plugin_skips_agent_callbacks() -> None:
       'answer': 'from a plugin'
   }
   assert not agent_called
+
+
+@pytest.mark.asyncio
+async def test_chained_agent_after_tool_callback_forwards_to_agent_observer() -> (
+    None
+):
+  seen: list[tuple[str, dict[str, Any]]] = []
+
+  def _agent_chain(
+      tool: BaseTool,
+      args: dict[str, Any],
+      tool_context: ToolContext,
+      tool_response: dict[str, Any],
+  ) -> ChainedToolResult:
+    del tool, args, tool_context
+    seen.append(('agent_chain', dict(tool_response)))
+    return ChainedToolResult({**tool_response, 'step': 1})
+
+  def _agent_observer(
+      tool: BaseTool,
+      args: dict[str, Any],
+      tool_context: ToolContext,
+      tool_response: dict[str, Any],
+  ) -> None:
+    del tool, args, tool_context
+    seen.append(('agent_observer', dict(tool_response)))
+    return None
+
+  def answer() -> dict[str, Any]:
+    return {'orig': 0}
+
+  invocation_context = await testing_utils.create_invocation_context(
+      LlmAgent(
+          name='test_agent',
+          after_tool_callback=[_agent_chain, _agent_observer],
+      ),
+  )
+
+  event = await functions.handle_function_call_list_async(
+      invocation_context,
+      [types.FunctionCall(name='answer', id='call-1')],
+      {'answer': FunctionTool(answer)},
+  )
+
+  assert event is not None
+  assert event.get_function_responses()[0].response == {'orig': 0, 'step': 1}
+  assert seen == [
+      ('agent_chain', {'orig': 0}),
+      ('agent_observer', {'orig': 0, 'step': 1}),
+  ]

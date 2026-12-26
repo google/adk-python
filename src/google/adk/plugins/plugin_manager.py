@@ -85,7 +85,9 @@ class PluginManager:
   callback returns a non-`None` value, the execution of subsequent plugins for
   that specific event is halted, and the returned value is propagated up the
   call stack. This allows plugins to short-circuit operations like agent runs,
-  tool calls, or model requests.
+  tool calls, or model requests. For `after_tool_callback`, returning a
+  `ChainedToolResult` instead updates the current tool result and continues
+  running remaining plugins.
   """
 
   def __init__(
@@ -235,7 +237,12 @@ class PluginManager:
     """
     current_result = result
     chained = False
-    with _callback_scope(CallbackType.AFTER_TOOL, tool_context):
+    callback_scope = (
+        _callback_scope(CallbackType.AFTER_TOOL, tool_context)
+        if tool_context is not None
+        else nullcontext()
+    )
+    with callback_scope:
       for plugin in self.plugins:
         try:
           callback_result = await plugin.after_tool_callback(
