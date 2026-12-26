@@ -16,25 +16,36 @@
 
 from __future__ import annotations
 
+import asyncio
+from collections.abc import AsyncGenerator
 from unittest.mock import AsyncMock
 from unittest.mock import Mock
 from unittest.mock import patch
 
+from fastapi.openapi.models import APIKey
 from fastapi.openapi.models import OAuth2
 from fastapi.openapi.models import OAuthFlowAuthorizationCode
 from fastapi.openapi.models import OAuthFlows
 from google.adk.agents.invocation_context import InvocationContext
+from google.adk.agents.llm_agent import LlmAgent
 from google.adk.auth.auth_credential import AuthCredential
 from google.adk.auth.auth_credential import AuthCredentialTypes
 from google.adk.auth.auth_credential import OAuth2Auth
 from google.adk.auth.auth_handler import AuthHandler
 from google.adk.auth.auth_preprocessor import _AuthLlmRequestProcessor
 from google.adk.auth.auth_preprocessor import _store_auth_and_collect_resume_targets
+from google.adk.auth.auth_preprocessor import TOOLSET_AUTH_CREDENTIAL_ID_PREFIX
 from google.adk.auth.auth_tool import AuthConfig
 from google.adk.auth.auth_tool import AuthToolArguments
 from google.adk.events.event import Event
+from google.adk.events.event_actions import EventActions
 from google.adk.flows.llm_flows.functions import REQUEST_EUC_FUNCTION_CALL_NAME
+from google.adk.models.base_llm import BaseLlm
 from google.adk.models.llm_request import LlmRequest
+from google.adk.models.llm_response import LlmResponse
+from google.adk.runners import Runner
+from google.adk.sessions import InMemorySessionService
+from google.adk.tools import ToolContext
 from google.genai import types
 import pytest
 
@@ -50,8 +61,6 @@ class TestAuthLlmRequestProcessor:
   @pytest.fixture
   def mock_llm_agent(self):
     """Create a mock LlmAgent."""
-    from google.adk.agents.llm_agent import LlmAgent
-
     agent = Mock(spec=LlmAgent)
     agent.name = 'test_agent'
     agent.canonical_tools = AsyncMock(return_value=[])
@@ -1341,3 +1350,804 @@ class TestRequestPinning:
     mock_handler.parse_and_store_auth_response.assert_not_called()
     assert not state
     assert not resumed
+
+
+class TestAbortSealedAuth:
+  """Abort-sealed credential requests must ignore late login responses."""
+
+  _ABORT_ERROR_CODE = 'INVOCATION_ABORTED'
+  _ABORT_ERROR_MESSAGE = 'Invocation was aborted by client.'
+
+  @staticmethod
+  def _api_key_config(credential_key: str = 'k') -> AuthConfig:
+    return AuthConfig(
+        auth_scheme=APIKey(
+            **{'type': 'apiKey', 'in': 'header', 'name': 'X-Key'}
+        ),
+        credential_key=credential_key,
+    )
+
+  @classmethod
+  def _late_login_content(
+      cls, auth_fc_id: str, credential_key: str = 'k'
+  ) -> types.Content:
+    login = cls._api_key_config(credential_key)
+    login.exchanged_auth_credential = AuthCredential(
+        auth_type=AuthCredentialTypes.API_KEY,
+        api_key='synthetic-test-key',
+    )
+    answer = types.FunctionResponse(
+        name=REQUEST_EUC_FUNCTION_CALL_NAME,
+        id=auth_fc_id,
+        response=login.model_dump(exclude_none=True, by_alias=True),
+    )
+    return types.Content(
+        role='user', parts=[types.Part(function_response=answer)]
+    )
+
+  @classmethod
+  def _abort_event(
+      cls,
+      fc_id: str,
+      fc_name: str,
+      *,
+      invocation_id: str = '',
+      branch: str | None = None,
+  ) -> Event:
+    return Event(
+        invocation_id=invocation_id,
+        author='test_agent',
+        branch=branch,
+        error_code=cls._ABORT_ERROR_CODE,
+        error_message=cls._ABORT_ERROR_MESSAGE,
+        content=types.Content(
+            role='user',
+            parts=[
+                types.Part(
+                    function_response=types.FunctionResponse(
+                        id=fc_id,
+                        name=fc_name,
+                        response={'error': cls._ABORT_ERROR_MESSAGE},
+                    )
+                )
+            ],
+        ),
+    )
+
+  @staticmethod
+  def _auth_request_event(
+      auth_fc_id: str,
+      original_fc_id: str,
+      auth_config: AuthConfig,
+      author: str = 'test_agent',
+      *,
+      invocation_id: str = '',
+      branch: str | None = None,
+  ) -> Event:
+    return Event(
+        invocation_id=invocation_id,
+        author=author,
+        branch=branch,
+        content=types.Content(
+            role='model',
+            parts=[
+                types.Part(
+                    function_call=types.FunctionCall(
+                        id=auth_fc_id,
+                        name=REQUEST_EUC_FUNCTION_CALL_NAME,
+                        args=AuthToolArguments(
+                            function_call_id=original_fc_id,
+                            auth_config=auth_config,
+                        ).model_dump(
+                            mode='json', exclude_none=True, by_alias=True
+                        ),
+                    )
+                )
+            ],
+        ),
+    )
+
+  @staticmethod
+  def _scripted_runner(
+      ran: list[int],
+      auth_config: AuthConfig,
+      scripted_parts: list[types.Part],
+  ) -> tuple[Runner, InMemorySessionService, BaseLlm]:
+    def transfer(amount: int, tool_context: ToolContext) -> dict[str, object]:
+      """No-op transfer tool gated by a synthetic credential request."""
+      if not tool_context.get_auth_response(auth_config):
+        tool_context.request_credential(auth_config)
+        return {'status': 'pending'}
+      ran.append(amount)
+      return {'sent': amount}
+
+    class _ScriptedLlm(BaseLlm):
+      model: str = 'scripted'
+      calls: int = 0
+
+      async def generate_content_async(
+          self, llm_request: LlmRequest, stream: bool = False
+      ) -> AsyncGenerator[LlmResponse, None]:
+        del llm_request, stream
+        part = scripted_parts[self.calls]
+        self.calls += 1
+        yield LlmResponse(content=types.Content(role='model', parts=[part]))
+
+    llm = _ScriptedLlm()
+    svc = InMemorySessionService()
+    agent = LlmAgent(name='a', model=llm, tools=[transfer])
+    runner = Runner(app_name='t', session_service=svc, agent=agent)
+    return runner, svc, llm
+
+  @pytest.mark.asyncio
+  async def test_abort_sealed_auth_response_is_ignored_on_late_login(self):
+    ran: list[int] = []
+    cfg = self._api_key_config()
+    runner, svc, llm = self._scripted_runner(
+        ran,
+        cfg,
+        [
+            types.Part(
+                function_call=types.FunctionCall(
+                    name='transfer', args={'amount': 5000}, id='c1'
+                )
+            ),
+            types.Part(text='ok'),
+        ],
+    )
+    await svc.create_session(app_name='t', user_id='u', session_id='s')
+
+    stop = asyncio.Event()
+    cid = None
+    pay = types.Content(role='user', parts=[types.Part(text='pay')])
+    async for event in runner.run_async(
+        user_id='u', session_id='s', new_message=pay, abort_signal=stop
+    ):
+      for fc in event.get_function_calls():
+        if fc.name == REQUEST_EUC_FUNCTION_CALL_NAME:
+          cid = fc.id
+          stop.set()
+
+    assert cid is not None
+    resumed_events = [
+        event
+        async for event in runner.run_async(
+            user_id='u',
+            session_id='s',
+            new_message=self._late_login_content(cid),
+        )
+    ]
+
+    assert ran == []
+    assert resumed_events == []
+    assert llm.calls == 1
+    session = await svc.get_session(app_name='t', user_id='u', session_id='s')
+    assert session is not None
+    assert session.state == {}
+
+  @pytest.mark.asyncio
+  async def test_abort_sealed_auth_response_is_ignored_after_intervening_turn(
+      self,
+  ):
+    ran: list[int] = []
+    cfg = self._api_key_config()
+    runner, svc, llm = self._scripted_runner(
+        ran,
+        cfg,
+        [
+            types.Part(
+                function_call=types.FunctionCall(
+                    name='transfer', args={'amount': 5000}, id='c1'
+                )
+            ),
+            types.Part(text='moved on'),
+            types.Part(text='ok'),
+        ],
+    )
+    await svc.create_session(app_name='t', user_id='u', session_id='s')
+
+    stop = asyncio.Event()
+    cid = None
+    pay = types.Content(role='user', parts=[types.Part(text='pay')])
+    async for event in runner.run_async(
+        user_id='u', session_id='s', new_message=pay, abort_signal=stop
+    ):
+      for fc in event.get_function_calls():
+        if fc.name == REQUEST_EUC_FUNCTION_CALL_NAME:
+          cid = fc.id
+          stop.set()
+
+    assert cid is not None
+    other = types.Content(role='user', parts=[types.Part(text='never mind')])
+    async for _ in runner.run_async(
+        user_id='u', session_id='s', new_message=other
+    ):
+      pass
+
+    resumed_events = [
+        event
+        async for event in runner.run_async(
+            user_id='u',
+            session_id='s',
+            new_message=self._late_login_content(cid),
+        )
+    ]
+
+    assert ran == []
+    assert resumed_events == []
+    assert llm.calls == 2
+    session = await svc.get_session(app_name='t', user_id='u', session_id='s')
+    assert session is not None
+    assert session.state == {}
+
+  @pytest.mark.asyncio
+  async def test_abort_sealed_auth_response_is_ignored_when_sent_twice(self):
+    ran: list[int] = []
+    cfg = self._api_key_config()
+    runner, svc, llm = self._scripted_runner(
+        ran,
+        cfg,
+        [
+            types.Part(
+                function_call=types.FunctionCall(
+                    name='transfer', args={'amount': 5000}, id='c1'
+                )
+            ),
+            types.Part(text='ok'),
+        ],
+    )
+    await svc.create_session(app_name='t', user_id='u', session_id='s')
+
+    stop = asyncio.Event()
+    cid = None
+    pay = types.Content(role='user', parts=[types.Part(text='pay')])
+    async for event in runner.run_async(
+        user_id='u', session_id='s', new_message=pay, abort_signal=stop
+    ):
+      for fc in event.get_function_calls():
+        if fc.name == REQUEST_EUC_FUNCTION_CALL_NAME:
+          cid = fc.id
+          stop.set()
+
+    assert cid is not None
+    first = [
+        event
+        async for event in runner.run_async(
+            user_id='u',
+            session_id='s',
+            new_message=self._late_login_content(cid),
+        )
+    ]
+    second = [
+        event
+        async for event in runner.run_async(
+            user_id='u',
+            session_id='s',
+            new_message=self._late_login_content(cid),
+        )
+    ]
+
+    assert ran == []
+    assert first == []
+    assert second == []
+    assert llm.calls == 1
+    session = await svc.get_session(app_name='t', user_id='u', session_id='s')
+    assert session is not None
+    assert session.state == {}
+
+  @pytest.mark.asyncio
+  async def test_non_aborted_auth_response_still_runs_tool(self):
+    ran: list[int] = []
+    cfg = self._api_key_config()
+    runner, svc, llm = self._scripted_runner(
+        ran,
+        cfg,
+        [
+            types.Part(
+                function_call=types.FunctionCall(
+                    name='transfer', args={'amount': 5000}, id='c1'
+                )
+            ),
+            types.Part(text='ok'),
+        ],
+    )
+    await svc.create_session(app_name='t', user_id='u', session_id='s')
+
+    cid = None
+    pay = types.Content(role='user', parts=[types.Part(text='pay')])
+    async for event in runner.run_async(
+        user_id='u', session_id='s', new_message=pay
+    ):
+      for fc in event.get_function_calls():
+        if fc.name == REQUEST_EUC_FUNCTION_CALL_NAME:
+          cid = fc.id
+
+    assert cid is not None
+    resumed_events = [
+        event
+        async for event in runner.run_async(
+            user_id='u',
+            session_id='s',
+            new_message=self._late_login_content(cid),
+        )
+    ]
+
+    assert ran == [5000]
+    assert llm.calls == 2
+    assert resumed_events[-1].content is not None
+    assert resumed_events[-1].content.parts[0].text == 'ok'
+
+  @pytest.mark.asyncio
+  async def test_fresh_auth_request_after_abort_still_runs_tool(self):
+    ran: list[int] = []
+    cfg = self._api_key_config()
+    runner, svc, llm = self._scripted_runner(
+        ran,
+        cfg,
+        [
+            types.Part(
+                function_call=types.FunctionCall(
+                    name='transfer', args={'amount': 5000}, id='c1'
+                )
+            ),
+            types.Part(
+                function_call=types.FunctionCall(
+                    name='transfer', args={'amount': 123}, id='c2'
+                )
+            ),
+            types.Part(text='ok'),
+        ],
+    )
+    await svc.create_session(app_name='t', user_id='u', session_id='s')
+
+    stop = asyncio.Event()
+    first_cid = None
+    pay = types.Content(role='user', parts=[types.Part(text='pay')])
+    async for event in runner.run_async(
+        user_id='u', session_id='s', new_message=pay, abort_signal=stop
+    ):
+      for fc in event.get_function_calls():
+        if fc.name == REQUEST_EUC_FUNCTION_CALL_NAME:
+          first_cid = fc.id
+          stop.set()
+
+    assert first_cid is not None
+    second_cid = None
+    retry = types.Content(role='user', parts=[types.Part(text='pay again')])
+    async for event in runner.run_async(
+        user_id='u', session_id='s', new_message=retry
+    ):
+      for fc in event.get_function_calls():
+        if fc.name == REQUEST_EUC_FUNCTION_CALL_NAME:
+          second_cid = fc.id
+
+    assert second_cid is not None
+    assert second_cid != first_cid
+    resumed_events = [
+        event
+        async for event in runner.run_async(
+            user_id='u',
+            session_id='s',
+            new_message=self._late_login_content(second_cid),
+        )
+    ]
+
+    assert ran == [123]
+    assert llm.calls == 3
+    assert resumed_events[-1].content is not None
+    assert resumed_events[-1].content.parts[0].text == 'ok'
+
+  @pytest.mark.asyncio
+  @patch('google.adk.auth.auth_preprocessor.handle_function_calls_async')
+  async def test_mixed_sealed_auth_and_text_does_not_end_invocation(
+      self, mock_handle_function_calls
+  ):
+    cfg = self._api_key_config()
+    login = cfg.model_copy(deep=True)
+    login.exchanged_auth_credential = AuthCredential(
+        auth_type=AuthCredentialTypes.API_KEY,
+        api_key='synthetic-test-key',
+    )
+    user_event = Event(
+        author='user',
+        content=types.Content(
+            role='user',
+            parts=[
+                types.Part(
+                    function_response=types.FunctionResponse(
+                        id='auth_sealed',
+                        name=REQUEST_EUC_FUNCTION_CALL_NAME,
+                        response=login.model_dump(
+                            exclude_none=True, by_alias=True
+                        ),
+                    )
+                ),
+                types.Part(text='please continue with text'),
+            ],
+        ),
+    )
+
+    session = Mock()
+    session.state = {}
+    session.events = [
+        self._auth_request_event('auth_sealed', 'orig_1', cfg),
+        self._abort_event('auth_sealed', REQUEST_EUC_FUNCTION_CALL_NAME),
+        user_event,
+    ]
+    agent = Mock()
+    agent.name = 'test_agent'
+    agent.tools = []
+    agent.canonical_tools = AsyncMock(return_value=[])
+    context = Mock(spec=InvocationContext)
+    context.agent = agent
+    context.session = session
+    context.end_invocation = False
+    context._get_events.return_value = session.events
+
+    processor = _AuthLlmRequestProcessor()
+    result = [
+        event
+        async for event in processor.run_async(context, Mock(spec=LlmRequest))
+    ]
+
+    assert result == []
+    assert session.state == {}
+    assert context.end_invocation is False
+    mock_handle_function_calls.assert_not_called()
+
+  @pytest.mark.asyncio
+  @patch('google.adk.auth.auth_preprocessor.handle_function_calls_async')
+  async def test_mixed_sealed_and_active_auth_resumes_only_active(
+      self, mock_handle_function_calls
+  ):
+    cfg_sealed = self._api_key_config('k_sealed')
+    cfg_active = self._api_key_config('k_active')
+    login_sealed = cfg_sealed.model_copy(deep=True)
+    login_sealed.exchanged_auth_credential = AuthCredential(
+        auth_type=AuthCredentialTypes.API_KEY,
+        api_key='sealed-key',
+    )
+    login_active = cfg_active.model_copy(deep=True)
+    login_active.exchanged_auth_credential = AuthCredential(
+        auth_type=AuthCredentialTypes.API_KEY,
+        api_key='active-key',
+    )
+    original_event = Event(
+        author='test_agent',
+        content=types.Content(
+            role='model',
+            parts=[
+                types.Part(
+                    function_call=types.FunctionCall(
+                        id='orig_sealed', name='transfer', args={'amount': 1}
+                    )
+                ),
+                types.Part(
+                    function_call=types.FunctionCall(
+                        id='orig_active', name='transfer', args={'amount': 2}
+                    )
+                ),
+            ],
+        ),
+    )
+    user_event = Event(
+        author='user',
+        content=types.Content(
+            role='user',
+            parts=[
+                types.Part(
+                    function_response=types.FunctionResponse(
+                        id='auth_sealed',
+                        name=REQUEST_EUC_FUNCTION_CALL_NAME,
+                        response=login_sealed.model_dump(
+                            exclude_none=True, by_alias=True
+                        ),
+                    )
+                ),
+                types.Part(
+                    function_response=types.FunctionResponse(
+                        id='auth_active',
+                        name=REQUEST_EUC_FUNCTION_CALL_NAME,
+                        response=login_active.model_dump(
+                            exclude_none=True, by_alias=True
+                        ),
+                    )
+                ),
+            ],
+        ),
+    )
+
+    session = Mock()
+    session.state = {}
+    session.events = [
+        original_event,
+        self._auth_request_event('auth_sealed', 'orig_sealed', cfg_sealed),
+        self._abort_event('auth_sealed', REQUEST_EUC_FUNCTION_CALL_NAME),
+        self._auth_request_event('auth_active', 'orig_active', cfg_active),
+        user_event,
+    ]
+    agent = Mock()
+    agent.name = 'test_agent'
+    agent.tools = []
+    agent.canonical_tools = AsyncMock(return_value=[])
+    context = Mock(spec=InvocationContext)
+    context.agent = agent
+    context.session = session
+    context.end_invocation = False
+    context._get_events.return_value = session.events
+
+    resumed_event = Mock(spec=Event)
+    mock_handle_function_calls.return_value = resumed_event
+
+    processor = _AuthLlmRequestProcessor()
+    result = [
+        event
+        async for event in processor.run_async(context, Mock(spec=LlmRequest))
+    ]
+
+    assert result == [resumed_event]
+    assert context.end_invocation is False
+    mock_handle_function_calls.assert_called_once()
+    assert mock_handle_function_calls.call_args[0][3] == {'orig_active'}
+    assert 'k_sealed' not in str(session.state)
+    assert 'k_active' in str(session.state)
+
+  @pytest.mark.asyncio
+  async def test_sealed_original_call_id_blocks_storage_and_key_expansion(self):
+    cfg = self._api_key_config('shared_k')
+    login = cfg.model_copy(deep=True)
+    login.exchanged_auth_credential = AuthCredential(
+        auth_type=AuthCredentialTypes.API_KEY,
+        api_key='synthetic-test-key',
+    )
+    payload = login.model_dump(exclude_none=True, by_alias=True)
+    actions_event = Event(
+        author='test_agent',
+        actions=EventActions(
+            requested_auth_configs={
+                'orig_sealed': cfg,
+                'orig_active': cfg,
+            }
+        ),
+    )
+    events = [
+        actions_event,
+        self._auth_request_event('auth_for_sealed', 'orig_sealed', cfg),
+        self._auth_request_event('auth_for_active', 'orig_active', cfg),
+        self._abort_event('orig_sealed', 'transfer'),
+    ]
+
+    state_blocked: dict[str, object] = {}
+    resumed_blocked = await _store_auth_and_collect_resume_targets(
+        events=events,
+        auth_fc_ids={'auth_for_sealed'},
+        auth_responses={'auth_for_sealed': payload},
+        state=state_blocked,
+    )
+    assert resumed_blocked == set()
+    assert state_blocked == {}
+
+    state_active: dict[str, object] = {}
+    resumed_active = await _store_auth_and_collect_resume_targets(
+        events=events,
+        auth_fc_ids={'auth_for_active'},
+        auth_responses={'auth_for_active': payload},
+        state=state_active,
+    )
+    assert resumed_active == {'orig_active'}
+    assert 'shared_k' in str(state_active)
+
+  @pytest.mark.asyncio
+  @patch('google.adk.auth.auth_preprocessor.handle_function_calls_async')
+  async def test_abort_sealed_toolset_auth_response_is_ignored(
+      self, mock_handle_function_calls
+  ):
+    cfg = self._api_key_config('toolset_k')
+    login = cfg.model_copy(deep=True)
+    login.exchanged_auth_credential = AuthCredential(
+        auth_type=AuthCredentialTypes.API_KEY,
+        api_key='synthetic-test-key',
+    )
+    user_event = Event(
+        author='user',
+        content=types.Content(
+            role='user',
+            parts=[
+                types.Part(
+                    function_response=types.FunctionResponse(
+                        id='auth_ts_1',
+                        name=REQUEST_EUC_FUNCTION_CALL_NAME,
+                        response=login.model_dump(
+                            exclude_none=True, by_alias=True
+                        ),
+                    )
+                )
+            ],
+        ),
+    )
+
+    session = Mock()
+    session.state = {}
+    session.events = [
+        self._auth_request_event(
+            'auth_ts_1',
+            f'{TOOLSET_AUTH_CREDENTIAL_ID_PREFIX}FakeToolset',
+            cfg,
+        ),
+        self._abort_event('auth_ts_1', REQUEST_EUC_FUNCTION_CALL_NAME),
+        user_event,
+    ]
+    agent = Mock()
+    agent.name = 'test_agent'
+    agent.tools = []
+    agent.canonical_tools = AsyncMock(return_value=[])
+    context = Mock(spec=InvocationContext)
+    context.agent = agent
+    context.session = session
+    context.end_invocation = False
+    context._get_events.return_value = session.events
+
+    processor = _AuthLlmRequestProcessor()
+    result = [
+        event
+        async for event in processor.run_async(context, Mock(spec=LlmRequest))
+    ]
+
+    assert result == []
+    assert session.state == {}
+    assert context.end_invocation is True
+    mock_handle_function_calls.assert_not_called()
+
+  @pytest.mark.asyncio
+  @patch('google.adk.auth.auth_preprocessor.handle_function_calls_async')
+  async def test_sealed_original_call_id_ends_invocation_in_run_async(
+      self, mock_handle_function_calls
+  ):
+    cfg = self._api_key_config('orig_sealed_k')
+    user_event = Event(
+        author='user',
+        content=self._late_login_content('auth_unsealed', 'orig_sealed_k'),
+    )
+    session = Mock()
+    session.state = {}
+    session.events = [
+        self._auth_request_event('auth_unsealed', 'orig_sealed', cfg),
+        self._abort_event('orig_sealed', 'transfer'),
+        user_event,
+    ]
+    agent = Mock()
+    agent.name = 'test_agent'
+    agent.tools = []
+    agent.canonical_tools = AsyncMock(return_value=[])
+    context = Mock(spec=InvocationContext)
+    context.agent = agent
+    context.session = session
+    context.end_invocation = False
+    context._get_events.return_value = session.events
+
+    processor = _AuthLlmRequestProcessor()
+    result = [
+        event
+        async for event in processor.run_async(context, Mock(spec=LlmRequest))
+    ]
+
+    assert result == []
+    assert session.state == {}
+    assert context.end_invocation is True
+    mock_handle_function_calls.assert_not_called()
+
+  @pytest.mark.asyncio
+  @patch('google.adk.auth.auth_preprocessor.handle_function_calls_async')
+  async def test_abort_event_on_sub_branch_still_ends_invocation(
+      self, mock_handle_function_calls
+  ):
+    cfg = self._api_key_config('sub_branch_k')
+    user_event = Event(
+        author='user',
+        content=self._late_login_content('auth_sub', 'sub_branch_k'),
+    )
+    session = Mock()
+    session.state = {}
+    session.events = [
+        self._auth_request_event(
+            'auth_sub', 'orig_sub', cfg, branch='root.worker'
+        ),
+        self._abort_event(
+            'auth_sub', REQUEST_EUC_FUNCTION_CALL_NAME, branch='root.worker'
+        ),
+        user_event,
+    ]
+    agent = Mock()
+    agent.name = 'root'
+    agent.tools = []
+    agent.canonical_tools = AsyncMock(return_value=[])
+    context = Mock(spec=InvocationContext)
+    context.agent = agent
+    context.session = session
+    context.end_invocation = False
+    # Simulate root (branch=None) seeing only the user event in branch view.
+    context._get_events.return_value = [user_event]
+
+    processor = _AuthLlmRequestProcessor()
+    result = [
+        event
+        async for event in processor.run_async(context, Mock(spec=LlmRequest))
+    ]
+
+    assert result == []
+    assert session.state == {}
+    assert context.end_invocation is True
+    mock_handle_function_calls.assert_not_called()
+
+  @pytest.mark.asyncio
+  @patch('google.adk.auth.auth_preprocessor.handle_function_calls_async')
+  async def test_rewound_abort_event_does_not_seal_reused_call_id(
+      self, mock_handle_function_calls
+  ):
+    cfg = self._api_key_config('rewound_k')
+    original_event = Event(
+        invocation_id='inv_after_rewind',
+        author='test_agent',
+        content=types.Content(
+            role='model',
+            parts=[
+                types.Part(
+                    function_call=types.FunctionCall(
+                        id='orig_reused', name='transfer', args={'amount': 50}
+                    )
+                )
+            ],
+        ),
+    )
+    user_event = Event(
+        invocation_id='inv_after_rewind',
+        author='user',
+        content=self._late_login_content('auth_reused', 'rewound_k'),
+    )
+    rewind_event = Event(
+        invocation_id='inv_rewind',
+        author='user',
+        actions=EventActions(rewind_before_invocation_id='inv_aborted'),
+    )
+    session = Mock()
+    session.state = {}
+    session.events = [
+        self._auth_request_event(
+            'auth_reused', 'orig_reused', cfg, invocation_id='inv_aborted'
+        ),
+        self._abort_event(
+            'auth_reused',
+            REQUEST_EUC_FUNCTION_CALL_NAME,
+            invocation_id='inv_aborted',
+        ),
+        rewind_event,
+        original_event,
+        self._auth_request_event(
+            'auth_reused', 'orig_reused', cfg, invocation_id='inv_after_rewind'
+        ),
+        user_event,
+    ]
+    agent = Mock()
+    agent.name = 'test_agent'
+    agent.tools = []
+    agent.canonical_tools = AsyncMock(return_value=[])
+    context = Mock(spec=InvocationContext)
+    context.agent = agent
+    context.session = session
+    context.end_invocation = False
+    context._get_events.return_value = session.events
+
+    resumed_event = Mock(spec=Event)
+    mock_handle_function_calls.return_value = resumed_event
+
+    processor = _AuthLlmRequestProcessor()
+    result = [
+        event
+        async for event in processor.run_async(context, Mock(spec=LlmRequest))
+    ]
+
+    assert result == [resumed_event]
+    assert context.end_invocation is False
+    mock_handle_function_calls.assert_called_once()
+    assert mock_handle_function_calls.call_args[0][3] == {'orig_reused'}
+    assert 'rewound_k' in str(session.state)
