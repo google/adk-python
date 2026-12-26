@@ -5722,3 +5722,62 @@ async def test_in_memory_plain_identifier_keys_are_unchanged():
       "app/u1/s1/notes.txt",
       "app/u1/user/user:prefs.json",
   }
+
+
+@pytest.mark.asyncio
+async def test_file_concurrent_first_saves_in_new_sessions_all_succeed(
+    tmp_path,
+):
+  """Saves that race to create a session's directories are all stored."""
+  service = FileArtifactService(root_dir=tmp_path / "artifacts")
+  filenames = [f"report{i}.txt" for i in range(4)]
+
+  for session_index in range(25):
+    scope = {
+        "app_name": "app",
+        "user_id": "user",
+        "session_id": f"session{session_index}",
+    }
+    await asyncio.gather(*(
+        service.save_artifact(
+            **scope, filename=filename, artifact=types.Part(text=filename)
+        )
+        for filename in filenames
+    ))
+
+    assert await service.list_artifact_keys(**scope) == filenames
+
+
+@pytest.mark.parametrize(
+    ("original", "resolved", "expected"),
+    [
+        pytest.param(
+            r"C:\root\a", r"\\?\C:\root\a", r"C:\root\a", id="drive_path"
+        ),
+        pytest.param(
+            r"\\host\share\a",
+            r"\\?\UNC\host\share\a",
+            r"\\host\share\a",
+            id="unc_path",
+        ),
+        pytest.param(
+            r"\\?\C:\root\a",
+            r"\\?\C:\root\a",
+            r"\\?\C:\root\a",
+            id="prefix_supplied_by_caller",
+        ),
+        pytest.param(
+            r"C:\mount\a",
+            r"\\?\Volume{0a1b}\a",
+            r"\\?\Volume{0a1b}\a",
+            id="volume_without_drive_letter",
+        ),
+        pytest.param(r"C:\root\a", r"D:\b", r"D:\b", id="no_prefix"),
+    ],
+)
+def test_strip_added_extended_prefix(original, resolved, expected):
+  """Only a prefix that resolving added to a drive or UNC path is removed."""
+  assert (
+      file_artifact_service._strip_added_extended_prefix(original, resolved)
+      == expected
+  )
