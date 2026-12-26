@@ -204,6 +204,63 @@ def test_a_recorded_container_that_loses_its_json_form_is_withdrawn():
   assert not delta
 
 
+def test_a_container_restored_to_json_data_is_tracked_again():
+  """A held container that becomes JSON data again records its final value."""
+  state, _, delta = _state_with(config={})
+
+  config = state['config']
+  config['temporary'] = datetime.datetime(2026, 1, 1)
+  assert not state.has_delta()
+
+  config.clear()
+  config['enabled'] = True
+
+  assert state.has_delta()
+  assert delta == {'config': {'enabled': True}}
+
+
+def test_a_container_restored_to_its_original_value_records_nothing():
+  state, _, delta = _state_with(config={})
+
+  config = state['config']
+  config['temporary'] = datetime.datetime(2026, 1, 1)
+  assert not state.has_delta()
+
+  del config['temporary']
+
+  assert not state.has_delta()
+  assert not delta
+
+
+def test_a_withdrawn_container_restored_to_json_data_is_recorded_again():
+  state, _, delta = _state_with(configs={'a': 1})
+
+  state['configs']['b'] = 2
+  assert state.has_delta()
+  state['configs']['proto'] = duration_pb2.Duration(seconds=3)
+  assert not state.has_delta()
+  assert not delta
+
+  del state['configs']['proto']
+
+  assert state.has_delta()
+  assert delta == {'configs': {'a': 1, 'b': 2}}
+
+
+def test_a_list_restored_to_json_data_is_tracked_again():
+  state, _, delta = _state_with(tags=['a'])
+
+  tags = state['tags']
+  tags.append(datetime.datetime(2026, 1, 1))
+  assert not state.has_delta()
+
+  tags.pop()
+  tags.append('b')
+
+  assert state.has_delta()
+  assert delta == {'tags': ['a', 'b']}
+
+
 def test_an_assigned_container_is_not_withdrawn():
   """Only a container the state recorded on its own is taken back."""
   state, _, delta = _state_with()
