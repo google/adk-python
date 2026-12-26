@@ -206,6 +206,19 @@ class TestReadFileWriteFile:
       async for _ in env.read_file_stream("does_not_exist.txt"):
         pass
 
+  @pytest.mark.asyncio
+  async def test_parallel_writes_into_new_directories_all_succeed(
+      self, env: LocalEnvironment
+  ):
+    """Writes that race to create the same directory all succeed."""
+    for n in range(50):
+      paths = [f"project{n}/src/pkg/file{i}.txt" for i in range(4)]
+
+      await asyncio.gather(*(env.write_file(path, path) for path in paths))
+
+      for path in paths:
+        assert await env.read_file(path) == path.encode()
+
 
 class TestExecuteTimeout:
   """Timeout and cancellation must reach the whole process tree."""

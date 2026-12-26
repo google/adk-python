@@ -28,6 +28,7 @@ from typing import TYPE_CHECKING
 
 from typing_extensions import override
 
+from ..utils._path_utils import resolve_path
 from ._base_environment import BaseEnvironment
 from ._base_environment import ExecutionResult
 
@@ -247,11 +248,11 @@ class LocalEnvironment(BaseEnvironment):
     if self._working_dir is None:
       raise RuntimeError('`working_dir` is not set. Call initialize() first.')
     candidate = Path(path)
-    working_dir = self._working_dir.resolve()
+    working_dir = resolve_path(self._working_dir)
     if not candidate.is_absolute():
       candidate = working_dir / candidate
 
-    resolved = candidate.resolve()
+    resolved = resolve_path(candidate)
     if not resolved.is_relative_to(working_dir):
       raise ValueError(f'Path escapes working directory: {path}')
     return resolved
