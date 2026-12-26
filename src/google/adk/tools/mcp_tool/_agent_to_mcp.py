@@ -289,7 +289,9 @@ async def _run_agent(
   if error := error_tracker.unresolved_error:
     # Error events usually carry no content, so without this the host would see
     # a successful result that is empty or holds only an earlier step's answer.
-    details = ": ".join(filter(None, (error.error_code, error.error_message)))
+    # The code always comes first, so a client can read it from the text.
+    code = error.error_code or "UNKNOWN_ERROR"
+    details = f"{code}: {error.error_message}" if error.error_message else code
     final_content.append(
         mcp_types.TextContent(type="text", text=f"Agent run failed: {details}")
     )

@@ -257,6 +257,21 @@ async def test_call_tool_fails_when_the_model_reply_is_blocked():
 
 
 @pytest.mark.asyncio
+async def test_call_tool_reports_a_code_when_the_error_has_only_a_message():
+  """A colon in the message cannot make its first words look like the code."""
+  error = Event(author="a", error_message="Remote task failed: timed out")
+
+  is_error, texts = await _call(
+      _EchoAgent(name="a"), runner=_FakeRunner([error])
+  )
+
+  assert is_error
+  assert texts == [
+      "Agent run failed: UNKNOWN_ERROR: Remote task failed: timed out"
+  ]
+
+
+@pytest.mark.asyncio
 async def test_call_tool_fails_when_a_later_workflow_step_is_blocked():
   """An earlier step's answer is kept but does not hide the later failure."""
   first = LlmAgent(

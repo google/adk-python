@@ -81,8 +81,8 @@ If the run reports an error and does not recover from it, for example because
 the model's reply was blocked, the tool call fails: `isError` is set, and the
 content holds whatever response the agent had produced, followed by the error
 code and message. The error is the last text block, in the form
-`Agent run failed: <code>: <message>`. If the error has only a code or only a
-message, the other part is left out.
+`Agent run failed: <code>: <message>`. The code always comes first, and is
+`UNKNOWN_ERROR` when ADK has none. A missing message is left out.
 
 The rule is the one `to_a2a` uses to fail a task: a failed sub-agent or workflow
 step counts as recovered once a later step in the same or an enclosing branch
