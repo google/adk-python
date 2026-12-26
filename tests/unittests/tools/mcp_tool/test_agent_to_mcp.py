@@ -275,6 +275,22 @@ async def test_call_tool_fails_when_a_later_workflow_step_is_blocked():
 
 
 @pytest.mark.asyncio
+async def test_call_tool_succeeds_when_the_run_has_no_output_and_no_error():
+  """An empty result is a failure only if the run reported an error."""
+
+  def save() -> None:
+    pass
+
+  node = FunctionNode(func=save, name="save")
+  workflow = Workflow(name="saving", edges=[(START, node)])
+
+  is_error, texts = await _call(App(name="save_app", root_agent=workflow))
+
+  assert not is_error
+  assert texts == []
+
+
+@pytest.mark.asyncio
 async def test_call_tool_succeeds_when_a_workflow_node_recovers_on_retry():
   """A node that fails once and then returns a value does not fail the call."""
   attempts = []
