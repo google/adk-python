@@ -15,6 +15,7 @@
 from __future__ import annotations
 
 from abc import ABC
+from dataclasses import dataclass
 from typing import Any
 from typing import TYPE_CHECKING
 from typing import TypeVar
@@ -35,6 +36,28 @@ if TYPE_CHECKING:
 
 # Type alias: The value may or may not be awaitable, and value is optional.
 T = TypeVar("T")
+
+
+@dataclass(frozen=True, slots=True)
+class ChainedToolResult:
+  """Wraps a transformed tool result so subsequent callbacks still run.
+
+  Returning a plain ``dict`` from ``after_tool_callback`` preserves ADK's
+  default early-exit short-circuit behavior (for example,
+  ``ReflectAndRetryToolPlugin`` error recovery). Returning
+  ``ChainedToolResult(updated_result)`` replaces the current ``result`` passed
+  to remaining plugins and agent-level ``after_tool_callback``s instead of
+  short-circuiting them.
+  """
+
+  result: dict[str, Any]
+
+  def __post_init__(self) -> None:
+    if not isinstance(self.result, dict):
+      raise TypeError(
+          "ChainedToolResult.result must be a dict, got"
+          f" {type(self.result).__name__}."
+      )
 
 
 class BasePlugin(ABC):
@@ -58,7 +81,9 @@ class BasePlugin(ABC):
   with Plugins takes precedence over agent callbacks. When the callback in a
   plugin returns a value, it will short circuit all remaining plugins and
   agent callbacks, causing all remaining plugins and agent callbacks
-  to be skipped.
+  to be skipped. For `after_tool_callback`, returning a `ChainedToolResult`
+  instead replaces the current result and continues executing remaining
+  plugins and agent callbacks.
 
   **Change Propagation**
   Plugins and agent callbacks can both modify the value of the input parameters,
@@ -333,7 +358,7 @@ class BasePlugin(ABC):
       tool_args: dict[str, Any],
       tool_context: ToolContext,
       result: dict[str, Any],
-  ) -> dict[str, Any] | None:
+  ) -> dict[str, Any] | ChainedToolResult | None:
     """Callback executed after a tool has been called.
 
     This callback allows for inspecting, logging, or modifying the result
@@ -346,10 +371,13 @@ class BasePlugin(ABC):
       result: The dictionary returned by the tool invocation.
 
     Returns:
-      An optional dictionary. If a dictionary is returned, it will **replace**
-      the original result from the tool. This allows for post-processing or
-      altering tool outputs. Returning `None` uses the original, unmodified
-      result.
+      An optional dictionary or ``ChainedToolResult``. If a plain dictionary is
+      returned, it will **replace** the tool result and short-circuit remaining
+      plugins and agent-level ``after_tool_callback``s. If a
+      ``ChainedToolResult`` is returned, its ``result`` replaces the value
+      passed to subsequent plugins and agent-level ``after_tool_callback``s
+      without short-circuiting. Returning ``None`` leaves the current result
+      unchanged.
     """
     pass
 

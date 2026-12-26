@@ -23,11 +23,15 @@ import inspect
 import logging
 from typing import Any
 from typing import cast
+from typing import TYPE_CHECKING
 from typing import TypeVar
 
 from ..agents._callback_metadata import _callback_scope
 from ..agents._callback_metadata import _CallbackContext
 from ..agents._callback_metadata import CallbackType
+
+if TYPE_CHECKING:
+  from ..plugins.base_plugin import ChainedToolResult
 
 logger = logging.getLogger('google_adk.' + __name__)
 
@@ -164,6 +168,61 @@ async def _run_callbacks(
       if _stop_condition(result):
         return result
     return result
+
+
+async def run_after_tool_callbacks(
+    callbacks: Sequence[
+        Callable[
+            ...,
+            Awaitable[dict[str, Any] | ChainedToolResult | None]
+            | dict[str, Any]
+            | ChainedToolResult
+            | None,
+        ]
+    ],
+    *,
+    tool: Any,
+    args: dict[str, Any],
+    tool_context: Any,
+    tool_response: dict[str, Any],
+    initial_chained: bool = False,
+) -> dict[str, Any] | None:
+  """Runs agent after-tool callbacks with opt-in ChainedToolResult chaining.
+
+  Returning a plain ``dict`` exits early and returns that dict. Returning a
+  ``ChainedToolResult`` replaces ``tool_response`` for subsequent callbacks
+  and continues running the chain.
+  """
+  from ..plugins.base_plugin import ChainedToolResult
+
+  callback_scope = (
+      _callback_scope(
+          CallbackType.AFTER_TOOL,
+          cast(_CallbackContext, tool_context),
+      )
+      if tool_context is not None
+      else nullcontext()
+  )
+  current_tool_response = tool_response
+  chained = initial_chained
+  with callback_scope:
+    for callback in callbacks:
+      cb_result = _invoke_callback(
+          callback,
+          tool=tool,
+          args=args,
+          tool_context=tool_context,
+          tool_response=current_tool_response,
+      )
+      if inspect.isawaitable(cb_result):
+        cb_result = await cb_result
+      if isinstance(cb_result, ChainedToolResult):
+        current_tool_response = cb_result.result
+        chained = True
+        continue
+      if cb_result is not None:
+        return cast(dict[str, Any], cb_result)
+  return current_tool_response if chained else None
 
 
 def _normalize_callbacks(
