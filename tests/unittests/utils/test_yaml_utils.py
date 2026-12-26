@@ -15,6 +15,7 @@
 """Tests for YAML utility functions."""
 
 from pathlib import Path
+import re
 
 from google.adk.utils.yaml_utils import dump_pydantic_to_yaml
 from google.adk.utils.yaml_utils import load_yaml_file
@@ -158,7 +159,7 @@ name: 你好世界
 
 def test_load_yaml_file_missing_file_raises_file_not_found(tmp_path: Path):
   missing = tmp_path / "absent.yaml"
-  with pytest.raises(FileNotFoundError, match=str(missing)):
+  with pytest.raises(FileNotFoundError, match=re.escape(str(missing))):
     load_yaml_file(missing)
 
 
