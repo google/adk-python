@@ -424,6 +424,10 @@ async def run_post_processor(
   if thought_parts:
     response_content.parts = thought_parts + (response_content.parts or [])
 
+  # The flow recognizes the event below by this content; see
+  # `is_model_code_event`.
+  llm_response.content = response_content
+
   # [Step 2] Executes the code and emit 2 Events for code and execution result.
   yield Event(
       invocation_id=invocation_context.invocation_id,
@@ -458,6 +462,20 @@ async def run_post_processor(
   # [Step 3] Skip processing the original model response
   # to continue code generation loop.
   llm_response.content = None
+
+
+def is_model_code_event(event: Event, llm_response: LlmResponse) -> bool:
+  """Returns whether an event is the model's response, cut at the code to run.
+
+  Args:
+    event: An event yielded by a response processor.
+    llm_response: The response being processed.
+  """
+  content = event.content
+  if content is None or content is not llm_response.content:
+    return False
+  parts = content.parts
+  return bool(parts and parts[-1].executable_code)
 
 
 def _split_thoughts(
@@ -697,6 +715,7 @@ __all__ = [
     'get_content_as_bytes',
     'get_data_file_preprocessing_code',
     'get_or_set_execution_id',
+    'is_model_code_event',
     'logger',
     'post_process_code_execution_result',
     'request_processor',
