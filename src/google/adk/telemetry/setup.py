@@ -68,8 +68,10 @@ def maybe_set_otel_providers(
   See https://opentelemetry.io/docs/languages/sdk-configuration/otlp-exporter/
   for how they are used.
 
-  If a provider for a specific telemetry type was already globally set -
-  this function will not override it or register more exporters.
+  If a tracer or logger provider was already globally set and supports adding
+  processors, this function registers the hooks on that provider without
+  replacing it. Otherwise, a new provider is created only when the global
+  provider is still an OpenTelemetry proxy provider.
 
   Args:
     otel_hooks_to_setup: per-telemetry-type processors and readers to be added
@@ -93,17 +95,19 @@ def maybe_set_otel_providers(
     log_record_processors.extend(otel_hooks.log_record_processors)
 
   # Try to set up OTel tracing.
-  # If the TracerProvider was already set outside of ADK, this would be a no-op
-  # and results in a warning. In such case we rely on user setup.
   if span_processors:
-    new_tracer_provider = TracerProvider(resource=otel_resource)
-    for span_processor in span_processors:
-      new_tracer_provider.add_span_processor(span_processor)
-    trace.set_tracer_provider(new_tracer_provider)
+    tracer_provider = trace.get_tracer_provider()
+    add_span_processor = getattr(tracer_provider, "add_span_processor", None)
+    if callable(add_span_processor):
+      for span_processor in span_processors:
+        add_span_processor(span_processor)
+    elif isinstance(tracer_provider, trace.ProxyTracerProvider):
+      new_tracer_provider = TracerProvider(resource=otel_resource)
+      for span_processor in span_processors:
+        new_tracer_provider.add_span_processor(span_processor)
+      trace.set_tracer_provider(new_tracer_provider)
 
   # Try to set up OTel metrics.
-  # If the MeterProvider was already set outside of ADK, this would be a no-op
-  # and results in a warning. In such case we rely on user setup.
   if metric_readers:
     metrics.set_meter_provider(
         MeterProvider(
@@ -115,13 +119,16 @@ def maybe_set_otel_providers(
     )
 
   # Try to set up OTel logging.
-  # If the LoggerProvider was already set outside of ADK, this would be a no-op
-  # and results in a warning. In such case we rely on user setup.
   if log_record_processors:
-    new_logger_provider = LoggerProvider(resource=otel_resource)
-    for log_record_processor in log_record_processors:
-      new_logger_provider.add_log_record_processor(log_record_processor)
-    _logs.set_logger_provider(new_logger_provider)
+    logger_provider = _logs.get_logger_provider()
+    if isinstance(logger_provider, LoggerProvider):
+      for log_record_processor in log_record_processors:
+        logger_provider.add_log_record_processor(log_record_processor)
+    else:
+      new_logger_provider = LoggerProvider(resource=otel_resource)
+      for log_record_processor in log_record_processors:
+        new_logger_provider.add_log_record_processor(log_record_processor)
+      _logs.set_logger_provider(new_logger_provider)
 
 
 def _get_otel_resource() -> Resource:

@@ -19,6 +19,8 @@ from google.adk.telemetry.setup import _get_otel_logs_exporter
 from google.adk.telemetry.setup import _get_otel_metrics_exporter
 from google.adk.telemetry.setup import _get_otel_span_exporter
 from google.adk.telemetry.setup import maybe_set_otel_providers
+from google.adk.telemetry.setup import OTelHooks
+from opentelemetry.sdk._logs import LoggerProvider
 import pytest
 
 
@@ -120,6 +122,59 @@ def test_maybe_set_otel_providers(
   assert trace_provider_mock.call_count == (1 if should_setup_trace else 0)
   assert meter_provider_mock.call_count == (1 if should_setup_metrics else 0)
   assert logs_provider_mock.call_count == (1 if should_setup_logs else 0)
+
+
+@pytest.mark.parametrize(
+    "env_vars",
+    [
+        {},
+        {"OTEL_EXPORTER_OTLP_ENDPOINT": "some-endpoint"},
+    ],
+)
+def test_maybe_set_otel_providers_preserves_application_owned_providers(
+    env_vars: dict[str, str],
+    monkeypatch: pytest.MonkeyPatch,
+    mock_os_environ,  # pylint: disable=unused-argument,redefined-outer-name
+):
+  """ADK hooks are added to application-owned SDK providers."""
+  for key, value in env_vars.items():
+    monkeypatch.setenv(key, value)
+
+  tracer_provider = mock.MagicMock()
+  logger_provider = mock.MagicMock(spec=LoggerProvider)
+  monkeypatch.setattr(
+      "opentelemetry.trace.get_tracer_provider", lambda: tracer_provider
+  )
+  monkeypatch.setattr(
+      "opentelemetry._logs.get_logger_provider", lambda: logger_provider
+  )
+  set_tracer_provider = mock.MagicMock()
+  set_logger_provider = mock.MagicMock()
+  monkeypatch.setattr(
+      "opentelemetry.trace.set_tracer_provider", set_tracer_provider
+  )
+  monkeypatch.setattr(
+      "opentelemetry._logs.set_logger_provider", set_logger_provider
+  )
+  monkeypatch.setattr(
+      "google.adk.telemetry.setup._get_otel_exporters", OTelHooks
+  )
+  span_processor = mock.MagicMock()
+  log_record_processor = mock.MagicMock()
+
+  maybe_set_otel_providers([
+      OTelHooks(
+          span_processors=[span_processor],
+          log_record_processors=[log_record_processor],
+      )
+  ])
+
+  tracer_provider.add_span_processor.assert_called_once_with(span_processor)
+  logger_provider.add_log_record_processor.assert_called_once_with(
+      log_record_processor
+  )
+  set_tracer_provider.assert_not_called()
+  set_logger_provider.assert_not_called()
 
 
 @pytest.mark.parametrize(
