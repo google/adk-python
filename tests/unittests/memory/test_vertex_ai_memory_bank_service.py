@@ -1910,6 +1910,121 @@ async def test_add_session_to_memory_skips_rewound_events(
   assert [event.event_id for event in source.events] == ['444']
 
 
+@pytest.mark.asyncio
+async def test_add_events_to_memory_via_ingest_skips_rewound_events(
+    mock_agentplatform_client,
+):
+  """Turns a rewind took back are not sent via ingest_events."""
+  memory_service = mock_vertex_ai_memory_bank_service()
+  events = [
+      MOCK_SESSION.events[0],
+      Event(
+          id='777',
+          invocation_id='789',
+          author='user',
+          timestamp=23456,
+          content=types.Content(parts=[types.Part(text='rewound')]),
+      ),
+      Event(
+          id='888',
+          invocation_id='999',
+          author='user',
+          timestamp=34567,
+          actions=EventActions(rewind_before_invocation_id='789'),
+      ),
+  ]
+
+  await memory_service.add_events_to_memory(
+      app_name=MOCK_APP_NAME,
+      user_id=MOCK_USER_ID,
+      events=events,
+  )
+
+  # Allow the fire-and-forget task to complete.
+  await asyncio.sleep(0)
+
+  call_kwargs = (
+      mock_agentplatform_client.memory_banks.ingest_events.call_args.kwargs
+  )
+  source = call_kwargs['direct_contents_source']
+  assert [event.event_id for event in source.events] == ['444']
+
+
+@pytest.mark.asyncio
+async def test_add_events_to_memory_via_generate_skips_rewound_events(
+    mock_agentplatform_client,
+):
+  """Turns a rewind took back are not sent via memories.generate."""
+  memory_service = mock_vertex_ai_memory_bank_service()
+  events = [
+      MOCK_SESSION.events[0],
+      Event(
+          id='777',
+          invocation_id='789',
+          author='user',
+          timestamp=23456,
+          content=types.Content(parts=[types.Part(text='rewound')]),
+      ),
+      Event(
+          id='888',
+          invocation_id='999',
+          author='user',
+          timestamp=34567,
+          actions=EventActions(rewind_before_invocation_id='789'),
+      ),
+  ]
+
+  await memory_service.add_events_to_memory(
+      app_name=MOCK_APP_NAME,
+      user_id=MOCK_USER_ID,
+      events=events,
+      custom_metadata={'revision_ttl': '3600s'},
+  )
+
+  call_kwargs = (
+      mock_agentplatform_client.memory_banks.memories.generate.call_args.kwargs
+  )
+  source = call_kwargs['direct_contents_source']
+  assert len(source.events) == 1
+  assert [part.text for part in source.events[0].content.parts] == [
+      'test_content'
+  ]
+  assert 'rewound' not in str(call_kwargs)
+
+
+@pytest.mark.asyncio
+async def test_add_events_to_memory_via_generate_only_rewound_skips_rpc(
+    mock_agentplatform_client,
+):
+  """When every event in the batch was rewound, memories.generate is skipped."""
+  memory_service = mock_vertex_ai_memory_bank_service()
+  events = [
+      Event(
+          id='777',
+          invocation_id='789',
+          author='user',
+          timestamp=23456,
+          content=types.Content(parts=[types.Part(text='rewound')]),
+      ),
+      Event(
+          id='888',
+          invocation_id='999',
+          author='user',
+          timestamp=34567,
+          actions=EventActions(rewind_before_invocation_id='789'),
+      ),
+  ]
+
+  await memory_service.add_events_to_memory(
+      app_name=MOCK_APP_NAME,
+      user_id=MOCK_USER_ID,
+      events=events,
+      custom_metadata={'revision_ttl': '3600s'},
+  )
+
+  mock_agentplatform_client.memory_banks.memories.generate.assert_not_called()
+
+
 def test_get_api_client_attaches_tracking_headers():
   """Tests that get_api_client attaches tracking headers."""
   # pylint: disable=protected-access
