@@ -2657,6 +2657,17 @@ def _response(name: str) -> types.Part:
         ),
         pytest.param(
             [
+                [
+                    types.Part(text="Read both totals.", thought=True),
+                    _call("read_sales"),
+                    _call("read_costs"),
+                ],
+                [types.Part(text="Revenue exceeded costs.")],
+            ],
+            id="thought_before_tool_calls",
+        ),
+        pytest.param(
+            [
                 [types.Part(text="Checking sales."), _call("read_sales")],
                 [_response("read_sales")],
                 [_call("read_costs")],
