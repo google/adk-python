@@ -400,7 +400,7 @@ def _parse_logprobs(
     logprobs_data: dict[str, Any] | None,
 ) -> types.LogprobsResult | None:
   """Parses OpenAI logprobs data into LogprobsResult."""
-  if not logprobs_data or 'content' not in logprobs_data:
+  if not logprobs_data or logprobs_data.get('content') is None:
     return None
 
   chosen_candidates = []
@@ -418,7 +418,7 @@ def _parse_logprobs(
 
     if 'top_logprobs' in item:
       current_top_candidates = []
-      for top_item in item['top_logprobs']:
+      for top_item in item['top_logprobs'] or []:
         current_top_candidates.append(
             types.LogprobsResultCandidate(
                 token=top_item.get('token'),
@@ -474,7 +474,7 @@ def _without_malformed_tool_calls(
   Returns:
     The message without those calls, and their names.
   """
-  tool_calls = list(message.get('tool_calls', []))
+  tool_calls = list(message.get('tool_calls') or [])
   if message.get('function_call'):
     tool_calls.append(
         {'type': 'function', 'function': message['function_call']}
@@ -1262,7 +1262,7 @@ class ChatCompletionsResponseHandler:
     incomplete_tool_args = False
     malformed_calls: list[object] = []
     if choice.get('finish_reason') == 'length':
-      tool_calls = list(message.get('tool_calls', []))
+      tool_calls = list(message.get('tool_calls') or [])
       if message.get('function_call'):
         tool_calls.append({'function': message['function_call']})
       # Leave unsupported call types on their existing error path. Only
@@ -1294,7 +1294,7 @@ class ChatCompletionsResponseHandler:
     _, role = self._add_chat_completion_message(message)
     parts = self._get_content_parts()
 
-    usage = response.get('usage', {})
+    usage = response.get('usage') or {}
     usage_metadata = _parse_usage(usage)
     logprobs_result = _parse_logprobs(choice.get('logprobs'))
 
@@ -1583,7 +1583,7 @@ class ChatCompletionsResponseHandler:
         - The role associated with the message.
     """
     parts = []
-    for tool_call in delta.get('tool_calls', []):
+    for tool_call in delta.get('tool_calls') or []:
       chunk_part = self._upsert_tool_call(tool_call, is_streaming=True)
       parts.append(chunk_part)
     merged_content = self._accumulate_content(delta)
@@ -1611,7 +1611,7 @@ class ChatCompletionsResponseHandler:
           in this message.
         - The role associated with the message.
     """
-    for tool_call in message.get('tool_calls', []):
+    for tool_call in message.get('tool_calls') or []:
       self._upsert_tool_call(tool_call)
     function_call = message.get('function_call')
     if function_call:
