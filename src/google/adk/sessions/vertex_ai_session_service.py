@@ -213,8 +213,10 @@ class VertexAiSessionService(BaseSessionService):
       **kwargs: Optional session configuration fields forwarded to the Sessions
         API. Only ``display_name``, ``ttl``, ``expire_time``, and ``labels``
         (and the camelCase aliases ``displayName`` and ``expireTime``) are
-        accepted, e.g. ``ttl='7200s'`` or
-        ``expire_time='2025-10-01T00:00:00Z'``.
+        accepted, e.g. ``ttl='86400s'`` or
+        ``expire_time='2027-10-01T00:00:00Z'``. The Sessions API requires
+        ``ttl`` to be at least 24 hours (``86400s``) and ``expire_time`` to be
+        at least 24 hours in the future.
 
     Returns:
       The created session.

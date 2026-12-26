@@ -23,6 +23,9 @@ import zipfile
 
 from google.adk.features import FeatureName
 from google.adk.features._feature_registry import temporary_feature_override
+from google.adk.models._transient_user_content import append_tool_content
+from google.adk.models._transient_user_content import is_tool_appended_content
+from google.adk.models._transient_user_content import is_transient_user_content
 from google.adk.models.llm_request import LlmRequest
 from google.adk.tools.load_artifacts_tool import _maybe_base64_to_bytes
 from google.adk.tools.load_artifacts_tool import load_artifacts_tool
@@ -629,6 +632,186 @@ async def test_load_artifacts_keeps_supported_mime_types(
   assert artifact_part.inline_data.mime_type == expected_mime_type
   assert artifact.inline_data is not None
   assert artifact.inline_data.mime_type == mime_type
+
+
+@pytest.mark.asyncio
+async def test_load_artifacts_finds_its_response_after_another_tool_appended():
+  """The response content is still found once another tool appended to it."""
+  artifact_name = 'test.pdf'
+  artifact = types.Part(
+      inline_data=types.Blob(data=b'%PDF-1.4', mime_type='application/pdf')
+  )
+
+  tool_context = _StubToolContext({artifact_name: artifact})
+  llm_request = LlmRequest(
+      contents=[
+          types.Content(
+              role='user',
+              parts=[
+                  types.Part(
+                      function_response=types.FunctionResponse(
+                          name='load_artifacts',
+                          response={'artifact_names': [artifact_name]},
+                      )
+                  ),
+              ],
+          ),
+      ]
+  )
+  append_tool_content(
+      llm_request,
+      types.Content(
+          role='user',
+          parts=[
+              types.Part.from_text(text='Resource res1 is:'),
+              types.Part.from_text(text='hello content'),
+          ],
+      ),
+  )
+
+  await load_artifacts_tool.process_llm_request(
+      tool_context=tool_context, llm_request=llm_request
+  )
+
+  assert llm_request.contents[-1].parts[0].text == (
+      f'Artifact {artifact_name} is:'
+  )
+  assert llm_request.contents[-1].parts[1].inline_data is not None
+  assert is_tool_appended_content(llm_request, llm_request.contents[-1])
+  assert not is_transient_user_content(llm_request, llm_request.contents[-1])
+
+
+@pytest.mark.asyncio
+async def test_load_artifacts_finds_its_response_after_transient_context():
+  """A loader still finds its response behind ADK-inserted transient content."""
+  artifact_name = 'test.pdf'
+  artifact = types.Part(
+      inline_data=types.Blob(data=b'%PDF-1.4', mime_type='application/pdf')
+  )
+
+  tool_context = _StubToolContext({artifact_name: artifact})
+  llm_request = LlmRequest(
+      contents=[
+          types.Content(
+              role='user',
+              parts=[
+                  types.Part(
+                      function_response=types.FunctionResponse(
+                          name='load_artifacts',
+                          response={'artifact_names': [artifact_name]},
+                      )
+                  ),
+              ],
+          ),
+      ]
+  )
+  llm_request._insert_transient_user_content([
+      types.Content(
+          role='user',
+          parts=[
+              types.Part.from_text(
+                  text='<PAST_CONVERSATIONS>prior turn</PAST_CONVERSATIONS>'
+              )
+          ],
+      )
+  ])
+
+  await load_artifacts_tool.process_llm_request(
+      tool_context=tool_context, llm_request=llm_request
+  )
+
+  assert llm_request.contents[-1].parts[0].text == (
+      f'Artifact {artifact_name} is:'
+  )
+  assert llm_request.contents[-1].parts[1].inline_data is not None
+  assert is_tool_appended_content(llm_request, llm_request.contents[-1])
+
+
+@pytest.mark.asyncio
+async def test_load_artifacts_matches_custom_tool_name():
+  """A prefixed or renamed LoadArtifactsTool matches its own responses."""
+  artifact_name = 'test.pdf'
+  artifact = types.Part(
+      inline_data=types.Blob(data=b'%PDF-1.4', mime_type='application/pdf')
+  )
+
+  tool = LoadArtifactsTool()
+  tool.name = 'custom_load_artifacts'
+  tool_context = _StubToolContext({artifact_name: artifact})
+  llm_request = LlmRequest(
+      contents=[
+          types.Content(
+              role='user',
+              parts=[
+                  types.Part(
+                      function_response=types.FunctionResponse(
+                          name='custom_load_artifacts',
+                          response={'artifact_names': [artifact_name]},
+                      )
+                  ),
+              ],
+          ),
+      ]
+  )
+
+  await tool.process_llm_request(
+      tool_context=tool_context, llm_request=llm_request
+  )
+
+  assert llm_request.contents[-1].parts[0].text == (
+      f'Artifact {artifact_name} is:'
+  )
+  assert llm_request.contents[-1].parts[1].inline_data is not None
+
+
+@pytest.mark.asyncio
+async def test_load_artifacts_skips_earlier_response_behind_user_message():
+  """A following user message stops re-attaching even without a model reply."""
+  artifact_name = 'test.pdf'
+  artifact = types.Part(
+      inline_data=types.Blob(data=b'%PDF-1.4', mime_type='application/pdf')
+  )
+
+  tool_context = _StubToolContext({artifact_name: artifact})
+  llm_request = LlmRequest(
+      contents=[
+          types.Content(
+              role='user', parts=[types.Part.from_text(text='read test.pdf')]
+          ),
+          types.Content(
+              role='model',
+              parts=[
+                  types.Part(
+                      function_call=types.FunctionCall(
+                          name='load_artifacts',
+                          args={'artifact_names': [artifact_name]},
+                      )
+                  )
+              ],
+          ),
+          types.Content(
+              role='user',
+              parts=[
+                  types.Part(
+                      function_response=types.FunctionResponse(
+                          name='load_artifacts',
+                          response={'artifact_names': [artifact_name]},
+                      )
+                  ),
+              ],
+          ),
+          types.Content(
+              role='user',
+              parts=[types.Part.from_text(text='unrelated question')],
+          ),
+      ]
+  )
+
+  await load_artifacts_tool.process_llm_request(
+      tool_context=tool_context, llm_request=llm_request
+  )
+
+  assert len(llm_request.contents) == 4
 
 
 @pytest.mark.asyncio

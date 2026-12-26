@@ -2261,7 +2261,9 @@ class RemoteA2aAgent(BaseAgent):
             task_id=self._get_resumable_task_id(ctx, context_id),
         )
 
-      logger.debug(build_a2a_request_log(a2a_request))
+      # The builders walk the whole message: only pay for them when logging.
+      if logger.isEnabledFor(logging.DEBUG):
+        logger.debug(build_a2a_request_log(a2a_request))
 
       try:
         intercepted_request, parameters = (
@@ -2300,7 +2302,10 @@ class RemoteA2aAgent(BaseAgent):
         ) as agen:
           async for raw_a2a_response in agen:
             a2a_response = normalize_stream_item(raw_a2a_response)
-            logger.debug(build_a2a_response_log(a2a_response))
+            # Walks the whole aggregated task, so it is built once per streamed
+            # item: only pay for it when logging.
+            if logger.isEnabledFor(logging.DEBUG):
+              logger.debug(build_a2a_response_log(a2a_response))
 
             task = None
             metadata = None
@@ -2467,6 +2472,11 @@ class RemoteA2aAgent(BaseAgent):
             a2a_request=a2a_request,
         )
 
+    except BaseException:
+      # Every release path leaves the try normally. Unwinding on close,
+      # cancellation or an error must not yield, so skip the release events.
+      should_release_task_control = False
+      raise
     finally:
       if self.mode == AgentMode.TASK and should_release_task_control:
         if task_error_message is not None:

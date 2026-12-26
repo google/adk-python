@@ -227,10 +227,22 @@ def test_to_cloud_run_happy_path(
   assert "--otel_to_cloud" in cmd_argv
 
   # Check agent dependencies installation based on include_requirements
+  agent_copy = 'COPY --chown=myuser:myuser "agents/agent/" "/app/agents/agent/"'
   if include_requirements:
-    assert (
+    req_copy = (
+        'COPY --chown=myuser:myuser "agents/agent/requirements.txt"'
+        ' "/app/agents/agent/requirements.txt"'
+    )
+    req_install = (
         'RUN ["pip", "install", "-r", "/app/agents/agent/requirements.txt"]'
-        in dockerfile_content
+    )
+    assert req_copy in dockerfile_content
+    assert req_install in dockerfile_content
+    assert dockerfile_content.index(req_copy) < dockerfile_content.index(
+        req_install
+    )
+    assert dockerfile_content.index(req_install) < dockerfile_content.index(
+        agent_copy
     )
   else:
     assert "# No requirements.txt found." in dockerfile_content
@@ -506,6 +518,60 @@ def test_to_cloud_run_cleans_temp_dir(
   )
 
   assert deleted["path"] == tmp_dir
+
+
+def test_to_cloud_run_with_local_dependency_copies_agent_before_pip(
+    monkeypatch: pytest.MonkeyPatch,
+    agent_dir: AgentDirFixture,
+    tmp_path: Path,
+) -> None:
+  """Local requirements.txt deps keep copy-before-install order."""
+  run_recorder = _Recorder()
+  rmtree_recorder = _Recorder()
+  monkeypatch.setattr(subprocess, "run", run_recorder)
+  monkeypatch.setattr(shutil, "rmtree", rmtree_recorder)
+
+  src_dir = agent_dir(include_requirements=True, include_env=False)
+  (src_dir / "requirements.txt").write_text("-e .\n")
+
+  cli_deploy.run(
+      agent_folder=str(src_dir),
+      provider="cloud_run",
+      project="test-proj",
+      region="us-central1",
+      service_name="test-svc",
+      app_name="agent",
+      temp_folder=str(tmp_path),
+      port=8080,
+      trace_to_cloud=False,
+      otel_to_cloud=False,
+      with_ui=False,
+      log_level="info",
+      verbosity="info",
+      adk_version="1.3.0",
+      allow_origins=None,
+      session_service_uri=None,
+      artifact_service_uri=None,
+      memory_service_uri=None,
+      use_local_storage=False,
+  )
+
+  dockerfile_path = tmp_path / "Dockerfile"
+  assert dockerfile_path.is_file()
+  dockerfile_content = dockerfile_path.read_text()
+
+  agent_copy = 'COPY --chown=myuser:myuser "agents/agent/" "/app/agents/agent/"'
+  req_copy = 'COPY --chown=myuser:myuser "agents/agent/requirements.txt"'
+  req_install = (
+      'RUN ["pip", "install", "-r", "/app/agents/agent/requirements.txt"]'
+  )
+
+  assert req_copy not in dockerfile_content
+  assert req_install in dockerfile_content
+  assert agent_copy in dockerfile_content
+  assert dockerfile_content.index(agent_copy) < dockerfile_content.index(
+      req_install
+  )
 
 
 def test_to_cloud_run_cleans_temp_dir_on_failure(

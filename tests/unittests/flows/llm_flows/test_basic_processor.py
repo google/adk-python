@@ -18,8 +18,10 @@ import ssl
 
 from google.adk.agents.invocation_context import InvocationContext
 from google.adk.agents.llm_agent import LlmAgent
+from google.adk.agents.readonly_context import ReadonlyContext
 from google.adk.agents.run_config import RunConfig
 from google.adk.flows.llm_flows.basic import _BasicLlmRequestProcessor
+from google.adk.models.google_llm import Gemini
 from google.adk.models.llm_request import LlmRequest
 from google.adk.sessions.in_memory_session_service import InMemorySessionService
 from google.adk.tools.function_tool import FunctionTool
@@ -56,6 +58,14 @@ async def _create_invocation_context(agent: LlmAgent) -> InvocationContext:
       session_service=session_service,
       run_config=RunConfig(),
   )
+
+
+class _AsyncOverrideAgent(LlmAgent):
+  """Overrides the async accessor only, leaving the property on the field."""
+
+  async def canonical_model_async(self, ctx: ReadonlyContext) -> Gemini:
+    del ctx
+    return Gemini(model='gemini-2.0-flash')
 
 
 class TestBasicLlmRequestProcessor:
@@ -307,6 +317,57 @@ class TestBasicLlmRequestProcessor:
 
     assert llm_request.live_connect_config.enable_affective_dialog is True
     assert llm_request.live_connect_config.proactivity is not None
+
+  @pytest.mark.parametrize(
+      ('live_model', 'expected_affective_dialog'),
+      [
+          ('gemini-3.5-flash-lite-live-preview', None),
+          ('gemini-2.5-flash-live', True),
+      ],
+  )
+  @pytest.mark.asyncio
+  async def test_gemini_3_x_live_detection_reads_the_inherited_live_model(
+      self, monkeypatch, live_model, expected_affective_dialog
+  ):
+    """Detection follows the live model, not the name on the request.
+
+    An agent with no model inherits two defaults that can differ: the request
+    is named after the non-live one, but a live session opens on the live one.
+    """
+    monkeypatch.setattr(LlmAgent, '_default_live_model', live_model)
+    agent = LlmAgent(name='test_agent')  # No model: inherits both defaults.
+    invocation_context = await _create_invocation_context(agent)
+    invocation_context.run_config = RunConfig(enable_affective_dialog=True)
+    llm_request = LlmRequest()
+    processor = _BasicLlmRequestProcessor()
+
+    async for _ in processor.run_async(invocation_context, llm_request):
+      pass
+
+    # The two names must differ, or the request's name alone would do.
+    assert llm_request.model != live_model
+    assert (
+        llm_request.live_connect_config.enable_affective_dialog
+        is expected_affective_dialog
+    )
+
+  @pytest.mark.asyncio
+  async def test_names_the_model_the_async_accessor_resolves(self):
+    """The request is named after the model the turn calls.
+
+    The call goes through `canonical_model_async`, so an agent that overrides
+    only that accessor must see its model on the request, not the field's.
+    """
+    agent = _AsyncOverrideAgent(name='test_agent', model='gemini-2.5-pro')
+    invocation_context = await _create_invocation_context(agent)
+    llm_request = LlmRequest()
+    processor = _BasicLlmRequestProcessor()
+
+    async for _ in processor.run_async(invocation_context, llm_request):
+      pass
+
+    assert agent.canonical_model.model == 'gemini-2.5-pro'
+    assert llm_request.model == 'gemini-2.0-flash'
 
   @pytest.mark.asyncio
   async def test_sets_translation_config(self):

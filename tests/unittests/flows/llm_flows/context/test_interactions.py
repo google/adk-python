@@ -15,6 +15,7 @@
 """Tests for the interactions processor."""
 
 import logging
+from unittest import mock
 from unittest.mock import MagicMock
 
 from google.adk.agents.run_config import RunConfig
@@ -378,8 +379,13 @@ def _tier_context(
   invocation_context.branch = None
   invocation_context.session.events = []
   invocation_context.agent.name = "test_agent"
-  invocation_context.agent.canonical_model = Gemini(
+  model = Gemini(
       model="gemini-2.5-flash", use_interactions_api=use_interactions_api
+  )
+  invocation_context.agent.canonical_model = model
+  # A real LlmAgent offers both, and the flow reads the async accessor.
+  invocation_context.agent.canonical_model_async = mock.AsyncMock(
+      return_value=model
   )
   invocation_context.run_config = RunConfig(service_tier=service_tier)
   return invocation_context
