@@ -936,6 +936,43 @@ def test_clone_does_not_add_back_a_removed_mode_tool(
   assert cloned.tools == []
 
 
+def test_clone_preserves_and_updates_model_selector():
+  """Cloning preserves model_selector, allows updates, and rebinds methods."""
+
+  def selector_a(ctx: Any) -> str:
+    del ctx
+    return "model-a"
+
+  def selector_b(ctx: Any) -> str:
+    del ctx
+    return "model-b"
+
+  original = LlmAgent(name="agent", model_selector=selector_a)
+
+  preserved = original.clone()
+  updated = original.clone(update={"model_selector": selector_b})
+
+  assert preserved.model_selector is selector_a
+  assert updated.model_selector is selector_b
+  assert original.model_selector is selector_a
+
+  class _SelfRoutingAgent(LlmAgent):
+
+    def __init__(self, **kwargs: Any):
+      super().__init__(**kwargs)
+      self.model_selector = self._pick
+
+    def _pick(self, ctx: Any) -> str:
+      del ctx
+      return f"{self.name}-model"
+
+  bound_original = _SelfRoutingAgent(name="orig")
+  bound_clone = bound_original.clone(update={"name": "copy"})
+
+  assert bound_clone.model_selector(None) == "copy-model"
+  assert bound_original.model_selector(None) == "orig-model"
+
+
 if __name__ == "__main__":
   # Run a specific test for debugging
   test_three_level_nested_agent()

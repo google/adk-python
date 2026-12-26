@@ -1411,6 +1411,87 @@ async def test_canonical_live_model_async_matches_the_property():
   )
 
 
+@pytest.mark.asyncio
+async def test_model_selector_none_falls_back_to_canonical_model():
+  sub_agent = LlmAgent(name='sub_agent', model_selector=lambda ctx: None)
+  parent_agent = LlmAgent(
+      name='parent_agent', model='gemini-pro', sub_agents=[sub_agent]
+  )
+  ctx = await _create_readonly_context(sub_agent)
+
+  assert await sub_agent.canonical_model_async(ctx) is parent_agent.canonical_model
+
+
+@pytest.mark.asyncio
+async def test_model_selector_str_resolves_and_caches_across_steps_and_clones():
+  def select_model(ctx: ReadonlyContext) -> str:
+    return str(ctx.state.get('selected_model', 'gemini-pro'))
+
+  agent = LlmAgent(name='test_agent', model_selector=select_model)
+  cloned = agent.clone()
+  ctx_pro = await _create_readonly_context(
+      agent, state={'selected_model': 'gemini-pro'}
+  )
+  ctx_flash = await _create_readonly_context(
+      agent, state={'selected_model': 'gemini-2.5-flash'}
+  )
+  ctx_clone = await _create_readonly_context(
+      cloned, state={'selected_model': 'gemini-pro'}
+  )
+
+  with mock.patch.object(
+      LLMRegistry, 'new_llm', wraps=LLMRegistry.new_llm
+  ) as new_llm:
+    first = await agent.canonical_model_async(ctx_pro)
+    second = await agent.canonical_model_async(ctx_pro)
+    from_clone = await cloned.canonical_model_async(ctx_clone)
+    other = await agent.canonical_model_async(ctx_flash)
+
+  assert new_llm.call_count == 2
+  assert first is second is from_clone
+  assert first.model == 'gemini-pro'
+  assert other.model == 'gemini-2.5-flash'
+
+
+@pytest.mark.asyncio
+async def test_model_selector_base_llm_and_async_selector():
+  chosen = LLMRegistry.new_llm('gemini-2.5-flash')
+
+  async def async_selector(ctx: ReadonlyContext):
+    return chosen if ctx.state.get('use_custom') else None
+
+  agent = LlmAgent(
+      name='test_agent', model='gemini-pro', model_selector=async_selector
+  )
+  ctx_custom = await _create_readonly_context(agent, state={'use_custom': True})
+  ctx_default = await _create_readonly_context(
+      agent, state={'use_custom': False}
+  )
+
+  assert await agent.canonical_model_async(ctx_custom) is chosen
+  assert await agent.canonical_model_async(ctx_default) is agent.canonical_model
+
+
+@pytest.mark.asyncio
+async def test_model_selector_empty_string_raises_value_error():
+  agent = LlmAgent(name='test_agent', model_selector=lambda ctx: '')
+  ctx = await _create_readonly_context(agent)
+
+  with pytest.raises(
+      ValueError, match='model_selector must not return an empty model name'
+  ):
+    await agent.canonical_model_async(ctx)
+
+
+@pytest.mark.asyncio
+async def test_model_selector_invalid_return_type_raises_type_error():
+  agent = LlmAgent(name='test_agent', model_selector=lambda ctx: 123)  # type: ignore[arg-type,return-value]
+  ctx = await _create_readonly_context(agent)
+
+  with pytest.raises(TypeError, match='model_selector must return'):
+    await agent.canonical_model_async(ctx)
+
+
 def test_llm_agent_iter_static_children_sub_agents_and_node_tools():
   """LlmAgent._iter_static_children yields sub-agents and NodeTool/BaseNode tools."""
   from google.adk.tools.agent_tool import AgentTool

@@ -260,6 +260,15 @@ class _ModelCache:
     return isinstance(other, _ModelCache)
 
 
+# Type alias for per-step model selectors: a callable that receives a
+# ReadonlyContext and returns a model name, BaseLlm instance, or None to fall
+# back to the agent's configured model (sync or async).
+ModelSelector: TypeAlias = Callable[
+    [ReadonlyContext],
+    str | BaseLlm | None | Awaitable[str | BaseLlm | None],
+]
+
+
 # TODO: drop the explicit abc.ABC base once BaseNode surfaces ABCMeta to
 # static type checkers.
 class LlmAgent(BaseAgent, abc.ABC):
@@ -299,6 +308,16 @@ class LlmAgent(BaseAgent, abc.ABC):
   When not set, the agent will inherit the model from its ancestor. If no
   ancestor provides a model, the agent uses the default model configured via
   LlmAgent.set_default_model. The built-in default is gemini-3.5-flash.
+  """
+
+  model_selector: ModelSelector | None = None
+  """Optional per-step model selector (sync or async).
+
+  When set, invoked once per model-call step with a ``ReadonlyContext`` to
+  choose the model dynamically. Returning a model name string resolves and
+  caches a ``BaseLlm`` via ``LLMRegistry`` per event loop; returning a
+  ``BaseLlm`` uses that instance directly; returning ``None`` falls back to
+  :attr:`canonical_model`.
   """
 
   _model_cache: _ModelCache = PrivateAttr(default_factory=_ModelCache)
@@ -773,8 +792,9 @@ class LlmAgent(BaseAgent, abc.ABC):
     """The resolved self.model field as BaseLlm, for one invocation.
 
     The async counterpart of :attr:`canonical_model`, and what the flow calls
-    to pick the model for a turn. Resolution may depend on the invocation and
-    may await.
+    to pick the model for a turn. When :attr:`model_selector` is set, it is
+    invoked with ``ctx``; returning ``None`` falls back to
+    :attr:`canonical_model`.
 
     This method is only for use by Agent Development Kit.
 
@@ -783,9 +803,33 @@ class LlmAgent(BaseAgent, abc.ABC):
 
     Returns:
       The model to call.
+
+    Raises:
+      ValueError: If ``model_selector`` returns an empty string.
+      TypeError: If ``model_selector`` returns a value that is not a ``str``,
+        ``BaseLlm``, or ``None``.
     """
-    del ctx  # No resolution yet depends on the invocation.
-    return self.canonical_model
+    if self.model_selector is None:
+      return self.canonical_model
+
+    selected = self.model_selector(ctx)
+    if inspect.isawaitable(selected):
+      selected = await selected
+
+    if selected is None:
+      return self.canonical_model
+    if isinstance(selected, BaseLlm):
+      return selected
+    if isinstance(selected, str):
+      if not selected:
+        raise ValueError('model_selector must not return an empty model name.')
+      return self._model_cache.get(
+          f'model:{selected}', lambda: LLMRegistry.new_llm(selected)
+      )
+    raise TypeError(
+        'model_selector must return a model name (str), BaseLlm instance, or'
+        f' None, got {type(selected).__name__}.'
+    )
 
   async def canonical_live_model_async(self, ctx: ReadonlyContext) -> BaseLlm:
     """The resolved self.model field as BaseLlm for live mode.

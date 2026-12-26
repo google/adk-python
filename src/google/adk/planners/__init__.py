@@ -14,10 +14,12 @@
 
 from .base_planner import BasePlanner
 from .built_in_planner import BuiltInPlanner
+from .built_in_planner import ThinkingConfigProvider
 from .plan_re_act_planner import PlanReActPlanner
 
 __all__ = [
     'BasePlanner',
     'BuiltInPlanner',
     'PlanReActPlanner',
+    'ThinkingConfigProvider',
 ]
