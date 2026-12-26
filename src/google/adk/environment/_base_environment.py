@@ -191,6 +191,12 @@ class BaseEnvironment(ABC):
     in ``ctx.state``, looks them up here and creates them when missing;
     ``is_initialized`` describes only the environment as a whole.
 
+    The ID in state can outlive its resource: a backend may delete an idle
+    resource, and ``release()`` called outside an agent run does not save
+    its state changes. When the resource that an ID names no longer exists,
+    ``initialize`` creates a new one and replaces the ID in state instead of
+    failing.
+
     An exception raised here is raised from the tool call that triggered
     it, so it reaches ``on_tool_error_callback``.
 
@@ -205,6 +211,33 @@ class BaseEnvironment(ABC):
     Called when the environment is no longer needed. The default
     implementation is a no-op. Sub-classes should ensure this method is
     idempotent.
+
+    With a ``USER`` or ``SESSION`` scope, ``close()`` must not destroy a
+    resource that a later run can reconnect to through state, since other
+    instances of the agent may still be using it. ``release()`` destroys one.
+    """
+
+  async def release(self, ctx: Context) -> None:
+    """Destroys the resource that the environment keeps for ``ctx``.
+
+    Which resource that is depends on ``scope``. With ``SESSION``, it is the
+    resource of the session of ``ctx``. With ``USER``, it is the resource
+    that all sessions of the user of ``ctx`` share, so the user's other
+    sessions lose it too. With ``SHARED`` this does nothing; ``close()``
+    releases that resource. The default implementation is a no-op, so an
+    application can call it on any environment.
+
+    Calling it again, or when the resource no longer exists, does nothing.
+    An implementation also clears what it keeps in ``ctx.state``, so the next
+    tool call creates a new resource.
+
+    Code outside an agent run, such as code that deletes a session, passes a
+    context that it makes from the session. State changes on such a context
+    are not saved.
+
+    Args:
+      ctx: The context of a tool call or a callback, or a context made from a
+        session.
     """
 
   @property

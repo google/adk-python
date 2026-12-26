@@ -69,6 +69,12 @@ logger = logging.getLogger("google_adk." + __name__)
 AGENT_REGISTRY_BASE_URL = "https://agentregistry.googleapis.com/v1"
 AGENT_REGISTRY_MTLS_BASE_URL = "https://agentregistry.mtls.googleapis.com/v1"
 
+# WIF (external_account), impersonated, and service-account credentials have
+# requires_scopes=True and no default scopes, so google.auth.default() must be
+# given a scope explicitly or token refresh fails with 400 INVALID_ARGUMENT /
+# invalid_scope.
+_CLOUD_PLATFORM_SCOPE = "https://www.googleapis.com/auth/cloud-platform"
+
 _TRANSPORT_MAPPING = {
     "HTTP_JSON": _compat.TP_HTTP_JSON,
     "JSONRPC": _compat.TP_JSONRPC,
@@ -385,7 +391,7 @@ class AgentRegistry:
   def _connect(self) -> None:
     """Loads default credentials and configures the session that uses them."""
     try:
-      credentials, _ = google.auth.default()
+      credentials, _ = google.auth.default(scopes=[_CLOUD_PLATFORM_SCOPE])
     except google.auth.exceptions.DefaultCredentialsError as e:
       raise RuntimeError(
           f"Failed to get default Google Cloud credentials: {e}"

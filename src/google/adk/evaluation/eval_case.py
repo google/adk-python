@@ -20,8 +20,10 @@ from google.genai import types as genai_types
 import pydantic
 from pydantic import Field
 from pydantic import model_validator
+from pydantic import PrivateAttr
 from typing_extensions import TypeAlias
 
+from ..events.event import Event
 from ..utils._function_call_names import REQUEST_CONFIRMATION_FUNCTION_CALL_NAME
 from ..utils._function_call_names import REQUEST_EUC_FUNCTION_CALL_NAME
 from .app_details import AppDetails
@@ -98,6 +100,10 @@ class InvocationEvents(EvalBaseModel):
 IntermediateDataType: TypeAlias = IntermediateData | InvocationEvents
 
 
+def _is_none(value: object) -> bool:
+  return value is None
+
+
 class Invocation(EvalBaseModel):
   """Represents a single invocation."""
 
@@ -149,6 +155,20 @@ class Invocation(EvalBaseModel):
   None otherwise.
   """
 
+  time_to_first_response_token: float | None = Field(
+      default=None, ge=0.0, allow_inf_nan=False, exclude_if=_is_none
+  )
+  """Wall-clock seconds from turn start to the first visible text token.
+
+  Measured only when the eval ran inference with `enable_sse_streaming=True`:
+  elapsed seconds from turn start (`started_at`) to the first non-user event
+  containing a visible non-whitespace text part (`part.text.strip()` and not
+  `part.thought`), rounded to 3 decimals. Left None for non-streaming runs,
+  stored sessions, hand-written eval cases, or turns with no visible text.
+  Omitted from serialized JSON when None so default non-streaming result files
+  stay wire-compatible with older readers under `extra="forbid"`.
+  """
+
   rubrics: list[Rubric] | None = Field(
       default=None,
   )
@@ -156,6 +176,16 @@ class Invocation(EvalBaseModel):
 
   app_details: AppDetails | None = Field(default=None)
   """Details about the App that was used for this invocation."""
+
+  _inference_call_count: int | None = PrivateAttr(default=None)
+  """Number of model generations in this invocation, however they streamed.
+
+  Counted while session events are converted, from turn completion markers
+  that the invocation's events no longer carry. Kept in memory and never
+  written out, so eval files stay readable by ADK versions that reject unknown
+  fields. None for unary invocations and for an invocation read back from a
+  file; `inference_call_count_v1` then counts one call per model event.
+  """
 
 
 SessionState: TypeAlias = dict[str, Any]
@@ -179,12 +209,22 @@ class SessionInput(EvalBaseModel):
   Artifacts are keyed by (app_name, user_id, session_id), so a fixed session id
   lets an eval case reach artifacts that were pre-loaded for that session. When
   unset, a random session id is generated per case. An existing session under
-  this id is reused as-is, so `state` only applies when the session has to be
-  created.
+  this id is reused as-is, so `state` and `events` only apply when the session
+  has to be created.
   """
 
   state: SessionState = Field(default_factory=dict)
   """The state of the session."""
+
+  events: list[Event] | None = Field(default=None)
+  """Optional pre-populated events to initialize the session with.
+
+  Events are marked as restored (stripping any ADK-internal metadata) and
+  appended through `session_service.append_event` after the session is
+  created, so `partial` events are dropped and each `state_delta` is applied.
+  The author of the last event can affect which agent handles the first turn.
+  Events are ignored when a pinned `session_id` names an existing session.
+  """
 
 
 StaticConversation: TypeAlias = list[Invocation]

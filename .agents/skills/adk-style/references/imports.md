@@ -12,6 +12,9 @@
   package to eagerly load unrelated modules.
 - **CLI package** (`cli/`):
   - Treat it as an external package.
+  - For visibility it still counts as part of ADK: it may import from `_`
+    modules, but not another module's `_` names (see the visibility
+    reference).
   - Use **relative imports** for files within `cli/`.
   - Use **absolute imports** for files outside `cli/`.
   - **Dependency direction**: `cli/` may import from the rest of the codebase;

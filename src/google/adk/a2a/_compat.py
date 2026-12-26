@@ -1340,3 +1340,15 @@ def part_kind_label(part: Any) -> str:
   1.x:   ``Part`` is a flat proto message, so report its concrete class name.
   """
   return type(part).__name__ if IS_A2A_V1 else "FilePart"
+
+
+def make_invalid_params_error(message: str) -> Exception:
+  """Builds an A2A InvalidParamsError exception for the active SDK major."""
+  if IS_A2A_V1:
+    from a2a.utils.errors import InvalidParamsError  # type: ignore[attr-defined]
+
+    return cast(Exception, InvalidParamsError(message=message))
+  from a2a.types import InvalidParamsError  # type: ignore[attr-defined]
+  from a2a.utils.errors import ServerError  # type: ignore[attr-defined]
+
+  return cast(Exception, ServerError(error=InvalidParamsError(message=message)))

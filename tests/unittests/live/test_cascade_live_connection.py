@@ -31,6 +31,7 @@ import logging
 from typing import Any
 from typing import AsyncGenerator
 from typing import AsyncIterator
+from typing import get_type_hints
 from typing import NamedTuple
 from unittest import mock
 
@@ -1464,3 +1465,18 @@ async def test_send_context_update_sends_nothing_to_models():
   await connection.send_context_update(system_instruction='Be brief.')
 
   assert llm.mock_calls + stt.mock_calls + tts.mock_calls == []
+
+
+def test_type_hints_resolve_at_runtime():
+  assert get_type_hints(_cascade_live_connection._with_client_label) == {
+      'config': types.GenerateContentConfig | None,
+      'label': str,
+      'return': types.GenerateContentConfig,
+  }
+  assert get_type_hints(
+      CascadeLiveConnection.send_context_update, include_extras=True
+  ) == {
+      'system_instruction': str | None,
+      'tools': types.ToolListUnion | None,
+      'return': type(None),
+  }

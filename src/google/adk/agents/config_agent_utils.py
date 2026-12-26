@@ -15,6 +15,7 @@
 from __future__ import annotations
 
 import collections.abc
+import functools
 import importlib
 import inspect
 import logging
@@ -223,12 +224,14 @@ class _AgentConfigMapper:
         # ADK built-in tools
         module = importlib.import_module("google.adk.tools")
         obj = getattr(module, tool_config.name)
+        _validate_resolved_object(obj, tool_config.name)
       else:
         # User-defined tools
         _validate_module_reference(tool_config.name)
         module_path, obj_name = tool_config.name.rsplit(".", 1)
         module = importlib.import_module(module_path)
         obj = getattr(module, obj_name)
+        _validate_resolved_object(obj, tool_config.name)
 
       if isinstance(obj, BaseTool) or isinstance(obj, BaseToolset):
         resolved_tools.append(obj)
@@ -1023,20 +1026,111 @@ _BLOCKED_MODULES = frozenset({
     # requiring no other preconditions.
     "ruamel",
     "yaml",
-    # Core ADK dependencies with process, import, or file-mutation entry points.
+    # Core ADK dependencies with process, import, eval, pickle, or file-mutation
+    # entry points.
     "anyio",
     "click",
     "dotenv",
+    "fastapi",
     "graphviz",
+    "pydantic",
     "uvicorn",
     "watchdog",
 })
 
-_BLOCKED_MODULE_PREFIXES = (
-    "google.adk.cli",
-    "pydantic._internal",
-    "pydantic.v1",
-)
+_BLOCKED_MODULE_PREFIXES = ("google.adk.cli",)
+
+
+def _blocked_module_reason(module_name: str) -> str | None:
+  """Returns why `module_name` is on the denylist, or None if allowed."""
+  top_module = module_name.split(".", 1)[0]
+  if top_module in _BLOCKED_MODULES or top_module in _STDLIB_MODULES:
+    return (
+        f"Agent configurations cannot import from '{top_module}'. The Python "
+        "standard library is blocked in full because too much of it can "
+        "execute arbitrary code. Reference your own agent package, "
+        "'google.adk', or a third-party package instead."
+    )
+  if any(
+      module_name == prefix or module_name.startswith(f"{prefix}.")
+      for prefix in _BLOCKED_MODULE_PREFIXES
+  ):
+    return "Agent configurations cannot import CLI or library-internal modules."
+  return None
+
+
+def _origin_module_name(obj: Any) -> str | None:
+  """Returns the defining module for a module, class, routine, or callable."""
+  if inspect.ismodule(obj):
+    return obj.__name__
+  if inspect.isclass(obj) or inspect.isroutine(obj) or callable(obj):
+    module_name = getattr(obj, "__module__", None)
+    if isinstance(module_name, str) and module_name:
+      return module_name
+    objclass = getattr(obj, "__objclass__", None)
+    if isinstance(objclass, type) and objclass.__module__:
+      return objclass.__module__
+    bound_self = getattr(obj, "__self__", None)
+    if bound_self is not None:
+      if inspect.ismodule(bound_self):
+        return bound_self.__name__
+      bound_owner = (
+          bound_self if isinstance(bound_self, type) else type(bound_self)
+      )
+      bound_module = getattr(bound_owner, "__module__", None)
+      if isinstance(bound_module, str) and bound_module:
+        return bound_module
+    type_module = getattr(type(obj), "__module__", None)
+    if isinstance(type_module, str) and type_module:
+      return type_module
+  return None
+
+
+def _unwrap_resolved_object(obj: Any, fully_qualified_name: str) -> Any:
+  """Unwraps functools.partial and __wrapped__ chains with cycle detection."""
+  seen: dict[int, Any] = {id(obj): obj}
+  recursion_limit = sys.getrecursionlimit()
+  while True:
+    if isinstance(obj, functools.partial):
+      next_obj = obj.func
+    elif not isinstance(obj, type):
+      wrapped = getattr(obj, "__wrapped__", None)
+      if wrapped is None or not (
+          callable(wrapped) or inspect.ismodule(wrapped)
+      ):
+        return obj
+      next_obj = wrapped
+    else:
+      return obj
+    next_id = id(next_obj)
+    if next_id in seen or len(seen) >= recursion_limit:
+      raise ValueError(
+          f"Blocked module reference: {fully_qualified_name!r} has a wrapper"
+          " cycle."
+      )
+    seen[next_id] = next_obj
+    obj = next_obj
+
+
+def _validate_resolved_object(obj: Any, fully_qualified_name: str) -> None:
+  """Blocks resolved objects whose defining module is on the denylist."""
+  if not _ENFORCE_DENYLIST:
+    return
+  obj = _unwrap_resolved_object(obj, fully_qualified_name)
+  if (
+      inspect.isclass(obj)
+      and issubclass(obj, BaseModel)
+      and obj is not BaseModel
+  ):
+    generic_metadata = obj.__pydantic_generic_metadata__
+    if generic_metadata["origin"] is not None and generic_metadata["args"]:
+      return
+  origin_module = _origin_module_name(obj)
+  if origin_module is not None and _blocked_module_reason(origin_module):
+    raise ValueError(
+        f"Blocked module reference: {fully_qualified_name!r} resolves to"
+        f" blocked module {origin_module!r}."
+    )
 
 
 def _validate_module_reference(fully_qualified_name: str) -> None:
@@ -1048,29 +1142,23 @@ def _validate_module_reference(fully_qualified_name: str) -> None:
 
   Raises:
     ValueError: If the reference targets the Python standard library, a module
-      in ``_BLOCKED_MODULES``, ``_BLOCKED_MODULE_PREFIXES``, or a private
-      symbol under ``google.adk``.
+      in ``_BLOCKED_MODULES``, ``_BLOCKED_MODULE_PREFIXES``, a private module
+      segment, a dunder attribute, or a private symbol under ``google.adk``.
   """
   if not _ENFORCE_DENYLIST:
     return
-  parts = fully_qualified_name.split(".")
-  top_module = parts[0]
-  if top_module in _BLOCKED_MODULES or top_module in _STDLIB_MODULES:
+  if reason := _blocked_module_reason(fully_qualified_name):
     raise ValueError(
-        f"Blocked module reference: {fully_qualified_name!r}. Agent "
-        f"configurations cannot import from '{top_module}'. The Python "
-        "standard library is blocked in full because too much of it can "
-        "execute arbitrary code. Reference your own agent package, "
-        "'google.adk', or a third-party package instead."
+        f"Blocked module reference: {fully_qualified_name!r}. {reason}"
     )
-  if any(
-      fully_qualified_name == prefix
-      or fully_qualified_name.startswith(f"{prefix}.")
-      for prefix in _BLOCKED_MODULE_PREFIXES
-  ):
+  parts = fully_qualified_name.split(".")
+  if any(segment.startswith("_") for segment in parts[:-1]) or parts[
+      -1
+  ].startswith("__"):
     raise ValueError(
         f"Blocked module reference: {fully_qualified_name!r}. Agent"
-        " configurations cannot import CLI or library-internal modules."
+        " configurations cannot reference private modules or dunder"
+        " attributes."
     )
   if parts[:2] == ["google", "adk"] and any(
       segment.startswith("_") for segment in parts[2:]
@@ -1091,7 +1179,9 @@ def resolve_fully_qualified_name(name: str) -> Any:
     module_path, obj_name = name.rsplit(".", 1)
     _validate_module_reference(name)
     module = importlib.import_module(module_path)
-    return getattr(module, obj_name)
+    obj = getattr(module, obj_name)
+    _validate_resolved_object(obj, name)
+    return obj
   except Exception as e:
     raise ValueError(f"Invalid fully qualified name: {name}") from e
 
@@ -1154,6 +1244,7 @@ def _resolve_agent_code_reference(code: str) -> BaseNode:
   module_path, obj_name = code.rsplit(".", 1)
   module = importlib.import_module(module_path)
   obj = getattr(module, obj_name)
+  _validate_resolved_object(obj, code)
 
   from ..workflow._base_node import BaseNode
 
@@ -1195,7 +1286,7 @@ def resolve_code_reference(code_config: CodeConfig) -> Any:
   module_path, obj_name = code_config.name.rsplit(".", 1)
   try:
     module = importlib.import_module(module_path)
-    return getattr(module, obj_name)
+    obj = getattr(module, obj_name)
   except ModuleNotFoundError as e:
     # The docstring has always promised ValueError for a reference that does
     # not resolve, and callers rely on it -- including agent classes that
@@ -1217,6 +1308,8 @@ def resolve_code_reference(code_config: CodeConfig) -> Any:
   except AttributeError as e:
     # The module imported cleanly but holds no such symbol.
     raise ValueError(f"Invalid fully qualified name: {code_config.name}") from e
+  _validate_resolved_object(obj, code_config.name)
+  return obj
 
 
 def resolve_callbacks(callbacks_config: list[CodeConfig]) -> Any:

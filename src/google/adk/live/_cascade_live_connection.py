@@ -80,7 +80,7 @@ def _sends_google_tracking_headers(llm: BaseLlm) -> bool:
 
 
 def _with_client_label(
-    config: Optional[types.GenerateContentConfig], label: str
+    config: types.GenerateContentConfig | None, label: str
 ) -> types.GenerateContentConfig:
   """Returns a copy of `config` whose tracking headers also carry `label`.
 
@@ -302,8 +302,8 @@ class CascadeLiveConnection(BaseLlmConnection):
   async def send_context_update(
       self,
       *,
-      system_instruction: Optional[str] = None,
-      tools: Optional[types.ToolListUnion] = None,
+      system_instruction: str | None = None,
+      tools: types.ToolListUnion | None = None,
   ) -> None:
     # Each turn copies the shared llm_request, which the flow updates.
     return

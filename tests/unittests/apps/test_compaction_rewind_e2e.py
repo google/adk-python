@@ -22,8 +22,8 @@ building a prompt the contents processor honors the marker and drops the rewound
 events, and the post-invocation sliding-window compactor honors it too, so a
 compaction summary covers only live events.
 
-Both paths share the `_apply_rewinds` helper as the single source of truth for
-"which events are live" after rewinds.
+Both paths share the `get_active_events` helper as the single source of truth
+for "which events are live" after rewinds.
 """
 
 from google.adk.agents.llm_agent import Agent

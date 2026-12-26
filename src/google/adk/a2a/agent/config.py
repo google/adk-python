@@ -26,9 +26,12 @@ from typing import Literal
 from a2a.server.events import Event as A2AEvent
 from a2a.types import Message as A2AMessage
 from pydantic import BaseModel
+from pydantic import ConfigDict
+from pydantic import model_validator
 from typing_extensions import Self
 
 from .. import _compat
+from ...a2a.converters._file_uri_policy import FileUriPolicy
 from ...a2a.converters.part_converter import A2APartToGenAIPartConverter
 from ...a2a.converters.part_converter import convert_a2a_part_to_genai_part
 from ...a2a.converters.to_adk_event import A2AArtifactUpdateToEventConverter
@@ -109,6 +112,8 @@ class CardRequestInterceptor(BaseModel):
 class A2aRemoteAgentConfig(BaseModel):
   """Configuration for A2A remote agents."""
 
+  model_config = ConfigDict(arbitrary_types_allowed=True)
+
   # Converts standard A2A Messages into ADK Event.
   a2a_message_converter: A2AMessageToEventConverter = (
       convert_a2a_message_to_event
@@ -134,6 +139,13 @@ class A2aRemoteAgentConfig(BaseModel):
       convert_a2a_part_to_genai_part
   )
 
+  file_uri_policy: FileUriPolicy | None = None
+  """Controls which file URIs returned by the remote agent may reach the model.
+
+  When unset, ``DEFAULT_POLICY`` applies and replaces file URIs with a text
+  placeholder. Mutually exclusive with a custom ``a2a_part_converter``.
+  """
+
   request_interceptors: list[RequestInterceptor] | None = None
 
   card_request_interceptors: list[CardRequestInterceptor] | None = None
@@ -146,6 +158,18 @@ class A2aRemoteAgentConfig(BaseModel):
   while ``"namespaced"`` derives a SHA-256 digest of the app name, user ID, and
   session ID so distinct local users or apps never share a remote context.
   """
+
+  @model_validator(mode="after")
+  def _validate_file_uri_policy(self) -> Self:
+    if (
+        self.file_uri_policy is not None
+        and self.a2a_part_converter is not convert_a2a_part_to_genai_part
+    ):
+      raise ValueError(
+          "Set file_uri_policy or a2a_part_converter, not both; a custom"
+          " converter can delegate to make_a2a_part_converter(policy)."
+      )
+    return self
 
   def __deepcopy__(
       self, memo: dict[int, Any] | None = None

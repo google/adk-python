@@ -2683,6 +2683,71 @@ def test_count_chars_in_content():
   assert compaction_module._count_chars_in_content(content) == 7 + 15
 
 
+def test_count_chars_in_content_non_ascii_response_not_escaped():
+  """Non-ASCII tool responses must not be inflated by JSON escaping.
+
+  ``json.dumps`` defaults to ``ensure_ascii=True``, turning each non-ASCII
+  character into a 6-character ``\\uXXXX`` escape. Counting the escaped string
+  overestimates the prompt size ~2-3x for CJK/Cyrillic/Greek content, so the
+  token-threshold compaction fires long before the prompt reaches the limit.
+  """
+  # pylint: disable=protected-access
+  text = (  # "Відповідно"
+      '\u0412\u0456\u0434\u043f\u043e\u0432\u0456\u0434\u043d\u043e'
+  )
+  content = types.Content(
+      role='user',
+      parts=[
+          types.Part(
+              function_response=types.FunctionResponse(
+                  id='call1',
+                  name='my_tool',
+                  response={'text': text},
+              )
+          )
+      ],
+  )
+  # "my_tool" (7) plus the JSON-rendered payload. With ensure_ascii=False the
+  # 8 non-ASCII characters stay one character each instead of \uXXXX (6 each).
+  unescaped_len = len(json.dumps({'text': text}, ensure_ascii=False))
+  escaped_len = len(json.dumps({'text': text}))
+  counted = compaction_module._count_chars_in_content(content)
+  assert counted == 7 + unescaped_len
+  assert counted < 7 + escaped_len
+
+
+def test_count_chars_in_content_function_call_args_non_ascii():
+  """``function_call.args`` is measured without JSON escaping.
+
+  The default ``json.dumps`` escapes every non-ASCII character to a
+  six-character ``\\uXXXX`` run; counting the escaped form over-states how
+  much prompt space the arguments actually occupy.
+  """
+  # pylint: disable=protected-access
+  args = {
+      'query': (
+          '\u0412\u0456\u0434\u043f\u043e\u0432\u0456\u0434\u043d\u043e'
+          ' \u0434\u043e \u0441\u0442\u0430\u0442\u0442\u0456 242'
+      )
+  }
+  content = types.Content(
+      role='model',
+      parts=[
+          types.Part(
+              function_call=types.FunctionCall(
+                  id='c1', name='search', args=args
+              )
+          )
+      ],
+  )
+  unescaped = len(json.dumps(args, ensure_ascii=False))
+  escaped = len(json.dumps(args))
+  assert escaped > unescaped  # sanity: escaping adds characters
+  counted = compaction_module._count_chars_in_content(content)
+  assert counted == len('search') + unescaped
+  assert counted < len('search') + escaped
+
+
 _LONG_TURN = 'a turn long enough to be worth summarizing. ' * 50
 _SHORT_TURN = 'and one that is not.'
 
@@ -3117,6 +3182,137 @@ async def test_token_threshold_compaction_scopes_to_target_isolation_scope():
   assert summarizer.called_with_events == [child_ev1, child_ev2]
   appended_event = session_service.append_event.call_args.kwargs['event']
   assert appended_event.isolation_scope == 'task-scope-1'
+
+
+def _branch_test_event(
+    timestamp: float, branch: str | None, part: str, invocation_id: str
+) -> Event:
+  """Builds an event whose part is `text`, `call:<id>` or `response:<id>`."""
+  kind, _, call_id = part.partition(':')
+  if kind == 'call':
+    content_part = Part(
+        function_call=types.FunctionCall(id=call_id, name='tool', args={})
+    )
+  elif kind == 'response':
+    content_part = Part(
+        function_response=types.FunctionResponse(
+            id=call_id, name='tool', response={'ok': True}
+        )
+    )
+  else:
+    content_part = Part(text=_LONG_TURN)
+  return Event(
+      timestamp=timestamp,
+      invocation_id=invocation_id,
+      author='inner',
+      branch=branch,
+      content=Content(
+          role='user' if kind == 'response' else 'model', parts=[content_part]
+      ),
+  )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ('current_branch', 'events', 'retention', 'summarized', 'bounds'),
+    [
+        pytest.param(
+            'workflow_tool@fc-1',
+            [
+                (None, 'call:fc-1', 'inv1'),
+                ('workflow_tool@fc-1', 'text', 'inv1'),
+                ('workflow_tool@fc-1', 'call:fc-2', 'inv1'),
+                ('workflow_tool@fc-1.helper_tool@fc-2', 'text', 'inv1'),
+                ('workflow_tool@fc-1', 'response:fc-2', 'inv1'),
+                (None, 'response:fc-1', 'inv1'),
+                (None, 'text', 'inv1'),
+            ],
+            1,
+            [0, 1, 2, 4, 5],
+            (1.0, 6.0),
+            id='tool_below_the_agents_own_tool_branch',
+        ),
+        pytest.param(
+            'workflow_tool@fc-1',
+            [
+                (None, 'call:fc-0', 'inv1'),
+                ('write_report@fc-0', 'text', 'inv1'),
+                (None, 'response:fc-0', 'inv1'),
+                ('workflow_tool@fc-1', 'text', 'inv1'),
+                ('workflow_tool@fc-1', 'text', 'inv1'),
+            ],
+            1,
+            [0, 2, 3],
+            (1.0, 4.0),
+            id='sibling_tool_branch',
+        ),
+        pytest.param(
+            None,
+            [
+                (None, 'text', 'inv1'),
+                (None, 'call:fc-1', 'inv1'),
+                ('write_report@fc-1', 'text', 'inv1'),
+                (None, 'text', 'inv2'),
+                (None, 'text', 'inv2'),
+            ],
+            2,
+            [0, 1],
+            (1.0, 3.0),
+            id='dropped_event_ends_the_range',
+        ),
+    ],
+)
+async def test_token_threshold_compaction_drops_tool_sub_branch_events(
+    current_branch, events, retention, summarized, bounds
+):
+  """The summarizer gets no tool sub-branch event; the summary spans them all.
+
+  Setup: an agent `inner` on `current_branch` whose session holds tool
+    sub-branch events: below its own tool branch, on a sibling tool branch,
+    or, from a call that never answered, at the end of the range.
+  Act: token-threshold compaction for that agent.
+  Assert: the summarizer gets every event in the range except the tool
+    sub-branch ones, and the summary keeps the range's first and last
+    timestamps.
+  """
+  # Arrange
+  session_events = [
+      _branch_test_event(index + 1.0, branch, part, invocation_id)
+      for index, (branch, part, invocation_id) in enumerate(events)
+  ]
+  expected_events = [session_events[index] for index in summarized]
+  summary = _create_trace_compacted_event(
+      start_ts=expected_events[0].timestamp,
+      end_ts=expected_events[-1].timestamp,
+      summary_text='inner summary',
+  )
+  summarizer = _StubSummarizer(summary)
+  config = EventsCompactionConfig(
+      summarizer=summarizer, token_threshold=10, event_retention_size=retention
+  )
+  session = Session(
+      app_name='test', user_id='u1', id='session-id', events=session_events
+  )
+
+  # Act
+  compacted = (
+      await compaction_module._run_compaction_for_token_threshold_config(
+          config=config,
+          session=session,
+          session_service=AsyncMock(spec=BaseSessionService),
+          agent=Mock(spec=BaseAgent),
+          agent_name='inner',
+          current_branch=current_branch,
+      )
+  )
+
+  # Assert
+  assert compacted is True
+  assert summarizer.called_with_events == expected_events
+  assert (
+      summary.actions.compaction.start_timestamp,
+      summary.actions.compaction.end_timestamp,
+  ) == bounds
 
 
 def test_latest_prompt_token_count_includes_parent_task_delegation_input():

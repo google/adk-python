@@ -152,7 +152,7 @@ def _process_compaction_events(
   return [event for _, _, event in processed_items]
 
 
-def _recover_compacted_function_calls(
+def recover_compacted_function_calls(
     events: list[Event],
     source_events: list[Event],
 ) -> list[Event]:
@@ -164,7 +164,7 @@ def _recover_compacted_function_calls(
   intermediate placeholder response, then the real result arrives on resume
   (a later event not covered by the summary). That surviving response would
   be orphaned, which breaks call/response pairing during prompt assembly (it
-  raises in `_rearrange_events_for_latest_function_response`).
+  raises in `rearrange_events_for_latest_function_response`).
 
   For each response whose call is no longer present, this restores the
   original call event from `source_events` (the pre-compaction list),
@@ -254,9 +254,14 @@ def _recover_compacted_function_calls(
   return result if reinjected_calls else events
 
 
+# Temporary backward-compatibility alias; remove once callers migrate.
+_recover_compacted_function_calls = recover_compacted_function_calls
+
+
 __all__ = [
     'CompactionRequestProcessor',
     '_process_compaction_events',
     '_recover_compacted_function_calls',
+    'recover_compacted_function_calls',
     'request_processor',
 ]

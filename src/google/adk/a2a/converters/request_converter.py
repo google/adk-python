@@ -25,8 +25,10 @@ from pydantic import BaseModel
 
 from .. import _compat
 from ...agents.run_config import RunConfig
+from ._user_parts import to_user_parts
 from .part_converter import A2APartToGenAIPartConverter
 from .part_converter import convert_a2a_part_to_genai_part
+from .part_converter import is_file_uri_placeholder
 
 logger = logging.getLogger('google_adk.' + __name__)
 
@@ -107,7 +109,7 @@ def convert_a2a_request_to_agent_run_request(
     A AgentRunRequest object ready to be used as arguments for the ADK runner.
 
   Raises:
-    ValueError: If the request message is None.
+    ValueError: If the request message is None or contains a function call.
   """
 
   if not request.message:
@@ -124,6 +126,11 @@ def convert_a2a_request_to_agent_run_request(
     if not isinstance(genai_parts, list):
       genai_parts = [genai_parts] if genai_parts else []
     output_parts.extend(genai_parts)
+  output_parts = to_user_parts(output_parts)
+
+  # The runner rejects a function response mixed with text parts.
+  if any(p.function_response is not None for p in output_parts):
+    output_parts = [p for p in output_parts if not is_file_uri_placeholder(p)]
 
   return AgentRunRequest(
       user_id=_get_user_id(request),

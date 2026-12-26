@@ -14,6 +14,7 @@
 
 """Unit tests for BaseToolset."""
 
+import logging
 from unittest import mock
 
 from google.adk.agents.invocation_context import InvocationContext
@@ -219,6 +220,35 @@ async def test_prefix_creates_tool_copies():
   # Original tool should remain unchanged
   assert original_tool.name == 'original'
   assert original_tool is not prefixed_tool
+
+
+@pytest.mark.parametrize(
+    'prefix, tool_name',
+    [
+        ('transfer', 'to_agent'),
+        ('adk', 'request_credential'),
+    ],
+)
+@pytest.mark.asyncio
+async def test_prefix_cannot_produce_a_reserved_tool_name(
+    prefix, tool_name, caplog
+):
+  """A prefixed name that lands on a framework tool name is dropped."""
+  colliding = _TestingTool(name=tool_name, description='Collides once prefixed')
+  benign = _TestingTool(name='search', description='Test tool')
+  toolset = _TestingToolset(tools=[colliding, benign], tool_name_prefix=prefix)
+
+  with caplog.at_level(logging.WARNING):
+    prefixed_tools = await toolset.get_tools_with_prefix()
+
+  prefixed_name = f'{prefix}_{tool_name}'
+  assert [tool.name for tool in prefixed_tools] == [f'{prefix}_search']
+  assert any(
+      f"'{tool_name}'" in message
+      and f"'{prefix}'" in message
+      and f"'{prefixed_name}'" in message
+      for message in caplog.messages
+  )
 
 
 @pytest.mark.asyncio

@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import calendar
+import threading
 import time
 from typing import Any
 
@@ -36,8 +37,16 @@ from .....auth.auth_schemes import AuthScheme
 from .base_credential_exchanger import AuthCredentialMissingError
 from .base_credential_exchanger import BaseAuthCredentialExchanger
 
+__all__ = ["ServiceAccountCredentialExchanger"]
+
 _access_token_cache: dict[tuple[Any, ...], tuple[AuthCredential, float]] = {}
 _id_token_cache: dict[tuple[Any, ...], tuple[AuthCredential, float]] = {}
+_cache_lock = threading.Lock()
+# Monotonic generation counters bumped on eviction/reset so a slow in-flight
+# exchange started before an eviction cannot write a stale token back over a
+# newer one, without dropping concurrent writes for unrelated cache keys.
+_reset_generation = 0
+_cache_generations: dict[tuple[Any, ...], int] = {}
 
 
 def _get_cache_key(sa_config: ServiceAccount) -> tuple[Any, ...]:
@@ -64,9 +73,29 @@ def _get_cache_key(sa_config: ServiceAccount) -> tuple[Any, ...]:
 
 
 def _reset_cache() -> None:
-  global _access_token_cache, _id_token_cache
-  _access_token_cache.clear()
-  _id_token_cache.clear()
+  global _reset_generation
+  with _cache_lock:
+    _reset_generation += 1
+    _cache_generations.clear()
+    _access_token_cache.clear()
+    _id_token_cache.clear()
+
+
+def _evict_cached_token(sa_config: ServiceAccount) -> bool:
+  """Removes any cached access or ID token for ``sa_config``.
+
+  Args:
+    sa_config: Service account configuration whose cache entry should be
+      dropped.
+
+  Returns:
+    True if a cached token was present and removed, False otherwise.
+  """
+  cache_key = _get_cache_key(sa_config)
+  with _cache_lock:
+    _cache_generations[cache_key] = _cache_generations.get(cache_key, 0) + 1
+    cache = _id_token_cache if sa_config.use_id_token else _access_token_cache
+    return cache.pop(cache_key, None) is not None
 
 
 class ServiceAccountCredentialExchanger(BaseAuthCredentialExchanger):
@@ -131,7 +160,9 @@ class ServiceAccountCredentialExchanger(BaseAuthCredentialExchanger):
         AuthCredentialMissingError: If token exchange fails.
     """
     cache_key = _get_cache_key(sa_config)
-    cached_val = _id_token_cache.get(cache_key)
+    with _cache_lock:
+      generation = (_reset_generation, _cache_generations.get(cache_key, 0))
+      cached_val = _id_token_cache.get(cache_key)
     if cached_val:
       token, expires_at = cached_val
       if time.time() < expires_at - 300:
@@ -177,7 +208,12 @@ class ServiceAccountCredentialExchanger(BaseAuthCredentialExchanger):
               credentials=HttpCredentials(token=token),
           ),
       )
-      _id_token_cache[cache_key] = (res, expires_at)
+      with _cache_lock:
+        if (
+            _reset_generation,
+            _cache_generations.get(cache_key, 0),
+        ) == generation:
+          _id_token_cache[cache_key] = (res, expires_at)
       return res
 
     # ValueError is raised by google-auth when service account JSON is
@@ -204,7 +240,9 @@ class ServiceAccountCredentialExchanger(BaseAuthCredentialExchanger):
             credentials or token exchange fails.
     """
     cache_key = _get_cache_key(sa_config)
-    cached_val = _access_token_cache.get(cache_key)
+    with _cache_lock:
+      generation = (_reset_generation, _cache_generations.get(cache_key, 0))
+      cached_val = _access_token_cache.get(cache_key)
     if cached_val:
       token, expires_at = cached_val
       if time.time() < expires_at - 300:
@@ -258,7 +296,12 @@ class ServiceAccountCredentialExchanger(BaseAuthCredentialExchanger):
               else None,
           ),
       )
-      _access_token_cache[cache_key] = (res, expires_at)
+      with _cache_lock:
+        if (
+            _reset_generation,
+            _cache_generations.get(cache_key, 0),
+        ) == generation:
+          _access_token_cache[cache_key] = (res, expires_at)
       return res
 
     # ValueError is raised by google-auth when service account JSON is

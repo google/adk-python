@@ -12,6 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import copy
+import logging
 from typing import Any
 
 from google.adk.tools.openapi_tool.openapi_spec_parser.openapi_spec_parser import OpenApiSpecParser
@@ -293,6 +295,169 @@ def test_parse_spec_with_servers(openapi_spec_generator):
   assert parsed_operations[0].endpoint.base_url == "https://api.example.com"
 
 
+_REGION_URL = "https://{region}.api.example.com/{basePath}"
+_REGION_VARIABLES = {
+    "region": {"default": "us", "enum": ["us", "eu"]},
+    "basePath": {"default": "v2"},
+}
+
+
+@pytest.mark.parametrize(
+    ("level", "url", "variables", "expected_url"),
+    [
+        pytest.param(
+            "root",
+            _REGION_URL,
+            _REGION_VARIABLES,
+            "https://us.api.example.com/v2",
+            id="root",
+        ),
+        pytest.param(
+            "path",
+            _REGION_URL,
+            _REGION_VARIABLES,
+            "https://us.api.example.com/v2",
+            id="path",
+        ),
+        pytest.param(
+            "operation",
+            _REGION_URL,
+            _REGION_VARIABLES,
+            "https://us.api.example.com/v2",
+            id="operation",
+        ),
+        pytest.param(
+            "root",
+            "https://{env}api.example.com",
+            {"env": {"default": ""}},
+            "https://api.example.com",
+            id="empty_default",
+        ),
+    ],
+)
+def test_parse_spec_with_server_variables(
+    openapi_spec_generator, caplog, level, url, variables, expected_url
+):
+  """Server URL variables are filled with their defaults, logging nothing."""
+  openapi_spec = create_minimal_openapi_spec()
+  openapi_spec["servers"] = [{"url": "https://root.example.com"}]
+  holder = {
+      "root": openapi_spec,
+      "path": openapi_spec["paths"]["/test"],
+      "operation": openapi_spec["paths"]["/test"]["get"],
+  }[level]
+  holder["servers"] = [{"url": url, "variables": variables}]
+
+  with caplog.at_level(logging.WARNING):
+    parsed_operations = openapi_spec_generator.parse(openapi_spec)
+
+  assert len(parsed_operations) == 1
+  assert parsed_operations[0].endpoint.base_url == expected_url
+  assert not [r for r in caplog.records if r.levelno == logging.WARNING]
+
+
+@pytest.mark.parametrize(
+    ("default", "expected_url"),
+    [
+        ("https", "https://ops.example.com"),
+        ("http", "https://root.example.com"),
+    ],
+)
+def test_nested_server_filled_before_https_downgrade_check(
+    openapi_spec_generator, default, expected_url
+):
+  """A nested server's scheme is filled before the downgrade check runs."""
+  openapi_spec = create_minimal_openapi_spec()
+  openapi_spec["servers"] = [{"url": "https://root.example.com"}]
+  openapi_spec["paths"]["/test"]["get"]["servers"] = [{
+      "url": "{scheme}://ops.example.com",
+      "variables": {"scheme": {"default": default}},
+  }]
+
+  parsed_operations = openapi_spec_generator.parse(openapi_spec)
+
+  assert parsed_operations[0].endpoint.base_url == expected_url
+
+
+@pytest.mark.parametrize(
+    ("url", "variables", "expected_url", "placeholder", "reason"),
+    [
+        pytest.param(
+            "https://{region}.api.example.com/{basePath}",
+            {"region": {"enum": ["us", "eu"]}, "basePath": {"default": "v2"}},
+            "https://{region}.api.example.com/v2",
+            "region",
+            "has no default",
+            id="missing_default",
+        ),
+        pytest.param(
+            "https://{region}.api.example.com",
+            {"region": {"default": None}},
+            "https://{region}.api.example.com",
+            "region",
+            "has no default",
+            id="null_default",
+        ),
+        pytest.param(
+            "https://{region}.api.example.com/{version}",
+            {"region": {"default": "us"}},
+            "https://us.api.example.com/{version}",
+            "version",
+            "no server variable defines it",
+            id="unknown_placeholder",
+        ),
+        pytest.param(
+            "https://{region}.api.example.com",
+            {"region": "us"},
+            "https://{region}.api.example.com",
+            "region",
+            "is not an object",
+            id="invalid_variable",
+        ),
+        pytest.param(
+            "https://{region}.api.example.com",
+            ["region"],
+            "https://{region}.api.example.com",
+            "region",
+            "no server variable defines it",
+            id="invalid_variables",
+        ),
+        pytest.param(
+            "https://{re\ngion}.api.example.com",
+            {},
+            "https://{re\ngion}.api.example.com",
+            "re\\ngion",
+            "no server variable defines it",
+            id="control_character_escaped",
+        ),
+    ],
+)
+def test_parse_spec_with_unfillable_server_variable(
+    openapi_spec_generator,
+    caplog,
+    url,
+    variables,
+    expected_url,
+    placeholder,
+    reason,
+):
+  """A placeholder that can't be filled stays in the URL and is logged."""
+  openapi_spec = create_minimal_openapi_spec()
+  openapi_spec["servers"] = [{"url": url, "variables": variables}]
+
+  with caplog.at_level(logging.WARNING):
+    parsed_operations = openapi_spec_generator.parse(openapi_spec)
+
+  assert parsed_operations[0].endpoint.base_url == expected_url
+  warnings = [
+      r.getMessage() for r in caplog.records if r.levelno == logging.WARNING
+  ]
+  assert len(warnings) == 1
+  assert f"{{{placeholder}}}" in warnings[0]
+  assert "\n" not in warnings[0]
+  assert reason in warnings[0]
+
+
 def test_parse_spec_with_no_servers(openapi_spec_generator):
   """Test with no servers defined (should default to empty string)."""
   openapi_spec = create_minimal_openapi_spec()
@@ -303,6 +468,235 @@ def test_parse_spec_with_no_servers(openapi_spec_generator):
 
   assert len(parsed_operations) == 1
   assert parsed_operations[0].endpoint.base_url == ""
+
+
+def test_operation_servers_override_path_and_root_servers(
+    openapi_spec_generator,
+):
+  """An operation that declares servers is sent to its own server."""
+  openapi_spec = create_minimal_openapi_spec()
+  openapi_spec["servers"] = [{"url": "https://root.example.com"}]
+  path_item = openapi_spec["paths"]["/test"]
+  path_item["servers"] = [{"url": "https://path.example.com"}]
+  path_item["get"]["servers"] = [
+      {"url": "https://operation.example.com"},
+      {"url": "https://operation-fallback.example.com"},
+  ]
+
+  parsed_operations = openapi_spec_generator.parse(openapi_spec)
+
+  assert len(parsed_operations) == 1
+  assert (
+      parsed_operations[0].endpoint.base_url == "https://operation.example.com"
+  )
+
+
+def test_path_servers_override_root_servers(openapi_spec_generator):
+  """Operations without servers of their own use their path's servers."""
+  openapi_spec = create_minimal_openapi_spec()
+  openapi_spec["servers"] = [{"url": "https://root.example.com"}]
+  openapi_spec["paths"]["/test"]["servers"] = [
+      {"url": "https://path.example.com"}
+  ]
+  openapi_spec["paths"]["/other"] = copy.deepcopy(
+      openapi_spec["paths"]["/test"]
+  )
+  del openapi_spec["paths"]["/other"]["servers"]
+  openapi_spec["paths"]["/other"]["get"]["operationId"] = "otherGet"
+
+  parsed_operations = openapi_spec_generator.parse(openapi_spec)
+
+  base_urls = {op.name: op.endpoint.base_url for op in parsed_operations}
+  assert base_urls == {
+      "test_get": "https://path.example.com",
+      "other_get": "https://root.example.com",
+  }
+
+
+def test_path_servers_apply_when_no_root_servers(openapi_spec_generator):
+  """Path-level servers are used even when the spec has no root servers."""
+  openapi_spec = create_minimal_openapi_spec()
+  openapi_spec["paths"]["/test"]["servers"] = [
+      {"url": "https://path.example.com"}
+  ]
+
+  parsed_operations = openapi_spec_generator.parse(openapi_spec)
+
+  assert len(parsed_operations) == 1
+  assert parsed_operations[0].endpoint.base_url == "https://path.example.com"
+
+
+def test_empty_operation_servers_fall_back_to_path_servers(
+    openapi_spec_generator,
+):
+  """An empty servers list on an operation does not override its path."""
+  openapi_spec = create_minimal_openapi_spec()
+  openapi_spec["servers"] = [{"url": "https://root.example.com"}]
+  path_item = openapi_spec["paths"]["/test"]
+  path_item["servers"] = [{"url": "https://path.example.com"}]
+  path_item["get"]["servers"] = []
+
+  parsed_operations = openapi_spec_generator.parse(openapi_spec)
+
+  assert len(parsed_operations) == 1
+  assert parsed_operations[0].endpoint.base_url == "https://path.example.com"
+
+
+def test_empty_path_servers_fall_back_to_root_servers(openapi_spec_generator):
+  """An empty servers list on a path does not override the root servers."""
+  openapi_spec = create_minimal_openapi_spec()
+  openapi_spec["servers"] = [{"url": "https://root.example.com"}]
+  openapi_spec["paths"]["/test"]["servers"] = []
+
+  parsed_operations = openapi_spec_generator.parse(openapi_spec)
+
+  assert len(parsed_operations) == 1
+  assert parsed_operations[0].endpoint.base_url == "https://root.example.com"
+
+
+def test_operation_servers_do_not_leak_to_sibling_operations(
+    openapi_spec_generator,
+):
+  """Another operation on the same path keeps using the path's servers."""
+  openapi_spec = create_minimal_openapi_spec()
+  openapi_spec["servers"] = [{"url": "https://root.example.com"}]
+  path_item = openapi_spec["paths"]["/test"]
+  path_item["servers"] = [{"url": "https://path.example.com"}]
+  path_item["post"] = copy.deepcopy(path_item["get"])
+  path_item["post"]["operationId"] = "testPost"
+  path_item["get"]["servers"] = [{"url": "https://operation.example.com"}]
+
+  parsed_operations = openapi_spec_generator.parse(openapi_spec)
+
+  base_urls = {op.name: op.endpoint.base_url for op in parsed_operations}
+  assert base_urls == {
+      "test_get": "https://operation.example.com",
+      "test_post": "https://path.example.com",
+  }
+
+
+@pytest.mark.parametrize(
+    "path_servers",
+    [
+        [{}],
+        [{"url": ""}],
+        [{"url": None}],
+        [{"url": 123}],
+        [None],
+        ["https://path.example.com"],
+        {"url": "https://path.example.com"},
+        [{"url": "https://[your-host].example.com"}],
+    ],
+)
+@pytest.mark.parametrize("root_url", ["https://root.example.com", ""])
+def test_path_servers_without_url_fall_back_to_root_servers(
+    openapi_spec_generator, path_servers, root_url
+):
+  """Path servers without a usable url do not override the root."""
+  openapi_spec = create_minimal_openapi_spec()
+  if root_url:
+    openapi_spec["servers"] = [{"url": root_url}]
+  path_item = openapi_spec["paths"]["/test"]
+  path_item["servers"] = path_servers
+  path_item["post"] = copy.deepcopy(path_item["get"])
+  path_item["post"]["operationId"] = "testPost"
+  path_item["post"]["servers"] = [{"url": "https://operation.example.com"}]
+
+  parsed_operations = openapi_spec_generator.parse(openapi_spec)
+
+  base_urls = {op.name: op.endpoint.base_url for op in parsed_operations}
+  assert base_urls == {
+      "test_get": root_url,
+      "test_post": "https://operation.example.com",
+  }
+
+
+def test_operation_server_with_empty_url_falls_back_to_path_servers(
+    openapi_spec_generator,
+):
+  """An operation server with an empty url does not override its path."""
+  openapi_spec = create_minimal_openapi_spec()
+  path_item = openapi_spec["paths"]["/test"]
+  path_item["servers"] = [{"url": "https://path.example.com"}]
+  path_item["get"]["servers"] = [{"url": ""}]
+
+  parsed_operations = openapi_spec_generator.parse(openapi_spec)
+
+  assert len(parsed_operations) == 1
+  assert parsed_operations[0].endpoint.base_url == "https://path.example.com"
+
+
+def test_relative_nested_servers_resolve_against_enclosing_server(
+    openapi_spec_generator,
+):
+  """Relative path and operation server urls resolve against the parent."""
+  openapi_spec = create_minimal_openapi_spec()
+  openapi_spec["servers"] = [{"url": "https://api.example.com/v1"}]
+  path_item = openapi_spec["paths"]["/test"]
+  path_item["servers"] = [{"url": "/v2/"}]
+  path_item["post"] = copy.deepcopy(path_item["get"])
+  path_item["post"]["operationId"] = "testPost"
+  path_item["post"]["servers"] = [{"url": "https://upload.example.com/v3"}]
+  path_item["get"]["servers"] = [{"url": "uploads"}]
+  openapi_spec["paths"]["/other"] = copy.deepcopy(path_item)
+  del openapi_spec["paths"]["/other"]["post"]
+  openapi_spec["paths"]["/other"]["get"]["operationId"] = "otherGet"
+  del openapi_spec["paths"]["/other"]["get"]["servers"]
+
+  parsed_operations = openapi_spec_generator.parse(openapi_spec)
+
+  base_urls = {op.name: op.endpoint.base_url for op in parsed_operations}
+  assert base_urls == {
+      "test_get": "https://api.example.com/v2/uploads",
+      "test_post": "https://upload.example.com/v3",
+      "other_get": "https://api.example.com/v2/",
+  }
+
+
+def test_nested_servers_cannot_downgrade_https_to_http(
+    openapi_spec_generator,
+):
+  """A nested non-https server is ignored under an https enclosing server."""
+  openapi_spec = create_minimal_openapi_spec()
+  openapi_spec["servers"] = [{"url": "https://api.example.com/v1"}]
+  path_item = openapi_spec["paths"]["/test"]
+  path_item["servers"] = [{"url": "HTTP://path.example.com"}]
+  path_item["post"] = copy.deepcopy(path_item["get"])
+  path_item["post"]["operationId"] = "testPost"
+  path_item["post"]["servers"] = [{"url": "https://upload.example.com"}]
+  path_item["get"]["servers"] = [{"url": "http://operation.example.com"}]
+  openapi_spec["paths"]["/other"] = copy.deepcopy(path_item)
+  del openapi_spec["paths"]["/other"]["servers"]
+  del openapi_spec["paths"]["/other"]["post"]
+  openapi_spec["paths"]["/other"]["get"]["operationId"] = "otherGet"
+  openapi_spec["paths"]["/other"]["get"]["servers"] = [
+      {"url": "//operation.example.com"}
+  ]
+
+  parsed_operations = openapi_spec_generator.parse(openapi_spec)
+
+  base_urls = {op.name: op.endpoint.base_url for op in parsed_operations}
+  assert base_urls == {
+      "test_get": "https://api.example.com/v1",
+      "test_post": "https://upload.example.com",
+      "other_get": "https://operation.example.com",
+  }
+
+
+def test_nested_http_servers_apply_under_http_root(openapi_spec_generator):
+  """A nested http server is kept when the enclosing server is not https."""
+  openapi_spec = create_minimal_openapi_spec()
+  openapi_spec["servers"] = [{"url": "http://root.example.com"}]
+  openapi_spec["paths"]["/test"]["get"]["servers"] = [
+      {"url": "http://operation.example.com"}
+  ]
+
+  parsed_operations = openapi_spec_generator.parse(openapi_spec)
+
+  assert len(parsed_operations) == 1
+  assert (
+      parsed_operations[0].endpoint.base_url == "http://operation.example.com"
+  )
 
 
 def test_parse_spec_with_description(openapi_spec_generator):

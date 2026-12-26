@@ -30,7 +30,7 @@ The A2A Human-in-the-Loop sample consists of:
 
 ### 2. **Human-in-the-Loop Workflow**
 
-- Seamlessly escalates high-value requests (>$100) to remote approval agent
+- Seamlessly escalates high-value requests (≥$100) to remote approval agent
 - Remote approval agent uses long-running tools to surface approval requests back to the root agent
 - Human managers interact directly with the root agent to approve/reject requests
 
@@ -76,14 +76,17 @@ Agent: I'll process your reimbursement request for $50 for meals. Since this amo
 Agent: ✅ Reimbursement approved and processed: $50 for meals
 ```
 
-**Human Approval Required (Over $100):**
+**Human Approval Required (At Least $100):**
 
 ```
 User: Please reimburse $200 for conference travel
-Agent: I'll process your reimbursement request for $200 for conference travel. Since this amount exceeds $100, I need to get manager approval.
+Agent: I'll process your reimbursement request for $200 for conference travel. Since this amount is at least $100, I need to get manager approval.
 Agent: 🔄 Request submitted for approval (Ticket: reimbursement-ticket-001). Please wait for manager review.
-[Human manager approves the pending request from the ADK Web UI]
-Agent: ✅ Great news! Your reimbursement has been approved by the manager. Processing $200 for conference travel.
+[Human manager approves the pending ask_for_approval request from the ADK Web UI]
+Agent: Your reimbursement has been approved by the manager. Processing $200 for conference travel.
+[reimburse pauses with a pending adk_request_confirmation call: "This tool call requires confirmation, please approve or reject."]
+[Human manager clicks Approve on the pending adk_request_confirmation request in the ADK Web UI]
+Agent: ✅ Reimbursement processed: $200 for conference travel.
 ```
 
 > **Approving from the ADK Web UI:** The approval is a *long-running tool* call
@@ -96,7 +99,13 @@ Agent: ✅ Great news! Your reimbursement has been approved by the manager. Proc
 > because the framework needs a `FunctionResponse` that carries the same call
 > `id` to resume the long-running tool.
 >
-> For this resume to be routed back to the remote approval agent (rather than
+> After that approval, the agent calls `reimburse`, which pauses a second time
+> because amounts of $100 or more require confirmation. This surfaces as a
+> pending `adk_request_confirmation` function call, for which the Web UI shows
+> **Approve** and **Reject** buttons: click **Approve** to run the reimbursement
+> or **Reject** to cancel it.
+>
+> For either resume to be routed back to the remote approval agent (rather than
 > restarting at the root agent), the sample is exposed as an `App` with
 > `ResumabilityConfig(is_resumable=True)` in `agent.py`.
 
@@ -120,11 +129,12 @@ Agent: ✅ Great news! Your reimbursement has been approved by the manager. Proc
 
 The human-in-the-loop process follows this pattern:
 
-1. **Initial Call**: Root agent delegates approval request to remote approval agent for amounts >$100
+1. **Initial Call**: Root agent delegates approval request to remote approval agent for amounts ≥$100
 1. **Pending Response**: Remote approval agent returns immediate response with `status: "pending"` and ticket ID and surface the approval request to root agent
 1. **Agent Acknowledgment**: Root agent informs user about pending approval status
 1. **Human Interaction**: Human manager interacts with root agent to review and approve/reject the request
 1. **Updated Response**: Root agent receives updated tool response with approval decision and send it to remote agent
+1. **Reimbursement Confirmation**: On both agents, `reimburse` is wrapped in `FunctionTool(require_confirmation=needs_manager_approval)`, so a call for $100 or more pauses with an `adk_request_confirmation` request and runs only after it is confirmed. The instruction and the approval response alone do not authorize a reimbursement.
 1. **Final Action**: Remote agent processes the approval and completes the reimbursement and send the result to root_agent
 
 ## Extending the Sample

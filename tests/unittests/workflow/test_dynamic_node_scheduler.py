@@ -42,8 +42,8 @@ from google.adk.workflow._node_state import NodeState
 from google.adk.workflow._node_state import NodeStatus
 from google.adk.workflow._workflow import _LoopState
 from google.adk.workflow._workflow import Workflow
-from google.adk.workflow.utils._rehydration_utils import _ChildScanState
 from google.adk.workflow.utils._rehydration_utils import _reconstruct_node_states
+from google.adk.workflow.utils._rehydration_utils import ChildScanState
 from google.adk.workflow.utils._workflow_graph_utils import build_node
 from google.genai import types
 from pydantic import BaseModel
@@ -441,11 +441,11 @@ async def test_completed_dedup_returns_cached():
   tracker = DynamicNodeScheduler(state=DynamicNodeState())
 
   # Pre-populate state as if node already completed.
-  from google.adk.workflow.utils._rehydration_utils import _ChildScanState
+  from google.adk.workflow.utils._rehydration_utils import ChildScanState
 
   tracker._state.runs['wf/parent/child@r-1'] = DynamicNodeRun(
       state=NodeState(run_id='r-1'),
-      recovered_state=_ChildScanState(
+      recovered_state=ChildScanState(
           run_id='r-1',
           output='cached',
       ),
@@ -517,11 +517,11 @@ async def test_waiting_resolved_resumes_node():
   tracker = DynamicNodeScheduler(state=DynamicNodeState())
 
   # Pre-populate state as if node interrupted and was resolved.
-  from google.adk.workflow.utils._rehydration_utils import _ChildScanState
+  from google.adk.workflow.utils._rehydration_utils import ChildScanState
 
   tracker._state.runs['wf/parent/child@r-1'] = DynamicNodeRun(
       state=NodeState(run_id='r-1'),
-      recovered_state=_ChildScanState(
+      recovered_state=ChildScanState(
           run_id='r-1',
           interrupt_ids={'fc-1'},
           resolved_ids={'fc-1'},
@@ -554,11 +554,11 @@ async def test_waiting_unresolved_propagates_interrupts():
   ctx, _ = _make_parent_ctx()
   tracker = DynamicNodeScheduler(state=DynamicNodeState())
 
-  from google.adk.workflow.utils._rehydration_utils import _ChildScanState
+  from google.adk.workflow.utils._rehydration_utils import ChildScanState
 
   tracker._state.runs['wf/parent/child@r-1'] = DynamicNodeRun(
       state=NodeState(run_id='r-1'),
-      recovered_state=_ChildScanState(
+      recovered_state=ChildScanState(
           run_id='r-1',
           interrupt_ids={'fc-1'},
       ),
@@ -1445,7 +1445,7 @@ async def test_dynamic_node_scheduler_resumed_run_prefers_recovered_isolation_sc
   scheduler = DynamicNodeScheduler(state=state)
 
   node_path = f'{ctx.node_path}/task_node@1'
-  recovered = _ChildScanState(
+  recovered = ChildScanState(
       run_id='1',
       interrupt_ids={'req-1'},
       isolation_scope='wf@1/task_node@1',

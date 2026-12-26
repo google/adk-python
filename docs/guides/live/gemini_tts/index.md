@@ -75,7 +75,7 @@ A new `google.genai` client spends about a second fetching credentials and openi
 
 ### Errors
 
-A synthesis request that fails before it has returned any audio is sent again, up to twice, if the error is one that can pass: HTTP status 408, 429, 500, 502, 503, or 504, a connection error, or a timeout. A request is not sent again once it has returned audio, because the user has already heard the start of the sentence and would hear it twice. Any other error is raised at once.
+A synthesis request that fails before it has returned any audio is sent again, up to twice, if the error is one that can pass: HTTP status 408, 429, 500, 502, 503, 504, or 529, a connection error, or a timeout. A request is not sent again once it has returned audio, because the user has already heard the start of the sentence and would hear it twice. Any other error is raised at once.
 
 An error ends the reply. `CascadeLive` keeps the segments the user already heard in the conversation, ends the turn with the error code `CASCADE_TURN_FAILED`, and keeps the live session open, so the user's next utterance starts a new reply.
 

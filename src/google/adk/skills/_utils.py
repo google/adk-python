@@ -32,6 +32,9 @@ import yaml
 
 from . import models
 
+# Manifest file names a skill directory may use, in lookup order.
+_SKILL_MANIFEST_NAMES = ("SKILL.md", "skill.md")
+
 
 def _validate_path_segment(value: str, field_name: str) -> None:
   """Rejects values that could alter a storage blob path.
@@ -221,7 +224,7 @@ def _parse_skill_md(
     raise FileNotFoundError(f"Skill directory '{skill_dir}' not found.")
 
   skill_md = None
-  for name in ("SKILL.md", "skill.md"):
+  for name in _SKILL_MANIFEST_NAMES:
     path = skill_dir / name
     if path.exists():
       skill_md = path
@@ -335,10 +338,7 @@ def _load_skills_from_dir(
   for subdir in sorted(skills_dir.iterdir()):
     if not subdir.is_dir():
       continue
-    if (
-        not (subdir / "SKILL.md").exists()
-        and not (subdir / "skill.md").exists()
-    ):
+    if not any((subdir / name).exists() for name in _SKILL_MANIFEST_NAMES):
       continue
     skills.append(_load_skill_from_dir(subdir))
 
@@ -445,7 +445,7 @@ def _load_skill_from_zip_bytes(zip_bytes: bytes) -> models.Skill:
 
     # Find SKILL.md or skill.md
     skill_md_content = None
-    for name in ("SKILL.md", "skill.md"):
+    for name in _SKILL_MANIFEST_NAMES:
       try:
         skill_md_bytes, budget = _read_zip_member(z, name, budget)
       except KeyError:
@@ -537,7 +537,7 @@ def _validate_skill_dir(
     return [f"'{skill_dir}' is not a directory."]
 
   skill_md = None
-  for name in ("SKILL.md", "skill.md"):
+  for name in _SKILL_MANIFEST_NAMES:
     path = skill_dir / name
     if path.exists():
       skill_md = path
@@ -699,9 +699,9 @@ def _list_skills_in_gcs_dir(
 
   skills: dict[str, models.Frontmatter] = {}
   for skill_prefix in sorted(iterator.prefixes):
-    manifest_blob = bucket.blob(f"{skill_prefix}SKILL.md")
+    manifest_blob = _find_gcs_skill_manifest(bucket, skill_prefix)
 
-    if manifest_blob.exists():
+    if manifest_blob is not None:
       content = manifest_blob.download_as_text()
       skill_id = skill_prefix.rstrip("/").split("/")[-1]
       try:
@@ -720,6 +720,26 @@ def _list_skills_in_gcs_dir(
             e,
         )
   return skills
+
+
+def _find_gcs_skill_manifest(
+    bucket: Any,  # A storage.Bucket; google-cloud-storage is imported lazily.
+    skill_prefix: str,
+) -> Any:
+  """Returns the blob holding a GCS skill's manifest, or None if it has none.
+
+  Accepts the same manifest names as the local and zip loaders, in the same
+  order, so a skill directory loads the same way wherever it is stored.
+
+  Args:
+    bucket: The GCS bucket that holds the skill.
+    skill_prefix: The skill directory's object prefix, ending in "/".
+  """
+  for name in _SKILL_MANIFEST_NAMES:
+    blob = bucket.blob(f"{skill_prefix}{name}")
+    if blob.exists():
+      return blob
+  return None
 
 
 def _load_skill_from_gcs_dir(
@@ -774,9 +794,9 @@ def _load_skill_from_gcs_dir(
     base_prefix += "/"
 
   skill_dir_prefix = f"{base_prefix}{skill_id}/"
-  manifest_blob = bucket.blob(f"{skill_dir_prefix}SKILL.md")
+  manifest_blob = _find_gcs_skill_manifest(bucket, skill_dir_prefix)
 
-  if not manifest_blob.exists():
+  if manifest_blob is None:
     raise FileNotFoundError(
         f"SKILL.md not found at gs://{bucket_name}/{skill_dir_prefix}SKILL.md"
     )

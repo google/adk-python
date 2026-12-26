@@ -113,27 +113,29 @@ There are two enforcement styles, and the symptom differs.
 `@working_in_progress` or `@stable` decorators, which call `is_feature_enabled`
 before running. Most experimental toolsets, models and services are gated this
 way. If the flag is off, constructing the class or calling the function raises a
-`RuntimeError` saying the feature is not enabled. The object is not half-built;
-the failure is immediate and total. Most such flags default to on, so you
-usually reach this error only after deliberately disabling one. Some default to
-off, such as `FsspecArtifactService`, which needs
-`ADK_ENABLE_FSSPEC_ARTIFACT_SERVICE=1`.
+`RuntimeError` saying the feature is not enabled. A Pydantic model is also
+checked when it is built from data: `model_validate`, `model_validate_json`,
+`model_construct`, and validating a parent model that holds it as a field all
+raise too, and so do its subclasses. That includes loading saved data that holds
+a gated model, so data written while a feature was on fails to load after it is
+turned off. Copying an existing instance with `model_copy`, `copy` or `pickle`
+is not checked again. The check runs once Pydantic has validated the input, so
+the model's validators run first and input that fails validation reports a
+`ValidationError` instead. Either way no instance is returned; the failure is
+total. Most such flags default to on, so you usually reach this error only after
+deliberately disabling one. Some default to off, such as
+`FsspecArtifactService`, which needs `ADK_ENABLE_FSSPEC_ARTIFACT_SERVICE=1`.
 
 **A gated code path.** Elsewhere the check sits inside a working feature and
 selects between an old and a new behavior. Nothing raises. The flag changes
 what happens, and the only way to know is the release note or the source.
 
-**A label with no flag.** The two GEPA optimizers, `GEPARootAgentOptimizer` and
-`GEPARootAgentPromptOptimizer`, carry the legacy `@experimental` from
-`google.adk.utils.feature_decorator` instead. It predates the registry: it
-has no `FeatureName`, so `ADK_ENABLE_<NAME>` and `ADK_DISABLE_<NAME>` do not
-apply, and it never blocks anything. It only warns, once per unit, with text of
-the form `[EXPERIMENTAL] <ClassName>: <message>`. Set
-`ADK_SUPPRESS_EXPERIMENTAL_FEATURE_WARNINGS=1` to silence those warnings; the
-same variable also silences the registry's `[EXPERIMENTAL] feature <name>`
-warnings, but not its `[WIP] feature <name>` ones. New code does not use the
-legacy decorator or the A2A-only `a2a_experimental` built on it, and a
-compliance check rejects new imports of either.
+**Legacy label-only decorators.** Earlier releases decorated some classes with
+`@experimental` from `google.adk.utils.feature_decorator` or
+`@a2a_experimental` from `google.adk.a2a.experimental`, which had no
+`FeatureName` and only warned without gating. No ADK API uses them anymore;
+both modules remain only for backward compatibility with external callers, and
+a compliance check rejects new imports of either.
 
 ## Functions and types
 

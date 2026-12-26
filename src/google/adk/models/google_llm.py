@@ -16,19 +16,18 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from collections.abc import Mapping
+from collections.abc import Sequence
 import contextlib
 import copy
 from functools import cached_property
 import logging
 import os
-import re
 from typing import Any
 from typing import AsyncGenerator
 from typing import AsyncIterator
 from typing import cast
 from typing import TYPE_CHECKING
-from urllib.parse import urlparse
-from urllib.parse import urlunparse
 
 from google.genai import types
 from google.genai.errors import ClientError
@@ -41,10 +40,17 @@ from google import genai
 from ..utils._event_loop_cache import PerLoopCachedProperty
 from ..utils._gcp_metadata import _get_enterprise_setting
 from ..utils._gcp_metadata import get_gcp_client_defaults
+from ..utils._genai_api_version import default_gemini_api_version as _default_gemini_api_version
+from ..utils._genai_api_version import explicit_gemini_api_version as _explicit_gemini_api_version
+from ..utils._genai_api_version import GEMINI_API_VERSION as _GEMINI_API_VERSION
+from ..utils._genai_api_version import normalize_base_url_and_api_version as _normalize_base_url_and_api_version
+from ..utils._genai_api_version import with_default_api_version as _with_default_api_version
 from ..utils._google_client_headers import get_tracking_headers
 from ..utils._google_client_headers import merge_tracking_headers
 from ..utils._google_client_headers import merge_tracking_http_options
+from ..utils._model_name_utils import is_gemini_major_or_newer as _is_gemini_major_or_newer
 from ..utils.context_utils import Aclosing
+from ..utils.model_name_utils import extract_model_name as _extract_model_name
 from ..utils.streaming_utils import StreamingResponseAggregator
 from ..utils.variant_utils import GoogleLLMVariant
 from ._capabilities import gemini_output_schema_and_tools
@@ -63,9 +69,18 @@ logger = logging.getLogger('google_adk.' + __name__)
 
 _NEW_LINE = '\n'
 _EXCLUDED_PART_FIELD = {'inline_data': {'data'}}
-_GOOGLE_API_VERSION_SUFFIX_PATTERN = re.compile(r'/?(v[0-9][a-z0-9.-]*)/?')
 _API_VERSION_ENV_VARIABLE_NAME = 'GOOGLE_GENAI_API_VERSION'
-_GEMINI_API_VERSION = 'v1beta'
+_INTERNAL_GROUNDING_TOOL_FIELDS = frozenset({
+    'retrieval',
+    'google_search',
+    'google_search_retrieval',
+    'enterprise_web_search',
+    'google_maps',
+    'url_context',
+    'file_search',
+    'parallel_ai_search',
+    'exa_ai_search',
+})
 
 
 _RESOURCE_EXHAUSTED_POSSIBLE_FIX_MESSAGE = """
@@ -136,7 +151,10 @@ class Gemini(BaseLlm):
   """An optional pre-configured google-genai Client.
 
   When provided, this client will be used for all API calls instead of
-  constructing a new one from environment variables or other attributes.
+  constructing a new one from environment variables or other attributes. For a
+  Gemini Developer API client using the SDK default API version
+  (``is_default_api_version is True``), ADK sends ``v1beta`` (or this model's
+  configured ``api_version``) per request without mutating the client.
   """
 
   client_kwargs: dict[str, Any] | None = Field(
@@ -158,7 +176,10 @@ class Gemini(BaseLlm):
   own default.
 
   An API version embedded in the ``base_url`` path (e.g. a trailing ``/v1``)
-  takes precedence over this field.
+  takes precedence over this field. For a caller-supplied Gemini Developer API
+  client using the SDK default API version, this field also overrides the
+  per-request ``v1beta`` fallback across content generation, Live sessions,
+  context caching, TTS, STT, and Interactions.
 
   Sample:
   ```python
@@ -262,6 +283,20 @@ class Gemini(BaseLlm):
     if model is None:
       raise ValueError('Gemini requests require a model name.')
 
+    default_api_version = _default_gemini_api_version(self.api_client)
+    resolved_api_version = self._explicit_api_version() or default_api_version
+    if (
+        resolved_api_version
+        and llm_request.config
+        and (
+            llm_request.config.http_options is None
+            or llm_request.config.http_options.api_version is None
+        )
+    ):
+      if llm_request.config.http_options is None:
+        llm_request.config.http_options = types.HttpOptions()
+      llm_request.config.http_options.api_version = resolved_api_version
+
     # Handle context caching if configured
     cache_metadata = None
     cache_manager = None
@@ -270,7 +305,16 @@ class Gemini(BaseLlm):
       from .gemini_context_cache_manager import GeminiContextCacheManager
 
       with tracer.start_as_current_span('handle_context_caching') as span:
-        cache_manager = GeminiContextCacheManager(self.api_client)
+        cache_api_version = (
+            llm_request.config.http_options.api_version
+            if default_api_version is not None
+            and llm_request.config
+            and llm_request.config.http_options is not None
+            else None
+        )
+        cache_manager = GeminiContextCacheManager(
+            self.api_client, api_version=cache_api_version
+        )
         cache_metadata = await cache_manager.handle_context_caching(llm_request)
         if cache_metadata:
           if cache_metadata.cache_name:
@@ -296,11 +340,6 @@ class Gemini(BaseLlm):
           llm_request.config.http_options.headers or {},
           exclude_runtime_tag=self._exclude_runtime_tag(),
       )
-      _, api_version = self._base_url_and_api_version
-      if api_version is None:
-        api_version = self.api_version
-      if api_version and not llm_request.config.http_options.api_version:
-        llm_request.config.http_options.api_version = api_version
 
     try:
       # Use interactions API if enabled
@@ -537,6 +576,9 @@ class Gemini(BaseLlm):
   def _base_url_and_api_version(self) -> tuple[str | None, str | None]:
     return _normalize_base_url_and_api_version(self.base_url)
 
+  def _explicit_api_version(self) -> str | None:
+    return _explicit_gemini_api_version(self.base_url, self.api_version)
+
   @cached_property
   def _live_api_version(self) -> str:
     _, api_version = self._base_url_and_api_version
@@ -694,21 +736,29 @@ class Gemini(BaseLlm):
     if model is None:
       raise ValueError('Live Gemini requests require a model name.')
     live_connect_config = llm_request.live_connect_config
+    live_api_client = self._live_api_client
     # ADK adds its tracking headers only to clients it builds, so a
     # caller-supplied client lacks them. Caller http_options headers replace
     # the client's headers of the same name, which would drop ADK's tags, so
     # those need them merged in too.
     if self.client is not None or live_connect_config.http_options is not None:
-      http_options = live_connect_config.http_options
-      live_connect_config = live_connect_config.model_copy(
-          update={
-              'http_options': merge_tracking_http_options(
-                  http_options.model_copy() if http_options else None,
-                  exclude_runtime_tag=self._exclude_runtime_tag(),
-              )
-          }
+      request_api_version = _default_gemini_api_version(
+          live_api_client,
+          explicit_api_version=self._explicit_api_version(),
       )
-    async with self._live_api_client.aio.live.connect(
+      http_options = live_connect_config.http_options
+      merged_http_options = merge_tracking_http_options(
+          http_options.model_copy() if http_options else None,
+          exclude_runtime_tag=self._exclude_runtime_tag(),
+      )
+      if isinstance(merged_http_options, types.HttpOptions):
+        merged_http_options = _with_default_api_version(
+            merged_http_options, request_api_version
+        )
+      live_connect_config = live_connect_config.model_copy(
+          update={'http_options': merged_http_options}
+      )
+    async with live_api_client.aio.live.connect(
         model=model, config=live_connect_config
     ) as live_session:
       yield GeminiLlmConnection(
@@ -746,6 +796,12 @@ class Gemini(BaseLlm):
       # Using API key from Google AI Studio to call model doesn't support labels.
       if llm_request.config:
         llm_request.config.labels = None
+        if (
+            not self.use_interactions_api
+            and _mixes_server_side_and_function_tools(llm_request.config)
+            and not _is_gemini_1_or_2_model(llm_request.model)
+        ):
+          _enable_server_side_tool_invocations(llm_request.config)
 
       if llm_request.contents:
         for content in llm_request.contents:
@@ -762,6 +818,8 @@ class Gemini(BaseLlm):
 
     # Initialize config if needed
     if llm_request.config and llm_request.config.tools:
+      if not self.use_interactions_api:
+        _warn_if_any_mode_with_grounding_only_tools(llm_request.config)
       # Check if computer use is configured
       for tool in llm_request.config.tools:
         if isinstance(tool, types.Tool) and tool.computer_use:
@@ -935,6 +993,54 @@ Raw response:
 """
 
 
+def _mixes_server_side_and_function_tools(
+    config: types.GenerateContentConfig,
+) -> bool:
+  """Whether the config declares both a built-in tool and a function tool."""
+  tools = [tool for tool in config.tools or [] if isinstance(tool, types.Tool)]
+  return any(tool.function_declarations for tool in tools) and any(
+      tool.google_search is not None
+      or tool.google_maps is not None
+      or tool.url_context is not None
+      or tool.file_search is not None
+      or tool.code_execution is not None
+      for tool in tools
+  )
+
+
+def _enable_server_side_tool_invocations(
+    config: types.GenerateContentConfig,
+) -> None:
+  """Sets tool_config.include_server_side_tool_invocations unless explicit."""
+  tool_config = config.tool_config
+  if isinstance(tool_config, Mapping):
+    if (
+        tool_config.get('include_server_side_tool_invocations') is not None
+        or tool_config.get('includeServerSideToolInvocations') is not None
+    ):
+      return
+    config.tool_config = {
+        **tool_config,
+        'include_server_side_tool_invocations': True,
+    }
+    return
+  resolved = tool_config or types.ToolConfig()
+  if resolved.include_server_side_tool_invocations is None:
+    config.tool_config = resolved.model_copy(
+        update={'include_server_side_tool_invocations': True}
+    )
+
+
+def _is_gemini_1_or_2_model(model: str | None) -> bool:
+  """Whether the model name is a Gemini name that is not Gemini 3 or later."""
+  if not model:
+    return False
+  model_name = _extract_model_name(model)
+  return model_name.startswith('gemini-') and not _is_gemini_major_or_newer(
+      model_name, 3
+  )
+
+
 def _remove_display_name_if_present(
     data_obj: types.Blob | types.FileData | None,
 ) -> None:
@@ -947,41 +1053,62 @@ def _remove_display_name_if_present(
     data_obj.display_name = None
 
 
-def _normalize_base_url_and_api_version(
-    base_url: str | None,
-) -> tuple[str | None, str | None]:
-  """Extracts a Google API version suffix from a base URL when present.
+def _is_internal_grounding_only_tools(tools: Sequence[object]) -> bool:
+  """Returns whether every configured tool is a built-in grounding tool."""
+  has_grounding_tool = False
+  for tool in tools:
+    if not isinstance(tool, types.Tool):
+      return False
+    set_fields = {
+        name
+        for name in type(tool).model_fields
+        if (value := getattr(tool, name, None)) is not None and value != []
+    }
+    if not set_fields:
+      continue
+    if not set_fields.issubset(_INTERNAL_GROUNDING_TOOL_FIELDS):
+      return False
+    has_grounding_tool = True
+  return has_grounding_tool
 
-  Returns:
-    A tuple ``(normalized_base_url, api_version)``, where
-    ``normalized_base_url`` is the input URL with any version path suffix
-    stripped (only for ``*.googleapis.com`` URLs that end in a recognized
-    version path), and ``api_version`` is the extracted version string
-    (e.g. ``"v1alpha"``) or ``None`` when no version was extracted. Non-Google
-    URLs and URLs without a version suffix are returned unchanged with
-    ``api_version`` as ``None``. When ``base_url`` is ``None``, both elements
-    are ``None``.
-  """
-  if not base_url:
-    return None, None
 
-  parsed_base_url = urlparse(base_url)
-  if (
-      not parsed_base_url.netloc.endswith('.googleapis.com')
-      or parsed_base_url.query
-      or parsed_base_url.fragment
-  ):
-    return base_url, None
+def _get_function_calling_mode(
+    config: types.GenerateContentConfig,
+) -> object:
+  """Extracts function_calling_config.mode from typed or dict tool_config."""
+  tool_config = config.tool_config
+  if isinstance(tool_config, Mapping):
+    fc_config = tool_config.get(
+        'function_calling_config', tool_config.get('functionCallingConfig')
+    )
+  else:
+    fc_config = getattr(tool_config, 'function_calling_config', None)
+  if isinstance(fc_config, Mapping):
+    return fc_config.get('mode')
+  return getattr(fc_config, 'mode', None)
 
-  path = parsed_base_url.path or ''
-  if not path or path == '/':
-    return base_url, None
 
-  version_match = _GOOGLE_API_VERSION_SUFFIX_PATTERN.fullmatch(path)
-  if not version_match:
-    return base_url, None
-
-  normalized_base_url = urlunparse(
-      parsed_base_url._replace(path='/', params='', query='', fragment='')
+def _warn_if_any_mode_with_grounding_only_tools(
+    config: types.GenerateContentConfig,
+) -> None:
+  """Warns when ANY function-calling mode is paired only with grounding."""
+  mode = _get_function_calling_mode(config)
+  is_any_mode = mode == types.FunctionCallingConfigMode.ANY or (
+      isinstance(mode, str)
+      and mode.upper() == types.FunctionCallingConfigMode.ANY.value
   )
-  return normalized_base_url, version_match.group(1)
+  if (
+      not is_any_mode
+      or not config.tools
+      or not _is_internal_grounding_only_tools(config.tools)
+  ):
+    return
+  logger.warning(
+      'FunctionCallingConfigMode.ANY is configured, but the request only'
+      ' contains built-in grounding tools and no function declarations. ANY'
+      ' mode forces function calls and can cause built-in grounding loops'
+      ' (e.g., TOO_MANY_TOOL_CALLS), empty responses, or missing grounding'
+      ' metadata. Use FunctionCallingConfigMode.AUTO (the default) or omit'
+      ' function_calling_config (and clear allowed_function_names if set),'
+      ' and guide grounding behavior via agent instructions.'
+  )
