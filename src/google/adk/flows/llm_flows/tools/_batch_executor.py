@@ -32,6 +32,7 @@ from google.genai import types
 from ....agents.llm.task._finish_task_tool import FINISH_TASK_TOOL_NAME
 from ....events.event import Event
 from ....events.event_actions import EventActions
+from ....platform import time as platform_time
 from ....sessions.state import State
 from ....telemetry.tracing import trace_merged_tool_calls
 from ....telemetry.tracing import tracer
@@ -117,7 +118,7 @@ def merge_parallel_function_response_events(
   merged_actions = EventActions.model_validate(merged_actions_data)
 
   # Create the new merged event
-  merged_event = Event(
+  return Event(
       invocation_id=base_event.invocation_id,
       author=base_event.author,
       branch=base_event.branch,
@@ -125,10 +126,6 @@ def merge_parallel_function_response_events(
       actions=merged_actions,
       live_session_id=base_event.live_session_id,
   )
-
-  # Use the base_event as the timestamp
-  merged_event.timestamp = base_event.timestamp
-  return merged_event
 
 
 _NO_STATE_WRITE = object()
@@ -196,6 +193,9 @@ def _merge_and_trace_function_response_events(
   _apply_latest_state_writes(
       merged_event, function_response_events, invocation_context.session.state
   )
+  # Stamp once every call has ended so timestamp order matches append order. A
+  # lone response is stamped too: a call without one may have appended events.
+  merged_event.timestamp = platform_time.get_time()
 
   # this is needed for debug traces of parallel calls
   # individual response with tool.name is traced in __build_response_event
