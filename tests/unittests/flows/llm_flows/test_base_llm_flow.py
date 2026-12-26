@@ -24,6 +24,7 @@ from google.adk.agents.base_agent import BaseAgent
 from google.adk.agents.invocation_context import InvocationContext
 from google.adk.agents.invocation_context import LlmCallsLimitExceededError
 from google.adk.agents.llm_agent import Agent
+from google.adk.agents.readonly_context import ReadonlyContext
 from google.adk.agents.run_config import RunConfig
 from google.adk.agents.run_config import StreamingMode
 from google.adk.apps.app import ResumabilityConfig
@@ -40,6 +41,7 @@ from google.adk.flows.llm_flows.base_llm_flow import _process_agent_tools
 from google.adk.flows.llm_flows.base_llm_flow import BaseLlmFlow
 from google.adk.flows.llm_flows.core._finalizer import handle_after_model_callback
 from google.adk.flows.llm_flows.core._utils import copy_http_options
+from google.adk.flows.llm_flows.core._utils import supplies_model
 from google.adk.flows.llm_flows.single_flow import SingleFlow
 from google.adk.live import _live_llm_flow
 from google.adk.live import LiveRequestQueue
@@ -867,7 +869,7 @@ async def test_reconnect_does_not_write_the_handle_into_the_run_config():
   async def mock_preprocess(ctx, req, **_):
     from google.adk.flows.llm_flows.basic import _build_basic_request
 
-    _build_basic_request(ctx, req)
+    await _build_basic_request(ctx, req)
     if False:  # pylint: disable=using-constant-test
       yield
 
@@ -982,7 +984,7 @@ async def _mock_preprocess_basic(ctx, req, **_):
   """
   from google.adk.flows.llm_flows.basic import _build_basic_request
 
-  _build_basic_request(ctx, req)
+  await _build_basic_request(ctx, req)
   if False:  # pylint: disable=using-constant-test
     yield
 
@@ -992,7 +994,7 @@ async def _mock_preprocess_with_history(ctx, req, **_):
   from google.adk.flows.llm_flows.basic import _build_basic_request
 
   req.contents = [types.Content(parts=[types.Part.from_text(text='history')])]
-  _build_basic_request(ctx, req)
+  await _build_basic_request(ctx, req)
   if False:  # pylint: disable=using-constant-test
     yield
 
@@ -1206,8 +1208,11 @@ async def test_run_live_reconnects_with_run_config_handle_before_first_update(
 
 
 @pytest.mark.asyncio
-async def test_run_live_run_config_handle_sets_transparent_on_vertex():
-  """A caller-supplied handle gets transparent defaulted on the Vertex backend."""
+@pytest.mark.parametrize('transparent', [None, False, True])
+async def test_run_live_run_config_handle_preserves_transparent_on_vertex(
+    transparent,
+):
+  """A caller-supplied handle preserves transparent as configured on Vertex."""
 
   real_model = Gemini()
   mock_connection = mock.AsyncMock()
@@ -1217,7 +1222,8 @@ async def test_run_live_run_config_handle_sets_transparent_on_vertex():
       agent=agent,
       run_config=RunConfig(
           session_resumption=types.SessionResumptionConfig(
-              handle='caller_handle'
+              handle='caller_handle',
+              transparent=transparent,
           )
       ),
   )
@@ -1261,7 +1267,10 @@ async def test_run_live_run_config_handle_sets_transparent_on_vertex():
             pass
 
   connect_request = mock_connect.call_args[0][0]
-  assert connect_request.live_connect_config.session_resumption.transparent
+  assert (
+      connect_request.live_connect_config.session_resumption.transparent
+      is transparent
+  )
 
 
 @pytest.mark.asyncio
@@ -2196,10 +2205,21 @@ async def test_postprocess_async_yields_grounding_metadata_only():
 
 
 @pytest.mark.asyncio
-async def test_run_live_reconnect_does_not_set_transparent():
-  """Test that run_live reconnect does not set transparent=True."""
+@pytest.mark.parametrize(
+    'model_name',
+    [
+        None,
+        'projects/test-project/locations/us-central1/publishers/google/models/gemini-2.0-flash-exp',
+    ],
+    ids=['gemini_api', 'vertex_ai'],
+)
+@pytest.mark.parametrize('transparent', [None, False, True])
+async def test_run_live_reconnect_preserves_transparent(
+    model_name, transparent
+):
+  """Test that run_live reconnect preserves transparent across backends."""
 
-  real_model = Gemini()
+  real_model = Gemini(model=model_name) if model_name else Gemini()
   mock_connection = mock.AsyncMock()
 
   async def mock_receive():
@@ -2217,7 +2237,13 @@ async def test_run_live_reconnect_does_not_set_transparent():
       agent=agent
   )
   invocation_context.live_request_queue = LiveRequestQueue()
-  invocation_context.run_config = RunConfig()
+  invocation_context.run_config = RunConfig(
+      session_resumption=(
+          None
+          if transparent is None
+          else types.SessionResumptionConfig(transparent=transparent)
+      )
+  )
 
   flow = BaseLlmFlowForTesting()
 
@@ -2264,81 +2290,7 @@ async def test_run_live_reconnect_does_not_set_transparent():
         assert mock_connect.call_count == 2
         second_call_req = mock_connect.call_args_list[1][0][0]
         session_resump = second_call_req.live_connect_config.session_resumption
-        assert session_resump.transparent is None
-
-
-@pytest.mark.asyncio
-async def test_run_live_reconnect_sets_transparent_for_vertex():
-  """Test that run_live reconnect sets transparent=True for vertex backend."""
-
-  real_model = Gemini(
-      model='projects/test-project/locations/us-central1/publishers/google/models/gemini-2.0-flash-exp'
-  )
-  mock_connection = mock.AsyncMock()
-
-  async def mock_receive():
-    yield LlmResponse(
-        live_session_resumption_update=types.LiveServerSessionResumptionUpdate(
-            new_handle='test_handle'
-        )
-    )
-    raise ConnectionClosed(None, None)
-
-  mock_connection.receive = mock.Mock(side_effect=mock_receive)
-
-  agent = Agent(name='test_agent', model=real_model)
-  invocation_context = await testing_utils.create_invocation_context(
-      agent=agent
-  )
-  invocation_context.live_request_queue = LiveRequestQueue()
-  invocation_context.run_config = RunConfig()
-
-  flow = BaseLlmFlowForTesting()
-
-  with mock.patch.object(
-      _live_llm_flow, 'send_to_model', new_callable=AsyncMock
-  ):
-
-    async def mock_preprocess(ctx, req, **_):
-      req.live_connect_config.session_resumption = (
-          ctx.run_config.session_resumption
-      )
-      yield Event(id=Event.new_id(), author='test')
-
-    with mock.patch.object(
-        flow, '_preprocess_async', side_effect=mock_preprocess
-    ):
-      mock_connection_2 = mock.AsyncMock()
-
-      class StopTestError(Exception):
-        pass
-
-      async def mock_receive_2():
-        yield LlmResponse(
-            content=types.Content(parts=[types.Part.from_text(text='hi')])
-        )
-        raise StopTestError('stop')
-
-      mock_connection_2.receive = mock.Mock(side_effect=mock_receive_2)
-
-      mock_aenter = mock.AsyncMock()
-      mock_aenter.side_effect = [mock_connection, mock_connection_2]
-
-      with mock.patch(
-          'google.adk.models.google_llm.Gemini.connect'
-      ) as mock_connect:
-        mock_connect.return_value.__aenter__ = mock_aenter
-
-        try:
-          async for _ in flow.run_live(invocation_context):
-            pass
-        except StopTestError:
-          pass
-
-        assert mock_connect.call_count == 2
-        second_call_req = mock_connect.call_args_list[1][0][0]
-        session_resump = second_call_req.live_connect_config.session_resumption
-        assert session_resump.transparent
+        assert session_resump.transparent is transparent
 
 
 @pytest.mark.asyncio
@@ -2368,7 +2320,7 @@ async def test_run_live_history_config_set_for_all_backends(api_backend):
     req.contents = [types.Content(parts=[types.Part.from_text(text='history')])]
     from google.adk.flows.llm_flows.basic import _build_basic_request
 
-    _build_basic_request(ctx, req)
+    await _build_basic_request(ctx, req)
     yield Event(id=Event.new_id(), author='test')
 
   with mock.patch.object(
@@ -2442,7 +2394,7 @@ async def test_run_live_respects_explicit_initial_history_in_client_content_fals
     req.contents = [types.Content(parts=[types.Part.from_text(text='history')])]
     from google.adk.flows.llm_flows.basic import _build_basic_request
 
-    _build_basic_request(ctx, req)
+    await _build_basic_request(ctx, req)
     yield Event(id=Event.new_id(), author='test')
 
   with mock.patch.object(
@@ -3043,6 +2995,46 @@ async def test_finalize_dynamic_instructions_keeps_system_instruction_for_unsupp
   assert not [
       w for w in recwarn if 'DYNAMIC_INSTRUCTION_ROUTING' in str(w.message)
   ]
+
+
+class _AsyncUnsupportedRoutingAgent(Agent):
+  """Overrides the async accessor only, leaving the property on the field."""
+
+  async def canonical_model_async(self, ctx: ReadonlyContext) -> BaseLlm:
+    del ctx
+    return _UnsupportedRoutingLlm(responses=[])
+
+
+@pytest.mark.asyncio
+async def test_finalize_dynamic_instructions_asks_the_model_the_async_accessor_resolves():
+  """Routing support is a property of the model the turn is sent to.
+
+  The field names a model that supports routing; the async accessor resolves
+  one that does not, so the instruction has to stay a system instruction.
+  """
+  agent = _AsyncUnsupportedRoutingAgent(
+      name='test_agent', model='gemini-2.5-flash'
+  )
+  invocation_context = mock.Mock(spec=InvocationContext)
+  invocation_context.agent = agent
+  invocation_context.live_request_queue = None
+  invocation_context.run_config = RunConfig()
+
+  llm_request = LlmRequest()
+  llm_request._append_dynamic_instructions(['dynamic 1'])
+  llm_request.contents.append(
+      types.Content(
+          role='user', parts=[types.Part.from_text(text='user question')]
+      )
+  )
+
+  with temporary_feature_override(
+      FeatureName.DYNAMIC_INSTRUCTION_ROUTING, True
+  ):
+    await _finalize_dynamic_instructions(invocation_context, llm_request)
+
+  assert llm_request.config.system_instruction == 'dynamic 1'
+  assert [c.parts[0].text for c in llm_request.contents] == ['user question']
 
 
 @pytest.mark.asyncio
@@ -4155,6 +4147,41 @@ async def test_modelless_agent_in_live_mode_with_sub_agents_and_search_raises():
       pass
 
 
+class _AsyncLiveModelAgent(Agent):
+  """Overrides the async live accessor only, leaving the property on the field."""
+
+  async def canonical_live_model_async(self, ctx: ReadonlyContext) -> Gemini:
+    del ctx
+    return Gemini(model='gemini-3.1-flash-live-preview')
+
+
+@pytest.mark.asyncio
+async def test_live_transfer_check_asks_the_model_the_async_accessor_resolves():
+  """In live mode the built-in search check reads the model the session uses.
+
+  The field names no model, so the property resolves DEFAULT_LIVE_MODEL (2.5),
+  which rejects built-in search next to transfer. The async accessor resolves
+  a Gemini 3 model, which accepts it.
+  """
+  sub_agent = Agent(name='sub_agent')
+  root_agent = _AsyncLiveModelAgent(
+      name='root_agent',
+      tools=[GoogleSearchTool()],
+      sub_agents=[sub_agent],
+  )
+  ctx = await testing_utils.create_invocation_context(
+      agent=root_agent, user_content='search and delegate'
+  )
+  ctx.live_request_queue = LiveRequestQueue()
+  llm_request = LlmRequest()
+  flow = root_agent._llm_flow
+
+  async for _ in flow._preprocess_async(ctx, llm_request):
+    pass
+
+  assert 'transfer_to_agent' in llm_request.tools_dict
+
+
 @pytest.mark.asyncio
 async def test_search_agent_with_task_mode_sub_agents_and_builtin_search_does_not_raise():
   """An agent with task-mode sub_agents (not transfer targets) and built-in search does not raise."""
@@ -4528,3 +4555,109 @@ async def test_model_response_event_timestamp_matches_yield_order():
   assert events[0].actions.state_delta == {'plan': 'step 1'}
   assert events[1].content.parts[0].text == 'hi'
   assert [e.timestamp for e in events] == [3_000.0, 4_000.0]
+
+
+class _InstanceAttrAgent(BaseAgent):
+  """An agent offering the model as an instance attribute, not a property.
+
+  `as_llm_agent` documents that flows drive agents shaped like this, so the
+  presence check has to see a model it can actually read.
+  """
+
+  def __init__(self, **kwargs):
+    super().__init__(**kwargs)
+    object.__setattr__(self, 'canonical_model', Gemini(model='gemini-pro'))
+
+
+def test_supplies_model_is_false_for_an_agent_without_a_model():
+  assert not supplies_model(BaseAgent(name='no_model'))
+
+
+def test_supplies_model_sees_an_instance_attribute():
+  """The duck-typed agent offers the non-live model only, so live is False."""
+  agent = _InstanceAttrAgent(name='duck')
+
+  assert supplies_model(agent)
+  assert not supplies_model(agent, live=True)
+
+
+async def _open_live_connection(invocation_context, flow):
+  """Runs the live flow until a connection opens; returns the connect call."""
+
+  class _Stop(Exception):
+    pass
+
+  async def receive():
+    raise _Stop()
+    yield  # pylint: disable=unreachable
+
+  connection = mock.AsyncMock()
+  connection.receive = mock.Mock(side_effect=receive)
+  with mock.patch.object(
+      flow, '_preprocess_async', side_effect=_mock_preprocess_with_history
+  ):
+    with mock.patch.object(
+        _live_llm_flow, 'send_to_model', new_callable=AsyncMock
+    ):
+      with mock.patch(
+          'google.adk.models.google_llm.Gemini.connect', autospec=True
+      ) as connect:
+        connect.return_value.__aenter__.return_value = connection
+        try:
+          async for _ in flow.run_live(invocation_context):
+            pass
+        except _Stop:
+          pass
+  assert connect.call_count == 1
+  return connect.call_args
+
+
+@pytest.mark.asyncio
+async def test_live_flow_opens_on_and_names_the_model_get_llm_returns():
+  """Outside a replay the connection and the request's name agree.
+
+  Both come from `_get_llm`, so any branch of model resolution applies to a
+  live session too, even one that picks something other than the agent's field.
+  """
+  agent = Agent(name='test_agent', model=Gemini(model='gemini-2.5-flash-live'))
+  invocation_context = await testing_utils.create_invocation_context(
+      agent=agent
+  )
+  invocation_context.live_request_queue = LiveRequestQueue()
+  resolved_model = Gemini(model='gemini-2.0-flash-live')
+  flow = BaseLlmFlowForTesting()
+
+  with mock.patch.object(
+      flow, '_get_llm', new_callable=AsyncMock, return_value=resolved_model
+  ):
+    (opened_on, request), _ = await _open_live_connection(
+        invocation_context, flow
+    )
+
+  assert opened_on is resolved_model
+  assert request.model == 'gemini-2.0-flash-live'
+
+
+@pytest.mark.asyncio
+async def test_live_flow_opens_a_replay_on_the_substituted_model():
+  """A replay connects on the recorded model but keeps the request's name."""
+  agent = Agent(name='test_agent', model=Gemini(model='gemini-2.5-flash-live'))
+  invocation_context = await testing_utils.create_invocation_context(
+      agent=agent
+  )
+  invocation_context.live_request_queue = LiveRequestQueue()
+  invocation_context.session.state['_adk_replay_config'] = {
+      'user_message_index': 0
+  }
+  recorded_model = Gemini(model='recorded-model')
+  flow = BaseLlmFlowForTesting()
+
+  with mock.patch.object(
+      flow, '_get_llm', new_callable=AsyncMock, return_value=recorded_model
+  ):
+    (opened_on, request), _ = await _open_live_connection(
+        invocation_context, flow
+    )
+
+  assert opened_on is recorded_model
+  assert request.model == 'gemini-2.5-flash-live'

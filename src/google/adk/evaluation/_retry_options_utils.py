@@ -39,7 +39,8 @@ _RETRY_HTTP_STATUS_CODES = (
     500,  # Internal server error.
     502,  # Bad gateway.
     503,  # Service unavailable.
-    504,  # Gateway timeout
+    504,  # Gateway timeout.
+    529,  # Overloaded.
 )
 _DEFAULT_HTTP_RETRY_OPTIONS = types.HttpRetryOptions(
     attempts=7,

@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import asyncio
+from collections.abc import AsyncGenerator
 import datetime
 import decimal
 import json
@@ -23,15 +24,21 @@ from google.adk.evaluation.app_details import AppDetails
 from google.adk.evaluation.eval_case import Invocation
 from google.adk.evaluation.eval_case import InvocationEvent
 from google.adk.evaluation.eval_case import InvocationEvents
+from google.adk.evaluation.eval_metrics import BaseCriterion
 from google.adk.evaluation.eval_metrics import EvalMetric
+from google.adk.evaluation.eval_metrics import EvalMetricResultDetails
 from google.adk.evaluation.eval_metrics import HallucinationsCriterion
 from google.adk.evaluation.eval_metrics import JudgeModelOptions
 from google.adk.evaluation.evaluator import EvalStatus
+from google.adk.evaluation.hallucinations_v1 import _extract_sentence_verdicts
 from google.adk.evaluation.hallucinations_v1 import _parse_sentences
 from google.adk.evaluation.hallucinations_v1 import _parse_validation_results
 from google.adk.evaluation.hallucinations_v1 import HallucinationsV1Evaluator
+from google.adk.models.base_llm import BaseLlm
+from google.adk.models.llm_request import LlmRequest
 from google.adk.models.llm_response import LlmResponse
 from google.genai import types as genai_types
+import pydantic
 import pytest
 
 
@@ -2226,6 +2233,275 @@ async def test_evaluate_invocations_unscored_invocation_leaves_case_unscored(
   assert result.overall_eval_status == EvalStatus.PASSED
 
 
+def _script_judge(metric, segmenter_text, validator_text):
+  """Makes the judge answer the segmenter, then the validator, with text."""
+
+  async def reply(text):
+    yield LlmResponse(
+        content=genai_types.Content(
+            role="model", parts=[genai_types.Part(text=text)]
+        )
+    )
+
+  replies = iter([segmenter_text, validator_text])
+  metric._judge_model.generate_content_async = lambda llm_request: reply(
+      next(replies)
+  )
+
+
+def _final_response_invocation(text):
+  return Invocation(
+      user_content=genai_types.Content(
+          parts=[genai_types.Part(text="What is the capital of France?")]
+      ),
+      final_response=genai_types.Content(parts=[genai_types.Part(text=text)]),
+  )
+
+
+async def test_evaluate_invocations_returns_judge_rationale_per_sentence(
+    hallucinations_metric,
+):
+  """Judged sentences populate invocation rationale and metadata['sentences']."""
+  metric = hallucinations_metric
+  _script_judge(
+      metric,
+      "<sentence>Paris is in France.</sentence>"
+      "<sentence>It is the capital of Spain.</sentence>",
+      """sentence: Paris is in France.
+label: `supported`
+rationale: The context places Paris in France.
+supporting_excerpt: Paris, France.
+contradicting_excerpt: null
+
+sentence: It is the capital of Spain.
+label: contradictory
+rationale: The context says Paris is the capital of France.
+supporting_excerpt: null
+contradicting_excerpt: Paris is the capital of France.
+""",
+  )
+
+  result = await metric.evaluate_invocations([
+      _final_response_invocation(
+          "Paris is in France. It is the capital of Spain."
+      )
+  ])
+
+  per_invocation_result = result.per_invocation_results[0]
+  assert per_invocation_result.score == 0.5
+  assert per_invocation_result.rubric_scores == []
+  assert per_invocation_result.rationale == (
+      "[supported] Paris is in France. - The context places Paris in France.\n"
+      "[contradictory] It is the capital of Spain. - The context says Paris is"
+      " the capital of France."
+  )
+  assert per_invocation_result.metadata == {
+      "sentences": [
+          {
+              "sentence": "Paris is in France.",
+              "label": "supported",
+              "rationale": "The context places Paris in France.",
+              "score": 1.0,
+          },
+          {
+              "sentence": "It is the capital of Spain.",
+              "label": "contradictory",
+              "rationale": "The context says Paris is the capital of France.",
+              "score": 0.0,
+          },
+      ]
+  }
+
+
+async def test_evaluate_invocations_returns_no_rationale_for_unscored_response(
+    hallucinations_metric,
+):
+  """A response the judge left partly unlabelled yields no rationale or metadata."""
+  metric = hallucinations_metric
+  _script_judge(
+      metric,
+      "<sentence>Paris is in France.</sentence>"
+      "<sentence>It is the capital of Spain.</sentence>",
+      """sentence: Paris is in France.
+label: supported
+rationale: The context places Paris in France.
+supporting_excerpt: Paris, France.
+contradicting_excerpt: null
+""",
+  )
+
+  result = await metric.evaluate_invocations([
+      _final_response_invocation(
+          "Paris is in France. It is the capital of Spain."
+      )
+  ])
+
+  per_invocation_result = result.per_invocation_results[0]
+  assert per_invocation_result.eval_status == EvalStatus.NOT_EVALUATED
+  assert per_invocation_result.rubric_scores == []
+  assert per_invocation_result.rationale is None
+  assert per_invocation_result.metadata is None
+
+
+async def test_evaluate_invocations_keeps_rationales_of_scored_steps_in_order(
+    hallucinations_metric, mocker
+):
+  """Verdicts of every scored response are kept, in response order.
+
+  Setup: two intermediate responses and a final one; the second intermediate
+    response cannot be scored, which leaves the invocation unscored.
+  Act: evaluate the invocation.
+  Assert: the rationale and metadata['sentences'] of the first and final
+    responses are still returned, in that order.
+  """
+  metric = hallucinations_metric
+  actual_invocation = Invocation(
+      user_content=genai_types.Content(
+          parts=[genai_types.Part(text="User query.")]
+      ),
+      intermediate_data=InvocationEvents(
+          invocation_events=[
+              InvocationEvent(
+                  author="root",
+                  content=genai_types.Content(
+                      parts=[genai_types.Part(text=text)]
+                  ),
+              )
+              for text in ("First response.", "Unscored response.")
+          ]
+      ),
+      final_response=genai_types.Content(
+          parts=[genai_types.Part(text="Final response.")]
+      ),
+  )
+
+  async def mock_evaluate_nl_response(nl_response, context):
+    if nl_response == "Unscored response.":
+      return None, "some error during evaluation"
+    return (
+        1.0,
+        json.dumps([{"sentence": nl_response, "label": "supported"}]),
+    )
+
+  mocker.patch.object(
+      metric, "_evaluate_nl_response", side_effect=mock_evaluate_nl_response
+  )
+
+  result = await metric.evaluate_invocations([actual_invocation])
+
+  per_invocation_result = result.per_invocation_results[0]
+  assert per_invocation_result.eval_status == EvalStatus.NOT_EVALUATED
+  assert per_invocation_result.rationale == (
+      "[supported] First response.\n[supported] Final response."
+  )
+  sentences = per_invocation_result.metadata["sentences"]
+  assert [d["sentence"] for d in sentences] == [
+      "First response.",
+      "Final response.",
+  ]
+  assert [d["rationale"] for d in sentences] == [None, None]
+
+
+@pytest.mark.parametrize(
+    ("raw_label", "raw_rationale", "expected_label", "expected_score"),
+    [
+        ("not_applicable", "", "not_applicable", 1.0),
+        ("unsupported", "null", "unsupported", 0.0),
+        ("`disputed`", " NULL ", "disputed", 0.0),
+    ],
+)
+async def test_evaluate_invocations_maps_label_and_blank_rationale(
+    hallucinations_metric,
+    raw_label,
+    raw_rationale,
+    expected_label,
+    expected_score,
+):
+  """Validator labels map to scores and blank/null rationales become None."""
+  metric = hallucinations_metric
+  _script_judge(
+      metric,
+      "<sentence>A claim.</sentence>",
+      f"""sentence: A claim.
+label: {raw_label}
+rationale: {raw_rationale}
+supporting_excerpt: null
+contradicting_excerpt: null
+""",
+  )
+
+  result = await metric.evaluate_invocations(
+      [_final_response_invocation("A claim.")]
+  )
+
+  per_invocation_result = result.per_invocation_results[0]
+  assert per_invocation_result.rationale == f"[{expected_label}] A claim."
+  assert per_invocation_result.metadata == {
+      "sentences": [{
+          "sentence": "A claim.",
+          "label": expected_label,
+          "rationale": None,
+          "score": expected_score,
+      }]
+  }
+
+
+@pytest.mark.parametrize(
+    ("details_json", "expected"),
+    [
+        ("not json", []),
+        ('{"sentence": "A.", "label": "supported"}', []),
+        ("[]", []),
+        ('[{"sentence": "A.", "label": "unknown"}]', []),
+        (
+            '[{"sentence": "A.", "label": "supported", "rationale": "   "}]',
+            [{
+                "sentence": "A.",
+                "label": "supported",
+                "rationale": None,
+                "score": 1.0,
+            }],
+        ),
+        (
+            '[{"sentence": "A.", "label": "supported", "rationale": "null"}]',
+            [{
+                "sentence": "A.",
+                "label": "supported",
+                "rationale": None,
+                "score": 1.0,
+            }],
+        ),
+    ],
+    ids=[
+        "malformed_json",
+        "non_list_json",
+        "empty_list",
+        "unknown_label",
+        "whitespace_rationale",
+        "null_rationale",
+    ],
+)
+def test_extract_sentence_verdicts_handles_edge_inputs(details_json, expected):
+  """_extract_sentence_verdicts ignores invalid inputs and strips blanks."""
+  assert _extract_sentence_verdicts(details_json) == expected
+
+
+def test_eval_metric_result_details_ignores_unknown_fields():
+  """EvalMetricResultDetails ignores unknown fields for forward compatibility."""
+  details = EvalMetricResultDetails.model_validate({
+      "rationale": "Confirmed by context.",
+      "rubricScores": [],
+      "metadata": {"sentences": [{"sentence": "Paris.", "score": 1.0}]},
+      "futureField": {"nested": True},
+  })
+
+  assert details == EvalMetricResultDetails(
+      rationale="Confirmed by context.",
+      rubric_scores=[],
+      metadata={"sentences": [{"sentence": "Paris.", "score": 1.0}]},
+  )
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "user_judge_model_config",
@@ -2476,6 +2752,78 @@ async def test_evaluate_invocations_cancels_in_flight_judge_calls_on_error(
     await metric.evaluate_invocations(invocations)
 
   assert cancelled
+
+
+class _HallucinationsJudgeLlm(BaseLlm):
+  """Unregistered BaseLlm returning deterministic segmenter/validator replies."""
+
+  recorded_requests: list[LlmRequest] = pydantic.Field(
+      default_factory=list, exclude=True
+  )
+
+  async def generate_content_async(
+      self, llm_request: LlmRequest, stream: bool = False
+  ) -> AsyncGenerator[LlmResponse, None]:
+    del stream
+    self.recorded_requests.append(llm_request)
+    if len(self.recorded_requests) == 1:
+      text = "<sentence>The sky is blue.</sentence>"
+    else:
+      text = (
+          "sentence: The sky is blue.\n"
+          "label: supported\n"
+          "rationale: Directly grounded in context.\n"
+          "supporting_excerpt: The sky is blue.\n"
+          "contradicting_excerpt: null\n"
+      )
+    yield LlmResponse(
+        content=genai_types.Content(parts=[genai_types.Part(text=text)])
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("use_base_criterion", [False, True])
+async def test_hallucinations_v1_uses_custom_base_llm_instance(
+    mocker,
+    use_base_criterion,
+):
+  """HallucinationsV1Evaluator grades with a BaseLlm instance directly."""
+  mocker.patch(
+      "google.adk.evaluation.hallucinations_v1.LLMRegistry",
+      side_effect=AssertionError("LLMRegistry should not be called"),
+  )
+  custom_llm = _HallucinationsJudgeLlm(model="unregistered-gateway/halluc-v1")
+  options = JudgeModelOptions(judge_model=custom_llm, num_samples=1)
+  criterion = (
+      BaseCriterion(threshold=0.5, judge_model_options=options)
+      if use_base_criterion
+      else HallucinationsCriterion(threshold=0.5, judge_model_options=options)
+  )
+  evaluator = HallucinationsV1Evaluator(
+      EvalMetric(
+          metric_name="hallucinations_v1",
+          criterion=criterion,
+      )
+  )
+  invocation = Invocation(
+      invocation_id="inv-1",
+      user_content=genai_types.Content(
+          parts=[genai_types.Part(text="What color is the sky?")]
+      ),
+      final_response=genai_types.Content(
+          parts=[genai_types.Part(text="The sky is blue.")]
+      ),
+  )
+
+  result = await evaluator.evaluate_invocations([invocation])
+
+  assert result.overall_score == 1.0
+  assert result.overall_eval_status == EvalStatus.PASSED
+  assert len(custom_llm.recorded_requests) == 2
+  assert all(
+      req.model == "unregistered-gateway/halluc-v1"
+      for req in custom_llm.recorded_requests
+  )
 
 
 async def test_evaluate_invocations_retries_judge_timeouts(mock_llm_registry):

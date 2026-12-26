@@ -57,6 +57,7 @@ class FeatureName(str, Enum):
   GCS_ADMIN_TOOLSET = "GCS_ADMIN_TOOLSET"
   GCS_TOOL_SETTINGS = "GCS_TOOL_SETTINGS"
   GCS_TOOLSET = "GCS_TOOLSET"
+  GEPA_OPTIMIZER = "GEPA_OPTIMIZER"
   GOOGLE_CREDENTIALS_CONFIG = "GOOGLE_CREDENTIALS_CONFIG"
   GOOGLE_TOOL = "GOOGLE_TOOL"
   GRID_SEARCH_AGENT_OPTIMIZER = "GRID_SEARCH_AGENT_OPTIMIZER"
@@ -89,9 +90,15 @@ class FeatureName(str, Enum):
   TOOL_ARGS_MATCHER = "TOOL_ARGS_MATCHER"
   TOOL_CONFIG = "TOOL_CONFIG"
   TOOL_CONFIRMATION = "TOOL_CONFIRMATION"
+  TOOL_OUTPUT_SCHEMA_IN_DESCRIPTION = "TOOL_OUTPUT_SCHEMA_IN_DESCRIPTION"
   PLUGGABLE_AUTH = "PLUGGABLE_AUTH"
   SNAKE_CASE_SKILL_NAME = "SNAKE_CASE_SKILL_NAME"
   IN_MEMORY_SESSION_SERVICE_LIGHT_COPY = "IN_MEMORY_SESSION_SERVICE_LIGHT_COPY"
+  # Off by default while it rolls out. Enable with
+  # `ADK_ENABLE_IN_MEMORY_SESSION_SERVICE_EVENT_ID_INDEX=1`.
+  IN_MEMORY_SESSION_SERVICE_EVENT_ID_INDEX = (
+      "IN_MEMORY_SESSION_SERVICE_EVENT_ID_INDEX"
+  )
 
 
 class FeatureStage(Enum):
@@ -214,6 +221,9 @@ _FEATURE_REGISTRY: dict[FeatureName, FeatureConfig] = {
     FeatureName.GCS_TOOLSET: FeatureConfig(
         FeatureStage.STABLE, default_on=True
     ),
+    FeatureName.GEPA_OPTIMIZER: FeatureConfig(
+        FeatureStage.EXPERIMENTAL, default_on=True
+    ),
     FeatureName.GOOGLE_CREDENTIALS_CONFIG: FeatureConfig(
         FeatureStage.STABLE, default_on=True
     ),
@@ -289,6 +299,9 @@ _FEATURE_REGISTRY: dict[FeatureName, FeatureConfig] = {
     FeatureName.TOOL_CONFIRMATION: FeatureConfig(
         FeatureStage.STABLE, default_on=True
     ),
+    FeatureName.TOOL_OUTPUT_SCHEMA_IN_DESCRIPTION: FeatureConfig(
+        FeatureStage.EXPERIMENTAL, default_on=False
+    ),
     FeatureName.PLUGGABLE_AUTH: FeatureConfig(
         FeatureStage.STABLE, default_on=True
     ),
@@ -297,6 +310,9 @@ _FEATURE_REGISTRY: dict[FeatureName, FeatureConfig] = {
     ),
     FeatureName.IN_MEMORY_SESSION_SERVICE_LIGHT_COPY: FeatureConfig(
         FeatureStage.WIP, default_on=False
+    ),
+    FeatureName.IN_MEMORY_SESSION_SERVICE_EVENT_ID_INDEX: FeatureConfig(
+        FeatureStage.EXPERIMENTAL, default_on=False
     ),
 }
 

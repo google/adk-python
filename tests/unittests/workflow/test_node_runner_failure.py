@@ -23,6 +23,7 @@ from google.adk import platform as adk_platform
 from google.adk.agents.base_agent import BaseAgent
 from google.adk.agents.context import Context
 from google.adk.agents.invocation_context import InvocationContext
+from google.adk.apps.app import App
 from google.adk.events.event import Event
 from google.adk.sessions.in_memory_session_service import InMemorySessionService
 from google.adk.sessions.session import Session
@@ -43,8 +44,11 @@ from google.adk.workflow._workflow import Workflow
 from google.genai import types
 from pydantic import ConfigDict
 from pydantic import Field
+from pydantic import ValidationError
 import pytest
 from typing_extensions import override
+
+from tests.unittests import testing_utils
 
 from .workflow_testing_utils import _FlakyNode
 from .workflow_testing_utils import create_runner
@@ -1603,3 +1607,43 @@ async def test_parallel_worker_never_reruns_the_batch_for_an_item_failure() -> (
   assert isinstance(ctx.error, CustomRetryableError)
   assert ctx.attempt_count == 1
   assert worker.tracker['iteration_count'] == 3
+
+
+async def test_parallel_worker_does_not_retry_batch_on_outer_failure() -> None:
+  """A parallel worker Node does not retry outer worker failures."""
+  runs: list[str] = []
+
+  class _OuterParallelWorker(Node):
+
+    @override
+    async def run_node_impl(
+        self, *, ctx: Context, node_input: Any
+    ) -> AsyncGenerator[Any, None]:
+      runs.append(node_input)
+      yield node_input
+
+  rc = RetryConfig(max_attempts=3, initial_delay=0.0, jitter=0.0)
+  # Each item passes output_schema=str; the collected list[str] fails outer
+  # validation after both run. A concurrency cap of 1 fixes run order.
+  worker = _OuterParallelWorker(
+      name='worker',
+      parallel_worker=True,
+      max_parallel_workers=1,
+      output_schema=str,
+      retry_config=rc,
+  )
+  producer = node(lambda: ['first', 'second'], name='p')
+  wf = Workflow(name='outer_retry_wf', edges=[(START, producer, worker)])
+  runner = testing_utils.InMemoryRunner(app=App(name=wf.name, root_agent=wf))
+
+  with pytest.raises(ValidationError):
+    await runner.run_async('start')
+
+  codes = [
+      event.error_code
+      for event in runner.session.events
+      if event.error_code
+      and event.node_info.path == 'outer_retry_wf@1/worker@1'
+  ]
+  assert codes == ['ValidationError']
+  assert runs == ['first', 'second']

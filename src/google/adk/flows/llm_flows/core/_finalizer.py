@@ -21,12 +21,15 @@ from collections.abc import Mapping
 from collections.abc import Sequence
 import contextlib
 import copy
+import logging
 from typing import Any
 from typing import AsyncGenerator
 from typing import Iterator
 from typing import TYPE_CHECKING
 
+from google.genai import types
 from opentelemetry import trace
+from pydantic import ValidationError
 
 from ....agents._callback_metadata import _callback_scope
 from ....agents._callback_metadata import CallbackType
@@ -51,9 +54,9 @@ from ..tools._functions import populate_client_function_call_id
 from ._utils import as_llm_agent as _as_llm_agent
 
 if TYPE_CHECKING:
-  from google.genai import types
-
   from ....tools.base_tool import BaseTool
+
+logger = logging.getLogger('google_adk.' + __name__)
 
 
 def _collect_tool_display_names(
@@ -351,6 +354,13 @@ async def handle_after_model_callback(
     )
     if not ground_metadata:
       return response
+    # Validate dict or custom values stored in temp:_adk_grounding_metadata
+    # into GroundingMetadata.
+    try:
+      ground_metadata = types.GroundingMetadata.model_validate(ground_metadata)
+    except ValidationError as e:
+      logger.warning('Ignoring invalid temp:_adk_grounding_metadata: %s', e)
+      return response
 
     if not response:
       response = llm_response
@@ -396,7 +406,7 @@ async def handle_after_model_callback(
 def _model_error_callback_scope(
     invocation_context: InvocationContext,
     model_response_event: Event,
-    call_llm_span: Optional[trace.Span],
+    call_llm_span: trace.Span | None,
 ) -> Iterator[CallbackContext]:
   """Enters the model callback context and optional call_llm tracing span."""
   span_scope = (
@@ -418,7 +428,7 @@ async def _notify_model_cancelled(
     invocation_context: InvocationContext,
     llm_request: LlmRequest,
     model_response_event: Event,
-    call_llm_span: Optional[trace.Span],
+    call_llm_span: trace.Span | None,
     exc: asyncio.CancelledError | GeneratorExit,
     has_unfinished_partial_stream: bool,
 ) -> None:

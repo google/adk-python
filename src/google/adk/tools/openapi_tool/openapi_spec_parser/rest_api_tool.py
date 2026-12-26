@@ -40,6 +40,7 @@ from ....agents.readonly_context import ReadonlyContext
 from ....auth.auth_credential import AuthCredential
 from ....auth.auth_credential import AuthCredentialTypes
 from ....auth.auth_schemes import AuthScheme
+from ....auth.exchanger.base_credential_exchanger import CredentialExchangeError
 from ....errors.input_validation_error import InputValidationError
 from ....features import FeatureName
 from ....features import is_feature_enabled
@@ -218,8 +219,8 @@ class RestApiTool(BaseTool):
         name: The name of the tool.
         description: The description of the tool.
         endpoint: Include the base_url, path, and method of the tool.
-        operation: Pydantic object or a dict. Representing the OpenAPI Operation
-          object
+        operation: Pydantic object or a JSON string. Representing the OpenAPI
+          Operation object
           (https://github.com/OAI/OpenAPI-Specification/blob/main/versions/3.1.0.md#operation-object)
         auth_scheme: The auth scheme of the tool. Representing the OpenAPI
           SecurityScheme object
@@ -346,10 +347,11 @@ class RestApiTool(BaseTool):
 
   @classmethod
   def from_parsed_operation_str(cls, parsed_operation_str: str) -> RestApiTool:
-    """Initializes the RestApiTool from a dict.
+    """Initializes the RestApiTool from a JSON string.
 
     Args:
-        parsed: A dict representation of a ParsedOperation object.
+        parsed_operation_str: A JSON string representation of a ParsedOperation
+          object.
 
     Returns:
         A RestApiTool object.
@@ -698,7 +700,10 @@ class RestApiTool(BaseTool):
         self.auth_credential,
         credential_key=self.credential_key,
     )
-    auth_result = await tool_auth_handler.prepare_auth_credentials()
+    try:
+      auth_result = await tool_auth_handler.prepare_auth_credentials()
+    except CredentialExchangeError as e:
+      return self._format_error_response(str(e))
     auth_state, auth_scheme, auth_credential = (
         auth_result.state,
         auth_result.auth_scheme,

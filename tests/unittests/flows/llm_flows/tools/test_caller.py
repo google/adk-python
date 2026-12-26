@@ -56,7 +56,7 @@ def test_as_callback_result() -> None:
 
 def test_build_function_response_content() -> None:
   tool = BaseTool(name='my_tool', description='desc')
-  content = _tool_caller._build_function_response_content(
+  content = _tool_caller.build_function_response_content(
       tool=tool,
       function_result={'status': 'ok'},
       function_call_id='call-123',
@@ -93,7 +93,7 @@ def test_build_function_response_content_sends_enum_values(
     function_result: object, expected_response: dict[str, Any]
 ) -> None:
   tool = BaseTool(name='my_tool', description='desc')
-  content = _tool_caller._build_function_response_content(
+  content = _tool_caller.build_function_response_content(
       tool=tool,
       function_result=function_result,
       function_call_id='call-123',
@@ -135,7 +135,7 @@ async def test_execute_single_prepared_call_runs_tool_runner() -> None:
   tool_context.function_call_id = 'call-1'
 
   fc = types.FunctionCall(name='echo_tool', id='call-1', args={'val': 42})
-  prepared = _tool_caller._PreparedFunctionCall(
+  prepared = _tool_caller.PreparedFunctionCall(
       function_call=fc,
       tool=tool,
       tool_context=tool_context,
@@ -164,7 +164,7 @@ async def test_execute_single_prepared_call_runs_tool_runner() -> None:
     runner_called = True
     return {'val': 84}
 
-  event = await _tool_caller._execute_single_prepared_call(
+  event = await _tool_caller.execute_single_prepared_call(
       invocation_context,
       prepared,
       agent,
@@ -188,7 +188,7 @@ async def test_execute_single_prepared_call_lookup_failure() -> None:
   tool_context.function_call_id = 'call-missing'
 
   fc = types.FunctionCall(name='missing_tool', id='call-missing')
-  prepared = _tool_caller._PreparedFunctionCall(
+  prepared = _tool_caller.PreparedFunctionCall(
       function_call=fc,
       tool=tool,
       tool_context=tool_context,
@@ -232,7 +232,7 @@ async def test_execute_single_prepared_call_lookup_failure() -> None:
     runner_called = True
     return {}
 
-  event = await _tool_caller._execute_single_prepared_call(
+  event = await _tool_caller.execute_single_prepared_call(
       invocation_context,
       prepared,
       agent,
@@ -261,7 +261,7 @@ async def test_lookup_failure_answerable_by_before_callback() -> None:
   tool_context.function_call_id = 'call-missing'
 
   fc = types.FunctionCall(name='missing_tool', id='call-missing')
-  prepared = _tool_caller._PreparedFunctionCall(
+  prepared = _tool_caller.PreparedFunctionCall(
       function_call=fc,
       tool=tool,
       tool_context=tool_context,
@@ -297,7 +297,7 @@ async def test_lookup_failure_answerable_by_before_callback() -> None:
     runner_called = True
     return {}
 
-  event = await _tool_caller._execute_single_prepared_call(
+  event = await _tool_caller.execute_single_prepared_call(
       invocation_context,
       prepared,
       agent,

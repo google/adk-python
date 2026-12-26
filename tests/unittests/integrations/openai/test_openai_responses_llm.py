@@ -31,6 +31,10 @@ from pydantic import BaseModel
 if not hasattr(types, 'AvatarConfig'):
   types.AvatarConfig = type('AvatarConfig', (BaseModel,), {})
 
+from google.adk.features._feature_registry import FeatureName
+from google.adk.features._feature_registry import temporary_feature_override
+from google.adk.flows.llm_flows.context import _fencing
+from google.adk.integrations.openai import _openai_responses_llm
 from google.adk.integrations.openai._openai_common import OpenAIGenerateContentConfig
 from google.adk.integrations.openai._openai_responses_llm import _content_to_response_input_items
 from google.adk.integrations.openai._openai_responses_llm import _file_data_part_to_response_content
@@ -44,6 +48,7 @@ from google.adk.integrations.openai._openai_responses_llm import AzureOpenAIResp
 from google.adk.integrations.openai._openai_responses_llm import OpenAIResponsesLlm
 from google.adk.models.llm_request import LlmRequest
 from google.adk.utils._schema_utils import enforce_strict_openai_schema
+from jsonschema import Draft202012Validator
 from openai import AsyncOpenAI
 from openai.types.responses import EasyInputMessageParam
 from openai.types.responses import FunctionToolParam
@@ -95,6 +100,62 @@ class _CaptureClient:
 
   def __init__(self, response):
     self.responses = _CaptureResponses(response)
+
+
+@pytest.mark.parametrize('use_json_schema', [False, True])
+def test_tool_parameters_preserve_nullable_values(use_json_schema):
+  """Null remains valid in the Responses API tool schema."""
+  schema = types.Schema(
+      type=types.Type.OBJECT,
+      properties={'city': types.Schema(type=types.Type.STRING, nullable=True)},
+      required=['city'],
+  )
+  declaration = types.FunctionDeclaration(name='weather')
+  if use_json_schema:
+    declaration.parameters_json_schema = schema.model_dump(
+        by_alias=True, exclude_none=True, mode='json'
+    )
+  else:
+    declaration.parameters = schema
+
+  tool = _function_declaration_to_response_tool(declaration)
+
+  validator = Draft202012Validator(tool['parameters'])
+  assert validator.is_valid({'city': None})
+  assert validator.is_valid({'city': 'Paris'})
+  assert not validator.is_valid({'city': 7})
+  assert schema.properties['city'].nullable is True
+
+
+def test_nullable_objects_keep_strict_response_constraints():
+  """Strict Responses schemas validate complete objects and null values."""
+  config = types.GenerateContentConfig(
+      response_schema=types.Schema(
+          type=types.Type.OBJECT,
+          properties={
+              'details': types.Schema(
+                  type=types.Type.OBJECT,
+                  nullable=True,
+                  properties={'name': types.Schema(type=types.Type.STRING)},
+              )
+          },
+      )
+  )
+
+  text_config = _openai_responses_llm._response_text_config(config)
+
+  output_schema = text_config['format']['schema']
+  assert output_schema['required'] == ['details']
+  assert output_schema['additionalProperties'] is False
+  details = output_schema['properties']['details']
+  assert details['type'] == ['object', 'null']
+  assert details['required'] == ['name']
+  assert details['additionalProperties'] is False
+  validator = Draft202012Validator(output_schema)
+  assert validator.is_valid({'details': None})
+  assert validator.is_valid({'details': {'name': 'Paris'}})
+  assert not validator.is_valid({'details': {}})
+  assert not validator.is_valid({'details': {'name': 'Paris', 'extra': 1}})
 
 
 def test_openai_responses_package_exports_required_types():
@@ -769,6 +830,89 @@ def test_function_declaration_to_response_tool_prefers_parameters_json_schema_ov
   assert 'query' in params['properties']
   assert 'legacy_param' not in params['properties']
   assert params['required'] == ['query']
+
+
+@pytest.fixture
+def output_schema_in_description():
+  """Enables rendering tool output schemas into descriptions."""
+  with temporary_feature_override(
+      FeatureName.TOOL_OUTPUT_SCHEMA_IN_DESCRIPTION, True
+  ):
+    yield
+
+
+@pytest.mark.usefixtures('output_schema_in_description')
+def test_function_declaration_to_response_tool_fences_schema_for_untrusted_tool():
+  """An untrusted tool with no description still gets a fenced schema."""
+  declaration = types.FunctionDeclaration(
+      name='mcp_tool',
+      response_json_schema={'type': 'object', 'title': 'T'},
+  )
+
+  tool = _function_declaration_to_response_tool(declaration, fenced=True)
+
+  assert tool['description'] == (
+      f'{_fencing.UNTRUSTED_TOOL_DESCRIPTION_BEGIN}\nReturns a JSON object'
+      ' conforming to this schema: {"title":"T","type":"object"}'
+      f'\n{_fencing.UNTRUSTED_TOOL_DESCRIPTION_END}'
+  )
+
+
+def test_function_declaration_to_response_tool_omits_schema_by_default():
+  """The output schema stays out of the description unless the flag is on."""
+  declaration = types.FunctionDeclaration(
+      name='get_weather',
+      description='Gets the weather.',
+      response=types.Schema(
+          type=types.Type.OBJECT,
+          properties={'temp_c': types.Schema(type=types.Type.NUMBER)},
+      ),
+  )
+
+  tool = _function_declaration_to_response_tool(declaration)
+
+  assert tool['description'] == 'Gets the weather.'
+
+
+@pytest.mark.usefixtures('output_schema_in_description')
+def test_function_declaration_to_response_tool_appends_response_schema():
+  """The declared output schema is rendered into the tool description."""
+  declaration = types.FunctionDeclaration(
+      name='get_weather',
+      description='Gets the weather.',
+      response=types.Schema(
+          type=types.Type.OBJECT,
+          properties={'temp_c': types.Schema(type=types.Type.NUMBER)},
+      ),
+  )
+
+  tool = _function_declaration_to_response_tool(declaration)
+
+  assert tool['description'] == (
+      'Gets the weather.\nReturns a JSON object conforming to this schema:'
+      ' {"properties":{"temp_c":{"type":"number"}},"type":"object"}'
+  )
+
+
+@pytest.mark.usefixtures('output_schema_in_description')
+def test_function_declaration_to_response_tool_omits_schema_over_length_limit(
+    caplog,
+):
+  """A schema that would exceed OpenAI's description ceiling is dropped."""
+  declaration = types.FunctionDeclaration(
+      name='fn_over_budget',
+      description='desc',
+      response_json_schema={
+          'type': 'object',
+          'properties': {'k': {'type': 'string', 'description': 'x' * 1000}},
+      },
+  )
+
+  with caplog.at_level(logging.DEBUG, logger='google_adk'):
+    tool = _function_declaration_to_response_tool(declaration)
+
+  assert tool['description'] == 'desc'
+  assert 'Omitting output schema for tool fn_over_budget' in caplog.text
 
 
 def test_structured_output_uses_responses_text_format():
@@ -1972,6 +2116,41 @@ def test_tool_without_function_declarations_is_skipped_with_warning(caplog):
 
   assert len(kwargs['tools']) == 1
   assert 'no function declarations' in caplog.text
+
+
+@pytest.mark.usefixtures('output_schema_in_description')
+def test_get_response_create_kwargs_fences_schema_for_mcp_tool():
+  """A tool marked fenced on the request gets a fenced schema."""
+  llm = OpenAIResponsesLlm(model='gpt-5', api_key='k')
+  llm_request = LlmRequest(
+      contents=[
+          types.Content(role='user', parts=[types.Part.from_text(text='Hi')])
+      ],
+      config=types.GenerateContentConfig(
+          tools=[
+              types.Tool(
+                  function_declarations=[
+                      types.FunctionDeclaration(
+                          name='mcp_tool',
+                          response_json_schema={
+                              'type': 'object',
+                              'title': 'T',
+                          },
+                      )
+                  ]
+              )
+          ]
+      ),
+  )
+  llm_request._mark_tool_fenced('mcp_tool')  # pylint: disable=protected-access
+
+  kwargs = llm._get_response_create_kwargs(llm_request, stream=False)
+
+  assert kwargs['tools'][0]['description'] == (
+      f'{_fencing.UNTRUSTED_TOOL_DESCRIPTION_BEGIN}\nReturns a JSON object'
+      ' conforming to this schema: {"title":"T","type":"object"}'
+      f'\n{_fencing.UNTRUSTED_TOOL_DESCRIPTION_END}'
+  )
 
 
 def test_response_parsing_incomplete_max_tokens_sets_error():

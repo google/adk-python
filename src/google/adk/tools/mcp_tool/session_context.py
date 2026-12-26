@@ -248,6 +248,15 @@ class SessionContext:
     """
     return self._task is not None and not self._task.done()
 
+  def _on_task_done(self, task: asyncio.Task[None]) -> None:
+    """Retrieves background task exceptions and unblocks readiness waiters."""
+    if not task.cancelled():
+      task.exception()
+    # Unblock waiters even if `_task` was cancelled before `_run()`'s
+    # first tick (where `_run()`'s `finally:` never executes).
+    self._ready_event.set()
+    self._close_event.set()
+
   async def start(self) -> ClientSession:
     """Start the runner and wait for the session to be ready.
 
@@ -260,47 +269,71 @@ class SessionContext:
 
     Raises:
         ConnectionError: If session creation fails.
+        asyncio.CancelledError: If the calling task is cancelled while waiting.
+          The connect task is cancelled and drained for up to
+          `_CANCEL_DRAIN_TIMEOUT` before the cancellation propagates. The
+          context is left closed, so a later `start()` raises
+          `ConnectionError`.
     """
     async with self._task_lock:
+      if self._close_event.is_set():
+        raise ConnectionError(
+            'Failed to create MCP session: session already closed'
+        )
+
       if self._session:
         logger.debug(
             'Session has already been created, returning existing session'
         )
         return self._session
 
-      if self._close_event.is_set():
-        raise ConnectionError(
-            'Failed to create MCP session: session already closed'
-        )
-
       if not self._task:
         self._task = asyncio.create_task(self._run())
+        self._task.add_done_callback(self._on_task_done)
 
-        def _retrieve_exception(t: asyncio.Task[None]) -> None:
-          if not t.cancelled():
-            t.exception()
-
-        self._task.add_done_callback(_retrieve_exception)
-
-    if (
-        is_feature_enabled(FeatureName._MCP_GRACEFUL_ERROR_HANDLING)  # pylint: disable=protected-access
-        and self._timeout is not None
-    ):
-      # `_ready_event` is a plain asyncio.Event, so bounding this wait only
-      # cancels a bare future waiter and never crosses an AnyIO cancel
-      # scope. The scopes live inside `self._task` and are unwound there,
-      # in the task that entered them -- the same thing `close()` does for
-      # an abandoned start.
+    try:
+      if (
+          # pylint: disable-next=protected-access
+          is_feature_enabled(FeatureName._MCP_GRACEFUL_ERROR_HANDLING)
+          and self._timeout is not None
+      ):
+        # `_ready_event` is a plain asyncio.Event, so bounding this wait only
+        # cancels a bare future waiter and never crosses an AnyIO cancel
+        # scope. The scopes live inside `self._task` and are unwound there,
+        # in the task that entered them -- the same thing `close()` does for
+        # an abandoned start. `asyncio.timeout` rather than `wait_for`: on
+        # Python 3.11, `wait_for` drops a cancel that lands as the wait ends.
+        try:
+          async with asyncio.timeout(self._timeout):
+            await self._ready_event.wait()
+        except asyncio.TimeoutError as e:
+          self._task.cancel()
+          raise ConnectionError(
+              'Failed to create MCP session: timed out after'
+              f' {self._timeout}s waiting for the session to become ready'
+          ) from e
+      else:
+        await self._ready_event.wait()
+    except asyncio.CancelledError:
+      # The caller gave up on this start, so nothing will call `close()` for
+      # it: an exit stack only registers `__aexit__` once `__aenter__` has
+      # returned. Left running, the connect finishes later and holds the
+      # connection open with no owner, so stop it here. This assumes one
+      # caller per SessionContext: the task is shared, so a concurrent
+      # `start()` caller sees the stop as a ConnectionError. The context is
+      # marked closed before the drain so a later `start()` cannot return a
+      # session the drain is tearing down, and so `_run()` exits at once if
+      # it swallows the cancel: on Python 3.11 with the flag off, its
+      # `asyncio.wait_for(_connect(...))` can drop the cancel and finish the
+      # connect after the drain gives up. `_run()` then leaves `_session`
+      # unset on the closed context; the `finally` clears it as a backstop.
+      self._close_event.set()
+      self._session = None
       try:
-        await asyncio.wait_for(self._ready_event.wait(), timeout=self._timeout)
-      except asyncio.TimeoutError as e:
-        self._task.cancel()
-        raise ConnectionError(
-            'Failed to create MCP session: timed out after'
-            f' {self._timeout}s waiting for the session to become ready'
-        ) from e
-    else:
-      await self._ready_event.wait()
+        await _cancel_and_drain(self._task)
+      finally:
+        self._session = None
+      raise
 
     if self._task.cancelled():
       raise ConnectionError('Failed to create MCP session: task cancelled')
@@ -310,6 +343,13 @@ class SessionContext:
           'Failed to create MCP session:'
           f' {_format_exception(self._task.exception())}'
       ) from self._task.exception()
+
+    # `_run()` leaves `_session` unset once the context is closed, so a start
+    # that raced `close()` or a cancel would otherwise return no session.
+    if self._close_event.is_set():
+      raise ConnectionError(
+          'Failed to create MCP session: session already closed'
+      )
 
     # Pre-fix code returned `self._session` here directly (typed as
     # ClientSession even though it could in theory be None). Adding an
@@ -526,7 +566,10 @@ class SessionContext:
           await asyncio.wait_for(_connect(session), timeout=self._timeout)
         logger.debug('Session has been successfully initialized')
 
-        self._session = session
+        # A cancelled `start()` may have closed the context while this
+        # connect outlived its drain; never expose that session.
+        if not self._close_event.is_set():
+          self._session = session
         self._ready_event.set()
 
         # Wait for close signal - the session remains valid while we wait
