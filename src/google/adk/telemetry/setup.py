@@ -22,6 +22,7 @@ import os
 from opentelemetry import _logs
 from opentelemetry import metrics
 from opentelemetry import trace
+from opentelemetry._logs._internal import ProxyLoggerProvider
 from opentelemetry.sdk._logs import LoggerProvider
 from opentelemetry.sdk._logs import LogRecordProcessor
 from opentelemetry.sdk._logs.export import BatchLogRecordProcessor
@@ -84,22 +85,29 @@ def maybe_set_otel_providers(
   otel_resource = otel_resource or _get_otel_resource()
 
   # Add generic OTel exporters based on OTel env variables.
-  hooks_to_setup.append(_get_otel_exporters())
+  exporter_hooks = _get_otel_exporters()
 
   span_processors: list[SpanProcessor] = []
+  internal_span_processors: list[SpanProcessor] = []
   metric_readers: list[MetricReader] = []
   log_record_processors: list[LogRecordProcessor] = []
+  internal_log_record_processors: list[LogRecordProcessor] = []
   for otel_hooks in hooks_to_setup:
     span_processors.extend(otel_hooks.span_processors)
+    internal_span_processors.extend(otel_hooks.span_processors)
     metric_readers.extend(otel_hooks.metric_readers)
     log_record_processors.extend(otel_hooks.log_record_processors)
+    internal_log_record_processors.extend(otel_hooks.log_record_processors)
+  span_processors.extend(exporter_hooks.span_processors)
+  metric_readers.extend(exporter_hooks.metric_readers)
+  log_record_processors.extend(exporter_hooks.log_record_processors)
 
   # Try to set up OTel tracing.
   if span_processors:
     tracer_provider = trace.get_tracer_provider()
     add_span_processor = getattr(tracer_provider, "add_span_processor", None)
     if callable(add_span_processor):
-      for span_processor in span_processors:
+      for span_processor in internal_span_processors:
         add_span_processor(span_processor)
     elif isinstance(tracer_provider, trace.ProxyTracerProvider):
       new_tracer_provider = TracerProvider(resource=otel_resource)
@@ -121,10 +129,13 @@ def maybe_set_otel_providers(
   # Try to set up OTel logging.
   if log_record_processors:
     logger_provider = _logs.get_logger_provider()
-    if isinstance(logger_provider, LoggerProvider):
-      for log_record_processor in log_record_processors:
-        logger_provider.add_log_record_processor(log_record_processor)
-    else:
+    add_log_record_processor = getattr(
+        logger_provider, "add_log_record_processor", None
+    )
+    if callable(add_log_record_processor):
+      for log_record_processor in internal_log_record_processors:
+        add_log_record_processor(log_record_processor)
+    elif isinstance(logger_provider, ProxyLoggerProvider):
       new_logger_provider = LoggerProvider(resource=otel_resource)
       for log_record_processor in log_record_processors:
         new_logger_provider.add_log_record_processor(log_record_processor)
