@@ -24,6 +24,7 @@ from typing import Any
 from typing import Callable
 from typing import cast
 from typing import Iterable
+from typing import Literal
 from typing import TYPE_CHECKING
 
 from google.genai import types
@@ -185,6 +186,7 @@ class FunctionTool(BaseTool):
       func: Callable[..., Any],
       *,
       require_confirmation: bool | Callable[..., bool] = False,
+      replay: Literal["safe", "unsafe"] = "safe",
   ):
     """Initializes the FunctionTool. Extracts metadata from a callable object.
 
@@ -195,12 +197,14 @@ class FunctionTool(BaseTool):
         the callable returns True, the tool will require confirmation from the
         user. The callable gets Enum arguments as the values the model sent,
         not as members, unless FUNCTION_TOOL_ARG_VALIDATION is on.
+      replay: Replay policy when resuming after an interruption before the
+        tool's response was recorded (``"safe"`` or ``"unsafe"``).
     """
     self._spec = CallableSpec(func)
     name = _function_tool_declarations.get_callable_name(func)
     doc = self._spec.doc
 
-    super().__init__(name=name, description=doc)
+    super().__init__(name=name, description=doc, replay=replay)
     self.func = func
     # Detect context parameter by type annotation, fallback to 'tool_context' name
     self._context_param_name = self._spec.context_param_name or "tool_context"

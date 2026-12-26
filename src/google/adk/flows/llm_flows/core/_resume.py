@@ -35,6 +35,7 @@ from google.genai import types
 from ....events._branch_path import _BranchPath
 from ....events._interrupts import extract_event_interrupt_ids
 from ....events.event import Event
+from ....utils._function_call_names import REQUEST_CONFIRMATION_FUNCTION_CALL_NAME
 from ....utils._function_call_names import REQUEST_EUC_FUNCTION_CALL_NAME
 from ....utils._function_call_names import REQUEST_INPUT_FUNCTION_CALL_NAME
 from ._utils import require_agent_name
@@ -66,6 +67,8 @@ class ResumeDecision:
 
   action: ResumeAction
   event: Event | None = None
+  explicit_continuation_ids: frozenset[str] = frozenset()
+  explicit_continuation_all: bool = False
 
   def replay_event(self) -> Event:
     """The event whose calls to run. Only a REPLAY_CALLS decision carries one.
@@ -318,6 +321,60 @@ def _locate_answer(
   return call_idx, call_names, lro_ids, answer_event
 
 
+def _explicit_continuation_targets(
+    later_events: list[Event],
+    call_event: Event,
+    answers: list[types.FunctionResponse],
+    from_sub_branch: bool,
+) -> tuple[frozenset[str], bool]:
+  """Identifies calls explicitly continued by user input, auth, or confirmation."""
+  calls = call_event.get_function_calls()
+  call_ids = {fc.id for fc in calls if fc.id is not None}
+  explicit_ids: set[str] = set()
+  explicit_all = False
+
+  if from_sub_branch:
+    matched_sub_branch_call = False
+    for ev in later_events:
+      if ev.author != 'user':
+        continue
+      for fc in calls:
+        if _branch_carries_call(ev.branch, [fc]):
+          matched_sub_branch_call = True
+          if fc.id is not None:
+            explicit_ids.add(fc.id)
+    if matched_sub_branch_call and not explicit_ids:
+      explicit_all = True
+
+  continuation_response_ids = {
+      fr.id
+      for fr in answers
+      if fr.id is not None
+      and fr.name
+      in (
+          REQUEST_CONFIRMATION_FUNCTION_CALL_NAME,
+          REQUEST_EUC_FUNCTION_CALL_NAME,
+      )
+  }
+  if continuation_response_ids:
+    for ev in later_events:
+      for fc in ev.get_function_calls():
+        if fc.id not in continuation_response_ids:
+          continue
+        args = fc.args or {}
+        if fc.name == REQUEST_CONFIRMATION_FUNCTION_CALL_NAME:
+          original = args.get('originalFunctionCall')
+          target_id = original.get('id') if isinstance(original, dict) else None
+        else:
+          target_id = args.get('function_call_id')
+        if isinstance(target_id, str) and target_id in call_ids:
+          explicit_ids.add(target_id)
+        elif fc.name == REQUEST_EUC_FUNCTION_CALL_NAME:
+          explicit_all = True
+
+  return frozenset(explicit_ids), explicit_all
+
+
 def decide_resume(
     invocation_context: InvocationContext,
     events: list[Event],
@@ -384,7 +441,18 @@ def decide_resume(
           events[call_idx + 1 :],
           include_interrupted_calls=True,
       ):
-        return ResumeDecision(ResumeAction.REPLAY_CALLS, unexecuted)
+        explicit_ids, explicit_all = _explicit_continuation_targets(
+            events[call_idx + 1 :],
+            call_event,
+            answers,
+            from_sub_branch,
+        )
+        return ResumeDecision(
+            ResumeAction.REPLAY_CALLS,
+            unexecuted,
+            explicit_continuation_ids=explicit_ids,
+            explicit_continuation_all=explicit_all,
+        )
     elif not (lro_ids - answered_ids) and (
         unexecuted := _unexecuted_calls_event(
             call_event, events[call_idx + 1 :]
