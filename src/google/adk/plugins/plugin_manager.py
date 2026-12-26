@@ -27,6 +27,7 @@ from google.genai import types
 from ..agents._callback_metadata import _callback_scope
 from ..agents._callback_metadata import CallbackType
 from .base_plugin import BasePlugin
+from .base_plugin import ChainedToolResult
 
 if TYPE_CHECKING:
   from ..agents.base_agent import BaseAgent
@@ -225,15 +226,48 @@ class PluginManager:
       tool_args: dict[str, Any],
       tool_context: ToolContext,
       result: dict[str, Any],
-  ) -> dict[str, Any] | None:
-    """Runs the `after_tool_callback` for all plugins."""
-    return await self._run_callbacks(
-        "after_tool_callback",
-        tool=tool,
-        tool_args=tool_args,
-        tool_context=tool_context,
-        result=result,
-    )
+  ) -> dict[str, Any] | ChainedToolResult | None:
+    """Runs the `after_tool_callback` for all plugins.
+
+    Returning a plain ``dict`` exits early and skips remaining plugins and
+    agent-level ``after_tool_callback``s. Returning a ``ChainedToolResult``
+    updates ``result`` for subsequent plugins and continues running the chain.
+    """
+    current_result = result
+    chained = False
+    with _callback_scope(CallbackType.AFTER_TOOL, tool_context):
+      for plugin in self.plugins:
+        try:
+          callback_result = await plugin.after_tool_callback(
+              tool=tool,
+              tool_args=tool_args,
+              tool_context=tool_context,
+              result=current_result,
+          )
+          if isinstance(callback_result, ChainedToolResult):
+            logger.debug(
+                "Plugin '%s' chained a transformed value for callback"
+                " 'after_tool_callback', continuing.",
+                plugin.name,
+            )
+            current_result = callback_result.result
+            chained = True
+            continue
+          if callback_result is not None:
+            logger.debug(
+                "Plugin '%s' returned a value for callback"
+                " 'after_tool_callback', exiting early.",
+                plugin.name,
+            )
+            return callback_result
+        except Exception as e:
+          error_message = (
+              f"Error in plugin '{plugin.name}' during 'after_tool_callback'"
+              f" callback: {e}"
+          )
+          logger.error(error_message, exc_info=True)
+          raise RuntimeError(error_message) from e
+    return ChainedToolResult(current_result) if chained else None
 
   async def run_on_model_error_callback(
       self,

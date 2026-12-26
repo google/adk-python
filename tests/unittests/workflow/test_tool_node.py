@@ -549,6 +549,63 @@ async def test_tool_node_plugin_after_callback_replaces_result():
 
 
 @pytest.mark.asyncio
+async def test_tool_node_unwraps_chained_after_tool_results():
+  """Tests that ToolNode chains ChainedToolResult and unwraps the final dict."""
+  from google.adk.plugins import ChainedToolResult
+
+  seen_by_observer: list[Any] = []
+
+  class _ChainPlugin(BasePlugin):
+
+    async def after_tool_callback(
+        self, *, tool, tool_args, tool_context, result
+    ):
+      del tool, tool_args, tool_context
+      return ChainedToolResult({**result, "chained": True})
+
+  class _ObserverPlugin(BasePlugin):
+
+    async def after_tool_callback(
+        self, *, tool, tool_args, tool_context, result
+    ):
+      del tool, tool_args, tool_context
+      seen_by_observer.append(dict(result))
+      return None
+
+  seen_downstream: list[Any] = []
+
+  def start_node():
+    return Event(output={"city": "Paris"})
+
+  def after(node_input: Any):
+    seen_downstream.append(node_input)
+    return node_input
+
+  tool_node = ToolNode(tool=MockTool(name="lookup"))
+  wf = Workflow(
+      name="tool_node_chain_wf",
+      edges=[
+          (START, start_node),
+          (start_node, tool_node),
+          (tool_node, after),
+      ],
+  )
+  app_instance = testing_utils.App(
+      name="test_app",
+      root_agent=wf,
+      plugins=[
+          _ChainPlugin(name="chain_plugin"),
+          _ObserverPlugin(name="observer_plugin"),
+      ],
+  )
+  runner = testing_utils.InMemoryRunner(app=app_instance)
+  await runner.run_async("start")
+
+  assert seen_by_observer == [{"city": "Paris", "chained": True}]
+  assert seen_downstream == [{"city": "Paris", "chained": True}]
+
+
+@pytest.mark.asyncio
 async def test_tool_node_plugin_on_tool_error_callback_handles_failure():
   """Tests that an on-tool-error callback answer becomes the node output."""
 

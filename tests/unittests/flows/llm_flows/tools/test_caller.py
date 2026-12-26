@@ -30,6 +30,7 @@ from google.adk.events.event_actions import EventActions
 from google.adk.flows.llm_flows import functions
 from google.adk.flows.llm_flows.tools import _caller as _tool_caller
 from google.adk.plugins.base_plugin import BasePlugin
+from google.adk.plugins.base_plugin import ChainedToolResult
 from google.adk.telemetry import tracing
 from google.adk.tools.base_tool import BaseTool
 from google.adk.tools.function_tool import FunctionTool
@@ -846,3 +847,161 @@ async def test_cancelled_call_runs_all_plugins_and_agent_callbacks() -> None:
   assert plugin_c.errors == [('slow_tool', asyncio.CancelledError)]
   assert plugin_d.errors == [('slow_tool', asyncio.CancelledError)]
   assert agent_called == ['first:slow_tool', 'second:slow_tool']
+
+
+@pytest.mark.asyncio
+async def test_chained_after_tool_plugin_forwards_to_agent_callbacks(
+    span_exporter: InMemorySpanExporter,
+    experimental_telemetry: None,
+) -> None:
+  seen: list[tuple[str, dict[str, Any]]] = []
+
+  class _ChainPlugin(BasePlugin):
+
+    async def after_tool_callback(
+        self,
+        *,
+        tool: BaseTool,
+        tool_args: dict[str, Any],
+        tool_context: ToolContext,
+        result: dict[str, Any],
+    ) -> ChainedToolResult:
+      del tool, tool_args, tool_context
+      seen.append(('plugin', dict(result)))
+      return ChainedToolResult({**result, 'sanitized': True})
+
+  def _agent_observer(
+      tool: BaseTool,
+      args: dict[str, Any],
+      tool_context: ToolContext,
+      tool_response: dict[str, Any],
+  ) -> None:
+    del tool, args, tool_context
+    seen.append(('agent_observer', dict(tool_response)))
+    return None
+
+  def answer() -> dict[str, str]:
+    return {'answer': 'raw'}
+
+  invocation_context = await testing_utils.create_invocation_context(
+      LlmAgent(name='test_agent', after_tool_callback=_agent_observer),
+      plugins=[_ChainPlugin(name='chain_plugin')],
+  )
+
+  event = await functions.handle_function_call_list_async(
+      invocation_context,
+      [types.FunctionCall(name='answer', id='call-1')],
+      {'answer': FunctionTool(answer)},
+  )
+
+  assert event is not None
+  fr = event.get_function_responses()[0]
+  assert fr.response == {'answer': 'raw', 'sanitized': True}
+  assert seen == [
+      ('plugin', {'answer': 'raw'}),
+      ('agent_observer', {'answer': 'raw', 'sanitized': True}),
+  ]
+  (span,) = span_exporter.get_finished_spans()
+  assert (
+      dict(span.attributes or {}).get('adk.experimental.response.source')
+      == 'after_tool_callback'
+  )
+
+
+@pytest.mark.asyncio
+async def test_chained_agent_after_tool_callbacks_unwrap_and_override() -> None:
+  seen: list[dict[str, Any]] = []
+
+  class _ChainPlugin(BasePlugin):
+
+    async def after_tool_callback(
+        self,
+        *,
+        tool: BaseTool,
+        tool_args: dict[str, Any],
+        tool_context: ToolContext,
+        result: dict[str, Any],
+    ) -> ChainedToolResult:
+      del tool, tool_args, tool_context
+      return ChainedToolResult({**result, 'p': 1})
+
+  async def _agent_chain(
+      tool: BaseTool,
+      args: dict[str, Any],
+      tool_context: ToolContext,
+      tool_response: dict[str, Any],
+  ) -> ChainedToolResult:
+    del tool, args, tool_context
+    seen.append(dict(tool_response))
+    return ChainedToolResult({**tool_response, 'a1': 2})
+
+  def _agent_override(
+      tool: BaseTool,
+      args: dict[str, Any],
+      tool_context: ToolContext,
+      tool_response: dict[str, Any],
+  ) -> dict[str, Any]:
+    del tool, args, tool_context
+    seen.append(dict(tool_response))
+    return {**tool_response, 'a2': 3}
+
+  def answer() -> dict[str, Any]:
+    return {'orig': 0}
+
+  invocation_context = await testing_utils.create_invocation_context(
+      LlmAgent(
+          name='test_agent',
+          after_tool_callback=[_agent_chain, _agent_override],
+      ),
+      plugins=[_ChainPlugin(name='chain_plugin')],
+  )
+
+  event = await functions.handle_function_call_list_async(
+      invocation_context,
+      [types.FunctionCall(name='answer', id='call-1')],
+      {'answer': FunctionTool(answer)},
+  )
+
+  assert event is not None
+  fr = event.get_function_responses()[0]
+  assert fr.response == {'orig': 0, 'p': 1, 'a1': 2, 'a2': 3}
+  assert seen == [
+      {'orig': 0, 'p': 1},
+      {'orig': 0, 'p': 1, 'a1': 2},
+  ]
+
+
+@pytest.mark.asyncio
+async def test_plain_dict_after_tool_plugin_skips_agent_callbacks() -> None:
+  agent_called = False
+
+  def _agent_cb(
+      tool: BaseTool,
+      args: dict[str, Any],
+      tool_context: ToolContext,
+      tool_response: dict[str, Any],
+  ) -> dict[str, Any]:
+    nonlocal agent_called
+    del tool, args, tool_context, tool_response
+    agent_called = True
+    return {'answer': 'from agent'}
+
+  def answer() -> dict[str, str]:
+    return {'answer': 'from tool'}
+
+  invocation_context = await testing_utils.create_invocation_context(
+      LlmAgent(name='test_agent', after_tool_callback=_agent_cb),
+      plugins=[_ReplaceAfterToolPlugin(name='replace_plugin')],
+  )
+
+  event = await functions.handle_function_call_list_async(
+      invocation_context,
+      [types.FunctionCall(name='answer', id='call-1')],
+      {'answer': FunctionTool(answer)},
+  )
+
+  assert event is not None
+  assert event.get_function_responses()[0].response == {
+      'answer': 'from a plugin'
+  }
+  assert not agent_called

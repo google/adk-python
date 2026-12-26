@@ -35,6 +35,7 @@ from ..events.event import Event
 from ..events.request_input import RequestInput
 from ..flows.llm_flows.tools import _error_handler as _tool_error_handler
 from ..platform import uuid as platform_uuid
+from ..plugins.base_plugin import ChainedToolResult
 from ..tools._confirmation_utils import apply_confirmation_gate
 from ..tools.base_tool import BaseTool
 from ..utils._function_call_names import REQUEST_EUC_FUNCTION_CALL_NAME
@@ -308,7 +309,9 @@ class _ToolNode(BaseNode):
     altered_response = await plugin_manager.run_after_tool_callback(
         tool=self.tool, tool_args=args, tool_context=ctx, result=response
     )
-    if altered_response is not None:
+    if isinstance(altered_response, ChainedToolResult):
+      response = altered_response.result
+    elif altered_response is not None:
       response = altered_response
     return response
 

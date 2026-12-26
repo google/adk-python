@@ -19,6 +19,7 @@ from typing import Any
 from typing import TYPE_CHECKING
 
 from .base_plugin import BasePlugin
+from .base_plugin import ChainedToolResult
 from .plugin_manager import PluginManager
 
 if TYPE_CHECKING:
@@ -45,6 +46,7 @@ __all__ = [
     "AutoTracingPlugin",
     "BasePlugin",
     "BigQueryAgentAnalyticsPlugin",
+    "ChainedToolResult",
     "ContextFilterPlugin",
     "DebugLoggingPlugin",
     "ForceEscalationPlugin",

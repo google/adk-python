@@ -24,7 +24,9 @@ from google.adk.agents import CallbackInfo
 from google.adk.agents import CallbackType
 from google.adk.agents.callback_context import CallbackContext
 from google.adk.models.llm_response import LlmResponse
+from google.adk.plugins import ChainedToolResult
 from google.adk.plugins.base_plugin import BasePlugin
+
 # Assume the following path to your modules
 # You might need to adjust this based on your project structure.
 from google.adk.plugins.plugin_manager import PluginCallbackName
@@ -588,3 +590,152 @@ async def test_set_skip_closing_plugins_false_reverts_to_closing(
   await service.close()
 
   plugin1.close.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_after_tool_callback_chains_transformed_results_to_observer():
+  """ChainedToolResult updates result and continues to remaining plugins."""
+  seen_results: list[tuple[str, dict[str, object]]] = []
+
+  class _TransformPlugin(BasePlugin):
+
+    def __init__(self, name: str, key: str, value: object):
+      super().__init__(name)
+      self._key = key
+      self._value = value
+
+    async def after_tool_callback(
+        self, *, tool, tool_args, tool_context, result
+    ):
+      del tool, tool_args, tool_context
+      seen_results.append((self.name, dict(result)))
+      return ChainedToolResult({**result, self._key: self._value})
+
+  class _ObserverPlugin(BasePlugin):
+
+    def __init__(self, name: str):
+      super().__init__(name)
+      self.callback_info: CallbackInfo | None = None
+
+    async def after_tool_callback(
+        self, *, tool, tool_args, tool_context, result
+    ):
+      del tool, tool_args
+      seen_results.append((self.name, dict(result)))
+      self.callback_info = tool_context.callback_info
+      return None
+
+  observer = _ObserverPlugin(name="observer")
+  manager = PluginManager(
+      plugins=[
+          _TransformPlugin("clip", "clipped", True),
+          _TransformPlugin("redact", "redacted", True),
+          observer,
+      ]
+  )
+  mock_invocation_context = Mock()
+  mock_invocation_context.session.state = {}
+  mock_invocation_context._state_schema = None
+  tool_context = CallbackContext(mock_invocation_context)
+
+  result = await manager.run_after_tool_callback(
+      tool=Mock(),
+      tool_args={},
+      tool_context=tool_context,
+      result={"raw": "secret"},
+  )
+
+  expected = {"raw": "secret", "clipped": True, "redacted": True}
+  assert result == ChainedToolResult(expected)
+  assert seen_results == [
+      ("clip", {"raw": "secret"}),
+      ("redact", {"raw": "secret", "clipped": True}),
+      ("observer", expected),
+  ]
+  assert observer.callback_info == CallbackInfo(type=CallbackType.AFTER_TOOL)
+
+
+@pytest.mark.asyncio
+async def test_after_tool_callback_plain_dict_short_circuits_after_chained():
+  """Returning a plain dict after ChainedToolResult still exits early."""
+  called: list[str] = []
+
+  class _ChainPlugin(BasePlugin):
+
+    async def after_tool_callback(
+        self, *, tool, tool_args, tool_context, result
+    ):
+      del tool, tool_args, tool_context
+      called.append(self.name)
+      return ChainedToolResult({**result, "chained": True})
+
+  class _StopPlugin(BasePlugin):
+
+    async def after_tool_callback(
+        self, *, tool, tool_args, tool_context, result
+    ):
+      del tool, tool_args, tool_context
+      called.append(self.name)
+      return {"stopped": True, "saw_chained": result.get("chained")}
+
+  class _NeverCalledPlugin(BasePlugin):
+
+    async def after_tool_callback(
+        self, *, tool, tool_args, tool_context, result
+    ):
+      del tool, tool_args, tool_context, result
+      called.append(self.name)
+      return None
+
+  manager = PluginManager(
+      plugins=[
+          _ChainPlugin("chain"),
+          _StopPlugin("stop"),
+          _NeverCalledPlugin("after"),
+      ]
+  )
+  result = await manager.run_after_tool_callback(
+      tool=Mock(),
+      tool_args={},
+      tool_context=Mock(),
+      result={"initial": True},
+  )
+
+  assert result == {"stopped": True, "saw_chained": True}
+  assert called == ["chain", "stop"]
+
+
+@pytest.mark.asyncio
+async def test_after_tool_callback_wraps_exception_after_chained():
+  """Exceptions in downstream plugins after ChainedToolResult remain wrapped."""
+
+  class _ChainPlugin(BasePlugin):
+
+    async def after_tool_callback(
+        self, *, tool, tool_args, tool_context, result
+    ):
+      del tool, tool_args, tool_context
+      return ChainedToolResult({**result, "step": 1})
+
+  class _BoomPlugin(BasePlugin):
+
+    async def after_tool_callback(
+        self, *, tool, tool_args, tool_context, result
+    ):
+      del tool, tool_args, tool_context, result
+      raise ValueError("downstream boom")
+
+  manager = PluginManager(plugins=[_ChainPlugin("chain"), _BoomPlugin("boom")])
+  with pytest.raises(
+      RuntimeError,
+      match=(
+          "Error in plugin 'boom' during 'after_tool_callback' callback:"
+          " downstream boom"
+      ),
+  ):
+    await manager.run_after_tool_callback(
+        tool=Mock(),
+        tool_args={},
+        tool_context=Mock(),
+        result={"raw": True},
+    )

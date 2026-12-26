@@ -35,14 +35,17 @@ from google.adk.tools.computer_use.computer_use_tool import ComputerUseTool
 from google.genai import types
 
 from . import _error_handler as _tool_error_handler
+from ....agents._callback_metadata import _callback_scope
 from ....agents._callback_metadata import CallbackType
 from ....events.event import Event
+from ....plugins.base_plugin import ChainedToolResult
 from ....sessions.state import State
 from ....telemetry import _instrumentation
 from ....tools._confirmation_utils import apply_confirmation_gate
 from ....tools.base_tool import BaseTool
 from ....tools.tool_confirmation import ToolConfirmation
 from ....tools.tool_context import ToolContext
+from ....utils._callback_pipeline import _invoke_callback
 from ....utils._callback_pipeline import _run_callbacks
 from ....utils._callback_pipeline import _stop_on_non_none
 from ....utils._sync_runner import _use_sync_callable_context
@@ -622,8 +625,8 @@ async def execute_single_prepared_call(
         else:
           raise tool_error
 
-    # Step 4: Check if plugin after_tool_callback overrides the function
-    # response.
+    # Step 4: Check if plugin after_tool_callback overrides or chains the
+    # function response.
     callback_tool_response = _as_callback_result(function_response)
     altered_function_response = (
         await invocation_context.plugin_manager.run_after_tool_callback(
@@ -634,18 +637,37 @@ async def execute_single_prepared_call(
         )
     )
 
-    # Step 5: If no overrides are provided from the plugins, further run the
-    # canonical after_tool_callbacks.
-    if altered_function_response is None:
-      altered_function_response = await _run_callbacks(
-          agent.canonical_after_tool_callbacks,  # type: ignore[arg-type]
-          _stop_on_non_none,
-          tool=tool,
-          args=function_args,
-          tool_context=tool_context,
-          tool_response=callback_tool_response,
-          callback_type=CallbackType.AFTER_TOOL,
+    # Step 5: If no plugin short-circuited with a plain dict, run canonical
+    # after_tool_callbacks with the current (possibly chained) tool response.
+    if altered_function_response is None or isinstance(
+        altered_function_response, ChainedToolResult
+    ):
+      current_tool_response = (
+          altered_function_response.result
+          if isinstance(altered_function_response, ChainedToolResult)
+          else callback_tool_response
       )
+      chained = isinstance(altered_function_response, ChainedToolResult)
+      with _callback_scope(CallbackType.AFTER_TOOL, tool_context):
+        for callback in agent.canonical_after_tool_callbacks:
+          cb_result = _invoke_callback(
+              callback,
+              tool=tool,
+              args=function_args,
+              tool_context=tool_context,
+              tool_response=current_tool_response,
+          )
+          if asyncio.iscoroutine(cb_result) or hasattr(cb_result, '__await__'):
+            cb_result = await cast(Awaitable[Any], cb_result)
+          if isinstance(cb_result, ChainedToolResult):
+            current_tool_response = cb_result.result
+            chained = True
+            continue
+          if cb_result is not None:
+            current_tool_response = cb_result
+            chained = True
+            break
+      altered_function_response = current_tool_response if chained else None
 
     # Step 6: If alternative response exists from after_tool_callback, use it
     # instead of the original function response.
