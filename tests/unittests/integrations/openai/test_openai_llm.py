@@ -34,6 +34,7 @@ from google.adk.models.llm_response import LlmResponse
 from google.genai import types
 from google.genai.types import Content
 from google.genai.types import Part
+import httpx
 from jsonschema import Draft202012Validator
 from openai import AsyncOpenAI
 import pytest
@@ -380,6 +381,96 @@ async def _capture_chat_kwargs(openai_llm, llm_request) -> dict:
         )
     ]
   return captured
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize(
+    "default_model,request_model,reasoning",
+    [
+        ("gpt-4o", "o3-mini", True),
+        ("o3-mini", "gpt-4o", False),
+        ("gpt-4o", None, False),
+    ],
+)
+async def test_request_model_controls_chat_completion_payload(
+    stream, default_model, request_model, reasoning
+):
+  """The requested model determines the model and its supported parameters."""
+  payloads = []
+
+  def server(request: httpx.Request) -> httpx.Response:
+    payload = json.loads(request.content)
+    payloads.append(payload)
+    response = {"id": "chatcmpl-1", "created": 0, "model": payload["model"]}
+    if stream:
+      response.update(
+          object="chat.completion.chunk",
+          choices=[{
+              "index": 0,
+              "delta": {"content": "hi"},
+              "finish_reason": "stop",
+          }],
+      )
+      return httpx.Response(
+          200,
+          headers={"content-type": "text/event-stream"},
+          text=f"data: {json.dumps(response)}\n\ndata: [DONE]\n\n",
+      )
+    response.update(
+        object="chat.completion",
+        choices=[{
+            "index": 0,
+            "message": {"role": "assistant", "content": "hi"},
+            "finish_reason": "stop",
+        }],
+    )
+    return httpx.Response(200, json=response)
+
+  request = LlmRequest(
+      model=request_model,
+      contents=[Content(role="user", parts=[Part.from_text(text="Hi")])],
+      config=types.GenerateContentConfig(temperature=0.2, top_p=0.9),
+  )
+  async with AsyncOpenAI(
+      api_key="test-key",
+      http_client=httpx.AsyncClient(transport=httpx.MockTransport(server)),
+  ) as client:
+    llm = OpenAILlm(model=default_model, max_tokens=256, client=client)
+    responses = [
+        resp
+        async for resp in llm.generate_content_async(request, stream=stream)
+    ]
+
+  assert responses[-1].content.parts[0].text == "hi"
+  assert len(payloads) == 1
+  payload = payloads[0]
+  assert payload["model"] == (request_model or default_model)
+  if reasoning:
+    assert payload["max_completion_tokens"] == 256
+    assert "max_tokens" not in payload
+    assert "temperature" not in payload
+    assert "top_p" not in payload
+  else:
+    assert payload["max_tokens"] == 256
+    assert "max_completion_tokens" not in payload
+    assert payload["temperature"] == 0.2
+    assert payload["top_p"] == 0.9
+
+
+async def test_request_model_controls_reasoning_effort_validation():
+  """An override to a reasoning model can use that model's allowed effort."""
+  with mock.patch.dict(os.environ, {"OPENAI_API_KEY": "test_key"}):
+    llm = OpenAILlm(model="gpt-4o")
+    request = LlmRequest(
+        model="o3-mini",
+        contents=[Content(role="user", parts=[Part.from_text(text="Hi")])],
+        config=OpenAIGenerateContentConfig(effort="medium"),
+    )
+
+    payload = await _capture_chat_kwargs(llm, request)
+
+  assert payload["model"] == "o3-mini"
+  assert payload["reasoning_effort"] == "medium"
 
 
 @pytest.mark.asyncio
