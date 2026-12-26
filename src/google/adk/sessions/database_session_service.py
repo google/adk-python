@@ -276,7 +276,11 @@ def _ensure_schema_indexes_exist(
       try:
         with connection.begin_nested():
           index.create(bind=connection, checkfirst=True)
-      except (OperationalError, ProgrammingError):
+      except (OperationalError, ProgrammingError) as exc:
+        # Re-inspecting an invalidated connection before rollback would mask
+        # the disconnect with PendingRollbackError.
+        if exc.connection_invalidated:
+          raise
         # Another container instance may have created the index concurrently
         # between the `checkfirst` inspection and the DDL execution.
         existing_indexes = {
