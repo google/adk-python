@@ -31,6 +31,7 @@ from typing_extensions import override
 
 from .. import _compat
 from ...agents.llm.task._finish_task_tool import without_nested_finish_task
+from ...events._error_recovery import ErrorRecoveryTracker
 from ...events.event import Event
 from ...runners import Runner
 from ...sessions import base_session_service
@@ -47,7 +48,6 @@ from .config import A2aAgentExecutorConfig
 from .executor_context import ExecutorContext
 from .utils import _ActiveTaskRegistry
 from .utils import _consume_runner_with_abort
-from .utils import _ErrorRecoveryTracker
 from .utils import _is_abort_adk_event
 from .utils import _require_request_context
 from .utils import _require_user_id
@@ -222,7 +222,7 @@ class _A2aAgentExecutor(AgentExecutor):
     active_run = self._active_tasks.get(task_id)
     agents_artifact: dict[str, str] = {}
     canceled_event: TaskStatusUpdateEvent | None = None
-    error_tracker = _ErrorRecoveryTracker()
+    error_tracker = ErrorRecoveryTracker()
     long_running_functions = LongRunningFunctions(
         self._config.gen_ai_part_converter
     )

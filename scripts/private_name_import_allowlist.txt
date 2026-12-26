@@ -34,16 +34,13 @@ src/google/adk/a2a/executor/a2a_agent_executor.py: google.adk.a2a.agent.intercep
 src/google/adk/a2a/executor/a2a_agent_executor.py: google.adk.a2a.converters.utils._get_adk_metadata_key
 src/google/adk/a2a/executor/a2a_agent_executor.py: google.adk.a2a.executor.a2a_agent_executor_impl._A2aAgentExecutor
 src/google/adk/a2a/executor/a2a_agent_executor.py: google.adk.a2a.executor.utils._ActiveTaskRegistry
-src/google/adk/a2a/executor/a2a_agent_executor.py: google.adk.a2a.executor.utils._ErrorRecoveryTracker
 src/google/adk/a2a/executor/a2a_agent_executor.py: google.adk.a2a.executor.utils._consume_runner_with_abort
 src/google/adk/a2a/executor/a2a_agent_executor.py: google.adk.a2a.executor.utils._is_abort_adk_event
-src/google/adk/a2a/executor/a2a_agent_executor.py: google.adk.a2a.executor.utils._is_error_event
 src/google/adk/a2a/executor/a2a_agent_executor.py: google.adk.a2a.executor.utils._require_request_context
 src/google/adk/a2a/executor/a2a_agent_executor.py: google.adk.a2a.executor.utils._require_user_id
 src/google/adk/a2a/executor/a2a_agent_executor_impl.py: google.adk.a2a.agent.interceptors.new_integration_extension._NEW_A2A_ADK_INTEGRATION_EXTENSION
 src/google/adk/a2a/executor/a2a_agent_executor_impl.py: google.adk.a2a.converters.utils._get_adk_metadata_key
 src/google/adk/a2a/executor/a2a_agent_executor_impl.py: google.adk.a2a.executor.utils._ActiveTaskRegistry
-src/google/adk/a2a/executor/a2a_agent_executor_impl.py: google.adk.a2a.executor.utils._ErrorRecoveryTracker
 src/google/adk/a2a/executor/a2a_agent_executor_impl.py: google.adk.a2a.executor.utils._consume_runner_with_abort
 src/google/adk/a2a/executor/a2a_agent_executor_impl.py: google.adk.a2a.executor.utils._is_abort_adk_event
 src/google/adk/a2a/executor/a2a_agent_executor_impl.py: google.adk.a2a.executor.utils._require_request_context
@@ -51,7 +48,6 @@ src/google/adk/a2a/executor/a2a_agent_executor_impl.py: google.adk.a2a.executor.
 src/google/adk/a2a/executor/task_result_aggregator.py: google.adk.a2a.converters.utils._get_adk_metadata_key
 src/google/adk/a2a/executor/task_result_aggregator.py: google.adk.events._abort_events._INVOCATION_ABORTED
 src/google/adk/a2a/executor/utils.py: google.adk.events._abort_events._INVOCATION_ABORTED
-src/google/adk/a2a/executor/utils.py: google.adk.events._branch_path._BranchPath
 src/google/adk/a2a/experimental.py: google.adk.utils.feature_decorator._make_feature_decorator
 src/google/adk/a2a/utils/agent_to_a2a.py: google.adk.a2a.utils._bounded_task_store._BoundedTaskStore
 src/google/adk/agents/_agent_router.py: google.adk.events._branch_path._BranchPath
@@ -145,6 +141,7 @@ src/google/adk/evaluation/simulation/user_simulator_provider.py: google.adk.eval
 src/google/adk/evaluation/trajectory_evaluator.py: google.adk.evaluation.eval_metrics._get_metric_threshold
 src/google/adk/evaluation/trajectory_evaluator.py: google.adk.evaluation.evaluator._validate_invocation_lengths
 src/google/adk/evaluation/vertex_ai_eval_facade.py: google.adk.evaluation.evaluator._validate_invocation_lengths
+src/google/adk/events/_error_recovery.py: google.adk.events._branch_path._BranchPath
 src/google/adk/events/_interrupts.py: google.adk.events._branch_path._BranchPath
 src/google/adk/features/_feature_registry.py: google.adk.utils.env_utils._is_experimental_warning_suppressed
 src/google/adk/flows/llm_flows/_code_execution.py: google.adk.flows.llm_flows.extensions._code_execution._CodeExecutionRequestProcessor
