@@ -415,13 +415,24 @@ def test_validate_generate_content_config_thinking_config_allow():
   assert agent.generate_content_config.thinking_config.include_thoughts is True
 
 
-def test_thinking_config_precedence_warning():
+@pytest.mark.parametrize(
+    'planner',
+    [
+        BuiltInPlanner(
+            thinking_config=types.ThinkingConfig(include_thoughts=True)
+        ),
+        BuiltInPlanner(
+            thinking_config_provider=lambda ctx, req: types.ThinkingConfig(
+                include_thoughts=True
+            )
+        ),
+    ],
+    ids=['static_thinking_config', 'thinking_config_provider'],
+)
+def test_thinking_config_precedence_warning(planner: BuiltInPlanner):
   """Tests that a UserWarning is issued when both manual config and planner exist."""
 
   config = types.GenerateContentConfig(
-      thinking_config=types.ThinkingConfig(include_thoughts=True)
-  )
-  planner = BuiltInPlanner(
       thinking_config=types.ThinkingConfig(include_thoughts=True)
   )
 

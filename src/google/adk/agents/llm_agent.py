@@ -1411,7 +1411,10 @@ class LlmAgent(BaseAgent, abc.ABC):
         self.generate_content_config is not None
         and self.generate_content_config.thinking_config is not None
         and isinstance(self.planner, BuiltInPlanner)
-        and self.planner.thinking_config is not None
+        and (
+            self.planner.thinking_config is not None
+            or self.planner.thinking_config_provider is not None
+        )
     ):
       warnings.warn(
           'Both `thinking_config` in `generate_content_config` and a '
