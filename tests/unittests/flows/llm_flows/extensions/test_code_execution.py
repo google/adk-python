@@ -48,6 +48,7 @@ from google.adk.models.llm_response import LlmResponse
 from google.adk.planners.plan_re_act_planner import PlanReActPlanner
 from google.adk.sessions._session_util import derive_scoped_session_id
 from google.adk.sessions.session import Session
+from google.adk.tools.long_running_tool import LongRunningFunctionTool
 from google.genai import types
 import pytest
 
@@ -1109,3 +1110,178 @@ async def test_silent_container_failure_counts_toward_retry_limit(mock_docker):
   result = events[-1].content.parts[0].code_execution_result
   assert result.outcome == types.Outcome.OUTCOME_FAILED
   assert 'status 7' in result.output
+
+
+class _FixedOutputCodeExecutor(BaseCodeExecutor):
+  """A code executor that returns the same output for any code."""
+
+  def execute_code(
+      self,
+      invocation_context: InvocationContext,
+      code_execution_input: CodeExecutionInput,
+  ) -> CodeExecutionResult:
+    return CodeExecutionResult(stdout='42')
+
+
+def _usage(total: int) -> types.GenerateContentResponseUsageMetadata:
+  return types.GenerateContentResponseUsageMetadata(total_token_count=total)
+
+
+def _code_response(**fields: Any) -> LlmResponse:
+  text = 'Computing.\n```python\nprint(6 * 7)\n```'
+  return LlmResponse(
+      content=testing_utils.ModelContent([types.Part(text=text)]),
+      usage_metadata=_usage(120),
+      **fields,
+  )
+
+
+def _answer_response() -> LlmResponse:
+  return LlmResponse(
+      content=testing_utils.ModelContent([types.Part(text='It is 42.')]),
+      usage_metadata=_usage(155),
+  )
+
+
+@pytest.mark.asyncio
+async def test_code_turn_keeps_model_metadata_and_callback_state():
+  """The event with the code carries what any other model event carries."""
+
+  def after_model(callback_context, llm_response):
+    calls = callback_context.state.get('calls', 0) + 1
+    callback_context.state['calls'] = calls
+    callback_context.state[f'tokens_{calls}'] = (
+        llm_response.usage_metadata.total_token_count
+    )
+
+  agent = Agent(
+      name='test_agent',
+      model=testing_utils.MockModel.create([
+          _code_response(
+              model_version='mock-1',
+              finish_reason=types.FinishReason.STOP,
+              interaction_id='interaction-1',
+          ),
+          _answer_response(),
+      ]),
+      code_executor=_FixedOutputCodeExecutor(),
+      after_model_callback=after_model,
+  )
+  runner = testing_utils.InMemoryRunner(agent)
+
+  await runner.run_async('What is 6 * 7?')
+
+  # Read back from the session service, which only stores what events carry.
+  _, code_event, result_event, answer_event = runner.session.events
+  assert [bool(p.executable_code) for p in code_event.content.parts] == [
+      False,
+      True,
+  ]
+  assert code_event.author == 'test_agent'
+  assert code_event.usage_metadata.total_token_count == 120
+  assert code_event.model_version == 'mock-1'
+  assert code_event.finish_reason == types.FinishReason.STOP
+  assert code_event.interaction_id == 'interaction-1'
+  assert code_event.actions.state_delta == {'calls': 1, 'tokens_1': 120}
+  assert result_event.content.parts[0].code_execution_result
+  assert result_event.usage_metadata is None
+  assert answer_event.usage_metadata.total_token_count == 155
+  assert len({e.id for e in (code_event, result_event, answer_event)}) == 3
+  state = runner.session.state
+  assert (state['calls'], state['tokens_1'], state['tokens_2']) == (2, 120, 155)
+
+
+@pytest.mark.asyncio
+async def test_signed_thought_code_turn_keeps_usage_metadata():
+  """Splitting thoughts off the response does not lose its metadata."""
+  response = _code_response()
+  response.content.parts.insert(
+      0, types.Part(text='Hmm.', thought=True, thought_signature=b'sig')
+  )
+  agent = Agent(
+      name='test_agent',
+      model=testing_utils.MockModel.create([response, _answer_response()]),
+      code_executor=_FixedOutputCodeExecutor(),
+  )
+  runner = testing_utils.InMemoryRunner(agent)
+
+  events = await runner.run_async('What is 6 * 7?')
+
+  assert events[0].content.parts[0].thought_signature == b'sig'
+  assert events[0].content.parts[-1].executable_code
+  assert events[0].usage_metadata.total_token_count == 120
+
+
+@pytest.mark.asyncio
+async def test_grounded_code_turn_still_reaches_the_answer():
+  """Grounding metadata on a code turn does not end the run after the code."""
+  grounding = types.GroundingMetadata(web_search_queries=['6 * 7'])
+  agent = Agent(
+      name='test_agent',
+      model=testing_utils.MockModel.create([
+          _code_response(grounding_metadata=grounding),
+          _answer_response(),
+      ]),
+      code_executor=_FixedOutputCodeExecutor(),
+  )
+  runner = testing_utils.InMemoryRunner(agent)
+
+  code_event, _, answer_event = await runner.run_async('What is 6 * 7?')
+
+  assert code_event.grounding_metadata == grounding
+  assert answer_event.content.parts[0].text == 'It is 42.'
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    'fields', [{'error_code': 'MAX_TOKENS'}, {'interrupted': True}]
+)
+async def test_failed_code_turn_reports_usage_once(fields):
+  """A failed or interrupted response still gets one event of its own."""
+  agent = Agent(
+      name='test_agent',
+      model=testing_utils.MockModel.create([_code_response(**fields)]),
+      code_executor=_FixedOutputCodeExecutor(),
+  )
+  runner = testing_utils.InMemoryRunner(agent)
+
+  code_event, _, last_event = await runner.run_async('What is 6 * 7?')
+
+  assert code_event.usage_metadata is None
+  for name, value in fields.items():
+    assert getattr(last_event, name) == value
+  assert last_event.usage_metadata.total_token_count == 120
+
+
+@pytest.mark.asyncio
+async def test_code_turn_does_not_wait_for_a_long_running_call():
+  """A long-running call next to the code is not run, so it isn't pending."""
+  calls = []
+
+  def ask_human() -> None:
+    calls.append('ask_human')
+
+  response = LlmResponse(
+      content=testing_utils.ModelContent([
+          types.Part.from_function_call(name='ask_human', args={}),
+          types.Part.from_executable_code(
+              code='print(6 * 7)', language=types.Language.PYTHON
+          ),
+      ]),
+      usage_metadata=_usage(120),
+  )
+  agent = Agent(
+      name='test_agent',
+      model=testing_utils.MockModel.create([response, _answer_response()]),
+      tools=[LongRunningFunctionTool(ask_human)],
+      code_executor=_FixedOutputCodeExecutor(),
+  )
+  runner = testing_utils.InMemoryRunner(agent)
+
+  events = await runner.run_async('What is 6 * 7?')
+
+  assert not calls
+  assert events[0].usage_metadata.total_token_count == 120
+  assert not events[0].long_running_tool_ids
+  assert not events[0].is_final_response()
+  assert events[-1].content.parts[0].text == 'It is 42.'
