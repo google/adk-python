@@ -15,6 +15,7 @@
 import asyncio
 import copy
 import json
+import logging
 from pathlib import Path
 import ssl
 import tempfile
@@ -4993,6 +4994,97 @@ class TestRemoteA2aAgentExecution:
                     in mock_event.custom_metadata
                 )
 
+  async def _run_single_message_stream(self):
+    """Runs ``_run_async_impl`` over a one-message stream; returns its events.
+
+    Mocks the same boundaries as the neighbouring tests: the session lookups,
+    the A2A client and the event conversion.
+    """
+    with patch.object(self.agent, "_ensure_resolved"):
+      with patch.object(
+          self.agent, "_create_a2a_request_for_user_function_response"
+      ) as mock_create_func:
+        mock_create_func.return_value = None
+        with patch.object(
+            self.agent, "_construct_message_parts_from_session"
+        ) as mock_construct:
+          a2a_part = _compat.make_text_part("test")
+          mock_construct.return_value = ([a2a_part], "context-123")
+
+          mock_a2a_client = create_autospec(spec=A2AClient, instance=True)
+          mock_send_message = AsyncMock()
+          mock_send_message.__aiter__.return_value = [
+              _make_stream_message(
+                  A2AMessage(
+                      message_id="m1",
+                      role=_compat.ROLE_USER,
+                      parts=[a2a_part],
+                  )
+              )
+          ]
+          mock_a2a_client.send_message.return_value = mock_send_message
+          self.agent._a2a_client = mock_a2a_client
+          self.agent._ensure_resolved.return_value = mock_a2a_client
+
+          mock_event = Event(
+              author=self.agent.name,
+              invocation_id=self.mock_context.invocation_id,
+              branch=self.mock_context.branch,
+          )
+          with patch.object(
+              self.agent, "_handle_a2a_response", return_value=mock_event
+          ):
+            with patch(
+                "google.adk.a2a._compat.a2a_to_dict",
+                return_value={"k": "v"},
+            ):
+              return [
+                  event
+                  async for event in self.agent._run_async_impl(
+                      self.mock_context
+                  )
+              ]
+
+  @pytest.mark.asyncio
+  async def test_run_async_impl_skips_a2a_log_builders_unless_debug(
+      self, caplog
+  ):
+    """The A2A log builders walk the whole task, so DEBUG must gate them."""
+    with caplog.at_level(logging.INFO, logger=remote_a2a_agent.logger.name):
+      with patch(
+          "google.adk.a2a.agent._remote_a2a_agent.build_a2a_request_log"
+      ) as mock_req_log:
+        with patch(
+            "google.adk.a2a.agent._remote_a2a_agent.build_a2a_response_log"
+        ) as mock_resp_log:
+          events = await self._run_single_message_stream()
+
+    assert len(events) == 1
+    mock_req_log.assert_not_called()
+    mock_resp_log.assert_not_called()
+
+  @pytest.mark.asyncio
+  async def test_run_async_impl_logs_a2a_request_and_response_at_debug(
+      self, caplog
+  ):
+    """With DEBUG enabled the request and each response are still logged."""
+    with caplog.at_level(logging.DEBUG, logger=remote_a2a_agent.logger.name):
+      with patch(
+          "google.adk.a2a.agent._remote_a2a_agent.build_a2a_request_log",
+          return_value="Mock request log",
+      ) as mock_req_log:
+        with patch(
+            "google.adk.a2a.agent._remote_a2a_agent.build_a2a_response_log",
+            return_value="Mock response log",
+        ) as mock_resp_log:
+          events = await self._run_single_message_stream()
+
+    assert len(events) == 1
+    mock_req_log.assert_called_once()
+    mock_resp_log.assert_called_once()
+    assert "Mock request log" in caplog.text
+    assert "Mock response log" in caplog.text
+
   @pytest.mark.asyncio
   async def test_run_async_impl_uses_custom_context_builder(self):
     """_run_async_impl uses context_builder instead of default construction."""
@@ -5420,6 +5512,83 @@ class TestRemoteA2aAgentExecution:
           == FINISH_TASK_TOOL_NAME
       )
       assert events[2].actions.end_of_agent is True
+
+  @pytest.mark.asyncio
+  async def test_run_async_impl_task_mode_closes_at_error_event(self):
+    """Test _run_async_impl in task mode can be closed at its error event."""
+    agent = RemoteA2aAgent(
+        name="test_agent",
+        agent_card=self.agent_card,
+        mode="task",
+    )
+    self.mock_context.isolation_scope = "task-1"
+    self.mock_session.events = [_make_dummy_task_trigger_event()]
+
+    with patch.object(agent, "_ensure_resolved") as mock_ensure:
+      mock_ensure.side_effect = Exception("Init failed")
+      agen = agent._run_async_impl(self.mock_context)
+      event = await agen.__anext__()
+      assert "Failed to initialize remote A2A agent" in event.error_message
+
+      await agen.aclose()
+
+    self.mock_context.set_agent_state.assert_not_called()
+
+  @pytest.mark.asyncio
+  async def test_run_async_impl_task_mode_cancelled_at_error_event(self):
+    """Test _run_async_impl in task mode propagates cancellation at an error."""
+    agent = RemoteA2aAgent(
+        name="test_agent",
+        agent_card=self.agent_card,
+        mode="task",
+    )
+    self.mock_context.isolation_scope = "task-1"
+    self.mock_session.events = [_make_dummy_task_trigger_event()]
+
+    with patch.object(agent, "_ensure_resolved") as mock_ensure:
+      mock_ensure.side_effect = Exception("Init failed")
+      agen = agent._run_async_impl(self.mock_context)
+      event = await agen.__anext__()
+      assert "Failed to initialize remote A2A agent" in event.error_message
+
+      with pytest.raises(asyncio.CancelledError):
+        await agen.athrow(asyncio.CancelledError())
+
+    self.mock_context.set_agent_state.assert_not_called()
+
+  @pytest.mark.asyncio
+  async def test_run_async_impl_task_mode_closes_at_request_error_event(self):
+    """Test _run_async_impl in task mode can be closed at a request error."""
+    agent = RemoteA2aAgent(
+        name="test_agent",
+        agent_card=self.agent_card,
+        mode="task",
+    )
+    self.mock_context.isolation_scope = "task-1"
+    self.mock_session.events = [_make_dummy_task_trigger_event()]
+    mock_a2a_client = Mock()
+    mock_a2a_client.send_message.side_effect = Exception("Send failed")
+
+    with (
+        patch.object(agent, "_ensure_resolved", return_value=mock_a2a_client),
+        patch.object(
+            agent,
+            "_create_a2a_request_for_user_function_response",
+            return_value=None,
+        ),
+        patch.object(
+            agent,
+            "_build_message_parts_for_request",
+            return_value=([_compat.make_text_part("test")], "context-123"),
+        ),
+    ):
+      agen = agent._run_async_impl(self.mock_context)
+      event = await agen.__anext__()
+      assert event.error_message == "A2A request failed: Send failed"
+
+      await agen.aclose()
+
+    self.mock_context.set_agent_state.assert_not_called()
 
   @pytest.mark.asyncio
   async def test_run_async_impl_task_mode_releases_control_on_empty_parts(self):
@@ -9666,6 +9835,67 @@ async def test_after_request_metadata_overrides_are_preserved():
     assert turn[-1].custom_metadata["a2a:task_id"] == "caller-task"
     assert turn[-1].custom_metadata["a2a:context_id"] == "caller-context"
     assert turn[-1].custom_metadata["a2a:response"]["id"] == "currency-task"
+
+
+async def test_stopping_run_at_task_error_closes_cleanly():
+  from google.adk.agents.llm_agent import LlmAgent
+  from google.adk.apps.app import App
+  from google.adk.plugins.base_plugin import BasePlugin
+  from google.adk.runners import InMemoryRunner
+
+  from tests.unittests import testing_utils
+
+  class RecordAgentErrors(BasePlugin):
+
+    def __init__(self):
+      super().__init__(name="record_agent_errors")
+      self.errors = []
+
+    async def on_agent_error_callback(self, *, agent, callback_context, error):
+      self.errors.append(error)
+
+  remote = RemoteA2aAgent(
+      name="remote",
+      description="Remote agent",
+      agent_card=create_test_agent_card(),
+      mode="task",
+  )
+  root = LlmAgent(
+      name="root",
+      model=testing_utils.MockModel.create(
+          responses=[
+              genai_types.Part.from_function_call(name="remote", args={})
+          ]
+      ),
+      sub_agents=[remote],
+  )
+  plugin = RecordAgentErrors()
+  runner = InMemoryRunner(
+      app=App(name="app", root_agent=root, plugins=[plugin])
+  )
+  session = await runner.session_service.create_session(
+      app_name=runner.app_name, user_id="user"
+  )
+
+  async def run_until_remote_error():
+    async with Aclosing(
+        runner.run_async(
+            user_id="user",
+            session_id=session.id,
+            new_message=testing_utils.get_user_content("start"),
+        )
+    ) as agen:
+      async for event in agen:
+        if event.author == "remote" and event.error_message:
+          return event
+
+  with patch.object(
+      RemoteA2aAgent, "_ensure_resolved", side_effect=Exception("Init failed")
+  ):
+    event = await asyncio.wait_for(run_until_remote_error(), timeout=5)
+
+  assert "Failed to initialize remote A2A agent" in event.error_message
+  assert not plugin.errors
 
 
 class TestRemoteA2aAgentClonesShareResolution:

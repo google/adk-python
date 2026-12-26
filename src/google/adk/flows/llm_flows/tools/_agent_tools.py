@@ -31,6 +31,7 @@ from ....models.llm_request import LlmRequest
 from ....tools.base_toolset import BaseToolset
 from ....tools.tool_context import ToolContext
 from .._base_llm_processor import BaseLlmRequestProcessor
+from ..core._utils import resolve_model_async
 from ._live_caller import is_streaming_tool
 
 if TYPE_CHECKING:
@@ -78,7 +79,9 @@ async def process_agent_tools(
   from ..extensions._agent_transfer import get_transfer_targets
 
   multiple_tools = len(agent.tools) > 1 or bool(get_transfer_targets(agent))
-  model = agent.canonical_model
+  model = await resolve_model_async(
+      agent, invocation_context, llm_request=llm_request
+  )
 
   from ....agents.llm_agent import _convert_tool_union_to_tools
 

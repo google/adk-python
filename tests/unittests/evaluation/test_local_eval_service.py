@@ -19,6 +19,7 @@ from collections.abc import AsyncGenerator
 import contextlib
 import logging
 import re
+import statistics
 import sys
 import textwrap
 import threading
@@ -28,6 +29,8 @@ from google.adk.agents.base_agent import BaseAgent
 from google.adk.agents.invocation_context import InvocationContext
 from google.adk.agents.llm_agent import LlmAgent
 from google.adk.apps.app import App
+from google.adk.artifacts import artifact_util
+from google.adk.errors.input_validation_error import InputValidationError
 from google.adk.errors.not_found_error import NotFoundError
 from google.adk.evaluation import local_eval_service
 from google.adk.evaluation import metric_evaluator_registry
@@ -40,6 +43,8 @@ from google.adk.evaluation.base_eval_service import InferenceStatus
 from google.adk.evaluation.conversation_scenarios import ConversationScenario
 from google.adk.evaluation.eval_case import Invocation
 from google.adk.evaluation.eval_case import SessionInput
+from google.adk.evaluation.eval_config import EvalConfig
+from google.adk.evaluation.eval_config import get_eval_metrics_from_config
 from google.adk.evaluation.eval_config import MultiRunConfig
 from google.adk.evaluation.eval_metrics import BaseCriterion
 from google.adk.evaluation.eval_metrics import EvalMetric
@@ -69,6 +74,10 @@ from google.adk.evaluation.metric_evaluator_registry import MetricEvaluatorRegis
 from google.adk.evaluation.simulation.user_simulator import NextUserMessage
 from google.adk.evaluation.simulation.user_simulator import Status as UserSimulatorStatus
 from google.adk.events.event import Event
+from google.adk.features import FeatureName
+from google.adk.features._feature_registry import temporary_feature_override
+from google.adk.models.base_llm import BaseLlm
+from google.adk.models.llm_response import LlmResponse
 from google.adk.models.registry import LLMRegistry
 from google.adk.tools.mcp_tool import mcp_toolset
 from google.adk.tools.mcp_tool.mcp_session_manager import StdioConnectionParams
@@ -77,6 +86,8 @@ from google.adk.utils._client_labels_utils import EVAL_CLIENT_LABEL
 from google.adk.utils._client_labels_utils import get_client_labels
 from google.genai import types as genai_types
 from mcp import StdioServerParameters
+from pydantic import Field
+from pydantic import ValidationError
 import pytest
 import pytest_asyncio
 from typing_extensions import override
@@ -314,10 +325,13 @@ async def test_perform_inference_repeats_each_case_num_runs_times(
 
 
 @pytest.mark.asyncio
+# An empty user id is one the artifact service rejects.
+@pytest.mark.parametrize("user_id", ["test_user", ""])
 async def test_perform_inference_num_runs_runs_pinned_case_in_fresh_sessions(
     eval_service,
     dummy_agent,
     mock_eval_sets_manager,
+    user_id,
 ):
   eval_set = EvalSet(
       eval_set_id="test_eval_set",
@@ -327,7 +341,7 @@ async def test_perform_inference_num_runs_runs_pinned_case_in_fresh_sessions(
               conversation=[],
               session_input=SessionInput(
                   app_name="test_app",
-                  user_id="test_user",
+                  user_id=user_id,
                   session_id="pinned_session",
                   state={"counter": 0},
               ),
@@ -349,6 +363,7 @@ async def test_perform_inference_num_runs_runs_pinned_case_in_fresh_sessions(
   # Each repeat runs in its own session instead of reusing the pinned one.
   session_ids = {result.session_id for result in results}
   assert len(results) == 3
+  assert all(r.status == InferenceStatus.SUCCESS for r in results)
   assert len(session_ids) == 3
   assert "pinned_session" not in session_ids
   # The eval set itself is left untouched.
@@ -396,7 +411,8 @@ async def test_perform_inference_warns_once_when_runs_drop_a_pinned_session(
       if record.name == local_eval_service.logger.name
   ] == [
       "Eval case case1 pins session pinned_session, but num_runs is 2, so"
-      " each run starts a fresh session and the pinned session is not used."
+      " each run starts a fresh session with a copy of the pinned session's"
+      " artifacts."
   ]
 
 
@@ -615,6 +631,7 @@ async def test_perform_inference_with_case_ids(
       use_live=False,
       live_timeout_seconds=300,
       repetition_index=0,
+      artifact_source_session_id=None,
   )
   eval_service._perform_inference_single_eval_item.assert_any_call(
       app_name="test_app",
@@ -624,6 +641,7 @@ async def test_perform_inference_with_case_ids(
       use_live=False,
       live_timeout_seconds=300,
       repetition_index=0,
+      artifact_source_session_id=None,
   )
 
 
@@ -668,6 +686,7 @@ async def test_perform_inference_with_use_live(
       use_live=True,
       live_timeout_seconds=600,
       repetition_index=0,
+      artifact_source_session_id=None,
   )
 
 
@@ -1887,6 +1906,236 @@ async def test_perform_inference_pinned_session_id_across_runs(
 
 
 @pytest.mark.asyncio
+async def test_perform_inference_num_runs_copies_pinned_session_artifacts(
+    eval_service, mocker
+):
+  """Each run's fresh session gets the artifacts pre-loaded under the pin.
+
+  With `num_runs` above 1 every run starts a fresh session, so files saved
+  under the pinned session before the eval are copied into each one, with
+  all their versions and their custom metadata. `user:` artifacts are shared
+  and stay where they are.
+  """
+  eval_case = EvalCase(
+      eval_id="case1",
+      conversation=[],
+      session_input=SessionInput(
+          app_name="test_app", user_id="u", session_id="fixed"
+      ),
+  )
+  eval_service._eval_sets_manager.get_eval_set.return_value = EvalSet(
+      eval_set_id="es1", eval_cases=[eval_case]
+  )
+  artifact_service = eval_service._artifact_service
+  for text in ["v0", "v1"]:
+    await artifact_service.save_artifact(
+        app_name="test_app",
+        user_id="u",
+        session_id="fixed",
+        filename="doc.txt",
+        artifact=genai_types.Part(text=text),
+        custom_metadata={"origin": f"preloaded-{text}"},
+    )
+  for artifact in [
+      genai_types.Part(text="removed"),
+      artifact_util._new_rewind_tombstone(),
+  ]:
+    await artifact_service.save_artifact(
+        app_name="test_app",
+        user_id="u",
+        session_id="fixed",
+        filename="rewound.txt",
+        artifact=artifact,
+    )
+  await artifact_service.save_artifact(
+      app_name="test_app",
+      user_id="u",
+      session_id="fixed",
+      filename="user:profile.txt",
+      artifact=genai_types.Part(text="shared"),
+  )
+
+  mock_user_sim = mocker.MagicMock()
+  mock_user_sim.get_next_user_message = mocker.AsyncMock(
+      return_value=NextUserMessage(
+          status=UserSimulatorStatus.STOP_SIGNAL_DETECTED
+      )
+  )
+  eval_service._user_simulator_provider.provide = mocker.MagicMock(
+      return_value=mock_user_sim
+  )
+  mock_runner = mocker.patch(
+      "google.adk.evaluation.evaluation_generator.Runner"
+  ).return_value
+  mock_runner.__aenter__ = mocker.AsyncMock(return_value=mock_runner)
+  mock_runner.__aexit__ = mocker.AsyncMock(return_value=None)
+
+  results = [
+      result
+      async for result in eval_service.perform_inference(
+          inference_request=InferenceRequest(
+              app_name="test_app",
+              eval_set_id="es1",
+              inference_config=InferenceConfig(parallelism=1, num_runs=2),
+          )
+      )
+  ]
+
+  assert all(r.status == InferenceStatus.SUCCESS for r in results)
+  run_session_ids = {r.session_id for r in results}
+  assert len(run_session_ids) == 2
+  assert "fixed" not in run_session_ids
+  for session_id in run_session_ids:
+    assert await artifact_service.list_versions(
+        app_name="test_app",
+        user_id="u",
+        session_id=session_id,
+        filename="doc.txt",
+    ) == [0, 1]
+    for version, text in [(0, "v0"), (1, "v1")]:
+      loaded = await artifact_service.load_artifact(
+          app_name="test_app",
+          user_id="u",
+          session_id=session_id,
+          filename="doc.txt",
+          version=version,
+      )
+      assert loaded is not None
+      assert loaded.text == text
+      artifact_version = await artifact_service.get_artifact_version(
+          app_name="test_app",
+          user_id="u",
+          session_id=session_id,
+          filename="doc.txt",
+          version=version,
+      )
+      assert artifact_version is not None
+      assert artifact_version.custom_metadata == {"origin": f"preloaded-{text}"}
+    assert await artifact_service.list_versions(
+        app_name="test_app",
+        user_id="u",
+        session_id=session_id,
+        filename="rewound.txt",
+    ) == [0, 1]
+    assert (
+        await artifact_service.load_artifact(
+            app_name="test_app",
+            user_id="u",
+            session_id=session_id,
+            filename="rewound.txt",
+        )
+        is None
+    )
+    shared = await artifact_service.load_artifact(
+        app_name="test_app",
+        user_id="u",
+        session_id=session_id,
+        filename="user:profile.txt",
+    )
+    assert shared is not None
+    assert shared.text == "shared"
+  assert await artifact_service.list_versions(
+      app_name="test_app", user_id="u", filename="user:profile.txt"
+  ) == [0]
+
+
+@pytest.mark.asyncio
+async def test_perform_inference_num_runs_user_reference_into_pinned_session(
+    eval_service, mocker
+):
+  """A `user:` reference into the pinned session is not resolved in a fresh run.
+
+  Session-scoped references must stay within their session, so a shared
+  `user:` artifact pointing into the pinned session cannot be loaded from
+  each run's fresh session. The file it points to is copied and stays
+  loadable by name.
+  """
+  eval_case = EvalCase(
+      eval_id="case1",
+      conversation=[],
+      session_input=SessionInput(
+          app_name="test_app", user_id="u", session_id="fixed"
+      ),
+  )
+  eval_service._eval_sets_manager.get_eval_set.return_value = EvalSet(
+      eval_set_id="es1", eval_cases=[eval_case]
+  )
+  artifact_service = eval_service._artifact_service
+  await artifact_service.save_artifact(
+      app_name="test_app",
+      user_id="u",
+      session_id="fixed",
+      filename="doc.txt",
+      artifact=genai_types.Part(text="hello"),
+  )
+  await artifact_service.save_artifact(
+      app_name="test_app",
+      user_id="u",
+      session_id="fixed",
+      filename="user:doc_alias",
+      artifact=genai_types.Part(
+          file_data=genai_types.FileData(
+              file_uri=artifact_util.get_artifact_uri(
+                  app_name="test_app",
+                  user_id="u",
+                  filename="doc.txt",
+                  version=0,
+                  session_id="fixed",
+              )
+          )
+      ),
+  )
+
+  mock_user_sim = mocker.MagicMock()
+  mock_user_sim.get_next_user_message = mocker.AsyncMock(
+      return_value=NextUserMessage(
+          status=UserSimulatorStatus.STOP_SIGNAL_DETECTED
+      )
+  )
+  eval_service._user_simulator_provider.provide = mocker.MagicMock(
+      return_value=mock_user_sim
+  )
+  mock_runner = mocker.patch(
+      "google.adk.evaluation.evaluation_generator.Runner"
+  ).return_value
+  mock_runner.__aenter__ = mocker.AsyncMock(return_value=mock_runner)
+  mock_runner.__aexit__ = mocker.AsyncMock(return_value=None)
+
+  results = [
+      result
+      async for result in eval_service.perform_inference(
+          inference_request=InferenceRequest(
+              app_name="test_app",
+              eval_set_id="es1",
+              inference_config=InferenceConfig(parallelism=1, num_runs=2),
+          )
+      )
+  ]
+
+  assert len(results) == 2
+  assert all(r.status == InferenceStatus.SUCCESS for r in results)
+  run_session_ids = {r.session_id for r in results}
+  assert len(run_session_ids) == 2
+  assert "fixed" not in run_session_ids
+  for session_id in run_session_ids:
+    copied = await artifact_service.load_artifact(
+        app_name="test_app",
+        user_id="u",
+        session_id=session_id,
+        filename="doc.txt",
+    )
+    assert copied is not None
+    assert copied.text == "hello"
+    with pytest.raises(InputValidationError):
+      await artifact_service.load_artifact(
+          app_name="test_app",
+          user_id="u",
+          session_id=session_id,
+          filename="user:doc_alias",
+      )
+
+
+@pytest.mark.asyncio
 async def test_perform_inference_forwards_app_to_evaluation_generator(
     dummy_agent, mock_eval_sets_manager, mocker
 ):
@@ -3038,3 +3287,271 @@ async def test_evaluate_forwards_rationale_and_metadata(
   )
   assert details.rationale == "Wrong city."
   assert details.metadata == metadata
+
+
+class _TimedStreamingLlm(BaseLlm):
+  model: str = "fake-streaming-model"
+  schedules: list = Field(default_factory=lambda: [(0.04, 0.06)])
+  seen_stream_flags: list[bool] = Field(default_factory=list)
+  call_index: int = 0
+
+  @classmethod
+  def supported_models(cls) -> list[str]:
+    return ["fake-streaming-model"]
+
+  async def generate_content_async(self, llm_request, stream: bool = False):
+    del llm_request
+    idx = min(self.call_index, len(self.schedules) - 1)
+    delay1, delay2 = self.schedules[idx]
+    self.call_index += 1
+    self.seen_stream_flags.append(stream)
+    if not stream:
+      await asyncio.sleep(delay1)
+      yield LlmResponse(
+          content=_model_content("Hello world."), model_version=self.model
+      )
+      return
+    for delay, text in ((delay1, "Hello "), (delay2, "world.")):
+      await asyncio.sleep(delay)
+      yield LlmResponse(
+          content=_model_content(text), partial=True, model_version=self.model
+      )
+    yield LlmResponse(
+        content=_model_content("Hello world."),
+        partial=False,
+        finish_reason=genai_types.FinishReason.STOP,
+        model_version=self.model,
+    )
+
+
+def _metric_names(items):
+  return [item.metric_name for item in items]
+
+
+def _metrics_by_name(items):
+  return {item.metric_name: item for item in items}
+
+
+def _make_ttft_svc(model: BaseLlm, results_mgr=None):
+  agent = LlmAgent(name="ttft_agent", model=model)
+  case = EvalCase(
+      eval_id="case1", conversation=[_inv("Hi", response_text="Hello world.")]
+  )
+  sets_mgr = InMemoryEvalSetsManager()
+  sets_mgr.create_eval_set("test_app", "test_eval_set")
+  sets_mgr.add_eval_case("test_app", "test_eval_set", case)
+  svc = LocalEvalService(
+      root_agent=agent,
+      eval_sets_manager=sets_mgr,
+      eval_set_results_manager=results_mgr,
+  )
+  return svc, agent, case
+
+
+async def _run_inf(svc: LocalEvalService, cfg: InferenceConfig, case_ids=None):
+  req = InferenceRequest(
+      app_name="test_app",
+      eval_set_id="test_eval_set",
+      eval_case_ids=case_ids,
+      inference_config=cfg,
+  )
+  return [res async for res in svc.perform_inference(req)]
+
+
+async def test_sse_concurrent_alternating_and_legacy_subclass_compat():
+  """Forwards SSE kwarg concurrently/repeatedly and preserves 8-arg subclasses."""
+  llm = _TimedStreamingLlm(schedules=[(0.02, 0.02)])
+  svc, agent, _ = _make_ttft_svc(llm)
+  (sse_res,), (plain_res,) = await asyncio.gather(
+      _run_inf(svc, InferenceConfig(enable_sse_streaming=True)),
+      _run_inf(svc, InferenceConfig(enable_sse_streaming=False)),
+  )
+  sse_ttft = sse_res.inferences[0].time_to_first_response_token
+  assert sorted(llm.seen_stream_flags) == [False, True]
+  assert sse_res.status == plain_res.status == InferenceStatus.SUCCESS
+  assert sse_ttft is not None and sse_ttft > 0.0
+  assert plain_res.inferences[0].time_to_first_response_token is None
+
+  llm.seen_stream_flags.clear()
+  for flag in (True, False, True):
+    (res,) = await _run_inf(svc, InferenceConfig(enable_sse_streaming=flag))
+    ttft = res.inferences[0].time_to_first_response_token
+    assert res.status == InferenceStatus.SUCCESS
+    assert (ttft is not None and ttft > 0.0) if flag else ttft is None
+  assert llm.seen_stream_flags == [True, False, True]
+
+  called = []
+
+  class _LegacySub(LocalEvalService):
+
+    async def _perform_inference_single_eval_item(
+        self,
+        app_name,
+        eval_set_id,
+        eval_case,
+        root_agent,
+        use_live,
+        live_timeout_seconds,
+        *,
+        repetition_index=0,
+        artifact_source_session_id=None,
+    ):
+      called.append(eval_case.eval_id)
+      return await super()._perform_inference_single_eval_item(
+          app_name,
+          eval_set_id,
+          eval_case,
+          root_agent,
+          use_live,
+          live_timeout_seconds,
+          repetition_index=repetition_index,
+          artifact_source_session_id=artifact_source_session_id,
+      )
+
+  sub = _LegacySub(root_agent=agent, eval_sets_manager=svc._eval_sets_manager)
+  llm.seen_stream_flags.clear()
+  (sub_plain,) = await _run_inf(
+      sub, InferenceConfig(enable_sse_streaming=False)
+  )
+  assert called == ["case1"]
+  assert sub_plain.status == InferenceStatus.SUCCESS
+  assert sub_plain.inferences[0].time_to_first_response_token is None
+  assert llm.seen_stream_flags == [False]
+  with pytest.raises(TypeError, match="enable_sse_streaming"):
+    await _run_inf(sub, InferenceConfig(enable_sse_streaming=True))
+
+
+async def test_sse_e2e_ttft_and_multi_run_aggregation():
+  """Runs SSE inference end-to-end, aggregates TTFT, and avoids duplicates."""
+  info = EvalStatus.INFORMATIONAL
+  llm = _TimedStreamingLlm(schedules=[(0.04, 0.06), (0.08, 0.06)])
+  mgr = _KwargsResultsManager()
+  svc, _, _ = _make_ttft_svc(llm, mgr)
+  eval_cfg = EvalConfig(
+      criteria={"response_match_score": 0.8},
+      enable_sse_streaming=True,
+      multi_run_config=MultiRunConfig(num_runs=2),
+  )
+  inf_cfg = InferenceConfig(
+      enable_sse_streaming=True, num_runs=2, parallelism=1
+  )
+  infs = await _run_inf(svc, inf_cfg)
+  ev_cfg = EvaluateConfig(
+      eval_metrics=get_eval_metrics_from_config(eval_cfg),
+      multi_run_config=eval_cfg.multi_run_config,
+      parallelism=1,
+  )
+  req = EvaluateRequest(inference_results=infs, evaluate_config=ev_cfg)
+  cases = [res async for res in svc.evaluate(req)]
+  assert llm.seen_stream_flags == [True, True]
+  assert {res.repetition_index for res in infs} == {0, 1}
+  assert all(res.status == InferenceStatus.SUCCESS for res in infs)
+
+  ttft_key = PrebuiltMetrics.TIME_TO_FIRST_RESPONSE_TOKEN_V1.value
+  dur_key = PrebuiltMetrics.INVOCATION_DURATION_V1.value
+  ttfts, durs = [], []
+  for case_res in cases:
+    assert case_res.final_eval_status == EvalStatus.PASSED
+    all_overall = case_res.overall_eval_metric_results
+    assert _metric_names(all_overall).count(ttft_key) == 1
+    overall = _metrics_by_name(all_overall)
+    ttft_res, dur_res = overall[ttft_key], overall[dur_key]
+    assert (ttft_res.eval_status, ttft_res.threshold) == (info, None)
+    assert 0.0 < ttft_res.score < dur_res.score
+    (per_inv,) = case_res.eval_metric_result_per_invocation
+    assert _metric_names(per_inv.eval_metric_results).count(ttft_key) == 1
+    inv_ttft = _metrics_by_name(per_inv.eval_metric_results)[ttft_key]
+    assert inv_ttft.eval_status == info
+    assert inv_ttft.score == ttft_res.score
+    assert (
+        ttft_res.score == per_inv.actual_invocation.time_to_first_response_token
+    )
+    ttfts.append(ttft_res.score)
+    durs.append(dur_res.score)
+
+  _, _, _, (summary,) = mgr.saved[0]
+  assert (summary.eval_id, summary.num_runs) == ("case1", 2)
+  assert (summary.passed_runs, summary.failed_runs) == (2, 0)
+  assert summary.final_eval_status == EvalStatus.PASSED
+  agg = _metrics_by_name(summary.overall_eval_metric_results)[ttft_key]
+  mean_ttft = statistics.mean(ttfts)
+  assert (agg.eval_status, agg.threshold) == (info, None)
+  assert agg.score == pytest.approx(mean_ttft)
+  assert 0.0 < agg.score < statistics.mean(durs)
+  method = summary.metric_methods[ttft_key]
+  assert (method.status, method.threshold) == (info, None)
+  assert method.value == pytest.approx(mean_ttft)
+
+
+async def test_default_and_explicit_metrics_omit_ttft():
+  """Omits TTFT on default runs and when omitted from explicit metrics."""
+  llm = _TimedStreamingLlm(schedules=[(0.02, 0.0)])
+  svc, _, _ = _make_ttft_svc(llm)
+  infs = await _run_inf(svc, InferenceConfig())
+  metrics = get_eval_metrics_from_config(
+      EvalConfig(criteria={"response_match_score": 0.8})
+  )
+  expected_names = [m.metric_name for m in metrics]
+  (case_res,) = await _run_evaluate(svc, infs, eval_metrics=metrics)
+  ttft_key = PrebuiltMetrics.TIME_TO_FIRST_RESPONSE_TOKEN_V1.value
+  assert llm.seen_stream_flags == [False]
+  assert infs[0].inferences[0].time_to_first_response_token is None
+  assert case_res.final_eval_status == EvalStatus.PASSED
+  assert ttft_key not in _metric_names(case_res.overall_eval_metric_results)
+  first_inv = case_res.eval_metric_result_per_invocation[0]
+  assert ttft_key not in _metric_names(first_inv.eval_metric_results)
+
+  base_inv = infs[0].inferences[0]
+  inv_ttft = base_inv.model_copy(update={"time_to_first_response_token": 0.123})
+  inf_ttft = infs[0].model_copy(update={"inferences": [inv_ttft]})
+  (scored,) = await _run_evaluate(svc, [inf_ttft], eval_metrics=metrics)
+  assert [m.metric_name for m in metrics] == expected_names
+  assert _metric_names(scored.overall_eval_metric_results) == expected_names
+  scored_inv = scored.eval_metric_result_per_invocation[0]
+  assert ttft_key not in _metric_names(scored_inv.eval_metric_results)
+
+
+async def test_sse_validation_and_eager_rejection():
+  """Rejects non-bool, live-combined, and non-progressive SSE configs early."""
+  assert InferenceConfig().enable_sse_streaming is False
+  assert InferenceConfig(enable_sse_streaming=True).enable_sse_streaming is True
+  assert InferenceConfig(use_live=True).enable_sse_streaming is False
+  with pytest.raises(ValidationError, match="use_live=True"):
+    InferenceConfig(use_live=True, enable_sse_streaming=True)
+  for bad_val in (1, 0, "true", "yes", None):
+    with pytest.raises(ValidationError):
+      InferenceConfig.model_validate({"enable_sse_streaming": bad_val})
+
+  model = MockModel.create(responses=["unused"])
+  svc, agent, case = _make_ttft_svc(model)
+  cases = (
+      (True, True, False, "use_live=True"),
+      (False, "sse", False, "Unsupported enable_sse_streaming"),
+      (False, 1, False, "Unsupported enable_sse_streaming"),
+      (False, 0, False, "Unsupported enable_sse_streaming"),
+      (False, None, False, "Unsupported enable_sse_streaming"),
+      (False, True, True, "PROGRESSIVE_SSE_STREAMING"),
+  )
+  for live, sse, no_prog, match in cases:
+    flag_ctx = (
+        temporary_feature_override(FeatureName.PROGRESSIVE_SSE_STREAMING, False)
+        if no_prog
+        else contextlib.nullcontext()
+    )
+    with flag_ctx, pytest.raises(ValueError, match=match):
+      args = ("test_app", "test_eval_set", case, agent, live, 300)
+      await svc._perform_inference_single_eval_item(
+          *args, enable_sse_streaming=sse  # type: ignore[arg-type]
+      )
+    assert model.requests == []
+
+  mutated = InferenceConfig(use_live=True)
+  mutated.enable_sse_streaming = True
+  with pytest.raises(ValueError, match="use_live=True"):
+    await _run_inf(svc, mutated)
+  sse_cfg = InferenceConfig(enable_sse_streaming=True, num_runs=2)
+  with temporary_feature_override(FeatureName.PROGRESSIVE_SSE_STREAMING, False):
+    for case_ids in (None, ["nonexistent"]):
+      with pytest.raises(ValueError, match="PROGRESSIVE_SSE_STREAMING"):
+        await _run_inf(svc, sse_cfg, case_ids)
+  assert model.requests == []

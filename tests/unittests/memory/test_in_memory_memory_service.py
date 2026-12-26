@@ -1524,3 +1524,196 @@ async def test_windowed_add_rewinds_an_invocation_started_outside_the_window():
   assert not await _texts_for(memory_service, 'baker')
   assert not await _texts_for(memory_service, 'london')
   assert await _texts_for(memory_service, 'paris') == ['trip to paris']
+
+
+_REWIND_TARGET = _rewind_event('inv-target')
+_NEWER = _text_event('newer', 'visit to rome')
+
+
+@pytest.mark.parametrize(
+    'stale_events',
+    [
+        pytest.param([_OLDER, _BAKER_STREET], id='full_snapshot'),
+        pytest.param([_BAKER_STREET], id='truncated_snapshot'),
+        pytest.param(
+            [_OLDER, _BAKER_STREET, _LATER], id='snapshot_with_a_new_turn'
+        ),
+    ],
+)
+@pytest.mark.parametrize('rewind_added_with_session', [True, False])
+@pytest.mark.asyncio
+async def test_snapshot_from_before_a_rewind_does_not_restore_rewound_turns(
+    stale_events, rewind_added_with_session
+):
+  """A stale snapshot keeps the rewound turn out and later turns in."""
+  memory_service = InMemoryMemoryService()
+  await memory_service.add_session_to_memory(
+      _session_with([_OLDER, _BAKER_STREET])
+  )
+  if rewind_added_with_session:
+    await memory_service.add_session_to_memory(
+        _session_with([_OLDER, _BAKER_STREET, _REWIND_TARGET])
+    )
+  else:
+    await memory_service.add_events_to_memory(
+        app_name=MOCK_APP_NAME,
+        user_id=MOCK_USER_ID,
+        events=[_REWIND_TARGET],
+        session_id='session-windowed',
+    )
+
+  await memory_service.add_session_to_memory(_session_with(stale_events))
+  await memory_service.add_events_to_memory(
+      app_name=MOCK_APP_NAME,
+      user_id=MOCK_USER_ID,
+      events=[_NEWER, _REWIND_TARGET],
+      session_id='session-windowed',
+  )
+
+  assert not await _texts_for(memory_service, 'baker')
+  assert await _texts_for(memory_service, 'paris') == ['trip to paris']
+  assert await _texts_for(memory_service, 'rome') == ['visit to rome']
+  if _LATER in stale_events:
+    assert await _texts_for(memory_service, 'london') == ['flight to london']
+
+
+_TARGET_REPLY = _text_event('target-reply', 'baker street noted').model_copy(
+    update={'invocation_id': 'inv-target'}
+)
+
+
+@pytest.mark.parametrize(
+    'rewind_events',
+    [
+        pytest.param(
+            [_TARGET_REPLY, _REWIND_TARGET], id='rewind_after_a_later_event'
+        ),
+        pytest.param([_REWIND_TARGET], id='rewind_alone'),
+    ],
+)
+@pytest.mark.asyncio
+async def test_snapshot_does_not_restore_unseen_events_of_a_rewound_turn(
+    rewind_events,
+):
+  """Events of a rewound invocation stay out even if the rewind missed them."""
+  memory_service = InMemoryMemoryService()
+  await memory_service.add_session_to_memory(_session_with([_OLDER]))
+  await memory_service.add_events_to_memory(
+      app_name=MOCK_APP_NAME,
+      user_id=MOCK_USER_ID,
+      events=rewind_events,
+      session_id='session-windowed',
+  )
+
+  await memory_service.add_session_to_memory(
+      _session_with([_OLDER, _BAKER_STREET, _TARGET_REPLY])
+  )
+
+  assert not await _texts_for(memory_service, 'baker')
+  assert await _texts_for(memory_service, 'paris') == ['trip to paris']
+
+
+@pytest.mark.asyncio
+async def test_dropped_sibling_event_does_not_hide_its_live_turn():
+  """A rewind that drops one event of a live turn keeps that turn stored."""
+  memory_service = InMemoryMemoryService()
+  older_state = Event(
+      id='event-older-state', invocation_id='inv-older', author='user'
+  )
+  events = [_OLDER, older_state, _BAKER_STREET, _REWIND_TARGET]
+  await memory_service.add_session_to_memory(_session_with(events[:3]))
+  await memory_service.add_events_to_memory(
+      app_name=MOCK_APP_NAME,
+      user_id=MOCK_USER_ID,
+      events=events,
+      session_id='session-windowed',
+  )
+
+  await memory_service.add_session_to_memory(_session_with(events))
+
+  assert not await _texts_for(memory_service, 'baker')
+  assert await _texts_for(memory_service, 'paris') == ['trip to paris']
+
+
+@pytest.mark.asyncio
+async def test_rewound_turn_stays_out_when_added_again_as_events():
+  """add_events_to_memory does not restore a turn a rewind took back."""
+  memory_service = InMemoryMemoryService()
+  await memory_service.add_session_to_memory(
+      _session_with([_OLDER, _BAKER_STREET, _REWIND_TARGET, _LATER])
+  )
+
+  await memory_service.add_events_to_memory(
+      app_name=MOCK_APP_NAME,
+      user_id=MOCK_USER_ID,
+      events=[_BAKER_STREET],
+      session_id='session-windowed',
+  )
+
+  assert not await _texts_for(memory_service, 'baker')
+  assert await _texts_for(memory_service, 'paris') == ['trip to paris']
+  assert await _texts_for(memory_service, 'london') == ['flight to london']
+
+
+@pytest.mark.asyncio
+async def test_rewound_event_id_in_another_session_is_still_stored():
+  """A rewind in one session does not hide the same event id in another."""
+  memory_service = InMemoryMemoryService()
+  await memory_service.add_session_to_memory(
+      _session_with([_OLDER, _BAKER_STREET, _REWIND_TARGET])
+  )
+
+  await memory_service.add_session_to_memory(
+      Session(
+          app_name=MOCK_APP_NAME,
+          user_id=MOCK_USER_ID,
+          id='session-other',
+          events=[_BAKER_STREET],
+      )
+  )
+
+  assert await _texts_for(memory_service, 'baker') == [
+      'address is baker street'
+  ]
+
+
+@pytest.mark.asyncio
+async def test_events_added_directly_survive_an_older_full_snapshot():
+  """A snapshot without a directly added event leaves that event stored."""
+  memory_service = InMemoryMemoryService()
+  await memory_service.add_session_to_memory(
+      _session_with([_OLDER, _BAKER_STREET])
+  )
+  await memory_service.add_events_to_memory(
+      app_name=MOCK_APP_NAME,
+      user_id=MOCK_USER_ID,
+      events=[_LATER],
+      session_id='session-windowed',
+  )
+
+  await memory_service.add_session_to_memory(
+      _session_with([_OLDER, _BAKER_STREET])
+  )
+
+  assert await _texts_for(memory_service, 'london') == ['flight to london']
+  assert await _texts_for(memory_service, 'paris') == ['trip to paris']
+
+
+@pytest.mark.asyncio
+async def test_rewind_of_a_turn_stored_ahead_of_older_turns_keeps_them():
+  """A rewind drops only its target when older turns were added after it."""
+  memory_service = InMemoryMemoryService()
+  await memory_service.add_session_to_memory(_session_with([_LATER]))
+  await memory_service.add_session_to_memory(
+      _session_with([_OLDER, _BAKER_STREET])
+  )
+
+  await memory_service.add_session_to_memory(
+      _session_with([_LATER, _rewind_event('inv-later')])
+  )
+
+  assert not await _texts_for(memory_service, 'london')
+  assert await _texts_for(memory_service, 'paris') == ['trip to paris']
+  assert await _texts_for(memory_service, 'baker') == [
+      'address is baker street'
+  ]

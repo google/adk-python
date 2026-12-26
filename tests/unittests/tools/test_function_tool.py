@@ -14,10 +14,14 @@
 
 import asyncio
 import dataclasses
+import datetime
 from enum import Enum
 import functools
 import inspect
 import logging
+import sys
+from types import MethodType
+from types import ModuleType
 from typing import Annotated
 from typing import Any
 from typing import Callable
@@ -1083,6 +1087,74 @@ async def test_run_async_passes_through_unknown_enum_value(
     )
   assert result == {"unit": "kelvin"}
   assert "is not a value of enum" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_run_async_parses_iso_8601_date_and_time_args(mock_tool_context):
+  """The declaration asks for ISO 8601 strings, so the model sends strings.
+
+  The function must receive the datetime, date, time or timedelta it declared.
+  """
+
+  def tool_with_dates(
+      start: datetime.datetime,
+      day: datetime.date,
+      at: datetime.time,
+      length: datetime.timedelta,
+      end: Optional[datetime.datetime] = None,
+  ):
+    return {"start": start, "day": day, "at": at, "length": length, "end": end}
+
+  tool = FunctionTool(tool_with_dates)
+  declaration = tool._get_declaration()
+  properties = declaration.parameters_json_schema["properties"]
+  assert properties["start"]["format"] == "date-time"
+  assert properties["day"]["format"] == "date"
+
+  result = await tool.run_async(
+      args={
+          "start": "2026-03-01T09:30:00Z",
+          "day": "2026-03-01",
+          "at": "09:30:00",
+          "length": "PT1H30M",
+          "end": "2026-03-01T11:00:00+01:00",
+      },
+      tool_context=mock_tool_context,
+  )
+  assert result == {
+      "start": datetime.datetime(
+          2026, 3, 1, 9, 30, tzinfo=datetime.timezone.utc
+      ),
+      "day": datetime.date(2026, 3, 1),
+      "at": datetime.time(9, 30),
+      "length": datetime.timedelta(hours=1, minutes=30),
+      "end": datetime.datetime(
+          2026,
+          3,
+          1,
+          11,
+          tzinfo=datetime.timezone(datetime.timedelta(hours=1)),
+      ),
+  }
+
+
+@pytest.mark.asyncio
+async def test_run_async_passes_through_invalid_date_arg(
+    mock_tool_context, caplog
+):
+  """A string that is not a date is passed through unchanged, with a warning."""
+
+  def tool_with_date(day: datetime.date, end: Optional[datetime.date] = None):
+    return {"day": day, "end": end}
+
+  tool = FunctionTool(tool_with_date)
+  with caplog.at_level(logging.WARNING, logger="google_adk"):
+    result = await tool.run_async(
+        args={"day": "next tuesday", "end": None},
+        tool_context=mock_tool_context,
+    )
+  assert result == {"day": "next tuesday", "end": None}
+  assert "Failed to convert argument 'day' to date" in caplog.text
 
 
 @pytest.mark.asyncio
@@ -2910,6 +2982,458 @@ def test_unhashable_callable_field_does_not_override_call_annotations(
       "items": {"type": "string"},
       "type": "array",
   }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("json_schema_enabled", [True, False])
+async def test_partial_keyword_arguments_are_not_exposed_to_the_model(
+    mock_tool_context, json_schema_enabled
+):
+  """Keyword-bound partial arguments are neither declared nor overridable."""
+  confirmation_args = []
+
+  def transfer(amount: int, to_account: str, from_account: str) -> dict:
+    return {"amount": amount, "to": to_account, "from": from_account}
+
+  def confirm(**kwargs) -> bool:
+    confirmation_args.append(kwargs)
+    return False
+
+  with temporary_feature_override(
+      FeatureName.JSON_SCHEMA_FOR_FUNC_DECL, json_schema_enabled
+  ):
+    tool = FunctionTool(
+        functools.partial(transfer, from_account="alice-checking"),
+        require_confirmation=confirm,
+    )
+    declaration = tool._get_declaration()
+
+  if json_schema_enabled:
+    declared = declaration.parameters_json_schema["properties"]
+  else:
+    declared = declaration.parameters.properties
+  assert sorted(declared) == ["amount", "to_account"]
+
+  result = await tool.run_async(
+      args={
+          "amount": 5,
+          "to_account": "bob",
+          "from_account": "mallory-savings",
+      },
+      tool_context=mock_tool_context,
+  )
+  assert result == {"amount": 5, "to": "bob", "from": "alice-checking"}
+  assert confirmation_args == [{"amount": 5, "to_account": "bob"}]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("json_schema_enabled", [True, False])
+async def test_wrapped_partial_keyword_arguments_are_not_exposed(
+    mock_tool_context, json_schema_enabled
+):
+  """Keyword-bound args behind __wrapped__ stay hidden and unoverridable."""
+
+  def transfer(amount: int, to_account: str, from_account: str) -> dict:
+    return {"amount": amount, "to": to_account, "from": from_account}
+
+  inner_partial = functools.partial(transfer, from_account="alice-checking")
+
+  @functools.wraps(inner_partial)
+  async def inner_wrapper(*args, **kwargs):
+    return inner_partial(*args, **kwargs)
+
+  outer_partial = functools.partial(inner_wrapper, to_account="bob")
+
+  @functools.wraps(outer_partial)
+  async def outer_wrapper(*args, **kwargs):
+    return await outer_partial(*args, **kwargs)
+
+  with temporary_feature_override(
+      FeatureName.JSON_SCHEMA_FOR_FUNC_DECL, json_schema_enabled
+  ):
+    tool = FunctionTool(outer_wrapper)
+    declaration = tool._get_declaration()
+
+  declared = (
+      declaration.parameters_json_schema["properties"]
+      if json_schema_enabled
+      else declaration.parameters.properties
+  )
+  assert sorted(declared) == ["amount"]
+
+  result = await tool.run_async(
+      args={
+          "amount": 5,
+          "to_account": "eve",
+          "from_account": "mallory-savings",
+      },
+      tool_context=mock_tool_context,
+  )
+  assert result == {"amount": 5, "to": "bob", "from": "alice-checking"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("explicit_signature", [True, False])
+async def test_wrapped_partial_with_explicit_signature_stops_unwrapping(
+    mock_tool_context, explicit_signature
+):
+  """Any __signature__, even None, stops partial keyword collection."""
+
+  def transfer(amount: int, to_account: str, from_account: str) -> dict:
+    return {"amount": amount, "to": to_account, "from": from_account}
+
+  inner_partial = functools.partial(transfer, from_account="alice-checking")
+
+  @functools.wraps(inner_partial)
+  def explicit_wrapper(amount: int, to_account: str, from_account: str) -> dict:
+    return transfer(amount, to_account, from_account)
+
+  explicit_wrapper.__signature__ = (
+      inspect.signature(transfer) if explicit_signature else None
+  )
+
+  # Outer partial still binds to_account, while __signature__ shields inner.
+  outer_partial = functools.partial(explicit_wrapper, to_account="bob")
+  tool = FunctionTool(outer_partial)
+  declaration = tool._get_declaration()
+  assert sorted(declaration.parameters_json_schema["properties"]) == [
+      "amount",
+      "from_account",
+  ]
+
+  result = await tool.run_async(
+      args={
+          "amount": 5,
+          "to_account": "eve",
+          "from_account": "custom-account",
+      },
+      tool_context=mock_tool_context,
+  )
+  assert result == {"amount": 5, "to": "bob", "from": "custom-account"}
+
+
+def test_partial_keyword_inspection_handles_cycles_and_mocks():
+  """Cyclic __wrapped__ chains and partial-spec mocks do not crash or loop."""
+
+  def first():
+    return None
+
+  def second():
+    return None
+
+  first.__wrapped__ = second
+  second.__wrapped__ = first
+
+  for candidate in (
+      first,
+      mock.Mock(spec=functools.partial),
+      MagicMock(spec=functools.partial),
+      mock.Mock(spec=MethodType),
+  ):
+    tool = FunctionTool(candidate)
+    assert tool._partial_keywords == frozenset()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("json_schema_enabled", [True, False])
+async def test_partial_wrapping_class_or_builtin_declaration(
+    mock_tool_context, json_schema_enabled
+):
+  """Partials of classes and builtins build declarations and strip overrides."""
+
+  class Lookup:
+    """Lookup request."""
+
+    def __init__(self, query: str, mode: str = "default"):
+      self.query = query
+      self.mode = mode
+
+  class LookupModel(pydantic.BaseModel):
+    """Lookup model."""
+
+    query: str
+    mode: str = "default"
+
+  with temporary_feature_override(
+      FeatureName.JSON_SCHEMA_FOR_FUNC_DECL, json_schema_enabled
+  ):
+    cls_tool = FunctionTool(functools.partial(Lookup, mode="readonly"))
+    cls_decl = cls_tool._get_declaration()
+    model_tool = FunctionTool(functools.partial(LookupModel, mode="readonly"))
+    model_decl = model_tool._get_declaration()
+    builtin_tool = FunctionTool(functools.partial(sorted, reverse=True))
+    builtin_decl = builtin_tool._get_declaration()
+
+  for decl, expected_name, expected_doc, expected_params in (
+      (cls_decl, "Lookup", "Lookup request.", ["query"]),
+      (model_decl, "LookupModel", "Lookup model.", ["query"]),
+      (builtin_decl, "sorted", None, ["iterable", "key"]),
+  ):
+    declared = (
+        decl.parameters_json_schema["properties"]
+        if json_schema_enabled
+        else decl.parameters.properties
+    )
+    assert decl.name == expected_name
+    if expected_doc is not None:
+      assert decl.description == expected_doc
+    assert sorted(declared) == expected_params
+
+  cls_res = await cls_tool.run_async(
+      args={"query": "cats", "mode": "admin"},
+      tool_context=mock_tool_context,
+  )
+  assert isinstance(cls_res, Lookup)
+  assert (cls_res.query, cls_res.mode) == ("cats", "readonly")
+
+  model_res = await model_tool.run_async(
+      args={"query": "dogs", "mode": "admin"},
+      tool_context=mock_tool_context,
+  )
+  assert model_res == LookupModel(query="dogs", mode="readonly")
+
+  builtin_res = await builtin_tool.run_async(
+      args={"iterable": [1, 3, 2], "reverse": False},
+      tool_context=mock_tool_context,
+  )
+  assert builtin_res == [3, 2, 1]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("json_schema_enabled", [True, False])
+async def test_partial_with_none_signature_or_wrapped_still_hides_keywords(
+    mock_tool_context, json_schema_enabled
+):
+  """__signature__ = None and __wrapped__ = None do not stop unwrapping."""
+
+  def transfer(amount: int, to_account: str, from_account: str) -> dict:
+    return {"amount": amount, "to": to_account, "from": from_account}
+
+  bound = functools.partial(transfer, from_account="alice-checking")
+
+  partial_none_sig = functools.partial(transfer, from_account="alice-checking")
+  partial_none_sig.__signature__ = None
+
+  class NoneSigWrapper:
+    __signature__ = None
+    __call__ = staticmethod(bound)
+
+  class NoneSigAndWrappedWrapper:
+    __signature__ = None
+    __wrapped__ = None
+    __call__ = staticmethod(bound)
+
+  class MissingWrappedDescriptor:
+
+    @property
+    def __wrapped__(self):
+      raise AttributeError("no wrapped target")
+
+    __call__ = staticmethod(bound)
+
+  candidates = (
+      partial_none_sig,
+      NoneSigWrapper(),
+      NoneSigAndWrappedWrapper(),
+      MissingWrappedDescriptor(),
+  )
+  for candidate in candidates:
+    with temporary_feature_override(
+        FeatureName.JSON_SCHEMA_FOR_FUNC_DECL, json_schema_enabled
+    ):
+      tool = FunctionTool(candidate)
+      decl = tool._get_declaration()
+
+    declared = (
+        decl.parameters_json_schema["properties"]
+        if json_schema_enabled
+        else decl.parameters.properties
+    )
+    assert sorted(declared) == ["amount", "to_account"]
+
+    result = await tool.run_async(
+        args={
+            "amount": 5,
+            "to_account": "bob",
+            "from_account": "mallory-savings",
+        },
+        tool_context=mock_tool_context,
+    )
+    assert result == {"amount": 5, "to": "bob", "from": "alice-checking"}
+
+
+@pytest.mark.asyncio
+async def test_self_wrapped_callable_strips_partial_keywords(mock_tool_context):
+  """A self-referential __wrapped__ falls through to __call__ for keywords."""
+
+  def transfer(amount: int, to_account: str, from_account: str) -> dict:
+    return {"amount": amount, "to": to_account, "from": from_account}
+
+  class SelfWrappedCallable:
+    __call__ = staticmethod(
+        functools.partial(transfer, from_account="alice-checking")
+    )
+
+    def __init__(self):
+      self.__wrapped__ = self
+
+  tool = FunctionTool(SelfWrappedCallable())
+  result = await tool.run_async(
+      args={
+          "amount": 5,
+          "to_account": "bob",
+          "from_account": "mallory-savings",
+      },
+      tool_context=mock_tool_context,
+  )
+  assert result == {"amount": 5, "to": "bob", "from": "alice-checking"}
+
+
+def test_legacy_declaration_resolves_forward_refs_with_none_signature(
+    monkeypatch,
+):
+  """Legacy declaration ignores __signature__ = None when resolving globals."""
+  base_name = "_adk_test_none_sig_base"
+  sub_name = "_adk_test_none_sig_sub"
+  mod_base = ModuleType(base_name)
+  exec(
+      "from __future__ import annotations\n"
+      "import pydantic\n"
+      "class Payload(pydantic.BaseModel):\n"
+      "  value: int\n"
+      "class BaseTarget:\n"
+      "  def __init__(self, payload: Payload, mode: str = 'default'):\n"
+      "    self.payload = payload\n"
+      "    self.mode = mode\n",
+      mod_base.__dict__,
+  )
+  mod_sub = ModuleType(sub_name)
+  mod_sub.__dict__["BaseTarget"] = mod_base.BaseTarget
+  mod_sub.__dict__["functools"] = functools
+  exec(
+      "class SubTarget(BaseTarget):\n"
+      "  pass\n"
+      "class SubTargetWithNoneSig(BaseTarget):\n"
+      "  __signature__ = None\n"
+      "class WrapperWithNoneSig:\n"
+      "  __signature__ = None\n"
+      "  __call__ = staticmethod(functools.partial(SubTarget, mode='ro'))\n",
+      mod_sub.__dict__,
+  )
+  monkeypatch.setitem(sys.modules, base_name, mod_base)
+  monkeypatch.setitem(sys.modules, sub_name, mod_sub)
+
+  with temporary_feature_override(FeatureName.JSON_SCHEMA_FOR_FUNC_DECL, False):
+    wrapper_decl = FunctionTool(mod_sub.WrapperWithNoneSig())._get_declaration()
+    sub_decl = FunctionTool(
+        functools.partial(mod_sub.SubTargetWithNoneSig, mode="ro")
+    )._get_declaration()
+
+  for decl in (wrapper_decl, sub_decl):
+    assert sorted(decl.parameters.properties) == ["payload"]
+    assert "value" in decl.parameters.properties["payload"].properties
+
+
+def test_legacy_declaration_prefers_explicit_signature_over_raw_annotations(
+    monkeypatch,
+):
+  """Explicit __signature__ annotations are not shadowed by __annotations__."""
+  monkeypatch.setenv("GOOGLE_GENAI_USE_ENTERPRISE", "1")
+  mod_name = "_adk_test_sig_override"
+  mod = ModuleType(mod_name)
+  exec(
+      "from __future__ import annotations\n"
+      "import inspect\n"
+      "import pydantic\n"
+      "class OverridePayload(pydantic.BaseModel):\n"
+      "  label: str\n"
+      "class OverrideResult(pydantic.BaseModel):\n"
+      "  ok: bool\n"
+      "def target(item: int, tool_context: object) -> int:\n"
+      "  return 0\n"
+      "target.__signature__ = inspect.Signature(\n"
+      "    parameters=[\n"
+      "        inspect.Parameter(\n"
+      "            'item',\n"
+      "            inspect.Parameter.POSITIONAL_OR_KEYWORD,\n"
+      "            annotation='OverridePayload',\n"
+      "        ),\n"
+      "        inspect.Parameter(\n"
+      "            'tool_context',\n"
+      "            inspect.Parameter.POSITIONAL_OR_KEYWORD,\n"
+      "            annotation=object,\n"
+      "        ),\n"
+      "    ],\n"
+      "    return_annotation='OverrideResult',\n"
+      ")\n"
+      "def masked(item: MissingType, tool_context: object) -> MissingReturn:\n"
+      "  return item\n"
+      "masked.__signature__ = inspect.Signature(\n"
+      "    parameters=[\n"
+      "        inspect.Parameter(\n"
+      "            'item',\n"
+      "            inspect.Parameter.POSITIONAL_OR_KEYWORD,\n"
+      "            annotation=str,\n"
+      "        ),\n"
+      "        inspect.Parameter(\n"
+      "            'tool_context',\n"
+      "            inspect.Parameter.POSITIONAL_OR_KEYWORD,\n"
+      "            annotation=object,\n"
+      "        ),\n"
+      "    ],\n"
+      "    return_annotation=str,\n"
+      ")\n",
+      mod.__dict__,
+  )
+  monkeypatch.setitem(sys.modules, mod_name, mod)
+
+  with temporary_feature_override(FeatureName.JSON_SCHEMA_FOR_FUNC_DECL, False):
+    decl = FunctionTool(mod.target)._get_declaration()
+    masked_decl = FunctionTool(mod.masked)._get_declaration()
+
+  assert sorted(decl.parameters.properties) == ["item"]
+  assert "label" in decl.parameters.properties["item"].properties
+  assert "ok" in decl.response.properties
+  assert masked_decl.parameters.properties["item"].type == "STRING"
+  assert masked_decl.response.type == "STRING"
+
+
+def test_legacy_declaration_prefers_subclass_init_over_base_new_globals(
+    monkeypatch,
+):
+  """Subclass __init__ globals win over inherited base __new__ globals."""
+  base_name = "_adk_test_mro_base"
+  sub_name = "_adk_test_mro_sub"
+  mod_base = ModuleType(base_name)
+  exec(
+      "class BaseWithNew:\n"
+      "  def __new__(cls, *args, **kwargs):\n"
+      "    return super().__new__(cls)\n",
+      mod_base.__dict__,
+  )
+  mod_sub = ModuleType(sub_name)
+  mod_sub.__dict__["BaseWithNew"] = mod_base.BaseWithNew
+  exec(
+      "from __future__ import annotations\n"
+      "import pydantic\n"
+      "class SubPayload(pydantic.BaseModel):\n"
+      "  sub_val: str\n"
+      "class SubWithInit(BaseWithNew):\n"
+      "  def __init__(self, payload: SubPayload, mode: str = 'default'):\n"
+      "    self.payload = payload\n"
+      "    self.mode = mode\n",
+      mod_sub.__dict__,
+  )
+  monkeypatch.setitem(sys.modules, base_name, mod_base)
+  monkeypatch.setitem(sys.modules, sub_name, mod_sub)
+
+  with temporary_feature_override(FeatureName.JSON_SCHEMA_FOR_FUNC_DECL, False):
+    decl = FunctionTool(
+        functools.partial(mod_sub.SubWithInit, mode="ro")
+    )._get_declaration()
+
+  assert sorted(decl.parameters.properties) == ["payload"]
+  assert "sub_val" in decl.parameters.properties["payload"].properties
 
 
 @pytest.mark.asyncio

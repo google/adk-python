@@ -19,6 +19,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import binascii
+from collections import deque
 from contextlib import asynccontextmanager
 import contextvars
 from dataclasses import dataclass
@@ -30,6 +31,7 @@ import os
 import re
 import secrets
 import sys
+import threading
 import time
 import traceback
 import typing
@@ -750,10 +752,25 @@ class _BearerAuthMiddleware:
     })
 
 
+# Debug-UI buffers. Production (`web=False`) does not install these exporters.
+# Caps keep `adk web` from retaining every span for the life of the process.
+_DEBUG_TRACE_EVENT_LIMIT = 512
+_DEBUG_SPAN_LIMIT = 4096
+_DEBUG_SESSION_TRACE_LIMIT = 512
+
+
+def _evict_oldest(store: dict[Any, Any], max_size: int) -> None:
+  """Drop insertion-oldest keys until store fits in max_size."""
+  while len(store) > max_size:
+    store.pop(next(iter(store)))
+
+
 class ApiServerSpanExporter(export_lib.SpanExporter):
 
   def __init__(self, trace_dict: dict[str, dict[str, AttributeValue]]) -> None:
     self.trace_dict = trace_dict
+    # SimpleSpanProcessor exports on whichever thread ends the span.
+    self._lock = threading.Lock()
 
   def export(
       self, spans: typing.Sequence[ReadableSpan]
@@ -778,7 +795,9 @@ class ApiServerSpanExporter(export_lib.SpanExporter):
         if attributes.get("gcp.vertex.agent.event_id", None):
           # ADK tracing sets this attribute from the str Event.id.
           event_id = cast(str, attributes["gcp.vertex.agent.event_id"])
-          self.trace_dict[event_id] = attributes
+          with self._lock:
+            self.trace_dict[event_id] = attributes
+            _evict_oldest(self.trace_dict, _DEBUG_TRACE_EVENT_LIMIT)
     return export_lib.SpanExportResult.SUCCESS
 
   def force_flush(self, timeout_millis: int = 30000) -> bool:
@@ -789,8 +808,10 @@ class InMemoryExporter(export_lib.SpanExporter):
 
   def __init__(self, trace_dict: dict[str, list[int]]) -> None:
     super().__init__()
-    self._spans: list[ReadableSpan] = []
+    self._spans: deque[ReadableSpan] = deque(maxlen=_DEBUG_SPAN_LIMIT)
     self.trace_dict = trace_dict
+    # SimpleSpanProcessor exports on whichever thread ends the span.
+    self._lock = threading.Lock()
 
   @override
   def export(
@@ -805,9 +826,11 @@ class InMemoryExporter(export_lib.SpanExporter):
       ) or attributes.get("gen_ai.conversation.id", None)
       if session_id:
         # ADK tracing sets both attributes from the str Session.id.
-        trace_ids = self.trace_dict.setdefault(cast(str, session_id), [])
-        if trace_id not in trace_ids:
-          trace_ids.append(trace_id)
+        with self._lock:
+          trace_ids = self.trace_dict.setdefault(cast(str, session_id), [])
+          if trace_id not in trace_ids:
+            trace_ids.append(trace_id)
+          _evict_oldest(self.trace_dict, _DEBUG_SESSION_TRACE_LIMIT)
     self._spans.extend(spans)
     return export_lib.SpanExportResult.SUCCESS
 
@@ -819,7 +842,7 @@ class InMemoryExporter(export_lib.SpanExporter):
     trace_ids = self.trace_dict.get(session_id, None)
     if trace_ids is None or not trace_ids:
       return []
-    return [x for x in self._spans if x.context.trace_id in trace_ids]
+    return [x for x in list(self._spans) if x.context.trace_id in trace_ids]
 
   def clear(self) -> None:
     self._spans.clear()

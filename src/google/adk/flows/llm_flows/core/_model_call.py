@@ -16,6 +16,8 @@
 
 from __future__ import annotations
 
+import contextvars
+from typing import Any
 from typing import AsyncGenerator
 from typing import TYPE_CHECKING
 
@@ -26,7 +28,6 @@ from opentelemetry.semconv.attributes.error_attributes import ERROR_TYPE
 
 from ....agents._streaming_mode import StreamingMode
 from ....agents.invocation_context import InvocationContext
-from ....agents.readonly_context import ReadonlyContext
 from ....events.event import Event
 from ....features import FeatureName
 from ....features import is_feature_enabled
@@ -41,6 +42,8 @@ from ....utils.context_utils import Aclosing
 from ._finalizer import has_meaningful_content
 from ._utils import as_llm_agent as _as_llm_agent
 from ._utils import require_run_config as _require_run_config
+from ._utils import resolve_model_async
+from ._utils import supplies_model
 
 if TYPE_CHECKING:
   from ....models.base_llm import BaseLlm
@@ -104,7 +107,23 @@ def apply_empty_response_policy(
     llm_response.error_message = llm_response.error_message or default_message
 
 
-async def resolve_llm(invocation_context: InvocationContext) -> BaseLlm:
+def conformance_replay_config(
+    invocation_context: InvocationContext,
+) -> dict[str, Any] | None:
+  """The conformance replay config for this invocation, if it is replaying."""
+  return invocation_context.session.state.get('_adk_replay_config')
+
+
+_CURRENT_LLM_REQUEST: contextvars.ContextVar[
+    tuple[InvocationContext, LlmRequest] | None
+] = contextvars.ContextVar('_adk_current_llm_request', default=None)
+
+
+async def resolve_llm(
+    invocation_context: InvocationContext,
+    *,
+    llm_request: LlmRequest | None = None,
+) -> BaseLlm:
   """Resolves the model this invocation should call.
 
   Resolution goes through the agent's async accessors, so that it can
@@ -116,6 +135,7 @@ async def resolve_llm(invocation_context: InvocationContext) -> BaseLlm:
 
   Args:
     invocation_context: The invocation being served.
+    llm_request: Optional request carrying the per-step model cache.
 
   Returns:
     The model to call for this invocation.
@@ -126,7 +146,7 @@ async def resolve_llm(invocation_context: InvocationContext) -> BaseLlm:
   agent = _as_llm_agent(invocation_context)
 
   # Check for conformance test replay mode
-  if config := invocation_context.session.state.get('_adk_replay_config'):
+  if config := conformance_replay_config(invocation_context):
     from ....cli.conformance._conformance_test_google_llm import _ConformanceTestGemini
 
     # Models are stateless, so the current replay state is cached in the
@@ -149,24 +169,44 @@ async def resolve_llm(invocation_context: InvocationContext) -> BaseLlm:
     config['_adk_replay_indexes'] = replay_indexes
     return model
 
-  ctx = ReadonlyContext(invocation_context)
+  if llm_request is None:
+    bound = _CURRENT_LLM_REQUEST.get()
+    if bound is not None and bound[0] is invocation_context:
+      llm_request = bound[1]
 
-  # An agent from outside this package may supply the LlmAgent surface
-  # without subclassing it, and predates the async accessors, so fall back
-  # to the property it does have. See `as_llm_agent`.
   if invocation_context.live_request_queue is not None:
-    if hasattr(agent, 'canonical_live_model_async'):
-      return await agent.canonical_live_model_async(ctx)
-    return agent.canonical_live_model
-
-  if not hasattr(agent, 'canonical_model'):
-    raise TypeError(
-        'Expected agent to have canonical_model attribute,'
-        f' but got {type(agent)}'
+    return await resolve_model_async(
+        agent, invocation_context, live=True, llm_request=llm_request
     )
-  if hasattr(agent, 'canonical_model_async'):
-    return await agent.canonical_model_async(ctx)
-  return agent.canonical_model
+
+  if not supplies_model(agent):
+    raise TypeError(
+        'Expected agent to have a model, by either the sync or the async'
+        f' accessor, but got {type(agent)}'
+    )
+  return await resolve_model_async(
+      agent, invocation_context, llm_request=llm_request
+  )
+
+
+async def get_flow_llm(
+    flow: BaseLlmFlow,
+    invocation_context: InvocationContext,
+    llm_request: LlmRequest,
+) -> BaseLlm:
+  """Resolves a step's LLM via `_get_llm` with `llm_request` bound in context.
+
+  Subclasses, tests, and runtime hooks override or monkey-patch
+  `BaseLlmFlow._get_llm(self, invocation_context)` with one argument. Binding
+  `llm_request` in a `ContextVar` keeps that signature intact while allowing
+  both the default implementation and delegating wrappers to reuse the
+  request's cached model.
+  """
+  token = _CURRENT_LLM_REQUEST.set((invocation_context, llm_request))
+  try:
+    return await flow._get_llm(invocation_context)  # pylint: disable=protected-access
+  finally:
+    _CURRENT_LLM_REQUEST.reset(token)
 
 
 async def call_llm_async(
@@ -234,7 +274,7 @@ async def call_llm_async(
       llm_request.config.labels[ADK_AGENT_NAME_LABEL_KEY] = agent.name
 
     # Calls the LLM.
-    llm = await flow._get_llm(invocation_context)
+    llm = await get_flow_llm(flow, invocation_context, llm_request)
 
     # Check if we can make this llm call or not. If the current
     # call pushes the counter beyond the max set value, then the
