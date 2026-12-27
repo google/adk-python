@@ -31,6 +31,8 @@ from google.adk.events.event import Event
 from google.adk.events.event_actions import EventActions
 from google.adk.events.event_actions import EventCompaction
 from google.adk.flows.llm_flows import contents as _contents
+from google.adk.models.base_llm import BaseLlm
+from google.adk.models.llm_response import LlmResponse
 from google.adk.sessions.base_session_service import BaseSessionService
 from google.adk.sessions.in_memory_session_service import InMemorySessionService
 from google.adk.sessions.session import Session
@@ -2576,6 +2578,72 @@ async def test_summarizer_failure_marks_the_compaction_span_as_error(
   assert summary_span.status.status_code == StatusCode.ERROR
   assert summary_span.status.description == type(error).__name__
   assert summary_span.attributes['error.type'] == expected_error_type
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('summarizer_fails', [False, True])
+async def test_compaction_span_records_summarizer_model_and_token_usage(
+    span_exporter: InMemorySpanExporter,
+    summarizer_fails: bool,
+):
+  """The compaction span must attribute the summarizer call's cost.
+
+  The summarizer calls its model outside the normal model-call path, so
+  without these attributes a trace under-reports tokens and cannot tell a
+  failing summarizer from a failing agent model.
+  """
+  # pylint: disable=protected-access
+  mock_llm = AsyncMock(spec=BaseLlm)
+  mock_llm.model = 'summarizer-model'
+
+  async def _generate(*args, **kwargs):
+    if summarizer_fails:
+      raise RuntimeError('summarizer model is unavailable')
+    yield LlmResponse(
+        content=Content(role='model', parts=[Part(text='summary')]),
+        usage_metadata=types.GenerateContentResponseUsageMetadata(
+            prompt_token_count=120,
+            candidates_token_count=30,
+            thoughts_token_count=5,
+            cached_content_token_count=40,
+        ),
+    )
+
+  mock_llm.generate_content_async.side_effect = _generate
+  events = [
+      _create_trace_test_event(timestamp=1.0, invocation_id='inv1', text='e1'),
+      _create_trace_test_event(timestamp=2.0, invocation_id='inv2', text='e2'),
+  ]
+  config = EventsCompactionConfig(
+      summarizer=LlmEventSummarizer(llm=mock_llm),
+      compaction_interval=2,
+      overlap_size=0,
+  )
+
+  await compaction_module._summarize_events_with_trace(
+      session=Session(app_name='app', user_id='user', id='session-id'),
+      config=config,
+      events=events,
+      events_to_compact=events,
+      trigger='sliding_window',
+  )
+
+  summary_span = next(
+      span
+      for span in span_exporter.get_finished_spans()
+      if span.name == 'compact_events sliding_window'
+  )
+  assert summary_span.attributes['gen_ai.request.model'] == 'summarizer-model'
+  if summarizer_fails:
+    assert summary_span.status.status_code == StatusCode.ERROR
+    assert 'gen_ai.usage.input_tokens' not in summary_span.attributes
+    assert 'gen_ai.usage.output_tokens' not in summary_span.attributes
+  else:
+    assert summary_span.attributes['gen_ai.usage.input_tokens'] == 120
+    # Output sums candidate and reasoning tokens, as on inference spans.
+    assert summary_span.attributes['gen_ai.usage.output_tokens'] == 35
+    assert summary_span.attributes['gen_ai.usage.cache_read.input_tokens'] == 40
+    assert summary_span.attributes['gen_ai.usage.reasoning.output_tokens'] == 5
 
 
 @pytest.mark.asyncio

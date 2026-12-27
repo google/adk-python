@@ -976,6 +976,7 @@ def _build_compaction_attributes(
     trigger: str,
     summarizer_type: str,
     event_count: int,
+    summarizer_model: str | None = None,
     token_threshold: int | None = None,
     event_retention_size: int | None = None,
     compaction_interval: int | None = None,
@@ -990,6 +991,11 @@ def _build_compaction_attributes(
       "gen_ai.compaction.summarizer_type": summarizer_type,
       "gen_ai.compaction.event_count": event_count,
   }
+  # The summarizer's model call bypasses the normal model-call path, so this
+  # span is the only place a trace can attribute its cost. Record the model
+  # up front so a failed compaction still names the model that was called.
+  if summarizer_model:
+    attributes[GEN_AI_REQUEST_MODEL] = summarizer_model
   if token_threshold is not None:
     attributes["gen_ai.compaction.token_threshold"] = token_threshold
   if event_retention_size is not None:
@@ -1015,6 +1021,14 @@ def _build_compaction_result_attributes(
   attributes: dict[str, AttributeValue] = {}
   compaction = compacted_event.actions.compaction
   attributes["gen_ai.compaction.result_event_id"] = compacted_event.id
+  # Usage the summarizer reported for its own model call, bucketed exactly
+  # as on inference spans so trace consumers can sum compaction cost with
+  # the rest of the turn. Absent when the summarizer reported none.
+  attributes.update(
+      TokenUsage.from_usage_metadata(
+          compacted_event.usage_metadata
+      ).to_attributes()
+  )
   if compaction.start_timestamp is not None:
     attributes["gen_ai.compaction.start_timestamp"] = compaction.start_timestamp
   if compaction.end_timestamp is not None:

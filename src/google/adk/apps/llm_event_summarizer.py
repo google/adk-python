@@ -101,6 +101,11 @@ class LlmEventSummarizer(BaseEventsSummarizer):
     self._llm = llm
     self._prompt_template = prompt_template or self._DEFAULT_PROMPT_TEMPLATE
 
+  @property
+  def _model_name(self) -> str:
+    """The summarizer model, for attributing its cost on the compaction span."""
+    return self._llm.model
+
   def _format_events_for_prompt(self, events: list[Event]) -> str:
     """Formats events into prompt text, including thoughts and tool calls.
 

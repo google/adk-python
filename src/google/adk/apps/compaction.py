@@ -162,6 +162,14 @@ async def _summarize_events_with_trace(
       session_id=session.id,
       trigger=trigger,
       summarizer_type=type(config.summarizer).__name__,
+      summarizer_model=(
+          model_name
+          if isinstance(
+              model_name := getattr(config.summarizer, '_model_name', None),
+              str,
+          )
+          else None
+      ),
       event_count=len(events_to_compact),
       token_threshold=config.token_threshold,
       event_retention_size=config.event_retention_size,
