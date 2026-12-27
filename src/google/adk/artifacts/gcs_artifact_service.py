@@ -500,11 +500,12 @@ class GcsArtifactService(BaseArtifactService):
         self.bucket, prefix=user_namespace_prefix
     )
     for blob in user_namespace_blobs:
-      # blob.name is like user_namespace_prefix/filename/version
+      # blob.name is like user_namespace_prefix/filename/version. Saves
+      # always store user-scoped filenames with the "user:" prefix.
       fn_and_version = blob.name[len(user_namespace_prefix) :]
       filename = fn_and_version.rpartition("/")[0]
       if (
-          filename
+          self._file_has_user_namespace(filename)
           and _parse_version(blob.name, f"{user_namespace_prefix}{filename}/")
           is not None
       ):

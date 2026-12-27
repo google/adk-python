@@ -4202,6 +4202,7 @@ async def test_gcs_list_artifact_keys_skips_blobs_without_a_version_suffix() -> 
       "app/user1/user/stray.txt",
       "app/user1/user/user:profile.json/latest",
       "app/user1/user/exports/",
+      "app/user1/user/exports/2026",
   ):
     service.bucket.blob(stray_name).upload_from_string(b"")
 
@@ -4210,6 +4211,7 @@ async def test_gcs_list_artifact_keys_skips_blobs_without_a_version_suffix() -> 
   assert keys == ["quarter/report.txt", "user:profile.json"]
   for key in keys:
     assert await service.list_versions(**scope, filename=key) == [0, 1]
+    assert await service.load_artifact(**scope, filename=key) is not None
   assert await service.list_artifact_keys(app_name="app", user_id="user1") == [
       "user:profile.json"
   ]
