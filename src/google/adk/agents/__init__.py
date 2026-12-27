@@ -30,7 +30,6 @@ if TYPE_CHECKING:
   from .live_request_queue import LiveRequestQueue
   from .llm_agent import Agent
   from .llm_agent import LlmAgent
-  from .llm_agent import ModelSelector
   from .llm_agent_config import LlmAgentConfig
   from .loop_agent import LoopAgent
   from .loop_agent_config import LoopAgentConfig
@@ -57,7 +56,6 @@ _LAZY_MEMBERS: dict[str, str] = {
     'LoopAgentConfig': '.loop_agent_config',
     'ManagedAgent': '._managed_agent',
     'McpInstructionProvider': '.mcp_instruction_provider',
-    'ModelSelector': '.llm_agent',
     'ParallelAgent': '.parallel_agent',
     'ParallelAgentConfig': '.parallel_agent_config',
     'RunConfig': '.run_config',
@@ -74,7 +72,6 @@ __all__ = [
     'LoopAgent',
     'ManagedAgent',
     'McpInstructionProvider',
-    'ModelSelector',
     'ParallelAgent',
     'SequentialAgent',
     'InvocationContext',

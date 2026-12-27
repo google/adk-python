@@ -19,7 +19,6 @@ This directory contains specific developer guides for the ADK Python implementat
 * [LlmAgent](agents/llm_agent/index.md) - The primary conversational reasoning agent orchestrating models, tools, and workflows.
 * [LlmAgent Single-Turn Mode](agents/llm_agent/single_turn.md) - Guide on using LlmAgent in single-turn mode.
 * [LlmAgent Task Mode](agents/llm_agent/task.md) - Guide on using LlmAgent in task mode.
-* [Adaptive Model Routing](agents/model_routing/index.md) - Per-step dynamic model selection via `LlmAgent.model_selector` and adaptive thinking via `BuiltInPlanner.thinking_config_provider`.
 * [ManagedAgent](agents/managed_agent/index.md) - Guide on using ManagedAgent with server-side tools.
 * [RemoteA2aAgent Task Mode](agents/remote_a2a_agent/task.md) - Guide on using RemoteA2aAgent in task mode.
 * [RunConfig](agents/run_config/index.md) - Per-invocation streaming, concurrency, session window, telemetry, and live audio settings.

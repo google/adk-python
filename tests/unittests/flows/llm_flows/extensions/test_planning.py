@@ -91,7 +91,10 @@ async def test_built_in_planner_thinking_config_provider_called_via_processor():
     observed_models.append(req.model)
     return types.ThinkingConfig(thinking_budget=512)
 
-  planner = BuiltInPlanner(thinking_config_provider=provider)
+  planner = BuiltInPlanner(
+      thinking_config=types.ThinkingConfig(),
+      thinking_config_provider=provider,
+  )
   agent = Agent(name='test_agent', planner=planner)
   invocation_context = await testing_utils.create_invocation_context(
       agent=agent, user_content='test message'

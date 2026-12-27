@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Unit tests for BuiltInPlanner and adaptive model routing."""
+"""Unit tests for BuiltInPlanner thinking_config_provider."""
 
 import logging
 
@@ -27,23 +27,23 @@ import pytest
 from .. import testing_utils
 
 
-def test_init_requires_thinking_config_or_provider():
-  """Constructing BuiltInPlanner without config or provider raises."""
-  with pytest.raises(
-      ValueError,
-      match='Either thinking_config or thinking_config_provider must be',
-  ):
-    BuiltInPlanner()
+def test_init_still_requires_thinking_config():
+  """BuiltInPlanner still requires a non-optional thinking_config default."""
+  with pytest.raises(TypeError, match='thinking_config'):
+    BuiltInPlanner(  # type: ignore[call-arg]
+        thinking_config_provider=lambda ctx, req: None
+    )
 
 
-def test_apply_thinking_config_noop_when_static_config_none():
-  """apply_thinking_config is a no-op when thinking_config is None."""
-  planner = BuiltInPlanner(thinking_config_provider=lambda ctx, req: None)
+def test_apply_thinking_config_applies_default_config():
+  """apply_thinking_config applies the required static thinking_config."""
+  default_cfg = types.ThinkingConfig(thinking_budget=128)
+  planner = BuiltInPlanner(thinking_config=default_cfg)
   req = LlmRequest()
 
   planner.apply_thinking_config(req)
 
-  assert req.config.thinking_config is None
+  assert req.config.thinking_config == default_cfg
 
 
 async def test_apply_thinking_config_async_sync_and_async_providers():
@@ -53,11 +53,13 @@ async def test_apply_thinking_config_async_sync_and_async_providers():
       agent=ctx_agent
   )
   readonly_ctx = ReadonlyContext(invocation_ctx)
+  default_cfg = types.ThinkingConfig(thinking_budget=0)
 
   sync_planner = BuiltInPlanner(
+      thinking_config=default_cfg,
       thinking_config_provider=lambda ctx, req: types.ThinkingConfig(
           thinking_budget=256 if req.model == 'fast' else 2048
-      )
+      ),
   )
   req_fast = LlmRequest(model='fast')
   await sync_planner.apply_thinking_config_async(readonly_ctx, req_fast)
@@ -71,7 +73,10 @@ async def test_apply_thinking_config_async_sync_and_async_providers():
     del ctx, req
     return types.ThinkingConfig(include_thoughts=True, thinking_budget=1024)
 
-  async_planner = BuiltInPlanner(thinking_config_provider=async_provider)
+  async_planner = BuiltInPlanner(
+      thinking_config=default_cfg,
+      thinking_config_provider=async_provider,
+  )
   req_pro = LlmRequest(model='pro')
   await async_planner.apply_thinking_config_async(readonly_ctx, req_pro)
   assert req_pro.config.thinking_config == types.ThinkingConfig(
@@ -79,8 +84,8 @@ async def test_apply_thinking_config_async_sync_and_async_providers():
   )
 
 
-async def test_apply_thinking_config_async_falls_back_or_noops_on_none():
-  """None falls back to thinking_config or leaves request unchanged."""
+async def test_apply_thinking_config_async_falls_back_on_none():
+  """Returning None from provider falls back to planner.thinking_config."""
   ctx_agent = LlmAgent(name='test_agent', model='gemini-2.5-flash')
   invocation_ctx = await testing_utils.create_invocation_context(
       agent=ctx_agent
@@ -88,27 +93,14 @@ async def test_apply_thinking_config_async_falls_back_or_noops_on_none():
   readonly_ctx = ReadonlyContext(invocation_ctx)
 
   fallback_cfg = types.ThinkingConfig(thinking_budget=512)
-  planner_with_fallback = BuiltInPlanner(
+  planner = BuiltInPlanner(
       thinking_config=fallback_cfg,
       thinking_config_provider=lambda ctx, req: None,
   )
-  req_with_fallback = LlmRequest()
-  await planner_with_fallback.apply_thinking_config_async(
-      readonly_ctx, req_with_fallback
-  )
-  assert req_with_fallback.config.thinking_config == fallback_cfg
+  req = LlmRequest()
+  await planner.apply_thinking_config_async(readonly_ctx, req)
 
-  existing_cfg = types.ThinkingConfig(thinking_budget=128)
-  planner_without_fallback = BuiltInPlanner(
-      thinking_config_provider=lambda ctx, req: None,
-  )
-  req_existing = LlmRequest(
-      config=types.GenerateContentConfig(thinking_config=existing_cfg)
-  )
-  await planner_without_fallback.apply_thinking_config_async(
-      readonly_ctx, req_existing
-  )
-  assert req_existing.config.thinking_config == existing_cfg
+  assert req.config.thinking_config == fallback_cfg
 
 
 async def test_apply_thinking_config_async_overwrites_and_logs_debug(caplog):
@@ -120,9 +112,10 @@ async def test_apply_thinking_config_async_overwrites_and_logs_debug(caplog):
   readonly_ctx = ReadonlyContext(invocation_ctx)
 
   planner = BuiltInPlanner(
+      thinking_config=types.ThinkingConfig(thinking_budget=0),
       thinking_config_provider=lambda ctx, req: types.ThinkingConfig(
           thinking_budget=2048
-      )
+      ),
   )
   req = LlmRequest(
       config=types.GenerateContentConfig(
@@ -157,6 +150,7 @@ async def test_apply_thinking_config_async_invalid_type_raises_type_error():
     return {'thinking_budget': 100}
 
   planner = BuiltInPlanner(
+      thinking_config=types.ThinkingConfig(thinking_budget=0),
       thinking_config_provider=_bad_provider,  # type: ignore[arg-type]
   )
 
@@ -164,63 +158,56 @@ async def test_apply_thinking_config_async_invalid_type_raises_type_error():
     await planner.apply_thinking_config_async(readonly_ctx, LlmRequest())
 
 
-async def test_end_to_end_multi_step_model_routing_and_adaptive_thinking():
-  """Multi-step run routes models and adapts ThinkingConfig per step.
+async def test_end_to_end_multi_step_adaptive_thinking():
+  """Multi-step run adapts ThinkingConfig per step via provider.
 
-  Setup: Step 1 starts on fast_model and invokes escalate_task(), which sets
-    state['escalate'] = True. Step 2 routes to pro_model with higher thinking.
+  Setup: Step 1 uses default thinking_config (budget=0) because provider
+    returns None, and calls escalate_task() which sets state['escalate']=True.
   Act: Run a single user prompt through TestInMemoryRunner.
   Assert:
-    - Step 1 calls fast_model with thinking_budget=0.
-    - Step 2 calls pro_model with include_thoughts=True and budget=2048.
-    - Final response comes from pro_model.
+    - Step 1 runs with default thinking_budget=0.
+    - Step 2 runs with include_thoughts=True and thinking_budget=2048.
   """
-  fast_model = testing_utils.MockModel.create(
-      responses=[types.Part.from_function_call(name='escalate_task', args={})]
+  model = testing_utils.MockModel.create(
+      responses=[
+          types.Part.from_function_call(name='escalate_task', args={}),
+          'deep analysis complete',
+      ]
   )
-  fast_model.model = 'fast-model'
-  pro_model = testing_utils.MockModel.create(
-      responses=['deep analysis complete']
-  )
-  pro_model.model = 'pro-model'
 
   def escalate_task(tool_context: ToolContext) -> str:
     tool_context.state['escalate'] = True
     return 'escalated'
 
-  def select_model(ctx: ReadonlyContext):
-    return pro_model if ctx.state.get('escalate') else fast_model
-
   def select_thinking(
       ctx: ReadonlyContext, llm_request: LlmRequest
-  ) -> types.ThinkingConfig:
-    del ctx
-    if llm_request.model == 'pro-model':
+  ) -> types.ThinkingConfig | None:
+    del llm_request
+    if ctx.state.get('escalate'):
       return types.ThinkingConfig(include_thoughts=True, thinking_budget=2048)
-    return types.ThinkingConfig(thinking_budget=0)
+    return None
 
   agent = LlmAgent(
-      name='router_agent',
-      model=fast_model,
-      model_selector=select_model,
+      name='adaptive_thinking_agent',
+      model=model,
       tools=[escalate_task],
-      planner=BuiltInPlanner(thinking_config_provider=select_thinking),
+      planner=BuiltInPlanner(
+          thinking_config=types.ThinkingConfig(thinking_budget=0),
+          thinking_config_provider=select_thinking,
+      ),
   )
   runner = testing_utils.TestInMemoryRunner(agent)
 
   events = await runner.run_async_with_new_session('analyze request')
 
-  assert len(fast_model.requests) == 1
-  assert len(pro_model.requests) == 1
-  assert fast_model.requests[0].model == 'fast-model'
-  assert fast_model.requests[0].config.thinking_config == types.ThinkingConfig(
+  assert len(model.requests) == 2
+  assert model.requests[0].config.thinking_config == types.ThinkingConfig(
       thinking_budget=0
   )
-  assert pro_model.requests[0].model == 'pro-model'
-  assert pro_model.requests[0].config.thinking_config == types.ThinkingConfig(
+  assert model.requests[1].config.thinking_config == types.ThinkingConfig(
       include_thoughts=True, thinking_budget=2048
   )
   assert testing_utils.simplify_events(events)[-1] == (
-      'router_agent',
+      'adaptive_thinking_agent',
       'deep analysis complete',
   )

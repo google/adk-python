@@ -84,7 +84,8 @@ Each planner class brings its own options, and there are not many of them.
 
 | Option | Type | Default | Description |
 | :--- | :--- | :--- | :--- |
-| `thinking_config` | `types.ThinkingConfig` | *(required)* | Configuration for model-native thinking, including thought budgets and thought visibility. |
+| `thinking_config` | `types.ThinkingConfig` | *(required)* | Default configuration for model-native thinking, including thought budgets and thought visibility. Also used when `thinking_config_provider` is unset or returns `None`. |
+| `thinking_config_provider` | `ThinkingConfigProvider \| None` | `None` | Optional sync or async callable `(ReadonlyContext, LlmRequest) -> types.ThinkingConfig \| None` invoked per step to override `thinking_config`. |
 
 `thinking_config` goes to the model unchanged. The two fields that matter here
 are `thinking_budget`, which caps the tokens the model may spend reasoning, and
@@ -93,8 +94,8 @@ response. You are allowed to set the config on both the agent's
 `generate_content_config` and the planner, and when you do, the planner's copy
 wins.
 
-The argument is keyword-only and has no default, so every constructor call names
-it explicitly:
+The `thinking_config` argument is keyword-only and has no default, so every
+constructor call names it explicitly:
 
 ```python
 agent = LlmAgent(
@@ -105,6 +106,31 @@ agent = LlmAgent(
             include_thoughts=True, thinking_budget=1024
         )
     ),
+)
+```
+
+To adjust thinking per step, pass `thinking_config_provider` alongside the
+default `thinking_config`:
+
+```python
+from google.adk.agents.readonly_context import ReadonlyContext
+from google.adk.models.llm_request import LlmRequest
+from google.adk.planners import BuiltInPlanner
+from google.genai import types
+
+
+def select_thinking(
+    ctx: ReadonlyContext, llm_request: LlmRequest
+) -> types.ThinkingConfig | None:
+  del llm_request
+  if ctx.state.get("needs_deep_reasoning"):
+    return types.ThinkingConfig(include_thoughts=True, thinking_budget=2048)
+  return None
+
+
+planner = BuiltInPlanner(
+    thinking_config=types.ThinkingConfig(thinking_budget=0),
+    thinking_config_provider=select_thinking,
 )
 ```
 

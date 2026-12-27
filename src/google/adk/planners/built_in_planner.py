@@ -50,39 +50,32 @@ class BuiltInPlanner(BasePlanner):
         computes a ``ThinkingConfig`` given ``(readonly_context, llm_request)``.
   """
 
-  thinking_config: types.ThinkingConfig | None = None
+  thinking_config: types.ThinkingConfig
   """
   Config for model built-in thinking features. An error will be returned if this
   field is set for models that don't support thinking.
   """
 
   thinking_config_provider: ThinkingConfigProvider | None = None
-  """Optional per-step provider that resolves a ``ThinkingConfig``."""
+  """Optional per-step provider that overrides ``thinking_config``."""
 
   def __init__(
       self,
       *,
-      thinking_config: types.ThinkingConfig | None = None,
+      thinking_config: types.ThinkingConfig,
       thinking_config_provider: ThinkingConfigProvider | None = None,
   ):
     """Initializes the built-in planner.
 
     Args:
-      thinking_config: Config for model built-in thinking features. An error
-        will be returned if this field is set for models that don't support
-        thinking.
+      thinking_config: Default config for model built-in thinking features. An
+        error will be returned if this field is set for models that don't
+        support thinking. Also used as fallback when
+        ``thinking_config_provider`` is unset or returns ``None``.
       thinking_config_provider: Optional callable (sync or async) that selects
         a ``ThinkingConfig`` per step given ``(readonly_context, llm_request)``.
-        Returning ``None`` falls back to ``thinking_config`` if set.
-
-    Raises:
-      ValueError: If both ``thinking_config`` and ``thinking_config_provider``
-        are ``None``.
+        Returning ``None`` falls back to ``thinking_config``.
     """
-    if thinking_config is None and thinking_config_provider is None:
-      raise ValueError(
-          'Either thinking_config or thinking_config_provider must be provided.'
-      )
     self.thinking_config = thinking_config
     self.thinking_config_provider = thinking_config_provider
 
@@ -105,7 +98,7 @@ class BuiltInPlanner(BasePlanner):
     Args:
       llm_request: The LLM request to apply the thinking config to.
     """
-    if self.thinking_config is not None:
+    if self.thinking_config:
       self._set_thinking_config(llm_request, self.thinking_config)
 
   async def apply_thinking_config_async(
@@ -137,8 +130,6 @@ class BuiltInPlanner(BasePlanner):
 
     if resolved is None:
       resolved = self.thinking_config
-      if resolved is None:
-        return
     elif not isinstance(resolved, types.ThinkingConfig):
       raise TypeError(
           'thinking_config_provider must return a ThinkingConfig or None, got'
