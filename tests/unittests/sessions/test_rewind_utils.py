@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import copy
+import json
 from typing import Any
 from unittest import mock
 
@@ -135,9 +136,21 @@ def _assert_same_value_and_type(actual: Any, expected: Any) -> None:
   """Asserts two values are equal and share a type at every nesting level."""
   assert type(actual) is type(expected), (actual, expected)
   if isinstance(expected, dict):
-    assert actual.keys() == expected.keys()
-    for key in expected:
-      _assert_same_value_and_type(actual[key], expected[key])
+    assert len(actual) == len(expected)
+    expected_by_typed_key = {
+        (type(key), key): value for key, value in expected.items()
+    }
+    actual_by_typed_key = {
+        (type(key), key): value for key, value in actual.items()
+    }
+    assert actual_by_typed_key.keys() == expected_by_typed_key.keys(), (
+        actual,
+        expected,
+    )
+    for typed_key, expected_value in expected_by_typed_key.items():
+      _assert_same_value_and_type(
+          actual_by_typed_key[typed_key], expected_value
+      )
   elif isinstance(expected, (list, tuple)):
     assert len(actual) == len(expected)
     for actual_item, expected_item in zip(actual, expected):
@@ -162,6 +175,12 @@ def _assert_same_value_and_type(actual: Any, expected: Any) -> None:
             {"items": [{"enabled": True}, 1]},
             {"items": [{"enabled": 1}, 1.0]},
             id="dict_in_list",
+        ),
+        pytest.param(
+            {True: "ok"}, {1: "ok"}, id="dict_bool_key_to_int_key"
+        ),
+        pytest.param(
+            {1: "ok"}, {1.0: "ok"}, id="dict_int_key_to_float_key"
         ),
     ],
 )
@@ -221,6 +240,34 @@ async def test_compute_state_delta_leaves_same_typed_equal_value_untouched(
               invocation_id="inv2",
               actions=EventActions(
                   state_delta={"setting": copy.deepcopy(value)}
+              ),
+          ),
+      ],
+  )
+
+  delta = await _rewind_utils.compute_state_delta_for_rewind(session, 1)
+
+  assert delta == {}
+
+
+async def test_compute_state_delta_leaves_reordered_dict_untouched() -> None:
+  """The same keys in a different insertion order are still treated as equal."""
+  session = Session(
+      id="s1",
+      app_name="app",
+      user_id="u1",
+      state={"setting": {"b": 2, "a": 1}},
+      events=[
+          Event(
+              invocation_id="inv1",
+              actions=EventActions(
+                  state_delta={"setting": {"a": 1, "b": 2}}
+              ),
+          ),
+          Event(
+              invocation_id="inv2",
+              actions=EventActions(
+                  state_delta={"setting": {"b": 2, "a": 1}}
               ),
           ),
       ],
@@ -407,6 +454,44 @@ async def test_rewind_session_restores_type_of_state_value():
   assert rewound_session.state["enabled"] is True
   assert type(rewound_session.state["limit"]) is int
   assert rewound_session.state["limit"] == 1
+
+
+async def test_rewind_session_restores_dict_with_type_changed_key():
+  """Rewinding restores a dict whose key changed type, e.g. True to 1."""
+  session_service = InMemorySessionService()
+  session = await session_service.create_session(
+      app_name="app", user_id="u1", session_id="s1"
+  )
+  await session_service.append_event(
+      session,
+      Event(
+          invocation_id="inv1",
+          author="user",
+          actions=EventActions(state_delta={"labels": {True: "ok"}}),
+      ),
+  )
+  await session_service.append_event(
+      session,
+      Event(
+          invocation_id="inv2",
+          author="user",
+          actions=EventActions(state_delta={"labels": {1: "ok"}}),
+      ),
+  )
+
+  await _rewind_utils.rewind_session(
+      session_service=session_service,
+      session=session,
+      rewind_before_invocation_id="inv2",
+  )
+
+  rewound_session = await session_service.get_session(
+      app_name="app", user_id="u1", session_id="s1"
+  )
+  labels = rewound_session.state["labels"]
+  assert list(labels) == [True]
+  assert type(next(iter(labels))) is bool
+  assert json.dumps(labels) == '{"true": "ok"}'
 
 
 async def test_rewind_session_uses_custom_delta_callbacks():

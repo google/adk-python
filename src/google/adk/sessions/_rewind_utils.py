@@ -57,7 +57,9 @@ def _state_values_equal(current: Any, target: Any) -> bool:
   a value whose type changed after the rewind point would look unchanged and
   the rewind would leave the newer type in place. Dicts, lists and tuples are
   compared element by element with the same rule so a type change nested
-  inside a container is detected too.
+  inside a container is detected too, and dict keys must match in type as
+  well as value (`{True: ...}` differs from `{1: ...}`). Dicts with the same
+  keys in a different order still compare equal.
 
   Args:
     current: The value in the session's current state.
@@ -71,9 +73,20 @@ def _state_values_equal(current: Any, target: Any) -> bool:
   if type(current) is not type(target):
     return False
   if isinstance(current, dict):
-    return current.keys() == target.keys() and all(
-        _state_values_equal(current[key], target[key]) for key in current
-    )
+    if len(current) != len(target):
+      return False
+    # Keys must match by type as well as value: dict lookup treats True and 1
+    # (and 1 and 1.0) as the same key, so compare (type(key), key) pairs.
+    target_by_typed_key = {
+        (type(key), key): value for key, value in target.items()
+    }
+    for key, value in current.items():
+      typed_key = (type(key), key)
+      if typed_key not in target_by_typed_key:
+        return False
+      if not _state_values_equal(value, target_by_typed_key[typed_key]):
+        return False
+    return True
   if isinstance(current, (list, tuple)):
     return len(current) == len(target) and all(
         _state_values_equal(a, b) for a, b in zip(current, target)
