@@ -29,6 +29,7 @@ from typing import cast
 from typing import Literal
 from typing import Mapping
 from typing import TypedDict
+import unicodedata
 
 from google.adk.agents.readonly_context import ReadonlyContext
 from google.adk.auth.auth_credential import AuthCredential
@@ -703,13 +704,31 @@ class AgentRegistry:
       params["pageToken"] = page_token
 
   def _clean_name(self, name: str) -> str:
-    """Cleans a string to be a valid Python identifier for agent names."""
+    """Cleans a string for use as an ASCII tool name prefix."""
     clean = re.sub(r"[^a-zA-Z0-9_]", "_", name)
     clean = re.sub(r"_+", "_", clean)
     clean = clean.strip("_")
     if clean and not clean[0].isalpha() and clean[0] != "_":
       clean = "_" + clean
     return clean
+
+  def _clean_agent_name(self, display_name: str, resource_name: str) -> str:
+    """Turns a registry display name into a valid ADK agent name.
+
+    Letters of every script are kept, since ADK agent names may be any Python
+    identifier. A display name without letters or digits falls back to the ID
+    in the resource name.
+    """
+    for candidate in (display_name, resource_name.rsplit("/", 1)[-1]):
+      # `"a" + c` also accepts digits and combining marks such as vowel signs.
+      clean = "".join(
+          c if ("a" + c).isidentifier() else "_"
+          for c in unicodedata.normalize("NFKC", candidate)
+      )
+      clean = re.sub(r"_+", "_", clean).strip("_")
+      if clean:
+        return clean if clean.isidentifier() else "_" + clean
+    return "agent"
 
   # --- MCP Server Methods ---
 
@@ -988,7 +1007,7 @@ class AgentRegistry:
     if card.get("type") == "A2A_AGENT_CARD" and card_content:
       agent_card = _compat.parse_agent_card(card_content)
       # Clean the name to be a valid identifier
-      name = self._clean_name(agent_card.name)
+      name = self._clean_agent_name(agent_card.name, agent_name)
 
       return RemoteA2aAgent(
           name=name,
@@ -999,7 +1018,9 @@ class AgentRegistry:
           auth_credential=auth_credential,
       )
 
-    name = self._clean_name(agent_info.get("displayName", agent_name))
+    name = self._clean_agent_name(
+        agent_info.get("displayName", agent_name), agent_name
+    )
     description = agent_info.get("description", "")
     version = agent_info.get("version", "")
 
