@@ -1119,6 +1119,18 @@ class TestValidateSchema:
     assert _strip_json_code_fence("```") == "```"
     assert _strip_json_code_fence("") == ""
 
+  def test_single_line_fenced_scalar_is_not_taken_as_language_tag(self):
+    """A bare scalar inside a one-line fence is the payload, not a tag."""
+    assert _strip_json_code_fence("```42```") == "42"
+    assert _strip_json_code_fence("```1.5```") == "1.5"
+    assert _strip_json_code_fence("```true```") == "true"
+    assert _strip_json_code_fence("```null```") == "null"
+    assert _strip_json_code_fence("```json 42```") == "42"
+    assert _strip_json_code_fence('```json{"a": 1}```') == '{"a": 1}'
+    assert validate_schema(int, "```42```") == 42
+    assert validate_schema(float, "```1.5```") == 1.5
+    assert validate_schema(bool, "```true```") is True
+
 
 class TestValidateNodeData:
   """Tests for validate_node_data function."""

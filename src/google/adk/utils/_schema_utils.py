@@ -584,8 +584,10 @@ def fenced_tool_names(llm_request: LlmRequest) -> frozenset[str]:
 
 # Anchored, linear-time removal of an optional leading language tag
 # (e.g. the "json" in ```json). No overlapping whitespace quantifiers,
-# so it cannot backtrack catastrophically.
-_FENCE_LANG_RE = re.compile(r"^[A-Za-z0-9_]*[ \t]*\n?")
+# so it cannot backtrack catastrophically. A word counts as a tag only when
+# whitespace or the start of a JSON object, array or string follows it, so
+# that a bare scalar in a one-line fence (```42```) is kept as the payload.
+_FENCE_LANG_RE = re.compile(r'^(?:[A-Za-z0-9_]+(?=[\s\[{"]))?[ \t]*\n?')
 
 
 def _strip_json_code_fence(json_text: str) -> str:
