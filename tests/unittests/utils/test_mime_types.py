@@ -92,6 +92,7 @@ def test_lookups_ignore_the_host_mime_table(monkeypatch):
 
   assert _mime_types.guess_mime_type("data.csv") == "text/csv"
   assert _mime_types.guess_mime_type("report.pdf") == "application/pdf"
+  assert _mime_types.guess_file_extension("application/x-host-pdf") is None
 
 
 def test_lookups_ignore_add_type_elsewhere_in_the_process(monkeypatch):
@@ -101,3 +102,4 @@ def test_lookups_ignore_add_type_elsewhere_in_the_process(monkeypatch):
   mimetypes.add_type("application/x-custom-csv", ".csv")
 
   assert _mime_types.guess_mime_type("data.csv") == "text/csv"
+  assert _mime_types.guess_file_extension("application/x-custom-csv") is None
