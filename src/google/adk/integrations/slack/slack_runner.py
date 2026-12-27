@@ -54,6 +54,23 @@ class _SocketModeHandler(Protocol):
     ...
 
 
+def _errors_left_after_reply(
+    errors: dict[str, str], reply_branch: str
+) -> dict[str, str]:
+  """Drops the errors, keyed by branch, that a reply shows were recovered from.
+
+  A reply covers its own branch and the branches below it, but not those of
+  agents that run in parallel with it.
+  """
+  if not reply_branch:
+    return {}
+  return {
+      branch: error
+      for branch, error in errors.items()
+      if not f"{branch}.".startswith(f"{reply_branch}.")
+  }
+
+
 class SlackRunner:
   """Runner for ADK agents on Slack."""
 
@@ -129,10 +146,10 @@ class SlackRunner:
     new_message = types.Content(role="user", parts=[types.Part(text=text)])
 
     thinking_ts: str | None = None
-    # Set by an event that reports an error, such as a blocked model response,
-    # and cleared by a later reply, so an error the run recovered from is not
-    # reported.
-    run_error: str | None = None
+    # Errors that events reported, such as a blocked model response, by the
+    # branch of the event. A later reply clears them, so an error the run
+    # recovered from is not reported.
+    run_errors: dict[str, str] = {}
     try:
       thinking_response = await say(text="_Thinking..._", thread_ts=thread_ts)
       thinking_ts = thinking_response.get("ts")
@@ -142,8 +159,9 @@ class SlackRunner:
           session_id=session_id,
           new_message=new_message,
       ):
-        if run_event.error_code or run_event.error_message:
-          run_error = run_event.error_message or run_event.error_code
+        branch = run_event.branch or ""
+        if error := run_event.error_message or run_event.error_code:
+          run_errors[branch] = error
         if run_event.content and run_event.content.parts:
           for part in run_event.content.parts:
             # Thoughts are the model's reasoning, not part of its reply.
@@ -157,8 +175,9 @@ class SlackRunner:
                 thinking_ts = None
               else:
                 await say(text=part.text, thread_ts=thread_ts)
-              run_error = None
-      if run_error:
+              run_errors = _errors_left_after_reply(run_errors, branch)
+      # Agents that share a failure can each report it.
+      for run_error in dict.fromkeys(run_errors.values()):
         logger.warning("ADK agent run for Slack ended with: %s", run_error)
         error_message = f"Sorry, I encountered an error: {run_error}"
         if thinking_ts:

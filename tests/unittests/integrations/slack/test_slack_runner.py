@@ -47,9 +47,10 @@ def _make_thread_event(
   return event
 
 
-def _make_text_event(text: str) -> Event:
+def _make_text_event(text: str, branch: str | None = None) -> Event:
   return Event(
       author="agent",
+      branch=branch,
       content=types.Content(role="model", parts=[types.Part(text=text)]),
   )
 
@@ -368,6 +369,59 @@ class TestSlackRunner(unittest.IsolatedAsyncioTestCase):
         channel="C67890", ts="thinking_ts", text="The answer."
     )
     say.assert_awaited_once()
+
+  async def test_error_is_cleared_only_by_a_reply_that_covers_its_branch(
+      self,
+  ) -> None:
+    for reply_branch, is_reported in (
+        ("shop.price", True),
+        ("shop.inventory_2", True),
+        ("shop.inventory.lookup", True),
+        ("shop.inventory", False),
+        ("shop", False),
+        (None, False),
+    ):
+      with self.subTest(reply_branch=reply_branch):
+        self.setUp()
+
+        say = await self._handle_events(
+            Event(
+                author="agent",
+                branch="shop.inventory",
+                error_code="TIMEOUT",
+                error_message="Stock lookup timed out.",
+            ),
+            _make_text_event("The answer.", branch=reply_branch),
+        )
+
+        self.mock_slack_app.client.chat_update.assert_awaited_once_with(
+            channel="C67890", ts="thinking_ts", text="The answer."
+        )
+        self.assertEqual(
+            [call.kwargs["text"] for call in say.await_args_list[1:]],
+            ["Sorry, I encountered an error: Stock lookup timed out."]
+            * is_reported,
+        )
+
+  async def test_errors_of_parallel_branches_are_each_posted_once(self) -> None:
+    say = await self._handle_events(*(
+        Event(author="agent", branch=branch, error_message=message)
+        for branch, message in (
+            ("shop.inventory", "Stock failed."),
+            ("shop.price", "Price failed."),
+            ("shop.tax", "Price failed."),
+        )
+    ))
+
+    self.mock_slack_app.client.chat_update.assert_awaited_once_with(
+        channel="C67890",
+        ts="thinking_ts",
+        text="Sorry, I encountered an error: Stock failed.",
+    )
+    self.assertEqual(
+        [call.kwargs["text"] for call in say.await_args_list[1:]],
+        ["Sorry, I encountered an error: Price failed."],
+    )
 
   async def test_event_delivered_as_app_mention_and_message_runs_once(
       self,
