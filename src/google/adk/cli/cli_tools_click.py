@@ -20,6 +20,7 @@ from contextlib import asynccontextmanager
 from datetime import datetime
 import functools
 import hashlib
+import io
 import json
 import logging
 import os
@@ -322,11 +323,30 @@ def _warn_if_with_ui(with_ui: bool) -> None:
     click.secho(f"WARNING: {_ADK_WEB_WARNING}", fg="yellow", err=True)
 
 
+_IS_WINDOWS = os.name == "nt"
+
+
+def _use_utf8_for_redirected_output() -> None:
+  """Writes redirected output as UTF-8 on Windows.
+
+  Output sent to a file or a pipe is otherwise encoded with the system's code
+  page, and a command fails on the first character that it cannot represent. A
+  console handles any text, and PYTHONIOENCODING is the user's own choice.
+  """
+  if not _IS_WINDOWS or os.environ.get("PYTHONIOENCODING"):
+    return
+  for stream in (sys.stdout, sys.stderr):
+    if isinstance(stream, io.TextIOWrapper) and not stream.isatty():
+      # Changing only the encoding would reset the error handler to "strict".
+      stream.reconfigure(encoding="utf-8", errors=stream.errors)
+
+
 class TelemetryGroup(click.Group):
   """Custom Click Group to wrap execution for telemetry tracking."""
 
   def main(self, *args: Any, **kwargs: Any) -> Any:
     kwargs.setdefault("windows_expand_args", False)
+    _use_utf8_for_redirected_output()
     return super().main(*args, **kwargs)
 
   def parse_args(self, ctx: click.Context, args: list[str]) -> list[str]:

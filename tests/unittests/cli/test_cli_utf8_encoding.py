@@ -35,9 +35,12 @@ from __future__ import annotations
 import ast
 import builtins
 import contextlib
+import io
 import pathlib
+import sys
 from typing import Iterator
 
+from google.adk.cli import cli_tools_click
 import google.adk.cli as adk_cli
 from google.adk.cli.cli_deploy import _get_ignore_patterns_func
 import pytest
@@ -159,3 +162,88 @@ def test_cli_package_has_no_implicit_encoding_open():
       "text-mode open() without encoding= (locale-dependent, breaks on"
       f" non-UTF-8 locales): {offenders}"
   )
+
+
+_NON_ASCII_AGENT = f"""
+from google.adk.agents import BaseAgent
+from google.adk.events import Event
+from google.genai import types
+
+
+class _Agent(BaseAgent):
+
+  async def _run_async_impl(self, ctx):
+    for text in ("{_NON_ASCII}", "last reply"):
+      yield Event(
+          author=self.name,
+          invocation_id=ctx.invocation_id,
+          content=types.Content(role="model", parts=[types.Part(text=text)]),
+      )
+
+
+root_agent = _Agent(name="non_ascii_agent")
+"""
+
+
+def _redirect_output_as_on_windows(
+    monkeypatch: pytest.MonkeyPatch,
+) -> tuple[io.BytesIO, io.BytesIO]:
+  """Replaces stdout and stderr with streams as Windows opens them for a file.
+
+  Not a fixture, because pytest puts its own streams back after the setup phase.
+  """
+  buffers = io.BytesIO(), io.BytesIO()
+  for name, buffer, errors in zip(
+      ("stdout", "stderr"), buffers, ("strict", "backslashreplace")
+  ):
+    stream = io.TextIOWrapper(
+        buffer, encoding="cp1252", errors=errors, write_through=True
+    )
+    monkeypatch.setattr(sys, name, stream)
+  monkeypatch.setattr(cli_tools_click, "_IS_WINDOWS", True, raising=False)
+  monkeypatch.delenv("PYTHONIOENCODING", raising=False)
+  return buffers
+
+
+@pytest.mark.parametrize("options", [[], ["--jsonl"]])
+def test_run_writes_redirected_output_as_utf8(tmp_path, monkeypatch, options):
+  """A reply the code page cannot represent does not end the run."""
+  agent_dir = tmp_path / "non_ascii_agent"
+  agent_dir.mkdir()
+  (agent_dir / "agent.py").write_text(_NON_ASCII_AGENT, encoding="utf-8")
+  # Keeps the test from replacing the root logger's handlers.
+  monkeypatch.setattr(
+      cli_tools_click.logs, "log_to_tmp_folder", lambda **_: None
+  )
+  stdout, _ = _redirect_output_as_on_windows(monkeypatch)
+
+  with pytest.raises(SystemExit) as exc_info:
+    cli_tools_click.main.main(
+        ["run", "--in_memory", *options, str(agent_dir), "hi"]
+    )
+
+  assert exc_info.value.code == 0
+  output = stdout.getvalue().decode("utf-8")
+  assert _NON_ASCII in output
+  assert "last reply" in output
+
+
+def test_redirected_stderr_keeps_its_error_handler(monkeypatch):
+  """An error message that UTF-8 cannot encode is still reported."""
+  _, stderr = _redirect_output_as_on_windows(monkeypatch)
+
+  cli_tools_click.main.main(["telemetry", "status"], standalone_mode=False)
+
+  sys.stderr.write("lone surrogate: \udc80")
+
+  assert stderr.getvalue() == b"lone surrogate: \\udc80"
+
+
+def test_redirected_output_honors_pythonioencoding(monkeypatch):
+  """An encoding the user chose is left alone."""
+  _redirect_output_as_on_windows(monkeypatch)
+  monkeypatch.setenv("PYTHONIOENCODING", "cp1252")
+
+  cli_tools_click.main.main(["telemetry", "status"], standalone_mode=False)
+
+  assert sys.stdout.encoding == "cp1252"
