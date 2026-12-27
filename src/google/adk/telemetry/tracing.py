@@ -822,12 +822,12 @@ def trace_call_llm(
     span.set_attribute("gcp.vertex.agent.llm_request", "{}")
   # Consider removing once GenAI SDK provides a way to record this info.
   if llm_request.config:
-    if llm_request.config.top_p:
+    if llm_request.config.top_p is not None:
       span.set_attribute(
           "gen_ai.request.top_p",
           llm_request.config.top_p,
       )
-    if llm_request.config.max_output_tokens:
+    if llm_request.config.max_output_tokens is not None:
       span.set_attribute(
           "gen_ai.request.max_tokens",
           llm_request.config.max_output_tokens,

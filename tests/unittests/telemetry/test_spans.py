@@ -416,6 +416,31 @@ async def test_trace_call_llm_with_no_usage_metadata(
   )
 
 
+@pytest.mark.asyncio
+async def test_trace_call_llm_records_zero_valued_sampling_params(
+    monkeypatch, mock_span_fixture
+):
+  """top_p=0.0 and max_output_tokens=0 are set values and must be recorded."""
+  monkeypatch.setattr(
+      'opentelemetry.trace.get_current_span', lambda: mock_span_fixture
+  )
+
+  agent = LlmAgent(name='test_agent')
+  invocation_context = await _create_invocation_context(agent)
+  llm_request = LlmRequest(
+      model='gemini-pro',
+      config=types.GenerateContentConfig(top_p=0.0, max_output_tokens=0),
+  )
+  llm_response = LlmResponse(turn_complete=True)
+
+  trace_call_llm(invocation_context, 'test_event_id', llm_request, llm_response)
+
+  mock_span_fixture.set_attribute.assert_any_call('gen_ai.request.top_p', 0.0)
+  mock_span_fixture.set_attribute.assert_any_call(
+      'gen_ai.request.max_tokens', 0
+  )
+
+
 _EXPERIMENTAL_TELEMETRY_ON = RunConfig(
     telemetry=TelemetryConfig(adk_experimental_telemetry_opt_in=True)
 )
