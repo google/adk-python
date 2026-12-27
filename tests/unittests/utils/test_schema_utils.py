@@ -1967,6 +1967,32 @@ class TestPreprocessArgs:
     assert coerced["note"] is None
     assert "Failed to convert argument 'data'" in caplog.text
 
+  def test_preprocess_args_passes_through_list_of_unsupported_dataclass(
+      self, caplog
+  ):
+    class Unit:
+      pass
+
+    @dataclasses.dataclass
+    class Measurement:
+      unit: Unit
+
+    def list_fn(items: list[Measurement]):
+      pass
+
+    sig = inspect.signature(list_fn)
+    hints = get_type_hints_cached(list_fn)
+    # Pydantic cannot build a schema for Measurement, so nothing is converted.
+    existing = Measurement(unit=Unit())
+    invalid_dict = {"unit": 1}
+
+    assert preprocess_args({"items": []}, sig, hints)["items"] == []
+    coerced = preprocess_args({"items": [existing]}, sig, hints)
+    assert coerced["items"][0] is existing
+    coerced = preprocess_args({"items": [invalid_dict]}, sig, hints)
+    assert coerced["items"][0] is invalid_dict
+    assert "Failed to convert item in 'items'" in caplog.text
+
   def test_preprocess_args_signature_none_returns_copy(self):
     raw_args = {"a": 1, "b": "val"}
     result = preprocess_args(raw_args, None)

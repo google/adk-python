@@ -1164,11 +1164,15 @@ def preprocess_args(
         if dataclass_item_type is not None and isinstance(
             args[param_name], list
         ):
-          item_adapter = TypeAdapter(dataclass_item_type)
+          # Built on the first dict item: it raises for a field type Pydantic
+          # cannot describe, and values that need no conversion must pass.
+          item_adapter: TypeAdapter[Any] | None = None
           converted_dataclass_items: list[object] = []
           for item in args[param_name]:
             if isinstance(item, dict):
               try:
+                if item_adapter is None:
+                  item_adapter = TypeAdapter(dataclass_item_type)
                 converted_dataclass_items.append(
                     item_adapter.validate_python(item)
                 )

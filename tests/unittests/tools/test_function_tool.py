@@ -3926,6 +3926,36 @@ async def test_run_async_converts_dataclass_arg_to_instance(
 
 
 @pytest.mark.asyncio
+async def test_require_confirmation_callable_receives_raw_dataclass_args(
+    mock_tool_context,
+):
+  """The callable gets the objects the model sent, not dataclass instances."""
+  received = {}
+
+  def confirm(**kwargs):
+    received.update(kwargs)
+    return False
+
+  def tool_with_dataclasses(
+      p: _DataclassPoint,
+      optional: Optional[_DataclassPoint],
+      points: list[_DataclassPoint],
+  ):
+    return {"p": type(p).__name__}
+
+  args = {
+      "p": {"x": 1, "y": 2},
+      "optional": {"x": 3, "y": 4},
+      "points": [{"x": 5, "y": 6}],
+  }
+  tool = FunctionTool(tool_with_dataclasses, require_confirmation=confirm)
+  result = await tool.run_async(args=args, tool_context=mock_tool_context)
+
+  assert received == args
+  assert result == {"p": "_DataclassPoint"}
+
+
+@pytest.mark.asyncio
 async def test_run_async_keeps_dataclass_arg_instance(mock_tool_context):
   """A dataclass instance that is already the declared type is passed as is."""
   point = _DataclassPoint(x=1, y=2)
