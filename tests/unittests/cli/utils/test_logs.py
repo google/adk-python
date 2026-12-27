@@ -18,7 +18,10 @@ from __future__ import annotations
 
 from collections.abc import Iterator
 import logging
+import os
 from pathlib import Path
+import subprocess
+import sys
 import tempfile
 
 from google.adk.cli.utils import logs
@@ -49,3 +52,36 @@ def test_log_to_tmp_folder_keeps_non_ascii_messages(
   logging.getLogger('test_logs').info(message)
 
   assert message in Path(log_filepath).read_text(encoding='utf-8')
+
+
+def test_log_to_tmp_folder_does_not_use_the_default_encoding(
+    tmp_path: Path,
+) -> None:
+  """Catches a missing encoding on hosts whose default is already UTF-8.
+
+  Python only reports the default encoding when started with
+  `-X warn_default_encoding`, so this needs its own interpreter.
+  """
+  result = subprocess.run(
+      [
+          sys.executable,
+          '-X',
+          'warn_default_encoding',
+          '-W',
+          'error::EncodingWarning:google.adk.cli.utils.logs',
+          '-c',
+          'from google.adk.cli.utils import logs; logs.log_to_tmp_folder()',
+      ],
+      env={
+          **os.environ,
+          'PYTHONPATH': os.pathsep.join(p for p in sys.path if p),
+          'TMPDIR': str(tmp_path),
+      },
+      capture_output=True,
+      encoding='utf-8',
+      errors='replace',
+      check=False,
+  )
+
+  assert result.returncode == 0, result.stderr
+  assert list(tmp_path.glob('agents_log/agent.*.log'))
