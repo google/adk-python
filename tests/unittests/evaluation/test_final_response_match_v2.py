@@ -695,6 +695,76 @@ def test_convert_auto_rater_response_to_score_keeps_reasoning_without_label():
   )
 
 
+def test_convert_auto_rater_response_uses_same_fenced_block_for_reasoning():
+  """Score and rationale come from the final parsed critique JSON block."""
+  evaluator = _create_test_evaluator_gemini(threshold=0.8)
+  text = (
+      "Example:\n"
+      "```json\n"
+      '{"is_the_agent_response_valid": "valid", "reasoning": "Units match."}\n'
+      "```\n"
+      "Final:\n"
+      "```json\n"
+      '{"is_the_agent_response_valid": "invalid", "reasoning": "Wrong'
+      ' units."}\n'
+      "```"
+  )
+  llm_response = LlmResponse(
+      content=genai_types.Content(
+          parts=[genai_types.Part(text=text)],
+          role="model",
+      )
+  )
+
+  auto_rater_score = evaluator.convert_auto_rater_response_to_score(
+      llm_response
+  )
+
+  assert auto_rater_score == AutoRaterScore(
+      score=0.0,
+      rationale="Wrong units.",
+  )
+
+
+def test_convert_auto_rater_response_does_not_leak_reasoning_from_prior_block():
+  """Missing reasoning in the final critique block stays None."""
+  evaluator = _create_test_evaluator_gemini(threshold=0.8)
+  text = (
+      "Example:\n"
+      "```json\n"
+      '{"is_the_agent_response_valid": "valid", "reasoning": "Units match."}\n'
+      "```\n"
+      "Final:\n"
+      "```json\n"
+      '{"is_the_agent_response_valid": "invalid"}\n'
+      "```"
+  )
+  llm_response = LlmResponse(
+      content=genai_types.Content(
+          parts=[genai_types.Part(text=text)],
+          role="model",
+      )
+  )
+
+  auto_rater_score = evaluator.convert_auto_rater_response_to_score(
+      llm_response
+  )
+
+  assert auto_rater_score == AutoRaterScore(
+      score=0.0,
+      rationale=None,
+  )
+
+
+def test_parse_reasoning_from_json_list_and_ignores_non_string_items():
+  """Parsed JSON reasoning joins non-empty string list items cleanly."""
+  text = (
+      '{"reasoning": ["First.", "  ", 42, "Second."],'
+      ' "is_the_agent_response_valid": "invalid"}'
+  )
+  assert _parse_reasoning(text) == "First. Second."
+
+
 def test_aggregate_per_invocation_samples_none_evaluated():
   evaluator = _create_test_evaluator_gemini(threshold=0.5)
 
