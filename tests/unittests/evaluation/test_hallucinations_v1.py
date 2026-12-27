@@ -210,6 +210,73 @@ Line two.
         },
     ]
 
+  def test_parse_validation_results_preserves_value_formatting_without_space(
+      self,
+  ):
+    """Only consumes markdown wrappers matching the header itself."""
+    text = """sentence:**Paris** is in France.
+label: supported
+rationale: Matches.
+supporting_excerpt: **Paris** is in France.
+contradicting_excerpt: null
+
+sentence:`Paris` is in France.
+label:`supported`
+rationale: Matches.
+supporting_excerpt: `Paris` is in France.
+contradicting_excerpt: null
+
+**sentence:** **Paris** is in France.
+**label:** supported
+**rationale:** Matches.
+**supporting_excerpt:** **Paris** is in France.
+**contradicting_excerpt:** null
+
+**sentence**: **Paris** is in France.
+**label**: supported
+**rationale**: Matches.
+**supporting_excerpt**: **Paris** is in France.
+**contradicting_excerpt**: null
+"""
+    assert _parse_validation_results(text) == [
+        {
+            "sentence": "**Paris** is in France.",
+            "label": "supported",
+            "rationale": "Matches.",
+            "supporting_excerpt": "**Paris** is in France.",
+            "contradicting_excerpt": None,
+        },
+        {
+            "sentence": "`Paris` is in France.",
+            "label": "`supported`",
+            "rationale": "Matches.",
+            "supporting_excerpt": "`Paris` is in France.",
+            "contradicting_excerpt": None,
+        },
+        {
+            "sentence": "**Paris** is in France.",
+            "label": "supported",
+            "rationale": "Matches.",
+            "supporting_excerpt": "**Paris** is in France.",
+            "contradicting_excerpt": None,
+        },
+        {
+            "sentence": "**Paris** is in France.",
+            "label": "supported",
+            "rationale": "Matches.",
+            "supporting_excerpt": "**Paris** is in France.",
+            "contradicting_excerpt": None,
+        },
+    ]
+
+    mismatched = """**sentence*: Ignored mismatched header.
+label: supported
+rationale: Ignored.
+supporting_excerpt: null
+contradicting_excerpt: null
+"""
+    assert _parse_validation_results(mismatched) == []
+
   def test_parse_validation_results_requires_label_header(self):
     """Ignores incomplete blocks that mention sentence: without a label:."""
     text = "sentence: Apples are red.\nNo label field here."
@@ -379,27 +446,34 @@ contradicting_excerpt: e2
     assert score == 0.5
 
   @pytest.mark.asyncio
-  async def test_evaluate_nl_response_markdown_bullets_and_bold_labels(
+  async def test_evaluate_nl_response_bold_sentence_without_space_after_colon(
       self, hallucinations_metric, mocker
   ):
-    """Scores prompt-formatted bulleted blocks with bold/backtick labels."""
-    score = await self._score_validator_reply(
-        hallucinations_metric,
-        mocker,
-        """* sentence: S1.
-* label: **`supported`**
-* rationale: r1
-* supporting_excerpt: e1
-* contradicting_excerpt: null
-
-* sentence: S2.
-* label: **contradictory**
-* rationale: r2
-* supporting_excerpt: null
-* contradicting_excerpt: e2
-""",
+    """Unwrapped sentence: preserves leading ** when no space follows colon."""
+    seg_response = self._create_genai_response(
+        "<sentence>**Paris** is in France.</sentence>", mocker
     )
-    assert score == 0.5
+    val_response = self._create_genai_response(
+        """sentence:**Paris** is in France.
+label: supported
+rationale: Matches.
+supporting_excerpt: **Paris** is in France.
+contradicting_excerpt: null
+""",
+        mocker,
+    )
+
+    async def seg_gen():
+      yield seg_response
+
+    async def val_gen():
+      yield val_response
+
+    hallucinations_metric._judge_model.generate_content_async = (
+        mocker.MagicMock(side_effect=[seg_gen(), val_gen()])
+    )
+    score, _ = await hallucinations_metric._evaluate_nl_response("nl", "ctx")
+    assert score == 1.0
 
   @pytest.mark.asyncio
   async def test_evaluate_nl_response_not_scored_when_sentence_omitted(

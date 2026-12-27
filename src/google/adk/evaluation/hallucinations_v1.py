@@ -240,9 +240,18 @@ def _normalize_sentence(text: str) -> str:
 
 
 _VALIDATION_FIELD_PATTERN = re.compile(
-    r"^[ \t]*(?:[-*][ \t]+)?[*`]*("
+    r"^[ \t]*(?:[-*][ \t]+)?"
+    r"(?:"
+    r"(?P<wrap>\*{1,2}|`+)"
+    r"(?P<wfield>"
     r"sentence|label|rationale|supporting_excerpt|contradicting_excerpt"
-    r")[*`]*[ \t]*:[*`]*[ \t]*(.*)$",
+    r")"
+    r"(?:(?P=wrap)[ \t]*:|[ \t]*:(?P=wrap))"
+    r"|(?P<field>"
+    r"sentence|label|rationale|supporting_excerpt|contradicting_excerpt"
+    r")[ \t]*:"
+    r")"
+    r"[ \t]*(?P<value>.*)$",
     re.IGNORECASE,
 )
 
@@ -291,8 +300,8 @@ def _parse_validation_results(
   for line in response_text.splitlines():
     match = _VALIDATION_FIELD_PATTERN.match(line)
     if match:
-      field = match.group(1).lower()
-      value = match.group(2)
+      field = (match.group("wfield") or match.group("field")).lower()
+      value = match.group("value")
       if field == "sentence":
         _flush()
         current = {"sentence": [value]}
