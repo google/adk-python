@@ -91,6 +91,80 @@ def test_writing_into_a_nested_list_records_the_key(mutate, expected):
   assert delta == {'items': expected}
 
 
+@pytest.mark.parametrize(
+    'initial, mutate, expected',
+    [
+        pytest.param(
+            {'enabled': True},
+            lambda cfg: cfg.__setitem__('enabled', 1),
+            {'enabled': 1},
+            id='bool_to_int_in_dict',
+        ),
+        pytest.param(
+            {'enabled': False},
+            lambda cfg: cfg.__setitem__('enabled', 0),
+            {'enabled': 0},
+            id='false_to_zero_in_dict',
+        ),
+        pytest.param(
+            {'limit': 1},
+            lambda cfg: cfg.__setitem__('limit', 1.0),
+            {'limit': 1.0},
+            id='int_to_float_in_dict',
+        ),
+        pytest.param(
+            {'items': [True, 1]},
+            lambda cfg: cfg['items'].__setitem__(slice(None), [1, 1.0]),
+            {'items': [1, 1.0]},
+            id='bool_and_int_in_nested_list',
+        ),
+        pytest.param(
+            {'offset': 0.0},
+            lambda cfg: cfg.__setitem__('offset', -0.0),
+            {'offset': -0.0},
+            id='positive_zero_to_negative_zero',
+        ),
+    ],
+)
+def test_a_nested_write_that_only_changes_a_type_records_the_key(
+    initial, mutate, expected
+):
+  """True == 1 and 1 == 1.0, but the stored JSON keeps the old type.
+
+  A write that only changes a nested value's type must still reach the
+  delta, or a session service persists the value it already had.
+  """
+  state, _, delta = _state_with(cfg=initial)
+
+  mutate(state['cfg'])
+
+  assert state.has_delta()
+  assert list(delta) == ['cfg']
+  recorded = delta['cfg']
+  assert recorded == expected
+  # Equality alone cannot tell the recorded value from the old one, so
+  # check the type of every leaf and key that the write changed.
+  for key, value in expected.items():
+    assert type(key) in [type(k) for k in recorded]
+    if isinstance(value, list):
+      assert [type(item) for item in recorded[key]] == [
+          type(item) for item in value
+      ]
+    else:
+      assert type(recorded[key]) is type(value)
+      assert repr(recorded[key]) == repr(value)
+
+
+def test_rewriting_a_nested_value_with_the_same_type_records_nothing():
+  state, _, delta = _state_with(cfg={'enabled': True, 'limit': 1})
+
+  state['cfg']['enabled'] = True
+  state['cfg']['limit'] = 1
+
+  assert not state.has_delta()
+  assert not delta
+
+
 def test_reading_a_container_records_nothing():
   state, _, delta = _state_with(responses={'first': 1}, items=[1])
 
