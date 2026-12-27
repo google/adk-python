@@ -46,3 +46,18 @@ def safe_json_loads(
   except (json.JSONDecodeError, UnicodeDecodeError) as exc:
     suffix = f' in {context}' if context else ''
     raise ValueError(f'Invalid JSON{suffix}: {exc}') from exc
+
+
+def json_values_equal(left: object, right: object) -> bool:
+  """Compares JSON values, keeping booleans distinct from numbers."""
+  if isinstance(left, bool) or isinstance(right, bool):
+    return type(left) is type(right) and left == right
+  if isinstance(left, list) and isinstance(right, list):
+    return len(left) == len(right) and all(
+        json_values_equal(a, b) for a, b in zip(left, right)
+    )
+  if isinstance(left, dict) and isinstance(right, dict):
+    return left.keys() == right.keys() and all(
+        json_values_equal(left[key], right[key]) for key in left
+    )
+  return left == right

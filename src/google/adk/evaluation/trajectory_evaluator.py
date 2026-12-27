@@ -24,6 +24,7 @@ from google.genai import types as genai_types
 from pydantic import ValidationError
 from typing_extensions import override
 
+from ..utils._json_utils import json_values_equal
 from ._tool_parameter_match_evaluator import max_score_assignment
 from .eval_case import ConversationScenario
 from .eval_case import get_all_tool_calls
@@ -373,8 +374,11 @@ class ToolTrajectoryF1Evaluator(Evaluator):
     actual_args = actual.args or {}
     expected_args = expected.args or {}
     if self._criterion.match_mode == "name_and_args":
-      return actual_args == expected_args
-    return expected_args.items() <= actual_args.items()
+      return json_values_equal(actual_args, expected_args)
+    return all(
+        key in actual_args and json_values_equal(actual_args[key], value)
+        for key, value in expected_args.items()
+    )
 
   def _score(
       self,

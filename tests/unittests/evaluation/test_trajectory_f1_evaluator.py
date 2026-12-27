@@ -91,6 +91,33 @@ async def test_match_mode_controls_extra_arguments(options, score):
   assert result.overall_score == score
 
 
+@pytest.mark.parametrize("mode", ["name_and_args", "name_and_required_args"])
+@pytest.mark.parametrize("ordered", [True, False])
+@pytest.mark.parametrize(
+    ("actual", "expected", "score"),
+    [
+        (1, True, 0.0),
+        (False, 0, 0.0),
+        ([1], [True], 0.0),
+        ({"flags": [False]}, {"flags": [0]}, 0.0),
+        (1, 1.0, 1.0),
+        (True, True, 1.0),
+    ],
+)
+async def test_argument_modes_use_json_equality(
+    mode, ordered, actual, expected, score
+):
+  """Booleans and numbers are distinct even in nested tool arguments."""
+  call = types.FunctionCall(name="search", args={"available": actual})
+  reference = types.FunctionCall(name="search", args={"available": expected})
+
+  result = await _evaluate(
+      [_turn(call)], [_turn(reference)], matchMode=mode, ordered=ordered
+  )
+
+  assert result.overall_score == score
+
+
 async def test_exact_arguments_can_match_only_some_calls():
   """Only the first booking has the expected parameters."""
   rome = types.FunctionCall(name="book", args={"city": "Rome"})
