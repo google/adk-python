@@ -90,7 +90,7 @@ def log_to_tmp_folder(
 
   os.makedirs(log_dir, exist_ok=True)
 
-  file_handler = logging.FileHandler(log_filepath, mode='w')
+  file_handler = logging.FileHandler(log_filepath, mode='w', encoding='utf-8')
   file_handler.setLevel(level)
   file_handler.setFormatter(logging.Formatter(LOGGING_FORMAT))
 
