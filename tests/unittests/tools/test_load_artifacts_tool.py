@@ -933,6 +933,23 @@ async def test_load_artifacts_registers_dynamic_instructions():
   assert len(llm_request.contents) == 0
 
 
+@pytest.mark.parametrize('artifact_name', ['informe_español.txt', '請求書.txt'])
+async def test_load_artifacts_lists_non_ascii_names_unescaped(artifact_name):
+  """The model sees non-ASCII artifact names exactly as they are stored."""
+  tool_context = _StubToolContext(
+      {artifact_name: types.Part.from_text(text='content')}
+  )
+  llm_request = LlmRequest()
+
+  await load_artifacts_tool.process_llm_request(
+      tool_context=cast(ToolContext, tool_context), llm_request=llm_request
+  )
+
+  instruction = llm_request._dynamic_instructions[0]
+  assert artifact_name in instruction
+  assert '\\u' not in instruction
+
+
 @pytest.mark.asyncio
 async def test_load_artifacts_hides_filtered_names_and_contents():
   """Filtered artifacts are omitted from both instructions and LLM contents."""

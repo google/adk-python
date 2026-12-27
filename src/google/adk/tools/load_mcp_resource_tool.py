@@ -127,7 +127,7 @@ NOTE: Call when you need access to resources.""",
       if resource_names:
         llm_request._append_dynamic_instructions(
             [f"""You have a list of MCP resources:
-{json.dumps(resource_names)}
+{json.dumps(resource_names, ensure_ascii=False)}
 
 When the user asks questions about any of the resources, you should call the
 `load_mcp_resource` function to load the resource. Always call load_mcp_resource

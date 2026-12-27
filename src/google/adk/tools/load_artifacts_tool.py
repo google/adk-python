@@ -557,7 +557,7 @@ web UI)."""),
       return
 
     instruction_text = f"""You have a list of artifacts:
-  {json.dumps(artifact_names)}
+  {json.dumps(artifact_names, ensure_ascii=False)}
 
   When the user asks questions about any of the artifacts, you should call the
   `load_artifacts` function to load the artifact. Always call load_artifacts
