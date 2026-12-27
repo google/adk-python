@@ -21,6 +21,8 @@ import functools
 from itertools import count
 import logging
 from threading import Lock
+from threading import RLock
+import weakref
 from typing import Any
 from typing import TYPE_CHECKING
 
@@ -29,6 +31,37 @@ if TYPE_CHECKING:
   from pydantic import TypeAdapter
 
 logger = logging.getLogger("google_adk." + __name__)
+
+# Last validated snapshot recorded for a key under a shared delta dict,
+# keyed by (delta id, key, schema) -> (handed-out container, snapshot
+# copy, recording State id). States over the same value/delta dicts hand
+# out the same container, so a sibling's private snapshot goes stale when
+# another State records a valid nested write; the shared baseline lets
+# its later rollback restore the recorded value instead of erasing the
+# sibling write. Only States with the recording schema consult an entry.
+# Entries live until every State that touched the delta has been
+# collected (_delta_baseline_owners tracks them by id), so a sibling
+# that outlives the recorder keeps the baseline.
+_shared_snapshot_baselines_lock = RLock()
+_shared_snapshot_baselines: dict[tuple[int, str, Any], tuple[Any, Any, int]] = (
+    {}
+)
+_delta_baseline_owners: dict[int, set[int]] = {}
+
+
+def _release_delta_baseline_owner(delta_id: int, owner_id: int) -> None:
+  with _shared_snapshot_baselines_lock:
+    owners = _delta_baseline_owners.get(delta_id)
+    if owners is None:
+      return
+    owners.discard(owner_id)
+    if owners:
+      return
+    _delta_baseline_owners.pop(delta_id, None)
+    for registry_key in [
+        k for k in _shared_snapshot_baselines if k[0] == delta_id
+    ]:
+      _shared_snapshot_baselines.pop(registry_key, None)
 
 
 class StateSchemaError(TypeError):
@@ -127,6 +160,7 @@ class State:
     self._delta = delta
     self._schema = schema
     self._snapshots: dict[str, tuple[Any, Any]] = {}
+    self._baseline_cleanup_registered = False
     self._accesses: _StateAccesses | None = None
     # TODO: recorded keys are per State, so a container another context over
     # the same event re-records or makes non-JSON is not withdrawn.
@@ -148,6 +182,7 @@ class State:
           self._written_values.pop(k, None)
           self._snapshots.pop(k, None)
           self._recorded_nested_keys.discard(k)
+          self._forget_snapshot_baseline(k, written)
     # Evict snapshots whose live object changed so later reads re-snapshot it,
     # and refresh same-object snapshots for keys the child wrote so later
     # rollbacks (including via a held reference) are still detected.
@@ -159,11 +194,15 @@ class State:
       else:
         del self._snapshots[k]
         self._recorded_nested_keys.discard(k)
+        self._forget_snapshot_baseline(k, handed_out)
         continue
       if current is not handed_out:
         del self._snapshots[k]
         self._recorded_nested_keys.discard(k)
+        self._forget_snapshot_baseline(k, handed_out)
       elif k in keys and self._value.get(k) is current:
+        # Private refresh only: the current contents are not revalidated
+        # here, so they must not become a shared rollback baseline.
         self._take_snapshot(k, current)
 
   def __getitem__(self, key: str) -> Any:
@@ -205,6 +244,22 @@ class State:
       self._written_values[key] = value
       self._snapshots.pop(key, None)
       self._recorded_nested_keys.discard(key)
+      self._forget_snapshot_baseline(key)
+      if isinstance(value, (dict, list)):
+        publishable = True
+        if self._schema is not None and isinstance(self._schema, type):
+          try:
+            _validate_state_entry(self._schema, key, value)
+          except StateSchemaError:
+            publishable = False
+        if publishable:
+          try:
+            baseline = copy.deepcopy(value)
+            publishable = bool(value == baseline)
+          except Exception:  # pylint: disable=broad-exception-caught
+            publishable = False
+          if publishable:
+            self._remember_snapshot_baseline(key, value, baseline)
 
   def _take_snapshot(self, key: str, value: Any) -> None:
     """Keeps the container a read handed out beside a copy to compare it with.
@@ -213,14 +268,74 @@ class State:
     report the container unchanged, so such a key is left untracked rather
     than recorded by every read.
     """
+    self._register_baseline_owner()
     self._snapshots.pop(key, None)
     try:
       snapshot = copy.deepcopy(value)
       if bool(value != snapshot):
+        self._forget_snapshot_baseline(key, value)
         return
     except Exception:  # pylint: disable=broad-exception-caught
+      self._forget_snapshot_baseline(key, value)
       return
     self._snapshots[key] = (value, snapshot)
+
+  def _baseline_key(self, key: str) -> tuple[int, str, Any]:
+    # The schema class itself is the bucket: entries retain it, so a
+    # collected schema's id can never be recycled by a different one.
+    schema_key = self._schema if isinstance(self._schema, type) else None
+    return (id(self._delta), key, schema_key)
+
+  def _register_baseline_owner(self) -> None:
+    if self._baseline_cleanup_registered:
+      return
+    self._baseline_cleanup_registered = True
+    with _shared_snapshot_baselines_lock:
+      _delta_baseline_owners.setdefault(id(self._delta), set()).add(id(self))
+    weakref.finalize(
+        self, _release_delta_baseline_owner, id(self._delta), id(self)
+    )
+
+  def _forget_snapshot_baseline(self, key: str, handed_out: Any = None) -> None:
+    with _shared_snapshot_baselines_lock:
+      registry_key = self._baseline_key(key)
+      entry = _shared_snapshot_baselines.get(registry_key)
+      if entry is not None and (handed_out is None or entry[0] is handed_out):
+        _shared_snapshot_baselines.pop(registry_key, None)
+
+  def _remember_snapshot_baseline(
+      self, key: str, handed_out: Any = None, snapshot: Any = None
+  ) -> None:
+    """Shares a validated snapshot with States over the same delta.
+
+    Called only after a snapshot is refreshed from a validated state
+    (a recorded nested write, its rollback, or a validated assignment),
+    never on a plain read, so an unverified sibling mutation cannot
+    poison the baseline. Entries are keyed by this State's schema, so
+    a State recording without a schema (or with a different one) never
+    supplies a rollback baseline to a schema-validated sibling. With
+    an explicit ``handed_out``/``snapshot`` pair the baseline is
+    published registry-only, without installing private tracking.
+    """
+    if handed_out is None or snapshot is None:
+      snapshot_entry = self._snapshots.get(key)
+      if snapshot_entry is None:
+        return
+      handed_out, snapshot = snapshot_entry
+    self._register_baseline_owner()
+    with _shared_snapshot_baselines_lock:
+      _shared_snapshot_baselines[self._baseline_key(key)] = (
+          handed_out,
+          snapshot,
+          id(self),
+      )
+
+  def _shared_snapshot_baseline(self, key: str, handed_out: Any) -> Any | None:
+    with _shared_snapshot_baselines_lock:
+      entry = _shared_snapshot_baselines.get(self._baseline_key(key))
+    if entry is not None and entry[0] is handed_out:
+      return entry[1]
+    return None
 
   def _restore_snapshot(self, handed_out: Any, snapshot: Any) -> None:
     """Restores a handed-out container to its last valid snapshot, in place."""
@@ -251,51 +366,65 @@ class State:
       else:
         del self._snapshots[key]
         self._recorded_nested_keys.discard(key)
+        self._forget_snapshot_baseline(key, handed_out)
         continue
       # Another context may have assigned the key since the read, and its
       # value wins; only the container this state handed out is tracked.
       if current is not handed_out:
         del self._snapshots[key]
         self._recorded_nested_keys.discard(key)
+        self._forget_snapshot_baseline(key, handed_out)
         continue
       try:
         changed = bool(current != snapshot)
       except Exception:  # pylint: disable=broad-exception-caught
         changed = True
       if changed:
-        if self._schema is not None and isinstance(self._schema, type):
-          try:
-            _validate_state_entry(self._schema, key, current)
-          except StateSchemaError as e:
-            self._restore_snapshot(handed_out, snapshot)
-            self._take_snapshot(key, current)
-            if first_schema_error is None:
-              first_schema_error = e
+        # Hold the baseline lock across validate/record/remember (and
+        # the rollback fetch-restore-remember), so a concurrent sibling
+        # cannot roll back to a pre-record baseline between this key's
+        # validation and its baseline being remembered.
+        with _shared_snapshot_baselines_lock:
+          if self._schema is not None and isinstance(self._schema, type):
+            try:
+              _validate_state_entry(self._schema, key, current)
+            except StateSchemaError as e:
+              shared_baseline = self._shared_snapshot_baseline(key, handed_out)
+              self._restore_snapshot(
+                  handed_out,
+                  shared_baseline if shared_baseline is not None else snapshot,
+              )
+              self._take_snapshot(key, current)
+              self._remember_snapshot_baseline(key)
+              if first_schema_error is None:
+                first_schema_error = e
+              continue
+          if not _equals_its_json_form(current):
+            del self._snapshots[key]
+            self._forget_snapshot_baseline(key, handed_out)
+            if key in self._recorded_nested_keys:
+              self._recorded_nested_keys.remove(key)
+              self._delta.pop(key, None)
+              self._written_values.pop(key, None)
+              logger.debug(
+                  "Nested write to state key %r withdrawn from the delta: its"
+                  " container has no JSON form equal to it.",
+                  key,
+              )
+            else:
+              logger.debug(
+                  "Nested write to state key %r not recorded: its container has"
+                  " no JSON form equal to it.",
+                  key,
+              )
             continue
-        if not _equals_its_json_form(current):
-          del self._snapshots[key]
-          if key in self._recorded_nested_keys:
-            self._recorded_nested_keys.remove(key)
-            self._delta.pop(key, None)
-            self._written_values.pop(key, None)
-            logger.debug(
-                "Nested write to state key %r withdrawn from the delta: its"
-                " container has no JSON form equal to it.",
-                key,
-            )
-          else:
-            logger.debug(
-                "Nested write to state key %r not recorded: its container has"
-                " no JSON form equal to it.",
-                key,
-            )
-          continue
-        if key not in self._delta:
-          self._recorded_nested_keys.add(key)
-        self._value[key] = current
-        self._delta[key] = current
-        self._written_values[key] = current
-        self._take_snapshot(key, current)
+          if key not in self._delta:
+            self._recorded_nested_keys.add(key)
+          self._value[key] = current
+          self._delta[key] = current
+          self._written_values[key] = current
+          self._take_snapshot(key, current)
+          self._remember_snapshot_baseline(key)
     if first_schema_error is not None:
       raise first_schema_error
 

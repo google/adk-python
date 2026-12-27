@@ -23,6 +23,7 @@ from typing import Any
 
 from google.adk.sessions.state import State
 from google.adk.sessions.state import StateSchemaError
+from google.adk.sessions.state import _shared_snapshot_baselines
 from google.protobuf import duration_pb2
 from hypothesis import given
 import hypothesis.strategies as st
@@ -357,6 +358,182 @@ def test_invalid_nested_write_after_a_valid_one_rolls_back_to_it():
     state.has_delta()
   assert state['tags'] == ['alpha', 'beta']
   assert delta == {'tags': ['alpha', 'beta']}
+
+
+def test_a_sibling_recorded_write_survives_another_states_rollback():
+  """A sibling State over the same dicts must not lose a recorded write."""
+  value: dict[str, Any] = {'items': [1], 'scores': {}}
+  delta: dict[str, Any] = {}
+  a = State(value=value, delta=delta, schema=_ItemsSchema)
+  b = State(value=value, delta=delta, schema=_ItemsSchema)
+
+  held = b['items']
+  a['items'].append(2)
+  assert a.has_delta()
+
+  held.append('bad')
+  with pytest.raises(StateSchemaError):
+    b.has_delta()
+  assert value['items'] == [1, 2]
+  assert delta == {'items': [1, 2]}
+  # The sibling write is still pending in the shared delta.
+  assert b.has_delta()
+  assert delta == {'items': [1, 2]}
+
+
+def test_a_sibling_recorded_dict_write_survives_another_states_rollback():
+  value: dict[str, Any] = {'items': [], 'scores': {'eng': 10}}
+  delta: dict[str, Any] = {}
+  a = State(value=value, delta=delta, schema=_ItemsSchema)
+  b = State(value=value, delta=delta, schema=_ItemsSchema)
+
+  held = b['scores']
+  a['scores']['math'] = 90
+  assert a.has_delta()
+
+  held['math'] = 'wrong'
+  with pytest.raises(StateSchemaError):
+    b.has_delta()
+  assert value['scores'] == {'eng': 10, 'math': 90}
+  assert delta == {'scores': {'eng': 10, 'math': 90}}
+
+
+def test_a_sibling_write_survives_rollback_after_the_recorder_is_collected():
+  import gc
+
+  value: dict[str, Any] = {'items': [1], 'scores': {}}
+  delta: dict[str, Any] = {}
+  a = State(value=value, delta=delta, schema=_ItemsSchema)
+  b = State(value=value, delta=delta, schema=_ItemsSchema)
+
+  held = b['items']
+  a['items'].append(2)
+  assert a.has_delta()
+  del a
+  gc.collect()
+
+  held.append('bad')
+  with pytest.raises(StateSchemaError):
+    b.has_delta()
+  assert value['items'] == [1, 2]
+  assert delta == {'items': [1, 2]}
+
+
+def test_a_no_schema_sibling_record_is_not_adopted_as_a_rollback_baseline():
+  value: dict[str, Any] = {'items': [1], 'scores': {}}
+  delta: dict[str, Any] = {}
+  a = State(value=value, delta=delta)
+  b = State(value=value, delta=delta, schema=_ItemsSchema)
+
+  held = b['items']
+  a['items'].append('bad')
+  assert a.has_delta()
+
+  held.append(2)
+  with pytest.raises(StateSchemaError):
+    b.has_delta()
+  # The strict sibling rolls back to its own snapshot; the unvalidated
+  # no-schema record is not restored as a trusted baseline.
+  assert value['items'] == [1]
+
+
+def test_a_validated_reassignment_of_the_same_container_survives_rollback():
+  value: dict[str, Any] = {'items': [1], 'scores': {}}
+  delta: dict[str, Any] = {}
+  a = State(value=value, delta=delta, schema=_ItemsSchema)
+  b = State(value=value, delta=delta, schema=_ItemsSchema)
+
+  held_a = a['items']
+  held_b = b['items']
+  held_a.append(2)
+  assert a.has_delta()
+  held_b.append(3)
+  b['items'] = held_b
+
+  held_a.append('bad')
+  with pytest.raises(StateSchemaError):
+    a.has_delta()
+  assert value['items'] == [1, 2, 3]
+  assert delta == {'items': [1, 2, 3]}
+
+
+def test_a_superseded_refresh_does_not_publish_an_unverified_baseline():
+  value: dict[str, Any] = {'items': [1], 'scores': {}}
+  delta: dict[str, Any] = {}
+  a = State(value=value, delta=delta, schema=_ItemsSchema)
+  b = State(value=value, delta=delta, schema=_ItemsSchema)
+
+  held_b = b['items']
+  a['items'].append(2)
+  assert a.has_delta()
+  held_b.append('bad')
+  # A's private snapshot refreshes to the unverified contents; it must
+  # not become the shared baseline B rolls back to.
+  a._drop_superseded_deltas({'items'})
+
+  with pytest.raises(StateSchemaError):
+    b.has_delta()
+  assert value['items'] == [1, 2]
+  assert delta == {'items': [1, 2]}
+
+
+def test_a_no_schema_assign_does_not_purge_a_schema_siblings_baseline():
+  value: dict[str, Any] = {'items': [1], 'scores': {}}
+  delta: dict[str, Any] = {}
+  a = State(value=value, delta=delta, schema=_ItemsSchema)
+  b = State(value=value, delta=delta, schema=_ItemsSchema)
+  c = State(value=value, delta=delta)
+
+  held_b = b['items']
+  a['items'].append(2)
+  assert a.has_delta()
+  held_c = c['items']
+  held_c.append(3)
+  c['items'] = held_c
+
+  held_b.append('bad')
+  with pytest.raises(StateSchemaError):
+    b.has_delta()
+  # B rolls back to the schema-bucket baseline [1, 2]; C's no-schema
+  # assignment neither replaced nor purged it.
+  assert value['items'] == [1, 2]
+
+
+def test_a_baseline_is_forgotten_when_a_nested_write_is_withdrawn():
+  class _AnyItemsSchema(BaseModel):
+    items: list[Any]
+    scores: dict[str, int]
+
+  value: dict[str, Any] = {'items': [1], 'scores': {}}
+  delta: dict[str, Any] = {}
+  a = State(value=value, delta=delta, schema=_AnyItemsSchema)
+
+  held = a['items']
+  held.append(2)
+  assert a.has_delta()
+  registry_key = (id(delta), 'items', _AnyItemsSchema)
+  assert registry_key in _shared_snapshot_baselines
+
+  held.append(datetime.datetime(2026, 12, 1))
+  assert not a.has_delta()
+  assert not delta
+  assert registry_key not in _shared_snapshot_baselines
+
+
+def test_an_assigned_container_mutated_externally_without_a_read_is_untracked():
+  value: dict[str, Any] = {'items': [1], 'scores': {}}
+  delta: dict[str, Any] = {}
+  state = State(value=value, delta=delta, schema=_ItemsSchema)
+
+  assigned = [1]
+  state['items'] = assigned
+  assigned.append('bad')
+
+  # Assignment publishes a rollback baseline but installs no private
+  # tracking snapshot, so a mutation made without a re-read through
+  # this State is not detected or validated here.
+  assert state.has_delta()
+  assert delta['items'] == [1, 'bad']
 
 
 class _ItemsSchema(BaseModel):
