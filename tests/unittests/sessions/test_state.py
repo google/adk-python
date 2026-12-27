@@ -18,11 +18,14 @@ from __future__ import annotations
 
 import dataclasses
 import datetime
+import decimal
+import fractions
 import threading
 from typing import Any
 
 from google.adk.sessions.state import State
 from google.adk.sessions.state import StateSchemaError
+from google.adk.sessions.state import _same_json_value
 from google.protobuf import duration_pb2
 from pydantic import BaseModel
 import pytest
@@ -259,6 +262,167 @@ def test_a_list_restored_to_json_data_is_tracked_again():
 
   assert state.has_delta()
   assert delta == {'tags': ['a', 'b']}
+
+
+def test_a_container_restored_to_zero_after_holding_false_is_recorded():
+  """``0 == False`` in Python, but they persist differently as JSON."""
+  state, _, delta = _state_with(settings={'mode': False})
+
+  held = state['settings']
+  held['mode'] = datetime.datetime(2026, 12, 1)
+  assert not state.has_delta()
+
+  held['mode'] = 0
+  assert state.has_delta()
+  assert delta == {'settings': {'mode': 0}}
+  assert type(delta['settings']['mode']) is int
+
+
+def test_a_container_restored_to_its_original_bool_records_nothing():
+  state, _, delta = _state_with(settings={'mode': False})
+
+  held = state['settings']
+  held['mode'] = datetime.datetime(2026, 12, 1)
+  assert not state.has_delta()
+
+  held['mode'] = False
+  assert not state.has_delta()
+  assert not delta
+
+
+def test_a_bool_replaced_by_an_int_in_a_held_container_is_recorded():
+  """The same conflation without a non-JSON interim value."""
+  state, _, delta = _state_with(settings={'mode': True})
+
+  state['settings']['mode'] = 1
+
+  assert state.has_delta()
+  assert delta == {'settings': {'mode': 1}}
+  assert type(delta['settings']['mode']) is int
+
+
+def test_a_list_restored_to_zero_after_holding_false_is_recorded():
+  state, _, delta = _state_with(tags=[False])
+
+  tags = state['tags']
+  tags.append(datetime.datetime(2026, 12, 1))
+  assert not state.has_delta()
+
+  tags.pop()
+  tags[0] = 0
+  assert state.has_delta()
+  assert delta == {'tags': [0]}
+  assert type(delta['tags'][0]) is int
+
+
+def test_a_withdrawn_container_restored_to_zero_after_false_is_recorded():
+  state, _, delta = _state_with(settings={'mode': False})
+
+  held = state['settings']
+  held['mode'] = True
+  assert state.has_delta()
+  held['mode'] = datetime.datetime(2026, 12, 1)
+  assert not state.has_delta()
+  assert not delta
+
+  held['mode'] = 0
+  assert state.has_delta()
+  assert delta == {'settings': {'mode': 0}}
+  assert type(delta['settings']['mode']) is int
+
+
+def test_a_container_restored_to_a_float_after_holding_an_int_is_recorded():
+  """``1.0 == 1`` in Python, but they serialize differently as JSON."""
+  state, _, delta = _state_with(settings={'count': 1})
+
+  held = state['settings']
+  held['count'] = datetime.datetime(2026, 12, 1)
+  assert not state.has_delta()
+
+  held['count'] = 1.0
+  assert state.has_delta()
+  assert delta == {'settings': {'count': 1.0}}
+  assert type(delta['settings']['count']) is float
+
+
+def test_a_deeply_nested_zero_after_false_is_recorded():
+  state, _, delta = _state_with(settings={'outer': {'inner': [False]}})
+
+  inner = state['settings']['outer']['inner']
+  inner.append(datetime.datetime(2026, 12, 1))
+  assert not state.has_delta()
+
+  inner.pop()
+  inner[0] = 0
+  assert state.has_delta()
+  assert delta == {'settings': {'outer': {'inner': [0]}}}
+  assert type(delta['settings']['outer']['inner'][0]) is int
+
+
+def test_an_int_subclass_equal_to_the_snapshot_records_nothing():
+  """JSON-normalized subclasses keep the snapshot's JSON type."""
+  from enum import IntEnum
+
+  class Level(IntEnum):
+    HIGH = 1
+
+  state, _, delta = _state_with(settings={'level': 1})
+
+  state['settings']['level'] = Level.HIGH
+
+  assert not state.has_delta()
+  assert not delta
+
+
+def test_same_json_value_distinguishes_json_types():
+  assert _same_json_value({'a': (1,)}, {'a': (1,)})
+  assert not _same_json_value({'a': (False,)}, {'a': (0,)})
+  assert not _same_json_value({1: 'x'}, {True: 'x'})
+  assert not _same_json_value({False}, {0})
+  assert not _same_json_value({'x': decimal.Decimal(1)}, {'x': 1})
+  assert not _same_json_value({'x': fractions.Fraction(1, 1)}, {'x': 1})
+  assert not _same_json_value({'x': complex(1, 0)}, {'x': 1})
+  assert _same_json_value(frozenset({1}), {1})
+
+  class _List(list):
+    pass
+
+  assert _same_json_value({'x': _List([1])}, {'x': [1]})
+  nan = float('nan')
+  assert _same_json_value({'x': nan}, {'x': nan})
+  assert _same_json_value({'x': float('nan')}, {'x': float('nan')})
+
+
+def test_a_container_holding_nan_restored_to_json_data_is_recorded():
+  """A NaN snapshot is kept, so a later all-JSON value is tracked."""
+  state, _, delta = _state_with(
+      settings={'reading': float('nan'), 'mode': False}
+  )
+
+  held = state['settings']
+  held['mode'] = datetime.datetime(2026, 12, 1)
+  assert not state.has_delta()
+
+  held['reading'] = 1.5
+  held['mode'] = 0
+  assert state.has_delta()
+  assert delta == {'settings': {'reading': 1.5, 'mode': 0}}
+  assert type(delta['settings']['mode']) is int
+  assert type(delta['settings']['reading']) is float
+
+
+def test_a_container_holding_nan_restored_to_its_snapshot_records_nothing():
+  state, _, delta = _state_with(
+      settings={'reading': float('nan'), 'mode': False}
+  )
+
+  held = state['settings']
+  held['mode'] = datetime.datetime(2026, 12, 1)
+  assert not state.has_delta()
+
+  held['mode'] = False
+  assert not state.has_delta()
+  assert not delta
 
 
 def test_an_assigned_container_is_not_withdrawn():

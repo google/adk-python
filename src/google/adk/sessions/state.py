@@ -17,6 +17,8 @@ from __future__ import annotations
 from collections.abc import Collection
 from collections.abc import Iterator
 import copy
+import decimal
+import fractions
 import functools
 from itertools import count
 import logging
@@ -77,13 +79,119 @@ def _validate_state_entry(
 
 
 def _equals_its_json_form(value: Any) -> bool:
-  """Whether value converts to JSON data equal to it."""
+  """Whether value converts to JSON data equal to it.
+
+  The comparison here is deliberately plain equality against the
+  converted form: types JSON normalization rewrites (an ``IntEnum``
+  to ``int``, a ``Decimal`` to a number) count as having a JSON form,
+  even though ``_same_json_value`` keeps the underlying scalars'
+  JSON types apart when comparing against a snapshot.
+  """
   from pydantic_core import to_jsonable_python
 
   try:
     return bool(to_jsonable_python(value, inf_nan_mode="null") == value)
   except Exception:  # pylint: disable=broad-exception-caught
     return False
+
+
+def _same_json_value(left: Any, right: Any) -> bool:
+  """Whether two values are equal as JSON data, scalar types included.
+
+  Python equality conflates JSON-distinct scalars (``0 == False``,
+  ``1 == True``, ``1 == 1.0``), so a held container restored to ``0``
+  after holding ``False`` would look unchanged against its snapshot
+  and the persisted type change would never reach the delta. This
+  compares dicts, lists and tuples structurally and keeps ``bool``,
+  ``int`` and ``float`` apart, matching their serialized JSON forms.
+  Subclasses that JSON normalizes to the same tag (an ``IntEnum``
+  compared with an ``int``, a list subclass compared with a list)
+  still count as the same value.
+  """
+  if left is right:
+    return True
+  if isinstance(left, bool) or isinstance(right, bool):
+    return isinstance(left, bool) and isinstance(right, bool) and left == right
+  if isinstance(left, dict) or isinstance(right, dict):
+    if not isinstance(left, dict) or not isinstance(right, dict):
+      return False
+    if len(left) != len(right):
+      return False
+    if all(isinstance(key, str) for key in left) and all(
+        isinstance(key, str) for key in right
+    ):
+      return left.keys() == right.keys() and all(
+          _same_json_value(left[key], right[key]) for key in left
+      )
+    unmatched = list(right)
+    for left_key, left_value in left.items():
+      for index, right_key in enumerate(unmatched):
+        if _same_json_value(left_key, right_key) and _same_json_value(
+            left_value, right[right_key]
+        ):
+          unmatched.pop(index)
+          break
+      else:
+        return False
+    return True
+  if isinstance(left, (list, tuple)) or isinstance(right, (list, tuple)):
+    return (
+        isinstance(left, list) == isinstance(right, list)
+        and isinstance(left, tuple) == isinstance(right, tuple)
+        and len(left) == len(right)
+        and all(
+            _same_json_value(left_item, right_item)
+            for left_item, right_item in zip(left, right)
+        )
+    )
+  if isinstance(left, (set, frozenset)) or isinstance(right, (set, frozenset)):
+    if not isinstance(left, (set, frozenset)) or not isinstance(
+        right, (set, frozenset)
+    ):
+      return False
+    if len(left) != len(right):
+      return False
+    unmatched = list(right)
+    for left_item in left:
+      for index, right_item in enumerate(unmatched):
+        if _same_json_value(left_item, right_item):
+          unmatched.pop(index)
+          break
+      else:
+        return False
+    return True
+  if isinstance(left, (int, float)) and isinstance(right, (int, float)):
+    left_is_float = isinstance(left, float)
+    right_is_float = isinstance(right, float)
+    if left_is_float or right_is_float:
+      if not (left_is_float and right_is_float):
+        return False
+      # Two NaNs count as the same value here, matching their
+      # serialized forms: a fresh NaN assigned over a snapshot NaN
+      # is not a change.
+      return bool(left == right) or (left != left and right != right)
+    return bool(left == right)
+  if isinstance(left, decimal.Decimal) or isinstance(right, decimal.Decimal):
+    return (
+        isinstance(left, decimal.Decimal)
+        and isinstance(right, decimal.Decimal)
+        and bool(left == right)
+    )
+  if isinstance(left, fractions.Fraction) or isinstance(
+      right, fractions.Fraction
+  ):
+    return (
+        isinstance(left, fractions.Fraction)
+        and isinstance(right, fractions.Fraction)
+        and bool(left == right)
+    )
+  if isinstance(left, complex) or isinstance(right, complex):
+    return (
+        isinstance(left, complex)
+        and isinstance(right, complex)
+        and bool(left == right)
+    )
+  return bool(left == right)
 
 
 class _StateAccesses:
@@ -230,7 +338,7 @@ class State:
     self._non_json_nested_keys.discard(key)
     try:
       snapshot = copy.deepcopy(value)
-      if bool(value != snapshot):
+      if not _same_json_value(value, snapshot):
         return
     except Exception:  # pylint: disable=broad-exception-caught
       return
@@ -267,7 +375,7 @@ class State:
         self._withdrawn_nested_keys.discard(key)
         continue
       try:
-        changed = bool(current != snapshot)
+        changed = not _same_json_value(current, snapshot)
       except Exception:  # pylint: disable=broad-exception-caught
         changed = True
       if changed:
