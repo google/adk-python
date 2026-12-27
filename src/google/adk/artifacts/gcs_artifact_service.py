@@ -95,7 +95,8 @@ def _encode_user_metadata(
 
   Raises:
       InputValidationError: If a value cannot be represented as JSON, such as
-        NaN or infinity, or a key or string is not valid Unicode text.
+        NaN or infinity, a key or string is not valid Unicode text, or two
+        keys of one object encode as the same JSON key, such as 1 and "1".
   """
   user_metadata = {
       key: value
@@ -126,7 +127,22 @@ def _encode_user_metadata(
         "custom_metadata keys and strings must be valid Unicode text to be"
         f" stored in GCS, without unpaired surrogates: {e}"
     ) from e
+  # Keys such as 1 and "1" both encode as "1", and a read keeps only one.
+  json.loads(encoded, object_pairs_hook=_reject_duplicate_keys)
   return encoded
+
+
+def _reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+  """Returns the decoded object, raising if two keys encoded the same."""
+  seen = set()
+  for key, _ in pairs:
+    if key in seen:
+      raise InputValidationError(
+          f"custom_metadata has more than one key stored as {key!r} in GCS,"
+          " such as 1 and '1'. Use distinct keys."
+      )
+    seen.add(key)
+  return dict(pairs)
 
 
 def _decode_user_metadata(

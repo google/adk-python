@@ -5554,6 +5554,37 @@ async def test_gcs_custom_metadata_json_round_trip_coercions():
 
 @pytest.mark.parametrize(
     "custom_metadata",
+    [
+        {"pages": {1: "intro", "1": "appendix"}},
+        {"pages": {"1": "appendix", 1: "intro"}},
+        {1: "intro", "1": "appendix"},
+        {"flags": [{True: "a", "true": "b"}]},
+    ],
+    ids=["nested", "nested_reversed", "top_level", "in_list"],
+)
+async def test_gcs_rejects_custom_metadata_keys_that_collide_as_json(
+    custom_metadata,
+):
+  """Keys that encode to the same JSON key fail instead of losing a value."""
+  service = mock_gcs_artifact_service()
+  scope = dict(
+      app_name="app",
+      user_id="user",
+      session_id="session",
+      filename="report.txt",
+  )
+
+  with pytest.raises(InputValidationError, match="more than one key"):
+    await service.save_artifact(
+        **scope,
+        artifact=types.Part(text="hello"),
+        custom_metadata=custom_metadata,
+    )
+  assert await service.list_versions(**scope) == []
+
+
+@pytest.mark.parametrize(
+    "custom_metadata",
     [None, {}, {"adkCustomMetadata": '{"x": 1}'}, {"adkIsText": "false"}],
     ids=["none", "empty", "reserved_only", "internal_only"],
 )
