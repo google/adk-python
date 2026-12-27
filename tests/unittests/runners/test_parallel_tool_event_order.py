@@ -29,6 +29,7 @@ from google.adk.models.llm_request import LlmRequest
 from google.adk.models.llm_response import LlmResponse
 from google.adk.runners import Runner
 from google.adk.sessions.base_session_service import BaseSessionService
+from google.adk.sessions.base_session_service import GetSessionConfig
 from google.adk.sessions.database_session_service import DatabaseSessionService
 from google.adk.sessions.in_memory_session_service import InMemorySessionService
 from google.adk.sessions.sqlite_session_service import SqliteSessionService
@@ -185,6 +186,20 @@ async def test_parallel_tool_events_reload_in_append_order(
   reloaded_ids = [e.id for e in session.events if e.author != 'user']
   assert reloaded_ids[: len(appended_ids)] == appended_ids
   assert session.state['phase'] == final_phase
+
+  # An incremental read that starts at the child's event also gets the result.
+  start = next(
+      i
+      for i, event in enumerate(yielded)
+      if event.actions.state_delta.get('phase') == 'child'
+  )
+  recent = await session_service.get_session(
+      app_name='app',
+      **_SESSION,
+      config=GetSessionConfig(after_timestamp=yielded[start].timestamp),
+  )
+  recent_ids = [event.id for event in recent.events]
+  assert recent_ids[: len(appended_ids) - start] == appended_ids[start:]
 
 
 @_BATCHES
