@@ -636,6 +636,26 @@ def test_a_widget_the_node_also_puts_on_its_event_shows_once():
   assert _shown(events) == [['chips']]
 
 
+def test_a_widget_also_on_the_event_keeps_its_place():
+  """The event's version of a widget shows where the node first rendered it."""
+
+  def show(ctx: Context):
+    ctx.render_ui_widget(_widget('chips'))
+    ctx.render_ui_widget(_widget('products'))
+    chips = UiWidget(id='chips', provider='test', payload={'shown': 'newer'})
+    yield Event(
+        actions=EventActions(render_ui_widgets=[chips, _widget('banner')])
+    )
+
+  workflow = Workflow(name='flow', edges=[(START, show)])
+
+  events = _run(workflow, 'go')
+
+  assert _shown(events) == [['chips', 'products', 'banner']]
+  (event,) = [e for e in events if e.actions.render_ui_widgets]
+  assert event.actions.render_ui_widgets[0].payload == {'shown': 'newer'}
+
+
 def test_events_given_the_contexts_actions_keep_what_they_carry():
   """Events yielded with ctx.actions keep their widgets and state changes."""
 

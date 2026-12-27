@@ -555,7 +555,8 @@ class NodeRunner:
     """Move pending state/artifact deltas and UI widgets onto the event.
 
     Widgets keep the order they were rendered in: pending ones come before any
-    the event carries itself, and one the node also put on the event shows once.
+    the event carries itself. One the node also put on the event shows once, in
+    its place in that order, as the event has it.
     """
     from ..events.event_actions import EventActions
 
@@ -579,11 +580,9 @@ class NodeRunner:
       artifact_delta.clear()
     if widgets:
       own = event.actions.render_ui_widgets or []
-      own_ids = {widget.id for widget in own}
-      event.actions.render_ui_widgets = [
-          *(widget for widget in widgets if widget.id not in own_ids),
-          *own,
-      ]
+      # The first of an id sets its place, the last what shows there.
+      by_id = {widget.id: widget for widget in [*widgets, *own]}
+      event.actions.render_ui_widgets = list(by_id.values())
       ctx.actions.render_ui_widgets = None
 
   def _is_native_event(self, event: Event) -> bool:
