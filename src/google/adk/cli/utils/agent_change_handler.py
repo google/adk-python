@@ -42,6 +42,8 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger("google_adk." + __name__)
 
+_AGENT_FILE_NAMES = frozenset({"agent.py", "root_agent.yaml"})
+
 
 @runtime_checkable
 class _CachingAgentLoader(Protocol):
@@ -113,9 +115,14 @@ class AgentChangeEventHandler(FileSystemEventHandler):
     if not rel_path.parent.parts:
       agent_names.append(rel_path.stem)
     else:
+      # Once its agent file is deleted or renamed, a folder no longer looks like
+      # an agent, but the agent loaded from it is still cached.
+      agent_file_dir = (
+          file_path.parent if file_path.name in _AGENT_FILE_NAMES else None
+      )
       curr = file_path.parent
       while curr != self.agents_dir and curr != curr.parent:
-        if is_single_agent_directory(curr):
+        if curr == agent_file_dir or is_single_agent_directory(curr):
           agent_names.append(".".join(curr.relative_to(self.agents_dir).parts))
         curr = curr.parent
 

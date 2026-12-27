@@ -435,6 +435,38 @@ class TestAgentChangeEventHandler:
     )
     assert handler.runners_to_clean == {"test_agent"}
 
+  @pytest.mark.parametrize("has_package_parent", [True, False])
+  @pytest.mark.parametrize("file_name", ["agent.py", "root_agent.yaml"])
+  @pytest.mark.parametrize("renamed", [True, False])
+  def test_removing_nested_agent_file_evicts_agent(
+      self,
+      handler,
+      mock_agent_loader,
+      agents_dir,
+      has_package_parent,
+      file_name,
+      renamed,
+  ):
+    """An agent is evicted when its own file is renamed away or deleted."""
+    if has_package_parent:
+      (agents_dir / "team" / "__init__.py").write_text("")
+    agent_dir = agents_dir / "team" / "billing"
+    agent_dir.mkdir()
+    agent_file = agent_dir / file_name
+    agent_file.write_text("")
+    # The file is gone by the time watchdog reports it.
+    if renamed:
+      backup = agent_file.rename(agent_dir / f"{file_name}.bak")
+      event = FileMovedEvent(src_path=str(agent_file), dest_path=str(backup))
+    else:
+      agent_file.unlink()
+      event = FileDeletedEvent(src_path=str(agent_file))
+
+    handler.dispatch(event)
+
+    assert handler.runners_to_clean == {"team.billing", "team"}
+    mock_agent_loader.remove_agent_from_cache.assert_any_call("team.billing")
+
   def test_moving_unsupported_file_ignores_event(
       self, handler, mock_agent_loader, agents_dir
   ):
