@@ -218,6 +218,15 @@ async def build_graph(
         await build_graph(child, sub_agent, highlight_pairs)
         draw_edge(agent.name, sub_agent.name)
 
+    if isinstance(agent, (LoopAgent, SequentialAgent, ParallelAgent)) and (
+        not agent.sub_agents
+    ):
+      # Graphviz discards empty clusters during layout. Keep the label visible
+      # without adding a visible node or an edge to a nonexistent first step.
+      child.node(
+          name, label='', shape='point', width='0', height='0', style='invis'
+      )
+
     child.attr(
         label=name,
         style='rounded',
