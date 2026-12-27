@@ -726,7 +726,7 @@ class AgentRegistry:
           for c in unicodedata.normalize("NFKC", candidate)
       )
       clean = re.sub(r"_+", "_", clean).strip("_")
-      if clean:
+      if any(c.isalnum() for c in clean):
         return clean if clean.isidentifier() else "_" + clean
     return "agent"
 
