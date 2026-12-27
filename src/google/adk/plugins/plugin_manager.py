@@ -72,6 +72,20 @@ _CALLBACK_TYPE_BY_NAME: dict[str, CallbackType] = {
 logger = logging.getLogger("google_adk." + __name__)
 
 
+def _is_passthrough_exception(plugin: BasePlugin, error: Exception) -> bool:
+  """Returns whether `error` should be re-raised directly without wrapping."""
+  passthrough: object = getattr(plugin, "passthrough_exceptions", ())
+  if not isinstance(passthrough, tuple) or not passthrough:
+    return False
+  for exc_type in passthrough:
+    if not (isinstance(exc_type, type) and issubclass(exc_type, Exception)):
+      raise TypeError(
+          f"Plugin '{plugin.name}' passthrough_exceptions entries must be"
+          f" Exception subclasses, got {exc_type!r}."
+      )
+  return isinstance(error, passthrough)
+
+
 class PluginManager:
   """Manages the registration and execution of plugins.
 
@@ -308,7 +322,11 @@ class PluginManager:
       all callbacks return `None`.
 
     Raises:
-      RuntimeError: If a plugin encounters an unhandled exception during
+      Exception: Any exception matching the raising plugin's
+        `passthrough_exceptions` is re-raised directly without wrapping.
+      TypeError: If a plugin's tuple `passthrough_exceptions` contains a
+        non-`Exception` entry.
+      RuntimeError: If a plugin encounters any other unhandled exception during
         execution. The original exception is chained.
     """
     callback_context = kwargs.get("callback_context")
@@ -339,6 +357,16 @@ class PluginManager:
             )
             return result
         except Exception as e:
+          if _is_passthrough_exception(plugin, e):
+            logger.debug(
+                "Plugin '%s' raised passthrough exception %s during '%s'"
+                " callback: %s",
+                plugin.name,
+                type(e).__name__,
+                callback_name,
+                e,
+            )
+            raise
           error_message = (
               f"Error in plugin '{plugin.name}' during '{callback_name}'"
               f" callback: {e}"
