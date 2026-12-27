@@ -381,6 +381,31 @@ class TestSlackRunner(unittest.IsolatedAsyncioTestCase):
         "Sorry, I encountered an error", update.await_args.kwargs["text"]
     )
 
+  async def test_rest_of_reply_is_posted_when_placeholder_delete_fails(
+      self,
+  ) -> None:
+    client = self.mock_slack_app.client
+    client.chat_delete.side_effect = TimeoutError("cleanup timeout")
+
+    say = await self._handle_events(
+        Event(
+            author="agent",
+            content=types.Content(
+                role="model",
+                parts=[
+                    types.Part(text="a" * 4001),
+                    types.Part(text="second part"),
+                ],
+            ),
+        )
+    )
+
+    self.assertEqual(
+        [call.kwargs["text"] for call in say.await_args_list],
+        ["_Thinking..._", "a" * 4001, "second part"],
+    )
+    client.chat_update.assert_not_awaited()
+
   async def test_event_delivered_as_app_mention_and_message_runs_once(
       self,
   ) -> None:

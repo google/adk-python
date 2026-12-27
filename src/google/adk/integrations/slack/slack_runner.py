@@ -192,9 +192,14 @@ class SlackRunner:
     # placeholder.
     await say(text=text, thread_ts=thread_ts)
     if placeholder_ts:
-      await self.slack_app.client.chat_delete(
-          channel=channel_id, ts=placeholder_ts
-      )
+      try:
+        await self.slack_app.client.chat_delete(
+            channel=channel_id, ts=placeholder_ts
+        )
+      except Exception:
+        # The text is posted, so a leftover placeholder must not stop the rest
+        # of the reply.
+        logger.warning("Could not delete the placeholder.", exc_info=True)
 
   async def start(self, app_token: str) -> None:
     """Starts the Slack app using Socket Mode."""
