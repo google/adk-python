@@ -320,6 +320,9 @@ class RunConfig(BaseModel):
   useful in combination with ``EventsCompactionConfig`` to avoid loading the
   full event history on every invocation.
 
+  A run that resumes an invocation also loads that invocation's own events, so
+  that its finished steps do not run again.
+
   Ignored by ``Runner.rewind_async``, which always loads the full session
   history.
 

@@ -67,10 +67,12 @@ async def run_node_async(
     nonlocal invocation_id, new_message, node, session
     # 1. Setup
     if session is None:
-      session = await runner._get_or_create_session(  # pylint: disable=protected-access
+      session = await runner._get_session_for_run(  # pylint: disable=protected-access
           user_id=user_id,
           session_id=session_id,
-          get_session_config=(run_config or RunConfig()).get_session_config,
+          run_config=run_config or RunConfig(),
+          new_message=new_message,
+          invocation_id=invocation_id,
       )
 
     # Validate and resolve resume inputs
