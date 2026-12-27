@@ -22,6 +22,7 @@ from google.adk.errors.not_found_error import NotFoundError
 from google.adk.evaluation.eval_case import EvalCase
 from google.adk.evaluation.eval_case import IntermediateData
 from google.adk.evaluation.eval_case import Invocation
+from google.adk.evaluation.eval_case import SessionInput
 from google.adk.evaluation.eval_set import EvalSet
 from google.adk.evaluation.local_eval_sets_manager import _EVAL_SET_FILE_EXTENSION
 from google.adk.evaluation.local_eval_sets_manager import convert_eval_set_to_pydantic_schema
@@ -29,6 +30,7 @@ from google.adk.evaluation.local_eval_sets_manager import load_eval_set_from_fil
 from google.adk.evaluation.local_eval_sets_manager import LocalEvalSetsManager
 from google.genai import types as genai_types
 from pydantic import ValidationError
+from pydantic_core import PydanticSerializationError
 import pytest
 
 
@@ -823,3 +825,26 @@ class TestLocalEvalSetsManager:
       local_eval_sets_manager.delete_eval_case(
           app_name, eval_set_id, eval_case_id
       )
+
+  def test_failed_save_keeps_existing_eval_set(self, tmp_path):
+    """A case that can't be serialized must not erase the saved eval set."""
+    (tmp_path / "app").mkdir()
+    manager = LocalEvalSetsManager(agents_dir=str(tmp_path))
+    manager.create_eval_set("app", "my_set")
+    manager.add_eval_case(
+        "app", "my_set", EvalCase(eval_id="good", conversation=[])
+    )
+    eval_set_file = tmp_path / "app" / "my_set.evalset.json"
+    saved = eval_set_file.read_text(encoding="utf-8")
+    bad_case = EvalCase(
+        eval_id="bad",
+        conversation=[],
+        session_input=SessionInput(
+            app_name="app", user_id="user", state={"image": b"\x89PNG\xff"}
+        ),
+    )
+
+    with pytest.raises(PydanticSerializationError):
+      manager.add_eval_case("app", "my_set", bad_case)
+
+    assert eval_set_file.read_text(encoding="utf-8") == saved
