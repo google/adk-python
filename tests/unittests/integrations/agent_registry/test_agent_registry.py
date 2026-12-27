@@ -891,6 +891,56 @@ class TestAgentRegistry:
     _assert_preferred_transport(agent._agent_card, _compat.TP_HTTP_JSON)
     _assert_protocol_version(agent._agent_card, "0.4.0")
 
+  @pytest.mark.parametrize("use_card", [False, True])
+  @pytest.mark.parametrize(
+      "display_name, expected",
+      [
+          ("Billing Agent", "Billing_Agent"),
+          ("2nd-line support!", "_2nd_line_support"),
+          ("बिलिंग सहायक", "बिलिंग_सहायक"),
+          ("बिक्री 2", "बिक्री_2"),
+          ("退款", "退款"),
+          ("Café", "Café"),
+          ("🚀", "a_1"),
+      ],
+  )
+  def test_get_remote_a2a_agent_name(
+      self, registry, use_card, display_name, expected
+  ):
+    if use_card:
+      agent_info = {
+          "card": {
+              "type": "A2A_AGENT_CARD",
+              "content": {
+                  "name": display_name,
+                  "description": "d",
+                  "version": "1.0",
+                  "url": "https://my-agent.com",
+                  "skills": [],
+                  "capabilities": {},
+                  "defaultInputModes": ["text"],
+                  "defaultOutputModes": ["text"],
+              },
+          }
+      }
+    else:
+      agent_info = {
+          "displayName": display_name,
+          "protocols": [{
+              "type": _ProtocolType.A2A_AGENT,
+              "interfaces": [{"url": "https://my-agent.com"}],
+          }],
+      }
+    mock_response = MagicMock()
+    mock_response.json.return_value = agent_info
+    registry._session.get.return_value = mock_response
+    registry._credentials.token = "token"
+    registry._credentials.refresh = MagicMock()
+
+    agent = registry.get_remote_a2a_agent("projects/p/locations/l/agents/a-1")
+
+    assert agent.name == expected
+
   def test_get_remote_a2a_agent_defaults(self, registry):
     mock_response = MagicMock()
     mock_response.json.return_value = {
