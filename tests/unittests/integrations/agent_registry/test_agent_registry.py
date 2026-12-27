@@ -902,6 +902,7 @@ class TestAgentRegistry:
           ("退款", "退款"),
           ("Café", "Café"),
           ("🚀", "a_1"),
+          ("☀\ufe0f", "a_1"),
       ],
   )
   def test_get_remote_a2a_agent_name(
