@@ -124,6 +124,8 @@ def _redact_secret(text: str, api_key: str | None) -> str:
 
 def validate_coordinates(latitude: float, longitude: float) -> bool:
   """Returns True if latitude and longitude are finite within WGS84 bounds."""
+  if isinstance(latitude, bool) or isinstance(longitude, bool):
+    return False
   if not (math.isfinite(latitude) and math.isfinite(longitude)):
     return False
   return -90.0 <= latitude <= 90.0 and -180.0 <= longitude <= 180.0
