@@ -48,7 +48,9 @@ from ..utils._genai_api_version import with_default_api_version as _with_default
 from ..utils._google_client_headers import get_tracking_headers
 from ..utils._google_client_headers import merge_tracking_headers
 from ..utils._google_client_headers import merge_tracking_http_options
+from ..utils._model_name_utils import is_gemini_major_or_newer as _is_gemini_major_or_newer
 from ..utils.context_utils import Aclosing
+from ..utils.model_name_utils import extract_model_name as _extract_model_name
 from ..utils.streaming_utils import StreamingResponseAggregator
 from ..utils.variant_utils import GoogleLLMVariant
 from ._capabilities import gemini_output_schema_and_tools
@@ -794,6 +796,12 @@ class Gemini(BaseLlm):
       # Using API key from Google AI Studio to call model doesn't support labels.
       if llm_request.config:
         llm_request.config.labels = None
+        if (
+            not self.use_interactions_api
+            and _mixes_server_side_and_function_tools(llm_request.config)
+            and not _is_gemini_1_or_2_model(llm_request.model)
+        ):
+          _enable_server_side_tool_invocations(llm_request.config)
 
       if llm_request.contents:
         for content in llm_request.contents:
@@ -983,6 +991,54 @@ Raw response:
 {resp.model_dump_json(exclude_none=True)}
 -----------------------------------------------------------
 """
+
+
+def _mixes_server_side_and_function_tools(
+    config: types.GenerateContentConfig,
+) -> bool:
+  """Whether the config declares both a built-in tool and a function tool."""
+  tools = [tool for tool in config.tools or [] if isinstance(tool, types.Tool)]
+  return any(tool.function_declarations for tool in tools) and any(
+      tool.google_search is not None
+      or tool.google_maps is not None
+      or tool.url_context is not None
+      or tool.file_search is not None
+      or tool.code_execution is not None
+      for tool in tools
+  )
+
+
+def _enable_server_side_tool_invocations(
+    config: types.GenerateContentConfig,
+) -> None:
+  """Sets tool_config.include_server_side_tool_invocations unless explicit."""
+  tool_config = config.tool_config
+  if isinstance(tool_config, Mapping):
+    if (
+        tool_config.get('include_server_side_tool_invocations') is not None
+        or tool_config.get('includeServerSideToolInvocations') is not None
+    ):
+      return
+    config.tool_config = {
+        **tool_config,
+        'include_server_side_tool_invocations': True,
+    }
+    return
+  resolved = tool_config or types.ToolConfig()
+  if resolved.include_server_side_tool_invocations is None:
+    config.tool_config = resolved.model_copy(
+        update={'include_server_side_tool_invocations': True}
+    )
+
+
+def _is_gemini_1_or_2_model(model: str | None) -> bool:
+  """Whether the model name is a Gemini name that is not Gemini 3 or later."""
+  if not model:
+    return False
+  model_name = _extract_model_name(model)
+  return model_name.startswith('gemini-') and not _is_gemini_major_or_newer(
+      model_name, 3
+  )
 
 
 def _remove_display_name_if_present(

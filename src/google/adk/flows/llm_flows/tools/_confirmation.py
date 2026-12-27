@@ -34,7 +34,7 @@ from ....tools.tool_context import ToolContext
 from ....utils._function_call_names import REQUEST_CONFIRMATION_FUNCTION_CALL_NAME
 from .._base_llm_processor import BaseLlmRequestProcessor
 from ..agent_transfer import _build_transfer_tool
-from ..agent_transfer import _get_transfer_targets
+from ..extensions import _agent_transfer
 
 if TYPE_CHECKING:
   from ....agents.llm_agent import LlmAgent
@@ -392,7 +392,7 @@ class _RequestConfirmationLlmRequestProcessor(BaseLlmRequestProcessor):
     from ....agents.llm_agent import LlmAgent
 
     if isinstance(agent, LlmAgent):
-      transfer_targets = _get_transfer_targets(agent)
+      transfer_targets = _agent_transfer.get_transfer_targets(agent)
       if transfer_targets:
         transfer_tool = _build_transfer_tool(transfer_targets)
         tools_dict[transfer_tool.name] = transfer_tool

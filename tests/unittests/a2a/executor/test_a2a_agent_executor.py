@@ -29,6 +29,8 @@ from a2a.types import TaskArtifactUpdateEvent
 from a2a.types import TaskStatusUpdateEvent
 from google.adk.a2a import _compat
 from google.adk.a2a.agent.interceptors.new_integration_extension import _NEW_A2A_ADK_INTEGRATION_EXTENSION
+from google.adk.a2a.converters.part_converter import A2APartToGenAIPartConverter
+from google.adk.a2a.converters.request_converter import A2ARequestToAgentRunRequestConverter
 from google.adk.a2a.converters.request_converter import AgentRunRequest
 from google.adk.a2a.executor import interceptors
 from google.adk.a2a.executor.a2a_agent_executor import A2aAgentExecutor
@@ -54,6 +56,8 @@ from google.adk.workflow import START
 from google.adk.workflow import Workflow
 from google.genai import types
 from google.genai.types import Content
+from google.genai.types import FunctionCall
+from google.genai.types import FunctionResponse
 from google.genai.types import Part
 import pytest
 
@@ -129,6 +133,37 @@ def _final_events(call_args_list):
   return [e for e in events if getattr(e, "final", False)]
 
 
+def _text_event(author, branch, *extra, scope=None):
+  return Event(
+      author=author,
+      invocation_id="inv",
+      branch=branch,
+      isolation_scope=scope,
+      content=Content(role="model", parts=[Part(text="kept"), *extra]),
+  )
+
+
+def _finish_event(author, branch, scope=None):
+  return Event(
+      author=author,
+      invocation_id="inv",
+      branch=branch,
+      isolation_scope=scope,
+      content=Content(
+          role="user",
+          parts=[
+              Part(
+                  function_response=FunctionResponse(
+                      id="fc",
+                      name="finish_task",
+                      response={"result": "Task completed."},
+                  )
+              )
+          ],
+      ),
+  )
+
+
 class TestA2aAgentExecutor:
   """Test suite for A2aAgentExecutor class."""
 
@@ -179,7 +214,7 @@ class TestA2aAgentExecutor:
     self.mock_request_converter.return_value = AgentRunRequest(
         user_id="test-user",
         session_id="test-session",
-        new_message=Mock(spec=Content),
+        new_message=Content(),
         run_config=RunConfig(),
     )
     # Mock session service
@@ -280,7 +315,7 @@ class TestA2aAgentExecutor:
     self.mock_request_converter.return_value = AgentRunRequest(
         user_id="test-user",
         session_id="test-session",
-        new_message=Mock(spec=Content),
+        new_message=Content(),
         run_config=RunConfig(),
     )
     mock_session = Mock()
@@ -345,7 +380,7 @@ class TestA2aAgentExecutor:
     self.mock_request_converter.return_value = AgentRunRequest(
         user_id="test-user",
         session_id="test-session",
-        new_message=Mock(spec=Content),
+        new_message=Content(),
         run_config=RunConfig(),
     )
 
@@ -408,7 +443,7 @@ class TestA2aAgentExecutor:
     run_args = AgentRunRequest(
         user_id="test-user",
         session_id=None,
-        new_message=Mock(spec=Content),
+        new_message=Content(),
         run_config=RunConfig(),
     )
 
@@ -436,7 +471,7 @@ class TestA2aAgentExecutor:
     run_args = AgentRunRequest(
         user_id="test-user",
         session_id="existing-session",
-        new_message=Mock(spec=Content),
+        new_message=Content(),
         run_config=RunConfig(),
     )
 
@@ -463,7 +498,7 @@ class TestA2aAgentExecutor:
     self.mock_event_converter.return_value = [Mock(spec=A2AEvent)]
     self.mock_request_converter.return_value = AgentRunRequest(
         user_id="test-user",
-        new_message=Mock(spec=Content),
+        new_message=Content(),
         run_config=RunConfig(),
     )
     prepared_session = Mock()
@@ -628,7 +663,7 @@ class TestA2aAgentExecutor:
     self.mock_request_converter.return_value = AgentRunRequest(
         user_id="test-user",
         session_id="test-session",
-        new_message=Mock(spec=Content),
+        new_message=Content(),
         run_config=RunConfig(),
     )
 
@@ -686,7 +721,7 @@ class TestA2aAgentExecutor:
     self.mock_request_converter.return_value = AgentRunRequest(
         user_id="test-user",
         session_id="test-session",
-        new_message=Mock(spec=Content),
+        new_message=Content(),
         run_config=RunConfig(),
     )
 
@@ -742,7 +777,7 @@ class TestA2aAgentExecutor:
     self.mock_request_converter.return_value = AgentRunRequest(
         user_id="test-user",
         session_id="test-session",
-        new_message=Mock(spec=Content),
+        new_message=Content(),
         run_config=RunConfig(),
     )
 
@@ -853,7 +888,7 @@ class TestA2aAgentExecutor:
       self.mock_request_converter.return_value = AgentRunRequest(
           user_id="test-user",
           session_id="test-session",
-          new_message=Mock(spec=Content),
+          new_message=Content(),
           run_config=RunConfig(),
       )
       self.mock_runner.session_service.get_session = AsyncMock(
@@ -948,7 +983,7 @@ class TestA2aAgentExecutor:
     self.mock_request_converter.return_value = AgentRunRequest(
         user_id="test-user",
         session_id="test-session",
-        new_message=Mock(spec=Content),
+        new_message=Content(),
         run_config=RunConfig(),
     )
 
@@ -1019,7 +1054,7 @@ class TestA2aAgentExecutor:
     self.mock_request_converter.return_value = AgentRunRequest(
         user_id="test-user",
         session_id="test-session",
-        new_message=Mock(spec=Content),
+        new_message=Content(),
         run_config=RunConfig(),
     )
 
@@ -1093,7 +1128,7 @@ class TestA2aAgentExecutor:
     self.mock_request_converter.return_value = AgentRunRequest(
         user_id="test-user",
         session_id="test-session",
-        new_message=Mock(spec=Content),
+        new_message=Content(),
         run_config=RunConfig(),
     )
 
@@ -1181,7 +1216,7 @@ class TestA2aAgentExecutor:
     self.mock_request_converter.return_value = AgentRunRequest(
         user_id="test-user",
         session_id="test-session",
-        new_message=Mock(spec=Content),
+        new_message=Content(),
         run_config=RunConfig(),
     )
 
@@ -1258,7 +1293,7 @@ class TestA2aAgentExecutor:
     self.mock_request_converter.return_value = AgentRunRequest(
         user_id="test-user",
         session_id="test-session",
-        new_message=Mock(spec=Content),
+        new_message=Content(),
         run_config=RunConfig(),
     )
 
@@ -1364,7 +1399,7 @@ class TestA2aAgentExecutor:
     self.mock_request_converter.return_value = AgentRunRequest(
         user_id="test-user",
         session_id="test-session",
-        new_message=Mock(spec=Content),
+        new_message=Content(),
         run_config=RunConfig(),
     )
 
@@ -1746,6 +1781,59 @@ class TestA2aAgentExecutor:
         e.status.state
         for e in _final_events(idle_queue.enqueue_event.call_args_list)
     ] == [_compat.TS_CANCELED]
+
+  @pytest.mark.asyncio
+  async def test_nested_run_id_finish_task_is_stripped(self):
+    """Drop a task-hop finish_task. Keep sibling text, lanes and the root."""
+    self.mock_request_converter.return_value = AgentRunRequest(
+        user_id="test-user",
+        session_id="test-session",
+        new_message=Content(),
+        run_config=RunConfig(),
+    )
+    mock_session = Mock()
+    mock_session.id = "test-session"
+    self.mock_runner.session_service.get_session = AsyncMock(
+        return_value=mock_session
+    )
+    self.mock_runner._new_invocation_context.return_value = Mock()
+    call = Part(
+        function_call=FunctionCall(
+            id="fc", name="finish_task", args={"result": "x"}
+        )
+    )
+    text = _text_event("inner", "inner@fc", scope="fc")
+    mixed = _text_event("inner", "inner@fc", call, scope="fc")
+    nested = _finish_event("inner", "inner@fc", "fc")
+    middle = _text_event("middle", None)
+    parallel = _finish_event("child", "par.child")
+    lane = _finish_event(
+        "worker_a", "worker_a@lane_a", "wf@1/fan@1/worker_a@lane_a"
+    )
+    root = _finish_event("reporter", None)
+
+    async def mock_run_async(**kwargs):
+      del kwargs
+      for item in (text, mixed, nested, middle, parallel, lane, root):
+        yield item
+
+    self.mock_runner.run_async = mock_run_async
+    self.mock_event_converter.return_value = []
+    await self.executor.execute(self.mock_context, self.mock_event_queue)
+    forwarded = [
+        item.args[0] for item in self.mock_event_converter.call_args_list
+    ]
+    assert [event.author for event in forwarded] == [
+        "inner",
+        "inner",
+        "middle",
+        "child",
+        "worker_a",
+        "reporter",
+    ]
+    assert forwarded[1].get_function_calls() == []
+    assert forwarded[1].content.parts[0].text == "kept"
+    assert mixed.get_function_calls()
 
 
 # Tests for runs that emit an error event and then keep going: the task fails
@@ -2161,3 +2249,82 @@ async def test_artifact_saved_by_agent_callback_is_published(
   assert events[-1].status.state == _compat.TS_COMPLETED
   assert "quarterly numbers" in _artifact_texts(events)
   assert "Report is ready." in _artifact_texts(events)
+
+
+# Tests for parts a caller may not contribute to the user message.
+
+_INVALID_PARAMS_ERROR = type(_compat.make_invalid_params_error(""))
+
+
+def _converter_returning(
+    *parts: Part,
+) -> A2ARequestToAgentRunRequestConverter:
+  """A custom request converter that puts the given parts in the message."""
+
+  def convert(
+      context: RequestContext, part_converter: A2APartToGenAIPartConverter
+  ) -> AgentRunRequest:
+    del part_converter  # Unused.
+    return AgentRunRequest(
+        user_id="test-user",
+        session_id=context.context_id,
+        new_message=types.Content(role="user", parts=list(parts)),
+        run_config=RunConfig(),
+    )
+
+  return convert
+
+
+@_EXECUTOR_VERSIONS
+@pytest.mark.asyncio
+async def test_model_only_parts_from_custom_request_converter_are_removed(
+    force_new_version: bool,
+) -> None:
+  agent = _agent("root", _text_response("done"))
+  config = A2aAgentExecutorConfig(
+      request_converter=_converter_returning(
+          Part(text="hello"),
+          Part(text="hidden", thought=True),
+          Part(thought_signature=b"sig"),
+          Part(
+              executable_code=types.ExecutableCode(
+                  code="print(1)", language="PYTHON"
+              )
+          ),
+      )
+  )
+
+  await _execute(
+      force_new_version=force_new_version, agent=agent, config=config
+  )
+
+  user_parts = []
+  for content in agent.model.requests[-1].contents:
+    if content.role == "user":
+      user_parts.extend(content.parts)
+  assert len(user_parts) == 2
+  assert user_parts[0].text == "hello"
+  assert "print(1)" in user_parts[1].text
+  assert not any(part.thought or part.executable_code for part in user_parts)
+
+
+@_EXECUTOR_VERSIONS
+@pytest.mark.asyncio
+async def test_function_call_from_request_converter_is_invalid_params(
+    force_new_version: bool,
+) -> None:
+  agent = _agent("root", _text_response("done"))
+  config = A2aAgentExecutorConfig(
+      request_converter=_converter_returning(
+          Part.from_function_call(name="delete_all", args={})
+      )
+  )
+
+  with pytest.raises(
+      _INVALID_PARAMS_ERROR, match="cannot contain a function call"
+  ):
+    await _execute(
+        force_new_version=force_new_version, agent=agent, config=config
+    )
+
+  assert not agent.model.requests

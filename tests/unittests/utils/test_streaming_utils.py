@@ -300,6 +300,8 @@ class TestStreamingResponseAggregator:
           ("grounding_progressive", True, "grounding"),
           ("citation_default", False, "citation"),
           ("citation_progressive", True, "citation"),
+          ("url_context_default", False, "url_context"),
+          ("url_context_progressive", True, "url_context"),
       ],
   )
   async def test_close_preserves_metadata(
@@ -367,6 +369,33 @@ class TestStreamingResponseAggregator:
               )
           ]
       )
+    elif metadata_type == "url_context":
+      metadata = types.UrlContextMetadata(
+          url_metadata=[
+              types.UrlMetadata(
+                  retrieved_url="https://example.com/page",
+                  url_retrieval_status=(
+                      types.UrlRetrievalStatus.URL_RETRIEVAL_STATUS_SUCCESS
+                  ),
+              )
+          ]
+      )
+      response1 = types.GenerateContentResponse(
+          candidates=[
+              types.Candidate(
+                  content=types.Content(parts=[types.Part(text="The page ")]),
+                  url_context_metadata=metadata,
+              )
+          ]
+      )
+      response2 = types.GenerateContentResponse(
+          candidates=[
+              types.Candidate(
+                  content=types.Content(parts=[types.Part(text="says hi.")]),
+                  finish_reason=types.FinishReason.STOP,
+              )
+          ]
+      )
 
     async def run_test():
       async for _ in aggregator.process_response(response1):
@@ -385,13 +414,12 @@ class TestStreamingResponseAggregator:
       elif metadata_type == "citation":
         assert closed_response.citation_metadata is not None
         assert len(closed_response.citation_metadata.citations) == 1
+      elif metadata_type == "url_context":
+        assert closed_response.url_context_metadata == metadata
 
-    if use_progressive_sse:
-      with temporary_feature_override(
-          FeatureName.PROGRESSIVE_SSE_STREAMING, True
-      ):
-        await run_test()
-    else:
+    with temporary_feature_override(
+        FeatureName.PROGRESSIVE_SSE_STREAMING, use_progressive_sse
+    ):
       await run_test()
 
   @pytest.mark.asyncio
@@ -586,6 +614,67 @@ class TestStreamingResponseAggregator:
       ]
       assert merged_events, "expected a merged non-partial text event"
       assert merged_events[0].model_version == "gemini-test-2.0"
+
+  @pytest.mark.asyncio
+  @pytest.mark.parametrize("metadata_on_first_chunk", [True, False])
+  async def test_non_progressive_merged_yield_preserves_url_context_metadata(
+      self, metadata_on_first_chunk
+  ):
+    """The non-progressive merged text event keeps url_context_metadata."""
+    metadata = types.UrlContextMetadata(
+        url_metadata=[
+            types.UrlMetadata(
+                retrieved_url="https://example.com/page",
+                url_retrieval_status=(
+                    types.UrlRetrievalStatus.URL_RETRIEVAL_STATUS_PAYWALL
+                ),
+            )
+        ]
+    )
+    with temporary_feature_override(
+        FeatureName.PROGRESSIVE_SSE_STREAMING, False
+    ):
+      aggregator = streaming_utils.StreamingResponseAggregator()
+      response1 = types.GenerateContentResponse(
+          candidates=[
+              types.Candidate(
+                  content=types.Content(
+                      parts=[types.Part(text="Hello World!")]
+                  ),
+                  url_context_metadata=(
+                      metadata if metadata_on_first_chunk else None
+                  ),
+              )
+          ],
+      )
+      response2 = types.GenerateContentResponse(
+          candidates=[
+              types.Candidate(
+                  content=types.Content(parts=[]),
+                  finish_reason=types.FinishReason.STOP,
+                  url_context_metadata=(
+                      None if metadata_on_first_chunk else metadata
+                  ),
+              )
+          ],
+      )
+
+      results = []
+      async for r in aggregator.process_response(response1):
+        results.append(r)
+      async for r in aggregator.process_response(response2):
+        results.append(r)
+
+      merged_events = [
+          r
+          for r in results
+          if r.content
+          and r.content.parts
+          and r.content.parts[0].text == "Hello World!"
+          and not r.partial
+      ]
+      assert merged_events, "expected a merged non-partial text event"
+      assert merged_events[0].url_context_metadata == metadata
 
   @pytest.mark.asyncio
   async def test_progressive_close_deduplicates_function_calls(self):

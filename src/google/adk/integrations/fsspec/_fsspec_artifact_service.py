@@ -18,8 +18,10 @@ from __future__ import annotations
 
 import asyncio
 import calendar
+from collections.abc import Iterator
 from collections.abc import Mapping
 import datetime
+import errno
 import logging
 import mimetypes
 from typing import Any
@@ -56,6 +58,10 @@ logger = logging.getLogger("google_adk." + __name__)
 _USER_NAMESPACE_PREFIX = "user:"
 _USER_NAMESPACE_SEGMENT = "user"
 _MAX_SAVE_VERSION_ATTEMPTS = 10
+# Backends with real directories, where a version file and a nested artifact's
+# directory can share a path. Object stores are flat: "a/0" can be an object
+# and a prefix at once.
+_HIERARCHICAL_PROTOCOLS = frozenset({"file", "local", "memory"})
 # GcsArtifactService.get_signed_url's default.
 _DEFAULT_SIGNED_URL_EXPIRATION = datetime.timedelta(hours=1)
 
@@ -185,7 +191,13 @@ class FsspecArtifactService(BaseArtifactService):
   ``file_data`` URI references, and non-empty ``custom_metadata`` are rejected
   with ``InputValidationError``, ``inline_data.display_name`` is not persisted,
   and empty (``0``-byte) payloads with no stored content type load as ``None``
-  so session-rewind tombstones work without object metadata.
+  so session-rewind tombstones work without object metadata. On the ``file``,
+  ``local`` and ``memory`` protocols, an artifact cannot share a prefix with a
+  nested artifact whose next path segment is a numeric version (for example
+  ``report`` and ``report/0``), because the version file and the nested
+  directory map to the same path; conflicting saves raise
+  ``InputValidationError``. Other hierarchical backends (such as ``sftp`` and
+  ``hdfs``) skip this check and surface the raw filesystem error.
 
   S3 (``s3fs``) also stores content type and custom metadata. Its
   ``custom_metadata`` keys come back lowercased with ``_`` turned into ``-``.
@@ -270,6 +282,9 @@ class FsspecArtifactService(BaseArtifactService):
     # "/" root becomes "" so that joined paths stay absolute ("/app/...").
     self._root: str = str(root).rstrip("/")
     self._backend_adapter: _BackendAdapter = _BackendAdapter.for_filesystem(fs)
+    self._hierarchical: bool = not _HIERARCHICAL_PROTOCOLS.isdisjoint(
+        _fs_protocols(fs)
+    )
 
   def _canonical_uri(self, key: str) -> str:
     """Returns the canonical URI for ``key``, preserving ``base_url`` scheme."""
@@ -314,6 +329,33 @@ class FsspecArtifactService(BaseArtifactService):
     _validate_filename(filename)
     scope = self._scope_path(app_name, user_id, session_id, filename)
     return f"{scope}/{filename}"
+
+  def _path_type(self, path: str) -> str | None:
+    """Returns the fsspec entry type for ``path``, or ``None`` if absent."""
+    self._fs.invalidate_cache(path)
+    try:
+      info = self._fs.info(path)
+    except (FileNotFoundError, NotADirectoryError):
+      return None
+    return str(info.get("type", "file"))
+
+  def _artifact_ancestors(
+      self, artifact_path: str, filename: str
+  ) -> Iterator[str]:
+    """Yields ``artifact_path`` and its filename ancestors, deepest first."""
+    scope = artifact_path.removesuffix(f"/{filename}")
+    scope_prefix = str(self._fs._strip_protocol(scope)).rstrip("/") + "/"
+    path = str(self._fs._strip_protocol(artifact_path)).rstrip("/")
+    while path.startswith(scope_prefix) and len(path) > len(scope_prefix):
+      yield path
+      path, _, _ = path.rpartition("/")
+
+  def _has_file_ancestor(self, artifact_path: str, filename: str) -> bool:
+    """Returns True if ``artifact_path`` or a filename ancestor is a file."""
+    return any(
+        self._path_type(path) == "file"
+        for path in self._artifact_ancestors(artifact_path, filename)
+    )
 
   def _find_detail(self, path: str) -> dict[str, Mapping[str, Any]]:
     """Returns file detail mappings under ``path``, keyed by relative path."""
@@ -445,11 +487,51 @@ class FsspecArtifactService(BaseArtifactService):
         self._backend_adapter.create_object(
             key, data, content_type=content_type, metadata=blob_metadata
         )
-      except FileExistsError:
+      except (
+          FileExistsError,
+          IsADirectoryError,
+          NotADirectoryError,
+          PermissionError,
+      ) as exc:
+        if self._hierarchical:
+          if self._path_type(key) == "directory":
+            raise InputValidationError(
+                f"Artifact name {filename!r} conflicts with an existing nested"
+                " artifact on this filesystem."
+            ) from exc
+          if self._has_file_ancestor(artifact_path, filename):
+            raise InputValidationError(
+                f"Artifact name {filename!r} conflicts with an existing"
+                " artifact on this filesystem."
+            ) from exc
+        if not isinstance(exc, FileExistsError):
+          raise
         attempts_left -= 1
         if not attempts_left:
           raise
         version += 1
+        continue
+      except OSError as exc:
+        # A concurrent delete_artifact may prune the empty artifact directory
+        # between makedirs() and open(key, "xb") (raising FileNotFoundError on
+        # Linux or EINVAL on macOS). Retry if the parent directory disappeared
+        # (or was concurrently recreated as a directory). Windows also raises
+        # FileNotFoundError when an ancestor is a file, so check that first.
+        if not self._hierarchical or not (
+            isinstance(exc, FileNotFoundError)
+            or exc.errno in (errno.ENOENT, errno.EINVAL)
+        ):
+          raise
+        if self._has_file_ancestor(artifact_path, filename):
+          raise InputValidationError(
+              f"Artifact name {filename!r} conflicts with an existing"
+              " artifact on this filesystem."
+          ) from exc
+        if self._path_type(artifact_path) not in (None, "directory"):
+          raise
+        attempts_left -= 1
+        if not attempts_left:
+          raise
         continue
       self._fs.invalidate_cache(artifact_path)
       self._fs.invalidate_cache(key)
@@ -589,6 +671,15 @@ class FsspecArtifactService(BaseArtifactService):
         self._delete_artifact, app_name, user_id, session_id, filename
     )
 
+  def _prune_empty_dirs(self, artifact_path: str, filename: str) -> None:
+    """Removes empty directories a delete leaves on hierarchical filesystems."""
+    for path in self._artifact_ancestors(artifact_path, filename):
+      try:
+        self._fs.rmdir(path)
+      except (NotImplementedError, OSError):
+        break
+      self._fs.invalidate_cache(path)
+
   def _delete_artifact(
       self,
       app_name: str,
@@ -604,6 +695,8 @@ class FsspecArtifactService(BaseArtifactService):
       except (FileNotFoundError, NotADirectoryError):
         pass
       self._fs.invalidate_cache(key)
+    if self._hierarchical:
+      self._prune_empty_dirs(artifact_path, filename)
     self._fs.invalidate_cache(artifact_path)
 
   @override

@@ -551,6 +551,11 @@ class TestGoogleApiToOpenApiConverter:
           ("/calendars/events", []),
           # Mixed path
           ("/users/{userId}/calendars/default", ["userId"]),
+          # Custom method, with a verb after the last parameter
+          (
+              "/v1/projects/{projectsId}/topics/{topicsId}:publish",
+              ["projectsId", "topicsId"],
+          ),
       ],
   )
   def test_extract_path_parameters(self, converter, path, expected_params):
@@ -592,6 +597,32 @@ class TestGoogleApiToOpenApiConverter:
     # Check all expected attributes
     for key, value in expected_result.items():
       assert converted[key] == value
+
+  def test_convert_operation_keeps_path_parameter_metadata(self, converter):
+    """Test that path parameters keep their discovery description and type."""
+    operation = converter._convert_operation(
+        {
+            "parameters": {
+                "sheetId": {
+                    "type": "integer",
+                    "format": "int32",
+                    "description": "The ID of the sheet to copy.",
+                    "location": "path",
+                    "required": True,
+                }
+            }
+        },
+        ["spreadsheetsId", "sheetId"],
+    )
+
+    undocumented, documented = operation["parameters"]
+    assert undocumented["name"] == "spreadsheetsId"
+    assert undocumented["in"] == "path"
+    assert undocumented["schema"]["type"] == "string"
+    assert documented["name"] == "sheetId"
+    assert documented["in"] == "path"
+    assert documented["description"] == "The ID of the sheet to copy."
+    assert documented["schema"] == {"type": "integer", "format": "int32"}
 
   def test_convert(self, converter_with_patched_build):
     """Test the complete conversion process."""

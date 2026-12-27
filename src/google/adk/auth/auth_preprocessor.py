@@ -29,8 +29,6 @@ from ..flows.llm_flows.tools._functions import handle_function_calls_async
 from ..models.llm_request import LlmRequest
 from ..sessions.state import State
 from ..utils._function_call_names import REQUEST_EUC_FUNCTION_CALL_NAME
-from ._auth_resume import find_requested_auth_configs
-from ._auth_resume import store_auth_response
 
 # Prefix used by toolset auth credential IDs.
 # Auth requests with this prefix are for toolset authentication (before tool
@@ -63,6 +61,10 @@ async def _store_auth_and_collect_resume_targets(
   Returns:
     Set of original function call IDs to resume.
   """
+  # Deferred so an LlmAgent's first turn skips the OAuth stack.
+  from ._auth_resume import find_requested_auth_configs
+  from ._auth_resume import store_auth_response
+
   requested_by_id = find_requested_auth_configs(events, auth_fc_ids)
 
   authorized_keys: set[str] = set()

@@ -76,6 +76,7 @@ This directory contains specific developer guides for the ADK Python implementat
 * [DaytonaEnvironment](integrations/daytona/daytona_environment/index.md) - Running agent code in a Daytona hosted sandbox instead of on your machine.
 * [E2BEnvironment](integrations/e2b/e2b_environment/index.md) - Running agent code in an E2B hosted sandbox, and what happens when the sandbox expires.
 * [FirestoreSessionService](integrations/firestore/firestore_session_service/index.md) - A durable multi-process session store built on Firestore documents and transactions.
+* [FsspecArtifactService](integrations/fsspec/fsspec_artifact_service/index.md) - Storing artifacts in Cloud Storage or Amazon S3 through one fsspec-backed service, chosen by URL.
 * [GCSToolset and GCSAdminToolset](integrations/gcs/gcs_toolset/index.md) - Giving an agent access to Cloud Storage objects and buckets, read-only until you say otherwise.
 * [GroundingPlugin](integrations/discovery_engine/grounding_plugin/index.md) - Verifying model responses against registered facts with the CheckGrounding API and attaching citations.
 * [LangchainTool](integrations/langchain/langchain_tool/index.md) - Wrapping a LangChain tool so an ADK agent can call it.
@@ -124,6 +125,7 @@ This directory contains specific developer guides for the ADK Python implementat
 * [ReflectAndRetryModelPlugin](plugins/reflect_retry_model_plugin/index.md) - Self-healing, concurrent-safe error recovery for model failures.
 * [ReflectAndRetryToolPlugin](plugins/reflect_retry_tool_plugin/index.md) - Self-healing, concurrent-safe error recovery for tool failures.
 * [ToolCallIntegrityPlugin](plugins/tool_call_integrity_plugin/index.md) - Optional HMAC integrity check for stored function call arguments.
+* [ToolOutputClippingPlugin](plugins/tool_output_clipping_plugin/index.md) - Clipping oversized tool outputs in `after_tool_callback` with optional offload to `ArtifactService`.
 
 ### Runners
 * [Runner and InMemoryRunner](runners/runner/index.md) - Managing session lifecycles, state resolution, and streaming agent execution events.

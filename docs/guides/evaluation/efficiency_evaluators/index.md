@@ -139,6 +139,14 @@ recovered afterwards: an event is stamped when it is constructed, which for a
 model call is before the request is even sent, so a span between event
 timestamps would omit the last call entirely.
 
+**Where the time went.** Alongside the total, `invocation_duration_v1` splits
+each turn into model time (awaiting a model), tool time (inside tools) and
+framework time (the rest of the turn, which is ADK's own work). The three add
+up to the total. Time a tool spends awaiting a model, as an `AgentTool` does,
+counts as model time rather than tool time. `adk eval` prints the split under
+`Duration breakdown:` with the overall metrics, and next to each invocation's
+duration.
+
 ## How values are aggregated
 
 Each metric is computed **per invocation** (per conversation turn). The overall
@@ -182,10 +190,9 @@ thresholds. Setting a threshold on an efficiency metric raises an error
 
 ## Limitations
 
-* **`adk web` reporting:** The web UI `run_eval` path does not automatically
-  inject efficiency metrics, and the Dev UI does not yet render the
-  `INFORMATIONAL` badge. Use the CLI (`adk eval`) or `AgentEvaluator` in Python
-  tests.
+* **`adk web` reporting:** Evals started from the Dev UI report the efficiency
+  metrics, as `adk eval` does, but the Dev UI does not yet render the
+  `INFORMATIONAL` badge.
 * **Backend metadata support:** `token_usage_v1` relies on the model backend
   providing usage metadata. Backends that do not return usage metadata yield
   `n/a`. Similarly, models without reasoning capabilities will not report
@@ -211,9 +218,6 @@ thresholds. Setting a threshold on an efficiency metric raises an error
 * **Duration is a single sample:** `invocation_duration_v1` reports one measurement per
   turn, with no repetition to average out backend variance. Compare
   distributions across several runs rather than two individual numbers.
-* **No timing breakdown yet:** `invocation_duration_v1` reports the total only. Splitting
-  it into model time, tool time and framework overhead — which is what tells
-  you whether ADK itself is the cost — is follow-up work.
 * **Observational only:** Threshold-based gating (e.g. failing a CI build when
   token spend exceeds a budget) is not currently supported.
 

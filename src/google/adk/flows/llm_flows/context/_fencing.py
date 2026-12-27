@@ -77,14 +77,14 @@ TOOL_DESCRIPTION_PREAMBLE = (
 # With a static instruction present, the dynamic one has to ride in `contents`
 # to keep the static prefix byte-stable for context caching, and
 # `types.Content` has no system role -- so it arrives looking like user speech.
-_INSTRUCTION_BEGIN = '<<<BEGIN_SYSTEM_INSTRUCTION>>>'
-_INSTRUCTION_END = '<<<END_SYSTEM_INSTRUCTION>>>'
+INSTRUCTION_BEGIN = '<<<BEGIN_SYSTEM_INSTRUCTION>>>'
+INSTRUCTION_END = '<<<END_SYSTEM_INSTRUCTION>>>'
 
 
 def elide_system_instruction_markers(text: str) -> str:
   """Removes system instruction markers from text."""
-  return text.replace(_INSTRUCTION_BEGIN, QUOTED_CONTENT_ELIDED).replace(
-      _INSTRUCTION_END, QUOTED_CONTENT_ELIDED
+  return text.replace(INSTRUCTION_BEGIN, QUOTED_CONTENT_ELIDED).replace(
+      INSTRUCTION_END, QUOTED_CONTENT_ELIDED
   )
 
 
@@ -269,7 +269,7 @@ def _elide_relayed_part_markers(part: types.Part) -> types.Part:
   return elided
 
 
-def _is_other_agent_reply(current_agent_name: str, event: Event) -> bool:
+def is_other_agent_reply(current_agent_name: str, event: Event) -> bool:
   """Whether the event is a reply from another agent."""
   # In live/bidi mode, all events from any agents, including the current
   # agent, will be marked as other agent's reply. When agent transfers,
@@ -446,3 +446,7 @@ def _present_other_agent_message(
       ),
       branch=event.branch,
   )
+
+
+# Temporary backward-compatibility alias; remove once callers migrate.
+_is_other_agent_reply = is_other_agent_reply

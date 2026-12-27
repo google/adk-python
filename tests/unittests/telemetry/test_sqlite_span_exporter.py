@@ -14,9 +14,12 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
+import contextlib
 import json
 from pathlib import Path
 import sqlite3
+import threading
 
 from google.adk.telemetry.sqlite_span_exporter import _apply_migrations
 from google.adk.telemetry.sqlite_span_exporter import SqliteSpanExporter
@@ -25,6 +28,7 @@ from opentelemetry.sdk.trace import ReadableSpan
 from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export import SpanExportResult
+from opentelemetry.trace import Link
 from opentelemetry.trace import SpanContext
 from opentelemetry.trace import SpanKind
 from opentelemetry.trace import Status
@@ -44,6 +48,7 @@ def _create_span(
     kind: SpanKind = SpanKind.INTERNAL,
     start_time: int = 1000,
     end_time: int = 2000,
+    links: list[Link] | None = None,
 ) -> ReadableSpan:
   """Helper to create ReadableSpan instances for testing."""
   context = SpanContext(
@@ -72,7 +77,26 @@ def _create_span(
       attributes=attributes or {},
       start_time=start_time,
       end_time=end_time,
+      links=links or [],
   )
+
+
+def _create_legacy_database(
+    db_path: str, *, extra_columns: str = "", user_version: int = 0
+) -> None:
+  """Creates a spans table without `links_json`, holding one 'legacy' row."""
+  with contextlib.closing(sqlite3.connect(db_path)) as conn, conn:
+    conn.execute(
+        "CREATE TABLE spans (span_id TEXT PRIMARY KEY, trace_id TEXT NOT NULL,"
+        " parent_span_id TEXT, name TEXT NOT NULL, start_time_unix_nano"
+        " INTEGER, end_time_unix_nano INTEGER, session_id TEXT, invocation_id"
+        f" TEXT, attributes_json TEXT{extra_columns})"
+    )
+    conn.execute(
+        "INSERT INTO spans (span_id, trace_id, name, session_id)"
+        " VALUES ('111', '222', 'legacy', 'session')"
+    )
+    conn.execute(f"PRAGMA user_version = {user_version}")
 
 
 def test_export_single_span_returns_success(tmp_path):
@@ -652,6 +676,261 @@ def test_get_spans_ordered_by_start_time(tmp_path):
   assert result[2].context.span_id == 0x300
 
 
+@pytest.mark.parametrize("is_remote,trace_flags", [(False, 0), (True, 1)])
+def test_links_survive_exporter_restart(tmp_path, is_remote, trace_flags):
+  db_path = str(tmp_path / "spans.db")
+  linked_context = SpanContext(
+      trace_id=0x123456789ABCDEF0123456789ABCDEF0,
+      span_id=0x123456789ABCDEF0,
+      is_remote=is_remote,
+      trace_flags=TraceFlags(trace_flags),
+      trace_state=TraceState([("vendor", "value"), ("other", "state")]),
+  )
+  other_context = SpanContext(
+      trace_id=0xABC,
+      span_id=0xDEF,
+      is_remote=False,
+      trace_flags=TraceFlags(0),
+  )
+  links = [
+      Link(linked_context, {"source": "café", "attempts": 2, "ids": [1, 2]}),
+      Link(other_context),
+  ]
+  provider = TracerProvider()
+  provider.add_span_processor(
+      SimpleSpanProcessor(SqliteSpanExporter(db_path=db_path))
+  )
+  with provider.get_tracer(__name__).start_as_current_span(
+      "linked-operation",
+      attributes={"gcp.vertex.agent.session_id": "linked-session"},
+      links=links,
+  ):
+    pass
+  provider.shutdown()
+
+  reopened = SqliteSpanExporter(db_path=db_path)
+  try:
+    spans = reopened.get_all_spans_for_session("linked-session")
+  finally:
+    reopened.shutdown()
+
+  assert len(spans) == 1
+  assert len(spans[0].links) == 2
+  restored, other = spans[0].links
+  assert restored.context == linked_context
+  assert restored.attributes["source"] == "café"
+  assert restored.attributes["attempts"] == 2
+  assert list(restored.attributes["ids"]) == [1, 2]
+  assert other.context == other_context
+  assert not other.attributes
+
+
+@pytest.mark.parametrize("initializers", [1, 2])
+@pytest.mark.parametrize(
+    "extra_columns,user_version",
+    [
+        ("", 0),
+        (", kind TEXT NOT NULL DEFAULT 'INTERNAL'", 2),
+        (
+            (
+                ", kind TEXT NOT NULL DEFAULT 'INTERNAL', status_code TEXT,"
+                " status_description TEXT, events_json TEXT"
+            ),
+            3,
+        ),
+    ],
+)
+def test_legacy_database_retains_spans_and_accepts_links(
+    tmp_path, initializers, extra_columns, user_version
+):
+  """Opening an old database preserves its rows, including concurrent opens."""
+  db_path = str(tmp_path / "spans.db")
+  _create_legacy_database(
+      db_path, extra_columns=extra_columns, user_version=user_version
+  )
+  barrier = threading.Barrier(initializers)
+  link = Link(
+      SpanContext(
+          trace_id=0x333,
+          span_id=0x444,
+          is_remote=True,
+          trace_flags=TraceFlags(1),
+      )
+  )
+
+  def open_database(_: int) -> None:
+    barrier.wait(timeout=10)
+    exporter = SqliteSpanExporter(db_path=db_path)
+    exporter.shutdown()
+
+  with ThreadPoolExecutor(max_workers=initializers) as pool:
+    list(pool.map(open_database, range(initializers)))
+  exporter = SqliteSpanExporter(db_path=db_path)
+  try:
+    result = exporter.export([
+        _create_span(
+            name="new",
+            attributes={"gcp.vertex.agent.session_id": "session"},
+            links=[link],
+        )
+    ])
+    spans = exporter.get_all_spans_for_session("session")
+  finally:
+    exporter.shutdown()
+
+  assert result == SpanExportResult.SUCCESS
+  by_name = {span.name: span for span in spans}
+  assert set(by_name) == {"legacy", "new"}
+  assert not by_name["legacy"].links
+  assert len(by_name["new"].links) == 1
+  assert by_name["new"].links[0].context == link.context
+  with contextlib.closing(sqlite3.connect(db_path)) as conn:
+    assert conn.execute("PRAGMA user_version").fetchone()[0] == 4
+
+
+def test_row_written_without_links_column_reads_back_without_links(
+    tmp_path,
+):
+  db_path = str(tmp_path / "spans.db")
+  _create_legacy_database(db_path)
+  exporter = SqliteSpanExporter(db_path=db_path)
+  with contextlib.closing(sqlite3.connect(db_path)) as conn, conn:
+    conn.execute(
+        "INSERT INTO spans (span_id, trace_id, name, session_id)"
+        " VALUES ('333', '222', 'old-writer', 'session')"
+    )
+
+  try:
+    spans = exporter.get_all_spans_for_session("session")
+  finally:
+    exporter.shutdown()
+
+  by_name = {span.name: span for span in spans}
+  assert "old-writer" in by_name
+  assert not by_name["old-writer"].links
+
+
+@pytest.mark.parametrize("links", [None, []])
+def test_span_without_links_survives_restart(tmp_path, links):
+  db_path = str(tmp_path / "spans.db")
+  exporter = SqliteSpanExporter(db_path=db_path)
+  result = exporter.export([
+      _create_span(
+          attributes={"gcp.vertex.agent.session_id": "session"}, links=links
+      )
+  ])
+  exporter.shutdown()
+
+  reopened = SqliteSpanExporter(db_path=db_path)
+  try:
+    spans = reopened.get_all_spans_for_session("session")
+  finally:
+    reopened.shutdown()
+
+  assert result == SpanExportResult.SUCCESS
+  assert len(spans) == 1
+  assert not spans[0].links
+
+
+@pytest.mark.parametrize(
+    "links_json",
+    [
+        "not json",
+        "{}",
+        "null",
+        "[null, {}]",
+        (
+            '[{"trace_id": "1", "span_id": "2", "is_remote": false,'
+            ' "trace_flags": 0, "trace_state": null, "attributes": null}]'
+        ),
+        (
+            '[{"trace_id": "1", "span_id": "2", "is_remote": false,'
+            ' "trace_flags": 0, "trace_state": 5, "attributes": null}]'
+        ),
+        (
+            '[{"trace_id": "1", "span_id": "2", "is_remote": false,'
+            ' "trace_flags": Infinity, "trace_state": "", "attributes": null}]'
+        ),
+    ],
+)
+def test_invalid_links_do_not_prevent_loading_span(tmp_path, links_json):
+  db_path = str(tmp_path / "spans.db")
+  exporter = SqliteSpanExporter(db_path=db_path)
+  try:
+    with contextlib.closing(sqlite3.connect(db_path)) as conn, conn:
+      conn.execute(
+          "INSERT INTO spans (span_id, trace_id, name, session_id, links_json)"
+          " VALUES ('111', '222', 'readable', 'session', ?)",
+          (links_json,),
+      )
+    spans = exporter.get_all_spans_for_session("session")
+  finally:
+    exporter.shutdown()
+
+  assert len(spans) == 1
+  assert spans[0].name == "readable"
+  assert not spans[0].links
+
+
+@pytest.mark.parametrize("attributes", ["x", 1, [1, 2]])
+def test_stored_link_with_non_mapping_attributes_loads_without_attributes(
+    tmp_path, attributes
+):
+  db_path = str(tmp_path / "spans.db")
+  links_json = json.dumps([{
+      "trace_id": format(0x333, "032x"),
+      "span_id": format(0x444, "016x"),
+      "is_remote": True,
+      "trace_flags": 1,
+      "trace_state": "",
+      "attributes": attributes,
+  }])
+  exporter = SqliteSpanExporter(db_path=db_path)
+  try:
+    with contextlib.closing(sqlite3.connect(db_path)) as conn, conn:
+      conn.execute(
+          "INSERT INTO spans (span_id, trace_id, name, session_id, links_json)"
+          " VALUES ('111', '222', 'readable', 'session', ?)",
+          (links_json,),
+      )
+    spans = exporter.get_all_spans_for_session("session")
+  finally:
+    exporter.shutdown()
+
+  assert len(spans) == 1
+  assert len(spans[0].links) == 1
+  assert spans[0].links[0].context.span_id == 0x444
+  assert spans[0].links[0].attributes is None
+
+
+def test_unserializable_link_does_not_fail_export(tmp_path):
+  db_path = str(tmp_path / "spans.db")
+  bad_link = Link(
+      SpanContext(trace_id=0x333, span_id=0x444, is_remote=False),
+      attributes="x",  # dict("x") raises ValueError.
+  )
+  exporter = SqliteSpanExporter(db_path=db_path)
+  try:
+    result = exporter.export([
+        _create_span(
+            span_id=0x100,
+            attributes={"gcp.vertex.agent.session_id": "session"},
+            links=[bad_link],
+        ),
+        _create_span(
+            span_id=0x200,
+            attributes={"gcp.vertex.agent.session_id": "session"},
+        ),
+    ])
+    spans = exporter.get_all_spans_for_session("session")
+  finally:
+    exporter.shutdown()
+
+  assert result == SpanExportResult.SUCCESS
+  assert {span.context.span_id for span in spans} == {0x100, 0x200}
+  assert all(not span.links for span in spans)
+
+
 def test_round_trip_preserves_error_status_and_events(tmp_path):
   exporter = SqliteSpanExporter(db_path=str(tmp_path / "test.db"))
   context = SpanContext(
@@ -787,12 +1066,13 @@ def test_database_from_older_version_gains_the_new_columns(
     exporter.shutdown()
 
   with sqlite3.connect(db_path) as conn:
-    assert conn.execute("PRAGMA user_version").fetchone()[0] == 3
-    assert _column_names(conn, "spans")[-4:] == [
+    assert conn.execute("PRAGMA user_version").fetchone()[0] == 4
+    assert _column_names(conn, "spans")[-5:] == [
         "kind",
         "status_code",
         "status_description",
         "events_json",
+        "links_json",
     ]
 
 

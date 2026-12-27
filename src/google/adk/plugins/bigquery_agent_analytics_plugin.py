@@ -101,6 +101,7 @@ except ImportError as e:
 
   raise missing_extra("pyarrow", "bigquery-analytics") from e
 
+from . import _callback_helpers
 from ..agents.base_agent import BaseAgent
 from ..agents.callback_context import CallbackContext
 from ..models.llm_request import LlmRequest
@@ -108,6 +109,7 @@ from ..models.llm_response import LlmResponse
 from ..platform.thread import create_thread
 from ..tools.base_tool import BaseTool
 from ..tools.tool_context import ToolContext
+from ..utils._function_call_names import OAUTH_CREDENTIAL_STATE_PREFIX as _OAUTH_CREDENTIAL_STATE_PREFIX
 from ..utils._function_call_names import REQUEST_CONFIRMATION_FUNCTION_CALL_NAME
 from ..utils._function_call_names import REQUEST_EUC_FUNCTION_CALL_NAME
 from ..utils._function_call_names import REQUEST_INPUT_FUNCTION_CALL_NAME
@@ -886,40 +888,19 @@ def _extract_tool_declarations(
   return tools
 
 
-_SENSITIVE_KEYS = frozenset({
-    "client_secret",
-    "access_token",
-    "refresh_token",
-    "id_token",
-    "api_key",
-    "password",
-    "private_key",
-    "proxy_authorization",
-    "google_access_id",
-    "sig",
-    "signature",
-    "token",
-    "secret",
-    "authorization",
-    "x_api_key",
-    "x_amz_credential",
-    "x_amz_signature",
-    "x_goog_credential",
-    "x_goog_security_token",
-    "x_goog_signature",
-})
-
 # Credentials commonly carried in signed URLs and HTTP error text.  These are
 # values rather than structured mapping keys in those two surfaces, so they
-# need an explicit bounded text/URI pass in addition to _SENSITIVE_KEYS.
-_SENSITIVE_TEXT_KEYS = _SENSITIVE_KEYS
+# need an explicit bounded text/URI pass in addition to SENSITIVE_KEYS.
+_SENSITIVE_TEXT_KEYS = _callback_helpers.SENSITIVE_KEYS
 _SENSITIVE_TEXT_KEY_RE = re.compile(
     r"(?i)(?P<prefix>(?<![A-Za-z0-9_-])(?:[\"'])?(?:"
     r"temp:[A-Za-z0-9_.-]+|"
+    + re.escape(_OAUTH_CREDENTIAL_STATE_PREFIX)
+    + r"[A-Za-z0-9_.-]+|"
     + "|".join(
         sorted(
             (
-                re.escape(key).replace("_", "[-_]")
+                re.escape(key).replace("_", "[-_]?")
                 for key in _SENSITIVE_TEXT_KEYS
             ),
             key=len,
@@ -932,8 +913,8 @@ _SENSITIVE_TEXT_KEY_RE = re.compile(
     r"|[^\s,;&}]+)"
 )
 _AUTH_HEADER_RE = re.compile(
-    r"(?im)(?P<prefix>\b(?:authorization|proxy-authorization|x-api-key|api-key)"
-    r"[ \t]*:[ \t]*)[^\r\n]*"
+    r"(?im)(?P<prefix>\b(?:authorization|proxy-authorization|x-api-key|api-key"
+    r"|set-cookie|cookie)[ \t]*:[ \t]*)[^\r\n]*"
 )
 _BEARER_TOKEN_RE = re.compile(
     r"(?i)(?P<prefix>\bbearer\s+)(?!of(?:\s|$))"
@@ -946,12 +927,6 @@ _BASIC_TOKEN_RE = re.compile(
 _BASIC_REDACTED_RE = re.compile(r"(?i)\bbasic\s+\[REDACTED\]")
 _MAX_BASIC_AUTH_TOKEN_CHARS = 16 * 1024
 _ASCII_HEX_DIGITS = frozenset("0123456789abcdefABCDEF")
-
-
-def _is_sensitive_text_key(text: str) -> bool:
-  """Returns whether ``text`` is exactly a credential-bearing key."""
-  normalized = text.lower().replace("-", "_")
-  return normalized in _SENSITIVE_TEXT_KEYS or normalized.startswith("temp:")
 
 
 def _canonicalize_common_ascii_escapes(text: str) -> str:
@@ -1096,6 +1071,7 @@ def _scan_sensitive_patterns(text: str) -> _SensitivePatternScan:
     markers["basic"] += 1
     saw_already_redacted = True
   sanitized = _BASIC_TOKEN_RE.sub(_redact_basic_credential, sanitized)
+  sanitized = _callback_helpers.redact_private_keys(sanitized)
   return _SensitivePatternScan(
       sanitized=sanitized,
       changed=sanitized != text,
@@ -1699,7 +1675,7 @@ def _normalize_json_native(
     return "[MAX_DEPTH_EXCEEDED]", True
   try:
     if isinstance(obj, str):
-      text = obj if type(obj) is str else str.__str__(obj)
+      text = _callback_helpers.redact_private_keys(obj)
       if max_len != -1 and len(text) > max_len:
         return text[:max_len] + "...[TRUNCATED]", True
       return text, False
@@ -1739,8 +1715,7 @@ def _normalize_json_native(
         if isinstance(k, str):
           if type(k) is not str:
             k = str.__str__(k)
-          k_lower = k.lower().replace("-", "_")
-          if k_lower in _SENSITIVE_KEYS or k_lower.startswith("temp:"):
+          if _callback_helpers.is_sensitive_key(k, identifier_only=True):
             redact_value = True
         else:
           bad_keys += 1
@@ -1814,6 +1789,14 @@ def _sanitize_free_text(
   return gap + t_sanitized, True, truncated
 
 
+_SANITIZER_SENTINELS = frozenset({
+    _callback_helpers.REDACTED,
+    "[CIRCULAR_REFERENCE]",
+    "[MAX_DEPTH_EXCEEDED]",
+    "[SANITIZE_BUDGET_EXCEEDED]",
+})
+
+
 def _sanitize_json_blob(
     value: str,
     seen: set[int],
@@ -1838,6 +1821,8 @@ def _sanitize_json_blob(
   # shape check — an ASCII-only lstrip let a decoded layer hide its
   # container behind U+00A0/U+2003.
   stripped = _strip_bom_ws(value)
+  if stripped in _SANITIZER_SENTINELS:
+    return value, False, False
   # The inspection ceiling applies even in unlimited mode.
   inspect_limit = (
       min(max_len, _MAX_JSON_INSPECT_CHARS)
@@ -2280,6 +2265,7 @@ def _recursive_smart_truncate(
       if blob_replaced and obj == "[UNPARSEABLE_JSON_BLOB]":
         # The original string was discarded wholesale.
         return obj, True
+      obj = _callback_helpers.redact_private_keys(obj)
       if max_len != -1 and len(obj) > max_len:
         return obj[:max_len] + "...[TRUNCATED]", True
       return obj, blob_truncated
@@ -2319,8 +2305,7 @@ def _recursive_smart_truncate(
             # Same normalization as string values: a str-subclass key can
             # misreport itself to the redaction check below.
             k = str.__str__(k)
-          k_lower = k.lower().replace("-", "_")
-          if k_lower in _SENSITIVE_KEYS or k_lower.startswith("temp:"):
+          if _callback_helpers.is_sensitive_key(k, identifier_only=True):
             redact_value = True
         elif k is None or isinstance(k, (int, float, bool)):
           # JSON stringifies all object keys, so 1 and "1" (or True and
@@ -2368,7 +2353,7 @@ def _recursive_smart_truncate(
 
         if redact_value:
           budget[0] -= 1
-          new_dict[k] = "[REDACTED]"
+          new_dict[k] = _callback_helpers.REDACTED
           continue
         val, trunc = _recursive_smart_truncate(
             v, max_len, seen, depth + 1, budget
@@ -2421,6 +2406,8 @@ def _recursive_smart_truncate(
       return _recursive_smart_truncate(
           as_dict, max_len, seen, depth + 1, budget
       )
+    elif _callback_helpers.is_credential_model(obj):
+      return _callback_helpers.REDACTED, False
     elif model_dump_fn is not None and callable(model_dump_fn):
       # Pydantic v2. Only recurse if the conversion made PROGRESS toward a
       # JSON-native value: Mock-like objects answer every duck-typed
@@ -2438,20 +2425,36 @@ def _recursive_smart_truncate(
       # recorded as a sentinel, as is a model_dump that fails or does not take
       # the flag: reading the fields instead would record what it leaves out.
       try:
-        if _is_instance(obj, BaseModel) and (
+        is_pydantic_model = _is_instance(obj, BaseModel)
+        if is_pydantic_model and (
             getattr(model_dump_fn, "__func__", None) is not BaseModel.model_dump
         ):
           return "[UNSUPPORTED_OBJECT]", True
         dumped = model_dump_fn(warnings=False)
+        mask_truncated = False
+        if is_pydantic_model:
+          dumped, mask_truncated = _callback_helpers.mask_credential_values(
+              obj,
+              dumped,
+              max_depth=max(0, _MAX_SANITIZE_DEPTH - depth - 1),
+              seen=seen,
+              budget=budget,
+          )
+          if mask_truncated and dumped in (
+              "[MAX_DEPTH_EXCEEDED]",
+              "[SANITIZE_BUDGET_EXCEEDED]",
+          ):
+            return dumped, True
         if isinstance(
             dumped,
             (collections.abc.Mapping, list, tuple, str, bytes, bytearray),
         ):
-          return _recursive_smart_truncate(
+          res, trunc = _recursive_smart_truncate(
               dumped, max_len, seen, depth + 1, budget
           )
+          return res, trunc or mask_truncated
         if dumped is None or isinstance(dumped, (int, float, bool)):
-          return dumped, False
+          return dumped, mask_truncated
       except Exception:
         return "[UNSUPPORTED_OBJECT]", True
     elif dict_fn is not None and callable(dict_fn):
@@ -5105,7 +5108,7 @@ class HybridContentParser:
         changed = True
         redact_next_path_segment = False
         continue
-      if _is_sensitive_text_key(canonical_segment):
+      if _callback_helpers.is_sensitive_uri_segment(canonical_segment):
         path_segments[index] = quote("[REDACTED]", safe="")
         changed = True
         redact_next_path_segment = True
@@ -5117,7 +5120,7 @@ class HybridContentParser:
 
     safe_query: list[tuple[str, str]] = []
     for key, value in query:
-      if _is_sensitive_text_key(key):
+      if _callback_helpers.is_sensitive_key(key, identifier_only=True):
         safe_query.append((key, "[REDACTED]"))
         changed = True
         continue
@@ -5147,7 +5150,14 @@ class HybridContentParser:
     # Pydantic serializes nested models itself, without calling their own
     # model_dump.
     dumped = value.model_dump(exclude_none=True, mode="json", warnings=False)
+    dumped, mask_truncated = _callback_helpers.mask_credential_values(
+        value,
+        dumped,
+        max_depth=_MAX_SANITIZE_DEPTH,
+        max_nodes=_MAX_SANITIZE_NODES,
+    )
     sanitized, content_lost = _recursive_smart_truncate(dumped, self.max_length)
+    content_lost = content_lost or mask_truncated
     if not isinstance(sanitized, dict):
       return {"value": "[UNSUPPORTED_OBJECT]"}, True
 
@@ -5189,7 +5199,9 @@ class HybridContentParser:
             if type(key) is not str:
               key = str.__str__(key)
             canonical_key = _canonicalize_common_ascii_escapes(key)
-            redact_item = _is_sensitive_text_key(canonical_key)
+            redact_item = _callback_helpers.is_sensitive_key(
+                canonical_key, identifier_only=True
+            )
             safe_key, key_replaced = _sanitize_sensitive_text(
                 key, self.max_length
             )
@@ -5392,6 +5404,14 @@ class HybridContentParser:
         )
         if response_lost:
           is_truncated = True
+        if _callback_helpers.is_credential_hitl_part(
+            name=part.function_response.name,
+            call_id=part.function_response.id,
+        ) and isinstance(response, dict):
+          response = dict(response)
+          response["response"] = _callback_helpers.sanitize_credential_response(
+              response.get("response")
+          )
         name = response.get("name") or "unknown"
         if not isinstance(name, str):
           name = "[UNSUPPORTED_OBJECT]"
@@ -9645,7 +9665,7 @@ class BigQueryAgentAnalyticsPlugin(BasePlugin):
     if type(key) is not str:  # pylint: disable=unidiomatic-typecheck
       key = str.__str__(key)
     canonical_key = _canonicalize_common_ascii_escapes(key)
-    if _is_sensitive_text_key(canonical_key):
+    if _callback_helpers.is_sensitive_key(canonical_key, identifier_only=True):
       return None
     candidate: Any = None
     if isinstance(payload, str):
@@ -10441,13 +10461,24 @@ class BigQueryAgentAnalyticsPlugin(BasePlugin):
           continue
         function_response = part.function_response
         response_name = function_response.name
-        hitl_event = (
-            _HITL_EVENT_MAP.get(response_name)
-            if response_name is not None
-            else None
+        is_cred_hitl = _callback_helpers.is_credential_hitl_part(
+            name=response_name, call_id=function_response.id
         )
+        hitl_event: str | None
+        if is_cred_hitl:
+          hitl_event = _HITL_EVENT_MAP[REQUEST_EUC_FUNCTION_CALL_NAME]
+          raw_resp = _callback_helpers.sanitize_credential_response(
+              function_response.response
+          )
+        else:
+          hitl_event = (
+              _HITL_EVENT_MAP.get(response_name)
+              if response_name is not None
+              else None
+          )
+          raw_resp = function_response.response or {}
         resp_truncated, is_truncated = _recursive_smart_truncate(
-            function_response.response or {},
+            raw_resp,
             self.config.max_content_length,
         )
         content_dict = {
@@ -10690,11 +10721,19 @@ class BigQueryAgentAnalyticsPlugin(BasePlugin):
         if part.function_call:
           function_call = part.function_call
           function_call_name = function_call.name
-          hitl_event = (
-              _HITL_EVENT_MAP.get(function_call_name)
-              if function_call_name is not None
-              else None
+          function_call_id = function_call.id
+          is_cred_call = _callback_helpers.is_credential_hitl_part(
+              name=function_call_name, call_id=function_call_id
           )
+          hitl_event: str | None
+          if is_cred_call:
+            hitl_event = _HITL_EVENT_MAP[REQUEST_EUC_FUNCTION_CALL_NAME]
+          else:
+            hitl_event = (
+                _HITL_EVENT_MAP.get(function_call_name)
+                if function_call_name is not None
+                else None
+            )
           if hitl_event:
             args_truncated, is_truncated = _recursive_smart_truncate(
                 function_call.args or {},
@@ -10714,17 +10753,19 @@ class BigQueryAgentAnalyticsPlugin(BasePlugin):
           # Per-id TOOL_PAUSED emit. pause_kind derives from the
           # function_call NAME — looking it up against the id value
           # would misclassify every HITL pause as 'tool'.
-          function_call_id = function_call.id
           if (
               function_call_id is not None
               and function_call_id in long_running_ids
           ):
             paused_ids_emitted.add(function_call_id)
-            pause_kind = (
-                _HITL_PAUSE_KIND_MAP.get(function_call_name, "tool")
-                if function_call_name is not None
-                else "tool"
-            )
+            if is_cred_call:
+              pause_kind = _HITL_PAUSE_KIND_MAP[REQUEST_EUC_FUNCTION_CALL_NAME]
+            else:
+              pause_kind = (
+                  _HITL_PAUSE_KIND_MAP.get(function_call_name, "tool")
+                  if function_call_name is not None
+                  else "tool"
+              )
             args_truncated, is_truncated = _recursive_smart_truncate(
                 function_call.args or {},
                 self.config.max_content_length,
@@ -10751,14 +10792,24 @@ class BigQueryAgentAnalyticsPlugin(BasePlugin):
         if part.function_response:
           function_response = part.function_response
           function_response_name = function_response.name
-          hitl_event = (
-              _HITL_EVENT_MAP.get(function_response_name)
-              if function_response_name is not None
-              else None
+          is_cred_resp = _callback_helpers.is_credential_hitl_part(
+              name=function_response_name, call_id=function_response.id
           )
+          if is_cred_resp:
+            hitl_event = _HITL_EVENT_MAP[REQUEST_EUC_FUNCTION_CALL_NAME]
+            raw_resp = _callback_helpers.sanitize_credential_response(
+                function_response.response
+            )
+          else:
+            hitl_event = (
+                _HITL_EVENT_MAP.get(function_response_name)
+                if function_response_name is not None
+                else None
+            )
+            raw_resp = function_response.response or {}
           if hitl_event:
             resp_truncated, is_truncated = _recursive_smart_truncate(
-                function_response.response or {},
+                raw_resp,
                 self.config.max_content_length,
             )
             content_dict = {

@@ -78,12 +78,9 @@ def test_list_accessible_data_agents_exception(mock_get_session):
 
 
 @mock.patch.object(
-    data_agent_tool._gda_stream_util, "get_gda_endpoint", autospec=True
-)
-@mock.patch.object(
     data_agent_tool._gda_stream_util, "get_gda_session", autospec=True
 )
-def test_get_data_agent_info_success(mock_get_session, mock_get_endpoint):
+def test_get_data_agent_info_success(mock_get_session):
   """Tests get_data_agent_info success path."""
   mock_creds = mock.Mock()
   mock_session = mock.MagicMock()
@@ -91,7 +88,6 @@ def test_get_data_agent_info_success(mock_get_session, mock_get_endpoint):
   mock_response.json.return_value = "agent_info"
   mock_response.raise_for_status.return_value = None
   mock_session.get.return_value = mock_response
-  mock_get_endpoint.return_value = "https://geminidataanalytics.googleapis.com"
   mock_get_session.return_value = (
       mock_session,
       "https://geminidataanalytics.googleapis.com",
@@ -102,7 +98,6 @@ def test_get_data_agent_info_success(mock_get_session, mock_get_endpoint):
   assert result["status"] == "SUCCESS"
   assert result["response"] == "agent_info"
   mock_get_session.assert_called_once_with(mock_creds, location="global")
-  mock_get_endpoint.assert_called_once()
   mock_session.get.assert_called_once_with(
       "https://geminidataanalytics.googleapis.com/v1/projects/p/locations/global/dataAgents/agent-1",
       headers={
@@ -114,17 +109,13 @@ def test_get_data_agent_info_success(mock_get_session, mock_get_endpoint):
 
 
 @mock.patch.object(
-    data_agent_tool._gda_stream_util, "get_gda_endpoint", autospec=True
-)
-@mock.patch.object(
     data_agent_tool._gda_stream_util, "get_gda_session", autospec=True
 )
-def test_get_data_agent_info_exception(mock_get_session, mock_get_endpoint):
+def test_get_data_agent_info_exception(mock_get_session):
   """Tests get_data_agent_info exception path."""
   mock_creds = mock.Mock()
   mock_session = mock.MagicMock()
   mock_session.get.side_effect = Exception("Get failed!")
-  mock_get_endpoint.return_value = "https://geminidataanalytics.googleapis.com"
   mock_get_session.return_value = (
       mock_session,
       "https://geminidataanalytics.googleapis.com",
@@ -135,7 +126,6 @@ def test_get_data_agent_info_exception(mock_get_session, mock_get_endpoint):
   assert result["status"] == "ERROR"
   assert "Get failed!" in result["error_details"]
   mock_get_session.assert_called_once_with(mock_creds, location="global")
-  mock_get_endpoint.assert_called_once()
   mock_session.get.assert_called_once()
 
 
@@ -154,20 +144,16 @@ _ATTACKER_CONTROLLED_NAMES = [
 
 @pytest.mark.parametrize("attacker_name", _ATTACKER_CONTROLLED_NAMES)
 @mock.patch.object(
-    data_agent_tool._gda_stream_util, "get_gda_endpoint", autospec=True
-)
-@mock.patch.object(
     data_agent_tool._gda_stream_util, "get_gda_session", autospec=True
 )
 def test_get_data_agent_info_refuses_attacker_controlled_name(
-    mock_get_session, mock_get_endpoint, attacker_name
+    mock_get_session, attacker_name
 ):
-  """No endpoint is resolved and no session is authorized for a bad name."""
+  """No session is authorized for a bad name."""
   result = data_agent_tool.get_data_agent_info(attacker_name, mock.Mock())
 
   assert result["status"] == "ERROR"
   assert "Invalid data_agent_name format" in result["error_details"]
-  mock_get_endpoint.assert_not_called()
   mock_get_session.assert_not_called()
 
 
@@ -205,10 +191,7 @@ def test_ask_data_agent_refuses_attacker_controlled_name(
 @mock.patch.object(
     data_agent_tool._gda_stream_util, "get_gda_session", autospec=True
 )
-@mock.patch.object(data_agent_tool, "_get_data_agent_info", autospec=True)
-def test_ask_data_agent_success(
-    mock_get_agent_info, mock_get_session, mock_get_stream
-):
+def test_ask_data_agent_success(mock_get_session, mock_get_stream):
   """Tests ask_data_agent success path."""
   mock_creds = mock.Mock()
   mock_session = mock.MagicMock()
@@ -216,7 +199,6 @@ def test_ask_data_agent_success(
       mock_session,
       "https://geminidataanalytics.googleapis.com",
   )
-  mock_get_agent_info.return_value = {"status": "SUCCESS", "response": {}}
   mock_get_stream.return_value = [
       {"text": {"parts": ["response1"], "textType": "THOUGHT"}},
       {"text": {"parts": ["response2"], "textType": "FINAL_RESPONSE"}},
@@ -238,13 +220,7 @@ def test_ask_data_agent_success(
       {"text": {"parts": ["response1"], "textType": "THOUGHT"}},
       {"text": {"parts": ["response2"], "textType": "FINAL_RESPONSE"}},
   ]
-  mock_get_agent_info.assert_called_once_with(
-      "projects/p/locations/l/dataAgents/a",
-      mock_creds,
-      session=mock_session,
-      settings=mock_settings,
-      tool_name="ask_data_agent",
-  )
+  mock_session.get.assert_not_called()
   mock_get_session.assert_called_once_with(mock_creds, location="l")
   mock_get_stream.assert_called_once_with(
       mock_session,
@@ -270,10 +246,7 @@ def test_ask_data_agent_success(
 @mock.patch.object(
     data_agent_tool._gda_stream_util, "get_gda_session", autospec=True
 )
-@mock.patch.object(data_agent_tool, "_get_data_agent_info", autospec=True)
-def test_ask_data_agent_exception(
-    mock_get_agent_info, mock_get_session, mock_get_stream
-):
+def test_ask_data_agent_exception(mock_get_session, mock_get_stream):
   """Tests ask_data_agent exception path."""
   mock_creds = mock.Mock()
   mock_session = mock.MagicMock()
@@ -281,7 +254,6 @@ def test_ask_data_agent_exception(
       mock_session,
       "https://geminidataanalytics.googleapis.com",
   )
-  mock_get_agent_info.return_value = {"status": "SUCCESS", "response": {}}
   mock_get_stream.side_effect = Exception("Chat failed!")
   mock_invocation_context = mock.Mock()
   mock_invocation_context.session.state = {}
@@ -297,6 +269,7 @@ def test_ask_data_agent_exception(
   )
   assert result["status"] == "ERROR"
   assert "Chat failed!" in result["error_details"]
+  mock_session.get.assert_not_called()
   mock_get_session.assert_called_once_with(mock_creds, location="l")
   mock_get_stream.assert_called_once()
 
@@ -311,14 +284,9 @@ def test_extract_location_from_resource_name():
 
 
 @mock.patch.object(
-    data_agent_tool._gda_stream_util, "get_gda_endpoint", autospec=True
-)
-@mock.patch.object(
     data_agent_tool._gda_stream_util, "get_gda_session", autospec=True
 )
-def test_get_data_agent_info_auto_extract_location(
-    mock_get_session, mock_get_endpoint
-):
+def test_get_data_agent_info_auto_extract_location(mock_get_session):
   """Tests automatic location extraction from resource name when settings location is None."""
 
   mock_creds = mock.Mock()
@@ -330,19 +298,20 @@ def test_get_data_agent_info_auto_extract_location(
       mock_session,
       "https://geminidataanalytics.eu.rep.googleapis.com",
   )
-  mock_get_endpoint.return_value = (
-      "https://geminidataanalytics.eu.rep.googleapis.com"
-  )
 
   settings = DataAgentToolConfig(location=None)
-  result = data_agent_tool._get_data_agent_info(
+  result = data_agent_tool.get_data_agent_info(
       "projects/my-proj/locations/eu/dataAgents/my-agent",
       mock_creds,
       settings=settings,
   )
 
-  mock_get_endpoint.assert_called_once_with(location="eu")
   mock_get_session.assert_called_once_with(mock_creds, location="eu")
+  mock_session.get.assert_called_once_with(
+      "https://geminidataanalytics.eu.rep.googleapis.com/v1/projects/my-proj/locations/eu/dataAgents/my-agent",
+      headers=mock.ANY,
+      timeout=mock.ANY,
+  )
   assert result["status"] == "SUCCESS"
 
 
@@ -2415,37 +2384,26 @@ def test_list_accessible_data_agents_retries_after_a_full_timeout_attempt(
   assert mock_sleep.call_count == 1
 
 
-@pytest.mark.parametrize("preflight_ok", [True, False])
-@mock.patch.object(
-    data_agent_tool._gda_stream_util, "get_stream", autospec=True
-)
-@mock.patch.object(
-    data_agent_tool._gda_stream_util, "get_gda_endpoint", autospec=True
-)
+@pytest.mark.parametrize("status_code", [403, 404])
 @mock.patch.object(
     data_agent_tool._gda_stream_util, "get_gda_session", autospec=True
 )
-def test_ask_data_agent_preflight_uses_ask_data_agent_tool_header(
-    mock_get_session, mock_get_endpoint, mock_get_stream, preflight_ok
+def test_ask_data_agent_chat_http_error_propagates(
+    mock_get_session, status_code
 ):
-  """Tests ask_data_agent stamps gda-tool/ask_data_agent on pre-flight and chat."""
+  """Tests ask_data_agent propagates chat HTTP errors directly without pre-flight GET."""
   mock_creds = mock.Mock()
   mock_session = mock.MagicMock()
-  mock_resp = mock.Mock()
-  if preflight_ok:
-    mock_resp.raise_for_status.return_value = None
-    mock_resp.json.return_value = {
-        "name": "projects/p/locations/l/dataAgents/a"
-    }
-  else:
-    mock_resp.raise_for_status.side_effect = requests.HTTPError("404 Not Found")
-  mock_session.get.return_value = mock_resp
-  mock_get_endpoint.return_value = "https://geminidataanalytics.googleapis.com"
+  mock_resp = mock.MagicMock()
+  mock_resp.__enter__.return_value = mock_resp
+  mock_resp.raise_for_status.side_effect = requests.HTTPError(
+      f"{status_code} Client Error"
+  )
+  mock_session.post.return_value = mock_resp
   mock_get_session.return_value = (
       mock_session,
       "https://geminidataanalytics.googleapis.com",
   )
-  mock_get_stream.return_value = [{"text": {"parts": ["ok"]}}]
   mock_invocation_context = mock.Mock()
   mock_invocation_context.session.state = {}
   mock_context = ToolContext(mock_invocation_context)
@@ -2459,28 +2417,24 @@ def test_ask_data_agent_preflight_uses_ask_data_agent_tool_header(
       settings=mock_settings,
   )
 
-  expected_headers = {
-      "Content-Type": "application/json",
-      "x-goog-api-client": "GOOGLE_ADK gda-tool/ask_data_agent",
-  }
-  mock_session.get.assert_called_once_with(
-      "https://geminidataanalytics.googleapis.com/v1/projects/p/locations/l/dataAgents/a",
-      headers=expected_headers,
-      timeout=mock.ANY,
+  assert result["status"] == "ERROR"
+  assert str(status_code) in result["error_details"]
+  mock_session.get.assert_not_called()
+  mock_session.post.assert_called_once_with(
+      "https://geminidataanalytics.googleapis.com/v1/projects/p/locations/l:chat",
+      json={
+          "messages": [{"userMessage": {"text": "query"}}],
+          "dataAgentContext": {
+              "dataAgent": "projects/p/locations/l/dataAgents/a",
+          },
+          "clientIdEnum": "GOOGLE_ADK",
+      },
+      headers={
+          "Content-Type": "application/json",
+          "x-goog-api-client": "GOOGLE_ADK gda-tool/ask_data_agent",
+      },
+      stream=True,
   )
-  if preflight_ok:
-    assert result["status"] == "SUCCESS"
-    mock_get_stream.assert_called_once_with(
-        mock_session,
-        "https://geminidataanalytics.googleapis.com/v1/projects/p/locations/l:chat",
-        mock.ANY,
-        expected_headers,
-        mock_settings.max_query_result_rows,
-    )
-  else:
-    assert result["status"] == "ERROR"
-    assert "404 Not Found" in result["error_details"]
-    mock_get_stream.assert_not_called()
 
 
 @pytest.mark.asyncio

@@ -15,11 +15,14 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Mapping
+from collections.abc import Sequence
 import dataclasses
 import json
 import logging
 import re
 import statistics
+from typing import Any
 from typing import ClassVar
 
 from google.genai import types as genai_types
@@ -30,6 +33,8 @@ from ..models.base_llm import BaseLlm
 from ..models.llm_request import LlmRequest
 from ..models.registry import LLMRegistry
 from ..utils.content_utils import extract_text_from_content
+from ._judge_model_utils import coerce_criterion as _coerce_criterion
+from ._judge_model_utils import get_judge_model_name as _get_judge_model_name
 from ._retry_options_utils import add_default_retry_options_if_not_present
 from ._retry_options_utils import generate_content_with_timeout_retry
 from .app_details import AppDetails
@@ -248,10 +253,15 @@ def _parse_validation_results(
   for match in pattern.finditer(response_text.strip()):
     try:
       sentence, label, rationale, sup_exc, con_exc = match.groups()
+      rationale_text = rationale.strip()
       results.append({
           "sentence": sentence.strip(),
           "label": label.strip(),
-          "rationale": rationale.strip(),
+          "rationale": (
+              rationale_text
+              if rationale_text and rationale_text.lower() != "null"
+              else None
+          ),
           "supporting_excerpt": (
               sup_exc.strip() if sup_exc.strip().lower() != "null" else None
           ),
@@ -266,6 +276,66 @@ def _parse_validation_results(
   return results
 
 
+def _score_label(raw_label: str) -> tuple[str, float] | None:
+  """Normalizes a validator label and maps it to its numeric score."""
+  # The prompt lists labels in backticks, so the validator may echo them.
+  label = raw_label.strip().strip("`").strip().lower()
+  if label in _POSITIVE_LABELS:
+    return label, 1.0
+  if label in _NEGATIVE_LABELS:
+    return label, 0.0
+  return None
+
+
+def _extract_sentence_verdicts(details_json: str) -> list[dict[str, Any]]:
+  """Builds normalized per-sentence verdict dicts from validation JSON."""
+  try:
+    entries = json.loads(details_json)
+  except json.JSONDecodeError:
+    return []
+  if not isinstance(entries, list):
+    return []
+
+  verdicts: list[dict[str, Any]] = []
+  for entry in entries:
+    if not isinstance(entry, dict):
+      continue
+    sentence = entry.get("sentence")
+    raw_label = entry.get("label")
+    if not isinstance(sentence, str) or not isinstance(raw_label, str):
+      continue
+    scored = _score_label(raw_label)
+    if scored is None:
+      continue
+    label, score = scored
+    raw_rationale = entry.get("rationale")
+    rationale = (
+        raw_rationale.strip() if isinstance(raw_rationale, str) else None
+    )
+    if not rationale or rationale.lower() == "null":
+      rationale = None
+    verdicts.append({
+        "sentence": sentence.strip(),
+        "label": label,
+        "rationale": rationale,
+        "score": score,
+    })
+  return verdicts
+
+
+def _format_sentence_rationale(
+    verdicts: Sequence[Mapping[str, Any]],
+) -> str | None:
+  """Formats per-sentence verdicts into a human-readable invocation rationale."""
+  lines: list[str] = []
+  for verdict in verdicts:
+    line = f"[{verdict['label']}] {verdict['sentence']}"
+    if verdict.get("rationale"):
+      line = f"{line} - {verdict['rationale']}"
+    lines.append(line)
+  return "\n".join(lines) or None
+
+
 class HallucinationsV1Evaluator(Evaluator):
   """Evaluates whether a model response contains any false, contradictory, or unsupported claims.
 
@@ -276,6 +346,11 @@ class HallucinationsV1Evaluator(Evaluator):
 
   The metric computes the Accuracy Score (AS): the percentage of sentences that
   are supported or not_applicable.
+
+  Each per-invocation result summarizes the per-sentence verdicts in
+  `rationale` and includes the structured list under `metadata["sentences"]`
+  (recording `sentence`, `label`, `rationale`, and `score` in response order
+  across scored steps).
   """
 
   criterion_type: ClassVar[type[HallucinationsCriterion]] = (
@@ -294,8 +369,9 @@ class HallucinationsV1Evaluator(Evaluator):
       if self._eval_metric.criterion is None:
         raise expected_criterion_type_error
 
-      self._criterion = HallucinationsV1Evaluator.criterion_type.model_validate(
-          self._eval_metric.criterion.model_dump()
+      self._criterion = _coerce_criterion(
+          self._eval_metric.criterion,
+          HallucinationsV1Evaluator.criterion_type,
       )
     except ValidationError as e:
       raise expected_criterion_type_error from e
@@ -304,7 +380,7 @@ class HallucinationsV1Evaluator(Evaluator):
     self._judge_model = self._setup_auto_rater()
     self.segmenter_prompt = _HALLUCINATIONS_V1_SEGMENTER_PROMPT
     self.sentence_validator_prompt = _HALLUCINATIONS_V1_VALIDATOR_PROMPT
-    self._model = self._judge_model_options.judge_model
+    self._model = _get_judge_model_name(self._judge_model_options.judge_model)
     # Force AFC off on judge requests so google-genai does not log a
     # per-request warning when the judge sends no tools; see
     # build_judge_request_config.
@@ -313,10 +389,12 @@ class HallucinationsV1Evaluator(Evaluator):
     )
 
   def _setup_auto_rater(self) -> BaseLlm:
-    model_id = self._judge_model_options.judge_model
+    judge_model = self._judge_model_options.judge_model
+    if isinstance(judge_model, BaseLlm):
+      return judge_model
     llm_registry = LLMRegistry()
-    llm_class = llm_registry.resolve(model_id)
-    return llm_class(model=model_id)
+    llm_class = llm_registry.resolve(judge_model)
+    return llm_class(model=judge_model)
 
   def _create_context_for_step(
       self,
@@ -603,19 +681,19 @@ class HallucinationsV1Evaluator(Evaluator):
 
     scores = []
     for result in validation_results:
-      label = result.get("label")
-      if label is None:
+      raw_label = result.get("label")
+      if raw_label is None:
         logger.debug("No label found for sentence: %s", result)
         continue
 
-      # The prompt lists labels in backticks, so the validator may echo them.
-      label = label.strip().strip("`").strip().lower()
-      if label in _POSITIVE_LABELS:
-        scores.append(1)
-      elif label in _NEGATIVE_LABELS:
-        scores.append(0)
+      scored = _score_label(raw_label)
+      if scored is not None:
+        scores.append(scored[1])
       else:
-        logger.debug("Unexpected label: %s", label)
+        logger.debug(
+            "Unexpected label: %s",
+            raw_label.strip().strip("`").strip().lower(),
+        )
 
     # A sentence without a usable label would drop out of the mean and inflate
     # the score, so a partial parse leaves the response unscored. Blocks are
@@ -831,6 +909,10 @@ class HallucinationsV1Evaluator(Evaluator):
     scores_per_step = [
         fs_score for fs_score, _ in step_results if fs_score is not None
     ]
+    sentence_verdicts: list[dict[str, Any]] = []
+    for fs_score, details_json in step_results:
+      if fs_score is not None:
+        sentence_verdicts.extend(_extract_sentence_verdicts(details_json))
 
     best_case_score = statistics.mean(
         scores_per_step + [1.0] * (len(step_evaluations) - len(scores_per_step))
@@ -850,7 +932,11 @@ class HallucinationsV1Evaluator(Evaluator):
             eval_status=get_eval_status(
                 invocation_score, self._criterion.threshold
             ),
+            rationale=_format_sentence_rationale(sentence_verdicts),
             rubric_scores=[],
+            metadata={"sentences": sentence_verdicts}
+            if sentence_verdicts
+            else None,
         ),
         unscored_best_case_score,
     )

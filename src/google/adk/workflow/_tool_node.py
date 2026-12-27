@@ -354,8 +354,9 @@ class _ToolNode(BaseNode):
     if auth_response is None:
       return
     live_events = get_active_events(ctx.session.events)
-    if _is_auth_resume_consumed(live_events, ctx.node_path, interrupt_id):
-      return
+    auth_consumed = _is_auth_resume_consumed(
+        live_events, ctx.node_path, interrupt_id
+    )
     tool_auth_config = _get_tool_auth_config(self.tool)
     requested = find_workflow_auth_request_config(live_events, interrupt_id)
     if requested is not None:
@@ -380,4 +381,5 @@ class _ToolNode(BaseNode):
         ctx.state,
         interrupt_id,
         events=live_events,
+        skip_if_exchangeable=auth_consumed,
     )

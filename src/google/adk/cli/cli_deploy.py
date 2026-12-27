@@ -43,11 +43,13 @@ from ..version import __version__
 from .deployers import DeployerFactory
 from .deployers._dockerfile_template import _DEFAULT_PYTHON_VERSION
 from .deployers._dockerfile_template import _render_dockerfile
-from .deployers._dockerfile_template import _render_install_agent_deps
+from .deployers._dockerfile_template import _render_install_agent_deps as _render_install_agent_deps
 from .deployers._dockerfile_template import _to_exec_form
 from .deployers._dockerfile_template import _validate_app_name
 from .deployers._dockerfile_template import _validate_dockerfile_literal
 from .deployers._dockerfile_template import _validate_python_version
+from .deployers._dockerfile_template import agent_deps_install_layers
+from .deployers._dockerfile_template import inspect_requirements
 from .utils import _onboarding
 
 logger = logging.getLogger('google_adk.' + __name__)
@@ -257,6 +259,33 @@ def _apply_service_account_to_agent_config(
         'service_account in agent platform config must be a string email.'
     )
   agent_config['service_account'] = _validate_service_account(existing)
+
+
+def _deployed_env_vars(agent_config: dict[str, Any]) -> dict[str, Any]:
+  """Returns the ``env_vars`` being deployed so that a flag can add to them.
+
+  They come from ``.env`` or the agent platform config file. The returned dict
+  is the one stored on ``agent_config``, so additions to it are deployed.
+
+  Args:
+    agent_config: The Agent Engine update config being built.
+
+  Returns:
+    The ``env_vars`` dict stored on ``agent_config``.
+
+  Raises:
+    click.ClickException: If ``env_vars`` is set to a value that is not a JSON
+      object.
+  """
+  deployed_env_vars = agent_config.get('env_vars')
+  if deployed_env_vars is None:
+    deployed_env_vars = {}
+  elif not isinstance(deployed_env_vars, dict):
+    raise click.ClickException(
+        'env_vars in agent platform config must be a JSON object.'
+    )
+  agent_config['env_vars'] = deployed_env_vars
+  return deployed_env_vars
 
 
 def _resolve_python_version_from_agent_config(
@@ -1435,8 +1464,11 @@ def run(
     ignore_func = _get_ignore_patterns_func(agent_folder)
     shutil.copytree(agent_folder, agent_src_path, ignore=ignore_func)
     requirements_txt_path = os.path.join(agent_src_path, 'requirements.txt')
-    install_agent_deps = _render_install_agent_deps(
-        app_name, requirements_txt_path, '# No requirements.txt found.'
+    has_requirements, has_local_deps = inspect_requirements(
+        requirements_txt_path
+    )
+    install_agent_deps_pre, install_agent_deps_post = agent_deps_install_layers(
+        app_name, has_requirements, has_local_deps
     )
     click.echo('Copying agent source code completed.')
 
@@ -1467,7 +1499,8 @@ def run(
         app_name=app_name,
         port=port,
         command='api_server --with_ui' if with_ui else 'api_server',
-        install_agent_deps=install_agent_deps,
+        install_agent_deps_pre=install_agent_deps_pre,
+        install_agent_deps_post=install_agent_deps_post,
         service_options=_get_service_options_by_adk_version(
             adk_version,
             session_service_uri,
@@ -2005,20 +2038,6 @@ def to_agent_engine(
                 f'{service_account=} set by GOOGLE_CLOUD_SERVICE_ACCOUNT in'
                 f' {env_file}'
             )
-    if api_key:
-      if 'GOOGLE_API_KEY' in env_vars:
-        click.secho(
-            'Ignoring GOOGLE_API_KEY in .env as `--api_key` was'
-            ' explicitly passed and takes precedence',
-            fg='yellow',
-        )
-      else:
-        env_vars['GOOGLE_GENAI_USE_ENTERPRISE'] = '1'
-        env_vars['GOOGLE_API_KEY'] = api_key
-    elif not project:
-      if 'GOOGLE_API_KEY' in env_vars:
-        api_key = env_vars['GOOGLE_API_KEY']
-        click.echo(f'api_key set by GOOGLE_API_KEY in {env_file}')
     if env_vars:
       if 'env_vars' in agent_config:
         # sorted() over a dict iterates its keys, so this prints the variable
@@ -2031,11 +2050,32 @@ def to_agent_engine(
     _apply_service_account_to_agent_config(agent_config, service_account)
     # Set env_vars in agent_config to None if it is not set.
     agent_config['env_vars'] = agent_config.get('env_vars', env_vars)
+    if api_key:
+      # Merge into the env_vars being deployed (from .env or the config file)
+      # so the user's own variables survive.
+      deployed_env_vars = _deployed_env_vars(agent_config)
+      if 'GOOGLE_API_KEY' in env_vars:
+        click.secho(
+            'Ignoring GOOGLE_API_KEY in .env as `--api_key` was'
+            ' explicitly passed and takes precedence',
+            fg='yellow',
+        )
+      elif 'GOOGLE_API_KEY' in deployed_env_vars:
+        click.secho(
+            'Ignoring GOOGLE_API_KEY in agent platform config env_vars as'
+            ' `--api_key` was explicitly passed and takes precedence',
+            fg='yellow',
+        )
+      deployed_env_vars['GOOGLE_GENAI_USE_ENTERPRISE'] = '1'
+      deployed_env_vars['GOOGLE_API_KEY'] = api_key
+    elif not project:
+      if 'GOOGLE_API_KEY' in env_vars:
+        api_key = env_vars['GOOGLE_API_KEY']
+        click.echo(f'api_key set by GOOGLE_API_KEY in {env_file}')
     if otel_to_cloud:
       # Merge into the env_vars being deployed (from .env or the config file)
       # so the user's own variables survive.
-      deployed_env_vars = agent_config['env_vars'] or {}
-      agent_config['env_vars'] = deployed_env_vars
+      deployed_env_vars = _deployed_env_vars(agent_config)
       if 'GOOGLE_CLOUD_AGENT_ENGINE_ENABLE_TELEMETRY' in deployed_env_vars:
         click.secho(
             'Ignoring GOOGLE_CLOUD_AGENT_ENGINE_ENABLE_TELEMETRY in env_vars'
@@ -2112,8 +2152,11 @@ def to_agent_engine(
 
     def create_dockerfile_for_agent_engine(resource_name: str) -> None:
       requirements_txt_path = os.path.join(agent_src_path, 'requirements.txt')
-      install_agent_deps = _render_install_agent_deps(
-          app_name, requirements_txt_path, '# No requirements.txt found.'
+      has_requirements, has_local_deps = inspect_requirements(
+          requirements_txt_path
+      )
+      install_agent_deps_pre, install_agent_deps_post = (
+          agent_deps_install_layers(app_name, has_requirements, has_local_deps)
       )
       validate_agent_import = not skip_agent_import_validation
       supports_agent_loader = parse(adk_version) >= parse(
@@ -2163,7 +2206,8 @@ def to_agent_engine(
           app_name=app_name,
           port=8080,
           command='api_server',
-          install_agent_deps=install_agent_deps,
+          install_agent_deps_pre=install_agent_deps_pre,
+          install_agent_deps_post=install_agent_deps_post,
           service_options=_get_service_options_by_adk_version(
               adk_version,
               session_service_uri or agent_engine_uri,
@@ -2393,8 +2437,11 @@ def to_gke(
     ignore_func = _get_ignore_patterns_func(agent_folder)
     shutil.copytree(agent_folder, agent_src_path, ignore=ignore_func)
     requirements_txt_path = os.path.join(agent_src_path, 'requirements.txt')
-    install_agent_deps = _render_install_agent_deps(
-        app_name, requirements_txt_path, ''
+    has_requirements, has_local_deps = inspect_requirements(
+        requirements_txt_path
+    )
+    install_agent_deps_pre, install_agent_deps_post = agent_deps_install_layers(
+        app_name, has_requirements, has_local_deps
     )
     staged_extra_packages = _stage_extra_packages(
         [(pkg, os.getcwd()) for pkg in extra_packages or []],
@@ -2421,7 +2468,8 @@ def to_gke(
         app_name=app_name,
         port=port,
         command='api_server --with_ui' if with_ui else 'api_server',
-        install_agent_deps=install_agent_deps,
+        install_agent_deps_pre=install_agent_deps_pre,
+        install_agent_deps_post=install_agent_deps_post,
         service_options=_get_service_options_by_adk_version(
             adk_version,
             session_service_uri,

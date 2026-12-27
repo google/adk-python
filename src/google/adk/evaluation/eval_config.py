@@ -28,6 +28,7 @@ from pydantic import Discriminator
 from pydantic import Field
 from pydantic import model_validator
 from pydantic import SerializeAsAny
+from pydantic import StrictBool
 from pydantic import Tag
 
 from ..agents.common_configs import CodeConfig
@@ -37,6 +38,7 @@ from ._multi_run_aggregation_methods import get_built_in_aggregation_methods
 from .constants import DEFAULT_LIVE_TIMEOUT_SECONDS
 from .eval_metrics import BaseCriterion
 from .eval_metrics import MetricInfo
+from .eval_metrics import PrebuiltMetrics
 from .eval_metrics import Threshold
 from .simulation._llm_audio_user_simulator import LlmAudioUserSimulatorConfig
 from .simulation.llm_backed_user_simulator import LlmBackedUserSimulatorConfig
@@ -578,6 +580,16 @@ is set each case runs once. `AgentEvaluator` and `adk web` do not read it yet;
       ),
   )
 
+  enable_sse_streaming: StrictBool = Field(
+      default=False,
+      description=(
+          "Whether to stream non-live inference responses over Server-Sent"
+          " Events (SSE) and report turn time-to-first-response-token (TTFT)"
+          " via `time_to_first_response_token_v1`. Defaults to False. Cannot be"
+          " combined with `live_model_config`."
+      ),
+  )
+
   @model_validator(mode="before")
   @classmethod
   def _inject_default_user_simulator_type(cls, values: Any) -> Any:
@@ -629,6 +641,16 @@ is set each case runs once. `AgentEvaluator` and `adk web` do not read it yet;
       raise ValueError(
           "multi_run_config.cross_run_scoring_by_metric has rules for metrics"
           f" that are not in criteria: {unknown_metrics}."
+      )
+    return self
+
+  @model_validator(mode="after")
+  def _validate_sse_streaming(self) -> EvalConfig:
+    """Rejects invalid live and SSE streaming combinations."""
+    if self.live_model_config is not None and self.enable_sse_streaming:
+      raise ValueError(
+          "EvalConfig cannot combine live_model_config with"
+          " enable_sse_streaming=True."
       )
     return self
 
@@ -690,7 +712,9 @@ def get_eval_metrics_from_config(eval_config: EvalConfig) -> list[EvalMetric]:
   In addition to the metrics explicitly configured in `eval_config.criteria`,
   the informational efficiency metrics in `_DEFAULT_EFFICIENCY_METRICS` are
   always appended, so that efficiency is reported for every eval without any
-  configuration. These metrics never pass or fail.
+  configuration. When `eval_config.enable_sse_streaming` is True,
+  `time_to_first_response_token_v1` is also appended automatically. These metrics never
+  pass or fail.
 
   They cannot be configured, though: naming one in `criteria` means giving it a
   threshold, and these metrics reject a threshold, so the eval fails with a
@@ -734,4 +758,9 @@ def get_eval_metrics_from_config(eval_config: EvalConfig) -> list[EvalMetric]:
       eval_metric._config_custom_function_path = custom_function_path  # pylint: disable=protected-access
       eval_metric_list.append(eval_metric)
 
-  return append_default_efficiency_metrics(eval_metric_list)
+  metrics = append_default_efficiency_metrics(eval_metric_list)
+  if eval_config.enable_sse_streaming:
+    ttft_metric_name = PrebuiltMetrics.TIME_TO_FIRST_RESPONSE_TOKEN_V1.value
+    if all(m.metric_name != ttft_metric_name for m in metrics):
+      metrics.append(EvalMetric(metric_name=ttft_metric_name))
+  return metrics

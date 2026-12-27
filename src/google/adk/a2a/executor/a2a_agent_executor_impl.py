@@ -30,12 +30,14 @@ from a2a.types import TaskStatusUpdateEvent
 from typing_extensions import override
 
 from .. import _compat
+from ...agents.llm.task._finish_task_tool import without_nested_finish_task
 from ...events.event import Event
 from ...runners import Runner
 from ...sessions import base_session_service
 from ...utils._error_reporting import report_error
 from ..agent.interceptors.new_integration_extension import _NEW_A2A_ADK_INTEGRATION_EXTENSION
 from ..converters._file_uri_policy import DisallowedFileUriError
+from ..converters._user_parts import DisallowedUserPartError
 from ..converters.from_adk_event import create_error_status_event
 from ..converters.long_running_functions import handle_user_input
 from ..converters.long_running_functions import LongRunningFunctions
@@ -143,11 +145,8 @@ class _A2aAgentExecutor(AgentExecutor):
     message, task_id, context_id = _require_request_context(context)
 
     try:
-      run_request = self._config.request_converter(
-          context,
-          self._config._effective_a2a_part_converter(),
-      )
-    except DisallowedFileUriError as e:
+      run_request = self._config._convert_request(context)
+    except (DisallowedFileUriError, DisallowedUserPartError) as e:
       raise _compat.make_invalid_params_error(str(e)) from e
     except Exception as e:
       await self._publish_failure(task_id, context_id, event_queue, e)
@@ -233,7 +232,12 @@ class _A2aAgentExecutor(AgentExecutor):
 
     async def _on_event(adk_event: Event) -> None:
       nonlocal canceled_event
-      if adk_event and _is_abort_adk_event(adk_event):
+      # A nested finish_task is not this task. Other parts in the event stay.
+      forwarded = without_nested_finish_task(adk_event)
+      if forwarded is None:
+        return
+      adk_event = forwarded
+      if _is_abort_adk_event(adk_event):
         canceled_event = create_error_status_event(
             adk_event, task_id, context_id
         )

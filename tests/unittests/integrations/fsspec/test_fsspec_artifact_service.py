@@ -29,6 +29,7 @@ from datetime import datetime
 from datetime import timedelta
 from datetime import timezone
 import io
+import os
 from pathlib import Path
 import sys
 import threading
@@ -37,6 +38,7 @@ from typing import Any
 from unittest import mock
 import uuid
 
+from fsspec.implementations.local import LocalFileSystem
 from google.adk.artifacts import artifact_util
 from google.adk.errors.input_validation_error import InputValidationError
 from google.adk.features import FeatureName
@@ -1534,6 +1536,145 @@ async def test_local_backend_handles_file_ancestor_as_absent(
   )
 
 
+@pytest.mark.parametrize("backend", ["memory", "file"])
+@pytest.mark.parametrize(
+    ("first_name", "second_name"),
+    [
+        ("report", "report/0"),
+        ("report", "report/0/sub"),
+        ("report/0", "report"),
+        ("report/0/sub", "report"),
+    ],
+)
+async def test_hierarchical_backend_rejects_numeric_nested_collision(
+    tmp_path: Path,
+    backend: str,
+    first_name: str,
+    second_name: str,
+) -> None:
+  """A name colliding with '<name>/<version>' raises InputValidationError."""
+  base_url = (
+      f"memory://adk-fsspec-{uuid.uuid4().hex}"
+      if backend == "memory"
+      else tmp_path.as_uri()
+  )
+  service = FsspecArtifactService(base_url)
+  payload = types.Part.from_bytes(data=b"data", mime_type="application/pdf")
+
+  v0 = await service.save_artifact(
+      **SCOPE, filename=first_name, artifact=payload
+  )
+  assert v0 == 0
+
+  with pytest.raises(InputValidationError, match="conflicts"):
+    await service.save_artifact(**SCOPE, filename=second_name, artifact=payload)
+
+  assert await service.list_versions(**SCOPE, filename=first_name) == [0]
+  assert await service.list_versions(**SCOPE, filename=second_name) == []
+  loaded = await service.load_artifact(**SCOPE, filename=first_name, version=0)
+  assert loaded is not None and loaded.inline_data is not None
+  assert loaded.inline_data.data == b"data"
+  assert (
+      await service.load_artifact(**SCOPE, filename=second_name, version=0)
+      is None
+  )
+
+
+@pytest.mark.parametrize("backend", ["memory", "file"])
+async def test_hierarchical_backend_rejects_later_version_collision(
+    tmp_path: Path, backend: str
+) -> None:
+  """Saving 'report' again fails cleanly when 'report/1' exists."""
+  base_url = (
+      f"memory://adk-fsspec-{uuid.uuid4().hex}"
+      if backend == "memory"
+      else tmp_path.as_uri()
+  )
+  service = FsspecArtifactService(base_url)
+  payload = types.Part.from_bytes(
+      data=b"data", mime_type="application/octet-stream"
+  )
+
+  assert (
+      await service.save_artifact(**SCOPE, filename="report", artifact=payload)
+      == 0
+  )
+  assert (
+      await service.save_artifact(
+          **SCOPE, filename="report/1", artifact=payload
+      )
+      == 0
+  )
+
+  with pytest.raises(InputValidationError, match="conflicts"):
+    await service.save_artifact(**SCOPE, filename="report", artifact=payload)
+
+  assert await service.list_versions(**SCOPE, filename="report") == [0]
+
+
+async def test_gcs_backend_allows_numeric_nested_artifact(
+    store: FakeFsspecObjectStore, svc: FsspecArtifactService
+) -> None:
+  """Flat object stores like gs:// allow both 'report' and 'report/0'."""
+  del store
+  payload = types.Part.from_bytes(data=b"data", mime_type="application/pdf")
+  assert (
+      await svc.save_artifact(**SCOPE, filename="report/0", artifact=payload)
+      == 0
+  )
+  assert (
+      await svc.save_artifact(**SCOPE, filename="report", artifact=payload) == 0
+  )
+  assert await svc.list_versions(**SCOPE, filename="report") == [0]
+  assert await svc.list_versions(**SCOPE, filename="report/0") == [0]
+
+
+async def test_gcs_backend_retries_conflict_below_version_object(
+    svc: FsspecArtifactService,
+) -> None:
+  """On gs://, a conflict under the 'report/0' object advances the version."""
+  payload = types.Part.from_bytes(data=b"data", mime_type="application/pdf")
+  await svc.save_artifact(**SCOPE, filename="report", artifact=payload)
+  real_create = svc._backend_adapter.create_object
+  keys: list[str] = []
+
+  def conflict_once(key: str, data: bytes, **kwargs: Any) -> None:
+    keys.append(key)
+    if len(keys) == 1:
+      raise FileExistsError(key)
+    real_create(key, data, **kwargs)
+
+  with mock.patch.object(
+      svc._backend_adapter, "create_object", side_effect=conflict_once
+  ):
+    version = await svc.save_artifact(
+        **SCOPE, filename="report/0/sub", artifact=payload
+    )
+
+  assert version == 1
+  assert await svc.list_versions(**SCOPE, filename="report/0/sub") == [1]
+
+
+async def test_gcs_backend_skips_directory_handling(
+    store: FakeFsspecObjectStore, svc: FsspecArtifactService
+) -> None:
+  """On gs://, a missing-object error is not retried and delete skips rmdir."""
+  payload = types.Part.from_bytes(data=b"data", mime_type="application/pdf")
+  with mock.patch.object(
+      svc._backend_adapter,
+      "create_object",
+      side_effect=FileNotFoundError("b"),
+  ) as create:
+    with pytest.raises(FileNotFoundError):
+      await svc.save_artifact(**SCOPE, filename="report/x", artifact=payload)
+  assert create.call_count == 1
+
+  await svc.save_artifact(**SCOPE, filename="report/x", artifact=payload)
+  with mock.patch.object(store, "rmdir") as rmdir:
+    await svc.delete_artifact(**SCOPE, filename="report/x")
+  rmdir.assert_not_called()
+
+
 async def test_memory_backend_rejects_metadata_and_honors_tombstone() -> None:
   """Real memory:// rejects metadata inputs and honors rewind tombstones."""
   root = f"adk-fsspec-{uuid.uuid4().hex}"
@@ -2191,3 +2332,201 @@ async def test_gcs_service_reads_and_versions_match_artifacts_written_by_fsspec(
       ) == await service.get_artifact_version(
           **SCOPE, filename=filename, version=version
       )
+
+
+@pytest.mark.parametrize("backend", ["memory", "file"])
+@pytest.mark.parametrize("nested_name", ["report/0", "report/0/sub"])
+async def test_delete_nested_artifact_cleans_empty_dirs(
+    tmp_path: Path, backend: str, nested_name: str
+) -> None:
+  """Deleting an artifact under ``report/0`` leaves ``report`` saveable."""
+  base_url = (
+      f"memory://adk-fsspec-{uuid.uuid4().hex}"
+      if backend == "memory"
+      else tmp_path.as_uri()
+  )
+  service = FsspecArtifactService(base_url)
+  await service.save_artifact(
+      **SCOPE,
+      filename=nested_name,
+      artifact=types.Part.from_bytes(data=b"nested", mime_type="text/plain"),
+  )
+  await service.delete_artifact(**SCOPE, filename=nested_name)
+
+  version = await service.save_artifact(
+      **SCOPE,
+      filename="report",
+      artifact=types.Part.from_bytes(data=b"parent", mime_type="text/plain"),
+  )
+  assert version == 0
+  loaded = await service.load_artifact(**SCOPE, filename="report")
+  assert loaded is not None
+  assert loaded.inline_data is not None
+  assert loaded.inline_data.data == b"parent"
+
+
+async def test_save_retries_when_concurrent_delete_prunes_artifact_dir(
+    tmp_path: Path,
+) -> None:
+  """A save retries when a concurrent delete prunes its artifact directory."""
+  service = FsspecArtifactService(f"file://{tmp_path / 'artifacts'}")
+  fs = service._fs
+  real_open = fs.open
+  pruned: list[str] = []
+
+  def open_after_prune(path: str, mode: str = "rb", **kwargs: Any) -> Any:
+    if mode == "xb" and not pruned:
+      parent = path.rsplit("/", 1)[0]
+      fs.rmdir(parent)
+      pruned.append(parent)
+    return real_open(path, mode, **kwargs)
+
+  with mock.patch.object(fs, "open", side_effect=open_after_prune):
+    version = await service.save_artifact(
+        **SCOPE,
+        filename="report/x",
+        artifact=types.Part.from_bytes(data=b"data", mime_type="text/plain"),
+    )
+
+  assert pruned
+  assert version == 0
+  loaded = await service.load_artifact(**SCOPE, filename="report/x")
+  assert loaded is not None
+  assert loaded.inline_data is not None
+  assert loaded.inline_data.data == b"data"
+
+
+async def test_save_rejects_file_ancestor_reported_as_not_found(
+    tmp_path: Path,
+) -> None:
+  """A FileNotFoundError from a file ancestor, as on Windows, is rejected."""
+  service = FsspecArtifactService(f"file://{tmp_path / 'artifacts'}")
+  payload = types.Part.from_bytes(data=b"data", mime_type="text/plain")
+  await service.save_artifact(**SCOPE, filename="report", artifact=payload)
+
+  with mock.patch.object(
+      service._backend_adapter,
+      "create_object",
+      side_effect=FileNotFoundError("path not found"),
+  ) as create:
+    with pytest.raises(InputValidationError, match="conflicts"):
+      await service.save_artifact(
+          **SCOPE, filename="report/0/sub", artifact=payload
+      )
+  assert create.call_count == 1
+
+
+async def test_save_rejects_directory_collision_reported_as_permission_error(
+    tmp_path: Path,
+) -> None:
+  """A PermissionError on a directory key, as on Windows, is rejected."""
+  service = FsspecArtifactService(f"file://{tmp_path / 'artifacts'}")
+  payload = types.Part.from_bytes(data=b"data", mime_type="text/plain")
+  await service.save_artifact(**SCOPE, filename="report/0", artifact=payload)
+
+  with mock.patch.object(
+      service._backend_adapter,
+      "create_object",
+      side_effect=PermissionError("access denied"),
+  ) as create:
+    with pytest.raises(InputValidationError, match="conflicts"):
+      await service.save_artifact(**SCOPE, filename="report", artifact=payload)
+    with pytest.raises(PermissionError):
+      await service.save_artifact(**SCOPE, filename="other", artifact=payload)
+  assert create.call_count == 2
+
+
+class _WindowsBackslashLocalFileSystem(LocalFileSystem):
+  """LocalFileSystem that normalizes backslashes like Windows does."""
+
+  # fsspec's own spelling of its instance-caching switch.
+  cachable = False  # codespell:ignore cachable
+
+  @classmethod
+  def _strip_protocol(cls, path: Any) -> str:
+    return str(super()._strip_protocol(path)).replace("\\", "/")
+
+
+async def test_windows_backslash_collision_and_delete_cleanup(
+    tmp_path: Path,
+) -> None:
+  """Windows-normalized backslashes detect collisions and prune empty dirs."""
+  root = tmp_path / "artifacts"
+  service = FsspecArtifactService(
+      root.as_uri(), fs=_WindowsBackslashLocalFileSystem()
+  )
+  payload = types.Part.from_bytes(data=b"data", mime_type="text/plain")
+  scope_dir = root / "app" / "u" / "s"
+
+  assert (
+      await service.save_artifact(**SCOPE, filename="report", artifact=payload)
+      == 0
+  )
+  with pytest.raises(InputValidationError, match="conflicts"):
+    await service.save_artifact(
+        **SCOPE, filename=r"report\0\sub", artifact=payload
+    )
+
+  await service.delete_artifact(**SCOPE, filename="report")
+  assert (
+      await service.save_artifact(
+          **SCOPE, filename=r"report\0", artifact=payload
+      )
+      == 0
+  )
+  await service.delete_artifact(**SCOPE, filename=r"report\0")
+  assert not (scope_dir / "report").exists()
+  assert scope_dir.is_dir()
+
+  assert (
+      await service.save_artifact(
+          **SCOPE, filename=r"report\0\sub", artifact=payload
+      )
+      == 0
+  )
+  await service.delete_artifact(**SCOPE, filename=r"report\0\sub")
+  assert not (scope_dir / "report").exists()
+  assert (
+      await service.save_artifact(**SCOPE, filename="report", artifact=payload)
+      == 0
+  )
+
+
+@pytest.mark.skipif(os.sep != "/", reason="POSIX literal backslash")
+async def test_posix_literal_backslash_filenames_stay_intact(
+    tmp_path: Path,
+) -> None:
+  """On POSIX, literal backslashes in filenames are not split as separators."""
+  root = tmp_path / "artifacts"
+  service = FsspecArtifactService(root.as_uri())
+  payload = types.Part.from_bytes(data=b"data", mime_type="text/plain")
+  scope_dir = root / "app" / "u" / "s"
+
+  assert (
+      await service.save_artifact(**SCOPE, filename="report", artifact=payload)
+      == 0
+  )
+  assert (
+      await service.save_artifact(
+          **SCOPE, filename=r"report\0", artifact=payload
+      )
+      == 0
+  )
+  with pytest.raises(InputValidationError, match="conflicts"):
+    await service.save_artifact(
+        **SCOPE, filename=r"report\0/0/sub", artifact=payload
+    )
+
+  assert (
+      await service.save_artifact(
+          **SCOPE, filename=r"report\0/sub", artifact=payload
+      )
+      == 0
+  )
+  await service.delete_artifact(**SCOPE, filename=r"report\0")
+  assert await service.list_versions(**SCOPE, filename=r"report\0/sub") == [0]
+
+  await service.delete_artifact(**SCOPE, filename=r"report\0/sub")
+  assert not (scope_dir / r"report\0").exists()
+  assert (scope_dir / "report" / "0").is_file()
+  assert scope_dir.is_dir()

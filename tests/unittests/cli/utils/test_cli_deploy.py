@@ -150,6 +150,64 @@ def agent_dir(tmp_path: Path) -> Callable[[bool, bool], Path]:
   return _factory
 
 
+def test_has_local_path_dependency() -> None:
+  """Detects whether requirements.txt lines point to local paths or files."""
+  has_local = _dockerfile_template._has_local_path_dependency
+  # Remote dependencies (normal requirements)
+  assert not has_local("pytest\n")
+  assert not has_local("google-adk[a2a]==1.2.0\n")
+  assert not has_local("requests>=2.0,<3.0; python_version >= '3.10'\n")
+  assert not has_local("pytest  # inline comment\n")
+  assert not has_local("# ./local_path_in_comment\n")
+  assert not has_local("")
+
+  # Everything else is treated as local
+  assert has_local("-e .\n")
+  assert has_local("-e.\n")
+  assert has_local("-e ./subpkg\n")
+  assert has_local("--editable .\n")
+  assert has_local("--editable=./subpkg\n")
+  assert has_local("./subpkg\n")
+  assert has_local("../sibling_pkg\n")
+  assert has_local(".\n")
+  assert has_local("..\n")
+  assert has_local("/opt/local_pkg\n")
+  assert has_local("~/my_pkg\n")
+  assert has_local("file:///path/to/pkg\n")
+  assert has_local("pkg @ file:///path/to/pkg\n")
+  assert has_local("pkg @ ./local_pkg\n")
+  assert has_local("pkg @ /opt/pkg\n")
+  assert has_local("pkg @ https://example.com/pkg.tar.gz\n")
+  assert has_local("git+https://github.com/org/repo.git\n")
+  assert has_local("https://example.com/package.whl\n")
+  assert has_local("--extra-index-url https://pypi.org/simple\n")
+  assert has_local("my_package-0.1.0-py3-none-any.whl\n")
+  assert has_local("my_package-0.1.0.tar.gz\n")
+  assert has_local("pkg.tar.bz2\n")
+  assert has_local("pkg.tar.xz\n")
+  assert has_local("-r base-requirements.txt\n")
+  assert has_local("-rbase.txt\n")
+  assert has_local("-c constraints.txt\n")
+  assert has_local("-cconstraints.txt\n")
+  assert has_local("--find-links ./wheels\n")
+  assert has_local("subpkg/\n")
+  assert has_local(".\\subpkg\n")
+
+
+def test_inspect_requirements(tmp_path: Path) -> None:
+  """Inspects requirements.txt presence and local dependency flag."""
+  inspect = _dockerfile_template.inspect_requirements
+  req_file = tmp_path / "requirements.txt"
+
+  assert inspect(str(req_file)) == (False, False)
+
+  req_file.write_text("pytest\n")
+  assert inspect(str(req_file)) == (True, False)
+
+  req_file.write_text("-e .\n")
+  assert inspect(str(req_file)) == (True, True)
+
+
 # _resolve_project
 def test_resolve_project_with_option() -> None:
   """It should return the explicit project value untouched."""
@@ -398,6 +456,93 @@ def test_to_agent_engine_happy_path(
       "google-cloud-aiplatform[adk,agent_engines]>=2.2,<3"
       in requirements_file.read_text()
   )
+  dockerfile_content = agent_file.read_text()
+  agent_copy = 'COPY --chown=myuser:myuser "agents/agent/" "/app/agents/agent/"'
+  req_copy = (
+      'COPY --chown=myuser:myuser "agents/agent/requirements.txt"'
+      ' "/app/agents/agent/requirements.txt"'
+  )
+  req_install = (
+      'RUN ["pip", "install", "-r", "/app/agents/agent/requirements.txt"]'
+  )
+  assert dockerfile_content.index(req_copy) < dockerfile_content.index(
+      req_install
+  )
+  assert dockerfile_content.index(req_install) < dockerfile_content.index(
+      agent_copy
+  )
+
+
+def test_to_agent_engine_with_local_dependency_copies_agent_before_pip(
+    monkeypatch: pytest.MonkeyPatch,
+    agent_dir: Callable[[bool, bool], Path],
+) -> None:
+  """Local dependency preserves copy-before-install order for agent engine."""
+  rmtree_recorder = _Recorder()
+  monkeypatch.setattr(shutil, "rmtree", rmtree_recorder)
+  create_recorder = _Recorder()
+
+  fake_agentplatform = types.ModuleType("agentplatform")
+
+  class _FakeRuntimes:
+
+    def create(self, **kwargs: Any) -> Any:
+      create_recorder(**kwargs)
+      return types.SimpleNamespace(
+          api_resource=types.SimpleNamespace(
+              name="projects/p/locations/l/reasoningEngines/e"
+          )
+      )
+
+    def update(self, *, name: str, config: Dict[str, Any]) -> None:
+      del name
+      del config
+
+  class _FakeAgentPlatformClient:
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+      del args
+      del kwargs
+      self.runtimes = _FakeRuntimes()
+
+  fake_agentplatform.Client = _FakeAgentPlatformClient
+  monkeypatch.setitem(sys.modules, "agentplatform", fake_agentplatform)
+  monkeypatch.setattr(
+      "src.google.adk.dependencies._agentplatform.agentplatform",
+      fake_agentplatform,
+  )
+
+  src_dir = agent_dir(True, False)
+  (src_dir / "requirements.txt").write_text("-e .\n")
+  tmp_dir = src_dir.parent / "tmp"
+
+  cli_deploy.to_agent_engine(
+      agent_folder=str(src_dir),
+      temp_folder="tmp",
+      trace_to_cloud=True,
+      project="my-gcp-project",
+      region="us-central1",
+      display_name="My Test Agent",
+      description="A test agent.",
+      adk_version="1.2.0",
+  )
+
+  agent_file = tmp_dir / "Dockerfile"
+  assert agent_file.is_file()
+  dockerfile_content = agent_file.read_text()
+
+  agent_copy = 'COPY --chown=myuser:myuser "agents/agent/" "/app/agents/agent/"'
+  req_copy = 'COPY --chown=myuser:myuser "agents/agent/requirements.txt"'
+  req_install = (
+      'RUN ["pip", "install", "-r", "/app/agents/agent/requirements.txt"]'
+  )
+
+  assert req_copy not in dockerfile_content
+  assert req_install in dockerfile_content
+  assert agent_copy in dockerfile_content
+  assert dockerfile_content.index(agent_copy) < dockerfile_content.index(
+      req_install
+  )
 
 
 def test_to_agent_engine_raises_when_explicit_config_file_missing(
@@ -526,6 +671,23 @@ def test_to_gke_happy_path(
   assert (
       'RUN ["pip", "install", "google-adk[a2a]==1.2.0"]' in dockerfile_content
   )
+  agent_copy = 'COPY --chown=myuser:myuser "agents/agent/" "/app/agents/agent/"'
+  if include_requirements:
+    req_copy = (
+        'COPY --chown=myuser:myuser "agents/agent/requirements.txt"'
+        ' "/app/agents/agent/requirements.txt"'
+    )
+    req_install = (
+        'RUN ["pip", "install", "-r", "/app/agents/agent/requirements.txt"]'
+    )
+    assert dockerfile_content.index(req_copy) < dockerfile_content.index(
+        req_install
+    )
+    assert dockerfile_content.index(req_install) < dockerfile_content.index(
+        agent_copy
+    )
+  else:
+    assert "# No requirements.txt found." in dockerfile_content
 
   assert len(run_recorder.calls) == 3, "Expected 3 subprocess calls"
 
@@ -603,6 +765,62 @@ def test_to_gke_happy_path(
 
   # 4. Verify cleanup
   assert str(rmtree_recorder.get_last_call_args()[0]) == str(tmp_path)
+
+
+def test_to_gke_with_local_dependency_copies_agent_before_pip(
+    monkeypatch: pytest.MonkeyPatch,
+    agent_dir: Callable[[bool, bool], Path],
+    tmp_path: Path,
+) -> None:
+  """Local requirements.txt deps keep copy-before-install order."""
+  run_recorder = _Recorder()
+  rmtree_recorder = _Recorder()
+
+  def mock_subprocess_run(*args: Any, **kwargs: Any) -> Any:
+    run_recorder(*args, **kwargs)
+    return mock.MagicMock(returncode=0)
+
+  monkeypatch.setattr(subprocess, "run", mock_subprocess_run)
+  monkeypatch.setattr(shutil, "rmtree", rmtree_recorder)
+
+  src_dir = agent_dir(True, False)
+  (src_dir / "requirements.txt").write_text("./subpkg\n")
+
+  cli_deploy.to_gke(
+      agent_folder=str(src_dir),
+      project="gke-proj",
+      region="us-east1",
+      cluster_name="my-gke-cluster",
+      service_name="gke-svc",
+      app_name="agent",
+      temp_folder=str(tmp_path),
+      port=9090,
+      trace_to_cloud=False,
+      otel_to_cloud=False,
+      with_ui=True,
+      log_level="debug",
+      adk_version="1.2.0",
+      allow_origins=["http://localhost:3000"],
+      session_service_uri="sqlite:///",
+      artifact_service_uri="gs://gke-bucket",
+  )
+
+  dockerfile_path = tmp_path / "Dockerfile"
+  assert dockerfile_path.is_file()
+  dockerfile_content = dockerfile_path.read_text()
+
+  agent_copy = 'COPY --chown=myuser:myuser "agents/agent/" "/app/agents/agent/"'
+  req_copy = 'COPY --chown=myuser:myuser "agents/agent/requirements.txt"'
+  req_install = (
+      'RUN ["pip", "install", "-r", "/app/agents/agent/requirements.txt"]'
+  )
+
+  assert req_copy not in dockerfile_content
+  assert req_install in dockerfile_content
+  assert agent_copy in dockerfile_content
+  assert dockerfile_content.index(agent_copy) < dockerfile_content.index(
+      req_install
+  )
 
 
 def test_to_gke_without_region_omits_location(
@@ -2585,6 +2803,329 @@ def test_to_agent_engine_otel_to_cloud_adds_to_deployed_env_vars(
   )
 
   assert captured[0]["env_vars"] == expected_env_vars
+
+
+# pylint: disable=redefined-outer-name
+@pytest.mark.parametrize(
+    "dotenv, config, otel_to_cloud, expected_env_vars",
+    [
+        pytest.param(
+            None,
+            {"env_vars": {"MY_SETTING": "keep-me"}},
+            False,
+            {
+                "MY_SETTING": "keep-me",
+                "GOOGLE_GENAI_USE_ENTERPRISE": "1",
+                "GOOGLE_API_KEY": "flag-key",
+            },
+            id="keeps_config_env_vars",
+        ),
+        pytest.param(
+            None,
+            {
+                "env_vars": {
+                    "MY_SETTING": "keep-me",
+                    "GOOGLE_API_KEY": "config-key",
+                }
+            },
+            False,
+            {
+                "MY_SETTING": "keep-me",
+                "GOOGLE_GENAI_USE_ENTERPRISE": "1",
+                "GOOGLE_API_KEY": "flag-key",
+            },
+            id="flag_replaces_config_api_key",
+        ),
+        pytest.param(
+            None,
+            {"env_vars": None},
+            False,
+            {
+                "GOOGLE_GENAI_USE_ENTERPRISE": "1",
+                "GOOGLE_API_KEY": "flag-key",
+            },
+            id="null_config_env_vars",
+        ),
+        pytest.param(
+            None,
+            {},
+            False,
+            {
+                "GOOGLE_GENAI_USE_ENTERPRISE": "1",
+                "GOOGLE_API_KEY": "flag-key",
+            },
+            id="config_without_env_vars",
+        ),
+        pytest.param(
+            None,
+            None,
+            False,
+            {
+                "GOOGLE_GENAI_USE_ENTERPRISE": "1",
+                "GOOGLE_API_KEY": "flag-key",
+            },
+            id="no_config_file",
+        ),
+        pytest.param(
+            "",
+            {"env_vars": {"MY_SETTING": "keep-me"}},
+            False,
+            {
+                "MY_SETTING": "keep-me",
+                "GOOGLE_GENAI_USE_ENTERPRISE": "1",
+                "GOOGLE_API_KEY": "flag-key",
+            },
+            id="empty_dotenv_keeps_config_env_vars",
+        ),
+        pytest.param(
+            'FROM_DOTENV="1"\n',
+            {"env_vars": {"FROM_CONFIG": "replaced-by-dotenv"}},
+            False,
+            {
+                "FROM_DOTENV": "1",
+                "GOOGLE_GENAI_USE_ENTERPRISE": "1",
+                "GOOGLE_API_KEY": "flag-key",
+            },
+            id="dotenv_takes_precedence_over_config",
+        ),
+        pytest.param(
+            'GOOGLE_API_KEY="dotenv-key"\nFROM_DOTENV="1"\n',
+            {"env_vars": {"FROM_CONFIG": "replaced-by-dotenv"}},
+            False,
+            {
+                "FROM_DOTENV": "1",
+                "GOOGLE_GENAI_USE_ENTERPRISE": "1",
+                "GOOGLE_API_KEY": "flag-key",
+            },
+            id="flag_replaces_dotenv_api_key",
+        ),
+        pytest.param(
+            None,
+            {"env_vars": {"MY_SETTING": "keep-me"}},
+            True,
+            {
+                "MY_SETTING": "keep-me",
+                "GOOGLE_GENAI_USE_ENTERPRISE": "1",
+                "GOOGLE_API_KEY": "flag-key",
+                "GOOGLE_CLOUD_AGENT_ENGINE_ENABLE_TELEMETRY": "true",
+                "ADK_CAPTURE_MESSAGE_CONTENT_IN_SPANS": "false",
+            },
+            id="with_otel_to_cloud",
+        ),
+    ],
+)
+def test_to_agent_engine_api_key_adds_to_deployed_env_vars(
+    monkeypatch: pytest.MonkeyPatch,
+    agent_dir: Callable[[bool, bool], Path],
+    dotenv: str | None,
+    config: dict[str, Any] | None,
+    otel_to_cloud: bool,
+    expected_env_vars: dict[str, str],
+) -> None:
+  """`--api_key` adds its variables to the env_vars it deploys."""
+  monkeypatch.setattr(shutil, "rmtree", _Recorder())
+  # Express Mode passes no project, and the gcloud lookup finds none either.
+  monkeypatch.setattr(
+      subprocess,
+      "run",
+      lambda *a, **k: types.SimpleNamespace(stdout="\n"),
+  )
+  captured: list[dict[str, Any]] = []
+  recording_agentplatform = _make_recording_agentplatform(captured)
+  monkeypatch.setitem(sys.modules, "agentplatform", recording_agentplatform)
+  monkeypatch.setattr(
+      "src.google.adk.dependencies._agentplatform.agentplatform",
+      recording_agentplatform,
+  )
+  src_dir = agent_dir(False, False)
+  if dotenv is not None:
+    (src_dir / ".env").write_text(dotenv)
+  config_file = None
+  if config is not None:
+    config_file = src_dir.parent / "config.json"
+    config_file.write_text(json.dumps(config))
+
+  cli_deploy.to_agent_engine(
+      agent_folder=str(src_dir),
+      temp_folder="tmp",
+      api_key="flag-key",
+      adk_version="1.2.0",
+      agent_engine_config_file=str(config_file) if config_file else None,
+      otel_to_cloud=otel_to_cloud,
+  )
+
+  assert captured[0]["env_vars"] == expected_env_vars
+
+
+@pytest.mark.parametrize(
+    "dotenv, config_env_vars, expected_notice",
+    [
+        pytest.param(
+            None,
+            {"GOOGLE_API_KEY": "replaced-key-value"},
+            "Ignoring GOOGLE_API_KEY in agent platform config env_vars",
+            id="config_has_api_key",
+        ),
+        pytest.param(
+            'GOOGLE_API_KEY="replaced-key-value"\n',
+            {"MY_SETTING": "keep-me"},
+            "Ignoring GOOGLE_API_KEY in .env",
+            id="dotenv_has_api_key",
+        ),
+        pytest.param(
+            None,
+            {"MY_SETTING": "keep-me"},
+            None,
+            id="no_api_key_to_replace",
+        ),
+    ],
+)
+def test_to_agent_engine_api_key_notice_when_replacing_api_key(
+    monkeypatch: pytest.MonkeyPatch,
+    agent_dir: Callable[[bool, bool], Path],
+    dotenv: str | None,
+    config_env_vars: dict[str, str],
+    expected_notice: str | None,
+) -> None:
+  """`--api_key` says which key it replaces, without printing the values."""
+  monkeypatch.setattr(shutil, "rmtree", _Recorder())
+  monkeypatch.setattr(
+      subprocess,
+      "run",
+      lambda *a, **k: types.SimpleNamespace(stdout="\n"),
+  )
+  captured: list[dict[str, Any]] = []
+  recording_agentplatform = _make_recording_agentplatform(captured)
+  monkeypatch.setitem(sys.modules, "agentplatform", recording_agentplatform)
+  monkeypatch.setattr(
+      "src.google.adk.dependencies._agentplatform.agentplatform",
+      recording_agentplatform,
+  )
+  src_dir = agent_dir(False, False)
+  if dotenv is not None:
+    (src_dir / ".env").write_text(dotenv)
+  config_file = src_dir.parent / "config.json"
+  config_file.write_text(json.dumps({"env_vars": config_env_vars}))
+
+  with mock.patch("click.secho") as mocked_secho:
+    cli_deploy.to_agent_engine(
+        agent_folder=str(src_dir),
+        temp_folder="tmp",
+        api_key="flag-key-value",
+        adk_version="1.2.0",
+        agent_engine_config_file=str(config_file),
+    )
+
+  messages = [str(c[0][0]) for c in mocked_secho.call_args_list if c[0]]
+  notices = [m for m in messages if "Ignoring GOOGLE_API_KEY" in m]
+  if expected_notice is None:
+    assert not notices
+  else:
+    assert len(notices) == 1
+    assert expected_notice in notices[0]
+  assert not [m for m in messages if "replaced-key-value" in m]
+  assert not [m for m in messages if "flag-key-value" in m]
+  assert captured[0]["env_vars"]["GOOGLE_API_KEY"] == "flag-key-value"
+
+
+@pytest.mark.parametrize(
+    "config_env_vars",
+    [
+        pytest.param(["MY_SETTING"], id="list"),
+        pytest.param("MY_SETTING=1", id="string"),
+        pytest.param([], id="empty_list"),
+        pytest.param("", id="empty_string"),
+        pytest.param(False, id="false"),
+    ],
+)
+@pytest.mark.parametrize(
+    "flag_kwargs",
+    [
+        pytest.param({"api_key": "flag-key"}, id="api_key"),
+        pytest.param(
+            {
+                "project": "my-gcp-project",
+                "region": "us-central1",
+                "otel_to_cloud": True,
+            },
+            id="otel_to_cloud",
+        ),
+    ],
+)
+def test_to_agent_engine_rejects_non_object_config_env_vars(
+    monkeypatch: pytest.MonkeyPatch,
+    agent_dir: Callable[[bool, bool], Path],
+    flag_kwargs: dict[str, Any],
+    config_env_vars: Any,
+) -> None:
+  """A flag that adds env_vars rejects config env_vars that are not an object."""
+  monkeypatch.setattr(shutil, "rmtree", _Recorder())
+  monkeypatch.setattr(
+      subprocess,
+      "run",
+      lambda *a, **k: types.SimpleNamespace(stdout="\n"),
+  )
+  captured: list[dict[str, Any]] = []
+  created: list[Any] = []
+  recording_agentplatform = _make_recording_agentplatform(captured, created)
+  monkeypatch.setitem(sys.modules, "agentplatform", recording_agentplatform)
+  monkeypatch.setattr(
+      "src.google.adk.dependencies._agentplatform.agentplatform",
+      recording_agentplatform,
+  )
+  src_dir = agent_dir(False, False)
+  config_file = src_dir.parent / "config.json"
+  config_file.write_text(json.dumps({"env_vars": config_env_vars}))
+
+  with pytest.raises(click.ClickException) as exc_info:
+    cli_deploy.to_agent_engine(
+        agent_folder=str(src_dir),
+        temp_folder="tmp",
+        adk_version="1.2.0",
+        agent_engine_config_file=str(config_file),
+        **flag_kwargs,
+    )
+
+  assert exc_info.value.message == (
+      "env_vars in agent platform config must be a JSON object."
+  )
+  assert not created
+  assert not captured
+
+
+def test_to_agent_engine_uses_dotenv_api_key_for_express_mode(
+    monkeypatch: pytest.MonkeyPatch,
+    agent_dir: Callable[[bool, bool], Path],
+) -> None:
+  """Without `--api_key` or a project, the `.env` GOOGLE_API_KEY is used."""
+  monkeypatch.setattr(shutil, "rmtree", _Recorder())
+  monkeypatch.setattr(
+      subprocess,
+      "run",
+      lambda *a, **k: types.SimpleNamespace(stdout="\n"),
+  )
+  captured: list[dict[str, Any]] = []
+  recording_agentplatform = _make_recording_agentplatform(captured)
+  monkeypatch.setitem(sys.modules, "agentplatform", recording_agentplatform)
+  monkeypatch.setattr(
+      "src.google.adk.dependencies._agentplatform.agentplatform",
+      recording_agentplatform,
+  )
+  src_dir = agent_dir(False, False)
+  (src_dir / ".env").write_text('GOOGLE_API_KEY="dotenv-key"\n')
+
+  cli_deploy.to_agent_engine(
+      agent_folder=str(src_dir),
+      temp_folder="tmp",
+      adk_version="1.2.0",
+  )
+
+  assert captured[0]["env_vars"] == {"GOOGLE_API_KEY": "dotenv-key"}
+  dockerfile = (src_dir.parent / "tmp" / "Dockerfile").read_text()
+  assert "--express_mode" in dockerfile
+
+
+# pylint: enable=redefined-outer-name
 
 
 # _robust_rmtree / _on_rm_error tests

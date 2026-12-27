@@ -128,7 +128,7 @@ async def test_sends_every_question_type_in_one_request():
       'x-goog-api-client'
   ].split(' ')
   body = server.body()
-  assert body['model'] == 'gemini-decision-1'
+  assert body['model'] == 'gemini-decision-2'
   assert body['input'] == 'I was charged twice!'
   assert body['questions'] == {
       'route': {
@@ -266,8 +266,10 @@ async def test_rejects_a_media_part_without_a_mime_type():
     'reply',
     [
         _ok({'prompt_feedback': {'block_reason': 'safety'}}),
+        _ok({'answers': None, 'prompt_feedback': {'block_reason': 'other'}}),
         _ok({'promptFeedback': {'blockReason': 'SAFETY'}}),
         _bad_request('safety'),
+        _bad_request('content_blocked'),
         _bad_request('jailbreak'),
         _bad_request('model_armor'),
     ],
@@ -571,6 +573,77 @@ async def test_clamps_rounding_errors():
   }
 
 
+@pytest.mark.parametrize(
+    ('noul', 'confidence'),
+    [
+        (0.0, 1.0),
+        (0.004, 0.996),
+        (0.997, 0.997),
+        (1.0, 1.0),
+    ],
+)
+async def test_accepts_full_range_noul_probabilities(noul, confidence):
+  """Decision 2 noul probabilities across the full [0, 1] range are kept."""
+  server = _Server(
+      _ok({
+          'answers': {
+              'urgent': {
+                  'type': 'noul',
+                  'noul': noul,
+                  'confidence': confidence,
+              },
+          },
+      })
+  )
+
+  response = await _classifier(server).classify(
+      input='x', questions={'urgent': _URGENT}
+  )
+
+  assert response.answers == {
+      'urgent': BinaryAnswer(probability=noul, confidence=confidence),
+  }
+
+
+@pytest.mark.parametrize(
+    ('score', 'probabilities', 'confidence'),
+    [
+        (1.12, {'0': 0.03, '1': 0.82, '2': 0.15}, 0.73),
+        (1.0, {'0': 0.5, '1': 0.0, '2': 0.5}, 0.0),
+    ],
+)
+async def test_accepts_spread_aware_score_confidence(
+    score, probabilities, confidence
+):
+  """Decision 2 score confidence is preserved even when not max(probs)."""
+  server = _Server(
+      _ok({
+          'answers': {
+              'frustration': {
+                  'type': 'score',
+                  'score': score,
+                  'legend': {'0': 'Calm', '1': 'Frustrated', '2': 'Very angry'},
+                  'probabilities': probabilities,
+                  'confidence': confidence,
+              },
+          },
+          'service_tier': 'standard',
+      })
+  )
+
+  response = await _classifier(server).classify(
+      input='x', questions={'frustration': _FRUSTRATION}
+  )
+
+  assert response.answers == {
+      'frustration': ScoreAnswer(
+          score=score,
+          probabilities={int(k): v for k, v in probabilities.items()},
+          confidence=confidence,
+      ),
+  }
+
+
 class _FakeCredentials(auth_credentials.Credentials):
   """Credentials that hand out a fixed token and count their refreshes."""
 
@@ -619,7 +692,7 @@ async def test_vertexai_calls_the_global_location_with_a_bearer_token():
   assert request.headers['authorization'] == 'Bearer token-1'
   assert request.headers['x-goog-user-project'] == 'quota-project'
   assert 'x-goog-api-key' not in request.headers
-  assert server.body()['model'] == 'gemini-decision-exp'
+  assert server.body()['model'] == 'gemini-decision-2'
   assert response.answers == {
       'urgent': BinaryAnswer(probability=0.95, confidence=0.95)
   }

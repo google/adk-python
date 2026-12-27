@@ -40,6 +40,7 @@ from ....agents.readonly_context import ReadonlyContext
 from ....auth.auth_credential import AuthCredential
 from ....auth.auth_credential import AuthCredentialTypes
 from ....auth.auth_schemes import AuthScheme
+from ....auth.exchanger.base_credential_exchanger import CredentialExchangeError
 from ....errors.input_validation_error import InputValidationError
 from ....features import FeatureName
 from ....features import is_feature_enabled
@@ -699,7 +700,10 @@ class RestApiTool(BaseTool):
         self.auth_credential,
         credential_key=self.credential_key,
     )
-    auth_result = await tool_auth_handler.prepare_auth_credentials()
+    try:
+      auth_result = await tool_auth_handler.prepare_auth_credentials()
+    except CredentialExchangeError as e:
+      return self._format_error_response(str(e))
     auth_state, auth_scheme, auth_credential = (
         auth_result.state,
         auth_result.auth_scheme,

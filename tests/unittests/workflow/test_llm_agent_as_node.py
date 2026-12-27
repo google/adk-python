@@ -3852,3 +3852,322 @@ async def test_workflow_llm_node_with_rich_input_schema_receives_json(
       json.loads(_first_user_text(worker_model.requests[0].contents))
       == _RICH_SCHEMA_PAYLOAD
   )
+
+
+@pytest.mark.asyncio
+async def test_process_llm_agent_output_ignores_thought_only_event():
+  agent = _make_agent(mode='single_turn')
+  ctx = await _make_context(
+      'test_process_llm_agent_output_ignores_thought_only_event', agent
+  )
+  thought_event = Event(
+      author=agent.name,
+      content=types.Content(
+          role='model',
+          parts=[types.Part(text='Planning the answer', thought=True)],
+      ),
+  )
+  answer_event = Event(
+      author=agent.name,
+      content=types.Content(role='model', parts=[types.Part(text='42')]),
+  )
+
+  process_llm_agent_output(agent, ctx, thought_event)
+  process_llm_agent_output(agent, ctx, answer_event)
+
+  assert thought_event.output is None
+  assert thought_event.node_info.message_as_output is None
+  assert answer_event.output == '42'
+  assert answer_event.node_info.message_as_output is True
+
+
+@pytest.mark.asyncio
+async def test_process_llm_agent_output_keeps_non_thought_non_text_event():
+  agent = _make_agent(mode='single_turn')
+  ctx = await _make_context(
+      'test_process_llm_agent_output_keeps_non_thought_non_text_event', agent
+  )
+  blob_event = Event(
+      author=agent.name,
+      content=types.Content(
+          role='model',
+          parts=[
+              types.Part(
+                  inline_data=types.Blob(mime_type='image/png', data=b'png')
+              )
+          ],
+      ),
+  )
+
+  process_llm_agent_output(agent, ctx, blob_event)
+
+  assert blob_event.output == ''
+  assert blob_event.node_info.message_as_output is True
+
+
+@pytest.mark.asyncio
+async def test_process_llm_agent_output_ignores_empty_and_code_exec_only_events():
+  agent = _make_agent(mode='single_turn')
+  ctx = await _make_context(
+      'test_process_llm_agent_output_ignores_empty_and_code_exec_only_events',
+      agent,
+  )
+  empty_event = Event(
+      author=agent.name,
+      content=types.Content(role='model', parts=[]),
+  )
+  code_event = Event(
+      author=agent.name,
+      content=types.Content(
+          role='model',
+          parts=[
+              types.Part(
+                  executable_code=types.ExecutableCode(
+                      code='print(1)', language=types.Language.PYTHON
+                  )
+              )
+          ],
+      ),
+  )
+  code_result_event = Event(
+      author=agent.name,
+      content=types.Content(
+          role='model',
+          parts=[
+              types.Part(
+                  code_execution_result=types.CodeExecutionResult(
+                      outcome=types.Outcome.OUTCOME_OK, output='1\n'
+                  )
+              )
+          ],
+      ),
+  )
+  answer_event = Event(
+      author=agent.name,
+      content=types.Content(role='model', parts=[types.Part(text='done')]),
+  )
+
+  for ev in (empty_event, code_event, code_result_event, answer_event):
+    process_llm_agent_output(agent, ctx, ev)
+
+  for ev in (empty_event, code_event, code_result_event):
+    assert ev.output is None
+    assert ev.node_info.message_as_output is None
+  assert answer_event.output == 'done'
+  assert answer_event.node_info.message_as_output is True
+
+
+@pytest.mark.asyncio
+async def test_single_turn_terminal_thought_only_leaves_output_none_and_preserves_error(
+    request: pytest.FixtureRequest,
+):
+  """A terminal thought-only/error turn leaves output None without masking error_code."""
+  from google.adk.workflow.utils._rehydration_utils import _reconstruct_node_states
+
+  worker = _make_agent(
+      name='worker', mode='single_turn', output_key='worker_answer'
+  )
+
+  async def fake_run_async(self, ic):
+    yield Event(
+        invocation_id=ic.invocation_id,
+        author=self.name,
+        error_code='MAX_TOKENS',
+        content=types.Content(
+            role='model',
+            parts=[
+                types.Part(text='Hit MAX_TOKENS while thinking', thought=True)
+            ],
+        ),
+    )
+
+  captured: list[Any] = []
+
+  @node(name='parent', rerun_on_resume=True)
+  async def call_worker(*, ctx: Context, node_input: Any):
+    result = await ctx.run_node(worker, node_input=node_input)
+    captured.append(result)
+    return result
+
+  root = Workflow(name='wf', edges=[(START, call_worker)])
+  runner = _new_workflow_runner(root, request.function.__name__)
+  with patch.object(LlmAgent, 'run_async', fake_run_async):
+    events = await runner.run_async(_testing_utils.get_user_content('go'))
+
+  assert captured == [None]
+  assert 'worker_answer' not in runner.session.state
+  worker_events = [e for e in events if e.author == 'worker']
+  assert len(worker_events) == 1
+  assert worker_events[0].output is None
+  assert worker_events[0].error_code == 'MAX_TOKENS'
+  worker_path = worker_events[0].node_info.path
+  reconstructed = _reconstruct_node_states(
+      runner.session.events,
+      base_path=worker_path,
+      invocation_id=worker_events[0].invocation_id,
+  )
+  assert worker_path in reconstructed
+  assert reconstructed[worker_path].error_code == 'MAX_TOKENS'
+  assert reconstructed[worker_path].output is None
+
+
+@pytest.mark.asyncio
+async def test_process_llm_agent_output_does_not_mutate_shared_node_info():
+  agent = _make_agent(name='worker', mode='single_turn')
+  ctx = await _make_context(
+      'test_process_llm_agent_output_does_not_mutate_shared_node_info', agent
+  )
+  base = Event(invocation_id='inv-1', author='worker')
+  first = base.model_copy(
+      update={
+          'partial': False,
+          'content': types.Content(
+              role='model', parts=[types.Part(text='chunk1')]
+          ),
+      }
+  )
+  later_partial = base.model_copy(
+      update={
+          'partial': True,
+          'content': types.Content(
+              role='model', parts=[types.Part(text='chunk2')]
+          ),
+      }
+  )
+  agent_wrapper.process_llm_agent_output(agent, ctx, first)
+  assert first.node_info.message_as_output is True
+  assert later_partial.node_info.message_as_output is None
+
+
+@pytest.mark.asyncio
+async def test_process_llm_agent_output_ignores_thought_marked_media():
+  agent = _make_agent(name='worker', mode='single_turn', output_key='ans')
+  ctx = await _make_context(
+      'test_process_llm_agent_output_ignores_thought_marked_media', agent
+  )
+  thought_img = Event(
+      invocation_id='inv-1',
+      author='worker',
+      content=types.Content(
+          role='model',
+          parts=[
+              types.Part(
+                  inline_data=types.Blob(data=b'png', mime_type='image/png'),
+                  thought=True,
+              )
+          ],
+      ),
+  )
+  agent_wrapper.process_llm_agent_output(agent, ctx, thought_img)
+  assert thought_img.output is None
+  assert 'ans' not in ctx.actions.state_delta
+
+
+@pytest.mark.asyncio
+async def test_single_turn_thought_only_then_final_text_e2e_workflow(
+    request: pytest.FixtureRequest,
+):
+  """Real Workflow/NodeRunner run delivers final text after a thought event."""
+  worker = _make_agent(
+      name='worker', mode='single_turn', output_key='worker_answer'
+  )
+  captured: list[Any] = []
+
+  @node(name='parent', rerun_on_resume=True)
+  async def call_worker(*, ctx: Context, node_input: Any):
+    result = await ctx.run_node(worker, node_input=node_input)
+    captured.append(result)
+    return result
+
+  async def fake_run_async(self, ic):
+    yield Event(
+        invocation_id=ic.invocation_id,
+        author=self.name,
+        content=types.Content(
+            role='model',
+            parts=[types.Part(text='planning...', thought=True)],
+        ),
+    )
+    yield Event(
+        invocation_id=ic.invocation_id,
+        author=self.name,
+        content=types.Content(
+            role='model',
+            parts=[types.Part(text='Final answer.')],
+        ),
+    )
+
+  root = Workflow(name='wf', edges=[(START, call_worker)])
+  runner = _new_workflow_runner(root, request.function.__name__)
+  with patch.object(LlmAgent, 'run_async', fake_run_async):
+    await runner.run_async(_testing_utils.get_user_content('go'))
+
+  assert captured == ['Final answer.']
+  assert runner.session.state['worker_answer'] == 'Final answer.'
+
+
+@pytest.mark.asyncio
+async def test_single_turn_thought_before_skip_summarization_preserves_output_key(
+    request: pytest.FixtureRequest,
+):
+  """A pre-tool thought must not overwrite output_key set by skip_summarization."""
+  worker = _make_agent(
+      name='worker', mode='single_turn', output_key='worker_answer'
+  )
+
+  async def fake_run_async(self, ic):
+    yield Event(
+        invocation_id=ic.invocation_id,
+        author=self.name,
+        content=types.Content(
+            role='model', parts=[types.Part(text='thinking', thought=True)]
+        ),
+    )
+    yield Event(
+        invocation_id=ic.invocation_id,
+        author=self.name,
+        content=types.Content(
+            role='model',
+            parts=[
+                types.Part(
+                    function_call=types.FunctionCall(
+                        id='fc-1', name='lookup', args={}
+                    )
+                )
+            ],
+        ),
+    )
+    yield Event(
+        invocation_id=ic.invocation_id,
+        author=self.name,
+        content=types.Content(
+            role='user',
+            parts=[
+                types.Part(
+                    function_response=types.FunctionResponse(
+                        id='fc-1', name='lookup', response={'v': 'from_tool'}
+                    )
+                )
+            ],
+        ),
+        actions=EventActions(
+            skip_summarization=True,
+            state_delta={'worker_answer': 'from_tool'},
+        ),
+    )
+
+  captured: list[Any] = []
+
+  @node(name='parent', rerun_on_resume=True)
+  async def call_worker(*, ctx: Context, node_input: Any):
+    result = await ctx.run_node(worker, node_input=node_input)
+    captured.append(result)
+    return result
+
+  root = Workflow(name='wf', edges=[(START, call_worker)])
+  runner = _new_workflow_runner(root, request.function.__name__)
+  with patch.object(LlmAgent, 'run_async', fake_run_async):
+    await runner.run_async(_testing_utils.get_user_content('go'))
+
+  assert captured == [None]
+  assert runner.session.state['worker_answer'] == 'from_tool'

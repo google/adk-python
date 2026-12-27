@@ -213,6 +213,54 @@ no accompanying text output."""
     return FINISH_TASK_SUCCESS_RESULT
 
 
+def _is_nested_finish_part(part: types.Part) -> bool:
+  """True for any finish_task call or response."""
+  fn = part.function_call or part.function_response
+  return fn is not None and fn.name == FINISH_TASK_TOOL_NAME
+
+
+def without_nested_finish_task(event: Event) -> Event | None:
+  """Drop a delegated task's finish_task parts, keeping any other parts.
+
+  Task delegation runs the sub-agent with the delegating call's id as both a
+  branch run id and its isolation scope, so that run is below the served task.
+  Workflow lanes and ``ctx.run_node`` children, including ones with a named
+  run id, are not scoped by their run id and keep their finish_task, since a
+  Workflow root sends none of its own and a task-mode caller would never
+  complete. An event left with no parts keeps its error and session deltas,
+  without content; returns None when it has nothing left to forward.
+  """
+  scope = getattr(event, 'isolation_scope', None)
+  segments = (getattr(event, 'branch', None) or '').split('.')
+  if scope is None or not any(s.endswith(f'@{scope}') for s in segments):
+    return event
+  content = event.content
+  if content is None or not content.parts:
+    return event
+  kept = [part for part in content.parts if not _is_nested_finish_part(part)]
+  if len(kept) == len(content.parts):
+    return event
+  if kept:
+    return event.model_copy(
+        update={'content': content.model_copy(update={'parts': kept})}
+    )
+  actions = event.actions
+  if not (
+      event.error_code
+      or event.error_message
+      or actions.state_delta
+      or actions.artifact_delta
+  ):
+    return None
+  # skip_summarization came from the stripped finish_task response.
+  return event.model_copy(
+      update={
+          'content': None,
+          'actions': actions.model_copy(update={'skip_summarization': None}),
+      }
+  )
+
+
 def is_finish_task_terminal_fr(event: Event) -> bool:
   """True iff this event is a terminal FR from FinishTaskTool.
 

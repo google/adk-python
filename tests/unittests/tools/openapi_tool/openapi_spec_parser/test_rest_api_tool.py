@@ -39,6 +39,7 @@ from google.adk.auth.auth_credential import HttpAuth
 from google.adk.auth.auth_credential import HttpCredentials
 from google.adk.auth.auth_credential import OAuth2Auth
 from google.adk.auth.auth_credential import ServiceAccount
+from google.adk.auth.exchanger.base_credential_exchanger import CredentialExchangeError
 from google.adk.errors.input_validation_error import InputValidationError
 from google.adk.features import FeatureName
 from google.adk.features._feature_registry import temporary_feature_override
@@ -668,6 +669,49 @@ class TestRestApiTool:
           "pending": True,
           "message": "Needs your authorization to access your data.",
       }
+
+  @pytest.mark.asyncio
+  async def test_call_returns_error_on_credential_exchange_error(
+      self,
+      sample_endpoint,
+      sample_operation,
+      sample_auth_scheme,
+      sample_auth_credential,
+  ):
+    tool = RestApiTool(
+        name="test_tool",
+        description="Test Tool",
+        endpoint=sample_endpoint,
+        operation=sample_operation,
+        auth_scheme=sample_auth_scheme,
+        auth_credential=sample_auth_credential,
+    )
+    with (
+        patch(
+            "google.adk.tools.openapi_tool.openapi_spec_parser.rest_api_tool._request",
+            autospec=True,
+        ) as mock_request,
+        patch(
+            "google.adk.tools.openapi_tool.openapi_spec_parser.rest_api_tool.ToolAuthHandler.from_tool_context",
+            autospec=True,
+        ) as mock_from_tool_context,
+    ):
+      mock_handler = mock.create_autospec(
+          ToolAuthHandler, spec_set=True, instance=True
+      )
+      mock_handler.prepare_auth_credentials.side_effect = (
+          CredentialExchangeError(
+              "Failed to exchange OAuth2 client credentials for an access"
+              " token."
+          )
+      )
+      mock_from_tool_context.return_value = mock_handler
+
+      response = await tool.call(args={}, tool_context=None)
+
+    assert "error" in response
+    assert "Failed to exchange OAuth2 client credentials" in response["error"]
+    mock_request.assert_not_called()
 
   @patch(
       "google.adk.tools.openapi_tool.openapi_spec_parser.rest_api_tool._request"

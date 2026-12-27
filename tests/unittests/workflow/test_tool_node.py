@@ -1044,9 +1044,11 @@ async def test_tool_node_before_tool_callback_auth_resume_on_authenticated_tool(
 
 
 @pytest.mark.parametrize("resumable", [False, True])
+@pytest.mark.parametrize("client_secret", ["client-secret", None])
 @pytest.mark.asyncio
 async def test_tool_node_auth_then_confirmation_skips_stale_auth_resume(
     resumable: bool,
+    client_secret: str | None,
     monkeypatch: pytest.MonkeyPatch,
 ):
   """Confirmation resume does not replay an already-consumed wf_auth input."""
@@ -1072,7 +1074,7 @@ async def test_tool_node_auth_then_confirmation_skips_stale_auth_resume(
           auth_type=AuthCredentialTypes.OAUTH2,
           oauth2=OAuth2Auth(
               client_id="client-id",
-              client_secret="client-secret",
+              client_secret=client_secret,
               redirect_uri="https://example.com/cb",
           ),
       ),
@@ -1081,7 +1083,7 @@ async def test_tool_node_auth_then_confirmation_skips_stale_auth_resume(
   exchange_calls: list[str | None] = []
   seen_downstream: list[Any] = []
 
-  async def fake_exchange(self, credential, auth_scheme):
+  def fake_exchange_sync(self, credential, auth_scheme):
     del self, auth_scheme
     exchange_calls.append(
         credential.oauth2.code_verifier if credential.oauth2 else None
@@ -1096,7 +1098,13 @@ async def test_tool_node_auth_then_confirmation_skips_stale_auth_resume(
         was_exchanged=True,
     )
 
+  async def fake_exchange(self, credential, auth_scheme):
+    return fake_exchange_sync(self, credential, auth_scheme)
+
   monkeypatch.setattr(OAuth2CredentialExchanger, "exchange", fake_exchange)
+  monkeypatch.setattr(
+      OAuth2CredentialExchanger, "_exchange_sync", fake_exchange_sync
+  )
 
   class _AuthThenConfirmPlugin(BasePlugin):
 
@@ -1192,6 +1200,153 @@ async def test_tool_node_auth_then_confirmation_skips_stale_auth_resume(
   )
   assert len(exchange_calls) == 1
   assert seen_downstream == [{"val": "ok", "token": "exchanged_token"}]
+
+
+@pytest.mark.parametrize("resumable", [False, True])
+@pytest.mark.parametrize(
+    ("cred_kind", "use_plugin"),
+    [
+        ("api_key", False),
+        ("api_key", True),
+        ("http", False),
+        ("oauth2_token", False),
+    ],
+)
+@pytest.mark.asyncio
+async def test_tool_node_auth_then_confirmation_repopulates_non_exchangeable(
+    resumable: bool, cred_kind: str, use_plugin: bool
+):
+  """Turn 3 confirmation resume repopulates non-exchangeable credentials."""
+  from fastapi.openapi import models as openapi_models
+  from google.adk.auth import auth_credential as auth_cred
+
+  if cred_kind == "api_key":
+    auth_config = auth_tool_module.AuthConfig(
+        auth_scheme=openapi_models.APIKey(
+            **{"in": openapi_models.APIKeyIn.header, "name": "X-Api-Key"}
+        ),
+        credential_key="direct_api_key",
+    )
+  elif cred_kind == "http":
+    auth_config = auth_tool_module.AuthConfig(
+        auth_scheme=openapi_models.HTTPBearer(),
+        credential_key="http_bearer_key",
+    )
+  else:
+    auth_config = auth_tool_module.AuthConfig(
+        auth_scheme=openapi_models.OAuth2(
+            flows=openapi_models.OAuthFlows(
+                authorizationCode=openapi_models.OAuthFlowAuthorizationCode(
+                    authorizationUrl="https://example.com/auth",
+                    tokenUrl="https://example.com/token",
+                )
+            )
+        ),
+        raw_auth_credential=auth_cred.AuthCredential(
+            auth_type=auth_cred.AuthCredentialTypes.OAUTH2,
+            oauth2=auth_cred.OAuth2Auth(client_id="cid", client_secret="sec"),
+        ),
+        credential_key="direct_oauth_token_key",
+    )
+
+  class _AuthPlugin(BasePlugin):
+
+    def __init__(self):
+      super().__init__(name="temp_auth_plugin")
+
+    async def before_tool_callback(self, *, tool, tool_args, tool_context):
+      del tool, tool_args
+      if tool_context.get_auth_response(auth_config) is None:
+        tool_context.request_credential(auth_config)
+        return {"error": "Auth required."}
+      return None
+
+  def action(val: str, tool_context: Context) -> dict[str, Any]:
+    cred = tool_context.get_auth_response(auth_config)
+    if cred is None:
+      tool_context.request_credential(auth_config)
+      return {"status": "auth_required"}
+    if not use_plugin and tool_context.tool_confirmation is None:
+      tool_context.request_confirmation(hint="Confirm?")
+      return {"status": "confirm_required"}
+    secret = (
+        cred.api_key
+        or (cred.http.credentials.token if cred.http else None)
+        or (cred.oauth2.access_token if cred.oauth2 else None)
+    )
+    return {
+        "val": val,
+        "secret": secret,
+        "confirmed": bool(
+            tool_context.tool_confirmation
+            and tool_context.tool_confirmation.confirmed
+        ),
+    }
+
+  tool_node = ToolNode(
+      tool=FunctionTool(func=action, require_confirmation=use_plugin)
+  )
+  wf = Workflow(
+      name=f"auth_confirm_{cred_kind}_{use_plugin}",
+      edges=[(START, tool_node)],
+  )
+  runner = testing_utils.InMemoryRunner(
+      app=testing_utils.App(
+          name="test_app",
+          root_agent=wf,
+          plugins=[_AuthPlugin()] if use_plugin else [],
+          resumability_config=(
+              ResumabilityConfig(is_resumable=True) if resumable else None
+          ),
+      )
+  )
+
+  events1 = await runner.run_async("rec1")
+  auth_fc = (
+      workflow_testing_utils.get_auth_request_events(events1)[0]
+      .content.parts[0]
+      .function_call
+  )
+  if cred_kind == "oauth2_token":
+    state = auth_fc.args["authConfig"]["exchangedAuthCredential"]["oauth2"][
+        "state"
+    ]
+    payload = auth_tool_module.AuthConfig(
+        auth_scheme=auth_config.auth_scheme,
+        exchanged_auth_credential=auth_cred.AuthCredential(
+            auth_type=auth_cred.AuthCredentialTypes.OAUTH2,
+            oauth2=auth_cred.OAuth2Auth(access_token="k-direct", state=state),
+        ),
+        credential_key=auth_config.credential_key,
+    ).model_dump(exclude_none=True, by_alias=True)
+  else:
+    payload = {"result": "k-direct"}
+
+  fr = types.FunctionResponse(
+      id=auth_fc.id, name=REQUEST_EUC_FUNCTION_CALL_NAME, response=payload
+  )
+  events2 = await runner.run_async(
+      new_message=testing_utils.UserContent(types.Part(function_response=fr)),
+      invocation_id=events1[0].invocation_id,
+  )
+  conf_fc = (
+      workflow_testing_utils.find_function_call_event(
+          events2, REQUEST_INPUT_FUNCTION_CALL_NAME
+      )
+      .content.parts[0]
+      .function_call
+  )
+  events3 = await runner.run_async(
+      new_message=testing_utils.UserContent(
+          create_request_input_response(conf_fc.id, {"confirmed": True})
+      ),
+      invocation_id=events1[0].invocation_id,
+  )
+  assert not workflow_testing_utils.get_auth_request_events(events3)
+  assert any(
+      e.output == {"val": "rec1", "secret": "k-direct", "confirmed": True}
+      for e in events3
+  )
 
 
 @pytest.mark.asyncio
