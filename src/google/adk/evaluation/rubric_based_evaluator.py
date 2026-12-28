@@ -206,6 +206,8 @@ class MajorityVotePerInvocationResultsAggregator(
           score_category_by_rubric_id[rubric_id][2].append(rubric_score)
 
     aggregated_rubric_scores = []
+    rubric_votes: dict[str, dict[str, int]] = {}
+    requested = len(per_invocation_samples)
     for rubric_id in score_category_by_rubric_id:
       no_scores, positives, negatives = score_category_by_rubric_id[rubric_id]
 
@@ -219,6 +221,17 @@ class MajorityVotePerInvocationResultsAggregator(
       else:
         aggregated_rubric_scores.append(negatives[0])
 
+      yes_count = len(positives)
+      no_count = len(negatives)
+      valid_count = yes_count + no_count
+      rubric_votes[rubric_id] = {
+          "requested": requested,
+          "valid": valid_count,
+          "yes": yes_count,
+          "no": no_count,
+          "invalid": max(0, requested - valid_count),
+      }
+
     aggregated_overall_score = get_average_rubric_score(
         aggregated_rubric_scores
     )
@@ -229,6 +242,7 @@ class MajorityVotePerInvocationResultsAggregator(
         score=aggregated_overall_score,
         rubric_scores=aggregated_rubric_scores,
         eval_status=get_eval_status(aggregated_overall_score, threshold),
+        metadata={"rubric_votes": rubric_votes} if rubric_votes else None,
     )
 
 
@@ -531,9 +545,45 @@ class RubricBasedEvaluator(LlmAsJudge[RubricsBasedCriterion]):
 
     The aggregator helps convert those multiple samples into a single result.
     """
-    return self._per_invocation_results_aggregator.aggregate(
+    result = self._per_invocation_results_aggregator.aggregate(
         per_invocation_samples, self._threshold
     )
+    if (
+        isinstance(
+            self._per_invocation_results_aggregator,
+            MajorityVotePerInvocationResultsAggregator,
+        )
+        and per_invocation_samples
+        and (
+            self._rubrics or per_invocation_samples[0].actual_invocation.rubrics
+        )
+    ):
+      self.create_effective_rubrics_list(
+          per_invocation_samples[0].actual_invocation.rubrics
+      )
+      requested = len(per_invocation_samples)
+      existing_votes = (
+          dict(result.metadata.get("rubric_votes", {}))
+          if result.metadata
+          else {}
+      )
+      rubric_votes = {
+          rubric.rubric_id: existing_votes.get(
+              rubric.rubric_id,
+              {
+                  "requested": requested,
+                  "valid": 0,
+                  "yes": 0,
+                  "no": 0,
+                  "invalid": requested,
+              },
+          )
+          for rubric in self.get_effective_rubrics_list()
+      }
+      metadata = dict(result.metadata) if result.metadata else {}
+      metadata["rubric_votes"] = rubric_votes
+      result = result.model_copy(update={"metadata": metadata})
+    return result
 
   @override
   def aggregate_invocation_results(

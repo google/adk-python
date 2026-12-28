@@ -1581,3 +1581,198 @@ class TestRubricBasedEvaluatorCollaborators:
         ("2", 0.0),
     ]
     assert auto_rater_score.score == 0.5
+
+
+class TestRubricVoteMetadata:
+  """Tests per-rubric vote counts exposed on PerInvocationResult.metadata."""
+
+  def test_aggregator_records_yes_no_and_invalid_counts_per_rubric(self):
+    samples = [
+        _create_per_invocation_result([
+            RubricScore(rubric_id="a", score=1.0),
+            RubricScore(rubric_id="b", score=0.0),
+        ]),
+        _create_per_invocation_result([
+            RubricScore(rubric_id="a", score=1.0),
+            RubricScore(rubric_id="b", score=1.0),
+        ]),
+        _create_per_invocation_result([
+            RubricScore(rubric_id="a", score=0.0),
+            RubricScore(rubric_id="b", score=None),
+        ]),
+        _create_per_invocation_result([]),
+        _create_per_invocation_result([]),
+    ]
+
+    result = MajorityVotePerInvocationResultsAggregator().aggregate(
+        samples, threshold=0.5
+    )
+
+    assert result.metadata == {
+        "rubric_votes": {
+            "a": {
+                "requested": 5,
+                "valid": 3,
+                "yes": 2,
+                "no": 1,
+                "invalid": 2,
+            },
+            "b": {
+                "requested": 5,
+                "valid": 2,
+                "yes": 1,
+                "no": 1,
+                "invalid": 3,
+            },
+        }
+    }
+
+  def test_aggregator_leaves_metadata_none_when_no_rubric_scores_exist(self):
+    samples = [
+        _create_per_invocation_result([]),
+        _create_per_invocation_result([]),
+    ]
+
+    result = MajorityVotePerInvocationResultsAggregator().aggregate(
+        samples, threshold=0.5
+    )
+
+    assert result.metadata is None
+
+  @pytest.mark.asyncio
+  @pytest.mark.parametrize(
+      "valid_samples,expected_status,expected_score",
+      [
+          (5, EvalStatus.PASSED, 1.0),
+          (1, EvalStatus.PASSED, 1.0),
+          (0, EvalStatus.NOT_EVALUATED, None),
+      ],
+  )
+  async def test_evaluate_invocations_exposes_rubric_votes_for_malformed_samples(
+      self, valid_samples, expected_status, expected_score
+  ):
+    eval_metric = EvalMetric(
+        metric_name=PrebuiltMetrics.RUBRIC_BASED_FINAL_RESPONSE_QUALITY_V1.value,
+        criterion=RubricsBasedCriterion(
+            threshold=1.0,
+            rubrics=[
+                Rubric(
+                    rubric_id="a",
+                    rubric_content=RubricContent(text_property="Correct sum."),
+                )
+            ],
+            judge_model_options=JudgeModelOptions(
+                judge_model_config=None, num_samples=5
+            ),
+        ),
+    )
+    replies = [
+        "ID: a\nProperty: Correct sum.\nRationale: OK\nVerdict: yes"
+    ] * valid_samples + ["malformed"] * (5 - valid_samples)
+
+    async def fake_generate(*args, **kwargs):
+      del args, kwargs
+      yield LlmResponse(
+          content=genai_types.Content(
+              parts=[genai_types.Part(text=replies.pop())]
+          )
+      )
+
+    with mock.patch.object(
+        FakeRubricBasedEvaluator, "_setup_auto_rater"
+    ) as setup_mock:
+      setup_mock.return_value.generate_content_async = fake_generate
+      evaluator = FakeRubricBasedEvaluator(eval_metric)
+      invocation = Invocation(
+          user_content=genai_types.Content(
+              role="user", parts=[genai_types.Part(text="2 + 2?")]
+          ),
+          final_response=genai_types.Content(
+              role="model", parts=[genai_types.Part(text="4")]
+          ),
+      )
+      result = await evaluator.evaluate_invocations([invocation])
+
+    assert not replies
+    assert result.overall_eval_status == expected_status
+    assert result.overall_score == expected_score
+    assert result.per_invocation_results[0].metadata == {
+        "rubric_votes": {
+            "a": {
+                "requested": 5,
+                "valid": valid_samples,
+                "yes": valid_samples,
+                "no": 0,
+                "invalid": 5 - valid_samples,
+            }
+        }
+    }
+
+  @pytest.mark.asyncio
+  async def test_evaluate_invocations_counts_partial_parse_and_invocation_rubrics(
+      self,
+  ):
+    eval_metric = EvalMetric(
+        metric_name=PrebuiltMetrics.RUBRIC_BASED_FINAL_RESPONSE_QUALITY_V1.value,
+        criterion=RubricsBasedCriterion(
+            threshold=0.5,
+            rubrics=[
+                Rubric(
+                    rubric_id="a",
+                    rubric_content=RubricContent(text_property="First check."),
+                )
+            ],
+            judge_model_options=JudgeModelOptions(
+                judge_model_config=None, num_samples=3
+            ),
+        ),
+    )
+    replies = [
+        (
+            "ID: a\nProperty: First check.\nRationale: OK\nVerdict: yes\n"
+            "ID: b\nProperty: Second check.\nRationale: No\nVerdict: no"
+        ),
+        # Omits rubric b, so the whole sample is rejected as invalid.
+        "ID: a\nProperty: First check.\nRationale: OK\nVerdict: yes",
+        (
+            "ID: a\nProperty: First check.\nRationale: Bad\nVerdict: no\n"
+            "ID: b\nProperty: Second check.\nRationale: No\nVerdict: no"
+        ),
+    ]
+
+    async def fake_generate(*args, **kwargs):
+      del args, kwargs
+      yield LlmResponse(
+          content=genai_types.Content(
+              parts=[genai_types.Part(text=replies.pop())]
+          )
+      )
+
+    with mock.patch.object(
+        FakeRubricBasedEvaluator, "_setup_auto_rater"
+    ) as setup_mock:
+      setup_mock.return_value.generate_content_async = fake_generate
+      evaluator = FakeRubricBasedEvaluator(eval_metric)
+      invocation = Invocation(
+          user_content=genai_types.Content(
+              role="user", parts=[genai_types.Part(text="q")]
+          ),
+          final_response=genai_types.Content(
+              role="model", parts=[genai_types.Part(text="a")]
+          ),
+          rubrics=[
+              Rubric(
+                  rubric_id="b",
+                  rubric_content=RubricContent(text_property="Second check."),
+              )
+          ],
+      )
+      result = await evaluator.evaluate_invocations([invocation])
+
+    assert not replies
+    assert result.per_invocation_results[0].metadata == {
+        "rubric_votes": {
+            "a": {"requested": 3, "valid": 2, "yes": 1, "no": 1, "invalid": 1},
+            "b": {"requested": 3, "valid": 2, "yes": 0, "no": 2, "invalid": 1},
+        }
+    }
