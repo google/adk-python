@@ -58,6 +58,13 @@ class TestLlmEventSummarizer(unittest.IsolatedAsyncioTestCase):
         content=Content(parts=[Part(text=text)]),
     )
 
+  def test_default_prompt_asks_to_keep_exact_identifiers(self):
+    # Summaries replace the original events, so an identifier the summary
+    # drops (such as a product ID) is gone, and the model may invent one.
+    prompt = self.compactor._DEFAULT_PROMPT_TEMPLATE
+    assert 'identifiers and values verbatim' in prompt
+    assert 'never shorten, round or invent them' in prompt
+
   async def test_maybe_compact_events_success(self):
     events = [
         self._create_event(1.0, 'Hello', 'user'),
