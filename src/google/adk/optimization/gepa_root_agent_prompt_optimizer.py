@@ -62,7 +62,7 @@ class GEPARootAgentPromptOptimizerConfig(BaseModel):
   """Contains configuration options required by the GEPARootAgentPromptOptimizer."""
 
   optimizer_model: str = Field(
-      default="gemini-2.5-flash",
+      default="gemini-3.5-flash",
       description=(
           "The model used to analyze the eval results and optimize the agent."
       ),
@@ -77,7 +77,7 @@ class GEPARootAgentPromptOptimizerConfig(BaseModel):
       ),
       description=(
           "The configuration for the optimizer model. Its default thinking"
-          " budget is sent as thinking level HIGH to Gemini 4 and later"
+          " budget is sent as thinking level HIGH to Gemini 3 and later"
           " models and unnumbered current Gemini names such as"
           " gemini-flash-latest."
       ),

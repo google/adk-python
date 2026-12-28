@@ -211,14 +211,17 @@ def _with_gemini_4_thinking_level(
     default_thinking_config: types.ThinkingConfig,
     thinking_level: types.ThinkingLevel,
 ) -> types.GenerateContentConfig:
-  """Replaces the default thinking budget with `thinking_level` on Gemini 4+.
+  """Replaces the default thinking budget with `thinking_level` on Gemini 3+.
 
-  Returns `config` itself unless `model` is Gemini 4 or later and
+  On Vertex AI, a request with a thinking budget always fails with a 400 on
+  Gemini 4, and can fail with one on Gemini 3.
+
+  Returns `config` itself unless `model` is Gemini 3 or later and
   `config.thinking_config` still equals `default_thinking_config`, in which
   case it returns a copy that sets `thinking_level` instead of the budget.
   """
   if (
-      not _is_gemini_major_or_newer(model, 4)
+      not _is_gemini_3_or_newer(model)
       or config.thinking_config != default_thinking_config
   ):
     return config

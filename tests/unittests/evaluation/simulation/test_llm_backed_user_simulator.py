@@ -425,6 +425,13 @@ class TestLlmBackedUserSimulator:
     ("model", "expected_thinking_config"),
     [
         (
+            "gemini-3.5-flash",
+            types.ThinkingConfig(
+                include_thoughts=True,
+                thinking_level=types.ThinkingLevel.MEDIUM,
+            ),
+        ),
+        (
             "gemini-4-hydrogen",
             types.ThinkingConfig(
                 include_thoughts=True,
@@ -444,7 +451,7 @@ class TestLlmBackedUserSimulator:
 async def test_default_thinking_config_follows_model(
     mock_llm_agent, conversation_scenario, model, expected_thinking_config
 ):
-  """The default thinking budget is sent as level MEDIUM only to Gemini 4+."""
+  """The default thinking budget is sent as level MEDIUM only to Gemini 3+."""
   mock_llm_agent.generate_content_async.return_value = to_async_iter(
       [LlmResponse(content=types.Content(parts=[types.Part(text="Hi")]))]
   )

@@ -108,6 +108,13 @@ async def test_simple_prompt_optimizer(
     ("optimizer_model", "expected_thinking_config"),
     [
         (
+            Agent.DEFAULT_MODEL,
+            genai_types.ThinkingConfig(
+                include_thoughts=True,
+                thinking_level=genai_types.ThinkingLevel.HIGH,
+            ),
+        ),
+        (
             "gemini-4-hydrogen",
             genai_types.ThinkingConfig(
                 include_thoughts=True,
@@ -138,7 +145,7 @@ async def test_default_thinking_config_follows_optimizer_model(
     optimizer_model: str,
     expected_thinking_config: genai_types.ThinkingConfig,
 ):
-  """The default thinking budget is sent as level HIGH only to Gemini 4+."""
+  """The default thinking budget is sent as level HIGH only to Gemini 3+."""
   mock_llm_resolve.return_value = mock_llm_class
   config = SimplePromptOptimizerConfig(
       optimizer_model=optimizer_model, num_iterations=1, batch_size=2

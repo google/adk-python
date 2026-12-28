@@ -643,6 +643,7 @@ class TestWithGemini4ThinkingLevel:
   @pytest.mark.parametrize(
       'model',
       [
+          'gemini-3.5-flash',
           'gemini-4-hydrogen',
           'gemini-5-pro',
           'vertex_ai/gemini-4-hydrogen',
@@ -651,10 +652,10 @@ class TestWithGemini4ThinkingLevel:
           'models/gemini-pro-latest',
       ],
   )
-  def test_default_budget_becomes_level_on_gemini_4_and_later(self, model):
-    """A default thinking budget becomes the given level on Gemini 4+.
+  def test_default_budget_becomes_level_on_gemini_3_and_later(self, model):
+    """A default thinking budget becomes the given level on Gemini 3+.
 
-    A Gemini name with no version number counts as later than Gemini 4.
+    A Gemini name with no version number counts as later than Gemini 3.
     """
     config = types.GenerateContentConfig(
         temperature=0.3, thinking_config=_DEFAULT_THINKING.model_copy()
@@ -679,15 +680,14 @@ class TestWithGemini4ThinkingLevel:
       'model',
       [
           'gemini-2.5-pro',
-          'gemini-3.5-flash',
           'gemini-exp-1206',
           'claude-sonnet-4-5',
           'openai/gpt-4o',
           None,
       ],
   )
-  def test_default_budget_is_kept_before_gemini_4_and_off_gemini(self, model):
-    """Pre-4 Gemini and non-Gemini models keep the budget."""
+  def test_default_budget_is_kept_before_gemini_3_and_off_gemini(self, model):
+    """Pre-3 Gemini and non-Gemini models keep the budget."""
     config = types.GenerateContentConfig(
         thinking_config=_DEFAULT_THINKING.model_copy()
     )

@@ -62,7 +62,7 @@ class SemanticArgMatcher(BaseArgMatcher):
   # Constants are ClassVars: Pydantic turns any other class attribute whose
   # name starts with an underscore into a private instance attribute.
 
-  _DEFAULT_MODEL: ClassVar[str] = 'gemini-2.5-flash'
+  _DEFAULT_MODEL: ClassVar[str] = 'gemini-3.5-flash'
 
   # Comparing two values is a judgement, not a generation task. The
   # temperature is pinned to 0 so the same comparison gives the same answer
@@ -98,7 +98,7 @@ class SemanticArgMatcher(BaseArgMatcher):
   """The name of the model that compares the values.
 
   When not set, Environment Simulation uses its `simulation_model`, and other
-  callers use gemini-2.5-flash.
+  callers use gemini-3.5-flash.
   """
 
   criteria: str | None = None
@@ -116,7 +116,7 @@ class SemanticArgMatcher(BaseArgMatcher):
   """The content generation configuration for the model call.
 
   Defaults to temperature 0, JSON output and low thinking (thinking level LOW on
-  Gemini 4 and later or unnumbered current Gemini names such as
+  Gemini 3 and later or unnumbered current Gemini names such as
   gemini-flash-latest, and a 512-token thinking budget otherwise).
   """
 
