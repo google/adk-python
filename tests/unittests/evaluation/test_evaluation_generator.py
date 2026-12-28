@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import asyncio
 import builtins
+from types import SimpleNamespace
 from typing import AsyncGenerator
 import warnings
 
@@ -24,9 +25,11 @@ from google.adk.agents.invocation_context import InvocationContext
 from google.adk.agents.llm_agent import Agent
 from google.adk.agents.llm_agent import LlmAgent
 from google.adk.agents.run_config import RunConfig
+from google.adk.agents.run_config import StreamingMode
 from google.adk.apps.app import App
 from google.adk.evaluation import evaluation_generator as evaluation_generator_module
 from google.adk.evaluation._efficiency_evaluators import InferenceCallCountV1Evaluator
+from google.adk.evaluation._efficiency_evaluators import TimeToFirstResponseTokenV1Evaluator
 from google.adk.evaluation._efficiency_evaluators import TokenUsageV1Evaluator
 from google.adk.evaluation.app_details import AgentDetails
 from google.adk.evaluation.app_details import AppDetails
@@ -39,6 +42,7 @@ from google.adk.evaluation.eval_set import EvalSet
 from google.adk.evaluation.evaluation_generator import _LiveSession
 from google.adk.evaluation.evaluation_generator import _send_audio_to_live
 from google.adk.evaluation.evaluation_generator import EvaluationGenerator
+from google.adk.evaluation.evaluator import EvalStatus
 from google.adk.evaluation.request_intercepter_plugin import _RequestIntercepterPlugin
 from google.adk.evaluation.simulation.llm_backed_user_simulator import LlmBackedUserSimulator
 from google.adk.evaluation.simulation.llm_backed_user_simulator import LlmBackedUserSimulatorConfig
@@ -50,6 +54,8 @@ from google.adk.events._internal_metadata import INTERNAL_METADATA_PREFIX
 from google.adk.events._internal_metadata import RESTORED_EVENT_KEY
 from google.adk.events.event import Event
 from google.adk.events.event_actions import EventActions
+from google.adk.features import FeatureName
+from google.adk.features._feature_registry import temporary_feature_override
 from google.adk.flows.llm_flows.base_llm_flow import BaseLlmFlow
 from google.adk.live import _live_llm_flow
 from google.adk.live._context_updater import ContextUpdater
@@ -63,7 +69,10 @@ from google.adk.plugins.base_plugin import BasePlugin
 from google.adk.runners import Runner
 from google.adk.sessions.in_memory_session_service import InMemorySessionService
 from google.adk.sessions.session import Session
+from google.adk.tools.tool_context import ToolContext
+from google.adk.utils.streaming_utils import StreamingResponseAggregator
 from google.genai import types
+from pydantic import Field
 import pytest
 
 from tests.unittests import testing_utils
@@ -4292,3 +4301,397 @@ async def test_tool_time_is_not_counted_as_model_time():
       invocation.model_duration + invocation.tool_duration
       <= invocation.duration + 0.001
   )
+
+
+def _chunk(part: str | types.Part, *, usage=None, stop: bool = False):
+  parts = [types.Part(text=part)] if isinstance(part, str) else [part]
+  candidate = types.Candidate(
+      content=types.Content(role="model", parts=parts),
+      finish_reason=types.FinishReason.STOP if stop else None,
+  )
+  return types.GenerateContentResponse(
+      candidates=[candidate], usage_metadata=usage, model_version="fake-gemini"
+  )
+
+
+class _ScriptedStreamingLlm(BaseLlm):
+  model: str = "fake-gemini"
+  calls: list = Field(default_factory=list)
+  clock: object = None
+  idx: int = 0
+  seen_stream_flags: list[bool] = Field(default_factory=list)
+
+  @classmethod
+  def supported_models(cls) -> list[str]:
+    return ["fake-gemini"]
+
+  async def generate_content_async(self, llm_request, stream: bool = False):
+    del llm_request
+    call_idx, self.idx = self.idx, self.idx + 1
+    self.seen_stream_flags.append(stream)
+    step = self.calls[call_idx]
+    if not stream or isinstance(step[0], LlmResponse):
+      for resp in step:
+        yield resp
+      return
+    aggregator, last_usage = StreamingResponseAggregator(), None
+    for delay, chunk in step:
+      if delay > 0 and self.clock is not None:
+        for _ in range(4):
+          await asyncio.sleep(0)
+        self.clock.now += delay
+      last_usage = chunk.usage_metadata or last_usage
+      async for resp in aggregator.process_response(chunk):
+        yield resp
+    if (closed := aggregator.close()) is not None:
+      closed.usage_metadata = last_usage or closed.usage_metadata
+      yield closed
+
+
+class _RecordingScriptedUser(UserSimulator):
+
+  def __init__(self, msgs: list[str]):
+    super().__init__(
+        config=BaseUserSimulatorConfig(), config_type=BaseUserSimulatorConfig
+    )
+    self._msgs, self._idx, self.seen_events = list(msgs), 0, []
+
+  async def get_next_user_message(self, events: list[Event]) -> NextUserMessage:
+    self.seen_events.append(list(events))
+    if self._idx >= len(self._msgs):
+      return NextUserMessage(status=UserSimulatorStatus.STOP_SIGNAL_DETECTED)
+    text, self._idx = self._msgs[self._idx], self._idx + 1
+    content = types.Content(role="user", parts=[types.Part(text=text)])
+    return NextUserMessage(
+        status=UserSimulatorStatus.SUCCESS, user_message=content
+    )
+
+
+class _PartialStreamAgent(BaseAgent):
+  closed: bool = False
+  yielded: int = 0
+
+  async def _run_async_impl(self, ctx) -> AsyncGenerator[Event, None]:
+    try:
+      for text, is_partial in (("part", True), ("final", False)):
+        self.yielded += 1
+        ev = _build_event(self.name, [types.Part(text=text)], ctx.invocation_id)
+        yield ev.model_copy(update={"partial": is_partial})
+    finally:
+      self.closed = True
+
+
+def _patch_clock(monkeypatch, start: float = 100.0, fn=None):
+  clock = SimpleNamespace(now=start)
+  monkeypatch.setattr(
+      evaluation_generator_module,
+      "time",
+      SimpleNamespace(monotonic=fn or (lambda: clock.now)),
+  )
+  return clock
+
+
+async def _run_sse(agent: BaseAgent, msgs: list[str], *, sse: bool = True):
+  sim = _RecordingScriptedUser(msgs)
+  invs = await EvaluationGenerator._generate_inferences_from_root_agent(
+      root_agent=agent, user_simulator=sim, enable_sse_streaming=sse
+  )
+  return invs, sim
+
+
+def _no_partials(batches: list[list[Event]]) -> bool:
+  return all(not ev.partial for batch in batches for ev in batch)
+
+
+def _visible_texts(inv: Invocation) -> list[str]:
+  return [p.text for p in inv.final_response.parts if p.text and not p.thought]
+
+
+async def test_single_invocation_sse_run_config_and_validation(mocker):
+  """Forwards SSE RunConfig and rejects invalid or non-progressive flags."""
+  user_msg = types.Content(parts=[types.Part(text="User query")])
+  single = EvaluationGenerator._generate_inferences_for_single_user_invocation
+
+  async def collect(runner, val):
+    stream = single(runner, "u1", "s1", user_msg, enable_sse_streaming=val)
+    return [ev async for ev in stream]
+
+  for sse, extra_kw in (
+      (False, {}),
+      (True, {"run_config": RunConfig(streaming_mode=StreamingMode.SSE)}),
+  ):
+    runner = mocker.MagicMock()
+
+    async def _stream():
+      yield _build_event("agent", [types.Part(text="Reply")], "inv_1")
+
+    runner.run_async.return_value = _stream()
+    assert len(await collect(runner, sse)) == 2
+    runner.run_async.assert_called_once_with(
+        user_id="u1", session_id="s1", new_message=user_msg, **extra_kw
+    )
+
+  for bad_val in ("sse", 1, 0):
+    runner = mocker.MagicMock()
+    with pytest.raises(ValueError, match="Unsupported enable_sse_streaming"):
+      await collect(runner, bad_val)
+    runner.run_async.assert_not_called()
+
+  runner_cls = mocker.patch.object(evaluation_generator_module, "Runner")
+  with temporary_feature_override(FeatureName.PROGRESSIVE_SSE_STREAMING, False):
+    with pytest.raises(ValueError, match="PROGRESSIVE_SSE_STREAMING"):
+      await _run_sse(LlmAgent(name="root", model="gemini-2.5-flash"), ["hi"])
+  runner_cls.assert_not_called()
+
+
+async def test_sse_records_turn_ttft_and_preserves_metric_parity(monkeypatch):
+  """Records turn TTFT on first visible text while matching non-SSE metrics."""
+  clock = _patch_clock(monkeypatch)
+
+  def make_usage(prompt, cand, thoughts):
+    return types.GenerateContentResponseUsageMetadata(
+        prompt_token_count=prompt,
+        candidates_token_count=cand,
+        thoughts_token_count=thoughts,
+        total_token_count=prompt + cand + thoughts,
+    )
+
+  usage_1 = make_usage(100, 20, 10)
+  usage_2 = make_usage(150, 15, 5)
+  call_part = types.Part(
+      function_call=types.FunctionCall(name="fetch", args={"k": "a"})
+  )
+  thought_1 = types.Part(text="T1", thought=True)
+  thought_2 = types.Part(text="T2", thought=True)
+
+  async def fetch(k: str) -> dict[str, str]:
+    clock.now += 0.05
+    return {"k": k, "v": "42"}
+
+  async def _run(sse: bool):
+    calls = (
+        [
+            [
+                (0.05, _chunk(thought_1)),
+                (0.0, _chunk(call_part, usage=usage_1, stop=True)),
+            ],
+            [
+                (0.04, _chunk(thought_2)),
+                (0.0, _chunk("Val: ")),
+                (0.08, _chunk("42.", usage=usage_2, stop=True)),
+            ],
+        ]
+        if sse
+        else [
+            [
+                LlmResponse(
+                    content=types.Content(role="model", parts=parts),
+                    usage_metadata=usage,
+                    model_version="fake-gemini",
+                )
+            ]
+            for parts, usage in (
+                ([thought_1, call_part], usage_1),
+                ([thought_2, types.Part(text="Val: 42.")], usage_2),
+            )
+        ]
+    )
+    llm = _ScriptedStreamingLlm(clock=clock, calls=calls)
+    invs, sim = await _run_sse(
+        LlmAgent(name="root", model=llm, tools=[fetch]), ["Q"], sse=sse
+    )
+    return llm, invs, sim
+
+  sse_llm, sse_invs, sse_user = await _run(True)
+  plain_llm, plain_invs, plain_user = await _run(False)
+  sse_inv, plain_inv = sse_invs[0], plain_invs[0]
+  plain_json = plain_inv.model_dump_json()
+  assert sse_llm.seen_stream_flags == [True, True]
+  assert plain_llm.seen_stream_flags == [False, False]
+  assert sse_inv.time_to_first_response_token == 0.14
+  assert sse_inv.duration == 0.22
+  assert plain_inv.time_to_first_response_token is None
+  assert plain_inv._inference_call_count is None
+  assert "time_to_first_response_token" not in plain_json
+  assert "_inference_call_count" not in plain_json
+  assert sse_inv.final_response.model_dump() == (
+      plain_inv.final_response.model_dump()
+  )
+  assert _visible_texts(sse_inv) == ["Val: 42."]
+
+  count_eval = InferenceCallCountV1Evaluator()
+  tok = TokenUsageV1Evaluator().evaluate_invocations
+  sse_tok, plain_tok = tok(sse_invs), tok(plain_invs)
+  ttft_res = TimeToFirstResponseTokenV1Evaluator().evaluate_invocations(
+      sse_invs
+  )
+  assert count_eval.evaluate_invocations(sse_invs).overall_score == 2.0
+  assert count_eval.evaluate_invocations(plain_invs).overall_score == 2.0
+  assert sse_tok.overall_score == plain_tok.overall_score == 300.0
+  assert (
+      sse_tok.overall_token_usage_details
+      == plain_tok.overall_token_usage_details
+  )
+  assert len(sse_inv.intermediate_data.invocation_events) == 3
+  assert len(plain_inv.intermediate_data.invocation_events) == 3
+  tool_calls = get_all_tool_calls(sse_inv.intermediate_data)
+  assert [call.name for call in tool_calls] == ["fetch"]
+  assert _no_partials(sse_user.seen_events)
+  sse_lens = [len(batch) for batch in sse_user.seen_events]
+  assert sse_lens == [len(batch) for batch in plain_user.seen_events]
+  assert ttft_res.overall_score == 0.14
+  assert ttft_res.overall_eval_status == EvalStatus.INFORMATIONAL
+
+
+async def test_sse_turns_without_visible_text_leave_ttft_none():
+  """Leaves TTFT as None when SSE turns emit only thoughts or tool calls."""
+
+  def finish(tool_context: ToolContext) -> dict[str, str]:
+    tool_context.actions.skip_summarization = True
+    return {"status": "ok"}
+
+  for part in (
+      types.Part(text="Thought only.", thought=True),
+      types.Part(function_call=types.FunctionCall(name="finish", args={})),
+  ):
+    llm = _ScriptedStreamingLlm(calls=[[(0.0, _chunk(part, stop=True))]])
+    invs, _ = await _run_sse(
+        LlmAgent(name="root", model=llm, tools=[finish]), ["Run"]
+    )
+    result = TimeToFirstResponseTokenV1Evaluator().evaluate_invocations(invs)
+    assert invs[0].time_to_first_response_token is None
+    assert invs[0].duration is not None
+    assert result.overall_score is None
+    assert result.overall_eval_status == EvalStatus.INFORMATIONAL
+
+
+async def test_sse_multi_turn_ttft_isolation_rounding_and_clean_history(
+    monkeypatch,
+):
+  """Isolates per-turn TTFT, skips whitespace/thoughts, and drops partials."""
+  clock = _patch_clock(monkeypatch)
+  llm = _ScriptedStreamingLlm(
+      clock=clock,
+      calls=[
+          [
+              (0.0202, _chunk("")),
+              (0.0302, _chunk(" \n\t ")),
+              (0.0732, _chunk(types.Part(text="think", thought=True))),
+              (0.0, _chunk("First ")),
+              (0.4442, _chunk("reply.", stop=True)),
+          ],
+          [(0.10, _chunk("Second ")), (0.02, _chunk("reply.", stop=True))],
+      ],
+  )
+  agent = LlmAgent(name="root", model=llm)
+  (inv_1, inv_2), sim = await _run_sse(agent, ["t1", "t2"])
+  assert inv_1.invocation_id != inv_2.invocation_id
+  assert (inv_1.time_to_first_response_token, inv_1.duration) == (0.124, 0.568)
+  assert (inv_2.time_to_first_response_token, inv_2.duration) == (0.1, 0.12)
+  assert _visible_texts(inv_1) == [" \n\t ", "First reply."]
+  assert _no_partials(sim.seen_events)
+  history = [
+      [(ev.author, ev.content.parts[-1].text) for ev in batch]
+      for batch in sim.seen_events
+  ]
+  turn_1 = [("user", "t1"), ("root", "First reply.")]
+  turn_2 = [("user", "t2"), ("root", "Second reply.")]
+  assert history == [[], turn_1, [*turn_1, *turn_2]]
+
+
+async def test_non_streaming_and_sse_aborted_or_error_streams(monkeypatch):
+  """Keeps non-SSE partials, handles aborted streams, and closes on error."""
+  (inv,), sim = await _run_sse(
+      _PartialStreamAgent(name="p"), ["ping"], sse=False
+  )
+  assert inv.time_to_first_response_token is None
+  assert any(ev.partial for ev in sim.seen_events[-1])
+
+  ticks = iter([50.0, 50.0424, 50.2506])
+  _patch_clock(monkeypatch, fn=lambda: next(ticks))
+  raw = [
+      LlmResponse(
+          content=types.Content(role="model", parts=[types.Part(text=text)]),
+          partial=True,
+          model_version="fake-gemini",
+      )
+      for text in ("Partial ", "cutoff")
+  ]
+  (inv,), sim = await _run_sse(
+      LlmAgent(name="root", model=_ScriptedStreamingLlm(calls=[raw])), ["story"]
+  )
+  assert (inv.time_to_first_response_token, inv.duration) == (0.042, 0.251)
+  assert inv.final_response is None
+  assert inv.intermediate_data.invocation_events == []
+  assert _no_partials(sim.seen_events)
+  assert next(ticks, None) is None
+
+  fault_ticks = iter([10.0])
+
+  def _faulty() -> float:
+    if (val := next(fault_ticks, None)) is not None:
+      return val
+    raise RuntimeError("monotonic clock fault")
+
+  _patch_clock(monkeypatch, fn=_faulty)
+  agent = _PartialStreamAgent(name="t")
+  with pytest.raises(RuntimeError, match="monotonic clock fault"):
+    await _run_sse(agent, ["ping"])
+  assert agent.yielded == 1 and agent.closed is True
+
+
+def test_convert_events_preserves_ttft_and_streamed_inference_call_count():
+  """Keeps TTFT and streamed inference call count separate in JSON output."""
+  events = [
+      _build_event("user", [types.Part(text="Hi")], "inv_1"),
+      *(
+          _build_event("root", [types.Part(text=t)], "inv_1").model_copy(
+              update={"partial": p, "model_version": "fake-gemini"}
+          )
+          for t, p in (("Hel", True), ("lo", True), ("Hello", False))
+      ),
+  ]
+  (inv,) = EvaluationGenerator.convert_events_to_eval_invocations(
+      events, time_to_first_response_token_per_invocation={"inv_1": 0.125}
+  )
+  assert inv.time_to_first_response_token == 0.125
+  ttft_ev = TimeToFirstResponseTokenV1Evaluator()
+  assert ttft_ev.evaluate_invocations([inv]).overall_score == 0.125
+  cnt_ev = InferenceCallCountV1Evaluator()
+  assert cnt_ev.evaluate_invocations([inv]).overall_score == 1.0
+  dumped = inv.model_dump_json()
+  assert '"time_to_first_response_token":0.125' in dumped
+  assert "_inference_call_count" not in dumped
+
+
+async def test_sse_ttft_user_role_and_skip_summarization(monkeypatch):
+  """Skips user-role events for TTFT unless skip_summarization is set."""
+  clock = _patch_clock(monkeypatch)
+  check = evaluation_generator_module._has_visible_text
+
+  def ev(author, role, text, skip=None, inv_id="i"):
+    c = types.Content(role=role, parts=[types.Part(text=text)])
+    a = EventActions(skip_summarization=skip)
+    return Event(author=author, invocation_id=inv_id, content=c, actions=a)
+
+  class _RoleAgent(BaseAgent):
+    steps: list[tuple[float, str | None, str, bool | None]]
+
+    async def _run_async_impl(self, ctx) -> AsyncGenerator[Event, None]:
+      for dt, role, text, skip in self.steps:
+        clock.now += dt
+        yield ev(self.name, role, text, skip, ctx.invocation_id)
+
+  s1 = [(0.05, "user", "tool", None), (0.03, "USER", "internal", None)]
+  for steps, expected in (
+      (s1 + [(0.07, "model", "ok", None)], (0.15, 0.15)),
+      ([(0.05, "user", "tool", None)], (None, 0.05)),
+      ([(0.04, None, "ok", None)], (0.04, 0.04)),
+      ([(0.06, "user", "sub reply", True)], (0.06, 0.06)),
+  ):
+    (inv,), _ = await _run_sse(_RoleAgent(name="root", steps=steps), ["q"])
+    assert (inv.time_to_first_response_token, inv.duration) == expected
+  ev_u = ev("user", "user", "Hi", skip=True)
+  assert (check(ev_u), check(ev_u)) == (False, False)
+  assert check(ev("root", "UsEr", "hi")) is False
+  assert check(ev("USER", "model", "hi")) is False

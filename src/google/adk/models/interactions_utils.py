@@ -94,6 +94,7 @@ from google.genai.interactions import ToolParam
 from google.genai.interactions import UnknownStepDeltaData
 from google.genai.interactions import URLCitation
 from google.genai.interactions import Usage
+from google.genai.interactions import UserInputStep
 from google.genai.interactions import UserInputStepParam
 from google.genai.interactions import VideoContentParam
 from google.genai.interactions import VideoDelta
@@ -1841,6 +1842,14 @@ Tools:
 """
 
 
+_MAX_LOGGED_TEXT_CHARS = 300
+
+
+def _truncate_for_log(text: str, limit: int = _MAX_LOGGED_TEXT_CHARS) -> str:
+  """Shortens text so one long output cannot flood the log."""
+  return text if len(text) <= limit else text[:limit] + '...'
+
+
 def build_interactions_response_log(interaction: Interaction) -> str:
   """Build a log string for an interactions API response.
 
@@ -1868,6 +1877,14 @@ def build_interactions_response_log(interaction: Interaction) -> str:
         name = getattr(step, 'name', '')
         args = getattr(step, 'arguments', {})
         outputs_logs.append(f'  function_call: {name}({json.dumps(args)})')
+      elif output_type == 'model_output':
+        for content in getattr(step, 'content', None) or []:
+          content_type = getattr(content, 'type', 'unknown')
+          if content_type == 'text':
+            text = _truncate_for_log(getattr(content, 'text', '') or '')
+            outputs_logs.append(f'  text: "{text}"')
+          else:
+            outputs_logs.append(f'  {content_type}: ...')
       else:
         outputs_logs.append(f'  {output_type}: ...')
 
@@ -1934,13 +1951,34 @@ def build_interactions_event_log(event: InteractionSSEEvent) -> str:
       else:
         details.append(f'{delta_type}: ...')
 
-  elif event_type in ('interaction.completed', 'interaction.requires_action'):
-    status = getattr(event, 'status', 'unknown')
+  elif event_type in (
+      'interaction.completed',
+      'interaction.requires_action',
+      'interaction.status_update',
+  ):
+    # Lifecycle events nest the status under ``interaction``; status updates
+    # carry it at the top level.
+    interaction = getattr(event, 'interaction', None)
+    status = (
+        getattr(interaction, 'status', None)
+        or getattr(event, 'status', None)
+        or 'unknown'
+    )
     details.append(f'status: {status}')
 
-  elif event_type == 'interaction.error':
-    code = getattr(event, 'code', 'unknown')
-    message = getattr(event, 'message', 'unknown')
+  elif event_type in ('error', 'interaction.error'):
+    # The SDK's ErrorEvent nests code and message under ``error``.
+    error = getattr(event, 'error', None)
+    code = (
+        getattr(error, 'code', None)
+        or getattr(event, 'code', None)
+        or 'unknown'
+    )
+    message = (
+        getattr(error, 'message', None)
+        or getattr(event, 'message', None)
+        or 'unknown'
+    )
     details.append(f'error: {code} - {message}')
 
   details_str = ', '.join(details) if details else ''
@@ -2071,8 +2109,44 @@ async def _wait_for_interaction(
   logger.info(
       'Interaction %s reached status %s.', interaction.id, interaction.status
   )
-  logger.debug(build_interactions_response_log(interaction))
+  if logger.isEnabledFor(logging.DEBUG):
+    logger.debug(build_interactions_response_log(interaction))
   return interaction
+
+
+def _drop_echoed_input_steps(interaction: Interaction) -> Interaction:
+  """Strip the request's own input steps from a polled interaction.
+
+  ``interactions.get`` lists the steps the request sent (``user_input``,
+  ``function_result``) ahead of the model's output, while
+  ``interactions.create`` returns the output alone. Converting the echoed
+  ``function_result`` would put a ``function_response`` part on the model's
+  reply, so the turn never reads as final and the agent calls the model
+  again on every turn.
+
+  Keeps only the steps after the last input step. Locating the boundary by
+  step type rather than by counting the sent steps keeps this correct when
+  the API echoes only some of them (e.g. not the thought signature).
+
+  Args:
+    interaction: The interaction as read back by ``interactions.get``.
+
+  Returns:
+    The interaction holding only the model's output steps; the same object
+    when it carries no input steps.
+  """
+  steps = interaction.steps or []
+  last_input = max(
+      (
+          i
+          for i, step in enumerate(steps)
+          if isinstance(step, (UserInputStep, FunctionResultStep))
+      ),
+      default=None,
+  )
+  if last_input is None:
+    return interaction
+  return interaction.model_copy(update={'steps': steps[last_input + 1 :]})
 
 
 async def _create_interactions(
@@ -2123,7 +2197,8 @@ async def _create_interactions(
     )
     state = _StreamState()
     async for event in responses:
-      logger.debug(build_interactions_event_log(event))
+      if logger.isEnabledFor(logging.DEBUG):
+        logger.debug(build_interactions_event_log(event))
       interaction_id = _extract_stream_interaction_id(event)
       if interaction_id:
         current_interaction_id = interaction_id
@@ -2141,7 +2216,8 @@ async def _create_interactions(
         **create_kwargs, stream=False, **request_kwargs
     )
     logger.info('Interaction response received.')
-    logger.debug(build_interactions_response_log(interaction))
+    if logger.isEnabledFor(logging.DEBUG):
+      logger.debug(build_interactions_response_log(interaction))
     if interaction.status in _PENDING_INTERACTION_STATUSES:
       interaction = await _wait_for_interaction(
           api_client,
@@ -2149,6 +2225,7 @@ async def _create_interactions(
           extra_headers=extra_headers,
           api_version=resolved_api_version,
       )
+      interaction = _drop_echoed_input_steps(interaction)
     llm_response = convert_interaction_to_llm_response(interaction)
     llm_response.environment_id = interaction.environment_id
     yield llm_response
@@ -2220,17 +2297,20 @@ async def generate_content_via_interactions(
       previous_interaction_id,
   )
 
-  logger.debug(
-      build_interactions_request_log(
-          model=llm_request.model or '',
-          input_steps=input_steps,
-          system_instruction=system_instruction,
-          tools=interaction_tools if interaction_tools else None,
-          generation_config=generation_config if generation_config else None,
-          previous_interaction_id=previous_interaction_id,
-          stream=stream,
-      )
-  )
+  if logger.isEnabledFor(logging.DEBUG):
+    logger.debug(
+        build_interactions_request_log(
+            model=llm_request.model or '',
+            input_steps=input_steps,
+            system_instruction=system_instruction,
+            tools=interaction_tools if interaction_tools else None,
+            generation_config=(
+                generation_config if generation_config else None
+            ),
+            previous_interaction_id=previous_interaction_id,
+            stream=stream,
+        )
+    )
 
   # Assemble the create() kwargs for the model path and delegate the
   # transport + conversion loop to the shared helper.

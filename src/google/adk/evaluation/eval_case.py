@@ -100,6 +100,10 @@ class InvocationEvents(EvalBaseModel):
 IntermediateDataType: TypeAlias = IntermediateData | InvocationEvents
 
 
+def _is_none(value: object) -> bool:
+  return value is None
+
+
 class Invocation(EvalBaseModel):
   """Represents a single invocation."""
 
@@ -149,6 +153,20 @@ class Invocation(EvalBaseModel):
   instead, so the two never double count. What is left of `duration` after both
   is the framework's own time. Set under the same conditions as `duration` and
   None otherwise.
+  """
+
+  time_to_first_response_token: float | None = Field(
+      default=None, ge=0.0, allow_inf_nan=False, exclude_if=_is_none
+  )
+  """Wall-clock seconds from turn start to the first visible text token.
+
+  Measured only when the eval ran inference with `enable_sse_streaming=True`:
+  elapsed seconds from turn start (`started_at`) to the first non-user event
+  containing a visible non-whitespace text part (`part.text.strip()` and not
+  `part.thought`), rounded to 3 decimals. Left None for non-streaming runs,
+  stored sessions, hand-written eval cases, or turns with no visible text.
+  Omitted from serialized JSON when None so default non-streaming result files
+  stay wire-compatible with older readers under `extra="forbid"`.
   """
 
   rubrics: list[Rubric] | None = Field(

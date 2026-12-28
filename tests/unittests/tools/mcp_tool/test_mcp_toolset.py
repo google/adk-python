@@ -51,6 +51,7 @@ from google.adk.tools.mcp_tool import mcp_toolset as mcp_toolset_module
 from google.adk.tools.mcp_tool.mcp_session_manager import _http_debug_var
 from google.adk.tools.mcp_tool.mcp_session_manager import _SESSION_IDLE_TTL_SECONDS
 from google.adk.tools.mcp_tool.mcp_session_manager import MCPSessionManager
+from google.adk.tools.mcp_tool.mcp_session_manager import retry_on_errors
 from google.adk.tools.mcp_tool.mcp_session_manager import SseConnectionParams
 from google.adk.tools.mcp_tool.mcp_session_manager import StdioConnectionParams
 from google.adk.tools.mcp_tool.mcp_session_manager import StreamableHTTPConnectionParams
@@ -1028,6 +1029,174 @@ class TestMcpToolset:
 
     # Check that the method has the retry decorator
     assert hasattr(toolset.get_tools, "__wrapped__")
+
+  @pytest.mark.asyncio
+  async def test_get_tools_retries_after_wait_for_timeout(self):
+    """get_tools retries once when asyncio.wait_for times out."""
+    remote_params = StreamableHTTPConnectionParams(
+        url="http://example.com/mcp", timeout=0.02
+    )
+    toolset = McpToolset(connection_params=remote_params)
+    toolset._mcp_session_manager = self.mock_session_manager
+
+    calls = 0
+
+    async def slow_then_ok():
+      nonlocal calls
+      calls += 1
+      if calls == 1:
+        await asyncio.sleep(1.0)
+      return MockListToolsResult([MockMCPTool("recovered_tool")])
+
+    self.mock_session.list_tools = slow_then_ok
+
+    tools = await toolset.get_tools()
+
+    assert calls == 2
+    assert [tool.name for tool in tools] == ["recovered_tool"]
+
+  @pytest.mark.asyncio
+  async def test_get_tools_retries_after_suppressed_cancel_context(self):
+    """get_tools retries when CancelledError is on a suppressed __context__."""
+    remote_params = StreamableHTTPConnectionParams(url="http://example.com/mcp")
+    toolset = McpToolset(connection_params=remote_params)
+    toolset._mcp_session_manager = self.mock_session_manager
+
+    calls = 0
+
+    async def suppressed_cancel_then_ok():
+      nonlocal calls
+      calls += 1
+      if calls == 1:
+        # Matches anyio.TaskGroup.__aexit__ raising `ExceptionGroup from None`
+        # while an internal sibling-cancellation CancelledError is active.
+        try:
+          raise asyncio.CancelledError()
+        except asyncio.CancelledError:
+          raise ExceptionGroup(
+              "unhandled errors in a TaskGroup",
+              [RuntimeError("HTTP 401 Unauthorized")],
+          ) from None
+      return MockListToolsResult([MockMCPTool("recovered_tool")])
+
+    self.mock_session.list_tools = suppressed_cancel_then_ok
+
+    tools = await toolset.get_tools()
+
+    assert calls == 2
+    assert [tool.name for tool in tools] == ["recovered_tool"]
+
+  @pytest.mark.asyncio
+  async def test_get_tools_does_not_retry_on_direct_cancellation(self):
+    """get_tools propagates direct asyncio.CancelledError without retrying."""
+    remote_params = StreamableHTTPConnectionParams(url="http://example.com/mcp")
+    toolset = McpToolset(connection_params=remote_params)
+    toolset._mcp_session_manager = self.mock_session_manager
+
+    self.mock_session.list_tools = AsyncMock(
+        side_effect=asyncio.CancelledError()
+    )
+
+    with pytest.raises(asyncio.CancelledError):
+      await toolset.get_tools()
+
+    assert self.mock_session.list_tools.await_count == 1
+
+  @pytest.mark.asyncio
+  async def test_get_tools_does_not_retry_when_task_is_cancelling(self):
+    """get_tools does not retry when the current task is being cancelled."""
+    # Use StdioServerParameters (no timeout) so asyncio.wait_for runs
+    # list_tools directly on the outer task on Python 3.11 instead of wrapping
+    # it in a child task that discards RuntimeError on cancellation.
+    toolset = McpToolset(connection_params=self.mock_stdio_params)
+    toolset._mcp_session_manager = self.mock_session_manager
+
+    started = asyncio.Event()
+    calls = 0
+
+    async def fail_during_cancel():
+      nonlocal calls
+      calls += 1
+      started.set()
+      try:
+        await asyncio.sleep(10)
+      except asyncio.CancelledError:
+        # Suppress context so only task.cancelling() > 0 prevents the retry.
+        raise RuntimeError("cleanup failed during cancel") from None
+
+    self.mock_session.list_tools = fail_during_cancel
+    task = asyncio.create_task(toolset.get_tools())
+    await started.wait()
+    task.cancel()
+
+    with pytest.raises(ConnectionError, match="Failed to get tools"):
+      await task
+
+    assert calls == 1
+
+  @pytest.mark.asyncio
+  @pytest.mark.parametrize(
+      "error_kind",
+      [
+          "unsuppressed_context",
+          "explicit_cause",
+          "timeout_unsuppressed_context",
+          "timeout_indirect_cancel_cause",
+          "base_exception_group_cancel",
+          "exception_group_member_cancel_cause",
+      ],
+  )
+  async def test_get_tools_does_not_retry_on_outer_cancel_chain(
+      self, error_kind
+  ):
+    """get_tools skips retry on non-retryable cancellation exception chains."""
+    remote_params = StreamableHTTPConnectionParams(url="http://example.com/mcp")
+    toolset = McpToolset(connection_params=remote_params)
+    toolset._mcp_session_manager = self.mock_session_manager
+
+    calls = 0
+
+    async def fail_with_cancel_chain():
+      nonlocal calls
+      calls += 1
+      if error_kind == "unsuppressed_context":
+        try:
+          raise asyncio.CancelledError()
+        except asyncio.CancelledError:
+          raise RuntimeError("cleanup error")
+      elif error_kind == "explicit_cause":
+        raise RuntimeError("explicitly caused by cancel") from (
+            asyncio.CancelledError()
+        )
+      elif error_kind == "timeout_unsuppressed_context":
+        try:
+          raise asyncio.CancelledError()
+        except asyncio.CancelledError:
+          raise TimeoutError("cleanup timed out")
+      elif error_kind == "timeout_indirect_cancel_cause":
+        inner = RuntimeError("inner cancel wrapper")
+        inner.__cause__ = asyncio.CancelledError()
+        raise TimeoutError("outer timeout") from inner
+      elif error_kind == "base_exception_group_cancel":
+        raise RuntimeError("wrapped group") from BaseExceptionGroup(
+            "tg", [asyncio.CancelledError()]
+        )
+      elif error_kind == "exception_group_member_cancel_cause":
+        inner = RuntimeError("member cancelled")
+        inner.__cause__ = asyncio.CancelledError()
+        raise ExceptionGroup("tg", [inner]) from None
+      raise AssertionError(f"Unhandled error_kind: {error_kind}")
+
+    self.mock_session.list_tools = fail_with_cancel_chain
+
+    with pytest.raises(ConnectionError, match="Failed to get tools"):
+      await toolset.get_tools()
+
+    assert calls == 1
+
+  def test_retry_on_errors_remains_reexported(self):
+    """mcp_toolset.retry_on_errors stays re-exported for downstream callers."""
+    assert mcp_toolset_module.retry_on_errors is retry_on_errors
 
   @pytest.mark.asyncio
   async def test_mcp_toolset_with_prefix(self):
@@ -2125,10 +2294,10 @@ class TestMcpToolsetGracefulErrorHandling:
   async def test_get_tools_fails_fast_when_session_runner_crashes_mid_call(
       self, monkeypatch
   ):
-    """get_tools fails fast when the background session task dies mid-call."""
+    """get_tools fails fast on runner crash, retrying once before raising."""
     monkeypatch.setenv("GOOGLE_API_USE_CLIENT_CERTIFICATE", "false")
     session_count = 0
-    crash_runner = asyncio.Event()
+    crash_runners: dict[int, asyncio.Event] = {}
 
     class _FakeSession:
 
@@ -2149,8 +2318,13 @@ class TestMcpToolsetGracefulErrorHandling:
 
       async def list_tools(self):
         self._list_calls += 1
-        if self._session_num == 1 and self._list_calls == 2:
-          crash_runner.set()
+        should_crash = (
+            (self._session_num == 1 and self._list_calls == 2)
+            or (self._session_num == 2 and self._list_calls == 2)
+            or (self._session_num == 3 and self._list_calls == 1)
+        )
+        if should_crash:
+          crash_runners[self._session_num].set()
           # Simulate an orphaned wait after the transport task dies.
           await asyncio.Future()
         return MockListToolsResult(
@@ -2168,15 +2342,16 @@ class TestMcpToolsetGracefulErrorHandling:
       nonlocal session_count
       session_count += 1
       current = session_count
+      crash_event = asyncio.Event()
+      crash_runners[current] = crash_event
       read_stream, write_stream = Mock(), Mock()
 
       async def post_request():
-        await crash_runner.wait()
+        await crash_event.wait()
         raise RuntimeError("simulated transport error")
 
       async with anyio.create_task_group() as tg:
-        if current == 1:
-          tg.start_soon(post_request)
+        tg.start_soon(post_request)
         try:
           yield (read_stream, write_stream, lambda: f"sid-{current}")
         finally:
@@ -2206,14 +2381,20 @@ class TestMcpToolsetGracefulErrorHandling:
         first_tools = await toolset.get_tools()
         assert [t.name for t in first_tools] == ["tool_session_1"]
 
-        # Second call hits a TaskGroup transport crash on session 1; must fail
-        # fast (well under the 5s timeout) instead of hanging until read
-        # timeout.
+        # Second call hits a TaskGroup crash on session 1; must fail fast
+        # (well under 5s timeout) and recover on retry via session 2.
+        second_tools = await asyncio.wait_for(toolset.get_tools(), timeout=1.0)
+        assert [t.name for t in second_tools] == ["tool_session_2"]
+        assert session_count == 2
+
+        # Third call crashes on both session 2 and its retry (session 3);
+        # must still fail fast and raise ConnectionError.
         with pytest.raises(
             ConnectionError,
             match="MCP session connection lost.*simulated transport error",
         ):
           await asyncio.wait_for(toolset.get_tools(), timeout=1.0)
+        assert session_count == 3
       finally:
         await toolset.close()
 

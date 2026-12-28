@@ -3885,6 +3885,46 @@ async def test_retry_on_errors_decorator_does_not_retry_exception_from_cancel():
   assert call_count == 1
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "mode",
+    [
+        "wait_for_timeout",
+        "suppressed_exception_group_cancel",
+    ],
+)
+async def test_retry_on_errors_decorator_skips_idempotent_only_cancel_chains(
+    mode,
+):
+  """retry_on_errors skips wait_for timeouts and suppressed cancel contexts."""
+
+  call_count = 0
+
+  @retry_on_errors
+  async def mock_function(self):
+    nonlocal call_count
+    call_count += 1
+    if mode == "wait_for_timeout":
+      await asyncio.wait_for(asyncio.sleep(10), timeout=0.001)
+    try:
+      raise asyncio.CancelledError()
+    except asyncio.CancelledError:
+      try:
+        raise ExceptionGroup(
+            "unhandled errors in a TaskGroup",
+            [RuntimeError("HTTP 503 Service Unavailable")],
+        ) from None
+      except ExceptionGroup as tg_error:
+        raise ConnectionError("Failed to create MCP session") from tg_error
+
+  mock_self = Mock()
+  expected_exc = TimeoutError if mode == "wait_for_timeout" else ConnectionError
+  with pytest.raises(expected_exc):
+    await mock_function(mock_self)
+
+  assert call_count == 1
+
+
 class TestMCPSessionManagerGetSessionContext:
   """Tests for MCPSessionManager._get_session_context.
 

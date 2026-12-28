@@ -359,6 +359,11 @@ def _format_metric_cell(metric_result: EvalMetricResult) -> str:
           f" framework {_format_seconds(duration_details.framework_seconds)})"
       )
     return f"{score:.2f}s"
+  if (
+      metric_result.metric_name
+      == PrebuiltMetrics.TIME_TO_FIRST_RESPONSE_TOKEN_V1.value
+  ):
+    return f"{score:.2f}s"
   token_details = (
       metric_result.details.token_usage_details
       if metric_result.details

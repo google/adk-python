@@ -150,6 +150,64 @@ def agent_dir(tmp_path: Path) -> Callable[[bool, bool], Path]:
   return _factory
 
 
+def test_has_local_path_dependency() -> None:
+  """Detects whether requirements.txt lines point to local paths or files."""
+  has_local = _dockerfile_template._has_local_path_dependency
+  # Remote dependencies (normal requirements)
+  assert not has_local("pytest\n")
+  assert not has_local("google-adk[a2a]==1.2.0\n")
+  assert not has_local("requests>=2.0,<3.0; python_version >= '3.10'\n")
+  assert not has_local("pytest  # inline comment\n")
+  assert not has_local("# ./local_path_in_comment\n")
+  assert not has_local("")
+
+  # Everything else is treated as local
+  assert has_local("-e .\n")
+  assert has_local("-e.\n")
+  assert has_local("-e ./subpkg\n")
+  assert has_local("--editable .\n")
+  assert has_local("--editable=./subpkg\n")
+  assert has_local("./subpkg\n")
+  assert has_local("../sibling_pkg\n")
+  assert has_local(".\n")
+  assert has_local("..\n")
+  assert has_local("/opt/local_pkg\n")
+  assert has_local("~/my_pkg\n")
+  assert has_local("file:///path/to/pkg\n")
+  assert has_local("pkg @ file:///path/to/pkg\n")
+  assert has_local("pkg @ ./local_pkg\n")
+  assert has_local("pkg @ /opt/pkg\n")
+  assert has_local("pkg @ https://example.com/pkg.tar.gz\n")
+  assert has_local("git+https://github.com/org/repo.git\n")
+  assert has_local("https://example.com/package.whl\n")
+  assert has_local("--extra-index-url https://pypi.org/simple\n")
+  assert has_local("my_package-0.1.0-py3-none-any.whl\n")
+  assert has_local("my_package-0.1.0.tar.gz\n")
+  assert has_local("pkg.tar.bz2\n")
+  assert has_local("pkg.tar.xz\n")
+  assert has_local("-r base-requirements.txt\n")
+  assert has_local("-rbase.txt\n")
+  assert has_local("-c constraints.txt\n")
+  assert has_local("-cconstraints.txt\n")
+  assert has_local("--find-links ./wheels\n")
+  assert has_local("subpkg/\n")
+  assert has_local(".\\subpkg\n")
+
+
+def test_inspect_requirements(tmp_path: Path) -> None:
+  """Inspects requirements.txt presence and local dependency flag."""
+  inspect = _dockerfile_template.inspect_requirements
+  req_file = tmp_path / "requirements.txt"
+
+  assert inspect(str(req_file)) == (False, False)
+
+  req_file.write_text("pytest\n")
+  assert inspect(str(req_file)) == (True, False)
+
+  req_file.write_text("-e .\n")
+  assert inspect(str(req_file)) == (True, True)
+
+
 # _resolve_project
 def test_resolve_project_with_option() -> None:
   """It should return the explicit project value untouched."""
@@ -398,6 +456,93 @@ def test_to_agent_engine_happy_path(
       "google-cloud-aiplatform[adk,agent_engines]>=2.2,<3"
       in requirements_file.read_text()
   )
+  dockerfile_content = agent_file.read_text()
+  agent_copy = 'COPY --chown=myuser:myuser "agents/agent/" "/app/agents/agent/"'
+  req_copy = (
+      'COPY --chown=myuser:myuser "agents/agent/requirements.txt"'
+      ' "/app/agents/agent/requirements.txt"'
+  )
+  req_install = (
+      'RUN ["pip", "install", "-r", "/app/agents/agent/requirements.txt"]'
+  )
+  assert dockerfile_content.index(req_copy) < dockerfile_content.index(
+      req_install
+  )
+  assert dockerfile_content.index(req_install) < dockerfile_content.index(
+      agent_copy
+  )
+
+
+def test_to_agent_engine_with_local_dependency_copies_agent_before_pip(
+    monkeypatch: pytest.MonkeyPatch,
+    agent_dir: Callable[[bool, bool], Path],
+) -> None:
+  """Local dependency preserves copy-before-install order for agent engine."""
+  rmtree_recorder = _Recorder()
+  monkeypatch.setattr(shutil, "rmtree", rmtree_recorder)
+  create_recorder = _Recorder()
+
+  fake_agentplatform = types.ModuleType("agentplatform")
+
+  class _FakeRuntimes:
+
+    def create(self, **kwargs: Any) -> Any:
+      create_recorder(**kwargs)
+      return types.SimpleNamespace(
+          api_resource=types.SimpleNamespace(
+              name="projects/p/locations/l/reasoningEngines/e"
+          )
+      )
+
+    def update(self, *, name: str, config: Dict[str, Any]) -> None:
+      del name
+      del config
+
+  class _FakeAgentPlatformClient:
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+      del args
+      del kwargs
+      self.runtimes = _FakeRuntimes()
+
+  fake_agentplatform.Client = _FakeAgentPlatformClient
+  monkeypatch.setitem(sys.modules, "agentplatform", fake_agentplatform)
+  monkeypatch.setattr(
+      "src.google.adk.dependencies._agentplatform.agentplatform",
+      fake_agentplatform,
+  )
+
+  src_dir = agent_dir(True, False)
+  (src_dir / "requirements.txt").write_text("-e .\n")
+  tmp_dir = src_dir.parent / "tmp"
+
+  cli_deploy.to_agent_engine(
+      agent_folder=str(src_dir),
+      temp_folder="tmp",
+      trace_to_cloud=True,
+      project="my-gcp-project",
+      region="us-central1",
+      display_name="My Test Agent",
+      description="A test agent.",
+      adk_version="1.2.0",
+  )
+
+  agent_file = tmp_dir / "Dockerfile"
+  assert agent_file.is_file()
+  dockerfile_content = agent_file.read_text()
+
+  agent_copy = 'COPY --chown=myuser:myuser "agents/agent/" "/app/agents/agent/"'
+  req_copy = 'COPY --chown=myuser:myuser "agents/agent/requirements.txt"'
+  req_install = (
+      'RUN ["pip", "install", "-r", "/app/agents/agent/requirements.txt"]'
+  )
+
+  assert req_copy not in dockerfile_content
+  assert req_install in dockerfile_content
+  assert agent_copy in dockerfile_content
+  assert dockerfile_content.index(agent_copy) < dockerfile_content.index(
+      req_install
+  )
 
 
 def test_to_agent_engine_raises_when_explicit_config_file_missing(
@@ -526,6 +671,23 @@ def test_to_gke_happy_path(
   assert (
       'RUN ["pip", "install", "google-adk[a2a]==1.2.0"]' in dockerfile_content
   )
+  agent_copy = 'COPY --chown=myuser:myuser "agents/agent/" "/app/agents/agent/"'
+  if include_requirements:
+    req_copy = (
+        'COPY --chown=myuser:myuser "agents/agent/requirements.txt"'
+        ' "/app/agents/agent/requirements.txt"'
+    )
+    req_install = (
+        'RUN ["pip", "install", "-r", "/app/agents/agent/requirements.txt"]'
+    )
+    assert dockerfile_content.index(req_copy) < dockerfile_content.index(
+        req_install
+    )
+    assert dockerfile_content.index(req_install) < dockerfile_content.index(
+        agent_copy
+    )
+  else:
+    assert "# No requirements.txt found." in dockerfile_content
 
   assert len(run_recorder.calls) == 3, "Expected 3 subprocess calls"
 
@@ -603,6 +765,62 @@ def test_to_gke_happy_path(
 
   # 4. Verify cleanup
   assert str(rmtree_recorder.get_last_call_args()[0]) == str(tmp_path)
+
+
+def test_to_gke_with_local_dependency_copies_agent_before_pip(
+    monkeypatch: pytest.MonkeyPatch,
+    agent_dir: Callable[[bool, bool], Path],
+    tmp_path: Path,
+) -> None:
+  """Local requirements.txt deps keep copy-before-install order."""
+  run_recorder = _Recorder()
+  rmtree_recorder = _Recorder()
+
+  def mock_subprocess_run(*args: Any, **kwargs: Any) -> Any:
+    run_recorder(*args, **kwargs)
+    return mock.MagicMock(returncode=0)
+
+  monkeypatch.setattr(subprocess, "run", mock_subprocess_run)
+  monkeypatch.setattr(shutil, "rmtree", rmtree_recorder)
+
+  src_dir = agent_dir(True, False)
+  (src_dir / "requirements.txt").write_text("./subpkg\n")
+
+  cli_deploy.to_gke(
+      agent_folder=str(src_dir),
+      project="gke-proj",
+      region="us-east1",
+      cluster_name="my-gke-cluster",
+      service_name="gke-svc",
+      app_name="agent",
+      temp_folder=str(tmp_path),
+      port=9090,
+      trace_to_cloud=False,
+      otel_to_cloud=False,
+      with_ui=True,
+      log_level="debug",
+      adk_version="1.2.0",
+      allow_origins=["http://localhost:3000"],
+      session_service_uri="sqlite:///",
+      artifact_service_uri="gs://gke-bucket",
+  )
+
+  dockerfile_path = tmp_path / "Dockerfile"
+  assert dockerfile_path.is_file()
+  dockerfile_content = dockerfile_path.read_text()
+
+  agent_copy = 'COPY --chown=myuser:myuser "agents/agent/" "/app/agents/agent/"'
+  req_copy = 'COPY --chown=myuser:myuser "agents/agent/requirements.txt"'
+  req_install = (
+      'RUN ["pip", "install", "-r", "/app/agents/agent/requirements.txt"]'
+  )
+
+  assert req_copy not in dockerfile_content
+  assert req_install in dockerfile_content
+  assert agent_copy in dockerfile_content
+  assert dockerfile_content.index(agent_copy) < dockerfile_content.index(
+      req_install
+  )
 
 
 def test_to_gke_without_region_omits_location(

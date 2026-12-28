@@ -2332,5 +2332,51 @@ def test_migrate_eval_data_round_trips_non_ascii_with_non_utf8_default(
   assert _NON_ASCII_TEXT in json.dumps(migrated, ensure_ascii=False)
 
 
+def _call_get_eval_results(mocker, **kwargs):
+  return AgentEvaluator._get_eval_results_by_eval_id(
+      agent_for_eval=mocker.MagicMock(),
+      eval_set=_make_eval_set(),
+      eval_metrics=[],
+      num_runs=1,
+      user_simulator_provider=UserSimulatorProvider(),
+      app_name="test_app",
+      **kwargs,
+  )
+
+
+async def test_agent_evaluator_sse_forwarding_and_live_rejection(mocker):
+  """Forwards enable_sse_streaming and rejects combining it with live mode."""
+  for sse in (False, True):
+    service = _mock_eval_service_for_parallelism(mocker)
+    await _call_get_eval_results(mocker, enable_sse_streaming=sse)
+    inf_cfg = service.perform_inference.call_args.kwargs[
+        "inference_request"
+    ].inference_config
+    assert (inf_cfg.enable_sse_streaming, inf_cfg.use_live) == (sse, False)
+
+  service = _mock_eval_service_for_parallelism(mocker)
+  eval_cfg = EvalConfig.model_validate_json(
+      '{"criteria": {}, "enableSseStreaming": true}'
+  )
+  await AgentEvaluator.evaluate_eval_set(
+      "pkg.agent",
+      _make_eval_set(),
+      eval_config=eval_cfg,
+      num_runs=1,
+      print_detailed_results=False,
+  )
+  inf_cfg = service.perform_inference.call_args.kwargs[
+      "inference_request"
+  ].inference_config
+  assert (inf_cfg.enable_sse_streaming, inf_cfg.use_live) == (True, False)
+
+  service = _mock_eval_service_for_parallelism(mocker)
+  with pytest.raises(ValueError, match="use_live=True"):
+    await _call_get_eval_results(
+        mocker, live_model_config=LiveModelConfig(), enable_sse_streaming=True
+    )
+  service.perform_inference.assert_not_called()
+
+
 if __name__ == "__main__":
   raise SystemExit(pytest.main([__file__, "-v"]))

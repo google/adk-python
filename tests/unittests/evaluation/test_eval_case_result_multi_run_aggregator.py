@@ -1399,6 +1399,7 @@ def _runs_with_informational_metric(
         "inference_call_count_v1",
         "token_usage_v1",
         "invocation_duration_v1",
+        "time_to_first_response_token_v1",
     ],
 )
 def test_min_over_runs_takes_the_highest_score_of_an_efficiency_metric(

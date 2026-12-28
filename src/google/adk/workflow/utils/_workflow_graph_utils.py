@@ -22,6 +22,7 @@ import sys
 from typing import Any
 from typing import cast
 from typing import Literal
+from typing import TYPE_CHECKING
 
 from ...tools.base_tool import BaseTool
 from ...utils._agent_mode import AgentMode
@@ -29,10 +30,11 @@ from ...utils._agent_mode import DefaultLlmNodeMode
 from .._base_node import BaseNode
 from .._base_node import START
 from .._errors import WorkflowConfigurationError
-from .._function_node import FunctionNode
 from .._graph import NodeLike
 from .._retry_config import RetryConfig
-from .._tool_node import _ToolNode
+
+if TYPE_CHECKING:
+  from .._function_node import FunctionNode
 
 # Resolved relative to __package__ so _is_remote_a2a_agent can look up
 # RemoteA2aAgent in sys.modules without importing the optional a2a extra.
@@ -63,6 +65,23 @@ def _is_remote_a2a_agent(node: BaseNode) -> bool:
     if isinstance(agent_type, type) and isinstance(node, agent_type):
       return True
   return False
+
+
+def _is_loaded_instance(node: Any, module_name: str, class_name: str) -> bool:
+  """Returns whether ``node`` is a ``class_name`` without importing it.
+
+  Like ``_is_remote_a2a_agent``: a node can only be an instance of a class
+  whose module is already imported, so a plain agent turn does not load
+  ``FunctionNode``/``_ToolNode`` and the auth and FastAPI modules they import.
+  """
+  cls = getattr(sys.modules.get(module_name), class_name, None)
+  return isinstance(cls, type) and isinstance(node, cls)
+
+
+_FUNCTION_NODE_MODULE = importlib.util.resolve_name(
+    '.._function_node', __package__
+)
+_TOOL_NODE_MODULE = importlib.util.resolve_name('.._tool_node', __package__)
 
 
 def is_node_like(item: Any) -> bool:
@@ -143,11 +162,13 @@ def build_node(
       kwargs['retry_config'] = retry_config
     if timeout is not None:
       kwargs['timeout'] = timeout
-    if isinstance(node_like, FunctionNode):
+    if _is_loaded_instance(node_like, _FUNCTION_NODE_MODULE, 'FunctionNode'):
+      # mypy cannot narrow through the sys.modules check above.
+      function_node = cast('FunctionNode', node_like)
       effective_confirmation = (
           require_confirmation
           if require_confirmation is not None
-          else node_like.require_confirmation
+          else function_node.require_confirmation
       )
       if require_confirmation is not None:
         kwargs['require_confirmation'] = require_confirmation
@@ -163,7 +184,7 @@ def build_node(
             ' provided.'
         )
       effective_auth = (
-          auth_config if auth_config is not None else node_like.auth_config
+          auth_config if auth_config is not None else function_node.auth_config
       )
       if effective_auth is not None and not effective_rerun:
         raise WorkflowConfigurationError(
@@ -183,7 +204,7 @@ def build_node(
             'auth_config is only supported on FunctionNode, got'
             f' {type(node_like).__name__}.'
         )
-      if isinstance(node_like, _ToolNode):
+      if _is_loaded_instance(node_like, _TOOL_NODE_MODULE, '_ToolNode'):
         effective_rerun = bool(
             kwargs.get('rerun_on_resume', node_like.rerun_on_resume)
         )
@@ -296,6 +317,8 @@ def build_node(
           'Tool nodes require rerun_on_resume=True. The node must rerun after'
           ' confirmation or credentials are provided.'
       )
+    from .._tool_node import _ToolNode
+
     return _ToolNode(
         tool=node_like,
         name=name,
@@ -303,6 +326,8 @@ def build_node(
         timeout=timeout,
     )
   elif callable(node_like):
+    from .._function_node import FunctionNode
+
     return FunctionNode(
         func=node_like,
         name=name,

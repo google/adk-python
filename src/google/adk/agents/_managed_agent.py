@@ -464,17 +464,18 @@ class ManagedAgent(BaseAgent):
         prev_interaction_id,
         _environment_log_summary(environment),
     )
-    logger.debug(
-        build_interactions_request_log(
-            model=self.agent_id,
-            input_steps=input_steps,
-            system_instruction=system_instruction or None,
-            tools=interaction_tools if interaction_tools else None,
-            generation_config=None,
-            previous_interaction_id=prev_interaction_id,
-            stream=True,
-        )
-    )
+    if logger.isEnabledFor(logging.DEBUG):
+      logger.debug(
+          build_interactions_request_log(
+              model=self.agent_id,
+              input_steps=input_steps,
+              system_instruction=system_instruction or None,
+              tools=interaction_tools if interaction_tools else None,
+              generation_config=None,
+              previous_interaction_id=prev_interaction_id,
+              stream=True,
+          )
+      )
 
     try:
       with tracer.start_as_current_span('managed_agent_interaction'):

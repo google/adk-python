@@ -373,3 +373,26 @@ class TokenUsageV1MetricInfoProvider(MetricInfoProvider):
         # is required and no value interval bounds it.
         requires_threshold=False,
     )
+
+
+class TimeToFirstResponseTokenV1MetricInfoProvider(MetricInfoProvider):
+  """Metric info provider for TimeToFirstResponseTokenV1Evaluator."""
+
+  def get_metric_info(self) -> MetricInfo:
+    return MetricInfo(
+        metric_name=PrebuiltMetrics.TIME_TO_FIRST_RESPONSE_TOKEN_V1.value,
+        description=(
+            "This metric reports the turn-level time to first response token"
+            " (TTFT): wall-clock seconds from the start of an invocation until"
+            " the first visible non-whitespace text token arrives, averaged"
+            " across the eval case. It is measured while the agent runs with"
+            " `enable_sse_streaming=True`; non-streaming runs, stored"
+            " sessions, and turns that emit no visible text report no value."
+            " It is an informational efficiency metric: it reports the value"
+            " for tracking and does not pass or fail the eval case."
+        ),
+        metric_value_info=MetricValueInfo(),
+        # Informational: reports a value, never gates, so no threshold
+        # is required and no value interval bounds it.
+        requires_threshold=False,
+    )

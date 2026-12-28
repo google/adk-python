@@ -180,12 +180,16 @@ _ENTRY_POINT_PACKAGE_ALLOWLIST = frozenset({
         ),
         (
             # The scheduler is loaded on every agent's first turn, so the
-            # OAuth stack stays behind the auth-resume path instead of on it.
+            # OAuth stack stays behind the auth-resume path instead of on it,
+            # and FunctionNode, _ToolNode and FastAPI load only when used.
             'google.adk.workflow._dynamic_node_scheduler',
             (
                 'authlib',
+                'fastapi',
                 'google.adk.auth._auth_resume',
                 'google.adk.auth.auth_handler',
+                'google.adk.workflow._function_node',
+                'google.adk.workflow._tool_node',
             ),
         ),
         (
@@ -334,6 +338,62 @@ from google.adk import Agent
 Agent(name='agent', model='gemini-2.5-flash')
 """,
       ('mcp', 'sse_starlette', 'uvicorn'),
+  )
+
+
+def test_llm_agent_turn_defers_oauth_stack():
+  """An LlmAgent turn without auth does not load the OAuth stack.
+
+  The auth preprocessor runs on every model call, so it has to leave the
+  OAuth imports to the auth-resume path, like the workflow scheduler does.
+  """
+  assert_modules_unloaded(
+      """
+import asyncio
+
+from google.adk.agents.llm_agent import LlmAgent
+from google.adk.models.base_llm import BaseLlm
+from google.adk.models.llm_response import LlmResponse
+from google.adk.runners import InMemoryRunner
+from google.genai import types
+
+
+class _ReplyLlm(BaseLlm):
+
+  async def generate_content_async(self, llm_request, stream=False):
+    yield LlmResponse(
+        content=types.Content(role='model', parts=[types.Part(text='ok')])
+    )
+
+
+async def _run_one_turn():
+  runner = InMemoryRunner(
+      agent=LlmAgent(name='agent', model=_ReplyLlm(model='reply')),
+      app_name='app',
+  )
+  session = await runner.session_service.create_session(
+      app_name='app', user_id='user'
+  )
+  events = [
+      event
+      async for event in runner.run_async(
+          user_id='user',
+          session_id=session.id,
+          new_message=types.Content(
+              role='user', parts=[types.Part(text='hi')]
+          ),
+      )
+  ]
+  assert any(event.content and event.content.parts for event in events)
+
+
+asyncio.run(_run_one_turn())
+""",
+      (
+          'authlib',
+          'google.adk.auth._auth_resume',
+          'google.adk.auth.auth_handler',
+      ),
   )
 
 

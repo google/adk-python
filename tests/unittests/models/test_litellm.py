@@ -16403,3 +16403,130 @@ async def test_generate_content_async_stream_keeps_logprobs_with_tool_call(
       candidate.token
       for candidate in final_response.logprobs_result.chosen_candidates
   ] == ["Calling"]
+
+
+_JSON_REFUSAL = '{"name": "delete_all", "arguments": {}}'
+
+
+@pytest.mark.parametrize(
+    "message, expected_texts",
+    [
+        pytest.param(
+            {"content": None, "refusal": "I cannot answer."},
+            ["I cannot answer."],
+            id="message_refusal",
+        ),
+        pytest.param(
+            {
+                "content": None,
+                "provider_specific_fields": {"refusal": "I cannot answer."},
+            },
+            ["I cannot answer."],
+            id="provider_specific_fields_refusal",
+        ),
+        pytest.param(
+            {"content": "Partial answer.", "refusal": "Cannot continue."},
+            ["Partial answer.", "Cannot continue."],
+            id="content_and_refusal",
+        ),
+        pytest.param(
+            {"content": None, "refusal": _JSON_REFUSAL},
+            [_JSON_REFUSAL],
+            id="json_refusal_not_parsed_as_tool_call",
+        ),
+    ],
+)
+def test_model_response_preserves_refusal(message, expected_texts):
+  """Non-streaming refusals are preserved as plain text parts."""
+  response = ModelResponse(
+      model="gpt-4o",
+      choices=[
+          Choices(
+              index=0,
+              finish_reason="stop",
+              message={"role": "assistant", **message},
+          )
+      ],
+  )
+
+  llm_response = _model_response_to_generate_content_response(response)
+
+  assert llm_response.finish_reason == types.FinishReason.STOP
+  assert llm_response.error_code is None
+  assert [p.text for p in llm_response.content.parts] == expected_texts
+  assert all(p.function_call is None for p in llm_response.content.parts)
+
+
+@pytest.mark.parametrize(
+    "chunks, expected_partial_texts, expected_final_texts",
+    [
+        pytest.param(
+            _reasoning_stream_chunks(
+                [{"refusal": "I cannot "}, {"refusal": "answer."}]
+            ),
+            ["I cannot ", "answer."],
+            ["I cannot answer."],
+            id="refusal_only",
+        ),
+        pytest.param(
+            [
+                ModelResponseStream(
+                    choices=[
+                        StreamingChoices(
+                            finish_reason="stop",
+                            delta=Delta(role="assistant", refusal="Refused."),
+                        )
+                    ]
+                )
+            ],
+            ["Refused."],
+            ["Refused."],
+            id="refusal_same_chunk_as_stop",
+        ),
+        pytest.param(
+            _reasoning_stream_chunks([
+                {"content": "Partial answer."},
+                {"refusal": "Cannot continue."},
+            ]),
+            ["Partial answer.", "Cannot continue."],
+            ["Partial answer.", "Cannot continue."],
+            id="content_and_refusal",
+        ),
+        pytest.param(
+            _reasoning_stream_chunks([{"refusal": _JSON_REFUSAL}]),
+            [_JSON_REFUSAL],
+            [_JSON_REFUSAL],
+            id="json_refusal_not_parsed_as_tool_call",
+        ),
+    ],
+)
+@pytest.mark.asyncio
+async def test_generate_content_async_streaming_preserves_refusal(
+    mock_completion,
+    mock_client,
+    chunks,
+    expected_partial_texts,
+    expected_final_texts,
+):
+  """Streamed refusals are yielded as partial text and kept in the final."""
+  mock_completion.return_value = chunks
+  lite_llm = LiteLlm(model="openai/gpt-4o", llm_client=mock_client)
+  request = LlmRequest(
+      model="openai/gpt-4o",
+      contents=[types.Content(role="user", parts=[types.Part(text="Hello")])],
+  )
+
+  responses = [
+      r async for r in lite_llm.generate_content_async(request, stream=True)
+  ]
+
+  *partials, final = responses
+  assert all(r.partial for r in partials)
+  assert [p.text for r in partials for p in r.content.parts] == (
+      expected_partial_texts
+  )
+  assert not final.partial
+  assert final.finish_reason == types.FinishReason.STOP
+  assert final.error_code is None
+  assert [p.text for p in final.content.parts] == expected_final_texts
+  assert all(p.function_call is None for p in final.content.parts)

@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import asyncio
+import base64
 import collections
 import inspect
 import json
@@ -1484,10 +1485,58 @@ class TestMCPTool:
     headers = await tool._get_headers(tool_context, credential)
 
     # Should create Basic auth header with base64 encoded credentials
-    import base64
-
     expected_encoded = base64.b64encode(b"user:pass").decode()
     assert headers == {"Authorization": f"Basic {expected_encoded}"}
+
+  @pytest.mark.asyncio
+  @pytest.mark.parametrize(
+      "username, password, expected_headers",
+      [
+          (
+              "api-key",
+              "",
+              {
+                  "Authorization": (
+                      f"Basic {base64.b64encode(b'api-key:').decode()}"
+                  )
+              },
+          ),
+          (
+              "",
+              "pass",
+              {"Authorization": f"Basic {base64.b64encode(b':pass').decode()}"},
+          ),
+          (
+              "",
+              "",
+              {"Authorization": f"Basic {base64.b64encode(b':').decode()}"},
+          ),
+          (None, None, None),
+          ("user", None, None),
+          (None, "pass", None),
+      ],
+  )
+  async def test_get_headers_http_basic_empty_credentials(
+      self, username, password, expected_headers
+  ):
+    """Empty Basic credentials are valid; absent (None) ones are not."""
+    tool = MCPTool(
+        mcp_tool=self.mock_mcp_tool,
+        mcp_session_manager=self.mock_session_manager,
+    )
+
+    http_auth = HttpAuth(
+        scheme="basic",
+        credentials=HttpCredentials(username=username, password=password),
+    )
+    credential = AuthCredential(
+        auth_type=AuthCredentialTypes.HTTP, http=http_auth
+    )
+
+    tool_context = Mock(spec=ToolContext)
+    headers = await tool._get_headers(tool_context, credential)
+
+    assert headers == expected_headers
 
   @pytest.mark.asyncio
   @pytest.mark.parametrize(
@@ -3708,3 +3757,96 @@ class _LegacyMcpSessionManager:
 
   def _end_session_use(self, headers=None):
     self.ends.append(headers)
+
+
+class TestMcpToolCreateSessionRetry:
+  """Tests idempotent retry behavior on McpTool._create_session."""
+
+  @pytest.mark.asyncio
+  @pytest.mark.parametrize(
+      "mode",
+      [
+          "suppressed_exception_group_cancel",
+          "wait_for_timeout",
+      ],
+  )
+  async def test_create_session_retries_on_idempotent_cancel_chains(self, mode):
+    """_create_session retries on suppressed cancel and wait_for timeout."""
+    mock_session_manager = Mock(spec=MCPSessionManager)
+    mock_session = AsyncMock()
+    calls = 0
+
+    async def fail_then_succeed(headers=None):
+      del headers
+      nonlocal calls
+      calls += 1
+      if calls == 1:
+        if mode == "wait_for_timeout":
+          await asyncio.wait_for(asyncio.sleep(10), timeout=0.001)
+        try:
+          raise asyncio.CancelledError()
+        except asyncio.CancelledError:
+          try:
+            raise ExceptionGroup(
+                "unhandled errors in a TaskGroup",
+                [RuntimeError("HTTP 503 Service Unavailable")],
+            ) from None
+          except ExceptionGroup as tg_error:
+            raise ConnectionError("Failed to create MCP session") from tg_error
+      return mock_session
+
+    mock_session_manager.create_session = fail_then_succeed
+    tool = McpTool(
+        mcp_tool=MockMCPTool(name="test_tool"),
+        mcp_session_manager=mock_session_manager,
+    )
+
+    session = await tool._create_session(headers=None)
+
+    assert session is mock_session
+    assert calls == 2
+
+  @pytest.mark.asyncio
+  async def test_create_session_does_not_retry_on_direct_cancellation(self):
+    """_create_session propagates direct CancelledError without retry."""
+    mock_session_manager = Mock(spec=MCPSessionManager)
+    mock_session_manager.create_session = AsyncMock(
+        side_effect=asyncio.CancelledError()
+    )
+    tool = McpTool(
+        mcp_tool=MockMCPTool(name="test_tool"),
+        mcp_session_manager=mock_session_manager,
+    )
+
+    with pytest.raises(asyncio.CancelledError):
+      await tool._create_session(headers=None)
+
+    assert mock_session_manager.create_session.await_count == 1
+
+  @pytest.mark.asyncio
+  async def test_create_session_does_not_retry_on_exception_group_cancel(self):
+    """_create_session skips retry on ExceptionGroup wrapping cancel."""
+    mock_session_manager = Mock(spec=MCPSessionManager)
+    calls = 0
+
+    async def fail_with_cancel_group(headers=None):
+      del headers
+      nonlocal calls
+      calls += 1
+      try:
+        raise asyncio.CancelledError()
+      except asyncio.CancelledError as cancel:
+        member = RuntimeError("cancelled subtask")
+        member.__cause__ = cancel
+        raise ExceptionGroup("tg", [member]) from None
+
+    mock_session_manager.create_session = fail_with_cancel_group
+    tool = McpTool(
+        mcp_tool=MockMCPTool(name="test_tool"),
+        mcp_session_manager=mock_session_manager,
+    )
+
+    with pytest.raises(ExceptionGroup):
+      await tool._create_session(headers=None)
+
+    assert calls == 1

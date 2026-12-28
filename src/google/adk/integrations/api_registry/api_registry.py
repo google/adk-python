@@ -14,7 +14,11 @@
 
 from __future__ import annotations
 
+import asyncio
+from collections.abc import Awaitable
+import inspect
 import os
+import threading
 from typing import Any
 from typing import Callable
 import warnings
@@ -32,6 +36,12 @@ import requests
 
 API_REGISTRY_URL = "https://cloudapiregistry.googleapis.com"
 API_REGISTRY_MTLS_URL = "https://cloudapiregistry.mtls.googleapis.com"
+
+# WIF (external_account), impersonated, and service-account credentials have
+# requires_scopes=True and no default scopes, so google.auth.default() must be
+# given a scope explicitly or token refresh fails with 400 INVALID_ARGUMENT /
+# invalid_scope.
+_CLOUD_PLATFORM_SCOPE = "https://www.googleapis.com/auth/cloud-platform"
 
 
 def _get_api_registry_url(client_cert_source: Any | None = None) -> str:
@@ -63,7 +73,11 @@ class ApiRegistry:
       api_registry_project_id: str,
       location: str = "global",
       header_provider: (
-          Callable[[ReadonlyContext], dict[str, str]] | None
+          Callable[
+              [ReadonlyContext],
+              dict[str, str] | Awaitable[dict[str, str]],
+          ]
+          | None
       ) = None,
   ):
     """Initialize the API Registry.
@@ -71,8 +85,10 @@ class ApiRegistry:
     Args:
       api_registry_project_id: The project ID for the Google Cloud API Registry.
       location: The location of the API Registry resources.
-      header_provider: Optional function to provide additional headers for MCP
-        server calls.
+      header_provider: Optional sync or async callable to provide additional
+        headers for MCP server calls. Only invoked when a `ReadonlyContext` is
+        available; on `googleapis.com` endpoints, returned headers override ADC
+        `Authorization` and `x-goog-user-project` headers case-insensitively.
     """
     warnings.warn(
         "ApiRegistry is deprecated. Use AgentRegistry from"
@@ -82,9 +98,10 @@ class ApiRegistry:
     )
     self.api_registry_project_id = api_registry_project_id
     self.location = location
-    self._credentials, _ = google.auth.default()
+    self._credentials, _ = google.auth.default(scopes=[_CLOUD_PLATFORM_SCOPE])
     self._mcp_servers: dict[str, dict[str, Any]] = {}
     self._header_provider = header_provider
+    self._auth_refresh_lock = threading.Lock()
 
     use_client_cert = _mtls_utils.use_client_cert_effective()
     client_cert_source = None
@@ -174,31 +191,77 @@ class ApiRegistry:
     # A registry entry can name any host, so the caller's own credentials are
     # only attached to Google API endpoints. Other servers get their headers
     # from the header_provider.
-    headers = (
-        self._get_auth_headers()
+    header_provider: (
+        Callable[
+            [ReadonlyContext],
+            dict[str, str] | Awaitable[dict[str, str]],
+        ]
+        | None
+    ) = (
+        self._get_combined_headers
         if _mtls_utils.is_googleapis_url(mcp_server_url)
-        else None
+        else self._header_provider
     )
 
     return McpToolset(
         connection_params=StreamableHTTPConnectionParams(
             url=mcp_server_url,
-            headers=headers,
         ),
         tool_filter=tool_filter,
         tool_name_prefix=tool_name_prefix,
-        header_provider=self._header_provider,
+        header_provider=header_provider,
     )
 
+  async def _get_combined_headers(
+      self, context: ReadonlyContext
+  ) -> dict[str, str]:
+    """Returns ADC auth headers merged with any caller-supplied headers."""
+    headers = await asyncio.to_thread(self._get_auth_headers)
+    if self._header_provider:
+      provided_headers = self._header_provider(context)
+      custom_headers = (
+          await provided_headers
+          if inspect.isawaitable(provided_headers)
+          else provided_headers
+      )
+      if custom_headers:
+        custom_names = {k.lower() for k in custom_headers}
+        headers = {
+            k: v for k, v in headers.items() if k.lower() not in custom_names
+        }
+        headers.update(custom_headers)
+    return headers
+
+  def __getstate__(self) -> dict[str, Any]:
+    state = self.__dict__.copy()
+    # Toolsets built here are pickled when an agent is deployed. Carrying the
+    # credentials along would ship the deployer's default credentials, refresh
+    # token included, into the deployed agent, which would then call Google
+    # APIs as the deployer. The copy loads its own on first use instead.
+    state["_credentials"] = None
+    state.pop("_auth_refresh_lock", None)
+    return state
+
+  def __setstate__(self, state: dict[str, Any]) -> None:
+    self.__dict__.update(state)
+    self._auth_refresh_lock = threading.Lock()
+
   def _get_auth_headers(self) -> dict[str, str]:
-    """Refreshes credentials and returns authorization headers."""
-    request = google.auth.transport.requests.Request()
-    self._credentials.refresh(request)
+    """Refreshes credentials if needed and returns authorization headers."""
+    with self._auth_refresh_lock:
+      if self._credentials is None:
+        self._credentials, _ = google.auth.default(
+            scopes=[_CLOUD_PLATFORM_SCOPE]
+        )
+      if not self._credentials.valid:
+        request = google.auth.transport.requests.Request()
+        self._credentials.refresh(request)
+      token = self._credentials.token
+      quota_project_id = getattr(self._credentials, "quota_project_id", None)
     headers = {
-        "Authorization": f"Bearer {self._credentials.token}",
+        "Authorization": f"Bearer {token}",
     }
     # Add quota project header if available in ADC
-    quota_project_id = getattr(self._credentials, "quota_project_id", None)
     if quota_project_id:
       headers["x-goog-user-project"] = quota_project_id
     return headers

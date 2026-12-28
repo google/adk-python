@@ -36,6 +36,7 @@ from ..features import is_feature_enabled
 from ..utils import _schema_utils
 from ..utils._callable_utils import CallableSpec
 from ..utils._callable_utils import unwrap_callable
+from ..utils._callable_utils import unwrap_signature_chain
 # Re-exported for callers importing from `function_tool`.
 from ..utils._sync_runner import _use_sync_callable_context
 from ..utils._sync_runner import invoke_callable as _invoke_callable
@@ -204,6 +205,11 @@ class FunctionTool(BaseTool):
     # Detect context parameter by type annotation, fallback to 'tool_context' name
     self._context_param_name = self._spec.context_param_name or "tool_context"
     self._ignore_params = [self._context_param_name, "input_stream"]
+    # A functools.partial keeps the arguments it binds by keyword in its
+    # signature, as parameters with defaults. The caller fixed them, so the
+    # model neither sees them nor overrides them.
+    _, self._partial_keywords = unwrap_signature_chain(func)
+    self._ignore_params.extend(sorted(self._partial_keywords))
     self._require_confirmation = require_confirmation
     self._type_adapter_cache: dict[Any, pydantic.TypeAdapter[Any]] = {}
     self._generator_node_cache: (
@@ -393,7 +399,9 @@ class FunctionTool(BaseTool):
       tool_context: ToolContext,
   ) -> dict[str, Any]:
     """Prepare args for function invocation (injects context and filters)."""
-    args_to_call = args.copy()
+    args_to_call = {
+        k: v for k, v in args.items() if k not in self._partial_keywords
+    }
     if not self._spec.has_signature:
       logger.warning(
           "Could not introspect signature for tool '%s'; skipping"
