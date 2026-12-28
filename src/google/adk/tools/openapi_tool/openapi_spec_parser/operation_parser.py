@@ -194,6 +194,10 @@ class OperationParser:
               prop_details,
               context=f'request body property {prop_name!r}',
           )
+          # readOnly properties are server-managed (response-only), so omit
+          # them from request parameters even when listed in schema.required.
+          if property_schema.readOnly:
+            continue
           self._params.append(
               ApiParameter(
                   original_name=prop_name,

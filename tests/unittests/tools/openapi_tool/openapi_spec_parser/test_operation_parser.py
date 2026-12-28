@@ -158,6 +158,97 @@ def test_required_request_body_properties_are_required_parameters():
   assert parser.get_json_schema()['required'] == ['space_name']
 
 
+def test_request_body_skips_read_only_properties_and_keeps_writable_ones():
+  """readOnly body properties are omitted while writable ones and responses stay intact."""
+  shared_schema = Schema(
+      type='object',
+      required=[
+          'recordId',
+          'summary',
+          'editableNote',
+          'secretToken',
+      ],
+      properties={
+          'recordId': Schema(type='string', readOnly=True),
+          'createdAt': Schema(type='string', readOnly=True),
+          'summary': Schema(type='string'),
+          'editableNote': Schema(type='string', readOnly=False),
+          'secretToken': Schema(type='string', writeOnly=True),
+          'optionalTag': Schema(type='string'),
+      },
+  )
+  operation = Operation(
+      operationId='createRecord',
+      requestBody=RequestBody(
+          content={'application/json': MediaType(schema=shared_schema)}
+      ),
+      responses={
+          '201': Response(
+              description='Created',
+              content={'application/json': MediaType(schema=shared_schema)},
+          )
+      },
+  )
+
+  parser = OperationParser(operation)
+
+  assert [p.original_name for p in parser.get_parameters()] == [
+      'summary',
+      'editableNote',
+      'secretToken',
+      'optionalTag',
+  ]
+  json_schema = parser.get_json_schema()
+  assert set(json_schema['properties']) == {
+      'summary',
+      'editable_note',
+      'secret_token',
+      'optional_tag',
+  }
+  assert json_schema['required'] == [
+      'summary',
+      'editable_note',
+      'secret_token',
+  ]
+  return_schema = parser.get_return_value().param_schema
+  assert isinstance(return_schema, Schema)
+  assert return_schema.properties is not None
+  assert 'recordId' in return_schema.properties
+  assert 'createdAt' in return_schema.properties
+  assert return_schema.required == [
+      'recordId',
+      'summary',
+      'editableNote',
+      'secretToken',
+  ]
+
+
+def test_request_body_with_only_read_only_properties_yields_no_params():
+  """An object request body containing only readOnly fields exposes no params."""
+  operation = Operation(
+      operationId='createEmpty',
+      requestBody=RequestBody(
+          content={
+              'application/json': MediaType(
+                  schema=Schema(
+                      type='object',
+                      required=['recordId'],
+                      properties={
+                          'recordId': Schema(type='string', readOnly=True),
+                      },
+                  )
+              )
+          }
+      ),
+  )
+
+  parser = OperationParser(operation)
+
+  assert parser.get_parameters() == []
+  assert parser.get_json_schema()['properties'] == {}
+  assert parser.get_json_schema()['required'] == []
+
+
 def test_process_request_body_array():
   """Test _process_request_body method with array schema."""
   operation = Operation(
