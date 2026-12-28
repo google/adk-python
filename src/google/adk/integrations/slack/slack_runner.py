@@ -25,6 +25,8 @@ from typing import Protocol
 from google.adk.runners import Runner
 from google.genai import types
 
+from ...utils import _error_reporting
+
 try:
   from slack_bolt.adapter.socket_mode.aiohttp import AsyncSocketModeHandler
   from slack_bolt.app.async_app import AsyncApp
@@ -155,8 +157,12 @@ class SlackRunner:
         )
         thinking_ts = None
     except Exception as e:
-      error_message = f"Sorry, I encountered an error: {str(e)}"
-      logger.exception("Error running ADK agent for Slack:")
+      error_message = _error_reporting.report_error(
+          logger,
+          e,
+          summary="Sorry, I encountered an error.",
+          log_message="Error running ADK agent for Slack",
+      )
       if thinking_ts:
         await self.slack_app.client.chat_update(
             channel=channel_id,
