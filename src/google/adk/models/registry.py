@@ -184,6 +184,25 @@ class LLMRegistry:
         return llm_class
       return entry
 
+    # A Gemini API resource name is a fallback. An explicit registration
+    # for the entire name must win, and new_llm keeps the original spelling.
+    if match := re.fullmatch(r'models/([^/:]+)', model):
+      from .google_llm import Gemini
+
+      try:
+        candidate = LLMRegistry.resolve(match.group(1))
+      except ValueError:
+        pass  # Report the caller's original resource name below.
+      else:
+        if candidate is Gemini:
+          return candidate
+        if issubclass(candidate, Gemini):
+          from .gemma_llm import Gemma
+
+          # The Gemma workaround requires a bare gemma- name at call time.
+          if not issubclass(candidate, Gemma):
+            return candidate
+
     if '/' in model:
       litellm_class = _resolve_litellm_provider(model)
       if litellm_class is not None:
