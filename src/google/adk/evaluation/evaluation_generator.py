@@ -49,6 +49,7 @@ from ..events._internal_metadata import mark_restored
 from ..events._node_path_builder import NodePathBuilder
 from ..events._rewind_events import get_active_events
 from ..events.event import Event
+from ..flows.llm_flows.core._finalizer import has_meaningful_content
 from ..flows.llm_flows.tools._live_caller import handle_function_calls_live
 from ..live import _runner_utils as _live_runner_utils
 from ..live.live_request_queue import LiveRequestQueue
@@ -149,11 +150,7 @@ def _has_visible_text(event: Event) -> bool:
 
 def _is_result(event: Event) -> bool:
   """Returns whether an agent event has an output or non-blank content."""
-  parts = (event.content and event.content.parts) or []
-  return event.output is not None or any(
-      not part.thought and (part.text is None or part.text.strip())
-      for part in parts
-  )
+  return event.output is not None or has_meaningful_content(event)
 
 
 def _recovers(result: Event, error: Event) -> bool:

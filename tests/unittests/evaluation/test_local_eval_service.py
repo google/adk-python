@@ -2804,6 +2804,7 @@ _BLOCKED = _reply(finish_reason=genai_types.FinishReason.SAFETY)
 _MALFORMED = _reply(
     finish_reason=genai_types.FinishReason.MALFORMED_FUNCTION_CALL
 )
+_SIGNATURE_ONLY = _reply(genai_types.Part(thought_signature=b"signature"))
 
 
 @pytest.mark.parametrize(
@@ -2811,13 +2812,19 @@ _MALFORMED = _reply(
     [
         ([_BLOCKED], [], "SAFETY"),
         ([_MALFORMED], [], "MALFORMED_FUNCTION_CALL"),
+        ([_SIGNATURE_ONLY], [], "MODEL_RETURNED_NO_CONTENT"),
         (
             [_MALFORMED, _ANSWER],
             [ReflectAndRetryModelPlugin(max_retries=1)],
             None,
         ),
     ],
-    ids=["blocked", "malformed_call", "plugin_retries_a_malformed_call"],
+    ids=[
+        "blocked",
+        "malformed_call",
+        "signature_only",
+        "plugin_retries_a_malformed_call",
+    ],
 )
 async def test_ending_in_an_error_fails_the_tool_metrics(
     mock_eval_sets_manager, replies, plugins, error_code
