@@ -460,6 +460,11 @@ async def test_search_memory_does_not_collide_on_slash_in_identifiers():
         ('Room 1️⃣ is free', '1️⃣', 1),
         ('Room 1 is free', '1️⃣', 0),
         ('Room 2 is busy', '1️⃣', 0),
+        # Keycap emoji written directly before or after a word
+        ('1️⃣Install', 'Install', 1),
+        ('Step1️⃣', 'Step', 1),
+        ('1️⃣Install', '1️⃣', 1),
+        ('1️⃣Install', '2️⃣', 0),
         # Latin word with non-precomposed combining marks must not split
         ('ọ̀rọ̀ Yorùbá', 'ọ̀rọ̀', 1),
         ('ọmọ Yorùbá', 'ọ̀rọ̀', 0),

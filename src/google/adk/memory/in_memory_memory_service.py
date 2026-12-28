@@ -15,6 +15,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from collections.abc import Sequence
+import re
 import threading
 from typing import TYPE_CHECKING
 import unicodedata
@@ -33,15 +34,27 @@ if TYPE_CHECKING:
 
 _MAX_SEARCH_RESULTS = 10
 
+# Digit keycap emoji: a digit, an optional U+FE0F, and U+20E3.
+_DIGIT_KEYCAP = re.compile("[0-9]\ufe0f?\u20e3")
+
 
 def _user_key(app_name: str, user_id: str) -> tuple[str, str]:
   return (app_name, user_id)
 
 
+def _extract_tokens(text: str) -> list[str]:
+  """Extracts Unicode-aware tokens, with each digit keycap emoji on its own.
+
+  Keycap marks count as word characters, so 1️⃣Install would otherwise be a
+  single token and a query for Install would match nothing.
+  """
+  text = unicodedata.normalize("NFC", text)
+  return _utils.extract_word_tokens(_DIGIT_KEYCAP.sub(r" \g<0> ", text))
+
+
 def _extract_words_lower(text: str) -> set[str]:
   """Extracts Unicode-aware tokens from a string in lowercase."""
-  text = unicodedata.normalize("NFC", text)
-  return set(word.lower() for word in _utils.extract_word_tokens(text))
+  return set(word.lower() for word in _extract_tokens(text))
 
 
 def _extract_searchable_words(text: str) -> set[str]:
@@ -60,7 +73,7 @@ def _extract_searchable_words(text: str) -> set[str]:
     text: The text of a query or an event.
   """
   words: set[str] = set()
-  for word in _utils.extract_word_tokens(unicodedata.normalize("NFC", text)):
+  for word in _extract_tokens(text):
     words.add(word.lower())
     if not word.isascii():
       # Split before lowercasing: "İ".lower() is "i" plus U+0307, which is
