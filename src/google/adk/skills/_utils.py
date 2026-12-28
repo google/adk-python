@@ -265,7 +265,7 @@ def _load_skill_from_markdown(
   )
 
 
-def _load_skill_from_dir(skill_dir: str | pathlib.Path) -> models.Skill:
+def load_skill_from_dir(skill_dir: str | pathlib.Path) -> models.Skill:
   """Load a complete skill from a directory.
 
   Args:
@@ -312,6 +312,10 @@ def _load_skill_from_dir(skill_dir: str | pathlib.Path) -> models.Skill:
   return skill
 
 
+# Temporary backward-compatibility alias; remove once callers migrate.
+_load_skill_from_dir = load_skill_from_dir
+
+
 def _load_skills_from_dir(
     skills_dir: str | pathlib.Path,
 ) -> list[models.Skill]:
@@ -340,7 +344,7 @@ def _load_skills_from_dir(
       continue
     if not any((subdir / name).exists() for name in _SKILL_MANIFEST_NAMES):
       continue
-    skills.append(_load_skill_from_dir(subdir))
+    skills.append(load_skill_from_dir(subdir))
 
   return skills
 
@@ -863,7 +867,7 @@ async def _load_skill_from_dir_async(
 ) -> models.Skill:
   """Load a complete skill from a directory asynchronously.
 
-  Runs the blocking :func:`_load_skill_from_dir` in a worker thread so the
+  Runs the blocking :func:`load_skill_from_dir` in a worker thread so the
   calling event loop stays responsive.
 
   Args:
@@ -877,7 +881,7 @@ async def _load_skill_from_dir_async(
     ValueError: If SKILL.md is invalid or the skill name does not match
       the directory name.
   """
-  return await asyncio.to_thread(_load_skill_from_dir, skill_dir)
+  return await asyncio.to_thread(load_skill_from_dir, skill_dir)
 
 
 async def _load_skills_from_dir_async(

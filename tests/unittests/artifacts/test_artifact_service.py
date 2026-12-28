@@ -699,11 +699,28 @@ async def test_save_load_delete(service_type, artifact_service_factory):
 @pytest.mark.parametrize("filename", ["report.txt", "user:report.txt"])
 @pytest.mark.parametrize("existing", [False, True])
 @pytest.mark.parametrize(
-    "invalid_artifact",
+    "invalid_artifact, error_message",
     [
-        types.Part(),
-        types.Part.from_uri(
-            file_uri="gs://bucket/report.txt", mime_type="text/plain"
+        (types.Part(), "inline_data, text, or file_data"),
+        (
+            types.Part(file_data=types.FileData(file_uri="")),
+            "must have a file_uri",
+        ),
+        (
+            types.Part.from_uri(
+                file_uri="artifact://invalid", mime_type="text/plain"
+            ),
+            "Invalid artifact reference URI",
+        ),
+        (
+            types.Part.from_uri(
+                file_uri=(
+                    "artifact://apps/other/users/user0/artifacts/"
+                    "target/versions/0"
+                ),
+                mime_type="text/plain",
+            ),
+            "same app and user scope",
         ),
     ],
 )
@@ -712,6 +729,7 @@ async def test_file_rejected_save_preserves_artifact_catalog(
     filename: str,
     existing: bool,
     invalid_artifact: types.Part,
+    error_message: str,
 ) -> None:
   """A rejected save must not leave a listed artifact that cannot be loaded.
 
@@ -734,7 +752,7 @@ async def test_file_rejected_save_preserves_artifact_catalog(
         artifact=previous,
     )
 
-  with pytest.raises(InputValidationError, match="inline_data or text"):
+  with pytest.raises(InputValidationError, match=error_message):
     await artifact_service.save_artifact(
         app_name=app_name,
         user_id=user_id,
@@ -1327,6 +1345,7 @@ def _artifact_reference_part(
     [
         ArtifactServiceType.IN_MEMORY,
         ArtifactServiceType.GCS,
+        ArtifactServiceType.FILE,
         ArtifactServiceType.FSSPEC,
         ArtifactServiceType.FSSPEC_S3,
         ArtifactServiceType.FSSPEC_AZURE,
@@ -1357,6 +1376,7 @@ async def test_load_artifact_rejects_self_referential_artifact_reference(
     [
         ArtifactServiceType.IN_MEMORY,
         ArtifactServiceType.GCS,
+        ArtifactServiceType.FILE,
         ArtifactServiceType.FSSPEC,
         ArtifactServiceType.FSSPEC_S3,
         ArtifactServiceType.FSSPEC_AZURE,
@@ -3537,6 +3557,7 @@ async def test_file_save_artifact_rejects_absolute_path_within_scope(tmp_path):
     [
         ArtifactServiceType.IN_MEMORY,
         ArtifactServiceType.GCS,
+        ArtifactServiceType.FILE,
         ArtifactServiceType.FSSPEC,
         ArtifactServiceType.FSSPEC_S3,
         ArtifactServiceType.FSSPEC_AZURE,
@@ -3589,6 +3610,7 @@ async def test_artifact_reference_allows_same_session_scope(
     [
         ArtifactServiceType.IN_MEMORY,
         ArtifactServiceType.GCS,
+        ArtifactServiceType.FILE,
         ArtifactServiceType.FSSPEC,
         ArtifactServiceType.FSSPEC_S3,
         ArtifactServiceType.FSSPEC_AZURE,
@@ -3641,6 +3663,7 @@ async def test_artifact_reference_allows_same_user_user_scope(
     [
         ArtifactServiceType.IN_MEMORY,
         ArtifactServiceType.GCS,
+        ArtifactServiceType.FILE,
         ArtifactServiceType.FSSPEC,
         ArtifactServiceType.FSSPEC_S3,
         ArtifactServiceType.FSSPEC_AZURE,
@@ -3686,6 +3709,7 @@ async def test_artifact_reference_rejects_cross_user_on_save(
     [
         ArtifactServiceType.IN_MEMORY,
         ArtifactServiceType.GCS,
+        ArtifactServiceType.FILE,
         ArtifactServiceType.FSSPEC,
         ArtifactServiceType.FSSPEC_S3,
         ArtifactServiceType.FSSPEC_AZURE,
@@ -3731,6 +3755,7 @@ async def test_artifact_reference_rejects_cross_app_on_save(
     [
         ArtifactServiceType.IN_MEMORY,
         ArtifactServiceType.GCS,
+        ArtifactServiceType.FILE,
         ArtifactServiceType.FSSPEC,
         ArtifactServiceType.FSSPEC_S3,
         ArtifactServiceType.FSSPEC_AZURE,
@@ -3800,6 +3825,14 @@ async def test_artifact_reference_rejects_cross_session_on_load(
         "app0", "user0", "ref.txt", "sess0"
     )
     artifact_service.artifacts[ref_path][0].data.file_data.file_uri = new_uri
+  elif service_type == ArtifactServiceType.FILE:
+    ref_dir, _ = artifact_service._artifact_dir(
+        app_name="app0", user_id="user0", session_id="sess0", filename="ref.txt"
+    )
+    metadata_path = file_artifact_service._metadata_path(ref_dir, 0)
+    metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+    metadata["fileUri"] = new_uri
+    metadata_path.write_text(json.dumps(metadata), encoding="utf-8")
 
   with pytest.raises(InputValidationError, match="same session scope"):
     await artifact_service.load_artifact(
@@ -4676,6 +4709,7 @@ async def test_load_artifact_preserves_inline_data_display_name(
     [
         ArtifactServiceType.IN_MEMORY,
         ArtifactServiceType.GCS,
+        ArtifactServiceType.FILE,
         ArtifactServiceType.FSSPEC,
         ArtifactServiceType.FSSPEC_S3,
         ArtifactServiceType.FSSPEC_AZURE,
