@@ -195,6 +195,8 @@ prototyping and tests. It is thread-safe, but it matches on **keywords, not
 meaning**: an entry comes back only when it shares a word with the query. Ask
 "what color is my car?" after storing "I drive a blue hatchback" and you get
 nothing, because no word overlaps. Do not read that miss as a bug in your agent.
+A search returns at most ten entries, ranked by the number of words they share
+with the query, then by recency.
 
 `SqliteMemoryService(db_path, *, fts="auto", max_event_bytes=262144, max_results=50)`
 stores ingested events in a local SQLite database file or `:memory:`. By default

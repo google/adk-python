@@ -142,7 +142,8 @@ class InMemoryMemoryService(BaseMemoryService):
   """An in-memory memory service for prototyping purpose only.
 
   Uses keyword matching instead of semantic search. A search returns at most
-  ten memories, the ones sharing the most words with the query.
+  ten memories, the ones sharing the most words with the query, newest first
+  when they tie.
 
   This class is thread-safe, however, it should be used for testing and
   development only.
@@ -238,7 +239,7 @@ class InMemoryMemoryService(BaseMemoryService):
 
     whole_words_in_query = _extract_words_lower(query)
     words_in_query = _extract_searchable_words(query)
-    scored_memories: list[tuple[int, MemoryEntry]] = []
+    scored_memories: list[tuple[int, float, MemoryEntry]] = []
 
     for session_events in session_event_lists:
       for event in session_events:
@@ -270,6 +271,7 @@ class InMemoryMemoryService(BaseMemoryService):
         if matched_words:
           scored_memories.append((
               matched_words,
+              event.timestamp,
               MemoryEntry(
                   id=event.id,
                   content=event.content.model_copy(
@@ -289,11 +291,13 @@ class InMemoryMemoryService(BaseMemoryService):
     # Almost any two sentences share a word, so returning every event that
     # matches at least one query word returns most of the store, and callers
     # such as the preload_memory tool put all of it in the prompt. Keep the
-    # events matching the most query words. The sort key reads only the count,
-    # so it is stable and events matching equally stay in insertion order.
-    scored_memories.sort(key=lambda scored_memory: -scored_memory[0])
+    # events matching the most query words and, among equal matches, the newest.
+    # Otherwise the ten oldest would hide every later one.
+    scored_memories.sort(key=lambda scored: (-scored[0], -scored[1]))
     return SearchMemoryResponse(
-        memories=[memory for _, memory in scored_memories[:_MAX_SEARCH_RESULTS]]
+        memories=[
+            memory for _, _, memory in scored_memories[:_MAX_SEARCH_RESULTS]
+        ]
     )
 
   @override
