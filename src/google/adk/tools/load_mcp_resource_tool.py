@@ -55,8 +55,13 @@ NOTE: Call when you need access to resources.""",
   async def check_require_confirmation(
       self, args: dict[str, Any], tool_context: ToolContext
   ) -> bool:
+    require_confirmation = self._mcp_toolset.require_confirmation
+    # Loading a resource only reads it, so "unless_read_only" lets it through.
+    # Passed on, the string would be truthy and hold every resource load.
+    if require_confirmation == "unless_read_only":
+      return False
     return await _confirmation_utils.check_require_confirmation(
-        self._mcp_toolset.require_confirmation,
+        require_confirmation,
         args=args,
         tool_context=tool_context,
     )
