@@ -14,6 +14,7 @@
 
 from __future__ import annotations
 
+from collections import OrderedDict
 from collections.abc import Collection
 from collections.abc import Iterator
 import copy
@@ -94,9 +95,10 @@ def _values_equal(current: Any, snapshot: Any) -> bool:
   against the snapshot and never reach the delta, even though the stored
   JSON would keep the old type (`true` instead of `1`). Dicts, lists and
   tuples are compared element by element with the same rule, and dict keys
-  must match in type as well as value. Dicts with the same keys in a
-  different order still compare equal. A float zero must also keep its
-  sign, since `-0.0` and `0.0` compare equal but store differently.
+  must match in type as well as value. Plain dicts with the same keys in
+  a different order still compare equal, but an OrderedDict compares with
+  order in Python, so its key order must match too. A float zero must
+  also keep its sign, since `-0.0` and `0.0` compare equal but store differently.
   """
   if current is snapshot:
     return True
@@ -104,6 +106,10 @@ def _values_equal(current: Any, snapshot: Any) -> bool:
     return False
   if isinstance(current, dict):
     if len(current) != len(snapshot):
+      return False
+    if isinstance(current, OrderedDict) and [
+        (type(key), key) for key in current
+    ] != [(type(key), key) for key in snapshot]:
       return False
     # Keys must match by type as well as value: dict lookup treats True
     # and 1 (and 1 and 1.0) as the same key, so compare (type, key) pairs.

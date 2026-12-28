@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+from collections import OrderedDict
 import dataclasses
 import datetime
 import threading
@@ -163,6 +164,17 @@ def test_rewriting_a_nested_value_with_the_same_type_records_nothing():
 
   assert not state.has_delta()
   assert not delta
+
+
+def test_reordering_an_ordered_dict_records_the_key():
+  # OrderedDict equality is order sensitive, unlike plain dict equality,
+  # so moving a key to the end is a real change that must reach the delta.
+  state, _, delta = _state_with(cfg=OrderedDict([('a', 1), ('b', 2)]))
+
+  state['cfg'].move_to_end('a')
+
+  assert state.has_delta()
+  assert list(delta['cfg']) == ['b', 'a']
 
 
 def test_reading_a_container_records_nothing():
