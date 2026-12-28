@@ -199,7 +199,14 @@ async def _summarize_events_with_trace(
           summarized=events_to_compact,
           compacted_range=compacted_range,
       )
-    span.set_attributes(_build_compaction_result_attributes(compaction_event))
+    span.set_attributes(
+        _build_compaction_result_attributes(
+            compaction_event,
+            discarded_usage_metadata=getattr(
+                config.summarizer, '_last_usage_metadata', None
+            ),
+        )
+    )
     if compaction_event is not None:
       _instrumentation.count_compaction()
       chars_saved = _prompt_chars_saved(

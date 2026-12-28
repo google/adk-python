@@ -1007,8 +1007,31 @@ def _build_compaction_attributes(
   return attributes
 
 
+def _compaction_usage_attributes(
+    usage_metadata: types.GenerateContentResponseUsageMetadata | None,
+) -> dict[str, AttributeValue]:
+  """Summarizer usage, namespaced under gen_ai.compaction.usage.*.
+
+  Deliberately not gen_ai.usage.*: with an auto-instrumentor (e.g. Google
+  GenAI) the summarizer call already gets a child inference span carrying
+  gen_ai.usage.*, so repeating those keys here would double-count tokens
+  for any consumer summing usage across spans. The compaction namespace
+  keeps the cost attributable (and visible when no child span exists)
+  without entering that sum twice.
+  """
+  return {
+      key.replace("gen_ai.usage.", "gen_ai.compaction.usage.", 1): value
+      for key, value in (
+          TokenUsage.from_usage_metadata(usage_metadata).to_attributes().items()
+      )
+  }
+
+
 def _build_compaction_result_attributes(
     compacted_event: Event | None,
+    discarded_usage_metadata: (
+        types.GenerateContentResponseUsageMetadata | None
+    ) = None,
 ) -> dict[str, AttributeValue]:
   """Builds span attributes for compaction result."""
   if (
@@ -1016,18 +1039,16 @@ def _build_compaction_result_attributes(
       or compacted_event.actions is None
       or compacted_event.actions.compaction is None
   ):
-    return {}
+    # No event (e.g. a summary discarded for MAX_TOKENS): the model call
+    # still happened and still cost tokens, so record its usage if the
+    # summarizer reported it.
+    return _compaction_usage_attributes(discarded_usage_metadata)
 
   attributes: dict[str, AttributeValue] = {}
   compaction = compacted_event.actions.compaction
   attributes["gen_ai.compaction.result_event_id"] = compacted_event.id
-  # Usage the summarizer reported for its own model call, bucketed exactly
-  # as on inference spans so trace consumers can sum compaction cost with
-  # the rest of the turn. Absent when the summarizer reported none.
   attributes.update(
-      TokenUsage.from_usage_metadata(
-          compacted_event.usage_metadata
-      ).to_attributes()
+      _compaction_usage_attributes(compacted_event.usage_metadata)
   )
   if compaction.start_timestamp is not None:
     attributes["gen_ai.compaction.start_timestamp"] = compaction.start_timestamp

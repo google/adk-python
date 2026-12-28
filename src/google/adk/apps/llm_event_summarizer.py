@@ -100,6 +100,10 @@ class LlmEventSummarizer(BaseEventsSummarizer):
     """
     self._llm = llm
     self._prompt_template = prompt_template or self._DEFAULT_PROMPT_TEMPLATE
+    # Usage of the most recent summarizer call, kept even when its summary
+    # is discarded (e.g. MAX_TOKENS) and no event is returned, so the
+    # compaction span can still attribute the tokens that were spent.
+    self._last_usage_metadata = None
 
   @property
   def _model_name(self) -> str:
@@ -175,6 +179,7 @@ class LlmEventSummarizer(BaseEventsSummarizer):
         model=self._llm.model,
         contents=[Content(role='user', parts=[Part(text=prompt)])],
     )
+    self._last_usage_metadata = None
     summary_content = None
     summary_usage_metadata = None
     summary_finish_reason = None
@@ -182,6 +187,8 @@ class LlmEventSummarizer(BaseEventsSummarizer):
         self._llm.generate_content_async(llm_request, stream=False)
     ) as agen:
       async for llm_response in agen:
+        if llm_response.usage_metadata is not None:
+          self._last_usage_metadata = llm_response.usage_metadata
         if llm_response.content:
           summary_content = llm_response.content
           summary_usage_metadata = llm_response.usage_metadata
