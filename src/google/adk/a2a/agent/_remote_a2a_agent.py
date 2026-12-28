@@ -2304,6 +2304,7 @@ class RemoteA2aAgent(BaseAgent):
         # 0.3.x client behavior).
         normalize_stream_item = _compat.make_stream_normalizer()
         last_task = None
+        a2a_request_dict: dict[str, Any] | None = None
         async with Aclosing(
             _compat.send_message(
                 a2a_client,
@@ -2347,8 +2348,12 @@ class RemoteA2aAgent(BaseAgent):
             # Add metadata about the request and response
             event.custom_metadata = event.custom_metadata or {}
             if a2a_request:
+              # Serialize the invariant request once per stream rather than on
+              # every yielded item; copy to keep per-event metadata isolated.
+              if a2a_request_dict is None:
+                a2a_request_dict = _compat.a2a_to_dict(a2a_request)
               event.custom_metadata[A2A_METADATA_PREFIX + "request"] = (
-                  _compat.a2a_to_dict(a2a_request)
+                  copy.deepcopy(a2a_request_dict)
               )
             # If the response is a ClientEvent, record the task state; otherwise,
             # record the message object.
