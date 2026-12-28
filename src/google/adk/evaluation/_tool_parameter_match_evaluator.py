@@ -53,7 +53,8 @@ class _ToolParameterMatchEvaluator(Evaluator):
   Each expected call is paired with at most one actual call, as the criterion's
   `match_type` sets. A pair of calls with the same name scores the mean of the
   expected arguments' scores. A pair whose names differ, or an expected call
-  left unpaired, scores 0.0.
+  left unpaired, scores 0.0. An invocation with expected calls that ended in
+  an error also scores 0.0, whatever tools it called.
 
   Arguments are compared with a `ToolArgsMatcher` even when the criterion sets
   none, so creating the evaluator raises `RuntimeError` while the
@@ -101,7 +102,10 @@ class _ToolParameterMatchEvaluator(Evaluator):
         )
         continue
 
-      score = await self._score_invocation(actual, expected_calls)
+      error = actual.error_code or actual.error_message
+      score = (
+          0.0 if error else await self._score_invocation(actual, expected_calls)
+      )
       evaluated_scores.append(score)
       per_invocation_results.append(
           PerInvocationResult(
@@ -109,6 +113,11 @@ class _ToolParameterMatchEvaluator(Evaluator):
               expected_invocation=expected,
               score=score,
               eval_status=self._get_eval_status(score),
+              rationale=(
+                  f"The invocation ended in an error: {error}"
+                  if error
+                  else None
+              ),
           )
       )
 

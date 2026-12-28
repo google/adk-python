@@ -83,6 +83,7 @@ from google.adk.features._feature_registry import temporary_feature_override
 from google.adk.models.base_llm import BaseLlm
 from google.adk.models.llm_response import LlmResponse
 from google.adk.models.registry import LLMRegistry
+from google.adk.plugins import ReflectAndRetryModelPlugin
 from google.adk.tools.mcp_tool import mcp_toolset
 from google.adk.tools.mcp_tool.mcp_session_manager import StdioConnectionParams
 from google.adk.tools.mcp_tool.mcp_toolset import McpToolset
@@ -2545,6 +2546,7 @@ async def _run_eval_case(
     root_agent: BaseAgent,
     eval_case: EvalCase,
     eval_metrics: list[EvalMetric] | None = None,
+    app: App | None = None,
 ) -> EvalCaseResult:
   """Runs inference and then evaluation of `eval_case` for app `test_app`."""
   eval_sets_manager.get_eval_set.return_value = EvalSet(
@@ -2552,7 +2554,7 @@ async def _run_eval_case(
   )
   eval_sets_manager.get_eval_case.return_value = eval_case
   service = LocalEvalService(
-      root_agent=root_agent, eval_sets_manager=eval_sets_manager
+      root_agent=root_agent, eval_sets_manager=eval_sets_manager, app=app
   )
   inference_results = [
       result
@@ -2795,14 +2797,36 @@ def _runs_one_agent_in_two_parallel_branches() -> Workflow:
   return Workflow(name="workflow", edges=[(START, node) for node in nodes])
 
 
-async def test_blocked_reply_fails_the_tool_trajectory_metric(
-    mock_eval_sets_manager,
+_ANSWER_PART = genai_types.Part(text="Refunds within 30 days.")
+_IMAGE_PART = genai_types.Part.from_bytes(data=b"image", mime_type="image/png")
+_ANSWER = _reply(_ANSWER_PART)
+_BLOCKED = _reply(finish_reason=genai_types.FinishReason.SAFETY)
+_MALFORMED = _reply(
+    finish_reason=genai_types.FinishReason.MALFORMED_FUNCTION_CALL
+)
+
+
+@pytest.mark.parametrize(
+    ("replies", "plugins", "error_code"),
+    [
+        ([_BLOCKED], [], "SAFETY"),
+        ([_MALFORMED], [], "MALFORMED_FUNCTION_CALL"),
+        (
+            [_MALFORMED, _ANSWER],
+            [ReflectAndRetryModelPlugin(max_retries=1)],
+            None,
+        ),
+    ],
+    ids=["blocked", "malformed_call", "plugin_retries_a_malformed_call"],
+)
+async def test_ending_in_an_error_fails_the_tool_metrics(
+    mock_eval_sets_manager, replies, plugins, error_code
 ):
-  """The right tool call does not pass a turn whose reply was blocked."""
+  """The right tool call passes a turn only if no error ended the turn."""
   agent = _agent(
       "agent",
       _reply(genai_types.Part(function_call=_LOOKUP_CALL)),
-      _reply(finish_reason=genai_types.FinishReason.SAFETY),
+      *replies,
       tools=[lookup],
   )
   eval_case = EvalCase(
@@ -2814,32 +2838,44 @@ async def test_blocked_reply_fails_the_tool_trajectory_metric(
           )
       ],
   )
+  # The plugin retries through a tool call of its own, which an exact match would
+  # count as an extra call.
+  trajectory_criterion = ToolTrajectoryCriterion(
+      threshold=1.0, match_type="IN_ORDER"
+  )
 
   result = await _run_eval_case(
       mock_eval_sets_manager,
       agent,
       eval_case,
-      [EvalMetric(metric_name="tool_trajectory_avg_score", threshold=1.0)],
+      [
+          EvalMetric(
+              metric_name="tool_trajectory_avg_score",
+              criterion=trajectory_criterion,
+          ),
+          EvalMetric(metric_name="tool_parameter_match", threshold=1.0),
+      ],
+      app=App(name="test_app", root_agent=agent, plugins=plugins),
   )
 
-  assert result.final_eval_status == EvalStatus.FAILED
-  assert result.overall_eval_metric_results[0].score == 0.0
+  score = 0.0 if error_code else 1.0
+  status = EvalStatus.FAILED if error_code else EvalStatus.PASSED
+  assert result.final_eval_status == status
+  assert [m.score for m in result.overall_eval_metric_results] == [score] * 2
   [per_invocation] = result.eval_metric_result_per_invocation
-  assert per_invocation.actual_invocation.error_code == "SAFETY"
-  [metric_result] = per_invocation.eval_metric_results
-  assert "SAFETY" in metric_result.details.rationale
+  assert per_invocation.actual_invocation.error_code == error_code
+  rationale = (
+      f"The invocation ended in an error: {error_code}" if error_code else None
+  )
+  assert [m.details.rationale for m in per_invocation.eval_metric_results] == [
+      rationale
+  ] * 2
   # The same turn read back from its session, as when it is saved as a new eval
   # case, does not carry the error.
   [stored] = EvaluationGenerator.convert_events_to_eval_invocations(
       result.session_details.events
   )
   assert stored.error_code is None
-
-
-_ANSWER_PART = genai_types.Part(text="Refunds within 30 days.")
-_IMAGE_PART = genai_types.Part.from_bytes(data=b"image", mime_type="image/png")
-_ANSWER = _reply(_ANSWER_PART)
-_BLOCKED = _reply(finish_reason=genai_types.FinishReason.SAFETY)
 
 
 def _cut_off(part: genai_types.Part) -> LlmResponse:

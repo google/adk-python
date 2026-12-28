@@ -186,12 +186,13 @@ argument is compared, with one matcher per argument name:
 
 Each paired call scores the mean of its expected arguments' scores, and an
 expected call left unpaired scores 0.0, so one wrong argument costs part of the
-score rather than all of it. `EXACT` and `IN_ORDER` pair calls first and score
-only the paired calls, whereas `ANY_ORDER` scores every same-name pair (`n * m`
-pairs for a tool expected `n` times and called `m` times) to pick the
-highest-scoring pairing, which multiplies the cost of a model-backed argument
-matcher. Without `args_matcher`, arguments must be equal. The matchers are those
-of
+score rather than all of it. Outside live mode, a turn with expected calls that
+ends in a model error scores 0.0 even when the calls match. `EXACT` and
+`IN_ORDER` pair calls first and score only the paired calls, whereas `ANY_ORDER`
+scores every same-name pair (`n * m` pairs for a tool expected `n` times and
+called `m` times) to pick the highest-scoring pairing, which multiplies the cost
+of a model-backed argument matcher. Without `args_matcher`, arguments must be
+equal. The matchers are those of
 [`ToolArgsMatcher`](../../tools/tool_args_matcher/tool_args_matcher/index.md),
 so the metric needs the `TOOL_ARGS_MATCHER` feature, which is on by default.
 
