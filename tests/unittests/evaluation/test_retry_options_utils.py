@@ -86,6 +86,16 @@ async def test_ensure_retry_options_plugin(mocker):
   )
 
 
+def test_default_retry_options_status_codes():
+  request = LlmRequest()
+  _retry_options_utils.add_default_retry_options_if_not_present(request)
+  assert request.config.http_options is not None
+  assert request.config.http_options.retry_options is not None
+  status_codes = request.config.http_options.retry_options.http_status_codes
+  assert status_codes is not None
+  assert set(status_codes) == {408, 429, 500, 502, 503, 504, 529}
+
+
 class _FakeLlm(BaseLlm):
   outcomes: list[BaseException | LlmResponse]
   calls: int = 0

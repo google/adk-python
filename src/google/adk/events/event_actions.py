@@ -42,6 +42,40 @@ else:
 logger = logging.getLogger('google_adk.' + __name__)
 
 
+def _build_deferred_pydantic_serializers(
+    obj: Any, seen: set[int] | None = None
+) -> None:
+  """Builds serializers for Pydantic models nested in state containers."""
+  if not isinstance(obj, (BaseModel, dict, list, tuple, set, frozenset)):
+    return
+  if seen is None:
+    seen = set()
+  obj_id = id(obj)
+  if obj_id in seen:
+    return
+  seen.add(obj_id)
+
+  if isinstance(obj, BaseModel):
+    try:
+      obj.__class__.model_rebuild(raise_errors=False)
+    except Exception:  # pylint: disable=broad-except
+      pass
+    for value in obj.__dict__.values():
+      _build_deferred_pydantic_serializers(value, seen)
+    extra = getattr(obj, '__pydantic_extra__', None)
+    if extra:
+      for value in extra.values():
+        _build_deferred_pydantic_serializers(value, seen)
+    return
+  if isinstance(obj, dict):
+    for value in obj.values():
+      _build_deferred_pydantic_serializers(value, seen)
+    return
+  if isinstance(obj, (list, tuple, set, frozenset)):
+    for value in obj:
+      _build_deferred_pydantic_serializers(value, seen)
+
+
 def _coerce_non_utf8_bytes(obj: Any) -> Any:
   """Recursively unwraps BaseModels and base64-encodes non-UTF-8 bytes."""
   if isinstance(obj, (bytes, bytearray)):
@@ -78,6 +112,7 @@ def _make_json_serializable(obj: Any) -> Any:
   `serialize_unknown=True` so the overall structure can still be persisted
   without crashing.
   """
+  _build_deferred_pydantic_serializers(obj)
   try:
     return to_jsonable_python(obj, serialize_unknown=True)
   except (PydanticSerializationError, UnicodeDecodeError):
@@ -200,6 +235,10 @@ class EventActions(BaseModel):
     # internal `_adk_*` keys) is preserved. Only fall back to sanitization when
     # the value contains objects Pydantic cannot serialize (e.g. callables).
     try:
+      return cast(dict[str, Any], handler(value))
+    except Exception:  # pylint: disable=broad-except
+      _build_deferred_pydantic_serializers(value)
+    try:
       try:
         return cast(dict[str, Any], handler(value))
       except (PydanticSerializationError, UnicodeDecodeError):
@@ -236,6 +275,10 @@ class EventActions(BaseModel):
     if value is None:
       return None
     # See `_serialize_state_delta` for why a wrap serializer is used.
+    try:
+      return cast(dict[str, Any] | None, handler(value))
+    except Exception:  # pylint: disable=broad-except
+      _build_deferred_pydantic_serializers(value)
     try:
       try:
         return cast(dict[str, Any] | None, handler(value))

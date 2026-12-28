@@ -32,7 +32,7 @@ from pydantic import PrivateAttr
 from typing_extensions import override
 
 from ..events.event import Event
-from ..flows.llm_flows.context._interactions import _find_previous_interaction_state
+from ..flows.llm_flows.context._interactions import find_previous_interaction_state
 from ..models.interactions_utils import _build_mcp_server_param
 from ..models.interactions_utils import _convert_content_to_step
 from ..models.interactions_utils import _create_interactions
@@ -402,7 +402,7 @@ class ManagedAgent(BaseAgent):
 
     # Recovery and tool resolution run outside the try so config errors (e.g.
     # unsupported tools) surface loudly rather than becoming an error event.
-    prev_interaction_id, prev_environment_id = _find_previous_interaction_state(
+    prev_interaction_id, prev_environment_id = find_previous_interaction_state(
         ctx.session.events,
         agent_name=self.name,
         current_branch=ctx.branch,
@@ -464,17 +464,18 @@ class ManagedAgent(BaseAgent):
         prev_interaction_id,
         _environment_log_summary(environment),
     )
-    logger.debug(
-        build_interactions_request_log(
-            model=self.agent_id,
-            input_steps=input_steps,
-            system_instruction=system_instruction or None,
-            tools=interaction_tools if interaction_tools else None,
-            generation_config=None,
-            previous_interaction_id=prev_interaction_id,
-            stream=True,
-        )
-    )
+    if logger.isEnabledFor(logging.DEBUG):
+      logger.debug(
+          build_interactions_request_log(
+              model=self.agent_id,
+              input_steps=input_steps,
+              system_instruction=system_instruction or None,
+              tools=interaction_tools if interaction_tools else None,
+              generation_config=None,
+              previous_interaction_id=prev_interaction_id,
+              stream=True,
+          )
+      )
 
     try:
       with tracer.start_as_current_span('managed_agent_interaction'):

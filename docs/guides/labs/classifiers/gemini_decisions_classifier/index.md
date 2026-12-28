@@ -4,7 +4,7 @@
 
 ## Introduction
 
-Agents make many small decisions with a fixed set of possible answers: which team should handle a ticket, whether a tool call deletes data, or how urgent a request is. An LLM can make these decisions, but it has to generate text to do so. The Decisions API evaluates every question in one forward pass of `gemini-decision-1` and returns probabilities without generating any output tokens, so a decision takes less time and costs less than a model turn.
+Agents make many small decisions with a fixed set of possible answers: which team should handle a ticket, whether a tool call deletes data, or how urgent a request is. An LLM can make these decisions, but it has to generate text to do so. The Decisions API evaluates every question in one forward pass of `gemini-decision-2` and returns probabilities without generating any output tokens, so a decision takes less time and costs less than a model turn.
 
 `google.adk.labs.classifiers` defines the questions that a classifier answers:
 
@@ -91,7 +91,7 @@ The keys of `criteria` are the route labels that `Workflow` matches in its edge 
 
 ### On Vertex AI
 
-On Vertex AI the classifier authenticates with Application Default Credentials instead of an API key, calls the `global` location of your project, and defaults `model` to `gemini-decision-exp`:
+On Vertex AI the classifier authenticates with Application Default Credentials instead of an API key, calls the `global` location of your project, and uses `gemini-decision-2` by default:
 
 ```python
 classifier = GeminiDecisionsClassifier(
@@ -100,7 +100,7 @@ classifier = GeminiDecisionsClassifier(
 )
 ```
 
-Without `vertexai`, `GOOGLE_GENAI_USE_ENTERPRISE=true` in the environment turns Vertex AI on only when no API key is configured, and `GOOGLE_CLOUD_PROJECT` supplies the project. The Decisions API on Vertex AI is available to allowlisted projects only; a project without access gets an HTTP 404.
+Without `vertexai`, `GOOGLE_GENAI_USE_ENTERPRISE=true` in the environment turns Vertex AI on only when no API key is configured, and `GOOGLE_CLOUD_PROJECT` supplies the project. Vertex AI serves the Decisions API from the `global`, `us`, and `eu` locations (`v1` and `v1beta1`). When authenticating with user credentials instead of a service account, set an ADC quota project (`gcloud auth application-default set-quota-project PROJECT_ID`) so requests include `x-goog-user-project`.
 
 ## How it works
 
@@ -116,10 +116,10 @@ The answers are built as follows:
 | Question | Answer | Content |
 | :--- | :--- | :--- |
 | `Choice` | `ChoiceAnswer` | `choice` is the most likely label, and `probabilities` holds the probability of every label. |
-| `Binary` | `BinaryAnswer` | `probability` is the probability that the statement is true, between 0.01 and 0.99. |
+| `Binary` | `BinaryAnswer` | `probability` is the probability that the statement is true, between 0 and 1 (0.01 to 0.99 on `gemini-decision-1`). |
 | `Score` | `ScoreAnswer` | `score` is the probability-weighted expected level, and `probabilities` holds the probability of every level. |
 
-Every answer carries the API's `confidence`, which is the probability of the winning outcome: the chosen label, the most likely level, or `max(p, 1 - p)` for a `Binary` question. Use it to decide whether to act on the answer or escalate.
+Every answer carries the API's `confidence` score in `[0, 1]`: the chosen label's probability for `Choice`, `max(p, 1 - p)` for `Binary`, and how tightly probabilities cluster around `score` for `Score` on `gemini-decision-2` (or the most likely level's probability on `gemini-decision-1`). Use it to decide whether to act on the answer or escalate.
 
 ### Blocked input
 
@@ -148,7 +148,7 @@ Apart from requiring at least one question, the classifier does not check the AP
 
 | Option | Type | Default | Description |
 | :--- | :--- | :--- | :--- |
-| `model` | `str` or `None` | `None` | The Decisions model. Defaults to `"gemini-decision-1"` on the Gemini Developer API and `"gemini-decision-exp"` on Vertex AI. |
+| `model` | `str` | `"gemini-decision-2"` | The Decisions model. Defaults to `"gemini-decision-2"` on both the Gemini Developer API and Vertex AI. |
 | `vertexai` | `bool` or `None` | `None` | Whether to call Vertex AI instead of the Gemini Developer API. See below for the default. |
 | `api_key` | `str` or `None` | `None` | The API key. Defaults to `GOOGLE_API_KEY`, then `GEMINI_API_KEY`. Gemini Developer API only. |
 | `project` | `str` or `None` | `None` | The Google Cloud project. See below for the default. Vertex AI only. |
@@ -172,7 +172,7 @@ On Vertex AI the classifier picks the project in this order:
 3. The project of the Application Default Credentials.
 4. The project of the Google Cloud environment the classifier runs in, from the metadata server.
 
-`location` defaults to `"global"`, the only location that serves the Decisions API today. The classifier does not read `GOOGLE_CLOUD_LOCATION`, because it usually names a region that other Vertex AI calls use and that does not serve the Decisions API. The multi-region locations `"us"` and `"eu"` go to `aiplatform.{location}.rep.googleapis.com`, and other locations to `{location}-aiplatform.googleapis.com`.
+`location` defaults to `"global"`. Vertex AI serves the Decisions API from `"global"`, `"us"`, and `"eu"` (not single-region locations). The classifier does not read `GOOGLE_CLOUD_LOCATION`, because it usually names a single region that other Vertex AI calls use and that does not serve the Decisions API. The multi-region locations `"us"` and `"eu"` go to `aiplatform.{location}.rep.googleapis.com`, and other locations to `{location}-aiplatform.googleapis.com`.
 
 Without `credentials`, the classifier loads Application Default Credentials with the `cloud-platform` scope on the first request in each event loop, and refreshes them off the event loop when they expire. It only sends them to `https://*.googleapis.com` hosts: with a `base_url` or `http_client` base URL that points elsewhere, such as a proxy, pass `credentials` explicitly. A quota project on the credentials goes in the `x-goog-user-project` header. `credentials` is excluded from `model_dump`.
 
@@ -264,7 +264,7 @@ response = await classifier.classify(
 )
 ```
 
-Inline data goes as base64. A `types.Part.from_uri` part goes as a URI, which can be a Files API URI or a public or signed HTTPS URL. Set the MIME type to the real format of the data, because the API rejects a generic type or data that does not match its block type.
+Inline data goes as base64. A `types.Part.from_uri` part goes as a URI, which can be a Files API URI, a public YouTube URL (for video), a public or signed HTTPS URL, or a `gs://` Cloud Storage URI on Vertex AI (buckets must match the multi-region on the `us` and `eu` endpoints). Set the MIME type to the real format of the data, because the API rejects a generic type or data that does not match its block type.
 
 ### Gating tool calls
 
@@ -294,10 +294,10 @@ The model sees only the `input` of each call. To classify a message in the conte
 
 ## Limitations
 
-- **Early access on Vertex AI.** Vertex AI serves the Decisions API to allowlisted projects, from the `global` location, with the model `gemini-decision-exp`.
+- **Preview on Vertex AI.** Vertex AI serves the Decisions API in Preview from the `global`, `us`, and `eu` locations; single-region locations are not supported.
 - **Instructions required.** Every question needs `instructions`. Other classifiers treat them as optional.
 - **Text instructions only.** Media can appear in the input, not in a question's instructions or criteria.
-- **No `gs://` or YouTube URIs on the Gemini Developer API.** Pass media as a Files API URI, an HTTPS URL, or inline data.
+- **No `gs://` URIs on the Gemini Developer API.** Pass media as a Files API URI, a public YouTube URL (for video), an HTTPS URL, or inline data. On Vertex AI, `gs://` URIs are supported.
 - **Thresholds need evaluation.** The probabilities are calibrated, but the right threshold depends on your questions and on what a wrong answer costs. Choose thresholds with an evaluation set.
 - **Experimental.** The `google.adk.labs.classifiers` interface may change between releases.
 

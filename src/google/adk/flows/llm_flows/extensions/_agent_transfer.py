@@ -32,6 +32,8 @@ from ....tools.transfer_to_agent_tool import TransferToAgentTool
 from ....utils._agent_mode import DELEGATED_TASK_MODES
 from .._base_llm_processor import BaseLlmRequestProcessor
 from ..core._utils import as_llm_agent
+from ..core._utils import resolve_model_async
+from ..core._utils import supplies_model
 
 if typing.TYPE_CHECKING:
   from ....agents.base_agent import BaseAgent
@@ -51,16 +53,18 @@ class _AgentTransferLlmRequestProcessor(BaseLlmRequestProcessor):
       self, invocation_context: InvocationContext, llm_request: LlmRequest
   ) -> AsyncGenerator[Event, None]:
     agent = as_llm_agent(invocation_context)
-    transfer_targets = _get_transfer_targets(agent)
+    transfer_targets = get_transfer_targets(agent)
     if not transfer_targets:
       return
 
-    model = (
-        getattr(getattr(agent, 'canonical_live_model', None), 'model', None)
-        or llm_request.model
-        if invocation_context.live_request_queue is not None
-        else llm_request.model
-    )
+    model = llm_request.model
+    if invocation_context.live_request_queue is not None and supplies_model(
+        agent, live=True
+    ):
+      live_model = await resolve_model_async(
+          agent, invocation_context, live=True, llm_request=llm_request
+      )
+      model = live_model.model or model
     if err_msg := _get_incompatible_builtin_tool_error(agent, model):
       sub_agents = getattr(agent, 'sub_agents', None) or []
       sub_agent_targets = [t for t in transfer_targets if t in sub_agents]
@@ -230,7 +234,7 @@ If neither you nor the other agents are best for the question, transfer to your 
   return si
 
 
-def _get_transfer_targets(agent: BaseAgent) -> list[BaseAgent]:
+def get_transfer_targets(agent: BaseAgent) -> list[BaseAgent]:
   """Gets the list of agents that the current agent can transfer to.
 
   The transfer targets include:
@@ -354,6 +358,10 @@ def _get_incompatible_builtin_tool_error(
   return None
 
 
+# Temporary backward-compatibility alias; remove once callers migrate.
+_get_transfer_targets = get_transfer_targets
+
+
 __all__ = [
     '_AgentLike',
     '_AgentTransferLlmRequestProcessor',
@@ -363,6 +371,7 @@ __all__ = [
     '_build_transfer_tool',
     '_get_incompatible_builtin_tool_error',
     '_get_transfer_targets',
+    'get_transfer_targets',
     'line_break',
     'request_processor',
 ]

@@ -287,6 +287,11 @@ class GdaStreamUtilTest(unittest.TestCase):
         "https://geminidataanalytics.googleapis.com",
     )
 
+  def test_get_gda_endpoint_refuses_location_that_hijacks_the_host(self):
+    """The location reaches the hostname, so it must stay a plain token."""
+    with self.assertRaises(ValueError):
+      _gda_stream_util.get_gda_endpoint(location="x.attacker.example#")
+
   @mock.patch.object(
       _gda_stream_util._mtls_utils,
       "effective_googleapis_endpoint",
@@ -373,6 +378,42 @@ def test_gda_headers_preserved_by_authorized_session(method, tool_name):
   assert "GOOGLE_ADK" in tokens
   assert f"gda-tool/{tool_name}" in tokens
   assert any(t.startswith("cred-type/") for t in tokens)
+
+
+@pytest.mark.parametrize(
+    "project_id",
+    [
+        "my-project",
+        "example.com:my-project",
+        "google.com:my-project",
+    ],
+)
+def test_validate_project_id_valid(project_id):
+  """Plain and legacy domain-scoped project IDs are accepted."""
+  _gda_stream_util.validate_project_id(project_id)
+
+
+@pytest.mark.parametrize(
+    "bad_project_id",
+    [
+        "",
+        "..",
+        "p/locations/global",
+        "proj:chat",
+        "example.com:",
+        ":my-project",
+        "example..com:p",
+        "example.com:a:b",
+        "example.com:..",
+        "test-project\n",
+        None,
+        123,
+    ],
+)
+def test_validate_project_id_invalid(bad_project_id):
+  """Malformed or non-string project IDs raise ValueError."""
+  with pytest.raises(ValueError, match="Invalid project_id format"):
+    _gda_stream_util.validate_project_id(bad_project_id)
 
 
 if __name__ == "__main__":

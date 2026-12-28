@@ -93,7 +93,7 @@ def run_config_for_new_live_session(run_config: RunConfig) -> RunConfig:
   return copied
 
 
-async def wait_for_tool_calls(
+async def wait_for_tool_calls_to_finish(
     invocation_context: InvocationContext,
 ) -> None:
   """Waits for the running non-streaming tool calls to finish.

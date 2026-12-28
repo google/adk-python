@@ -28,7 +28,9 @@ import copy
 import datetime
 import gc
 import logging
+import pathlib
 import random
+import sqlite3
 import threading
 from typing import Any
 from unittest import mock
@@ -36,21 +38,32 @@ import warnings
 import weakref
 
 from google.adk import platform as adk_platform
+from google.adk.agents.llm_agent import LlmAgent
 from google.adk.errors import SessionPersistenceError
 from google.adk.errors import StaleSessionError
 from google.adk.errors.session_not_found_error import SessionNotFoundError
+from google.adk.events._internal_metadata import add_unstored_event
+from google.adk.events._internal_metadata import remove_unstored_event
 from google.adk.events.event import Event
 from google.adk.events.event_actions import EventActions
 from google.adk.platform.thread import create_thread
+from google.adk.runners import Runner
+from google.adk.sessions import _session_write_buffer
 from google.adk.sessions import BufferedSessionService
 from google.adk.sessions import BufferedSessionServiceConfig
 from google.adk.sessions import DatabaseSessionService
 from google.adk.sessions import InMemorySessionService
 from google.adk.sessions.base_session_service import GetSessionConfig
 from google.adk.sessions.session import Session
+from google.adk.sessions.sqlite_session_service import SqliteSessionService
+from google.adk.workflow import node
 from google.adk.workflow import RetryConfig
+from google.adk.workflow import START
+from google.adk.workflow import Workflow
 from google.genai import types
 import pytest
+
+from .. import testing_utils
 
 _APP = 'app'
 _USER = 'user'
@@ -2612,6 +2625,70 @@ async def test_mock_store_without_append_events_defined_is_not_batched():
   store.append_events.assert_not_called()
 
 
+async def test_flush_sqlite_store_stores_a_queued_batch_all_or_none(
+    tmp_path: pathlib.Path,
+) -> None:
+  """SqliteSessionService stores a session's queued events in one transaction."""
+  store = SqliteSessionService(str(tmp_path / 'sessions.db'))
+  service = BufferedSessionService(
+      store,
+      config=BufferedSessionServiceConfig(
+          max_write_delay=datetime.timedelta(hours=1)
+      ),
+  )
+  session = await _create(service)
+  await service.append_event(session, _event('dup'))
+  await service.append_event(session, _event('dup'))
+
+  with pytest.raises(SessionPersistenceError) as raised:
+    await _flush(service)
+
+  assert isinstance(raised.value.__cause__, sqlite3.IntegrityError)
+  stored = await store.get_session(
+      app_name=_APP, user_id=_USER, session_id='s1'
+  )
+  assert not stored.events
+
+
+async def test_flush_sqlite_subclass_overriding_append_event_is_not_batched(
+    tmp_path: pathlib.Path,
+) -> None:
+  """A subclass overriding append_event gets single events, so retries work."""
+
+  class _FailsSecondAppendOnce(SqliteSessionService):
+
+    def __init__(self, db_path: str) -> None:
+      super().__init__(db_path)
+      self.attempts: list[str] = []
+
+    async def append_event(self, session: Session, event: Event) -> Event:
+      self.attempts.append(event.id)
+      if self.attempts == ['e1', 'e2']:
+        raise sqlite3.OperationalError('database is locked')
+      return await super().append_event(session, event)
+
+  store = _FailsSecondAppendOnce(str(tmp_path / 'sessions.db'))
+  service = BufferedSessionService(
+      store,
+      config=BufferedSessionServiceConfig(
+          retry_config=RetryConfig(max_attempts=3, initial_delay=0.0),
+          max_write_delay=datetime.timedelta(hours=1),
+      ),
+  )
+  session = await _create(service)
+  await service.append_event(session, _event('e1'))
+  await service.append_event(session, _event('e2'))
+  await service.append_event(session, _event('e3'))
+
+  await _flush(service)
+
+  stored = await store.get_session(
+      app_name=_APP, user_id=_USER, session_id='s1'
+  )
+  assert store.attempts == ['e1', 'e2', 'e2', 'e3']
+  assert [e.id for e in stored.events] == ['e1', 'e2', 'e3']
+
+
 async def test_flush_one_session_sends_the_earlier_change_it_follows():
   """Flushing a session also sends the other session's write it waits for."""
   store = _BatchStore()
@@ -2839,6 +2916,83 @@ async def test_mock_store_with_a_batch_store_spec_is_batched():
   assert [e.id for e in store.append_events.await_args.args[1]] == ['e1', 'e2']
 
 
+async def test_database_store_gets_queued_events_in_one_batch():
+  """`DatabaseSessionService` takes batches, so queued events share a call."""
+  database = DatabaseSessionService('sqlite+aiosqlite:///:memory:')
+  service = BufferedSessionService(
+      database,
+      config=BufferedSessionServiceConfig(
+          max_write_delay=datetime.timedelta(hours=1)
+      ),
+  )
+  session = await _create(service)
+  start = session.last_update_time
+  events = [
+      _event(event_id, k=i).model_copy(update={'timestamp': start + i})
+      for i, event_id in enumerate(['e1', 'e2', 'e3'], start=1)
+  ]
+
+  with mock.patch.object(
+      database, 'append_events', wraps=database.append_events
+  ) as append_events:
+    for event in events:
+      await service.append_event(session, event)
+    await _flush(service)
+
+  append_events.assert_awaited_once()
+  assert [e.id for e in append_events.await_args.args[1]] == [
+      'e1',
+      'e2',
+      'e3',
+  ]
+  stored = await database.get_session(
+      app_name=_APP, user_id=_USER, session_id='s1'
+  )
+  assert [e.id for e in stored.events] == ['e1', 'e2', 'e3']
+  assert stored.state['k'] == 3
+  await service.aclose()
+  await database.close()
+
+
+async def test_flush_database_subclass_overriding_append_event_is_not_batched():
+  """A subclass overriding append_event gets single events, so retries work."""
+
+  class _FailsSecondAppendOnce(DatabaseSessionService):
+
+    def __init__(self, db_url: str) -> None:
+      super().__init__(db_url)
+      self.attempts: list[str] = []
+
+    async def append_event(self, session: Session, event: Event) -> Event:
+      self.attempts.append(event.id)
+      if self.attempts == ['e1', 'e2']:
+        raise RuntimeError('database is locked')
+      return await super().append_event(session, event)
+
+  store = _FailsSecondAppendOnce('sqlite+aiosqlite:///:memory:')
+  service = BufferedSessionService(
+      store,
+      config=BufferedSessionServiceConfig(
+          retry_config=RetryConfig(max_attempts=3, initial_delay=0.0),
+          max_write_delay=datetime.timedelta(hours=1),
+      ),
+  )
+  session = await _create(service)
+  await service.append_event(session, _event('e1'))
+  await service.append_event(session, _event('e2'))
+  await service.append_event(session, _event('e3'))
+
+  await _flush(service)
+
+  stored = await store.get_session(
+      app_name=_APP, user_id=_USER, session_id='s1'
+  )
+  assert store.attempts == ['e1', 'e2', 'e2', 'e3']
+  assert [e.id for e in stored.events] == ['e1', 'e2', 'e3']
+  await service.aclose()
+  await store.close()
+
+
 async def test_flush_failed_batch_is_retried_whole():
   """A batch that fails once is sent again whole and stored once."""
   store = _BatchStore()
@@ -3039,3 +3193,75 @@ async def test_logs_name_only_the_error_type(caplog: pytest.LogCaptureFixture):
 
   assert 'RuntimeError' in caplog.text
   assert 'secret user data' not in caplog.text
+
+
+@pytest.mark.parametrize('first_node_delay', [0.0, 0.05])
+async def test_workflow_llm_agent_node_events_are_stored(
+    first_node_delay: float,
+):
+  """A single_turn LlmAgent node's input does not make later writes stale.
+
+  The wrapper puts the node input into the live session's events for the
+  model request, but never stores it. That must not change the session's
+  storage version, or the next append starts a new chain from an old
+  storage marker and the store rejects it as stale.
+  """
+  database = DatabaseSessionService('sqlite+aiosqlite:///:memory:')
+  service = BufferedSessionService(
+      database,
+      config=BufferedSessionServiceConfig(
+          retry_config=RetryConfig(max_attempts=1)
+      ),
+  )
+
+  @node(name='first')
+  async def first(node_input):
+    await asyncio.sleep(first_node_delay)
+    return 'A'
+
+  @node(name='last')
+  def last(node_input):
+    return 'C'
+
+  llm = LlmAgent(
+      name='llm', model=testing_utils.MockModel.create(['model says hi'])
+  )
+  workflow = Workflow(name='wf', edges=[(START, first, llm, last)])
+  runner = Runner(app_name=_APP, agent=workflow, session_service=service)
+  await _create(service)
+
+  async for _ in runner.run_async(
+      user_id=_USER, session_id='s1', new_message=types.UserContent('go')
+  ):
+    pass
+  await _flush(service)
+
+  stored = await database.get_session(
+      app_name=_APP, user_id=_USER, session_id='s1'
+  )
+  # Events with tied timestamps can come back in any order.
+  assert sorted(e.author for e in stored.events) == sorted(
+      ['user', 'wf', 'llm', 'wf']
+  )
+  assert not any(e.author == 'user' and e.node_info.path for e in stored.events)
+  await database.close()
+
+
+def test_version_leaves_out_unstored_events():
+  """Unstored events do not change the version; other edits still do."""
+  session = Session(id='s1', app_name=_APP, user_id=_USER)
+  session.events.extend([_event('e1'), _event('e2')])
+  version = _session_write_buffer._version_of(session)
+
+  appended = Event(author='user')
+  add_unstored_event(session, appended)
+  inserted = Event(author='user')
+  add_unstored_event(session, inserted, 0)
+  assert _session_write_buffer._version_of(session) == version
+
+  remove_unstored_event(session, appended)
+  remove_unstored_event(session, inserted)
+  assert _session_write_buffer._version_of(session) == version
+
+  session.events.insert(0, _event('direct'))
+  assert _session_write_buffer._version_of(session) != version

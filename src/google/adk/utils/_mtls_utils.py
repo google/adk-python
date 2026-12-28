@@ -19,6 +19,7 @@ from __future__ import annotations
 import enum
 import logging
 import os
+import re
 import ssl
 import tempfile
 import threading
@@ -53,6 +54,12 @@ _CLIENT_CERT_CACHE_SECONDS = 300.0
 
 _client_cert_cache: dict[bool | str, tuple[ssl.SSLContext | None, float]] = {}
 _client_cert_cache_lock = threading.Lock()
+
+# A location becomes part of a hostname, so it may only hold a single RFC 1123
+# DNS label. The empty string is permitted in _LOCATION_RE for callers whose
+# templates carry no location placeholder.
+LOCATION_LABEL_PATTERN = r"[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?"
+_LOCATION_RE = re.compile(rf"\A(?:{LOCATION_LABEL_PATTERN})?\Z")
 
 
 class MtlsEndpoint(enum.Enum):
@@ -103,7 +110,19 @@ def get_api_endpoint(
       mtls_template: Template for mTLS regional endpoint (e.g.
         "secretmanager.{location}.rep.mtls.googleapis.com"). Not used for
         multi-region endpoints, which have no mTLS variant.
+
+  Raises:
+      ValueError: If the location is not a plain region token. The location is
+        substituted into the hostname, so a value carrying a URL delimiter such
+        as "/", "#", "?" or "@" would point the request at a different host
+        than the template describes.
   """
+  if not _LOCATION_RE.match(location):
+    raise ValueError(
+        "Invalid location; expected a single DNS label (letters, digits, and"
+        f" hyphens), got: {location!r}"
+    )
+
   default_endpoint = default_template.format(location=location)
   if _is_multi_region_endpoint(default_endpoint):
     return default_endpoint

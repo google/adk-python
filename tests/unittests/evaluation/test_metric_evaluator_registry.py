@@ -21,6 +21,7 @@ from google.adk.agents.common_configs import CodeConfig
 from google.adk.errors.not_found_error import NotFoundError
 from google.adk.evaluation._efficiency_evaluators import InferenceCallCountV1Evaluator
 from google.adk.evaluation._efficiency_evaluators import InvocationDurationV1Evaluator
+from google.adk.evaluation._efficiency_evaluators import TimeToFirstResponseTokenV1Evaluator
 from google.adk.evaluation._efficiency_evaluators import TokenUsageV1Evaluator
 from google.adk.evaluation._efficiency_evaluators import ToolCallCountV1Evaluator
 from google.adk.evaluation.custom_metric_evaluator import _CustomMetricEvaluator
@@ -53,6 +54,7 @@ from google.adk.evaluation.metric_info_providers import InvocationDurationV1Metr
 from google.adk.evaluation.metric_info_providers import MultiTurnTaskSuccessV1MetricInfoProvider
 from google.adk.evaluation.metric_info_providers import MultiTurnToolUseQualityV1MetricInfoProvider
 from google.adk.evaluation.metric_info_providers import MultiTurnTrajectoryQualityV1MetricInfoProvider
+from google.adk.evaluation.metric_info_providers import TimeToFirstResponseTokenV1MetricInfoProvider
 from google.adk.evaluation.metric_info_providers import TokenUsageV1MetricInfoProvider
 from google.adk.evaluation.metric_info_providers import ToolCallCountV1MetricInfoProvider
 from pydantic import ValidationError
@@ -167,6 +169,10 @@ class TestMetricEvaluatorRegistry:
               PrebuiltMetrics.INVOCATION_DURATION_V1.value,
               InvocationDurationV1Evaluator,
           ),
+          (
+              PrebuiltMetrics.TIME_TO_FIRST_RESPONSE_TOKEN_V1.value,
+              TimeToFirstResponseTokenV1Evaluator,
+          ),
       ],
   )
   def test_efficiency_metrics_are_registered(self, metric_name, evaluator_type):
@@ -191,6 +197,7 @@ class TestMetricEvaluatorRegistry:
           PrebuiltMetrics.INFERENCE_CALL_COUNT_V1.value,
           PrebuiltMetrics.TOKEN_USAGE_V1.value,
           PrebuiltMetrics.INVOCATION_DURATION_V1.value,
+          PrebuiltMetrics.TIME_TO_FIRST_RESPONSE_TOKEN_V1.value,
       ],
   )
   def test_efficiency_metrics_need_no_threshold(self, metric_name):
@@ -204,6 +211,19 @@ class TestMetricEvaluatorRegistry:
     )
 
     assert not metric_info.requires_threshold
+
+  @pytest.mark.parametrize(
+      "kwargs",
+      [{"threshold": 0.5}, {"criterion": BaseCriterion(threshold=1.0)}],
+  )
+  def test_ttft_rejects_threshold(self, kwargs):
+    ttft_key = PrebuiltMetrics.TIME_TO_FIRST_RESPONSE_TOKEN_V1.value
+    with pytest.raises(
+        ValueError, match=f"`{ttft_key}` does not support a threshold"
+    ):
+      MetricEvaluatorRegistry().get_evaluator(
+          EvalMetric(metric_name=ttft_key, **kwargs)
+      )
 
   def test_quality_metrics_still_require_a_threshold(self):
     """The default is unchanged for every metric that gates on one."""
@@ -805,6 +825,7 @@ class TestMetricInfoProviders:
             InferenceCallCountV1MetricInfoProvider(),
             TokenUsageV1MetricInfoProvider(),
             InvocationDurationV1MetricInfoProvider(),
+            TimeToFirstResponseTokenV1MetricInfoProvider(),
         ]
     ]
 
@@ -824,3 +845,13 @@ class TestMetricInfoProviders:
     # Other tests may add extra metrics to the registry, but no prebuilt
     # metric may be missing from it.
     assert {metric.value for metric in PrebuiltMetrics} <= registered_names
+
+  def test_ttft_metric_info_provider(self):
+    info = TimeToFirstResponseTokenV1MetricInfoProvider().get_metric_info()
+    expected = PrebuiltMetrics.TIME_TO_FIRST_RESPONSE_TOKEN_V1.value
+    assert info.metric_name == expected
+    assert info.metric_value_info == MetricValueInfo()
+    assert info.metric_value_info.interval is None
+    assert info.requires_threshold is False
+    assert "enable_sse_streaming=True" in info.description
+    assert "(TTFT)" in info.description

@@ -48,7 +48,7 @@ class _NlPlanningRequestProcessor(BaseLlmRequestProcessor):
   ) -> AsyncGenerator[Event, None]:
     from ....planners.built_in_planner import BuiltInPlanner
 
-    planner = _get_planner(invocation_context)
+    planner = get_planner(invocation_context)
     if not planner:
       return
 
@@ -60,7 +60,7 @@ class _NlPlanningRequestProcessor(BaseLlmRequestProcessor):
       ):
         llm_request.append_instructions([planning_instruction])
 
-      _remove_thought_from_request(llm_request)
+      remove_thought_from_request(llm_request)
 
     # Maintain async generator behavior
     if False:  # Ensures it behaves as a generator
@@ -117,7 +117,7 @@ def response_rewriting_planner(
   """Returns the agent's planner if it rewrites the model response parts."""
   from ....planners.built_in_planner import BuiltInPlanner
 
-  planner = _get_planner(invocation_context)
+  planner = get_planner(invocation_context)
   if (
       not planner
       or type(planner).process_planning_response
@@ -127,7 +127,7 @@ def response_rewriting_planner(
   return planner
 
 
-def _get_planner(
+def get_planner(
     invocation_context: InvocationContext,
 ) -> BasePlanner | None:
   from ....planners.base_planner import BasePlanner
@@ -141,7 +141,7 @@ def _get_planner(
   return PlanReActPlanner()
 
 
-def _remove_thought_from_request(llm_request: LlmRequest) -> None:
+def remove_thought_from_request(llm_request: LlmRequest) -> None:
   if not llm_request.contents:
     return
 
@@ -152,11 +152,18 @@ def _remove_thought_from_request(llm_request: LlmRequest) -> None:
       part.thought = None
 
 
+# Temporary backward-compatibility aliases; remove once callers migrate.
+_get_planner = get_planner
+_remove_thought_from_request = remove_thought_from_request
+
+
 __all__ = [
     '_NlPlanningRequestProcessor',
     '_NlPlanningResponse',
     '_get_planner',
     '_remove_thought_from_request',
+    'get_planner',
+    'remove_thought_from_request',
     'request_processor',
     'response_processor',
 ]

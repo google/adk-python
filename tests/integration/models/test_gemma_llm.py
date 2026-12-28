@@ -20,7 +20,13 @@ from google.genai.types import Content
 from google.genai.types import Part
 import pytest
 
-DEFAULT_GEMMA_MODEL = "gemma-3-1b-it"
+# All Gemma 3 models (gemma-3-*-it) have been retired from the Gemini API, so
+# this test runs the `Gemma` class, which is documented for Gemma 3 only, and
+# its Gemma 3 workarounds (tools and system instructions moved into the prompt)
+# against Gemma 4.
+# TODO: Decide the future of the `Gemma` class now that no Gemma 3 model is
+# served on the Gemini API, and update or remove this test to match.
+DEFAULT_GEMMA_MODEL = "gemma-4-26b-a4b-it"
 
 
 @pytest.fixture
@@ -50,7 +56,7 @@ def gemma_request():
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("llm_backend", ["GOOGLE_AI"])
+@pytest.mark.parametrize("llm_backend", ["GOOGLE_AI"], indirect=True)
 async def test_generate_content_async(gemma_llm, gemma_request):
   async for response in gemma_llm.generate_content_async(gemma_request):
     assert isinstance(response, LlmResponse)

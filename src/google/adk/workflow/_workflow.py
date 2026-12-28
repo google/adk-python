@@ -49,7 +49,7 @@ from ._node_state import NodeState
 from ._node_status import NodeStatus
 from ._retry_config import RetryConfig
 from ._trigger import Trigger
-from .utils._rehydration_utils import _ChildScanState
+from .utils._rehydration_utils import ChildScanState
 from .utils._replay_interceptor import check_interception
 from .utils._retry_utils import _has_own_retry_config
 from .utils._retry_utils import _with_retry_config
@@ -728,7 +728,7 @@ class Workflow(BaseNode):
 
   @staticmethod
   def _classify_static_replay(
-      node: BaseNode, recovered: _ChildScanState
+      node: BaseNode, recovered: ChildScanState
   ) -> tuple[bool, bool]:
     """Classify a recovered static run as (is_noop_replay, is_resolved_transfer)."""
     result = check_interception(node=node, recovered=recovered)

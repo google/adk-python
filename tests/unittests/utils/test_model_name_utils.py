@@ -442,6 +442,7 @@ class TestIsGemini3OrNewerLive:
     assert _is_gemini_3_or_newer_live('gemini-4-live')
     assert _is_gemini_3_or_newer_live('gemini-4.1-flash-live')
     assert _is_gemini_3_or_newer_live('gemini-3-flash-live')
+    assert _is_gemini_3_or_newer_live('gemini-flash-live-preview')
     assert not _is_gemini_3_or_newer_live('gemini-4.0-pro')
     assert not _is_gemini_3_or_newer_live('gemini-live-2.5-flash-native-audio')
     assert not _is_gemini_3_or_newer_live('gemini-4-live-translate')
@@ -457,6 +458,8 @@ class TestIsGemini4OrNewerLive:
     assert _is_gemini_4_or_newer_live('gemini-4-live')
     assert _is_gemini_4_or_newer_live('gemini-4.1-flash-live')
     assert _is_gemini_4_or_newer_live('gemini-5-live')
+    assert _is_gemini_4_or_newer_live('gemini-flash-live-preview')
+    assert not _is_gemini_4_or_newer_live('gemini-live-2.5-flash-native-audio')
     assert not _is_gemini_4_or_newer_live('gemini-3.8-live')
     assert not _is_gemini_4_or_newer_live('gemini-3.5-flash-lite-live-preview')
     assert not _is_gemini_4_or_newer_live('gemini-2.5-flash-live')
@@ -514,6 +517,9 @@ class TestSupportsBuiltinToolsWithFunctionCalling:
           'projects/123/locations/us-central1/publishers/google/models/gemini-3.5-flash',
           'models/gemini-3.5-flash',
           'gemini/gemini-3.5-flash',
+          'gemini-flash-latest',
+          'gemini-pro-latest',
+          'gemini-flash-early-exp',
       ],
   )
   def test_gemini_3_and_later_are_supported(self, model_string):
@@ -527,7 +533,7 @@ class TestSupportsBuiltinToolsWithFunctionCalling:
           'gemini-2.5-flash',
           'gemini-live-2.5-flash-native-audio',
           'projects/123/locations/us-central1/publishers/google/models/gemini-2.5-flash',
-          'gemini-flash-early-exp',
+          'gemini-pro',
           'claude-3-sonnet',
           'gpt-4',
           '',
@@ -566,12 +572,26 @@ class TestIsGemini3OrNewer:
           ),
           ('models/gemini-4-hydrogen', 4),
           ('apigee/vertex_ai/v1beta/gemini-4-hydrogen', 4),
+          ('gemini-flash-latest', None),
+          ('gemini-pro-latest', None),
+          ('gemini-flash-lite-latest', None),
+          ('gemini-early-exp', None),
+          ('gemini-flash-early-exp', None),
+          ('gemini/gemini-flash-latest', None),
+          ('models/gemini-flash-latest', None),
+          (
+              'projects/my-project/locations/global/publishers/google/models/gemini-flash-latest',
+              None,
+          ),
       ],
   )
   def test_gemini_3_and_later_models(
-      self, model_string: str, expected_major: int
+      self, model_string: str, expected_major: int | None
   ):
-    """Classifies Gemini 3.0 and later models across provider/path shapes."""
+    """Classifies Gemini 3.0 and later models across provider/path shapes.
+
+    A Gemini name with no version number names a current model.
+    """
     assert _gemini_major_version(model_string) == expected_major
     assert _is_gemini_3_or_newer(model_string)
 
@@ -589,12 +609,13 @@ class TestIsGemini3OrNewer:
               'projects/my-project/locations/us-central1/publishers/google/models/gemini-2.5-flash',
               2,
           ),
-          ('gemini-flash-latest', None),
           ('gemini-pro', None),
-          ('gemini-early-exp', None),
-          ('gemini-flash-early-exp', None),
+          ('gemini-pro-vision', None),
+          ('gemini-ultra', None),
           ('gemini-exp-1206', None),
+          ('gemini-robotics-er-1.5-preview', None),
           ('gemini-live-2.5-flash-native-audio', None),
+          ('models/gemini-pro', None),
           ('gemini-', None),
           ('gemini-3.', None),
           ('claude-sonnet-4-5', None),
@@ -604,10 +625,10 @@ class TestIsGemini3OrNewer:
           (None, None),
       ],
   )
-  def test_older_unversioned_or_non_gemini_models(
+  def test_older_malformed_or_non_gemini_models(
       self, model_string: str | None, expected_major: int | None
   ):
-    """Rejects pre-3.0, unversioned, and non-Gemini model strings."""
+    """Rejects pre-3.0, malformed, and non-Gemini model strings."""
     assert _gemini_major_version(model_string) == expected_major
     assert not _is_gemini_3_or_newer(model_string)
 
@@ -627,10 +648,15 @@ class TestWithGemini4ThinkingLevel:
           'gemini-5-pro',
           'vertex_ai/gemini-4-hydrogen',
           'projects/p/locations/global/publishers/google/models/gemini-4-hydrogen',
+          'gemini-flash-latest',
+          'models/gemini-pro-latest',
       ],
   )
   def test_default_budget_becomes_level_on_gemini_4_and_later(self, model):
-    """A default thinking budget becomes the given level on Gemini 4+."""
+    """A default thinking budget becomes the given level on Gemini 4+.
+
+    A Gemini name with no version number counts as later than Gemini 4.
+    """
     config = types.GenerateContentConfig(
         temperature=0.3, thinking_config=_DEFAULT_THINKING.model_copy()
     )
@@ -655,14 +681,14 @@ class TestWithGemini4ThinkingLevel:
       [
           'gemini-2.5-pro',
           'gemini-3.5-flash',
-          'gemini-flash-latest',
+          'gemini-exp-1206',
           'claude-sonnet-4-5',
           'openai/gpt-4o',
           None,
       ],
   )
   def test_default_budget_is_kept_before_gemini_4_and_off_gemini(self, model):
-    """Pre-4 Gemini, unversioned and non-Gemini models keep the budget."""
+    """Pre-4 Gemini and non-Gemini models keep the budget."""
     config = types.GenerateContentConfig(
         thinking_config=_DEFAULT_THINKING.model_copy()
     )

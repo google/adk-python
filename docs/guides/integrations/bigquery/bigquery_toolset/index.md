@@ -25,12 +25,19 @@ The following example demonstrates how to initialize the `BigQueryToolset` with
 default credentials and provide it to an agent.
 
 ```python
-from google.adk.agents.llm_agent import LlmAgent
-from google.adk.integrations.bigquery.bigquery_credentials import BigQueryCredentialsConfig
-from google.adk.integrations.bigquery.bigquery_toolset import BigQueryToolset
+import google.auth
+import google.auth.transport.requests
+from google.adk.agents import LlmAgent
+from google.adk.integrations.bigquery import BigQueryCredentialsConfig
+from google.adk.integrations.bigquery import BigQueryToolset
 
-# Initialize the toolset with default credentials and settings.
-credentials_config = BigQueryCredentialsConfig()
+# Initialize the toolset with Application Default Credentials (ADC).
+credentials, _ = google.auth.default(
+    scopes=["https://www.googleapis.com/auth/cloud-platform"]
+)
+if not credentials.valid:
+    credentials.refresh(google.auth.transport.requests.Request())
+credentials_config = BigQueryCredentialsConfig(credentials=credentials)
 bigquery_toolset = BigQueryToolset(credentials_config=credentials_config)
 
 # The toolset is passed directly to the agent tools list.
@@ -70,8 +77,9 @@ Providing a filter is useful when you want to restrict an agent to read-only
 metadata tools.
 
 The `credentials_config` manages how the toolset authenticates with Google Cloud
-Platform. If it is not provided, the tools attempt to use environment-specific
-defaults.
+Platform. Pass `credentials_config` (for example, with Application Default
+Credentials from `google.auth.default()`) rather than omitting it, because
+`ask_data_insights` requires explicit credentials even when ADC is configured.
 
 The `bigquery_tool_config` controls the operational limits of the tools. For
 example, it defines the maximum number of rows a query can return,
@@ -87,7 +95,16 @@ when an agent only needs to perform metadata lookups without the ability to
 execute arbitrary SQL.
 
 ```python
-from google.adk.integrations.bigquery.bigquery_toolset import BigQueryToolset
+import google.auth
+import google.auth.transport.requests
+from google.adk.integrations.bigquery import BigQueryCredentialsConfig
+from google.adk.integrations.bigquery import BigQueryToolset
+
+credentials, _ = google.auth.default(
+    scopes=["https://www.googleapis.com/auth/bigquery.readonly"]
+)
+if not credentials.valid:
+    credentials.refresh(google.auth.transport.requests.Request())
 
 # Only expose metadata tools to the agent.
 metadata_only_filter = [
@@ -98,7 +115,8 @@ metadata_only_filter = [
 ]
 
 toolset = BigQueryToolset(
-    tool_filter=metadata_only_filter
+    credentials_config=BigQueryCredentialsConfig(credentials=credentials),
+    tool_filter=metadata_only_filter,
 )
 ```
 
@@ -112,12 +130,23 @@ skills (`"bigquery-ai-ml"` and `"bigquery-graph"`) that follow the
 and Graph Query Language (GQL) or SQL/PGQ queries:
 
 ```python
-from google.adk.agents.llm_agent import LlmAgent
+import google.auth
+import google.auth.transport.requests
+from google.adk.agents import LlmAgent
+from google.adk.integrations.bigquery import BigQueryCredentialsConfig
 from google.adk.integrations.bigquery import BigQueryToolset
 from google.adk.integrations.bigquery import get_bigquery_skill
 from google.adk.tools.skill_toolset import SkillToolset
 
-bigquery_toolset = BigQueryToolset()
+credentials, _ = google.auth.default(
+    scopes=["https://www.googleapis.com/auth/cloud-platform"]
+)
+if not credentials.valid:
+    credentials.refresh(google.auth.transport.requests.Request())
+
+bigquery_toolset = BigQueryToolset(
+    credentials_config=BigQueryCredentialsConfig(credentials=credentials),
+)
 bigquery_skills = SkillToolset(
     skills=[
         get_bigquery_skill("bigquery-ai-ml"),

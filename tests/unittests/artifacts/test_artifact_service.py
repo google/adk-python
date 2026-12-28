@@ -22,6 +22,7 @@ from datetime import timedelta
 from datetime import timezone
 import enum
 import json
+import os
 from pathlib import Path
 import stat
 import threading
@@ -1030,6 +1031,154 @@ async def test_save_artifact_rejects_reserved_user_as_session_id(
     )
 
 
+_WINDOWS_INVALID_SAVE_CASES = [
+    pytest.param({"user_id": "auth0|abc123"}, "user_id", id="auth0-user-id"),
+    pytest.param(
+        {"user_id": "google-oauth2:1234"}, "user_id", id="colon-user-id"
+    ),
+    pytest.param({"app_name": "app<1>"}, "app_name", id="app-name"),
+    pytest.param({"session_id": "s?1"}, "session_id", id="session-id"),
+    pytest.param(
+        {"filename": "meeting 10:30.txt"}, "filename", id="colon-filename"
+    ),
+    pytest.param(
+        {"filename": "user:notes/a*b.txt"}, "filename", id="user-scoped-nested"
+    ),
+    # Win32 drops trailing dots and spaces, so these would silently share a
+    # directory with `alice`, `notes` and `dir`.
+    pytest.param({"user_id": "alice."}, "user_id", id="trailing-dot-user-id"),
+    pytest.param(
+        {"filename": "notes."}, "filename", id="trailing-dot-filename"
+    ),
+    pytest.param(
+        {"filename": "dir /a.txt"}, "filename", id="trailing-space-component"
+    ),
+    # Reserved device names, in any casing, with or without an extension.
+    pytest.param({"user_id": "NUL"}, "user_id", id="device-user-id"),
+    pytest.param({"session_id": "com1"}, "session_id", id="device-session-id"),
+    pytest.param({"filename": "sub/Aux"}, "filename", id="device-component"),
+    pytest.param({"filename": "con.txt"}, "filename", id="device-extension"),
+]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("overrides", "field"), _WINDOWS_INVALID_SAVE_CASES)
+async def test_file_save_rejects_names_windows_cannot_store(
+    tmp_path: Path, monkeypatch, overrides, field
+):
+  """On Windows these names used to fail inside mkdir with a bare OSError."""
+  monkeypatch.setattr(file_artifact_service, "_IS_WINDOWS", True)
+  real_resolve = Path.resolve
+
+  def resolve_like_windows(self, strict=False):
+    # Windows drops trailing dots and spaces from existing path components.
+    resolved = real_resolve(self, strict=strict)
+    return Path(resolved.anchor, *(p.rstrip(". ") for p in resolved.parts[1:]))
+
+  monkeypatch.setattr(Path, "resolve", resolve_like_windows)
+  root = tmp_path / "artifacts"
+  service = FileArtifactService(root_dir=root)
+  kwargs = {
+      "app_name": "app0",
+      "user_id": "user0",
+      "session_id": "sess0",
+      "filename": "report.txt",
+      **overrides,
+  }
+
+  with pytest.raises(
+      InputValidationError, match=f"^{field} .* cannot be stored .* Windows"
+  ):
+    await service.save_artifact(**kwargs, artifact=types.Part(text="hi"))
+
+  assert not root.exists() or not any(root.rglob("*"))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("session_id", "filename"),
+    [
+        pytest.param("sess0", "user:notes/report.txt", id="user-namespace"),
+        pytest.param(
+            "s?1", "user:notes/report.txt", id="unused-invalid-session-id"
+        ),
+        pytest.param("sess0", " report.txt\n", id="surrounding-whitespace"),
+    ],
+)
+async def test_file_save_allows_names_windows_can_store(
+    tmp_path: Path, monkeypatch, session_id, filename
+):
+  """Only the parts of a name that reach the stored path are checked."""
+  monkeypatch.setattr(file_artifact_service, "_IS_WINDOWS", True)
+  service = FileArtifactService(root_dir=tmp_path / "artifacts")
+
+  version = await service.save_artifact(
+      app_name="app0",
+      user_id="user0",
+      session_id=session_id,
+      filename=filename,
+      artifact=types.Part(text="hi"),
+  )
+
+  assert version == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "filename",
+    [
+        "report.txt ",  # The service trims the whole name before storing.
+        "console.txt",  # Only whole device names are reserved.
+        "notes/v1.2/report.txt",  # Inner dots are fine.
+        "a/./b.txt",  # `.` components are normalized away.
+    ],
+)
+async def test_file_save_allows_names_windows_stores_as_given(
+    tmp_path: Path, monkeypatch, filename
+):
+  """The Windows check rejects only names Windows would change or refuse."""
+  monkeypatch.setattr(file_artifact_service, "_IS_WINDOWS", True)
+  service = FileArtifactService(root_dir=tmp_path / "artifacts")
+
+  version = await service.save_artifact(
+      app_name="app0",
+      user_id="user0",
+      session_id="sess0",
+      filename=filename,
+      artifact=types.Part(text="hi"),
+  )
+
+  assert version == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(os.name == "nt", reason="Windows cannot store these names.")
+@pytest.mark.parametrize(("overrides", "field"), _WINDOWS_INVALID_SAVE_CASES)
+async def test_file_save_keeps_accepting_these_names_off_windows(
+    tmp_path: Path, overrides, field
+):
+  """Other platforms store these names, so the Windows check stays out."""
+  del field
+  service = FileArtifactService(root_dir=tmp_path / "artifacts")
+  kwargs = {
+      "app_name": "app0",
+      "user_id": "user0",
+      "session_id": "sess0",
+      "filename": "report.txt",
+      **overrides,
+  }
+
+  await service.save_artifact(**kwargs, artifact=types.Part(text="hi"))
+  loaded = await service.load_artifact(
+      app_name=kwargs["app_name"],
+      user_id=kwargs["user_id"],
+      session_id=kwargs["session_id"],
+      filename=kwargs["filename"],
+  )
+
+  assert loaded is not None and loaded.text == "hi"
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("session_id", ["user", "user/x", "user\\x"])
 async def test_file_allows_reserved_user_as_session_id(
@@ -1284,6 +1433,110 @@ async def test_list_keys(service_type, artifact_service_factory):
       )
       == filenames
   )
+
+
+@pytest.mark.skipif(
+    os.name == "nt" or os.geteuid() == 0,
+    reason="Requires POSIX permissions enforced for an unprivileged process",
+)
+async def test_file_delete_reports_permission_failure(tmp_path: Path) -> None:
+  """A permission error during deletion propagates and keeps the artifact."""
+  service = FileArtifactService(tmp_path)
+  scope = dict(app_name="app", user_id="user", session_id="session")
+  content = types.Part(text="saved")
+  await service.save_artifact(**scope, filename="doc", artifact=content)
+  versions = (
+      tmp_path / "apps/app/users/user/sessions/session/artifacts/doc/versions"
+  )
+  version_dir = versions / "0"
+  mode = version_dir.stat().st_mode
+  version_dir.chmod(0o500)
+
+  try:
+    with pytest.raises(PermissionError):
+      await service.delete_artifact(**scope, filename="doc")
+  finally:
+    version_dir.chmod(mode)
+
+  assert await service.load_artifact(**scope, filename="doc") == content
+
+
+async def test_file_delete_continues_after_payload_disappears(
+    tmp_path: Path,
+) -> None:
+  """A payload removed mid-deletion does not leave other version files."""
+  service = FileArtifactService(tmp_path)
+  scope = dict(app_name="app", user_id="user", session_id="session")
+  await service.save_artifact(
+      **scope, filename="doc", artifact=types.Part(text="parent")
+  )
+  unlink = os.unlink
+  removed_payload = False
+
+  def unlink_after_other_deleter(path, *args, **kwargs):
+    nonlocal removed_payload
+    if Path(path).name == "doc" and not removed_payload:
+      unlink(path, *args, **kwargs)
+      removed_payload = True
+    return unlink(path, *args, **kwargs)
+
+  with mock.patch.object(os, "unlink", side_effect=unlink_after_other_deleter):
+    await service.delete_artifact(**scope, filename="doc")
+
+  assert removed_payload
+  assert await service.list_versions(**scope, filename="doc") == []
+
+
+@pytest.mark.parametrize("session_id", [None, "session"])
+async def test_file_concurrent_deletes_preserve_nested_artifact(
+    tmp_path: Path, session_id: str | None
+) -> None:
+  """Two deletions both succeed without removing a nested artifact.
+
+  Setup: two services share a root containing a parent and nested artifact.
+  Act: both deletions pass the existence check before either removes versions.
+  Assert: both calls succeed, and the nested artifact remains readable.
+  """
+  first = FileArtifactService(tmp_path)
+  second = FileArtifactService(tmp_path)
+  scope = dict(app_name="app", user_id="user", session_id=session_id)
+  nested = types.Part(text="nested")
+  await first.save_artifact(
+      **scope, filename="doc", artifact=types.Part(text="parent")
+  )
+  await first.save_artifact(**scope, filename="doc/nested", artifact=nested)
+  both_entered = threading.Barrier(2)
+  first_finished = threading.Event()
+  remove_tree = file_artifact_service.shutil.rmtree
+
+  def remove_after_both_enter(path: Path, **kwargs: Any) -> None:
+    turn = both_entered.wait(timeout=5)
+    if turn == 0:
+      try:
+        remove_tree(path, **kwargs)
+      finally:
+        first_finished.set()
+    else:
+      assert first_finished.wait(timeout=5)
+      remove_tree(path, **kwargs)
+
+  with mock.patch.object(
+      file_artifact_service.shutil,
+      "rmtree",
+      side_effect=remove_after_both_enter,
+  ):
+    outcomes = await asyncio.wait_for(
+        asyncio.gather(
+            first.delete_artifact(**scope, filename="doc"),
+            second.delete_artifact(**scope, filename="doc"),
+            return_exceptions=True,
+        ),
+        timeout=10,
+    )
+
+  assert outcomes == [None, None]
+  assert await first.list_versions(**scope, filename="doc") == []
+  assert await first.load_artifact(**scope, filename="doc/nested") == nested
 
 
 @pytest.mark.asyncio
@@ -1652,6 +1905,91 @@ async def test_list_keys_preserves_user_prefix(
       app_name=app_name, user_id=user_id, session_id=None
   )
   assert sorted(user_only_keys) == ["user:document.pdf", "user:image.png"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "service_type",
+    [
+        ArtifactServiceType.IN_MEMORY,
+        ArtifactServiceType.GCS,
+        ArtifactServiceType.FILE,
+    ],
+)
+async def test_no_session_id_addresses_user_namespace(
+    service_type, artifact_service_factory
+):
+  """session_id=None reaches the user namespace, as the "user:" prefix does."""
+  artifact_service = artifact_service_factory(service_type)
+  app_name = "app0"
+  user_id = "user0"
+
+  version = await artifact_service.save_artifact(
+      app_name=app_name,
+      user_id=user_id,
+      session_id=None,
+      filename="profile.txt",
+      artifact=types.Part.from_bytes(data=b"v0", mime_type="text/plain"),
+  )
+  assert version == 0
+
+  # A session reads it back through the "user:" prefix...
+  loaded = await artifact_service.load_artifact(
+      app_name=app_name,
+      user_id=user_id,
+      session_id="123",
+      filename="user:profile.txt",
+  )
+  assert loaded.inline_data.data == b"v0"
+
+  # ...and saving through the prefix adds a version to the same artifact.
+  await artifact_service.save_artifact(
+      app_name=app_name,
+      user_id=user_id,
+      session_id="123",
+      filename="user:profile.txt",
+      artifact=types.Part.from_bytes(data=b"v1", mime_type="text/plain"),
+  )
+  assert await artifact_service.list_versions(
+      app_name=app_name,
+      user_id=user_id,
+      session_id=None,
+      filename="profile.txt",
+  ) == [0, 1]
+  # Both saves went to one artifact, so their URIs differ only in the version.
+  uri_v0, uri_v1 = [
+      artifact_version.canonical_uri
+      for artifact_version in await artifact_service.list_artifact_versions(
+          app_name=app_name,
+          user_id=user_id,
+          session_id=None,
+          filename="profile.txt",
+      )
+  ]
+  assert uri_v1 == uri_v0.replace("/0", "/1")
+  loaded = await artifact_service.load_artifact(
+      app_name=app_name,
+      user_id=user_id,
+      session_id=None,
+      filename="profile.txt",
+  )
+  assert loaded.inline_data.data == b"v1"
+
+  await artifact_service.delete_artifact(
+      app_name=app_name,
+      user_id=user_id,
+      session_id=None,
+      filename="profile.txt",
+  )
+  assert (
+      await artifact_service.load_artifact(
+          app_name=app_name,
+          user_id=user_id,
+          session_id="123",
+          filename="user:profile.txt",
+      )
+      is None
+  )
 
 
 @pytest.mark.asyncio
@@ -5128,6 +5466,22 @@ async def test_load_artifact_survives_malformed_metadata_on_binary_payload(
             ("team%2Fproject", "alice", "s1", "notes.txt"),
             ("team/project", "alice", "s1", "notes.txt"),
         ),
+        (
+            ("team/project", "alice", None, "notes.txt"),
+            ("team%2Fproject", "alice", None, "notes.txt"),
+        ),
+        (
+            ("app", "team/alice", None, "notes.txt"),
+            ("app", "team%2Falice", None, "notes.txt"),
+        ),
+        (
+            ("team/project", "alice", None, "notes.txt"),
+            ("team", "project/alice", None, "notes.txt"),
+        ),
+        (
+            ("team", "project", "alice", "user/user:notes.txt"),
+            ("team/project", "alice", None, "notes.txt"),
+        ),
     ],
 )
 async def test_in_memory_slash_in_identifiers_keeps_scopes_separate(
@@ -5219,6 +5573,126 @@ async def test_in_memory_slash_in_identifiers_keeps_scopes_separate(
   )
   assert reloaded_first is not None
   assert reloaded_first.text == "first scope value"
+
+
+@pytest.mark.parametrize(
+    ("owner", "caller_app", "caller_user", "target_filename"),
+    [
+        (
+            ("team/project", "alice", None, "secret.txt"),
+            "team%2Fproject",
+            "alice",
+            "secret.txt",
+        ),
+        (
+            ("app", "team/alice", None, "secret.txt"),
+            "app",
+            "team%2Falice",
+            "secret.txt",
+        ),
+        (
+            ("team", "project", "alice", "user/user:secret.txt"),
+            "team/project",
+            "alice",
+            "secret.txt",
+        ),
+    ],
+)
+async def test_in_memory_user_scoped_artifact_ref_keeps_scopes_separate(
+    owner: tuple[str, str, str | None, str],
+    caller_app: str,
+    caller_user: str,
+    target_filename: str,
+) -> None:
+  """User-scoped artifact:// refs stay isolated for '/' and '%' identifiers."""
+  artifact_service = InMemoryArtifactService()
+  await artifact_service.save_artifact(
+      app_name=owner[0],
+      user_id=owner[1],
+      session_id=owner[2],
+      filename=owner[3],
+      artifact=types.Part.from_text(text="owner value"),
+  )
+  ref = types.Part(
+      file_data=types.FileData(
+          file_uri=artifact_util.get_artifact_uri(
+              app_name=caller_app,
+              user_id=caller_user,
+              filename=target_filename,
+              version=0,
+          ),
+          mime_type="text/plain",
+      )
+  )
+  await artifact_service.save_artifact(
+      app_name=caller_app,
+      user_id=caller_user,
+      session_id="s1",
+      filename="ref.txt",
+      artifact=ref,
+  )
+
+  assert (
+      await artifact_service.load_artifact(
+          app_name=caller_app,
+          user_id=caller_user,
+          session_id="s1",
+          filename="ref.txt",
+      )
+      is None
+  )
+
+
+@pytest.mark.parametrize(
+    ("app_name", "user_id"),
+    [
+        ("team/project", "alice"),
+        ("app", "team/alice"),
+        ("team%2Fproject", "alice"),
+    ],
+)
+async def test_in_memory_user_scoped_artifact_ref_resolves_encoded_scope(
+    app_name: str,
+    user_id: str,
+) -> None:
+  """User-scoped artifact:// refs with bare filenames resolve encoded scopes."""
+  artifact_service = InMemoryArtifactService()
+  saved = types.Part.from_text(text="owner value")
+  await artifact_service.save_artifact(
+      app_name=app_name,
+      user_id=user_id,
+      session_id=None,
+      filename="secret.txt",
+      artifact=saved,
+  )
+  ref = types.Part(
+      file_data=types.FileData(
+          file_uri=artifact_util.get_artifact_uri(
+              app_name=app_name,
+              user_id=user_id,
+              filename="secret.txt",
+              version=0,
+          ),
+          mime_type="text/plain",
+      )
+  )
+  await artifact_service.save_artifact(
+      app_name=app_name,
+      user_id=user_id,
+      session_id="s1",
+      filename="ref.txt",
+      artifact=ref,
+  )
+
+  assert (
+      await artifact_service.load_artifact(
+          app_name=app_name,
+          user_id=user_id,
+          session_id="s1",
+          filename="ref.txt",
+      )
+      == saved
+  )
 
 
 @pytest.mark.asyncio

@@ -45,6 +45,7 @@ import logging
 import pickle
 from typing import Any
 from typing import get_args
+from typing import IO
 
 from pydantic import BaseModel
 
@@ -163,12 +164,23 @@ def _allowed_globals() -> frozenset[tuple[str, str]]:
   return _STATIC_ALLOWED_GLOBALS | frozenset(derived)
 
 
-class _RestrictedUnpickler(pickle.Unpickler):
+class _RestrictedUnpickler(pickle._Unpickler):
   """Unpickler that only resolves the types `EventActions` can hold."""
+
+  # The C unpickler has no hook for BUILD, so `load_build` needs this one.
+  dispatch = pickle._Unpickler.dispatch.copy()
+  stack: list[object]
+
+  def __init__(self, file: IO[bytes]) -> None:
+    super().__init__(file)
+    # Module globals stay referenced by their module, so their ids are stable.
+    self._global_ids: set[int] = set()
 
   def find_class(self, module: str, name: str) -> Any:  # noqa: ANN001
     if (module, name) in _allowed_globals():
-      return super().find_class(module, name)
+      resolved = super().find_class(module, name)
+      self._global_ids.add(id(resolved))
+      return resolved
     raise pickle.UnpicklingError(
         f"Refusing to load {module}.{name} from a legacy pickled"
         " `events.actions` value: it is not a type that `EventActions` can"
@@ -178,6 +190,21 @@ class _RestrictedUnpickler(pickle.Unpickler):
         " `adk migrate session --allow-unsafe-unpickling`, which also moves it"
         " off the pickled schema."
     )
+
+  def load_build(self) -> None:
+    # Globals, classes and enum members are shared by the whole process, so
+    # BUILD's `setattr` fallback on one would mutate it for every later caller.
+    target = self.stack[-2] if len(self.stack) >= 2 else None
+    if isinstance(target, (type, Enum)) or id(target) in self._global_ids:
+      raise pickle.UnpicklingError(
+          f"Refusing to apply BUILD to {target!r} from a legacy pickled"
+          " `events.actions` value."
+      )
+    # typeshed does not declare the pure-Python unpickler's `load_*` methods.
+    super().load_build()  # type: ignore[misc]
+
+  # typeshed types `dispatch` values as taking the C `Unpickler`.
+  dispatch[pickle.BUILD[0]] = load_build  # type: ignore[assignment]
 
 
 def loads(data: bytes | bytearray) -> Any:

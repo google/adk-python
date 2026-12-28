@@ -117,7 +117,7 @@ Configured via `run_config=RunConfig(...)`; see [RunConfig](../../agents/run_con
 | `speech_config` | `types.SpeechConfig \| None` | `None` | Voice selection and audio encoding configuration for live agents. |
 | `response_modalities` | `list[types.Modality] \| None` | `None` | Output modalities returned by the model (`AUDIO` or `TEXT`). |
 | `save_live_blob` | `bool` | `False` | Saves each turn's live audio and the user's image frames to the artifact service, with an event in the session that references each file. |
-| `session_resumption` | `types.SessionResumptionConfig \| None` | `None` | Configures transparent session resumption mechanism. |
+| `session_resumption` | `types.SessionResumptionConfig \| None` | `None` | Configures the live session resumption mechanism. |
 | `tool_thread_pool_config` | `ToolThreadPoolConfig \| None` | `None` | Runs tools in a background thread pool executor to keep event loop responsive. |
 
 If you leave `response_modalities` unset, the model responds with audio. Some native-audio models reject a request that names no modality, so `run_live` runs with a copy of your `RunConfig` that sets `response_modalities` to `[types.Modality.AUDIO]`. The `RunConfig` you passed in is not changed. Pass `[types.Modality.TEXT]` if you want text responses.

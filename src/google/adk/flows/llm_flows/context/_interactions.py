@@ -25,6 +25,8 @@ from ....events.event import Event
 from .._base_llm_processor import BaseLlmRequestProcessor
 from ..core._utils import as_llm_agent
 from ..core._utils import require_agent_name
+from ..core._utils import resolve_model_async
+from ..core._utils import supplies_model
 
 if TYPE_CHECKING:
   from ....agents.invocation_context import InvocationContext
@@ -41,7 +43,7 @@ def _is_event_in_branch(current_branch: str | None, event: Event) -> bool:
   return event.branch == current_branch or not event.branch
 
 
-def _find_previous_interaction_state(
+def find_previous_interaction_state(
     events: list[Event],
     *,
     agent_name: str,
@@ -120,7 +122,13 @@ class InteractionsRequestProcessor(BaseLlmRequestProcessor):
     from ....models.google_llm import Gemini
 
     agent = as_llm_agent(invocation_context)
-    model = getattr(agent, 'canonical_model', None)
+    model = (
+        await resolve_model_async(
+            agent, invocation_context, llm_request=llm_request
+        )
+        if supplies_model(agent)
+        else None
+    )
 
     # Only process if using Gemini with interactions API
     if not isinstance(model, Gemini) or not model.use_interactions_api:
@@ -185,7 +193,7 @@ class InteractionsRequestProcessor(BaseLlmRequestProcessor):
       self, invocation_context: InvocationContext
   ) -> str | None:
     """Find the previous interaction ID from session events."""
-    interaction_id, _ = _find_previous_interaction_state(
+    interaction_id, _ = find_previous_interaction_state(
         invocation_context.session.events,
         agent_name=require_agent_name(invocation_context),
         current_branch=invocation_context.branch,
@@ -193,11 +201,15 @@ class InteractionsRequestProcessor(BaseLlmRequestProcessor):
     return interaction_id
 
 
+# Temporary backward-compatibility alias; remove once callers migrate.
+_find_previous_interaction_state = find_previous_interaction_state
+
 request_processor = InteractionsRequestProcessor()
 
 __all__ = [
     'InteractionsRequestProcessor',
     '_find_previous_interaction_state',
     '_is_event_in_branch',
+    'find_previous_interaction_state',
     'request_processor',
 ]
