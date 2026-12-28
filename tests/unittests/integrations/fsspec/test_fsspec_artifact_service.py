@@ -2180,6 +2180,98 @@ async def test_url_helpers_return_none_for_missing_or_external_artifacts(
   store.sign.assert_not_called()
 
 
+@pytest.mark.parametrize(
+    "store_cls",
+    [FakeFsspecObjectStore, FakeS3ObjectStore, FakeAzureObjectStore],
+    ids=["gcs", "s3", "azure"],
+)
+async def test_url_helpers_return_none_for_rewind_tombstone(
+    store_cls: type[FakeFsspecObjectStore],
+) -> None:
+  """URL helpers return None for rewind tombstones on GCS, S3, and Azure."""
+  store = store_cls()
+  svc = FsspecArtifactService(f"{store.protocol[0]}://b", fs=store)
+
+  v0 = await svc.save_artifact(
+      **SCOPE,
+      filename="report.txt",
+      artifact=types.Part.from_bytes(data=b"hello", mime_type="text/plain"),
+  )
+  v1 = await svc.save_artifact(
+      **SCOPE,
+      filename="report.txt",
+      artifact=artifact_util._new_rewind_tombstone(),
+  )
+  ref = types.Part(
+      file_data=types.FileData(
+          file_uri=artifact_util.get_artifact_uri(
+              **SCOPE, filename="report.txt", version=v1
+          ),
+          mime_type="application/octet-stream",
+      )
+  )
+  await svc.save_artifact(**SCOPE, filename="ref.txt", artifact=ref)
+  store.sign = mock.Mock(return_value=_SIGNED)
+
+  for filename, version in [
+      ("report.txt", None),
+      ("report.txt", v1),
+      ("ref.txt", None),
+  ]:
+    assert (
+        await svc.get_signed_url(**SCOPE, filename=filename, version=version)
+        is None
+    )
+    if store_cls is FakeFsspecObjectStore:
+      assert (
+          await svc.get_authenticated_url(
+              **SCOPE, filename=filename, version=version
+          )
+          is None
+      )
+  store.sign.assert_not_called()
+
+  # Earlier non-tombstone versions remain addressable.
+  assert (
+      await svc.get_signed_url(**SCOPE, filename="report.txt", version=v0)
+      == _SIGNED
+  )
+  if store_cls is FakeFsspecObjectStore:
+    assert (
+        await svc.get_authenticated_url(
+            **SCOPE, filename="report.txt", version=v0
+        )
+        == "https://storage.cloud.google.com/b/app/u/s/report.txt/0"
+    )
+
+
+async def test_url_helpers_keep_empty_non_tombstone_artifacts(
+    store: FakeFsspecObjectStore,
+    svc: FsspecArtifactService,
+) -> None:
+  """Empty artifacts that are not rewind tombstones still produce URLs."""
+  store.sign = mock.Mock(return_value=_SIGNED)
+  parts = {
+      "empty_text.txt": types.Part(text=""),
+      "empty_plain.txt": types.Part.from_bytes(
+          data=b"", mime_type="text/plain"
+      ),
+      "named_empty.bin": types.Part(
+          inline_data=types.Blob(
+              data=b"",
+              mime_type="application/octet-stream",
+              display_name="named_empty.bin",
+          )
+      ),
+  }
+  for filename, part in parts.items():
+    await svc.save_artifact(**SCOPE, filename=filename, artifact=part)
+    assert (
+        await svc.get_authenticated_url(**SCOPE, filename=filename) is not None
+    )
+    assert await svc.get_signed_url(**SCOPE, filename=filename) == _SIGNED
+
+
 async def test_url_helpers_raise_on_cyclic_references(
     svc: FsspecArtifactService,
 ) -> None:

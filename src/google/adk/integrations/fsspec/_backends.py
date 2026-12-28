@@ -205,6 +205,17 @@ def _encode_ascii_metadata(
   return encoded
 
 
+def _parse_size(info: Mapping[str, Any]) -> Optional[int]:
+  """Extracts the byte size from an fsspec info() mapping, if present."""
+  for field in ("size", "Size", "ContentLength"):
+    raw = info.get(field)
+    if isinstance(raw, int) and not isinstance(raw, bool):
+      return raw
+    if isinstance(raw, str) and raw.isascii() and raw.isdigit():
+      return int(raw)
+  return None
+
+
 @dataclasses.dataclass(frozen=True)
 class _ObjectMetadata:
   """Normalized storage metadata for a single stored artifact version.
@@ -214,11 +225,13 @@ class _ObjectMetadata:
       ADK-internal bookkeeping keys.
     content_type: The object's declared MIME type, if the backend reports one.
     create_time: Unix timestamp (seconds) when the object was created.
+    size: The object's byte length, if the backend reports one.
   """
 
   raw_metadata: Mapping[str, Any]
   content_type: Optional[str]
   create_time: float
+  size: Optional[int] = None
 
   def _get_reserved(self, key: str) -> Optional[str]:
     """Returns the value of an ADK-reserved metadata key, if present."""
@@ -307,6 +320,7 @@ class _BackendAdapter(abc.ABC):
         raw_metadata=dict(info.get("metadata") or {}),
         content_type=info.get("contentType") or info.get("ContentType") or None,
         create_time=_parse_timestamp(info),
+        size=_parse_size(info),
     )
 
   def find_detail(self, prefix: str) -> Mapping[str, Mapping[str, Any]]:
@@ -514,6 +528,7 @@ class _S3BackendAdapter(_BackendAdapter):
         raw_metadata=raw_metadata,
         content_type=info.get("ContentType") or info.get("contentType") or None,
         create_time=_parse_timestamp(info),
+        size=_parse_size(info),
     )
 
   @override
@@ -638,6 +653,7 @@ class _AzureBackendAdapter(_BackendAdapter):
         raw_metadata=raw_metadata,
         content_type=content_settings.get("content_type") or None,
         create_time=_parse_timestamp(info),
+        size=_parse_size(info),
     )
 
   @override
